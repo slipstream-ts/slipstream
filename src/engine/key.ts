@@ -1,0 +1,359 @@
+/**
+ * Canonical Shape keys, RFC-4180 column list parsing, row primary-key formatting,
+ * and `Electric.Schema` serialization.
+ */
+
+import { createHash } from "node:crypto";
+import { applyTypeModifierToSchema, isBuiltinPgTypeName } from "../pg/oids.ts";
+import type {
+  ColumnSchema,
+  RelationColumn,
+  RelationInfo,
+  RowData,
+  ShapeDefinition,
+  ShapeSchema,
+} from "../types.ts";
+
+export class ShapeValidationError extends Error {
+  public readonly field: string;
+  public readonly reasons: string[];
+
+  constructor(field: string, reason: string | string[]) {
+    const reasons = Array.isArray(reason) ? reason : [reason];
+    super(reasons[0] ?? "Invalid request");
+    this.name = "ShapeValidationError";
+    this.field = field;
+    this.reasons = reasons;
+  }
+}
+
+/**
+ * Parses a table parameter like `"items"`, `"public.items"`, or `"\"my.schema\".\"my.table\""`
+ * into `{ schema, table }`, rejecting empty/zero-length delimited identifiers.
+ */
+export function parseTableIdentifier(
+  rawTable: string,
+  explicitSchema?: string
+): {
+  schema: string;
+  table: string;
+} {
+  if (!rawTable || rawTable.trim() === "") {
+    throw new ShapeValidationError("table", "can't be blank");
+  }
+
+  if (explicitSchema !== undefined) {
+    const schema = parseSingleIdentifier(explicitSchema, "schema");
+    const table = parseSingleIdentifier(rawTable, "table");
+    return { schema, table };
+  }
+
+  const parts = splitQualifiedIdentifier(rawTable, "table");
+  if (parts.length === 1) {
+    return { schema: "public", table: parts[0]! };
+  }
+  if (parts.length === 2) {
+    return { schema: parts[0]!, table: parts[1]! };
+  }
+  throw new ShapeValidationError(
+    "table",
+    `Invalid table identifier: "${rawTable}"`
+  );
+}
+
+function parseSingleIdentifier(raw: string, field: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new ShapeValidationError(
+      field,
+      "Invalid zero-length delimited identifier"
+    );
+  }
+  if (trimmed.startsWith('"')) {
+    if (!trimmed.endsWith('"') || trimmed.length < 2) {
+      throw new ShapeValidationError(field, "Unterminated quoted identifier");
+    }
+    const unquoted = trimmed.slice(1, -1).replace(/""/g, '"');
+    if (unquoted.length === 0) {
+      throw new ShapeValidationError(
+        field,
+        "Invalid zero-length delimited identifier"
+      );
+    }
+    return unquoted;
+  }
+  return trimmed;
+}
+
+function splitQualifiedIdentifier(input: string, field: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let wasQuoted = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (input[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+      wasQuoted = true;
+    } else if (ch === ".") {
+      if (current.length === 0) {
+        throw new ShapeValidationError(
+          field,
+          "Invalid zero-length delimited identifier"
+        );
+      }
+      parts.push(wasQuoted ? current : current.trim());
+      current = "";
+      wasQuoted = false;
+    } else {
+      current += ch;
+    }
+  }
+
+  if (inQuotes) {
+    throw new ShapeValidationError(field, "Unterminated quoted identifier");
+  }
+  if (current.length === 0) {
+    throw new ShapeValidationError(
+      field,
+      "Invalid zero-length delimited identifier"
+    );
+  }
+  parts.push(wasQuoted ? current : current.trim());
+  return parts;
+}
+
+/**
+ * Parses a comma-separated `columns` parameter supporting RFC-4180 double-quoting
+ * for column names containing commas, quotes, or spaces (e.g. `id,"has,comma","has""quote"`).
+ */
+export function parseColumnsParameter(raw: string | unknown[]): string[] {
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) {
+      throw new ShapeValidationError(
+        "columns",
+        "Invalid zero-length delimited identifier"
+      );
+    }
+    return raw.map((item) => {
+      if (typeof item !== "string" || item.length === 0) {
+        throw new ShapeValidationError(
+          "columns",
+          "Invalid zero-length delimited identifier"
+        );
+      }
+      return item;
+    });
+  }
+
+  if (raw.length === 0) {
+    throw new ShapeValidationError(
+      "columns",
+      "Invalid zero-length delimited identifier"
+    );
+  }
+
+  const cols: string[] = [];
+  let i = 0;
+  const n = raw.length;
+
+  while (i <= n) {
+    if (i === n) {
+      // Trailing comma e.g. `id,`
+      throw new ShapeValidationError(
+        "columns",
+        "Invalid zero-length delimited identifier"
+      );
+    }
+
+    if (raw[i] === '"') {
+      i++; // skip opening quote
+      let val = "";
+      let closed = false;
+      while (i < n) {
+        if (raw[i] === '"') {
+          if (raw[i + 1] === '"') {
+            val += '"';
+            i += 2;
+          } else {
+            i++;
+            closed = true;
+            break;
+          }
+        } else {
+          val += raw[i++]!;
+        }
+      }
+      if (!closed || val.length === 0) {
+        throw new ShapeValidationError(
+          "columns",
+          "Invalid zero-length delimited identifier"
+        );
+      }
+      cols.push(val);
+      if (i === n) break;
+      if (raw[i] !== ",") {
+        throw new ShapeValidationError(
+          "columns",
+          `Unexpected character '${raw[i]}' after quoted column`
+        );
+      }
+      i++; // consume comma and loop to next column
+    } else {
+      let val = "";
+      while (i < n && raw[i] !== ",") {
+        val += raw[i++]!;
+      }
+      const trimmed = val.trim();
+      if (trimmed.length === 0) {
+        throw new ShapeValidationError(
+          "columns",
+          "Invalid zero-length delimited identifier"
+        );
+      }
+      cols.push(trimmed);
+      if (i === n) break;
+      i++; // consume comma
+    }
+  }
+
+  return cols;
+}
+
+/**
+ * Computes a deterministic canonical key string for a `ShapeDefinition`.
+ */
+export function computeShapeKey(def: ShapeDefinition): string {
+  const normalizedParams: Record<string, unknown> = {};
+  if (def.params) {
+    for (const k of Object.keys(def.params).sort()) {
+      normalizedParams[k] = def.params[k];
+    }
+  }
+
+  const normalizedColumns = def.columns
+    ? Array.from(new Set(def.columns)).sort()
+    : null;
+
+  const payload = JSON.stringify({
+    schema: def.schema,
+    table: def.table,
+    where: def.where?.trim() || null,
+    params: Object.keys(normalizedParams).length > 0 ? normalizedParams : null,
+    columns: normalizedColumns,
+    replica: def.replica,
+  });
+
+  const digest = createHash("sha256").update(payload).digest("hex").slice(0, 24);
+  return `${def.schema}.${def.table}:${digest}`;
+}
+
+/**
+ * Builds Electric's canonical row key: `"schema"."table"/"pkVal1"/"pkVal2"`.
+ */
+export function buildRowKey(relation: RelationInfo, row: RowData): string {
+  const keyCols = getEffectiveKeyColumns(relation);
+  const relationPrefix = `${escapeKeySegment(relation.schema)}.${escapeKeySegment(relation.table)}`;
+  const parts = [relationPrefix];
+  for (const col of keyCols) {
+    const val = row[col.name];
+    parts.push(
+      val === null || val === undefined ? "NULL" : escapeKeySegment(String(val))
+    );
+  }
+  return parts.join("/");
+}
+
+export function getEffectiveKeyColumns(
+  relation: RelationInfo
+): RelationColumn[] {
+  const keyCols = relation.columns.filter((c) => c.isKey);
+  return keyCols.length > 0 ? keyCols : relation.columns;
+}
+
+function escapeKeySegment(seg: string): string {
+  const escaped = seg.replace(/"/g, '""').replace(/\//g, "\\/");
+  return `"${escaped}"`;
+}
+
+/**
+ * Validates and resolves the set of projected columns for a Shape.
+ * Matches upstream `Electric.Shapes.Shape.Validators`: requires all PK columns to be included
+ * when `columns` is explicitly specified!
+ */
+export function resolveProjectedColumns(
+  relation: RelationInfo,
+  requestedColumns?: string[]
+): Set<string> | null {
+  if (!requestedColumns || requestedColumns.length === 0) {
+    return null; // All columns
+  }
+
+  const validNames = new Set(relation.columns.map((c) => c.name));
+  const projected = new Set<string>();
+
+  for (const col of requestedColumns) {
+    if (!validNames.has(col)) {
+      throw new ShapeValidationError(
+        "columns",
+        `Column "${col}" does not exist on table "${relation.schema}"."${relation.table}"`
+      );
+    }
+    projected.add(col);
+  }
+
+  const pkCols = relation.columns.filter((c) => c.isKey).map((c) => c.name);
+  const missingPks = pkCols.filter((pk) => !projected.has(pk));
+  if (missingPks.length > 0) {
+    throw new ShapeValidationError(
+      "columns",
+      `The list of columns must include all primary key columns, missing: ${missingPks.join(", ")}`
+    );
+  }
+
+  return projected;
+}
+
+/**
+ * Serializes `RelationInfo` into the `electric-schema` header object
+ * matching `Electric.Schema.from_column_info/2` (`packages/sync-service/lib/electric/schema.ex`).
+ */
+export function buildShapeSchema(
+  relation: RelationInfo,
+  projectedColumns: Set<string> | null
+): ShapeSchema {
+  const schema: ShapeSchema = {};
+  for (const col of relation.columns) {
+    if (projectedColumns && !projectedColumns.has(col.name)) {
+      continue;
+    }
+    const entry: ColumnSchema = {
+      type: col.typeName,
+    };
+    if (col.dimensions && col.dimensions > 0) {
+      entry.dims = col.dimensions;
+    }
+    if (col.pkIndex !== undefined) {
+      entry.pk_index = col.pkIndex;
+    }
+    if (col.notNull) {
+      entry.not_null = true;
+    }
+    const isBuiltin = col.isBuiltinType ?? isBuiltinPgTypeName(col.typeName);
+    applyTypeModifierToSchema(entry, col.typeName, col.typeMod, isBuiltin);
+    schema[col.name] = entry;
+  }
+  return schema;
+}

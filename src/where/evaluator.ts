@@ -1,0 +1,855 @@
+/**
+ * PostgreSQL-faithful 3-valued SQL WHERE evaluator, column dependency analyzer,
+ * subquery membership evaluator, and O(1) conjunctive equality extractor for Shape routing.
+ */
+
+import { coerceTypedValue, parsePgArrayLiteral } from "../pg/oids.ts";
+import type { RelationColumn, RelationInfo, RowData } from "../types.ts";
+import {
+  parseWhereClauseWithSubqueries,
+  type SubquerySpec,
+  type WhereAst,
+} from "./parser.ts";
+
+export type SubqueryValueSets = ReadonlyMap<number, ReadonlySet<string>>;
+
+export interface CompiledWhereFilter {
+  readonly sql: string;
+  readonly ast: WhereAst;
+  readonly subqueries: readonly SubquerySpec[];
+  readonly referencedColumns: ReadonlySet<string>;
+  evaluate(
+    row: RowData,
+    relation?: RelationInfo,
+    subqueryValues?: SubqueryValueSets
+  ): boolean;
+  extractStaticEqualities(): ReadonlyMap<string, string>;
+}
+
+const PG_CAST_ALIASES: Record<string, string> = {
+  integer: "int4",
+  int: "int4",
+  int4: "int4",
+  smallint: "int2",
+  int2: "int2",
+  bigint: "int8",
+  int8: "int8",
+  real: "float4",
+  float4: "float4",
+  double: "float8",
+  float8: "float8",
+  decimal: "numeric",
+  numeric: "numeric",
+  boolean: "bool",
+  bool: "bool",
+  varchar: "varchar",
+  char: "bpchar",
+  bpchar: "bpchar",
+  text: "text",
+  uuid: "uuid",
+  json: "json",
+  jsonb: "jsonb",
+};
+
+/**
+ * Encodes a scalar or composite subquery key into Electric's canonical namespaced representation:
+ * - `null` -> `"NULL"`
+ * - scalar -> `"v:" + canonicalIndexString(val)`
+ * - tuple `[a, b]` -> `JSON.stringify([namespaceSubqueryScalar(a), namespaceSubqueryScalar(b)])`
+ */
+export function namespaceSubqueryScalar(val: unknown): string {
+  if (val === null || val === undefined) return "NULL";
+  return `v:${canonicalIndexString(val)}`;
+}
+
+export function encodeSubqueryTupleKey(values: unknown[]): string {
+  if (values.length === 1) {
+    return namespaceSubqueryScalar(values[0]);
+  }
+  return JSON.stringify(values.map(namespaceSubqueryScalar));
+}
+
+export function compileWhereClause(
+  whereSql: string,
+  params?: Record<string, unknown>
+): CompiledWhereFilter {
+  const { ast, subqueries } = parseWhereClauseWithSubqueries(whereSql);
+  const referencedColumns = new Set<string>();
+  collectColumns(ast, referencedColumns);
+
+  return {
+    sql: whereSql,
+    ast,
+    subqueries,
+    referencedColumns,
+    evaluate(
+      row: RowData,
+      relation?: RelationInfo,
+      subqueryValues?: SubqueryValueSets
+    ): boolean {
+      const colMap = relation ? buildColumnMap(relation) : undefined;
+      const result = evalExpr(ast, row, params, colMap, subqueryValues);
+      return toSqlTriBool(result) === true;
+    },
+    extractStaticEqualities(): ReadonlyMap<string, string> {
+      const map = new Map<string, string>();
+      collectConjunctiveEqualities(ast, params, map);
+      return map;
+    },
+  };
+}
+
+export function evalAstTriBool(
+  ast: WhereAst,
+  row: RowData,
+  params?: Record<string, unknown>,
+  relation?: RelationInfo,
+  subqueryValues?: SubqueryValueSets
+): boolean | null {
+  const colMap = relation ? buildColumnMap(relation) : undefined;
+  return toSqlTriBool(evalExpr(ast, row, params, colMap, subqueryValues));
+}
+
+function buildColumnMap(rel: RelationInfo): Map<string, RelationColumn> {
+  const map = new Map<string, RelationColumn>();
+  for (const col of rel.columns) {
+    map.set(col.name, col);
+  }
+  return map;
+}
+
+function collectColumns(ast: WhereAst, out: Set<string>): void {
+  switch (ast.kind) {
+    case "column":
+      out.add(ast.name);
+      break;
+    case "row_tuple":
+    case "array":
+      for (const el of ast.elements) collectColumns(el, out);
+      break;
+    case "unary":
+    case "is":
+    case "cast":
+      collectColumns(ast.expr, out);
+      break;
+    case "binary":
+    case "is_distinct":
+    case "quantified":
+      collectColumns(ast.left, out);
+      collectColumns(ast.right, out);
+      break;
+    case "in":
+      collectColumns(ast.expr, out);
+      for (const item of ast.list) collectColumns(item, out);
+      break;
+    case "in_subquery":
+      collectColumns(ast.expr, out);
+      break;
+    case "between":
+      collectColumns(ast.expr, out);
+      collectColumns(ast.low, out);
+      collectColumns(ast.high, out);
+      break;
+    case "like":
+      collectColumns(ast.expr, out);
+      collectColumns(ast.pattern, out);
+      break;
+    case "call":
+      for (const arg of ast.args) collectColumns(arg, out);
+      break;
+    case "literal":
+    case "param":
+      break;
+  }
+}
+
+/**
+ * Extracts top-level `AND`-connected `col = constant_or_param` pairs so `ShapeManager`
+ * can route incoming WAL mutations in O(1) hash lookups instead of O(N) shape scans.
+ */
+function collectConjunctiveEqualities(
+  ast: WhereAst,
+  params: Record<string, unknown> | undefined,
+  out: Map<string, string>
+): void {
+  if (ast.kind === "binary" && ast.op === "AND") {
+    collectConjunctiveEqualities(ast.left, params, out);
+    collectConjunctiveEqualities(ast.right, params, out);
+    return;
+  }
+
+  if (ast.kind === "binary" && ast.op === "=") {
+    const pair =
+      matchColAndConst(ast.left, ast.right, params) ??
+      matchColAndConst(ast.right, ast.left, params);
+    if (pair && !out.has(pair.col)) {
+      out.set(pair.col, pair.val);
+    }
+  }
+}
+
+function unwrapCast(node: WhereAst): WhereAst {
+  return node.kind === "cast" ? unwrapCast(node.expr) : node;
+}
+
+function matchColAndConst(
+  colSide: WhereAst,
+  valSide: WhereAst,
+  params: Record<string, unknown> | undefined
+): { col: string; val: string } | null {
+  const c = unwrapCast(colSide);
+  if (c.kind !== "column") return null;
+
+  const v = unwrapCast(valSide);
+  if (v.kind === "literal" && v.value !== null) {
+    return { col: c.name, val: canonicalIndexString(v.value) };
+  }
+  if (v.kind === "param") {
+    const bound = resolveParam(params, v.index);
+    if (bound !== null && bound !== undefined && typeof bound !== "object") {
+      return { col: c.name, val: canonicalIndexString(bound) };
+    }
+  }
+  return null;
+}
+
+export function canonicalIndexString(val: unknown): string {
+  if (typeof val === "boolean") return val ? "true" : "false";
+  if (val === "t") return "true";
+  if (val === "f") return "false";
+  return String(val);
+}
+
+function resolveParam(
+  params: Record<string, unknown> | undefined,
+  index: number
+): unknown {
+  if (!params) return null;
+  if (String(index) in params) return params[String(index)];
+  if (`$${index}` in params) return params[`$${index}`];
+  return null;
+}
+
+function toSqlTriBool(val: unknown): boolean | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const s = val.trim().toLowerCase();
+    if (s === "t" || s === "true" || s === "1") return true;
+    if (s === "f" || s === "false" || s === "0") return false;
+  }
+  if (typeof val === "number") return val !== 0;
+  return Boolean(val);
+}
+
+function evalExpr(
+  ast: WhereAst,
+  row: RowData,
+  params: Record<string, unknown> | undefined,
+  colMap: Map<string, RelationColumn> | undefined,
+  subqueryValues?: SubqueryValueSets
+): unknown {
+  switch (ast.kind) {
+    case "literal":
+      return ast.value;
+
+    case "param":
+      return resolveParam(params, ast.index);
+
+    case "column": {
+      if (!(ast.name in row)) return null;
+      const raw = row[ast.name];
+      if (raw === null || raw === undefined) return null;
+      const meta = colMap?.get(ast.name);
+      if (meta) {
+        return coerceTypedValue(raw, meta.typeName, meta.dimensions ?? 0);
+      }
+      return raw;
+    }
+
+    case "row_tuple":
+    case "array":
+      return ast.elements.map((el) =>
+        evalExpr(el, row, params, colMap, subqueryValues)
+      );
+
+    case "cast": {
+      const inner = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      if (inner === null || inner === undefined) return null;
+      const pgType = PG_CAST_ALIASES[ast.targetType] ?? ast.targetType;
+      return coerceTypedValue(inner, pgType, ast.isArray ? 1 : 0);
+    }
+
+    case "unary": {
+      const v = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      if (ast.op === "NOT") {
+        const b = toSqlTriBool(v);
+        return b === null ? null : !b;
+      }
+      if (v === null || v === undefined) return null;
+      const num = typeof v === "bigint" ? v : Number(v);
+      return ast.op === "-" ? -num : +Number(num);
+    }
+
+    case "is": {
+      const v = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      let match: boolean;
+      if (ast.target === "NULL" || ast.target === "UNKNOWN") {
+        match = v === null || v === undefined;
+      } else if (ast.target === "TRUE") {
+        match = toSqlTriBool(v) === true;
+      } else {
+        match = toSqlTriBool(v) === false;
+      }
+      return ast.not ? !match : match;
+    }
+
+    case "is_distinct": {
+      const l = evalExpr(ast.left, row, params, colMap, subqueryValues);
+      const r = evalExpr(ast.right, row, params, colMap, subqueryValues);
+      const lNull = l === null || l === undefined;
+      const rNull = r === null || r === undefined;
+      let same: boolean;
+      if (lNull && rNull) {
+        same = true;
+      } else if (lNull || rNull) {
+        same = false;
+      } else {
+        same = sqlCompare(l, r) === 0;
+      }
+      return ast.not ? same : !same;
+    }
+
+    case "binary": {
+      if (ast.op === "AND") {
+        const lb = toSqlTriBool(
+          evalExpr(ast.left, row, params, colMap, subqueryValues)
+        );
+        if (lb === false) return false;
+        const rb = toSqlTriBool(
+          evalExpr(ast.right, row, params, colMap, subqueryValues)
+        );
+        if (rb === false) return false;
+        if (lb === true && rb === true) return true;
+        return null;
+      }
+
+      if (ast.op === "OR") {
+        const lb = toSqlTriBool(
+          evalExpr(ast.left, row, params, colMap, subqueryValues)
+        );
+        if (lb === true) return true;
+        const rb = toSqlTriBool(
+          evalExpr(ast.right, row, params, colMap, subqueryValues)
+        );
+        if (rb === true) return true;
+        if (lb === false && rb === false) return false;
+        return null;
+      }
+
+      const l = evalExpr(ast.left, row, params, colMap, subqueryValues);
+      const r = evalExpr(ast.right, row, params, colMap, subqueryValues);
+      if (l === null || l === undefined || r === null || r === undefined) {
+        return null;
+      }
+
+      switch (ast.op) {
+        case "=":
+          return sqlEquals(l, r);
+        case "!=":
+          return !sqlEquals(l, r);
+        case "<":
+          return sqlCompare(l, r) < 0;
+        case "<=":
+          return sqlCompare(l, r) <= 0;
+        case ">":
+          return sqlCompare(l, r) > 0;
+        case ">=":
+          return sqlCompare(l, r) >= 0;
+        case "||": {
+          if (Array.isArray(l) && Array.isArray(r)) {
+            return [...l, ...r];
+          }
+          if (Array.isArray(l)) {
+            return [...l, r];
+          }
+          if (Array.isArray(r)) {
+            return [l, ...r];
+          }
+          return `${String(l)}${String(r)}`;
+        }
+        case "+":
+          return Number(l) + Number(r);
+        case "-":
+          return Number(l) - Number(r);
+        case "*":
+          return Number(l) * Number(r);
+        case "/": {
+          const denom = Number(r);
+          return denom === 0 ? null : Number(l) / denom;
+        }
+        case "%": {
+          const denom = Number(r);
+          return denom === 0 ? null : Number(l) % denom;
+        }
+        case "@>":
+          return evalContains(l, r);
+        case "<@":
+          return evalContains(r, l);
+        case "&&":
+          return evalArrayOverlap(l, r);
+      }
+      return null;
+    }
+
+    case "in": {
+      const leftVal = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      if (leftVal === null || leftVal === undefined) return null;
+
+      let sawNull = false;
+      for (const itemAst of ast.list) {
+        const itemVal = evalExpr(itemAst, row, params, colMap, subqueryValues);
+        if (itemVal === null || itemVal === undefined) {
+          sawNull = true;
+          continue;
+        }
+        if (sqlEquals(leftVal, itemVal)) {
+          return ast.not ? false : true;
+        }
+      }
+      if (sawNull) return null;
+      return ast.not ? true : false;
+    }
+
+    case "in_subquery": {
+      const set = subqueryValues?.get(ast.dependencyIndex);
+      if (!set || set.size === 0) {
+        // In PostgreSQL: `x IN (empty)` is FALSE, `x NOT IN (empty)` is TRUE (even for NULL!)
+        return ast.not ? true : false;
+      }
+
+      if (ast.expr.kind === "row_tuple") {
+        const tupleVals = ast.expr.elements.map((el) =>
+          evalExpr(el, row, params, colMap, subqueryValues)
+        );
+        const anyNull = tupleVals.some((v) => v === null || v === undefined);
+        const encoded = encodeSubqueryTupleKey(tupleVals);
+        if (!anyNull && set.has(encoded)) {
+          return ast.not ? false : true;
+        }
+        if (anyNull) return null;
+        return ast.not ? true : false;
+      }
+
+      const leftVal = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      if (leftVal === null || leftVal === undefined) {
+        return null;
+      }
+      const encoded = namespaceSubqueryScalar(leftVal);
+      if (set.has(encoded)) {
+        return ast.not ? false : true;
+      }
+      if (set.has("NULL")) {
+        return null;
+      }
+      return ast.not ? true : false;
+    }
+
+    case "between": {
+      const v = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      const low = evalExpr(ast.low, row, params, colMap, subqueryValues);
+      const high = evalExpr(ast.high, row, params, colMap, subqueryValues);
+
+      const geLow =
+        v === null || v === undefined || low === null || low === undefined
+          ? null
+          : sqlCompare(v, low) >= 0;
+      const leHigh =
+        v === null || v === undefined || high === null || high === undefined
+          ? null
+          : sqlCompare(v, high) <= 0;
+
+      let res: boolean | null;
+      if (geLow === false || leHigh === false) res = false;
+      else if (geLow === true && leHigh === true) res = true;
+      else res = null;
+
+      if (res === null) return null;
+      return ast.not ? !res : res;
+    }
+
+    case "like": {
+      const target = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      const pat = evalExpr(ast.pattern, row, params, colMap, subqueryValues);
+      if (
+        target === null ||
+        target === undefined ||
+        pat === null ||
+        pat === undefined
+      ) {
+        return null;
+      }
+      const regex = compileLikeRegex(String(pat), ast.caseInsensitive);
+      const matched = regex.test(String(target));
+      return ast.not ? !matched : matched;
+    }
+
+    case "quantified": {
+      const leftVal = evalExpr(ast.left, row, params, colMap, subqueryValues);
+      const rightRaw = evalExpr(ast.right, row, params, colMap, subqueryValues);
+      if (rightRaw === null || rightRaw === undefined) return null;
+      const arr = Array.isArray(rightRaw)
+        ? rightRaw
+        : typeof rightRaw === "string"
+          ? parsePgArrayLiteral(rightRaw)
+          : [rightRaw];
+
+      if (arr.length === 0) {
+        return ast.quantifier === "ALL";
+      }
+      if (leftVal === null || leftVal === undefined) {
+        return null;
+      }
+
+      let sawNull = false;
+      for (const el of arr) {
+        if (el === null || el === undefined) {
+          sawNull = true;
+          continue;
+        }
+        const ok = applyComparisonOp(ast.op, leftVal, el);
+        if (ast.quantifier === "ANY") {
+          if (ok) return true;
+        } else {
+          if (!ok) return false;
+        }
+      }
+
+      if (sawNull) return null;
+      return ast.quantifier === "ALL";
+    }
+
+    case "call": {
+      if (ast.fnName === "COALESCE") {
+        for (const argAst of ast.args) {
+          const val = evalExpr(argAst, row, params, colMap, subqueryValues);
+          if (val !== null && val !== undefined) return val;
+        }
+        return null;
+      }
+
+      const args = ast.args.map((a) =>
+        evalExpr(a, row, params, colMap, subqueryValues)
+      );
+      switch (ast.fnName) {
+        case "GREATEST": {
+          let best: unknown = null;
+          for (const a of args) {
+            if (a === null || a === undefined) continue;
+            if (best === null || sqlCompare(a, best) > 0) {
+              best = a;
+            }
+          }
+          return best;
+        }
+        case "LEAST": {
+          let best: unknown = null;
+          for (const a of args) {
+            if (a === null || a === undefined) continue;
+            if (best === null || sqlCompare(a, best) < 0) {
+              best = a;
+            }
+          }
+          return best;
+        }
+        case "LIKE":
+        case "ILIKE": {
+          if (args.length < 2) return null;
+          if (
+            args[0] === null ||
+            args[0] === undefined ||
+            args[1] === null ||
+            args[1] === undefined
+          ) {
+            return null;
+          }
+          const regex = compileLikeRegex(
+            String(args[1]),
+            ast.fnName === "ILIKE"
+          );
+          return regex.test(String(args[0]));
+        }
+        case "NULLIF": {
+          if (args.length < 2) return null;
+          if (args[0] === null || args[0] === undefined) return null;
+          if (
+            args[1] !== null &&
+            args[1] !== undefined &&
+            sqlEquals(args[0], args[1])
+          ) {
+            return null;
+          }
+          return args[0];
+        }
+        case "LOWER":
+          return args[0] === null || args[0] === undefined
+            ? null
+            : String(args[0]).toLowerCase();
+        case "UPPER":
+          return args[0] === null || args[0] === undefined
+            ? null
+            : String(args[0]).toUpperCase();
+        case "LENGTH":
+        case "CHAR_LENGTH":
+        case "CHARACTER_LENGTH":
+          return args[0] === null || args[0] === undefined
+            ? null
+            : String(args[0]).length;
+        case "TRIM":
+        case "BTRIM":
+          return args[0] === null || args[0] === undefined
+            ? null
+            : String(args[0]).trim();
+        case "ABS":
+          return args[0] === null || args[0] === undefined
+            ? null
+            : Math.abs(Number(args[0]));
+        case "CONCAT":
+          return args
+            .filter((a) => a !== null && a !== undefined)
+            .map(String)
+            .join("");
+        default:
+          throw new Error(
+            `Unsupported SQL function in WHERE clause: ${ast.fnName}()`
+          );
+      }
+    }
+  }
+}
+
+function applyComparisonOp(
+  op: "=" | "!=" | "<" | "<=" | ">" | ">=",
+  a: unknown,
+  b: unknown
+): boolean {
+  switch (op) {
+    case "=":
+      return sqlEquals(a, b);
+    case "!=":
+      return !sqlEquals(a, b);
+    case "<":
+      return sqlCompare(a, b) < 0;
+    case "<=":
+      return sqlCompare(a, b) <= 0;
+    case ">":
+      return sqlCompare(a, b) > 0;
+    case ">=":
+      return sqlCompare(a, b) >= 0;
+  }
+}
+
+function sqlEquals(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    const arrA = Array.isArray(a)
+      ? a
+      : typeof a === "string" && a.trim().startsWith("{")
+        ? parsePgArrayLiteral(a)
+        : null;
+    const arrB = Array.isArray(b)
+      ? b
+      : typeof b === "string" && b.trim().startsWith("{")
+        ? parsePgArrayLiteral(b)
+        : null;
+    if (!arrA || !arrB || arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i++) {
+      if (arrA[i] === null || arrB[i] === null) {
+        if (arrA[i] !== arrB[i]) return false;
+      } else if (!sqlEquals(arrA[i], arrB[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (typeof a === "boolean" || typeof b === "boolean") {
+    return toSqlTriBool(a) === toSqlTriBool(b);
+  }
+  if (
+    (typeof a === "number" || typeof a === "bigint") &&
+    (typeof b === "number" || typeof b === "bigint")
+  ) {
+    return Number(a) === Number(b) && String(a) === String(b)
+      ? true
+      : typeof a === "bigint" && typeof b === "bigint"
+        ? a === b
+        : Number(a) === Number(b);
+  }
+  if (typeof a === "number" && typeof b === "string" && b.trim() !== "") {
+    const nb = Number(b);
+    if (!Number.isNaN(nb)) return a === nb;
+  }
+  if (typeof b === "number" && typeof a === "string" && a.trim() !== "") {
+    const na = Number(a);
+    if (!Number.isNaN(na)) return na === b;
+  }
+  if (typeof a === "bigint" && typeof b === "string") {
+    try {
+      return a === BigInt(b.trim());
+    } catch {
+      return false;
+    }
+  }
+  if (typeof b === "bigint" && typeof a === "string") {
+    try {
+      return BigInt(a.trim()) === b;
+    } catch {
+      return false;
+    }
+  }
+  return String(a) === String(b);
+}
+
+export function sqlCompareValues(a: unknown, b: unknown): number {
+  return sqlCompare(a, b);
+}
+
+function sqlCompare(a: unknown, b: unknown): number {
+  if (sqlEquals(a, b)) return 0;
+
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    return a < b ? -1 : 1;
+  }
+  if (
+    (typeof a === "number" || typeof a === "bigint") &&
+    (typeof b === "number" || typeof b === "bigint")
+  ) {
+    const na = Number(a);
+    const nb = Number(b);
+    return na < nb ? -1 : 1;
+  }
+  if (
+    (typeof a === "number" || typeof a === "bigint") &&
+    typeof b === "string" &&
+    b.trim() !== ""
+  ) {
+    const nb = Number(b);
+    if (!Number.isNaN(nb)) {
+      return Number(a) < nb ? -1 : 1;
+    }
+  }
+  if (
+    (typeof b === "number" || typeof b === "bigint") &&
+    typeof a === "string" &&
+    a.trim() !== ""
+  ) {
+    const na = Number(a);
+    if (!Number.isNaN(na)) {
+      return na < Number(b) ? -1 : 1;
+    }
+  }
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+const likeRegexCache = new Map<string, RegExp>();
+
+function compileLikeRegex(pattern: string, caseInsensitive: boolean): RegExp {
+  const cacheKey = `${caseInsensitive ? "i" : "s"}:${pattern}`;
+  const cached = likeRegexCache.get(cacheKey);
+  if (cached) return cached;
+
+  let regexStr = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\" && i + 1 < pattern.length) {
+      i++;
+      regexStr += escapeRegexChar(pattern[i]!);
+    } else if (ch === "%") {
+      regexStr += "[\\s\\S]*";
+    } else if (ch === "_") {
+      regexStr += "[\\s\\S]";
+    } else {
+      regexStr += escapeRegexChar(ch);
+    }
+  }
+  regexStr += "$";
+
+  const regex = new RegExp(regexStr, caseInsensitive ? "i" : "");
+  if (likeRegexCache.size > 1024) {
+    likeRegexCache.clear();
+  }
+  likeRegexCache.set(cacheKey, regex);
+  return regex;
+}
+
+function escapeRegexChar(ch: string): string {
+  return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function toArrayVal(v: unknown): unknown[] {
+  if (Array.isArray(v)) return v;
+  if (typeof v === "string" && v.trim().startsWith("{")) {
+    return parsePgArrayLiteral(v);
+  }
+  return [v];
+}
+
+function evalContains(container: unknown, subset: unknown): boolean {
+  if (
+    typeof container === "object" &&
+    container !== null &&
+    !Array.isArray(container) &&
+    typeof subset === "object" &&
+    subset !== null &&
+    !Array.isArray(subset)
+  ) {
+    const containerObj = container as Record<string, unknown>;
+    const subsetObj = subset as Record<string, unknown>;
+    for (const [k, v] of Object.entries(subsetObj)) {
+      if (!(k in containerObj)) return false;
+      const cv = containerObj[k];
+      if (
+        typeof cv === "object" &&
+        cv !== null &&
+        typeof v === "object" &&
+        v !== null
+      ) {
+        if (!evalContains(cv, v)) return false;
+      } else if (cv === null || v === null) {
+        if (cv !== v) return false;
+      } else if (!sqlEquals(cv, v)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const arrA = toArrayVal(container);
+  const arrB = toArrayVal(subset);
+  return arrB.every((itemB) =>
+    arrA.some((itemA) => {
+      if (
+        typeof itemA === "object" &&
+        itemA !== null &&
+        typeof itemB === "object" &&
+        typeof itemB !== "function" &&
+        itemB !== null
+      ) {
+        return evalContains(itemA, itemB);
+      }
+      return sqlEquals(itemA, itemB);
+    })
+  );
+}
+
+function evalArrayOverlap(a: unknown, b: unknown): boolean {
+  const arrA = toArrayVal(a);
+  const arrB = toArrayVal(b);
+  return arrA.some(
+    (itemA) =>
+      itemA !== null &&
+      arrB.some((itemB) => itemB !== null && sqlEquals(itemA, itemB))
+  );
+}

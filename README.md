@@ -1,0 +1,70 @@
+# electric-ts
+
+A zero-runtime-dependency **Node.js + TypeScript** re-implementation of **ElectricSQL's v1 HTTP Shape Sync Engine** (`packages/sync-service` + `@electric-sql/client`).
+
+Runs natively on **Node.js 24+** (using Node's built-in TypeScript stripping, `node:sqlite`, `node:net`, `node:http`, and `node:crypto`) as well as **Bun**, with zero external runtime packages.
+
+---
+
+## Features
+
+* **Direct PostgreSQL v3 Wire & `pgoutput` Logical Replication (`src/pg/`)**
+  * Speaks PostgreSQL's binary v3 wire protocol directly over TCP (`StartupMessage`, `Trust` / `Cleartext` / `MD5` / `SCRAM-SHA-256` auth, Simple & Extended Query pipelining `Parse`/`Bind`/`Describe`/`Execute`/`Sync`, `REPEATABLE READ` snapshot queries, `CREATE_REPLICATION_SLOT ... NOEXPORT_SNAPSHOT`, and `START_REPLICATION` in `CopyBoth` mode).
+  * Full binary `pgoutput` encoder & decoder (`Begin`, `Commit`, `Origin`, `Relation`, `Type`, `Insert`, `Update`, `Delete`, `Truncate`, `Message`, unchanged `TOAST` column reconstruction, and `StandbyStatusUpdate` LSN acknowledgements).
+  * **Automatic `PublicationManager` (`src/pg/publication-manager.ts`)**: Automatically creates and updates PostgreSQL `PUBLICATION`s (`ALTER PUBLICATION ... ADD/DROP TABLE`), acquires `LOCK TABLE ... IN SHARE MODE` to close visibility gaps, upgrades subscribed tables to `REPLICA IDENTITY FULL`, and reference-counts shared relations across shapes.
+* **Snapshot Visibility (`xmin`/`xmax`/`xip_list`) & Byte-Size Log Chunking (`src/pg/xid.ts`, `src/engine/log-chunker.ts`)**
+  * Captures `pg_current_snapshot()` alongside `pg_current_wal_lsn()`, emits `snapshot-end` control messages, filters parallel in-flight (`xip_list`) vs. already-visible commits using 32-bit wraparound-safe XID arithmetic, and splits shape logs along configurable byte-size thresholds (`ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD`).
+* **PostgreSQL-Faithful SQL `WHERE` Compiler, Subqueries & Partitioned Tables (`src/where/`, `src/engine/`)**
+  * Lexer + recursive-descent AST parser + 3-valued (`TRUE` / `FALSE` / `NULL`) SQL evaluator (`AND`, `OR`, `NOT`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `IN`, `BETWEEN`, `LIKE` / `ILIKE`, `= ANY($1)`, `@>`, `<@`, `&&`, `::` casts, `ARRAY[...]`, `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`, `CONCAT`, `LOWER`, `UPPER`).
+  * **Multi-Level Subquery Shapes (`src/engine/subquery-tags.ts`)**: Supports `WHERE col IN (SELECT ...)` and `NOT IN (SELECT ...)`, composite tuples `(a, b) IN (SELECT x, y FROM ...)`, multi-level nested dependency chains, DNF `active_conditions`, MD5 value-hashed `tags` / `removed_tags`, live move-in snapshots, and `event: "move-out"` pattern messages.
+  * **Partitioned PostgreSQL Tables (`src/engine/partitions.ts`)**: Routes child partition DML (including dynamically attached partitions discovered mid-stream) to parent root shapes and cascades `TRUNCATE` bidirectionally without disturbing sibling partition shapes.
+  * **O(1) Equality Router**: Conjunctive equality indexing (`WHERE tenant_id = $1`) + reverse row-membership tracking across thousands of active Shapes.
+* **Structured Subset Snapshots (`src/where/subset.ts`, `src/http/handler.ts`)**
+  * Supports on-demand subset snapshots via `GET` (`subset__where`, `subset__params`, `subset__order_by`, `subset__limit`, `subset__offset`, `subset__where_expr`, `subset__order_by_expr`) and `POST /v1/shape` JSON bodies, compiling structured expression ASTs and returning `{ metadata, data }` with `electric-snapshot: true`.
+* **Durable SQLite Shape Log, Crash Recovery & Compaction (`src/storage/`)**
+  * Persists Shape metadata, append-only logs, chunk checkpoints, row states, and `last_applied_lsn` in `node:sqlite` (`WAL` mode) so existing client `handle`s and `offset`s survive server restarts without `409 must-refetch` storms.
+* **Full `/v1/shape` HTTP API + TypeScript Client (`src/http/`, `src/client/`)**
+  * `GET /v1/shape`, `POST /v1/shape`, `DELETE /v1/shape`, `GET /v1/health`, `log=full|changes_only`, `offset=-1|now|<lsn>_<op>`, `live=true` long-polling with rotating `electric-cursor`, `live_sse=true` Server-Sent Events, `columns` projection, `replica=default|full`, `ETag` / `304 Not Modified`, `Cache-Control`, and `ELECTRIC_SECRET` auth.
+  * Verified **699 / 699 (100%)** passing against the unmodified upstream `@electric-sql/client` v1.5.28 Vitest suite on live PostgreSQL 17.
+
+---
+
+## Quick Start
+
+Requires PostgreSQL configured with `wal_level = logical`:
+
+```bash
+# Run with Node.js 24+ (zero install / zero build step required)
+DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
+ELECTRIC_STORAGE_DIR="./data" \
+ELECTRIC_INSECURE="true" \
+node src/cli.ts
+```
+
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `DATABASE_URL` | *(required)* | PostgreSQL connection string (`postgres://...`) |
+| `ELECTRIC_PORT` / `PORT` | `3000` | HTTP listen port |
+| `HOST` | `0.0.0.0` | HTTP bind address |
+| `ELECTRIC_STORAGE_DIR` | *(in-memory)* | Directory for persistent SQLite shape storage (`shapes.sqlite`) |
+| `SQLITE_PATH` | `:memory:` | Explicit SQLite file path (overrides `ELECTRIC_STORAGE_DIR`) |
+| `ELECTRIC_SECRET` | *(none)* | Shared secret verified via `?secret=` or `Authorization: Bearer` |
+| `ELECTRIC_INSECURE` | `false` | Set `true` to disable `ELECTRIC_SECRET` enforcement |
+| `ELECTRIC_REPLICATION_SLOT` | `electric_slot_default` | PostgreSQL logical replication slot name |
+| `ELECTRIC_PUBLICATION_NAME` | `electric_publication_default` | PostgreSQL publication name |
+| `ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD` | `10485760` (10 MB) | Byte threshold per shape log chunk |
+| `ELECTRIC_CACHE_MAX_AGE` | `60` | Non-live `Cache-Control` `max-age` (seconds) |
+| `ELECTRIC_CACHE_STALE_AGE` | `300` | Non-live `Cache-Control` `stale-while-revalidate` (seconds) |
+
+---
+
+## Running Tests & Typecheck
+
+```bash
+npm test              # Runs all 53 tests on stock Node.js 24+ (node --test)
+npm run test:bun      # Runs all 53 tests on Bun
+npm run test:upstream # Runs all 699 upstream @electric-sql/client Vitest tests against live Postgres
+npm run typecheck     # Strict tsc --noEmit check
+```

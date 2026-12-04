@@ -1,0 +1,1495 @@
+/**
+ * Zero-dependency PostgreSQL v3 TCP Wire Client & Logical Replication Streamer.
+ *
+ * Supports:
+ * - StartupMessage (regular SQL & `replication=database` connections)
+ * - Authentication: Trust (0), Cleartext (3), MD5 (5), SCRAM-SHA-256 (10/11/12)
+ * - Simple Query (`'Q'`) and Extended Query (`'P'`/`'B'`/`'D'`/`'E'`/`'S'`) protocols
+ * - CopyBoth (`'W'`) streaming replication (`XLogData` `'w'`, `PrimaryKeepaliveMessage` `'k'`,
+ *   and `StandbyStatusUpdate` `'r'` LSN acknowledgements)
+ * - `PostgresSnapshotProvider` for consistent `REPEATABLE READ` initial & subset snapshots
+ *   with `pg_current_snapshot()` (`xmin`/`xmax`/`xip_list`), custom types, and partition hierarchies
+ */
+
+import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import net from "node:net";
+import type { Duplex } from "node:stream";
+import { formatLsn, parseLsn, unixMsToPgTimestampUs } from "../offset.ts";
+import type {
+  CommittedTransaction,
+  PgSnapshot,
+  RelationColumn,
+  RelationInfo,
+  RowData,
+  ShapeDefinition,
+  SnapshotProvider,
+  SubsetParams,
+  SubsetSnapshotResult,
+  TableSnapshot,
+} from "../types.ts";
+import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
+import {
+  normalizeWireValue,
+  resolvePgTypeOid,
+} from "./oids.ts";
+import { parsePgSnapshot } from "./xid.ts";
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8");
+
+export const PG_DISPLAY_SETTINGS = [
+  "SET bytea_output = 'hex'",
+  "SET DateStyle = 'ISO, DMY'",
+  "SET TimeZone = 'UTC'",
+  "SET extra_float_digits = 1",
+  "SET IntervalStyle = 'iso_8601'",
+];
+
+export type PgTransportStream = Duplex & {
+  destroyed: boolean;
+  destroy(error?: Error): unknown;
+};
+
+export interface PgConnectionConfig {
+  host: string;
+  port: number;
+  user: string;
+  password?: string;
+  database: string;
+  replication?: boolean;
+  streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
+}
+
+export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
+  const url = new URL(urlStr);
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+    throw new Error(`Unsupported Postgres URL protocol: ${url.protocol}`);
+  }
+  const database = decodeURIComponent(url.pathname.replace(/^\//, "")) || "postgres";
+  const user = decodeURIComponent(url.username || "postgres");
+  const password = url.password ? decodeURIComponent(url.password) : undefined;
+  const host = url.hostname || "127.0.0.1";
+  const port = url.port ? Number(url.port) : 5432;
+  const replicationParam = url.searchParams.get("replication");
+  return {
+    host,
+    port,
+    user,
+    password,
+    database,
+    replication: replicationParam === "database" || replicationParam === "true",
+  };
+}
+
+export interface PgFieldDesc {
+  name: string;
+  tableOid: number;
+  columnAttrNumber: number;
+  typeOid: number;
+  typeSize: number;
+  typeMod: number;
+  formatCode: number;
+}
+
+export interface PgQueryResult {
+  fields: PgFieldDesc[];
+  rows: Array<Record<string, string | null>>;
+  commandTag: string;
+}
+
+interface RawBackendFrame {
+  type: string;
+  payload: Uint8Array;
+}
+
+export class PostgresQueryError extends Error {
+  public readonly code: string;
+  public readonly position?: number;
+  public readonly detail?: string;
+  public readonly hint?: string;
+
+  constructor(fields: Record<string, string>) {
+    const code = fields.C ?? "UNKNOWN";
+    const msg = fields.M ?? "Unknown error";
+    super(`Postgres query error (${code}): ${msg}`);
+    this.name = "PostgresQueryError";
+    this.code = code;
+    this.position = fields.P ? Number(fields.P) : undefined;
+    this.detail = fields.D;
+    this.hint = fields.H;
+  }
+}
+
+/**
+ * Buffered frame reader over a Node/Bun TCP `net.Socket`.
+ */
+class SocketFrameQueue {
+  private buffer: Uint8Array = new Uint8Array(0);
+  private frameQueue: RawBackendFrame[] = [];
+  private waiters: Array<{
+    resolve: (frame: RawBackendFrame) => void;
+    reject: (err: Error) => void;
+  }> = [];
+  private closedError: Error | null = null;
+
+  private readonly socket: PgTransportStream;
+
+  constructor(socket: PgTransportStream) {
+    this.socket = socket;
+    socket.on("data", (chunk: Buffer | Uint8Array) => {
+      this.appendBytes(
+        chunk instanceof Uint8Array
+          ? chunk
+          : new Uint8Array(chunk)
+      );
+      this.drainFrames();
+    });
+
+    socket.on("error", (err) => {
+      this.failAll(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    socket.on("end", () => {
+      this.failAll(new Error("PostgreSQL stream ended by server"));
+    });
+
+    socket.on("close", () => {
+      this.failAll(new Error("PostgreSQL TCP socket closed"));
+    });
+  }
+
+  private appendBytes(chunk: Uint8Array): void {
+    if (this.buffer.byteLength === 0) {
+      this.buffer = new Uint8Array(chunk);
+      return;
+    }
+    const merged = new Uint8Array(this.buffer.byteLength + chunk.byteLength);
+    merged.set(this.buffer, 0);
+    merged.set(chunk, this.buffer.byteLength);
+    this.buffer = merged;
+  }
+
+  private drainFrames(): void {
+    while (this.buffer.byteLength >= 5) {
+      const view = new DataView(
+        this.buffer.buffer,
+        this.buffer.byteOffset,
+        this.buffer.byteLength
+      );
+      const typeChar = String.fromCharCode(this.buffer[0]!);
+      const len = view.getInt32(1, false);
+      if (len < 4) {
+        this.failAll(new Error(`Invalid PostgreSQL frame length ${len}`));
+        return;
+      }
+      const totalFrameBytes = 1 + len;
+      if (this.buffer.byteLength < totalFrameBytes) {
+        break;
+      }
+
+      const payload = this.buffer.slice(5, totalFrameBytes);
+      this.buffer = this.buffer.subarray(totalFrameBytes);
+
+      const frame: RawBackendFrame = { type: typeChar, payload };
+      const waiter = this.waiters.shift();
+      if (waiter) {
+        waiter.resolve(frame);
+      } else {
+        this.frameQueue.push(frame);
+      }
+    }
+  }
+
+  private failAll(err: Error): void {
+    if (!this.closedError) {
+      this.closedError = err;
+    }
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift()!;
+      w.reject(this.closedError);
+    }
+  }
+
+  nextFrame(): Promise<RawBackendFrame> {
+    if (this.frameQueue.length > 0) {
+      return Promise.resolve(this.frameQueue.shift()!);
+    }
+    if (this.closedError) {
+      return Promise.reject(this.closedError);
+    }
+    return new Promise<RawBackendFrame>((resolve, reject) => {
+      this.waiters.push({ resolve, reject });
+    });
+  }
+}
+
+function buildFrontendMessage(typeChar: string, body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(1 + 4 + body.byteLength);
+  out[0] = typeChar.charCodeAt(0);
+  new DataView(out.buffer).setInt32(1, 4 + body.byteLength, false);
+  out.set(body, 5);
+  return out;
+}
+
+function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
+function buildStartupMessage(params: Record<string, string>): Uint8Array {
+  const parts: Uint8Array[] = [];
+  let payloadLen = 4 + 4 + 1; // length + protocol(3.0) + trailing \0
+  for (const [k, v] of Object.entries(params)) {
+    const kb = textEncoder.encode(k);
+    const vb = textEncoder.encode(v);
+    parts.push(kb, vb);
+    payloadLen += kb.byteLength + 1 + vb.byteLength + 1;
+  }
+
+  const out = new Uint8Array(payloadLen);
+  const view = new DataView(out.buffer);
+  view.setInt32(0, payloadLen, false);
+  view.setInt32(4, 196608, false); // Protocol 3.0 (0x00030000)
+  let offset = 8;
+  for (let i = 0; i < parts.length; i += 2) {
+    const kb = parts[i]!;
+    const vb = parts[i + 1]!;
+    out.set(kb, offset);
+    offset += kb.byteLength;
+    out[offset++] = 0;
+    out.set(vb, offset);
+    offset += vb.byteLength;
+    out[offset++] = 0;
+  }
+  out[offset] = 0;
+  return out;
+}
+
+function parseErrorFields(payload: Uint8Array): Record<string, string> {
+  const fields: Record<string, string> = {};
+  let idx = 0;
+  while (idx < payload.byteLength && payload[idx] !== 0) {
+    const code = String.fromCharCode(payload[idx++]!);
+    let end = idx;
+    while (end < payload.byteLength && payload[end] !== 0) end++;
+    fields[code] = textDecoder.decode(payload.subarray(idx, end));
+    idx = end + 1;
+  }
+  return fields;
+}
+
+function md5Hex(input: Uint8Array | string): string {
+  return createHash("md5").update(input).digest("hex");
+}
+
+function xorBuffers(a: Buffer, b: Buffer): Buffer {
+  const out = Buffer.alloc(a.length);
+  for (let i = 0; i < a.length; i++) {
+    out[i] = a[i]! ^ b[i]!;
+  }
+  return out;
+}
+
+/**
+ * Serializes a JavaScript value into PostgreSQL v3 text-format Bind parameter string.
+ */
+export function serializeParamForPg(val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "bigint") return String(val);
+  if (typeof val === "boolean") return val ? "t" : "f";
+  if (Array.isArray(val)) {
+    const items = val.map((elem) => {
+      if (elem === null || elem === undefined) return "NULL";
+      if (Array.isArray(elem)) return serializeParamForPg(elem) ?? "NULL";
+      const s = serializeParamForPg(elem) ?? "";
+      if (
+        s.length === 0 ||
+        s.toUpperCase() === "NULL" ||
+        /[{},"\\\s]/.test(s)
+      ) {
+        return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+      }
+      return s;
+    });
+    return `{${items.join(",")}}`;
+  }
+  if (typeof val === "object") {
+    return JSON.stringify(val);
+  }
+  return String(val);
+}
+
+function buildParseMessage(sql: string, statementName = ""): Uint8Array {
+  const stmtBytes = textEncoder.encode(`${statementName}\0`);
+  const sqlBytes = textEncoder.encode(`${sql}\0`);
+  const body = new Uint8Array(stmtBytes.byteLength + sqlBytes.byteLength + 2);
+  body.set(stmtBytes, 0);
+  body.set(sqlBytes, stmtBytes.byteLength);
+  new DataView(body.buffer).setInt16(
+    stmtBytes.byteLength + sqlBytes.byteLength,
+    0,
+    false
+  );
+  return buildFrontendMessage("P", body);
+}
+
+function buildBindMessage(
+  params: unknown[],
+  portalName = "",
+  statementName = ""
+): Uint8Array {
+  const portalBytes = textEncoder.encode(`${portalName}\0`);
+  const stmtBytes = textEncoder.encode(`${statementName}\0`);
+  const encodedParams = params.map((p) => {
+    const str = serializeParamForPg(p);
+    return str === null ? null : textEncoder.encode(str);
+  });
+
+  let paramsByteLen = 0;
+  for (const ep of encodedParams) {
+    paramsByteLen += 4 + (ep ? ep.byteLength : 0);
+  }
+
+  // portal\0 + stmt\0 + Int16(0 param format codes = all text) + Int16(numParams) + params + Int16(0 result format codes = all text)
+  const bodyLen =
+    portalBytes.byteLength + stmtBytes.byteLength + 2 + 2 + paramsByteLen + 2;
+  const body = new Uint8Array(bodyLen);
+  const view = new DataView(body.buffer);
+  let pos = 0;
+
+  body.set(portalBytes, pos);
+  pos += portalBytes.byteLength;
+  body.set(stmtBytes, pos);
+  pos += stmtBytes.byteLength;
+
+  view.setInt16(pos, 0, false); // 0 parameter format codes -> default text (0) for all
+  pos += 2;
+  view.setInt16(pos, encodedParams.length, false);
+  pos += 2;
+
+  for (const ep of encodedParams) {
+    if (ep === null) {
+      view.setInt32(pos, -1, false);
+      pos += 4;
+    } else {
+      view.setInt32(pos, ep.byteLength, false);
+      pos += 4;
+      body.set(ep, pos);
+      pos += ep.byteLength;
+    }
+  }
+
+  view.setInt16(pos, 0, false); // 0 result format codes -> default text (0) for all
+  return buildFrontendMessage("B", body);
+}
+
+function buildDescribePortalMessage(portalName = ""): Uint8Array {
+  const nameBytes = textEncoder.encode(`${portalName}\0`);
+  const body = new Uint8Array(1 + nameBytes.byteLength);
+  body[0] = "P".charCodeAt(0);
+  body.set(nameBytes, 1);
+  return buildFrontendMessage("D", body);
+}
+
+function buildExecuteMessage(portalName = "", maxRows = 0): Uint8Array {
+  const nameBytes = textEncoder.encode(`${portalName}\0`);
+  const body = new Uint8Array(nameBytes.byteLength + 4);
+  body.set(nameBytes, 0);
+  new DataView(body.buffer).setInt32(nameBytes.byteLength, maxRows, false);
+  return buildFrontendMessage("E", body);
+}
+
+function buildSyncMessage(): Uint8Array {
+  return buildFrontendMessage("S", new Uint8Array(0));
+}
+
+export class PostgresWireClient {
+  private readonly config: PgConnectionConfig;
+  private socket: PgTransportStream | null = null;
+  private frames: SocketFrameQueue | null = null;
+  public serverParameters: Record<string, string> = {};
+  public backendProcessId = 0;
+  public backendSecretKey = 0;
+
+  constructor(config: PgConnectionConfig) {
+    this.config = config;
+  }
+
+  static fromUrl(
+    url: string,
+    replication = false,
+    streamFactory?: () => PgTransportStream | Promise<PgTransportStream>
+  ): PostgresWireClient {
+    const cfg = parsePostgresUrl(url);
+    if (replication) cfg.replication = true;
+    if (streamFactory) cfg.streamFactory = streamFactory;
+    return new PostgresWireClient(cfg);
+  }
+
+  async connect(): Promise<void> {
+    const socket: PgTransportStream = this.config.streamFactory
+      ? await this.config.streamFactory()
+      : await new Promise<net.Socket>((resolve, reject) => {
+          const s = net.createConnection(
+            { host: this.config.host, port: this.config.port },
+            () => resolve(s)
+          );
+          s.setNoDelay(true);
+          s.once("error", reject);
+        });
+
+    this.socket = socket;
+    this.frames = new SocketFrameQueue(socket);
+
+    const startupParams: Record<string, string> = {
+      user: this.config.user,
+      database: this.config.database,
+      client_encoding: "UTF8",
+      application_name: "electric-ts",
+    };
+    if (this.config.replication) {
+      startupParams.replication = "database";
+    }
+
+    await this.writeRaw(buildStartupMessage(startupParams));
+    await this.authenticateAndWaitReady();
+  }
+
+  private async authenticateAndWaitReady(): Promise<void> {
+    let scramState: {
+      clientNonce: string;
+      clientFirstBare: string;
+      expectedServerSignature?: string;
+    } | null = null;
+
+    while (true) {
+      const frame = await this.requireFrames().nextFrame();
+
+      switch (frame.type) {
+        case "R": {
+          const view = new DataView(
+            frame.payload.buffer,
+            frame.payload.byteOffset,
+            frame.payload.byteLength
+          );
+          const authCode = view.getInt32(0, false);
+
+          if (authCode === 0) {
+            break;
+          } else if (authCode === 3) {
+            const pw = textEncoder.encode(`${this.config.password ?? ""}\0`);
+            await this.writeRaw(buildFrontendMessage("p", pw));
+          } else if (authCode === 5) {
+            const salt = frame.payload.subarray(4, 8);
+            const inner = md5Hex(`${this.config.password ?? ""}${this.config.user}`);
+            const innerBytes = textEncoder.encode(inner);
+            const combined = new Uint8Array(innerBytes.byteLength + 4);
+            combined.set(innerBytes, 0);
+            combined.set(salt, innerBytes.byteLength);
+            const digest = `md5${md5Hex(combined)}\0`;
+            await this.writeRaw(
+              buildFrontendMessage("p", textEncoder.encode(digest))
+            );
+          } else if (authCode === 10) {
+            const clientNonce = randomBytes(18).toString("base64");
+            const clientFirstBare = `n=,r=${clientNonce}`;
+            const clientFirstMsg = `n,,${clientFirstBare}`;
+            scramState = { clientNonce, clientFirstBare };
+
+            const mech = textEncoder.encode("SCRAM-SHA-256\0");
+            const msgBytes = textEncoder.encode(clientFirstMsg);
+            const body = new Uint8Array(mech.byteLength + 4 + msgBytes.byteLength);
+            body.set(mech, 0);
+            new DataView(body.buffer).setInt32(
+              mech.byteLength,
+              msgBytes.byteLength,
+              false
+            );
+            body.set(msgBytes, mech.byteLength + 4);
+            await this.writeRaw(buildFrontendMessage("p", body));
+          } else if (authCode === 11) {
+            if (!scramState) {
+              throw new Error("Unexpected SASLContinue without SASL state");
+            }
+            const serverFirst = textDecoder.decode(frame.payload.subarray(4));
+            const attrs = Object.fromEntries(
+              serverFirst.split(",").map((kv) => {
+                const eq = kv.indexOf("=");
+                return [kv.slice(0, eq), kv.slice(eq + 1)];
+              })
+            );
+            const serverNonce = attrs.r ?? "";
+            const saltB64 = attrs.s ?? "";
+            const iterations = Number(attrs.i ?? "4096");
+            if (!serverNonce.startsWith(scramState.clientNonce)) {
+              throw new Error("SCRAM server nonce does not match client nonce");
+            }
+
+            const salt = Buffer.from(saltB64, "base64");
+            const saltedPassword = pbkdf2Sync(
+              this.config.password ?? "",
+              salt,
+              iterations,
+              32,
+              "sha256"
+            );
+            const clientKey = createHmac("sha256", saltedPassword)
+              .update("Client Key")
+              .digest();
+            const storedKey = createHash("sha256").update(clientKey).digest();
+            const clientFinalWithoutProof = `c=biws,r=${serverNonce}`;
+            const authMessage = `${scramState.clientFirstBare},${serverFirst},${clientFinalWithoutProof}`;
+            const clientSignature = createHmac("sha256", storedKey)
+              .update(authMessage)
+              .digest();
+            const clientProof = xorBuffers(clientKey, clientSignature).toString(
+              "base64"
+            );
+            const serverKey = createHmac("sha256", saltedPassword)
+              .update("Server Key")
+              .digest();
+            scramState.expectedServerSignature = createHmac("sha256", serverKey)
+              .update(authMessage)
+              .digest("base64");
+
+            const clientFinal = `${clientFinalWithoutProof},p=${clientProof}`;
+            await this.writeRaw(
+              buildFrontendMessage("p", textEncoder.encode(clientFinal))
+            );
+          } else if (authCode === 12) {
+            const serverFinal = textDecoder.decode(frame.payload.subarray(4));
+            if (
+              scramState?.expectedServerSignature &&
+              serverFinal !== `v=${scramState.expectedServerSignature}`
+            ) {
+              throw new Error("SCRAM server signature verification failed");
+            }
+          } else {
+            throw new Error(`Unsupported Postgres authentication code: ${authCode}`);
+          }
+          break;
+        }
+
+        case "S": {
+          let sep = 0;
+          while (sep < frame.payload.byteLength && frame.payload[sep] !== 0) sep++;
+          const k = textDecoder.decode(frame.payload.subarray(0, sep));
+          const v = textDecoder.decode(
+            frame.payload.subarray(sep + 1, frame.payload.byteLength - 1)
+          );
+          this.serverParameters[k] = v;
+          break;
+        }
+
+        case "K": {
+          const view = new DataView(
+            frame.payload.buffer,
+            frame.payload.byteOffset,
+            frame.payload.byteLength
+          );
+          this.backendProcessId = view.getInt32(0, false);
+          this.backendSecretKey = view.getInt32(4, false);
+          break;
+        }
+
+        case "Z": {
+          return;
+        }
+
+        case "E": {
+          const errFields = parseErrorFields(frame.payload);
+          throw new Error(
+            `Postgres connection error (${errFields.C ?? "UNKNOWN"}): ${errFields.M ?? "Unknown error"}`
+          );
+        }
+
+        case "N": {
+          break;
+        }
+      }
+    }
+  }
+
+  /**
+   * Executes a SQL statement using the Simple Query (`'Q'`) protocol.
+   */
+  async query(sql: string): Promise<PgQueryResult[]> {
+    const queryBytes = textEncoder.encode(`${sql}\0`);
+    await this.writeRaw(buildFrontendMessage("Q", queryBytes));
+    return this.collectQueryResults();
+  }
+
+  /**
+   * Executes a parameterized SQL statement (`$1`, `$2`, ...) using PostgreSQL v3 Extended Query protocol.
+   */
+  async queryParams(sql: string, params: unknown[]): Promise<PgQueryResult[]> {
+    if (params.length === 0) {
+      return this.query(sql);
+    }
+
+    const pipeline = concatUint8Arrays([
+      buildParseMessage(sql),
+      buildBindMessage(params),
+      buildDescribePortalMessage(),
+      buildExecuteMessage(),
+      buildSyncMessage(),
+    ]);
+    await this.writeRaw(pipeline);
+    return this.collectQueryResults();
+  }
+
+  private async collectQueryResults(): Promise<PgQueryResult[]> {
+    const results: PgQueryResult[] = [];
+    let currentFields: PgFieldDesc[] = [];
+    let currentRows: Array<Record<string, string | null>> = [];
+    let pendingError: Error | null = null;
+
+    while (true) {
+      const frame = await this.requireFrames().nextFrame();
+
+      switch (frame.type) {
+        case "1": // ParseComplete
+        case "2": // BindComplete
+        case "3": // CloseComplete
+        case "n": // NoData
+        case "N": // NoticeResponse
+        case "S": // ParameterStatus
+          break;
+
+        case "T": {
+          const view = new DataView(
+            frame.payload.buffer,
+            frame.payload.byteOffset,
+            frame.payload.byteLength
+          );
+          const numFields = view.getInt16(0, false);
+          let pos = 2;
+          currentFields = [];
+          currentRows = [];
+          for (let i = 0; i < numFields; i++) {
+            let nameEnd = pos;
+            while (
+              nameEnd < frame.payload.byteLength &&
+              frame.payload[nameEnd] !== 0
+            ) {
+              nameEnd++;
+            }
+            const name = textDecoder.decode(frame.payload.subarray(pos, nameEnd));
+            pos = nameEnd + 1;
+            const tableOid = view.getInt32(pos, false);
+            const columnAttrNumber = view.getInt16(pos + 4, false);
+            const typeOid = view.getInt32(pos + 6, false);
+            const typeSize = view.getInt16(pos + 10, false);
+            const typeMod = view.getInt32(pos + 12, false);
+            const formatCode = view.getInt16(pos + 16, false);
+            pos += 18;
+            currentFields.push({
+              name,
+              tableOid,
+              columnAttrNumber,
+              typeOid,
+              typeSize,
+              typeMod,
+              formatCode,
+            });
+          }
+          break;
+        }
+
+        case "D": {
+          const view = new DataView(
+            frame.payload.buffer,
+            frame.payload.byteOffset,
+            frame.payload.byteLength
+          );
+          const numCols = view.getInt16(0, false);
+          let pos = 2;
+          const row: Record<string, string | null> = {};
+          for (let i = 0; i < numCols; i++) {
+            const len = view.getInt32(pos, false);
+            pos += 4;
+            const fieldName = currentFields[i]?.name ?? `col_${i}`;
+            if (len === -1) {
+              row[fieldName] = null;
+            } else {
+              row[fieldName] = textDecoder.decode(
+                frame.payload.subarray(pos, pos + len)
+              );
+              pos += len;
+            }
+          }
+          currentRows.push(row);
+          break;
+        }
+
+        case "C": {
+          const tag = textDecoder.decode(
+            frame.payload.subarray(0, frame.payload.byteLength - 1)
+          );
+          results.push({
+            fields: currentFields,
+            rows: currentRows,
+            commandTag: tag,
+          });
+          currentFields = [];
+          currentRows = [];
+          break;
+        }
+
+        case "I": {
+          results.push({ fields: [], rows: [], commandTag: "" });
+          break;
+        }
+
+        case "E": {
+          const errFields = parseErrorFields(frame.payload);
+          pendingError = new PostgresQueryError(errFields);
+          break;
+        }
+
+        case "Z": {
+          if (pendingError) throw pendingError;
+          return results;
+        }
+      }
+    }
+  }
+
+  async applyDisplaySettings(): Promise<void> {
+    for (const stmt of PG_DISPLAY_SETTINGS) {
+      try {
+        await this.query(stmt);
+      } catch {
+        // Ignore if unsupported on mock server
+      }
+    }
+  }
+
+  /**
+   * Starts logical replication (`START_REPLICATION SLOT ... LOGICAL ...`) in CopyBoth mode.
+   */
+  async startLogicalReplication(options: {
+    slotName: string;
+    publicationName: string;
+    startLsn?: bigint;
+    createSlotIfMissing?: boolean;
+    statusIntervalMs?: number;
+    signal?: AbortSignal;
+    seedRelations?: RelationInfo[];
+    onAssemblerReady?: (assembler: PgOutputTransactionAssembler) => void;
+    onTransaction: (tx: CommittedTransaction) => void | Promise<void>;
+    onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
+    onRelation?: (relation: RelationInfo) => void | Promise<void>;
+  }): Promise<void> {
+    await this.applyDisplaySettings();
+
+    if (options.createSlotIfMissing) {
+      try {
+        await this.query(
+          `CREATE_REPLICATION_SLOT "${options.slotName}" LOGICAL pgoutput NOEXPORT_SNAPSHOT`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          !(
+            msg.includes("42710") ||
+            msg.toLowerCase().includes("already exists")
+          )
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    const startLsnStr = formatLsn(options.startLsn ?? 0n);
+    const startSql = `START_REPLICATION SLOT "${options.slotName}" LOGICAL ${startLsnStr} (proto_version '1', publication_names '${options.publicationName}')\0`;
+    await this.writeRaw(buildFrontendMessage("Q", textEncoder.encode(startSql)));
+
+    while (true) {
+      const frame = await this.requireFrames().nextFrame();
+      if (frame.type === "W") {
+        break;
+      }
+      if (frame.type === "E") {
+        const errFields = parseErrorFields(frame.payload);
+        throw new Error(
+          `START_REPLICATION failed (${errFields.C ?? "UNKNOWN"}): ${errFields.M ?? "Unknown error"}`
+        );
+      }
+    }
+
+    const assembler = new PgOutputTransactionAssembler({
+      onTransaction: options.onTransaction,
+      onSchemaChange: options.onSchemaChange,
+      onRelation: options.onRelation,
+    });
+    if (options.seedRelations) {
+      for (const rel of options.seedRelations) {
+        assembler.seedRelation(rel);
+      }
+    }
+    options.onAssemblerReady?.(assembler);
+
+    let lastReceivedLsn = options.startLsn ?? 0n;
+    let lastAppliedLsn = options.startLsn ?? 0n;
+
+    const sendStandbyStatusUpdate = async (replyRequested = false) => {
+      if (!this.socket || this.socket.destroyed) return;
+      const statusBuf = new Uint8Array(1 + 8 + 8 + 8 + 8 + 1);
+      const view = new DataView(statusBuf.buffer);
+      statusBuf[0] = "r".charCodeAt(0);
+      view.setBigUint64(1, lastReceivedLsn, false);
+      view.setBigUint64(9, lastAppliedLsn, false);
+      view.setBigUint64(17, lastAppliedLsn, false);
+      view.setBigInt64(25, unixMsToPgTimestampUs(), false);
+      statusBuf[33] = replyRequested ? 1 : 0;
+      await this.writeRaw(buildFrontendMessage("d", statusBuf));
+    };
+
+    const intervalMs = options.statusIntervalMs ?? 10_000;
+    const statusTimer = setInterval(() => {
+      void sendStandbyStatusUpdate(false).catch(() => {});
+    }, intervalMs);
+    if (typeof statusTimer === "object" && "unref" in statusTimer) {
+      statusTimer.unref();
+    }
+
+    const onAbort = () => {
+      void this.close();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      while (!options.signal?.aborted) {
+        const frame = await this.requireFrames().nextFrame();
+
+        if (frame.type === "d") {
+          const subType = String.fromCharCode(frame.payload[0]!);
+          const view = new DataView(
+            frame.payload.buffer,
+            frame.payload.byteOffset,
+            frame.payload.byteLength
+          );
+
+          if (subType === "w") {
+            const walStart = view.getBigUint64(1, false);
+            const walEnd = view.getBigUint64(9, false);
+            const pgOutputPayload = frame.payload.subarray(25);
+
+            if (walEnd > lastReceivedLsn) {
+              lastReceivedLsn = walEnd;
+            } else if (walStart > lastReceivedLsn) {
+              lastReceivedLsn = walStart;
+            }
+
+            const committed = await assembler.pushBinaryFrame(pgOutputPayload);
+            if (committed) {
+              if (committed.lsn > lastAppliedLsn) {
+                lastAppliedLsn = committed.lsn;
+              }
+              if (lastAppliedLsn > lastReceivedLsn) {
+                lastReceivedLsn = lastAppliedLsn;
+              }
+              await sendStandbyStatusUpdate(false);
+            }
+          } else if (subType === "k") {
+            const walEnd = view.getBigUint64(1, false);
+            const replyRequested = frame.payload[17] === 1;
+            if (walEnd > lastReceivedLsn) {
+              lastReceivedLsn = walEnd;
+            }
+            if (lastAppliedLsn === 0n && walEnd > 0n) {
+              lastAppliedLsn = walEnd;
+            }
+            if (replyRequested) {
+              await sendStandbyStatusUpdate(false);
+            }
+          }
+        } else if (frame.type === "c") {
+          await this.writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
+          break;
+        } else if (frame.type === "E") {
+          const errFields = parseErrorFields(frame.payload);
+          throw new Error(
+            `Replication stream error (${errFields.C ?? "UNKNOWN"}): ${errFields.M ?? "Unknown error"}`
+          );
+        }
+      }
+    } finally {
+      clearInterval(statusTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async close(): Promise<void> {
+    const sock = this.socket;
+    this.socket = null;
+    if (!sock || sock.destroyed) return;
+    try {
+      sock.write(buildFrontendMessage("X", new Uint8Array(0)));
+    } catch {
+      // Ignore write error during teardown
+    }
+    sock.destroy();
+  }
+
+  private requireFrames(): SocketFrameQueue {
+    if (!this.frames) {
+      throw new Error("PostgresWireClient is not connected");
+    }
+    return this.frames;
+  }
+
+  private writeRaw(bytes: Uint8Array): Promise<void> {
+    const sock = this.socket;
+    if (!sock || sock.destroyed) {
+      return Promise.reject(new Error("PostgreSQL socket is not open"));
+    }
+    return new Promise((resolve, reject) => {
+      sock.write(bytes, (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  }
+}
+
+function quoteIdent(ident: string): string {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
+function quoteLiteral(val: string): string {
+  return `'${val.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Extracts ordered `$1..$n` parameter array from a `{ "1": ..., "2": ... }` record.
+ */
+export function buildOrderedParamList(
+  params?: Record<string, unknown>,
+  sql?: string
+): unknown[] {
+  if (!params || Object.keys(params).length === 0) {
+    if (!sql) return [];
+  }
+  let maxIdx = 0;
+  if (params) {
+    for (const key of Object.keys(params)) {
+      const n = Number(key);
+      if (Number.isInteger(n) && n > maxIdx) {
+        maxIdx = n;
+      }
+    }
+  }
+  if (sql) {
+    const placeholderRe = /\$(\d+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = placeholderRe.exec(sql)) !== null) {
+      const n = Number(m[1]);
+      if (n > maxIdx) maxIdx = n;
+    }
+  }
+  const out: unknown[] = [];
+  for (let i = 1; i <= maxIdx; i++) {
+    out.push(params ? (params[String(i)] ?? null) : null);
+  }
+  return out;
+}
+
+/**
+ * Shifts `$1, $2, ...` parameter placeholders outside string/identifier quotes by `offset`.
+ */
+export function shiftSqlPlaceholders(sql: string, offset: number): string {
+  if (offset === 0) return sql;
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    if (ch === "'") {
+      out += ch;
+      i++;
+      while (i < sql.length) {
+        const c = sql[i]!;
+        out += c;
+        i++;
+        if (c === "'") {
+          if (sql[i] === "'") {
+            out += "'";
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < sql.length) {
+        const c = sql[i]!;
+        out += c;
+        i++;
+        if (c === '"') {
+          if (sql[i] === '"') {
+            out += '"';
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    if (ch === "$" && i + 1 < sql.length && /\d/.test(sql[i + 1]!)) {
+      let j = i + 1;
+      while (j < sql.length && /\d/.test(sql[j]!)) j++;
+      const num = Number(sql.slice(i + 1, j));
+      out += `$${num + offset}`;
+      i = j;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * SnapshotProvider backed by a PostgreSQL TCP wire connection.
+ * Runs consistent `REPEATABLE READ` queries and introspects catalog metadata.
+ */
+export class PostgresSnapshotProvider implements SnapshotProvider {
+  private readonly databaseUrl: string;
+  private readonly streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
+
+  constructor(
+    databaseUrl: string,
+    streamFactory?: () => PgTransportStream | Promise<PgTransportStream>
+  ) {
+    this.databaseUrl = databaseUrl;
+    this.streamFactory = streamFactory;
+  }
+
+  async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
+    const client = PostgresWireClient.fromUrl(
+      this.databaseUrl,
+      false,
+      this.streamFactory
+    );
+    await client.connect();
+    try {
+      const relation = await this.fetchRelationMetadata(
+        client,
+        def.schema,
+        def.table
+      );
+      if (!relation) {
+        throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
+      }
+
+      await client.applyDisplaySettings();
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+
+      const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+
+      let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
+      let bindParams: unknown[] = [];
+      if (def.where) {
+        selectSql += ` WHERE ${def.where}`;
+        bindParams = buildOrderedParamList(def.params, def.where);
+      }
+
+      const dataRes = await client.queryParams(selectSql, bindParams);
+      await client.query("COMMIT");
+
+      const rows = this.normalizeResultRows(relation, dataRes[0]?.rows ?? []);
+      return { relation, lsn, pgSnapshot, rows };
+    } finally {
+      await client.close();
+    }
+  }
+
+  async querySubsetSnapshot(
+    def: ShapeDefinition,
+    subset: SubsetParams
+  ): Promise<SubsetSnapshotResult> {
+    const client = PostgresWireClient.fromUrl(
+      this.databaseUrl,
+      false,
+      this.streamFactory
+    );
+    await client.connect();
+    try {
+      const relation = await this.fetchRelationMetadata(
+        client,
+        def.schema,
+        def.table
+      );
+      if (!relation) {
+        throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
+      }
+
+      await client.applyDisplaySettings();
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+
+      const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+
+      const baseParams = def.where
+        ? buildOrderedParamList(def.params, def.where)
+        : [];
+      const subsetParams = subset.where
+        ? buildOrderedParamList(subset.params, subset.where)
+        : [];
+
+      const whereParts: string[] = [];
+      if (def.where) {
+        whereParts.push(`(${def.where})`);
+      }
+      if (subset.where) {
+        const shifted = shiftSqlPlaceholders(subset.where, baseParams.length);
+        whereParts.push(`(${shifted})`);
+      }
+
+      let sql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
+      if (whereParts.length > 0) {
+        sql += ` WHERE ${whereParts.join(" AND ")}`;
+      }
+      if (subset.orderBy) {
+        sql += ` ORDER BY ${subset.orderBy}`;
+      }
+      if (subset.limit !== undefined) {
+        sql += ` LIMIT ${Math.floor(subset.limit)}`;
+      }
+      if (subset.offset !== undefined) {
+        sql += ` OFFSET ${Math.floor(subset.offset)}`;
+      }
+
+      const allParams = [...baseParams, ...subsetParams];
+      const dataRes = await client.queryParams(sql, allParams);
+      await client.query("COMMIT");
+
+      const rows = this.normalizeResultRows(relation, dataRes[0]?.rows ?? []);
+      return {
+        relation,
+        lsn,
+        pgSnapshot: pgSnapshot ?? { xmin: 0n, xmax: 0n, xipList: [] },
+        rows,
+      };
+    } finally {
+      await client.close();
+    }
+  }
+
+  async queryRows(
+    schema: string,
+    table: string,
+    whereClause?: string,
+    params?: unknown[]
+  ): Promise<{
+    relation: RelationInfo;
+    lsn: bigint;
+    pgSnapshot: PgSnapshot;
+    rows: RowData[];
+  }> {
+    const client = PostgresWireClient.fromUrl(
+      this.databaseUrl,
+      false,
+      this.streamFactory
+    );
+    await client.connect();
+    try {
+      const relation = await this.fetchRelationMetadata(client, schema, table);
+      if (!relation) {
+        throw new Error(`Relation "${schema}"."${table}" does not exist`);
+      }
+
+      await client.applyDisplaySettings();
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+
+      let sql = `SELECT * FROM ${quoteIdent(schema)}.${quoteIdent(table)}`;
+      if (whereClause) {
+        sql += ` WHERE ${whereClause}`;
+      }
+      const dataRes = await client.queryParams(sql, params ?? []);
+      await client.query("COMMIT");
+
+      const rows = this.normalizeResultRows(relation, dataRes[0]?.rows ?? []);
+      return {
+        relation,
+        lsn,
+        pgSnapshot: pgSnapshot ?? { xmin: 0n, xmax: 0n, xipList: [] },
+        rows,
+      };
+    } finally {
+      await client.close();
+    }
+  }
+
+  async getRelationInfo(
+    schema: string,
+    table: string
+  ): Promise<RelationInfo | null> {
+    const client = PostgresWireClient.fromUrl(
+      this.databaseUrl,
+      false,
+      this.streamFactory
+    );
+    await client.connect();
+    try {
+      return await this.fetchRelationMetadata(client, schema, table);
+    } finally {
+      await client.close();
+    }
+  }
+
+  async getRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
+    const client = PostgresWireClient.fromUrl(
+      this.databaseUrl,
+      false,
+      this.streamFactory
+    );
+    await client.connect();
+    try {
+      const relSql = `
+        SELECT c.oid, n.nspname AS schema_name, c.relname AS rel_name, c.relreplident, c.relkind
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.oid = ${Math.floor(oid)}
+          AND c.relkind IN ('r', 'p')
+      `;
+      const relRes = await client.query(relSql);
+      const relRow = relRes[0]?.rows[0];
+      if (!relRow || !relRow.schema_name || !relRow.rel_name) return null;
+      return await this.fetchRelationMetadata(
+        client,
+        relRow.schema_name,
+        relRow.rel_name
+      );
+    } finally {
+      await client.close();
+    }
+  }
+
+  private async captureSnapshotContext(
+    client: PostgresWireClient
+  ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
+    const res = await client.query(
+      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot"
+    );
+    const row = res[0]?.rows[0];
+    const lsn = parseLsn(row?.lsn ?? "0/0");
+    const snapStr = row?.snapshot ?? null;
+    const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
+    return { lsn, pgSnapshot };
+  }
+
+  private normalizeResultRows(
+    relation: RelationInfo,
+    rawRows: Array<Record<string, string | null>>
+  ): RowData[] {
+    return rawRows.map((raw) => {
+      const normalized: RowData = {};
+      for (const col of relation.columns) {
+        const v = raw[col.name] ?? null;
+        normalized[col.name] = normalizeWireValue(
+          v,
+          col.typeName,
+          col.dimensions ?? 0
+        );
+      }
+      return normalized;
+    });
+  }
+
+  private async fetchRelationMetadata(
+    client: PostgresWireClient,
+    schema: string,
+    table: string
+  ): Promise<RelationInfo | null> {
+    const relSql = `
+      SELECT c.oid, c.relreplident, c.relkind
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = ${quoteLiteral(schema)}
+        AND c.relname = ${quoteLiteral(table)}
+        AND c.relkind IN ('r', 'p')
+    `;
+    const relRes = await client.query(relSql);
+    const relRow = relRes[0]?.rows[0];
+    if (!relRow) return null;
+
+    const oid = Number(relRow.oid ?? "0");
+    const replChar = relRow.relreplident ?? "d";
+    const replicaIdentity =
+      replChar === "d" || replChar === "n" || replChar === "f" || replChar === "i"
+        ? replChar
+        : "d";
+    const relkindChar = relRow.relkind;
+    const relkind =
+      relkindChar === "p" || relkindChar === "r" ? relkindChar : undefined;
+
+    const colSql = `
+      SELECT
+        a.attname AS name,
+        a.atttypid AS type_oid,
+        a.atttypmod AS type_mod,
+        a.attnotnull AS not_null,
+        a.attndims AS dims,
+        COALESCE(i.indisprimary, false) AS is_pk,
+        array_position(i.indkey, a.attnum) AS pk_pos,
+        t.typname AS type_name,
+        t.typtype AS typtype,
+        t.typnamespace AS typnamespace,
+        t.typcategory AS typcategory,
+        et.typname AS elem_type_name,
+        et.typtype AS elem_typtype,
+        et.typnamespace AS elem_typnamespace
+      FROM pg_attribute a
+      JOIN pg_type t ON t.oid = a.atttypid
+      LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
+      LEFT JOIN pg_index i
+        ON i.indrelid = a.attrelid
+        AND i.indisprimary = true
+        AND a.attnum = ANY(i.indkey)
+      WHERE a.attrelid = ${oid}
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+      ORDER BY a.attnum ASC
+    `;
+    const colRes = await client.query(colSql);
+    const colRows = colRes[0]?.rows ?? [];
+
+    let fallbackPkIndex = 0;
+    const columns: RelationColumn[] = colRows.map((r) => {
+      const typeOid = Number(r.type_oid ?? "25");
+      const typeMod = Number(r.type_mod ?? "-1");
+      const isKey = r.is_pk === "t" || r.is_pk === "true";
+      const notNull = r.not_null === "t" || r.not_null === "true";
+
+      let typeName: string;
+      let dims: number;
+      let isBuiltinType: boolean;
+
+      if (r.type_name) {
+        const isArray = r.typcategory === "A" && Boolean(r.elem_type_name);
+        typeName = isArray ? r.elem_type_name! : r.type_name;
+        const baseNamespace = Number(
+          (isArray ? r.elem_typnamespace : r.typnamespace) ?? "11"
+        );
+        const baseTyptype =
+          (isArray ? r.elem_typtype : r.typtype) ?? "b";
+        isBuiltinType = baseNamespace === 11 && baseTyptype === "b";
+        const attDims = Number(r.dims ?? "0");
+        dims = isArray ? Math.max(1, attDims) : 0;
+      } else {
+        const resolved = resolvePgTypeOid(typeOid);
+        typeName = resolved.typeName;
+        dims = Math.max(resolved.dimensions, Number(r.dims ?? "0"));
+        isBuiltinType = resolved.isBuiltin;
+      }
+
+      const col: RelationColumn = {
+        name: r.name ?? "",
+        typeOid,
+        typeName,
+        typeMod,
+        isKey,
+        notNull,
+        dimensions: dims,
+        isBuiltinType,
+      };
+      if (isKey) {
+        col.pkIndex =
+          r.pk_pos !== null && r.pk_pos !== undefined
+            ? Math.max(0, Number(r.pk_pos) - 1)
+            : fallbackPkIndex++;
+      }
+      return col;
+    });
+
+    // Introspect partition parent / children if any
+    let parent: { schema: string; table: string; oid?: number } | undefined;
+    let children: Array<{ schema: string; table: string; oid?: number }> | undefined;
+
+    try {
+      const inhSql = `
+        WITH RECURSIVE
+        parents AS (
+          SELECT p.oid, pn.nspname AS schema_name, p.relname AS rel_name, p.relispartition
+          FROM pg_inherits inh
+          JOIN pg_class p ON p.oid = inh.inhparent
+          JOIN pg_namespace pn ON pn.oid = p.relnamespace
+          WHERE inh.inhrelid = ${oid}
+          UNION ALL
+          SELECT gp.oid, gpn.nspname AS schema_name, gp.relname AS rel_name, gp.relispartition
+          FROM parents cur
+          JOIN pg_inherits inh ON inh.inhrelid = cur.oid
+          JOIN pg_class gp ON gp.oid = inh.inhparent
+          JOIN pg_namespace gpn ON gpn.oid = gp.relnamespace
+        )
+        SELECT oid, schema_name, rel_name FROM parents WHERE NOT relispartition LIMIT 1
+      `;
+      const parentRes = await client.query(inhSql);
+      const pRow = parentRes[0]?.rows[0];
+      if (pRow?.schema_name && pRow?.rel_name) {
+        parent = {
+          schema: pRow.schema_name,
+          table: pRow.rel_name,
+          oid: pRow.oid ? Number(pRow.oid) : undefined,
+        };
+      }
+
+      if (relkind === "p") {
+        const childSql = `
+          WITH RECURSIVE
+          descendants AS (
+            SELECT c.oid, cn.nspname AS schema_name, c.relname AS rel_name
+            FROM pg_inherits inh
+            JOIN pg_class c ON c.oid = inh.inhrelid
+            JOIN pg_namespace cn ON cn.oid = c.relnamespace
+            WHERE inh.inhparent = ${oid}
+            UNION ALL
+            SELECT gc.oid, gcn.nspname AS schema_name, gc.relname AS rel_name
+            FROM descendants cur
+            JOIN pg_inherits inh ON inh.inhparent = cur.oid
+            JOIN pg_class gc ON gc.oid = inh.inhrelid
+            JOIN pg_namespace gcn ON gcn.oid = gc.relnamespace
+          )
+          SELECT oid, schema_name, rel_name FROM descendants
+        `;
+        const childRes = await client.query(childSql);
+        const cRows = childRes[0]?.rows ?? [];
+        children = cRows
+          .filter((cr) => cr.schema_name && cr.rel_name)
+          .map((cr) => ({
+            schema: cr.schema_name!,
+            table: cr.rel_name!,
+            oid: cr.oid ? Number(cr.oid) : undefined,
+          }));
+      }
+    } catch {
+      // Ignore if pg_inherits is unsupported on mock server
+    }
+
+    return {
+      oid,
+      schema,
+      table,
+      replicaIdentity,
+      relkind,
+      parent,
+      children,
+      columns,
+    };
+  }
+}

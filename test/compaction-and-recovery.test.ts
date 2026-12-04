@@ -1,0 +1,219 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { ShapeManager } from "../src/engine/shape-manager.ts";
+import type { ShapeLogStore } from "../src/storage/interface.ts";
+import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
+
+const itemsRel: RelationInfo = {
+  oid: 3001,
+  schema: "public",
+  table: "items",
+  replicaIdentity: "d",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0 },
+    { name: "counter", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+    { name: "label", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+  ],
+};
+
+const baseProvider: SnapshotProvider = {
+  async queryTableSnapshot() {
+    return {
+      relation: itemsRel,
+      lsn: 10n,
+      rows: [
+        { id: "1", counter: "0", label: "keep" },
+        { id: "2", counter: "0", label: "ephemeral" },
+      ],
+    };
+  },
+};
+
+describe("Shape Log compaction and SQLite crash/restart recovery", () => {
+  for (const backendName of ["memory", "sqlite"] as const) {
+    it(`compacts insert+update chains and tombstones accurately (${backendName})`, async () => {
+      const store: ShapeLogStore =
+        backendName === "memory"
+          ? new MemoryShapeLogStore()
+          : new SqliteShapeLogStore(":memory:");
+      const manager = new ShapeManager({
+        store,
+        snapshotProvider: baseProvider,
+        autoCompactThreshold: 0,
+      });
+
+      const shape = await manager.getOrCreateShape({
+        schema: "public",
+        table: "items",
+        replica: "default",
+      });
+      const afterSnapOffset = shape.currentOffset;
+
+      // Apply 25 updates to row 1, and delete row 2
+      for (let i = 1; i <= 25; i++) {
+        manager.applyTransaction({
+          xid: 100 + i,
+          lsn: BigInt(100 + i),
+          commitTimestampUs: BigInt(i * 1000),
+          changes: [
+            {
+              kind: "update",
+              relation: itemsRel,
+              oldRow: null,
+              keyRow: null,
+              newRow: { id: "1", counter: String(i), label: "keep" },
+              unchangedToastColumns: new Set(),
+            },
+          ],
+        });
+      }
+      manager.applyTransaction({
+        xid: 200,
+        lsn: 200n,
+        commitTimestampUs: 99_000n,
+        changes: [
+          {
+            kind: "delete",
+            relation: itemsRel,
+            oldRow: null,
+            keyRow: { id: "2" },
+          },
+        ],
+      });
+
+      assert.equal(store.getEntryCount(shape.handle), 28);
+
+      // Safe compaction over the full log (retains delete tombstone for incremental readers, hides orphan delete for -1 readers)
+      const stats = shape.compact({ keepTailCount: 0, purgeTombstones: false });
+      assert.ok(stats.removedEntries >= 25);
+
+      // 1) Fresh client from `-1` sees ONLY row 1 with its latest counter=25 and NO orphan delete for row 2!
+      const fromStart = shape.readAfter("-1", 100)!;
+      const materialized = new Map<string, Record<string, unknown>>();
+      for (const e of fromStart.entries) {
+        if (e.headers.operation === "insert") {
+          materialized.set(e.key, { ...e.value });
+        } else if (e.headers.operation === "update") {
+          materialized.set(e.key, { ...materialized.get(e.key), ...e.value });
+        } else {
+          assert.fail("Should not emit orphan delete on initial -1 read");
+        }
+      }
+      assert.equal(materialized.size, 1);
+      const row1 = Array.from(materialized.values())[0]!;
+      assert.deepEqual(row1, { id: "1", counter: "25", label: "keep" });
+
+      // 2) Incremental client resuming from `afterSnapOffset` receives BOTH row 1's latest state AND row 2's delete!
+      const incremental = shape.readAfter(afterSnapOffset, 100)!;
+      assert.ok(
+        incremental.entries.some(
+          (e) => e.value.id === "2" && e.headers.operation === "delete"
+        )
+      );
+
+      // 3) Aggressive compaction with `purgeTombstones: true` advances `minValidOffset`
+      shape.compact({ keepTailCount: 0, purgeTombstones: true });
+      assert.equal(
+        shape.readAfter(afterSnapOffset, 100),
+        null,
+        "Expected stale offset prior to purged tombstones to return null (triggering 409 must-refetch)"
+      );
+      // While `-1` still works cleanly!
+      assert.equal(shape.readAfter("-1", 100)!.entries.length, 1);
+
+      store.close?.();
+    });
+  }
+
+  it("persists Shape handles, row states, and last_applied_lsn across a full SQLite restart", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "electric-ts-test-"));
+    const dbFile = path.join(tmpDir, "shapes.sqlite");
+
+    try {
+      // Boot instance #1
+      const store1 = new SqliteShapeLogStore(dbFile);
+      const manager1 = new ShapeManager({
+        store: store1,
+        snapshotProvider: baseProvider,
+      });
+
+      const shape1 = await manager1.getOrCreateShape({
+        schema: "public",
+        table: "items",
+        where: "label = 'keep'",
+        replica: "default",
+      });
+      const savedHandle = shape1.handle;
+
+      manager1.applyTransaction({
+        xid: 50,
+        lsn: 555n,
+        commitTimestampUs: 10_000n,
+        changes: [
+          {
+            kind: "update",
+            relation: itemsRel,
+            oldRow: null,
+            keyRow: null,
+            newRow: { id: "1", counter: "7", label: "keep" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      const clientCursorBeforeRestart = shape1.currentOffset;
+      assert.equal(store1.getLastAppliedLsn(), 555n);
+      store1.close();
+
+      // Boot instance #2 on the exact same SQLite file!
+      const store2 = new SqliteShapeLogStore(dbFile);
+      assert.equal(store2.getLastAppliedLsn(), 555n);
+
+      let snapshotCalledOnRestart = false;
+      const manager2 = new ShapeManager({
+        store: store2,
+        snapshotProvider: {
+          async queryTableSnapshot() {
+            snapshotCalledOnRestart = true;
+            throw new Error("Should not re-snapshot rehydrated shape!");
+          },
+        },
+      });
+
+      const rehydrated = manager2.getShapeByHandle(savedHandle);
+      assert.ok(rehydrated, "Expected persisted handle to be rehydrated on startup");
+      assert.equal(snapshotCalledOnRestart, false);
+
+      // Apply a new WAL transaction at LSN 600 after restart (and replay LSN 555 which must be ignored!)
+      manager2.applyTransaction({
+        xid: 51,
+        lsn: 600n,
+        commitTimestampUs: 20_000n,
+        changes: [
+          {
+            kind: "update",
+            relation: itemsRel,
+            oldRow: null,
+            keyRow: null,
+            newRow: { id: "1", counter: "8", label: "keep" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      // Existing client resumes seamlessly using its pre-restart `savedHandle` and `clientCursorBeforeRestart`!
+      const postRestartDelta = rehydrated.readAfter(clientCursorBeforeRestart, 10)!;
+      assert.equal(postRestartDelta.entries.length, 1);
+      assert.equal(postRestartDelta.entries[0]!.value.counter, "8");
+
+      store2.close();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

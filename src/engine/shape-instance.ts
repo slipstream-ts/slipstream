@@ -1,0 +1,1379 @@
+/**
+ * `ShapeInstance`: Manages the lifecycle, initial snapshot, `xmin`/`xmax`/`xip_list`
+ * transaction visibility filtering, byte-size chunking, WAL delta application,
+ * `UPDATE` move-in / move-out transitions, subquery `tags` / `removed_tags` / `active_conditions`,
+ * column projection, `replica` modes, and live waiter notifications for a single Shape handle.
+ */
+
+import { randomInt } from "node:crypto";
+import {
+  compareOffsets,
+  formatOffset,
+  parseConcreteOffset,
+  type ShapeLogOffset,
+} from "../offset.ts";
+import { formatPgSnapshotWire, isVisibleInSnapshot } from "../pg/xid.ts";
+import type {
+  CompactionOptions,
+  CompactionStats,
+  ReadLogResult,
+  RowStateMutation,
+  ShapeLogStore,
+  StoredLogEntry,
+} from "../storage/interface.ts";
+import type {
+  ChangeMessage,
+  CommittedTransaction,
+  ControlMessage,
+  EventMessage,
+  PgSnapshot,
+  RelationInfo,
+  RowData,
+  ShapeDefinition,
+  ShapeSchema,
+  TableSnapshot,
+  WalChange,
+} from "../types.ts";
+import {
+  compileWhereClause,
+  encodeSubqueryTupleKey,
+  type CompiledWhereFilter,
+} from "../where/evaluator.ts";
+import {
+  buildRowKey,
+  buildShapeSchema,
+  getEffectiveKeyColumns,
+  resolveProjectedColumns,
+} from "./key.ts";
+import {
+  buildMoveOutPatterns,
+  compileSubqueryPlan,
+  computeRowSubqueryMetadata,
+  type CompiledSubqueryPlan,
+} from "./subquery-tags.ts";
+
+export type WaitResult = "changes" | "invalidated" | "timeout" | "aborted";
+
+interface LiveWaiter {
+  afterOffset: string;
+  resolve: (res: WaitResult) => void;
+}
+
+export interface SubqueryProjectionSubscriber {
+  columns: string[];
+  lastSet: Set<string>;
+  onChange: (
+    added: Set<string>,
+    removed: Set<string>,
+    txContext: { lsn: bigint; xid: number }
+  ) => void | Promise<void>;
+}
+
+export class ShapeInstance {
+  public readonly handle: string;
+  public readonly shapeKey: string;
+  public readonly definition: ShapeDefinition;
+  public readonly whereFilter: CompiledWhereFilter | null;
+  public readonly subqueryPlan: CompiledSubqueryPlan | null;
+  public readonly chunkBytesThreshold?: number;
+  public readonly stackId: string;
+
+  private relation!: RelationInfo;
+  private projectedColumns: Set<string> | null = null;
+  private schema!: ShapeSchema;
+  private snapshotLsn = 0n;
+  private pgSnapshot?: PgSnapshot;
+  private snapshotEndOffset: ShapeLogOffset = "0_0";
+  private latestOffset: ShapeLogOffset = "0_0";
+  private globalLastSeenLsn = 0n;
+  private syntheticTxCounter = 1n;
+  private initialized = false;
+  private invalidated = false;
+  private replacementHandle: string | null = null;
+  private readonly waiters = new Set<LiveWaiter>();
+
+  private readonly subqueryValues = new Map<number, Set<string>>();
+  private readonly subqueryHandles = new Map<number, string>();
+  private readonly projectionSubscribers = new Set<SubqueryProjectionSubscriber>();
+
+  public onRowMembershipChange?: (
+    rowKey: string,
+    member: boolean,
+    instance: ShapeInstance
+  ) => void;
+
+  private readonly store: ShapeLogStore;
+
+  constructor(options: {
+    handle: string;
+    shapeKey: string;
+    definition: ShapeDefinition;
+    store: ShapeLogStore;
+    chunkBytesThreshold?: number;
+    stackId?: string;
+  }) {
+    this.handle = options.handle;
+    this.shapeKey = options.shapeKey;
+    this.definition = options.definition;
+    this.store = options.store;
+    this.chunkBytesThreshold = options.chunkBytesThreshold;
+    this.stackId = options.stackId ?? "electric-ts";
+    this.whereFilter = options.definition.where
+      ? compileWhereClause(options.definition.where, options.definition.params)
+      : null;
+    this.subqueryPlan =
+      this.whereFilter && this.whereFilter.subqueries.length > 0
+        ? compileSubqueryPlan(this.whereFilter.ast, this.stackId)
+        : null;
+  }
+
+  get isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  get isInvalidated(): boolean {
+    return this.invalidated;
+  }
+
+  get nextHandleAfterInvalidation(): string | null {
+    return this.replacementHandle;
+  }
+
+  get currentOffset(): ShapeLogOffset {
+    return this.latestOffset;
+  }
+
+  get initialSnapshotEndOffset(): ShapeLogOffset {
+    return this.snapshotEndOffset;
+  }
+
+  get currentPgSnapshot(): PgSnapshot | undefined {
+    return this.pgSnapshot;
+  }
+
+  get currentSchema(): ShapeSchema {
+    return this.schema;
+  }
+
+  get currentRelation(): RelationInfo {
+    return this.relation;
+  }
+
+  get lastSeenLsn(): bigint {
+    return this.globalLastSeenLsn;
+  }
+
+  get lastSeenLsnString(): string {
+    return this.globalLastSeenLsn.toString(10);
+  }
+
+  setSubqueryDependencyState(
+    depIndex: number,
+    depHandle: string,
+    values: Set<string>
+  ): void {
+    this.subqueryHandles.set(depIndex, depHandle);
+    this.subqueryValues.set(depIndex, new Set(values));
+  }
+
+  getSubqueryValuesMap(): ReadonlyMap<number, ReadonlySet<string>> {
+    return this.subqueryValues;
+  }
+
+  /**
+   * Computes projected key strings (`encodeSubqueryTupleKey`) across all current rows in this Shape.
+   */
+  computeProjectedValueSet(columns: string[]): Set<string> {
+    const out = new Set<string>();
+    const rows = this.store.getAllRowStates(this.handle);
+    for (const row of rows.values()) {
+      const vals = columns.map((c) => row[c]);
+      out.add(encodeSubqueryTupleKey(vals));
+    }
+    return out;
+  }
+
+  subscribeProjectedValues(
+    columns: string[],
+    onChange: SubqueryProjectionSubscriber["onChange"]
+  ): () => void {
+    const sub: SubqueryProjectionSubscriber = {
+      columns,
+      lastSet: this.computeProjectedValueSet(columns),
+      onChange,
+    };
+    this.projectionSubscribers.add(sub);
+    return () => {
+      this.projectionSubscribers.delete(sub);
+    };
+  }
+
+  private async notifyProjectionSubscribers(txContext: {
+    lsn: bigint;
+    xid: number;
+  }): Promise<void> {
+    if (this.projectionSubscribers.size === 0) return;
+    for (const sub of Array.from(this.projectionSubscribers)) {
+      const nextSet = this.computeProjectedValueSet(sub.columns);
+      const added = new Set<string>();
+      const removed = new Set<string>();
+      for (const v of nextSet) {
+        if (!sub.lastSet.has(v)) added.add(v);
+      }
+      for (const v of sub.lastSet) {
+        if (!nextSet.has(v)) removed.add(v);
+      }
+      sub.lastSet = nextSet;
+      if (added.size > 0 || removed.size > 0) {
+        await sub.onChange(added, removed, txContext);
+      }
+    }
+  }
+
+  /**
+   * Initializes this Shape Log from a consistent Postgres `TableSnapshot`.
+   */
+  seedFromSnapshot(snapshot: TableSnapshot): void {
+    this.relation = snapshot.relation;
+    this.projectedColumns = resolveProjectedColumns(
+      snapshot.relation,
+      this.definition.columns
+    );
+    this.schema = buildShapeSchema(snapshot.relation, this.projectedColumns);
+    this.snapshotLsn = snapshot.lsn;
+    this.pgSnapshot = snapshot.pgSnapshot;
+    this.globalLastSeenLsn = snapshot.lsn;
+
+    const entries: StoredLogEntry[] = [];
+    const rowMutations: RowStateMutation[] = [];
+    let opIdx = 0;
+
+    for (const fullRow of snapshot.rows) {
+      if (
+        this.whereFilter &&
+        !this.whereFilter.evaluate(fullRow, this.relation, this.subqueryValues)
+      ) {
+        continue;
+      }
+      const key = buildRowKey(this.relation, fullRow);
+      const offset = formatOffset(0n, opIdx);
+      const projectedValue = this.projectRow(fullRow);
+
+      const message: ChangeMessage = {
+        key,
+        value: projectedValue,
+        headers: {
+          operation: "insert",
+          relation: [this.relation.schema, this.relation.table],
+        },
+        offset,
+      };
+      this.attachSubqueryInsertHeaders(message, fullRow);
+
+      entries.push({
+        txOffset: 0n,
+        opOffset: opIdx,
+        offset,
+        key,
+        operation: "insert",
+        message,
+      });
+      rowMutations.push({ kind: "upsert", key, row: fullRow });
+      this.onRowMembershipChange?.(key, true, this);
+      opIdx++;
+    }
+
+    if (this.pgSnapshot) {
+      const endOpIdx = Math.max(0, opIdx - 1);
+      const endOffset = formatOffset(0n, endOpIdx);
+      const snapWire = formatPgSnapshotWire(this.pgSnapshot);
+      const snapEndMsg: ControlMessage = {
+        headers: {
+          control: "snapshot-end",
+          ...snapWire,
+        },
+        offset: endOffset,
+      };
+      entries.push({
+        txOffset: 0n,
+        opOffset: endOpIdx,
+        offset: endOffset,
+        key: "__control:snapshot-end",
+        operation: "control",
+        message: snapEndMsg,
+      });
+    }
+
+    const initialLatestOffset: ShapeLogOffset =
+      entries.length > 0 ? entries[entries.length - 1]!.offset : "0_0";
+    this.snapshotEndOffset = initialLatestOffset;
+    this.latestOffset = initialLatestOffset;
+
+    this.store.initShape({
+      handle: this.handle,
+      shapeKey: this.shapeKey,
+      definition: this.definition,
+      relation: this.relation,
+      schema: this.schema,
+      snapshotLsn: this.snapshotLsn,
+      pgSnapshot: this.pgSnapshot,
+      snapshotEndOffset: this.snapshotEndOffset,
+      chunkBytesThreshold: this.chunkBytesThreshold,
+      latestOffset: initialLatestOffset,
+      minValidOffset: "-1",
+      createdAtMs: Date.now(),
+    });
+
+    if (entries.length > 0) {
+      this.store.appendBatch(
+        this.handle,
+        entries,
+        rowMutations,
+        initialLatestOffset,
+        { forceChunkCheckpoint: true }
+      );
+    }
+
+    this.initialized = true;
+  }
+
+  /**
+   * Rehydrates an already-persisted ShapeInstance from `ShapeLogStore`.
+   */
+  rehydrateFromStore(relation: RelationInfo): boolean {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta) return false;
+    this.relation = relation;
+    this.projectedColumns = resolveProjectedColumns(
+      relation,
+      this.definition.columns
+    );
+    this.schema = meta.schema;
+    this.snapshotLsn = meta.snapshotLsn;
+    this.pgSnapshot = meta.pgSnapshot;
+    this.snapshotEndOffset = meta.snapshotEndOffset ?? meta.latestOffset;
+    this.globalLastSeenLsn = meta.snapshotLsn;
+    this.latestOffset = meta.latestOffset;
+    this.initialized = true;
+
+    if (this.onRowMembershipChange) {
+      for (const rowKey of this.store.getAllRowStates(this.handle).keys()) {
+        this.onRowMembershipChange(rowKey, true, this);
+      }
+    }
+    return true;
+  }
+
+  advanceGlobalLsn(lsn: bigint): void {
+    if (lsn > this.globalLastSeenLsn) {
+      this.globalLastSeenLsn = lsn;
+    }
+  }
+
+  private nextMonotonicTxOffset(candidateLsn: bigint): bigint {
+    const parsedLatest = parseConcreteOffset(this.latestOffset);
+    const minTx = parsedLatest ? parsedLatest.txOffset : 0n;
+    if (candidateLsn > minTx && candidateLsn > 0n) {
+      return candidateLsn;
+    }
+    if (minTx > 0n) {
+      return minTx + 1n;
+    }
+    const base = BigInt(Date.now()) * 1000n + this.syntheticTxCounter++;
+    return base;
+  }
+
+  /**
+   * Applies relevant changes from a committed Postgres WAL transaction.
+   * Uses `pgSnapshot` (`xmin`/`xmax`/`xip_list`) when available, falling back to `lsn <= snapshotLsn`.
+   */
+  applyChanges(
+    tx: CommittedTransaction,
+    changes: WalChange[],
+    startingOpIndex = 0
+  ): { nextOpIndex: number; didMutateRows: boolean } {
+    if (this.invalidated || !this.initialized) {
+      return { nextOpIndex: startingOpIndex, didMutateRows: false };
+    }
+
+    if (this.pgSnapshot && tx.xid > 0) {
+      if (isVisibleInSnapshot(tx.xid, this.pgSnapshot)) {
+        return { nextOpIndex: startingOpIndex, didMutateRows: false };
+      }
+    } else if (tx.lsn > 0n && tx.lsn <= this.snapshotLsn) {
+      return { nextOpIndex: startingOpIndex, didMutateRows: false };
+    }
+
+    if (tx.lsn > this.globalLastSeenLsn) {
+      this.globalLastSeenLsn = tx.lsn;
+    }
+
+    const txOffset = this.nextMonotonicTxOffset(tx.lsn);
+    const entries: StoredLogEntry[] = [];
+    const rowMutations: RowStateMutation[] = [];
+    const batchRowOverlay = new Map<string, RowData | null>();
+    let opIdx = startingOpIndex;
+
+    const getEffectiveRow = (key: string): RowData | null => {
+      if (batchRowOverlay.has(key)) {
+        return batchRowOverlay.get(key) ?? null;
+      }
+      return this.store.getRowState(this.handle, key);
+    };
+
+    // Always use catalog-inspected `this.relation` for PK & type dimensions
+    const rel = this.relation;
+
+    for (const change of changes) {
+      if (change.kind === "truncate") {
+        continue;
+      }
+
+      if (
+        change.relation.schema !== this.definition.schema ||
+        change.relation.table !== this.definition.table
+      ) {
+        continue;
+      }
+
+      if (change.kind === "insert") {
+        const matches = this.whereFilter
+          ? this.whereFilter.evaluate(change.newRow, rel, this.subqueryValues)
+          : true;
+        if (!matches) continue;
+
+        const key = buildRowKey(rel, change.newRow);
+        const pos = opIdx++;
+        const offset = formatOffset(txOffset, pos);
+        const msg: ChangeMessage = {
+          key,
+          value: this.projectRow(change.newRow),
+          headers: {
+            operation: "insert",
+            relation: [rel.schema, rel.table],
+            txids: tx.xid ? [tx.xid] : [],
+            lsn: txOffset.toString(10),
+            op_position: pos,
+          },
+          offset,
+        };
+        this.attachSubqueryInsertHeaders(msg, change.newRow);
+
+        entries.push({
+          txOffset,
+          opOffset: pos,
+          offset,
+          key,
+          operation: "insert",
+          message: msg,
+        });
+        batchRowOverlay.set(key, { ...change.newRow });
+        rowMutations.push({ kind: "upsert", key, row: change.newRow });
+        this.onRowMembershipChange?.(key, true, this);
+      } else if (change.kind === "delete") {
+        const identitySource = change.oldRow ?? change.keyRow;
+        if (!identitySource) continue;
+
+        const key = buildRowKey(rel, identitySource);
+        const priorRow = getEffectiveRow(key);
+        const wasInShape =
+          priorRow !== null ||
+          (change.oldRow !== null &&
+            (this.whereFilter
+              ? this.whereFilter.evaluate(
+                  change.oldRow,
+                  rel,
+                  this.subqueryValues
+                )
+              : true));
+
+        if (!wasInShape) continue;
+
+        const pos = opIdx++;
+        const offset = formatOffset(txOffset, pos);
+        const sourceForDelete = priorRow ?? change.oldRow ?? identitySource;
+        const deleteValue =
+          this.definition.replica === "full"
+            ? this.projectRow(sourceForDelete)
+            : this.extractKeyValues(rel, sourceForDelete);
+
+        const msg: ChangeMessage = {
+          key,
+          value: deleteValue,
+          headers: {
+            operation: "delete",
+            relation: [rel.schema, rel.table],
+            txids: tx.xid ? [tx.xid] : [],
+            lsn: txOffset.toString(10),
+            op_position: pos,
+          },
+          offset,
+        };
+        if (this.subqueryPlan) {
+          const oldMeta = computeRowSubqueryMetadata({
+            plan: this.subqueryPlan,
+            row: sourceForDelete,
+            relation: rel,
+            params: this.definition.params,
+            subqueryValues: this.subqueryValues,
+            depHandles: this.subqueryHandles,
+          });
+          if (oldMeta.tags.length > 0) {
+            msg.headers.tags = oldMeta.tags;
+          }
+        }
+
+        entries.push({
+          txOffset,
+          opOffset: pos,
+          offset,
+          key,
+          operation: "delete",
+          message: msg,
+        });
+        batchRowOverlay.set(key, null);
+        rowMutations.push({ kind: "delete", key });
+        this.onRowMembershipChange?.(key, false, this);
+      } else if (change.kind === "update") {
+        const newKey = buildRowKey(rel, change.newRow);
+        const oldIdentity = change.oldRow ?? change.keyRow;
+        const oldKey = oldIdentity ? buildRowKey(rel, oldIdentity) : newKey;
+
+        if (oldKey !== newKey) {
+          const priorOldRow = getEffectiveRow(oldKey);
+          if (priorOldRow !== null) {
+            const delPos = opIdx++;
+            const delOffset = formatOffset(txOffset, delPos);
+            const delVal =
+              this.definition.replica === "full"
+                ? this.projectRow(priorOldRow)
+                : this.extractKeyValues(rel, priorOldRow);
+            const delMsg: ChangeMessage = {
+              key: oldKey,
+              value: delVal,
+              headers: {
+                operation: "delete",
+                relation: [rel.schema, rel.table],
+                key_change_to: newKey,
+                txids: tx.xid ? [tx.xid] : [],
+                lsn: txOffset.toString(10),
+                op_position: delPos,
+              },
+              offset: delOffset,
+            };
+            this.attachSubqueryInsertHeaders(delMsg, priorOldRow);
+            entries.push({
+              txOffset,
+              opOffset: delPos,
+              offset: delOffset,
+              key: oldKey,
+              operation: "delete",
+              message: delMsg,
+            });
+            batchRowOverlay.set(oldKey, null);
+            rowMutations.push({ kind: "delete", key: oldKey });
+            this.onRowMembershipChange?.(oldKey, false, this);
+          }
+
+          const fullMovedRow: RowData = {
+            ...(priorOldRow ?? {}),
+            ...(change.oldRow ?? {}),
+            ...change.newRow,
+          };
+          const matchesNew = this.whereFilter
+            ? this.whereFilter.evaluate(fullMovedRow, rel, this.subqueryValues)
+            : true;
+          if (matchesNew) {
+            const insPos = opIdx++;
+            const insOffset = formatOffset(txOffset, insPos);
+            const insMsg: ChangeMessage = {
+              key: newKey,
+              value: this.projectRow(fullMovedRow),
+              headers: {
+                operation: "insert",
+                relation: [rel.schema, rel.table],
+                key_change_from: oldKey,
+                txids: tx.xid ? [tx.xid] : [],
+                lsn: txOffset.toString(10),
+                op_position: insPos,
+              },
+              offset: insOffset,
+            };
+            this.attachSubqueryInsertHeaders(insMsg, fullMovedRow);
+            entries.push({
+              txOffset,
+              opOffset: insPos,
+              offset: insOffset,
+              key: newKey,
+              operation: "insert",
+              message: insMsg,
+            });
+            batchRowOverlay.set(newKey, fullMovedRow);
+            rowMutations.push({ kind: "upsert", key: newKey, row: fullMovedRow });
+            this.onRowMembershipChange?.(newKey, true, this);
+          }
+          continue;
+        }
+
+        // Standard same-PK UPDATE
+        const priorRow = getEffectiveRow(newKey);
+        const baselineOld: RowData | null = priorRow ?? change.oldRow;
+        const fullNewRow: RowData = {
+          ...(baselineOld ?? {}),
+          ...change.newRow,
+        };
+
+        const wasInShape =
+          priorRow !== null ||
+          (priorRow === null &&
+            change.oldRow !== null &&
+            (this.whereFilter
+              ? this.whereFilter.evaluate(
+                  change.oldRow,
+                  rel,
+                  this.subqueryValues
+                )
+              : true));
+
+        const isInShape = this.whereFilter
+          ? this.whereFilter.evaluate(fullNewRow, rel, this.subqueryValues)
+          : true;
+
+        if (!wasInShape && !isInShape) {
+          continue;
+        }
+
+        if (!wasInShape && isInShape) {
+          const pos = opIdx++;
+          const offset = formatOffset(txOffset, pos);
+          const insMsg: ChangeMessage = {
+            key: newKey,
+            value: this.projectRow(fullNewRow),
+            headers: {
+              operation: "insert",
+              relation: [rel.schema, rel.table],
+              txids: tx.xid ? [tx.xid] : [],
+              lsn: txOffset.toString(10),
+              op_position: pos,
+            },
+            offset,
+          };
+          this.attachSubqueryInsertHeaders(insMsg, fullNewRow);
+          entries.push({
+            txOffset,
+            opOffset: pos,
+            offset,
+            key: newKey,
+            operation: "insert",
+            message: insMsg,
+          });
+          batchRowOverlay.set(newKey, fullNewRow);
+          rowMutations.push({ kind: "upsert", key: newKey, row: fullNewRow });
+          this.onRowMembershipChange?.(newKey, true, this);
+          continue;
+        }
+
+        if (wasInShape && !isInShape) {
+          const pos = opIdx++;
+          const offset = formatOffset(txOffset, pos);
+          const delValue =
+            this.definition.replica === "full" && baselineOld
+              ? this.projectRow(baselineOld)
+              : this.extractKeyValues(rel, baselineOld ?? fullNewRow);
+          const delMsg: ChangeMessage = {
+            key: newKey,
+            value: delValue,
+            headers: {
+              operation: "delete",
+              relation: [rel.schema, rel.table],
+              txids: tx.xid ? [tx.xid] : [],
+              lsn: txOffset.toString(10),
+              op_position: pos,
+            },
+            offset,
+          };
+          if (baselineOld) {
+            this.attachSubqueryInsertHeaders(delMsg, baselineOld);
+          }
+          entries.push({
+            txOffset,
+            opOffset: pos,
+            offset,
+            key: newKey,
+            operation: "delete",
+            message: delMsg,
+          });
+          batchRowOverlay.set(newKey, null);
+          rowMutations.push({ kind: "delete", key: newKey });
+          this.onRowMembershipChange?.(newKey, false, this);
+          continue;
+        }
+
+        // In-Shape UPDATE (`wasInShape && isInShape`)
+        const { updatePayload, oldValues, hasProjectedChange } =
+          this.buildUpdatePayload(rel, baselineOld, fullNewRow, change.newRow);
+
+        batchRowOverlay.set(newKey, fullNewRow);
+        rowMutations.push({ kind: "upsert", key: newKey, row: fullNewRow });
+
+        let subqueryTagsChanged = false;
+        let newTags: string[] | undefined;
+        let removedTags: string[] | undefined;
+        let activeConditions: boolean[] | undefined;
+
+        if (this.subqueryPlan) {
+          const newMeta = computeRowSubqueryMetadata({
+            plan: this.subqueryPlan,
+            row: fullNewRow,
+            relation: rel,
+            params: this.definition.params,
+            subqueryValues: this.subqueryValues,
+            depHandles: this.subqueryHandles,
+          });
+          newTags = newMeta.tags;
+          activeConditions = newMeta.activeConditions;
+
+          if (baselineOld) {
+            const oldMeta = computeRowSubqueryMetadata({
+              plan: this.subqueryPlan,
+              row: baselineOld,
+              relation: rel,
+              params: this.definition.params,
+              subqueryValues: this.subqueryValues,
+              depHandles: this.subqueryHandles,
+            });
+            const removed = oldMeta.tags.filter((t) => !newMeta.tags.includes(t));
+            if (removed.length > 0) {
+              removedTags = removed;
+              subqueryTagsChanged = true;
+            }
+            if (
+              JSON.stringify(oldMeta.tags) !== JSON.stringify(newMeta.tags) ||
+              JSON.stringify(oldMeta.activeConditions) !==
+                JSON.stringify(newMeta.activeConditions)
+            ) {
+              subqueryTagsChanged = true;
+            }
+          }
+        }
+
+        if (!hasProjectedChange && !subqueryTagsChanged) {
+          continue;
+        }
+
+        const pos = opIdx++;
+        const offset = formatOffset(txOffset, pos);
+        const effectivePayload =
+          Object.keys(updatePayload).length > 0
+            ? updatePayload
+            : this.extractKeyValues(rel, fullNewRow);
+
+        const msg: ChangeMessage = {
+          key: newKey,
+          value: effectivePayload,
+          headers: {
+            operation: "update",
+            relation: [rel.schema, rel.table],
+            txids: tx.xid ? [tx.xid] : [],
+            lsn: txOffset.toString(10),
+            op_position: pos,
+          },
+          offset,
+        };
+        if (newTags) {
+          msg.headers.tags = newTags;
+        }
+        if (removedTags && removedTags.length > 0) {
+          msg.headers.removed_tags = removedTags;
+        }
+        if (activeConditions) {
+          msg.headers.active_conditions = activeConditions;
+        }
+        if (
+          this.definition.replica === "full" &&
+          oldValues &&
+          Object.keys(oldValues).length > 0
+        ) {
+          msg.old_value = oldValues;
+        }
+
+        entries.push({
+          txOffset,
+          opOffset: pos,
+          offset,
+          key: newKey,
+          operation: "update",
+          message: msg,
+        });
+      }
+    }
+
+    const didMutateRows = rowMutations.length > 0;
+    if (entries.length > 0 || rowMutations.length > 0) {
+      if (entries.length > 0) {
+        const lastMsg = entries[entries.length - 1]!.message;
+        if ("key" in lastMsg) {
+          lastMsg.headers.last = true;
+        }
+        this.latestOffset = entries[entries.length - 1]!.offset;
+      }
+      this.store.appendBatch(
+        this.handle,
+        entries,
+        rowMutations,
+        this.latestOffset
+      );
+      if (entries.length > 0) {
+        this.notifyChanges();
+      }
+    }
+
+    return { nextOpIndex: opIdx, didMutateRows };
+  }
+
+  /**
+   * Flushes projection subscribers after `applyChanges` / `applySubqueryMove*`.
+   */
+  async flushProjectionNotifications(txContext: {
+    lsn: bigint;
+    xid: number;
+  }): Promise<void> {
+    await this.notifyProjectionSubscribers(txContext);
+  }
+
+  /**
+   * Handles removal of values from a positive subquery dependency (`event: "move-out"`),
+   * or addition of values to a negated `NOT IN` subquery dependency (synthetic `delete`s).
+   */
+  async applySubqueryMoveOut(options: {
+    dependencyIndex: number;
+    depHandle: string;
+    polarity: "positive" | "negated";
+    changedValues: Set<string>;
+    updatedDependencySet: Set<string>;
+    txContext: { lsn: bigint; xid: number };
+  }): Promise<void> {
+    if (this.invalidated || !this.initialized || !this.subqueryPlan) return;
+
+    const {
+      dependencyIndex,
+      depHandle,
+      polarity,
+      changedValues,
+      updatedDependencySet,
+      txContext,
+    } = options;
+
+    this.subqueryValues.set(dependencyIndex, new Set(updatedDependencySet));
+    if (txContext.lsn > this.globalLastSeenLsn) {
+      this.globalLastSeenLsn = txContext.lsn;
+    }
+
+    const txOffset = this.nextMonotonicTxOffset(txContext.lsn);
+    const entries: StoredLogEntry[] = [];
+    const rowMutations: RowStateMutation[] = [];
+    let opIdx = 0;
+
+    if (polarity === "positive") {
+      const patterns = buildMoveOutPatterns({
+        plan: this.subqueryPlan,
+        dependencyIndex,
+        depHandle,
+        removedNamespacedValues: changedValues,
+      });
+
+      if (patterns.length > 0) {
+        const pos = opIdx++;
+        const offset = formatOffset(txOffset, pos);
+        const evtMsg: EventMessage = {
+          headers: {
+            event: "move-out",
+            patterns,
+            ...(txContext.xid ? { txids: [txContext.xid] } : {}),
+            lsn: txOffset.toString(10),
+          },
+          offset,
+        };
+        entries.push({
+          txOffset,
+          opOffset: pos,
+          offset,
+          key: "__event:move-out",
+          operation: "event",
+          message: evtMsg,
+        });
+      }
+
+      // Update tracked row state and emit active_conditions updates for multi-disjunct (OR) shapes
+      const allRows = this.store.getAllRowStates(this.handle);
+      for (const [key, fullRow] of allRows) {
+        const stillMatches = this.whereFilter
+          ? this.whereFilter.evaluate(
+              fullRow,
+              this.relation,
+              this.subqueryValues
+            )
+          : true;
+        if (!stillMatches) {
+          rowMutations.push({ kind: "delete", key });
+          this.onRowMembershipChange?.(key, false, this);
+        } else if (this.subqueryPlan.disjuncts.length > 1) {
+          const meta = computeRowSubqueryMetadata({
+            plan: this.subqueryPlan,
+            row: fullRow,
+            relation: this.relation,
+            params: this.definition.params,
+            subqueryValues: this.subqueryValues,
+            depHandles: this.subqueryHandles,
+          });
+          const pos = opIdx++;
+          const offset = formatOffset(txOffset, pos);
+          const updMsg: ChangeMessage = {
+            key,
+            value: this.projectRow(fullRow),
+            headers: {
+              operation: "update",
+              relation: [this.relation.schema, this.relation.table],
+              tags: meta.tags,
+              ...(meta.activeConditions
+                ? { active_conditions: meta.activeConditions }
+                : {}),
+              ...(txContext.xid ? { txids: [txContext.xid] } : {}),
+              lsn: txOffset.toString(10),
+              op_position: pos,
+            },
+            offset,
+          };
+          entries.push({
+            txOffset,
+            opOffset: pos,
+            offset,
+            key,
+            operation: "update",
+            message: updMsg,
+          });
+        }
+      }
+    } else {
+      // Negated polarity (`NOT IN`): inner value added -> matching outer rows leave the shape with `delete`
+      const allRows = this.store.getAllRowStates(this.handle);
+      for (const [key, fullRow] of allRows) {
+        const stillMatches = this.whereFilter
+          ? this.whereFilter.evaluate(
+              fullRow,
+              this.relation,
+              this.subqueryValues
+            )
+          : true;
+        if (!stillMatches) {
+          const pos = opIdx++;
+          const offset = formatOffset(txOffset, pos);
+          const delValue =
+            this.definition.replica === "full"
+              ? this.projectRow(fullRow)
+              : this.extractKeyValues(this.relation, fullRow);
+          const delMsg: ChangeMessage = {
+            key,
+            value: delValue,
+            headers: {
+              operation: "delete",
+              relation: [this.relation.schema, this.relation.table],
+              ...(txContext.xid ? { txids: [txContext.xid] } : {}),
+              lsn: txOffset.toString(10),
+              op_position: pos,
+            },
+            offset,
+          };
+          entries.push({
+            txOffset,
+            opOffset: pos,
+            offset,
+            key,
+            operation: "delete",
+            message: delMsg,
+          });
+          rowMutations.push({ kind: "delete", key });
+          this.onRowMembershipChange?.(key, false, this);
+        }
+      }
+    }
+
+    if (entries.length > 0 || rowMutations.length > 0) {
+      if (entries.length > 0) {
+        this.latestOffset = entries[entries.length - 1]!.offset;
+      }
+      this.store.appendBatch(
+        this.handle,
+        entries,
+        rowMutations,
+        this.latestOffset
+      );
+      if (entries.length > 0) {
+        this.notifyChanges();
+      }
+      if (rowMutations.length > 0) {
+        await this.notifyProjectionSubscribers(txContext);
+      }
+    }
+  }
+
+  /**
+   * Injects newly matching outer rows queried during a subquery `:move_in` transition.
+   */
+  async applySubqueryMoveIn(options: {
+    dependencyIndex: number;
+    updatedDependencySet: Set<string>;
+    candidateRows: RowData[];
+    pgSnapshot?: PgSnapshot;
+    txContext: { lsn: bigint; xid: number };
+  }): Promise<void> {
+    if (this.invalidated || !this.initialized || !this.subqueryPlan) return;
+
+    const {
+      dependencyIndex,
+      updatedDependencySet,
+      candidateRows,
+      pgSnapshot,
+      txContext,
+    } = options;
+
+    this.subqueryValues.set(dependencyIndex, new Set(updatedDependencySet));
+    if (txContext.lsn > this.globalLastSeenLsn) {
+      this.globalLastSeenLsn = txContext.lsn;
+    }
+
+    const txOffset = this.nextMonotonicTxOffset(txContext.lsn);
+    const entries: StoredLogEntry[] = [];
+    const rowMutations: RowStateMutation[] = [];
+    const snapshotMark = pgSnapshot ? randomInt(1, 0x7fffffff) : undefined;
+    let opIdx = 0;
+
+    for (const fullRow of candidateRows) {
+      if (
+        this.whereFilter &&
+        !this.whereFilter.evaluate(fullRow, this.relation, this.subqueryValues)
+      ) {
+        continue;
+      }
+
+      const key = buildRowKey(this.relation, fullRow);
+      const existing = this.store.getRowState(this.handle, key);
+
+      if (existing !== null) {
+        // Row was already in shape (e.g. via another OR disjunct) -> update its tags & active_conditions!
+        const meta = computeRowSubqueryMetadata({
+          plan: this.subqueryPlan,
+          row: fullRow,
+          relation: this.relation,
+          params: this.definition.params,
+          subqueryValues: this.subqueryValues,
+          depHandles: this.subqueryHandles,
+        });
+        const pos = opIdx++;
+        const offset = formatOffset(txOffset, pos);
+        const updMsg: ChangeMessage = {
+          key,
+          value: this.projectRow(fullRow),
+          headers: {
+            operation: "update",
+            relation: [this.relation.schema, this.relation.table],
+            tags: meta.tags,
+            ...(meta.activeConditions
+              ? { active_conditions: meta.activeConditions }
+              : {}),
+            ...(snapshotMark !== undefined
+              ? { snapshot_mark: snapshotMark }
+              : {}),
+            is_move_in: true,
+            lsn: txOffset.toString(10),
+            op_position: pos,
+          },
+          offset,
+        };
+        entries.push({
+          txOffset,
+          opOffset: pos,
+          offset,
+          key,
+          operation: "update",
+          message: updMsg,
+        });
+        rowMutations.push({ kind: "upsert", key, row: fullRow });
+        continue;
+      }
+
+      const pos = opIdx++;
+      const offset = formatOffset(txOffset, pos);
+      const insMsg: ChangeMessage = {
+        key,
+        value: this.projectRow(fullRow),
+        headers: {
+          operation: "insert",
+          relation: [this.relation.schema, this.relation.table],
+          ...(snapshotMark !== undefined ? { snapshot_mark: snapshotMark } : {}),
+          is_move_in: true,
+          lsn: txOffset.toString(10),
+          op_position: pos,
+        },
+        offset,
+      };
+      this.attachSubqueryInsertHeaders(insMsg, fullRow);
+
+      entries.push({
+        txOffset,
+        opOffset: pos,
+        offset,
+        key,
+        operation: "insert",
+        message: insMsg,
+      });
+      rowMutations.push({ kind: "upsert", key, row: fullRow });
+      this.onRowMembershipChange?.(key, true, this);
+    }
+
+    if (pgSnapshot && entries.length > 0) {
+      const pos = opIdx++;
+      const endOffset = formatOffset(txOffset, pos);
+      const snapEnd: ControlMessage = {
+        headers: {
+          control: "snapshot-end",
+          ...formatPgSnapshotWire(pgSnapshot),
+          ...(snapshotMark !== undefined ? { snapshot_mark: snapshotMark } : {}),
+        },
+        offset: endOffset,
+      };
+      entries.push({
+        txOffset,
+        opOffset: pos,
+        offset: endOffset,
+        key: "__control:snapshot-end",
+        operation: "control",
+        message: snapEnd,
+      });
+    }
+
+    if (entries.length > 0 || rowMutations.length > 0) {
+      if (entries.length > 0) {
+        this.latestOffset = entries[entries.length - 1]!.offset;
+      }
+      this.store.appendBatch(
+        this.handle,
+        entries,
+        rowMutations,
+        this.latestOffset
+      );
+      if (entries.length > 0) {
+        this.notifyChanges();
+      }
+      if (rowMutations.length > 0) {
+        await this.notifyProjectionSubscribers(txContext);
+      }
+    }
+  }
+
+  private attachSubqueryInsertHeaders(msg: ChangeMessage, fullRow: RowData): void {
+    if (!this.subqueryPlan) return;
+    const meta = computeRowSubqueryMetadata({
+      plan: this.subqueryPlan,
+      row: fullRow,
+      relation: this.relation,
+      params: this.definition.params,
+      subqueryValues: this.subqueryValues,
+      depHandles: this.subqueryHandles,
+    });
+    if (meta.tags.length > 0 || this.subqueryPlan.subqueryPositions.some((s) => !s.negated)) {
+      msg.headers.tags = meta.tags;
+    }
+    if (meta.activeConditions) {
+      msg.headers.active_conditions = meta.activeConditions;
+    }
+  }
+
+  /**
+   * Reads log entries strictly after `afterOffset`.
+   * Returns `null` if `afterOffset` was invalidated by tombstone compaction (`must-refetch`).
+   */
+  readAfter(afterOffset: string, limit: number): ReadLogResult<ChangeMessage> | null {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta) return null;
+
+    if (
+      afterOffset !== "-1" &&
+      meta.minValidOffset !== "-1" &&
+      compareOffsets(afterOffset, meta.minValidOffset) < 0
+    ) {
+      return null;
+    }
+
+    return this.store.readAfter(this.handle, afterOffset, limit);
+  }
+
+  readChunk(
+    afterOffset: string,
+    limit: number
+  ): ReadLogResult<import("../types.ts").ShapeLogMessage> | null {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta) return null;
+
+    if (
+      afterOffset !== "-1" &&
+      meta.minValidOffset !== "-1" &&
+      compareOffsets(afterOffset, meta.minValidOffset) < 0
+    ) {
+      return null;
+    }
+
+    return this.store.readChunk(this.handle, afterOffset, limit);
+  }
+
+  /**
+   * Projects a row using this shape's column selection.
+   */
+  projectExternalRow(row: RowData): RowData {
+    return this.projectRow(row);
+  }
+
+  waitForChanges(
+    afterOffset: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<WaitResult> {
+    if (this.invalidated) {
+      return Promise.resolve("invalidated");
+    }
+    if (
+      afterOffset !== "-1" &&
+      compareOffsets(this.latestOffset, afterOffset) > 0
+    ) {
+      return Promise.resolve("changes");
+    }
+    if (signal?.aborted) {
+      return Promise.resolve("aborted");
+    }
+
+    return new Promise<WaitResult>((resolve) => {
+      let settled = false;
+      const finish = (result: WaitResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.waiters.delete(waiter);
+        resolve(result);
+      };
+
+      const waiter: LiveWaiter = {
+        afterOffset,
+        resolve: finish,
+      };
+
+      const onAbort = () => finish("aborted");
+      const timer = setTimeout(() => finish("timeout"), timeoutMs);
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.waiters.add(waiter);
+    });
+  }
+
+  invalidate(replacementHandle: string | null = null): void {
+    this.invalidated = true;
+    this.replacementHandle = replacementHandle;
+    for (const w of Array.from(this.waiters)) {
+      w.resolve("invalidated");
+    }
+    this.waiters.clear();
+  }
+
+  compact(options?: CompactionOptions): CompactionStats {
+    return this.store.compact(this.handle, options);
+  }
+
+  private notifyChanges(): void {
+    for (const w of Array.from(this.waiters)) {
+      if (
+        w.afterOffset === "-1" ||
+        compareOffsets(this.latestOffset, w.afterOffset) > 0
+      ) {
+        w.resolve("changes");
+      }
+    }
+  }
+
+  private projectRow(row: RowData): RowData {
+    if (!this.projectedColumns) {
+      return { ...row };
+    }
+    const out: RowData = {};
+    for (const col of this.projectedColumns) {
+      if (col in row) {
+        out[col] = row[col];
+      }
+    }
+    return out;
+  }
+
+  private extractKeyValues(rel: RelationInfo, row: RowData): RowData {
+    const out: RowData = {};
+    for (const col of getEffectiveKeyColumns(rel)) {
+      out[col.name] = row[col.name] ?? null;
+    }
+    return out;
+  }
+
+  private buildUpdatePayload(
+    rel: RelationInfo,
+    baselineOld: RowData | null,
+    fullNewRow: RowData,
+    deltaNewRow: RowData
+  ): {
+    updatePayload: RowData;
+    oldValues: RowData | null;
+    hasProjectedChange: boolean;
+  } {
+    const keyColNames = new Set(getEffectiveKeyColumns(rel).map((c) => c.name));
+    const candidateCols = this.projectedColumns
+      ? Array.from(this.projectedColumns)
+      : rel.columns.map((c) => c.name);
+
+    const changedCols: string[] = [];
+    const oldValues: RowData = {};
+
+    for (const colName of candidateCols) {
+      if (!(colName in deltaNewRow)) continue;
+      if (baselineOld && colName in baselineOld) {
+        if (baselineOld[colName] !== fullNewRow[colName]) {
+          changedCols.push(colName);
+          oldValues[colName] = baselineOld[colName];
+        }
+      } else {
+        changedCols.push(colName);
+      }
+    }
+
+    if (changedCols.length === 0 && baselineOld !== null) {
+      return { updatePayload: {}, oldValues: null, hasProjectedChange: false };
+    }
+
+    if (this.definition.replica === "full") {
+      return {
+        updatePayload: this.projectRow(fullNewRow),
+        oldValues,
+        hasProjectedChange: true,
+      };
+    }
+
+    const payload: RowData = {};
+    for (const pk of keyColNames) {
+      payload[pk] = fullNewRow[pk] ?? null;
+    }
+    for (const changed of changedCols) {
+      payload[changed] = fullNewRow[changed];
+    }
+
+    return {
+      updatePayload: payload,
+      oldValues: null,
+      hasProjectedChange: true,
+    };
+  }
+}

@@ -1,0 +1,306 @@
+/**
+ * Core protocol, WAL, schema, storage, and configuration types for electric-ts.
+ * Aligned 1:1 with upstream ElectricSQL (`packages/sync-service` & `@electric-sql/client`).
+ */
+
+export type ReplicaMode = "default" | "full";
+
+export type LogMode = "full" | "changes_only";
+
+export type ChangeOperation = "insert" | "update" | "delete";
+
+export type ControlAction =
+  | "up-to-date"
+  | "must-refetch"
+  | "snapshot-end"
+  | "subset-end";
+
+/**
+ * Offset inside a Shape Log:
+ * - `"-1"`: Before initial snapshot (request from beginning of log)
+ * - `"now"`: Skip historical entries and start from current log tip
+ * - `"0_0"` .. `"0_<n>"` .. `"0_inf"`: Initial snapshot chunks
+ * - `"<txLsn>_<opIndex>"` / `"<txLsn>_inf"`: Post-snapshot WAL change entries
+ */
+export type ShapeOffset =
+  | "-1"
+  | "now"
+  | `${string}_${number}`
+  | `${string}_inf`;
+
+/**
+ * Transaction visibility metadata from PostgreSQL (`pg_current_snapshot()`).
+ * Wire-serialized as decimal strings because `xid8` values are uint64.
+ */
+export interface PostgresSnapshotWire {
+  xmin: string;
+  xmax: string;
+  xip_list: string[];
+}
+
+export interface PgSnapshot {
+  xmin: bigint;
+  xmax: bigint;
+  xipList: bigint[];
+}
+
+export interface SnapshotMetadata extends PostgresSnapshotWire {
+  snapshot_mark: number;
+  database_lsn: string;
+}
+
+/**
+ * Subquery move-in / move-out tag and pattern types.
+ */
+export type MoveTag = string;
+
+export interface MovePattern {
+  pos: number;
+  value: string;
+}
+
+/**
+ * Structured subset query expression AST (`subset__where_expr` / `where_expr`).
+ */
+export type SerializedExpression =
+  | { type: "ref"; column: string }
+  | { type: "val"; paramIndex: number }
+  | { type: "func"; name: string; args: SerializedExpression[] };
+
+/**
+ * Structured ORDER BY clause (`subset__order_by_expr` / `order_by_expr`).
+ */
+export interface SerializedOrderByClause {
+  column: string;
+  direction?: "asc" | "desc";
+  nulls?: "first" | "last";
+}
+
+export interface SubsetParams {
+  where?: string;
+  params?: Record<string, unknown>;
+  limit?: number;
+  offset?: number;
+  orderBy?: string;
+  whereExpr?: SerializedExpression;
+  orderByExpr?: SerializedOrderByClause[];
+  method?: "GET" | "POST";
+}
+
+/**
+ * Column schema descriptor serialized into the `electric-schema` HTTP header.
+ * Matches `Electric.Schema` (`packages/sync-service/lib/electric/schema.ex`).
+ */
+export interface ColumnSchema {
+  type: string;
+  dims?: number;
+  pk_index?: number;
+  not_null?: boolean;
+  max_length?: number;
+  length?: number;
+  precision?: number;
+  scale?: number;
+  fields?: string;
+  type_mod?: number;
+}
+
+export type ShapeSchema = Record<string, ColumnSchema>;
+
+/**
+ * Internal table relation metadata learned from Postgres catalog or pgoutput `Relation` messages.
+ */
+export interface RelationColumn {
+  name: string;
+  typeOid: number;
+  typeName: string;
+  typeMod: number;
+  isKey: boolean;
+  pkIndex?: number;
+  notNull?: boolean;
+  dimensions?: number;
+  isBuiltinType?: boolean;
+  isGenerated?: boolean;
+}
+
+export interface QualifiedTable {
+  oid?: number;
+  schema: string;
+  table: string;
+}
+
+export interface RelationInfo {
+  oid: number;
+  schema: string;
+  table: string;
+  replicaIdentity: "d" | "n" | "f" | "i";
+  relkind?: "r" | "p";
+  parent?: QualifiedTable;
+  children?: QualifiedTable[];
+  columns: RelationColumn[];
+}
+
+export type RowData = Record<string, unknown>;
+
+/**
+ * Data change message in a Shape Log JSON response array.
+ * Matches `Electric.LogItems` (`packages/sync-service/lib/electric/log_items.ex`).
+ */
+export interface ChangeMessage {
+  key: string;
+  value: RowData;
+  old_value?: RowData;
+  headers: {
+    operation: ChangeOperation;
+    relation?: [string, string];
+    txids?: number[];
+    lsn?: string;
+    op_position?: number;
+    last?: boolean;
+    key_change_to?: string;
+    key_change_from?: string;
+    tags?: MoveTag[];
+    removed_tags?: MoveTag[];
+    active_conditions?: boolean[];
+    snapshot_mark?: number;
+    is_move_in?: boolean;
+  };
+  offset: `${string}_${number}` | `${string}_inf`;
+}
+
+/**
+ * Control message in a Shape Log JSON response array.
+ */
+export interface ControlMessage {
+  headers: {
+    control: ControlAction;
+    global_last_seen_lsn?: string;
+    xmin?: string;
+    xmax?: string;
+    xip_list?: string[];
+    snapshot_mark?: number;
+    database_lsn?: string;
+    [key: string]: unknown;
+  };
+  offset?: `${string}_${number}` | `${string}_inf`;
+}
+
+/**
+ * Subquery move-out / move-in event message in a Shape Log JSON response array.
+ */
+export interface EventMessage {
+  headers: {
+    event: "move-out" | "move-in";
+    patterns: MovePattern[];
+    txids?: number[];
+    lsn?: string;
+  };
+  offset?: `${string}_${number}` | `${string}_inf`;
+}
+
+export type ShapeLogMessage = ChangeMessage | ControlMessage | EventMessage;
+
+export function isControlMessage(msg: ShapeLogMessage): msg is ControlMessage {
+  return "control" in msg.headers;
+}
+
+export function isEventMessage(msg: ShapeLogMessage): msg is EventMessage {
+  return "event" in msg.headers;
+}
+
+export function isChangeMessage(msg: ShapeLogMessage): msg is ChangeMessage {
+  return "operation" in msg.headers;
+}
+
+export function isUpToDateMessage(msg: ShapeLogMessage): msg is ControlMessage {
+  return isControlMessage(msg) && msg.headers.control === "up-to-date";
+}
+
+/**
+ * Canonical definition of a Shape subscription.
+ */
+export interface ShapeDefinition {
+  schema: string;
+  table: string;
+  where?: string;
+  params?: Record<string, unknown>;
+  columns?: string[];
+  replica: ReplicaMode;
+  logMode?: LogMode;
+}
+
+/**
+ * Decoded WAL operation inside a committed Postgres transaction.
+ */
+export type WalChange =
+  | {
+      kind: "insert";
+      relation: RelationInfo;
+      newRow: RowData;
+    }
+  | {
+      kind: "update";
+      relation: RelationInfo;
+      oldRow: RowData | null;
+      keyRow: RowData | null;
+      newRow: RowData;
+      unchangedToastColumns: Set<string>;
+    }
+  | {
+      kind: "delete";
+      relation: RelationInfo;
+      oldRow: RowData | null;
+      keyRow: RowData | null;
+    }
+  | {
+      kind: "truncate";
+      relations: RelationInfo[];
+      cascade: boolean;
+      restartIdentity: boolean;
+    };
+
+/**
+ * Atomic committed transaction emitted by the WAL ingestor.
+ */
+export interface CommittedTransaction {
+  xid: number;
+  lsn: bigint;
+  commitTimestampUs: bigint;
+  changes: WalChange[];
+}
+
+/**
+ * Snapshot query result returned when initializing a new Shape from Postgres.
+ */
+export interface TableSnapshot {
+  relation: RelationInfo;
+  lsn: bigint;
+  pgSnapshot?: PgSnapshot;
+  rows: RowData[];
+}
+
+export interface SubsetSnapshotResult {
+  relation: RelationInfo;
+  lsn: bigint;
+  pgSnapshot: PgSnapshot;
+  rows: RowData[];
+}
+
+/**
+ * Pluggable snapshot provider so ShapeManager works against live Postgres
+ * or an in-memory/mock database in tests.
+ */
+export interface SnapshotProvider {
+  queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot>;
+  querySubsetSnapshot?(
+    def: ShapeDefinition,
+    subset: SubsetParams
+  ): Promise<SubsetSnapshotResult>;
+  getRelationInfo?(schema: string, table: string): Promise<RelationInfo | null>;
+  getRelationInfoByOid?(oid: number): Promise<RelationInfo | null>;
+  queryRows?(
+    schema: string,
+    table: string,
+    where?: string,
+    params?: unknown[]
+  ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot: PgSnapshot; rows: RowData[] }>;
+}

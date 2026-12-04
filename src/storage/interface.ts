@@ -1,0 +1,113 @@
+/**
+ * Pluggable Shape Log storage interface supporting in-memory and Node.js SQLite (`node:sqlite`) backends.
+ */
+
+import type { ShapeLogOffset } from "../offset.ts";
+import type {
+  ChangeMessage,
+  PgSnapshot,
+  RelationInfo,
+  RowData,
+  ShapeDefinition,
+  ShapeLogMessage,
+  ShapeSchema,
+} from "../types.ts";
+
+export interface StoredShapeMeta {
+  handle: string;
+  shapeKey: string;
+  definition: ShapeDefinition;
+  relation?: RelationInfo;
+  schema: ShapeSchema;
+  snapshotLsn: bigint;
+  pgSnapshot?: PgSnapshot;
+  snapshotEndOffset?: ShapeLogOffset;
+  chunkBytesThreshold?: number;
+  latestOffset: ShapeLogOffset;
+  minValidOffset: string; // "-1" unless tombstones were purged past an offset
+  createdAtMs: number;
+}
+
+export type StoredEntryOperation =
+  | "insert"
+  | "update"
+  | "delete"
+  | "control"
+  | "event";
+
+export interface StoredLogEntry {
+  txOffset: bigint;
+  opOffset: number;
+  offset: ShapeLogOffset;
+  key: string;
+  operation: StoredEntryOperation;
+  message: ShapeLogMessage;
+  byteSize?: number;
+}
+
+export type RowStateMutation =
+  | { kind: "upsert"; key: string; row: RowData }
+  | { kind: "delete"; key: string };
+
+export interface ReadLogResult<TMessage extends ShapeLogMessage = ChangeMessage> {
+  entries: TMessage[];
+  hasMore: boolean;
+  nextOffset: ShapeLogOffset;
+  hitChunkBoundary?: boolean;
+}
+
+export interface CompactionOptions {
+  keepTailCount?: number;
+  purgeTombstones?: boolean;
+}
+
+export interface CompactionStats {
+  removedEntries: number;
+  remainingEntries: number;
+}
+
+export interface ShapeLogStore {
+  initShape(meta: StoredShapeMeta): void;
+  getShapeMeta(handle: string): StoredShapeMeta | null;
+  listHandles(): string[];
+
+  getLastAppliedLsn(): bigint;
+  setLastAppliedLsn(lsn: bigint): void;
+
+  appendBatch(
+    handle: string,
+    entries: StoredLogEntry[],
+    rowMutations: RowStateMutation[],
+    latestOffset: ShapeLogOffset,
+    options?: { forceChunkCheckpoint?: boolean }
+  ): void;
+
+  /**
+   * Reads up to `limit` `ChangeMessage` entries strictly after `afterOffset` (`"-1"` reads from start).
+   */
+  readAfter(
+    handle: string,
+    afterOffset: string,
+    limit: number
+  ): ReadLogResult<ChangeMessage>;
+
+  /**
+   * Reads up to `limit` log messages (`ChangeMessage | ControlMessage | EventMessage`) strictly after
+   * `afterOffset`, stopping at the next byte-size / snapshot chunk boundary when reached first.
+   */
+  readChunk(
+    handle: string,
+    afterOffset: string,
+    limit: number
+  ): ReadLogResult<ShapeLogMessage>;
+
+  getRowState(handle: string, rowKey: string): RowData | null;
+  getAllRowStates(handle: string): Map<string, RowData>;
+
+  getEntryCount(handle: string): number;
+
+  compact(handle: string, options?: CompactionOptions): CompactionStats;
+
+  deleteShape(handle: string): void;
+  close?(): void;
+}

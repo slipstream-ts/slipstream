@@ -1,0 +1,701 @@
+/**
+ * Recursive-descent SQL WHERE clause AST parser following PostgreSQL operator precedence,
+ * including `IN (SELECT ...)` / `NOT IN (SELECT ...)` subqueries and `(a, b)` row tuples.
+ */
+
+import { SqlSyntaxError, tokenizeWhereClause, type Token } from "./lexer.ts";
+
+export interface SubquerySpec {
+  columns: string[];
+  schema?: string;
+  table: string;
+  alias?: string;
+  whereSql?: string;
+  whereAst?: WhereAst;
+}
+
+export type WhereAst =
+  | { kind: "literal"; value: string | number | bigint | boolean | null }
+  | { kind: "param"; index: number }
+  | { kind: "column"; name: string; qualifier?: string }
+  | { kind: "row_tuple"; elements: WhereAst[] }
+  | { kind: "array"; elements: WhereAst[] }
+  | { kind: "unary"; op: "NOT" | "+" | "-"; expr: WhereAst }
+  | {
+      kind: "binary";
+      op:
+        | "AND"
+        | "OR"
+        | "="
+        | "!="
+        | "<"
+        | "<="
+        | ">"
+        | ">="
+        | "||"
+        | "+"
+        | "-"
+        | "*"
+        | "/"
+        | "%"
+        | "@>"
+        | "<@"
+        | "&&";
+      left: WhereAst;
+      right: WhereAst;
+    }
+  | {
+      kind: "is";
+      expr: WhereAst;
+      not: boolean;
+      target: "NULL" | "TRUE" | "FALSE" | "UNKNOWN";
+    }
+  | {
+      kind: "is_distinct";
+      left: WhereAst;
+      right: WhereAst;
+      not: boolean; // true = IS NOT DISTINCT FROM, false = IS DISTINCT FROM
+    }
+  | {
+      kind: "in";
+      expr: WhereAst;
+      list: WhereAst[];
+      not: boolean;
+    }
+  | {
+      kind: "in_subquery";
+      expr: WhereAst;
+      subquery: SubquerySpec;
+      not: boolean;
+      dependencyIndex: number;
+    }
+  | {
+      kind: "between";
+      expr: WhereAst;
+      low: WhereAst;
+      high: WhereAst;
+      not: boolean;
+    }
+  | {
+      kind: "like";
+      expr: WhereAst;
+      pattern: WhereAst;
+      caseInsensitive: boolean;
+      not: boolean;
+    }
+  | {
+      kind: "quantified";
+      op: "=" | "!=" | "<" | "<=" | ">" | ">=";
+      quantifier: "ANY" | "ALL";
+      left: WhereAst;
+      right: WhereAst;
+    }
+  | {
+      kind: "cast";
+      expr: WhereAst;
+      targetType: string;
+      isArray: boolean;
+    }
+  | {
+      kind: "call";
+      fnName: string;
+      args: WhereAst[];
+    };
+
+class Parser {
+  private readonly rawSql: string;
+  private readonly tokens: Token[];
+  private pos = 0;
+  public readonly subqueries: SubquerySpec[] = [];
+
+  constructor(rawSql: string, tokens: Token[]) {
+    this.rawSql = rawSql;
+    this.tokens = tokens;
+  }
+
+  private peek(offset = 0): Token {
+    return (
+      this.tokens[this.pos + offset] ??
+      this.tokens[this.tokens.length - 1]!
+    );
+  }
+
+  private consume(): Token {
+    const tok = this.peek();
+    if (tok.type !== "EOF") this.pos++;
+    return tok;
+  }
+
+  private matchKeyword(kw: string): boolean {
+    const tok = this.peek();
+    if (tok.type === "KEYWORD" && tok.value === kw) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  private expectKeyword(kw: string): Token {
+    const tok = this.peek();
+    if (tok.type !== "KEYWORD" || tok.value !== kw) {
+      throw new SqlSyntaxError(
+        tok.type === "EOF"
+          ? "syntax error at end of input"
+          : `syntax error at or near "${tok.value}"`,
+        tok.position
+      );
+    }
+    this.pos++;
+    return tok;
+  }
+
+  private expect(type: Token["type"]): Token {
+    const tok = this.peek();
+    if (tok.type !== type) {
+      throw new SqlSyntaxError(
+        tok.type === "EOF"
+          ? "syntax error at end of input"
+          : `syntax error at or near "${tok.value}"`,
+        tok.position
+      );
+    }
+    this.pos++;
+    return tok;
+  }
+
+  parseRoot(): WhereAst {
+    const expr = this.parseOr();
+    const trailing = this.peek();
+    if (trailing.type !== "EOF") {
+      throw new SqlSyntaxError(
+        `syntax error at or near "${trailing.value}"`,
+        trailing.position
+      );
+    }
+    return expr;
+  }
+
+  private parseOr(): WhereAst {
+    let left = this.parseAnd();
+    while (this.matchKeyword("OR")) {
+      const right = this.parseAnd();
+      left = { kind: "binary", op: "OR", left, right };
+    }
+    return left;
+  }
+
+  private parseAnd(): WhereAst {
+    let left = this.parseNot();
+    while (this.matchKeyword("AND")) {
+      const right = this.parseNot();
+      left = { kind: "binary", op: "AND", left, right };
+    }
+    return left;
+  }
+
+  private parseNot(): WhereAst {
+    if (this.matchKeyword("NOT")) {
+      return { kind: "unary", op: "NOT", expr: this.parseNot() };
+    }
+    return this.parsePredicate();
+  }
+
+  private parsePredicate(): WhereAst {
+    let left = this.parseConcat();
+
+    while (true) {
+      // IS [NOT] (NULL | TRUE | FALSE | UNKNOWN | DISTINCT FROM expr)
+      if (this.matchKeyword("IS")) {
+        const not = this.matchKeyword("NOT");
+        if (this.matchKeyword("DISTINCT")) {
+          this.expectKeyword("FROM");
+          const right = this.parseConcat();
+          left = { kind: "is_distinct", left, right, not };
+          continue;
+        }
+        const tok = this.peek();
+        if (
+          tok.type === "KEYWORD" &&
+          (tok.value === "NULL" ||
+            tok.value === "TRUE" ||
+            tok.value === "FALSE" ||
+            tok.value === "UNKNOWN")
+        ) {
+          this.consume();
+          left = {
+            kind: "is",
+            expr: left,
+            not,
+            target: tok.value as "NULL" | "TRUE" | "FALSE" | "UNKNOWN",
+          };
+          continue;
+        }
+        throw new SqlSyntaxError(
+          `syntax error at or near "${tok.value || "end of input"}"`,
+          tok.position
+        );
+      }
+
+      // Optional NOT before IN / BETWEEN / LIKE / ILIKE
+      const savedPos = this.pos;
+      const hasNot = this.matchKeyword("NOT");
+
+      if (this.matchKeyword("IN")) {
+        this.expect("LPAREN");
+        if (this.peek().type === "KEYWORD" && this.peek().value === "SELECT") {
+          const subquery = this.parseSubquerySelect();
+          this.expect("RPAREN");
+          const dependencyIndex = this.subqueries.length;
+          this.subqueries.push(subquery);
+          left = {
+            kind: "in_subquery",
+            expr: left,
+            subquery,
+            not: hasNot,
+            dependencyIndex,
+          };
+          continue;
+        }
+
+        const list: WhereAst[] = [];
+        if (this.peek().type !== "RPAREN") {
+          list.push(this.parseOr());
+          while (this.peek().type === "COMMA") {
+            this.consume();
+            list.push(this.parseOr());
+          }
+        }
+        this.expect("RPAREN");
+        left = { kind: "in", expr: left, list, not: hasNot };
+        continue;
+      }
+
+      if (this.matchKeyword("BETWEEN")) {
+        const low = this.parseConcat();
+        this.expectKeyword("AND");
+        const high = this.parseConcat();
+        left = { kind: "between", expr: left, low, high, not: hasNot };
+        continue;
+      }
+
+      if (this.matchKeyword("LIKE") || this.matchKeyword("ILIKE")) {
+        const kw = this.tokens[this.pos - 1]!.value;
+        const pattern = this.parseConcat();
+        left = {
+          kind: "like",
+          expr: left,
+          pattern,
+          caseInsensitive: kw === "ILIKE",
+          not: hasNot,
+        };
+        continue;
+      }
+
+      if (hasNot) {
+        this.pos = savedPos;
+      }
+
+      // Comparison operators `=`, `!=`, `<`, `<=`, `>`, `>=`, `@>`, `<@`, `&&`
+      const tok = this.peek();
+      if (
+        tok.type === "OP" &&
+        (tok.value === "=" ||
+          tok.value === "!=" ||
+          tok.value === "<" ||
+          tok.value === "<=" ||
+          tok.value === ">" ||
+          tok.value === ">=" ||
+          tok.value === "@>" ||
+          tok.value === "<@" ||
+          tok.value === "&&")
+      ) {
+        this.consume();
+        const op = tok.value as
+          | "="
+          | "!="
+          | "<"
+          | "<="
+          | ">"
+          | ">="
+          | "@>"
+          | "<@"
+          | "&&";
+
+        if (
+          op !== "@>" &&
+          op !== "<@" &&
+          op !== "&&" &&
+          this.peek().type === "KEYWORD" &&
+          (this.peek().value === "ANY" ||
+            this.peek().value === "SOME" ||
+            this.peek().value === "ALL")
+        ) {
+          const qTok = this.consume();
+          this.expect("LPAREN");
+          const right = this.parseOr();
+          this.expect("RPAREN");
+          left = {
+            kind: "quantified",
+            op,
+            quantifier: qTok.value === "ALL" ? "ALL" : "ANY",
+            left,
+            right,
+          };
+          continue;
+        }
+
+        const right = this.parseConcat();
+        left = { kind: "binary", op, left, right };
+        continue;
+      }
+
+      break;
+    }
+
+    return left;
+  }
+
+  private parseSubquerySelect(): SubquerySpec {
+    this.expectKeyword("SELECT");
+    // Optional DISTINCT
+    this.matchKeyword("DISTINCT");
+
+    // Parse 1+ target columns (`col` or `tbl.col`, optional `::cast`)
+    let selectTargets: WhereAst[];
+    if (this.peek().type === "LPAREN") {
+      const firstTarget = this.parseOr();
+      if (firstTarget.kind === "row_tuple") {
+        selectTargets = firstTarget.elements;
+      } else {
+        selectTargets = [firstTarget];
+      }
+    } else {
+      selectTargets = [this.parsePostfix()];
+      while (this.peek().type === "COMMA") {
+        this.consume();
+        selectTargets.push(this.parsePostfix());
+      }
+    }
+
+    const columns = selectTargets.map((target) => {
+      const unwrapped = target.kind === "cast" ? target.expr : target;
+      if (unwrapped.kind !== "column") {
+        throw new SqlSyntaxError(
+          "Subquery SELECT list must reference columns",
+          this.peek().position
+        );
+      }
+      return unwrapped.name;
+    });
+
+    this.expectKeyword("FROM");
+
+    const firstIdent = this.expectIdentName();
+    let schema: string | undefined;
+    let table = firstIdent;
+    if (this.peek().type === "DOT") {
+      this.consume();
+      schema = firstIdent;
+      table = this.expectIdentName();
+    }
+
+    let alias: string | undefined;
+    if (this.matchKeyword("AS")) {
+      alias = this.expectIdentName();
+    } else if (
+      this.peek().type === "IDENT" ||
+      this.peek().type === "QUOTED_IDENT"
+    ) {
+      alias = this.consume().value;
+    }
+
+    let whereSql: string | undefined;
+    let whereAst: WhereAst | undefined;
+
+    if (this.matchKeyword("WHERE")) {
+      const exprStart = this.peek().position;
+      // Spawn a nested parser on the inner WHERE clause so any nested subqueries
+      // inside `subquery.whereSql` have their own local dependency indices (0, 1, ...)
+      const innerStartPos = this.pos;
+      const tempSubqueriesSaved = this.subqueries.length;
+      const parsedInner = this.parseOr();
+      const exprEnd = this.peek().position;
+      // Restore outer subqueries list (inner subqueries belong to the inner ShapeDefinition's own whereSql!)
+      this.subqueries.length = tempSubqueriesSaved;
+      whereSql = this.rawSql.slice(exprStart, exprEnd).trim();
+      if (whereSql.length > 0) {
+        whereAst = parseWhereClause(whereSql);
+      } else {
+        void innerStartPos;
+        whereAst = parsedInner;
+      }
+    }
+
+    return {
+      columns,
+      schema,
+      table,
+      alias,
+      whereSql,
+      whereAst,
+    };
+  }
+
+  private expectIdentName(): string {
+    const tok = this.peek();
+    if (tok.type === "IDENT" || tok.type === "QUOTED_IDENT") {
+      this.consume();
+      return tok.value;
+    }
+    throw new SqlSyntaxError(
+      `syntax error at or near "${tok.value || "end of input"}"`,
+      tok.position
+    );
+  }
+
+  private parseConcat(): WhereAst {
+    let left = this.parseAdditive();
+    while (this.peek().type === "OP" && this.peek().value === "||") {
+      this.consume();
+      const right = this.parseAdditive();
+      left = { kind: "binary", op: "||", left, right };
+    }
+    return left;
+  }
+
+  private parseAdditive(): WhereAst {
+    let left = this.parseMultiplicative();
+    while (
+      this.peek().type === "OP" &&
+      (this.peek().value === "+" || this.peek().value === "-")
+    ) {
+      const op = this.consume().value as "+" | "-";
+      const right = this.parseMultiplicative();
+      left = { kind: "binary", op, left, right };
+    }
+    return left;
+  }
+
+  private parseMultiplicative(): WhereAst {
+    let left = this.parseUnary();
+    while (
+      this.peek().type === "OP" &&
+      (this.peek().value === "*" ||
+        this.peek().value === "/" ||
+        this.peek().value === "%")
+    ) {
+      const op = this.consume().value as "*" | "/" | "%";
+      const right = this.parseUnary();
+      left = { kind: "binary", op, left, right };
+    }
+    return left;
+  }
+
+  private parseUnary(): WhereAst {
+    const tok = this.peek();
+    if (tok.type === "OP" && (tok.value === "+" || tok.value === "-")) {
+      this.consume();
+      return {
+        kind: "unary",
+        op: tok.value as "+" | "-",
+        expr: this.parseUnary(),
+      };
+    }
+    return this.parsePostfix();
+  }
+
+  private parsePostfix(): WhereAst {
+    let expr = this.parsePrimary();
+    while (this.peek().type === "CAST") {
+      this.consume();
+      const typeTok = this.peek();
+      if (
+        typeTok.type !== "IDENT" &&
+        typeTok.type !== "QUOTED_IDENT" &&
+        typeTok.type !== "KEYWORD"
+      ) {
+        throw new SqlSyntaxError(
+          `syntax error at or near "${typeTok.value || "end of input"}"`,
+          typeTok.position
+        );
+      }
+      this.consume();
+      const targetType = typeTok.value.toLowerCase();
+      if (this.peek().type === "LPAREN") {
+        this.consume();
+        while (this.peek().type !== "RPAREN" && this.peek().type !== "EOF") {
+          this.consume();
+        }
+        this.expect("RPAREN");
+      }
+      let isArray = false;
+      while (this.peek().type === "LBRACKET") {
+        this.consume();
+        this.expect("RBRACKET");
+        isArray = true;
+      }
+      expr = { kind: "cast", expr, targetType, isArray };
+    }
+    return expr;
+  }
+
+  private parsePrimary(): WhereAst {
+    const tok = this.peek();
+
+    if (tok.type === "LPAREN") {
+      this.consume();
+      const first = this.parseOr();
+      if (this.peek().type === "COMMA") {
+        const elements: WhereAst[] = [first];
+        while (this.peek().type === "COMMA") {
+          this.consume();
+          elements.push(this.parseOr());
+        }
+        this.expect("RPAREN");
+        return { kind: "row_tuple", elements };
+      }
+      this.expect("RPAREN");
+      return first;
+    }
+
+    if (tok.type === "STRING") {
+      this.consume();
+      return { kind: "literal", value: tok.value };
+    }
+
+    if (tok.type === "NUMBER") {
+      this.consume();
+      if (/^\d+$/.test(tok.value)) {
+        const asNum = Number(tok.value);
+        if (Number.isSafeInteger(asNum)) {
+          return { kind: "literal", value: asNum };
+        }
+        return { kind: "literal", value: BigInt(tok.value) };
+      }
+      return { kind: "literal", value: Number(tok.value) };
+    }
+
+    if (tok.type === "PARAM") {
+      this.consume();
+      return { kind: "param", index: Number(tok.value) };
+    }
+
+    if (tok.type === "KEYWORD") {
+      if (tok.value === "NULL") {
+        this.consume();
+        return { kind: "literal", value: null };
+      }
+      if (tok.value === "TRUE") {
+        this.consume();
+        return { kind: "literal", value: true };
+      }
+      if (tok.value === "FALSE") {
+        this.consume();
+        return { kind: "literal", value: false };
+      }
+      if (tok.value === "ARRAY") {
+        this.consume();
+        this.expect("LBRACKET");
+        const elements: WhereAst[] = [];
+        if (this.peek().type !== "RBRACKET") {
+          elements.push(this.parseOr());
+          while (this.peek().type === "COMMA") {
+            this.consume();
+            elements.push(this.parseOr());
+          }
+        }
+        this.expect("RBRACKET");
+        return { kind: "array", elements };
+      }
+      if (
+        (tok.value === "LIKE" || tok.value === "ILIKE") &&
+        this.peek(1).type === "LPAREN"
+      ) {
+        this.consume();
+        this.consume(); // LPAREN
+        const args: WhereAst[] = [];
+        if (this.peek().type !== "RPAREN") {
+          args.push(this.parseOr());
+          while (this.peek().type === "COMMA") {
+            this.consume();
+            args.push(this.parseOr());
+          }
+        }
+        this.expect("RPAREN");
+        return { kind: "call", fnName: tok.value, args };
+      }
+    }
+
+    if (tok.type === "IDENT" || tok.type === "QUOTED_IDENT") {
+      this.consume();
+
+      if (tok.type === "IDENT" && this.peek().type === "STRING") {
+        const strTok = this.consume();
+        return {
+          kind: "cast",
+          expr: { kind: "literal", value: strTok.value },
+          targetType: tok.value.toLowerCase(),
+          isArray: false,
+        };
+      }
+
+      if (tok.type === "IDENT" && this.peek().type === "LPAREN") {
+        this.consume();
+        const args: WhereAst[] = [];
+        if (this.peek().type !== "RPAREN") {
+          args.push(this.parseOr());
+          while (this.peek().type === "COMMA") {
+            this.consume();
+            args.push(this.parseOr());
+          }
+        }
+        this.expect("RPAREN");
+        return { kind: "call", fnName: tok.value.toUpperCase(), args };
+      }
+
+      const parts = [tok.value];
+      while (this.peek().type === "DOT") {
+        this.consume();
+        const nextPart = this.peek();
+        if (nextPart.type !== "IDENT" && nextPart.type !== "QUOTED_IDENT") {
+          throw new SqlSyntaxError(
+            `syntax error at or near "${nextPart.value || "end of input"}"`,
+            nextPart.position
+          );
+        }
+        this.consume();
+        parts.push(nextPart.value);
+      }
+
+      if (parts.length === 1) {
+        return { kind: "column", name: parts[0]! };
+      }
+      return {
+        kind: "column",
+        qualifier: parts.slice(0, -1).join("."),
+        name: parts[parts.length - 1]!,
+      };
+    }
+
+    throw new SqlSyntaxError(
+      tok.type === "EOF"
+        ? "syntax error at end of input"
+        : `syntax error at or near "${tok.value}"`,
+      tok.position
+    );
+  }
+}
+
+export function parseWhereClauseWithSubqueries(whereSql: string): {
+  ast: WhereAst;
+  subqueries: SubquerySpec[];
+} {
+  const tokens = tokenizeWhereClause(whereSql);
+  const parser = new Parser(whereSql, tokens);
+  const ast = parser.parseRoot();
+  return { ast, subqueries: parser.subqueries };
+}
+
+export function parseWhereClause(whereSql: string): WhereAst {
+  return parseWhereClauseWithSubqueries(whereSql).ast;
+}
