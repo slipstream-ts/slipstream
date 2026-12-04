@@ -50,18 +50,60 @@ node src/cli.ts
 
 PostgreSQL logical replication slots require a **single, always-on 24/7 process** (never scale-to-zero or multi-replica) backed by a small persistent disk (`/data`) so clients keep their `handle` and `offset` cursors across restarts without `409 must-refetch` storms.
 
-All four supported targets share the exact same `src/cli.ts` entrypoint and lock replicas to `1` with auto-stop disabled:
+All four supported targets share the exact same `src/cli.ts` entrypoint and lock replicas to `1` with auto-stop disabled. You can run the interactive deployer (`scripts/deploy.ts`) or each provider's commands directly:
 
 ```bash
-npm run deploy            # Interactive target picker
-npm run deploy:railway    # Railway: native Node 24 via railway.json (zero Docker)
-npm run deploy:fly        # Fly.io: 512MB Machine (auto_stop_machines = "off") + 3GB NVMe via fly.toml
-npm run deploy:render     # Render: Starter always-on Blueprint + 3GB disk via render.yaml
-npm run deploy:vps        # Linux VPS (Hetzner / DO / Lightsail): systemd Restart=always unit
+npm run deploy            # Interactive target picker (prompts for DATABASE_URL & generates ELECTRIC_SECRET)
+npm run deploy:railway    # Railway one-liner
+npm run deploy:fly        # Fly.io one-liner
+npm run deploy:render     # Render Blueprint guide
+npm run deploy:vps        # Linux VPS systemd guide
 ```
 
-### Replacing Nginx / Varnish with Cloudflare Proxied DNS (Free)
-Put your sync domain (`sync.yourdomain.com`) behind **Cloudflare DNS with Proxy enabled (orange cloud)** pointing at your Railway / Fly / Render / VPS origin. Because `electric-ts` natively emits `Cache-Control`, `ETag`, and CORS headers, Cloudflare's free tier automatically provides TLS, **HTTP/2 & HTTP/3 multiplexing** (for 100+ concurrent shapes per tab), and **global edge CDN caching** of `/v1/shape` chunks with zero proxy configuration.
+### 1. Railway (`railway.json` — Zero Docker, Native Node 24)
+```bash
+# First-time setup (creates project + service, attaches /data volume in dashboard or CLI, sets vars, deploys):
+npx @railway/cli init --name electric-ts
+DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railway
+# Generate public HTTPS domain:
+npx @railway/cli domain
+```
+*(In the Railway dashboard, ensure a Volume is mounted at `/data` on the `electric-ts` service so `/data/shapes.sqlite` persists across redeploys.)*
+
+### 2. Fly.io (`fly.toml` — Always-On 512 MB Machine + 3 GB NVMe)
+```bash
+# Provisions the app, 3 GB `/data` volume, secrets, and a single non-autostopping machine (`--ha=false`):
+DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:fly
+
+# Or directly with `flyctl`:
+fly apps create electric-ts
+fly volumes create electric_data --size 3 --yes
+fly secrets set DATABASE_URL="postgres://..." ELECTRIC_SECRET="$(openssl rand -hex 32)"
+fly deploy --ha=false
+```
+
+### 3. Render (`render.yaml` — Always-On Starter Blueprint + 3 GB Disk)
+1. Push this repo to GitHub and open **Render Dashboard → Blueprints → New Blueprint Instance**.
+2. Select your repo — Render reads `render.yaml` (`plan: starter` always-on, `numInstances: 1`, 3 GB `/data` disk, auto-generated `ELECTRIC_SECRET`) and prompts only for `DATABASE_URL`.
+
+### 4. Bare Linux VPS — Hetzner / DigitalOcean / Lightsail (`deploy/electric-ts.service`)
+```bash
+# On any Ubuntu/Debian VM with Node.js 24+ installed:
+sudo git clone https://github.com/<you>/electric-ts.git /opt/electric-ts
+sudo mkdir -p /var/lib/electric-ts
+sudo tee /etc/electric-ts.env >/dev/null <<EOF
+DATABASE_URL="postgres://user:pass@host/db?sslmode=require"
+ELECTRIC_SECRET="$(openssl rand -hex 32)"
+EOF
+sudo chmod 600 /etc/electric-ts.env
+sudo cp /opt/electric-ts/deploy/electric-ts.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
+```
+
+### 5. Putting Cloudflare CDN in Front of Any Host Above (Replaces Nginx / Varnish — $0/mo)
+1. In Cloudflare DNS, add a `CNAME` record (e.g. `sync.yourdomain.com` → your Railway / Fly / Render hostname, or an `A` record to your VPS IP) with **Proxy status: Proxied (orange cloud ON)**.
+2. Set Cloudflare **SSL/TLS → Full (strict)**.
+3. Done — Cloudflare automatically terminates TLS, multiplexes browser shapes over **HTTP/2 & HTTP/3**, and caches `/v1/shape` snapshot chunks globally at the edge using `electric-ts`'s built-in `Cache-Control` and `ETag` headers.
 
 ---
 
