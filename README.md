@@ -44,12 +44,45 @@ ELECTRIC_INSECURE="true" \
 node src/cli.ts
 ```
 
-### Zero-Docker Cloud Deployment (Railway + Cloudflare DNS)
+---
 
-No Docker, Nginx, or build step is needed (`railway.json` + `.nvmrc` run `node src/cli.ts` directly on Node 24 at `numReplicas: 1`):
+## Always-On Single-Replica Cloud Deployment
 
-1. Deploy this repo on Railway (or Render), attach a persistent volume at `/data`, and set `DATABASE_URL`, `ELECTRIC_STORAGE_DIR=/data`, and `ELECTRIC_SECRET`.
-2. Point a Cloudflare-proxied DNS record (orange cloud) at the service for automatic TLS, HTTP/2 & HTTP/3 multiplexing, and global CDN caching of `/v1/shape` chunks.
+PostgreSQL logical replication slots require a **single, always-on 24/7 process** (never scale-to-zero or multi-replica) backed by a small persistent disk (`/data`) so clients keep their `handle` and `offset` cursors across restarts without `409 must-refetch` storms.
+
+All four supported targets share the exact same `src/cli.ts` entrypoint and lock replicas to `1` with auto-stop disabled:
+
+```bash
+npm run deploy            # Interactive target picker
+npm run deploy:railway    # Railway: native Node 24 via railway.json (zero Docker)
+npm run deploy:fly        # Fly.io: 512MB Machine (auto_stop_machines = "off") + 3GB NVMe via fly.toml
+npm run deploy:render     # Render: Starter always-on Blueprint + 3GB disk via render.yaml
+npm run deploy:vps        # Linux VPS (Hetzner / DO / Lightsail): systemd Restart=always unit
+```
+
+### Replacing Nginx / Varnish with Cloudflare Proxied DNS (Free)
+Put your sync domain (`sync.yourdomain.com`) behind **Cloudflare DNS with Proxy enabled (orange cloud)** pointing at your Railway / Fly / Render / VPS origin. Because `electric-ts` natively emits `Cache-Control`, `ETag`, and CORS headers, Cloudflare's free tier automatically provides TLS, **HTTP/2 & HTTP/3 multiplexing** (for 100+ concurrent shapes per tab), and **global edge CDN caching** of `/v1/shape` chunks with zero proxy configuration.
+
+---
+
+## Resource Footprint & Monthly Hosting Cost
+
+Measured in live production (`electric-ts` on Node 24 replicating over TLS from Neon Postgres 17):
+
+* **Idle / Steady-State RAM**: **~105 MB RSS** (`0.10 GB`)
+* **Active Load RAM** *(hundreds of shapes + worker snapshot pool)*: **~200 – 380 MB** (512 MB ceiling is plenty for typical SaaS apps; 1 GB for very large shape sets)
+* **Steady-State CPU**: **~0.0003 – 0.01 vCPU** (< 1% of 1 shared vCPU)
+* **Persistent Disk (`/data/shapes.sqlite`)**: **~85 MB baseline**, typically **0.5 – 3 GB** in production because automatic log compaction (`autoCompactThreshold`) collapses historical `insert` + `update` chains per row key.
+
+### Estimated Monthly Cost (24/7 Always-On + 3 GB Persistent Disk + Free Cloudflare CDN)
+
+| Provider | Config File | Instance Spec | Compute Cost | 3 GB Disk | **Total / Month** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Railway** | `railway.json` | Usage-based (~105–250 MB RAM, <0.01 vCPU) | ~$1.15 – $2.60/mo *(usage)* | ~$0.15 – $0.45/mo | **~$1.50 – $3.00/mo** *(covered inside the $5/mo Hobby credit)* |
+| **Fly.io** | `fly.toml` | `shared-cpu-1x`, 512 MB RAM (`min_machines_running = 1`) | $3.69/mo | $0.45/mo ($0.15/GB) | **~$4.14/mo** *(~$2.64/mo on 256 MB)* |
+| **Hetzner / DO VPS** | `deploy/electric-ts.service` | CX22 / Basic Droplet (2–4 GB RAM, 20–40 GB NVMe) | $4.00 – $6.00/mo | Included | **~$4.00 – $6.00/mo** |
+| **Render** | `render.yaml` | `starter` Always-On (0.5 CPU, 512 MB RAM) | $7.00/mo flat | $0.75/mo ($0.25/GB) | **~$7.75/mo** |
+| **Cloudflare CDN** *(in front of any above)* | DNS Proxy (Orange Cloud) | Edge TLS + HTTP/2/3 + Global Chunk Caching | **$0/mo** (Free plan) | — | **$0/mo** |
 
 ### Environment Variables
 

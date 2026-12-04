@@ -13,6 +13,11 @@
   },
   "scripts": {
     "start": "node src/cli.ts",
+    "deploy": "node scripts/deploy.ts",
+    "deploy:railway": "node scripts/deploy.ts railway",
+    "deploy:fly": "node scripts/deploy.ts fly",
+    "deploy:render": "node scripts/deploy.ts render",
+    "deploy:vps": "node scripts/deploy.ts vps",
     "test": "node --test 'test/*.test.ts'",
     "test:bun": "bun test",
     "test:upstream": "node scripts/run-upstream-vitest.ts",
