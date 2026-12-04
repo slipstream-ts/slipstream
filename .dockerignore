@@ -1,0 +1,11 @@
+.git
+.gitignore
+node_modules
+test
+scripts
+data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.DS_Store

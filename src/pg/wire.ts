@@ -14,6 +14,7 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import net from "node:net";
 import type { Duplex } from "node:stream";
+import tls from "node:tls";
 import { formatLsn, parseLsn, unixMsToPgTimestampUs } from "../offset.ts";
 import type {
   CommittedTransaction,
@@ -50,6 +51,15 @@ export type PgTransportStream = Duplex & {
   destroy(error?: Error): unknown;
 };
 
+export type PgSslMode =
+  | "disable"
+  | "allow"
+  | "prefer"
+  | "require"
+  | "no-verify"
+  | "verify-ca"
+  | "verify-full";
+
 export interface PgConnectionConfig {
   host: string;
   port: number;
@@ -57,6 +67,8 @@ export interface PgConnectionConfig {
   password?: string;
   database: string;
   replication?: boolean;
+  sslMode?: PgSslMode;
+  tlsOptions?: tls.ConnectionOptions;
   streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
 }
 
@@ -71,6 +83,24 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
   const host = url.hostname || "127.0.0.1";
   const port = url.port ? Number(url.port) : 5432;
   const replicationParam = url.searchParams.get("replication");
+
+  const rawSslMode = url.searchParams.get("sslmode")?.toLowerCase();
+  const rawSsl = url.searchParams.get("ssl")?.toLowerCase();
+  let sslMode: PgSslMode = "disable";
+  if (
+    rawSslMode === "disable" ||
+    rawSslMode === "allow" ||
+    rawSslMode === "prefer" ||
+    rawSslMode === "require" ||
+    rawSslMode === "no-verify" ||
+    rawSslMode === "verify-ca" ||
+    rawSslMode === "verify-full"
+  ) {
+    sslMode = rawSslMode;
+  } else if (rawSsl === "true" || rawSsl === "1" || rawSsl === "require") {
+    sslMode = "require";
+  }
+
   return {
     host,
     port,
@@ -78,6 +108,7 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
     password,
     database,
     replication: replicationParam === "database" || replicationParam === "true",
+    sslMode,
   };
 }
 
@@ -156,6 +187,8 @@ class SocketFrameQueue {
     socket.on("close", () => {
       this.failAll(new Error("PostgreSQL TCP socket closed"));
     });
+
+    socket.resume();
   }
 
   private appendBytes(chunk: Uint8Array): void {
@@ -411,6 +444,98 @@ function buildSyncMessage(): Uint8Array {
   return buildFrontendMessage("S", new Uint8Array(0));
 }
 
+function buildFlushMessage(): Uint8Array {
+  return buildFrontendMessage("H", new Uint8Array(0));
+}
+
+const PG_SSL_REQUEST_PACKET = new Uint8Array([
+  0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f,
+]);
+
+async function negotiatePostgresTls(
+  rawSocket: PgTransportStream,
+  config: PgConnectionConfig
+): Promise<PgTransportStream> {
+  const mode = config.sslMode ?? "disable";
+  if (mode === "disable") {
+    return rawSocket;
+  }
+
+  const responseByte = await new Promise<number>((resolve, reject) => {
+    const onData = (chunk: Buffer | Uint8Array) => {
+      if (chunk.length > 0) {
+        cleanup();
+        // Push back any trailing bytes if >1 arrived (unexpected before StartupMessage)
+        if (chunk.length > 1) {
+          rawSocket.unshift(chunk.subarray(1));
+        }
+        resolve(chunk[0]!);
+      }
+    };
+    const onErr = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onEnd = () => {
+      cleanup();
+      reject(new Error("PostgreSQL closed connection during SSLRequest"));
+    };
+    const cleanup = () => {
+      rawSocket.off("data", onData);
+      rawSocket.off("error", onErr);
+      rawSocket.off("end", onEnd);
+    };
+
+    rawSocket.on("data", onData);
+    rawSocket.once("error", onErr);
+    rawSocket.once("end", onEnd);
+    rawSocket.write(PG_SSL_REQUEST_PACKET, (err) => {
+      if (err) {
+        cleanup();
+        reject(err);
+      }
+    });
+  });
+
+  if (responseByte === 0x53 /* 'S' */) {
+    const rejectUnauthorized =
+      config.tlsOptions?.rejectUnauthorized ??
+      (mode === "verify-ca" || mode === "verify-full");
+    const servername =
+      config.tlsOptions?.servername ??
+      (net.isIP(config.host) === 0 ? config.host : undefined);
+
+    return await new Promise<tls.TLSSocket>((resolve, reject) => {
+      const tlsSock = tls.connect(
+        {
+          ...config.tlsOptions,
+          socket: rawSocket as net.Socket,
+          servername,
+          rejectUnauthorized,
+        },
+        () => resolve(tlsSock)
+      );
+      tlsSock.once("error", reject);
+      rawSocket.resume();
+    });
+  }
+
+  if (responseByte === 0x4e /* 'N' */) {
+    if (mode === "prefer" || mode === "allow") {
+      return rawSocket;
+    }
+    rawSocket.destroy();
+    throw new Error(
+      `PostgreSQL server refused SSL connection (sslmode=${mode})`
+    );
+  }
+
+  rawSocket.destroy();
+  throw new Error(
+    `Unexpected byte 0x${responseByte.toString(16)} in response to PostgreSQL SSLRequest`
+  );
+}
+
 export class PostgresWireClient {
   private readonly config: PgConnectionConfig;
   private socket: PgTransportStream | null = null;
@@ -418,6 +543,8 @@ export class PostgresWireClient {
   public serverParameters: Record<string, string> = {};
   public backendProcessId = 0;
   public backendSecretKey = 0;
+
+  public isTls = false;
 
   constructor(config: PgConnectionConfig) {
     this.config = config;
@@ -435,7 +562,7 @@ export class PostgresWireClient {
   }
 
   async connect(): Promise<void> {
-    const socket: PgTransportStream = this.config.streamFactory
+    const rawSocket: PgTransportStream = this.config.streamFactory
       ? await this.config.streamFactory()
       : await new Promise<net.Socket>((resolve, reject) => {
           const s = net.createConnection(
@@ -446,6 +573,8 @@ export class PostgresWireClient {
           s.once("error", reject);
         });
 
+    const socket = await negotiatePostgresTls(rawSocket, this.config);
+    this.isTls = socket instanceof tls.TLSSocket;
     this.socket = socket;
     this.frames = new SocketFrameQueue(socket);
 
@@ -644,6 +773,160 @@ export class PostgresWireClient {
     ]);
     await this.writeRaw(pipeline);
     return this.collectQueryResults();
+  }
+
+  /**
+   * Streams a large query in bounded `batchSize`-row chunks using PostgreSQL Extended Query
+   * Portal suspension (`Execute(maxRows)` -> `PortalSuspended ('s')`), keeping peak V8 heap
+   * constant regardless of table size.
+   */
+  async queryPortalBatches(
+    sql: string,
+    params: unknown[],
+    batchSize: number,
+    onBatch: (
+      rows: Array<Record<string, string | null>>,
+      fields: PgFieldDesc[]
+    ) => void | Promise<void>
+  ): Promise<void> {
+    const effectiveBatch = Math.max(1, Math.floor(batchSize));
+    const initialPipeline = concatUint8Arrays([
+      buildParseMessage(sql),
+      buildBindMessage(params),
+      buildDescribePortalMessage(),
+      buildExecuteMessage("", effectiveBatch),
+      buildFlushMessage(),
+    ]);
+    await this.writeRaw(initialPipeline);
+
+    let currentFields: PgFieldDesc[] = [];
+    let batchRows: Array<Record<string, string | null>> = [];
+    let finishedPortal = false;
+    let pendingError: Error | null = null;
+
+    while (!finishedPortal) {
+      const frame = await this.requireFrames().nextFrame();
+
+      switch (frame.type) {
+        case "1": // ParseComplete
+        case "2": // BindComplete
+        case "3": // CloseComplete
+        case "n": // NoData
+        case "N": // NoticeResponse
+        case "S": // ParameterStatus
+          break;
+
+        case "T": {
+          const view = new DataView(
+            frame.payload.buffer,
+            frame.payload.byteOffset,
+            frame.payload.byteLength
+          );
+          const numFields = view.getInt16(0, false);
+          let pos = 2;
+          currentFields = [];
+          for (let i = 0; i < numFields; i++) {
+            let nameEnd = pos;
+            while (
+              nameEnd < frame.payload.byteLength &&
+              frame.payload[nameEnd] !== 0
+            ) {
+              nameEnd++;
+            }
+            const name = textDecoder.decode(
+              frame.payload.subarray(pos, nameEnd)
+            );
+            pos = nameEnd + 1;
+            currentFields.push({
+              name,
+              tableOid: view.getInt32(pos, false),
+              columnAttrNumber: view.getInt16(pos + 4, false),
+              typeOid: view.getInt32(pos + 6, false),
+              typeSize: view.getInt16(pos + 10, false),
+              typeMod: view.getInt32(pos + 12, false),
+              formatCode: view.getInt16(pos + 16, false),
+            });
+            pos += 18;
+          }
+          break;
+        }
+
+        case "D": {
+          const view = new DataView(
+            frame.payload.buffer,
+            frame.payload.byteOffset,
+            frame.payload.byteLength
+          );
+          const numCols = view.getInt16(0, false);
+          let pos = 2;
+          const row: Record<string, string | null> = {};
+          for (let i = 0; i < numCols; i++) {
+            const len = view.getInt32(pos, false);
+            pos += 4;
+            const fieldName = currentFields[i]?.name ?? `col_${i}`;
+            if (len === -1) {
+              row[fieldName] = null;
+            } else {
+              row[fieldName] = textDecoder.decode(
+                frame.payload.subarray(pos, pos + len)
+              );
+              pos += len;
+            }
+          }
+          batchRows.push(row);
+          break;
+        }
+
+        case "s": {
+          // PortalSuspended: yield batch to caller, release array, and request next batch
+          if (batchRows.length > 0) {
+            const toDeliver = batchRows;
+            batchRows = [];
+            await onBatch(toDeliver, currentFields);
+          }
+          await this.writeRaw(
+            concatUint8Arrays([
+              buildExecuteMessage("", effectiveBatch),
+              buildFlushMessage(),
+            ])
+          );
+          break;
+        }
+
+        case "C": {
+          if (batchRows.length > 0) {
+            const toDeliver = batchRows;
+            batchRows = [];
+            await onBatch(toDeliver, currentFields);
+          }
+          finishedPortal = true;
+          break;
+        }
+
+        case "E": {
+          pendingError = new PostgresQueryError(
+            parseErrorFields(frame.payload)
+          );
+          finishedPortal = true;
+          break;
+        }
+      }
+    }
+
+    // Send Sync ('S') to close Extended Query cycle and await ReadyForQuery ('Z')
+    await this.writeRaw(buildSyncMessage());
+    while (true) {
+      const frame = await this.requireFrames().nextFrame();
+      if (frame.type === "E" && !pendingError) {
+        pendingError = new PostgresQueryError(parseErrorFields(frame.payload));
+      }
+      if (frame.type === "Z") {
+        break;
+      }
+    }
+    if (pendingError) {
+      throw pendingError;
+    }
   }
 
   private async collectQueryResults(): Promise<PgQueryResult[]> {
@@ -1080,11 +1363,79 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   }
 
   async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
-    const client = PostgresWireClient.fromUrl(
-      this.databaseUrl,
-      false,
-      this.streamFactory
+    if (this.streamFactory) {
+      const client = PostgresWireClient.fromUrl(
+        this.databaseUrl,
+        false,
+        this.streamFactory
+      );
+      await client.connect();
+      try {
+        const relation = await this.fetchRelationMetadata(
+          client,
+          def.schema,
+          def.table
+        );
+        if (!relation) {
+          throw new Error(
+            `Relation "${def.schema}"."${def.table}" does not exist`
+          );
+        }
+
+        await client.applyDisplaySettings();
+        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+
+        const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+
+        let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
+        let bindParams: unknown[] = [];
+        if (def.where) {
+          selectSql += ` WHERE ${def.where}`;
+          bindParams = buildOrderedParamList(def.params, def.where);
+        }
+
+        const dataRes = await client.queryParams(selectSql, bindParams);
+        await client.query("COMMIT");
+
+        const rows = this.normalizeResultRows(relation, dataRes[0]?.rows ?? []);
+        return { relation, lsn, pgSnapshot, rows };
+      } finally {
+        await client.close();
+      }
+    }
+
+    const collected: RowData[] = [];
+    const { relation, lsn, pgSnapshot } = await this.queryTableSnapshotStream(
+      def,
+      (batch) => {
+        for (const r of batch) collected.push(r);
+      }
     );
+    return { relation, lsn, pgSnapshot, rows: collected };
+  }
+
+  async queryTableSnapshotStream(
+    def: ShapeDefinition,
+    onRowsBatch: (
+      rows: RowData[],
+      meta: { relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }
+    ) => void | Promise<void>,
+    batchSize = 2000
+  ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }> {
+    if (this.streamFactory) {
+      const snap = await this.queryTableSnapshot(def);
+      const meta = {
+        relation: snap.relation,
+        lsn: snap.lsn,
+        pgSnapshot: snap.pgSnapshot,
+      };
+      for (let i = 0; i < snap.rows.length; i += batchSize) {
+        await onRowsBatch(snap.rows.slice(i, i + batchSize), meta);
+      }
+      return meta;
+    }
+
+    const client = PostgresWireClient.fromUrl(this.databaseUrl, false);
     await client.connect();
     try {
       const relation = await this.fetchRelationMetadata(
@@ -1093,13 +1444,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         def.table
       );
       if (!relation) {
-        throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
+        throw new Error(
+          `Relation "${def.schema}"."${def.table}" does not exist`
+        );
       }
 
       await client.applyDisplaySettings();
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
 
       const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+      const meta = { relation, lsn, pgSnapshot };
 
       let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
       let bindParams: unknown[] = [];
@@ -1108,11 +1462,18 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         bindParams = buildOrderedParamList(def.params, def.where);
       }
 
-      const dataRes = await client.queryParams(selectSql, bindParams);
-      await client.query("COMMIT");
+      await client.queryPortalBatches(
+        selectSql,
+        bindParams,
+        batchSize,
+        async (rawBatch) => {
+          const normalized = this.normalizeResultRows(relation, rawBatch);
+          await onRowsBatch(normalized, meta);
+        }
+      );
 
-      const rows = this.normalizeResultRows(relation, dataRes[0]?.rows ?? []);
-      return { relation, lsn, pgSnapshot, rows };
+      await client.query("COMMIT");
+      return meta;
     } finally {
       await client.close();
     }

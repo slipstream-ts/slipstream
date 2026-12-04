@@ -291,6 +291,14 @@ export interface SubsetSnapshotResult {
  */
 export interface SnapshotProvider {
   queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot>;
+  queryTableSnapshotStream?(
+    def: ShapeDefinition,
+    onRowsBatch: (
+      rows: RowData[],
+      meta: { relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }
+    ) => void | Promise<void>,
+    batchSize?: number
+  ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }>;
   querySubsetSnapshot?(
     def: ShapeDefinition,
     subset: SubsetParams
@@ -303,4 +311,5 @@ export interface SnapshotProvider {
     where?: string,
     params?: unknown[]
   ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot: PgSnapshot; rows: RowData[] }>;
+  close?(): Promise<void> | void;
 }

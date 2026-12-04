@@ -341,23 +341,23 @@ export function createElectricHttpHandler(
       );
     }
 
-    const readRes = shape.readChunk(parsedReq.offset, parsedReq.limit);
+    const readRes = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!readRes) {
       const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
       return mustRefetchResponse(fresh.handle, sendCacheHeaders);
     }
 
-    const messages: ShapeLogMessage[] = [...readRes.entries];
     // Upstream Electric (`api.ex` line 532): `offset=-1` NEVER sets `up-to-date`!
     const isUpToDate = !readRes.hasMore && parsedReq.offset !== "-1";
+    let trailingMessage: ShapeLogMessage | null = null;
     if (isUpToDate) {
       const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
-      messages.push({
+      trailingMessage = {
         headers: {
           control: "up-to-date",
           global_last_seen_lsn: globalLsn,
         },
-      });
+      };
     }
 
     const etag = `"${shape.handle}:${parsedReq.offset}:${readRes.nextOffset}"`;
@@ -369,7 +369,7 @@ export function createElectricHttpHandler(
       isLive: false,
       isUpToDate,
       isInitialOffset: parsedReq.offset === "-1",
-      hasData: readRes.entries.length > 0 || isUpToDate,
+      hasData: readRes.rawJsonItems.length > 0 || isUpToDate,
       method: request.method,
       sendCacheHeaders,
       cacheMaxAge,
@@ -381,7 +381,12 @@ export function createElectricHttpHandler(
       return new Response(null, { status: 304, headers });
     }
 
-    return new Response(JSON.stringify(messages), { status: 200, headers });
+    return buildRawJsonArrayResponse(
+      readRes.rawJsonItems,
+      trailingMessage,
+      200,
+      headers
+    );
   };
 }
 
@@ -801,13 +806,13 @@ async function serveLiveLongPoll(
   timeoutMs: number,
   sendCacheHeaders: boolean
 ): Promise<Response> {
-  let immediate = shape.readChunk(parsedReq.offset, parsedReq.limit);
+  let immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
   if (!immediate) {
     const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
     return mustRefetchResponse(fresh.handle, sendCacheHeaders);
   }
 
-  if (immediate.entries.length === 0) {
+  if (immediate.rawJsonItems.length === 0) {
     const waitResult = await shape.waitForChanges(
       parsedReq.offset,
       timeoutMs,
@@ -829,24 +834,24 @@ async function serveLiveLongPoll(
       return new Response(null, { status: 204, headers: baseCorsHeaders() });
     }
 
-    immediate = shape.readChunk(parsedReq.offset, parsedReq.limit);
+    immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!immediate) {
       const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
       return mustRefetchResponse(fresh.handle, sendCacheHeaders);
     }
   }
 
-  const noChanges = immediate.entries.length === 0;
-  const messages: ShapeLogMessage[] = [...immediate.entries];
+  const noChanges = immediate.rawJsonItems.length === 0;
   const isUpToDate = !immediate.hasMore;
+  let trailingMessage: ShapeLogMessage | null = null;
   if (isUpToDate) {
     const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
-    messages.push({
+    trailingMessage = {
       headers: {
         control: "up-to-date",
         global_last_seen_lsn: globalLsn,
       },
-    });
+    };
   }
 
   const nextCursor = computeNextLiveCursor(parsedReq.cursor, timeoutMs);
@@ -867,7 +872,12 @@ async function serveLiveLongPoll(
   });
   headers.set("etag", etag);
 
-  return new Response(JSON.stringify(messages), { status: 200, headers });
+  return buildRawJsonArrayResponse(
+    immediate.rawJsonItems,
+    trailingMessage,
+    200,
+    headers
+  );
 }
 
 function serveLiveSse(
@@ -914,30 +924,36 @@ function serveLiveSse(
         }
       };
 
+      const enqueueSseRawItems = (rawItems: string[]) => {
+        for (const raw of rawItems) {
+          controller.enqueue(textEncoder.encode(`data: ${raw}\n\n`));
+        }
+      };
+
       const flushPending = (): boolean => {
         while (true) {
-          const batch = shape.readChunk(cursorOffset, parsedReq.limit);
+          const batch = shape.readChunkRaw(cursorOffset, parsedReq.limit);
           if (!batch) {
             enqueueSseMessages([{ headers: { control: "must-refetch" } }]);
             return false;
           }
-          if (batch.entries.length === 0) {
+          if (batch.rawJsonItems.length === 0) {
             return true;
           }
           cursorOffset = batch.nextOffset;
-          const payload: ShapeLogMessage[] = [...batch.entries];
+          enqueueSseRawItems(batch.rawJsonItems);
           if (!batch.hasMore) {
-            payload.push({
-              headers: {
-                control: "up-to-date",
-                global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
+            enqueueSseMessages([
+              {
+                headers: {
+                  control: "up-to-date",
+                  global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
+                },
+                offset: cursorOffset as ShapeLogOffset,
               },
-              offset: cursorOffset as ShapeLogOffset,
-            });
-            enqueueSseMessages(payload);
+            ]);
             return true;
           }
-          enqueueSseMessages(payload);
         }
       };
 
@@ -1141,6 +1157,62 @@ function validationErrorResponse(
     }),
     { status: 400, headers }
   );
+}
+
+function buildRawJsonArrayResponse(
+  rawItems: string[],
+  trailingMessage: ShapeLogMessage | null,
+  status: number,
+  headers: Headers
+): Response {
+  const trailingJson = trailingMessage ? JSON.stringify(trailingMessage) : null;
+  if (rawItems.length === 0) {
+    const body = trailingJson ? `[${trailingJson}]` : "[]";
+    return new Response(body, { status, headers });
+  }
+
+  // Fast synchronous assembly for modest chunks
+  if (rawItems.length <= 512) {
+    const joined = rawItems.join(",");
+    const body = trailingJson ? `[${joined},${trailingJson}]` : `[${joined}]`;
+    return new Response(body, { status, headers });
+  }
+
+  // Chunked UTF-8 streaming for large log slices so V8 never allocates one giant string
+  const SLICE_BATCH = 256;
+  let offset = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset === 0) {
+        const end = Math.min(SLICE_BATCH, rawItems.length);
+        const firstSlice = "[" + rawItems.slice(0, end).join(",");
+        offset = end;
+        if (offset >= rawItems.length) {
+          const suffix = trailingJson ? `,${trailingJson}]` : "]";
+          controller.enqueue(textEncoder.encode(firstSlice + suffix));
+          controller.close();
+        } else {
+          controller.enqueue(textEncoder.encode(firstSlice));
+        }
+        return;
+      }
+
+      if (offset < rawItems.length) {
+        const end = Math.min(offset + SLICE_BATCH, rawItems.length);
+        const sliceStr = "," + rawItems.slice(offset, end).join(",");
+        offset = end;
+        if (offset >= rawItems.length) {
+          const suffix = trailingJson ? `,${trailingJson}]` : "]";
+          controller.enqueue(textEncoder.encode(sliceStr + suffix));
+          controller.close();
+        } else {
+          controller.enqueue(textEncoder.encode(sliceStr));
+        }
+      }
+    },
+  });
+
+  return new Response(stream, { status, headers });
 }
 
 function jsonResponse(data: unknown, status: number): Response {

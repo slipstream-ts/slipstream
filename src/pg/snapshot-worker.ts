@@ -1,0 +1,497 @@
+/**
+ * Multi-threaded PostgreSQL Snapshot Worker Pool (`node:worker_threads`).
+ *
+ * Offloads heavy `REPEATABLE READ` initial table snapshots (streamed in bounded
+ * portal batches), structured subset queries, and catalog queries onto background
+ * V8 worker threads so the main thread stays dedicated to low-latency WAL ingestion
+ * and live SSE / long-poll fan-out.
+ */
+
+import os from "node:os";
+import { isMainThread, parentPort, Worker } from "node:worker_threads";
+import type {
+  PgSnapshot,
+  RelationInfo,
+  RowData,
+  ShapeDefinition,
+  SnapshotProvider,
+  SubsetParams,
+  SubsetSnapshotResult,
+  TableSnapshot,
+} from "../types.ts";
+import { PostgresSnapshotProvider } from "./wire.ts";
+
+type WorkerRpcRequest =
+  | {
+      id: number;
+      databaseUrl: string;
+      action: "queryTableSnapshot";
+      def: ShapeDefinition;
+    }
+  | {
+      id: number;
+      databaseUrl: string;
+      action: "queryTableSnapshotStream";
+      def: ShapeDefinition;
+      batchSize: number;
+    }
+  | {
+      id: number;
+      databaseUrl: string;
+      action: "querySubsetSnapshot";
+      def: ShapeDefinition;
+      subset: SubsetParams;
+    }
+  | {
+      id: number;
+      databaseUrl: string;
+      action: "queryRows";
+      schema: string;
+      table: string;
+      where?: string;
+      params?: unknown[];
+    }
+  | {
+      id: number;
+      databaseUrl: string;
+      action: "getRelationInfo";
+      schema: string;
+      table: string;
+    }
+  | {
+      id: number;
+      databaseUrl: string;
+      action: "getRelationInfoByOid";
+      oid: number;
+    };
+
+type SnapshotMetaPayload = {
+  relation: RelationInfo;
+  lsn: bigint;
+  pgSnapshot?: PgSnapshot;
+};
+
+type WorkerRpcResponse =
+  | { id: number; type: "meta"; meta: SnapshotMetaPayload }
+  | { id: number; type: "batch"; rows: RowData[] }
+  | { id: number; type: "done"; result: unknown }
+  | {
+      id: number;
+      type: "error";
+      name: string;
+      message: string;
+      code?: string;
+    };
+
+// ============================================================================
+// Worker Thread Entrypoint
+// ============================================================================
+if (!isMainThread && parentPort) {
+  const providersByUrl = new Map<string, PostgresSnapshotProvider>();
+  const port = parentPort;
+
+  const getProvider = (url: string): PostgresSnapshotProvider => {
+    let p = providersByUrl.get(url);
+    if (!p) {
+      p = new PostgresSnapshotProvider(url);
+      providersByUrl.set(url, p);
+    }
+    return p;
+  };
+
+  port.on("message", async (req: WorkerRpcRequest) => {
+    try {
+      const provider = getProvider(req.databaseUrl);
+      switch (req.action) {
+        case "queryTableSnapshot": {
+          const result = await provider.queryTableSnapshot(req.def);
+          port.postMessage({
+            id: req.id,
+            type: "done",
+            result,
+          } satisfies WorkerRpcResponse);
+          break;
+        }
+        case "queryTableSnapshotStream": {
+          let sentMeta = false;
+          const meta = await provider.queryTableSnapshotStream(
+            req.def,
+            (rows, batchMeta) => {
+              if (!sentMeta) {
+                sentMeta = true;
+                port.postMessage({
+                  id: req.id,
+                  type: "meta",
+                  meta: batchMeta,
+                } satisfies WorkerRpcResponse);
+              }
+              port.postMessage({
+                id: req.id,
+                type: "batch",
+                rows,
+              } satisfies WorkerRpcResponse);
+            },
+            req.batchSize
+          );
+          port.postMessage({
+            id: req.id,
+            type: "done",
+            result: meta,
+          } satisfies WorkerRpcResponse);
+          break;
+        }
+        case "querySubsetSnapshot": {
+          const result = await provider.querySubsetSnapshot(
+            req.def,
+            req.subset
+          );
+          port.postMessage({
+            id: req.id,
+            type: "done",
+            result,
+          } satisfies WorkerRpcResponse);
+          break;
+        }
+        case "queryRows": {
+          const result = await provider.queryRows(
+            req.schema,
+            req.table,
+            req.where,
+            req.params
+          );
+          port.postMessage({
+            id: req.id,
+            type: "done",
+            result,
+          } satisfies WorkerRpcResponse);
+          break;
+        }
+        case "getRelationInfo": {
+          const result = await provider.getRelationInfo(req.schema, req.table);
+          port.postMessage({
+            id: req.id,
+            type: "done",
+            result,
+          } satisfies WorkerRpcResponse);
+          break;
+        }
+        case "getRelationInfoByOid": {
+          const result = await provider.getRelationInfoByOid(req.oid);
+          port.postMessage({
+            id: req.id,
+            type: "done",
+            result,
+          } satisfies WorkerRpcResponse);
+          break;
+        }
+      }
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      port.postMessage({
+        id: req.id,
+        type: "error",
+        name: e.name,
+        message: e.message,
+        code: (e as { code?: string }).code,
+      } satisfies WorkerRpcResponse);
+    }
+  });
+}
+
+// ============================================================================
+// Main Thread Pool Coordinator
+// ============================================================================
+
+interface PendingCall {
+  meta?: SnapshotMetaPayload;
+  onBatch?: (rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>;
+  batchChain: Promise<void>;
+  resolve: (val: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+interface PoolSlot {
+  worker: Worker;
+  inflight: Map<number, PendingCall>;
+}
+
+export interface WorkerSnapshotProviderOptions {
+  databaseUrl: string;
+  poolSize?: number;
+}
+
+export class WorkerSnapshotProvider implements SnapshotProvider {
+  private readonly databaseUrl: string;
+  private readonly maxWorkers: number;
+  private readonly slots: PoolSlot[] = [];
+  private readonly fallback: PostgresSnapshotProvider;
+  private nextReqId = 1;
+  private workerUnsupported = false;
+  private closed = false;
+
+  constructor(options: WorkerSnapshotProviderOptions) {
+    this.databaseUrl = options.databaseUrl;
+    const defaultSize = Math.min(
+      4,
+      Math.max(1, os.availableParallelism?.() ?? 2)
+    );
+    this.maxWorkers = options.poolSize ?? defaultSize;
+    this.fallback = new PostgresSnapshotProvider(options.databaseUrl);
+  }
+
+  async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
+    if (this.workerUnsupported || this.closed) {
+      return this.fallback.queryTableSnapshot(def);
+    }
+    const rows: RowData[] = [];
+    const meta = await this.queryTableSnapshotStream(def, (batch) => {
+      for (const r of batch) rows.push(r);
+    });
+    return { ...meta, rows };
+  }
+
+  async queryTableSnapshotStream(
+    def: ShapeDefinition,
+    onRowsBatch: (
+      rows: RowData[],
+      meta: SnapshotMetaPayload
+    ) => void | Promise<void>,
+    batchSize = 2000
+  ): Promise<SnapshotMetaPayload> {
+    if (this.workerUnsupported || this.closed) {
+      return this.fallback.queryTableSnapshotStream(def, onRowsBatch, batchSize);
+    }
+    return this.dispatch<SnapshotMetaPayload>(
+      {
+        id: this.nextReqId++,
+        databaseUrl: this.databaseUrl,
+        action: "queryTableSnapshotStream",
+        def,
+        batchSize,
+      },
+      onRowsBatch
+    );
+  }
+
+  async querySubsetSnapshot(
+    def: ShapeDefinition,
+    subset: SubsetParams
+  ): Promise<SubsetSnapshotResult> {
+    if (this.workerUnsupported || this.closed) {
+      return this.fallback.querySubsetSnapshot(def, subset);
+    }
+    return this.dispatch<SubsetSnapshotResult>({
+      id: this.nextReqId++,
+      databaseUrl: this.databaseUrl,
+      action: "querySubsetSnapshot",
+      def,
+      subset,
+    });
+  }
+
+  async queryRows(
+    schema: string,
+    table: string,
+    where?: string,
+    params?: unknown[]
+  ): Promise<{
+    relation: RelationInfo;
+    lsn: bigint;
+    pgSnapshot: PgSnapshot;
+    rows: RowData[];
+  }> {
+    if (this.workerUnsupported || this.closed) {
+      return this.fallback.queryRows(schema, table, where, params);
+    }
+    return this.dispatch({
+      id: this.nextReqId++,
+      databaseUrl: this.databaseUrl,
+      action: "queryRows",
+      schema,
+      table,
+      where,
+      params,
+    });
+  }
+
+  async getRelationInfo(
+    schema: string,
+    table: string
+  ): Promise<RelationInfo | null> {
+    if (this.workerUnsupported || this.closed) {
+      return this.fallback.getRelationInfo(schema, table);
+    }
+    return this.dispatch<RelationInfo | null>({
+      id: this.nextReqId++,
+      databaseUrl: this.databaseUrl,
+      action: "getRelationInfo",
+      schema,
+      table,
+    });
+  }
+
+  async getRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
+    if (this.workerUnsupported || this.closed) {
+      return this.fallback.getRelationInfoByOid(oid);
+    }
+    return this.dispatch<RelationInfo | null>({
+      id: this.nextReqId++,
+      databaseUrl: this.databaseUrl,
+      action: "getRelationInfoByOid",
+      oid,
+    });
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const terminations = this.slots.map((s) => s.worker.terminate());
+    this.slots.length = 0;
+    await Promise.allSettled(terminations);
+  }
+
+  private acquireSlot(): PoolSlot | null {
+    // Reuse an idle worker first
+    for (const s of this.slots) {
+      if (s.inflight.size === 0) {
+        return s;
+      }
+    }
+    // Spawn a new worker up to `maxWorkers`
+    if (this.slots.length < this.maxWorkers) {
+      try {
+        const worker = new Worker(new URL(import.meta.url));
+        worker.unref();
+        const slot: PoolSlot = {
+          worker,
+          inflight: new Map(),
+        };
+
+        worker.on("message", (msg: WorkerRpcResponse) => {
+          const pending = slot.inflight.get(msg.id);
+          if (!pending) return;
+
+          if (msg.type === "meta") {
+            pending.meta = msg.meta;
+            return;
+          }
+
+          if (msg.type === "batch") {
+            if (pending.onBatch && pending.meta) {
+              const fn = pending.onBatch;
+              const batchMeta = pending.meta;
+              pending.batchChain = pending.batchChain.then(() =>
+                fn(msg.rows, batchMeta)
+              );
+            }
+            return;
+          }
+
+          slot.inflight.delete(msg.id);
+          if (slot.inflight.size === 0) {
+            worker.unref();
+          }
+
+          if (msg.type === "error") {
+            const err = new Error(msg.message);
+            err.name = msg.name;
+            pending.batchChain.finally(() => pending.reject(err));
+          } else {
+            pending.batchChain
+              .then(() => pending.resolve(msg.result))
+              .catch((err) =>
+                pending.reject(
+                  err instanceof Error ? err : new Error(String(err))
+                )
+              );
+          }
+        });
+
+        worker.on("error", (err) => {
+          const idx = this.slots.indexOf(slot);
+          if (idx !== -1) this.slots.splice(idx, 1);
+          for (const p of slot.inflight.values()) {
+            p.reject(err instanceof Error ? err : new Error(String(err)));
+          }
+          slot.inflight.clear();
+        });
+
+        worker.on("exit", (code) => {
+          const idx = this.slots.indexOf(slot);
+          if (idx !== -1) this.slots.splice(idx, 1);
+          if (code !== 0) {
+            const err = new Error(`Snapshot worker exited with code ${code}`);
+            for (const p of slot.inflight.values()) {
+              p.reject(err);
+            }
+            slot.inflight.clear();
+          }
+        });
+
+        this.slots.push(slot);
+        return slot;
+      } catch {
+        this.workerUnsupported = true;
+        return null;
+      }
+    }
+
+    // Pick least-busy worker
+    let best = this.slots[0]!;
+    for (const s of this.slots) {
+      if (s.inflight.size < best.inflight.size) {
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  private dispatch<T>(
+    req: WorkerRpcRequest,
+    onBatch?: (rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>
+  ): Promise<T> {
+    const slot = this.acquireSlot();
+    if (!slot) {
+      // Fallback to in-thread provider if worker creation wasn't supported
+      switch (req.action) {
+        case "queryTableSnapshot":
+          return this.fallback.queryTableSnapshot(req.def) as Promise<T>;
+        case "queryTableSnapshotStream":
+          return this.fallback.queryTableSnapshotStream(
+            req.def,
+            onBatch!,
+            req.batchSize
+          ) as Promise<T>;
+        case "querySubsetSnapshot":
+          return this.fallback.querySubsetSnapshot(
+            req.def,
+            req.subset
+          ) as Promise<T>;
+        case "queryRows":
+          return this.fallback.queryRows(
+            req.schema,
+            req.table,
+            req.where,
+            req.params
+          ) as Promise<T>;
+        case "getRelationInfo":
+          return this.fallback.getRelationInfo(
+            req.schema,
+            req.table
+          ) as Promise<T>;
+        case "getRelationInfoByOid":
+          return this.fallback.getRelationInfoByOid(req.oid) as Promise<T>;
+      }
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      slot.worker.ref();
+      slot.inflight.set(req.id, {
+        onBatch,
+        batchChain: Promise.resolve(),
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      });
+      slot.worker.postMessage(req);
+    });
+  }
+}

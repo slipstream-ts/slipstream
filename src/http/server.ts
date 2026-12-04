@@ -7,6 +7,7 @@ import { ShapeManager } from "../engine/shape-manager.ts";
 import {
   PublicationManager,
 } from "../pg/publication-manager.ts";
+import { WorkerSnapshotProvider } from "../pg/snapshot-worker.ts";
 import {
   PostgresSnapshotProvider,
   PostgresWireClient,
@@ -35,6 +36,10 @@ export interface ElectricServerConfig {
   sqlitePath?: string;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
+  useSnapshotWorkerPool?: boolean;
+  snapshotWorkerPoolSize?: number;
+  snapshotBatchSize?: number;
+  onShapeError?: (handle: string, error: Error) => void;
   secret?: string;
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
@@ -66,10 +71,19 @@ export async function startElectricServer(
 ): Promise<RunningElectricServer> {
   const store =
     config.store ?? new SqliteShapeLogStore(config.sqlitePath ?? ":memory:");
-  const snapshotProvider =
+  const useWorkerPool =
+    config.useSnapshotWorkerPool ??
+    Boolean(config.databaseUrl && !config.pgStreamFactory);
+
+  const snapshotProvider: SnapshotProvider | null =
     config.snapshotProvider ??
     (config.databaseUrl
-      ? new PostgresSnapshotProvider(config.databaseUrl, config.pgStreamFactory)
+      ? useWorkerPool
+        ? new WorkerSnapshotProvider({
+            databaseUrl: config.databaseUrl,
+            poolSize: config.snapshotWorkerPoolSize,
+          })
+        : new PostgresSnapshotProvider(config.databaseUrl, config.pgStreamFactory)
       : null);
 
   if (!snapshotProvider) {
@@ -120,9 +134,11 @@ export async function startElectricServer(
     snapshotProvider,
     publicationManager,
     chunkBytesThreshold,
+    snapshotBatchSize: config.snapshotBatchSize,
     stackId: config.stackId,
     autoCompactThreshold: config.autoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
+    onShapeError: config.onShapeError,
   });
 
   let replicationConnected = !config.databaseUrl;
@@ -199,6 +215,7 @@ export async function startElectricServer(
           await replicationLoopPromise.catch(() => {});
         }
         await publicationManager?.close().catch(() => {});
+        await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
         store.close?.();
       },
     };
@@ -328,6 +345,7 @@ export async function startElectricServer(
         await replicationLoopPromise.catch(() => {});
       }
       await publicationManager?.close().catch(() => {});
+      await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
       store.close?.();
     },
   };

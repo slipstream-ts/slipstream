@@ -8,8 +8,9 @@ Runs natively on **Node.js 24+** (using Node's built-in TypeScript stripping, `n
 
 ## Features
 
-* **Direct PostgreSQL v3 Wire & `pgoutput` Logical Replication (`src/pg/`)**
-  * Speaks PostgreSQL's binary v3 wire protocol directly over TCP (`StartupMessage`, `Trust` / `Cleartext` / `MD5` / `SCRAM-SHA-256` auth, Simple & Extended Query pipelining `Parse`/`Bind`/`Describe`/`Execute`/`Sync`, `REPEATABLE READ` snapshot queries, `CREATE_REPLICATION_SLOT ... NOEXPORT_SNAPSHOT`, and `START_REPLICATION` in `CopyBoth` mode).
+* **Direct PostgreSQL v3 Wire, TLS (`sslmode=require`) & `pgoutput` Logical Replication (`src/pg/`)**
+  * Speaks PostgreSQL's binary v3 wire protocol directly over TCP & TLS (`SSLRequest` + `node:tls` socket upgrade supporting `sslmode=disable|allow|prefer|require|no-verify|verify-ca|verify-full` for Neon, Supabase, RDS, and Railway Postgres; `StartupMessage`; `Trust` / `Cleartext` / `MD5` / `SCRAM-SHA-256` auth; Simple & Extended Query pipelining; bounded `Execute(maxRows)` portal batch streaming; `CREATE_REPLICATION_SLOT ... NOEXPORT_SNAPSHOT`; and `START_REPLICATION` in `CopyBoth` mode).
+  * **Multi-Threaded Snapshot Worker Pool (`src/pg/snapshot-worker.ts`)**: Offloads large `REPEATABLE READ` table snapshots onto background `node:worker_threads` workers and streams rows in bounded portal batches so live WAL ingestion and SSE / long-poll fan-out on the main thread never stall.
   * Full binary `pgoutput` encoder & decoder (`Begin`, `Commit`, `Origin`, `Relation`, `Type`, `Insert`, `Update`, `Delete`, `Truncate`, `Message`, unchanged `TOAST` column reconstruction, and `StandbyStatusUpdate` LSN acknowledgements).
   * **Automatic `PublicationManager` (`src/pg/publication-manager.ts`)**: Automatically creates and updates PostgreSQL `PUBLICATION`s (`ALTER PUBLICATION ... ADD/DROP TABLE`), acquires `LOCK TABLE ... IN SHARE MODE` to close visibility gaps, upgrades subscribed tables to `REPLICA IDENTITY FULL`, and reference-counts shared relations across shapes.
 * **Snapshot Visibility (`xmin`/`xmax`/`xip_list`) & Byte-Size Log Chunking (`src/pg/xid.ts`, `src/engine/log-chunker.ts`)**
@@ -21,8 +22,10 @@ Runs natively on **Node.js 24+** (using Node's built-in TypeScript stripping, `n
   * **O(1) Equality Router**: Conjunctive equality indexing (`WHERE tenant_id = $1`) + reverse row-membership tracking across thousands of active Shapes.
 * **Structured Subset Snapshots (`src/where/subset.ts`, `src/http/handler.ts`)**
   * Supports on-demand subset snapshots via `GET` (`subset__where`, `subset__params`, `subset__order_by`, `subset__limit`, `subset__offset`, `subset__where_expr`, `subset__order_by_expr`) and `POST /v1/shape` JSON bodies, compiling structured expression ASTs and returning `{ metadata, data }` with `electric-snapshot: true`.
-* **Durable SQLite Shape Log, Crash Recovery & Compaction (`src/storage/`)**
+* **Durable SQLite Shape Log, Zero-Copy JSON Streaming & Fault Isolation (`src/storage/`, `src/engine/`)**
   * Persists Shape metadata, append-only logs, chunk checkpoints, row states, and `last_applied_lsn` in `node:sqlite` (`WAL` mode) so existing client `handle`s and `offset`s survive server restarts without `409 must-refetch` storms.
+  * **Zero-Copy Pre-Serialized JSON Chunk Streaming (`readChunkRaw`)**: Serves cached/SQLite shape log slices directly as UTF-8 JSON chunks without `JSON.parse` / `JSON.stringify` round-trips per HTTP request.
+  * **Per-Shape Fault Isolation**: Isolates unexpected per-shape errors to a targeted `409 must-refetch` invalidation without interrupting the WAL replication loop or sibling shapes.
 * **Full `/v1/shape` HTTP API + TypeScript Client (`src/http/`, `src/client/`)**
   * `GET /v1/shape`, `POST /v1/shape`, `DELETE /v1/shape`, `GET /v1/health`, `log=full|changes_only`, `offset=-1|now|<lsn>_<op>`, `live=true` long-polling with rotating `electric-cursor`, `live_sse=true` Server-Sent Events, `columns` projection, `replica=default|full`, `ETag` / `304 Not Modified`, `Cache-Control`, and `ELECTRIC_SECRET` auth.
   * Verified **699 / 699 (100%)** passing against the unmodified upstream `@electric-sql/client` v1.5.28 Vitest suite on live PostgreSQL 17.
@@ -35,10 +38,23 @@ Requires PostgreSQL configured with `wal_level = logical`:
 
 ```bash
 # Run with Node.js 24+ (zero install / zero build step required)
-DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
+DATABASE_URL="postgres://postgres:password@localhost:5432/mydb?sslmode=prefer" \
 ELECTRIC_STORAGE_DIR="./data" \
 ELECTRIC_INSECURE="true" \
 node src/cli.ts
+```
+
+### Docker / Single-Replica Cloud Deployment (Railway / Fly.io)
+
+Because a PostgreSQL logical replication slot allows a single active consumer at a time, deploy `electric-ts` as a **single stateful replica** backed by a persistent volume mounted at `/data`:
+
+```bash
+docker build -t electric-ts .
+docker run -p 3000:3000 \
+  -v electric_data:/data \
+  -e DATABASE_URL="postgres://user:pass@ep-example.us-east-2.aws.neon.tech/neondb?sslmode=require" \
+  -e ELECTRIC_SECRET="replace-with-strong-secret" \
+  electric-ts
 ```
 
 ### Environment Variables
@@ -63,8 +79,8 @@ node src/cli.ts
 ## Running Tests & Typecheck
 
 ```bash
-npm test              # Runs all 53 tests on stock Node.js 24+ (node --test)
-npm run test:bun      # Runs all 53 tests on Bun
+npm test              # Runs all 59 tests on stock Node.js 24+ (node --test)
+npm run test:bun      # Runs all 59 tests on Bun
 npm run test:upstream # Runs all 699 upstream @electric-sql/client Vitest tests against live Postgres
 npm run typecheck     # Strict tsc --noEmit check
 ```

@@ -42,6 +42,7 @@ export interface StoredLogEntry {
   key: string;
   operation: StoredEntryOperation;
   message: ShapeLogMessage;
+  rawJson?: string;
   byteSize?: number;
 }
 
@@ -51,6 +52,13 @@ export type RowStateMutation =
 
 export interface ReadLogResult<TMessage extends ShapeLogMessage = ChangeMessage> {
   entries: TMessage[];
+  hasMore: boolean;
+  nextOffset: ShapeLogOffset;
+  hitChunkBoundary?: boolean;
+}
+
+export interface ReadRawChunkResult {
+  rawJsonItems: string[];
   hasMore: boolean;
   nextOffset: ShapeLogOffset;
   hitChunkBoundary?: boolean;
@@ -79,7 +87,10 @@ export interface ShapeLogStore {
     entries: StoredLogEntry[],
     rowMutations: RowStateMutation[],
     latestOffset: ShapeLogOffset,
-    options?: { forceChunkCheckpoint?: boolean }
+    options?: {
+      forceChunkCheckpoint?: boolean;
+      snapshotEndOffset?: ShapeLogOffset;
+    }
   ): void;
 
   /**
@@ -100,6 +111,16 @@ export interface ShapeLogStore {
     afterOffset: string,
     limit: number
   ): ReadLogResult<ShapeLogMessage>;
+
+  /**
+   * Zero-copy pre-serialized variant of `readChunk`: returns raw UTF-8 JSON strings per log item
+   * without `JSON.parse` / `JSON.stringify` round-trips when serving HTTP responses.
+   */
+  readChunkRaw(
+    handle: string,
+    afterOffset: string,
+    limit: number
+  ): ReadRawChunkResult;
 
   getRowState(handle: string, rowKey: string): RowData | null;
   getAllRowStates(handle: string): Map<string, RowData>;

@@ -28,6 +28,7 @@ import type {
   CompactionOptions,
   CompactionStats,
   ReadLogResult,
+  ReadRawChunkResult,
   RowStateMutation,
   ShapeLogStore,
   StoredEntryOperation,
@@ -39,6 +40,7 @@ import {
   estimateEntryByteSize,
   findNextCheckpoint,
   pushUniqueCheckpoint,
+  serializeStoredEntryJson,
 } from "./memory.ts";
 
 const SQLITE_INF_OP = Number.MAX_SAFE_INTEGER;
@@ -271,7 +273,10 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     entries: StoredLogEntry[],
     rowMutations: RowStateMutation[],
     latestOffset: ShapeLogOffset,
-    options?: { forceChunkCheckpoint?: boolean }
+    options?: {
+      forceChunkCheckpoint?: boolean;
+      snapshotEndOffset?: ShapeLogOffset;
+    }
   ): void {
     const meta = this.getShapeMeta(handle);
     const threshold =
@@ -297,11 +302,16 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const updateMeta = this.db.prepare(`
       UPDATE shapes SET latest_offset = ? WHERE handle = ?
     `);
+    const updateSnapEnd = options?.snapshotEndOffset
+      ? this.db.prepare(`
+          UPDATE shapes SET snapshot_end_offset = ? WHERE handle = ?
+        `)
+      : null;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const entry of entries) {
-        const msgJson = JSON.stringify(entry.message);
+        const msgJson = serializeStoredEntryJson(entry);
         const txSort = encodeSortableTx(entry.txOffset);
         const opCol = encodeSqliteOp(entry.opOffset);
         insertLog.run(
@@ -315,10 +325,24 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         );
 
         const byteSize = entry.byteSize ?? Buffer.byteLength(msgJson, "utf8") + 1;
+        entry.byteSize = byteSize;
         const fit = fitIntoChunk(byteSize, chunkBytes, threshold);
         chunkBytes = fit.chunkBytesSize;
         if (fit.exceeded) {
           insertChunk.run(handle, txSort, opCol, entry.offset);
+        }
+      }
+
+      if (options?.snapshotEndOffset && updateSnapEnd) {
+        updateSnapEnd.run(options.snapshotEndOffset, handle);
+        const p = parseConcreteOffset(options.snapshotEndOffset);
+        if (p) {
+          insertChunk.run(
+            handle,
+            encodeSortableTx(p.txOffset),
+            encodeSqliteOp(p.opOffset),
+            options.snapshotEndOffset
+          );
         }
       }
 
@@ -605,6 +629,160 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         : (afterOffset as ShapeLogOffset));
 
     return { entries: out, hasMore, nextOffset, hitChunkBoundary };
+  }
+
+  readChunkRaw(
+    handle: string,
+    afterOffset: string,
+    limit: number
+  ): ReadRawChunkResult {
+    const meta = this.getShapeMeta(handle);
+    if (!meta) {
+      throw new Error(`Unknown shape handle "${handle}"`);
+    }
+
+    const checkpoints = this.getCheckpoints(handle);
+    const ceilingCheckpoint = findNextCheckpoint(checkpoints, afterOffset);
+
+    if (afterOffset === "-1") {
+      const rows = this.db
+        .prepare(
+          `SELECT row_key, operation, offset_str, message_json
+           FROM shape_log
+           WHERE handle = ?
+           ORDER BY tx_sort ASC, op_offset ASC, seq ASC`
+        )
+        .all(handle) as Array<{
+        row_key: string;
+        operation: string;
+        offset_str: string;
+        message_json: string;
+      }>;
+
+      const rawJsonItems: string[] = [];
+      const seenInserted = new Set<string>();
+      let idx = 0;
+      let lastReadOffset: ShapeLogOffset | null = null;
+      let hitChunkBoundary = false;
+
+      while (idx < rows.length && rawJsonItems.length < limit) {
+        const r = rows[idx]!;
+        const entryOffset = r.offset_str as ShapeLogOffset;
+        if (
+          ceilingCheckpoint &&
+          compareOffsets(entryOffset, ceilingCheckpoint) > 0
+        ) {
+          hitChunkBoundary = true;
+          break;
+        }
+        idx++;
+
+        if (r.operation === "insert") {
+          seenInserted.add(r.row_key);
+        } else if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
+          continue;
+        }
+        rawJsonItems.push(r.message_json);
+        lastReadOffset = entryOffset;
+
+        if (
+          ceilingCheckpoint &&
+          compareOffsets(entryOffset, ceilingCheckpoint) === 0 &&
+          (idx >= rows.length ||
+            compareOffsets(
+              rows[idx]!.offset_str as ShapeLogOffset,
+              ceilingCheckpoint
+            ) > 0)
+        ) {
+          hitChunkBoundary = true;
+          break;
+        }
+      }
+
+      let moreIdx = idx;
+      while (
+        moreIdx < rows.length &&
+        rows[moreIdx]!.operation === "delete" &&
+        !seenInserted.has(rows[moreIdx]!.row_key)
+      ) {
+        moreIdx++;
+      }
+
+      const nextOffset: ShapeLogOffset =
+        lastReadOffset ??
+        (hitChunkBoundary && ceilingCheckpoint
+          ? ceilingCheckpoint
+          : (meta.snapshotEndOffset ?? meta.latestOffset));
+
+      return {
+        rawJsonItems,
+        hasMore: moreIdx < rows.length,
+        nextOffset,
+        hitChunkBoundary,
+      };
+    }
+
+    const parsed = parseConcreteOffset(afterOffset);
+    if (!parsed) {
+      throw new Error(`Invalid offset "${afterOffset}"`);
+    }
+    const txSort = encodeSortableTx(parsed.txOffset);
+    const opCol = encodeSqliteOp(parsed.opOffset);
+
+    const rows = this.db
+      .prepare(
+        `SELECT offset_str, message_json
+         FROM shape_log
+         WHERE handle = ?
+           AND (tx_sort > ? OR (tx_sort = ? AND op_offset > ?))
+         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
+         LIMIT ?`
+      )
+      .all(handle, txSort, txSort, opCol, limit + 1) as Array<{
+      offset_str: string;
+      message_json: string;
+    }>;
+
+    const rawJsonItems: string[] = [];
+    let idx = 0;
+    let lastReadOffset: ShapeLogOffset | null = null;
+    let hitChunkBoundary = false;
+
+    while (idx < rows.length && rawJsonItems.length < limit) {
+      const r = rows[idx]!;
+      const entryOffset = r.offset_str as ShapeLogOffset;
+      if (
+        ceilingCheckpoint &&
+        compareOffsets(entryOffset, ceilingCheckpoint) > 0
+      ) {
+        hitChunkBoundary = true;
+        break;
+      }
+      idx++;
+      rawJsonItems.push(r.message_json);
+      lastReadOffset = entryOffset;
+      if (
+        ceilingCheckpoint &&
+        compareOffsets(entryOffset, ceilingCheckpoint) === 0 &&
+        (idx >= rows.length ||
+          compareOffsets(
+            rows[idx]!.offset_str as ShapeLogOffset,
+            ceilingCheckpoint
+          ) > 0)
+      ) {
+        hitChunkBoundary = true;
+        break;
+      }
+    }
+
+    const hasMore = idx < rows.length;
+    const nextOffset: ShapeLogOffset =
+      lastReadOffset ??
+      (hitChunkBoundary && ceilingCheckpoint
+        ? ceilingCheckpoint
+        : (afterOffset as ShapeLogOffset));
+
+    return { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
   }
 
   getRowState(handle: string, rowKey: string): RowData | null {

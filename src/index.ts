@@ -9,6 +9,7 @@ export * from "./pg/xid.ts";
 export * from "./pg/pgoutput.ts";
 export * from "./pg/ingestor.ts";
 export * from "./pg/publication-manager.ts";
+export * from "./pg/snapshot-worker.ts";
 export * from "./pg/wire.ts";
 export * from "./where/lexer.ts";
 export * from "./where/parser.ts";

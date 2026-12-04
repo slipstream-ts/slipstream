@@ -17,6 +17,7 @@ import type {
   CompactionOptions,
   CompactionStats,
   ReadLogResult,
+  ReadRawChunkResult,
   RowStateMutation,
   ShapeLogStore,
   StoredLogEntry,
@@ -84,6 +85,7 @@ export class ShapeInstance {
   private snapshotLsn = 0n;
   private pgSnapshot?: PgSnapshot;
   private snapshotEndOffset: ShapeLogOffset = "0_0";
+  private snapshotOpIdx = 0;
   private latestOffset: ShapeLogOffset = "0_0";
   private globalLastSeenLsn = 0n;
   private syntheticTxCounter = 1n;
@@ -234,21 +236,62 @@ export class ShapeInstance {
    * Initializes this Shape Log from a consistent Postgres `TableSnapshot`.
    */
   seedFromSnapshot(snapshot: TableSnapshot): void {
-    this.relation = snapshot.relation;
+    this.beginSnapshotStream({
+      relation: snapshot.relation,
+      lsn: snapshot.lsn,
+      pgSnapshot: snapshot.pgSnapshot,
+    });
+    this.appendSnapshotRowsBatch(snapshot.rows);
+    this.finalizeSnapshotStream();
+  }
+
+  /**
+   * Begins streaming an initial `TableSnapshot` in bounded row batches so large tables
+   * never buffer all rows simultaneously in V8 memory.
+   */
+  beginSnapshotStream(meta: {
+    relation: RelationInfo;
+    lsn: bigint;
+    pgSnapshot?: PgSnapshot;
+  }): void {
+    this.relation = meta.relation;
     this.projectedColumns = resolveProjectedColumns(
-      snapshot.relation,
+      meta.relation,
       this.definition.columns
     );
-    this.schema = buildShapeSchema(snapshot.relation, this.projectedColumns);
-    this.snapshotLsn = snapshot.lsn;
-    this.pgSnapshot = snapshot.pgSnapshot;
-    this.globalLastSeenLsn = snapshot.lsn;
+    this.schema = buildShapeSchema(meta.relation, this.projectedColumns);
+    this.snapshotLsn = meta.lsn;
+    this.pgSnapshot = meta.pgSnapshot;
+    this.globalLastSeenLsn = meta.lsn;
+    this.snapshotOpIdx = 0;
+    this.snapshotEndOffset = "0_0";
+    this.latestOffset = "0_0";
+
+    this.store.initShape({
+      handle: this.handle,
+      shapeKey: this.shapeKey,
+      definition: this.definition,
+      relation: this.relation,
+      schema: this.schema,
+      snapshotLsn: this.snapshotLsn,
+      pgSnapshot: this.pgSnapshot,
+      chunkBytesThreshold: this.chunkBytesThreshold,
+      latestOffset: "0_0",
+      minValidOffset: "-1",
+      createdAtMs: Date.now(),
+    });
+  }
+
+  /**
+   * Appends a bounded batch of rows to an in-progress initial snapshot stream.
+   */
+  appendSnapshotRowsBatch(rows: RowData[]): void {
+    if (rows.length === 0) return;
 
     const entries: StoredLogEntry[] = [];
     const rowMutations: RowStateMutation[] = [];
-    let opIdx = 0;
 
-    for (const fullRow of snapshot.rows) {
+    for (const fullRow of rows) {
       if (
         this.whereFilter &&
         !this.whereFilter.evaluate(fullRow, this.relation, this.subqueryValues)
@@ -256,6 +299,7 @@ export class ShapeInstance {
         continue;
       }
       const key = buildRowKey(this.relation, fullRow);
+      const opIdx = this.snapshotOpIdx++;
       const offset = formatOffset(0n, opIdx);
       const projectedValue = this.projectRow(fullRow);
 
@@ -280,12 +324,29 @@ export class ShapeInstance {
       });
       rowMutations.push({ kind: "upsert", key, row: fullRow });
       this.onRowMembershipChange?.(key, true, this);
-      opIdx++;
     }
 
+    if (entries.length > 0) {
+      const batchLatest = entries[entries.length - 1]!.offset;
+      this.latestOffset = batchLatest;
+      this.store.appendBatch(
+        this.handle,
+        entries,
+        rowMutations,
+        batchLatest
+      );
+    }
+  }
+
+  /**
+   * Finalizes an initial snapshot stream, emitting `snapshot-end` and sealing the snapshot chunk checkpoint.
+   */
+  finalizeSnapshotStream(): void {
+    const finalEntries: StoredLogEntry[] = [];
+    const endOpIdx = Math.max(0, this.snapshotOpIdx - 1);
+    const endOffset = formatOffset(0n, endOpIdx);
+
     if (this.pgSnapshot) {
-      const endOpIdx = Math.max(0, opIdx - 1);
-      const endOffset = formatOffset(0n, endOpIdx);
       const snapWire = formatPgSnapshotWire(this.pgSnapshot);
       const snapEndMsg: ControlMessage = {
         headers: {
@@ -294,7 +355,7 @@ export class ShapeInstance {
         },
         offset: endOffset,
       };
-      entries.push({
+      finalEntries.push({
         txOffset: 0n,
         opOffset: endOpIdx,
         offset: endOffset,
@@ -305,34 +366,20 @@ export class ShapeInstance {
     }
 
     const initialLatestOffset: ShapeLogOffset =
-      entries.length > 0 ? entries[entries.length - 1]!.offset : "0_0";
+      this.snapshotOpIdx > 0 || finalEntries.length > 0 ? endOffset : "0_0";
     this.snapshotEndOffset = initialLatestOffset;
     this.latestOffset = initialLatestOffset;
 
-    this.store.initShape({
-      handle: this.handle,
-      shapeKey: this.shapeKey,
-      definition: this.definition,
-      relation: this.relation,
-      schema: this.schema,
-      snapshotLsn: this.snapshotLsn,
-      pgSnapshot: this.pgSnapshot,
-      snapshotEndOffset: this.snapshotEndOffset,
-      chunkBytesThreshold: this.chunkBytesThreshold,
-      latestOffset: initialLatestOffset,
-      minValidOffset: "-1",
-      createdAtMs: Date.now(),
-    });
-
-    if (entries.length > 0) {
-      this.store.appendBatch(
-        this.handle,
-        entries,
-        rowMutations,
-        initialLatestOffset,
-        { forceChunkCheckpoint: true }
-      );
-    }
+    this.store.appendBatch(
+      this.handle,
+      finalEntries,
+      [],
+      initialLatestOffset,
+      {
+        forceChunkCheckpoint: true,
+        snapshotEndOffset: initialLatestOffset,
+      }
+    );
 
     this.initialized = true;
   }
@@ -811,11 +858,14 @@ export class ShapeInstance {
     const didMutateRows = rowMutations.length > 0;
     if (entries.length > 0 || rowMutations.length > 0) {
       if (entries.length > 0) {
-        const lastMsg = entries[entries.length - 1]!.message;
+        const lastEntry = entries[entries.length - 1]!;
+        const lastMsg = lastEntry.message;
         if ("key" in lastMsg) {
           lastMsg.headers.last = true;
+          lastEntry.rawJson = undefined;
+          lastEntry.byteSize = undefined;
         }
-        this.latestOffset = entries[entries.length - 1]!.offset;
+        this.latestOffset = lastEntry.offset;
       }
       this.store.appendBatch(
         this.handle,
@@ -1224,6 +1274,24 @@ export class ShapeInstance {
     }
 
     return this.store.readChunk(this.handle, afterOffset, limit);
+  }
+
+  readChunkRaw(
+    afterOffset: string,
+    limit: number
+  ): ReadRawChunkResult | null {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta) return null;
+
+    if (
+      afterOffset !== "-1" &&
+      meta.minValidOffset !== "-1" &&
+      compareOffsets(afterOffset, meta.minValidOffset) < 0
+    ) {
+      return null;
+    }
+
+    return this.store.readChunkRaw(this.handle, afterOffset, limit);
   }
 
   /**

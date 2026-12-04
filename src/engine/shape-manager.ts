@@ -45,9 +45,11 @@ export interface ShapeManagerOptions {
   snapshotProvider: SnapshotProvider;
   publicationManager?: PublicationManager;
   chunkBytesThreshold?: number;
+  snapshotBatchSize?: number;
   stackId?: string;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  onShapeError?: (handle: string, error: Error) => void;
 }
 
 export class ShapeManager {
@@ -55,9 +57,11 @@ export class ShapeManager {
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
   private readonly chunkBytesThreshold?: number;
+  private readonly snapshotBatchSize: number;
   private readonly stackId: string;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
+  private readonly onShapeError?: (handle: string, error: Error) => void;
 
   public readonly partitions = new PartitionRegistry();
 
@@ -78,9 +82,11 @@ export class ShapeManager {
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
     this.chunkBytesThreshold = options.chunkBytesThreshold;
+    this.snapshotBatchSize = options.snapshotBatchSize ?? 2000;
     this.stackId = options.stackId ?? "electric-ts";
     this.autoCompactThreshold = options.autoCompactThreshold ?? 10_000;
     this.autoCompactKeepTail = options.autoCompactKeepTail ?? 500;
+    this.onShapeError = options.onShapeError;
     this.globalLastProcessedLsn = this.store.getLastAppliedLsn();
     this.rehydratePersistedShapes();
   }
@@ -338,20 +344,6 @@ export class ShapeManager {
     this.inFlightWalBuffers.add(walBuffer);
 
     try {
-      const snapshot = await this.snapshotProvider.queryTableSnapshot(def);
-      this.recordKnownRelation(snapshot.relation);
-      if (snapshot.lsn > this.globalLastProcessedLsn) {
-        this.globalLastProcessedLsn = snapshot.lsn;
-      }
-
-      if (this.publicationManager && !preFetchedRel) {
-        await this.publicationManager.addShape(handle, {
-          schema: snapshot.relation.schema,
-          table: snapshot.relation.table,
-          oid: snapshot.relation.oid,
-        });
-      }
-
       const instance = new ShapeInstance({
         handle,
         shapeKey,
@@ -361,7 +353,7 @@ export class ShapeManager {
         stackId: this.stackId,
       });
 
-      // Seed subquery dependency sets prior to `seedFromSnapshot`
+      // Seed subquery dependency sets prior to snapshot initialization
       for (const dep of depShapes) {
         const initialSet = dep.shape.computeProjectedValueSet(dep.columns);
         instance.setSubqueryDependencyState(
@@ -375,7 +367,63 @@ export class ShapeManager {
       const bucket = this.ensureTableBucket(tableKey);
       this.bindRowMembershipCallback(bucket, instance);
 
-      instance.seedFromSnapshot(snapshot);
+      if (this.snapshotProvider.queryTableSnapshotStream) {
+        let beganStream = false;
+        const meta = await this.snapshotProvider.queryTableSnapshotStream(
+          def,
+          async (batchRows, batchMeta) => {
+            if (!beganStream) {
+              beganStream = true;
+              this.recordKnownRelation(batchMeta.relation);
+              if (batchMeta.lsn > this.globalLastProcessedLsn) {
+                this.globalLastProcessedLsn = batchMeta.lsn;
+              }
+              if (this.publicationManager && !preFetchedRel) {
+                await this.publicationManager.addShape(handle, {
+                  schema: batchMeta.relation.schema,
+                  table: batchMeta.relation.table,
+                  oid: batchMeta.relation.oid,
+                });
+              }
+              instance.beginSnapshotStream(batchMeta);
+            }
+            instance.appendSnapshotRowsBatch(batchRows);
+          },
+          this.snapshotBatchSize
+        );
+
+        if (!beganStream) {
+          this.recordKnownRelation(meta.relation);
+          if (meta.lsn > this.globalLastProcessedLsn) {
+            this.globalLastProcessedLsn = meta.lsn;
+          }
+          if (this.publicationManager && !preFetchedRel) {
+            await this.publicationManager.addShape(handle, {
+              schema: meta.relation.schema,
+              table: meta.relation.table,
+              oid: meta.relation.oid,
+            });
+          }
+          instance.beginSnapshotStream(meta);
+        }
+        instance.finalizeSnapshotStream();
+      } else {
+        const snapshot = await this.snapshotProvider.queryTableSnapshot(def);
+        this.recordKnownRelation(snapshot.relation);
+        if (snapshot.lsn > this.globalLastProcessedLsn) {
+          this.globalLastProcessedLsn = snapshot.lsn;
+        }
+
+        if (this.publicationManager && !preFetchedRel) {
+          await this.publicationManager.addShape(handle, {
+            schema: snapshot.relation.schema,
+            table: snapshot.relation.table,
+            oid: snapshot.relation.oid,
+          });
+        }
+
+        instance.seedFromSnapshot(snapshot);
+      }
 
       // Wire live projection listeners from dependency Shapes -> outer `instance`
       if (depShapes.length > 0) {
@@ -392,63 +440,67 @@ export class ShapeManager {
             dep.columns,
             async (added, removed, txContext) => {
               if (instance.isInvalidated) return;
-              const polarity =
-                instance.subqueryPlan?.dependencyPolarities.get(dep.depIndex) ??
-                "positive";
-              const updatedSet = dep.shape.computeProjectedValueSet(dep.columns);
+              try {
+                const polarity =
+                  instance.subqueryPlan?.dependencyPolarities.get(dep.depIndex) ??
+                  "positive";
+                const updatedSet = dep.shape.computeProjectedValueSet(dep.columns);
 
-              if (polarity === "positive") {
-                if (removed.size > 0) {
-                  await instance.applySubqueryMoveOut({
-                    dependencyIndex: dep.depIndex,
-                    depHandle: dep.shape.handle,
-                    polarity: "positive",
-                    changedValues: removed,
-                    updatedDependencySet: updatedSet,
-                    txContext,
-                  });
+                if (polarity === "positive") {
+                  if (removed.size > 0) {
+                    await instance.applySubqueryMoveOut({
+                      dependencyIndex: dep.depIndex,
+                      depHandle: dep.shape.handle,
+                      polarity: "positive",
+                      changedValues: removed,
+                      updatedDependencySet: updatedSet,
+                      txContext,
+                    });
+                  }
+                  if (added.size > 0) {
+                    const moveInData = await this.queryMoveInCandidates(
+                      instance,
+                      dep.depIndex,
+                      added
+                    );
+                    await instance.applySubqueryMoveIn({
+                      dependencyIndex: dep.depIndex,
+                      updatedDependencySet: updatedSet,
+                      candidateRows: moveInData.rows,
+                      pgSnapshot: moveInData.pgSnapshot,
+                      txContext,
+                    });
+                  }
+                } else {
+                  // Negated (`NOT IN`)
+                  if (added.size > 0) {
+                    await instance.applySubqueryMoveOut({
+                      dependencyIndex: dep.depIndex,
+                      depHandle: dep.shape.handle,
+                      polarity: "negated",
+                      changedValues: added,
+                      updatedDependencySet: updatedSet,
+                      txContext,
+                    });
+                  }
+                  if (removed.size > 0) {
+                    const moveInData = await this.queryMoveInCandidates(
+                      instance,
+                      dep.depIndex,
+                      removed,
+                      true
+                    );
+                    await instance.applySubqueryMoveIn({
+                      dependencyIndex: dep.depIndex,
+                      updatedDependencySet: updatedSet,
+                      candidateRows: moveInData.rows,
+                      pgSnapshot: moveInData.pgSnapshot,
+                      txContext,
+                    });
+                  }
                 }
-                if (added.size > 0) {
-                  const moveInData = await this.queryMoveInCandidates(
-                    instance,
-                    dep.depIndex,
-                    added
-                  );
-                  await instance.applySubqueryMoveIn({
-                    dependencyIndex: dep.depIndex,
-                    updatedDependencySet: updatedSet,
-                    candidateRows: moveInData.rows,
-                    pgSnapshot: moveInData.pgSnapshot,
-                    txContext,
-                  });
-                }
-              } else {
-                // Negated (`NOT IN`)
-                if (added.size > 0) {
-                  await instance.applySubqueryMoveOut({
-                    dependencyIndex: dep.depIndex,
-                    depHandle: dep.shape.handle,
-                    polarity: "negated",
-                    changedValues: added,
-                    updatedDependencySet: updatedSet,
-                    txContext,
-                  });
-                }
-                if (removed.size > 0) {
-                  const moveInData = await this.queryMoveInCandidates(
-                    instance,
-                    dep.depIndex,
-                    removed,
-                    true
-                  );
-                  await instance.applySubqueryMoveIn({
-                    dependencyIndex: dep.depIndex,
-                    updatedDependencySet: updatedSet,
-                    candidateRows: moveInData.rows,
-                    pgSnapshot: moveInData.pgSnapshot,
-                    txContext,
-                  });
-                }
+              } catch (err) {
+                this.isolateShapeError(instance, err);
               }
             }
           );
@@ -601,16 +653,22 @@ export class ShapeManager {
     const mutatedDependencyShapes: ShapeInstance[] = [];
 
     for (const [shape, changes] of perShapeChanges) {
-      const { didMutateRows } = shape.applyChanges(tx, changes);
-      if (didMutateRows) {
-        mutatedDependencyShapes.push(shape);
-      }
-      if (
-        this.autoCompactThreshold > 0 &&
-        !shape.subqueryPlan &&
-        this.store.getEntryCount(shape.handle) > this.autoCompactThreshold
-      ) {
-        shape.compact({ keepTailCount: this.autoCompactKeepTail });
+      try {
+        const { didMutateRows } = shape.applyChanges(tx, changes);
+        if (didMutateRows) {
+          mutatedDependencyShapes.push(shape);
+        }
+        if (
+          this.autoCompactThreshold > 0 &&
+          !shape.subqueryPlan &&
+          this.store.getEntryCount(shape.handle) > this.autoCompactThreshold
+        ) {
+          shape.compact({ keepTailCount: this.autoCompactKeepTail });
+        }
+      } catch (err) {
+        // Per-shape fault isolation: isolate a failing shape via `409 must-refetch`
+        // without crashing the WAL replication loop or affecting sibling shapes.
+        this.isolateShapeError(shape, err);
       }
     }
 
@@ -635,7 +693,26 @@ export class ShapeManager {
     txContext: { lsn: bigint; xid: number }
   ): Promise<void> {
     for (const s of shapes) {
-      await s.flushProjectionNotifications(txContext);
+      try {
+        await s.flushProjectionNotifications(txContext);
+      } catch (err) {
+        this.isolateShapeError(s, err);
+      }
+    }
+  }
+
+  private isolateShapeError(shape: ShapeInstance, err: unknown): void {
+    const error = err instanceof Error ? err : new Error(String(err));
+    try {
+      this.onShapeError?.(shape.handle, error);
+    } catch {
+      // Never let an error hook crash the replication loop
+    }
+    const replacementHandle = `${Date.now()}-${randomUUID().slice(0, 12)}`;
+    try {
+      this.invalidateShapeInstance(shape, replacementHandle);
+    } catch {
+      shape.invalidate(replacementHandle);
     }
   }
 
@@ -663,9 +740,13 @@ export class ShapeManager {
   }
 
   compactAll(options?: CompactionOptions): void {
-    for (const shape of this.activeByShapeKey.values()) {
+    for (const shape of Array.from(this.activeByShapeKey.values())) {
       if (!shape.isInvalidated && !shape.subqueryPlan) {
-        shape.compact(options);
+        try {
+          shape.compact(options);
+        } catch (err) {
+          this.isolateShapeError(shape, err);
+        }
       }
     }
   }

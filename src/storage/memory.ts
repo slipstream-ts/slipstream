@@ -17,17 +17,24 @@ import type {
   CompactionOptions,
   CompactionStats,
   ReadLogResult,
+  ReadRawChunkResult,
   RowStateMutation,
   ShapeLogStore,
   StoredLogEntry,
   StoredShapeMeta,
 } from "./interface.ts";
 
-const textEncoder = new TextEncoder();
+export function serializeStoredEntryJson(entry: StoredLogEntry): string {
+  if (entry.rawJson !== undefined) return entry.rawJson;
+  const json = JSON.stringify(entry.message);
+  entry.rawJson = json;
+  return json;
+}
 
 export function estimateEntryByteSize(entry: StoredLogEntry): number {
   if (entry.byteSize !== undefined) return entry.byteSize;
-  const bytes = textEncoder.encode(JSON.stringify(entry.message)).byteLength + 1;
+  const raw = serializeStoredEntryJson(entry);
+  const bytes = Buffer.byteLength(raw, "utf8") + 1;
   entry.byteSize = bytes;
   return bytes;
 }
@@ -82,7 +89,10 @@ export class MemoryShapeLogStore implements ShapeLogStore {
     entries: StoredLogEntry[],
     rowMutations: RowStateMutation[],
     latestOffset: ShapeLogOffset,
-    options?: { forceChunkCheckpoint?: boolean }
+    options?: {
+      forceChunkCheckpoint?: boolean;
+      snapshotEndOffset?: ShapeLogOffset;
+    }
   ): void {
     const bucket = this.requireBucket(handle);
     const threshold =
@@ -96,6 +106,11 @@ export class MemoryShapeLogStore implements ShapeLogStore {
       if (fit.exceeded) {
         pushUniqueCheckpoint(bucket.chunkCheckpoints, entry.offset);
       }
+    }
+
+    if (options?.snapshotEndOffset !== undefined) {
+      bucket.meta.snapshotEndOffset = options.snapshotEndOffset;
+      pushUniqueCheckpoint(bucket.chunkCheckpoints, options.snapshotEndOffset);
     }
 
     if (options?.forceChunkCheckpoint) {
@@ -282,6 +297,98 @@ export class MemoryShapeLogStore implements ShapeLogStore {
           : (afterOffset as ShapeLogOffset));
 
     return { entries: out, hasMore, nextOffset, hitChunkBoundary };
+  }
+
+  readChunkRaw(
+    handle: string,
+    afterOffset: string,
+    limit: number
+  ): ReadRawChunkResult {
+    const bucket = this.requireBucket(handle);
+    const isInitial = afterOffset === "-1";
+
+    const ceilingCheckpoint = findNextCheckpoint(
+      bucket.chunkCheckpoints,
+      afterOffset
+    );
+
+    let startIdx = 0;
+    if (!isInitial) {
+      let lo = 0;
+      let hi = bucket.entries.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (compareOffsets(bucket.entries[mid]!.offset, afterOffset) <= 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      startIdx = lo;
+    }
+
+    const rawJsonItems: string[] = [];
+    const seenInsertedKeys = isInitial ? new Set<string>() : null;
+    let idx = startIdx;
+    let lastReadOffset: ShapeLogOffset | null = null;
+    let hitChunkBoundary = false;
+
+    while (idx < bucket.entries.length && rawJsonItems.length < limit) {
+      const entry = bucket.entries[idx]!;
+      if (
+        ceilingCheckpoint &&
+        compareOffsets(entry.offset, ceilingCheckpoint) > 0
+      ) {
+        hitChunkBoundary = true;
+        break;
+      }
+      idx++;
+
+      if (isInitial) {
+        if (entry.operation === "insert") {
+          seenInsertedKeys!.add(entry.key);
+        } else if (
+          entry.operation === "delete" &&
+          !seenInsertedKeys!.has(entry.key)
+        ) {
+          continue;
+        }
+      }
+      rawJsonItems.push(serializeStoredEntryJson(entry));
+      lastReadOffset = entry.offset;
+
+      if (
+        ceilingCheckpoint &&
+        compareOffsets(entry.offset, ceilingCheckpoint) === 0 &&
+        (idx >= bucket.entries.length ||
+          compareOffsets(bucket.entries[idx]!.offset, ceilingCheckpoint) > 0)
+      ) {
+        hitChunkBoundary = true;
+        break;
+      }
+    }
+
+    let moreIdx = idx;
+    if (isInitial) {
+      while (
+        moreIdx < bucket.entries.length &&
+        bucket.entries[moreIdx]!.operation === "delete" &&
+        !seenInsertedKeys!.has(bucket.entries[moreIdx]!.key)
+      ) {
+        moreIdx++;
+      }
+    }
+
+    const hasMore = moreIdx < bucket.entries.length;
+    const nextOffset: ShapeLogOffset =
+      lastReadOffset ??
+      (hitChunkBoundary && ceilingCheckpoint
+        ? ceilingCheckpoint
+        : isInitial
+          ? (bucket.meta.snapshotEndOffset ?? bucket.meta.latestOffset)
+          : (afterOffset as ShapeLogOffset));
+
+    return { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
   }
 
   getRowState(handle: string, rowKey: string): RowData | null {
@@ -483,6 +590,7 @@ export function compactEntrySlice(
       survivors.push({
         ...acc.latestEntry,
         operation: "delete",
+        rawJson: undefined,
         byteSize: undefined,
         message: {
           ...latestMsg,
@@ -506,6 +614,7 @@ export function compactEntrySlice(
       survivors.push({
         ...acc.latestEntry,
         operation: effectiveOp,
+        rawJson: undefined,
         byteSize: undefined,
         message: compactedMsg,
       });
