@@ -44,18 +44,12 @@ ELECTRIC_INSECURE="true" \
 node src/cli.ts
 ```
 
-### Docker / Single-Replica Cloud Deployment (Railway / Fly.io)
+### Zero-Docker Cloud Deployment (Railway + Cloudflare DNS)
 
-Because a PostgreSQL logical replication slot allows a single active consumer at a time, deploy `electric-ts` as a **single stateful replica** backed by a persistent volume mounted at `/data`:
+No Docker, Nginx, or build step is needed (`railway.json` + `.nvmrc` run `node src/cli.ts` directly on Node 24 at `numReplicas: 1`):
 
-```bash
-docker build -t electric-ts .
-docker run -p 3000:3000 \
-  -v electric_data:/data \
-  -e DATABASE_URL="postgres://user:pass@ep-example.us-east-2.aws.neon.tech/neondb?sslmode=require" \
-  -e ELECTRIC_SECRET="replace-with-strong-secret" \
-  electric-ts
-```
+1. Deploy this repo on Railway (or Render), attach a persistent volume at `/data`, and set `DATABASE_URL`, `ELECTRIC_STORAGE_DIR=/data`, and `ELECTRIC_SECRET`.
+2. Point a Cloudflare-proxied DNS record (orange cloud) at the service for automatic TLS, HTTP/2 & HTTP/3 multiplexing, and global CDN caching of `/v1/shape` chunks.
 
 ### Environment Variables
 
@@ -68,8 +62,9 @@ docker run -p 3000:3000 \
 | `SQLITE_PATH` | `:memory:` | Explicit SQLite file path (overrides `ELECTRIC_STORAGE_DIR`) |
 | `ELECTRIC_SECRET` | *(none)* | Shared secret verified via `?secret=` or `Authorization: Bearer` |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to disable `ELECTRIC_SECRET` enforcement |
-| `ELECTRIC_REPLICATION_SLOT` | `electric_slot_default` | PostgreSQL logical replication slot name |
-| `ELECTRIC_PUBLICATION_NAME` | `electric_publication_default` | PostgreSQL publication name |
+| `ELECTRIC_REPLICATION_STREAM_ID` | `default` | Namespace suffix for default slot & publication names |
+| `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_<stream_id>` | PostgreSQL logical replication slot name |
+| `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_<stream_id>` | PostgreSQL publication name |
 | `ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD` | `10485760` (10 MB) | Byte threshold per shape log chunk |
 | `ELECTRIC_CACHE_MAX_AGE` | `60` | Non-live `Cache-Control` `max-age` (seconds) |
 | `ELECTRIC_CACHE_STALE_AGE` | `300` | Non-live `Cache-Control` `stale-while-revalidate` (seconds) |

@@ -7,8 +7,9 @@
  * - `ELECTRIC_PORT` or `PORT` (default: `3000`)
  * - `ELECTRIC_STORAGE_DIR` or `SQLITE_PATH` (default: `./electric-shapes.sqlite`)
  * - `ELECTRIC_SECRET` (optional bearer/query secret unless `ELECTRIC_INSECURE=true`)
- * - `ELECTRIC_REPLICATION_SLOT` (default: `electric_slot_default`)
- * - `ELECTRIC_PUBLICATION_NAME` (default: `electric_publication_default`)
+ * - `ELECTRIC_REPLICATION_STREAM_ID` (default: `default`)
+ * - `ELECTRIC_REPLICATION_SLOT` (default: `electric_ts_slot_<stream_id>`)
+ * - `ELECTRIC_PUBLICATION_NAME` (default: `electric_ts_publication_<stream_id>`)
  */
 
 import path from "node:path";
@@ -44,10 +45,12 @@ async function main(): Promise<void> {
     }
   }
 
+  const streamId = process.env.ELECTRIC_REPLICATION_STREAM_ID ?? "default";
   const slotName =
-    process.env.ELECTRIC_REPLICATION_SLOT ?? "electric_slot_default";
+    process.env.ELECTRIC_REPLICATION_SLOT ?? `electric_ts_slot_${streamId}`;
   const publicationName =
-    process.env.ELECTRIC_PUBLICATION_NAME ?? "electric_publication_default";
+    process.env.ELECTRIC_PUBLICATION_NAME ??
+    `electric_ts_publication_${streamId}`;
 
   const server = await startElectricServer({
     port,

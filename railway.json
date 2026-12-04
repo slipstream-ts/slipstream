@@ -1,0 +1,13 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {
+    "buildCommand": "echo 'Zero-dependency TypeScript — no build step required'"
+  },
+  "deploy": {
+    "startCommand": "node src/cli.ts",
+    "healthcheckPath": "/v1/health",
+    "healthcheckTimeout": 30,
+    "numReplicas": 1,
+    "restartPolicyType": "ALWAYS"
+  }
+}
