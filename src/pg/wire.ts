@@ -155,12 +155,15 @@ export class PostgresQueryError extends Error {
  * Buffered frame reader over a Node/Bun TCP `net.Socket`.
  */
 class SocketFrameQueue {
-  private buffer: Uint8Array = new Uint8Array(0);
+  private pendingChunks: Uint8Array[] = [];
+  private pendingBytes = 0;
   private frameQueue: RawBackendFrame[] = [];
+  private frameHead = 0;
   private waiters: Array<{
     resolve: (frame: RawBackendFrame) => void;
     reject: (err: Error) => void;
   }> = [];
+  private waiterHead = 0;
   private closedError: Error | null = null;
 
   private readonly socket: PgTransportStream;
@@ -168,12 +171,13 @@ class SocketFrameQueue {
   constructor(socket: PgTransportStream) {
     this.socket = socket;
     socket.on("data", (chunk: Buffer | Uint8Array) => {
-      this.appendBytes(
+      const view =
         chunk instanceof Uint8Array
-          ? chunk
-          : new Uint8Array(chunk)
-      );
-      this.drainFrames();
+          ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+          : new Uint8Array(chunk);
+      if (view.byteLength > 0) {
+        this.onChunk(view);
+      }
     });
 
     socket.on("error", (err) => {
@@ -191,45 +195,95 @@ class SocketFrameQueue {
     socket.resume();
   }
 
-  private appendBytes(chunk: Uint8Array): void {
-    if (this.buffer.byteLength === 0) {
-      this.buffer = new Uint8Array(chunk);
+  private onChunk(chunk: Uint8Array): void {
+    // Fast path: no leftover partial frame — parse frames directly out of `chunk` without copying
+    if (this.pendingBytes === 0) {
+      let offset = 0;
+      while (chunk.byteLength - offset >= 5) {
+        const typeChar = String.fromCharCode(chunk[offset]!);
+        const len =
+          ((chunk[offset + 1]! << 24) |
+            (chunk[offset + 2]! << 16) |
+            (chunk[offset + 3]! << 8) |
+            chunk[offset + 4]!) >>>
+          0;
+        if (len < 4) {
+          this.failAll(new Error(`Invalid PostgreSQL frame length ${len}`));
+          return;
+        }
+        const totalFrameBytes = 1 + len;
+        if (chunk.byteLength - offset < totalFrameBytes) {
+          break;
+        }
+        const payload = chunk.subarray(offset + 5, offset + totalFrameBytes);
+        offset += totalFrameBytes;
+        this.emitFrame({ type: typeChar, payload });
+      }
+      if (offset < chunk.byteLength) {
+        const tail = chunk.slice(offset);
+        this.pendingChunks.push(tail);
+        this.pendingBytes = tail.byteLength;
+      }
       return;
     }
-    const merged = new Uint8Array(this.buffer.byteLength + chunk.byteLength);
-    merged.set(this.buffer, 0);
-    merged.set(chunk, this.buffer.byteLength);
-    this.buffer = merged;
+
+    // Slow path: accumulate multi-packet frame in `pendingChunks` and merge once in O(N) when complete
+    this.pendingChunks.push(new Uint8Array(chunk));
+    this.pendingBytes += chunk.byteLength;
+
+    if (this.pendingBytes < 5) return;
+
+    // Peek 5-byte header across `pendingChunks` without merging prematurely
+    let headerBytes: Uint8Array;
+    if (this.pendingChunks[0]!.byteLength >= 5) {
+      headerBytes = this.pendingChunks[0]!;
+    } else {
+      headerBytes = new Uint8Array(5);
+      let copied = 0;
+      for (const part of this.pendingChunks) {
+        const take = Math.min(5 - copied, part.byteLength);
+        headerBytes.set(part.subarray(0, take), copied);
+        copied += take;
+        if (copied === 5) break;
+      }
+    }
+
+    const firstLen =
+      ((headerBytes[1]! << 24) |
+        (headerBytes[2]! << 16) |
+        (headerBytes[3]! << 8) |
+        headerBytes[4]!) >>>
+      0;
+    if (firstLen < 4) {
+      this.failAll(new Error(`Invalid PostgreSQL frame length ${firstLen}`));
+      return;
+    }
+    if (this.pendingBytes < 1 + firstLen) {
+      // Frame still incomplete across TCP/TLS packets — wait without copying yet!
+      return;
+    }
+
+    const merged = new Uint8Array(this.pendingBytes);
+    let pos = 0;
+    for (const part of this.pendingChunks) {
+      merged.set(part, pos);
+      pos += part.byteLength;
+    }
+    this.pendingChunks.length = 0;
+    this.pendingBytes = 0;
+    this.onChunk(merged);
   }
 
-  private drainFrames(): void {
-    while (this.buffer.byteLength >= 5) {
-      const view = new DataView(
-        this.buffer.buffer,
-        this.buffer.byteOffset,
-        this.buffer.byteLength
-      );
-      const typeChar = String.fromCharCode(this.buffer[0]!);
-      const len = view.getInt32(1, false);
-      if (len < 4) {
-        this.failAll(new Error(`Invalid PostgreSQL frame length ${len}`));
-        return;
+  private emitFrame(frame: RawBackendFrame): void {
+    if (this.waiterHead < this.waiters.length) {
+      const waiter = this.waiters[this.waiterHead++]!;
+      if (this.waiterHead === this.waiters.length) {
+        this.waiters.length = 0;
+        this.waiterHead = 0;
       }
-      const totalFrameBytes = 1 + len;
-      if (this.buffer.byteLength < totalFrameBytes) {
-        break;
-      }
-
-      const payload = this.buffer.slice(5, totalFrameBytes);
-      this.buffer = this.buffer.subarray(totalFrameBytes);
-
-      const frame: RawBackendFrame = { type: typeChar, payload };
-      const waiter = this.waiters.shift();
-      if (waiter) {
-        waiter.resolve(frame);
-      } else {
-        this.frameQueue.push(frame);
-      }
+      waiter.resolve(frame);
+    } else {
+      this.frameQueue.push(frame);
     }
   }
 
@@ -237,15 +291,30 @@ class SocketFrameQueue {
     if (!this.closedError) {
       this.closedError = err;
     }
-    while (this.waiters.length > 0) {
-      const w = this.waiters.shift()!;
+    while (this.waiterHead < this.waiters.length) {
+      const w = this.waiters[this.waiterHead++]!;
       w.reject(this.closedError);
     }
+    this.waiters.length = 0;
+    this.waiterHead = 0;
+  }
+
+  tryNextFrame(): RawBackendFrame | null {
+    if (this.frameHead < this.frameQueue.length) {
+      const frame = this.frameQueue[this.frameHead++]!;
+      if (this.frameHead === this.frameQueue.length) {
+        this.frameQueue.length = 0;
+        this.frameHead = 0;
+      }
+      return frame;
+    }
+    return null;
   }
 
   nextFrame(): Promise<RawBackendFrame> {
-    if (this.frameQueue.length > 0) {
-      return Promise.resolve(this.frameQueue.shift()!);
+    const sync = this.tryNextFrame();
+    if (sync) {
+      return Promise.resolve(sync);
     }
     if (this.closedError) {
       return Promise.reject(this.closedError);
@@ -545,9 +614,24 @@ export class PostgresWireClient {
   public backendSecretKey = 0;
 
   public isTls = false;
+  public txStatus: "I" | "T" | "E" = "I";
 
   constructor(config: PgConnectionConfig) {
     this.config = config;
+  }
+
+  get isConnected(): boolean {
+    return this.socket !== null && !this.socket.destroyed;
+  }
+
+  ref(): void {
+    const s = this.socket as { ref?: () => void } | null;
+    s?.ref?.();
+  }
+
+  unref(): void {
+    const s = this.socket as { unref?: () => void } | null;
+    s?.unref?.();
   }
 
   static fromUrl(
@@ -600,7 +684,8 @@ export class PostgresWireClient {
     } | null = null;
 
     while (true) {
-      const frame = await this.requireFrames().nextFrame();
+      const fq = this.requireFrames();
+      const frame = fq.tryNextFrame() ?? (await fq.nextFrame());
 
       switch (frame.type) {
         case "R": {
@@ -730,6 +815,10 @@ export class PostgresWireClient {
         }
 
         case "Z": {
+          if (frame.payload.byteLength > 0) {
+            const ch = String.fromCharCode(frame.payload[0]!);
+            if (ch === "I" || ch === "T" || ch === "E") this.txStatus = ch;
+          }
           return;
         }
 
@@ -916,11 +1005,16 @@ export class PostgresWireClient {
     // Send Sync ('S') to close Extended Query cycle and await ReadyForQuery ('Z')
     await this.writeRaw(buildSyncMessage());
     while (true) {
-      const frame = await this.requireFrames().nextFrame();
+      const fq = this.requireFrames();
+      const frame = fq.tryNextFrame() ?? (await fq.nextFrame());
       if (frame.type === "E" && !pendingError) {
         pendingError = new PostgresQueryError(parseErrorFields(frame.payload));
       }
       if (frame.type === "Z") {
+        if (frame.payload.byteLength > 0) {
+          const ch = String.fromCharCode(frame.payload[0]!);
+          if (ch === "I" || ch === "T" || ch === "E") this.txStatus = ch;
+        }
         break;
       }
     }
@@ -936,7 +1030,8 @@ export class PostgresWireClient {
     let pendingError: Error | null = null;
 
     while (true) {
-      const frame = await this.requireFrames().nextFrame();
+      const fq = this.requireFrames();
+      const frame = fq.tryNextFrame() ?? (await fq.nextFrame());
 
       switch (frame.type) {
         case "1": // ParseComplete
@@ -1039,6 +1134,10 @@ export class PostgresWireClient {
         }
 
         case "Z": {
+          if (frame.payload.byteLength > 0) {
+            const ch = String.fromCharCode(frame.payload[0]!);
+            if (ch === "I" || ch === "T" || ch === "E") this.txStatus = ch;
+          }
           if (pendingError) throw pendingError;
           return results;
         }
@@ -1047,6 +1146,12 @@ export class PostgresWireClient {
   }
 
   async applyDisplaySettings(): Promise<void> {
+    try {
+      await this.query(PG_DISPLAY_SETTINGS.join("; "));
+      return;
+    } catch {
+      // Fallback for mock servers that parse single statements only
+    }
     for (const stmt of PG_DISPLAY_SETTINGS) {
       try {
         await this.query(stmt);
@@ -1353,17 +1458,29 @@ export function shiftSqlPlaceholders(sql: string, offset: number): string {
 export class PostgresSnapshotProvider implements SnapshotProvider {
   private readonly databaseUrl: string;
   private readonly streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
+  private readonly maxConnections: number;
+  private readonly idleClients: PostgresWireClient[] = [];
+  private readonly poolWaiters: Array<{
+    resolve: (c: PostgresWireClient) => void;
+    reject: (err: Error) => void;
+  }> = [];
+  private activeConnections = 0;
+  private closed = false;
 
   constructor(
     databaseUrl: string,
-    streamFactory?: () => PgTransportStream | Promise<PgTransportStream>
+    streamFactory?: () => PgTransportStream | Promise<PgTransportStream>,
+    maxConnections = 4
   ) {
     this.databaseUrl = databaseUrl;
     this.streamFactory = streamFactory;
+    this.maxConnections = Math.max(1, maxConnections);
   }
 
-  async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
-    if (this.streamFactory) {
+  private async withClient<T>(
+    fn: (client: PostgresWireClient) => Promise<T>
+  ): Promise<T> {
+    if (this.streamFactory || this.closed) {
       const client = PostgresWireClient.fromUrl(
         this.databaseUrl,
         false,
@@ -1371,6 +1488,104 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       );
       await client.connect();
       try {
+        await client.applyDisplaySettings();
+        return await fn(client);
+      } finally {
+        await client.close();
+      }
+    }
+
+    const client = await this.acquirePooledClient();
+    try {
+      return await fn(client);
+    } finally {
+      await this.releasePooledClient(client);
+    }
+  }
+
+  private async acquirePooledClient(): Promise<PostgresWireClient> {
+    while (this.idleClients.length > 0) {
+      const idle = this.idleClients.pop()!;
+      if (idle.isConnected) {
+        idle.ref();
+        this.activeConnections++;
+        return idle;
+      }
+    }
+
+    if (this.activeConnections < this.maxConnections) {
+      this.activeConnections++;
+      try {
+        const client = PostgresWireClient.fromUrl(this.databaseUrl, false);
+        await client.connect();
+        await client.applyDisplaySettings();
+        return client;
+      } catch (err) {
+        this.activeConnections--;
+        this.pumpWaiters();
+        throw err;
+      }
+    }
+
+    return new Promise<PostgresWireClient>((resolve, reject) => {
+      this.poolWaiters.push({ resolve, reject });
+    });
+  }
+
+  private async releasePooledClient(client: PostgresWireClient): Promise<void> {
+    if (this.closed || !client.isConnected) {
+      this.activeConnections = Math.max(0, this.activeConnections - 1);
+      await client.close().catch(() => {});
+      this.pumpWaiters();
+      return;
+    }
+
+    if (client.txStatus !== "I") {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        this.activeConnections = Math.max(0, this.activeConnections - 1);
+        await client.close().catch(() => {});
+        this.pumpWaiters();
+        return;
+      }
+    }
+
+    if (this.poolWaiters.length > 0) {
+      const next = this.poolWaiters.shift()!;
+      next.resolve(client);
+      return;
+    }
+
+    this.activeConnections = Math.max(0, this.activeConnections - 1);
+    client.unref();
+    this.idleClients.push(client);
+  }
+
+  private pumpWaiters(): void {
+    if (
+      this.poolWaiters.length === 0 ||
+      this.activeConnections >= this.maxConnections ||
+      this.closed
+    ) {
+      return;
+    }
+    const waiter = this.poolWaiters.shift()!;
+    this.acquirePooledClient().then(waiter.resolve, waiter.reject);
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const toClose = this.idleClients.splice(0);
+    for (const w of this.poolWaiters.splice(0)) {
+      w.reject(new Error("PostgresSnapshotProvider closed"));
+    }
+    await Promise.allSettled(toClose.map((c) => c.close()));
+  }
+
+  async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
+    if (this.streamFactory) {
+      return this.withClient(async (client) => {
         const relation = await this.fetchRelationMetadata(
           client,
           def.schema,
@@ -1382,9 +1597,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
           );
         }
 
-        await client.applyDisplaySettings();
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-
         const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
 
         let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
@@ -1399,9 +1612,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
         const rows = this.normalizeResultRows(relation, dataRes[0]?.rows ?? []);
         return { relation, lsn, pgSnapshot, rows };
-      } finally {
-        await client.close();
-      }
+      });
     }
 
     const collected: RowData[] = [];
@@ -1420,7 +1631,8 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       rows: RowData[],
       meta: { relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }
     ) => void | Promise<void>,
-    batchSize = 2000
+    batchSize = 2000,
+    knownRelation?: RelationInfo
   ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }> {
     if (this.streamFactory) {
       const snap = await this.queryTableSnapshot(def);
@@ -1435,21 +1647,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       return meta;
     }
 
-    const client = PostgresWireClient.fromUrl(this.databaseUrl, false);
-    await client.connect();
-    try {
-      const relation = await this.fetchRelationMetadata(
-        client,
-        def.schema,
-        def.table
-      );
+    return this.withClient(async (client) => {
+      const relation =
+        knownRelation ??
+        (await this.fetchRelationMetadata(client, def.schema, def.table));
       if (!relation) {
         throw new Error(
           `Relation "${def.schema}"."${def.table}" does not exist`
         );
       }
 
-      await client.applyDisplaySettings();
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
 
       const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
@@ -1474,32 +1681,22 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
       await client.query("COMMIT");
       return meta;
-    } finally {
-      await client.close();
-    }
+    });
   }
 
   async querySubsetSnapshot(
     def: ShapeDefinition,
-    subset: SubsetParams
+    subset: SubsetParams,
+    knownRelation?: RelationInfo
   ): Promise<SubsetSnapshotResult> {
-    const client = PostgresWireClient.fromUrl(
-      this.databaseUrl,
-      false,
-      this.streamFactory
-    );
-    await client.connect();
-    try {
-      const relation = await this.fetchRelationMetadata(
-        client,
-        def.schema,
-        def.table
-      );
+    return this.withClient(async (client) => {
+      const relation =
+        knownRelation ??
+        (await this.fetchRelationMetadata(client, def.schema, def.table));
       if (!relation) {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
 
-      await client.applyDisplaySettings();
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
 
       const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
@@ -1545,9 +1742,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         pgSnapshot: pgSnapshot ?? { xmin: 0n, xmax: 0n, xipList: [] },
         rows,
       };
-    } finally {
-      await client.close();
-    }
+    });
   }
 
   async queryRows(
@@ -1561,19 +1756,12 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     pgSnapshot: PgSnapshot;
     rows: RowData[];
   }> {
-    const client = PostgresWireClient.fromUrl(
-      this.databaseUrl,
-      false,
-      this.streamFactory
-    );
-    await client.connect();
-    try {
+    return this.withClient(async (client) => {
       const relation = await this.fetchRelationMetadata(client, schema, table);
       if (!relation) {
         throw new Error(`Relation "${schema}"."${table}" does not exist`);
       }
 
-      await client.applyDisplaySettings();
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
 
@@ -1591,36 +1779,20 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         pgSnapshot: pgSnapshot ?? { xmin: 0n, xmax: 0n, xipList: [] },
         rows,
       };
-    } finally {
-      await client.close();
-    }
+    });
   }
 
   async getRelationInfo(
     schema: string,
     table: string
   ): Promise<RelationInfo | null> {
-    const client = PostgresWireClient.fromUrl(
-      this.databaseUrl,
-      false,
-      this.streamFactory
+    return this.withClient((client) =>
+      this.fetchRelationMetadata(client, schema, table)
     );
-    await client.connect();
-    try {
-      return await this.fetchRelationMetadata(client, schema, table);
-    } finally {
-      await client.close();
-    }
   }
 
   async getRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
-    const client = PostgresWireClient.fromUrl(
-      this.databaseUrl,
-      false,
-      this.streamFactory
-    );
-    await client.connect();
-    try {
+    return this.withClient(async (client) => {
       const relSql = `
         SELECT c.oid, n.nspname AS schema_name, c.relname AS rel_name, c.relreplident, c.relkind
         FROM pg_class c
@@ -1636,9 +1808,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         relRow.schema_name,
         relRow.rel_name
       );
-    } finally {
-      await client.close();
-    }
+    });
   }
 
   private async captureSnapshotContext(

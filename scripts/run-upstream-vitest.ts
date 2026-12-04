@@ -86,6 +86,14 @@ async function startProxyCacheServer(originUrl: string, port: number) {
     const body = Buffer.from(arrBuf);
     const headers: Record<string, string> = {};
     res.headers.forEach((val, key) => {
+      const lower = key.toLowerCase();
+      if (
+        lower === "content-encoding" ||
+        lower === "content-length" ||
+        lower === "transfer-encoding"
+      ) {
+        return;
+      }
       headers[key] = val;
     });
     return { status: res.status, headers, body };

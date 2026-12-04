@@ -297,11 +297,13 @@ export interface SnapshotProvider {
       rows: RowData[],
       meta: { relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }
     ) => void | Promise<void>,
-    batchSize?: number
+    batchSize?: number,
+    knownRelation?: RelationInfo
   ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }>;
   querySubsetSnapshot?(
     def: ShapeDefinition,
-    subset: SubsetParams
+    subset: SubsetParams,
+    knownRelation?: RelationInfo
   ): Promise<SubsetSnapshotResult>;
   getRelationInfo?(schema: string, table: string): Promise<RelationInfo | null>;
   getRelationInfoByOid?(oid: number): Promise<RelationInfo | null>;

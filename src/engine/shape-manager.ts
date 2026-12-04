@@ -33,6 +33,11 @@ import { buildRowKey, computeShapeKey } from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
 import { ShapeInstance } from "./shape-instance.ts";
 
+interface ShapeRoutingMeta {
+  eq?: { col: string; val: string };
+  rowKeys: Set<string>;
+}
+
 interface TableRoutingBucket {
   unfiltered: Set<ShapeInstance>;
   complexFiltered: Set<ShapeInstance>;
@@ -69,6 +74,10 @@ export class ShapeManager {
   private readonly activeByShapeKey = new Map<string, ShapeInstance>();
   private readonly inFlightByShapeKey = new Map<string, Promise<ShapeInstance>>();
   private readonly tableRouters = new Map<string, TableRoutingBucket>();
+  private readonly shapeRoutingMeta = new WeakMap<
+    ShapeInstance,
+    ShapeRoutingMeta
+  >();
   private readonly knownRelations = new Map<string, RelationInfo>();
   private readonly dependencyUnsubscribers = new Map<string, Array<() => void>>();
   private readonly dependentChildren = new Map<string, Set<ShapeInstance>>();
@@ -170,22 +179,36 @@ export class ShapeManager {
     }
   }
 
+  private ensureRoutingMeta(instance: ShapeInstance): ShapeRoutingMeta {
+    let meta = this.shapeRoutingMeta.get(instance);
+    if (!meta) {
+      meta = { rowKeys: new Set() };
+      this.shapeRoutingMeta.set(instance, meta);
+    }
+    return meta;
+  }
+
   private bindRowMembershipCallback(
     bucket: TableRoutingBucket,
     instance: ShapeInstance
   ): void {
+    const meta = this.ensureRoutingMeta(instance);
     instance.onRowMembershipChange = (rowKey, isMember, inst) => {
       let set = bucket.rowMembership.get(rowKey);
       if (isMember) {
+        meta.rowKeys.add(rowKey);
         if (!set) {
           set = new Set();
           bucket.rowMembership.set(rowKey, set);
         }
         set.add(inst);
-      } else if (set) {
-        set.delete(inst);
-        if (set.size === 0) {
-          bucket.rowMembership.delete(rowKey);
+      } else {
+        meta.rowKeys.delete(rowKey);
+        if (set) {
+          set.delete(inst);
+          if (set.size === 0) {
+            bucket.rowMembership.delete(rowKey);
+          }
         }
       }
     };
@@ -213,7 +236,8 @@ export class ShapeManager {
     if (this.snapshotProvider.querySubsetSnapshot) {
       const result = await this.snapshotProvider.querySubsetSnapshot(
         shape.definition,
-        subset
+        subset,
+        shape.currentRelation
       );
       return { subset, result };
     }
@@ -351,6 +375,7 @@ export class ShapeManager {
         store: this.store,
         chunkBytesThreshold: this.chunkBytesThreshold,
         stackId: this.stackId,
+        whereFilter: parsedFilter,
       });
 
       // Seed subquery dependency sets prior to snapshot initialization
@@ -389,7 +414,8 @@ export class ShapeManager {
             }
             instance.appendSnapshotRowsBatch(batchRows);
           },
-          this.snapshotBatchSize
+          this.snapshotBatchSize,
+          preFetchedRel ?? undefined
         );
 
         if (!beganStream) {
@@ -438,13 +464,13 @@ export class ShapeManager {
 
           const unsub = dep.shape.subscribeProjectedValues(
             dep.columns,
-            async (added, removed, txContext) => {
+            async (added, removed, txContext, currentSet) => {
               if (instance.isInvalidated) return;
               try {
                 const polarity =
                   instance.subqueryPlan?.dependencyPolarities.get(dep.depIndex) ??
                   "positive";
-                const updatedSet = dep.shape.computeProjectedValueSet(dep.columns);
+                const updatedSet = new Set(currentSet);
 
                 if (polarity === "positive") {
                   if (removed.size > 0) {
@@ -622,6 +648,7 @@ export class ShapeManager {
 
     const perShapeChanges = new Map<ShapeInstance, WalChange[]>();
     const rawTruncatedTables = new Set<string>();
+    const hasPartitions = this.partitions.hasAnyPartitions();
 
     for (const rawChange of tx.changes) {
       if (rawChange.kind === "truncate") {
@@ -631,7 +658,9 @@ export class ShapeManager {
         continue;
       }
 
-      const expandedChanges = this.partitions.expandDmlChange(rawChange);
+      const expandedChanges = hasPartitions
+        ? this.partitions.expandDmlChange(rawChange)
+        : [rawChange];
       for (const change of expandedChanges) {
         const tableKey = `${change.relation.schema}.${change.relation.table}`;
         const bucket = this.tableRouters.get(tableKey);
@@ -655,13 +684,13 @@ export class ShapeManager {
     for (const [shape, changes] of perShapeChanges) {
       try {
         const { didMutateRows } = shape.applyChanges(tx, changes);
-        if (didMutateRows) {
+        if (didMutateRows && shape.hasProjectionSubscribers) {
           mutatedDependencyShapes.push(shape);
         }
         if (
           this.autoCompactThreshold > 0 &&
           !shape.subqueryPlan &&
-          this.store.getEntryCount(shape.handle) > this.autoCompactThreshold
+          shape.totalEntryCount > this.autoCompactThreshold
         ) {
           shape.compact({ keepTailCount: this.autoCompactKeepTail });
         }
@@ -672,10 +701,13 @@ export class ShapeManager {
       }
     }
 
-    const expandedTruncates =
-      this.partitions.expandTruncatedTables(rawTruncatedTables);
-    for (const tableKey of expandedTruncates) {
-      this.invalidateTableShapes(tableKey);
+    if (rawTruncatedTables.size > 0) {
+      const expandedTruncates = hasPartitions
+        ? this.partitions.expandTruncatedTables(rawTruncatedTables)
+        : rawTruncatedTables;
+      for (const tableKey of expandedTruncates) {
+        this.invalidateTableShapes(tableKey);
+      }
     }
 
     if (tx.lsn > 0n) {
@@ -837,30 +869,51 @@ export class ShapeManager {
     bucket: TableRoutingBucket,
     instance: ShapeInstance
   ): void {
+    const meta = this.ensureRoutingMeta(instance);
     if (!instance.whereFilter) {
       bucket.unfiltered.add(instance);
       return;
     }
 
-    // Subquery-filtered shapes always go in complexFiltered unless they also have a top-level static equality
     const eqMap = instance.whereFilter.extractStaticEqualities();
     if (eqMap.size === 0) {
       bucket.complexFiltered.add(instance);
       return;
     }
 
-    const [col, val] = eqMap.entries().next().value as [string, string];
-    let colBucket = bucket.equalityIndex.get(col);
+    // Pick the equality predicate with the smallest existing bucket size (highest selectivity)
+    let bestCol = "";
+    let bestVal = "";
+    let bestValBucketSize = Number.POSITIVE_INFINITY;
+    let bestColDistinct = -1;
+
+    for (const [col, val] of eqMap) {
+      const cb = bucket.equalityIndex.get(col);
+      const vbSize = cb?.get(val)?.size ?? 0;
+      const distinct = cb?.size ?? 0;
+      if (
+        vbSize < bestValBucketSize ||
+        (vbSize === bestValBucketSize && distinct > bestColDistinct)
+      ) {
+        bestCol = col;
+        bestVal = val;
+        bestValBucketSize = vbSize;
+        bestColDistinct = distinct;
+      }
+    }
+
+    let colBucket = bucket.equalityIndex.get(bestCol);
     if (!colBucket) {
       colBucket = new Map();
-      bucket.equalityIndex.set(col, colBucket);
+      bucket.equalityIndex.set(bestCol, colBucket);
     }
-    let set = colBucket.get(val);
+    let set = colBucket.get(bestVal);
     if (!set) {
       set = new Set();
-      colBucket.set(val, set);
+      colBucket.set(bestVal, set);
     }
     set.add(instance);
+    meta.eq = { col: bestCol, val: bestVal };
   }
 
   private unregisterShapeRouting(
@@ -869,15 +922,30 @@ export class ShapeManager {
   ): void {
     bucket.unfiltered.delete(instance);
     bucket.complexFiltered.delete(instance);
-    for (const colBucket of bucket.equalityIndex.values()) {
-      for (const [val, set] of colBucket) {
-        set.delete(instance);
-        if (set.size === 0) colBucket.delete(val);
+
+    const meta = this.shapeRoutingMeta.get(instance);
+    if (meta?.eq) {
+      const colBucket = bucket.equalityIndex.get(meta.eq.col);
+      if (colBucket) {
+        const set = colBucket.get(meta.eq.val);
+        if (set) {
+          set.delete(instance);
+          if (set.size === 0) colBucket.delete(meta.eq.val);
+        }
+        if (colBucket.size === 0) bucket.equalityIndex.delete(meta.eq.col);
       }
+      meta.eq = undefined;
     }
-    for (const [rowKey, set] of bucket.rowMembership) {
-      set.delete(instance);
-      if (set.size === 0) bucket.rowMembership.delete(rowKey);
+
+    if (meta) {
+      for (const rowKey of meta.rowKeys) {
+        const set = bucket.rowMembership.get(rowKey);
+        if (set) {
+          set.delete(instance);
+          if (set.size === 0) bucket.rowMembership.delete(rowKey);
+        }
+      }
+      meta.rowKeys.clear();
     }
   }
 

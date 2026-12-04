@@ -3,7 +3,10 @@
  */
 
 import http from "node:http";
+import { promisify } from "node:util";
+import zlib from "node:zlib";
 import { ShapeManager } from "../engine/shape-manager.ts";
+import { baseCorsHeaders } from "./headers.ts";
 import {
   PublicationManager,
 } from "../pg/publication-manager.ts";
@@ -221,9 +224,31 @@ export async function startElectricServer(
     };
   }
 
+  const gzipAsync = promisify(zlib.gzip);
+  const corsHeaders = baseCorsHeaders();
+
   const activeSockets = new Set<import("node:net").Socket>();
   const nodeServer = http.createServer(async (req, res) => {
     try {
+      // Zero-allocation fast paths for CORS preflight & health probes
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, corsHeaders);
+        res.end();
+        return;
+      }
+      if (req.method === "GET" && (req.url === "/v1/health" || req.url?.startsWith("/v1/health?"))) {
+        const body = replicationConnected
+          ? '{"status":"active"}'
+          : '{"status":"starting"}';
+        res.writeHead(replicationConnected ? 200 : 503, {
+          ...corsHeaders,
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(Buffer.byteLength(body)),
+        });
+        res.end(body);
+        return;
+      }
+
       const reqAbort = new AbortController();
       const onClose = () => {
         if (!res.writableEnded) {
@@ -272,24 +297,45 @@ export async function startElectricServer(
         return;
       }
 
-      if (webRes.headers.get("content-type")?.includes("text/event-stream")) {
+      const contentType = webRes.headers.get("content-type") ?? "";
+      if (contentType.includes("text/event-stream")) {
         res.flushHeaders();
+        const reader = webRes.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (res.destroyed || reqAbort.signal.aborted) break;
+            res.write(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        if (!res.writableEnded) {
+          res.end();
+        }
+        return;
       }
 
-      const reader = webRes.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (res.destroyed || reqAbort.signal.aborted) break;
-          res.write(value);
+      // Non-SSE JSON response: buffer once, set Content-Length, and async-gzip payloads >= 1 KB
+      const rawBuf = Buffer.from(await webRes.arrayBuffer());
+      const acceptEnc = String(req.headers["accept-encoding"] ?? "");
+      if (webRes.status === 200 && contentType.includes("application/json")) {
+        res.setHeader("vary", "Accept-Encoding");
+        if (
+          rawBuf.byteLength >= 1024 &&
+          acceptsGzipEncoding(acceptEnc)
+        ) {
+          const compressed = await gzipAsync(rawBuf, { level: 4 });
+          res.setHeader("content-encoding", "gzip");
+          res.setHeader("content-length", String(compressed.byteLength));
+          res.end(compressed);
+          return;
         }
-      } finally {
-        reader.releaseLock();
       }
-      if (!res.writableEnded) {
-        res.end();
-      }
+
+      res.setHeader("content-length", String(rawBuf.byteLength));
+      res.end(rawBuf);
     } catch (err) {
       if (!res.headersSent) {
         res.statusCode = 500;
@@ -305,6 +351,10 @@ export async function startElectricServer(
       }
     }
   });
+
+  // Match reverse-proxy / CDN upstream idle timeouts (60s) to avoid 502 race conditions
+  nodeServer.keepAliveTimeout = 65_000;
+  nodeServer.headersTimeout = 66_000;
 
   nodeServer.on("connection", (sock) => {
     activeSockets.add(sock);
@@ -349,6 +399,17 @@ export async function startElectricServer(
       store.close?.();
     },
   };
+}
+
+function acceptsGzipEncoding(acceptEncoding: string): boolean {
+  if (!acceptEncoding.includes("gzip")) return false;
+  for (const part of acceptEncoding.split(",")) {
+    const trimmed = part.trim().toLowerCase();
+    if (trimmed === "gzip" || trimmed.startsWith("gzip;")) {
+      return !/;\s*q\s*=\s*0(?:\.0+)?\s*$/.test(trimmed);
+    }
+  }
+  return false;
 }
 
 async function runReplicationWithReconnect(opts: {

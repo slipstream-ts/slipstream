@@ -260,30 +260,59 @@ export function computeShapeKey(def: ShapeDefinition): string {
   return `${def.schema}.${def.table}:${digest}`;
 }
 
+interface CachedRelationKeyMeta {
+  keyCols: RelationColumn[];
+  escapedPrefix: string;
+}
+
+const relationKeyMetaCache = new WeakMap<RelationInfo, CachedRelationKeyMeta>();
+
+function getRelationKeyMeta(relation: RelationInfo): CachedRelationKeyMeta {
+  let meta = relationKeyMetaCache.get(relation);
+  if (!meta) {
+    const keyCols = relation.columns.filter((c) => c.isKey);
+    meta = {
+      keyCols: keyCols.length > 0 ? keyCols : relation.columns,
+      escapedPrefix: `${escapeKeySegment(relation.schema)}.${escapeKeySegment(relation.table)}`,
+    };
+    relationKeyMetaCache.set(relation, meta);
+  }
+  return meta;
+}
+
 /**
  * Builds Electric's canonical row key: `"schema"."table"/"pkVal1"/"pkVal2"`.
  */
 export function buildRowKey(relation: RelationInfo, row: RowData): string {
-  const keyCols = getEffectiveKeyColumns(relation);
-  const relationPrefix = `${escapeKeySegment(relation.schema)}.${escapeKeySegment(relation.table)}`;
-  const parts = [relationPrefix];
-  for (const col of keyCols) {
-    const val = row[col.name];
-    parts.push(
-      val === null || val === undefined ? "NULL" : escapeKeySegment(String(val))
-    );
+  const { keyCols, escapedPrefix } = getRelationKeyMeta(relation);
+  if (keyCols.length === 1) {
+    const val = row[keyCols[0]!.name];
+    const seg =
+      val === null || val === undefined ? "NULL" : escapeKeySegment(String(val));
+    return `${escapedPrefix}/${seg}`;
   }
-  return parts.join("/");
+  let out = escapedPrefix;
+  for (let i = 0; i < keyCols.length; i++) {
+    const val = row[keyCols[i]!.name];
+    out +=
+      "/" +
+      (val === null || val === undefined
+        ? "NULL"
+        : escapeKeySegment(String(val)));
+  }
+  return out;
 }
 
 export function getEffectiveKeyColumns(
   relation: RelationInfo
 ): RelationColumn[] {
-  const keyCols = relation.columns.filter((c) => c.isKey);
-  return keyCols.length > 0 ? keyCols : relation.columns;
+  return getRelationKeyMeta(relation).keyCols;
 }
 
 function escapeKeySegment(seg: string): string {
+  if (!seg.includes('"') && !seg.includes("/")) {
+    return `"${seg}"`;
+  }
   const escaped = seg.replace(/"/g, '""').replace(/\//g, "\\/");
   return `"${escaped}"`;
 }

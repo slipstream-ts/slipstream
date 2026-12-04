@@ -34,6 +34,7 @@ type WorkerRpcRequest =
       action: "queryTableSnapshotStream";
       def: ShapeDefinition;
       batchSize: number;
+      knownRelation?: RelationInfo;
     }
   | {
       id: number;
@@ -41,6 +42,7 @@ type WorkerRpcRequest =
       action: "querySubsetSnapshot";
       def: ShapeDefinition;
       subset: SubsetParams;
+      knownRelation?: RelationInfo;
     }
   | {
       id: number;
@@ -93,7 +95,8 @@ if (!isMainThread && parentPort) {
   const getProvider = (url: string): PostgresSnapshotProvider => {
     let p = providersByUrl.get(url);
     if (!p) {
-      p = new PostgresSnapshotProvider(url);
+      // 1 pooled connection per worker thread bounds total PG connections strictly to `poolSize`
+      p = new PostgresSnapshotProvider(url, undefined, 1);
       providersByUrl.set(url, p);
     }
     return p;
@@ -131,7 +134,8 @@ if (!isMainThread && parentPort) {
                 rows,
               } satisfies WorkerRpcResponse);
             },
-            req.batchSize
+            req.batchSize,
+            req.knownRelation
           );
           port.postMessage({
             id: req.id,
@@ -143,7 +147,8 @@ if (!isMainThread && parentPort) {
         case "querySubsetSnapshot": {
           const result = await provider.querySubsetSnapshot(
             req.def,
-            req.subset
+            req.subset,
+            req.knownRelation
           );
           port.postMessage({
             id: req.id,
@@ -256,10 +261,16 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
       rows: RowData[],
       meta: SnapshotMetaPayload
     ) => void | Promise<void>,
-    batchSize = 2000
+    batchSize = 2000,
+    knownRelation?: RelationInfo
   ): Promise<SnapshotMetaPayload> {
     if (this.workerUnsupported || this.closed) {
-      return this.fallback.queryTableSnapshotStream(def, onRowsBatch, batchSize);
+      return this.fallback.queryTableSnapshotStream(
+        def,
+        onRowsBatch,
+        batchSize,
+        knownRelation
+      );
     }
     return this.dispatch<SnapshotMetaPayload>(
       {
@@ -268,6 +279,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
         action: "queryTableSnapshotStream",
         def,
         batchSize,
+        knownRelation,
       },
       onRowsBatch
     );
@@ -275,10 +287,11 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
 
   async querySubsetSnapshot(
     def: ShapeDefinition,
-    subset: SubsetParams
+    subset: SubsetParams,
+    knownRelation?: RelationInfo
   ): Promise<SubsetSnapshotResult> {
     if (this.workerUnsupported || this.closed) {
-      return this.fallback.querySubsetSnapshot(def, subset);
+      return this.fallback.querySubsetSnapshot(def, subset, knownRelation);
     }
     return this.dispatch<SubsetSnapshotResult>({
       id: this.nextReqId++,
@@ -286,6 +299,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
       action: "querySubsetSnapshot",
       def,
       subset,
+      knownRelation,
     });
   }
 
@@ -346,7 +360,10 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     this.closed = true;
     const terminations = this.slots.map((s) => s.worker.terminate());
     this.slots.length = 0;
-    await Promise.allSettled(terminations);
+    await Promise.allSettled([
+      ...terminations,
+      this.fallback.close(),
+    ]);
   }
 
   private acquireSlot(): PoolSlot | null {
@@ -459,12 +476,14 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           return this.fallback.queryTableSnapshotStream(
             req.def,
             onBatch!,
-            req.batchSize
+            req.batchSize,
+            req.knownRelation
           ) as Promise<T>;
         case "querySubsetSnapshot":
           return this.fallback.querySubsetSnapshot(
             req.def,
-            req.subset
+            req.subset,
+            req.knownRelation
           ) as Promise<T>;
         case "queryRows":
           return this.fallback.queryRows(

@@ -45,6 +45,7 @@ import {
   buildShapeSchema,
   getEffectiveKeyColumns,
   resolveProjectedColumns,
+  ShapeValidationError,
 } from "./key.ts";
 import {
   buildMoveOutPatterns,
@@ -66,7 +67,8 @@ export interface SubqueryProjectionSubscriber {
   onChange: (
     added: Set<string>,
     removed: Set<string>,
-    txContext: { lsn: bigint; xid: number }
+    txContext: { lsn: bigint; xid: number },
+    currentSet: ReadonlySet<string>
   ) => void | Promise<void>;
 }
 
@@ -80,13 +82,17 @@ export class ShapeInstance {
   public readonly stackId: string;
 
   private relation!: RelationInfo;
+  private relationTuple: [string, string] = ["public", ""];
   private projectedColumns: Set<string> | null = null;
   private schema!: ShapeSchema;
+  private schemaJson = "{}";
   private snapshotLsn = 0n;
   private pgSnapshot?: PgSnapshot;
   private snapshotEndOffset: ShapeLogOffset = "0_0";
   private snapshotOpIdx = 0;
   private latestOffset: ShapeLogOffset = "0_0";
+  private minValidOffset = "-1";
+  private entryCount = 0;
   private globalLastSeenLsn = 0n;
   private syntheticTxCounter = 1n;
   private initialized = false;
@@ -113,6 +119,7 @@ export class ShapeInstance {
     store: ShapeLogStore;
     chunkBytesThreshold?: number;
     stackId?: string;
+    whereFilter?: CompiledWhereFilter | null;
   }) {
     this.handle = options.handle;
     this.shapeKey = options.shapeKey;
@@ -120,9 +127,12 @@ export class ShapeInstance {
     this.store = options.store;
     this.chunkBytesThreshold = options.chunkBytesThreshold;
     this.stackId = options.stackId ?? "electric-ts";
-    this.whereFilter = options.definition.where
-      ? compileWhereClause(options.definition.where, options.definition.params)
-      : null;
+    this.whereFilter =
+      options.whereFilter !== undefined
+        ? options.whereFilter
+        : options.definition.where
+          ? compileWhereClause(options.definition.where, options.definition.params)
+          : null;
     this.subqueryPlan =
       this.whereFilter && this.whereFilter.subqueries.length > 0
         ? compileSubqueryPlan(this.whereFilter.ast, this.stackId)
@@ -155,6 +165,18 @@ export class ShapeInstance {
 
   get currentSchema(): ShapeSchema {
     return this.schema;
+  }
+
+  get currentSchemaJson(): string {
+    return this.schemaJson;
+  }
+
+  get totalEntryCount(): number {
+    return this.entryCount;
+  }
+
+  get hasProjectionSubscribers(): boolean {
+    return this.projectionSubscribers.size > 0;
   }
 
   get currentRelation(): RelationInfo {
@@ -227,7 +249,7 @@ export class ShapeInstance {
       }
       sub.lastSet = nextSet;
       if (added.size > 0 || removed.size > 0) {
-        await sub.onChange(added, removed, txContext);
+        await sub.onChange(added, removed, txContext, nextSet);
       }
     }
   }
@@ -254,18 +276,34 @@ export class ShapeInstance {
     lsn: bigint;
     pgSnapshot?: PgSnapshot;
   }): void {
+    if (this.whereFilter) {
+      const validCols = new Set(meta.relation.columns.map((c) => c.name));
+      for (const refCol of this.whereFilter.referencedColumns) {
+        if (!validCols.has(refCol)) {
+          throw new ShapeValidationError(
+            "where",
+            `Column "${refCol}" does not exist on table "${meta.relation.schema}"."${meta.relation.table}"`
+          );
+        }
+      }
+    }
+
     this.relation = meta.relation;
+    this.relationTuple = [meta.relation.schema, meta.relation.table];
     this.projectedColumns = resolveProjectedColumns(
       meta.relation,
       this.definition.columns
     );
     this.schema = buildShapeSchema(meta.relation, this.projectedColumns);
+    this.schemaJson = JSON.stringify(this.schema);
     this.snapshotLsn = meta.lsn;
     this.pgSnapshot = meta.pgSnapshot;
     this.globalLastSeenLsn = meta.lsn;
     this.snapshotOpIdx = 0;
     this.snapshotEndOffset = "0_0";
     this.latestOffset = "0_0";
+    this.minValidOffset = "-1";
+    this.entryCount = 0;
 
     this.store.initShape({
       handle: this.handle,
@@ -308,7 +346,7 @@ export class ShapeInstance {
         value: projectedValue,
         headers: {
           operation: "insert",
-          relation: [this.relation.schema, this.relation.table],
+          relation: this.relationTuple,
         },
         offset,
       };
@@ -329,6 +367,7 @@ export class ShapeInstance {
     if (entries.length > 0) {
       const batchLatest = entries[entries.length - 1]!.offset;
       this.latestOffset = batchLatest;
+      this.entryCount += entries.length;
       this.store.appendBatch(
         this.handle,
         entries,
@@ -369,6 +408,7 @@ export class ShapeInstance {
       this.snapshotOpIdx > 0 || finalEntries.length > 0 ? endOffset : "0_0";
     this.snapshotEndOffset = initialLatestOffset;
     this.latestOffset = initialLatestOffset;
+    this.entryCount += finalEntries.length;
 
     this.store.appendBatch(
       this.handle,
@@ -391,20 +431,27 @@ export class ShapeInstance {
     const meta = this.store.getShapeMeta(this.handle);
     if (!meta) return false;
     this.relation = relation;
+    this.relationTuple = [relation.schema, relation.table];
     this.projectedColumns = resolveProjectedColumns(
       relation,
       this.definition.columns
     );
     this.schema = meta.schema;
+    this.schemaJson = JSON.stringify(meta.schema);
     this.snapshotLsn = meta.snapshotLsn;
     this.pgSnapshot = meta.pgSnapshot;
     this.snapshotEndOffset = meta.snapshotEndOffset ?? meta.latestOffset;
     this.globalLastSeenLsn = meta.snapshotLsn;
     this.latestOffset = meta.latestOffset;
+    this.minValidOffset = meta.minValidOffset;
+    this.entryCount = this.store.getEntryCount(this.handle);
     this.initialized = true;
 
     if (this.onRowMembershipChange) {
-      for (const rowKey of this.store.getAllRowStates(this.handle).keys()) {
+      const keys = this.store.getRowKeys
+        ? this.store.getRowKeys(this.handle)
+        : this.store.getAllRowStates(this.handle).keys();
+      for (const rowKey of keys) {
         this.onRowMembershipChange(rowKey, true, this);
       }
     }
@@ -867,6 +914,7 @@ export class ShapeInstance {
         }
         this.latestOffset = lastEntry.offset;
       }
+      this.entryCount += entries.length;
       this.store.appendBatch(
         this.handle,
         entries,
@@ -1052,6 +1100,7 @@ export class ShapeInstance {
       if (entries.length > 0) {
         this.latestOffset = entries[entries.length - 1]!.offset;
       }
+      this.entryCount += entries.length;
       this.store.appendBatch(
         this.handle,
         entries,
@@ -1206,6 +1255,7 @@ export class ShapeInstance {
       if (entries.length > 0) {
         this.latestOffset = entries[entries.length - 1]!.offset;
       }
+      this.entryCount += entries.length;
       this.store.appendBatch(
         this.handle,
         entries,
@@ -1244,17 +1294,14 @@ export class ShapeInstance {
    * Returns `null` if `afterOffset` was invalidated by tombstone compaction (`must-refetch`).
    */
   readAfter(afterOffset: string, limit: number): ReadLogResult<ChangeMessage> | null {
-    const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) return null;
-
+    if (!this.initialized) return null;
     if (
       afterOffset !== "-1" &&
-      meta.minValidOffset !== "-1" &&
-      compareOffsets(afterOffset, meta.minValidOffset) < 0
+      this.minValidOffset !== "-1" &&
+      compareOffsets(afterOffset, this.minValidOffset) < 0
     ) {
       return null;
     }
-
     return this.store.readAfter(this.handle, afterOffset, limit);
   }
 
@@ -1262,17 +1309,14 @@ export class ShapeInstance {
     afterOffset: string,
     limit: number
   ): ReadLogResult<import("../types.ts").ShapeLogMessage> | null {
-    const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) return null;
-
+    if (!this.initialized) return null;
     if (
       afterOffset !== "-1" &&
-      meta.minValidOffset !== "-1" &&
-      compareOffsets(afterOffset, meta.minValidOffset) < 0
+      this.minValidOffset !== "-1" &&
+      compareOffsets(afterOffset, this.minValidOffset) < 0
     ) {
       return null;
     }
-
     return this.store.readChunk(this.handle, afterOffset, limit);
   }
 
@@ -1280,17 +1324,14 @@ export class ShapeInstance {
     afterOffset: string,
     limit: number
   ): ReadRawChunkResult | null {
-    const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) return null;
-
+    if (!this.initialized) return null;
     if (
       afterOffset !== "-1" &&
-      meta.minValidOffset !== "-1" &&
-      compareOffsets(afterOffset, meta.minValidOffset) < 0
+      this.minValidOffset !== "-1" &&
+      compareOffsets(afterOffset, this.minValidOffset) < 0
     ) {
       return null;
     }
-
     return this.store.readChunkRaw(this.handle, afterOffset, limit);
   }
 
@@ -1353,7 +1394,14 @@ export class ShapeInstance {
   }
 
   compact(options?: CompactionOptions): CompactionStats {
-    return this.store.compact(this.handle, options);
+    const stats = this.store.compact(this.handle, options);
+    this.entryCount = stats.remainingEntries;
+    if (options?.purgeTombstones) {
+      this.minValidOffset =
+        this.store.getShapeMeta(this.handle)?.minValidOffset ??
+        this.minValidOffset;
+    }
+    return stats;
   }
 
   private notifyChanges(): void {

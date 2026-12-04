@@ -1,12 +1,18 @@
 /**
- * High-speed in-memory implementation of `ShapeLogStore` with byte-size chunking.
+ * High-speed in-memory implementation of `ShapeLogStore` with byte-size chunking
+ * and zero-regex numeric `(txOffset, opOffset)` cursor & checkpoint scanning.
  */
 
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
   fitIntoChunk,
 } from "../engine/log-chunker.ts";
-import { compareOffsets, type ShapeLogOffset } from "../offset.ts";
+import {
+  compareNumericOffsets,
+  compareOffsets,
+  parseConcreteOffset,
+  type ShapeLogOffset,
+} from "../offset.ts";
 import {
   isChangeMessage,
   type ChangeMessage,
@@ -45,6 +51,30 @@ interface MemoryShapeBucket {
   rows: Map<string, RowData>;
   chunkCheckpoints: ShapeLogOffset[];
   currentChunkBytes: number;
+}
+
+function findEntryStartIndex(
+  entries: StoredLogEntry[],
+  afterOffset: string
+): number {
+  if (afterOffset === "-1") return 0;
+  const parsed = parseConcreteOffset(afterOffset);
+  if (!parsed) {
+    throw new Error(`Invalid offset "${afterOffset}"`);
+  }
+  const { txOffset, opOffset } = parsed;
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const e = entries[mid]!;
+    if (compareNumericOffsets(e.txOffset, e.opOffset, txOffset, opOffset) <= 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }
 
 export class MemoryShapeLogStore implements ShapeLogStore {
@@ -137,21 +167,7 @@ export class MemoryShapeLogStore implements ShapeLogStore {
   ): ReadLogResult<ChangeMessage> {
     const bucket = this.requireBucket(handle);
     const isInitial = afterOffset === "-1";
-
-    let startIdx = 0;
-    if (!isInitial) {
-      let lo = 0;
-      let hi = bucket.entries.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (compareOffsets(bucket.entries[mid]!.offset, afterOffset) <= 0) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
-        }
-      }
-      startIdx = lo;
-    }
+    const startIdx = findEntryStartIndex(bucket.entries, afterOffset);
 
     const out: ChangeMessage[] = [];
     const seenInsertedKeys = isInitial ? new Set<string>() : null;
@@ -210,32 +226,56 @@ export class MemoryShapeLogStore implements ShapeLogStore {
     afterOffset: string,
     limit: number
   ): ReadLogResult<ShapeLogMessage> {
+    return this.scanChunkInternal(
+      handle,
+      afterOffset,
+      limit,
+      (e) => e.message
+    );
+  }
+
+  readChunkRaw(
+    handle: string,
+    afterOffset: string,
+    limit: number
+  ): ReadRawChunkResult {
+    const res = this.scanChunkInternal(
+      handle,
+      afterOffset,
+      limit,
+      serializeStoredEntryJson
+    );
+    return {
+      rawJsonItems: res.entries,
+      hasMore: res.hasMore,
+      nextOffset: res.nextOffset,
+      hitChunkBoundary: res.hitChunkBoundary,
+    };
+  }
+
+  private scanChunkInternal<T>(
+    handle: string,
+    afterOffset: string,
+    limit: number,
+    mapper: (entry: StoredLogEntry) => T
+  ): {
+    entries: T[];
+    hasMore: boolean;
+    nextOffset: ShapeLogOffset;
+    hitChunkBoundary: boolean;
+  } {
     const bucket = this.requireBucket(handle);
     const isInitial = afterOffset === "-1";
-
-    // Find next chunk checkpoint strictly greater than afterOffset (if any)
     const ceilingCheckpoint = findNextCheckpoint(
       bucket.chunkCheckpoints,
       afterOffset
     );
+    const parsedCeiling = ceilingCheckpoint
+      ? parseConcreteOffset(ceilingCheckpoint)
+      : null;
+    const startIdx = findEntryStartIndex(bucket.entries, afterOffset);
 
-    // Binary search first entry strictly greater than afterOffset
-    let startIdx = 0;
-    if (!isInitial) {
-      let lo = 0;
-      let hi = bucket.entries.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (compareOffsets(bucket.entries[mid]!.offset, afterOffset) <= 0) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
-        }
-      }
-      startIdx = lo;
-    }
-
-    const out: ShapeLogMessage[] = [];
+    const out: T[] = [];
     const seenInsertedKeys = isInitial ? new Set<string>() : null;
     let idx = startIdx;
     let lastReadOffset: ShapeLogOffset | null = null;
@@ -244,8 +284,13 @@ export class MemoryShapeLogStore implements ShapeLogStore {
     while (idx < bucket.entries.length && out.length < limit) {
       const entry = bucket.entries[idx]!;
       if (
-        ceilingCheckpoint &&
-        compareOffsets(entry.offset, ceilingCheckpoint) > 0
+        parsedCeiling &&
+        compareNumericOffsets(
+          entry.txOffset,
+          entry.opOffset,
+          parsedCeiling.txOffset,
+          parsedCeiling.opOffset
+        ) > 0
       ) {
         hitChunkBoundary = true;
         break;
@@ -262,14 +307,20 @@ export class MemoryShapeLogStore implements ShapeLogStore {
           continue;
         }
       }
-      out.push(entry.message);
+      out.push(mapper(entry));
       lastReadOffset = entry.offset;
 
       if (
-        ceilingCheckpoint &&
-        compareOffsets(entry.offset, ceilingCheckpoint) === 0 &&
+        parsedCeiling &&
+        entry.txOffset === parsedCeiling.txOffset &&
+        entry.opOffset === parsedCeiling.opOffset &&
         (idx >= bucket.entries.length ||
-          compareOffsets(bucket.entries[idx]!.offset, ceilingCheckpoint) > 0)
+          compareNumericOffsets(
+            bucket.entries[idx]!.txOffset,
+            bucket.entries[idx]!.opOffset,
+            parsedCeiling.txOffset,
+            parsedCeiling.opOffset
+          ) > 0)
       ) {
         hitChunkBoundary = true;
         break;
@@ -299,111 +350,17 @@ export class MemoryShapeLogStore implements ShapeLogStore {
     return { entries: out, hasMore, nextOffset, hitChunkBoundary };
   }
 
-  readChunkRaw(
-    handle: string,
-    afterOffset: string,
-    limit: number
-  ): ReadRawChunkResult {
-    const bucket = this.requireBucket(handle);
-    const isInitial = afterOffset === "-1";
-
-    const ceilingCheckpoint = findNextCheckpoint(
-      bucket.chunkCheckpoints,
-      afterOffset
-    );
-
-    let startIdx = 0;
-    if (!isInitial) {
-      let lo = 0;
-      let hi = bucket.entries.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (compareOffsets(bucket.entries[mid]!.offset, afterOffset) <= 0) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
-        }
-      }
-      startIdx = lo;
-    }
-
-    const rawJsonItems: string[] = [];
-    const seenInsertedKeys = isInitial ? new Set<string>() : null;
-    let idx = startIdx;
-    let lastReadOffset: ShapeLogOffset | null = null;
-    let hitChunkBoundary = false;
-
-    while (idx < bucket.entries.length && rawJsonItems.length < limit) {
-      const entry = bucket.entries[idx]!;
-      if (
-        ceilingCheckpoint &&
-        compareOffsets(entry.offset, ceilingCheckpoint) > 0
-      ) {
-        hitChunkBoundary = true;
-        break;
-      }
-      idx++;
-
-      if (isInitial) {
-        if (entry.operation === "insert") {
-          seenInsertedKeys!.add(entry.key);
-        } else if (
-          entry.operation === "delete" &&
-          !seenInsertedKeys!.has(entry.key)
-        ) {
-          continue;
-        }
-      }
-      rawJsonItems.push(serializeStoredEntryJson(entry));
-      lastReadOffset = entry.offset;
-
-      if (
-        ceilingCheckpoint &&
-        compareOffsets(entry.offset, ceilingCheckpoint) === 0 &&
-        (idx >= bucket.entries.length ||
-          compareOffsets(bucket.entries[idx]!.offset, ceilingCheckpoint) > 0)
-      ) {
-        hitChunkBoundary = true;
-        break;
-      }
-    }
-
-    let moreIdx = idx;
-    if (isInitial) {
-      while (
-        moreIdx < bucket.entries.length &&
-        bucket.entries[moreIdx]!.operation === "delete" &&
-        !seenInsertedKeys!.has(bucket.entries[moreIdx]!.key)
-      ) {
-        moreIdx++;
-      }
-    }
-
-    const hasMore = moreIdx < bucket.entries.length;
-    const nextOffset: ShapeLogOffset =
-      lastReadOffset ??
-      (hitChunkBoundary && ceilingCheckpoint
-        ? ceilingCheckpoint
-        : isInitial
-          ? (bucket.meta.snapshotEndOffset ?? bucket.meta.latestOffset)
-          : (afterOffset as ShapeLogOffset));
-
-    return { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
-  }
-
   getRowState(handle: string, rowKey: string): RowData | null {
     const bucket = this.buckets.get(handle);
-    const row = bucket?.rows.get(rowKey);
-    return row ? { ...row } : null;
+    return bucket?.rows.get(rowKey) ?? null;
   }
 
-  getAllRowStates(handle: string): Map<string, RowData> {
-    const bucket = this.requireBucket(handle);
-    const copy = new Map<string, RowData>();
-    for (const [k, v] of bucket.rows) {
-      copy.set(k, { ...v });
-    }
-    return copy;
+  getAllRowStates(handle: string): ReadonlyMap<string, RowData> {
+    return this.requireBucket(handle).rows;
+  }
+
+  getRowKeys(handle: string): Iterable<string> {
+    return this.requireBucket(handle).rows.keys();
   }
 
   getEntryCount(handle: string): number {
@@ -498,6 +455,7 @@ function recomputeCheckpoints(bucket: MemoryShapeBucket): void {
   const nextCheckpoints: ShapeLogOffset[] = [];
   let currentBytes = 0;
   const snapEnd = bucket.meta.snapshotEndOffset;
+  const parsedSnapEnd = snapEnd ? parseConcreteOffset(snapEnd) : null;
 
   for (const entry of bucket.entries) {
     const fit = fitIntoChunk(
@@ -509,7 +467,12 @@ function recomputeCheckpoints(bucket: MemoryShapeBucket): void {
     if (fit.exceeded) {
       pushUniqueCheckpoint(nextCheckpoints, entry.offset);
     }
-    if (snapEnd && compareOffsets(entry.offset, snapEnd) === 0) {
+    if (
+      snapEnd &&
+      parsedSnapEnd &&
+      entry.txOffset === parsedSnapEnd.txOffset &&
+      entry.opOffset === parsedSnapEnd.opOffset
+    ) {
       pushUniqueCheckpoint(nextCheckpoints, snapEnd);
       currentBytes = 0;
     }
@@ -523,8 +486,6 @@ function recomputeCheckpoints(bucket: MemoryShapeBucket): void {
 
 /**
  * Shared deterministic log compaction reducer over an ordered slice of `StoredLogEntry` items.
- * Collapses per-key `insert` + `update`* chains into a single merged entry at the latest offset,
- * preserving control/event entries and strict global offset monotonicity across all surviving entries.
  */
 export function compactEntrySlice(
   head: StoredLogEntry[],
@@ -621,6 +582,8 @@ export function compactEntrySlice(
     }
   }
 
-  survivors.sort((a, b) => compareOffsets(a.offset, b.offset));
+  survivors.sort((a, b) =>
+    compareNumericOffsets(a.txOffset, a.opOffset, b.txOffset, b.opOffset)
+  );
   return survivors;
 }

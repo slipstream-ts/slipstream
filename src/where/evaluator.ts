@@ -77,6 +77,8 @@ export function compileWhereClause(
   const referencedColumns = new Set<string>();
   collectColumns(ast, referencedColumns);
 
+  let cachedEqualities: Map<string, string> | null = null;
+
   return {
     sql: whereSql,
     ast,
@@ -92,9 +94,11 @@ export function compileWhereClause(
       return toSqlTriBool(result) === true;
     },
     extractStaticEqualities(): ReadonlyMap<string, string> {
-      const map = new Map<string, string>();
-      collectConjunctiveEqualities(ast, params, map);
-      return map;
+      if (!cachedEqualities) {
+        cachedEqualities = new Map<string, string>();
+        collectConjunctiveEqualities(ast, params, cachedEqualities);
+      }
+      return cachedEqualities;
     },
   };
 }
@@ -110,10 +114,19 @@ export function evalAstTriBool(
   return toSqlTriBool(evalExpr(ast, row, params, colMap, subqueryValues));
 }
 
+const relationColumnMapCache = new WeakMap<
+  RelationInfo,
+  Map<string, RelationColumn>
+>();
+
 function buildColumnMap(rel: RelationInfo): Map<string, RelationColumn> {
-  const map = new Map<string, RelationColumn>();
-  for (const col of rel.columns) {
-    map.set(col.name, col);
+  let map = relationColumnMapCache.get(rel);
+  if (!map) {
+    map = new Map<string, RelationColumn>();
+    for (const col of rel.columns) {
+      map.set(col.name, col);
+    }
+    relationColumnMapCache.set(rel, map);
   }
   return map;
 }

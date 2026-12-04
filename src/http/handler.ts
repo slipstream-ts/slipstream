@@ -152,44 +152,68 @@ export function createElectricHttpHandler(
       if (denied) return denied;
     }
 
-    if (parsedReq.definition.where) {
-      try {
-        compileWhereClause(
-          parsedReq.definition.where,
-          parsedReq.definition.params
-        );
-      } catch (err) {
-        const msg =
-          err instanceof SqlSyntaxError || err instanceof Error
-            ? err.message
-            : "Invalid WHERE clause";
-        return validationErrorResponse("where", [msg], sendCacheHeaders);
-      }
-    }
-
-    const requestedShapeKey = computeShapeKey(parsedReq.definition);
     let shape: ShapeInstance;
 
     if (parsedReq.handle) {
       const byHandle = shapeManager.getShapeByHandle(parsedReq.handle);
       if (
-        !byHandle ||
-        byHandle.isInvalidated ||
-        byHandle.shapeKey !== requestedShapeKey
+        byHandle &&
+        !byHandle.isInvalidated &&
+        matchesShapeDefinition(byHandle.definition, parsedReq.definition)
       ) {
-        let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
-        try {
-          const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-          replacementHandle = fresh.handle;
-        } catch (err) {
-          if (err instanceof ShapeValidationError) {
-            return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+        shape = byHandle;
+      } else {
+        if (parsedReq.definition.where) {
+          try {
+            compileWhereClause(
+              parsedReq.definition.where,
+              parsedReq.definition.params
+            );
+          } catch (err) {
+            const msg =
+              err instanceof SqlSyntaxError || err instanceof Error
+                ? err.message
+                : "Invalid WHERE clause";
+            return validationErrorResponse("where", [msg], sendCacheHeaders);
           }
         }
-        return mustRefetchResponse(replacementHandle, sendCacheHeaders);
+
+        const requestedShapeKey = computeShapeKey(parsedReq.definition);
+        if (
+          byHandle &&
+          !byHandle.isInvalidated &&
+          byHandle.shapeKey === requestedShapeKey
+        ) {
+          shape = byHandle;
+        } else {
+          let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
+          try {
+            const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+            replacementHandle = fresh.handle;
+          } catch (err) {
+            if (err instanceof ShapeValidationError) {
+              return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+            }
+          }
+          return mustRefetchResponse(replacementHandle, sendCacheHeaders);
+        }
       }
-      shape = byHandle;
     } else {
+      if (parsedReq.definition.where) {
+        try {
+          compileWhereClause(
+            parsedReq.definition.where,
+            parsedReq.definition.params
+          );
+        } catch (err) {
+          const msg =
+            err instanceof SqlSyntaxError || err instanceof Error
+              ? err.message
+              : "Invalid WHERE clause";
+          return validationErrorResponse("where", [msg], sendCacheHeaders);
+        }
+      }
+
       try {
         shape = await shapeManager.getOrCreateShape(parsedReq.definition);
       } catch (err) {
@@ -211,22 +235,6 @@ export function createElectricHttpHandler(
           );
         }
         return jsonError(message, 400, sendCacheHeaders);
-      }
-    }
-
-    // Validate column existence in base shape `where` against catalog `RelationInfo`
-    if (shape.whereFilter) {
-      const validCols = new Set(shape.currentRelation.columns.map((c) => c.name));
-      for (const refCol of shape.whereFilter.referencedColumns) {
-        if (!validCols.has(refCol)) {
-          return validationErrorResponse(
-            "where",
-            [
-              `Column "${refCol}" does not exist on table "${shape.currentRelation.schema}"."${shape.currentRelation.table}"`,
-            ],
-            sendCacheHeaders
-          );
-        }
       }
     }
 
@@ -260,7 +268,7 @@ export function createElectricHttpHandler(
       const headers = buildShapeResponseHeaders({
         handle: shape.handle,
         offset: shape.currentOffset,
-        schema: shape.currentSchema,
+        schemaJson: shape.currentSchemaJson,
         isLive: false,
         isUpToDate: true,
         isInitialOffset: false,
@@ -298,7 +306,7 @@ export function createElectricHttpHandler(
       const headers = buildShapeResponseHeaders({
         handle: shape.handle,
         offset: endOffset,
-        schema: shape.currentSchema,
+        schemaJson: shape.currentSchemaJson,
         isLive: false,
         isUpToDate: false,
         isInitialOffset: true,
@@ -365,7 +373,7 @@ export function createElectricHttpHandler(
     const headers = buildShapeResponseHeaders({
       handle: shape.handle,
       offset: readRes.nextOffset,
-      schema: shape.currentSchema,
+      schemaJson: shape.currentSchemaJson,
       isLive: false,
       isUpToDate,
       isInitialOffset: parsedReq.offset === "-1",
@@ -388,6 +396,36 @@ export function createElectricHttpHandler(
       headers
     );
   };
+}
+
+function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean {
+  if (
+    a.schema !== b.schema ||
+    a.table !== b.table ||
+    a.replica !== b.replica ||
+    (a.where?.trim() || undefined) !== (b.where?.trim() || undefined)
+  ) {
+    return false;
+  }
+  const aCols = a.columns;
+  const bCols = b.columns;
+  if ((aCols?.length ?? 0) !== (bCols?.length ?? 0)) return false;
+  if (aCols && bCols) {
+    for (let i = 0; i < aCols.length; i++) {
+      if (aCols[i] !== bCols[i]) return false;
+    }
+  }
+  const aParams = a.params;
+  const bParams = b.params;
+  if (!aParams && !bParams) return true;
+  if (!aParams || !bParams) return false;
+  const aKeys = Object.keys(aParams);
+  const bKeys = Object.keys(bParams);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (aParams[k] !== bParams[k]) return false;
+  }
+  return true;
 }
 
 function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
@@ -437,7 +475,7 @@ async function serveSubsetSnapshot(
     const headers = buildShapeResponseHeaders({
       handle: shape.handle,
       offset: shape.currentOffset,
-      schema: shape.currentSchema,
+      schemaJson: shape.currentSchemaJson,
       isLive: false,
       isUpToDate: false,
       isInitialOffset: false,
@@ -925,8 +963,13 @@ function serveLiveSse(
       };
 
       const enqueueSseRawItems = (rawItems: string[]) => {
-        for (const raw of rawItems) {
-          controller.enqueue(textEncoder.encode(`data: ${raw}\n\n`));
+        if (rawItems.length === 0) return;
+        const BATCH = 256;
+        for (let i = 0; i < rawItems.length; i += BATCH) {
+          const slice = rawItems.slice(i, i + BATCH);
+          controller.enqueue(
+            textEncoder.encode(`data: ${slice.join("\n\ndata: ")}\n\n`)
+          );
         }
       };
 

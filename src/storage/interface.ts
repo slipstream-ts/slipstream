@@ -123,7 +123,8 @@ export interface ShapeLogStore {
   ): ReadRawChunkResult;
 
   getRowState(handle: string, rowKey: string): RowData | null;
-  getAllRowStates(handle: string): Map<string, RowData>;
+  getAllRowStates(handle: string): ReadonlyMap<string, RowData>;
+  getRowKeys?(handle: string): Iterable<string>;
 
   getEntryCount(handle: string): number;
 

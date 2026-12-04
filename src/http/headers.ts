@@ -54,6 +54,7 @@ export function buildShapeResponseHeaders(options: {
   handle: string;
   offset: string;
   schema?: ShapeSchema;
+  schemaJson?: string;
   isLive: boolean;
   isSse?: boolean;
   isUpToDate: boolean;
@@ -76,8 +77,11 @@ export function buildShapeResponseHeaders(options: {
   headers.set(SHAPE_HANDLE_HEADER, options.handle);
   headers.set(CHUNK_LAST_OFFSET_HEADER, options.offset);
 
-  if (!options.isLive && options.schema) {
-    headers.set(SHAPE_SCHEMA_HEADER, JSON.stringify(options.schema));
+  if (!options.isLive && (options.schemaJson || options.schema)) {
+    headers.set(
+      SHAPE_SCHEMA_HEADER,
+      options.schemaJson ?? JSON.stringify(options.schema)
+    );
   }
 
   if (options.isSubset) {

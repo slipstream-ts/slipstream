@@ -32,29 +32,31 @@ export function isValidShapeOffset(raw: string): raw is ShapeOffset {
   if (raw === "-1" || raw === "now") {
     return true;
   }
-  const match = OFFSET_REGEX.exec(raw);
-  if (!match) return false;
-  try {
-    const tx = BigInt(match[1]!);
-    if (tx < 0n) return false;
-    if (match[2] === "inf") return true;
-    const op = Number(match[2]!);
-    return Number.isSafeInteger(op) && op >= 0;
-  } catch {
-    return false;
+  return parseConcreteOffset(raw) !== null;
+}
+
+function isAsciiDigits(str: string, start: number, end: number): boolean {
+  if (start >= end) return false;
+  for (let i = start; i < end; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
   }
+  return true;
 }
 
 export function parseConcreteOffset(offset: string): ParsedOffset | null {
-  const match = OFFSET_REGEX.exec(offset);
-  if (!match) return null;
+  const sep = offset.indexOf("_");
+  if (sep <= 0 || sep >= offset.length - 1) return null;
+  if (!isAsciiDigits(offset, 0, sep)) return null;
+
+  const opPart = offset.slice(sep + 1);
   try {
-    const txOffset = BigInt(match[1]!);
-    if (txOffset < 0n) return null;
-    if (match[2] === "inf") {
+    const txOffset = BigInt(offset.slice(0, sep));
+    if (opPart === "inf") {
       return { txOffset, opOffset: Number.POSITIVE_INFINITY };
     }
-    const opOffset = Number(match[2]!);
+    if (!isAsciiDigits(opPart, 0, opPart.length)) return null;
+    const opOffset = Number(opPart);
     if (!Number.isSafeInteger(opOffset) || opOffset < 0) {
       return null;
     }
@@ -62,6 +64,19 @@ export function parseConcreteOffset(offset: string): ParsedOffset | null {
   } catch {
     return null;
   }
+}
+
+export function compareNumericOffsets(
+  aTx: bigint,
+  aOp: number,
+  bTx: bigint,
+  bOp: number
+): number {
+  if (aTx < bTx) return -1;
+  if (aTx > bTx) return 1;
+  if (aOp < bOp) return -1;
+  if (aOp > bOp) return 1;
+  return 0;
 }
 
 export function formatOffset(

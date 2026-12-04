@@ -1,16 +1,20 @@
 /**
  * Durable SQLite implementation of `ShapeLogStore` built on `node:sqlite`
- * (natively built into Node.js 22.5+/24+ and Bun 1.4+) with byte-size chunking.
+ * (natively built into Node.js 22.5+/24+ and Bun 1.4+) with:
+ * - Pre-compiled `StatementSync` prepared statements
+ * - Write-through caches for `StoredShapeMeta`, chunk checkpoints, entry counts, and `lastAppliedLsn`
+ * - Lazy `stmt.iterate()` cursor streaming (never materializing full multi-chunk logs in V8 RAM)
+ * - Composite SQLite row-value index seeks `(tx_sort, op_offset) > (?, ?)` and `WITHOUT ROWID` tables
  */
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
   fitIntoChunk,
 } from "../engine/log-chunker.ts";
 import {
-  compareOffsets,
+  compareNumericOffsets,
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
@@ -59,6 +63,19 @@ function decodeSqliteOp(opCol: number, offsetStr: string): number {
     : opCol;
 }
 
+function compareEncodedCursor(
+  aTxSort: string,
+  aOp: number,
+  bTxSort: string,
+  bOp: number
+): number {
+  if (aTxSort < bTxSort) return -1;
+  if (aTxSort > bTxSort) return 1;
+  if (aOp < bOp) return -1;
+  if (aOp > bOp) return 1;
+  return 0;
+}
+
 function serializePgSnapshotJson(snap?: PgSnapshot): string | null {
   if (!snap) return null;
   return JSON.stringify(formatPgSnapshotWire(snap));
@@ -74,20 +91,63 @@ function deserializePgSnapshotJson(raw: unknown): PgSnapshot | undefined {
   };
 }
 
+interface PreparedStmts {
+  beginImmediate: StatementSync;
+  commit: StatementSync;
+  rollback: StatementSync;
+  getLsn: StatementSync;
+  setLsn: StatementSync;
+  upsertShape: StatementSync;
+  getShape: StatementSync;
+  listHandles: StatementSync;
+  updateLatestOffset: StatementSync;
+  updateSnapEnd: StatementSync;
+  updateMinValidOffset: StatementSync;
+  insertLog: StatementSync;
+  insertChunk: StatementSync;
+  getCheckpoints: StatementSync;
+  upsertRow: StatementSync;
+  deleteRow: StatementSync;
+  getRow: StatementSync;
+  getAllRows: StatementSync;
+  getRowKeys: StatementSync;
+  countEntries: StatementSync;
+  scanInitialChanges: StatementSync;
+  scanAfterChanges: StatementSync;
+  scanInitialRawChunk: StatementSync;
+  scanAfterRawChunk: StatementSync;
+  selectAllLogForCompact: StatementSync;
+  deleteLogUpToSeq: StatementSync;
+  deleteChunksByHandle: StatementSync;
+  deleteLogByHandle: StatementSync;
+  deleteRowsByHandle: StatementSync;
+  deleteShapeByHandle: StatementSync;
+}
+
 export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly db: DatabaseSync;
+  private readonly stmts: PreparedStmts;
+  private readonly metaCache = new Map<string, StoredShapeMeta>();
+  private readonly checkpointsCache = new Map<string, ShapeLogOffset[]>();
+  private readonly entryCounts = new Map<string, number>();
   private readonly currentChunkBytes = new Map<string, number>();
+  private cachedLastAppliedLsn: bigint | null = null;
 
   constructor(filename = ":memory:") {
     this.db = new DatabaseSync(filename);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -65536;
+      PRAGMA mmap_size = 268435456;
+      PRAGMA wal_autocheckpoint = 4000;
 
       CREATE TABLE IF NOT EXISTS replication_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
-      );
+      ) WITHOUT ROWID;
 
       CREATE TABLE IF NOT EXISTS shapes (
         handle TEXT PRIMARY KEY,
@@ -105,7 +165,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       );
 
       CREATE TABLE IF NOT EXISTS shape_log (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        seq INTEGER PRIMARY KEY,
         handle TEXT NOT NULL,
         tx_sort TEXT NOT NULL,
         op_offset INTEGER NOT NULL,
@@ -124,7 +184,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         op_offset INTEGER NOT NULL,
         offset_str TEXT NOT NULL,
         PRIMARY KEY (handle, offset_str)
-      );
+      ) WITHOUT ROWID;
 
       CREATE INDEX IF NOT EXISTS idx_shape_chunks_order
         ON shape_chunks (handle, tx_sort, op_offset);
@@ -134,9 +194,123 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         row_key TEXT NOT NULL,
         row_json TEXT NOT NULL,
         PRIMARY KEY (handle, row_key)
-      );
+      ) WITHOUT ROWID;
     `);
     this.ensureSchemaMigrations();
+
+    this.stmts = {
+      beginImmediate: this.db.prepare(`BEGIN IMMEDIATE`),
+      commit: this.db.prepare(`COMMIT`),
+      rollback: this.db.prepare(`ROLLBACK`),
+      getLsn: this.db.prepare(
+        `SELECT value FROM replication_meta WHERE key = 'last_applied_lsn'`
+      ),
+      setLsn: this.db.prepare(
+        `INSERT OR REPLACE INTO replication_meta (key, value) VALUES ('last_applied_lsn', ?)`
+      ),
+      upsertShape: this.db.prepare(`
+        INSERT OR REPLACE INTO shapes (
+          handle, shape_key, definition_json, relation_json, schema_json,
+          snapshot_lsn, pg_snapshot_json, snapshot_end_offset, chunk_bytes_threshold,
+          latest_offset, min_valid_offset, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      getShape: this.db.prepare(`SELECT * FROM shapes WHERE handle = ?`),
+      listHandles: this.db.prepare(
+        `SELECT handle FROM shapes ORDER BY created_at_ms ASC`
+      ),
+      updateLatestOffset: this.db.prepare(
+        `UPDATE shapes SET latest_offset = ? WHERE handle = ?`
+      ),
+      updateSnapEnd: this.db.prepare(
+        `UPDATE shapes SET snapshot_end_offset = ? WHERE handle = ?`
+      ),
+      updateMinValidOffset: this.db.prepare(
+        `UPDATE shapes SET min_valid_offset = ? WHERE handle = ?`
+      ),
+      insertLog: this.db.prepare(`
+        INSERT INTO shape_log (
+          handle, tx_sort, op_offset, offset_str, row_key, operation, message_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `),
+      insertChunk: this.db.prepare(`
+        INSERT OR IGNORE INTO shape_chunks (handle, tx_sort, op_offset, offset_str)
+        VALUES (?, ?, ?, ?)
+      `),
+      getCheckpoints: this.db.prepare(`
+        SELECT offset_str FROM shape_chunks
+        WHERE handle = ?
+        ORDER BY tx_sort ASC, op_offset ASC
+      `),
+      upsertRow: this.db.prepare(`
+        INSERT OR REPLACE INTO shape_rows (handle, row_key, row_json)
+        VALUES (?, ?, ?)
+      `),
+      deleteRow: this.db.prepare(
+        `DELETE FROM shape_rows WHERE handle = ? AND row_key = ?`
+      ),
+      getRow: this.db.prepare(
+        `SELECT row_json FROM shape_rows WHERE handle = ? AND row_key = ?`
+      ),
+      getAllRows: this.db.prepare(
+        `SELECT row_key, row_json FROM shape_rows WHERE handle = ?`
+      ),
+      getRowKeys: this.db.prepare(
+        `SELECT row_key FROM shape_rows WHERE handle = ?`
+      ),
+      countEntries: this.db.prepare(
+        `SELECT COUNT(*) AS cnt FROM shape_log WHERE handle = ?`
+      ),
+      scanInitialChanges: this.db.prepare(`
+        SELECT row_key, operation, offset_str, message_json
+        FROM shape_log
+        WHERE handle = ?
+        ORDER BY tx_sort ASC, op_offset ASC
+      `),
+      scanAfterChanges: this.db.prepare(`
+        SELECT offset_str, message_json
+        FROM shape_log
+        WHERE handle = ?
+          AND operation NOT IN ('control', 'event')
+          AND (tx_sort, op_offset) > (?, ?)
+        ORDER BY tx_sort ASC, op_offset ASC
+        LIMIT ?
+      `),
+      scanInitialRawChunk: this.db.prepare(`
+        SELECT tx_sort, op_offset, row_key, operation, offset_str, message_json
+        FROM shape_log
+        WHERE handle = ?
+        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
+      `),
+      scanAfterRawChunk: this.db.prepare(`
+        SELECT tx_sort, op_offset, offset_str, message_json
+        FROM shape_log
+        WHERE handle = ?
+          AND (tx_sort, op_offset) > (?, ?)
+        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
+      `),
+      selectAllLogForCompact: this.db.prepare(`
+        SELECT seq, tx_sort, op_offset, offset_str, row_key, operation, message_json
+        FROM shape_log
+        WHERE handle = ?
+        ORDER BY tx_sort ASC, op_offset ASC
+      `),
+      deleteLogUpToSeq: this.db.prepare(
+        `DELETE FROM shape_log WHERE handle = ? AND seq <= ?`
+      ),
+      deleteChunksByHandle: this.db.prepare(
+        `DELETE FROM shape_chunks WHERE handle = ?`
+      ),
+      deleteLogByHandle: this.db.prepare(
+        `DELETE FROM shape_log WHERE handle = ?`
+      ),
+      deleteRowsByHandle: this.db.prepare(
+        `DELETE FROM shape_rows WHERE handle = ?`
+      ),
+      deleteShapeByHandle: this.db.prepare(
+        `DELETE FROM shapes WHERE handle = ?`
+      ),
+    };
   }
 
   private ensureSchemaMigrations(): void {
@@ -158,34 +332,25 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   getLastAppliedLsn(): bigint {
-    const row = this.db
-      .prepare(
-        `SELECT value FROM replication_meta WHERE key = 'last_applied_lsn'`
-      )
-      .get() as { value: string } | undefined;
-    return row ? BigInt(row.value) : 0n;
+    if (this.cachedLastAppliedLsn !== null) {
+      return this.cachedLastAppliedLsn;
+    }
+    const row = this.stmts.getLsn.get() as { value: string } | undefined;
+    const val = row ? BigInt(row.value) : 0n;
+    this.cachedLastAppliedLsn = val;
+    return val;
   }
 
   setLastAppliedLsn(lsn: bigint): void {
     const prev = this.getLastAppliedLsn();
     if (lsn > prev) {
-      this.db
-        .prepare(
-          `INSERT OR REPLACE INTO replication_meta (key, value) VALUES ('last_applied_lsn', ?)`
-        )
-        .run(lsn.toString(10));
+      this.stmts.setLsn.run(lsn.toString(10));
+      this.cachedLastAppliedLsn = lsn;
     }
   }
 
   initShape(meta: StoredShapeMeta): void {
-    const stmt = this.db.prepare(`
-      INSERT OR REPLACE INTO shapes (
-        handle, shape_key, definition_json, relation_json, schema_json,
-        snapshot_lsn, pg_snapshot_json, snapshot_end_offset, chunk_bytes_threshold,
-        latest_offset, min_valid_offset, created_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run(
+    this.stmts.upsertShape.run(
       meta.handle,
       meta.shapeKey,
       JSON.stringify(meta.definition),
@@ -199,45 +364,49 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       meta.minValidOffset,
       meta.createdAtMs
     );
+    const cachedMeta: StoredShapeMeta = { ...meta };
+    this.metaCache.set(meta.handle, cachedMeta);
     this.currentChunkBytes.set(meta.handle, 0);
+    this.entryCounts.set(meta.handle, 0);
+    const cps: ShapeLogOffset[] = [];
     if (meta.snapshotEndOffset) {
-      this.insertCheckpoint(meta.handle, meta.snapshotEndOffset);
+      this.insertCheckpointDb(meta.handle, meta.snapshotEndOffset);
+      cps.push(meta.snapshotEndOffset);
     }
+    this.checkpointsCache.set(meta.handle, cps);
   }
 
-  private insertCheckpoint(handle: string, offset: ShapeLogOffset): void {
+  private insertCheckpointDb(handle: string, offset: ShapeLogOffset): void {
     const parsed = parseConcreteOffset(offset);
     if (!parsed) return;
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO shape_chunks (handle, tx_sort, op_offset, offset_str)
-         VALUES (?, ?, ?, ?)`
-      )
-      .run(
-        handle,
-        encodeSortableTx(parsed.txOffset),
-        encodeSqliteOp(parsed.opOffset),
-        offset
-      );
+    this.stmts.insertChunk.run(
+      handle,
+      encodeSortableTx(parsed.txOffset),
+      encodeSqliteOp(parsed.opOffset),
+      offset
+    );
   }
 
   private getCheckpoints(handle: string): ShapeLogOffset[] {
-    const rows = this.db
-      .prepare(
-        `SELECT offset_str FROM shape_chunks
-         WHERE handle = ?
-         ORDER BY tx_sort ASC, op_offset ASC`
-      )
-      .all(handle) as Array<{ offset_str: string }>;
-    return rows.map((r) => r.offset_str as ShapeLogOffset);
+    const cached = this.checkpointsCache.get(handle);
+    if (cached) return cached;
+    const rows = this.stmts.getCheckpoints.all(handle) as Array<{
+      offset_str: string;
+    }>;
+    const list = rows.map((r) => r.offset_str as ShapeLogOffset);
+    this.checkpointsCache.set(handle, list);
+    return list;
   }
 
   getShapeMeta(handle: string): StoredShapeMeta | null {
-    const row = this.db
-      .prepare(`SELECT * FROM shapes WHERE handle = ?`)
-      .get(handle) as Record<string, unknown> | undefined;
+    const cached = this.metaCache.get(handle);
+    if (cached) return cached;
+
+    const row = this.stmts.getShape.get(handle) as
+      | Record<string, unknown>
+      | undefined;
     if (!row) return null;
-    return {
+    const meta: StoredShapeMeta = {
       handle: String(row.handle),
       shapeKey: String(row.shape_key),
       definition: JSON.parse(String(row.definition_json)),
@@ -259,12 +428,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       minValidOffset: String(row.min_valid_offset),
       createdAtMs: Number(row.created_at_ms),
     };
+    this.metaCache.set(handle, meta);
+    return meta;
   }
 
   listHandles(): string[] {
-    const rows = this.db
-      .prepare(`SELECT handle FROM shapes ORDER BY created_at_ms ASC`)
-      .all() as Array<{ handle: string }>;
+    const rows = this.stmts.listHandles.all() as Array<{ handle: string }>;
     return rows.map((r) => String(r.handle));
   }
 
@@ -279,36 +448,28 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     }
   ): void {
     const meta = this.getShapeMeta(handle);
+    if (!meta) {
+      throw new Error(`Unknown shape handle "${handle}"`);
+    }
     const threshold =
-      meta?.chunkBytesThreshold ?? DEFAULT_CHUNK_BYTES_THRESHOLD;
+      meta.chunkBytesThreshold ?? DEFAULT_CHUNK_BYTES_THRESHOLD;
     let chunkBytes = this.currentChunkBytes.get(handle) ?? 0;
+    const checkpoints = this.getCheckpoints(handle);
+    const prevCount = this.getEntryCount(handle);
 
-    const insertLog = this.db.prepare(`
-      INSERT INTO shape_log (
-        handle, tx_sort, op_offset, offset_str, row_key, operation, message_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    const insertChunk = this.db.prepare(`
-      INSERT OR IGNORE INTO shape_chunks (handle, tx_sort, op_offset, offset_str)
-      VALUES (?, ?, ?, ?)
-    `);
-    const upsertRow = this.db.prepare(`
-      INSERT OR REPLACE INTO shape_rows (handle, row_key, row_json)
-      VALUES (?, ?, ?)
-    `);
-    const deleteRow = this.db.prepare(`
-      DELETE FROM shape_rows WHERE handle = ? AND row_key = ?
-    `);
-    const updateMeta = this.db.prepare(`
-      UPDATE shapes SET latest_offset = ? WHERE handle = ?
-    `);
-    const updateSnapEnd = options?.snapshotEndOffset
-      ? this.db.prepare(`
-          UPDATE shapes SET snapshot_end_offset = ? WHERE handle = ?
-        `)
-      : null;
+    const {
+      beginImmediate,
+      commit,
+      rollback,
+      insertLog,
+      insertChunk,
+      upsertRow,
+      deleteRow,
+      updateLatestOffset,
+      updateSnapEnd,
+    } = this.stmts;
 
-    this.db.exec("BEGIN IMMEDIATE");
+    beginImmediate.run();
     try {
       for (const entry of entries) {
         const msgJson = serializeStoredEntryJson(entry);
@@ -324,16 +485,18 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           msgJson
         );
 
-        const byteSize = entry.byteSize ?? Buffer.byteLength(msgJson, "utf8") + 1;
+        const byteSize =
+          entry.byteSize ?? Buffer.byteLength(msgJson, "utf8") + 1;
         entry.byteSize = byteSize;
         const fit = fitIntoChunk(byteSize, chunkBytes, threshold);
         chunkBytes = fit.chunkBytesSize;
         if (fit.exceeded) {
           insertChunk.run(handle, txSort, opCol, entry.offset);
+          pushUniqueCheckpoint(checkpoints, entry.offset);
         }
       }
 
-      if (options?.snapshotEndOffset && updateSnapEnd) {
+      if (options?.snapshotEndOffset) {
         updateSnapEnd.run(options.snapshotEndOffset, handle);
         const p = parseConcreteOffset(options.snapshotEndOffset);
         if (p) {
@@ -343,7 +506,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             encodeSqliteOp(p.opOffset),
             options.snapshotEndOffset
           );
+          pushUniqueCheckpoint(checkpoints, options.snapshotEndOffset);
         }
+        meta.snapshotEndOffset = options.snapshotEndOffset;
       }
 
       if (options?.forceChunkCheckpoint) {
@@ -357,6 +522,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             encodeSqliteOp(parsed.opOffset),
             cpOffset
           );
+          pushUniqueCheckpoint(checkpoints, cpOffset);
         }
         chunkBytes = 0;
       }
@@ -368,11 +534,15 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           deleteRow.run(handle, mut.key);
         }
       }
-      updateMeta.run(latestOffset, handle);
-      this.db.exec("COMMIT");
+      updateLatestOffset.run(latestOffset, handle);
+      commit.run();
+
+      meta.latestOffset = latestOffset;
       this.currentChunkBytes.set(handle, chunkBytes);
+      this.entryCounts.set(handle, prevCount + entries.length);
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      rollback.run();
+      this.checkpointsCache.delete(handle);
       throw err;
     }
   }
@@ -388,58 +558,44 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     }
 
     if (afterOffset === "-1") {
-      const rows = this.db
-        .prepare(
-          `SELECT row_key, operation, offset_str, message_json
-           FROM shape_log
-           WHERE handle = ?
-           ORDER BY tx_sort ASC, op_offset ASC`
-        )
-        .all(handle) as Array<{
+      const out: ChangeMessage[] = [];
+      const seenInserted = new Set<string>();
+      let lastReadOffset: ShapeLogOffset | null = null;
+      let hasMore = false;
+
+      const iter = this.stmts.scanInitialChanges.iterate(handle) as Iterable<{
         row_key: string;
         operation: string;
         offset_str: string;
         message_json: string;
       }>;
 
-      const out: ChangeMessage[] = [];
-      const seenInserted = new Set<string>();
-      let idx = 0;
-      let lastReadOffset: ShapeLogOffset | null = null;
-
-      while (idx < rows.length && out.length < limit) {
-        const r = rows[idx++]!;
+      for (const r of iter) {
         if (r.operation === "control" || r.operation === "event") {
           continue;
         }
-        if (r.operation === "insert") {
-          seenInserted.add(r.row_key);
-        } else if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
-          continue;
+        if (out.length < limit) {
+          if (r.operation === "insert") {
+            seenInserted.add(r.row_key);
+          } else if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
+            continue;
+          }
+          const parsed = JSON.parse(r.message_json) as ShapeLogMessage;
+          if (!isChangeMessage(parsed)) continue;
+          out.push(parsed);
+          lastReadOffset = r.offset_str as ShapeLogOffset;
+        } else {
+          if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
+            continue;
+          }
+          hasMore = true;
+          break;
         }
-        const parsed = JSON.parse(r.message_json) as ShapeLogMessage;
-        if (!isChangeMessage(parsed)) continue;
-        out.push(parsed);
-        lastReadOffset = r.offset_str as ShapeLogOffset;
-      }
-
-      let moreIdx = idx;
-      while (moreIdx < rows.length) {
-        const r = rows[moreIdx]!;
-        if (r.operation === "control" || r.operation === "event") {
-          moreIdx++;
-          continue;
-        }
-        if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
-          moreIdx++;
-          continue;
-        }
-        break;
       }
 
       return {
         entries: out,
-        hasMore: moreIdx < rows.length,
+        hasMore,
         nextOffset: lastReadOffset ?? meta.latestOffset,
       };
     }
@@ -451,17 +607,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const txSort = encodeSortableTx(parsed.txOffset);
     const opCol = encodeSqliteOp(parsed.opOffset);
 
-    const rows = this.db
-      .prepare(
-        `SELECT offset_str, message_json
-         FROM shape_log
-         WHERE handle = ?
-           AND operation NOT IN ('control', 'event')
-           AND (tx_sort > ? OR (tx_sort = ? AND op_offset > ?))
-         ORDER BY tx_sort ASC, op_offset ASC
-         LIMIT ?`
-      )
-      .all(handle, txSort, txSort, opCol, limit + 1) as Array<{
+    const rows = this.stmts.scanAfterChanges.all(
+      handle,
+      txSort,
+      opCol,
+      limit + 1
+    ) as Array<{
       offset_str: string;
       message_json: string;
     }>;
@@ -482,153 +633,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     afterOffset: string,
     limit: number
   ): ReadLogResult<ShapeLogMessage> {
-    const meta = this.getShapeMeta(handle);
-    if (!meta) {
-      throw new Error(`Unknown shape handle "${handle}"`);
-    }
-
-    const checkpoints = this.getCheckpoints(handle);
-    const ceilingCheckpoint = findNextCheckpoint(checkpoints, afterOffset);
-
-    if (afterOffset === "-1") {
-      const rows = this.db
-        .prepare(
-          `SELECT row_key, operation, offset_str, message_json
-           FROM shape_log
-           WHERE handle = ?
-           ORDER BY tx_sort ASC, op_offset ASC, seq ASC`
-        )
-        .all(handle) as Array<{
-        row_key: string;
-        operation: string;
-        offset_str: string;
-        message_json: string;
-      }>;
-
-      const out: ShapeLogMessage[] = [];
-      const seenInserted = new Set<string>();
-      let idx = 0;
-      let lastReadOffset: ShapeLogOffset | null = null;
-      let hitChunkBoundary = false;
-
-      while (idx < rows.length && out.length < limit) {
-        const r = rows[idx]!;
-        const entryOffset = r.offset_str as ShapeLogOffset;
-        if (
-          ceilingCheckpoint &&
-          compareOffsets(entryOffset, ceilingCheckpoint) > 0
-        ) {
-          hitChunkBoundary = true;
-          break;
-        }
-        idx++;
-
-        if (r.operation === "insert") {
-          seenInserted.add(r.row_key);
-        } else if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
-          continue;
-        }
-        out.push(JSON.parse(r.message_json) as ShapeLogMessage);
-        lastReadOffset = entryOffset;
-
-        if (
-          ceilingCheckpoint &&
-          compareOffsets(entryOffset, ceilingCheckpoint) === 0 &&
-          (idx >= rows.length ||
-            compareOffsets(
-              rows[idx]!.offset_str as ShapeLogOffset,
-              ceilingCheckpoint
-            ) > 0)
-        ) {
-          hitChunkBoundary = true;
-          break;
-        }
-      }
-
-      let moreIdx = idx;
-      while (
-        moreIdx < rows.length &&
-        rows[moreIdx]!.operation === "delete" &&
-        !seenInserted.has(rows[moreIdx]!.row_key)
-      ) {
-        moreIdx++;
-      }
-
-      const nextOffset: ShapeLogOffset =
-        lastReadOffset ??
-        (hitChunkBoundary && ceilingCheckpoint
-          ? ceilingCheckpoint
-          : (meta.snapshotEndOffset ?? meta.latestOffset));
-
-      return {
-        entries: out,
-        hasMore: moreIdx < rows.length,
-        nextOffset,
-        hitChunkBoundary,
-      };
-    }
-
-    const parsed = parseConcreteOffset(afterOffset);
-    if (!parsed) {
-      throw new Error(`Invalid offset "${afterOffset}"`);
-    }
-    const txSort = encodeSortableTx(parsed.txOffset);
-    const opCol = encodeSqliteOp(parsed.opOffset);
-
-    const rows = this.db
-      .prepare(
-        `SELECT offset_str, message_json
-         FROM shape_log
-         WHERE handle = ?
-           AND (tx_sort > ? OR (tx_sort = ? AND op_offset > ?))
-         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
-         LIMIT ?`
-      )
-      .all(handle, txSort, txSort, opCol, limit + 1) as Array<{
-      offset_str: string;
-      message_json: string;
-    }>;
-
-    const out: ShapeLogMessage[] = [];
-    let idx = 0;
-    let lastReadOffset: ShapeLogOffset | null = null;
-    let hitChunkBoundary = false;
-
-    while (idx < rows.length && out.length < limit) {
-      const r = rows[idx]!;
-      const entryOffset = r.offset_str as ShapeLogOffset;
-      if (
-        ceilingCheckpoint &&
-        compareOffsets(entryOffset, ceilingCheckpoint) > 0
-      ) {
-        hitChunkBoundary = true;
-        break;
-      }
-      idx++;
-      out.push(JSON.parse(r.message_json) as ShapeLogMessage);
-      lastReadOffset = entryOffset;
-      if (
-        ceilingCheckpoint &&
-        compareOffsets(entryOffset, ceilingCheckpoint) === 0 &&
-        (idx >= rows.length ||
-          compareOffsets(
-            rows[idx]!.offset_str as ShapeLogOffset,
-            ceilingCheckpoint
-          ) > 0)
-      ) {
-        hitChunkBoundary = true;
-        break;
-      }
-    }
-
-    const hasMore = idx < rows.length;
-    const nextOffset: ShapeLogOffset =
-      lastReadOffset ??
-      (hitChunkBoundary && ceilingCheckpoint
-        ? ceilingCheckpoint
-        : (afterOffset as ShapeLogOffset));
-
-    return { entries: out, hasMore, nextOffset, hitChunkBoundary };
+    const raw = this.readChunkRaw(handle, afterOffset, limit);
+    return {
+      entries: raw.rawJsonItems.map((j) => JSON.parse(j) as ShapeLogMessage),
+      hasMore: raw.hasMore,
+      nextOffset: raw.nextOffset,
+      hitChunkBoundary: raw.hitChunkBoundary,
+    };
   }
 
   readChunkRaw(
@@ -643,69 +654,82 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     const checkpoints = this.getCheckpoints(handle);
     const ceilingCheckpoint = findNextCheckpoint(checkpoints, afterOffset);
+    const parsedCeiling = ceilingCheckpoint
+      ? parseConcreteOffset(ceilingCheckpoint)
+      : null;
+    const ceilTxSort = parsedCeiling
+      ? encodeSortableTx(parsedCeiling.txOffset)
+      : null;
+    const ceilOpCol = parsedCeiling
+      ? encodeSqliteOp(parsedCeiling.opOffset)
+      : 0;
 
     if (afterOffset === "-1") {
-      const rows = this.db
-        .prepare(
-          `SELECT row_key, operation, offset_str, message_json
-           FROM shape_log
-           WHERE handle = ?
-           ORDER BY tx_sort ASC, op_offset ASC, seq ASC`
-        )
-        .all(handle) as Array<{
+      const rawJsonItems: string[] = [];
+      const seenInserted = new Set<string>();
+      let lastReadOffset: ShapeLogOffset | null = null;
+      let hitChunkBoundary = false;
+      let sawCeilingRow = false;
+      let hasMore = false;
+
+      const iter = this.stmts.scanInitialRawChunk.iterate(handle) as Iterable<{
+        tx_sort: string;
+        op_offset: number;
         row_key: string;
         operation: string;
         offset_str: string;
         message_json: string;
       }>;
 
-      const rawJsonItems: string[] = [];
-      const seenInserted = new Set<string>();
-      let idx = 0;
-      let lastReadOffset: ShapeLogOffset | null = null;
-      let hitChunkBoundary = false;
+      for (const r of iter) {
+        const cmpCeil =
+          ceilTxSort !== null
+            ? compareEncodedCursor(
+                r.tx_sort,
+                Number(r.op_offset),
+                ceilTxSort,
+                ceilOpCol
+              )
+            : -1;
 
-      while (idx < rows.length && rawJsonItems.length < limit) {
-        const r = rows[idx]!;
-        const entryOffset = r.offset_str as ShapeLogOffset;
-        if (
-          ceilingCheckpoint &&
-          compareOffsets(entryOffset, ceilingCheckpoint) > 0
-        ) {
-          hitChunkBoundary = true;
-          break;
-        }
-        idx++;
+        if (!hitChunkBoundary && rawJsonItems.length < limit) {
+          if (ceilTxSort !== null && cmpCeil > 0) {
+            hitChunkBoundary = true;
+            if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
+              continue;
+            }
+            hasMore = true;
+            break;
+          }
 
-        if (r.operation === "insert") {
-          seenInserted.add(r.row_key);
-        } else if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
+          if (r.operation === "insert") {
+            seenInserted.add(r.row_key);
+          } else if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
+            continue;
+          }
+
+          rawJsonItems.push(r.message_json);
+          lastReadOffset = r.offset_str as ShapeLogOffset;
+
+          if (ceilTxSort !== null && cmpCeil === 0) {
+            sawCeilingRow = true;
+          }
           continue;
         }
-        rawJsonItems.push(r.message_json);
-        lastReadOffset = entryOffset;
 
-        if (
-          ceilingCheckpoint &&
-          compareOffsets(entryOffset, ceilingCheckpoint) === 0 &&
-          (idx >= rows.length ||
-            compareOffsets(
-              rows[idx]!.offset_str as ShapeLogOffset,
-              ceilingCheckpoint
-            ) > 0)
-        ) {
-          hitChunkBoundary = true;
-          break;
+        // Either `rawJsonItems.length === limit` or we need to verify if another entry shares `ceilingCheckpoint`
+        if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
+          continue;
         }
+        if (sawCeilingRow && ceilTxSort !== null && cmpCeil > 0) {
+          hitChunkBoundary = true;
+        }
+        hasMore = true;
+        break;
       }
 
-      let moreIdx = idx;
-      while (
-        moreIdx < rows.length &&
-        rows[moreIdx]!.operation === "delete" &&
-        !seenInserted.has(rows[moreIdx]!.row_key)
-      ) {
-        moreIdx++;
+      if (sawCeilingRow && !hasMore) {
+        hitChunkBoundary = true;
       }
 
       const nextOffset: ShapeLogOffset =
@@ -716,7 +740,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
       return {
         rawJsonItems,
-        hasMore: moreIdx < rows.length,
+        hasMore,
         nextOffset,
         hitChunkBoundary,
       };
@@ -729,53 +753,59 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const txSort = encodeSortableTx(parsed.txOffset);
     const opCol = encodeSqliteOp(parsed.opOffset);
 
-    const rows = this.db
-      .prepare(
-        `SELECT offset_str, message_json
-         FROM shape_log
-         WHERE handle = ?
-           AND (tx_sort > ? OR (tx_sort = ? AND op_offset > ?))
-         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
-         LIMIT ?`
-      )
-      .all(handle, txSort, txSort, opCol, limit + 1) as Array<{
+    const rawJsonItems: string[] = [];
+    let lastReadOffset: ShapeLogOffset | null = null;
+    let hitChunkBoundary = false;
+    let sawCeilingRow = false;
+    let hasMore = false;
+
+    const iter = this.stmts.scanAfterRawChunk.iterate(
+      handle,
+      txSort,
+      opCol
+    ) as Iterable<{
+      tx_sort: string;
+      op_offset: number;
       offset_str: string;
       message_json: string;
     }>;
 
-    const rawJsonItems: string[] = [];
-    let idx = 0;
-    let lastReadOffset: ShapeLogOffset | null = null;
-    let hitChunkBoundary = false;
+    for (const r of iter) {
+      const cmpCeil =
+        ceilTxSort !== null
+          ? compareEncodedCursor(
+              r.tx_sort,
+              Number(r.op_offset),
+              ceilTxSort,
+              ceilOpCol
+            )
+          : -1;
 
-    while (idx < rows.length && rawJsonItems.length < limit) {
-      const r = rows[idx]!;
-      const entryOffset = r.offset_str as ShapeLogOffset;
-      if (
-        ceilingCheckpoint &&
-        compareOffsets(entryOffset, ceilingCheckpoint) > 0
-      ) {
-        hitChunkBoundary = true;
-        break;
+      if (rawJsonItems.length < limit) {
+        if (ceilTxSort !== null && cmpCeil > 0) {
+          hitChunkBoundary = true;
+          hasMore = true;
+          break;
+        }
+        rawJsonItems.push(r.message_json);
+        lastReadOffset = r.offset_str as ShapeLogOffset;
+        if (ceilTxSort !== null && cmpCeil === 0) {
+          sawCeilingRow = true;
+        }
+        continue;
       }
-      idx++;
-      rawJsonItems.push(r.message_json);
-      lastReadOffset = entryOffset;
-      if (
-        ceilingCheckpoint &&
-        compareOffsets(entryOffset, ceilingCheckpoint) === 0 &&
-        (idx >= rows.length ||
-          compareOffsets(
-            rows[idx]!.offset_str as ShapeLogOffset,
-            ceilingCheckpoint
-          ) > 0)
-      ) {
+
+      if (sawCeilingRow && ceilTxSort !== null && cmpCeil > 0) {
         hitChunkBoundary = true;
-        break;
       }
+      hasMore = true;
+      break;
     }
 
-    const hasMore = idx < rows.length;
+    if (sawCeilingRow && !hasMore) {
+      hitChunkBoundary = true;
+    }
+
     const nextOffset: ShapeLogOffset =
       lastReadOffset ??
       (hitChunkBoundary && ceilingCheckpoint
@@ -786,18 +816,17 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   getRowState(handle: string, rowKey: string): RowData | null {
-    const row = this.db
-      .prepare(
-        `SELECT row_json FROM shape_rows WHERE handle = ? AND row_key = ?`
-      )
-      .get(handle, rowKey) as { row_json: string } | undefined;
+    const row = this.stmts.getRow.get(handle, rowKey) as
+      | { row_json: string }
+      | undefined;
     return row ? (JSON.parse(row.row_json) as RowData) : null;
   }
 
-  getAllRowStates(handle: string): Map<string, RowData> {
-    const rows = this.db
-      .prepare(`SELECT row_key, row_json FROM shape_rows WHERE handle = ?`)
-      .all(handle) as Array<{ row_key: string; row_json: string }>;
+  getAllRowStates(handle: string): ReadonlyMap<string, RowData> {
+    const rows = this.stmts.getAllRows.all(handle) as Array<{
+      row_key: string;
+      row_json: string;
+    }>;
     const map = new Map<string, RowData>();
     for (const r of rows) {
       map.set(r.row_key, JSON.parse(r.row_json) as RowData);
@@ -805,11 +834,18 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return map;
   }
 
+  getRowKeys(handle: string): Iterable<string> {
+    const rows = this.stmts.getRowKeys.all(handle) as Array<{ row_key: string }>;
+    return rows.map((r) => r.row_key);
+  }
+
   getEntryCount(handle: string): number {
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM shape_log WHERE handle = ?`)
-      .get(handle) as { cnt: number };
-    return Number(row?.cnt ?? 0);
+    const cached = this.entryCounts.get(handle);
+    if (cached !== undefined) return cached;
+    const row = this.stmts.countEntries.get(handle) as { cnt: number };
+    const count = Number(row?.cnt ?? 0);
+    this.entryCounts.set(handle, count);
+    return count;
   }
 
   compact(handle: string, options: CompactionOptions = {}): CompactionStats {
@@ -819,14 +855,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const threshold =
       meta?.chunkBytesThreshold ?? DEFAULT_CHUNK_BYTES_THRESHOLD;
 
-    const allRows = this.db
-      .prepare(
-        `SELECT seq, tx_sort, op_offset, offset_str, row_key, operation, message_json
-         FROM shape_log
-         WHERE handle = ?
-         ORDER BY tx_sort ASC, op_offset ASC`
-      )
-      .all(handle) as Array<{
+    const allRows = this.stmts.selectAllLogForCompact.all(handle) as Array<{
       seq: number;
       tx_sort: string;
       op_offset: number;
@@ -839,6 +868,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const total = allRows.length;
     const compactCount = total - keepTail;
     if (compactCount <= 1) {
+      this.entryCounts.set(handle, total);
       return { removedEntries: 0, remainingEntries: total };
     }
 
@@ -856,10 +886,10 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     const compacted = compactEntrySlice(headEntries, purgeTombstones);
 
-    // Recompute chunk checkpoints across compacted head + tail
     const nextCheckpoints: ShapeLogOffset[] = [];
     let currentBytes = 0;
     const snapEnd = meta?.snapshotEndOffset;
+    const parsedSnapEnd = snapEnd ? parseConcreteOffset(snapEnd) : null;
 
     for (const entry of compacted) {
       const fit = fitIntoChunk(
@@ -871,7 +901,16 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       if (fit.exceeded) {
         pushUniqueCheckpoint(nextCheckpoints, entry.offset);
       }
-      if (snapEnd && compareOffsets(entry.offset, snapEnd) === 0) {
+      if (
+        snapEnd &&
+        parsedSnapEnd &&
+        compareNumericOffsets(
+          entry.txOffset,
+          entry.opOffset,
+          parsedSnapEnd.txOffset,
+          parsedSnapEnd.opOffset
+        ) === 0
+      ) {
         pushUniqueCheckpoint(nextCheckpoints, snapEnd);
         currentBytes = 0;
       }
@@ -892,63 +931,46 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       pushUniqueCheckpoint(nextCheckpoints, snapEnd);
     }
 
-    this.db.exec("BEGIN IMMEDIATE");
+    this.stmts.beginImmediate.run();
     try {
-      this.db
-        .prepare(`DELETE FROM shape_log WHERE handle = ? AND seq <= ?`)
-        .run(handle, maxHeadSeq);
-      this.db
-        .prepare(`DELETE FROM shape_chunks WHERE handle = ?`)
-        .run(handle);
+      this.stmts.deleteLogUpToSeq.run(handle, maxHeadSeq);
+      this.stmts.deleteChunksByHandle.run(handle);
 
-      const insertLog = this.db.prepare(`
-        INSERT INTO shape_log (
-          handle, tx_sort, op_offset, offset_str, row_key, operation, message_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `);
       for (const entry of compacted) {
-        insertLog.run(
+        this.stmts.insertLog.run(
           handle,
           encodeSortableTx(entry.txOffset),
           encodeSqliteOp(entry.opOffset),
           entry.offset,
           entry.key,
           entry.operation,
-          JSON.stringify(entry.message)
+          serializeStoredEntryJson(entry)
         );
       }
 
-      const insertChunk = this.db.prepare(`
-        INSERT OR IGNORE INTO shape_chunks (handle, tx_sort, op_offset, offset_str)
-        VALUES (?, ?, ?, ?)
-      `);
       for (const cp of nextCheckpoints) {
-        const p = parseConcreteOffset(cp);
-        if (p) {
-          insertChunk.run(
-            handle,
-            encodeSortableTx(p.txOffset),
-            encodeSqliteOp(p.opOffset),
-            cp
-          );
-        }
+        this.insertCheckpointDb(handle, cp);
       }
 
       if (purgeTombstones && headEntries.length > 0) {
         const minValid = headEntries[headEntries.length - 1]!.offset;
-        this.db
-          .prepare(`UPDATE shapes SET min_valid_offset = ? WHERE handle = ?`)
-          .run(minValid, handle);
+        this.stmts.updateMinValidOffset.run(minValid, handle);
+        if (meta) {
+          meta.minValidOffset = minValid;
+        }
       }
 
-      this.db.exec("COMMIT");
+      this.stmts.commit.run();
+      this.checkpointsCache.set(handle, nextCheckpoints);
       this.currentChunkBytes.set(handle, currentBytes);
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      this.stmts.rollback.run();
+      this.checkpointsCache.delete(handle);
       throw err;
     }
 
     const remainingEntries = compacted.length + (total - compactCount);
+    this.entryCounts.set(handle, remainingEntries);
     return {
       removedEntries: total - remainingEntries,
       remainingEntries,
@@ -956,16 +978,19 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   deleteShape(handle: string): void {
-    this.db.exec("BEGIN IMMEDIATE");
+    this.stmts.beginImmediate.run();
     try {
-      this.db.prepare(`DELETE FROM shape_log WHERE handle = ?`).run(handle);
-      this.db.prepare(`DELETE FROM shape_chunks WHERE handle = ?`).run(handle);
-      this.db.prepare(`DELETE FROM shape_rows WHERE handle = ?`).run(handle);
-      this.db.prepare(`DELETE FROM shapes WHERE handle = ?`).run(handle);
-      this.db.exec("COMMIT");
+      this.stmts.deleteLogByHandle.run(handle);
+      this.stmts.deleteChunksByHandle.run(handle);
+      this.stmts.deleteRowsByHandle.run(handle);
+      this.stmts.deleteShapeByHandle.run(handle);
+      this.stmts.commit.run();
+      this.metaCache.delete(handle);
+      this.checkpointsCache.delete(handle);
+      this.entryCounts.delete(handle);
       this.currentChunkBytes.delete(handle);
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      this.stmts.rollback.run();
       throw err;
     }
   }
