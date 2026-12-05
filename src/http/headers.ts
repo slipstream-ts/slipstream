@@ -23,14 +23,18 @@ export const EXPOSED_ELECTRIC_HEADERS = [
   ELECTRIC_HAS_DATA_HEADER,
 ].join(", ");
 
-export function baseCorsHeaders(): Record<string, string> {
-  return {
+export const BASE_CORS_HEADERS: Readonly<Record<string, string>> = Object.freeze(
+  {
     "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
     "access-control-allow-headers":
       "Content-Type, Authorization, If-None-Match",
     "access-control-expose-headers": EXPOSED_ELECTRIC_HEADERS,
-  };
+  }
+);
+
+export function baseCorsHeaders(): Record<string, string> {
+  return { ...BASE_CORS_HEADERS };
 }
 
 /**
@@ -50,7 +54,7 @@ export function computeNextLiveCursor(
   return String(cursor);
 }
 
-export function buildShapeResponseHeaders(options: {
+export interface ShapeResponseHeaderOptions {
   handle: string;
   offset: string;
   schema?: ShapeSchema;
@@ -68,74 +72,76 @@ export function buildShapeResponseHeaders(options: {
   sseTimeoutMs?: number;
   cursor?: string;
   contentType?: string;
-}): Headers {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set(
-    "content-type",
-    options.contentType ?? "application/json; charset=utf-8"
-  );
-  headers.set(SHAPE_HANDLE_HEADER, options.handle);
-  headers.set(CHUNK_LAST_OFFSET_HEADER, options.offset);
+}
+
+/**
+ * Builds ElectricSQL v1 response headers as a plain lowercase key-value record
+ * without allocating a Web `Headers` instance on the `node:http` hot path.
+ */
+export function buildShapeResponseHeadersRecord(
+  options: ShapeResponseHeaderOptions
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    ...BASE_CORS_HEADERS,
+    "content-type": options.contentType ?? "application/json; charset=utf-8",
+    [SHAPE_HANDLE_HEADER]: options.handle,
+    [CHUNK_LAST_OFFSET_HEADER]: options.offset,
+  };
 
   if (!options.isLive && (options.schemaJson || options.schema)) {
-    headers.set(
-      SHAPE_SCHEMA_HEADER,
-      options.schemaJson ?? JSON.stringify(options.schema)
-    );
+    headers[SHAPE_SCHEMA_HEADER] =
+      options.schemaJson ?? JSON.stringify(options.schema);
   }
 
   if (options.isSubset) {
-    headers.set(SNAPSHOT_HEADER, "true");
-    if (options.sendCacheHeaders === false) {
-      headers.set("cache-control", "max-age=0, private, must-revalidate");
-    } else {
-      headers.set("cache-control", "no-cache");
-    }
+    headers[SNAPSHOT_HEADER] = "true";
+    headers["cache-control"] =
+      options.sendCacheHeaders === false
+        ? "max-age=0, private, must-revalidate"
+        : "no-cache";
     return headers;
   }
 
-  headers.set(
-    ELECTRIC_HAS_DATA_HEADER,
-    options.hasData === false ? "false" : "true"
-  );
+  headers[ELECTRIC_HAS_DATA_HEADER] =
+    options.hasData === false ? "false" : "true";
 
   if (options.isUpToDate) {
-    headers.set(CHUNK_UP_TO_DATE_HEADER, "");
+    headers[CHUNK_UP_TO_DATE_HEADER] = "";
   }
 
   if (options.isLive && options.cursor) {
-    headers.set(LIVE_CACHE_BUSTER_HEADER, options.cursor);
+    headers[LIVE_CACHE_BUSTER_HEADER] = options.cursor;
   }
 
   const method = (options.method ?? "GET").toUpperCase();
   if (options.sendCacheHeaders === false) {
-    headers.set("cache-control", "max-age=0, private, must-revalidate");
+    headers["cache-control"] = "max-age=0, private, must-revalidate";
   } else if (method !== "GET" && method !== "OPTIONS") {
-    headers.set("cache-control", "no-cache");
+    headers["cache-control"] = "no-cache";
   } else if (options.isInitialOffset) {
-    headers.set(
-      "cache-control",
-      "public, max-age=604800, s-maxage=3600, stale-while-revalidate=2629746"
-    );
+    headers["cache-control"] =
+      "public, max-age=604800, s-maxage=3600, stale-while-revalidate=2629746";
   } else if (options.isLive && options.isSse) {
     const sseMaxAge = Math.max(
       1,
       Math.floor((options.sseTimeoutMs ?? 60_000) / 1000) - 1
     );
-    headers.set("cache-control", `public, max-age=${sseMaxAge}`);
+    headers["cache-control"] = `public, max-age=${sseMaxAge}`;
   } else if (options.isLive) {
-    headers.set(
-      "cache-control",
-      "public, max-age=5, stale-while-revalidate=5"
-    );
+    headers["cache-control"] =
+      "public, max-age=5, stale-while-revalidate=5";
   } else {
     const maxAge = options.cacheMaxAge ?? 60;
     const staleAge = options.cacheStaleAge ?? 300;
-    headers.set(
-      "cache-control",
-      `public, max-age=${maxAge}, stale-while-revalidate=${staleAge}`
-    );
+    headers["cache-control"] =
+      `public, max-age=${maxAge}, stale-while-revalidate=${staleAge}`;
   }
 
   return headers;
+}
+
+export function buildShapeResponseHeaders(
+  options: ShapeResponseHeaderOptions
+): Headers {
+  return new Headers(buildShapeResponseHeadersRecord(options));
 }
