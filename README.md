@@ -57,12 +57,41 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 
 ---
 
+## In-Process Auth & Row Scoping (`electric.proxy.ts`)
+
+Instead of deploying a separate backend proxy in front of Electric, drop an optional `electric.proxy.ts` in the project root (or set `ELECTRIC_PROXY=./path/to/proxy.ts`). `electric-ts` auto-loads it on startup and runs every `/v1/shape` request through it:
+
+```ts
+// electric.proxy.ts — e.g. `npm install @clerk/backend`
+import { verifyToken } from "@clerk/backend";
+import { defineProxy } from "./src/index.ts";
+
+export default defineProxy(async ({ request, shape }) => {
+  const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+  if (!token) return Response.json({ error: "Missing token" }, { status: 401 });
+
+  const session = await verifyToken(token, {
+    secretKey: process.env.CLERK_SECRET_KEY!,
+  }).catch(() => null);
+  if (!session?.sub) return Response.json({ error: "Invalid token" }, { status: 401 });
+
+  if (shape.table === "todos") {
+    // Appends `(client_where) AND (user_id = $N)` with automatic $1..$n renumbering
+    return { andWhere: { sql: "user_id = $1", params: [session.sub] } };
+  }
+  return Response.json({ error: "Forbidden table" }, { status: 403 });
+});
+```
+
+---
+
 ## Environment Variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
-| `ELECTRIC_SECRET` | *(required in prod)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
+| `ELECTRIC_PROXY` | `electric.proxy.ts` | Optional path to in-process auth/scoping proxy module |
+| `ELECTRIC_SECRET` | *(required if no proxy)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP listen port |

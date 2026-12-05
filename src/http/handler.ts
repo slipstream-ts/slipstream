@@ -42,6 +42,14 @@ import {
   computeNextLiveCursor,
   SHAPE_HANDLE_HEADER,
 } from "./headers.ts";
+import {
+  applyProxyTransformToDefinition,
+  ensureProxyResponseCors,
+  normalizeElectricProxy,
+  type ElectricProxyConfig,
+  type ElectricProxyResult,
+  type NormalizedElectricProxy,
+} from "./proxy.ts";
 
 export interface ElectricHttpHandlerOptions {
   shapeManager: ShapeManager;
@@ -55,6 +63,7 @@ export interface ElectricHttpHandlerOptions {
   sendCacheHeaders?: boolean;
   secret?: string;
   isHealthy?: () => boolean;
+  proxy?: ElectricProxyConfig | NormalizedElectricProxy;
   authorizeRequest?: (
     req: Request,
     def: ShapeDefinition
@@ -73,8 +82,11 @@ export function createElectricHttpHandler(
   const sseTimeoutMs = options.sseTimeoutMs ?? 60_000;
   const cacheMaxAge = options.cacheMaxAge ?? 60;
   const cacheStaleAge = options.cacheStaleAge ?? 300;
+  const normalizedProxy: NormalizedElectricProxy | undefined = options.proxy
+    ? normalizeElectricProxy(options.proxy as ElectricProxyConfig)
+    : undefined;
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
-  const sendCacheHeaders = options.sendCacheHeaders ?? true;
+  const sendCacheHeaders = options.sendCacheHeaders ?? !normalizedProxy;
   const { shapeManager } = options;
 
   return async function handleRequest(request: Request): Promise<Response> {
@@ -82,6 +94,13 @@ export function createElectricHttpHandler(
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: baseCorsHeaders() });
+    }
+
+    if (normalizedProxy?.onRequest) {
+      const intercepted = await normalizedProxy.onRequest(request);
+      if (intercepted instanceof Response) {
+        return ensureProxyResponseCors(intercepted);
+      }
     }
 
     if (url.pathname === "/v1/health" && request.method === "GET") {
@@ -96,19 +115,88 @@ export function createElectricHttpHandler(
       return jsonResponse({ error: "Not found" }, 404);
     }
 
+    let hasValidSecret = false;
     if (options.secret) {
       const querySecret = url.searchParams.get("secret");
       const authHeader = request.headers.get("authorization");
       const bearer = authHeader?.startsWith("Bearer ")
         ? authHeader.slice(7).trim()
         : null;
-      if (querySecret !== options.secret && bearer !== options.secret) {
-        return jsonError("Unauthorized: invalid or missing secret", 401, sendCacheHeaders);
+      hasValidSecret =
+        querySecret === options.secret || bearer === options.secret;
+      if (!hasValidSecret && !normalizedProxy) {
+        return jsonError(
+          "Unauthorized: invalid or missing secret",
+          401,
+          sendCacheHeaders
+        );
       }
     }
 
     if (request.method === "DELETE") {
-      return handleDeleteShape(url, shapeManager, allowShapeDeletion, sendCacheHeaders);
+      if (normalizedProxy) {
+        if (!hasValidSecret) {
+          if (!normalizedProxy.onDelete) {
+            return jsonError(
+              "Forbidden: shape deletion requires ELECTRIC_SECRET or an onDelete proxy hook",
+              403,
+              sendCacheHeaders
+            );
+          }
+          const sp = url.searchParams;
+          const delHandle = sp.get("handle") ?? undefined;
+          let delShape: ShapeDefinition | undefined;
+          const rawDelTable = sp.get("table") ?? undefined;
+          if (rawDelTable) {
+            try {
+              const { schema, table } = parseTableIdentifier(
+                rawDelTable,
+                sp.get("schema") ?? undefined
+              );
+              const params = extractBaseShapeParams(sp);
+              const columns = sp.has("columns")
+                ? parseColumnsParameter(sp.get("columns")!)
+                : undefined;
+              delShape = {
+                schema,
+                table,
+                where: sp.get("where") ?? undefined,
+                params: Object.keys(params).length > 0 ? params : undefined,
+                columns,
+                replica: sp.get("replica") === "full" ? "full" : "default",
+              };
+            } catch (err) {
+              if (err instanceof ShapeValidationError) {
+                return validationErrorResponse(
+                  err.field,
+                  err.reasons,
+                  sendCacheHeaders
+                );
+              }
+              return jsonError("Invalid request", 400, sendCacheHeaders);
+            }
+          }
+          const delDecision = await normalizedProxy.onDelete({
+            request,
+            url,
+            handle: delHandle,
+            shape: delShape,
+            hasValidSecret,
+          });
+          if (delDecision instanceof Response) {
+            return ensureProxyResponseCors(delDecision);
+          }
+          if (delDecision === false) {
+            return jsonError("Forbidden", 403, sendCacheHeaders);
+          }
+        }
+      }
+      return handleDeleteShape(
+        url,
+        shapeManager,
+        allowShapeDeletion,
+        sendCacheHeaders
+      );
     }
 
     if (request.method !== "GET" && request.method !== "POST") {
@@ -147,10 +235,74 @@ export function createElectricHttpHandler(
       );
     }
 
+    let extraProxyHeaders: Record<string, string> | undefined;
+    if (normalizedProxy?.shape) {
+      let proxyResult: ElectricProxyResult;
+      try {
+        proxyResult = await normalizedProxy.shape({
+          request,
+          url,
+          method: request.method,
+          shape: parsedReq.definition,
+          subset: parsedReq.subset,
+          hasValidSecret,
+        });
+      } catch (err) {
+        if (err instanceof ShapeValidationError) {
+          return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+        }
+        return jsonError(
+          err instanceof Error ? err.message : "Proxy authorization error",
+          500,
+          sendCacheHeaders
+        );
+      }
+
+      if (proxyResult instanceof Response) {
+        return ensureProxyResponseCors(proxyResult);
+      }
+      if (proxyResult === false) {
+        return jsonError("Forbidden", 403, sendCacheHeaders);
+      }
+      if (proxyResult && typeof proxyResult === "object") {
+        try {
+          parsedReq.definition = applyProxyTransformToDefinition(
+            parsedReq.definition,
+            proxyResult
+          );
+        } catch (err) {
+          if (err instanceof ShapeValidationError) {
+            return validationErrorResponse(
+              err.field,
+              err.reasons,
+              sendCacheHeaders
+            );
+          }
+          if (err instanceof SqlSyntaxError) {
+            return validationErrorResponse(
+              "where",
+              [err.message],
+              sendCacheHeaders
+            );
+          }
+          throw err;
+        }
+        extraProxyHeaders = proxyResult.headers;
+      }
+    }
+
     if (options.authorizeRequest) {
       const denied = await options.authorizeRequest(request, parsedReq.definition);
       if (denied) return denied;
     }
+
+    const withExtraHeaders = (response: Response): Response => {
+      if (!extraProxyHeaders) return response;
+      for (const [k, v] of Object.entries(extraProxyHeaders)) {
+        response.headers.set(k, v);
+      }
+      return response;
+    };
 
     let shape: ShapeInstance;
 
@@ -247,12 +399,14 @@ export function createElectricHttpHandler(
           sendCacheHeaders
         );
       }
-      return serveSubsetSnapshot(
-        request,
-        shape,
-        shapeManager,
-        parsedReq.subset,
-        sendCacheHeaders
+      return withExtraHeaders(
+        await serveSubsetSnapshot(
+          request,
+          shape,
+          shapeManager,
+          parsedReq.subset,
+          sendCacheHeaders
+        )
       );
     }
 
@@ -282,10 +436,12 @@ export function createElectricHttpHandler(
         "etag",
         `"${shape.handle}:now:${shape.currentOffset}:${monotonicEtagNonce++}"`
       );
-      return new Response(JSON.stringify([upToDateMsg]), {
-        status: 200,
-        headers,
-      });
+      return withExtraHeaders(
+        new Response(JSON.stringify([upToDateMsg]), {
+          status: 200,
+          headers,
+        })
+      );
     }
 
     // `offset=-1` with `log=changes_only`: emit initial `snapshot-end` at `initialSnapshotEndOffset`
@@ -318,34 +474,40 @@ export function createElectricHttpHandler(
       });
       headers.set("etag", etag);
       if (matchIfNoneMatch(request.headers.get("if-none-match"), etag)) {
-        return new Response(null, { status: 304, headers });
+        return withExtraHeaders(new Response(null, { status: 304, headers }));
       }
-      return new Response(JSON.stringify([snapEndMsg]), {
-        status: 200,
-        headers,
-      });
+      return withExtraHeaders(
+        new Response(JSON.stringify([snapEndMsg]), {
+          status: 200,
+          headers,
+        })
+      );
     }
 
     if (parsedReq.live && parsedReq.liveSse) {
-      return serveLiveSse(
-        request,
-        shape,
-        shapeManager,
-        parsedReq,
-        sseHeartbeatIntervalMs,
-        sseTimeoutMs,
-        sendCacheHeaders
+      return withExtraHeaders(
+        serveLiveSse(
+          request,
+          shape,
+          shapeManager,
+          parsedReq,
+          sseHeartbeatIntervalMs,
+          sseTimeoutMs,
+          sendCacheHeaders
+        )
       );
     }
 
     if (parsedReq.live) {
-      return serveLiveLongPoll(
-        request,
-        shape,
-        shapeManager,
-        parsedReq,
-        livePollTimeoutMs,
-        sendCacheHeaders
+      return withExtraHeaders(
+        await serveLiveLongPoll(
+          request,
+          shape,
+          shapeManager,
+          parsedReq,
+          livePollTimeoutMs,
+          sendCacheHeaders
+        )
       );
     }
 
@@ -386,14 +548,16 @@ export function createElectricHttpHandler(
     headers.set("etag", etag);
 
     if (matchIfNoneMatch(request.headers.get("if-none-match"), etag)) {
-      return new Response(null, { status: 304, headers });
+      return withExtraHeaders(new Response(null, { status: 304, headers }));
     }
 
-    return buildRawJsonArrayResponse(
-      readRes.rawJsonItems,
-      trailingMessage,
-      200,
-      headers
+    return withExtraHeaders(
+      buildRawJsonArrayResponse(
+        readRes.rawJsonItems,
+        trailingMessage,
+        200,
+        headers
+      )
     );
   };
 }

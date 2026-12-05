@@ -23,6 +23,12 @@ import {
   createElectricHttpHandler,
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
+import {
+  loadElectricProxyFile,
+  normalizeElectricProxy,
+  type ElectricProxyConfig,
+  type NormalizedElectricProxy,
+} from "./proxy.ts";
 
 export interface ElectricServerConfig {
   port?: number;
@@ -56,6 +62,8 @@ export interface ElectricServerConfig {
   sseHeartbeatIntervalMs?: number;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  proxy?: ElectricProxyConfig;
+  proxyFile?: string;
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
 }
 
@@ -180,6 +188,12 @@ export async function startElectricServer(
     });
   }
 
+  const resolvedProxy: NormalizedElectricProxy | undefined = config.proxy
+    ? normalizeElectricProxy(config.proxy)
+    : config.proxyFile
+      ? await loadElectricProxyFile(config.proxyFile)
+      : undefined;
+
   const handler = createElectricHttpHandler({
     shapeManager,
     defaultPageSize: config.defaultPageSize,
@@ -192,6 +206,7 @@ export async function startElectricServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isHealthy: () => replicationConnected,
+    proxy: resolvedProxy,
     authorizeRequest: config.authorizeRequest,
   });
 
@@ -236,7 +251,11 @@ export async function startElectricServer(
         res.end();
         return;
       }
-      if (req.method === "GET" && (req.url === "/v1/health" || req.url?.startsWith("/v1/health?"))) {
+      if (
+        !resolvedProxy?.onRequest &&
+        req.method === "GET" &&
+        (req.url === "/v1/health" || req.url?.startsWith("/v1/health?"))
+      ) {
         const body = replicationConnected
           ? '{"status":"active"}'
           : '{"status":"starting"}';
