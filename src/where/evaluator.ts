@@ -76,6 +76,7 @@ export function compileWhereClause(
   const { ast, subqueries } = parseWhereClauseWithSubqueries(whereSql);
   const referencedColumns = new Set<string>();
   collectColumns(ast, referencedColumns);
+  const precompiled = precompileWhereAst(ast, params);
 
   let cachedEqualities: Map<string, string> | null = null;
 
@@ -90,7 +91,14 @@ export function compileWhereClause(
       subqueryValues?: SubqueryValueSets
     ): boolean {
       const colMap = relation ? buildColumnMap(relation) : undefined;
-      const result = evalExpr(ast, row, params, colMap, subqueryValues);
+      const result = evalExpr(
+        ast,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
       return toSqlTriBool(result) === true;
     },
     extractStaticEqualities(): ReadonlyMap<string, string> {
@@ -255,12 +263,168 @@ function toSqlTriBool(val: unknown): boolean | null {
   return Boolean(val);
 }
 
+interface PrecompiledInList {
+  hasNull: boolean;
+  nonNullValues: unknown[];
+  allStringsSet: Set<string> | null;
+  allNumbersSet: Set<number> | null;
+}
+
+interface PrecompiledWhereContext {
+  likeRegexByNode: Map<WhereAst, RegExp | "NULL">;
+  inListByNode: Map<WhereAst, PrecompiledInList>;
+}
+
+const EMPTY_STATIC_ROW: RowData = Object.freeze({});
+
+function isStaticAst(ast: WhereAst): boolean {
+  switch (ast.kind) {
+    case "literal":
+    case "param":
+      return true;
+    case "cast":
+    case "unary":
+      return isStaticAst(ast.expr);
+    case "array":
+    case "row_tuple":
+      return ast.elements.every(isStaticAst);
+    default:
+      return false;
+  }
+}
+
+function precompileWhereAst(
+  root: WhereAst,
+  params: Record<string, unknown> | undefined
+): PrecompiledWhereContext {
+  const ctx: PrecompiledWhereContext = {
+    likeRegexByNode: new Map(),
+    inListByNode: new Map(),
+  };
+
+  const visit = (ast: WhereAst): void => {
+    switch (ast.kind) {
+      case "row_tuple":
+      case "array":
+        for (const el of ast.elements) visit(el);
+        break;
+      case "unary":
+      case "is":
+      case "cast":
+        visit(ast.expr);
+        break;
+      case "binary":
+      case "is_distinct":
+      case "quantified":
+        visit(ast.left);
+        visit(ast.right);
+        break;
+      case "between":
+        visit(ast.expr);
+        visit(ast.low);
+        visit(ast.high);
+        break;
+      case "in_subquery":
+        visit(ast.expr);
+        break;
+      case "in": {
+        visit(ast.expr);
+        let allStatic = true;
+        for (const item of ast.list) {
+          visit(item);
+          if (!isStaticAst(item)) allStatic = false;
+        }
+        if (allStatic) {
+          let hasNull = false;
+          const nonNullValues: unknown[] = [];
+          let allStrings = true;
+          let allNumbers = true;
+          for (const itemAst of ast.list) {
+            const val = evalExpr(itemAst, EMPTY_STATIC_ROW, params, undefined);
+            if (val === null || val === undefined) {
+              hasNull = true;
+            } else {
+              nonNullValues.push(val);
+              if (typeof val !== "string") allStrings = false;
+              if (typeof val !== "number" || Number.isNaN(val)) {
+                allNumbers = false;
+              }
+            }
+          }
+          ctx.inListByNode.set(ast, {
+            hasNull,
+            nonNullValues,
+            allStringsSet:
+              allStrings && nonNullValues.length > 0
+                ? new Set(nonNullValues as string[])
+                : null,
+            allNumbersSet:
+              allNumbers && nonNullValues.length > 0
+                ? new Set(nonNullValues as number[])
+                : null,
+          });
+        }
+        break;
+      }
+      case "like": {
+        visit(ast.expr);
+        visit(ast.pattern);
+        if (isStaticAst(ast.pattern)) {
+          const pat = evalExpr(
+            ast.pattern,
+            EMPTY_STATIC_ROW,
+            params,
+            undefined
+          );
+          ctx.likeRegexByNode.set(
+            ast,
+            pat === null || pat === undefined
+              ? "NULL"
+              : compileLikeRegex(String(pat), ast.caseInsensitive)
+          );
+        }
+        break;
+      }
+      case "call": {
+        for (const arg of ast.args) visit(arg);
+        if (
+          (ast.fnName === "LIKE" || ast.fnName === "ILIKE") &&
+          ast.args.length >= 2 &&
+          isStaticAst(ast.args[1]!)
+        ) {
+          const pat = evalExpr(
+            ast.args[1]!,
+            EMPTY_STATIC_ROW,
+            params,
+            undefined
+          );
+          ctx.likeRegexByNode.set(
+            ast,
+            pat === null || pat === undefined
+              ? "NULL"
+              : compileLikeRegex(String(pat), ast.fnName === "ILIKE")
+          );
+        }
+        break;
+      }
+      case "column":
+      case "literal":
+      case "param":
+        break;
+    }
+  };
+
+  visit(root);
+  return ctx;
+}
+
 function evalExpr(
   ast: WhereAst,
   row: RowData,
   params: Record<string, unknown> | undefined,
   colMap: Map<string, RelationColumn> | undefined,
-  subqueryValues?: SubqueryValueSets
+  subqueryValues?: SubqueryValueSets,
+  precompiled?: PrecompiledWhereContext
 ): unknown {
   switch (ast.kind) {
     case "literal":
@@ -283,18 +447,32 @@ function evalExpr(
     case "row_tuple":
     case "array":
       return ast.elements.map((el) =>
-        evalExpr(el, row, params, colMap, subqueryValues)
+        evalExpr(el, row, params, colMap, subqueryValues, precompiled)
       );
 
     case "cast": {
-      const inner = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      const inner = evalExpr(
+        ast.expr,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
       if (inner === null || inner === undefined) return null;
       const pgType = PG_CAST_ALIASES[ast.targetType] ?? ast.targetType;
       return coerceTypedValue(inner, pgType, ast.isArray ? 1 : 0);
     }
 
     case "unary": {
-      const v = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      const v = evalExpr(
+        ast.expr,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
       if (ast.op === "NOT") {
         const b = toSqlTriBool(v);
         return b === null ? null : !b;
@@ -305,7 +483,14 @@ function evalExpr(
     }
 
     case "is": {
-      const v = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      const v = evalExpr(
+        ast.expr,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
       let match: boolean;
       if (ast.target === "NULL" || ast.target === "UNKNOWN") {
         match = v === null || v === undefined;
@@ -318,8 +503,22 @@ function evalExpr(
     }
 
     case "is_distinct": {
-      const l = evalExpr(ast.left, row, params, colMap, subqueryValues);
-      const r = evalExpr(ast.right, row, params, colMap, subqueryValues);
+      const l = evalExpr(
+        ast.left,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
+      const r = evalExpr(
+        ast.right,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
       const lNull = l === null || l === undefined;
       const rNull = r === null || r === undefined;
       let same: boolean;
@@ -336,11 +535,11 @@ function evalExpr(
     case "binary": {
       if (ast.op === "AND") {
         const lb = toSqlTriBool(
-          evalExpr(ast.left, row, params, colMap, subqueryValues)
+          evalExpr(ast.left, row, params, colMap, subqueryValues, precompiled)
         );
         if (lb === false) return false;
         const rb = toSqlTriBool(
-          evalExpr(ast.right, row, params, colMap, subqueryValues)
+          evalExpr(ast.right, row, params, colMap, subqueryValues, precompiled)
         );
         if (rb === false) return false;
         if (lb === true && rb === true) return true;
@@ -349,19 +548,33 @@ function evalExpr(
 
       if (ast.op === "OR") {
         const lb = toSqlTriBool(
-          evalExpr(ast.left, row, params, colMap, subqueryValues)
+          evalExpr(ast.left, row, params, colMap, subqueryValues, precompiled)
         );
         if (lb === true) return true;
         const rb = toSqlTriBool(
-          evalExpr(ast.right, row, params, colMap, subqueryValues)
+          evalExpr(ast.right, row, params, colMap, subqueryValues, precompiled)
         );
         if (rb === true) return true;
         if (lb === false && rb === false) return false;
         return null;
       }
 
-      const l = evalExpr(ast.left, row, params, colMap, subqueryValues);
-      const r = evalExpr(ast.right, row, params, colMap, subqueryValues);
+      const l = evalExpr(
+        ast.left,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
+      const r = evalExpr(
+        ast.right,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
       if (l === null || l === undefined || r === null || r === undefined) {
         return null;
       }
@@ -416,12 +629,52 @@ function evalExpr(
     }
 
     case "in": {
-      const leftVal = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      const leftVal = evalExpr(
+        ast.expr,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
       if (leftVal === null || leftVal === undefined) return null;
+
+      const staticIn = precompiled?.inListByNode.get(ast);
+      if (staticIn !== undefined) {
+        if (staticIn.allStringsSet && typeof leftVal === "string") {
+          if (staticIn.allStringsSet.has(leftVal)) {
+            return ast.not ? false : true;
+          }
+          return staticIn.hasNull ? null : ast.not ? true : false;
+        }
+        if (
+          staticIn.allNumbersSet &&
+          typeof leftVal === "number" &&
+          !Number.isNaN(leftVal)
+        ) {
+          if (staticIn.allNumbersSet.has(leftVal)) {
+            return ast.not ? false : true;
+          }
+          return staticIn.hasNull ? null : ast.not ? true : false;
+        }
+        for (let i = 0; i < staticIn.nonNullValues.length; i++) {
+          if (sqlEquals(leftVal, staticIn.nonNullValues[i])) {
+            return ast.not ? false : true;
+          }
+        }
+        return staticIn.hasNull ? null : ast.not ? true : false;
+      }
 
       let sawNull = false;
       for (const itemAst of ast.list) {
-        const itemVal = evalExpr(itemAst, row, params, colMap, subqueryValues);
+        const itemVal = evalExpr(
+          itemAst,
+          row,
+          params,
+          colMap,
+          subqueryValues,
+          precompiled
+        );
         if (itemVal === null || itemVal === undefined) {
           sawNull = true;
           continue;
@@ -443,7 +696,7 @@ function evalExpr(
 
       if (ast.expr.kind === "row_tuple") {
         const tupleVals = ast.expr.elements.map((el) =>
-          evalExpr(el, row, params, colMap, subqueryValues)
+          evalExpr(el, row, params, colMap, subqueryValues, precompiled)
         );
         const anyNull = tupleVals.some((v) => v === null || v === undefined);
         const encoded = encodeSubqueryTupleKey(tupleVals);
@@ -454,7 +707,14 @@ function evalExpr(
         return ast.not ? true : false;
       }
 
-      const leftVal = evalExpr(ast.expr, row, params, colMap, subqueryValues);
+      const leftVal = evalExpr(
+        ast.expr,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
       if (leftVal === null || leftVal === undefined) {
         return null;
       }
@@ -469,9 +729,30 @@ function evalExpr(
     }
 
     case "between": {
-      const v = evalExpr(ast.expr, row, params, colMap, subqueryValues);
-      const low = evalExpr(ast.low, row, params, colMap, subqueryValues);
-      const high = evalExpr(ast.high, row, params, colMap, subqueryValues);
+      const v = evalExpr(
+        ast.expr,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
+      const low = evalExpr(
+        ast.low,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
+      const high = evalExpr(
+        ast.high,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
 
       const geLow =
         v === null || v === undefined || low === null || low === undefined
@@ -492,14 +773,32 @@ function evalExpr(
     }
 
     case "like": {
-      const target = evalExpr(ast.expr, row, params, colMap, subqueryValues);
-      const pat = evalExpr(ast.pattern, row, params, colMap, subqueryValues);
-      if (
-        target === null ||
-        target === undefined ||
-        pat === null ||
-        pat === undefined
-      ) {
+      const target = evalExpr(
+        ast.expr,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
+      if (target === null || target === undefined) {
+        return null;
+      }
+      const preRegex = precompiled?.likeRegexByNode.get(ast);
+      if (preRegex !== undefined) {
+        if (preRegex === "NULL") return null;
+        const matched = preRegex.test(String(target));
+        return ast.not ? !matched : matched;
+      }
+      const pat = evalExpr(
+        ast.pattern,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
+      if (pat === null || pat === undefined) {
         return null;
       }
       const regex = compileLikeRegex(String(pat), ast.caseInsensitive);
@@ -508,8 +807,22 @@ function evalExpr(
     }
 
     case "quantified": {
-      const leftVal = evalExpr(ast.left, row, params, colMap, subqueryValues);
-      const rightRaw = evalExpr(ast.right, row, params, colMap, subqueryValues);
+      const leftVal = evalExpr(
+        ast.left,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
+      const rightRaw = evalExpr(
+        ast.right,
+        row,
+        params,
+        colMap,
+        subqueryValues,
+        precompiled
+      );
       if (rightRaw === null || rightRaw === undefined) return null;
       const arr = Array.isArray(rightRaw)
         ? rightRaw
@@ -545,14 +858,40 @@ function evalExpr(
     case "call": {
       if (ast.fnName === "COALESCE") {
         for (const argAst of ast.args) {
-          const val = evalExpr(argAst, row, params, colMap, subqueryValues);
+          const val = evalExpr(
+            argAst,
+            row,
+            params,
+            colMap,
+            subqueryValues,
+            precompiled
+          );
           if (val !== null && val !== undefined) return val;
         }
         return null;
       }
 
+      if (ast.fnName === "LIKE" || ast.fnName === "ILIKE") {
+        if (ast.args.length < 2) return null;
+        const preRegex = precompiled?.likeRegexByNode.get(ast);
+        if (preRegex !== undefined) {
+          const target = evalExpr(
+            ast.args[0]!,
+            row,
+            params,
+            colMap,
+            subqueryValues,
+            precompiled
+          );
+          if (target === null || target === undefined || preRegex === "NULL") {
+            return null;
+          }
+          return preRegex.test(String(target));
+        }
+      }
+
       const args = ast.args.map((a) =>
-        evalExpr(a, row, params, colMap, subqueryValues)
+        evalExpr(a, row, params, colMap, subqueryValues, precompiled)
       );
       switch (ast.fnName) {
         case "GREATEST": {
