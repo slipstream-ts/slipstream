@@ -438,19 +438,38 @@ export class PublicationManager {
           }
         }
 
-        // 1. Check if any desired relations were dropped or renamed since OID lookup
+        // 1. Batch-check all desired relations (existence, rename, and current relreplident) in 1 query
         const toInvalidate = new Map<string, PublishedRelation>();
-        for (const [k, rel] of desiredMap.entries()) {
+        const replIdentByKey = new Map<string, string>();
+        if (desiredMap.size > 0) {
+          const oidList = Array.from(desiredMap.values())
+            .map((r) => Math.floor(r.oid))
+            .join(", ");
           const checkRes = await this.execSql(
             client,
-            `SELECT pn.nspname AS schema, pc.relname AS table, pc.relreplident AS replident
+            `SELECT pc.oid AS oid, pn.nspname AS schema, pc.relname AS table, pc.relreplident AS replident
              FROM pg_class pc
              JOIN pg_namespace pn ON pn.oid = pc.relnamespace
-             WHERE pc.oid = ${rel.oid}`
+             WHERE pc.oid IN (${oidList})`
           );
-          const row = checkRes[0]?.rows[0];
-          if (!row || row.schema !== rel.schema || row.table !== rel.table) {
-            toInvalidate.set(k, rel);
+          const byOid = new Map<
+            number,
+            { schema: string; table: string; replident: string }
+          >();
+          for (const row of checkRes[0]?.rows ?? []) {
+            byOid.set(Number(row.oid ?? "0"), {
+              schema: row.schema ?? "",
+              table: row.table ?? "",
+              replident: row.replident ?? "d",
+            });
+          }
+          for (const [k, rel] of desiredMap.entries()) {
+            const found = byOid.get(rel.oid);
+            if (!found || found.schema !== rel.schema || found.table !== rel.table) {
+              toInvalidate.set(k, rel);
+            } else {
+              replIdentByKey.set(k, found.replident);
+            }
           }
         }
 
@@ -474,11 +493,7 @@ export class PublicationManager {
           const inPub = pubByKey.get(k);
           if (!inPub) {
             toAdd.set(k, rel);
-            const replRes = await this.execSql(
-              client,
-              `SELECT relreplident FROM pg_class WHERE oid = ${rel.oid}`
-            );
-            const repl = replRes[0]?.rows[0]?.relreplident ?? "d";
+            const repl = replIdentByKey.get(k) ?? "d";
             if (repl !== "f") {
               toConfigureReplica.set(k, rel);
             }
@@ -786,9 +801,6 @@ export class PublicationManager {
     client: PostgresWireClient,
     sql: string
   ): Promise<PgQueryResult[]> {
-    if (this.options.role) {
-      await client.query(`SET ROLE ${quoteIdent(this.options.role)}`);
-    }
     return client.query(sql);
   }
 
@@ -802,6 +814,9 @@ export class PublicationManager {
     );
     await client.connect();
     try {
+      if (this.options.role) {
+        await client.query(`SET ROLE ${quoteIdent(this.options.role)}`);
+      }
       return await fn(client);
     } finally {
       await client.close();
