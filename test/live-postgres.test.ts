@@ -53,9 +53,10 @@ async function waitFor(fn: () => boolean, timeoutMs = 4000): Promise<void> {
 
 const pgAvailable = await checkPostgresReachable();
 
-describe(
+const describeLivePg = pgAvailable ? describe : describe.skip;
+
+describeLivePg(
   "Live PostgreSQL 17 Logical Replication Integration Suite",
-  { skip: !pgAvailable },
   () => {
     const runTag = Date.now().toString(36);
     const schemaName = `ets_live_${runTag}`;

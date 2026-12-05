@@ -4,7 +4,7 @@
     "buildCommand": "echo 'Zero-dependency TypeScript — no build step required'"
   },
   "deploy": {
-    "startCommand": "node src/cli.ts",
+    "startCommand": "bun src/cli.ts",
     "healthcheckPath": "/v1/health",
     "healthcheckTimeout": 30,
     "numReplicas": 1,

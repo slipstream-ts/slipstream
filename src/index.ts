@@ -27,4 +27,5 @@ export * from "./engine/shape-manager.ts";
 export * from "./http/headers.ts";
 export * from "./http/handler.ts";
 export * from "./http/server.ts";
+export * from "./http/bun-server.ts";
 export * from "./client/shape-stream.ts";

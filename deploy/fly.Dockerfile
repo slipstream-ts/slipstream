@@ -1,5 +1,5 @@
-# Used only by `fly.toml` (kept in `deploy/` so Railway & Render use native Node 24 without Docker)
-FROM node:24-slim
+# Used only by `fly.toml` (kept in `deploy/` so Railway & Render use native Bun without Docker)
+FROM oven/bun:1-slim
 
 WORKDIR /app
 COPY package.json tsconfig.json ./
@@ -12,4 +12,4 @@ ENV NODE_ENV=production \
     ELECTRIC_STORAGE_DIR=/data
 
 EXPOSE 3000
-CMD ["node", "src/cli.ts"]
+CMD ["bun", "src/cli.ts"]

@@ -142,6 +142,29 @@ describe("1. Cloud Postgres TLS Negotiation (SSLRequest + node:tls)", () => {
     const { key, cert } = generateSelfSignedCert();
     let sawSslRequest = false;
 
+    const tlsBackend = tls.createServer({ key, cert }, (tlsServer) => {
+      tlsServer.once("data", () => {
+        // StartupMessage received inside encrypted TLS tunnel!
+        const authOk = buildBackendFrame("R", Buffer.from([0, 0, 0, 0]));
+        const ready = buildBackendFrame("Z", Buffer.from("I", "ascii"));
+        tlsServer.write(Buffer.concat([authOk, ready]));
+
+        tlsServer.once("data", (qBuf: Buffer) => {
+          if (qBuf[0] === 0x51 /* 'Q' */) {
+            const emptyRes = buildBackendFrame("I", new Uint8Array(0));
+            const rdy = buildBackendFrame("Z", Buffer.from("I", "ascii"));
+            tlsServer.write(Buffer.concat([emptyRes, rdy]));
+          }
+        });
+        tlsServer.resume();
+      });
+      tlsServer.resume();
+    });
+    await new Promise<void>((resolve) =>
+      tlsBackend.listen(0, "127.0.0.1", () => resolve())
+    );
+    const tlsPort = (tlsBackend.address() as net.AddressInfo).port;
+
     const tcpServer = net.createServer((tcpSock) => {
       tcpSock.once("data", (chunk: Buffer) => {
         assert.equal(chunk.length, 8);
@@ -149,31 +172,17 @@ describe("1. Cloud Postgres TLS Negotiation (SSLRequest + node:tls)", () => {
         assert.equal(chunk.readInt32BE(4), 80877103); // 0x04d2162f
         sawSslRequest = true;
 
-        tcpSock.write(Buffer.from("S", "ascii"), () => {
-          const tlsServer = new tls.TLSSocket(tcpSock, {
-            isServer: true,
-            key,
-            cert,
-          });
-          tcpSock.resume();
-
-          tlsServer.once("data", () => {
-            // StartupMessage received inside encrypted TLS tunnel!
-            const authOk = buildBackendFrame("R", Buffer.from([0, 0, 0, 0]));
-            const ready = buildBackendFrame("Z", Buffer.from("I", "ascii"));
-            tlsServer.write(Buffer.concat([authOk, ready]));
-
-            tlsServer.once("data", (qBuf: Buffer) => {
-              if (qBuf[0] === 0x51 /* 'Q' */) {
-                const emptyRes = buildBackendFrame("I", new Uint8Array(0));
-                const rdy = buildBackendFrame("Z", Buffer.from("I", "ascii"));
-                tlsServer.write(Buffer.concat([emptyRes, rdy]));
-              }
+        const upstream = net.createConnection(
+          { host: "127.0.0.1", port: tlsPort },
+          () => {
+            tcpSock.write(Buffer.from("S", "ascii"), () => {
+              tcpSock.pipe(upstream);
+              upstream.pipe(tcpSock);
             });
-            tlsServer.resume();
-          });
-          tlsServer.resume();
-        });
+          }
+        );
+        tcpSock.on("error", () => upstream.destroy());
+        upstream.on("error", () => tcpSock.destroy());
       });
     });
 
@@ -197,6 +206,7 @@ describe("1. Cloud Postgres TLS Negotiation (SSLRequest + node:tls)", () => {
       await client.close();
     } finally {
       await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+      await new Promise<void>((resolve) => tlsBackend.close(() => resolve()));
     }
   });
 
@@ -457,9 +467,10 @@ describe("3. Per-Shape Fault Isolation in ShapeManager", () => {
 
 const pgAvailable = await checkPostgresReachable();
 
-describe(
+const describeLivePg = pgAvailable ? describe : describe.skip;
+
+describeLivePg(
   "4. Live PostgreSQL Portal Batch Streaming & WorkerSnapshotProvider",
-  { skip: !pgAvailable },
   () => {
     it("streams multi-batch portal snapshots (PortalSuspended 's') and executes snapshots off-thread via WorkerSnapshotProvider", async () => {
       const tableName = `hardening_portal_${Date.now().toString(36)}`;

@@ -1,7 +1,7 @@
 {
   "name": "electric-ts",
   "version": "0.1.0",
-  "description": "Zero-dependency Node.js TypeScript re-implementation of the ElectricSQL v1 Postgres-to-Shape sync engine",
+  "description": "Zero-dependency Bun & Node.js TypeScript re-implementation of the ElectricSQL v1 Postgres-to-Shape sync engine",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -9,18 +9,21 @@
     "electric-ts": "./src/cli.ts"
   },
   "engines": {
+    "bun": ">=1.2.0",
     "node": ">=24.0.0"
   },
   "scripts": {
-    "start": "node src/cli.ts",
-    "deploy": "node scripts/deploy.ts",
-    "deploy:railway": "node scripts/deploy.ts railway",
-    "deploy:fly": "node scripts/deploy.ts fly",
-    "deploy:render": "node scripts/deploy.ts render",
-    "deploy:vps": "node scripts/deploy.ts vps",
-    "test": "node --test 'test/*.test.ts'",
+    "start": "bun src/cli.ts",
+    "start:node": "node src/cli.ts",
+    "deploy": "bun scripts/deploy.ts",
+    "deploy:railway": "bun scripts/deploy.ts railway",
+    "deploy:fly": "bun scripts/deploy.ts fly",
+    "deploy:render": "bun scripts/deploy.ts render",
+    "deploy:vps": "bun scripts/deploy.ts vps",
+    "test": "bun test",
     "test:bun": "bun test",
-    "test:upstream": "node scripts/run-upstream-vitest.ts",
+    "test:node": "node --test 'test/*.test.ts'",
+    "test:upstream": "bun scripts/run-upstream-vitest.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

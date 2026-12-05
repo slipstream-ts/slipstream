@@ -1,11 +1,11 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Idempotent Always-On Single-Replica Deployer for `electric-ts`:
- *   npm run deploy
- *   npm run deploy:railway
- *   npm run deploy:fly
- *   npm run deploy:render
- *   npm run deploy:vps
+ *   bun run deploy
+ *   bun run deploy:railway
+ *   bun run deploy:fly
+ *   bun run deploy:render
+ *   bun run deploy:vps
  */
 
 import { spawnSync } from "node:child_process";
@@ -42,7 +42,7 @@ async function main(): Promise<void> {
     let target = process.argv[2]?.toLowerCase() as Target | undefined;
     if (!target || !["railway", "fly", "render", "vps"].includes(target)) {
       console.log("\n⚡ electric-ts — Always-On Deployer\n");
-      console.log("  1) railway  — Native Node 24 + /data volume (~$2-$3/mo usage)");
+      console.log("  1) railway  — Native Bun + /data volume (~$2-$3/mo usage)");
       console.log("  2) fly      — 512MB Fly Machine + 3GB NVMe (~$4.14/mo)");
       console.log("  3) render   — Render Starter + 3GB disk (~$7.75/mo)");
       console.log("  4) vps      — Linux VM systemd service (~$4-$6/mo)\n");
@@ -55,7 +55,7 @@ async function main(): Promise<void> {
     }
 
     if (target === "railway") {
-      console.log("\n🚂 Deploying to Railway (Node 24, zero Docker)...");
+      console.log("\n🚂 Deploying to Railway (Bun, zero Docker)...");
       const existingVars =
         captureJson<Record<string, string>>("npx", [
           "-y",

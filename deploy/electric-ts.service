@@ -15,7 +15,7 @@ Environment=HOST=0.0.0.0
 Environment=PORT=3000
 Environment=ELECTRIC_STORAGE_DIR=/var/lib/electric-ts
 EnvironmentFile=/etc/electric-ts.env
-ExecStart=/usr/bin/env node src/cli.ts
+ExecStart=/usr/bin/env bun src/cli.ts
 Restart=always
 RestartSec=2
 LimitNOFILE=65535

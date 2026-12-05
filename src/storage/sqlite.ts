@@ -1,14 +1,12 @@
 /**
- * Durable SQLite implementation of `ShapeLogStore` built on `node:sqlite`
- * (natively built into Node.js 22.5+/24+ and Bun 1.4+) with:
- * - Pre-compiled `StatementSync` prepared statements
+ * Durable SQLite implementation of `ShapeLogStore` built natively on `bun:sqlite`
+ * (when running on Bun) or `node:sqlite` (when running on Node.js 22.5+/24+) with:
+ * - Pre-compiled prepared statements
  * - Write-through caches for `StoredShapeMeta`, chunk checkpoints, entry counts, and `lastAppliedLsn`
- * - Lazy `stmt.iterate()` cursor streaming (never materializing full multi-chunk logs in V8 RAM)
+ * - Lazy `stmt.iterate()` cursor streaming (never materializing full multi-chunk logs in RAM)
  * - Composite SQLite row-value index seeks `(tx_sort, op_offset) > (?, ?)` and `WITHOUT ROWID` tables
  */
 
-// @ts-ignore - `node:sqlite` is built into Node.js 24+
-import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
   fitIntoChunk,
@@ -46,6 +44,82 @@ import {
   pushUniqueCheckpoint,
   serializeStoredEntryJson,
 } from "./memory.ts";
+
+interface SqliteStatementLike {
+  run(...params: unknown[]): unknown;
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+  iterate(...params: unknown[]): IterableIterator<unknown>;
+  finalize?(): void;
+}
+
+interface SqliteDatabaseLike {
+  exec(sql: string): unknown;
+  prepare(sql: string): SqliteStatementLike;
+  close(): void;
+}
+
+type SqliteDriver = {
+  kind: "bun" | "node";
+  open(filename: string): SqliteDatabaseLike;
+};
+
+async function loadSqliteDriver(): Promise<SqliteDriver> {
+  if ("Bun" in globalThis) {
+    // @ts-ignore - `bun:sqlite` is built into Bun
+    const { Database } = (await import("bun:sqlite")) as {
+      Database: new (filename: string) => SqliteDatabaseLike;
+    };
+    return {
+      kind: "bun",
+      open(filename: string): SqliteDatabaseLike {
+        const raw = new Database(filename);
+        return {
+          exec: (sql: string) => raw.exec(sql),
+          close: () => raw.close(),
+          prepare(sql: string): SqliteStatementLike {
+            const stmt = raw.prepare(sql);
+            return {
+              run: (...params: unknown[]) => stmt.run(...params),
+              get: (...params: unknown[]) => stmt.get(...params),
+              all: (...params: unknown[]) => stmt.all(...params),
+              // In `bun:sqlite`, breaking early out of `stmt.iterate()` leaves the
+              // underlying cursor un-reset (throwing SQLITE_MISUSE on next bind).
+              // Use a short-lived statement finalized in `finally` so early breaks
+              // always clean up safely.
+              *iterate(...params: unknown[]): IterableIterator<unknown> {
+                const cursorStmt = raw.prepare(sql);
+                try {
+                  for (const row of cursorStmt.iterate(...params)) {
+                    yield row;
+                  }
+                } finally {
+                  cursorStmt.finalize?.();
+                }
+              },
+            };
+          },
+        };
+      },
+    };
+  }
+
+  // @ts-ignore - `node:sqlite` is built into Node.js 24+
+  const { DatabaseSync } = (await import("node:sqlite")) as {
+    DatabaseSync: new (filename: string) => SqliteDatabaseLike;
+  };
+  return {
+    kind: "node",
+    open(filename: string): SqliteDatabaseLike {
+      return new DatabaseSync(filename);
+    },
+  };
+}
+
+const sqliteDriver = await loadSqliteDriver();
+
+export type SqliteRuntimeDriver = "bun" | "node";
+export const ACTIVE_SQLITE_DRIVER: SqliteRuntimeDriver = sqliteDriver.kind;
 
 const SQLITE_INF_OP = Number.MAX_SAFE_INTEGER;
 
@@ -92,40 +166,40 @@ function deserializePgSnapshotJson(raw: unknown): PgSnapshot | undefined {
 }
 
 interface PreparedStmts {
-  beginImmediate: StatementSync;
-  commit: StatementSync;
-  rollback: StatementSync;
-  getLsn: StatementSync;
-  setLsn: StatementSync;
-  upsertShape: StatementSync;
-  getShape: StatementSync;
-  listHandles: StatementSync;
-  updateLatestOffset: StatementSync;
-  updateSnapEnd: StatementSync;
-  updateMinValidOffset: StatementSync;
-  insertLog: StatementSync;
-  insertChunk: StatementSync;
-  getCheckpoints: StatementSync;
-  upsertRow: StatementSync;
-  deleteRow: StatementSync;
-  getRow: StatementSync;
-  getAllRows: StatementSync;
-  getRowKeys: StatementSync;
-  countEntries: StatementSync;
-  scanInitialChanges: StatementSync;
-  scanAfterChanges: StatementSync;
-  scanInitialRawChunk: StatementSync;
-  scanAfterRawChunk: StatementSync;
-  selectAllLogForCompact: StatementSync;
-  deleteLogUpToSeq: StatementSync;
-  deleteChunksByHandle: StatementSync;
-  deleteLogByHandle: StatementSync;
-  deleteRowsByHandle: StatementSync;
-  deleteShapeByHandle: StatementSync;
+  beginImmediate: SqliteStatementLike;
+  commit: SqliteStatementLike;
+  rollback: SqliteStatementLike;
+  getLsn: SqliteStatementLike;
+  setLsn: SqliteStatementLike;
+  upsertShape: SqliteStatementLike;
+  getShape: SqliteStatementLike;
+  listHandles: SqliteStatementLike;
+  updateLatestOffset: SqliteStatementLike;
+  updateSnapEnd: SqliteStatementLike;
+  updateMinValidOffset: SqliteStatementLike;
+  insertLog: SqliteStatementLike;
+  insertChunk: SqliteStatementLike;
+  getCheckpoints: SqliteStatementLike;
+  upsertRow: SqliteStatementLike;
+  deleteRow: SqliteStatementLike;
+  getRow: SqliteStatementLike;
+  getAllRows: SqliteStatementLike;
+  getRowKeys: SqliteStatementLike;
+  countEntries: SqliteStatementLike;
+  scanInitialChanges: SqliteStatementLike;
+  scanAfterChanges: SqliteStatementLike;
+  scanInitialRawChunk: SqliteStatementLike;
+  scanAfterRawChunk: SqliteStatementLike;
+  selectAllLogForCompact: SqliteStatementLike;
+  deleteLogUpToSeq: SqliteStatementLike;
+  deleteChunksByHandle: SqliteStatementLike;
+  deleteLogByHandle: SqliteStatementLike;
+  deleteRowsByHandle: SqliteStatementLike;
+  deleteShapeByHandle: SqliteStatementLike;
 }
 
 export class SqliteShapeLogStore implements ShapeLogStore {
-  private readonly db: DatabaseSync;
+  private readonly db: SqliteDatabaseLike;
   private readonly stmts: PreparedStmts;
   private readonly metaCache = new Map<string, StoredShapeMeta>();
   private readonly checkpointsCache = new Map<string, ShapeLogOffset[]>();
@@ -134,7 +208,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private cachedLastAppliedLsn: bigint | null = null;
 
   constructor(filename = ":memory:") {
-    this.db = new DatabaseSync(filename);
+    this.db = sqliteDriver.open(filename);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;

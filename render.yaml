@@ -1,5 +1,5 @@
-# Render Blueprint — Always-On Single-Instance Node 24 + Persistent Disk
-#Note: Uses Render's `starter` plan (always-on 24/7, never spins down like free tier)
+# Render Blueprint — Always-On Single-Instance Bun + Persistent Disk
+# Note: Uses Render's `starter` plan (always-on 24/7, never spins down like free tier)
 services:
   - type: web
     name: electric-ts
@@ -7,7 +7,7 @@ services:
     plan: starter
     numInstances: 1
     buildCommand: echo "Zero runtime dependencies — skipping build"
-    startCommand: node src/cli.ts
+    startCommand: bun src/cli.ts
     healthCheckPath: /v1/health
     disk:
       name: electric-data

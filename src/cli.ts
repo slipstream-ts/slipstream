@@ -1,12 +1,14 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
- * CLI entry point for running `electric-ts` as a standalone Node.js 24+ sync service.
+ * CLI entry point for running `electric-ts` as a standalone Bun (or Node.js 24+) sync service.
  */
 
 import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { isBunRuntime, startBunElectricServer } from "./http/bun-server.ts";
 import { startElectricServer } from "./http/server.ts";
+import { ACTIVE_SQLITE_DRIVER } from "./storage/sqlite.ts";
 
 function isWritableDir(dir: string): boolean {
   try {
@@ -73,7 +75,9 @@ async function main(): Promise<void> {
     process.env.ELECTRIC_PUBLICATION_NAME ??
     `electric_ts_publication_${streamId}`;
 
-  const server = await startElectricServer({
+  const useBun = isBunRuntime();
+  const startServer = useBun ? startBunElectricServer : startElectricServer;
+  const server = await startServer({
     port,
     hostname,
     databaseUrl,
@@ -88,6 +92,8 @@ async function main(): Promise<void> {
     JSON.stringify({
       level: "info",
       msg: "electric-ts sync service listening",
+      runtime: useBun ? "bun" : "node",
+      sqliteDriver: ACTIVE_SQLITE_DRIVER,
       url: server.url,
       sqlitePath,
       slotName,
