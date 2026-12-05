@@ -59,10 +59,19 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 
 ## In-Process Auth & Row Scoping (`electric.proxy.ts`)
 
-Instead of deploying a separate backend proxy in front of Electric, drop an optional `electric.proxy.ts` in the project root (or set `ELECTRIC_PROXY=./path/to/proxy.ts`). `electric-ts` auto-loads it on startup and runs every `/v1/shape` request through it:
+Normally with ElectricSQL, you have to deploy a separate backend API proxy to verify user tokens and inject row-level `where` filters before forwarding requests to Electric.
+
+With `electric-ts`, you can skip the extra server and drop an optional **`electric.proxy.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
+- **Auto-discovered on boot** (or specify a path via `ELECTRIC_PROXY=./path/to/proxy.ts` or `electric-ts --proxy ./path/to/proxy.ts`; set `ELECTRIC_PROXY=false` to disable).
+- **`ELECTRIC_SECRET` becomes optional** when a proxy file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
+- **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `ELECTRIC_SECRET` or `onDelete` allows them.
+
+### 1. Server: `electric.proxy.ts` (e.g. with Clerk)
+
+Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-auth`, etc.) and export `defineProxy(...)`:
 
 ```ts
-// electric.proxy.ts — e.g. `npm install @clerk/backend`
+// electric.proxy.ts
 import { verifyToken } from "@clerk/backend";
 import { defineProxy } from "./src/index.ts";
 
@@ -76,10 +85,63 @@ export default defineProxy(async ({ request, shape }) => {
   if (!session?.sub) return Response.json({ error: "Invalid token" }, { status: 401 });
 
   if (shape.table === "todos") {
-    // Appends `(client_where) AND (user_id = $N)` with automatic $1..$n renumbering
-    return { andWhere: { sql: "user_id = $1", params: [session.sub] } };
+    return {
+      // Appends `(client_where) AND (user_id = $N)` and shifts $1..$n automatically
+      andWhere: { sql: "user_id = $1", params: [session.sub] },
+      // Optional: restrict visible columns (PK columns are always preserved)
+      columns: ["id", "user_id", "title", "done"],
+    };
   }
+
   return Response.json({ error: "Forbidden table" }, { status: 403 });
+});
+```
+
+### 2. Client: Connect `@electric-sql/client` Directly
+
+Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL with a dynamic `Authorization` header:
+
+```ts
+import { ShapeStream } from "@electric-sql/client";
+
+const stream = new ShapeStream({
+  url: "https://your-electric-ts.up.railway.app/v1/shape",
+  params: {
+    table: "todos",
+    where: "done = $1",   // Optional client filter — safely ANDed with proxy's `andWhere`
+    params: { "1": "false" },
+  },
+  headers: {
+    Authorization: async () => `Bearer ${await window.Clerk.session.getToken()}`,
+  },
+});
+```
+
+### 3. Proxy Return Values & Lifecycle Hooks
+
+Your `shape(ctx)` function receives `{ request, url, method, shape, subset, hasValidSecret }` and can return:
+- **`Response`** — custom HTTP response (e.g. `401` / `403` / `429`), with CORS headers added automatically if omitted.
+- **`false`** — shorthand for `403 Forbidden`.
+- **`void` / `true`** — allow the client's requested shape unchanged.
+- **`{ schema?, table?, where?, params?, andWhere?, columns?, replica?, headers? }`** — rewrite or scope the shape before `ShapeManager` resolves it:
+  - Use **`andWhere: { sql, params }`** to enforce a tenant filter while still letting the client pass its own `where` filter.
+  - Use **`where` + `params`** to ignore and replace any client-supplied `where` clause completely.
+
+Need custom HTTP routes (e.g. webhooks) or custom `DELETE /v1/shape` auth? Pass a config object to `defineProxy`:
+
+```ts
+export default defineProxy({
+  async onRequest(request) {
+    if (new URL(request.url).pathname === "/v1/whoami") {
+      return Response.json({ ok: true });
+    }
+  },
+  async shape({ request, shape }) {
+    // ...authorize & scope GET / POST /v1/shape
+  },
+  async onDelete({ request, handle, shape, hasValidSecret }) {
+    return hasValidSecret; // Return true to allow DELETE /v1/shape, false for 403
+  },
 });
 ```
 
@@ -103,7 +165,7 @@ export default defineProxy(async ({ request, shape }) => {
 ## Tests
 
 ```bash
-npm test              # Node 24 test suite (59 tests)
+npm test              # Node 24 test suite (62 tests)
 npm run test:bun      # Bun test suite
 npm run typecheck     # Strict tsc --noEmit
 ```
