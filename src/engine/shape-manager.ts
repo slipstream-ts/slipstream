@@ -369,20 +369,19 @@ export class ShapeManager {
 
     const walBuffer: CommittedTransaction[] = [];
     this.inFlightWalBuffers.add(walBuffer);
-    let instance: ShapeInstance | undefined;
-    let bucket: TableRoutingBucket | undefined;
+    const instance = new ShapeInstance({
+      handle,
+      shapeKey,
+      definition: def,
+      store: this.store,
+      chunkBytesThreshold: this.chunkBytesThreshold,
+      stackId: this.stackId,
+      whereFilter: parsedFilter,
+    });
+    const tableKey = `${def.schema}.${def.table}`;
+    const bucket = this.ensureTableBucket(tableKey);
 
     try {
-      instance = new ShapeInstance({
-        handle,
-        shapeKey,
-        definition: def,
-        store: this.store,
-        chunkBytesThreshold: this.chunkBytesThreshold,
-        stackId: this.stackId,
-        whereFilter: parsedFilter,
-      });
-
       // Seed subquery dependency sets prior to snapshot initialization
       for (const dep of depShapes) {
         const initialSet = dep.shape.computeProjectedValueSet(dep.columns);
@@ -393,8 +392,6 @@ export class ShapeManager {
         );
       }
 
-      const tableKey = `${def.schema}.${def.table}`;
-      bucket = this.ensureTableBucket(tableKey);
       this.bindRowMembershipCallback(bucket, instance);
 
       if (this.snapshotProvider.queryTableSnapshotStream) {
@@ -559,9 +556,7 @@ export class ShapeManager {
 
       return instance;
     } catch (err) {
-      if (bucket && instance) {
-        this.unregisterShapeRouting(bucket, instance);
-      }
+      this.unregisterShapeRouting(bucket, instance);
       this.store.deleteShape(handle);
       if (this.publicationManager) {
         await this.publicationManager.removeShape(handle).catch(() => {});
