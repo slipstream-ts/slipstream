@@ -169,6 +169,58 @@ export class ShapeManager {
     }
   }
 
+  /**
+   * Re-registers shapes rehydrated from storage with the `PublicationManager` after a
+   * restart. Without this, the manager only knows about shapes created since boot,
+   * and its next publication update drops every rehydrated shape's table from the
+   * publication, which silently stops WAL for those shapes.
+   *
+   * A rehydrated shape whose table is already missing from the publication may have
+   * missed changes (pgoutput skips rows for tables outside the publication at decode
+   * time), so it is invalidated: clients get `409 must-refetch` and resync.
+   */
+  async restorePublication(): Promise<void> {
+    const pm = this.publicationManager;
+    if (!pm) return;
+    const shapes = Array.from(this.byHandle.values()).filter(
+      (s) => !s.isInvalidated
+    );
+    if (shapes.length === 0) return;
+
+    const published = new Set(
+      (await pm.getPublicationTables()).map((t) => `${t.schema}.${t.table}`)
+    );
+    const entries: Array<{
+      handle: string;
+      relations: Array<{ oid: number; schema: string; table: string }>;
+    }> = [];
+    for (const shape of shapes) {
+      const rel = shape.currentRelation;
+      if (!published.has(`${rel.schema}.${rel.table}`)) {
+        this.invalidateShapeInstance(
+          shape,
+          `${Date.now()}-${randomUUID().slice(0, 12)}`
+        );
+        continue;
+      }
+      entries.push({
+        handle: shape.handle,
+        relations: [{ oid: rel.oid, schema: rel.schema, table: rel.table }],
+      });
+      for (const child of rel.children ?? []) {
+        if (child.oid !== undefined) {
+          entries.push({
+            handle: `${shape.handle}:part:${child.schema}.${child.table}`,
+            relations: [
+              { oid: child.oid, schema: child.schema, table: child.table },
+            ],
+          });
+        }
+      }
+    }
+    await pm.restoreShapes(entries);
+  }
+
   private rehydratePersistedShapes(): void {
     for (const handle of this.store.listHandles()) {
       const meta = this.store.getShapeMeta(handle);

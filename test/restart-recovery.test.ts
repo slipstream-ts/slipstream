@@ -127,6 +127,94 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
     rmSync(dir, { recursive: true, force: true });
   });
 
+  async function syncShape(table: string): Promise<{ handle: string; offset: string }> {
+    let handle = "";
+    let offset = "-1";
+    for (;;) {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/v1/shape?table=${schema}.${table}&offset=${offset}${handle ? `&handle=${handle}` : ""}`
+      );
+      assert.equal(res.status, 200);
+      handle = res.headers.get("electric-handle")!;
+      offset = res.headers.get("electric-offset")!;
+      const body = (await res.json()) as Array<{ headers: { control?: string } }>;
+      if (body.some((m) => m.headers.control === "up-to-date")) return { handle, offset };
+    }
+  }
+
+  it("keeps rehydrated shapes' tables in the publication after a restart", async () => {
+    await admin.query(`CREATE TABLE "${schema}"."pub_a" (id int PRIMARY KEY)`);
+    await admin.query(`CREATE TABLE "${schema}"."pub_b" (id int PRIMARY KEY)`);
+
+    let service = startService();
+    try {
+      await waitHealthy();
+      const a = await syncShape("pub_a");
+      service.proc.kill("SIGKILL");
+      await service.exited;
+
+      service = startService();
+      await waitHealthy();
+      // A shape created after the restart triggers a publication update. Before the
+      // fix this dropped pub_a (known only from SQLite) from the publication.
+      await syncShape("pub_b");
+
+      const pubTables = await admin.query(
+        `SELECT tablename FROM pg_publication_tables WHERE pubname = '${publication}' AND schemaname = '${schema}'`
+      );
+      const names = pubTables[0]!.rows.map((r) => r.tablename);
+      assert.ok(names.includes("pub_a"), `pub_a missing from publication: ${names}`);
+
+      // And WAL for the rehydrated shape still flows.
+      await admin.query(`INSERT INTO "${schema}"."pub_a" VALUES (1)`);
+      const res = await fetch(
+        `http://127.0.0.1:${port}/v1/shape?table=${schema}.pub_a&live=true&handle=${a.handle}&offset=${a.offset}`,
+        { signal: AbortSignal.timeout(10_000) }
+      );
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as Array<{ headers: { operation?: string } }>;
+      assert.ok(
+        body.some((m) => m.headers.operation === "insert"),
+        "rehydrated shape should receive the new row"
+      );
+    } finally {
+      service.proc.kill("SIGTERM");
+      await service.exited;
+    }
+  });
+
+  it("sends must-refetch for a rehydrated shape whose table left the publication while down", async () => {
+    await admin.query(`CREATE TABLE "${schema}"."pub_gone" (id int PRIMARY KEY)`);
+    let service = startService();
+    try {
+      await waitHealthy();
+      const shape = await syncShape("pub_gone");
+      service.proc.kill("SIGTERM");
+      await service.exited;
+
+      // Changes made while the table is outside the publication are never decoded.
+      await admin.query(`ALTER PUBLICATION "${publication}" DROP TABLE "${schema}"."pub_gone"`);
+      await admin.query(`INSERT INTO "${schema}"."pub_gone" VALUES (1)`);
+
+      service = startService();
+      await waitHealthy();
+      const res = await fetch(
+        `http://127.0.0.1:${port}/v1/shape?table=${schema}.pub_gone&handle=${shape.handle}&offset=${shape.offset}`
+      );
+      await res.arrayBuffer();
+      assert.equal(res.status, 409);
+      // The resync gets the row that would otherwise have been missed.
+      const resync = await fetch(
+        `http://127.0.0.1:${port}/v1/shape?table=${schema}.pub_gone&offset=-1`
+      );
+      const rows = (await resync.json()) as Array<{ value?: { id: string } }>;
+      assert.ok(rows.some((m) => m.value?.id === "1"));
+    } finally {
+      service.proc.kill("SIGTERM");
+      await service.exited;
+    }
+  });
+
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
     it(`loses no rows and keeps the shape handle across a ${signal} restart`, async () => {
       const table = `items_${signal.toLowerCase()}`;
@@ -209,7 +297,9 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
             const code = e.cause?.code ?? e.code;
             if (code !== "ECONNREFUSED" && code !== "ConnectionRefused") {
               unexpectedErrors++;
-              console.error("unexpected request error", code, err);
+              if (signal === "SIGTERM") {
+                console.error("unexpected request error", code, err);
+              }
             }
             await sleep(50);
           }
