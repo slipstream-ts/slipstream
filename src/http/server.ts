@@ -499,13 +499,38 @@ async function ensureSlotCanResume(
 ): Promise<void> {
   const storedLsn = opts.store.getLastAppliedLsn();
   const check = await checkReplicationSlot(client, opts.slotName, storedLsn);
-  if (check.kind === "ok") return;
-
   const hasShapes = opts.store.listHandles().length > 0;
-  // A missing slot with no stored shapes is a normal first start.
-  if (check.kind === "missing" && !hasShapes && storedLsn === 0n) return;
+
+  if (check.kind === "ok") {
+    if (storedLsn > 0n) return;
+    // Nothing applied yet, so record where the slot starts. Later checks compare
+    // against it and can spot a slot that was recreated while we were down.
+    const baseline = check.confirmedFlushLsn ?? 0n;
+    if (!hasShapes) {
+      if (baseline > 0n) opts.store.setLastAppliedLsn(baseline);
+      return;
+    }
+    // Shapes were stored before any position was recorded (snapshots only, or a
+    // store from an older version). Continuity can't be proven, so start over.
+    const dropped = opts.shapeManager.resetAllShapes();
+    opts.store.setLastAppliedLsn(baseline);
+    logSlotReset(
+      `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
+      dropped
+    );
+    return;
+  }
+
   if (check.kind === "missing" && !opts.createSlotIfMissing) {
     throw new Error(describeSlotCheck(check, opts.slotName));
+  }
+  // A missing slot with no stored shapes is a normal first start. Create the slot
+  // here so its starting point is recorded before any snapshot is persisted.
+  if (check.kind === "missing" && !hasShapes && storedLsn === 0n) {
+    opts.store.setLastAppliedLsn(
+      await recreateReplicationSlot(client, opts.slotName)
+    );
+    return;
   }
 
   // Fix the new stream position first, then reset. Snapshots that start after the
@@ -516,12 +541,16 @@ async function ensureSlotCanResume(
       : await recreateReplicationSlot(client, opts.slotName);
   const dropped = opts.shapeManager.resetAllShapes();
   opts.store.setLastAppliedLsn(consistentPoint);
+  logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
+}
+
+function logSlotReset(reason: string, droppedShapes: number): void {
   console.error(
     JSON.stringify({
       level: "warn",
       msg: "replication slot cannot resume stored shapes; dropped them so clients refetch",
-      reason: describeSlotCheck(check, opts.slotName),
-      droppedShapes: dropped,
+      reason,
+      droppedShapes,
     })
   );
 }

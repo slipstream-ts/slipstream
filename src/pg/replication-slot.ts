@@ -20,7 +20,7 @@ import { formatLsn, parseLsn } from "../offset.ts";
 import type { PostgresWireClient } from "./wire.ts";
 
 export type SlotCheck =
-  | { kind: "ok" }
+  | { kind: "ok"; confirmedFlushLsn: bigint | null }
   | { kind: "missing" }
   | { kind: "lost"; walStatus: string }
   | { kind: "gap"; confirmedFlushLsn: bigint; storedLsn: bigint };
@@ -79,7 +79,7 @@ export async function checkReplicationSlot(
       storedLsn,
     };
   }
-  return { kind: "ok" };
+  return { kind: "ok", confirmedFlushLsn: slot.confirmedFlushLsn };
 }
 
 /**

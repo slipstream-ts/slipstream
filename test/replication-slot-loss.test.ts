@@ -56,7 +56,8 @@ describe("replication slot that can't resume stored shapes", { skip: !pgAvailabl
 
   async function scenario(
     name: string,
-    breakSlot: (slotName: string) => Promise<void>
+    breakSlot: (slotName: string) => Promise<void>,
+    { applyWal = true }: { applyWal?: boolean } = {}
   ): Promise<void> {
     const slotName = `ets_slotloss_${name}_${runTag}`;
     const pubName = `ets_slotloss_${name}_${runTag}`;
@@ -116,10 +117,10 @@ describe("replication slot that can't resume stored shapes", { skip: !pgAvailabl
       assert.deepEqual(first.ids, ["1"]);
 
       // Apply one WAL transaction so the store has a non-zero applied LSN.
-      await admin.query(`INSERT INTO ${table} VALUES (2, '${name}')`);
       let { handle, offset } = first;
+      if (applyWal) await admin.query(`INSERT INTO ${table} VALUES (2, '${name}')`);
       const deadline = Date.now() + 10_000;
-      let sawRow2 = false;
+      let sawRow2 = !applyWal;
       while (!sawRow2 && Date.now() < deadline) {
         const res = await fetch(
           shapeUrl(`handle=${handle}&offset=${offset}&live=true`)
@@ -154,7 +155,7 @@ describe("replication slot that can't resume stored shapes", { skip: !pgAvailabl
 
       const fresh = await readAll();
       assert.notEqual(fresh.handle, handle);
-      assert.deepEqual(fresh.ids, ["1", "2", "3"]);
+      assert.deepEqual(fresh.ids, applyWal ? ["1", "2", "3"] : ["1", "3"]);
 
       // Replication works again on the new slot.
       await admin.query(`INSERT INTO ${table} VALUES (4, '${name}')`);
@@ -193,6 +194,19 @@ describe("replication slot that can't resume stored shapes", { skip: !pgAvailabl
     await scenario("dropped", async (slotName) => {
       await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`);
     });
+  });
+
+  it("detects a recreated slot when only a snapshot was stored", async () => {
+    await scenario(
+      "snaponly",
+      async (slotName) => {
+        await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`);
+        await admin.query(
+          `SELECT pg_create_logical_replication_slot('${slotName}', 'pgoutput')`
+        );
+      },
+      { applyWal: false }
+    );
   });
 
   it("detects a slot recreated by someone else and makes clients refetch", async () => {
