@@ -10,6 +10,11 @@ import { baseCorsHeaders } from "./headers.ts";
 import {
   PublicationManager,
 } from "../pg/publication-manager.ts";
+import {
+  checkReplicationSlot,
+  describeSlotCheck,
+  recreateReplicationSlot,
+} from "../pg/replication-slot.ts";
 import { WorkerSnapshotProvider } from "../pg/snapshot-worker.ts";
 import {
   PostgresSnapshotProvider,
@@ -434,6 +439,7 @@ async function runReplicationWithReconnect(opts: {
     );
     try {
       await client.connect();
+      await ensureSlotCanResume(client, opts);
       backoffMs = 200;
       opts.onConnected();
       const resumeLsn = opts.store.getLastAppliedLsn();
@@ -457,13 +463,63 @@ async function runReplicationWithReconnect(opts: {
           opts.shapeManager.handleSchemaChange(evt);
         },
       });
-    } catch {
+    } catch (err) {
       opts.onDisconnected();
       if (opts.signal.aborted) break;
+      console.error(
+        JSON.stringify({
+          level: "warn",
+          msg: "replication stream failed, reconnecting",
+          error: err instanceof Error ? err.message : String(err),
+          retryInMs: backoffMs,
+        })
+      );
       await new Promise((r) => setTimeout(r, backoffMs));
       backoffMs = Math.min(backoffMs * 2, 10_000);
     } finally {
       await client.close().catch(() => {});
     }
   }
+}
+
+/**
+ * Makes sure the slot still holds every change after the store's last applied LSN.
+ * If it doesn't (lost, dropped or recreated slot), every shape is dropped so clients
+ * refetch, and replication continues from a fresh slot instead of going silently
+ * stale or retrying a dead slot forever.
+ */
+async function ensureSlotCanResume(
+  client: PostgresWireClient,
+  opts: {
+    slotName: string;
+    createSlotIfMissing: boolean;
+    store: ShapeLogStore;
+    shapeManager: ShapeManager;
+  }
+): Promise<void> {
+  const storedLsn = opts.store.getLastAppliedLsn();
+  const check = await checkReplicationSlot(client, opts.slotName, storedLsn);
+  if (check.kind === "ok") return;
+
+  const hasShapes = opts.store.listHandles().length > 0;
+  // A missing slot with no stored shapes is a normal first start.
+  if (check.kind === "missing" && !hasShapes && storedLsn === 0n) return;
+  if (check.kind === "missing" && !opts.createSlotIfMissing) {
+    throw new Error(describeSlotCheck(check, opts.slotName));
+  }
+
+  const dropped = opts.shapeManager.resetAllShapes();
+  const consistentPoint =
+    check.kind === "gap"
+      ? check.confirmedFlushLsn
+      : await recreateReplicationSlot(client, opts.slotName);
+  opts.store.setLastAppliedLsn(consistentPoint);
+  console.error(
+    JSON.stringify({
+      level: "warn",
+      msg: "replication slot cannot resume stored shapes; dropped them so clients refetch",
+      reason: describeSlotCheck(check, opts.slotName),
+      droppedShapes: dropped,
+    })
+  );
 }

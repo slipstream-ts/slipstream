@@ -771,6 +771,27 @@ export class ShapeManager {
     return true;
   }
 
+  /**
+   * Drops every shape, in memory and in the store. Live and future requests for the
+   * old handles get `409 must-refetch`, and clients start over with a new snapshot.
+   * Used when the replication stream can no longer continue from where the stored
+   * shape logs stopped (lost, dropped or recreated slot).
+   */
+  resetAllShapes(): number {
+    let count = 0;
+    for (const shape of Array.from(this.byHandle.values())) {
+      if (!shape.isInvalidated) {
+        this.invalidateShapeInstance(shape, null);
+        count++;
+      }
+    }
+    // Includes shapes that failed to rehydrate and were never loaded.
+    for (const handle of this.store.listHandles()) {
+      this.store.deleteShape(handle);
+    }
+    return count;
+  }
+
   compactAll(options?: CompactionOptions): void {
     for (const shape of Array.from(this.activeByShapeKey.values())) {
       if (!shape.isInvalidated && !shape.subqueryPlan) {
