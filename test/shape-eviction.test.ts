@@ -58,11 +58,13 @@ describe("Shape TTL & LRU eviction", () => {
     const sA = await manager.getOrCreateShape({
       schema: "public",
       table: "items",
+      replica: "default",
       where: "tenant = 'a'",
     });
     const sB = await manager.getOrCreateShape({
       schema: "public",
       table: "items",
+      replica: "default",
       where: "tenant = 'b'",
     });
 
@@ -72,6 +74,7 @@ describe("Shape TTL & LRU eviction", () => {
     const sC = await manager.getOrCreateShape({
       schema: "public",
       table: "items",
+      replica: "default",
       where: "tenant = 'c'",
     });
 
@@ -86,11 +89,13 @@ describe("Shape TTL & LRU eviction", () => {
     const sA = await manager.getOrCreateShape({
       schema: "public",
       table: "items",
+      replica: "default",
       where: "tenant = 'a'",
     });
     const sB = await manager.getOrCreateShape({
       schema: "public",
       table: "items",
+      replica: "default",
       where: "tenant = 'b'",
     });
 
