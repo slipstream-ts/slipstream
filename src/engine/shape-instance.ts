@@ -473,7 +473,10 @@ export class ShapeInstance {
     if (minTx > 0n) {
       return minTx + 1n;
     }
-    const base = BigInt(Date.now()) * 1000n + this.syntheticTxCounter++;
+    const base =
+      (this.snapshotLsn > 0n ? this.snapshotLsn : 0n) +
+      1n +
+      this.syntheticTxCounter++;
     return base;
   }
 

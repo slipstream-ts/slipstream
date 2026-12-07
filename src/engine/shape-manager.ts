@@ -749,8 +749,14 @@ export class ShapeManager {
   }
 
   handleSchemaChange(event: SchemaChangeEvent): void {
-    const tableKey = `${event.current.schema}.${event.current.table}`;
-    const expanded = this.partitions.expandTruncatedTables([tableKey]);
+    const tables = [`${event.current.schema}.${event.current.table}`];
+    if (event.previous) {
+      const prevKey = `${event.previous.schema}.${event.previous.table}`;
+      if (prevKey !== tables[0]) {
+        tables.push(prevKey);
+      }
+    }
+    const expanded = this.partitions.expandTruncatedTables(tables);
     for (const tk of expanded) {
       this.invalidateTableShapes(tk);
     }

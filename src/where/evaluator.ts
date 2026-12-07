@@ -662,7 +662,7 @@ function applyComparisonOp(
   }
 }
 
-function sqlEquals(a: unknown, b: unknown): boolean {
+export function sqlEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (Array.isArray(a) || Array.isArray(b)) {
     const arrA = Array.isArray(a)
@@ -719,6 +719,25 @@ function sqlEquals(a: unknown, b: unknown): boolean {
     } catch {
       return false;
     }
+  }
+  if (
+    typeof a === "object" &&
+    typeof b === "object" &&
+    a !== null &&
+    b !== null &&
+    !Array.isArray(a) &&
+    !Array.isArray(b)
+  ) {
+    const aRec = a as Record<string, unknown>;
+    const bRec = b as Record<string, unknown>;
+    const aKeys = Object.keys(aRec);
+    const bKeys = Object.keys(bRec);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(bRec, k)) return false;
+      if (!sqlEquals(aRec[k], bRec[k])) return false;
+    }
+    return true;
   }
   return String(a) === String(b);
 }
