@@ -646,6 +646,19 @@ export class ShapeManager {
       return;
     }
 
+    // Every shape write for this WAL commit and the saved replication position go
+    // into one store transaction, so a crash can never persist one without the other.
+    const mutatedDependencyShapes = this.store.transaction
+      ? this.store.transaction(() => this.applyTransactionWrites(tx))
+      : this.applyTransactionWrites(tx);
+
+    if (mutatedDependencyShapes.length > 0) {
+      const txContext = { lsn: tx.lsn, xid: tx.xid };
+      return this.flushDependencyProjections(mutatedDependencyShapes, txContext);
+    }
+  }
+
+  private applyTransactionWrites(tx: CommittedTransaction): ShapeInstance[] {
     const perShapeChanges = new Map<ShapeInstance, WalChange[]>();
     const rawTruncatedTables = new Set<string>();
     const hasPartitions = this.partitions.hasAnyPartitions();
@@ -683,7 +696,11 @@ export class ShapeManager {
 
     for (const [shape, changes] of perShapeChanges) {
       try {
-        const { didMutateRows } = shape.applyChanges(tx, changes);
+        // Nested store transaction (a savepoint): if this shape fails part-way, only
+        // its own writes are undone and sibling shapes still commit.
+        const { didMutateRows } = this.store.transaction
+          ? this.store.transaction(() => shape.applyChanges(tx, changes))
+          : shape.applyChanges(tx, changes);
         if (didMutateRows && shape.hasProjectionSubscribers) {
           mutatedDependencyShapes.push(shape);
         }
@@ -714,10 +731,7 @@ export class ShapeManager {
       this.store.setLastAppliedLsn(tx.lsn);
     }
 
-    if (mutatedDependencyShapes.length > 0) {
-      const txContext = { lsn: tx.lsn, xid: tx.xid };
-      return this.flushDependencyProjections(mutatedDependencyShapes, txContext);
-    }
+    return mutatedDependencyShapes;
   }
 
   private async flushDependencyProjections(
