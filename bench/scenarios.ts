@@ -60,13 +60,16 @@ function staticProvider(rels: RelationInfo[], rowsFor: (table: string) => RowDat
 
 const PAYLOAD = "x".repeat(200);
 
+let payloadSeq = 0;
+
+/** Every update carries a fresh payload so it really appends a log entry (no-op updates don't). */
 function updateChange(relation: RelationInfo, id: number, tenant: string): WalChange {
   return {
     kind: "update",
     relation,
     oldRow: null,
     keyRow: null,
-    newRow: { id: String(id), tenant, payload: PAYLOAD },
+    newRow: { id: String(id), tenant, payload: `${++payloadSeq}:${PAYLOAD}` },
     unchangedToastColumns: new Set(),
   };
 }
@@ -98,19 +101,27 @@ async function walIngest(
     lsn += 10n;
     return { xid: Number(lsn), lsn, commitTimestampUs: lsn, changes };
   };
+  const shapes: { handle: string }[] = [];
   try {
     for (let s = 0; s < opts.shapes; s++) {
-      await manager.getOrCreateShape(
+      shapes.push(await manager.getOrCreateShape(
         opts.broadcast
           ? { schema: "public", table: "items", columns: s % 2 ? ["id", "payload"] : ["id", "tenant", "payload"], where: `id >= ${-s - 1}`, replica: "default" }
           : { schema: "public", table: "items", where: `tenant = 't${s}'`, replica: "default" }
-      );
+      ));
     }
     for (let i = 0; i < Math.min(50, opts.txs); i++) await manager.applyTransaction(makeTx(-1 - i));
+    const entries = () => shapes.reduce((n, sh) => n + store.getEntryCount(sh.handle), 0);
+    const entriesBefore = entries();
     const t0 = performance.now();
     for (let i = 0; i < opts.txs; i++) await manager.applyTransaction(makeTx(i));
     const ms = performance.now() - t0;
     const writesPerTx = opts.broadcast ? opts.shapes : opts.fanout * opts.rowsPerShape;
+    // Guard against measuring no-op updates: every routed change must append a log entry.
+    const appended = entries() - entriesBefore;
+    if (appended < opts.txs * writesPerTx) {
+      throw new Error(`only ${appended} log entries appended for ${opts.txs * writesPerTx} expected writes`);
+    }
     return {
       tx_per_sec: { value: rate(opts.txs, ms), unit: "tx/s", better: "higher" },
       shape_writes_per_sec: { value: rate(opts.txs * writesPerTx, ms), unit: "writes/s", better: "higher" },
