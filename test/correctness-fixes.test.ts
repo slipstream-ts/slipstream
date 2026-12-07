@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import {
+  applyTypeModifierToSchema,
+  pgArrayParser,
+  resolvePgTypeOid,
+} from "../src/pg/oids.ts";
 import { compactEntrySlice } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import { sqlEquals } from "../src/where/evaluator.ts";
@@ -124,5 +129,22 @@ describe("Correctness fixes", () => {
     assert.equal(sqlEquals({ a: 1, nested: { x: true } }, { a: 1, nested: { x: true } }), true);
     assert.equal(sqlEquals({ a: 1 }, { b: 2 }), false);
     assert.equal(sqlEquals({ a: 1 }, { a: 1, b: 2 }), false);
+  });
+
+  it("handles timestamp(0) precision, explicit array bounds, and underscore scalar custom types in oids.ts", () => {
+    const schema: { type: string; precision?: number } = { type: "timestamptz" };
+    applyTypeModifierToSchema(schema, "timestamptz", 0);
+    assert.equal(schema.precision, 0);
+
+    assert.deepEqual(pgArrayParser("[1:2]={a,b}"), ["a", "b"]);
+    assert.deepEqual(pgArrayParser("[0:1][1:2]={{1,2},{3,4}}"), [
+      ["1", "2"],
+      ["3", "4"],
+    ]);
+
+    const customTypes = new Map([[99999, { name: "_status", isArray: false }]]);
+    const resolved = resolvePgTypeOid(99999, customTypes);
+    assert.equal(resolved.typeName, "_status");
+    assert.equal(resolved.dimensions, 0);
   });
 });

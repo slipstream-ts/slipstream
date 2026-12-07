@@ -175,6 +175,9 @@ export class ShapeManager {
         this.registerShapeRouting(bucket, instance);
         this.byHandle.set(handle, instance);
         this.activeByShapeKey.set(meta.shapeKey, instance);
+      } else {
+        // Incomplete snapshot left over from a crash — clean it up so next request re-snapshots cleanly
+        this.store.deleteShape(handle);
       }
     }
   }
@@ -554,6 +557,8 @@ export class ShapeManager {
 
       return instance;
     } catch (err) {
+      this.unregisterShapeRouting(bucket, instance);
+      this.store.deleteShape(handle);
       if (this.publicationManager) {
         await this.publicationManager.removeShape(handle).catch(() => {});
       }
@@ -773,6 +778,7 @@ export class ShapeManager {
     if (!instance) return false;
 
     this.invalidateShapeInstance(instance, null);
+    this.byHandle.delete(instance.handle);
     this.store.deleteShape(instance.handle);
     return true;
   }

@@ -429,7 +429,7 @@ export class ShapeInstance {
    */
   rehydrateFromStore(relation: RelationInfo): boolean {
     const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) return false;
+    if (!meta || !meta.snapshotEndOffset) return false;
     this.relation = relation;
     this.relationTuple = [relation.schema, relation.table];
     this.projectedColumns = resolveProjectedColumns(
@@ -440,8 +440,12 @@ export class ShapeInstance {
     this.schemaJson = JSON.stringify(meta.schema);
     this.snapshotLsn = meta.snapshotLsn;
     this.pgSnapshot = meta.pgSnapshot;
-    this.snapshotEndOffset = meta.snapshotEndOffset ?? meta.latestOffset;
-    this.globalLastSeenLsn = meta.snapshotLsn;
+    this.snapshotEndOffset = meta.snapshotEndOffset;
+    const parsedLatest = parseConcreteOffset(meta.latestOffset);
+    this.globalLastSeenLsn =
+      parsedLatest && parsedLatest.txOffset > meta.snapshotLsn
+        ? parsedLatest.txOffset
+        : meta.snapshotLsn;
     this.latestOffset = meta.latestOffset;
     this.minValidOffset = meta.minValidOffset;
     this.entryCount = this.store.getEntryCount(this.handle);
@@ -499,6 +503,19 @@ export class ShapeInstance {
       }
     } else if (tx.lsn > 0n && tx.lsn <= this.snapshotLsn) {
       return { nextOpIndex: startingOpIndex, didMutateRows: false };
+    }
+
+    // Guard against duplicate WAL replay on crash/restart recovery: if this shape
+    // already persisted changes at or past `tx.lsn`, skip re-applying it.
+    if (tx.lsn > 0n) {
+      const parsedLatest = parseConcreteOffset(this.latestOffset);
+      if (
+        parsedLatest &&
+        parsedLatest.txOffset > 0n &&
+        tx.lsn <= parsedLatest.txOffset
+      ) {
+        return { nextOpIndex: startingOpIndex, didMutateRows: false };
+      }
     }
 
     if (tx.lsn > this.globalLastSeenLsn) {
