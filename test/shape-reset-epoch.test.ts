@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
 
 const rel: RelationInfo = {
@@ -46,4 +47,46 @@ describe("resetAllShapes and in-flight snapshots", () => {
     assert.match(log, /fresh/);
     assert.doesNotMatch(log, /stale/);
   });
+
+  for (const backend of ["memory", "sqlite"] as const) {
+    it(`retakes a streamed snapshot reset between batches (${backend})`, async () => {
+      let calls = 0;
+      let releaseSecond!: () => void;
+      const secondGate = new Promise<void>((r) => (releaseSecond = r));
+      let firstBatchDone!: () => void;
+      const firstBatch = new Promise<void>((r) => (firstBatchDone = r));
+      const provider: SnapshotProvider = {
+        async queryTableSnapshot() {
+          throw new Error("unused");
+        },
+        async queryTableSnapshotStream(_def, onBatch) {
+          calls++;
+          const meta = { relation: rel, lsn: calls === 1 ? 10n : 20n };
+          const label = calls === 1 ? "stale" : "fresh";
+          await onBatch([{ id: "1", label }], meta);
+          if (calls === 1) {
+            firstBatchDone();
+            await secondGate;
+          }
+          await onBatch([{ id: "2", label }], meta);
+          return meta;
+        },
+      };
+      const store =
+        backend === "memory" ? new MemoryShapeLogStore() : new SqliteShapeLogStore(":memory:");
+      const manager = new ShapeManager({ store, snapshotProvider: provider });
+
+      const pending = manager.getOrCreateShape({ schema: "public", table: "items", replica: "default" });
+      await firstBatch;
+      manager.resetAllShapes();
+      releaseSecond();
+      const shape = await pending;
+
+      assert.equal(calls, 2);
+      assert.deepEqual(store.listHandles(), [shape.handle]);
+      const rows = JSON.stringify([...store.getAllRowStates(shape.handle).values()]);
+      assert.match(rows, /fresh/);
+      assert.doesNotMatch(rows, /stale/);
+    });
+  }
 });

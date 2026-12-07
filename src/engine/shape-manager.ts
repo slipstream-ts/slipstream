@@ -307,10 +307,15 @@ export class ShapeManager {
     def: ShapeDefinition
   ): Promise<ShapeInstance> {
     for (let attempt = 0; ; attempt++) {
+      const epoch = this.resetEpoch;
       try {
         return await this.createShapeInternal(shapeKey, def);
       } catch (err) {
-        if (!(err instanceof SnapshotSupersededError) || attempt >= 3) throw err;
+        // A reset mid-snapshot can also surface as a store error (its backing
+        // record was deleted), so any failure across a reset is retried.
+        const superseded =
+          err instanceof SnapshotSupersededError || epoch !== this.resetEpoch;
+        if (!superseded || attempt >= 3) throw err;
       }
     }
   }
@@ -417,6 +422,7 @@ export class ShapeManager {
         const meta = await this.snapshotProvider.queryTableSnapshotStream(
           def,
           async (batchRows, batchMeta) => {
+            if (epoch !== this.resetEpoch) throw new SnapshotSupersededError();
             if (!beganStream) {
               beganStream = true;
               this.recordKnownRelation(batchMeta.relation);
@@ -581,6 +587,13 @@ export class ShapeManager {
     } catch (err) {
       if (this.publicationManager) {
         await this.publicationManager.removeShape(handle).catch(() => {});
+      }
+      if (epoch !== this.resetEpoch) {
+        try {
+          this.store.deleteShape(handle);
+        } catch {
+          // best effort: the record may already be gone
+        }
       }
       throw err;
     } finally {
