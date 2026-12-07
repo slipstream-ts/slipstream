@@ -180,11 +180,18 @@ export class ShapeFollower {
   private readonly baseUrl: () => string;
   private readonly table: string;
   private readonly extraParams: Record<string, string>;
+  private readonly onChange: ((op: string, row: Row, receivedAt: number) => void) | undefined;
 
-  constructor(baseUrl: string | (() => string), table: string, extraParams: Record<string, string> = {}) {
+  constructor(
+    baseUrl: string | (() => string),
+    table: string,
+    extraParams: Record<string, string> = {},
+    opts: { onChange?: (op: string, row: Row, receivedAt: number) => void } = {}
+  ) {
     this.baseUrl = typeof baseUrl === "string" ? () => baseUrl : baseUrl;
     this.table = table;
     this.extraParams = extraParams;
+    this.onChange = opts.onChange;
   }
 
   start(): this {
@@ -269,6 +276,7 @@ export class ShapeFollower {
           continue;
         }
         if (!m.key || !m.headers.operation) continue;
+        if (this.onChange && m.value && this.lastUpToDateAt > 0) this.onChange(m.headers.operation, m.value, Date.now());
         switch (m.headers.operation) {
           case "insert":
             if (this.rows.has(m.key)) this.stats.duplicateInserts++;

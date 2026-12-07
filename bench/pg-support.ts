@@ -45,6 +45,19 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+/**
+ * Anonymous (heap/stack) resident memory. Excludes file-backed pages such as SQLite's mmap of
+ * its database file, which grow with the file and are reclaimable, so this is the leak signal.
+ */
+function anonRssKbOf(pid: number): number {
+  try {
+    const m = /RssAnon:\s+(\d+) kB/.exec(readFileSync(`/proc/${pid}/status`, "utf8"));
+    return m ? Number(m[1]) : NaN;
+  } catch {
+    return NaN; // only available on Linux
+  }
+}
+
 function rssKbOf(pid: number): number {
   try {
     const status = readFileSync(`/proc/${pid}/status`, "utf8");
@@ -64,6 +77,8 @@ export interface BenchServer {
   url: string;
   proc: ChildProcess;
   rssKb(): Promise<number>;
+  /** RssAnon on Linux (NaN elsewhere): excludes SQLite's file mmap. */
+  anonRssKb(): Promise<number>;
   stop(): Promise<void>;
 }
 
@@ -107,6 +122,7 @@ export async function spawnServer(srcDir: string, env: Record<string, string> = 
     url,
     proc,
     rssKb: async () => rssKbOf(proc.pid!),
+    anonRssKb: async () => anonRssKbOf(proc.pid!),
     async stop() {
       if (proc.exitCode === null) {
         const exited = once(proc, "exit");

@@ -35,3 +35,21 @@ How numbers stay comparable:
 | `pg.initial_snapshot` | ✓ | First sync of a 100k-row table through a real server process |
 
 Long-running load / soak tests with many shapes and clients live in `load.ts` (see below).
+
+## Load and soak (`load.ts`, needs Postgres)
+
+```bash
+npm run load                                    # 60s: 200 shapes, 400 clients, 100 tx/s × 3 rows
+npm run load -- --duration 1800 --check         # 30-minute soak; exit 1 on leaks / errors
+npm run load -- --shapes 2000 --clients 1000 --rate 300 --out bench-results/load.json
+```
+
+Runs electric-ts as a child process with a 20k-row table, attaches `--clients` HTTP clients to
+`WHERE tenant = k` shapes (several clients per shape), and commits `--rate` tx/s of upserts and
+deletes. Reports initial-sync time, delivered changes/s, commit-to-client latency percentiles,
+server RSS over time, protocol anomalies (duplicates, orphan updates/deletes, refetches) and
+whether every client converged to exactly what Postgres holds.
+
+`--check` fails on: any client not converging, any anomaly, p99 above `--max-p99-ms` (2000), or
+anonymous memory (`RssAnon`, which excludes SQLite's growing mmap of its database file) growing
+faster than `--max-rss-growth-mb-per-min` (10) over the second half of runs ≥ 2 minutes.

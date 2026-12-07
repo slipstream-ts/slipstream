@@ -26,6 +26,7 @@
     "bench": "node bench/run.ts",
     "bench:ab": "node bench/ab.ts",
     "bench:compare": "node bench/compare.ts",
+    "load": "node bench/load.ts",
     "test:upstream": "node scripts/run-upstream-vitest.ts",
     "typecheck": "tsc --noEmit"
   },
