@@ -351,6 +351,13 @@ export function decodePgOutputMessage(payload: Uint8Array): PgOutputMessage {
     case "T": {
       const numRelations = reader.readInt32();
       const options = reader.readUint8();
+      // Bound the count by the bytes actually present before allocating, so a corrupt
+      // frame can't make us preallocate a multi-hundred-MB array.
+      if (numRelations < 0 || numRelations * 4 > reader.remaining) {
+        throw new RangeError(
+          `Invalid Truncate relation count ${numRelations} for ${reader.remaining} remaining bytes`
+        );
+      }
       const relationOids: number[] = new Array(numRelations);
       for (let i = 0; i < numRelations; i++) {
         relationOids[i] = reader.readUint32();

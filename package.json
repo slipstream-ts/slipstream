@@ -21,6 +21,7 @@
     "test:setup": "node scripts/setup-test-env.ts",
     "test": "node --test 'test/*.test.ts'",
     "test:bun": "bun test",
+    "test:fuzz": "node --test --test-concurrency=1 'test/fuzz/*.fuzz.ts'",
     "test:upstream": "node scripts/run-upstream-vitest.ts",
     "typecheck": "tsc --noEmit"
   },
