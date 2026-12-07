@@ -124,6 +124,24 @@ interface PreparedStmts {
   deleteShapeByHandle: StatementSync;
 }
 
+export interface SqliteStoreOptions {
+  /** SQLite page cache size in KiB (default: 16384 = 16 MiB, or `ELECTRIC_SQLITE_CACHE_KB`) */
+  cacheSizeKb?: number;
+  /** SQLite mmap size in bytes (default: 67108864 = 64 MiB, or `ELECTRIC_SQLITE_MMAP_BYTES`; 0 disables) */
+  mmapSizeBytes?: number;
+  /** WAL autocheckpoint threshold in pages (default: 1000 ≈ 4 MiB) */
+  walAutocheckpointPages?: number;
+  /** Max journal/WAL size retained after checkpoint in bytes (default: 33554432 = 32 MiB) */
+  journalSizeLimitBytes?: number;
+}
+
+function parseNonNegativeIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly db: DatabaseSync;
   private readonly stmts: PreparedStmts;
@@ -132,17 +150,33 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly entryCounts = new Map<string, number>();
   private readonly currentChunkBytes = new Map<string, number>();
   private cachedLastAppliedLsn: bigint | null = null;
+  private readonly isFileBacked: boolean;
 
-  constructor(filename = ":memory:") {
+  constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
+    this.isFileBacked = filename !== ":memory:" && !filename.startsWith("file::memory:");
+    const cacheSizeKb =
+      options.cacheSizeKb ?? parseNonNegativeIntEnv("ELECTRIC_SQLITE_CACHE_KB", 16_384);
+    const mmapSizeBytes =
+      options.mmapSizeBytes ??
+      parseNonNegativeIntEnv("ELECTRIC_SQLITE_MMAP_BYTES", 67_108_864);
+    const walAutocheckpointPages =
+      options.walAutocheckpointPages ??
+      parseNonNegativeIntEnv("ELECTRIC_SQLITE_WAL_AUTOCHECKPOINT", 1000);
+    const journalSizeLimitBytes =
+      options.journalSizeLimitBytes ??
+      parseNonNegativeIntEnv("ELECTRIC_SQLITE_JOURNAL_SIZE_LIMIT", 33_554_432);
+
     this.db = new DatabaseSync(filename);
     this.db.exec(`
+      PRAGMA auto_vacuum = INCREMENTAL;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -65536;
-      PRAGMA mmap_size = 268435456;
-      PRAGMA wal_autocheckpoint = 4000;
+      PRAGMA cache_size = -${cacheSizeKb};
+      PRAGMA mmap_size = ${mmapSizeBytes};
+      PRAGMA wal_autocheckpoint = ${walAutocheckpointPages};
+      PRAGMA journal_size_limit = ${journalSizeLimitBytes};
 
       CREATE TABLE IF NOT EXISTS replication_meta (
         key TEXT PRIMARY KEY,
@@ -993,9 +1027,30 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.stmts.rollback.run();
       throw err;
     }
+    this.reclaimDiskSpace();
+  }
+
+  /**
+   * Reclaims freed SQLite pages via incremental vacuum and truncates the WAL file
+   * so deleted/compacted shapes actually shrink disk usage.
+   */
+  reclaimDiskSpace(maxPages = 512): void {
+    if (!this.isFileBacked) return;
+    try {
+      const pages = Math.max(0, Math.floor(maxPages));
+      this.db.exec(
+        pages > 0
+          ? `PRAGMA incremental_vacuum(${pages});`
+          : `PRAGMA incremental_vacuum;`
+      );
+      this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE);`);
+    } catch {
+      // Best-effort: skip if another reader currently holds a WAL lock
+    }
   }
 
   close(): void {
+    this.reclaimDiskSpace(0);
     this.db.close();
   }
 }
