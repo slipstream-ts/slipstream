@@ -23,6 +23,9 @@
     "test:bun": "bun test",
     "test:fuzz": "node --test --test-concurrency=1 'test/fuzz/*.fuzz.ts'",
     "test:fault": "node --test --test-concurrency=1 'test/fault/*.fault.ts'",
+    "bench": "node bench/run.ts",
+    "bench:ab": "node bench/ab.ts",
+    "bench:compare": "node bench/compare.ts",
     "test:upstream": "node scripts/run-upstream-vitest.ts",
     "typecheck": "tsc --noEmit"
   },

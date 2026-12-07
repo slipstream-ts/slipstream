@@ -1,0 +1,226 @@
+/**
+ * Postgres-backed benchmark helpers: run electric-ts (any checkout's src/) as a child process,
+ * a shared admin connection, and a pool of live long-poll followers that record delivery latency.
+ */
+
+import { execSync, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PostgresWireClient } from "../src/pg/wire.ts";
+
+export const pgUrl = process.env.DATABASE_URL ?? "postgresql://postgres:password@127.0.0.1:5432/electric";
+
+let admin: PostgresWireClient | null = null;
+
+export async function pgQuery(sql: string) {
+  if (!admin) {
+    admin = PostgresWireClient.fromUrl(pgUrl, false);
+    await admin.connect();
+  }
+  return admin.query(sql);
+}
+
+export async function closePg(): Promise<void> {
+  await admin?.close().catch(() => {});
+  admin = null;
+}
+
+export async function pgVersion(): Promise<string | null> {
+  try {
+    const [res] = await pgQuery("SHOW server_version");
+    return res!.rows[0]!.server_version ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function freePort(): Promise<number> {
+  const srv = net.createServer().listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  const port = (srv.address() as net.AddressInfo).port;
+  await new Promise<void>((r) => srv.close(() => r()));
+  return port;
+}
+
+function rssKbOf(pid: number): number {
+  try {
+    const status = readFileSync(`/proc/${pid}/status`, "utf8");
+    const m = /VmRSS:\s+(\d+) kB/.exec(status);
+    if (m) return Number(m[1]);
+  } catch {
+    // not Linux: fall through to ps
+  }
+  try {
+    return Number(execSync(`ps -o rss= -p ${pid}`).toString().trim());
+  } catch {
+    return NaN;
+  }
+}
+
+export interface BenchServer {
+  url: string;
+  proc: ChildProcess;
+  rssKb(): Promise<number>;
+  stop(): Promise<void>;
+}
+
+/** Starts `<srcDir>/cli.ts` with a private SQLite dir, slot and publication. */
+export async function spawnServer(srcDir: string, env: Record<string, string> = {}): Promise<BenchServer> {
+  const port = await freePort();
+  const dir = mkdtempSync(path.join(tmpdir(), "electric-bench-srv-"));
+  const tag = `${process.pid}_${port}`;
+  const slot = `bench_slot_${tag}`;
+  const pub = `bench_pub_${tag}`;
+  const proc = spawn(process.execPath, [path.join(srcDir, "cli.ts")], {
+    env: {
+      ...process.env,
+      DATABASE_URL: pgUrl,
+      SQLITE_PATH: path.join(dir, "shapes.sqlite"),
+      PORT: String(port),
+      HOST: "127.0.0.1",
+      ELECTRIC_INSECURE: "true",
+      ELECTRIC_REPLICATION_SLOT: slot,
+      ELECTRIC_PUBLICATION_NAME: pub,
+      ...env,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  proc.stdout?.on("data", (d) => (output = (output + d).slice(-8000)));
+  proc.stderr?.on("data", (d) => (output = (output + d).slice(-8000)));
+  const url = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    if (proc.exitCode !== null) throw new Error(`electric-ts exited during startup:\n${output}`);
+    try {
+      if ((await fetch(`${url}/v1/health`)).status === 200) break;
+    } catch {
+      // not listening yet
+    }
+    if (Date.now() > deadline) throw new Error(`electric-ts did not become healthy:\n${output}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return {
+    url,
+    proc,
+    rssKb: async () => rssKbOf(proc.pid!),
+    async stop() {
+      if (proc.exitCode === null) {
+        const exited = once(proc, "exit");
+        proc.kill("SIGTERM");
+        await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+      for (let i = 0; i < 20; i++) {
+        try {
+          await pgQuery(`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${slot}' AND NOT active`);
+          const [left] = await pgQuery(`SELECT 1 FROM pg_replication_slots WHERE slot_name = '${slot}'`);
+          if (left!.rows.length === 0) break;
+        } catch {
+          // slot still in use; retry
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      await pgQuery(`DROP PUBLICATION IF EXISTS "${pub}"`).catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+type Row = Record<string, string | null>;
+
+/**
+ * N clients that each do an initial sync then live long-polls. For every row inserted after
+ * start, `latencyOf(row)` should return the commit-side timestamp (ms since epoch); the pool
+ * records `now - timestamp` per client per row.
+ */
+export class LiveFollowerPool {
+  readonly latencies: number[] = [];
+  private readonly counts: number[];
+  private stopped = false;
+  private readonly loops: Promise<void>[] = [];
+  private readonly aborts: AbortController[] = [];
+  private readonly baseUrl: string;
+  private readonly table: string;
+  private readonly n: number;
+  private readonly sentAt: (row: Row) => number;
+  private readonly params: Record<string, string>;
+
+  constructor(baseUrl: string, table: string, n: number, sentAt: (row: Row) => number, params: Record<string, string> = {}) {
+    this.baseUrl = baseUrl;
+    this.table = table;
+    this.n = n;
+    this.sentAt = sentAt;
+    this.params = params;
+    this.counts = new Array(n).fill(0);
+  }
+
+  async start(): Promise<void> {
+    const ready: Promise<void>[] = [];
+    for (let i = 0; i < this.n; i++) {
+      let markReady!: () => void;
+      ready.push(new Promise<void>((r) => (markReady = r)));
+      this.loops.push(this.follow(i, markReady));
+    }
+    await Promise.all(ready);
+  }
+
+  private async follow(idx: number, ready: () => void): Promise<void> {
+    let offset = "-1";
+    let handle: string | null = null;
+    let live = false;
+    const ac = new AbortController();
+    this.aborts.push(ac);
+    while (!this.stopped) {
+      const qs = new URLSearchParams({ table: this.table, offset, ...this.params });
+      if (handle) qs.set("handle", handle);
+      if (live) qs.set("live", "true");
+      let body: { headers: { control?: string; operation?: string }; value?: Row }[];
+      let res: Response;
+      try {
+        res = await fetch(`${this.baseUrl}/v1/shape?${qs}`, { signal: ac.signal });
+        body = (await res.json()) as typeof body;
+      } catch {
+        if (this.stopped) return;
+        await new Promise((r) => setTimeout(r, 100));
+        continue;
+      }
+      const now = Date.now();
+      if (res.status === 409) {
+        offset = "-1";
+        handle = null;
+        live = false;
+        continue;
+      }
+      handle = res.headers.get("electric-handle") ?? handle;
+      offset = res.headers.get("electric-offset") ?? offset;
+      for (const m of body) {
+        if (m.headers.operation === "insert" && m.value) {
+          if (live) this.latencies.push(now - this.sentAt(m.value));
+          this.counts[idx]!++;
+        }
+        if (m.headers.control === "up-to-date" && !live) {
+          live = true;
+          ready();
+        }
+      }
+    }
+  }
+
+  async waitForRows(minRows: number, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.counts.some((c) => c < minRows)) {
+      if (Date.now() > deadline) throw new Error(`followers stuck at ${this.counts.join(",")} / ${minRows} rows`);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    for (const a of this.aborts) a.abort();
+    await Promise.allSettled(this.loops);
+  }
+}
