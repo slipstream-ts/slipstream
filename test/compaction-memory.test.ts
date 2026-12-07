@@ -100,6 +100,13 @@ describe("auto-compaction on shapes larger than the threshold", () => {
     assert.ok(compactions >= 1, `expected at least one compaction, got ${compactions}`);
     assert.ok(compactions <= 3, `expected at most 3 compactions, got ${compactions}`);
     assert.equal(readAll(store, shape.handle).size, 300);
+    // Auto-compaction runs inside applyTransaction. If it ever fails there (for example
+    // by opening a nested SQLite transaction), the shape is isolated with a 409.
+    assert.equal(shape.isInvalidated, false, "auto-compaction invalidated the shape");
+    assert.ok(
+      shape.totalEntryCount < 300 + 200,
+      `log was not compacted (${shape.totalEntryCount} entries)`
+    );
   });
 });
 
