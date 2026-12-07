@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`electric-ts` is a zero-runtime-dependency TypeScript/Node 24+ (and Bun) re-implementation of ElectricSQL's v1 HTTP Shape Sync Engine (`alec-watts/electric-ts`).
+`electric-ts` is a zero-runtime-dependency TypeScript/Node 24+ (and Bun) re-implementation of ElectricSQL's v1 HTTP Shape Sync Engine (`WattsBros/electric-ts`).
 
 ## Product Direction & Non-Negotiables
 - **Performance parity** with upstream Elixir ElectricSQL on **as small a machine as possible** (low RAM/CPU footprint, cheap single-node VPS / tiny containers).
