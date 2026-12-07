@@ -40,6 +40,7 @@ import {
   baseCorsHeaders,
   buildShapeResponseHeaders,
   computeNextLiveCursor,
+  parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
 } from "./headers.ts";
 import {
@@ -64,6 +65,7 @@ export interface ElectricHttpHandlerOptions {
   secret?: string;
   isHealthy?: () => boolean;
   auth?: ElectricAuthConfig | NormalizedElectricAuth;
+  corsOrigin?: string | readonly string[];
   authorizeRequest?: (
     req: Request,
     def: ShapeDefinition
@@ -87,13 +89,51 @@ export function createElectricHttpHandler(
     : undefined;
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
   const sendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
+  const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
   const { shapeManager } = options;
 
+  function applyCors(response: Response, requestOrigin: string | null): Response {
+    if (!allowedCorsOrigins) return response;
+    const cors = baseCorsHeaders(requestOrigin, allowedCorsOrigins);
+    const headers = new Headers(response.headers);
+    headers.delete("access-control-allow-origin");
+    headers.delete("access-control-allow-credentials");
+    for (const [k, v] of Object.entries(cors)) {
+      if (k === "vary") {
+        const existing = headers.get("vary");
+        if (!existing) {
+          headers.set("vary", v);
+        } else if (!existing.toLowerCase().includes("origin")) {
+          headers.set("vary", `${existing}, ${v}`);
+        }
+      } else {
+        headers.set(k, v);
+      }
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+
   return async function handleRequest(request: Request): Promise<Response> {
+    const requestOrigin = request.headers.get("origin");
+    const response = await handleRequestInner(request, requestOrigin);
+    return applyCors(response, requestOrigin);
+  };
+
+  async function handleRequestInner(
+    request: Request,
+    requestOrigin: string | null
+  ): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: baseCorsHeaders() });
+      return new Response(null, {
+        status: 204,
+        headers: baseCorsHeaders(requestOrigin, allowedCorsOrigins),
+      });
     }
 
     if (normalizedAuth?.onRequest) {

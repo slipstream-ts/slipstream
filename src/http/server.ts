@@ -6,7 +6,7 @@ import http from "node:http";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { ShapeManager } from "../engine/shape-manager.ts";
-import { baseCorsHeaders } from "./headers.ts";
+import { baseCorsHeaders, parseCorsOrigins } from "./headers.ts";
 import {
   PublicationManager,
 } from "../pg/publication-manager.ts";
@@ -64,6 +64,7 @@ export interface ElectricServerConfig {
   autoCompactKeepTail?: number;
   auth?: ElectricAuthConfig;
   authFile?: string;
+  corsOrigin?: string | readonly string[];
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
 }
 
@@ -207,6 +208,7 @@ export async function startElectricServer(
     secret: config.secret,
     isHealthy: () => replicationConnected,
     auth: resolvedAuth,
+    corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
   });
 
@@ -240,14 +242,16 @@ export async function startElectricServer(
   }
 
   const gzipAsync = promisify(zlib.gzip);
-  const corsHeaders = baseCorsHeaders();
+  const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
 
   const activeSockets = new Set<import("node:net").Socket>();
   const nodeServer = http.createServer(async (req, res) => {
     try {
+      const reqOrigin =
+        typeof req.headers.origin === "string" ? req.headers.origin : null;
       // Zero-allocation fast paths for CORS preflight & health probes
       if (req.method === "OPTIONS") {
-        res.writeHead(204, corsHeaders);
+        res.writeHead(204, baseCorsHeaders(reqOrigin, allowedCorsOrigins));
         res.end();
         return;
       }
@@ -260,7 +264,7 @@ export async function startElectricServer(
           ? '{"status":"active"}'
           : '{"status":"starting"}';
         res.writeHead(replicationConnected ? 200 : 503, {
-          ...corsHeaders,
+          ...baseCorsHeaders(reqOrigin, allowedCorsOrigins),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(Buffer.byteLength(body)),
         });

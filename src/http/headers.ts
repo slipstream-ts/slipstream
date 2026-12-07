@@ -23,14 +23,39 @@ export const EXPOSED_ELECTRIC_HEADERS = [
   ELECTRIC_HAS_DATA_HEADER,
 ].join(", ");
 
-export function baseCorsHeaders(): Record<string, string> {
-  return {
-    "access-control-allow-origin": "*",
+export function parseCorsOrigins(
+  input?: string | readonly string[]
+): string[] | undefined {
+  if (!input) return undefined;
+  const list = (Array.isArray(input) ? input : input.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (list.length === 0 || list.includes("*")) return undefined;
+  return list;
+}
+
+export function baseCorsHeaders(
+  requestOrigin?: string | null,
+  allowedOrigins?: readonly string[]
+): Record<string, string> {
+  const base: Record<string, string> = {
     "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
     "access-control-allow-headers":
       "Content-Type, Authorization, If-None-Match",
     "access-control-expose-headers": EXPOSED_ELECTRIC_HEADERS,
   };
+
+  if (!allowedOrigins || allowedOrigins.length === 0) {
+    base["access-control-allow-origin"] = "*";
+    return base;
+  }
+
+  base["vary"] = "Origin";
+  if (requestOrigin && allowedOrigins.includes(requestOrigin)) {
+    base["access-control-allow-origin"] = requestOrigin;
+    base["access-control-allow-credentials"] = "true";
+  }
+  return base;
 }
 
 /**

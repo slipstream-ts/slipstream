@@ -292,4 +292,53 @@ export default defineAuth(async ({ request }) => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("restricts CORS origins and enables credentials when corsOrigin is configured", async () => {
+    const server = await startElectricServer({
+      listenHttp: false,
+      corsOrigin: "https://app.example.com, http://localhost:3000",
+      auth: defineAuth(async () => ({})),
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          return {
+            relation: todosRel,
+            lsn: 700n,
+            rows: seedRows,
+          };
+        },
+      },
+    });
+
+    try {
+      const allowed = await server.handler(
+        new Request(`${server.url}/v1/shape?table=todos&offset=-1`, {
+          headers: { origin: "https://app.example.com" },
+        })
+      );
+      assert.equal(allowed.status, 200);
+      assert.equal(
+        allowed.headers.get("access-control-allow-origin"),
+        "https://app.example.com"
+      );
+      assert.equal(
+        allowed.headers.get("access-control-allow-credentials"),
+        "true"
+      );
+      assert.ok(allowed.headers.get("vary")?.includes("Origin"));
+
+      const disallowed = await server.handler(
+        new Request(`${server.url}/v1/shape?table=todos&offset=-1`, {
+          headers: { origin: "https://evil.example.com" },
+        })
+      );
+      assert.equal(disallowed.headers.get("access-control-allow-origin"), null);
+      assert.equal(
+        disallowed.headers.get("access-control-allow-credentials"),
+        null
+      );
+      assert.ok(disallowed.headers.get("vary")?.includes("Origin"));
+    } finally {
+      await server.stop();
+    }
+  });
 });
