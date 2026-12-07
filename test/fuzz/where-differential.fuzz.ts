@@ -28,6 +28,34 @@ import {
 
 const pgOk = await probeLivePostgres();
 
+const FUZZ_DB = "electric_fuzz_c";
+
+/**
+ * Comparisons between two literals/params (e.g. `'_' > $1`) use the DATABASE's default
+ * collation, not the column's. Official postgres images default to en_US.utf8, where JS
+ * code-unit order disagrees (tracked in #17), so run the oracle in a dedicated database with
+ * the "C" collation. Column collation can still be varied with FUZZ_TEXT_COLLATION.
+ */
+async function cCollationDatabaseUrl(): Promise<string> {
+  const admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+  await admin.connect();
+  try {
+    const [res] = await admin.query(`SELECT 1 FROM pg_database WHERE datname = '${FUZZ_DB}'`);
+    if (res!.rows.length === 0) {
+      await admin
+        .query(`CREATE DATABASE ${FUZZ_DB} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`)
+        .catch((err: Error) => {
+          if (!/already exists/.test(err.message)) throw err; // a concurrent run created it
+        });
+    }
+  } finally {
+    await admin.close().catch(() => {});
+  }
+  const url = new URL(LIVE_PG_URL);
+  url.pathname = `/${FUZZ_DB}`;
+  return url.toString();
+}
+
 /**
  * Operator families with known, tracked divergences from Postgres. Set FUZZ_WHERE_ALL=1 to
  * include them (e.g. when working on the evaluator).
@@ -60,7 +88,7 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
 
   before(async () => {
     console.log(`[where-differential] FUZZ_SEED=${seed}`);
-    pg = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    pg = PostgresWireClient.fromUrl(await cCollationDatabaseUrl(), false);
     await pg.connect();
     await pg.query(`CREATE SCHEMA "${schema}"`);
     await pg.query(
