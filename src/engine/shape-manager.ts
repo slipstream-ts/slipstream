@@ -369,9 +369,11 @@ export class ShapeManager {
 
     const walBuffer: CommittedTransaction[] = [];
     this.inFlightWalBuffers.add(walBuffer);
+    let instance: ShapeInstance | undefined;
+    let bucket: TableRoutingBucket | undefined;
 
     try {
-      const instance = new ShapeInstance({
+      instance = new ShapeInstance({
         handle,
         shapeKey,
         definition: def,
@@ -392,7 +394,7 @@ export class ShapeManager {
       }
 
       const tableKey = `${def.schema}.${def.table}`;
-      const bucket = this.ensureTableBucket(tableKey);
+      bucket = this.ensureTableBucket(tableKey);
       this.bindRowMembershipCallback(bucket, instance);
 
       if (this.snapshotProvider.queryTableSnapshotStream) {
@@ -557,7 +559,9 @@ export class ShapeManager {
 
       return instance;
     } catch (err) {
-      this.unregisterShapeRouting(bucket, instance);
+      if (bucket && instance) {
+        this.unregisterShapeRouting(bucket, instance);
+      }
       this.store.deleteShape(handle);
       if (this.publicationManager) {
         await this.publicationManager.removeShape(handle).catch(() => {});
