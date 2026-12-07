@@ -55,13 +55,8 @@ function mutate(rng: Rng, s: string): string {
   return out;
 }
 
-/**
- * Known gap (tracked): unsupported function names compile and only throw at evaluation time,
- * which on the snapshot path crashes the server. Remove from this list once compile-time
- * validation lands. FUZZ_WHERE_ALL=1 enforces everything.
- */
-const KNOWN_ERROR_KINDS =
-  process.env.FUZZ_WHERE_ALL === "1" ? [] : ["eval Error: Unsupported SQL function in WHERE clause: <fn>"];
+/** Error kinds tolerated while a tracked gap is open (none right now). */
+const KNOWN_ERROR_KINDS: string[] = [];
 
 describe("WHERE parser robustness fuzz", () => {
   it("mutated clauses compile or throw SqlSyntaxError, and compiled ones never throw on eval", () => {

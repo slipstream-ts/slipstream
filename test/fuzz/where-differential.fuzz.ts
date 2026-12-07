@@ -37,7 +37,6 @@ export const KNOWN_DIVERGENCES: Partial<GenFeatures> = {
   floatSpecials: false,
   hugeIntegers: false,
   numericArithmetic: false,
-  unicodeText: false,
 };
 
 /** FUZZ_WHERE_ENABLE=unicodeText,hugeIntegers turns individual known divergences back on. */

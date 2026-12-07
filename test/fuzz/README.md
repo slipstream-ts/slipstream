@@ -12,7 +12,7 @@ FUZZ_TEXT_COLLATION=en-US-x-icu npm run test:fuzz # fuzz text ops under a lingui
 | Suite | Needs PG | What it checks |
 | --- | --- | --- |
 | `where-differential.fuzz.ts` | yes | Random rows + random WHERE clauses; Postgres (`SELECT id ... WHERE`) is the oracle and the evaluator must select exactly the same rows. |
-| `where-parser.fuzz.ts` | no | Mutated/garbage clauses compile or throw `SqlSyntaxError` (never a 500/crash); 3-valued-logic laws (double negation, commutativity, De Morgan, `IS TRUE/FALSE/UNKNOWN` partition). |
+| `where-parser.fuzz.ts` | no | Mutated/garbage clauses compile or throw `SqlSyntaxError` (never a 500/crash; this is how the `left()` server crash was found); 3-valued-logic laws (double negation, commutativity, De Morgan, `IS TRUE/FALSE/UNKNOWN` partition). |
 | `pgoutput.fuzz.ts` | no | Encode/decode round trip, truncated/bit-flipped/random frames never hang or over-allocate, assembler emits one ordered transaction per COMMIT. |
 
 Files are named `*.fuzz.ts` so the default `npm test` / `bun test` runs stay fast.

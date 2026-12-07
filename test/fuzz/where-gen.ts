@@ -88,7 +88,9 @@ export function fuzzRelation(schema: string, table: string, oid = 424242): Relat
 }
 
 const TEXT_ALPHABET = "aAbBzZ09 _%-";
-const UNICODE_TEXT_ALPHABET = "aAbBzZ09 _%-é\t🙂";
+// No accented letters: whether upper('é') folds depends on the column collation ("C" only folds
+// ASCII), so it isn't a stable oracle. Emoji (surrogate pairs) and tabs are collation-neutral.
+const UNICODE_TEXT_ALPHABET = "aAbBzZ09 _%-\t🙂";
 const TAG_WORDS = ["red", "green", "blue", "x", "Y", ""];
 
 function sqlQuote(s: string): string {
