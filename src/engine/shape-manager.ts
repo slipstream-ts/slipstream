@@ -54,6 +54,10 @@ export interface ShapeManagerOptions {
   stackId?: string;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  /** Evict shapes unused for at least this many milliseconds (optional; disabled when unset or <= 0) */
+  shapeTtlMs?: number;
+  /** Maximum number of active shapes to retain; oldest unused shapes are evicted LRU (optional; disabled when unset or <= 0) */
+  maxShapes?: number;
   onShapeError?: (handle: string, error: Error) => void;
 }
 
@@ -66,12 +70,15 @@ export class ShapeManager {
   private readonly stackId: string;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
+  private readonly shapeTtlMs: number;
+  private readonly maxShapes: number;
   private readonly onShapeError?: (handle: string, error: Error) => void;
 
   public readonly partitions = new PartitionRegistry();
 
   private readonly byHandle = new Map<string, ShapeInstance>();
   private readonly activeByShapeKey = new Map<string, ShapeInstance>();
+  private readonly lastAccessedAt = new Map<string, number>();
   private readonly inFlightByShapeKey = new Map<string, Promise<ShapeInstance>>();
   private readonly tableRouters = new Map<string, TableRoutingBucket>();
   private readonly shapeRoutingMeta = new WeakMap<
@@ -95,6 +102,8 @@ export class ShapeManager {
     this.stackId = options.stackId ?? "electric-ts";
     this.autoCompactThreshold = options.autoCompactThreshold ?? 10_000;
     this.autoCompactKeepTail = options.autoCompactKeepTail ?? 500;
+    this.shapeTtlMs = options.shapeTtlMs ?? 0;
+    this.maxShapes = options.maxShapes ?? 0;
     this.onShapeError = options.onShapeError;
     this.globalLastProcessedLsn = this.store.getLastAppliedLsn();
     this.rehydratePersistedShapes();
@@ -175,6 +184,7 @@ export class ShapeManager {
         this.registerShapeRouting(bucket, instance);
         this.byHandle.set(handle, instance);
         this.activeByShapeKey.set(meta.shapeKey, instance);
+        this.touchShape(handle, meta.createdAtMs);
       }
     }
   }
@@ -214,14 +224,28 @@ export class ShapeManager {
     };
   }
 
+  touchShape(handle: string, nowMs = Date.now()): void {
+    if (!this.byHandle.has(handle)) return;
+    this.lastAccessedAt.delete(handle);
+    this.lastAccessedAt.set(handle, nowMs);
+  }
+
   getShapeByHandle(handle: string): ShapeInstance | undefined {
-    return this.byHandle.get(handle);
+    const inst = this.byHandle.get(handle);
+    if (inst) {
+      this.touchShape(handle);
+    }
+    return inst;
   }
 
   getActiveShapeByDefinition(def: ShapeDefinition): ShapeInstance | undefined {
     const key = computeShapeKey(def);
     const inst = this.activeByShapeKey.get(key);
-    return inst && !inst.isInvalidated ? inst : undefined;
+    if (inst && !inst.isInvalidated) {
+      this.touchShape(inst.handle);
+      return inst;
+    }
+    return undefined;
   }
 
   /**
@@ -551,6 +575,10 @@ export class ShapeManager {
       this.registerShapeRouting(bucket, instance);
       this.byHandle.set(handle, instance);
       this.activeByShapeKey.set(shapeKey, instance);
+      this.touchShape(handle);
+      if (this.maxShapes > 0 && this.byHandle.size > this.maxShapes) {
+        this.evictStaleShapes();
+      }
 
       return instance;
     } catch (err) {
@@ -767,8 +795,48 @@ export class ShapeManager {
     if (!instance) return false;
 
     this.invalidateShapeInstance(instance, null);
+    this.byHandle.delete(instance.handle);
+    this.lastAccessedAt.delete(instance.handle);
     this.store.deleteShape(instance.handle);
     return true;
+  }
+
+  /**
+   * Evicts shapes that have exceeded `shapeTtlMs` or exceed `maxShapes` (LRU order).
+   * Shapes currently referenced as subquery dependencies by active child shapes are skipped.
+   */
+  evictStaleShapes(nowMs = Date.now()): string[] {
+    const evicted: string[] = [];
+    if (this.shapeTtlMs <= 0 && this.maxShapes <= 0) {
+      return evicted;
+    }
+
+    const canEvict = (handle: string): boolean => {
+      const children = this.dependentChildren.get(handle);
+      return !children || children.size === 0;
+    };
+
+    if (this.shapeTtlMs > 0) {
+      for (const [handle, lastAccess] of Array.from(this.lastAccessedAt.entries())) {
+        if (nowMs - lastAccess < this.shapeTtlMs) break;
+        if (!canEvict(handle)) continue;
+        if (this.deleteShape({ handle })) {
+          evicted.push(handle);
+        }
+      }
+    }
+
+    if (this.maxShapes > 0 && this.byHandle.size > this.maxShapes) {
+      for (const handle of Array.from(this.lastAccessedAt.keys())) {
+        if (this.byHandle.size <= this.maxShapes) break;
+        if (!canEvict(handle)) continue;
+        if (this.deleteShape({ handle })) {
+          evicted.push(handle);
+        }
+      }
+    }
+
+    return evicted;
   }
 
   compactAll(options?: CompactionOptions): void {

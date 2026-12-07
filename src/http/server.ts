@@ -56,6 +56,8 @@ export interface ElectricServerConfig {
   sseHeartbeatIntervalMs?: number;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  shapeTtlMs?: number;
+  maxShapes?: number;
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
 }
 
@@ -132,6 +134,17 @@ export async function startElectricServer(
       ? Number(process.env.ELECTRIC_CACHE_STALE_AGE)
       : undefined);
 
+  const shapeTtlMs =
+    config.shapeTtlMs ??
+    (process.env.ELECTRIC_SHAPE_TTL_SECONDS
+      ? Number(process.env.ELECTRIC_SHAPE_TTL_SECONDS) * 1000
+      : undefined);
+  const maxShapes =
+    config.maxShapes ??
+    (process.env.ELECTRIC_MAX_SHAPES
+      ? Number(process.env.ELECTRIC_MAX_SHAPES)
+      : undefined);
+
   const shapeManager = new ShapeManager({
     store,
     snapshotProvider,
@@ -141,8 +154,18 @@ export async function startElectricServer(
     stackId: config.stackId,
     autoCompactThreshold: config.autoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
+    shapeTtlMs,
+    maxShapes,
     onShapeError: config.onShapeError,
   });
+
+  if (shapeTtlMs && shapeTtlMs > 0) {
+    const sweepMs = Math.min(Math.max(Math.floor(shapeTtlMs / 4), 1000), 60_000);
+    const timer = setInterval(() => {
+      shapeManager.evictStaleShapes();
+    }, sweepMs);
+    timer.unref?.();
+  }
 
   let replicationConnected = !config.databaseUrl;
   const abortController = new AbortController();
