@@ -62,6 +62,12 @@ export interface ElectricShapeAuthTransform {
   columns?: string[];
   /** Override replica mode (`"default"` | `"full"`) */
   replica?: ReplicaMode;
+  /**
+   * Override `Cache-Control` visibility for this shape response:
+   * - `"private"` (default when `electric.auth.ts` is active): prevents cross-user CDN caching
+   * - `"public"`: emits upstream Electric's CDN-friendly `public, max-age=..., stale-while-revalidate=...` headers
+   */
+  cache?: "private" | "public";
   /** Extra HTTP headers to attach to the `/v1/shape` response */
   headers?: Record<string, string>;
 }

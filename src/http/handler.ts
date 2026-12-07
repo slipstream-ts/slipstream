@@ -88,7 +88,7 @@ export function createElectricHttpHandler(
     ? normalizeElectricAuth(options.auth as ElectricAuthConfig)
     : undefined;
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
-  const sendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
+  const defaultSendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
   const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
   const { shapeManager } = options;
 
@@ -127,6 +127,7 @@ export function createElectricHttpHandler(
     request: Request,
     requestOrigin: string | null
   ): Promise<Response> {
+    let sendCacheHeaders = defaultSendCacheHeaders;
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
@@ -326,6 +327,9 @@ export function createElectricHttpHandler(
             );
           }
           throw err;
+        }
+        if (authResult.cache !== undefined) {
+          sendCacheHeaders = authResult.cache === "public";
         }
         extraAuthHeaders = authResult.headers;
       }

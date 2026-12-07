@@ -123,9 +123,10 @@ Your `shape(ctx)` function receives `{ request, url, method, shape, subset, hasV
 - **`Response`** — custom HTTP response (e.g. `401` / `403` / `429`), with CORS headers added automatically if omitted.
 - **`false`** — shorthand for `403 Forbidden`.
 - **`void` / `true`** — allow the client's requested shape unchanged.
-- **`{ schema?, table?, where?, params?, andWhere?, columns?, replica?, headers? }`** — rewrite or scope the shape before `ShapeManager` resolves it:
+- **`{ schema?, table?, where?, params?, andWhere?, columns?, replica?, cache?, headers? }`** — rewrite or scope the shape before `ShapeManager` resolves it:
   - Use **`andWhere: { sql, params }`** to enforce a tenant filter while still letting the client pass its own `where` filter.
   - Use **`where` + `params`** to ignore and replace any client-supplied `where` clause completely.
+  - Use **`cache: "public"`** for public/shared tables to emit upstream Electric's CDN-friendly `Cache-Control: public, max-age=..., stale-while-revalidate=...` headers (defaults to `"private"`).
 
 Need custom HTTP routes (e.g. webhooks) or custom `DELETE /v1/shape` auth? Pass a config object to `defineAuth`:
 

@@ -341,4 +341,38 @@ export default defineAuth(async ({ request }) => {
       await server.stop();
     }
   });
+
+  it("allows opting into public CDN Cache-Control per shape with `cache: 'public'`", async () => {
+    const server = await startElectricServer({
+      listenHttp: false,
+      auth: defineAuth(async ({ shape }) => {
+        if (shape.table === "todos") {
+          return { cache: "public" };
+        }
+        return {};
+      }),
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          return {
+            relation: todosRel,
+            lsn: 800n,
+            rows: seedRows,
+          };
+        },
+      },
+    });
+
+    try {
+      const res = await server.handler(
+        new Request(`${server.url}/v1/shape?table=todos&offset=-1`)
+      );
+      assert.equal(res.status, 200);
+      assert.ok(
+        res.headers.get("cache-control")?.includes("public"),
+        `Expected public Cache-Control, got: ${res.headers.get("cache-control")}`
+      );
+    } finally {
+      await server.stop();
+    }
+  });
 });
