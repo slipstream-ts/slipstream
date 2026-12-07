@@ -508,11 +508,13 @@ async function ensureSlotCanResume(
     throw new Error(describeSlotCheck(check, opts.slotName));
   }
 
-  const dropped = opts.shapeManager.resetAllShapes();
+  // Fix the new stream position first, then reset. Snapshots that start after the
+  // reset are taken after the new slot exists; ones already in flight are retaken.
   const consistentPoint =
     check.kind === "gap"
       ? check.confirmedFlushLsn
       : await recreateReplicationSlot(client, opts.slotName);
+  const dropped = opts.shapeManager.resetAllShapes();
   opts.store.setLastAppliedLsn(consistentPoint);
   console.error(
     JSON.stringify({

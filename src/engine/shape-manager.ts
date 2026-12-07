@@ -73,6 +73,11 @@ export class ShapeManager {
   private readonly byHandle = new Map<string, ShapeInstance>();
   private readonly activeByShapeKey = new Map<string, ShapeInstance>();
   private readonly inFlightByShapeKey = new Map<string, Promise<ShapeInstance>>();
+  /**
+   * Bumped by `resetAllShapes()`. A snapshot that started under an older epoch may
+   * predate the replication stream's new starting point, so it is thrown away.
+   */
+  private resetEpoch = 0;
   private readonly tableRouters = new Map<string, TableRoutingBucket>();
   private readonly shapeRoutingMeta = new WeakMap<
     ShapeInstance,
@@ -287,7 +292,7 @@ export class ShapeManager {
       return inflight;
     }
 
-    const creationPromise = this.createShapeInternal(shapeKey, def);
+    const creationPromise = this.createShapeAcrossResets(shapeKey, def);
     this.inFlightByShapeKey.set(shapeKey, creationPromise);
     try {
       return await creationPromise;
@@ -296,10 +301,25 @@ export class ShapeManager {
     }
   }
 
+  /** Retries creation when `resetAllShapes()` ran while the snapshot was in flight. */
+  private async createShapeAcrossResets(
+    shapeKey: string,
+    def: ShapeDefinition
+  ): Promise<ShapeInstance> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.createShapeInternal(shapeKey, def);
+      } catch (err) {
+        if (!(err instanceof SnapshotSupersededError) || attempt >= 3) throw err;
+      }
+    }
+  }
+
   private async createShapeInternal(
     shapeKey: string,
     def: ShapeDefinition
   ): Promise<ShapeInstance> {
+    const epoch = this.resetEpoch;
     const handle = `${Date.now()}-${randomUUID().slice(0, 12)}`;
 
     // 1. Initialize any subquery dependency Shapes first so their value sets & handles are ready
@@ -548,6 +568,11 @@ export class ShapeManager {
         instance.applyChanges(bufferedTx, expandedChanges);
       }
 
+      if (epoch !== this.resetEpoch) {
+        this.store.deleteShape(handle);
+        throw new SnapshotSupersededError();
+      }
+
       this.registerShapeRouting(bucket, instance);
       this.byHandle.set(handle, instance);
       this.activeByShapeKey.set(shapeKey, instance);
@@ -775,9 +800,12 @@ export class ShapeManager {
    * Drops every shape, in memory and in the store. Live and future requests for the
    * old handles get `409 must-refetch`, and clients start over with a new snapshot.
    * Used when the replication stream can no longer continue from where the stored
-   * shape logs stopped (lost, dropped or recreated slot).
+   * shape logs stopped (lost, dropped or recreated slot). Call it only once the
+   * new stream position is fixed: snapshots still in flight are discarded and
+   * retaken, so every shape created afterwards starts after that position.
    */
   resetAllShapes(): number {
+    this.resetEpoch++;
     let count = 0;
     for (const shape of Array.from(this.byHandle.values())) {
       if (!shape.isInvalidated) {
@@ -1016,5 +1044,12 @@ export class ShapeManager {
     }
 
     return out;
+  }
+}
+
+/** A snapshot was taken before `resetAllShapes()` and can no longer be trusted. */
+class SnapshotSupersededError extends Error {
+  constructor() {
+    super("shape snapshot superseded by a replication reset");
   }
 }
