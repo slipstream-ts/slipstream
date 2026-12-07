@@ -173,13 +173,17 @@ describe("pgoutput decoder fuzz", () => {
       }
       withRepro("pgoutput corrupt", seed, i, () => `frame=[${Array.from(frame).join(",")}]`, () => {
         const t0 = performance.now();
+        let msg: PgOutputMessage | null = null;
         try {
-          const msg = decodePgOutputMessage(frame);
+          msg = decodePgOutputMessage(frame);
+        } catch (err) {
+          assert.ok(err instanceof Error, `threw a non-Error: ${String(err)}`);
+        }
+        // Validate successful decodes outside the catch so a malformed result can't be swallowed.
+        if (msg) {
           assert.equal(typeof msg.tag, "string");
           // Tuples decoded from a frame can never claim more columns than bytes in the frame.
           if ("newTuple" in msg && msg.newTuple) assert.ok(msg.newTuple.length <= frame.length);
-        } catch (err) {
-          assert.ok(err instanceof Error, `threw a non-Error: ${String(err)}`);
         }
         assert.ok(performance.now() - t0 < 250, "decoder took >250ms on a tiny frame");
       });

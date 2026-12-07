@@ -262,6 +262,10 @@ if (a.out) {
 
 if (a.check) {
   const failures: string[] = [];
+  // The workload itself must have happened, or "converged" proves nothing.
+  if (r.writeErrors > 0) failures.push(`${r.writeErrors} writer transactions failed`);
+  if (r.achievedTxPerSec < RATE * 0.5) failures.push(`writer reached only ${r.achievedTxPerSec.toFixed(1)} of ${RATE} tx/s`);
+  if (r.latencyMs.samples === 0 || !Number.isFinite(r.latencyMs.p99)) failures.push("no live changes were delivered to clients");
   if (!r.converged) failures.push(`${r.notConvergedClients} clients did not converge`);
   if (r.anomalies.duplicateInserts || r.anomalies.orphanChanges || r.anomalies.mustRefetch)
     failures.push(`protocol anomalies ${JSON.stringify(r.anomalies)}`);

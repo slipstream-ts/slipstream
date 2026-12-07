@@ -37,7 +37,8 @@ export function judge(b: MetricSummary | undefined, h: MetricSummary | undefined
   if (b && !h) return { verdict: "gone", delta: NaN };
   const bm = b!.median;
   const hm = h!.median;
-  const delta = bm === 0 ? 0 : (hm - bm) / Math.abs(bm);
+  // From a zero baseline any change is unbounded (e.g. 0ms -> 10ms latency), not "+0%".
+  const delta = bm === 0 ? (hm === 0 ? 0 : Math.sign(hm) * Infinity) : (hm - bm) / Math.abs(bm);
   const noise = 3 * Math.hypot(b!.rmad, h!.rmad);
   const overlap = h!.min <= b!.max && b!.min <= h!.max;
   if (Math.abs(delta) <= Math.max(thr, noise) || overlap) return { verdict: "same", delta };
@@ -80,7 +81,7 @@ for (const sc of scenarios) {
     if (verdict === "regressed") regressions++;
     const unit = (h ?? b)!.unit;
     lines.push(
-      `| ${icon[verdict]} | ${sc} | ${name} (${unit}) | ${b ? fmt(b.median) : "-"} | ${h ? fmt(h.median) : "-"} | ${Number.isNaN(delta) ? "" : `${delta >= 0 ? "+" : ""}${(delta * 100).toFixed(1)}%`} |`
+      `| ${icon[verdict]} | ${sc} | ${name} (${unit}) | ${b ? fmt(b.median) : "-"} | ${h ? fmt(h.median) : "-"} | ${Number.isNaN(delta) ? "" : !Number.isFinite(delta) ? (delta > 0 ? "+∞" : "-∞") : `${delta >= 0 ? "+" : ""}${(delta * 100).toFixed(1)}%`} |`
     );
   }
 }

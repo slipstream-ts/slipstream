@@ -71,7 +71,7 @@ describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () 
   // transaction (issue #5, branch ian/batch-wal-commit-writes). Drop `todo` once that merges.
   it("clients converge after repeated crashes, keeping their shape handles", {
     todo: process.env.FAULT_STRICT === "1" ? false : "duplicate delivery after crash until #5 (atomic per-commit SQLite writes) merges",
-  }, async () => {
+  }, async (t) => {
     const followers = [
       new ShapeFollower(server.url, table).start(),
       new ShapeFollower(server.url, table, { where: "grp IN (0, 2)" }).start(),
@@ -80,6 +80,8 @@ describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () 
     const handlesBefore = followers.map((f) => f.handle);
 
     const writer = new RandomWriter(LIVE_PG_URL, table, { idSpace: 400, pauseMs: 2 }).start();
+    // Stop the never-give-up followers even if a later step throws.
+    t.after(() => Promise.all(followers.map((f) => f.stop())));
     try {
       for (let i = 0; i < CRASHES; i++) {
         await sleep(400 + Math.random() * 1200);
@@ -121,7 +123,7 @@ describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () 
     assert.ok(writer.committedTx > 50, "writer made progress");
   });
 
-  it("a shape whose initial snapshot was interrupted by a crash is served correctly after restart", async () => {
+  it("a shape whose initial snapshot was interrupted by a crash is served correctly after restart", async (t) => {
     const big = `${table}_big`;
     await admin.query(`CREATE TABLE ${big} (id int PRIMARY KEY, grp int, val text, n int)`);
     try {
@@ -138,6 +140,7 @@ describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () 
       await server.start();
 
       const follower = new ShapeFollower(server.url, big).start();
+      t.after(() => follower.stop());
       await waitUntil("post-crash snapshot sync", () => follower.lastUpToDateAt > 0, 60_000, 100);
       await follower.stop();
       const expected = await pgRowsById(admin, big);
@@ -148,10 +151,12 @@ describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () 
     }
   });
 
-  it("SIGTERM with open live requests exits promptly and clients resume without refetching", async () => {
+  it("SIGTERM with open live requests exits promptly and clients resume without refetching", async (t) => {
     const followers = Array.from({ length: 5 }, (_, i) =>
       new ShapeFollower(server.url, table, i % 2 ? { where: `grp = ${i % 4}` } : {}).start()
     );
+    // Stop the never-give-up followers even if a later step throws.
+    t.after(() => Promise.all(followers.map((f) => f.stop())));
     await waitUntil("initial sync", () => followers.every((f) => f.lastUpToDateAt > 0), 20_000);
     const handles = followers.map((f) => f.handle);
     await sleep(200); // let everyone park in a live long-poll

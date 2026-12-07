@@ -52,7 +52,15 @@ try {
   }
   const pg = await pgVersion();
   await closePg();
-  const selected = SCENARIOS.filter((s) => (!filter || filter.test(s.name)) && (pg || !s.needsPg));
+  const wanted = SCENARIOS.filter((s) => !filter || filter.test(s.name));
+  const needPg = wanted.filter((s) => s.needsPg);
+  if (!pg && needPg.length > 0) {
+    const msg = `Postgres is not reachable; skipping ${needPg.map((s) => s.name).join(", ")} (set DATABASE_URL / run \`npm run test:setup\`).`;
+    if (process.env.ELECTRIC_TEST_REQUIRE_PG === "1" || process.env.ELECTRIC_TEST_REQUIRE_PG === "true") throw new Error(msg);
+    console.warn(`⚠️  ${msg}`);
+  }
+  const selected = wanted.filter((s) => pg || !s.needsPg);
+  if (selected.length === 0) throw new Error("no benchmark scenarios left to run");
   const collected = sides.map(() => new Map<string, Map<string, Metric[]>>());
 
   for (const sc of selected) {
