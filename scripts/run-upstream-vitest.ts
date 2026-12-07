@@ -2,12 +2,20 @@
  * Starts a live `electric-ts` server + HTTP caching proxy against local PostgreSQL
  * (`DATABASE_URL` or `postgresql://postgres:password@127.0.0.1:5432/electric`) and runs
  * the upstream `@electric-sql/client` Vitest suite (`/tmp/electric-upstream/packages/typescript-client`).
+ *
+ * Fetch the upstream suite first with `npm run test:setup -- --upstream`.
+ * Upstream's test helpers connect to Postgres on `localhost:54321`; this runner
+ * forwards that port to the host and port in `DATABASE_URL`.
  */
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
+import path from "node:path";
 import { startElectricServer } from "../src/http/server.ts";
-import { PostgresWireClient } from "../src/pg/wire.ts";
+import { parsePostgresUrl, PostgresWireClient } from "../src/pg/wire.ts";
+import { UPSTREAM_CLIENT_DIR, UPSTREAM_PG_PORT } from "./upstream-config.ts";
 
 interface CachedEntry {
   status: number;
@@ -272,13 +280,76 @@ async function startProxyCacheServer(originUrl: string, port: number) {
   };
 }
 
+/**
+ * Forwards `127.0.0.1:${UPSTREAM_PG_PORT}` (hard-coded in upstream's test helpers)
+ * to the Postgres server in `DATABASE_URL`. If that port is already in use, it is
+ * assumed to be a Postgres the developer started there themselves.
+ */
+async function startUpstreamPgBridge(
+  dbUrl: string
+): Promise<{ close: () => Promise<void> }> {
+  const { host, port } = parsePostgresUrl(dbUrl);
+  const isLocal = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  if (isLocal && port === UPSTREAM_PG_PORT) {
+    return { close: async () => {} };
+  }
+
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((client) => {
+    const upstream = net.connect(port, host);
+    sockets.add(client);
+    sockets.add(upstream);
+    client.pipe(upstream);
+    upstream.pipe(client);
+    const cleanup = () => {
+      client.destroy();
+      upstream.destroy();
+      sockets.delete(client);
+      sockets.delete(upstream);
+    };
+    client.on("error", cleanup).on("close", cleanup);
+    upstream.on("error", cleanup).on("close", cleanup);
+  });
+
+  const listening = await new Promise<boolean>((resolve, reject) => {
+    server.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EADDRINUSE") resolve(false);
+      else reject(err);
+    });
+    server.listen(UPSTREAM_PG_PORT, "127.0.0.1", () => resolve(true));
+  });
+
+  if (!listening) {
+    console.warn(
+      `Port ${UPSTREAM_PG_PORT} is already in use; assuming it is the test Postgres ` +
+        `(upstream's test helpers connect there).`
+    );
+    return { close: async () => {} };
+  }
+  console.log(
+    `Forwarding 127.0.0.1:${UPSTREAM_PG_PORT} to Postgres at ${host}:${port} for the upstream tests.`
+  );
+  return {
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const s of sockets) s.destroy();
+        server.close(() => resolve());
+      }),
+  };
+}
+
 async function main() {
   const dbUrl =
     process.env.DATABASE_URL ??
     "postgresql://postgres:password@127.0.0.1:5432/electric";
-  const upstreamDir =
-    process.env.UPSTREAM_CLIENT_DIR ??
-    "/tmp/electric-upstream/packages/typescript-client";
+  const upstreamDir = UPSTREAM_CLIENT_DIR;
+  if (!fs.existsSync(path.join(upstreamDir, "node_modules", "vitest", "vitest.mjs"))) {
+    console.error(
+      `\nThe upstream @electric-sql/client suite is not installed at ${upstreamDir}.\n` +
+        `Run: npm run test:setup -- --upstream\n`
+    );
+    process.exit(1);
+  }
   const electricPort = Number(process.env.ELECTRIC_TEST_PORT ?? "3300");
   const proxyPort = Number(process.env.ELECTRIC_PROXY_PORT ?? "3302");
 
@@ -300,6 +371,7 @@ async function main() {
     sseTimeoutMs: 60_000,
   });
 
+  const pgBridge = await startUpstreamPgBridge(dbUrl);
   const proxy = await startProxyCacheServer(
     `http://127.0.0.1:${electricPort}`,
     proxyPort
@@ -324,7 +396,7 @@ async function main() {
           ...process.env,
           ELECTRIC_URL: `http://127.0.0.1:${electricPort}`,
           ELECTRIC_PROXY_CACHE_URL: `http://127.0.0.1:${proxyPort}`,
-          PGPORT: process.env.PGPORT ?? "5432",
+          PGPORT: String(UPSTREAM_PG_PORT),
         },
       });
       child.on("exit", (code) => resolve(code ?? 1));
@@ -332,6 +404,7 @@ async function main() {
   } finally {
     await proxy.close();
     await electric.stop();
+    await pgBridge.close();
 
     const cleanup = PostgresWireClient.fromUrl(dbUrl, false);
     try {
