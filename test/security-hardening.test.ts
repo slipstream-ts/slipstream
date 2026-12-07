@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { startElectricServer } from "../src/http/server.ts";
+import { matchSqlLike } from "../src/where/evaluator.ts";
+import type { RelationInfo } from "../src/types.ts";
+
+const itemsRel: RelationInfo = {
+  oid: 9301,
+  schema: "public",
+  table: "items",
+  replicaIdentity: "d",
+  columns: [
+    {
+      name: "id",
+      typeOid: 23,
+      typeName: "int4",
+      typeMod: -1,
+      isKey: true,
+      pkIndex: 0,
+      notNull: true,
+    },
+    {
+      name: "name",
+      typeOid: 25,
+      typeName: "text",
+      typeMod: -1,
+      isKey: false,
+    },
+  ],
+};
+
+describe("Security hardening", () => {
+  it("evaluates pathological LIKE patterns in linear time (no ReDoS)", () => {
+    const input = "a".repeat(200) + "b";
+    const pattern = "%a".repeat(30) + "%c";
+    const start = performance.now();
+    assert.equal(matchSqlLike(input, pattern, false), false);
+    const elapsedMs = performance.now() - start;
+    assert.ok(
+      elapsedMs < 50,
+      `Expected linear-time LIKE evaluation (<50ms), took ${elapsedMs.toFixed(1)}ms`
+    );
+
+    assert.equal(matchSqlLike("hello_world", "hello\\_world", false), true);
+    assert.equal(matchSqlLike("helloXworld", "hello\\_world", false), false);
+    assert.equal(matchSqlLike("Hello World", "hello%", true), true);
+  });
+
+  it("rejects oversized POST request bodies with 413 Payload Too Large", async () => {
+    const server = await startElectricServer({
+      port: 0,
+      secret: "test_secret",
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          return { relation: itemsRel, lsn: 100n, rows: [] };
+        },
+      },
+    });
+
+    try {
+      const oversizedBody = "a".repeat(1024 * 1024 + 64);
+      const res = await fetch(`${server.url}/v1/shape?table=items&offset=-1`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer test_secret",
+          "content-type": "application/json",
+        },
+        body: oversizedBody,
+      });
+      assert.equal(res.status, 413);
+    } finally {
+      await server.stop();
+    }
+  });
+});

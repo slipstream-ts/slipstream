@@ -766,39 +766,72 @@ function sqlCompare(a: unknown, b: unknown): number {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
-const likeRegexCache = new Map<string, RegExp>();
-
-function compileLikeRegex(pattern: string, caseInsensitive: boolean): RegExp {
-  const cacheKey = `${caseInsensitive ? "i" : "s"}:${pattern}`;
-  const cached = likeRegexCache.get(cacheKey);
-  if (cached) return cached;
-
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (ch === "\\" && i + 1 < pattern.length) {
-      i++;
-      regexStr += escapeRegexChar(pattern[i]!);
-    } else if (ch === "%") {
-      regexStr += "[\\s\\S]*";
-    } else if (ch === "_") {
-      regexStr += "[\\s\\S]";
-    } else {
-      regexStr += escapeRegexChar(ch);
-    }
-  }
-  regexStr += "$";
-
-  const regex = new RegExp(regexStr, caseInsensitive ? "i" : "");
-  if (likeRegexCache.size > 1024) {
-    likeRegexCache.clear();
-  }
-  likeRegexCache.set(cacheKey, regex);
-  return regex;
+interface LikeMatcher {
+  test(input: string): boolean;
 }
 
-function escapeRegexChar(ch: string): string {
-  return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const likeMatcherCache = new Map<string, LikeMatcher>();
+
+/**
+ * Linear-time O(N*M) SQL LIKE / ILIKE matcher (immune to RegExp catastrophic backtracking).
+ */
+export function matchSqlLike(
+  input: string,
+  pattern: string,
+  caseInsensitive: boolean
+): boolean {
+  const s = caseInsensitive ? input.toLowerCase() : input;
+  const p = caseInsensitive ? pattern.toLowerCase() : pattern;
+  let si = 0;
+  let pi = 0;
+  let starPi = -1;
+  let starSi = 0;
+
+  while (si < s.length) {
+    if (pi < p.length && p[pi] === "\\" && pi + 1 < p.length) {
+      if (s[si] === p[pi + 1]) {
+        si++;
+        pi += 2;
+        continue;
+      }
+    } else if (pi < p.length && p[pi] === "%") {
+      starPi = pi;
+      while (pi < p.length && p[pi] === "%") pi++;
+      starSi = si;
+      continue;
+    } else if (pi < p.length && (p[pi] === "_" || p[pi] === s[si])) {
+      si++;
+      pi++;
+      continue;
+    }
+
+    if (starPi !== -1) {
+      starSi++;
+      si = starSi;
+      pi = starPi + 1;
+      while (pi < p.length && p[pi] === "%") pi++;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < p.length && p[pi] === "%") pi++;
+  return pi === p.length;
+}
+
+function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatcher {
+  const cacheKey = `${caseInsensitive ? "i" : "s"}:${pattern}`;
+  const cached = likeMatcherCache.get(cacheKey);
+  if (cached) return cached;
+
+  const matcher: LikeMatcher = {
+    test: (input: string) => matchSqlLike(input, pattern, caseInsensitive),
+  };
+  if (likeMatcherCache.size > 1024) {
+    likeMatcherCache.clear();
+  }
+  likeMatcherCache.set(cacheKey, matcher);
+  return matcher;
 }
 
 function toArrayVal(v: unknown): unknown[] {
