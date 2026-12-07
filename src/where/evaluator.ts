@@ -784,15 +784,19 @@ function compileLikeRegex(pattern: string, caseInsensitive: boolean): RegExp {
     } else if (ch === "%") {
       regexStr += "[\\s\\S]*";
     } else if (ch === "_") {
-      regexStr += "[\\s\\S]";
+      // One code point: a surrogate pair (e.g. an emoji) is a single character to Postgres.
+      // Never stop or start inside a pair, so `__` can't split one emoji in two.
+      regexStr +=
+        "(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]|[^\\uD800-\\uDFFF])";
     } else {
       regexStr += escapeRegexChar(ch);
     }
   }
   regexStr += "$";
 
-  // "u" so `_` / `%` consume whole code points (an emoji is one character to Postgres).
-  const regex = new RegExp(regexStr, caseInsensitive ? "iu" : "u");
+  // No "u" flag: with it, "i" applies full Unicode case folding (ſ ~ s, K ~ k), which
+  // Postgres ILIKE does not. `_` handles surrogate pairs explicitly instead.
+  const regex = new RegExp(regexStr, caseInsensitive ? "i" : "");
   if (likeRegexCache.size > 1024) {
     likeRegexCache.clear();
   }

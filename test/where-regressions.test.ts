@@ -61,5 +61,13 @@ describe("WHERE regressions found by fuzzing", () => {
   it("LIKE _ matches one character even when it is an emoji", () => {
     assert.equal(compileWhereClause("t LIKE 'a_'").evaluate({ id: "1", t: "a🙂" }, rel), true);
     assert.equal(compileWhereClause("t LIKE 'a__'").evaluate({ id: "1", t: "a🙂" }, rel), false);
+    assert.equal(compileWhereClause("t LIKE '%__'").evaluate({ id: "1", t: "🙂" }, rel), false);
+    assert.equal(compileWhereClause("t ILIKE 'A_'").evaluate({ id: "1", t: "a🙂" }, rel), true);
+  });
+
+  it("ILIKE does not apply full Unicode case folding (Postgres treats ſ and s as different)", () => {
+    assert.equal(compileWhereClause("t ILIKE 's'").evaluate({ id: "1", t: "ſ" }, rel), false);
+    assert.equal(compileWhereClause("t ILIKE 'k'").evaluate({ id: "1", t: "\u212A" }, rel), false);
+    assert.equal(compileWhereClause("t ILIKE 'S'").evaluate({ id: "1", t: "s" }, rel), true);
   });
 });
