@@ -24,11 +24,11 @@ import {
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
 import {
-  loadElectricProxyFile,
-  normalizeElectricProxy,
-  type ElectricProxyConfig,
-  type NormalizedElectricProxy,
-} from "./proxy.ts";
+  loadElectricAuthFile,
+  normalizeElectricAuth,
+  type ElectricAuthConfig,
+  type NormalizedElectricAuth,
+} from "./auth.ts";
 
 export interface ElectricServerConfig {
   port?: number;
@@ -62,8 +62,8 @@ export interface ElectricServerConfig {
   sseHeartbeatIntervalMs?: number;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
-  proxy?: ElectricProxyConfig;
-  proxyFile?: string;
+  auth?: ElectricAuthConfig;
+  authFile?: string;
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
 }
 
@@ -188,10 +188,10 @@ export async function startElectricServer(
     });
   }
 
-  const resolvedProxy: NormalizedElectricProxy | undefined = config.proxy
-    ? normalizeElectricProxy(config.proxy)
-    : config.proxyFile
-      ? await loadElectricProxyFile(config.proxyFile)
+  const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
+    ? normalizeElectricAuth(config.auth)
+    : config.authFile
+      ? await loadElectricAuthFile(config.authFile)
       : undefined;
 
   const handler = createElectricHttpHandler({
@@ -206,7 +206,7 @@ export async function startElectricServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isHealthy: () => replicationConnected,
-    proxy: resolvedProxy,
+    auth: resolvedAuth,
     authorizeRequest: config.authorizeRequest,
   });
 
@@ -252,7 +252,7 @@ export async function startElectricServer(
         return;
       }
       if (
-        !resolvedProxy?.onRequest &&
+        !resolvedAuth?.onRequest &&
         req.method === "GET" &&
         (req.url === "/v1/health" || req.url?.startsWith("/v1/health?"))
       ) {

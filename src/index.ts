@@ -25,7 +25,7 @@ export * from "./engine/subquery-tags.ts";
 export * from "./engine/shape-instance.ts";
 export * from "./engine/shape-manager.ts";
 export * from "./http/headers.ts";
-export * from "./http/proxy.ts";
+export * from "./http/auth.ts";
 export * from "./http/handler.ts";
 export * from "./http/server.ts";
 export * from "./client/shape-stream.ts";

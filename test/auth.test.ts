@@ -6,10 +6,10 @@ import { describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import { SHAPE_HANDLE_HEADER } from "../src/http/headers.ts";
 import {
-  defineProxy,
-  discoverProxyFilePath,
+  defineAuth,
+  discoverAuthFilePath,
   shiftSqlPositionalParams,
-} from "../src/http/proxy.ts";
+} from "../src/http/auth.ts";
 import { startElectricServer } from "../src/http/server.ts";
 import {
   isChangeMessage,
@@ -63,7 +63,7 @@ const seedRows = [
   { id: "4", user_id: "user_bob", title: "costs $1", done: "true" },
 ];
 
-describe("In-Process Auth & Row-Scoping Proxy (`electric.proxy.ts`)", () => {
+describe("In-Process Auth & Row Scoping (`electric.auth.ts`)", () => {
   it("shifts SQL positional parameters without touching string literals", () => {
     const shifted = shiftSqlPositionalParams(
       `user_id = $1 AND note != 'keep $1 literal' AND org_id = $2`,
@@ -84,7 +84,7 @@ describe("In-Process Auth & Row-Scoping Proxy (`electric.proxy.ts`)", () => {
     const server = await startElectricServer({
       listenHttp: false,
       secret: "backend_admin_secret",
-      proxy: defineProxy({
+      auth: defineAuth({
         async onRequest(request) {
           const url = new URL(request.url);
           if (url.pathname === "/v1/whoami") {
@@ -168,7 +168,7 @@ describe("In-Process Auth & Row-Scoping Proxy (`electric.proxy.ts`)", () => {
       );
       assert.ok(
         aliceSnap.headers.get("cache-control")?.includes("private"),
-        "Proxy responses should default to private Cache-Control to prevent cross-tenant CDN leaks"
+        "Auth responses should default to private Cache-Control to prevent cross-tenant CDN leaks"
       );
       const aliceHandle = aliceSnap.headers.get(SHAPE_HANDLE_HEADER);
       assert.ok(aliceHandle);
@@ -177,7 +177,7 @@ describe("In-Process Auth & Row-Scoping Proxy (`electric.proxy.ts`)", () => {
       assert.equal(aliceRows.length, 2);
       assert.ok(aliceRows.every((r) => r.user_id === "user_alice"));
 
-      // 5. Client OR filter + $1 parameter combined safely with proxy's `andWhere`
+      // 5. Client OR filter + $1 parameter combined safely with auth's `andWhere`
       const clientWhere = encodeURIComponent(`done = $1 OR title = 'costs $1'`);
       const aliceFiltered = await doFetch(
         `${server.url}/v1/shape?table=todos&offset=-1&where=${clientWhere}&params[1]=false`,
@@ -221,17 +221,17 @@ describe("In-Process Auth & Row-Scoping Proxy (`electric.proxy.ts`)", () => {
     }
   });
 
-  it("auto-discovers and dynamically loads an external `electric.proxy.ts` module", async () => {
-    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-proxy-test-"));
+  it("auto-discovers and dynamically loads an external `electric.auth.ts` module", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-auth-test-"));
     const indexImportHref = pathToFileURL(
       path.resolve(import.meta.dirname, "../src/index.ts")
     ).href;
-    const proxyFilePath = path.join(tmpDir, "electric.proxy.ts");
+    const authFilePath = path.join(tmpDir, "electric.auth.ts");
 
     writeFileSync(
-      proxyFilePath,
-      `import { defineProxy } from ${JSON.stringify(indexImportHref)};
-export default defineProxy(async ({ request }) => {
+      authFilePath,
+      `import { defineAuth } from ${JSON.stringify(indexImportHref)};
+export default defineAuth(async ({ request }) => {
   const userId = request.headers.get("x-user-id");
   if (!userId) {
     return new Response(JSON.stringify({ error: "No x-user-id" }), {
@@ -250,12 +250,12 @@ export default defineProxy(async ({ request }) => {
     );
 
     try {
-      const discovered = discoverProxyFilePath(undefined, tmpDir);
-      assert.equal(discovered, proxyFilePath);
+      const discovered = discoverAuthFilePath(undefined, tmpDir);
+      assert.equal(discovered, authFilePath);
 
       const server = await startElectricServer({
         listenHttp: false,
-        proxyFile: discovered!,
+        authFile: discovered!,
         snapshotProvider: {
           async queryTableSnapshot() {
             return {

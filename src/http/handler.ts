@@ -43,13 +43,13 @@ import {
   SHAPE_HANDLE_HEADER,
 } from "./headers.ts";
 import {
-  applyProxyTransformToDefinition,
-  ensureProxyResponseCors,
-  normalizeElectricProxy,
-  type ElectricProxyConfig,
-  type ElectricProxyResult,
-  type NormalizedElectricProxy,
-} from "./proxy.ts";
+  applyAuthTransformToDefinition,
+  ensureAuthResponseCors,
+  normalizeElectricAuth,
+  type ElectricAuthConfig,
+  type ElectricAuthResult,
+  type NormalizedElectricAuth,
+} from "./auth.ts";
 
 export interface ElectricHttpHandlerOptions {
   shapeManager: ShapeManager;
@@ -63,7 +63,7 @@ export interface ElectricHttpHandlerOptions {
   sendCacheHeaders?: boolean;
   secret?: string;
   isHealthy?: () => boolean;
-  proxy?: ElectricProxyConfig | NormalizedElectricProxy;
+  auth?: ElectricAuthConfig | NormalizedElectricAuth;
   authorizeRequest?: (
     req: Request,
     def: ShapeDefinition
@@ -82,11 +82,11 @@ export function createElectricHttpHandler(
   const sseTimeoutMs = options.sseTimeoutMs ?? 60_000;
   const cacheMaxAge = options.cacheMaxAge ?? 60;
   const cacheStaleAge = options.cacheStaleAge ?? 300;
-  const normalizedProxy: NormalizedElectricProxy | undefined = options.proxy
-    ? normalizeElectricProxy(options.proxy as ElectricProxyConfig)
+  const normalizedAuth: NormalizedElectricAuth | undefined = options.auth
+    ? normalizeElectricAuth(options.auth as ElectricAuthConfig)
     : undefined;
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
-  const sendCacheHeaders = options.sendCacheHeaders ?? !normalizedProxy;
+  const sendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
   const { shapeManager } = options;
 
   return async function handleRequest(request: Request): Promise<Response> {
@@ -96,10 +96,10 @@ export function createElectricHttpHandler(
       return new Response(null, { status: 204, headers: baseCorsHeaders() });
     }
 
-    if (normalizedProxy?.onRequest) {
-      const intercepted = await normalizedProxy.onRequest(request);
+    if (normalizedAuth?.onRequest) {
+      const intercepted = await normalizedAuth.onRequest(request);
       if (intercepted instanceof Response) {
-        return ensureProxyResponseCors(intercepted);
+        return ensureAuthResponseCors(intercepted);
       }
     }
 
@@ -124,7 +124,7 @@ export function createElectricHttpHandler(
         : null;
       hasValidSecret =
         querySecret === options.secret || bearer === options.secret;
-      if (!hasValidSecret && !normalizedProxy) {
+      if (!hasValidSecret && !normalizedAuth) {
         return jsonError(
           "Unauthorized: invalid or missing secret",
           401,
@@ -134,11 +134,11 @@ export function createElectricHttpHandler(
     }
 
     if (request.method === "DELETE") {
-      if (normalizedProxy) {
+      if (normalizedAuth) {
         if (!hasValidSecret) {
-          if (!normalizedProxy.onDelete) {
+          if (!normalizedAuth.onDelete) {
             return jsonError(
-              "Forbidden: shape deletion requires ELECTRIC_SECRET or an onDelete proxy hook",
+              "Forbidden: shape deletion requires ELECTRIC_SECRET or an onDelete auth hook",
               403,
               sendCacheHeaders
             );
@@ -176,7 +176,7 @@ export function createElectricHttpHandler(
               return jsonError("Invalid request", 400, sendCacheHeaders);
             }
           }
-          const delDecision = await normalizedProxy.onDelete({
+          const delDecision = await normalizedAuth.onDelete({
             request,
             url,
             handle: delHandle,
@@ -184,7 +184,7 @@ export function createElectricHttpHandler(
             hasValidSecret,
           });
           if (delDecision instanceof Response) {
-            return ensureProxyResponseCors(delDecision);
+            return ensureAuthResponseCors(delDecision);
           }
           if (delDecision === false) {
             return jsonError("Forbidden", 403, sendCacheHeaders);
@@ -235,11 +235,11 @@ export function createElectricHttpHandler(
       );
     }
 
-    let extraProxyHeaders: Record<string, string> | undefined;
-    if (normalizedProxy?.shape) {
-      let proxyResult: ElectricProxyResult;
+    let extraAuthHeaders: Record<string, string> | undefined;
+    if (normalizedAuth?.shape) {
+      let authResult: ElectricAuthResult;
       try {
-        proxyResult = await normalizedProxy.shape({
+        authResult = await normalizedAuth.shape({
           request,
           url,
           method: request.method,
@@ -252,23 +252,23 @@ export function createElectricHttpHandler(
           return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
         }
         return jsonError(
-          err instanceof Error ? err.message : "Proxy authorization error",
+          err instanceof Error ? err.message : "Auth authorization error",
           500,
           sendCacheHeaders
         );
       }
 
-      if (proxyResult instanceof Response) {
-        return ensureProxyResponseCors(proxyResult);
+      if (authResult instanceof Response) {
+        return ensureAuthResponseCors(authResult);
       }
-      if (proxyResult === false) {
+      if (authResult === false) {
         return jsonError("Forbidden", 403, sendCacheHeaders);
       }
-      if (proxyResult && typeof proxyResult === "object") {
+      if (authResult && typeof authResult === "object") {
         try {
-          parsedReq.definition = applyProxyTransformToDefinition(
+          parsedReq.definition = applyAuthTransformToDefinition(
             parsedReq.definition,
-            proxyResult
+            authResult
           );
         } catch (err) {
           if (err instanceof ShapeValidationError) {
@@ -287,7 +287,7 @@ export function createElectricHttpHandler(
           }
           throw err;
         }
-        extraProxyHeaders = proxyResult.headers;
+        extraAuthHeaders = authResult.headers;
       }
     }
 
@@ -297,8 +297,8 @@ export function createElectricHttpHandler(
     }
 
     const withExtraHeaders = (response: Response): Response => {
-      if (!extraProxyHeaders) return response;
-      for (const [k, v] of Object.entries(extraProxyHeaders)) {
+      if (!extraAuthHeaders) return response;
+      for (const [k, v] of Object.entries(extraAuthHeaders)) {
         response.headers.set(k, v);
       }
       return response;

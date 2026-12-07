@@ -1,5 +1,5 @@
 /**
- * Optional in-process Auth & Row-Level Scoping Proxy (`electric.proxy.ts`).
+ * Optional in-process Auth & Row-Level Scoping (`electric.auth.ts`).
  *
  * Eliminates the need to deploy a separate backend proxy in front of `electric-ts`:
  * users can verify Clerk / JWT / session tokens directly in-process and scope shapes
@@ -14,9 +14,9 @@ import { tokenizeWhereClause } from "../where/lexer.ts";
 import { validateSequentialParams } from "../where/subset.ts";
 import { baseCorsHeaders } from "./headers.ts";
 
-export type ProxyParamsInput = Record<string, unknown> | readonly unknown[];
+export type AuthParamsInput = Record<string, unknown> | readonly unknown[];
 
-export interface ElectricProxyContext {
+export interface ElectricAuthContext {
   /** Incoming Web-standard Request (compatible with `@clerk/backend` `authenticateRequest(request)`) */
   readonly request: Request;
   /** Parsed request URL */
@@ -31,7 +31,7 @@ export interface ElectricProxyContext {
   readonly hasValidSecret: boolean;
 }
 
-export interface ElectricDeleteProxyContext {
+export interface ElectricDeleteAuthContext {
   readonly request: Request;
   readonly url: URL;
   readonly handle?: string;
@@ -39,7 +39,7 @@ export interface ElectricDeleteProxyContext {
   readonly hasValidSecret: boolean;
 }
 
-export interface ElectricShapeProxyTransform {
+export interface ElectricShapeAuthTransform {
   /** Override target PostgreSQL schema */
   schema?: string;
   /** Override target PostgreSQL table */
@@ -47,7 +47,7 @@ export interface ElectricShapeProxyTransform {
   /** Replace the client's `where` clause completely */
   where?: string;
   /** Positional parameters (`[val1, val2]` or `{ "1": val1, "2": val2 }`) for `where` */
-  params?: ProxyParamsInput;
+  params?: AuthParamsInput;
   /**
    * Safely `AND` a server-enforced SQL predicate onto any client `where` clause,
    * parenthesizing both sides and automatically shifting `$1..$n` parameter indices.
@@ -56,7 +56,7 @@ export interface ElectricShapeProxyTransform {
     | string
     | {
         sql: string;
-        params?: ProxyParamsInput;
+        params?: AuthParamsInput;
       };
   /** Override or restrict projected columns */
   columns?: string[];
@@ -66,19 +66,19 @@ export interface ElectricShapeProxyTransform {
   headers?: Record<string, string>;
 }
 
-export type ElectricProxyResult =
+export type ElectricAuthResult =
   | Response
-  | ElectricShapeProxyTransform
+  | ElectricShapeAuthTransform
   | boolean
   | void
   | null
   | undefined;
 
-export type ElectricProxyFn = (
-  ctx: ElectricProxyContext
-) => ElectricProxyResult | Promise<ElectricProxyResult>;
+export type ElectricAuthFn = (
+  ctx: ElectricAuthContext
+) => ElectricAuthResult | Promise<ElectricAuthResult>;
 
-export interface ElectricProxyConfigObject {
+export interface ElectricAuthConfigObject {
   /** Optional raw HTTP middleware invoked before `/v1/health` or `/v1/shape` routing */
   onRequest?: (
     request: Request
@@ -89,13 +89,13 @@ export interface ElectricProxyConfigObject {
     | undefined
     | Promise<Response | void | null | undefined>;
   /** Authorize and/or transform `GET` and `POST /v1/shape` requests */
-  shape?: ElectricProxyFn;
+  shape?: ElectricAuthFn;
   /**
    * Authorize `DELETE /v1/shape` requests when `ELECTRIC_SECRET` was not supplied.
    * When omitted, client `DELETE /v1/shape` calls without `ELECTRIC_SECRET` are rejected (`403`).
    */
   onDelete?: (
-    ctx: ElectricDeleteProxyContext
+    ctx: ElectricDeleteAuthContext
   ) =>
     | Response
     | boolean
@@ -105,31 +105,31 @@ export interface ElectricProxyConfigObject {
     | Promise<Response | boolean | void | null | undefined>;
 }
 
-export type ElectricProxyConfig = ElectricProxyFn | ElectricProxyConfigObject;
+export type ElectricAuthConfig = ElectricAuthFn | ElectricAuthConfigObject;
 
-export interface NormalizedElectricProxy {
-  onRequest?: ElectricProxyConfigObject["onRequest"];
-  shape?: ElectricProxyFn;
-  onDelete?: ElectricProxyConfigObject["onDelete"];
+export interface NormalizedElectricAuth {
+  onRequest?: ElectricAuthConfigObject["onRequest"];
+  shape?: ElectricAuthFn;
+  onDelete?: ElectricAuthConfigObject["onDelete"];
 }
 
-export const DEFAULT_PROXY_FILENAMES = [
-  "electric.proxy.ts",
-  "electric.proxy.mts",
-  "electric.proxy.js",
-  "electric.proxy.mjs",
+export const DEFAULT_AUTH_FILENAMES = [
+  "electric.auth.ts",
+  "electric.auth.mts",
+  "electric.auth.js",
+  "electric.auth.mjs",
 ] as const;
 
 /**
- * Type-safe helper for authoring an `electric.proxy.ts` module.
+ * Type-safe helper for authoring an `electric.auth.ts` module.
  */
-export function defineProxy<T extends ElectricProxyConfig>(proxy: T): T {
-  return proxy;
+export function defineAuth<T extends ElectricAuthConfig>(auth: T): T {
+  return auth;
 }
 
-export function normalizeElectricProxy(
-  config: ElectricProxyConfig
-): NormalizedElectricProxy {
+export function normalizeElectricAuth(
+  config: ElectricAuthConfig
+): NormalizedElectricAuth {
   if (typeof config === "function") {
     return { shape: config };
   }
@@ -147,12 +147,12 @@ export function normalizeElectricProxy(
     };
   }
   throw new Error(
-    "Invalid Electric proxy configuration: expected a function or an object with `shape`, `onRequest`, or `onDelete`."
+    "Invalid Electric auth configuration: expected a function or an object with `shape`, `onRequest`, or `onDelete`."
   );
 }
 
-export function normalizeProxyParams(
-  input?: ProxyParamsInput
+export function normalizeAuthParams(
+  input?: AuthParamsInput
 ): Record<string, unknown> | undefined {
   if (!input) return undefined;
 
@@ -195,9 +195,9 @@ export function shiftSqlPositionalParams(sql: string, offset: number): string {
   return out;
 }
 
-export function applyProxyTransformToDefinition(
+export function applyAuthTransformToDefinition(
   base: ShapeDefinition,
-  transform: ElectricShapeProxyTransform
+  transform: ElectricShapeAuthTransform
 ): ShapeDefinition {
   const next: ShapeDefinition = {
     schema: transform.schema ?? base.schema,
@@ -215,9 +215,9 @@ export function applyProxyTransformToDefinition(
 
   if ("where" in transform) {
     next.where = transform.where?.trim() || undefined;
-    next.params = normalizeProxyParams(transform.params);
+    next.params = normalizeAuthParams(transform.params);
   } else if (transform.params !== undefined) {
-    next.params = normalizeProxyParams(transform.params);
+    next.params = normalizeAuthParams(transform.params);
   }
 
   if (transform.andWhere !== undefined) {
@@ -228,7 +228,7 @@ export function applyProxyTransformToDefinition(
     const extraParams =
       typeof transform.andWhere === "string"
         ? undefined
-        : normalizeProxyParams(transform.andWhere.params);
+        : normalizeAuthParams(transform.andWhere.params);
 
     if (extraSql) {
       if (next.where) {
@@ -254,11 +254,11 @@ export function applyProxyTransformToDefinition(
 }
 
 /**
- * Ensures custom proxy `Response`s (such as `401`/`403` JSON errors) carry CORS headers
+ * Ensures custom auth `Response`s (such as `401`/`403` JSON errors) carry CORS headers
  * by default so browser `@electric-sql/client` instances can read the HTTP status code
  * and trigger token refresh hooks instead of failing with an opaque CORS error.
  */
-export function ensureProxyResponseCors(response: Response): Response {
+export function ensureAuthResponseCors(response: Response): Response {
   if (response.headers.has("access-control-allow-origin")) {
     return response;
   }
@@ -273,19 +273,19 @@ export function ensureProxyResponseCors(response: Response): Response {
   });
 }
 
-export function discoverProxyFilePath(
+export function discoverAuthFilePath(
   explicitPath?: string,
   cwd = process.cwd()
 ): string | null {
   if (explicitPath) {
     const resolved = path.resolve(cwd, explicitPath);
     if (!existsSync(resolved)) {
-      throw new Error(`Electric proxy file not found at: ${resolved}`);
+      throw new Error(`Electric auth file not found at: ${resolved}`);
     }
     return resolved;
   }
 
-  for (const filename of DEFAULT_PROXY_FILENAMES) {
+  for (const filename of DEFAULT_AUTH_FILENAMES) {
     const candidate = path.resolve(cwd, filename);
     if (existsSync(candidate)) {
       return candidate;
@@ -294,12 +294,12 @@ export function discoverProxyFilePath(
   return null;
 }
 
-export async function loadElectricProxyFile(
+export async function loadElectricAuthFile(
   filePath: string
-): Promise<NormalizedElectricProxy> {
+): Promise<NormalizedElectricAuth> {
   const resolved = path.resolve(filePath);
   if (!existsSync(resolved)) {
-    throw new Error(`Electric proxy file not found at: ${resolved}`);
+    throw new Error(`Electric auth file not found at: ${resolved}`);
   }
 
   const mod = (await import(pathToFileURL(resolved).href)) as Record<
@@ -309,13 +309,13 @@ export async function loadElectricProxyFile(
 
   const candidate =
     mod.default ??
-    (typeof mod.proxy === "function" ||
-    (mod.proxy && typeof mod.proxy === "object")
-      ? mod.proxy
+    (typeof mod.auth === "function" ||
+    (mod.auth && typeof mod.auth === "object")
+      ? mod.auth
       : undefined);
 
   if (candidate !== undefined) {
-    return normalizeElectricProxy(candidate as ElectricProxyConfig);
+    return normalizeElectricAuth(candidate as ElectricAuthConfig);
   }
 
   if (
@@ -323,14 +323,14 @@ export async function loadElectricProxyFile(
     typeof mod.onRequest === "function" ||
     typeof mod.onDelete === "function"
   ) {
-    return normalizeElectricProxy({
-      shape: mod.shape as ElectricProxyFn | undefined,
-      onRequest: mod.onRequest as ElectricProxyConfigObject["onRequest"],
-      onDelete: mod.onDelete as ElectricProxyConfigObject["onDelete"],
+    return normalizeElectricAuth({
+      shape: mod.shape as ElectricAuthFn | undefined,
+      onRequest: mod.onRequest as ElectricAuthConfigObject["onRequest"],
+      onDelete: mod.onDelete as ElectricAuthConfigObject["onDelete"],
     });
   }
 
   throw new Error(
-    `Proxy module "${resolved}" must default-export a proxy function or \`defineProxy(...)\` config.`
+    `Auth module "${resolved}" must default-export an auth function or \`defineAuth(...)\` config.`
   );
 }
