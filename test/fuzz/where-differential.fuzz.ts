@@ -32,6 +32,7 @@ const pgOk = await probeLivePostgres();
  * Operator families with known, tracked divergences from Postgres. Set FUZZ_WHERE_ALL=1 to
  * include them (e.g. when working on the evaluator).
  */
+// Tracked in https://github.com/WattsBros/electric-ts/issues/17
 export const KNOWN_DIVERGENCES: Partial<GenFeatures> = {
   integerDivision: false,
   floatSpecials: false,
