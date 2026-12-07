@@ -74,11 +74,20 @@ async function loadSqliteDriver(): Promise<SqliteDriver> {
       kind: "bun",
       open(filename: string): SqliteDatabaseLike {
         const raw = new Database(filename);
+        // `bun:sqlite` keeps the database (and its WAL/SHM file handles) open
+        // while any prepared statement is unfinalized, so track them and
+        // finalize all of them before closing.
+        const openStatements = new Set<SqliteStatementLike>();
         return {
           exec: (sql: string) => raw.exec(sql),
-          close: () => raw.close(),
+          close: () => {
+            for (const stmt of openStatements) stmt.finalize?.();
+            openStatements.clear();
+            raw.close();
+          },
           prepare(sql: string): SqliteStatementLike {
             const stmt = raw.prepare(sql);
+            openStatements.add(stmt);
             return {
               run: (...params: unknown[]) => stmt.run(...params),
               get: (...params: unknown[]) => stmt.get(...params),

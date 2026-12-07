@@ -8,7 +8,7 @@ Connects directly to PostgreSQL logical replication (`wal_level = logical`) over
 
 ## Local Quick Start
 
-Requires **Bun 1.2+** (or Node.js 24+) and PostgreSQL with `wal_level = logical`:
+Requires **Bun 1.3+** (or Node.js 24+) and PostgreSQL with `wal_level = logical`:
 
 ```bash
 DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \

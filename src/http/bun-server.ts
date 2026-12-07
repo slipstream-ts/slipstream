@@ -104,13 +104,23 @@ export async function startBunElectricServer(
           return res;
         }
 
+        // Every compressible response varies by Accept-Encoding, including the
+        // identity one, so shared caches never serve one encoding to a client
+        // that asked for another.
         const acceptEncoding = request.headers.get("accept-encoding") ?? "";
         if (!acceptsGzipEncoding(acceptEncoding)) {
-          return res;
+          const identityHeaders = new Headers(res.headers);
+          appendVaryAcceptEncoding(identityHeaders);
+          return new Response(res.body, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: identityHeaders,
+          });
         }
 
         const rawBytes = new Uint8Array(await res.arrayBuffer());
         const headers = new Headers(res.headers);
+        appendVaryAcceptEncoding(headers);
         if (rawBytes.byteLength < GZIP_MIN_BYTES) {
           headers.set("content-length", String(rawBytes.byteLength));
           return new Response(rawBytes, {
@@ -123,7 +133,6 @@ export async function startBunElectricServer(
         const compressed = bun.gzipSync(rawBytes, { level: 4 });
         headers.set("content-encoding", "gzip");
         headers.set("content-length", String(compressed.byteLength));
-        appendVaryAcceptEncoding(headers);
 
         return new Response(compressed, {
           status: res.status,

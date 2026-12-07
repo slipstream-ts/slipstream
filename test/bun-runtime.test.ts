@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readlinkSync,
+  rmSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -89,6 +95,19 @@ describe("Native Bun Runtime (bun:sqlite + Bun.serve)", () => {
       assert.equal(inc1.nextOffset, "0_5");
 
       store.close();
+
+      // Closing must release every handle on the database, WAL and SHM files
+      // (bun:sqlite keeps them open while prepared statements are unfinalized).
+      if (existsSync("/proc/self/fd")) {
+        const openDbFds = readdirSync("/proc/self/fd").filter((fd) => {
+          try {
+            return readlinkSync(`/proc/self/fd/${fd}`).startsWith(dbPath);
+          } catch {
+            return false;
+          }
+        });
+        assert.deepEqual(openDbFds, []);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -134,6 +153,17 @@ describe("Native Bun Runtime (bun:sqlite + Bun.serve)", () => {
         assert.equal(res.status, 200);
         assert.equal(res.headers.get("content-encoding"), "gzip");
         assert.match(res.headers.get("vary") ?? "", /Accept-Encoding/i);
+
+        // Identity responses must vary by Accept-Encoding too, so a shared
+        // cache never serves them to gzip clients (or vice versa).
+        const identityRes = await fetch(
+          `${server.url}/v1/shape?table=bun_items&offset=-1`,
+          { headers: { "accept-encoding": "identity" } }
+        );
+        assert.equal(identityRes.status, 200);
+        assert.equal(identityRes.headers.get("content-encoding"), null);
+        assert.match(identityRes.headers.get("vary") ?? "", /Accept-Encoding/i);
+        await identityRes.arrayBuffer();
 
         const compressed = Buffer.from(await res.arrayBuffer());
         const decompressed = gunzipSync(compressed).toString("utf8");
