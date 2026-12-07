@@ -5,9 +5,22 @@ import path from "node:path";
 import { describe, it } from "node:test";
 // @ts-ignore - built-in node:sqlite
 import { DatabaseSync } from "node:sqlite";
-import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+import {
+  computeDefaultSqliteMemoryBudget,
+  SqliteShapeLogStore,
+} from "../src/storage/sqlite.ts";
 
 describe("SQLite memory & disk bounds", () => {
+  it("auto-scales cache_size and mmap_size from available memory with safe clamps", () => {
+    const MiB = 1024 * 1024;
+    const tiny = computeDefaultSqliteMemoryBudget(256 * MiB);
+    assert.equal(tiny.cacheSizeKb, 13_107); // ~12.8 MiB (5% of 256 MiB)
+    assert.equal(tiny.mmapSizeBytes, Math.floor(256 * MiB * 0.15));
+
+    const huge = computeDefaultSqliteMemoryBudget(64 * 1024 * MiB);
+    assert.equal(huge.cacheSizeKb, 128 * 1024); // clamped at 128 MiB
+    assert.equal(huge.mmapSizeBytes, 512 * MiB); // clamped at 512 MiB
+  });
   it("applies bounded cache_size, mmap_size, journal_size_limit, and incremental auto_vacuum", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-sqlite-bounds-"));
     const dbPath = path.join(tmpDir, "shapes.sqlite");
