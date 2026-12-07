@@ -1294,9 +1294,6 @@ export class PostgresWireClient {
             if (walEnd > lastReceivedLsn) {
               lastReceivedLsn = walEnd;
             }
-            if (lastAppliedLsn === 0n && walEnd > 0n) {
-              lastAppliedLsn = walEnd;
-            }
             if (replyRequested) {
               await sendStandbyStatusUpdate(false);
             }
