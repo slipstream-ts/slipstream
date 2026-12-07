@@ -58,7 +58,7 @@ describe("SQLite memory & disk bounds", () => {
       store.initShape({
         handle,
         shapeKey: "public.items",
-        definition: { schema: "public", table: "items" },
+        definition: { schema: "public", table: "items", replica: "default" },
         schema: { id: { type: "int4" }, payload: { type: "text" } },
         snapshotLsn: 100n,
         latestOffset: "0_0",
@@ -79,6 +79,7 @@ describe("SQLite memory & disk bounds", () => {
           message: {
             headers: { operation: "insert" as const },
             key,
+            offset: `0_${i}` as `${number}_${number}`,
             value: { id: String(i), payload: bigPayload },
           },
           rowValue: { id: String(i), payload: bigPayload },
