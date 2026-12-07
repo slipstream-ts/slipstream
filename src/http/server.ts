@@ -57,6 +57,11 @@ export interface ElectricServerConfig {
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
+  /**
+   * How long `stop()` waits for in-flight HTTP requests to finish after waking live
+   * requests, before closing the remaining sockets (default 5000 ms).
+   */
+  drainTimeoutMs?: number;
 }
 
 export interface RunningElectricServer {
@@ -66,6 +71,12 @@ export interface RunningElectricServer {
   readonly shapeManager: ShapeManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
+  /**
+   * Graceful shutdown: report `draining` on health checks, stop accepting connections,
+   * answer pending long-polls and end SSE streams at each client's current offset,
+   * wait for in-flight requests, end the replication stream after the last applied
+   * transaction is saved and acknowledged, then checkpoint and close SQLite.
+   */
   stop(): Promise<void>;
 }
 
@@ -213,6 +224,7 @@ export async function startElectricServer(
       publicationManager,
       store,
       async stop() {
+        shapeManager.drainLiveRequests();
         abortController.abort();
         if (replicationLoopPromise) {
           await replicationLoopPromise.catch(() => {});
@@ -228,7 +240,20 @@ export async function startElectricServer(
   const corsHeaders = baseCorsHeaders();
 
   const activeSockets = new Set<import("node:net").Socket>();
+  const inFlight = new Set<http.ServerResponse>();
+  let draining = false;
+  let onRequestDone: (() => void) | null = null;
   const nodeServer = http.createServer(async (req, res) => {
+    inFlight.add(res);
+    res.once("close", () => {
+      inFlight.delete(res);
+      onRequestDone?.();
+    });
+    if (draining) {
+      // Tell keep-alive clients to reconnect elsewhere after this response.
+      res.shouldKeepAlive = false;
+      res.setHeader("connection", "close");
+    }
     try {
       // Zero-allocation fast paths for CORS preflight & health probes
       if (req.method === "OPTIONS") {
@@ -237,10 +262,12 @@ export async function startElectricServer(
         return;
       }
       if (req.method === "GET" && (req.url === "/v1/health" || req.url?.startsWith("/v1/health?"))) {
-        const body = replicationConnected
-          ? '{"status":"active"}'
-          : '{"status":"starting"}';
-        res.writeHead(replicationConnected ? 200 : 503, {
+        const body = draining
+          ? '{"status":"draining"}'
+          : replicationConnected
+            ? '{"status":"active"}'
+            : '{"status":"starting"}';
+        res.writeHead(replicationConnected && !draining ? 200 : 503, {
           ...corsHeaders,
           "content-type": "application/json; charset=utf-8",
           "content-length": String(Buffer.byteLength(body)),
@@ -373,6 +400,9 @@ export async function startElectricServer(
     ]);
   }
 
+  const drainTimeoutMs = config.drainTimeoutMs ?? 5_000;
+  let stopPromise: Promise<void> | null = null;
+
   const addr = nodeServer.address();
   const actualPort =
     typeof addr === "object" && addr ? addr.port : requestedPort;
@@ -385,18 +415,48 @@ export async function startElectricServer(
     publicationManager,
     store,
     async stop() {
-      abortController.abort();
-      for (const sock of activeSockets) {
-        sock.destroy();
-      }
-      activeSockets.clear();
-      await new Promise<void>((resolve) => nodeServer.close(() => resolve()));
-      if (replicationLoopPromise) {
-        await replicationLoopPromise.catch(() => {});
-      }
-      await publicationManager?.close().catch(() => {});
-      await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
-      store.close?.();
+      if (stopPromise) return stopPromise;
+      stopPromise = (async () => {
+        // 1. Stop taking new connections and fail health checks so load balancers move on.
+        draining = true;
+        const closed = new Promise<void>((resolve) =>
+          nodeServer.close(() => resolve())
+        );
+        nodeServer.closeIdleConnections();
+
+        // 2. Answer pending long-polls and end SSE streams at each client's current offset.
+        shapeManager.drainLiveRequests();
+
+        // 3. Wait for in-flight responses to finish, then close what is left.
+        const drainDeadline = Date.now() + drainTimeoutMs;
+        while (inFlight.size > 0 && Date.now() < drainDeadline) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await new Promise<void>((resolve) => {
+            onRequestDone = resolve;
+            timer = setTimeout(resolve, Math.max(0, drainDeadline - Date.now()));
+          });
+          clearTimeout(timer);
+          onRequestDone = null;
+        }
+        nodeServer.closeIdleConnections();
+        for (const sock of activeSockets) {
+          sock.destroy();
+        }
+        activeSockets.clear();
+        await closed;
+
+        // 4. End the replication stream after the last transaction is saved and acknowledged.
+        abortController.abort();
+        if (replicationLoopPromise) {
+          await replicationLoopPromise.catch(() => {});
+        }
+
+        // 5. Release Postgres connections, then checkpoint and close SQLite.
+        await publicationManager?.close().catch(() => {});
+        await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+        store.close?.();
+      })();
+      return stopPromise;
     },
   };
 }
@@ -457,11 +517,17 @@ async function runReplicationWithReconnect(opts: {
           opts.shapeManager.handleSchemaChange(evt);
         },
       });
-    } catch {
+    } catch (err) {
       opts.onDisconnected();
       if (opts.signal.aborted) break;
-      await new Promise((r) => setTimeout(r, backoffMs));
-      backoffMs = Math.min(backoffMs * 2, 10_000);
+      // During a rolling deploy the previous instance may still hold the replication
+      // slot ("replication slot ... is active", SQLSTATE 55006). It releases the slot
+      // as soon as it stops, so retry at a short fixed interval to take over quickly.
+      const slotBusy =
+        err instanceof Error &&
+        (err.message.includes("55006") || /slot .* is active/i.test(err.message));
+      await new Promise((r) => setTimeout(r, slotBusy ? 250 : backoffMs));
+      if (!slotBusy) backoffMs = Math.min(backoffMs * 2, 10_000);
     } finally {
       await client.close().catch(() => {});
     }

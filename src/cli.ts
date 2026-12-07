@@ -95,19 +95,60 @@ async function main(): Promise<void> {
     })
   );
 
+  // Graceful shutdown on SIGTERM / SIGINT: drain HTTP clients, save and acknowledge the
+  // last replicated transaction, release the replication slot, checkpoint SQLite.
+  // A second signal, or ELECTRIC_SHUTDOWN_TIMEOUT_MS (default 20s), forces exit.
+  const shutdownTimeoutMs = Number(
+    process.env.ELECTRIC_SHUTDOWN_TIMEOUT_MS ?? "20000"
+  );
   let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) return;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) {
+      console.log(
+        JSON.stringify({ level: "warn", msg: "forced exit on second signal", signal })
+      );
+      process.exit(1);
+    }
     shuttingDown = true;
+    const startedAt = Date.now();
     console.log(
-      JSON.stringify({ level: "info", msg: "shutting down electric-ts" })
+      JSON.stringify({ level: "info", msg: "shutting down electric-ts", signal })
     );
-    await server.stop();
+    const forceTimer = setTimeout(() => {
+      console.log(
+        JSON.stringify({
+          level: "error",
+          msg: "graceful shutdown timed out, forcing exit",
+          timeoutMs: shutdownTimeoutMs,
+        })
+      );
+      process.exit(1);
+    }, shutdownTimeoutMs);
+    forceTimer.unref();
+    try {
+      await server.stop();
+    } catch (err) {
+      console.log(
+        JSON.stringify({
+          level: "error",
+          msg: "error during shutdown",
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      process.exit(1);
+    }
+    console.log(
+      JSON.stringify({
+        level: "info",
+        msg: "electric-ts stopped",
+        durationMs: Date.now() - startedAt,
+      })
+    );
     process.exit(0);
   };
 
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
 }
 
 const invokedPath = process.argv[1];

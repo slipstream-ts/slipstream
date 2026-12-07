@@ -995,7 +995,17 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     }
   }
 
+  /**
+   * Flushes the SQLite WAL into the main database file and closes it, so the next
+   * process opens a clean file without replaying a large WAL.
+   */
   close(): void {
+    if (!this.db.isOpen) return;
+    try {
+      this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE)`);
+    } catch {
+      // Another connection may hold a read lock; SQLite checkpoints on next open.
+    }
     this.db.close();
   }
 }

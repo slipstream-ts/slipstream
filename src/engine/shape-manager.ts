@@ -100,6 +100,26 @@ export class ShapeManager {
     this.rehydratePersistedShapes();
   }
 
+  private draining = false;
+
+  /** True once `drainLiveRequests()` has been called during shutdown. */
+  get isDraining(): boolean {
+    return this.draining;
+  }
+
+  /**
+   * Starts draining live requests: every pending long-poll answers at once with the
+   * client's current offset, open SSE streams end with an `up-to-date` message, and
+   * live requests that arrive later answer without waiting. Clients then reconnect
+   * (to this or the next instance) at their last offset.
+   */
+  drainLiveRequests(): void {
+    this.draining = true;
+    for (const shape of this.byHandle.values()) {
+      shape.releaseWaiters();
+    }
+  }
+
   attachAssembler(assembler: PgOutputTransactionAssembler): void {
     this.activeAssembler = assembler;
     for (const rel of this.knownRelations.values()) {

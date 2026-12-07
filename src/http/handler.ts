@@ -853,7 +853,7 @@ async function serveLiveLongPoll(
   if (immediate.rawJsonItems.length === 0) {
     const waitResult = await shape.waitForChanges(
       parsedReq.offset,
-      timeoutMs,
+      shapeManager.isDraining ? 0 : timeoutMs,
       request.signal
     );
 
@@ -1010,8 +1010,9 @@ function serveLiveSse(
         const startedAt = Date.now();
         while (!closed && !abortController.signal.aborted) {
           const remainingSseLifetime = sseTimeoutMs - (Date.now() - startedAt);
-          if (remainingSseLifetime <= 0) {
-            // Close idle SSE connection cleanly after `sseTimeoutMs` matching upstream `sse_timeout`
+          if (remainingSseLifetime <= 0 || shapeManager.isDraining) {
+            // Close idle SSE connection cleanly after `sseTimeoutMs` matching upstream `sse_timeout`,
+            // or right away while the server drains for shutdown.
             enqueueSseMessages([
               {
                 headers: {
