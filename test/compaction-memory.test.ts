@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { ShapeManager } from "../src/engine/shape-manager.ts";
+import type { ShapeLogStore } from "../src/storage/interface.ts";
+import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+import type {
+  CommittedTransaction,
+  RelationInfo,
+  SnapshotProvider,
+} from "../src/types.ts";
+
+const rel: RelationInfo = {
+  oid: 4001,
+  schema: "public",
+  table: "big_items",
+  replicaIdentity: "d",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0 },
+    { name: "bucket", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+    { name: "label", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+  ],
+};
+
+function provider(rowCount: number): SnapshotProvider {
+  const rows = Array.from({ length: rowCount }, (_, i) => ({
+    id: String(i + 1),
+    bucket: String(i % 10),
+    label: `row ${i + 1}`,
+  }));
+  return {
+    async queryTableSnapshot() {
+      return { relation: rel, lsn: 10n, rows };
+    },
+  };
+}
+
+let nextLsn = 100n;
+function updateTx(ids: number[], label: string): CommittedTransaction {
+  const lsn = nextLsn++;
+  return {
+    xid: Number(lsn),
+    lsn,
+    commitTimestampUs: lsn * 1000n,
+    changes: ids.map((id) => ({
+      kind: "update" as const,
+      relation: rel,
+      oldRow: null,
+      keyRow: null,
+      newRow: { id: String(id), bucket: String((id - 1) % 10), label },
+      unchangedToastColumns: new Set<string>(),
+    })),
+  };
+}
+
+function readAll(store: ShapeLogStore, handle: string): Map<string, unknown> {
+  const state = new Map<string, unknown>();
+  let cursor = "-1";
+  for (;;) {
+    const chunk = store.readChunk(handle, cursor, 100_000);
+    for (const m of chunk.entries) {
+      if (!("key" in m)) continue;
+      if (m.headers.operation === "delete") state.delete(m.key);
+      else state.set(m.key, { ...(state.get(m.key) as object), ...m.value });
+    }
+    if (!chunk.hasMore) break;
+    cursor = chunk.nextOffset;
+  }
+  return state;
+}
+
+describe("auto-compaction on shapes larger than the threshold", () => {
+  it("compacts only after the log has doubled, not on every transaction", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new ShapeManager({
+      store,
+      snapshotProvider: provider(300),
+      autoCompactThreshold: 100,
+      autoCompactKeepTail: 10,
+    });
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "big_items",
+      replica: "default",
+    });
+
+    let compactions = 0;
+    const realCompact = shape.compact.bind(shape);
+    shape.compact = (opts) => {
+      compactions++;
+      return realCompact(opts);
+    };
+
+    // 300 live rows > threshold. 200 one-row transactions.
+    for (let i = 0; i < 200; i++) {
+      manager.applyTransaction(updateTx([(i % 300) + 1], `v${i}`));
+    }
+
+    // Old behaviour compacted on all 200 transactions.
+    assert.ok(compactions >= 1, `expected at least one compaction, got ${compactions}`);
+    assert.ok(compactions <= 3, `expected at most 3 compactions, got ${compactions}`);
+    assert.equal(readAll(store, shape.handle).size, 300);
+  });
+});
+
+describe("SQLite compaction matches the memory store across repeated rounds", () => {
+  it("keeps every row and the latest values after several compactions", async () => {
+    const stores = {
+      memory: new MemoryShapeLogStore(),
+      sqlite: new SqliteShapeLogStore(":memory:"),
+    };
+    const results: Record<string, Map<string, unknown>> = {};
+
+    for (const [name, store] of Object.entries(stores)) {
+      nextLsn = 100n;
+      const manager = new ShapeManager({
+        store,
+        snapshotProvider: provider(50),
+        autoCompactThreshold: 0,
+      });
+      const shape = await manager.getOrCreateShape({
+        schema: "public",
+        table: "big_items",
+        replica: "default",
+      });
+      for (let round = 0; round < 4; round++) {
+        for (let i = 0; i < 20; i++) {
+          manager.applyTransaction(updateTx([((round * 7 + i) % 50) + 1], `r${round}-${i}`));
+        }
+        // A tail that straddles rows re-inserted by the previous round.
+        shape.compact({ keepTailCount: 5 });
+      }
+      results[name] = readAll(store, shape.handle);
+      assert.equal(results[name]!.size, 50, `${name} lost rows`);
+    }
+
+    assert.deepEqual(results.sqlite, results.memory);
+  });
+});
+
+describe("row membership routing", () => {
+  it("does not track rows of unfiltered shapes", async () => {
+    const store = new MemoryShapeLogStore();
+    const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "big_items",
+      replica: "default",
+    });
+    assert.equal(shape.onRowMembershipChange, undefined);
+  });
+
+  it("still moves a row out of an equality shape when the update has no old row", async () => {
+    const store = new MemoryShapeLogStore();
+    const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "big_items",
+      replica: "default",
+      where: "bucket = 3",
+    });
+    assert.ok(shape.onRowMembershipChange);
+    const before = readAll(store, shape.handle);
+    assert.ok(before.has(`"public"."big_items"/"4"`));
+
+    // Row 4 moves from bucket 3 to bucket 9; REPLICA IDENTITY DEFAULT sends no old row.
+    manager.applyTransaction({
+      xid: 900,
+      lsn: 900n,
+      commitTimestampUs: 900_000n,
+      changes: [
+        {
+          kind: "update",
+          relation: rel,
+          oldRow: null,
+          keyRow: null,
+          newRow: { id: "4", bucket: "9", label: "moved" },
+          unchangedToastColumns: new Set(),
+        },
+      ],
+    });
+    const after = readAll(store, shape.handle);
+    assert.ok(!after.has(`"public"."big_items"/"4"`));
+  });
+});
