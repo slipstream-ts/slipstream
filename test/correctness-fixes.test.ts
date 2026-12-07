@@ -13,7 +13,7 @@ describe("Correctness fixes", () => {
       store.initShape({
         handle,
         shapeKey: "public.items",
-        definition: { schema: "public", table: "items" },
+        definition: { schema: "public", table: "items", replica: "default" },
         schema: { id: { type: "int4" }, v: { type: "text" } },
         snapshotLsn: 10n,
         latestOffset: "0_0",
@@ -30,6 +30,7 @@ describe("Correctness fixes", () => {
         message: {
           headers: { operation: "insert" as const },
           key: `"public"."items"/"${id}"`,
+          offset: `${tx}_${op}` as `${number}_${number}`,
           value: { id, v },
         },
         rowValue: { id, v },
@@ -77,6 +78,7 @@ describe("Correctness fixes", () => {
         message: {
           headers: { operation: "delete" as const },
           key,
+          offset: "1_0" as const,
           value: { id: "1", v: "old" },
         },
       },
@@ -89,6 +91,7 @@ describe("Correctness fixes", () => {
         message: {
           headers: { operation: "insert" as const },
           key,
+          offset: "2_0" as const,
           value: { id: "1", v: "recreated" },
         },
       },
@@ -101,6 +104,7 @@ describe("Correctness fixes", () => {
         message: {
           headers: { operation: "update" as const },
           key,
+          offset: "3_0" as const,
           value: { id: "1", v: "updated" },
         },
       },
