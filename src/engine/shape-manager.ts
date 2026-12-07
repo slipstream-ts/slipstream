@@ -391,6 +391,8 @@ export class ShapeManager {
 
     const walBuffer: CommittedTransaction[] = [];
     this.inFlightWalBuffers.add(walBuffer);
+    let created: ShapeInstance | undefined;
+    let createdBucket: TableRoutingBucket | undefined;
 
     try {
       const instance = new ShapeInstance({
@@ -415,6 +417,8 @@ export class ShapeManager {
 
       const tableKey = `${def.schema}.${def.table}`;
       const bucket = this.ensureTableBucket(tableKey);
+      created = instance;
+      createdBucket = bucket;
       this.bindRowMembershipCallback(bucket, instance);
 
       if (this.snapshotProvider.queryTableSnapshotStream) {
@@ -585,6 +589,7 @@ export class ShapeManager {
 
       return instance;
     } catch (err) {
+      if (created) this.discardUnregisteredShape(created, createdBucket);
       if (this.publicationManager) {
         await this.publicationManager.removeShape(handle).catch(() => {});
       }
@@ -598,6 +603,27 @@ export class ShapeManager {
       throw err;
     } finally {
       this.inFlightWalBuffers.delete(walBuffer);
+    }
+  }
+
+  /**
+   * Undoes what a failed creation already wired up (row memberships from snapshot
+   * batches, dependency subscriptions) so the abandoned instance is not retained.
+   */
+  private discardUnregisteredShape(
+    instance: ShapeInstance,
+    bucket: TableRoutingBucket | undefined
+  ): void {
+    instance.onRowMembershipChange = undefined;
+    if (bucket) this.unregisterShapeRouting(bucket, instance);
+    this.shapeRoutingMeta.delete(instance);
+    const unsubs = this.dependencyUnsubscribers.get(instance.handle);
+    if (unsubs) {
+      for (const unsub of unsubs) unsub();
+      this.dependencyUnsubscribers.delete(instance.handle);
+    }
+    for (const children of this.dependentChildren.values()) {
+      children.delete(instance);
     }
   }
 
