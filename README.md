@@ -68,13 +68,20 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 | `PORT` | `3000` | HTTP listen port |
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
+| `ELECTRIC_DASHBOARD` | on when `ELECTRIC_SECRET` is set | `false` turns the built-in `/dashboard` off; `true` serves it even without a secret (local dev only) |
+
+---
+
+## Dashboard
+
+Open `http://<host>:3000/dashboard` and enter `ELECTRIC_SECRET` (or open `/dashboard?secret=...` once; the page moves it into tab storage and strips it from the URL). It shows replication status, LSN and WAL ingest rate, slot lag and retained WAL, publication tables and their replica identity, memory, event-loop lag, live long-poll/SSE clients, SQLite file and WAL size, and every shape with row/log/chunk counts plus Compact and Delete actions. No external assets; data comes from `GET /dashboard/api/stats` and `GET /dashboard/api/postgres`, which need the secret as a Bearer header.
 
 ---
 
 ## Tests
 
 ```bash
-npm test              # Node 24 test suite (59 tests)
+npm test              # Node 24 test suite
 npm run test:bun      # Bun test suite
 npm run typecheck     # Strict tsc --noEmit
 ```

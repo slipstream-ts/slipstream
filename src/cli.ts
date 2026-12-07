@@ -32,7 +32,7 @@ function resolveSqlitePath(): string {
 async function main(): Promise<void> {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
-      `Usage: electric-ts\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_INSECURE=true)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP port (default: 3000)`
+      `Usage: electric-ts\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_INSECURE=true)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_DASHBOARD       Built-in /dashboard (default: on when ELECTRIC_SECRET is set)\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP port (default: 3000)`
     );
     process.exit(0);
   }
@@ -82,6 +82,7 @@ async function main(): Promise<void> {
     slotName,
     publicationName,
     createSlotIfMissing: true,
+    dashboard: parseDashboardEnv(process.env.ELECTRIC_DASHBOARD),
   });
 
   console.log(
@@ -92,6 +93,7 @@ async function main(): Promise<void> {
       sqlitePath,
       slotName,
       publicationName,
+      dashboard: server.dashboard ? `${server.url}${server.dashboard.basePath}` : "disabled",
     })
   );
 
@@ -108,6 +110,11 @@ async function main(): Promise<void> {
 
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
+}
+
+function parseDashboardEnv(value: string | undefined): boolean | undefined {
+  if (value === undefined || value === "") return undefined;
+  return value === "true" || value === "1";
 }
 
 const invokedPath = process.argv[1];

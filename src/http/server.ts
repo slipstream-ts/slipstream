@@ -23,6 +23,7 @@ import {
   createElectricHttpHandler,
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
+import { createDashboard, type ElectricDashboard } from "./dashboard.ts";
 
 export interface ElectricServerConfig {
   port?: number;
@@ -57,6 +58,11 @@ export interface ElectricServerConfig {
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
+  /**
+   * Built-in dashboard at `/dashboard`, gated by `secret`. Defaults to on when a `secret` is set and
+   * off otherwise (pass `true` to serve it without a secret, e.g. local development).
+   */
+  dashboard?: boolean | { basePath?: string };
 }
 
 export interface RunningElectricServer {
@@ -66,6 +72,7 @@ export interface RunningElectricServer {
   readonly shapeManager: ShapeManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
+  readonly dashboard?: ElectricDashboard;
   stop(): Promise<void>;
 }
 
@@ -180,7 +187,7 @@ export async function startElectricServer(
     });
   }
 
-  const handler = createElectricHttpHandler({
+  const shapeHandler = createElectricHttpHandler({
     shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
@@ -194,6 +201,27 @@ export async function startElectricServer(
     isHealthy: () => replicationConnected,
     authorizeRequest: config.authorizeRequest,
   });
+
+  const activeSockets = new Set<import("node:net").Socket>();
+  const dashboard =
+    (config.dashboard ?? Boolean(config.secret)) !== false
+      ? createDashboard({
+          shapeManager,
+          store,
+          secret: config.secret,
+          basePath: typeof config.dashboard === "object" ? config.dashboard.basePath : undefined,
+          sqlitePath: config.store ? undefined : (config.sqlitePath ?? ":memory:"),
+          databaseUrl: config.databaseUrl,
+          pgStreamFactory: config.pgStreamFactory,
+          slotName: config.slotName ?? "electric_ts_slot",
+          publicationName,
+          isReplicationConnected: () => replicationConnected,
+          getOpenConnections: () => activeSockets.size,
+        })
+      : undefined;
+  const handler = dashboard
+    ? async (request: Request) => (await dashboard.handle(request)) ?? shapeHandler(request)
+    : shapeHandler;
 
   const hostname = config.hostname ?? "127.0.0.1";
   const requestedPort = config.port ?? 3000;
@@ -212,7 +240,9 @@ export async function startElectricServer(
       shapeManager,
       publicationManager,
       store,
+      dashboard,
       async stop() {
+        dashboard?.close();
         abortController.abort();
         if (replicationLoopPromise) {
           await replicationLoopPromise.catch(() => {});
@@ -227,9 +257,9 @@ export async function startElectricServer(
   const gzipAsync = promisify(zlib.gzip);
   const corsHeaders = baseCorsHeaders();
 
-  const activeSockets = new Set<import("node:net").Socket>();
   const nodeServer = http.createServer(async (req, res) => {
     try {
+      if (dashboard && (await dashboard.handleNode(req, res))) return;
       // Zero-allocation fast paths for CORS preflight & health probes
       if (req.method === "OPTIONS") {
         res.writeHead(204, corsHeaders);
@@ -384,7 +414,9 @@ export async function startElectricServer(
     shapeManager,
     publicationManager,
     store,
+    dashboard,
     async stop() {
+      dashboard?.close();
       abortController.abort();
       for (const sock of activeSockets) {
         sock.destroy();

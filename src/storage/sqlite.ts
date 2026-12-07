@@ -35,6 +35,7 @@ import type {
   ReadRawChunkResult,
   RowStateMutation,
   ShapeLogStore,
+  ShapeStorageStats,
   StoredEntryOperation,
   StoredLogEntry,
   StoredShapeMeta,
@@ -846,6 +847,20 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const count = Number(row?.cnt ?? 0);
     this.entryCounts.set(handle, count);
     return count;
+  }
+
+  private countRowsStmt: StatementSync | null = null;
+
+  /** Diagnostics only (dashboard): indexed `COUNT(*)` over the `(handle, row_key)` primary key. */
+  getShapeStats(handle: string): ShapeStorageStats {
+    this.countRowsStmt ??= this.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM shape_rows WHERE handle = ?`
+    );
+    const row = this.countRowsStmt.get(handle) as { cnt: number } | undefined;
+    return {
+      rowCount: Number(row?.cnt ?? 0),
+      chunkCount: this.getCheckpoints(handle).length,
+    };
   }
 
   compact(handle: string, options: CompactionOptions = {}): CompactionStats {

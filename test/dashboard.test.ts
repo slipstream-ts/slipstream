@@ -1,0 +1,297 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { SHAPE_HANDLE_HEADER } from "../src/http/headers.ts";
+import {
+  startElectricServer,
+  type RunningElectricServer,
+} from "../src/http/server.ts";
+import type { DashboardStats } from "../src/http/dashboard.ts";
+import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
+
+const SECRET = "dash_secret_123";
+const auth = { authorization: `Bearer ${SECRET}` };
+
+const todosRel: RelationInfo = {
+  oid: 5001,
+  schema: "public",
+  table: "todos",
+  replicaIdentity: "d",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "title", typeOid: 1043, typeName: "varchar", typeMod: 124, isKey: false },
+    { name: "done", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+  ],
+};
+
+const snapshotProvider: SnapshotProvider = {
+  async queryTableSnapshot() {
+    return {
+      relation: todosRel,
+      lsn: 100n,
+      rows: [
+        { id: "1", title: "First", done: "false" },
+        { id: "2", title: "Second", done: "true" },
+        { id: "3", title: "Third", done: "false" },
+      ],
+    };
+  },
+};
+
+describe("Built-in dashboard (/dashboard)", () => {
+  let server: RunningElectricServer;
+  let dir: string;
+
+  before(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-dash-"));
+    server = await startElectricServer({
+      port: 0,
+      secret: SECRET,
+      sqlitePath: path.join(dir, "shapes.sqlite"),
+      livePollTimeoutMs: 400,
+      snapshotProvider,
+    });
+  });
+
+  after(async () => {
+    await server.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("serves a self-contained HTML shell with strict security headers", async () => {
+    const res = await fetch(`${server.url}/dashboard`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /text\/html/);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.match(res.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+    const html = await res.text();
+    assert.match(html, /<title>electric-ts dashboard<\/title>/);
+    assert.doesNotMatch(html, /<script[^>]+src=|<link[^>]+href=/, "no external assets");
+    assert.ok(!html.includes(SECRET));
+  });
+
+  it("requires the secret on every API route", async () => {
+    assert.equal((await fetch(`${server.url}/dashboard/api/stats`)).status, 401);
+    assert.equal(
+      (await fetch(`${server.url}/dashboard/api/stats`, { headers: { authorization: "Bearer nope" } })).status,
+      401
+    );
+    assert.equal(
+      (await fetch(`${server.url}/dashboard/api/shapes/x`, { method: "DELETE" })).status,
+      401
+    );
+    assert.equal((await fetch(`${server.url}/dashboard/api/stats?secret=${SECRET}`)).status, 200);
+    assert.equal((await fetch(`${server.url}/dashboard/api/stats`, { headers: auth })).status, 200);
+  });
+
+  it("does not shadow the shape API or health check", async () => {
+    assert.equal((await fetch(`${server.url}/v1/health`)).status, 200);
+    assert.equal((await fetch(`${server.url}/dashboardx`)).status, 404);
+  });
+
+  it("reports runtime, storage and shape stats, and counts live clients", async () => {
+    const initial = await fetch(`${server.url}/v1/shape?table=todos&offset=-1`, { headers: auth });
+    assert.equal(initial.status, 200);
+    const handle = initial.headers.get(SHAPE_HANDLE_HEADER)!;
+    await initial.arrayBuffer();
+
+    // Open a long-poll and check it is counted while in flight.
+    const live = fetch(
+      `${server.url}/v1/shape?table=todos&handle=${handle}&offset=0_inf&live=true`,
+      { headers: auth }
+    );
+    await new Promise((r) => setTimeout(r, 100));
+
+    const stats = (await (
+      await fetch(`${server.url}/dashboard/api/stats`, { headers: auth })
+    ).json()) as DashboardStats;
+
+    assert.equal(stats.runtime.liveClients.longPoll, 1);
+    assert.ok(stats.runtime.rssBytes > 0);
+    assert.ok(stats.runtime.heapUsedBytes > 0);
+    assert.ok((stats.runtime.openConnections ?? 0) >= 1);
+    assert.equal(stats.storage.kind, "sqlite");
+    assert.ok((stats.storage.fileBytes ?? 0) > 0);
+    assert.equal(stats.replication.enabled, false);
+
+    const row = stats.shapes.rows.find((s) => s.handle === handle);
+    assert.ok(row, "shape listed");
+    assert.equal(row.table, "public.todos");
+    assert.equal(row.status, "active");
+    assert.equal(row.rowCount, 3);
+    assert.ok(row.logEntries >= 3);
+    assert.ok((row.chunkCount ?? 0) >= 1);
+
+    await (await live).arrayBuffer();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(server.dashboard!.collectStats().runtime.liveClients.longPoll, 0);
+  });
+
+  it("compacts and deletes a shape; clients holding the old handle must refetch", async () => {
+    const initial = await fetch(`${server.url}/v1/shape?table=todos&offset=-1`, { headers: auth });
+    const handle = initial.headers.get(SHAPE_HANDLE_HEADER)!;
+    await initial.arrayBuffer();
+
+    const compact = await fetch(`${server.url}/dashboard/api/shapes/${handle}/compact`, {
+      method: "POST",
+      headers: auth,
+    });
+    assert.equal(compact.status, 200);
+    assert.equal(((await compact.json()) as { ok: boolean }).ok, true);
+
+    const del = await fetch(`${server.url}/dashboard/api/shapes/${handle}`, {
+      method: "DELETE",
+      headers: auth,
+    });
+    assert.equal(del.status, 200);
+
+    const stats = server.dashboard!.collectStats();
+    assert.ok(!stats.shapes.rows.some((s) => s.handle === handle));
+
+    const stale = await fetch(
+      `${server.url}/v1/shape?table=todos&handle=${handle}&offset=0_0`,
+      { headers: auth }
+    );
+    assert.equal(stale.status, 409);
+    await stale.arrayBuffer();
+
+    const missing = await fetch(`${server.url}/dashboard/api/shapes/${handle}`, {
+      method: "DELETE",
+      headers: auth,
+    });
+    assert.equal(missing.status, 404);
+  });
+
+  it("reports postgres as disabled without a DATABASE_URL", async () => {
+    const res = await fetch(`${server.url}/dashboard/api/postgres`, { headers: auth });
+    assert.deepEqual(await res.json(), { enabled: false });
+  });
+});
+
+describe("Dashboard enablement", () => {
+  it("is off by default without a secret, and on when explicitly enabled", async () => {
+    const off = await startElectricServer({ listenHttp: false, snapshotProvider });
+    try {
+      assert.equal(off.dashboard, undefined);
+      const res = await off.handler(new Request("http://x/dashboard/api/stats"));
+      assert.equal(res.status, 404);
+    } finally {
+      await off.stop();
+    }
+
+    const on = await startElectricServer({
+      listenHttp: false,
+      snapshotProvider,
+      dashboard: { basePath: "/_admin" },
+    });
+    try {
+      const res = await on.handler(new Request("http://x/_admin/api/stats"));
+      assert.equal(res.status, 200);
+      const stats = (await res.json()) as DashboardStats;
+      assert.equal(stats.storage.kind, "memory");
+    } finally {
+      await on.stop();
+    }
+  });
+
+  it("can be disabled even when a secret is set", async () => {
+    const s = await startElectricServer({
+      listenHttp: false,
+      secret: SECRET,
+      dashboard: false,
+      snapshotProvider,
+    });
+    try {
+      assert.equal(s.dashboard, undefined);
+    } finally {
+      await s.stop();
+    }
+  });
+});
+
+const PG_URL =
+  process.env.DATABASE_URL ?? "postgresql://postgres:password@127.0.0.1:5432/electric";
+
+async function postgresReachable(): Promise<boolean> {
+  const net = await import("node:net");
+  return new Promise<boolean>((resolve) => {
+    const sock = net.createConnection({ host: "127.0.0.1", port: 5432 });
+    const done = (ok: boolean) => {
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(600, () => done(false));
+    sock.once("connect", () => done(true));
+    sock.once("error", () => done(false));
+  });
+}
+
+describe(
+  "Dashboard against live Postgres",
+  { skip: !(await postgresReachable()) },
+  () => {
+    const tag = Date.now().toString(36);
+    const schema = `ets_dash_${tag}`;
+    const slotName = `ets_dash_slot_${tag}`;
+    const publicationName = `ets_dash_pub_${tag}`;
+    let server: RunningElectricServer;
+    let admin: import("../src/pg/wire.ts").PostgresWireClient;
+
+    before(async () => {
+      const { PostgresWireClient } = await import("../src/pg/wire.ts");
+      admin = PostgresWireClient.fromUrl(PG_URL, false);
+      await admin.connect();
+      await admin.query(`CREATE SCHEMA "${schema}"; CREATE TABLE "${schema}".items (id INT PRIMARY KEY, name TEXT); INSERT INTO "${schema}".items VALUES (1, 'a'), (2, 'b');`);
+      server = await startElectricServer({
+        port: 0,
+        databaseUrl: PG_URL,
+        secret: SECRET,
+        slotName,
+        publicationName,
+        livePollTimeoutMs: 300,
+      });
+    });
+
+    after(async () => {
+      await server?.stop();
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+      await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
+      await admin.query(`DROP PUBLICATION IF EXISTS "${publicationName}"`).catch(() => {});
+      await admin.close().catch(() => {});
+    });
+
+    it("reports slot, publication and replica identity health", async () => {
+      const shape = await fetch(
+        `${server.url}/v1/shape?table=${schema}.items&offset=-1`,
+        { headers: auth }
+      );
+      assert.equal(shape.status, 200);
+      await shape.arrayBuffer();
+
+      const stats = server.dashboard!.collectStats();
+      assert.equal(stats.replication.enabled, true);
+      assert.equal(stats.replication.connected, true);
+      assert.equal(stats.replication.slotName, slotName);
+      assert.equal(stats.shapes.rows[0]?.rowCount, 2);
+
+      // Publication updates are async; poll until the table shows up.
+      let pg: any;
+      for (let i = 0; i < 40; i++) {
+        const res = await fetch(`${server.url}/dashboard/api/postgres`, { headers: auth });
+        pg = await res.json();
+        if (pg.publication?.tables?.length) break;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      assert.equal(pg.enabled, true);
+      assert.equal(pg.slot.exists, true);
+      assert.equal(pg.slot.name, slotName);
+      assert.equal(typeof pg.slot.retainedBytes, "number");
+      assert.equal(pg.publication.exists, true);
+      assert.deepEqual(pg.publication.tables, [
+        { table: `${schema}.items`, replicaIdentity: "full" },
+      ]);
+    });
+  }
+);

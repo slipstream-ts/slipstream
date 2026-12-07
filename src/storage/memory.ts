@@ -26,6 +26,7 @@ import type {
   ReadRawChunkResult,
   RowStateMutation,
   ShapeLogStore,
+  ShapeStorageStats,
   StoredLogEntry,
   StoredShapeMeta,
 } from "./interface.ts";
@@ -365,6 +366,14 @@ export class MemoryShapeLogStore implements ShapeLogStore {
 
   getEntryCount(handle: string): number {
     return this.buckets.get(handle)?.entries.length ?? 0;
+  }
+
+  getShapeStats(handle: string): ShapeStorageStats {
+    const bucket = this.buckets.get(handle);
+    return {
+      rowCount: bucket?.rows.size ?? 0,
+      chunkCount: bucket?.chunkCheckpoints.length ?? 0,
+    };
   }
 
   compact(handle: string, options: CompactionOptions = {}): CompactionStats {
