@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { startElectricServer } from "../src/http/server.ts";
 import { matchSqlLike } from "../src/where/evaluator.ts";
+import { parseWhereClause } from "../src/where/parser.ts";
+import { SqlSyntaxError } from "../src/where/lexer.ts";
 import type { RelationInfo } from "../src/types.ts";
 
 const itemsRel: RelationInfo = {
@@ -71,5 +73,13 @@ describe("Security hardening", () => {
     } finally {
       await server.stop();
     }
+  });
+
+  it("rejects deeply nested WHERE expressions with SqlSyntaxError instead of stack overflow", () => {
+    const deepParens = "(".repeat(200) + "id = 1" + ")".repeat(200);
+    assert.throws(() => parseWhereClause(deepParens), SqlSyntaxError);
+
+    const deepNot = "NOT ".repeat(200) + "true";
+    assert.throws(() => parseWhereClause(deepNot), SqlSyntaxError);
   });
 });
