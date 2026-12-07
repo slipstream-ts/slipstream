@@ -104,7 +104,9 @@ export function compileSubqueryPlan(
   for (const conj of rawDisjuncts) {
     const posIndices: number[] = [];
     for (const atom of conj) {
-      const key = JSON.stringify(atom);
+      const key = JSON.stringify(atom, (_k, v) =>
+        typeof v === "bigint" ? `${v}n` : v
+      );
       let pos = atomKeyToPos.get(key);
       if (pos === undefined) {
         pos = positions.length;
@@ -213,15 +215,28 @@ function pushNegation(ast: WhereAst, negated: boolean): NnfNode {
   return { kind: "atom", atom: { node: ast, negated } };
 }
 
+const MAX_DNF_DISJUNCTS = 256;
+
 function toDnf(nnf: NnfNode): SignedAtom[][] {
   if (nnf.kind === "atom") {
     return [[nnf.atom]];
   }
   if (nnf.kind === "or") {
-    return [...toDnf(nnf.left), ...toDnf(nnf.right)];
+    const combined = [...toDnf(nnf.left), ...toDnf(nnf.right)];
+    if (combined.length > MAX_DNF_DISJUNCTS) {
+      throw new Error(
+        `WHERE clause DNF expansion exceeded maximum of ${MAX_DNF_DISJUNCTS} disjuncts`
+      );
+    }
+    return combined;
   }
   const leftDnf = toDnf(nnf.left);
   const rightDnf = toDnf(nnf.right);
+  if (leftDnf.length * rightDnf.length > MAX_DNF_DISJUNCTS) {
+    throw new Error(
+      `WHERE clause DNF expansion exceeded maximum of ${MAX_DNF_DISJUNCTS} disjuncts`
+    );
+  }
   const out: SignedAtom[][] = [];
   for (const l of leftDnf) {
     for (const r of rightDnf) {

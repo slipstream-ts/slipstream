@@ -347,11 +347,18 @@ export class PublicationManager {
     return this.withClient((client) => this.queryPublicationTables(client));
   }
 
+  private flushScheduled = false;
+
   async close(): Promise<void> {
     this.closed = true;
+    this.flushScheduled = false;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    const waiters = this.pendingWaiters.splice(0, this.pendingWaiters.length);
+    for (const w of waiters) {
+      w.reject(new Error("PublicationManager closed"));
     }
     if (this.flushInFlight) {
       await this.flushInFlight.catch(() => {});
@@ -364,15 +371,18 @@ export class PublicationManager {
       this.needsAnotherPass = true;
       return;
     }
-    if (this.debounceTimer) {
+    if (this.flushScheduled || this.debounceTimer) {
       return;
     }
+    this.flushScheduled = true;
 
     const run = () => {
       this.debounceTimer = null;
+      this.flushScheduled = false;
+      if (this.closed) return;
       this.flushInFlight = this.executeFlushPass().finally(() => {
         this.flushInFlight = null;
-        if (this.needsAnotherPass || this.pendingWaiters.length > 0) {
+        if (!this.closed && (this.needsAnotherPass || this.pendingWaiters.length > 0)) {
           this.needsAnotherPass = false;
           this.scheduleFlush();
         }
