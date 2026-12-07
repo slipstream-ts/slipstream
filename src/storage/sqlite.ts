@@ -344,16 +344,16 @@ export class SqliteShapeLogStore implements ShapeLogStore {
    * whole WAL commit (all touched shapes plus the replication position) costs one
    * `BEGIN IMMEDIATE`/`COMMIT`. Writes inside nest as savepoints: a single failing
    * write rolls back only its own changes and the outer transaction still commits.
-   * If the outer transaction itself fails, all write-through caches are dropped so
-   * they are reloaded from what is actually on disk.
+   * Whenever a transaction or savepoint rolls back, the write-through caches are
+   * dropped so they are reloaded from what is actually on disk.
    */
   transaction<T>(fn: () => T): T {
-    if (this.writeTxDepth > 0) {
-      return this.withWriteTx(fn);
-    }
     try {
       return this.withWriteTx(fn);
     } catch (err) {
+      // Writes that succeeded inside `fn` already updated the write-through caches,
+      // but SQLite just rolled them back (whole transaction or savepoint). Reload
+      // from disk on next access.
       this.dropCaches();
       throw err;
     }

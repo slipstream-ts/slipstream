@@ -107,9 +107,11 @@ describe("one SQLite transaction per WAL commit", () => {
         }
       };
       manager.applyTransaction(txTouchingTenants(200n, ["a", "b"]));
-      store.close();
-
       assert.deepEqual(errored, [b.handle]);
+      // The rolled-back savepoint must not leave stale write-through cache values.
+      assert.equal(store.getEntryCount(b.handle), 0);
+      assert.equal(store.getEntryCount(a.handle), 1);
+      store.close();
 
       const reopened = new SqliteShapeLogStore(dbFile);
       assert.equal(reopened.getLastAppliedLsn(), 200n);
@@ -135,6 +137,10 @@ describe("one SQLite transaction per WAL commit", () => {
       assert.throws(() =>
         manager.applyTransaction(txTouchingTenants(400n, ["a", "b"]))
       );
+      // Their in-memory state moved ahead of disk, so clients must resync.
+      assert.ok(a.isInvalidated);
+      assert.ok(b.isInvalidated);
+      assert.equal(store.getLastAppliedLsn(), 300n);
       store.close();
 
       const reopened = new SqliteShapeLogStore(dbFile);

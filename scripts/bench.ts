@@ -117,13 +117,19 @@ async function runScenario(
 let lsn = 1000n;
 const nextLsn = () => (lsn += 10n);
 
-function update(relation: RelationInfo, id: number, tenant: string): WalChange {
+// Every update carries a fresh payload so each touched shape appends a log entry.
+function update(
+  relation: RelationInfo,
+  id: number,
+  tenant: string,
+  version: bigint
+): WalChange {
   return {
     kind: "update",
     relation,
     oldRow: null,
     keyRow: null,
-    newRow: { id: String(id), tenant, payload },
+    newRow: { id: String(id), tenant, payload: `${version}:${payload}` },
     unchangedToastColumns: new Set(),
   };
 }
@@ -145,13 +151,13 @@ results.push(
     },
     (i) => {
       const changes: WalChange[] = [];
+      const l = nextLsn();
       for (let f = 0; f < FANOUT; f++) {
         const tenant = (Math.abs(i) * FANOUT + f) % SHAPES;
         for (let r = 0; r < ROWS; r++) {
-          changes.push(update(itemsRel, tenant * 1000 + r, `t${tenant}`));
+          changes.push(update(itemsRel, tenant * 1000 + r, `t${tenant}`, l));
         }
       }
-      const l = nextLsn();
       return { xid: Number(l), lsn: l, commitTimestampUs: l, changes };
     },
     TXS,
@@ -179,7 +185,7 @@ results.push(
         xid: Number(l),
         lsn: l,
         commitTimestampUs: l,
-        changes: [update(eventsRel, Math.abs(i) % 500, "t0")],
+        changes: [update(eventsRel, Math.abs(i) % 500, "t0", l)],
       };
     },
     BROADCAST_TXS,
