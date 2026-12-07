@@ -287,7 +287,7 @@ export const DASHBOARD_HTML = /* html */ `<!doctype html>
     const rows = shapes.rows.filter((x) => !q || (x.table + " " + (x.where || "") + " " + x.handle).toLowerCase().includes(q));
     $("shape-count").textContent = rows.length + " of " + shapes.total + (shapes.truncated ? " (list capped)" : "");
     if (!rows.length) { $("shapes").innerHTML = '<tr><td colspan="10" class="empty">' + (shapes.total ? "No shapes match the filter." : "No shapes yet. They appear here once a client requests one.") + "</td></tr>"; return; }
-    const statusPill = { active: ["good", "active"], invalidated: ["crit", "invalidated"], unloaded: ["warn", "not loaded"] };
+    const statusPill = { active: ["good", "active"], invalidated: ["crit", "invalidated"], unloaded: ["warn", "snapshotting"] };
     $("shapes").innerHTML = rows.map((x) => {
       const [cls, label] = statusPill[x.status];
       const canCompact = x.status === "active" && !x.hasSubqueries;
@@ -303,7 +303,7 @@ export const DASHBOARD_HTML = /* html */ `<!doctype html>
         '<td title="' + esc(new Date(x.createdAtMs).toLocaleString()) + '">' + ago(x.createdAtMs) + "</td>" +
         '<td><div class="actions">' +
           (canCompact ? '<button type="button" data-act="compact" data-h="' + esc(x.handle) + '">Compact</button>' : "") +
-          '<button type="button" class="danger" data-act="delete" data-h="' + esc(x.handle) + '" data-t="' + esc(x.table) + '">Delete</button>' +
+          (x.status !== "unloaded" ? '<button type="button" class="danger" data-act="delete" data-h="' + esc(x.handle) + '" data-t="' + esc(x.table) + '">Delete</button>' : "") +
         "</div></td></tr>";
     }).join("");
   }

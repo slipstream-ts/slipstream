@@ -18,11 +18,16 @@
 
 import { timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import type http from "node:http";
 import { monitorEventLoopDelay, type IntervalHistogram } from "node:perf_hooks";
 import { formatLsn } from "../offset.ts";
 import type { ShapeManager } from "../engine/shape-manager.ts";
-import { PostgresWireClient, type PgTransportStream } from "../pg/wire.ts";
+import {
+  parsePostgresUrl,
+  PostgresWireClient,
+  type PgTransportStream,
+} from "../pg/wire.ts";
 import type { ShapeLogStore } from "../storage/interface.ts";
 import { DASHBOARD_HTML } from "./dashboard-page.ts";
 
@@ -44,6 +49,8 @@ export interface DashboardOptions {
   getOpenConnections?: () => number;
   /** Sample interval for history sparklines. Default 2000 ms; history keeps 150 samples. */
   sampleIntervalMs?: number;
+  /** Timeout for the on-demand Postgres health query. Default 5000 ms. */
+  pgHealthTimeoutMs?: number;
   /** Cap on rows returned in the shapes table. Default 500. */
   maxShapes?: number;
 }
@@ -375,14 +382,19 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
         return json({ ok: true, ...result });
       }
       if (!shapeMatch[2] && request.method === "DELETE") {
+        // Only delete through the shape manager. A persisted handle with no loaded instance is a
+        // shape whose initial snapshot is still streaming; deleting its storage underneath the
+        // snapshot writer would turn the waiting request into a 400, so refuse instead.
         const instance = shapeManager.getShapeByHandle(handleId);
-        const persisted = store.getShapeMeta(handleId) !== null;
-        if (!persisted && (!instance || instance.isInvalidated)) {
+        if (!instance) {
+          return store.getShapeMeta(handleId)
+            ? json({ error: "Shape is still being created; try again once its snapshot finishes" }, 409)
+            : json({ error: "Shape not found" }, 404);
+        }
+        if (instance.isInvalidated && !store.getShapeMeta(handleId)) {
           return json({ error: "Shape not found" }, 404);
         }
-        if (!shapeManager.deleteShape({ handle: handleId }) && persisted) {
-          store.deleteShape(handleId);
-        }
+        shapeManager.deleteShape({ handle: handleId });
         statsCache.delete(handleId);
         return json({ ok: true });
       }
@@ -452,10 +464,30 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
 }
 
 async function queryPostgresHealth(options: DashboardOptions): Promise<unknown> {
-  const client = PostgresWireClient.fromUrl(options.databaseUrl!, false, options.pgStreamFactory);
+  const timeoutMs = options.pgHealthTimeoutMs ?? 5000;
+  // Own the transport so a timeout can destroy it even mid-TLS/auth, before the client holds it.
+  const streams: PgTransportStream[] = [];
+  const cfg = parsePostgresUrl(options.databaseUrl!);
+  const streamFactory = async (): Promise<PgTransportStream> => {
+    const stream = options.pgStreamFactory
+      ? await options.pgStreamFactory()
+      : await new Promise<net.Socket>((resolve, reject) => {
+          const sock = net.createConnection({ host: cfg.host, port: cfg.port }, () => resolve(sock));
+          streams.push(sock);
+          sock.setNoDelay(true);
+          sock.once("error", reject);
+        });
+    streams.push(stream);
+    return stream;
+  };
+  const client = PostgresWireClient.fromUrl(options.databaseUrl!, false, streamFactory);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    const t = setTimeout(() => reject(new Error("Postgres health query timed out after 5s")), 5000);
-    t.unref?.();
+    timer = setTimeout(() => {
+      for (const s of streams) s.destroy();
+      reject(new Error(`Postgres health query timed out after ${timeoutMs} ms`));
+    }, timeoutMs);
+    timer.unref?.();
   });
   const run = async () => {
     await client.connect();
@@ -511,10 +543,14 @@ async function queryPostgresHealth(options: DashboardOptions): Promise<unknown> 
       },
     };
   };
+  const running = run();
+  running.catch(() => {}); // settled by the race below; avoid an unhandled rejection after timeout
   try {
-    return await Promise.race([run(), timeout]);
+    return await Promise.race([running, timeout]);
   } finally {
+    clearTimeout(timer);
     await client.close().catch(() => {});
+    for (const s of streams) if (!s.destroyed) s.destroy();
   }
 }
 

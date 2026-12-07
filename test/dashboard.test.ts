@@ -295,3 +295,70 @@ describe(
     });
   }
 );
+
+describe("Dashboard hardening", () => {
+  it("destroys a Postgres connection that stalls before auth when the health query times out", async () => {
+    const net = await import("node:net");
+    const accepted: import("node:net").Socket[] = [];
+    // Accepts TCP and swallows the startup/SSLRequest without answering.
+    const stall = net.createServer((sock) => {
+      accepted.push(sock);
+      sock.on("data", () => {});
+      sock.on("error", () => {});
+    });
+    await new Promise<void>((r) => stall.listen(0, "127.0.0.1", () => r()));
+    const port = (stall.address() as import("node:net").AddressInfo).port;
+    const { createDashboard } = await import("../src/http/dashboard.ts");
+    const { ShapeManager } = await import("../src/engine/shape-manager.ts");
+    const { MemoryShapeLogStore } = await import("../src/storage/memory.ts");
+    const store = new MemoryShapeLogStore();
+    const dash = createDashboard({
+      shapeManager: new ShapeManager({ store, snapshotProvider }),
+      store,
+      databaseUrl: `postgresql://u:p@127.0.0.1:${port}/db?sslmode=prefer`,
+      slotName: "s",
+      publicationName: "p",
+      pgHealthTimeoutMs: 150,
+    });
+    try {
+      const res = await dash.handle(new Request("http://x/dashboard/api/postgres"));
+      const body = (await res!.json()) as { error?: string };
+      assert.match(body.error ?? "", /timed out/);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(accepted.length, 1);
+      assert.ok(accepted[0]!.destroyed || accepted[0]!.readableEnded, "server side saw the client close");
+    } finally {
+      dash.close();
+      for (const s of accepted) s.destroy();
+      await new Promise<void>((r) => stall.close(() => r()));
+    }
+  });
+
+  it("refuses to delete a shape whose initial snapshot is still being written", async () => {
+    const s = await startElectricServer({
+      listenHttp: false,
+      secret: SECRET,
+      snapshotProvider,
+    });
+    try {
+      const res = await s.handler(
+        new Request("http://x/v1/shape?table=todos&offset=-1", { headers: auth })
+      );
+      await res.arrayBuffer();
+      const meta = s.store.getShapeMeta(res.headers.get(SHAPE_HANDLE_HEADER)!)!;
+      // Persisted meta with no registered instance = creation in flight.
+      s.store.initShape({ ...meta, handle: "in-flight-handle", shapeKey: "in-flight" });
+
+      const stats = s.dashboard!.collectStats();
+      assert.equal(stats.shapes.rows.find((r) => r.handle === "in-flight-handle")?.status, "unloaded");
+
+      const del = await s.handler(
+        new Request("http://x/dashboard/api/shapes/in-flight-handle", { method: "DELETE", headers: auth })
+      );
+      assert.equal(del.status, 409);
+      assert.ok(s.store.getShapeMeta("in-flight-handle"), "storage left intact");
+    } finally {
+      await s.stop();
+    }
+  });
+});
