@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { ShapeValidationError } from "../src/engine/key.ts";
+import { ShapeManager } from "../src/engine/shape-manager.ts";
 import {
   applyTypeModifierToSchema,
   pgArrayParser,
   resolvePgTypeOid,
 } from "../src/pg/oids.ts";
+import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { compactEntrySlice } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import { sqlEquals } from "../src/where/evaluator.ts";
@@ -146,5 +149,69 @@ describe("Correctness fixes", () => {
     const resolved = resolvePgTypeOid(99999, customTypes);
     assert.equal(resolved.typeName, "_status");
     assert.equal(resolved.dimensions, 0);
+  });
+
+  it("rejects excessive subquery DNF expansion with ShapeValidationError (400) without leaking inFlightWalBuffers or publication refs", async () => {
+    let addShapeCalls = 0;
+    const manager = new ShapeManager({
+      store: new MemoryShapeLogStore(),
+      publicationManager: {
+        async addShape() {
+          addShapeCalls++;
+        },
+        async removeShape() {},
+      } as never,
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          return {
+            relation: {
+              oid: def.table === "inner_t" ? 9101 : 9102,
+              schema: "public",
+              table: def.table,
+              replicaIdentity: "f",
+              columns: [
+                { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+              ],
+            },
+            lsn: 10n,
+            rows: [],
+          };
+        },
+        async getRelationInfo(_schema, table) {
+          return {
+            oid: table === "inner_t" ? 9101 : 9102,
+            schema: "public",
+            table,
+            replicaIdentity: "f",
+            columns: [
+              { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+            ],
+          };
+        },
+      },
+    });
+
+    // 9 AND-joined OR pairs = 2^9 = 512 > 256 disjuncts
+    const clauses = Array.from({ length: 9 }, (_, i) => `(id = ${i * 2} OR id = ${i * 2 + 1})`);
+    const where = `${clauses.join(" AND ")} AND id IN (SELECT id FROM inner_t)`;
+
+    await assert.rejects(
+      () =>
+        manager.getOrCreateShape({
+          schema: "public",
+          table: "outer_t",
+          where,
+          replica: "default",
+        }),
+      (err: unknown) =>
+        err instanceof ShapeValidationError &&
+        err.message.includes("exceeded maximum of 256 disjuncts")
+    );
+
+    assert.equal(addShapeCalls, 0);
+    assert.equal(
+      (manager as unknown as { inFlightWalBuffers: Set<unknown> }).inFlightWalBuffers.size,
+      0
+    );
   });
 });

@@ -305,10 +305,20 @@ export class ShapeManager {
   ): Promise<ShapeInstance> {
     const handle = `${Date.now()}-${randomUUID().slice(0, 12)}`;
 
-    // 1. Initialize any subquery dependency Shapes first so their value sets & handles are ready
+    // 1. Validate & compile WHERE clause + subquery DNF plan upfront (before creating dependencies,
+    // touching publications, or registering an in-flight WAL buffer)
     const parsedFilter = def.where
       ? compileWhereClause(def.where, def.params)
       : null;
+    const instance = new ShapeInstance({
+      handle,
+      shapeKey,
+      definition: def,
+      store: this.store,
+      chunkBytesThreshold: this.chunkBytesThreshold,
+      stackId: this.stackId,
+      whereFilter: parsedFilter,
+    });
 
     const depShapes: Array<{
       depIndex: number;
@@ -334,54 +344,47 @@ export class ShapeManager {
       }
     }
 
-    // 2. Ensure PostgreSQL PUBLICATION + REPLICA IDENTITY FULL BEFORE taking snapshot!
-    let preFetchedRel: RelationInfo | null = null;
-    if (this.publicationManager && this.snapshotProvider.getRelationInfo) {
-      preFetchedRel = await this.snapshotProvider.getRelationInfo(
-        def.schema,
-        def.table
-      );
-      if (!preFetchedRel) {
-        throw new Error(
-          `Relation "${def.schema}"."${def.table}" does not exist`
-        );
-      }
-      await this.publicationManager.addShape(handle, {
-        schema: preFetchedRel.schema,
-        table: preFetchedRel.table,
-        oid: preFetchedRel.oid,
-      });
-      if (preFetchedRel.children && preFetchedRel.children.length > 0) {
-        for (const child of preFetchedRel.children) {
-          if (child.oid !== undefined) {
-            await this.publicationManager.addShape(
-              `${handle}:part:${child.schema}.${child.table}`,
-              {
-                schema: child.schema,
-                table: child.table,
-                oid: child.oid,
-              }
-            );
-          }
-        }
-      }
-    }
-
+    const addedPubHandles: string[] = [];
     const walBuffer: CommittedTransaction[] = [];
-    this.inFlightWalBuffers.add(walBuffer);
-    const instance = new ShapeInstance({
-      handle,
-      shapeKey,
-      definition: def,
-      store: this.store,
-      chunkBytesThreshold: this.chunkBytesThreshold,
-      stackId: this.stackId,
-      whereFilter: parsedFilter,
-    });
     const tableKey = `${def.schema}.${def.table}`;
     const bucket = this.ensureTableBucket(tableKey);
 
     try {
+      // 2. Ensure PostgreSQL PUBLICATION + REPLICA IDENTITY FULL BEFORE taking snapshot!
+      let preFetchedRel: RelationInfo | null = null;
+      if (this.publicationManager && this.snapshotProvider.getRelationInfo) {
+        preFetchedRel = await this.snapshotProvider.getRelationInfo(
+          def.schema,
+          def.table
+        );
+        if (!preFetchedRel) {
+          throw new Error(
+            `Relation "${def.schema}"."${def.table}" does not exist`
+          );
+        }
+        await this.publicationManager.addShape(handle, {
+          schema: preFetchedRel.schema,
+          table: preFetchedRel.table,
+          oid: preFetchedRel.oid,
+        });
+        addedPubHandles.push(handle);
+        if (preFetchedRel.children && preFetchedRel.children.length > 0) {
+          for (const child of preFetchedRel.children) {
+            if (child.oid !== undefined) {
+              const childHandle = `${handle}:part:${child.schema}.${child.table}`;
+              await this.publicationManager.addShape(childHandle, {
+                schema: child.schema,
+                table: child.table,
+                oid: child.oid,
+              });
+              addedPubHandles.push(childHandle);
+            }
+          }
+        }
+      }
+
+      this.inFlightWalBuffers.add(walBuffer);
+
       // Seed subquery dependency sets prior to snapshot initialization
       for (const dep of depShapes) {
         const initialSet = dep.shape.computeProjectedValueSet(dep.columns);
@@ -559,7 +562,12 @@ export class ShapeManager {
       this.unregisterShapeRouting(bucket, instance);
       this.store.deleteShape(handle);
       if (this.publicationManager) {
-        await this.publicationManager.removeShape(handle).catch(() => {});
+        if (!addedPubHandles.includes(handle)) {
+          addedPubHandles.push(handle);
+        }
+        for (const h of addedPubHandles) {
+          await this.publicationManager.removeShape(h).catch(() => {});
+        }
       }
       throw err;
     } finally {
