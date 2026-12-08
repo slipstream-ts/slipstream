@@ -333,6 +333,9 @@ export class ShapeManager {
       this.bindRowMembershipCallback(bucket, instance);
 
       if (instance.rehydrateFromStore(meta.relation)) {
+        if (instance.lastSeenLsn > this.globalLastProcessedLsn) {
+          this.globalLastProcessedLsn = instance.lastSeenLsn;
+        }
         this.registerShapeRouting(bucket, instance);
         this.byHandle.set(handle, instance);
         this.activeByShapeKey.set(meta.shapeKey, instance);

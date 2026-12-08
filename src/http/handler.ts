@@ -63,6 +63,10 @@ export interface ElectricHttpHandlerOptions {
   sendCacheHeaders?: boolean;
   secret?: string;
   isHealthy?: () => boolean;
+  /** True once `/v1/health` should report `{"status":"draining"}` (e.g. during pre-drain LB cutover). */
+  isDraining?: () => boolean;
+  /** False before the initial replication slot check completes on boot, answering `/v1/shape` with 503 Retry-After: 1. */
+  isReady?: () => boolean;
   authorizeRequest?: (
     req: Request,
     def: ShapeDefinition
@@ -93,6 +97,9 @@ export function createElectricHttpHandler(
     }
 
     if (url.pathname === "/v1/health" && request.method === "GET") {
+      if (shapeManager.isDraining || options.isDraining?.()) {
+        return jsonResponse({ status: "draining" }, 503);
+      }
       const healthy = options.isHealthy ? options.isHealthy() : true;
       return jsonResponse(
         { status: healthy ? "active" : "starting" },
@@ -102,6 +109,20 @@ export function createElectricHttpHandler(
 
     if (url.pathname !== "/v1/shape") {
       return jsonResponse({ error: "Not found" }, 404);
+    }
+
+    if (shapeManager.isDraining) {
+      return retryableUnavailableResponse(
+        "Server is shutting down, retry shortly",
+        sendCacheHeaders
+      );
+    }
+
+    if (options.isReady && !options.isReady()) {
+      return retryableUnavailableResponse(
+        "Sync service is starting replication, retry shortly",
+        sendCacheHeaders
+      );
     }
 
     if (options.secret) {
@@ -1116,7 +1137,7 @@ function serveLiveSse(
 
   const headers = buildShapeResponseHeaders({
     handle: shape.handle,
-    offset: shape.currentOffset,
+    offset: parsedReq.offset,
     isLive: true,
     isSse: true,
     isUpToDate: true,
@@ -1333,15 +1354,21 @@ export function isTransientDatabaseError(err: unknown): boolean {
   return TRANSIENT_CONNECTION_MESSAGE.test(err.message);
 }
 
-function transientDatabaseErrorResponse(sendCacheHeaders: boolean): Response {
-  const res = jsonError(
-    "Database is temporarily unavailable, retry shortly",
-    503,
-    sendCacheHeaders
-  );
+function retryableUnavailableResponse(
+  message: string,
+  sendCacheHeaders: boolean
+): Response {
+  const res = jsonError(message, 503, sendCacheHeaders);
   res.headers.set("retry-after", "1");
   res.headers.set("cache-control", "no-store");
   return res;
+}
+
+function transientDatabaseErrorResponse(sendCacheHeaders: boolean): Response {
+  return retryableUnavailableResponse(
+    "Database is temporarily unavailable, retry shortly",
+    sendCacheHeaders
+  );
 }
 
 function jsonError(

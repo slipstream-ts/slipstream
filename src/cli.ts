@@ -87,6 +87,24 @@ async function main(): Promise<void> {
     process.env.ELECTRIC_PUBLICATION_NAME ??
     `electric_ts_publication_${streamId}`;
 
+  const shutdownTimeoutMs = Math.max(
+    1_000,
+    Number(process.env.ELECTRIC_SHUTDOWN_TIMEOUT_MS ?? "20000") || 20_000
+  );
+  const configuredDrainMs = process.env.ELECTRIC_DRAIN_TIMEOUT_MS
+    ? Number(process.env.ELECTRIC_DRAIN_TIMEOUT_MS)
+    : 5_000;
+  // Always reserve budget after HTTP drain for replication CopyDone + SQLite WAL checkpoint.
+  const drainTimeoutMs = Math.min(
+    Number.isFinite(configuredDrainMs) && configuredDrainMs >= 0
+      ? configuredDrainMs
+      : 5_000,
+    Math.max(500, shutdownTimeoutMs - 3_000)
+  );
+  const preDrainDelayMs = process.env.ELECTRIC_PRE_DRAIN_DELAY_MS
+    ? Math.max(0, Number(process.env.ELECTRIC_PRE_DRAIN_DELAY_MS) || 0)
+    : undefined;
+
   const server = await startElectricServer({
     port,
     hostname,
@@ -95,6 +113,8 @@ async function main(): Promise<void> {
     sqliteLockTimeoutMs: process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS
       ? Number(process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS)
       : undefined,
+    drainTimeoutMs,
+    preDrainDelayMs,
     secret,
     slotName,
     publicationName,
@@ -115,9 +135,6 @@ async function main(): Promise<void> {
   // Graceful shutdown on SIGTERM / SIGINT: drain HTTP clients, save and acknowledge the
   // last replicated transaction, release the replication slot, checkpoint SQLite.
   // A second signal, or ELECTRIC_SHUTDOWN_TIMEOUT_MS (default 20s), forces exit.
-  const shutdownTimeoutMs = Number(
-    process.env.ELECTRIC_SHUTDOWN_TIMEOUT_MS ?? "20000"
-  );
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) {

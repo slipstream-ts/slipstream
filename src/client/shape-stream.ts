@@ -66,12 +66,45 @@ export type ShapeStreamSubscriber = (
 
 export class FetchBackoffError extends Error {
   public readonly status: number;
+  public readonly retryAfterMs: number;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, retryAfterMs = 0) {
     super(message);
     this.name = "FetchBackoffError";
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+export function parseRetryAfterMs(retryAfter: string | null | undefined): number {
+  if (!retryAfter) return 0;
+  const sec = Number(retryAfter);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(Math.round(sec * 1000), 3_600_000);
+  }
+  const dateMs = Date.parse(retryAfter);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, Math.min(dateMs - Date.now(), 3_600_000));
+  }
+  return 0;
+}
+
+function abortableClientSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (typeof timer === "object" && "unref" in timer) {
+      timer.unref();
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function formatColumnsParam(columns: string | string[]): string {
@@ -245,15 +278,47 @@ export class ShapeStream {
           bigintSafeJson(subset.orderByExpr)
         );
       }
-      init = { method: "GET", headers };
+      init = { method: "GET", headers, signal: this.internalAbort.signal };
     }
 
-    const res = await fetchFn(url.toString(), init);
+    if (method === "POST") {
+      init.signal = this.internalAbort.signal;
+    }
+
+    let res: Response | undefined;
+    let attemptBackoff = 200;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await fetchFn(url.toString(), init);
+        if (
+          (res.status >= 500 || res.status === 429) &&
+          attempt < 4 &&
+          !this.internalAbort.signal.aborted
+        ) {
+          const retryMs = Math.max(
+            parseRetryAfterMs(res.headers.get("retry-after")),
+            Math.floor((0.5 + Math.random() * 0.5) * attemptBackoff)
+          );
+          await res.arrayBuffer().catch(() => {});
+          await abortableClientSleep(retryMs, this.internalAbort.signal);
+          attemptBackoff = Math.min(attemptBackoff * 2, 4_000);
+          continue;
+        }
+        break;
+      } catch (err) {
+        if (attempt >= 4 || this.internalAbort.signal.aborted) throw err;
+        const retryMs = Math.floor((0.5 + Math.random() * 0.5) * attemptBackoff);
+        await abortableClientSleep(retryMs, this.internalAbort.signal);
+        attemptBackoff = Math.min(attemptBackoff * 2, 4_000);
+      }
+    }
+
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       throw new FetchBackoffError(
         `Electric subset HTTP ${res.status}: ${text}`,
-        res.status
+        res.status,
+        parseRetryAfterMs(res.headers.get("retry-after"))
       );
     }
 
@@ -341,10 +406,12 @@ export class ShapeStream {
         }
 
         if (!res.ok) {
+          const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
           const text = await res.text().catch(() => "");
           throw new FetchBackoffError(
             `Electric HTTP ${res.status}: ${text}`,
-            res.status
+            res.status,
+            retryAfterMs
           );
         }
 
@@ -399,11 +466,19 @@ export class ShapeStream {
         if (
           err instanceof FetchBackoffError &&
           err.status >= 400 &&
-          err.status < 500
+          err.status < 500 &&
+          err.status !== 429
         ) {
           return;
         }
-        await new Promise((r) => setTimeout(r, backoffMs));
+        const serverMinMs =
+          err instanceof FetchBackoffError ? err.retryAfterMs : 0;
+        const jitteredMs = Math.floor((0.5 + Math.random() * 0.5) * backoffMs);
+        await abortableClientSleep(
+          Math.max(serverMinMs, jitteredMs),
+          this.internalAbort.signal
+        );
+        if (this.internalAbort.signal.aborted) return;
         backoffMs = Math.min(backoffMs * 2, 5_000);
       }
     }
@@ -419,12 +494,19 @@ export class ShapeStream {
       return;
     }
     if (!res.ok || !res.body) {
+      const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
       const text = await res.text().catch(() => "");
       throw new FetchBackoffError(
         `Electric SSE HTTP ${res.status}: ${text}`,
-        res.status
+        res.status,
+        retryAfterMs
       );
     }
+
+    const respHandle = res.headers.get(SHAPE_HANDLE_HEADER);
+    if (respHandle) this.currentHandle = respHandle;
+    const respCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
+    if (respCursor) this.currentCursor = respCursor;
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
@@ -458,6 +540,12 @@ export class ShapeStream {
           } else if (isControlMessage(parsed)) {
             if (parsed.offset) {
               this.currentOffset = parsed.offset;
+            } else if (
+              parsed.headers.control === "up-to-date" &&
+              typeof parsed.headers.global_last_seen_lsn === "string" &&
+              parsed.headers.global_last_seen_lsn.length > 0
+            ) {
+              this.currentOffset = `${parsed.headers.global_last_seen_lsn}_0`;
             }
             if (parsed.headers.control === "must-refetch") {
               await this.handleReset(undefined);
