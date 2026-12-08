@@ -703,6 +703,47 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     assert.equal((await request("x = 'b'")).status, 200);
   });
 
+  it("refuses ordering comparisons on jsonb with a 400 and serves equality (eighteenth review)", async () => {
+    await admin.query(`CREATE TABLE "${schema}".docs (id int PRIMARY KEY, j jsonb, js jsonb[])`);
+    await admin.query(
+      `INSERT INTO "${schema}".docs VALUES (1, '[null]', '{"[null]"}'), (2, '2', '{"2"}'), (3, '[1, 2]', '{"[1, 2]"}')`
+    );
+    const docs = (where: string) =>
+      fetch(
+        `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.docs`)}&offset=-1&where=${encodeURIComponent(where)}`
+      );
+    // Postgres: [null] < [1] (true), 2 < [1] (true), [1, 2] < [1] (false). The evaluator does
+    // not order jsonb values, so it must not answer.
+    for (const where of [
+      "j < '[1]'::jsonb",
+      "j < ANY(ARRAY['[1]'::jsonb])",
+      "j > ALL(ARRAY['[1]'::jsonb])",
+      "js <= ARRAY['[1]'::jsonb]",
+      "j BETWEEN '[null]'::jsonb AND '[1]'::jsonb",
+      "greatest(j, '[1]'::jsonb) = j",
+      "(j, id) < ('[1]'::jsonb, 5)",
+    ]) {
+      const res = await docs(where);
+      assert.equal(res.status, 400, where);
+      const errors = ((await res.json()) as { errors: { where: string[] } }).errors.where;
+      assert.match(errors[0]!, /on jsonb is not supported/, where);
+    }
+    for (const [where, ids] of [
+      ["j = '[null]'::jsonb", ["1"]],
+      ["j = ANY(ARRAY['2'::jsonb, '[1, 2]'::jsonb])", ["2", "3"]],
+      ["j != ALL(ARRAY['2'::jsonb, '[1, 2]'::jsonb])", ["1"]],
+      ["js = ARRAY['[null]'::jsonb]", ["1"]],
+      ["j @> '[1]'::jsonb", ["3"]],
+    ] as Array<[string, string[]]>) {
+      const res = await docs(where);
+      assert.equal(res.status, 200, where);
+      const rows = ((await res.json()) as Array<{ value?: { id: string } }>).filter((m) => m.value);
+      assert.deepEqual(rows.map((m) => m.value!.id).sort(), ids, where);
+      const [pg] = await admin.query(`SELECT id FROM "${schema}".docs WHERE ${where} ORDER BY id`);
+      assert.deepEqual(pg!.rows.map((r) => String(r.id)), ids, `${where} (Postgres)`);
+    }
+  });
+
   it("matches a subquery on numeric columns whose values print differently (eleventh review)", async () => {
     await admin.query(`CREATE TABLE "${schema}".rates (id int PRIMARY KEY, x numeric)`);
     await admin.query(`CREATE TABLE "${schema}".orders (id int PRIMARY KEY, n numeric)`);
@@ -1333,7 +1374,9 @@ describe("WHERE evaluator: sixteenth review of #27", () => {
       ["coalesce(j, '1'::jsonb) = 'null'::jsonb", true],
       ["j::text = 'null'", true],
       ["j::text || 'x' = 'nullx'", true],
-      // jsonb orders null before everything except an empty array
+      // jsonb orders null before everything except an empty array. Shapes with an ordering
+      // comparison on jsonb are refused since the eighteenth review (the rest of the jsonb
+      // order is not implemented); these keep a JSON null from being read as SQL NULL there.
       ["j < '1'::jsonb", true],
       ["j < '\"a\"'::jsonb", true],
       ["j < 'false'::jsonb", true],
@@ -1457,5 +1500,84 @@ describe("WHERE evaluator: seventeenth review of #27", () => {
     assert.equal(matches("greatest(n, '1e1000') = n", { n: big }), true);
     assert.equal(matches("nullif(n, '1e1000') IS NULL", { n: big }), true);
     assert.equal(matches("n = '1e1000'::text::numeric", { n: big }), true);
+  });
+});
+
+describe("WHERE evaluator: eighteenth review of #27", () => {
+  const withJson: RelationInfo = {
+    ...rel,
+    columns: [
+      ...rel.columns,
+      { name: "j", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+      { name: "js", typeOid: 3807, typeName: "jsonb", typeMod: -1, isKey: false, dimensions: 1 },
+    ],
+  };
+  const problems = (where: string, params?: Record<string, string>) =>
+    compileWhereClause(where, params).collationProblems(withJson);
+
+  it("an ordering comparison on jsonb is refused", () => {
+    // Postgres orders jsonb by rules of its own: [null] < [1], 2 < [1], [3] < [1, 2]. The
+    // evaluator has no jsonb ordering (inside ANY/ALL it even used the SQL array rules, where
+    // NULL sorts last), so these shapes are refused instead of selecting other rows.
+    for (const [where, params] of [
+      ["j < '[1]'::jsonb"],
+      ["'[1]'::jsonb >= j"],
+      ["j <= $1", { "1": "[1]" }],
+      ["j < ANY(ARRAY['[1]'::jsonb])"],
+      ["j > ALL(ARRAY['[1]'::jsonb])"],
+      ["j >= ANY('{\"[1]\"}'::jsonb[])"],
+      ["'[1]'::jsonb < ANY(js)"],
+      ["j <= ALL(js)"],
+      ["js < ARRAY['[1]'::jsonb]"],
+      ["js >= '{}'"],
+      ["j BETWEEN '[null]'::jsonb AND '[1]'::jsonb"],
+      ["'[1]'::jsonb BETWEEN j AND j"],
+      ["j NOT BETWEEN SYMMETRIC '1'::jsonb AND '2'::jsonb"],
+      ["js BETWEEN ARRAY['1'::jsonb] AND ARRAY['2'::jsonb]"],
+      ["greatest(j, '[1]'::jsonb) = j"],
+      ["least('[1]'::jsonb, j) = j"],
+      ["greatest(js, ARRAY['1'::jsonb]) = js"],
+      ["(j, i) < ('[1]'::jsonb, 1)"],
+      ["(i, j) >= (1, '[1]'::jsonb)"],
+      ["(js, i) <= (ARRAY['1'::jsonb], 1)"],
+      ["(i, j) BETWEEN (1, '1'::jsonb) AND (2, '2'::jsonb)"],
+      ["coalesce(j, '1'::jsonb) < '2'::jsonb"],
+      ["i = 1 OR NOT (j > '1'::jsonb)"],
+    ] as Array<[string, Record<string, string>?]>) {
+      const found = problems(where, params);
+      assert.equal(found.length, 1, where);
+      assert.match(found[0]!, /on jsonb is not supported/, where);
+    }
+  });
+
+  it("equality and containment on jsonb are served and match Postgres", () => {
+    // Expected values are what Postgres 16 returns for j = '[null]', js = '{"[null]","2"}'.
+    const row = { j: "[null]", js: '{"[null]","2"}', i: "1" };
+    for (const [where, expected] of [
+      ["j = '[null]'::jsonb", true],
+      ["j != '[1]'::jsonb", true],
+      ["j = ANY(ARRAY['[1]'::jsonb, '[null]'::jsonb])", true],
+      ["j = ANY(ARRAY['[1]'::jsonb])", false],
+      ["j != ALL(ARRAY['[1]'::jsonb, '2'::jsonb])", true],
+      ["j != ANY(ARRAY['[null]'::jsonb])", false],
+      ["j = ANY(js)", true],
+      ["'2'::jsonb = ANY(js)", true],
+      ["'[1]'::jsonb != ALL(js)", true],
+      ["j IN ('[1]'::jsonb, '[null]'::jsonb)", true],
+      ["j IS NOT DISTINCT FROM '[null]'::jsonb", true],
+      ["js = ARRAY['[null]'::jsonb, '2'::jsonb]", true],
+      ["js != ARRAY['[null]'::jsonb]", true],
+      ["(j, i) = ('[null]'::jsonb, 1)", true],
+      ["(js, i) != (ARRAY['[null]'::jsonb], 1)", true],
+      ["nullif(j, '[null]'::jsonb) IS NULL", true],
+      ["j @> '[null]'::jsonb", true],
+      ["j <@ '[1, null]'::jsonb", true],
+      // text and numbers taken out of a jsonb value are ordered as usual
+      ["j::text < '[z'", true],
+      ["i < 2 AND j = '[null]'::jsonb", true],
+    ] as Array<[string, boolean]>) {
+      assert.deepEqual(problems(where), [], where);
+      assert.equal(matches(where, row, undefined, withJson), expected, where);
+    }
   });
 });

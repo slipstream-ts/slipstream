@@ -530,6 +530,24 @@ export function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): bool
   return false;
 }
 
+const JSON_TYPE_NAMES = new Set(["json", "jsonb"]);
+
+/** Whether `node` is a json or jsonb value, or an array of them. */
+export function isJsonNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
+  switch (node.kind) {
+    case "column":
+      return JSON_TYPE_NAMES.has(colMap?.get(node.name)?.typeName ?? "");
+    case "cast":
+      return JSON_TYPE_NAMES.has(node.targetType);
+    case "array":
+      return node.elements.some((el) => isJsonNode(el, colMap));
+    case "call":
+      return ARRAY_PASSTHROUGH_FNS.has(node.fnName) && node.args.some((a) => isJsonNode(a, colMap));
+    default:
+      return false;
+  }
+}
+
 /** Element type of the array operands of `node`, if it has any (see NodeInfo.arrayElem). */
 function arrayOperandElem(node: WhereAst, colMap: ColumnMap | undefined): SqlType | undefined {
   let parts: readonly WhereAst[];
@@ -1093,6 +1111,30 @@ export function findCollationProblems(
   };
 
   /**
+   * Postgres orders jsonb values by rules of its own (object > array > boolean > number >
+   * string > null, a longer array after a shorter one, strings in the database collation).
+   * The evaluator does not implement them, so an ordering comparison on jsonb is refused.
+   * Equality and containment are evaluated.
+   */
+  const checkJsonOrdering = (what: string, ...operands: WhereAst[]) => {
+    if (operands.some((operand) => isJsonNode(operand, colMap))) {
+      report(
+        `${what} on jsonb is not supported: electric-ts can't order jsonb values the way Postgres does. Compare with = or @>, or compare a value cast to text or a number.`
+      );
+    }
+  };
+  /** The fields of a row comparison are ordered pair by pair. */
+  const checkRowJsonOrdering = (what: string, left: WhereAst, right: WhereAst) => {
+    if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return;
+    left.elements.forEach((el, i) => {
+      const other = right.elements[i];
+      if (!other) return;
+      checkJsonOrdering(what, el, other);
+      checkRowJsonOrdering(what, el, other);
+    });
+  };
+
+  /**
    * A quoted constant or parameter that Postgres reads as a numeric in exponent notation
    * beyond what the evaluator reads (see NUMERIC_MAX_INPUT_EXPONENT) would silently not match.
    */
@@ -1218,6 +1260,8 @@ export function findCollationProblems(
         if (node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") {
           check(node, `"${node.op}"`, true);
           checkRows(node.left, node.right, `"${node.op}"`, true);
+          checkJsonOrdering(`"${node.op}"`, node.left, node.right);
+          checkRowJsonOrdering(`"${node.op}"`, node.left, node.right);
         } else if (node.op === "=" || node.op === "!=") {
           check(node, `"${node.op}"`, false);
           checkRows(node.left, node.right, `"${node.op}"`, false);
@@ -1233,6 +1277,9 @@ export function findCollationProblems(
         checkRowNumbers(node.expr, node.high);
         check(node, "BETWEEN", true);
         check(node, "BETWEEN", true, nodeInfo(node, colMap).domainHigh);
+        checkJsonOrdering("BETWEEN", node.expr, node.low, node.high);
+        checkRowJsonOrdering("BETWEEN", node.expr, node.low);
+        checkRowJsonOrdering("BETWEEN", node.expr, node.high);
         visit(node.expr);
         visit(node.low);
         visit(node.high);
@@ -1241,6 +1288,9 @@ export function findCollationProblems(
         // The elements of `n = ANY('{...}')` are compared one by one in the node's domain.
         checkArrayNumbers(nodeInfo(node, colMap).domain, node.right);
         check(node, `"${node.op} ${node.quantifier}"`, node.op !== "=" && node.op !== "!=");
+        if (node.op !== "=" && node.op !== "!=") {
+          checkJsonOrdering(`"${node.op} ${node.quantifier}"`, node.left, node.right);
+        }
         visit(node.left);
         visit(node.right);
         return;
@@ -1274,6 +1324,7 @@ export function findCollationProblems(
       case "call":
         if (node.fnName === "GREATEST" || node.fnName === "LEAST") {
           check(node, `${node.fnName.toLowerCase()}()`, true);
+          checkJsonOrdering(`${node.fnName.toLowerCase()}()`, ...node.args);
         } else if (node.fnName === "NULLIF" || node.fnName === "LIKE" || node.fnName === "ILIKE") {
           check(node, `${node.fnName.toLowerCase()}()`, false);
         }
