@@ -51,6 +51,12 @@ const textDecoder = new TextDecoder("utf-8");
 export const RELATION_CATALOG_VERSION = 2;
 
 export const PG_DISPLAY_SETTINGS = [
+  // Not a display setting, but it must hold on every connection that receives
+  // client-written text: our lexer and `quoteLiteral` treat a backslash inside
+  // '...' as an ordinary character. With `off` (possible per server, database or
+  // role) \' is an escaped quote, so a string literal ends somewhere else for
+  // PostgreSQL than it does for us.
+  "SET standard_conforming_strings = on",
   "SET bytea_output = 'hex'",
   "SET DateStyle = 'ISO, DMY'",
   "SET TimeZone = 'UTC'",
@@ -1202,7 +1208,10 @@ export class PostgresWireClient {
     await this.applyDisplaySettings();
 
     const quotedSlot = `"${options.slotName.replace(/"/g, '""')}"`;
-    const quotedPub = `'${options.publicationName.replace(/'/g, "''")}'`;
+    // pgoutput parses `publication_names` as a comma-separated list of SQL identifiers
+    // (folding unquoted names to lower case and splitting on commas), so quote as an
+    // identifier first, then as a string literal.
+    const quotedPub = quoteLiteral(quoteIdent(options.publicationName));
 
     if (options.createSlotIfMissing) {
       try {
@@ -1489,11 +1498,11 @@ export function rewriteSqlPlaceholders(
       continue;
     }
 
-    // Single-line comment (`-- ...\n`)
+    // Single-line comment (`-- ...` terminated by `\n` or `\r`, matching PostgreSQL `scan.l`)
     if (ch === "-" && sql[i + 1] === "-") {
       const start = i;
       i += 2;
-      while (i < len && sql[i] !== "\n") i++;
+      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") i++;
       out += sql.slice(start, i);
       continue;
     }
@@ -1879,13 +1888,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         ? buildOrderedParamList(subset.params, subset.where)
         : [];
 
+      // Each client-written fragment is followed by a newline: a fragment may end
+      // with a `--` comment, which would otherwise comment out what comes next
+      // (the closing parenthesis, or LIMIT / OFFSET).
       const whereParts: string[] = [];
       if (def.where) {
-        whereParts.push(`(${def.where})`);
+        whereParts.push(`(${def.where}\n)`);
       }
       if (subset.where) {
         const shifted = shiftSqlPlaceholders(subset.where, baseParams.length);
-        whereParts.push(`(${shifted})`);
+        whereParts.push(`(${shifted}\n)`);
       }
 
       let sql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
@@ -1893,7 +1905,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         sql += ` WHERE ${whereParts.join(" AND ")}`;
       }
       if (subset.orderBy) {
-        sql += ` ORDER BY ${subset.orderBy}`;
+        sql += ` ORDER BY ${subset.orderBy}\n`;
       }
       if (subset.limit !== undefined) {
         sql += ` LIMIT ${Math.floor(subset.limit)}`;

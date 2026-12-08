@@ -924,7 +924,7 @@ export class ShapeManager {
       const nextParamIdx = baseParams.length + 1;
       const quotedCol = `"${colName.replace(/"/g, '""')}"`;
       const whereSql = def.where
-        ? `(${def.where}) AND ${quotedCol} = ANY($${nextParamIdx})`
+        ? `(${def.where}\n) AND ${quotedCol} = ANY($${nextParamIdx})`
         : `${quotedCol} = ANY($${nextParamIdx})`;
       const res = await this.snapshotProvider.queryRows(
         def.schema,
