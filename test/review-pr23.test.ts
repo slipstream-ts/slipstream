@@ -347,3 +347,93 @@ describe(
     });
   }
 );
+
+describe(
+  "PR #23 review: standard_conforming_strings = off (live PostgreSQL)",
+  { skip: !pgAvailable },
+  () => {
+    // A role-level setting, so that no other test's session is affected.
+    const runTag = Date.now().toString(36);
+    const role = `rv23_scs_${runTag}`;
+    const table = `rv23_scs_items_${runTag}`;
+    const pwned = `rv23_pwned_${runTag}`;
+    const slotName = `rv23_scs_slot_${runTag}`;
+    const pubName = `rv23_scs_pub_${runTag}`;
+    let admin: PostgresWireClient;
+    let electric: RunningElectricServer;
+
+    before(async () => {
+      admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await admin.connect();
+      await admin.query(
+        `CREATE ROLE "${role}" LOGIN SUPERUSER PASSWORD 'password';
+         ALTER ROLE "${role}" SET standard_conforming_strings = off;
+         CREATE TABLE "${table}" (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO "${table}" VALUES (1, 'a')`
+      );
+      const url = new URL(LIVE_PG_URL);
+      url.username = role;
+      url.password = "password";
+      electric = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: url.toString(),
+        slotName,
+        publicationName: pubName,
+      });
+    });
+
+    after(async () => {
+      await electric?.stop();
+      if (admin) {
+        await admin.query(`DROP TABLE IF EXISTS "${table}"`).catch(() => {});
+        await admin.query(`DROP TABLE IF EXISTS "${pwned}"`).catch(() => {});
+        await admin
+          .query(`SELECT pg_drop_replication_slot('${slotName}')`)
+          .catch(() => {});
+        await admin
+          .query(`DROP PUBLICATION IF EXISTS "${pubName}"`)
+          .catch(() => {});
+        await admin.query(`DROP ROLE IF EXISTS "${role}"`).catch(() => {});
+        await admin.close().catch(() => {});
+      }
+    });
+
+    it("does not run stacked statements smuggled through the table name", async () => {
+      // With standard_conforming_strings = off, \' is an escaped quote, so
+      // doubling the quote no longer closes the hole in the catalog lookup,
+      // which still goes through the Simple Query protocol.
+      const res = await getShape(electric, {
+        schema: "public",
+        table: `x\\'; CREATE TABLE "${pwned}" (id INT); SELECT 1 FROM pg_class c WHERE true --`,
+        offset: "-1",
+      });
+      const exists = await admin.query(
+        `SELECT count(*) AS n FROM pg_class WHERE relname = '${pwned}'`
+      );
+      assert.equal(
+        Number(exists[0]!.rows[0]!.n),
+        0,
+        "a CREATE TABLE smuggled through the table parameter was executed"
+      );
+      assert.equal(res.status, 400, res.body);
+    });
+
+    it("reads string literals in `where` the same way the lexer does", async () => {
+      const key = 2323003;
+      await getShape(electric, {
+        table,
+        offset: "-1",
+        where: `name = '\\'' OR (SELECT pg_try_advisory_lock(${key})) --'`,
+      });
+      const res = await admin.query(
+        `SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND objid = ${key}`
+      );
+      assert.equal(
+        Number(res[0]!.rows[0]!.n),
+        0,
+        "PostgreSQL ran SQL that the lexer read as part of a string literal"
+      );
+    });
+  }
+);
