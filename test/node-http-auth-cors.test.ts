@@ -351,6 +351,41 @@ describe("auth file, CORS allowlist, body limit and drain over HTTP/2", () => {
     }
   });
 
+  it("serves the dashboard and its API over HTTP/2", async () => {
+    const server = await startElectricServer({
+      port: 0,
+      secret: "s3cret",
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          return { relation: todosRel, lsn: 900n, rows: seedRows };
+        },
+      },
+    });
+    const session = http2.connect(server.url);
+    try {
+      const page = await h2Request(session, { ":method": "GET", ":path": "/dashboard" });
+      assert.equal(page.status, 200);
+      assert.match(String(page.headers["content-type"]), /text\/html/);
+
+      const denied = await h2Request(session, {
+        ":method": "GET",
+        ":path": "/dashboard/api/stats",
+      });
+      assert.equal(denied.status, 401);
+
+      const stats = await h2Request(session, {
+        ":method": "GET",
+        ":path": "/dashboard/api/stats",
+        authorization: "Bearer s3cret",
+      });
+      assert.equal(stats.status, 200);
+      assert.equal(typeof JSON.parse(stats.body.toString("utf8")), "object");
+    } finally {
+      session.close();
+      await server.stop();
+    }
+  });
+
   it("answers a pending long-poll and tells the session to go away on stop()", async () => {
     const server = await startServer();
     const session = http2.connect(server.url);

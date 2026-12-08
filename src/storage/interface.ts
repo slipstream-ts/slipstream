@@ -74,6 +74,11 @@ export interface CompactionStats {
   remainingEntries: number;
 }
 
+export interface ShapeStorageStats {
+  rowCount: number;
+  chunkCount: number;
+}
+
 export interface ShapeLogStore {
   initShape(meta: StoredShapeMeta): void;
   getShapeMeta(handle: string): StoredShapeMeta | null;
@@ -134,6 +139,12 @@ export interface ShapeLogStore {
   getRowKeys?(handle: string): Iterable<string>;
 
   getEntryCount(handle: string): number;
+
+  /**
+   * Optional cheap per-shape storage stats for diagnostics (built-in dashboard).
+   * `rowCount` is the number of materialized rows; `chunkCount` the number of log chunk checkpoints.
+   */
+  getShapeStats?(handle: string): ShapeStorageStats;
 
   compact(handle: string, options?: CompactionOptions): CompactionStats;
 

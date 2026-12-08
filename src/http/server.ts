@@ -42,6 +42,7 @@ import {
   type ElectricAuthConfig,
   type NormalizedElectricAuth,
 } from "./auth.ts";
+import { createDashboard, type ElectricDashboard } from "./dashboard.ts";
 
 export interface ElectricTlsConfig {
   cert: string | Buffer;
@@ -103,6 +104,11 @@ export interface ElectricServerConfig {
    * requests, before closing the remaining sockets (default 5000 ms).
    */
   drainTimeoutMs?: number;
+  /**
+   * Built-in dashboard at `/dashboard`, gated by `secret`. Defaults to on when a `secret` is set and
+   * off otherwise (pass `true` to serve it without a secret, e.g. local development).
+   */
+  dashboard?: boolean | { basePath?: string };
 }
 
 export interface RunningElectricServer {
@@ -112,6 +118,7 @@ export interface RunningElectricServer {
   readonly shapeManager: ShapeManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
+  readonly dashboard?: ElectricDashboard;
   /**
    * Graceful shutdown: report `draining` on health checks, answer new requests with 503,
    * answer pending long-polls and end SSE streams at each client's current offset,
@@ -302,8 +309,29 @@ export async function startElectricServer(
     authorizeRequest: config.authorizeRequest,
   };
 
-  const handler = createElectricHttpHandler(handlerOptions);
+  const shapeHandler = createElectricHttpHandler(handlerOptions);
   const coreHandler = createElectricCoreHandler(handlerOptions);
+
+  const activeSockets = new Set<net.Socket>();
+  const dashboard =
+    (config.dashboard ?? Boolean(config.secret)) !== false
+      ? createDashboard({
+          shapeManager,
+          store,
+          secret: config.secret,
+          basePath: typeof config.dashboard === "object" ? config.dashboard.basePath : undefined,
+          sqlitePath: config.store ? undefined : (config.sqlitePath ?? ":memory:"),
+          databaseUrl: config.databaseUrl,
+          pgStreamFactory: config.pgStreamFactory,
+          slotName: config.slotName ?? "electric_ts_slot",
+          publicationName,
+          isReplicationConnected: () => replicationConnected,
+          getOpenConnections: () => activeSockets.size,
+        })
+      : undefined;
+  const handler = dashboard
+    ? async (request: Request) => (await dashboard.handle(request)) ?? shapeHandler(request)
+    : shapeHandler;
 
   const hostname = config.hostname ?? "127.0.0.1";
   const requestedPort = config.port ?? 3000;
@@ -325,11 +353,13 @@ export async function startElectricServer(
       shapeManager,
       publicationManager,
       store,
+      dashboard,
       async stop() {
         if (evictionTimer) {
           clearInterval(evictionTimer);
           evictionTimer = null;
         }
+        dashboard?.close();
         shapeManager.drainLiveRequests();
         abortController.abort();
         if (replicationLoopPromise) {
@@ -400,6 +430,12 @@ export async function startElectricServer(
     try {
       const method = req.method ?? "GET";
       const rawUrl = req.url ?? "/";
+
+      // The dashboard serves its own routes and counts live shape requests.
+      if (dashboard) {
+        const handled = dashboard.handleNode(req, res);
+        if (handled === true || (handled !== false && (await handled))) return;
+      }
 
       // Zero-allocation fast paths for CORS preflight & health probes
       if (method === "OPTIONS") {
@@ -678,7 +714,6 @@ export async function startElectricServer(
     }
   };
 
-  const activeSockets = new Set<net.Socket>();
   const activeH2Sessions = new Set<http2.ServerHttp2Session>();
   const keepAliveTimeoutMs = config.keepAliveTimeoutMs ?? 65_000;
   const headersTimeoutMs = config.headersTimeoutMs ?? 66_000;
@@ -784,6 +819,7 @@ export async function startElectricServer(
     shapeManager,
     publicationManager,
     store,
+    dashboard,
     async stop() {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
@@ -859,6 +895,7 @@ export async function startElectricServer(
           clearInterval(evictionTimer);
           evictionTimer = null;
         }
+        dashboard?.close();
         abortController.abort();
         if (replicationLoopPromise) {
           await replicationLoopPromise.catch(() => {});
