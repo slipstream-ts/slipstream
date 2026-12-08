@@ -155,6 +155,24 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(matches("b IN (9007199254740993, f)", { b: "9007199254740993", f: "0" }), true);
   });
 
+  it("real stays real in coalesce/greatest/least and multi-item IN lists (second review)", () => {
+    assert.equal(matches("coalesce(r, 0.1)::text = '0.1'", { r: "0.1" }), true);
+    assert.equal(matches("greatest(r, 0.1)::text = '0.1'", { r: "0.1" }), true);
+    assert.equal(matches("least(r, 1)::text = '0.1'", { r: "0.1" }), true);
+    assert.equal(matches("nullif(r, 0.2)::text = '0.1'", { r: "0.1" }), true);
+    // one constant item is a plain `=` (real vs numeric compares as float8); two make an array
+    assert.equal(matches("r IN (0.1)", { r: "0.1" }), false);
+    assert.equal(matches("r IN (0.1, 0.2)", { r: "0.1" }), true);
+    assert.equal(matches("r = ANY(ARRAY[0.1, 0.2])", { r: "0.1" }), false);
+    assert.equal(matches("r = ANY(ARRAY[r, 0.2])", { r: "0.1" }), true);
+  });
+
+  it("-9223372036854775808 is an int8 literal (second review)", () => {
+    assert.equal(matches("-9223372036854775808 / 3 = -3074457345618258602", {}), true);
+    assert.equal(matches("-(9223372036854775808) / 3 = -3074457345618258602", {}), true);
+    assert.equal(matches("b = -9223372036854775808", { b: "-9223372036854775808" }), true);
+  });
+
   it("numeric subquery keys match the dependency's printed scale or the trimmed value", () => {
     const f = compileWhereClause("n IN (SELECT n FROM child)");
     const run = (n: string, keys: string[]) =>
@@ -162,6 +180,173 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(run("1.50", ["v:1.5"]), true);
     assert.equal(run("1.50", ["v:1.50"]), true);
     assert.equal(run("1.50", ["v:1.6"]), false);
+  });
+
+  it("float subquery keys use Postgres float output (third review)", () => {
+    const run = (where: string, row: RowData, keys: string[]) =>
+      compileWhereClause(where).evaluate({ id: "1", ...row }, rel, new Map([[0, new Set(keys)]]));
+    assert.equal(run("r IN (SELECT r FROM child)", { r: "0.1" }, ["v:0.1"]), true);
+    assert.equal(run("f IN (SELECT f FROM child)", { f: "1e+15" }, ["v:1e+15"]), true);
+    assert.equal(run("(r, i) IN (SELECT r, i FROM child)", { r: "0.1", i: "2" }, ['["v:0.1","v:2"]']), true);
+    assert.equal(run("r IN (SELECT r FROM child)", { r: "0.2" }, ["v:0.1"]), false);
+  });
+
+  it("numeric array casts keep exact elements (third review)", () => {
+    assert.equal(matches("n = ANY('{9007199254740993}'::numeric[])", { n: "9007199254740993" }), true);
+    assert.equal(matches("n = ANY('{9007199254740992}'::numeric[])", { n: "9007199254740993" }), false);
+    assert.equal(matches("n = ANY(ARRAY[1.50, 2]::numeric[])", { n: "1.5" }), true);
+    assert.equal(matches("r = ANY('{0.1}'::float4[])", { r: "0.1" }), true);
+  });
+
+  it("array casts, containment and unary plus (fourth review)", () => {
+    assert.equal(matches("ARRAY[0.1]::float4[] = '{0.1}'::float4[]", {}), true);
+    assert.equal(matches("ARRAY[0.1]::float8[] = '{0.1}'::float8[]", {}), true);
+    assert.equal(matches("'{1.50}'::numeric[] @> '{1.5}'::numeric[]", {}), true);
+    assert.equal(matches("'{1.5}'::numeric[] <@ ARRAY[1.50, 2]::numeric[]", {}), true);
+    assert.equal(matches("'{1.5}'::numeric[] @> '{1.6}'::numeric[]", {}), false);
+    assert.equal(matches("+'3' / i = 1.5", { i: "2" }), true);
+    assert.equal(matches("+$1 / i = 1.5", { i: "2" }, { "1": "3" }), true);
+  });
+
+  it("array elements take the common or cast element type (fifth review)", () => {
+    assert.equal(matches("ARRAY[r]::numeric[] = '{0.1}'::numeric[]", { r: "0.1" }), true);
+    assert.equal(matches("ARRAY[r, 0.1] = ARRAY[r, r]", { r: "0.1" }), true);
+    assert.equal(matches("ARRAY[f, 0.1] = ARRAY[f, f]", { f: "0.1" }), true);
+    assert.equal(matches("ARRAY[i, 1.5] = ARRAY[1, 1.50]", { i: "1" }), true);
+    assert.equal(matches("ARRAY[i]::int8[] = ARRAY[1]", { i: "1" }), true);
+  });
+
+  it("subquery keys also match a dependency of another number type (fifth review)", () => {
+    const run = (where: string, row: RowData, keys: string[]) =>
+      compileWhereClause(where).evaluate({ id: "1", ...row }, rel, new Map([[0, new Set(keys)]]));
+    assert.equal(run("f IN (SELECT b FROM child)", { f: "1e+15" }, ["v:1000000000000000"]), true);
+    assert.equal(run("f IN (SELECT f FROM child)", { f: "1e+15" }, ["v:1e+15"]), true);
+    assert.equal(run("f IN (SELECT n FROM child)", { f: "0.5" }, ["v:0.5"]), true);
+    assert.equal(
+      run("(f, n) IN (SELECT b, n FROM child)", { f: "1e+15", n: "1.50" }, ['["v:1000000000000000","v:1.5"]']),
+      true
+    );
+    assert.equal(run("f IN (SELECT b FROM child)", { f: "1e+15" }, ["v:1000000000000001"]), false);
+  });
+
+  it("wide composite keys are checked without a combination limit (sixth review)", () => {
+    const cols = Array.from({ length: 10 }, () => "r");
+    const where = `(${cols.join(", ")}) IN (SELECT ${cols.join(", ")} FROM child)`;
+    const key = (v: string) => JSON.stringify(cols.map(() => `v:${v}`));
+    const f = compileWhereClause(where);
+    const run = (keys: string[]) => f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, new Set(keys)]]));
+    assert.equal(run([key("0.1")]), true);
+    assert.equal(run([key("0.2")]), false);
+  });
+
+  it("array-valued expressions keep their element type (sixth review)", () => {
+    assert.equal(matches("(ARRAY[r] || ARRAY[r])::numeric[] = '{0.1,0.1}'::numeric[]", { r: "0.1" }), true);
+    assert.equal(matches("(ARRAY[r] || r)::numeric[] = '{0.1,0.1}'::numeric[]", { r: "0.1" }), true);
+    assert.equal(matches("coalesce(ARRAY[r], ARRAY[r])::numeric[] = '{0.1}'::numeric[]", { r: "0.1" }), true);
+  });
+
+  it("float to numeric rounds exact ties to even, and coalesce converts array results (seventh review)", () => {
+    assert.equal(PgNumeric.fromFloat4(123456.5).toString(), "123456");
+    assert.equal(PgNumeric.fromFloat4(123457.5).toString(), "123458");
+    assert.equal(PgNumeric.fromFloat8(123456789012344.5).toString(), "123456789012344");
+    assert.equal(PgNumeric.fromFloat8(-123456789012344.5).toString(), "-123456789012344");
+    assert.equal(matches("r::numeric > r", { r: "123456.5" }), false);
+    assert.equal(matches("coalesce(ARRAY[0.1], ARRAY[r]) = ARRAY[r]", { r: "0.1" }), true);
+  });
+
+  it("array concat, greatest/least and boolean || (eighth review)", () => {
+    assert.equal(matches("(ARRAY[0.1] || ARRAY[r]) = ARRAY[r, r]", { r: "0.1" }), true);
+    assert.equal(matches("(0.1 || ARRAY[r]) = ARRAY[r, r]", { r: "0.1" }), true);
+    assert.equal(matches("(ARRAY[i] || 0.5) = ARRAY[1.0, 0.50]", { i: "1" }), true);
+    assert.equal(matches("least(ARRAY[0.1], ARRAY[r]) = ARRAY[r]", { r: "0.1" }), true);
+    assert.equal(matches("greatest(ARRAY[0.1], ARRAY[r]) = ARRAY[r]", { r: "0.1" }), true);
+    assert.equal(matches("(true || '') = 'true'", {}), true);
+    assert.equal(matches("('' || false) = 'false'", {}), true);
+    assert.equal(matches("concat(true, '') = 't'", {}), true);
+    assert.equal(matches("(n || 'x') = '1.50x'", { n: "1.50" }), true);
+  });
+
+  it("an untyped literal next to an array is read in the array's element type (ninth review)", () => {
+    const arrays: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "rs", typeOid: 1021, typeName: "float4", typeMod: -1, isKey: false, dimensions: 1 },
+        { name: "xs", typeOid: 1007, typeName: "int4", typeMod: -1, isKey: false, dimensions: 1 },
+        { name: "tags", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
+      ],
+    };
+    const row = { r: "0.1", rs: "{0.1,NULL}", xs: "{1,2}", tags: "{a,NULL}" };
+    const yes = (where: string, params?: Record<string, string>) =>
+      assert.equal(matches(where, row, params, arrays), true, where);
+    const no = (where: string) => assert.equal(matches(where, row, undefined, arrays), false, where);
+    yes("ARRAY[r] = '{0.1}'");
+    yes("'{0.1}' = ARRAY[r]");
+    no("ARRAY[r] <> '{0.1}'");
+    yes("ARRAY[r] = $1", { "1": "{1e-1}" });
+    yes("rs = '{0.1,NULL}'");
+    yes("rs = '{0.1, null}'");
+    no("rs IS DISTINCT FROM '{0.1,NULL}'");
+    yes("rs @> '{0.1}'");
+    yes("'{0.1}' <@ rs");
+    yes("rs && '{0.1}'");
+    yes("rs > '{0.05,1}'");
+    yes("rs IN ('{0.2}', '{0.1,NULL}')");
+    no("rs NOT IN ('{0.1,NULL}')");
+    yes("rs BETWEEN '{0.05}' AND '{0.2}'");
+    yes("nullif(rs, '{0.1,NULL}') IS NULL");
+    yes("coalesce(NULL, '{0.1}', rs) = ARRAY[r]");
+    yes("greatest(rs, '{0.05}') = rs");
+    yes("rs || '{0.1}' = '{0.1,NULL,0.1}'");
+    yes("'{0.1}' || rs = '{0.1,0.1,NULL}'");
+    yes("ARRAY[ARRAY[r]] = '{{0.1}}'");
+    yes("xs || '{3}' = '{1,2,3}'");
+    yes("tags || '{b}' = '{a,NULL,b}'");
+    yes("tags || 'b'::text = '{a,NULL,b}'");
+    yes("tags = '{a,null}'");
+    no("tags = '{a,\"null\"}'");
+    // A real[] next to a float8[] literal still differs: 0.1::real is not 0.1::float8.
+    no("ARRAY[r, f] = '{0.1,0.1}'");
+  });
+
+  it("arrays order element by element with NULL last, and containment skips NULL (ninth review)", () => {
+    assert.equal(matches("ARRAY[i] < '{3}'", { i: "10" }), false);
+    assert.equal(matches("ARRAY[i] > '{3}'", { i: "10" }), true);
+    assert.equal(matches("ARRAY[r] < '{-2}'", { r: "-2.26" }), true);
+    assert.equal(matches("ARRAY[r] >= '{0.1}'", { r: null }), true);
+    assert.equal(matches("ARRAY[r, r] < '{NULL, 100}'", { r: "0.1" }), true);
+    assert.equal(matches("ARRAY[i] < ARRAY[i, i]", { i: "1" }), true);
+    assert.equal(matches("ARRAY[i] <@ '{NULL}'", { i: null }), false);
+    assert.equal(matches("'{NULL, 3}' @> ARRAY[b]", { b: null }), false);
+    assert.equal(matches("'{NULL, 3}' @> ARRAY[b]", { b: "3" }), true);
+  });
+
+  it("float8 to numeric keeps 15 significant digits for whole numbers too (fuzz seed 8)", () => {
+    assert.equal(matches("(f + 3)::numeric = 1000000000000000", { f: "1e+15" }), true);
+    assert.equal(matches("f = ((-2) - (i - f))::numeric", { f: "1e+15", i: "-5" }), true);
+    assert.equal(matches("(f + 3)::numeric = 1003", { f: "1000" }), true);
+    assert.equal(matches("(r * 3)::numeric = 3e7", { r: "1e+07" }), true);
+  });
+
+  it("btrim with a character list (reported by the docs probe)", () => {
+    assert.equal(matches("btrim(t, 'a') = 'bc'", { t: "abca" }), true);
+    assert.equal(matches("trim(t, 'ca') = 'b'", { t: "abca" }), true);
+    assert.equal(matches("btrim(t, '') = 'abc'", { t: "abc" }), true);
+    assert.equal(matches("btrim(t, 'é🙂') = 'x'", { t: "🙂éxé" }), true);
+    assert.equal(matches("btrim(t, NULL) IS NULL", { t: "abc" }), true);
+    assert.equal(matches("btrim(t) = 'a\tb'", { t: " a\tb " }), true);
+  });
+
+  it("wide composite keys use a per-position index (seventh review)", () => {
+    const cols = Array.from({ length: 10 }, () => "r");
+    const f = compileWhereClause(`(${cols.join(", ")}) IN (SELECT ${cols.join(", ")} FROM child)`);
+    const keys = new Set<string>();
+    for (let i = 0; i < 20000; i++) keys.add(JSON.stringify(cols.map((_, j) => `v:${j === 0 ? i : 0.1}`)));
+    const deps = new Map([[0, keys]]);
+    const started = performance.now();
+    for (let i = 0; i < 200; i++) assert.equal(f.evaluate({ id: "1", r: "0.3" }, rel, deps), false);
+    assert.equal(f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, new Set([...keys, JSON.stringify(cols.map(() => "v:0.1"))])]])), true);
+    assert.ok(performance.now() - started < 2000);
   });
 });
 
@@ -223,6 +408,16 @@ describe("Equality routing keys use the stored text form (#17)", () => {
     assert.deepEqual(eq("ts = '2024-01-01'"), {});
     assert.deepEqual(eq("i = 1.5"), {});
     assert.deepEqual(eq("i::text = '5'"), {});
+  });
+
+  it("routes only when the column is compared in its own type (second review)", () => {
+    // b is compared as float8 here, so both ...992 and ...993 match: no single key
+    assert.deepEqual(eq("b = 9007199254740993e0::float8"), {});
+    assert.equal(matches("b = 9007199254740993e0::float8", { b: "9007199254740992" }), true);
+    assert.deepEqual(eq("b = '9007199254740993'::int8"), { b: "9007199254740993" });
+    assert.deepEqual(eq("i = 5.0"), { i: "5" }); // int vs numeric is exact
+    assert.deepEqual(eq("i = 5::text::int"), { i: "5" });
+    assert.deepEqual(eq("t = 5::text"), { t: "5" });
   });
 });
 
@@ -301,5 +496,19 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     assert.match(body.errors.where[0]!, /collation "en-US-x-icu"/);
     // equality is collation-independent for deterministic collations
     assert.equal((await request("x = 'b'")).status, 200);
+  });
+});
+
+// Declared after the live-Postgres probe above: building 150k keys blocks the event loop long
+// enough to time that probe out if this runs while it is pending.
+describe("WHERE evaluator: large dependency sets (#27 review)", () => {
+  it("wide composite keys with long posting lists do not overflow the stack (eighth review)", () => {
+    const cols = Array.from({ length: 9 }, () => "r");
+    const f = compileWhereClause(`(${cols.join(", ")}) IN (SELECT ${cols.join(", ")} FROM child)`);
+    const keys = new Set<string>();
+    for (let i = 0; i < 150000; i++) keys.add(JSON.stringify(cols.map((_, j) => `v:${j === 8 ? i : 0.1}`)));
+    assert.equal(f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, keys]])), false);
+    keys.add(JSON.stringify(cols.map(() => "v:0.1")));
+    assert.equal(f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, new Set(keys)]])), true);
   });
 });

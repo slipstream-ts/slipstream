@@ -548,11 +548,18 @@ class Parser {
     const tok = this.peek();
     if (tok.type === "OP" && (tok.value === "+" || tok.value === "-")) {
       this.consume();
-      return {
-        kind: "unary",
-        op: tok.value as "+" | "-",
-        expr: this.parseUnary(),
-      };
+      const expr = this.parseUnary();
+      // Postgres folds a minus sign into a numeric constant before typing it, so
+      // -9223372036854775808 is an int8, although 9223372036854775808 alone is numeric.
+      if (
+        tok.value === "-" &&
+        expr.kind === "literal" &&
+        expr.value === 9223372036854775808n &&
+        expr.numericText !== undefined
+      ) {
+        return { kind: "literal", value: -9223372036854775808n };
+      }
+      return { kind: "unary", op: tok.value as "+" | "-", expr };
     }
     return this.parsePostfix();
   }
