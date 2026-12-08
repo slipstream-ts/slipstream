@@ -156,7 +156,14 @@ export interface SqliteStoreOptions {
    * (default 60000 ms). See the exclusive-lock note in the constructor.
    */
   lockTimeoutMs?: number;
+  /** Delay between a delete or compaction and the first disk-reclaim slice, in ms (default: 5000) */
+  reclaimDelayMs?: number;
+  /** Delay between follow-up reclaim slices while freed pages remain, in ms (default: 1000) */
+  reclaimIntervalMs?: number;
 }
+
+/** Pages returned to the OS per reclaim slice (512 pages = 2 MiB at the default page size). */
+const RECLAIM_SLICE_PAGES = 512;
 
 /**
  * Detects effective available RAM, respecting Linux cgroup v2/v1 container limits
@@ -219,6 +226,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly isFileBacked: boolean;
   private reclaimTimer: ReturnType<typeof setTimeout> | null = null;
   private writeTxDepth = 0;
+  private readonly reclaimDelayMs: number;
+  private readonly reclaimIntervalMs: number;
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.isFileBacked = filename !== ":memory:" && !filename.startsWith("file::memory:");
@@ -250,6 +259,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const journalSizeLimitBytes =
       options.journalSizeLimitBytes ??
       parseNonNegativeIntEnv("ELECTRIC_SQLITE_JOURNAL_SIZE_LIMIT", 33_554_432);
+
+    this.reclaimDelayMs = Math.max(0, options.reclaimDelayMs ?? 5000);
+    this.reclaimIntervalMs = Math.max(0, options.reclaimIntervalMs ?? 1000);
 
     this.db = new DatabaseSync(filename);
     const onDisk = filename !== ":memory:" && filename !== "";
@@ -1306,6 +1318,10 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     const remainingEntries = total - candidateSeqs.length + compacted.length;
     this.entryCounts.set(handle, remainingEntries);
+    if (remainingEntries < total) {
+      // Compaction frees pages just like deleteShape does.
+      this.scheduleDiskReclaim();
+    }
     return {
       removedEntries: total - remainingEntries,
       remainingEntries,
@@ -1326,13 +1342,54 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.scheduleDiskReclaim();
   }
 
-  private scheduleDiskReclaim(): void {
+  /**
+   * Returns freed pages to the OS in bounded slices so no single timer tick stalls
+   * the event loop. One slice is at most `RECLAIM_SLICE_PAGES`; while freed pages
+   * remain and the last slice made progress, the next slice is scheduled, so a
+   * large deleted shape is reclaimed completely rather than only its first 2 MiB.
+   */
+  private scheduleDiskReclaim(delayMs = this.reclaimDelayMs): void {
     if (!this.isFileBacked || this.reclaimTimer) return;
     this.reclaimTimer = setTimeout(() => {
       this.reclaimTimer = null;
-      this.reclaimDiskSpace(512, "PASSIVE");
-    }, 5000);
+      if (!this.db.isOpen) return;
+      if (this.writeTxDepth > 0) {
+        // `incremental_vacuum` and `wal_checkpoint` cannot run inside a write
+        // transaction. Write transactions are synchronous, so a timer never fires
+        // inside one; if that ever changes, wait instead of failing.
+        this.scheduleDiskReclaim(this.reclaimIntervalMs);
+        return;
+      }
+      let before: number;
+      let after: number;
+      try {
+        before = this.freelistPageCount();
+        if (before === 0) return;
+        this.reclaimDiskSpace(RECLAIM_SLICE_PAGES, "PASSIVE");
+        after = this.freelistPageCount();
+      } catch {
+        // The database was closed or is busy: the next delete/compaction retries.
+        return;
+      }
+      // Stop when nothing is left, or when the slice freed nothing (for example a
+      // database that is not in incremental auto_vacuum mode) so it cannot spin.
+      if (after > 0 && after < before) {
+        this.scheduleDiskReclaim(this.reclaimIntervalMs);
+      }
+    }, delayMs);
     this.reclaimTimer.unref?.();
+  }
+
+  // Prepared once and dropped in `close()`: on Bun a statement is only finalized
+  // when it is garbage collected, and a live one keeps the file lock.
+  private freelistCountStmt: StatementSync | null = null;
+
+  private freelistPageCount(): number {
+    this.freelistCountStmt ??= this.db.prepare(`PRAGMA freelist_count`);
+    const row = this.freelistCountStmt.get() as
+      | { freelist_count: number | bigint }
+      | undefined;
+    return Number(row?.freelist_count ?? 0);
   }
 
   /**
@@ -1379,6 +1436,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       delete stmtsRecord[key];
     }
     this.countRowsStmt = null;
+    this.freelistCountStmt = null;
     this.db.close();
     const bunGlobal = (
       globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }
