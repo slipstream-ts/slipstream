@@ -58,6 +58,18 @@ export type WhereAst =
       numericText?: string;
     }
   | { kind: "param"; index: number }
+  | {
+      /**
+       * Never produced by the parser. A constant that Postgres has converted to its canonical
+       * text for `type` (see constants.ts): a string, or for `isArray` an array of strings and
+       * nulls. `enumType` is a `PgEnumType` when `type` is "enum".
+       */
+      kind: "const";
+      value: unknown;
+      type: import("./typing.ts").SqlType;
+      isArray: boolean;
+      enumType?: import("./typing.ts").PgEnumType;
+    }
   | { kind: "column"; name: string; qualifier?: string }
   | { kind: "row_tuple"; elements: WhereAst[] }
   | { kind: "array"; elements: WhereAst[] }
@@ -162,6 +174,7 @@ function pushAstChildren(node: WhereAst, out: WhereAst[]): void {
   switch (node.kind) {
     case "literal":
     case "param":
+    case "const":
     case "column":
       return;
     case "row_tuple":
@@ -195,6 +208,10 @@ function pushAstChildren(node: WhereAst, out: WhereAst[]): void {
     case "call":
       for (const arg of node.args) out.push(arg);
       return;
+    default: {
+      const _exhaustive: never = node;
+      return _exhaustive;
+    }
   }
 }
 

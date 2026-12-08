@@ -300,6 +300,10 @@ export class ShapeInstance {
       if (collationProblems.length > 0) {
         throw new ShapeValidationError("where", collationProblems);
       }
+      const typeProblems = this.whereFilter.typeProblems(meta.relation);
+      if (typeProblems.length > 0) {
+        throw new ShapeValidationError("where", typeProblems);
+      }
     }
 
     this.relation = meta.relation;

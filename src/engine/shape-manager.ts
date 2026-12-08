@@ -22,8 +22,14 @@ import type {
   WalChange,
 } from "../types.ts";
 import {
+  WhereConstantError,
+  resolveWhereConstants,
+  restoreWhereConstants,
+} from "../where/constants.ts";
+import {
   canonicalIndexString,
   compileWhereClause,
+  type CompiledWhereFilter,
 } from "../where/evaluator.ts";
 import {
   evaluateSubsetInMemory,
@@ -32,6 +38,7 @@ import {
 import { ShapeValidationError, buildRowKey, computeShapeKey } from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
 import { ShapeInstance } from "./shape-instance.ts";
+import { compileSubqueryPlan } from "./subquery-tags.ts";
 
 interface ShapeRoutingMeta {
   eq?: { col: string; val: string };
@@ -159,6 +166,25 @@ export class ShapeManager {
       const meta = this.store.getShapeMeta(handle);
       if (!meta || !meta.relation) continue;
 
+      // The filter's constants were put in Postgres's canonical form when the shape was
+      // created, and that form was stored with it. A shape this can't be redone for (created
+      // before constants were canonicalized, or using something no longer supported) would
+      // select different rows than Postgres, so it is dropped: its clients get a 409 and
+      // re-create it against the database.
+      let whereFilter: CompiledWhereFilter | null = null;
+      if (meta.definition.where) {
+        const restored = this.restoreWhereFilter(meta.definition, meta.relation);
+        if ("reason" in restored) {
+          this.onShapeError?.(
+            handle,
+            new Error(`Dropping persisted shape ${handle}: ${restored.reason}`)
+          );
+          this.store.deleteShape(handle);
+          continue;
+        }
+        whereFilter = restored.filter;
+      }
+
       this.recordKnownRelation(meta.relation);
 
       const instance = new ShapeInstance({
@@ -169,6 +195,7 @@ export class ShapeManager {
         chunkBytesThreshold:
           meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
         stackId: this.stackId,
+        whereFilter,
       });
 
       const tableKey = `${meta.definition.schema}.${meta.definition.table}`;
@@ -185,6 +212,83 @@ export class ShapeManager {
         this.unregisterShapeRouting(tableKey, bucket, instance);
         this.store.deleteShape(handle);
       }
+    }
+  }
+
+  private restoreWhereFilter(
+    def: ShapeDefinition,
+    relation: RelationInfo
+  ): { filter: CompiledWhereFilter } | { reason: string } {
+    try {
+      const compiled = compileWhereClause(def.where!, def.params);
+      const problems = compiled.typeProblems(relation, { restored: true });
+      if (problems.length > 0) return { reason: problems[0]! };
+      const { filter, unresolved } = restoreWhereConstants(
+        compiled,
+        relation,
+        def.whereConstants
+      );
+      if (unresolved > 0) {
+        return {
+          reason:
+            "its where clause has a date/time, interval or similar constant whose Postgres form was not stored",
+        };
+      }
+      return { filter };
+    } catch (err) {
+      return { reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * Checks `filter` against the table's catalog metadata and puts its constants in Postgres's
+   * canonical form. Throws `ShapeValidationError` (400) for anything the evaluator could not
+   * evaluate the way Postgres does.
+   */
+  private async prepareWhereFilter(
+    filter: CompiledWhereFilter,
+    relation: RelationInfo
+  ): Promise<{ filter: CompiledWhereFilter; constants: Record<string, string | null> }> {
+    const known = new Set(relation.columns.map((c) => c.name));
+    for (const col of filter.referencedColumns) {
+      if (!known.has(col)) {
+        throw new ShapeValidationError(
+          "where",
+          `Column "${col}" does not exist on table "${relation.schema}"."${relation.table}"`
+        );
+      }
+    }
+    // A clause whose rows depend on a collation the evaluator can't reproduce would silently
+    // diverge from Postgres (#17).
+    const collationProblems = filter.collationProblems(relation);
+    if (collationProblems.length > 0) {
+      throw new ShapeValidationError("where", collationProblems);
+    }
+    const typeProblems = filter.typeProblems(relation);
+    if (typeProblems.length > 0) {
+      throw new ShapeValidationError("where", typeProblems);
+    }
+    const provider = this.snapshotProvider;
+    try {
+      const resolved = await resolveWhereConstants(
+        filter,
+        relation,
+        provider.canonicalizeValues ? (reqs) => provider.canonicalizeValues!(reqs) : undefined
+      );
+      if (resolved.unresolved > 0) {
+        // Only a snapshot provider without `canonicalizeValues` gets here. Evaluating the
+        // constant as written would select other rows than the snapshot query does.
+        throw new ShapeValidationError(
+          "where",
+          "The where clause compares a date/time, interval, uuid, enum, bytea or jsonb value with a constant that Postgres has to convert, and this server's snapshot provider can't ask it to (it has no canonicalizeValues)."
+        );
+      }
+      return resolved;
+    } catch (err) {
+      if (err instanceof WhereConstantError) {
+        throw new ShapeValidationError("where", err.reasons);
+      }
+      throw err;
     }
   }
 
@@ -317,14 +421,44 @@ export class ShapeManager {
     const parsedFilter = def.where
       ? compileWhereClause(def.where, def.params)
       : null;
+    if (parsedFilter && parsedFilter.subqueries.length > 0) {
+      compileSubqueryPlan(parsedFilter.ast, this.stackId);
+    }
+
+    // Read the relation and settle the clause against it (collation and type checks, constants
+    // put in Postgres's canonical form) before anything else exists for this shape.
+    let preFetchedRel: RelationInfo | null = null;
+    let whereFilter = parsedFilter;
+    let storedDef = def;
+    if (
+      this.snapshotProvider.getRelationInfo &&
+      (this.publicationManager || parsedFilter)
+    ) {
+      preFetchedRel = await this.snapshotProvider.getRelationInfo(
+        def.schema,
+        def.table
+      );
+      if (!preFetchedRel) {
+        throw new Error(
+          `Relation "${def.schema}"."${def.table}" does not exist`
+        );
+      }
+      if (parsedFilter) {
+        const prepared = await this.prepareWhereFilter(parsedFilter, preFetchedRel);
+        whereFilter = prepared.filter;
+        if (Object.keys(prepared.constants).length > 0) {
+          storedDef = { ...def, whereConstants: prepared.constants };
+        }
+      }
+    }
     const instance = new ShapeInstance({
       handle,
       shapeKey,
-      definition: def,
+      definition: storedDef,
       store: this.store,
       chunkBytesThreshold: this.chunkBytesThreshold,
       stackId: this.stackId,
-      whereFilter: parsedFilter,
+      whereFilter,
     });
 
     const depShapes: Array<{
@@ -362,23 +496,7 @@ export class ShapeManager {
 
     try {
       // 2. Ensure PostgreSQL PUBLICATION + REPLICA IDENTITY FULL BEFORE taking snapshot!
-      let preFetchedRel: RelationInfo | null = null;
-      if (this.publicationManager && this.snapshotProvider.getRelationInfo) {
-        preFetchedRel = await this.snapshotProvider.getRelationInfo(
-          def.schema,
-          def.table
-        );
-        if (!preFetchedRel) {
-          throw new Error(
-            `Relation "${def.schema}"."${def.table}" does not exist`
-          );
-        }
-        // Reject before touching the publication: a clause whose rows depend on a collation the
-        // evaluator can't reproduce would silently diverge from Postgres (#17).
-        const collationProblems = parsedFilter?.collationProblems(preFetchedRel) ?? [];
-        if (collationProblems.length > 0) {
-          throw new ShapeValidationError("where", collationProblems);
-        }
+      if (this.publicationManager && preFetchedRel) {
         await this.publicationManager.addShape(handle, {
           schema: preFetchedRel.schema,
           table: preFetchedRel.table,

@@ -26,6 +26,8 @@ import type {
   CommittedTransaction,
   PgSnapshot,
   RelationColumn,
+  PgCanonicalizeRequest,
+  PgCanonicalizeResult,
   PgCollationInfo,
   RelationInfo,
   RowData,
@@ -44,6 +46,9 @@ import { parsePgSnapshot } from "./xid.ts";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
+
+/** Bumped when `fetchRelationMetadata` starts returning something restored shapes rely on. */
+export const RELATION_CATALOG_VERSION = 2;
 
 export const PG_DISPLAY_SETTINGS = [
   // Not a display setting, but it must hold on every connection that receives
@@ -2063,7 +2068,12 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         et.typname AS elem_type_name,
         et.typtype AS elem_typtype,
         et.typnamespace AS elem_typnamespace,
-        to_jsonb(co) AS coll_json
+        to_jsonb(co) AS coll_json,
+        (SELECT tn.nspname FROM pg_namespace tn
+          WHERE tn.oid = COALESCE(et.typnamespace, t.typnamespace)) AS type_schema,
+        pg_catalog.pg_type_is_visible(COALESCE(et.oid, t.oid)) AS type_visible,
+        (SELECT to_jsonb(array_agg(e.enumlabel ORDER BY e.enumsortorder)) FROM pg_enum e
+          WHERE e.enumtypid = COALESCE(et.oid, t.oid)) AS enum_labels
       FROM pg_attribute a
       JOIN pg_type t ON t.oid = a.atttypid
       LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
@@ -2127,6 +2137,20 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         ? collationFromCatalog(r.coll_json, defaultCollation)
         : undefined;
       if (collation) col.collation = collation;
+      if (!isBuiltinType && r.type_schema) col.typeSchema = r.type_schema;
+      if (!isBuiltinType && (r.type_visible === "f" || r.type_visible === "false")) {
+        col.typeVisible = false;
+      }
+      if (r.enum_labels) {
+        try {
+          const labels: unknown = JSON.parse(r.enum_labels);
+          if (Array.isArray(labels) && labels.every((l) => typeof l === "string")) {
+            col.enumLabels = labels as string[];
+          }
+        } catch {
+          // Not an enum as far as the evaluator is concerned.
+        }
+      }
       if (isKey) {
         col.pkIndex =
           r.pk_pos !== null && r.pk_pos !== undefined
@@ -2210,7 +2234,47 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       children,
       columns,
       ...(defaultCollation ? { defaultCollation } : {}),
+      catalogVersion: RELATION_CATALOG_VERSION,
     };
+  }
+
+  /**
+   * `$1::type::text` for each request, on a pooled connection (which has the same display
+   * settings as the replication connection). The parameter is sent untyped, so Postgres reads
+   * it with the target type's input function, exactly as it reads a quoted literal or a shape
+   * parameter compared with a column of that type.
+   */
+  async canonicalizeValues(
+    requests: readonly PgCanonicalizeRequest[]
+  ): Promise<PgCanonicalizeResult[]> {
+    if (requests.length === 0) return [];
+    return this.withClient(async (client) => {
+      const results: PgCanonicalizeResult[] = [];
+      for (const req of requests) {
+        const dims = req.isArray ? "[]" : "";
+        const source = req.from ? `($1::${req.from}${dims})` : "$1";
+        const sql = `SELECT ${source}::${req.type}${dims}::text AS canonical`;
+        try {
+          const res = await client.queryParams(sql, [req.value]);
+          const row = res[0]?.rows[0];
+          if (!row || !("canonical" in row)) {
+            throw new Error("Postgres returned no value for a constant of the where clause");
+          }
+          results.push({ ok: true, text: row.canonical ?? null });
+        } catch (err) {
+          const code = (err as { code?: string }).code;
+          // Class 22 is a data exception (bad date, bad uuid, out of range); 42 covers a cast
+          // that doesn't exist. Anything else is a failure of the connection, not the value.
+          if (typeof code === "string" && (code.startsWith("22") || code.startsWith("42"))) {
+            const message = (err as Error).message.replace(/^Postgres query error \([^)]*\): /, "");
+            results.push({ ok: false, error: message });
+          } else {
+            throw err;
+          }
+        }
+      }
+      return results;
+    });
   }
 
   private defaultCollationCache?: Promise<PgCollationInfo | undefined>;

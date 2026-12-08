@@ -468,15 +468,21 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
       ],
     };
     const m = (where: string, row: RowData) => matches(where, row, undefined, withJson);
-    // A jsonb array is a JavaScript array too, but a JSON null sorts before a number, while a
-    // NULL element of a SQL array sorts after every other value.
-    assert.equal(m("j < '[1]'::jsonb", { j: "[null]" }), true);
-    assert.equal(m("j < '[1,2]'::jsonb", { j: "[null]" }), true);
-    assert.equal(m("j >= '[1]'::jsonb", { j: "[null]" }), false);
-    assert.equal(m("j BETWEEN '[null]'::jsonb AND '[1]'::jsonb", { j: "[null]" }), true);
-    assert.equal(m("greatest(j, '[1]'::jsonb) = '[1]'::jsonb", { j: "[null]" }), true);
-    assert.equal(m("(j, i) < ('[1]'::jsonb, 0)", { j: "[null]", i: "5" }), true);
-    assert.equal(m("(j, i) > ('[1]'::jsonb, 0)", { j: "[null]", i: "5" }), false);
+    // jsonb values are compared from their text (src/where/jsonb.ts), never as SQL arrays, and
+    // ordering them is refused when the shape is created: a JSON null sorts before a number,
+    // while a NULL element of a SQL array sorts after every other value.
+    const refused = (where: string) => compileWhereClause(where).typeProblems(withJson);
+    for (const where of [
+      "j < '[1]'::jsonb",
+      "j >= '[1]'::jsonb",
+      "j BETWEEN '[null]'::jsonb AND '[1]'::jsonb",
+      "greatest(j, '[1]'::jsonb) = '[1]'::jsonb",
+      "(j, i) < ('[1]'::jsonb, 0)",
+    ]) {
+      assert.match(refused(where)[0] ?? "", /orders jsonb values/, where);
+    }
+    assert.equal(m("j = '[null]'::jsonb", { j: "[null]" }), true);
+    assert.equal(m("j = '[1]'::jsonb", { j: "[null]" }), false);
     assert.equal(m("nums < ARRAY[1]", { nums: "{NULL}" }), false);
     assert.equal(m("nums > '{1}'", { nums: "{NULL}" }), true);
     assert.equal(m("(nums, i) < (ARRAY[1], 0)", { nums: "{NULL}", i: "5" }), false);
@@ -531,8 +537,9 @@ describe("Shapes that depend on a non-C collation are rejected (#17)", () => {
     assert.deepEqual(compileWhereClause("i < 3 AND f > 1").collationProblems(en), []);
     assert.deepEqual(compileWhereClause("t < 'b'").collationProblems(rel), []);
     // two literals compare under the database default
-    assert.equal(compileWhereClause("$1 < 'b'").collationProblems(relation(C, EN_US)).length, 1);
-    assert.deepEqual(compileWhereClause("t < $1").collationProblems(relation(C, EN_US)), []);
+    const p = { "1": "a" };
+    assert.equal(compileWhereClause("$1 < 'b'", p).collationProblems(relation(C, EN_US)).length, 1);
+    assert.deepEqual(compileWhereClause("t < $1", p).collationProblems(relation(C, EN_US)), []);
   });
 
   it("flags any text comparison under a nondeterministic collation", () => {
@@ -1462,7 +1469,15 @@ describe("WHERE evaluator: sixteenth review of #27", () => {
       ["'{\"a\":1}'::jsonb @> j", false],
       ["j @> '{}'::jsonb", false],
     ] as Array<[string, boolean]>) {
-      assert.equal(m(where, N), expected, where);
+      // With typed WHERE values (#39) ordering jsonb is refused when the shape is created,
+      // so those clauses are never evaluated; the rest must still give Postgres's answer.
+      const ordersJsonb = / (<|<=|>|>=|BETWEEN) /.test(where) && !where.includes("@>") && !where.includes("<@");
+      const refused = compileWhereClause(where).typeProblems(withJson);
+      if (ordersJsonb) assert.match(refused[0] ?? "", /orders jsonb values/, where);
+      else {
+        assert.deepEqual(refused, [], where);
+        assert.equal(m(where, N), expected, where);
+      }
     }
     // SQL NULL is still NULL
     assert.equal(m("j IS NULL", { j: null }), true);
