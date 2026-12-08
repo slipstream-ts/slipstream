@@ -784,12 +784,36 @@ interface LikeMatcher {
   test(input: string): boolean;
 }
 
-/** One pattern element: a literal code point, `_` (any one code point) or `%` (any run). */
-type LikeToken = string | typeof LIKE_ANY_ONE | typeof LIKE_ANY_RUN;
+/** One pattern element: a literal code point, or `_` (any one code point). */
+type LikeToken = string | typeof LIKE_ANY_ONE;
 const LIKE_ANY_ONE = Symbol("_");
-const LIKE_ANY_RUN = Symbol("%");
+
+/**
+ * A run of pattern elements between two `%`. Without `_` it is found with KMP; with `_`
+ * it is found with a Shift-And automaton (one bit per element, 32 elements per word).
+ */
+interface LikeSegment {
+  tokens: LikeToken[];
+  /** KMP failure table. Null when the segment contains `_`. */
+  failure: Int32Array | null;
+  /** Shift-And tables. Null when the segment has no `_`. */
+  wild: LikeWildTables | null;
+}
+
+interface LikeWildTables {
+  words: number;
+  /** Bits set at the `_` positions: these accept every character. */
+  anyMask: Uint32Array;
+  /** Characters at many positions: `anyMask` plus their own positions, ready to AND. */
+  dense: Map<string, Uint32Array>;
+  /** Characters at few positions: just the positions. Keeps the tables linear in size. */
+  sparse: Map<string, number[]>;
+}
 
 const likeMatcherCache = new Map<string, LikeMatcher>();
+let likeMatcherCacheChars = 0;
+/** Total pattern length the cache may hold; a few huge patterns must not pin memory. */
+const LIKE_CACHE_MAX_CHARS = 262_144;
 
 /**
  * Case-folds one code point the way Postgres ILIKE does for the cases the tests
@@ -804,85 +828,188 @@ function foldLikeChar(ch: string): string {
   return upper;
 }
 
-function tokenizeLikePattern(
-  pattern: string,
-  caseInsensitive: boolean
-): LikeToken[] {
+function buildLikeSegment(tokens: LikeToken[]): LikeSegment {
+  const m = tokens.length;
+  if (!tokens.includes(LIKE_ANY_ONE)) {
+    // KMP: failure[i] is the length of the longest proper prefix of tokens[0..i]
+    // that is also a suffix of it.
+    const failure = new Int32Array(m);
+    for (let i = 1, k = 0; i < m; i++) {
+      while (k > 0 && tokens[i] !== tokens[k]) k = failure[k - 1]!;
+      if (tokens[i] === tokens[k]) k++;
+      failure[i] = k;
+    }
+    return { tokens, failure, wild: null };
+  }
+
+  const words = (m + 31) >>> 5;
+  const anyMask = new Uint32Array(words);
+  const positions = new Map<string, number[]>();
+  for (let i = 0; i < m; i++) {
+    const tok = tokens[i]!;
+    if (tok === LIKE_ANY_ONE) {
+      anyMask[i >>> 5]! |= 1 << (i & 31);
+    } else {
+      const list = positions.get(tok);
+      if (list) list.push(i);
+      else positions.set(tok, [i]);
+    }
+  }
+  // A character gets a full mask only when it sits at more positions than the mask has
+  // words. At most 32 characters can, so the tables stay O(m) however long the pattern.
+  const dense = new Map<string, Uint32Array>();
+  const sparse = new Map<string, number[]>();
+  for (const [ch, list] of positions) {
+    if (list.length > words) {
+      const mask = Uint32Array.from(anyMask);
+      for (const p of list) mask[p >>> 5]! |= 1 << (p & 31);
+      dense.set(ch, mask);
+    } else {
+      sparse.set(ch, list);
+    }
+  }
+  return { tokens, failure: null, wild: { words, anyMask, dense, sparse } };
+}
+
+/** Splits a LIKE pattern on its unescaped `%` into segments of literals and `_`. */
+function compileLikeSegments(pattern: string, caseInsensitive: boolean): LikeSegment[] {
   // `Array.from` splits by code point, so a surrogate pair (e.g. an emoji) is one
   // character, as it is to Postgres. A lone surrogate stays a character of its own.
   const chars = Array.from(pattern);
-  const tokens: LikeToken[] = [];
+  const segments: LikeToken[][] = [[]];
+  let lastWasRun = false;
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i]!;
+    if (ch === "%") {
+      // `%%` is the same as `%`.
+      if (!lastWasRun) segments.push([]);
+      lastWasRun = true;
+      continue;
+    }
+    lastWasRun = false;
+    const current = segments[segments.length - 1]!;
     if (ch === "\\" && i + 1 < chars.length) {
       i++;
-      tokens.push(caseInsensitive ? foldLikeChar(chars[i]!) : chars[i]!);
-    } else if (ch === "%") {
-      if (tokens[tokens.length - 1] !== LIKE_ANY_RUN) tokens.push(LIKE_ANY_RUN);
+      current.push(caseInsensitive ? foldLikeChar(chars[i]!) : chars[i]!);
     } else if (ch === "_") {
-      tokens.push(LIKE_ANY_ONE);
+      current.push(LIKE_ANY_ONE);
     } else {
-      tokens.push(caseInsensitive ? foldLikeChar(ch) : ch);
+      current.push(caseInsensitive ? foldLikeChar(ch) : ch);
     }
   }
-  return tokens;
+  return segments.map(buildLikeSegment);
 }
 
-function matchLikeTokens(
-  input: string,
-  tokens: LikeToken[],
-  caseInsensitive: boolean
-): boolean {
-  const s = Array.from(input);
-  let si = 0;
-  let pi = 0;
-  let starPi = -1;
-  let starSi = 0;
-
-  while (si < s.length) {
-    const token = pi < tokens.length ? tokens[pi] : undefined;
-    if (token === LIKE_ANY_RUN) {
-      starPi = pi;
-      pi++;
-      starSi = si;
-      continue;
-    }
-    if (
-      token !== undefined &&
-      (token === LIKE_ANY_ONE ||
-        token === (caseInsensitive ? foldLikeChar(s[si]!) : s[si]))
-    ) {
-      si++;
-      pi++;
-      continue;
-    }
-    if (starPi === -1) return false;
-    // Backtrack: let the last `%` swallow one more character.
-    starSi++;
-    si = starSi;
-    pi = starPi + 1;
+/** True when `tokens` matches `s` starting at index `at` (the caller checks the bounds). */
+function likeSegmentMatchesAt(s: string[], tokens: LikeToken[], at: number): boolean {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok !== LIKE_ANY_ONE && tok !== s[at + i]) return false;
   }
-
-  while (pi < tokens.length && tokens[pi] === LIKE_ANY_RUN) pi++;
-  return pi === tokens.length;
+  return true;
 }
 
 /**
- * SQL LIKE / ILIKE matcher. Runs in O(N*M) with a single backtrack point, so it is
- * immune to the catastrophic backtracking a RegExp translation has on patterns
- * such as `%a%a%a%a%b`. Matches by code point (`_` is one emoji, not half of one)
- * and ILIKE uses simple case mapping only, like Postgres.
+ * Leftmost index in `[from, limit - length]` where the segment matches, or -1.
+ * KMP reads each character once. Shift-And does `words` word operations per character.
+ */
+function findLikeSegment(s: string[], seg: LikeSegment, from: number, limit: number): number {
+  const m = seg.tokens.length;
+  if (limit - from < m) return -1;
+  if (m === 0) return from;
+
+  if (seg.failure) {
+    const { tokens, failure } = seg;
+    for (let i = from, j = 0; i < limit; i++) {
+      while (j > 0 && s[i] !== tokens[j]) j = failure[j - 1]!;
+      if (s[i] === tokens[j]) j++;
+      if (j === m) return i - m + 1;
+    }
+    return -1;
+  }
+
+  const { words, anyMask, dense, sparse } = seg.wild!;
+  // Bit i of `state` is set when tokens[0..i] match the text ending at the current index.
+  const state = new Uint32Array(words);
+  const shifted = new Uint32Array(words);
+  const lastWord = (m - 1) >>> 5;
+  const lastBit = 1 << ((m - 1) & 31);
+  for (let i = from; i < limit; i++) {
+    const ch = s[i]!;
+    const mask = dense.get(ch);
+    let carry = 1; // a match may start at every index
+    if (mask) {
+      for (let w = 0; w < words; w++) {
+        const cur = state[w]!;
+        state[w] = ((cur << 1) | carry) & mask[w]!;
+        carry = cur >>> 31;
+      }
+    } else {
+      for (let w = 0; w < words; w++) {
+        const cur = state[w]!;
+        const next = (cur << 1) | carry;
+        shifted[w] = next;
+        state[w] = next & anyMask[w]!;
+        carry = cur >>> 31;
+      }
+      const own = sparse.get(ch);
+      if (own) {
+        for (const p of own) {
+          const bit = 1 << (p & 31);
+          if (shifted[p >>> 5]! & bit) state[p >>> 5]! |= bit;
+        }
+      }
+    }
+    if (state[lastWord]! & lastBit) return i - m + 1;
+  }
+  return -1;
+}
+
+function matchLikeSegments(
+  input: string,
+  segments: LikeSegment[],
+  caseInsensitive: boolean
+): boolean {
+  const s = Array.from(input);
+  if (caseInsensitive) {
+    for (let i = 0; i < s.length; i++) s[i] = foldLikeChar(s[i]!);
+  }
+  const first = segments[0]!.tokens;
+  if (segments.length === 1) {
+    // No `%`: the whole input has to match element by element.
+    return s.length === first.length && likeSegmentMatchesAt(s, first, 0);
+  }
+  // The part before the first `%` is anchored at the start and the part after the last
+  // `%` at the end. Each segment in between takes its leftmost match after the previous
+  // one; taking the leftmost leaves the most room for the rest, so no backtracking is needed.
+  const last = segments[segments.length - 1]!.tokens;
+  const limit = s.length - last.length;
+  if (first.length > limit) return false;
+  if (!likeSegmentMatchesAt(s, first, 0)) return false;
+  if (!likeSegmentMatchesAt(s, last, limit)) return false;
+  let pos = first.length;
+  for (let k = 1; k < segments.length - 1; k++) {
+    const seg = segments[k]!;
+    const at = findLikeSegment(s, seg, pos, limit);
+    if (at < 0) return false;
+    pos = at + seg.tokens.length;
+  }
+  return true;
+}
+
+/**
+ * SQL LIKE / ILIKE matcher without regular expressions and without backtracking.
+ * Time is linear in the input for patterns whose segments have no `_`, and
+ * O(input x segment / 32) for segments that do; memory is linear in the pattern.
+ * Matches by code point (`_` is one emoji, not half of one) and ILIKE uses simple case
+ * mapping only, like Postgres.
  */
 export function matchSqlLike(
   input: string,
   pattern: string,
   caseInsensitive: boolean
 ): boolean {
-  return matchLikeTokens(
-    input,
-    tokenizeLikePattern(pattern, caseInsensitive),
-    caseInsensitive
-  );
+  return compileLikeRegex(pattern, caseInsensitive).test(input);
 }
 
 function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatcher {
@@ -890,14 +1017,21 @@ function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatche
   const cached = likeMatcherCache.get(cacheKey);
   if (cached) return cached;
 
-  const tokens = tokenizeLikePattern(pattern, caseInsensitive);
+  const segments = compileLikeSegments(pattern, caseInsensitive);
   const matcher: LikeMatcher = {
-    test: (input: string) => matchLikeTokens(input, tokens, caseInsensitive),
+    test: (input: string) => matchLikeSegments(input, segments, caseInsensitive),
   };
-  if (likeMatcherCache.size > 1024) {
+  if (
+    likeMatcherCache.size >= 1024 ||
+    likeMatcherCacheChars + pattern.length > LIKE_CACHE_MAX_CHARS
+  ) {
     likeMatcherCache.clear();
+    likeMatcherCacheChars = 0;
   }
-  likeMatcherCache.set(cacheKey, matcher);
+  if (pattern.length <= LIKE_CACHE_MAX_CHARS) {
+    likeMatcherCache.set(cacheKey, matcher);
+    likeMatcherCacheChars += pattern.length;
+  }
   return matcher;
 }
 
