@@ -361,6 +361,8 @@ const EMPTY_SHARED_RIGHT_TABLES: ReadonlyMap<
   string,
   SharedRightTableDescriptor
 > = new Map();
+const EMPTY_TABLE_DELTAS: ReadonlyMap<string, Array<[RowData, number]>> =
+  new Map();
 
 export class LiveQueryInstance {
   public readonly handle: string;
@@ -502,6 +504,22 @@ export class LiveQueryInstance {
     if (maxLsn > this.streamingMaxSnapLsn) {
       this.streamingMaxSnapLsn = maxLsn;
     }
+  }
+
+  /**
+   * Advances an in-flight Phase-2 streaming snapshot circuit by `A_ingested_so_far ⋈ ΔB`
+   * synchronously during `LiveQueryManager.applyTransaction` (while `(sharedHandle, 0)` still
+   * holds `B_old`), so WAL ingestion NEVER waits on private-table PostgreSQL snapshot I/O!
+   */
+  public applyInFlightSharedJoinDeltas(
+    lsn: bigint,
+    externalSharedDeltas: ExternalSharedDeltaMap
+  ): void {
+    if (this.invalidated || !this.circuit) return;
+    if (lsn > this.streamingMaxSnapLsn) {
+      this.streamingMaxSnapLsn = lsn;
+    }
+    this.circuit.pushTableDeltas(EMPTY_TABLE_DELTAS, externalSharedDeltas);
   }
 
   public hasActiveWaiters(): boolean {

@@ -274,7 +274,15 @@ export class LiveQueryManager {
     number,
     CommittedTransaction[]
   >();
-  private readonly activeSharedPhase2Promises = new Set<Promise<void>>();
+  /**
+   * Queries currently streaming Phase-2 private-table snapshot batches against an already-populated
+   * `SharedRightJoinEntry`. Concurrent WAL commits on the shared right-hand table push `A_partial ⋈ ΔB`
+   * directly into these circuits in `O(1)` without blocking WAL ingestion on snapshot network I/O!
+   */
+  private readonly inFlightPhase2ByHandle = new Map<
+    string,
+    LiveQueryInstance
+  >();
   private readonly knownRelations = new Map<number, RelationInfo>();
   private readonly knownRelationsByName = new Map<string, RelationInfo>();
   private assembler: PgOutputTransactionAssembler | null = null;
@@ -560,10 +568,6 @@ export class LiveQueryManager {
    * and isolating per-query errors.
    */
   public async applyTransaction(tx: CommittedTransaction): Promise<void> {
-    while (this.activeSharedPhase2Promises.size > 0) {
-      await Promise.allSettled([...this.activeSharedPhase2Promises]);
-    }
-
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
     }
@@ -576,6 +580,7 @@ export class LiveQueryManager {
 
     const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
+    const affectedInFlightPhase2 = new Set<LiveQueryInstance>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
 
     this.ivmStore.runInLazyBatch(() => {
@@ -629,6 +634,11 @@ export class LiveQueryManager {
           );
           for (const qh of subHandles) {
             if (!entry.refHandles.has(qh)) continue;
+            const inFlightInst = this.inFlightPhase2ByHandle.get(qh);
+            if (inFlightInst && !inFlightInst.isInvalidated()) {
+              affectedInFlightPhase2.add(inFlightInst);
+              continue;
+            }
             const subInst = this.byHandle.get(qh);
             if (
               subInst &&
@@ -705,6 +715,19 @@ export class LiveQueryManager {
               inst,
               err: err instanceof Error ? err : new Error(String(err)),
             });
+          }
+        }
+        if (sharedDeltasArg && affectedInFlightPhase2.size > 0) {
+          for (const inFlightInst of affectedInFlightPhase2) {
+            if (inFlightInst.isInvalidated()) continue;
+            try {
+              inFlightInst.applyInFlightSharedJoinDeltas(
+                tx.lsn,
+                sharedDeltasArg
+              );
+            } catch {
+              // In-flight snapshot bootstrap cleans up its own state if it fails
+            }
           }
         }
       } finally {
@@ -1053,26 +1076,29 @@ export class LiveQueryManager {
     this.inFlightWalBuffers.set(walBufId, walBuf);
 
     try {
-      const metas = await this.streamSnapshotsIntoInstance(
+      await this.streamSnapshotsIntoInstance(
         inst,
         parsed,
         pushdowns,
         false,
-        walBuf
+        walBuf,
+        async (metas) => {
+          if (
+            this.publicationManager &&
+            parsed.baseTables.length > 0 &&
+            !publishedPreSnapshot
+          ) {
+            const snapRels: PublishedRelation[] = [...metas.values()].map(
+              (m) => ({
+                oid: m.relation.oid,
+                schema: m.relation.schema,
+                table: m.relation.table,
+              })
+            );
+            await this.publicationManager.addShape(handle, snapRels);
+          }
+        }
       );
-
-      if (
-        this.publicationManager &&
-        parsed.baseTables.length > 0 &&
-        !publishedPreSnapshot
-      ) {
-        const snapRels: PublishedRelation[] = [...metas.values()].map((m) => ({
-          oid: m.relation.oid,
-          schema: m.relation.schema,
-          table: m.relation.table,
-        }));
-        await this.publicationManager.addShape(handle, snapRels);
-      }
     } catch (err) {
       this.inFlightWalBuffers.delete(walBufId);
       this.detachSharedJoinsForHandle(handle);
@@ -1099,12 +1125,16 @@ export class LiveQueryManager {
     parsed: ParsedLiveSelect,
     pushdowns: ReadonlyMap<string, TablePushdownPredicate>,
     isRehydrate: boolean,
-    preSnapshotWalBuf?: readonly CommittedTransaction[]
+    preSnapshotWalBuf?: readonly CommittedTransaction[],
+    beforeComplete?: (
+      metas: ReadonlyMap<string, TableSnapshotMeta>
+    ) => Promise<void>
   ): Promise<Map<string, TableSnapshotMeta>> {
     const metas = new Map<string, TableSnapshotMeta>();
 
     if (parsed.baseTables.length === 0) {
       inst.beginStreamingInit(metas, { isRehydrate });
+      await beforeComplete?.(metas);
       if (isRehydrate) {
         inst.completeStreamingRehydrate([], new Set());
       } else {
@@ -1192,6 +1222,7 @@ export class LiveQueryManager {
         inst.beginStreamingInit(metas, { isRehydrate });
       }
 
+      await beforeComplete?.(metas);
       if (isRehydrate) {
         inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
       } else {
@@ -1300,20 +1331,41 @@ export class LiveQueryManager {
       };
 
       if (sharedDescs.size > 0) {
-        const p2 = runPhase2();
-        this.activeSharedPhase2Promises.add(p2);
+        this.inFlightPhase2ByHandle.set(inst.handle, inst);
+        let phase2Completed = false;
         try {
-          await p2;
+          await runPhase2();
+          await beforeComplete?.(metas);
+          phase2Completed = true;
         } finally {
-          this.activeSharedPhase2Promises.delete(p2);
+          this.inFlightPhase2ByHandle.delete(inst.handle);
+          if (!phase2Completed) {
+            this.detachSharedJoinsForHandle(inst.handle);
+            this.ivmStore.deleteQueryAll(inst.handle);
+          }
+        }
+        for (const [tKey, desc] of sharedDescs) {
+          const entry = this.activeSharedJoins.get(desc.sharedHandle);
+          if (entry) {
+            metas.set(tKey, {
+              relation: entry.relation,
+              lsn:
+                entry.lastAppliedLsn > entry.snapshotLsn
+                  ? entry.lastAppliedLsn
+                  : entry.snapshotLsn,
+              pgSnapshot: entry.pgSnapshot,
+            });
+          }
         }
       } else {
         await runPhase2();
+        await beforeComplete?.(metas);
       }
 
       // Refresh exact per-table snapshot fences (`snapshotLsn` & `pgSnapshot`) captured from each stream
       inst.refreshTableFencesMeta(metas);
 
+      await beforeComplete?.(metas);
       if (isRehydrate) {
         inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
       } else {
@@ -1391,15 +1443,35 @@ export class LiveQueryManager {
     };
 
     if (sharedDescs.size > 0) {
-      const p2 = runFallbackPhase2();
-      this.activeSharedPhase2Promises.add(p2);
+      this.inFlightPhase2ByHandle.set(inst.handle, inst);
+      let phase2Completed = false;
       try {
-        await p2;
+        await runFallbackPhase2();
+        await beforeComplete?.(metas);
+        phase2Completed = true;
       } finally {
-        this.activeSharedPhase2Promises.delete(p2);
+        this.inFlightPhase2ByHandle.delete(inst.handle);
+        if (!phase2Completed) {
+          this.detachSharedJoinsForHandle(inst.handle);
+          this.ivmStore.deleteQueryAll(inst.handle);
+        }
+      }
+      for (const [tKey, desc] of sharedDescs) {
+        const entry = this.activeSharedJoins.get(desc.sharedHandle);
+        if (entry) {
+          metas.set(tKey, {
+            relation: entry.relation,
+            lsn:
+              entry.lastAppliedLsn > entry.snapshotLsn
+                ? entry.lastAppliedLsn
+                : entry.snapshotLsn,
+            pgSnapshot: entry.pgSnapshot,
+          });
+        }
       }
     } else {
       await runFallbackPhase2();
+      await beforeComplete?.(metas);
     }
 
     inst.refreshTableFencesMeta(metas);
@@ -2324,30 +2396,30 @@ export class LiveQueryManager {
         const walBufId = this.nextWalBufferId++;
         const walBuf: CommittedTransaction[] = [];
         this.inFlightWalBuffers.set(walBufId, walBuf);
-        let metas: Map<string, TableSnapshotMeta>;
         try {
-          metas = await this.streamSnapshotsIntoInstance(
+          await this.streamSnapshotsIntoInstance(
             inst,
             parsed,
             pushdowns,
             true,
-            walBuf
+            walBuf,
+            async (metas) => {
+              if (this.publicationManager && parsed.baseTables.length > 0) {
+                const snapRels: PublishedRelation[] = [...metas.values()].map(
+                  (m) => ({
+                    oid: m.relation.oid,
+                    schema: m.relation.schema,
+                    table: m.relation.table,
+                  })
+                );
+                await this.publicationManager.addShape(handle, snapRels);
+              }
+            }
           );
         } finally {
           this.inFlightWalBuffers.delete(walBufId);
         }
         this.replayBufferedWalOnInstance(inst, walBuf);
-
-        if (this.publicationManager && parsed.baseTables.length > 0) {
-          const snapRels: PublishedRelation[] = [...metas.values()].map(
-            (m) => ({
-              oid: m.relation.oid,
-              schema: m.relation.schema,
-              table: m.relation.table,
-            })
-          );
-          await this.publicationManager.addShape(handle, snapRels);
-        }
 
         this.registerInstance(inst);
       } catch (err) {

@@ -901,8 +901,9 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       });
       await ordersEntered;
 
-      // 3. Start a concurrent WAL transaction while `activeSharedPhase2Promises` is awaiting Phase 2
-      const walPromise = manager.applyTransaction({
+      // 3. Apply a concurrent WAL transaction WHILE Phase-2 `orders` snapshot is STILL hung on network I/O!
+      // `applyTransaction` must complete IMMEDIATELY (zero global/cross-table barrier) and update `healthy`!
+      await manager.applyTransaction({
         xid: 50,
         lsn: 50n,
         commitTimestampUs: 1000n,
@@ -915,15 +916,144 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
         ],
       });
 
-      // Reject the `orders` snapshot -> `failingCreate` rejects, while `walPromise` MUST succeed!
-      rejectOrdersSnap(new Error("simulated Postgres snapshot disconnect"));
-      await assert.rejects(failingCreate, /simulated Postgres snapshot disconnect/);
-      await walPromise;
-
       assert.deepEqual(healthy.getCurrentOrderedRows(), [
         { id: 1, name: "Alice" },
         { id: 2, name: "Bob" },
       ]);
+
+      // Reject the stalled `orders` snapshot -> `failingCreate` rejects cleanly without affecting `healthy`
+      rejectOrdersSnap(new Error("simulated Postgres snapshot disconnect"));
+      await assert.rejects(failingCreate, /simulated Postgres snapshot disconnect/);
+
+      // 4. Now verify bilinear join consistency (`(A_batch1 + A_batch2 + ΔA) ⋈ (B_0 + ΔB)`) when WAL mutates
+      // BOTH `users` (shared right table) and `orders` (private table) MID-STREAM between Batch 1 and Batch 2!
+      let notifyBatch1Ingested!: () => void;
+      const batch1Ingested = new Promise<void>((r) => {
+        notifyBatch1Ingested = r;
+      });
+      let releaseBatch2!: () => void;
+      const batch2Gate = new Promise<void>((r) => {
+        releaseBatch2 = r;
+      });
+
+      const streamingManager = new LiveQueryManager({
+        store: new MemoryShapeLogStore(),
+        snapshotBatchSize: 1,
+        snapshotProvider: {
+          async getRelationInfo(_s, t) {
+            if (t === "users") return usersRel;
+            if (t === "orders") return ordersRel;
+            return null;
+          },
+          async queryTableSnapshot(def) {
+            if (def.table === "users") {
+              return {
+                relation: usersRel,
+                lsn: 10n,
+                rows: [
+                  { id: 1, name: "Alice" },
+                  { id: 2, name: "Bob" },
+                ],
+              };
+            }
+            return { relation: ordersRel, lsn: 20n, rows: [] };
+          },
+          async queryTableSnapshotStream(def, onBatch) {
+            if (def.table === "users") {
+              const meta = { relation: usersRel, lsn: 10n };
+              await onBatch(
+                [
+                  { id: 1, name: "Alice" },
+                  { id: 2, name: "Bob" },
+                ],
+                meta
+              );
+              return meta;
+            }
+            const meta = { relation: ordersRel, lsn: 20n };
+            // Batch 1 of `orders` (matches `user_id=1` Alice and `user_id=3` not-yet-inserted Charlie)
+            await onBatch(
+              [
+                { id: 101, tenant_id: 7, user_id: 1 },
+                { id: 102, tenant_id: 7, user_id: 3 },
+              ],
+              meta
+            );
+            notifyBatch1Ingested();
+            await batch2Gate;
+            // Batch 2 of `orders` (matches `user_id=2` Bob and `user_id=3` Charlie)
+            await onBatch(
+              [
+                { id: 103, tenant_id: 7, user_id: 2 },
+                { id: 104, tenant_id: 7, user_id: 3 },
+              ],
+              meta
+            );
+            return meta;
+          },
+        },
+      });
+
+      try {
+        const siblingUsers = (
+          await streamingManager.getOrCreateQuery({
+            sql: `SELECT id, name FROM users ORDER BY id`,
+          })
+        ).instance;
+
+        const joinCreate = streamingManager.getOrCreateQuery({
+          sql: `SELECT o.id AS order_id, u.name FROM orders o JOIN users u ON o.user_id = u.id WHERE o.tenant_id = $1 ORDER BY o.id`,
+          params: [7],
+        });
+        await batch1Ingested;
+
+        // While `joinCreate` is paused between Batch 1 and Batch 2, apply a WAL tx mutating `users` AND `orders`!
+        // Must complete IMMEDIATELY without waiting for `releaseBatch2()`!
+        await streamingManager.applyTransaction({
+          xid: 60,
+          lsn: 60n,
+          commitTimestampUs: 2000n,
+          changes: [
+            {
+              kind: "update",
+              relation: usersRel,
+              oldRow: { id: 1, name: "Alice" },
+              keyRow: null,
+              newRow: { id: 1, name: "Alicia" },
+              unchangedToastColumns: new Set(),
+            },
+            {
+              kind: "insert",
+              relation: usersRel,
+              newRow: { id: 3, name: "Charlie" },
+            },
+            {
+              kind: "insert",
+              relation: ordersRel,
+              newRow: { id: 105, tenant_id: 7, user_id: 3 },
+            },
+          ],
+        });
+
+        // `siblingUsers` updated immediately while `joinCreate` is still mid-snapshot!
+        assert.deepEqual(siblingUsers.getCurrentOrderedRows(), [
+          { id: 1, name: "Alicia" },
+          { id: 2, name: "Bob" },
+          { id: 3, name: "Charlie" },
+        ]);
+
+        releaseBatch2();
+        const { instance: joined } = await joinCreate;
+        assert.deepEqual(joined.getCurrentOrderedRows(), [
+          { order_id: 101, name: "Alicia" },
+          { order_id: 102, name: "Charlie" },
+          { order_id: 103, name: "Bob" },
+          { order_id: 104, name: "Charlie" },
+          { order_id: 105, name: "Charlie" },
+        ]);
+      } finally {
+        streamingManager.close();
+      }
     } finally {
       manager.close();
     }
