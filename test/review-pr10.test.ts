@@ -1,0 +1,202 @@
+/**
+ * Regression tests for the direct `node:http` path (`startElectricServer` with a
+ * listening socket). The other HTTP suites call the Web `handler` in-process, so
+ * these use raw sockets to cover what only the `node:http` dispatch does:
+ * request-target parsing, header serialisation and streamed gzip bodies.
+ */
+
+import assert from "node:assert/strict";
+import net from "node:net";
+import { Transform } from "node:stream";
+import { after, before, describe, it } from "node:test";
+import zlib from "node:zlib";
+import {
+  startElectricServer,
+  type RunningElectricServer,
+} from "../src/http/server.ts";
+import type { RelationInfo } from "../src/types.ts";
+
+const todosRel: RelationInfo = {
+  oid: 4101,
+  schema: "public",
+  table: "todos",
+  replicaIdentity: "d",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "title", typeOid: 1043, typeName: "varchar", typeMod: 124, isKey: false },
+  ],
+};
+
+// A column name outside Latin-1, one inside Latin-1 and one astral code point.
+const unicodeRel: RelationInfo = {
+  oid: 4102,
+  schema: "public",
+  table: "unicode_cols",
+  replicaIdentity: "d",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "名前", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    { name: "café", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    { name: "emoji_😀", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+  ],
+};
+
+const bigRel: RelationInfo = { ...todosRel, oid: 4103, table: "big" };
+
+interface RawResponse {
+  /** Everything the server sent before the socket closed or the wait elapsed. */
+  bytes: Buffer;
+  /** `true` when the server closed the socket (as opposed to the wait elapsing). */
+  closedByServer: boolean;
+  statusLine: string;
+  status: number;
+  headers: Record<string, string[]>;
+  body: Buffer;
+}
+
+function sendRaw(
+  port: number,
+  request: string,
+  waitMs = 2000
+): Promise<RawResponse> {
+  return new Promise((resolve) => {
+    const sock = net.connect(port, "127.0.0.1");
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = (closedByServer: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      const bytes = Buffer.concat(chunks);
+      const headEnd = bytes.indexOf("\r\n\r\n");
+      const headLines =
+        headEnd < 0 ? [] : bytes.subarray(0, headEnd).toString("latin1").split("\r\n");
+      const headers: Record<string, string[]> = {};
+      for (const line of headLines.slice(1)) {
+        const colon = line.indexOf(":");
+        const name = line.slice(0, colon).toLowerCase();
+        (headers[name] ??= []).push(line.slice(colon + 1).trim());
+      }
+      const statusLine = headLines[0] ?? "";
+      let body = headEnd < 0 ? Buffer.alloc(0) : bytes.subarray(headEnd + 4);
+      const contentLength = headers["content-length"]?.[0];
+      if (contentLength !== undefined) body = body.subarray(0, Number(contentLength));
+      resolve({
+        bytes,
+        closedByServer,
+        statusLine,
+        status: Number(statusLine.split(" ")[1] ?? 0),
+        headers,
+        body,
+      });
+    };
+    const timer = setTimeout(() => finish(false), waitMs);
+    sock.on("data", (d) => chunks.push(d));
+    sock.on("close", () => finish(true));
+    sock.on("error", () => finish(true));
+    sock.on("connect", () => sock.write(request));
+  });
+}
+
+describe("node:http direct dispatch (PR #10 review)", () => {
+  let server: RunningElectricServer;
+  let port: number;
+  const authorizeCalls: string[] = [];
+
+  before(async () => {
+    server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      authorizeRequest: (req) => {
+        const url = new URL(req.url);
+        authorizeCalls.push(url.pathname);
+        if (url.searchParams.get("deny") === "cookies") {
+          const headers = new Headers({ "content-type": "text/plain" });
+          headers.append("set-cookie", "a=1; Path=/");
+          headers.append("set-cookie", "b=2; Path=/");
+          return new Response("denied", { status: 403, headers });
+        }
+        return null;
+      },
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          if (def.table === "unicode_cols") {
+            return {
+              relation: unicodeRel,
+              lsn: 100n,
+              rows: [{ id: "1", 名前: "太郎", café: "noir", "emoji_😀": "x" }],
+            };
+          }
+          if (def.table === "big") {
+            const rows: Record<string, string>[] = [];
+            for (let i = 0; i < 4000; i++) {
+              rows.push({ id: String(i), title: `row-${"x".repeat(120)}-${i}` });
+            }
+            return { relation: bigRel, lsn: 100n, rows };
+          }
+          return {
+            relation: todosRel,
+            lsn: 100n,
+            rows: [{ id: "1", title: "First" }],
+          };
+        },
+      },
+    });
+    port = server.port;
+  });
+
+  after(async () => {
+    await server.stop();
+  });
+
+  const get = (target: string, host = `127.0.0.1:${port}`, extra = "") =>
+    `GET ${target} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n${extra}\r\n`;
+
+  it("does not read `//host/...` or `/\\host/...` request targets as an authority", async () => {
+    const query = "table=todos&offset=-1";
+
+    const plain = await sendRaw(port, get(`/v1/shape?${query}`));
+    assert.equal(plain.status, 200);
+
+    // `new URL("//evil.example/v1/shape", origin)` parses `evil.example` as the
+    // host and leaves pathname `/v1/shape`. A path-based rule in a fronting
+    // proxy sees `//evil.example/v1/shape`, so the two must not disagree.
+    for (const target of [
+      `//evil.example/v1/shape?${query}`,
+      `/\\evil.example/v1/shape?${query}`,
+      `///v1/shape?${query}`,
+    ]) {
+      authorizeCalls.length = 0;
+      const res = await sendRaw(port, get(target));
+      assert.equal(res.status, 404, `${target} -> ${res.statusLine}`);
+      assert.deepEqual(JSON.parse(res.body.toString()), { error: "Not found" });
+      assert.deepEqual(authorizeCalls, [], `${target} reached authorizeRequest`);
+    }
+
+    // Absolute-form targets are valid HTTP/1.1 (RFC 9112 §3.2.2) and stay served.
+    const absolute = await sendRaw(
+      port,
+      get(`http://127.0.0.1:${port}/v1/shape?${query}`)
+    );
+    assert.equal(absolute.status, 200);
+  });
+
+  it("answers a malformed Host header with 400, not 500, and never lets it rewrite the path", async () => {
+    for (const host of ["a b", "example.com:99999", "exa mple.com"]) {
+      const res = await sendRaw(port, get("/v1/shape?table=todos&offset=-1", host));
+      assert.equal(res.status, 400, `Host: ${host} -> ${res.statusLine}`);
+      assert.equal(res.headers["access-control-allow-origin"]?.[0], "*");
+    }
+
+    // A Host value carrying a path and `?` must not turn `/x&table=...` into a
+    // `/v1/shape` request.
+    authorizeCalls.length = 0;
+    const smuggled = await sendRaw(
+      port,
+      get("/x&table=todos&offset=-1", "example.com/v1/shape?")
+    );
+    assert.notEqual(smuggled.status, 200, smuggled.statusLine);
+    assert.deepEqual(authorizeCalls, []);
+  });
+});

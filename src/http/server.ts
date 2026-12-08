@@ -468,9 +468,22 @@ export async function startElectricServer(
         typeof req.headers[":authority"] === "string"
           ? req.headers[":authority"]
           : undefined;
-      const host =
-        req.headers.host ?? authority ?? `${hostname}:${requestedPort}`;
-      const parsedUrl = new URL(rawUrl, `${scheme}://${host}`);
+      const parsedUrl = parseRequestTarget(
+        rawUrl,
+        req.headers.host ?? authority,
+        `${scheme}://${hostname}:${requestedPort}`,
+        scheme
+      );
+      if (!parsedUrl) {
+        const body = '{"message":"Invalid request target or Host header"}';
+        res.writeHead(400, {
+          ...corsHeadersFor(req),
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(body.length),
+        });
+        res.end(body);
+        return;
+      }
 
       let reqAbort: AbortController | null = null;
       const getSignal = (): AbortSignal => {
@@ -1253,6 +1266,43 @@ function createCleartextHttp1And2Server(opts: {
   });
 }
 
+
+/**
+ * Characters that end the authority of a URL. A `Host` value containing one of
+ * them would change the path or query of `${scheme}://${host}${target}`.
+ */
+const HOST_HEADER_FORBIDDEN = /[\s/\\?#@]/;
+
+/**
+ * Builds the request URL from the request target and the `Host` header (or
+ * HTTP/2 `:authority`), or returns `null` when either is malformed (the caller
+ * answers 400).
+ *
+ * An origin-form target (`/path?query`) is appended to the origin, never
+ * resolved against it: `new URL("//evil.example/v1/shape", origin)` reads
+ * `evil.example` as the authority and yields pathname `/v1/shape`, so a path
+ * that a fronting proxy saw as `//evil.example/v1/shape` would be served as
+ * `/v1/shape`. Appended, the pathname stays `//evil.example/v1/shape`.
+ */
+function parseRequestTarget(
+  rawUrl: string,
+  hostHeader: string | undefined,
+  defaultOrigin: string,
+  scheme: string
+): URL | null {
+  try {
+    if (rawUrl.charCodeAt(0) === 47 /* "/" */) {
+      if (hostHeader === undefined) return new URL(defaultOrigin + rawUrl);
+      if (hostHeader === "" || HOST_HEADER_FORBIDDEN.test(hostHeader)) return null;
+      return new URL(`${scheme}://${hostHeader}${rawUrl}`);
+    }
+    // Absolute-form (RFC 9112 section 3.2.2), as sent to a forward proxy.
+    if (/^https?:\/\//i.test(rawUrl)) return new URL(rawUrl);
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 async function sendCustomWebResponse(
   res: CompatServerResponse,
