@@ -11,7 +11,13 @@
  *   with `pg_current_snapshot()` (`xmin`/`xmax`/`xip_list`), custom types, and partition hierarchies
  */
 
-import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  pbkdf2Sync,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
@@ -744,6 +750,13 @@ export class PostgresWireClient {
             const serverNonce = attrs.r ?? "";
             const saltB64 = attrs.s ?? "";
             const iterations = Number(attrs.i ?? "4096");
+            if (
+              !Number.isInteger(iterations) ||
+              iterations < 1 ||
+              iterations > 1_000_000
+            ) {
+              throw new Error(`Invalid SCRAM iteration count: ${attrs.i}`);
+            }
             if (!serverNonce.startsWith(scramState.clientNonce)) {
               throw new Error("SCRAM server nonce does not match client nonce");
             }
@@ -781,11 +794,18 @@ export class PostgresWireClient {
             );
           } else if (authCode === 12) {
             const serverFinal = textDecoder.decode(frame.payload.subarray(4));
-            if (
-              scramState?.expectedServerSignature &&
-              serverFinal !== `v=${scramState.expectedServerSignature}`
-            ) {
-              throw new Error("SCRAM server signature verification failed");
+            if (scramState?.expectedServerSignature) {
+              const expected = Buffer.from(
+                `v=${scramState.expectedServerSignature}`,
+                "utf8"
+              );
+              const actual = Buffer.from(serverFinal, "utf8");
+              if (
+                expected.length !== actual.length ||
+                !timingSafeEqual(expected, actual)
+              ) {
+                throw new Error("SCRAM server signature verification failed");
+              }
             }
           } else {
             throw new Error(`Unsupported Postgres authentication code: ${authCode}`);
@@ -850,10 +870,6 @@ export class PostgresWireClient {
    * Executes a parameterized SQL statement (`$1`, `$2`, ...) using PostgreSQL v3 Extended Query protocol.
    */
   async queryParams(sql: string, params: unknown[]): Promise<PgQueryResult[]> {
-    if (params.length === 0) {
-      return this.query(sql);
-    }
-
     const pipeline = concatUint8Arrays([
       buildParseMessage(sql),
       buildBindMessage(params),
@@ -1180,10 +1196,13 @@ export class PostgresWireClient {
   }): Promise<void> {
     await this.applyDisplaySettings();
 
+    const quotedSlot = `"${options.slotName.replace(/"/g, '""')}"`;
+    const quotedPub = `'${options.publicationName.replace(/'/g, "''")}'`;
+
     if (options.createSlotIfMissing) {
       try {
         await this.query(
-          `CREATE_REPLICATION_SLOT "${options.slotName}" LOGICAL pgoutput NOEXPORT_SNAPSHOT`
+          `CREATE_REPLICATION_SLOT ${quotedSlot} LOGICAL pgoutput NOEXPORT_SNAPSHOT`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1199,7 +1218,7 @@ export class PostgresWireClient {
     }
 
     const startLsnStr = formatLsn(options.startLsn ?? 0n);
-    const startSql = `START_REPLICATION SLOT "${options.slotName}" LOGICAL ${startLsnStr} (proto_version '1', publication_names '${options.publicationName}')\0`;
+    const startSql = `START_REPLICATION SLOT ${quotedSlot} LOGICAL ${startLsnStr} (proto_version '1', publication_names ${quotedPub})\0`;
     await this.writeRaw(buildFrontendMessage("Q", textEncoder.encode(startSql)));
 
     while (true) {

@@ -1430,7 +1430,6 @@ function trimSpaces(s: string): string {
 interface LikeMatcher {
   test(input: string): boolean;
 }
-
 /** One pattern element: a literal code point, or `_` (any one code point). */
 type LikeToken = string | typeof LIKE_ANY_ONE;
 const LIKE_ANY_ONE = Symbol("_");
