@@ -513,6 +513,50 @@ describe("Join shapes on live PostgreSQL", { skip: !pgAvailable }, () => {
     );
   });
 
+  it("groups mixed operators as Postgres does, or asks for parentheses", async () => {
+    await h.exec(
+      `INSERT INTO "${s}".todos VALUES (70, 1, 'a', true), (71, 1, 'b', false), (72, 1, 'ab', true), (73, 1, 'c', false)`
+    );
+    try {
+      const where = (condition: string) =>
+        `SELECT t.id, u.name FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE t.id >= 70 AND t.id <= 73 AND ${condition}`;
+      const ids = async (query: string) => (await h.rows(`${query} ORDER BY 1`)).map((r) => r.id);
+
+      // Left to right is also how Postgres reads these.
+      const seen = new Set<string>();
+      for (const condition of [
+        "t.id IN (70, 71) = t.done",
+        "t.id BETWEEN 71 AND 72 = t.done",
+        "t.title LIKE 'a%' = t.done",
+        "t.title || 'x' LIKE 'a' || '%' = t.done",
+        "t.done = false IS NOT TRUE",
+        "t.id > 71 IS DISTINCT FROM t.done",
+        "t.done = (false IN (true, false))",
+        "(t.done = false) IN (true, false)",
+      ]) {
+        const expected = await ids(where(condition));
+        const log = await h.readLog(where(condition));
+        assert.deepEqual([...log.rows.values()].map((r) => r.id).sort(), expected, condition);
+        seen.add(expected.join());
+      }
+      assert.ok(seen.size > 3, "the conditions tell rows apart");
+
+      // Postgres reads this as `t.done = (false IN (true, false))`. Left to right it would be
+      // `(t.done = false) IN (true, false)`, which is true for every row.
+      const mixed = where("t.done = false IN (true, false)");
+      assert.deepEqual(await ids(mixed), ["70", "72"]);
+      assert.deepEqual(await ids(where("(t.done = false) IN (true, false)")), ["70", "71", "72", "73"]);
+      const res = await fetch(h.joinUrl(mixed, { offset: "-1" }));
+      assert.equal(res.status, 400);
+      assert.match(
+        ((await res.json()) as { errors: { query: string[] } }).errors.query[0]!,
+        /^= followed by IN needs parentheses/
+      );
+    } finally {
+      await h.exec(`DELETE FROM "${s}".todos WHERE id BETWEEN 70 AND 73`);
+    }
+  });
+
   it("reads the string escapes it accepts as Postgres does and refuses the rest", async () => {
     const literal = String.raw`E'a\nb\t\\x41\'\q\xg'`;
     await h.exec(`INSERT INTO "${s}".todos VALUES (60, 1, ${literal}, false), (61, 1, 'x41', false), (62, 1, 'A', false)`);

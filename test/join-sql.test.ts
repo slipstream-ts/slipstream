@@ -390,6 +390,75 @@ describe("join shapes: planner", () => {
     assert.ok(sql.includes(`<> '\\u0041'`), sql);
   });
 
+  it("asks for parentheses where Postgres would group operators differently", () => {
+    const where = (condition: string) =>
+      `SELECT t.id FROM todos t JOIN users u ON u.id = t.user_id WHERE ${condition}`;
+    // The shared parser reads every one of these strictly left to right. Postgres does not:
+    // it reads the first as `t.done = (false IN (true, false))`.
+    const refused: Array<[string, RegExp]> = [
+      ["t.done = false IN (true, false)", /^= followed by IN needs parentheses .* \(at position 80\)$/],
+      ["t.done = false NOT IN (true)", /= followed by IN/],
+      ["t.done = true BETWEEN false AND true", /= followed by BETWEEN/],
+      ["t.done <> t.title LIKE 'a%'", /<> followed by LIKE/],
+      ["t.done != t.title NOT ILIKE 'a%'", /!= followed by ILIKE/],
+      ["t.done IS DISTINCT FROM u.active = true", /IS DISTINCT FROM followed by =/],
+      ["t.done IS NOT DISTINCT FROM u.active IN (true)", /IS DISTINCT FROM followed by IN/],
+      ["t.done = t.tags @> ARRAY['a']", /= followed by @>/],
+      ["t.title LIKE 'a' && t.tags", /LIKE followed by &&/],
+      ["t.id BETWEEN 1 AND 2 <@ t.tags", /BETWEEN followed by <@/],
+      // Postgres goes left to right here and the parser would not
+      ["t.tags @> ARRAY['a'] || ARRAY['b']", /@> followed by \|\|/],
+      // Postgres rejects these; so do we, instead of giving them a meaning
+      ["t.id = t.user_id = true", /= followed by =/],
+      ["t.id < t.user_id >= t.done", /< followed by >=/],
+      ["t.done IS DISTINCT FROM true IS DISTINCT FROM false", /IS DISTINCT FROM followed by IS DISTINCT FROM/],
+      ["t.done IS DISTINCT FROM true IS NULL", /IS DISTINCT FROM followed by IS/],
+      // anywhere an expression can stand
+      ["t.id = 1 AND (t.done = false IN (true) OR t.id = 2)", /= followed by IN/],
+      ["coalesce(t.id = 1, t.done = false IN (true))", /= followed by IN/],
+      ["t.id IN (1, 2) = t.done IN (true)", /= followed by IN/],
+      ["t.id BETWEEN 1 AND 3 AND t.done = false IN (true)", /= followed by IN/],
+      ["t.id = 1 IS NULL = t.done LIKE 'x'", /= followed by LIKE/],
+    ];
+    for (const [condition, message] of refused) rejects(where(condition), message);
+    rejects(
+      `SELECT t.id FROM todos t JOIN users u ON u.id = t.user_id AND t.done = false IN (true)`,
+      /= followed by IN needs parentheses/
+    );
+
+    // Where both readings agree, and with parentheses, the condition is taken and rebuilt
+    // with every group spelled out.
+    const tagged = catalog("todos", [...TODOS.relation.columns, column("tags", "_text")]);
+    const accepted: Array<[string, string]> = [
+      ["t.id IN (1, 2) = t.done", `((t0."id" IN (1, 2)) = t0."done")`],
+      ["t.done = (false IN (true, false))", `(t0."done" = (FALSE IN (TRUE, FALSE)))`],
+      ["(t.done = false) IN (true, false)", `((t0."done" = FALSE) IN (TRUE, FALSE))`],
+      [
+        "t.id BETWEEN 1 AND 3 = t.done AND t.done = false",
+        `(((t0."id" BETWEEN 1 AND 3) = t0."done") AND (t0."done" = FALSE))`,
+      ],
+      ["t.done = false IS NOT NULL", `((t0."done" = FALSE) IS NOT NULL)`],
+      ["t.id > 2 IS DISTINCT FROM t.done", `((t0."id" > 2) IS DISTINCT FROM t0."done")`],
+      [
+        "t.title || 'x' LIKE 'a' || '%' = t.done",
+        `(((t0."title" || 'x') LIKE ('a' || '%')) = t0."done")`,
+      ],
+      [
+        "t.tags @> ARRAY['a'] = t.done IS NOT TRUE",
+        `(((t0."tags" @> ARRAY['a']) = t0."done") IS NOT TRUE)`,
+      ],
+      ["t.tags @> (ARRAY['a'] || ARRAY['b'])", `(t0."tags" @> (ARRAY['a'] || ARRAY['b']))`],
+      [
+        "coalesce(t.id = 1, t.id = 2) OR t.id BETWEEN 1 AND 2 OR t.id NOT BETWEEN 3 AND 4",
+        `((COALESCE((t0."id" = 1), (t0."id" = 2)) OR (t0."id" BETWEEN 1 AND 2)) OR (t0."id" NOT BETWEEN 3 AND 4))`,
+      ],
+    ];
+    for (const [condition, rebuilt] of accepted) {
+      const sql = plan(where(condition), [tagged, USERS]).fullStatement().sql;
+      assert.equal(sql.split(" WHERE ")[1], rebuilt, condition);
+    }
+  });
+
   it("tells apart tables whose quoted names differ only in where the dot is", () => {
     const cols = [column("id", "int4", 0), column("v", "text")];
     const p = plan(

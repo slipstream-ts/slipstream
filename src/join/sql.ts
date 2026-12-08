@@ -402,6 +402,9 @@ class StatementParser {
     if (endPos === this.pos) {
       this.fail(`The ${clause} condition is empty`, startTok);
     }
+    checkOperatorOrder(this.sql, this.tokens.slice(this.pos, endPos), (m, t) =>
+      this.fail(m, t)
+    );
 
     const lastTok = this.tokens[endPos - 1]!;
     const text = this.sql.slice(startTok.position, lastTok.endPosition);
@@ -477,6 +480,111 @@ function checkCast(
       `Type modifiers in casts are not supported (::${next.value}(...)). Cast without the modifier`,
       next
     );
+  }
+}
+
+/**
+ * How tightly Postgres binds the operators that the shared expression parser reads on one level,
+ * strictly left to right. Loosest first. `IS NULL` and its relatives are not here: they end
+ * whatever stands to their left in both readings.
+ */
+const Binding = {
+  IsDistinct: 1,
+  Comparison: 2,
+  /** IN, BETWEEN, LIKE and ILIKE, with or without NOT */
+  Pattern: 3,
+  /** `@>`, `<@` and `&&`, which Postgres ranks with `||` */
+  Other: 4,
+} as const;
+type Binding = (typeof Binding)[keyof typeof Binding];
+
+/**
+ * Refuses a condition that Postgres would group differently from the shared expression parser.
+ * The parser takes `a = b IN (c)` as `(a = b) IN (c)`; Postgres reads `a = (b IN (c))`, because
+ * IN binds tighter than `=`. The query sent to Postgres is rebuilt, fully parenthesized, from what
+ * the parser read, so such a condition would quietly select other rows than the query as written.
+ *
+ * Walking one run of operands and operators (between AND, OR, commas and parentheses), the two
+ * readings agree as long as each operator binds no tighter than the one before it. So a run is
+ * refused when
+ *
+ * - an operator binds tighter than the one before it (`a = b IN (c)`, `a IS DISTINCT FROM b = c`,
+ *   `a LIKE b @> c`),
+ * - two operators meet that Postgres does not chain (it rejects `a = b = c`), or
+ * - `||` follows `@>`, `<@` or `&&`: the parser applies `||` first, Postgres goes left to right.
+ *
+ * Parentheses around the part that belongs together make any of these acceptable.
+ */
+function checkOperatorOrder(
+  sql: string,
+  tokens: Token[],
+  fail: (message: string, tok: Token) => never
+): void {
+  interface Run {
+    /** The last operator of this run that is still open on its right side */
+    last: { binding: Binding; name: string } | null;
+    /** BETWEENs that have not met their AND yet */
+    betweens: number;
+  }
+  const needsParentheses = (first: string, second: string) =>
+    `${first} followed by ${second} needs parentheses to say which of the two applies first`;
+  const runs: Run[] = [{ last: null, betweens: 0 }];
+  const written = (tok: Token) => sql.slice(tok.position, tok.endPosition);
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    const run = runs[runs.length - 1]!;
+    const operator = (binding: Binding, name: string): void => {
+      const before = run.last;
+      const chains = binding === Binding.Other;
+      if (before && (binding > before.binding || (binding === before.binding && !chains))) {
+        fail(needsParentheses(before.name, name), tok);
+      }
+      run.last = { binding, name };
+    };
+
+    if (tok.type === "LPAREN" || tok.type === "LBRACKET") {
+      runs.push({ last: null, betweens: 0 });
+    } else if (tok.type === "RPAREN" || tok.type === "RBRACKET") {
+      if (runs.length > 1) runs.pop();
+    } else if (tok.type === "COMMA") {
+      run.last = null;
+      run.betweens = 0;
+    } else if (tok.type === "OP") {
+      if (tok.value === "@>" || tok.value === "<@" || tok.value === "&&") {
+        operator(Binding.Other, written(tok));
+      } else if (tok.value === "||") {
+        if (run.last?.binding === Binding.Other) {
+          fail(needsParentheses(run.last.name, "||"), tok);
+        }
+      } else if (["=", "!=", "<", "<=", ">", ">="].includes(tok.value)) {
+        operator(Binding.Comparison, written(tok));
+      }
+    } else if (tok.type === "KEYWORD") {
+      if (tok.value === "OR") {
+        run.last = null;
+        run.betweens = 0;
+      } else if (tok.value === "AND") {
+        if (run.betweens > 0) run.betweens--;
+        else run.last = null;
+      } else if (tok.value === "IS") {
+        const afterNot = tokens[i + 1]?.type === "KEYWORD" && tokens[i + 1]!.value === "NOT" ? 2 : 1;
+        const target = tokens[i + afterNot];
+        if (target?.type === "KEYWORD" && target.value === "DISTINCT") {
+          operator(Binding.IsDistinct, "IS DISTINCT FROM");
+          i += afterNot + 1; // past DISTINCT and FROM
+        } else {
+          if (run.last?.binding === Binding.IsDistinct) operator(Binding.IsDistinct, "IS");
+          run.last = null;
+          i += afterNot; // past NULL, TRUE, FALSE or UNKNOWN
+        }
+      } else if (tok.value === "IN" || tok.value === "LIKE" || tok.value === "ILIKE") {
+        operator(Binding.Pattern, tok.value);
+      } else if (tok.value === "BETWEEN") {
+        operator(Binding.Pattern, tok.value);
+        run.betweens++;
+      }
+    }
   }
 }
 

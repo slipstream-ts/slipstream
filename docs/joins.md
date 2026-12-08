@@ -138,6 +138,13 @@ FROM table [AS] alias
 - String forms the parser would read differently from Postgres are refused rather than passed on
   changed: in `E'...'` the escapes `\b`, `\f`, octal, `\x` and `\u`/`\U` (the others work), and
   `B'...'`, `X'...'`, `N'...'`. Write the characters themselves or send a parameter.
+- Mixed operators that Postgres would group differently from the condition parser need
+  parentheses. The parser reads comparisons, `IN`, `BETWEEN`, `LIKE`, `IS DISTINCT FROM`, `@>`,
+  `<@` and `&&` strictly left to right; Postgres ranks them, so it reads `a = b IN (c)` as
+  `a = (b IN (c))`. Where the two readings agree (`a IN (1, 2) = b`, `a = b IS NULL`) the
+  condition is taken as written. Where they do not, or where Postgres would reject the chain
+  (`a = b = c`), the answer is a `400` that names the two operators. The same holds for `||`
+  after `@>`, `<@` or `&&`.
 - A column or output named `__proto__` cannot be used.
 - Every table needs a primary key and must not be partitioned. Array-typed keys work.
 - A table that other tables inherit from (`CREATE TABLE child () INHERITS (parent)`) is refused:
@@ -379,10 +386,10 @@ a client was given.
 - `test/join-live.test.ts`: end to end on Postgres with the bundled client: inner, left,
   anti-join, three tables, composite keys, self-join, parameters, SSE, replica modes, errors,
   `TRUNCATE`, schema change, delete, auth (including delete by handle and two racing deletes
-  with different handles), decimal literals, string escapes, table names with dots, generated
-  columns, array keys, a case-insensitive join column, the row limit and shutdown with a query
-  in flight. A second server with `maxAffectedRoots: 5` is checked against
-  Postgres through changes that reach hundreds of rows.
+  with different handles), decimal literals, string escapes, operator grouping, table names
+  with dots, generated columns, array keys, a case-insensitive join column, the row limit and
+  shutdown with a query in flight. A second server with `maxAffectedRoots: 5` is checked
+  against Postgres through changes that reach hundreds of rows.
 - `test/join-oracle.test.ts`: random transactions (including primary key moves and rollbacks)
   against 12 join shapes over five tables, with Postgres as the oracle after each batch. Both the
   stored rows and a from-scratch replay of the HTTP log must equal the query result.
