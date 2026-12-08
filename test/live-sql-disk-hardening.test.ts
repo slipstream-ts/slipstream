@@ -434,4 +434,122 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       manager.close();
     }
   });
+
+  it("scales automatic compaction hysteresis geometrically with retained log cardinality (O(1) amortized cost)", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "electric-ts-live-geom-compact-")
+    );
+    const dbPath = path.join(tmpDir, "shapes.db");
+    const store = new SqliteShapeLogStore(dbPath);
+
+    let compactCalls = 0;
+    const origCompact = store.compact.bind(store);
+    store.compact = (handle, opts) => {
+      compactCalls++;
+      return origCompact(handle, opts);
+    };
+
+    // High-cardinality initial snapshot: 200 distinct rows (>> autoCompactThreshold = 40)
+    const initialRows: RowData[] = [];
+    for (let i = 1; i <= 200; i++) {
+      initialRows.push({ id: i, org_id: 1, hits: i, notes: "seed" });
+    }
+
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "metrics" ? metricsRel : null;
+      },
+      async queryTableSnapshot() {
+        return {
+          relation: metricsRel,
+          lsn: 10n,
+          rows: initialRows,
+        };
+      },
+    };
+
+    const manager = new LiveQueryManager({
+      store,
+      snapshotProvider,
+      autoCompactThreshold: 40,
+      autoCompactKeepTail: 8,
+    });
+
+    try {
+      const { instance } = await manager.getOrCreateQuery({
+        sql: `SELECT id, hits FROM metrics WHERE org_id = 1`,
+      });
+      // Initial retained entries = 200 rows + 1 snapshot-end = 201.
+      // Geometric hysteresis schedules the first compaction at 2 * 201 = 402 (not 201 + 40 = 241!).
+      assert.equal(instance.getLogEntryCount(), 201);
+      assert.equal(compactCalls, 0);
+
+      // 150 updates -> 201 + 150 = 351 entries (< 402): ZERO compactions triggered!
+      for (let i = 1; i <= 150; i++) {
+        await manager.applyTransaction({
+          xid: 100 + i,
+          lsn: BigInt(100 + i),
+          commitTimestampUs: BigInt(1000 + i),
+          changes: [
+            {
+              kind: "update",
+              relation: metricsRel,
+              oldRow: { id: 1, org_id: 1, hits: i === 1 ? 1 : 1000 + i - 1, notes: "seed" },
+              keyRow: null,
+              newRow: { id: 1, org_id: 1, hits: 1000 + i, notes: "seed" },
+              unchangedToastColumns: new Set(),
+            },
+          ],
+        });
+      }
+      assert.equal(compactCalls, 0);
+
+      // Next 51 updates reach 402 -> triggers EXACTLY ONE compaction (down to ~209 retained entries),
+      // which schedules the next compaction at 2 * 209 = 418 (not 209 + 20 = 229!).
+      for (let i = 151; i <= 201; i++) {
+        await manager.applyTransaction({
+          xid: 100 + i,
+          lsn: BigInt(100 + i),
+          commitTimestampUs: BigInt(1000 + i),
+          changes: [
+            {
+              kind: "update",
+              relation: metricsRel,
+              oldRow: { id: 1, org_id: 1, hits: 1000 + i - 1, notes: "seed" },
+              keyRow: null,
+              newRow: { id: 1, org_id: 1, hits: 1000 + i, notes: "seed" },
+              unchangedToastColumns: new Set(),
+            },
+          ],
+        });
+      }
+      assert.equal(compactCalls, 1);
+      const retainedAfterFirst = instance.getLogEntryCount();
+      assert.equal(retainedAfterFirst <= 210, true);
+
+      // Another 150 updates (well past the old fixed +20 step!) must trigger ZERO additional compactions!
+      for (let i = 202; i <= 351; i++) {
+        await manager.applyTransaction({
+          xid: 100 + i,
+          lsn: BigInt(100 + i),
+          commitTimestampUs: BigInt(1000 + i),
+          changes: [
+            {
+              kind: "update",
+              relation: metricsRel,
+              oldRow: { id: 1, org_id: 1, hits: 1000 + i - 1, notes: "seed" },
+              keyRow: null,
+              newRow: { id: 1, org_id: 1, hits: 1000 + i, notes: "seed" },
+              unchangedToastColumns: new Set(),
+            },
+          ],
+        });
+      }
+      assert.equal(compactCalls, 1);
+    } finally {
+      manager.close();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
