@@ -11,9 +11,21 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  CHUNK_LAST_OFFSET_HEADER,
+  CHUNK_UP_TO_DATE_HEADER,
+  EXPIRED_HANDLE_QUERY_PARAM,
   LiveQuery,
+  LiveQueryStream,
+  SHAPE_HANDLE_HEADER,
+  Shape,
+  ShapeStream,
+  advanceOffsetMonotonic,
+  clearShapeCaches,
+  computeRetryDelayMs,
   createElectricReactHooks,
   createLiveQuery,
+  preloadLiveQuery,
+  type DocumentVisibilityTarget,
   type MinimalReactRuntime,
 } from "../src/client/index.ts";
 import {
@@ -59,6 +71,8 @@ function createTestHookRenderer<Props, Result>(
   let storeUnsub: (() => void) | null = null;
   let activeSubscribeFn: ((cb: () => void) => () => void) | null = null;
   let pendingSubscribeFn: ((cb: () => void) => () => void) | null = null;
+  let pendingGetSnapshotFn: (() => unknown) | null = null;
+  let lastCommittedSnapshot: unknown = Symbol("init");
   let unmounted = false;
 
   let currentProps!: Props;
@@ -85,9 +99,11 @@ function createTestHookRenderer<Props, Result>(
         assert.equal(ssrA, ssrB);
       }
       pendingSubscribeFn = subscribe;
+      pendingGetSnapshotFn = getSnapshot;
       const snapA = getSnapshot();
       const snapB = getSnapshot();
       assert.equal(snapA, snapB);
+      lastCommittedSnapshot = snapA;
       return snapA;
     },
   };
@@ -101,8 +117,13 @@ function createTestHookRenderer<Props, Result>(
     if (pendingSubscribeFn !== activeSubscribeFn) {
       storeUnsub?.();
       activeSubscribeFn = pendingSubscribeFn;
+      const getSnap = pendingGetSnapshotFn;
       storeUnsub = activeSubscribeFn(() => {
         if (unmounted) return;
+        // Match React 18/19 `useSyncExternalStore`: skip re-rendering when `Object.is(prev, getSnapshot())`!
+        if (getSnap && Object.is(lastCommittedSnapshot, getSnap())) {
+          return;
+        }
         executeRender(currentProps);
         for (const l of changeListeners) l();
       });
@@ -478,7 +499,9 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       shapeRenderer.render({ enabled: true });
       const shapeSnap = await shapeRenderer.waitFor((s) => s.isUpToDate);
       assert.equal(shapeSnap.rows.length, 1);
+      assert.equal(shapeSnap.data.length, 1);
       assert.equal(shapeSnap.rows[0]?.label, "Ten-A");
+      assert.equal(typeof shapeSnap.lastSyncedAt, "number");
       shapeRenderer.unmount();
       cleanupShape = null;
     } finally {
@@ -486,6 +509,691 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       cleanupShape?.();
       // Allow microtask-coalesced `useSyncExternalStore` teardown to abort active fetch/SSE streams
       await Promise.resolve();
+      clearShapeCaches();
+      await server.stop();
+    }
+  });
+
+  it("validates JSON bodies before committing offset/handle (#4844), honors Retry-After positive jitter (#4823), stops on fatal 400s, and recovers 401 via onError (#4845)", async () => {
+    clearShapeCaches();
+    // 1. Positive jitter on `Retry-After` (#4823): never retries before server minimum, caps jitter at min(10%, 5s)
+    assert.equal(
+      computeRetryDelayMs({
+        attemptBackoffMs: 100,
+        retryAfterMs: 60_000,
+        random: () => 0,
+      }),
+      60_000
+    );
+    assert.equal(
+      computeRetryDelayMs({
+        attemptBackoffMs: 100,
+        retryAfterMs: 60_000,
+        random: () => 0.5,
+      }),
+      62_500
+    );
+    assert.equal(
+      computeRetryDelayMs({
+        attemptBackoffMs: 100,
+        retryAfterMs: 60_000,
+        random: () => 1,
+      }),
+      65_000
+    );
+
+    // 2. Malformed JSON response body on 200 OK must NOT advance `offset` or `handle` (#4844)
+    const seenOffsets: string[] = [];
+    let callIdx = 0;
+    const stream = new LiveQueryStream<{ id: number }>({
+      url: "http://electric.local/v1/query",
+      sql: "SELECT id FROM items",
+      subscribe: false,
+      fetchClient: async (input) => {
+        const u = new URL(String(input));
+        seenOffsets.push(u.searchParams.get("offset") ?? "");
+        callIdx++;
+        if (callIdx === 1) {
+          return new Response("{truncated-json", {
+            status: 200,
+            headers: {
+              [SHAPE_HANDLE_HEADER]: "lq-corrupt",
+              [CHUNK_LAST_OFFSET_HEADER]: "0_5",
+              [CHUNK_UP_TO_DATE_HEADER]: "",
+            },
+          });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              key: "k1",
+              value: { id: 42 },
+              headers: { operation: "insert" },
+              offset: "0_0",
+            },
+            { headers: { control: "up-to-date" } },
+          ]),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              [SHAPE_HANDLE_HEADER]: "lq-good",
+              [CHUNK_LAST_OFFSET_HEADER]: "0_0",
+              [CHUNK_UP_TO_DATE_HEADER]: "",
+            },
+          }
+        );
+      },
+    });
+    const rows = await stream.waitForUpToDate();
+    assert.deepEqual(seenOffsets, ["-1", "-1"]);
+    assert.equal(stream.handle, "lq-good");
+    assert.deepEqual(rows, [{ id: 42 }]);
+    stream.close();
+
+    // 3. Fatal 400 stops retrying immediately, rejects `waitForUpToDate()`, and sets `isError: true, isLoading: false`
+    let fatalCalls = 0;
+    const fatalQuery = createLiveQuery({
+      url: "http://electric.local/v1/query",
+      sql: "SELECT invalid",
+      fetchClient: async () => {
+        fatalCalls++;
+        return new Response(JSON.stringify({ message: "syntax error" }), {
+          status: 400,
+        });
+      },
+    });
+    await assert.rejects(
+      () => fatalQuery.waitForUpToDate(),
+      /LiveQuery HTTP 400/
+    );
+    assert.equal(fatalCalls, 1);
+    assert.equal(fatalQuery.isError, true);
+    assert.equal(fatalQuery.isLoading, false);
+    fatalQuery.close();
+
+    // Mixed-case `"Authorization"` replaced cleanly by lowercase `"authorization"` in `onError` recovery!
+    let authAttempt = 0;
+    const recoveredQuery = createLiveQuery<{ id: number }>({
+      url: "http://electric.local/v1/query",
+      sql: "SELECT id FROM items",
+      subscribe: false,
+      headers: { Authorization: "Bearer expired" },
+      onError: (err) => {
+        if (err.message.includes("401")) {
+          return { headers: { authorization: "Bearer refreshed" } };
+        }
+      },
+      fetchClient: async (_input, init) => {
+        authAttempt++;
+        const hdrs = new Headers(init?.headers);
+        if (hdrs.get("authorization") !== "Bearer refreshed") {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              key: "k1",
+              value: { id: 7 },
+              headers: { operation: "insert" },
+              offset: "0_0",
+            },
+            { headers: { control: "up-to-date" } },
+          ]),
+          {
+            status: 200,
+            headers: {
+              [SHAPE_HANDLE_HEADER]: "lq-auth",
+              [CHUNK_LAST_OFFSET_HEADER]: "0_0",
+              [CHUNK_UP_TO_DATE_HEADER]: "",
+            },
+          }
+        );
+      },
+    });
+    assert.deepEqual(await recoveredQuery.waitForUpToDate(), [{ id: 7 }]);
+    assert.equal(authAttempt, 2);
+    recoveredQuery.close();
+  });
+
+  it("commits SSE batches atomically on up-to-date (#4836), preserves monotonic multi-op offsets (#4807), and recovers silent SSE streams via watchdog (#4840)", async () => {
+    clearShapeCaches();
+    assert.equal(advanceOffsetMonotonic("100_2", "100_0"), "100_2");
+    assert.equal(advanceOffsetMonotonic("100_2", "150_0"), "150_0");
+
+    const encoder = new TextEncoder();
+    const requestLog: Array<{ offset: string; sse: boolean }> = [];
+    let liveCall = 0;
+
+    let pushThirdSse!: (chunk: string) => void;
+    let closeThirdSse!: () => void;
+    let thirdSseOpened!: () => void;
+    const thirdSseReady = new Promise<void>((r) => {
+      thirdSseOpened = r;
+    });
+
+    const snapshotsObserved: Array<Array<{ id: number }>> = [];
+
+    const lq = createLiveQuery<{ id: number }>({
+      url: "http://electric.local/v1/query",
+      sql: "SELECT id FROM items",
+      liveSse: true,
+      liveRequestTimeoutMs: 90,
+      fetchClient: async (input) => {
+        const u = new URL(String(input));
+        const offset = u.searchParams.get("offset") ?? "-1";
+        const isSse = u.searchParams.get("live_sse") === "true";
+        requestLog.push({ offset, sse: isSse });
+
+        if (offset === "-1") {
+          return new Response(
+            JSON.stringify([
+              {
+                key: "k1",
+                value: { id: 1 },
+                headers: { operation: "insert" },
+                offset: "0_0",
+              },
+              { headers: { control: "up-to-date" } },
+            ]),
+            {
+              status: 200,
+              headers: {
+                [SHAPE_HANDLE_HEADER]: "lq-sse",
+                [CHUNK_LAST_OFFSET_HEADER]: "0_0",
+                [CHUNK_UP_TO_DATE_HEADER]: "",
+              },
+            }
+          );
+        }
+
+        liveCall++;
+        if (liveCall === 1) {
+          // SSE #1: Ends early with an unflushed event BEFORE `up-to-date` (#4836)
+          // Header claims `50_0`, which MUST NOT be committed because `up-to-date` never arrived!
+          const body = new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              ctrl.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({ key: "k2", value: { id: 2 }, headers: { operation: "insert" }, offset: "50_0" })}\r\n\r\n`
+                )
+              );
+              ctrl.close();
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: {
+              [SHAPE_HANDLE_HEADER]: "lq-sse",
+              [CHUNK_LAST_OFFSET_HEADER]: "50_0",
+            },
+          });
+        }
+
+        if (liveCall === 2) {
+          // Long-poll catch-up from `0_0` (NOT `50_0`!) delivering `k2` + `up-to-date`
+          assert.equal(isSse, false);
+          assert.equal(offset, "0_0");
+          return new Response(
+            JSON.stringify([
+              {
+                key: "k2",
+                value: { id: 2 },
+                headers: { operation: "insert" },
+                offset: "50_0",
+              },
+              { headers: { control: "up-to-date" } },
+            ]),
+            {
+              status: 200,
+              headers: {
+                [SHAPE_HANDLE_HEADER]: "lq-sse",
+                [CHUNK_LAST_OFFSET_HEADER]: "50_0",
+                [CHUNK_UP_TO_DATE_HEADER]: "",
+              },
+            }
+          );
+        }
+
+        if (liveCall === 3) {
+          // SSE #2: Sends `: keep-alive` + atomic multi-op tx (`delete k1` at `100_0` + `insert k3` at `100_2` + `up-to-date` with `lsn=100`),
+          // then goes completely silent so the 90ms watchdog restarts into SSE #3!
+          assert.equal(isSse, true);
+          assert.equal(offset, "50_0");
+          const body = new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              pushThirdSse = (txt) => ctrl.enqueue(encoder.encode(txt));
+              closeThirdSse = () => {
+                try {
+                  ctrl.close();
+                } catch {}
+              };
+              thirdSseOpened();
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: {
+              [SHAPE_HANDLE_HEADER]: "lq-sse",
+              [CHUNK_LAST_OFFSET_HEADER]: "50_0",
+            },
+          });
+        }
+
+        // SSE #3 after watchdog restart: must resume at `100_2` (NEVER regressed to `100_0`!)
+        assert.equal(isSse, true);
+        assert.equal(offset, "100_2");
+        const body = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            ctrl.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({ key: "k4", value: { id: 4 }, headers: { operation: "insert" }, offset: "200_0" })}\n\n` +
+                  `data: ${JSON.stringify({ headers: { control: "up-to-date", global_last_seen_lsn: "200" } })}\n\n`
+              )
+            );
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: {
+            [SHAPE_HANDLE_HEADER]: "lq-sse",
+            [CHUNK_LAST_OFFSET_HEADER]: "100_2",
+          },
+        });
+      },
+    });
+
+    lq.subscribe((snap) => {
+      if (snap.isUpToDate) {
+        snapshotsObserved.push(snap.rows.map((r) => ({ ...r })));
+      }
+    });
+
+    await thirdSseReady;
+    // Keep SSE #2 alive past 90ms using `: keep-alive` comments (#4840), then emit a 2-op tx with `\r\n` endings
+    await new Promise((r) => setTimeout(r, 50));
+    pushThirdSse(": keep-alive\r\n\r\n");
+    await new Promise((r) => setTimeout(r, 50));
+    pushThirdSse(
+      `data: ${JSON.stringify({ key: "k1", value: { id: 1 }, headers: { operation: "delete" }, offset: "100_0" })}\r\n\r\n` +
+        `data: ${JSON.stringify({ key: "k3", value: { id: 3 }, headers: { operation: "insert" }, offset: "100_2" })}\r\n\r\n` +
+        `data: ${JSON.stringify({ headers: { control: "up-to-date", global_last_seen_lsn: "100" } })}\r\n\r\n`
+    );
+
+    // Wait for 90ms silence watchdog to abort SSE #2 and reconnect SSE #3 at `100_2`, delivering `id: 4`!
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Timed out waiting for watchdog SSE reconnect")),
+        2_000
+      );
+      const unsub = lq.subscribe((snap) => {
+        if (snap.rows.some((r) => r.id === 4)) {
+          clearTimeout(timer);
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    closeThirdSse();
+    assert.equal(lq.offset, "200_0");
+    assert.deepEqual(lq.rows, [{ id: 2 }, { id: 3 }, { id: 4 }]);
+    // Verify `delete k1` + `insert k3` applied atomically (never emitted a 1-row `[ { id: 2 } ]` torn state after `[ { id: 1 }, { id: 2 } ]`)!
+    const idxAfterCatchup = snapshotsObserved.findIndex(
+      (rows) => rows.length === 2 && rows[0]?.id === 1 && rows[1]?.id === 2
+    );
+    assert.ok(idxAfterCatchup !== -1);
+    assert.deepEqual(snapshotsObserved[idxAfterCatchup + 1], [
+      { id: 2 },
+      { id: 3 },
+    ]);
+    lq.close();
+  });
+
+  it("busts stale CDN 409 caches with expired_handle + cache-buster (#4799/#4827/#4869) and supports relative URLs, subset offset preservation (#4867), & visibility pause/resume (#3762/#4871)", async () => {
+    clearShapeCaches();
+
+    // Simulate denied `localStorage` (`SecurityError` on getItem/setItem, #4827)
+    const origDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const origLocDesc = Object.getOwnPropertyDescriptor(globalThis, "location");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: localStorage denied");
+      },
+    });
+    Object.defineProperty(globalThis, "location", {
+      configurable: true,
+      value: { origin: "http://cdn.electric.local" },
+    });
+
+    const visibilityListeners = new Set<() => void>();
+    const fakeDoc: DocumentVisibilityTarget & { visibilityState: string } = {
+      visibilityState: "visible",
+      addEventListener(_t, fn) {
+        visibilityListeners.add(fn);
+      },
+      removeEventListener(_t, fn) {
+        visibilityListeners.delete(fn);
+      },
+    };
+
+    try {
+      const requestedUrls: string[] = [];
+      let phase = 0;
+      let activeConcurrentFetches = 0;
+      let maxConcurrentFetches = 0;
+
+      const shapeStream = new ShapeStream({
+        url: "/v1/shape", // Relative browser URL (#3694)!
+        params: { table: "items" },
+        backgroundPauseDelayMs: 40,
+        visibilityTarget: fakeDoc,
+        fetchClient: async (input, init) => {
+          activeConcurrentFetches++;
+          if (activeConcurrentFetches > maxConcurrentFetches) {
+            maxConcurrentFetches = activeConcurrentFetches;
+          }
+          const u = new URL(String(input));
+          requestedUrls.push(u.pathname + u.search);
+          try {
+            if (u.searchParams.get("subset__limit") === "1") {
+              return new Response(
+                JSON.stringify({
+                  metadata: {
+                    xmin: "1",
+                    xmax: "2",
+                    xip_list: [],
+                    snapshot_mark: 1,
+                    database_lsn: "5",
+                  },
+                  data: [
+                    {
+                      key: "sub1",
+                      value: { id: 99 },
+                      headers: { operation: "insert" },
+                      offset: "0_0",
+                    },
+                  ],
+                }),
+                {
+                  status: 200,
+                  headers: {
+                    [SHAPE_HANDLE_HEADER]: "h-fresh",
+                    [CHUNK_LAST_OFFSET_HEADER]: "0_0",
+                  },
+                }
+              );
+            }
+
+            phase++;
+            if (phase === 1) {
+              return new Response(
+                JSON.stringify([
+                  {
+                    key: "k1",
+                    value: { id: 1 },
+                    headers: { operation: "insert" },
+                    offset: "0_0",
+                  },
+                  { headers: { control: "up-to-date" } },
+                ]),
+                {
+                  status: 200,
+                  headers: {
+                    [SHAPE_HANDLE_HEADER]: "h-stale",
+                    [CHUNK_LAST_OFFSET_HEADER]: "10_0",
+                    [CHUNK_UP_TO_DATE_HEADER]: "",
+                  },
+                }
+              );
+            }
+            if (phase === 2) {
+              // Live poll returns 409 without a replacement handle header
+              return new Response(
+                JSON.stringify([{ headers: { control: "must-refetch" } }]),
+                { status: 409 }
+              );
+            }
+            if (phase === 3) {
+              // Must carry `expired_handle=h-stale`! Simulate a broken CDN still returning `h-stale`!
+              assert.equal(
+                u.searchParams.get(EXPIRED_HANDLE_QUERY_PARAM),
+                "h-stale"
+              );
+              return new Response(JSON.stringify([]), {
+                status: 200,
+                headers: {
+                  [SHAPE_HANDLE_HEADER]: "h-stale",
+                  [CHUNK_LAST_OFFSET_HEADER]: "0_0",
+                },
+              });
+            }
+            if (phase === 4) {
+              // Client detects stale handle echo and attaches one-shot `cache-buster`!
+              assert.ok(u.searchParams.has("cache-buster"));
+              return new Response(
+                JSON.stringify([
+                  {
+                    key: "k2",
+                    value: { id: 2 },
+                    headers: { operation: "insert" },
+                    offset: "25_3",
+                  },
+                  { headers: { control: "up-to-date" } },
+                ]),
+                {
+                  status: 200,
+                  headers: {
+                    [SHAPE_HANDLE_HEADER]: "h-fresh",
+                    [CHUNK_LAST_OFFSET_HEADER]: "25_3",
+                    [CHUNK_UP_TO_DATE_HEADER]: "",
+                  },
+                }
+              );
+            }
+
+            // Steady-state live long-poll: hold until aborted
+            await new Promise<void>((resolve) => {
+              init?.signal?.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+            });
+            return new Response(JSON.stringify([]), { status: 204 });
+          } finally {
+            activeConcurrentFetches--;
+          }
+        },
+      });
+
+      const shape = new Shape<{ id: number }>(shapeStream);
+      await new Promise<void>((resolve) => {
+        const unsub = shape.subscribe(({ rows }) => {
+          if (rows.some((r) => r.id === 2)) {
+            unsub();
+            resolve();
+          }
+        });
+      });
+
+      assert.equal(shapeStream.shapeHandle, "h-fresh");
+      assert.equal(shapeStream.lastOffset, "25_3");
+
+      // `requestSnapshot` on a running stream preserves concrete offset `25_3` (#4819, #4867)
+      await shapeStream.requestSnapshot({ limit: 1, orderBy: "id ASC" });
+      assert.equal(shapeStream.lastOffset, "25_3");
+
+      // Rapid synchronous pause/resume stress (#4862, #4871): never spawns >1 concurrent loop!
+      for (let i = 0; i < 15; i++) {
+        shapeStream.pause();
+        shapeStream.resume();
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(maxConcurrentFetches, 1);
+
+      // Background tab visibility delayed pause (#3762)
+      fakeDoc.visibilityState = "hidden";
+      for (const fn of visibilityListeners) fn();
+      assert.equal(shapeStream.isPaused, false); // Not paused yet before 40ms delay
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(shapeStream.isPaused, true);
+
+      fakeDoc.visibilityState = "visible";
+      for (const fn of visibilityListeners) fn();
+      assert.equal(shapeStream.isPaused, false);
+
+      shape.unsubscribe();
+      shapeStream.stop();
+      assert.equal(visibilityListeners.size, 0);
+    } finally {
+      if (origDesc) {
+        Object.defineProperty(globalThis, "localStorage", origDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      }
+      if (origLocDesc) {
+        Object.defineProperty(globalThis, "location", origLocDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).location;
+      }
+      clearShapeCaches();
+    }
+  });
+
+  it("deduplicates shared React hook streams across sibling components, skips selector re-renders, and preloads with zero loading flash", async () => {
+    clearShapeCaches();
+    const rows: RowData[] = [
+      { id: 1, org_id: 10, label: "Alpha", cents: "100" },
+      { id: 2, org_id: 10, label: "Beta", cents: "200" },
+    ];
+    let snapshotCalls = 0;
+    const store = new MemoryShapeLogStore();
+    const server = await startElectricServer({
+      port: 0,
+      store,
+      sseTimeoutMs: 1_500,
+      livePollTimeoutMs: 1_500,
+      snapshotProvider: {
+        async getRelationInfo(_s, t) {
+          return t === "items" ? itemsRel : null;
+        },
+        async queryTableSnapshot() {
+          snapshotCalls++;
+          return { relation: itemsRel, lsn: 10n, rows };
+        },
+      },
+    });
+
+    try {
+      const sql = `SELECT id, label FROM items WHERE org_id = $1 ORDER BY id ASC`;
+      const queryUrl = `${server.url}/v1/query`;
+
+      // 1. `preloadLiveQuery` warms the shared store ahead of mount
+      const preloaded = await preloadLiveQuery<{ id: number; label: string }>(
+        { url: queryUrl, sql, params: [10], liveSse: true },
+        { leaseMs: 5_000 }
+      );
+      assert.equal(preloaded.isUpToDate, true);
+      assert.equal(snapshotCalls, 1);
+
+      // 2. Mount Component A (full rows) and Component B (`selector: s => s.rows.length`)
+      let hooksA!: ReturnType<typeof createElectricReactHooks>;
+      let rendersA = 0;
+      const compA = () => {
+        rendersA++;
+        return hooksA.useLiveQuery<{ id: number; label: string }>({
+          url: queryUrl,
+          sql,
+          params: [10],
+          liveSse: true,
+        });
+      };
+      (
+        compA as unknown as { __bindRuntime: (rt: MinimalReactRuntime) => void }
+      ).__bindRuntime = (rt) => {
+        hooksA = createElectricReactHooks(rt);
+      };
+
+      let hooksB!: ReturnType<typeof createElectricReactHooks>;
+      let rendersB = 0;
+      const compB = () => {
+        rendersB++;
+        return hooksB.useLiveQuery<{ id: number; label: string }, number>({
+          url: queryUrl,
+          sql,
+          params: [10],
+          liveSse: true,
+          selector: (s) => s.rows.length,
+        });
+      };
+      (
+        compB as unknown as { __bindRuntime: (rt: MinimalReactRuntime) => void }
+      ).__bindRuntime = (rt) => {
+        hooksB = createElectricReactHooks(rt);
+      };
+
+      const rendererA = createTestHookRenderer(compA);
+      const rendererB = createTestHookRenderer(compB);
+
+      // Because `preloadLiveQuery` warmed the registry, the VERY FIRST synchronous render is already `isUpToDate: true`!
+      const firstA = rendererA.render(undefined);
+      const firstB = rendererB.render(undefined);
+      assert.equal(firstA.isLoading, false);
+      assert.equal(firstA.isUpToDate, true);
+      assert.equal(firstA.rows.length, 2);
+      assert.equal(firstB, 2);
+      assert.equal(snapshotCalls, 1);
+
+      // Note: React's `useSyncExternalStore` comparator skips calling `onStoreChange` re-render if `getSnapshot()` is `Object.is` identical!
+      // Let's update `createTestHookRenderer` behavior check: update a label WITHOUT changing `rows.length`!
+      const rendersBBeforeUpdate = rendersB;
+      await server.liveQueryManager.applyTransaction({
+        xid: 30,
+        lsn: 30n,
+        commitTimestampUs: 3000n,
+        changes: [
+          {
+            kind: "update",
+            relation: itemsRel,
+            oldRow: { id: 1, org_id: 10, label: "Alpha", cents: "100" },
+            keyRow: null,
+            newRow: { id: 1, org_id: 10, label: "Alpha-Renamed", cents: "100" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      const updatedA = await rendererA.waitFor(
+        (s) => s.rows[0]?.label === "Alpha-Renamed"
+      );
+      assert.equal(updatedA.rows[0]?.label, "Alpha-Renamed");
+      assert.equal(rendererB.getLatest(), 2);
+      // Component B selected `s => s.rows.length` (still 2) -> ZERO re-renders!
+      assert.equal(rendersB, rendersBBeforeUpdate);
+
+      // Unmounting Component A leaves Component B's shared stream alive!
+      rendererA.unmount();
+      await Promise.resolve();
+
+      await server.liveQueryManager.applyTransaction({
+        xid: 31,
+        lsn: 31n,
+        commitTimestampUs: 3100n,
+        changes: [
+          {
+            kind: "insert",
+            relation: itemsRel,
+            newRow: { id: 3, org_id: 10, label: "Gamma", cents: "300" },
+          },
+        ],
+      });
+      const updatedB = await rendererB.waitFor((count) => count === 3);
+      assert.equal(updatedB, 3);
+
+      rendererB.unmount();
+      await Promise.resolve();
+    } finally {
+      clearShapeCaches();
       await server.stop();
     }
   });

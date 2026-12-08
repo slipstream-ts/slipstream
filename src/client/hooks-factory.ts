@@ -1,26 +1,36 @@
 /**
  * Framework-agnostic React 18 / 19 Hook Factory (`createElectricReactHooks`) for
- * `useLiveQuery` (`/v1/query`) and `useShape` (`/v1/shape`).
+ * `useLiveQuery` (`/v1/query`), `useShape` (`/v1/shape`), `preloadLiveQuery`, and `preloadShape`.
  *
  * Architecture:
- * - Pure render phase (zero network `fetch` during SSR or render — starts strictly inside `subscribeStore`)
- * - Referentially stable `subscribeStore` & `getSnapshot` per query key (zero extra re-subscribes)
- * - Microtask-coalesced ref-counted teardown so React 18/19 `<StrictMode>` double-mount reuses
- *   the in-flight stream without duplicate HTTP requests, while real unmounts & param switches
- *   abort the underlying `AbortController` immediately at the end of the commit microtask.
+ * - **Cross-component stream deduplication**: Multiple components mounting the same query/shape
+ *   key share 1 ref-counted `LiveQuery` / `ShapeStream` connection and 1 materialized row store,
+ *   while dynamic inline closures (`headers: { Authorization: () => token }`, `onError`) always
+ *   read through the latest active subscriber ref without causing stream restarts on re-render.
+ * - **Zero-leak unmount & StrictMode coalescing**: Microtask-coalesced ref-counted teardown reuses
+ *   in-flight streams across React 18/19 `<StrictMode>` double-mounts, and aborts + evicts the
+ *   registry entry immediately when the last subscriber unmounts.
+ * - **Zero-dependency `selector` & `isEqual` memoization**: Skips React re-renders when derived
+ *   selections (e.g. `s => s.rows.length`) are unchanged, without requiring external npm packages.
+ * - **Bounded-lease preloading (`preloadLiveQuery` / `preloadShape`)**: Warms shared stores in
+ *   route loaders or hover handlers (`0ms` first render on mount) and auto-disposes unused preloads
+ *   after `leaseMs` (`default: 10_000ms`) so hover-prefetches never leak background connections.
  */
 
 import type { RowData, ShapeSchema } from "../types.ts";
 import {
   LiveQuery,
+  type HeaderValueProvider,
   type LiveQuerySnapshot,
   type LiveQueryStreamOptions,
 } from "./live-query-stream.ts";
 import {
   Shape,
   ShapeStream,
+  type ShapeHeaderValueProvider,
   type ShapeStreamOptions,
 } from "./shape-stream.ts";
+import { onClearShapeCaches } from "./transport.ts";
 
 export interface MinimalReactRuntime {
   useSyncExternalStore<Snapshot>(
@@ -31,30 +41,56 @@ export interface MinimalReactRuntime {
   useRef<T>(initialValue: T): { current: T };
 }
 
-export interface UseLiveQueryOptions extends LiveQueryStreamOptions {
+export interface UseLiveQueryOptions<
+  T extends RowData = RowData,
+  Selection = LiveQuerySnapshot<T>,
+> extends LiveQueryStreamOptions {
   /** Set to `false` to pause/skip fetching until parameters are ready (default: `true`). */
   enabled?: boolean;
+  /** Optional selector projecting a derived value so React only re-renders when the selection changes. */
+  selector?: (snapshot: LiveQuerySnapshot<T>) => Selection;
+  /** Custom equality comparator for `selector` outputs (defaults to `Object.is`). */
+  isEqual?: (prev: Selection, next: Selection) => boolean;
 }
 
 export interface ShapeSnapshot<T extends RowData = RowData> {
   readonly rows: T[];
+  /** Alias matching `@electric-sql/react` `UseShapeResult.data`. */
+  readonly data: T[];
   readonly value: Map<string, T>;
   readonly isLoading: boolean;
   readonly isUpToDate: boolean;
+  readonly isError: boolean;
   readonly error: Error | null;
+  readonly lastSyncedAt: number | undefined;
   readonly handle: string | undefined;
   readonly offset: string;
   readonly schema: ShapeSchema | undefined;
 }
 
-export interface UseShapeOptions extends ShapeStreamOptions {
+export interface UseShapeOptions<
+  T extends RowData = RowData,
+  Selection = ShapeSnapshot<T>,
+> extends ShapeStreamOptions {
   /** Set to `false` to pause/skip fetching until parameters are ready (default: `true`). */
   enabled?: boolean;
+  /** Optional selector projecting a derived value so React only re-renders when the selection changes. */
+  selector?: (snapshot: ShapeSnapshot<T>) => Selection;
+  /** Custom equality comparator for `selector` outputs (defaults to `Object.is`). */
+  isEqual?: (prev: Selection, next: Selection) => boolean;
 }
+
+export interface PreloadOptions {
+  /** How long (ms) an unmounted preloaded store stays warm before auto-closing (`default: 10_000`). */
+  leaseMs?: number;
+}
+
+const DEFAULT_PRELOAD_LEASE_MS = 10_000;
 
 function stableSerializeKey(value: unknown): string {
   return JSON.stringify(value, (_k, v) => {
     if (typeof v === "bigint") return { __bigint__: v.toString(10) };
+    if (typeof v === "function") return "__dynamic_fn__";
     if (v && typeof v === "object" && !Array.isArray(v)) {
       const sorted: Record<string, unknown> = {};
       for (const key of Object.keys(v as Record<string, unknown>).sort()) {
@@ -66,7 +102,21 @@ function stableSerializeKey(value: unknown): string {
   });
 }
 
-function computeLiveQueryHookKey(options: UseLiveQueryOptions): string {
+function fingerprintHeaders(
+  headers?: Record<string, HeaderValueProvider | ShapeHeaderValueProvider>
+): Record<string, string> | null {
+  if (!headers) return null;
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(headers).sort()) {
+    const val = headers[key];
+    out[key.toLowerCase()] = typeof val === "function" ? "__dynamic_fn__" : String(val);
+  }
+  return out;
+}
+
+export function computeLiveQueryHookKey(
+  options: LiveQueryStreamOptions & { enabled?: boolean }
+): string {
   if (options.enabled === false) return "__disabled__";
   return stableSerializeKey({
     url: options.url,
@@ -77,10 +127,13 @@ function computeLiveQueryHookKey(options: UseLiveQueryOptions): string {
     liveSse: Boolean(options.liveSse),
     subscribe: options.subscribe ?? true,
     secret: options.secret ?? null,
+    headers: fingerprintHeaders(options.headers),
   });
 }
 
-function computeShapeHookKey(options: UseShapeOptions): string {
+export function computeShapeHookKey(
+  options: ShapeStreamOptions & { enabled?: boolean }
+): string {
   if (options.enabled === false) return "__disabled__";
   return stableSerializeKey({
     url: options.url,
@@ -89,24 +142,32 @@ function computeShapeHookKey(options: UseShapeOptions): string {
     subscribe: options.subscribe ?? true,
     subsetMethod: options.subsetMethod ?? "GET",
     secret: options.secret ?? null,
+    headers: fingerprintHeaders(options.headers),
   });
 }
 
+const EMPTY_ROWS: RowData[] = [];
+Object.freeze(EMPTY_ROWS);
+
 const DISABLED_LIVE_SNAPSHOT: LiveQuerySnapshot<RowData> = Object.freeze({
-  rows: [],
+  rows: EMPTY_ROWS as RowData[],
   isLoading: false,
   isUpToDate: false,
+  isError: false,
   error: null,
+  lastSyncedAt: undefined,
   handle: undefined,
   offset: "-1",
   schema: undefined,
 });
 
 const INITIAL_LOADING_LIVE_SNAPSHOT: LiveQuerySnapshot<RowData> = Object.freeze({
-  rows: [],
+  rows: EMPTY_ROWS as RowData[],
   isLoading: true,
   isUpToDate: false,
+  isError: false,
   error: null,
+  lastSyncedAt: undefined,
   handle: undefined,
   offset: "-1",
   schema: undefined,
@@ -115,22 +176,28 @@ const INITIAL_LOADING_LIVE_SNAPSHOT: LiveQuerySnapshot<RowData> = Object.freeze(
 const EMPTY_MAP: Map<string, RowData> = new Map();
 
 const DISABLED_SHAPE_SNAPSHOT: ShapeSnapshot<RowData> = Object.freeze({
-  rows: [],
+  rows: EMPTY_ROWS as RowData[],
+  data: EMPTY_ROWS as RowData[],
   value: EMPTY_MAP,
   isLoading: false,
   isUpToDate: false,
+  isError: false,
   error: null,
+  lastSyncedAt: undefined,
   handle: undefined,
   offset: "-1",
   schema: undefined,
 });
 
 const INITIAL_LOADING_SHAPE_SNAPSHOT: ShapeSnapshot<RowData> = Object.freeze({
-  rows: [],
+  rows: EMPTY_ROWS as RowData[],
+  data: EMPTY_ROWS as RowData[],
   value: EMPTY_MAP,
   isLoading: true,
   isUpToDate: false,
+  isError: false,
   error: null,
+  lastSyncedAt: undefined,
   handle: undefined,
   offset: "-1",
   schema: undefined,
@@ -139,39 +206,90 @@ const INITIAL_LOADING_SHAPE_SNAPSHOT: ShapeSnapshot<RowData> = Object.freeze({
 const NOOP_UNSUBSCRIBE = () => {};
 const NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE;
 
-interface ManagedExternalStore<Snapshot> {
+interface SharedManagedStore<Snapshot, Opts> {
   readonly key: string;
-  readonly subscribeStore: (onStoreChange: () => void) => () => void;
-  readonly getSnapshot: () => Snapshot;
-  readonly getServerSnapshot: () => Snapshot;
+  subscribeWithOptions(
+    onStoreChange: () => void,
+    getOpts: () => Opts
+  ): () => void;
+  getSnapshot(): Snapshot;
+  getServerSnapshot(): Snapshot;
+  preload(opts: Opts, leaseMs: number): Promise<Snapshot>;
+  disposeIfIdle(): void;
 }
 
-function createDisabledStore<Snapshot>(
-  disabledSnapshot: Snapshot
-): ManagedExternalStore<Snapshot> {
-  return {
-    key: "__disabled__",
-    subscribeStore: NOOP_SUBSCRIBE,
-    getSnapshot: () => disabledSnapshot,
-    getServerSnapshot: () => disabledSnapshot,
-  };
+const sharedLiveQueryRegistry = new Map<
+  string,
+  SharedManagedStore<LiveQuerySnapshot<RowData>, LiveQueryStreamOptions>
+>();
+
+const sharedShapeRegistry = new Map<
+  string,
+  SharedManagedStore<ShapeSnapshot<RowData>, ShapeStreamOptions>
+>();
+
+onClearShapeCaches(() => {
+  for (const store of [...sharedLiveQueryRegistry.values()]) {
+    store.disposeIfIdle();
+  }
+  for (const store of [...sharedShapeRegistry.values()]) {
+    store.disposeIfIdle();
+  }
+});
+
+function buildDynamicProxyHeaders(
+  getLatestHeaders: () =>
+    | Record<string, HeaderValueProvider | ShapeHeaderValueProvider>
+    | undefined
+): Record<string, HeaderValueProvider> | undefined {
+  const initial = getLatestHeaders();
+  if (!initial) return undefined;
+  const proxied: Record<string, HeaderValueProvider> = {};
+  for (const headerName of Object.keys(initial)) {
+    proxied[headerName] = async () => {
+      const current = getLatestHeaders() ?? initial;
+      const provider = current[headerName] ?? initial[headerName];
+      if (provider === undefined) return "";
+      return typeof provider === "function" ? await provider() : provider;
+    };
+  }
+  return proxied;
 }
 
-function createManagedLiveQueryStore<T extends RowData>(
+function getOrCreateSharedLiveQueryStore(
   key: string,
-  getLatestOptions: () => UseLiveQueryOptions
-): ManagedExternalStore<LiveQuerySnapshot<T>> {
+  seedOptions: LiveQueryStreamOptions
+): SharedManagedStore<LiveQuerySnapshot<RowData>, LiveQueryStreamOptions> {
+  const existing = sharedLiveQueryRegistry.get(key);
+  if (existing) return existing;
+
   const listeners = new Set<() => void>();
-  let liveQuery: LiveQuery<T> | null = null;
+  const optionGetters: Array<() => LiveQueryStreamOptions> = [];
+  let fallbackOptions: LiveQueryStreamOptions = seedOptions;
+  let liveQuery: LiveQuery<RowData> | null = null;
   let unsubInner: (() => void) | null = null;
   let teardownScheduled = false;
+  let preloadHolds = 0;
+  const preloadTimers = new Set<ReturnType<typeof setTimeout>>();
 
-  const ensureActive = () => {
-    if (liveQuery) return;
-    liveQuery = new LiveQuery<T>(getLatestOptions());
-    unsubInner = liveQuery.subscribeStore(() => {
-      for (const l of listeners) l();
-    });
+  const getActiveOptions = (): LiveQueryStreamOptions => {
+    const latestGetter = optionGetters[optionGetters.length - 1];
+    return latestGetter ? latestGetter() : fallbackOptions;
+  };
+
+  const teardownNow = () => {
+    for (const t of preloadTimers) clearTimeout(t);
+    preloadTimers.clear();
+    preloadHolds = 0;
+    if (liveQuery) {
+      unsubInner?.();
+      unsubInner = null;
+      liveQuery.close();
+      liveQuery = null;
+    }
+    if (sharedLiveQueryRegistry.get(key) === store) {
+      sharedLiveQueryRegistry.delete(key);
+    }
   };
 
   const scheduleTeardownIfIdle = () => {
@@ -179,65 +297,145 @@ function createManagedLiveQueryStore<T extends RowData>(
     teardownScheduled = true;
     queueMicrotask(() => {
       teardownScheduled = false;
-      if (listeners.size === 0 && liveQuery) {
-        unsubInner?.();
-        unsubInner = null;
-        liveQuery.close();
-        liveQuery = null;
+      if (listeners.size === 0 && preloadHolds === 0) {
+        teardownNow();
       }
     });
   };
 
-  const subscribeStore = (onStoreChange: () => void): (() => void) => {
-    listeners.add(onStoreChange);
-    ensureActive();
-    return () => {
-      listeners.delete(onStoreChange);
-      if (listeners.size === 0) {
-        scheduleTeardownIfIdle();
-      }
-    };
+  const ensureActive = () => {
+    if (liveQuery) return;
+    const baseOpts = getActiveOptions();
+    const proxiedHeaders = buildDynamicProxyHeaders(
+      () => getActiveOptions().headers
+    );
+    liveQuery = new LiveQuery<RowData>({
+      ...baseOpts,
+      ...(proxiedHeaders ? { headers: proxiedHeaders } : {}),
+      async onError(err) {
+        let lastDirective;
+        const seen = new Set<LiveQueryStreamOptions["onError"]>();
+        for (const getter of optionGetters) {
+          const fn = getter().onError;
+          if (fn && !seen.has(fn)) {
+            seen.add(fn);
+            const res = await fn(err);
+            if (res !== undefined) lastDirective = res;
+          }
+        }
+        if (seen.size === 0 && fallbackOptions.onError) {
+          lastDirective = await fallbackOptions.onError(err);
+        }
+        return lastDirective;
+      },
+    });
+    unsubInner = liveQuery.subscribeStore(() => {
+      for (const l of listeners) l();
+    });
   };
 
-  const getSnapshot = (): LiveQuerySnapshot<T> => {
-    if (!liveQuery) {
-      return INITIAL_LOADING_LIVE_SNAPSHOT as LiveQuerySnapshot<T>;
-    }
-    return liveQuery.getSnapshot();
-  };
-
-  const getServerSnapshot = (): LiveQuerySnapshot<T> => {
-    return INITIAL_LOADING_LIVE_SNAPSHOT as LiveQuerySnapshot<T>;
-  };
-
-  return {
+  const store: SharedManagedStore<
+    LiveQuerySnapshot<RowData>,
+    LiveQueryStreamOptions
+  > = {
     key,
-    subscribeStore,
-    getSnapshot,
-    getServerSnapshot,
+    subscribeWithOptions(onStoreChange, getOpts) {
+      fallbackOptions = getOpts();
+      listeners.add(onStoreChange);
+      optionGetters.push(getOpts);
+      ensureActive();
+      return () => {
+        listeners.delete(onStoreChange);
+        const idx = optionGetters.indexOf(getOpts);
+        if (idx !== -1) optionGetters.splice(idx, 1);
+        if (listeners.size === 0 && preloadHolds === 0) {
+          scheduleTeardownIfIdle();
+        }
+      };
+    },
+    getSnapshot() {
+      if (!liveQuery) {
+        return INITIAL_LOADING_LIVE_SNAPSHOT;
+      }
+      return liveQuery.getSnapshot();
+    },
+    getServerSnapshot() {
+      return INITIAL_LOADING_LIVE_SNAPSHOT;
+    },
+    async preload(opts, leaseMs) {
+      fallbackOptions = opts;
+      preloadHolds++;
+      ensureActive();
+      try {
+        await liveQuery!.waitForUpToDate();
+        return liveQuery ? liveQuery.getSnapshot() : INITIAL_LOADING_LIVE_SNAPSHOT;
+      } finally {
+        if (leaseMs <= 0) {
+          preloadHolds = Math.max(0, preloadHolds - 1);
+          if (listeners.size === 0 && preloadHolds === 0) {
+            scheduleTeardownIfIdle();
+          }
+        } else {
+          const timer = setTimeout(() => {
+            preloadTimers.delete(timer);
+            preloadHolds = Math.max(0, preloadHolds - 1);
+            if (listeners.size === 0 && preloadHolds === 0) {
+              scheduleTeardownIfIdle();
+            }
+          }, leaseMs);
+          if (typeof timer === "object" && timer !== null && "unref" in timer) {
+            (timer as { unref?: () => void }).unref?.();
+          }
+          preloadTimers.add(timer);
+        }
+      }
+    },
+    disposeIfIdle() {
+      if (listeners.size === 0) {
+        teardownNow();
+      }
+    },
   };
+
+  sharedLiveQueryRegistry.set(key, store);
+  return store;
 }
 
-function createManagedShapeStore<T extends RowData>(
+function getOrCreateSharedShapeStore(
   key: string,
-  getLatestOptions: () => UseShapeOptions
-): ManagedExternalStore<ShapeSnapshot<T>> {
+  seedOptions: ShapeStreamOptions
+): SharedManagedStore<ShapeSnapshot<RowData>, ShapeStreamOptions> {
+  const existing = sharedShapeRegistry.get(key);
+  if (existing) return existing;
+
   const listeners = new Set<() => void>();
+  const optionGetters: Array<() => ShapeStreamOptions> = [];
+  let fallbackOptions: ShapeStreamOptions = seedOptions;
   let stream: ShapeStream | null = null;
-  let shape: Shape<T> | null = null;
-  let lastError: Error | null = null;
+  let shape: Shape<RowData> | null = null;
+  let unsubState: (() => void) | null = null;
   let teardownScheduled = false;
-  let cached: ShapeSnapshot<T> =
-    INITIAL_LOADING_SHAPE_SNAPSHOT as ShapeSnapshot<T>;
+  let preloadHolds = 0;
+  const preloadTimers = new Set<ReturnType<typeof setTimeout>>();
+  let cached: ShapeSnapshot<RowData> = INITIAL_LOADING_SHAPE_SNAPSHOT;
+
+  const getActiveOptions = (): ShapeStreamOptions => {
+    const latestGetter = optionGetters[optionGetters.length - 1];
+    return latestGetter ? latestGetter() : fallbackOptions;
+  };
 
   const recomputeAndNotify = () => {
     if (stream && shape) {
+      const rows = shape.currentRows;
       cached = {
-        rows: shape.currentRows,
+        rows,
+        data: rows,
         value: shape.currentValue,
-        isLoading: !stream.isUpToDate && lastError === null,
+        isLoading: shape.isLoading,
         isUpToDate: stream.isUpToDate,
-        error: lastError,
+        isError: shape.isError,
+        error: shape.error,
+        lastSyncedAt: shape.lastSyncedAt,
         handle: stream.shapeHandle,
         offset: stream.lastOffset,
         schema: stream.currentSchema,
@@ -246,33 +444,21 @@ function createManagedShapeStore<T extends RowData>(
     for (const l of listeners) l();
   };
 
-  const ensureActive = () => {
-    if (stream) return;
-    const opts = getLatestOptions();
-    lastError = null;
-    cached = {
-      rows: [],
-      value: EMPTY_MAP as Map<string, T>,
-      isLoading: true,
-      isUpToDate: false,
-      error: null,
-      handle: opts.handle,
-      offset: opts.offset ?? "-1",
-      schema: undefined,
-    };
-    stream = new ShapeStream({
-      ...opts,
-      onError(err) {
-        lastError = err;
-        recomputeAndNotify();
-        getLatestOptions().onError?.(err);
-      },
-    });
-    shape = new Shape<T>(stream);
-    shape.subscribe(() => {
-      lastError = null;
-      recomputeAndNotify();
-    });
+  const teardownNow = () => {
+    for (const t of preloadTimers) clearTimeout(t);
+    preloadTimers.clear();
+    preloadHolds = 0;
+    if (stream) {
+      unsubState?.();
+      unsubState = null;
+      shape?.unsubscribe();
+      stream.stop();
+      shape = null;
+      stream = null;
+    }
+    if (sharedShapeRegistry.get(key) === store) {
+      sharedShapeRegistry.delete(key);
+    }
   };
 
   const scheduleTeardownIfIdle = () => {
@@ -280,97 +466,408 @@ function createManagedShapeStore<T extends RowData>(
     teardownScheduled = true;
     queueMicrotask(() => {
       teardownScheduled = false;
-      if (listeners.size === 0 && stream) {
-        shape?.unsubscribe();
-        stream.stop();
-        shape = null;
-        stream = null;
+      if (listeners.size === 0 && preloadHolds === 0) {
+        teardownNow();
       }
     });
   };
 
-  const subscribeStore = (onStoreChange: () => void): (() => void) => {
-    listeners.add(onStoreChange);
-    ensureActive();
-    return () => {
-      listeners.delete(onStoreChange);
-      if (listeners.size === 0) {
-        scheduleTeardownIfIdle();
-      }
+  const ensureActive = () => {
+    if (stream) return;
+    const baseOpts = getActiveOptions();
+    const proxiedHeaders = buildDynamicProxyHeaders(
+      () => getActiveOptions().headers
+    );
+    cached = {
+      rows: EMPTY_ROWS as RowData[],
+      data: EMPTY_ROWS as RowData[],
+      value: EMPTY_MAP,
+      isLoading: true,
+      isUpToDate: false,
+      isError: false,
+      error: null,
+      lastSyncedAt: undefined,
+      handle: baseOpts.handle,
+      offset: baseOpts.offset ?? "-1",
+      schema: undefined,
     };
+    stream = new ShapeStream({
+      ...baseOpts,
+      ...(proxiedHeaders ? { headers: proxiedHeaders } : {}),
+      async onError(err) {
+        let lastDirective;
+        const seen = new Set<ShapeStreamOptions["onError"]>();
+        for (const getter of optionGetters) {
+          const fn = getter().onError;
+          if (fn && !seen.has(fn)) {
+            seen.add(fn);
+            const res = await fn(err);
+            if (res !== undefined) lastDirective = res;
+          }
+        }
+        if (seen.size === 0 && fallbackOptions.onError) {
+          lastDirective = await fallbackOptions.onError(err);
+        }
+        return lastDirective;
+      },
+    });
+    shape = new Shape<RowData>(stream);
+    unsubState = shape.onStateChange(() => {
+      recomputeAndNotify();
+    });
   };
 
-  const getSnapshot = (): ShapeSnapshot<T> => cached;
-  const getServerSnapshot = (): ShapeSnapshot<T> =>
-    INITIAL_LOADING_SHAPE_SNAPSHOT as ShapeSnapshot<T>;
-
-  return {
+  const store: SharedManagedStore<ShapeSnapshot<RowData>, ShapeStreamOptions> = {
     key,
-    subscribeStore,
-    getSnapshot,
-    getServerSnapshot,
+    subscribeWithOptions(onStoreChange, getOpts) {
+      fallbackOptions = getOpts();
+      listeners.add(onStoreChange);
+      optionGetters.push(getOpts);
+      ensureActive();
+      return () => {
+        listeners.delete(onStoreChange);
+        const idx = optionGetters.indexOf(getOpts);
+        if (idx !== -1) optionGetters.splice(idx, 1);
+        if (listeners.size === 0 && preloadHolds === 0) {
+          scheduleTeardownIfIdle();
+        }
+      };
+    },
+    getSnapshot() {
+      return cached;
+    },
+    getServerSnapshot() {
+      return INITIAL_LOADING_SHAPE_SNAPSHOT;
+    },
+    async preload(opts, leaseMs) {
+      fallbackOptions = opts;
+      preloadHolds++;
+      ensureActive();
+      try {
+        await shape!.rows;
+        return cached;
+      } finally {
+        if (leaseMs <= 0) {
+          preloadHolds = Math.max(0, preloadHolds - 1);
+          if (listeners.size === 0 && preloadHolds === 0) {
+            scheduleTeardownIfIdle();
+          }
+        } else {
+          const timer = setTimeout(() => {
+            preloadTimers.delete(timer);
+            preloadHolds = Math.max(0, preloadHolds - 1);
+            if (listeners.size === 0 && preloadHolds === 0) {
+              scheduleTeardownIfIdle();
+            }
+          }, leaseMs);
+          if (typeof timer === "object" && timer !== null && "unref" in timer) {
+            (timer as { unref?: () => void }).unref?.();
+          }
+          preloadTimers.add(timer);
+        }
+      }
+    },
+    disposeIfIdle() {
+      if (listeners.size === 0) {
+        teardownNow();
+      }
+    },
+  };
+
+  sharedShapeRegistry.set(key, store);
+  return store;
+}
+
+/**
+ * Warms a shared `LiveQuery` store ahead of component mount (e.g. in a route loader or hover handler)
+ * and resolves once its initial snapshot reaches `up-to-date`.
+ */
+export async function preloadLiveQuery<T extends RowData = RowData>(
+  options: LiveQueryStreamOptions,
+  preloadOptions?: PreloadOptions
+): Promise<LiveQuerySnapshot<T>> {
+  const key = computeLiveQueryHookKey(options);
+  const store = getOrCreateSharedLiveQueryStore(key, options);
+  const leaseMs = preloadOptions?.leaseMs ?? DEFAULT_PRELOAD_LEASE_MS;
+  return (await store.preload(options, leaseMs)) as LiveQuerySnapshot<T>;
+}
+
+/**
+ * Warms a shared `Shape` store ahead of component mount and resolves once its initial snapshot reaches `up-to-date`.
+ */
+export async function preloadShape<T extends RowData = RowData>(
+  options: ShapeStreamOptions,
+  preloadOptions?: PreloadOptions
+): Promise<ShapeSnapshot<T>> {
+  const key = computeShapeHookKey(options);
+  const store = getOrCreateSharedShapeStore(key, options);
+  const leaseMs = preloadOptions?.leaseMs ?? DEFAULT_PRELOAD_LEASE_MS;
+  return (await store.preload(options, leaseMs)) as ShapeSnapshot<T>;
+}
+
+interface HookBindingSlot<Snapshot, Selection> {
+  key: string;
+  subscribe: (onStoreChange: () => void) => () => void;
+  getSnapshot: () => Selection;
+  getServerSnapshot: () => Selection;
+  memoState: {
+    hasValue: boolean;
+    rawSnap: Snapshot | null;
+    selected: Selection;
+  };
+  ssrMemoState: {
+    hasValue: boolean;
+    rawSnap: Snapshot | null;
+    selected: Selection;
   };
 }
 
-export function createElectricReactHooks(react: MinimalReactRuntime): {
-  useLiveQuery<T extends RowData = RowData>(
-    options: UseLiveQueryOptions
-  ): LiveQuerySnapshot<T>;
-  useShape<T extends RowData = RowData>(
-    options: UseShapeOptions
-  ): ShapeSnapshot<T>;
-} {
-  function useLiveQuery<T extends RowData = RowData>(
-    options: UseLiveQueryOptions
-  ): LiveQuerySnapshot<T> {
+function projectSnapshotWithMemo<Snapshot, Selection>(
+  raw: Snapshot,
+  memo: { hasValue: boolean; rawSnap: Snapshot | null; selected: Selection },
+  selector?: (snap: Snapshot) => Selection,
+  isEqual?: (prev: Selection, next: Selection) => boolean
+): Selection {
+  if (!selector) {
+    return raw as unknown as Selection;
+  }
+  if (memo.hasValue && Object.is(memo.rawSnap, raw)) {
+    return memo.selected;
+  }
+  const nextSelected = selector(raw);
+  const eq = isEqual ?? Object.is;
+  if (memo.hasValue && eq(memo.selected, nextSelected)) {
+    memo.rawSnap = raw;
+    return memo.selected;
+  }
+  memo.hasValue = true;
+  memo.rawSnap = raw;
+  memo.selected = nextSelected;
+  return nextSelected;
+}
+
+export interface ElectricReactHooks {
+  useLiveQuery<
+    T extends RowData = RowData,
+    Selection = LiveQuerySnapshot<T>,
+  >(
+    options: UseLiveQueryOptions<T, Selection>
+  ): Selection;
+  useShape<T extends RowData = RowData, Selection = ShapeSnapshot<T>>(
+    options: UseShapeOptions<T, Selection>
+  ): Selection;
+  preloadLiveQuery: typeof preloadLiveQuery;
+  preloadShape: typeof preloadShape;
+}
+
+export function createElectricReactHooks(
+  react: MinimalReactRuntime
+): ElectricReactHooks {
+  function useLiveQuery<
+    T extends RowData = RowData,
+    Selection = LiveQuerySnapshot<T>,
+  >(options: UseLiveQueryOptions<T, Selection>): Selection {
     const key = computeLiveQueryHookKey(options);
-    const latestOptionsRef = react.useRef<UseLiveQueryOptions>(options);
+    const latestOptionsRef =
+      react.useRef<UseLiveQueryOptions<T, Selection>>(options);
+    // Invalidate memoized selector output if `selector` function identity changes without `rawSnap` changing
+    const prevSelector = latestOptionsRef.current.selector;
     latestOptionsRef.current = options;
 
-    const storeRef = react.useRef<ManagedExternalStore<
-      LiveQuerySnapshot<T>
+    const slotRef = react.useRef<HookBindingSlot<
+      LiveQuerySnapshot<T>,
+      Selection
     > | null>(null);
 
-    if (!storeRef.current || storeRef.current.key !== key) {
-      storeRef.current =
-        options.enabled === false
-          ? createDisabledStore(DISABLED_LIVE_SNAPSHOT as LiveQuerySnapshot<T>)
-          : createManagedLiveQueryStore<T>(key, () => latestOptionsRef.current);
+    if (slotRef.current && prevSelector !== options.selector) {
+      slotRef.current.memoState.hasValue = false;
+      slotRef.current.ssrMemoState.hasValue = false;
     }
 
-    const store = storeRef.current;
+    if (!slotRef.current || slotRef.current.key !== key) {
+      const memoState = {
+        hasValue: false,
+        rawSnap: null as LiveQuerySnapshot<T> | null,
+        selected: undefined as unknown as Selection,
+      };
+      const ssrMemoState = {
+        hasValue: false,
+        rawSnap: null as LiveQuerySnapshot<T> | null,
+        selected: undefined as unknown as Selection,
+      };
+
+      if (options.enabled === false) {
+        const disabledSnap = DISABLED_LIVE_SNAPSHOT as LiveQuerySnapshot<T>;
+        slotRef.current = {
+          key,
+          subscribe: NOOP_SUBSCRIBE,
+          getSnapshot: () =>
+            projectSnapshotWithMemo(
+              disabledSnap,
+              memoState,
+              latestOptionsRef.current.selector,
+              latestOptionsRef.current.isEqual
+            ),
+          getServerSnapshot: () =>
+            projectSnapshotWithMemo(
+              disabledSnap,
+              ssrMemoState,
+              latestOptionsRef.current.selector,
+              latestOptionsRef.current.isEqual
+            ),
+          memoState,
+          ssrMemoState,
+        };
+      } else {
+        slotRef.current = {
+          key,
+          subscribe: (onStoreChange) => {
+            const shared = getOrCreateSharedLiveQueryStore(
+              key,
+              latestOptionsRef.current
+            );
+            return shared.subscribeWithOptions(
+              onStoreChange,
+              () => latestOptionsRef.current
+            );
+          },
+          getSnapshot: () => {
+            const shared = sharedLiveQueryRegistry.get(key);
+            const raw = (
+              shared ? shared.getSnapshot() : INITIAL_LOADING_LIVE_SNAPSHOT
+            ) as LiveQuerySnapshot<T>;
+            return projectSnapshotWithMemo(
+              raw,
+              memoState,
+              latestOptionsRef.current.selector,
+              latestOptionsRef.current.isEqual
+            );
+          },
+          getServerSnapshot: () =>
+            projectSnapshotWithMemo(
+              INITIAL_LOADING_LIVE_SNAPSHOT as LiveQuerySnapshot<T>,
+              ssrMemoState,
+              latestOptionsRef.current.selector,
+              latestOptionsRef.current.isEqual
+            ),
+          memoState,
+          ssrMemoState,
+        };
+      }
+    }
+
+    const slot = slotRef.current;
     return react.useSyncExternalStore(
-      store.subscribeStore,
-      store.getSnapshot,
-      store.getServerSnapshot
+      slot.subscribe,
+      slot.getSnapshot,
+      slot.getServerSnapshot
     );
   }
 
-  function useShape<T extends RowData = RowData>(
-    options: UseShapeOptions
-  ): ShapeSnapshot<T> {
+  function useShape<
+    T extends RowData = RowData,
+    Selection = ShapeSnapshot<T>,
+  >(options: UseShapeOptions<T, Selection>): Selection {
     const key = computeShapeHookKey(options);
-    const latestOptionsRef = react.useRef<UseShapeOptions>(options);
+    const latestOptionsRef =
+      react.useRef<UseShapeOptions<T, Selection>>(options);
+    const prevSelector = latestOptionsRef.current.selector;
     latestOptionsRef.current = options;
 
-    const storeRef = react.useRef<ManagedExternalStore<
-      ShapeSnapshot<T>
+    const slotRef = react.useRef<HookBindingSlot<
+      ShapeSnapshot<T>,
+      Selection
     > | null>(null);
 
-    if (!storeRef.current || storeRef.current.key !== key) {
-      storeRef.current =
-        options.enabled === false
-          ? createDisabledStore(DISABLED_SHAPE_SNAPSHOT as ShapeSnapshot<T>)
-          : createManagedShapeStore<T>(key, () => latestOptionsRef.current);
+    if (slotRef.current && prevSelector !== options.selector) {
+      slotRef.current.memoState.hasValue = false;
+      slotRef.current.ssrMemoState.hasValue = false;
     }
 
-    const store = storeRef.current;
+    if (!slotRef.current || slotRef.current.key !== key) {
+      const memoState = {
+        hasValue: false,
+        rawSnap: null as ShapeSnapshot<T> | null,
+        selected: undefined as unknown as Selection,
+      };
+      const ssrMemoState = {
+        hasValue: false,
+        rawSnap: null as ShapeSnapshot<T> | null,
+        selected: undefined as unknown as Selection,
+      };
+
+      if (options.enabled === false) {
+        const disabledSnap = DISABLED_SHAPE_SNAPSHOT as ShapeSnapshot<T>;
+        slotRef.current = {
+          key,
+          subscribe: NOOP_SUBSCRIBE,
+          getSnapshot: () =>
+            projectSnapshotWithMemo(
+              disabledSnap,
+              memoState,
+              latestOptionsRef.current.selector,
+              latestOptionsRef.current.isEqual
+            ),
+          getServerSnapshot: () =>
+            projectSnapshotWithMemo(
+              disabledSnap,
+              ssrMemoState,
+              latestOptionsRef.current.selector,
+              latestOptionsRef.current.isEqual
+            ),
+          memoState,
+          ssrMemoState,
+        };
+      } else {
+        slotRef.current = {
+          key,
+          subscribe: (onStoreChange) => {
+            const shared = getOrCreateSharedShapeStore(
+              key,
+              latestOptionsRef.current
+            );
+            return shared.subscribeWithOptions(
+              onStoreChange,
+              () => latestOptionsRef.current
+            );
+          },
+          getSnapshot: () => {
+            const shared = sharedShapeRegistry.get(key);
+            const raw = (
+              shared ? shared.getSnapshot() : INITIAL_LOADING_SHAPE_SNAPSHOT
+            ) as ShapeSnapshot<T>;
+            return projectSnapshotWithMemo(
+              raw,
+              memoState,
+              latestOptionsRef.current.selector,
+              latestOptionsRef.current.isEqual
+            );
+          },
+          getServerSnapshot: () =>
+            projectSnapshotWithMemo(
+              INITIAL_LOADING_SHAPE_SNAPSHOT as ShapeSnapshot<T>,
+              ssrMemoState,
+              latestOptionsRef.current.selector,
+              latestOptionsRef.current.isEqual
+            ),
+          memoState,
+          ssrMemoState,
+        };
+      }
+    }
+
+    const slot = slotRef.current;
     return react.useSyncExternalStore(
-      store.subscribeStore,
-      store.getSnapshot,
-      store.getServerSnapshot
+      slot.subscribe,
+      slot.getSnapshot,
+      slot.getServerSnapshot
     );
   }
 
-  return { useLiveQuery, useShape };
+  return {
+    useLiveQuery,
+    useShape,
+    preloadLiveQuery,
+    preloadShape,
+  };
 }

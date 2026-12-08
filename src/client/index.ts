@@ -21,6 +21,7 @@ export {
   FetchBackoffError,
   Shape,
   ShapeStream,
+  parseRetryAfterMs,
   type ShapeHeaderValueProvider,
   type ShapeStreamOptions,
   type ShapeStreamParams,
@@ -29,8 +30,31 @@ export {
 } from "./shape-stream.ts";
 
 export {
+  CACHE_BUSTER_QUERY_PARAM,
+  DEFAULT_LIVE_REQUEST_TIMEOUT_MS,
+  EXPIRED_HANDLE_QUERY_PARAM,
+  LiveRequestWatchdogTimeoutError,
+  advanceOffsetMonotonic,
+  clearShapeCaches,
+  computeRetryDelayMs,
+  expiredHandlesCache,
+  isRetryableHttpStatus,
+  resolveClientUrl,
+  type ClientErrorHandler,
+  type ClientErrorRetryDirective,
+  type ClientHeaderValueProvider,
+  type DocumentVisibilityTarget,
+} from "./transport.ts";
+
+export {
+  computeLiveQueryHookKey,
+  computeShapeHookKey,
   createElectricReactHooks,
+  preloadLiveQuery,
+  preloadShape,
+  type ElectricReactHooks,
   type MinimalReactRuntime,
+  type PreloadOptions,
   type ShapeSnapshot,
   type UseLiveQueryOptions,
   type UseShapeOptions,

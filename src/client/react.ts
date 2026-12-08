@@ -19,31 +19,42 @@ import * as ReactRuntime from "react";
 import type { RowData } from "../types.ts";
 import {
   createElectricReactHooks,
+  preloadLiveQuery,
+  preloadShape,
+  type ElectricReactHooks,
   type MinimalReactRuntime,
+  type PreloadOptions,
   type ShapeSnapshot,
   type UseLiveQueryOptions,
   type UseShapeOptions,
 } from "./hooks-factory.ts";
 import type { LiveQuerySnapshot } from "./live-query-stream.ts";
+import { clearShapeCaches } from "./transport.ts";
 
 const hooks = createElectricReactHooks(
   ReactRuntime as unknown as MinimalReactRuntime
 );
 
-export function useLiveQuery<T extends RowData = RowData>(
-  options: UseLiveQueryOptions
-): LiveQuerySnapshot<T> {
-  return hooks.useLiveQuery<T>(options);
+export function useLiveQuery<
+  T extends RowData = RowData,
+  Selection = LiveQuerySnapshot<T>,
+>(options: UseLiveQueryOptions<T, Selection>): Selection {
+  return hooks.useLiveQuery<T, Selection>(options);
 }
 
-export function useShape<T extends RowData = RowData>(
-  options: UseShapeOptions
-): ShapeSnapshot<T> {
-  return hooks.useShape<T>(options);
+export function useShape<
+  T extends RowData = RowData,
+  Selection = ShapeSnapshot<T>,
+>(options: UseShapeOptions<T, Selection>): Selection {
+  return hooks.useShape<T, Selection>(options);
 }
+
+export { clearShapeCaches, preloadLiveQuery, preloadShape };
 
 export type {
+  ElectricReactHooks,
   LiveQuerySnapshot,
+  PreloadOptions,
   ShapeSnapshot,
   UseLiveQueryOptions,
   UseShapeOptions,
