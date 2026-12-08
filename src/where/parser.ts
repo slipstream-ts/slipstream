@@ -4,6 +4,7 @@
  */
 
 import { SqlSyntaxError, tokenizeWhereClause, type Token } from "./lexer.ts";
+import { NUMERIC_MAX_INPUT_EXPONENT, numericExponentOutOfRange } from "./numeric.ts";
 
 /** Scalar functions the evaluator implements (see `evalExpr` "call" in evaluator.ts). */
 export const SUPPORTED_WHERE_FUNCTIONS: ReadonlySet<string> = new Set([
@@ -26,6 +27,19 @@ export const SUPPORTED_WHERE_FUNCTIONS: ReadonlySet<string> = new Set([
 
 export interface SubquerySpec {
   columns: string[];
+  /** True when a SELECT target carries a cast, so the keys are not in the column's own type. */
+  hasCasts?: boolean;
+  /**
+   * Cast target of each SELECT target (`SELECT r::float8` gives "float8", an array cast ends in
+   * "[]"), undefined for a plain column. Only present when `hasCasts` is.
+   */
+  columnCasts?: (string | undefined)[];
+  /**
+   * Postgres type name of each selected column (undefined for arrays and unknown columns),
+   * filled in by the shape once the dependency's relation is known. The evaluator needs it to
+   * test membership the way `expr = column` is resolved for the two types.
+   */
+  columnTypes?: (string | undefined)[];
   schema?: string;
   table: string;
   alias?: string;
@@ -34,7 +48,15 @@ export interface SubquerySpec {
 }
 
 export type WhereAst =
-  | { kind: "literal"; value: string | number | bigint | boolean | null }
+  | {
+      kind: "literal";
+      value: string | number | bigint | boolean | null;
+      /**
+       * Source text of a numeric-typed constant (`1.50`, `1e3`, or an integer too large for
+       * int8). Postgres types these as `numeric`, so the evaluator does exact decimal math.
+       */
+      numericText?: string;
+    }
   | { kind: "param"; index: number }
   | { kind: "column"; name: string; qualifier?: string }
   | { kind: "row_tuple"; elements: WhereAst[] }
@@ -94,6 +116,8 @@ export type WhereAst =
       low: WhereAst;
       high: WhereAst;
       not: boolean;
+      /** BETWEEN SYMMETRIC: the bounds are accepted in either order. */
+      symmetric?: boolean;
     }
   | {
       kind: "like";
@@ -121,11 +145,16 @@ export type WhereAst =
       args: WhereAst[];
     };
 
+const MAX_PARSE_DEPTH = 64;
+const MAX_SUBQUERY_DEPTH = 8;
+
 class Parser {
   private readonly rawSql: string;
   private readonly tokens: Token[];
   private pos = 0;
-  public readonly subqueries: SubquerySpec[] = [];
+  private depth = 0;
+  private subqueryDepth = 0;
+  public subqueries: SubquerySpec[] = [];
 
   constructor(rawSql: string, tokens: Token[]) {
     this.rawSql = rawSql;
@@ -194,13 +223,29 @@ class Parser {
     return expr;
   }
 
-  private parseOr(): WhereAst {
-    let left = this.parseAnd();
-    while (this.matchKeyword("OR")) {
-      const right = this.parseAnd();
-      left = { kind: "binary", op: "OR", left, right };
+  private withDepth<T>(fn: () => T): T {
+    if (++this.depth > MAX_PARSE_DEPTH) {
+      throw new SqlSyntaxError(
+        `expression nesting exceeds maximum depth of ${MAX_PARSE_DEPTH}`,
+        this.peek().position
+      );
     }
-    return left;
+    try {
+      return fn();
+    } finally {
+      this.depth--;
+    }
+  }
+
+  private parseOr(): WhereAst {
+    return this.withDepth(() => {
+      let left = this.parseAnd();
+      while (this.matchKeyword("OR")) {
+        const right = this.parseAnd();
+        left = { kind: "binary", op: "OR", left, right };
+      }
+      return left;
+    });
   }
 
   private parseAnd(): WhereAst {
@@ -214,7 +259,11 @@ class Parser {
 
   private parseNot(): WhereAst {
     if (this.matchKeyword("NOT")) {
-      return { kind: "unary", op: "NOT", expr: this.parseNot() };
+      return this.withDepth(() => ({
+        kind: "unary",
+        op: "NOT",
+        expr: this.parseNot(),
+      }));
     }
     return this.parsePredicate();
   }
@@ -290,10 +339,21 @@ class Parser {
       }
 
       if (this.matchKeyword("BETWEEN")) {
+        // BETWEEN [ASYMMETRIC | SYMMETRIC]: the symmetric form accepts the bounds in either
+        // order, x BETWEEN SYMMETRIC a AND b = (x BETWEEN a AND b) OR (x BETWEEN b AND a).
+        // It stays one node: writing it out as that OR would put x, a and b in the tree twice,
+        // and nesting it n deep would make every walk of the tree visit 2^n nodes.
+        const modifier = this.peek();
+        const modifierName =
+          modifier.type === "IDENT" || modifier.type === "KEYWORD" ? modifier.value.toUpperCase() : "";
+        const symmetric = modifierName === "SYMMETRIC";
+        if (symmetric || modifierName === "ASYMMETRIC") this.consume();
         const low = this.parseConcat();
         this.expectKeyword("AND");
         const high = this.parseConcat();
-        left = { kind: "between", expr: left, low, high, not: hasNot };
+        left = symmetric
+          ? { kind: "between", expr: left, low, high, not: hasNot, symmetric: true }
+          : { kind: "between", expr: left, low, high, not: hasNot };
         continue;
       }
 
@@ -432,26 +492,35 @@ class Parser {
     let whereAst: WhereAst | undefined;
 
     if (this.matchKeyword("WHERE")) {
+      if (++this.subqueryDepth > MAX_SUBQUERY_DEPTH) {
+        throw new SqlSyntaxError(
+          `subquery nesting exceeds maximum depth of ${MAX_SUBQUERY_DEPTH}`,
+          this.peek().position
+        );
+      }
       const exprStart = this.peek().position;
-      // Spawn a nested parser on the inner WHERE clause so any nested subqueries
-      // inside `subquery.whereSql` have their own local dependency indices (0, 1, ...)
-      const innerStartPos = this.pos;
-      const tempSubqueriesSaved = this.subqueries.length;
-      const parsedInner = this.parseOr();
-      const exprEnd = this.peek().position;
-      // Restore outer subqueries list (inner subqueries belong to the inner ShapeDefinition's own whereSql!)
-      this.subqueries.length = tempSubqueriesSaved;
-      whereSql = this.rawSql.slice(exprStart, exprEnd).trim();
-      if (whereSql.length > 0) {
-        whereAst = parseWhereClause(whereSql);
-      } else {
-        void innerStartPos;
-        whereAst = parsedInner;
+      const savedSubqueries = this.subqueries;
+      this.subqueries = [];
+      try {
+        whereAst = this.parseOr();
+        const exprEnd = this.peek().position;
+        whereSql = this.rawSql.slice(exprStart, exprEnd).trim();
+      } finally {
+        this.subqueries = savedSubqueries;
+        this.subqueryDepth--;
       }
     }
 
     return {
       columns,
+      ...(selectTargets.some((target) => target.kind === "cast")
+        ? {
+            hasCasts: true,
+            columnCasts: selectTargets.map((target) =>
+              target.kind === "cast" ? `${target.targetType}${target.isArray ? "[]" : ""}` : undefined
+            ),
+          }
+        : {}),
       schema,
       table,
       alias,
@@ -514,11 +583,20 @@ class Parser {
     const tok = this.peek();
     if (tok.type === "OP" && (tok.value === "+" || tok.value === "-")) {
       this.consume();
-      return {
-        kind: "unary",
-        op: tok.value as "+" | "-",
-        expr: this.parseUnary(),
-      };
+      return this.withDepth((): WhereAst => {
+        const expr = this.parseUnary();
+        // Postgres folds a minus sign into a numeric constant before typing it, so
+        // -9223372036854775808 is an int8, although 9223372036854775808 alone is numeric.
+        if (
+          tok.value === "-" &&
+          expr.kind === "literal" &&
+          expr.value === 9223372036854775808n &&
+          expr.numericText !== undefined
+        ) {
+          return { kind: "literal", value: -9223372036854775808n };
+        }
+        return { kind: "unary", op: tok.value as "+" | "-", expr };
+      });
     }
     return this.parsePostfix();
   }
@@ -589,9 +667,18 @@ class Parser {
         if (Number.isSafeInteger(asNum)) {
           return { kind: "literal", value: asNum };
         }
-        return { kind: "literal", value: BigInt(tok.value) };
+        const big = BigInt(tok.value);
+        return big <= 9223372036854775807n
+          ? { kind: "literal", value: big }
+          : { kind: "literal", value: big, numericText: tok.value };
       }
-      return { kind: "literal", value: Number(tok.value) };
+      if (numericExponentOutOfRange(tok.value)) {
+        throw new SqlSyntaxError(
+          `numeric constant "${tok.value.slice(0, 40)}" is out of range: where clauses support exponents up to ${NUMERIC_MAX_INPUT_EXPONENT}`,
+          tok.position
+        );
+      }
+      return { kind: "literal", value: Number(tok.value), numericText: tok.value };
     }
 
     if (tok.type === "PARAM") {

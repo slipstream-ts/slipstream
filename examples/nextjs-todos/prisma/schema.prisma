@@ -1,0 +1,32 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TodoPriority {
+  low
+  medium
+  high
+}
+
+enum TodoTag {
+  Engine
+  Infra
+  Design
+  Docs
+}
+
+model Todo {
+  id         String       @id @default(uuid())
+  title      String
+  completed  Boolean      @default(false)
+  priority   TodoPriority @default(medium)
+  tag        TodoTag      @default(Engine)
+  created_at DateTime     @default(now()) @db.Timestamptz(6)
+
+  @@map("todos")
+}

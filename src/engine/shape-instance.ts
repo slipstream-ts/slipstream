@@ -194,10 +194,20 @@ export class ShapeInstance {
   setSubqueryDependencyState(
     depIndex: number,
     depHandle: string,
-    values: Set<string>
+    values: Set<string>,
+    depRelation?: RelationInfo
   ): void {
     this.subqueryHandles.set(depIndex, depHandle);
     this.subqueryValues.set(depIndex, new Set(values));
+    // The filter compares its side with the dependency column in the type Postgres resolves
+    // for the pair, so it needs the dependency column types.
+    const spec = this.whereFilter?.subqueries[depIndex];
+    if (spec && depRelation) {
+      spec.columnTypes = spec.columns.map((name) => {
+        const col = depRelation.columns.find((c) => c.name === name);
+        return col && (col.dimensions ?? 0) === 0 ? col.typeName : undefined;
+      });
+    }
   }
 
   getSubqueryValuesMap(): ReadonlyMap<number, ReadonlySet<string>> {
@@ -285,6 +295,10 @@ export class ShapeInstance {
             `Column "${refCol}" does not exist on table "${meta.relation.schema}"."${meta.relation.table}"`
           );
         }
+      }
+      const collationProblems = this.whereFilter.collationProblems(meta.relation);
+      if (collationProblems.length > 0) {
+        throw new ShapeValidationError("where", collationProblems);
       }
     }
 
@@ -1000,6 +1014,8 @@ export class ShapeInstance {
         dependencyIndex,
         depHandle,
         removedNamespacedValues: changedValues,
+        relation: this.relation,
+        remainingNamespacedValues: this.subqueryValues.get(dependencyIndex),
       });
 
       if (patterns.length > 0) {

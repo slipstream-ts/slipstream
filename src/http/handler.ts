@@ -5,7 +5,14 @@
  * long-polling, and Server-Sent Events (`live_sse`).
  */
 
-import { randomInt } from "node:crypto";
+import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+
+function constantTimeSecretEqual(a: string | null, b: string): boolean {
+  if (a === null) return false;
+  const da = createHash("sha256").update(a, "utf8").digest();
+  const db = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(da, db);
+}
 import {
   buildRowKey,
   computeShapeKey,
@@ -102,7 +109,10 @@ export function createElectricHttpHandler(
       const bearer = authHeader?.startsWith("Bearer ")
         ? authHeader.slice(7).trim()
         : null;
-      if (querySecret !== options.secret && bearer !== options.secret) {
+      if (
+        !constantTimeSecretEqual(querySecret, options.secret) &&
+        !constantTimeSecretEqual(bearer, options.secret)
+      ) {
         return jsonError("Unauthorized: invalid or missing secret", 401, sendCacheHeaders);
       }
     }
