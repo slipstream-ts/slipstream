@@ -642,6 +642,26 @@ export class MockPostgresTcpServer {
       return;
     }
 
+    if (/FROM\s+pg_replication_slots/i.test(sql)) {
+      const m = /slot_name\s*=\s*'([^']+)'/i.exec(sql);
+      const slot = m?.[1] ?? "";
+      socket.write(
+        encodeRowDescription([
+          { name: "wal_status" },
+          { name: "confirmed_flush_lsn" },
+        ])
+      );
+      if (this.createdSlots.has(slot)) {
+        // No confirmed position: the mock doesn't track it, so no gap is reported.
+        socket.write(encodeDataRow(["reserved", null]));
+        socket.write(encodeCommandComplete("SELECT 1"));
+      } else {
+        socket.write(encodeCommandComplete("SELECT 0"));
+      }
+      finish("I");
+      return;
+    }
+
     if (/^BEGIN/i.test(sql)) {
       socket.write(encodeCommandComplete("BEGIN"));
       finish("T");

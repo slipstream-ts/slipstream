@@ -1,0 +1,14 @@
+.next/
+.vercel/
+out/
+node_modules/
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+next-env.d.ts
+*.tsbuildinfo
+src/generated/prisma/
+.vercel
+.env*

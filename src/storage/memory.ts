@@ -91,6 +91,16 @@ export class MemoryShapeLogStore implements ShapeLogStore {
     }
   }
 
+  private pendingDependencyFlush: string[] = [];
+
+  getPendingDependencyFlush(): string[] {
+    return [...this.pendingDependencyFlush];
+  }
+
+  setPendingDependencyFlush(handles: string[]): void {
+    this.pendingDependencyFlush = [...handles];
+  }
+
   initShape(meta: StoredShapeMeta): void {
     const initialCheckpoints: ShapeLogOffset[] = [];
     if (meta.snapshotEndOffset) {
@@ -383,7 +393,15 @@ export class MemoryShapeLogStore implements ShapeLogStore {
 
     const compactedHead = compactEntrySlice(head, purgeTombstones);
     if (purgeTombstones && head.length > 0) {
-      bucket.meta.minValidOffset = head[head.length - 1]!.offset;
+      // Never move backwards: an earlier purge may have reached further into the
+      // log, and clients behind that point still miss the deletes it removed.
+      const minValid = head[head.length - 1]!.offset;
+      if (
+        bucket.meta.minValidOffset === "-1" ||
+        compareOffsets(minValid, bucket.meta.minValidOffset) > 0
+      ) {
+        bucket.meta.minValidOffset = minValid;
+      }
     }
 
     bucket.entries = [...compactedHead, ...tail];
@@ -533,7 +551,7 @@ export function compactEntrySlice(
       existing.mergedValue = { ...msg.value };
       existing.latestEntry = entry;
     } else if (entry.operation === "update") {
-      existing.lastOp = existing.firstOp === "insert" ? "insert" : "update";
+      existing.lastOp = existing.lastOp === "insert" ? "insert" : "update";
       existing.mergedValue = {
         ...existing.mergedValue,
         ...msg.value,
@@ -570,7 +588,7 @@ export function compactEntrySlice(
       order.set(survivor, position.get(acc.latestEntry)!);
       survivors.push(survivor);
     } else {
-      const effectiveOp = acc.firstOp === "insert" ? "insert" : acc.lastOp;
+      const effectiveOp = acc.lastOp;
       const compactedMsg: ChangeMessage = {
         ...latestMsg,
         value: acc.mergedValue,
