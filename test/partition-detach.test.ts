@@ -267,5 +267,34 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
       undefined
     );
     assert.equal(rootBeforeDrop.isInvalidated, true);
+
+    // 4. PublicationManager removal hook (`invalidateShapesForRelations`) also evicts dropped partitions
+    // and invalidates root shapes even before any WAL Relation frame arrives.
+    usAttached = true;
+    const managerPubDrop = new ShapeManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          return { relation: getRootRel(), lsn: 300n, rows: [...usRows, ...euRows] };
+        },
+      },
+    });
+    const rootBeforePubDrop = await managerPubDrop.getOrCreateShape({
+      schema: "public",
+      table: "events",
+      replica: "default",
+    });
+    assert.equal(
+      managerPubDrop.partitions.getRootForPartition("public.events_us"),
+      "public.events"
+    );
+    managerPubDrop.invalidateShapesForRelations([
+      { oid: 50001, schema: "public", table: "events_us" },
+    ]);
+    assert.equal(
+      managerPubDrop.partitions.getRootForPartition("public.events_us"),
+      undefined
+    );
+    assert.equal(rootBeforePubDrop.isInvalidated, true);
   });
 });

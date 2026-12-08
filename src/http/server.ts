@@ -99,6 +99,9 @@ export async function startElectricServer(
     config.managePublications ?? Boolean(config.databaseUrl && !config.pgStreamFactory);
 
   const publicationName = config.publicationName ?? "electric_publication";
+  // The ShapeManager is built after the PublicationManager it depends on, so the
+  // removal hook reaches it through this late-bound reference.
+  let shapeManagerForRemovals: ShapeManager | undefined;
   const publicationManager =
     config.publicationManager ??
     (config.databaseUrl && shouldManagePublications
@@ -107,6 +110,9 @@ export async function startElectricServer(
           publicationName,
           pgStreamFactory: config.pgStreamFactory,
           updateDebounceTimeoutMs: config.publicationRefreshDebounceMs ?? 0,
+          onRemoveShapesForRelations: (relations) => {
+            shapeManagerForRemovals?.invalidateShapesForRelations(relations);
+          },
         })
       : undefined);
 
@@ -143,6 +149,7 @@ export async function startElectricServer(
     autoCompactKeepTail: config.autoCompactKeepTail,
     onShapeError: config.onShapeError,
   });
+  shapeManagerForRemovals = shapeManager;
 
   let replicationConnected = !config.databaseUrl;
   const abortController = new AbortController();
@@ -261,14 +268,29 @@ export async function startElectricServer(
       const host = req.headers.host ?? `${hostname}:${requestedPort}`;
       const fullUrl = `http://${host}${req.url ?? "/"}`;
 
+      const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
       const chunks: Buffer[] = [];
+      let totalBodyBytes = 0;
       if (
         req.method !== "GET" &&
         req.method !== "HEAD" &&
         req.method !== "OPTIONS"
       ) {
         for await (const c of req) {
-          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          totalBodyBytes += buf.length;
+          if (totalBodyBytes > MAX_REQUEST_BODY_BYTES) {
+            const payload = JSON.stringify({ error: "Payload too large" });
+            res.writeHead(413, {
+              ...corsHeaders,
+              "content-type": "application/json; charset=utf-8",
+              "content-length": String(Buffer.byteLength(payload)),
+            });
+            res.end(payload);
+            req.destroy();
+            return;
+          }
+          chunks.push(buf);
         }
       }
 
