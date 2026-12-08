@@ -67,6 +67,11 @@ export interface SubqueryProjectionSubscriber {
   valueCounts: Map<string, number>;
   activeSet: Set<string>;
   lastNotifiedSet: Set<string>;
+  /**
+   * True while the subscriber was registered with a `seededSet` and has not yet been
+   * told what changed between that seed and the moment it subscribed.
+   */
+  catchUpPending: boolean;
   onChange: (
     added: Set<string>,
     removed: Set<string>,
@@ -232,9 +237,17 @@ export class ShapeInstance {
     return out;
   }
 
+  /**
+   * `options.seededSet` is the value set the subscriber already acted on, read earlier
+   * with `computeProjectedValueSet`. Rows may have changed since then, so the
+   * difference is owed to the subscriber: `flushSeededProjectionSubscribers` (or the
+   * next ordinary notification) delivers it. Without `seededSet` the subscriber is
+   * assumed to know the current set.
+   */
   subscribeProjectedValues(
     columns: string[],
-    onChange: SubqueryProjectionSubscriber["onChange"]
+    onChange: SubqueryProjectionSubscriber["onChange"],
+    options?: { seededSet?: ReadonlySet<string> }
   ): () => void {
     const byRowKey = new Map<string, string>();
     const valueCounts = new Map<string, number>();
@@ -253,7 +266,8 @@ export class ShapeInstance {
       byRowKey,
       valueCounts,
       activeSet,
-      lastNotifiedSet: new Set(activeSet),
+      lastNotifiedSet: new Set(options?.seededSet ?? activeSet),
+      catchUpPending: options?.seededSet !== undefined,
       onChange,
     };
     this.projectionSubscribers.add(sub);
@@ -309,12 +323,14 @@ export class ShapeInstance {
     }
   }
 
-  private async notifyProjectionSubscribers(txContext: {
-    lsn: bigint;
-    xid: number;
-  }): Promise<void> {
+  private async notifyProjectionSubscribers(
+    txContext: { lsn: bigint; xid: number },
+    onlyCatchUp = false
+  ): Promise<void> {
     if (this.projectionSubscribers.size === 0) return;
     for (const sub of Array.from(this.projectionSubscribers)) {
+      if (onlyCatchUp && !sub.catchUpPending) continue;
+      sub.catchUpPending = false;
       const added = new Set<string>();
       const removed = new Set<string>();
       for (const v of sub.activeSet) {
@@ -328,6 +344,17 @@ export class ShapeInstance {
         await sub.onChange(added, removed, txContext, sub.activeSet);
       }
     }
+  }
+
+  /**
+   * Tells every subscriber registered with a `seededSet` what changed between its seed
+   * and now. Subscribers that are already up to date are left alone.
+   */
+  async flushSeededProjectionSubscribers(txContext: {
+    lsn: bigint;
+    xid: number;
+  }): Promise<void> {
+    await this.notifyProjectionSubscribers(txContext, true);
   }
 
   /**

@@ -699,6 +699,7 @@ export class ShapeManager {
       depIndex: number;
       columns: string[];
       shape: ShapeInstance;
+      seededSet?: Set<string>;
     }> = [];
 
     if (parsedFilter && parsedFilter.subqueries.length > 0) {
@@ -772,6 +773,7 @@ export class ShapeManager {
       // Seed subquery dependency sets prior to snapshot initialization
       for (const dep of depShapes) {
         const initialSet = dep.shape.computeProjectedValueSet(dep.columns);
+        dep.seededSet = initialSet;
         instance.setSubqueryDependencyState(
           dep.depIndex,
           dep.shape.handle,
@@ -1072,11 +1074,29 @@ export class ShapeManager {
               return moveOutPromise
                 ? Promise.all([moveOutPromise, moveInPromise]).then(() => {})
                 : moveInPromise;
-            }
+            },
+            { seededSet: dep.seededSet }
           );
           unsubs.push(unsub);
         }
         this.dependencyUnsubscribers.set(handle, unsubs);
+
+        // The dependency sets above were read before the snapshot query, and the
+        // subscriptions only start now. Dependency rows that changed in between were
+        // applied to the dependency shape but never reached `instance`: its snapshot
+        // rows were filtered against the old set, and no later notification would
+        // repeat the change. Deliver that difference now through the ordinary handler
+        // above (immediate move-outs, queued and epoch-checked move-ins), before the
+        // buffered WAL commits are replayed.
+        const catchUpContext = { lsn: this.globalLastProcessedLsn, xid: 0 };
+        for (const dep of depShapes) {
+          await dep.shape.flushSeededProjectionSubscribers(catchUpContext);
+        }
+        if (instance.isInvalidated) {
+          throw new Error(
+            `Shape on "${def.schema}"."${def.table}" failed while catching up with its subquery dependencies`
+          );
+        }
       }
 
       // Replay any WAL commits that arrived while the snapshot query was executing

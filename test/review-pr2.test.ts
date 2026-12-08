@@ -1,0 +1,340 @@
+/**
+ * Regression tests from the review of PR #2 (incremental subquery projections).
+ */
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { startElectricServer } from "../src/http/server.ts";
+import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import type { RelationInfo, RowData } from "../src/types.ts";
+
+const projectsRel: RelationInfo = {
+  oid: 41000,
+  schema: "public",
+  table: "projects",
+  replicaIdentity: "f",
+  relkind: "r",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+  ],
+};
+
+const tasksRel: RelationInfo = {
+  oid: 41001,
+  schema: "public",
+  table: "tasks",
+  replicaIdentity: "f",
+  relkind: "r",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "project_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+  ],
+};
+
+const OUTER_WHERE = "project_id IN (SELECT id FROM projects WHERE active = true)";
+
+/**
+ * A tiny in-memory "Postgres": the snapshot provider reads these maps, and the test
+ * applies the matching WAL transactions. `gateTasksSnapshot` holds the outer table's
+ * snapshot query open so a dependency change can commit while it is in flight.
+ */
+function makeHarness() {
+  const projects = new Map<string, RowData>();
+  const tasks = new Map<string, RowData>();
+  let lsn = 100n;
+  let gate: Promise<void> | null = null;
+  let gateReadsFirst = false;
+  let onTasksSnapshotStarted: (() => void) | null = null;
+
+  const activeIds = () =>
+    new Set(
+      [...projects.values()].filter((p) => p.active === "t").map((p) => p.id)
+    );
+
+  return {
+    projects,
+    tasks,
+    nextLsn: () => (lsn += 10n),
+    /**
+     * Holds the next `tasks` query until the returned release function is called.
+     * By default the query reads its rows when it is released; with `readsFirst` it
+     * reads them when it starts and only delivers them late.
+     */
+    gateTasksSnapshot(readsFirst = false): { started: Promise<void>; release: () => void } {
+      let release!: () => void;
+      gateReadsFirst = readsFirst;
+      gate = new Promise<void>((r) => (release = r));
+      const started = new Promise<void>((r) => (onTasksSnapshotStarted = r));
+      return { started, release };
+    },
+    snapshotProvider: {
+      async queryTableSnapshot(def: { table: string }) {
+        if (def.table === "projects") {
+          return {
+            relation: projectsRel,
+            lsn,
+            rows: [...projects.values()].map((r) => ({ ...r })),
+          };
+        }
+        // Like Postgres, the outer query sees the dependency table as of the moment
+        // the snapshot is taken.
+        const read = () => {
+          const ids = activeIds();
+          return {
+            relation: tasksRel,
+            lsn,
+            rows: [...tasks.values()]
+              .filter((t) => ids.has(t.project_id))
+              .map((r) => ({ ...r })),
+          };
+        };
+        if (gate) {
+          const g = gate;
+          gate = null;
+          const early = gateReadsFirst ? read() : null;
+          onTasksSnapshotStarted?.();
+          await g;
+          return early ?? read();
+        }
+        return read();
+      },
+    },
+  };
+}
+
+function shapeRowIds(server: Awaited<ReturnType<typeof startElectricServer>>, handle: string): string[] {
+  return [...server.store.getAllRowStates(handle).values()]
+    .map((r) => String(r.id))
+    .sort();
+}
+
+describe("PR #2 review: subquery dependency changes during the outer snapshot", () => {
+  it("moves in rows for a dependency value added while the outer shape was being snapshotted", async () => {
+    const h = makeHarness();
+    h.projects.set("1", { id: "1", active: "t" });
+    h.tasks.set("10", { id: "10", project_id: "1" });
+    h.tasks.set("20", { id: "20", project_id: "2" });
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: h.snapshotProvider,
+    });
+    try {
+      // The dependency shape exists first, as it would for a second outer shape.
+      await server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "projects",
+        where: "active = true",
+        replica: "full",
+      });
+
+      const gate = h.gateTasksSnapshot();
+      const creating = server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "tasks",
+        where: OUTER_WHERE,
+        replica: "full",
+      });
+      await gate.started;
+
+      // Project 2 becomes active while the outer snapshot query is still running.
+      h.projects.set("2", { id: "2", active: "t" });
+      await server.shapeManager.applyTransaction({
+        xid: 501,
+        lsn: h.nextLsn(),
+        commitTimestampUs: 0n,
+        changes: [
+          { kind: "insert", relation: projectsRel, newRow: { id: "2", active: "t" } },
+        ],
+      });
+
+      gate.release();
+      const outer = await creating;
+
+      assert.deepEqual(
+        shapeRowIds(server, outer.handle),
+        ["10", "20"],
+        "task 20 belongs to the now-active project 2 and must be in the shape"
+      );
+      assert.ok(
+        outer.getSubqueryValuesMap().get(0)?.has("v:2"),
+        "the outer shape must know project 2 is in the dependency set"
+      );
+
+      // A later task for project 2 must also be accepted.
+      h.tasks.set("21", { id: "21", project_id: "2" });
+      await server.shapeManager.applyTransaction({
+        xid: 502,
+        lsn: h.nextLsn(),
+        commitTimestampUs: 0n,
+        changes: [
+          { kind: "insert", relation: tasksRel, newRow: { id: "21", project_id: "2" } },
+        ],
+      });
+      assert.deepEqual(shapeRowIds(server, outer.handle), ["10", "20", "21"]);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("moves out rows for a dependency value removed while the outer shape was being snapshotted", async () => {
+    const h = makeHarness();
+    h.projects.set("1", { id: "1", active: "t" });
+    h.projects.set("2", { id: "2", active: "t" });
+    h.tasks.set("10", { id: "10", project_id: "1" });
+    h.tasks.set("20", { id: "20", project_id: "2" });
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: h.snapshotProvider,
+    });
+    try {
+      await server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "projects",
+        where: "active = true",
+        replica: "full",
+      });
+
+      // The outer snapshot is taken while project 2 is still active...
+      const realSnapshot = h.snapshotProvider.queryTableSnapshot;
+      let release!: () => void;
+      const hold = new Promise<void>((r) => (release = r));
+      let started!: () => void;
+      const startedP = new Promise<void>((r) => (started = r));
+      h.snapshotProvider.queryTableSnapshot = async (def: { table: string }) => {
+        const snap = await realSnapshot(def);
+        if (def.table === "tasks") {
+          h.snapshotProvider.queryTableSnapshot = realSnapshot;
+          started();
+          await hold; // ...but its rows arrive after the revocation below was applied.
+        }
+        return snap;
+      };
+
+      const creating = server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "tasks",
+        where: OUTER_WHERE,
+        replica: "full",
+      });
+      await startedP;
+
+      // Project 2 is deactivated (access revoked) while the snapshot is in flight.
+      h.projects.set("2", { id: "2", active: "f" });
+      await server.shapeManager.applyTransaction({
+        xid: 601,
+        lsn: h.nextLsn(),
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "update",
+            relation: projectsRel,
+            oldRow: { id: "2", active: "t" },
+            keyRow: null,
+            newRow: { id: "2", active: "f" },
+            unchangedToastColumns: new Set<string>(),
+          },
+        ],
+      });
+
+      release();
+      const outer = await creating;
+
+      assert.deepEqual(
+        shapeRowIds(server, outer.handle),
+        ["10"],
+        "task 20 belongs to the deactivated project 2 and must not stay in the shape"
+      );
+      assert.equal(
+        outer.getSubqueryValuesMap().get(0)?.has("v:2"),
+        false,
+        "the outer shape must know project 2 left the dependency set"
+      );
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+describe("PR #2 review: catch-up racing a later revocation", () => {
+  it("does not let a slow catch-up move-in overtake a revocation that commits while it is in flight", async () => {
+    const h = makeHarness();
+    h.projects.set("1", { id: "1", active: "t" });
+    h.tasks.set("10", { id: "10", project_id: "1" });
+    h.tasks.set("20", { id: "20", project_id: "2" });
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: h.snapshotProvider,
+    });
+    try {
+      await server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "projects",
+        where: "active = true",
+        replica: "full",
+      });
+
+      const snapshotGate = h.gateTasksSnapshot();
+      const creating = server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "tasks",
+        where: OUTER_WHERE,
+        replica: "full",
+      });
+      await snapshotGate.started;
+
+      // 1. Project 2 becomes active during the outer snapshot -> a catch-up move-in.
+      h.projects.set("2", { id: "2", active: "t" });
+      await server.shapeManager.applyTransaction({
+        xid: 801,
+        lsn: h.nextLsn(),
+        commitTimestampUs: 0n,
+        changes: [
+          { kind: "insert", relation: projectsRel, newRow: { id: "2", active: "t" } },
+        ],
+      });
+
+      // 2. The catch-up's move-in query reads task 20 but is slow to return.
+      const moveInGate = h.gateTasksSnapshot(true);
+      snapshotGate.release();
+      await moveInGate.started;
+
+      // 3. Project 2 is deactivated again while that query is in flight.
+      h.projects.set("2", { id: "2", active: "f" });
+      const revoked = server.shapeManager.applyTransaction({
+        xid: 802,
+        lsn: h.nextLsn(),
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "update",
+            relation: projectsRel,
+            oldRow: { id: "2", active: "t" },
+            keyRow: null,
+            newRow: { id: "2", active: "f" },
+            unchangedToastColumns: new Set<string>(),
+          },
+        ],
+      });
+
+      moveInGate.release();
+      await revoked;
+      const outer = await creating;
+
+      assert.deepEqual(
+        shapeRowIds(server, outer.handle),
+        ["10"],
+        "task 20 must not survive the revocation of project 2"
+      );
+      assert.equal(outer.getSubqueryValuesMap().get(0)?.has("v:2"), false);
+    } finally {
+      await server.stop();
+    }
+  });
+});
