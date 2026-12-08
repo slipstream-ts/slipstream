@@ -208,6 +208,10 @@ export class PublicationManager {
     opts?: { selectsGeneratedColumns?: boolean }
   ): Promise<void> {
     if (!this.databaseUrl) return;
+    // No flush runs after close(), so a waiter queued now would never settle.
+    if (this.closed) {
+      throw new Error("PublicationManager closed");
+    }
 
     const relations = Array.isArray(relationsInput)
       ? relationsInput
@@ -222,6 +226,7 @@ export class PublicationManager {
       );
       if (
         allCommitted &&
+        !this.flushScheduled &&
         !this.debounceTimer &&
         !this.microtaskScheduled &&
         !this.flushInFlight &&
@@ -260,6 +265,7 @@ export class PublicationManager {
     // Fast path: every relation is already committed in the publication and no pending flush is reconfiguring it
     if (
       allAlreadyCommitted &&
+      !this.flushScheduled &&
       !this.debounceTimer &&
       !this.microtaskScheduled &&
       !this.flushInFlight
@@ -334,6 +340,7 @@ export class PublicationManager {
           this.microtaskScheduled = false;
           this.microtaskGeneration++;
         }
+        this.flushScheduled = false;
       }
       return;
     }
@@ -366,8 +373,11 @@ export class PublicationManager {
     return this.withClient((client) => this.queryPublicationTables(client));
   }
 
+  private flushScheduled = false;
+
   async close(): Promise<void> {
     this.closed = true;
+    this.flushScheduled = false;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -375,6 +385,10 @@ export class PublicationManager {
     if (this.microtaskScheduled) {
       this.microtaskScheduled = false;
       this.microtaskGeneration++;
+    }
+    const waiters = this.pendingWaiters.splice(0, this.pendingWaiters.length);
+    for (const w of waiters) {
+      w.reject(new Error("PublicationManager closed"));
     }
     if (this.flushInFlight) {
       await this.flushInFlight.catch(() => {});
@@ -387,19 +401,21 @@ export class PublicationManager {
       this.needsAnotherPass = true;
       return;
     }
-    if (this.debounceTimer || this.microtaskScheduled) {
+    if (this.flushScheduled || this.debounceTimer || this.microtaskScheduled) {
       return;
     }
+    this.flushScheduled = true;
 
     const gen = ++this.microtaskGeneration;
     const run = () => {
-      if (this.microtaskGeneration !== gen) return;
+      if (!this.flushScheduled || this.microtaskGeneration !== gen) return;
       this.debounceTimer = null;
       this.microtaskScheduled = false;
+      this.flushScheduled = false;
       if (this.closed) return;
       this.flushInFlight = this.executeFlushPass().finally(() => {
         this.flushInFlight = null;
-        if (this.needsAnotherPass || this.pendingWaiters.length > 0) {
+        if (!this.closed && (this.needsAnotherPass || this.pendingWaiters.length > 0)) {
           this.needsAnotherPass = false;
           this.scheduleFlush();
         }

@@ -110,29 +110,49 @@ export class PgOutputTransactionAssembler {
 
       case "relation": {
         const prevRel = this.relations.get(msg.relationOid);
+        // A new OID under a name that is already tracked means the old table was
+        // dropped (or renamed away) and another one was created in its place.
+        // Shapes built on the old table must not receive this table's changes.
+        let replacedRel: RelationInfo | undefined;
+        if (!prevRel) {
+          for (const known of this.relations.values()) {
+            if (
+              known.schema === msg.namespace &&
+              known.table === msg.relationName &&
+              typeof known.oid === "number" &&
+              known.oid > 0 &&
+              known.oid !== msg.relationOid
+            ) {
+              replacedRel = known;
+              break;
+            }
+          }
+          if (replacedRel) {
+            this.relations.delete(replacedRel.oid);
+          }
+        }
         let pkCounter = 0;
         const columns: RelationColumn[] = msg.columns.map((c, idx) => {
           const { typeName, dimensions, isBuiltin } = resolvePgTypeOid(
             c.typeOid,
             this.customTypes
           );
-          const prevCol =
-            prevRel &&
-            prevRel.columns[idx]?.name === c.name &&
-            prevRel.columns[idx]?.typeOid === c.typeOid
-              ? prevRel.columns[idx]
-              : undefined;
+          const prevCol = prevRel?.columns.find(
+            (pc) => pc.name === c.name && pc.typeOid === c.typeOid
+          );
 
           // Under REPLICA IDENTITY FULL ('f'), pgoutput sets flags=1 on ALL columns.
-          // Preserve catalog-inspected PK metadata if we already know the true PKs.
+          // Preserve catalog-inspected PK metadata if we already know the true PKs,
+          // and default newly added columns to isKey=false.
           const hasTruePrevPk =
             prevRel !== undefined &&
             prevRel.columns.some((pc) => pc.isKey) &&
-            !prevRel.columns.every((pc) => pc.isKey);
+            (prevRel.columns.length === 1 ||
+              !prevRel.columns.every((pc) => pc.isKey));
 
           const isKey =
-            msg.replicaIdentity === "f" && hasTruePrevPk && prevCol
-              ? prevCol.isKey
+            msg.replicaIdentity === "f" && hasTruePrevPk
+              ? (prevCol?.isKey ?? false)
               : (c.flags & 1) !== 0;
 
           const col: RelationColumn = {
@@ -167,6 +187,11 @@ export class PgOutputTransactionAssembler {
         if (prevRel && !relationsHaveSameShape(prevRel, nextRel)) {
           await this.callbacks.onSchemaChange?.({
             previous: prevRel,
+            current: nextRel,
+          });
+        } else if (replacedRel) {
+          await this.callbacks.onSchemaChange?.({
+            previous: replacedRel,
             current: nextRel,
           });
         }

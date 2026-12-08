@@ -64,6 +64,7 @@ interface LiveWaiter {
 export interface SubqueryProjectionSubscriber {
   columns: string[];
   lastSet: Set<string>;
+  pendingNextSet?: Set<string>;
   onChange: (
     added: Set<string>,
     removed: Set<string>,
@@ -183,6 +184,23 @@ export class ShapeInstance {
     return this.relation;
   }
 
+  /**
+   * True when a subscriber's projected value set differs from what it was last told,
+   * i.e. the next `flushProjectionNotifications` will send a move-in or move-out.
+   */
+  get hasPendingProjectionChanges(): boolean {
+    for (const sub of this.projectionSubscribers) {
+      const nextSet =
+        sub.pendingNextSet ?? this.computeProjectedValueSet(sub.columns);
+      sub.pendingNextSet = nextSet;
+      if (nextSet.size !== sub.lastSet.size) return true;
+      for (const v of nextSet) {
+        if (!sub.lastSet.has(v)) return true;
+      }
+    }
+    return false;
+  }
+
   get lastSeenLsn(): bigint {
     return this.globalLastSeenLsn;
   }
@@ -194,10 +212,20 @@ export class ShapeInstance {
   setSubqueryDependencyState(
     depIndex: number,
     depHandle: string,
-    values: Set<string>
+    values: Set<string>,
+    depRelation?: RelationInfo
   ): void {
     this.subqueryHandles.set(depIndex, depHandle);
     this.subqueryValues.set(depIndex, new Set(values));
+    // The filter compares its side with the dependency column in the type Postgres resolves
+    // for the pair, so it needs the dependency column types.
+    const spec = this.whereFilter?.subqueries[depIndex];
+    if (spec && depRelation) {
+      spec.columnTypes = spec.columns.map((name) => {
+        const col = depRelation.columns.find((c) => c.name === name);
+        return col && (col.dimensions ?? 0) === 0 ? col.typeName : undefined;
+      });
+    }
   }
 
   getSubqueryValuesMap(): ReadonlyMap<number, ReadonlySet<string>> {
@@ -232,13 +260,21 @@ export class ShapeInstance {
     };
   }
 
+  private invalidatePendingProjectionSets(): void {
+    for (const sub of this.projectionSubscribers) {
+      sub.pendingNextSet = undefined;
+    }
+  }
+
   private async notifyProjectionSubscribers(txContext: {
     lsn: bigint;
     xid: number;
   }): Promise<void> {
     if (this.projectionSubscribers.size === 0) return;
     for (const sub of Array.from(this.projectionSubscribers)) {
-      const nextSet = this.computeProjectedValueSet(sub.columns);
+      const nextSet =
+        sub.pendingNextSet ?? this.computeProjectedValueSet(sub.columns);
+      sub.pendingNextSet = undefined;
       const added = new Set<string>();
       const removed = new Set<string>();
       for (const v of nextSet) {
@@ -285,6 +321,14 @@ export class ShapeInstance {
             `Column "${refCol}" does not exist on table "${meta.relation.schema}"."${meta.relation.table}"`
           );
         }
+      }
+      const collationProblems = this.whereFilter.collationProblems(meta.relation);
+      if (collationProblems.length > 0) {
+        throw new ShapeValidationError("where", collationProblems);
+      }
+      const typeProblems = this.whereFilter.typeProblems(meta.relation);
+      if (typeProblems.length > 0) {
+        throw new ShapeValidationError("where", typeProblems);
       }
     }
 
@@ -429,7 +473,10 @@ export class ShapeInstance {
    */
   rehydrateFromStore(relation: RelationInfo): boolean {
     const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) return false;
+    // `snapshotEndOffset` is only written by `finalizeSnapshotStream()`. Without it
+    // the process died while the initial snapshot was still streaming, and the
+    // stored rows are only a prefix of the table.
+    if (!meta || !meta.snapshotEndOffset) return false;
     this.relation = relation;
     this.relationTuple = [relation.schema, relation.table];
     this.projectedColumns = resolveProjectedColumns(
@@ -440,8 +487,12 @@ export class ShapeInstance {
     this.schemaJson = JSON.stringify(meta.schema);
     this.snapshotLsn = meta.snapshotLsn;
     this.pgSnapshot = meta.pgSnapshot;
-    this.snapshotEndOffset = meta.snapshotEndOffset ?? meta.latestOffset;
-    this.globalLastSeenLsn = meta.snapshotLsn;
+    this.snapshotEndOffset = meta.snapshotEndOffset;
+    const parsedLatest = parseConcreteOffset(meta.latestOffset);
+    this.globalLastSeenLsn =
+      parsedLatest && parsedLatest.txOffset > meta.snapshotLsn
+        ? parsedLatest.txOffset
+        : meta.snapshotLsn;
     this.latestOffset = meta.latestOffset;
     this.minValidOffset = meta.minValidOffset;
     this.entryCount = this.store.getEntryCount(this.handle);
@@ -473,7 +524,10 @@ export class ShapeInstance {
     if (minTx > 0n) {
       return minTx + 1n;
     }
-    const base = BigInt(Date.now()) * 1000n + this.syntheticTxCounter++;
+    const base =
+      (this.snapshotLsn > 0n ? this.snapshotLsn : 0n) +
+      1n +
+      this.syntheticTxCounter++;
     return base;
   }
 
@@ -496,6 +550,21 @@ export class ShapeInstance {
       }
     } else if (tx.lsn > 0n && tx.lsn <= this.snapshotLsn) {
       return { nextOpIndex: startingOpIndex, didMutateRows: false };
+    }
+
+    // Guard against duplicate WAL replay on crash/restart recovery: if this shape
+    // already persisted changes at or past `tx.lsn`, skip re-applying it.
+    // Ignore legacy synthetic wall-clock offsets (>= 1e15) so upgraded shapes never drop real WAL txs.
+    if (tx.lsn > 0n) {
+      const parsedLatest = parseConcreteOffset(this.latestOffset);
+      if (
+        parsedLatest &&
+        parsedLatest.txOffset > 0n &&
+        parsedLatest.txOffset < 1_000_000_000_000_000n &&
+        tx.lsn <= parsedLatest.txOffset
+      ) {
+        return { nextOpIndex: startingOpIndex, didMutateRows: false };
+      }
     }
 
     if (tx.lsn > this.globalLastSeenLsn) {
@@ -921,6 +990,9 @@ export class ShapeInstance {
         rowMutations,
         this.latestOffset
       );
+      if (rowMutations.length > 0) {
+        this.invalidatePendingProjectionSets();
+      }
       if (entries.length > 0) {
         this.notifyChanges();
       }
@@ -978,6 +1050,8 @@ export class ShapeInstance {
         dependencyIndex,
         depHandle,
         removedNamespacedValues: changedValues,
+        relation: this.relation,
+        remainingNamespacedValues: this.subqueryValues.get(dependencyIndex),
       });
 
       if (patterns.length > 0) {
@@ -1111,6 +1185,7 @@ export class ShapeInstance {
         this.notifyChanges();
       }
       if (rowMutations.length > 0) {
+        this.invalidatePendingProjectionSets();
         await this.notifyProjectionSubscribers(txContext);
       }
     }
@@ -1168,6 +1243,18 @@ export class ShapeInstance {
           subqueryValues: this.subqueryValues,
           depHandles: this.subqueryHandles,
         });
+        // The stored row may sit under another subquery value (it changed in Postgres
+        // and this move-in query saw it before, or instead of, its own WAL update).
+        // Tell the client which tags the row lost, or it keeps them and the row
+        // survives the move-out of the value it now belongs to.
+        const removedTags = computeRowSubqueryMetadata({
+          plan: this.subqueryPlan,
+          row: existing,
+          relation: this.relation,
+          params: this.definition.params,
+          subqueryValues: this.subqueryValues,
+          depHandles: this.subqueryHandles,
+        }).tags.filter((t) => !meta.tags.includes(t));
         const pos = opIdx++;
         const offset = formatOffset(txOffset, pos);
         const updMsg: ChangeMessage = {
@@ -1177,6 +1264,7 @@ export class ShapeInstance {
             operation: "update",
             relation: [this.relation.schema, this.relation.table],
             tags: meta.tags,
+            ...(removedTags.length > 0 ? { removed_tags: removedTags } : {}),
             ...(meta.activeConditions
               ? { active_conditions: meta.activeConditions }
               : {}),
@@ -1266,6 +1354,7 @@ export class ShapeInstance {
         this.notifyChanges();
       }
       if (rowMutations.length > 0) {
+        this.invalidatePendingProjectionSets();
         await this.notifyProjectionSubscribers(txContext);
       }
     }
@@ -1291,10 +1380,11 @@ export class ShapeInstance {
 
   /**
    * Reads log entries strictly after `afterOffset`.
-   * Returns `null` if `afterOffset` was invalidated by tombstone compaction (`must-refetch`).
+   * Returns `null` if the shape was invalidated (its stored log is gone) or if
+   * `afterOffset` was invalidated by tombstone compaction (`must-refetch`).
    */
   readAfter(afterOffset: string, limit: number): ReadLogResult<ChangeMessage> | null {
-    if (!this.initialized) return null;
+    if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&
       this.minValidOffset !== "-1" &&
@@ -1309,7 +1399,7 @@ export class ShapeInstance {
     afterOffset: string,
     limit: number
   ): ReadLogResult<import("../types.ts").ShapeLogMessage> | null {
-    if (!this.initialized) return null;
+    if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&
       this.minValidOffset !== "-1" &&
@@ -1324,7 +1414,7 @@ export class ShapeInstance {
     afterOffset: string,
     limit: number
   ): ReadRawChunkResult | null {
-    if (!this.initialized) return null;
+    if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&
       this.minValidOffset !== "-1" &&
@@ -1387,6 +1477,7 @@ export class ShapeInstance {
   invalidate(replacementHandle: string | null = null): void {
     this.invalidated = true;
     this.replacementHandle = replacementHandle;
+    this.invalidatePendingProjectionSets();
     for (const w of Array.from(this.waiters)) {
       w.resolve("invalidated");
     }

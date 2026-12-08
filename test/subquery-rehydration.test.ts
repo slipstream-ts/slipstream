@@ -288,4 +288,258 @@ describe("Subquery Dependency & Publication Rehydration Across SQLite Restarts (
     assert.equal(connectionAttempts, 1);
     await pm.close();
   });
+
+  it("rehydrates parameterized subqueries ($N remapping) and enforces generational revocation guard after restart", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "electric-param-subq-restart-")
+    );
+    const sqlitePath = path.join(tmpDir, "shapes.sqlite");
+
+    const dbState: { teams: RowData[]; members: RowData[] } = {
+      teams: [{ id: "t1", active: "true" }],
+      members: [
+        { id: "m1", team_id: "t1", username: "alice" },
+        { id: "m2", team_id: "t2", username: "bob" },
+      ],
+    };
+
+    let releaseMoveInQuery: (() => void) | null = null;
+    let moveInQueryStarted: (() => void) | null = null;
+
+    const provider = {
+      async queryTableSnapshot(def: { table: string }) {
+        if (def.table === "teams") {
+          return {
+            relation: teamsRel,
+            lsn: 100n,
+            rows: dbState.teams.filter((t) => t.active === "true"),
+          };
+        }
+        return {
+          relation: membersRel,
+          lsn: 100n,
+          rows: [...dbState.members],
+        };
+      },
+      async queryRows() {
+        moveInQueryStarted?.();
+        if (releaseMoveInQuery) {
+          await new Promise<void>((resolve) => {
+            const orig = releaseMoveInQuery!;
+            releaseMoveInQuery = () => {
+              orig();
+              resolve();
+            };
+          });
+        }
+        return {
+          relation: membersRel,
+          lsn: 200n,
+          pgSnapshot: { xmin: 10n, xmax: 20n, xipList: [] },
+          rows: [...dbState.members],
+        };
+      },
+    };
+
+    const paramDef = {
+      schema: "public",
+      table: "members",
+      where: "username != $1 AND team_id IN (SELECT id FROM teams WHERE active = $2)",
+      params: { "1": "blocked", "2": "true" },
+      replica: "default" as const,
+    };
+
+    try {
+      const store1 = new SqliteShapeLogStore(sqlitePath);
+      const manager1 = new ShapeManager({
+        store: store1,
+        snapshotProvider: provider,
+        stackId: "restart-stack",
+      });
+      const outer1 = await manager1.getOrCreateShape(paramDef);
+      const outerHandle = outer1.handle;
+      store1.close();
+
+      // Reopen from disk — parameterized inner dependency ($2 -> $1) must match & rewire
+      const store2 = new SqliteShapeLogStore(sqlitePath);
+      try {
+        const manager2 = new ShapeManager({
+          store: store2,
+          snapshotProvider: provider,
+          stackId: "restart-stack",
+        });
+        const outer2 = manager2.getShapeByHandle(outerHandle);
+        assert.ok(outer2, "parameterized subquery shape must survive restart");
+        const offsetBefore = outer2.currentOffset;
+
+        // Pause the move-in query for t2, then immediately revoke t2 before queryRows resolves
+        let startedResolve!: () => void;
+        const started = new Promise<void>((r) => {
+          startedResolve = r;
+        });
+        moveInQueryStarted = startedResolve;
+        releaseMoveInQuery = () => {};
+
+        const grantPromise = manager2.applyTransaction({
+          xid: 20,
+          lsn: 200n,
+          commitTimestampUs: 200_000n,
+          changes: [
+            {
+              kind: "insert",
+              relation: teamsRel,
+              newRow: { id: "t2", active: "true" },
+            },
+          ],
+        });
+        await started;
+
+        // Revoke t2 while move-in query is paused
+        await manager2.applyTransaction({
+          xid: 21,
+          lsn: 210n,
+          commitTimestampUs: 210_000n,
+          changes: [
+            {
+              kind: "delete",
+              relation: teamsRel,
+              oldRow: { id: "t2", active: "true" },
+              keyRow: null,
+            },
+          ],
+        });
+
+        // Unblock the stale move-in query; m2 must NOT be delivered
+        releaseMoveInQuery();
+        await grantPromise;
+
+        const afterEntries = outer2
+          .readAfter(offsetBefore, 100)!
+          .entries.map((e) => e.value.id);
+        assert.deepEqual(afterEntries, [], "revoked team t2 row m2 must not leak after restart");
+      } finally {
+        store2.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("evicts outer subquery shape on restart if crash occurred mid-move-in (pending_dependency_flush)", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "electric-pending-flush-restart-")
+    );
+    const sqlitePath = path.join(tmpDir, "shapes.sqlite");
+
+    const dbState: { teams: RowData[]; members: RowData[] } = {
+      teams: [{ id: "t1", active: "true" }],
+      members: [
+        { id: "m1", team_id: "t1", username: "alice" },
+        { id: "m2", team_id: "t2", username: "bob" },
+      ],
+    };
+
+    let hangMoveIn = false;
+    let moveInReached!: () => void;
+    const reachedPromise = new Promise<void>((r) => {
+      moveInReached = r;
+    });
+
+    const provider = {
+      async queryTableSnapshot(def: { table: string }) {
+        if (def.table === "teams") {
+          return {
+            relation: teamsRel,
+            lsn: 100n,
+            rows: dbState.teams.filter((t) => t.active === "true"),
+          };
+        }
+        return {
+          relation: membersRel,
+          lsn: 100n,
+          rows: [...dbState.members],
+        };
+      },
+      async queryRows() {
+        moveInReached();
+        if (hangMoveIn) {
+          return new Promise<never>(() => {});
+        }
+        return {
+          relation: membersRel,
+          lsn: 200n,
+          pgSnapshot: { xmin: 10n, xmax: 20n, xipList: [] },
+          rows: [...dbState.members],
+        };
+      },
+    };
+
+    const subDef = {
+      schema: "public",
+      table: "members",
+      where: "team_id IN (SELECT id FROM teams WHERE active = true)",
+      replica: "default" as const,
+    };
+
+    try {
+      const store1 = new SqliteShapeLogStore(sqlitePath);
+      const manager1 = new ShapeManager({
+        store: store1,
+        snapshotProvider: provider,
+        stackId: "restart-stack",
+      });
+      const outer1 = await manager1.getOrCreateShape(subDef);
+      const outerHandle = outer1.handle;
+      const depShape = manager1.getActiveShapeByDefinition({
+        schema: "public",
+        table: "teams",
+        where: "active = true",
+        replica: "full",
+      })!;
+
+      // Commit WAL activating t2, then simulate crash while queryRows hangs
+      hangMoveIn = true;
+      dbState.teams.push({ id: "t2", active: "true" });
+      void manager1.applyTransaction({
+        xid: 30,
+        lsn: 300n,
+        commitTimestampUs: 300_000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: teamsRel,
+            newRow: { id: "t2", active: "true" },
+          },
+        ],
+      });
+      await reachedPromise;
+      assert.deepEqual(store1.getPendingDependencyFlush(), [depShape.handle]);
+      store1.close();
+
+      // Restart: outer shape caught mid-move is dropped (409), plain dependency shape is kept
+      hangMoveIn = false;
+      const store2 = new SqliteShapeLogStore(sqlitePath);
+      try {
+        const manager2 = new ShapeManager({
+          store: store2,
+          snapshotProvider: provider,
+          stackId: "restart-stack",
+        });
+        assert.equal(
+          manager2.getShapeByHandle(outerHandle),
+          undefined,
+          "outer shape caught mid-move must be dropped so client refetches"
+        );
+        assert.ok(
+          manager2.getShapeByHandle(depShape.handle),
+          "plain inner dependency shape remains intact"
+        );
+        assert.deepEqual(store2.getPendingDependencyFlush(), []);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
