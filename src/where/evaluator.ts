@@ -17,6 +17,7 @@ import {
   arrayElementInfo,
   coerceArrayElements,
   isArrayNode,
+  isColumnValue,
   canonicalRoutingKey,
   castArrayTyped,
   readUnknownArray,
@@ -671,7 +672,7 @@ function evalExpr(
       if (!ast.isArray) {
         const target = sqlTypeOfPgType(pgType);
         if (target !== "other") {
-          const typed = castTyped(inner, nodeInfo(ast.expr, colMap).type, target);
+          const typed = castTyped(inner, nodeInfo(ast.expr, colMap).type, target, isColumnValue(ast.expr));
           if (typed !== undefined) {
             if (constantNumeric && typed instanceof PgNumeric) constantNumericCasts.set(ast, typed);
             return typed;
@@ -679,7 +680,13 @@ function evalExpr(
         }
       }
       return ast.isArray
-        ? castArrayTyped(inner, pgType, arrayElementInfo(ast.expr, colMap).type, coerceTypedValue)
+        ? castArrayTyped(
+            inner,
+            pgType,
+            arrayElementInfo(ast.expr, colMap).type,
+            coerceTypedValue,
+            isColumnValue(ast.expr)
+          )
         : coerceTypedValue(inner, pgType, 0);
     }
 

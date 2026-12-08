@@ -490,6 +490,16 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   }
 }
 
+/**
+ * Whether the value of `node` is a column's own value: the column, or casts of it. Text built
+ * by an expression (`t || 'e9999'`) is not, since part of it comes from the where clause.
+ */
+export function isColumnValue(node: WhereAst): boolean {
+  let n = node;
+  while (n.kind === "cast") n = n.expr;
+  return n.kind === "column";
+}
+
 export function referencesColumn(node: WhereAst): boolean {
   switch (node.kind) {
     case "column":
@@ -662,7 +672,8 @@ export function castArrayTyped(
   v: unknown,
   pgType: string,
   fromElement: SqlType,
-  coerce: (raw: unknown, typeName: string, dims: number) => unknown
+  coerce: (raw: unknown, typeName: string, dims: number) => unknown,
+  rowValue = false
 ): unknown {
   const target = sqlTypeOfPgType(pgType);
   // ARRAY[r]::text[] casts each element as r::text does ('0.1', not the widened float).
@@ -671,11 +682,13 @@ export function castArrayTyped(
   if (Array.isArray(v) && elementwise) {
     return mapArray(v, (el) => {
       if (el === null || el === undefined) return el;
-      const c = castTyped(el, fromElement, target);
+      const c = castTyped(el, fromElement, target, rowValue);
       return c === undefined || c === null ? el : c;
     });
   }
-  if (target === "numeric") return mapArray(coerce(v, "text", 1), toNumericLoose);
+  if (target === "numeric") {
+    return mapArray(coerce(v, "text", 1), (el) => toNumericLoose(el, rowValue));
+  }
   if (target === "float4") {
     // from the element text, so that each one is rounded to float4 once
     return mapArray(coerce(v, "text", 1), (el) =>
@@ -736,9 +749,9 @@ function fround(v: unknown): unknown {
   return typeof v === "number" ? Math.fround(v) : v;
 }
 
-function toNumericLoose(v: unknown): unknown {
+function toNumericLoose(v: unknown, rowValue = false): unknown {
   if (v === null || v === undefined || v instanceof PgNumeric) return v;
-  return PgNumeric.parse(String(v)) ?? v;
+  return PgNumeric.parse(String(v), rowValue) ?? v;
 }
 
 function mapArray(v: unknown, fn: (el: unknown) => unknown): unknown {
@@ -769,14 +782,15 @@ function exactDouble(v: unknown): number | undefined {
   return undefined;
 }
 
-export function toNumericValue(v: unknown): PgNumeric | null {
+/** `rowValue`: a text is a value of the row, not a constant (see `PgNumeric.parse`). */
+export function toNumericValue(v: unknown, rowValue = false): PgNumeric | null {
   if (v instanceof PgNumeric) return v;
   if (typeof v === "number") {
     if (Number.isSafeInteger(v)) return PgNumeric.fromSafeInteger(v);
     return Number.isInteger(v) ? PgNumeric.fromBigInt(BigInt(v)) : PgNumeric.fromFloat8(v);
   }
   if (typeof v === "bigint") return PgNumeric.fromBigInt(v);
-  if (typeof v === "string") return PgNumeric.parse(v);
+  if (typeof v === "string") return PgNumeric.parse(v, rowValue);
   return null;
 }
 
@@ -816,7 +830,7 @@ export function pgText(v: unknown, type?: SqlType): string {
 }
 
 /** Casts `v` (of static type `from`) to `target`, or returns undefined to use the generic path. */
-export function castTyped(v: unknown, from: SqlType, target: SqlType): unknown {
+export function castTyped(v: unknown, from: SqlType, target: SqlType, rowValue = false): unknown {
   switch (target) {
     case "int": {
       if (typeof v === "number" && !Number.isInteger(v)) {
@@ -829,7 +843,7 @@ export function castTyped(v: unknown, from: SqlType, target: SqlType): unknown {
       // float8 -> numeric keeps 15 significant digits, also for whole numbers:
       // 1000000000000003::float8::numeric is 1000000000000000.
       if (typeof v === "number" && from === "float8") return PgNumeric.fromFloat8(v);
-      return toNumericValue(v);
+      return toNumericValue(v, rowValue);
     case "float8":
       return toFloatValue(v);
     case "float4":
