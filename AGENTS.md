@@ -22,6 +22,7 @@ Both Ian and Alec run background agents on this repo. Use GitHub as the shared c
   - `live_sse=true` must only send `: keep-alive` on idle heartbeat intervals (never eagerly on stream open), and `global_last_seen_lsn` must stay monotonic across multi-op transactions.
   - Any mutation or compaction of stored log entries must invalidate cached `rawJson` in `MemoryShapeLogStore`.
 - **Single-threaded event loop**: `node:sqlite` (`DatabaseSync` in `src/storage/sqlite.ts`) is synchronous. Avoid unbounded full-table scans, unnecessary `JSON.parse`/`JSON.stringify` round-trips, or heavy work on the main thread that stalls WAL ingestion or live SSE/long-poll connections. Heavy Postgres snapshot queries belong in `WorkerSnapshotProvider` (`src/pg/snapshot-worker.ts`).
+- **Runtimes**: Node 24+ is the default everywhere (`npm start`, deploy configs, shebangs, docs). Bun 1.4+ is opt-in (`npm run start:bun`, `npm run deploy:fly -- --runtime bun`) and runs the same code through its Node compatibility layer, so changes must pass both `npm test` and `npm run test:bun`. Avoid Bun-only code paths (`Bun.serve`, `bun:sqlite`): on Bun 1.4 they measured no latency or throughput gain over the shared `node:http` + `node:sqlite` path, and a second HTTP or storage path has to re-implement every server feature. Don't add `engines.bun` or a Bun lockfile to `package.json`: Railway's builder treats either as "this is a Bun project" and switches the default deploy away from Node.
 - **Per-shape fault isolation**: Shape-level failures during `applyTransaction` must go through `isolateShapeError` (`src/engine/shape-manager.ts`) so one broken shape becomes `409 must-refetch` instead of taking down the WAL replication loop.
 - **Postgres wire & replication**: `src/pg/wire.ts` speaks raw Postgres v3 TCP + wire-level `SSLRequest`/`node:tls` upgrade. `PublicationManager` upgrades subscribed tables to `REPLICA IDENTITY FULL` under `LOCK TABLE ... IN SHARE MODE`.
 - **Silent test skips**: Live Postgres tests (`test/live-postgres.test.ts` and section 4 of `test/production-hardening.test.ts`) automatically skip when Postgres isn't reachable on `127.0.0.1:5432` — check test output so you know whether live PG actually ran. Note also that `test/stress.test.ts` and `scripts/run-upstream-vitest.ts` default to `:memory:` SQLite, so benchmark disk persistence explicitly when touching `src/storage/sqlite.ts`.
@@ -32,4 +33,5 @@ npm run typecheck      # Strict tsc --noEmit
 npm test               # Node 24 native runner (node --test)
 npm run test:bun       # Run when changing runtime/SQLite/socket/TLS code
 npm run test:upstream  # Requires local Postgres 17 + UPSTREAM_CLIENT_DIR
+npm run test:upstream:bun  # Same suite against a server running on Bun
 ```

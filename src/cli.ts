@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 /**
- * CLI entry point for running `electric-ts` as a standalone Node.js 24+ sync service.
+ * CLI entry point for running `electric-ts` as a standalone sync service.
+ *
+ * Node.js 24+ is the default runtime (`npm start`). Bun 1.4+ is opt-in (`npm run start:bun`)
+ * and runs this same file and the same server code.
  */
 
 import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
+import { detectRuntime } from "./runtime.ts";
 import { pathToFileURL } from "node:url";
 import { startElectricServer } from "./http/server.ts";
 
@@ -84,10 +88,13 @@ async function main(): Promise<void> {
     createSlotIfMissing: true,
   });
 
+  const runtime = detectRuntime();
   console.log(
     JSON.stringify({
       level: "info",
       msg: "electric-ts sync service listening",
+      runtime: runtime.name,
+      runtimeVersion: runtime.version,
       url: server.url,
       sqlitePath,
       slotName,
