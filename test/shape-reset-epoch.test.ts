@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
+import { recreateReplicationSlot } from "../src/pg/replication-slot.ts";
 import { WorkerSnapshotProvider } from "../src/pg/snapshot-worker.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
@@ -100,6 +101,37 @@ describe("resetAllShapes and in-flight snapshots", () => {
       }
     });
   }
+
+  it("escapes embedded double quotes in replication slot identifiers during recreateReplicationSlot", async () => {
+    const executed: string[] = [];
+    const fakeClient = {
+      async query(sql: string) {
+        executed.push(sql.trim());
+        if (sql.includes("FROM pg_replication_slots")) {
+          return [{ rows: [{ wal_status: "lost", confirmed_flush_lsn: "0/10" }] }];
+        }
+        if (sql.startsWith("CREATE_REPLICATION_SLOT")) {
+          return [{ rows: [{ consistent_point: "0/20" }] }];
+        }
+        return [{ rows: [] }];
+      },
+    } as unknown as PostgresWireClient;
+
+    const lsn = await recreateReplicationSlot(fakeClient, 'slot"with"quotes');
+    assert.equal(lsn, 0x20n);
+    assert.equal(
+      executed.some((q) => q === 'DROP_REPLICATION_SLOT "slot""with""quotes"'),
+      true
+    );
+    assert.equal(
+      executed.some(
+        (q) =>
+          q ===
+          'CREATE_REPLICATION_SLOT "slot""with""quotes" LOGICAL pgoutput NOEXPORT_SNAPSHOT'
+      ),
+      true
+    );
+  });
 });
 
 const PG_URL =

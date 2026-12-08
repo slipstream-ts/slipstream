@@ -5,7 +5,14 @@
  * long-polling, and Server-Sent Events (`live_sse`).
  */
 
-import { randomInt } from "node:crypto";
+import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+
+function constantTimeSecretEqual(a: string | null, b: string): boolean {
+  if (a === null) return false;
+  const da = createHash("sha256").update(a, "utf8").digest();
+  const db = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(da, db);
+}
 import {
   buildRowKey,
   computeShapeKey,
@@ -21,6 +28,7 @@ import {
   type ShapeLogOffset,
 } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
+import { PostgresQueryError } from "../pg/wire.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   ControlMessage,
@@ -102,7 +110,10 @@ export function createElectricHttpHandler(
       const bearer = authHeader?.startsWith("Bearer ")
         ? authHeader.slice(7).trim()
         : null;
-      if (querySecret !== options.secret && bearer !== options.secret) {
+      if (
+        !constantTimeSecretEqual(querySecret, options.secret) &&
+        !constantTimeSecretEqual(bearer, options.secret)
+      ) {
         return jsonError("Unauthorized: invalid or missing secret", 401, sendCacheHeaders);
       }
     }
@@ -225,7 +236,9 @@ export function createElectricHttpHandler(
         }
         const message =
           err instanceof Error ? err.message : "Failed to initialize shape";
-        if (message.toLowerCase().includes("does not exist")) {
+        // Only a missing table: Postgres words a missing column, type or function the same
+        // way, and those are problems with the where clause.
+        if (/\brelation\b.*\bdoes not exist/i.test(message)) {
           return validationErrorResponse(
             "table",
             [
@@ -233,6 +246,9 @@ export function createElectricHttpHandler(
             ],
             sendCacheHeaders
           );
+        }
+        if (isTransientDatabaseError(err)) {
+          return transientDatabaseErrorResponse(sendCacheHeaders);
         }
         return jsonError(message, 400, sendCacheHeaders);
       }
@@ -302,7 +318,7 @@ export function createElectricHttpHandler(
         },
       };
       const endOffset = shape.initialSnapshotEndOffset;
-      const etag = `"${shape.handle}:-1:${endOffset}"`;
+      const etag = `"${shape.handle}:-1:${endOffset}:changes_only"`;
       const headers = buildShapeResponseHeaders({
         handle: shape.handle,
         offset: endOffset,
@@ -351,8 +367,16 @@ export function createElectricHttpHandler(
 
     const readRes = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!readRes) {
-      const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-      return mustRefetchResponse(fresh.handle, sendCacheHeaders);
+      let replacementHandle: string | null = null;
+      try {
+        const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+        replacementHandle = fresh.handle;
+      } catch (err) {
+        if (err instanceof ShapeValidationError) {
+          return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+        }
+      }
+      return mustRefetchResponse(replacementHandle, sendCacheHeaders);
     }
 
     // Upstream Electric (`api.ex` line 532): `offset=-1` NEVER sets `up-to-date`!
@@ -491,6 +515,9 @@ async function serveSubsetSnapshot(
   } catch (err) {
     if (err instanceof ShapeValidationError) {
       return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+    }
+    if (isTransientDatabaseError(err)) {
+      return transientDatabaseErrorResponse(sendCacheHeaders);
     }
     return jsonError(
       err instanceof Error ? err.message : "Invalid subset query",
@@ -935,7 +962,11 @@ function serveLiveSse(
     closed = true;
     abortController.abort();
   };
-  request.signal.addEventListener("abort", onReqAbort, { once: true });
+  if (request.signal.aborted) {
+    onReqAbort();
+  } else {
+    request.signal.addEventListener("abort", onReqAbort, { once: true });
+  }
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
     const parsed = parseConcreteOffset(offsetStr);
@@ -1084,7 +1115,6 @@ function serveLiveSse(
     cursor: computeNextLiveCursor(parsedReq.cursor),
     contentType: "text/event-stream",
   });
-  headers.set("connection", "keep-alive");
 
   return new Response(stream, { status: 200, headers });
 }
@@ -1262,6 +1292,45 @@ function jsonResponse(data: unknown, status: number): Response {
   const headers = new Headers(baseCorsHeaders());
   headers.set("content-type", "application/json; charset=utf-8");
   return new Response(JSON.stringify(data), { status, headers });
+}
+
+/** SQLSTATE classes and codes that mean "try again", not "your request is wrong". */
+const TRANSIENT_SQLSTATE =
+  /^(?:08...|53...|57...|40001|40P01|55P03|55006)$/;
+
+/** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
+const TRANSIENT_CONNECTION_MESSAGE =
+  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
+
+/**
+ * True when creating a shape failed because Postgres could not be reached or was shutting
+ * down, restarting or out of connections, rather than because of the shape definition.
+ * Errors that cross the snapshot worker boundary arrive as plain `Error`s, so the SQLSTATE
+ * is also read from the `Postgres query error (XXXXX): ...` message.
+ */
+export function isTransientDatabaseError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const sqlState =
+    err instanceof PostgresQueryError
+      ? err.code
+      : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
+  if (sqlState) return TRANSIENT_SQLSTATE.test(sqlState);
+  const errno = (err as NodeJS.ErrnoException).code;
+  if (typeof errno === "string" && TRANSIENT_CONNECTION_MESSAGE.test(errno)) {
+    return true;
+  }
+  return TRANSIENT_CONNECTION_MESSAGE.test(err.message);
+}
+
+function transientDatabaseErrorResponse(sendCacheHeaders: boolean): Response {
+  const res = jsonError(
+    "Database is temporarily unavailable, retry shortly",
+    503,
+    sendCacheHeaders
+  );
+  res.headers.set("retry-after", "1");
+  res.headers.set("cache-control", "no-store");
+  return res;
 }
 
 function jsonError(

@@ -34,6 +34,10 @@ function quoteLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
 async function readSlot(
   client: PostgresWireClient,
   slotName: string
@@ -90,11 +94,12 @@ export async function recreateReplicationSlot(
   client: PostgresWireClient,
   slotName: string
 ): Promise<bigint> {
+  const quotedSlot = quoteIdent(slotName);
   if (await readSlot(client, slotName)) {
-    await client.query(`DROP_REPLICATION_SLOT "${slotName}"`);
+    await client.query(`DROP_REPLICATION_SLOT ${quotedSlot}`);
   }
   const results = await client.query(
-    `CREATE_REPLICATION_SLOT "${slotName}" LOGICAL pgoutput NOEXPORT_SNAPSHOT`
+    `CREATE_REPLICATION_SLOT ${quotedSlot} LOGICAL pgoutput NOEXPORT_SNAPSHOT`
   );
   const row = results[results.length - 1]?.rows[0] as
     | { consistent_point?: string }
