@@ -44,8 +44,9 @@ import { compileWhereClause } from "../where/evaluator.ts";
 import { SqlSyntaxError } from "../where/lexer.ts";
 import { validateSequentialParams } from "../where/subset.ts";
 import {
+  BASE_CORS_HEADERS,
   baseCorsHeaders,
-  buildShapeResponseHeaders,
+  buildShapeResponseHeadersRecord,
   computeNextLiveCursor,
   SHAPE_HANDLE_HEADER,
 } from "./headers.ts";
@@ -68,12 +69,38 @@ export interface ElectricHttpHandlerOptions {
   ) => Response | null | Promise<Response | null>;
 }
 
+export interface ElectricRequestView {
+  readonly method: string;
+  readonly url: URL;
+  getHeader(lowerName: string): string | null;
+  readBodyText(): Promise<string>;
+  getSignal(): AbortSignal;
+  toWebRequest(): Request;
+}
+
+export type ElectricResponseBodyPlan =
+  | { kind: "empty" }
+  | { kind: "text"; text: string }
+  | {
+      kind: "raw-json-array";
+      rawItems: string[];
+      trailingJson: string | null;
+    }
+  | { kind: "sse"; stream: ReadableStream<Uint8Array> }
+  | { kind: "web-response"; response: Response };
+
+export interface ElectricResponsePlan {
+  status: number;
+  headers: Record<string, string>;
+  body: ElectricResponseBodyPlan;
+}
+
 const textEncoder = new TextEncoder();
 let monotonicEtagNonce = 1;
 
-export function createElectricHttpHandler(
+export function createElectricCoreHandler(
   options: ElectricHttpHandlerOptions
-): (request: Request) => Promise<Response> {
+): (req: ElectricRequestView) => Promise<ElectricResponsePlan> {
   const defaultPageSize = options.defaultPageSize ?? 100_000;
   const livePollTimeoutMs = options.livePollTimeoutMs ?? 20_000;
   const sseHeartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? 15_000;
@@ -84,28 +111,34 @@ export function createElectricHttpHandler(
   const sendCacheHeaders = options.sendCacheHeaders ?? true;
   const { shapeManager } = options;
 
-  return async function handleRequest(request: Request): Promise<Response> {
-    const url = new URL(request.url);
+  return async function handleCoreRequest(
+    req: ElectricRequestView
+  ): Promise<ElectricResponsePlan> {
+    const { url, method } = req;
 
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: baseCorsHeaders() });
+    if (method === "OPTIONS") {
+      return {
+        status: 204,
+        headers: baseCorsHeaders(),
+        body: { kind: "empty" },
+      };
     }
 
-    if (url.pathname === "/v1/health" && request.method === "GET") {
+    if (url.pathname === "/v1/health" && method === "GET") {
       const healthy = options.isHealthy ? options.isHealthy() : true;
-      return jsonResponse(
+      return jsonPlan(
         { status: healthy ? "active" : "starting" },
         healthy ? 200 : 503
       );
     }
 
     if (url.pathname !== "/v1/shape") {
-      return jsonResponse({ error: "Not found" }, 404);
+      return jsonPlan({ error: "Not found" }, 404);
     }
 
     if (options.secret) {
       const querySecret = url.searchParams.get("secret");
-      const authHeader = request.headers.get("authorization");
+      const authHeader = req.getHeader("authorization");
       const bearer = authHeader?.startsWith("Bearer ")
         ? authHeader.slice(7).trim()
         : null;
@@ -113,44 +146,61 @@ export function createElectricHttpHandler(
         !constantTimeSecretEqual(querySecret, options.secret) &&
         !constantTimeSecretEqual(bearer, options.secret)
       ) {
-        return jsonError("Unauthorized: invalid or missing secret", 401, sendCacheHeaders);
+        return jsonErrorPlan(
+          "Unauthorized: invalid or missing secret",
+          401,
+          sendCacheHeaders
+        );
       }
     }
 
-    if (request.method === "DELETE") {
-      return handleDeleteShape(url, shapeManager, allowShapeDeletion, sendCacheHeaders);
+    if (method === "DELETE") {
+      return handleDeleteShapePlan(
+        url,
+        shapeManager,
+        allowShapeDeletion,
+        sendCacheHeaders
+      );
     }
 
-    if (request.method !== "GET" && request.method !== "POST") {
-      return jsonResponse({ error: `Method ${request.method} not allowed` }, 405);
+    if (method !== "GET" && method !== "POST") {
+      return jsonPlan({ error: `Method ${method} not allowed` }, 405);
     }
 
     let postBody: Record<string, unknown> | null = null;
-    if (request.method === "POST") {
+    if (method === "POST") {
       try {
-        const text = await request.text();
+        const text = await req.readBodyText();
         if (text.trim()) {
           const parsed = JSON.parse(text);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            return jsonError("Request body must be a JSON object", 400, sendCacheHeaders);
+            return jsonErrorPlan(
+              "Request body must be a JSON object",
+              400,
+              sendCacheHeaders
+            );
           }
           postBody = parsed as Record<string, unknown>;
         } else {
           postBody = {};
         }
       } catch {
-        return jsonError("Invalid JSON body in POST /v1/shape", 400, sendCacheHeaders);
+        return jsonErrorPlan(
+          "Invalid JSON body in POST /v1/shape",
+          400,
+          sendCacheHeaders
+        );
       }
     }
 
     let parsedReq: ParsedShapeRequest;
     try {
-      parsedReq = parseShapeRequest(request.method, url, postBody, defaultPageSize);
+      parsedReq = parseShapeRequest(method, url, postBody, defaultPageSize);
     } catch (err) {
       if (err instanceof ShapeValidationError) {
-        return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+        return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
       }
-      return jsonError(
+      return jsonErrorPlan(
         err instanceof Error ? err.message : "Invalid request",
         400,
         sendCacheHeaders
@@ -158,8 +208,17 @@ export function createElectricHttpHandler(
     }
 
     if (options.authorizeRequest) {
-      const denied = await options.authorizeRequest(request, parsedReq.definition);
-      if (denied) return denied;
+      const denied = await options.authorizeRequest(
+        req.toWebRequest(),
+        parsedReq.definition
+      );
+      if (denied) {
+        return {
+          status: denied.status,
+          headers: {},
+          body: { kind: "web-response", response: denied },
+        };
+      }
     }
 
     let shape: ShapeInstance;
@@ -184,7 +243,7 @@ export function createElectricHttpHandler(
               err instanceof SqlSyntaxError || err instanceof Error
                 ? err.message
                 : "Invalid WHERE clause";
-            return validationErrorResponse("where", [msg], sendCacheHeaders);
+            return validationErrorPlan("where", [msg], sendCacheHeaders);
           }
         }
 
@@ -198,14 +257,20 @@ export function createElectricHttpHandler(
         } else {
           let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
           try {
-            const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+            const fresh = await shapeManager.getOrCreateShape(
+              parsedReq.definition
+            );
             replacementHandle = fresh.handle;
           } catch (err) {
             if (err instanceof ShapeValidationError) {
-              return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+              return validationErrorPlan(
+                err.field,
+                err.reasons,
+                sendCacheHeaders
+              );
             }
           }
-          return mustRefetchResponse(replacementHandle, sendCacheHeaders);
+          return mustRefetchPlan(replacementHandle, sendCacheHeaders);
         }
       }
     } else {
@@ -220,7 +285,7 @@ export function createElectricHttpHandler(
             err instanceof SqlSyntaxError || err instanceof Error
               ? err.message
               : "Invalid WHERE clause";
-          return validationErrorResponse("where", [msg], sendCacheHeaders);
+          return validationErrorPlan("where", [msg], sendCacheHeaders);
         }
       }
 
@@ -228,15 +293,15 @@ export function createElectricHttpHandler(
         shape = await shapeManager.getOrCreateShape(parsedReq.definition);
       } catch (err) {
         if (err instanceof ShapeValidationError) {
-          return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+          return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
         }
         if (err instanceof DbConfigurationError) {
-          return jsonError(err.message, 400, sendCacheHeaders);
+          return jsonErrorPlan(err.message, 400, sendCacheHeaders);
         }
         const message =
           err instanceof Error ? err.message : "Failed to initialize shape";
         if (message.toLowerCase().includes("does not exist")) {
-          return validationErrorResponse(
+          return validationErrorPlan(
             "table",
             [
               `Table "${parsedReq.definition.schema}"."${parsedReq.definition.table}" does not exist. If the table name contains capitals or special characters you must quote it.`,
@@ -244,21 +309,21 @@ export function createElectricHttpHandler(
             sendCacheHeaders
           );
         }
-        return jsonError(message, 400, sendCacheHeaders);
+        return jsonErrorPlan(message, 400, sendCacheHeaders);
       }
     }
 
     // Structured subset snapshot (`subset__*` or `POST /v1/shape`)
     if (parsedReq.subset) {
       if (parsedReq.liveSse) {
-        return jsonError(
+        return jsonErrorPlan(
           "Subset snapshots are a stable view of data, so SSE is not applicable",
           400,
           sendCacheHeaders
         );
       }
-      return serveSubsetSnapshot(
-        request,
+      return serveSubsetSnapshotPlan(
+        method,
         shape,
         shapeManager,
         parsedReq.subset,
@@ -268,14 +333,16 @@ export function createElectricHttpHandler(
 
     // `offset=now`: skip history, return immediate `up-to-date` at tip
     if (parsedReq.offset === "now") {
-      const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
+      const globalLsn = shapeManager.getGlobalLastSeenLsnString(
+        shape.lastSeenLsn
+      );
       const upToDateMsg: ControlMessage = {
         headers: {
           control: "up-to-date",
           global_last_seen_lsn: globalLsn,
         },
       };
-      const headers = buildShapeResponseHeaders({
+      const headers = buildShapeResponseHeadersRecord({
         handle: shape.handle,
         offset: shape.currentOffset,
         schemaJson: shape.currentSchemaJson,
@@ -283,19 +350,18 @@ export function createElectricHttpHandler(
         isUpToDate: true,
         isInitialOffset: false,
         hasData: false,
-        method: request.method,
+        method,
         sendCacheHeaders,
         cacheMaxAge,
         cacheStaleAge,
       });
-      headers.set(
-        "etag",
-        `"${shape.handle}:now:${shape.currentOffset}:${monotonicEtagNonce++}"`
-      );
-      return new Response(JSON.stringify([upToDateMsg]), {
+      headers["etag"] =
+        `"${shape.handle}:now:${shape.currentOffset}:${monotonicEtagNonce++}"`;
+      return {
         status: 200,
         headers,
-      });
+        body: { kind: "text", text: JSON.stringify([upToDateMsg]) },
+      };
     }
 
     // `offset=-1` with `log=changes_only`: emit initial `snapshot-end` at `initialSnapshotEndOffset`
@@ -313,7 +379,7 @@ export function createElectricHttpHandler(
       };
       const endOffset = shape.initialSnapshotEndOffset;
       const etag = `"${shape.handle}:-1:${endOffset}:changes_only"`;
-      const headers = buildShapeResponseHeaders({
+      const headers = buildShapeResponseHeadersRecord({
         handle: shape.handle,
         offset: endOffset,
         schemaJson: shape.currentSchemaJson,
@@ -321,24 +387,25 @@ export function createElectricHttpHandler(
         isUpToDate: false,
         isInitialOffset: true,
         hasData: true,
-        method: request.method,
+        method,
         sendCacheHeaders,
         cacheMaxAge,
         cacheStaleAge,
       });
-      headers.set("etag", etag);
-      if (matchIfNoneMatch(request.headers.get("if-none-match"), etag)) {
-        return new Response(null, { status: 304, headers });
+      headers["etag"] = etag;
+      if (matchIfNoneMatch(req.getHeader("if-none-match"), etag)) {
+        return { status: 304, headers, body: { kind: "empty" } };
       }
-      return new Response(JSON.stringify([snapEndMsg]), {
+      return {
         status: 200,
         headers,
-      });
+        body: { kind: "text", text: JSON.stringify([snapEndMsg]) },
+      };
     }
 
     if (parsedReq.live && parsedReq.liveSse) {
-      return serveLiveSse(
-        request,
+      return serveLiveSsePlan(
+        req.getSignal(),
         shape,
         shapeManager,
         parsedReq,
@@ -349,8 +416,9 @@ export function createElectricHttpHandler(
     }
 
     if (parsedReq.live) {
-      return serveLiveLongPoll(
-        request,
+      return serveLiveLongPollPlan(
+        method,
+        req.getSignal(),
         shape,
         shapeManager,
         parsedReq,
@@ -362,25 +430,22 @@ export function createElectricHttpHandler(
     const readRes = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!readRes) {
       const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-      return mustRefetchResponse(fresh.handle, sendCacheHeaders);
+      return mustRefetchPlan(fresh.handle, sendCacheHeaders);
     }
 
     // Upstream Electric (`api.ex` line 532): `offset=-1` NEVER sets `up-to-date`!
     const isUpToDate = !readRes.hasMore && parsedReq.offset !== "-1";
-    let trailingMessage: ShapeLogMessage | null = null;
+    let trailingJson: string | null = null;
     if (isUpToDate) {
-      const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
-      trailingMessage = {
-        headers: {
-          control: "up-to-date",
-          global_last_seen_lsn: globalLsn,
-        },
-      };
+      const globalLsn = shapeManager.getGlobalLastSeenLsnString(
+        shape.lastSeenLsn
+      );
+      trailingJson = `{"headers":{"control":"up-to-date","global_last_seen_lsn":${JSON.stringify(globalLsn)}}}`;
     }
 
     const etag = `"${shape.handle}:${parsedReq.offset}:${readRes.nextOffset}"`;
 
-    const headers = buildShapeResponseHeaders({
+    const headers = buildShapeResponseHeadersRecord({
       handle: shape.handle,
       offset: readRes.nextOffset,
       schemaJson: shape.currentSchemaJson,
@@ -388,23 +453,53 @@ export function createElectricHttpHandler(
       isUpToDate,
       isInitialOffset: parsedReq.offset === "-1",
       hasData: readRes.rawJsonItems.length > 0 || isUpToDate,
-      method: request.method,
+      method,
       sendCacheHeaders,
       cacheMaxAge,
       cacheStaleAge,
     });
-    headers.set("etag", etag);
+    headers["etag"] = etag;
 
-    if (matchIfNoneMatch(request.headers.get("if-none-match"), etag)) {
-      return new Response(null, { status: 304, headers });
+    if (matchIfNoneMatch(req.getHeader("if-none-match"), etag)) {
+      return { status: 304, headers, body: { kind: "empty" } };
     }
 
-    return buildRawJsonArrayResponse(
-      readRes.rawJsonItems,
-      trailingMessage,
-      200,
-      headers
-    );
+    return {
+      status: 200,
+      headers,
+      body: {
+        kind: "raw-json-array",
+        rawItems: readRes.rawJsonItems,
+        trailingJson,
+      },
+    };
+  };
+}
+
+export function createElectricHttpHandler(
+  options: ElectricHttpHandlerOptions
+): (request: Request) => Promise<Response> {
+  const coreHandler = createElectricCoreHandler(options);
+
+  return async function handleRequest(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const plan = await coreHandler({
+      method: request.method,
+      url,
+      getHeader(lowerName) {
+        return request.headers.get(lowerName);
+      },
+      readBodyText() {
+        return request.text();
+      },
+      getSignal() {
+        return request.signal;
+      },
+      toWebRequest() {
+        return request;
+      },
+    });
+    return planToWebResponse(plan);
   };
 }
 
@@ -449,13 +544,13 @@ function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
   });
 }
 
-async function serveSubsetSnapshot(
-  request: Request,
+async function serveSubsetSnapshotPlan(
+  method: string,
   shape: ShapeInstance,
   shapeManager: ShapeManager,
   rawSubset: SubsetParams,
   sendCacheHeaders: boolean
-): Promise<Response> {
+): Promise<ElectricResponsePlan> {
   try {
     const { result } = await shapeManager.querySubsetSnapshot(shape, rawSubset);
     const snapshotMark = randomInt(1, 0x7fffffff);
@@ -482,7 +577,7 @@ async function serveSubsetSnapshot(
       },
     }));
 
-    const headers = buildShapeResponseHeaders({
+    const headers = buildShapeResponseHeadersRecord({
       handle: shape.handle,
       offset: shape.currentOffset,
       schemaJson: shape.currentSchemaJson,
@@ -490,19 +585,20 @@ async function serveSubsetSnapshot(
       isUpToDate: false,
       isInitialOffset: false,
       isSubset: true,
-      method: request.method,
+      method,
       sendCacheHeaders,
     });
 
-    return new Response(JSON.stringify({ metadata, data }), {
+    return {
       status: 200,
       headers,
-    });
+      body: { kind: "text", text: JSON.stringify({ metadata, data }) },
+    };
   } catch (err) {
     if (err instanceof ShapeValidationError) {
-      return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+      return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
     }
-    return jsonError(
+    return jsonErrorPlan(
       err instanceof Error ? err.message : "Invalid subset query",
       400,
       sendCacheHeaders
@@ -846,25 +942,26 @@ function extractSubsetParams(
   return subset;
 }
 
-async function serveLiveLongPoll(
-  request: Request,
+async function serveLiveLongPollPlan(
+  method: string,
+  signal: AbortSignal,
   shape: ShapeInstance,
   shapeManager: ShapeManager,
   parsedReq: ParsedShapeRequest,
   timeoutMs: number,
   sendCacheHeaders: boolean
-): Promise<Response> {
+): Promise<ElectricResponsePlan> {
   let immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
   if (!immediate) {
     const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-    return mustRefetchResponse(fresh.handle, sendCacheHeaders);
+    return mustRefetchPlan(fresh.handle, sendCacheHeaders);
   }
 
   if (immediate.rawJsonItems.length === 0) {
     const waitResult = await shape.waitForChanges(
       parsedReq.offset,
       shapeManager.isDraining ? 0 : timeoutMs,
-      request.signal
+      signal
     );
 
     if (waitResult === "invalidated" || shape.isInvalidated) {
@@ -875,31 +972,30 @@ async function serveLiveLongPoll(
       } catch {
         // Ignore
       }
-      return mustRefetchResponse(replacement, sendCacheHeaders);
+      return mustRefetchPlan(replacement, sendCacheHeaders);
     }
 
     if (waitResult === "aborted") {
-      return new Response(null, { status: 204, headers: baseCorsHeaders() });
+      return {
+        status: 204,
+        headers: baseCorsHeaders(),
+        body: { kind: "empty" },
+      };
     }
 
     immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!immediate) {
       const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-      return mustRefetchResponse(fresh.handle, sendCacheHeaders);
+      return mustRefetchPlan(fresh.handle, sendCacheHeaders);
     }
   }
 
   const noChanges = immediate.rawJsonItems.length === 0;
   const isUpToDate = !immediate.hasMore;
-  let trailingMessage: ShapeLogMessage | null = null;
+  let trailingJson: string | null = null;
   if (isUpToDate) {
     const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
-    trailingMessage = {
-      headers: {
-        control: "up-to-date",
-        global_last_seen_lsn: globalLsn,
-      },
-    };
+    trailingJson = `{"headers":{"control":"up-to-date","global_last_seen_lsn":${JSON.stringify(globalLsn)}}}`;
   }
 
   const nextCursor = computeNextLiveCursor(parsedReq.cursor, timeoutMs);
@@ -907,36 +1003,39 @@ async function serveLiveLongPoll(
     ? `"${shape.handle}:${parsedReq.offset}:${immediate.nextOffset}:${monotonicEtagNonce++}"`
     : `"${shape.handle}:${parsedReq.offset}:${immediate.nextOffset}"`;
 
-  const headers = buildShapeResponseHeaders({
+  const headers = buildShapeResponseHeadersRecord({
     handle: shape.handle,
     offset: immediate.nextOffset,
     isLive: true,
     isUpToDate,
     isInitialOffset: false,
     hasData: !noChanges,
-    method: request.method,
+    method,
     sendCacheHeaders,
     cursor: nextCursor,
   });
-  headers.set("etag", etag);
+  headers["etag"] = etag;
 
-  return buildRawJsonArrayResponse(
-    immediate.rawJsonItems,
-    trailingMessage,
-    200,
-    headers
-  );
+  return {
+    status: 200,
+    headers,
+    body: {
+      kind: "raw-json-array",
+      rawItems: immediate.rawJsonItems,
+      trailingJson,
+    },
+  };
 }
 
-function serveLiveSse(
-  request: Request,
+function serveLiveSsePlan(
+  signal: AbortSignal,
   shape: ShapeInstance,
   shapeManager: ShapeManager,
   parsedReq: ParsedShapeRequest,
   heartbeatIntervalMs: number,
   sseTimeoutMs: number,
   sendCacheHeaders: boolean
-): Response {
+): ElectricResponsePlan {
   let cursorOffset = parsedReq.offset;
   let closed = false;
   const abortController = new AbortController();
@@ -945,10 +1044,10 @@ function serveLiveSse(
     closed = true;
     abortController.abort();
   };
-  if (request.signal.aborted) {
+  if (signal.aborted) {
     onReqAbort();
   } else {
-    request.signal.addEventListener("abort", onReqAbort, { once: true });
+    signal.addEventListener("abort", onReqAbort, { once: true });
   }
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
@@ -957,9 +1056,6 @@ function serveLiveSse(
       shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn)
     );
     if (!parsed) return rawGlobal.toString(10);
-    // `@electric-sql/client` derives SSE offset from `${global_last_seen_lsn}_0`.
-    // When `opOffset > 0`, bump by 1 byte in LSN space so reconnects at `${lsn}_0`
-    // are strictly past all operations of `parsed.txOffset`.
     const minNeeded =
       parsed.opOffset > 0 ? parsed.txOffset + 1n : parsed.txOffset;
     const effective = rawGlobal > minNeeded ? rawGlobal : minNeeded;
@@ -1020,7 +1116,6 @@ function serveLiveSse(
           return;
         }
 
-        // Send initial up-to-date if no pending entries so fresh SSE streams establish LSN state
         const startedAt = Date.now();
         while (!closed && !abortController.signal.aborted) {
           const remainingSseLifetime = sseTimeoutMs - (Date.now() - startedAt);
@@ -1072,7 +1167,7 @@ function serveLiveSse(
         // Client disconnected
       } finally {
         closed = true;
-        request.signal.removeEventListener("abort", onReqAbort);
+        signal.removeEventListener("abort", onReqAbort);
         try {
           controller.close();
         } catch {
@@ -1083,11 +1178,11 @@ function serveLiveSse(
     cancel() {
       closed = true;
       abortController.abort();
-      request.signal.removeEventListener("abort", onReqAbort);
+      signal.removeEventListener("abort", onReqAbort);
     },
   });
 
-  const headers = buildShapeResponseHeaders({
+  const headers = buildShapeResponseHeadersRecord({
     handle: shape.handle,
     offset: shape.currentOffset,
     isLive: true,
@@ -1100,17 +1195,17 @@ function serveLiveSse(
     contentType: "text/event-stream",
   });
 
-  return new Response(stream, { status: 200, headers });
+  return { status: 200, headers, body: { kind: "sse", stream } };
 }
 
-function handleDeleteShape(
+function handleDeleteShapePlan(
   url: URL,
   shapeManager: ShapeManager,
   allowShapeDeletion: boolean,
   sendCacheHeaders: boolean
-): Response {
+): ElectricResponsePlan {
   if (!allowShapeDeletion) {
-    return jsonError("Shape deletion is disabled", 405, sendCacheHeaders);
+    return jsonErrorPlan("Shape deletion is disabled", 405, sendCacheHeaders);
   }
 
   const sp = url.searchParams;
@@ -1118,7 +1213,7 @@ function handleDeleteShape(
   const rawTable = sp.get("table") ?? undefined;
 
   if (!handle && !rawTable) {
-    return validationErrorResponse(
+    return validationErrorPlan(
       "handle",
       ["DELETE /v1/shape requires either 'handle' or 'table'"],
       sendCacheHeaders
@@ -1146,148 +1241,194 @@ function handleDeleteShape(
       };
     } catch (err) {
       if (err instanceof ShapeValidationError) {
-        return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+        return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
       }
-      return jsonError("Invalid request", 400, sendCacheHeaders);
+      return jsonErrorPlan("Invalid request", 400, sendCacheHeaders);
     }
   }
 
   if (definition && handle) {
     const active = shapeManager.getActiveShapeByDefinition(definition);
     if (active && active.handle !== handle) {
-      return jsonError(
+      return jsonErrorPlan(
         "The specified shape definition and handle do not match.",
         400,
         sendCacheHeaders
       );
     }
     if (!active && !shapeManager.getShapeByHandle(handle)) {
-      return jsonError("Shape not found", 404, sendCacheHeaders);
+      return jsonErrorPlan("Shape not found", 404, sendCacheHeaders);
     }
   } else if (definition && !handle) {
     const active = shapeManager.getActiveShapeByDefinition(definition);
     if (!active) {
-      return jsonError("Shape not found", 404, sendCacheHeaders);
+      return jsonErrorPlan("Shape not found", 404, sendCacheHeaders);
     }
   } else if (handle && !shapeManager.getShapeByHandle(handle)) {
-    return jsonError("Shape not found", 404, sendCacheHeaders);
+    return jsonErrorPlan("Shape not found", 404, sendCacheHeaders);
   }
 
   shapeManager.deleteShape({ handle, definition });
-  return new Response(null, { status: 202, headers: baseCorsHeaders() });
+  return {
+    status: 202,
+    headers: baseCorsHeaders(),
+    body: { kind: "empty" },
+  };
 }
 
-function mustRefetchResponse(
+const MUST_REFETCH_BODY_JSON = JSON.stringify([
+  { headers: { control: "must-refetch" } },
+]);
+
+function mustRefetchPlan(
   replacementHandle: string | null,
   sendCacheHeaders = true
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
-  if (sendCacheHeaders) {
-    const age = replacementHandle ? 60 : 1;
-    headers.set("cache-control", `public, max-age=${age}, must-revalidate`);
-  } else {
-    headers.set("cache-control", "max-age=0, private, must-revalidate");
-  }
+): ElectricResponsePlan {
+  const headers: Record<string, string> = {
+    ...BASE_CORS_HEADERS,
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": sendCacheHeaders
+      ? `public, max-age=${replacementHandle ? 60 : 1}, must-revalidate`
+      : "max-age=0, private, must-revalidate",
+  };
   if (replacementHandle) {
-    headers.set(SHAPE_HANDLE_HEADER, replacementHandle);
+    headers[SHAPE_HANDLE_HEADER] = replacementHandle;
   }
-  const body: ShapeLogMessage[] = [{ headers: { control: "must-refetch" } }];
-  return new Response(JSON.stringify(body), { status: 409, headers });
+  return {
+    status: 409,
+    headers,
+    body: { kind: "text", text: MUST_REFETCH_BODY_JSON },
+  };
 }
 
-function validationErrorResponse(
+function validationErrorPlan(
   field: string,
   reasons: string[],
   sendCacheHeaders = true
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
+): ElectricResponsePlan {
+  const headers: Record<string, string> = {
+    ...BASE_CORS_HEADERS,
+    "content-type": "application/json; charset=utf-8",
+  };
   if (sendCacheHeaders) {
-    headers.set("cache-control", "no-store");
-    headers.set("surrogate-control", "no-store");
+    headers["cache-control"] = "no-store";
+    headers["surrogate-control"] = "no-store";
   }
-  return new Response(
-    JSON.stringify({
-      message: "Invalid request",
-      errors: { [field]: reasons },
-    }),
-    { status: 400, headers }
-  );
-}
-
-function buildRawJsonArrayResponse(
-  rawItems: string[],
-  trailingMessage: ShapeLogMessage | null,
-  status: number,
-  headers: Headers
-): Response {
-  const trailingJson = trailingMessage ? JSON.stringify(trailingMessage) : null;
-  if (rawItems.length === 0) {
-    const body = trailingJson ? `[${trailingJson}]` : "[]";
-    return new Response(body, { status, headers });
-  }
-
-  // Fast synchronous assembly for modest chunks
-  if (rawItems.length <= 512) {
-    const joined = rawItems.join(",");
-    const body = trailingJson ? `[${joined},${trailingJson}]` : `[${joined}]`;
-    return new Response(body, { status, headers });
-  }
-
-  // Chunked UTF-8 streaming for large log slices so V8 never allocates one giant string
-  const SLICE_BATCH = 256;
-  let offset = 0;
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (offset === 0) {
-        const end = Math.min(SLICE_BATCH, rawItems.length);
-        const firstSlice = "[" + rawItems.slice(0, end).join(",");
-        offset = end;
-        if (offset >= rawItems.length) {
-          const suffix = trailingJson ? `,${trailingJson}]` : "]";
-          controller.enqueue(textEncoder.encode(firstSlice + suffix));
-          controller.close();
-        } else {
-          controller.enqueue(textEncoder.encode(firstSlice));
-        }
-        return;
-      }
-
-      if (offset < rawItems.length) {
-        const end = Math.min(offset + SLICE_BATCH, rawItems.length);
-        const sliceStr = "," + rawItems.slice(offset, end).join(",");
-        offset = end;
-        if (offset >= rawItems.length) {
-          const suffix = trailingJson ? `,${trailingJson}]` : "]";
-          controller.enqueue(textEncoder.encode(sliceStr + suffix));
-          controller.close();
-        } else {
-          controller.enqueue(textEncoder.encode(sliceStr));
-        }
-      }
+  return {
+    status: 400,
+    headers,
+    body: {
+      kind: "text",
+      text: JSON.stringify({
+        message: "Invalid request",
+        errors: { [field]: reasons },
+      }),
     },
-  });
-
-  return new Response(stream, { status, headers });
+  };
 }
 
-function jsonResponse(data: unknown, status: number): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
-  return new Response(JSON.stringify(data), { status, headers });
+function jsonPlan(data: unknown, status: number): ElectricResponsePlan {
+  return {
+    status,
+    headers: {
+      ...BASE_CORS_HEADERS,
+      "content-type": "application/json; charset=utf-8",
+    },
+    body: { kind: "text", text: JSON.stringify(data) },
+  };
 }
 
-function jsonError(
+function jsonErrorPlan(
   message: string,
   status: number,
   sendCacheHeaders = true
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
+): ElectricResponsePlan {
+  const headers: Record<string, string> = {
+    ...BASE_CORS_HEADERS,
+    "content-type": "application/json; charset=utf-8",
+  };
   if (sendCacheHeaders) {
-    headers.set("cache-control", "no-store");
-    headers.set("surrogate-control", "no-store");
+    headers["cache-control"] = "no-store";
+    headers["surrogate-control"] = "no-store";
   }
-  return new Response(JSON.stringify({ message }), { status, headers });
+  return {
+    status,
+    headers,
+    body: { kind: "text", text: JSON.stringify({ message }) },
+  };
+}
+
+function planToWebResponse(plan: ElectricResponsePlan): Response {
+  switch (plan.body.kind) {
+    case "web-response":
+      return plan.body.response;
+    case "empty":
+      return new Response(null, { status: plan.status, headers: plan.headers });
+    case "text":
+      return new Response(plan.body.text, {
+        status: plan.status,
+        headers: plan.headers,
+      });
+    case "sse":
+      return new Response(plan.body.stream, {
+        status: plan.status,
+        headers: plan.headers,
+      });
+    case "raw-json-array": {
+      const { rawItems, trailingJson } = plan.body;
+      if (rawItems.length === 0) {
+        const body = trailingJson ? `[${trailingJson}]` : "[]";
+        return new Response(body, {
+          status: plan.status,
+          headers: plan.headers,
+        });
+      }
+      if (rawItems.length <= 512) {
+        const joined = rawItems.join(",");
+        const body = trailingJson
+          ? `[${joined},${trailingJson}]`
+          : `[${joined}]`;
+        return new Response(body, {
+          status: plan.status,
+          headers: plan.headers,
+        });
+      }
+      const SLICE_BATCH = 256;
+      let offset = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset === 0) {
+            const end = Math.min(SLICE_BATCH, rawItems.length);
+            const firstSlice = "[" + rawItems.slice(0, end).join(",");
+            offset = end;
+            if (offset >= rawItems.length) {
+              const suffix = trailingJson ? `,${trailingJson}]` : "]";
+              controller.enqueue(textEncoder.encode(firstSlice + suffix));
+              controller.close();
+            } else {
+              controller.enqueue(textEncoder.encode(firstSlice));
+            }
+            return;
+          }
+
+          if (offset < rawItems.length) {
+            const end = Math.min(offset + SLICE_BATCH, rawItems.length);
+            const sliceStr = "," + rawItems.slice(offset, end).join(",");
+            offset = end;
+            if (offset >= rawItems.length) {
+              const suffix = trailingJson ? `,${trailingJson}]` : "]";
+              controller.enqueue(textEncoder.encode(sliceStr + suffix));
+              controller.close();
+            } else {
+              controller.enqueue(textEncoder.encode(sliceStr));
+            }
+          }
+        },
+      });
+      return new Response(stream, {
+        status: plan.status,
+        headers: plan.headers,
+      });
+    }
+  }
 }
