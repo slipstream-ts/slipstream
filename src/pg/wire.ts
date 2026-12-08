@@ -20,6 +20,7 @@ import type {
   CommittedTransaction,
   PgSnapshot,
   RelationColumn,
+  PgCollationInfo,
   RelationInfo,
   RowData,
   ShapeDefinition,
@@ -1884,10 +1885,12 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         t.typcategory AS typcategory,
         et.typname AS elem_type_name,
         et.typtype AS elem_typtype,
-        et.typnamespace AS elem_typnamespace
+        et.typnamespace AS elem_typnamespace,
+        to_jsonb(co) AS coll_json
       FROM pg_attribute a
       JOIN pg_type t ON t.oid = a.atttypid
       LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
+      LEFT JOIN pg_collation co ON co.oid = a.attcollation
       LEFT JOIN pg_index i
         ON i.indrelid = a.attrelid
         AND i.indisprimary = true
@@ -1899,6 +1902,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     `;
     const colRes = await client.query(colSql);
     const colRows = colRes[0]?.rows ?? [];
+    const defaultCollation = colRows.some((r) => r.coll_json)
+      ? await this.fetchDefaultCollation(client)
+      : undefined;
 
     let fallbackPkIndex = 0;
     const columns: RelationColumn[] = colRows.map((r) => {
@@ -1939,6 +1945,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         dimensions: dims,
         isBuiltinType,
       };
+      const collation = r.coll_json
+        ? collationFromCatalog(r.coll_json, defaultCollation)
+        : undefined;
+      if (collation) col.collation = collation;
       if (isKey) {
         col.pkIndex =
           r.pk_pos !== null && r.pk_pos !== undefined
@@ -2021,6 +2031,103 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       parent,
       children,
       columns,
+      ...(defaultCollation ? { defaultCollation } : {}),
     };
+  }
+
+  private defaultCollationCache?: Promise<PgCollationInfo | undefined>;
+
+  /** The database's default collation (what `COLLATE "default"` and text literals use). */
+  private fetchDefaultCollation(
+    client: PostgresWireClient
+  ): Promise<PgCollationInfo | undefined> {
+    this.defaultCollationCache ??= client
+      .query(
+        "SELECT to_jsonb(d) AS db_json FROM pg_database d WHERE d.datname = current_database()"
+      )
+      .then((res) => {
+        const json = res[0]?.rows[0]?.db_json;
+        return json ? databaseCollationFromCatalog(json) : undefined;
+      })
+      .catch(() => {
+        this.defaultCollationCache = undefined;
+        return undefined;
+      });
+    return this.defaultCollationCache;
+  }
+}
+
+/**
+ * Builds the evaluator's view of a collation from a `pg_database` / `pg_collation` row
+ * (as JSON, so the columns that differ between Postgres versions are all optional).
+ */
+function describeCollation(
+  provider: string | undefined,
+  collate: string | undefined,
+  ctype: string | undefined,
+  locale: string | undefined,
+  deterministic: boolean,
+  name: string
+): PgCollationInfo {
+  const isCLocale = (l: string | undefined) => l === "C" || l === "POSIX";
+  if (provider === "b") {
+    // PG17+ builtin provider: "C" (byte order, ASCII case) or "C.UTF-8" / "PG_UNICODE_FAST"
+    // (code point order, Unicode case mapping).
+    return { name, byteOrder: true, asciiCase: isCLocale(locale), deterministic };
+  }
+  if (provider === "i") {
+    return { name, byteOrder: false, asciiCase: false, deterministic };
+  }
+  return {
+    name,
+    byteOrder: isCLocale(collate),
+    asciiCase: isCLocale(ctype),
+    deterministic,
+  };
+}
+
+export function databaseCollationFromCatalog(json: string): PgCollationInfo | undefined {
+  try {
+    const d = JSON.parse(json) as Record<string, unknown>;
+    const str = (k: string) => (typeof d[k] === "string" ? (d[k] as string) : undefined);
+    const provider = str("datlocprovider") ?? "c";
+    const locale = str("datlocale") ?? str("daticulocale");
+    const collate = str("datcollate");
+    return describeCollation(
+      provider,
+      collate,
+      str("datctype"),
+      locale,
+      true,
+      provider === "c" ? (collate ?? "default") : (locale ?? collate ?? "default")
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+export function collationFromCatalog(
+  json: string,
+  databaseDefault: PgCollationInfo | undefined
+): PgCollationInfo | undefined {
+  try {
+    const c = JSON.parse(json) as Record<string, unknown>;
+    const str = (k: string) => (typeof c[k] === "string" ? (c[k] as string) : undefined);
+    const name = str("collname") ?? "default";
+    const provider = str("collprovider");
+    if (name === "default" || provider === "d") return databaseDefault;
+    if (name === "C" || name === "POSIX") {
+      return { name, byteOrder: true, asciiCase: true, deterministic: true };
+    }
+    return describeCollation(
+      provider,
+      str("collcollate"),
+      str("collctype"),
+      str("colllocale") ?? str("colliculocale"),
+      c.collisdeterministic !== false,
+      name
+    );
+  } catch {
+    return undefined;
   }
 }

@@ -29,7 +29,7 @@ import {
   evaluateSubsetInMemory,
   normalizeAndValidateSubset,
 } from "../where/subset.ts";
-import { buildRowKey, computeShapeKey } from "./key.ts";
+import { ShapeValidationError, buildRowKey, computeShapeKey } from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
 import { ShapeInstance } from "./shape-instance.ts";
 
@@ -342,6 +342,12 @@ export class ShapeManager {
         throw new Error(
           `Relation "${def.schema}"."${def.table}" does not exist`
         );
+      }
+      // Reject before touching the publication: a clause whose rows depend on a collation the
+      // evaluator can't reproduce would silently diverge from Postgres (#17).
+      const collationProblems = parsedFilter?.collationProblems(preFetchedRel) ?? [];
+      if (collationProblems.length > 0) {
+        throw new ShapeValidationError("where", collationProblems);
       }
       await this.publicationManager.addShape(handle, {
         schema: preFetchedRel.schema,
@@ -875,7 +881,9 @@ export class ShapeManager {
       return;
     }
 
-    const eqMap = instance.whereFilter.extractStaticEqualities();
+    const eqMap = instance.whereFilter.extractStaticEqualities(
+      instance.currentRelation
+    );
     if (eqMap.size === 0) {
       bucket.complexFiltered.add(instance);
       return;

@@ -58,15 +58,10 @@ async function cCollationDatabaseUrl(): Promise<string> {
 
 /**
  * Operator families with known, tracked divergences from Postgres. Set FUZZ_WHERE_ALL=1 to
- * include them (e.g. when working on the evaluator).
+ * include them (e.g. when working on the evaluator). Empty since #17 was fixed; add a flag
+ * here (with an issue link) if a new divergence has to be parked.
  */
-// Tracked in https://github.com/WattsBros/electric-ts/issues/17
-export const KNOWN_DIVERGENCES: Partial<GenFeatures> = {
-  integerDivision: false,
-  floatSpecials: false,
-  hugeIntegers: false,
-  numericArithmetic: false,
-};
+export const KNOWN_DIVERGENCES: Partial<GenFeatures> = {};
 
 /** FUZZ_WHERE_ENABLE=unicodeText,hugeIntegers turns individual known divergences back on. */
 const enabled = new Set((process.env.FUZZ_WHERE_ENABLE ?? "").split(",").filter(Boolean));
@@ -118,6 +113,7 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
     const clauseRng = rng.fork("clauses");
     let compared = 0;
     let pgRejected = 0;
+    let collationRejected = 0;
     const failures: string[] = [];
 
     for (let i = 0; i < iterations && failures.length < 10; i++) {
@@ -134,6 +130,13 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
       let actual: Set<string>;
       try {
         const filter = compileWhereClause(clause.electric, clause.params);
+        // Shapes whose result depends on a collation the evaluator can't reproduce are
+        // rejected with a 400 at creation, so they never get evaluated.
+        if (filter.collationProblems(relation).length > 0) {
+          collationRejected++;
+          compared--;
+          continue;
+        }
         actual = new Set(rows.filter((row) => filter.evaluate(row, relation)).map((r) => r.id!));
       } catch (err) {
         failures.push(
@@ -152,7 +155,7 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
     }
 
     console.log(
-      `[where-differential] compared=${compared} pgRejected=${pgRejected} failures=${failures.length}`
+      `[where-differential] compared=${compared} pgRejected=${pgRejected} collationRejected=${collationRejected} failures=${failures.length}`
     );
     assert.ok(compared > iterations * 0.3, `too few comparable clauses (${compared}/${iterations}); generator is producing mostly invalid SQL`);
     assert.equal(failures.length, 0, `FUZZ_SEED=${seed}\n${failures.join("\n\n")}`);

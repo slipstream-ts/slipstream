@@ -34,7 +34,15 @@ export interface SubquerySpec {
 }
 
 export type WhereAst =
-  | { kind: "literal"; value: string | number | bigint | boolean | null }
+  | {
+      kind: "literal";
+      value: string | number | bigint | boolean | null;
+      /**
+       * Source text of a numeric-typed constant (`1.50`, `1e3`, or an integer too large for
+       * int8). Postgres types these as `numeric`, so the evaluator does exact decimal math.
+       */
+      numericText?: string;
+    }
   | { kind: "param"; index: number }
   | { kind: "column"; name: string; qualifier?: string }
   | { kind: "row_tuple"; elements: WhereAst[] }
@@ -589,9 +597,12 @@ class Parser {
         if (Number.isSafeInteger(asNum)) {
           return { kind: "literal", value: asNum };
         }
-        return { kind: "literal", value: BigInt(tok.value) };
+        const big = BigInt(tok.value);
+        return big <= 9223372036854775807n
+          ? { kind: "literal", value: big }
+          : { kind: "literal", value: big, numericText: tok.value };
       }
-      return { kind: "literal", value: Number(tok.value) };
+      return { kind: "literal", value: Number(tok.value), numericText: tok.value };
     }
 
     if (tok.type === "PARAM") {
