@@ -33,23 +33,9 @@ import type {
   ShapeDefinition,
   SnapshotProvider,
 } from "../src/types.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
-const PG_SUPER_URL =
-  process.env.DATABASE_URL ??
-  "postgresql://postgres:password@127.0.0.1:5432/electric";
-
-async function checkPostgresReachable(): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const sock = net.createConnection({ host: "127.0.0.1", port: 5432 });
-    const done = (ok: boolean) => {
-      sock.destroy();
-      resolve(ok);
-    };
-    sock.setTimeout(600, () => done(false));
-    sock.once("connect", () => done(true));
-    sock.once("error", () => done(false));
-  });
-}
+const PG_SUPER_URL = LIVE_PG_URL;
 
 function generateSelfSignedCert(): { key: string; cert: string } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-tls-test-"));
@@ -455,7 +441,7 @@ describe("3. Per-Shape Fault Isolation in ShapeManager", () => {
   });
 });
 
-const pgAvailable = await checkPostgresReachable();
+const pgAvailable = await probeLivePostgres();
 
 describe(
   "4. Live PostgreSQL Portal Batch Streaming & WorkerSnapshotProvider",
