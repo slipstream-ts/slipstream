@@ -265,31 +265,96 @@ function pushOrderPreservingFloat64(out: number[], num: number): void {
   }
 }
 
-function pushOrderPreservingInt64TieBreak(
+function encodePositiveRealAtLeastOne(
+  out: number[],
+  intPart: bigint,
+  fracPart: number
+): void {
+  const magBytes: number[] = [];
+  let rem = intPart;
+  while (rem > 0n) {
+    magBytes.push(Number(rem & 0xffn));
+    rem >>= 8n;
+  }
+  magBytes.reverse();
+  const len = magBytes.length;
+  if (len < 0xff) {
+    out.push(len);
+  } else {
+    out.push(
+      0xff,
+      (len >>> 24) & 0xff,
+      (len >>> 16) & 0xff,
+      (len >>> 8) & 0xff,
+      len & 0xff
+    );
+  }
+  for (let i = 0; i < len; i++) {
+    out.push(magBytes[i]!);
+  }
+  pushOrderPreservingFloat64(out, fracPart);
+}
+
+/**
+ * Prefix-free arbitrary-precision `(number | bigint)` real-line encoder matching
+ * `compareNumbersOrBigInts` across `-Infinity`, arbitrary-width negative `BigInt`s
+ * (`< -2^63`), floats `<= -1`, sub-unit floats `(-1, 1)`, floats `>= 1`,
+ * arbitrary-width positive `BigInt`s (`> 2^63`), `+Infinity`, and `NaN`.
+ */
+function pushOrderPreservingNumericValue(
   out: number[],
   val: number | bigint
 ): void {
-  let bi: bigint | null = null;
-  if (typeof val === "bigint") {
-    bi = val;
-  } else if (
-    Number.isInteger(val) &&
-    val >= -9223372036854775808 &&
-    val < 9223372036854775808
-  ) {
-    bi = BigInt(val);
-  }
-  if (bi === null) {
-    out.push(0x00, 0, 0, 0, 0, 0, 0, 0, 0);
+  if (typeof val === "number") {
+    if (Number.isNaN(val)) {
+      out.push(0x05);
+      return;
+    }
+    if (val === Number.POSITIVE_INFINITY) {
+      out.push(0x04);
+      return;
+    }
+    if (val === Number.NEGATIVE_INFINITY) {
+      out.push(0x00);
+      return;
+    }
+    if (val > -1 && val < 1) {
+      out.push(0x02);
+      pushOrderPreservingFloat64(out, val);
+      return;
+    }
+    if (val >= 1) {
+      const trunc = Math.trunc(val);
+      out.push(0x03);
+      encodePositiveRealAtLeastOne(out, BigInt(trunc), val - trunc);
+      return;
+    }
+    const absVal = -val;
+    const absTrunc = Math.trunc(absVal);
+    out.push(0x01);
+    const mag: number[] = [];
+    encodePositiveRealAtLeastOne(mag, BigInt(absTrunc), absVal - absTrunc);
+    for (let i = 0; i < mag.length; i++) {
+      out.push(mag[i]! ^ 0xff);
+    }
     return;
   }
-  const min64 = -(1n << 63n);
-  const max64 = (1n << 63n) - 1n;
-  const clamped = bi < min64 ? min64 : bi > max64 ? max64 : bi;
-  const biased = clamped + (1n << 63n);
+
+  if (val === 0n) {
+    out.push(0x02);
+    pushOrderPreservingFloat64(out, 0);
+    return;
+  }
+  if (val >= 1n) {
+    out.push(0x03);
+    encodePositiveRealAtLeastOne(out, val, 0);
+    return;
+  }
   out.push(0x01);
-  for (let shift = 56n; shift >= 0n; shift -= 8n) {
-    out.push(Number((biased >> shift) & 0xffn));
+  const mag: number[] = [];
+  encodePositiveRealAtLeastOne(mag, -val, 0);
+  for (let i = 0; i < mag.length; i++) {
+    out.push(mag[i]! ^ 0xff);
   }
 }
 
@@ -402,8 +467,7 @@ function encodeNonNullValuePrefixFree(
   }
   if (typeof val === "number" || typeof val === "bigint") {
     out.push(0x20);
-    pushOrderPreservingFloat64(out, Number(val));
-    pushOrderPreservingInt64TieBreak(out, val);
+    pushOrderPreservingNumericValue(out, val);
     return;
   }
   if (val instanceof Date) {

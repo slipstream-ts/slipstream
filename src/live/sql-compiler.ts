@@ -469,7 +469,7 @@ function createSqliteOperatorBackend(
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
       const id = ++opCounter;
-      planRecorder.tokens.push(`TK${id}:sk4`);
+      planRecorder.tokens.push(`TK${id}:sk5`);
       planRecorder.usesTopK = true;
       return createSqliteTopKOperator(
         binding.store,
@@ -751,7 +751,7 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
-    planSignature: `v4:${planRecorder.tokens.join(";")}`,
+    planSignature: `v5:${planRecorder.tokens.join(";")}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,

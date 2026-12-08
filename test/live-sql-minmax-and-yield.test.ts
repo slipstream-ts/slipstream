@@ -1354,7 +1354,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
         manager2
           .getIvmStore()
           .getQueryState(origHandle)
-          ?.planSignature?.includes("TK1:sk4")
+          ?.planSignature?.includes("TK1:sk5")
       );
 
       await manager2.applyTransaction({
@@ -1379,6 +1379,92 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       manager2.close();
       store2.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("orders arbitrary-precision BigInt extrema beyond the signed int64 range exactly", async () => {
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: {
+        async getRelationInfo(_s, t) {
+          return t === "readings" ? readingsRel : null;
+        },
+        async queryTableSnapshot() {
+          return {
+            relation: readingsRel,
+            lsn: 10n,
+            rows: [
+              {
+                id: 1,
+                sensor_id: 1,
+                score: 1,
+                big_seq: "9223372036854775807",
+                label: "a",
+                active: true,
+              },
+              {
+                id: 2,
+                sensor_id: 1,
+                score: 2,
+                big_seq: "9223372036854775807",
+                label: "b",
+                active: true,
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    try {
+      const sql = `SELECT
+        MIN(CASE WHEN id = 1 THEN 9223372036854775809 ELSE 9223372036854775810 END) AS pos_min,
+        MAX(CASE WHEN id = 1 THEN 9223372036854775809 ELSE 9223372036854775810 END) AS pos_max,
+        MIN(CASE WHEN id = 1 THEN -9223372036854775809 ELSE -9223372036854775810 END) AS neg_min,
+        MAX(CASE WHEN id = 1 THEN -9223372036854775809 ELSE -9223372036854775810 END) AS neg_max
+      FROM readings`;
+      const { instance } = await manager.getOrCreateQuery({ sql });
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        {
+          pos_min: "9223372036854775809",
+          pos_max: "9223372036854775810",
+          neg_min: "-9223372036854775810",
+          neg_max: "-9223372036854775809",
+        },
+      ]);
+
+      // Delete row 2 -> `pos_max` demotes to `9223372036854775809` and `neg_min` promotes to `-9223372036854775809`!
+      await manager.applyTransaction({
+        xid: 15,
+        lsn: 15n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "delete",
+            relation: readingsRel,
+            oldRow: {
+              id: 2,
+              sensor_id: 1,
+              score: 2,
+              big_seq: "9223372036854775807",
+              label: "b",
+              active: true,
+            },
+            keyRow: null,
+          },
+        ],
+      });
+
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        {
+          pos_min: "9223372036854775809",
+          pos_max: "9223372036854775809",
+          neg_min: "-9223372036854775809",
+          neg_max: "-9223372036854775809",
+        },
+      ]);
+    } finally {
+      manager.close();
     }
   });
 });
