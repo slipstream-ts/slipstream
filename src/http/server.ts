@@ -6,7 +6,11 @@ import http from "node:http";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { ShapeManager } from "../engine/shape-manager.ts";
-import { BASE_CORS_HEADERS } from "./headers.ts";
+import {
+  BASE_CORS_HEADERS,
+  baseCorsHeaders,
+  parseCorsOrigins,
+} from "./headers.ts";
 import {
   PublicationManager,
 } from "../pg/publication-manager.ts";
@@ -29,6 +33,12 @@ import {
   createElectricHttpHandler,
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
+import {
+  loadElectricAuthFile,
+  normalizeElectricAuth,
+  type ElectricAuthConfig,
+  type NormalizedElectricAuth,
+} from "./auth.ts";
 
 export interface ElectricServerConfig {
   port?: number;
@@ -66,6 +76,9 @@ export interface ElectricServerConfig {
   autoCompactKeepTail?: number;
   shapeTtlMs?: number;
   maxShapes?: number;
+  auth?: ElectricAuthConfig;
+  authFile?: string;
+  corsOrigin?: string | readonly string[];
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
   /**
    * How long `stop()` waits for in-flight HTTP requests to finish after waking live
@@ -245,6 +258,15 @@ export async function startElectricServer(
     });
   }
 
+  // Set by stop() on the listening server; health checks report it.
+  let draining = false;
+
+  const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
+    ? normalizeElectricAuth(config.auth)
+    : config.authFile
+      ? await loadElectricAuthFile(config.authFile)
+      : undefined;
+
   const handlerOptions: ElectricHttpHandlerOptions = {
     shapeManager,
     defaultPageSize: config.defaultPageSize,
@@ -256,7 +278,9 @@ export async function startElectricServer(
     allowShapeDeletion: config.allowShapeDeletion,
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
-    isHealthy: () => replicationConnected,
+    isHealthy: () => replicationConnected && !draining,
+    auth: resolvedAuth,
+    corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
   };
 
@@ -299,10 +323,20 @@ export async function startElectricServer(
 
   const gzipAsync = promisify(zlib.gzip);
   const defaultOrigin = `http://${hostname}:${requestedPort}`;
+  const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
+  // Without an origin allowlist every response shares the frozen wildcard headers.
+  const corsHeadersFor = (
+    req: http.IncomingMessage
+  ): Readonly<Record<string, string>> =>
+    allowedCorsOrigins
+      ? baseCorsHeaders(
+          typeof req.headers.origin === "string" ? req.headers.origin : null,
+          allowedCorsOrigins
+        )
+      : BASE_CORS_HEADERS;
 
   const activeSockets = new Set<import("node:net").Socket>();
   const inFlight = new Set<http.ServerResponse>();
-  let draining = false;
   let onRequestDone: (() => void) | null = null;
   const nodeServer = http.createServer(async (req, res) => {
     inFlight.add(res);
@@ -316,7 +350,7 @@ export async function startElectricServer(
       const body = '{"message":"Server is shutting down, retry shortly"}';
       res.shouldKeepAlive = false;
       res.writeHead(503, {
-        ...BASE_CORS_HEADERS,
+        ...corsHeadersFor(req),
         connection: "close",
         "retry-after": "1",
         "cache-control": "no-store",
@@ -338,11 +372,12 @@ export async function startElectricServer(
 
       // Zero-allocation fast paths for CORS preflight & health probes
       if (method === "OPTIONS") {
-        res.writeHead(204, BASE_CORS_HEADERS);
+        res.writeHead(204, corsHeadersFor(req));
         res.end();
         return;
       }
       if (
+        !resolvedAuth?.onRequest &&
         method === "GET" &&
         (rawUrl === "/v1/health" || rawUrl.startsWith("/v1/health?"))
       ) {
@@ -352,7 +387,7 @@ export async function startElectricServer(
             ? '{"status":"active"}'
             : '{"status":"starting"}';
         res.writeHead(replicationConnected && !draining ? 200 : 503, {
-          ...BASE_CORS_HEADERS,
+          ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(body.length),
         });
@@ -387,7 +422,7 @@ export async function startElectricServer(
       const sendPayloadTooLarge = () => {
         const payload = JSON.stringify({ error: "Payload too large" });
         res.writeHead(413, {
-          ...BASE_CORS_HEADERS,
+          ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(Buffer.byteLength(payload)),
         });
@@ -431,7 +466,7 @@ export async function startElectricServer(
 
       // Pre-read POST body before invoking `authorizeRequest` if needed so `toWebRequest()` stays synchronous
       if (
-        config.authorizeRequest &&
+        (config.authorizeRequest || resolvedAuth) &&
         method !== "GET" &&
         method !== "HEAD" &&
         method !== "DELETE"
@@ -715,7 +750,7 @@ async function sendBufferedText(
   const rawBuf = Buffer.from(text, "utf8");
   const contentType = headers["content-type"] ?? "";
   if (status === 200 && contentType.includes("application/json")) {
-    headers["vary"] = "Accept-Encoding";
+    addVaryAcceptEncoding(headers);
     const acceptEnc = String(req.headers["accept-encoding"] ?? "");
     if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
       const compressed = await gzipAsyncFn(rawBuf, { level: 4 });
@@ -765,7 +800,7 @@ async function streamLargeRawJsonArray(
   trailingJson: string | null,
   useGzip: boolean
 ): Promise<void> {
-  headers["vary"] = "Accept-Encoding";
+  addVaryAcceptEncoding(headers);
   if (useGzip) {
     headers["content-encoding"] = "gzip";
   }
@@ -986,4 +1021,14 @@ function logSlotReset(reason: string, droppedShapes: number): void {
       droppedShapes,
     })
   );
+}
+
+/** Adds `Accept-Encoding` to `Vary` without dropping a value such as `Origin`. */
+function addVaryAcceptEncoding(headers: Record<string, string>): void {
+  const existing = headers["vary"];
+  if (!existing) {
+    headers["vary"] = "Accept-Encoding";
+  } else if (!existing.toLowerCase().includes("accept-encoding")) {
+    headers["vary"] = `${existing}, Accept-Encoding`;
+  }
 }

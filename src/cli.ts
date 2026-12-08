@@ -6,6 +6,10 @@
 import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  discoverAuthFilePath,
+  loadElectricAuthFile,
+} from "./http/auth.ts";
 import { startElectricServer } from "./http/server.ts";
 
 function isWritableDir(dir: string): boolean {
@@ -29,10 +33,23 @@ function resolveSqlitePath(): string {
   return path.join(storageDir, "shapes.sqlite");
 }
 
+function parseAuthCliArg(argv: string[]): string | undefined {
+  for (let i = 2; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--auth" && i + 1 < argv.length) {
+      return argv[i + 1]!;
+    }
+    if (arg.startsWith("--auth=")) {
+      return arg.slice("--auth=".length);
+    }
+  }
+  return undefined;
+}
+
 async function main(): Promise<void> {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
-      `Usage: electric-ts\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_INSECURE=true)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP port (default: 3000)`
+      `Usage: electric-ts [--auth <file>]\n\nOptions:\n  --auth <file>            Path to auth/scoping module (auto-discovers electric.auth.ts)\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_AUTH            Optional path to auth module (or auto-discovers electric.auth.ts)\n  ELECTRIC_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_AUTH or ELECTRIC_INSECURE=true)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP port (default: 3000)`
     );
     process.exit(0);
   }
@@ -51,6 +68,18 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  const rawAuthEnv = process.env.ELECTRIC_AUTH?.trim();
+  const authDisabled =
+    rawAuthEnv === "false" || rawAuthEnv === "0" || rawAuthEnv === "none";
+  const explicitAuthArg =
+    parseAuthCliArg(process.argv) ?? (authDisabled ? undefined : rawAuthEnv);
+  const authFilePath = authDisabled
+    ? null
+    : discoverAuthFilePath(explicitAuthArg);
+  const loadedAuth = authFilePath
+    ? await loadElectricAuthFile(authFilePath)
+    : undefined;
+
   const insecure =
     process.env.ELECTRIC_INSECURE === "true" ||
     process.env.ELECTRIC_INSECURE === "1";
@@ -64,9 +93,9 @@ async function main(): Promise<void> {
       })
     );
   }
-  if (!secret && !insecure) {
+  if (!secret && !insecure && !loadedAuth) {
     console.error(
-      "Error: ELECTRIC_SECRET is required in production (or set ELECTRIC_INSECURE=true for local development)."
+      "Error: Provide an `electric.auth.ts` file (`ELECTRIC_AUTH`), set `ELECTRIC_SECRET`, or set `ELECTRIC_INSECURE=true` for local development."
     );
     process.exit(1);
   }
@@ -96,6 +125,8 @@ async function main(): Promise<void> {
       ? Number(process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS)
       : undefined,
     secret,
+    auth: loadedAuth,
+    corsOrigin: process.env.ELECTRIC_CORS_ORIGIN,
     slotName,
     publicationName,
     createSlotIfMissing: true,
@@ -109,6 +140,7 @@ async function main(): Promise<void> {
       sqlitePath,
       slotName,
       publicationName,
+      ...(authFilePath ? { authFile: authFilePath } : {}),
     })
   );
 

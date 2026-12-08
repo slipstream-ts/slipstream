@@ -57,12 +57,105 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 
 ---
 
+## In-Process Auth & Row Scoping (`electric.auth.ts`)
+
+Normally with ElectricSQL, you have to deploy a separate backend API proxy to verify user tokens and inject row-level `where` filters before forwarding requests to Electric.
+
+With `electric-ts`, you can skip the extra server and drop an optional **`electric.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
+- **Auto-discovered on boot** (or specify a path via `ELECTRIC_AUTH=./path/to/auth.ts` or `electric-ts --auth ./path/to/auth.ts`; set `ELECTRIC_AUTH=false` to disable).
+- **`ELECTRIC_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
+- **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `ELECTRIC_SECRET` or `onDelete` allows them.
+
+### 1. Server: `electric.auth.ts` (e.g. with Clerk)
+
+Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-auth`, etc.) and export `defineAuth(...)`:
+
+```ts
+// electric.auth.ts
+import { verifyToken } from "@clerk/backend";
+import { defineAuth } from "./src/index.ts";
+
+export default defineAuth(async ({ request, shape }) => {
+  const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+  if (!token) return Response.json({ error: "Missing token" }, { status: 401 });
+
+  const session = await verifyToken(token, {
+    secretKey: process.env.CLERK_SECRET_KEY!,
+  }).catch(() => null);
+  if (!session?.sub) return Response.json({ error: "Invalid token" }, { status: 401 });
+
+  if (shape.table === "todos") {
+    return {
+      // Appends `(client_where) AND (user_id = $N)` and shifts $1..$n automatically
+      andWhere: { sql: "user_id = $1", params: [session.sub] },
+      // Optional: restrict visible columns (PK columns are always preserved)
+      columns: ["id", "user_id", "title", "done"],
+    };
+  }
+
+  return Response.json({ error: "Forbidden table" }, { status: 403 });
+});
+```
+
+### 2. Client: Connect `@electric-sql/client` Directly
+
+Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL with a dynamic `Authorization` header:
+
+```ts
+import { ShapeStream } from "@electric-sql/client";
+
+const stream = new ShapeStream({
+  url: "https://your-electric-ts.up.railway.app/v1/shape",
+  params: {
+    table: "todos",
+    where: "done = $1",   // Optional client filter — safely ANDed with auth's `andWhere`
+    params: { "1": "false" },
+  },
+  headers: {
+    Authorization: async () => `Bearer ${await window.Clerk.session.getToken()}`,
+  },
+});
+```
+
+### 3. Auth Return Values & Lifecycle Hooks
+
+Your `shape(ctx)` function receives `{ request, url, method, shape, subset, hasValidSecret }` and can return:
+- **`Response`** — custom HTTP response (e.g. `401` / `403` / `429`), with CORS headers added automatically if omitted.
+- **`false`** — shorthand for `403 Forbidden`.
+- **`void` / `true`** — allow the client's requested shape unchanged.
+- **`{ schema?, table?, where?, params?, andWhere?, columns?, replica?, cache?, headers? }`** — rewrite or scope the shape before `ShapeManager` resolves it:
+  - Use **`andWhere: { sql, params }`** to enforce a tenant filter while still letting the client pass its own `where` filter.
+  - Use **`where` + `params`** to ignore and replace any client-supplied `where` clause completely.
+  - Use **`cache: "public"`** for public/shared tables to emit upstream Electric's CDN-friendly `Cache-Control: public, max-age=..., stale-while-revalidate=...` headers (defaults to `"private"`).
+
+Need custom HTTP routes (e.g. webhooks) or custom `DELETE /v1/shape` auth? Pass a config object to `defineAuth`:
+
+```ts
+export default defineAuth({
+  async onRequest(request) {
+    if (new URL(request.url).pathname === "/v1/whoami") {
+      return Response.json({ ok: true });
+    }
+  },
+  async shape({ request, shape }) {
+    // ...authorize & scope GET / POST /v1/shape
+  },
+  async onDelete({ request, handle, shape, hasValidSecret }) {
+    return hasValidSecret; // Return true to allow DELETE /v1/shape, false for 403
+  },
+});
+```
+
+---
+
 ## Environment Variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
-| `ELECTRIC_SECRET` | *(required in prod)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
+| `ELECTRIC_AUTH` | `electric.auth.ts` | Optional path to in-process auth/scoping module |
+| `ELECTRIC_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
+| `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP listen port |
@@ -88,7 +181,7 @@ npm run typecheck     # Strict tsc --noEmit
 # role the permission tests use, and checks wal_level. Safe to re-run.
 npm run test:setup
 
-npm test              # Node 24 test suite (59 tests)
+npm test              # Node 24 test suite
 npm run test:bun      # Bun test suite
 ```
 

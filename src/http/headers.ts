@@ -33,8 +33,38 @@ export const BASE_CORS_HEADERS: Readonly<Record<string, string>> = Object.freeze
   }
 );
 
-export function baseCorsHeaders(): Record<string, string> {
-  return { ...BASE_CORS_HEADERS };
+export function parseCorsOrigins(
+  input?: string | readonly string[]
+): string[] | undefined {
+  if (!input) return undefined;
+  const list = (typeof input === "string" ? input.split(",") : input)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (list.length === 0 || list.includes("*")) return undefined;
+  return list;
+}
+
+/**
+ * CORS headers for one response. Without an origin allowlist this is a copy of
+ * `BASE_CORS_HEADERS` (`*`). With one, the request's origin is echoed back only
+ * when it is on the list, and the response varies by `Origin`.
+ */
+export function baseCorsHeaders(
+  requestOrigin?: string | null,
+  allowedOrigins?: readonly string[]
+): Record<string, string> {
+  if (!allowedOrigins || allowedOrigins.length === 0) {
+    return { ...BASE_CORS_HEADERS };
+  }
+
+  const base: Record<string, string> = { ...BASE_CORS_HEADERS };
+  delete base["access-control-allow-origin"];
+  base["vary"] = "Origin";
+  if (requestOrigin && allowedOrigins.includes(requestOrigin)) {
+    base["access-control-allow-origin"] = requestOrigin;
+    base["access-control-allow-credentials"] = "true";
+  }
+  return base;
 }
 
 /**
