@@ -857,20 +857,39 @@ export function createElectricHttpHandler(
 
   return async function handleRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    // The handler reads a POST body itself, and a body can be read only once. Hooks
+    // get their own copy, so `await request.json()` works in a hook the same way
+    // here as it does behind the node:http server (which buffers the body).
+    const hasBody = request.body !== null;
+    let bodyText: string | undefined;
+    let hookRequest: Request | undefined;
     const plan = await coreHandler({
       method: request.method,
       url,
       getHeader(lowerName) {
         return request.headers.get(lowerName);
       },
-      readBodyText() {
-        return request.text();
+      async readBodyText() {
+        if (bodyText === undefined) bodyText = await request.text();
+        return bodyText;
       },
       getSignal() {
         return request.signal;
       },
       toWebRequest() {
-        return request;
+        if (!hasBody) return request;
+        if (!hookRequest) {
+          hookRequest =
+            bodyText === undefined
+              ? request.clone()
+              : new Request(request.url, {
+                  method: request.method,
+                  headers: request.headers,
+                  body: bodyText,
+                  signal: request.signal,
+                });
+        }
+        return hookRequest;
       },
     });
     return planToWebResponse(plan);
