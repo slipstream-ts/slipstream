@@ -20,6 +20,7 @@ import {
   canonicalRoutingKey,
   castArrayTyped,
   readUnknownArray,
+  rowFieldDomains,
   castTyped,
   coerceResult,
   compareTyped,
@@ -747,7 +748,10 @@ function evalExpr(
       const lNull = l === null || l === undefined;
       const rNull = r === null || r === undefined;
       let same: boolean;
-      if (lNull && rNull) {
+      const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
+      if (rowDomains && Array.isArray(l) && Array.isArray(r)) {
+        same = rowsNotDistinct(l, r, rowDomains);
+      } else if (lNull && rNull) {
         same = true;
       } else if (lNull || rNull) {
         same = false;
@@ -803,6 +807,25 @@ function evalExpr(
       );
       if (l === null || l === undefined || r === null || r === undefined) {
         return null;
+      }
+
+      if (ast.left.kind === "row_tuple" && Array.isArray(l) && Array.isArray(r)) {
+        const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
+        if (rowDomains) {
+          switch (ast.op) {
+            case "=":
+              return rowEquals(l, r, rowDomains);
+            case "!=": {
+              const eq = rowEquals(l, r, rowDomains);
+              return eq === null ? null : !eq;
+            }
+            case "<":
+            case "<=":
+            case ">":
+            case ">=":
+              return rowOrder(ast.op, l, r, rowDomains);
+          }
+        }
       }
 
       switch (ast.op) {
@@ -879,9 +902,12 @@ function evalExpr(
       if (leftVal === null || leftVal === undefined) return null;
 
       // The precompiled list holds raw literal values; array comparisons need each item
-      // normalised to the common element type first, so they take the general path below.
+      // normalised to the common element type first, and row comparisons go field by
+      // field (a NULL field makes them unknown), so both take the general path below.
       const staticIn =
-        inElem === undefined ? precompiled?.inListByNode.get(ast) : undefined;
+        inElem === undefined && ast.expr.kind !== "row_tuple"
+          ? precompiled?.inListByNode.get(ast)
+          : undefined;
       if (staticIn !== undefined) {
         // The hash-set shortcuts only hold where equality is plain value equality:
         // text in a number domain compares numerically ('1.0' = '1'), and float4
@@ -926,6 +952,14 @@ function evalExpr(
         );
         if (itemVal === null || itemVal === undefined) {
           sawNull = true;
+          continue;
+        }
+        const rowDomains = rowFieldDomains(ast.expr, ast.list[idx]!, colMap);
+        if (rowDomains && Array.isArray(leftVal) && Array.isArray(itemVal)) {
+          // (a, b) IN ((1, 2)) is a row comparison: a NULL field makes it unknown.
+          const eq = rowEquals(leftVal, itemVal, rowDomains);
+          if (eq === true) return ast.not ? false : true;
+          if (eq === null) sawNull = true;
           continue;
         }
         if (sqlEqualsIn(inInfo.itemDomains?.[idx] ?? inInfo.domain, leftVal, itemVal)) {
@@ -1282,6 +1316,60 @@ function evalExpr(
       }
     }
   }
+}
+
+/**
+ * `(a, b) = (c, d)`: false when a pair of non-null fields differs, otherwise unknown when a
+ * field is NULL, otherwise true.
+ */
+function rowEquals(l: unknown[], r: unknown[], domains: SqlType[]): boolean | null {
+  let unknown = false;
+  for (let i = 0; i < domains.length; i++) {
+    const a = l[i];
+    const b = r[i];
+    if (a === null || a === undefined || b === null || b === undefined) {
+      unknown = true;
+    } else if (!sqlEqualsIn(domains[i], a, b)) {
+      return false;
+    }
+  }
+  return unknown ? null : true;
+}
+
+/**
+ * `(a, b) < (c, d)`: fields are compared left to right up to the first pair that is unequal
+ * or has a NULL. A NULL there makes the result unknown; otherwise that pair decides.
+ */
+function rowOrder(
+  op: "<" | "<=" | ">" | ">=",
+  l: unknown[],
+  r: unknown[],
+  domains: SqlType[]
+): boolean | null {
+  for (let i = 0; i < domains.length; i++) {
+    const a = l[i];
+    const b = r[i];
+    if (a === null || a === undefined || b === null || b === undefined) return null;
+    const c = sqlCompareIn(domains[i], a, b);
+    if (c !== 0) return op === "<" || op === "<=" ? c < 0 : c > 0;
+  }
+  return op === "<=" || op === ">=";
+}
+
+/** `(a, b) IS NOT DISTINCT FROM (c, d)`: every pair is both NULL or equal. */
+function rowsNotDistinct(l: unknown[], r: unknown[], domains: SqlType[]): boolean {
+  for (let i = 0; i < domains.length; i++) {
+    const a = l[i];
+    const b = r[i];
+    const aNull = a === null || a === undefined;
+    const bNull = b === null || b === undefined;
+    if (aNull || bNull) {
+      if (aNull !== bNull) return false;
+    } else if (!sqlEqualsIn(domains[i], a, b)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
