@@ -690,7 +690,13 @@ function evalExpr(
             case "<=":
             case ">":
             case ">=":
-              return rowOrder(ast.op, l, r, rowDomains);
+              return rowOrder(
+                ast.op,
+                l,
+                r,
+                rowDomains,
+                rowFieldSqlArrays(ast.left, ast.right, colMap)
+              );
           }
         }
       }
@@ -708,7 +714,8 @@ function evalExpr(
             ast.op,
             asArrayOf(l, info.arrayElem),
             asArrayOf(r, info.arrayElem),
-            info.domain
+            info.domain,
+            info.arrayElem !== undefined
           );
         }
         case "||": {
@@ -840,14 +847,14 @@ function evalExpr(
         v === null || v === undefined || low === null || low === undefined
           ? null
           : lowDomains && Array.isArray(v) && Array.isArray(low)
-            ? rowOrder(">=", v, low, lowDomains)
-            : sqlCompareIn(btwInfo.domain, v, low) >= 0;
+            ? rowOrder(">=", v, low, lowDomains, rowFieldSqlArrays(ast.expr, ast.low, colMap))
+            : sqlCompareIn(btwInfo.domain, v, low, btwElem !== undefined) >= 0;
       const leHigh =
         v === null || v === undefined || high === null || high === undefined
           ? null
           : highDomains && Array.isArray(v) && Array.isArray(high)
-            ? rowOrder("<=", v, high, highDomains)
-            : sqlCompareIn(btwInfo.domainHigh, v, high) <= 0;
+            ? rowOrder("<=", v, high, highDomains, rowFieldSqlArrays(ast.expr, ast.high, colMap))
+            : sqlCompareIn(btwInfo.domainHigh, v, high, btwElem !== undefined) <= 0;
 
       let res: boolean | null;
       if (geLow === false || leHigh === false) res = false;
@@ -949,12 +956,13 @@ function evalExpr(
       switch (ast.fnName) {
         case "GREATEST": {
           const gDomain = nodeInfo(ast, colMap).domain;
+          const sqlArrays = isArrayNode(ast, colMap);
           let best: unknown = null;
           let bestIdx = -1;
           for (let i = 0; i < args.length; i++) {
             const a = args[i];
             if (a === null || a === undefined) continue;
-            if (best === null || sqlCompareIn(gDomain, a, best) > 0) {
+            if (best === null || sqlCompareIn(gDomain, a, best, sqlArrays) > 0) {
               best = a;
               bestIdx = i;
             }
@@ -966,12 +974,13 @@ function evalExpr(
         }
         case "LEAST": {
           const lDomain = nodeInfo(ast, colMap).domain;
+          const sqlArrays = isArrayNode(ast, colMap);
           let best: unknown = null;
           let bestIdx = -1;
           for (let i = 0; i < args.length; i++) {
             const a = args[i];
             if (a === null || a === undefined) continue;
-            if (best === null || sqlCompareIn(lDomain, a, best) < 0) {
+            if (best === null || sqlCompareIn(lDomain, a, best, sqlArrays) < 0) {
               best = a;
               bestIdx = i;
             }
@@ -1094,16 +1103,29 @@ function rowOrder(
   op: "<" | "<=" | ">" | ">=",
   l: unknown[],
   r: unknown[],
-  domains: SqlType[]
+  domains: SqlType[],
+  sqlArrays: boolean[]
 ): boolean | null {
   for (let i = 0; i < domains.length; i++) {
     const a = l[i];
     const b = r[i];
     if (a === null || a === undefined || b === null || b === undefined) return null;
-    const c = sqlCompareIn(domains[i], a, b);
+    const c = sqlCompareIn(domains[i], a, b, sqlArrays[i]);
     if (c !== 0) return op === "<" || op === "<=" ? c < 0 : c > 0;
   }
   return op === "<=" || op === ">=";
+}
+
+/** Per field of two row constructors: is either side a SQL array (see `sqlCompareIn`)? */
+function rowFieldSqlArrays(
+  left: WhereAst,
+  right: WhereAst,
+  colMap: Map<string, RelationColumn> | undefined
+): boolean[] {
+  if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return [];
+  return left.elements.map(
+    (el, i) => isArrayNode(el, colMap) || isArrayNode(right.elements[i]!, colMap)
+  );
 }
 
 /** `(a, b) IS NOT DISTINCT FROM (c, d)`: every pair is both NULL or equal. */
@@ -1136,7 +1158,8 @@ function applyComparisonOp(
   op: "=" | "!=" | "<" | "<=" | ">" | ">=",
   a: unknown,
   b: unknown,
-  domain?: SqlType
+  domain?: SqlType,
+  sqlArrays = true
 ): boolean {
   switch (op) {
     case "=":
@@ -1144,23 +1167,33 @@ function applyComparisonOp(
     case "!=":
       return !sqlEqualsIn(domain, a, b);
     case "<":
-      return sqlCompareIn(domain, a, b) < 0;
+      return sqlCompareIn(domain, a, b, sqlArrays) < 0;
     case "<=":
-      return sqlCompareIn(domain, a, b) <= 0;
+      return sqlCompareIn(domain, a, b, sqlArrays) <= 0;
     case ">":
-      return sqlCompareIn(domain, a, b) > 0;
+      return sqlCompareIn(domain, a, b, sqlArrays) > 0;
     case ">=":
-      return sqlCompareIn(domain, a, b) >= 0;
+      return sqlCompareIn(domain, a, b, sqlArrays) >= 0;
   }
 }
 
-/** Compares as Postgres does for the operands' static type, falling back to `sqlCompare`. */
-function sqlCompareIn(domain: SqlType | undefined, a: unknown, b: unknown): number {
+/**
+ * Compares as Postgres does for the operands' static type, falling back to `sqlCompare`.
+ * `sqlArrays` says whether an array value is a SQL array (ordered by array_cmp). A jsonb
+ * array is a JavaScript array too, but jsonb has its own ordering (a JSON null sorts before
+ * a number, a shorter array before a longer one), so it must not go through array_cmp.
+ */
+function sqlCompareIn(
+  domain: SqlType | undefined,
+  a: unknown,
+  b: unknown,
+  sqlArrays = true
+): number {
   if (domain !== undefined) {
     const c = compareTyped(domain, a, b);
     if (c !== undefined) return c;
   }
-  return sqlCompare(a, b);
+  return sqlCompare(a, b, sqlArrays);
 }
 
 function sqlEqualsIn(domain: SqlType | undefined, a: unknown, b: unknown): boolean {
@@ -1323,8 +1356,8 @@ function compareArrays(a: unknown[], b: unknown[]): number {
   return 0;
 }
 
-function sqlCompare(a: unknown, b: unknown): number {
-  if (Array.isArray(a) || Array.isArray(b)) {
+function sqlCompare(a: unknown, b: unknown, sqlArrays = true): number {
+  if (sqlArrays && (Array.isArray(a) || Array.isArray(b))) {
     const arrA = arrayOperand(a);
     const arrB = arrayOperand(b);
     if (arrA !== null && arrB !== null) return compareArrays(arrA, arrB);

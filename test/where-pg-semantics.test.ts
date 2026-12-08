@@ -450,6 +450,30 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(m("tags @> '{a}'", { tags: "{a,NULL}" }), true);
   });
 
+  it("jsonb arrays are not ordered as SQL arrays (twelfth review)", () => {
+    const withJson: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "j", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+        { name: "nums", typeOid: 1007, typeName: "int4", typeMod: -1, isKey: false, dimensions: 1 },
+      ],
+    };
+    const m = (where: string, row: RowData) => matches(where, row, undefined, withJson);
+    // A jsonb array is a JavaScript array too, but a JSON null sorts before a number, while a
+    // NULL element of a SQL array sorts after every other value.
+    assert.equal(m("j < '[1]'::jsonb", { j: "[null]" }), true);
+    assert.equal(m("j < '[1,2]'::jsonb", { j: "[null]" }), true);
+    assert.equal(m("j >= '[1]'::jsonb", { j: "[null]" }), false);
+    assert.equal(m("j BETWEEN '[null]'::jsonb AND '[1]'::jsonb", { j: "[null]" }), true);
+    assert.equal(m("greatest(j, '[1]'::jsonb) = '[1]'::jsonb", { j: "[null]" }), true);
+    assert.equal(m("(j, i) < ('[1]'::jsonb, 0)", { j: "[null]", i: "5" }), true);
+    assert.equal(m("(j, i) > ('[1]'::jsonb, 0)", { j: "[null]", i: "5" }), false);
+    assert.equal(m("nums < ARRAY[1]", { nums: "{NULL}" }), false);
+    assert.equal(m("nums > '{1}'", { nums: "{NULL}" }), true);
+    assert.equal(m("(nums, i) < (ARRAY[1], 0)", { nums: "{NULL}", i: "5" }), false);
+  });
+
   it("btrim with a character list (reported by the docs probe)", () => {
     assert.equal(matches("btrim(t, 'a') = 'bc'", { t: "abca" }), true);
     assert.equal(matches("trim(t, 'ca') = 'b'", { t: "abca" }), true);
