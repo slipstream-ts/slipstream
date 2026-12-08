@@ -345,7 +345,7 @@ export function compileWhereClause(
       return cachedEqualities;
     },
     collationProblems(relation: RelationInfo): string[] {
-      return findCollationProblems(ast, relation);
+      return findCollationProblems(ast, relation, (index) => resolveParam(params, index));
     },
   };
 }
@@ -581,14 +581,27 @@ function evalExpr(
     }
 
     case "cast": {
+      const pgType = PG_CAST_ALIASES[ast.targetType] ?? ast.targetType;
+      // `$1::numeric` and `'1.5'::numeric` do not depend on the row: read the number once per
+      // filter (the tree and its parameters belong to one compiled filter).
+      const constantNumeric =
+        !ast.isArray &&
+        (ast.expr.kind === "param" || ast.expr.kind === "literal") &&
+        sqlTypeOfPgType(pgType) === "numeric";
+      if (constantNumeric) {
+        const cached = constantNumericCasts.get(ast);
+        if (cached !== undefined) return cached;
+      }
       const inner = evalExpr(ast.expr, row, params, colMap, subqueryValues);
       if (inner === null || inner === undefined) return null;
-      const pgType = PG_CAST_ALIASES[ast.targetType] ?? ast.targetType;
       if (!ast.isArray) {
         const target = sqlTypeOfPgType(pgType);
         if (target !== "other") {
           const typed = castTyped(inner, nodeInfo(ast.expr, colMap).type, target);
-          if (typed !== undefined) return typed;
+          if (typed !== undefined) {
+            if (constantNumeric && typed instanceof PgNumeric) constantNumericCasts.set(ast, typed);
+            return typed;
+          }
         }
       }
       return ast.isArray
@@ -840,26 +853,22 @@ function evalExpr(
       const low = asArrayOf(evalExpr(ast.low, row, params, colMap, subqueryValues), btwElem);
       const high = asArrayOf(evalExpr(ast.high, row, params, colMap, subqueryValues), btwElem);
 
-      // (a, b) BETWEEN (1, 2) AND (3, 4) is two row comparisons, each of them three-valued.
-      const lowDomains = rowFieldDomains(ast.expr, ast.low, colMap);
-      const highDomains = rowFieldDomains(ast.expr, ast.high, colMap);
-      const geLow =
-        v === null || v === undefined || low === null || low === undefined
-          ? null
-          : lowDomains && Array.isArray(v) && Array.isArray(low)
-            ? rowOrder(">=", v, low, lowDomains, rowFieldSqlArrays(ast.expr, ast.low, colMap))
-            : sqlCompareIn(btwInfo.domain, v, low, btwElem !== undefined) >= 0;
-      const leHigh =
-        v === null || v === undefined || high === null || high === undefined
-          ? null
-          : highDomains && Array.isArray(v) && Array.isArray(high)
-            ? rowOrder("<=", v, high, highDomains, rowFieldSqlArrays(ast.expr, ast.high, colMap))
-            : sqlCompareIn(btwInfo.domainHigh, v, high, btwElem !== undefined) <= 0;
-
-      let res: boolean | null;
-      if (geLow === false || leHigh === false) res = false;
-      else if (geLow === true && leHigh === true) res = true;
-      else res = null;
+      // Each bound is compared in its own domain, as Postgres resolves `x >= low` and
+      // `x <= high` separately. (a, b) BETWEEN (1, 2) AND (3, 4) is two row comparisons.
+      const sqlArrays = btwElem !== undefined;
+      let res = sqlAnd(
+        compareToBound(">=", v, low, ast.expr, ast.low, btwInfo.domain, sqlArrays, colMap),
+        compareToBound("<=", v, high, ast.expr, ast.high, btwInfo.domainHigh, sqlArrays, colMap)
+      );
+      if (ast.symmetric && res !== true) {
+        // BETWEEN SYMMETRIC: (x BETWEEN low AND high) OR (x BETWEEN high AND low), with x and
+        // the bounds evaluated once.
+        const swapped = sqlAnd(
+          compareToBound(">=", v, high, ast.expr, ast.high, btwInfo.domainHigh, sqlArrays, colMap),
+          compareToBound("<=", v, low, ast.expr, ast.low, btwInfo.domain, sqlArrays, colMap)
+        );
+        res = swapped === true ? true : res === null || swapped === null ? null : false;
+      }
 
       if (res === null) return null;
       return ast.not ? !res : res;
@@ -1116,6 +1125,34 @@ function rowOrder(
   return op === "<=" || op === ">=";
 }
 
+/** Three-valued AND. */
+function sqlAnd(a: boolean | null, b: boolean | null): boolean | null {
+  if (a === false || b === false) return false;
+  return a === true && b === true ? true : null;
+}
+
+/** One half of a BETWEEN: `v >= bound` or `v <= bound`, unknown when either is NULL. */
+function compareToBound(
+  op: ">=" | "<=",
+  v: unknown,
+  bound: unknown,
+  exprNode: WhereAst,
+  boundNode: WhereAst,
+  domain: SqlType | undefined,
+  sqlArrays: boolean,
+  colMap: Map<string, RelationColumn> | undefined
+): boolean | null {
+  if (v === null || v === undefined || bound === null || bound === undefined) return null;
+  if (Array.isArray(v) && Array.isArray(bound)) {
+    const rowDomains = rowFieldDomains(exprNode, boundNode, colMap);
+    if (rowDomains) {
+      return rowOrder(op, v, bound, rowDomains, rowFieldSqlArrays(exprNode, boundNode, colMap));
+    }
+  }
+  const c = sqlCompareIn(domain, v, bound, sqlArrays);
+  return op === ">=" ? c >= 0 : c <= 0;
+}
+
 /** Per field of two row constructors: is either side a SQL array (see `sqlCompareIn`)? */
 function rowFieldSqlArrays(
   left: WhereAst,
@@ -1212,6 +1249,8 @@ function isNumberDomain(domain: SqlType | undefined): boolean {
 }
 
 const numericLiteralCache = new WeakMap<WhereAst, PgNumeric | string>();
+/** Results of casting a constant or parameter to numeric, by cast node. */
+const constantNumericCasts = new WeakMap<WhereAst, PgNumeric>();
 
 function numericLiteral(ast: Extract<WhereAst, { kind: "literal" }>): unknown {
   let v = numericLiteralCache.get(ast);

@@ -4,6 +4,7 @@
  */
 
 import { SqlSyntaxError, tokenizeWhereClause, type Token } from "./lexer.ts";
+import { NUMERIC_MAX_INPUT_EXPONENT, numericExponentOutOfRange } from "./numeric.ts";
 
 /** Scalar functions the evaluator implements (see `evalExpr` "call" in evaluator.ts). */
 export const SUPPORTED_WHERE_FUNCTIONS: ReadonlySet<string> = new Set([
@@ -110,6 +111,8 @@ export type WhereAst =
       low: WhereAst;
       high: WhereAst;
       not: boolean;
+      /** BETWEEN SYMMETRIC: the bounds are accepted in either order. */
+      symmetric?: boolean;
     }
   | {
       kind: "like";
@@ -333,6 +336,8 @@ class Parser {
       if (this.matchKeyword("BETWEEN")) {
         // BETWEEN [ASYMMETRIC | SYMMETRIC]: the symmetric form accepts the bounds in either
         // order, x BETWEEN SYMMETRIC a AND b = (x BETWEEN a AND b) OR (x BETWEEN b AND a).
+        // It stays one node: writing it out as that OR would put x, a and b in the tree twice,
+        // and nesting it n deep would make every walk of the tree visit 2^n nodes.
         const modifier = this.peek();
         const modifierName =
           modifier.type === "IDENT" || modifier.type === "KEYWORD" ? modifier.value.toUpperCase() : "";
@@ -341,17 +346,9 @@ class Parser {
         const low = this.parseConcat();
         this.expectKeyword("AND");
         const high = this.parseConcat();
-        if (symmetric) {
-          const either: WhereAst = {
-            kind: "binary",
-            op: "OR",
-            left: { kind: "between", expr: left, low, high, not: false },
-            right: { kind: "between", expr: left, low: high, high: low, not: false },
-          };
-          left = hasNot ? { kind: "unary", op: "NOT", expr: either } : either;
-        } else {
-          left = { kind: "between", expr: left, low, high, not: hasNot };
-        }
+        left = symmetric
+          ? { kind: "between", expr: left, low, high, not: hasNot, symmetric: true }
+          : { kind: "between", expr: left, low, high, not: hasNot };
         continue;
       }
 
@@ -662,6 +659,12 @@ class Parser {
         return big <= 9223372036854775807n
           ? { kind: "literal", value: big }
           : { kind: "literal", value: big, numericText: tok.value };
+      }
+      if (numericExponentOutOfRange(tok.value)) {
+        throw new SqlSyntaxError(
+          `numeric constant "${tok.value.slice(0, 40)}" is out of range: where clauses support exponents up to ${NUMERIC_MAX_INPUT_EXPONENT}`,
+          tok.position
+        );
       }
       return { kind: "literal", value: Number(tok.value), numericText: tok.value };
     }

@@ -97,7 +97,7 @@ describe("WHERE evaluator: Postgres number semantics (#17)", () => {
     assert.equal(matches("(n / 7)::text = '1.4285714285714286'", { n: "10" }), true);
     assert.equal(matches("n / 3 * 3 = 1", { n: "1" }), false);
     assert.equal(PgNumeric.parse("2")!.div(PgNumeric.parse("3")!)!.toString(), "0.66666666666666666667");
-    assert.equal(PgNumeric.parse("1.50")!.mul(PgNumeric.parse("2")!).toString(), "3.00");
+    assert.equal(PgNumeric.parse("1.50")!.mul(PgNumeric.parse("2")!)!.toString(), "3.00");
     assert.equal(PgNumeric.parse("-7.5")!.mod(PgNumeric.parse("2")!)!.toString(), "-1.5");
   });
 
@@ -634,6 +634,27 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     assert.deepEqual(rows.map((m) => m.value!.id), ["2"]);
   });
 
+  it("rejects numeric constants with exponents beyond the supported range with a 400 (second security review)", async () => {
+    // Postgres reads these; the evaluator does not, so the shape is refused instead of served.
+    for (const where of ["n < 1e1001", "n < '1e1001'", "n < '1e100000'::numeric"]) {
+      const res = await request(where);
+      assert.equal(res.status, 400, where);
+      await res.arrayBuffer();
+    }
+    const withParam = await fetch(
+      `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.items`)}&offset=-1&where=${encodeURIComponent("n < $1")}&params[1]=1e100000`
+    );
+    assert.equal(withParam.status, 400);
+    const body = (await withParam.json()) as { errors: { where: string[] } };
+    assert.match(body.errors.where[0]!, /numeric constant "1e100000" is out of range/);
+    // the largest supported exponent, and the same text on a text column, are served
+    for (const where of ["n < 1e1000", "c = '1e100000'"]) {
+      const res = await request(where);
+      assert.equal(res.status, 200, where);
+      await res.arrayBuffer();
+    }
+  });
+
   it("rejects text ordering on a linguistic collation with a 400", async (t) => {
     if (!icu) {
       t.skip("Postgres was built without ICU");
@@ -721,5 +742,110 @@ describe("WHERE evaluator: large dependency sets (#27 review)", () => {
     assert.equal(f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, keys]])), false);
     keys.add(JSON.stringify(cols.map(() => "v:0.1")));
     assert.equal(f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, new Set(keys)]])), true);
+  });
+});
+
+describe("The cost of a where clause stays in proportion to its length (#27, second security review)", () => {
+  const problems = (where: string, params?: Record<string, string>) =>
+    compileWhereClause(where, params).collationProblems(rel);
+
+  it("BETWEEN SYMMETRIC evaluates its operands once, however deeply it is nested", () => {
+    // Written out as (x BETWEEN a AND b) OR (x BETWEEN b AND a), every level doubled the tree.
+    let where = "i";
+    for (let depth = 0; depth < 40; depth++) where = `(${where} BETWEEN SYMMETRIC 5 AND 1)::int`;
+    const f = compileWhereClause(`${where} = 1`);
+    assert.deepEqual(f.collationProblems(rel), []);
+    assert.equal(f.evaluate({ id: "1", i: "3" }, rel), true);
+    assert.equal(f.evaluate({ id: "1", i: "7" }, rel), false);
+  });
+
+  it("BETWEEN SYMMETRIC keeps Postgres' three-valued result", () => {
+    assert.equal(matches("i BETWEEN SYMMETRIC 5 AND 1", { i: "3" }), true);
+    assert.equal(matches("i BETWEEN SYMMETRIC 1 AND 5", { i: "3" }), true);
+    assert.equal(matches("i BETWEEN SYMMETRIC 5 AND 1", { i: "7" }), false);
+    assert.equal(matches("i NOT BETWEEN SYMMETRIC 5 AND 1", { i: "3" }), false);
+    assert.equal(matches("i NOT BETWEEN SYMMETRIC 5 AND 1", { i: "7" }), true);
+    // one bound unknown: the result is unknown whichever way round, so neither form matches
+    assert.equal(matches("i BETWEEN SYMMETRIC b AND 1", { i: "3", b: null }), false);
+    assert.equal(matches("i NOT BETWEEN SYMMETRIC b AND 1", { i: "3", b: null }), false);
+    assert.equal(matches("(i BETWEEN SYMMETRIC b AND 1) IS NULL", { i: "3", b: null }), true);
+    // rows: decided by the first field, so the unknown second field does not matter
+    assert.equal(matches("(i, b) BETWEEN SYMMETRIC (5, 1) AND (1, 1)", { i: "3", b: "1" }), true);
+    assert.equal(matches("(i, b) BETWEEN SYMMETRIC (5, 1) AND (1, 1)", { i: "3", b: null }), true);
+    assert.equal(matches("((i, b) BETWEEN SYMMETRIC (3, 1) AND (1, 1)) IS NULL", { i: "3", b: null }), true);
+    assert.equal(matches("(i, b) BETWEEN SYMMETRIC (5, 1) AND (4, 1)", { i: "3", b: "1" }), false);
+    // numeric bounds in either order
+    assert.equal(matches("n BETWEEN SYMMETRIC 2.50 AND 0.5", { n: "1.5" }), true);
+  });
+
+  it("refuses numeric constants whose exponent the evaluator does not read", () => {
+    assert.throws(() => compileWhereClause("n < 1e1001"), /numeric constant "1e1001" is out of range/);
+    assert.throws(() => compileWhereClause("n < 1e-100000"), /out of range/);
+    assert.match(problems("n < '1e1001'")[0]!, /numeric constant "1e1001" is out of range/);
+    assert.match(problems("n = $1", { "1": "1e100000" })[0]!, /out of range/);
+    assert.match(problems("n + $1::numeric > 0", { "1": "1e100000" })[0]!, /out of range/);
+    assert.match(problems("n IN (1, '1e5000')")[0]!, /out of range/);
+    assert.match(problems("n BETWEEN 0 AND '1e5000'")[0]!, /out of range/);
+    // not a number where it is used
+    assert.deepEqual(problems("t = '1e100000'"), []);
+    // the largest exponent that is read
+    assert.deepEqual(problems("n < 1e1000 AND n > -1e1000 AND n <> '1e-1000'"), []);
+    assert.equal(matches("n < 1e1000", { n: "5" }), true);
+    assert.equal(matches("n > 1e-1000", { n: "0" }), false);
+  });
+
+  it("a constant cast to numeric is read once per filter, not once per row", () => {
+    // Two filters from the same text keep their own parameter.
+    const low = compileWhereClause("n < $1::numeric OR n = '7.50'::numeric", { "1": "1e3" });
+    const high = compileWhereClause("n < $1::numeric OR n = '7.50'::numeric", { "1": "1e-3" });
+    for (let pass = 0; pass < 3; pass++) {
+      assert.equal(low.evaluate({ id: "1", n: "999.9" }, rel), true);
+      assert.equal(low.evaluate({ id: "1", n: "1000" }, rel), false);
+      assert.equal(high.evaluate({ id: "1", n: "999.9" }, rel), false);
+      assert.equal(high.evaluate({ id: "1", n: "0.0001" }, rel), true);
+      assert.equal(high.evaluate({ id: "1", n: "7.5" }, rel), true);
+      assert.equal(high.evaluate({ id: "1", n: "7.5" }), true); // without relation metadata
+    }
+    assert.equal(matches("n = $1::numeric", { n: "5" }, { "1": "abc" }), false);
+  });
+
+  it("limits the exponents of one where clause in total", () => {
+    // n * 1e1000 * 1e1000 * ... built a number of 100,000 digits for every row.
+    assert.deepEqual(problems(`n${" * 1e1000".repeat(4)} > 0`), []);
+    assert.equal(matches(`n${" * 1e1000".repeat(4)} > 1e999`, { n: "2" }), true);
+    assert.match(problems(`n${" * 1e1000".repeat(5)} > 0`)[0]!, /exponents .* add up to 5000: at most 4000/);
+    assert.match(problems(`n${" * $1::numeric".repeat(5)} > 0`, { "1": "1e1000" })[0]!, /add up to 5000/);
+    assert.match(problems(`n${" / greatest(n, '1e-1000')".repeat(5)} > 0`)[0]!, /add up to 5000/);
+  });
+
+  it("numeric results that overflow in Postgres are unknown instead of growing without bound", () => {
+    const big = PgNumeric.parse("1e1000")!;
+    let v: PgNumeric | null = big;
+    for (let k = 0; k < 130 && v; k++) v = v.mul(big); // 1e131000: still a numeric in Postgres
+    assert.ok(v);
+    assert.ok(v.mul(PgNumeric.parse("1e71")!)); // 1e131071, the largest power of ten Postgres holds
+    assert.equal(v.mul(big), null); // 1e132000: "value overflows numeric format"
+    assert.equal(v.div(PgNumeric.parse("1e-1000")!), null);
+    assert.equal(matches(`n${" * 1e1000".repeat(4)} * n * n > 0`, { n: `1${"0".repeat(70000)}` }), false);
+  });
+
+  it("division of very large numbers picks the scale Postgres picks", () => {
+    const zeros = (head: string, count: number) => head + "0".repeat(count);
+    const scale = (a: string, b: string) => PgNumeric.parse(a)!.div(PgNumeric.parse(b)!)!.scale;
+    // expected values are scale(a / b) from Postgres 16
+    assert.equal(scale(zeros("1", 300), "7"), 0);
+    assert.equal(scale("7", zeros("1", 300)), 316);
+    assert.equal(scale("1.5", zeros("3", 1100)), 1000);
+    assert.equal(scale(zeros("9", 100), zeros("3", 85)), 4);
+    assert.equal(scale(zeros("9", 100), zeros("3", 84)), 0);
+    assert.equal(scale(zeros("9", 100), zeros("3", 80)), 0);
+    const tiny = PgNumeric.parse("0.0000000000000001")!;
+    let v = PgNumeric.parse("12345.678")!;
+    for (let k = 0; k < 3; k++) v = v.div(tiny)!;
+    assert.equal(v.toString(), `12345678${"0".repeat(45)}.${"0".repeat(16)}`);
+    // a long chain is a few milliseconds of work, not a fifth of a second
+    for (let k = 3; k < 800; k++) v = v.div(tiny)!;
+    assert.equal(v.scale, 16);
+    assert.equal(v.toString().length, 5 + 800 * 16 + 1 + 16);
   });
 });

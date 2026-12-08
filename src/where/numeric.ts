@@ -13,6 +13,24 @@
 
 const NUMERIC_MIN_SIG_DIGITS = 16;
 const NUMERIC_MAX_DISPLAY_SCALE = 1000;
+/**
+ * Largest exponent read from exponent notation (`1e1000`). Postgres accepts up to 1e131071,
+ * but a constant like `1e100000` takes five characters to write and 42 KB and milliseconds to
+ * build, on every row it is compared with. Postgres prints numeric values as plain digits, so
+ * this only limits constants written in a where clause, and those are rejected when the shape
+ * is created (see `numericExponentOutOfRange`). Digits written out in full are not limited.
+ */
+export const NUMERIC_MAX_INPUT_EXPONENT = 1000;
+/**
+ * Limit on the exponents of all constants of one where clause added together. Without it a
+ * chain like `n * 1e1000 * 1e1000 * ...` builds a number of 100,000 digits for every row
+ * before it reaches the point where Postgres raises an overflow error.
+ */
+export const NUMERIC_MAX_TOTAL_INPUT_EXPONENT = 4000;
+/** Postgres raises "value overflows numeric format" from 10^131072 on. */
+const NUMERIC_MAX_INTEGER_DIGITS = 131072;
+const LOG2_10 = Math.log2(10);
+const SMALL_COEF = 1n << 4096n;
 const DEC_DIGITS = 4; // Postgres stores numeric in base-10000 digits
 
 const NAN = 1;
@@ -88,6 +106,38 @@ function divRoundHalfAway(n: bigint, d: bigint): bigint {
 
 const NUMERIC_TEXT = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 
+/**
+ * The size of the exponent of a number written in exponent notation (1000 for `1e1000` and
+ * for `1e-1000`), 0 for anything else.
+ */
+export function numericExponentMagnitude(text: string): number {
+  if (!text.includes("e") && !text.includes("E")) return 0;
+  const s = text.trim();
+  const m = NUMERIC_TEXT.exec(s.includes("_") ? s.replace(/(\d)_(?=\d)/g, "$1") : s);
+  if (!m || m[5] === undefined) return 0;
+  const exp = Math.abs(Number(m[5]));
+  return Number.isFinite(exp) ? exp : Infinity;
+}
+
+/**
+ * True when `text` is a number in exponent notation whose exponent is beyond what `parse`
+ * reads (NUMERIC_MAX_INPUT_EXPONENT). Such a constant must be refused instead of evaluated.
+ */
+export function numericExponentOutOfRange(text: string): boolean {
+  return numericExponentMagnitude(text) > NUMERIC_MAX_INPUT_EXPONENT;
+}
+
+/**
+ * Whether coef / 10^scale has more digits before the decimal point than a Postgres numeric
+ * can hold. The test is on the bit length, so it is exact to within a factor of two, which is
+ * enough for its purpose: results stop growing where Postgres would raise an error.
+ */
+function overflowsNumeric(coef: bigint, scale: number): boolean {
+  if (coef < SMALL_COEF && coef > -SMALL_COEF) return false;
+  const bits = Math.ceil((NUMERIC_MAX_INTEGER_DIGITS + scale) * LOG2_10);
+  return absBig(coef) >> BigInt(bits) !== 0n;
+}
+
 export class PgNumeric {
   /** 0 = finite, 1 = NaN, 2 = +Infinity, 3 = -Infinity. */
   readonly special: number;
@@ -162,7 +212,7 @@ export class PgNumeric {
     const intPart = m[2] ?? "";
     const fracPart = m[3] ?? m[4] ?? "";
     const exp = m[5] ? Number(m[5]) : 0;
-    if (!Number.isFinite(exp) || Math.abs(exp) > 100000) return null;
+    if (!Number.isFinite(exp) || Math.abs(exp) > NUMERIC_MAX_INPUT_EXPONENT) return null;
     const allDigits = (intPart + fracPart) || "0";
     let scale = fracPart.length - exp;
     let result: PgNumeric;
@@ -340,17 +390,22 @@ export class PgNumeric {
     return this.add(other.neg());
   }
 
-  mul(other: PgNumeric): PgNumeric {
+  /** Null when the product overflows the numeric format (an error in Postgres). */
+  mul(other: PgNumeric): PgNumeric | null {
     if (this.special !== 0 || other.special !== 0) {
       if (this.special === NAN || other.special === NAN) return PgNumeric.NaN;
       const sign = this.sign * other.sign;
       if (sign === 0) return PgNumeric.NaN; // Infinity * 0
       return sign > 0 ? PgNumeric.Infinity : PgNumeric.NegativeInfinity;
     }
-    return PgNumeric.of(this.coef * other.coef, this.scale + other.scale);
+    const product = PgNumeric.of(this.coef * other.coef, this.scale + other.scale);
+    return overflowsNumeric(product.coef, product.scale) ? null : product;
   }
 
-  /** Division with Postgres' result scale. Null for division by zero (an error in Postgres). */
+  /**
+   * Division with Postgres' result scale. Null for division by zero or a quotient that
+   * overflows the numeric format (errors in Postgres).
+   */
   div(other: PgNumeric): PgNumeric | null {
     if (this.special === NAN || other.special === NAN) return PgNumeric.NaN;
     if (other.special === 0 && other.coef === 0n) return null;
@@ -367,7 +422,8 @@ export class PgNumeric {
       n = -n;
       d = -d;
     }
-    return new PgNumeric(0, divRoundHalfAway(n, d), rscale);
+    const quotient = divRoundHalfAway(n, d);
+    return overflowsNumeric(quotient, rscale) ? null : new PgNumeric(0, quotient, rscale);
   }
 
   /** Remainder of truncating division (`%`). Null for modulo by zero. */
@@ -407,14 +463,44 @@ function baseNbaseHead(v: PgNumeric): { weight: number; first: bigint } {
   return { weight, first };
 }
 
+const LOG10_2 = Math.log10(2);
+const FLOAT_RANGE = 1n << 1000n;
+const BIG_COEF = 1n << 256n;
+
+/** log10 of a positive bigint to within 1e-9, in time linear in its size. */
+function approxLog10(abs: bigint): number {
+  if (abs < FLOAT_RANGE) return Math.log10(Number(abs));
+  const hex = abs.toString(16);
+  // The first 13 hex digits fit a double exactly; the rest only contribute their count.
+  return Math.log10(parseInt(hex.slice(0, 13), 16)) + (hex.length - 13) * 4 * LOG10_2;
+}
+
 /** Port of Postgres' `select_div_scale` (src/backend/utils/adt/numeric.c). */
 function selectDivScale(a: PgNumeric, b: PgNumeric): number {
+  const minScale = Math.max(a.scale, b.scale, 0);
+  const absA = absBig(a.coef);
+  const absB = absBig(b.coef);
+  if ((absA >= BIG_COEF || absB >= BIG_COEF) && absA !== 0n && absB !== 0n) {
+    // Finding the exact leading digits of a number of thousands of digits costs more than the
+    // division itself, and a chain of divisions would pay it at every step. The scale only
+    // depends on them while the quotient is of moderate size. With D = log10(|a / b|), the
+    // quotient's weight is within (D/4 - 2, D/4 + 1), so 16 - 4 * weight is within
+    // (12 - D, 24 - D); the comparisons leave 1 to spare for the error of the estimate.
+    if (absB < FLOAT_RANGE) {
+      // A huge number over an ordinary one, as in a chain of divisions: one shift settles it.
+      // |a| >= 2^bits means log10(|a / b|) >= 25 - minScale + log10(2).
+      const bits = Math.ceil((Math.log10(Number(absB)) + 25 - minScale + a.scale - b.scale) * LOG2_10 + 1);
+      if (bits <= 0 || absA >> BigInt(bits) !== 0n) return Math.min(minScale, NUMERIC_MAX_DISPLAY_SCALE);
+    }
+    const d = approxLog10(absA) - a.scale - (approxLog10(absB) - b.scale);
+    if (25 - d <= minScale) return Math.min(minScale, NUMERIC_MAX_DISPLAY_SCALE);
+    if (11 - d >= NUMERIC_MAX_DISPLAY_SCALE) return NUMERIC_MAX_DISPLAY_SCALE;
+  }
   const h1 = baseNbaseHead(a);
   const h2 = baseNbaseHead(b);
   let qweight = h1.weight - h2.weight;
   if (h1.first <= h2.first) qweight--;
-  let rscale = NUMERIC_MIN_SIG_DIGITS - qweight * DEC_DIGITS;
-  rscale = Math.max(rscale, a.scale, b.scale, 0);
+  const rscale = Math.max(NUMERIC_MIN_SIG_DIGITS - qweight * DEC_DIGITS, minScale);
   return Math.min(rscale, NUMERIC_MAX_DISPLAY_SCALE);
 }
 

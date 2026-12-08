@@ -11,6 +11,8 @@
 
 import type { PgCollationInfo, RelationColumn, RelationInfo } from "../types.ts";
 import {
+  NUMERIC_MAX_INPUT_EXPONENT,
+  NUMERIC_MAX_TOTAL_INPUT_EXPONENT,
   PgNumeric,
   asciiLower,
   asciiUpper,
@@ -18,6 +20,8 @@ import {
   compareFloat,
   formatPgFloat,
   normalizeInt,
+  numericExponentMagnitude,
+  numericExponentOutOfRange,
   parsePgFloat,
   parsePgInteger,
   roundHalfEven,
@@ -906,7 +910,11 @@ export function upperFor(s: string, collation: PgCollationInfo | undefined): str
  * under a nondeterministic collation. Postgres would select different rows than electric-ts,
  * so such shapes are rejected (400) instead of silently diverging.
  */
-export function findCollationProblems(ast: WhereAst, relation: RelationInfo): string[] {
+export function findCollationProblems(
+  ast: WhereAst,
+  relation: RelationInfo,
+  resolveParam?: (index: number) => unknown
+): string[] {
   const colMap = new Map(relation.columns.map((c) => [c.name, c]));
   const fallback = relation.defaultCollation;
   const problems: string[] = [];
@@ -950,9 +958,53 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
     }
   };
 
+  /**
+   * A quoted constant or parameter that Postgres reads as a numeric in exponent notation
+   * beyond what the evaluator reads (see NUMERIC_MAX_INPUT_EXPONENT) would silently not match.
+   */
+  const checkNumber = (domain: SqlType | undefined, ...operands: WhereAst[]) => {
+    if (domain !== "numeric") return;
+    for (const operand of operands) {
+      const value =
+        operand.kind === "literal"
+          ? operand.value
+          : operand.kind === "param"
+            ? resolveParam?.(operand.index)
+            : undefined;
+      if (typeof value === "string" && numericExponentOutOfRange(value)) {
+        report(
+          `numeric constant "${value.slice(0, 40)}" is out of range: where clauses support exponents up to ${NUMERIC_MAX_INPUT_EXPONENT}.`
+        );
+      }
+    }
+  };
+
+  /**
+   * Exponents of every constant that could be read as a number, added up. The context is not
+   * looked at: a text constant like '1e500' counts too, which is harmless at this limit.
+   * Constants beyond NUMERIC_MAX_INPUT_EXPONENT are never read as numbers, so they don't count.
+   */
+  let exponentTotal = 0;
+  const countExponent = (text: unknown) => {
+    if (typeof text !== "string") return;
+    const magnitude = numericExponentMagnitude(text);
+    if (magnitude <= NUMERIC_MAX_INPUT_EXPONENT) exponentTotal += magnitude;
+  };
+
   const visit = (node: WhereAst): void => {
     switch (node.kind) {
+      case "literal":
+        countExponent(node.numericText ?? node.value);
+        return;
+      case "param":
+        countExponent(resolveParam?.(node.index));
+        return;
       case "binary":
+        if (node.op === "+" || node.op === "-" || node.op === "*" || node.op === "/" || node.op === "%") {
+          checkNumber(nodeInfo(node, colMap).type, node.left, node.right);
+        } else if (node.op !== "AND" && node.op !== "OR") {
+          checkNumber(nodeInfo(node, colMap).domain, node.left, node.right);
+        }
         if (node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") {
           check(node, `"${node.op}"`, true);
           checkRows(node.left, node.right, `"${node.op}"`, true);
@@ -964,6 +1016,8 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
         visit(node.right);
         return;
       case "between":
+        checkNumber(nodeInfo(node, colMap).domain, node.expr, node.low);
+        checkNumber(nodeInfo(node, colMap).domainHigh, node.expr, node.high);
         check(node, "BETWEEN", true);
         check(node, "BETWEEN", true, nodeInfo(node, colMap).domainHigh);
         visit(node.expr);
@@ -976,12 +1030,16 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
         visit(node.right);
         return;
       case "in":
+        (nodeInfo(node, colMap).itemDomains ?? []).forEach((d, i) => {
+          checkNumber(d, node.expr, node.list[i]!);
+        });
         for (const d of new Set(nodeInfo(node, colMap).itemDomains ?? [])) check(node, "IN", false, d);
         for (const item of node.list) checkRows(node.expr, item, "IN", false);
         visit(node.expr);
         for (const item of node.list) visit(item);
         return;
       case "is_distinct":
+        checkNumber(nodeInfo(node, colMap).domain, node.left, node.right);
         check(node, "IS DISTINCT FROM", false);
         checkRows(node.left, node.right, "IS DISTINCT FROM", false);
         visit(node.left);
@@ -1000,9 +1058,14 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
         }
         for (const a of node.args) visit(a);
         return;
+      case "cast":
+        if (!node.isArray) {
+          checkNumber(nodeInfo(node, colMap).type, node.expr);
+        }
+        visit(node.expr);
+        return;
       case "unary":
       case "is":
-      case "cast":
         visit(node.expr);
         return;
       case "in_subquery":
@@ -1017,6 +1080,11 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
     }
   };
   visit(ast);
+  if (exponentTotal > NUMERIC_MAX_TOTAL_INPUT_EXPONENT) {
+    report(
+      `the exponents of the numeric constants in the where clause add up to ${exponentTotal}: at most ${NUMERIC_MAX_TOTAL_INPUT_EXPONENT} is supported.`
+    );
+  }
   return problems;
 }
 
