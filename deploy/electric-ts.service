@@ -9,6 +9,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
 WorkingDirectory=/opt/electric-ts
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0

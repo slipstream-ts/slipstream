@@ -11,7 +11,13 @@
  *   with `pg_current_snapshot()` (`xmin`/`xmax`/`xip_list`), custom types, and partition hierarchies
  */
 
-import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  pbkdf2Sync,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
@@ -20,6 +26,9 @@ import type {
   CommittedTransaction,
   PgSnapshot,
   RelationColumn,
+  PgCanonicalizeRequest,
+  PgCanonicalizeResult,
+  PgCollationInfo,
   RelationInfo,
   RowData,
   ShapeDefinition,
@@ -38,7 +47,16 @@ import { parsePgSnapshot } from "./xid.ts";
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
+/** Bumped when `fetchRelationMetadata` starts returning something restored shapes rely on. */
+export const RELATION_CATALOG_VERSION = 2;
+
 export const PG_DISPLAY_SETTINGS = [
+  // Not a display setting, but it must hold on every connection that receives
+  // client-written text: our lexer and `quoteLiteral` treat a backslash inside
+  // '...' as an ordinary character. With `off` (possible per server, database or
+  // role) \' is an escaped quote, so a string literal ends somewhere else for
+  // PostgreSQL than it does for us.
+  "SET standard_conforming_strings = on",
   "SET bytea_output = 'hex'",
   "SET DateStyle = 'ISO, DMY'",
   "SET TimeZone = 'UTC'",
@@ -743,6 +761,13 @@ export class PostgresWireClient {
             const serverNonce = attrs.r ?? "";
             const saltB64 = attrs.s ?? "";
             const iterations = Number(attrs.i ?? "4096");
+            if (
+              !Number.isInteger(iterations) ||
+              iterations < 1 ||
+              iterations > 1_000_000
+            ) {
+              throw new Error(`Invalid SCRAM iteration count: ${attrs.i}`);
+            }
             if (!serverNonce.startsWith(scramState.clientNonce)) {
               throw new Error("SCRAM server nonce does not match client nonce");
             }
@@ -780,11 +805,18 @@ export class PostgresWireClient {
             );
           } else if (authCode === 12) {
             const serverFinal = textDecoder.decode(frame.payload.subarray(4));
-            if (
-              scramState?.expectedServerSignature &&
-              serverFinal !== `v=${scramState.expectedServerSignature}`
-            ) {
-              throw new Error("SCRAM server signature verification failed");
+            if (scramState?.expectedServerSignature) {
+              const expected = Buffer.from(
+                `v=${scramState.expectedServerSignature}`,
+                "utf8"
+              );
+              const actual = Buffer.from(serverFinal, "utf8");
+              if (
+                expected.length !== actual.length ||
+                !timingSafeEqual(expected, actual)
+              ) {
+                throw new Error("SCRAM server signature verification failed");
+              }
             }
           } else {
             throw new Error(`Unsupported Postgres authentication code: ${authCode}`);
@@ -849,10 +881,6 @@ export class PostgresWireClient {
    * Executes a parameterized SQL statement (`$1`, `$2`, ...) using PostgreSQL v3 Extended Query protocol.
    */
   async queryParams(sql: string, params: unknown[]): Promise<PgQueryResult[]> {
-    if (params.length === 0) {
-      return this.query(sql);
-    }
-
     const pipeline = concatUint8Arrays([
       buildParseMessage(sql),
       buildBindMessage(params),
@@ -1181,10 +1209,16 @@ export class PostgresWireClient {
   }): Promise<void> {
     await this.applyDisplaySettings();
 
+    const quotedSlot = `"${options.slotName.replace(/"/g, '""')}"`;
+    // pgoutput parses `publication_names` as a comma-separated list of SQL identifiers
+    // (folding unquoted names to lower case and splitting on commas), so quote as an
+    // identifier first, then as a string literal.
+    const quotedPub = quoteLiteral(quoteIdent(options.publicationName));
+
     if (options.createSlotIfMissing) {
       try {
         await this.query(
-          `CREATE_REPLICATION_SLOT "${options.slotName}" LOGICAL pgoutput NOEXPORT_SNAPSHOT`
+          `CREATE_REPLICATION_SLOT ${quotedSlot} LOGICAL pgoutput NOEXPORT_SNAPSHOT`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1200,7 +1234,7 @@ export class PostgresWireClient {
     }
 
     const startLsnStr = formatLsn(options.startLsn ?? 0n);
-    const startSql = `START_REPLICATION SLOT "${options.slotName}" LOGICAL ${startLsnStr} (proto_version '1', publication_names '${options.publicationName}')\0`;
+    const startSql = `START_REPLICATION SLOT ${quotedSlot} LOGICAL ${startLsnStr} (proto_version '1', publication_names ${quotedPub})\0`;
     await this.writeRaw(buildFrontendMessage("Q", textEncoder.encode(startSql)));
 
     while (true) {
@@ -1327,9 +1361,6 @@ export class PostgresWireClient {
             if (walEnd > lastReceivedLsn) {
               lastReceivedLsn = walEnd;
             }
-            if (lastAppliedLsn === 0n && walEnd > 0n) {
-              lastAppliedLsn = walEnd;
-            }
             if (replyRequested) {
               await sendStandbyStatusUpdate(false);
             }
@@ -1397,53 +1428,80 @@ function quoteLiteral(val: string): string {
   return `'${val.replace(/'/g, "''")}'`;
 }
 
-/**
- * Extracts ordered `$1..$n` parameter array from a `{ "1": ..., "2": ... }` record.
- */
-export function buildOrderedParamList(
-  params?: Record<string, unknown>,
-  sql?: string
-): unknown[] {
-  if (!params || Object.keys(params).length === 0) {
-    if (!sql) return [];
-  }
-  let maxIdx = 0;
-  if (params) {
-    for (const key of Object.keys(params)) {
-      const n = Number(key);
-      if (Number.isInteger(n) && n > maxIdx) {
-        maxIdx = n;
-      }
-    }
-  }
-  if (sql) {
-    const placeholderRe = /\$(\d+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = placeholderRe.exec(sql)) !== null) {
-      const n = Number(m[1]);
-      if (n > maxIdx) maxIdx = n;
-    }
-  }
-  const out: unknown[] = [];
-  for (let i = 1; i <= maxIdx; i++) {
-    out.push(params ? (params[String(i)] ?? null) : null);
-  }
-  return out;
+function isSqlIdentStart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code >= 0x80
+  );
+}
+
+function isSqlIdentCont(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    isSqlIdentStart(ch) ||
+    (code >= 48 && code <= 57) ||
+    code === 36 // $
+  );
 }
 
 /**
- * Shifts `$1, $2, ...` parameter placeholders outside string/identifier quotes by `offset`.
+ * Scans a PostgreSQL SQL fragment and invokes `onParam(n, raw)` for every positional
+ * parameter placeholder (`$1`, `$2`, ...) outside single-quoted strings (`'...'`),
+ * escape-string literals (`E'...'` / `e'...'`), dollar-quoted strings (`$$...$$` / `$tag$...$tag$`),
+ * double-quoted identifiers (`"..."`), unquoted identifiers (`col$2`), and `--` / nested `/* ... *\/` comments.
  */
-export function shiftSqlPlaceholders(sql: string, offset: number): string {
-  if (offset === 0) return sql;
+export function rewriteSqlPlaceholders(
+  sql: string,
+  onParam: (index: number, rawToken: string) => string
+): string {
   let out = "";
   let i = 0;
-  while (i < sql.length) {
+  const len = sql.length;
+
+  while (i < len) {
     const ch = sql[i]!;
+
+    // Escape-string literal (`E'...'` or `e'...'` with `\` and `''` escapes)
+    if (
+      (ch === "e" || ch === "E") &&
+      sql[i + 1] === "'" &&
+      (i === 0 || !isSqlIdentCont(sql[i - 1]!))
+    ) {
+      out += ch + "'";
+      i += 2;
+      while (i < len) {
+        const c = sql[i]!;
+        if (c === "\\") {
+          out += c;
+          i++;
+          if (i < len) {
+            out += sql[i]!;
+            i++;
+          }
+          continue;
+        }
+        out += c;
+        i++;
+        if (c === "'") {
+          if (sql[i] === "'") {
+            out += "'";
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Standard single-quoted string literal (`'...'` with `''` escape)
     if (ch === "'") {
       out += ch;
       i++;
-      while (i < sql.length) {
+      while (i < len) {
         const c = sql[i]!;
         out += c;
         i++;
@@ -1458,10 +1516,12 @@ export function shiftSqlPlaceholders(sql: string, offset: number): string {
       }
       continue;
     }
+
+    // Double-quoted identifier (`"..."` with `""` escape)
     if (ch === '"') {
       out += ch;
       i++;
-      while (i < sql.length) {
+      while (i < len) {
         const c = sql[i]!;
         out += c;
         i++;
@@ -1476,18 +1536,138 @@ export function shiftSqlPlaceholders(sql: string, offset: number): string {
       }
       continue;
     }
-    if (ch === "$" && i + 1 < sql.length && /\d/.test(sql[i + 1]!)) {
-      let j = i + 1;
-      while (j < sql.length && /\d/.test(sql[j]!)) j++;
-      const num = Number(sql.slice(i + 1, j));
-      out += `$${num + offset}`;
-      i = j;
+
+    // Single-line comment (`-- ...` terminated by `\n` or `\r`, matching PostgreSQL `scan.l`)
+    if (ch === "-" && sql[i + 1] === "-") {
+      const start = i;
+      i += 2;
+      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") i++;
+      out += sql.slice(start, i);
       continue;
     }
+
+    // Block comment (`/* ... */`, supporting PostgreSQL nested block comments)
+    if (ch === "/" && sql[i + 1] === "*") {
+      const start = i;
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth++;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      out += sql.slice(start, i);
+      continue;
+    }
+
+    // Dollar-quoted string (`$$...$$` or `$tag$...$tag$`; tag cannot start with a digit)
+    if (ch === "$") {
+      const next = sql[i + 1];
+      if (next === "$" || (next !== undefined && isSqlIdentStart(next))) {
+        let tagEnd = i + 1;
+        if (next !== "$") {
+          tagEnd++;
+          while (
+            tagEnd < len &&
+            sql[tagEnd] !== "$" &&
+            isSqlIdentCont(sql[tagEnd]!)
+          ) {
+            tagEnd++;
+          }
+        }
+        if (tagEnd < len && sql[tagEnd] === "$") {
+          const tag = sql.slice(i, tagEnd + 1);
+          const closeIdx = sql.indexOf(tag, tagEnd + 1);
+          if (closeIdx >= 0) {
+            out += sql.slice(i, closeIdx + tag.length);
+            i = closeIdx + tag.length;
+            continue;
+          }
+          out += sql.slice(i);
+          break;
+        }
+      }
+
+      // Positional parameter `$1`, `$2`, ...
+      if (next !== undefined && next >= "0" && next <= "9") {
+        let j = i + 1;
+        while (j < len && sql[j]! >= "0" && sql[j]! <= "9") j++;
+        const rawToken = sql.slice(i, j);
+        const num = Number(sql.slice(i + 1, j));
+        out += num >= 1 ? onParam(num, rawToken) : rawToken;
+        i = j;
+        continue;
+      }
+    }
+
+    // Unquoted identifier (may contain `$` in continuation characters, e.g. `col$2` or `date'...'`)
+    if (isSqlIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < len && isSqlIdentCont(sql[i]!)) i++;
+      out += sql.slice(start, i);
+      continue;
+    }
+
     out += ch;
     i++;
   }
+
   return out;
+}
+
+/**
+ * Extracts ordered `$1..$n` parameter array from a `{ "1": ..., "2": ... }` record.
+ */
+export function buildOrderedParamList(
+  params?: Record<string, unknown>,
+  sql?: string
+): unknown[] {
+  if (!params || Object.keys(params).length === 0) {
+    if (!sql) return [];
+  }
+  let maxIdx = 0;
+  if (params) {
+    for (const key of Object.keys(params)) {
+      const normalized = key.startsWith("$") ? key.slice(1) : key;
+      const n = Number(normalized);
+      if (Number.isInteger(n) && n > maxIdx) {
+        maxIdx = n;
+      }
+    }
+  }
+  if (sql) {
+    rewriteSqlPlaceholders(sql, (n, raw) => {
+      if (n > maxIdx) maxIdx = n;
+      return raw;
+    });
+  }
+  const out: unknown[] = [];
+  for (let i = 1; i <= maxIdx; i++) {
+    const val = params
+      ? String(i) in params
+        ? params[String(i)]
+        : `$${i}` in params
+          ? params[`$${i}`]
+          : null
+      : null;
+    out.push(val ?? null);
+  }
+  return out;
+}
+
+/**
+ * Shifts `$1, $2, ...` parameter placeholders outside string/identifier quotes by `offset`.
+ */
+export function shiftSqlPlaceholders(sql: string, offset: number): string {
+  if (offset === 0) return sql;
+  return rewriteSqlPlaceholders(sql, (num) => `$${num + offset}`);
 }
 
 /**
@@ -1747,13 +1927,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         ? buildOrderedParamList(subset.params, subset.where)
         : [];
 
+      // Each client-written fragment is followed by a newline: a fragment may end
+      // with a `--` comment, which would otherwise comment out what comes next
+      // (the closing parenthesis, or LIMIT / OFFSET).
       const whereParts: string[] = [];
       if (def.where) {
-        whereParts.push(`(${def.where})`);
+        whereParts.push(`(${def.where}\n)`);
       }
       if (subset.where) {
         const shifted = shiftSqlPlaceholders(subset.where, baseParams.length);
-        whereParts.push(`(${shifted})`);
+        whereParts.push(`(${shifted}\n)`);
       }
 
       let sql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
@@ -1761,7 +1944,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         sql += ` WHERE ${whereParts.join(" AND ")}`;
       }
       if (subset.orderBy) {
-        sql += ` ORDER BY ${subset.orderBy}`;
+        sql += ` ORDER BY ${subset.orderBy}\n`;
       }
       if (subset.limit !== undefined) {
         sql += ` LIMIT ${Math.floor(subset.limit)}`;
@@ -1923,10 +2106,17 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         t.typcategory AS typcategory,
         et.typname AS elem_type_name,
         et.typtype AS elem_typtype,
-        et.typnamespace AS elem_typnamespace
+        et.typnamespace AS elem_typnamespace,
+        to_jsonb(co) AS coll_json,
+        (SELECT tn.nspname FROM pg_namespace tn
+          WHERE tn.oid = COALESCE(et.typnamespace, t.typnamespace)) AS type_schema,
+        pg_catalog.pg_type_is_visible(COALESCE(et.oid, t.oid)) AS type_visible,
+        (SELECT to_jsonb(array_agg(e.enumlabel ORDER BY e.enumsortorder)) FROM pg_enum e
+          WHERE e.enumtypid = COALESCE(et.oid, t.oid)) AS enum_labels
       FROM pg_attribute a
       JOIN pg_type t ON t.oid = a.atttypid
       LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
+      LEFT JOIN pg_collation co ON co.oid = a.attcollation
       LEFT JOIN pg_index i
         ON i.indrelid = a.attrelid
         AND i.indisprimary = true
@@ -1938,6 +2128,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     `;
     const colRes = await client.query(colSql);
     const colRows = colRes[0]?.rows ?? [];
+    const defaultCollation = colRows.some((r) => r.coll_json)
+      ? await this.fetchDefaultCollation(client)
+      : undefined;
 
     let fallbackPkIndex = 0;
     const columns: RelationColumn[] = colRows.map((r) => {
@@ -1977,7 +2170,26 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         notNull,
         dimensions: dims,
         isBuiltinType,
+        ...(dims === 0 && r.typtype === "e" ? { isEnum: true } : {}),
       };
+      const collation = r.coll_json
+        ? collationFromCatalog(r.coll_json, defaultCollation)
+        : undefined;
+      if (collation) col.collation = collation;
+      if (!isBuiltinType && r.type_schema) col.typeSchema = r.type_schema;
+      if (!isBuiltinType && (r.type_visible === "f" || r.type_visible === "false")) {
+        col.typeVisible = false;
+      }
+      if (r.enum_labels) {
+        try {
+          const labels: unknown = JSON.parse(r.enum_labels);
+          if (Array.isArray(labels) && labels.every((l) => typeof l === "string")) {
+            col.enumLabels = labels as string[];
+          }
+        } catch {
+          // Not an enum as far as the evaluator is concerned.
+        }
+      }
       if (isKey) {
         col.pkIndex =
           r.pk_pos !== null && r.pk_pos !== undefined
@@ -2060,6 +2272,143 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       parent,
       children,
       columns,
+      ...(defaultCollation ? { defaultCollation } : {}),
+      catalogVersion: RELATION_CATALOG_VERSION,
     };
+  }
+
+  /**
+   * `$1::type::text` for each request, on a pooled connection (which has the same display
+   * settings as the replication connection). The parameter is sent untyped, so Postgres reads
+   * it with the target type's input function, exactly as it reads a quoted literal or a shape
+   * parameter compared with a column of that type.
+   */
+  async canonicalizeValues(
+    requests: readonly PgCanonicalizeRequest[]
+  ): Promise<PgCanonicalizeResult[]> {
+    if (requests.length === 0) return [];
+    return this.withClient(async (client) => {
+      const results: PgCanonicalizeResult[] = [];
+      for (const req of requests) {
+        const dims = req.isArray ? "[]" : "";
+        const source = req.from ? `($1::${req.from}${dims})` : "$1";
+        const sql = `SELECT ${source}::${req.type}${dims}::text AS canonical`;
+        try {
+          const res = await client.queryParams(sql, [req.value]);
+          const row = res[0]?.rows[0];
+          if (!row || !("canonical" in row)) {
+            throw new Error("Postgres returned no value for a constant of the where clause");
+          }
+          results.push({ ok: true, text: row.canonical ?? null });
+        } catch (err) {
+          const code = (err as { code?: string }).code;
+          // Class 22 is a data exception (bad date, bad uuid, out of range); 42 covers a cast
+          // that doesn't exist. Anything else is a failure of the connection, not the value.
+          if (typeof code === "string" && (code.startsWith("22") || code.startsWith("42"))) {
+            const message = (err as Error).message.replace(/^Postgres query error \([^)]*\): /, "");
+            results.push({ ok: false, error: message });
+          } else {
+            throw err;
+          }
+        }
+      }
+      return results;
+    });
+  }
+
+  private defaultCollationCache?: Promise<PgCollationInfo | undefined>;
+
+  /** The database's default collation (what `COLLATE "default"` and text literals use). */
+  private fetchDefaultCollation(
+    client: PostgresWireClient
+  ): Promise<PgCollationInfo | undefined> {
+    this.defaultCollationCache ??= client
+      .query(
+        "SELECT to_jsonb(d) AS db_json FROM pg_database d WHERE d.datname = current_database()"
+      )
+      .then((res) => {
+        const json = res[0]?.rows[0]?.db_json;
+        return json ? databaseCollationFromCatalog(json) : undefined;
+      })
+      .catch(() => {
+        this.defaultCollationCache = undefined;
+        return undefined;
+      });
+    return this.defaultCollationCache;
+  }
+}
+
+/**
+ * Builds the evaluator's view of a collation from a `pg_database` / `pg_collation` row
+ * (as JSON, so the columns that differ between Postgres versions are all optional).
+ */
+function describeCollation(
+  provider: string | undefined,
+  collate: string | undefined,
+  ctype: string | undefined,
+  locale: string | undefined,
+  deterministic: boolean,
+  name: string
+): PgCollationInfo {
+  const isCLocale = (l: string | undefined) => l === "C" || l === "POSIX";
+  if (provider === "b") {
+    // PG17+ builtin provider: "C" (byte order, ASCII case) or "C.UTF-8" / "PG_UNICODE_FAST"
+    // (code point order, Unicode case mapping).
+    return { name, byteOrder: true, asciiCase: isCLocale(locale), deterministic };
+  }
+  if (provider === "i") {
+    return { name, byteOrder: false, asciiCase: false, deterministic };
+  }
+  return {
+    name,
+    byteOrder: isCLocale(collate),
+    asciiCase: isCLocale(ctype),
+    deterministic,
+  };
+}
+
+export function databaseCollationFromCatalog(json: string): PgCollationInfo | undefined {
+  try {
+    const d = JSON.parse(json) as Record<string, unknown>;
+    const str = (k: string) => (typeof d[k] === "string" ? (d[k] as string) : undefined);
+    const provider = str("datlocprovider") ?? "c";
+    const locale = str("datlocale") ?? str("daticulocale");
+    const collate = str("datcollate");
+    return describeCollation(
+      provider,
+      collate,
+      str("datctype"),
+      locale,
+      true,
+      provider === "c" ? (collate ?? "default") : (locale ?? collate ?? "default")
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+export function collationFromCatalog(
+  json: string,
+  databaseDefault: PgCollationInfo | undefined
+): PgCollationInfo | undefined {
+  try {
+    const c = JSON.parse(json) as Record<string, unknown>;
+    const str = (k: string) => (typeof c[k] === "string" ? (c[k] as string) : undefined);
+    const name = str("collname") ?? "default";
+    const provider = str("collprovider");
+    if (name === "default" || provider === "d") return databaseDefault;
+    if (name === "C" || name === "POSIX") {
+      return { name, byteOrder: true, asciiCase: true, deterministic: true };
+    }
+    return describeCollation(
+      provider,
+      str("collcollate"),
+      str("collctype"),
+      str("colllocale") ?? str("colliculocale"),
+      c.collisdeterministic !== false,
+      name
+    );
+  } catch {
+    return undefined;
   }
 }

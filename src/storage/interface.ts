@@ -79,6 +79,13 @@ export interface ShapeLogStore {
   getShapeMeta(handle: string): StoredShapeMeta | null;
   listHandles(): string[];
 
+  /**
+   * Runs `fn` as one atomic write unit. Stores that support it (SQLite) group every
+   * write made inside `fn` into a single transaction; writes inside still fail and
+   * roll back individually. Stores without it run `fn` directly.
+   */
+  transaction?<T>(fn: () => T): T;
+
   getLastAppliedLsn(): bigint;
   setLastAppliedLsn(lsn: bigint): void;
 
