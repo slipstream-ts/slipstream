@@ -226,3 +226,39 @@ describe(
     });
   }
 );
+
+describe("Auth hook: client-supplied filters cannot widen the hook's scope", () => {
+  it("rejects a client where that reads the hook's own andWhere parameters", async () => {
+    const server = await startMockServer(
+      defineAuth(async () => ({
+        // An internal tenant key the user is not supposed to learn.
+        andWhere: { sql: "user_id = $1", params: ["user_alice"] },
+      }))
+    );
+    try {
+      // The client sends no params, so `$1` here can only bind to the hook's value.
+      // `$1 = 'user_alice'` returning rows and `$1 = 'x'` returning none is an oracle.
+      const res = await server.handler(
+        new Request(shapeUrl(server.url, { where: "$1 = 'user_alice'" }))
+      );
+      assert.equal(
+        res.status,
+        400,
+        "a client where must not reference parameters the client did not supply"
+      );
+      // The legitimate combination still works and stays scoped.
+      const ok = await server.handler(
+        new Request(
+          shapeUrl(server.url, { where: "done = $1", "params[1]": "false" })
+        )
+      );
+      assert.equal(ok.status, 200);
+      assert.deepEqual(
+        (await changeRows(ok)).map((r) => r.id),
+        ["1"]
+      );
+    } finally {
+      await server.stop();
+    }
+  });
+});

@@ -9,6 +9,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { ShapeValidationError } from "../engine/key.ts";
 import type { ReplicaMode, ShapeDefinition, SubsetParams } from "../types.ts";
 import { tokenizeWhereClause } from "../where/lexer.ts";
 import { parseWhereClause } from "../where/parser.ts";
@@ -202,6 +203,17 @@ export function shiftSqlPositionalParams(sql: string, offset: number): string {
   return out;
 }
 
+function highestPositionalParam(sql: string): number {
+  let highest = 0;
+  for (const tok of tokenizeWhereClause(sql)) {
+    if (tok.type === "PARAM") {
+      const n = Number(tok.value);
+      if (n > highest) highest = n;
+    }
+  }
+  return highest;
+}
+
 export function applyAuthTransformToDefinition(
   base: ShapeDefinition,
   transform: ElectricShapeAuthTransform
@@ -244,6 +256,17 @@ export function applyAuthTransformToDefinition(
         parseWhereClause(next.where);
         parseWhereClause(extraSql);
         const baseCount = next.params ? Object.keys(next.params).length : 0;
+        // The hook's parameters are appended after the base ones. A base `where`
+        // that references a parameter it did not supply (`$2` with one param, or
+        // `$1` with none) would bind to the hook's value and let the client test it.
+        const highestBaseParam = highestPositionalParam(next.where);
+        if (highestBaseParam > baseCount) {
+          throw new ShapeValidationError(
+            "params",
+            `where clause references $${highestBaseParam} but only ${baseCount} ` +
+              `parameter${baseCount === 1 ? " was" : "s were"} supplied`
+          );
+        }
         const shiftedSql = shiftSqlPositionalParams(extraSql, baseCount);
         next.where = `(${next.where}\n) AND (${shiftedSql}\n)`;
         if (extraParams) {
