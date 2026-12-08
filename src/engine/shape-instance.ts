@@ -190,6 +190,11 @@ export class ShapeInstance {
     return this.entryCount;
   }
 
+  /** True while a client is parked in a live long-poll or SSE wait on this shape. */
+  get hasLiveWaiters(): boolean {
+    return this.waiters.size > 0;
+  }
+
   get hasProjectionSubscribers(): boolean {
     return this.projectionSubscribers.size > 0;
   }
