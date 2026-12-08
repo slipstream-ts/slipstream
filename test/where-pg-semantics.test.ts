@@ -662,8 +662,28 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
       const errors = ((await res.json()) as { errors: { where: string[] } }).errors.where;
       assert.match(errors[0]!, /numeric constant "1e1001" is out of range/);
     }
+    // so does a constant compared as a numeric in a field of a row comparison, an argument of
+    // greatest()/coalesce() (seventeenth review)
+    for (const where of [
+      "(n, id) = ('1e1001', 1)",
+      "(n, id) IN (('1.5', 1), ('1e1001', 2))",
+      "(id, n) <= (1, '1e1001')",
+      "greatest(n, '1e1001') = n",
+    ]) {
+      const res = await request(where);
+      assert.equal(res.status, 400, where);
+      const errors = ((await res.json()) as { errors: { where: string[] } }).errors.where;
+      assert.match(errors[0]!, /numeric constant "1e1001" is out of range/, where);
+    }
     // the largest supported exponent, and the same text on a text column, are served
-    for (const where of ["n < 1e1000", "c = '1e100000'", "n = ANY('{1e1000}')", "c = ANY('{1e1001}')"]) {
+    for (const where of [
+      "n < 1e1000",
+      "c = '1e100000'",
+      "n = ANY('{1e1000}')",
+      "c = ANY('{1e1001}')",
+      "(n, id) = ('1e1000', 1)",
+      "(c, id) = ('1e1001', 1)",
+    ]) {
       const res = await request(where);
       assert.equal(res.status, 200, where);
       await res.arrayBuffer();
@@ -1352,5 +1372,90 @@ describe("WHERE evaluator: sixteenth review of #27", () => {
     assert.equal(m("js = ARRAY['null'::jsonb]", { js: "{NULL}" }), false);
     assert.equal(m("'null'::jsonb = ANY(js)", { js: '{"null","1"}' }), true);
     assert.equal(m("'null'::jsonb = ANY(js)", { js: '{NULL,"1"}' }), false);
+  });
+});
+
+describe("WHERE evaluator: seventeenth review of #27", () => {
+  const problems = (where: string, params?: Record<string, string>) =>
+    compileWhereClause(where, params).collationProblems(rel);
+  const refused = (cases: Array<[string, Record<string, string>?]>) => {
+    for (const [where, params] of cases) {
+      const found = problems(where, params);
+      assert.equal(found.length, 1, where);
+      assert.match(found[0]!, /numeric constant "1e-?1001" is out of range/, where);
+    }
+  };
+
+  it("a numeric constant beyond the supported exponent in a row comparison field is refused", () => {
+    // Postgres compares rows field by field, each pair in its own type: with n = 10^1001,
+    // (n, i) = ('1e1001', 1) is true there. The evaluator can't read the constant, so the
+    // shape is refused instead of silently missing the row.
+    refused([
+      ["(n, i) = ('1e1001', 1)"],
+      ["('1e1001', 1) = (n, i)"],
+      ["(i, n) != (1, '1e-1001')"],
+      ["(n, i) = ($1, 1)", { "1": "1e1001" }],
+      ["(n, i) < ('1e1001', 1)"],
+      ["(n, i) >= ($1, $2)", { "1": "1e1001", "2": "1" }],
+      ["(n, i) IN (('1e1001', 1))"],
+      ["(n, i) IN (('1', 1), ('2', 2), ($1, 3))", { "1": "1e1001" }],
+      ["(n, i) NOT IN (('1e1001', 1))"],
+      ["(n, i) BETWEEN ('1', 1) AND ('1e1001', 1)"],
+      ["(n, i) BETWEEN ('1e1001', 1) AND ('2', 1)"],
+      ["(n, i) IS DISTINCT FROM ('1e1001', 1)"],
+      ["(n, i) IS NOT DISTINCT FROM ('1e1001', 1)"],
+      ["(n + 1, i) = ('1e1001', 1)"],
+      ["(i, (n, i)) = (1, ('1e1001', 1))"],
+      ["NOT ((n, i) = ('1e1001', 1)) OR i = 2"],
+    ]);
+    // In range, or a field that is not compared as a numeric: served.
+    for (const where of [
+      "(n, i) = ('1e1000', 1)",
+      "(t, i) = ('1e1001', 1)",
+      "(n, t) = ('1e1000', '1e1001')",
+      "(n, t) IN (('1', '1e1001'), ('2', '1e5000'))",
+      "(f, i) = ('1e300', 1)",
+    ]) {
+      assert.deepEqual(problems(where), [], where);
+    }
+    const big = `1${"0".repeat(1000)}`;
+    assert.equal(matches("(n, i) = ('1e1000', 1)", { n: big, i: 1 }), true);
+    assert.equal(matches("(n, i) = ('1e1000', 1)", { n: big, i: 2 }), false);
+    assert.equal(matches("(n, i) IN (('1', 1), ('1e1000', 1))", { n: big, i: 1 }), true);
+    // The fields count toward the total of the clause like any other constant.
+    const five = Array.from({ length: 5 }, (_, i) => `(n, i) = ('1e1000', ${i})`).join(" OR ");
+    assert.match(problems(five)[0]!, /add up to 5000/);
+  });
+
+  it("the same constant as an argument of greatest, least, coalesce or nullif is refused", () => {
+    refused([
+      ["greatest(n, '1e1001') = n"],
+      ["least(n, '1e1001') = n"],
+      ["least(i, 2.5, '1e1001') = n"],
+      ["coalesce(n, '1e1001') = n"],
+      ["n = coalesce($1, n)", { "1": "1e1001" }],
+      ["nullif(n, '1e1001') IS NULL"],
+      ["nullif('1e1001', n) IS NULL"],
+      ["(coalesce(n, '1e1001'), i) = (n, 1)"],
+      // a cast to text leaves the constant as it is
+      ["n = '1e1001'::text::numeric"],
+      ["n = $1::text::numeric", { "1": "1e1001" }],
+      ["n = '1e1001'::varchar::text::numeric"],
+    ]);
+    for (const where of [
+      "greatest(n, '1e1000') = n",
+      "coalesce(t, '1e1001') = 'x'",
+      "greatest(t, '1e1001') = 'x'",
+      "nullif(t, '1e1001') IS NULL",
+      "greatest(f, '1e300') = f",
+      "t = '1e1001'::text",
+      "n::text = '1e1001'::text",
+    ]) {
+      assert.deepEqual(problems(where), [], where);
+    }
+    const big = `1${"0".repeat(1000)}`;
+    assert.equal(matches("greatest(n, '1e1000') = n", { n: big }), true);
+    assert.equal(matches("nullif(n, '1e1000') IS NULL", { n: big }), true);
+    assert.equal(matches("n = '1e1000'::text::numeric", { n: big }), true);
   });
 });
