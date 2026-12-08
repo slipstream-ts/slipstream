@@ -262,6 +262,19 @@ export class ShapeManager {
         stackId: this.stackId,
       });
 
+      if (instance.subqueryPlan) {
+        // A shape with subqueries keeps its dependency value sets, and its subscription
+        // to the dependency shapes, only in memory. A dependency change committed just
+        // before the process stopped may also not have reached it yet (move-ins and
+        // move-outs are applied after the WAL commit is stored). Rehydrated as-is, the
+        // shape would evaluate every subquery against an empty set and never see another
+        // move-in or move-out, while its clients keep polling a handle that looks
+        // healthy. Drop it instead: those clients get a 409 and resync from a fresh
+        // snapshot. The dependency shapes themselves are plain shapes and are kept.
+        this.store.deleteShape(handle);
+        continue;
+      }
+
       const tableKey = `${meta.definition.schema}.${meta.definition.table}`;
       const bucket = this.ensureTableBucket(tableKey);
 
