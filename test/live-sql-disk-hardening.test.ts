@@ -21,6 +21,7 @@ import {
   SqliteShapeLogStore,
   startElectricServer,
   type RelationInfo,
+  type RowData,
   type SnapshotProvider,
 } from "../src/index.ts";
 import { createLiveQuery } from "../src/client/index.ts";
