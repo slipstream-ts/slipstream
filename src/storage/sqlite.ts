@@ -1042,6 +1042,18 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     } catch {
       // Another connection may hold a read lock; SQLite checkpoints on next open.
     }
+    // Bun's `node:sqlite` (`StatementSync`) has no `.finalize()` method and only
+    // calls `sqlite3_finalize` when GC collects each statement while `db.close()`
+    // uses `sqlite3_close_v2`. Clearing `this.stmts` references and running a sync
+    // GC on Bun ensures `EXCLUSIVE` file locks release immediately on `close()`.
+    const stmtsRecord = this.stmts as unknown as Record<string, unknown>;
+    for (const key of Object.keys(stmtsRecord)) {
+      delete stmtsRecord[key];
+    }
     this.db.close();
+    const bunGlobal = (
+      globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }
+    ).Bun;
+    bunGlobal?.gc?.(true);
   }
 }
