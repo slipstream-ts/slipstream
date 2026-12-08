@@ -751,6 +751,38 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     }
   });
 
+  it("reads a text column cast to numeric as Postgres does, beyond the limit for constants (nineteenth review)", async () => {
+    await admin.query(`CREATE TABLE "${schema}".gauges (id int PRIMARY KEY, t text, n numeric)`);
+    await admin.query(
+      `INSERT INTO "${schema}".gauges VALUES
+        (1, '1e1001', '1e1001'), (2, '-2.5e2000', '1'), (3, '1e-1001', '1e-1001'), (4, '7', '7'), (5, NULL, '1')`
+    );
+    const gauges = (where: string) =>
+      fetch(
+        `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.gauges`)}&offset=-1&where=${encodeURIComponent(where)}`
+      );
+    for (const where of [
+      "t::numeric = n",
+      "t::numeric IS NULL",
+      "t::numeric > 0",
+      "t::numeric < n",
+      "t::numeric * 2 > n",
+      "n > 0 AND n < 1",
+    ]) {
+      const res = await gauges(where);
+      assert.equal(res.status, 200, where);
+      const rows = ((await res.json()) as Array<{ value?: { id: string } }>).filter((m) => m.value);
+      const [pg] = await admin.query(`SELECT id FROM "${schema}".gauges WHERE ${where} ORDER BY id`);
+      assert.deepEqual(
+        rows.map((m) => m.value!.id).sort(),
+        pg!.rows.map((r) => String(r.id)),
+        where
+      );
+    }
+    // The limit is on constants of the where clause, and it is still there.
+    assert.equal((await gauges("t::numeric = '1e1001'")).status, 400);
+  });
+
   it("matches a subquery on numeric columns whose values print differently (eleventh review)", async () => {
     await admin.query(`CREATE TABLE "${schema}".rates (id int PRIMARY KEY, x numeric)`);
     await admin.query(`CREATE TABLE "${schema}".orders (id int PRIMARY KEY, n numeric)`);
@@ -1594,5 +1626,76 @@ describe("WHERE evaluator: eighteenth review of #27", () => {
       assert.deepEqual(problems(where), [], where);
       assert.equal(matches(where, row, undefined, withJson), expected, where);
     }
+  });
+});
+
+describe("WHERE evaluator: nineteenth review of #27", () => {
+  const withTexts: RelationInfo = {
+    ...rel,
+    columns: [
+      ...rel.columns,
+      { name: "tx", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
+    ],
+  };
+  const m = (where: string, row: RowData) => matches(where, row, undefined, withTexts);
+  const zeros = (count: number) => "0".repeat(count);
+
+  it("the exponent limit for constants does not apply to a text column cast to numeric", () => {
+    // Expected values are what Postgres 16 returns. The text is row data: Postgres reads it up
+    // to the limits of its numeric format, and so must the filter, or a valid shape would
+    // drop the row (t::numeric = n) or admit it (t::numeric IS NULL).
+    const big = `1${zeros(1001)}`;
+    const row = { t: "1e1001", n: big, tx: '{"1e1001",2}' };
+    for (const [where, expected] of [
+      ["t::numeric IS NULL", false],
+      ["t::numeric = n", true],
+      ["t::numeric > 0", true],
+      ["t::text::numeric = n", true],
+      ["t::numeric + 1 > n", true],
+      ["t::numeric BETWEEN n AND n", true],
+      ["(t::numeric, i) = (n, 1)", true],
+      ["n = ANY(tx::numeric[])", true],
+      ["tx::numeric[] = ARRAY[n, 2]", true],
+    ] as Array<[string, boolean]>) {
+      assert.deepEqual(compileWhereClause(where).collationProblems(withTexts), [], where);
+      assert.equal(m(where, { ...row, i: "1" }), expected, where);
+    }
+    // The largest and smallest values of the numeric format.
+    assert.equal(m("t::numeric = n", { t: "1e131071", n: `1${zeros(131071)}` }), true);
+    assert.equal(m("t::numeric = n", { t: "9999e131068", n: `9999${zeros(131068)}` }), true);
+    assert.equal(m("t::numeric = n", { t: "1e-16383", n: `0.${zeros(16382)}1` }), true);
+    assert.equal(m("t::numeric = n", { t: "-2.5e2000", n: `-25${zeros(1999)}` }), true);
+    assert.equal(m("t::numeric = 0", { t: "0e500000" }), true);
+    // Beyond them Postgres raises an error for the row; the filter does not select it.
+    for (const t of ["1e131072", "10000e131068", "1e-16384", "1.5e-16383", "0e-20000", "1e99999999999"]) {
+      assert.equal(m("t::numeric > 0 OR t::numeric <= 0", { t }), false, t);
+    }
+    // A constant is still limited, and refused when the shape is created.
+    for (const where of ["n = '1e1001'", "t::numeric = '1e1001'", "t::numeric = $1"]) {
+      const found = compileWhereClause(where, { "1": "1e1001" }).collationProblems(withTexts);
+      assert.match(found[0]!, /numeric constant "1e1001" is out of range/, where);
+    }
+  });
+
+  it("numerics with more than 1000 digits after the decimal point are exact", () => {
+    // Postgres keeps up to 16383 of them, on input and in a product.
+    const tiny = `0.${zeros(1000)}4`;
+    assert.equal(m("n > 0", { n: tiny }), true);
+    assert.equal(m("n = 0", { n: tiny }), false);
+    assert.equal(m("n < f::numeric", { n: tiny, f: "1e-300" }), true);
+    assert.equal(m("n::text = t", { n: tiny, t: tiny }), true);
+    assert.equal(m("t::numeric = n", { t: "4e-1001", n: tiny }), true);
+    // 0.111...(600 digits) squared has 1200 digits, all kept
+    const a = `0.${"1".repeat(600)}`;
+    const square = `0.${(BigInt("1".repeat(600)) ** 2n).toString().padStart(1200, "0")}`;
+    assert.equal(m("(n * n)::text = t", { n: a, t: square }), true);
+    assert.equal(m("n * n = t::numeric", { n: a, t: square }), true);
+    assert.equal(m("n * n = t::numeric", { n: a, t: `${square.slice(0, 1002)}` }), false);
+    assert.equal(m("n * 2 > n", { n: tiny }), true);
+    // ...and a product is rounded to 16383 digits, away from zero on a tie
+    const b = `0.${"7".repeat(9000)}`;
+    assert.equal(m("length((n * n)::text) = 16385", { n: b }), true);
+    // Postgres: right((n * n)::text, 12) is 395061728395 (the digit after it is a 0)
+    assert.equal(m("(n * n)::text LIKE '%395061728395'", { n: b }), true);
   });
 });

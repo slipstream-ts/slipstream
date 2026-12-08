@@ -20,6 +20,7 @@ import {
   coerceArrayElements,
   isArrayNode,
   isCanonicalTextType,
+  isColumnValue,
   canonicalRoutingKey,
   castArrayTyped,
   readUnknownArray,
@@ -798,6 +799,7 @@ function evalExpr(
             inner,
             nodeInfo(ast.expr, colMap).type,
             target,
+            isColumnValue(ast.expr),
             castInfo.enumType
           );
           if (typed !== undefined) {
@@ -807,7 +809,13 @@ function evalExpr(
         }
       }
       return ast.isArray
-        ? castArrayTyped(inner, pgType, arrayElementInfo(ast.expr, colMap).type, coerceTypedValue)
+        ? castArrayTyped(
+            inner,
+            pgType,
+            arrayElementInfo(ast.expr, colMap).type,
+            coerceTypedValue,
+            isColumnValue(ast.expr)
+          )
         : coerceTypedValue(inner, pgType, 0);
     }
 

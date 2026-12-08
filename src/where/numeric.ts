@@ -18,7 +18,9 @@ const NUMERIC_MAX_DISPLAY_SCALE = 1000;
  * but a constant like `1e100000` takes five characters to write and 42 KB and milliseconds to
  * build, on every row it is compared with. Postgres prints numeric values as plain digits, so
  * this only limits constants written in a where clause, and those are rejected when the shape
- * is created (see `numericExponentOutOfRange`). Digits written out in full are not limited.
+ * is created (see `numericExponentOutOfRange`). Digits written out in full are not limited,
+ * and neither is the text of a column cast to numeric (`PgNumeric.parse(text, true)`): that is
+ * row data, which Postgres reads up to the limits of its numeric format.
  */
 export const NUMERIC_MAX_INPUT_EXPONENT = 1000;
 /**
@@ -29,6 +31,12 @@ export const NUMERIC_MAX_INPUT_EXPONENT = 1000;
 export const NUMERIC_MAX_TOTAL_INPUT_EXPONENT = 4000;
 /** Postgres raises "value overflows numeric format" from 10^131072 on. */
 const NUMERIC_MAX_INTEGER_DIGITS = 131072;
+/**
+ * ...and for an input with more than 16383 digits after the decimal point. A product keeps
+ * the digits of both factors and is rounded to this many (division has its own, smaller
+ * limit: NUMERIC_MAX_DISPLAY_SCALE).
+ */
+const NUMERIC_MAX_SCALE = 16383;
 const LOG2_10 = Math.log2(10);
 const SMALL_COEF = 1n << 4096n;
 const DEC_DIGITS = 4; // Postgres stores numeric in base-10000 digits
@@ -176,9 +184,9 @@ export class PgNumeric {
   static readonly NegativeInfinity = new PgNumeric(NEG_INF, 0n, 0);
 
   static of(coef: bigint, scale: number): PgNumeric {
-    if (scale > NUMERIC_MAX_DISPLAY_SCALE) {
-      coef = divRoundHalfAway(coef, pow10(scale - NUMERIC_MAX_DISPLAY_SCALE));
-      scale = NUMERIC_MAX_DISPLAY_SCALE;
+    if (scale > NUMERIC_MAX_SCALE) {
+      coef = divRoundHalfAway(coef, pow10(scale - NUMERIC_MAX_SCALE));
+      scale = NUMERIC_MAX_SCALE;
     }
     return new PgNumeric(0, coef, scale);
   }
@@ -195,8 +203,12 @@ export class PgNumeric {
     return n;
   }
 
-  /** Parses Postgres numeric input syntax. Returns null where Postgres would raise an error. */
-  static parse(text: string): PgNumeric | null {
+  /**
+   * Parses Postgres numeric input syntax. Returns null where Postgres would raise an error.
+   * `rowValue` says the text is a value of the row and not a constant of the where clause:
+   * only constants have the NUMERIC_MAX_INPUT_EXPONENT limit.
+   */
+  static parse(text: string, rowValue = false): PgNumeric | null {
     const fast = PgNumeric.parseSimple(text);
     if (fast !== null) return fast;
     const s = text.trim();
@@ -212,20 +224,29 @@ export class PgNumeric {
     const intPart = m[2] ?? "";
     const fracPart = m[3] ?? m[4] ?? "";
     const exp = m[5] ? Number(m[5]) : 0;
-    if (!Number.isFinite(exp) || Math.abs(exp) > NUMERIC_MAX_INPUT_EXPONENT) return null;
+    if (!Number.isFinite(exp)) return null;
+    if (!rowValue && Math.abs(exp) > NUMERIC_MAX_INPUT_EXPONENT) return null;
     const allDigits = (intPart + fracPart) || "0";
-    let scale = fracPart.length - exp;
+    const scale = fracPart.length - exp;
+    // The digits after the decimal point are kept as written; Postgres raises "value
+    // overflows numeric format" beyond 16383 of them, also for a zero.
+    if (scale > NUMERIC_MAX_SCALE) return null;
+    const leading = allDigits.replace(/^0+/, "");
     let result: PgNumeric;
-    if (scale < 0 || scale > NUMERIC_MAX_DISPLAY_SCALE) {
-      let coef = BigInt(allDigits) * (scale < 0 ? pow10(-scale) : 1n);
-      if (scale < 0) scale = 0;
-      if (m[1] === "-") coef = -coef;
-      result = PgNumeric.of(coef, scale);
+    if (scale < 0) {
+      if (leading.length === 0) {
+        result = new PgNumeric(0, 0n, 0);
+      } else {
+        // ...and for more than 131072 digits before it.
+        if (leading.length - scale > NUMERIC_MAX_INTEGER_DIGITS) return null;
+        const coef = BigInt(allDigits) * pow10(-scale);
+        result = new PgNumeric(0, m[1] === "-" ? -coef : coef, 0);
+      }
     } else {
       result = new PgNumeric(0, undefined, scale, m[1] === "-" ? `-${allDigits}` : allDigits);
     }
     // Significant digits: strip leading and trailing zeros of the digit string.
-    const sig = allDigits.replace(/^0+/, "").replace(/0+$/, "").length;
+    const sig = leading.replace(/0+$/, "").length;
     if (sig <= 15 && Math.abs(exp) < 280 && allDigits.length < 300) {
       result.approx = Number(plain);
       result.approxExact = true;
