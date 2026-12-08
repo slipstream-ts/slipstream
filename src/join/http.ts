@@ -254,6 +254,8 @@ export function createJoinHttpHandler(
         if (!handle) {
           return validationError("query", ["can't be blank"], sendCacheHeaders);
         }
+        // After a restart the shape may still be catching up under this handle.
+        await joinManager.whenHandleReady(handle);
         if (options.authorize) {
           // A handle alone says nothing about what is being deleted, so the authorizer is asked
           // about the query that created the shape.

@@ -2,6 +2,9 @@
  * Shared setup for the join shape suites that run against a real PostgreSQL server.
  */
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { parseLsn } from "../src/offset.ts";
 import {
   startElectricServer,
@@ -35,9 +38,22 @@ export interface JoinHarness {
   /** Waits until every join shape reflects everything committed so far. */
   settle(): Promise<void>;
   joinUrl(query: string, extra?: Record<string, string>): string;
-  /** Reads a join shape's log from the start over HTTP and replays it. */
-  readLog(query: string, extra?: Record<string, string>): Promise<JoinLog>;
+  /**
+   * Reads a join shape's log over HTTP and replays it: from the start, or from where an earlier
+   * read (`from`) stopped, as a client that kept its handle and offset would.
+   */
+  readLog(query: string, extra?: Record<string, string>, from?: JoinLog): Promise<JoinLog>;
+  /**
+   * Stops the server and starts it again on the same port, slot and stores. `whileDown` runs in
+   * between. Needs `persist` to keep join shapes.
+   */
+  restart(whileDown?: () => Promise<void>): Promise<void>;
   stop(): Promise<void>;
+}
+
+export interface JoinHarnessOptions {
+  /** Keep join shapes in a SQLite file, so they survive `restart`. */
+  persist?: boolean;
 }
 
 export async function waitFor(
@@ -55,7 +71,8 @@ export async function waitFor(
 
 export async function startJoinHarness(
   name: string,
-  config: Partial<ElectricServerConfig> = {}
+  config: Partial<ElectricServerConfig> = {},
+  options: JoinHarnessOptions = {}
 ): Promise<JoinHarness> {
   const tag = `${name}_${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`;
   const schema = `ets_${tag}`;
@@ -69,18 +86,40 @@ export async function startJoinHarness(
   await admin.query(`CREATE TABLE "${schema}".tick (id serial PRIMARY KEY)`);
 
   const errors: Error[] = [];
-  const electric = await startElectricServer({
-    port: 0,
-    hostname: "127.0.0.1",
-    databaseUrl: LIVE_PG_URL,
-    slotName,
-    publicationName,
-    livePollTimeoutMs: 400,
-    sseHeartbeatIntervalMs: 300,
-    experimentalJoins: true,
-    onShapeError: (_handle, error) => errors.push(error),
-    ...config,
-  });
+  const storageDir = options.persist ? mkdtempSync(path.join(tmpdir(), "ets-join-")) : null;
+  let port = 0;
+  let electric!: RunningElectricServer;
+
+  const boot = async (): Promise<void> => {
+    electric = await startElectricServer({
+      port,
+      hostname: "127.0.0.1",
+      databaseUrl: LIVE_PG_URL,
+      slotName,
+      publicationName,
+      livePollTimeoutMs: 400,
+      sseHeartbeatIntervalMs: 300,
+      // Only join shapes are stored on disk: main does not yet put the tables of its own
+      // restored shapes back into the publication (PR #15 does).
+      experimentalJoins: storageDir
+        ? { sqlitePath: path.join(storageDir, "joins.sqlite") }
+        : true,
+      onShapeError: (_handle, error) => errors.push(error),
+      ...config,
+    });
+    port = electric.port;
+    // A plain shape on the tick table puts it in the publication. Every `settle` writes to it,
+    // so the server always sees a transaction newer than the changes a test is waiting for.
+    if (electric.joinManager) {
+      const res = await electric.handler(
+        new Request(
+          `http://test/v1/shape?table=${encodeURIComponent(`"${schema}".tick`)}&offset=-1`
+        )
+      );
+      if (res.status !== 200) throw new Error(`tick shape failed: ${await res.text()}`);
+    }
+  };
+  await boot();
 
   const exec = async (sql: string): Promise<void> => {
     await admin.query(sql);
@@ -89,17 +128,6 @@ export async function startJoinHarness(
     const results = await admin.query(sql);
     return results[results.length - 1]?.rows ?? [];
   };
-
-  // A plain shape on the tick table puts it in the publication. Every `settle` writes to it, so
-  // the server always sees a transaction newer than the changes a test is waiting for.
-  if (electric.joinManager) {
-    const res = await electric.handler(
-      new Request(
-        `http://test/v1/shape?table=${encodeURIComponent(`"${schema}".tick`)}&offset=-1`
-      )
-    );
-    if (res.status !== 200) throw new Error(`tick shape failed: ${await res.text()}`);
-  }
 
   const joinUrl = (query: string, extra: Record<string, string> = {}): string => {
     const url = new URL(`${electric.url}/v1/join`);
@@ -110,7 +138,9 @@ export async function startJoinHarness(
 
   return {
     schema,
-    electric,
+    get electric() {
+      return electric;
+    },
     shapeErrors: errors,
     exec,
     rows,
@@ -135,14 +165,10 @@ export async function startJoinHarness(
         }),
       ]).finally(() => clearTimeout(timer));
     },
-    async readLog(query, extra = {}) {
-      const log: JoinLog = {
-        handle: "",
-        offset: "-1",
-        schema: {},
-        rows: new Map(),
-        messages: [],
-      };
+    async readLog(query, extra = {}, from) {
+      const log: JoinLog = from
+        ? { ...from, rows: new Map(from.rows), messages: [] }
+        : { handle: "", offset: "-1", schema: {}, rows: new Map(), messages: [] };
       for (let page = 0; page < 10_000; page++) {
         const url = new URL(joinUrl(query, extra));
         url.searchParams.set("offset", log.offset);
@@ -178,8 +204,14 @@ export async function startJoinHarness(
       }
       throw new Error("The join shape log never reached up-to-date");
     },
+    async restart(whileDown) {
+      await electric.stop();
+      await whileDown?.();
+      await boot();
+    },
     async stop() {
       await electric.stop().catch(() => {});
+      if (storageDir) rmSync(storageDir, { recursive: true, force: true });
       await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
       await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
       await admin.query(`DROP PUBLICATION IF EXISTS "${publicationName}"`).catch(() => {});

@@ -106,13 +106,23 @@ export interface JoinShapeSource {
   params: Record<string, unknown> | undefined;
 }
 
+/**
+ * What the log store keeps for a join shape besides the usual shape fields: the request that
+ * made it and the tables it reads, so a later process can plan it again and keep serving it.
+ */
+export interface JoinShapeDefinition extends ShapeDefinition {
+  joinQuery: string;
+  joinParams?: Record<string, unknown>;
+  joinTables: Array<{ schema: string; table: string; oid: number }>;
+}
+
 export class JoinShape {
   readonly plan: JoinPlan;
   readonly replica: ReplicaMode;
   readonly handle: string;
   readonly registryKey: string;
   readonly instance: ShapeInstance;
-  readonly definition: ShapeDefinition;
+  readonly definition: JoinShapeDefinition;
   /** The request that created the shape, kept so it can be rebuilt after an invalidation. */
   readonly source: JoinShapeSource;
 
@@ -126,6 +136,8 @@ export class JoinShape {
   private dirty: DirtyMarks = emptyMarks();
   private dirtyLabel: TxLabel | null = null;
   private draining = false;
+  /** Set when the process is shutting down: no more work, and nothing is deleted. */
+  private stopped = false;
   private settled = 0n;
   private readonly settleWaiters: Array<{
     lsn: bigint;
@@ -147,10 +159,21 @@ export class JoinShape {
     this.handle = options.handle;
     this.host = options.host;
     this.registryKey = joinRegistryKey(options.plan.virtualTable, options.replica);
+    const tables = new Map<string, { schema: string; table: string; oid: number }>();
+    for (const alias of options.plan.aliases) {
+      tables.set(alias.tableKey, {
+        schema: alias.schema,
+        table: alias.table,
+        oid: alias.relation.oid,
+      });
+    }
     this.definition = {
       schema: options.plan.virtualRelation.schema,
       table: options.plan.virtualRelation.table,
       replica: options.replica,
+      joinQuery: options.source.sql,
+      joinParams: options.source.params,
+      joinTables: Array.from(tables.values()),
     };
     this.instance = new ShapeInstance({
       handle: options.handle,
@@ -248,9 +271,12 @@ export class JoinShape {
 
     if (this.isInvalidated) throw new JoinShapeInterrupted();
     this.instance.finalizeSnapshotStream();
-    this.initialSnapshot = snapshot!;
+    this.startMaintaining(snapshot!);
+  }
 
-    // Transactions the snapshot already contains need no work. The rest are applied now.
+  /** Takes over from a full query: what it already contains needs no work, the rest is applied. */
+  private startMaintaining(snapshot: PgSnapshot): void {
+    this.initialSnapshot = snapshot;
     for (const pending of this.preInit) {
       if (this.isInSnapshot(pending.label.xid)) continue;
       mergeMarks(this.dirty, pending.marks);
@@ -262,6 +288,96 @@ export class JoinShape {
     } else {
       this.schedule();
     }
+  }
+
+  /**
+   * Continues a shape that an earlier process stored. The full query runs once and only the
+   * difference to the stored rows is appended to the log, so clients keep their handle and
+   * offset and receive just what changed while the server was away. Nothing about the earlier
+   * process is trusted beyond the stored rows: whatever it had not applied yet is covered by the
+   * query. Changes noted while the query runs are handled as in `initialize`.
+   */
+  async recover(): Promise<void> {
+    const relation = this.plan.virtualRelation;
+    if (!this.instance.rehydrateFromStore(relation)) {
+      throw new JoinQueryError("The stored join shape is incomplete");
+    }
+    const stored = this.host.store.getAllRowStates(this.handle);
+    for (const [rowKey, row] of stored) {
+      this.trackRow(this.plan.rootKeyOf(row), rowKey);
+    }
+
+    const seen = new Set<string>();
+    const changes: WalChange[] = [];
+    const added: Array<{ rootKey: string; rowKey: string }> = [];
+    const maxRows = this.host.maxRows;
+    let snapshot: PgSnapshot | null = null;
+    let lsn = 0n;
+
+    await this.host.runner.read(async (session) => {
+      snapshot = session.pgSnapshot;
+      lsn = session.lsn;
+      await session.queryBatches(
+        this.plan.fullStatement(),
+        this.host.snapshotBatchSize,
+        (rawRows) => {
+          if (this.isInvalidated || this.stopped) throw new JoinShapeInterrupted();
+          for (const raw of rawRows) {
+            const row = this.toOutputRow(raw);
+            const rowKey = buildRowKey(relation, row);
+            seen.add(rowKey);
+            const oldRow = stored.get(rowKey);
+            if (!oldRow) {
+              changes.push({ kind: "insert", relation, newRow: row });
+              added.push({ rootKey: this.plan.rootKeyOf(row), rowKey });
+            } else if (this.rowDiffers(oldRow, row)) {
+              changes.push({
+                kind: "update",
+                relation,
+                oldRow,
+                keyRow: null,
+                newRow: row,
+                unchangedToastColumns: new Set(),
+              });
+            }
+          }
+          if (maxRows > 0 && seen.size > maxRows) this.tooLarge();
+        }
+      );
+    });
+    if (this.isInvalidated || this.stopped) throw new JoinShapeInterrupted();
+
+    for (const [rowKey, oldRow] of stored) {
+      if (seen.has(rowKey)) continue;
+      changes.push({ kind: "delete", relation, oldRow, keyRow: null });
+      this.untrackRow(this.plan.rootKeyOf(oldRow), rowKey);
+    }
+    for (const { rootKey, rowKey } of added) this.trackRow(rootKey, rowKey);
+
+    if (changes.length > 0) {
+      // No transaction id: the difference belongs to no single transaction, and an invented id
+      // could satisfy a client that waits for a real one. Without an id the log only accepts
+      // positions after the first snapshot, which any later reading of the WAL position is.
+      const floor = (this.host.store.getShapeMeta(this.handle)?.snapshotLsn ?? 0n) + 1n;
+      const tx: CommittedTransaction = {
+        xid: 0,
+        lsn: lsn > floor ? lsn : floor,
+        commitTimestampUs: BigInt(Date.now()) * 1000n,
+        changes,
+      };
+      this.instance.applyChanges(tx, changes);
+    }
+    // The rows now reflect everything committed up to the query, which is at or past whatever
+    // position clients were told before the restart.
+    this.instance.advanceGlobalLsn(lsn);
+    this.startMaintaining(snapshot!);
+  }
+
+  private rowDiffers(oldRow: RowData, row: RowData): boolean {
+    for (const output of this.plan.outputs) {
+      if (cellText(oldRow[output.name]) !== cellText(row[output.name])) return true;
+    }
+    return false;
   }
 
   private tooLarge(): never {
@@ -288,7 +404,7 @@ export class JoinShape {
    * later in `drain`, so WAL ingestion is never blocked on a query.
    */
   noteTransaction(tx: CommittedTransaction, changes: DmlChange[]): void {
-    if (this.isInvalidated) return;
+    if (this.isInvalidated || this.stopped) return;
     if (this.isInitialized && this.isInSnapshot(tx.xid)) return;
 
     const marks = emptyMarks();
@@ -371,7 +487,7 @@ export class JoinShape {
 
   /** Called for transactions that did not touch this shape, so its settled LSN keeps up. */
   observeLsn(lsn: bigint): void {
-    if (this.isInvalidated || this.isBusy) return;
+    if (this.isInvalidated || this.stopped || this.isBusy) return;
     this.advanceSettled(lsn);
   }
 
@@ -411,6 +527,15 @@ export class JoinShape {
     this.preInit = [];
   }
 
+  /**
+   * Ends all work without touching what is stored. Used at shutdown when the store outlives the
+   * process: the next process picks the shape up with `recover`.
+   */
+  stop(): void {
+    this.stopped = true;
+    this.abandon(new Error("The server is shutting down"));
+  }
+
   private schedule(): void {
     if (this.draining) return;
     this.draining = true;
@@ -419,7 +544,7 @@ export class JoinShape {
 
   private async drain(): Promise<void> {
     try {
-      while (!this.isInvalidated && !marksAreEmpty(this.dirty)) {
+      while (!this.isInvalidated && !this.stopped && !marksAreEmpty(this.dirty)) {
         const marks = this.dirty;
         const label = this.dirtyLabel!;
         this.dirty = emptyMarks();
@@ -430,7 +555,7 @@ export class JoinShape {
             await this.refresh(marks, label);
             break;
           } catch (err) {
-            if (this.isInvalidated) return;
+            if (this.isInvalidated || this.stopped) return;
             attempt++;
             // A query Postgres rejects will be rejected again. Anything else may be a dropped
             // connection, which is worth a few retries before giving the shape up.
@@ -443,11 +568,14 @@ export class JoinShape {
       }
     } catch (err) {
       this.draining = false;
-      this.host.fail(this, err instanceof Error ? err : new Error(String(err)));
+      if (!this.stopped) {
+        this.host.fail(this, err instanceof Error ? err : new Error(String(err)));
+      }
       return;
+    } finally {
+      this.draining = false;
     }
-    this.draining = false;
-    if (!this.isInvalidated) this.markSettled();
+    if (!this.isInvalidated && !this.stopped) this.markSettled();
   }
 
   private async refresh(marks: DirtyMarks, label: TxLabel): Promise<void> {
@@ -497,7 +625,7 @@ export class JoinShape {
       }
     });
 
-    if (this.isInvalidated || roots.size === 0) return;
+    if (this.isInvalidated || this.stopped || roots.size === 0) return;
 
     // Root keys from the WAL and from query results are both Postgres text output under the same
     // session settings, so they match. Should a fresh row still come back under a root key spelled
@@ -528,14 +656,7 @@ export class JoinShape {
         tracked.push(() => this.trackRow(rootKey, rowKey));
         continue;
       }
-      let differs = false;
-      for (const output of this.plan.outputs) {
-        if (cellText(oldRow[output.name]) !== cellText(row[output.name])) {
-          differs = true;
-          break;
-        }
-      }
-      if (differs) {
+      if (this.rowDiffers(oldRow, row)) {
         changes.push({
           kind: "update",
           relation,

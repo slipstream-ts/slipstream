@@ -29,7 +29,10 @@ const QUERY = `SELECT t.id, t.title, u.name FROM todos t JOIN users u ON u.id = 
 
 type Script = (statement: SqlStatement) => JoinResultRow[] | Promise<JoinResultRow[]>;
 
-function setup(script: Script, limits: { maxRows?: number; batchSize?: number } = {}) {
+function setup(
+  script: Script,
+  limits: { maxRows?: number; batchSize?: number; store?: MemoryShapeLogStore } = {}
+) {
   const statements: SqlStatement[] = [];
   const failures: Error[] = [];
   /** Rows handed over batch by batch, as a portal would: reading stops when a batch is refused. */
@@ -58,7 +61,7 @@ function setup(script: Script, limits: { maxRows?: number; batchSize?: number } 
   };
   const host: JoinShapeHost = {
     runner,
-    store: new MemoryShapeLogStore(),
+    store: limits.store ?? new MemoryShapeLogStore(),
     snapshotBatchSize: limits.batchSize ?? 100,
     autoCompactThreshold: 0,
     autoCompactKeepTail: 0,
@@ -80,7 +83,7 @@ function setup(script: Script, limits: { maxRows?: number; batchSize?: number } 
   };
   const note = (xid: number, lsn: bigint, changes: WalChange[]) =>
     shape.noteTransaction(tx(xid, lsn, changes), changes as never);
-  return { shape, statements, failures, note, handed };
+  return { shape, statements, failures, note, handed, store: host.store };
 }
 
 const isSnapshot = (s: SqlStatement) => !s.sql.includes("DISTINCT") && !s.sql.includes("ANY(");
@@ -222,6 +225,78 @@ describe("join shapes: maintenance loop", () => {
     assert.equal(failures.length, 1);
     assert.match(failures[0]!.message, /more than 2 rows/);
     assert.equal(shape.currentRows().length, 1, "nothing from the oversized result was stored");
+  });
+
+  it("continues a stored shape with the difference only, and with what commits meanwhile", async () => {
+    // First process: three rows, then a change that is noted but never applied.
+    const first = setup((statement) => {
+      if (isSnapshot(statement)) {
+        return [row("10", "milk", "ann", "1"), row("11", "eggs", "ann", "1"), row("12", "tea", "bob", "2")];
+      }
+      if (isProbe(statement)) return [{ r0: "10" }, { r0: "11" }];
+      return [row("10", "milk", "ANN", "1"), row("11", "eggs", "ANN", "1")];
+    });
+    await first.shape.initialize();
+    const offsetBefore = first.shape.instance.currentOffset;
+    const store = first.store as MemoryShapeLogStore;
+    const entriesBefore = store.getEntryCount("h1");
+    first.note(70, 130n, [renameUser("1", "ann", "ANN")]);
+    assert.equal(first.statements.filter(isProbe).length, 1, "the work had started");
+    first.shape.stop();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(store.getEntryCount("h1"), entriesBefore, "a stopped shape writes nothing more");
+    assert.deepEqual(first.failures, [], "and being cut off is not a failure");
+
+    // Second process, same store and handle. While it was away: 10 changed, 11 went, 13 came.
+    let releaseQuery!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseQuery = resolve));
+    const second = setup(
+      async (statement) => {
+        if (isSnapshot(statement)) {
+          await gate;
+          return [row("10", "milk", "ANN", "1"), row("12", "tea", "bob", "2"), row("13", "jam", "bob", "2")];
+        }
+        if (isProbe(statement)) return [{ r0: "12" }, { r0: "13" }];
+        return [row("12", "tea", "BOB", "2"), row("13", "jam", "BOB", "2")];
+      },
+      { store }
+    );
+    const ready = second.shape.recover();
+    // Replayed from the WAL, and already part of what the query returns.
+    second.note(45, 130n, [renameUser("1", "ann", "ANN")]);
+    second.note(40, 140n, [renameUser("2", "bo", "bob")]);
+    // Still running when the query took its snapshot: applied afterwards.
+    second.note(55, 150n, [renameUser("2", "bob", "BOB")]);
+    releaseQuery();
+    await ready;
+
+    const afterReconcile = store.readAfter("h1", offsetBefore, 100).entries;
+    assert.deepEqual(
+      afterReconcile.map((m) => `${m.headers.operation} ${m.key.split("/")[1]}`).sort(),
+      [`delete "11"`, `insert "13"`, `update "10"`]
+    );
+    assert.deepEqual(
+      afterReconcile.map((m) => m.headers.txids ?? []),
+      [[], [], []],
+      "the difference carries no invented transaction id"
+    );
+    assert.equal(second.shape.instance.handle, "h1");
+
+    await second.shape.whenSettled(150n);
+    const probes = second.statements.filter(isProbe);
+    assert.equal(probes.length, 1, "only the transaction the query missed is looked at");
+    assert.deepEqual(probes[0]!.params, ["2"]);
+    assert.deepEqual(
+      second.shape.currentRows().map((r) => `${r.id} ${r.name}`).sort(),
+      ["10 ANN", "12 BOB", "13 BOB"]
+    );
+    assert.equal(store.getEntryCount("h1"), entriesBefore + 5);
+    assert.deepEqual(second.failures, []);
+  });
+
+  it("refuses to continue a shape that is not in the store", async () => {
+    const { shape } = setup(() => []);
+    await assert.rejects(shape.recover(), /incomplete/);
   });
 
   it("builds a shape again when a TRUNCATE lands during its first snapshot", async () => {

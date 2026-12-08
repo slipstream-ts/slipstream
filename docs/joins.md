@@ -104,7 +104,11 @@ asked; the query-back path is also where the performance work would go.
 
 Enable with `ELECTRIC_EXPERIMENTAL_JOINS=true` or `startElectricServer({ experimentalJoins: true })`.
 Options (`experimentalJoins: { ... }`): `maxShapes` (1000), `maxRowsPerShape` (1,000,000),
-`maxConnections` (2), `statementTimeoutMs` (120000), `authorize`.
+`maxConnections` (2), `statementTimeoutMs` (120000), `authorize`, `sqlitePath`.
+
+Join shapes are stored in a SQLite file of their own next to the main one (`shapes.sqlite` gives
+`shapes.joins.sqlite`), or in memory when the main store is in memory. `sqlitePath` overrides
+the location, and `:memory:` turns storing off.
 
 Request: `GET /v1/join?query=<SQL>&offset=-1`, then the usual `handle`, `offset`, `live`,
 `live_sse`, `cursor`, `replica` parameters. Query parameters go in `params[1]=...` like shape
@@ -185,6 +189,24 @@ An asynchronous loop per shape then takes everything marked so far and, in one
 WAL ingestion never waits for these queries. Under load, many transactions collapse into one
 pass, so the work is bounded by the number of distinct affected roots, not by the write rate.
 
+**Restarts.** A join shape is stored with the query and parameters that made it. At start, each
+stored shape is planned again from the catalog and reconciled: the full query runs once in a
+`REPEATABLE READ READ ONLY` transaction, the result is compared with the stored rows, and only the
+difference is appended to the log. Then maintenance continues as after a first snapshot. Clients
+keep their handle and offset and receive what changed while the server was away.
+
+Reconciling does not depend on how the previous process ended. Work it had noted but not applied
+is covered by the query, so a killed process and a clean stop are handled the same way, and
+nothing has to be written atomically with the main store's replication position. The price is
+one full query per stored shape at start. Shapes are reconciled one at a time in the background.
+A request for a shape waits for its turn, and new shapes are not held up.
+
+A stored shape is given up (clients get `409` and sync again) when its query can no longer be
+planned, when its output columns or the layout of a joined table changed while the server was
+stopped, when the result outgrew `maxRowsPerShape`, or when Postgres stays unreachable through
+the retries. The tables of all stored shapes are put back into the publication before its first
+update, so no joined table drops out of it during start.
+
 **Failure handling.** `TRUNCATE` on a joined table, a changed or renamed table (noticed from the
 relation descriptions in the replication stream), an update without its old row, a result that
 outgrows `maxRowsPerShape`, or a query Postgres rejects all retire the shape: clients get
@@ -226,8 +248,11 @@ little work and produce no log entries.
 - **`txids`.** Changes carry the xid of the newest transaction in the batch that triggered them.
   A client waiting for a specific earlier xid (`awaitTxId`) may not see it when transactions were
   batched. Wait on the LSN instead, or see "What is left".
-- **Restarts.** Join shape logs are kept in an in-memory SQLite store. After a restart clients
-  get `409` and re-sync. Ordinary shapes keep their zero-downtime behaviour.
+- **Restarts.** With a store on disk, shapes keep their handles and offsets (see "How it
+  works"). The changes found by reconciling are appended as one batch without `txids`, since
+  they belong to no single transaction. Right after a restart a shape serves its stored log
+  only once it is reconciled, so a response never claims up-to-date with rows from before the
+  restart.
 
 ## Security
 
@@ -252,18 +277,26 @@ little work and produce no log entries.
 - SQL subset as listed above.
 - Every joined table is switched to `REPLICA IDENTITY FULL` (as for ordinary shapes here), which
   enlarges its WAL records.
-- The result's row keys and the log are held in memory. A very large join costs RAM; narrow it
-  with `WHERE`.
+- The result's row keys are held in memory, and so is the log when the store is in memory. A
+  very large join costs RAM; narrow it with `WHERE`.
 - The first snapshot runs on the main thread's connection, in batches. A huge first snapshot
   competes with WAL ingestion for the event loop.
 - A dropped table is only noticed when another change triggers a re-query that fails.
-- No eviction: shapes live until deleted, invalidated or restart.
+- A changed primary key on a joined table is not noticed while the server runs (with
+  `REPLICA IDENTITY FULL` the replication stream does not say which columns form the key). It
+  is noticed when a shape is created or reconciled.
+- No eviction: shapes live until deleted or invalidated.
+- Start-up cost grows with the stored join shapes: each is reconciled with one full query, and
+  its stored rows are held in memory while that runs.
+- The join store uses the same SQLite settings as the main store (`synchronous = NORMAL`), so a
+  power loss can lose its last writes. A killed process cannot.
 
 ## Tests
 
 - `test/join-sql.test.ts`: parser and planner, including the exact SQL generated.
 - `test/join-shape.test.ts`: the maintenance loop with a scripted runner (changes during the
-  first snapshot, retries, limits while reading, interrupted snapshot).
+  first snapshot, retries, limits while reading, interrupted snapshot, continuing a stored
+  shape).
 - `test/join-live.test.ts`: end to end on Postgres with the bundled client: inner, left,
   anti-join, three tables, composite keys, self-join, parameters, SSE, replica modes, errors,
   `TRUNCATE`, schema change, delete, auth (including delete by handle), decimal literals,
@@ -271,7 +304,18 @@ little work and produce no log entries.
 - `test/join-oracle.test.ts`: random transactions (including primary key moves and rollbacks)
   against 12 join shapes over five tables, with Postgres as the oracle after each batch. Both the
   stored rows and a from-scratch replay of the HTTP log must equal the query result.
-  `JOIN_FUZZ_SEED` and `JOIN_FUZZ_ROUNDS` control it; it prints the seed on failure.
+  A third client keeps its offset from round to round. Every 15 rounds the server is stopped and
+  started again on the same stores, with writes while it is down and sometimes with work still
+  pending, and all three views must still equal Postgres under the same handles.
+  `JOIN_FUZZ_SEED`, `JOIN_FUZZ_ROUNDS` and `JOIN_FUZZ_RESTART_EVERY` control it; it prints the
+  seed on failure.
+- `test/join-restart.test.ts`: restarts in detail: only the difference is appended, a live
+  client stays on its shape without a `must-refetch`, nothing is appended when nothing changed,
+  work pending at the stop is caught up, and a shape whose columns changed while stopped is
+  given up without touching the others.
+- `test/join-crash.test.ts`: the CLI as a real process with its stores on disk, killed with
+  `SIGKILL` while writes are in flight and later stopped with `SIGTERM`. A client continues from
+  its offset both times and never sees anything but `200`.
 
 The official `@electric-sql/client@1.5.28` was run by hand against `/v1/join` (typed columns,
 parameters, live updates) and needs no changes.
@@ -290,8 +334,15 @@ parameters, live updates) and needs no changes.
 - **PR #10 (node:http fast path) and the integration branch (#28).** #10 replaces the
   Request/Response flow. The port is mechanical: build a second core handler with the same facade
   and route `/v1/join` to it after the checks in `src/join/http.ts`.
-- **PR #20 (slot loss).** A slot reset must also drop join shapes: call
-  `joinManager.close()`-style invalidation where #20 resets shapes.
+- **PR #20 (slot loss).** A slot reset must also reach join shapes. Now that they are
+  reconciled from Postgres, they do not need to be dropped: reconciling them again where #20
+  resets ordinary shapes is enough.
+- **PR #15 (graceful shutdown).** On main, `ShapeManager` does not put the tables of its
+  restored shapes back into the publication, so the next publication update drops them. That
+  is true for any new shape after a restart, and reconciling stored join shapes is such an
+  update at start. #15 fixes it for ordinary shapes. Join shapes re-claim their own tables. #15
+  also takes an exclusive lock on the SQLite file, and the join store gets that for free because
+  it is the same store class.
 - **PR #26/#27 (fuzz suite).** The oracle test here is a plain `*.test.ts` because main has no
   `test:fuzz` script yet. Once #26 lands it can move to `test/fuzz/` and take `FUZZ_SEED`.
 
@@ -301,9 +352,9 @@ Roughly in order of value:
 
 1. **Aggregates** (`count`, `sum`, `min`, `max`, `avg` with `GROUP BY`). Same machinery with the
    group key as the row identity: probe for affected groups, re-query those groups.
-2. **Persistence across restarts.** Store join shapes in the main SQLite file with their SQL, and
-   on boot reconcile each one (full query, diff against stored rows, append the difference) so
-   clients keep their handles and offsets.
+2. **Cheaper starts.** Every stored shape is reconciled with a full query at start. Recording a
+   settled position per shape, in the same SQLite transaction as its rows, would let a shape
+   that is known to be current skip the query and replay the WAL instead.
 3. **Key-scoped re-query for all-inner joins.** When every join is `INNER`, a changed row can be
    re-queried by its own key instead of by root, which shrinks the work for wide fan-outs.
 4. **Snapshots off the main thread** through the snapshot worker pool, and eviction (TTL/LRU,

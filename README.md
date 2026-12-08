@@ -86,7 +86,8 @@ new ShapeStream({
 
 Inner and left joins over up to 8 tables are supported, with any `ON` and `WHERE` condition the
 shape `where` grammar allows. Postgres evaluates every condition, so results cannot drift from
-what the query returns. Design, limits, security notes and the roadmap are in
+what the query returns. Join shapes are stored next to the main SQLite file and keep their handles
+and offsets across restarts. Design, limits, security notes and the roadmap are in
 [docs/joins.md](docs/joins.md).
 
 ---

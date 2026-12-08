@@ -24,7 +24,7 @@ import {
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
 import { createJoinHttpHandler, type JoinAuthorizer } from "../join/http.ts";
-import { JoinShapeManager } from "../join/join-manager.ts";
+import { JoinShapeManager, joinStorePathFor } from "../join/join-manager.ts";
 import { PgJoinQueryRunner } from "../join/runner.ts";
 
 export interface ExperimentalJoinsConfig {
@@ -37,6 +37,12 @@ export interface ExperimentalJoinsConfig {
   maxConnections?: number;
   /** Statement timeout for join queries. Default 120000. */
   statementTimeoutMs?: number;
+  /**
+   * SQLite file for join shapes, so they survive a restart with their handles and offsets.
+   * Defaults to a file next to `sqlitePath` (`shapes.db` gives `shapes.joins.db`), and to memory
+   * when ordinary shapes are kept in memory. `:memory:` turns it off.
+   */
+  sqlitePath?: string;
   /**
    * Decides per request whether a join query may be served. Required for joins when
    * `authorizeRequest` is set, because that hook only sees single-table shape definitions.
@@ -193,6 +199,9 @@ export async function startElectricServer(
           }),
           snapshotProvider,
           publicationManager,
+          storePath:
+            joinsConfig.sqlitePath ??
+            joinStorePathFor(config.store ? undefined : config.sqlitePath),
           chunkBytesThreshold,
           snapshotBatchSize: config.snapshotBatchSize,
           stackId: config.stackId,

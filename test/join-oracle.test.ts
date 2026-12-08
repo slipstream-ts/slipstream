@@ -6,19 +6,31 @@
  * hold exactly the rows Postgres returns for its query, both in its stored state and in the log a
  * client would replay from the start.
  *
- * JOIN_FUZZ_SEED picks the random sequence (printed on failure), JOIN_FUZZ_ROUNDS its length.
+ * Every few rounds the server is stopped and started again, with more writes while it is down
+ * and sometimes with work still pending. The shapes must come back under the same handles, and a
+ * client that kept its offset must end up with the same rows as one that starts over.
+ *
+ * JOIN_FUZZ_SEED picks the random sequence (printed on failure), JOIN_FUZZ_ROUNDS its length,
+ * JOIN_FUZZ_RESTART_EVERY how often the server restarts (0 for never).
  */
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { Shape, ShapeStream } from "../src/client/shape-stream.ts";
 import type { RowData } from "../src/types.ts";
-import { canonicalRows, startJoinHarness, waitFor, type JoinHarness } from "./join-harness.ts";
+import {
+  canonicalRows,
+  startJoinHarness,
+  waitFor,
+  type JoinHarness,
+  type JoinLog,
+} from "./join-harness.ts";
 import { probeLivePostgres } from "./live-pg.ts";
 
 const pgAvailable = await probeLivePostgres();
 const SEED = Number(process.env.JOIN_FUZZ_SEED ?? (Date.now() & 0x7fffffff));
 const ROUNDS = Number(process.env.JOIN_FUZZ_ROUNDS ?? 60);
+const RESTART_EVERY = Number(process.env.JOIN_FUZZ_RESTART_EVERY ?? 15);
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -223,6 +235,8 @@ describe("Join shapes: random transactions with Postgres as the oracle", { skip:
   }
 
   const handles = new Map<string, string>();
+  /** Per query, a client that never starts over: it continues from the offset it last saw. */
+  const followers = new Map<string, JoinLog>();
 
   async function check(q: FuzzQuery, context: string): Promise<void> {
     const extra: Record<string, string> = {};
@@ -242,13 +256,21 @@ describe("Join shapes: random transactions with Postgres as the oracle", { skip:
       q.columns
     );
     const label = `${q.name} (${context})`;
+    const follower = await h.readLog(q.sql(s), extra, followers.get(q.name));
+    followers.set(q.name, follower);
+    assert.equal(follower.handle, log.handle, `the follower was sent elsewhere: ${label}`);
+    assert.deepEqual(
+      canonicalRows(follower.rows.values(), q.columns),
+      expected,
+      `a client that kept its offset differs from Postgres: ${label}`
+    );
     assert.deepEqual(replayed, expected, `log replay differs from Postgres: ${label}`);
     assert.deepEqual(stored, expected, `stored rows differ from Postgres: ${label}`);
     assert.equal(log.rows.size, expected.length, `duplicate or missing keys: ${label}`);
   }
 
   before(async () => {
-    h = await startJoinHarness("jfz");
+    h = await startJoinHarness("jfz", {}, { persist: true });
     s = `"${h.schema}"`;
     await h.exec(`
       CREATE TABLE ${s}.a (id int PRIMARY KEY, k int, v text, flag boolean NOT NULL DEFAULT true);
@@ -297,6 +319,17 @@ describe("Join shapes: random transactions with Postgres as the oracle", { skip:
           await Promise.all([writing, ...late.map((q) => h.readLog(q.sql(s), paramsOf(q)))]);
         } else {
           for (const tx of lastTransactions) await h.exec(tx);
+        }
+
+        if (RESTART_EVERY > 0 && round > 4 && round % RESTART_EVERY === RESTART_EVERY - 1) {
+          // Stop right behind the writes above, so some of them may not be applied yet, and
+          // write more while nothing is listening.
+          lastTransactions.push("-- restart --");
+          await h.restart(async () => {
+            const offline = Array.from({ length: int(0, 3) }, transaction);
+            lastTransactions.push(...offline);
+            for (const tx of offline) await h.exec(tx);
+          });
         }
 
         // Let some rounds pile up, so shapes also catch up over several batches at once.
