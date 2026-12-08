@@ -87,7 +87,7 @@ Checked against Postgres on the same data:
 | Arithmetic | `+`, `-`, `*`, `/`, `%`, unary minus, with Postgres's integer, `numeric` and float rules |
 | Text | `\|\|`, `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE` |
 | Null and boolean tests | `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] FALSE`, `IS [NOT] UNKNOWN`, `IS [NOT] DISTINCT FROM` |
-| Membership and range | `[NOT] IN (...)`, `[NOT] BETWEEN ... AND ...`, row values such as `(a, b) = (1, 'x')` |
+| Membership and range | `[NOT] IN (...)`, `[NOT] BETWEEN [SYMMETRIC] ... AND ...`, row values such as `(a, b) = (1, 'x')` |
 | Arrays | `=`, `@>`, `<@`, `&&`, `\|\|`, `= ANY(array)`, `> ALL(array)`, `ARRAY[...]` and `'{...}'` literals |
 | Casts | `value::type` |
 | Parameters | `$1`, `$2`, ... |
@@ -95,8 +95,6 @@ Checked against Postgres on the same data:
 | Subqueries | `[NOT] IN (SELECT col FROM other_table WHERE ...)`, including nested ones and row values |
 
 Anything else is rejected with a `400`. In particular these are **not** supported, although upstream Electric supports some of them: `^`, the bitwise operators (`&`, `|`, `#`, `~`), `|/`, `@`, the operator spellings `~~` and `~~*`, regular expressions (`~`, `SIMILAR TO`), `CASE`, `CAST(x AS type)`, array subscripts, JSON access operators (`->`, `->>`), `EXISTS (...)`, `= ANY (SELECT ...)`, and every function not in the list above, including `now()` and other functions whose result changes over time.
-
-`BETWEEN SYMMETRIC` is not supported either, but it is not always rejected: with quoted bounds (`BETWEEN SYMMETRIC 'z' AND 'a'`) it is currently accepted and evaluated as a plain `BETWEEN`. Do not use it.
 
 ### Subqueries
 

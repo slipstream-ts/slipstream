@@ -45,7 +45,7 @@ The upstream column below describes Electric's sync service as documented at the
 
 - **Production history.** This is the big one. Upstream has been run at scale by many teams, and its edge cases have been found and fixed over years.
 - **Multi-core throughput.** The BEAM spreads shape processing across cores. `electric-ts` applies the replication stream on one thread, so its ceiling for write-heavy workloads with many shapes is lower. We have not measured the two side by side.
-- **Typed `WHERE` evaluation for more types.** Upstream compares dates, times, timestamps, intervals and UUIDs as typed values and supports more operators (`^`, bitwise operators, `BETWEEN SYMMETRIC`, and others). `electric-ts` compares those types as text and does not support those operators. Details in [Limitations](limitations.md#where-clauses).
+- **Typed `WHERE` evaluation for more types.** Upstream compares dates, times, timestamps, intervals and UUIDs as typed values and supports more operators (`^`, bitwise operators, and others). `electric-ts` compares those types as text and does not support those operators. Details in [Limitations](limitations.md#where-clauses).
 - **Observability integrations.** OpenTelemetry traces, Prometheus and StatsD metrics, Sentry.
 - **More connection options.** A separate pooled URL for queries (`ELECTRIC_POOLED_DATABASE_URL`), IPv6 switches, a CA certificate file setting, TCP keepalive tuning, connection pool sizing.
 - **More operational controls.** Request concurrency limits, shape hibernation and suspension settings, log levels, an explicit manual-publication mode.
