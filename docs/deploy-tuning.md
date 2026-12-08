@@ -56,18 +56,19 @@ Alert when `active` is false for more than a few minutes, or when `wal_status` i
 
 ### If the slot is invalidated (`wal_status = 'lost'`)
 
-electric-ts cannot resume from a lost slot. It currently keeps retrying `START_REPLICATION` in the
-background, so shapes stop receiving changes while HTTP keeps serving the last known state. To
-recover:
+electric-ts cannot resume from a lost slot, so it starts over on its own. Each time it connects for
+replication it checks the slot first. If the slot is lost, missing, or was recreated while
+electric-ts was away, it:
 
-1. Stop electric-ts.
-2. Drop the slot: `SELECT pg_drop_replication_slot('electric_ts_slot_default');`
-3. Delete `shapes.sqlite` (and its `-wal`/`-shm` files) from `ELECTRIC_STORAGE_DIR`. The shape
-   logs were built from the old stream, and keeping them with a new slot would silently skip the
-   changes made while the slot was gone.
-4. Start electric-ts. It creates a new slot, and clients refetch their shapes.
+1. Makes sure a usable slot exists: a lost slot is dropped and created again, a missing one is
+   created, and a slot that someone already recreated is kept.
+2. Drops every stored shape. The shape logs were built from the old stream, and keeping them
+   would silently skip the changes made while the slot was gone. Clients get `409` and refetch.
+3. Resumes replication from the new slot and logs a warning that names the reason and the number
+   of dropped shapes.
 
-The same applies if anyone drops the slot by hand while electric-ts keeps its SQLite file.
+No manual steps are needed. With `createSlotIfMissing` turned off, a missing slot is reported as an
+error instead, and you create the slot yourself.
 
 ### Removing a deployment
 
