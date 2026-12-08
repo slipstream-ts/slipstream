@@ -271,7 +271,7 @@ interface PrecompiledInList {
 }
 
 interface PrecompiledWhereContext {
-  likeRegexByNode: Map<WhereAst, RegExp | "NULL">;
+  likeRegexByNode: Map<WhereAst, LikeMatcher | "NULL">;
   inListByNode: Map<WhereAst, PrecompiledInList>;
 }
 
