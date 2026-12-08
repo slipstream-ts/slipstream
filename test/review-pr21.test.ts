@@ -5,7 +5,10 @@ import path from "node:path";
 import { describe, it } from "node:test";
 // @ts-ignore - built-in node:sqlite
 import { DatabaseSync } from "node:sqlite";
-import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+import {
+  detectAvailableMemoryBytes,
+  SqliteShapeLogStore,
+} from "../src/storage/sqlite.ts";
 import type { StoredLogEntry } from "../src/storage/interface.ts";
 
 const PAYLOAD = "x".repeat(2048);
@@ -453,5 +456,26 @@ describe("PR #21 review: SQLite tuning knobs", () => {
         `${JSON.stringify(options)} must be rejected with a RangeError`
       );
     }
+  });
+});
+
+describe("PR #21 review: memory limit detection", () => {
+  it("sizes from the process's own cgroup limit, not only a limit on the cgroup root", (t) => {
+    const constrained = (
+      process as unknown as { constrainedMemory?: () => number }
+    ).constrainedMemory?.();
+    if (
+      typeof constrained !== "number" ||
+      !(constrained > 0) ||
+      constrained >= os.totalmem()
+    ) {
+      t?.skip?.("this process has no memory limit below the host's RAM");
+      return;
+    }
+    assert.ok(
+      detectAvailableMemoryBytes() <= constrained,
+      `detected ${detectAvailableMemoryBytes()} bytes, but the process is limited to ` +
+        `${constrained} bytes (host has ${os.totalmem()})`
+    );
   });
 });

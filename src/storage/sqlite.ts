@@ -179,6 +179,21 @@ const RECLAIM_SLICE_PAGES = 512;
  */
 export function detectAvailableMemoryBytes(): number {
   const hostMem = os.totalmem();
+  // The runtime resolves the process's own cgroup (v1 or v2, including nested
+  // ones such as a systemd unit with MemoryMax= or an orchestrator's child
+  // cgroup). The fixed root paths below only see a limit set on the root of the
+  // cgroup namespace. It returns 0 (or a huge number) when there is no limit.
+  const constrained = (
+    process as unknown as { constrainedMemory?: () => number }
+  ).constrainedMemory?.();
+  if (
+    typeof constrained === "number" &&
+    Number.isFinite(constrained) &&
+    constrained > 0 &&
+    constrained < hostMem
+  ) {
+    return constrained;
+  }
   for (const cgroupPath of [
     "/sys/fs/cgroup/memory.max",
     "/sys/fs/cgroup/memory/memory.limit_in_bytes",
