@@ -16,6 +16,7 @@ import {
   arithmeticTyped,
   canonicalRoutingKey,
   castTyped,
+  coerceResult,
   compareTyped,
   dynamicNumberDomain,
   findCollationProblems,
@@ -91,6 +92,22 @@ export function encodeSubqueryTupleKey(values: unknown[]): string {
     return namespaceSubqueryScalar(values[0]);
   }
   return JSON.stringify(values.map(namespaceSubqueryScalar));
+}
+
+/**
+ * Dependency shapes key their values by the raw text Postgres printed (`1.50`), while a numeric
+ * on this side may be printed at another scale. Try the value as printed and with trailing
+ * fractional zeros removed (how numbers were keyed before numeric became exact).
+ */
+function subqueryKeyMatches(set: ReadonlySet<string>, vals: unknown[]): boolean {
+  if (set.has(encodeSubqueryTupleKey(vals))) return true;
+  if (!vals.some((v) => v instanceof PgNumeric)) return false;
+  const trimmed = vals.map((v) =>
+    v instanceof PgNumeric && v.isFinite && v.scale > 0
+      ? v.toString().replace(/\.?0+$/, "")
+      : v
+  );
+  return set.has(encodeSubqueryTupleKey(trimmed));
 }
 
 export function compileWhereClause(
@@ -465,16 +482,16 @@ function evalExpr(
     case "in": {
       const leftVal = evalExpr(ast.expr, row, params, colMap, subqueryValues);
       if (leftVal === null || leftVal === undefined) return null;
-      const inDomain = nodeInfo(ast, colMap).domain;
+      const inInfo = nodeInfo(ast, colMap);
 
       let sawNull = false;
-      for (const itemAst of ast.list) {
-        const itemVal = evalExpr(itemAst, row, params, colMap, subqueryValues);
+      for (let idx = 0; idx < ast.list.length; idx++) {
+        const itemVal = evalExpr(ast.list[idx]!, row, params, colMap, subqueryValues);
         if (itemVal === null || itemVal === undefined) {
           sawNull = true;
           continue;
         }
-        if (sqlEqualsIn(inDomain, leftVal, itemVal)) {
+        if (sqlEqualsIn(inInfo.itemDomains?.[idx] ?? inInfo.domain, leftVal, itemVal)) {
           return ast.not ? false : true;
         }
       }
@@ -494,8 +511,7 @@ function evalExpr(
           evalExpr(el, row, params, colMap, subqueryValues)
         );
         const anyNull = tupleVals.some((v) => v === null || v === undefined);
-        const encoded = encodeSubqueryTupleKey(tupleVals);
-        if (!anyNull && set.has(encoded)) {
+        if (!anyNull && subqueryKeyMatches(set, tupleVals)) {
           return ast.not ? false : true;
         }
         if (anyNull) return null;
@@ -506,8 +522,7 @@ function evalExpr(
       if (leftVal === null || leftVal === undefined) {
         return null;
       }
-      const encoded = namespaceSubqueryScalar(leftVal);
-      if (set.has(encoded)) {
+      if (subqueryKeyMatches(set, [leftVal])) {
         return ast.not ? false : true;
       }
       if (set.has("NULL")) {
@@ -598,9 +613,12 @@ function evalExpr(
 
     case "call": {
       if (ast.fnName === "COALESCE") {
+        const resultType = nodeInfo(ast, colMap).type;
         for (const argAst of ast.args) {
           const val = evalExpr(argAst, row, params, colMap, subqueryValues);
-          if (val !== null && val !== undefined) return val;
+          if (val !== null && val !== undefined) {
+            return coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
+          }
         }
         return null;
       }
@@ -612,24 +630,35 @@ function evalExpr(
         case "GREATEST": {
           const gDomain = nodeInfo(ast, colMap).domain;
           let best: unknown = null;
-          for (const a of args) {
+          let bestIdx = -1;
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
             if (a === null || a === undefined) continue;
             if (best === null || sqlCompareIn(gDomain, a, best) > 0) {
               best = a;
+              bestIdx = i;
             }
           }
-          return best;
+          // The arguments are converted to the common type, so the result is in that type.
+          return bestIdx < 0
+            ? null
+            : coerceResult(best, nodeInfo(ast.args[bestIdx]!, colMap).type, gDomain);
         }
         case "LEAST": {
           const lDomain = nodeInfo(ast, colMap).domain;
           let best: unknown = null;
-          for (const a of args) {
+          let bestIdx = -1;
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
             if (a === null || a === undefined) continue;
             if (best === null || sqlCompareIn(lDomain, a, best) < 0) {
               best = a;
+              bestIdx = i;
             }
           }
-          return best;
+          return bestIdx < 0
+            ? null
+            : coerceResult(best, nodeInfo(ast.args[bestIdx]!, colMap).type, lDomain);
         }
         case "LIKE":
         case "ILIKE": {
@@ -666,7 +695,11 @@ function evalExpr(
           ) {
             return null;
           }
-          return args[0];
+          return coerceResult(
+            args[0],
+            nodeInfo(ast.args[0]!, colMap).type,
+            nodeInfo(ast, colMap).type
+          );
         }
         case "LOWER":
           return args[0] === null || args[0] === undefined

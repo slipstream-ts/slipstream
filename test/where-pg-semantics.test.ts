@@ -135,6 +135,36 @@ describe("WHERE evaluator: Postgres number semantics (#17)", () => {
   });
 });
 
+describe("WHERE evaluator: result types of functions and IN lists (#27 review)", () => {
+  it("NULLIF returns its first argument promoted to the comparison type", () => {
+    assert.equal(matches("nullif(i, 0.5) / 2 = 1.5", { i: "3" }), true);
+    assert.equal(matches("nullif(i, 3) IS NULL", { i: "3" }), true);
+  });
+
+  it("greatest/least/coalesce return the common type", () => {
+    assert.equal(matches("greatest(n, f)::text = '2.5'", { n: "2.50", f: "0" }), true);
+    assert.equal(matches("least(n, f)::text = '0'", { n: "2.50", f: "0" }), true);
+    assert.equal(matches("greatest(i, n)::text = '5'", { i: "5", n: "2.50" }), true);
+    assert.equal(matches("coalesce(i, 0.5) / 2 = 1.5", { i: "3" }), true);
+  });
+
+  it("IN items that reference a column are compared on their own", () => {
+    // int8 vs int stays exact even though f (float8) is in the same list
+    assert.equal(matches("b IN (9007199254740992, f)", { b: "9007199254740993", f: "0" }), false);
+    assert.equal(matches("b NOT IN (9007199254740992, f)", { b: "9007199254740993", f: "0" }), true);
+    assert.equal(matches("b IN (9007199254740993, f)", { b: "9007199254740993", f: "0" }), true);
+  });
+
+  it("numeric subquery keys match the dependency's printed scale or the trimmed value", () => {
+    const f = compileWhereClause("n IN (SELECT n FROM child)");
+    const run = (n: string, keys: string[]) =>
+      f.evaluate({ id: "1", n }, rel, new Map([[0, new Set(keys)]]));
+    assert.equal(run("1.50", ["v:1.5"]), true);
+    assert.equal(run("1.50", ["v:1.50"]), true);
+    assert.equal(run("1.50", ["v:1.6"]), false);
+  });
+});
+
 describe("WHERE evaluator: text under the C collation (#17)", () => {
   it("orders by code point, not UTF-16 code unit", () => {
     // U+FF71 < U+1F642 by code point; JS `<` says the opposite
@@ -184,6 +214,9 @@ describe("Equality routing keys use the stored text form (#17)", () => {
       u: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
     });
     assert.deepEqual(eq("t = 'Hello'"), { t: "Hello" });
+    // the row side maps the text "t"/"f" to "true"/"false"; the key must match it
+    assert.deepEqual(eq("t = 't'"), { t: "true" });
+    assert.deepEqual(eq("status = 'f'"), { status: "false" });
     assert.deepEqual(eq("status = 'happy'"), { status: "happy" }); // enum: printed as written
     assert.deepEqual(eq("n = 1.5"), {}); // stored as 1.50 would be missed
     assert.deepEqual(eq("f = 1"), {});
