@@ -740,10 +740,12 @@ export class ShapeManager {
     bucket.boundInstances.add(instance);
     // Row membership only matters for shapes routed through the equality index:
     // an UPDATE that moves a row out of `col = val` may carry no old value for
-    // `col`, so the row key is the only way to find the shape. Unfiltered and
-    // complex-filtered shapes see every change on their table anyway, so
-    // tracking their rows would cost a Set and a key string per row for nothing.
-    if (!usesEqualityRouting(instance)) {
+    // `col`, so the row key is the only way to find the shape. Unfiltered shapes
+    // see every change on their table anyway, so tracking their rows would cost
+    // a key string per row for nothing. Whether a filtered shape uses the
+    // equality index is only known once its relation is (`registerShapeRouting`),
+    // so every filtered shape is tracked until then.
+    if (!instance.whereFilter) {
       instance.onRowMembershipChange = undefined;
       return;
     }
@@ -1429,7 +1431,9 @@ export class ShapeManager {
     }
     const replacementHandle = `${Date.now()}-${randomUUID().slice(0, 12)}`;
     try {
-      this.invalidateShapeInstance(shape, replacementHandle);
+      // The failed write may have been rolled back, so the store can't list the
+      // rows this shape added to the membership index.
+      this.invalidateShapeInstance(shape, replacementHandle, true);
     } catch {
       shape.invalidate(replacementHandle);
     }
@@ -1578,14 +1582,15 @@ export class ShapeManager {
 
   private invalidateShapeInstance(
     shape: ShapeInstance,
-    replacementHandle: string | null
+    replacementHandle: string | null,
+    scanAllRows = false
   ): void {
     if (shape.isInvalidated) return;
 
     const tableKey = `${shape.definition.schema}.${shape.definition.table}`;
     const bucket = this.tableRouters.get(tableKey);
     if (bucket) {
-      this.unregisterShapeRouting(tableKey, bucket, shape);
+      this.unregisterShapeRouting(tableKey, bucket, shape, scanAllRows);
     }
     if (this.activeByShapeKey.get(shape.shapeKey) === shape) {
       this.activeByShapeKey.delete(shape.shapeKey);
@@ -1676,6 +1681,9 @@ export class ShapeManager {
     );
     if (eqMap.size === 0) {
       bucket.complexFiltered.add(instance);
+      // Complex-filtered shapes see every change on the table, so the rows
+      // tracked while the snapshot loaded are not needed.
+      this.dropRowMembership(bucket, instance, false);
       return;
     }
 
@@ -1721,7 +1729,6 @@ export class ShapeManager {
     scanAllRows = false
   ): void {
     const tracksRows = instance.onRowMembershipChange !== undefined;
-    instance.onRowMembershipChange = undefined;
     bucket.boundInstances.delete(instance);
     bucket.unfiltered.delete(instance);
     bucket.complexFiltered.delete(instance);
@@ -1740,21 +1747,7 @@ export class ShapeManager {
       meta.eq = undefined;
     }
 
-    if (tracksRows && scanAllRows) {
-      // The shape's stored rows may already be gone (an abandoned snapshot), so
-      // walk the whole index. Rare, and bounded by the table's tracked rows.
-      for (const rowKey of Array.from(bucket.rowMembership.keys())) {
-        removeRowMember(bucket.rowMembership, rowKey, instance);
-      }
-    } else if (tracksRows) {
-      // The store holds exactly the rows this shape added to the membership index.
-      const keys = this.store.getRowKeys
-        ? this.store.getRowKeys(instance.handle)
-        : this.store.getAllRowStates(instance.handle).keys();
-      for (const rowKey of keys) {
-        removeRowMember(bucket.rowMembership, rowKey, instance);
-      }
-    }
+    if (tracksRows) this.dropRowMembership(bucket, instance, scanAllRows);
 
     if (
       bucket.boundInstances.size === 0 &&
@@ -1765,6 +1758,29 @@ export class ShapeManager {
       this.tableRouters.get(tableKey) === bucket
     ) {
       this.tableRouters.delete(tableKey);
+    }
+  }
+
+  /**
+   * Stops tracking `instance`'s rows and removes them from the membership index.
+   * The store normally holds exactly the rows the shape added. When its writes
+   * may be missing there (rolled back, or already deleted), `scanAllRows` walks
+   * the whole index instead: rare, and bounded by the table's tracked rows.
+   */
+  private dropRowMembership(
+    bucket: TableRoutingBucket,
+    instance: ShapeInstance,
+    scanAllRows: boolean
+  ): void {
+    if (!instance.onRowMembershipChange) return;
+    instance.onRowMembershipChange = undefined;
+    const keys = scanAllRows
+      ? Array.from(bucket.rowMembership.keys())
+      : this.store.getRowKeys
+        ? this.store.getRowKeys(instance.handle)
+        : this.store.getAllRowStates(instance.handle).keys();
+    for (const rowKey of keys) {
+      removeRowMember(bucket.rowMembership, rowKey, instance);
     }
   }
 
@@ -1817,13 +1833,6 @@ export class ShapeManager {
 
     return out;
   }
-}
-
-function usesEqualityRouting(instance: ShapeInstance): boolean {
-  return (
-    instance.whereFilter !== null &&
-    instance.whereFilter.extractStaticEqualities().size > 0
-  );
 }
 
 function addRowMember(

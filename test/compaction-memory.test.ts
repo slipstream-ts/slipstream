@@ -185,4 +185,86 @@ describe("row membership routing", () => {
     const after = readAll(store, shape.handle);
     assert.ok(!after.has(`"public"."big_items"/"4"`));
   });
+
+  it("tracks rows for an equality only the typed extraction recognises", async () => {
+    const store = new MemoryShapeLogStore();
+    const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "big_items",
+      replica: "default",
+      where: "bucket = 1 + 2",
+    });
+    assert.ok(readAll(store, shape.handle).has(`"public"."big_items"/"4"`));
+
+    manager.applyTransaction({
+      xid: 901,
+      lsn: 901n,
+      commitTimestampUs: 901_000n,
+      changes: [
+        {
+          kind: "update",
+          relation: rel,
+          oldRow: null,
+          keyRow: null,
+          newRow: { id: "4", bucket: "9", label: "moved" },
+          unchangedToastColumns: new Set(),
+        },
+      ],
+    });
+    assert.ok(!readAll(store, shape.handle).has(`"public"."big_items"/"4"`));
+  });
+
+  it("stops tracking rows once a filtered shape turns out to be complex", async () => {
+    const store = new MemoryShapeLogStore();
+    const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "big_items",
+      replica: "default",
+      where: "bucket > 3",
+    });
+    assert.equal(shape.onRowMembershipChange, undefined);
+    assert.equal(membershipSize(manager), 0);
+  });
+
+  it("leaves no row memberships behind when a shape's write fails", async () => {
+    const store = new MemoryShapeLogStore();
+    const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "big_items",
+      replica: "default",
+      where: "bucket = 3",
+    });
+    assert.ok(membershipSize(manager) > 0);
+
+    const appendBatch = store.appendBatch.bind(store);
+    store.appendBatch = () => {
+      throw new Error("disk full");
+    };
+    manager.applyTransaction({
+      xid: 902,
+      lsn: 902n,
+      commitTimestampUs: 902_000n,
+      changes: [
+        {
+          kind: "insert",
+          relation: rel,
+          newRow: { id: "500", bucket: "3", label: "new" },
+        },
+      ],
+    } as CommittedTransaction);
+    store.appendBatch = appendBatch;
+
+    assert.ok(shape.isInvalidated);
+    assert.equal(membershipSize(manager), 0);
+  });
 });
+
+function membershipSize(manager: ShapeManager): number {
+  let size = 0;
+  const routers = (manager as any).tableRouters as Map<string, any>;
+  for (const bucket of routers.values()) size += bucket.rowMembership.size;
+  return size;
+}
