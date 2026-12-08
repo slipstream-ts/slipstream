@@ -120,7 +120,7 @@ interface PreparedStmts {
   scanInitialRawChunk: StatementSync;
   scanAfterRawChunk: StatementSync;
   selectAllLogForCompact: StatementSync;
-  deleteLogUpToSeq: StatementSync;
+  deleteLogBySeq: StatementSync;
   deleteChunksByHandle: StatementSync;
   deleteLogByHandle: StatementSync;
   deleteRowsByHandle: StatementSync;
@@ -302,9 +302,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         WHERE handle = ?
         ORDER BY tx_sort ASC, op_offset ASC
       `),
-      deleteLogUpToSeq: this.db.prepare(
-        `DELETE FROM shape_log WHERE handle = ? AND seq <= ?`
-      ),
+      deleteLogBySeq: this.db.prepare(`DELETE FROM shape_log WHERE seq = ?`),
       deleteChunksByHandle: this.db.prepare(
         `DELETE FROM shape_chunks WHERE handle = ?`
       ),
@@ -944,7 +942,6 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     const headRows = allRows.slice(0, compactCount);
     const tailRows = allRows.slice(compactCount);
-    const maxHeadSeq = headRows[headRows.length - 1]!.seq;
     const headEntries: StoredLogEntry[] = headRows.map((r) => ({
       txOffset: BigInt(r.tx_sort),
       opOffset: decodeSqliteOp(Number(r.op_offset), r.offset_str),
@@ -1001,9 +998,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       pushUniqueCheckpoint(nextCheckpoints, snapEnd);
     }
 
+    let updatedMinValid: ShapeLogOffset | undefined;
     try {
       this.withWriteTx(() => {
-        this.stmts.deleteLogUpToSeq.run(handle, maxHeadSeq);
+        for (const r of headRows) {
+          this.stmts.deleteLogBySeq.run(r.seq);
+        }
         this.stmts.deleteChunksByHandle.run(handle);
 
         for (const entry of compacted) {
@@ -1025,11 +1025,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         if (purgeTombstones && headEntries.length > 0) {
           const minValid = headEntries[headEntries.length - 1]!.offset;
           this.stmts.updateMinValidOffset.run(minValid, handle);
-          if (meta) {
-            meta.minValidOffset = minValid;
-          }
+          updatedMinValid = minValid;
         }
       });
+      if (meta && updatedMinValid) {
+        meta.minValidOffset = updatedMinValid;
+      }
       this.checkpointsCache.set(handle, nextCheckpoints);
       this.currentChunkBytes.set(handle, currentBytes);
     } catch (err) {
