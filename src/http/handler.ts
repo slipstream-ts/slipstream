@@ -989,6 +989,8 @@ function serveLiveSse(
         }
       };
 
+      // Set whenever flushPending() ends a batch with its own `up-to-date` message.
+      let sentUpToDate = false;
       const flushPending = (): boolean => {
         while (true) {
           const batch = shape.readChunkRaw(cursorOffset, parsedReq.limit);
@@ -1002,6 +1004,7 @@ function serveLiveSse(
           cursorOffset = batch.nextOffset;
           enqueueSseRawItems(batch.rawJsonItems);
           if (!batch.hasMore) {
+            sentUpToDate = true;
             enqueueSseMessages([
               {
                 headers: {
@@ -1029,6 +1032,11 @@ function serveLiveSse(
           if (remainingSseLifetime <= 0 || shapeManager.isDraining) {
             // Close idle SSE connection cleanly after `sseTimeoutMs` matching upstream `sse_timeout`,
             // or right away while the server drains for shutdown.
+            // A transaction can be applied between the wake-up and this point. The closing
+            // `up-to-date` advertises `global_last_seen_lsn`, which the client resumes from,
+            // so deliver anything pending first or the client would skip it for good.
+            sentUpToDate = false;
+            if (!flushPending() || sentUpToDate) break;
             enqueueSseMessages([
               {
                 headers: {
