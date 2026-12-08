@@ -312,7 +312,7 @@ export function createElectricHttpHandler(
         },
       };
       const endOffset = shape.initialSnapshotEndOffset;
-      const etag = `"${shape.handle}:-1:${endOffset}"`;
+      const etag = `"${shape.handle}:-1:${endOffset}:changes_only"`;
       const headers = buildShapeResponseHeaders({
         handle: shape.handle,
         offset: endOffset,
@@ -945,7 +945,11 @@ function serveLiveSse(
     closed = true;
     abortController.abort();
   };
-  request.signal.addEventListener("abort", onReqAbort, { once: true });
+  if (request.signal.aborted) {
+    onReqAbort();
+  } else {
+    request.signal.addEventListener("abort", onReqAbort, { once: true });
+  }
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
     const parsed = parseConcreteOffset(offsetStr);
@@ -1094,7 +1098,6 @@ function serveLiveSse(
     cursor: computeNextLiveCursor(parsedReq.cursor),
     contentType: "text/event-stream",
   });
-  headers.set("connection", "keep-alive");
 
   return new Response(stream, { status: 200, headers });
 }

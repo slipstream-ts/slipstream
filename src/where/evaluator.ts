@@ -615,14 +615,16 @@ function evalExpr(
         case "LENGTH":
         case "CHAR_LENGTH":
         case "CHARACTER_LENGTH":
+          // Postgres counts characters (code points), not UTF-16 code units.
           return args[0] === null || args[0] === undefined
             ? null
-            : String(args[0]).length;
+            : codePointLength(String(args[0]));
         case "TRIM":
         case "BTRIM":
+          // Postgres trim()/btrim() strip spaces only, not tabs/newlines.
           return args[0] === null || args[0] === undefined
             ? null
-            : String(args[0]).trim();
+            : trimSpaces(String(args[0]));
         case "ABS":
           return args[0] === null || args[0] === undefined
             ? null
@@ -662,7 +664,7 @@ function applyComparisonOp(
   }
 }
 
-function sqlEquals(a: unknown, b: unknown): boolean {
+export function sqlEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (Array.isArray(a) || Array.isArray(b)) {
     const arrA = Array.isArray(a)
@@ -720,6 +722,25 @@ function sqlEquals(a: unknown, b: unknown): boolean {
       return false;
     }
   }
+  if (
+    typeof a === "object" &&
+    typeof b === "object" &&
+    a !== null &&
+    b !== null &&
+    !Array.isArray(a) &&
+    !Array.isArray(b)
+  ) {
+    const aRec = a as Record<string, unknown>;
+    const bRec = b as Record<string, unknown>;
+    const aKeys = Object.keys(aRec);
+    const bKeys = Object.keys(bRec);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(bRec, k)) return false;
+      if (!sqlEquals(aRec[k], bRec[k])) return false;
+    }
+    return true;
+  }
   return String(a) === String(b);
 }
 
@@ -766,10 +787,21 @@ function sqlCompare(a: unknown, b: unknown): number {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
+/**
+ * Strips leading and trailing spaces (U+0020 only) in linear time. A regex such as
+ * `/ +$/` retries every run of inner spaces and goes quadratic on long ones.
+ */
+function trimSpaces(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && s.charCodeAt(start) === 32) start++;
+  while (end > start && s.charCodeAt(end - 1) === 32) end--;
+  return start === 0 && end === s.length ? s : s.slice(start, end);
+}
+
 interface LikeMatcher {
   test(input: string): boolean;
 }
-
 /** One pattern element: a literal code point, or `_` (any one code point). */
 type LikeToken = string | typeof LIKE_ANY_ONE;
 const LIKE_ANY_ONE = Symbol("_");
@@ -1019,6 +1051,12 @@ function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatche
     likeMatcherCacheChars += pattern.length;
   }
   return matcher;
+}
+
+function codePointLength(s: string): number {
+  let n = 0;
+  for (const _ of s) n++;
+  return n;
 }
 
 function toArrayVal(v: unknown): unknown[] {
