@@ -5,7 +5,7 @@ WORKDIR /app
 COPY package.json tsconfig.json ./
 COPY src ./src
 
-RUN mkdir -p /data
+RUN mkdir -p /data && chmod 700 /data
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \

@@ -121,11 +121,16 @@ export type WhereAst =
       args: WhereAst[];
     };
 
+const MAX_PARSE_DEPTH = 64;
+const MAX_SUBQUERY_DEPTH = 8;
+
 class Parser {
   private readonly rawSql: string;
   private readonly tokens: Token[];
   private pos = 0;
-  public readonly subqueries: SubquerySpec[] = [];
+  private depth = 0;
+  private subqueryDepth = 0;
+  public subqueries: SubquerySpec[] = [];
 
   constructor(rawSql: string, tokens: Token[]) {
     this.rawSql = rawSql;
@@ -194,13 +199,29 @@ class Parser {
     return expr;
   }
 
-  private parseOr(): WhereAst {
-    let left = this.parseAnd();
-    while (this.matchKeyword("OR")) {
-      const right = this.parseAnd();
-      left = { kind: "binary", op: "OR", left, right };
+  private withDepth<T>(fn: () => T): T {
+    if (++this.depth > MAX_PARSE_DEPTH) {
+      throw new SqlSyntaxError(
+        `expression nesting exceeds maximum depth of ${MAX_PARSE_DEPTH}`,
+        this.peek().position
+      );
     }
-    return left;
+    try {
+      return fn();
+    } finally {
+      this.depth--;
+    }
+  }
+
+  private parseOr(): WhereAst {
+    return this.withDepth(() => {
+      let left = this.parseAnd();
+      while (this.matchKeyword("OR")) {
+        const right = this.parseAnd();
+        left = { kind: "binary", op: "OR", left, right };
+      }
+      return left;
+    });
   }
 
   private parseAnd(): WhereAst {
@@ -214,7 +235,11 @@ class Parser {
 
   private parseNot(): WhereAst {
     if (this.matchKeyword("NOT")) {
-      return { kind: "unary", op: "NOT", expr: this.parseNot() };
+      return this.withDepth(() => ({
+        kind: "unary",
+        op: "NOT",
+        expr: this.parseNot(),
+      }));
     }
     return this.parsePredicate();
   }
@@ -432,21 +457,22 @@ class Parser {
     let whereAst: WhereAst | undefined;
 
     if (this.matchKeyword("WHERE")) {
+      if (++this.subqueryDepth > MAX_SUBQUERY_DEPTH) {
+        throw new SqlSyntaxError(
+          `subquery nesting exceeds maximum depth of ${MAX_SUBQUERY_DEPTH}`,
+          this.peek().position
+        );
+      }
       const exprStart = this.peek().position;
-      // Spawn a nested parser on the inner WHERE clause so any nested subqueries
-      // inside `subquery.whereSql` have their own local dependency indices (0, 1, ...)
-      const innerStartPos = this.pos;
-      const tempSubqueriesSaved = this.subqueries.length;
-      const parsedInner = this.parseOr();
-      const exprEnd = this.peek().position;
-      // Restore outer subqueries list (inner subqueries belong to the inner ShapeDefinition's own whereSql!)
-      this.subqueries.length = tempSubqueriesSaved;
-      whereSql = this.rawSql.slice(exprStart, exprEnd).trim();
-      if (whereSql.length > 0) {
-        whereAst = parseWhereClause(whereSql);
-      } else {
-        void innerStartPos;
-        whereAst = parsedInner;
+      const savedSubqueries = this.subqueries;
+      this.subqueries = [];
+      try {
+        whereAst = this.parseOr();
+        const exprEnd = this.peek().position;
+        whereSql = this.rawSql.slice(exprStart, exprEnd).trim();
+      } finally {
+        this.subqueries = savedSubqueries;
+        this.subqueryDepth--;
       }
     }
 
@@ -514,11 +540,11 @@ class Parser {
     const tok = this.peek();
     if (tok.type === "OP" && (tok.value === "+" || tok.value === "-")) {
       this.consume();
-      return {
+      return this.withDepth(() => ({
         kind: "unary",
         op: tok.value as "+" | "-",
         expr: this.parseUnary(),
-      };
+      }));
     }
     return this.parsePostfix();
   }
