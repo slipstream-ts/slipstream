@@ -308,7 +308,7 @@ function render(cause) {
       elements.set(row.id, li);
     }
 
-    const signature = `${row.completed}|${row.title}`;
+    const signature = JSON.stringify([row.completed, row.title, row.created_by]);
     const changed = li.dataset.signature !== signature;
     if (changed) {
       li.dataset.signature = signature;

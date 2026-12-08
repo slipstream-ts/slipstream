@@ -126,15 +126,34 @@ async function prepareDatabase(pool: pg.Pool): Promise<void> {
  * stopped demo never makes your Postgres retain WAL.
  */
 async function dropReplicationObjects(pool: pg.Pool): Promise<void> {
-  await pool
-    .query(
-      "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1 AND NOT active",
+  try {
+    // A slot that is in use belongs to a sync service that is still running
+    // (another copy of the demo, say). Its publication must be left alone too.
+    const slot = await pool.query<{ active: boolean }>(
+      "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
       [SLOT]
-    )
-    .catch((err: Error) => log(`could not drop replication slot ${SLOT}: ${err.message}`));
-  await pool
-    .query(`DROP PUBLICATION IF EXISTS "${PUBLICATION.replaceAll('"', '""')}"`)
-    .catch((err: Error) => log(`could not drop publication ${PUBLICATION}: ${err.message}`));
+    );
+    if (slot.rows[0]?.active) return;
+    if (slot.rows.length > 0) await pool.query("SELECT pg_drop_replication_slot($1)", [SLOT]);
+    await pool.query(`DROP PUBLICATION IF EXISTS "${PUBLICATION.replaceAll('"', '""')}"`);
+  } catch (err) {
+    log(`could not clean up replication slot ${SLOT}: ${(err as Error).message}`);
+  }
+}
+
+/** Refuses to start next to a sync service that already holds the demo's slot. */
+async function assertSlotIsFree(pool: pg.Pool): Promise<void> {
+  const slot = await pool.query(
+    "SELECT 1 FROM pg_replication_slots WHERE slot_name = $1 AND active",
+    [SLOT]
+  );
+  if (slot.rows.length > 0) {
+    throw new DemoError(
+      `Replication slot ${SLOT} is in use, so the demo is probably already running against this Postgres.\n` +
+        `  Stop the other copy, or give this one its own names:\n` +
+        `  ELECTRIC_REPLICATION_SLOT=demo2_slot ELECTRIC_PUBLICATION_NAME=demo2_pub PORT=4100 ELECTRIC_PORT=4101 npm run demo`
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -637,7 +656,10 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => void shutdown(0));
 
   try {
-    if (!EXTERNAL_ELECTRIC_URL) await dropReplicationObjects(pool); // left over from a crashed run
+    if (!EXTERNAL_ELECTRIC_URL) {
+      await assertSlotIsFree(pool);
+      await dropReplicationObjects(pool); // left over from a crashed run
+    }
     electric = await startElectric();
   } catch (err) {
     shuttingDown = true;
