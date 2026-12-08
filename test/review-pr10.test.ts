@@ -240,4 +240,55 @@ describe("node:http direct dispatch (PR #10 review)", () => {
     assert.deepEqual(res.headers["set-cookie"], ["a=1; Path=/", "b=2; Path=/"]);
     assert.equal(res.body.toString(), "denied");
   });
+
+  it("aborts the connection when the gzip stream fails after the headers were sent", async () => {
+    // Sanity check: the large response streams as chunked gzip and decodes.
+    const ok = await fetch(`http://127.0.0.1:${port}/v1/shape?table=big&offset=-1`, {
+      headers: { "accept-encoding": "gzip" },
+    });
+    assert.equal(ok.headers.get("content-encoding"), "gzip");
+    assert.equal(((await ok.json()) as unknown[]).length, 4000);
+
+    const original = Object.getOwnPropertyDescriptor(zlib, "createGzip")!;
+    let transformed = 0;
+    Object.defineProperty(zlib, "createGzip", {
+      configurable: true,
+      writable: true,
+      value: () =>
+        new Transform({
+          transform(chunk, _enc, cb) {
+            // Pass the first slice through, then fail like zlib does on an
+            // allocation error.
+            if (transformed++ === 0) cb(null, chunk);
+            else cb(new Error("simulated zlib failure"));
+          },
+        }),
+    });
+    try {
+      const res = await sendRaw(
+        port,
+        `GET /v1/shape?table=big&offset=-1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept-Encoding: gzip\r\n\r\n`,
+        1500
+      );
+      assert.equal(res.status, 200);
+      assert.ok(transformed >= 2, "the failing compressor was not used");
+      // A truncated body must not be framed as a complete chunked response
+      // (a cache would store it), and the request must not hang either.
+      assert.ok(
+        !res.bytes.subarray(-5).equals(Buffer.from("0\r\n\r\n")),
+        "truncated body was terminated as if it were complete"
+      );
+      assert.equal(
+        res.closedByServer,
+        true,
+        "response was left open after the compressor failed"
+      );
+    } finally {
+      Object.defineProperty(zlib, "createGzip", original);
+    }
+
+    // The server keeps serving afterwards.
+    const again = await fetch(`http://127.0.0.1:${port}/v1/shape?table=big&offset=-1`);
+    assert.equal(((await again.json()) as unknown[]).length, 4000);
+  });
 });

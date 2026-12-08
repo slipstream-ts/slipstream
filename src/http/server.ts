@@ -1405,7 +1405,12 @@ async function streamLargeRawJsonArray(
   const SLICE_BATCH = 256;
   if (useGzip) {
     const gzip = zlib.createGzip({ level: 4 });
-    gzip.on("error", () => {});
+    // The headers are already out, so a compressor failure cannot be reported
+    // in-band. Destroy the response: leaving it open would hang the client, and
+    // ending it would frame a truncated body as a complete (cacheable) one.
+    gzip.on("error", () => {
+      if (!res.destroyed) res.destroy();
+    });
     const onResClose = () => {
       if (!gzip.destroyed) gzip.destroy();
     };
