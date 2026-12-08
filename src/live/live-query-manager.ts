@@ -281,7 +281,7 @@ export class LiveQueryManager {
    */
   private readonly inFlightPhase2ByHandle = new Map<
     string,
-    LiveQueryInstance
+    { inst: LiveQueryInstance; error: Error | null }
   >();
   private readonly knownRelations = new Map<number, RelationInfo>();
   private readonly knownRelationsByName = new Map<string, RelationInfo>();
@@ -580,7 +580,10 @@ export class LiveQueryManager {
 
     const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
-    const affectedInFlightPhase2 = new Set<LiveQueryInstance>();
+    const affectedInFlightPhase2 = new Set<{
+      inst: LiveQueryInstance;
+      error: Error | null;
+    }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
 
     this.ivmStore.runInLazyBatch(() => {
@@ -634,9 +637,13 @@ export class LiveQueryManager {
           );
           for (const qh of subHandles) {
             if (!entry.refHandles.has(qh)) continue;
-            const inFlightInst = this.inFlightPhase2ByHandle.get(qh);
-            if (inFlightInst && !inFlightInst.isInvalidated()) {
-              affectedInFlightPhase2.add(inFlightInst);
+            const inFlightState = this.inFlightPhase2ByHandle.get(qh);
+            if (
+              inFlightState &&
+              inFlightState.error === null &&
+              !inFlightState.inst.isInvalidated()
+            ) {
+              affectedInFlightPhase2.add(inFlightState);
               continue;
             }
             const subInst = this.byHandle.get(qh);
@@ -718,15 +725,16 @@ export class LiveQueryManager {
           }
         }
         if (sharedDeltasArg && affectedInFlightPhase2.size > 0) {
-          for (const inFlightInst of affectedInFlightPhase2) {
-            if (inFlightInst.isInvalidated()) continue;
+          for (const state of affectedInFlightPhase2) {
+            if (state.error !== null || state.inst.isInvalidated()) continue;
             try {
-              inFlightInst.applyInFlightSharedJoinDeltas(
+              state.inst.applyInFlightSharedJoinDeltas(
                 tx.lsn,
                 sharedDeltasArg
               );
-            } catch {
-              // In-flight snapshot bootstrap cleans up its own state if it fails
+            } catch (err) {
+              state.error =
+                err instanceof Error ? err : new Error(String(err));
             }
           }
         }
@@ -1266,9 +1274,15 @@ export class LiveQueryManager {
         });
       }
 
+      const phase2State =
+        sharedDescs.size > 0
+          ? { inst, error: null as Error | null }
+          : null;
+
       // Phase 2: Stream ONLY `inst`'s private/partitioned tables (`!sharedDescs.has(tKey)`)!
       const runPhase2 = async (): Promise<void> => {
         for (const qt of parsed.baseTables) {
+          if (phase2State?.error) throw phase2State.error;
           const tKey = `${qt.schema}.${qt.table}`;
           if (sharedDescs.has(tKey)) continue;
           const push = pushdowns.get(tKey);
@@ -1288,6 +1302,7 @@ export class LiveQueryManager {
                 if (batchCount++ > 0) {
                   await yieldToEventLoop();
                 }
+                if (phase2State?.error) throw phase2State.error;
                 metas.set(tKey, batchMeta);
                 const ops = inst.ingestSnapshotRowsBatch(
                   tKey,
@@ -1299,6 +1314,7 @@ export class LiveQueryManager {
               this.snapshotBatchSize,
               this.knownRelationsByName.get(tKey)
             );
+            if (phase2State?.error) throw phase2State.error;
             metas.set(tKey, tableMeta);
             this.recordKnownRelation(tableMeta.relation);
             if (tableMeta.lsn > this.globalLastSeenLsn) {
@@ -1306,6 +1322,7 @@ export class LiveQueryManager {
             }
           } else {
             const snap = await this.snapshotProvider.queryTableSnapshot(def);
+            if (phase2State?.error) throw phase2State.error;
             this.recordKnownRelation(snap.relation);
             if (snap.lsn > this.globalLastSeenLsn) {
               this.globalLastSeenLsn = snap.lsn;
@@ -1319,6 +1336,7 @@ export class LiveQueryManager {
               if (i > 0) {
                 await yieldToEventLoop();
               }
+              if (phase2State?.error) throw phase2State.error;
               const ops = inst.ingestSnapshotRowsBatch(
                 tKey,
                 snap.rows.slice(i, i + this.snapshotBatchSize),
@@ -1330,18 +1348,26 @@ export class LiveQueryManager {
         }
       };
 
-      if (sharedDescs.size > 0) {
-        this.inFlightPhase2ByHandle.set(inst.handle, inst);
+      if (phase2State) {
+        this.inFlightPhase2ByHandle.set(inst.handle, phase2State);
         let phase2Completed = false;
         try {
           await runPhase2();
+          if (phase2State.error) throw phase2State.error;
           await beforeComplete?.(metas);
+          if (phase2State.error) throw phase2State.error;
           phase2Completed = true;
         } finally {
           this.inFlightPhase2ByHandle.delete(inst.handle);
           if (!phase2Completed) {
             this.detachSharedJoinsForHandle(inst.handle);
             this.ivmStore.deleteQueryAll(inst.handle);
+            if (
+              phase2State.error &&
+              this.byHandle.get(inst.handle) === inst
+            ) {
+              this.isolateQueryError(inst, phase2State.error);
+            }
           }
         }
         for (const [tKey, desc] of sharedDescs) {
@@ -1365,7 +1391,6 @@ export class LiveQueryManager {
       // Refresh exact per-table snapshot fences (`snapshotLsn` & `pgSnapshot`) captured from each stream
       inst.refreshTableFencesMeta(metas);
 
-      await beforeComplete?.(metas);
       if (isRehydrate) {
         inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
       } else {
@@ -1424,14 +1449,21 @@ export class LiveQueryManager {
       });
     }
 
+    const fallbackPhase2State =
+      sharedDescs.size > 0
+        ? { inst, error: null as Error | null }
+        : null;
+
     // Phase 2: Ingest private tables (`!sharedDescs.has(tKey)`)
     const runFallbackPhase2 = async (): Promise<void> => {
       for (const [tKey, snap] of snapshots) {
+        if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
         if (sharedDescs.has(tKey)) continue;
         for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
           if (i > 0) {
             await yieldToEventLoop();
           }
+          if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
           const ops = inst.ingestSnapshotRowsBatch(
             tKey,
             snap.rows.slice(i, i + this.snapshotBatchSize),
@@ -1442,18 +1474,26 @@ export class LiveQueryManager {
       }
     };
 
-    if (sharedDescs.size > 0) {
-      this.inFlightPhase2ByHandle.set(inst.handle, inst);
+    if (fallbackPhase2State) {
+      this.inFlightPhase2ByHandle.set(inst.handle, fallbackPhase2State);
       let phase2Completed = false;
       try {
         await runFallbackPhase2();
+        if (fallbackPhase2State.error) throw fallbackPhase2State.error;
         await beforeComplete?.(metas);
+        if (fallbackPhase2State.error) throw fallbackPhase2State.error;
         phase2Completed = true;
       } finally {
         this.inFlightPhase2ByHandle.delete(inst.handle);
         if (!phase2Completed) {
           this.detachSharedJoinsForHandle(inst.handle);
           this.ivmStore.deleteQueryAll(inst.handle);
+          if (
+            fallbackPhase2State.error &&
+            this.byHandle.get(inst.handle) === inst
+          ) {
+            this.isolateQueryError(inst, fallbackPhase2State.error);
+          }
         }
       }
       for (const [tKey, desc] of sharedDescs) {

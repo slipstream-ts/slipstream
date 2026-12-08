@@ -1051,6 +1051,93 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
           { order_id: 104, name: "Charlie" },
           { order_id: 105, name: "Charlie" },
         ]);
+
+        // 5. Verify in-flight circuit errors during `applyInFlightSharedJoinDeltas` (e.g. `100 / length(u.name)`
+        // dividing by zero when `u.name` updates to `""` before the private stream finishes without another
+        // nonempty batch) isolate the error from sibling WAL consumers AND fail the bootstrapping query!
+        let notifyDivBatch1!: () => void;
+        const divBatch1 = new Promise<void>((r) => {
+          notifyDivBatch1 = r;
+        });
+        let finishDivStream!: () => void;
+        const divStreamEndGate = new Promise<void>((r) => {
+          finishDivStream = r;
+        });
+
+        const faultManager = new LiveQueryManager({
+          store: new MemoryShapeLogStore(),
+          snapshotBatchSize: 1,
+          snapshotProvider: {
+            async getRelationInfo(_s, t) {
+              if (t === "users") return usersRel;
+              if (t === "orders") return ordersRel;
+              return null;
+            },
+            async queryTableSnapshot(def) {
+              if (def.table === "users") {
+                return {
+                  relation: usersRel,
+                  lsn: 10n,
+                  rows: [{ id: 1, name: "Alice" }],
+                };
+              }
+              return { relation: ordersRel, lsn: 20n, rows: [] };
+            },
+            async queryTableSnapshotStream(def, onBatch) {
+              if (def.table === "users") {
+                const meta = { relation: usersRel, lsn: 10n };
+                await onBatch([{ id: 1, name: "Alice" }], meta);
+                return meta;
+              }
+              const meta = { relation: ordersRel, lsn: 20n };
+              await onBatch([{ id: 201, tenant_id: 9, user_id: 1 }], meta);
+              notifyDivBatch1();
+              // Stream ends with NO second batch once `finishDivStream()` is released!
+              await divStreamEndGate;
+              return meta;
+            },
+          },
+        });
+
+        try {
+          const healthySibling = (
+            await faultManager.getOrCreateQuery({
+              sql: `SELECT id, name FROM users ORDER BY id`,
+            })
+          ).instance;
+
+          const throwingBootstrap = faultManager.getOrCreateQuery({
+            sql: `SELECT o.id AS order_id, 100 / length(u.name) AS ratio FROM orders o JOIN users u ON o.user_id = u.id WHERE o.tenant_id = $1`,
+            params: [9],
+          });
+          await divBatch1;
+
+          // Shared-table WAL update sets `name: ""` -> triggers `division by zero` in `applyInFlightSharedJoinDeltas`,
+          // while `applyTransaction` succeeds cleanly for `healthySibling`!
+          await faultManager.applyTransaction({
+            xid: 70,
+            lsn: 70n,
+            commitTimestampUs: 3000n,
+            changes: [
+              {
+                kind: "update",
+                relation: usersRel,
+                oldRow: { id: 1, name: "Alice" },
+                keyRow: null,
+                newRow: { id: 1, name: "" },
+                unchangedToastColumns: new Set(),
+              },
+            ],
+          });
+          assert.deepEqual(healthySibling.getCurrentOrderedRows(), [
+            { id: 1, name: "" },
+          ]);
+
+          finishDivStream();
+          await assert.rejects(throwingBootstrap, /division by zero/);
+        } finally {
+          faultManager.close();
+        }
       } finally {
         streamingManager.close();
       }
