@@ -429,7 +429,7 @@ export class ShapeInstance {
    */
   rehydrateFromStore(relation: RelationInfo): boolean {
     const meta = this.store.getShapeMeta(this.handle);
-    if (!meta || !meta.snapshotEndOffset) return false;
+    if (!meta) return false;
     this.relation = relation;
     this.relationTuple = [relation.schema, relation.table];
     this.projectedColumns = resolveProjectedColumns(
@@ -440,7 +440,7 @@ export class ShapeInstance {
     this.schemaJson = JSON.stringify(meta.schema);
     this.snapshotLsn = meta.snapshotLsn;
     this.pgSnapshot = meta.pgSnapshot;
-    this.snapshotEndOffset = meta.snapshotEndOffset;
+    this.snapshotEndOffset = meta.snapshotEndOffset ?? meta.latestOffset;
     const parsedLatest = parseConcreteOffset(meta.latestOffset);
     this.globalLastSeenLsn =
       parsedLatest && parsedLatest.txOffset > meta.snapshotLsn
@@ -507,11 +507,13 @@ export class ShapeInstance {
 
     // Guard against duplicate WAL replay on crash/restart recovery: if this shape
     // already persisted changes at or past `tx.lsn`, skip re-applying it.
+    // Ignore legacy synthetic wall-clock offsets (>= 1e15) so upgraded shapes never drop real WAL txs.
     if (tx.lsn > 0n) {
       const parsedLatest = parseConcreteOffset(this.latestOffset);
       if (
         parsedLatest &&
         parsedLatest.txOffset > 0n &&
+        parsedLatest.txOffset < 1_000_000_000_000_000n &&
         tx.lsn <= parsedLatest.txOffset
       ) {
         return { nextOpIndex: startingOpIndex, didMutateRows: false };
