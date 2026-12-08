@@ -425,6 +425,9 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
               pending.batchChain = pending.batchChain.then(() =>
                 fn(msg.rows, batchMeta)
               );
+              // The rejection is reported when the worker finishes; until then
+              // keep a failed batch from surfacing as an unhandled rejection.
+              pending.batchChain.catch(() => {});
             }
             return;
           }
@@ -438,7 +441,10 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           if (msg.type === "error") {
             const err = new Error(msg.message);
             err.name = msg.name;
-            pending.batchChain.finally(() => pending.reject(err));
+            pending.batchChain.then(
+              () => pending.reject(err),
+              () => pending.reject(err)
+            );
           } else {
             pending.batchChain
               .then(() => pending.resolve(msg.result))
