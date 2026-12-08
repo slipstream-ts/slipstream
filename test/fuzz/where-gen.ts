@@ -748,6 +748,13 @@ class ClauseBuilder {
           r.bool(0.7)
             ? r.bool(0.3) ? this.param(lit) : this.same(sqlQuote(lit))
             : this.wrap((c) => `ARRAY[j2, ${c}]`, constant());
+        if (r.bool(0.3)) {
+          // (js, i) = ('{1.0}', 3): a jsonb[] as a field of a row comparison
+          const row = this.wrap((a, n) => `(${a}, ${n})`, arr, this.intLeaf());
+          const item = this.wrap((o, n) => `(${o}, ${n})`, other, this.intLeaf());
+          if (r.bool(0.3)) return this.wrap((a, x) => `(${a} IN (${x}, (NULL, 0)))`, row, item);
+          return this.wrap((a, b) => `(${a} ${eqOp} ${b})`, row, item);
+        }
         return r.bool(0.7)
           ? this.wrap((a, o) => `(${a} ${eqOp} ${o})`, arr, other)
           : this.wrap((a, o) => `(${o} ${eqOp} ${a})`, arr, other);
@@ -862,6 +869,17 @@ class ClauseBuilder {
         }
         if (kind === 1) {
           return this.wrap((a, lo, hi) => `(${a} BETWEEN ${lo} AND ${hi})`, arr, other(), other());
+        }
+        if (kind === 2) {
+          // (ds, i) < ('{2026-1-1}', 3): an array as a field of a row comparison
+          const rowOp = r.pick(["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]);
+          const row = this.wrap((a, n) => `(${a}, ${n})`, arr, this.intLeaf());
+          const item = () => this.wrap((o, n) => `(${o}, ${n})`, other(), this.intLeaf());
+          if (r.bool(0.3)) {
+            const not = r.bool(0.3) ? " NOT" : "";
+            return this.wrap((a, x, y) => `(${a}${not} IN (${x}, ${y}))`, row, item(), item());
+          }
+          return this.wrap((a, b) => `(${a} ${rowOp} ${b})`, row, item());
         }
         const op = r.pick(["@>", "<@", "&&", "=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM"]);
         return r.bool(0.7)

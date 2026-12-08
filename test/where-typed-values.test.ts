@@ -71,6 +71,7 @@ function relation(): RelationInfo {
       col("m", 90001, "mood", mood),
       col("j", 3802, "jsonb"),
       col("j2", 3802, "jsonb"),
+      col("js", 3807, "jsonb", { dimensions: 1 }),
       col("jn", 114, "json"),
       col("ba", 17, "bytea"),
       col("t", 25, "text"),
@@ -111,6 +112,10 @@ const CANONICAL: Record<string, string> = {
   "jsonb:[]": "[]",
   'jsonb:"x"': '"x"',
   "jsonb:[1e0, 2]": "[1, 2]",
+  "jsonb[]:{1.0}": "{1.0}",
+  "jsonb[]:{}": "{}",
+  "jsonb[]:{2}": "{2}",
+  "interval[]:{PT24H}": "{PT24H}",
 };
 
 let canonicalizeCalls = 0;
@@ -456,6 +461,21 @@ describe("jsonb equality and containment", () => {
     // the text is still exactly what Postgres printed
     assert.equal(await matches(`j2::text = '{"k": 1.0}'`, row), true);
     await assert.rejects(matches("j @> '{nope'", row), /invalid input syntax for type jsonb/);
+  });
+
+  it("compares array fields of a row by their element type (Codex review on #39)", async () => {
+    // (js, id) = ('{1.0}', 1) compares two jsonb[] in its first field, as js = '{1.0}' does
+    const row = { js: '{"1"}', ivs: "{P1D}", ds: '{"0044-03-15 BC"}' };
+    assert.equal(await matches("(js, id) = ('{1.0}', 1)", row), true);
+    assert.equal(await matches("(js, id) <> ('{1.0}', 1)", row), false);
+    assert.equal(await matches("(js, id) IN (('{1.0}', 1), ('{}', 2))", row), true);
+    assert.equal(await matches("(js, id) IS NOT DISTINCT FROM ('{1.0}', 1)", row), true);
+    assert.equal(await matches("(id, js) = (1, '{2}')", row), false);
+    assert.equal(await matches("(ivs, id) = ('{PT24H}', 1)", row), true);
+    assert.equal(await matches("(ivs, id) IS DISTINCT FROM ('{PT24H}', 1)", row), false);
+    // ordered by value, not by text: 44 BC is before year 1
+    assert.equal(await matches("(ds, id) < ('{0001-1-1}', 0)", row), true);
+    assert.equal(await matches("(ds, id) BETWEEN ('{0001-1-1}', 0) AND ('{9999-12-31}', 9)", row), false);
   });
 
   it("has no routing key for jsonb equality", () => {

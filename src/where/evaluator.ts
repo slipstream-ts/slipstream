@@ -27,7 +27,9 @@ import {
   subqueryKeyDomain,
   type SubqueryKeyDomain,
   rowFieldDomains,
+  rowFieldArrayElems,
   rowFieldEnums,
+  type ArrayElemInfo,
   castTyped,
   coerceResult,
   compareTyped,
@@ -758,7 +760,7 @@ function evalExpr(
       let same: boolean;
       const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
       if (rowDomains && Array.isArray(l) && Array.isArray(r)) {
-        same = rowsNotDistinct(l, r, rowDomains);
+        same = rowsNotDistinct(l, r, rowDomains, rowFieldArrayElems(ast.left, ast.right, colMap));
       } else if (lNull && rNull) {
         same = true;
       } else if (lNull || rNull) {
@@ -813,11 +815,12 @@ function evalExpr(
       if (ast.left.kind === "row_tuple" && Array.isArray(l) && Array.isArray(r)) {
         const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
         if (rowDomains) {
+          const rowElems = rowFieldArrayElems(ast.left, ast.right, colMap);
           switch (ast.op) {
             case "=":
-              return rowEquals(l, r, rowDomains);
+              return rowEquals(l, r, rowDomains, rowElems);
             case "!=": {
-              const eq = rowEquals(l, r, rowDomains);
+              const eq = rowEquals(l, r, rowDomains, rowElems);
               return eq === null ? null : !eq;
             }
             case "<":
@@ -830,7 +833,8 @@ function evalExpr(
                 r,
                 rowDomains,
                 rowFieldSqlArrays(ast.left, ast.right, colMap),
-                rowFieldEnums(ast.left, ast.right, colMap)
+                rowFieldEnums(ast.left, ast.right, colMap),
+                rowElems
               );
           }
         }
@@ -916,7 +920,12 @@ function evalExpr(
         const rowDomains = rowFieldDomains(ast.expr, ast.list[idx]!, colMap);
         if (rowDomains && Array.isArray(leftVal) && Array.isArray(itemVal)) {
           // (a, b) IN ((1, 2)) is a row comparison: a NULL field makes it unknown.
-          const eq = rowEquals(leftVal, itemVal, rowDomains);
+          const eq = rowEquals(
+            leftVal,
+            itemVal,
+            rowDomains,
+            rowFieldArrayElems(ast.expr, ast.list[idx]!, colMap)
+          );
           if (eq === true) return ast.not ? false : true;
           if (eq === null) sawNull = true;
           continue;
@@ -982,7 +991,8 @@ function evalExpr(
                 low,
                 lowDomains,
                 rowFieldSqlArrays(ast.expr, ast.low, colMap),
-                rowFieldEnums(ast.expr, ast.low, colMap)
+                rowFieldEnums(ast.expr, ast.low, colMap),
+                rowFieldArrayElems(ast.expr, ast.low, colMap)
               )
             : sqlCompareIn(btwInfo.domain, v, low, btwElem !== undefined, btwEnum, btwElem) >= 0;
       const leHigh =
@@ -995,7 +1005,8 @@ function evalExpr(
                 high,
                 highDomains,
                 rowFieldSqlArrays(ast.expr, ast.high, colMap),
-                rowFieldEnums(ast.expr, ast.high, colMap)
+                rowFieldEnums(ast.expr, ast.high, colMap),
+                rowFieldArrayElems(ast.expr, ast.high, colMap)
               )
             : sqlCompareIn(btwInfo.domainHigh, v, high, btwElem !== undefined, btwEnum, btwElem) <= 0;
 
@@ -1268,14 +1279,19 @@ function concatArrays(
  * `(a, b) = (c, d)`: false when a pair of non-null fields differs, otherwise unknown when a
  * field is NULL, otherwise true.
  */
-function rowEquals(l: unknown[], r: unknown[], domains: SqlType[]): boolean | null {
+function rowEquals(
+  l: unknown[],
+  r: unknown[],
+  domains: SqlType[],
+  elems?: (ArrayElemInfo | undefined)[]
+): boolean | null {
   let unknown = false;
   for (let i = 0; i < domains.length; i++) {
     const a = l[i];
     const b = r[i];
     if (a === null || a === undefined || b === null || b === undefined) {
       unknown = true;
-    } else if (!sqlEqualsIn(domains[i], a, b)) {
+    } else if (!sqlEqualsIn(domains[i], a, b, elems?.[i]?.type)) {
       return false;
     }
   }
@@ -1292,13 +1308,15 @@ function rowOrder(
   r: unknown[],
   domains: SqlType[],
   sqlArrays: boolean[],
-  enums?: (PgEnumType | undefined)[]
+  enums?: (PgEnumType | undefined)[],
+  elems?: (ArrayElemInfo | undefined)[]
 ): boolean | null {
   for (let i = 0; i < domains.length; i++) {
     const a = l[i];
     const b = r[i];
     if (a === null || a === undefined || b === null || b === undefined) return null;
-    const c = sqlCompareIn(domains[i], a, b, sqlArrays[i], enums?.[i]);
+    const elem = elems?.[i];
+    const c = sqlCompareIn(domains[i], a, b, sqlArrays[i], enums?.[i] ?? elem?.enumType, elem?.type);
     if (c !== 0) return op === "<" || op === "<=" ? c < 0 : c > 0;
   }
   return op === "<=" || op === ">=";
@@ -1317,7 +1335,12 @@ function rowFieldSqlArrays(
 }
 
 /** `(a, b) IS NOT DISTINCT FROM (c, d)`: every pair is both NULL or equal. */
-function rowsNotDistinct(l: unknown[], r: unknown[], domains: SqlType[]): boolean {
+function rowsNotDistinct(
+  l: unknown[],
+  r: unknown[],
+  domains: SqlType[],
+  elems?: (ArrayElemInfo | undefined)[]
+): boolean {
   for (let i = 0; i < domains.length; i++) {
     const a = l[i];
     const b = r[i];
@@ -1325,7 +1348,7 @@ function rowsNotDistinct(l: unknown[], r: unknown[], domains: SqlType[]): boolea
     const bNull = b === null || b === undefined;
     if (aNull || bNull) {
       if (aNull !== bNull) return false;
-    } else if (!sqlEqualsIn(domains[i], a, b)) {
+    } else if (!sqlEqualsIn(domains[i], a, b, elems?.[i]?.type)) {
       return false;
     }
   }

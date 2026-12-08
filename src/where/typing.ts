@@ -267,6 +267,34 @@ export function rowFieldEnums(
   return enums.some((e) => e !== undefined) ? enums : undefined;
 }
 
+const rowFieldElemCache = new WeakMap<WhereAst, WeakMap<WhereAst, (ArrayElemInfo | undefined)[] | null>>();
+
+/**
+ * For a row comparison, the element type of each field pair that compares arrays:
+ * `(ivs, id) = ('{PT24H}', 1)` compares two interval[] values in its first field, as
+ * `ivs = '{PT24H}'` does. Undefined when no field is an array.
+ */
+export function rowFieldArrayElems(
+  left: WhereAst,
+  right: WhereAst,
+  colMap: ColumnMap | undefined
+): (ArrayElemInfo | undefined)[] | undefined {
+  if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return undefined;
+  if (left.elements.length !== right.elements.length) return undefined;
+  let byRight = rowFieldElemCache.get(left);
+  if (!byRight) {
+    byRight = new WeakMap();
+    rowFieldElemCache.set(left, byRight);
+  }
+  let elems = byRight.get(right);
+  if (elems === undefined) {
+    const all = left.elements.map((el, i) => arrayElemOfParts([el, right.elements[i]!], colMap));
+    elems = all.some((e) => e !== undefined) ? all : null;
+    byRight.set(right, elems);
+  }
+  return elems ?? undefined;
+}
+
 export type SubqueryKeyDomain = "numeric" | "float8" | "float4";
 
 /**
@@ -560,11 +588,16 @@ export function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): bool
   return false;
 }
 
+export interface ArrayElemInfo {
+  type: SqlType;
+  enumType?: PgEnumType;
+}
+
 /** Element type of the array operands of `node`, if it has any (see NodeInfo.arrayElem). */
 function arrayOperandElem(
   node: WhereAst,
   colMap: ColumnMap | undefined
-): { type: SqlType; enumType?: PgEnumType } | undefined {
+): ArrayElemInfo | undefined {
   let parts: readonly WhereAst[];
   switch (node.kind) {
     case "binary":
@@ -587,6 +620,14 @@ function arrayOperandElem(
     default:
       return undefined;
   }
+  return arrayElemOfParts(parts, colMap);
+}
+
+/** Common element type of the array-valued nodes among `parts`, if any is one. */
+function arrayElemOfParts(
+  parts: readonly WhereAst[],
+  colMap: ColumnMap | undefined
+): ArrayElemInfo | undefined {
   let t: SqlType | undefined;
   let enumType: PgEnumType | undefined;
   for (const p of parts) {
