@@ -39,6 +39,12 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
 export const PG_DISPLAY_SETTINGS = [
+  // Not a display setting, but it must hold on every connection that receives
+  // client-written text: our lexer and `quoteLiteral` treat a backslash inside
+  // '...' as an ordinary character. With `off` (possible per server, database or
+  // role) \' is an escaped quote, so a string literal ends somewhere else for
+  // PostgreSQL than it does for us.
+  "SET standard_conforming_strings = on",
   "SET bytea_output = 'hex'",
   "SET DateStyle = 'ISO, DMY'",
   "SET TimeZone = 'UTC'",
