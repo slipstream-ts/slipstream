@@ -20,31 +20,73 @@ export class PartitionRegistry {
   private readonly rootToPartitions = new Map<string, Set<string>>();
   /** `"rootSchema.rootTable"` -> `RelationInfo` */
   private readonly rootRelations = new Map<string, RelationInfo>();
-  /** Known inspected OIDs so we don't re-query catalog on every Relation frame */
+  /** Known inspected OIDs so we don't re-query catalog on unrelated regular tables */
   private readonly knownOids = new Set<number>();
+  /** OID -> `"schema.table"` for tracked partition children & roots so relcache updates detect detach/drop */
+  private readonly trackedHierarchyOids = new Map<number, string>();
 
   hasInspectedOid(oid: number): boolean {
     return this.knownOids.has(oid);
   }
 
-  registerRelation(relation: RelationInfo): void {
+  isTrackedHierarchyOid(oid: number): boolean {
+    return this.trackedHierarchyOids.has(oid);
+  }
+
+  /**
+   * Registers or refreshes a relation's partition hierarchy metadata.
+   * When `relation.relkind` is present (authoritative catalog introspection), any stale
+   * parent/child mappings for detached or vanished partitions are evicted (#4583).
+   */
+  registerRelation(relation: RelationInfo): { detachedRoots: Set<string> } {
+    const detachedRoots = new Set<string>();
     this.knownOids.add(relation.oid);
     const selfKey = `${relation.schema}.${relation.table}`;
+    const isAuthoritativeCatalog = relation.relkind !== undefined;
 
-    if (relation.relkind === "p" || (relation.children && relation.children.length > 0)) {
+    // If this OID was previously tracked under a different `schema.table` name, evict old key
+    const prevKeyForOid = this.trackedHierarchyOids.get(relation.oid);
+    if (prevKeyForOid && prevKeyForOid !== selfKey) {
+      const prevRoot = this.partitionToRoot.get(prevKeyForOid);
+      if (prevRoot) {
+        this.partitionToRoot.delete(prevKeyForOid);
+        this.rootToPartitions.get(prevRoot)?.delete(prevKeyForOid);
+        detachedRoots.add(prevRoot);
+      }
+    }
+
+    if (
+      relation.relkind === "p" ||
+      (relation.children && relation.children.length > 0)
+    ) {
       this.rootRelations.set(selfKey, relation);
+      this.trackedHierarchyOids.set(relation.oid, selfKey);
       let set = this.rootToPartitions.get(selfKey);
       if (!set) {
         set = new Set();
         this.rootToPartitions.set(selfKey, set);
       }
       if (relation.children) {
+        const currentChildKeys = new Set<string>();
         for (const child of relation.children) {
           const childKey = `${child.schema}.${child.table}`;
+          currentChildKeys.add(childKey);
           set.add(childKey);
           this.partitionToRoot.set(childKey, selfKey);
-          if (child.oid) {
+          if (child.oid !== undefined) {
             this.knownOids.add(child.oid);
+            this.trackedHierarchyOids.set(child.oid, childKey);
+          }
+        }
+        if (isAuthoritativeCatalog) {
+          for (const existingChildKey of Array.from(set)) {
+            if (!currentChildKeys.has(existingChildKey)) {
+              set.delete(existingChildKey);
+              if (this.partitionToRoot.get(existingChildKey) === selfKey) {
+                this.partitionToRoot.delete(existingChildKey);
+              }
+              detachedRoots.add(selfKey);
+            }
           }
         }
       }
@@ -52,14 +94,82 @@ export class PartitionRegistry {
 
     if (relation.parent) {
       const rootKey = `${relation.parent.schema}.${relation.parent.table}`;
+      const oldRoot = this.partitionToRoot.get(selfKey);
+      if (oldRoot && oldRoot !== rootKey) {
+        this.rootToPartitions.get(oldRoot)?.delete(selfKey);
+        detachedRoots.add(oldRoot);
+      }
       this.partitionToRoot.set(selfKey, rootKey);
+      this.trackedHierarchyOids.set(relation.oid, selfKey);
+      if (relation.parent.oid !== undefined) {
+        this.trackedHierarchyOids.set(relation.parent.oid, rootKey);
+      }
       let set = this.rootToPartitions.get(rootKey);
       if (!set) {
         set = new Set();
         this.rootToPartitions.set(rootKey, set);
       }
       set.add(selfKey);
+    } else if (isAuthoritativeCatalog) {
+      // Authoritative catalog confirms `relation` has no parent (e.g. `ALTER TABLE ... DETACH PARTITION`)
+      const oldRoot = this.partitionToRoot.get(selfKey);
+      if (oldRoot) {
+        this.partitionToRoot.delete(selfKey);
+        this.rootToPartitions.get(oldRoot)?.delete(selfKey);
+        detachedRoots.add(oldRoot);
+      }
+      if (relation.relkind !== "p") {
+        this.trackedHierarchyOids.delete(relation.oid);
+      }
     }
+
+    return { detachedRoots };
+  }
+
+  /**
+   * Evicts a vanished/dropped relation by OID and/or `schema.table` (#4583).
+   */
+  evictRelation(target: {
+    oid?: number;
+    schema?: string;
+    table?: string;
+  }): { detachedRoots: Set<string> } {
+    const detachedRoots = new Set<string>();
+    const keysToEvict = new Set<string>();
+
+    if (target.oid !== undefined) {
+      this.knownOids.delete(target.oid);
+      const trackedKey = this.trackedHierarchyOids.get(target.oid);
+      if (trackedKey) {
+        keysToEvict.add(trackedKey);
+        this.trackedHierarchyOids.delete(target.oid);
+      }
+    }
+    if (target.schema && target.table) {
+      keysToEvict.add(`${target.schema}.${target.table}`);
+    }
+
+    for (const key of keysToEvict) {
+      const oldRoot = this.partitionToRoot.get(key);
+      if (oldRoot) {
+        this.partitionToRoot.delete(key);
+        this.rootToPartitions.get(oldRoot)?.delete(key);
+        detachedRoots.add(oldRoot);
+      }
+      const children = this.rootToPartitions.get(key);
+      if (children) {
+        for (const childKey of children) {
+          if (this.partitionToRoot.get(childKey) === key) {
+            this.partitionToRoot.delete(childKey);
+          }
+        }
+        this.rootToPartitions.delete(key);
+        this.rootRelations.delete(key);
+        detachedRoots.add(key);
+      }
+    }
+
+    return { detachedRoots };
   }
 
   getRootForPartition(partitionTableKey: string): string | undefined {

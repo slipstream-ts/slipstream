@@ -119,17 +119,22 @@ export class ShapeManager {
     return best.toString(10);
   }
 
-  private recordKnownRelation(rel: RelationInfo): void {
+  private recordKnownRelation(rel: RelationInfo): Set<string> {
     this.knownRelations.set(`${rel.schema}.${rel.table}`, rel);
-    this.partitions.registerRelation(rel);
+    const { detachedRoots } = this.partitions.registerRelation(rel);
     this.activeAssembler?.seedRelation(rel);
+    return detachedRoots;
   }
 
   /**
-   * Invoked when `pgoutput` emits a `Relation` frame (e.g. for a newly attached partition).
+   * Invoked when `pgoutput` emits a `Relation` frame (e.g. for a newly attached or
+   * freshly detached/dropped partition after a PostgreSQL relcache invalidation).
    */
   async handleObservedRelation(rel: RelationInfo): Promise<void> {
-    if (this.partitions.hasInspectedOid(rel.oid)) {
+    const shouldInspect =
+      !this.partitions.hasInspectedOid(rel.oid) ||
+      this.partitions.isTrackedHierarchyOid(rel.oid);
+    if (!shouldInspect) {
       return;
     }
     if (
@@ -141,7 +146,19 @@ export class ShapeManager {
           rel.oid
         );
         if (fullRel) {
-          this.recordKnownRelation(fullRel);
+          const detachedRoots = this.recordKnownRelation(fullRel);
+          for (const rootKey of detachedRoots) {
+            this.invalidateTableShapes(rootKey);
+          }
+        } else if (this.partitions.isTrackedHierarchyOid(rel.oid)) {
+          const { detachedRoots } = this.partitions.evictRelation({
+            oid: rel.oid,
+            schema: rel.schema,
+            table: rel.table,
+          });
+          for (const rootKey of detachedRoots) {
+            this.invalidateTableShapes(rootKey);
+          }
         }
       } catch {
         // Ignore transient catalog lookup errors
