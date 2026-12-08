@@ -1414,6 +1414,7 @@ function compileSelectStmt(
       tableAlias: "",
       name: t.name,
       index: idx,
+      typeName: inferProjectedColumnType(t, current.layout),
     }));
     for (let s = 0; s < extraHiddenSortCount; s++) {
       outSlots.push({
@@ -1429,9 +1430,9 @@ function compileSelectStmt(
       stream: finalStream,
       layout: new RowLayout(outSlots, { parent: env.domain.outerLayout }),
       outerSlotMap: new Map(),
-      outputColumns: expandedTargets.map((t) => ({
+      outputColumns: expandedTargets.map((t, idx) => ({
         name: t.name,
-        typeName: "text",
+        typeName: outSlots[idx]!.typeName ?? "text",
       })),
       semanticKeyIndices: projectedSemanticIndices,
       outputComparator: rootProjectedComparator,
@@ -1468,6 +1469,7 @@ function compileSelectStmt(
     tableAlias: "",
     name: t.name,
     index: idx,
+    typeName: inferProjectedColumnType(t, current.layout),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1485,12 +1487,44 @@ function compileSelectStmt(
     stream: projectedStream,
     layout: new RowLayout(outSlots, { parent: env.domain.outerLayout }),
     outerSlotMap: nextOuterSlotMap,
-    outputColumns: expandedTargets.map((t) => ({
+    outputColumns: expandedTargets.map((t, idx) => ({
       name: t.name,
-      typeName: "text",
+      typeName: outSlots[idx]!.typeName ?? "text",
     })),
     semanticKeyIndices: projectedSemanticIndices,
   };
+}
+
+function inferProjectedColumnType(
+  target: { name: string; expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout
+): string {
+  if (target.fromStarSlotIndex !== undefined) {
+    return layout.slots[target.fromStarSlotIndex]?.typeName ?? "text";
+  }
+  const expr = target.expr;
+  if ("ColumnRef" in expr && expr.ColumnRef) {
+    const fields = expr.ColumnRef.fields ?? [];
+    if (fields.length === 1) {
+      const name = extractPgString(fields[0]);
+      if (name) {
+        const res = layout.resolve(undefined, name);
+        if (res.kind === "local") {
+          return layout.slots[res.index]?.typeName ?? "text";
+        }
+      }
+    } else if (fields.length >= 2) {
+      const qualifier = extractPgString(fields[fields.length - 2]) ?? undefined;
+      const name = extractPgString(fields[fields.length - 1]);
+      if (name) {
+        const res = layout.resolve(qualifier, name);
+        if (res.kind === "local") {
+          return layout.slots[res.index]?.typeName ?? "text";
+        }
+      }
+    }
+  }
+  return "text";
 }
 
 // ============================================================================
@@ -2168,6 +2202,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
     tableAlias: aliasName,
     name: colAliases?.[idx] ?? col.name,
     index: idx,
+    typeName: col.typeName,
   }));
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2739,6 +2774,7 @@ function combineStreamsWithJoin(
       tableAlias: s.tableAlias,
       name: s.name,
       index: usingCount + i,
+      typeName: s.typeName,
       hiddenFromStar:
         s.hiddenFromStar || usingNamesLower.has(s.name.toLowerCase()),
     });
@@ -2750,6 +2786,7 @@ function combineStreamsWithJoin(
       tableAlias: s.tableAlias,
       name: s.name,
       index: usingCount + leftVisibleCount + i,
+      typeName: s.typeName,
       hiddenFromStar:
         s.hiddenFromStar || usingNamesLower.has(s.name.toLowerCase()),
     });
