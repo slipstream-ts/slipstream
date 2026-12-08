@@ -357,6 +357,127 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     }
   });
 
+  it("deduplicates WAL inserts/updates already visible in an async subquery move-in pgSnapshot", async () => {
+    const orgsRel: RelationInfo = {
+      oid: 42001,
+      schema: "public",
+      table: "orgs",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false, notNull: true },
+      ],
+    };
+    const projsRel: RelationInfo = {
+      oid: 42002,
+      schema: "public",
+      table: "projects",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "org_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false, notNull: true },
+        { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: true },
+      ],
+    };
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          if (def.table === "orgs") {
+            return {
+              relation: orgsRel,
+              lsn: 100n,
+              pgSnapshot: { xmin: 10n, xmax: 20n, xipList: [] },
+              rows: [{ id: "1", active: "t" }, { id: "2", active: "f" }],
+            };
+          }
+          return {
+            relation: projsRel,
+            lsn: 100n,
+            pgSnapshot: { xmin: 10n, xmax: 20n, xipList: [] },
+            rows: [{ id: "1", org_id: "1", name: "p1" }],
+          };
+        },
+        async queryRows() {
+          // Simulates async move-in query executing at xmax=55 after xid=51 already committed row 26!
+          return {
+            relation: projsRel,
+            lsn: 215n,
+            rows: [{ id: "26", org_id: "2", name: "p26" }],
+            pgSnapshot: { xmin: 20n, xmax: 55n, xipList: [] },
+          };
+        },
+      },
+    });
+
+    try {
+      const subqShape = await server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "projects",
+        where: "org_id IN (SELECT id FROM orgs WHERE active = true)",
+        replica: "full",
+      });
+      const offset0 = subqShape.currentOffset;
+
+      // 1. Flip org 2 active (xid=50): triggers async move-in query at pgSnapshot xmax=55 (returning row 26).
+      await server.shapeManager.applyTransaction({
+        xid: 50,
+        lsn: 200n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "update",
+            relation: orgsRel,
+            oldRow: { id: "2", active: "f" },
+            keyRow: null,
+            newRow: { id: "2", active: "t" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      // 2. WAL later delivers xid=51 (the INSERT of row 26 that was already visible in move-in xmax=55),
+      // followed by xid=56 (a post-move-in UPDATE of row 26 that is >= xmax=55).
+      await server.shapeManager.applyTransaction({
+        xid: 51,
+        lsn: 210n,
+        commitTimestampUs: 2000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: projsRel,
+            newRow: { id: "26", org_id: "2", name: "p26" },
+          },
+        ],
+      });
+      await server.shapeManager.applyTransaction({
+        xid: 56,
+        lsn: 220n,
+        commitTimestampUs: 3000n,
+        changes: [
+          {
+            kind: "update",
+            relation: projsRel,
+            oldRow: { id: "26", org_id: "2", name: "p26" },
+            keyRow: null,
+            newRow: { id: "26", org_id: "2", name: "p26-v2" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      const chunk = subqShape.readChunk(offset0, 100)!;
+      const opsFor26 = chunk.entries
+        .filter((m): m is import("../src/types.ts").ChangeMessage => "key" in m && m.key.endsWith('/"26"'))
+        .map((m) => `${m.headers.operation}:${(m.value as { name?: string }).name}`);
+      // Exactly ONE insert (from move-in) + ONE update (post-snapshot xid=56), zero duplicate insert from xid=51!
+      assert.deepEqual(opsFor26, ["insert:p26", "update:p26-v2"]);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("performs zero-409 multi-version rolling deploys (v1 -> v2 -> v3) across shared SQLite and single active slot with live long-poll, SSE, and filtered Shape clients", async () => {
     const pg = new MockPostgresTcpServer({
       authMode: "trust",
@@ -688,8 +809,13 @@ describe(
     it("hands over SQLite EXCLUSIVE lock and replication slot across overlapping v1 (SIGTERM) -> v2 startup while proxy switches ports with zero 409s", async () => {
       // Tiny in-process reverse proxy simulating Fly / Railway / Nginx load-balancer cutover from port1 -> port2.
       let backendPort = port1;
+      const proxySockets = new Set<net.Socket>();
       const proxyServer = net.createServer((clientSock) => {
         const upstream = net.connect(backendPort, "127.0.0.1");
+        proxySockets.add(clientSock);
+        proxySockets.add(upstream);
+        clientSock.on("close", () => proxySockets.delete(clientSock));
+        upstream.on("close", () => proxySockets.delete(upstream));
         clientSock.pipe(upstream);
         upstream.pipe(clientSock);
         clientSock.on("error", () => upstream.destroy());
@@ -796,6 +922,8 @@ describe(
           await Promise.all([pollFollower.stop(), subqFollower.stop()]);
         }
       } finally {
+        for (const s of proxySockets) s.destroy();
+        proxySockets.clear();
         await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
       }
     });
