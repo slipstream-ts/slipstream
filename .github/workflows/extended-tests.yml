@@ -1,0 +1,129 @@
+name: Extended tests & benchmarks
+
+# Fuzz, fault-injection, load/soak and benchmark suites on the self-hosted `jog` runner.
+# The fast suites (typecheck, npm test, bun test) live in ci.yml.
+#
+# - pull_request: quick fuzz + fault suites, and an A/B benchmark of the PR against its base
+#   (posted to the job summary; informational, never blocks).
+# - nightly (schedule): 20x fuzz, 12-round fault injection, full benchmark, 30-minute soak.
+# - workflow_dispatch: run any of the above by hand, e.g. a 2-hour soak.
+
+on:
+  pull_request:
+  schedule:
+    - cron: "17 7 * * *" # nightly, ~2-3am US Eastern
+  workflow_dispatch:
+    inputs:
+      soak_minutes:
+        description: "Soak duration in minutes"
+        default: "30"
+      bench_base:
+        description: "Benchmark base revision for the A/B comparison"
+        default: "origin/main"
+
+concurrency:
+  group: extended-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ELECTRIC_TEST_REQUIRE_PG: "1"
+  NIGHTLY: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  robustness:
+    name: Fuzz + fault injection
+    runs-on: jog
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+      - run: npm run test:setup
+
+      - name: Fuzz (WHERE evaluator vs Postgres, parser, pgoutput)
+        run: |
+          if [ "$NIGHTLY" = "true" ]; then export FUZZ_SCALE=20; fi
+          npm run test:fuzz
+
+      - name: Fault injection (disconnects, walsender kills, SIGKILL/SIGTERM restarts)
+        run: |
+          if [ "$NIGHTLY" = "true" ]; then export FAULT_ROUNDS=12; fi
+          npm run test:fault
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
+
+  bench:
+    name: Benchmarks
+    runs-on: jog
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+      - run: npm run test:setup
+
+      - name: A/B benchmark vs base (PR)
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch origin "${{ github.base_ref }}"
+          node bench/ab.ts --base "origin/${{ github.base_ref }}" --head HEAD --quick --samples 5 --out-dir bench-results
+          cat bench-results/compare.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Full benchmark (nightly / manual)
+        if: github.event_name != 'pull_request'
+        run: |
+          base="${{ github.event.inputs.bench_base || 'origin/main' }}"
+          npm run bench -- --samples 7 --out bench-results/nightly.json --label "nightly $(git rev-parse --short HEAD)"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          node -e 'const r=require("./bench-results/nightly.json");console.log(JSON.stringify(r.env))' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Soak (nightly / manual)
+        if: github.event_name != 'pull_request'
+        run: |
+          minutes="${{ github.event.inputs.soak_minutes || '30' }}"
+          node bench/load.ts --duration $((minutes * 60)) --check --out bench-results/soak.json > bench-results/soak.md
+          cat bench-results/soak.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results-${{ github.run_id }}
+          path: bench-results/
+          if-no-files-found: ignore
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true

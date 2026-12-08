@@ -1,0 +1,502 @@
+/**
+ * Fault-injection harness: a TCP chaos proxy in front of Postgres, a tolerant shape follower
+ * that tracks protocol anomalies, a random Postgres writer, and helpers to run electric-ts as a
+ * killable child process.
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { appendFileSync } from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parsePostgresUrl, PostgresWireClient } from "../../src/pg/wire.ts";
+
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+export async function waitUntil(
+  what: string,
+  fn: () => boolean | Promise<boolean>,
+  timeoutMs: number,
+  pollMs = 50
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await sleep(pollMs);
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${what}`);
+}
+
+export async function freePort(): Promise<number> {
+  const srv = net.createServer();
+  srv.listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  const port = (srv.address() as net.AddressInfo).port;
+  await new Promise<void>((r) => srv.close(() => r()));
+  return port;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chaos proxy
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Transparent TCP proxy. `severAll()` resets every open connection (like a NAT timeout or a
+ * Postgres failover), `setRefusing(true)` rejects new connections (Postgres down).
+ */
+export class ChaosProxy {
+  private server: net.Server | null = null;
+  private readonly pairs = new Set<{ client: net.Socket; upstream: net.Socket }>();
+  private refusing = false;
+  connectionsAccepted = 0;
+  severed = 0;
+  port = 0;
+
+  private readonly targetHost: string;
+  private readonly targetPort: number;
+
+  constructor(targetHost: string, targetPort: number) {
+    this.targetHost = targetHost;
+    this.targetPort = targetPort;
+  }
+
+  async start(): Promise<void> {
+    this.server = net.createServer((client) => {
+      if (this.refusing) {
+        client.destroy();
+        return;
+      }
+      this.connectionsAccepted++;
+      const upstream = net.createConnection({ host: this.targetHost, port: this.targetPort });
+      const pair = { client, upstream };
+      this.pairs.add(pair);
+      const teardown = () => {
+        client.destroy();
+        upstream.destroy();
+        this.pairs.delete(pair);
+      };
+      client.on("error", teardown).on("close", teardown);
+      upstream.on("error", teardown).on("close", teardown);
+      client.pipe(upstream);
+      upstream.pipe(client);
+    });
+    this.server.listen(0, "127.0.0.1");
+    await once(this.server, "listening");
+    this.port = (this.server.address() as net.AddressInfo).port;
+  }
+
+  /** Rewrites a Postgres URL so it connects through this proxy. */
+  wrapUrl(pgUrl: string): string {
+    const u = new URL(pgUrl);
+    u.hostname = "127.0.0.1";
+    u.port = String(this.port);
+    return u.toString();
+  }
+
+  get openConnections(): number {
+    return this.pairs.size;
+  }
+
+  severAll(): number {
+    let n = 0;
+    for (const { client, upstream } of this.pairs) {
+      client.resetAndDestroy?.() ?? client.destroy();
+      upstream.destroy();
+      n++;
+    }
+    this.pairs.clear();
+    this.severed += n;
+    return n;
+  }
+
+  setRefusing(refusing: boolean): void {
+    this.refusing = refusing;
+  }
+
+  async stop(): Promise<void> {
+    this.severAll();
+    await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));
+  }
+
+  static forUrl(pgUrl: string): ChaosProxy {
+    const { host, port } = parsePostgresUrl(pgUrl);
+    return new ChaosProxy(host, port);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shape follower
+// ---------------------------------------------------------------------------------------------
+
+type Row = Record<string, string | null>;
+
+interface Msg {
+  key?: string;
+  value?: Row;
+  headers: { operation?: string; control?: string };
+}
+
+export interface FollowerStats {
+  requests: number;
+  networkErrors: number;
+  httpErrors: Record<number, number>;
+  mustRefetch: number;
+  /** insert for a key we already hold (duplicate delivery) */
+  duplicateInserts: number;
+  /** update/delete for a key we don't hold (lost insert) */
+  orphanChanges: number;
+  /** handle changed without an explicit must-refetch */
+  silentHandleChanges: number;
+  upToDate: number;
+}
+
+/**
+ * Follows one shape over HTTP like a real client (initial sync, then live long-polls), but never
+ * gives up: network errors are retried with backoff so the follower survives server crashes.
+ * Every protocol anomaly is counted so tests can assert on them.
+ */
+export class ShapeFollower {
+  readonly rows = new Map<string, Row>();
+  readonly stats: FollowerStats = {
+    requests: 0,
+    networkErrors: 0,
+    httpErrors: {},
+    mustRefetch: 0,
+    duplicateInserts: 0,
+    orphanChanges: 0,
+    silentHandleChanges: 0,
+    upToDate: 0,
+  };
+  handle: string | null = null;
+  offset = "-1";
+  lastUpToDateAt = 0;
+  private stopped = false;
+  private loop: Promise<void> | null = null;
+  private abort: AbortController | null = null;
+
+  private readonly baseUrl: () => string;
+  private readonly table: string;
+  private readonly extraParams: Record<string, string>;
+  private readonly onChange: ((op: string, row: Row, receivedAt: number) => void) | undefined;
+
+  constructor(
+    baseUrl: string | (() => string),
+    table: string,
+    extraParams: Record<string, string> = {},
+    opts: { onChange?: (op: string, row: Row, receivedAt: number) => void } = {}
+  ) {
+    this.baseUrl = typeof baseUrl === "string" ? () => baseUrl : baseUrl;
+    this.table = table;
+    this.extraParams = extraParams;
+    this.onChange = opts.onChange;
+  }
+
+  start(): this {
+    this.loop = this.run();
+    return this;
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.abort?.abort();
+    await this.loop?.catch(() => {});
+  }
+
+  private reset(): void {
+    this.rows.clear();
+    this.handle = null;
+    this.offset = "-1";
+  }
+
+  private async run(): Promise<void> {
+    let backoff = 50;
+    while (!this.stopped) {
+      const params = new URLSearchParams({ table: this.table, offset: this.offset, replica: "full", ...this.extraParams });
+      if (this.handle) params.set("handle", this.handle);
+      if (this.offset !== "-1" && this.lastUpToDateAt > 0) params.set("live", "true");
+      this.abort = new AbortController();
+      const timer = setTimeout(() => this.abort?.abort(), 30_000);
+      let res: Response;
+      this.stats.requests++;
+      try {
+        res = await fetch(`${this.baseUrl()}/v1/shape?${params}`, { signal: this.abort.signal });
+      } catch {
+        clearTimeout(timer);
+        if (this.stopped) return;
+        this.stats.networkErrors++;
+        await sleep(backoff);
+        backoff = Math.min(backoff * 2, 1000);
+        continue;
+      }
+      let body: Msg[] = [];
+      try {
+        const text = await res.text();
+        body = text ? (JSON.parse(text) as Msg[]) : [];
+      } catch {
+        clearTimeout(timer);
+        if (this.stopped) return;
+        this.stats.networkErrors++;
+        await sleep(backoff);
+        continue;
+      }
+      clearTimeout(timer);
+      backoff = 50;
+
+      if (res.status === 409) {
+        this.stats.mustRefetch++;
+        this.reset();
+        continue;
+      }
+      if (res.status >= 400) {
+        this.stats.httpErrors[res.status] = (this.stats.httpErrors[res.status] ?? 0) + 1;
+        await sleep(200);
+        continue;
+      }
+
+      const newHandle = res.headers.get("electric-handle");
+      if (newHandle && this.handle && newHandle !== this.handle) {
+        this.stats.silentHandleChanges++;
+      }
+      if (newHandle) this.handle = newHandle;
+      const newOffset = res.headers.get("electric-offset");
+      if (newOffset) this.offset = newOffset;
+
+      for (const m of body) {
+        if (m.headers.control === "must-refetch") {
+          this.stats.mustRefetch++;
+          this.reset();
+          break;
+        }
+        if (m.headers.control === "up-to-date") {
+          this.stats.upToDate++;
+          this.lastUpToDateAt = Date.now();
+          continue;
+        }
+        if (!m.key || !m.headers.operation) continue;
+        if (this.onChange && m.value && this.lastUpToDateAt > 0) this.onChange(m.headers.operation, m.value, Date.now());
+        switch (m.headers.operation) {
+          case "insert":
+            if (this.rows.has(m.key)) this.stats.duplicateInserts++;
+            this.rows.set(m.key, { ...(m.value ?? {}) });
+            break;
+          case "update": {
+            const prev = this.rows.get(m.key);
+            if (!prev) this.stats.orphanChanges++;
+            this.rows.set(m.key, { ...(prev ?? {}), ...(m.value ?? {}) });
+            break;
+          }
+          case "delete":
+            if (!this.rows.delete(m.key)) this.stats.orphanChanges++;
+            break;
+        }
+      }
+    }
+  }
+
+  /** Rows keyed by primary key column value, for comparison with Postgres. */
+  snapshotById(idCol = "id"): Map<string, Row> {
+    const out = new Map<string, Row>();
+    for (const row of this.rows.values()) out.set(String(row[idCol]), row);
+    return out;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Postgres helpers
+// ---------------------------------------------------------------------------------------------
+
+export async function pgConnect(url: string): Promise<PostgresWireClient> {
+  const c = PostgresWireClient.fromUrl(url, false);
+  await c.connect();
+  return c;
+}
+
+export async function pgRowsById(pg: PostgresWireClient, table: string, idCol = "id"): Promise<Map<string, Row>> {
+  const [res] = await pg.query(`SELECT * FROM ${table}`);
+  const out = new Map<string, Row>();
+  for (const r of res!.rows) out.set(String(r[idCol]), r);
+  return out;
+}
+
+/** Returns a human-readable diff (empty string when equal). */
+export function diffRows(expected: Map<string, Row>, actual: Map<string, Row>, limit = 5): string {
+  const lines: string[] = [];
+  for (const [id, row] of expected) {
+    const got = actual.get(id);
+    if (!got) lines.push(`missing id=${id} expected=${JSON.stringify(row)}`);
+    else if (JSON.stringify(sortKeys(row)) !== JSON.stringify(sortKeys(got)))
+      lines.push(`stale id=${id} expected=${JSON.stringify(row)} got=${JSON.stringify(got)}`);
+  }
+  for (const id of actual.keys()) if (!expected.has(id)) lines.push(`extra id=${id} got=${JSON.stringify(actual.get(id))}`);
+  return lines.length ? `${lines.length} differences:\n  ${lines.slice(0, limit).join("\n  ")}` : "";
+}
+
+function sortKeys(r: Row): Row {
+  return Object.fromEntries(Object.entries(r).sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+/**
+ * Background writer: random multi-statement transactions of inserts/updates/deletes against
+ * `table (id int primary key, grp int, val text, n int)`. Connects directly (not via the proxy).
+ */
+export class RandomWriter {
+  committedTx = 0;
+  failedTx = 0;
+  private stopped = false;
+  private loop: Promise<void> | null = null;
+  private pg: PostgresWireClient | null = null;
+  private seq = 0;
+
+  private readonly url: string;
+  private readonly table: string;
+  private readonly opts: { idSpace: number; maxOpsPerTx: number; pauseMs: number };
+
+  constructor(url: string, table: string, opts: Partial<{ idSpace: number; maxOpsPerTx: number; pauseMs: number }> = {}) {
+    this.url = url;
+    this.table = table;
+    this.opts = { idSpace: 200, maxOpsPerTx: 5, pauseMs: 5, ...opts };
+  }
+
+  start(): this {
+    this.loop = this.run();
+    return this;
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await this.loop;
+    await this.pg?.close().catch(() => {});
+  }
+
+  private async run(): Promise<void> {
+    this.pg = await pgConnect(this.url);
+    while (!this.stopped) {
+      const stmts: string[] = [];
+      const nOps = 1 + Math.floor(Math.random() * this.opts.maxOpsPerTx);
+      for (let k = 0; k < nOps; k++) {
+        const id = 1 + Math.floor(Math.random() * this.opts.idSpace);
+        const grp = Math.floor(Math.random() * 4);
+        const val = `v${++this.seq}`;
+        const r = Math.random();
+        if (r < 0.5) {
+          stmts.push(
+            `INSERT INTO ${this.table} (id, grp, val, n) VALUES (${id}, ${grp}, '${val}', ${this.seq}) ON CONFLICT (id) DO UPDATE SET grp = EXCLUDED.grp, val = EXCLUDED.val, n = EXCLUDED.n`
+          );
+        } else if (r < 0.8) {
+          stmts.push(`UPDATE ${this.table} SET val = '${val}', n = ${this.seq}, grp = ${grp} WHERE id = ${id}`);
+        } else {
+          stmts.push(`DELETE FROM ${this.table} WHERE id = ${id}`);
+        }
+      }
+      try {
+        await this.pg.query(`BEGIN; ${stmts.join("; ")}; COMMIT`);
+        this.committedTx++;
+      } catch {
+        this.failedTx++;
+        await this.pg.query("ROLLBACK").catch(() => {});
+      }
+      if (this.opts.pauseMs > 0) await sleep(this.opts.pauseMs);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// electric-ts as a child process (for crash / restart tests)
+// ---------------------------------------------------------------------------------------------
+
+export interface ChildServerOptions {
+  port: number;
+  databaseUrl: string;
+  sqlitePath: string;
+  slotName: string;
+  publicationName: string;
+  env?: Record<string, string>;
+}
+
+export class ChildServer {
+  proc: ChildProcess | null = null;
+  starts = 0;
+  output = "";
+  readonly opts: ChildServerOptions;
+
+  constructor(opts: ChildServerOptions) {
+    this.opts = opts;
+  }
+
+  get url(): string {
+    return `http://127.0.0.1:${this.opts.port}`;
+  }
+
+  async start(): Promise<void> {
+    this.starts++;
+    const runtime = process.execPath; // node or bun, whichever runs the tests
+    this.proc = spawn(runtime, [path.join(REPO_ROOT, "src/cli.ts")], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        DATABASE_URL: this.opts.databaseUrl,
+        SQLITE_PATH: this.opts.sqlitePath,
+        PORT: String(this.opts.port),
+        HOST: "127.0.0.1",
+        ELECTRIC_INSECURE: "true",
+        ELECTRIC_REPLICATION_SLOT: this.opts.slotName,
+        ELECTRIC_PUBLICATION_NAME: this.opts.publicationName,
+        ...this.opts.env,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const capture = (d: Buffer) => {
+      this.output = (this.output + d.toString()).slice(-20_000);
+      // FAULT_CHILD_LOG=/tmp/electric.log keeps the full child output for debugging
+      if (process.env.FAULT_CHILD_LOG) appendFileSync(process.env.FAULT_CHILD_LOG, d);
+    };
+    this.proc.stdout?.on("data", capture);
+    this.proc.stderr?.on("data", capture);
+    await waitUntil(
+      "child electric-ts to become healthy",
+      async () => {
+        if (this.proc?.exitCode !== null) throw new Error(`electric-ts exited early:\n${this.output}`);
+        try {
+          const r = await fetch(`${this.url}/v1/health`);
+          return r.status === 200;
+        } catch {
+          return false;
+        }
+      },
+      20_000,
+      50
+    );
+  }
+
+  /** SIGKILL: no shutdown hooks, no flushes — a power cut / OOM kill. */
+  async kill(signal: NodeJS.Signals = "SIGKILL"): Promise<void> {
+    const p = this.proc;
+    if (!p || p.exitCode !== null) return;
+    const exited = once(p, "exit");
+    p.kill(signal);
+    await Promise.race([exited, sleep(15_000)]);
+    if (p.exitCode === null && p.signalCode === null) {
+      p.kill("SIGKILL");
+      await exited;
+    }
+  }
+}
+
+/** Drops a replication slot (retrying while the walsender is still releasing it) and publication. */
+export async function dropSlotAndPublication(pg: PostgresWireClient, slot: string, publication: string): Promise<void> {
+  for (let i = 0; i < 20; i++) {
+    try {
+      await pg.query(
+        `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '${slot}' AND active_pid IS NOT NULL`
+      );
+      await pg.query(`SELECT pg_drop_replication_slot('${slot}') FROM pg_replication_slots WHERE slot_name = '${slot}'`);
+      break;
+    } catch {
+      await sleep(100);
+    }
+  }
+  await pg.query(`DROP PUBLICATION IF EXISTS "${publication}"`).catch(() => {});
+}

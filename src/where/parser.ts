@@ -5,6 +5,25 @@
 
 import { SqlSyntaxError, tokenizeWhereClause, type Token } from "./lexer.ts";
 
+/** Scalar functions the evaluator implements (see `evalExpr` "call" in evaluator.ts). */
+export const SUPPORTED_WHERE_FUNCTIONS: ReadonlySet<string> = new Set([
+  "COALESCE",
+  "NULLIF",
+  "GREATEST",
+  "LEAST",
+  "LIKE",
+  "ILIKE",
+  "LOWER",
+  "UPPER",
+  "LENGTH",
+  "CHAR_LENGTH",
+  "CHARACTER_LENGTH",
+  "TRIM",
+  "BTRIM",
+  "ABS",
+  "CONCAT",
+]);
+
 export interface SubquerySpec {
   columns: string[];
   schema?: string;
@@ -650,7 +669,16 @@ class Parser {
           }
         }
         this.expect("RPAREN");
-        return { kind: "call", fnName: tok.value.toUpperCase(), args };
+        const fnName = tok.value.toUpperCase();
+        // Reject unknown functions here, as a 400. Postgres would happily run them for the
+        // initial snapshot, and the evaluator would then throw on every row/WAL change.
+        if (!SUPPORTED_WHERE_FUNCTIONS.has(fnName)) {
+          throw new SqlSyntaxError(
+            `Unknown or unsupported function ${tok.value}/${args.length}`,
+            tok.position
+          );
+        }
+        return { kind: "call", fnName, args };
       }
 
       const parts = [tok.value];
