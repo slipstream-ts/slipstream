@@ -79,4 +79,19 @@ describe("WHERE regressions found by fuzzing", () => {
     assert.equal(compileWhereClause("t ILIKE 'k'").evaluate({ id: "1", t: "\u212A" }, rel), false);
     assert.equal(compileWhereClause("t ILIKE 'S'").evaluate({ id: "1", t: "s" }, rel), true);
   });
+
+  it("LIKE patterns with thousands of wildcards match without building a giant regex", () => {
+    // Each `_` used to expand to ~136 regex characters: 8,000 of them overflowed V8's
+    // regex compiler, and the megabyte-long pattern ended up in the error message.
+    for (const n of [8_000, 60_000]) {
+      const filter = compileWhereClause(`t LIKE '${"_".repeat(n)}'`);
+      assert.equal(filter.evaluate({ id: "1", t: "x".repeat(n) }, rel), true);
+      assert.equal(filter.evaluate({ id: "1", t: "x".repeat(n - 1) }, rel), false);
+    }
+    // The classic backtracking pattern stays fast too.
+    const started = performance.now();
+    const many = compileWhereClause(`t LIKE '${"%a".repeat(30)}%b'`);
+    assert.equal(many.evaluate({ id: "1", t: "a".repeat(5_000) }, rel), false);
+    assert.ok(performance.now() - started < 2_000);
+  });
 });
