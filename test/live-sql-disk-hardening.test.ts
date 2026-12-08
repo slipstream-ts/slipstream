@@ -125,6 +125,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       }
 
       // Explicit `purgeTombstones: true` advances `minValidOffset`, returning 409 must-refetch to ancient offsets
+      const caughtUpOffset = inst.getLatestOffset();
       server.liveQueryManager.compactQuery(handle, {
         keepTailCount: 3,
         purgeTombstones: true,
@@ -135,6 +136,40 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
         `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&params=${encodeURIComponent("[1]")}&handle=${handle}&offset=${snapOffset}`
       );
       assert.equal(staleRes.status, 409);
+
+      // Caught-up tail client continues cleanly without 409
+      const tailRes = await fetch(
+        `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&params=${encodeURIComponent("[1]")}&handle=${handle}&offset=${caughtUpOffset}`
+      );
+      assert.equal(tailRes.status, 200);
+
+      // Fresh / refetching `LiveQuery` client (`offset=-1`) AFTER `purgeTombstones: true` (both with tail and `keepTailCount: 0`)
+      // completes initial sync pagination cleanly without entering any 409 refetch loop!
+      for (const postPurgeKeepTail of [3, 0]) {
+        if (postPurgeKeepTail === 0) {
+          server.liveQueryManager.compactQuery(handle, {
+            keepTailCount: 0,
+            purgeTombstones: true,
+          });
+        }
+        const abortFresh = new AbortController();
+        const lqAfterPurge = createLiveQuery<{
+          org_id: number;
+          total_hits: number;
+        }>({
+          url: `${server.url}/v1/query`,
+          sql,
+          params: [1],
+          subscribe: false,
+          signal: abortFresh.signal,
+        });
+        try {
+          const rowsAfterPurge = await lqAfterPurge.waitForUpToDate();
+          assert.deepEqual(rowsAfterPurge, [{ org_id: 1, total_hits: 201 }]);
+        } finally {
+          abortFresh.abort();
+        }
+      }
     } finally {
       await server.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -148,11 +183,15 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
     const dbPath = path.join(tmpDir, "shapes.db");
     const store = new SqliteShapeLogStore(dbPath);
 
+    let pauseWakeSnapshot: (() => Promise<void>) | null = null;
     const snapshotProvider: SnapshotProvider = {
       async getRelationInfo(_s, t) {
         return t === "metrics" ? metricsRel : null;
       },
       async queryTableSnapshot() {
+        if (pauseWakeSnapshot) {
+          await pauseWakeSnapshot();
+        }
         return {
           relation: metricsRel,
           lsn: 10n,
@@ -215,6 +254,55 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       assert.equal(reconnectRes.status, 409);
       const freshHandle = reconnectRes.headers.get(SHAPE_HANDLE_HEADER);
       assert.ok(freshHandle && freshHandle !== abandonedHandle);
+
+      // Verify in-flight wake protection: a hibernated DBSP query currently mid-wake (`inflightWakes`)
+      // must NEVER be evicted underneath the reconnecting request when `evictAbandonedQueries` sweeps!
+      const wakingSql = `SELECT org_id, SUM(hits) AS total FROM metrics WHERE org_id = $1 GROUP BY org_id`;
+      const qHib = (
+        await server.liveQueryManager.getOrCreateQuery({
+          sql: wakingSql,
+          params: [10],
+        })
+      ).instance;
+      const hibHandle = qHib.handle;
+      assert.equal(server.liveQueryManager.hibernateQuery(hibHandle), true);
+      assert.equal(qHib.isHibernated(), true);
+
+      let releaseBarrier!: () => void;
+      let notifySnapshotEntered!: () => void;
+      const snapshotEntered = new Promise<void>((r) => {
+        notifySnapshotEntered = r;
+      });
+      pauseWakeSnapshot = () => {
+        notifySnapshotEntered();
+        return new Promise<void>((r) => {
+          releaseBarrier = r;
+        });
+      };
+
+      const wakeReqPromise = server.liveQueryManager.getOrCreateQuery({
+        sql: wakingSql,
+        params: [10],
+        handle: hibHandle,
+      });
+      await snapshotEntered;
+
+      // Sweep far in the future (`+60s`) while `hibHandle` is mid-wake (and `qWatched` still has its waiter;
+      // note `freshHandle` from the 409 above has no waiter, so ONLY `freshHandle` should be evicted!)
+      const sweptDuringWake = server.liveQueryManager.evictAbandonedQueries(
+        Date.now() + 60_000
+      );
+      assert.equal(sweptDuringWake, 1);
+      assert.notEqual(store.getShapeMeta(hibHandle), null);
+
+      pauseWakeSnapshot = null;
+      releaseBarrier();
+      const wokeRes = await wakeReqPromise;
+      assert.equal(wokeRes.handleStale, false);
+      assert.equal(wokeRes.instance.handle, hibHandle);
+      assert.deepEqual(wokeRes.instance.getCurrentOrderedRows(), [
+        { org_id: 10, total: 5 },
+      ]);
     } finally {
       abortActive.abort();
       await activeWaitPromise?.catch(() => {});
