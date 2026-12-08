@@ -264,6 +264,7 @@ export class LiveQueryManager {
   private globalLastSeenLsn = 0n;
   private rehydratedPromise: Promise<void> | null = null;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private closed = false;
 
   constructor(options: LiveQueryManagerOptions) {
     this.store = options.store;
@@ -330,6 +331,7 @@ export class LiveQueryManager {
   }
 
   public close(): void {
+    this.closed = true;
     if (this.idleSweepTimer) {
       clearInterval(this.idleSweepTimer);
       this.idleSweepTimer = null;
@@ -388,6 +390,7 @@ export class LiveQueryManager {
    * (or immediately if `idleQueryTtlMs` is omitted / `0` when invoked manually with `nowMs`).
    */
   public hibernateIdleQueries(nowMs = Date.now()): number {
+    if (this.closed) return 0;
     const ttl = this.idleQueryTtlMs ?? 0;
     let count = 0;
     for (const inst of this.byHandle.values()) {
@@ -412,6 +415,7 @@ export class LiveQueryManager {
     nowMs = Date.now(),
     ttlOverrideMs?: number
   ): number {
+    if (this.closed) return 0;
     const ttl = ttlOverrideMs ?? this.abandonedQueryTtlMs;
     if (ttl === undefined || ttl < 0) return 0;
     let evicted = 0;

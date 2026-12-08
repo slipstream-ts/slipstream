@@ -476,6 +476,7 @@ export async function startElectricServer(
       }
       await publicationManager?.close().catch(() => {});
       await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+      liveQueryManager.close();
       store.close?.();
     },
   };
