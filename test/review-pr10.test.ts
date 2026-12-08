@@ -230,4 +230,14 @@ describe("node:http direct dispatch (PR #10 review)", () => {
       ["id", "名前", "café", "emoji_😀"]
     );
   });
+
+  it("keeps every Set-Cookie header of a response returned by authorizeRequest", async () => {
+    const res = await sendRaw(
+      port,
+      get("/v1/shape?table=todos&offset=-1&deny=cookies")
+    );
+    assert.equal(res.status, 403);
+    assert.deepEqual(res.headers["set-cookie"], ["a=1; Path=/", "b=2; Path=/"]);
+    assert.equal(res.body.toString(), "denied");
+  });
 });

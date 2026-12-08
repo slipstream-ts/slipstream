@@ -1310,10 +1310,15 @@ async function sendCustomWebResponse(
   isH2: boolean
 ): Promise<void> {
   res.statusCode = webRes.status;
+  // `Headers.forEach` yields each `Set-Cookie` as its own entry and `setHeader`
+  // replaces, so copying them one by one would keep only the last cookie.
   webRes.headers.forEach((v, k) => {
+    if (k === "set-cookie") return;
     if (isH2 && HTTP2_FORBIDDEN_RESPONSE_HEADERS.has(k.toLowerCase())) return;
     res.setHeader(k, v);
   });
+  const cookies = webRes.headers.getSetCookie();
+  if (cookies.length > 0) res.setHeader("set-cookie", cookies);
   if (!webRes.body) {
     res.end();
     return;
