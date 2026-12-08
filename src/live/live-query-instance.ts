@@ -381,14 +381,9 @@ export class LiveQueryInstance {
       stats = this.rebaseSnapshotAfterPurge(prevTotal, stats);
     }
     if (this.autoCompactThreshold > 0) {
-      const step = Math.max(
-        keepTailCount,
-        Math.floor(this.autoCompactThreshold / 2),
-        1
-      );
-      this.nextAutoCompactAt = Math.max(
-        this.autoCompactThreshold,
-        stats.remainingEntries + step
+      this.nextAutoCompactAt = this.computeNextAutoCompactAt(
+        stats.remainingEntries,
+        keepTailCount
       );
     }
     return stats;
@@ -1914,13 +1909,26 @@ export class LiveQueryInstance {
     return freshCircuit;
   }
 
+  private computeNextAutoCompactAt(
+    retainedEntries: number,
+    keepTailCount = this.autoCompactKeepTail
+  ): number {
+    // Geometric (2x) hysteresis relative to `retainedEntries` guarantees `O(1)` amortized
+    // compaction cost per write even on high-cardinality snapshots/queries (never re-scanning
+    // a 100k-row retained head after only 2.5k new deltas).
+    const step = Math.max(
+      keepTailCount,
+      Math.floor(this.autoCompactThreshold / 2),
+      retainedEntries,
+      1
+    );
+    return Math.max(this.autoCompactThreshold, retainedEntries + step);
+  }
+
   private refreshAutoCompactBaseline(): void {
     if (this.autoCompactThreshold <= 0) return;
     const count = this.store.getEntryCount(this.handle);
-    this.nextAutoCompactAt = Math.max(
-      this.autoCompactThreshold,
-      count + this.autoCompactThreshold
-    );
+    this.nextAutoCompactAt = this.computeNextAutoCompactAt(count);
   }
 
   private putOrAddBaseRow(
