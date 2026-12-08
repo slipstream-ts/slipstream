@@ -115,6 +115,17 @@ describe("Parameterized Subquery Dependency Scoping & $N Placeholder Compaction"
       shiftSqlPlaceholders(`note <> E'can\\'$1' AND owner_id = $1`, 2),
       `note <> E'can\\'$1' AND owner_id = $3`
     );
+
+    // `--` comments end at `\r` as well as `\n`, so placeholders after `\r` are remapped & counted
+    const crComment = remapSubqueryWhereAndParams(
+      "status = 'open' -- comment $2\r AND owner_id = $3",
+      { "2": "ignored", "3": "alice" }
+    );
+    assert.equal(
+      crComment.where,
+      "status = 'open' -- comment $2\r AND owner_id = $1"
+    );
+    assert.deepEqual(crComment.params, { "1": "alice" });
   });
 
   it("isolates multi-tenant 3-level parameterized subqueries and binds dense $1..$K snapshot parameters", async () => {

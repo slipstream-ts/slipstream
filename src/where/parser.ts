@@ -148,6 +148,72 @@ export type WhereAst =
 const MAX_PARSE_DEPTH = 64;
 const MAX_SUBQUERY_DEPTH = 8;
 
+/**
+ * Maximum height of a parsed expression tree across all constructs.
+ *
+ * `MAX_PARSE_DEPTH` only limits recursive constructs (`(`, `NOT`, unary signs, function args).
+ * Left-associative and postfix constructs (`a OR b OR ...`, `x + 1 + 1 ...`, `x::int::int ...`,
+ * `x IS NULL IS NULL ...`) are parsed in loops without parser recursion, yet downstream AST
+ * walkers recurse once per tree level and would overflow the stack around ~1,100–1,400 levels.
+ */
+const MAX_AST_DEPTH = 512;
+
+function pushAstChildren(node: WhereAst, out: WhereAst[]): void {
+  switch (node.kind) {
+    case "literal":
+    case "param":
+    case "column":
+      return;
+    case "row_tuple":
+    case "array":
+      for (const el of node.elements) out.push(el);
+      return;
+    case "unary":
+    case "is":
+    case "cast":
+      out.push(node.expr);
+      return;
+    case "binary":
+    case "is_distinct":
+    case "quantified":
+      out.push(node.left, node.right);
+      return;
+    case "in":
+      out.push(node.expr);
+      for (const item of node.list) out.push(item);
+      return;
+    case "in_subquery":
+      out.push(node.expr);
+      if (node.subquery.whereAst) out.push(node.subquery.whereAst);
+      return;
+    case "between":
+      out.push(node.expr, node.low, node.high);
+      return;
+    case "like":
+      out.push(node.expr, node.pattern);
+      return;
+    case "call":
+      for (const arg of node.args) out.push(arg);
+      return;
+  }
+}
+
+function assertAstDepthWithinLimit(root: WhereAst): void {
+  let level: WhereAst[] = [root];
+  let depth = 0;
+  while (level.length > 0) {
+    if (++depth > MAX_AST_DEPTH) {
+      throw new SqlSyntaxError(
+        `expression nesting exceeds maximum depth of ${MAX_AST_DEPTH}`,
+        0
+      );
+    }
+    const next: WhereAst[] = [];
+    for (const node of level) pushAstChildren(node, next);
+    level = next;
+  }
+}
+
 class Parser {
   private readonly rawSql: string;
   private readonly tokens: Token[];
@@ -220,6 +286,7 @@ class Parser {
         trailing.position
       );
     }
+    assertAstDepthWithinLimit(expr);
     return expr;
   }
 
