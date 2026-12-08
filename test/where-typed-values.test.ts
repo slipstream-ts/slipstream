@@ -17,7 +17,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
-import { PostgresWireClient } from "../src/pg/wire.ts";
+import { PostgresWireClient, buildOrderedParamList } from "../src/pg/wire.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import type {
   PgCanonicalizeRequest,
@@ -342,6 +342,51 @@ describe("WHERE on date/time, interval, uuid and enum columns", () => {
     assert.equal(await matches("coalesce(ds, '{2026-1-1}') @> ARRAY[d]", { ds: null, d: "2026-01-01" }), true);
   });
 
+  it("promotes date and time arrays that are combined with a wider type (Codex review on #39)", async () => {
+    const row = {
+      d: "2026-01-01",
+      ts: "2026-01-01 12:00:00",
+      tz: "2026-01-01 12:00:00+00",
+      tm: "10:00:00",
+      ttz: "11:00:00+00",
+      ds: "{2026-01-01}",
+    };
+    for (const where of [
+      // select_common_type: date[] and timestamp[] make timestamp[], so the date is printed as one
+      `coalesce(ARRAY[d], ARRAY[ts])::text = '{"2026-01-01 00:00:00"}'`,
+      `coalesce(NULL, ARRAY[d], ARRAY[ts])::text = '{"2026-01-01 00:00:00"}'`,
+      `coalesce(ARRAY[d], ARRAY[tz])::text = '{"2026-01-01 00:00:00+00"}'`,
+      `least(ARRAY[tm], ARRAY[ttz])::text = '{10:00:00+00}'`,
+      `greatest(ARRAY[d], ARRAY[ts])::text = '{"2026-01-01 12:00:00"}'`,
+      `(ARRAY[d] || ARRAY[ts])::text = '{"2026-01-01 00:00:00","2026-01-01 12:00:00"}'`,
+      `(ARRAY[ts] || ARRAY[d])::text = '{"2026-01-01 12:00:00","2026-01-01 00:00:00"}'`,
+      `(ds || ts)::text = '{"2026-01-01 00:00:00","2026-01-01 12:00:00"}'`,
+      `ARRAY[ARRAY[d], ARRAY[ts]]::text = '{{"2026-01-01 00:00:00"},{"2026-01-01 12:00:00"}}'`,
+      "coalesce(ARRAY[d], ARRAY[ts])::text = ARRAY[coalesce(d, ts)]::text",
+    ]) {
+      assert.equal(await matches(where, row), true, where);
+    }
+  });
+
+  it("looks at every element of an array of arrays for @>, <@, && and ANY", async () => {
+    const row = { d: "2026-01-01", ds: "{2026-01-01}", i: "1" };
+    for (const where of [
+      "ARRAY[ARRAY[d], ARRAY[d]] @> ARRAY[d]",
+      "ARRAY[d] <@ ARRAY[ARRAY[d], ARRAY[d]]",
+      "ARRAY[ARRAY[d], ARRAY[d]] && ds",
+      "d = ANY(ARRAY[ARRAY[d], ARRAY[d]])",
+      "ARRAY[ARRAY[i], ARRAY[0]] @> ARRAY[i]",
+      "i = ANY('{{3,2},{1,4}}')",
+      "i <> ALL('{{3,2},{5,4}}')",
+      "'{{3,2},{1,4}}' @> ARRAY[i]",
+      "'{{3,2},{1,4}}' && ARRAY[i]",
+    ]) {
+      assert.equal(await matches(where, row), true, where);
+    }
+    assert.equal(await matches("ARRAY[ARRAY[i], ARRAY[0]] <@ '{1}'", row), false);
+    assert.equal(await matches("i = ANY('{{3,2},{5,4}}')", row), false);
+  });
+
   it("concatenates arrays as Postgres does when one side is NULL", async () => {
     assert.equal(await matches("ds || '{2026-1-1}' = ARRAY[d]", { ds: null, d: "2026-01-01" }), true);
     assert.equal(await matches("'{2026-1-1}' || ds = ARRAY[d]", { ds: null, d: "2026-01-01" }), true);
@@ -612,6 +657,56 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
     assert.deepEqual(problems("d = ts AND ts < tz AND tm < ttz"), []);
   });
 
+  it("rejects a parameter used as two types, one of which Postgres converts (Codex review on #39)", () => {
+    // Postgres reads $1 as the type of its first use everywhere; the evaluator reads each use
+    // on its own, so with '2026-01-01 12:00' the first clause selected other rows than Postgres.
+    const p = { "1": "2026-01-01 12:00:00", "2": "2026-01-02" };
+    for (const [where, first, second] of [
+      ["d = $1 AND ts = $1", "date", "timestamp"],
+      ["ts = $1 OR d = $1", "timestamp", "date"],
+      ["ts = $1 OR tz = $1", "timestamp", "timestamptz"],
+      ["tm = $1 OR ttz = $1", "time", "timetz"],
+      ["d = $1 AND $1 = '2026-01-01'", "date", "text"],
+      ["d = $1::date AND ts = $1", "date", "timestamp"],
+      ["d = $1 AND ts = $1::timestamp", "date", "timestamp"],
+      ["d = ANY($1) AND ts = ANY($1)", "date\\[\\]", "timestamp\\[\\]"],
+      ["d IN ($1, '2026-01-02') AND ts = $1", "date", "timestamp"],
+      ["coalesce(d, $1) = d AND ts = $1", "date", "timestamp"],
+      ["d BETWEEN $2 AND $1 AND ts = $1", "date", "timestamp"],
+      ["d IS DISTINCT FROM $1 AND ts IS DISTINCT FROM $1", "date", "timestamp"],
+      ["(d, ts) = ($1, $1)", "date", "timestamp"],
+      ["m = $1 OR t = $1", '"public"."mood"', "text"],
+      ["t LIKE $1 OR u = $1", "text", "uuid"],
+      ["iv = $1 OR lower($1) = t", "interval", "text"],
+      ["j @> $1 OR i = $1", "jsonb", "int"],
+      // one column-free IN item is its own `=`: $1 is a time here, not the list's common type
+      ["tm IN ($1, ttz) OR ttz < $1", "time", "timetz"],
+    ] as const) {
+      const found = problems(where, p).join("\n");
+      assert.match(found, new RegExp(`Parameter \\$1 is used as ${first} and as ${second}\\.`), where);
+    }
+    for (const ok of [
+      "d = $1 OR d > $1",
+      "d = $1 AND ts = $2",
+      "d = $1::date AND ts = $1::date",
+      "d = $1::timestamp OR ts = $1::timestamp",
+      "d IN ($1, $2) OR d = $1",
+      "d IN ($1, $2, ts) OR d = $1",
+      "d = ANY($1) OR ds = $1",
+      "d BETWEEN $1 AND $2 OR d = $2",
+      "coalesce(d, $1) = $1",
+      "(d, i) = ($1, $2) OR d = $1",
+      "j @> $1 OR j = $1",
+      "m = $1 OR m > $1",
+      "d = $1 AND $1 IS NOT NULL",
+      "t = $1 OR lower(t) = $1 OR t LIKE $1",
+    ]) {
+      assert.deepEqual(problems(ok, p), [], ok);
+    }
+    // Numbers are not converted by Postgres at shape creation; they are #27's rules.
+    assert.deepEqual(problems("i = $1 OR i > $1 + 1", { "1": "2" }), []);
+  });
+
   it("rejects a parameter that was not provided", () => {
     assert.throws(() => compileWhereClause("t = $1"), /parameter \$1 was not provided/);
     assert.throws(() => compileWhereClause("t = $1 AND i = $3", { "1": "a" }), /parameter \$3 was not provided/);
@@ -840,6 +935,16 @@ describe("Typed WHERE values against live Postgres", { skip: !pgOk }, () => {
     "ARRAY[d] IN ('{2026-1-1}', '{}')",
     "ARRAY[d, NULL]::text = '{2026-01-01,NULL}'",
     "nullif(ARRAY[d], ARRAY[d]) || '{2026-3-1}' = '{2026-03-01}'",
+    // date and time arrays combined with a wider type (Codex review on #39)
+    "coalesce(ARRAY[d], ARRAY[ts])::text = ARRAY[coalesce(d, ts)]::text",
+    `(ARRAY[d] || ARRAY[ts])::text = '{"2026-01-01 00:00:00","2026-01-01 10:00:00"}'`,
+    `ARRAY[ARRAY[d], ARRAY[ts]]::text = '{{"2026-03-01 00:00:00"},{"2026-03-01 00:00:00"}}'`,
+    "least(ARRAY[tm], ARRAY[tm::timetz])::text = '{10:00:00+00}'",
+    // arrays of arrays: containment and ANY go over every element (found by the fuzzer)
+    "ARRAY[ARRAY[d], ARRAY[ts::date]] @> ARRAY[d]",
+    "'{{2026-1-1,2026-3-1},{2026-1-2,2026-1-3}}' @> ARRAY[d]",
+    "d = ANY('{{2026-1-1,2026-3-1},{2026-1-2,2026-1-3}}')",
+    "ARRAY[ARRAY[d], ARRAY[d]] && '{2026-3-1}'",
   ];
 
   for (const where of CASES) {
@@ -960,6 +1065,33 @@ describe("Typed WHERE values against live Postgres", { skip: !pgOk }, () => {
   it("answers 400 for a constant that depends on the current time", async () => {
     assert.match((await whereError("d = 'today'")).where![0]!, /depends on the current date or time/);
     assert.match((await whereError("tz > $1", "&params[1]=now")).where![0]!, /depends on the current date/);
+  });
+
+  it("answers 400 for a parameter used as two types (Codex review on #39)", async () => {
+    // Postgres reads $1 as a date in both comparisons (row 3: midnight); read one use at a
+    // time it would be noon in the second, and the snapshot and the live rows would differ.
+    const noon = encodeURIComponent("2026-01-01 12:00:00");
+    for (const where of ["d = $1 AND ts = $1", "ts = $1 OR d = $1", "d = $1::date OR ts = $1"]) {
+      assert.match(
+        (await whereError(where, `&params[1]=${noon}`)).where![0]!,
+        /Parameter \$1 is used as (date and as timestamp|timestamp and as date)\. .* cast every use to the same type/
+      );
+    }
+    // With every use cast to one type the shape is served, with the rows Postgres selects.
+    for (const where of ["d = $1::date OR ts = $1::date", "d = $1 OR d > $1", "d = ANY($2) OR d IN ($1, '12345-6-7')"]) {
+      const params = { "1": "2026-01-01 12:00:00", "2": "{0044-3-15 BC}" };
+      const used = Object.entries(params).filter(([k]) => where.includes(`$${k}`));
+      const [rows] = await admin.queryParams(
+        `SELECT id FROM "${schema}".events WHERE ${where} ORDER BY id`,
+        buildOrderedParamList(Object.fromEntries(used), where)
+      );
+      const want = rows!.rows.map((r) => r.id!);
+      assert.ok(want.length > 0, where);
+      const extra = used.map(([k, v]) => `&params[${k}]=${encodeURIComponent(v)}`).join("");
+      const res = await fetch(shapeUrl(where, `&offset=-1${extra}`));
+      assert.equal(res.status, 200, `${where}: ${await res.clone().text()}`);
+      assert.deepEqual(ids((await res.json()) as Message[]).sort(), [...want].sort(), where);
+    }
   });
 
   it("answers 400 for a parameter that was not provided", async () => {

@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { PostgresSnapshotProvider, PostgresWireClient } from "../../src/pg/wire.ts";
+import { PostgresSnapshotProvider, PostgresWireClient, buildOrderedParamList } from "../../src/pg/wire.ts";
 import { resolveWhereConstants } from "../../src/where/constants.ts";
 import { compileWhereClause } from "../../src/where/evaluator.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "../live-pg.ts";
@@ -72,6 +72,8 @@ export const KNOWN_DIVERGENCES: Partial<GenFeatures> = {};
 const KNOWN_UNSUPPORTED = [
   // @>, <@ and && match elements by their text, and an interval has several (P1D = PT24H)
   /on interval\[\] values is not supported/,
+  // Postgres types a parameter once, from its first use; one used as two types is refused
+  /^Parameter \$\d+ is used as /,
 ];
 
 /** FUZZ_WHERE_ENABLE=unicodeText,hugeIntegers turns individual known divergences back on. */
@@ -147,6 +149,7 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
     let pgRejected = 0;
     let collationRejected = 0;
     let unsupportedRejected = 0;
+    let boundCompared = 0;
     const failures: string[] = [];
     const canonicalize = provider.canonicalizeValues.bind(provider);
 
@@ -154,7 +157,12 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
       const clause = randomWhereClause(clauseRng, features, 4);
       let expected: Set<string>;
       try {
-        const [res] = await pg.query(`SELECT id FROM ${table} WHERE ${clause.pg} ORDER BY id`);
+        const sql = `SELECT id FROM ${table} WHERE ${clause.pg} ORDER BY id`;
+        // A clause that uses a parameter twice is run with its parameters bound, as the
+        // snapshot query is: Postgres types the parameter once, which literals would hide.
+        const [res] = clause.bound
+          ? await pg.queryParams(sql, buildOrderedParamList(clause.params, clause.pg))
+          : await pg.query(sql);
         expected = new Set(res!.rows.map((r) => r.id!));
       } catch {
         pgRejected++;
@@ -187,6 +195,7 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
         const { filter, unresolved } = await resolveWhereConstants(compiled, relation, canonicalize);
         assert.equal(unresolved, 0, "every constant must be resolved once Postgres was asked");
         actual = new Set(rows.filter((row) => filter.evaluate(row, relation)).map((r) => r.id!));
+        if (clause.bound) boundCompared++;
       } catch (err) {
         failures.push(
           `#${i} electric-ts threw where Postgres accepted:\n  where: ${clause.electric}\n  params: ${JSON.stringify(clause.params)}\n  error: ${(err as Error).message}`
@@ -204,7 +213,7 @@ describe("WHERE evaluator differential fuzz vs Postgres", { skip: !pgOk }, () =>
     }
 
     console.log(
-      `[where-differential] compared=${compared} pgRejected=${pgRejected} collationRejected=${collationRejected} unsupportedRejected=${unsupportedRejected} failures=${failures.length}`
+      `[where-differential] compared=${compared} pgRejected=${pgRejected} collationRejected=${collationRejected} unsupportedRejected=${unsupportedRejected} boundParams=${boundCompared} failures=${failures.length}`
     );
     assert.ok(compared > iterations * 0.3, `too few comparable clauses (${compared}/${iterations}); generator is producing mostly invalid SQL`);
     assert.equal(failures.length, 0, `FUZZ_SEED=${seed}\n${failures.join("\n\n")}`);

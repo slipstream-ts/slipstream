@@ -925,12 +925,25 @@ export function readUnknownArray(
   }
 }
 
+/** date -> timestamp -> timestamptz and time -> timetz: the conversions Postgres applies itself. */
+function isTemporalPromotion(from: SqlType, to: SqlType): boolean {
+  return (
+    (INSTANT_RANK[from] !== undefined && INSTANT_RANK[to] !== undefined) ||
+    (from === "time" && to === "timetz")
+  );
+}
+
 /**
  * Converts the elements of an array-valued result to the expression's common element type:
- * coalesce(ARRAY[0.1], ARRAY[r]) is real[], so the chosen numeric[] argument becomes real[].
+ * coalesce(ARRAY[0.1], ARRAY[r]) is real[], so the chosen numeric[] argument becomes real[],
+ * and coalesce(ARRAY[d], ARRAY[ts]) is timestamp[], so a chosen date[] becomes midnights.
  */
 export function coerceArrayElements(v: unknown, from: SqlType, to: SqlType): unknown {
-  if (from === to || !Array.isArray(v) || !isNumberFamily(to)) return v;
+  if (from === to || !Array.isArray(v)) return v;
+  if (isTemporalPromotion(from, to)) {
+    return mapArray(v, (el) => (typeof el === "string" ? (castTyped(el, from, to) ?? el) : el));
+  }
+  if (!isNumberFamily(to)) return v;
   return mapArray(v, (el) => {
     if (el === null || el === undefined) return el;
     const c = castTyped(el, from, to);
@@ -1949,7 +1962,209 @@ export function findTypeProblems(
     }
   };
   visit(ast);
+  for (const conflict of findParamTypeConflicts(ast, colMap)) report(conflict);
   return problems;
+}
+
+const TEXT_ARGUMENT_FNS = new Set([
+  "LOWER",
+  "UPPER",
+  "LENGTH",
+  "CHAR_LENGTH",
+  "CHARACTER_LENGTH",
+  "TRIM",
+  "BTRIM",
+  "LIKE",
+  "ILIKE",
+]);
+
+/**
+ * Postgres gives a parameter one type for the whole statement: the type its first use is read
+ * as. In `d = $1 AND ts = $1` the parameter is a date, so '2026-01-01 12:00' is midnight in the
+ * timestamp comparison too. The evaluator reads every use on its own (a date here, a noon
+ * timestamp there) and would pick other rows than the snapshot query, so a parameter that is
+ * used as two different types, one of them a type whose constants Postgres converts
+ * (date/time, interval, uuid, enum, bytea, json), is reported.
+ *
+ * The type of each use is the one an untyped constant in that place is read as. Uses the
+ * rules below don't cover (arguments of other functions, IS NULL, a subquery) are left out,
+ * as are parameters inside a subquery's own where clause.
+ */
+function findParamTypeConflicts(ast: WhereAst, colMap: ColumnMap): string[] {
+  const uses = new Map<number, string[]>();
+  const scalarKey = (i: NodeInfo): string =>
+    i.type === "enum" && i.enumType ? `enum ${i.enumType.sqlName}` : i.type;
+  /** The type of `node`, or null for an untyped constant (which takes its type from the context). */
+  const typeKey = (node: WhereAst): string | null => {
+    if (node.kind === "cast") {
+      const target = sqlTypeOfPgType(node.targetType);
+      if (target === "other" && !resolveEnumCast(node.targetType, colMap)?.column) {
+        return `${node.targetType}${node.isArray ? "[]" : ""}`;
+      }
+    }
+    if (isArrayNode(node, colMap)) {
+      const elem = arrayElementInfo(node, colMap);
+      return elem.type === "unknown" ? null : `${scalarKey(elem)}[]`;
+    }
+    const i = nodeInfo(node, colMap);
+    return i.type === "unknown" ? null : scalarKey(i);
+  };
+  /** What an untyped constant compared with `other` is read as: two of them compare as text. */
+  const against = (other: WhereAst): string => typeKey(other) ?? "text";
+
+  /** `node` stands where an untyped constant is read as `expected` (null: not known). */
+  const use = (node: WhereAst, expected: string | null) => {
+    if (node.kind !== "param") return visit(node);
+    if (expected === null) return;
+    const list = uses.get(node.index);
+    if (list) list.push(expected);
+    else uses.set(node.index, [expected]);
+  };
+  const pair = (l: WhereAst, r: WhereAst) => {
+    if (l.kind === "row_tuple" && r.kind === "row_tuple" && l.elements.length === r.elements.length) {
+      l.elements.forEach((el, i) => pair(el, r.elements[i]!));
+      return;
+    }
+    use(l, against(r));
+    use(r, against(l));
+  };
+  /** COALESCE, GREATEST/LEAST, ARRAY[...] and IN lists: every member gets the common type. */
+  const group = (nodes: WhereAst[]) => {
+    const keys = new Set<string>();
+    for (const n of nodes) {
+      const k = typeKey(n);
+      if (k !== null) keys.add(k);
+    }
+    let key: string | null;
+    if (keys.size === 0) key = "text";
+    else if (keys.size === 1) key = [...keys][0]!;
+    else {
+      // Mixed scalar types: the common type, when Postgres has one (date and timestamp).
+      const typed = nodes.filter((n) => typeKey(n) !== null);
+      const scalar = typed.every((n) => !isArrayNode(n, colMap) && nodeInfo(n, colMap).type !== "enum");
+      const common = scalar
+        ? typed.map((n) => nodeInfo(n, colMap).type).reduce((a, b) => unionType(a, b))
+        : "other";
+      key = common === "other" || common === "unknown" ? null : common;
+    }
+    for (const n of nodes) use(n, key);
+  };
+
+  function visit(node: WhereAst): void {
+    switch (node.kind) {
+      case "binary":
+        switch (node.op) {
+          case "AND":
+          case "OR":
+            use(node.left, "bool");
+            use(node.right, "bool");
+            return;
+          case "=":
+          case "!=":
+          case "<":
+          case "<=":
+          case ">":
+          case ">=":
+            pair(node.left, node.right);
+            return;
+          case "||":
+            if (isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap)) {
+              use(node.left, typeKey(node.right));
+              use(node.right, typeKey(node.left));
+            } else {
+              use(node.left, "text");
+              use(node.right, "text");
+            }
+            return;
+          default:
+            // Arithmetic and containment: the other operand's type, when it has one.
+            use(node.left, typeKey(node.right));
+            use(node.right, typeKey(node.left));
+            return;
+        }
+      case "is_distinct":
+        pair(node.left, node.right);
+        return;
+      case "between":
+        // x BETWEEN low AND high is x >= low AND x <= high.
+        pair(node.expr, node.low);
+        pair(node.expr, node.high);
+        return;
+      case "in": {
+        // As in nodeInfo: two or more column-free items are compared as one `= ANY(array)` in
+        // their common type (with the left side); every other item gets its own `=`.
+        const constants = node.list.filter((item) => !referencesColumn(item));
+        const grouped = node.expr.kind !== "row_tuple" && constants.length > 1;
+        if (grouped) group([node.expr, ...constants]);
+        for (const item of node.list) {
+          if (!grouped || !constants.includes(item)) pair(node.expr, item);
+        }
+        return;
+      }
+      case "quantified": {
+        const rightKey = typeKey(node.right);
+        const leftKey = typeKey(node.left);
+        // Two untyped constants: text = ANY(text[]).
+        use(node.left, rightKey === null ? "text" : rightKey.replace(/\[\]$/, ""));
+        use(node.right, `${leftKey ?? "text"}[]`);
+        return;
+      }
+      case "like":
+        use(node.expr, "text");
+        use(node.pattern, "text");
+        return;
+      case "cast":
+        // The cast decides what the parameter is read as.
+        use(node.expr, typeKey(node));
+        return;
+      case "call":
+        if (node.fnName === "COALESCE" || node.fnName === "GREATEST" || node.fnName === "LEAST") {
+          group(node.args);
+        } else if (node.fnName === "NULLIF" && node.args.length === 2) {
+          pair(node.args[0]!, node.args[1]!);
+        } else if (TEXT_ARGUMENT_FNS.has(node.fnName)) {
+          for (const a of node.args) use(a, "text");
+        } else {
+          for (const a of node.args) use(a, null);
+        }
+        return;
+      case "array":
+        group(node.elements);
+        return;
+      case "row_tuple":
+        for (const el of node.elements) use(el, null);
+        return;
+      case "unary":
+        use(node.expr, node.op === "NOT" ? "bool" : null);
+        return;
+      case "is":
+        use(node.expr, null);
+        return;
+      case "in_subquery":
+        if (node.expr.kind === "row_tuple") for (const el of node.expr.elements) use(el, null);
+        else use(node.expr, null);
+        return;
+      default:
+        return;
+    }
+  }
+  visit(ast);
+
+  const converted = (key: string): boolean => {
+    const base = key.replace(/\[\]$/, "");
+    return base.startsWith("enum ") || base === "json" || CANONICAL_TEXT_TYPES.has(base);
+  };
+  const conflicts: string[] = [];
+  for (const [index, keys] of [...uses].sort((a, b) => a[0] - b[0])) {
+    const distinct = [...new Set(keys)];
+    if (distinct.length < 2 || !distinct.some(converted)) continue;
+    const names = distinct.map((k) => k.replace(/^enum /, ""));
+    const example = distinct.find(converted)!.replace(/^enum /, "");
+    conflicts.push(
+      `Parameter $${index} is used as ${names.slice(0, -1).join(", ")} and as ${names[names.length - 1]}. Postgres reads a parameter as one type everywhere (the first it is used as), which electric-ts can't reproduce for these types. Use a separate parameter for each type, or cast every use to the same type ($${index}::${example}).`
+    );
+  }
+  return conflicts;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2014,11 +2229,7 @@ export function coerceResult(v: unknown, from: SqlType, to: SqlType | undefined)
   if (to === undefined || from === to || v === null || v === undefined) return v;
   // coalesce(d, ts) is a timestamp and least(tm, ttz) a timetz: the chosen value is converted,
   // which shows when the result is cast to text.
-  if (
-    typeof v === "string" &&
-    ((INSTANT_RANK[from] !== undefined && INSTANT_RANK[to] !== undefined) ||
-      (from === "time" && to === "timetz"))
-  ) {
+  if (typeof v === "string" && isTemporalPromotion(from, to)) {
     return castTyped(v, from, to) ?? v;
   }
   if (!isNumberFamily(to) || (from !== "unknown" && !isNumberFamily(from))) return v;

@@ -383,6 +383,12 @@ export interface GeneratedClause {
   electric: string;
   pg: string;
   params: Record<string, string>;
+  /**
+   * The clause uses one parameter more than once. Postgres types a parameter once, from its
+   * first use, so literals in its place would not ask the same question: `pg` is then the same
+   * text as `electric`, to be run with the parameters bound, as the snapshot query is.
+   */
+  bound?: boolean;
 }
 
 type Ty = "int" | "num" | "text" | "bool";
@@ -390,6 +396,7 @@ type Ty = "int" | "num" | "text" | "bool";
 class ClauseBuilder {
   private readonly params: Record<string, string> = {};
   private nextParam = 1;
+  private bound = false;
   private readonly rng: Rng;
   private readonly f: GenFeatures;
   constructor(rng: Rng, f: GenFeatures) {
@@ -690,6 +697,81 @@ class ClauseBuilder {
   }
 
   /**
+   * One parameter used twice. Where both uses have the same type the shape is served like any
+   * other; where they differ (`d = $1 OR ts = $1`) Postgres reads the second use in the type
+   * of the first, and electric-ts answers 400.
+   */
+  private reusedParam(fam: TypedFamily): { electric: string; pg: string } {
+    const r = this.rng;
+    const idx = this.nextParam++;
+    this.params[String(idx)] = r.pick(fam.literals);
+    this.bound = true;
+    const ops = ["=", "=", "<>", "<", "<=", ">", ">="];
+    const use = (): string => {
+      const p = r.bool(0.25) ? `$${idx}::${r.pick(fam.casts)}` : `$${idx}`;
+      const e = r.pick(fam.exprs);
+      const op = r.pick(ops);
+      switch (r.int(0, 7)) {
+        case 0:
+          return `(${e} IN (${p}, ${r.pick(fam.exprs)}))`;
+        case 1:
+          return `(${e} BETWEEN ${p} AND ${p})`;
+        case 2:
+          return `(coalesce(${e}, ${p}) ${op} ${r.pick(fam.exprs)})`;
+        case 3:
+          return `(${e} IS DISTINCT FROM ${p})`;
+        case 4:
+          return `((${e}, i) ${op} (${p}, 0))`;
+        default:
+          return r.bool(0.75) ? `(${e} ${op} ${p})` : `(${p} ${op} ${e})`;
+      }
+    };
+    const first = use();
+    const second = use();
+    return this.same(`(${first} ${r.pick(["AND", "OR"])} ${second})`);
+  }
+
+  /**
+   * Arrays of different date/time types put together: Postgres converts the elements of the
+   * narrower one (a date[] next to a timestamp[] becomes a timestamp[]).
+   */
+  private mixedArrayPredicate(fam: TypedFamily): { electric: string; pg: string } {
+    const r = this.rng;
+    const elems = fam.exprs.filter((e) => !e.startsWith("("));
+    const array = (): string => {
+      const e = r.pick(elems);
+      if (fam.array && e === fam.array.elem && r.bool(0.3)) return fam.array.col;
+      return r.bool(0.8) ? `ARRAY[${e}]` : `ARRAY[${e}, ${r.pick(elems)}]`;
+    };
+    const a = array();
+    const b = array();
+    const fn = r.pick(["coalesce", "greatest", "least", "nullif"]);
+    const form = r.int(0, 4);
+    const combined =
+      form === 0
+        ? `${fn}(${a}, ${b})`
+        : form === 1
+          ? `(${a} || ${b})`
+          : form === 2
+            ? `ARRAY[${a}, ${b}]`
+            : form === 3
+              ? `(${a} || ${r.pick(elems)})`
+              : `coalesce(NULL, ${a}, ${b})`;
+    const kind = r.int(0, 9);
+    if (kind <= 3) {
+      // The text of the result shows the element type: {2026-01-01} or {"2026-01-01 00:00:00"}.
+      const e = r.pick(elems);
+      const other = r.pick([`ARRAY[${e}]::text`, `ARRAY[${e}, ${r.pick(elems)}]::text`, `${a}::text`, `${b}::text`]);
+      const op = r.pick(["=", "=", "<>", "<", ">="]);
+      return this.same(`(${combined}::text ${op} ${other})`);
+    }
+    if (kind === 4) return this.same(`(${combined} IS ${r.pick(["", "NOT "])}NULL)`);
+    const op = r.pick(["=", "<>", "<", "<=", ">", ">=", "@>", "<@", "&&", "IS DISTINCT FROM"]);
+    const other = r.bool(0.6) ? this.typedArrayConstant(fam) : this.same(array());
+    return this.wrap((o) => `(${combined} ${op} ${o})`, other);
+  }
+
+  /**
    * jsonb supports equality and containment (`@>`, `<@`), with numbers compared as numeric and
    * an untyped constant next to a jsonb value read as jsonb.
    */
@@ -789,7 +871,13 @@ class ClauseBuilder {
     const kinds = ["cmp", "cmp", "cmp", "cmp", "in", "between", "distinct", "isnull", "row"];
     if (this.f.quantified) kinds.push("any");
     if (this.f.arrays && fam.array) kinds.push("array");
+    if (this.f.arrays && (fam === TYPED_FAMILIES.instant || fam === TYPED_FAMILIES.time)) kinds.push("mixed");
+    kinds.push("reuse");
     switch (r.pick(kinds)) {
+      case "reuse":
+        return this.reusedParam(fam);
+      case "mixed":
+        return this.mixedArrayPredicate(fam);
       case "in": {
         const items = Array.from({ length: r.int(1, 4) }, () =>
           r.bool(0.1) ? this.same("NULL") : this.typedOperand(fam)
@@ -974,6 +1062,7 @@ class ClauseBuilder {
 
   build(maxDepth: number): GeneratedClause {
     const e = this.boolExpr(this.rng.int(1, maxDepth));
+    if (this.bound) return { electric: e.electric, pg: e.electric, params: { ...this.params }, bound: true };
     return { electric: e.electric, pg: e.pg, params: { ...this.params } };
   }
 }

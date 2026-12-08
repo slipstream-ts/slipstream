@@ -1119,11 +1119,14 @@ function evalExpr(
       const leftVal = evalExpr(ast.left, row, params, colMap, subqueryValues);
       const rightRaw = evalExpr(ast.right, row, params, colMap, subqueryValues);
       if (rightRaw === null || rightRaw === undefined) return null;
-      const arr = Array.isArray(rightRaw)
-        ? rightRaw
-        : typeof rightRaw === "string"
-          ? parsePgArrayLiteral(rightRaw)
-          : [rightRaw];
+      // ANY and ALL go over every element of a multidimensional array: 1 = ANY('{{1,2},{3,4}}').
+      const arr = (
+        Array.isArray(rightRaw)
+          ? rightRaw
+          : typeof rightRaw === "string"
+            ? parsePgArrayLiteral(rightRaw)
+            : [rightRaw]
+      ).flat(Infinity);
 
       if (arr.length === 0) {
         return ast.quantifier === "ALL";
@@ -2137,8 +2140,10 @@ function evalContains(container: unknown, subset: unknown, sqlArrays = false): b
     return true;
   }
 
-  const arrA = toArrayVal(container);
-  const arrB = toArrayVal(subset);
+  // SQL arrays are compared element by element whatever their dimensions:
+  // '{{1,2},{3,4}}' @> '{4}' is true. A jsonb array nested in another is an element itself.
+  const arrA = sqlArrays ? toArrayVal(container).flat(Infinity) : toArrayVal(container);
+  const arrB = sqlArrays ? toArrayVal(subset).flat(Infinity) : toArrayVal(subset);
   // SQL array containment never matches a NULL element: ARRAY[NULL] <@ '{NULL}' is false.
   return arrB.every((itemB) =>
     (!sqlArrays || (itemB !== null && itemB !== undefined)) &&
@@ -2161,8 +2166,9 @@ function evalContains(container: unknown, subset: unknown, sqlArrays = false): b
 }
 
 function evalArrayOverlap(a: unknown, b: unknown): boolean {
-  const arrA = toArrayVal(a);
-  const arrB = toArrayVal(b);
+  // && exists for SQL arrays only, and looks at the elements whatever the dimensions.
+  const arrA = toArrayVal(a).flat(Infinity);
+  const arrB = toArrayVal(b).flat(Infinity);
   return arrA.some(
     (itemA) =>
       itemA !== null &&
