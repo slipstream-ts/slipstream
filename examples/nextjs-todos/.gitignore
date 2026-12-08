@@ -1,0 +1,10 @@
+.next/
+out/
+node_modules/
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+next-env.d.ts
+tsconfig.tsbuildinfo
