@@ -770,53 +770,97 @@ interface LikeMatcher {
   test(input: string): boolean;
 }
 
+type LikeToken = string | typeof LIKE_ANY_ONE | typeof LIKE_ANY_RUN;
+const LIKE_ANY_ONE = Symbol("_");
+const LIKE_ANY_RUN = Symbol("%");
+
 const likeMatcherCache = new Map<string, LikeMatcher>();
 
 /**
- * Linear-time O(N*M) SQL LIKE / ILIKE matcher (immune to RegExp catastrophic backtracking).
+ * Case-folds one code point using simple one-to-one case mapping (matching Postgres ILIKE,
+ * without full Unicode case folding like ſ ~ s or Kelvin K ~ k).
  */
-export function matchSqlLike(
-  input: string,
+function foldLikeChar(ch: string): string {
+  if (ch.length !== 1) return ch;
+  const upper = ch.toUpperCase();
+  if (upper.length !== 1) return ch;
+  if (ch.charCodeAt(0) >= 128 && upper.charCodeAt(0) < 128) return ch;
+  return upper;
+}
+
+function tokenizeLikePattern(
   pattern: string,
   caseInsensitive: boolean
+): LikeToken[] {
+  const chars = Array.from(pattern);
+  const tokens: LikeToken[] = [];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+    if (ch === "\\" && i + 1 < chars.length) {
+      i++;
+      tokens.push(caseInsensitive ? foldLikeChar(chars[i]!) : chars[i]!);
+    } else if (ch === "%") {
+      if (tokens[tokens.length - 1] !== LIKE_ANY_RUN) tokens.push(LIKE_ANY_RUN);
+    } else if (ch === "_") {
+      tokens.push(LIKE_ANY_ONE);
+    } else {
+      tokens.push(caseInsensitive ? foldLikeChar(ch) : ch);
+    }
+  }
+  return tokens;
+}
+
+function matchLikeTokens(
+  input: string,
+  tokens: LikeToken[],
+  caseInsensitive: boolean
 ): boolean {
-  const s = caseInsensitive ? input.toLowerCase() : input;
-  const p = caseInsensitive ? pattern.toLowerCase() : pattern;
+  const s = Array.from(input);
   let si = 0;
   let pi = 0;
   let starPi = -1;
   let starSi = 0;
 
   while (si < s.length) {
-    if (pi < p.length && p[pi] === "\\" && pi + 1 < p.length) {
-      if (s[si] === p[pi + 1]) {
-        si++;
-        pi += 2;
-        continue;
-      }
-    } else if (pi < p.length && p[pi] === "%") {
+    const token = pi < tokens.length ? tokens[pi] : undefined;
+    if (token === LIKE_ANY_RUN) {
       starPi = pi;
-      while (pi < p.length && p[pi] === "%") pi++;
+      pi++;
       starSi = si;
       continue;
-    } else if (pi < p.length && (p[pi] === "_" || p[pi] === s[si])) {
+    }
+    if (
+      token !== undefined &&
+      (token === LIKE_ANY_ONE ||
+        token === (caseInsensitive ? foldLikeChar(s[si]!) : s[si]))
+    ) {
       si++;
       pi++;
       continue;
     }
-
-    if (starPi !== -1) {
-      starSi++;
-      si = starSi;
-      pi = starPi + 1;
-      while (pi < p.length && p[pi] === "%") pi++;
-    } else {
-      return false;
-    }
+    if (starPi === -1) return false;
+    starSi++;
+    si = starSi;
+    pi = starPi + 1;
   }
 
-  while (pi < p.length && p[pi] === "%") pi++;
-  return pi === p.length;
+  while (pi < tokens.length && tokens[pi] === LIKE_ANY_RUN) pi++;
+  return pi === tokens.length;
+}
+
+/**
+ * Linear-time O(N*M) code-point SQL LIKE / ILIKE matcher (immune to RegExp catastrophic backtracking).
+ */
+export function matchSqlLike(
+  input: string,
+  pattern: string,
+  caseInsensitive: boolean
+): boolean {
+  return matchLikeTokens(
+    input,
+    tokenizeLikePattern(pattern, caseInsensitive),
+    caseInsensitive
+  );
 }
 
 function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatcher {
@@ -824,8 +868,9 @@ function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatche
   const cached = likeMatcherCache.get(cacheKey);
   if (cached) return cached;
 
+  const tokens = tokenizeLikePattern(pattern, caseInsensitive);
   const matcher: LikeMatcher = {
-    test: (input: string) => matchSqlLike(input, pattern, caseInsensitive),
+    test: (input: string) => matchLikeTokens(input, tokens, caseInsensitive),
   };
   if (likeMatcherCache.size > 1024) {
     likeMatcherCache.clear();

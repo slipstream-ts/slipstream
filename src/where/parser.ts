@@ -521,11 +521,11 @@ class Parser {
     const tok = this.peek();
     if (tok.type === "OP" && (tok.value === "+" || tok.value === "-")) {
       this.consume();
-      return {
+      return this.withDepth(() => ({
         kind: "unary",
         op: tok.value as "+" | "-",
         expr: this.parseUnary(),
-      };
+      }));
     }
     return this.parsePostfix();
   }
