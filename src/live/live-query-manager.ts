@@ -55,6 +55,7 @@ import {
 } from "./live-query-instance.ts";
 import {
   ensurePgParserLoaded,
+  LiveSqlValidationError,
   parseLiveSelect,
   type ParsedLiveSelect,
 } from "./pg-ast.ts";
@@ -971,6 +972,14 @@ export class LiveQueryManager {
           walBuf
         );
         this.attachSharedJoinsForInstance(inst);
+      } catch (err) {
+        if (err instanceof LiveSqlValidationError) {
+          this.isolateQueryError(inst, err);
+        } else {
+          this.detachSharedJoinsForHandle(inst.handle);
+          this.ivmStore.deleteQueryAll(inst.handle);
+        }
+        throw err;
       } finally {
         this.inFlightWalBuffers.delete(walBufId);
       }
@@ -1786,24 +1795,43 @@ export class LiveQueryManager {
   ): void {
     if (walBuf.length === 0) return;
     const sharedDescs = inst.getSharedRightTables();
-    this.ivmStore.runInLazyBatch(() => {
-      for (const tx of walBuf) {
-        if (sharedDescs.size > 0) {
-          const privateChanges = tx.changes.filter((c) => {
-            if (c.kind === "truncate") {
-              return c.relations.some(
-                (r) => !sharedDescs.has(`${r.schema}.${r.table}`)
+    try {
+      this.ivmStore.runInLazyBatch(() => {
+        for (const tx of walBuf) {
+          if (sharedDescs.size > 0) {
+            const privateChanges = tx.changes.filter((c) => {
+              if (c.kind === "truncate") {
+                return c.relations.some(
+                  (r) => !sharedDescs.has(`${r.schema}.${r.table}`)
+                );
+              }
+              return !sharedDescs.has(
+                `${c.relation.schema}.${c.relation.table}`
               );
-            }
-            return !sharedDescs.has(`${c.relation.schema}.${c.relation.table}`);
-          });
-          if (privateChanges.length === 0) continue;
-          inst.applyTransaction({ ...tx, changes: privateChanges });
-        } else {
-          inst.applyTransaction(tx);
+            });
+            if (privateChanges.length === 0) continue;
+            inst.applyTransaction({ ...tx, changes: privateChanges });
+          } else {
+            inst.applyTransaction(tx);
+          }
+        }
+      });
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (this.byHandle.get(inst.handle) === inst) {
+        this.isolateQueryError(inst, error);
+      } else {
+        this.detachSharedJoinsForHandle(inst.handle);
+        this.pushdownsByHandle.delete(inst.handle);
+        inst.invalidate();
+        try {
+          this.store.deleteShape(inst.handle);
+        } catch {
+          // Ignore secondary storage cleanup errors
         }
       }
-    });
+      throw error;
+    }
   }
 
   private ingestSharedJoinSnapshotBatch(

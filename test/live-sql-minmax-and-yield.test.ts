@@ -1135,6 +1135,124 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
 
           finishDivStream();
           await assert.rejects(throwingBootstrap, /division by zero/);
+
+          // 6. Verify buffered WAL replay failure during a hibernated query's wake isolates & invalidates
+          // the existing handle (`handleStale: true` on subsequent reconnect rather than returning stale state)!
+          let allowWakeFinish!: () => void;
+          let notifyWakeBatch1!: () => void;
+          let gateWake = false;
+          let wakeEntered!: Promise<void>;
+
+          const wakeManager = new LiveQueryManager({
+            store: new MemoryShapeLogStore(),
+            snapshotBatchSize: 1,
+            snapshotProvider: {
+              async getRelationInfo(_s, t) {
+                return t === "readings" ? readingsRel : null;
+              },
+              async queryTableSnapshot() {
+                return {
+                  relation: readingsRel,
+                  lsn: 10n,
+                  rows: [
+                    {
+                      id: 1,
+                      sensor_id: 1,
+                      score: 10,
+                      big_seq: "1",
+                      label: "ok",
+                      active: true,
+                    },
+                  ],
+                };
+              },
+              async queryTableSnapshotStream(_def, onBatch) {
+                const meta = { relation: readingsRel, lsn: 10n };
+                await onBatch(
+                  [
+                    {
+                      id: 1,
+                      sensor_id: 1,
+                      score: 10,
+                      big_seq: "1",
+                      label: "ok",
+                      active: true,
+                    },
+                  ],
+                  meta
+                );
+                if (gateWake) {
+                  notifyWakeBatch1();
+                  await new Promise<void>((r) => {
+                    allowWakeFinish = r;
+                  });
+                }
+                return meta;
+              },
+            },
+          });
+
+          try {
+            const hibSql = `SELECT sensor_id, MIN(100 / score) AS min_ratio FROM readings GROUP BY sensor_id`;
+            const { instance: hibInst } = await wakeManager.getOrCreateQuery({
+              sql: hibSql,
+            });
+            const oldHandle = hibInst.handle;
+            assert.deepEqual(hibInst.getCurrentOrderedRows(), [
+              { sensor_id: 1, min_ratio: 10 },
+            ]);
+            assert.equal(wakeManager.hibernateQuery(oldHandle), true);
+
+            gateWake = true;
+            wakeEntered = new Promise<void>((r) => {
+              notifyWakeBatch1 = r;
+            });
+            const wakingReq = wakeManager.getOrCreateQuery({
+              sql: hibSql,
+              handle: oldHandle,
+            });
+            await wakeEntered;
+
+            // Buffer a WAL update setting `score: 0` while `hibInst` is mid-wake!
+            await wakeManager.applyTransaction({
+              xid: 80,
+              lsn: 80n,
+              commitTimestampUs: 4000n,
+              changes: [
+                {
+                  kind: "update",
+                  relation: readingsRel,
+                  oldRow: {
+                    id: 1,
+                    sensor_id: 1,
+                    score: 10,
+                    big_seq: "1",
+                    label: "ok",
+                    active: true,
+                  },
+                  keyRow: null,
+                  newRow: {
+                    id: 1,
+                    sensor_id: 1,
+                    score: 0,
+                    big_seq: "1",
+                    label: "zero",
+                    active: true,
+                  },
+                  unchangedToastColumns: new Set(),
+                },
+              ],
+            });
+
+            allowWakeFinish();
+            await assert.rejects(wakingReq, /division by zero/);
+
+            // `hibInst` must be invalidated & unregistered so it is NEVER served with stale `min_ratio: 10`!
+            assert.equal(hibInst.isInvalidated(), true);
+            assert.equal(wakeManager.getByHandle(oldHandle), undefined);
+          } finally {
+            wakeManager.close();
+          }
         } finally {
           faultManager.close();
         }
