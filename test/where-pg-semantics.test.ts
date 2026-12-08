@@ -384,6 +384,72 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(matches("n BETWEEN SYMMETRIC i AND 0", { n: "0.5", i: "1" }), true);
   });
 
+  it("subquery membership compares in the type Postgres resolves for the pair (eleventh review)", () => {
+    const run = (where: string, row: RowData, keys: string[], types: string[]) => {
+      const f = compileWhereClause(where, { "1": "1.5" });
+      f.subqueries[0]!.columnTypes = types;
+      return f.evaluate({ id: "1", ...row }, rel, new Map([[0, new Set(keys)]]));
+    };
+    // real 1e-05 is 0.000009999999747378752 as float8, not the float8 1e-05
+    assert.equal(run("r IN (SELECT x FROM child)", { r: "1e-05" }, ["v:1e-05"], ["float8"]), false);
+    assert.equal(run("r NOT IN (SELECT x FROM child)", { r: "1e-05" }, ["v:1e-05"], ["float8"]), true);
+    assert.equal(run("r IN (SELECT x FROM child)", { r: "1e-05" }, ["v:1e-05"], ["float4"]), true);
+    assert.equal(run("r IN (SELECT x FROM child)", { r: "1e-05" }, ["v:9.999999747378752e-06"], ["float8"]), true);
+    assert.equal(run("r IN (SELECT x FROM child)", { r: "0.5" }, ["v:0.50"], ["numeric"]), true);
+    assert.equal(run("r IN (SELECT x FROM child)", { r: "0.1" }, ["v:0.1"], ["numeric"]), false);
+    assert.equal(run("f IN (SELECT x FROM child)", { f: "0.1" }, ["v:0.1"], ["float4"]), false);
+    assert.equal(run("f IN (SELECT x FROM child)", { f: "0" }, ["v:-0"], ["float8"]), true);
+    assert.equal(run("f IN (SELECT x FROM child)", { f: "9.007199254740992e+15" }, ["v:9007199254740993"], ["int8"]), true);
+    assert.equal(run("i IN (SELECT x FROM child)", { i: "16777217" }, ["v:1.6777216e+07"], ["float4"]), false);
+    // numeric ignores trailing zeros in both directions
+    assert.equal(run("n IN (SELECT x FROM child)", { n: "1.5" }, ["v:1.50"], ["numeric"]), true);
+    assert.equal(run("n IN (SELECT x FROM child)", { n: "1.500" }, ["v:1.5"], ["numeric"]), true);
+    assert.equal(run("i IN (SELECT x FROM child)", { i: "1" }, ["v:1.0"], ["numeric"]), true);
+    assert.equal(run("$1 IN (SELECT x FROM child)", {}, ["v:1.50"], ["numeric"]), true);
+    assert.equal(run("i IN (SELECT x FROM child)", { i: "1" }, ["v:1"], ["int4"]), true);
+    assert.equal(run("t IN (SELECT x FROM child)", { t: "1.50" }, ["v:1.5"], ["text"]), false);
+    assert.equal(
+      run("(i, r) IN (SELECT x, y FROM child)", { i: "1", r: "1e-05" }, ['["v:1","v:1e-05"]'], ["int4", "float4"]),
+      true
+    );
+    assert.equal(
+      run("(i, r) IN (SELECT x, y FROM child)", { i: "1", r: "1e-05" }, ['["v:1","v:1e-05"]'], ["int4", "float8"]),
+      false
+    );
+    assert.equal(
+      run("(i, n) IN (SELECT x, y FROM child)", { i: "1", n: "1.5" }, ['["v:1","v:1.50"]'], ["int4", "numeric"]),
+      true
+    );
+  });
+
+  it("row values in BETWEEN keep row comparison semantics (eleventh review)", () => {
+    const row = { i: "1", b: null };
+    assert.equal(matches("(i, b) BETWEEN (1, 2) AND (3, 4)", row), false);
+    assert.equal(matches("((i, b) BETWEEN (1, 2) AND (3, 4)) IS NULL", row), true);
+    assert.equal(matches("((i, b) NOT BETWEEN (1, 2) AND (3, 4)) IS NULL", row), true);
+    assert.equal(matches("(i, b) BETWEEN (0, 2) AND (3, 4)", row), true);
+    assert.equal(matches("(i, b) NOT BETWEEN (2, 2) AND (3, 4)", row), true);
+    assert.equal(matches("(i, b) BETWEEN SYMMETRIC (3, 4) AND (0, 2)", row), true);
+  });
+
+  it("jsonb containment matches JSON null, SQL array containment does not (eleventh review)", () => {
+    const withJson: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "j", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+        { name: "tags", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
+      ],
+    };
+    const m = (where: string, row: RowData) => matches(where, row, undefined, withJson);
+    assert.equal(m("j @> '[null]'::jsonb", { j: "[null]" }), true);
+    assert.equal(m("'[1, null]'::jsonb <@ j", { j: "[null, 1, 2]" }), true);
+    assert.equal(m(`j @> '{"a":[null]}'::jsonb`, { j: '{"a":[null],"b":1}' }), true);
+    assert.equal(m(`j @> '{"a":[1]}'::jsonb`, { j: '{"a":[null]}' }), false);
+    assert.equal(m("tags @> '{NULL}'", { tags: "{a,NULL}" }), false);
+    assert.equal(m("tags @> '{a}'", { tags: "{a,NULL}" }), true);
+  });
+
   it("btrim with a character list (reported by the docs probe)", () => {
     assert.equal(matches("btrim(t, 'a') = 'bc'", { t: "abca" }), true);
     assert.equal(matches("trim(t, 'ca') = 'b'", { t: "abca" }), true);
@@ -555,6 +621,33 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     assert.match(body.errors.where[0]!, /collation "en-US-x-icu"/);
     // equality is collation-independent for deterministic collations
     assert.equal((await request("x = 'b'")).status, 200);
+  });
+
+  it("matches a subquery on numeric columns whose values print differently (eleventh review)", async () => {
+    await admin.query(`CREATE TABLE "${schema}".rates (id int PRIMARY KEY, x numeric)`);
+    await admin.query(`CREATE TABLE "${schema}".orders (id int PRIMARY KEY, n numeric)`);
+    await admin.query(`INSERT INTO "${schema}".rates VALUES (1, 1.50)`);
+    const url = `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.orders`)}&where=${encodeURIComponent(
+      `n IN (SELECT x FROM "${schema}".rates)`
+    )}`;
+    const first = await fetch(`${url}&offset=-1`);
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.deepEqual(((await first.json()) as Array<{ value?: unknown }>).filter((m) => m.value), []);
+    const handle = first.headers.get("electric-handle")!;
+    let offset = first.headers.get("electric-offset")!;
+    // 1.5 equals the dependency's 1.50; 2.5 is not in it.
+    await admin.query(`INSERT INTO "${schema}".orders VALUES (1, 1.5), (2, 2.5)`);
+    const ids: string[] = [];
+    const deadline = Date.now() + 10_000;
+    while (ids.length === 0 && Date.now() < deadline) {
+      const res = await fetch(`${url}&handle=${handle}&offset=${offset}&live=true`);
+      assert.ok(res.status === 200 || res.status === 204, `status ${res.status}`);
+      offset = res.headers.get("electric-offset") ?? offset;
+      if (res.status !== 200) continue;
+      const body = (await res.json()) as Array<{ value?: { id: string } }>;
+      ids.push(...body.filter((m) => m.value).map((m) => m.value!.id));
+    }
+    assert.deepEqual(ids, ["1"]);
   });
 
   it("delivers inserts for equality on a domain over numeric and on an enum (tenth review)", async () => {

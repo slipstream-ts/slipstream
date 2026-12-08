@@ -26,6 +26,14 @@ export const SUPPORTED_WHERE_FUNCTIONS: ReadonlySet<string> = new Set([
 
 export interface SubquerySpec {
   columns: string[];
+  /** True when a SELECT target carries a cast, so the keys are not in the column's own type. */
+  hasCasts?: boolean;
+  /**
+   * Postgres type name of each selected column (undefined for arrays and unknown columns),
+   * filled in by the shape once the dependency's relation is known. The evaluator needs it to
+   * test membership the way `expr = column` is resolved for the two types.
+   */
+  columnTypes?: (string | undefined)[];
   schema?: string;
   table: string;
   alias?: string;
@@ -477,6 +485,7 @@ class Parser {
 
     return {
       columns,
+      ...(selectTargets.some((target) => target.kind === "cast") ? { hasCasts: true } : {}),
       schema,
       table,
       alias,

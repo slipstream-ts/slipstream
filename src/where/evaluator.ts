@@ -20,6 +20,9 @@ import {
   canonicalRoutingKey,
   castArrayTyped,
   readUnknownArray,
+  canonicalNumberKey,
+  subqueryKeyDomain,
+  type SubqueryKeyDomain,
   rowFieldDomains,
   castTyped,
   coerceResult,
@@ -113,8 +116,13 @@ function subqueryKeyMatches(
   set: ReadonlySet<string>,
   vals: unknown[],
   nodes: WhereAst[],
-  colMap: Map<string, RelationColumn> | undefined
+  colMap: Map<string, RelationColumn> | undefined,
+  subquery?: SubquerySpec
 ): boolean {
+  const depTypes = subquery?.hasCasts ? undefined : subquery?.columnTypes;
+  if (depTypes && depTypes.length === vals.length && depTypes.every((t) => t !== undefined)) {
+    return typedSubqueryKeyMatches(set, vals, nodes, colMap, depTypes as string[]);
+  }
   if (set.has(encodeSubqueryTupleKey(vals))) return true;
   const options = vals.map((v, i) => subqueryKeyForms(v, nodes[i]!, colMap));
   if (options.every((o) => o.length === 1)) return false;
@@ -131,6 +139,84 @@ function subqueryKeyMatches(
     return false;
   };
   return search(0);
+}
+
+/**
+ * Membership with the dependency column types known: both sides are brought to the type
+ * Postgres compares them in. A real 1e-05 is not the float8 1e-05 although both print the
+ * same, and numeric 1.5 is 1.50.
+ */
+function typedSubqueryKeyMatches(
+  set: ReadonlySet<string>,
+  vals: unknown[],
+  nodes: WhereAst[],
+  colMap: Map<string, RelationColumn> | undefined,
+  depTypeNames: string[]
+): boolean {
+  const depTypes = depTypeNames.map((t) => sqlTypeOfPgType(t));
+  const exprTypes = nodes.map((node) => nodeInfo(node, colMap).type);
+  const domains = depTypes.map((dep, i) => subqueryKeyDomain(exprTypes[i]!, dep));
+  if (domains.every((d) => d === undefined)) return set.has(encodeSubqueryTupleKey(vals));
+  const parts = vals.map((v, i) => {
+    const domain = domains[i];
+    if (domain === undefined) return namespaceSubqueryScalar(v);
+    // An untyped value takes the dependency column's type.
+    const from = exprTypes[i] === "unknown" ? depTypes[i]! : exprTypes[i]!;
+    const key = canonicalNumberKey(domain, v, from);
+    return key === null ? namespaceSubqueryScalar(v) : `v:${key}`;
+  });
+  const key = parts.length === 1 ? parts[0]! : JSON.stringify(parts);
+  return normalizedKeySet(set, domains, depTypes).has(key);
+}
+
+const normalizedKeySets = new WeakMap<
+  ReadonlySet<string>,
+  Map<string, { size: number; keys: Set<string> }>
+>();
+
+/**
+ * The dependency keys with each number brought to its comparison domain, built once per
+ * dependency set (the sets are replaced, not mutated, when a dependency changes).
+ */
+function normalizedKeySet(
+  set: ReadonlySet<string>,
+  domains: (SubqueryKeyDomain | undefined)[],
+  depTypes: SqlType[]
+): Set<string> {
+  const signature = domains.map((d, i) => (d ? `${d}:${depTypes[i]}` : "")).join("|");
+  let bySignature = normalizedKeySets.get(set);
+  if (!bySignature) {
+    bySignature = new Map();
+    normalizedKeySets.set(set, bySignature);
+  }
+  const cached = bySignature.get(signature);
+  if (cached && cached.size === set.size) return cached.keys;
+  const normalize = (part: unknown, i: number): unknown => {
+    const domain = domains[i];
+    if (domain === undefined || typeof part !== "string" || !part.startsWith("v:")) return part;
+    const key = canonicalNumberKey(domain, part.slice(2), depTypes[i]!);
+    return key === null ? part : `v:${key}`;
+  };
+  const keys = new Set<string>();
+  for (const key of set) {
+    if (domains.length === 1) {
+      keys.add(normalize(key, 0) as string);
+      continue;
+    }
+    let parts: unknown;
+    try {
+      parts = JSON.parse(key);
+    } catch {
+      parts = null;
+    }
+    keys.add(
+      Array.isArray(parts) && parts.length === domains.length
+        ? JSON.stringify(parts.map(normalize))
+        : key
+    );
+  }
+  bySignature.set(signature, { size: set.size, keys });
+  return keys;
 }
 
 interface TupleKeyIndex {
@@ -667,7 +753,10 @@ function evalExpr(
           const la = asArrayOf(l, elem);
           const ra = asArrayOf(r, elem);
           if (ast.op === "&&") return evalArrayOverlap(la, ra);
-          return ast.op === "@>" ? evalContains(la, ra) : evalContains(ra, la);
+          // SQL array containment never matches a NULL element; jsonb containment does match
+          // a JSON null ('[null]'::jsonb @> '[null]' is true).
+          const sqlArrays = elem !== undefined;
+          return ast.op === "@>" ? evalContains(la, ra, sqlArrays) : evalContains(ra, la, sqlArrays);
         }
       }
       return null;
@@ -717,7 +806,7 @@ function evalExpr(
           evalExpr(el, row, params, colMap, subqueryValues)
         );
         const anyNull = tupleVals.some((v) => v === null || v === undefined);
-        if (!anyNull && subqueryKeyMatches(set, tupleVals, ast.expr.elements, colMap)) {
+        if (!anyNull && subqueryKeyMatches(set, tupleVals, ast.expr.elements, colMap, ast.subquery)) {
           return ast.not ? false : true;
         }
         if (anyNull) return null;
@@ -728,7 +817,7 @@ function evalExpr(
       if (leftVal === null || leftVal === undefined) {
         return null;
       }
-      if (subqueryKeyMatches(set, [leftVal], [ast.expr], colMap)) {
+      if (subqueryKeyMatches(set, [leftVal], [ast.expr], colMap, ast.subquery)) {
         return ast.not ? false : true;
       }
       if (set.has("NULL")) {
@@ -744,14 +833,21 @@ function evalExpr(
       const low = asArrayOf(evalExpr(ast.low, row, params, colMap, subqueryValues), btwElem);
       const high = asArrayOf(evalExpr(ast.high, row, params, colMap, subqueryValues), btwElem);
 
+      // (a, b) BETWEEN (1, 2) AND (3, 4) is two row comparisons, each of them three-valued.
+      const lowDomains = rowFieldDomains(ast.expr, ast.low, colMap);
+      const highDomains = rowFieldDomains(ast.expr, ast.high, colMap);
       const geLow =
         v === null || v === undefined || low === null || low === undefined
           ? null
-          : sqlCompareIn(btwInfo.domain, v, low) >= 0;
+          : lowDomains && Array.isArray(v) && Array.isArray(low)
+            ? rowOrder(">=", v, low, lowDomains)
+            : sqlCompareIn(btwInfo.domain, v, low) >= 0;
       const leHigh =
         v === null || v === undefined || high === null || high === undefined
           ? null
-          : sqlCompareIn(btwInfo.domainHigh, v, high) <= 0;
+          : highDomains && Array.isArray(v) && Array.isArray(high)
+            ? rowOrder("<=", v, high, highDomains)
+            : sqlCompareIn(btwInfo.domainHigh, v, high) <= 0;
 
       let res: boolean | null;
       if (geLow === false || leHigh === false) res = false;
@@ -1333,7 +1429,7 @@ function toArrayVal(v: unknown): unknown[] {
   return [v];
 }
 
-function evalContains(container: unknown, subset: unknown): boolean {
+function evalContains(container: unknown, subset: unknown, sqlArrays = false): boolean {
   if (
     typeof container === "object" &&
     container !== null &&
@@ -1353,7 +1449,7 @@ function evalContains(container: unknown, subset: unknown): boolean {
         typeof v === "object" &&
         v !== null
       ) {
-        if (!evalContains(cv, v)) return false;
+        if (!evalContains(cv, v, sqlArrays)) return false;
       } else if (cv === null || v === null) {
         if (cv !== v) return false;
       } else if (!sqlEquals(cv, v)) {
@@ -1365,12 +1461,11 @@ function evalContains(container: unknown, subset: unknown): boolean {
 
   const arrA = toArrayVal(container);
   const arrB = toArrayVal(subset);
-  // Array containment never matches a NULL element: ARRAY[NULL] <@ '{NULL}' is false.
+  // SQL array containment never matches a NULL element: ARRAY[NULL] <@ '{NULL}' is false.
   return arrB.every((itemB) =>
-    itemB !== null &&
-    itemB !== undefined &&
+    (!sqlArrays || (itemB !== null && itemB !== undefined)) &&
     arrA.some((itemA) => {
-      if (itemA === null || itemA === undefined) return false;
+      if (sqlArrays && (itemA === null || itemA === undefined)) return false;
       if (
         typeof itemA === "object" &&
         itemA !== null &&
@@ -1380,7 +1475,7 @@ function evalContains(container: unknown, subset: unknown): boolean {
         itemB !== null &&
         !(itemB instanceof PgNumeric)
       ) {
-        return evalContains(itemA, itemB);
+        return evalContains(itemA, itemB, sqlArrays);
       }
       return sqlEquals(itemA, itemB);
     })

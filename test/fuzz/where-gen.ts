@@ -448,6 +448,17 @@ class ClauseBuilder {
       const items = Array.from({ length: r.int(1, 3) }, nullableRow);
       return this.wrap((a, ...rest) => `(${a}${not} IN (${rest.join(", ")}))`, row(), ...items);
     }
+    if (kind === 3) {
+      const not = r.bool(0.3) ? " NOT" : "";
+      const mode = r.pick(["", "", " SYMMETRIC"]);
+      const between = this.wrap(
+        (a, lo, hi) => `(${a}${not} BETWEEN${mode} ${lo} AND ${hi})`,
+        row(),
+        nullableRow(),
+        nullableRow()
+      );
+      return r.bool(0.2) ? this.wrap((c) => `(${c} IS NULL)`, between) : between;
+    }
     const op =
       kind === 2
         ? r.pick(["IS DISTINCT FROM", "IS NOT DISTINCT FROM"])

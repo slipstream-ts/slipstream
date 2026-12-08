@@ -139,6 +139,37 @@ export function rowFieldDomains(
   );
 }
 
+export type SubqueryKeyDomain = "numeric" | "float8" | "float4";
+
+/**
+ * The type `expr IN (SELECT column ...)` compares its two sides in, when that is a number type
+ * whose text has more than one form for a value (or differs between the two sides' types):
+ * real vs float8 compares as float8, numeric 1.5 equals 1.50. Undefined when the raw text of
+ * both sides can be compared as it is (integers, text, booleans, ...).
+ */
+export function subqueryKeyDomain(exprType: SqlType, depType: SqlType): SubqueryKeyDomain | undefined {
+  if (!isNumberFamily(depType)) return undefined;
+  if (exprType !== "unknown" && !isNumberFamily(exprType)) return undefined;
+  const domain = commonType(exprType, depType);
+  return domain === "numeric" || domain === "float8" || domain === "float4" ? domain : undefined;
+}
+
+/**
+ * One text per value of `domain`, for `v` of static type `from`: the float8 a real widens to,
+ * a numeric without trailing zeros. Null when `v` is not a number of that type.
+ */
+export function canonicalNumberKey(domain: SubqueryKeyDomain, v: unknown, from: SqlType): string | null {
+  if (domain === "numeric") {
+    const n = toNumericValue(v);
+    if (n === null) return null;
+    const s = n.toString();
+    return n.isFinite && s.includes(".") ? s.replace(/\.?0+$/, "") : s;
+  }
+  const d = toFloatValue(v, domain === "float4" || from === "float4");
+  if (d === null) return null;
+  return d === 0 ? "0" : formatPgFloat(d);
+}
+
 const infoMemo = new WeakMap<object, WeakMap<WhereAst, NodeInfo>>();
 const NO_COLUMNS: ColumnMap = new Map();
 

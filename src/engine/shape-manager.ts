@@ -390,7 +390,8 @@ export class ShapeManager {
         instance.setSubqueryDependencyState(
           dep.depIndex,
           dep.shape.handle,
-          initialSet
+          initialSet,
+          dep.shape.currentRelation
         );
       }
 
