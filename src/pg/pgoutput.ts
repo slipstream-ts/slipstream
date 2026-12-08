@@ -197,6 +197,11 @@ class BinaryReader {
   }
 }
 
+const NULL_TUPLE_COL: TupleColumnValue = Object.freeze({ kind: "null" });
+const UNCHANGED_TUPLE_COL: TupleColumnValue = Object.freeze({
+  kind: "unchanged",
+});
+
 function readTupleData(reader: BinaryReader): TupleColumnValue[] {
   const numCols = reader.readInt16();
   if (numCols < 0) {
@@ -204,28 +209,30 @@ function readTupleData(reader: BinaryReader): TupleColumnValue[] {
   }
   const cols: TupleColumnValue[] = new Array(numCols);
   for (let i = 0; i < numCols; i++) {
-    const kindChar = reader.readChar();
-    switch (kindChar) {
-      case "n":
-        cols[i] = { kind: "null" };
+    const kindByte = reader.readUint8();
+    switch (kindByte) {
+      case 0x6e: // 'n'
+        cols[i] = NULL_TUPLE_COL;
         break;
-      case "u":
-        cols[i] = { kind: "unchanged" };
+      case 0x75: // 'u'
+        cols[i] = UNCHANGED_TUPLE_COL;
         break;
-      case "t": {
+      case 0x74: { // 't'
         const len = reader.readInt32();
         const bytes = reader.readBytes(len);
         cols[i] = { kind: "text", value: textDecoder.decode(bytes) };
         break;
       }
-      case "b": {
+      case 0x62: { // 'b'
         const len = reader.readInt32();
         const bytes = new Uint8Array(reader.readBytes(len));
         cols[i] = { kind: "binary", bytes };
         break;
       }
       default:
-        throw new Error(`Unknown TupleData column kind byte '${kindChar}'`);
+        throw new Error(
+          `Unknown TupleData column kind byte '${String.fromCharCode(kindByte)}'`
+        );
     }
   }
   return cols;
