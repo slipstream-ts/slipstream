@@ -175,3 +175,45 @@ describe("Shape eviction: sweep timer lifecycle", () => {
   });
 
 });
+
+describe("Shape eviction: never evicts what is still in use", () => {
+  it("does not evict the shape it has just created when every older shape is pinned", async () => {
+    const { manager } = createManager({ maxShapes: 1 });
+
+    const outer = await manager.getOrCreateShape(tasksOfActiveUsersDef);
+
+    assert.equal(outer.isInvalidated, false, "the new shape must be usable");
+    assert.ok(isLive(manager, outer.handle));
+    assert.deepEqual(
+      outer.readAfter("-1", 50)!.entries.map((e) => e.value.id),
+      ["t1"]
+    );
+  });
+
+
+  it("serves a new subquery shape over HTTP when maxShapes is smaller than its dependency chain", async () => {
+    const db = createFakeDb();
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: fakeProvider(db),
+      maxShapes: 1,
+    });
+    try {
+      const url = new URL("http://localhost:3000/v1/shape");
+      url.searchParams.set("table", "tasks");
+      url.searchParams.set("where", tasksOfActiveUsersDef.where!);
+      url.searchParams.set("offset", "-1");
+      const res = await server.handler(new Request(url));
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as Array<{ value?: { id: string } }>;
+      assert.deepEqual(
+        body.filter((m) => m.value).map((m) => m.value!.id),
+        ["t1"]
+      );
+    } finally {
+      await server.stop();
+    }
+  });
+
+});

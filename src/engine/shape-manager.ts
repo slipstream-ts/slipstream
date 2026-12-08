@@ -1146,7 +1146,7 @@ export class ShapeManager {
       this.activeByShapeKey.set(shapeKey, instance);
       this.touchShape(handle);
       if (this.maxShapes > 0 && this.byHandle.size > this.maxShapes) {
-        this.evictStaleShapes();
+        this.evictStaleShapes(Date.now(), handle);
       }
 
       return instance;
@@ -1502,14 +1502,18 @@ export class ShapeManager {
   /**
    * Evicts shapes that have exceeded `shapeTtlMs` or exceed `maxShapes` (LRU order).
    * Shapes currently referenced as subquery dependencies by active child shapes are skipped.
+   * `keepHandle` is never evicted: it is the shape whose creation triggered this pass, which
+   * is about to be handed to the request that asked for it. `maxShapes` is therefore a soft
+   * cap: when nothing else can be evicted the cache temporarily holds more.
    */
-  evictStaleShapes(nowMs = Date.now()): string[] {
+  evictStaleShapes(nowMs = Date.now(), keepHandle?: string): string[] {
     const evicted: string[] = [];
     if (this.shapeTtlMs <= 0 && this.maxShapes <= 0) {
       return evicted;
     }
 
     const canEvict = (handle: string): boolean => {
+      if (handle === keepHandle) return false;
       const children = this.dependentChildren.get(handle);
       return !children || children.size === 0;
     };
