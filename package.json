@@ -18,6 +18,7 @@
     "deploy:fly": "node scripts/deploy.ts fly",
     "deploy:render": "node scripts/deploy.ts render",
     "deploy:vps": "node scripts/deploy.ts vps",
+    "test:setup": "node scripts/setup-test-env.ts",
     "test": "node --test 'test/*.test.ts'",
     "test:bun": "bun test",
     "test:upstream": "node scripts/run-upstream-vitest.ts",
