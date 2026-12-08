@@ -20,6 +20,7 @@
     "deploy:fly": "bun scripts/deploy.ts fly",
     "deploy:render": "bun scripts/deploy.ts render",
     "deploy:vps": "bun scripts/deploy.ts vps",
+    "test:setup": "bun scripts/setup-test-env.ts",
     "test": "bun test",
     "test:bun": "bun test",
     "test:node": "node --test 'test/*.test.ts'",

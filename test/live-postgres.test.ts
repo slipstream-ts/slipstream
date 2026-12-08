@@ -1,5 +1,5 @@
 /**
- * Live PostgreSQL 17 Integration Tests for `electric-ts`:
+ * Live PostgreSQL Integration Tests for `electric-ts`:
  * - `PublicationManager` automatic `PUBLICATION` + `REPLICA IDENTITY FULL` + reference-counted cleanup
  *   & unprivileged user errors (`publication_manager_test.exs`)
  * - Parallel transaction `xmin`/`xmax`/`xip_list` snapshot visibility on real PostgreSQL
@@ -9,7 +9,6 @@
  */
 
 import assert from "node:assert/strict";
-import net from "node:net";
 import { after, before, describe, it } from "node:test";
 import { Shape, ShapeStream } from "../src/client/shape-stream.ts";
 import {
@@ -22,25 +21,10 @@ import {
 } from "../src/pg/publication-manager.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import { isEventMessage, type ShapeLogMessage } from "../src/types.ts";
+import { LIVE_PG_URL, LIVE_PG_UNPRIV_URL, probeLivePostgres } from "./live-pg.ts";
 
-const PG_SUPER_URL =
-  process.env.DATABASE_URL ??
-  "postgresql://postgres:password@127.0.0.1:5432/electric";
-const PG_UNPRIV_URL =
-  "postgresql://unprivileged:password@127.0.0.1:5432/electric";
-
-async function checkPostgresReachable(): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const sock = net.createConnection({ host: "127.0.0.1", port: 5432 });
-    const done = (ok: boolean) => {
-      sock.destroy();
-      resolve(ok);
-    };
-    sock.setTimeout(600, () => done(false));
-    sock.once("connect", () => done(true));
-    sock.once("error", () => done(false));
-  });
-}
+const PG_SUPER_URL = LIVE_PG_URL;
+const PG_UNPRIV_URL = LIVE_PG_UNPRIV_URL;
 
 async function waitFor(fn: () => boolean, timeoutMs = 4000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -51,12 +35,12 @@ async function waitFor(fn: () => boolean, timeoutMs = 4000): Promise<void> {
   throw new Error("Timed out waiting for live Postgres condition");
 }
 
-const pgAvailable = await checkPostgresReachable();
+const pgAvailable = await probeLivePostgres();
 
 const describeLivePg = pgAvailable ? describe : describe.skip;
 
 describeLivePg(
-  "Live PostgreSQL 17 Logical Replication Integration Suite",
+  "Live PostgreSQL Logical Replication Integration Suite",
   () => {
     const runTag = Date.now().toString(36);
     const schemaName = `ets_live_${runTag}`;
