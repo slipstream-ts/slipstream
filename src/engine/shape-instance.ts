@@ -199,6 +199,20 @@ export class ShapeInstance {
     return this.projectionSubscribers.size > 0;
   }
 
+  /**
+   * True when a subscriber's projected value set differs from what it was last told,
+   * i.e. the next `flushProjectionNotifications` will send a move-in or move-out.
+   */
+  get hasPendingProjectionChanges(): boolean {
+    for (const sub of this.projectionSubscribers) {
+      if (sub.activeSet.size !== sub.lastNotifiedSet.size) return true;
+      for (const v of sub.activeSet) {
+        if (!sub.lastNotifiedSet.has(v)) return true;
+      }
+    }
+    return false;
+  }
+
   get currentRelation(): RelationInfo {
     return this.relation;
   }

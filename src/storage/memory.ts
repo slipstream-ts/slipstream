@@ -92,6 +92,16 @@ export class MemoryShapeLogStore implements ShapeLogStore {
     }
   }
 
+  private pendingDependencyFlush: string[] = [];
+
+  getPendingDependencyFlush(): string[] {
+    return [...this.pendingDependencyFlush];
+  }
+
+  setPendingDependencyFlush(handles: string[]): void {
+    this.pendingDependencyFlush = [...handles];
+  }
+
   initShape(meta: StoredShapeMeta): void {
     const initialCheckpoints: ShapeLogOffset[] = [];
     if (meta.snapshotEndOffset) {

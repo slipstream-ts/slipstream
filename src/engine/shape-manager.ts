@@ -104,6 +104,9 @@ export class ShapeManager {
   private readonly knownRelations = new Map<string, RelationInfo>();
   private readonly dependencyUnsubscribers = new Map<string, Array<() => void>>();
   private readonly dependentChildren = new Map<string, Set<ShapeInstance>>();
+  /** Dependency shape handle -> number of commits whose move-ins/outs are still being applied. */
+  private readonly pendingDependencyFlushes = new Map<string, number>();
+  private markedDependencyFlushes: string[] = [];
   private readonly subqueryMoveQueues = new WeakMap<
     ShapeInstance,
     Promise<void>
@@ -297,19 +300,6 @@ export class ShapeManager {
         stackId: this.stackId,
       });
 
-      if (instance.subqueryPlan) {
-        // A shape with subqueries keeps its dependency value sets, and its subscription
-        // to the dependency shapes, only in memory. A dependency change committed just
-        // before the process stopped may also not have reached it yet (move-ins and
-        // move-outs are applied after the WAL commit is stored). Rehydrated as-is, the
-        // shape would evaluate every subquery against an empty set and never see another
-        // move-in or move-out, while its clients keep polling a handle that looks
-        // healthy. Drop it instead: those clients get a 409 and resync from a fresh
-        // snapshot. The dependency shapes themselves are plain shapes and are kept.
-        this.store.deleteShape(handle);
-        continue;
-      }
-
       const tableKey = `${meta.definition.schema}.${meta.definition.table}`;
       const bucket = this.ensureTableBucket(tableKey);
 
@@ -331,6 +321,16 @@ export class ShapeManager {
     // evicting any outer subquery shape whose inner dependency shape is missing from storage (#4493).
     const wiredHandles = new Set<string>();
     const failedHandles = new Set<string>();
+
+    // A dependency change is stored with its WAL commit, but the move-ins and move-outs it
+    // causes are applied to the outer shapes afterwards (a move-in waits on a Postgres
+    // query). If the process stopped in between, the dependency shape already holds the
+    // change and the commit is never replayed, so a rewired outer shape would stay short of
+    // the moved-in rows (or keep the moved-out ones) with nothing telling its clients.
+    // Those outer shapes are dropped instead: their clients get a 409 and resync.
+    const interruptedDependencyHandles = new Set<string>(
+      this.store.getPendingDependencyFlush?.() ?? []
+    );
 
     const evictOrphanedRehydratedShape = (inst: ShapeInstance): void => {
       failedHandles.add(inst.handle);
@@ -376,7 +376,11 @@ export class ShapeManager {
           replica: "full",
         };
         const depShape = this.activeByShapeKey.get(computeShapeKey(depDef));
-        if (!depShape || !ensureRehydratedDependencies(depShape, visiting)) {
+        if (
+          !depShape ||
+          interruptedDependencyHandles.has(depShape.handle) ||
+          !ensureRehydratedDependencies(depShape, visiting)
+        ) {
           visiting.delete(inst.handle);
           evictOrphanedRehydratedShape(inst);
           return false;
@@ -407,6 +411,9 @@ export class ShapeManager {
       if (!failedHandles.has(inst.handle)) {
         ensureRehydratedDependencies(inst, new Set());
       }
+    }
+    if (interruptedDependencyHandles.size > 0) {
+      this.store.setPendingDependencyFlush?.([]);
     }
 
     // Re-register surviving restored shapes with PublicationManager so reference counts persist across restarts.
@@ -1252,6 +1259,7 @@ export class ShapeManager {
         // changed their in-memory state (offsets, row membership, routing). Their
         // state can't be trusted, so send their clients `409 must-refetch`. The error
         // propagates, the LSN is not acknowledged, and Postgres resends the commit.
+        this.clearPendingDependencyFlush(this.takeMarkedDependencyFlushes());
         for (const shape of touched) {
           this.invalidateShapeInstance(
             shape,
@@ -1264,9 +1272,13 @@ export class ShapeManager {
       mutatedDependencyShapes = this.applyTransactionWrites(tx, touched);
     }
 
+    const markedFlushes = this.takeMarkedDependencyFlushes();
     if (mutatedDependencyShapes.length > 0) {
       const txContext = { lsn: tx.lsn, xid: tx.xid };
-      return this.flushDependencyProjections(mutatedDependencyShapes, txContext);
+      return this.flushDependencyProjections(
+        mutatedDependencyShapes,
+        txContext
+      ).finally(() => this.clearPendingDependencyFlush(markedFlushes));
     }
   }
 
@@ -1341,7 +1353,58 @@ export class ShapeManager {
       this.store.setLastAppliedLsn(tx.lsn);
     }
 
+    this.markPendingDependencyFlush(mutatedDependencyShapes);
+
     return mutatedDependencyShapes;
+  }
+
+  /**
+   * Records, in the same store transaction as the WAL commit, which dependency shapes
+   * now owe their subquery shapes a move-in or move-out. See `rehydratePersistedShapes`.
+   */
+  private markPendingDependencyFlush(shapes: ShapeInstance[]): void {
+    if (!this.store.setPendingDependencyFlush) return;
+    let changed = false;
+    for (const shape of shapes) {
+      if (!shape.hasPendingProjectionChanges) continue;
+      this.pendingDependencyFlushes.set(
+        shape.handle,
+        (this.pendingDependencyFlushes.get(shape.handle) ?? 0) + 1
+      );
+      this.markedDependencyFlushes.push(shape.handle);
+      changed = true;
+    }
+    if (changed) {
+      this.store.setPendingDependencyFlush([
+        ...this.pendingDependencyFlushes.keys(),
+      ]);
+    }
+  }
+
+  /** Takes the handles `markPendingDependencyFlush` recorded for the current commit. */
+  private takeMarkedDependencyFlushes(): string[] {
+    const marked = this.markedDependencyFlushes;
+    this.markedDependencyFlushes = [];
+    return marked;
+  }
+
+  private clearPendingDependencyFlush(handles: string[]): void {
+    if (handles.length === 0 || !this.store.setPendingDependencyFlush) return;
+    for (const handle of handles) {
+      const remaining = (this.pendingDependencyFlushes.get(handle) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.pendingDependencyFlushes.delete(handle);
+      } else {
+        this.pendingDependencyFlushes.set(handle, remaining);
+      }
+    }
+    try {
+      this.store.setPendingDependencyFlush([
+        ...this.pendingDependencyFlushes.keys(),
+      ]);
+    } catch {
+      // A marker left behind only costs the dependent shapes one resync at the next start.
+    }
   }
 
   /**
