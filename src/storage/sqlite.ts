@@ -101,6 +101,9 @@ interface PreparedStmts {
   rollbackToSavepoint: StatementSync;
   getLsn: StatementSync;
   setLsn: StatementSync;
+  getPendingDependencyFlush: StatementSync;
+  setPendingDependencyFlush: StatementSync;
+  clearPendingDependencyFlush: StatementSync;
   upsertShape: StatementSync;
   getShape: StatementSync;
   listHandles: StatementSync;
@@ -215,6 +218,15 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ),
       setLsn: this.db.prepare(
         `INSERT OR REPLACE INTO replication_meta (key, value) VALUES ('last_applied_lsn', ?)`
+      ),
+      getPendingDependencyFlush: this.db.prepare(
+        `SELECT value FROM replication_meta WHERE key = 'pending_dependency_flush'`
+      ),
+      setPendingDependencyFlush: this.db.prepare(
+        `INSERT OR REPLACE INTO replication_meta (key, value) VALUES ('pending_dependency_flush', ?)`
+      ),
+      clearPendingDependencyFlush: this.db.prepare(
+        `DELETE FROM replication_meta WHERE key = 'pending_dependency_flush'`
       ),
       upsertShape: this.db.prepare(`
         INSERT OR REPLACE INTO shapes (
@@ -433,6 +445,29 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     if (lsn > prev) {
       this.stmts.setLsn.run(lsn.toString(10));
       this.cachedLastAppliedLsn = lsn;
+    }
+  }
+
+  getPendingDependencyFlush(): string[] {
+    const row = this.stmts.getPendingDependencyFlush.get() as
+      | { value: string }
+      | undefined;
+    if (!row) return [];
+    try {
+      const parsed: unknown = JSON.parse(row.value);
+      return Array.isArray(parsed)
+        ? parsed.filter((h): h is string => typeof h === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  setPendingDependencyFlush(handles: string[]): void {
+    if (handles.length === 0) {
+      this.stmts.clearPendingDependencyFlush.run();
+    } else {
+      this.stmts.setPendingDependencyFlush.run(JSON.stringify(handles));
     }
   }
 

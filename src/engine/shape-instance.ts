@@ -64,6 +64,7 @@ interface LiveWaiter {
 export interface SubqueryProjectionSubscriber {
   columns: string[];
   lastSet: Set<string>;
+  pendingNextSet?: Set<string>;
   onChange: (
     added: Set<string>,
     removed: Set<string>,
@@ -183,6 +184,23 @@ export class ShapeInstance {
     return this.relation;
   }
 
+  /**
+   * True when a subscriber's projected value set differs from what it was last told,
+   * i.e. the next `flushProjectionNotifications` will send a move-in or move-out.
+   */
+  get hasPendingProjectionChanges(): boolean {
+    for (const sub of this.projectionSubscribers) {
+      const nextSet =
+        sub.pendingNextSet ?? this.computeProjectedValueSet(sub.columns);
+      sub.pendingNextSet = nextSet;
+      if (nextSet.size !== sub.lastSet.size) return true;
+      for (const v of nextSet) {
+        if (!sub.lastSet.has(v)) return true;
+      }
+    }
+    return false;
+  }
+
   get lastSeenLsn(): bigint {
     return this.globalLastSeenLsn;
   }
@@ -242,13 +260,21 @@ export class ShapeInstance {
     };
   }
 
+  private invalidatePendingProjectionSets(): void {
+    for (const sub of this.projectionSubscribers) {
+      sub.pendingNextSet = undefined;
+    }
+  }
+
   private async notifyProjectionSubscribers(txContext: {
     lsn: bigint;
     xid: number;
   }): Promise<void> {
     if (this.projectionSubscribers.size === 0) return;
     for (const sub of Array.from(this.projectionSubscribers)) {
-      const nextSet = this.computeProjectedValueSet(sub.columns);
+      const nextSet =
+        sub.pendingNextSet ?? this.computeProjectedValueSet(sub.columns);
+      sub.pendingNextSet = undefined;
       const added = new Set<string>();
       const removed = new Set<string>();
       for (const v of nextSet) {
@@ -964,6 +990,9 @@ export class ShapeInstance {
         rowMutations,
         this.latestOffset
       );
+      if (rowMutations.length > 0) {
+        this.invalidatePendingProjectionSets();
+      }
       if (entries.length > 0) {
         this.notifyChanges();
       }
@@ -1156,6 +1185,7 @@ export class ShapeInstance {
         this.notifyChanges();
       }
       if (rowMutations.length > 0) {
+        this.invalidatePendingProjectionSets();
         await this.notifyProjectionSubscribers(txContext);
       }
     }
@@ -1213,6 +1243,18 @@ export class ShapeInstance {
           subqueryValues: this.subqueryValues,
           depHandles: this.subqueryHandles,
         });
+        // The stored row may sit under another subquery value (it changed in Postgres
+        // and this move-in query saw it before, or instead of, its own WAL update).
+        // Tell the client which tags the row lost, or it keeps them and the row
+        // survives the move-out of the value it now belongs to.
+        const removedTags = computeRowSubqueryMetadata({
+          plan: this.subqueryPlan,
+          row: existing,
+          relation: this.relation,
+          params: this.definition.params,
+          subqueryValues: this.subqueryValues,
+          depHandles: this.subqueryHandles,
+        }).tags.filter((t) => !meta.tags.includes(t));
         const pos = opIdx++;
         const offset = formatOffset(txOffset, pos);
         const updMsg: ChangeMessage = {
@@ -1222,6 +1264,7 @@ export class ShapeInstance {
             operation: "update",
             relation: [this.relation.schema, this.relation.table],
             tags: meta.tags,
+            ...(removedTags.length > 0 ? { removed_tags: removedTags } : {}),
             ...(meta.activeConditions
               ? { active_conditions: meta.activeConditions }
               : {}),
@@ -1311,6 +1354,7 @@ export class ShapeInstance {
         this.notifyChanges();
       }
       if (rowMutations.length > 0) {
+        this.invalidatePendingProjectionSets();
         await this.notifyProjectionSubscribers(txContext);
       }
     }
@@ -1433,6 +1477,7 @@ export class ShapeInstance {
   invalidate(replacementHandle: string | null = null): void {
     this.invalidated = true;
     this.replacementHandle = replacementHandle;
+    this.invalidatePendingProjectionSets();
     for (const w of Array.from(this.waiters)) {
       w.resolve("invalidated");
     }
