@@ -211,6 +211,8 @@ On every platform, check that the service is set to one instance and is not allo
 
 ## Caching and CDNs
 
-Shape responses carry the same `Cache-Control`, `ETag` and cursor headers as upstream Electric, so a CDN in front of `electric-ts` can cache initial syncs and collapse many identical live requests into one, in the same way it does for upstream. This applies when you use a shared secret behind your own proxy.
+Shape responses carry the same `Cache-Control`, `ETag` and cursor headers as upstream Electric, so a CDN in front of `electric-ts` can cache initial syncs and collapse many identical live requests into one, in the same way it does for upstream.
+
+This applies to shapes that are the same for every caller. If you use a shared secret behind your own proxy and the proxy scopes rows to the signed-in user, the proxy must replace the `Cache-Control` header with `private, no-store`, because the public URL is the same for every user. See [caching behind a proxy](auth.md#caching-behind-a-proxy).
 
 When an [auth file](auth.md) is loaded, responses are `private` by default, since they may differ per user. Opt individual public shapes back in with `cache: "public"`.

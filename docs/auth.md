@@ -45,11 +45,28 @@ export async function GET(request: Request) {
   const headers = new Headers(response.headers);
   headers.delete("content-encoding");
   headers.delete("content-length");
+
+  // This response is specific to one user, but every user asks for the same URL.
+  // Without this line a shared cache could hand one user's rows to another.
+  headers.set("cache-control", "private, no-store");
+  headers.set("vary", "Cookie, Authorization");
+
   return new Response(response.body, { status: response.status, headers });
 }
 ```
 
 The client then uses `/api/todos` as its shape URL. This is the same pattern upstream Electric documents in its [auth guide](https://electric.ax/docs/sync/guides/auth), and proxies written for upstream work here unchanged.
+
+### Caching behind a proxy
+
+With a shared secret and no auth file, `electric-ts` marks shape responses as publicly cacheable (`Cache-Control: public, ...`), the same as upstream. It has no way to know that your proxy added a per-user filter. The browser's URL (`/api/todos?offset=-1`) is identical for every user, so if the proxy passes that header through, a CDN or any other shared cache in front of it can store the first user's response and serve it to the next one without ever running your session check.
+
+So the rule for a proxy route is:
+
+- **The rows depend on who is asking** (the route adds a `WHERE` clause, parameters or columns from the session): replace `Cache-Control` with `private, no-store`, as the example does. `Vary: Cookie, Authorization` is a second line of defence for caches that ignore `private`.
+- **The rows are the same for everyone who may call the route** (a public catalogue, for example): you can pass the upstream `Cache-Control` through and let a CDN cache it.
+
+`private, no-store` also turns off the browser's own HTTP cache for these requests. That costs nothing in correctness: the client keeps its place with `offset` and `handle`, not with the HTTP cache.
 
 ## Option 2: `electric.auth.ts`
 
