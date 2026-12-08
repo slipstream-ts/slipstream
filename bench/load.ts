@@ -22,7 +22,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { ShapeFollower, diffRows } from "../test/fault/harness.ts";
 import { REPO_ROOT, envFingerprint, percentile } from "./lib.ts";
-import { closePg, pgQuery, pgVersion, spawnServer } from "./pg-support.ts";
+import { closePg, pgQuery, pgVersion, spawnServer, type BenchServer } from "./pg-support.ts";
 
 const { values: a } = parseArgs({
   options: {
@@ -69,123 +69,142 @@ function slopePerMin(points: { t: number; v: number }[]): number {
 const pgv = await pgVersion();
 if (!pgv) throw new Error("load test needs Postgres (DATABASE_URL / npm run test:setup)");
 
-await pgQuery(
-  `DROP TABLE IF EXISTS ${table}; CREATE TABLE ${table} (id int PRIMARY KEY, tenant int NOT NULL, val text, sent_ms float8, n int)`
-);
-await pgQuery(
-  `INSERT INTO ${table} SELECT g, g % ${SHAPES}, md5(g::text), 0, 0 FROM generate_series(1, ${SEED_ROWS}) g`
-);
-log(`seeded ${SEED_ROWS} rows; starting server from ${srcDir}`);
-const server = await spawnServer(srcDir);
-
+// Everything the report needs lives outside the `try`, so cleanup can run in `finally`
+// when the workload fails (sync timeout, a database error) as well as when it succeeds.
 const latencies: number[] = [];
-let delivered = 0;
 const followers: ShapeFollower[] = [];
-const tStartSync = performance.now();
-for (let c = 0; c < CLIENTS; c++) {
-  const tenant = c % SHAPES;
-  followers.push(
-    new ShapeFollower(server.url, table, { where: `tenant = ${tenant}` }, {
-      onChange: (op, row, at) => {
-        delivered++;
-        const sent = Number(row.sent_ms);
-        if (op !== "delete" && sent > 0) latencies.push(at - sent);
-      },
-    }).start()
-  );
-}
-const deadlineSync = Date.now() + 120_000;
-while (followers.some((f) => f.lastUpToDateAt === 0)) {
-  if (Date.now() > deadlineSync) throw new Error("initial sync of all clients took > 120s");
-  await new Promise((r) => setTimeout(r, 100));
-}
-const initialSyncMs = performance.now() - tStartSync;
-log(`${CLIENTS} clients on ${SHAPES} shapes synced in ${initialSyncMs.toFixed(0)}ms; writing ${RATE} tx/s for ${DURATION_S}s`);
-
-// --- writer (rate-controlled) + sampler -----------------------------------------------------
-const { PostgresWireClient } = await import("../src/pg/wire.ts");
-const { pgUrl } = await import("./pg-support.ts");
-const writerPg = PostgresWireClient.fromUrl(pgUrl, false);
-await writerPg.connect();
+const timeline: { t: number; rssMb: number; anonRssMb: number; delivered: number; committed: number }[] = [];
+let delivered = 0;
 let committed = 0;
 let writeErrors = 0;
-let seq = 0;
-const timeline: { t: number; rssMb: number; anonRssMb: number; delivered: number; committed: number }[] = [];
-const t0 = Date.now();
-const endAt = t0 + DURATION_S * 1000;
-let lastSample = 0;
-const intervalMs = 1000 / RATE;
-let nextAt = t0;
-while (Date.now() < endAt) {
-  const stmts: string[] = [];
-  for (let k = 0; k < ROWS_PER_TX; k++) {
-    const id = 1 + Math.floor(Math.random() * idSpace);
-    const tenant = Math.floor(Math.random() * SHAPES);
-    seq++;
-    stmts.push(
-      Math.random() < 0.9
-        ? `INSERT INTO ${table} (id, tenant, val, sent_ms, n) VALUES (${id}, ${tenant}, 'v${seq}', ${Date.now()}, ${seq}) ON CONFLICT (id) DO UPDATE SET tenant = EXCLUDED.tenant, val = EXCLUDED.val, sent_ms = EXCLUDED.sent_ms, n = EXCLUDED.n`
-        : `DELETE FROM ${table} WHERE id = ${id}`
+let initialSyncMs = 0;
+let writeSeconds = 0;
+let converged = false;
+let convergeMs = 0;
+let notConverged: { c: number; diff: string }[] = [];
+let finalRssMb = NaN;
+let server: BenchServer | undefined;
+let writerPg: { close(): Promise<void>; query(sql: string): Promise<unknown>; connect(): Promise<void> } | undefined;
+
+try {
+  await pgQuery(
+    `DROP TABLE IF EXISTS ${table}; CREATE TABLE ${table} (id int PRIMARY KEY, tenant int NOT NULL, val text, sent_ms float8, n int)`
+  );
+  await pgQuery(
+    `INSERT INTO ${table} SELECT g, g % ${SHAPES}, md5(g::text), 0, 0 FROM generate_series(1, ${SEED_ROWS}) g`
+  );
+  log(`seeded ${SEED_ROWS} rows; starting server from ${srcDir}`);
+  server = await spawnServer(srcDir);
+
+  const tStartSync = performance.now();
+  for (let c = 0; c < CLIENTS; c++) {
+    const tenant = c % SHAPES;
+    followers.push(
+      new ShapeFollower(server.url, table, { where: `tenant = ${tenant}` }, {
+        onChange: (op, row, at) => {
+          delivered++;
+          const sent = Number(row.sent_ms);
+          if (op !== "delete" && sent > 0) latencies.push(at - sent);
+        },
+      }).start()
     );
   }
-  try {
-    await writerPg.query(`BEGIN; ${stmts.join("; ")}; COMMIT`);
-    committed++;
-  } catch {
-    writeErrors++;
-    await writerPg.query("ROLLBACK").catch(() => {});
+  const deadlineSync = Date.now() + 120_000;
+  while (followers.some((f) => f.lastUpToDateAt === 0)) {
+    if (Date.now() > deadlineSync) throw new Error("initial sync of all clients took > 120s");
+    await new Promise((r) => setTimeout(r, 100));
   }
-  const now = Date.now();
-  if (now - lastSample >= 1000) {
-    lastSample = now;
-    timeline.push({
-      t: now - t0,
-      rssMb: (await server.rssKb()) / 1024,
-      anonRssMb: (await server.anonRssKb()) / 1024,
-      delivered,
-      committed,
-    });
-    if (timeline.length % 10 === 0) {
-      const last = timeline[timeline.length - 1]!;
-      log(`t=${(last.t / 1000).toFixed(0)}s committed=${committed} delivered=${delivered} rss=${last.rssMb.toFixed(0)}MB anon=${last.anonRssMb.toFixed(0)}MB p99=${percentile(latencies.slice(-5000), 99)}ms`);
+  initialSyncMs = performance.now() - tStartSync;
+  log(`${CLIENTS} clients on ${SHAPES} shapes synced in ${initialSyncMs.toFixed(0)}ms; writing ${RATE} tx/s for ${DURATION_S}s`);
+
+  // --- writer (rate-controlled) + sampler -----------------------------------------------------
+  const { PostgresWireClient } = await import("../src/pg/wire.ts");
+  const { pgUrl } = await import("./pg-support.ts");
+  writerPg = PostgresWireClient.fromUrl(pgUrl, false);
+  await writerPg.connect();
+  let seq = 0;
+  const t0 = Date.now();
+  const endAt = t0 + DURATION_S * 1000;
+  let lastSample = 0;
+  const intervalMs = 1000 / RATE;
+  let nextAt = t0;
+  while (Date.now() < endAt) {
+    const stmts: string[] = [];
+    for (let k = 0; k < ROWS_PER_TX; k++) {
+      const id = 1 + Math.floor(Math.random() * idSpace);
+      const tenant = Math.floor(Math.random() * SHAPES);
+      seq++;
+      stmts.push(
+        Math.random() < 0.9
+          ? `INSERT INTO ${table} (id, tenant, val, sent_ms, n) VALUES (${id}, ${tenant}, 'v${seq}', ${Date.now()}, ${seq}) ON CONFLICT (id) DO UPDATE SET tenant = EXCLUDED.tenant, val = EXCLUDED.val, sent_ms = EXCLUDED.sent_ms, n = EXCLUDED.n`
+          : `DELETE FROM ${table} WHERE id = ${id}`
+      );
     }
+    try {
+      await writerPg.query(`BEGIN; ${stmts.join("; ")}; COMMIT`);
+      committed++;
+    } catch {
+      writeErrors++;
+      await writerPg.query("ROLLBACK").catch(() => {});
+    }
+    const now = Date.now();
+    if (now - lastSample >= 1000) {
+      lastSample = now;
+      timeline.push({
+        t: now - t0,
+        rssMb: (await server.rssKb()) / 1024,
+        anonRssMb: (await server.anonRssKb()) / 1024,
+        delivered,
+        committed,
+      });
+      if (timeline.length % 10 === 0) {
+        const last = timeline[timeline.length - 1]!;
+        log(`t=${(last.t / 1000).toFixed(0)}s committed=${committed} delivered=${delivered} rss=${last.rssMb.toFixed(0)}MB anon=${last.anonRssMb.toFixed(0)}MB p99=${percentile(latencies.slice(-5000), 99)}ms`);
+      }
+    }
+    nextAt += intervalMs;
+    const wait = nextAt - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   }
-  nextAt += intervalMs;
-  const wait = nextAt - Date.now();
-  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-}
-const writeSeconds = (Date.now() - t0) / 1000;
-await writerPg.close();
+  writeSeconds = (Date.now() - t0) / 1000;
+  await writerPg.close();
+  writerPg = undefined;
 
-// --- convergence ----------------------------------------------------------------------------
-log("writer stopped; waiting for every client to converge to Postgres");
-const [truthRes] = await pgQuery(`SELECT * FROM ${table}`);
-const byTenant = new Map<string, Map<string, Record<string, string | null>>>();
-for (const r of truthRes!.rows) {
-  const m = byTenant.get(r.tenant!) ?? new Map();
-  m.set(r.id!, r);
-  byTenant.set(r.tenant!, m);
-}
-const truthFor = (c: number) => byTenant.get(String(c % SHAPES)) ?? new Map();
-const convergeDeadline = Date.now() + 60_000;
-let converged = false;
-while (Date.now() < convergeDeadline) {
-  if (followers.every((f, c) => diffRows(truthFor(c), f.snapshotById()) === "")) {
-    converged = true;
-    break;
+  // --- convergence ----------------------------------------------------------------------------
+  log("writer stopped; waiting for every client to converge to Postgres");
+  const [truthRes] = await pgQuery(`SELECT * FROM ${table}`);
+  const byTenant = new Map<string, Map<string, Record<string, string | null>>>();
+  for (const r of truthRes!.rows) {
+    const m = byTenant.get(r.tenant!) ?? new Map();
+    m.set(r.id!, r);
+    byTenant.set(r.tenant!, m);
   }
-  await new Promise((r) => setTimeout(r, 250));
-}
-const convergeMs = 60_000 - (convergeDeadline - Date.now());
-const notConverged = followers
-  .map((f, c) => ({ c, diff: diffRows(truthFor(c), f.snapshotById(), 2) }))
-  .filter((x) => x.diff !== "");
+  const truthFor = (c: number) => byTenant.get(String(c % SHAPES)) ?? new Map();
+  const convergeDeadline = Date.now() + 60_000;
+  while (Date.now() < convergeDeadline) {
+    if (followers.every((f, c) => diffRows(truthFor(c), f.snapshotById()) === "")) {
+      converged = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  convergeMs = 60_000 - (convergeDeadline - Date.now());
+  notConverged = followers
+    .map((f, c) => ({ c, diff: diffRows(truthFor(c), f.snapshotById(), 2) }))
+    .filter((x) => x.diff !== "");
 
-await Promise.all(followers.map((f) => f.stop()));
-const finalRssMb = (await server.rssKb()) / 1024;
-await server.stop();
-await pgQuery(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
-await closePg();
+
+  await Promise.all(followers.map((f) => f.stop()));
+  finalRssMb = (await server.rssKb()) / 1024;
+} finally {
+  // Stops the child server (which also drops its replication slot and publication and
+  // removes its SQLite directory) and drops the test table, on failure too.
+  await Promise.all(followers.map((f) => f.stop().catch(() => {})));
+  await writerPg?.close().catch(() => {});
+  await server?.stop().catch(() => {});
+  await pgQuery(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
+  await closePg().catch(() => {});
+}
 
 // --- report ---------------------------------------------------------------------------------
 const anomalies = followers.reduce(
