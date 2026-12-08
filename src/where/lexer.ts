@@ -83,10 +83,12 @@ export function tokenizeWhereClause(input: string): Token[] {
       continue;
     }
 
-    // Single-line SQL comment `-- ...`
+    // Single-line SQL comment `-- ...`. PostgreSQL ends it at \n or \r, and the
+    // raw text is what PostgreSQL runs, so the comment must end here at both too:
+    // anything this lexer skips but PostgreSQL does not is unchecked SQL.
     if (ch === "-" && input[i + 1] === "-") {
       i += 2;
-      while (i < len && input[i] !== "\n") i++;
+      while (i < len && input[i] !== "\n" && input[i] !== "\r") i++;
       continue;
     }
 
