@@ -184,7 +184,7 @@ export class ShapeManager {
         this.registerShapeRouting(bucket, instance);
         this.byHandle.set(handle, instance);
         this.activeByShapeKey.set(meta.shapeKey, instance);
-        this.touchShape(handle, meta.createdAtMs);
+        this.touchShape(handle);
       }
     }
   }

@@ -159,12 +159,13 @@ export async function startElectricServer(
     onShapeError: config.onShapeError,
   });
 
+  let evictionTimer: ReturnType<typeof setInterval> | null = null;
   if (shapeTtlMs && shapeTtlMs > 0) {
     const sweepMs = Math.min(Math.max(Math.floor(shapeTtlMs / 4), 1000), 60_000);
-    const timer = setInterval(() => {
+    evictionTimer = setInterval(() => {
       shapeManager.evictStaleShapes();
     }, sweepMs);
-    timer.unref?.();
+    evictionTimer.unref?.();
   }
 
   let replicationConnected = !config.databaseUrl;
@@ -236,6 +237,10 @@ export async function startElectricServer(
       publicationManager,
       store,
       async stop() {
+        if (evictionTimer) {
+          clearInterval(evictionTimer);
+          evictionTimer = null;
+        }
         abortController.abort();
         if (replicationLoopPromise) {
           await replicationLoopPromise.catch(() => {});
