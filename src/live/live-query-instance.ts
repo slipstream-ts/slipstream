@@ -1244,7 +1244,7 @@ export class LiveQueryInstance {
       const planCompatible =
         persisted.planSignature !== undefined
           ? persisted.planSignature === compiledCircuit.planSignature
-          : !compiledCircuit.usesAlgebraicExtrema;
+          : !compiledCircuit.usesAlgebraicExtrema && !compiledCircuit.usesTopK;
       if (!planCompatible) {
         this.circuit = null;
         return false;

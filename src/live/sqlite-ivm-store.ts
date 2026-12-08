@@ -305,10 +305,55 @@ function pushOrderPreservingUtf16(out: number[], str: string): void {
   out.push(0x00, 0x00, 0x00);
 }
 
+type TemporalEncodingMode = "none" | "iso-heuristic" | "pg-temporal";
+
+function parsePgTemporalEpochAndSubMs(
+  raw: string
+): { ms: number; subMsMicros: number } | null {
+  const s = raw.trim();
+  const m =
+    /^(\d{1,7})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?)?)?(?:\s+(BC|AD))?$/i.exec(
+      s
+    );
+  if (!m) return null;
+
+  const rawYear = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const hh = m[4] !== undefined ? Number(m[4]) : 0;
+  const mm = m[5] !== undefined ? Number(m[5]) : 0;
+  const ss = m[6] !== undefined ? Number(m[6]) : 0;
+  const frac6 = (m[7] ?? "").padEnd(6, "0").slice(0, 6);
+  const millis = Number(frac6.slice(0, 3));
+  const subMsMicros = Number(frac6.slice(3, 6));
+  const era = m[9]?.toUpperCase();
+  const astroYear = era === "BC" ? 1 - rawYear : rawYear;
+
+  const d = new Date(0);
+  d.setUTCFullYear(astroYear, month - 1, day);
+  d.setUTCHours(hh, mm, ss, millis);
+  let utcMs = d.getTime();
+  if (Number.isNaN(utcMs)) return null;
+
+  const tz = m[8];
+  if (tz && tz !== "Z" && tz !== "z") {
+    const sign = tz[0] === "-" ? -1 : 1;
+    const digits = tz.slice(1).replace(/:/g, "");
+    const tzH = Number(digits.slice(0, 2) || "0");
+    const tzM = Number(digits.slice(2, 4) || "0");
+    const tzS = Number(digits.slice(4, 6) || "0");
+    utcMs -= sign * ((tzH * 3600 + tzM * 60 + tzS) * 1000);
+  }
+
+  return { ms: utcMs, subMsMicros };
+}
+
 function encodeNonNullValuePrefixFree(
   out: number[],
   val: unknown,
-  temporalStrings = true
+  temporalMode: TemporalEncodingMode = "iso-heuristic"
 ): void {
   if (typeof val === "boolean") {
     out.push(0x10, val ? 0x01 : 0x00);
@@ -323,15 +368,44 @@ function encodeNonNullValuePrefixFree(
   if (val instanceof Date) {
     out.push(0x28);
     pushOrderPreservingFloat64(out, val.getTime());
+    out.push(0x00, 0x00);
     pushOrderPreservingUtf16(out, "");
     return;
   }
   if (typeof val === "string") {
-    if (temporalStrings && looksLikeTimestamp(val)) {
+    if (temporalMode === "pg-temporal") {
+      const lower = val.trim().toLowerCase();
+      if (lower === "-infinity") {
+        out.push(0x28);
+        pushOrderPreservingFloat64(out, Number.NEGATIVE_INFINITY);
+        out.push(0x00, 0x00);
+        pushOrderPreservingUtf16(out, "");
+        return;
+      }
+      if (lower === "infinity" || lower === "+infinity") {
+        out.push(0x28);
+        pushOrderPreservingFloat64(out, Number.POSITIVE_INFINITY);
+        out.push(0x00, 0x00);
+        pushOrderPreservingUtf16(out, "");
+        return;
+      }
+      const parsedTemporal = parsePgTemporalEpochAndSubMs(val);
+      if (parsedTemporal) {
+        out.push(0x28);
+        pushOrderPreservingFloat64(out, parsedTemporal.ms);
+        out.push(
+          (parsedTemporal.subMsMicros >> 8) & 0xff,
+          parsedTemporal.subMsMicros & 0xff
+        );
+        pushOrderPreservingUtf16(out, val);
+        return;
+      }
+    } else if (temporalMode === "iso-heuristic" && looksLikeTimestamp(val)) {
       const ts = Date.parse(normalizePgTimestamp(val));
       if (!Number.isNaN(ts)) {
         out.push(0x28);
         pushOrderPreservingFloat64(out, ts);
+        out.push(0x00, 0x00);
         pushOrderPreservingUtf16(out, val);
         return;
       }
@@ -348,7 +422,7 @@ function encodeNonNullValuePrefixFree(
         out.push(0x02);
       } else {
         out.push(0x01);
-        encodeNonNullValuePrefixFree(out, el, temporalStrings);
+        encodeNonNullValuePrefixFree(out, el, temporalMode);
       }
     }
     out.push(0x00);
@@ -362,7 +436,7 @@ function encodeNonNullValuePrefixFree(
         out.push(0x02);
       } else {
         out.push(0x01);
-        encodeNonNullValuePrefixFree(out, el, temporalStrings);
+        encodeNonNullValuePrefixFree(out, el, temporalMode);
       }
     }
     out.push(0x00);
@@ -439,7 +513,11 @@ export function encodeScalarExtremaSortKeyHex(
   temporalStrings = false
 ): string {
   const compBytes: number[] = [];
-  encodeNonNullValuePrefixFree(compBytes, val, temporalStrings);
+  encodeNonNullValuePrefixFree(
+    compBytes,
+    val,
+    temporalStrings ? "pg-temporal" : "none"
+  );
   if (isDesc) {
     for (let i = 0; i < compBytes.length; i++) {
       compBytes[i] = compBytes[i]! ^ 0xff;

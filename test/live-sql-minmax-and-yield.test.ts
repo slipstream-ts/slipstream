@@ -533,6 +533,99 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
           max_ts: "2026-01-01 09:00:00+00",
         },
       ]);
+
+      // Insert BC timestamp, sub-ms microsecond timestamp, `-infinity`, and `infinity`,
+      // then retract `-infinity` and `infinity` to verify exact PostgreSQL chronological extrema transitions!
+      await manager.applyTransaction({
+        xid: 20,
+        lsn: 20n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: eventsRel,
+            newRow: {
+              id: 3,
+              label: "bc",
+              recorded_at: "0044-03-15 00:00:00+00 BC",
+            },
+          },
+          {
+            kind: "insert",
+            relation: eventsRel,
+            newRow: {
+              id: 4,
+              label: "neg_inf",
+              recorded_at: "-infinity",
+            },
+          },
+          {
+            kind: "insert",
+            relation: eventsRel,
+            newRow: {
+              id: 5,
+              label: "pos_inf",
+              recorded_at: "infinity",
+            },
+          },
+          {
+            kind: "insert",
+            relation: eventsRel,
+            newRow: {
+              id: 6,
+              label: "sub_ms",
+              recorded_at: "2026-01-01 10:00:00.000900+01", // 09:00:00.000900Z (> 09:00:00+00!)
+            },
+          },
+        ],
+      });
+
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        {
+          min_lbl: "000",
+          max_lbl: "sub_ms",
+          min_ts: "-infinity",
+          max_ts: "infinity",
+        },
+      ]);
+
+      // Delete `-infinity` and `infinity` -> promotes `0044-03-15 00:00:00+00 BC` as MIN and `.000900+01` as MAX!
+      await manager.applyTransaction({
+        xid: 21,
+        lsn: 21n,
+        commitTimestampUs: 2000n,
+        changes: [
+          {
+            kind: "delete",
+            relation: eventsRel,
+            oldRow: {
+              id: 4,
+              label: "neg_inf",
+              recorded_at: "-infinity",
+            },
+            keyRow: null,
+          },
+          {
+            kind: "delete",
+            relation: eventsRel,
+            oldRow: {
+              id: 5,
+              label: "pos_inf",
+              recorded_at: "infinity",
+            },
+            keyRow: null,
+          },
+        ],
+      });
+
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        {
+          min_lbl: "000",
+          max_lbl: "sub_ms",
+          min_ts: "0044-03-15 00:00:00+00 BC",
+          max_ts: "2026-01-01 10:00:00.000900+01",
+        },
+      ]);
     } finally {
       manager.close();
     }
@@ -741,6 +834,124 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       ]);
     } finally {
       manager.close();
+    }
+  });
+
+  it("reconciles legacy pre-upgrade Top-K sort keys (including NaN float sort values) across SQLite restarts", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "electric-ts-topk-upgrade-")
+    );
+    const dbPath = path.join(tmpDir, "shapes.db");
+    const floatsRel: RelationInfo = {
+      oid: 9609,
+      schema: "public",
+      table: "float_scores",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        {
+          name: "val",
+          typeOid: 701,
+          typeName: "float8",
+          typeMod: -1,
+          isKey: false,
+        },
+      ],
+    };
+
+    const currentRows: RowData[] = [
+      { id: 1, val: "NaN" },
+      { id: 2, val: 100.5 },
+      { id: 3, val: 25.0 },
+    ];
+
+    let snaps = 0;
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "float_scores" ? floatsRel : null;
+      },
+      async queryTableSnapshot() {
+        snaps++;
+        return { relation: floatsRel, lsn: 30n, rows: currentRows };
+      },
+    };
+
+    const sql = `SELECT id, val FROM float_scores ORDER BY val DESC LIMIT 2`;
+    let origHandle = "";
+
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+    try {
+      const { instance } = await manager1.getOrCreateQuery({ sql });
+      origHandle = instance.handle;
+      assert.equal(instance.getCurrentOrderedRows().length, 2);
+      assert.equal(instance.getCurrentOrderedRows()[0]?.id, 1);
+
+      // Simulate legacy pre-upgrade persisted `ivm_topk_entries` with an incompatible sort key for `id=1 (NaN)`
+      // and legacy `ivm_query_state` without `planSignature`:
+      const ivm = manager1.getIvmStore();
+      const persisted = ivm.getQueryState(origHandle)!;
+      ivm.clearQueryOperatorScratch(origHandle);
+      ivm.addTopKEntryEncoded(
+        origHandle,
+        1,
+        "0",
+        "01df000fffffffffffff000000", // legacy pre-upgrade +Infinity-mapped sort key
+        "legacy_nan_hash",
+        JSON.stringify([1, { __ivm_f__: "NaN" }]),
+        1
+      );
+      ivm.saveQueryState({
+        handle: persisted.handle,
+        queryKey: persisted.queryKey,
+        executionMode: persisted.executionMode,
+        lastAppliedLsn: persisted.lastAppliedLsn,
+        fences: persisted.fences,
+      });
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    // Boot upgraded server: detects `usesTopK` with legacy missing `planSignature`, rebuilds `ivm_topk_entries`
+    // cleanly under `sk3`, and properly retracts `NaN` on subsequent WAL DELETE!
+    const snapsBeforeBoot = snaps;
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
+    try {
+      await manager2.ensureRehydrated();
+      assert.equal(snaps > snapsBeforeBoot, true);
+      const upgraded = manager2.getByHandle(origHandle)!;
+      assert.ok(upgraded);
+      assert.ok(
+        manager2
+          .getIvmStore()
+          .getQueryState(origHandle)
+          ?.planSignature?.includes("TK1:sk3")
+      );
+
+      await manager2.applyTransaction({
+        xid: 35,
+        lsn: 35n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "delete",
+            relation: floatsRel,
+            oldRow: { id: 1, val: "NaN" },
+            keyRow: null,
+          },
+        ],
+      });
+
+      assert.deepEqual(upgraded.getCurrentOrderedRows(), [
+        { id: 2, val: 100.5 },
+        { id: 3, val: 25 },
+      ]);
+    } finally {
+      manager2.close();
+      store2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -173,6 +173,8 @@ export interface CompiledLiveSqlCircuit {
   readonly planSignature: string;
   /** `true` when any `GROUP BY` / global aggregate uses `O(log U)` B-tree `min` or `max`. */
   readonly usesAlgebraicExtrema: boolean;
+  /** `true` when any `ORDER BY ... LIMIT/OFFSET` operator uses `ivm_topk_entries` sort keys. */
+  readonly usesTopK: boolean;
   /** Parameter-free right-hand equijoin tables managed via cross-query shared SQLite B-trees. */
   readonly sharedRightTables: ReadonlyMap<string, SharedRightTableDescriptor>;
   /** Push base-table row deltas (`+1` for insert, `-1` for delete) and step the IVM graph. */
@@ -429,6 +431,7 @@ function createSqliteOperatorBackend(
   planRecorder: {
     tokens: string[];
     usesAlgebraicExtrema: boolean;
+    usesTopK: boolean;
   }
 ): OperatorBackend {
   let opCounter = 0;
@@ -466,7 +469,8 @@ function createSqliteOperatorBackend(
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
       const id = ++opCounter;
-      planRecorder.tokens.push(`TK${id}`);
+      planRecorder.tokens.push(`TK${id}:sk3`);
+      planRecorder.usesTopK = true;
       return createSqliteTopKOperator(
         binding.store,
         binding.handle,
@@ -490,7 +494,7 @@ function createSqliteOperatorBackend(
     opAlgebraicGroupBy(opts) {
       const id = ++opCounter;
       const specSig = opts.specs
-        .map((s) => `${s.kind}${s.temporalStrings ? "@t" : ""}`)
+        .map((s) => `${s.kind}${s.temporalStrings ? "@t3" : ""}`)
         .join(",");
       planRecorder.tokens.push(`AG${id}[${specSig}]`);
       if (opts.specs.some((s) => s.kind === "min" || s.kind === "max")) {
@@ -582,6 +586,7 @@ export function compileLiveSqlCircuit(options: {
   const planRecorder = {
     tokens: [] as string[],
     usesAlgebraicExtrema: false,
+    usesTopK: false,
   };
   const opBackend = ivmState
     ? createSqliteOperatorBackend(
@@ -746,8 +751,9 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
-    planSignature: `v2:${planRecorder.tokens.join(";")}`,
+    planSignature: `v3:${planRecorder.tokens.join(";")}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
+    usesTopK: planRecorder.usesTopK,
     sharedRightTables,
 
     pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
