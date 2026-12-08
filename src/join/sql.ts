@@ -393,7 +393,7 @@ class StatementParser {
       if (tok.type === "KEYWORD" && tok.value === "SELECT") {
         this.fail("Subqueries are not supported in join queries", tok);
       }
-      checkCastAndNumber(tok, this.tokens[endPos + 1], this.tokens[endPos + 2], (m, t) =>
+      checkCast(tok, this.tokens[endPos + 1], this.tokens[endPos + 2], (m, t) =>
         this.fail(m, t)
       );
       endPos++;
@@ -409,8 +409,9 @@ class StatementParser {
     this.pos = endPos;
 
     // Postgres types `2.0` and `1e3` as numeric, and that picks the operators: `id / 2.0` is not
-    // integer division. The expression parser keeps only the value, so these literals are given
-    // an explicit numeric cast, which it does keep.
+    // integer division. The expression parser keeps only a double, which loses the type and, for
+    // long or tiny literals, the value. So each such literal is handed over as its own text with
+    // an explicit numeric cast, which the parser keeps as written.
     const decimals = this.tokens
       .slice(startPos, endPos)
       .filter((tok) => tok.type === "NUMBER" && !/^\d+$/.test(tok.value));
@@ -422,7 +423,7 @@ class StatementParser {
       for (const tok of decimals.reverse()) {
         const from = tok.position - startTok.position;
         const to = tok.endPosition - startTok.position;
-        typed = `${typed.slice(0, from)}(${tok.value}::numeric)${typed.slice(to)}`;
+        typed = `${typed.slice(0, from)}('${tok.value}'::numeric)${typed.slice(to)}`;
       }
       return parseWhereClause(typed);
     } catch (err) {
@@ -461,11 +462,11 @@ class StatementParser {
 }
 
 /**
- * Rejects two things the shared expression parser accepts but silently loses detail on, which
- * would change the meaning of the SQL sent to Postgres: cast type modifiers such as
- * `::numeric(10,2)`, and decimal literals with more digits than a double can hold.
+ * Rejects what the shared expression parser accepts but silently loses detail on, which would
+ * change the meaning of the SQL sent to Postgres: cast type modifiers such as `::numeric(10,2)`.
+ * (Decimal literals are passed through as text, see `parseCondition`.)
  */
-function checkCastAndNumber(
+function checkCast(
   tok: Token,
   next: Token | undefined,
   afterNext: Token | undefined,
@@ -476,18 +477,6 @@ function checkCastAndNumber(
       `Type modifiers in casts are not supported (::${next.value}(...)). Cast without the modifier`,
       next
     );
-  }
-  if (tok.type === "NUMBER" && !/^\d+$/.test(tok.value)) {
-    const significant = tok.value
-      .replace(/[eE].*$/, "")
-      .replace(".", "")
-      .replace(/^0+/, "");
-    if (significant.length > 15 || !Number.isFinite(Number(tok.value))) {
-      fail(
-        `Numeric literal ${tok.value} has too many digits to pass through exactly. Send it as a parameter`,
-        tok
-      );
-    }
   }
 }
 

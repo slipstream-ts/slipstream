@@ -347,6 +347,137 @@ describe("join shapes: maintenance loop", () => {
     await manager.close();
   });
 
+  function scriptedManager(
+    options: {
+      store?: MemoryShapeLogStore;
+      persistent?: boolean;
+      publication?: { addShape: (handle: string) => Promise<void>; removeShape: (handle: string) => Promise<void> };
+      rows?: () => JoinResultRow[];
+    } = {}
+  ): JoinShapeManager {
+    const session: JoinQuerySession = {
+      lsn: 100n,
+      pgSnapshot: { xmin: 50n, xmax: 60n, xipList: [] },
+      async query(statement) {
+        if (!statement.sql.includes("pg_attribute")) return [];
+        return [TODOS, USERS].flatMap((t) =>
+          t.relation.columns.map((c) => ({
+            rel: String(t.relation.oid),
+            name: c.name,
+            type: c.typeName,
+          }))
+        );
+      },
+      async queryBatches(_statement, _batchSize, onBatch) {
+        await onBatch(options.rows?.() ?? [row("10", "milk", "ann", "1")]);
+      },
+    };
+    return new JoinShapeManager({
+      runner: { read: (fn) => fn(session), close: async () => {} },
+      snapshotProvider: {
+        getRelationInfo: async (_schema: string, name: string) =>
+          [TODOS, USERS].find((t) => t.relation.table === name)?.relation ?? null,
+      } as never,
+      publicationManager: options.publication as never,
+      store: options.store ?? new MemoryShapeLogStore(),
+      persistent: options.persistent,
+    });
+  }
+
+  it("leaves nothing behind in the publication when a shape cannot be published", async () => {
+    const added: string[] = [];
+    const removed: string[] = [];
+    let failing = true;
+    const manager = scriptedManager({
+      publication: {
+        addShape: async (handle) => {
+          added.push(handle);
+          if (failing) throw new Error("connection lost");
+        },
+        removeShape: async (handle) => {
+          removed.push(handle);
+        },
+      },
+    });
+    for (let i = 0; i < 3; i++) {
+      await assert.rejects(manager.prepare(QUERY, undefined, "default"), /connection lost/);
+    }
+    assert.equal(added.length, 3);
+    assert.deepEqual(removed, added, "every failed attempt gave its claim back");
+    assert.equal(manager.shapeCount, 0);
+
+    failing = false;
+    const shape = await manager.prepare(QUERY, undefined, "default");
+    assert.deepEqual(removed.length, 3);
+    await manager.close();
+    assert.equal(removed[3], shape.handle, "a store that ends with the process is cleaned up");
+  });
+
+  it("brings stored shapes back under their handles when the store outlives the manager", async () => {
+    const store = new MemoryShapeLogStore();
+    const first = scriptedManager({ store, persistent: true });
+    const shape = await first.prepare(QUERY, undefined, "default");
+    await first.close();
+    assert.deepEqual(store.listHandles(), [shape.handle], "closing kept the shape");
+
+    const claimed: string[] = [];
+    const removed: string[] = [];
+    const second = scriptedManager({
+      store,
+      persistent: true,
+      rows: () => [row("10", "milk", "ANN", "1"), row("11", "tea", "bob", "2")],
+      publication: {
+        addShape: async (handle) => {
+          claimed.push(handle);
+        },
+        removeShape: async (handle) => {
+          removed.push(handle);
+        },
+      },
+    });
+    assert.deepEqual(claimed, [shape.handle], "tables are claimed before anything else happens");
+    assert.equal(second.shapeCount, 0, "not served until reconciled");
+
+    // A request that arrives meanwhile waits for the stored shape instead of making a new one.
+    const again = await second.prepare(QUERY, undefined, "default");
+    assert.equal(again.handle, shape.handle);
+    assert.equal(second.getByHandle(shape.handle), again);
+    assert.deepEqual(again.currentRows().map((r) => `${r.id} ${r.name}`).sort(), ["10 ANN", "11 bob"]);
+    assert.deepEqual(store.listHandles(), [shape.handle]);
+    assert.deepEqual(removed, []);
+    await second.close();
+    assert.deepEqual(store.listHandles(), [shape.handle]);
+
+    // A third process finds the query changed under it (the table lost a column): given up.
+    const errors: string[] = [];
+    const third = new JoinShapeManager({
+      runner: {
+        read: (fn) =>
+          fn({
+            lsn: 100n,
+            pgSnapshot: { xmin: 50n, xmax: 60n, xipList: [] },
+            query: async () => [],
+            queryBatches: async () => {},
+          }),
+        close: async () => {},
+      },
+      snapshotProvider: {
+        getRelationInfo: async (_schema: string, name: string) =>
+          name === "users"
+            ? { ...USERS.relation, columns: USERS.relation.columns.filter((c) => c.name !== "name") }
+            : TODOS.relation,
+      } as never,
+      store,
+      persistent: true,
+      onShapeError: (_handle, error) => errors.push(error.message),
+    });
+    await third.whenRecovered();
+    assert.deepEqual(store.listHandles(), []);
+    assert.equal(third.getByHandle(shape.handle), undefined);
+    assert.equal(errors.length, 1);
+    await third.close();
+  });
+
   it("refuses to guess when an update arrives without the previous row", async () => {
     const { shape, note } = setup((statement) =>
       isSnapshot(statement) ? [row("10", "milk", "ann", "1")] : []

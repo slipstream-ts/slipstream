@@ -392,7 +392,7 @@ describe("Join shapes on live PostgreSQL", { skip: !pgAvailable }, () => {
   });
 
   it("types decimal literals as Postgres does", async () => {
-    const query = `SELECT t.id, u.name FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE t.id / 2.0 >= 5.5 AND t.id / 2 <= 6`;
+    const query = `SELECT t.id, u.name FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE t.id / 2.0 >= 5.5 AND t.id / 2 <= 6 AND t.id - 10 > 1e-400 AND t.id <> 11.00000000000000000001`;
     const log = await h.readLog(query);
     const expected = await h.rows(`${query} ORDER BY 1`);
     assert.ok(expected.length > 0 && expected.some((r) => Number(r.id) % 2 === 1));

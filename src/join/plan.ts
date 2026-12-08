@@ -377,6 +377,12 @@ export class JoinPlan {
     });
 
     const markRelevant = (alias: BoundAlias, column: string) => {
+      if (column === "__proto__") {
+        // Rows travel as plain objects, where this one name is not an ordinary property.
+        throw new JoinQueryError(
+          `Column "${alias.name}"."__proto__" cannot be used in a join query`
+        );
+      }
       alias.relevantColumns.add(column);
       if (alias.generatedColumns.has(column)) alias.readsGenerated = true;
     };
@@ -416,6 +422,9 @@ export class JoinPlan {
         throw new JoinQueryError(
           `Output column "${name}" appears more than once. Rename one with AS`
         );
+      }
+      if (name === "__proto__") {
+        throw new JoinQueryError(`Output column "__proto__" is not supported. Rename it with AS`);
       }
       outputNames.add(name);
       markRelevant(alias, col.name);

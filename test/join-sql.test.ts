@@ -318,9 +318,36 @@ describe("join shapes: planner", () => {
       [TODOS, USERS]
     );
     const { sql } = p.fullStatement();
-    assert.match(sql, /\(t0\."id" \/ CAST\(2 AS numeric\)\) = CAST\(1\.5 AS numeric\)/);
-    assert.match(sql, /t0\."id" < CAST\(1000 AS numeric\)/);
+    assert.match(sql, /\(t0\."id" \/ CAST\('2\.0' AS numeric\)\) = CAST\('1\.5' AS numeric\)/);
+    assert.match(sql, /t0\."id" < CAST\('1e3' AS numeric\)/);
     assert.match(sql, /\(t0\."id" \/ 2\) > 0/, "integer literals stay integers");
+
+    // Values a double cannot hold arrive as written.
+    const exact = plan(
+      `SELECT t.id FROM todos t JOIN users u ON u.id = t.user_id
+       WHERE t.id > 1e-400 AND t.id < 0.12345678901234567890123 AND t.id <> 12345678901234567890`,
+      [TODOS, USERS]
+    ).fullStatement().sql;
+    assert.match(exact, /> CAST\('1e-400' AS numeric\)/);
+    assert.match(exact, /< CAST\('0\.12345678901234567890123' AS numeric\)/);
+    assert.match(exact, /<> 12345678901234567890\b/);
+  });
+
+  it("refuses the one column name a row object cannot hold", () => {
+    const odd = catalog("odd", [column("id", "int4", 0), column("__proto__", "text"), column("v", "text")]);
+    rejects(
+      `SELECT o.id AS "__proto__", u.name FROM odd o JOIN users u ON u.id = o.id`,
+      /Output column "__proto__" is not supported/,
+      [odd, USERS]
+    );
+    rejects(
+      `SELECT o.id, u.name FROM odd o JOIN users u ON u.name = o."__proto__"`,
+      /"o"\."__proto__" cannot be used/,
+      [odd, USERS]
+    );
+    rejects(`SELECT o.*, u.name FROM odd o JOIN users u ON u.id = o.id`, /__proto__/, [odd, USERS]);
+    // A table that merely has such a column is fine as long as the query does not read it.
+    plan(`SELECT o.id, o.v, u.name FROM odd o JOIN users u ON u.id = o.id`, [odd, USERS]);
   });
 
   it("compares an array-typed key as a whole value", () => {
