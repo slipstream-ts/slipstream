@@ -12,7 +12,11 @@ import {
   startElectricServer,
   type RunningElectricServer,
 } from "../src/http/server.ts";
-import { PostgresWireClient } from "../src/pg/wire.ts";
+import {
+  buildOrderedParamList,
+  PostgresWireClient,
+  shiftSqlPlaceholders,
+} from "../src/pg/wire.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
 import { SqlSyntaxError } from "../src/where/lexer.ts";
 import { parseWhereClause } from "../src/where/parser.ts";
@@ -494,6 +498,138 @@ describe(
       });
       assert.equal(live.status, 200, live.body);
       assert.match(live.body, /"name":"live"/);
+    });
+  }
+);
+
+describe("PR #23 review: `$n` placeholders are found the way PostgreSQL finds them", () => {
+  it("ignores `$n` inside string literals and comments when building the bind list", () => {
+    assert.deepEqual(buildOrderedParamList(undefined, "name = '$5 off'"), []);
+    assert.deepEqual(buildOrderedParamList(undefined, "org = 2 -- costs $3"), []);
+    assert.deepEqual(
+      buildOrderedParamList({ "1": "x" }, `"col$9" = $1 AND name = E'\\'$7'`),
+      ["x"]
+    );
+    assert.deepEqual(buildOrderedParamList({ "1": "x" }, "a = $1 AND b = $2"), [
+      "x",
+      null,
+    ]);
+  });
+
+  it("shifts placeholders that follow a comment with a quote or an E'' string", () => {
+    assert.equal(
+      shiftSqlPlaceholders("id > $1 -- it's\n AND name = $2", 1),
+      "id > $2 -- it's\n AND name = $3"
+    );
+    assert.equal(
+      shiftSqlPlaceholders("name = E'\\'' OR id = $1", 2),
+      "name = E'\\'' OR id = $3"
+    );
+    assert.equal(
+      shiftSqlPlaceholders(`name = '$1' AND "c$2" = $1 -- $3`, 4),
+      `name = '$1' AND "c$2" = $5 -- $3`
+    );
+  });
+});
+
+describe(
+  "PR #23 review: bind parameters reach PostgreSQL correctly (live PostgreSQL)",
+  { skip: !pgAvailable },
+  () => {
+    const runTag = Date.now().toString(36);
+    const table = `rv23_bind_${runTag}`;
+    const slotName = `rv23_bind_slot_${runTag}`;
+    const pubName = `rv23_bind_pub_${runTag}`;
+    let admin: PostgresWireClient;
+    let electric: RunningElectricServer;
+
+    function idsIn(body: string): string[] {
+      const parsed = JSON.parse(body) as
+        | Array<{ value?: { id?: string } }>
+        | { data: Array<{ value?: { id?: string } }> };
+      const items = Array.isArray(parsed) ? parsed : parsed.data;
+      return items.filter((m) => m.value).map((m) => m.value!.id!);
+    }
+
+    before(async () => {
+      admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await admin.connect();
+      await admin.query(
+        `CREATE TABLE "${table}" (id INT PRIMARY KEY, org INT, name TEXT);
+         INSERT INTO "${table}" VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 2, 'c'), (4, 2, '$5 off')`
+      );
+      electric = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: LIVE_PG_URL,
+        slotName,
+        publicationName: pubName,
+      });
+    });
+
+    after(async () => {
+      await electric?.stop();
+      if (admin) {
+        await admin.query(`DROP TABLE IF EXISTS "${table}"`).catch(() => {});
+        await admin
+          .query(`SELECT pg_drop_replication_slot('${slotName}')`)
+          .catch(() => {});
+        await admin
+          .query(`DROP PUBLICATION IF EXISTS "${pubName}"`)
+          .catch(() => {});
+        await admin.close().catch(() => {});
+      }
+    });
+
+    it("creates a shape whose where clause has `$5` inside a string literal", async () => {
+      const res = await getShape(electric, {
+        table,
+        offset: "-1",
+        where: "name = '$5 off'",
+      });
+      assert.equal(res.status, 200, res.body);
+      assert.deepEqual(idsIn(res.body), ["4"]);
+    });
+
+    it("creates a shape whose where clause has `$3` inside a comment", async () => {
+      const res = await getShape(electric, {
+        table,
+        offset: "-1",
+        where: "org = 1 -- costs $3",
+      });
+      assert.equal(res.status, 200, res.body);
+      assert.deepEqual(idsIn(res.body), ["1"]);
+    });
+
+    it("binds subset parameters that follow a comment containing a quote", async () => {
+      const res = await getShape(electric, {
+        table,
+        offset: "-1",
+        where: "org = $1",
+        "params[1]": "2",
+        subset__where: "id > $1 -- it's a lower bound\n AND name = $2",
+        "subset__params[1]": "0",
+        "subset__params[2]": "c",
+        subset__order_by: "id",
+        subset__limit: "10",
+      });
+      assert.equal(res.status, 200, res.body);
+      assert.deepEqual(idsIn(res.body), ["3"]);
+    });
+
+    it("binds subset parameters that follow an E'' string with an escaped quote", async () => {
+      const res = await getShape(electric, {
+        table,
+        offset: "-1",
+        where: "org = $1",
+        "params[1]": "2",
+        subset__where: "name = E'\\'' OR id = $1",
+        "subset__params[1]": "3",
+        subset__order_by: "id",
+        subset__limit: "10",
+      });
+      assert.equal(res.status, 200, res.body);
+      assert.deepEqual(idsIn(res.body), ["3"]);
     });
   }
 );

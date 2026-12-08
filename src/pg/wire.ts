@@ -41,6 +41,7 @@ import {
   resolvePgTypeOid,
 } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
+import { tokenizeWhereClause } from "../where/lexer.ts";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
@@ -1424,6 +1425,32 @@ function quoteLiteral(val: string): string {
 }
 
 /**
+ * Finds the `$n` placeholders of a WHERE fragment with the WHERE lexer, so that
+ * `$n` inside a string literal, an `E'...'` string, a quoted identifier or a
+ * comment is not taken for a placeholder (PostgreSQL does not take it for one).
+ * Returns `null` for text the lexer rejects.
+ */
+function findSqlPlaceholders(
+  sql: string
+): Array<{ index: number; start: number; end: number }> | null {
+  try {
+    const found: Array<{ index: number; start: number; end: number }> = [];
+    for (const tok of tokenizeWhereClause(sql)) {
+      if (tok.type === "PARAM") {
+        found.push({
+          index: Number(tok.value),
+          start: tok.position,
+          end: tok.endPosition,
+        });
+      }
+    }
+    return found;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Extracts ordered `$1..$n` parameter array from a `{ "1": ..., "2": ... }` record.
  */
 export function buildOrderedParamList(
@@ -1443,11 +1470,18 @@ export function buildOrderedParamList(
     }
   }
   if (sql) {
-    const placeholderRe = /\$(\d+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = placeholderRe.exec(sql)) !== null) {
-      const n = Number(m[1]);
-      if (n > maxIdx) maxIdx = n;
+    const placeholders = findSqlPlaceholders(sql);
+    if (placeholders) {
+      for (const ph of placeholders) {
+        if (ph.index > maxIdx) maxIdx = ph.index;
+      }
+    } else {
+      const placeholderRe = /\$(\d+)/g;
+      let m: RegExpExecArray | null;
+      while ((m = placeholderRe.exec(sql)) !== null) {
+        const n = Number(m[1]);
+        if (n > maxIdx) maxIdx = n;
+      }
     }
   }
   const out: unknown[] = [];
@@ -1462,6 +1496,16 @@ export function buildOrderedParamList(
  */
 export function shiftSqlPlaceholders(sql: string, offset: number): string {
   if (offset === 0) return sql;
+  const placeholders = findSqlPlaceholders(sql);
+  if (placeholders) {
+    let shifted = "";
+    let last = 0;
+    for (const ph of placeholders) {
+      shifted += `${sql.slice(last, ph.start)}$${ph.index + offset}`;
+      last = ph.end;
+    }
+    return shifted + sql.slice(last);
+  }
   let out = "";
   let i = 0;
   while (i < sql.length) {
