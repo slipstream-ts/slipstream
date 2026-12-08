@@ -16,7 +16,7 @@
     "seed": "node scripts/seed.ts",
     "build": "prisma generate && next build",
     "start": "next start",
-    "test": "node --test --test-force-exit test/todos-sync.test.ts",
+    "test": "node --test --test-force-exit e2e/todos-sync.e2e.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

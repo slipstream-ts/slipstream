@@ -42,6 +42,7 @@ export interface LocalSyncStackOptions {
   electricPort?: number;
   inMemory?: boolean;
   forceEmbeddedPg?: boolean;
+  dataDir?: string;
 }
 
 export interface RunningLocalSyncStack {
@@ -79,7 +80,7 @@ export async function startLocalSyncStack(
     (process.env.ELECTRIC_PORT
       ? Number(process.env.ELECTRIC_PORT)
       : await findAvailablePort(3001));
-  const dataDir = path.join(EXAMPLE_ROOT, "data");
+  const dataDir = options.dataDir ?? path.join(EXAMPLE_ROOT, "data");
   if (!options.inMemory) {
     mkdirSync(dataDir, { recursive: true });
   }
@@ -129,8 +130,6 @@ export async function startLocalSyncStack(
     databaseUrl = embeddedPg.connectionUrl;
     process.env.DATABASE_URL = databaseUrl;
 
-    await ensureAndSeedTodos(false);
-
     electric = await startElectricServer({
       port: electricPort,
       hostname: "127.0.0.1",
@@ -141,6 +140,8 @@ export async function startLocalSyncStack(
     embeddedPg.onTransaction(async (tx) => {
       await electric.shapeManager.applyTransaction(tx);
     });
+
+    await ensureAndSeedTodos(false);
   }
 
   return {

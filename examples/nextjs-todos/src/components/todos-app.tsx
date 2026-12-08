@@ -157,6 +157,7 @@ export function TodosApp({
 
   return (
     <LiveTodosBridge
+      key={electricUrl ?? "default"}
       collection={collection}
       initialTodos={initialTodos}
       sync={sync}
