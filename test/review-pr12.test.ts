@@ -1,0 +1,228 @@
+/**
+ * Security regression tests for the in-process auth hook (`electric.auth.ts`).
+ *
+ * Every test here is an attack by an authenticated, low-privilege end user of an
+ * app that scopes rows with `andWhere`, or a hook mistake that must fail closed.
+ */
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { defineAuth, type ElectricAuthConfig } from "../src/http/auth.ts";
+import {
+  startElectricServer,
+  type RunningElectricServer,
+} from "../src/http/server.ts";
+import { PostgresWireClient } from "../src/pg/wire.ts";
+import { SqlSyntaxError, tokenizeWhereClause } from "../src/where/lexer.ts";
+import { parseWhereClause } from "../src/where/parser.ts";
+import { parseOrderBySql } from "../src/where/subset.ts";
+import {
+  isChangeMessage,
+  type RelationInfo,
+  type ShapeLogMessage,
+} from "../src/types.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
+
+const todosRel: RelationInfo = {
+  oid: 9201,
+  schema: "public",
+  table: "todos",
+  replicaIdentity: "d",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "user_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    { name: "title", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    { name: "done", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+  ],
+};
+
+const seedRows = [
+  { id: "1", user_id: "user_alice", title: "Alice open", done: "false" },
+  { id: "2", user_id: "user_alice", title: "Alice done", done: "true" },
+  { id: "3", user_id: "user_bob", title: "Bob open", done: "false" },
+  { id: "4", user_id: "user_bob", title: "Bob done", done: "true" },
+];
+
+/** The README's recommended hook: the bearer token is the user id. */
+const scopeByUser = defineAuth(async ({ request, shape }) => {
+  const user = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+  if (!user) return Response.json({ error: "Missing token" }, { status: 401 });
+  if (shape.table !== "todos") {
+    return Response.json({ error: "Forbidden table" }, { status: 403 });
+  }
+  return { andWhere: { sql: "user_id = $1", params: [user] } };
+});
+
+async function startMockServer(
+  auth: ElectricAuthConfig,
+  extra: Record<string, unknown> = {}
+): Promise<RunningElectricServer> {
+  return startElectricServer({
+    listenHttp: false,
+    auth,
+    snapshotProvider: {
+      async queryTableSnapshot() {
+        return { relation: todosRel, lsn: 900n, rows: seedRows };
+      },
+    },
+    ...extra,
+  });
+}
+
+function shapeUrl(base: string, qs: Record<string, string>): string {
+  const u = new URL(`${base}/v1/shape`);
+  u.searchParams.set("table", "todos");
+  u.searchParams.set("offset", "-1");
+  for (const [k, v] of Object.entries(qs)) u.searchParams.set(k, v);
+  return u.toString();
+}
+
+async function changeRows(res: Response): Promise<Record<string, unknown>[]> {
+  const msgs = (await res.json()) as ShapeLogMessage[];
+  return msgs.filter(isChangeMessage).map((m) => m.value);
+}
+
+describe("WHERE lexer agrees with Postgres on where a `--` comment ends", () => {
+  it("ends a `--` comment at a carriage return, as Postgres does", () => {
+    // Postgres ends a `--` comment at \n or \r. If this lexer only ends it at \n,
+    // everything after the \r is invisible here but is live SQL in Postgres.
+    const tokens = tokenizeWhereClause("a = 1 --x\r OR b = 2");
+    assert.deepEqual(
+      tokens.filter((t) => t.type === "IDENT").map((t) => t.value),
+      ["a", "b"],
+      "text after the carriage return must be tokenized, not treated as comment"
+    );
+    assert.throws(
+      () => parseWhereClause("true --\r) OR (true"),
+      SqlSyntaxError,
+      "an unbalanced paren hidden behind `--\\r` must be a syntax error"
+    );
+    assert.throws(
+      () => parseOrderBySql("id --\r, (SELECT 1)"),
+      /ORDER BY|syntax error/,
+      "ORDER BY must not hide an expression behind `--\\r`"
+    );
+  });
+});
+
+const pgAvailable = await probeLivePostgres();
+
+describe(
+  "Auth hook against live Postgres: no SQL reaches Postgres that the parser did not see",
+  { skip: !pgAvailable },
+  () => {
+    const tag = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`;
+    const schema = `rv12_${tag}`;
+    const slotName = `rv12_slot_${tag}`;
+    const publicationName = `rv12_pub_${tag}`;
+    let admin: PostgresWireClient;
+    let server: RunningElectricServer;
+
+    before(async () => {
+      admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await admin.connect();
+      await admin.query(`CREATE SCHEMA "${schema}"`);
+      await admin.query(`
+        CREATE TABLE "${schema}".todos (id INT PRIMARY KEY, user_id TEXT, title TEXT, done BOOL);
+        INSERT INTO "${schema}".todos VALUES
+          (1, 'user_alice', 'a1', false), (2, 'user_alice', 'a2', true),
+          (3, 'user_bob', 'b1', false), (4, 'user_bob', 'b2', true);
+        CREATE TABLE "${schema}".secrets (id INT PRIMARY KEY, token TEXT);
+        INSERT INTO "${schema}".secrets VALUES (1, 'sk_live_abc');
+      `);
+      server = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: LIVE_PG_URL,
+        slotName,
+        publicationName,
+        auth: scopeByUser,
+      });
+    });
+
+    after(async () => {
+      await server?.stop();
+      if (admin) {
+        await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+        await admin
+          .query(`SELECT pg_drop_replication_slot('${slotName}')`)
+          .catch(() => {});
+        await admin
+          .query(`DROP PUBLICATION IF EXISTS "${publicationName}"`)
+          .catch(() => {});
+        await admin.close().catch(() => {});
+      }
+    });
+
+    const asAlice = { headers: { authorization: "Bearer user_alice" } };
+    const liveUrl = (qs: Record<string, string>) => {
+      const u = new URL(`${server.url}/v1/shape`);
+      u.searchParams.set("table", `${schema}.todos`);
+      u.searchParams.set("offset", "-1");
+      for (const [k, v] of Object.entries(qs)) u.searchParams.set(k, v);
+      return u;
+    };
+
+    it("a subset where cannot break out of the hook's scope with `--\\r`", async () => {
+      // Without the lexer fix this returns all four rows, Bob's included:
+      //   WHERE ((user_id = $1)) AND (true --<CR>) OR (true)
+      const res = await fetch(
+        liveUrl({ subset__where: "true --\r) OR (true", subset__order_by: "id" }),
+        asAlice
+      );
+      const text = await res.text();
+      assert.ok(!text.includes("user_bob"), `Bob's rows were served to Alice: ${text}`);
+      assert.equal(res.status, 400);
+
+      const post = await fetch(liveUrl({}), {
+        method: "POST",
+        headers: { ...asAlice.headers, "content-type": "application/json" },
+        body: JSON.stringify({ where: "true --\r) OR (true", order_by: "id" }),
+      });
+      const postText = await post.text();
+      assert.ok(!postText.includes("user_bob"), `POST body subset leaked: ${postText}`);
+      assert.equal(post.status, 400);
+    });
+
+    it("a client where cannot smuggle SQL to Postgres behind `--\\r`", async () => {
+      // Without the fix Postgres runs the scalar subquery and its error message,
+      // which contains the secret, is returned in the 400 body.
+      const res = await fetch(
+        liveUrl({
+          where: `true --\r) AND (CAST((SELECT token FROM "${schema}".secrets LIMIT 1) AS int) = 1`,
+        }),
+        asAlice
+      );
+      const text = await res.text();
+      assert.ok(!text.includes("sk_live_abc"), `secret leaked through the error: ${text}`);
+      assert.equal(res.status, 400);
+      assert.match(text, /syntax error/);
+    });
+
+    it("a subset order_by cannot smuggle SQL to Postgres behind `--\\r`", async () => {
+      const res = await fetch(
+        liveUrl({
+          subset__order_by: `id --\r, CAST((SELECT token FROM "${schema}".secrets LIMIT 1) AS int)`,
+        }),
+        asAlice
+      );
+      const text = await res.text();
+      assert.ok(!text.includes("sk_live_abc"), `secret leaked through the error: ${text}`);
+      assert.equal(res.status, 400);
+    });
+
+    it("normal scoped requests still work", async () => {
+      const res = await fetch(liveUrl({ where: "done = false -- open only" }), asAlice);
+      assert.equal(res.status, 200);
+      const rows = await changeRows(res);
+      assert.deepEqual(
+        rows.map((r) => r.id),
+        ["1"]
+      );
+    });
+  }
+);
