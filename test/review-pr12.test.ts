@@ -314,6 +314,46 @@ describe("Auth hook: client-supplied filters cannot widen the hook's scope", () 
       await server.stop();
     }
   });
+
+  it("does not let a client filter or sort on columns the hook hid", async () => {
+    const server = await startMockServer(
+      defineAuth(async () => ({
+        andWhere: { sql: "user_id = $1", params: ["user_alice"] },
+        columns: ["id", "title"],
+      }))
+    );
+    try {
+      // `done` is hidden, yet filtering on it reveals its value row by row.
+      const res = await server.handler(
+        new Request(shapeUrl(server.url, { where: "done = true" }))
+      );
+      assert.equal(res.status, 400, "client where on a hidden column must be rejected");
+
+      const subset = await server.handler(
+        new Request(
+          shapeUrl(server.url, {
+            subset__where: "done = true",
+            subset__order_by: "id",
+          })
+        )
+      );
+      assert.equal(subset.status, 400, "subset where on a hidden column must be rejected");
+
+      const order = await server.handler(
+        new Request(shapeUrl(server.url, { subset__order_by: "done" }))
+      );
+      assert.equal(order.status, 400, "subset order_by on a hidden column must be rejected");
+
+      // Visible columns stay usable.
+      const ok = await server.handler(
+        new Request(shapeUrl(server.url, { where: "title LIKE 'Alice o%'" }))
+      );
+      assert.equal(ok.status, 200);
+      assert.deepEqual(await changeRows(ok), [{ id: "1", title: "Alice open" }]);
+    } finally {
+      await server.stop();
+    }
+  });
 });
 
 describe("Auth hook: unexpected return values fail closed", () => {
@@ -332,6 +372,8 @@ describe("Auth hook: unexpected return values fail closed", () => {
       const server = await startMockServer(
         (async () => value) as unknown as ElectricAuthConfig
       );
+      const origError = console.error;
+      console.error = () => {};
       try {
         const res = await server.handler(
           new Request(shapeUrl(server.url, {}))
@@ -343,6 +385,7 @@ describe("Auth hook: unexpected return values fail closed", () => {
         );
         assert.ok(!text.includes("user_bob"), "must not serve other users' rows");
       } finally {
+        console.error = origError;
         await server.stop();
       }
     });

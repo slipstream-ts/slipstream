@@ -32,6 +32,7 @@ import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   ControlMessage,
   LogMode,
+  RelationInfo,
   ReplicaMode,
   SerializedExpression,
   SerializedOrderByClause,
@@ -43,7 +44,11 @@ import type {
 import { compileWhereClause } from "../where/evaluator.ts";
 import { SqlSyntaxError } from "../where/lexer.ts";
 import { parseWhereClauseWithSubqueries } from "../where/parser.ts";
-import { validateSequentialParams } from "../where/subset.ts";
+import {
+  normalizeAndValidateSubset,
+  parseOrderBySql,
+  validateSequentialParams,
+} from "../where/subset.ts";
 import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
@@ -393,8 +398,18 @@ export function createElectricCoreHandler(
     }
 
     let extraAuthHeaders: Record<string, string> | undefined;
+    // Set when the hook restricted `columns` for a caller without the secret: the
+    // client-written filters that must then stay within those columns.
+    let hookColumnScope:
+      | {
+          columns: readonly string[];
+          clientWhere?: string;
+          clientParams?: Record<string, unknown>;
+        }
+      | undefined;
     if (normalizedAuth?.shape) {
       const clientWhere = parsedReq.definition.where;
+      const clientParams = parsedReq.definition.params;
       let authResult: ElectricAuthResult;
       try {
         authResult = await normalizedAuth.shape({
@@ -480,6 +495,18 @@ export function createElectricCoreHandler(
         authResult !== null &&
         typeof authResult === "object" &&
         "where" in authResult;
+      if (
+        !hasValidSecret &&
+        authResult !== null &&
+        typeof authResult === "object" &&
+        Array.isArray(authResult.columns)
+      ) {
+        hookColumnScope = {
+          columns: authResult.columns,
+          clientWhere: hookReplacedWhere ? undefined : clientWhere,
+          clientParams,
+        };
+      }
       if (clientWhere && !hookReplacedWhere && !hasValidSecret) {
         let clientSubqueries: number;
         try {
@@ -623,6 +650,34 @@ export function createElectricCoreHandler(
           );
         }
         return jsonErrorPlan(message, 400, sendCacheHeaders);
+      }
+    }
+
+    if (hookColumnScope) {
+      try {
+        const hidden = findHiddenColumnReference(
+          hookColumnScope.columns,
+          shape.currentRelation,
+          hookColumnScope.clientWhere,
+          hookColumnScope.clientParams,
+          parsedReq.subset
+        );
+        if (hidden) {
+          return validationErrorPlan(
+            hidden.field,
+            [`Column "${hidden.column}" is not available in this shape`],
+            sendCacheHeaders
+          );
+        }
+      } catch (err) {
+        if (err instanceof ShapeValidationError) {
+          return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+        }
+        return validationErrorPlan(
+          "where",
+          [err instanceof Error ? err.message : "Invalid WHERE clause"],
+          sendCacheHeaders
+        );
       }
     }
 
@@ -820,6 +875,50 @@ export function createElectricHttpHandler(
     });
     return planToWebResponse(plan);
   };
+}
+
+/**
+ * When the hook restricts `columns`, a filter or sort the client wrote on any
+ * other column still reveals that column: `where=salary > 100000` answers with
+ * exactly the rows it is true for. Returns the first such reference, or `null`.
+ * Primary key columns are always part of the shape, so they are always allowed.
+ */
+function findHiddenColumnReference(
+  hookColumns: readonly string[],
+  relation: RelationInfo,
+  clientWhere: string | undefined,
+  clientParams: Record<string, unknown> | undefined,
+  rawSubset: SubsetParams | undefined
+): { field: string; column: string } | null {
+  const visible = new Set<string>(hookColumns);
+  for (const col of relation.columns) {
+    if (col.isKey) visible.add(col.name);
+  }
+
+  if (clientWhere) {
+    const refs = compileWhereClause(clientWhere, clientParams).referencedColumns;
+    for (const col of refs) {
+      if (!visible.has(col)) return { field: "where", column: col };
+    }
+  }
+
+  if (rawSubset) {
+    const subset = normalizeAndValidateSubset(rawSubset);
+    if (subset.where) {
+      const refs = compileWhereClause(subset.where, subset.params).referencedColumns;
+      for (const col of refs) {
+        if (!visible.has(col)) return { field: "subset.where", column: col };
+      }
+    }
+    if (subset.orderBy) {
+      for (const item of parseOrderBySql(subset.orderBy)) {
+        if (!visible.has(item.column)) {
+          return { field: "subset.order_by", column: item.column };
+        }
+      }
+    }
+  }
+  return null;
 }
 
 /**
