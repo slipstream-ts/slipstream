@@ -13,8 +13,10 @@ import {
   type RunningElectricServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
+import { compileWhereClause } from "../src/where/evaluator.ts";
 import { SqlSyntaxError } from "../src/where/lexer.ts";
 import { parseWhereClause } from "../src/where/parser.ts";
+import type { RelationInfo } from "../src/types.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -226,6 +228,121 @@ describe(
       } finally {
         await admin.query(`DROP TABLE IF EXISTS "${members}"`).catch(() => {});
         await admin.query(`DROP TABLE IF EXISTS "${teams}"`).catch(() => {});
+      }
+    });
+  }
+);
+
+describe("PR #23 review: WHERE expression depth is bounded for every construct", () => {
+  const rel: RelationInfo = {
+    oid: 9302,
+    schema: "public",
+    table: "items",
+    replicaIdentity: "d",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0 },
+      { name: "org", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+    ],
+  };
+
+  // Each of these builds one AST level per repetition without nesting any
+  // parentheses, so the nesting limit on `(`, NOT and subqueries never sees them.
+  const chains: Record<string, string> = {
+    "cast chain": "org" + "::int4".repeat(5000) + " > 0",
+    "unary minus chain": "- ".repeat(5000) + "org < 0",
+    "unary plus chain": "+ ".repeat(5000) + "org > 0",
+    "IS NULL chain": "org" + " IS NULL".repeat(5000),
+    "OR chain": "org = 1" + " OR org = 1".repeat(5000),
+    "AND chain": "org = 1" + " AND org = 1".repeat(5000),
+    "arithmetic chain": "org" + " + 1".repeat(5000) + " > 0",
+    "concat chain": "org" + " || 'x'".repeat(5000) + " = 'y'",
+    "comparison chain": "org" + " = 1".repeat(5000),
+    "LIKE chain": "org" + " LIKE 'a'".repeat(5000),
+    "IN chain": "org" + " IN (1)".repeat(5000),
+    "BETWEEN chain": "org" + " BETWEEN 0 AND 5".repeat(5000),
+  };
+
+  for (const [name, where] of Object.entries(chains)) {
+    it(`rejects a ${name} with SqlSyntaxError instead of overflowing the stack later`, () => {
+      assert.throws(() => parseWhereClause(where), SqlSyntaxError);
+    });
+  }
+
+  it("still accepts long but reasonable OR / AND lists and evaluates them", () => {
+    const or = compileWhereClause(
+      Array.from({ length: 400 }, (_, i) => `org = ${i}`).join(" OR ")
+    );
+    assert.equal(or.evaluate({ id: "1", org: "399" }, rel), true);
+    assert.equal(or.evaluate({ id: "1", org: "400" }, rel), false);
+
+    const and = compileWhereClause(
+      Array.from({ length: 400 }, (_, i) => `org != ${i}`).join(" AND ")
+    );
+    assert.equal(and.evaluate({ id: "1", org: "400" }, rel), true);
+    assert.equal(and.evaluate({ id: "1", org: "7" }, rel), false);
+  });
+});
+
+describe(
+  "PR #23 review: a deep WHERE clause cannot take the server down (live PostgreSQL)",
+  { skip: !pgAvailable },
+  () => {
+    const runTag = Date.now().toString(36);
+    const table = `rv23_deep_${runTag}`;
+    const slotName = `rv23_deep_slot_${runTag}`;
+    const pubName = `rv23_deep_pub_${runTag}`;
+    let admin: PostgresWireClient;
+    let electric: RunningElectricServer;
+
+    before(async () => {
+      admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await admin.connect();
+      await admin.query(
+        `CREATE TABLE "${table}" (id INT PRIMARY KEY, org INT);
+         INSERT INTO "${table}" VALUES (1, 1), (2, 2)`
+      );
+      electric = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: LIVE_PG_URL,
+        slotName,
+        publicationName: pubName,
+      });
+    });
+
+    after(async () => {
+      await electric?.stop();
+      if (admin) {
+        await admin.query(`DROP TABLE IF EXISTS "${table}"`).catch(() => {});
+        await admin
+          .query(`SELECT pg_drop_replication_slot('${slotName}')`)
+          .catch(() => {});
+        await admin
+          .query(`DROP PUBLICATION IF EXISTS "${pubName}"`)
+          .catch(() => {});
+        await admin.close().catch(() => {});
+      }
+    });
+
+    it("answers 400 to a 9 KB cast chain instead of overflowing the stack in the snapshot callback", async () => {
+      // PostgreSQL accepts this, so before the fix the rows came back and the
+      // evaluator overflowed the stack inside the snapshot batch callback. That
+      // rejection was unhandled, which ends a Node process.
+      const unhandled: unknown[] = [];
+      const onUnhandled = (err: unknown) => unhandled.push(err);
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        const res = await getShape(electric, {
+          table,
+          offset: "-1",
+          where: "org" + "::int4".repeat(1500) + " > 0",
+        });
+        await new Promise((r) => setTimeout(r, 200));
+        assert.equal(res.status, 400, res.body);
+        assert.match(res.body, /maximum depth/);
+        assert.deepEqual(unhandled, []);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
       }
     });
   }

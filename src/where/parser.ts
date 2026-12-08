@@ -132,6 +132,81 @@ export type WhereAst =
 const MAX_PARSE_DEPTH = 64;
 const MAX_SUBQUERY_DEPTH = 8;
 
+/**
+ * Maximum height of a parsed expression tree.
+ *
+ * `MAX_PARSE_DEPTH` only limits constructs that recurse in the parser (`(`, NOT,
+ * unary signs, function arguments). Left-associative and postfix constructs are
+ * built in loops, one tree level per repetition and no recursion:
+ * `a OR b OR ...`, `x + 1 + 1 ...`, `x::int::int ...`, `x IS NULL IS NULL ...`.
+ * The evaluator and the other tree walkers recurse once per level, and they
+ * overflow the stack at a height of roughly 1,100 to 1,400. That happens long
+ * after parsing, in places where an exception is not a 400 response (for example
+ * the snapshot batch callback). So the height is limited here, for every
+ * construct, well below that point.
+ */
+const MAX_AST_DEPTH = 512;
+
+function pushAstChildren(node: WhereAst, out: WhereAst[]): void {
+  switch (node.kind) {
+    case "literal":
+    case "param":
+    case "column":
+      return;
+    case "row_tuple":
+    case "array":
+      for (const el of node.elements) out.push(el);
+      return;
+    case "unary":
+    case "is":
+    case "cast":
+      out.push(node.expr);
+      return;
+    case "binary":
+    case "is_distinct":
+    case "quantified":
+      out.push(node.left, node.right);
+      return;
+    case "in":
+      out.push(node.expr);
+      for (const item of node.list) out.push(item);
+      return;
+    case "in_subquery":
+      out.push(node.expr);
+      if (node.subquery.whereAst) out.push(node.subquery.whereAst);
+      return;
+    case "between":
+      out.push(node.expr, node.low, node.high);
+      return;
+    case "like":
+      out.push(node.expr, node.pattern);
+      return;
+    case "call":
+      for (const arg of node.args) out.push(arg);
+      return;
+  }
+}
+
+/**
+ * Throws `SqlSyntaxError` when the tree is higher than `MAX_AST_DEPTH`.
+ * Walks the tree level by level, without recursion.
+ */
+function assertAstDepthWithinLimit(root: WhereAst): void {
+  let level: WhereAst[] = [root];
+  let depth = 0;
+  while (level.length > 0) {
+    if (++depth > MAX_AST_DEPTH) {
+      throw new SqlSyntaxError(
+        `expression nesting exceeds maximum depth of ${MAX_AST_DEPTH}`,
+        0
+      );
+    }
+    const next: WhereAst[] = [];
+    for (const node of level) pushAstChildren(node, next);
+    level = next;
+  }
+}
+
 class Parser {
   private readonly rawSql: string;
   private readonly tokens: Token[];
@@ -204,6 +279,7 @@ class Parser {
         trailing.position
       );
     }
+    assertAstDepthWithinLimit(expr);
     return expr;
   }
 
