@@ -64,6 +64,11 @@ export interface ShapeManagerOptions {
   /** Maximum number of active shapes to retain; oldest unused shapes are evicted LRU (optional; disabled when unset or <= 0) */
   maxShapes?: number;
   onShapeError?: (handle: string, error: Error) => void;
+  /**
+   * When true, the constructor does not re-register rehydrated shapes with the
+   * publication; the caller awaits `restorePublication()` instead.
+   */
+  deferPublicationRestore?: boolean;
 }
 
 export class ShapeManager {
@@ -78,6 +83,7 @@ export class ShapeManager {
   private readonly shapeTtlMs: number;
   private readonly maxShapes: number;
   private readonly onShapeError?: (handle: string, error: Error) => void;
+  private readonly deferPublicationRestore: boolean;
 
   public readonly partitions = new PartitionRegistry();
 
@@ -109,6 +115,7 @@ export class ShapeManager {
     this.store = options.store;
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
+    this.deferPublicationRestore = options.deferPublicationRestore === true;
     this.chunkBytesThreshold = options.chunkBytesThreshold;
     this.snapshotBatchSize = options.snapshotBatchSize ?? 2000;
     this.stackId = options.stackId ?? "electric-ts";
@@ -246,6 +253,8 @@ export class ShapeManager {
   }
 
   private rehydratePersistedShapes(): void {
+    const restoredInstances: ShapeInstance[] = [];
+
     for (const handle of this.store.listHandles()) {
       const meta = this.store.getShapeMeta(handle);
       if (!meta || !meta.relation) continue;
@@ -272,11 +281,217 @@ export class ShapeManager {
         this.byHandle.set(handle, instance);
         this.activeByShapeKey.set(meta.shapeKey, instance);
         this.touchShape(handle);
+        restoredInstances.push(instance);
       } else {
         // Incomplete snapshot left over from a crash — clean it up so next request re-snapshots cleanly
         this.store.deleteShape(handle);
       }
     }
+
+    // Second pass: re-seed subquery dependency value sets & live projection subscribers,
+    // evicting any outer subquery shape whose inner dependency shape is missing from storage (#4493).
+    const wiredHandles = new Set<string>();
+    const failedHandles = new Set<string>();
+
+    const evictOrphanedRehydratedShape = (inst: ShapeInstance): void => {
+      failedHandles.add(inst.handle);
+      const tk = `${inst.definition.schema}.${inst.definition.table}`;
+      // Also drops the row-membership index, routing metadata and LRU entry that the
+      // first pass set up (#19, #22).
+      this.discardUnregisteredShape(inst, this.tableRouters.get(tk));
+      this.byHandle.delete(inst.handle);
+      this.lastAccessedAt.delete(inst.handle);
+      if (this.activeByShapeKey.get(inst.shapeKey) === inst) {
+        this.activeByShapeKey.delete(inst.shapeKey);
+      }
+      this.store.deleteShape(inst.handle);
+    };
+
+    const ensureRehydratedDependencies = (
+      inst: ShapeInstance,
+      visiting: Set<string>
+    ): boolean => {
+      if (!inst.whereFilter || inst.whereFilter.subqueries.length === 0) {
+        return true;
+      }
+      if (wiredHandles.has(inst.handle)) {
+        return true;
+      }
+      if (failedHandles.has(inst.handle) || visiting.has(inst.handle)) {
+        return false;
+      }
+
+      visiting.add(inst.handle);
+      const depShapes: Array<{
+        depIndex: number;
+        columns: string[];
+        shape: ShapeInstance;
+      }> = [];
+
+      for (let idx = 0; idx < inst.whereFilter.subqueries.length; idx++) {
+        const sub = inst.whereFilter.subqueries[idx]!;
+        const depDef: ShapeDefinition = {
+          schema: sub.schema ?? inst.definition.schema,
+          table: sub.table,
+          where: sub.whereSql,
+          replica: "full",
+        };
+        const depShape = this.activeByShapeKey.get(computeShapeKey(depDef));
+        if (!depShape || !ensureRehydratedDependencies(depShape, visiting)) {
+          visiting.delete(inst.handle);
+          evictOrphanedRehydratedShape(inst);
+          return false;
+        }
+        depShapes.push({
+          depIndex: idx,
+          columns: sub.columns,
+          shape: depShape,
+        });
+      }
+
+      visiting.delete(inst.handle);
+
+      for (const dep of depShapes) {
+        const initialSet = dep.shape.computeProjectedValueSet(dep.columns);
+        inst.setSubqueryDependencyState(
+          dep.depIndex,
+          dep.shape.handle,
+          initialSet
+        );
+      }
+      this.wireRehydratedSubquerySubscribers(inst, depShapes);
+      wiredHandles.add(inst.handle);
+      return true;
+    };
+
+    for (const inst of restoredInstances) {
+      if (!failedHandles.has(inst.handle)) {
+        ensureRehydratedDependencies(inst, new Set());
+      }
+    }
+
+    // Re-register surviving restored shapes with PublicationManager so reference counts persist across restarts.
+    // The server defers this to `restorePublication()`, which it awaits before replication
+    // starts and which first invalidates shapes whose table dropped out of the publication.
+    if (this.publicationManager && !this.deferPublicationRestore) {
+      const pubEntries: Array<{
+        handle: string;
+        relations: Array<{ oid: number; schema: string; table: string }>;
+      }> = [];
+      for (const inst of restoredInstances) {
+        if (failedHandles.has(inst.handle)) continue;
+        const rel = inst.currentRelation;
+        if (!rel) continue;
+        pubEntries.push({
+          handle: inst.handle,
+          relations: [{ oid: rel.oid, schema: rel.schema, table: rel.table }],
+        });
+        if (rel.children && rel.children.length > 0) {
+          for (const child of rel.children) {
+            if (child.oid !== undefined) {
+              pubEntries.push({
+                handle: `${inst.handle}:part:${child.schema}.${child.table}`,
+                relations: [
+                  { oid: child.oid, schema: child.schema, table: child.table },
+                ],
+              });
+            }
+          }
+        }
+      }
+      if (pubEntries.length > 0) {
+        void this.publicationManager.restoreShapes(pubEntries).catch(() => {});
+      }
+    }
+  }
+
+  private wireRehydratedSubquerySubscribers(
+    instance: ShapeInstance,
+    depShapes: Array<{
+      depIndex: number;
+      columns: string[];
+      shape: ShapeInstance;
+    }>
+  ): void {
+    const unsubs: Array<() => void> = [];
+    for (const dep of depShapes) {
+      let depChildren = this.dependentChildren.get(dep.shape.handle);
+      if (!depChildren) {
+        depChildren = new Set();
+        this.dependentChildren.set(dep.shape.handle, depChildren);
+      }
+      depChildren.add(instance);
+
+      const unsub = dep.shape.subscribeProjectedValues(
+        dep.columns,
+        async (added, removed, txContext, currentSet) => {
+          if (instance.isInvalidated) return;
+          try {
+            const polarity =
+              instance.subqueryPlan?.dependencyPolarities.get(dep.depIndex) ??
+              "positive";
+            const updatedSet = new Set(currentSet);
+
+            if (polarity === "positive") {
+              if (removed.size > 0) {
+                await instance.applySubqueryMoveOut({
+                  dependencyIndex: dep.depIndex,
+                  depHandle: dep.shape.handle,
+                  polarity: "positive",
+                  changedValues: removed,
+                  updatedDependencySet: updatedSet,
+                  txContext,
+                });
+              }
+              if (added.size > 0) {
+                const moveInData = await this.queryMoveInCandidates(
+                  instance,
+                  dep.depIndex,
+                  added
+                );
+                await instance.applySubqueryMoveIn({
+                  dependencyIndex: dep.depIndex,
+                  updatedDependencySet: updatedSet,
+                  candidateRows: moveInData.rows,
+                  pgSnapshot: moveInData.pgSnapshot,
+                  txContext,
+                });
+              }
+            } else {
+              if (added.size > 0) {
+                await instance.applySubqueryMoveOut({
+                  dependencyIndex: dep.depIndex,
+                  depHandle: dep.shape.handle,
+                  polarity: "negated",
+                  changedValues: added,
+                  updatedDependencySet: updatedSet,
+                  txContext,
+                });
+              }
+              if (removed.size > 0) {
+                const moveInData = await this.queryMoveInCandidates(
+                  instance,
+                  dep.depIndex,
+                  removed,
+                  true
+                );
+                await instance.applySubqueryMoveIn({
+                  dependencyIndex: dep.depIndex,
+                  updatedDependencySet: updatedSet,
+                  candidateRows: moveInData.rows,
+                  pgSnapshot: moveInData.pgSnapshot,
+                  txContext,
+                });
+              }
+            }
+          } catch (err) {
+            this.isolateShapeError(instance, err);
+          }
+        }
+      );
+      unsubs.push(unsub);
+    }
+    this.dependencyUnsubscribers.set(instance.handle, unsubs);
   }
 
   private ensureRoutingMeta(instance: ShapeInstance): ShapeRoutingMeta {

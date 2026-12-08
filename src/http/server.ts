@@ -224,6 +224,7 @@ export async function startElectricServer(
     shapeTtlMs,
     maxShapes,
     onShapeError: config.onShapeError,
+    deferPublicationRestore: true,
   });
 
   // Re-register rehydrated shapes before replication starts, so the publication keeps
