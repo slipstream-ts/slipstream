@@ -1,241 +1,229 @@
 # electric-ts
 
-Zero-dependency **TypeScript + Node.js 24** implementation of the **ElectricSQL v1** Postgres-to-Shape sync engine (`100%` passing against all 699 `@electric-sql/client` tests).
+A Postgres sync engine in one Node.js process.
 
-Connects directly to PostgreSQL logical replication (`wal_level = logical`) over TCP/TLS and streams real-time `/v1/shape` logs over **native HTTP/2 (`h2` + `h2c`) and HTTP/1.1** backed by built-in `node:sqlite` — no Elixir, no Docker, and no Nginx required.
+`electric-ts` is a TypeScript reimplementation of the [ElectricSQL](https://github.com/electric-sql/electric) v1 sync service. It reads changes from your Postgres over logical replication and serves them to clients over the same HTTP API as Electric (`GET /v1/shape`), so the official [`@electric-sql/client`](https://www.npmjs.com/package/@electric-sql/client) and [TanStack DB](https://tanstack.com/db) work against it unchanged.
 
----
+- **Bring your own Postgres.** Point it at a database you already run: self-hosted, RDS, Neon, Supabase, Crunchy. It needs `wal_level = logical` and nothing else installed in the database.
+- **One process, no dependencies.** `node src/cli.ts`. No build step, no Docker, no Elixir runtime, and `package.json` has zero runtime dependencies. Shape logs are stored in SQLite through Node's built-in `node:sqlite`.
+- **Protocol-compatible.** Passes all 699 tests of the unmodified upstream `@electric-sql/client` 1.5.28 test suite.
+- **Small.** Runs on a 512 MB machine. See [what we measured](#how-it-performs).
 
-## Local Quick Start
+> **Status: early (v0.1.0).** The protocol surface is well covered by tests, but this code has not run in production for long and has not yet been smoke-tested against every hosted Postgres. Read [Limitations](docs/limitations.md) before you depend on it. `electric-ts` is an independent project and is not affiliated with or endorsed by Electric DB Inc. or Databricks.
 
-Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because `electric-ts` runs its `.ts` files directly and uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
+## What it does, and what it does not
+
+You define a **shape**: one table, an optional `WHERE` filter and an optional column list. A client that subscribes to a shape gets:
+
+1. a snapshot of the rows that match right now, then
+2. a log of every insert, update and delete to those rows, delivered live over long-polling or SSE, and
+3. the ability to disconnect and resume from its last offset without starting over.
+
+That makes it "realtime plus a resumable change log" for a subset of your database. It is worth being precise about what that is not:
+
+- **Sync is one way, from Postgres to clients.** Writes go through your own API to Postgres, and come back to every client through the shape. There is no client-to-server write path and no conflict resolution here.
+- **A shape is a partial, read-only view,** not a full mirror of your database on the device. What the client keeps between sessions is up to the client library.
+- **One table per shape.** You can filter by another table with a subquery (`WHERE project_id IN (SELECT ...)`), but related rows come from a second shape and are joined in the client.
+
+## Why it exists
+
+On August 11, 2026, Electric [announced it is joining Databricks](https://electric.ax/blog/2026/08/11/electric-joining-databricks) and that Electric Cloud is winding down: cloud users need to self-host or move to another provider. The sync engine itself stays open source.
+
+Self-hosting upstream Electric means running an Elixir service in a container. `electric-ts` is another way to self-host the same protocol:
+
+- it runs anywhere Node 24 runs, including a $5 VPS, with a systemd unit and nothing else,
+- it is about 22,000 lines of TypeScript that you can read and debug with the tools you already use,
+- it has an [in-process auth hook](docs/auth.md) and a [built-in dashboard](#dashboard), so a small deployment does not need a separate proxy service in front of it.
+
+There is no lock-in in either direction. Your data stays in your Postgres, and the clients are the upstream open-source ones, so you can move between `electric-ts` and upstream Electric by changing a URL.
+
+If you are choosing between this and a hosted platform such as Supabase, Firebase or Convex: those bundle sync or realtime with their own database, auth and hosting. `electric-ts` is only the sync layer, and it sits on top of the Postgres you already have. It is a good fit when you want live queries in the client without moving your data or your backend, and a poor fit when you want a complete backend in a box.
+
+## Quickstart
+
+You need [Node.js 24+](https://nodejs.org) and a Postgres with `wal_level = logical`.
 
 ```bash
+git clone https://github.com/WattsBros/electric-ts.git
+cd electric-ts
+
 DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
-ELECTRIC_INSECURE="true" \
+ELECTRIC_INSECURE=true \
 npm start
 ```
 
-### Local Development & HTTP/2 (Avoiding the Browser 6-Shape Limit)
-
-Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per origin** across all open tabs. Because every live shape holds open a long-poll or SSE connection, subscribing to 7+ shapes (or opening 2–3 tabs) stalls requests.
-
-`electric-ts` runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), which multiplexes hundreds of shape streams onto a single TCP connection—but **browsers only enable HTTP/2 over `https://`**:
-
-1. **Connecting directly to `electric-ts` (e.g. with `electric.auth.ts` in-process auth — no Caddy needed):**
-   Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start `electric-ts` with `--https` (`ELECTRIC_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
-   ```bash
-   mkcert -install && mkcert localhost
-   DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
-   ELECTRIC_HTTPS="true" \
-   npm start
-   ```
-
-2. **Proxying shapes through Next.js or another HTTP/1.1 dev server (without `electric.auth.ts`):**
-   If you proxy `/api/shape` through a framework dev server that only speaks HTTP/1.1 in local dev—such as **`next dev`** (even `next dev --experimental-https` still uses HTTP/1.1)—6 open shapes on `localhost:3000` will freeze page loads, Server Actions, and hot reload. Run [**Caddy**](https://caddyserver.com/) in front of your dev server so the browser talks HTTP/2 (`https://`) to Caddy while Caddy forwards HTTP/1.1 + HMR WebSockets to your app:
-   ```bash
-   caddy reverse-proxy --from https://localhost:3001 --to http://localhost:3000
-   ```
-   *(Only needed for local HTTP/1.1 dev servers—in production, Railway, Fly.io, Render, Vercel, and Cloudflare terminate TLS + HTTP/2 automatically at the edge.)*
-
----
-
-## Deploy (Always-On Single Replica)
-
-PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`):
+`ELECTRIC_INSECURE=true` turns the secret check off, which is only for local development. Then, with a table called `todos` in that database:
 
 ```bash
-npm run deploy          # Interactive deployer (Railway, Fly.io, Render, or VPS)
+curl -i "http://localhost:3000/v1/shape?table=todos&offset=-1"
 ```
 
-### 1. Railway (~$1.50–$3/mo usage, covered by $5 Hobby credit)
-Runs `node src/cli.ts` natively via `railway.json` (zero Docker):
-```bash
-npx @railway/cli init --name electric-ts
-DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:railway
+The full walkthrough, including how to enable logical replication and a first client, is in [docs/quickstart.md](docs/quickstart.md).
+
+## Demo app
+
+<!-- demo-app:start -->
+A runnable demo app is being added to this repository. This section will link to it and show how to start it.
+<!-- demo-app:end -->
+
+## Use it from your app
+
+With the official client:
+
+```ts
+import { ShapeStream, Shape } from "@electric-sql/client";
+
+const stream = new ShapeStream({
+  url: "http://localhost:3000/v1/shape",
+  params: { table: "todos", where: "done = $1", params: { 1: "false" } },
+});
+const shape = new Shape(stream);
+
+shape.subscribe(({ rows }) => console.log(rows));
 ```
 
-### 2. Fly.io (~$4.14/mo — 512 MB Machine + 3 GB NVMe)
-Configured in `fly.toml` (`auto_stop_machines = "off"`, `min_machines_running = 1`):
-```bash
-DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:fly
+With TanStack DB:
+
+```ts
+import { createCollection } from "@tanstack/react-db";
+import { electricCollectionOptions } from "@tanstack/electric-db-collection";
+
+export const todos = createCollection(
+  electricCollectionOptions({
+    id: "todos",
+    shapeOptions: { url: "http://localhost:3000/v1/shape", params: { table: "todos" } },
+    getKey: (row) => row.id,
+  })
+);
 ```
 
-### 3. Render (~$7.75/mo — Starter Always-On + 3 GB Disk)
-1. Push this repo to GitHub.
-2. Go to **Render Dashboard → Blueprints → New Blueprint Instance** and select the repo (`render.yaml` auto-configures the `/data` disk and `ELECTRIC_SECRET`; just paste `DATABASE_URL`).
+Writes are ordinary requests to your own backend. See [docs/quickstart.md](docs/quickstart.md#5-writes) for the pattern that makes optimistic updates line up with the sync stream.
 
-### 4. Linux VPS — Hetzner / DigitalOcean (~$4–$6/mo)
+## Compatibility
+
+| | Version | How it is checked |
+| :--- | :--- | :--- |
+| `@electric-sql/client` | 1.5.28 | The unmodified upstream Vitest suite (699 tests) runs against a live `electric-ts` server: `npm run test:upstream`. |
+| `@tanstack/electric-db-collection` | 1.0.0-rc.1.7 | Checked by hand: eager and on-demand sync modes, live queries, and `awaitTxId`. Not yet part of CI. |
+| Postgres | 16 and 17 | Local runs use 16, CI uses 17. Hosted providers are not yet smoke-tested ([#4](https://github.com/WattsBros/electric-ts/issues/4)). |
+| Runtime | Node.js 24+ | Default and CI target. The same test suite also passes on Bun 1.4. |
+
+Details, including the HTTP API surface and how to move over from Electric Cloud or a self-hosted Electric, are in [docs/compatibility.md](docs/compatibility.md).
+
+## Auth
+
+Three modes, pick one:
+
+- **`ELECTRIC_SECRET`**: a shared secret, sent as `Authorization: Bearer ...` or `?secret=...`. Keep it on your server and proxy shape requests through your backend, exactly as with upstream Electric.
+- **`electric.auth.ts`**: a file in the project root that verifies the user's token and scopes each shape (for example, adds `user_id = $1`). Browsers can then talk to `electric-ts` directly, with no proxy.
+- **`ELECTRIC_INSECURE=true`**: no secret is required. Local development only.
+
+See [docs/auth.md](docs/auth.md).
+
+## Dashboard
+
+When `ELECTRIC_SECRET` is set, `/dashboard` shows replication status and lag, the replication slot and publication, memory and event-loop lag, connected clients, SQLite size, and every shape with its row and log counts.
+
+![The electric-ts dashboard](docs/dashboard/dashboard-light.png)
+
+## Configuration
+
+Everything is configured with environment variables (a `.env` file in the working directory is loaded automatically). The ones most deployments set:
+
+| Variable | Default | |
+| :--- | :--- | :--- |
+| `DATABASE_URL` | required | Direct (not pooled) Postgres connection string. `?sslmode=require` is supported. |
+| `ELECTRIC_SECRET` | required unless an auth file or `ELECTRIC_INSECURE` is used | Shared secret for the HTTP API and the dashboard. |
+| `ELECTRIC_STORAGE_DIR` | `/data` if writable, else `./data` | Where `shapes.sqlite` lives. Put it on a persistent disk. |
+| `PORT` | `3000` | HTTP port. |
+
+The full list is in [docs/configuration.md](docs/configuration.md).
+
+## Deploying
+
+Run **exactly one** always-on instance with a persistent disk. A Postgres replication slot has one consumer, so `electric-ts` does not scale horizontally and must not scale to zero.
+
+On a Linux VPS:
+
 ```bash
-sudo git clone https://github.com/<you>/electric-ts.git /opt/electric-ts
+sudo git clone https://github.com/WattsBros/electric-ts.git /opt/electric-ts
 sudo mkdir -p /var/lib/electric-ts
-sudo tee /etc/electric-ts.env >/dev/null <<EOF
-DATABASE_URL="postgres://user:pass@host/db?sslmode=require"
-ELECTRIC_SECRET="$(openssl rand -hex 32)"
-EOF
+printf 'DATABASE_URL="postgres://user:pass@host:5432/db?sslmode=require"\nELECTRIC_SECRET="%s"\n' "$(openssl rand -hex 32)" \
+  | sudo tee /etc/electric-ts.env >/dev/null
+sudo chmod 600 /etc/electric-ts.env
 sudo cp /opt/electric-ts/deploy/electric-ts.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 ```
 
----
+[docs/deploying.md](docs/deploying.md) covers the VPS setup step by step (Node install, TLS, upgrades, what to monitor) and has configs for Railway, Fly.io and Render. [docs/deploy-tuning.md](docs/deploy-tuning.md) covers Postgres settings and 256–512 MB machines.
 
-## In-Process Auth & Row Scoping (`electric.auth.ts`)
+## Limitations
 
-Normally with ElectricSQL, you have to deploy a separate backend API proxy to verify user tokens and inject row-level `where` filters before forwarding requests to Electric.
+The short version. The full list, with workarounds, is in [docs/limitations.md](docs/limitations.md).
 
-With `electric-ts`, you can skip the extra server and drop an optional **`electric.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
-- **Auto-discovered on boot** (or specify a path via `ELECTRIC_AUTH=./path/to/auth.ts` or `electric-ts --auth ./path/to/auth.ts`; set `ELECTRIC_AUTH=false` to disable).
-- **`ELECTRIC_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
-- **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `ELECTRIC_SECRET` or `onDelete` allows them.
+- **Single replica.** One instance per replication slot. No horizontal scaling and no hot standby.
+- **One-way sync.** Postgres to clients only. Writes go through your API.
+- **One table per shape.** Subqueries can filter by other tables. Joins across tables are not supported.
+- **Text ordering needs the `"C"` collation.** A `WHERE` clause that orders text (`<`, `>`, `BETWEEN`) on a column with any other collation is rejected with a `400`, because `electric-ts` cannot reproduce that ordering. Equality, `LIKE` and `IN` on text are fine.
+- **Date, time, interval, uuid, enum and jsonb values are compared as text** in `WHERE` clauses. Write literals in Postgres's canonical output form (`'2026-01-01'`, not `'Jan 1 2026'`), and avoid JSONB operators.
+- **Fewer SQL functions and operators** than upstream Electric in `WHERE` clauses.
+- **No metrics or tracing export** (Prometheus, OpenTelemetry) yet. There is a dashboard and a JSON stats endpoint.
 
-### 1. Server: `electric.auth.ts` (e.g. with Clerk)
+## How it compares with upstream Electric
 
-Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-auth`, etc.) and export `defineAuth(...)`:
-
-```ts
-// electric.auth.ts
-import { verifyToken } from "@clerk/backend";
-import { defineAuth } from "./src/index.ts";
-
-export default defineAuth(async ({ request, shape }) => {
-  const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-  if (!token) return Response.json({ error: "Missing token" }, { status: 401 });
-
-  const session = await verifyToken(token, {
-    secretKey: process.env.CLERK_SECRET_KEY!,
-  }).catch(() => null);
-  if (!session?.sub) return Response.json({ error: "Invalid token" }, { status: 401 });
-
-  if (shape.table === "todos") {
-    return {
-      // Appends `(client_where) AND (user_id = $N)` and shifts $1..$n automatically
-      andWhere: { sql: "user_id = $1", params: [session.sub] },
-      // Optional: restrict visible columns (PK columns are always preserved)
-      columns: ["id", "user_id", "title", "done"],
-    };
-  }
-
-  return Response.json({ error: "Forbidden table" }, { status: 403 });
-});
-```
-
-### 2. Client: Connect `@electric-sql/client` Directly
-
-Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL with a dynamic `Authorization` header:
-
-```ts
-import { ShapeStream } from "@electric-sql/client";
-
-const stream = new ShapeStream({
-  url: "https://your-electric-ts.up.railway.app/v1/shape",
-  params: {
-    table: "todos",
-    where: "done = $1",   // Optional client filter — safely ANDed with auth's `andWhere`
-    params: { "1": "false" },
-  },
-  headers: {
-    Authorization: async () => `Bearer ${await window.Clerk.session.getToken()}`,
-  },
-});
-```
-
-### 3. Auth Return Values & Lifecycle Hooks
-
-Your `shape(ctx)` function receives `{ request, url, method, shape, subset, hasValidSecret }` and can return:
-- **`Response`** — custom HTTP response (e.g. `401` / `403` / `429`), with CORS headers added automatically if omitted.
-- **`false`** — shorthand for `403 Forbidden`.
-- **`void` / `true`** — allow the client's requested shape unchanged.
-- **`{ schema?, table?, where?, params?, andWhere?, columns?, replica?, cache?, headers? }`** — rewrite or scope the shape before `ShapeManager` resolves it:
-  - Use **`andWhere: { sql, params }`** to enforce a tenant filter while still letting the client pass its own `where` filter.
-  - Use **`where` + `params`** to ignore and replace any client-supplied `where` clause completely.
-  - Use **`cache: "public"`** for public/shared tables to emit upstream Electric's CDN-friendly `Cache-Control: public, max-age=..., stale-while-revalidate=...` headers (defaults to `"private"`).
-
-Need custom HTTP routes (e.g. webhooks) or custom `DELETE /v1/shape` auth? Pass a config object to `defineAuth`:
-
-```ts
-export default defineAuth({
-  async onRequest(request) {
-    if (new URL(request.url).pathname === "/v1/whoami") {
-      return Response.json({ ok: true });
-    }
-  },
-  async shape({ request, shape }) {
-    // ...authorize & scope GET / POST /v1/shape
-  },
-  async onDelete({ request, handle, shape, hasValidSecret }) {
-    return hasValidSecret; // Return true to allow DELETE /v1/shape, false for 403
-  },
-});
-```
-
----
-
-## Environment Variables
-
-| Variable | Default | Description |
+| | Upstream Electric | electric-ts |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
-| `ELECTRIC_AUTH` | `electric.auth.ts` | Optional path to in-process auth/scoping module |
-| `ELECTRIC_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
-| `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
-| `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
-| `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
-| `PORT` | `3000` | HTTP/HTTPS listen port |
-| `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
-| `ELECTRIC_TLS_CERT` | *(unset)* | Explicit path to TLS certificate PEM file (enables HTTPS + HTTP/2) |
-| `ELECTRIC_TLS_KEY` | *(unset)* | Explicit path to TLS private key PEM file |
-| `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
-| `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
-| `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
-| `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
-| `ELECTRIC_SQLITE_CACHE_MB` | auto: 5% of RAM, 8–128 | SQLite page cache size |
-| `ELECTRIC_SQLITE_MMAP_MB` | auto: 15% of RAM, 32–512 | SQLite memory-mapped I/O window (`0` disables) |
-| `ELECTRIC_DASHBOARD` | on when `ELECTRIC_SECRET` is set | `false` turns the built-in `/dashboard` off; `true` serves it even without a secret (local dev only) |
+| Client protocol | The reference | Same HTTP API. Passes the upstream client test suite. |
+| Runtime | Elixir service in a Docker image | Node.js 24, run from source |
+| Runtime dependencies | The BEAM and its libraries | None |
+| Shape log storage | Custom file storage | SQLite (`node:sqlite`) |
+| Auth | Shared secret, plus a proxy you write | Shared secret, or an in-process `electric.auth.ts` |
+| Observability | OpenTelemetry, Prometheus, StatsD | Built-in dashboard and JSON stats |
+| `WHERE` support | Wider set of types and operators | Narrower. See [limitations](docs/limitations.md#where-clauses) |
+| Maturity | In production for years | New |
 
-Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
+Upstream Electric is the more complete and more proven system. Choose `electric-ts` when its smaller operational footprint matters more to you than that. The detailed comparison is in [docs/comparison.md](docs/comparison.md).
 
----
+## How it performs
 
-## Dashboard
+One data point, so that "small" has a number attached. On a 4-core cloud VM, with Postgres on the same machine, `npm run load` (400 HTTP clients on 200 filtered shapes over a 20,000-row table, 100 transactions per second of 3 rows each, for 60 seconds) gave:
 
-Open `http://<host>:3000/dashboard` and enter `ELECTRIC_SECRET` (or open `/dashboard?secret=...` once; the page moves it into tab storage and strips it from the URL). It shows replication status, LSN and WAL ingest rate, slot lag and retained WAL, publication tables and their replica identity, memory, event-loop lag, live long-poll/SSE clients, SQLite file and WAL size, and every shape with row/log/chunk counts plus Compact and Delete actions. No external assets; data comes from `GET /dashboard/api/stats` and `GET /dashboard/api/postgres`, which need the secret as a Bearer header.
+| | |
+| :--- | ---: |
+| Initial sync of all 400 clients | 1.1 s |
+| Commit-to-client latency, p50 / p95 / p99 | 2 / 3 / 8 ms |
+| Server memory (RSS), peak | 460 MB |
+| Clients converged to exactly what Postgres holds | yes |
 
----
+An idle server with a handful of shapes uses about 120 MB. We have not benchmarked `electric-ts` head to head against upstream Electric, so we make no claim about which is faster. The benchmark and load tools are described in [bench/README.md](bench/README.md).
 
-## Tests
+## Documentation
 
-Requires **Node.js 24+**. Most tests run without a database, but the live Postgres suites need PostgreSQL 16+ with `wal_level = logical`.
+- [Quickstart](docs/quickstart.md)
+- [Configuration](docs/configuration.md)
+- [Auth and row scoping](docs/auth.md)
+- [Deploying](docs/deploying.md), and [Postgres settings and small machines](docs/deploy-tuning.md)
+- [Local HTTPS and HTTP/2](docs/local-https.md)
+- [Compatibility](docs/compatibility.md)
+- [Comparison with upstream Electric](docs/comparison.md)
+- [Limitations](docs/limitations.md)
+- [Development and testing](docs/development.md)
+
+For how shapes, offsets and the client libraries work in general, the upstream Electric guides on [shapes](https://electric.ax/docs/sync/guides/shapes) and the [HTTP API](https://electric.ax/docs/sync/api/http) apply here too.
+
+## Development
 
 ```bash
-npm install
-npm run typecheck     # Strict tsc --noEmit
-
-# One-time setup: creates the database in DATABASE_URL and the `unprivileged`
-# role the permission tests use, and checks wal_level. Safe to re-run.
-npm run test:setup
-
-npm test              # Node 24 test suite
-npm run test:bun      # Bun test suite
+npm install            # dev dependencies only: TypeScript and Node types
+npm run typecheck
+npm run test:setup     # one-time: creates the test database and role
+npm test
 ```
 
-The tests connect with `DATABASE_URL`, which defaults to `postgresql://postgres:password@127.0.0.1:5432/electric`. The user in it must be able to create databases and roles, and use replication.
+See [docs/development.md](docs/development.md) for the fuzz, fault-injection, upstream and benchmark suites, and [AGENTS.md](AGENTS.md) for the invariants to keep in mind when changing the engine.
 
-If Postgres is not reachable, the live suites are **skipped** and a warning is printed, so a green run without a database does not cover replication. Set `ELECTRIC_TEST_REQUIRE_PG=1` (for example in CI) to make the run fail instead.
+## License
 
-### Upstream client suite
+[Apache 2.0](LICENSE).
 
-`npm run test:upstream` runs the unmodified upstream `@electric-sql/client` v1.5.28 Vitest suite (699 tests) against a live `electric-ts` server:
-
-```bash
-npm run test:setup -- --upstream   # clones electric-sql/electric at the matching tag and installs it (needs git; uses corepack pnpm)
-npm run test:upstream
-```
-
-The checkout goes to `/tmp/electric-upstream` (set `UPSTREAM_REPO_DIR` to change it). Upstream's test helpers always connect to Postgres at `localhost:54321` as `postgres` / `password`, database `electric`. The runner forwards port 54321 to the host and port in `DATABASE_URL`, so any port works, but the database name must be `electric`.
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `DATABASE_URL` | `postgresql://postgres:password@127.0.0.1:5432/electric` | Postgres used by the live tests and `test:setup` |
-| `ELECTRIC_TEST_REQUIRE_PG` | unset | `1` makes the live suites fail instead of skip when Postgres is unreachable |
-| `ELECTRIC_TEST_UNPRIV_DATABASE_URL` | `DATABASE_URL` with `unprivileged:password` | Non-superuser connection for the permission-error tests |
-| `UPSTREAM_REPO_DIR` | `/tmp/electric-upstream` | Where `test:setup -- --upstream` clones the upstream repo |
+ElectricSQL is a project of Electric DB Inc. `electric-ts` is an independent reimplementation of its HTTP sync protocol. Several test files are ports of upstream Electric's tests, which are also Apache 2.0 licensed.
