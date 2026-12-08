@@ -175,6 +175,9 @@ export class ShapeManager {
         this.registerShapeRouting(bucket, instance);
         this.byHandle.set(handle, instance);
         this.activeByShapeKey.set(meta.shapeKey, instance);
+      } else {
+        // Incomplete snapshot left over from a crash — clean it up so next request re-snapshots cleanly
+        this.store.deleteShape(handle);
       }
     }
   }
@@ -366,18 +369,19 @@ export class ShapeManager {
 
     const walBuffer: CommittedTransaction[] = [];
     this.inFlightWalBuffers.add(walBuffer);
+    const instance = new ShapeInstance({
+      handle,
+      shapeKey,
+      definition: def,
+      store: this.store,
+      chunkBytesThreshold: this.chunkBytesThreshold,
+      stackId: this.stackId,
+      whereFilter: parsedFilter,
+    });
+    const tableKey = `${def.schema}.${def.table}`;
+    const bucket = this.ensureTableBucket(tableKey);
 
     try {
-      const instance = new ShapeInstance({
-        handle,
-        shapeKey,
-        definition: def,
-        store: this.store,
-        chunkBytesThreshold: this.chunkBytesThreshold,
-        stackId: this.stackId,
-        whereFilter: parsedFilter,
-      });
-
       // Seed subquery dependency sets prior to snapshot initialization
       for (const dep of depShapes) {
         const initialSet = dep.shape.computeProjectedValueSet(dep.columns);
@@ -388,8 +392,6 @@ export class ShapeManager {
         );
       }
 
-      const tableKey = `${def.schema}.${def.table}`;
-      const bucket = this.ensureTableBucket(tableKey);
       this.bindRowMembershipCallback(bucket, instance);
 
       if (this.snapshotProvider.queryTableSnapshotStream) {
@@ -554,6 +556,8 @@ export class ShapeManager {
 
       return instance;
     } catch (err) {
+      this.unregisterShapeRouting(bucket, instance);
+      this.store.deleteShape(handle);
       if (this.publicationManager) {
         await this.publicationManager.removeShape(handle).catch(() => {});
       }
@@ -749,8 +753,14 @@ export class ShapeManager {
   }
 
   handleSchemaChange(event: SchemaChangeEvent): void {
-    const tableKey = `${event.current.schema}.${event.current.table}`;
-    const expanded = this.partitions.expandTruncatedTables([tableKey]);
+    const tables = [`${event.current.schema}.${event.current.table}`];
+    if (event.previous) {
+      const prevKey = `${event.previous.schema}.${event.previous.table}`;
+      if (prevKey !== tables[0]) {
+        tables.push(prevKey);
+      }
+    }
+    const expanded = this.partitions.expandTruncatedTables(tables);
     for (const tk of expanded) {
       this.invalidateTableShapes(tk);
     }
@@ -767,6 +777,7 @@ export class ShapeManager {
     if (!instance) return false;
 
     this.invalidateShapeInstance(instance, null);
+    this.byHandle.delete(instance.handle);
     this.store.deleteShape(instance.handle);
     return true;
   }
