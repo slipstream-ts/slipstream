@@ -27,7 +27,7 @@ export function parseCorsOrigins(
   input?: string | readonly string[]
 ): string[] | undefined {
   if (!input) return undefined;
-  const list = (Array.isArray(input) ? input : input.split(","))
+  const list = (typeof input === "string" ? input.split(",") : input)
     .map((s) => s.trim())
     .filter(Boolean);
   if (list.length === 0 || list.includes("*")) return undefined;
