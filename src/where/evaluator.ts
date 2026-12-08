@@ -787,50 +787,131 @@ function sqlCompare(a: unknown, b: unknown): number {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
-const likeRegexCache = new Map<string, RegExp>();
+interface LikeMatcher {
+  test(input: string): boolean;
+}
 
-function compileLikeRegex(pattern: string, caseInsensitive: boolean): RegExp {
-  const cacheKey = `${caseInsensitive ? "i" : "s"}:${pattern}`;
-  const cached = likeRegexCache.get(cacheKey);
-  if (cached) return cached;
+/** One pattern element: a literal code point, `_` (any one code point) or `%` (any run). */
+type LikeToken = string | typeof LIKE_ANY_ONE | typeof LIKE_ANY_RUN;
+const LIKE_ANY_ONE = Symbol("_");
+const LIKE_ANY_RUN = Symbol("%");
 
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (ch === "\\" && i + 1 < pattern.length) {
+const likeMatcherCache = new Map<string, LikeMatcher>();
+
+/**
+ * Case-folds one code point the way Postgres ILIKE does for the cases the tests
+ * pin down: simple one-to-one case mapping only. Full Unicode case folding
+ * (ſ ~ s, K (Kelvin) ~ k) is not applied, and astral code points compare as-is.
+ */
+function foldLikeChar(ch: string): string {
+  if (ch.length !== 1) return ch;
+  const upper = ch.toUpperCase();
+  if (upper.length !== 1) return ch;
+  if (ch.charCodeAt(0) >= 128 && upper.charCodeAt(0) < 128) return ch;
+  return upper;
+}
+
+function tokenizeLikePattern(
+  pattern: string,
+  caseInsensitive: boolean
+): LikeToken[] {
+  // `Array.from` splits by code point, so a surrogate pair (e.g. an emoji) is one
+  // character, as it is to Postgres. A lone surrogate stays a character of its own.
+  const chars = Array.from(pattern);
+  const tokens: LikeToken[] = [];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+    if (ch === "\\" && i + 1 < chars.length) {
       i++;
-      regexStr += escapeRegexChar(pattern[i]!);
+      tokens.push(caseInsensitive ? foldLikeChar(chars[i]!) : chars[i]!);
     } else if (ch === "%") {
-      regexStr += "[\\s\\S]*";
+      if (tokens[tokens.length - 1] !== LIKE_ANY_RUN) tokens.push(LIKE_ANY_RUN);
     } else if (ch === "_") {
-      // One code point: a surrogate pair (e.g. an emoji) is a single character to Postgres.
-      // Never stop or start inside a pair, so `__` can't split one emoji in two.
-      regexStr +=
-        "(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]|[^\\uD800-\\uDFFF])";
+      tokens.push(LIKE_ANY_ONE);
     } else {
-      regexStr += escapeRegexChar(ch);
+      tokens.push(caseInsensitive ? foldLikeChar(ch) : ch);
     }
   }
-  regexStr += "$";
+  return tokens;
+}
 
-  // No "u" flag: with it, "i" applies full Unicode case folding (ſ ~ s, K ~ k), which
-  // Postgres ILIKE does not. `_` handles surrogate pairs explicitly instead.
-  const regex = new RegExp(regexStr, caseInsensitive ? "i" : "");
-  if (likeRegexCache.size > 1024) {
-    likeRegexCache.clear();
+function matchLikeTokens(
+  input: string,
+  tokens: LikeToken[],
+  caseInsensitive: boolean
+): boolean {
+  const s = Array.from(input);
+  let si = 0;
+  let pi = 0;
+  let starPi = -1;
+  let starSi = 0;
+
+  while (si < s.length) {
+    const token = pi < tokens.length ? tokens[pi] : undefined;
+    if (token === LIKE_ANY_RUN) {
+      starPi = pi;
+      pi++;
+      starSi = si;
+      continue;
+    }
+    if (
+      token !== undefined &&
+      (token === LIKE_ANY_ONE ||
+        token === (caseInsensitive ? foldLikeChar(s[si]!) : s[si]))
+    ) {
+      si++;
+      pi++;
+      continue;
+    }
+    if (starPi === -1) return false;
+    // Backtrack: let the last `%` swallow one more character.
+    starSi++;
+    si = starSi;
+    pi = starPi + 1;
   }
-  likeRegexCache.set(cacheKey, regex);
-  return regex;
+
+  while (pi < tokens.length && tokens[pi] === LIKE_ANY_RUN) pi++;
+  return pi === tokens.length;
+}
+
+/**
+ * SQL LIKE / ILIKE matcher. Runs in O(N*M) with a single backtrack point, so it is
+ * immune to the catastrophic backtracking a RegExp translation has on patterns
+ * such as `%a%a%a%a%b`. Matches by code point (`_` is one emoji, not half of one)
+ * and ILIKE uses simple case mapping only, like Postgres.
+ */
+export function matchSqlLike(
+  input: string,
+  pattern: string,
+  caseInsensitive: boolean
+): boolean {
+  return matchLikeTokens(
+    input,
+    tokenizeLikePattern(pattern, caseInsensitive),
+    caseInsensitive
+  );
+}
+
+function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatcher {
+  const cacheKey = `${caseInsensitive ? "i" : "s"}:${pattern}`;
+  const cached = likeMatcherCache.get(cacheKey);
+  if (cached) return cached;
+
+  const tokens = tokenizeLikePattern(pattern, caseInsensitive);
+  const matcher: LikeMatcher = {
+    test: (input: string) => matchLikeTokens(input, tokens, caseInsensitive),
+  };
+  if (likeMatcherCache.size > 1024) {
+    likeMatcherCache.clear();
+  }
+  likeMatcherCache.set(cacheKey, matcher);
+  return matcher;
 }
 
 function codePointLength(s: string): number {
   let n = 0;
   for (const _ of s) n++;
   return n;
-}
-
-function escapeRegexChar(ch: string): string {
-  return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function toArrayVal(v: unknown): unknown[] {
