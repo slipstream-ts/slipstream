@@ -321,14 +321,29 @@ export async function startElectricServer(
       const host = req.headers.host ?? `${hostname}:${requestedPort}`;
       const fullUrl = `http://${host}${req.url ?? "/"}`;
 
+      const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
       const chunks: Buffer[] = [];
+      let totalBodyBytes = 0;
       if (
         req.method !== "GET" &&
         req.method !== "HEAD" &&
         req.method !== "OPTIONS"
       ) {
         for await (const c of req) {
-          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          totalBodyBytes += buf.length;
+          if (totalBodyBytes > MAX_REQUEST_BODY_BYTES) {
+            const payload = JSON.stringify({ error: "Payload too large" });
+            res.writeHead(413, {
+              ...corsHeaders,
+              "content-type": "application/json; charset=utf-8",
+              "content-length": String(Buffer.byteLength(payload)),
+            });
+            res.end(payload);
+            req.destroy();
+            return;
+          }
+          chunks.push(buf);
         }
       }
 

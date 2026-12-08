@@ -528,7 +528,7 @@ export function compactEntrySlice(
       existing.mergedValue = { ...msg.value };
       existing.latestEntry = entry;
     } else if (entry.operation === "update") {
-      existing.lastOp = existing.firstOp === "insert" ? "insert" : "update";
+      existing.lastOp = existing.lastOp === "insert" ? "insert" : "update";
       existing.mergedValue = {
         ...existing.mergedValue,
         ...msg.value,
@@ -562,7 +562,7 @@ export function compactEntrySlice(
         },
       });
     } else {
-      const effectiveOp = acc.firstOp === "insert" ? "insert" : acc.lastOp;
+      const effectiveOp = acc.lastOp;
       const compactedMsg: ChangeMessage = {
         ...latestMsg,
         value: acc.mergedValue,
