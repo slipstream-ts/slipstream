@@ -670,6 +670,83 @@ describe(
         }
       });
     }
+
+    it("answers 400 to a 9 KB postfix cast chain instead of overflowing the stack in the snapshot callback", async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (err: unknown) => unhandled.push(err);
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        const res = await getShape(electric, {
+          table,
+          offset: "-1",
+          where: "org" + "::int4".repeat(1500) + " > 0",
+        });
+        await new Promise((r) => setTimeout(r, 200));
+        assert.equal(res.status, 400, res.body);
+        assert.match(res.body, /maximum depth/);
+        assert.deepEqual(unhandled, []);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
+    });
+  }
+);
+
+describe(
+  "publication names with uppercase letters and commas (live PostgreSQL)",
+  { skip: !pgAvailable },
+  () => {
+    const runTag = Date.now().toString(36);
+    const table = `inj_pub_items_${runTag}`;
+    const slotName = `inj_pubcase_slot_${runTag}`;
+    const pubName = `Inj_Mixed,Case_${runTag}`;
+    let admin: PostgresWireClient;
+    let electric: RunningElectricServer;
+
+    before(async () => {
+      admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await admin.connect();
+      await admin.query(
+        `CREATE TABLE "${table}" (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO "${table}" VALUES (1, 'a')`
+      );
+      electric = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: LIVE_PG_URL,
+        slotName,
+        publicationName: pubName,
+        livePollTimeoutMs: 3000,
+      });
+    });
+
+    after(async () => {
+      await electric?.stop();
+      if (admin) {
+        await admin.query(`DROP TABLE IF EXISTS "${table}"`).catch(() => {});
+        await admin
+          .query(`SELECT pg_drop_replication_slot('${slotName}')`)
+          .catch(() => {});
+        await admin
+          .query(`DROP PUBLICATION IF EXISTS "${pubName}"`)
+          .catch(() => {});
+        await admin.close().catch(() => {});
+      }
+    });
+
+    it("streams changes when the publication name requires identifier quoting", async () => {
+      const first = await getShape(electric, { table, offset: "-1" });
+      assert.equal(first.status, 200, first.body);
+      await admin.query(`INSERT INTO "${table}" VALUES (2, 'live')`);
+      const live = await getShape(electric, {
+        table,
+        offset: first.offset!,
+        handle: first.handle!,
+        live: "true",
+      });
+      assert.equal(live.status, 200, live.body);
+      assert.match(live.body, /"name":"live"/);
+    });
   }
 );
 

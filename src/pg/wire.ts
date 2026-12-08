@@ -1203,7 +1203,10 @@ export class PostgresWireClient {
     await this.applyDisplaySettings();
 
     const quotedSlot = `"${options.slotName.replace(/"/g, '""')}"`;
-    const quotedPub = `'${options.publicationName.replace(/'/g, "''")}'`;
+    // pgoutput parses `publication_names` as a comma-separated list of SQL identifiers
+    // (folding unquoted names to lower case and splitting on commas), so quote as an
+    // identifier first, then as a string literal.
+    const quotedPub = quoteLiteral(quoteIdent(options.publicationName));
 
     if (options.createSlotIfMissing) {
       try {
@@ -1490,11 +1493,11 @@ export function rewriteSqlPlaceholders(
       continue;
     }
 
-    // Single-line comment (`-- ...\n`)
+    // Single-line comment (`-- ...` terminated by `\n` or `\r`, matching PostgreSQL `scan.l`)
     if (ch === "-" && sql[i + 1] === "-") {
       const start = i;
       i += 2;
-      while (i < len && sql[i] !== "\n") i++;
+      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") i++;
       out += sql.slice(start, i);
       continue;
     }
