@@ -1,5 +1,8 @@
 import { ELECTRIC_PROTOCOL_QUERY_PARAMS } from "@electric-sql/client";
 
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
 /**
  * Production-ready Next.js proxy route for `electric-ts` `/v1/shape`.
  *
@@ -30,11 +33,15 @@ export async function GET(request: Request) {
 
   const response = await fetch(originUrl, {
     signal: request.signal,
+    cache: "no-store",
   });
 
   const headers = new Headers(response.headers);
   headers.delete("content-encoding");
   headers.delete("content-length");
+  if ((headers.get("content-type") ?? "").includes("text/event-stream")) {
+    headers.set("x-accel-buffering", "no");
+  }
 
   return new Response(response.body, {
     status: response.status,
