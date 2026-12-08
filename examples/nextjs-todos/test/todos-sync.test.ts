@@ -69,6 +69,7 @@ describe("Next.js Todos: Prisma + Server Actions + TanStack DB + electric-ts", (
     const updateTx = collection.update(id, (draft) => {
       draft.completed = true;
       draft.priority = TodoPriority.low;
+      draft.tag = TodoTag.Design;
     });
     await updateTx.when("settled");
 
@@ -76,6 +77,7 @@ describe("Next.js Todos: Prisma + Server Actions + TanStack DB + electric-ts", (
     assert.ok(updated);
     assert.equal(updated.completed, true);
     assert.equal(updated.priority, TodoPriority.low);
+    assert.equal(updated.tag, TodoTag.Design);
 
     const deleteTx = collection.delete(id);
     await deleteTx.when("settled");

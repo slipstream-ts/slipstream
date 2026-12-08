@@ -72,6 +72,13 @@ const TAGS: TodoTag[] = [
   TodoTag.Docs,
 ];
 
+const TAG_DOT_STYLES: Record<TodoTag, string> = {
+  Engine: "bg-emerald-500",
+  Infra: "bg-sky-500",
+  Design: "bg-violet-500",
+  Docs: "bg-amber-500",
+};
+
 const TAG_STYLES: Record<TodoTag, string> = {
   Engine:
     "border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
@@ -139,6 +146,7 @@ export function TodosApp({
         onAdd={() => {}}
         onToggle={() => {}}
         onPriorityChange={() => {}}
+        onTagChange={() => {}}
         onSaveTitle={() => {}}
         onDelete={() => {}}
         onClearCompleted={() => {}}
@@ -211,6 +219,11 @@ function LiveTodosBridge({
           draft.priority = nextPriority;
         });
       }}
+      onTagChange={(todo, nextTag) => {
+        collection.update(todo.id, (draft) => {
+          draft.tag = nextTag;
+        });
+      }}
       onSaveTitle={(todo, nextTitle) => {
         collection.update(todo.id, (draft) => {
           draft.title = nextTitle;
@@ -239,6 +252,7 @@ function TodosSurface({
   onAdd,
   onToggle,
   onPriorityChange,
+  onTagChange,
   onSaveTitle,
   onDelete,
   onClearCompleted,
@@ -253,6 +267,7 @@ function TodosSurface({
   }) => void;
   onToggle: (todo: Todo) => void;
   onPriorityChange: (todo: Todo, priority: TodoPriority) => void;
+  onTagChange: (todo: Todo, tag: TodoTag) => void;
   onSaveTitle: (todo: Todo, title: string) => void;
   onDelete: (id: string) => void;
   onClearCompleted: (completedIds: string[]) => void;
@@ -722,15 +737,46 @@ function TodosSurface({
                       </div>
 
                       <div className="flex shrink-0 items-center gap-2">
-                        <Badge
-                          variant="outline"
-                          className={cn(
-                            "hidden rounded-md px-1.5 py-0 text-[10px] font-medium sm:inline-flex",
-                            TAG_STYLES[todo.tag]
-                          )}
-                        >
-                          {todo.tag}
-                        </Badge>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <button
+                              type="button"
+                              title={`Category: ${todo.tag} (click to change)`}
+                              className="cursor-pointer rounded-md outline-none focus-visible:ring-2"
+                            >
+                              <Badge
+                                variant="outline"
+                                className={cn(
+                                  "rounded-md px-1.5 py-0 text-[10px] font-medium transition-opacity hover:opacity-80",
+                                  TAG_STYLES[todo.tag]
+                                )}
+                              >
+                                {todo.tag}
+                              </Badge>
+                            </button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <DropdownMenuLabel>Category</DropdownMenuLabel>
+                            <DropdownMenuRadioGroup
+                              value={todo.tag}
+                              onValueChange={(v) =>
+                                onTagChange(todo, v as TodoTag)
+                              }
+                            >
+                              {TAGS.map((t) => (
+                                <DropdownMenuRadioItem key={t} value={t}>
+                                  <span
+                                    className={cn(
+                                      "size-2 rounded-full",
+                                      TAG_DOT_STYLES[t]
+                                    )}
+                                  />
+                                  {t}
+                                </DropdownMenuRadioItem>
+                              ))}
+                            </DropdownMenuRadioGroup>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
 
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
