@@ -38,7 +38,7 @@ export interface GenFeatures {
   casts: boolean;
   /** `/` on numeric and float operands (numeric division scale, float division). */
   numericDivision: boolean;
-  /** greatest() / least() over numbers. */
+  /** greatest() / least() / coalesce() / nullif() over numbers. */
   greatestLeast: boolean;
 }
 
@@ -70,6 +70,7 @@ export const FUZZ_TABLE_COLUMNS = [
   { name: "i", sql: "int4", typeOid: 23, typeName: "int4" },
   { name: "b", sql: "int8", typeOid: 20, typeName: "int8" },
   { name: "f", sql: "float8", typeOid: 701, typeName: "float8" },
+  { name: "r", sql: "float4", typeOid: 700, typeName: "float4" },
   { name: "n", sql: "numeric", typeOid: 1700, typeName: "numeric" },
   { name: "t", sql: `text COLLATE "${TEXT_COLLATION}"`, typeOid: 25, typeName: "text" },
   { name: "u", sql: `text COLLATE "${TEXT_COLLATION}"`, typeOid: 25, typeName: "text" },
@@ -141,6 +142,7 @@ export function randomRow(rng: Rng, id: number, features: GenFeatures): Record<s
     i: maybe(() => String(rng.int(-10, 10))),
     b: maybe(() => features.hugeIntegers && rng.bool(0.2) ? rng.pick(["9007199254740993", "-9007199254740993"]) : String(rng.int(-10, 10))),
     f: maybe(floatVal),
+    r: maybe(floatVal),
     n: features.numeric ? maybe(() => features.hugeIntegers && rng.bool(0.1) ? "1000000000000000000001" : rng.pick([String(rng.int(-10, 10)), "1.50", "0.10", "-2.25"])) : null,
     t: maybe(() => rng.string(features.unicodeText ? UNICODE_TEXT_ALPHABET : TEXT_ALPHABET, 0, 5)),
     u: maybe(() => rng.string(features.unicodeText ? UNICODE_TEXT_ALPHABET : TEXT_ALPHABET, 0, 3)),
@@ -247,7 +249,7 @@ class ClauseBuilder {
     const r = this.rng;
     if (depth <= 0 || r.bool(0.5)) {
       const choice = r.int(0, 4);
-      if (choice === 0) return this.same("f");
+      if (choice === 0) return this.same(r.pick(["f", "r"]));
       if (choice === 1 && this.f.numeric && allowNumericCol) return this.same("n");
       if (choice === 2) return this.param(r.pick(["1.5", "0.1", "-2", "10"]));
       if (choice === 3) return this.same(r.pick(["1.5", "0.1", "2.25", "100"]));
@@ -255,12 +257,13 @@ class ClauseBuilder {
     }
     const allowN = this.f.numericArithmetic;
     if (this.f.casts && r.bool(0.15)) {
-      return r.bool()
+      const target = r.pick(["numeric", "float8", "float4"]);
+      return target === "numeric"
         ? this.wrap((a) => `((${a})::numeric)`, r.bool() ? this.intExpr(depth - 1) : this.numExpr(depth - 1, allowN))
-        : this.wrap((a) => `((${a})::float8)`, this.numExpr(depth - 1, allowN));
+        : this.wrap((a) => `((${a})::${target})`, this.numExpr(depth - 1, allowN));
     }
     if (this.f.greatestLeast && r.bool(0.1)) {
-      const fn = r.pick(["greatest", "least"]);
+      const fn = r.pick(["greatest", "least", "coalesce", "nullif"]);
       return this.wrap((a, b) => `${fn}(${a}, ${b})`, this.numExpr(depth - 1, allowN), this.numExpr(depth - 1, allowN));
     }
     if (this.f.numericDivision && r.bool(0.15)) {
@@ -344,7 +347,7 @@ class ClauseBuilder {
         );
       }
       case "in": {
-        const ty = r.pick<Ty>(["int", "text"]);
+        const ty = r.pick<Ty>(["int", "num", "text"]);
         const n = r.int(1, 4);
         const items = Array.from({ length: n }, () => (r.bool(0.1) ? this.same("NULL") : this.expr(ty, 0)));
         const not = r.bool(0.3) ? " NOT" : "";

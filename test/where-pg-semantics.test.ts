@@ -155,6 +155,24 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(matches("b IN (9007199254740993, f)", { b: "9007199254740993", f: "0" }), true);
   });
 
+  it("real stays real in coalesce/greatest/least and multi-item IN lists (second review)", () => {
+    assert.equal(matches("coalesce(r, 0.1)::text = '0.1'", { r: "0.1" }), true);
+    assert.equal(matches("greatest(r, 0.1)::text = '0.1'", { r: "0.1" }), true);
+    assert.equal(matches("least(r, 1)::text = '0.1'", { r: "0.1" }), true);
+    assert.equal(matches("nullif(r, 0.2)::text = '0.1'", { r: "0.1" }), true);
+    // one constant item is a plain `=` (real vs numeric compares as float8); two make an array
+    assert.equal(matches("r IN (0.1)", { r: "0.1" }), false);
+    assert.equal(matches("r IN (0.1, 0.2)", { r: "0.1" }), true);
+    assert.equal(matches("r = ANY(ARRAY[0.1, 0.2])", { r: "0.1" }), false);
+    assert.equal(matches("r = ANY(ARRAY[r, 0.2])", { r: "0.1" }), true);
+  });
+
+  it("-9223372036854775808 is an int8 literal (second review)", () => {
+    assert.equal(matches("-9223372036854775808 / 3 = -3074457345618258602", {}), true);
+    assert.equal(matches("-(9223372036854775808) / 3 = -3074457345618258602", {}), true);
+    assert.equal(matches("b = -9223372036854775808", { b: "-9223372036854775808" }), true);
+  });
+
   it("numeric subquery keys match the dependency's printed scale or the trimmed value", () => {
     const f = compileWhereClause("n IN (SELECT n FROM child)");
     const run = (n: string, keys: string[]) =>
@@ -223,6 +241,16 @@ describe("Equality routing keys use the stored text form (#17)", () => {
     assert.deepEqual(eq("ts = '2024-01-01'"), {});
     assert.deepEqual(eq("i = 1.5"), {});
     assert.deepEqual(eq("i::text = '5'"), {});
+  });
+
+  it("routes only when the column is compared in its own type (second review)", () => {
+    // b is compared as float8 here, so both ...992 and ...993 match: no single key
+    assert.deepEqual(eq("b = 9007199254740993e0::float8"), {});
+    assert.equal(matches("b = 9007199254740993e0::float8", { b: "9007199254740992" }), true);
+    assert.deepEqual(eq("b = '9007199254740993'::int8"), { b: "9007199254740993" });
+    assert.deepEqual(eq("i = 5.0"), { i: "5" }); // int vs numeric is exact
+    assert.deepEqual(eq("i = 5::text::int"), { i: "5" });
+    assert.deepEqual(eq("t = 5::text"), { t: "5" });
   });
 });
 

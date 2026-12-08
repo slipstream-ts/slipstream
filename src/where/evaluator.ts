@@ -23,6 +23,7 @@ import {
   lowerFor,
   nodeInfo,
   pgText,
+  referencesColumn,
   sqlTypeOfPgType,
   readTypedColumn,
   upperFor,
@@ -247,9 +248,11 @@ function collectConjunctiveEqualities(
   }
 
   if (ast.kind === "binary" && ast.op === "=") {
-    const pair =
-      matchColAndConst(ast.left, ast.right, params, colMap) ??
-      matchColAndConst(ast.right, ast.left, params, colMap);
+    const pair = colMap
+      ? matchTypedColAndConst(ast, ast.left, ast.right, params, colMap) ??
+        matchTypedColAndConst(ast, ast.right, ast.left, params, colMap)
+      : matchColAndConst(ast.left, ast.right, params) ??
+        matchColAndConst(ast.right, ast.left, params);
     if (pair && !out.has(pair.col)) {
       out.set(pair.col, pair.val);
     }
@@ -260,31 +263,57 @@ function unwrapCast(node: WhereAst): WhereAst {
   return node.kind === "cast" ? unwrapCast(node.expr) : node;
 }
 
-function matchColAndConst(
+/**
+ * Routing pair for `col = value` when column types are known. Only a bare column compared in
+ * its own type can be routed by one stored key: `n::int = 2` is true for n = 1.5, and
+ * `b = 9007199254740993e0::float8` compares b as float8, so it is true for two int8 values.
+ * The value side is evaluated with the evaluator's own casts, so the key is the value that
+ * Postgres compares against.
+ */
+function matchTypedColAndConst(
+  eq: WhereAst,
   colSide: WhereAst,
   valSide: WhereAst,
   params: Record<string, unknown> | undefined,
-  colMap?: Map<string, RelationColumn>
+  colMap: Map<string, RelationColumn>
 ): { col: string; val: string } | null {
-  // With column types known, a cast on the column changes what is compared (`n::int = 2` is
-  // true for n = 1.5), so only a bare column can be routed by its stored text.
-  const c = colMap ? colSide : unwrapCast(colSide);
+  if (colSide.kind !== "column" || referencesColumn(valSide)) return null;
+  const meta = colMap.get(colSide.name);
+  if (!meta) return null;
+  const colType = sqlTypeOfPgType(meta.typeName, meta.dimensions ?? 0);
+  const domain = nodeInfo(eq, colMap).domain;
+  // An integer column compared as numeric is still exact: only an integral value can match.
+  if (domain !== colType && !(colType === "int" && domain === "numeric")) return null;
+  let value: unknown;
+  try {
+    value = evalExpr(valSide, {}, params, colMap);
+  } catch {
+    return null;
+  }
+  if (value === null || value === undefined) return null;
+  if (typeof value === "object" && !(value instanceof PgNumeric)) return null;
+  const key = canonicalRoutingKey(value, meta);
+  return key === null ? null : { col: colSide.name, val: key };
+}
+
+function matchColAndConst(
+  colSide: WhereAst,
+  valSide: WhereAst,
+  params: Record<string, unknown> | undefined
+): { col: string; val: string } | null {
+  const c = unwrapCast(colSide);
   if (c.kind !== "column") return null;
 
   const v = unwrapCast(valSide);
   let raw: unknown;
   if (v.kind === "literal" && v.value !== null) {
-    raw = v.numericText !== undefined ? PgNumeric.parse(v.numericText) : v.value;
+    raw = v.value;
   } else if (v.kind === "param") {
     const bound = resolveParam(params, v.index);
     if (bound === null || bound === undefined || typeof bound === "object") return null;
     raw = bound;
   } else {
     return null;
-  }
-  if (colMap) {
-    const key = canonicalRoutingKey(raw, colMap.get(c.name));
-    return key === null ? null : { col: c.name, val: key };
   }
   return { col: c.name, val: canonicalIndexString(raw) };
 }

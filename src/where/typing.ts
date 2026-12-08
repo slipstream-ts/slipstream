@@ -85,6 +85,21 @@ export function commonType(a: SqlType, b: SqlType): SqlType {
   return "other";
 }
 
+const NUMBER_RANK: Partial<Record<SqlType, number>> = { int: 0, numeric: 1, float4: 2, float8: 3 };
+
+/**
+ * Common type of a set of values, as Postgres's select_common_type resolves COALESCE,
+ * GREATEST/LEAST, CASE, ARRAY[...] and IN lists. Unlike operator resolution (`commonType`),
+ * real stays real when mixed with integers or numeric: coalesce(r, 0.1) is real, while
+ * r = 0.1 compares as float8.
+ */
+export function unionType(a: SqlType, b: SqlType): SqlType {
+  const ra = NUMBER_RANK[a];
+  const rb = NUMBER_RANK[b];
+  if (ra !== undefined && rb !== undefined) return ra >= rb ? a : b;
+  return commonType(a, b);
+}
+
 /** Result type of an arithmetic operator. */
 function arithmeticType(op: string, a: SqlType, b: SqlType): SqlType {
   if (a === "unknown" && b === "unknown") return "unknown";
@@ -213,15 +228,19 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       let t = e.type;
       let collation = e.collation;
       const items = node.list.map((item) => nodeInfo(item, colMap));
-      node.list.forEach((item, idx) => {
-        if (!referencesColumn(item)) t = commonType(t, items[idx]!.type);
+      // Postgres compares column-free items as one `= ANY(array)` in their common type, but
+      // only when there are at least two of them; otherwise every item gets its own `=`.
+      const constant = node.list.map((item) => !referencesColumn(item));
+      const grouped = constant.filter(Boolean).length > 1;
+      node.list.forEach((_item, idx) => {
+        if (constant[idx]) t = grouped ? unionType(t, items[idx]!.type) : commonType(t, items[idx]!.type);
         collation ??= items[idx]!.collation;
       });
       const constDomain = comparisonDomain(t);
-      const itemDomains = node.list.map((item, idx) =>
-        referencesColumn(item)
-          ? comparisonDomain(commonType(e.type, items[idx]!.type))
-          : constDomain
+      const itemDomains = node.list.map((_item, idx) =>
+        constant[idx] && grouped
+          ? constDomain
+          : comparisonDomain(commonType(e.type, items[idx]!.type))
       );
       return { type: "bool", domain: constDomain, itemDomains, collation };
     }
@@ -261,14 +280,21 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       switch (node.fnName) {
         case "COALESCE":
         case "GREATEST":
-        case "LEAST":
-        case "NULLIF": {
+        case "LEAST": {
           let t: SqlType = "unknown";
-          for (const a of args) t = commonType(t, a.type);
+          for (const a of args) t = unionType(t, a.type);
           const domain = comparisonDomain(t);
-          // NULLIF returns the first argument of the implied `=`, which may have been promoted
-          // to the second argument's type: NULLIF(1, 2.2) is numeric.
           return { type: domain, domain, collation: firstCollation };
+        }
+        case "NULLIF": {
+          const a = args[0]?.type ?? "unknown";
+          const b = args[1]?.type ?? "unknown";
+          const domain = comparisonDomain(commonType(a, b));
+          // NULLIF returns the first argument of the implied `=`, which may have been promoted
+          // to the second argument's type: NULLIF(1, 2.2) is numeric. real is not promoted,
+          // because real = float8 has its own operator: NULLIF(r, 0.1) stays real.
+          const type = a === "float4" && domain === "float8" ? "float4" : domain;
+          return { type, domain, collation: firstCollation };
         }
         case "ABS": {
           // abs('...') resolves to abs(float8), the preferred numeric type.
@@ -295,7 +321,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   }
 }
 
-function referencesColumn(node: WhereAst): boolean {
+export function referencesColumn(node: WhereAst): boolean {
   switch (node.kind) {
     case "column":
       return true;
@@ -334,7 +360,7 @@ function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeIn
     let collation: PgCollationInfo | undefined;
     for (const el of node.elements) {
       const i = nodeInfo(el, colMap);
-      t = commonType(t, i.type);
+      t = unionType(t, i.type);
       collation ??= i.collation;
     }
     return { type: t, collation };
@@ -796,6 +822,11 @@ export function canonicalRoutingKey(value: unknown, meta: RelationColumn | undef
   if ((meta.dimensions ?? 0) > 0) return null;
   const t = meta.typeName;
   if (INT_TYPES.has(t)) {
+    if (value instanceof PgNumeric) {
+      if (value.special !== 0) return null;
+      const n = value.toBigInt();
+      return n !== null && value.compare(PgNumeric.fromBigInt(n)) === 0 ? n.toString() : null;
+    }
     const v = typeof value === "number" || typeof value === "bigint" ? value : parsePgInteger(String(value));
     if (v === null) return null;
     if (typeof v === "number" && !Number.isInteger(v)) return null;
