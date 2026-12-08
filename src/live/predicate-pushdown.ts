@@ -1,0 +1,1338 @@
+/**
+ * Low-RAM Relational Query Optimizer for Arbitrary Live SQL (`/v1/query`):
+ *
+ * 1. **Stateless `O(1)`-RAM Linear Fast-Path (`StatelessLinearPlan`)**:
+ *    Detects single-table linear `SELECT` queries (`F(ΔR) = ΔF(R)`) whose primary key
+ *    columns are preserved in the projection. Evaluates `WHERE` + `SELECT` projections
+ *    directly on streaming snapshot batches and incoming `(oldRow, newRow)` WAL events
+ *    with **0 base-table rows and 0 DBSP operator indexes in V8 RAM**.
+ *
+ * 2. **Sound Base-Table Snapshot & WAL Gate Predicate Pushdown (`TablePushdownPlan`)**:
+ *    Extracts single-table `WHERE` conjuncts (on preserved non-nullable join sides) and
+ *    outer-join `ON` conjuncts (on null-supplying sides of `LEFT`/`RIGHT` joins) when a
+ *    physical table appears once in the query AST:
+ *    - Deparses safe predicates into parameterized SQL (`where`, `params`) for
+ *      `SnapshotProvider.queryTableSnapshot` / `queryTableSnapshotStream` so Postgres
+ *      filters via its own B-tree indexes instead of shipping full tables over TCP.
+ *    - Compiles an in-process row gate predicate so incoming WAL events (and mock
+ *      `SnapshotProvider` rows in tests) for non-matching tenants/filters are dropped at
+ *      the gate in `O(1)` before touching SQLite or DBSP operator state.
+ */
+
+import type {
+  A_Expr,
+  BooleanTest,
+  BoolExpr,
+  CoalesceExpr,
+  ColumnRef,
+  FuncCall,
+  JoinExpr,
+  MinMaxExpr,
+  Node,
+  NullTest,
+  RangeVar,
+  ResTarget,
+  SelectStmt,
+  TypeCast,
+} from "libpg-query";
+import type { RelationInfo, RowData } from "../types.ts";
+import {
+  decodeAConst,
+  extractPgString,
+  extractQualifiedNameLast,
+  extractStringList,
+  inferTargetColumnName,
+  type ParsedLiveSelect,
+} from "./pg-ast.ts";
+import type { CompiledColumnMeta, TableSchemaCatalog } from "./sql-compiler.ts";
+import {
+  canonicalValueKey,
+  evalSqlExpr,
+  evalSqlPredicate,
+  isAggregateFuncCall,
+  isWindowFuncCall,
+  RowLayout,
+  SqlRowTuple,
+  type ColumnSlot,
+  type EvalContext,
+  type TupleValues,
+} from "./sql-evaluator.ts";
+
+export interface TablePushdownPredicate {
+  readonly schema: string;
+  readonly table: string;
+  readonly tableKey: string;
+  /** AST conjuncts (referencing only this table's columns, rewritten to table-local `ColumnRef`s). */
+  readonly astConjuncts: readonly Node[];
+  /** Safe deparsed SQL `WHERE` clause (no `WHERE` keyword, column names double-quoted without table alias) when SQL-pushable. */
+  readonly whereSql?: string;
+  /** Re-indexed parameter map (`{ "1": val1, "2": val2 }`) matching `whereSql` placeholders. */
+  readonly whereParams?: Record<string, unknown>;
+}
+
+export type CompiledRowGate = (coercedBaseRow: RowData) => boolean;
+
+export interface StatelessLinearOutputRow {
+  readonly key: string;
+  readonly row: RowData;
+  readonly tupleKey: string;
+}
+
+export interface StatelessLinearPlan {
+  readonly schema: string;
+  readonly table: string;
+  readonly tableKey: string;
+  readonly relation: RelationInfo;
+  readonly columns: readonly CompiledColumnMeta[];
+  readonly pkColumns: readonly string[];
+  /** Evaluates `WHERE` + `SELECT` on a coerced base row (`O(1)` RAM, zero stored state). */
+  evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null;
+  /** Computes the exact deterministic output `ChangeMessage.key` from a partial `oldRow` / `keyRow` containing PK columns. */
+  computeKeyFromPartialBaseRow(partialCoercedRow: RowData): string | null;
+  /** Computes the canonical tuple sort key for an already-projected `RowData` (for deterministic `?format=rows` ordering). */
+  computeOutputTupleKey(outputRow: RowData): string;
+}
+
+/** Deterministic 64-bit FNV-1a hex matching `sql-compiler.ts` `hashShort` 1:1. */
+export function hashLiveRowKeyShort(s: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (
+    (h1 >>> 0).toString(16).padStart(8, "0") +
+    (h2 >>> 0).toString(16).padStart(8, "0")
+  );
+}
+
+function normalizeOutputValue(val: unknown): unknown {
+  if (val === null || val === undefined) return null;
+  if (val instanceof SqlRowTuple) {
+    return val.elements.map(normalizeOutputValue);
+  }
+  if (typeof val === "bigint") {
+    const asNum = Number(val);
+    return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
+  }
+  if (Array.isArray(val)) {
+    return val.map(normalizeOutputValue);
+  }
+  return val;
+}
+
+function canonicalTupleKey(tuple: TupleValues): string {
+  let out = "[";
+  for (let i = 0; i < tuple.length; i++) {
+    if (i > 0) out += ",";
+    out += canonicalValueKey(tuple[i]);
+  }
+  out += "]";
+  return out;
+}
+
+// ============================================================================
+// 1. Stateless `O(1)`-RAM Linear Single-Table Fast-Path Compiler
+// ============================================================================
+
+export function tryCompileStatelessLinearQuery(options: {
+  parsed: ParsedLiveSelect;
+  params: readonly unknown[];
+  catalog: TableSchemaCatalog;
+  defaultSchema?: string;
+}): StatelessLinearPlan | null {
+  const defaultSchema = options.defaultSchema ?? "public";
+  const stmt = options.parsed.stmt;
+
+  if (stmt.withClause?.ctes && stmt.withClause.ctes.length > 0) return null;
+  if (stmt.op && stmt.op !== "SETOP_NONE") return null;
+  if (stmt.distinctClause && stmt.distinctClause.length > 0) return null;
+  if (stmt.groupClause && stmt.groupClause.length > 0) return null;
+  if (stmt.havingClause) return null;
+  if (stmt.windowClause && stmt.windowClause.length > 0) return null;
+  if (stmt.sortClause && stmt.sortClause.length > 0) return null;
+  if (stmt.limitCount || stmt.limitOffset) return null;
+  if (stmt.valuesLists && stmt.valuesLists.length > 0) return null;
+  if (!stmt.fromClause || stmt.fromClause.length !== 1) return null;
+  if (!stmt.targetList || stmt.targetList.length === 0) return null;
+
+  const fromItem = stmt.fromClause[0]!;
+  if (!("RangeVar" in fromItem) || !fromItem.RangeVar) return null;
+  const rv: RangeVar = fromItem.RangeVar;
+  const relname = rv.relname ?? "";
+  const schema = rv.schemaname || defaultSchema;
+  const tableKey = `${schema}.${relname}`;
+  const relation = options.catalog.getRelation(schema, relname);
+  if (!relation) return null;
+
+  // Require primary key columns so output multiplicity is guaranteed 0 or 1
+  const pkColInfos = relation.columns.filter(
+    (c) => c.isKey && c.notNull !== false
+  );
+  if (pkColInfos.length === 0) return null;
+  const pkColumns = pkColInfos.map((c) => c.name);
+
+  // Reject any subqueries, aggregates, or window functions
+  for (const t of stmt.targetList) {
+    if (containsNonLinearExpr(t)) return null;
+  }
+  if (stmt.whereClause && containsNonLinearExpr(stmt.whereClause)) {
+    return null;
+  }
+
+  const aliasName = rv.alias?.aliasname ?? relname;
+  const colAliases = rv.alias?.colnames
+    ? extractStringList(rv.alias.colnames)
+    : undefined;
+
+  const slots: ColumnSlot[] = relation.columns.map((c, idx) => ({
+    tableAlias: aliasName,
+    name: colAliases?.[idx] ?? c.name,
+    index: idx,
+    typeName: c.typeName,
+  }));
+  const layout = new RowLayout(slots);
+
+  // Expand `SELECT` target list (`*`, `alias.*`, or scalar expressions)
+  const expanded: Array<{
+    name: string;
+    typeName: string;
+    directSlotIndex?: number;
+    expr?: Node;
+  }> = [];
+
+  for (const tNode of stmt.targetList) {
+    if (!("ResTarget" in tNode) || !tNode.ResTarget || !tNode.ResTarget.val) {
+      return null;
+    }
+    const rt: ResTarget = tNode.ResTarget;
+    const val = rt.val!;
+
+    if ("ColumnRef" in val && val.ColumnRef) {
+      const fields = val.ColumnRef.fields ?? [];
+      const last = fields[fields.length - 1];
+      if (last && "A_Star" in last) {
+        if (fields.length === 1) {
+          for (const slot of slots) {
+            expanded.push({
+              name: slot.name,
+              typeName: slot.typeName ?? "text",
+              directSlotIndex: slot.index,
+            });
+          }
+          continue;
+        }
+        if (fields.length === 2) {
+          const qualifier = extractPgString(fields[0]);
+          if (!qualifier || qualifier.toLowerCase() !== aliasName.toLowerCase()) {
+            return null;
+          }
+          for (const slot of slots) {
+            expanded.push({
+              name: slot.name,
+              typeName: slot.typeName ?? "text",
+              directSlotIndex: slot.index,
+            });
+          }
+          continue;
+        }
+        return null;
+      }
+
+      // Direct column reference?
+      const colRes = resolveSingleTableColumnSlot(val.ColumnRef, layout);
+      if (colRes === null) return null;
+      const slot = slots[colRes]!;
+      expanded.push({
+        name: rt.name || inferTargetColumnName(rt),
+        typeName: slot.typeName ?? "text",
+        directSlotIndex: slot.index,
+      });
+      continue;
+    }
+
+    expanded.push({
+      name: rt.name || inferTargetColumnName(rt),
+      typeName: inferSimpleExprType(val, layout),
+      expr: val,
+    });
+  }
+
+  if (expanded.length === 0) return null;
+
+  // Ensure duplicate column names don't shadow a required PK column, and every PK slot
+  // is projected directly as a non-shadowed column in the final output object!
+  const finalTargetIndexByName = new Map<string, number>();
+  expanded.forEach((item, idx) => {
+    finalTargetIndexByName.set(item.name, idx);
+  });
+
+  for (const pkColName of pkColumns) {
+    const pkSlotIndex = relation.columns.findIndex((c) => c.name === pkColName);
+    if (pkSlotIndex < 0) return null;
+    const hasUnshadowedPk = expanded.some(
+      (item, idx) =>
+        item.directSlotIndex === pkSlotIndex &&
+        finalTargetIndexByName.get(item.name) === idx
+    );
+    if (!hasUnshadowedPk) {
+      // Without all PK columns preserved in output, distinct base rows could project
+      // to duplicate identical output rows (requiring stateful multiplicity counting).
+      return null;
+    }
+  }
+
+  const evalCtx: EvalContext = {
+    layout,
+    params: options.params,
+  };
+  const whereNode = stmt.whereClause;
+  const relCols = relation.columns;
+  const outputColumns: CompiledColumnMeta[] = expanded.map((e) => ({
+    name: e.name,
+    typeName: e.typeName,
+  }));
+
+  function baseRowToTuple(row: RowData): TupleValues {
+    const tup = new Array<unknown>(relCols.length);
+    for (let i = 0; i < relCols.length; i++) {
+      const v = row[relCols[i]!.name];
+      tup[i] = v === undefined ? null : v;
+    }
+    return tup;
+  }
+
+  function computePkRowKey(row: RowData): string | null {
+    const parts: string[] = [];
+    for (let i = 0; i < pkColumns.length; i++) {
+      const col = pkColumns[i]!;
+      if (!(col in row) || row[col] === undefined) return null;
+      if (row[col] === null) return null;
+      parts.push(canonicalValueKey(row[col]));
+    }
+    return `live/g/${hashLiveRowKeyShort(parts.join("|"))}`;
+  }
+
+  return {
+    schema,
+    table: relname,
+    tableKey,
+    relation,
+    columns: outputColumns,
+    pkColumns,
+
+    evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null {
+      const pkKey = computePkRowKey(coercedBaseRow);
+      if (!pkKey) return null;
+
+      const tuple = baseRowToTuple(coercedBaseRow);
+      if (whereNode && !evalSqlPredicate(whereNode, tuple, evalCtx)) {
+        return null;
+      }
+
+      const outTuple = new Array<unknown>(expanded.length);
+      const outRow: RowData = {};
+      for (let i = 0; i < expanded.length; i++) {
+        const item = expanded[i]!;
+        const rawVal =
+          item.directSlotIndex !== undefined
+            ? tuple[item.directSlotIndex]
+            : evalSqlExpr(item.expr, tuple, evalCtx);
+        const normVal = normalizeOutputValue(rawVal);
+        outTuple[i] = normVal;
+        outRow[item.name] = normVal;
+      }
+
+      return {
+        key: pkKey,
+        row: outRow,
+        tupleKey: canonicalTupleKey(outTuple),
+      };
+    },
+
+    computeKeyFromPartialBaseRow(partialCoercedRow: RowData): string | null {
+      return computePkRowKey(partialCoercedRow);
+    },
+
+    computeOutputTupleKey(outputRow: RowData): string {
+      const outTuple = new Array<unknown>(expanded.length);
+      for (let i = 0; i < expanded.length; i++) {
+        const name = expanded[i]!.name;
+        outTuple[i] = outputRow[name] === undefined ? null : outputRow[name];
+      }
+      return canonicalTupleKey(outTuple);
+    },
+  };
+}
+
+function resolveSingleTableColumnSlot(
+  cr: ColumnRef,
+  layout: RowLayout
+): number | null {
+  const fields = cr.fields ?? [];
+  if (fields.length === 1) {
+    const col = extractPgString(fields[0]);
+    if (!col) return null;
+    const res = layout.resolve(undefined, col);
+    return res.kind === "local" ? res.index : null;
+  }
+  if (fields.length >= 2) {
+    const qual = extractPgString(fields[fields.length - 2]);
+    const col = extractPgString(fields[fields.length - 1]);
+    if (!qual || !col) return null;
+    const res = layout.resolve(qual, col);
+    return res.kind === "local" ? res.index : null;
+  }
+  return null;
+}
+
+function inferSimpleExprType(node: Node, layout: RowLayout): string {
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const idx = resolveSingleTableColumnSlot(node.ColumnRef, layout);
+    if (idx !== null) return layout.slots[idx]?.typeName ?? "text";
+  }
+  if ("TypeCast" in node && node.TypeCast?.typeName?.names) {
+    const last = extractQualifiedNameLast(node.TypeCast.typeName.names);
+    if (last) return last;
+  }
+  if ("BoolExpr" in node || "NullTest" in node || "BooleanTest" in node) {
+    return "bool";
+  }
+  if ("A_Const" in node && node.A_Const) {
+    const val = decodeAConst(node.A_Const);
+    if (typeof val === "boolean") return "bool";
+    if (typeof val === "number") return Number.isInteger(val) ? "int4" : "float8";
+    if (typeof val === "bigint") return "int8";
+  }
+  return "text";
+}
+
+function containsNonLinearExpr(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) {
+    return node.some(containsNonLinearExpr);
+  }
+  const rec = node as Record<string, unknown>;
+  if ("SubLink" in rec && rec.SubLink) return true;
+  if ("GroupingFunc" in rec && rec.GroupingFunc) return true;
+  if ("FuncCall" in rec && rec.FuncCall) {
+    const fc = rec.FuncCall as FuncCall;
+    if (isAggregateFuncCall(fc) || isWindowFuncCall(fc)) return true;
+  }
+  for (const val of Object.values(rec)) {
+    if (val && typeof val === "object" && containsNonLinearExpr(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ============================================================================
+// 2. Sound Base-Table Snapshot & WAL Gate Predicate Pushdown
+// ============================================================================
+
+interface AliasBinding {
+  readonly aliasLower: string;
+  readonly aliasOriginal: string;
+  readonly schema: string;
+  readonly table: string;
+  readonly tableKey: string;
+  readonly hasColumnAliases: boolean;
+}
+
+/**
+ * Extracts sound single-table pushdown predicates for physical base tables in `parsed`.
+ *
+ * Relational Algebra Soundness Rules:
+ * 1. Only pushes down to a physical table `"schema.table"` if it is referenced **at most once**
+ *    across the entire query AST (preventing self-join / correlated-subquery filter starvation).
+ * 2. Top-level `WHERE` conjuncts only push down to **preserved (non-null-extended)** `FROM` tables
+ *    (preventing `LEFT JOIN b ... WHERE b.id IS NULL` anti-join corruption).
+ * 3. `LEFT JOIN` / `RIGHT JOIN` `ON`-clause conjuncts referencing *only* the nullable-side
+ *    base table (`LEFT JOIN orders o ON o.user_id = u.id AND o.status = 'paid'`) push down
+ *    to that nullable table when the opposite side is preserved (`A ⟕_{C(A,B) ∧ P(B)} B ≡ A ⟕_{C(A,B)} σ_{P(B)}(B)`).
+ */
+export function extractTablePushdownPredicates(options: {
+  parsed: ParsedLiveSelect;
+  params: readonly unknown[];
+  defaultSchema?: string;
+  knownRelations?: ReadonlyMap<string, RelationInfo>;
+}): Map<string, TablePushdownPredicate> {
+  const defaultSchema = options.defaultSchema ?? "public";
+  const result = new Map<string, TablePushdownPredicate>();
+  const stmt = options.parsed.stmt;
+
+  // Skip root set operations (`UNION` / `INTERSECT` / `EXCEPT`) or empty `FROM`
+  if (stmt.op && stmt.op !== "SETOP_NONE") return result;
+  if (!stmt.fromClause || stmt.fromClause.length === 0) return result;
+
+  // Count physical base-table occurrences across the entire query AST (including CTEs & subqueries)
+  const occurrenceCounts = new Map<string, number>();
+  const rootCteNames = new Set<string>();
+  if (stmt.withClause?.ctes) {
+    for (const cNode of stmt.withClause.ctes) {
+      if ("CommonTableExpr" in cNode && cNode.CommonTableExpr?.ctename) {
+        rootCteNames.add(cNode.CommonTableExpr.ctename.toLowerCase());
+      }
+    }
+  }
+  countPhysicalTableOccurrences(stmt, new Set<string>(), defaultSchema, occurrenceCounts);
+
+  // Collect all aliases in root `FROM`, preserved aliases, and outer-join nullable `ON` candidates
+  const allRootAliases = new Map<string, AliasBinding>();
+  const preservedAliases = new Set<string>();
+  const nullableOnCandidates: Array<{
+    binding: AliasBinding;
+    onNode: Node;
+  }> = [];
+
+  let hasUnsupportedRootFrom = false;
+  for (const fromItem of stmt.fromClause) {
+    const ok = analyzeFromTreeForPushdown(
+      fromItem,
+      true,
+      rootCteNames,
+      defaultSchema,
+      allRootAliases,
+      preservedAliases,
+      nullableOnCandidates
+    );
+    if (!ok) hasUnsupportedRootFrom = true;
+  }
+
+  const singleRootTableBinding =
+    !hasUnsupportedRootFrom && allRootAliases.size === 1
+      ? [...allRootAliases.values()][0]!
+      : null;
+
+  const perTableConjuncts = new Map<
+    string,
+    { binding: AliasBinding; conjuncts: Node[] }
+  >();
+
+  const addCandidateConjunct = (
+    conj: Node,
+    allowedAliasLowerSet: ReadonlySet<string>,
+    allowUnqualifiedSingleBinding: AliasBinding | null
+  ) => {
+    if (containsNonLinearExpr(conj)) return;
+    const refs = collectColumnRefsInExpr(conj);
+    if (refs.length === 0) return;
+
+    let targetBinding: AliasBinding | null = null;
+    for (const ref of refs) {
+      let resolvedBinding: AliasBinding | null = null;
+      if (ref.qualifier) {
+        const b = allRootAliases.get(ref.qualifier.toLowerCase());
+        if (!b || !allowedAliasLowerSet.has(b.aliasLower)) return;
+        resolvedBinding = b;
+      } else if (allowUnqualifiedSingleBinding) {
+        if (!allowedAliasLowerSet.has(allowUnqualifiedSingleBinding.aliasLower)) {
+          return;
+        }
+        resolvedBinding = allowUnqualifiedSingleBinding;
+      } else if (
+        !hasUnsupportedRootFrom &&
+        options.knownRelations &&
+        allRootAliases.size > 1
+      ) {
+        // Resolve unqualified column only if ALL root tables are known and column exists on strictly one table!
+        let matched: AliasBinding | null = null;
+        for (const b of allRootAliases.values()) {
+          if (b.hasColumnAliases) return;
+          const rel = options.knownRelations.get(b.tableKey);
+          if (!rel) return;
+          if (
+            rel.columns.some(
+              (c) => c.name.toLowerCase() === ref.column.toLowerCase()
+            )
+          ) {
+            if (matched) return; // Ambiguous across multiple tables
+            matched = b;
+          }
+        }
+        if (!matched || !allowedAliasLowerSet.has(matched.aliasLower)) return;
+        resolvedBinding = matched;
+      } else {
+        return;
+      }
+
+      if (targetBinding && targetBinding.tableKey !== resolvedBinding.tableKey) {
+        return; // References multiple tables -> join condition, cannot push to single base table
+      }
+      targetBinding = resolvedBinding;
+    }
+
+    if (!targetBinding) return;
+    if (targetBinding.hasColumnAliases) return;
+    if ((occurrenceCounts.get(targetBinding.tableKey) ?? 0) !== 1) return;
+
+    // Verify all referenced columns exist if `knownRelations` already has this table
+    const knownRel = options.knownRelations?.get(targetBinding.tableKey);
+    if (knownRel) {
+      for (const ref of refs) {
+        if (
+          !knownRel.columns.some(
+            (c) => c.name.toLowerCase() === ref.column.toLowerCase()
+          )
+        ) {
+          return;
+        }
+      }
+    }
+
+    // Rewrite qualified `alias.col` -> unqualified physical `col` so the AST evaluates cleanly against a 1-table RowLayout
+    const normalizedAst = rewriteExprToUnqualifiedTableCols(conj);
+    let bucket = perTableConjuncts.get(targetBinding.tableKey);
+    if (!bucket) {
+      bucket = { binding: targetBinding, conjuncts: [] };
+      perTableConjuncts.set(targetBinding.tableKey, bucket);
+    }
+    bucket.conjuncts.push(normalizedAst);
+  };
+
+  // 1. Top-level `WHERE` conjuncts -> preserved non-nullable tables
+  if (stmt.whereClause) {
+    for (const conj of splitAndConjuncts(stmt.whereClause)) {
+      addCandidateConjunct(conj, preservedAliases, singleRootTableBinding);
+    }
+  }
+
+  // 2. Outer-join `ON` conjuncts -> nullable-side single `RangeVar` table
+  for (const cand of nullableOnCandidates) {
+    const onlySet = new Set([cand.binding.aliasLower]);
+    for (const conj of splitAndConjuncts(cand.onNode)) {
+      addCandidateConjunct(conj, onlySet, null);
+    }
+  }
+
+  // Build final `TablePushdownPredicate` per table (deparsing SQL-pushable subset for Postgres snapshot)
+  for (const [tableKey, { binding, conjuncts }] of perTableConjuncts) {
+    if (conjuncts.length === 0) continue;
+
+    const sqlParts: string[] = [];
+    const paramValues: unknown[] = [];
+
+    for (const conj of conjuncts) {
+      const trialParams = [...paramValues];
+      const sqlFrag = deparsePushableSqlExpr(conj, options.params, trialParams);
+      if (sqlFrag !== null) {
+        sqlParts.push(
+          sqlFrag.startsWith("(") && sqlFrag.endsWith(")")
+            ? sqlFrag
+            : `(${sqlFrag})`
+        );
+        paramValues.length = 0;
+        paramValues.push(...trialParams);
+      }
+    }
+
+    let whereSql: string | undefined;
+    let whereParams: Record<string, unknown> | undefined;
+    if (sqlParts.length > 0) {
+      whereSql = sqlParts.join(" AND ");
+      if (paramValues.length > 0) {
+        whereParams = {};
+        paramValues.forEach((v, idx) => {
+          whereParams![String(idx + 1)] =
+            typeof v === "bigint" ? v.toString(10) : v;
+        });
+      }
+    }
+
+    result.set(tableKey, {
+      schema: binding.schema,
+      table: binding.table,
+      tableKey,
+      astConjuncts: conjuncts,
+      whereSql,
+      whereParams,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Compiles a table's pushed-down AST conjuncts into an ultra-fast in-process
+ * `(coercedRow: RowData) => boolean` gate predicate once `RelationInfo` is known.
+ */
+export function compileTableRowGate(
+  pushdown: TablePushdownPredicate | undefined,
+  relation: RelationInfo,
+  params: readonly unknown[]
+): CompiledRowGate | null {
+  if (!pushdown || pushdown.astConjuncts.length === 0) return null;
+
+  const relCols = relation.columns;
+  const colNamesLower = new Set(relCols.map((c) => c.name.toLowerCase()));
+
+  // Filter to conjuncts whose referenced columns all exist on `relation`
+  const validConjuncts = pushdown.astConjuncts.filter((conj) => {
+    const refs = collectColumnRefsInExpr(conj);
+    return refs.every((r) => colNamesLower.has(r.column.toLowerCase()));
+  });
+  if (validConjuncts.length === 0) return null;
+
+  const slots: ColumnSlot[] = relCols.map((c, idx) => ({
+    tableAlias: relation.table,
+    name: c.name,
+    index: idx,
+    typeName: c.typeName,
+  }));
+  const layout = new RowLayout(slots);
+  const evalCtx: EvalContext = { layout, params };
+
+  return (coercedRow: RowData): boolean => {
+    const tuple = new Array<unknown>(relCols.length);
+    for (let i = 0; i < relCols.length; i++) {
+      const v = coercedRow[relCols[i]!.name];
+      tuple[i] = v === undefined ? null : v;
+    }
+    for (let i = 0; i < validConjuncts.length; i++) {
+      if (!evalSqlPredicate(validConjuncts[i]!, tuple, evalCtx)) {
+        return false;
+      }
+    }
+    return true;
+  };
+}
+
+// ============================================================================
+// AST Traversal & Safe SQL Deparsing Helpers
+// ============================================================================
+
+function splitAndConjuncts(node: Node): Node[] {
+  if ("BoolExpr" in node && node.BoolExpr?.boolop === "AND_EXPR") {
+    const out: Node[] = [];
+    for (const arg of node.BoolExpr.args ?? []) {
+      out.push(...splitAndConjuncts(arg));
+    }
+    return out;
+  }
+  return [node];
+}
+
+function analyzeFromTreeForPushdown(
+  node: Node,
+  isPreserved: boolean,
+  visibleCtes: ReadonlySet<string>,
+  defaultSchema: string,
+  allAliases: Map<string, AliasBinding>,
+  preservedAliases: Set<string>,
+  nullableOnCandidates: Array<{ binding: AliasBinding; onNode: Node }>
+): boolean {
+  if ("RangeVar" in node && node.RangeVar) {
+    const rv = node.RangeVar;
+    const relname = rv.relname ?? "";
+    if (!rv.schemaname && visibleCtes.has(relname.toLowerCase())) {
+      return false; // CTE reference
+    }
+    const schema = rv.schemaname || defaultSchema;
+    const aliasOriginal = rv.alias?.aliasname ?? relname;
+    const aliasLower = aliasOriginal.toLowerCase();
+    if (allAliases.has(aliasLower)) {
+      return false;
+    }
+    const binding: AliasBinding = {
+      aliasLower,
+      aliasOriginal,
+      schema,
+      table: relname,
+      tableKey: `${schema}.${relname}`,
+      hasColumnAliases: Boolean(rv.alias?.colnames && rv.alias.colnames.length > 0),
+    };
+    allAliases.set(aliasLower, binding);
+    if (isPreserved) {
+      preservedAliases.add(aliasLower);
+    }
+    return true;
+  }
+
+  if ("JoinExpr" in node && node.JoinExpr) {
+    const j: JoinExpr = node.JoinExpr;
+    if (!j.larg || !j.rarg) return false;
+    const jt = j.jointype ?? "JOIN_INNER";
+
+    if (jt === "JOIN_INNER") {
+      const okL = analyzeFromTreeForPushdown(
+        j.larg,
+        isPreserved,
+        visibleCtes,
+        defaultSchema,
+        allAliases,
+        preservedAliases,
+        nullableOnCandidates
+      );
+      const okR = analyzeFromTreeForPushdown(
+        j.rarg,
+        isPreserved,
+        visibleCtes,
+        defaultSchema,
+        allAliases,
+        preservedAliases,
+        nullableOnCandidates
+      );
+      return okL && okR;
+    }
+
+    if (jt === "JOIN_LEFT") {
+      const okL = analyzeFromTreeForPushdown(
+        j.larg,
+        isPreserved,
+        visibleCtes,
+        defaultSchema,
+        allAliases,
+        preservedAliases,
+        nullableOnCandidates
+      );
+      const okR = analyzeFromTreeForPushdown(
+        j.rarg,
+        false,
+        visibleCtes,
+        defaultSchema,
+        allAliases,
+        preservedAliases,
+        nullableOnCandidates
+      );
+      if (isPreserved && j.quals && "RangeVar" in j.rarg && j.rarg.RangeVar) {
+        const rAlias = (
+          j.rarg.RangeVar.alias?.aliasname ??
+          j.rarg.RangeVar.relname ??
+          ""
+        ).toLowerCase();
+        const b = allAliases.get(rAlias);
+        if (b) {
+          nullableOnCandidates.push({ binding: b, onNode: j.quals });
+        }
+      }
+      return okL && okR;
+    }
+
+    if (jt === "JOIN_RIGHT") {
+      const okL = analyzeFromTreeForPushdown(
+        j.larg,
+        false,
+        visibleCtes,
+        defaultSchema,
+        allAliases,
+        preservedAliases,
+        nullableOnCandidates
+      );
+      const okR = analyzeFromTreeForPushdown(
+        j.rarg,
+        isPreserved,
+        visibleCtes,
+        defaultSchema,
+        allAliases,
+        preservedAliases,
+        nullableOnCandidates
+      );
+      if (isPreserved && j.quals && "RangeVar" in j.larg && j.larg.RangeVar) {
+        const lAlias = (
+          j.larg.RangeVar.alias?.aliasname ??
+          j.larg.RangeVar.relname ??
+          ""
+        ).toLowerCase();
+        const b = allAliases.get(lAlias);
+        if (b) {
+          nullableOnCandidates.push({ binding: b, onNode: j.quals });
+        }
+      }
+      return okL && okR;
+    }
+
+    // `JOIN_FULL`: neither side is preserved
+    const okL = analyzeFromTreeForPushdown(
+      j.larg,
+      false,
+      visibleCtes,
+      defaultSchema,
+      allAliases,
+      preservedAliases,
+      nullableOnCandidates
+    );
+    const okR = analyzeFromTreeForPushdown(
+      j.rarg,
+      false,
+      visibleCtes,
+      defaultSchema,
+      allAliases,
+      preservedAliases,
+      nullableOnCandidates
+    );
+    return okL && okR;
+  }
+
+  return false;
+}
+
+function countPhysicalTableOccurrences(
+  node: unknown,
+  visibleCtes: ReadonlySet<string>,
+  defaultSchema: string,
+  counts: Map<string, number>
+): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      countPhysicalTableOccurrences(item, visibleCtes, defaultSchema, counts);
+    }
+    return;
+  }
+
+  const rec = node as Record<string, unknown>;
+
+  if ("SelectStmt" in rec && rec.SelectStmt) {
+    countSelectTableOccurrences(
+      rec.SelectStmt as SelectStmt,
+      visibleCtes,
+      defaultSchema,
+      counts
+    );
+    return;
+  }
+
+  if ("RangeVar" in rec && rec.RangeVar) {
+    const rv = rec.RangeVar as RangeVar;
+    const relname = rv.relname ?? "";
+    if (!rv.schemaname && visibleCtes.has(relname.toLowerCase())) {
+      return;
+    }
+    const schema = rv.schemaname || defaultSchema;
+    const key = `${schema}.${relname}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    return;
+  }
+
+  // Distinguish root `SelectStmt` object passed directly vs wrapped `{ SelectStmt: ... }`
+  if (
+    "targetList" in rec ||
+    "fromClause" in rec ||
+    "withClause" in rec ||
+    "op" in rec ||
+    "valuesLists" in rec
+  ) {
+    countSelectTableOccurrences(
+      rec as unknown as SelectStmt,
+      visibleCtes,
+      defaultSchema,
+      counts
+    );
+    return;
+  }
+
+  for (const val of Object.values(rec)) {
+    if (val && typeof val === "object") {
+      countPhysicalTableOccurrences(val, visibleCtes, defaultSchema, counts);
+    }
+  }
+}
+
+function countSelectTableOccurrences(
+  stmt: SelectStmt,
+  visibleCtes: ReadonlySet<string>,
+  defaultSchema: string,
+  counts: Map<string, number>
+): void {
+  const nextCtes = new Set(visibleCtes);
+  if (stmt.withClause?.ctes) {
+    const isRec = Boolean(stmt.withClause.recursive);
+    for (const cNode of stmt.withClause.ctes) {
+      if (!("CommonTableExpr" in cNode) || !cNode.CommonTableExpr) continue;
+      const cte = cNode.CommonTableExpr;
+      const name = (cte.ctename ?? "").toLowerCase();
+      if (isRec && name) nextCtes.add(name);
+      if (cte.ctequery) {
+        countPhysicalTableOccurrences(cte.ctequery, nextCtes, defaultSchema, counts);
+      }
+      if (name) nextCtes.add(name);
+    }
+  }
+
+  for (const [k, val] of Object.entries(stmt)) {
+    if (k === "withClause") continue;
+    if (val && typeof val === "object") {
+      countPhysicalTableOccurrences(val, nextCtes, defaultSchema, counts);
+    }
+  }
+}
+
+function collectColumnRefsInExpr(
+  node: unknown
+): Array<{ qualifier?: string; column: string }> {
+  const out: Array<{ qualifier?: string; column: string }> = [];
+  let aborted = false;
+
+  function walk(curr: unknown): void {
+    if (aborted || !curr || typeof curr !== "object") return;
+    if (Array.isArray(curr)) {
+      for (const item of curr) walk(item);
+      return;
+    }
+    const rec = curr as Record<string, unknown>;
+    if ("ColumnRef" in rec && rec.ColumnRef) {
+      const cr = rec.ColumnRef as ColumnRef;
+      const fields = cr.fields ?? [];
+      if (fields.length === 1) {
+        const col = extractPgString(fields[0]);
+        if (!col) {
+          aborted = true;
+          return;
+        }
+        out.push({ column: col });
+      } else if (fields.length >= 2) {
+        const qual = extractPgString(fields[fields.length - 2]);
+        const col = extractPgString(fields[fields.length - 1]);
+        if (!qual || !col) {
+          aborted = true;
+          return;
+        }
+        out.push({ qualifier: qual, column: col });
+      } else {
+        aborted = true;
+      }
+      return;
+    }
+    for (const val of Object.values(rec)) {
+      if (val && typeof val === "object") walk(val);
+    }
+  }
+
+  walk(node);
+  return aborted ? [] : out;
+}
+
+function rewriteExprToUnqualifiedTableCols(node: Node): Node {
+  return cloneRewritingColumnRefs(node) as Node;
+}
+
+function cloneRewritingColumnRefs(curr: unknown): unknown {
+  if (!curr || typeof curr !== "object") return curr;
+  if (Array.isArray(curr)) {
+    return curr.map(cloneRewritingColumnRefs);
+  }
+  const rec = curr as Record<string, unknown>;
+  if ("ColumnRef" in rec && rec.ColumnRef) {
+    const cr = rec.ColumnRef as ColumnRef;
+    const fields = cr.fields ?? [];
+    if (fields.length >= 2) {
+      const lastField = fields[fields.length - 1]!;
+      return {
+        ColumnRef: {
+          fields: [lastField],
+        },
+      };
+    }
+    return curr;
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    copy[k] = v && typeof v === "object" ? cloneRewritingColumnRefs(v) : v;
+  }
+  return copy;
+}
+
+const SAFE_PUSHABLE_OPS = new Set([
+  "=",
+  "<>",
+  "!=",
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "+",
+  "-",
+  "*",
+  "||",
+  "~",
+  "~*",
+  "!~",
+  "!~*",
+]);
+
+const SAFE_PUSHABLE_CAST_TYPES = new Set([
+  "int2",
+  "int4",
+  "int8",
+  "smallint",
+  "integer",
+  "bigint",
+  "float4",
+  "float8",
+  "numeric",
+  "decimal",
+  "text",
+  "varchar",
+  "bpchar",
+  "bool",
+  "boolean",
+  "uuid",
+  "date",
+  "timestamp",
+  "timestamptz",
+]);
+
+const SAFE_PUSHABLE_FUNCS = new Set([
+  "lower",
+  "upper",
+  "trim",
+  "btrim",
+  "ltrim",
+  "rtrim",
+  "length",
+  "char_length",
+  "character_length",
+  "abs",
+  "coalesce",
+  "nullif",
+]);
+
+function quotePgIdent(ident: string): string {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
+function quotePgLiteral(s: string): string {
+  return `'${s.replace(/'/g, "''")}'`;
+}
+
+function deparsePushableSqlExpr(
+  node: Node | undefined,
+  queryParams: readonly unknown[],
+  outParams: unknown[]
+): string | null {
+  if (!node) return null;
+
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const col = extractPgString(fields[fields.length - 1]);
+    if (!col) return null;
+    return quotePgIdent(col);
+  }
+
+  if ("ParamRef" in node && node.ParamRef) {
+    const num = node.ParamRef.number ?? 0;
+    if (num < 1 || num > queryParams.length) return null;
+    const val = queryParams[num - 1];
+    // Reject object/array bind params from raw SQL pushdown if ambiguous without explicit PG cast
+    if (val !== null && typeof val === "object" && !(val instanceof Date)) {
+      return null;
+    }
+    const serialized = val instanceof Date ? val.toISOString() : val;
+    if (serialized === null || serialized === undefined) {
+      return "NULL";
+    }
+    outParams.push(serialized);
+    return `$${outParams.length}`;
+  }
+
+  if ("A_Const" in node && node.A_Const) {
+    const val = decodeAConst(node.A_Const);
+    if (val === null || val === undefined) return "NULL";
+    if (typeof val === "boolean") return val ? "TRUE" : "FALSE";
+    if (typeof val === "number") {
+      if (!Number.isFinite(val)) return null;
+      return String(val);
+    }
+    if (typeof val === "bigint") {
+      return val.toString(10);
+    }
+    if (typeof val === "string") {
+      // Avoid `$digits` inside SQL literals because `buildOrderedParamList` regex-scans `$(\d+)`!
+      if (/\$\d/.test(val)) {
+        outParams.push(val);
+        return `$${outParams.length}`;
+      }
+      return quotePgLiteral(val);
+    }
+    return null;
+  }
+
+  if ("BoolExpr" in node && node.BoolExpr) {
+    const be: BoolExpr = node.BoolExpr;
+    const args = be.args ?? [];
+    if (be.boolop === "NOT_EXPR") {
+      if (args.length !== 1) return null;
+      const inner = deparsePushableSqlExpr(args[0], queryParams, outParams);
+      return inner !== null ? `NOT (${inner})` : null;
+    }
+    if (be.boolop === "AND_EXPR" || be.boolop === "OR_EXPR") {
+      if (args.length === 0) return null;
+      const joiner = be.boolop === "AND_EXPR" ? " AND " : " OR ";
+      const parts: string[] = [];
+      for (const a of args) {
+        const s = deparsePushableSqlExpr(a, queryParams, outParams);
+        if (s === null) return null;
+        parts.push(`(${s})`);
+      }
+      return parts.join(joiner);
+    }
+    return null;
+  }
+
+  if ("NullTest" in node && node.NullTest) {
+    const nt: NullTest = node.NullTest;
+    if (nt.argisrow) return null;
+    const inner = deparsePushableSqlExpr(nt.arg, queryParams, outParams);
+    if (inner === null) return null;
+    return nt.nulltesttype === "IS_NOT_NULL"
+      ? `${inner} IS NOT NULL`
+      : `${inner} IS NULL`;
+  }
+
+  if ("BooleanTest" in node && node.BooleanTest) {
+    const bt: BooleanTest = node.BooleanTest;
+    const inner = deparsePushableSqlExpr(bt.arg, queryParams, outParams);
+    if (inner === null) return null;
+    switch (bt.booltesttype) {
+      case "IS_TRUE":
+        return `${inner} IS TRUE`;
+      case "IS_NOT_TRUE":
+        return `${inner} IS NOT TRUE`;
+      case "IS_FALSE":
+        return `${inner} IS FALSE`;
+      case "IS_NOT_FALSE":
+        return `${inner} IS NOT FALSE`;
+      case "IS_UNKNOWN":
+        return `${inner} IS UNKNOWN`;
+      case "IS_NOT_UNKNOWN":
+        return `${inner} IS NOT UNKNOWN`;
+      default:
+        return null;
+    }
+  }
+
+  if ("TypeCast" in node && node.TypeCast) {
+    const tc: TypeCast = node.TypeCast;
+    if (tc.typeName?.arrayBounds && tc.typeName.arrayBounds.length > 0) {
+      return null;
+    }
+    const tName = extractQualifiedNameLast(tc.typeName?.names)?.toLowerCase();
+    if (!tName || !SAFE_PUSHABLE_CAST_TYPES.has(tName)) return null;
+    const inner = deparsePushableSqlExpr(tc.arg, queryParams, outParams);
+    if (inner === null) return null;
+    const pgType = tName === "int4" ? "integer" : tName === "int8" ? "bigint" : tName === "int2" ? "smallint" : tName === "bpchar" ? "char" : tName;
+    return `(${inner})::${pgType}`;
+  }
+
+  if ("CoalesceExpr" in node && node.CoalesceExpr) {
+    const ce: CoalesceExpr = node.CoalesceExpr;
+    const parts: string[] = [];
+    for (const a of ce.args ?? []) {
+      const s = deparsePushableSqlExpr(a, queryParams, outParams);
+      if (s === null) return null;
+      parts.push(s);
+    }
+    return parts.length > 0 ? `COALESCE(${parts.join(", ")})` : null;
+  }
+
+  if ("MinMaxExpr" in node && node.MinMaxExpr) {
+    const mm: MinMaxExpr = node.MinMaxExpr;
+    const parts: string[] = [];
+    for (const a of mm.args ?? []) {
+      const s = deparsePushableSqlExpr(a, queryParams, outParams);
+      if (s === null) return null;
+      parts.push(s);
+    }
+    if (parts.length === 0) return null;
+    const fn = mm.op === "IS_LEAST" ? "LEAST" : "GREATEST";
+    return `${fn}(${parts.join(", ")})`;
+  }
+
+  if ("FuncCall" in node && node.FuncCall) {
+    const fc: FuncCall = node.FuncCall;
+    if (fc.agg_distinct || fc.agg_star || fc.agg_filter || fc.over || fc.func_variadic) {
+      return null;
+    }
+    const fn = extractQualifiedNameLast(fc.funcname)?.toLowerCase();
+    if (!fn || !SAFE_PUSHABLE_FUNCS.has(fn)) return null;
+    const parts: string[] = [];
+    for (const a of fc.args ?? []) {
+      const s = deparsePushableSqlExpr(a, queryParams, outParams);
+      if (s === null) return null;
+      parts.push(s);
+    }
+    return `${fn}(${parts.join(", ")})`;
+  }
+
+  if ("A_Expr" in node && node.A_Expr) {
+    const ae: A_Expr = node.A_Expr;
+    const kind = ae.kind ?? "AEXPR_OP";
+    const opName = extractQualifiedNameLast(ae.name) ?? "";
+
+    if (kind === "AEXPR_OP") {
+      if (!ae.lexpr && ae.rexpr && (opName === "-" || opName === "+")) {
+        const r = deparsePushableSqlExpr(ae.rexpr, queryParams, outParams);
+        return r !== null ? `${opName}(${r})` : null;
+      }
+      if (!SAFE_PUSHABLE_OPS.has(opName)) return null;
+      const l = deparsePushableSqlExpr(ae.lexpr, queryParams, outParams);
+      const r = deparsePushableSqlExpr(ae.rexpr, queryParams, outParams);
+      if (l === null || r === null) return null;
+      const sqlOp = opName === "!=" ? "<>" : opName;
+      return `(${l} ${sqlOp} ${r})`;
+    }
+
+    if (kind === "AEXPR_DISTINCT" || kind === "AEXPR_NOT_DISTINCT") {
+      const l = deparsePushableSqlExpr(ae.lexpr, queryParams, outParams);
+      const r = deparsePushableSqlExpr(ae.rexpr, queryParams, outParams);
+      if (l === null || r === null) return null;
+      return kind === "AEXPR_NOT_DISTINCT"
+        ? `(${l} IS NOT DISTINCT FROM ${r})`
+        : `(${l} IS DISTINCT FROM ${r})`;
+    }
+
+    if (kind === "AEXPR_LIKE" || kind === "AEXPR_ILIKE") {
+      const l = deparsePushableSqlExpr(ae.lexpr, queryParams, outParams);
+      const r = deparsePushableSqlExpr(ae.rexpr, queryParams, outParams);
+      if (l === null || r === null) return null;
+      const isNot = opName.startsWith("!");
+      const kw =
+        kind === "AEXPR_ILIKE"
+          ? isNot
+            ? "NOT ILIKE"
+            : "ILIKE"
+          : isNot
+            ? "NOT LIKE"
+            : "LIKE";
+      return `(${l} ${kw} ${r})`;
+    }
+
+    if (kind === "AEXPR_IN") {
+      const l = deparsePushableSqlExpr(ae.lexpr, queryParams, outParams);
+      if (l === null || !ae.rexpr || !("List" in ae.rexpr) || !ae.rexpr.List) {
+        return null;
+      }
+      const items = ae.rexpr.List.items ?? [];
+      if (items.length === 0) return null;
+      const parts: string[] = [];
+      for (const item of items) {
+        const s = deparsePushableSqlExpr(item, queryParams, outParams);
+        if (s === null) return null;
+        parts.push(s);
+      }
+      const kw = opName === "<>" ? "NOT IN" : "IN";
+      return `(${l} ${kw} (${parts.join(", ")}))`;
+    }
+
+    if (kind === "AEXPR_BETWEEN" || kind === "AEXPR_NOT_BETWEEN") {
+      const l = deparsePushableSqlExpr(ae.lexpr, queryParams, outParams);
+      if (l === null || !ae.rexpr || !("List" in ae.rexpr) || !ae.rexpr.List) {
+        return null;
+      }
+      const items = ae.rexpr.List.items ?? [];
+      if (items.length !== 2) return null;
+      const lo = deparsePushableSqlExpr(items[0], queryParams, outParams);
+      const hi = deparsePushableSqlExpr(items[1], queryParams, outParams);
+      if (lo === null || hi === null) return null;
+      const kw = kind === "AEXPR_NOT_BETWEEN" ? "NOT BETWEEN" : "BETWEEN";
+      return `(${l} ${kw} ${lo} AND ${hi})`;
+    }
+  }
+
+  return null;
+}

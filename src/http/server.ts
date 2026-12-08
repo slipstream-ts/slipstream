@@ -43,6 +43,10 @@ export interface ElectricServerConfig {
   publicationRefreshDebounceMs?: number;
   publicationManager?: PublicationManager;
   sqlitePath?: string;
+  ivmSqlitePath?: string;
+  liveQueryRehydrateMode?: "persisted" | "resnapshot";
+  idleQueryTtlMs?: number;
+  maxActiveQueries?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
@@ -158,6 +162,17 @@ export async function startElectricServer(
     store,
     snapshotProvider,
     publicationManager,
+    ivmSqlitePath:
+      config.ivmSqlitePath ??
+      (config.sqlitePath && config.sqlitePath !== ":memory:"
+        ? `${config.sqlitePath}.ivm`
+        : undefined),
+    rehydrateMode:
+      config.liveQueryRehydrateMode ??
+      (config.databaseUrl ? "persisted" : "resnapshot"),
+    snapshotBatchSize: config.snapshotBatchSize,
+    idleQueryTtlMs: config.idleQueryTtlMs,
+    maxActiveQueries: config.maxActiveQueries,
     chunkBytesThreshold,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });
@@ -263,6 +278,7 @@ export async function startElectricServer(
         }
         await publicationManager?.close().catch(() => {});
         await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+        liveQueryManager.close();
         store.close?.();
       },
     };

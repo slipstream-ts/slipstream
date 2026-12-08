@@ -38,6 +38,8 @@ export interface ColumnSlot {
   readonly name: string;
   /** Position inside `TupleValues`. */
   readonly index: number;
+  /** Optional PostgreSQL column type name (`int4`, `text`, `bool`, etc.). */
+  readonly typeName?: string;
   /** Hidden from `SELECT *` expansion (e.g. superseded USING/NATURAL raw side or synthetic internal slot). */
   readonly hiddenFromStar?: boolean;
   /** Only resolvable via `tableAlias.name`, skipped during unqualified column lookup. */
@@ -286,6 +288,9 @@ export function canonicalValueKey(val: unknown): string {
   if (val instanceof SqlRowTuple) {
     return `R:[${val.elements.map(canonicalValueKey).join(",")}]`;
   }
+  if (val instanceof Set) {
+    return `SET:[${[...val].map(canonicalValueKey).sort().join(",")}]`;
+  }
   if (Array.isArray(val)) {
     return `A:[${val.map(canonicalValueKey).join(",")}]`;
   }
@@ -450,11 +455,11 @@ export function sqlCompareNonNull(a: unknown, b: unknown): number {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
-function looksLikeTimestamp(s: string): boolean {
+export function looksLikeTimestamp(s: string): boolean {
   return /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2})?/.test(s);
 }
 
-function normalizePgTimestamp(s: string): string {
+export function normalizePgTimestamp(s: string): string {
   let out = s.trim();
   if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(out)) {
     out = out.replace(" ", "T");

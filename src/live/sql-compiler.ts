@@ -35,6 +35,7 @@ import {
   reduce,
   type IStreamBuilder,
   type KeyValue,
+  type PipedOperator,
   type RootStreamBuilder,
 } from "@tanstack/db-ivm";
 import type {
@@ -82,6 +83,14 @@ import {
   type TupleValues,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
+import {
+  createSqliteDistinctOperator,
+  createSqliteJoinOperator,
+  createSqliteReduceOperator,
+  createSqliteTopKOperator,
+  type JoinMode,
+  type SqliteIvmStateStore,
+} from "./sqlite-ivm-store.ts";
 
 function unwrapSelectStmt(node: Node | undefined): SelectStmt | undefined {
   if (node && "SelectStmt" in node && node.SelectStmt) {
@@ -107,6 +116,20 @@ export interface OutputRowDelta {
   readonly multiplicityDelta: number;
 }
 
+export interface SqliteCircuitStateBinding {
+  readonly store: SqliteIvmStateStore;
+  readonly handle: string;
+  /** When `true`, reattaches to persisted SQLite operator state without re-seeding `unitInput`. */
+  readonly rehydrateExistingState?: boolean;
+}
+
+export interface IncrementalChangeOp {
+  readonly operation: "insert" | "update" | "delete";
+  readonly key: string;
+  readonly value: RowData;
+  readonly oldValue?: RowData;
+}
+
 export interface CompiledLiveSqlCircuit {
   readonly sql: string;
   readonly graph: D2;
@@ -120,6 +143,14 @@ export interface CompiledLiveSqlCircuit {
   getOrderedRows(): RowData[];
   /** Returns the current keyed row state map (`ChangeMessage.key -> RowData`) for diffing into `ShapeLogStore`. */
   getKeyedRowMap(): Map<string, RowData>;
+  /**
+   * Computes `O(|Δout|)` incremental `insert`/`update`/`delete` operations for the latest
+   * `pushTableDeltas` batch via point lookups (`getPrevRow`) without scanning all output rows.
+   * Returns `null` when top-level `ORDER BY` rank recalculation or a semantic-key collision requires full diffing.
+   */
+  tryConsumeIncrementalOps(
+    getPrevRow: (key: string) => RowData | undefined
+  ): IncrementalChangeOp[] | null;
 }
 
 /** Interns computed tuples by canonical key so unchanged rows keep `===` reference identity inside `reduce`. */
@@ -193,7 +224,178 @@ interface CompiledCteEntry {
   uncorrelated?: CompiledRelation;
 }
 
-interface CompilerEnv {
+interface OperatorBackend {
+  opJoin<K, V1, V2>(
+    other: IStreamBuilder<KeyValue<K, V2>>,
+    mode: JoinMode
+  ): PipedOperator<
+    KeyValue<K, V1>,
+    KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
+  >;
+  opReduce<K, V1, V2>(
+    fn: (values: Array<[V1, number]>) => Array<[V2, number]>
+  ): PipedOperator<KeyValue<K, V1>, KeyValue<K, V2>>;
+  opDistinct<K, V>(
+    by: (item: KeyValue<K, V>) => unknown
+  ): PipedOperator<KeyValue<K, V>, KeyValue<number, V>>;
+  opTopK(
+    sortNodes: readonly Node[],
+    limitNode: Node | undefined,
+    offsetNode: Node | undefined,
+    evalCtx: EvalContext
+  ): PipedOperator<
+    KeyValue<string, TupleValues>,
+    KeyValue<string, TupleValues>
+  >;
+}
+
+function createInMemoryTopKOperator(
+  sortNodes: readonly Node[],
+  limitNode: Node | undefined,
+  offsetNode: Node | undefined,
+  evalCtx: EvalContext
+): PipedOperator<KeyValue<string, TupleValues>, KeyValue<string, TupleValues>> {
+  const sortCmp =
+    sortNodes.length > 0 ? buildTupleSortComparator(sortNodes, evalCtx) : null;
+  const interner = new TupleInterner<TupleValues>();
+
+  return reduce((entries: Array<[TupleValues, number]>) => {
+    const expanded: TupleValues[] = [];
+    for (const [tuple, mult] of entries) {
+      if (mult <= 0) continue;
+      for (let c = 0; c < mult; c++) {
+        expanded.push(tuple);
+      }
+    }
+    if (expanded.length === 0) return [];
+
+    const sampleTuple = expanded[0]!;
+    const limitRaw = limitNode
+      ? evalSqlExpr(limitNode, sampleTuple, evalCtx)
+      : null;
+    const offsetRaw = offsetNode
+      ? evalSqlExpr(offsetNode, sampleTuple, evalCtx)
+      : 0;
+
+    const offsetNum =
+      offsetRaw === null || offsetRaw === undefined
+        ? 0
+        : Math.max(0, Number(offsetRaw));
+    const limitNum =
+      limitRaw === null || limitRaw === undefined
+        ? null
+        : Math.max(0, Number(limitRaw));
+
+    expanded.sort((a, b) => {
+      if (sortCmp) {
+        const c = sortCmp(a, b);
+        if (c !== 0) return c;
+      }
+      const ka = canonicalTupleKey(a);
+      const kb = canonicalTupleKey(b);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+
+    const sliced =
+      limitNum === null
+        ? expanded.slice(offsetNum)
+        : expanded.slice(offsetNum, offsetNum + limitNum);
+
+    const counts = new Map<string, { tuple: TupleValues; count: number }>();
+    const mark = interner.beginPass();
+    for (const t of sliced) {
+      const tk = canonicalTupleKey(t);
+      const ex = counts.get(tk);
+      if (ex) {
+        ex.count++;
+      } else {
+        counts.set(tk, {
+          tuple: interner.intern(tk, t, mark),
+          count: 1,
+        });
+      }
+    }
+    interner.sweep(mark);
+    return [...counts.values()].map(
+      (e) => [e.tuple, e.count] as [TupleValues, number]
+    );
+  });
+}
+
+function createInMemoryOperatorBackend(): OperatorBackend {
+  return {
+    opJoin<K, V1, V2>(
+      other: IStreamBuilder<KeyValue<K, V2>>,
+      mode: JoinMode
+    ) {
+      return join(other, mode) as unknown as PipedOperator<
+        KeyValue<K, V1>,
+        KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
+      >;
+    },
+    opReduce(fn) {
+      return reduce(fn);
+    },
+    opDistinct(by) {
+      return distinct(by);
+    },
+    opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
+      return createInMemoryTopKOperator(
+        sortNodes,
+        limitNode,
+        offsetNode,
+        evalCtx
+      );
+    },
+  };
+}
+
+function createSqliteOperatorBackend(
+  binding: SqliteCircuitStateBinding
+): OperatorBackend {
+  let opCounter = 0;
+  return {
+    opJoin(other, mode) {
+      return createSqliteJoinOperator(
+        binding.store,
+        binding.handle,
+        ++opCounter,
+        other,
+        mode
+      );
+    },
+    opReduce(fn) {
+      return createSqliteReduceOperator(
+        binding.store,
+        binding.handle,
+        ++opCounter,
+        fn
+      );
+    },
+    opDistinct(by) {
+      return createSqliteDistinctOperator(
+        binding.store,
+        binding.handle,
+        ++opCounter,
+        by
+      );
+    },
+    opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
+      return createSqliteTopKOperator(
+        binding.store,
+        binding.handle,
+        ++opCounter,
+        sortNodes,
+        limitNode,
+        offsetNode,
+        evalCtx,
+        canonicalTupleKey
+      );
+    },
+  };
+}
+
+interface CompilerEnv extends OperatorBackend {
   readonly graph: D2;
   readonly catalog: TableSchemaCatalog;
   readonly defaultSchema: string;
@@ -213,10 +415,12 @@ export function compileLiveSqlCircuit(options: {
   params?: readonly unknown[];
   catalog: TableSchemaCatalog;
   defaultSchema?: string;
+  ivmState?: SqliteCircuitStateBinding;
 }): CompiledLiveSqlCircuit {
   const defaultSchema = options.defaultSchema ?? "public";
   const params = options.params ?? [];
   const parsed = parseLiveSelectSync(options.sql, defaultSchema);
+  const ivmState = options.ivmState;
 
   const graph = new D2();
   const baseTableStreams = new Map<
@@ -247,7 +451,12 @@ export function compileLiveSqlCircuit(options: {
     corrKeys: [],
   };
 
+  const opBackend = ivmState
+    ? createSqliteOperatorBackend(ivmState)
+    : createInMemoryOperatorBackend();
+
   const env: CompilerEnv = {
+    ...opBackend,
     graph,
     catalog: options.catalog,
     defaultSchema,
@@ -261,10 +470,14 @@ export function compileLiveSqlCircuit(options: {
 
   const compiled = compileSelectStmt(parsed.stmt, env, true);
 
-  // Maintain live consolidated multiset of output tuples
+  // Maintain live consolidated multiset of output tuples (in SQLite when `ivmState` is active, else in-memory Map)
   const activeCounts = new Map<
     string,
     { tuple: TupleValues; count: number }
+  >();
+  const lastTickTouched = new Map<
+    string,
+    { tuple: TupleValues; startMult: number; endMult: number }
   >();
 
   compiled.stream.pipe(
@@ -272,19 +485,44 @@ export function compileLiveSqlCircuit(options: {
       for (const [[_corrKey, tuple], delta] of ms.getInner()) {
         if (delta === 0) continue;
         const tKey = canonicalTupleKey(tuple);
-        const existing = activeCounts.get(tKey);
-        if (!existing) {
-          // IMPORTANT: Do NOT drop negative deltas mid-batch! Bilinear join updates emit
-          // `(-1, -1, +1)` across distinct tuple allocations that must sum algebraically to `-1`!
-          activeCounts.set(tKey, { tuple, count: delta });
+        let prevMult: number;
+        let nextMult: number;
+
+        if (ivmState) {
+          const res = ivmState.store.addOutputTupleDelta(
+            ivmState.handle,
+            tKey,
+            tuple,
+            delta
+          );
+          prevMult = res.prevMult;
+          nextMult = res.nextMult;
         } else {
-          const next = existing.count + delta;
-          if (next === 0) {
+          const existing = activeCounts.get(tKey);
+          prevMult = existing?.count ?? 0;
+          nextMult = prevMult + delta;
+          if (!existing) {
+            // IMPORTANT: Do NOT drop negative deltas mid-batch! Bilinear join updates emit
+            // `(-1, -1, +1)` across distinct tuple allocations that must sum algebraically to `-1`!
+            activeCounts.set(tKey, { tuple, count: delta });
+          } else if (nextMult === 0) {
             activeCounts.delete(tKey);
           } else {
-            existing.count = next;
+            existing.count = nextMult;
             if (delta > 0) existing.tuple = tuple;
           }
+        }
+
+        const touched = lastTickTouched.get(tKey);
+        if (!touched) {
+          lastTickTouched.set(tKey, {
+            tuple,
+            startMult: prevMult,
+            endMult: nextMult,
+          });
+        } else {
+          touched.endMult = nextMult;
+          if (delta > 0) touched.tuple = tuple;
         }
       }
     })
@@ -292,10 +530,21 @@ export function compileLiveSqlCircuit(options: {
 
   graph.finalize();
 
-  // Seed the 1-row unit stream `["0", []]` once so empty-FROM queries and
-  // ungrouped global aggregates (`SELECT COUNT(*) FROM empty_tbl`) work immediately!
-  unitInput.sendData(new MultiSet([[["0", [] as TupleValues], 1]]));
-  graph.run();
+  // Seed the 1-row unit stream `["0", []]` once on initial creation!
+  // On zero-resnapshot restart rehydration (`rehydrateExistingState: true`), SQLite operators
+  // already contain the seeded unit state and base-table B-trees!
+  if (!ivmState?.rehydrateExistingState) {
+    if (ivmState) {
+      ivmState.store.runInTransaction(() => {
+        unitInput.sendData(new MultiSet([[["0", [] as TupleValues], 1]]));
+        graph.run();
+      });
+    } else {
+      unitInput.sendData(new MultiSet([[["0", [] as TupleValues], 1]]));
+      graph.run();
+    }
+  }
+  lastTickTouched.clear();
 
   const colNames = compiled.outputColumns.map((c) => c.name);
   const semanticIndices = compiled.semanticKeyIndices;
@@ -310,15 +559,30 @@ export function compileLiveSqlCircuit(options: {
     return obj;
   }
 
+  function shallowEqualRows(a: RowData, b: RowData): boolean {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (canonicalValueKey(a[k]) !== canonicalValueKey(b[k])) return false;
+    }
+    return true;
+  }
+
   function getSortedEntries(): Array<{
     tKey: string;
     tuple: TupleValues;
     count: number;
   }> {
-    const list: Array<{ tKey: string; tuple: TupleValues; count: number }> = [];
-    for (const [tKey, entry] of activeCounts) {
-      if (entry.count > 0) {
-        list.push({ tKey, tuple: entry.tuple, count: entry.count });
+    let list: Array<{ tKey: string; tuple: TupleValues; count: number }>;
+    if (ivmState) {
+      list = ivmState.store.getPositiveOutputs(ivmState.handle);
+    } else {
+      list = [];
+      for (const [tKey, entry] of activeCounts) {
+        if (entry.count > 0) {
+          list.push({ tKey, tuple: entry.tuple, count: entry.count });
+        }
       }
     }
     if (outComparator) {
@@ -340,30 +604,162 @@ export function compileLiveSqlCircuit(options: {
     hasOrderBy: Boolean(outComparator),
 
     pushTableDeltas(deltasByTableKey) {
-      let pushed = false;
-      for (const [tableKey, deltas] of deltasByTableKey) {
-        if (deltas.length === 0) continue;
-        const entry = baseTableStreams.get(tableKey);
-        if (!entry) continue;
-        const cols = entry.relation.columns;
-        const msItems: Array<[TupleValues, number]> = [];
-        for (const [row, mult] of deltas) {
-          if (mult === 0) continue;
-          const tuple = new Array<unknown>(cols.length);
-          for (let i = 0; i < cols.length; i++) {
-            const v = row[cols[i]!.name];
-            tuple[i] = v === undefined ? null : v;
+      lastTickTouched.clear();
+      const exec = () => {
+        let pushed = false;
+        for (const [tableKey, deltas] of deltasByTableKey) {
+          if (deltas.length === 0) continue;
+          const entry = baseTableStreams.get(tableKey);
+          if (!entry) continue;
+          const cols = entry.relation.columns;
+          const msItems: Array<[TupleValues, number]> = [];
+          for (const [row, mult] of deltas) {
+            if (mult === 0) continue;
+            const tuple = new Array<unknown>(cols.length);
+            for (let i = 0; i < cols.length; i++) {
+              const v = row[cols[i]!.name];
+              tuple[i] = v === undefined ? null : v;
+            }
+            msItems.push([tuple, mult]);
           }
-          msItems.push([tuple, mult]);
+          if (msItems.length > 0) {
+            entry.input.sendData(new MultiSet(msItems));
+            pushed = true;
+          }
         }
-        if (msItems.length > 0) {
-          entry.input.sendData(new MultiSet(msItems));
-          pushed = true;
+        if (pushed) {
+          graph.run();
+        }
+      };
+
+      if (ivmState) {
+        ivmState.store.runInTransaction(exec);
+      } else {
+        exec();
+      }
+    },
+
+    tryConsumeIncrementalOps(getPrevRow) {
+      if (outComparator) {
+        lastTickTouched.clear();
+        return null;
+      }
+      if (lastTickTouched.size === 0) {
+        return [];
+      }
+
+      if (!semanticIndices || semanticIndices.length === 0) {
+        const ops: IncrementalChangeOp[] = [];
+        for (const [tKey, info] of lastTickTouched) {
+          const oldC = Math.max(0, info.startMult);
+          const newC = Math.max(0, info.endMult);
+          if (oldC === newC) continue;
+          const baseHash = hashShort(tKey);
+          if (newC < oldC) {
+            const fallbackRow = tupleToRowObject(info.tuple);
+            for (let c = newC; c < oldC; c++) {
+              const k = `live/r/${baseHash}#${c}`;
+              ops.push({
+                operation: "delete",
+                key: k,
+                value: getPrevRow(k) ?? fallbackRow,
+              });
+            }
+          } else {
+            const rowObj = tupleToRowObject(info.tuple);
+            for (let c = oldC; c < newC; c++) {
+              ops.push({
+                operation: "insert",
+                key: `live/r/${baseHash}#${c}`,
+                value: c === oldC ? rowObj : { ...rowObj },
+              });
+            }
+          }
+        }
+        lastTickTouched.clear();
+        return ops;
+      }
+
+      // Semantic-keyed incremental diff (`live/g/<hash>`), falling back cleanly to `null` if any collision exists
+      const bySemKey = new Map<
+        string,
+        { removed: TupleValues[]; added: TupleValues[] }
+      >();
+
+      for (const info of lastTickTouched.values()) {
+        const oldC = Math.max(0, info.startMult);
+        const newC = Math.max(0, info.endMult);
+        if (oldC > 1 || newC > 1) {
+          lastTickTouched.clear();
+          return null;
+        }
+        if (oldC === newC) continue;
+        const sk = semanticIndices
+          .map((idx) => canonicalValueKey(info.tuple[idx]))
+          .join("|");
+        const semRowKey = `live/g/${hashShort(sk)}`;
+        let group = bySemKey.get(semRowKey);
+        if (!group) {
+          group = { removed: [], added: [] };
+          bySemKey.set(semRowKey, group);
+        }
+        if (oldC === 1 && newC === 0) {
+          group.removed.push(info.tuple);
+        } else if (oldC === 0 && newC === 1) {
+          group.added.push(info.tuple);
         }
       }
-      if (pushed) {
-        graph.run();
+
+      const ops: IncrementalChangeOp[] = [];
+      for (const [semRowKey, group] of bySemKey) {
+        if (group.removed.length > 1 || group.added.length > 1) {
+          lastTickTouched.clear();
+          return null;
+        }
+        if (group.removed.length === 1 && group.added.length === 0) {
+          const prev = getPrevRow(semRowKey);
+          if (!prev) {
+            // Previously collided under `live/r/...` -> let full diff reconcile
+            lastTickTouched.clear();
+            return null;
+          }
+          ops.push({
+            operation: "delete",
+            key: semRowKey,
+            value: prev,
+          });
+        } else if (group.removed.length === 1 && group.added.length === 1) {
+          const prev = getPrevRow(semRowKey);
+          if (!prev) {
+            lastTickTouched.clear();
+            return null;
+          }
+          const nextObj = tupleToRowObject(group.added[0]!);
+          if (!shallowEqualRows(prev, nextObj)) {
+            ops.push({
+              operation: "update",
+              key: semRowKey,
+              value: nextObj,
+              oldValue: prev,
+            });
+          }
+        } else if (group.removed.length === 0 && group.added.length === 1) {
+          const existing = getPrevRow(semRowKey);
+          if (existing !== undefined) {
+            // Another active row already owns `semRowKey` -> collision!
+            lastTickTouched.clear();
+            return null;
+          }
+          ops.push({
+            operation: "insert",
+            key: semRowKey,
+            value: tupleToRowObject(group.added[0]!),
+          });
+        }
       }
+
+      lastTickTouched.clear();
+      return ops;
     },
 
     getOrderedRows() {
@@ -751,7 +1147,7 @@ function compileSelectStmt(
             [corrKey, tuple] as KeyValue<string, TupleValues>,
           ] as KeyValue<string, KeyValue<string, TupleValues>>;
         }),
-        reduce((entries) => {
+        env.opReduce((entries) => {
           const candidates: Array<KeyValue<string, TupleValues>> = [];
           for (const [pair, mult] of entries) {
             if (mult <= 0) continue;
@@ -785,7 +1181,7 @@ function compileSelectStmt(
   // If plain `SELECT DISTINCT`, deduplicate projected output values BEFORE `LIMIT`/`OFFSET`!
   if (isPlainDistinct) {
     extendedStream = extendedStream.pipe(
-      distinct(([corrKey, tuple]) => {
+      env.opDistinct(([corrKey, tuple]) => {
         const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
         return `${corrKey}|${canonicalTupleKey(projectedSlice)}`;
       }),
@@ -809,73 +1205,13 @@ function compileSelectStmt(
     | undefined;
 
   if (hasLimitOrOffset) {
-    const sortCmp =
-      resolvedSortNodes.length > 0
-        ? buildTupleSortComparator(resolvedSortNodes, combinedCtx)
-        : null;
-    const interner = new TupleInterner<TupleValues>();
-
     extendedStream = extendedStream.pipe(
-      reduce((entries) => {
-        const expanded: TupleValues[] = [];
-        for (const [tuple, mult] of entries) {
-          if (mult <= 0) continue;
-          for (let c = 0; c < mult; c++) {
-            expanded.push(tuple);
-          }
-        }
-        if (expanded.length === 0) return [];
-
-        const sampleTuple = expanded[0]!;
-        const limitRaw = stmt.limitCount
-          ? evalSqlExpr(stmt.limitCount, sampleTuple, combinedCtx)
-          : null;
-        const offsetRaw = stmt.limitOffset
-          ? evalSqlExpr(stmt.limitOffset, sampleTuple, combinedCtx)
-          : 0;
-
-        const offsetNum =
-          offsetRaw === null || offsetRaw === undefined
-            ? 0
-            : Math.max(0, Number(offsetRaw));
-        const limitNum =
-          limitRaw === null || limitRaw === undefined
-            ? null
-            : Math.max(0, Number(limitRaw));
-
-        expanded.sort((a, b) => {
-          if (sortCmp) {
-            const c = sortCmp(a, b);
-            if (c !== 0) return c;
-          }
-          const ka = canonicalTupleKey(a);
-          const kb = canonicalTupleKey(b);
-          return ka < kb ? -1 : ka > kb ? 1 : 0;
-        });
-
-        const sliced =
-          limitNum === null
-            ? expanded.slice(offsetNum)
-            : expanded.slice(offsetNum, offsetNum + limitNum);
-
-        // Collapse duplicate sliced tuples into [tuple, count]
-        const counts = new Map<string, { tuple: TupleValues; count: number }>();
-        const mark = interner.beginPass();
-        for (const t of sliced) {
-          const tk = canonicalTupleKey(t);
-          const ex = counts.get(tk);
-          if (ex) {
-            ex.count++;
-          } else {
-            counts.set(tk, {
-              tuple: interner.intern(tk, t, mark),
-              count: 1,
-            });
-          }
-        }
-        interner.sweep(mark);
-        return [...counts.values()].map((e) => [e.tuple, e.count]);
-      })
+      env.opTopK(
+        resolvedSortNodes,
+        stmt.limitCount,
+        stmt.limitOffset,
+        combinedCtx
+      )
     );
   }
 
@@ -1139,7 +1475,7 @@ function compileRecursiveCte(
   const MAX_RECURSIVE_ITERATIONS = 512;
 
   const fixedPointStream: ScopedStream = combinedInput.pipe(
-    reduce((entries) => {
+    env.opReduce((entries) => {
       const anchorByCorr = new Map<string, TupleValues[]>();
       const baseSnapshot = new Map<string, TupleValues[]>();
       for (const tKey of recTables) baseSnapshot.set(tKey, []);
@@ -1286,6 +1622,7 @@ function evaluateOneRecursiveStep(
 
   let salt = 0;
   const miniEnv: CompilerEnv = {
+    ...createInMemoryOperatorBackend(),
     graph: miniGraph,
     catalog: parentEnv.catalog,
     defaultSchema: parentEnv.defaultSchema,
@@ -1426,7 +1763,7 @@ function compileSetOperation(
 
     combinedStream = leftTagged.pipe(
       concat(rightTagged),
-      reduce((entries) => {
+      env.opReduce((entries) => {
         let lMult = 0;
         let rMult = 0;
         let sampleCorrKey = "0";
@@ -1506,61 +1843,10 @@ function compileSetOperation(
         : undefined;
 
     if (stmt.limitCount || stmt.limitOffset) {
-      const interner = new TupleInterner<TupleValues>();
       resultRel = {
         ...resultRel,
         stream: resultRel.stream.pipe(
-          reduce((entries) => {
-            const expanded: TupleValues[] = [];
-            for (const [tup, mult] of entries) {
-              if (mult <= 0) continue;
-              for (let c = 0; c < mult; c++) expanded.push(tup);
-            }
-            if (expanded.length === 0) return [];
-            const sample = expanded[0]!;
-            const limitRaw = stmt.limitCount
-              ? evalSqlExpr(stmt.limitCount, sample, ctx)
-              : null;
-            const offsetRaw = stmt.limitOffset
-              ? evalSqlExpr(stmt.limitOffset, sample, ctx)
-              : 0;
-            const off =
-              offsetRaw === null || offsetRaw === undefined
-                ? 0
-                : Math.max(0, Number(offsetRaw));
-            const lim =
-              limitRaw === null || limitRaw === undefined
-                ? null
-                : Math.max(0, Number(limitRaw));
-
-            expanded.sort((a, b) => {
-              if (sortCmp) {
-                const c = sortCmp(a, b);
-                if (c !== 0) return c;
-              }
-              const ka = canonicalTupleKey(a);
-              const kb = canonicalTupleKey(b);
-              return ka < kb ? -1 : ka > kb ? 1 : 0;
-            });
-
-            const sliced =
-              lim === null
-                ? expanded.slice(off)
-                : expanded.slice(off, off + lim);
-            const counts = new Map<
-              string,
-              { tuple: TupleValues; count: number }
-            >();
-            const mark = interner.beginPass();
-            for (const t of sliced) {
-              const tk = canonicalTupleKey(t);
-              const ex = counts.get(tk);
-              if (ex) ex.count++;
-              else counts.set(tk, { tuple: interner.intern(tk, t, mark), count: 1 });
-            }
-            interner.sweep(mark);
-            return [...counts.values()].map((e) => [e.tuple, e.count]);
-          })
+          env.opTopK(resolvedSort, stmt.limitCount, stmt.limitOffset, ctx)
         ),
       };
     }
@@ -1801,7 +2087,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
   );
 
   const stream: ScopedStream = domainKeyed.pipe(
-    join(tableKeyed, "inner"),
+    env.opJoin(tableKeyed, "inner"),
     map(([_z, [domPair, tblTuple]]) => {
       const [corrKey, corrTuple] = domPair!;
       const t = tblTuple!;
@@ -1901,7 +2187,7 @@ function compileRangeFunction(
 
   const interner = new TupleInterner<TupleValues>();
   const stream: ScopedStream = env.domain.stream.pipe(
-    reduce((entries) => {
+    env.opReduce((entries) => {
       const results: Array<[TupleValues, number]> = [];
       const mark = interner.beginPass();
 
@@ -2064,7 +2350,7 @@ function compileLateralJoin(
         KeyValue<string, TupleValues>
       >;
     }),
-    distinct(([_z, [dKey]]) => dKey),
+    env.opDistinct(([_z, [dKey]]) => dKey),
     map(([_h, pair]) => pair)
   );
 
@@ -2124,7 +2410,7 @@ function compileLateralJoin(
   if (joinType === "JOIN_INNER" || !quals) {
     const ivmMode = joinType === "JOIN_LEFT" ? "left" : "inner";
     let joined: ScopedStream = leftKeyed.pipe(
-      join(rightKeyed, ivmMode),
+      env.opJoin(rightKeyed, ivmMode),
       map(([_dKey, [lPair, rTup]]) => {
         const [corrKey, lTup] = lPair!;
         const out = new Array<unknown>(leftWidth + rightVisibleCount);
@@ -2169,7 +2455,7 @@ function compileLateralJoin(
 
   // `LEFT JOIN LATERAL ... ON quals`: inner-match filtered by `quals` UNION unmatched left rows via `anti` join!
   let innerMatched: ScopedStream = leftKeyed.pipe(
-    join(rightKeyed, "inner"),
+    env.opJoin(rightKeyed, "inner"),
     map(([_dKey, [lPair, rTup]]) => {
       const [corrKey, lTup] = lPair!;
       const out = new Array<unknown>(leftWidth + rightVisibleCount);
@@ -2213,7 +2499,7 @@ function compileLateralJoin(
     ] as KeyValue<string, number>)
   );
   const unmatchedLeft: ScopedStream = leftByRowKey.pipe(
-    join(matchedLeftKeys, "anti"),
+    env.opJoin(matchedLeftKeys, "anti"),
     map(([_rk, [lPair]]) => {
       const [ck, lTup] = lPair!;
       const out = new Array<unknown>(leftWidth + rightVisibleCount);
@@ -2480,7 +2766,7 @@ function combineStreamsWithJoin(
   // Fast Direct Path: Pure equijoin (no residual non-equi condition) OR `INNER JOIN` with residual filter!
   if (!residualQual || joinType === "JOIN_INNER") {
     let joinedStream: ScopedStream = leftKeyed.pipe(
-      join(rightKeyed, ivmJoinType),
+      env.opJoin(rightKeyed, ivmJoinType),
       map(([_jk, [lPair, rPair]]) => {
         const corrKey = lPair ? lPair[0] : rPair![0];
         const merged = buildMergedTuple(
@@ -2526,7 +2812,7 @@ function combineStreamsWithJoin(
   // Tag left & right input instances by `(corrKey, canonicalTupleKey)` so bag multiplicities
   // and partially-matched duplicate keys reconcile with 100% accuracy!
   const innerCandidates = leftKeyed.pipe(
-    join(rightKeyed, "inner"),
+    env.opJoin(rightKeyed, "inner"),
     map(([_jk, [lPair, rPair]]) => {
       const corrKey = lPair![0];
       const lTup = lPair![1];
@@ -2582,7 +2868,7 @@ function combineStreamsWithJoin(
       })
     );
     const unmatchedLeft: ScopedStream = leftByIdentity.pipe(
-      join(matchedLeftIdentities, "anti"),
+      env.opJoin(matchedLeftIdentities, "anti"),
       map(([_id, [lPair]]) => {
         const [ck, lTup] = lPair!;
         return [ck, buildMergedTuple(lTup, null)] as KeyValue<
@@ -2611,7 +2897,7 @@ function combineStreamsWithJoin(
       })
     );
     const unmatchedRight: ScopedStream = rightByIdentity.pipe(
-      join(matchedRightIdentities, "anti"),
+      env.opJoin(matchedRightIdentities, "anti"),
       map(([_id, [rPair]]) => {
         const [ck, rTup] = rPair!;
         return [ck, buildMergedTuple(null, rTup)] as KeyValue<
@@ -2862,7 +3148,8 @@ function attachExpressionSublinks(
       const subCompiled = compileSelectStmt(subStmt, uncorrEnv, false);
       const summaryStream = summarizeSubqueryStream(
         subCompiled,
-        sl.subLinkType ?? "EXPR_SUBLINK"
+        sl.subLinkType ?? "EXPR_SUBLINK",
+        env
       );
 
       const curOnZero = curRel.stream.pipe(
@@ -2877,7 +3164,7 @@ function attachExpressionSublinks(
       );
 
       const nextStream: ScopedStream = curOnZero.pipe(
-        join(summaryStream, "left"),
+        env.opJoin(summaryStream, "left"),
         map(([_z, [cPair, subSummary]]) => {
           const [ck, tup] = cPair!;
           const out = new Array<unknown>(curWidth + 1);
@@ -2933,7 +3220,7 @@ function attachExpressionSublinks(
           KeyValue<string, TupleValues>
         >;
       }),
-      distinct(([_z, [dKey]]) => dKey),
+      env.opDistinct(([_z, [dKey]]) => dKey),
       map(([_h, pair]) => pair)
     );
 
@@ -2949,7 +3236,8 @@ function attachExpressionSublinks(
     const subCompiled = compileCorrelatedSelectOptimized(subStmt, subEnv);
     const summaryByDomainKey = summarizeSubqueryStream(
       subCompiled,
-      sl.subLinkType ?? "EXPR_SUBLINK"
+      sl.subLinkType ?? "EXPR_SUBLINK",
+      env
     );
 
     const outerByDomainKey = curRel.stream.pipe(
@@ -2968,7 +3256,7 @@ function attachExpressionSublinks(
     );
 
     const nextStream: ScopedStream = outerByDomainKey.pipe(
-      join(summaryByDomainKey, "left"),
+      env.opJoin(summaryByDomainKey, "left"),
       map(([_dKey, [cPair, subSummary]]) => {
         const [ck, tup] = cPair!;
         const out = new Array<unknown>(curWidth + 1);
@@ -3108,7 +3396,7 @@ function compileCorrelatedSelectOptimized(
           );
 
           const fastFromStream: ScopedStream = domainKeyed.pipe(
-            join(tableKeyed, "inner"),
+            env.opJoin(tableKeyed, "inner"),
             map(([_jk, [domPair, tblTuple]]) => {
               const [corrKey, corrTuple] = domPair!;
               const t = tblTuple!;
@@ -3397,7 +3685,7 @@ function finishPostWhereSelectPipeline(
           [corrKey, tuple] as KeyValue<string, TupleValues>,
         ] as KeyValue<string, KeyValue<string, TupleValues>>;
       }),
-      reduce((entries) => {
+      env.opReduce((entries) => {
         const candidates: Array<KeyValue<string, TupleValues>> = [];
         for (const [pair, mult] of entries) {
           if (mult > 0) candidates.push(pair);
@@ -3420,7 +3708,7 @@ function finishPostWhereSelectPipeline(
     );
   } else if (isPlainDistinct) {
     extendedStream = extendedStream.pipe(
-      distinct(([corrKey, tuple]) => {
+      env.opDistinct(([corrKey, tuple]) => {
         const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
         return `${corrKey}|${canonicalTupleKey(projectedSlice)}`;
       }),
@@ -3436,60 +3724,13 @@ function finishPostWhereSelectPipeline(
   }
 
   if (stmt.limitCount || stmt.limitOffset) {
-    const sortCmp =
-      resolvedSortNodes.length > 0
-        ? buildTupleSortComparator(resolvedSortNodes, combinedCtx)
-        : null;
-    const interner = new TupleInterner<TupleValues>();
     extendedStream = extendedStream.pipe(
-      reduce((entries) => {
-        const expanded: TupleValues[] = [];
-        for (const [tup, mult] of entries) {
-          if (mult <= 0) continue;
-          for (let c = 0; c < mult; c++) expanded.push(tup);
-        }
-        if (expanded.length === 0) return [];
-        const sample = expanded[0]!;
-        const limitRaw = stmt.limitCount
-          ? evalSqlExpr(stmt.limitCount, sample, combinedCtx)
-          : null;
-        const offsetRaw = stmt.limitOffset
-          ? evalSqlExpr(stmt.limitOffset, sample, combinedCtx)
-          : 0;
-        const off =
-          offsetRaw === null || offsetRaw === undefined
-            ? 0
-            : Math.max(0, Number(offsetRaw));
-        const lim =
-          limitRaw === null || limitRaw === undefined
-            ? null
-            : Math.max(0, Number(limitRaw));
-
-        expanded.sort((a, b) => {
-          if (sortCmp) {
-            const c = sortCmp(a, b);
-            if (c !== 0) return c;
-          }
-          const ka = canonicalTupleKey(a);
-          const kb = canonicalTupleKey(b);
-          return ka < kb ? -1 : ka > kb ? 1 : 0;
-        });
-
-        const sliced =
-          lim === null
-            ? expanded.slice(off)
-            : expanded.slice(off, off + lim);
-        const counts = new Map<string, { tuple: TupleValues; count: number }>();
-        const mark = interner.beginPass();
-        for (const t of sliced) {
-          const tk = canonicalTupleKey(t);
-          const ex = counts.get(tk);
-          if (ex) ex.count++;
-          else counts.set(tk, { tuple: interner.intern(tk, t, mark), count: 1 });
-        }
-        interner.sweep(mark);
-        return [...counts.values()].map((e) => [e.tuple, e.count]);
-      })
+      env.opTopK(
+        resolvedSortNodes,
+        stmt.limitCount,
+        stmt.limitOffset,
+        combinedCtx
+      )
     );
   }
 
@@ -3637,13 +3878,14 @@ function defaultEmptySublinkValue(subLinkType: string): SublinkRuntimeValue {
 
 function summarizeSubqueryStream(
   subRel: CompiledRelation,
-  subLinkType: string
+  subLinkType: string,
+  env: CompilerEnv
 ): IStreamBuilder<KeyValue<string, SublinkRuntimeValue>> {
   const colCount = subRel.outputColumns.length;
   const interner = new TupleInterner<SublinkRuntimeValue>();
 
   return subRel.stream.pipe(
-    reduce((entries) => {
+    env.opReduce((entries) => {
       let totalRows = 0;
       for (const [_tup, mult] of entries) {
         if (mult > 0) totalRows += mult;
@@ -4067,6 +4309,7 @@ export function compileLiveSql(options: {
   params?: readonly unknown[];
   catalog: TableSchemaCatalog;
   defaultSchema?: string;
+  ivmState?: SqliteCircuitStateBinding;
 }): CompiledLiveSqlCircuit {
   const prev = findOuterCorrelationRefsCatalogRef;
   findOuterCorrelationRefsCatalogRef = {
@@ -4247,7 +4490,7 @@ function compileGroupByAndAggregates(
           [corrKey, gVals, tup] as [string, unknown[], TupleValues],
         ] as KeyValue<string, [string, unknown[], TupleValues]>;
       }),
-      reduce((entries) => {
+      env.opReduce((entries) => {
         const weighted: WeightedRowEntry[] = [];
         let sampleCorrKey = "0";
         let sampleGVals: unknown[] | null = null;
@@ -4295,8 +4538,8 @@ function compileGroupByAndAggregates(
     // STILL emits 1 row (`{ sum: null, count: 0 }`) for every active correlation key!
     const tupleInterner = new TupleInterner<TupleValues>();
     groupedStream = env.domain.stream.pipe(
-      join(preGroupRel.stream, "left"),
-      reduce((entries) => {
+      env.opJoin(preGroupRel.stream, "left"),
+      env.opReduce((entries) => {
         let domainPresent = false;
         let sampleCorrTuple: TupleValues | null = null;
         const weighted: WeightedRowEntry[] = [];
@@ -4478,7 +4721,7 @@ function compileWindowFunctions(
           [string, TupleValues]
         >;
       }),
-      reduce((entries) => {
+      env.opReduce((entries) => {
         const expanded: Array<[string, TupleValues]> = [];
         for (const [pair, mult] of entries) {
           if (mult <= 0) continue;
