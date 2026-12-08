@@ -1,0 +1,604 @@
+/**
+ * Registry and WAL router for join shapes.
+ *
+ * Join shapes live beside ordinary shapes: they share the replication stream and the publication,
+ * but keep their logs in their own store and are created through `/v1/join`.
+ */
+
+import { randomUUID } from "node:crypto";
+import { ShapeValidationError } from "../engine/key.ts";
+import type { ShapeInstance } from "../engine/shape-instance.ts";
+import type { ShapeManager } from "../engine/shape-manager.ts";
+import type { SchemaChangeEvent } from "../pg/ingestor.ts";
+import type { PublicationManager } from "../pg/publication-manager.ts";
+import { PostgresQueryError } from "../pg/wire.ts";
+import type { ShapeLogStore } from "../storage/interface.ts";
+import { SqliteShapeLogStore } from "../storage/sqlite.ts";
+import type {
+  CommittedTransaction,
+  RelationInfo,
+  ReplicaMode,
+  ShapeDefinition,
+  SnapshotProvider,
+  WalChange,
+} from "../types.ts";
+import {
+  JoinShape,
+  JoinShapeInterrupted,
+  joinRegistryKey,
+  type JoinShapeHost,
+  type JoinShapeSource,
+} from "./join-shape.ts";
+import { JoinPlan, type JoinTableCatalog } from "./plan.ts";
+import { isPermanentQueryError, type JoinQueryRunner } from "./runner.ts";
+import { JoinQueryError, parseJoinQuery, type JoinTableRef } from "./sql.ts";
+
+export interface JoinShapeManagerOptions {
+  runner: JoinQueryRunner;
+  /** Used for catalog lookups, so join shapes describe columns exactly as ordinary shapes do. */
+  snapshotProvider: SnapshotProvider;
+  publicationManager?: PublicationManager;
+  /** Log store for join shapes. Defaults to an in-memory SQLite store. */
+  store?: ShapeLogStore;
+  chunkBytesThreshold?: number;
+  snapshotBatchSize?: number;
+  stackId?: string;
+  autoCompactThreshold?: number;
+  autoCompactKeepTail?: number;
+  /** Upper bound on live join shapes. Further distinct queries are refused. */
+  maxShapes?: number;
+  /** Upper bound on the rows of one join shape. Default 1,000,000. 0 means no limit. */
+  maxRowsPerShape?: number;
+  onShapeError?: (handle: string, error: Error) => void;
+}
+
+type DmlChange = Exclude<WalChange, { kind: "truncate" }>;
+
+function requestKey(
+  sql: string,
+  params: Record<string, unknown> | undefined,
+  replica: ReplicaMode
+): string {
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(params ?? {}).sort()) sorted[key] = params![key];
+  return `${replica}\u0000${sql}\u0000${JSON.stringify(sorted)}`;
+}
+
+/** Compares a table as the catalog described it with how the replication stream describes it. */
+function sameLayout(planned: RelationInfo, observed: RelationInfo): boolean {
+  if (planned.schema !== observed.schema || planned.table !== observed.table) return false;
+  // Generated columns are not replicated, so the stream does not list them.
+  const plannedColumns = planned.columns.filter((c) => !c.isGenerated);
+  const observedColumns = observed.columns.filter((c) => !c.isGenerated);
+  if (plannedColumns.length !== observedColumns.length) return false;
+  for (let i = 0; i < plannedColumns.length; i++) {
+    const a = plannedColumns[i]!;
+    const b = observedColumns[i]!;
+    if (a.name !== b.name || a.typeOid !== b.typeOid || a.typeMod !== b.typeMod) return false;
+  }
+  return true;
+}
+
+export class JoinShapeManager {
+  readonly store: ShapeLogStore;
+  private readonly runner: JoinQueryRunner;
+  private readonly snapshotProvider: SnapshotProvider;
+  private readonly publicationManager?: PublicationManager;
+  private readonly maxShapes: number;
+  private readonly onShapeError?: (handle: string, error: Error) => void;
+  private readonly host: JoinShapeHost;
+  private readonly ownsStore: boolean;
+
+  private readonly byHandle = new Map<string, JoinShape>();
+  private readonly active = new Map<string, JoinShape>();
+  private readonly inFlight = new Map<string, Promise<JoinShape>>();
+  /** Shapes being created or live, by table, so WAL changes reach them from the first moment. */
+  private readonly byTable = new Map<string, Set<JoinShape>>();
+  /** The same shapes by table OID, to notice a table that was altered or renamed. */
+  private readonly byOid = new Map<number, Set<JoinShape>>();
+  /** Request text -> shape, so a repeat request skips parsing and the catalog. */
+  private readonly byRequest = new Map<string, JoinShape>();
+  private readonly requestKeysByShape = new Map<JoinShape, Set<string>>();
+  /** Requests of recently invalidated shapes, so a waiting client can be given the new handle. */
+  private readonly retired = new Map<string, JoinShapeSource & { replica: ReplicaMode }>();
+  private lastTxLsn = 0n;
+  private closed = false;
+
+  constructor(options: JoinShapeManagerOptions) {
+    this.runner = options.runner;
+    this.snapshotProvider = options.snapshotProvider;
+    this.publicationManager = options.publicationManager;
+    this.ownsStore = !options.store;
+    this.store = options.store ?? new SqliteShapeLogStore(":memory:");
+    this.maxShapes = options.maxShapes ?? 1000;
+    this.onShapeError = options.onShapeError;
+    this.host = {
+      runner: this.runner,
+      store: this.store,
+      snapshotBatchSize: options.snapshotBatchSize ?? 2000,
+      chunkBytesThreshold: options.chunkBytesThreshold,
+      stackId: options.stackId,
+      autoCompactThreshold: options.autoCompactThreshold ?? 10_000,
+      autoCompactKeepTail: options.autoCompactKeepTail ?? 500,
+      retryDelayMs: 200,
+      maxRows: options.maxRowsPerShape ?? 1_000_000,
+      latestTransactionLsn: () => this.lastTxLsn,
+      fail: (shape, error) => this.failShape(shape, error),
+    };
+  }
+
+  get shapeCount(): number {
+    return this.active.size;
+  }
+
+  listShapes(): JoinShape[] {
+    return Array.from(this.active.values());
+  }
+
+  /** Returns the live shape for a query, creating and snapshotting it on first use. */
+  async prepare(
+    sql: string,
+    params: Record<string, unknown> | undefined,
+    replica: ReplicaMode
+  ): Promise<JoinShape> {
+    if (this.closed) throw new Error("Join shape manager is closed");
+    const reqKey = requestKey(sql, params, replica);
+    const cached = this.byRequest.get(reqKey);
+    if (cached && !cached.isInvalidated) return cached;
+
+    const plan = await this.plan(sql, params);
+    const key = joinRegistryKey(plan.virtualTable, replica);
+
+    const existing = this.active.get(key);
+    if (existing && !existing.isInvalidated) {
+      this.rememberRequest(reqKey, existing);
+      return existing;
+    }
+
+    let creation = this.inFlight.get(key);
+    if (!creation) {
+      if (this.active.size + this.inFlight.size >= this.maxShapes) {
+        throw new JoinQueryError(
+          `Too many live join shapes (limit ${this.maxShapes}). Delete unused ones or raise the limit`
+        );
+      }
+      creation = this.create(plan, replica, { sql, params });
+      this.inFlight.set(key, creation);
+      creation.then(
+        () => this.inFlight.delete(key),
+        () => this.inFlight.delete(key)
+      );
+    }
+    const shape = await creation;
+    this.rememberRequest(reqKey, shape);
+    return shape;
+  }
+
+  /** Finds the live shape for a query without creating one. */
+  async find(
+    sql: string,
+    params: Record<string, unknown> | undefined,
+    replica: ReplicaMode
+  ): Promise<JoinShape | undefined> {
+    const cached = this.byRequest.get(requestKey(sql, params, replica));
+    if (cached && !cached.isInvalidated) return cached;
+    const plan = await this.plan(sql, params);
+    const shape = this.active.get(joinRegistryKey(plan.virtualTable, replica));
+    return shape && !shape.isInvalidated ? shape : undefined;
+  }
+
+  getByHandle(handle: string): JoinShape | undefined {
+    return this.byHandle.get(handle);
+  }
+
+  private rememberRequest(reqKey: string, shape: JoinShape): void {
+    this.byRequest.set(reqKey, shape);
+    let keys = this.requestKeysByShape.get(shape);
+    if (!keys) {
+      keys = new Set();
+      this.requestKeysByShape.set(shape, keys);
+    }
+    keys.add(reqKey);
+  }
+
+  private async loadRelation(ref: JoinTableRef): Promise<RelationInfo> {
+    if (!this.snapshotProvider.getRelationInfo) {
+      throw new Error("Join shapes need a snapshot provider with catalog access");
+    }
+    const schema = ref.schema ?? "public";
+    const relation = await this.snapshotProvider.getRelationInfo(schema, ref.table);
+    if (!relation) {
+      throw new JoinQueryError(
+        `Table "${schema}"."${ref.table}" does not exist. If the name contains capitals or special characters you must quote it`
+      );
+    }
+    return relation;
+  }
+
+  private async plan(
+    sql: string,
+    params: Record<string, unknown> | undefined
+  ): Promise<JoinPlan> {
+    const ast = parseJoinQuery(sql);
+    const refs = [ast.from, ...ast.joins.map((j) => j.ref)];
+    const relations = await Promise.all(refs.map((ref) => this.loadRelation(ref)));
+
+    const oids = Array.from(new Set(relations.map((r) => r.oid)));
+    const typeRows = await this.runner.read((session) =>
+      session.query({
+        sql:
+          "SELECT a.attrelid::text AS rel, a.attname AS name, " +
+          "pg_catalog.format_type(a.atttypid, a.atttypmod) AS type " +
+          "FROM pg_catalog.pg_attribute a " +
+          "WHERE a.attrelid = ANY(CAST($1 AS oid[])) AND a.attnum > 0 AND NOT a.attisdropped",
+        params: [oids.map(String)],
+      })
+    );
+    const typesByOid = new Map<string, Map<string, string>>();
+    for (const row of typeRows) {
+      if (!row.rel || !row.name || !row.type) continue;
+      let types = typesByOid.get(row.rel);
+      if (!types) {
+        types = new Map();
+        typesByOid.set(row.rel, types);
+      }
+      types.set(row.name, row.type);
+    }
+
+    const catalogs: JoinTableCatalog[] = relations.map((relation) => ({
+      relation,
+      sqlTypes: typesByOid.get(String(relation.oid)) ?? new Map(),
+    }));
+    return new JoinPlan(ast, catalogs, params);
+  }
+
+  private async create(
+    plan: JoinPlan,
+    replica: ReplicaMode,
+    source: JoinShapeSource
+  ): Promise<JoinShape> {
+    // A TRUNCATE or schema change can land while the first snapshot runs. The snapshot may or
+    // may not have seen it, so the half-built shape is dropped and built again.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const current = attempt === 0 ? plan : await this.plan(source.sql, source.params);
+        return await this.createOnce(current, replica, source);
+      } catch (err) {
+        if (!(err instanceof JoinShapeInterrupted) || attempt >= 2) throw err;
+      }
+    }
+  }
+
+  private async createOnce(
+    plan: JoinPlan,
+    replica: ReplicaMode,
+    source: JoinShapeSource
+  ): Promise<JoinShape> {
+    const handle = `${Date.now()}-${randomUUID().slice(0, 12)}`;
+    const shape = new JoinShape({ plan, replica, handle, host: this.host, source });
+    let published = false;
+
+    try {
+      // The tables must be in the publication, with full old rows, before the snapshot is taken.
+      if (this.publicationManager) {
+        const seen = new Set<string>();
+        const relations = [];
+        for (const alias of plan.aliases) {
+          if (seen.has(alias.tableKey)) continue;
+          seen.add(alias.tableKey);
+          relations.push({
+            schema: alias.schema,
+            table: alias.table,
+            oid: alias.relation.oid,
+          });
+        }
+        await this.publicationManager.addShape(handle, relations);
+        published = true;
+      }
+
+      for (const tableKey of plan.tableKeys) {
+        const alias = plan.aliases.find((a) => a.tableKey === tableKey)!;
+        const current = await this.loadRelation({
+          schema: alias.schema,
+          table: alias.table,
+          alias: alias.name,
+        });
+        if (current.replicaIdentity !== "f") {
+          throw new JoinQueryError(
+            `Table "${alias.schema}"."${alias.table}" must have REPLICA IDENTITY FULL to be used in a join query`
+          );
+        }
+      }
+
+      // Route WAL changes to the shape before the snapshot, so nothing committed during the
+      // snapshot query is missed.
+      for (const tableKey of plan.tableKeys) {
+        let shapes = this.byTable.get(tableKey);
+        if (!shapes) {
+          shapes = new Set();
+          this.byTable.set(tableKey, shapes);
+        }
+        shapes.add(shape);
+      }
+      for (const alias of plan.aliases) {
+        let shapes = this.byOid.get(alias.relation.oid);
+        if (!shapes) {
+          shapes = new Set();
+          this.byOid.set(alias.relation.oid, shapes);
+        }
+        shapes.add(shape);
+      }
+
+      await shape.initialize();
+    } catch (err) {
+      this.unroute(shape);
+      try {
+        this.store.deleteShape(handle);
+      } catch {
+        // The shape may not have reached the store yet
+      }
+      if (published) {
+        void this.publicationManager?.removeShape(handle).catch(() => {});
+      }
+      if (err instanceof PostgresQueryError && isPermanentQueryError(err)) {
+        // Postgres rejected the query itself, for example an operator that does not exist for
+        // the column types. That is a problem with the request.
+        throw new JoinQueryError(err.message.replace(/^Postgres query error/, "Postgres rejected the query"));
+      }
+      throw err;
+    }
+
+    if (this.closed) {
+      this.unroute(shape);
+      this.store.deleteShape(handle);
+      throw new Error("Join shape manager is closed");
+    }
+
+    this.byHandle.set(handle, shape);
+    this.active.set(shape.registryKey, shape);
+    this.retired.delete(shape.registryKey);
+    return shape;
+  }
+
+  private unroute(shape: JoinShape): void {
+    for (const tableKey of shape.plan.tableKeys) {
+      const shapes = this.byTable.get(tableKey);
+      if (!shapes) continue;
+      shapes.delete(shape);
+      if (shapes.size === 0) this.byTable.delete(tableKey);
+    }
+    for (const alias of shape.plan.aliases) {
+      const shapes = this.byOid.get(alias.relation.oid);
+      if (!shapes) continue;
+      shapes.delete(shape);
+      if (shapes.size === 0) this.byOid.delete(alias.relation.oid);
+    }
+  }
+
+  /** Routes one committed transaction. Never awaits: the shapes do their Postgres work later. */
+  applyTransaction(tx: CommittedTransaction): void {
+    if (tx.lsn > this.lastTxLsn) this.lastTxLsn = tx.lsn;
+    if (this.byTable.size === 0) return;
+
+    const perShape = new Map<JoinShape, DmlChange[]>();
+    const truncated = new Set<JoinShape>();
+
+    for (const change of tx.changes) {
+      if (change.kind === "truncate") {
+        for (const rel of change.relations) {
+          for (const shape of this.byTable.get(`${rel.schema}.${rel.table}`) ?? []) {
+            truncated.add(shape);
+          }
+        }
+        continue;
+      }
+      const shapes = this.byTable.get(
+        `${change.relation.schema}.${change.relation.table}`
+      );
+      if (!shapes) continue;
+      for (const shape of shapes) {
+        let list = perShape.get(shape);
+        if (!list) {
+          list = [];
+          perShape.set(shape, list);
+        }
+        list.push(change);
+      }
+    }
+
+    for (const shape of truncated) {
+      perShape.delete(shape);
+      try {
+        this.invalidate(shape, true);
+      } catch (err) {
+        this.reportError(shape, err);
+      }
+    }
+
+    for (const [shape, changes] of perShape) {
+      try {
+        shape.noteTransaction(tx, changes);
+      } catch (err) {
+        this.failShape(shape, err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+
+    for (const shape of this.active.values()) {
+      shape.observeLsn(tx.lsn);
+    }
+  }
+
+  /**
+   * Called for every relation description in the replication stream. Postgres sends one before
+   * the first change to a table and again after the table is altered. A shape planned against a
+   * different layout or name is rebuilt, since its statements and column types may be wrong.
+   */
+  handleObservedRelation(observed: RelationInfo): void {
+    const shapes = this.byOid.get(observed.oid);
+    if (!shapes) return;
+    for (const shape of Array.from(shapes)) {
+      const planned = shape.plan.aliases.find((a) => a.relation.oid === observed.oid);
+      if (planned && sameLayout(planned.relation, observed)) continue;
+      try {
+        this.invalidate(shape, true);
+      } catch (err) {
+        this.reportError(shape, err);
+      }
+    }
+  }
+
+  handleSchemaChange(event: SchemaChangeEvent): void {
+    const keys = new Set([
+      `${event.previous.schema}.${event.previous.table}`,
+      `${event.current.schema}.${event.current.table}`,
+    ]);
+    for (const key of keys) {
+      for (const shape of Array.from(this.byTable.get(key) ?? [])) {
+        this.invalidate(shape, true);
+      }
+    }
+  }
+
+  private reportError(shape: JoinShape, error: unknown): void {
+    try {
+      this.onShapeError?.(
+        shape.handle,
+        error instanceof Error ? error : new Error(String(error))
+      );
+    } catch {
+      // An error hook must never break routing
+    }
+  }
+
+  /** One broken join shape becomes a 409 for its clients. The replication loop is not affected. */
+  private failShape(shape: JoinShape, error: Error): void {
+    this.reportError(shape, error);
+    try {
+      this.invalidate(shape, true);
+    } catch (err) {
+      this.reportError(shape, err);
+    }
+  }
+
+  /**
+   * Retires a shape: its clients get 409 must-refetch. With `rebuildable`, the request is
+   * remembered for a minute so the first client to come back gets the new shape's handle.
+   */
+  private invalidate(shape: JoinShape, rebuildable: boolean): void {
+    if (shape.isInvalidated) return;
+    this.unroute(shape);
+    if (this.active.get(shape.registryKey) === shape) {
+      this.active.delete(shape.registryKey);
+    }
+    for (const reqKey of this.requestKeysByShape.get(shape) ?? []) {
+      if (this.byRequest.get(reqKey) === shape) this.byRequest.delete(reqKey);
+    }
+    this.requestKeysByShape.delete(shape);
+
+    if (rebuildable && !this.closed) {
+      this.retired.set(shape.registryKey, { ...shape.source, replica: shape.replica });
+    } else {
+      this.retired.delete(shape.registryKey);
+    }
+    shape.instance.invalidate(null);
+    shape.abandon(new Error("Join shape was invalidated"));
+    void this.publicationManager?.removeShape(shape.handle).catch(() => {});
+    try {
+      this.store.deleteShape(shape.handle);
+    } catch {
+      // Best effort: the log is in memory and goes away with the process
+    }
+    // Keep the handle known for a while so clients holding it get a clean 409.
+    const timer = setTimeout(() => {
+      if (this.byHandle.get(shape.handle) === shape) this.byHandle.delete(shape.handle);
+      if (!this.active.has(shape.registryKey)) this.retired.delete(shape.registryKey);
+    }, 60_000);
+    timer.unref?.();
+  }
+
+  deleteShape(shape: JoinShape): void {
+    this.invalidate(shape, false);
+    this.byHandle.delete(shape.handle);
+  }
+
+  /** Resolves once every live join shape reflects all transactions committed at or before `lsn`. */
+  async whenSettled(lsn: bigint): Promise<void> {
+    // A shape that is invalidated while waiting has nothing left to settle.
+    await Promise.allSettled(this.listShapes().map((shape) => shape.whenSettled(lsn)));
+  }
+
+  /**
+   * The part of `ShapeManager` the HTTP handler uses, backed by join shapes. Passing this to
+   * `createElectricHttpHandler` serves join shapes with the stock Electric protocol code.
+   */
+  asShapeManager(): ShapeManager {
+    const byDefinition = (def: ShapeDefinition): JoinShape | undefined => {
+      const shape = this.active.get(joinRegistryKey(def.table, def.replica));
+      return shape && !shape.isInvalidated ? shape : undefined;
+    };
+
+    const facade = {
+      getShapeByHandle: (handle: string): ShapeInstance | undefined =>
+        this.byHandle.get(handle)?.instance,
+      getActiveShapeByDefinition: (def: ShapeDefinition): ShapeInstance | undefined =>
+        byDefinition(def)?.instance,
+      getOrCreateShape: async (def: ShapeDefinition): Promise<ShapeInstance> => {
+        const shape = byDefinition(def);
+        if (shape) return shape.instance;
+        // The HTTP layer prepares the shape before delegating, so this is a shape that was
+        // invalidated while a request was in flight. Rebuild it from the request that made it,
+        // so the client's 409 carries the new handle.
+        const recipe = this.retired.get(joinRegistryKey(def.table, def.replica));
+        if (!recipe) {
+          throw new ShapeValidationError(
+            "query",
+            "The join shape is no longer available. Request it again"
+          );
+        }
+        try {
+          return (await this.prepare(recipe.sql, recipe.params, recipe.replica)).instance;
+        } catch (err) {
+          throw new ShapeValidationError(
+            "query",
+            err instanceof Error ? err.message : "The join shape could not be rebuilt"
+          );
+        }
+      },
+      getGlobalLastSeenLsnString: (fallbackShapeLsn: bigint): string =>
+        fallbackShapeLsn.toString(10),
+      deleteShape: (target: { handle?: string; definition?: ShapeDefinition }): boolean => {
+        const shape = target.handle
+          ? this.byHandle.get(target.handle)
+          : target.definition
+            ? byDefinition(target.definition)
+            : undefined;
+        if (!shape) return false;
+        this.deleteShape(shape);
+        return true;
+      },
+      querySubsetSnapshot: async (): Promise<never> => {
+        throw new ShapeValidationError(
+          "subset",
+          "Subset snapshots are not supported for join shapes"
+        );
+      },
+      isDraining: false,
+    };
+    return facade as unknown as ShapeManager;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const shape of this.listShapes()) {
+      this.invalidate(shape, false);
+    }
+    await this.runner.close().catch(() => {});
+    if (this.ownsStore) {
+      try {
+        this.store.close?.();
+      } catch {
+        // Already closed
+      }
+    }
+  }
+}

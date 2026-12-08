@@ -1,0 +1,265 @@
+/**
+ * Join shapes: the maintenance loop of one shape (`src/join/join-shape.ts`), driven with a
+ * scripted query runner so that timing-dependent paths can be tested exactly.
+ */
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { JoinShapeManager } from "../src/join/join-manager.ts";
+import { JoinShape, type JoinShapeHost } from "../src/join/join-shape.ts";
+import { JoinPlan, type JoinTableCatalog, type SqlStatement } from "../src/join/plan.ts";
+import type { JoinQueryRunner, JoinQuerySession, JoinResultRow } from "../src/join/runner.ts";
+import { JoinQueryError, parseJoinQuery } from "../src/join/sql.ts";
+import { PostgresQueryError } from "../src/pg/wire.ts";
+import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import type { CommittedTransaction, RelationColumn, RelationInfo, WalChange } from "../src/types.ts";
+
+function column(name: string, typeName: string, pkIndex?: number): RelationColumn {
+  return { name, typeOid: 0, typeName, typeMod: -1, isKey: pkIndex !== undefined, pkIndex };
+}
+
+function table(name: string, oid: number, columns: RelationColumn[]): JoinTableCatalog {
+  const relation: RelationInfo = { oid, schema: "public", table: name, replicaIdentity: "f", columns };
+  return { relation, sqlTypes: new Map(columns.map((c) => [c.name, c.typeName])) };
+}
+
+const TODOS = table("todos", 1, [column("id", "int4", 0), column("user_id", "int4"), column("title", "text")]);
+const USERS = table("users", 2, [column("id", "int4", 0), column("name", "text"), column("bio", "text")]);
+const QUERY = `SELECT t.id, t.title, u.name FROM todos t JOIN users u ON u.id = t.user_id`;
+
+type Script = (statement: SqlStatement) => JoinResultRow[] | Promise<JoinResultRow[]>;
+
+function setup(script: Script, limits: { maxRows?: number } = {}) {
+  const statements: SqlStatement[] = [];
+  const failures: Error[] = [];
+  let latestLsn = 100n;
+  const session: JoinQuerySession = {
+    lsn: 100n,
+    pgSnapshot: { xmin: 50n, xmax: 60n, xipList: [55n] },
+    async query(statement) {
+      statements.push(statement);
+      return script(statement);
+    },
+    async queryBatches(statement, _batchSize, onBatch) {
+      statements.push(statement);
+      await onBatch(await script(statement));
+    },
+  };
+  const runner: JoinQueryRunner = {
+    read: (fn) => fn(session),
+    close: async () => {},
+  };
+  const host: JoinShapeHost = {
+    runner,
+    store: new MemoryShapeLogStore(),
+    snapshotBatchSize: 100,
+    autoCompactThreshold: 0,
+    autoCompactKeepTail: 0,
+    retryDelayMs: 1,
+    maxRows: limits.maxRows ?? 0,
+    latestTransactionLsn: () => latestLsn,
+    fail: (_shape, error) => failures.push(error),
+  };
+  const shape = new JoinShape({
+    plan: new JoinPlan(parseJoinQuery(QUERY), [TODOS, USERS], undefined),
+    replica: "default",
+    handle: "h1",
+    host,
+    source: { sql: QUERY, params: undefined },
+  });
+  const tx = (xid: number, lsn: bigint, changes: WalChange[]): CommittedTransaction => {
+    latestLsn = lsn;
+    return { xid, lsn, commitTimestampUs: 0n, changes };
+  };
+  const note = (xid: number, lsn: bigint, changes: WalChange[]) =>
+    shape.noteTransaction(tx(xid, lsn, changes), changes as never);
+  return { shape, statements, failures, note };
+}
+
+const isSnapshot = (s: SqlStatement) => !s.sql.includes("DISTINCT") && !s.sql.includes("ANY(");
+const isProbe = (s: SqlStatement) => s.sql.includes("SELECT DISTINCT");
+const isRequery = (s: SqlStatement) => s.sql.includes("ANY(");
+const row = (id: string, title: string, name: string, uid: string): JoinResultRow => ({
+  c0: id,
+  c1: title,
+  c2: name,
+  c3: uid,
+});
+const renameUser = (id: string, from: string, to: string): WalChange => ({
+  kind: "update",
+  relation: USERS.relation,
+  oldRow: { id, name: from, bio: null },
+  keyRow: null,
+  newRow: { id, name: to, bio: null },
+  unchangedToastColumns: new Set(),
+});
+
+describe("join shapes: maintenance loop", () => {
+  it("applies what commits during the first snapshot and skips what the snapshot already holds", async () => {
+    let releaseSnapshot!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseSnapshot = resolve));
+    const { shape, statements, note } = setup(async (statement) => {
+      if (isSnapshot(statement)) {
+        await gate;
+        return [row("10", "milk", "ann", "1"), row("11", "tea", "bob", "2")];
+      }
+      if (isProbe(statement)) return [{ r0: "11" }];
+      return [row("11", "tea", "BOB", "2")];
+    });
+
+    const ready = shape.initialize();
+    // xid 40 committed before the snapshot was taken, so the snapshot rows already include it.
+    note(40, 90n, [renameUser("1", "al", "ann")]);
+    // xid 55 was still running when the snapshot was taken, so its change is missing from it.
+    note(55, 120n, [renameUser("2", "bob", "BOB")]);
+    releaseSnapshot();
+    await ready;
+    await shape.whenSettled(120n);
+
+    const probes = statements.filter(isProbe);
+    assert.equal(probes.length, 1, "only the transaction the snapshot missed is looked at");
+    assert.deepEqual(probes[0]!.params, ["2"]);
+    assert.deepEqual(statements.filter(isRequery)[0]!.params, [["11"]]);
+    const names = shape.currentRows().map((r) => r.name).sort();
+    assert.deepEqual(names, ["BOB", "ann"]);
+    assert.equal(shape.settledLsn, 120n);
+  });
+
+  it("does no work for updates that change nothing the query reads", async () => {
+    const { shape, statements, note } = setup((statement) =>
+      isSnapshot(statement) ? [row("10", "milk", "ann", "1")] : []
+    );
+    await shape.initialize();
+    const before = statements.length;
+    note(70, 130n, [
+      {
+        kind: "update",
+        relation: USERS.relation,
+        oldRow: { id: "1", name: "ann", bio: "old" },
+        keyRow: null,
+        newRow: { id: "1", name: "ann", bio: "new" },
+        unchangedToastColumns: new Set(),
+      },
+    ]);
+    assert.equal(shape.isBusy, false);
+    assert.equal(statements.length, before);
+  });
+
+  it("removes the rows of a root row that left the join", async () => {
+    const { shape, note } = setup((statement) =>
+      isSnapshot(statement) ? [row("10", "milk", "ann", "1"), row("11", "tea", "ann", "1")] : []
+    );
+    await shape.initialize();
+    note(70, 130n, [
+      { kind: "delete", relation: TODOS.relation, oldRow: { id: "10", user_id: "1", title: "milk" }, keyRow: null },
+    ]);
+    await shape.whenSettled(130n);
+    assert.deepEqual(shape.currentRows().map((r) => r.id), ["11"]);
+  });
+
+  it("retries after a dropped connection and reports a rejected query", async () => {
+    let attempts = 0;
+    const flaky = setup((statement) => {
+      if (isSnapshot(statement)) return [row("10", "milk", "ann", "1")];
+      if (isProbe(statement) && attempts++ < 2) throw new Error("socket closed");
+      return isProbe(statement) ? [{ r0: "10" }] : [row("10", "milk", "ANN", "1")];
+    });
+    await flaky.shape.initialize();
+    flaky.note(70, 130n, [renameUser("1", "ann", "ANN")]);
+    await flaky.shape.whenSettled(130n);
+    assert.equal(attempts, 3);
+    assert.deepEqual(flaky.failures, []);
+    assert.equal(flaky.shape.currentRows()[0]!.name, "ANN");
+
+    const rejected = setup((statement) => {
+      if (isSnapshot(statement)) return [row("10", "milk", "ann", "1")];
+      throw new PostgresQueryError({ C: "22012", M: "division by zero" });
+    });
+    await rejected.shape.initialize();
+    rejected.note(70, 130n, [renameUser("1", "ann", "ANN")]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(rejected.failures.length, 1, "handed to the host, which invalidates the shape");
+    assert.match(rejected.failures[0]!.message, /division by zero/);
+  });
+
+  it("refuses a result that is larger than the row limit", async () => {
+    const { shape } = setup(
+      (statement) =>
+        isSnapshot(statement) ? [row("10", "a", "ann", "1"), row("11", "b", "ann", "1")] : [],
+      { maxRows: 1 }
+    );
+    await assert.rejects(
+      shape.initialize(),
+      (err: unknown) => err instanceof JoinQueryError && /more than 1 rows/.test(err.message)
+    );
+  });
+
+  it("builds a shape again when a TRUNCATE lands during its first snapshot", async () => {
+    let snapshots = 0;
+    let manager!: JoinShapeManager;
+    const session: JoinQuerySession = {
+      lsn: 100n,
+      pgSnapshot: { xmin: 50n, xmax: 60n, xipList: [] },
+      async query(statement) {
+        if (!statement.sql.includes("pg_attribute")) return [];
+        return [TODOS, USERS].flatMap((t) =>
+          t.relation.columns.map((c) => ({
+            rel: String(t.relation.oid),
+            name: c.name,
+            type: c.typeName,
+          }))
+        );
+      },
+      async queryBatches(_statement, _batchSize, onBatch) {
+        if (snapshots++ === 0) {
+          manager.applyTransaction({
+            xid: 70,
+            lsn: 130n,
+            commitTimestampUs: 0n,
+            changes: [
+              { kind: "truncate", relations: [USERS.relation], cascade: false, restartIdentity: false },
+            ],
+          });
+        }
+        await onBatch(snapshots === 1 ? [row("10", "milk", "ann", "1")] : []);
+      },
+    };
+    manager = new JoinShapeManager({
+      runner: { read: (fn) => fn(session), close: async () => {} },
+      snapshotProvider: {
+        getRelationInfo: async (_schema: string, name: string) =>
+          [TODOS, USERS].find((t) => t.relation.table === name)?.relation ?? null,
+      } as never,
+      store: new MemoryShapeLogStore(),
+    });
+
+    const shape = await manager.prepare(QUERY, undefined, "default");
+    assert.equal(snapshots, 2);
+    assert.equal(shape.isInvalidated, false);
+    assert.deepEqual(shape.currentRows(), []);
+    assert.equal(manager.shapeCount, 1);
+    assert.equal(await manager.prepare(QUERY, undefined, "default"), shape);
+    await manager.close();
+  });
+
+  it("refuses to guess when an update arrives without the previous row", async () => {
+    const { shape, note } = setup((statement) =>
+      isSnapshot(statement) ? [row("10", "milk", "ann", "1")] : []
+    );
+    await shape.initialize();
+    assert.throws(
+      () =>
+        note(70, 130n, [
+          {
+            kind: "update",
+            relation: USERS.relation,
+            oldRow: null,
+            keyRow: null,
+            newRow: { id: "1", name: "x", bio: null },
+            unchangedToastColumns: new Set(),
+          },
+        ]),
+      (err: unknown) => err instanceof JoinQueryError && /REPLICA IDENTITY FULL/.test(err.message)
+    );
+  });
+});

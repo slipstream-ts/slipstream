@@ -1,0 +1,499 @@
+/**
+ * Parser for the restricted `SELECT ... FROM ... JOIN ...` statements accepted by join shapes.
+ *
+ * It reuses the WHERE lexer and expression parser, so `ON` and `WHERE` conditions accept exactly
+ * the expression grammar that ordinary shapes accept. This file only produces a syntactic tree.
+ * Names are resolved against the Postgres catalog in `plan.ts`.
+ *
+ *   SELECT select_item [, ...]
+ *   FROM table [[AS] alias]
+ *     { [INNER] JOIN | LEFT [OUTER] JOIN } table [[AS] alias] ON condition
+ *     [...]
+ *   [WHERE condition]
+ *
+ *   select_item := * | alias.* | [alias.]column [[AS] output_name]
+ */
+
+import { SqlSyntaxError, tokenizeWhereClause, type Token } from "../where/lexer.ts";
+import { parseWhereClause, type WhereAst } from "../where/parser.ts";
+
+/** A query the join engine cannot accept. Reported to the client as a 400 on the `query` field. */
+export class JoinQueryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "JoinQueryError";
+  }
+}
+
+export interface JoinTableRef {
+  schema?: string;
+  table: string;
+  /** Name the table is visible under: the explicit alias, or the table name. */
+  alias: string;
+}
+
+export type JoinSelectItem =
+  | { kind: "star"; qualifier?: string }
+  | { kind: "column"; qualifier?: string; column: string; as?: string };
+
+export interface JoinClauseAst {
+  type: "inner" | "left";
+  ref: JoinTableRef;
+  on: WhereAst;
+}
+
+export interface JoinQueryAst {
+  select: JoinSelectItem[];
+  from: JoinTableRef;
+  joins: JoinClauseAst[];
+  where?: WhereAst;
+}
+
+/** Unquoted words that end a table reference or a condition. All are reserved in Postgres. */
+const CLAUSE_WORDS = new Set([
+  "join",
+  "inner",
+  "left",
+  "right",
+  "full",
+  "cross",
+  "natural",
+  "on",
+  "using",
+  "group",
+  "having",
+  "order",
+  "limit",
+  "offset",
+  "fetch",
+  "for",
+  "union",
+  "intersect",
+  "except",
+  "window",
+  "lateral",
+]);
+
+const UNSUPPORTED_AFTER_WHERE: Record<string, string> = {
+  group: "GROUP BY",
+  having: "HAVING",
+  order: "ORDER BY",
+  limit: "LIMIT",
+  offset: "OFFSET",
+  fetch: "FETCH",
+  for: "FOR UPDATE/SHARE",
+  union: "UNION",
+  intersect: "INTERSECT",
+  except: "EXCEPT",
+  window: "WINDOW",
+};
+
+const MAX_QUERY_LENGTH = 16_384;
+const MAX_JOINED_TABLES = 8;
+
+function isIdentLike(tok: Token): boolean {
+  return tok.type === "IDENT" || tok.type === "QUOTED_IDENT";
+}
+
+function isWord(tok: Token, word: string): boolean {
+  return tok.type === "IDENT" && tok.value === word;
+}
+
+function describe(tok: Token): string {
+  return tok.type === "EOF" ? "end of input" : `"${tok.value}"`;
+}
+
+class StatementParser {
+  private readonly sql: string;
+  private readonly tokens: Token[];
+  private pos = 0;
+
+  constructor(sql: string, tokens: Token[]) {
+    this.sql = sql;
+    this.tokens = tokens;
+  }
+
+  private peek(offset = 0): Token {
+    return this.tokens[this.pos + offset] ?? this.tokens[this.tokens.length - 1]!;
+  }
+
+  private next(): Token {
+    const tok = this.peek();
+    if (tok.type !== "EOF") this.pos++;
+    return tok;
+  }
+
+  private fail(message: string, tok: Token = this.peek()): never {
+    throw new JoinQueryError(`${message} (at position ${tok.position + 1})`);
+  }
+
+  parse(): JoinQueryAst {
+    const first = this.next();
+    if (first.type !== "KEYWORD" || first.value !== "SELECT") {
+      this.fail("A join query must start with SELECT", first);
+    }
+    if (this.peek().type === "KEYWORD" && this.peek().value === "DISTINCT") {
+      this.fail("SELECT DISTINCT is not supported in join queries");
+    }
+    if (this.peek().type === "KEYWORD" && this.peek().value === "ALL") {
+      this.fail("SELECT ALL is not supported in join queries");
+    }
+
+    const select = this.parseSelectList();
+
+    const fromTok = this.next();
+    if (fromTok.type !== "KEYWORD" || fromTok.value !== "FROM") {
+      this.fail(`Expected FROM but found ${describe(fromTok)}`, fromTok);
+    }
+    const from = this.parseTableRef();
+
+    const joins: JoinClauseAst[] = [];
+    for (;;) {
+      const type = this.parseJoinKeyword();
+      if (!type) break;
+      const ref = this.parseTableRef();
+      const onTok = this.peek();
+      if (isWord(onTok, "using")) {
+        this.fail("JOIN ... USING is not supported. Write the condition with ON");
+      }
+      if (!isWord(onTok, "on")) {
+        this.fail(`Expected ON after the joined table but found ${describe(onTok)}`);
+      }
+      this.next();
+      const on = this.parseCondition("ON");
+      joins.push({ type, ref, on });
+      if (joins.length + 1 > MAX_JOINED_TABLES) {
+        this.fail(`A join query can use at most ${MAX_JOINED_TABLES} tables`);
+      }
+    }
+
+    let where: WhereAst | undefined;
+    if (this.peek().type === "KEYWORD" && this.peek().value === "WHERE") {
+      this.next();
+      where = this.parseCondition("WHERE");
+    }
+
+    const trailing = this.peek();
+    if (trailing.type !== "EOF") {
+      const unsupported =
+        trailing.type === "IDENT" ? UNSUPPORTED_AFTER_WHERE[trailing.value] : undefined;
+      if (unsupported) {
+        this.fail(`${unsupported} is not supported in join queries`);
+      }
+      if (trailing.type === "COMMA") {
+        this.fail(
+          "Comma-separated tables in FROM are not supported. Use JOIN ... ON instead"
+        );
+      }
+      this.fail(`Unexpected ${describe(trailing)}`);
+    }
+
+    return { select, from, joins, where };
+  }
+
+  private parseSelectList(): JoinSelectItem[] {
+    const items: JoinSelectItem[] = [];
+    for (;;) {
+      items.push(this.parseSelectItem());
+      if (this.peek().type === "COMMA") {
+        this.next();
+        continue;
+      }
+      break;
+    }
+    return items;
+  }
+
+  private parseSelectItem(): JoinSelectItem {
+    const tok = this.peek();
+    if (tok.type === "OP" && tok.value === "*") {
+      this.next();
+      return { kind: "star" };
+    }
+    if (!isIdentLike(tok)) {
+      this.fail(
+        `Only plain columns can be selected in a join query (found ${describe(tok)}). ` +
+          `Expressions, functions and aggregates in the select list are not supported`
+      );
+    }
+    this.next();
+
+    let qualifier: string | undefined;
+    let column = tok.value;
+
+    if (this.peek().type === "DOT") {
+      this.next();
+      const after = this.peek();
+      if (after.type === "OP" && after.value === "*") {
+        this.next();
+        return { kind: "star", qualifier: tok.value };
+      }
+      if (!isIdentLike(after)) {
+        this.fail(`Expected a column name after "${tok.value}."`);
+      }
+      this.next();
+      qualifier = tok.value;
+      column = after.value;
+      if (this.peek().type === "DOT") {
+        this.fail(
+          "Schema-qualified column references are not supported. Give the table an alias"
+        );
+      }
+    }
+
+    if (this.peek().type === "LPAREN") {
+      this.fail(
+        "Functions and aggregates in the select list are not supported in join queries",
+        tok
+      );
+    }
+
+    let as: string | undefined;
+    if (this.peek().type === "KEYWORD" && this.peek().value === "AS") {
+      this.next();
+      const nameTok = this.peek();
+      if (!isIdentLike(nameTok)) {
+        this.fail(`Expected an output name after AS but found ${describe(nameTok)}`);
+      }
+      this.next();
+      as = nameTok.value;
+    } else if (isIdentLike(this.peek()) && !this.isClauseWord(this.peek())) {
+      as = this.next().value;
+    }
+
+    const after = this.peek();
+    if (
+      after.type !== "COMMA" &&
+      !(after.type === "KEYWORD" && after.value === "FROM")
+    ) {
+      this.fail(
+        `Only plain columns can be selected in a join query (found ${describe(after)})`
+      );
+    }
+
+    return { kind: "column", qualifier, column, as };
+  }
+
+  private isClauseWord(tok: Token): boolean {
+    return tok.type === "IDENT" && CLAUSE_WORDS.has(tok.value);
+  }
+
+  private parseTableRef(): JoinTableRef {
+    const first = this.peek();
+    if (first.type === "LPAREN") {
+      this.fail("Subqueries and parenthesised joins in FROM are not supported");
+    }
+    if (isWord(first, "lateral")) {
+      this.fail("LATERAL is not supported in join queries");
+    }
+    if (!isIdentLike(first) || this.isClauseWord(first)) {
+      this.fail(`Expected a table name but found ${describe(first)}`);
+    }
+    this.next();
+
+    let schema: string | undefined;
+    let table = first.value;
+    if (this.peek().type === "DOT") {
+      this.next();
+      const second = this.peek();
+      if (!isIdentLike(second)) {
+        this.fail(`Expected a table name after "${first.value}."`);
+      }
+      this.next();
+      schema = first.value;
+      table = second.value;
+      if (this.peek().type === "DOT") {
+        this.fail("Database-qualified table names are not supported");
+      }
+    }
+
+    let alias = table;
+    if (this.peek().type === "KEYWORD" && this.peek().value === "AS") {
+      this.next();
+      const aliasTok = this.peek();
+      if (!isIdentLike(aliasTok)) {
+        this.fail(`Expected an alias after AS but found ${describe(aliasTok)}`);
+      }
+      this.next();
+      alias = aliasTok.value;
+    } else if (isIdentLike(this.peek()) && !this.isClauseWord(this.peek())) {
+      alias = this.next().value;
+    }
+
+    if (this.peek().type === "LPAREN") {
+      this.fail("Table functions and column alias lists are not supported");
+    }
+
+    return { schema, table, alias };
+  }
+
+  private parseJoinKeyword(): "inner" | "left" | null {
+    const tok = this.peek();
+    if (tok.type !== "IDENT") return null;
+
+    if (tok.value === "join") {
+      this.next();
+      return "inner";
+    }
+    if (tok.value === "inner" && isWord(this.peek(1), "join")) {
+      this.next();
+      this.next();
+      return "inner";
+    }
+    if (tok.value === "left") {
+      if (isWord(this.peek(1), "join")) {
+        this.next();
+        this.next();
+        return "left";
+      }
+      if (isWord(this.peek(1), "outer") && isWord(this.peek(2), "join")) {
+        this.next();
+        this.next();
+        this.next();
+        return "left";
+      }
+    }
+    if (tok.value === "right" || tok.value === "full") {
+      this.fail(
+        `${tok.value.toUpperCase()} JOIN is not supported. Only INNER JOIN and LEFT JOIN are`
+      );
+    }
+    if (tok.value === "cross") {
+      this.fail("CROSS JOIN is not supported. Use JOIN ... ON with a condition");
+    }
+    if (tok.value === "natural") {
+      this.fail("NATURAL JOIN is not supported. Write the condition with ON");
+    }
+    return null;
+  }
+
+  /**
+   * Takes the tokens of one condition, up to the next clause at parenthesis depth zero,
+   * and hands that slice of the original text to the shared WHERE expression parser.
+   */
+  private parseCondition(clause: "ON" | "WHERE"): WhereAst {
+    const startTok = this.peek();
+    let depth = 0;
+    let endPos = this.pos;
+
+    for (;;) {
+      const tok = this.tokens[endPos]!;
+      if (tok.type === "EOF") break;
+      if (tok.type === "LPAREN" || tok.type === "LBRACKET") {
+        depth++;
+      } else if (tok.type === "RPAREN" || tok.type === "RBRACKET") {
+        depth--;
+        if (depth < 0) {
+          this.fail(`Unbalanced "${tok.value}" in the ${clause} condition`, tok);
+        }
+      } else if (depth === 0) {
+        if (tok.type === "KEYWORD" && tok.value === "WHERE") break;
+        if (tok.type === "IDENT" && this.endsCondition(endPos)) break;
+      }
+      if (tok.type === "KEYWORD" && tok.value === "SELECT") {
+        this.fail("Subqueries are not supported in join queries", tok);
+      }
+      checkCastAndNumber(tok, this.tokens[endPos + 1], this.tokens[endPos + 2], (m, t) =>
+        this.fail(m, t)
+      );
+      endPos++;
+    }
+
+    if (endPos === this.pos) {
+      this.fail(`The ${clause} condition is empty`, startTok);
+    }
+
+    const lastTok = this.tokens[endPos - 1]!;
+    const text = this.sql.slice(startTok.position, lastTok.endPosition);
+    this.pos = endPos;
+
+    try {
+      return parseWhereClause(text);
+    } catch (err) {
+      if (err instanceof SqlSyntaxError) {
+        throw new JoinQueryError(
+          `${err.rawReason} in the ${clause} condition (at position ${
+            startTok.position + err.position + 1
+          })`
+        );
+      }
+      throw err;
+    }
+  }
+
+  private endsCondition(index: number): boolean {
+    const tok = this.tokens[index]!;
+    const nextTok = this.tokens[index + 1];
+    switch (tok.value) {
+      case "join":
+      case "right":
+      case "full":
+      case "cross":
+      case "natural":
+        return true;
+      case "inner":
+        return nextTok !== undefined && isWord(nextTok, "join");
+      case "left":
+        // `left(...)` is the string function; `LEFT JOIN` / `LEFT OUTER JOIN` starts a join
+        return (
+          nextTok !== undefined && (isWord(nextTok, "join") || isWord(nextTok, "outer"))
+        );
+      default:
+        return tok.value in UNSUPPORTED_AFTER_WHERE;
+    }
+  }
+}
+
+/**
+ * Rejects two things the shared expression parser accepts but silently loses detail on, which
+ * would change the meaning of the SQL sent to Postgres: cast type modifiers such as
+ * `::numeric(10,2)`, and decimal literals with more digits than a double can hold.
+ */
+function checkCastAndNumber(
+  tok: Token,
+  next: Token | undefined,
+  afterNext: Token | undefined,
+  fail: (message: string, tok: Token) => never
+): void {
+  if (tok.type === "CAST" && next && afterNext && afterNext.type === "LPAREN") {
+    fail(
+      `Type modifiers in casts are not supported (::${next.value}(...)). Cast without the modifier`,
+      next
+    );
+  }
+  if (tok.type === "NUMBER" && !/^\d+$/.test(tok.value)) {
+    const significant = tok.value
+      .replace(/[eE].*$/, "")
+      .replace(".", "")
+      .replace(/^0+/, "");
+    if (significant.length > 15 || !Number.isFinite(Number(tok.value))) {
+      fail(
+        `Numeric literal ${tok.value} has too many digits to pass through exactly. Send it as a parameter`,
+        tok
+      );
+    }
+  }
+}
+
+export function parseJoinQuery(sql: string): JoinQueryAst {
+  if (typeof sql !== "string" || sql.trim().length === 0) {
+    throw new JoinQueryError("The query is empty");
+  }
+  if (sql.length > MAX_QUERY_LENGTH) {
+    throw new JoinQueryError(
+      `The query is longer than ${MAX_QUERY_LENGTH} characters`
+    );
+  }
+  const text = sql.replace(/;\s*$/, "");
+
+  let tokens: Token[];
+  try {
+    tokens = tokenizeWhereClause(text);
+  } catch (err) {
+    if (err instanceof SqlSyntaxError) {
+      throw new JoinQueryError(`${err.rawReason} (at position ${err.position + 1})`);
+    }
+    throw err;
+  }
+  return new StatementParser(text, tokens).parse();
+}

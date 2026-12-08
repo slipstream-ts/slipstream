@@ -23,6 +23,26 @@ import {
   createElectricHttpHandler,
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
+import { createJoinHttpHandler, type JoinAuthorizer } from "../join/http.ts";
+import { JoinShapeManager } from "../join/join-manager.ts";
+import { PgJoinQueryRunner } from "../join/runner.ts";
+
+export interface ExperimentalJoinsConfig {
+  enabled?: boolean;
+  /** Upper bound on live join shapes. Default 1000. */
+  maxShapes?: number;
+  /** Upper bound on the rows of one join shape. Default 1,000,000. */
+  maxRowsPerShape?: number;
+  /** Postgres connections used for join queries. Default 2. */
+  maxConnections?: number;
+  /** Statement timeout for join queries. Default 120000. */
+  statementTimeoutMs?: number;
+  /**
+   * Decides per request whether a join query may be served. Required for joins when
+   * `authorizeRequest` is set, because that hook only sees single-table shape definitions.
+   */
+  authorize?: JoinAuthorizer;
+}
 
 export interface ElectricServerConfig {
   port?: number;
@@ -57,6 +77,11 @@ export interface ElectricServerConfig {
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
+  /**
+   * Live join shapes at `GET /v1/join` (docs/joins.md). Off unless set here or with
+   * `ELECTRIC_EXPERIMENTAL_JOINS=true`. Needs `databaseUrl`.
+   */
+  experimentalJoins?: boolean | ExperimentalJoinsConfig;
 }
 
 export interface RunningElectricServer {
@@ -66,6 +91,8 @@ export interface RunningElectricServer {
   readonly shapeManager: ShapeManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
+  /** Present when experimental join shapes are enabled. */
+  readonly joinManager?: JoinShapeManager;
   stop(): Promise<void>;
 }
 
@@ -144,6 +171,39 @@ export async function startElectricServer(
     onShapeError: config.onShapeError,
   });
 
+  const joinsConfig: ExperimentalJoinsConfig =
+    typeof config.experimentalJoins === "object"
+      ? { enabled: true, ...config.experimentalJoins }
+      : {
+          enabled:
+            config.experimentalJoins ??
+            /^(1|true)$/i.test(process.env.ELECTRIC_EXPERIMENTAL_JOINS ?? ""),
+        };
+  if (joinsConfig.enabled && !config.databaseUrl) {
+    throw new Error("Experimental join shapes require `databaseUrl`");
+  }
+  const joinManager =
+    joinsConfig.enabled && config.databaseUrl
+      ? new JoinShapeManager({
+          runner: new PgJoinQueryRunner({
+            databaseUrl: config.databaseUrl,
+            pgStreamFactory: config.pgStreamFactory,
+            maxConnections: joinsConfig.maxConnections,
+            statementTimeoutMs: joinsConfig.statementTimeoutMs,
+          }),
+          snapshotProvider,
+          publicationManager,
+          chunkBytesThreshold,
+          snapshotBatchSize: config.snapshotBatchSize,
+          stackId: config.stackId,
+          autoCompactThreshold: config.autoCompactThreshold,
+          autoCompactKeepTail: config.autoCompactKeepTail,
+          maxShapes: joinsConfig.maxShapes,
+          maxRowsPerShape: joinsConfig.maxRowsPerShape,
+          onShapeError: config.onShapeError,
+        })
+      : undefined;
+
   let replicationConnected = !config.databaseUrl;
   const abortController = new AbortController();
   let replicationLoopPromise: Promise<void> | null = null;
@@ -169,6 +229,7 @@ export async function startElectricServer(
       createSlotIfMissing: config.createSlotIfMissing ?? true,
       store,
       shapeManager,
+      joinManager,
       signal: abortController.signal,
       onConnected: () => {
         replicationConnected = true;
@@ -180,7 +241,7 @@ export async function startElectricServer(
     });
   }
 
-  const handler = createElectricHttpHandler({
+  const shapeHandler = createElectricHttpHandler({
     shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
@@ -194,6 +255,23 @@ export async function startElectricServer(
     isHealthy: () => replicationConnected,
     authorizeRequest: config.authorizeRequest,
   });
+  const handler = joinManager
+    ? createJoinHttpHandler({
+        joinManager,
+        fallback: shapeHandler,
+        defaultPageSize: config.defaultPageSize,
+        livePollTimeoutMs: config.livePollTimeoutMs,
+        sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
+        sseTimeoutMs: config.sseTimeoutMs,
+        cacheMaxAge,
+        cacheStaleAge,
+        allowShapeDeletion: config.allowShapeDeletion,
+        sendCacheHeaders: config.sendCacheHeaders,
+        secret: config.secret,
+        authorize: joinsConfig.authorize,
+        refuseWithoutAuthorizer: Boolean(config.authorizeRequest),
+      })
+    : shapeHandler;
 
   const hostname = config.hostname ?? "127.0.0.1";
   const requestedPort = config.port ?? 3000;
@@ -212,11 +290,13 @@ export async function startElectricServer(
       shapeManager,
       publicationManager,
       store,
+      joinManager,
       async stop() {
         abortController.abort();
         if (replicationLoopPromise) {
           await replicationLoopPromise.catch(() => {});
         }
+        await joinManager?.close().catch(() => {});
         await publicationManager?.close().catch(() => {});
         await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
         store.close?.();
@@ -384,6 +464,7 @@ export async function startElectricServer(
     shapeManager,
     publicationManager,
     store,
+    joinManager,
     async stop() {
       abortController.abort();
       for (const sock of activeSockets) {
@@ -394,6 +475,7 @@ export async function startElectricServer(
       if (replicationLoopPromise) {
         await replicationLoopPromise.catch(() => {});
       }
+      await joinManager?.close().catch(() => {});
       await publicationManager?.close().catch(() => {});
       await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
       store.close?.();
@@ -420,6 +502,7 @@ async function runReplicationWithReconnect(opts: {
   createSlotIfMissing: boolean;
   store: ShapeLogStore;
   shapeManager: ShapeManager;
+  joinManager?: JoinShapeManager;
   signal: AbortSignal;
   onConnected: () => void;
   onDisconnected: () => void;
@@ -449,12 +532,15 @@ async function runReplicationWithReconnect(opts: {
         },
         onRelation: async (rel) => {
           await opts.shapeManager.handleObservedRelation(rel);
+          opts.joinManager?.handleObservedRelation(rel);
         },
         onTransaction: async (tx) => {
           await opts.shapeManager.applyTransaction(tx);
+          opts.joinManager?.applyTransaction(tx);
         },
         onSchemaChange: (evt) => {
           opts.shapeManager.handleSchemaChange(evt);
+          opts.joinManager?.handleSchemaChange(evt);
         },
       });
     } catch {

@@ -35,7 +35,10 @@ import {
 } from "../types.ts";
 
 export interface ShapeStreamParams {
-  table: string;
+  /** Required for `/v1/shape`. Leave it out for a join shape and set `query`. */
+  table?: string;
+  /** Join shapes (`/v1/join`): the `SELECT ... FROM ... JOIN ...` query to keep live. */
+  query?: string;
   schema?: string;
   where?: string;
   params?: Record<string, unknown>;
@@ -176,7 +179,8 @@ export class ShapeStream {
     const url = new URL(this.options.url);
     const p = this.options.params;
 
-    url.searchParams.set("table", p.table);
+    if (p.table !== undefined) url.searchParams.set("table", p.table);
+    if (p.query !== undefined) url.searchParams.set("query", p.query);
     if (p.schema) url.searchParams.set("schema", p.schema);
     url.searchParams.set("offset", this.currentOffset);
     if (
@@ -484,7 +488,8 @@ export class ShapeStream {
     const url = new URL(this.options.url);
     const p = this.options.params;
 
-    url.searchParams.set("table", p.table);
+    if (p.table !== undefined) url.searchParams.set("table", p.table);
+    if (p.query !== undefined) url.searchParams.set("query", p.query);
     if (p.schema) url.searchParams.set("schema", p.schema);
     url.searchParams.set("offset", this.currentOffset);
 

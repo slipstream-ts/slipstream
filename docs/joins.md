@@ -1,0 +1,305 @@
+# Live join shapes (experimental)
+
+`GET /v1/join` serves the result of a SQL join as a shape and keeps it live. The client is the
+ordinary Electric client: same offsets, handles, long-poll, SSE and `409 must-refetch`.
+
+```bash
+ELECTRIC_EXPERIMENTAL_JOINS=true DATABASE_URL=... npm start
+```
+
+```ts
+import { ShapeStream, Shape } from "@electric-sql/client"
+
+const stream = new ShapeStream({
+  url: "http://localhost:3000/v1/join",
+  params: {
+    query: `SELECT t.id, t.title, u.name AS owner
+            FROM todos t LEFT JOIN users u ON u.id = t.user_id
+            WHERE NOT t.done AND t.list_id = $1`,
+    params: { 1: "42" },
+  },
+})
+const shape = new Shape(stream)
+shape.subscribe(({ rows }) => render(rows)) // one row per todo, owner filled in by the server
+```
+
+This is a first slice. It is off by default, it does not touch `/v1/shape`, and the section
+[What is left](#what-is-left) lists what a full "any SQL, live" engine still needs.
+
+## Contents
+
+- [What Electric and Neon published](#what-electric-and-neon-published)
+- [What this adds](#what-this-adds)
+- [Using it](#using-it)
+- [How it works](#how-it-works)
+- [Why the result is correct](#why-the-result-is-correct)
+- [Consistency](#consistency)
+- [Security](#security)
+- [Limits](#limits)
+- [Tests](#tests)
+- [Relation to other work in this repo](#relation-to-other-work-in-this-repo)
+- [What is left](#what-is-left)
+
+## What Electric and Neon published
+
+Researched on 2026-12-08. Three things were published around the acquisition, and they are not the
+same thing.
+
+1. **Electric Circuits**, research preview, 2026-07-17
+   ([blog](https://electric.ax/blog/2026/07/17/electric-circuits),
+   [repo](https://github.com/electric-sql/electric-circuits), read at commit `b784aaf`). A Rust
+   engine that maintains queries incrementally (DBSP, Z-sets) from logical replication and serves
+   them over the Electric protocol (`GET /v1/shape`). Its docs say plainly: "There are no general
+   joins". The one cross-table form is `col [NOT] IN (SELECT ...)`, which can be nested. It also
+   adds live aggregates and ordered subset queries. The idea worth keeping: the engine holds only
+   keys and counts, rows stay in Postgres, and when a row's membership flips the engine makes one
+   pooled query back to Postgres for the row.
+2. **Electric joins Databricks and Neon**, 2026-08-11
+   ([Neon](https://neon.com/blog/electric-joins-neon),
+   [Electric](https://electric.ax/blog/2026/08/11/electric-joining-databricks)).
+3. **Neon Realtime**, public beta, 2026-10-15
+   ([announcement](https://neon.com/blog/neon-now-has-realtime),
+   [how it works](https://neon.com/docs/realtime/how-it-works),
+   [migrating from Electric](https://neon.com/docs/realtime/migrate-from/electric),
+   [background](https://neon.com/blog/electrifying-neon-building-the-realtime-backend)). Any
+   read-only deterministic SQL as a live query, joins and aggregates included, with "sealed"
+   queries (`realtime.seal()`) for production. It runs inside Neon's Postgres.
+
+Older context: the include-tree discussion
+([electric#1608](https://github.com/electric-sql/electric/discussions/1608)) and the client-side
+joins in TanStack DB.
+
+What is unclear or unpublished:
+
+- Neon Realtime's maintenance algorithm is not described beyond "incremental". Its wire protocol
+  is explicitly unstable ("use the SDK rather than the raw API"), so there is no protocol to be
+  compatible with yet.
+- Upstream Electric defines no wire protocol for joins. The only cross-table protocol it defines
+  is subqueries in a shape's `where`, with `tags` and `move-out` events. electric-ts already
+  implements that (dependency shapes plus move-in queries in `src/engine/shape-manager.ts`), which
+  is the Circuits membership model in all but name.
+- So "the approach they published before the acquisition" is Circuits, and Circuits does not do
+  joins. Server-side joins only arrived with Neon Realtime, as a hosted product.
+
+## What this adds
+
+The piece neither upstream Electric nor electric-ts had: the server evaluates the join, and the
+client receives joined rows as one shape. The trade-off chosen for this repo:
+
+- **Zero dependencies.** No SQL parser or IVM library is pulled in. The supported SQL is the
+  repo's existing `WHERE` grammar plus `SELECT ... FROM ... JOIN ... ON`.
+- **Rows stay in Postgres, and Postgres evaluates every condition.** The server never decides
+  whether two rows join. It only works out which root rows to ask Postgres about again. The
+  result therefore cannot disagree with Postgres about types, collations, NULL handling or
+  operator semantics, which is where a reimplemented evaluator goes wrong (see issue #17).
+- **Protocol reuse.** The result lives in an ordinary `ShapeInstance` over a virtual relation, so
+  the log, chunking, caching headers, long-poll, SSE and replica modes are the code that already
+  passes the upstream client suite.
+
+The cost is one or two small queries per batch of changes instead of pure in-memory maintenance.
+That is the same choice Circuits makes for membership flips. Correctness came first here, as
+asked; the query-back path is also where the performance work would go.
+
+## Using it
+
+Enable with `ELECTRIC_EXPERIMENTAL_JOINS=true` or `startElectricServer({ experimentalJoins: true })`.
+Options (`experimentalJoins: { ... }`): `maxShapes` (1000), `maxRowsPerShape` (1,000,000),
+`maxConnections` (2), `statementTimeoutMs` (120000), `authorize`.
+
+Request: `GET /v1/join?query=<SQL>&offset=-1`, then the usual `handle`, `offset`, `live`,
+`live_sse`, `cursor`, `replica` parameters. Query parameters go in `params[1]=...` like shape
+`where` parameters. `DELETE /v1/join?query=...` or `?handle=...` drops a shape.
+
+Supported SQL:
+
+```
+SELECT <column | alias.column | * | alias.*> [AS name], ...
+FROM table [AS] alias
+  [INNER] JOIN table [AS] alias ON <condition>
+  LEFT [OUTER] JOIN table [AS] alias ON <condition>
+  ...
+[WHERE <condition>]
+```
+
+- Up to 8 tables. Self-joins are fine. Any condition works in `ON`, not only equality.
+- Conditions use the shape `where` grammar without subqueries: comparison, `AND`/`OR`/`NOT`,
+  `IS [NOT] NULL`, `IN (...)`, `BETWEEN`, `LIKE`/`ILIKE`, arithmetic, `$n` parameters, casts to
+  an allowlisted set of plain types, and an allowlisted set of functions (`lower`, `upper`,
+  `coalesce`, `length`, ...). Anything else is a `400` that names the problem.
+- Every table needs a primary key and must not be partitioned.
+- Not supported yet: `RIGHT`/`FULL`/`CROSS`/`NATURAL` joins, `USING`, expressions in the select
+  list, `DISTINCT`, `GROUP BY`, aggregates, `ORDER BY`, `LIMIT`, set operations, subqueries.
+
+Rows and keys:
+
+- A result row is identified by the primary keys of all joined tables. Key columns the query did
+  not select are added to the output, named `alias.column` (for example `u.id`).
+- Two output columns may not share a name; rename one with `AS`.
+- Keys look like `"public"."join_<hash>"/"10"/"1"`. In a `LEFT JOIN`, a row without a partner has
+  `NULL` in that position. When its partner appears, the client sees a delete of the old row and
+  an insert of the new one, because the identity changed.
+- Identical queries with identical parameters share one shape. Different `replica` modes are
+  different shapes, as with ordinary shapes.
+
+## How it works
+
+Files: `src/join/sql.ts` (parser), `plan.ts` (statements), `runner.ts` (Postgres reads),
+`join-shape.ts` (one shape), `join-manager.ts` (registry and WAL routing), `http.ts` (endpoint).
+
+**Planning.** The query is parsed into an AST, bound against the catalog, and rebuilt from the
+AST. User text is never sent to Postgres: identifiers are re-quoted, functions and cast types are
+checked against allowlists, and values travel as bind parameters. Tables get internal aliases
+`t0..tN`. `t0`, the `FROM` table, is the *root*.
+
+**First snapshot.** The tables join the publication (with `REPLICA IDENTITY FULL`), WAL routing
+to the shape starts, and then the full query runs in a `REPEATABLE READ READ ONLY` transaction
+whose `pg_current_snapshot()` is recorded. Rows stream into the shape log in batches.
+Transactions that arrive meanwhile are buffered; afterwards those the snapshot already contains
+are dropped and the rest are applied.
+
+**Maintenance.** For each committed transaction, synchronously and without touching Postgres:
+
+- a change to the root table marks the root row's primary key (old and new, so a key move marks
+  both);
+- a change to any other table records the old and new values of the columns that table's own
+  `ON` condition reads;
+- an update that changes no column the query reads is ignored.
+
+An asynchronous loop per shape then takes everything marked so far and, in one
+`REPEATABLE READ READ ONLY` transaction:
+
+1. **Probes** for each changed non-root table: the join is cut off after that table, the table is
+   replaced by a `VALUES` list of the recorded row versions, and Postgres returns the distinct
+   root keys those versions join to.
+2. **Re-queries** the full join restricted to the affected root keys.
+3. **Diffs** the fresh rows against the rows stored for those roots and appends inserts, updates
+   and deletes to the shape log, labelled with the newest transaction in the batch.
+
+WAL ingestion never waits for these queries. Under load, many transactions collapse into one
+pass, so the work is bounded by the number of distinct affected roots, not by the write rate.
+
+**Failure handling.** `TRUNCATE` on a joined table, a changed or renamed table (noticed from the
+relation descriptions in the replication stream), an update without its old row, a result that
+outgrows `maxRowsPerShape`, or a query Postgres rejects all retire the shape: clients get
+`409 must-refetch` and the next request builds it again. Connection errors are retried with
+backoff. A failing join shape never stops the replication loop or other shapes.
+
+## Why the result is correct
+
+Claim: after a pass, the stored rows of every affected root equal what the join returns for that
+root in the pass's snapshot. That holds because step 2 asks Postgres for exactly those roots and
+step 3 replaces whatever was stored for them.
+
+So the argument is about step 1 not missing a root. Take a root `r` whose joined rows differ
+between two database states, and the last transaction that changed them. Order the tables as in
+the query. Among the row changes responsible, take one in the earliest table `Ti`:
+
+- `i = 0`: the root row itself changed, and it was marked directly.
+- `i > 0`: tables before `Ti` contributed the same rows for `r` before and after (by choice of
+  `Ti`). A row of `Ti` belongs to `r` only through `Ti`'s `ON` condition against those earlier
+  rows. The probe evaluates exactly that condition, for both the old and the new version of the
+  changed row, against the unchanged prefix. If either version joins to `r`, the probe returns
+  `r`. If neither does, the change did not alter `r`'s rows, contradicting the choice.
+
+Cutting the probe off after `Ti` matters: tables joined later cannot change which roots a row
+belongs to, and including them would let a missing row further down hide a root (the anti-join
+case, `LEFT JOIN ... WHERE x.id IS NULL`). Re-querying by root rather than by row key is what
+makes null-extension and anti-joins come out right: a root's rows are replaced as a set.
+
+The probe is deliberately a superset (it ignores `WHERE` and later tables). Extra roots cost a
+little work and produce no log entries.
+
+## Consistency
+
+- **Convergent.** When writes stop, the shape equals the query result.
+- **Settled LSN.** When a response says up-to-date with `global_last_seen_lsn = L`, the rows
+  include every transaction committed at or before `L`. They may also include later ones, since
+  a re-query sees the database as it is when it runs. Rows of one root are always mutually
+  consistent (one snapshot); rows of different roots can briefly reflect different moments.
+- **`txids`.** Changes carry the xid of the newest transaction in the batch that triggered them.
+  A client waiting for a specific earlier xid (`awaitTxId`) may not see it when transactions were
+  batched. Wait on the LSN instead, or see "What is left".
+- **Restarts.** Join shape logs are kept in an in-memory SQLite store. After a restart clients
+  get `409` and re-sync. Ordinary shapes keep their zero-downtime behaviour.
+
+## Security
+
+- `/v1/join` is a separate path. A proxy that forwards `/v1/shape` with a fixed table cannot be
+  pushed into serving joins by extra parameters, and `/v1/shape` behaviour is unchanged.
+- The secret is checked before the query is parsed or any database work happens.
+- If the server has `authorizeRequest` (which sees one table at a time), join requests are
+  refused with `403` unless `experimentalJoins.authorize` is provided. That hook receives the
+  request and `{ sql, params }`.
+- The endpoint reads with the server's database role, like `/v1/shape`. Without an authorizer or
+  a proxy, anyone holding the secret can read any table that role can read. There is no row-level
+  security awareness. For production, allow a fixed list of queries in the authorizer or in your
+  proxy (the idea behind Neon's sealed queries).
+- Resource limits: 16 KB of SQL, 8 tables, `maxShapes`, `maxRowsPerShape`, a statement timeout,
+  and a small dedicated connection pool, so join queries cannot starve snapshots.
+
+## Limits
+
+- SQL subset as listed above.
+- Every joined table is switched to `REPLICA IDENTITY FULL` (as for ordinary shapes here), which
+  enlarges its WAL records.
+- The result's row keys and the log are held in memory. A very large join costs RAM; narrow it
+  with `WHERE`.
+- The first snapshot runs on the main thread's connection, in batches. A huge first snapshot
+  competes with WAL ingestion for the event loop.
+- A dropped table is only noticed when another change triggers a re-query that fails.
+- No eviction: shapes live until deleted, invalidated or restart.
+
+## Tests
+
+- `test/join-sql.test.ts`: parser and planner, including the exact SQL generated.
+- `test/join-shape.test.ts`: the maintenance loop with a scripted runner (changes during the
+  first snapshot, retries, limits, interrupted snapshot).
+- `test/join-live.test.ts`: end to end on Postgres with the bundled client: inner, left,
+  anti-join, three tables, composite keys, self-join, parameters, SSE, replica modes, errors,
+  `TRUNCATE`, schema change, delete, auth.
+- `test/join-oracle.test.ts`: random transactions (including primary key moves and rollbacks)
+  against 12 join shapes over five tables, with Postgres as the oracle after each batch. Both the
+  stored rows and a from-scratch replay of the HTTP log must equal the query result.
+  `JOIN_FUZZ_SEED` and `JOIN_FUZZ_ROUNDS` control it; it prints the seed on failure.
+
+The official `@electric-sql/client@1.5.28` was run by hand against `/v1/join` (typed columns,
+parameters, live updates) and needs no changes.
+
+## Relation to other work in this repo
+
+- **PR #33 (`alec/arbitrary-live-sql`)** claims a general "live SQL" engine at `/v1/query` built
+  on `libpg-query` and `@tanstack/db-ivm`. This PR overlaps in goal, not in files or routes: it
+  lives in `src/join/` and `/v1/join`, and it keeps the zero-dependency rule. They can coexist, or
+  this can serve as the dependency-free baseline and the oracle harness for #33. Ian and Alec
+  should decide which direction is the product.
+- **Hot files.** None of `shape-manager.ts`, `handler.ts`, `sqlite.ts`, `wire.ts` is edited. The
+  HTTP handler is reused through a facade (`JoinShapeManager.asShapeManager()`).
+  `src/http/server.ts` gets small additive hunks and `src/client/shape-stream.ts` gains an
+  optional `query` parameter.
+- **PR #10 (node:http fast path) and the integration branch (#28).** #10 replaces the
+  Request/Response flow. The port is mechanical: build a second core handler with the same facade
+  and route `/v1/join` to it after the checks in `src/join/http.ts`.
+- **PR #20 (slot loss).** A slot reset must also drop join shapes: call
+  `joinManager.close()`-style invalidation where #20 resets shapes.
+- **PR #26/#27 (fuzz suite).** The oracle test here is a plain `*.test.ts` because main has no
+  `test:fuzz` script yet. Once #26 lands it can move to `test/fuzz/` and take `FUZZ_SEED`.
+
+## What is left
+
+Roughly in order of value:
+
+1. **Aggregates** (`count`, `sum`, `min`, `max`, `avg` with `GROUP BY`). Same machinery with the
+   group key as the row identity: probe for affected groups, re-query those groups.
+2. **Persistence across restarts.** Store join shapes in the main SQLite file with their SQL, and
+   on boot reconcile each one (full query, diff against stored rows, append the difference) so
+   clients keep their handles and offsets.
+3. **Key-scoped re-query for all-inner joins.** When every join is `INNER`, a changed row can be
+   re-queried by its own key instead of by root, which shrinks the work for wide fan-outs.
+4. **Snapshots off the main thread** through the snapshot worker pool, and eviction (TTL/LRU,
+   see PR #22).
+5. **Exact transaction ids.** Record every xid in a batch, or emit a `snapshot-end`-style marker
+   with the re-query's snapshot so clients can do visibility checks themselves.
+6. **`RIGHT`/`FULL` joins**, which need a root per preserved side; **subqueries inside joins**,
+   by combining with the existing dependency-shape machinery; **select-list expressions**.
+7. **Sealed queries**: register named queries ahead of time and serve only those in production.
+8. **Include trees** (nested results instead of flat rows), if the client side wants them.

@@ -68,6 +68,26 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 | `PORT` | `3000` | HTTP listen port |
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
+| `ELECTRIC_EXPERIMENTAL_JOINS` | `false` | Set `true` to serve live join shapes at `GET /v1/join` (see [docs/joins.md](docs/joins.md)) |
+
+---
+
+## Live Join Shapes (Experimental)
+
+With `ELECTRIC_EXPERIMENTAL_JOINS=true`, `GET /v1/join?query=...` serves the result of a SQL join
+as one shape and keeps it live. The official client reads it unchanged:
+
+```ts
+new ShapeStream({
+  url: "http://localhost:3000/v1/join",
+  params: { query: "SELECT t.id, t.title, u.name AS owner FROM todos t LEFT JOIN users u ON u.id = t.user_id" },
+})
+```
+
+Inner and left joins over up to 8 tables are supported, with any `ON` and `WHERE` condition the
+shape `where` grammar allows. Postgres evaluates every condition, so results cannot drift from
+what the query returns. Design, limits, security notes and the roadmap are in
+[docs/joins.md](docs/joins.md).
 
 ---
 
