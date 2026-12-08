@@ -1475,6 +1475,8 @@ export class ShapeInstance {
     afterOffset: string,
     limit: number
   ): ReadRawChunkResult | null {
+    // An invalidated shape may already have had its storage deleted (eviction, DELETE);
+    // `null` makes every HTTP caller answer `409 must-refetch`.
     if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&

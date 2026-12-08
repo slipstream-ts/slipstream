@@ -276,4 +276,42 @@ describe("Shape eviction: never evicts what is still in use", () => {
     assert.ok(ids.has("t2"), "the move-in for t2 never reached the outer shape");
   });
 
+
+  it("answers 409, not 500, when a shape is evicted before the request that created it has read it", async () => {
+    const db = createFakeDb();
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: fakeProvider(db),
+      shapeTtlMs: 60_000,
+    });
+    try {
+      // Evict the new shape in the gap between its creation and the handler's first read.
+      const manager = server.shapeManager;
+      const getOrCreate = manager.getOrCreateShape.bind(manager);
+      let evictedHandle: string | null = null;
+      manager.getOrCreateShape = async (def) => {
+        const shape = await getOrCreate(def);
+        if (!evictedHandle) {
+          manager.touchShape(shape.handle, Date.now() - 120_000);
+          assert.deepEqual(manager.evictStaleShapes(), [shape.handle]);
+          evictedHandle = shape.handle;
+        }
+        return shape;
+      };
+
+      const url = new URL("http://localhost:3000/v1/shape");
+      url.searchParams.set("table", "notes");
+      url.searchParams.set("offset", "-1");
+      const res = await server.handler(new Request(url));
+
+      assert.equal(res.status, 409);
+      const replacement = res.headers.get("electric-handle");
+      assert.ok(replacement && replacement !== evictedHandle);
+      assert.ok(isLive(manager, replacement));
+    } finally {
+      await server.stop();
+    }
+  });
+
 });
