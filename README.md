@@ -2,7 +2,7 @@
 
 Zero-dependency **TypeScript + Node.js 24** implementation of the **ElectricSQL v1** Postgres-to-Shape sync engine (`100%` passing against all 699 `@electric-sql/client` tests).
 
-Connects directly to PostgreSQL logical replication (`wal_level = logical`) over TCP/TLS and streams real-time `/v1/shape` logs backed by built-in `node:sqlite` — no Elixir, no Docker, and no Nginx required.
+Connects directly to PostgreSQL logical replication (`wal_level = logical`) over TCP/TLS and streams real-time `/v1/shape` logs over **native HTTP/2 (`h2` + `h2c`) and HTTP/1.1** backed by built-in `node:sqlite` — no Elixir, no Docker, and no Nginx required.
 
 ---
 
@@ -15,6 +15,28 @@ DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
 ELECTRIC_INSECURE="true" \
 npm start
 ```
+
+### Local Development & HTTP/2 (Avoiding the Browser 6-Shape Limit)
+
+Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per origin** across all open tabs. Because every live shape holds open a long-poll or SSE connection, subscribing to 7+ shapes (or opening 2–3 tabs) stalls requests.
+
+`electric-ts` runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), which multiplexes hundreds of shape streams onto a single TCP connection—but **browsers only enable HTTP/2 over `https://`**:
+
+1. **Connecting directly to `electric-ts` (e.g. with `electric.auth.ts` in-process auth — no Caddy needed):**
+   Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start `electric-ts` with `--https` (`ELECTRIC_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
+   ```bash
+   mkcert -install && mkcert localhost
+   DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
+   ELECTRIC_HTTPS="true" \
+   npm start
+   ```
+
+2. **Proxying shapes through Next.js or another HTTP/1.1 dev server (without `electric.auth.ts`):**
+   If you proxy `/api/shape` through a framework dev server that only speaks HTTP/1.1 in local dev—such as **`next dev`** (even `next dev --experimental-https` still uses HTTP/1.1)—6 open shapes on `localhost:3000` will freeze page loads, Server Actions, and hot reload. Run [**Caddy**](https://caddyserver.com/) in front of your dev server so the browser talks HTTP/2 (`https://`) to Caddy while Caddy forwards HTTP/1.1 + HMR WebSockets to your app:
+   ```bash
+   caddy reverse-proxy --from https://localhost:3001 --to http://localhost:3000
+   ```
+   *(Only needed for local HTTP/1.1 dev servers—in production, Railway, Fly.io, Render, Vercel, and Cloudflare terminate TLS + HTTP/2 automatically at the edge.)*
 
 ---
 
@@ -158,7 +180,11 @@ export default defineAuth({
 | `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
-| `PORT` | `3000` | HTTP listen port |
+| `PORT` | `3000` | HTTP/HTTPS listen port |
+| `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
+| `ELECTRIC_TLS_CERT` | *(unset)* | Explicit path to TLS certificate PEM file (enables HTTPS + HTTP/2) |
+| `ELECTRIC_TLS_KEY` | *(unset)* | Explicit path to TLS private key PEM file |
+| `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |

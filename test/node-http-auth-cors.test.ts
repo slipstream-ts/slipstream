@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import http2 from "node:http2";
 import { describe, it } from "node:test";
+import zlib from "node:zlib";
 import { defineAuth } from "../src/http/auth.ts";
+import {
+  CHUNK_LAST_OFFSET_HEADER,
+  SHAPE_HANDLE_HEADER,
+} from "../src/http/headers.ts";
 import { startElectricServer } from "../src/http/server.ts";
 import {
   isChangeMessage,
@@ -228,6 +234,159 @@ describe("auth file and CORS allowlist over node:http", () => {
       assert.equal(res.headers.get("access-control-allow-origin"), ALLOWED_ORIGIN);
       await res.arrayBuffer().catch(() => {});
     } finally {
+      await server.stop();
+    }
+  });
+});
+
+function h2Request(
+  session: http2.ClientHttp2Session,
+  headers: http2.OutgoingHttpHeaders,
+  body?: string
+): Promise<{ status: number; headers: http2.IncomingHttpHeaders; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = session.request(headers);
+    let resHeaders: http2.IncomingHttpHeaders = {};
+    const chunks: Buffer[] = [];
+    req.on("response", (h) => {
+      resHeaders = h;
+    });
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () =>
+      resolve({
+        status: Number(resHeaders[":status"] ?? 0),
+        headers: resHeaders,
+        body: Buffer.concat(chunks),
+      })
+    );
+    req.on("error", reject);
+    // The server may answer and reset the stream before the whole body is sent.
+    req.on("close", () => {
+      if (resHeaders[":status"] !== undefined) {
+        resolve({
+          status: Number(resHeaders[":status"]),
+          headers: resHeaders,
+          body: Buffer.concat(chunks),
+        });
+      }
+    });
+    req.end(body);
+  });
+}
+
+/**
+ * The same features over HTTP/2 (cleartext prior knowledge on the same port), which
+ * shares the request pipeline but has no `Host` or connection headers.
+ */
+describe("auth file, CORS allowlist, body limit and drain over HTTP/2", () => {
+  it("scopes rows and keeps per-origin CORS and both Vary values on gzipped responses", async () => {
+    const server = await startServer();
+    const session = http2.connect(server.url);
+    try {
+      const res = await h2Request(session, {
+        ":method": "GET",
+        ":path": "/v1/shape?table=todos&offset=-1",
+        origin: ALLOWED_ORIGIN,
+        authorization: "Bearer tok_alice",
+        "accept-encoding": "gzip",
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers["access-control-allow-origin"], ALLOWED_ORIGIN);
+      assert.equal(res.headers["x-authenticated-user"], "user_alice");
+      assert.equal(res.headers["content-encoding"], "gzip");
+      const vary = String(res.headers["vary"] ?? "").toLowerCase();
+      assert.ok(vary.includes("origin") && vary.includes("accept-encoding"), vary);
+      assert.equal(res.headers["connection"], undefined);
+
+      const messages = JSON.parse(
+        zlib.gunzipSync(res.body).toString("utf8")
+      ) as ShapeLogMessage[];
+      const rows = messages.filter(isChangeMessage);
+      assert.equal(rows.length, 30);
+      assert.ok(rows.every((m) => m.value.user_id === "user_alice"));
+
+      const rejected = await h2Request(session, {
+        ":method": "GET",
+        ":path": "/v1/shape?table=todos&offset=-1",
+        origin: ALLOWED_ORIGIN,
+        authorization: "Bearer nope",
+      });
+      assert.equal(rejected.status, 401);
+      assert.deepEqual(JSON.parse(rejected.body.toString("utf8")), {
+        error: "Invalid token",
+      });
+      assert.equal(rejected.headers["access-control-allow-origin"], ALLOWED_ORIGIN);
+    } finally {
+      session.close();
+      await server.stop();
+    }
+  });
+
+  it("answers an oversized body with 413 and keeps the session usable", async () => {
+    const server = await startServer();
+    const session = http2.connect(server.url);
+    try {
+      const res = await h2Request(
+        session,
+        {
+          ":method": "POST",
+          ":path": "/v1/shape?table=todos&offset=-1",
+          origin: ALLOWED_ORIGIN,
+          authorization: "Bearer tok_bob",
+          "content-type": "application/json",
+        },
+        JSON.stringify({ where: "title = $1", params: { 1: "x".repeat(1_100_000) } })
+      );
+      assert.equal(res.status, 413);
+      assert.equal(res.headers["access-control-allow-origin"], ALLOWED_ORIGIN);
+
+      const health = await h2Request(session, {
+        ":method": "GET",
+        ":path": "/v1/health",
+      });
+      assert.equal(health.status, 200);
+    } finally {
+      session.close();
+      await server.stop();
+    }
+  });
+
+  it("answers a pending long-poll and tells the session to go away on stop()", async () => {
+    const server = await startServer();
+    const session = http2.connect(server.url);
+    let goaway = false;
+    session.on("goaway", () => {
+      goaway = true;
+    });
+    const closed = new Promise<void>((resolve) => session.once("close", resolve));
+    try {
+      const auth = { origin: ALLOWED_ORIGIN, authorization: "Bearer tok_alice" };
+      const initial = await h2Request(session, {
+        ":method": "GET",
+        ":path": "/v1/shape?table=todos&offset=-1",
+        ...auth,
+      });
+      assert.equal(initial.status, 200);
+      const handle = String(initial.headers[SHAPE_HANDLE_HEADER]);
+      const offset = String(initial.headers[CHUNK_LAST_OFFSET_HEADER]);
+
+      const live = h2Request(session, {
+        ":method": "GET",
+        ":path": `/v1/shape?table=todos&handle=${encodeURIComponent(handle)}&offset=${encodeURIComponent(offset)}&live=true`,
+        ...auth,
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      const stopped = server.stop();
+      const liveRes = await live;
+      // Answered at the client's current offset instead of being cut off.
+      assert.equal(liveRes.status, 200);
+      assert.equal(liveRes.headers["connection"], undefined);
+      await stopped;
+      await closed;
+      assert.ok(goaway, "the session should receive GOAWAY while draining");
+    } finally {
+      if (!session.destroyed) session.destroy();
       await server.stop();
     }
   });
