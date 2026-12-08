@@ -6,7 +6,7 @@ FUZZ_SEED=123 npm run test:fuzz            # reproduce a failure (every suite pr
 FUZZ_SCALE=20 npm run test:fuzz            # 20x more cases (nightly CI)
 FUZZ_WHERE_ALL=1 npm run test:fuzz         # also exercise known, tracked divergences
 FUZZ_WHERE_ENABLE=unicodeText npm run test:fuzz   # re-enable one known divergence
-FUZZ_TEXT_COLLATION=en-US-x-icu npm run test:fuzz # fuzz text ops under a linguistic collation
+FUZZ_TEXT_COLLATION=en-US-x-icu npm run test:fuzz # linguistic collation: clauses that depend on it must be rejected
 ```
 
 | Suite | Needs PG | What it checks |
@@ -22,3 +22,9 @@ Files are named `*.fuzz.ts` so the default `npm test` / `bun test` runs stay fas
 `KNOWN_DIVERGENCES` in `where-differential.fuzz.ts` and `KNOWN_ERROR_KINDS` in
 `where-parser.fuzz.ts` list the generator features that currently disagree with Postgres.
 When you fix one, delete its entry so the fuzzer guards the fix.
+
+Both lists are empty: the number and collation divergences from issue #17 are fixed. The
+evaluator now types each expression like Postgres does (int / numeric / float / text), does
+exact `numeric` and `int8` math, and rejects shapes (400) whose result depends on a non-"C"
+text collation. Under `FUZZ_TEXT_COLLATION=en-US-x-icu` the differential suite skips (and
+counts as `collationRejected`) the clauses a real server would refuse, and checks the rest.
