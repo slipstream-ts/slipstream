@@ -196,6 +196,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly currentChunkBytes = new Map<string, number>();
   private cachedLastAppliedLsn: bigint | null = null;
   private readonly isFileBacked: boolean;
+  private reclaimTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.isFileBacked = filename !== ":memory:" && !filename.startsWith("file::memory:");
@@ -1079,14 +1080,26 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.stmts.rollback.run();
       throw err;
     }
-    this.reclaimDiskSpace();
+    this.scheduleDiskReclaim();
+  }
+
+  private scheduleDiskReclaim(): void {
+    if (!this.isFileBacked || this.reclaimTimer) return;
+    this.reclaimTimer = setTimeout(() => {
+      this.reclaimTimer = null;
+      this.reclaimDiskSpace(512, "PASSIVE");
+    }, 5000);
+    this.reclaimTimer.unref?.();
   }
 
   /**
-   * Reclaims freed SQLite pages via incremental vacuum and truncates the WAL file
-   * so deleted/compacted shapes actually shrink disk usage.
+   * Reclaims freed SQLite pages via incremental vacuum and checkpoints the WAL file
+   * so deleted/compacted shapes shrink disk usage without stalling the hot path.
    */
-  reclaimDiskSpace(maxPages = 512): void {
+  reclaimDiskSpace(
+    maxPages = 512,
+    checkpointMode: "PASSIVE" | "TRUNCATE" = "TRUNCATE"
+  ): void {
     if (!this.isFileBacked) return;
     try {
       const pages = Math.max(0, Math.floor(maxPages));
@@ -1095,14 +1108,18 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           ? `PRAGMA incremental_vacuum(${pages});`
           : `PRAGMA incremental_vacuum;`
       );
-      this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE);`);
+      this.db.exec(`PRAGMA wal_checkpoint(${checkpointMode});`);
     } catch {
       // Best-effort: skip if another reader currently holds a WAL lock
     }
   }
 
   close(): void {
-    this.reclaimDiskSpace(0);
+    if (this.reclaimTimer) {
+      clearTimeout(this.reclaimTimer);
+      this.reclaimTimer = null;
+    }
+    this.reclaimDiskSpace(512, "PASSIVE");
     this.db.close();
   }
 }
