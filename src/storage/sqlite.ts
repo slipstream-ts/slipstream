@@ -502,7 +502,21 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.db.exec(`ALTER TABLE shapes ADD COLUMN pg_snapshot_json TEXT`);
     }
     if (!names.has("snapshot_end_offset")) {
-      this.db.exec(`ALTER TABLE shapes ADD COLUMN snapshot_end_offset TEXT`);
+      // Shapes stored before this column existed were all complete. Give them the
+      // value the engine used to fall back to, so that NULL can mean "the initial
+      // snapshot never finished" from here on. One transaction: a crash between
+      // the two statements would otherwise leave every shape looking unfinished.
+      this.db.exec(`BEGIN IMMEDIATE`);
+      try {
+        this.db.exec(`
+          ALTER TABLE shapes ADD COLUMN snapshot_end_offset TEXT;
+          UPDATE shapes SET snapshot_end_offset = latest_offset;
+        `);
+        this.db.exec(`COMMIT`);
+      } catch (err) {
+        this.db.exec(`ROLLBACK`);
+        throw err;
+      }
     }
     if (!names.has("chunk_bytes_threshold")) {
       this.db.exec(

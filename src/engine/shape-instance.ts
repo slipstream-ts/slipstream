@@ -510,7 +510,10 @@ export class ShapeInstance {
    */
   rehydrateFromStore(relation: RelationInfo): boolean {
     const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) return false;
+    // `snapshotEndOffset` is only written by `finalizeSnapshotStream()`. Without it
+    // the process died while the initial snapshot was still streaming, and the
+    // stored rows are only a prefix of the table.
+    if (!meta || !meta.snapshotEndOffset) return false;
     this.relation = relation;
     this.relationTuple = [relation.schema, relation.table];
     this.projectedColumns = resolveProjectedColumns(
@@ -521,7 +524,7 @@ export class ShapeInstance {
     this.schemaJson = JSON.stringify(meta.schema);
     this.snapshotLsn = meta.snapshotLsn;
     this.pgSnapshot = meta.pgSnapshot;
-    this.snapshotEndOffset = meta.snapshotEndOffset ?? meta.latestOffset;
+    this.snapshotEndOffset = meta.snapshotEndOffset;
     const parsedLatest = parseConcreteOffset(meta.latestOffset);
     this.globalLastSeenLsn =
       parsedLatest && parsedLatest.txOffset > meta.snapshotLsn
