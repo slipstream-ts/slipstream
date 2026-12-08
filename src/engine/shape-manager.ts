@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import type { PgOutputTransactionAssembler, SchemaChangeEvent } from "../pg/ingestor.ts";
 import type { PublicationManager } from "../pg/publication-manager.ts";
-import { buildOrderedParamList } from "../pg/wire.ts";
+import { buildOrderedParamList, rewriteSqlPlaceholders } from "../pg/wire.ts";
 import type { CompactionOptions, ShapeLogStore } from "../storage/interface.ts";
 import type {
   CommittedTransaction,
@@ -466,11 +466,12 @@ export class ShapeManager {
     if (parsedFilter && parsedFilter.subqueries.length > 0) {
       for (let idx = 0; idx < parsedFilter.subqueries.length; idx++) {
         const sub = parsedFilter.subqueries[idx]!;
-        const depParams = pickReferencedParams(def.params, sub.whereSql);
+        const { where: depWhere, params: depParams } =
+          remapSubqueryWhereAndParams(sub.whereSql, def.params);
         const depDef: ShapeDefinition = {
           schema: sub.schema ?? def.schema,
           table: sub.table,
-          where: sub.whereSql,
+          where: depWhere,
           ...(depParams ? { params: depParams } : {}),
           replica: "full",
         };
@@ -1182,17 +1183,44 @@ export class ShapeManager {
   }
 }
 
-/** The subset of `params` that `sql` references (`$1`, `$2`, ...), or undefined if none. */
-function pickReferencedParams(
-  params: Record<string, unknown> | undefined,
-  sql: string | undefined
-): Record<string, unknown> | undefined {
-  if (!params || !sql) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const m of sql.matchAll(/\$(\d+)/g)) {
-    const key = m[1]!;
-    if (key in params) out[key] = params[key];
-    else if (`$${key}` in params) out[key] = params[`$${key}`];
+/**
+ * Extracts and renumbers `$N` placeholders referenced inside a subquery `WHERE` clause
+ * into a dense `1..K` parameter map so:
+ * 1. PostgreSQL Extended Query `Parse` never encounters unused leading `$1` holes (`42P18`)
+ * 2. Dependency `ShapeDefinition`s carry their bound parameter values for live WAL & key scoping
+ * 3. Unparameterized inner subqueries omit `params` and deduplicate across outer shapes
+ */
+export function remapSubqueryWhereAndParams(
+  whereSql: string | undefined,
+  outerParams?: Record<string, unknown>
+): { where?: string; params?: Record<string, unknown> } {
+  if (!whereSql) {
+    return { where: whereSql };
   }
-  return Object.keys(out).length > 0 ? out : undefined;
+
+  const indexMap = new Map<number, number>();
+  const remappedParams: Record<string, unknown> = {};
+  let nextIdx = 1;
+
+  const out = rewriteSqlPlaceholders(whereSql, (oldNum) => {
+    let newNum = indexMap.get(oldNum);
+    if (newNum === undefined) {
+      newNum = nextIdx++;
+      indexMap.set(oldNum, newNum);
+      const bound = outerParams
+        ? String(oldNum) in outerParams
+          ? outerParams[String(oldNum)]
+          : `$${oldNum}` in outerParams
+            ? outerParams[`$${oldNum}`]
+            : null
+        : null;
+      remappedParams[String(newNum)] = bound ?? null;
+    }
+    return `$${newNum}`;
+  });
+
+  if (indexMap.size === 0) {
+    return { where: whereSql };
+  }
+  return { where: out, params: remappedParams };
 }

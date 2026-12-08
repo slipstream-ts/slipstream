@@ -435,6 +435,23 @@ export class MessageParser {
   }
 }
 
+class JsonNull {
+  toJSON(): null {
+    return null;
+  }
+  toString(): string {
+    return "null";
+  }
+}
+
+/**
+ * The JSON value `null` of a json/jsonb column or cast (`'null'::jsonb`). It is a value and not
+ * SQL NULL: `j IS NULL` is false for it, `j = 'null'::jsonb` is true, and it does not make a
+ * row comparison unknown. Only the top-level value needs this: a null inside an array or
+ * object stays a JavaScript null.
+ */
+export const JSON_NULL: unknown = Object.freeze(new JsonNull());
+
 /**
  * Coerces a wire value into a comparable JS value for server-side SQL `WHERE` evaluation.
  * (Unlike client `MessageParser`, `numeric` is coerced to `number` so `amount > 10.5` compares numerically.)
@@ -497,7 +514,8 @@ export function coerceTypedValue(
     case "jsonb": {
       if (typeof raw === "string") {
         try {
-          return JSON.parse(raw);
+          const parsed: unknown = JSON.parse(raw);
+          return parsed === null ? JSON_NULL : parsed;
         } catch {
           return raw;
         }
