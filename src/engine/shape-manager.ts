@@ -654,6 +654,7 @@ export class ShapeManager {
     const shapeKey = computeShapeKey(def);
     const existing = this.activeByShapeKey.get(shapeKey);
     if (existing && !existing.isInvalidated) {
+      this.touchShape(existing.handle);
       return existing;
     }
 

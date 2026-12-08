@@ -557,4 +557,18 @@ describe("Shape eviction: bookkeeping", () => {
     );
   });
 
+
+  it("counts a request that reuses an existing shape as a use of it", async () => {
+    const { manager } = createManager({ maxShapes: 2 });
+    const a = await manager.getOrCreateShape(notesDef("a"));
+    const b = await manager.getOrCreateShape(notesDef("b"));
+
+    // A new client arrives for `a` (no handle yet), then a third shape is created.
+    assert.equal(await manager.getOrCreateShape(notesDef("a")), a);
+    await manager.getOrCreateShape(notesDef("c"));
+
+    assert.equal(a.isInvalidated, false, "the shape that was just requested was evicted");
+    assert.equal(b.isInvalidated, true);
+  });
+
 });
