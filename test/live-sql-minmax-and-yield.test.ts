@@ -474,4 +474,273 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       manager.close();
     }
   });
+
+  it("preserves lexicographical MIN/MAX on TEXT mixed with timestamp-looking strings while ordering TIMESTAMPTZ chronologically", async () => {
+    const eventsRel: RelationInfo = {
+      oid: 9602,
+      schema: "public",
+      table: "events",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "label", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        {
+          name: "recorded_at",
+          typeOid: 1184,
+          typeName: "timestamptz",
+          typeMod: -1,
+          isKey: false,
+        },
+      ],
+    };
+
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: {
+        async getRelationInfo(_s, t) {
+          return t === "events" ? eventsRel : null;
+        },
+        async queryTableSnapshot() {
+          return {
+            relation: eventsRel,
+            lsn: 10n,
+            rows: [
+              {
+                id: 1,
+                label: "2026-01-01",
+                recorded_at: "2026-01-01 10:00:00+02", // 08:00Z (earlier!)
+              },
+              {
+                id: 2,
+                label: "000",
+                recorded_at: "2026-01-01 09:00:00+00", // 09:00Z (later!)
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    try {
+      const { instance } = await manager.getOrCreateQuery({
+        sql: `SELECT MIN(label) AS min_lbl, MAX(label) AS max_lbl, MIN(recorded_at) AS min_ts, MAX(recorded_at) AS max_ts FROM events`,
+      });
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        {
+          min_lbl: "000",
+          max_lbl: "2026-01-01",
+          min_ts: "2026-01-01 10:00:00+02",
+          max_ts: "2026-01-01 09:00:00+00",
+        },
+      ]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("reconciles legacy pre-upgrade opReduce MIN/MAX disk state on startup without corrupting accumulators or issuing 409s", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "electric-ts-minmax-upgrade-")
+    );
+    const dbPath = path.join(tmpDir, "shapes.db");
+    const currentRows: RowData[] = [
+      {
+        id: 1,
+        sensor_id: 10,
+        score: 15,
+        big_seq: "100",
+        label: "a",
+        active: true,
+      },
+      {
+        id: 2,
+        sensor_id: 10,
+        score: 45,
+        big_seq: "200",
+        label: "b",
+        active: true,
+      },
+    ];
+
+    let snaps = 0;
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "readings" ? readingsRel : null;
+      },
+      async queryTableSnapshot() {
+        snaps++;
+        return { relation: readingsRel, lsn: 20n, rows: currentRows };
+      },
+    };
+
+    const sql = `SELECT sensor_id, COUNT(*) AS cnt, MIN(score) AS min_s, MAX(score) AS max_s FROM readings GROUP BY sensor_id`;
+
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+    let origHandle = "";
+    try {
+      const { instance } = await manager1.getOrCreateQuery({ sql });
+      origHandle = instance.handle;
+
+      // Simulate a pre-upgrade disk database persisted under the old `opReduce` layout:
+      // 1. Overwrite `ivm_query_state` WITHOUT `planSignature` (legacy array format)
+      // 2. Wipe `ivm_group_acc` & `ivm_topk_entries` while leaving `ivm_output_entries` & `shape_rows` populated!
+      const ivm = manager1.getIvmStore();
+      const persisted = ivm.getQueryState(origHandle)!;
+      assert.ok(persisted.planSignature);
+      ivm.clearQueryOperatorScratch(origHandle);
+      ivm.saveQueryState({
+        handle: persisted.handle,
+        queryKey: persisted.queryKey,
+        executionMode: persisted.executionMode,
+        lastAppliedLsn: persisted.lastAppliedLsn,
+        fences: persisted.fences,
+      });
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    // Boot upgraded server: detects missing/incompatible `planSignature` for algebraic extrema,
+    // reconciles cleanly from snapshot WITHOUT changing `origHandle` or breaking incremental updates!
+    const snapsBeforeBoot = snaps;
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
+    try {
+      await manager2.ensureRehydrated();
+      assert.equal(snaps > snapsBeforeBoot, true);
+      const upgraded = manager2.getByHandle(origHandle)!;
+      assert.ok(upgraded);
+      assert.ok(manager2.getIvmStore().getQueryState(origHandle)?.planSignature);
+
+      // Apply a post-upgrade WAL delete of `score=15` -> `cnt` becomes `1` and `min_s` promotes to `45`!
+      await manager2.applyTransaction({
+        xid: 25,
+        lsn: 25n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "delete",
+            relation: readingsRel,
+            oldRow: {
+              id: 1,
+              sensor_id: 10,
+              score: 15,
+              big_seq: "100",
+              label: "a",
+              active: true,
+            },
+            keyRow: null,
+          },
+        ],
+      });
+
+      assert.deepEqual(upgraded.getCurrentOrderedRows(), [
+        { sensor_id: 10, cnt: 1, min_s: 45, max_s: 45 },
+      ]);
+    } finally {
+      manager2.close();
+      store2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates a failing shared-join Phase-2 private snapshot from waiting WAL transactions", async () => {
+    const usersRel: RelationInfo = {
+      oid: 9603,
+      schema: "public",
+      table: "users",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+    const ordersRel: RelationInfo = {
+      oid: 9604,
+      schema: "public",
+      table: "orders",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "tenant_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+        { name: "user_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+      ],
+    };
+
+    let notifyOrdersEntered!: () => void;
+    const ordersEntered = new Promise<void>((r) => {
+      notifyOrdersEntered = r;
+    });
+    let rejectOrdersSnap!: (err: Error) => void;
+
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        if (t === "users") return usersRel;
+        if (t === "orders") return ordersRel;
+        return null;
+      },
+      async queryTableSnapshot(def) {
+        if (def.table === "users") {
+          return {
+            relation: usersRel,
+            lsn: 10n,
+            rows: [{ id: 1, name: "Alice" }],
+          };
+        }
+        notifyOrdersEntered();
+        await new Promise<void>((_res, rej) => {
+          rejectOrdersSnap = rej;
+        });
+        return { relation: ordersRel, lsn: 10n, rows: [] };
+      },
+    };
+
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider,
+    });
+
+    try {
+      // 1. Healthy sibling query on `users`
+      const healthy = (
+        await manager.getOrCreateQuery({
+          sql: `SELECT id, name FROM users`,
+        })
+      ).instance;
+
+      // 2. Start a shared-join query (`orders JOIN users`) whose Phase-2 `orders` snapshot hangs & fails
+      const failingCreate = manager.getOrCreateQuery({
+        sql: `SELECT o.id, u.name FROM orders o JOIN users u ON o.user_id = u.id WHERE o.tenant_id = $1`,
+        params: [1],
+      });
+      await ordersEntered;
+
+      // 3. Start a concurrent WAL transaction while `activeSharedPhase2Promises` is awaiting Phase 2
+      const walPromise = manager.applyTransaction({
+        xid: 50,
+        lsn: 50n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: usersRel,
+            newRow: { id: 2, name: "Bob" },
+          },
+        ],
+      });
+
+      // Reject the `orders` snapshot -> `failingCreate` rejects, while `walPromise` MUST succeed!
+      rejectOrdersSnap(new Error("simulated Postgres snapshot disconnect"));
+      await assert.rejects(failingCreate, /simulated Postgres snapshot disconnect/);
+      await walPromise;
+
+      assert.deepEqual(healthy.getCurrentOrderedRows(), [
+        { id: 1, name: "Alice" },
+        { id: 2, name: "Bob" },
+      ]);
+    } finally {
+      manager.close();
+    }
+  });
 });

@@ -559,7 +559,7 @@ export class LiveQueryManager {
    */
   public async applyTransaction(tx: CommittedTransaction): Promise<void> {
     while (this.activeSharedPhase2Promises.size > 0) {
-      await Promise.all([...this.activeSharedPhase2Promises]);
+      await Promise.allSettled([...this.activeSharedPhase2Promises]);
     }
 
     if (tx.lsn > this.globalLastSeenLsn) {
@@ -2318,12 +2318,22 @@ export class LiveQueryManager {
           autoCompactKeepTail: this.autoCompactKeepTail,
         });
 
-        const metas = await this.streamSnapshotsIntoInstance(
-          inst,
-          parsed,
-          pushdowns,
-          true
-        );
+        const walBufId = this.nextWalBufferId++;
+        const walBuf: CommittedTransaction[] = [];
+        this.inFlightWalBuffers.set(walBufId, walBuf);
+        let metas: Map<string, TableSnapshotMeta>;
+        try {
+          metas = await this.streamSnapshotsIntoInstance(
+            inst,
+            parsed,
+            pushdowns,
+            true,
+            walBuf
+          );
+        } finally {
+          this.inFlightWalBuffers.delete(walBufId);
+        }
+        this.replayBufferedWalOnInstance(inst, walBuf);
 
         if (this.publicationManager && parsed.baseTables.length > 0) {
           const snapRels: PublishedRelation[] = [...metas.values()].map(

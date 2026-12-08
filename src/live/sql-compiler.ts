@@ -169,6 +169,10 @@ export interface CompiledLiveSqlCircuit {
   readonly graph: D2;
   readonly columns: readonly CompiledColumnMeta[];
   readonly hasOrderBy: boolean;
+  /** Deterministic stateful operator signature for zero-resnapshot restart compatibility checks. */
+  readonly planSignature: string;
+  /** `true` when any `GROUP BY` / global aggregate uses `O(log U)` B-tree `min` or `max`. */
+  readonly usesAlgebraicExtrema: boolean;
   /** Parameter-free right-hand equijoin tables managed via cross-query shared SQLite B-trees. */
   readonly sharedRightTables: ReadonlyMap<string, SharedRightTableDescriptor>;
   /** Push base-table row deltas (`+1` for insert, `-1` for delete) and step the IVM graph. */
@@ -421,40 +425,52 @@ function createInMemoryOperatorBackend(): OperatorBackend {
 
 function createSqliteOperatorBackend(
   binding: SqliteCircuitStateBinding,
-  getActiveExternalSharedDeltas: () => ExternalSharedDeltaMap | null
+  getActiveExternalSharedDeltas: () => ExternalSharedDeltaMap | null,
+  planRecorder: {
+    tokens: string[];
+    usesAlgebraicExtrema: boolean;
+  }
 ): OperatorBackend {
   let opCounter = 0;
   return {
     opJoin(other, mode) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`J${id}:${mode}`);
       return createSqliteJoinOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
+        id,
         other,
         mode
       );
     },
     opReduce(fn) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`R${id}`);
       return createSqliteReduceOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
+        id,
         fn
       );
     },
     opDistinct(by) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`D${id}`);
       return createSqliteDistinctOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
+        id,
         by
       );
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`TK${id}`);
       return createSqliteTopKOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
+        id,
         sortNodes,
         limitNode,
         offsetNode,
@@ -463,25 +479,37 @@ function createSqliteOperatorBackend(
       );
     },
     opExistsSummary() {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`EX${id}`);
       return createSqliteExistsSummaryOperator(
         binding.store,
         binding.handle,
-        ++opCounter
+        id
       );
     },
     opAlgebraicGroupBy(opts) {
+      const id = ++opCounter;
+      const specSig = opts.specs
+        .map((s) => `${s.kind}${s.temporalStrings ? "@t" : ""}`)
+        .join(",");
+      planRecorder.tokens.push(`AG${id}[${specSig}]`);
+      if (opts.specs.some((s) => s.kind === "min" || s.kind === "max")) {
+        planRecorder.usesAlgebraicExtrema = true;
+      }
       return createSqliteAlgebraicGroupByOperator({
         store: binding.store,
         handle: binding.handle,
-        opId: ++opCounter,
+        opId: id,
         ...opts,
       });
     },
     opSharedRightJoin(sharedRightHandle, other, mode) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`SJ${id}:${mode}:${sharedRightHandle}`);
       return createSqliteSharedRightJoinOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
+        id,
         sharedRightHandle,
         other,
         mode,
@@ -551,8 +579,16 @@ export function compileLiveSqlCircuit(options: {
   };
 
   let activeExternalSharedDeltas: ExternalSharedDeltaMap | null = null;
+  const planRecorder = {
+    tokens: [] as string[],
+    usesAlgebraicExtrema: false,
+  };
   const opBackend = ivmState
-    ? createSqliteOperatorBackend(ivmState, () => activeExternalSharedDeltas)
+    ? createSqliteOperatorBackend(
+        ivmState,
+        () => activeExternalSharedDeltas,
+        planRecorder
+      )
     : createInMemoryOperatorBackend();
   const physicalTableOccurrences = countRangeVarOccurrences(
     parsed.stmt,
@@ -710,6 +746,8 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
+    planSignature: `v2:${planRecorder.tokens.join(";")}`,
+    usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     sharedRightTables,
 
     pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
@@ -1498,9 +1536,9 @@ function compileSelectStmt(
 function inferProjectedColumnType(
   target: { name: string; expr: Node; fromStarSlotIndex?: number },
   layout: RowLayout
-): string {
+): string | undefined {
   if (target.fromStarSlotIndex !== undefined) {
-    return layout.slots[target.fromStarSlotIndex]?.typeName ?? "text";
+    return layout.slots[target.fromStarSlotIndex]?.typeName;
   }
   const expr = target.expr;
   if ("ColumnRef" in expr && expr.ColumnRef) {
@@ -1510,7 +1548,7 @@ function inferProjectedColumnType(
       if (name) {
         const res = layout.resolve(undefined, name);
         if (res.kind === "local") {
-          return layout.slots[res.index]?.typeName ?? "text";
+          return layout.slots[res.index]?.typeName;
         }
       }
     } else if (fields.length >= 2) {
@@ -1519,12 +1557,12 @@ function inferProjectedColumnType(
       if (name) {
         const res = layout.resolve(qualifier, name);
         if (res.kind === "local") {
-          return layout.slots[res.index]?.typeName ?? "text";
+          return layout.slots[res.index]?.typeName;
         }
       }
     }
   }
-  return "text";
+  return undefined;
 }
 
 // ============================================================================
@@ -4915,7 +4953,7 @@ function compileGroupByAndAggregates(
   const interner = new TupleInterner<KeyValue<string, TupleValues>>();
   let groupedStream: ScopedStream;
   const algebraicSpecs = env.opAlgebraicGroupBy
-    ? tryBuildAlgebraicAggSpecs(aggCalls)
+    ? tryBuildAlgebraicAggSpecs(aggCalls, preGroupRel.layout)
     : null;
 
   if (algebraicSpecs !== null && env.opAlgebraicGroupBy) {

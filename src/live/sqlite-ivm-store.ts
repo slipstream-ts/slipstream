@@ -33,7 +33,12 @@ import type {
   RelationInfo,
   RowData,
 } from "../types.ts";
-import { extractQualifiedNameLast } from "./pg-ast.ts";
+import {
+  decodeAConst,
+  extractPgString,
+  extractQualifiedNameLast,
+  extractStringList,
+} from "./pg-ast.ts";
 import {
   canonicalValueKey,
   EMPTY_EXISTS_SUBLINK,
@@ -41,6 +46,7 @@ import {
   evalSqlPredicate,
   looksLikeTimestamp,
   normalizePgTimestamp,
+  RowLayout,
   SqlRowTuple,
   type EvalContext,
   type SublinkRuntimeValue,
@@ -266,7 +272,11 @@ function pushOrderPreservingInt64TieBreak(
   let bi: bigint | null = null;
   if (typeof val === "bigint") {
     bi = val;
-  } else if (Number.isSafeInteger(val)) {
+  } else if (
+    Number.isInteger(val) &&
+    val >= -9223372036854775808 &&
+    val < 9223372036854775808
+  ) {
     bi = BigInt(val);
   }
   if (bi === null) {
@@ -295,7 +305,11 @@ function pushOrderPreservingUtf16(out: number[], str: string): void {
   out.push(0x00, 0x00, 0x00);
 }
 
-function encodeNonNullValuePrefixFree(out: number[], val: unknown): void {
+function encodeNonNullValuePrefixFree(
+  out: number[],
+  val: unknown,
+  temporalStrings = true
+): void {
   if (typeof val === "boolean") {
     out.push(0x10, val ? 0x01 : 0x00);
     return;
@@ -313,7 +327,7 @@ function encodeNonNullValuePrefixFree(out: number[], val: unknown): void {
     return;
   }
   if (typeof val === "string") {
-    if (looksLikeTimestamp(val)) {
+    if (temporalStrings && looksLikeTimestamp(val)) {
       const ts = Date.parse(normalizePgTimestamp(val));
       if (!Number.isNaN(ts)) {
         out.push(0x28);
@@ -334,7 +348,7 @@ function encodeNonNullValuePrefixFree(out: number[], val: unknown): void {
         out.push(0x02);
       } else {
         out.push(0x01);
-        encodeNonNullValuePrefixFree(out, el);
+        encodeNonNullValuePrefixFree(out, el, temporalStrings);
       }
     }
     out.push(0x00);
@@ -348,7 +362,7 @@ function encodeNonNullValuePrefixFree(out: number[], val: unknown): void {
         out.push(0x02);
       } else {
         out.push(0x01);
-        encodeNonNullValuePrefixFree(out, el);
+        encodeNonNullValuePrefixFree(out, el, temporalStrings);
       }
     }
     out.push(0x00);
@@ -421,10 +435,11 @@ export function encodeSortKeyHex(
  */
 export function encodeScalarExtremaSortKeyHex(
   val: unknown,
-  isDesc: boolean
+  isDesc: boolean,
+  temporalStrings = false
 ): string {
   const compBytes: number[] = [];
-  encodeNonNullValuePrefixFree(compBytes, val);
+  encodeNonNullValuePrefixFree(compBytes, val, temporalStrings);
   if (isDesc) {
     for (let i = 0; i < compBytes.length; i++) {
       compBytes[i] = compBytes[i]! ^ 0xff;
@@ -450,6 +465,8 @@ export interface PersistedLiveQueryIvmMeta {
   readonly executionMode: "stateless" | "dbsp";
   readonly lastAppliedLsn: bigint;
   readonly fences: readonly PersistedTableFenceMeta[];
+  /** Compiled DBSP stateful operator signature so binary upgrades detect changed operator layouts. */
+  readonly planSignature?: string;
 }
 
 export interface StoredGroupAccumulatorRow {
@@ -906,12 +923,16 @@ export class SqliteIvmStateStore {
       snapshotLsn: f.snapshotLsn.toString(10),
       pgSnapshot: f.pgSnapshot ? formatPgSnapshotWire(f.pgSnapshot) : null,
     }));
+    const payload =
+      meta.planSignature !== undefined
+        ? { planSignature: meta.planSignature, fences: fencesSerialized }
+        : fencesSerialized;
     this.stmts.upsertQueryState.run(
       meta.handle,
       meta.queryKey,
       meta.executionMode,
       meta.lastAppliedLsn.toString(10),
-      JSON.stringify(fencesSerialized)
+      JSON.stringify(payload)
     );
   }
 
@@ -931,12 +952,23 @@ export class SqliteIvmStateStore {
       | undefined;
     if (!row) return null;
 
-    const rawFences = JSON.parse(row.fences_json) as Array<{
+    type RawFenceEntry = {
       tableKey: string;
       relation: RelationInfo;
       snapshotLsn: string;
       pgSnapshot: PostgresSnapshotWire | null;
-    }>;
+    };
+
+    const parsedJson = JSON.parse(row.fences_json) as
+      | RawFenceEntry[]
+      | { planSignature?: string; fences: RawFenceEntry[] };
+    const rawFences = Array.isArray(parsedJson)
+      ? parsedJson
+      : parsedJson.fences;
+    const planSignature =
+      !Array.isArray(parsedJson) && typeof parsedJson.planSignature === "string"
+        ? parsedJson.planSignature
+        : undefined;
 
     const fences: PersistedTableFenceMeta[] = rawFences.map((f) => ({
       tableKey: f.tableKey,
@@ -957,6 +989,7 @@ export class SqliteIvmStateStore {
       executionMode: row.execution_mode,
       lastAppliedLsn: BigInt(row.last_applied_lsn),
       fences,
+      ...(planSignature !== undefined ? { planSignature } : {}),
     };
   }
 
@@ -1550,6 +1583,8 @@ export interface AlgebraicAggSpec {
   readonly kind: AlgebraicAggKind;
   readonly argExpr?: Node;
   readonly filterExpr?: Node;
+  /** `true` iff `argExpr` has a PostgreSQL temporal domain (`date`/`timestamp`/`timestamptz`). */
+  readonly temporalStrings?: boolean;
 }
 
 type AlgebraicAccState =
@@ -1564,8 +1599,323 @@ type AlgebraicAccState =
       vj: string | null;
     };
 
+type HomogeneousExtremaDomain = "numeric" | "boolean" | "text" | "temporal";
+
+function classifyPgScalarTypeForExtrema(
+  rawTypeName: string | undefined
+): HomogeneousExtremaDomain | null {
+  if (!rawTypeName) return null;
+  const t = rawTypeName.trim().toLowerCase();
+  if (t.startsWith("_") || t.endsWith("[]")) return null;
+  switch (t) {
+    case "int2":
+    case "int4":
+    case "int8":
+    case "int":
+    case "integer":
+    case "smallint":
+    case "bigint":
+    case "oid":
+    case "float4":
+    case "float8":
+    case "real":
+    case "double":
+    case "double precision":
+    case "numeric":
+    case "decimal":
+      return "numeric";
+    case "bool":
+    case "boolean":
+      return "boolean";
+    case "text":
+    case "varchar":
+    case "character varying":
+    case "bpchar":
+    case "char":
+    case "character":
+    case "name":
+    case "uuid":
+      return "text";
+    case "date":
+    case "timestamp":
+    case "timestamptz":
+    case "timestamp without time zone":
+    case "timestamp with time zone":
+      return "temporal";
+    default:
+      return null;
+  }
+}
+
+function resolveSlotTypeAtDepth(
+  layout: RowLayout | undefined,
+  outerDepth: number,
+  index: number
+): string | undefined {
+  let cur = layout;
+  for (let d = 0; d < outerDepth && cur; d++) {
+    cur = cur.parent;
+  }
+  return cur?.slots[index]?.typeName;
+}
+
+/**
+ * Infers a provably homogeneous scalar ordering domain for `MIN(expr)` / `MAX(expr)` so
+ * `encodeScalarExtremaSortKeyHex` always matches PostgreSQL & `sqlCompareNonNull`
+ * (e.g. `text` columns compare `'2026-01-01'` and `'000'` lexicographically as `'000' < '2026-01-01'`,
+ * `timestamptz` columns compare chronologically, and untyped/polymorphic/JSON/composite expressions
+ * return `null` to retain the `opReduce` fallback).
+ */
+function inferExtremaDomain(
+  node: Node | undefined,
+  layout: RowLayout | undefined
+): HomogeneousExtremaDomain | null {
+  if (!node) return null;
+
+  if ("ColumnRef" in node && node.ColumnRef) {
+    if (!layout) return null;
+    const fields = node.ColumnRef.fields ?? [];
+    if (fields.length === 1) {
+      if ("A_Star" in fields[0]!) return null;
+      const colName = extractPgString(fields[0]);
+      if (!colName) return null;
+      const res = layout.resolve(undefined, colName);
+      if (res.kind === "local") {
+        return classifyPgScalarTypeForExtrema(layout.slots[res.index]?.typeName);
+      }
+      if (res.kind === "outer") {
+        return classifyPgScalarTypeForExtrema(
+          resolveSlotTypeAtDepth(layout, res.outerDepth, res.index)
+        );
+      }
+      return null;
+    }
+    if (fields.length >= 2) {
+      const last = fields[fields.length - 1]!;
+      if ("A_Star" in last) return null;
+      const qualifier = extractPgString(fields[fields.length - 2]) ?? undefined;
+      const colName = extractPgString(last);
+      if (!colName) return null;
+      const res = layout.resolve(qualifier, colName);
+      if (res.kind === "local") {
+        return classifyPgScalarTypeForExtrema(layout.slots[res.index]?.typeName);
+      }
+      if (res.kind === "outer") {
+        return classifyPgScalarTypeForExtrema(
+          resolveSlotTypeAtDepth(layout, res.outerDepth, res.index)
+        );
+      }
+    }
+    return null;
+  }
+
+  if ("TypeCast" in node && node.TypeCast) {
+    const tn = node.TypeCast.typeName;
+    if (!tn || (tn.arrayBounds && tn.arrayBounds.length > 0)) return null;
+    const names = extractStringList(tn.names);
+    const baseName = names[names.length - 1];
+    return classifyPgScalarTypeForExtrema(baseName);
+  }
+
+  if ("A_Const" in node && node.A_Const) {
+    const val = decodeAConst(node.A_Const);
+    if (val === null || val === undefined) return null;
+    if (typeof val === "number" || typeof val === "bigint") return "numeric";
+    if (typeof val === "boolean") return "boolean";
+    if (typeof val === "string") return "text";
+    return null;
+  }
+
+  if ("BoolExpr" in node || "NullTest" in node || "BooleanTest" in node) {
+    return "boolean";
+  }
+
+  if ("A_Expr" in node && node.A_Expr) {
+    const expr = node.A_Expr;
+    const op = extractQualifiedNameLast(expr.name);
+    if (
+      expr.kind === "AEXPR_IN" ||
+      expr.kind === "AEXPR_BETWEEN" ||
+      expr.kind === "AEXPR_NOT_BETWEEN" ||
+      expr.kind === "AEXPR_BETWEEN_SYM" ||
+      expr.kind === "AEXPR_NOT_BETWEEN_SYM" ||
+      expr.kind === "AEXPR_LIKE" ||
+      expr.kind === "AEXPR_ILIKE" ||
+      expr.kind === "AEXPR_DISTINCT" ||
+      expr.kind === "AEXPR_NOT_DISTINCT" ||
+      expr.kind === "AEXPR_OP_ANY" ||
+      expr.kind === "AEXPR_OP_ALL" ||
+      op === "=" ||
+      op === "!=" ||
+      op === "<>" ||
+      op === "<" ||
+      op === "<=" ||
+      op === ">" ||
+      op === ">="
+    ) {
+      return "boolean";
+    }
+    if (expr.kind === "AEXPR_NULLIF") {
+      return inferExtremaDomain(expr.lexpr, layout);
+    }
+    if (
+      op === "+" ||
+      op === "-" ||
+      op === "*" ||
+      op === "/" ||
+      op === "%" ||
+      op === "^" ||
+      op === "@" ||
+      op === "&" ||
+      op === "|" ||
+      op === "#" ||
+      op === "<<" ||
+      op === ">>" ||
+      op === "~"
+    ) {
+      if (!expr.lexpr) {
+        return op === "~" || op === "+" || op === "-" || op === "@"
+          ? inferExtremaDomain(expr.rexpr, layout) === "numeric"
+            ? "numeric"
+            : null
+          : null;
+      }
+      const dl = inferExtremaDomain(expr.lexpr, layout);
+      const dr = inferExtremaDomain(expr.rexpr, layout);
+      return dl === "numeric" && dr === "numeric" ? "numeric" : null;
+    }
+    if (op === "||") {
+      const dl = inferExtremaDomain(expr.lexpr, layout);
+      const dr = inferExtremaDomain(expr.rexpr, layout);
+      return dl === "text" && dr === "text" ? "text" : null;
+    }
+    if (op === "->>" || op === "#>>") {
+      return "text";
+    }
+    return null;
+  }
+
+  if ("FuncCall" in node && node.FuncCall) {
+    const fnName = extractQualifiedNameLast(node.FuncCall.funcname).toLowerCase();
+    const args = node.FuncCall.args ?? [];
+    if (fnName === "coalesce") {
+      return unifyBranchDomains(args, layout);
+    }
+    if (fnName === "nullif") {
+      return inferExtremaDomain(args[0], layout);
+    }
+    switch (fnName) {
+      case "length":
+      case "char_length":
+      case "character_length":
+      case "octet_length":
+      case "strpos":
+      case "position":
+      case "abs":
+      case "ceil":
+      case "ceiling":
+      case "floor":
+      case "round":
+      case "trunc":
+      case "mod":
+      case "power":
+      case "pow":
+      case "sqrt":
+      case "sign":
+      case "ln":
+      case "log":
+      case "log10":
+      case "exp":
+      case "cardinality":
+      case "array_length":
+      case "array_position":
+      case "date_part":
+      case "extract":
+      case "num_nonnulls":
+      case "num_nulls":
+        return "numeric";
+      case "lower":
+      case "upper":
+      case "initcap":
+      case "btrim":
+      case "trim":
+      case "ltrim":
+      case "rtrim":
+      case "substr":
+      case "substring":
+      case "left":
+      case "right":
+      case "replace":
+      case "split_part":
+      case "reverse":
+      case "repeat":
+      case "lpad":
+      case "rpad":
+      case "regexp_replace":
+      case "concat":
+      case "concat_ws":
+        return "text";
+      case "starts_with":
+        return "boolean";
+      case "date_trunc":
+        return "temporal";
+      default:
+        return null;
+    }
+  }
+
+  if ("CoalesceExpr" in node && node.CoalesceExpr) {
+    return unifyBranchDomains(node.CoalesceExpr.args ?? [], layout);
+  }
+
+  if ("MinMaxExpr" in node && node.MinMaxExpr) {
+    return unifyBranchDomains(node.MinMaxExpr.args ?? [], layout);
+  }
+
+  if ("NullIf" in node && node.NullIf) {
+    const args = (node.NullIf as { args?: Node[] }).args ?? [];
+    return inferExtremaDomain(args[0], layout);
+  }
+
+  if ("CaseExpr" in node && node.CaseExpr) {
+    const resultNodes: Node[] = [];
+    for (const w of node.CaseExpr.args ?? []) {
+      if ("CaseWhen" in w && w.CaseWhen?.result) {
+        resultNodes.push(w.CaseWhen.result);
+      }
+    }
+    if (node.CaseExpr.defresult) {
+      resultNodes.push(node.CaseExpr.defresult);
+    }
+    return unifyBranchDomains(resultNodes, layout);
+  }
+
+  return null;
+}
+
+function unifyBranchDomains(
+  nodes: readonly Node[],
+  layout: RowLayout | undefined
+): HomogeneousExtremaDomain | null {
+  let common: HomogeneousExtremaDomain | null = null;
+  for (const n of nodes) {
+    if ("A_Const" in n && n.A_Const && decodeAConst(n.A_Const) === null) {
+      continue;
+    }
+    const d = inferExtremaDomain(n, layout);
+    if (!d) return null;
+    if (common === null) {
+      common = d;
+    } else if (common !== d) {
+      return null;
+    }
+  }
+  return common;
+}
+
 export function tryBuildAlgebraicAggSpecs(
-  aggCalls: readonly FuncCall[]
+  aggCalls: readonly FuncCall[],
+  preGroupLayout?: RowLayout
 ): AlgebraicAggSpec[] | null {
   const specs: AlgebraicAggSpec[] = [];
   for (const fc of aggCalls) {
@@ -1608,10 +1958,13 @@ export function tryBuildAlgebraicAggSpecs(
       });
     } else if (fnName === "min" || fnName === "max") {
       if (args.length !== 1) return null;
+      const domain = inferExtremaDomain(args[0], preGroupLayout);
+      if (!domain) return null;
       specs.push({
         kind: fnName,
         argExpr: args[0],
         filterExpr: fc.agg_filter,
+        temporalStrings: domain === "temporal",
       });
     } else {
       return null;
@@ -1703,7 +2056,11 @@ function applyRowDeltaToAlgebraicAccs(
         }
       }
     } else if ((spec.kind === "min" || spec.kind === "max") && acc.k === "m") {
-      const sortHex = encodeScalarExtremaSortKeyHex(val, spec.kind === "max");
+      const sortHex = encodeScalarExtremaSortKeyHex(
+        val,
+        spec.kind === "max",
+        Boolean(spec.temporalStrings)
+      );
       const valJson = encodeIvmValue(val);
       const valHash = computeCompactValHash(valJson);
       store.addTopKEntryEncoded(
