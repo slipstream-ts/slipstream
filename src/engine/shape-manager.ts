@@ -63,6 +63,13 @@ export interface ShapeManagerOptions {
   shapeTtlMs?: number;
   /** Maximum number of active shapes to retain; oldest unused shapes are evicted LRU (optional; disabled when unset or <= 0) */
   maxShapes?: number;
+  /**
+   * `maxShapes` never evicts a shape that was used within this many milliseconds (default
+   * 5000). A client is always between two requests for the shape it is syncing; evicting a
+   * shape in that gap makes the client re-create it, which evicts the next one in turn.
+   * During such a burst the cache runs over `maxShapes` instead.
+   */
+  maxShapesGraceMs?: number;
   onShapeError?: (handle: string, error: Error) => void;
   /**
    * When true, the constructor does not re-register rehydrated shapes with the
@@ -82,6 +89,7 @@ export class ShapeManager {
   private readonly autoCompactKeepTail: number;
   private readonly shapeTtlMs: number;
   private readonly maxShapes: number;
+  private readonly maxShapesGraceMs: number;
   private readonly onShapeError?: (handle: string, error: Error) => void;
   private readonly deferPublicationRestore: boolean;
 
@@ -132,6 +140,7 @@ export class ShapeManager {
     this.autoCompactKeepTail = options.autoCompactKeepTail ?? 500;
     this.shapeTtlMs = options.shapeTtlMs ?? 0;
     this.maxShapes = options.maxShapes ?? 0;
+    this.maxShapesGraceMs = Math.max(0, options.maxShapesGraceMs ?? 5000);
     this.onShapeError = options.onShapeError;
     this.globalLastProcessedLsn = this.store.getLastAppliedLsn();
     this.rehydratePersistedShapes();
@@ -1543,7 +1552,8 @@ export class ShapeManager {
    * and so are shapes that a live request is waiting on.
    * `keepHandle` is never evicted: it is the shape whose creation triggered this pass, which
    * is about to be handed to the request that asked for it. `maxShapes` is therefore a soft
-   * cap: when nothing else can be evicted the cache temporarily holds more.
+   * cap: when nothing else can be evicted, or everything else was used within
+   * `maxShapesGraceMs`, the cache temporarily holds more.
    */
   evictStaleShapes(nowMs = Date.now(), keepHandle?: string): string[] {
     const evicted: string[] = [];
@@ -1576,8 +1586,9 @@ export class ShapeManager {
     }
 
     if (this.maxShapes > 0 && this.byHandle.size > this.maxShapes) {
-      for (const handle of Array.from(this.lastAccessedAt.keys())) {
+      for (const [handle, lastAccess] of Array.from(this.lastAccessedAt.entries())) {
         if (this.byHandle.size <= this.maxShapes) break;
+        if (nowMs - lastAccess < this.maxShapesGraceMs) continue;
         if (!canEvict(handle)) continue;
         if (this.deleteShape({ handle })) {
           evicted.push(handle);

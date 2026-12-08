@@ -110,6 +110,7 @@ function fakeProvider(db: FakeDb): SnapshotProvider {
 function createManager(opts: {
   shapeTtlMs?: number;
   maxShapes?: number;
+  maxShapesGraceMs?: number;
   store?: ShapeLogStore;
   db?: FakeDb;
 }) {
@@ -119,6 +120,8 @@ function createManager(opts: {
     store,
     shapeTtlMs: opts.shapeTtlMs,
     maxShapes: opts.maxShapes,
+    // Off unless a test asks for it, so that each test isolates one eviction rule.
+    maxShapesGraceMs: opts.maxShapesGraceMs ?? 0,
     snapshotProvider: fakeProvider(db),
   });
   return { manager, store, db };
@@ -384,4 +387,85 @@ describe("Shape eviction: never evicts what is still in use", () => {
     }
   });
 
+
+  it("does not LRU-evict a shape that was used a moment ago", async () => {
+    const { manager } = createManager({ maxShapes: 1, maxShapesGraceMs: 5000 });
+    const a = await manager.getOrCreateShape(notesDef("a"));
+    const b = await manager.getOrCreateShape(notesDef("b"));
+
+    // The client of `a` is between two requests; evicting `a` now would only make it
+    // re-create the shape and evict `b` in turn.
+    assert.equal(a.isInvalidated, false);
+    assert.equal(b.isInvalidated, false);
+
+    // Once `a` has sat unused for longer than the grace window the cap applies.
+    manager.touchShape(b.handle, Date.now() + 6000);
+    assert.deepEqual(manager.evictStaleShapes(Date.now() + 6000), [a.handle]);
+    assert.equal(b.isInvalidated, false);
+  });
+
+
+  it("does not thrash when more shapes are being watched than maxShapes allows", async () => {
+    const db = createFakeDb();
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: fakeProvider(db),
+      maxShapes: 2,
+      livePollTimeoutMs: 20_000,
+    });
+
+    let stopped = false;
+    let refetches = 0;
+    let requests = 0;
+    const stopSignal = new AbortController();
+    // A minimal client: initial sync, then long-poll; on 409 start over with the new handle.
+    const runClient = async (tenant: string) => {
+      let handle: string | null = null;
+      let offset = "-1";
+      while (!stopped) {
+        // In-process requests never yield to the timer below while they keep getting 409.
+        if (++requests > 300) break;
+        const url = new URL("http://localhost:3000/v1/shape");
+        url.searchParams.set("table", "notes");
+        url.searchParams.set("where", `tenant = '${tenant}'`);
+        url.searchParams.set("offset", offset);
+        if (handle) url.searchParams.set("handle", handle);
+        if (offset !== "-1") url.searchParams.set("live", "true");
+        const res = await server.handler(
+          new Request(url, { signal: stopSignal.signal })
+        );
+        await res.text();
+        if (res.status === 409) {
+          refetches++;
+          handle = res.headers.get("electric-handle");
+          offset = "-1";
+          continue;
+        }
+        if (res.status !== 200) continue;
+        handle = res.headers.get("electric-handle");
+        offset = res.headers.get("electric-offset")!;
+      }
+    };
+
+    try {
+      const clients = ["a", "b", "c"].map(runClient);
+      await new Promise((r) => setTimeout(r, 300));
+      stopped = true;
+      stopSignal.abort();
+      await Promise.all(clients);
+
+      // Three idle clients on three shapes need one snapshot each, whatever the cap is.
+      assert.equal(
+        db.snapshotCount,
+        3,
+        `${db.snapshotCount} snapshots and ${refetches} must-refetch responses for 3 idle clients`
+      );
+      assert.equal(refetches, 0);
+    } finally {
+      stopped = true;
+      stopSignal.abort();
+      await server.stop();
+    }
+  });
 });

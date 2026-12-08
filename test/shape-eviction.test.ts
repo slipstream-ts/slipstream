@@ -35,6 +35,8 @@ function createManager(opts: { shapeTtlMs?: number; maxShapes?: number }) {
     store,
     shapeTtlMs: opts.shapeTtlMs,
     maxShapes: opts.maxShapes,
+    // These tests create and evict shapes within the same millisecond.
+    maxShapesGraceMs: 0,
     snapshotProvider: {
       async queryTableSnapshot() {
         return {
