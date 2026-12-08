@@ -21,6 +21,7 @@ import {
   ShapeFollower,
   diffRows,
   dropSlotAndPublication,
+  failIfProcessLingers,
   freePort,
   pgConnect,
   pgRowsById,
@@ -29,6 +30,7 @@ import {
 } from "./harness.ts";
 
 const pgOk = await probeLivePostgres();
+failIfProcessLingers();
 const CRASHES = Number(process.env.FAULT_ROUNDS ?? 4);
 
 describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () => {

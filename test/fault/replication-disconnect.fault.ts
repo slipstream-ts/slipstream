@@ -19,6 +19,7 @@ import {
   ShapeFollower,
   diffRows,
   dropSlotAndPublication,
+  failIfProcessLingers,
   pgConnect,
   pgRowsById,
   sleep,
@@ -26,6 +27,7 @@ import {
 } from "./harness.ts";
 
 const pgOk = await probeLivePostgres();
+failIfProcessLingers();
 const ROUNDS = Number(process.env.FAULT_ROUNDS ?? 6);
 
 describe("fault: Postgres connection drops during replication", { skip: !pgOk }, () => {
@@ -129,7 +131,7 @@ describe("fault: Postgres connection drops during replication", { skip: !pgOk },
     }
 
     console.log(
-      `[fault/replication] tx=${writer.committedTx} severed=${proxy.severed} proxyConns=${proxy.connectionsAccepted} walsenderKills=${walsenderKills}`
+      `[fault/replication] tx=${writer.committedTx} severed=${proxy.severed} proxyConns=${proxy.connectionsAccepted} walsenderKills=${walsenderKills} proxyPort=${proxy.port} server=${server.url}`
     );
     for (const [i, f] of followers.entries()) {
       console.log(`[fault/replication] follower ${i} ${JSON.stringify(f.stats)}`);

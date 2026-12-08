@@ -9,6 +9,7 @@ import { once } from "node:events";
 import { appendFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parsePostgresUrl, PostgresWireClient } from "../../src/pg/wire.ts";
 
@@ -28,6 +29,104 @@ export async function waitUntil(
     await sleep(pollMs);
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${what}`);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leftover-handle watchdog
+// ---------------------------------------------------------------------------------------------
+
+interface TrackedTimer {
+  ref: WeakRef<object>;
+  kind: "timeout" | "interval";
+  ms: number;
+  stack: string;
+}
+
+const trackedTimers: TrackedTimer[] = [];
+let timerTrackingInstalled = false;
+
+/** Remembers where every timer of a second or more was created, so the watchdog can name it. */
+function trackLongTimers(): void {
+  if (timerTrackingInstalled) return;
+  timerTrackingInstalled = true;
+  const wrap = <F extends (...args: any[]) => any>(orig: F, kind: TrackedTimer["kind"]): F =>
+    Object.assign(function (this: unknown, ...args: any[]) {
+      const timer = orig.apply(this, args);
+      const ms = Number(args[1] ?? 0);
+      if (timer && typeof timer === "object" && (kind === "interval" || ms >= 1000)) {
+        const stack = (new Error().stack ?? "").split("\n").slice(2, 7).join("\n");
+        trackedTimers.push({ ref: new WeakRef(timer), kind, ms, stack });
+        if (trackedTimers.length > 4096) {
+          const alive = trackedTimers.filter((t) => t.ref.deref() !== undefined);
+          trackedTimers.length = 0;
+          trackedTimers.push(...alive.slice(-2048));
+        }
+      }
+      return timer;
+    }, orig) as F;
+  globalThis.setTimeout = wrap(globalThis.setTimeout, "timeout");
+  globalThis.setInterval = wrap(globalThis.setInterval, "interval");
+}
+
+function describeActiveResources(): string {
+  const lines: string[] = [];
+  const proc = process as unknown as {
+    getActiveResourcesInfo?: () => string[];
+    _getActiveHandles?: () => unknown[];
+    _getActiveRequests?: () => unknown[];
+  };
+  lines.push(`active resources: ${JSON.stringify(proc.getActiveResourcesInfo?.() ?? [])}`);
+  for (const h of proc._getActiveHandles?.() ?? []) {
+    const handle = h as Record<string, any>;
+    const name: string = handle?.constructor?.name ?? typeof h;
+    try {
+      if (name === "Socket" || name === "TLSSocket") {
+        lines.push(
+          `  ${name} ${handle.localAddress}:${handle.localPort} -> ${handle.remoteAddress}:${handle.remotePort}` +
+            ` connecting=${handle.connecting} destroyed=${handle.destroyed} read=${handle.bytesRead} written=${handle.bytesWritten}`
+        );
+      } else if (name === "Server") {
+        lines.push(`  Server ${JSON.stringify(handle.address?.())} listening=${handle.listening} connections=${handle._connections}`);
+      } else if (name === "ChildProcess") {
+        lines.push(`  ChildProcess pid=${handle.pid} ${JSON.stringify(handle.spawnargs)}`);
+      } else {
+        lines.push(`  ${name}`);
+      }
+    } catch {
+      lines.push(`  ${name}`);
+    }
+  }
+  for (const r of proc._getActiveRequests?.() ?? []) {
+    lines.push(`  request ${(r as { constructor?: { name?: string } })?.constructor?.name ?? typeof r}`);
+  }
+  for (const t of trackedTimers) {
+    const timer = t.ref.deref() as { hasRef?: () => boolean; _destroyed?: boolean } | undefined;
+    if (!timer || timer._destroyed || timer.hasRef?.() === false) continue;
+    lines.push(`  ${t.kind} ${t.ms}ms created at\n${t.stack}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Call once at the top of a fault test file. Once the file's tests are done nothing should keep
+ * the process alive; a socket, server, timer or worker left behind makes `node --test` wait
+ * forever without printing anything (CI then cancels the job at its time limit). If the process
+ * is still alive `graceMs` after the last test, this prints what is still open and exits with an
+ * error.
+ */
+export function failIfProcessLingers(graceMs = 20_000): void {
+  trackLongTimers();
+  after(() => {
+    const watchdog = setTimeout(() => {
+      console.error(
+        `[fault] every test finished ${graceMs}ms ago but the process is still alive. Something was left open:\n` +
+          describeActiveResources()
+      );
+      process.exit(1);
+    }, graceMs);
+    // Unref'd: it only fires when something else is still keeping the event loop alive.
+    watchdog.unref();
+  });
 }
 
 export async function freePort(): Promise<number> {
@@ -474,10 +573,18 @@ export class ChildServer {
   /** SIGKILL: no shutdown hooks, no flushes — a power cut / OOM kill. */
   async kill(signal: NodeJS.Signals = "SIGKILL"): Promise<void> {
     const p = this.proc;
-    if (!p || p.exitCode !== null) return;
+    // A process that died from a signal has `exitCode === null` and `signalCode` set.
+    if (!p || p.exitCode !== null || p.signalCode !== null) return;
     const exited = once(p, "exit");
     p.kill(signal);
-    await Promise.race([exited, sleep(15_000)]);
+    // Clear the timer once the child is gone: a pending 15 s timer kept the test process alive
+    // that long after its last test.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<void>((r) => {
+      timer = setTimeout(r, 15_000);
+    });
+    await Promise.race([exited, timedOut]);
+    clearTimeout(timer);
     if (p.exitCode === null && p.signalCode === null) {
       p.kill("SIGKILL");
       await exited;
