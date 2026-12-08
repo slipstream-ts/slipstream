@@ -145,7 +145,8 @@ export default defineAuth(async ({ request, shape }) => {
   }).catch(() => null);
   if (!session?.sub) return Response.json({ error: "Invalid token" }, { status: 401 });
 
-  if (shape.table === "todos") {
+  // Check the schema too: `table=other_schema.todos` also has `shape.table === "todos"`.
+  if (shape.schema === "public" && shape.table === "todos") {
     return {
       // Appends `(client_where) AND (user_id = $N)` and shifts $1..$n automatically
       andWhere: { sql: "user_id = $1", params: [session.sub] },
