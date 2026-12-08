@@ -1042,6 +1042,8 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
           {
             kind: "truncate",
             relations: [commentsRel],
+            cascade: false,
+            restartIdentity: false,
           },
           {
             kind: "insert",
