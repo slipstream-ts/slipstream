@@ -244,6 +244,27 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(matches("(ARRAY[r] || r)::numeric[] = '{0.1,0.1}'::numeric[]", { r: "0.1" }), true);
     assert.equal(matches("coalesce(ARRAY[r], ARRAY[r])::numeric[] = '{0.1}'::numeric[]", { r: "0.1" }), true);
   });
+
+  it("float to numeric rounds exact ties to even, and coalesce converts array results (seventh review)", () => {
+    assert.equal(PgNumeric.fromFloat4(123456.5).toString(), "123456");
+    assert.equal(PgNumeric.fromFloat4(123457.5).toString(), "123458");
+    assert.equal(PgNumeric.fromFloat8(123456789012344.5).toString(), "123456789012344");
+    assert.equal(PgNumeric.fromFloat8(-123456789012344.5).toString(), "-123456789012344");
+    assert.equal(matches("r::numeric > r", { r: "123456.5" }), false);
+    assert.equal(matches("coalesce(ARRAY[0.1], ARRAY[r]) = ARRAY[r]", { r: "0.1" }), true);
+  });
+
+  it("wide composite keys use a per-position index (seventh review)", () => {
+    const cols = Array.from({ length: 10 }, () => "r");
+    const f = compileWhereClause(`(${cols.join(", ")}) IN (SELECT ${cols.join(", ")} FROM child)`);
+    const keys = new Set<string>();
+    for (let i = 0; i < 20000; i++) keys.add(JSON.stringify(cols.map((_, j) => `v:${j === 0 ? i : 0.1}`)));
+    const deps = new Map([[0, keys]]);
+    const started = performance.now();
+    for (let i = 0; i < 200; i++) assert.equal(f.evaluate({ id: "1", r: "0.3" }, rel, deps), false);
+    assert.equal(f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, new Set([...keys, JSON.stringify(cols.map(() => "v:0.1"))])]])), true);
+    assert.ok(performance.now() - started < 2000);
+  });
 });
 
 describe("WHERE evaluator: text under the C collation (#17)", () => {

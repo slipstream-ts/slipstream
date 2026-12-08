@@ -351,7 +351,7 @@ export function referencesColumn(node: WhereAst): boolean {
 
 const ARRAY_PASSTHROUGH_FNS = new Set(["COALESCE", "NULLIF", "GREATEST", "LEAST"]);
 
-function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
+export function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
   if (node.kind === "array") return true;
   if (node.kind === "cast") return node.isArray;
   if (node.kind === "column") return (colMap?.get(node.name)?.dimensions ?? 0) > 0;
@@ -452,6 +452,19 @@ export function castArrayTyped(
     );
   }
   return coerce(v, pgType, 1);
+}
+
+/**
+ * Converts the elements of an array-valued result to the expression's common element type:
+ * coalesce(ARRAY[0.1], ARRAY[r]) is real[], so the chosen numeric[] argument becomes real[].
+ */
+export function coerceArrayElements(v: unknown, from: SqlType, to: SqlType): unknown {
+  if (from === to || !Array.isArray(v) || !isNumberFamily(to)) return v;
+  return mapArray(v, (el) => {
+    if (el === null || el === undefined) return el;
+    const c = castTyped(el, from, to);
+    return c === undefined || c === null ? el : c;
+  });
 }
 
 function fround(v: unknown): unknown {

@@ -15,6 +15,8 @@ import {
   arithmeticDynamic,
   arithmeticTyped,
   arrayElementInfo,
+  coerceArrayElements,
+  isArrayNode,
   canonicalRoutingKey,
   castArrayTyped,
   castTyped,
@@ -129,9 +131,24 @@ function subqueryKeyMatches(
   return search(0);
 }
 
-/** Too many form combinations to try: check each dependency key position by position. */
-function subqueryKeyScan(set: ReadonlySet<string>, options: unknown[][]): boolean {
-  const wanted = options.map((forms) => new Set(forms.map(namespaceSubqueryScalar)));
+interface TupleKeyIndex {
+  size: number;
+  tuples: string[][];
+  /** Per position: element key (`v:...`) -> ids of the tuples that have it there. */
+  positions: Map<string, number[]>[];
+}
+
+const tupleKeyIndexes = new WeakMap<ReadonlySet<string>, TupleKeyIndex>();
+
+/** Builds (once per dependency set) a per-position index of its composite keys. */
+function tupleKeyIndex(set: ReadonlySet<string>, width: number): TupleKeyIndex {
+  const cached = tupleKeyIndexes.get(set);
+  if (cached && cached.size === set.size && cached.positions.length === width) return cached;
+  const index: TupleKeyIndex = {
+    size: set.size,
+    tuples: [],
+    positions: Array.from({ length: width }, () => new Map<string, number[]>()),
+  };
   for (const key of set) {
     if (!key.startsWith("[")) continue;
     let parts: unknown;
@@ -140,15 +157,38 @@ function subqueryKeyScan(set: ReadonlySet<string>, options: unknown[][]): boolea
     } catch {
       continue;
     }
-    if (
-      Array.isArray(parts) &&
-      parts.length === wanted.length &&
-      parts.every((p, i) => wanted[i]!.has(p as string))
-    ) {
-      return true;
-    }
+    if (!Array.isArray(parts) || parts.length !== width) continue;
+    const id = index.tuples.length;
+    index.tuples.push(parts as string[]);
+    parts.forEach((p, i) => {
+      const m = index.positions[i]!;
+      const ids = m.get(p as string);
+      if (ids) ids.push(id);
+      else m.set(p as string, [id]);
+    });
   }
-  return false;
+  tupleKeyIndexes.set(set, index);
+  return index;
+}
+
+/**
+ * Too many form combinations to try one by one: look the candidates up per position in an
+ * index of the dependency keys, starting from the most selective position.
+ */
+function subqueryKeyScan(set: ReadonlySet<string>, options: unknown[][]): boolean {
+  const index = tupleKeyIndex(set, options.length);
+  const wanted = options.map((forms) => new Set(forms.map(namespaceSubqueryScalar)));
+  let best: number[] | null = null;
+  for (let i = 0; i < wanted.length; i++) {
+    const ids: number[] = [];
+    for (const w of wanted[i]!) {
+      const hit = index.positions[i]!.get(w);
+      if (hit) ids.push(...hit);
+    }
+    if (ids.length === 0) return false;
+    if (best === null || ids.length < best.length) best = ids;
+  }
+  return (best ?? []).some((id) => index.tuples[id]!.every((p, i) => wanted[i]!.has(p)));
 }
 
 function subqueryKeyForms(
@@ -715,10 +755,17 @@ function evalExpr(
     case "call": {
       if (ast.fnName === "COALESCE") {
         const resultType = nodeInfo(ast, colMap).type;
+        const arrayValued = isArrayNode(ast, colMap);
         for (const argAst of ast.args) {
           const val = evalExpr(argAst, row, params, colMap, subqueryValues);
           if (val !== null && val !== undefined) {
-            return coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
+            return arrayValued
+              ? coerceArrayElements(
+                  val,
+                  arrayElementInfo(argAst, colMap).type,
+                  arrayElementInfo(ast, colMap).type
+                )
+              : coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
           }
         }
         return null;

@@ -19,6 +19,48 @@ const NAN = 1;
 const POS_INF = 2;
 const NEG_INF = 3;
 
+const f64 = new DataView(new ArrayBuffer(8));
+
+/**
+ * printf's `%.*g` rounds an exact tie (123456.5 to 6 digits) to even, as Postgres's
+ * float-to-numeric conversion does; toPrecision rounds it up. Returns the rounded-down
+ * decimal (`123456e0`) when `v` is an exact tie whose kept digits end in an even digit, else
+ * null (toPrecision is then correct).
+ */
+function tieToEven(v: number, digits: number): string | null {
+  if (v === 0 || !Number.isFinite(v)) return null;
+  // Cheap filter: a tie shows a 5 as the next digit.
+  const next = v.toPrecision(digits + 1).split("e")[0]!;
+  if (next[next.length - 1] !== "5") return null;
+  f64.setFloat64(0, Math.abs(v));
+  const hi = f64.getUint32(0);
+  const lo = f64.getUint32(4);
+  const biased = hi >>> 20;
+  let mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(lo);
+  let exp2: number;
+  if (biased === 0) exp2 = -1074;
+  else {
+    mant |= 1n << 52n;
+    exp2 = biased - 1075;
+  }
+  // |v| = mant * 2^exp2 = D * 10^-k exactly
+  let D: string;
+  let k: number;
+  if (exp2 >= 0) {
+    D = (mant << BigInt(exp2)).toString();
+    k = 0;
+  } else {
+    D = (mant * 5n ** BigInt(-exp2)).toString();
+    k = -exp2;
+  }
+  if (D.length <= digits) return null;
+  const head = D.slice(0, digits);
+  const rest = D.slice(digits);
+  if (!/^50*$/.test(rest)) return null;
+  if (Number(head[head.length - 1]) % 2 !== 0) return null;
+  return `${v < 0 ? "-" : ""}${head}e${D.length - digits - k}`;
+}
+
 const pow10Cache: bigint[] = [];
 function pow10(n: number): bigint {
   if (n < 64) {
@@ -191,6 +233,8 @@ export class PgNumeric {
     if (Number.isNaN(v)) return PgNumeric.NaN;
     if (v === Number.POSITIVE_INFINITY) return PgNumeric.Infinity;
     if (v === Number.NEGATIVE_INFINITY) return PgNumeric.NegativeInfinity;
+    const even = tieToEven(v, digits);
+    if (even !== null) return PgNumeric.parse(even)!;
     // %g drops trailing zeros of the mantissa.
     const [mant, exp] = v.toPrecision(digits).split("e");
     const trimmed = mant!.includes(".") ? mant!.replace(/\.?0+$/, "") : mant!;
