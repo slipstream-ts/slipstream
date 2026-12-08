@@ -143,6 +143,7 @@ export function TodosApp({
       <TodosSurface
         todos={initialTodos}
         sync={sync}
+        isInteractive={false}
         onAdd={() => {}}
         onToggle={() => {}}
         onPriorityChange={() => {}}
@@ -200,6 +201,7 @@ function LiveTodosBridge({
     <TodosSurface
       todos={todos}
       sync={isReady && sync.status === "connecting" ? { ...sync, status: "live" } : sync}
+      isInteractive={isReady}
       onAdd={(input) => {
         collection.insert({
           id: crypto.randomUUID(),
@@ -250,6 +252,7 @@ function LiveTodosBridge({
 function TodosSurface({
   todos: rawTodos,
   sync,
+  isInteractive,
   onAdd,
   onToggle,
   onPriorityChange,
@@ -261,6 +264,7 @@ function TodosSurface({
 }: {
   todos: Todo[];
   sync: SyncStatusSnapshot;
+  isInteractive: boolean;
   onAdd: (input: {
     title: string;
     priority: TodoPriority;
@@ -698,7 +702,10 @@ function TodosSurface({
                     >
                       <Checkbox
                         checked={todo.completed}
-                        onCheckedChange={() => onToggle(todo)}
+                        disabled={!isInteractive}
+                        onCheckedChange={() => {
+                          if (isInteractive) onToggle(todo);
+                        }}
                         aria-label={`Mark "${todo.title}" as ${
                           todo.completed ? "incomplete" : "complete"
                         }`}
@@ -723,6 +730,7 @@ function TodosSurface({
                         ) : (
                           <p
                             onDoubleClick={() => {
+                              if (!isInteractive) return;
                               setEditingId(todo.id);
                               setEditingTitle(todo.title);
                             }}
@@ -742,8 +750,9 @@ function TodosSurface({
                           <DropdownMenuTrigger asChild>
                             <button
                               type="button"
+                              disabled={!isInteractive}
                               title={`Category: ${todo.tag} (click to change)`}
-                              className="cursor-pointer rounded-md outline-none focus-visible:ring-2"
+                              className="cursor-pointer rounded-md outline-none focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50"
                             >
                               <Badge
                                 variant="outline"
@@ -783,8 +792,9 @@ function TodosSurface({
                           <DropdownMenuTrigger asChild>
                             <button
                               type="button"
+                              disabled={!isInteractive}
                               title={`Priority: ${priorityMeta.label}`}
-                              className="hover:bg-muted flex size-6 cursor-pointer items-center justify-center rounded-md transition-colors"
+                              className="hover:bg-muted flex size-6 cursor-pointer items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-50"
                             >
                               <span
                                 className={cn(
@@ -828,6 +838,7 @@ function TodosSurface({
                           type="button"
                           variant="ghost"
                           size="icon"
+                          disabled={!isInteractive}
                           onClick={() => onDelete(todo.id)}
                           aria-label={`Delete "${todo.title}"`}
                           className="text-muted-foreground hover:text-destructive size-7 opacity-70 transition-opacity group-hover:opacity-100 sm:opacity-0"
@@ -850,12 +861,13 @@ function TodosSurface({
               {counts.completed > 0 ? (
                 <button
                   type="button"
+                  disabled={!isInteractive}
                   onClick={() =>
                     onClearCompleted(
                       todos.filter((t) => t.completed).map((t) => t.id)
                     )
                   }
-                  className="text-muted-foreground hover:text-foreground cursor-pointer text-xs underline-offset-4 transition-colors hover:underline"
+                  className="text-muted-foreground hover:text-foreground cursor-pointer text-xs underline-offset-4 transition-colors hover:underline disabled:pointer-events-none disabled:opacity-50"
                 >
                   Clear completed ({counts.completed})
                 </button>
