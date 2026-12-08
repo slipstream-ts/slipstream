@@ -229,6 +229,7 @@ export default defineAuth({
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | auto: 5% of RAM, 8–128 | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | auto: 15% of RAM, 32–512 | SQLite memory-mapped I/O window (`0` disables) |
+| `ELECTRIC_SQLITE_AUTO_VACUUM_MIGRATE_MAX_MB` | `256` | A SQLite file created by an older version is rebuilt once at startup (`VACUUM`) so space freed by deleted shapes can be returned to the OS. Files larger than this are left as they are, with a warning. The rebuild blocks startup and needs about twice the file's size in free disk; `0` never rebuilds |
 | `ELECTRIC_DASHBOARD` | on when `ELECTRIC_SECRET` is set | `false` turns the built-in `/dashboard` off; `true` serves it even without a secret (local dev only) |
 
 Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).

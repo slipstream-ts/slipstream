@@ -156,6 +156,14 @@ export interface SqliteStoreOptions {
    * (default 60000 ms). See the exclusive-lock note in the constructor.
    */
   lockTimeoutMs?: number;
+  /**
+   * A database file created before `auto_vacuum = INCREMENTAL` existed keeps
+   * auto_vacuum = NONE until it is rebuilt with a one-time `VACUUM` when the store
+   * opens. That rebuild blocks startup and needs about twice the file's size in
+   * free disk space, so it only runs for files up to this many bytes (default:
+   * 256 MiB, or `ELECTRIC_SQLITE_AUTO_VACUUM_MIGRATE_MAX_MB`; 0 never converts).
+   */
+  autoVacuumMigrateMaxBytes?: number;
   /** Delay between a delete or compaction and the first disk-reclaim slice, in ms (default: 5000) */
   reclaimDelayMs?: number;
   /** Delay between follow-up reclaim slices while freed pages remain, in ms (default: 1000) */
@@ -226,6 +234,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly isFileBacked: boolean;
   private reclaimTimer: ReturnType<typeof setTimeout> | null = null;
   private writeTxDepth = 0;
+  /** False when the file is still auto_vacuum = NONE, so freed pages cannot be returned to the OS. */
+  private readonly incrementalAutoVacuum: boolean;
   private readonly reclaimDelayMs: number;
   private readonly reclaimIntervalMs: number;
 
@@ -260,6 +270,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       options.journalSizeLimitBytes ??
       parseNonNegativeIntEnv("ELECTRIC_SQLITE_JOURNAL_SIZE_LIMIT", 33_554_432);
 
+    const autoVacuumMigrateMaxBytes =
+      options.autoVacuumMigrateMaxBytes ??
+      parseNonNegativeIntEnv("ELECTRIC_SQLITE_AUTO_VACUUM_MIGRATE_MAX_MB", 256) *
+        1024 *
+        1024;
     this.reclaimDelayMs = Math.max(0, options.reclaimDelayMs ?? 5000);
     this.reclaimIntervalMs = Math.max(0, options.reclaimIntervalMs ?? 1000);
 
@@ -360,6 +375,10 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ) WITHOUT ROWID;
     `);
     this.ensureSchemaMigrations();
+    this.incrementalAutoVacuum = this.ensureIncrementalAutoVacuum(
+      filename,
+      autoVacuumMigrateMaxBytes
+    );
 
     this.stmts = {
       beginImmediate: this.db.prepare(`BEGIN IMMEDIATE`),
@@ -503,6 +522,77 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         `DELETE FROM shapes WHERE handle = ?`
       ),
     };
+  }
+
+  /**
+   * `PRAGMA auto_vacuum = INCREMENTAL` only takes effect on a file that has no
+   * tables yet. On a database created by an earlier version it is silently ignored,
+   * and `PRAGMA incremental_vacuum` then never frees a page. Such a file is rebuilt
+   * once with `VACUUM` (atomic: if the process dies or the disk fills up, the file
+   * is unchanged and the next start tries again). Returns whether the database is
+   * in incremental auto_vacuum mode afterwards.
+   */
+  private ensureIncrementalAutoVacuum(
+    filename: string,
+    migrateMaxBytes: number
+  ): boolean {
+    if (!this.isFileBacked) return true;
+    const mode = () =>
+      Number(
+        (
+          this.db.prepare(`PRAGMA auto_vacuum`).get() as
+            | { auto_vacuum: number | bigint }
+            | undefined
+        )?.auto_vacuum ?? 0
+      );
+    if (mode() === 2) return true;
+
+    const pragmaNumber = (name: string) =>
+      Number(
+        Object.values(
+          (this.db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown>) ??
+            {}
+        )[0] ?? 0
+      );
+    const sizeBytes = pragmaNumber("page_count") * pragmaNumber("page_size");
+    if (migrateMaxBytes <= 0) return false;
+    if (sizeBytes > migrateMaxBytes) {
+      const sizeMb = Math.ceil(sizeBytes / (1024 * 1024));
+      console.warn(
+        `[electric-ts] SQLite file "${filename}" (${sizeMb} MiB) was created before ` +
+          `incremental auto_vacuum was enabled, so space freed by deleted shapes is ` +
+          `reused but never returned to the OS. To convert it once at startup, set ` +
+          `ELECTRIC_SQLITE_AUTO_VACUUM_MIGRATE_MAX_MB=${sizeMb} (blocks startup and ` +
+          `needs about ${2 * sizeMb} MiB of free disk).`
+      );
+      return false;
+    }
+
+    try {
+      // temp_store = MEMORY would make VACUUM hold a full copy of the database in
+      // RAM, so build the copy in a temporary file instead.
+      this.db.exec(`
+        PRAGMA temp_store = FILE;
+        PRAGMA auto_vacuum = INCREMENTAL;
+        VACUUM;
+      `);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[electric-ts] Could not convert SQLite file "${filename}" to incremental ` +
+          `auto_vacuum (${msg}). The database is unchanged; disk space freed by ` +
+          `deleted shapes will not be returned to the OS.`
+      );
+    } finally {
+      this.db.exec(`PRAGMA temp_store = MEMORY;`);
+    }
+    try {
+      // VACUUM writes the whole database through the WAL: fold it back right away.
+      this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE);`);
+    } catch {
+      // Best-effort
+    }
+    return mode() === 2;
   }
 
   private ensureSchemaMigrations(): void {
@@ -1403,11 +1493,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     if (!this.isFileBacked) return;
     try {
       const pages = Math.max(0, Math.floor(maxPages));
-      this.db.exec(
-        pages > 0
-          ? `PRAGMA incremental_vacuum(${pages});`
-          : `PRAGMA incremental_vacuum;`
-      );
+      if (this.incrementalAutoVacuum) {
+        this.db.exec(
+          pages > 0
+            ? `PRAGMA incremental_vacuum(${pages});`
+            : `PRAGMA incremental_vacuum;`
+        );
+      }
       this.db.exec(`PRAGMA wal_checkpoint(${checkpointMode});`);
     } catch {
       // Best-effort: skip if another reader currently holds a WAL lock

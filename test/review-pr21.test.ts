@@ -74,6 +74,18 @@ function updateEntries(count: number): StoredLogEntry[] {
   return entries;
 }
 
+function autoVacuumOf(dbPath: string): number {
+  const inspect = new DatabaseSync(dbPath);
+  try {
+    const row = inspect.prepare("PRAGMA auto_vacuum").get() as {
+      auto_vacuum: number;
+    };
+    return Number(row.auto_vacuum);
+  } finally {
+    inspect.close();
+  }
+}
+
 function pragmaOf(store: SqliteShapeLogStore, pragma: string): number {
   const db = (store as unknown as { db: InstanceType<typeof DatabaseSync> }).db;
   const row = db.prepare(`PRAGMA ${pragma}`).get() as Record<string, unknown>;
@@ -92,7 +104,113 @@ async function waitFor(
   return predicate();
 }
 
+/**
+ * Builds a database file the way `main` does: no `auto_vacuum` pragma, so the file
+ * header says auto_vacuum = NONE. The rest of the schema and the data are written
+ * through the store with the one-time conversion turned off.
+ */
+function createLegacyDatabase(dbPath: string): void {
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS replication_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    ) WITHOUT ROWID;
+  `);
+  raw.close();
+
+  const legacy = new SqliteShapeLogStore(dbPath, {
+    autoVacuumMigrateMaxBytes: 0,
+  });
+  initShape(legacy, "keep");
+  legacy.appendBatch(
+    "keep",
+    insertEntries(20),
+    [{ kind: "upsert", key: `"public"."items"/"1"`, row: { id: "1" } }],
+    "0_20"
+  );
+  initShape(legacy, "drop");
+  legacy.appendBatch("drop", insertEntries(400), [], "0_400");
+  legacy.setLastAppliedLsn(12_345n);
+  legacy.close();
+}
+
 describe("PR #21 review: SQLite disk reclaim", () => {
+  it("converts a database created before auto_vacuum existed, keeps its state, and then reclaims disk", () => {
+    const { dir, dbPath } = tmpDb("electric-sqlite-legacy-");
+    try {
+      createLegacyDatabase(dbPath);
+      assert.equal(autoVacuumOf(dbPath), 0, "the fixture must be a legacy file");
+
+      const store = new SqliteShapeLogStore(dbPath);
+      try {
+        // Persisted shape state survives the conversion (zero-downtime deploys).
+        assert.equal(store.getLastAppliedLsn(), 12_345n);
+        assert.deepEqual(store.listHandles().sort(), ["drop", "keep"]);
+        assert.equal(store.getShapeMeta("keep")?.latestOffset, "0_20");
+        assert.equal(store.getEntryCount("keep"), 20);
+        assert.equal(store.getEntryCount("drop"), 400);
+        assert.deepEqual(store.getRowState("keep", `"public"."items"/"1"`), {
+          id: "1",
+        });
+
+        assert.equal(
+          pragmaOf(store, "auto_vacuum"),
+          2,
+          "an existing database must end up with auto_vacuum = INCREMENTAL, " +
+            "otherwise PRAGMA incremental_vacuum never frees anything"
+        );
+
+        store.reclaimDiskSpace(0);
+        const before = statSync(dbPath).size;
+        store.deleteShape("drop");
+        store.reclaimDiskSpace(0);
+        const after = statSync(dbPath).size;
+        assert.ok(
+          after < before / 2,
+          `deleting the large shape must shrink the file (${before} -> ${after})`
+        );
+        assert.equal(store.getEntryCount("keep"), 20);
+      } finally {
+        store.close();
+      }
+      assert.equal(autoVacuumOf(dbPath), 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a legacy database above the conversion bound untouched and does not spin", async () => {
+    const { dir, dbPath } = tmpDb("electric-sqlite-legacy-big-");
+    try {
+      createLegacyDatabase(dbPath);
+      const store = new SqliteShapeLogStore(dbPath, {
+        autoVacuumMigrateMaxBytes: 4096,
+        reclaimDelayMs: 5,
+        reclaimIntervalMs: 5,
+      });
+      try {
+        assert.equal(pragmaOf(store, "auto_vacuum"), 0);
+        assert.equal(store.getLastAppliedLsn(), 12_345n);
+        store.deleteShape("drop");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        // Compare a boolean: printing a pending Timeout in a failure message is huge.
+        const idle =
+          (store as unknown as { reclaimTimer: unknown }).reclaimTimer === null;
+        assert.ok(
+          idle,
+          "reclaim must stop when incremental vacuum cannot make progress"
+        );
+        assert.equal(store.getEntryCount("keep"), 20);
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps reclaiming after deleteShape until every freed page is returned to the OS", async () => {
     const { dir, dbPath } = tmpDb("electric-sqlite-reclaim-all-");
     const store = new SqliteShapeLogStore(dbPath, {
