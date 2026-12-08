@@ -213,6 +213,10 @@ export class PublicationManager {
     opts?: { selectsGeneratedColumns?: boolean }
   ): Promise<void> {
     if (!this.databaseUrl) return;
+    // No flush runs after close(), so a waiter queued now would never settle.
+    if (this.closed) {
+      throw new Error("PublicationManager closed");
+    }
 
     const relations = Array.isArray(relationsInput)
       ? relationsInput
