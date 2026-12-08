@@ -22,6 +22,12 @@ import {
 
 export interface JoinTableCatalog {
   /**
+   * Column name -> collation as SQL text (`"schema"."name"`), for the columns whose collation
+   * is not the default of their type. A value standing in for such a column needs it spelled
+   * out, or comparisons with it follow other rules than comparisons with the column do.
+   */
+  collations?: ReadonlyMap<string, string>;
+  /**
    * Stored generated columns. Postgres leaves them out of the replication stream unless the
    * publication asks for them, so a change to one cannot be seen directly.
    */
@@ -45,6 +51,7 @@ export interface BoundAlias {
   tableKey: string;
   relation: RelationInfo;
   sqlTypes: ReadonlyMap<string, string>;
+  collations: ReadonlyMap<string, string>;
   joinType: "root" | "inner" | "left";
   pkColumns: string[];
   /** Columns of this table that its own ON condition reads. They decide which roots it joins to. */
@@ -385,6 +392,7 @@ export class JoinPlan {
         tableKey: tableKeyOf(relation.schema, relation.table),
         relation,
         sqlTypes: catalog.sqlTypes,
+        collations: catalog.collations ?? new Map(),
         joinType: index === 0 ? "root" : ast.joins[index - 1]!.type,
         pkColumns,
         joinColumns: [],
@@ -707,6 +715,16 @@ export class JoinPlan {
     }
 
     const types = cols.map((c) => alias.sqlTypes.get(c) ?? "text");
+    // A cast value has the default collation of its type. Where the column has another one, the
+    // value gets it too. The ON condition then reads it through the derived table exactly as it
+    // reads the column: a collation that came with the operand, which gives way to an explicit
+    // COLLATE in the condition and wins over an operand that only has the default. Without it a
+    // case-insensitive column would be compared case-sensitively here, and the probe would miss
+    // roots the query itself joins.
+    const collate = cols.map((c) => {
+      const collation = alias.collations.get(c);
+      return collation ? ` COLLATE ${collation}` : "";
+    });
     const perChunk = Math.max(1, Math.floor(MAX_PARAMS_PER_STATEMENT / cols.length));
     const out: SqlStatement[] = [];
     for (let i = 0; i < rowVersions.length; i += perChunk) {
@@ -715,7 +733,7 @@ export class JoinPlan {
       const rows = chunk.map((version) => {
         const cells = cols.map((_c, ci) => {
           extra.push(version[ci] ?? null);
-          return `CAST(\u0002${extra.length - 1}\u0002 AS ${types[ci]})`;
+          return `CAST(\u0002${extra.length - 1}\u0002 AS ${types[ci]})${collate[ci]}`;
         });
         return `(${cells.join(", ")})`;
       });

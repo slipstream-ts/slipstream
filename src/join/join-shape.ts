@@ -16,6 +16,7 @@
 import { buildRowKey } from "../engine/key.ts";
 import { ShapeInstance } from "../engine/shape-instance.ts";
 import { normalizeWireValue } from "../pg/oids.ts";
+import { parseConcreteOffset } from "../offset.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type { ShapeLogStore } from "../storage/interface.ts";
 import type {
@@ -327,7 +328,7 @@ export class JoinShape {
         snapshot = session.pgSnapshot;
         this.instance.beginSnapshotStream({
           relation,
-          lsn: session.lsn,
+          lsn: this.completeUpTo(session.lsn, session.pgSnapshot),
           pgSnapshot: session.pgSnapshot,
         });
         await session.queryBatches(
@@ -374,6 +375,61 @@ export class JoinShape {
     return new Promise((resolve) => setTimeout(resolve, Math.min(2 ** attempt, 250)));
   }
 
+  /**
+   * The WAL position a full query's result is complete up to, which is what clients are told
+   * after reading it. The position Postgres reports with the snapshot (`lsn`) is not it: a
+   * commit can be written before that position and still be missing from the snapshot (see
+   * `includes`), and its changes are applied afterwards under its own position.
+   *
+   * Commits are delivered in the order of their positions. So every commit that is still to be
+   * delivered lies past the last one that was, and those that were delivered without being in
+   * the snapshot are waiting in `preInit`. The result is complete up to the last delivered
+   * commit, or to just before the first one that is waiting.
+   */
+  private completeUpTo(lsn: bigint, snapshot: PgSnapshot): bigint {
+    const delivered = this.host.latestTransactionLsn();
+    if (delivered < lsn) lsn = delivered;
+    for (const pending of this.preInit) {
+      const xid = pending.label.xid;
+      if (xid > 0 && isVisibleInSnapshot(xid, snapshot)) continue;
+      if (pending.label.lsn <= lsn) lsn = pending.label.lsn - 1n;
+    }
+    return lsn > 0n ? lsn : 0n;
+  }
+
+  /**
+   * Whether a commit noted before the first full query was done was written before `lsn` and is
+   * missing from `snapshot`. Never the case once the shape is maintained.
+   */
+  private wasBehind(lsn: bigint, snapshot: PgSnapshot): boolean {
+    for (const pending of this.preInit) {
+      const { xid, lsn: committedAt } = pending.label;
+      if (xid > 0 && committedAt <= lsn && !isVisibleInSnapshot(xid, snapshot)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * The log position for changes labelled with the commit at `lsn`: that position, unless
+   * clients may already have been told the log is complete up to it. A live stream is told the
+   * shape's last seen position, or one past the transaction of the last entry it read, and it
+   * continues from there. Every new commit is past both, with one exception: after a restart
+   * the difference to the stored rows is logged at the WAL position of its query, which can be
+   * past a commit that the query's snapshot did not include and that is only delivered later.
+   * That commit's changes then go just past what was told, so no client that continues from
+   * there misses them. The same holds should a commit ever be labelled at or before a told
+   * position for another reason.
+   */
+  private positionFor(lsn: bigint): bigint {
+    let told = this.instance.lastSeenLsn;
+    const latest = parseConcreteOffset(this.instance.currentOffset);
+    if (latest) {
+      const pastLatest = latest.opOffset > 0 ? latest.txOffset + 1n : latest.txOffset;
+      if (pastLatest > told) told = pastLatest;
+    }
+    return lsn > told ? lsn : told + 1n;
+  }
+
   /** Takes over from a full query: what it already contains needs no work, the rest is applied. */
   private startMaintaining(snapshot: PgSnapshot): void {
     this.initialSnapshot = snapshot;
@@ -416,6 +472,11 @@ export class JoinShape {
     let diff: FullDiff | Behind | null;
     for (let attempt = 0; ; attempt++) {
       diff = await this.diffAll(mustSee, (rowKey) => stored.get(rowKey));
+      // The difference is logged at the position of its query (see below). A commit written
+      // before that position which the query could not see yet would be applied after it, at a
+      // later position than its own. One that was delivered while the query ran is waited for
+      // instead, like one delivered before (which `diffAll` checks itself).
+      if (diff && diff !== BEHIND && this.wasBehind(diff.lsn, diff.snapshot)) diff = BEHIND;
       if (diff !== BEHIND) break;
       if (this.isInvalidated || this.stopped) throw new JoinShapeInterrupted();
       await this.waitForVisibility(attempt);
@@ -427,18 +488,22 @@ export class JoinShape {
       // No transaction id: the difference belongs to no single transaction, and an invented id
       // could satisfy a client that waits for a real one. Without an id the log only accepts
       // positions after the first snapshot, which any later reading of the WAL position is.
+      //
+      // The difference goes just past the WAL position of the query. What clients were told
+      // before the restart is not stored, but it was at most the WAL position of that time, so
+      // this is past all of it.
       const floor = (this.host.store.getShapeMeta(this.handle)?.snapshotLsn ?? 0n) + 1n;
+      const at = diff.lsn + 1n;
       const tx: CommittedTransaction = {
         xid: 0,
-        lsn: diff.lsn > floor ? diff.lsn : floor,
+        lsn: this.positionFor(at > floor ? at : floor),
         commitTimestampUs: BigInt(Date.now()) * 1000n,
         changes: diff.changes,
       };
       this.instance.applyChanges(tx, diff.changes);
     }
-    // The rows now reflect everything committed up to the query, which is at or past whatever
-    // position clients were told before the restart.
-    this.instance.advanceGlobalLsn(diff.lsn);
+    // Commits delivered since the restart that the query did not include are applied next.
+    this.instance.advanceGlobalLsn(this.completeUpTo(diff.lsn, diff.snapshot));
     this.startMaintaining(diff.snapshot);
   }
 
@@ -462,6 +527,7 @@ export class JoinShape {
 
     const session = await this.host.runner.read(async (session) => {
       if (!this.includes(session.pgSnapshot, mustSee)) return BEHIND;
+      if (this.wasBehind(session.lsn, session.pgSnapshot)) return BEHIND;
       await session.queryBatches(
         this.plan.fullStatement(),
         this.host.snapshotBatchSize,
@@ -745,7 +811,7 @@ export class JoinShape {
 
     const tx: CommittedTransaction = {
       xid: label.xid > 0 ? label.xid : this.nextSyntheticXid(),
-      lsn: label.lsn,
+      lsn: this.positionFor(label.lsn),
       commitTimestampUs: label.commitTimestampUs,
       changes: diff.changes,
     };

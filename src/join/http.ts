@@ -294,7 +294,20 @@ export function createJoinHttpHandler(
       try {
         const shape = await joinManager.find(sql, params, replica);
         if (!shape) return jsonError("Shape not found", 404, sendCacheHeaders);
+        // The authorizer was asked about this query, so this query's shape is the only one the
+        // request may delete. A handle sent along has to be that shape's. Left to the shared
+        // handler, a handle for another shape is only refused while this one still exists, and
+        // a concurrent delete of this one would let it through.
+        const handle = sp.get("handle");
+        if (handle !== null && handle !== shape.handle) {
+          return jsonError(
+            "The specified shape definition and handle do not match.",
+            400,
+            sendCacheHeaders
+          );
+        }
         rewritten.searchParams.set("table", shape.definition.table);
+        rewritten.searchParams.set("handle", shape.handle);
       } catch (err) {
         if (err instanceof JoinQueryError) {
           return validationError("query", [err.message], sendCacheHeaders);

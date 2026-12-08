@@ -672,6 +672,156 @@ describe("join shapes: maintenance loop", () => {
     }
   });
 
+  it("never puts a change behind a position clients were told the log is complete to", async () => {
+    // What a live stream is told after reading everything, and continues from: the shape's last
+    // seen position, or one past the transaction of the last entry (`serveLiveSse`).
+    const toldPosition = (shape: JoinShape): bigint => {
+      let told = shape.instance.lastSeenLsn;
+      const [tx, op] = shape.instance.currentOffset.split("_").map((part) => BigInt(part));
+      const pastLatest = op! > 0n ? tx! + 1n : tx!;
+      if (pastLatest > told) told = pastLatest;
+      return told;
+    };
+    const namesAfter = (store: MemoryShapeLogStore, position: bigint): string[] =>
+      store
+        .readAfter("h1", `${position}_0` as never, 100)
+        .entries.map((m) => String((m.value as { name?: string }).name));
+    const script = (names: string[]) => {
+      let requery = 0;
+      return (statement: SqlStatement) => {
+        if (isSnapshot(statement)) return [row("10", "milk", names[0]!, "1")];
+        if (isProbe(statement)) return [{ r0: "10" }];
+        return [row("10", "milk", names[++requery]!, "1")];
+      };
+    };
+
+    // Postgres reports WAL position 200 with a snapshot that still lists transaction 55 as
+    // running, although its commit record at 150 is already written and delivered. A later
+    // commit that does not touch the shape was delivered too.
+    {
+      const { shape, note, session, store, delivered } = setup(script(["ann", "ANN"]));
+      (session as { lsn: bigint }).lsn = 200n;
+      // Holds the first snapshot back until the commits below are noted.
+      delivered.push(58);
+      session.pgSnapshot = { xmin: 50n, xmax: 60n, xipList: [55n, 58n] };
+      const ready = shape.initialize();
+      note(55, 150n, [renameUser("1", "ann", "ANN")]);
+      note(56, 190n, []);
+      session.pgSnapshot = { xmin: 50n, xmax: 60n, xipList: [55n] };
+      await ready;
+      const told = toldPosition(shape);
+      assert.equal(told, 149n, "the first snapshot is complete up to just before that commit");
+      await shape.whenSettled(190n);
+      assert.deepEqual(namesAfter(store as MemoryShapeLogStore, told), ["ANN"]);
+      assert.equal(shape.instance.currentOffset, "150_0", "under the commit's own position");
+    }
+
+    // The position reported with a snapshot is not told when less than that was delivered:
+    // a commit written before it can still arrive.
+    {
+      const { shape, note, session, store } = setup(script(["ann", "ANN"]));
+      (session as { lsn: bigint }).lsn = 200n;
+      await shape.initialize();
+      const told = toldPosition(shape);
+      assert.equal(told, 100n, "the last delivered commit");
+      note(55, 150n, [renameUser("1", "ann", "ANN")]);
+      await shape.whenSettled(150n);
+      assert.deepEqual(namesAfter(store as MemoryShapeLogStore, told), ["ANN"]);
+      assert.equal(shape.instance.currentOffset, "150_0");
+    }
+
+    // Should a change ever be labelled at or before a told position all the same, it goes just
+    // past what was told. Twice in a row, so that the second meets entries at such a position.
+    for (const lsn of [150n, 200n]) {
+      const { shape, note, session, store, failures } = setup(script(["ann", "ANN", "Ann"]));
+      (session as { lsn: bigint }).lsn = 200n;
+      note(40, 200n, []);
+      await shape.initialize();
+      let told = toldPosition(shape);
+      assert.equal(told, 200n);
+      note(55, lsn, [renameUser("1", "ann", "ANN")]);
+      await shape.whenSettled(lsn);
+      assert.deepEqual(namesAfter(store as MemoryShapeLogStore, told), ["ANN"], `commit at ${lsn}`);
+
+      told = toldPosition(shape);
+      note(61, lsn + 1n, [renameUser("1", "ANN", "Ann")]);
+      await shape.whenSettled(lsn + 1n);
+      assert.deepEqual(namesAfter(store as MemoryShapeLogStore, told), ["Ann"], `next commit`);
+      assert.deepEqual(failures, []);
+    }
+
+    // After a restart, the query that brings the stored shape up to date runs at 200. A commit
+    // at 150 that it does not include arrives afterwards. With a difference to log, that goes
+    // past 200, where clients of the earlier process may have been, and the commit's change
+    // after it.
+    for (const changedWhileAway of [false, true]) {
+      const first = setup(script(["ann"]));
+      await first.shape.initialize();
+      first.shape.stop();
+      const store = first.store as MemoryShapeLogStore;
+
+      const second = setup(script([changedWhileAway ? "anne" : "ann", "ANN"]), { store });
+      (second.session as { lsn: bigint }).lsn = 200n;
+      await second.shape.recover();
+      const told = toldPosition(second.shape);
+      if (changedWhileAway) {
+        assert.deepEqual(namesAfter(store, 200n), ["anne"], "the difference is past the query");
+      } else {
+        assert.equal(told, 100n, "nothing is told past the last delivered commit");
+      }
+      second.note(55, 150n, [renameUser("1", "ann", "ANN")]);
+      await second.shape.whenSettled(150n);
+      assert.deepEqual(
+        namesAfter(store, told),
+        ["ANN"],
+        `changed while away: ${changedWhileAway}`
+      );
+      assert.deepEqual(second.failures, []);
+    }
+
+    // When that commit has been delivered by the time the query is done, the query is run again
+    // once the commit is visible, so the difference includes it and nothing is logged out of
+    // order.
+    {
+      const first = setup(script(["ann"]));
+      await first.shape.initialize();
+      first.shape.stop();
+      const store = first.store as MemoryShapeLogStore;
+
+      let full = 0;
+      let releaseQuery!: () => void;
+      const gate = new Promise<void>((resolve) => (releaseQuery = resolve));
+      const second = setup(
+        async (statement) => {
+          assert.ok(isSnapshot(statement), "no probe is needed");
+          if (++full === 1) {
+            await gate;
+            return [row("10", "milk", "ann", "1")];
+          }
+          return [row("10", "milk", "ANN", "1")];
+        },
+        { store }
+      );
+      (second.session as { lsn: bigint }).lsn = 200n;
+      let recovered = false;
+      const ready = second.shape.recover().then(() => (recovered = true));
+      second.note(55, 150n, [renameUser("1", "ann", "ANN")]);
+      releaseQuery();
+      try {
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(recovered, false, "the reconcile waits for the commit");
+        assert.equal(full, 1, "without running its query again while the commit is missing");
+      } finally {
+        second.session.pgSnapshot = { xmin: 60n, xmax: 60n, xipList: [] };
+      }
+      await ready;
+      await second.shape.whenSettled(150n);
+      assert.equal(full, 2);
+      assert.deepEqual(namesAfter(store, 200n), ["ANN"]);
+      assert.deepEqual(second.failures, []);
+    }
+  });
+
   it("makes a first snapshot and a restart wait for what was delivered just before", async () => {
     let snapshot: PgSnapshot = { xmin: 50n, xmax: 60n, xipList: [58n] };
     let sessions = 0;

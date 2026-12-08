@@ -463,6 +463,45 @@ describe("Join shapes on live PostgreSQL", { skip: !pgAvailable }, () => {
     assert.equal(unknown.status, 404);
   });
 
+  it("deletes only the shape of the query a request was authorized for", async () => {
+    const mine = `SELECT t.id FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE u.id = 1`;
+    const theirs = `SELECT t.id FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE u.id = 2`;
+    const manager = h.electric.joinManager!;
+    const handler = createJoinHttpHandler({
+      joinManager: manager,
+      fallback: async () => new Response("fallback", { status: 418 }),
+      allowShapeDeletion: true,
+      // This caller may only touch the first query.
+      authorize: (_req, q) => (q.sql === mine ? null : new Response("no", { status: 403 })),
+    });
+    const del = (query: string, handle: string) =>
+      handler(
+        new Request(
+          `http://test/v1/join?query=${encodeURIComponent(query)}&handle=${handle}`,
+          { method: "DELETE" }
+        )
+      );
+    const myHandle = (await h.readLog(mine)).handle;
+    const theirHandle = (await h.readLog(theirs)).handle;
+
+    assert.equal((await del(theirs, theirHandle)).status, 403);
+    assert.equal((await del(mine, theirHandle)).status, 400, "the handle is not this query's");
+
+    // Two requests at once for the authorized query, one of them with the other shape's handle.
+    // Both find the query's shape before either deletes anything.
+    const [own, other] = await Promise.all([del(mine, myHandle), del(mine, theirHandle)]);
+    assert.equal(own.status, 202);
+    assert.equal(other.status, 400);
+    assert.equal(manager.getByHandle(myHandle), undefined);
+    assert.equal(manager.getByHandle(theirHandle)?.isInvalidated, false, "the other shape is untouched");
+
+    // With the authorized query's shape gone, its handle and the other one are both refused.
+    assert.equal((await del(mine, theirHandle)).status, 404);
+    assert.equal((await del(mine, myHandle)).status, 404);
+    assert.equal(manager.getByHandle(theirHandle)?.isInvalidated, false);
+    assert.equal((await h.readLog(theirs)).handle, theirHandle);
+  });
+
   it("types decimal literals as Postgres does", async () => {
     const query = `SELECT t.id, u.name FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE t.id / 2.0 >= 5.5 AND t.id / 2 <= 6 AND t.id - 10 > 1e-400 AND t.id <> 11.00000000000000000001`;
     const log = await h.readLog(query);
@@ -582,6 +621,44 @@ describe("Join shapes on live PostgreSQL", { skip: !pgAvailable }, () => {
     );
     assert.equal(res.status, 400);
     assert.match(((await res.json()) as { errors: { query: string[] } }).errors.query[0]!, /Generated column/);
+  });
+
+  it("finds the rows a change reaches under the collation of the joined column", async () => {
+    // A case-insensitive column joined to a plain one: Postgres compares the two under the
+    // column's collation, so 'ALICE' and 'alice' are joined.
+    await h.exec(`
+      CREATE COLLATION "${s}".ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+      CREATE TABLE "${s}".people (id int PRIMARY KEY, name text NOT NULL);
+      CREATE TABLE "${s}".nicknames (id int PRIMARY KEY, name text COLLATE "${s}".ci NOT NULL, v int NOT NULL);
+      INSERT INTO "${s}".people VALUES (1, 'ALICE'), (2, 'Bob'), (3, 'cy');
+      INSERT INTO "${s}".nicknames VALUES (1, 'alice', 1), (2, 'BOB', 1);
+    `);
+    const query = `SELECT p.id, n.id AS nid, n.v FROM "${s}".people p JOIN "${s}".nicknames n ON p.name = n.name`;
+    const cols = ["id", "nid", "v"];
+    let handle = "";
+    const check = async (rows: number) => {
+      await h.settle();
+      const log = await h.readLog(query);
+      handle ||= log.handle;
+      assert.equal(log.handle, handle, "the shape was not rebuilt");
+      const expected = canonicalRows(await h.rows(query), cols);
+      assert.equal(expected.length, rows);
+      assert.deepEqual(canonicalRows(log.rows.values(), cols), expected);
+    };
+    await check(2);
+    // Only `v` changes. The roots this row is joined to are found by its name, which differs
+    // from theirs in case.
+    await h.exec(`UPDATE "${s}".nicknames SET v = 2 WHERE id = 1`);
+    await check(2);
+    await h.exec(`UPDATE "${s}".nicknames SET name = 'bOb', v = 3 WHERE id = 2`);
+    await check(2);
+    await h.exec(`INSERT INTO "${s}".nicknames VALUES (3, 'CY', 7)`);
+    await check(3);
+    await h.exec(`DELETE FROM "${s}".nicknames WHERE id = 1`);
+    await check(2);
+    await h.exec(`UPDATE "${s}".nicknames SET name = 'Alice' WHERE id = 2`);
+    await check(2);
+    assert.deepEqual(h.shapeErrors, []);
   });
 
   it("ends running join queries when the runner closes", async () => {

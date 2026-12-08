@@ -272,6 +272,29 @@ describe("join shapes: planner", () => {
     );
   });
 
+  it("gives probe values the collation of the column they stand in for", () => {
+    const users = catalog("users", [column("id", "int4", 0), column("name", "text")]);
+    const aliases = {
+      ...catalog("aliases", [column("id", "int4", 0), column("name", "text"), column("code", "text")]),
+      collations: new Map([["name", `"public"."ci"`]]),
+    };
+    const p = plan(
+      `SELECT u.id, a.id AS aid FROM users u JOIN aliases a ON a.name = u.name AND a.code = u.name`,
+      [users, aliases]
+    );
+    const [probe] = p.probeStatements(1, [["x", "ann"], ["y", "bob"]]);
+    assert.equal(
+      probe!.sql,
+      `SELECT DISTINCT t0."id" AS r0 FROM "public"."users" AS t0 INNER JOIN ` +
+        `(VALUES (CAST($1 AS text), CAST($2 AS text) COLLATE "public"."ci"), ` +
+        `(CAST($3 AS text), CAST($4 AS text) COLLATE "public"."ci")) AS t1("code", "name") ` +
+        `ON ((t1."name" = t0."name") AND (t1."code" = t0."name"))`
+    );
+    // The full query and the query by root read the real column, which has its collation.
+    assert.doesNotMatch(p.fullStatement().sql, /COLLATE/);
+    assert.doesNotMatch(p.rootStatements([["1"]])[0]!.sql, /COLLATE/);
+  });
+
   it("rejects queries it cannot identify rows for or cannot bind", () => {
     const noPk = catalog("log", [column("msg", "text")]);
     rejects(`SELECT l.msg FROM log l JOIN users u ON u.name = l.msg`, /primary key/i, [

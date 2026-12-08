@@ -497,8 +497,15 @@ export class JoinShapeManager {
         sql:
           "SELECT a.attrelid::text AS rel, a.attname AS name, " +
           "pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, " +
-          "(a.attgenerated <> '') AS generated " +
+          "(a.attgenerated <> '') AS generated, " +
+          // Set only where the column's collation is not the one its type has by default.
+          "CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation THEN " +
+          "pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(c.collname) " +
+          "END AS collation " +
           "FROM pg_catalog.pg_attribute a " +
+          "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid " +
+          "LEFT JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation " +
+          "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace " +
           "WHERE a.attrelid = ANY(CAST($1 AS oid[])) AND a.attnum > 0 AND NOT a.attisdropped",
         params: [oids.map(String)],
       }),
@@ -512,8 +519,17 @@ export class JoinShapeManager {
     }));
     const typesByOid = new Map<string, Map<string, string>>();
     const generatedByOid = new Map<string, Set<string>>();
+    const collationsByOid = new Map<string, Map<string, string>>();
     for (const row of typeRows) {
       if (!row.rel || !row.name || !row.type) continue;
+      if (row.collation) {
+        let collations = collationsByOid.get(row.rel);
+        if (!collations) {
+          collations = new Map();
+          collationsByOid.set(row.rel, collations);
+        }
+        collations.set(row.name, row.collation);
+      }
       if (row.generated === "t" || row.generated === "true") {
         let generated = generatedByOid.get(row.rel);
         if (!generated) {
@@ -536,6 +552,7 @@ export class JoinShapeManager {
       relation,
       sqlTypes: typesByOid.get(String(relation.oid)) ?? new Map(),
       generatedColumns: generatedByOid.get(String(relation.oid)),
+      collations: collationsByOid.get(String(relation.oid)),
       hasChildren: parents.has(String(relation.oid)),
     }));
     return new JoinPlan(ast, catalogs, params);

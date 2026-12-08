@@ -268,12 +268,34 @@ query is tried again a few milliseconds later. A transaction that is visible in 
 visible in all later ones, so the list empties itself, and when no join query has run for 4096
 transactions the manager asks Postgres for a snapshot just to empty it.
 
+**The position a shape reports has to be one its log is complete to.** A response that says
+up-to-date carries `global_last_seen_lsn`, and a client on a live stream continues from that
+position. The WAL position Postgres reports along with a snapshot is not safe to use for it: in
+the moment described above, a commit's record lies before that position while the snapshot does
+not include the commit yet. Its changes are logged afterwards under the commit's own position,
+which a client that was told the later one would never read. Commits are delivered in the order
+of their positions, so after a first snapshot a shape reports the position of the last commit
+that had been delivered, or the one just before the first delivered commit its snapshot did not
+include. From then on it reports the commits it has applied or seen go by.
+
+A restart is the one place where that is not enough. The difference found by reconciling has no
+position of its own and must land past everything clients were told by the earlier process,
+which is not stored. It is logged just past the WAL position of the reconcile query. A commit
+that was written before that position and is missing from the query's snapshot is waited for
+(the query is run again once the commit is visible) if it has been delivered by then. If it is
+delivered later still, its changes are logged just past whatever has been reported, never at or
+before it. That last rule is applied to every change, so no entry can end up behind a position
+a client was given.
+
 ## Consistency
 
 - **Convergent.** When writes stop, the shape equals the query result.
 - **Settled LSN.** When a response says up-to-date with `global_last_seen_lsn = L`, the rows
-  include every transaction committed at or before `L`. They may also include later ones, since
-  a re-query sees the database as it is when it runs. Rows of one root are always mutually
+  include every transaction committed at or before `L`, and every later entry of the log lies
+  past `L`. They may also include later ones, since a re-query sees the database as it is when
+  it runs. The first half has one exception, right after a restart in which reconciling found a
+  difference: a commit written before the reconcile query, invisible to it and delivered only
+  after it finished, is applied a moment later (see "How it works"). Rows of one root are always mutually
   consistent (one snapshot); rows of different roots can briefly reflect different moments.
 - **`txids`.** Changes carry the xid of the newest transaction in the batch that triggered them.
   A client waiting for a specific earlier xid (`awaitTxId`) may not see it when transactions were
@@ -301,6 +323,10 @@ transactions the manager asks Postgres for a snapshot just to empty it.
   snapshots. The row limit is enforced while results are read, for the first snapshot and for
   every re-query, so an oversized result is abandoned instead of buffered. What one pass keeps
   about a change is capped as well (see "When too much changes at once").
+- A `DELETE` deletes the shape of the query the authorizer was asked about and no other. With
+  a query, a `handle` sent along has to be that shape's handle, or the request is refused with
+  `400`, also when two deletes race. With a handle alone, the authorizer is asked about the
+  query that created the shape.
 - Stopping the server ends join queries that are still running.
 
 ## Limits
@@ -318,6 +344,10 @@ transactions the manager asks Postgres for a snapshot just to empty it.
   is noticed when a shape is created or reconciled.
 - A table that gains its first inheriting child while a shape on it is live is noticed like a
   changed primary key: when the shape is next created or reconciled.
+- Probes compare row versions under the collation of the column they came from, which matters
+  for case-insensitive (nondeterministic) collations and for `<` or `>` in an `ON` condition.
+  The collation is read when the shape is planned. Changing a joined column's collation while a
+  shape on it is live is noticed like a changed primary key.
 - No eviction: shapes live until deleted or invalidated. What is remembered about request
   texts that lead to a shape is capped (2048 texts, 4 MB), so differently spelled requests for
   one shape cannot grow the server.
@@ -343,13 +373,15 @@ transactions the manager asks Postgres for a snapshot just to empty it.
 - `test/join-sql.test.ts`: parser and planner, including the exact SQL generated.
 - `test/join-shape.test.ts`: the maintenance loop with a scripted runner (changes during the
   first snapshot, retries, limits while reading, interrupted snapshot, continuing a stored
-  shape, and the fallback to a full query when a probe, a transaction or the backlog of a first
-  snapshot goes past `maxAffectedRoots`).
+  shape, the fallback to a full query when a probe, a transaction or the backlog of a first
+  snapshot goes past `maxAffectedRoots`, and the positions reported and used around a commit
+  that a full query does not include yet).
 - `test/join-live.test.ts`: end to end on Postgres with the bundled client: inner, left,
   anti-join, three tables, composite keys, self-join, parameters, SSE, replica modes, errors,
-  `TRUNCATE`, schema change, delete, auth (including delete by handle), decimal literals,
-  string escapes, table names with dots, generated columns, array keys, the row limit and
-  shutdown with a query in flight. A second server with `maxAffectedRoots: 5` is checked against
+  `TRUNCATE`, schema change, delete, auth (including delete by handle and two racing deletes
+  with different handles), decimal literals, string escapes, table names with dots, generated
+  columns, array keys, a case-insensitive join column, the row limit and shutdown with a query
+  in flight. A second server with `maxAffectedRoots: 5` is checked against
   Postgres through changes that reach hundreds of rows.
 - `test/join-oracle.test.ts`: random transactions (including primary key moves and rollbacks)
   against 12 join shapes over five tables, with Postgres as the oracle after each batch. Both the
