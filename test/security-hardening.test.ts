@@ -35,8 +35,12 @@ describe("Security hardening", () => {
   it("evaluates pathological LIKE patterns in linear time (no ReDoS)", () => {
     const input = "a".repeat(200) + "b";
     const pattern = "%a".repeat(30) + "%c";
+    const longSuffix = "a".repeat(4_000) + "b";
     const start = performance.now();
     assert.equal(matchSqlLike(input, pattern, false), false);
+    assert.equal(matchSqlLike(longSuffix, `%${longSuffix}`, false), true);
+    assert.equal(matchSqlLike("a".repeat(8_000), `%${longSuffix}`, false), false);
+    assert.equal(matchSqlLike("a".repeat(8_000), `%${longSuffix}%`, false), false);
     const elapsedMs = performance.now() - start;
     assert.ok(
       elapsedMs < 50,
