@@ -1944,6 +1944,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         notNull,
         dimensions: dims,
         isBuiltinType,
+        ...(dims === 0 && r.typtype === "e" ? { isEnum: true } : {}),
       };
       const collation = r.coll_json
         ? collationFromCatalog(r.coll_json, defaultCollation)

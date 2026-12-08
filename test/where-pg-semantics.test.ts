@@ -48,7 +48,8 @@ function relation(textCollation: PgCollationInfo = C, dbDefault: PgCollationInfo
       { ...col("t", 25, "text"), collation: textCollation },
       col("u", 2950, "uuid"),
       col("ts", 1114, "timestamp"),
-      { ...col("status", 99999, "mood"), isBuiltinType: false },
+      { ...col("status", 99999, "mood"), isBuiltinType: false, isEnum: true },
+      { ...col("price", 99998, "price"), isBuiltinType: false }, // a domain over numeric
     ],
   };
 }
@@ -328,6 +329,61 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(matches("(r * 3)::numeric = 3e7", { r: "1e+07" }), true);
   });
 
+  it("row constructors compare field by field with unknown for NULL (tenth review)", () => {
+    const tri = (where: string, row: RowData) =>
+      matches(`(${where}) IS NULL`, row) ? null : matches(where, row);
+    const row = { i: "1", b: null, r: "0.1", n: "1.50", t: "x" };
+    assert.equal(tri("(i, b) > (1, 2)", row), null);
+    assert.equal(tri("(i, b) > (0, 2)", row), true);
+    assert.equal(tri("(i, b) >= (2, 2)", row), false);
+    assert.equal(tri("(i, b) = (1, 2)", row), null);
+    assert.equal(tri("(i, b) = (2, NULL)", row), false);
+    assert.equal(tri("(i, b) <> (2, NULL)", row), true);
+    assert.equal(tri("(i, b) <> (1, NULL)", row), null);
+    assert.equal(tri("(i, i) < (1, 3)", row), true);
+    assert.equal(tri("(i, i) <= (1, 1)", row), true);
+    assert.equal(tri("(i, i) < (1, 1)", row), false);
+    assert.equal(tri("(i, b) IS NOT DISTINCT FROM (1, NULL)", row), true);
+    assert.equal(tri("(i, b) IS DISTINCT FROM (1, 2)", row), true);
+    assert.equal(tri("(i, b) IN ((1, 2))", row), null);
+    assert.equal(tri("(i, b) NOT IN ((1, 2))", row), null);
+    assert.equal(tri("(i, b) NOT IN ((2, 2))", row), true);
+    assert.equal(tri("(i, i) IN ((2, 2), (1, 1))", row), true);
+    // each field pair has its own type: real = numeric compares as float8
+    assert.equal(tri("(i, r) = (1, 0.1)", row), false);
+    assert.equal(tri("(i, n) = (1, 1.5)", row), true);
+    assert.equal(tri("(i, t) < (1, 'y')", row), true);
+    // arrays keep array ordering: NULL sorts last instead of making the result unknown
+    assert.equal(tri("ARRAY[i, b] > ARRAY[1, 2]", row), true);
+  });
+
+  it("row comparisons on text check each field's collation (tenth review)", () => {
+    const icu = relation(EN_US);
+    assert.equal(compileWhereClause("(i, t) < (1, 'y')").collationProblems(icu).length, 1);
+    assert.equal(compileWhereClause("(i, t) = (1, 'y')").collationProblems(icu).length, 0);
+    assert.equal(compileWhereClause("(i, t) < (1, 'y')").collationProblems(rel).length, 0);
+  });
+
+  it("casting an array to text[] casts each element (tenth review)", () => {
+    assert.equal(matches("ARRAY[r]::text[] = ARRAY['0.1']", { r: "0.1" }), true);
+    assert.equal(matches("ARRAY[r]::text[] = '{0.1}'", { r: "0.1" }), true);
+    assert.equal(matches("ARRAY[n, 2]::text[] = '{1.50,2}'", { n: "1.50" }), true);
+    assert.equal(matches("ARRAY[f]::text[] = '{1e+15}'", { f: "1e+15" }), true);
+    assert.equal(matches("ARRAY[i = 1]::text[] = '{true}'", { i: "1" }), true);
+    assert.equal(matches("ARRAY[t]::text[] = '{x}'", { t: "x" }), true);
+  });
+
+  it("BETWEEN SYMMETRIC accepts the bounds in either order (reported by the docs probe)", () => {
+    assert.equal(matches("t BETWEEN SYMMETRIC 'z' AND 'a'", { t: "m" }), true);
+    assert.equal(matches("t BETWEEN 'z' AND 'a'", { t: "m" }), false);
+    assert.equal(matches("t BETWEEN ASYMMETRIC 'z' AND 'a'", { t: "m" }), false);
+    assert.equal(matches("t NOT BETWEEN SYMMETRIC 'z' AND 'a'", { t: "m" }), false);
+    assert.equal(matches("i between symmetric 5 and 1", { i: "3" }), true);
+    assert.equal(matches("i NOT BETWEEN SYMMETRIC 5 AND 1", { i: "7" }), true);
+    assert.equal(matches("(i NOT BETWEEN SYMMETRIC 5 AND 1) IS NULL", { i: null }), true);
+    assert.equal(matches("n BETWEEN SYMMETRIC i AND 0", { n: "0.5", i: "1" }), true);
+  });
+
   it("btrim with a character list (reported by the docs probe)", () => {
     assert.equal(matches("btrim(t, 'a') = 'bc'", { t: "abca" }), true);
     assert.equal(matches("trim(t, 'ca') = 'b'", { t: "abca" }), true);
@@ -403,6 +459,9 @@ describe("Equality routing keys use the stored text form (#17)", () => {
     assert.deepEqual(eq("t = 't'"), { t: "true" });
     assert.deepEqual(eq("status = 'f'"), { status: "false" });
     assert.deepEqual(eq("status = 'happy'"), { status: "happy" }); // enum: printed as written
+    // A domain over numeric prints 1.5 for a row that equals 1.50 (tenth review).
+    assert.deepEqual(eq("price = 1.50"), {});
+    assert.deepEqual(eq("price = '1.50'"), {});
     assert.deepEqual(eq("n = 1.5"), {}); // stored as 1.50 would be missed
     assert.deepEqual(eq("f = 1"), {});
     assert.deepEqual(eq("ts = '2024-01-01'"), {});
@@ -496,6 +555,41 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     assert.match(body.errors.where[0]!, /collation "en-US-x-icu"/);
     // equality is collation-independent for deterministic collations
     assert.equal((await request("x = 'b'")).status, 200);
+  });
+
+  it("delivers inserts for equality on a domain over numeric and on an enum (tenth review)", async () => {
+    await admin.query(`CREATE DOMAIN "${schema}".price AS numeric`);
+    await admin.query(`CREATE TYPE "${schema}".mood AS ENUM ('sad', 'ok')`);
+    await admin.query(
+      `CREATE TABLE "${schema}".priced (id int PRIMARY KEY, p "${schema}".price, m "${schema}".mood)`
+    );
+    const base = (where: string) =>
+      `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.priced`)}&where=${encodeURIComponent(where)}`;
+    const open = async (where: string) => {
+      const res = await fetch(`${base(where)}&offset=-1`);
+      assert.equal(res.status, 200);
+      const rows = ((await res.json()) as Array<{ value?: { id: string } }>).filter((m) => m.value);
+      assert.deepEqual(rows, []);
+      return { where, handle: res.headers.get("electric-handle")!, offset: res.headers.get("electric-offset")! };
+    };
+    // 1.5 is printed for a row that equals 1.50, so this shape can't be routed by its text.
+    const byPrice = await open("p = 1.50");
+    const byMood = await open("m = 'ok'");
+    await admin.query(`INSERT INTO "${schema}".priced VALUES (1, 1.5, 'ok'), (2, 2.5, 'sad')`);
+    for (const shape of [byPrice, byMood]) {
+      const ids: string[] = [];
+      let offset = shape.offset;
+      const deadline = Date.now() + 10_000;
+      while (ids.length === 0 && Date.now() < deadline) {
+        const res = await fetch(`${base(shape.where)}&handle=${shape.handle}&offset=${offset}&live=true`);
+        assert.ok(res.status === 200 || res.status === 204, `status ${res.status}`);
+        offset = res.headers.get("electric-offset") ?? offset;
+        if (res.status !== 200) continue;
+        const body = (await res.json()) as Array<{ value?: { id: string } }>;
+        ids.push(...body.filter((m) => m.value).map((m) => m.value!.id));
+      }
+      assert.deepEqual(ids, ["1"], shape.where);
+    }
   });
 });
 

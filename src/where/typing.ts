@@ -122,6 +122,23 @@ function comparisonDomain(t: SqlType): SqlType {
   return t === "unknown" ? "text" : t;
 }
 
+/**
+ * Comparison domain of each field pair of `(a, b) op (c, d)`: Postgres compares row
+ * constructors field by field, each pair with its own operator. Undefined unless both nodes
+ * are row constructors of the same length.
+ */
+export function rowFieldDomains(
+  left: WhereAst,
+  right: WhereAst,
+  colMap: ColumnMap | undefined
+): SqlType[] | undefined {
+  if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return undefined;
+  if (left.elements.length !== right.elements.length) return undefined;
+  return left.elements.map((el, i) =>
+    comparisonDomain(commonType(nodeInfo(el, colMap).type, nodeInfo(right.elements[i]!, colMap).type))
+  );
+}
+
 const infoMemo = new WeakMap<object, WeakMap<WhereAst, NodeInfo>>();
 const NO_COLUMNS: ColumnMap = new Map();
 
@@ -477,7 +494,10 @@ export function castArrayTyped(
   coerce: (raw: unknown, typeName: string, dims: number) => unknown
 ): unknown {
   const target = sqlTypeOfPgType(pgType);
-  if (Array.isArray(v) && isNumberFamily(target)) {
+  // ARRAY[r]::text[] casts each element as r::text does ('0.1', not the widened float).
+  const elementwise =
+    isNumberFamily(target) || (target === "text" && fromElement !== "text" && fromElement !== "unknown");
+  if (Array.isArray(v) && elementwise) {
     return mapArray(v, (el) => {
       if (el === null || el === undefined) return el;
       const c = castTyped(el, fromElement, target);
@@ -870,7 +890,23 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
   const check = (node: WhereAst, what: string, ordering: boolean, domain?: SqlType) => {
     const info = nodeInfo(node, colMap);
     if ((domain ?? info.domain) !== "text") return;
-    const coll = info.collation ?? fallback;
+    checkCollation(info.collation, what, ordering);
+  };
+
+  /** Row comparisons compare field by field, so each text pair has its own collation. */
+  const checkRows = (left: WhereAst, right: WhereAst, what: string, ordering: boolean) => {
+    const domains = rowFieldDomains(left, right, colMap);
+    if (!domains || left.kind !== "row_tuple" || right.kind !== "row_tuple") return;
+    domains.forEach((domain, i) => {
+      if (domain !== "text") return;
+      const collation =
+        nodeInfo(left.elements[i]!, colMap).collation ?? nodeInfo(right.elements[i]!, colMap).collation;
+      checkCollation(collation, what, ordering);
+    });
+  };
+
+  const checkCollation = (collation: PgCollationInfo | undefined, what: string, ordering: boolean) => {
+    const coll = collation ?? fallback;
     if (!coll) return;
     if (ordering && !coll.byteOrder) {
       report(
@@ -888,8 +924,10 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
       case "binary":
         if (node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") {
           check(node, `"${node.op}"`, true);
+          checkRows(node.left, node.right, `"${node.op}"`, true);
         } else if (node.op === "=" || node.op === "!=") {
           check(node, `"${node.op}"`, false);
+          checkRows(node.left, node.right, `"${node.op}"`, false);
         }
         visit(node.left);
         visit(node.right);
@@ -908,11 +946,13 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
         return;
       case "in":
         for (const d of new Set(nodeInfo(node, colMap).itemDomains ?? [])) check(node, "IN", false, d);
+        for (const item of node.list) checkRows(node.expr, item, "IN", false);
         visit(node.expr);
         for (const item of node.list) visit(item);
         return;
       case "is_distinct":
         check(node, "IS DISTINCT FROM", false);
+        checkRows(node.left, node.right, "IS DISTINCT FROM", false);
         visit(node.left);
         visit(node.right);
         return;
@@ -994,10 +1034,11 @@ export function canonicalRoutingKey(value: unknown, meta: RelationColumn | undef
     if (!UUID_HEX.test(hex)) return null;
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
-  // Enums and other user-defined types print their value exactly as written; keep the old
-  // behaviour for those. Built-in types with non-canonical input (numeric, floats, dates,
-  // timestamps, json, bpchar, ...) can't be routed by text equality.
-  if (meta.isBuiltinType === false) {
+  // An enum value prints exactly as its label, so equality is text equality. Every other type
+  // is evaluated row by row: built-in types with non-canonical input (numeric, floats, dates,
+  // timestamps, json, bpchar, ...), and user-defined ones whose equality we can't know (a
+  // domain over numeric prints 1.5 for a row that equals 1.50, citext ignores case).
+  if (meta.isEnum === true) {
     return typeof value === "string" ? rowSideKey(value) : rowSideKey(String(value));
   }
   return null;

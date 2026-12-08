@@ -298,10 +298,27 @@ class Parser {
       }
 
       if (this.matchKeyword("BETWEEN")) {
+        // BETWEEN [ASYMMETRIC | SYMMETRIC]: the symmetric form accepts the bounds in either
+        // order, x BETWEEN SYMMETRIC a AND b = (x BETWEEN a AND b) OR (x BETWEEN b AND a).
+        const modifier = this.peek();
+        const modifierName =
+          modifier.type === "IDENT" || modifier.type === "KEYWORD" ? modifier.value.toUpperCase() : "";
+        const symmetric = modifierName === "SYMMETRIC";
+        if (symmetric || modifierName === "ASYMMETRIC") this.consume();
         const low = this.parseConcat();
         this.expectKeyword("AND");
         const high = this.parseConcat();
-        left = { kind: "between", expr: left, low, high, not: hasNot };
+        if (symmetric) {
+          const either: WhereAst = {
+            kind: "binary",
+            op: "OR",
+            left: { kind: "between", expr: left, low, high, not: false },
+            right: { kind: "between", expr: left, low: high, high: low, not: false },
+          };
+          left = hasNot ? { kind: "unary", op: "NOT", expr: either } : either;
+        } else {
+          left = { kind: "between", expr: left, low, high, not: hasNot };
+        }
         continue;
       }
 

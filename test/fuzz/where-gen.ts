@@ -319,6 +319,7 @@ class ClauseBuilder {
       "distinct",
       "in",
       "between",
+      "row",
     ];
     if (this.f.like) kinds.push("like");
     if (this.f.quantified) kinds.push("any");
@@ -362,11 +363,14 @@ class ClauseBuilder {
           ...items
         );
       }
+      case "row":
+        return this.rowComparison();
       case "between": {
         const ty = r.pick<Ty>(["int", "num", "text"]);
         const not = r.bool(0.3) ? " NOT" : "";
+        const mode = r.pick(["", "", " SYMMETRIC", " ASYMMETRIC"]);
         return this.wrap(
-          (a, lo, hi) => `(${a}${not} BETWEEN ${lo} AND ${hi})`,
+          (a, lo, hi) => `(${a}${not} BETWEEN${mode} ${lo} AND ${hi})`,
           this.expr(ty, depth - 1),
           this.expr(ty, 0),
           this.expr(ty, 0)
@@ -415,12 +419,42 @@ class ClauseBuilder {
       r.bool(0.15) ? r.pick(["NULL", "null"]) : r.pick(pool)
     );
     const literal = `{${elements.join(r.pick([",", ", "]))}}`;
-    const array = r.bool(0.8) ? `ARRAY[${col}]` : `ARRAY[${col}, ${col}]`;
+    let array = r.bool(0.8) ? `ARRAY[${col}]` : `ARRAY[${col}, ${col}]`;
+    // ARRAY[r]::text[] casts each element as r::text does.
+    if (this.f.casts && r.bool(0.15)) array = `${array}::text[]`;
     const op = r.pick(["=", "<>", "<", ">=", "@>", "<@", "&&", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]);
     const other = r.bool(0.3) ? this.param(literal) : this.same(sqlQuote(literal));
     return r.bool(0.7)
       ? this.wrap((o) => `(${array} ${op} ${o})`, other)
       : this.wrap((o) => `(${o} ${op} ${array})`, other);
+  }
+
+  /**
+   * Row constructors compare field by field with three-valued logic: `(a, b) > (1, 2)` is
+   * unknown when the deciding field is NULL.
+   */
+  private rowComparison(): { electric: string; pg: string } {
+    const r = this.rng;
+    const types = Array.from({ length: r.int(2, 3) }, () => r.pick<Ty>(["int", "int", "num", "text"]));
+    const row = () => this.wrap((...fields) => `(${fields.join(", ")})`, ...types.map((ty) => this.expr(ty, 0)));
+    const nullableRow = () =>
+      this.wrap(
+        (...fields) => `(${fields.join(", ")})`,
+        ...types.map((ty) => (r.bool(0.1) ? this.same("NULL") : this.expr(ty, 0)))
+      );
+    const kind = r.int(0, 9);
+    if (kind <= 1) {
+      const not = r.bool(0.4) ? " NOT" : "";
+      const items = Array.from({ length: r.int(1, 3) }, nullableRow);
+      return this.wrap((a, ...rest) => `(${a}${not} IN (${rest.join(", ")}))`, row(), ...items);
+    }
+    const op =
+      kind === 2
+        ? r.pick(["IS DISTINCT FROM", "IS NOT DISTINCT FROM"])
+        : r.pick(["=", "<>", "<", "<=", ">", ">="]);
+    const cmp = this.wrap((a, b) => `(${a} ${op} ${b})`, row(), nullableRow());
+    // IS NULL makes an unknown result visible instead of filtering the row either way.
+    return r.bool(0.2) ? this.wrap((c) => `(${c} IS NULL)`, cmp) : cmp;
   }
 
   private comparison(depth: number): { electric: string; pg: string } {

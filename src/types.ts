@@ -119,6 +119,8 @@ export interface RelationColumn {
   notNull?: boolean;
   dimensions?: number;
   isBuiltinType?: boolean;
+  /** The column's type is an enum (pg_type.typtype 'e'), from the catalog. */
+  isEnum?: boolean;
   isGenerated?: boolean;
   /** Effective collation of a collatable (text-like) column, from the catalog. */
   collation?: PgCollationInfo;
