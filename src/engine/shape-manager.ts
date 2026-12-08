@@ -6,13 +6,18 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { PgOutputTransactionAssembler, SchemaChangeEvent } from "../pg/ingestor.ts";
+import {
+  relationsHaveSameShape,
+  type PgOutputTransactionAssembler,
+  type SchemaChangeEvent,
+} from "../pg/ingestor.ts";
 import type { PublicationManager } from "../pg/publication-manager.ts";
 import { buildOrderedParamList, rewriteSqlPlaceholders } from "../pg/wire.ts";
 import type { CompactionOptions, ShapeLogStore } from "../storage/interface.ts";
 import type {
   CommittedTransaction,
   PgSnapshot,
+  RelationColumn,
   RelationInfo,
   RowData,
   ShapeDefinition,
@@ -138,9 +143,16 @@ export class ShapeManager {
     rel: RelationInfo,
     invalidateDetached = true
   ): Set<string> {
-    this.knownRelations.set(`${rel.schema}.${rel.table}`, rel);
-    const { detachedRoots } = this.partitions.registerRelation(rel);
-    this.activeAssembler?.seedRelation(rel);
+    const existingAsmRel = this.activeAssembler?.getRelation(rel.oid);
+    const effectiveRel = existingAsmRel
+      ? mergeWalRelationWithCatalog(existingAsmRel, rel)
+      : rel;
+    this.knownRelations.set(
+      `${effectiveRel.schema}.${effectiveRel.table}`,
+      effectiveRel
+    );
+    const { detachedRoots } = this.partitions.registerRelation(effectiveRel);
+    this.activeAssembler?.seedRelation(effectiveRel);
     if (invalidateDetached) {
       for (const rootKey of detachedRoots) {
         this.invalidateTableShapes(rootKey);
@@ -169,7 +181,8 @@ export class ShapeManager {
           rel.oid
         );
         if (fullRel) {
-          this.recordKnownRelation(fullRel);
+          const walRel = this.activeAssembler?.getRelation(rel.oid) ?? rel;
+          this.recordKnownRelation(mergeWalRelationWithCatalog(walRel, fullRel));
         } else if (this.partitions.isTrackedHierarchyOid(rel.oid)) {
           const { detachedRoots } = this.partitions.evictRelation({
             oid: rel.oid,
@@ -1358,13 +1371,18 @@ export class ShapeManager {
   }
 
   handleSchemaChange(event: SchemaChangeEvent): void {
-    const tables = [`${event.current.schema}.${event.current.table}`];
+    const currKey = `${event.current.schema}.${event.current.table}`;
+    const tables = [currKey];
     if (event.previous) {
       const prevKey = `${event.previous.schema}.${event.previous.table}`;
-      if (prevKey !== tables[0]) {
+      if (prevKey !== currKey) {
         tables.push(prevKey);
+        if (this.knownRelations.get(prevKey)?.oid === event.previous.oid) {
+          this.knownRelations.delete(prevKey);
+        }
       }
     }
+    this.knownRelations.set(currKey, event.current);
     const expanded = this.partitions.expandTruncatedTables(tables);
     if (event.previous && event.previous.oid !== event.current.oid) {
       const { detachedRoots } = this.partitions.evictRelation({
@@ -1732,4 +1750,95 @@ export function remapSubqueryWhereAndParams(
     return { where: whereSql };
   }
   return { where: out, params: remappedParams };
+}
+
+function hasTruePrimaryKey(rel: RelationInfo): boolean {
+  return (
+    rel.columns.some((c) => c.isKey) &&
+    (rel.columns.length === 1 || !rel.columns.every((c) => c.isKey))
+  );
+}
+
+/**
+ * Refreshes partition hierarchy metadata (`relkind`, `parent`, `children`) and unchanged
+ * column attributes from `catalogRel` without overwriting `walRel`'s active WAL decoding
+ * layout (`schema`, `table`, and `columns` order/count/types) when replication lags behind DDL.
+ */
+function mergeWalRelationWithCatalog(
+  walRel: RelationInfo,
+  catalogRel: RelationInfo
+): RelationInfo {
+  if (relationsHaveSameShape(walRel, catalogRel)) {
+    return {
+      ...catalogRel,
+      replicaIdentity: walRel.replicaIdentity || catalogRel.replicaIdentity,
+    };
+  }
+
+  const walHasTruePk = hasTruePrimaryKey(walRel);
+  const catalogKeyCols = catalogRel.columns.filter((c) => c.isKey);
+  const canAdoptCatalogPk =
+    !walHasTruePk &&
+    walRel.replicaIdentity === "f" &&
+    catalogKeyCols.length > 0 &&
+    catalogKeyCols.every((kc) =>
+      walRel.columns.some(
+        (wc) => wc.name === kc.name && wc.typeOid === kc.typeOid
+      )
+    );
+
+  const columns: RelationColumn[] = walRel.columns.map((wc) => {
+    const fc = catalogRel.columns.find(
+      (c) =>
+        c.name === wc.name &&
+        c.typeOid === wc.typeOid &&
+        c.typeMod === wc.typeMod
+    );
+    const keyMatch = canAdoptCatalogPk
+      ? catalogRel.columns.find(
+          (c) => c.name === wc.name && c.typeOid === wc.typeOid
+        )
+      : undefined;
+    const isKey = canAdoptCatalogPk ? (keyMatch?.isKey ?? false) : wc.isKey;
+    const pkIndex = canAdoptCatalogPk
+      ? isKey
+        ? keyMatch?.pkIndex
+        : undefined
+      : wc.pkIndex;
+
+    if (!fc) {
+      const col: RelationColumn = { ...wc, isKey };
+      if (pkIndex !== undefined) {
+        col.pkIndex = pkIndex;
+      } else {
+        delete col.pkIndex;
+      }
+      return col;
+    }
+
+    const col: RelationColumn = {
+      ...fc,
+      name: wc.name,
+      typeOid: wc.typeOid,
+      typeMod: wc.typeMod,
+      typeName:
+        fc.typeName && fc.typeName !== "text" ? fc.typeName : wc.typeName,
+      dimensions: Math.max(wc.dimensions ?? 0, fc.dimensions ?? 0),
+      isKey,
+    };
+    if (pkIndex !== undefined) {
+      col.pkIndex = pkIndex;
+    } else {
+      delete col.pkIndex;
+    }
+    return col;
+  });
+
+  return {
+    ...walRel,
+    relkind: catalogRel.relkind,
+    parent: catalogRel.parent,
+    children: catalogRel.children,
+    columns,
+  };
 }

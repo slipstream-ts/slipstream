@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
+import { PgOutputTransactionAssembler } from "../src/pg/ingestor.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import {
   isChangeMessage,
@@ -296,5 +297,251 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
       undefined
     );
     assert.equal(rootBeforePubDrop.isInvalidated, true);
+  });
+
+  it("preserves WAL column decoding layout and subsequent onSchemaChange invalidation when catalog reinspection sees newer post-DDL columns during replication lag", async () => {
+    const preDdlColumns = [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+      { name: "removed", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: false },
+      { name: "payload", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: true },
+    ];
+    const postDdlColumns = [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+      { name: "payload", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: true },
+    ];
+
+    let catalogDroppedColumn = false;
+
+    const getRootRel = (): RelationInfo => ({
+      oid: 60000,
+      schema: "public",
+      table: "events",
+      replicaIdentity: "f",
+      relkind: "p",
+      children: [{ schema: "public", table: "events_us", oid: 60001 }],
+      columns: catalogDroppedColumn ? postDdlColumns : preDdlColumns,
+    });
+
+    const getUsRel = (): RelationInfo => ({
+      oid: 60001,
+      schema: "public",
+      table: "events_us",
+      replicaIdentity: "f",
+      relkind: "r",
+      parent: { schema: "public", table: "events", oid: 60000 },
+      columns: catalogDroppedColumn ? postDdlColumns : preDdlColumns,
+    });
+
+    const manager = new ShapeManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          if (def.table === "events") {
+            return { relation: getRootRel(), lsn: 100n, rows: [] };
+          }
+          return { relation: getUsRel(), lsn: 100n, rows: [] };
+        },
+        async getRelationInfoByOid(oid) {
+          if (oid === 60000) return getRootRel();
+          if (oid === 60001) return getUsRel();
+          return null;
+        },
+      },
+    });
+
+    const assembler = new PgOutputTransactionAssembler({
+      onRelation: (rel) => manager.handleObservedRelation(rel),
+      onTransaction: async (tx) => {
+        await manager.applyTransaction(tx);
+      },
+      onSchemaChange: (evt) => manager.handleSchemaChange(evt),
+    });
+
+    const rootShape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "events",
+      replica: "default",
+    });
+    const directUsShape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "events_us",
+      replica: "default",
+    });
+    manager.attachAssembler(assembler);
+
+    const rootOffset0 = rootShape.currentOffset;
+    const usOffset0 = directUsShape.currentOffset;
+
+    // Catalog moves ahead (`ALTER TABLE events DROP COLUMN removed`) while WAL is still replaying pre-DDL frames.
+    catalogDroppedColumn = true;
+
+    // 1. Pre-DDL 3-column Relation frame arrives in WAL, triggering `handleObservedRelation` against the 2-column catalog.
+    await assembler.pushMessage({
+      tag: "relation",
+      relationOid: 60001,
+      namespace: "public",
+      relationName: "events_us",
+      replicaIdentity: "f",
+      columns: [
+        { flags: 1, name: "id", typeOid: 23, typeMod: -1 },
+        { flags: 1, name: "removed", typeOid: 25, typeMod: -1 },
+        { flags: 1, name: "payload", typeOid: 25, typeMod: -1 },
+      ],
+    });
+
+    // Neither shape should be invalidated yet (this WAL frame matches pre-DDL schema),
+    // and the subsequent pre-DDL 3-column tuple must decode `payload` from column 2 (not `removed` from column 1!).
+    assert.equal(rootShape.isInvalidated, false);
+    assert.equal(directUsShape.isInvalidated, false);
+
+    await assembler.pushMessage({
+      tag: "begin",
+      finalLsn: 150n,
+      commitTimestampUs: 1000n,
+      xid: 701,
+    });
+    await assembler.pushMessage({
+      tag: "insert",
+      relationOid: 60001,
+      newTuple: [
+        { kind: "text", value: "10" },
+        { kind: "text", value: "dropped-middle-value" },
+        { kind: "text", value: "actual-payload" },
+      ],
+    });
+    await assembler.pushMessage({
+      tag: "commit",
+      flags: 0,
+      commitLsn: 150n,
+      endLsn: 158n,
+      commitTimestampUs: 1000n,
+    });
+
+    const usChanges = directUsShape
+      .readChunk(usOffset0, 100)!
+      .entries.filter(isChangeMessage);
+    assert.equal(usChanges.length, 1);
+    assert.deepEqual(usChanges[0]!.value, {
+      id: "10",
+      removed: "dropped-middle-value",
+      payload: "actual-payload",
+    });
+
+    const rootChanges = rootShape
+      .readChunk(rootOffset0, 100)!
+      .entries.filter(isChangeMessage);
+    assert.equal(rootChanges.length, 1);
+    assert.deepEqual(rootChanges[0]!.value, {
+      id: "10",
+      removed: "dropped-middle-value",
+      payload: "actual-payload",
+    });
+
+    // 2. When replication crosses the DDL boundary and receives the post-DDL 2-column Relation frame,
+    // `onSchemaChange` must fire and invalidate both `directUsShape` and `rootShape`.
+    await assembler.pushMessage({
+      tag: "relation",
+      relationOid: 60001,
+      namespace: "public",
+      relationName: "events_us",
+      replicaIdentity: "f",
+      columns: [
+        { flags: 1, name: "id", typeOid: 23, typeMod: -1 },
+        { flags: 1, name: "payload", typeOid: 25, typeMod: -1 },
+      ],
+    });
+
+    assert.equal(directUsShape.isInvalidated, true);
+    assert.equal(rootShape.isInvalidated, true);
+
+    // 3. Same guarantee when only `rootShape` exists (child OID 60001 was never snapshot-seeded before its first WAL Relation frame).
+    catalogDroppedColumn = false;
+    const managerRootOnly = new ShapeManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          return { relation: getRootRel(), lsn: 200n, rows: [] };
+        },
+        async getRelationInfoByOid(oid) {
+          if (oid === 60000) return getRootRel();
+          if (oid === 60001) return getUsRel();
+          return null;
+        },
+      },
+    });
+    const assemblerRootOnly = new PgOutputTransactionAssembler({
+      onRelation: (rel) => managerRootOnly.handleObservedRelation(rel),
+      onTransaction: async (tx) => {
+        await managerRootOnly.applyTransaction(tx);
+      },
+      onSchemaChange: (evt) => managerRootOnly.handleSchemaChange(evt),
+    });
+    const rootOnlyShape = await managerRootOnly.getOrCreateShape({
+      schema: "public",
+      table: "events",
+      replica: "default",
+    });
+    managerRootOnly.attachAssembler(assemblerRootOnly);
+    const rootOnlyOffset0 = rootOnlyShape.currentOffset;
+
+    catalogDroppedColumn = true;
+    await assemblerRootOnly.pushMessage({
+      tag: "relation",
+      relationOid: 60001,
+      namespace: "public",
+      relationName: "events_us",
+      replicaIdentity: "f",
+      columns: [
+        { flags: 1, name: "id", typeOid: 23, typeMod: -1 },
+        { flags: 1, name: "removed", typeOid: 25, typeMod: -1 },
+        { flags: 1, name: "payload", typeOid: 25, typeMod: -1 },
+      ],
+    });
+    await assemblerRootOnly.pushMessage({
+      tag: "begin",
+      finalLsn: 250n,
+      commitTimestampUs: 2000n,
+      xid: 702,
+    });
+    await assemblerRootOnly.pushMessage({
+      tag: "insert",
+      relationOid: 60001,
+      newTuple: [
+        { kind: "text", value: "20" },
+        { kind: "text", value: "unseeded-dropped-col" },
+        { kind: "text", value: "unseeded-real-payload" },
+      ],
+    });
+    await assemblerRootOnly.pushMessage({
+      tag: "commit",
+      flags: 0,
+      commitLsn: 250n,
+      endLsn: 258n,
+      commitTimestampUs: 2000n,
+    });
+
+    const rootOnlyChanges = rootOnlyShape
+      .readChunk(rootOnlyOffset0, 100)!
+      .entries.filter(isChangeMessage);
+    assert.equal(rootOnlyChanges.length, 1);
+    assert.equal(rootOnlyChanges[0]!.key, '"public"."events"/"20"');
+    assert.deepEqual(rootOnlyChanges[0]!.value, {
+      id: "20",
+      removed: "unseeded-dropped-col",
+      payload: "unseeded-real-payload",
+    });
+
+    await assemblerRootOnly.pushMessage({
+      tag: "relation",
+      relationOid: 60001,
+      namespace: "public",
+      relationName: "events_us",
+      replicaIdentity: "f",
+      columns: [
+        { flags: 1, name: "id", typeOid: 23, typeMod: -1 },
+        { flags: 1, name: "payload", typeOid: 25, typeMod: -1 },
+      ],
+    });
+    assert.equal(rootOnlyShape.isInvalidated, true);
   });
 });

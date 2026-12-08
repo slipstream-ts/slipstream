@@ -379,7 +379,7 @@ function decodeTupleToRow(
   return { row, unchangedColumns };
 }
 
-function relationsHaveSameShape(a: RelationInfo, b: RelationInfo): boolean {
+export function relationsHaveSameShape(a: RelationInfo, b: RelationInfo): boolean {
   if (
     a.schema !== b.schema ||
     a.table !== b.table ||
