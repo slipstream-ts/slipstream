@@ -13,6 +13,24 @@
 
 const NUMERIC_MIN_SIG_DIGITS = 16;
 const NUMERIC_MAX_DISPLAY_SCALE = 1000;
+/**
+ * Largest exponent read from exponent notation (`1e1000`). Postgres accepts up to 1e131071,
+ * but a constant like `1e100000` takes five characters to write and 42 KB and milliseconds to
+ * build, on every row it is compared with. Postgres prints numeric values as plain digits, so
+ * this only limits constants written in a where clause, and those are rejected when the shape
+ * is created (see `numericExponentOutOfRange`). Digits written out in full are not limited.
+ */
+export const NUMERIC_MAX_INPUT_EXPONENT = 1000;
+/**
+ * Limit on the exponents of all constants of one where clause added together. Without it a
+ * chain like `n * 1e1000 * 1e1000 * ...` builds a number of 100,000 digits for every row
+ * before it reaches the point where Postgres raises an overflow error.
+ */
+export const NUMERIC_MAX_TOTAL_INPUT_EXPONENT = 4000;
+/** Postgres raises "value overflows numeric format" from 10^131072 on. */
+const NUMERIC_MAX_INTEGER_DIGITS = 131072;
+const LOG2_10 = Math.log2(10);
+const SMALL_COEF = 1n << 4096n;
 const DEC_DIGITS = 4; // Postgres stores numeric in base-10000 digits
 
 const NAN = 1;
@@ -88,6 +106,38 @@ function divRoundHalfAway(n: bigint, d: bigint): bigint {
 
 const NUMERIC_TEXT = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 
+/**
+ * The size of the exponent of a number written in exponent notation (1000 for `1e1000` and
+ * for `1e-1000`), 0 for anything else.
+ */
+export function numericExponentMagnitude(text: string): number {
+  if (!text.includes("e") && !text.includes("E")) return 0;
+  const s = text.trim();
+  const m = NUMERIC_TEXT.exec(s.includes("_") ? s.replace(/(\d)_(?=\d)/g, "$1") : s);
+  if (!m || m[5] === undefined) return 0;
+  const exp = Math.abs(Number(m[5]));
+  return Number.isFinite(exp) ? exp : Infinity;
+}
+
+/**
+ * True when `text` is a number in exponent notation whose exponent is beyond what `parse`
+ * reads (NUMERIC_MAX_INPUT_EXPONENT). Such a constant must be refused instead of evaluated.
+ */
+export function numericExponentOutOfRange(text: string): boolean {
+  return numericExponentMagnitude(text) > NUMERIC_MAX_INPUT_EXPONENT;
+}
+
+/**
+ * Whether coef / 10^scale has more digits before the decimal point than a Postgres numeric
+ * can hold. The test is on the bit length, so it is exact to within a factor of two, which is
+ * enough for its purpose: results stop growing where Postgres would raise an error.
+ */
+function overflowsNumeric(coef: bigint, scale: number): boolean {
+  if (coef < SMALL_COEF && coef > -SMALL_COEF) return false;
+  const bits = Math.ceil((NUMERIC_MAX_INTEGER_DIGITS + scale) * LOG2_10);
+  return absBig(coef) >> BigInt(bits) !== 0n;
+}
+
 export class PgNumeric {
   /** 0 = finite, 1 = NaN, 2 = +Infinity, 3 = -Infinity. */
   readonly special: number;
@@ -162,7 +212,7 @@ export class PgNumeric {
     const intPart = m[2] ?? "";
     const fracPart = m[3] ?? m[4] ?? "";
     const exp = m[5] ? Number(m[5]) : 0;
-    if (!Number.isFinite(exp) || Math.abs(exp) > 100000) return null;
+    if (!Number.isFinite(exp) || Math.abs(exp) > NUMERIC_MAX_INPUT_EXPONENT) return null;
     const allDigits = (intPart + fracPart) || "0";
     let scale = fracPart.length - exp;
     let result: PgNumeric;
@@ -340,17 +390,22 @@ export class PgNumeric {
     return this.add(other.neg());
   }
 
-  mul(other: PgNumeric): PgNumeric {
+  /** Null when the product overflows the numeric format (an error in Postgres). */
+  mul(other: PgNumeric): PgNumeric | null {
     if (this.special !== 0 || other.special !== 0) {
       if (this.special === NAN || other.special === NAN) return PgNumeric.NaN;
       const sign = this.sign * other.sign;
       if (sign === 0) return PgNumeric.NaN; // Infinity * 0
       return sign > 0 ? PgNumeric.Infinity : PgNumeric.NegativeInfinity;
     }
-    return PgNumeric.of(this.coef * other.coef, this.scale + other.scale);
+    const product = PgNumeric.of(this.coef * other.coef, this.scale + other.scale);
+    return overflowsNumeric(product.coef, product.scale) ? null : product;
   }
 
-  /** Division with Postgres' result scale. Null for division by zero (an error in Postgres). */
+  /**
+   * Division with Postgres' result scale. Null for division by zero or a quotient that
+   * overflows the numeric format (errors in Postgres).
+   */
   div(other: PgNumeric): PgNumeric | null {
     if (this.special === NAN || other.special === NAN) return PgNumeric.NaN;
     if (other.special === 0 && other.coef === 0n) return null;
@@ -367,7 +422,8 @@ export class PgNumeric {
       n = -n;
       d = -d;
     }
-    return new PgNumeric(0, divRoundHalfAway(n, d), rscale);
+    const quotient = divRoundHalfAway(n, d);
+    return overflowsNumeric(quotient, rscale) ? null : new PgNumeric(0, quotient, rscale);
   }
 
   /** Remainder of truncating division (`%`). Null for modulo by zero. */
@@ -407,14 +463,44 @@ function baseNbaseHead(v: PgNumeric): { weight: number; first: bigint } {
   return { weight, first };
 }
 
+const LOG10_2 = Math.log10(2);
+const FLOAT_RANGE = 1n << 1000n;
+const BIG_COEF = 1n << 256n;
+
+/** log10 of a positive bigint to within 1e-9, in time linear in its size. */
+function approxLog10(abs: bigint): number {
+  if (abs < FLOAT_RANGE) return Math.log10(Number(abs));
+  const hex = abs.toString(16);
+  // The first 13 hex digits fit a double exactly; the rest only contribute their count.
+  return Math.log10(parseInt(hex.slice(0, 13), 16)) + (hex.length - 13) * 4 * LOG10_2;
+}
+
 /** Port of Postgres' `select_div_scale` (src/backend/utils/adt/numeric.c). */
 function selectDivScale(a: PgNumeric, b: PgNumeric): number {
+  const minScale = Math.max(a.scale, b.scale, 0);
+  const absA = absBig(a.coef);
+  const absB = absBig(b.coef);
+  if ((absA >= BIG_COEF || absB >= BIG_COEF) && absA !== 0n && absB !== 0n) {
+    // Finding the exact leading digits of a number of thousands of digits costs more than the
+    // division itself, and a chain of divisions would pay it at every step. The scale only
+    // depends on them while the quotient is of moderate size. With D = log10(|a / b|), the
+    // quotient's weight is within (D/4 - 2, D/4 + 1), so 16 - 4 * weight is within
+    // (12 - D, 24 - D); the comparisons leave 1 to spare for the error of the estimate.
+    if (absB < FLOAT_RANGE) {
+      // A huge number over an ordinary one, as in a chain of divisions: one shift settles it.
+      // |a| >= 2^bits means log10(|a / b|) >= 25 - minScale + log10(2).
+      const bits = Math.ceil((Math.log10(Number(absB)) + 25 - minScale + a.scale - b.scale) * LOG2_10 + 1);
+      if (bits <= 0 || absA >> BigInt(bits) !== 0n) return Math.min(minScale, NUMERIC_MAX_DISPLAY_SCALE);
+    }
+    const d = approxLog10(absA) - a.scale - (approxLog10(absB) - b.scale);
+    if (25 - d <= minScale) return Math.min(minScale, NUMERIC_MAX_DISPLAY_SCALE);
+    if (11 - d >= NUMERIC_MAX_DISPLAY_SCALE) return NUMERIC_MAX_DISPLAY_SCALE;
+  }
   const h1 = baseNbaseHead(a);
   const h2 = baseNbaseHead(b);
   let qweight = h1.weight - h2.weight;
   if (h1.first <= h2.first) qweight--;
-  let rscale = NUMERIC_MIN_SIG_DIGITS - qweight * DEC_DIGITS;
-  rscale = Math.max(rscale, a.scale, b.scale, 0);
+  const rscale = Math.max(NUMERIC_MIN_SIG_DIGITS - qweight * DEC_DIGITS, minScale);
   return Math.min(rscale, NUMERIC_MAX_DISPLAY_SCALE);
 }
 
@@ -455,6 +541,69 @@ export function parsePgFloat(text: string): number | null {
   return Number.isFinite(n) ? n : null; // overflow is an error in Postgres
 }
 
+const FLOAT_PARTS = /^[+-]?(\d*)\.?(\d*)(?:[eE]([+-]?\d+))?$/;
+
+/** The magnitude of a number in float input syntax as coef * 10^exp10, or null. */
+export function floatTextParts(text: string): { coef: bigint; exp10: number } | null {
+  const m = FLOAT_PARTS.exec(text.trim());
+  if (!m || (m[1] === "" && m[2] === "")) return null;
+  return { coef: BigInt(m[1]! + m[2]!), exp10: Number(m[3] ?? 0) - m[2]!.length };
+}
+
+const f32 = new Float32Array(1);
+const u32 = new Uint32Array(f32.buffer);
+const FLOAT4_MAX = 3.4028234663852886e38;
+const FLOAT4_MIN = 1.401298464324817e-45;
+const FLOAT4_OVERFLOW = 2 ** 128;
+
+/** Sign of coef * 10^exp10 - d, for coef >= 0 and a finite d > 0. */
+function compareDecimalToDouble(coef: bigint, exp10: number, d: number): number {
+  f64.setFloat64(0, d);
+  const hi = f64.getUint32(0);
+  const biased = hi >>> 20;
+  let mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(f64.getUint32(4));
+  let exp2 = -1074;
+  if (biased !== 0) {
+    mant |= 1n << 52n;
+    exp2 = biased - 1075;
+  }
+  // coef * 10^exp10 against mant * 2^exp2, with the negative powers moved across
+  const left = (exp10 > 0 ? coef * pow10(exp10) : coef) << BigInt(exp2 < 0 ? -exp2 : 0);
+  const right = (exp10 < 0 ? mant * pow10(-exp10) : mant) << BigInt(exp2 > 0 ? exp2 : 0);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Rounds an exact value to a float4 in one step, as Postgres' float4 input (strtof) does.
+ * `d` is the value rounded to a double, `exact` gives its magnitude as coef * 10^exp10.
+ *
+ * Math.fround(d) alone rounds twice, which goes wrong when the first rounding lands exactly
+ * half-way between two float4 values: '7.038531e-26' is just below such a point, its double is
+ * the point itself, and fround then takes the even neighbour above instead of the one below.
+ * Every other double is on the same side of the half-way point as the exact value.
+ */
+export function roundToFloat4(d: number, exact: () => { coef: bigint; exp10: number } | null): number {
+  const f = Math.fround(d);
+  if (f === d || !Number.isFinite(d)) return f;
+  // The float4 on the other side of d, with 2^128 standing in for the overflow to infinity.
+  const near = Number.isFinite(f) ? f : f > 0 ? FLOAT4_OVERFLOW : -FLOAT4_OVERFLOW;
+  let far: number;
+  if (!Number.isFinite(f)) far = f > 0 ? FLOAT4_MAX : -FLOAT4_MAX;
+  else if (f === 0) far = d > 0 ? FLOAT4_MIN : -FLOAT4_MIN;
+  else {
+    f32[0] = f;
+    u32[0] = u32[0]! + ((d > f) === (f > 0) ? 1 : -1);
+    far = f32[0]!;
+  }
+  if ((near + far) / 2 !== d) return f;
+  const parts = exact();
+  if (parts === null) return f;
+  const side = compareDecimalToDouble(parts.coef, parts.exp10, Math.abs(d));
+  if (side === 0) return f; // a real tie: round to even, as fround did
+  const nearIsSmaller = Math.abs(near) < Math.abs(far);
+  return Math.fround((side < 0) === nearIsSmaller ? near : far);
+}
+
 /** Postgres float comparison: NaN equals NaN and sorts above everything; -0 = 0. */
 export function compareFloat(a: number, b: number): number {
   if (a < b) return -1;
@@ -472,6 +621,82 @@ export function roundHalfEven(v: number): number {
   return Math.abs(v % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r;
 }
 
+/** A positive double as mant * 2^exp2. */
+function decomposeDouble(d: number): { mant: bigint; exp2: number } {
+  f64.setFloat64(0, d);
+  const hi = f64.getUint32(0);
+  const biased = hi >>> 20;
+  const mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(f64.getUint32(4));
+  return biased === 0 ? { mant, exp2: -1074 } : { mant: mant | (1n << 52n), exp2: biased - 1075 };
+}
+
+/**
+ * The digits Postgres prints for a positive float (its Ryu-based output): the fewest digits
+ * that read back as the same value, and of those the closest to it, an exact tie going to the
+ * even digit. A decimal exactly half-way to a neighbouring float is never used, although it
+ * would read back by round-half-even: 1e23 prints as 9.999999999999999e+22, and the real
+ * 127874944 needs all nine digits. Returns the digits and the exponent of the first one.
+ */
+function shortestDecimal(v: number, float4: boolean): { digits: string; exp: number } {
+  let prev: number;
+  let next: number;
+  if (float4) {
+    f32[0] = v;
+    const bits = u32[0]!;
+    u32[0] = bits - 1;
+    prev = f32[0]!;
+    u32[0] = bits + 1;
+    next = Number.isFinite(f32[0]!) ? f32[0]! : v + (v - prev);
+  } else {
+    f64.setFloat64(0, v);
+    const bits = f64.getBigUint64(0);
+    f64.setBigUint64(0, bits - 1n);
+    prev = f64.getFloat64(0);
+    f64.setBigUint64(0, bits + 1n);
+    next = f64.getFloat64(0);
+  }
+  const dv = decomposeDouble(v);
+  const dp = prev === 0 ? { mant: 0n, exp2: dv.exp2 } : decomposeDouble(prev);
+  const base = Math.min(dv.exp2, dp.exp2);
+  const xv = dv.mant << BigInt(dv.exp2 - base);
+  const xp = dp.mant << BigInt(dp.exp2 - base);
+  // The step up is never smaller than the step down, and equals it except at a power of two.
+  // (Past the largest double there is no next one: the same step again.)
+  const dn = Number.isFinite(next) ? decomposeDouble(next) : null;
+  const xn = dn ? dn.mant << BigInt(dn.exp2 - base) : xv + (xv - xp);
+  // Bounds of the values that read back as v, in units of 2^(base - 1).
+  const low = xp + xv;
+  const high = xv + xn;
+  const unit2 = base - 1;
+
+  // v in full: N / 10^frac
+  const frac = dv.exp2 < 0 ? -dv.exp2 : 0;
+  const all = (dv.exp2 < 0 ? dv.mant * 5n ** BigInt(frac) : dv.mant << BigInt(dv.exp2)).toString();
+  const inside = (c: bigint, exp10: number): boolean => {
+    // low * 2^unit2 < c * 10^exp10 < high * 2^unit2
+    const left = (exp10 > 0 ? c * pow10(exp10) : c) << BigInt(unit2 < 0 ? -unit2 : 0);
+    const scale = exp10 < 0 ? pow10(-exp10) : 1n;
+    const shift = BigInt(unit2 > 0 ? unit2 : 0);
+    return left > (low * scale) << shift && left < (high * scale) << shift;
+  };
+  for (let p = 1; p < all.length; p++) {
+    const down = BigInt(all.slice(0, p));
+    const rest = all.slice(p);
+    const exp10 = rest.length - frac;
+    const half = rest.charCodeAt(0) - 53; // against '5'
+    const tie = half === 0 && /^50*$/.test(rest);
+    const roundUp = half > 0 || (half === 0 && (!tie || down % 2n === 1n));
+    for (const c of roundUp ? [down + 1n, down] : [down, down + 1n]) {
+      if (c !== 0n && inside(c, exp10)) {
+        const text = c.toString().replace(/0+$/, "");
+        return { digits: text, exp: c.toString().length - 1 + exp10 };
+      }
+    }
+  }
+  const text = all.replace(/0+$/, "");
+  return { digits: text, exp: all.length - 1 - frac };
+}
+
 /**
  * Postgres float8/float4 text output (shortest round-trip digits; fixed notation for decimal
  * exponents in [-4, 15) for float8 and [-4, 6) for float4, else `1e+15` style).
@@ -481,20 +706,18 @@ export function formatPgFloat(v: number, float4 = false): string {
   if (v === Number.POSITIVE_INFINITY) return "Infinity";
   if (v === Number.NEGATIVE_INFINITY) return "-Infinity";
   if (v === 0) return Object.is(v, -0) ? "-0" : "0";
-  let sci: string;
-  if (float4) {
-    sci = "";
-    for (let p = 1; p <= 9; p++) {
-      sci = v.toExponential(p - 1);
-      if (Math.fround(Number(sci)) === v) break;
-    }
+  const neg = v < 0;
+  let digits: string;
+  let exp: number;
+  if (float4 || Math.abs(v) >= 2 ** 52) {
+    ({ digits, exp } = shortestDecimal(Math.abs(v), float4));
   } else {
-    sci = v.toExponential();
+    // Below 2^52 no decimal of 17 digits or fewer sits exactly between two doubles, and then
+    // JavaScript's shortest digits are the ones Postgres prints.
+    const [mant, expStr] = Math.abs(v).toExponential().split("e");
+    digits = mant!.replace(".", "");
+    exp = Number(expStr);
   }
-  const [mant, expStr] = sci.split("e");
-  const exp = Number(expStr);
-  const neg = mant!.startsWith("-");
-  const digits = mant!.replace("-", "").replace(".", "");
   const hi = float4 ? 6 : 15;
   let out: string;
   if (exp >= -4 && exp < hi) {

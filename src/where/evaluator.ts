@@ -23,9 +23,10 @@ import {
   canonicalRoutingKey,
   castArrayTyped,
   readUnknownArray,
-  canonicalNumberKey,
-  subqueryKeyDomain,
-  type SubqueryKeyDomain,
+  subqueryDependencyKey,
+  subqueryKeyPlans,
+  subqueryNumberKey,
+  type SubqueryKeyPlan,
   rowFieldDomains,
   rowFieldArrayElems,
   rowFieldEnums,
@@ -133,10 +134,13 @@ function subqueryKeyMatches(
   colMap: Map<string, RelationColumn> | undefined,
   subquery?: SubquerySpec
 ): boolean {
-  const depTypes = subquery?.hasCasts ? undefined : subquery?.columnTypes;
-  if (depTypes && depTypes.length === vals.length && depTypes.every((t) => t !== undefined)) {
-    return typedSubqueryKeyMatches(set, vals, nodes, colMap, depTypes as string[]);
-  }
+  const exprTypes = nodes.map((node) => nodeInfo(node, colMap).type);
+  // A cast whose target was not recorded can't be followed: match by text forms below.
+  const castsKnown = !subquery?.hasCasts || subquery.columnCasts !== undefined;
+  const plans = castsKnown
+    ? subqueryKeyPlans(exprTypes, subquery?.columnTypes, subquery?.columnCasts, PG_CAST_ALIASES)
+    : undefined;
+  if (plans) return typedSubqueryKeyMatches(set, vals, exprTypes, plans);
   if (set.has(encodeSubqueryTupleKey(vals))) return true;
   const options = vals.map((v, i) => subqueryKeyForms(v, nodes[i]!, colMap));
   if (options.every((o) => o.length === 1)) return false;
@@ -158,29 +162,26 @@ function subqueryKeyMatches(
 /**
  * Membership with the dependency column types known: both sides are brought to the type
  * Postgres compares them in. A real 1e-05 is not the float8 1e-05 although both print the
- * same, and numeric 1.5 is 1.50.
+ * same, and numeric 1.5 is 1.50. A cast on the SELECT target is applied to the dependency
+ * value first: `f IN (SELECT r::float8 ...)` compares f with the widened real.
  */
 function typedSubqueryKeyMatches(
   set: ReadonlySet<string>,
   vals: unknown[],
-  nodes: WhereAst[],
-  colMap: Map<string, RelationColumn> | undefined,
-  depTypeNames: string[]
+  exprTypes: SqlType[],
+  plans: SubqueryKeyPlan[]
 ): boolean {
-  const depTypes = depTypeNames.map((t) => sqlTypeOfPgType(t));
-  const exprTypes = nodes.map((node) => nodeInfo(node, colMap).type);
-  const domains = depTypes.map((dep, i) => subqueryKeyDomain(exprTypes[i]!, dep));
-  if (domains.every((d) => d === undefined)) return set.has(encodeSubqueryTupleKey(vals));
+  if (plans.every((p) => p.domain === undefined)) return set.has(encodeSubqueryTupleKey(vals));
   const parts = vals.map((v, i) => {
-    const domain = domains[i];
-    if (domain === undefined) return namespaceSubqueryScalar(v);
-    // An untyped value takes the dependency column's type.
-    const from = exprTypes[i] === "unknown" ? depTypes[i]! : exprTypes[i]!;
-    const key = canonicalNumberKey(domain, v, from);
+    const plan = plans[i]!;
+    if (plan.domain === undefined) return namespaceSubqueryScalar(v);
+    // An untyped value takes the type it is compared with.
+    const from = exprTypes[i] === "unknown" ? plan.castType ?? plan.colType : exprTypes[i]!;
+    const key = subqueryNumberKey(plan.domain, v, from);
     return key === null ? namespaceSubqueryScalar(v) : `v:${key}`;
   });
   const key = parts.length === 1 ? parts[0]! : JSON.stringify(parts);
-  return normalizedKeySet(set, domains, depTypes).has(key);
+  return normalizedKeySet(set, plans).has(key);
 }
 
 const normalizedKeySets = new WeakMap<
@@ -192,12 +193,10 @@ const normalizedKeySets = new WeakMap<
  * The dependency keys with each number brought to its comparison domain, built once per
  * dependency set (the sets are replaced, not mutated, when a dependency changes).
  */
-function normalizedKeySet(
-  set: ReadonlySet<string>,
-  domains: (SubqueryKeyDomain | undefined)[],
-  depTypes: SqlType[]
-): Set<string> {
-  const signature = domains.map((d, i) => (d ? `${d}:${depTypes[i]}` : "")).join("|");
+function normalizedKeySet(set: ReadonlySet<string>, plans: SubqueryKeyPlan[]): Set<string> {
+  const signature = plans
+    .map((p) => (p.domain ? `${p.domain}:${p.colType}${p.castType ? `>${p.castType}` : ""}` : ""))
+    .join("|");
   let bySignature = normalizedKeySets.get(set);
   if (!bySignature) {
     bySignature = new Map();
@@ -206,14 +205,14 @@ function normalizedKeySet(
   const cached = bySignature.get(signature);
   if (cached && cached.size === set.size) return cached.keys;
   const normalize = (part: unknown, i: number): unknown => {
-    const domain = domains[i];
-    if (domain === undefined || typeof part !== "string" || !part.startsWith("v:")) return part;
-    const key = canonicalNumberKey(domain, part.slice(2), depTypes[i]!);
+    const plan = plans[i]!;
+    if (plan.domain === undefined || typeof part !== "string" || !part.startsWith("v:")) return part;
+    const key = subqueryDependencyKey(plan, part.slice(2));
     return key === null ? part : `v:${key}`;
   };
   const keys = new Set<string>();
   for (const key of set) {
-    if (domains.length === 1) {
+    if (plans.length === 1) {
       keys.add(normalize(key, 0) as string);
       continue;
     }
@@ -224,7 +223,7 @@ function normalizedKeySet(
       parts = null;
     }
     keys.add(
-      Array.isArray(parts) && parts.length === domains.length
+      Array.isArray(parts) && parts.length === plans.length
         ? JSON.stringify(parts.map(normalize))
         : key
     );
@@ -458,7 +457,7 @@ function buildWhereFilter(
       return cachedEqualities;
     },
     collationProblems(relation: RelationInfo): string[] {
-      return findCollationProblems(ast, relation);
+      return findCollationProblems(ast, relation, (index) => resolveParam(params, index));
     },
     typeProblems(relation: RelationInfo, options?: { restored?: boolean }): string[] {
       return findTypeProblems(ast, relation, options);
@@ -701,9 +700,19 @@ function evalExpr(
     }
 
     case "cast": {
+      const pgType = PG_CAST_ALIASES[ast.targetType] ?? ast.targetType;
+      // `$1::numeric` and `'1.5'::numeric` do not depend on the row: read the number once per
+      // filter (the tree and its parameters belong to one compiled filter).
+      const constantNumeric =
+        !ast.isArray &&
+        (ast.expr.kind === "param" || ast.expr.kind === "literal") &&
+        sqlTypeOfPgType(pgType) === "numeric";
+      if (constantNumeric) {
+        const cached = constantNumericCasts.get(ast);
+        if (cached !== undefined) return cached;
+      }
       const inner = evalExpr(ast.expr, row, params, colMap, subqueryValues);
       if (inner === null || inner === undefined) return null;
-      const pgType = PG_CAST_ALIASES[ast.targetType] ?? ast.targetType;
       if (!ast.isArray && Array.isArray(inner) && sqlTypeOfPgType(pgType) === "text") {
         return pgArrayText(inner, arrayElementInfo(ast.expr, colMap).type);
       }
@@ -717,7 +726,10 @@ function evalExpr(
             target,
             castInfo.enumType
           );
-          if (typed !== undefined) return typed;
+          if (typed !== undefined) {
+            if (constantNumeric && typed instanceof PgNumeric) constantNumericCasts.set(ast, typed);
+            return typed;
+          }
         }
       }
       return ast.isArray
@@ -736,7 +748,13 @@ function evalExpr(
       if (typeof v === "bigint") return ast.op === "-" ? -v : v;
       const num = typeof v === "string" ? toFloatValue(v) : Number(v);
       if (num === null) return null;
-      return ast.op === "-" ? -num : num;
+      if (ast.op !== "-") return num;
+      if (num === 0) {
+        // Only floats have a negative zero: -i is 0 for an integer 0, and prints as "0".
+        const type = nodeInfo(ast.expr, colMap).type;
+        return type === "float8" || type === "float4" ? -num : 0;
+      }
+      return -num;
     }
 
     case "is": {
@@ -760,7 +778,8 @@ function evalExpr(
       let same: boolean;
       const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
       if (rowDomains && Array.isArray(l) && Array.isArray(r)) {
-        same = rowsNotDistinct(l, r, rowDomains, rowFieldArrayElems(ast.left, ast.right, colMap));
+        const [lf, rf] = readRowArrayFields(l, r, ast.left, ast.right, colMap);
+        same = rowsNotDistinct(lf, rf, rowDomains, rowFieldArrayElems(ast.left, ast.right, colMap));
       } else if (lNull && rNull) {
         same = true;
       } else if (lNull || rNull) {
@@ -816,11 +835,12 @@ function evalExpr(
         const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
         if (rowDomains) {
           const rowElems = rowFieldArrayElems(ast.left, ast.right, colMap);
+          const [lf, rf] = readRowArrayFields(l, r, ast.left, ast.right, colMap);
           switch (ast.op) {
             case "=":
-              return rowEquals(l, r, rowDomains, rowElems);
+              return rowEquals(lf, rf, rowDomains, rowElems);
             case "!=": {
-              const eq = rowEquals(l, r, rowDomains, rowElems);
+              const eq = rowEquals(lf, rf, rowDomains, rowElems);
               return eq === null ? null : !eq;
             }
             case "<":
@@ -829,8 +849,8 @@ function evalExpr(
             case ">=":
               return rowOrder(
                 ast.op,
-                l,
-                r,
+                lf,
+                rf,
                 rowDomains,
                 rowFieldSqlArrays(ast.left, ast.right, colMap),
                 rowFieldEnums(ast.left, ast.right, colMap),
@@ -920,9 +940,10 @@ function evalExpr(
         const rowDomains = rowFieldDomains(ast.expr, ast.list[idx]!, colMap);
         if (rowDomains && Array.isArray(leftVal) && Array.isArray(itemVal)) {
           // (a, b) IN ((1, 2)) is a row comparison: a NULL field makes it unknown.
+          const [lf, rf] = readRowArrayFields(leftVal, itemVal, ast.expr, ast.list[idx]!, colMap);
           const eq = rowEquals(
-            leftVal,
-            itemVal,
+            lf,
+            rf,
             rowDomains,
             rowFieldArrayElems(ast.expr, ast.list[idx]!, colMap)
           );
@@ -978,42 +999,23 @@ function evalExpr(
       const low = asArrayOf(evalExpr(ast.low, row, params, colMap, subqueryValues), btwElem);
       const high = asArrayOf(evalExpr(ast.high, row, params, colMap, subqueryValues), btwElem);
 
-      // (a, b) BETWEEN (1, 2) AND (3, 4) is two row comparisons, each of them three-valued.
-      const lowDomains = rowFieldDomains(ast.expr, ast.low, colMap);
-      const highDomains = rowFieldDomains(ast.expr, ast.high, colMap);
-      const geLow =
-        v === null || v === undefined || low === null || low === undefined
-          ? null
-          : lowDomains && Array.isArray(v) && Array.isArray(low)
-            ? rowOrder(
-                ">=",
-                v,
-                low,
-                lowDomains,
-                rowFieldSqlArrays(ast.expr, ast.low, colMap),
-                rowFieldEnums(ast.expr, ast.low, colMap),
-                rowFieldArrayElems(ast.expr, ast.low, colMap)
-              )
-            : sqlCompareIn(btwInfo.domain, v, low, btwElem !== undefined, btwEnum, btwElem) >= 0;
-      const leHigh =
-        v === null || v === undefined || high === null || high === undefined
-          ? null
-          : highDomains && Array.isArray(v) && Array.isArray(high)
-            ? rowOrder(
-                "<=",
-                v,
-                high,
-                highDomains,
-                rowFieldSqlArrays(ast.expr, ast.high, colMap),
-                rowFieldEnums(ast.expr, ast.high, colMap),
-                rowFieldArrayElems(ast.expr, ast.high, colMap)
-              )
-            : sqlCompareIn(btwInfo.domainHigh, v, high, btwElem !== undefined, btwEnum, btwElem) <= 0;
-
-      let res: boolean | null;
-      if (geLow === false || leHigh === false) res = false;
-      else if (geLow === true && leHigh === true) res = true;
-      else res = null;
+      // Each bound is compared in its own domain, as Postgres resolves `x >= low` and
+      // `x <= high` separately. (a, b) BETWEEN (1, 2) AND (3, 4) is two row comparisons.
+      const bound = (op: ">=" | "<=", b: unknown, node: WhereAst, domain: SqlType | undefined) =>
+        compareToBound(op, v, b, ast.expr, node, domain, btwElem !== undefined, colMap, btwEnum, btwElem);
+      let res = sqlAnd(
+        bound(">=", low, ast.low, btwInfo.domain),
+        bound("<=", high, ast.high, btwInfo.domainHigh)
+      );
+      if (ast.symmetric && res !== true) {
+        // BETWEEN SYMMETRIC: (x BETWEEN low AND high) OR (x BETWEEN high AND low), with x and
+        // the bounds evaluated once.
+        const swapped = sqlAnd(
+          bound(">=", high, ast.high, btwInfo.domainHigh),
+          bound("<=", low, ast.low, btwInfo.domain)
+        );
+        res = swapped === true ? true : res === null || swapped === null ? null : false;
+      }
 
       if (res === null) return null;
       return ast.not ? !res : res;
@@ -1322,6 +1324,45 @@ function rowOrder(
   return op === "<=" || op === ">=";
 }
 
+/** Three-valued AND. */
+function sqlAnd(a: boolean | null, b: boolean | null): boolean | null {
+  if (a === false || b === false) return false;
+  return a === true && b === true ? true : null;
+}
+
+/** One half of a BETWEEN: `v >= bound` or `v <= bound`, unknown when either is NULL. */
+function compareToBound(
+  op: ">=" | "<=",
+  v: unknown,
+  bound: unknown,
+  exprNode: WhereAst,
+  boundNode: WhereAst,
+  domain: SqlType | undefined,
+  sqlArrays: boolean,
+  colMap: Map<string, RelationColumn> | undefined,
+  enumType?: PgEnumType,
+  arrayElem?: SqlType
+): boolean | null {
+  if (v === null || v === undefined || bound === null || bound === undefined) return null;
+  if (Array.isArray(v) && Array.isArray(bound)) {
+    const rowDomains = rowFieldDomains(exprNode, boundNode, colMap);
+    if (rowDomains) {
+      const [lf, rf] = readRowArrayFields(v, bound, exprNode, boundNode, colMap);
+      return rowOrder(
+        op,
+        lf,
+        rf,
+        rowDomains,
+        rowFieldSqlArrays(exprNode, boundNode, colMap),
+        rowFieldEnums(exprNode, boundNode, colMap),
+        rowFieldArrayElems(exprNode, boundNode, colMap)
+      );
+    }
+  }
+  const c = sqlCompareIn(domain, v, bound, sqlArrays, enumType, arrayElem);
+  return op === ">=" ? c >= 0 : c <= 0;
+}
+
 /** Per field of two row constructors: is either side a SQL array (see `sqlCompareIn`)? */
 function rowFieldSqlArrays(
   left: WhereAst,
@@ -1332,6 +1373,25 @@ function rowFieldSqlArrays(
   return left.elements.map(
     (el, i) => isArrayNode(el, colMap) || isArrayNode(right.elements[i]!, colMap)
   );
+}
+
+/**
+ * Fields of two rows with untyped array constants read as the array type of the field they are
+ * compared with (see `asArrayOf`). The rows are returned as they are when no field is an array.
+ */
+function readRowArrayFields(
+  l: unknown[],
+  r: unknown[],
+  left: WhereAst,
+  right: WhereAst,
+  colMap: Map<string, RelationColumn> | undefined
+): [unknown[], unknown[]] {
+  const elems = rowFieldArrayElems(left, right, colMap);
+  if (!elems) return [l, r];
+  return [
+    l.map((v, i) => asArrayOf(v, elems[i]?.type)),
+    r.map((v, i) => asArrayOf(v, elems[i]?.type)),
+  ];
 }
 
 /** `(a, b) IS NOT DISTINCT FROM (c, d)`: every pair is both NULL or equal. */
@@ -1465,6 +1525,8 @@ function isNumberDomain(domain: SqlType | undefined): boolean {
 }
 
 const numericLiteralCache = new WeakMap<WhereAst, PgNumeric | string>();
+/** Results of casting a constant or parameter to numeric, by cast node. */
+const constantNumericCasts = new WeakMap<WhereAst, PgNumeric>();
 
 function numericLiteral(ast: Extract<WhereAst, { kind: "literal" }>): unknown {
   let v = numericLiteralCache.get(ast);

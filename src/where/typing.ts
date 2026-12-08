@@ -15,16 +15,22 @@
 
 import type { PgCollationInfo, RelationColumn, RelationInfo } from "../types.ts";
 import {
+  NUMERIC_MAX_INPUT_EXPONENT,
+  NUMERIC_MAX_TOTAL_INPUT_EXPONENT,
   PgNumeric,
   asciiLower,
   asciiUpper,
   compareCodePoints,
   compareFloat,
+  floatTextParts,
   formatPgFloat,
   normalizeInt,
+  numericExponentMagnitude,
+  numericExponentOutOfRange,
   parsePgFloat,
   parsePgInteger,
   roundHalfEven,
+  roundToFloat4,
 } from "./numeric.ts";
 import { pgJsonbEquals } from "./jsonb.ts";
 import type { WhereAst } from "./parser.ts";
@@ -272,7 +278,9 @@ const rowFieldElemCache = new WeakMap<WhereAst, WeakMap<WhereAst, (ArrayElemInfo
 /**
  * For a row comparison, the element type of each field pair that compares arrays:
  * `(ivs, id) = ('{PT24H}', 1)` compares two interval[] values in its first field, as
- * `ivs = '{PT24H}'` does. Undefined when no field is an array.
+ * `ivs = '{PT24H}'` does. An untyped constant in the other field is read as
+ * that array type, as it is in a comparison of its own (`(rs, i) = ('{0.1}', 1)` on a real[]
+ * column). Undefined when no field is an array.
  */
 export function rowFieldArrayElems(
   left: WhereAst,
@@ -296,6 +304,84 @@ export function rowFieldArrayElems(
 }
 
 export type SubqueryKeyDomain = "numeric" | "float8" | "float4";
+
+/**
+ * How one column of `expr IN (SELECT column[::cast] ...)` is matched: the dependency keeps the
+ * raw text of `column` (of type `colType`); the value compared is that column cast to
+ * `castType` when the SELECT target has a cast; `domain` is the type the two sides are
+ * compared in, undefined when the raw texts can be compared as they are.
+ */
+export interface SubqueryKeyPlan {
+  domain: SubqueryKeyDomain | "int" | undefined;
+  colType: SqlType;
+  castType?: SqlType;
+}
+
+/**
+ * The plan for each column, or undefined when the dependency column types are not known or a
+ * cast is not one between number types (those keep the older matching by text forms).
+ */
+export function subqueryKeyPlans(
+  exprTypes: SqlType[],
+  columnTypes: (string | undefined)[] | undefined,
+  columnCasts: (string | undefined)[] | undefined,
+  castAliases: Record<string, string>
+): SubqueryKeyPlan[] | undefined {
+  if (!columnTypes || columnTypes.length !== exprTypes.length) return undefined;
+  const plans: SubqueryKeyPlan[] = [];
+  for (let i = 0; i < exprTypes.length; i++) {
+    const name = columnTypes[i];
+    if (name === undefined) return undefined;
+    const colType = sqlTypeOfPgType(name);
+    const exprType = exprTypes[i]!;
+    const cast = columnCasts?.[i];
+    if (cast === undefined) {
+      plans.push({ domain: subqueryKeyDomain(exprType, colType), colType });
+      continue;
+    }
+    const castType = sqlTypeOfPgType(castAliases[cast] ?? cast);
+    if (!isNumberFamily(castType) || !isNumberFamily(colType)) return undefined;
+    if (exprType !== "unknown" && !isNumberFamily(exprType)) return undefined;
+    const domain = commonType(exprType === "unknown" ? castType : exprType, castType);
+    plans.push({ domain: domain as SubqueryKeyPlan["domain"], colType, castType });
+  }
+  return plans;
+}
+
+/** One text per number in `domain`: see `canonicalNumberKey`; integers by their digits. */
+export function subqueryNumberKey(
+  domain: SubqueryKeyDomain | "int",
+  v: unknown,
+  from: SqlType
+): string | null {
+  if (domain !== "int") return canonicalNumberKey(domain, v, from);
+  const n = toIntValue(v);
+  return n === null ? null : String(n);
+}
+
+/**
+ * The key of a dependency value for `plan`, from the raw text the dependency holds: read in the
+ * column's type, cast as the SELECT target says, and brought to the comparison domain.
+ */
+export function subqueryDependencyKey(plan: SubqueryKeyPlan, raw: string): string | null {
+  if (plan.domain === undefined) return null;
+  if (plan.castType === undefined) return subqueryNumberKey(plan.domain, raw, plan.colType);
+  let value: unknown;
+  switch (plan.colType) {
+    case "int":
+      value = toIntValue(raw);
+      break;
+    case "numeric":
+      value = toNumericValue(raw);
+      break;
+    default:
+      value = toFloatValue(raw, plan.colType === "float4");
+  }
+  if (value === null) return null;
+  const cast = castTyped(value, plan.colType, plan.castType);
+  if (cast === null || cast === undefined) return null;
+  return subqueryNumberKey(plan.domain, cast, plan.castType);
+}
 
 /**
  * The type `expr IN (SELECT column ...)` compares its two sides in, when that is a number type
@@ -701,8 +787,8 @@ export function readTypedColumn(
     return toNumericLoose(raw);
   }
   if (meta.typeName === "float4") {
-    if (dims > 0) return mapArray(coerce(raw, "float4", dims), fround);
-    return fround(coerce(raw, "float4", 0));
+    if (dims > 0) return mapArray(coerce(raw, "text", dims), (el) => readReal(el, coerce));
+    return readReal(raw, coerce);
   }
   if (meta.typeName === "json" || meta.typeName === "jsonb") {
     // Kept as the text Postgres printed: `j::text` must give exactly that. jsonb equality and
@@ -711,6 +797,18 @@ export function readTypedColumn(
     return typeof raw === "string" ? raw : JSON.stringify(raw);
   }
   return coerce(raw, meta.typeName, dims);
+}
+
+/**
+ * A real from the text Postgres prints for it. The text is the shortest that identifies the
+ * float4, not the float8, so it has to be rounded to float4 directly (see `roundToFloat4`).
+ */
+function readReal(raw: unknown, coerce: (raw: unknown, typeName: string, dims: number) => unknown): unknown {
+  if (typeof raw === "string") {
+    const f = toFloatValue(raw, true);
+    if (f !== null) return f;
+  }
+  return fround(coerce(raw, "float4", 0));
 }
 
 /**
@@ -736,10 +834,15 @@ export function castArrayTyped(
     });
   }
   if (target === "numeric") return mapArray(coerce(v, "text", 1), toNumericLoose);
-  if (target === "float4" || target === "float8") {
-    const f4 = target === "float4";
+  if (target === "float4") {
+    // from the element text, so that each one is rounded to float4 once
+    return mapArray(coerce(v, "text", 1), (el) =>
+      el === null || el === undefined ? el : toFloatValue(el, true) ?? el
+    );
+  }
+  if (target === "float8") {
     return mapArray(coerce(v, pgType, 1), (el) =>
-      el === null || el === undefined ? el : toFloatValue(el, f4) ?? el
+      el === null || el === undefined ? el : toFloatValue(el) ?? el
     );
   }
   return coerce(v, pgType, 1);
@@ -835,14 +938,25 @@ export function toNumericValue(v: unknown): PgNumeric | null {
   return null;
 }
 
+/**
+ * `v` as a float8, or as a float4 (`float4`). Text, numerics and integers are exact values, and
+ * Postgres rounds them to a real in one step, so they must not be rounded to a double first.
+ */
 export function toFloatValue(v: unknown, float4 = false): number | null {
-  let n: number | null;
-  if (typeof v === "number") n = v;
-  else if (typeof v === "bigint") n = Number(v);
-  else if (v instanceof PgNumeric) n = v.toNumber();
-  else if (typeof v === "string") n = parsePgFloat(v);
-  else return null;
-  return n !== null && float4 ? Math.fround(n) : n;
+  if (typeof v === "number") return float4 ? Math.fround(v) : v;
+  if (typeof v === "bigint") {
+    const n = Number(v);
+    return float4 ? roundToFloat4(n, () => ({ coef: v < 0n ? -v : v, exp10: 0 })) : n;
+  }
+  if (v instanceof PgNumeric) {
+    const n = v.toNumber();
+    return float4 ? roundToFloat4(n, () => ({ coef: v.coef < 0n ? -v.coef : v.coef, exp10: -v.scale })) : n;
+  }
+  if (typeof v === "string") {
+    const n = parsePgFloat(v);
+    return n !== null && float4 ? roundToFloat4(n, () => floatTextParts(v)) : n;
+  }
+  return null;
 }
 
 /** Postgres text output of a value (what `||` and concat() append). */
@@ -1187,7 +1301,11 @@ export function upperFor(s: string, collation: PgCollationInfo | undefined): str
  * under a nondeterministic collation. Postgres would select different rows than electric-ts,
  * so such shapes are rejected (400) instead of silently diverging.
  */
-export function findCollationProblems(ast: WhereAst, relation: RelationInfo): string[] {
+export function findCollationProblems(
+  ast: WhereAst,
+  relation: RelationInfo,
+  resolveParam?: (index: number) => unknown
+): string[] {
   const colMap = new Map(relation.columns.map((c) => [c.name, c]));
   const fallback = relation.defaultCollation;
   const problems: string[] = [];
@@ -1231,9 +1349,53 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
     }
   };
 
+  /**
+   * A quoted constant or parameter that Postgres reads as a numeric in exponent notation
+   * beyond what the evaluator reads (see NUMERIC_MAX_INPUT_EXPONENT) would silently not match.
+   */
+  const checkNumber = (domain: SqlType | undefined, ...operands: WhereAst[]) => {
+    if (domain !== "numeric") return;
+    for (const operand of operands) {
+      const value =
+        operand.kind === "literal"
+          ? operand.value
+          : operand.kind === "param"
+            ? resolveParam?.(operand.index)
+            : undefined;
+      if (typeof value === "string" && numericExponentOutOfRange(value)) {
+        report(
+          `numeric constant "${value.slice(0, 40)}" is out of range: where clauses support exponents up to ${NUMERIC_MAX_INPUT_EXPONENT}.`
+        );
+      }
+    }
+  };
+
+  /**
+   * Exponents of every constant that could be read as a number, added up. The context is not
+   * looked at: a text constant like '1e500' counts too, which is harmless at this limit.
+   * Constants beyond NUMERIC_MAX_INPUT_EXPONENT are never read as numbers, so they don't count.
+   */
+  let exponentTotal = 0;
+  const countExponent = (text: unknown) => {
+    if (typeof text !== "string") return;
+    const magnitude = numericExponentMagnitude(text);
+    if (magnitude <= NUMERIC_MAX_INPUT_EXPONENT) exponentTotal += magnitude;
+  };
+
   const visit = (node: WhereAst): void => {
     switch (node.kind) {
+      case "literal":
+        countExponent(node.numericText ?? node.value);
+        return;
+      case "param":
+        countExponent(resolveParam?.(node.index));
+        return;
       case "binary":
+        if (node.op === "+" || node.op === "-" || node.op === "*" || node.op === "/" || node.op === "%") {
+          checkNumber(nodeInfo(node, colMap).type, node.left, node.right);
+        } else if (node.op !== "AND" && node.op !== "OR") {
+          checkNumber(nodeInfo(node, colMap).domain, node.left, node.right);
+        }
         if (node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") {
           check(node, `"${node.op}"`, true);
           checkRows(node.left, node.right, `"${node.op}"`, true);
@@ -1245,6 +1407,8 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
         visit(node.right);
         return;
       case "between":
+        checkNumber(nodeInfo(node, colMap).domain, node.expr, node.low);
+        checkNumber(nodeInfo(node, colMap).domainHigh, node.expr, node.high);
         check(node, "BETWEEN", true);
         check(node, "BETWEEN", true, nodeInfo(node, colMap).domainHigh);
         visit(node.expr);
@@ -1257,12 +1421,16 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
         visit(node.right);
         return;
       case "in":
+        (nodeInfo(node, colMap).itemDomains ?? []).forEach((d, i) => {
+          checkNumber(d, node.expr, node.list[i]!);
+        });
         for (const d of new Set(nodeInfo(node, colMap).itemDomains ?? [])) check(node, "IN", false, d);
         for (const item of node.list) checkRows(node.expr, item, "IN", false);
         visit(node.expr);
         for (const item of node.list) visit(item);
         return;
       case "is_distinct":
+        checkNumber(nodeInfo(node, colMap).domain, node.left, node.right);
         check(node, "IS DISTINCT FROM", false);
         checkRows(node.left, node.right, "IS DISTINCT FROM", false);
         visit(node.left);
@@ -1281,9 +1449,14 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
         }
         for (const a of node.args) visit(a);
         return;
+      case "cast":
+        if (!node.isArray) {
+          checkNumber(nodeInfo(node, colMap).type, node.expr);
+        }
+        visit(node.expr);
+        return;
       case "unary":
       case "is":
-      case "cast":
         visit(node.expr);
         return;
       case "in_subquery":
@@ -1298,6 +1471,11 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
     }
   };
   visit(ast);
+  if (exponentTotal > NUMERIC_MAX_TOTAL_INPUT_EXPONENT) {
+    report(
+      `the exponents of the numeric constants in the where clause add up to ${exponentTotal}: at most ${NUMERIC_MAX_TOTAL_INPUT_EXPONENT} is supported.`
+    );
+  }
   return problems;
 }
 
