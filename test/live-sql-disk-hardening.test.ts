@@ -552,4 +552,184 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("recovers atomically across SQLite restarts if a process crashes mid-way through compact(..., { purgeTombstones: true })", async () => {
+    for (const crashPoint of ["after-delete-target", "mid-target-batches"] as const) {
+      const tmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), `electric-ts-purge-crash-${crashPoint}-`)
+      );
+      const dbPath = path.join(tmpDir, "shapes.db");
+
+      // Multi-batch snapshot (> 2,000 rows so target rewrite spans multiple `appendBatch` commits)
+      const initialRows: RowData[] = [];
+      for (let i = 1; i <= 2100; i++) {
+        initialRows.push({ id: i, org_id: 1, hits: i, notes: "seed" });
+      }
+
+      const snapshotProvider: SnapshotProvider = {
+        async getRelationInfo(_s, t) {
+          return t === "metrics" ? metricsRel : null;
+        },
+        async queryTableSnapshot() {
+          return {
+            relation: metricsRel,
+            lsn: 10n,
+            rows: initialRows,
+          };
+        },
+      };
+
+      const sql = `SELECT id, hits FROM metrics WHERE org_id = $1`;
+      let handle = "";
+      let ancientSnapOffset = "";
+      let caughtUpTailOffset = "";
+
+      // Generation 1: build 2,100-row query, apply WAL deletes + tail updates, then simulate crash mid-rewrite
+      const store1 = new SqliteShapeLogStore(dbPath);
+      const manager1 = new LiveQueryManager({
+        store: store1,
+        snapshotProvider,
+        autoCompactThreshold: 0,
+      });
+
+      try {
+        const created = await manager1.getOrCreateQuery({
+          sql,
+          params: [1],
+        });
+        handle = created.instance.handle;
+        ancientSnapOffset = created.instance.getSnapshotEndOffset();
+
+        // Delete row 1 (creates a tombstone in the head) and update rows 2 & 3 (retained tail)
+        await manager1.applyTransaction({
+          xid: 101,
+          lsn: 101n,
+          commitTimestampUs: 1001n,
+          changes: [
+            {
+              kind: "delete",
+              relation: metricsRel,
+              oldRow: { id: 1, org_id: 1, hits: 1, notes: "seed" },
+              keyRow: null,
+            },
+          ],
+        });
+        await manager1.applyTransaction({
+          xid: 102,
+          lsn: 102n,
+          commitTimestampUs: 1002n,
+          changes: [
+            {
+              kind: "update",
+              relation: metricsRel,
+              oldRow: { id: 2, org_id: 1, hits: 2, notes: "seed" },
+              keyRow: null,
+              newRow: { id: 2, org_id: 1, hits: 2222, notes: "seed" },
+              unchangedToastColumns: new Set(),
+            },
+          ],
+        });
+        caughtUpTailOffset = created.instance.getLatestOffset();
+
+        // Inject deterministic crash fault ONLY when rewriting the live `handle` (after staging committed)
+        const origDelete = store1.deleteShape.bind(store1);
+        const origAppend = store1.appendBatch.bind(store1);
+        let targetAppends = 0;
+
+        store1.deleteShape = (h) => {
+          origDelete(h);
+          if (crashPoint === "after-delete-target" && h === handle) {
+            throw new Error("SIMULATED_SIGKILL_AFTER_DELETE_SHAPE");
+          }
+        };
+        store1.appendBatch = (h, entries, muts, latest, opts) => {
+          origAppend(h, entries, muts, latest, opts);
+          if (crashPoint === "mid-target-batches" && h === handle) {
+            targetAppends++;
+            if (targetAppends === 1) {
+              // First 2,000-row batch committed; remaining 99 rows, snapshot-end, shape_rows & tail NOT written!
+              throw new Error("SIMULATED_SIGKILL_MID_APPEND_BATCH");
+            }
+          }
+        };
+
+        assert.throws(() => {
+          manager1.compactQuery(handle, {
+            keepTailCount: 1,
+            purgeTombstones: true,
+          });
+        }, /SIMULATED_SIGKILL/);
+      } finally {
+        manager1.close();
+        store1.close();
+      }
+
+      // Generation 2: restart server on the crashed `shapes.db` (with 0 Postgres snapshot queries needed!)
+      const failingSnapshotProvider: SnapshotProvider = {
+        async getRelationInfo(_s, t) {
+          return t === "metrics" ? metricsRel : null;
+        },
+        async queryTableSnapshot() {
+          throw new Error("Must recover directly from staged SQLite state without resnapshotting Postgres");
+        },
+      };
+
+      const store2 = new SqliteShapeLogStore(dbPath);
+      const server2 = await startElectricServer({
+        port: 0,
+        store: store2,
+        snapshotProvider: failingSnapshotProvider,
+        liveQueryRehydrateMode: "persisted",
+        autoCompactThreshold: 0,
+        sseTimeoutMs: 1_500,
+        livePollTimeoutMs: 1_500,
+      });
+
+      try {
+        await server2.liveQueryManager.ensureRehydrated();
+
+        // Staging/commit journal handles are cleaned up and `handle` is 100% intact
+        assert.deepEqual(store2.listHandles(), [handle]);
+        const recovered = server2.liveQueryManager.getByHandle(handle)!;
+        assert.ok(recovered);
+        assert.equal(recovered.getCurrentOrderedRows().length, 2099);
+
+        // Ancient pre-purge offset gets 409 must-refetch; caught-up tail client gets 200 OK
+        const staleRes = await fetch(
+          `${server2.url}/v1/query?sql=${encodeURIComponent(sql)}&params=${encodeURIComponent("[1]")}&handle=${handle}&offset=${ancientSnapOffset}`
+        );
+        assert.equal(staleRes.status, 409);
+
+        const tailRes = await fetch(
+          `${server2.url}/v1/query?sql=${encodeURIComponent(sql)}&params=${encodeURIComponent("[1]")}&handle=${handle}&offset=${caughtUpTailOffset}`
+        );
+        assert.equal(tailRes.status, 200);
+
+        // Fresh client (`offset=-1`) syncs all 2,099 surviving rows with updated `id=2` and deleted `id=1`!
+        const abort = new AbortController();
+        const lq = createLiveQuery<{ id: number; hits: number }>({
+          url: `${server2.url}/v1/query`,
+          sql,
+          params: [1],
+          subscribe: false,
+          signal: abort.signal,
+        });
+        try {
+          const syncedRows = await lq.waitForUpToDate();
+          assert.equal(syncedRows.length, 2099);
+          assert.equal(
+            syncedRows.some((r) => r.id === 1),
+            false
+          );
+          const row2 = syncedRows.find((r) => r.id === 2);
+          assert.deepEqual(row2, { id: 2, hits: 2222 });
+        } finally {
+          abort.abort();
+        }
+      } finally {
+        await server2.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

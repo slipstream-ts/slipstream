@@ -48,6 +48,7 @@ import {
   getCoercedNewRow,
   getCoercedOldRow,
   LiveQueryInstance,
+  recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
   type PreCoercedChangeCache,
   type TableSnapshotMeta,
@@ -316,6 +317,7 @@ export class LiveQueryManager {
     this.defaultSchema = options.defaultSchema ?? "public";
     this.chunkBytesThreshold = options.chunkBytesThreshold;
     this.onQueryError = options.onQueryError;
+    recoverInterruptedSnapshotRewrites(this.store);
     this.globalLastSeenLsn = this.store.getLastAppliedLsn();
 
     const activeTtls = [this.idleQueryTtlMs, this.abandonedQueryTtlMs].filter(
@@ -2215,6 +2217,7 @@ export class LiveQueryManager {
   }
 
   private async rehydratePersistedQueries(): Promise<void> {
+    recoverInterruptedSnapshotRewrites(this.store);
     const handles = this.store.listHandles();
     const liveHandles = handles.filter((h) => h.startsWith(LIVE_HANDLE_PREFIX));
     if (liveHandles.length === 0) return;
