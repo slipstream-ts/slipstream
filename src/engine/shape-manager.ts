@@ -1228,9 +1228,12 @@ export class ShapeManager {
         // state can't be trusted, so send their clients `409 must-refetch`. The error
         // propagates, the LSN is not acknowledged, and Postgres resends the commit.
         for (const shape of touched) {
+          // The rollback removed their new rows from the store, so the row index
+          // is cleaned by a scan.
           this.invalidateShapeInstance(
             shape,
-            `${Date.now()}-${randomUUID().slice(0, 12)}`
+            `${Date.now()}-${randomUUID().slice(0, 12)}`,
+            true
           );
         }
         // Shapes invalidated inside the transaction (TRUNCATE, an isolated shape

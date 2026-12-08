@@ -260,6 +260,39 @@ describe("row membership routing", () => {
     assert.ok(shape.isInvalidated);
     assert.equal(membershipSize(manager), 0);
   });
+
+  it("leaves no row memberships behind when the whole WAL commit rolls back", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "big_items",
+      replica: "default",
+      where: "bucket = 3",
+    });
+    const setLsn = store.setLastAppliedLsn.bind(store);
+    store.setLastAppliedLsn = () => {
+      throw new Error("disk full");
+    };
+    assert.throws(() =>
+      manager.applyTransaction({
+        xid: 903,
+        lsn: 903n,
+        commitTimestampUs: 903_000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: rel,
+            newRow: { id: "501", bucket: "3", label: "new" },
+          },
+        ],
+      } as CommittedTransaction)
+    );
+    store.setLastAppliedLsn = setLsn;
+
+    assert.ok(shape.isInvalidated);
+    assert.equal(membershipSize(manager), 0);
+  });
 });
 
 function membershipSize(manager: ShapeManager): number {
