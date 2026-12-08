@@ -1408,10 +1408,11 @@ export class ShapeInstance {
 
   /**
    * Reads log entries strictly after `afterOffset`.
-   * Returns `null` if `afterOffset` was invalidated by tombstone compaction (`must-refetch`).
+   * Returns `null` if the shape was invalidated (its stored log is gone) or if
+   * `afterOffset` was invalidated by tombstone compaction (`must-refetch`).
    */
   readAfter(afterOffset: string, limit: number): ReadLogResult<ChangeMessage> | null {
-    if (!this.initialized) return null;
+    if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&
       this.minValidOffset !== "-1" &&
@@ -1426,7 +1427,7 @@ export class ShapeInstance {
     afterOffset: string,
     limit: number
   ): ReadLogResult<import("../types.ts").ShapeLogMessage> | null {
-    if (!this.initialized) return null;
+    if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&
       this.minValidOffset !== "-1" &&
@@ -1441,7 +1442,7 @@ export class ShapeInstance {
     afterOffset: string,
     limit: number
   ): ReadRawChunkResult | null {
-    if (!this.initialized) return null;
+    if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&
       this.minValidOffset !== "-1" &&

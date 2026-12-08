@@ -134,6 +134,12 @@ export class ShapeManager {
 
   private draining = false;
 
+  /**
+   * While a WAL commit's store transaction is open: handles of shapes invalidated
+   * inside it. Their stored logs must be deleted again if the transaction rolls back.
+   */
+  private invalidatedInStoreTx: string[] | null = null;
+
   /** True once `drainLiveRequests()` has been called during shutdown. */
   get isDraining(): boolean {
     return this.draining;
@@ -1230,11 +1236,15 @@ export class ShapeManager {
     const touched: ShapeInstance[] = [];
     let mutatedDependencyShapes: ShapeInstance[];
     if (this.store.transaction) {
+      const invalidatedInTx: string[] = [];
+      this.invalidatedInStoreTx = invalidatedInTx;
       try {
         mutatedDependencyShapes = this.store.transaction(() =>
           this.applyTransactionWrites(tx, touched)
         );
+        this.invalidatedInStoreTx = null;
       } catch (err) {
+        this.invalidatedInStoreTx = null;
         // Nothing from this WAL commit reached disk, but the touched shapes already
         // changed their in-memory state (offsets, row membership, routing). Their
         // state can't be trusted, so send their clients `409 must-refetch`. The error
@@ -1244,6 +1254,12 @@ export class ShapeManager {
             shape,
             `${Date.now()}-${randomUUID().slice(0, 12)}`
           );
+        }
+        // Shapes invalidated inside the transaction (TRUNCATE, an isolated shape
+        // error) stay invalidated in memory, but the rollback restored their stored
+        // logs. Delete those again, or the next start rehydrates them as live.
+        for (const handle of invalidatedInTx) {
+          this.dropStoredShape(handle);
         }
         throw err;
       }
@@ -1342,6 +1358,8 @@ export class ShapeManager {
    */
   private maybeAutoCompact(shape: ShapeInstance): void {
     if (this.autoCompactThreshold <= 0 || shape.subqueryPlan) return;
+    // An invalidated shape has no stored log left to compact.
+    if (shape.isInvalidated) return;
     const total = shape.totalEntryCount;
     if (total <= this.autoCompactThreshold) return;
     const baseline = this.compactedEntryCounts.get(shape) ?? 0;
@@ -1548,6 +1566,12 @@ export class ShapeManager {
 
     shape.invalidate(replacementHandle);
 
+    // Drop the stored log as well. The instance stays in `byHandle` so requests for
+    // the old handle get `409 must-refetch`, but a log left in the store would be
+    // rehydrated as a live shape on the next start and serve the stale rows again.
+    this.invalidatedInStoreTx?.push(shape.handle);
+    this.dropStoredShape(shape.handle);
+
     // Cascade invalidation to any outer subquery shapes depending on `shape`
     const dependents = this.dependentChildren.get(shape.handle);
     if (dependents) {
@@ -1557,6 +1581,22 @@ export class ShapeManager {
           const nextParentReplacement = `${Date.now()}-${randomUUID().slice(0, 12)}`;
           this.invalidateShapeInstance(parentShape, nextParentReplacement);
         }
+      }
+    }
+  }
+
+  /** Deletes a shape's stored log; a storage failure is reported, never thrown. */
+  private dropStoredShape(handle: string): void {
+    try {
+      this.store.deleteShape(handle);
+    } catch (err) {
+      try {
+        this.onShapeError?.(
+          handle,
+          err instanceof Error ? err : new Error(String(err))
+        );
+      } catch {
+        // Never let an error hook interrupt invalidation
       }
     }
   }

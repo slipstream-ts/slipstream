@@ -145,7 +145,14 @@ describe("one SQLite transaction per WAL commit", () => {
 
       const reopened = new SqliteShapeLogStore(dbFile);
       assert.equal(reopened.getLastAppliedLsn(), 300n);
-      assert.equal(reopened.getEntryCount(a.handle), 1);
+      // The invalidated shapes are also gone from disk. Postgres resends the commit
+      // on the reconnect, but it is no longer routed to them, so logs left here
+      // would be rehydrated on the next start without that commit.
+      assert.deepEqual(
+        reopened.listHandles().filter((h) => h === a.handle || h === b.handle),
+        []
+      );
+      assert.equal(reopened.getEntryCount(a.handle), 0);
       assert.equal(reopened.getEntryCount(b.handle), 0);
       reopened.close();
     });
