@@ -71,7 +71,7 @@ Both need a live Postgres. Every fuzz run prints its seed, and `FUZZ_SEED=<n>` r
 ## Benchmarks and load tests
 
 ```bash
-node bench/run.ts --quick                              # micro and end-to-end benchmarks
+npm run bench -- --quick                               # micro and end-to-end benchmarks
 npm run bench:ab -- --base origin/main --head HEAD     # before/after on the same machine
 npm run load -- --duration 60 --check                  # 400 clients, 200 shapes, 100 tx/s
 ```

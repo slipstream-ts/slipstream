@@ -209,6 +209,29 @@ fly deploy --ha=false
 
 On every platform, check that the service is set to one instance and is not allowed to sleep.
 
+## Running on Bun (opt-in)
+
+Node.js 24+ is the default runtime: `npm start`, the deploy configs and these docs all use it. Bun 1.4+ is supported as an opt-in. It runs the same entry point and the same server code through Bun's Node compatibility layer (`node:http`, `node:sqlite`), and CI runs the test suite on both runtimes.
+
+```bash
+DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
+ELECTRIC_INSECURE=true \
+npm run start:bun       # same as: bun src/cli.ts
+```
+
+The startup log line reports which runtime is active (`"runtime":"bun"`). Bun older than 1.4 has no built-in `node:sqlite` and stops at startup with `No such built-in module: node:sqlite`.
+
+To deploy on Bun instead of Node:
+
+| Target | How to opt in |
+| :--- | :--- |
+| Linux VPS | Install Bun, then change `ExecStart` in `electric-ts.service` to `/usr/bin/env bun src/cli.ts`. |
+| Fly.io | `npm run deploy:fly -- --runtime bun`, which builds `deploy/fly.bun.Dockerfile` instead of `deploy/fly.Dockerfile`. |
+| Railway | In `railway.json`, set `"startCommand": "bun src/cli.ts"`. Pin the version with the service variable `RAILPACK_BUN_VERSION`. |
+| Render | In `render.yaml`, set `startCommand: bun src/cli.ts` and add a `BUN_VERSION` environment variable. Render only installs Bun when it is set. |
+
+The Railway and Render steps follow those platforms' documentation and have not been deployed. Both Fly images build and run.
+
 ## Caching and CDNs
 
 Shape responses carry the same `Cache-Control`, `ETag` and cursor headers as upstream Electric, so a CDN in front of `electric-ts` can cache initial syncs and collapse many identical live requests into one, in the same way it does for upstream.

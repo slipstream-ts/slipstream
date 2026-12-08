@@ -6,6 +6,7 @@
 
 import { createHash } from "node:crypto";
 import type { MovePattern, MoveTag, RelationInfo, RowData } from "../types.ts";
+import { ShapeValidationError } from "./key.ts";
 import {
   evalAstTriBool,
   namespaceSubqueryScalar,
@@ -251,7 +252,8 @@ function toDnf(nnf: NnfNode): SignedAtom[][] {
   if (nnf.kind === "or") {
     const combined = [...toDnf(nnf.left), ...toDnf(nnf.right)];
     if (combined.length > MAX_DNF_DISJUNCTS) {
-      throw new Error(
+      throw new ShapeValidationError(
+        "where",
         `WHERE clause DNF expansion exceeded maximum of ${MAX_DNF_DISJUNCTS} disjuncts`
       );
     }
@@ -260,7 +262,8 @@ function toDnf(nnf: NnfNode): SignedAtom[][] {
   const leftDnf = toDnf(nnf.left);
   const rightDnf = toDnf(nnf.right);
   if (leftDnf.length * rightDnf.length > MAX_DNF_DISJUNCTS) {
-    throw new Error(
+    throw new ShapeValidationError(
+      "where",
       `WHERE clause DNF expansion exceeded maximum of ${MAX_DNF_DISJUNCTS} disjuncts`
     );
   }

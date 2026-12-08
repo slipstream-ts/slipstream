@@ -63,7 +63,15 @@ The full walkthrough, including how to enable logical replication and a first cl
 ## Demo app
 
 <!-- demo-app:start -->
-A runnable demo app is being added to this repository. This section will link to it and show how to start it.
+A live todo list that syncs across every open window, using the official `@electric-sql/client` against `electric-ts` and your own Postgres. It is one command, with the same requirements as the Quickstart:
+
+```bash
+npm run demo            # then open http://localhost:4000/split
+```
+
+![Two browser clients and a psql pane staying in sync](examples/todo/docs/demo.gif)
+
+It connects to `postgres://postgres:password@127.0.0.1:5432/electric_demo` unless you set `DATABASE_URL`, creates the database and a `todos` table if they are missing, starts the sync service, and serves the app. Reads stream through `electric-ts`; writes are plain SQL behind a small API; rows changed straight from `psql` show up too. The code and a walkthrough are in [`examples/todo`](examples/todo), including how to point TanStack DB at the same endpoints.
 <!-- demo-app:end -->
 
 ## Use it from your app
@@ -106,7 +114,7 @@ Writes are ordinary requests to your own backend. See [docs/quickstart.md](docs/
 | `@electric-sql/client` | 1.5.28 | The unmodified upstream Vitest suite (699 tests) runs against a live `electric-ts` server: `npm run test:upstream`. |
 | `@tanstack/electric-db-collection` | 1.0.0-rc.1.7 | Checked by hand: eager and on-demand sync modes, live queries, and `awaitTxId`. Not yet part of CI. |
 | Postgres | 16 and 17 | Local runs use 16, CI uses 17. Hosted providers are not yet smoke-tested ([#4](https://github.com/WattsBros/electric-ts/issues/4)). |
-| Runtime | Node.js 24+ | Default and CI target. The same test suite also passes on Bun 1.4. |
+| Runtime | Node.js 24+ | Default and CI target. Bun 1.4+ is an opt-in: see [Running on Bun](docs/deploying.md#running-on-bun-opt-in). |
 
 Details, including the HTTP API surface and how to move over from Electric Cloud or a self-hosted Electric, are in [docs/compatibility.md](docs/compatibility.md).
 

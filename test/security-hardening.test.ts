@@ -46,6 +46,9 @@ describe("Security hardening", () => {
     assert.equal(matchSqlLike("hello_world", "hello\\_world", false), true);
     assert.equal(matchSqlLike("helloXworld", "hello\\_world", false), false);
     assert.equal(matchSqlLike("Hello World", "hello%", true), true);
+    assert.equal(matchSqlLike("😀", "_", false), true);
+    assert.equal(matchSqlLike("😀", "__", false), false);
+    assert.equal(matchSqlLike("ſ", "s", true), false);
   });
 
   it("rejects oversized POST request bodies with 413 Payload Too Large", async () => {
@@ -81,5 +84,8 @@ describe("Security hardening", () => {
 
     const deepNot = "NOT ".repeat(200) + "true";
     assert.throws(() => parseWhereClause(deepNot), SqlSyntaxError);
+
+    const deepUnaryMinus = "id = " + "- ".repeat(200) + "1";
+    assert.throws(() => parseWhereClause(deepUnaryMinus), SqlSyntaxError);
   });
 });

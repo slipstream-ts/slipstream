@@ -389,7 +389,12 @@ async function main() {
   let exitCode = 0;
   try {
     exitCode = await new Promise<number>((resolve) => {
-      const child = spawn(process.execPath, vitestArgs, {
+      // Vitest always runs on Node. When this script runs on Bun (`npm run test:upstream:bun`),
+      // only the electric-ts server under test is on Bun.
+      const vitestRuntime = process.versions.bun
+        ? (process.env.UPSTREAM_NODE_BIN ?? "node")
+        : process.execPath;
+      const child = spawn(vitestRuntime, vitestArgs, {
         cwd: upstreamDir,
         stdio: "inherit",
         env: {

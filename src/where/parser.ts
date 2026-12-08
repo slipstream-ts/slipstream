@@ -323,10 +323,27 @@ class Parser {
       }
 
       if (this.matchKeyword("BETWEEN")) {
+        // BETWEEN [ASYMMETRIC | SYMMETRIC]: the symmetric form accepts the bounds in either
+        // order, x BETWEEN SYMMETRIC a AND b = (x BETWEEN a AND b) OR (x BETWEEN b AND a).
+        const modifier = this.peek();
+        const modifierName =
+          modifier.type === "IDENT" || modifier.type === "KEYWORD" ? modifier.value.toUpperCase() : "";
+        const symmetric = modifierName === "SYMMETRIC";
+        if (symmetric || modifierName === "ASYMMETRIC") this.consume();
         const low = this.parseConcat();
         this.expectKeyword("AND");
         const high = this.parseConcat();
-        left = { kind: "between", expr: left, low, high, not: hasNot };
+        if (symmetric) {
+          const either: WhereAst = {
+            kind: "binary",
+            op: "OR",
+            left: { kind: "between", expr: left, low, high, not: false },
+            right: { kind: "between", expr: left, low: high, high: low, not: false },
+          };
+          left = hasNot ? { kind: "unary", op: "NOT", expr: either } : either;
+        } else {
+          left = { kind: "between", expr: left, low, high, not: hasNot };
+        }
         continue;
       }
 
@@ -548,11 +565,20 @@ class Parser {
     const tok = this.peek();
     if (tok.type === "OP" && (tok.value === "+" || tok.value === "-")) {
       this.consume();
-      return {
-        kind: "unary",
-        op: tok.value as "+" | "-",
-        expr: this.parseUnary(),
-      };
+      return this.withDepth(() => {
+        const expr = this.parseUnary();
+        // Postgres folds a minus sign into a numeric constant before typing it, so
+        // -9223372036854775808 is an int8, although 9223372036854775808 alone is numeric.
+        if (
+          tok.value === "-" &&
+          expr.kind === "literal" &&
+          expr.value === 9223372036854775808n &&
+          expr.numericText !== undefined
+        ) {
+          return { kind: "literal", value: -9223372036854775808n };
+        }
+        return { kind: "unary", op: tok.value as "+" | "-", expr };
+      });
     }
     return this.parsePostfix();
   }

@@ -115,7 +115,7 @@ Anything else is rejected with a `400`. In particular these are **not** supporte
 - **No log level setting.** Logs are warnings, errors and a few lifecycle messages.
 - **Not published to npm, and no versioned releases yet.** You run it from a git checkout, and `git pull` is the upgrade path. Pin a commit if you need reproducible deploys.
 - **No official Docker image.** It is not needed to run the server. `deploy/fly.Dockerfile` is a small example if your platform wants one.
-- **Node.js 24 or newer only.** Older Node versions are not tested or supported. Bun 1.4 passes the test suite, but Node is the supported runtime.
+- **Node.js 24 or newer.** Older Node versions are not tested or supported. Bun 1.4+ is an [opt-in alternative](deploying.md#running-on-bun-opt-in); Node is the default and the runtime these docs were checked on.
 
 ## Clients
 
