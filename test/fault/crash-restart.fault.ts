@@ -21,6 +21,7 @@ import {
   ShapeFollower,
   diffRows,
   dropSlotAndPublication,
+  failIfProcessLingers,
   freePort,
   pgConnect,
   pgRowsById,
@@ -29,6 +30,7 @@ import {
 } from "./harness.ts";
 
 const pgOk = await probeLivePostgres();
+failIfProcessLingers();
 const CRASHES = Number(process.env.FAULT_ROUNDS ?? 4);
 
 describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () => {
@@ -76,7 +78,7 @@ describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () 
       new ShapeFollower(server.url, table).start(),
       new ShapeFollower(server.url, table, { where: "grp IN (0, 2)" }).start(),
     ];
-    // Stop the never-give-up followers even if a later step (initial sync included) throws.
+    // Stop the never-give-up followers even if the sync wait or a later step throws.
     t.after(() => Promise.all(followers.map((f) => f.stop())));
     await waitUntil("initial sync", () => followers.every((f) => f.lastUpToDateAt > 0), 20_000);
     const handlesBefore = followers.map((f) => f.handle);
