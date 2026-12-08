@@ -589,6 +589,15 @@ export class ShapeManager {
     return inst;
   }
 
+  /**
+   * Like `getShapeByHandle()`, but does not count as a use of the shape for TTL/LRU
+   * eviction. For diagnostics and operator actions (the dashboard), never for a client
+   * request.
+   */
+  peekShapeByHandle(handle: string): ShapeInstance | undefined {
+    return this.byHandle.get(handle);
+  }
+
   getActiveShapeByDefinition(def: ShapeDefinition): ShapeInstance | undefined {
     const key = computeShapeKey(def);
     const inst = this.activeByShapeKey.get(key);

@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import type { PublicationManager } from "../src/pg/publication-manager.ts";
+import { createDashboard } from "../src/http/dashboard.ts";
 import { startElectricServer } from "../src/http/server.ts";
 import type { ShapeLogStore } from "../src/storage/interface.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
@@ -706,5 +707,49 @@ describe("Shape eviction: bookkeeping", () => {
       assert.equal(membership.size, 0, "the evicted shape is still in the index");
       assert.deepEqual(store.listHandles(), []);
     }
+  });
+});
+
+describe("Shape eviction: the dashboard is not a client", () => {
+  it("does not let dashboard polls keep an idle shape alive", async () => {
+    const { manager, store } = createManager({ shapeTtlMs: 60_000 });
+    const idle = await manager.getOrCreateShape(notesDef("a"));
+    const dashboard = createDashboard({ shapeManager: manager, store });
+    try {
+      const t0 = Date.now();
+      manager.touchShape(idle.handle, t0 - 120_000);
+
+      dashboard.collectStats();
+      const res = await dashboard.handle(new Request("http://x/dashboard/api/stats"));
+      assert.equal(res?.status, 200);
+
+      assert.deepEqual(
+        manager.evictStaleShapes(t0),
+        [idle.handle],
+        "a stats poll counted as a use of every stored shape"
+      );
+    } finally {
+      dashboard.close();
+    }
+  });
+
+  it("does not let dashboard polls reorder the LRU", async () => {
+    const { manager, store } = createManager({ maxShapes: 2 });
+    const a = await manager.getOrCreateShape(notesDef("a"));
+    const b = await manager.getOrCreateShape(notesDef("b"));
+    // A client reads `a` again, so `b` is now the least recently used shape.
+    manager.getShapeByHandle(a.handle);
+
+    const dashboard = createDashboard({ shapeManager: manager, store });
+    try {
+      // The poll walks the store's handles in listing order (`a`, then `b`).
+      dashboard.collectStats();
+    } finally {
+      dashboard.close();
+    }
+
+    await manager.getOrCreateShape(notesDef("c"));
+    assert.equal(a.isInvalidated, false, "the shape a client just read was evicted");
+    assert.equal(b.isInvalidated, true);
   });
 });

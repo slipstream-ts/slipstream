@@ -373,7 +373,7 @@ describe("Dashboard row-count throttling", () => {
       },
     };
     const shapeManager = {
-      getShapeByHandle: () => ({ currentOffset: offset, isInvalidated: false, subqueryPlan: null }),
+      peekShapeByHandle: () => ({ currentOffset: offset, isInvalidated: false, subqueryPlan: null }),
     };
     const dash = createDashboard({ store: store as any, shapeManager: shapeManager as any });
     try {

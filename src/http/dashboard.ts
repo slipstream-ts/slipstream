@@ -278,7 +278,9 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
     for (const handle of handles) {
       const meta = store.getShapeMeta(handle);
       if (!meta) continue;
-      const instance = shapeManager.getShapeByHandle(handle);
+      // Not `getShapeByHandle()`: looking at a shape must not refresh its last access, or
+      // an open dashboard would keep every shape out of TTL/LRU eviction.
+      const instance = shapeManager.peekShapeByHandle(handle);
       const def = meta.definition;
       rows.push({
         handle,
@@ -414,7 +416,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
     if (shapeMatch) {
       const handleId = decodeURIComponent(shapeMatch[1]!);
       if (shapeMatch[2] && request.method === "POST") {
-        const instance = shapeManager.getShapeByHandle(handleId);
+        const instance = shapeManager.peekShapeByHandle(handleId);
         if (!instance || instance.isInvalidated) {
           return json({ error: "Shape not found or not active" }, 404);
         }
@@ -429,7 +431,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
         // Only delete through the shape manager. A persisted handle with no loaded instance is a
         // shape whose initial snapshot is still streaming; deleting its storage underneath the
         // snapshot writer would turn the waiting request into a 400, so refuse instead.
-        const instance = shapeManager.getShapeByHandle(handleId);
+        const instance = shapeManager.peekShapeByHandle(handleId);
         if (!instance) {
           return store.getShapeMeta(handleId)
             ? json({ error: "Shape is still being created; try again once its snapshot finishes" }, 409)
