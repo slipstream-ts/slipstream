@@ -293,6 +293,60 @@ describe("row membership routing", () => {
     assert.ok(shape.isInvalidated);
     assert.equal(membershipSize(manager), 0);
   });
+
+  it("leaves no row memberships behind when a rollback invalidates a subquery shape through its dependency", async () => {
+    const teamsRel: RelationInfo = {
+      oid: 4002,
+      schema: "public",
+      table: "teams",
+      replicaIdentity: "d",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0 },
+      ],
+    };
+    const items = provider(20);
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new ShapeManager({
+      store,
+      snapshotProvider: {
+        async queryTableSnapshot(def, ...rest: unknown[]) {
+          if (def.table === "teams") {
+            return { relation: teamsRel, lsn: 10n, rows: [{ id: "501" }] };
+          }
+          return (items.queryTableSnapshot as any)(def, ...rest);
+        },
+      },
+    });
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "big_items",
+      replica: "default",
+      where: "bucket = 3 AND id IN (SELECT id FROM teams)",
+    });
+    const setLsn = store.setLastAppliedLsn.bind(store);
+    store.setLastAppliedLsn = () => {
+      throw new Error("disk full");
+    };
+    assert.throws(() =>
+      manager.applyTransaction({
+        xid: 904,
+        lsn: 904n,
+        commitTimestampUs: 904_000n,
+        changes: [
+          { kind: "insert", relation: teamsRel, newRow: { id: "502" } },
+          {
+            kind: "insert",
+            relation: rel,
+            newRow: { id: "501", bucket: "3", label: "new" },
+          },
+        ],
+      } as CommittedTransaction)
+    );
+    store.setLastAppliedLsn = setLsn;
+
+    assert.ok(shape.isInvalidated);
+    assert.equal(membershipSize(manager), 0);
+  });
 });
 
 function membershipSize(manager: ShapeManager): number {

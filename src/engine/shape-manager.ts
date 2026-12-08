@@ -1716,7 +1716,7 @@ export class ShapeManager {
       for (const parentShape of dependents) {
         if (!parentShape.isInvalidated) {
           const nextParentReplacement = `${Date.now()}-${randomUUID().slice(0, 12)}`;
-          this.invalidateShapeInstance(parentShape, nextParentReplacement);
+          this.invalidateShapeInstance(parentShape, nextParentReplacement, scanAllRows);
         }
       }
     }
