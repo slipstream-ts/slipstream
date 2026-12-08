@@ -221,6 +221,100 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
 
       assert.ok(responseText.startsWith("HTTP/1.1 "));
     });
+
+    it("enforces headersTimeoutMs and requestTimeoutMs (408 + close) on handed-off HTTP/1.1 sockets", async () => {
+      const shortServer = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        headersTimeoutMs: 100,
+        requestTimeoutMs: 140,
+        keepAliveTimeoutMs: 220,
+        snapshotProvider: {
+          async queryTableSnapshot() {
+            return {
+              relation: todosRel,
+              lsn: 100n,
+              rows: [{ id: "1", title: "Alpha" }],
+            };
+          },
+        },
+      });
+
+      try {
+        // 1. Incomplete initial HTTP/1.1 headers after handoff -> 408 Request Timeout & close
+        const incompleteInitial = await new Promise<string>(
+          (resolve, reject) => {
+            const client = net.connect(shortServer.port, "127.0.0.1", () => {
+              client.write(
+                `GET /v1/shape?table=todos&offset=-1 HTTP/1.1\r\nHost: 127.0.0.1:${shortServer.port}\r\n`
+              );
+            });
+            const chunks: Buffer[] = [];
+            client.on("data", (c) =>
+              chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+            );
+            client.on("close", () =>
+              resolve(Buffer.concat(chunks).toString("utf8"))
+            );
+            client.on("error", reject);
+          }
+        );
+        assert.ok(incompleteInitial.startsWith("HTTP/1.1 408 "));
+
+        // 2. Keep-alive connection: complete 1st request followed by stalled 2nd request -> 408 & close
+        const incompleteSecond = await new Promise<string>(
+          (resolve, reject) => {
+            const client = net.connect(shortServer.port, "127.0.0.1", () => {
+              client.write(
+                `GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${shortServer.port}\r\n\r\n`
+              );
+            });
+            let sentSecond = false;
+            const chunks: Buffer[] = [];
+            client.on("data", (c) => {
+              chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+              const text = Buffer.concat(chunks).toString("utf8");
+              if (!sentSecond && text.includes('{"status":"active"}')) {
+                sentSecond = true;
+                client.write(
+                  `GET /v1/shape?table=todos HTTP/1.1\r\nHost: 127.0.0.1:${shortServer.port}\r\n`
+                );
+              }
+            });
+            client.on("close", () =>
+              resolve(Buffer.concat(chunks).toString("utf8"))
+            );
+            client.on("error", reject);
+          }
+        );
+        assert.ok(incompleteSecond.includes("HTTP/1.1 200 "));
+        assert.ok(incompleteSecond.includes("HTTP/1.1 408 "));
+
+        // 3. Complete POST headers followed by stalled request body -> 408 & close
+        const stalledBody = await new Promise<string>((resolve, reject) => {
+          const client = net.connect(shortServer.port, "127.0.0.1", () => {
+            client.write(
+              `POST /v1/shape?table=todos&offset=-1 HTTP/1.1\r\n` +
+                `Host: 127.0.0.1:${shortServer.port}\r\n` +
+                `Content-Type: application/json\r\n` +
+                `Content-Length: 500\r\n\r\n` +
+                `{"where":`
+            );
+          });
+          const chunks: Buffer[] = [];
+          client.on("data", (c) =>
+            chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+          );
+          client.on("close", () =>
+            resolve(Buffer.concat(chunks).toString("utf8"))
+          );
+          client.on("error", reject);
+        });
+        assert.ok(stalledBody.startsWith("HTTP/1.1 408 "));
+      } finally {
+        await shortServer.stop();
+      }
+    });
   });
 
   describe("TLS listener (ALPN h2 + HTTPS/1.1 fallback + SSE)", () => {

@@ -40,6 +40,12 @@ export interface ElectricServerConfig {
   tls?: ElectricTlsConfig;
   /** Enable native HTTP/2 (`h2` over TLS, and `h2c` cleartext prior-knowledge alongside HTTP/1.1). Defaults to `true`. */
   http2?: boolean;
+  /** HTTP/1.1 keep-alive idle socket timeout in ms (default: `65_000`). */
+  keepAliveTimeoutMs?: number;
+  /** Maximum time in ms allowed to receive complete request headers (default: `66_000`). */
+  headersTimeoutMs?: number;
+  /** Maximum time in ms allowed to receive a complete HTTP/1.1 request body (default: `300_000`). */
+  requestTimeoutMs?: number;
   databaseUrl?: string;
   pgStreamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   slotName?: string;
@@ -396,6 +402,9 @@ export async function startElectricServer(
 
   const activeSockets = new Set<net.Socket>();
   const activeH2Sessions = new Set<http2.ServerHttp2Session>();
+  const keepAliveTimeoutMs = config.keepAliveTimeoutMs ?? 65_000;
+  const headersTimeoutMs = config.headersTimeoutMs ?? 66_000;
+  const requestTimeoutMs = config.requestTimeoutMs ?? 300_000;
   const trackSocket = (sock: net.Socket) => {
     activeSockets.add(sock);
     sock.on("close", () => activeSockets.delete(sock));
@@ -416,6 +425,24 @@ export async function startElectricServer(
         },
         handleNodeRequest
       );
+      (
+        h2Secure as unknown as {
+          keepAliveTimeout?: number;
+          headersTimeout?: number;
+          requestTimeout?: number;
+        }
+      ).keepAliveTimeout = keepAliveTimeoutMs;
+      (
+        h2Secure as unknown as {
+          headersTimeout?: number;
+          requestTimeout?: number;
+        }
+      ).headersTimeout = headersTimeoutMs;
+      (
+        h2Secure as unknown as {
+          requestTimeout?: number;
+        }
+      ).requestTimeout = requestTimeoutMs;
       h2Secure.on("connection", trackSocket);
       h2Secure.on("secureConnection", trackSocket);
       h2Secure.on("session", trackH2Session);
@@ -428,8 +455,9 @@ export async function startElectricServer(
         },
         handleNodeRequest
       );
-      h1Secure.keepAliveTimeout = 65_000;
-      h1Secure.headersTimeout = 66_000;
+      h1Secure.keepAliveTimeout = keepAliveTimeoutMs;
+      h1Secure.headersTimeout = headersTimeoutMs;
+      h1Secure.requestTimeout = requestTimeoutMs;
       h1Secure.on("connection", trackSocket);
       h1Secure.on("secureConnection", trackSocket);
       listenerServer = h1Secure;
@@ -439,11 +467,15 @@ export async function startElectricServer(
       onRequest: handleNodeRequest,
       trackSocket,
       trackH2Session,
+      keepAliveTimeoutMs,
+      headersTimeoutMs,
+      requestTimeoutMs,
     });
   } else {
     const h1Server = http.createServer(handleNodeRequest);
-    h1Server.keepAliveTimeout = 65_000;
-    h1Server.headersTimeout = 66_000;
+    h1Server.keepAliveTimeout = keepAliveTimeoutMs;
+    h1Server.headersTimeout = headersTimeoutMs;
+    h1Server.requestTimeout = requestTimeoutMs;
     h1Server.on("connection", trackSocket);
     listenerServer = h1Server;
   }
@@ -534,9 +566,51 @@ const HTTP2_FORBIDDEN_RESPONSE_HEADERS = new Set([
  */
 const H2_PREFACE_PREFIX = Buffer.from("PRI * HTTP/2.0");
 
+function sendHttp1TimeoutAndDestroy(
+  socket: net.Socket,
+  res?: http.ServerResponse
+): void {
+  if (socket.destroyed) return;
+  if (res && !res.headersSent && !res.writableEnded) {
+    res.writeHead(408, {
+      connection: "close",
+      "content-length": "0",
+    });
+    res.end(() => {
+      if (!socket.destroyed) socket.destroy();
+    });
+    setTimeout(() => {
+      if (!socket.destroyed) socket.destroy();
+    }, 50).unref?.();
+    return;
+  }
+  if (socket.writable) {
+    socket.write(
+      "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+      () => {
+        if (!socket.destroyed) socket.destroy();
+      }
+    );
+    setTimeout(() => {
+      if (!socket.destroyed) socket.destroy();
+    }, 50).unref?.();
+  } else {
+    socket.destroy();
+  }
+}
+
+interface Http1SocketTimeoutController {
+  onRequest(req: http.IncomingMessage, res: http.ServerResponse): void;
+}
+
 /**
  * Multiplexes cleartext HTTP/2 (`h2c` prior knowledge) and HTTP/1.1 onto a single
  * TCP listener by peeking the initial bytes on each incoming socket.
+ *
+ * Because `h1Server` receives handed-off sockets via `emit("connection")` without
+ * calling `h1Server.listen()`, Node does not run its internal `ConnectionsList`
+ * interval on `h1Server`; we therefore enforce `headersTimeoutMs`, `requestTimeoutMs`,
+ * and `keepAliveTimeoutMs` explicitly per handed-off socket.
  */
 function createCleartextHttp1And2Server(opts: {
   onRequest: (
@@ -545,17 +619,168 @@ function createCleartextHttp1And2Server(opts: {
   ) => void;
   trackSocket: (sock: net.Socket) => void;
   trackH2Session: (session: http2.ServerHttp2Session) => void;
+  keepAliveTimeoutMs: number;
+  headersTimeoutMs: number;
+  requestTimeoutMs: number;
 }): net.Server {
   const h1Server = http.createServer(opts.onRequest);
-  // Match reverse-proxy / CDN upstream idle timeouts (60s) to avoid 502 race conditions
-  h1Server.keepAliveTimeout = 65_000;
-  h1Server.headersTimeout = 66_000;
+  h1Server.keepAliveTimeout = opts.keepAliveTimeoutMs;
+  h1Server.headersTimeout = opts.headersTimeoutMs;
+  h1Server.requestTimeout = opts.requestTimeoutMs;
+
+  const h1SocketControllers = new WeakMap<
+    net.Socket,
+    Http1SocketTimeoutController
+  >();
+  h1Server.on("request", (req, res) => {
+    h1SocketControllers.get(req.socket)?.onRequest(req, res);
+  });
+
+  const attachHttp1Timeouts = (
+    socket: net.Socket,
+    initialHeadersBudgetMs: number
+  ) => {
+    let inFlightRequests = 0;
+    let awaitingHeaders = true;
+    let headersTimer: ReturnType<typeof setTimeout> | null = null;
+    let idlePollTimer: ReturnType<typeof setTimeout> | null = null;
+    let bytesReadAtIdle = 0;
+
+    const clearSocketTimers = () => {
+      if (headersTimer) {
+        clearTimeout(headersTimer);
+        headersTimer = null;
+      }
+      if (idlePollTimer) {
+        clearTimeout(idlePollTimer);
+        idlePollTimer = null;
+      }
+    };
+
+    const startHeadersTimer = (budgetMs: number) => {
+      if (headersTimer) clearTimeout(headersTimer);
+      awaitingHeaders = true;
+      headersTimer = setTimeout(() => {
+        headersTimer = null;
+        if (awaitingHeaders && inFlightRequests === 0 && !socket.destroyed) {
+          sendHttp1TimeoutAndDestroy(socket);
+        }
+      }, budgetMs);
+      headersTimer.unref?.();
+    };
+
+    const scheduleKeepAliveWatch = (idleStartedAt: number) => {
+      if (idlePollTimer) clearTimeout(idlePollTimer);
+      const pollStepMs = Math.max(
+        10,
+        Math.min(
+          Math.floor(
+            Math.min(opts.headersTimeoutMs, opts.keepAliveTimeoutMs) / 2
+          ) || 10,
+          1_000
+        )
+      );
+      idlePollTimer = setTimeout(() => {
+        idlePollTimer = null;
+        if (socket.destroyed || inFlightRequests > 0 || awaitingHeaders) return;
+        // Node's C++ `llhttp` consumes follow-up keep-alive requests directly off
+        // `socket._handle`, incrementing `socket.bytesRead` without emitting JS `'data'`.
+        if (socket.bytesRead > bytesReadAtIdle) {
+          startHeadersTimer(opts.headersTimeoutMs);
+          return;
+        }
+        if (Date.now() - idleStartedAt >= opts.keepAliveTimeoutMs) {
+          socket.destroy();
+          return;
+        }
+        scheduleKeepAliveWatch(idleStartedAt);
+      }, pollStepMs);
+      idlePollTimer.unref?.();
+    };
+
+    h1SocketControllers.set(socket, {
+      onRequest(req, res) {
+        awaitingHeaders = false;
+        clearSocketTimers();
+        inFlightRequests++;
+
+        let bodyTimer: ReturnType<typeof setTimeout> | null = null;
+        const clearBodyTimer = () => {
+          if (bodyTimer) {
+            clearTimeout(bodyTimer);
+            bodyTimer = null;
+          }
+        };
+
+        if (!req.complete && opts.requestTimeoutMs > 0) {
+          bodyTimer = setTimeout(() => {
+            bodyTimer = null;
+            if (!req.complete && !socket.destroyed) {
+              sendHttp1TimeoutAndDestroy(socket, res);
+            }
+          }, opts.requestTimeoutMs);
+          bodyTimer.unref?.();
+          req.once("end", clearBodyTimer);
+        }
+
+        let finished = false;
+        const onResDone = () => {
+          if (finished) return;
+          finished = true;
+          clearBodyTimer();
+          inFlightRequests = Math.max(0, inFlightRequests - 1);
+          if (inFlightRequests === 0 && !socket.destroyed) {
+            bytesReadAtIdle = socket.bytesRead;
+            scheduleKeepAliveWatch(Date.now());
+          }
+        };
+        res.once("finish", onResDone);
+        res.once("close", onResDone);
+      },
+    });
+
+    const onData = () => {
+      if (inFlightRequests === 0 && !awaitingHeaders) {
+        if (idlePollTimer) {
+          clearTimeout(idlePollTimer);
+          idlePollTimer = null;
+        }
+        startHeadersTimer(opts.headersTimeoutMs);
+      }
+    };
+
+    socket.on("data", onData);
+    socket.once("close", () => {
+      clearSocketTimers();
+      socket.removeListener("data", onData);
+    });
+
+    startHeadersTimer(initialHeadersBudgetMs);
+  };
 
   const h2cServer = http2.createServer(opts.onRequest);
-  h2cServer.on("session", opts.trackH2Session);
+  h2cServer.on("session", (session) => {
+    opts.trackH2Session(session);
+    // Ensure half-opened h2c connections that stall before completing SETTINGS don't linger
+    let settingsReceived = false;
+    const handshakeTimer = setTimeout(() => {
+      if (!settingsReceived && !session.destroyed) {
+        session.destroy();
+      }
+    }, opts.headersTimeoutMs);
+    handshakeTimer.unref?.();
+    session.once("remoteSettings", () => {
+      settingsReceived = true;
+      clearTimeout(handshakeTimer);
+    });
+    session.once("close", () => {
+      clearTimeout(handshakeTimer);
+    });
+  });
 
   return net.createServer((socket) => {
     opts.trackSocket(socket);
+    const connectedAt = Date.now();
 
     let pending: Buffer | null = null;
     let handedOff = false;
@@ -574,10 +799,15 @@ function createCleartextHttp1And2Server(opts: {
 
     const idleTimer = setTimeout(() => {
       if (!handedOff) {
+        const hadPartialBytes = pending !== null && pending.length > 0;
         cleanupPeek();
-        socket.destroy();
+        if (hadPartialBytes) {
+          sendHttp1TimeoutAndDestroy(socket);
+        } else {
+          socket.destroy();
+        }
       }
-    }, 66_000);
+    }, opts.headersTimeoutMs);
     idleTimer.unref?.();
 
     const handoff = (
@@ -586,6 +816,13 @@ function createCleartextHttp1And2Server(opts: {
     ) => {
       handedOff = true;
       cleanupPeek();
+      if (target === h1Server) {
+        const remainingHeadersMs = Math.max(
+          1,
+          opts.headersTimeoutMs - (Date.now() - connectedAt)
+        );
+        attachHttp1Timeouts(socket, remainingHeadersMs);
+      }
       socket.unshift(buf);
       target.emit("connection", socket);
     };
