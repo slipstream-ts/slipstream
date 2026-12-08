@@ -181,6 +181,22 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(run("1.50", ["v:1.50"]), true);
     assert.equal(run("1.50", ["v:1.6"]), false);
   });
+
+  it("float subquery keys use Postgres float output (third review)", () => {
+    const run = (where: string, row: RowData, keys: string[]) =>
+      compileWhereClause(where).evaluate({ id: "1", ...row }, rel, new Map([[0, new Set(keys)]]));
+    assert.equal(run("r IN (SELECT r FROM child)", { r: "0.1" }, ["v:0.1"]), true);
+    assert.equal(run("f IN (SELECT f FROM child)", { f: "1e+15" }, ["v:1e+15"]), true);
+    assert.equal(run("(r, i) IN (SELECT r, i FROM child)", { r: "0.1", i: "2" }, ['["v:0.1","v:2"]']), true);
+    assert.equal(run("r IN (SELECT r FROM child)", { r: "0.2" }, ["v:0.1"]), false);
+  });
+
+  it("numeric array casts keep exact elements (third review)", () => {
+    assert.equal(matches("n = ANY('{9007199254740993}'::numeric[])", { n: "9007199254740993" }), true);
+    assert.equal(matches("n = ANY('{9007199254740992}'::numeric[])", { n: "9007199254740993" }), false);
+    assert.equal(matches("n = ANY(ARRAY[1.50, 2]::numeric[])", { n: "1.5" }), true);
+    assert.equal(matches("r = ANY('{0.1}'::float4[])", { r: "0.1" }), true);
+  });
 });
 
 describe("WHERE evaluator: text under the C collation (#17)", () => {

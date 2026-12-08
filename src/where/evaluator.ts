@@ -15,6 +15,7 @@ import {
   arithmeticDynamic,
   arithmeticTyped,
   canonicalRoutingKey,
+  castArrayTyped,
   castTyped,
   coerceResult,
   compareTyped,
@@ -96,11 +97,22 @@ export function encodeSubqueryTupleKey(values: unknown[]): string {
 }
 
 /**
- * Dependency shapes key their values by the raw text Postgres printed (`1.50`), while a numeric
- * on this side may be printed at another scale. Try the value as printed and with trailing
- * fractional zeros removed (how numbers were keyed before numeric became exact).
+ * Dependency shapes key their values by the raw text Postgres printed (`1.50`, `0.1`, `1e+15`).
+ * Floats on this side are printed the way Postgres prints their type (a real 0.1 is held as
+ * 0.10000000149011612), and a numeric may be printed at another scale, so it is also tried
+ * with trailing fractional zeros removed (how numbers were keyed before numeric became exact).
  */
-function subqueryKeyMatches(set: ReadonlySet<string>, vals: unknown[]): boolean {
+function subqueryKeyMatches(
+  set: ReadonlySet<string>,
+  rawVals: unknown[],
+  nodes: WhereAst[],
+  colMap: Map<string, RelationColumn> | undefined
+): boolean {
+  const vals = rawVals.map((v, i) => {
+    if (typeof v !== "number") return v;
+    const type = nodeInfo(nodes[i]!, colMap).type;
+    return type === "float4" || type === "float8" ? pgText(v, type) : v;
+  });
   if (set.has(encodeSubqueryTupleKey(vals))) return true;
   if (!vals.some((v) => v instanceof PgNumeric)) return false;
   const trimmed = vals.map((v) =>
@@ -389,7 +401,9 @@ function evalExpr(
           if (typed !== undefined) return typed;
         }
       }
-      return coerceTypedValue(inner, pgType, ast.isArray ? 1 : 0);
+      return ast.isArray
+        ? castArrayTyped(inner, pgType, coerceTypedValue)
+        : coerceTypedValue(inner, pgType, 0);
     }
 
     case "unary": {
@@ -540,7 +554,7 @@ function evalExpr(
           evalExpr(el, row, params, colMap, subqueryValues)
         );
         const anyNull = tupleVals.some((v) => v === null || v === undefined);
-        if (!anyNull && subqueryKeyMatches(set, tupleVals)) {
+        if (!anyNull && subqueryKeyMatches(set, tupleVals, ast.expr.elements, colMap)) {
           return ast.not ? false : true;
         }
         if (anyNull) return null;
@@ -551,7 +565,7 @@ function evalExpr(
       if (leftVal === null || leftVal === undefined) {
         return null;
       }
-      if (subqueryKeyMatches(set, [leftVal])) {
+      if (subqueryKeyMatches(set, [leftVal], [ast.expr], colMap)) {
         return ast.not ? false : true;
       }
       if (set.has("NULL")) {

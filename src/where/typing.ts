@@ -396,6 +396,22 @@ export function readTypedColumn(
   return coerce(raw, meta.typeName, dims);
 }
 
+/** `value::type[]`: numeric and real elements get the same representation as columns. */
+export function castArrayTyped(
+  v: unknown,
+  pgType: string,
+  coerce: (raw: unknown, typeName: string, dims: number) => unknown
+): unknown {
+  if (pgType === "numeric") {
+    const els = typeof v === "string" ? coerce(v, "text", 1) : v;
+    return mapArray(els, (el) =>
+      el === null || el === undefined || typeof el === "string" ? toNumericLoose(el) : toNumericValue(el) ?? el
+    );
+  }
+  if (pgType === "float4") return mapArray(coerce(v, "float4", 1), fround);
+  return coerce(v, pgType, 1);
+}
+
 function fround(v: unknown): unknown {
   return typeof v === "number" ? Math.fround(v) : v;
 }
