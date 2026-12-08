@@ -222,9 +222,25 @@ export function createElectricCoreHandler(
     }
 
     if (normalizedAuth?.onRequest) {
-      const intercepted = await normalizedAuth.onRequest(req.toWebRequest());
+      let intercepted: unknown;
+      try {
+        intercepted = await normalizedAuth.onRequest(req.toWebRequest());
+      } catch (err) {
+        return authHookFailure("onRequest", err, sendCacheHeaders);
+      }
       if (intercepted instanceof Response) {
         return authResponsePlan(intercepted);
+      }
+      if (intercepted !== undefined && intercepted !== null) {
+        // e.g. a 401 `Response` built by another fetch implementation. Carrying on
+        // as if the hook had returned nothing would let the request through.
+        return authHookFailure(
+          "onRequest",
+          new Error(
+            "returned a value that is neither undefined, null nor a global Response"
+          ),
+          sendCacheHeaders
+        );
       }
     }
 
@@ -302,13 +318,20 @@ export function createElectricCoreHandler(
               return jsonErrorPlan("Invalid request", 400, sendCacheHeaders);
             }
           }
-          const delDecision = await normalizedAuth.onDelete({
-            request: req.toWebRequest(),
-            url,
-            handle: delHandle,
-            shape: delShape,
-            hasValidSecret,
-          });
+          let delDecision: Awaited<
+            ReturnType<NonNullable<NormalizedElectricAuth["onDelete"]>>
+          >;
+          try {
+            delDecision = await normalizedAuth.onDelete({
+              request: req.toWebRequest(),
+              url,
+              handle: delHandle,
+              shape: delShape,
+              hasValidSecret,
+            });
+          } catch (err) {
+            return authHookFailure("onDelete", err, sendCacheHeaders);
+          }
           if (delDecision instanceof Response) {
             return authResponsePlan(delDecision);
           }
@@ -386,11 +409,7 @@ export function createElectricCoreHandler(
         if (err instanceof ShapeValidationError) {
           return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
         }
-        return jsonErrorPlan(
-          err instanceof Error ? err.message : "Auth authorization error",
-          500,
-          sendCacheHeaders
-        );
+        return authHookFailure("shape", err, sendCacheHeaders);
       }
 
       if (authResult instanceof Response) {
@@ -801,6 +820,26 @@ export function createElectricHttpHandler(
     });
     return planToWebResponse(plan);
   };
+}
+
+/**
+ * A hook threw (or misbehaved). The request is denied and the detail goes to the
+ * server log only: hook errors routinely carry internal hostnames, SQL, or token
+ * library messages that the caller has no business reading.
+ */
+function authHookFailure(
+  hook: "onRequest" | "shape" | "onDelete",
+  err: unknown,
+  sendCacheHeaders: boolean
+): ElectricResponsePlan {
+  console.error(
+    JSON.stringify({
+      level: "error",
+      msg: `auth ${hook} hook failed, request denied`,
+      error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+    })
+  );
+  return jsonErrorPlan("Internal auth error", 500, sendCacheHeaders);
 }
 
 function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean {

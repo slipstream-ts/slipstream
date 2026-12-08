@@ -361,4 +361,94 @@ describe("Auth hook: unexpected return values fail closed", () => {
       }
     }
   });
+
+  it("does not send a hook's exception message to the client", async () => {
+    const server = await startMockServer(
+      defineAuth(async () => {
+        throw new Error(
+          "connect ECONNREFUSED 10.0.3.7:5432 (session db, password=hunter2)"
+        );
+      })
+    );
+    const errors: unknown[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args);
+    try {
+      const res = await server.handler(new Request(shapeUrl(server.url, {})));
+      assert.equal(res.status, 500);
+      const text = await res.text();
+      assert.ok(!text.includes("hunter2"), `leaked: ${text}`);
+      assert.ok(!text.includes("10.0.3.7"), `leaked: ${text}`);
+      assert.ok(
+        JSON.stringify(errors).includes("hunter2"),
+        "the real error should still be logged on the server"
+      );
+    } finally {
+      console.error = origError;
+      await server.stop();
+    }
+  });
+
+  it("does not send an onRequest or onDelete exception message to the client", async () => {
+    const server = await startMockServer(
+      defineAuth({
+        async onRequest(request) {
+          if (new URL(request.url).searchParams.has("boom")) {
+            throw new Error("jwks fetch failed for https://internal.example/keys");
+          }
+        },
+        async shape() {
+          return true;
+        },
+        async onDelete() {
+          throw new Error("audit db down at 10.0.3.9");
+        },
+      })
+    );
+    const origError = console.error;
+    console.error = () => {};
+    try {
+      const viaOnRequest = await server.handler(
+        new Request(shapeUrl(server.url, { boom: "1" }))
+      );
+      assert.equal(viaOnRequest.status, 500);
+      const onRequestText = await viaOnRequest.text();
+      assert.ok(!onRequestText.includes("internal.example"), `leaked: ${onRequestText}`);
+
+      const viaOnDelete = await server.handler(
+        new Request(`${server.url}/v1/shape?table=todos`, { method: "DELETE" })
+      );
+      assert.equal(viaOnDelete.status, 500);
+      const onDeleteText = await viaOnDelete.text();
+      assert.ok(!onDeleteText.includes("10.0.3.9"), `leaked: ${onDeleteText}`);
+    } finally {
+      console.error = origError;
+      await server.stop();
+    }
+  });
+
+  it("does not let the request through when onRequest returns a foreign Response", async () => {
+    // A hook that does all of its auth in `onRequest` and answers 401 with a
+    // Response class that is not the global one.
+    const server = await startMockServer({
+      onRequest: (async () => ({
+        status: 401,
+        headers: new Map(),
+        body: null,
+      })) as unknown as NonNullable<
+        Exclude<ElectricAuthConfig, (...args: never[]) => unknown>["onRequest"]
+      >,
+    });
+    const origError = console.error;
+    console.error = () => {};
+    try {
+      const res = await server.handler(new Request(shapeUrl(server.url, {})));
+      const text = await res.text();
+      assert.ok(res.status >= 400, `expected a denial, got ${res.status}: ${text.slice(0, 120)}`);
+      assert.ok(!text.includes("user_bob"));
+    } finally {
+      console.error = origError;
+      await server.stop();
+    }
+  });
 });
