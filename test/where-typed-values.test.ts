@@ -657,7 +657,18 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
     assert.deepEqual(problems("d = ts AND ts < tz AND tm < ttz"), []);
   });
 
-  it("rejects a parameter used as two types, one of which Postgres converts (Codex review on #39)", () => {
+  it("rejects a parameter used as two types (Codex review on #39)", () => {
+    const numbers: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "n", typeOid: 1700, typeName: "numeric", typeMod: -1, isKey: false },
+        { name: "f", typeOid: 701, typeName: "float8", typeMod: -1, isKey: false },
+        { name: "r", typeOid: 700, typeName: "float4", typeMod: -1, isKey: false },
+      ],
+    };
+    const numberProblems = (where: string, params: Record<string, unknown>) =>
+      compileWhereClause(where, params).typeProblems(numbers);
     // Postgres reads $1 as the type of its first use everywhere; the evaluator reads each use
     // on its own, so with '2026-01-01 12:00' the first clause selected other rows than Postgres.
     const p = { "1": "2026-01-01 12:00:00", "2": "2026-01-02" };
@@ -703,8 +714,31 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
     ]) {
       assert.deepEqual(problems(ok, p), [], ok);
     }
-    // Numbers are not converted by Postgres at shape creation; they are #27's rules.
-    assert.deepEqual(problems("i = $1 OR i > $1 + 1", { "1": "2" }), []);
+    // Number types too: as a float8, 0.1 is not the real 0.1, and i / $1 divides as floats.
+    for (const [where, first, second] of [
+      ["f = $1 AND r = $1", "float8", "float4"],
+      ["r >= $1 AND n >= $1", "float4", "numeric"],
+      ["f = $1 OR i / $1 = 2", "float8", "int"],
+      ["n = $1 OR i = $1", "numeric", "int"],
+      ["i = $1::int OR n = $1::numeric", "int", "numeric"],
+      ["i = $1 OR n > $1 * 1.5", "int", "numeric"],
+      ["n = ANY($1) OR i = ANY($1)", "numeric\\[\\]", "int\\[\\]"],
+    ] as const) {
+      const found = numberProblems(where, { "1": "2" }).join("\n");
+      assert.match(found, new RegExp(`Parameter \\$1 is used as ${first} and as ${second}\\.`), where);
+    }
+    assert.match(numberProblems("f = $1 AND r = $1", { "1": "0.1" })[0]!, /\(\$1::float8\)/);
+    assert.match(numberProblems("n = $1 OR i = $1", { "1": "2" })[0]!, /\(\$1::numeric\)/);
+    for (const ok of [
+      "i = $1 OR i > $1 + 1",
+      "i IN ($1, 5) OR i = $1",
+      "r = $1 OR r > $1",
+      "f = $1::float8 AND r = $1::float8",
+      "n = $1 OR n * $1 > 4",
+      "i = $1 OR t = $2 OR n = $3",
+    ]) {
+      assert.deepEqual(numberProblems(ok, { "1": "2", "2": "x", "3": "0.1" }), [], ok);
+    }
   });
 
   it("rejects a parameter that was not provided", () => {

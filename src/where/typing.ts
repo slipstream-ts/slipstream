@@ -2092,8 +2092,9 @@ const TEXT_ARGUMENT_FNS = new Set([
  * as. In `d = $1 AND ts = $1` the parameter is a date, so '2026-01-01 12:00' is midnight in the
  * timestamp comparison too. The evaluator reads every use on its own (a date here, a noon
  * timestamp there) and would pick other rows than the snapshot query, so a parameter that is
- * used as two different types, one of them a type whose constants Postgres converts
- * (date/time, interval, uuid, enum, bytea, json), is reported.
+ * used as two different types is reported when one of them is a type whose constants Postgres
+ * converts (date/time, interval, uuid, enum, bytea, json), or when both are number types:
+ * in `f = $1 AND r = $1` the parameter is a float8, and 0.1 as a float8 is not the real 0.1.
  *
  * The type of each use is the one an untyped constant in that place is read as. Uses the
  * rules below don't cover (arguments of other functions, IS NULL, a subquery) are left out,
@@ -2263,12 +2264,18 @@ function findParamTypeConflicts(ast: WhereAst, colMap: ColumnMap): string[] {
     const base = key.replace(/\[\]$/, "");
     return base.startsWith("enum ") || base === "json" || CANONICAL_TEXT_TYPES.has(base);
   };
+  const NUMBER_KEYS = new Set(["int", "numeric", "float8", "float4"]);
   const conflicts: string[] = [];
   for (const [index, keys] of [...uses].sort((a, b) => a[0] - b[0])) {
     const distinct = [...new Set(keys)];
-    if (distinct.length < 2 || !distinct.some(converted)) continue;
+    if (distinct.length < 2) continue;
+    const numbers = new Set(distinct.map((k) => k.replace(/\[\]$/, "")).filter((k) => NUMBER_KEYS.has(k)));
+    if (!distinct.some(converted) && numbers.size < 2) continue;
     const names = distinct.map((k) => k.replace(/^enum /, ""));
-    const example = distinct.find(converted)!.replace(/^enum /, "");
+    // For numbers: the type Postgres would pick for both (float8 once a float is involved).
+    const example =
+      distinct.find(converted)?.replace(/^enum /, "") ??
+      (numbers.has("float8") || numbers.has("float4") ? "float8" : "numeric");
     conflicts.push(
       `Parameter $${index} is used as ${names.slice(0, -1).join(", ")} and as ${names[names.length - 1]}. Postgres reads a parameter as one type everywhere (the first it is used as), which electric-ts can't reproduce for these types. Use a separate parameter for each type, or cast every use to the same type ($${index}::${example}).`
     );

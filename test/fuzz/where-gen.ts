@@ -283,6 +283,15 @@ const TYPED_FAMILIES: Record<string, TypedFamily> = {
   },
   bytea: { exprs: ["ba"], casts: ["bytea"], literals: BYTEA_LITERALS },
 };
+/**
+ * Number columns for a parameter that is used twice. Not part of TYPED_FAMILIES: numbers need
+ * no conversion by Postgres, but a parameter used as two number types is typed once, too.
+ */
+const NUMBER_REUSE_FAMILY: TypedFamily = {
+  exprs: ["i", "i", "b", "f", "r", "r", "n", "(i + 1)", "(n * 2)"],
+  casts: ["int", "int8", "numeric", "float8", "real"],
+  literals: ["2", "0.1", "1.5", "-2", "10", "3", "0.10", "16777217", "1e0", "2.5"],
+};
 const TYPED_FAMILY_PICKS = [
   "instant", "instant", "instant", "time", "time", "interval", "interval", "uuid", "enum", "enum", "bytea",
 ];
@@ -722,6 +731,10 @@ class ClauseBuilder {
           return `(${e} IS DISTINCT FROM ${p})`;
         case 4:
           return `((${e}, i) ${op} (${p}, 0))`;
+        case 5:
+          // i / $1 divides as integers only if the parameter is one
+          if (fam === NUMBER_REUSE_FAMILY) return `((${e} ${r.pick(["+", "*", "/"])} ${p}) ${op} 2)`;
+          return `(${e} ${op} ${p})`;
         default:
           return r.bool(0.75) ? `(${e} ${op} ${p})` : `(${p} ${op} ${e})`;
       }
@@ -875,7 +888,7 @@ class ClauseBuilder {
     kinds.push("reuse");
     switch (r.pick(kinds)) {
       case "reuse":
-        return this.reusedParam(fam);
+        return this.reusedParam(this.f.numeric && r.bool(0.35) ? NUMBER_REUSE_FAMILY : fam);
       case "mixed":
         return this.mixedArrayPredicate(fam);
       case "in": {
