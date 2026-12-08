@@ -20,9 +20,10 @@ import {
   canonicalRoutingKey,
   castArrayTyped,
   readUnknownArray,
-  canonicalNumberKey,
-  subqueryKeyDomain,
-  type SubqueryKeyDomain,
+  subqueryDependencyKey,
+  subqueryKeyPlans,
+  subqueryNumberKey,
+  type SubqueryKeyPlan,
   rowFieldArrayElems,
   rowFieldDomains,
   castTyped,
@@ -120,10 +121,13 @@ function subqueryKeyMatches(
   colMap: Map<string, RelationColumn> | undefined,
   subquery?: SubquerySpec
 ): boolean {
-  const depTypes = subquery?.hasCasts ? undefined : subquery?.columnTypes;
-  if (depTypes && depTypes.length === vals.length && depTypes.every((t) => t !== undefined)) {
-    return typedSubqueryKeyMatches(set, vals, nodes, colMap, depTypes as string[]);
-  }
+  const exprTypes = nodes.map((node) => nodeInfo(node, colMap).type);
+  // A cast whose target was not recorded can't be followed: match by text forms below.
+  const castsKnown = !subquery?.hasCasts || subquery.columnCasts !== undefined;
+  const plans = castsKnown
+    ? subqueryKeyPlans(exprTypes, subquery?.columnTypes, subquery?.columnCasts, PG_CAST_ALIASES)
+    : undefined;
+  if (plans) return typedSubqueryKeyMatches(set, vals, exprTypes, plans);
   if (set.has(encodeSubqueryTupleKey(vals))) return true;
   const options = vals.map((v, i) => subqueryKeyForms(v, nodes[i]!, colMap));
   if (options.every((o) => o.length === 1)) return false;
@@ -145,29 +149,26 @@ function subqueryKeyMatches(
 /**
  * Membership with the dependency column types known: both sides are brought to the type
  * Postgres compares them in. A real 1e-05 is not the float8 1e-05 although both print the
- * same, and numeric 1.5 is 1.50.
+ * same, and numeric 1.5 is 1.50. A cast on the SELECT target is applied to the dependency
+ * value first: `f IN (SELECT r::float8 ...)` compares f with the widened real.
  */
 function typedSubqueryKeyMatches(
   set: ReadonlySet<string>,
   vals: unknown[],
-  nodes: WhereAst[],
-  colMap: Map<string, RelationColumn> | undefined,
-  depTypeNames: string[]
+  exprTypes: SqlType[],
+  plans: SubqueryKeyPlan[]
 ): boolean {
-  const depTypes = depTypeNames.map((t) => sqlTypeOfPgType(t));
-  const exprTypes = nodes.map((node) => nodeInfo(node, colMap).type);
-  const domains = depTypes.map((dep, i) => subqueryKeyDomain(exprTypes[i]!, dep));
-  if (domains.every((d) => d === undefined)) return set.has(encodeSubqueryTupleKey(vals));
+  if (plans.every((p) => p.domain === undefined)) return set.has(encodeSubqueryTupleKey(vals));
   const parts = vals.map((v, i) => {
-    const domain = domains[i];
-    if (domain === undefined) return namespaceSubqueryScalar(v);
-    // An untyped value takes the dependency column's type.
-    const from = exprTypes[i] === "unknown" ? depTypes[i]! : exprTypes[i]!;
-    const key = canonicalNumberKey(domain, v, from);
+    const plan = plans[i]!;
+    if (plan.domain === undefined) return namespaceSubqueryScalar(v);
+    // An untyped value takes the type it is compared with.
+    const from = exprTypes[i] === "unknown" ? plan.castType ?? plan.colType : exprTypes[i]!;
+    const key = subqueryNumberKey(plan.domain, v, from);
     return key === null ? namespaceSubqueryScalar(v) : `v:${key}`;
   });
   const key = parts.length === 1 ? parts[0]! : JSON.stringify(parts);
-  return normalizedKeySet(set, domains, depTypes).has(key);
+  return normalizedKeySet(set, plans).has(key);
 }
 
 const normalizedKeySets = new WeakMap<
@@ -179,12 +180,10 @@ const normalizedKeySets = new WeakMap<
  * The dependency keys with each number brought to its comparison domain, built once per
  * dependency set (the sets are replaced, not mutated, when a dependency changes).
  */
-function normalizedKeySet(
-  set: ReadonlySet<string>,
-  domains: (SubqueryKeyDomain | undefined)[],
-  depTypes: SqlType[]
-): Set<string> {
-  const signature = domains.map((d, i) => (d ? `${d}:${depTypes[i]}` : "")).join("|");
+function normalizedKeySet(set: ReadonlySet<string>, plans: SubqueryKeyPlan[]): Set<string> {
+  const signature = plans
+    .map((p) => (p.domain ? `${p.domain}:${p.colType}${p.castType ? `>${p.castType}` : ""}` : ""))
+    .join("|");
   let bySignature = normalizedKeySets.get(set);
   if (!bySignature) {
     bySignature = new Map();
@@ -193,14 +192,14 @@ function normalizedKeySet(
   const cached = bySignature.get(signature);
   if (cached && cached.size === set.size) return cached.keys;
   const normalize = (part: unknown, i: number): unknown => {
-    const domain = domains[i];
-    if (domain === undefined || typeof part !== "string" || !part.startsWith("v:")) return part;
-    const key = canonicalNumberKey(domain, part.slice(2), depTypes[i]!);
+    const plan = plans[i]!;
+    if (plan.domain === undefined || typeof part !== "string" || !part.startsWith("v:")) return part;
+    const key = subqueryDependencyKey(plan, part.slice(2));
     return key === null ? part : `v:${key}`;
   };
   const keys = new Set<string>();
   for (const key of set) {
-    if (domains.length === 1) {
+    if (plans.length === 1) {
       keys.add(normalize(key, 0) as string);
       continue;
     }
@@ -211,7 +210,7 @@ function normalizedKeySet(
       parts = null;
     }
     keys.add(
-      Array.isArray(parts) && parts.length === domains.length
+      Array.isArray(parts) && parts.length === plans.length
         ? JSON.stringify(parts.map(normalize))
         : key
     );

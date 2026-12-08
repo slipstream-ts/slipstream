@@ -30,6 +30,11 @@ export interface SubquerySpec {
   /** True when a SELECT target carries a cast, so the keys are not in the column's own type. */
   hasCasts?: boolean;
   /**
+   * Cast target of each SELECT target (`SELECT r::float8` gives "float8", an array cast ends in
+   * "[]"), undefined for a plain column. Only present when `hasCasts` is.
+   */
+  columnCasts?: (string | undefined)[];
+  /**
    * Postgres type name of each selected column (undefined for arrays and unknown columns),
    * filled in by the shape once the dependency's relation is known. The evaluator needs it to
    * test membership the way `expr = column` is resolved for the two types.
@@ -508,7 +513,14 @@ class Parser {
 
     return {
       columns,
-      ...(selectTargets.some((target) => target.kind === "cast") ? { hasCasts: true } : {}),
+      ...(selectTargets.some((target) => target.kind === "cast")
+        ? {
+            hasCasts: true,
+            columnCasts: selectTargets.map((target) =>
+              target.kind === "cast" ? `${target.targetType}${target.isArray ? "[]" : ""}` : undefined
+            ),
+          }
+        : {}),
       schema,
       table,
       alias,

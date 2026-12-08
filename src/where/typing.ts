@@ -173,6 +173,84 @@ export function rowFieldArrayElems(
 export type SubqueryKeyDomain = "numeric" | "float8" | "float4";
 
 /**
+ * How one column of `expr IN (SELECT column[::cast] ...)` is matched: the dependency keeps the
+ * raw text of `column` (of type `colType`); the value compared is that column cast to
+ * `castType` when the SELECT target has a cast; `domain` is the type the two sides are
+ * compared in, undefined when the raw texts can be compared as they are.
+ */
+export interface SubqueryKeyPlan {
+  domain: SubqueryKeyDomain | "int" | undefined;
+  colType: SqlType;
+  castType?: SqlType;
+}
+
+/**
+ * The plan for each column, or undefined when the dependency column types are not known or a
+ * cast is not one between number types (those keep the older matching by text forms).
+ */
+export function subqueryKeyPlans(
+  exprTypes: SqlType[],
+  columnTypes: (string | undefined)[] | undefined,
+  columnCasts: (string | undefined)[] | undefined,
+  castAliases: Record<string, string>
+): SubqueryKeyPlan[] | undefined {
+  if (!columnTypes || columnTypes.length !== exprTypes.length) return undefined;
+  const plans: SubqueryKeyPlan[] = [];
+  for (let i = 0; i < exprTypes.length; i++) {
+    const name = columnTypes[i];
+    if (name === undefined) return undefined;
+    const colType = sqlTypeOfPgType(name);
+    const exprType = exprTypes[i]!;
+    const cast = columnCasts?.[i];
+    if (cast === undefined) {
+      plans.push({ domain: subqueryKeyDomain(exprType, colType), colType });
+      continue;
+    }
+    const castType = sqlTypeOfPgType(castAliases[cast] ?? cast);
+    if (!isNumberFamily(castType) || !isNumberFamily(colType)) return undefined;
+    if (exprType !== "unknown" && !isNumberFamily(exprType)) return undefined;
+    const domain = commonType(exprType === "unknown" ? castType : exprType, castType);
+    plans.push({ domain: domain as SubqueryKeyPlan["domain"], colType, castType });
+  }
+  return plans;
+}
+
+/** One text per number in `domain`: see `canonicalNumberKey`; integers by their digits. */
+export function subqueryNumberKey(
+  domain: SubqueryKeyDomain | "int",
+  v: unknown,
+  from: SqlType
+): string | null {
+  if (domain !== "int") return canonicalNumberKey(domain, v, from);
+  const n = toIntValue(v);
+  return n === null ? null : String(n);
+}
+
+/**
+ * The key of a dependency value for `plan`, from the raw text the dependency holds: read in the
+ * column's type, cast as the SELECT target says, and brought to the comparison domain.
+ */
+export function subqueryDependencyKey(plan: SubqueryKeyPlan, raw: string): string | null {
+  if (plan.domain === undefined) return null;
+  if (plan.castType === undefined) return subqueryNumberKey(plan.domain, raw, plan.colType);
+  let value: unknown;
+  switch (plan.colType) {
+    case "int":
+      value = toIntValue(raw);
+      break;
+    case "numeric":
+      value = toNumericValue(raw);
+      break;
+    default:
+      value = toFloatValue(raw, plan.colType === "float4");
+  }
+  if (value === null) return null;
+  const cast = castTyped(value, plan.colType, plan.castType);
+  if (cast === null || cast === undefined) return null;
+  return subqueryNumberKey(plan.domain, cast, plan.castType);
+}
+
+/**
  * The type `expr IN (SELECT column ...)` compares its two sides in, when that is a number type
  * whose text has more than one form for a value (or differs between the two sides' types):
  * real vs float8 compares as float8, numeric 1.5 equals 1.50. Undefined when the raw text of

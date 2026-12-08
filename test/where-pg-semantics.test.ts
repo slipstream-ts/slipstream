@@ -696,6 +696,37 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     assert.deepEqual(ids, ["1"]);
   });
 
+  it("follows a cast on the subquery's SELECT column (fifteenth review)", async () => {
+    await admin.query(`CREATE TABLE "${schema}".reals (id int PRIMARY KEY, r real)`);
+    await admin.query(`CREATE TABLE "${schema}".readings (id int PRIMARY KEY, f float8)`);
+    await admin.query(`INSERT INTO "${schema}".reals VALUES (1, 1e-05)`);
+    const url = `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.readings`)}&where=${encodeURIComponent(
+      `f IN (SELECT r::float8 FROM "${schema}".reals)`
+    )}`;
+    const first = await fetch(`${url}&offset=-1`);
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.deepEqual(((await first.json()) as Array<{ value?: unknown }>).filter((m) => m.value), []);
+    const handle = first.headers.get("electric-handle")!;
+    let offset = first.headers.get("electric-offset")!;
+    // The real 1e-05 widened to float8 is 9.999999747378752e-06, not the float8 1e-05.
+    await admin.query(`INSERT INTO "${schema}".readings VALUES (1, 1e-05), (2, 9.999999747378752e-06)`);
+    const [expected] = await admin.query(
+      `SELECT id FROM "${schema}".readings WHERE f IN (SELECT r::float8 FROM "${schema}".reals)`
+    );
+    assert.deepEqual(expected!.rows.map((row) => row.id), ["2"]);
+    const ids: string[] = [];
+    const deadline = Date.now() + 10_000;
+    while (ids.length === 0 && Date.now() < deadline) {
+      const res = await fetch(`${url}&handle=${handle}&offset=${offset}&live=true`);
+      assert.ok(res.status === 200 || res.status === 204, `status ${res.status}`);
+      offset = res.headers.get("electric-offset") ?? offset;
+      if (res.status !== 200) continue;
+      const body = (await res.json()) as Array<{ value?: { id: string } }>;
+      ids.push(...body.filter((m) => m.value).map((m) => m.value!.id));
+    }
+    assert.deepEqual(ids, ["2"]);
+  });
+
   it("delivers inserts for equality on a domain over numeric and on an enum (tenth review)", async () => {
     await admin.query(`CREATE DOMAIN "${schema}".price AS numeric`);
     await admin.query(`CREATE TYPE "${schema}".mood AS ENUM ('sad', 'ok')`);
@@ -848,6 +879,57 @@ describe("The cost of a where clause stays in proportion to its length (#27, sec
     for (let k = 3; k < 800; k++) v = v.div(tiny)!;
     assert.equal(v.scale, 16);
     assert.equal(v.toString().length, 5 + 800 * 16 + 1 + 16);
+  });
+});
+
+describe("WHERE evaluator: fifteenth review of #27", () => {
+  it("subquery membership follows a number cast on the SELECT target", () => {
+    // The dependency keeps the raw text of its column; the cast is applied before comparing.
+    // Expected values are from Postgres 16 with child rows (1e-05, 1.5, 2.5, 7) and
+    // (0.1, 0.1, 0.1, 8) for (r real, n numeric, f float8, i int).
+    const run = (where: string, row: RowData, keys: string[], types: string[]) => {
+      const f = compileWhereClause(where, { "1": "2" });
+      f.subqueries[0]!.columnTypes = types;
+      return f.evaluate({ id: "1", ...row }, rel, new Map([[0, new Set(keys)]]));
+    };
+    const reals = ["v:1e-05", "v:0.1"];
+    const numerics = ["v:1.5", "v:0.1"];
+    const floats = ["v:2.5", "v:0.1"];
+    const ints = ["v:7", "v:8"];
+    // real widened to float8 is not the float8 that prints the same
+    assert.equal(run("f IN (SELECT r::float8 FROM child)", { f: "1e-05" }, reals, ["float4"]), false);
+    assert.equal(run("f NOT IN (SELECT r::float8 FROM child)", { f: "1e-05" }, reals, ["float4"]), true);
+    assert.equal(run("f IN (SELECT r::float8 FROM child)", { f: "9.999999747378752e-06" }, reals, ["float4"]), true);
+    // numeric -> int rounds half away from zero, float8 -> int8 rounds half to even
+    assert.equal(run("i IN (SELECT n::int FROM child)", { i: "2" }, numerics, ["numeric"]), true);
+    assert.equal(run("i IN (SELECT n::int FROM child)", { i: "1" }, numerics, ["numeric"]), false);
+    assert.equal(run("i IN (SELECT n::int FROM child)", { i: "0" }, numerics, ["numeric"]), true);
+    assert.equal(run("$1 IN (SELECT n::int8 FROM child)", {}, numerics, ["numeric"]), true);
+    assert.equal(run("b IN (SELECT f::int8 FROM child)", { b: "2" }, floats, ["float8"]), true);
+    assert.equal(run("b IN (SELECT f::int8 FROM child)", { b: "3" }, floats, ["float8"]), false);
+    assert.equal(run("b IN (SELECT f::int8 FROM child)", { b: "0" }, floats, ["float8"]), true);
+    // real -> numeric keeps six digits; numeric ignores trailing zeros
+    assert.equal(run("n IN (SELECT r::numeric FROM child)", { n: "0.1" }, reals, ["float4"]), true);
+    assert.equal(run("n IN (SELECT r::numeric FROM child)", { n: "0.10" }, reals, ["float4"]), true);
+    assert.equal(run("n IN (SELECT r::numeric FROM child)", { n: "0.00001" }, reals, ["float4"]), true);
+    assert.equal(run("f IN (SELECT n::float8 FROM child)", { f: "0.1" }, numerics, ["numeric"]), true);
+    assert.equal(run("f IN (SELECT n::float8 FROM child)", { f: "1.5" }, numerics, ["numeric"]), true);
+    // float8 narrowed to real equals the real; without the cast the real is widened instead
+    assert.equal(run("r IN (SELECT f::real FROM child)", { r: "0.1" }, floats, ["float8"]), true);
+    assert.equal(run("r IN (SELECT f FROM child)", { r: "0.1" }, floats, ["float8"]), false);
+    assert.equal(run("r IN (SELECT f::real FROM child)", { r: "2.5" }, floats, ["float8"]), true);
+    assert.equal(run("n IN (SELECT i::numeric FROM child)", { n: "7.0" }, ints, ["int4"]), true);
+    assert.equal(run("n IN (SELECT i::numeric FROM child)", { n: "7.5" }, ints, ["int4"]), false);
+    assert.equal(run("f IN (SELECT i::float4 FROM child)", { f: "7" }, ints, ["int4"]), true);
+    assert.equal(run("f IN (SELECT f::float4 FROM child)", { f: "0.1" }, floats, ["float8"]), false);
+    assert.equal(run("f IN (SELECT f::float4 FROM child)", { f: "0.10000000149011612" }, floats, ["float8"]), true);
+    // several columns, one with a cast
+    const pairs = ['["v:1.5","v:2.5"]', '["v:0.1","v:0.1"]'];
+    assert.equal(run("(i, f) IN (SELECT n::int, f FROM child)", { i: "2", f: "0.1" }, pairs, ["numeric", "float8"]), false);
+    assert.equal(run("(i, f) IN (SELECT n::int, f FROM child)", { i: "2", f: "2.5" }, pairs, ["numeric", "float8"]), true);
+    // a cast to text is matched by the column's text, as before
+    assert.equal(run("t IN (SELECT i::text FROM child)", { t: "7" }, ints, ["int4"]), true);
+    assert.equal(run("t IN (SELECT i::text FROM child)", { t: "9" }, ints, ["int4"]), false);
   });
 });
 
