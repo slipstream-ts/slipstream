@@ -499,8 +499,9 @@ describe("Shapes that depend on a non-C collation are rejected (#17)", () => {
     assert.deepEqual(compileWhereClause("i < 3 AND f > 1").collationProblems(en), []);
     assert.deepEqual(compileWhereClause("t < 'b'").collationProblems(rel), []);
     // two literals compare under the database default
-    assert.equal(compileWhereClause("$1 < 'b'").collationProblems(relation(C, EN_US)).length, 1);
-    assert.deepEqual(compileWhereClause("t < $1").collationProblems(relation(C, EN_US)), []);
+    const p = { "1": "a" };
+    assert.equal(compileWhereClause("$1 < 'b'", p).collationProblems(relation(C, EN_US)).length, 1);
+    assert.deepEqual(compileWhereClause("t < $1", p).collationProblems(relation(C, EN_US)), []);
   });
 
   it("flags any text comparison under a nondeterministic collation", () => {

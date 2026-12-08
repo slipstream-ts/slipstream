@@ -22,8 +22,14 @@ import type {
   WalChange,
 } from "../types.ts";
 import {
+  WhereConstantError,
+  resolveWhereConstants,
+  restoreWhereConstants,
+} from "../where/constants.ts";
+import {
   canonicalIndexString,
   compileWhereClause,
+  type CompiledWhereFilter,
 } from "../where/evaluator.ts";
 import {
   evaluateSubsetInMemory,
@@ -154,6 +160,25 @@ export class ShapeManager {
       const meta = this.store.getShapeMeta(handle);
       if (!meta || !meta.relation) continue;
 
+      // The filter's constants were put in Postgres's canonical form when the shape was
+      // created, and that form was stored with it. A shape this can't be redone for (created
+      // before constants were canonicalized, or using something no longer supported) would
+      // select different rows than Postgres, so it is dropped: its clients get a 409 and
+      // re-create it against the database.
+      let whereFilter: CompiledWhereFilter | null = null;
+      if (meta.definition.where) {
+        const restored = this.restoreWhereFilter(meta.definition, meta.relation);
+        if ("reason" in restored) {
+          this.onShapeError?.(
+            handle,
+            new Error(`Dropping persisted shape ${handle}: ${restored.reason}`)
+          );
+          this.store.deleteShape(handle);
+          continue;
+        }
+        whereFilter = restored.filter;
+      }
+
       this.recordKnownRelation(meta.relation);
 
       const instance = new ShapeInstance({
@@ -164,6 +189,7 @@ export class ShapeManager {
         chunkBytesThreshold:
           meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
         stackId: this.stackId,
+        whereFilter,
       });
 
       const tableKey = `${meta.definition.schema}.${meta.definition.table}`;
@@ -176,6 +202,83 @@ export class ShapeManager {
         this.byHandle.set(handle, instance);
         this.activeByShapeKey.set(meta.shapeKey, instance);
       }
+    }
+  }
+
+  private restoreWhereFilter(
+    def: ShapeDefinition,
+    relation: RelationInfo
+  ): { filter: CompiledWhereFilter } | { reason: string } {
+    try {
+      const compiled = compileWhereClause(def.where!, def.params);
+      const problems = compiled.typeProblems(relation, { restored: true });
+      if (problems.length > 0) return { reason: problems[0]! };
+      const { filter, unresolved } = restoreWhereConstants(
+        compiled,
+        relation,
+        def.whereConstants
+      );
+      if (unresolved > 0) {
+        return {
+          reason:
+            "its where clause has a date/time, interval or similar constant whose Postgres form was not stored",
+        };
+      }
+      return { filter };
+    } catch (err) {
+      return { reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * Checks `filter` against the table's catalog metadata and puts its constants in Postgres's
+   * canonical form. Throws `ShapeValidationError` (400) for anything the evaluator could not
+   * evaluate the way Postgres does.
+   */
+  private async prepareWhereFilter(
+    filter: CompiledWhereFilter,
+    relation: RelationInfo
+  ): Promise<{ filter: CompiledWhereFilter; constants: Record<string, string | null> }> {
+    const known = new Set(relation.columns.map((c) => c.name));
+    for (const col of filter.referencedColumns) {
+      if (!known.has(col)) {
+        throw new ShapeValidationError(
+          "where",
+          `Column "${col}" does not exist on table "${relation.schema}"."${relation.table}"`
+        );
+      }
+    }
+    // A clause whose rows depend on a collation the evaluator can't reproduce would silently
+    // diverge from Postgres (#17).
+    const collationProblems = filter.collationProblems(relation);
+    if (collationProblems.length > 0) {
+      throw new ShapeValidationError("where", collationProblems);
+    }
+    const typeProblems = filter.typeProblems(relation);
+    if (typeProblems.length > 0) {
+      throw new ShapeValidationError("where", typeProblems);
+    }
+    const provider = this.snapshotProvider;
+    try {
+      const resolved = await resolveWhereConstants(
+        filter,
+        relation,
+        provider.canonicalizeValues ? (reqs) => provider.canonicalizeValues!(reqs) : undefined
+      );
+      if (resolved.unresolved > 0) {
+        // Only a snapshot provider without `canonicalizeValues` gets here. Evaluating the
+        // constant as written would select other rows than the snapshot query does.
+        throw new ShapeValidationError(
+          "where",
+          "The where clause compares a date/time, interval, uuid, enum, bytea or jsonb value with a constant that Postgres has to convert, and this server's snapshot provider can't ask it to (it has no canonicalizeValues)."
+        );
+      }
+      return resolved;
+    } catch (err) {
+      if (err instanceof WhereConstantError) {
+        throw new ShapeValidationError("where", err.reasons);
+      }
+      throw err;
     }
   }
 
@@ -316,10 +419,12 @@ export class ShapeManager {
     if (parsedFilter && parsedFilter.subqueries.length > 0) {
       for (let idx = 0; idx < parsedFilter.subqueries.length; idx++) {
         const sub = parsedFilter.subqueries[idx]!;
+        const depParams = pickReferencedParams(def.params, sub.whereSql);
         const depDef: ShapeDefinition = {
           schema: sub.schema ?? def.schema,
           table: sub.table,
           where: sub.whereSql,
+          ...(depParams ? { params: depParams } : {}),
           replica: "full",
         };
         const depShape = await this.getOrCreateShape(depDef);
@@ -333,7 +438,12 @@ export class ShapeManager {
 
     // 2. Ensure PostgreSQL PUBLICATION + REPLICA IDENTITY FULL BEFORE taking snapshot!
     let preFetchedRel: RelationInfo | null = null;
-    if (this.publicationManager && this.snapshotProvider.getRelationInfo) {
+    let whereFilter = parsedFilter;
+    let storedDef = def;
+    if (
+      this.snapshotProvider.getRelationInfo &&
+      (this.publicationManager || parsedFilter)
+    ) {
       preFetchedRel = await this.snapshotProvider.getRelationInfo(
         def.schema,
         def.table
@@ -343,12 +453,16 @@ export class ShapeManager {
           `Relation "${def.schema}"."${def.table}" does not exist`
         );
       }
-      // Reject before touching the publication: a clause whose rows depend on a collation the
-      // evaluator can't reproduce would silently diverge from Postgres (#17).
-      const collationProblems = parsedFilter?.collationProblems(preFetchedRel) ?? [];
-      if (collationProblems.length > 0) {
-        throw new ShapeValidationError("where", collationProblems);
+      // Validate before touching the publication.
+      if (parsedFilter) {
+        const prepared = await this.prepareWhereFilter(parsedFilter, preFetchedRel);
+        whereFilter = prepared.filter;
+        if (Object.keys(prepared.constants).length > 0) {
+          storedDef = { ...def, whereConstants: prepared.constants };
+        }
       }
+    }
+    if (this.publicationManager && preFetchedRel) {
       await this.publicationManager.addShape(handle, {
         schema: preFetchedRel.schema,
         table: preFetchedRel.table,
@@ -377,11 +491,11 @@ export class ShapeManager {
       const instance = new ShapeInstance({
         handle,
         shapeKey,
-        definition: def,
+        definition: storedDef,
         store: this.store,
         chunkBytesThreshold: this.chunkBytesThreshold,
         stackId: this.stackId,
-        whereFilter: parsedFilter,
+        whereFilter,
       });
 
       // Seed subquery dependency sets prior to snapshot initialization
@@ -1005,4 +1119,19 @@ export class ShapeManager {
 
     return out;
   }
+}
+
+/** The subset of `params` that `sql` references (`$1`, `$2`, ...), or undefined if none. */
+function pickReferencedParams(
+  params: Record<string, unknown> | undefined,
+  sql: string | undefined
+): Record<string, unknown> | undefined {
+  if (!params || !sql) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const m of sql.matchAll(/\$(\d+)/g)) {
+    const key = m[1]!;
+    if (key in params) out[key] = params[key];
+    else if (`$${key}` in params) out[key] = params[`$${key}`];
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }

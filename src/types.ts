@@ -122,6 +122,13 @@ export interface RelationColumn {
   /** The column's type is an enum (pg_type.typtype 'e'), from the catalog. */
   isEnum?: boolean;
   isGenerated?: boolean;
+  /** Schema of a user-defined type (enum, domain, ...), for building casts to it. */
+  typeSchema?: string;
+  /**
+   * Labels of an enum type in sort order (`pg_enum.enumsortorder`). Enum values compare by
+   * this order, not by their text. For an enum[] column these are the element type's labels.
+   */
+  enumLabels?: string[];
   /** Effective collation of a collatable (text-like) column, from the catalog. */
   collation?: PgCollationInfo;
 }
@@ -158,6 +165,12 @@ export interface RelationInfo {
   columns: RelationColumn[];
   /** The database's default collation (used for text literals compared to each other). */
   defaultCollation?: PgCollationInfo;
+  /**
+   * Version of the catalog introspection that produced this metadata. Shapes persist their
+   * relation, so this tells a restored shape whether fields added later (2: `enumLabels`)
+   * would be present if they applied.
+   */
+  catalogVersion?: number;
 }
 
 export type RowData = Record<string, unknown>;
@@ -244,6 +257,13 @@ export interface ShapeDefinition {
   table: string;
   where?: string;
   params?: Record<string, unknown>;
+  /**
+   * Set by the server, never by a request, and not part of the shape's identity: the
+   * Postgres-canonical text of each constant in `where` that is compared with a date/time,
+   * interval, uuid, enum or bytea value (see `src/where/constants.ts`). Persisted with the
+   * shape so a restart restores the filter without asking Postgres again.
+   */
+  whereConstants?: Record<string, string | null>;
   columns?: string[];
   replica: ReplicaMode;
   logMode?: LogMode;
@@ -310,6 +330,21 @@ export interface SubsetSnapshotResult {
  * Pluggable snapshot provider so ShapeManager works against live Postgres
  * or an in-memory/mock database in tests.
  */
+export interface PgCanonicalizeRequest {
+  /** Input text, as it would appear in a quoted literal or a bound parameter. */
+  value: string;
+  /** SQL name of the target type, already quoted where needed (`date`, `"public"."mood"`). */
+  type: string;
+  /** SQL name of the type `value` is first read as; omitted for an untyped literal. */
+  from?: string;
+  /** The target (and `from`) is an array of the type. */
+  isArray: boolean;
+}
+
+export type PgCanonicalizeResult =
+  | { ok: true; text: string | null }
+  | { ok: false; error: string };
+
 export interface SnapshotProvider {
   queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot>;
   queryTableSnapshotStream?(
@@ -328,6 +363,12 @@ export interface SnapshotProvider {
   ): Promise<SubsetSnapshotResult>;
   getRelationInfo?(schema: string, table: string): Promise<RelationInfo | null>;
   getRelationInfoByOid?(oid: number): Promise<RelationInfo | null>;
+  /**
+   * Converts each value to the text Postgres prints for it in the given type
+   * (`$1::type::text`), with the session settings snapshots and replication use. A value
+   * Postgres rejects comes back as an error, not a rejection of the whole call.
+   */
+  canonicalizeValues?(requests: readonly PgCanonicalizeRequest[]): Promise<PgCanonicalizeResult[]>;
   queryRows?(
     schema: string,
     table: string,

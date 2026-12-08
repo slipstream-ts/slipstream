@@ -10,6 +10,8 @@
 import os from "node:os";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import type {
+  PgCanonicalizeRequest,
+  PgCanonicalizeResult,
   PgSnapshot,
   RelationInfo,
   RowData,
@@ -342,6 +344,13 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
       schema,
       table,
     });
+  }
+
+  /** A few tiny queries per shape creation: not worth a worker round trip. */
+  canonicalizeValues(
+    requests: readonly PgCanonicalizeRequest[]
+  ): Promise<PgCanonicalizeResult[]> {
+    return this.fallback.canonicalizeValues(requests);
   }
 
   async getRelationInfoByOid(oid: number): Promise<RelationInfo | null> {

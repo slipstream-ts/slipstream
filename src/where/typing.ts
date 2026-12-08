@@ -7,6 +7,10 @@
  * from the relation's column types and literal kinds the same way Postgres resolves them:
  * - integer literal -> int, decimal literal (`1.5`, `1e3`) -> numeric, `'...'`/`$n` -> unknown
  * - unknown adopts the other operand's type; int + numeric -> numeric; anything + float -> float8
+ *
+ * Date/time, interval, uuid, enum and bytea values are held as the canonical text Postgres
+ * prints for them and compared by decoding that text (pgtypes.ts). Constants compared with
+ * them are put in the same form by Postgres when the shape is created (constants.ts).
  */
 
 import type { PgCollationInfo, RelationColumn, RelationInfo } from "../types.ts";
@@ -22,7 +26,16 @@ import {
   parsePgInteger,
   roundHalfEven,
 } from "./numeric.ts";
+import { pgJsonbEquals } from "./jsonb.ts";
 import type { WhereAst } from "./parser.ts";
+import {
+  canonicalizeUuid,
+  castPgInstantText,
+  comparePgInstants,
+  comparePgIntervals,
+  comparePgTimes,
+  isCanonicalPgText,
+} from "./pgtypes.ts";
 
 export type SqlType =
   | "int"
@@ -31,8 +44,26 @@ export type SqlType =
   | "float8"
   | "text"
   | "bool"
+  | "date"
+  | "timestamp"
+  | "timestamptz"
+  | "time"
+  | "timetz"
+  | "interval"
+  | "uuid"
+  | "enum"
+  | "bytea"
+  | "jsonb"
+  | "json"
   | "unknown"
   | "other";
+
+/** An enum type: how to name it in SQL, and where each label sorts. */
+export interface PgEnumType {
+  /** Quoted, schema-qualified where known: `"public"."mood"`. */
+  readonly sqlName: string;
+  readonly order: ReadonlyMap<string, number>;
+}
 
 export interface NodeInfo {
   readonly type: SqlType;
@@ -48,12 +79,16 @@ export interface NodeInfo {
   readonly itemDomains?: readonly SqlType[];
   /** Collation that applies to a text-valued node (column-derived, else undefined = default). */
   readonly collation?: PgCollationInfo;
+  /** The enum type of an enum-valued node, or of a comparison whose domain is `enum`. */
+  readonly enumType?: PgEnumType;
   /**
    * Set when an operand of a comparison, containment, `||`, IN, BETWEEN or
    * COALESCE/NULLIF/GREATEST/LEAST is an array: the element type an untyped literal or
    * parameter next to it is read as (`rs = '{0.1}'` compares two real[] values).
    */
   readonly arrayElem?: SqlType;
+  /** The enum type of those array operands' elements, when `arrayElem` is `enum`. */
+  readonly arrayElemEnum?: PgEnumType;
 }
 
 export type ColumnMap = Map<string, RelationColumn>;
@@ -72,7 +107,80 @@ export function sqlTypeOfPgType(typeName: string, dims = 0): SqlType {
   if (typeName === "float4" || typeName === "real") return "float4";
   if (TEXT_TYPES.has(typeName)) return "text";
   if (typeName === "bool" || typeName === "boolean") return "bool";
+  if (CANONICAL_TEXT_TYPES.has(typeName) && typeName !== "enum") return typeName as SqlType;
+  if (typeName === "json") return "json";
   return "other";
+}
+
+/**
+ * Types whose values the evaluator holds as the text Postgres prints for them. Each has one
+ * spelling per value (except interval and jsonb, which are decoded to compare), so constants
+ * must be given that spelling too.
+ */
+const CANONICAL_TEXT_TYPES: ReadonlySet<string> = new Set([
+  "date",
+  "timestamp",
+  "timestamptz",
+  "time",
+  "timetz",
+  "interval",
+  "uuid",
+  "enum",
+  "bytea",
+  "jsonb",
+]);
+
+export function isCanonicalTextType(t: SqlType): boolean {
+  return CANONICAL_TEXT_TYPES.has(t);
+}
+
+/** Types the evaluator has no arithmetic, concatenation or pattern matching for. */
+function isOpaqueType(t: SqlType): boolean {
+  return CANONICAL_TEXT_TYPES.has(t) || t === "json";
+}
+
+const INSTANT_RANK: Partial<Record<SqlType, number>> = { date: 0, timestamp: 1, timestamptz: 2 };
+
+function quoteSqlIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+const enumTypes = new WeakMap<RelationColumn, PgEnumType>();
+
+/** The enum type of a column whose catalog metadata lists its labels, else undefined. */
+export function enumTypeOfColumn(meta: RelationColumn): PgEnumType | undefined {
+  if (!meta.enumLabels) return undefined;
+  let t = enumTypes.get(meta);
+  if (!t) {
+    t = {
+      sqlName: meta.typeSchema
+        ? `${quoteSqlIdent(meta.typeSchema)}.${quoteSqlIdent(meta.typeName)}`
+        : quoteSqlIdent(meta.typeName),
+      order: new Map(meta.enumLabels.map((label, idx) => [label, idx])),
+    };
+    enumTypes.set(meta, t);
+  }
+  return t;
+}
+
+/** Type of a scalar value of a column's (element) type. */
+function columnValueInfo(meta: RelationColumn): NodeInfo {
+  const enumType = enumTypeOfColumn(meta);
+  if (enumType) return { type: "enum", enumType };
+  const type = sqlTypeOfPgType(meta.typeName);
+  return type === "text" ? { type, collation: meta.collation } : { type };
+}
+
+/** Type a `::name` cast produces. An enum is recognized by a column of the relation having it. */
+function castTargetInfo(targetType: string, colMap: ColumnMap | undefined): NodeInfo {
+  const type = sqlTypeOfPgType(targetType);
+  if (type !== "other" || !colMap) return { type };
+  for (const meta of colMap.values()) {
+    if (meta.enumLabels && meta.typeName.toLowerCase() === targetType) {
+      return { type: "enum", enumType: enumTypeOfColumn(meta) };
+    }
+  }
+  return { type };
 }
 
 function isNumberFamily(t: SqlType): boolean {
@@ -88,6 +196,12 @@ export function commonType(a: SqlType, b: SqlType): SqlType {
     if (a === "float4" || a === "float8" || b === "float4" || b === "float8") return "float8";
     return "numeric"; // int + numeric
   }
+  // date < timestamp < timestamptz: Postgres has cross-type operators that compare in the wider.
+  const ra = INSTANT_RANK[a];
+  const rb = INSTANT_RANK[b];
+  if (ra !== undefined && rb !== undefined) return ra > rb ? a : b;
+  // time is implicitly cast to timetz.
+  if ((a === "time" && b === "timetz") || (a === "timetz" && b === "time")) return "timetz";
   return "other";
 }
 
@@ -137,6 +251,20 @@ export function rowFieldDomains(
   return left.elements.map((el, i) =>
     comparisonDomain(commonType(nodeInfo(el, colMap).type, nodeInfo(right.elements[i]!, colMap).type))
   );
+}
+
+/** For a row comparison, the enum type of each field pair that compares enum values. */
+export function rowFieldEnums(
+  left: WhereAst,
+  right: WhereAst,
+  colMap: ColumnMap | undefined
+): (PgEnumType | undefined)[] | undefined {
+  if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return undefined;
+  if (left.elements.length !== right.elements.length) return undefined;
+  const enums = left.elements.map(
+    (el, i) => nodeInfo(el, colMap).enumType ?? nodeInfo(right.elements[i]!, colMap).enumType
+  );
+  return enums.some((e) => e !== undefined) ? enums : undefined;
 }
 
 export type SubqueryKeyDomain = "numeric" | "float8" | "float4";
@@ -200,10 +328,24 @@ function nodeInfoSlow(node: WhereAst, key: object, colMap: ColumnMap | undefined
   if (!info) {
     info = inferNode(node, colMap);
     const arrayElem = arrayOperandElem(node, colMap);
-    if (arrayElem !== undefined) info = { ...info, arrayElem };
+    if (arrayElem !== undefined) {
+      info = {
+        ...info,
+        arrayElem: arrayElem.type,
+        ...(arrayElem.enumType ? { arrayElemEnum: arrayElem.enumType } : {}),
+      };
+    }
     memo.set(node, info);
   }
   return info;
+}
+
+/** Info of a node that compares its operands (of infos `a`, `b`, ...) in `type`. */
+function comparisonInfo(type: SqlType, ...operands: NodeInfo[]): NodeInfo {
+  const domain = comparisonDomain(type);
+  const collation = operands.find((o) => o.collation)?.collation;
+  const enumType = domain === "enum" ? operands.find((o) => o.enumType)?.enumType : undefined;
+  return { type: "bool", domain, collation, ...(enumType ? { enumType } : {}) };
 }
 
 const BOOL: NodeInfo = { type: "bool" };
@@ -223,18 +365,20 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     }
     case "param":
       return UNKNOWN;
+    case "const":
+      if (node.isArray) return OTHER;
+      return node.enumType ? { type: node.type, enumType: node.enumType } : { type: node.type };
     case "column": {
       const meta = colMap?.get(node.name);
       if (!meta) return OTHER;
-      const type = sqlTypeOfPgType(meta.typeName, meta.dimensions ?? 0);
-      return type === "text" || (meta.dimensions ?? 0) > 0
-        ? { type, collation: meta.collation }
-        : { type };
+      if ((meta.dimensions ?? 0) > 0) return { type: "other", collation: meta.collation };
+      return columnValueInfo(meta);
     }
     case "cast": {
+      if (node.isArray) return OTHER;
       const inner = nodeInfo(node.expr, colMap);
-      const type = node.isArray ? "other" : sqlTypeOfPgType(node.targetType);
-      return type === "text" ? { type, collation: inner.collation } : { type };
+      const target = castTargetInfo(node.targetType, colMap);
+      return target.type === "text" ? { type: "text", collation: inner.collation } : target;
     }
     case "unary": {
       if (node.op === "NOT") return BOOL;
@@ -258,11 +402,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
         case "<=":
         case ">":
         case ">=":
-          return {
-            type: "bool",
-            domain: comparisonDomain(commonType(l.type, r.type)),
-            collation: l.collation ?? r.collation,
-          };
+          return comparisonInfo(commonType(l.type, r.type), l, r);
         case "||": {
           if (isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap)) return OTHER;
           return { type: "text", collation: l.collation ?? r.collation };
@@ -276,11 +416,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "is_distinct": {
       const l = nodeInfo(node.left, colMap);
       const r = nodeInfo(node.right, colMap);
-      return {
-        type: "bool",
-        domain: comparisonDomain(commonType(l.type, r.type)),
-        collation: l.collation ?? r.collation,
-      };
+      return comparisonInfo(commonType(l.type, r.type), l, r);
     }
     case "in": {
       const e = nodeInfo(node.expr, colMap);
@@ -301,27 +437,22 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           ? constDomain
           : comparisonDomain(commonType(e.type, items[idx]!.type))
       );
-      return { type: "bool", domain: constDomain, itemDomains, collation };
+      const enumType = [e, ...items].find((i) => i.enumType)?.enumType;
+      return { type: "bool", domain: constDomain, itemDomains, collation, ...(enumType ? { enumType } : {}) };
     }
     case "between": {
       const e = nodeInfo(node.expr, colMap);
       const lo = nodeInfo(node.low, colMap);
       const hi = nodeInfo(node.high, colMap);
       return {
-        type: "bool",
-        domain: comparisonDomain(commonType(e.type, lo.type)),
+        ...comparisonInfo(commonType(e.type, lo.type), e, lo, hi),
         domainHigh: comparisonDomain(commonType(e.type, hi.type)),
-        collation: e.collation ?? lo.collation ?? hi.collation,
       };
     }
     case "quantified": {
       const l = nodeInfo(node.left, colMap);
       const elem = arrayElementInfo(node.right, colMap);
-      return {
-        type: "bool",
-        domain: comparisonDomain(commonType(l.type, elem.type)),
-        collation: l.collation ?? elem.collation,
-      };
+      return comparisonInfo(commonType(l.type, elem.type), l, elem);
     }
     case "like": {
       const e = nodeInfo(node.expr, colMap);
@@ -343,7 +474,8 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           let t: SqlType = "unknown";
           for (const a of args) t = unionType(t, a.type);
           const domain = comparisonDomain(t);
-          return { type: domain, domain, collation: firstCollation };
+          const enumType = domain === "enum" ? args.find((a) => a.enumType)?.enumType : undefined;
+          return { type: domain, domain, collation: firstCollation, ...(enumType ? { enumType } : {}) };
         }
         case "NULLIF": {
           const a = args[0]?.type ?? "unknown";
@@ -352,8 +484,14 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           // NULLIF returns the first argument of the implied `=`, which may have been promoted
           // to the second argument's type: NULLIF(1, 2.2) is numeric. real is not promoted,
           // because real = float8 has its own operator: NULLIF(r, 0.1) stays real.
-          const type = a === "float4" && domain === "float8" ? "float4" : domain;
-          return { type, domain, collation: firstCollation };
+          // The same holds for date, timestamp and timestamptz, which compare with each other
+          // through cross-type operators: NULLIF(d, ts) is a date.
+          const keepsFirst =
+            (a === "float4" && domain === "float8") ||
+            (INSTANT_RANK[a] !== undefined && INSTANT_RANK[b] !== undefined);
+          const type = keepsFirst ? a : domain;
+          const enumType = domain === "enum" ? args.find((x) => x.enumType)?.enumType : undefined;
+          return { type, domain, collation: firstCollation, ...(enumType ? { enumType } : {}) };
         }
         case "ABS": {
           // abs('...') resolves to abs(float8), the preferred numeric type.
@@ -386,6 +524,7 @@ export function referencesColumn(node: WhereAst): boolean {
       return true;
     case "literal":
     case "param":
+    case "const":
       return false;
     case "unary":
     case "cast":
@@ -409,6 +548,7 @@ const ARRAY_PASSTHROUGH_FNS = new Set(["COALESCE", "NULLIF", "GREATEST", "LEAST"
 
 export function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
   if (node.kind === "array") return true;
+  if (node.kind === "const") return node.isArray;
   if (node.kind === "cast") return node.isArray;
   if (node.kind === "column") return (colMap?.get(node.name)?.dimensions ?? 0) > 0;
   if (node.kind === "binary" && node.op === "||") {
@@ -421,7 +561,10 @@ export function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): bool
 }
 
 /** Element type of the array operands of `node`, if it has any (see NodeInfo.arrayElem). */
-function arrayOperandElem(node: WhereAst, colMap: ColumnMap | undefined): SqlType | undefined {
+function arrayOperandElem(
+  node: WhereAst,
+  colMap: ColumnMap | undefined
+): { type: SqlType; enumType?: PgEnumType } | undefined {
   let parts: readonly WhereAst[];
   switch (node.kind) {
     case "binary":
@@ -445,10 +588,15 @@ function arrayOperandElem(node: WhereAst, colMap: ColumnMap | undefined): SqlTyp
       return undefined;
   }
   let t: SqlType | undefined;
+  let enumType: PgEnumType | undefined;
   for (const p of parts) {
-    if (isArrayNode(p, colMap)) t = unionType(t ?? "unknown", arrayElementInfo(p, colMap).type);
+    if (!isArrayNode(p, colMap)) continue;
+    const elem = arrayElementInfo(p, colMap);
+    t = unionType(t ?? "unknown", elem.type);
+    enumType ??= elem.enumType;
   }
-  return t;
+  if (t === undefined) return undefined;
+  return t === "enum" && enumType ? { type: t, enumType } : { type: t };
 }
 
 /** Element type of an array-valued node (`ARRAY[...]`, an array column or `::type[]`). */
@@ -462,15 +610,18 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
       t = unionType(t, i.type);
       collation ??= i.collation;
     }
-    return { type: t, collation };
+    const enumType =
+      t === "enum" ? node.elements.map((el) => nodeInfo(el, colMap)).find((i) => i.enumType)?.enumType : undefined;
+    return { type: t, collation, ...(enumType ? { enumType } : {}) };
+  }
+  if (node.kind === "const" && node.isArray) {
+    return node.enumType ? { type: node.type, enumType: node.enumType } : { type: node.type };
   }
   if (node.kind === "column") {
     const meta = colMap?.get(node.name);
-    if (meta && (meta.dimensions ?? 0) > 0) {
-      return { type: sqlTypeOfPgType(meta.typeName), collation: meta.collation };
-    }
+    if (meta && (meta.dimensions ?? 0) > 0) return columnValueInfo(meta);
   }
-  if (node.kind === "cast" && node.isArray) return { type: sqlTypeOfPgType(node.targetType) };
+  if (node.kind === "cast" && node.isArray) return castTargetInfo(node.targetType, colMap);
   // Array-valued expressions keep their element type: ARRAY[r] || ARRAY[r] is real[], and
   // array || element appends an element of the array's type.
   const parts =
@@ -482,12 +633,14 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
   if (parts) {
     let t: SqlType = "unknown";
     let collation: PgCollationInfo | undefined;
+    let enumType: PgEnumType | undefined;
     for (const p of parts) {
       const i = isArrayNode(p, colMap) ? arrayElementInfo(p, colMap) : nodeInfo(p, colMap);
       t = unionType(t, i.type);
       collation ??= i.collation;
+      enumType ??= i.enumType;
     }
-    return { type: t, collation };
+    return { type: t, collation, ...(t === "enum" && enumType ? { enumType } : {}) };
   }
   return UNKNOWN;
 }
@@ -509,6 +662,12 @@ export function readTypedColumn(
   if (meta.typeName === "float4") {
     if (dims > 0) return mapArray(coerce(raw, "float4", dims), fround);
     return fround(coerce(raw, "float4", 0));
+  }
+  if (meta.typeName === "json" || meta.typeName === "jsonb") {
+    // Kept as the text Postgres printed: `j::text` must give exactly that. jsonb equality and
+    // containment decode it (jsonb.ts).
+    if (dims > 0) return coerce(raw, "text", dims);
+    return typeof raw === "string" ? raw : JSON.stringify(raw);
   }
   return coerce(raw, meta.typeName, dims);
 }
@@ -659,9 +818,45 @@ export function pgText(v: unknown, type?: SqlType): string {
   return String(v);
 }
 
+/** Whether `castTyped` converts a non-constant value of type `from` to `to` as Postgres does. */
+export function supportsRuntimeCast(from: SqlType, to: SqlType): boolean {
+  if (from === to) return true;
+  const textual = from === "text" || from === "unknown";
+  if (to === "uuid" || to === "enum") return textual;
+  if (INSTANT_RANK[from] !== undefined) return INSTANT_RANK[to] !== undefined || (to === "time" && from !== "date");
+  // time <-> timetz: the session time zone is UTC, so the offset added or dropped is +00.
+  if (from === "time") return to === "timetz";
+  if (from === "timetz") return to === "time";
+  return false;
+}
+
 /** Casts `v` (of static type `from`) to `target`, or returns undefined to use the generic path. */
-export function castTyped(v: unknown, from: SqlType, target: SqlType): unknown {
+export function castTyped(v: unknown, from: SqlType, target: SqlType, enumType?: PgEnumType): unknown {
   switch (target) {
+    case "uuid": {
+      if (typeof v !== "string" || from === "uuid" || !supportsRuntimeCast(from, target)) return undefined;
+      const canonical = canonicalizeUuid(v);
+      // Postgres raises here; the shape that hits it is invalidated and re-created.
+      if (canonical === null) throw new Error(`invalid input syntax for type uuid: "${v}"`);
+      return canonical;
+    }
+    case "enum":
+      if (typeof v !== "string" || from === "enum" || !supportsRuntimeCast(from, target)) return undefined;
+      if (enumType && !enumType.order.has(v)) {
+        throw new Error(`invalid input value for enum ${enumType.sqlName}: "${v}"`);
+      }
+      return v;
+    case "timetz":
+      if (typeof v !== "string" || from !== "time") return undefined;
+      return `${v}+00`;
+    case "date":
+    case "timestamp":
+    case "timestamptz":
+    case "time":
+      if (typeof v !== "string" || from === target || !supportsRuntimeCast(from, target)) return undefined;
+      // timetz -> time keeps the local time and drops the offset
+      if (from === "timetz") return v.replace(/[+-]\d\d(:\d\d){0,2}$/, "");
+      return castPgInstantText(v, from, target);
     case "int": {
       if (typeof v === "number" && !Number.isInteger(v)) {
         return Number.isFinite(v) ? roundHalfEven(v) : null;
@@ -681,6 +876,10 @@ export function castTyped(v: unknown, from: SqlType, target: SqlType): unknown {
     case "text":
       if (typeof v === "boolean") return v ? "true" : "false";
       return pgText(v, from);
+    case "json":
+    case "jsonb":
+      // Held as text. (Only a constant no one canonicalized gets here: tests, mostly.)
+      return typeof v === "string" ? v : undefined;
     default:
       return undefined;
   }
@@ -693,8 +892,49 @@ export function castTyped(v: unknown, from: SqlType, target: SqlType): unknown {
  * Compares two non-null values as Postgres does in `domain`. Returns undefined when the values
  * can't be converted to the domain (the caller falls back to its generic comparison).
  */
-export function compareTyped(domain: SqlType, a: unknown, b: unknown): number | undefined {
+export function compareTyped(
+  domain: SqlType,
+  a: unknown,
+  b: unknown,
+  enumType?: PgEnumType
+): number | undefined {
   switch (domain) {
+    case "date":
+    case "timestamp":
+    case "timestamptz":
+      if (typeof a !== "string" || typeof b !== "string") return undefined;
+      return comparePgInstants(a, b);
+    case "time":
+    case "timetz":
+      if (typeof a !== "string" || typeof b !== "string") return undefined;
+      return comparePgTimes(a, b, domain === "timetz");
+    case "interval":
+      if (typeof a !== "string" || typeof b !== "string") return undefined;
+      return comparePgIntervals(a, b);
+    case "jsonb":
+      // Equality only: ordering jsonb is refused when the shape is created.
+      if (typeof a !== "string" || typeof b !== "string") return undefined;
+      return pgJsonbEquals(a, b) ? 0 : 1;
+    case "uuid":
+    case "bytea":
+      // Lowercase hex in a fixed layout: text order is byte order.
+      if (typeof a !== "string" || typeof b !== "string") return undefined;
+      return compareCodePoints(a, b);
+    case "enum": {
+      if (typeof a !== "string" || typeof b !== "string") return undefined;
+      if (a === b) return 0;
+      if (!enumType) return undefined;
+      const x = enumType.order.get(a);
+      const y = enumType.order.get(b);
+      if (x === undefined || y === undefined) {
+        // A label added after this shape read the catalog. Failing invalidates the shape
+        // (409), and its replacement reads the labels again.
+        throw new Error(
+          `"${x === undefined ? a : b}" is not a known label of enum ${enumType.sqlName}; the type has changed since the shape was created`
+        );
+      }
+      return x < y ? -1 : 1;
+    }
     case "int": {
       const x = toIntValue(a);
       const y = toIntValue(b);
@@ -1021,9 +1261,295 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
 }
 
 // ---------------------------------------------------------------------------------------------
-// Equality routing keys
+// Type checks
 
-const UUID_HEX = /^[0-9a-f]{32}$/;
+const TYPE_LABELS: Partial<Record<SqlType, string>> = {
+  int: "integer",
+  float4: "real",
+  float8: "double precision",
+  bool: "boolean",
+  json: "json",
+  unknown: "an untyped constant",
+};
+
+function typeLabel(t: SqlType): string {
+  return TYPE_LABELS[t] ?? t;
+}
+
+/**
+ * Lists the parts of a WHERE clause that involve date/time, interval, uuid, enum, bytea or
+ * JSON values in a way the evaluator can't reproduce. Postgres would accept (some of) them for
+ * the initial snapshot and then electric-ts would pick different rows from the replication
+ * stream, so such shapes are rejected (400) instead.
+ *
+ * `restored` is for a shape loaded from disk: its relation metadata may predate enum labels,
+ * in which case an ordering comparison on a user-defined type can't be trusted.
+ */
+export function findTypeProblems(
+  ast: WhereAst,
+  relation: RelationInfo,
+  options: { restored?: boolean } = {}
+): string[] {
+  const colMap = new Map(relation.columns.map((c) => [c.name, c]));
+  const staleCatalog = options.restored === true && (relation.catalogVersion ?? 1) < 2;
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  const report = (msg: string) => {
+    if (!seen.has(msg)) {
+      seen.add(msg);
+      problems.push(msg);
+    }
+  };
+  const info = (node: WhereAst) => nodeInfo(node, colMap);
+  const valueType = (node: WhereAst): SqlType =>
+    isArrayNode(node, colMap) ? arrayElementInfo(node, colMap).type : info(node).type;
+
+  /** `operands` are compared in `domain` by `what`. */
+  const checkComparison = (
+    what: string,
+    domain: SqlType | undefined,
+    ordering: boolean,
+    operands: WhereAst[]
+  ) => {
+    if (domain === "json") {
+      report(
+        `${what} on json values is not supported in where clauses (Postgres has no comparison for json either). Compare a text cast instead (for example col::text = '...').`
+      );
+      return;
+    }
+    if (ordering && (domain === "jsonb" || operands.some((o) => valueType(o) === "jsonb"))) {
+      report(
+        `${what} orders jsonb values, which is not supported in where clauses. jsonb supports =, !=, IN, IS DISTINCT FROM, @> and <@.`
+      );
+      return;
+    }
+    const types = operands.map((o) => info(o).type);
+    if (domain === "other") {
+      const opaque = types.find(isOpaqueType);
+      const mismatch = opaque && types.find((t) => t !== opaque && t !== "unknown");
+      if (opaque && mismatch) {
+        report(
+          `${what} between ${typeLabel(opaque)} and ${typeLabel(mismatch)} is not supported in where clauses. Cast one side so both have the same type.`
+        );
+        return;
+      }
+      if (ordering && staleCatalog) {
+        const userTyped = operands.find((o) => {
+          if (o.kind !== "column") return false;
+          const meta = colMap.get(o.name);
+          return meta?.isBuiltinType === false && (meta.dimensions ?? 0) === 0;
+        });
+        if (userTyped && userTyped.kind === "column") {
+          report(
+            `${what} on column "${userTyped.name}" needs the sort order of its user-defined type, which this shape's stored metadata doesn't have.`
+          );
+        }
+      }
+    }
+  };
+
+  /** A row comparison is one comparison per field pair. True when `left`/`right` are rows. */
+  const checkRowFields = (what: string, ordering: boolean, left: WhereAst, right: WhereAst): boolean => {
+    const domains = rowFieldDomains(left, right, colMap);
+    if (!domains || left.kind !== "row_tuple" || right.kind !== "row_tuple") return false;
+    domains.forEach((domain, i) =>
+      checkComparison(what, domain, ordering, [left.elements[i]!, right.elements[i]!])
+    );
+    return true;
+  };
+
+  const checkArrayOperands = (what: string, left: WhereAst, right: WhereAst) => {
+    for (const side of [left, right]) {
+      const elem = isArrayNode(side, colMap) ? arrayElementInfo(side, colMap).type : undefined;
+      if (elem === "interval" || elem === "jsonb") {
+        report(`${what} on ${elem}[] values is not supported in where clauses.`);
+      }
+    }
+  };
+
+  const visit = (node: WhereAst): void => {
+    switch (node.kind) {
+      case "binary": {
+        const { op, left, right } = node;
+        if (op === "AND" || op === "OR") {
+          visit(left);
+          visit(right);
+          return;
+        }
+        const lt = info(left).type;
+        const rt = info(right).type;
+        if (op === "@>" || op === "<@" || op === "&&") {
+          const jsonSide = [lt, rt].find((t) => t === "json" || t === "jsonb");
+          if (jsonSide !== undefined) {
+            const other = jsonSide === lt ? rt : lt;
+            if (jsonSide === "json" || op === "&&") {
+              report(
+                `"${op}" on ${jsonSide} values is not supported in where clauses (Postgres has no such operator). jsonb supports @> and <@.`
+              );
+            } else if (lt !== rt && other !== "unknown") {
+              report(
+                `"${op}" between jsonb and ${typeLabel(other)} is not supported in where clauses. Cast the other side to jsonb.`
+              );
+            }
+          }
+          checkArrayOperands(`"${op}"`, left, right);
+        } else if (op === "=" || op === "!=") {
+          if (!checkRowFields(`"${op}"`, false, left, right)) {
+            checkComparison(`"${op}"`, info(node).domain, false, [left, right]);
+          }
+        } else if (op === "<" || op === "<=" || op === ">" || op === ">=") {
+          if (!checkRowFields(`"${op}"`, true, left, right)) {
+            checkComparison(`"${op}"`, info(node).domain, true, [left, right]);
+          }
+        } else {
+          // + - * / % ||
+          // `||` appends the text of a date, uuid, ... like Postgres does, but json || json
+          // and bytea || bytea are that type's own concatenation.
+          // (`arr || x` appends to an array whatever its element type.)
+          const arrayConcat = op === "||" && (isArrayNode(left, colMap) || isArrayNode(right, colMap));
+          const opaque = arrayConcat
+            ? undefined
+            : [valueType(left), valueType(right)].find(
+                (t) => isOpaqueType(t) && !(op === "||" && t !== "json" && t !== "jsonb" && t !== "bytea")
+              );
+          if (opaque) {
+            report(
+              `"${op}" on ${typeLabel(opaque)} values is not supported in where clauses. Compare the column with a constant instead.`
+            );
+          }
+        }
+        visit(left);
+        visit(right);
+        return;
+      }
+      case "unary":
+        if (node.op !== "NOT" && isOpaqueType(info(node.expr).type)) {
+          report(
+            `"${node.op}" on ${typeLabel(info(node.expr).type)} values is not supported in where clauses.`
+          );
+        }
+        visit(node.expr);
+        return;
+      case "is_distinct":
+        if (!checkRowFields("IS DISTINCT FROM", false, node.left, node.right)) {
+          checkComparison("IS DISTINCT FROM", info(node).domain, false, [node.left, node.right]);
+        }
+        visit(node.left);
+        visit(node.right);
+        return;
+      case "in": {
+        const domains = info(node).itemDomains ?? [];
+        node.list.forEach((item, idx) => {
+          if (!checkRowFields("IN", false, node.expr, item)) {
+            checkComparison("IN", domains[idx], false, [node.expr, item]);
+          }
+        });
+        visit(node.expr);
+        for (const item of node.list) visit(item);
+        return;
+      }
+      case "between":
+        if (!checkRowFields("BETWEEN", true, node.expr, node.low)) {
+          checkComparison("BETWEEN", info(node).domain, true, [node.expr, node.low]);
+        }
+        if (!checkRowFields("BETWEEN", true, node.expr, node.high)) {
+          checkComparison("BETWEEN", info(node).domainHigh, true, [node.expr, node.high]);
+        }
+        visit(node.expr);
+        visit(node.low);
+        visit(node.high);
+        return;
+      case "quantified": {
+        const what = `"${node.op} ${node.quantifier}"`;
+        const ordering = node.op !== "=" && node.op !== "!=";
+        const domain = info(node).domain;
+        const elem = arrayElementInfo(node.right, colMap).type;
+        if (domain === "json" || domain === "jsonb") {
+          checkComparison(what, domain, ordering, [node.left]);
+        } else if (domain === "other") {
+          const left = info(node.left).type;
+          const opaque = [left, elem].find(isOpaqueType);
+          const mismatch = opaque && [left, elem].find((t) => t !== opaque && t !== "unknown");
+          if (opaque && mismatch) {
+            report(
+              `${what} between ${typeLabel(left)} and an array of ${typeLabel(elem)} is not supported in where clauses.`
+            );
+          }
+        }
+        visit(node.left);
+        visit(node.right);
+        return;
+      }
+      case "like": {
+        const t = info(node.expr).type;
+        if (t === "json" || t === "jsonb") {
+          report(`${node.caseInsensitive ? "ILIKE" : "LIKE"} on json/jsonb values is not supported in where clauses. Match a text cast instead (col::text).`);
+        }
+        visit(node.expr);
+        visit(node.pattern);
+        return;
+      }
+      case "call": {
+        const name = node.fnName.toLowerCase();
+        if (node.fnName === "GREATEST" || node.fnName === "LEAST" || node.fnName === "NULLIF") {
+          checkComparison(`${name}()`, info(node).domain, node.fnName !== "NULLIF", node.args);
+        } else if (node.fnName === "COALESCE") {
+          checkComparison(`${name}()`, info(node).domain === "json" ? undefined : info(node).domain, false, node.args);
+        } else if (
+          (node.fnName === "LENGTH" || node.fnName === "TRIM" || node.fnName === "BTRIM") &&
+          node.args.some((a) => info(a).type === "bytea")
+        ) {
+          report(`${name}() on bytea values is not supported in where clauses.`);
+        }
+        for (const a of node.args) visit(a);
+        return;
+      }
+      case "cast": {
+        const from = valueType(node.expr);
+        const to = node.isArray ? arrayElementInfo(node, colMap).type : info(node).type;
+        if (referencesColumn(node.expr)) {
+          if (isCanonicalTextType(to) && (node.isArray ? from !== to : !supportsRuntimeCast(from, to))) {
+            report(
+              `Casting a ${typeLabel(from)} column value to ${typeLabel(to)} is not supported in where clauses. Constants can be cast to ${typeLabel(to)}.`
+            );
+          }
+        }
+        if ((from === "json" || from === "jsonb") && to !== "text" && to !== "json" && to !== "jsonb") {
+          report(`Casting a json/jsonb value to ${typeLabel(to)} is not supported in where clauses.`);
+        }
+        visit(node.expr);
+        return;
+      }
+      case "is":
+        visit(node.expr);
+        return;
+      case "in_subquery": {
+        // Subquery values are matched by their text. An interval has several texts for one
+        // value (P1D = PT24H) and jsonb prints equal numbers differently (1.0, 1.00).
+        const keys = node.expr.kind === "row_tuple" ? node.expr.elements : [node.expr];
+        for (const key of keys) {
+          const t = valueType(key);
+          if (t === "interval" || t === "json" || t === "jsonb") {
+            report(`IN (SELECT ...) on ${typeLabel(t)} values is not supported in where clauses.`);
+          }
+        }
+        visit(node.expr);
+        return;
+      }
+      case "row_tuple":
+      case "array":
+        for (const el of node.elements) visit(el);
+        return;
+      default:
+        return;
+    }
+  };
+  visit(ast);
+  return problems;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Equality routing keys
 
 /**
  * Canonical text form of `value` for an equality-routing key on a column of type `meta`, i.e.
@@ -1059,11 +1585,11 @@ export function canonicalRoutingKey(value: unknown, meta: RelationColumn | undef
     if (["f", "false", "n", "no", "off", "0"].includes(s)) return "false";
     return null;
   }
-  if (t === "uuid") {
-    if (typeof value !== "string") return null;
-    const hex = value.trim().toLowerCase().replace(/^\{|\}$/g, "").replaceAll("-", "");
-    if (!UUID_HEX.test(hex)) return null;
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  if (t === "uuid") return typeof value === "string" ? canonicalizeUuid(value) : null;
+  if (t === "date" || t === "timestamp" || t === "timestamptz" || t === "time") {
+    // One spelling per value, so a constant already in that spelling routes by text. (A
+    // constant Postgres canonicalized always is; one that couldn't be isn't trusted.)
+    return typeof value === "string" && isCanonicalPgText(t, value) ? value : null;
   }
   // An enum value prints exactly as its label, so equality is text equality. Every other type
   // is evaluated row by row: built-in types with non-canonical input (numeric, floats, dates,
@@ -1082,6 +1608,15 @@ function rowSideKey(s: string): string {
 /** Converts a value of static type `from` to `to` where Postgres would (numbers only). */
 export function coerceResult(v: unknown, from: SqlType, to: SqlType | undefined): unknown {
   if (to === undefined || from === to || v === null || v === undefined) return v;
+  // coalesce(d, ts) is a timestamp and least(tm, ttz) a timetz: the chosen value is converted,
+  // which shows when the result is cast to text.
+  if (
+    typeof v === "string" &&
+    ((INSTANT_RANK[from] !== undefined && INSTANT_RANK[to] !== undefined) ||
+      (from === "time" && to === "timetz"))
+  ) {
+    return castTyped(v, from, to) ?? v;
+  }
   if (!isNumberFamily(to) || (from !== "unknown" && !isNumberFamily(from))) return v;
   const c = castTyped(v, from, to);
   return c === undefined || c === null ? v : c;

@@ -225,7 +225,9 @@ export function createElectricHttpHandler(
         }
         const message =
           err instanceof Error ? err.message : "Failed to initialize shape";
-        if (message.toLowerCase().includes("does not exist")) {
+        // Only a missing table: Postgres words a missing column, type or function the same
+        // way, and those are problems with the where clause.
+        if (/\brelation\b.*\bdoes not exist/i.test(message)) {
           return validationErrorResponse(
             "table",
             [
