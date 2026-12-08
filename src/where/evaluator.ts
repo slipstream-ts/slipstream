@@ -824,7 +824,14 @@ function evalExpr(
             case "<=":
             case ">":
             case ">=":
-              return rowOrder(ast.op, l, r, rowDomains, rowFieldEnums(ast.left, ast.right, colMap));
+              return rowOrder(
+                ast.op,
+                l,
+                r,
+                rowDomains,
+                rowFieldSqlArrays(ast.left, ast.right, colMap),
+                rowFieldEnums(ast.left, ast.right, colMap)
+              );
           }
         }
       }
@@ -843,6 +850,7 @@ function evalExpr(
             asArrayOf(l, cmpInfo.arrayElem),
             asArrayOf(r, cmpInfo.arrayElem),
             cmpInfo.domain,
+            cmpInfo.arrayElem !== undefined,
             cmpInfo.enumType ?? cmpInfo.arrayElemEnum,
             cmpInfo.arrayElem
           );
@@ -968,14 +976,28 @@ function evalExpr(
         v === null || v === undefined || low === null || low === undefined
           ? null
           : lowDomains && Array.isArray(v) && Array.isArray(low)
-            ? rowOrder(">=", v, low, lowDomains, rowFieldEnums(ast.expr, ast.low, colMap))
-            : sqlCompareIn(btwInfo.domain, v, low, btwEnum, btwElem) >= 0;
+            ? rowOrder(
+                ">=",
+                v,
+                low,
+                lowDomains,
+                rowFieldSqlArrays(ast.expr, ast.low, colMap),
+                rowFieldEnums(ast.expr, ast.low, colMap)
+              )
+            : sqlCompareIn(btwInfo.domain, v, low, btwElem !== undefined, btwEnum, btwElem) >= 0;
       const leHigh =
         v === null || v === undefined || high === null || high === undefined
           ? null
           : highDomains && Array.isArray(v) && Array.isArray(high)
-            ? rowOrder("<=", v, high, highDomains, rowFieldEnums(ast.expr, ast.high, colMap))
-            : sqlCompareIn(btwInfo.domainHigh, v, high, btwEnum, btwElem) <= 0;
+            ? rowOrder(
+                "<=",
+                v,
+                high,
+                highDomains,
+                rowFieldSqlArrays(ast.expr, ast.high, colMap),
+                rowFieldEnums(ast.expr, ast.high, colMap)
+              )
+            : sqlCompareIn(btwInfo.domainHigh, v, high, btwElem !== undefined, btwEnum, btwElem) <= 0;
 
       let res: boolean | null;
       if (geLow === false || leHigh === false) res = false;
@@ -1031,7 +1053,7 @@ function evalExpr(
           sawNull = true;
           continue;
         }
-        const ok = applyComparisonOp(ast.op, leftVal, el, qDomain, qInfo.enumType);
+        const ok = applyComparisonOp(ast.op, leftVal, el, qDomain, true, qInfo.enumType);
         if (ast.quantifier === "ANY") {
           if (ok) return true;
         } else {
@@ -1079,6 +1101,7 @@ function evalExpr(
         case "GREATEST": {
           const gInfo = nodeInfo(ast, colMap);
           const gDomain = gInfo.domain;
+          const sqlArrays = isArrayNode(ast, colMap);
           let best: unknown = null;
           let bestIdx = -1;
           for (let i = 0; i < args.length; i++) {
@@ -1086,7 +1109,7 @@ function evalExpr(
             if (a === null || a === undefined) continue;
             if (
               best === null ||
-              sqlCompareIn(gDomain, a, best, gInfo.enumType ?? gInfo.arrayElemEnum, gInfo.arrayElem) > 0
+              sqlCompareIn(gDomain, a, best, sqlArrays, gInfo.enumType ?? gInfo.arrayElemEnum, gInfo.arrayElem) > 0
             ) {
               best = a;
               bestIdx = i;
@@ -1100,6 +1123,7 @@ function evalExpr(
         case "LEAST": {
           const lInfo = nodeInfo(ast, colMap);
           const lDomain = lInfo.domain;
+          const sqlArrays = isArrayNode(ast, colMap);
           let best: unknown = null;
           let bestIdx = -1;
           for (let i = 0; i < args.length; i++) {
@@ -1107,7 +1131,7 @@ function evalExpr(
             if (a === null || a === undefined) continue;
             if (
               best === null ||
-              sqlCompareIn(lDomain, a, best, lInfo.enumType ?? lInfo.arrayElemEnum, lInfo.arrayElem) < 0
+              sqlCompareIn(lDomain, a, best, sqlArrays, lInfo.enumType ?? lInfo.arrayElemEnum, lInfo.arrayElem) < 0
             ) {
               best = a;
               bestIdx = i;
@@ -1267,16 +1291,29 @@ function rowOrder(
   l: unknown[],
   r: unknown[],
   domains: SqlType[],
+  sqlArrays: boolean[],
   enums?: (PgEnumType | undefined)[]
 ): boolean | null {
   for (let i = 0; i < domains.length; i++) {
     const a = l[i];
     const b = r[i];
     if (a === null || a === undefined || b === null || b === undefined) return null;
-    const c = sqlCompareIn(domains[i], a, b, enums?.[i]);
+    const c = sqlCompareIn(domains[i], a, b, sqlArrays[i], enums?.[i]);
     if (c !== 0) return op === "<" || op === "<=" ? c < 0 : c > 0;
   }
   return op === "<=" || op === ">=";
+}
+
+/** Per field of two row constructors: is either side a SQL array (see `sqlCompareIn`)? */
+function rowFieldSqlArrays(
+  left: WhereAst,
+  right: WhereAst,
+  colMap: Map<string, RelationColumn> | undefined
+): boolean[] {
+  if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return [];
+  return left.elements.map(
+    (el, i) => isArrayNode(el, colMap) || isArrayNode(right.elements[i]!, colMap)
+  );
 }
 
 /** `(a, b) IS NOT DISTINCT FROM (c, d)`: every pair is both NULL or equal. */
@@ -1310,6 +1347,7 @@ function applyComparisonOp(
   a: unknown,
   b: unknown,
   domain?: SqlType,
+  sqlArrays = true,
   enumType?: PgEnumType,
   arrayElem?: SqlType
 ): boolean {
@@ -1319,21 +1357,26 @@ function applyComparisonOp(
     case "!=":
       return !sqlEqualsIn(domain, a, b, arrayElem);
     case "<":
-      return sqlCompareIn(domain, a, b, enumType, arrayElem) < 0;
+      return sqlCompareIn(domain, a, b, sqlArrays, enumType, arrayElem) < 0;
     case "<=":
-      return sqlCompareIn(domain, a, b, enumType, arrayElem) <= 0;
+      return sqlCompareIn(domain, a, b, sqlArrays, enumType, arrayElem) <= 0;
     case ">":
-      return sqlCompareIn(domain, a, b, enumType, arrayElem) > 0;
+      return sqlCompareIn(domain, a, b, sqlArrays, enumType, arrayElem) > 0;
     case ">=":
-      return sqlCompareIn(domain, a, b, enumType, arrayElem) >= 0;
+      return sqlCompareIn(domain, a, b, sqlArrays, enumType, arrayElem) >= 0;
   }
 }
 
-/** Compares as Postgres does for the operands' static type, falling back to `sqlCompare`. */
+/**
+ * Compares as Postgres does for the operands' static type, falling back to `sqlCompare`.
+ * `sqlArrays` says whether an array value is a SQL array (ordered by array_cmp), as opposed
+ * to another value that happens to be a JavaScript array.
+ */
 function sqlCompareIn(
   domain: SqlType | undefined,
   a: unknown,
   b: unknown,
+  sqlArrays = true,
   enumType?: PgEnumType,
   arrayElem?: SqlType
 ): number {
@@ -1343,14 +1386,14 @@ function sqlCompareIn(
     const arrA = arrayOperand(a);
     const arrB = arrayOperand(b);
     if (arrA !== null && arrB !== null) {
-      return compareArrays(arrA, arrB, (x, y) => sqlCompareIn(arrayElem, x, y, enumType));
+      return compareArrays(arrA, arrB, (x, y) => sqlCompareIn(arrayElem, x, y, true, enumType));
     }
   }
   if (domain !== undefined) {
     const c = compareTyped(domain, a, b, enumType);
     if (c !== undefined) return c;
   }
-  return sqlCompare(a, b);
+  return sqlCompare(a, b, sqlArrays);
 }
 
 /**
@@ -1409,7 +1452,7 @@ function numericLiteral(ast: Extract<WhereAst, { kind: "literal" }>): unknown {
   return v;
 }
 
-function sqlEquals(a: unknown, b: unknown): boolean {
+export function sqlEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   const numDomain = dynamicNumberDomain(a, b);
   if (numDomain !== undefined) {
@@ -1472,6 +1515,25 @@ function sqlEquals(a: unknown, b: unknown): boolean {
       return false;
     }
   }
+  if (
+    typeof a === "object" &&
+    typeof b === "object" &&
+    a !== null &&
+    b !== null &&
+    !Array.isArray(a) &&
+    !Array.isArray(b)
+  ) {
+    const aRec = a as Record<string, unknown>;
+    const bRec = b as Record<string, unknown>;
+    const aKeys = Object.keys(aRec);
+    const bKeys = Object.keys(bRec);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(bRec, k)) return false;
+      if (!sqlEquals(aRec[k], bRec[k])) return false;
+    }
+    return true;
+  }
   return String(a) === String(b);
 }
 
@@ -1528,8 +1590,8 @@ function compareArrays(
   return 0;
 }
 
-function sqlCompare(a: unknown, b: unknown): number {
-  if (Array.isArray(a) || Array.isArray(b)) {
+function sqlCompare(a: unknown, b: unknown, sqlArrays = true): number {
+  if (sqlArrays && (Array.isArray(a) || Array.isArray(b))) {
     const arrA = arrayOperand(a);
     const arrB = arrayOperand(b);
     if (arrA !== null && arrB !== null) return compareArrays(arrA, arrB);
@@ -1599,50 +1661,264 @@ function trimSpaces(s: string): string {
   return start === 0 && end === s.length ? s : s.slice(start, end);
 }
 
-const likeRegexCache = new Map<string, RegExp>();
+interface LikeMatcher {
+  test(input: string): boolean;
+}
+/** One pattern element: a literal code point, or `_` (any one code point). */
+type LikeToken = string | typeof LIKE_ANY_ONE;
+const LIKE_ANY_ONE = Symbol("_");
 
-function compileLikeRegex(pattern: string, caseInsensitive: boolean): RegExp {
-  const cacheKey = `${caseInsensitive ? "i" : "s"}:${pattern}`;
-  const cached = likeRegexCache.get(cacheKey);
-  if (cached) return cached;
+/**
+ * A run of pattern elements between two `%`. Without `_` it is found with KMP; with `_`
+ * it is found with a Shift-And automaton (one bit per element, 32 elements per word).
+ */
+interface LikeSegment {
+  tokens: LikeToken[];
+  /** KMP failure table. Null when the segment contains `_`. */
+  failure: Int32Array | null;
+  /** Shift-And tables. Null when the segment has no `_`. */
+  wild: LikeWildTables | null;
+}
 
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (ch === "\\" && i + 1 < pattern.length) {
-      i++;
-      regexStr += escapeRegexChar(pattern[i]!);
-    } else if (ch === "%") {
-      regexStr += "[\\s\\S]*";
-    } else if (ch === "_") {
-      // One code point: a surrogate pair (e.g. an emoji) is a single character to Postgres.
-      // Never stop or start inside a pair, so `__` can't split one emoji in two.
-      regexStr +=
-        "(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]|[^\\uD800-\\uDFFF])";
+interface LikeWildTables {
+  words: number;
+  /** Bits set at the `_` positions: these accept every character. */
+  anyMask: Uint32Array;
+  /** Characters at many positions: `anyMask` plus their own positions, ready to AND. */
+  dense: Map<string, Uint32Array>;
+  /** Characters at few positions: just the positions. Keeps the tables linear in size. */
+  sparse: Map<string, number[]>;
+}
+
+const likeMatcherCache = new Map<string, LikeMatcher>();
+let likeMatcherCacheChars = 0;
+/** Total pattern length the cache may hold; a few huge patterns must not pin memory. */
+const LIKE_CACHE_MAX_CHARS = 262_144;
+
+/**
+ * Case-folds one code point the way Postgres ILIKE does for the cases the tests
+ * pin down: simple one-to-one case mapping only. Full Unicode case folding
+ * (ſ ~ s, K (Kelvin) ~ k) is not applied, and astral code points compare as-is.
+ */
+function foldLikeChar(ch: string): string {
+  if (ch.length !== 1) return ch;
+  const upper = ch.toUpperCase();
+  if (upper.length !== 1) return ch;
+  if (ch.charCodeAt(0) >= 128 && upper.charCodeAt(0) < 128) return ch;
+  return upper;
+}
+
+function buildLikeSegment(tokens: LikeToken[]): LikeSegment {
+  const m = tokens.length;
+  if (!tokens.includes(LIKE_ANY_ONE)) {
+    // KMP: failure[i] is the length of the longest proper prefix of tokens[0..i]
+    // that is also a suffix of it.
+    const failure = new Int32Array(m);
+    for (let i = 1, k = 0; i < m; i++) {
+      while (k > 0 && tokens[i] !== tokens[k]) k = failure[k - 1]!;
+      if (tokens[i] === tokens[k]) k++;
+      failure[i] = k;
+    }
+    return { tokens, failure, wild: null };
+  }
+
+  const words = (m + 31) >>> 5;
+  const anyMask = new Uint32Array(words);
+  const positions = new Map<string, number[]>();
+  for (let i = 0; i < m; i++) {
+    const tok = tokens[i]!;
+    if (tok === LIKE_ANY_ONE) {
+      anyMask[i >>> 5]! |= 1 << (i & 31);
     } else {
-      regexStr += escapeRegexChar(ch);
+      const list = positions.get(tok);
+      if (list) list.push(i);
+      else positions.set(tok, [i]);
     }
   }
-  regexStr += "$";
-
-  // No "u" flag: with it, "i" applies full Unicode case folding (ſ ~ s, K ~ k), which
-  // Postgres ILIKE does not. `_` handles surrogate pairs explicitly instead.
-  const regex = new RegExp(regexStr, caseInsensitive ? "i" : "");
-  if (likeRegexCache.size > 1024) {
-    likeRegexCache.clear();
+  // A character gets a full mask only when it sits at more positions than the mask has
+  // words. At most 32 characters can, so the tables stay O(m) however long the pattern.
+  const dense = new Map<string, Uint32Array>();
+  const sparse = new Map<string, number[]>();
+  for (const [ch, list] of positions) {
+    if (list.length > words) {
+      const mask = Uint32Array.from(anyMask);
+      for (const p of list) mask[p >>> 5]! |= 1 << (p & 31);
+      dense.set(ch, mask);
+    } else {
+      sparse.set(ch, list);
+    }
   }
-  likeRegexCache.set(cacheKey, regex);
-  return regex;
+  return { tokens, failure: null, wild: { words, anyMask, dense, sparse } };
+}
+
+/** Splits a LIKE pattern on its unescaped `%` into segments of literals and `_`. */
+function compileLikeSegments(pattern: string, caseInsensitive: boolean): LikeSegment[] {
+  // `Array.from` splits by code point, so a surrogate pair (e.g. an emoji) is one
+  // character, as it is to Postgres. A lone surrogate stays a character of its own.
+  const chars = Array.from(pattern);
+  const segments: LikeToken[][] = [[]];
+  let lastWasRun = false;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+    if (ch === "%") {
+      // `%%` is the same as `%`.
+      if (!lastWasRun) segments.push([]);
+      lastWasRun = true;
+      continue;
+    }
+    lastWasRun = false;
+    const current = segments[segments.length - 1]!;
+    if (ch === "\\" && i + 1 < chars.length) {
+      i++;
+      current.push(caseInsensitive ? foldLikeChar(chars[i]!) : chars[i]!);
+    } else if (ch === "_") {
+      current.push(LIKE_ANY_ONE);
+    } else {
+      current.push(caseInsensitive ? foldLikeChar(ch) : ch);
+    }
+  }
+  return segments.map(buildLikeSegment);
+}
+
+/** True when `tokens` matches `s` starting at index `at` (the caller checks the bounds). */
+function likeSegmentMatchesAt(s: string[], tokens: LikeToken[], at: number): boolean {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok !== LIKE_ANY_ONE && tok !== s[at + i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Leftmost index in `[from, limit - length]` where the segment matches, or -1.
+ * KMP reads each character once. Shift-And does `words` word operations per character.
+ */
+function findLikeSegment(s: string[], seg: LikeSegment, from: number, limit: number): number {
+  const m = seg.tokens.length;
+  if (limit - from < m) return -1;
+  if (m === 0) return from;
+
+  if (seg.failure) {
+    const { tokens, failure } = seg;
+    for (let i = from, j = 0; i < limit; i++) {
+      while (j > 0 && s[i] !== tokens[j]) j = failure[j - 1]!;
+      if (s[i] === tokens[j]) j++;
+      if (j === m) return i - m + 1;
+    }
+    return -1;
+  }
+
+  const { words, anyMask, dense, sparse } = seg.wild!;
+  // Bit i of `state` is set when tokens[0..i] match the text ending at the current index.
+  const state = new Uint32Array(words);
+  const shifted = new Uint32Array(words);
+  const lastWord = (m - 1) >>> 5;
+  const lastBit = 1 << ((m - 1) & 31);
+  for (let i = from; i < limit; i++) {
+    const ch = s[i]!;
+    const mask = dense.get(ch);
+    let carry = 1; // a match may start at every index
+    if (mask) {
+      for (let w = 0; w < words; w++) {
+        const cur = state[w]!;
+        state[w] = ((cur << 1) | carry) & mask[w]!;
+        carry = cur >>> 31;
+      }
+    } else {
+      for (let w = 0; w < words; w++) {
+        const cur = state[w]!;
+        const next = (cur << 1) | carry;
+        shifted[w] = next;
+        state[w] = next & anyMask[w]!;
+        carry = cur >>> 31;
+      }
+      const own = sparse.get(ch);
+      if (own) {
+        for (const p of own) {
+          const bit = 1 << (p & 31);
+          if (shifted[p >>> 5]! & bit) state[p >>> 5]! |= bit;
+        }
+      }
+    }
+    if (state[lastWord]! & lastBit) return i - m + 1;
+  }
+  return -1;
+}
+
+function matchLikeSegments(
+  input: string,
+  segments: LikeSegment[],
+  caseInsensitive: boolean
+): boolean {
+  const s = Array.from(input);
+  if (caseInsensitive) {
+    for (let i = 0; i < s.length; i++) s[i] = foldLikeChar(s[i]!);
+  }
+  const first = segments[0]!.tokens;
+  if (segments.length === 1) {
+    // No `%`: the whole input has to match element by element.
+    return s.length === first.length && likeSegmentMatchesAt(s, first, 0);
+  }
+  // The part before the first `%` is anchored at the start and the part after the last
+  // `%` at the end. Each segment in between takes its leftmost match after the previous
+  // one; taking the leftmost leaves the most room for the rest, so no backtracking is needed.
+  const last = segments[segments.length - 1]!.tokens;
+  const limit = s.length - last.length;
+  if (first.length > limit) return false;
+  if (!likeSegmentMatchesAt(s, first, 0)) return false;
+  if (!likeSegmentMatchesAt(s, last, limit)) return false;
+  let pos = first.length;
+  for (let k = 1; k < segments.length - 1; k++) {
+    const seg = segments[k]!;
+    const at = findLikeSegment(s, seg, pos, limit);
+    if (at < 0) return false;
+    pos = at + seg.tokens.length;
+  }
+  return true;
+}
+
+/**
+ * SQL LIKE / ILIKE matcher without regular expressions and without backtracking.
+ * Time is linear in the input for patterns whose segments have no `_`, and
+ * O(input x segment / 32) for segments that do; memory is linear in the pattern.
+ * Matches by code point (`_` is one emoji, not half of one) and ILIKE uses simple case
+ * mapping only, like Postgres.
+ */
+export function matchSqlLike(
+  input: string,
+  pattern: string,
+  caseInsensitive: boolean
+): boolean {
+  return compileLikeRegex(pattern, caseInsensitive).test(input);
+}
+
+function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatcher {
+  const cacheKey = `${caseInsensitive ? "i" : "s"}:${pattern}`;
+  const cached = likeMatcherCache.get(cacheKey);
+  if (cached) return cached;
+
+  const segments = compileLikeSegments(pattern, caseInsensitive);
+  const matcher: LikeMatcher = {
+    test: (input: string) => matchLikeSegments(input, segments, caseInsensitive),
+  };
+  if (
+    likeMatcherCache.size >= 1024 ||
+    likeMatcherCacheChars + pattern.length > LIKE_CACHE_MAX_CHARS
+  ) {
+    likeMatcherCache.clear();
+    likeMatcherCacheChars = 0;
+  }
+  if (pattern.length <= LIKE_CACHE_MAX_CHARS) {
+    likeMatcherCache.set(cacheKey, matcher);
+    likeMatcherCacheChars += pattern.length;
+  }
+  return matcher;
 }
 
 function codePointLength(s: string): number {
   let n = 0;
   for (const _ of s) n++;
   return n;
-}
-
-function escapeRegexChar(ch: string): string {
-  return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function toArrayVal(v: unknown): unknown[] {

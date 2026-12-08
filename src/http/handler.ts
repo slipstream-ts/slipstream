@@ -5,7 +5,14 @@
  * long-polling, and Server-Sent Events (`live_sse`).
  */
 
-import { randomInt } from "node:crypto";
+import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+
+function constantTimeSecretEqual(a: string | null, b: string): boolean {
+  if (a === null) return false;
+  const da = createHash("sha256").update(a, "utf8").digest();
+  const db = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(da, db);
+}
 import {
   buildRowKey,
   computeShapeKey,
@@ -102,7 +109,10 @@ export function createElectricHttpHandler(
       const bearer = authHeader?.startsWith("Bearer ")
         ? authHeader.slice(7).trim()
         : null;
-      if (querySecret !== options.secret && bearer !== options.secret) {
+      if (
+        !constantTimeSecretEqual(querySecret, options.secret) &&
+        !constantTimeSecretEqual(bearer, options.secret)
+      ) {
         return jsonError("Unauthorized: invalid or missing secret", 401, sendCacheHeaders);
       }
     }
@@ -304,7 +314,7 @@ export function createElectricHttpHandler(
         },
       };
       const endOffset = shape.initialSnapshotEndOffset;
-      const etag = `"${shape.handle}:-1:${endOffset}"`;
+      const etag = `"${shape.handle}:-1:${endOffset}:changes_only"`;
       const headers = buildShapeResponseHeaders({
         handle: shape.handle,
         offset: endOffset,
@@ -937,7 +947,11 @@ function serveLiveSse(
     closed = true;
     abortController.abort();
   };
-  request.signal.addEventListener("abort", onReqAbort, { once: true });
+  if (request.signal.aborted) {
+    onReqAbort();
+  } else {
+    request.signal.addEventListener("abort", onReqAbort, { once: true });
+  }
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
     const parsed = parseConcreteOffset(offsetStr);
@@ -1086,7 +1100,6 @@ function serveLiveSse(
     cursor: computeNextLiveCursor(parsedReq.cursor),
     contentType: "text/event-stream",
   });
-  headers.set("connection", "keep-alive");
 
   return new Response(stream, { status: 200, headers });
 }
