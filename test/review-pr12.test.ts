@@ -452,3 +452,33 @@ describe("Auth hook: unexpected return values fail closed", () => {
     }
   });
 });
+
+describe("Auth hook: CORS and startup", () => {
+  it("keeps `Vary: Origin` on real HTTP responses when origins are restricted", async () => {
+    const server = await startMockServer(defineAuth(async () => ({ cache: "public" })), {
+      listenHttp: true,
+      port: 0,
+      hostname: "127.0.0.1",
+      corsOrigin: "https://app.example.com",
+    });
+    try {
+      const res = await fetch(shapeUrl(server.url, {}), {
+        headers: { origin: "https://app.example.com" },
+      });
+      assert.equal(res.status, 200);
+      await res.arrayBuffer();
+      assert.equal(
+        res.headers.get("access-control-allow-origin"),
+        "https://app.example.com"
+      );
+      const vary = (res.headers.get("vary") ?? "").toLowerCase();
+      assert.ok(
+        vary.includes("origin"),
+        `a response whose CORS headers depend on Origin must say so, got Vary: ${vary}`
+      );
+      assert.ok(vary.includes("accept-encoding"));
+    } finally {
+      await server.stop();
+    }
+  });
+});
