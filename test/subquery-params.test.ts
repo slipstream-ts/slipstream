@@ -4,7 +4,7 @@ import {
   remapSubqueryWhereAndParams,
   ShapeManager,
 } from "../src/engine/shape-manager.ts";
-import { buildOrderedParamList } from "../src/pg/wire.ts";
+import { buildOrderedParamList, shiftSqlPlaceholders } from "../src/pg/wire.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import {
   isChangeMessage,
@@ -72,6 +72,49 @@ describe("Parameterized Subquery Dependency Scoping & $N Placeholder Compaction"
     });
     assert.equal(noParams.where, "active = true");
     assert.equal(noParams.params, undefined);
+  });
+
+  it("handles PostgreSQL E'...' escape strings, escaped backslashes, unquoted $ identifiers, dollar quotes, and nested comments", () => {
+    // E'can\'$2' contains a backslash-escaped quote followed by `$2` inside the literal,
+    // and E'trailing\\' ends with an escaped backslash before a real closing quote.
+    const esc = remapSubqueryWhereAndParams(
+      `status <> E'can\\'$2' AND note <> e'trailing\\\\' AND owner_id = $3 AND person_id = $2`,
+      { "1": "unused", "2": "alice", "3": "bob" }
+    );
+    assert.equal(
+      esc.where,
+      `status <> E'can\\'$2' AND note <> e'trailing\\\\' AND owner_id = $1 AND person_id = $2`
+    );
+    assert.deepEqual(esc.params, {
+      "1": "bob",
+      "2": "alice",
+    });
+
+    // Typed literal `date'...'` ends with `e` before `'`, so `'` is a standard string (not E'...'),
+    // unquoted identifier `col$2` is not a parameter, dollar-quoted `$tag$...$tag$` and nested
+    // block comments `/* /* $2 */ $3 */` do not count as placeholders.
+    const complex = remapSubqueryWhereAndParams(
+      `d > date'2024-01-01' AND col$2 = $4 AND body <> $tag$hello $2$tag$ /* outer /* $2 */ $3 */`,
+      { "4": "target_val" }
+    );
+    assert.equal(
+      complex.where,
+      `d > date'2024-01-01' AND col$2 = $1 AND body <> $tag$hello $2$tag$ /* outer /* $2 */ $3 */`
+    );
+    assert.deepEqual(complex.params, { "1": "target_val" });
+
+    // `buildOrderedParamList` and `shiftSqlPlaceholders` ignore `$99` inside E'...' and '...' literals
+    assert.deepEqual(
+      buildOrderedParamList(
+        { "1": "o1" },
+        `org = $1 AND note <> E'can\\'$99' AND tag <> '$50'`
+      ),
+      ["o1"]
+    );
+    assert.equal(
+      shiftSqlPlaceholders(`note <> E'can\\'$1' AND owner_id = $1`, 2),
+      `note <> E'can\\'$1' AND owner_id = $3`
+    );
   });
 
   it("isolates multi-tenant 3-level parameterized subqueries and binds dense $1..$K snapshot parameters", async () => {

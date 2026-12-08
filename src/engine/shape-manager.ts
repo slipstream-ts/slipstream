@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import type { PgOutputTransactionAssembler, SchemaChangeEvent } from "../pg/ingestor.ts";
 import type { PublicationManager } from "../pg/publication-manager.ts";
-import { buildOrderedParamList } from "../pg/wire.ts";
+import { buildOrderedParamList, rewriteSqlPlaceholders } from "../pg/wire.ts";
 import type { CompactionOptions, ShapeLogStore } from "../storage/interface.ts";
 import type {
   CommittedTransaction,
@@ -1074,100 +1074,23 @@ export function remapSubqueryWhereAndParams(
   const indexMap = new Map<number, number>();
   const remappedParams: Record<string, unknown> = {};
   let nextIdx = 1;
-  let out = "";
-  let i = 0;
 
-  while (i < whereSql.length) {
-    const ch = whereSql[i]!;
-
-    // Single-quoted string literal (`'...'` with `''` escape)
-    if (ch === "'") {
-      out += ch;
-      i++;
-      while (i < whereSql.length) {
-        const c = whereSql[i]!;
-        out += c;
-        i++;
-        if (c === "'") {
-          if (whereSql[i] === "'") {
-            out += "'";
-            i++;
-          } else {
-            break;
-          }
-        }
-      }
-      continue;
+  const out = rewriteSqlPlaceholders(whereSql, (oldNum) => {
+    let newNum = indexMap.get(oldNum);
+    if (newNum === undefined) {
+      newNum = nextIdx++;
+      indexMap.set(oldNum, newNum);
+      const bound = outerParams
+        ? String(oldNum) in outerParams
+          ? outerParams[String(oldNum)]
+          : `$${oldNum}` in outerParams
+            ? outerParams[`$${oldNum}`]
+            : null
+        : null;
+      remappedParams[String(newNum)] = bound ?? null;
     }
-
-    // Double-quoted identifier (`"..."` with `""` escape)
-    if (ch === '"') {
-      out += ch;
-      i++;
-      while (i < whereSql.length) {
-        const c = whereSql[i]!;
-        out += c;
-        i++;
-        if (c === '"') {
-          if (whereSql[i] === '"') {
-            out += '"';
-            i++;
-          } else {
-            break;
-          }
-        }
-      }
-      continue;
-    }
-
-    // Line comment (`-- ...\n`)
-    if (ch === "-" && whereSql[i + 1] === "-") {
-      while (i < whereSql.length && whereSql[i] !== "\n") {
-        out += whereSql[i]!;
-        i++;
-      }
-      continue;
-    }
-
-    // Block comment (`/* ... */`)
-    if (ch === "/" && whereSql[i + 1] === "*") {
-      out += "/*";
-      i += 2;
-      while (i < whereSql.length) {
-        if (whereSql[i] === "*" && whereSql[i + 1] === "/") {
-          out += "*/";
-          i += 2;
-          break;
-        }
-        out += whereSql[i]!;
-        i++;
-      }
-      continue;
-    }
-
-    // Positional parameter `$1`, `$2`, ...
-    if (ch === "$" && i + 1 < whereSql.length && /\d/.test(whereSql[i + 1]!)) {
-      let j = i + 1;
-      while (j < whereSql.length && /\d/.test(whereSql[j]!)) j++;
-      const oldNum = Number(whereSql.slice(i + 1, j));
-      if (oldNum >= 1) {
-        let newNum = indexMap.get(oldNum);
-        if (newNum === undefined) {
-          newNum = nextIdx++;
-          indexMap.set(oldNum, newNum);
-          remappedParams[String(newNum)] = outerParams
-            ? (outerParams[String(oldNum)] ?? null)
-            : null;
-        }
-        out += `$${newNum}`;
-        i = j;
-        continue;
-      }
-    }
-
-    out += ch;
-    i++;
-  }
+    return `$${newNum}`;
+  });
 
   if (indexMap.size === 0) {
     return { where: whereSql };
