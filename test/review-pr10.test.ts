@@ -199,4 +199,35 @@ describe("node:http direct dispatch (PR #10 review)", () => {
     assert.notEqual(smuggled.status, 200, smuggled.statusLine);
     assert.deepEqual(authorizeCalls, []);
   });
+
+  it("serves a table whose column names are outside Latin-1", async () => {
+    const res = await fetch(
+      `http://127.0.0.1:${port}/v1/shape?table=unicode_cols&offset=-1`
+    );
+    const text = await res.text();
+    assert.equal(res.status, 200, text);
+    const schema = JSON.parse(res.headers.get("electric-schema")!) as Record<
+      string,
+      unknown
+    >;
+    assert.deepEqual(Object.keys(schema), ["id", "名前", "café", "emoji_😀"]);
+    const rows = JSON.parse(text) as { value: Record<string, string> }[];
+    assert.equal(rows[0]!.value["名前"], "太郎");
+
+    // The header must be plain ASCII on the wire: HTTP/2, CDNs and proxies do
+    // not agree on what bytes above 0x7f in a field value mean.
+    const raw = await sendRaw(port, get("/v1/shape?table=unicode_cols&offset=-1"));
+    assert.equal(raw.status, 200);
+    assert.match(raw.headers["electric-schema"]![0]!, /^[\x20-\x7e]+$/);
+
+    // Same request through the Web handler (`Response` rejects non-ByteString headers).
+    const webRes = await server.handler(
+      new Request(`http://127.0.0.1:${port}/v1/shape?table=unicode_cols&offset=-1`)
+    );
+    assert.equal(webRes.status, 200);
+    assert.deepEqual(
+      Object.keys(JSON.parse(webRes.headers.get("electric-schema")!)),
+      ["id", "名前", "café", "emoji_😀"]
+    );
+  });
 });
