@@ -125,6 +125,12 @@ export interface RelationColumn {
   /** Schema of a user-defined type (enum, domain, ...), for building casts to it. */
   typeSchema?: string;
   /**
+   * False when the type's unqualified name does not refer to it on the catalog connection's
+   * search_path (`pg_type_is_visible`), so `::name` in a where clause is a different type or
+   * none. Absent for built-in types and for metadata that predates the field.
+   */
+  typeVisible?: boolean;
+  /**
    * Labels of an enum type in sort order (`pg_enum.enumsortorder`). Enum values compare by
    * this order, not by their text. For an enum[] column these are the element type's labels.
    */

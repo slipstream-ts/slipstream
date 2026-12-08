@@ -375,6 +375,74 @@ describe("WHERE on date/time, interval, uuid and enum columns", () => {
     assert.equal(await matches("d::text = 'now'", { d: "2026-01-01" }), false);
   });
 
+  it("reads ::name as the enum on the search_path, not the first column's (Codex review on #39)", async () => {
+    // other.mood ('happy', 'sad') comes first; public.mood ('sad', 'ok', 'happy') is the one
+    // an unqualified ::mood means with the default search_path.
+    const col = (name: string, typeOid: number, typeName: string, extra: object = {}) => ({
+      name,
+      typeOid,
+      typeName,
+      typeMod: -1,
+      isKey: name === "id",
+      ...extra,
+    });
+    const enumCol = (schema: string, labels: string[], visible: boolean) => ({
+      isBuiltinType: false,
+      isEnum: true,
+      typeSchema: schema,
+      enumLabels: labels,
+      ...(visible ? {} : { typeVisible: false }),
+    });
+    const table = (columns: RelationInfo["columns"]): RelationInfo => ({
+      oid: 8002,
+      schema: "public",
+      table: "moods",
+      replicaIdentity: "f",
+      catalogVersion: 2,
+      columns: [col("id", 23, "int4"), col("t", 25, "text"), ...columns],
+    });
+    const both = table([
+      col("om", 90002, "mood", enumCol("other", ["happy", "sad"], false)),
+      col("pm", 90001, "mood", enumCol("public", MOOD, true)),
+    ]);
+    const asked: string[] = [];
+    const canonicalize = async (requests: readonly PgCanonicalizeRequest[]) => {
+      asked.push(...requests.map((r) => r.type));
+      return requests.map((r) => ({ ok: true as const, text: r.value }));
+    };
+    const evaluate = async (where: string, row: RowData) => {
+      const compiled = compileWhereClause(where);
+      assert.deepEqual(compiled.typeProblems(both), [], where);
+      const { filter } = await resolveWhereConstants(compiled, both, canonicalize);
+      return filter.evaluate({ id: "1", ...row }, both);
+    };
+    assert.equal(await evaluate("t::mood > 'sad'", { t: "happy" }), true); // false in other.mood
+    assert.equal(await evaluate("t::mood >= 'ok'", { t: "happy" }), true); // 'ok' is only in public.mood
+    assert.equal(await evaluate("om::text::mood > 'sad'", { om: "happy" }), true);
+    assert.deepEqual([...new Set(asked)], ['"public"."mood"']);
+    // the columns keep their own types
+    assert.equal(await evaluate("om > 'happy'", { om: "sad" }), true);
+    assert.equal(await evaluate("pm > 'sad'", { pm: "happy" }), true);
+
+    // Only other.mood is in the table: ::mood is some other type (or none) to Postgres.
+    const hidden = table([col("om", 90002, "mood", enumCol("other", ["happy", "sad"], false))]);
+    for (const where of ["t::mood > 'sad'", "'sad'::mood = om", "om::text::mood = 'sad'"]) {
+      assert.match(
+        compileWhereClause(where).typeProblems(hidden).join("\n"),
+        /cast ::mood is not supported.*not the enum type "other"\."mood"/,
+        where
+      );
+    }
+    assert.deepEqual(compileWhereClause("om > 'happy'").typeProblems(hidden), []);
+
+    // "Mood" and mood are two types; the parser does not keep the quotes that tell them apart.
+    const mixed = table([
+      col("a", 90003, "Mood", enumCol("public", ["x", "y"], true)),
+      col("b", 90001, "mood", enumCol("public", MOOD, true)),
+    ]);
+    assert.match(compileWhereClause("t::mood = 'x'").typeProblems(mixed)[0] ?? "", /differ only in letter case/);
+  });
+
   it("refuses a constant cast through a type it can't hand to Postgres", async () => {
     await assert.rejects(
       resolveWhereConstants(compileWhereClause("m < 'ok'::citext::mood"), rel, fakeCanonicalize),
@@ -848,6 +916,44 @@ describe("Typed WHERE values against live Postgres", { skip: !pgOk }, () => {
     assert.match((await whereError("m = 'angry'")).where![0]!, /invalid input value for enum/);
     assert.match((await whereError("u = 'not-a-uuid'")).where![0]!, /invalid input syntax for type uuid/);
     assert.match((await whereError("iv > 'soon'")).where![0]!, /invalid input syntax for type interval/);
+  });
+
+  it("reads a ::name cast as the enum Postgres resolves the name to (Codex review on #39)", async () => {
+    // Two enums of one name: the table's first column has the one outside the search_path.
+    const name = `ets_mood_${tag}`;
+    await admin.query(`CREATE TYPE "${schema}"."${name}" AS ENUM ('happy', 'sad')`);
+    await admin.query(`CREATE TYPE public."${name}" AS ENUM ('sad', 'ok', 'happy')`);
+    try {
+      await admin.query(
+        `CREATE TABLE "${schema}".moods (id int PRIMARY KEY, om "${schema}"."${name}", pm public."${name}", t text)`
+      );
+      await admin.query(`CREATE TABLE "${schema}".moods_hidden (id int PRIMARY KEY, om "${schema}"."${name}", t text)`);
+      await admin.query(
+        `INSERT INTO "${schema}".moods VALUES (1, 'happy', 'happy', 'happy'), (2, 'sad', 'sad', 'sad'), (3, 'sad', 'ok', 'ok'), (4, NULL, NULL, NULL)`
+      );
+      const url = (table: string, where: string) =>
+        `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.${table}`)}&where=${encodeURIComponent(where)}&offset=-1`;
+      for (const where of [
+        `t::${name} > 'sad'`,
+        `t::${name} >= 'ok'`,
+        `om::text::${name} > 'sad'`,
+        `'ok'::${name} < pm`,
+        `om > 'happy'`,
+      ]) {
+        const res = await fetch(url("moods", where));
+        assert.equal(res.status, 200, `${where}: ${await res.clone().text()}`);
+        const [rows] = await admin.query(`SELECT id FROM "${schema}".moods WHERE ${where} ORDER BY id`);
+        assert.deepEqual(ids((await res.json()) as Message[]).sort(), rows!.rows.map((r) => r.id!), where);
+      }
+      // Postgres takes this one (public's enum); electric-ts can't tell which type it is.
+      const res = await fetch(url("moods_hidden", `t::${name} > 'sad'`));
+      assert.equal(res.status, 400);
+      const { errors } = (await res.json()) as { errors: Record<string, string[]> };
+      assert.match(errors.where![0]!, /with the database's search_path that name is not the enum type/);
+    } finally {
+      await admin.query(`DROP TABLE IF EXISTS "${schema}".moods, "${schema}".moods_hidden`).catch(() => {});
+      await admin.query(`DROP TYPE IF EXISTS public."${name}"`).catch(() => {});
+    }
   });
 
   it("answers 400 for a constant that depends on the current time", async () => {

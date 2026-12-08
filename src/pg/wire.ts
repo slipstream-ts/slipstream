@@ -1910,6 +1910,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         to_jsonb(co) AS coll_json,
         (SELECT tn.nspname FROM pg_namespace tn
           WHERE tn.oid = COALESCE(et.typnamespace, t.typnamespace)) AS type_schema,
+        pg_catalog.pg_type_is_visible(COALESCE(et.oid, t.oid)) AS type_visible,
         (SELECT to_jsonb(array_agg(e.enumlabel ORDER BY e.enumsortorder)) FROM pg_enum e
           WHERE e.enumtypid = COALESCE(et.oid, t.oid)) AS enum_labels
       FROM pg_attribute a
@@ -1976,6 +1977,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         : undefined;
       if (collation) col.collation = collation;
       if (!isBuiltinType && r.type_schema) col.typeSchema = r.type_schema;
+      if (!isBuiltinType && (r.type_visible === "f" || r.type_visible === "false")) {
+        col.typeVisible = false;
+      }
       if (r.enum_labels) {
         try {
           const labels: unknown = JSON.parse(r.enum_labels);

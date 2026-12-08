@@ -177,16 +177,45 @@ function columnValueInfo(meta: RelationColumn): NodeInfo {
   return type === "text" ? { type, collation: meta.collation } : { type };
 }
 
+/**
+ * What `::name` means when `name` is the name of an enum type one of the relation's columns
+ * has. Postgres looks an unqualified type name up on the search_path, so the cast is that
+ * column's type only when the type is visible there: with `other.mood` and `public.mood`
+ * columns, `::mood` is `public.mood` under the default search_path, whichever column comes
+ * first. `problem` is set when the name can't be told to be one of the columns' types.
+ */
+function resolveEnumCast(
+  targetType: string,
+  colMap: ColumnMap | undefined
+): { column?: RelationColumn; problem?: string } | undefined {
+  if (!colMap || sqlTypeOfPgType(targetType) !== "other") return undefined;
+  let visible: RelationColumn | undefined;
+  let hidden: RelationColumn | undefined;
+  const names = new Set<string>();
+  for (const meta of colMap.values()) {
+    if (!meta.enumLabels || meta.typeName.toLowerCase() !== targetType) continue;
+    names.add(meta.typeName);
+    if (meta.typeVisible === false) hidden ??= meta;
+    else visible ??= meta;
+  }
+  if (names.size === 0) return undefined;
+  if (names.size > 1) {
+    return {
+      problem: `The cast ::${targetType} could mean several enum types of this table whose names differ only in letter case, which is not supported in where clauses.`,
+    };
+  }
+  if (visible) return { column: visible };
+  return {
+    problem: `The cast ::${targetType} is not supported in where clauses: with the database's search_path that name is not the enum type ${enumTypeOfColumn(hidden!)!.sqlName} of this table's columns.`,
+  };
+}
+
 /** Type a `::name` cast produces. An enum is recognized by a column of the relation having it. */
 function castTargetInfo(targetType: string, colMap: ColumnMap | undefined): NodeInfo {
   const type = sqlTypeOfPgType(targetType);
   if (type !== "other" || !colMap) return { type };
-  for (const meta of colMap.values()) {
-    if (meta.enumLabels && meta.typeName.toLowerCase() === targetType) {
-      return { type: "enum", enumType: enumTypeOfColumn(meta) };
-    }
-  }
-  return { type };
+  const column = resolveEnumCast(targetType, colMap)?.column;
+  return column ? { type: "enum", enumType: enumTypeOfColumn(column) } : { type };
 }
 
 function isNumberFamily(t: SqlType): boolean {
@@ -1724,6 +1753,8 @@ export function findTypeProblems(
         return;
       }
       case "cast": {
+        const enumCastProblem = resolveEnumCast(node.targetType, colMap)?.problem;
+        if (enumCastProblem) report(enumCastProblem);
         const from = valueType(node.expr);
         const to = node.isArray ? arrayElementInfo(node, colMap).type : info(node).type;
         if (referencesColumn(node.expr)) {
