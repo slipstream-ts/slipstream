@@ -46,6 +46,7 @@ export interface ElectricServerConfig {
   ivmSqlitePath?: string;
   liveQueryRehydrateMode?: "persisted" | "resnapshot";
   idleQueryTtlMs?: number;
+  abandonedQueryTtlMs?: number;
   maxActiveQueries?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
@@ -172,7 +173,10 @@ export async function startElectricServer(
       (config.databaseUrl ? "persisted" : "resnapshot"),
     snapshotBatchSize: config.snapshotBatchSize,
     idleQueryTtlMs: config.idleQueryTtlMs,
+    abandonedQueryTtlMs: config.abandonedQueryTtlMs,
     maxActiveQueries: config.maxActiveQueries,
+    autoCompactThreshold: config.autoCompactThreshold,
+    autoCompactKeepTail: config.autoCompactKeepTail,
     chunkBytesThreshold,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });

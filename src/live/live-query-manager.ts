@@ -26,7 +26,11 @@ import type {
   PublicationManager,
   PublishedRelation,
 } from "../pg/publication-manager.ts";
-import type { ShapeLogStore } from "../storage/interface.ts";
+import type {
+  CompactionOptions,
+  CompactionStats,
+  ShapeLogStore,
+} from "../storage/interface.ts";
 import type {
   CommittedTransaction,
   PgSnapshot,
@@ -44,6 +48,7 @@ import {
   getCoercedNewRow,
   getCoercedOldRow,
   LiveQueryInstance,
+  rowMayContainToastedValues,
   type PreCoercedChangeCache,
   type TableSnapshotMeta,
 } from "./live-query-instance.ts";
@@ -119,8 +124,20 @@ export interface LiveQueryManagerOptions {
   snapshotBatchSize?: number;
   /** Automatically hibernate idle queries (with `0` active SSE/long-poll waiters) after this duration (ms). */
   idleQueryTtlMs?: number;
+  /**
+   * Optional hard eviction TTL (ms) for abandoned idle/hibernated queries with `0` active waiters:
+   * deletes both IVM state AND `ShapeLogStore` disk log/rows to prevent unbounded disk accumulation.
+   */
+  abandonedQueryTtlMs?: number;
   /** Maximum number of concurrently awake queries in memory; least-recently-accessed idle queries hibernate when exceeded. */
   maxActiveQueries?: number;
+  /**
+   * Automatically compact `ShapeLogStore` delta history when a query's log entry count reaches
+   * this threshold (default: `5000`; set `0` to disable automatic compaction).
+   */
+  autoCompactThreshold?: number;
+  /** Number of recent tail log entries preserved intact during automatic compaction (default: `1000`). */
+  autoCompactKeepTail?: number;
   defaultSchema?: string;
   chunkBytesThreshold?: number;
   onQueryError?: (handle: string, error: Error) => void;
@@ -139,6 +156,8 @@ export interface SubscribeLiveQueryResult {
 
 const LIVE_HANDLE_PREFIX = "lq-";
 const DEFAULT_SNAPSHOT_BATCH_SIZE = 2000;
+const DEFAULT_LIVE_AUTO_COMPACT_THRESHOLD = 5000;
+const DEFAULT_LIVE_AUTO_COMPACT_KEEP_TAIL = 1000;
 
 /** PostgreSQL types where SQL `=` matches `canonicalValueKey(coerceTypedValue(v))` 1:1 (no trailing-space/scale quirks). */
 const EXACT_EQUALITY_PARTITION_TYPES = new Set([
@@ -201,7 +220,10 @@ export class LiveQueryManager {
   private readonly rehydrateMode: "persisted" | "resnapshot";
   private readonly snapshotBatchSize: number;
   private readonly idleQueryTtlMs?: number;
+  private readonly abandonedQueryTtlMs?: number;
   private readonly maxActiveQueries?: number;
+  private readonly autoCompactThreshold: number;
+  private readonly autoCompactKeepTail: number;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
   private readonly defaultSchema: string;
@@ -260,7 +282,18 @@ export class LiveQueryManager {
     this.snapshotBatchSize =
       options.snapshotBatchSize ?? DEFAULT_SNAPSHOT_BATCH_SIZE;
     this.idleQueryTtlMs = options.idleQueryTtlMs;
+    this.abandonedQueryTtlMs = options.abandonedQueryTtlMs;
     this.maxActiveQueries = options.maxActiveQueries;
+    this.autoCompactThreshold =
+      options.autoCompactThreshold ?? DEFAULT_LIVE_AUTO_COMPACT_THRESHOLD;
+    this.autoCompactKeepTail =
+      options.autoCompactKeepTail ??
+      (this.autoCompactThreshold > 0
+        ? Math.min(
+            DEFAULT_LIVE_AUTO_COMPACT_KEEP_TAIL,
+            Math.max(1, Math.floor(this.autoCompactThreshold / 5))
+          )
+        : 0);
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
     this.defaultSchema = options.defaultSchema ?? "public";
@@ -268,10 +301,19 @@ export class LiveQueryManager {
     this.onQueryError = options.onQueryError;
     this.globalLastSeenLsn = this.store.getLastAppliedLsn();
 
-    if (this.idleQueryTtlMs !== undefined && this.idleQueryTtlMs > 0) {
-      const intervalMs = Math.max(50, Math.min(30_000, Math.floor(this.idleQueryTtlMs / 2)));
+    const activeTtls = [this.idleQueryTtlMs, this.abandonedQueryTtlMs].filter(
+      (t): t is number => t !== undefined && t > 0
+    );
+    if (activeTtls.length > 0) {
+      const minTtl = Math.min(...activeTtls);
+      const intervalMs = Math.max(50, Math.min(30_000, Math.floor(minTtl / 2)));
       this.idleSweepTimer = setInterval(() => {
-        this.hibernateIdleQueries();
+        if (this.abandonedQueryTtlMs !== undefined && this.abandonedQueryTtlMs > 0) {
+          this.evictAbandonedQueries();
+        }
+        if (this.idleQueryTtlMs !== undefined && this.idleQueryTtlMs > 0) {
+          this.hibernateIdleQueries();
+        }
       }, intervalMs);
       this.idleSweepTimer.unref?.();
     }
@@ -359,6 +401,62 @@ export class LiveQueryManager {
       }
     }
     return count;
+  }
+
+  /**
+   * Permanently evicts abandoned queries (with `0` active waiters) that haven't been accessed
+   * within `abandonedQueryTtlMs` (or `ttlOverrideMs`), deleting both IVM B-trees and `ShapeLogStore`
+   * disk logs/rows. Reconnecting clients cleanly receive `409 must-refetch` with a fresh handle.
+   */
+  public evictAbandonedQueries(
+    nowMs = Date.now(),
+    ttlOverrideMs?: number
+  ): number {
+    const ttl = ttlOverrideMs ?? this.abandonedQueryTtlMs;
+    if (ttl === undefined || ttl < 0) return 0;
+    let evicted = 0;
+    for (const inst of [...this.byHandle.values()]) {
+      if (inst.isInvalidated() || inst.hasActiveWaiters()) continue;
+      if (nowMs - inst.getLastAccessedAtMs() >= ttl) {
+        this.unregisterInstance(inst);
+        inst.invalidate();
+        this.store.deleteShape(inst.handle);
+        evicted++;
+      }
+    }
+    return evicted;
+  }
+
+  /**
+   * Compacts `ShapeLogStore` delta history for a single live query handle.
+   */
+  public compactQuery(
+    handle: string,
+    options?: CompactionOptions
+  ): CompactionStats | null {
+    const inst = this.byHandle.get(handle);
+    if (!inst || inst.isInvalidated()) return null;
+    return inst.compact(options);
+  }
+
+  /**
+   * Compacts `ShapeLogStore` delta history across all non-invalidated live queries.
+   */
+  public compactAll(options?: CompactionOptions): number {
+    let totalRemoved = 0;
+    for (const inst of this.byHandle.values()) {
+      if (inst.isInvalidated()) continue;
+      try {
+        const stats = inst.compact(options);
+        totalRemoved += stats.removedEntries;
+      } catch (err) {
+        this.isolateQueryError(
+          inst,
+          err instanceof Error ? err : new Error(String(err))
+        );
+      }
+    }
+    return totalRemoved;
   }
 
   /**
@@ -881,6 +979,8 @@ export class LiveQueryManager {
       parsedSelect: parsed,
       pushdownByTable: pushdowns,
       chunkBytesThreshold: this.chunkBytesThreshold,
+      autoCompactThreshold: this.autoCompactThreshold,
+      autoCompactKeepTail: this.autoCompactKeepTail,
     });
 
     try {
@@ -1498,6 +1598,12 @@ export class LiveQueryManager {
     coercedRow: RowData,
     delta: number
   ): void {
+    if (
+      entry.relation.replicaIdentity === "f" &&
+      !rowMayContainToastedValues(coercedRow)
+    ) {
+      return;
+    }
     const id = this.computeSharedBaseRowIdentity(entry, coercedRow);
     if (entry.pkColumns.length > 0 && delta === 1) {
       this.ivmStore.putPkBaseRow(
@@ -1521,6 +1627,12 @@ export class LiveQueryManager {
     entry: SharedRightJoinEntry,
     coercedRow: RowData
   ): void {
+    if (
+      entry.relation.replicaIdentity === "f" &&
+      !rowMayContainToastedValues(coercedRow)
+    ) {
+      return;
+    }
     const id = this.computeSharedBaseRowIdentity(entry, coercedRow);
     if (entry.pkColumns.length > 0) {
       this.ivmStore.deletePkBaseRow(entry.sharedHandle, entry.tableKey, id);
@@ -1660,27 +1772,47 @@ export class LiveQueryManager {
           newPassedGate &&
           resolvedOld
         ) {
-          const oldId = this.computeSharedBaseRowIdentity(entry, resolvedOld);
-          const newId = this.computeSharedBaseRowIdentity(entry, coercedNew);
-          if (oldId === newId) {
-            this.ivmStore.putPkBaseRow(
-              entry.sharedHandle,
-              entry.tableKey,
-              newId,
-              coercedNew
-            );
-          } else {
-            this.ivmStore.deletePkBaseRow(
-              entry.sharedHandle,
-              entry.tableKey,
-              oldId
-            );
-            this.ivmStore.putPkBaseRow(
-              entry.sharedHandle,
-              entry.tableKey,
-              newId,
-              coercedNew
-            );
+          const elideCompact = entry.relation.replicaIdentity === "f";
+          const oldStored =
+            !elideCompact || rowMayContainToastedValues(resolvedOld);
+          const newNeedsStore =
+            !elideCompact || rowMayContainToastedValues(coercedNew);
+
+          if (oldStored || newNeedsStore) {
+            const oldId = this.computeSharedBaseRowIdentity(entry, resolvedOld);
+            const newId = this.computeSharedBaseRowIdentity(entry, coercedNew);
+            if (oldId === newId) {
+              if (newNeedsStore) {
+                this.ivmStore.putPkBaseRow(
+                  entry.sharedHandle,
+                  entry.tableKey,
+                  newId,
+                  coercedNew
+                );
+              } else if (oldStored) {
+                this.ivmStore.deletePkBaseRow(
+                  entry.sharedHandle,
+                  entry.tableKey,
+                  oldId
+                );
+              }
+            } else {
+              if (oldStored) {
+                this.ivmStore.deletePkBaseRow(
+                  entry.sharedHandle,
+                  entry.tableKey,
+                  oldId
+                );
+              }
+              if (newNeedsStore) {
+                this.ivmStore.putPkBaseRow(
+                  entry.sharedHandle,
+                  entry.tableKey,
+                  newId,
+                  coercedNew
+                );
+              }
+            }
           }
           const oldJoinItem =
             entry.descriptor.mapCoercedRowToJoinItem(resolvedOld);
@@ -1931,6 +2063,8 @@ export class LiveQueryManager {
             pushdownByTable: pushdowns,
             chunkBytesThreshold:
               meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
+            autoCompactThreshold: this.autoCompactThreshold,
+            autoCompactKeepTail: this.autoCompactKeepTail,
           });
 
           if (
@@ -1975,6 +2109,8 @@ export class LiveQueryManager {
           pushdownByTable: pushdowns,
           chunkBytesThreshold:
             meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
+          autoCompactThreshold: this.autoCompactThreshold,
+          autoCompactKeepTail: this.autoCompactKeepTail,
         });
 
         const metas = await this.streamSnapshotsIntoInstance(

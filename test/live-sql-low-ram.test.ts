@@ -775,6 +775,10 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
   });
 
   it("routes partitioned WAL updates in O(1) including cross-tenant UPDATE moves and REPLICA IDENTITY DEFAULT keyRow deletes", async () => {
+    const postsDefaultRel: RelationInfo = {
+      ...postsRel,
+      replicaIdentity: "d",
+    };
     const initialPosts: RowData[] = [
       { id: 1, org_id: 10, title: "Ten-A", views: 5 },
       { id: 2, org_id: 20, title: "Twenty-A", views: 8 },
@@ -782,10 +786,10 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
 
     const snapshotProvider: SnapshotProvider = {
       async getRelationInfo(_s, t) {
-        return t === "posts" ? postsRel : null;
+        return t === "posts" ? postsDefaultRel : null;
       },
       async queryTableSnapshot() {
-        return { relation: postsRel, lsn: 10n, rows: initialPosts };
+        return { relation: postsDefaultRel, lsn: 10n, rows: initialPosts };
       },
     };
 
@@ -816,7 +820,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
         changes: [
           {
             kind: "update",
-            relation: postsRel,
+            relation: postsDefaultRel,
             oldRow: { id: 1, org_id: 10, title: "Ten-A", views: 5 },
             keyRow: null,
             newRow: { id: 1, org_id: 20, title: "Moved", views: 12 },
@@ -836,7 +840,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
         changes: [
           {
             kind: "delete",
-            relation: postsRel,
+            relation: postsDefaultRel,
             oldRow: null,
             keyRow: { id: 2 },
           },

@@ -28,6 +28,8 @@ import {
 import { coerceTypedValue } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
+  CompactionOptions,
+  CompactionStats,
   ReadLogResult,
   ReadRawChunkResult,
   RowStateMutation,
@@ -145,6 +147,30 @@ interface TableFence {
   readonly pgSnapshot?: PgSnapshot;
   readonly pkColumns: readonly string[];
   readonly rowGate: CompiledRowGate | null;
+  /**
+   * When `true` (single-table DBSP query over a `REPLICA IDENTITY FULL` table), compact rows
+   * with no TOAST-eligible varlena values skip `ivm_base_rows` disk storage completely!
+   */
+  readonly elideCompactBaseRows: boolean;
+}
+
+/**
+ * PostgreSQL's minimum configurable `toast_tuple_target` is `128` bytes (`reloptions.c`).
+ * Any row whose string / JSON / array values are all `< 96` characters is guaranteed never
+ * to contain an externally TOASTed attribute (`unchangedToastColumns`) in `pgoutput`.
+ */
+export function rowMayContainToastedValues(coercedRow: RowData): boolean {
+  for (const val of Object.values(coercedRow)) {
+    if (val === null || val === undefined) continue;
+    const t = typeof val;
+    if (t === "number" || t === "boolean" || t === "bigint") continue;
+    if (t === "string") {
+      if ((val as string).length >= 96) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 const STREAM_FLUSH_BATCH_SIZE = 2000;
@@ -161,6 +187,9 @@ export class LiveQueryInstance {
   public readonly defaultSchema: string;
   public readonly baseTables: readonly QualifiedTable[];
   public readonly chunkBytesThreshold?: number;
+  private readonly autoCompactThreshold: number;
+  private readonly autoCompactKeepTail: number;
+  private nextAutoCompactAt = 0;
 
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
@@ -211,6 +240,8 @@ export class LiveQueryInstance {
     parsedSelect?: ParsedLiveSelect;
     pushdownByTable?: ReadonlyMap<string, TablePushdownPredicate>;
     chunkBytesThreshold?: number;
+    autoCompactThreshold?: number;
+    autoCompactKeepTail?: number;
   }) {
     this.handle = options.handle;
     this.queryKey = options.queryKey;
@@ -230,6 +261,13 @@ export class LiveQueryInstance {
     this.parsedSelect = options.parsedSelect ?? null;
     this.pushdownByTable = options.pushdownByTable ?? new Map();
     this.chunkBytesThreshold = options.chunkBytesThreshold;
+    this.autoCompactThreshold = Math.max(0, options.autoCompactThreshold ?? 0);
+    this.autoCompactKeepTail = Math.max(
+      0,
+      options.autoCompactKeepTail ??
+        Math.max(1, Math.floor(this.autoCompactThreshold / 5))
+    );
+    this.nextAutoCompactAt = this.autoCompactThreshold;
   }
 
   public isInitialized(): boolean {
@@ -321,6 +359,39 @@ export class LiveQueryInstance {
 
   public getMinValidOffset(): string {
     return this.minValidOffset;
+  }
+
+  public getLogEntryCount(): number {
+    return this.store.getEntryCount(this.handle);
+  }
+
+  /**
+   * Compacts historical `ShapeLogStore` entries for this query handle, preserving `keepTailCount`
+   * recent deltas so active polling clients continue without `409` resets.
+   */
+  public compact(options?: CompactionOptions): CompactionStats {
+    const keepTailCount = options?.keepTailCount ?? this.autoCompactKeepTail;
+    const stats = this.store.compact(this.handle, {
+      keepTailCount,
+      purgeTombstones: options?.purgeTombstones,
+    });
+    if (options?.purgeTombstones) {
+      this.minValidOffset =
+        this.store.getShapeMeta(this.handle)?.minValidOffset ??
+        this.minValidOffset;
+    }
+    if (this.autoCompactThreshold > 0) {
+      const step = Math.max(
+        keepTailCount,
+        Math.floor(this.autoCompactThreshold / 2),
+        1
+      );
+      this.nextAutoCompactAt = Math.max(
+        this.autoCompactThreshold,
+        stats.remainingEntries + step
+      );
+    }
+    return stats;
   }
 
   public getGlobalLastSeenLsn(): bigint {
@@ -694,6 +765,7 @@ export class LiveQueryInstance {
     }
 
     this.persistQueryMetaToIvmStore(maxSnapLsn);
+    this.refreshAutoCompactBaseline();
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.initialized = true;
@@ -798,6 +870,7 @@ export class LiveQueryInstance {
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.initialized = true;
+    this.refreshAutoCompactBaseline();
     this.touch();
     return true;
   }
@@ -879,6 +952,7 @@ export class LiveQueryInstance {
     }
 
     this.persistQueryMetaToIvmStore(this.globalLastSeenLsn);
+    this.refreshAutoCompactBaseline();
     this.touch();
   }
 
@@ -1097,6 +1171,8 @@ export class LiveQueryInstance {
 
     this.ivmStore.runInTransaction(() => {
       const deltasByTable = new Map<string, Array<[RowData, number]>>();
+      let activeCircuit = circuit;
+      let sawFullCircuitTruncateReset = false;
 
       for (const change of relevantChanges) {
         if (change.kind === "truncate") {
@@ -1105,6 +1181,12 @@ export class LiveQueryInstance {
             if (sharedRightTables.has(tKey)) continue;
             const fence = this.tableFences.get(tKey);
             if (!fence || !this.shouldApplyTxToFence(tx, fence)) continue;
+            if (fence.elideCompactBaseRows && this.baseTables.length === 1) {
+              deltasByTable.delete(tKey);
+              activeCircuit = this.resetSingleTableCircuitOnTruncate(fence);
+              sawFullCircuitTruncateReset = true;
+              continue;
+            }
             const retractions = this.ivmStore.drainTableBaseRowsForTruncate(
               this.handle,
               tKey
@@ -1180,24 +1262,46 @@ export class LiveQueryInstance {
 
           const list = getOrCreateDeltaList(deltasByTable, tKey);
           if (fence.pkColumns.length > 0 && oldPassedGate && newPassedGate && resolvedOld) {
-            // Fast 1-query PK overwrite when PK did not change!
-            const oldId = this.computeBaseRowIdentity(fence, resolvedOld);
-            const newId = this.computeBaseRowIdentity(fence, coercedNew);
-            if (oldId === newId) {
-              this.ivmStore.putPkBaseRow(
-                this.handle,
-                fence.tableKey,
-                newId,
-                coercedNew
-              );
-            } else {
-              this.ivmStore.deletePkBaseRow(this.handle, fence.tableKey, oldId);
-              this.ivmStore.putPkBaseRow(
-                this.handle,
-                fence.tableKey,
-                newId,
-                coercedNew
-              );
+            const oldStored =
+              !fence.elideCompactBaseRows || rowMayContainToastedValues(resolvedOld);
+            const newNeedsStore =
+              !fence.elideCompactBaseRows || rowMayContainToastedValues(coercedNew);
+
+            if (oldStored || newNeedsStore) {
+              const oldId = this.computeBaseRowIdentity(fence, resolvedOld);
+              const newId = this.computeBaseRowIdentity(fence, coercedNew);
+              if (oldId === newId) {
+                if (newNeedsStore) {
+                  this.ivmStore.putPkBaseRow(
+                    this.handle,
+                    fence.tableKey,
+                    newId,
+                    coercedNew
+                  );
+                } else if (oldStored) {
+                  this.ivmStore.deletePkBaseRow(
+                    this.handle,
+                    fence.tableKey,
+                    oldId
+                  );
+                }
+              } else {
+                if (oldStored) {
+                  this.ivmStore.deletePkBaseRow(
+                    this.handle,
+                    fence.tableKey,
+                    oldId
+                  );
+                }
+                if (newNeedsStore) {
+                  this.ivmStore.putPkBaseRow(
+                    this.handle,
+                    fence.tableKey,
+                    newId,
+                    coercedNew
+                  );
+                }
+              }
             }
             list.push([resolvedOld, -1]);
             list.push([coercedNew, 1]);
@@ -1214,11 +1318,17 @@ export class LiveQueryInstance {
         }
       }
 
-      if (deltasByTable.size === 0 && !hasRelevantSharedDelta) {
+      if (
+        deltasByTable.size === 0 &&
+        !hasRelevantSharedDelta &&
+        !sawFullCircuitTruncateReset
+      ) {
         return;
       }
 
-      circuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
+      if (deltasByTable.size > 0 || hasRelevantSharedDelta) {
+        activeCircuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
+      }
       if (tx.lsn > 0n) {
         this.ivmStore.updateQueryLastAppliedLsn(
           this.handle,
@@ -1228,8 +1338,13 @@ export class LiveQueryInstance {
 
       const txOffset = this.nextMonotonicTxOffset(tx.lsn);
 
+      if (sawFullCircuitTruncateReset) {
+        this.emitFullReconciledDiffBatch(txOffset, tx.xid, tx.lsn);
+        return;
+      }
+
       // Fast `O(|Δout|)` incremental output diff via point lookups on `ShapeLogStore`!
-      const incrementalOps = circuit.tryConsumeIncrementalOps(
+      const incrementalOps = activeCircuit.tryConsumeIncrementalOps(
         (key) => this.store.getRowState(this.handle, key) ?? undefined
       );
       if (incrementalOps !== null) {
@@ -1520,6 +1635,9 @@ export class LiveQueryInstance {
         pgSnapshot: meta.pgSnapshot,
         pkColumns,
         rowGate,
+        elideCompactBaseRows:
+          this.baseTables.length === 1 &&
+          meta.relation.replicaIdentity === "f",
       });
     }
 
@@ -1564,11 +1682,53 @@ export class LiveQueryInstance {
     return k;
   }
 
+  private resetSingleTableCircuitOnTruncate(
+    fence: TableFence
+  ): CompiledLiveSqlCircuit {
+    const rel = fence.relation;
+    const catalog: TableSchemaCatalog = {
+      getRelation(schema, table) {
+        return `${schema}.${table}` === fence.tableKey ? rel : undefined;
+      },
+    };
+    this.ivmStore.clearQueryOperatorScratch(this.handle);
+    const freshCircuit = compileLiveSql({
+      sql: this.sql,
+      params: this.params,
+      catalog,
+      defaultSchema: this.defaultSchema,
+      ivmState: {
+        store: this.ivmStore,
+        handle: this.handle,
+        rehydrateExistingState: false,
+        enableSharedRightJoin: this.enableSharedRightJoin,
+        pushdowns: this.pushdownByTable,
+      },
+    });
+    this.circuit = freshCircuit;
+    return freshCircuit;
+  }
+
+  private refreshAutoCompactBaseline(): void {
+    if (this.autoCompactThreshold <= 0) return;
+    const count = this.store.getEntryCount(this.handle);
+    this.nextAutoCompactAt = Math.max(
+      this.autoCompactThreshold,
+      count + this.autoCompactThreshold
+    );
+  }
+
   private putOrAddBaseRow(
     fence: TableFence,
     coercedRow: RowData,
     delta: number
   ): void {
+    if (
+      fence.elideCompactBaseRows &&
+      !rowMayContainToastedValues(coercedRow)
+    ) {
+      return;
+    }
     const id = this.computeBaseRowIdentity(fence, coercedRow);
     if (fence.pkColumns.length > 0 && delta === 1) {
       this.ivmStore.putPkBaseRow(this.handle, fence.tableKey, id, coercedRow);
@@ -1587,6 +1747,12 @@ export class LiveQueryInstance {
     fence: TableFence,
     coercedRow: RowData
   ): void {
+    if (
+      fence.elideCompactBaseRows &&
+      !rowMayContainToastedValues(coercedRow)
+    ) {
+      return;
+    }
     const id = this.computeBaseRowIdentity(fence, coercedRow);
     if (fence.pkColumns.length > 0) {
       this.ivmStore.deletePkBaseRow(this.handle, fence.tableKey, id);
@@ -1780,6 +1946,13 @@ export class LiveQueryInstance {
 
     this.latestOffset = lastOffset;
     this.store.appendBatch(this.handle, entries, mutations, this.latestOffset);
+
+    if (
+      this.autoCompactThreshold > 0 &&
+      this.store.getEntryCount(this.handle) >= this.nextAutoCompactAt
+    ) {
+      this.compact({ keepTailCount: this.autoCompactKeepTail });
+    }
 
     for (const waiter of this.waiters) {
       if (compareOffsets(waiter.afterOffset, this.latestOffset) < 0) {

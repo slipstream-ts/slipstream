@@ -16,7 +16,7 @@ import {
   computeNextLiveCursor,
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
-import { isValidShapeOffset } from "../offset.ts";
+import { compareOffsets, isValidShapeOffset } from "../offset.ts";
 import type { ControlMessage } from "../types.ts";
 import { LiveQueryManager } from "./live-query-manager.ts";
 import {
@@ -480,6 +480,20 @@ export function createLiveQueryHttpHandler(
     }
 
     if (handleStale) {
+      return attachExtraHeaders(
+        mustRefetchResponse(instance.handle, effectiveSendCache),
+        extraAuthHeaders
+      );
+    }
+
+    // If log compaction with `purgeTombstones: true` advanced `minValidOffset` past the client's
+    // requested `rawOffset`, instruct the client to re-sync from `offset=-1` via `409 must-refetch`.
+    if (
+      rawOffset !== "-1" &&
+      rawOffset !== "now" &&
+      instance.getMinValidOffset() !== "-1" &&
+      compareOffsets(rawOffset, instance.getMinValidOffset()) < 0
+    ) {
       return attachExtraHeaders(
         mustRefetchResponse(instance.handle, effectiveSendCache),
         extraAuthHeaders
