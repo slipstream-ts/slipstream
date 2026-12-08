@@ -333,9 +333,9 @@ export function pgArrayParser(
           raw += s[i++]!;
         }
         const trimmedElem = raw.trim();
-        result.push(
-          trimmedElem === "NULL" ? applyParser(null) : applyParser(trimmedElem)
-        );
+        // An unquoted NULL is a null element in any letter case ('{1,null}'), as in array_in.
+        const isNull = trimmedElem.length === 4 && trimmedElem.toUpperCase() === "NULL";
+        result.push(isNull ? applyParser(null) : applyParser(trimmedElem));
       }
 
       skipWs();

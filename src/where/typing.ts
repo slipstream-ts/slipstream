@@ -48,6 +48,12 @@ export interface NodeInfo {
   readonly itemDomains?: readonly SqlType[];
   /** Collation that applies to a text-valued node (column-derived, else undefined = default). */
   readonly collation?: PgCollationInfo;
+  /**
+   * Set when an operand of a comparison, containment, `||`, IN, BETWEEN or
+   * COALESCE/NULLIF/GREATEST/LEAST is an array: the element type an untyped literal or
+   * parameter next to it is read as (`rs = '{0.1}'` compares two real[] values).
+   */
+  readonly arrayElem?: SqlType;
 }
 
 export type ColumnMap = Map<string, RelationColumn>;
@@ -145,6 +151,8 @@ function nodeInfoSlow(node: WhereAst, key: object, colMap: ColumnMap | undefined
   let info = memo.get(node);
   if (!info) {
     info = inferNode(node, colMap);
+    const arrayElem = arrayOperandElem(node, colMap);
+    if (arrayElem !== undefined) info = { ...info, arrayElem };
     memo.set(node, info);
   }
   return info;
@@ -364,13 +372,45 @@ export function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): bool
   return false;
 }
 
+/** Element type of the array operands of `node`, if it has any (see NodeInfo.arrayElem). */
+function arrayOperandElem(node: WhereAst, colMap: ColumnMap | undefined): SqlType | undefined {
+  let parts: readonly WhereAst[];
+  switch (node.kind) {
+    case "binary":
+      if (node.op === "AND" || node.op === "OR") return undefined;
+      parts = [node.left, node.right];
+      break;
+    case "is_distinct":
+      parts = [node.left, node.right];
+      break;
+    case "in":
+      parts = [node.expr, ...node.list];
+      break;
+    case "between":
+      parts = [node.expr, node.low, node.high];
+      break;
+    case "call":
+      if (!ARRAY_PASSTHROUGH_FNS.has(node.fnName)) return undefined;
+      parts = node.args;
+      break;
+    default:
+      return undefined;
+  }
+  let t: SqlType | undefined;
+  for (const p of parts) {
+    if (isArrayNode(p, colMap)) t = unionType(t ?? "unknown", arrayElementInfo(p, colMap).type);
+  }
+  return t;
+}
+
 /** Element type of an array-valued node (`ARRAY[...]`, an array column or `::type[]`). */
 export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   if (node.kind === "array") {
     let t: SqlType = "unknown";
     let collation: PgCollationInfo | undefined;
     for (const el of node.elements) {
-      const i = nodeInfo(el, colMap);
+      // ARRAY[ARRAY[r]] is a two-dimensional real[]: nested arrays pass their element type up.
+      const i = isArrayNode(el, colMap) ? arrayElementInfo(el, colMap) : nodeInfo(el, colMap);
       t = unionType(t, i.type);
       collation ??= i.collation;
     }
@@ -452,6 +492,35 @@ export function castArrayTyped(
     );
   }
   return coerce(v, pgType, 1);
+}
+
+const ELEMENT_PG_TYPE: Partial<Record<SqlType, string>> = {
+  int: "int8",
+  numeric: "numeric",
+  float4: "float4",
+  float8: "float8",
+  text: "text",
+  bool: "bool",
+};
+
+/**
+ * Reads an untyped array literal (`'{0.1}'` or a parameter) as an array of `elem`, as Postgres
+ * does when the other operand is an array of that type. Other values are returned unchanged.
+ */
+export function readUnknownArray(
+  v: unknown,
+  elem: SqlType,
+  coerce: (raw: unknown, typeName: string, dims: number) => unknown
+): unknown {
+  if (typeof v !== "string") return v;
+  const pgType = ELEMENT_PG_TYPE[elem];
+  if (pgType === undefined) return v;
+  try {
+    const arr = castArrayTyped(v, pgType, "unknown", coerce);
+    return Array.isArray(arr) ? arr : v;
+  } catch {
+    return v;
+  }
 }
 
 /**
@@ -550,6 +619,9 @@ export function castTyped(v: unknown, from: SqlType, target: SqlType): unknown {
     }
     case "numeric":
       if (typeof v === "number" && from === "float4") return PgNumeric.fromFloat4(v);
+      // float8 -> numeric keeps 15 significant digits, also for whole numbers:
+      // 1000000000000003::float8::numeric is 1000000000000000.
+      if (typeof v === "number" && from === "float8") return PgNumeric.fromFloat8(v);
       return toNumericValue(v);
     case "float8":
       return toFloatValue(v);

@@ -19,6 +19,7 @@ import {
   isArrayNode,
   canonicalRoutingKey,
   castArrayTyped,
+  readUnknownArray,
   castTyped,
   coerceResult,
   compareTyped,
@@ -484,13 +485,12 @@ function evalExpr(
     case "array": {
       // ARRAY[...] converts every element to the common element type (ARRAY[r, 0.1] is real[]).
       const elemType = arrayElementInfo(ast, colMap).type;
-      return ast.elements.map((el) =>
-        coerceResult(
-          evalExpr(el, row, params, colMap, subqueryValues),
-          nodeInfo(el, colMap).type,
-          elemType
-        )
-      );
+      return ast.elements.map((el) => {
+        const v = evalExpr(el, row, params, colMap, subqueryValues);
+        return isArrayNode(el, colMap)
+          ? coerceArrayElements(v, arrayElementInfo(el, colMap).type, elemType)
+          : coerceResult(v, nodeInfo(el, colMap).type, elemType);
+      });
     }
 
     case "cast": {
@@ -547,7 +547,8 @@ function evalExpr(
       } else if (lNull || rNull) {
         same = false;
       } else {
-        same = sqlEqualsIn(nodeInfo(ast, colMap).domain, l, r);
+        const info = nodeInfo(ast, colMap);
+        same = sqlEqualsIn(info.domain, asArrayOf(l, info.arrayElem), asArrayOf(r, info.arrayElem));
       }
       return ast.not ? same : !same;
     }
@@ -592,16 +593,33 @@ function evalExpr(
         case "<=":
         case ">":
         case ">=":
-          return applyComparisonOp(ast.op, l, r, nodeInfo(ast, colMap).domain);
+        {
+          const info = nodeInfo(ast, colMap);
+          return applyComparisonOp(
+            ast.op,
+            asArrayOf(l, info.arrayElem),
+            asArrayOf(r, info.arrayElem),
+            info.domain
+          );
+        }
         case "||": {
           if (Array.isArray(l) || Array.isArray(r)) {
             // Both operands are converted to the common element type: ARRAY[0.1] || ARRAY[r]
-            // is real[], and so is 0.1 || ARRAY[r].
+            // is real[], and so is 0.1 || ARRAY[r]. An untyped literal is an array, not an
+            // element: rs || '{0.1}' appends the elements of a real[].
             const elemType = arrayElementInfo(ast, colMap).type;
-            const part = (v: unknown, node: WhereAst): unknown[] =>
-              Array.isArray(v)
-                ? (coerceArrayElements(v, arrayElementInfo(node, colMap).type, elemType) as unknown[])
-                : [coerceResult(v, nodeInfo(node, colMap).type, elemType)];
+            const part = (v: unknown, node: WhereAst): unknown[] => {
+              if (Array.isArray(v)) {
+                return coerceArrayElements(
+                  v,
+                  arrayElementInfo(node, colMap).type,
+                  elemType
+                ) as unknown[];
+              }
+              const type = nodeInfo(node, colMap).type;
+              const arr = type === "unknown" ? asArrayOf(v, elemType) : v;
+              return Array.isArray(arr) ? arr : [coerceResult(v, type, elemType)];
+            };
             return [...part(l, ast.left), ...part(r, ast.right)];
           }
           // `||` casts a non-text operand to text (true -> 'true'); concat() uses the output
@@ -620,23 +638,30 @@ function evalExpr(
           return typed !== undefined ? typed : arithmeticDynamic(ast.op, l, r);
         }
         case "@>":
-          return evalContains(l, r);
         case "<@":
-          return evalContains(r, l);
-        case "&&":
-          return evalArrayOverlap(l, r);
+        case "&&": {
+          const elem = nodeInfo(ast, colMap).arrayElem;
+          const la = asArrayOf(l, elem);
+          const ra = asArrayOf(r, elem);
+          if (ast.op === "&&") return evalArrayOverlap(la, ra);
+          return ast.op === "@>" ? evalContains(la, ra) : evalContains(ra, la);
+        }
       }
       return null;
     }
 
     case "in": {
-      const leftVal = evalExpr(ast.expr, row, params, colMap, subqueryValues);
-      if (leftVal === null || leftVal === undefined) return null;
       const inInfo = nodeInfo(ast, colMap);
+      const inElem = inInfo.arrayElem;
+      const leftVal = asArrayOf(evalExpr(ast.expr, row, params, colMap, subqueryValues), inElem);
+      if (leftVal === null || leftVal === undefined) return null;
 
       let sawNull = false;
       for (let idx = 0; idx < ast.list.length; idx++) {
-        const itemVal = evalExpr(ast.list[idx]!, row, params, colMap, subqueryValues);
+        const itemVal = asArrayOf(
+          evalExpr(ast.list[idx]!, row, params, colMap, subqueryValues),
+          inElem
+        );
         if (itemVal === null || itemVal === undefined) {
           sawNull = true;
           continue;
@@ -682,10 +707,11 @@ function evalExpr(
     }
 
     case "between": {
-      const v = evalExpr(ast.expr, row, params, colMap, subqueryValues);
-      const low = evalExpr(ast.low, row, params, colMap, subqueryValues);
-      const high = evalExpr(ast.high, row, params, colMap, subqueryValues);
       const btwInfo = nodeInfo(ast, colMap);
+      const btwElem = btwInfo.arrayElem;
+      const v = asArrayOf(evalExpr(ast.expr, row, params, colMap, subqueryValues), btwElem);
+      const low = asArrayOf(evalExpr(ast.low, row, params, colMap, subqueryValues), btwElem);
+      const high = asArrayOf(evalExpr(ast.high, row, params, colMap, subqueryValues), btwElem);
 
       const geLow =
         v === null || v === undefined || low === null || low === undefined
@@ -768,13 +794,11 @@ function evalExpr(
         for (const argAst of ast.args) {
           const val = evalExpr(argAst, row, params, colMap, subqueryValues);
           if (val !== null && val !== undefined) {
-            return arrayValued
-              ? coerceArrayElements(
-                  val,
-                  arrayElementInfo(argAst, colMap).type,
-                  arrayElementInfo(ast, colMap).type
-                )
-              : coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
+            if (!arrayValued) return coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
+            const elemType = arrayElementInfo(ast, colMap).type;
+            return typeof val === "string"
+              ? asArrayOf(val, elemType)
+              : coerceArrayElements(val, arrayElementInfo(argAst, colMap).type, elemType);
           }
         }
         return null;
@@ -787,8 +811,13 @@ function evalExpr(
         // Array arguments are compared, and returned, in the common element type.
         const elemType = arrayElementInfo(ast, colMap).type;
         args = args.map((v, i) =>
-          coerceArrayElements(v, arrayElementInfo(ast.args[i]!, colMap).type, elemType)
+          typeof v === "string"
+            ? asArrayOf(v, elemType)
+            : coerceArrayElements(v, arrayElementInfo(ast.args[i]!, colMap).type, elemType)
         );
+      } else if (ast.fnName === "NULLIF") {
+        const elem = nodeInfo(ast, colMap).arrayElem;
+        if (elem !== undefined) args = args.map((v) => asArrayOf(v, elem));
       }
       switch (ast.fnName) {
         case "GREATEST": {
@@ -882,10 +911,12 @@ function evalExpr(
             : codePointLength(String(args[0]));
         case "TRIM":
         case "BTRIM":
-          // Postgres trim()/btrim() strip spaces only, not tabs/newlines.
-          return args[0] === null || args[0] === undefined
-            ? null
-            : trimSpaces(String(args[0]));
+          // Postgres trim()/btrim() strip spaces only, not tabs/newlines. With a second
+          // argument they strip any of its characters instead: btrim('abca', 'a') is 'bc'.
+          if (args[0] === null || args[0] === undefined) return null;
+          if (args.length < 2) return trimSpaces(String(args[0]));
+          if (args[1] === null || args[1] === undefined) return null;
+          return trimChars(String(args[0]), String(args[1]));
         case "ABS": {
           const a = args[0];
           if (a === null || a === undefined) return null;
@@ -908,6 +939,16 @@ function evalExpr(
       }
     }
   }
+}
+
+/**
+ * An untyped literal or parameter next to an array is read as that array's type, as Postgres
+ * resolves `rs = '{0.1}'`: the real 0.1 is not the float8 the text would otherwise parse to.
+ */
+function asArrayOf(v: unknown, elem: SqlType | undefined): unknown {
+  return elem === undefined || typeof v !== "string"
+    ? v
+    : readUnknownArray(v, elem, coerceTypedValue);
 }
 
 function applyComparisonOp(
@@ -1037,7 +1078,57 @@ export function sqlCompareValues(a: unknown, b: unknown): number {
   return sqlCompare(a, b);
 }
 
+function arrayOperand(v: unknown): unknown[] | null {
+  if (Array.isArray(v)) return v;
+  return typeof v === "string" && v.trim().startsWith("{") ? parsePgArrayLiteral(v) : null;
+}
+
+function arrayDims(v: unknown): number[] {
+  const dims: number[] = [];
+  while (Array.isArray(v) && v.length > 0) {
+    dims.push(v.length);
+    v = v[0];
+  }
+  return dims;
+}
+
+/**
+ * Orders two arrays as Postgres' array_cmp does: element by element in storage order, where a
+ * NULL element sorts after every other value; then the array with fewer elements comes first,
+ * then the one with fewer dimensions, then the one with the shorter dimension.
+ */
+function compareArrays(a: unknown[], b: unknown[]): number {
+  const fa = a.flat(Infinity);
+  const fb = b.flat(Infinity);
+  const n = Math.min(fa.length, fb.length);
+  for (let i = 0; i < n; i++) {
+    const x = fa[i];
+    const y = fb[i];
+    const xNull = x === null || x === undefined;
+    const yNull = y === null || y === undefined;
+    if (xNull || yNull) {
+      if (xNull && yNull) continue;
+      return xNull ? 1 : -1;
+    }
+    const c = sqlCompare(x, y);
+    if (c !== 0) return c;
+  }
+  if (fa.length !== fb.length) return fa.length < fb.length ? -1 : 1;
+  const da = arrayDims(a);
+  const db = arrayDims(b);
+  if (da.length !== db.length) return da.length < db.length ? -1 : 1;
+  for (let i = 0; i < da.length; i++) {
+    if (da[i] !== db[i]) return da[i]! < db[i]! ? -1 : 1;
+  }
+  return 0;
+}
+
 function sqlCompare(a: unknown, b: unknown): number {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    const arrA = arrayOperand(a);
+    const arrB = arrayOperand(b);
+    if (arrA !== null && arrB !== null) return compareArrays(arrA, arrB);
+  }
   const numDomain = dynamicNumberDomain(a, b);
   if (numDomain !== undefined) {
     const c = compareTyped(numDomain, a, b);
@@ -1078,6 +1169,17 @@ function sqlCompare(a: unknown, b: unknown): number {
     }
   }
   return compareCodePoints(String(a), String(b));
+}
+
+/** Strips the code points of `chars` from both ends of `s`, as btrim(s, chars) does. */
+function trimChars(s: string, chars: string): string {
+  const set = new Set(chars);
+  const points = Array.from(s);
+  let start = 0;
+  let end = points.length;
+  while (start < end && set.has(points[start]!)) start++;
+  while (end > start && set.has(points[end - 1]!)) end--;
+  return start === 0 && end === points.length ? s : points.slice(start, end).join("");
 }
 
 /**
@@ -1178,8 +1280,12 @@ function evalContains(container: unknown, subset: unknown): boolean {
 
   const arrA = toArrayVal(container);
   const arrB = toArrayVal(subset);
+  // Array containment never matches a NULL element: ARRAY[NULL] <@ '{NULL}' is false.
   return arrB.every((itemB) =>
+    itemB !== null &&
+    itemB !== undefined &&
     arrA.some((itemA) => {
+      if (itemA === null || itemA === undefined) return false;
       if (
         typeof itemA === "object" &&
         itemA !== null &&

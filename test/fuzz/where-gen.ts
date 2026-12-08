@@ -287,7 +287,12 @@ class ClauseBuilder {
     const r = this.rng;
     if (depth <= 0 || r.bool(0.6)) return this.textLeaf();
     if (this.f.functions && r.bool(0.5)) {
-      const fn = r.pick(["lower", "upper", "trim"]);
+      const fn = r.pick(["lower", "upper", "trim", "btrim", "btrim"]);
+      if (fn === "btrim" && r.bool(0.7)) {
+        // The two-argument form strips any of the given characters from both ends.
+        const chars = sqlQuote(r.string(TEXT_ALPHABET, 0, 3));
+        return this.wrap((a) => `btrim(${a}, ${chars})`, this.textExpr(depth - 1));
+      }
       return this.wrap((a) => `${fn}(${a})`, this.textExpr(depth - 1));
     }
     if (this.f.casts && r.bool(0.2)) {
@@ -385,6 +390,7 @@ class ClauseBuilder {
         );
       }
       case "array": {
+        if (r.bool(0.5)) return this.numberArray();
         const op = r.pick(["@>", "<@", "&&"]);
         const n = r.int(0, 2);
         const lit = `ARRAY[${Array.from({ length: n }, () => sqlQuote(r.pick(TAG_WORDS))).join(", ")}]::text[]`;
@@ -392,6 +398,29 @@ class ClauseBuilder {
       }
     }
     return this.comparison(depth - 1);
+  }
+
+  /**
+   * An array built from a number column against an untyped array literal or parameter, which
+   * Postgres reads in the array's element type: `ARRAY[r] = '{0.1}'` compares two real[].
+   */
+  private numberArray(): { electric: string; pg: string } {
+    const r = this.rng;
+    const col = r.pick(this.f.numeric ? ["r", "r", "f", "n", "i", "b"] : ["r", "r", "f", "i", "b"]);
+    const pool =
+      col === "i" || col === "b"
+        ? ["1", "-2", "10", "0", "3"]
+        : ["0.1", "1.5", "-2", "10", "1e-1", "0.10", "2.25", "100"];
+    const elements = Array.from({ length: r.int(0, 2) }, () =>
+      r.bool(0.15) ? r.pick(["NULL", "null"]) : r.pick(pool)
+    );
+    const literal = `{${elements.join(r.pick([",", ", "]))}}`;
+    const array = r.bool(0.8) ? `ARRAY[${col}]` : `ARRAY[${col}, ${col}]`;
+    const op = r.pick(["=", "<>", "<", ">=", "@>", "<@", "&&", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]);
+    const other = r.bool(0.3) ? this.param(literal) : this.same(sqlQuote(literal));
+    return r.bool(0.7)
+      ? this.wrap((o) => `(${array} ${op} ${o})`, other)
+      : this.wrap((o) => `(${o} ${op} ${array})`, other);
   }
 
   private comparison(depth: number): { electric: string; pg: string } {

@@ -266,6 +266,77 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(matches("(n || 'x') = '1.50x'", { n: "1.50" }), true);
   });
 
+  it("an untyped literal next to an array is read in the array's element type (ninth review)", () => {
+    const arrays: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "rs", typeOid: 1021, typeName: "float4", typeMod: -1, isKey: false, dimensions: 1 },
+        { name: "xs", typeOid: 1007, typeName: "int4", typeMod: -1, isKey: false, dimensions: 1 },
+        { name: "tags", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
+      ],
+    };
+    const row = { r: "0.1", rs: "{0.1,NULL}", xs: "{1,2}", tags: "{a,NULL}" };
+    const yes = (where: string, params?: Record<string, string>) =>
+      assert.equal(matches(where, row, params, arrays), true, where);
+    const no = (where: string) => assert.equal(matches(where, row, undefined, arrays), false, where);
+    yes("ARRAY[r] = '{0.1}'");
+    yes("'{0.1}' = ARRAY[r]");
+    no("ARRAY[r] <> '{0.1}'");
+    yes("ARRAY[r] = $1", { "1": "{1e-1}" });
+    yes("rs = '{0.1,NULL}'");
+    yes("rs = '{0.1, null}'");
+    no("rs IS DISTINCT FROM '{0.1,NULL}'");
+    yes("rs @> '{0.1}'");
+    yes("'{0.1}' <@ rs");
+    yes("rs && '{0.1}'");
+    yes("rs > '{0.05,1}'");
+    yes("rs IN ('{0.2}', '{0.1,NULL}')");
+    no("rs NOT IN ('{0.1,NULL}')");
+    yes("rs BETWEEN '{0.05}' AND '{0.2}'");
+    yes("nullif(rs, '{0.1,NULL}') IS NULL");
+    yes("coalesce(NULL, '{0.1}', rs) = ARRAY[r]");
+    yes("greatest(rs, '{0.05}') = rs");
+    yes("rs || '{0.1}' = '{0.1,NULL,0.1}'");
+    yes("'{0.1}' || rs = '{0.1,0.1,NULL}'");
+    yes("ARRAY[ARRAY[r]] = '{{0.1}}'");
+    yes("xs || '{3}' = '{1,2,3}'");
+    yes("tags || '{b}' = '{a,NULL,b}'");
+    yes("tags || 'b'::text = '{a,NULL,b}'");
+    yes("tags = '{a,null}'");
+    no("tags = '{a,\"null\"}'");
+    // A real[] next to a float8[] literal still differs: 0.1::real is not 0.1::float8.
+    no("ARRAY[r, f] = '{0.1,0.1}'");
+  });
+
+  it("arrays order element by element with NULL last, and containment skips NULL (ninth review)", () => {
+    assert.equal(matches("ARRAY[i] < '{3}'", { i: "10" }), false);
+    assert.equal(matches("ARRAY[i] > '{3}'", { i: "10" }), true);
+    assert.equal(matches("ARRAY[r] < '{-2}'", { r: "-2.26" }), true);
+    assert.equal(matches("ARRAY[r] >= '{0.1}'", { r: null }), true);
+    assert.equal(matches("ARRAY[r, r] < '{NULL, 100}'", { r: "0.1" }), true);
+    assert.equal(matches("ARRAY[i] < ARRAY[i, i]", { i: "1" }), true);
+    assert.equal(matches("ARRAY[i] <@ '{NULL}'", { i: null }), false);
+    assert.equal(matches("'{NULL, 3}' @> ARRAY[b]", { b: null }), false);
+    assert.equal(matches("'{NULL, 3}' @> ARRAY[b]", { b: "3" }), true);
+  });
+
+  it("float8 to numeric keeps 15 significant digits for whole numbers too (fuzz seed 8)", () => {
+    assert.equal(matches("(f + 3)::numeric = 1000000000000000", { f: "1e+15" }), true);
+    assert.equal(matches("f = ((-2) - (i - f))::numeric", { f: "1e+15", i: "-5" }), true);
+    assert.equal(matches("(f + 3)::numeric = 1003", { f: "1000" }), true);
+    assert.equal(matches("(r * 3)::numeric = 3e7", { r: "1e+07" }), true);
+  });
+
+  it("btrim with a character list (reported by the docs probe)", () => {
+    assert.equal(matches("btrim(t, 'a') = 'bc'", { t: "abca" }), true);
+    assert.equal(matches("trim(t, 'ca') = 'b'", { t: "abca" }), true);
+    assert.equal(matches("btrim(t, '') = 'abc'", { t: "abc" }), true);
+    assert.equal(matches("btrim(t, 'é🙂') = 'x'", { t: "🙂éxé" }), true);
+    assert.equal(matches("btrim(t, NULL) IS NULL", { t: "abc" }), true);
+    assert.equal(matches("btrim(t) = 'a\tb'", { t: " a\tb " }), true);
+  });
+
   it("wide composite keys use a per-position index (seventh review)", () => {
     const cols = Array.from({ length: 10 }, () => "r");
     const f = compileWhereClause(`(${cols.join(", ")}) IN (SELECT ${cols.join(", ")} FROM child)`);
