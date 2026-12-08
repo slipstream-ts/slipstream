@@ -142,14 +142,17 @@ async function main(): Promise<void> {
       );
     });
 
+    const idsBefore = new Set(a.rows.keys());
     await step("SQL straight to Postgres", async () => {
-      const before = a.rows.size;
       const res = await api("POST", "/api/sql/insert");
       assert.equal(res.status, 200);
-      return both("psql insert", (c) => c.txids.has(res.data.txid) && c.rows.size === before + 1);
+      return both("psql insert", (c) => c.txids.has(res.data.txid) && c.rows.size === idsBefore.size + 1);
     });
-    const psqlRow = [...a.rows.values()].find((row) => row.created_by === "psql" && String(row.title).startsWith("Hello from psql"));
-    assert.ok(psqlRow, "row inserted by SQL should carry the column default created_by = 'psql'");
+    // Pick out the row this run inserted; the database may already hold rows from the psql pane.
+    const psqlRow = [...a.rows.values()].find((row) => !idsBefore.has(row.id as string));
+    assert.ok(psqlRow, "the SQL insert should have added a row");
+    assert.equal(psqlRow.created_by, "psql", "a row inserted by SQL carries the column default created_by");
+    assert.ok(b.rows.has(psqlRow.id as string));
 
     await step("delete through the API", async () => {
       const first = await api("DELETE", `/api/todos/${id}`);

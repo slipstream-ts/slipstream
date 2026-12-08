@@ -559,9 +559,15 @@ async function main(): Promise<void> {
   let electric: Electric | undefined;
 
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     void (async () => {
       try {
+        let url: URL;
+        try {
+          // Only the path and query matter, so the Host header is never parsed.
+          url = new URL(req.url ?? "/", "http://localhost");
+        } catch {
+          throw new HttpError(400, "Malformed request URL");
+        }
         if (url.pathname.startsWith("/api/")) {
           if (!electric) throw new HttpError(503, "The demo is still starting");
           await handleApi(pool, electric, req, res, url);
