@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Typecheck & Test (Node 24 + Bun + Postgres 17)
+    runs-on: jog
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install devDependencies
+        run: npm install
+
+      - name: Start PostgreSQL 17 (wal_level=logical)
+        run: |
+          docker run -d --name electric-pg \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=password \
+            -e POSTGRES_DB=electric \
+            -p 127.0.0.1:5432:5432 \
+            postgres:17 \
+            -c wal_level=logical \
+            -c max_replication_slots=20 \
+            -c max_wal_senders=20
+
+          for i in $(seq 1 30); do
+            if docker exec electric-pg pg_isready -U postgres -d electric >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec electric-pg pg_isready -U postgres -d electric
+
+          docker exec electric-pg psql -U postgres -d electric -c \
+            "CREATE ROLE unprivileged WITH LOGIN PASSWORD 'password'; GRANT CONNECT ON DATABASE electric TO unprivileged;"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run Node 24 test suite (with live Postgres 17)
+        env:
+          DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
+        run: npm test
+
+      - name: Run Bun test suite (with live Postgres 17)
+        env:
+          DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
+        run: npm run test:bun
+
+      - name: Stop PostgreSQL 17
+        if: always()
+        run: docker rm -f electric-pg || true

@@ -8,7 +8,7 @@ Connects directly to PostgreSQL logical replication (`wal_level = logical`) over
 
 ## Local Quick Start
 
-Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`:
+Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because `electric-ts` runs its `.ts` files directly and uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
 
 ```bash
 DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
@@ -78,8 +78,38 @@ Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning fo
 
 ## Tests
 
+Requires **Node.js 24+**. Most tests run without a database, but the live Postgres suites need PostgreSQL 16+ with `wal_level = logical`.
+
 ```bash
+npm install
+npm run typecheck     # Strict tsc --noEmit
+
+# One-time setup: creates the database in DATABASE_URL and the `unprivileged`
+# role the permission tests use, and checks wal_level. Safe to re-run.
+npm run test:setup
+
 npm test              # Node 24 test suite (59 tests)
 npm run test:bun      # Bun test suite
-npm run typecheck     # Strict tsc --noEmit
 ```
+
+The tests connect with `DATABASE_URL`, which defaults to `postgresql://postgres:password@127.0.0.1:5432/electric`. The user in it must be able to create databases and roles, and use replication.
+
+If Postgres is not reachable, the live suites are **skipped** and a warning is printed, so a green run without a database does not cover replication. Set `ELECTRIC_TEST_REQUIRE_PG=1` (for example in CI) to make the run fail instead.
+
+### Upstream client suite
+
+`npm run test:upstream` runs the unmodified upstream `@electric-sql/client` v1.5.28 Vitest suite (699 tests) against a live `electric-ts` server:
+
+```bash
+npm run test:setup -- --upstream   # clones electric-sql/electric at the matching tag and installs it (needs git; uses corepack pnpm)
+npm run test:upstream
+```
+
+The checkout goes to `/tmp/electric-upstream` (set `UPSTREAM_REPO_DIR` to change it). Upstream's test helpers always connect to Postgres at `localhost:54321` as `postgres` / `password`, database `electric`. The runner forwards port 54321 to the host and port in `DATABASE_URL`, so any port works, but the database name must be `electric`.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `DATABASE_URL` | `postgresql://postgres:password@127.0.0.1:5432/electric` | Postgres used by the live tests and `test:setup` |
+| `ELECTRIC_TEST_REQUIRE_PG` | unset | `1` makes the live suites fail instead of skip when Postgres is unreachable |
+| `ELECTRIC_TEST_UNPRIV_DATABASE_URL` | `DATABASE_URL` with `unprivileged:password` | Non-superuser connection for the permission-error tests |
+| `UPSTREAM_REPO_DIR` | `/tmp/electric-upstream` | Where `test:setup -- --upstream` clones the upstream repo |
