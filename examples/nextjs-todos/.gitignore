@@ -10,3 +10,5 @@ data/
 next-env.d.ts
 *.tsbuildinfo
 src/generated/prisma/
+.vercel
+.env*
