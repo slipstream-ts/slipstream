@@ -338,3 +338,72 @@ describe("PR #2 review: catch-up racing a later revocation", () => {
     }
   });
 });
+
+describe("PR #2 review: dependency shape invalidated during the outer snapshot", () => {
+  it("rebuilds the outer shape on a fresh dependency instead of binding it to a dead one", async () => {
+    const h = makeHarness();
+    h.projects.set("1", { id: "1", active: "t" });
+    h.tasks.set("10", { id: "10", project_id: "1" });
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: h.snapshotProvider,
+    });
+    try {
+      const deadDep = await server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "projects",
+        where: "active = true",
+        replica: "full",
+      });
+
+      // The outer snapshot reads task 10 (project 1 is active) and is slow to return.
+      const gate = h.gateTasksSnapshot(true);
+      const creating = server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "tasks",
+        where: OUTER_WHERE,
+        replica: "full",
+      });
+      await gate.started;
+
+      // TRUNCATE projects: the dependency shape is invalidated. The outer shape is not
+      // registered as its dependent yet, so the invalidation cannot cascade to it.
+      h.projects.clear();
+      await server.shapeManager.applyTransaction({
+        xid: 901,
+        lsn: h.nextLsn(),
+        commitTimestampUs: 0n,
+        changes: [
+          { kind: "truncate", relations: [projectsRel], cascade: false, restartIdentity: false },
+        ],
+      });
+      assert.equal(deadDep.isInvalidated, true);
+
+      gate.release();
+      const outer = await creating;
+
+      assert.equal(outer.isInvalidated, false);
+      assert.deepEqual(
+        shapeRowIds(server, outer.handle),
+        [],
+        "no project is active after the TRUNCATE, so the shape must be empty"
+      );
+
+      // The shape must follow the new dependency shape from here on.
+      h.projects.set("1", { id: "1", active: "t" });
+      await server.shapeManager.applyTransaction({
+        xid: 902,
+        lsn: h.nextLsn(),
+        commitTimestampUs: 0n,
+        changes: [
+          { kind: "insert", relation: projectsRel, newRow: { id: "1", active: "t" } },
+        ],
+      });
+      assert.deepEqual(shapeRowIds(server, outer.handle), ["10"]);
+    } finally {
+      await server.stop();
+    }
+  });
+});

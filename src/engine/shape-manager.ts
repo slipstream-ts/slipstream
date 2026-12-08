@@ -654,7 +654,10 @@ export class ShapeManager {
     }
   }
 
-  /** Retries creation when `resetAllShapes()` ran while the snapshot was in flight. */
+  /**
+   * Retries creation when `resetAllShapes()` ran, or a subquery dependency shape was
+   * invalidated, while the snapshot was in flight.
+   */
   private async createShapeAcrossResets(
     shapeKey: string,
     def: ShapeDefinition
@@ -845,6 +848,23 @@ export class ShapeManager {
 
       // Wire live projection listeners from dependency Shapes -> outer `instance`
       if (depShapes.length > 0) {
+        // A dependency shape invalidated during the snapshot (TRUNCATE, schema change,
+        // error) could not cascade to `instance`, which was not registered as its
+        // dependent yet, and a dead dependency never notifies again. The shape must not
+        // go live bound to it: discard it and build it again on fresh dependency
+        // shapes (`createShapeAcrossResets` retries, the catch block below cleans up).
+        // Checked before subscribing as well: invalidation drops the dependency's stored
+        // log, so a dead dependency cannot even be read for its current value set.
+        const discardIfDependencyDied = (): void => {
+          if (!depShapes.some((dep) => dep.shape.isInvalidated)) return;
+          // Stops move-ins that are still queued for the discarded instance.
+          instance.invalidate(null);
+          throw new SnapshotSupersededError(
+            "a subquery dependency shape was invalidated"
+          );
+        };
+        discardIfDependencyDied();
+
         const unsubs: Array<() => void> = [];
         for (const dep of depShapes) {
           let depChildren = this.dependentChildren.get(dep.shape.handle);
@@ -1090,8 +1110,12 @@ export class ShapeManager {
         // buffered WAL commits are replayed.
         const catchUpContext = { lsn: this.globalLastProcessedLsn, xid: 0 };
         for (const dep of depShapes) {
+          if (dep.shape.isInvalidated) break;
           await dep.shape.flushSeededProjectionSubscribers(catchUpContext);
         }
+
+        // The catch-up above awaits, so a dependency can also die while it runs.
+        discardIfDependencyDied();
         if (instance.isInvalidated) {
           throw new Error(
             `Shape on "${def.schema}"."${def.table}" failed while catching up with its subquery dependencies`
@@ -1830,10 +1854,13 @@ function removeRowMember(
   }
 }
 
-/** A snapshot was taken before `resetAllShapes()` and can no longer be trusted. */
+/**
+ * A snapshot can no longer be trusted: it was taken before `resetAllShapes()`, or a
+ * subquery dependency shape it was filtered against was invalidated while it ran.
+ */
 class SnapshotSupersededError extends Error {
-  constructor() {
-    super("shape snapshot superseded by a replication reset");
+  constructor(reason = "a replication reset") {
+    super(`shape snapshot superseded by ${reason}`);
   }
 }
 
