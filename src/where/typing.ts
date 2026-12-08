@@ -180,9 +180,12 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       const type = node.isArray ? "other" : sqlTypeOfPgType(node.targetType);
       return type === "text" ? { type, collation: inner.collation } : { type };
     }
-    case "unary":
+    case "unary": {
       if (node.op === "NOT") return BOOL;
-      return { type: nodeInfo(node.expr, colMap).type };
+      const t = nodeInfo(node.expr, colMap).type;
+      // +'3' resolves to float8 + (the preferred numeric type); -'3' is ambiguous in Postgres.
+      return { type: t === "unknown" && node.op === "+" ? "float8" : t };
+    }
     case "binary": {
       const l = nodeInfo(node.left, colMap);
       const r = nodeInfo(node.right, colMap);
@@ -408,7 +411,13 @@ export function castArrayTyped(
       el === null || el === undefined || typeof el === "string" ? toNumericLoose(el) : toNumericValue(el) ?? el
     );
   }
-  if (pgType === "float4") return mapArray(coerce(v, "float4", 1), fround);
+  if (pgType === "float4" || pgType === "float8") {
+    // Elements of an ARRAY[...] input are already values (exact decimals for 0.1): convert each.
+    const f4 = pgType === "float4";
+    return mapArray(coerce(v, pgType, 1), (el) =>
+      el === null || el === undefined ? el : toFloatValue(el, f4) ?? el
+    );
+  }
   return coerce(v, pgType, 1);
 }
 

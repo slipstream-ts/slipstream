@@ -197,6 +197,16 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(matches("n = ANY(ARRAY[1.50, 2]::numeric[])", { n: "1.5" }), true);
     assert.equal(matches("r = ANY('{0.1}'::float4[])", { r: "0.1" }), true);
   });
+
+  it("array casts, containment and unary plus (fourth review)", () => {
+    assert.equal(matches("ARRAY[0.1]::float4[] = '{0.1}'::float4[]", {}), true);
+    assert.equal(matches("ARRAY[0.1]::float8[] = '{0.1}'::float8[]", {}), true);
+    assert.equal(matches("'{1.50}'::numeric[] @> '{1.5}'::numeric[]", {}), true);
+    assert.equal(matches("'{1.5}'::numeric[] <@ ARRAY[1.50, 2]::numeric[]", {}), true);
+    assert.equal(matches("'{1.5}'::numeric[] @> '{1.6}'::numeric[]", {}), false);
+    assert.equal(matches("+'3' / i = 1.5", { i: "2" }), true);
+    assert.equal(matches("+$1 / i = 1.5", { i: "2" }, { "1": "3" }), true);
+  });
 });
 
 describe("WHERE evaluator: text under the C collation (#17)", () => {

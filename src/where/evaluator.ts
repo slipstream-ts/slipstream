@@ -27,6 +27,7 @@ import {
   referencesColumn,
   sqlTypeOfPgType,
   readTypedColumn,
+  toFloatValue,
   upperFor,
   type SqlType,
 } from "./typing.ts";
@@ -415,7 +416,8 @@ function evalExpr(
       if (v === null || v === undefined) return null;
       if (v instanceof PgNumeric) return ast.op === "-" ? v.neg() : v;
       if (typeof v === "bigint") return ast.op === "-" ? -v : v;
-      const num = Number(v);
+      const num = typeof v === "string" ? toFloatValue(v) : Number(v);
+      if (num === null) return null;
       return ast.op === "-" ? -num : num;
     }
 
@@ -1062,9 +1064,11 @@ function evalContains(container: unknown, subset: unknown): boolean {
       if (
         typeof itemA === "object" &&
         itemA !== null &&
+        !(itemA instanceof PgNumeric) &&
         typeof itemB === "object" &&
         typeof itemB !== "function" &&
-        itemB !== null
+        itemB !== null &&
+        !(itemB instanceof PgNumeric)
       ) {
         return evalContains(itemA, itemB);
       }
