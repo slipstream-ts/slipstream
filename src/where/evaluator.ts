@@ -624,7 +624,7 @@ function evalExpr(
           // Postgres trim()/btrim() strip spaces only, not tabs/newlines.
           return args[0] === null || args[0] === undefined
             ? null
-            : String(args[0]).replace(/^ +| +$/g, "");
+            : trimSpaces(String(args[0]));
         case "ABS":
           return args[0] === null || args[0] === undefined
             ? null
@@ -766,6 +766,18 @@ function sqlCompare(a: unknown, b: unknown): number {
   const sa = String(a);
   const sb = String(b);
   return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+/**
+ * Strips leading and trailing spaces (U+0020 only) in linear time. A regex such as
+ * `/ +$/` retries every run of inner spaces and goes quadratic on long ones.
+ */
+function trimSpaces(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && s.charCodeAt(start) === 32) start++;
+  while (end > start && s.charCodeAt(end - 1) === 32) end--;
+  return start === 0 && end === s.length ? s : s.slice(start, end);
 }
 
 const likeRegexCache = new Map<string, RegExp>();
