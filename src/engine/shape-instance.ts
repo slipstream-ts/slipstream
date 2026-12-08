@@ -1474,6 +1474,16 @@ export class ShapeInstance {
     });
   }
 
+  /**
+   * Wakes every pending live request with `"timeout"` so it answers now with the
+   * client's current offset (used to drain connections on shutdown).
+   */
+  releaseWaiters(): void {
+    for (const w of Array.from(this.waiters)) {
+      w.resolve("timeout");
+    }
+  }
+
   invalidate(replacementHandle: string | null = null): void {
     this.invalidated = true;
     this.replacementHandle = replacementHandle;

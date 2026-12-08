@@ -880,7 +880,7 @@ async function serveLiveLongPoll(
   if (immediate.rawJsonItems.length === 0) {
     const waitResult = await shape.waitForChanges(
       parsedReq.offset,
-      timeoutMs,
+      shapeManager.isDraining ? 0 : timeoutMs,
       request.signal
     );
 
@@ -1004,6 +1004,8 @@ function serveLiveSse(
         }
       };
 
+      // Set whenever flushPending() ends a batch with its own `up-to-date` message.
+      let sentUpToDate = false;
       const flushPending = (): boolean => {
         while (true) {
           const batch = shape.readChunkRaw(cursorOffset, parsedReq.limit);
@@ -1017,6 +1019,7 @@ function serveLiveSse(
           cursorOffset = batch.nextOffset;
           enqueueSseRawItems(batch.rawJsonItems);
           if (!batch.hasMore) {
+            sentUpToDate = true;
             enqueueSseMessages([
               {
                 headers: {
@@ -1041,8 +1044,14 @@ function serveLiveSse(
         const startedAt = Date.now();
         while (!closed && !abortController.signal.aborted) {
           const remainingSseLifetime = sseTimeoutMs - (Date.now() - startedAt);
-          if (remainingSseLifetime <= 0) {
-            // Close idle SSE connection cleanly after `sseTimeoutMs` matching upstream `sse_timeout`
+          if (remainingSseLifetime <= 0 || shapeManager.isDraining) {
+            // Close idle SSE connection cleanly after `sseTimeoutMs` matching upstream `sse_timeout`,
+            // or right away while the server drains for shutdown.
+            // A transaction can be applied between the wake-up and this point. The closing
+            // `up-to-date` advertises `global_last_seen_lsn`, which the client resumes from,
+            // so deliver anything pending first or the client would skip it for good.
+            sentUpToDate = false;
+            if (!flushPending() || sentUpToDate) break;
             enqueueSseMessages([
               {
                 headers: {
@@ -1073,7 +1082,9 @@ function serveLiveSse(
           }
 
           if (waitRes === "timeout") {
-            if (Date.now() - startedAt >= sseTimeoutMs) {
+            // A drain wake-up also resolves as "timeout": end the stream with
+            // `up-to-date` (top of the loop) instead of sending an eager keep-alive.
+            if (shapeManager.isDraining || Date.now() - startedAt >= sseTimeoutMs) {
               continue;
             }
             controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));

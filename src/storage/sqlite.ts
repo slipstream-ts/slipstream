@@ -141,8 +141,44 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private cachedLastAppliedLsn: bigint | null = null;
   private writeTxDepth = 0;
 
-  constructor(filename = ":memory:") {
+  constructor(
+    filename = ":memory:",
+    options: {
+      /**
+       * How long to wait for another process that still has this SQLite file open
+       * (default 60000 ms). See the exclusive-lock note below.
+       */
+      lockTimeoutMs?: number;
+    } = {}
+  ) {
     this.db = new DatabaseSync(filename);
+    const onDisk = filename !== ":memory:" && filename !== "";
+    if (onDisk) {
+      // One process owns the file at a time. In exclusive locking mode with WAL, the
+      // first read takes an exclusive lock that is held until `close()` (or until the
+      // process dies). During a rolling deploy on one machine, the new process waits
+      // here until the old one has finished its graceful shutdown, so it never loads
+      // shape state that the old process is still writing, and it only starts
+      // replication after the old process has released the slot.
+      const lockTimeoutMs = options.lockTimeoutMs ?? 60_000;
+      this.db.exec(`
+        PRAGMA locking_mode = EXCLUSIVE;
+        PRAGMA busy_timeout = ${Math.max(0, Math.floor(lockTimeoutMs))};
+      `);
+      try {
+        this.db.exec(`PRAGMA journal_mode = WAL;`);
+      } catch (err) {
+        this.db.close();
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/locked|busy/i.test(msg)) {
+          throw new Error(
+            `SQLite file "${filename}" is still in use by another electric-ts process ` +
+              `(waited ${lockTimeoutMs} ms for it to stop)`
+          );
+        }
+        throw err;
+      }
+    }
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -1136,7 +1172,29 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.currentChunkBytes.delete(handle);
   }
 
+  /**
+   * Flushes the SQLite WAL into the main database file and closes it, so the next
+   * process opens a clean file without replaying a large WAL.
+   */
   close(): void {
+    if (!this.db.isOpen) return;
+    try {
+      this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE)`);
+    } catch {
+      // Another connection may hold a read lock; SQLite checkpoints on next open.
+    }
+    // Bun's `node:sqlite` (`StatementSync`) has no `.finalize()` method and only
+    // calls `sqlite3_finalize` when GC collects each statement while `db.close()`
+    // uses `sqlite3_close_v2`. Clearing `this.stmts` references and running a sync
+    // GC on Bun ensures `EXCLUSIVE` file locks release immediately on `close()`.
+    const stmtsRecord = this.stmts as unknown as Record<string, unknown>;
+    for (const key of Object.keys(stmtsRecord)) {
+      delete stmtsRecord[key];
+    }
     this.db.close();
+    const bunGlobal = (
+      globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }
+    ).Bun;
+    bunGlobal?.gc?.(true);
   }
 }

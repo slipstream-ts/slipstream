@@ -62,6 +62,8 @@ export interface ShapeManagerOptions {
   store: ShapeLogStore;
   snapshotProvider: SnapshotProvider;
   publicationManager?: PublicationManager;
+  /** When true, caller (`startElectricServer`) explicitly awaits `restorePublication()` instead of fire-and-forget constructor restore. */
+  deferPublicationRestore?: boolean;
   chunkBytesThreshold?: number;
   snapshotBatchSize?: number;
   stackId?: string;
@@ -122,7 +124,27 @@ export class ShapeManager {
     this.autoCompactKeepTail = options.autoCompactKeepTail ?? 500;
     this.onShapeError = options.onShapeError;
     this.globalLastProcessedLsn = this.store.getLastAppliedLsn();
-    this.rehydratePersistedShapes();
+    this.rehydratePersistedShapes(Boolean(options.deferPublicationRestore));
+  }
+
+  private draining = false;
+
+  /** True once `drainLiveRequests()` has been called during shutdown. */
+  get isDraining(): boolean {
+    return this.draining;
+  }
+
+  /**
+   * Starts draining live requests: every pending long-poll answers at once with the
+   * client's current offset, open SSE streams end with an `up-to-date` message, and
+   * live requests that arrive later answer without waiting. Clients then reconnect
+   * (to this or the next instance) at their last offset.
+   */
+  drainLiveRequests(): void {
+    this.draining = true;
+    for (const shape of this.byHandle.values()) {
+      shape.releaseWaiters();
+    }
   }
 
   attachAssembler(assembler: PgOutputTransactionAssembler): void {
@@ -204,7 +226,69 @@ export class ShapeManager {
     }
   }
 
-  private rehydratePersistedShapes(): void {
+  /**
+   * Re-registers shapes rehydrated from storage with the `PublicationManager` after a
+   * restart. Without this, the manager only knows about shapes created since boot,
+   * and its next publication update drops every rehydrated shape's table from the
+   * publication, which silently stops WAL for those shapes.
+   *
+   * A rehydrated shape whose table is already missing from the publication may have
+   * missed changes (pgoutput skips rows for tables outside the publication at decode
+   * time), so it is invalidated: clients get `409 must-refetch` and resync.
+   */
+  async restorePublication(): Promise<void> {
+    const pm = this.publicationManager;
+    if (!pm) return;
+    const shapes = Array.from(this.byHandle.values()).filter(
+      (s) => !s.isInvalidated
+    );
+    if (shapes.length === 0) return;
+
+    const publishedByName = new Map(
+      (await pm.getPublicationTables()).map((t) => [`${t.schema}.${t.table}`, t])
+    );
+    const entries: Array<{
+      handle: string;
+      relations: Array<{ oid: number; schema: string; table: string }>;
+    }> = [];
+    for (const shape of shapes) {
+      if (shape.isInvalidated) continue;
+      const rel = shape.currentRelation;
+      const pubTable = publishedByName.get(`${rel.schema}.${rel.table}`);
+      const oidMismatch =
+        pubTable !== undefined &&
+        rel.oid > 0 &&
+        pubTable.oid > 0 &&
+        pubTable.oid !== rel.oid;
+      if (!pubTable || oidMismatch) {
+        this.invalidateShapeInstance(
+          shape,
+          `${Date.now()}-${randomUUID().slice(0, 12)}`
+        );
+        // Delete it from storage too, so a later restart (after the table is back in
+        // the publication) can't rehydrate the stale handle as valid.
+        this.store.deleteShape(shape.handle);
+        continue;
+      }
+      entries.push({
+        handle: shape.handle,
+        relations: [{ oid: rel.oid, schema: rel.schema, table: rel.table }],
+      });
+      for (const child of rel.children ?? []) {
+        if (child.oid !== undefined) {
+          entries.push({
+            handle: `${shape.handle}:part:${child.schema}.${child.table}`,
+            relations: [
+              { oid: child.oid, schema: child.schema, table: child.table },
+            ],
+          });
+        }
+      }
+    }
+    await pm.restoreShapes(entries);
+  }
+
+  private rehydratePersistedShapes(deferPublicationRestore = false): void {
     const restoredInstances: ShapeInstance[] = [];
 
     for (const handle of this.store.listHandles()) {
@@ -363,7 +447,7 @@ export class ShapeManager {
     }
 
     // Re-register surviving restored shapes with PublicationManager so reference counts persist across restarts
-    if (this.publicationManager) {
+    if (this.publicationManager && !deferPublicationRestore) {
       const pubEntries: Array<{
         handle: string;
         relations: Array<{ oid: number; schema: string; table: string }>;
