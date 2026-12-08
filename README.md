@@ -189,6 +189,13 @@ Your `shape(ctx)` function receives `{ request, url, method, shape, subset, hasV
   - Use **`where` + `params`** to ignore and replace any client-supplied `where` clause completely.
   - Use **`cache: "public"`** for public/shared tables to emit upstream Electric's CDN-friendly `Cache-Control: public, max-age=..., stale-while-revalidate=...` headers (defaults to `"private"`).
 
+Anything else your function returns (a string, a misspelled key such as `andwhere`, a `Response` from another fetch implementation) denies the request with a `500` rather than serving the shape unscoped, and so does a thrown error; the detail goes to the server log, not to the client.
+
+While a `shape` hook is active, what the client itself may send is limited (requests carrying `ELECTRIC_SECRET` are exempt):
+- A client `where` may not contain a subquery, because that would read a table your hook never saw. Write the subquery in the hook's `where` / `andWhere`, or return `{ where: shape.where, params: shape.params }` to pass a client's one through on purpose.
+- A client `where` may only use the parameters the client sent, never the ones `andWhere` binds.
+- If you return `columns`, a client `where`, subset `where` and subset `order_by` may only reference those columns and the primary key.
+
 Need custom HTTP routes (e.g. webhooks) or custom `DELETE /v1/shape` auth? Pass a config object to `defineAuth`:
 
 ```ts
