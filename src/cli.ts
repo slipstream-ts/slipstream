@@ -84,7 +84,7 @@ async function main(): Promise<void> {
     process.env.ELECTRIC_INSECURE === "true" ||
     process.env.ELECTRIC_INSECURE === "1";
   const secret = insecure ? undefined : process.env.ELECTRIC_SECRET;
-  if (!secret && !insecure && !loadedAuth) {
+  if (!secret && !insecure && !loadedAuth?.shape) {
     console.error(
       "Error: Provide an `electric.auth.ts` file (`ELECTRIC_AUTH`), set `ELECTRIC_SECRET`, or set `ELECTRIC_INSECURE=true` for local development."
     );

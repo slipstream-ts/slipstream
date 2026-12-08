@@ -8,6 +8,7 @@ import { SHAPE_HANDLE_HEADER } from "../src/http/headers.ts";
 import {
   defineAuth,
   discoverAuthFilePath,
+  normalizeElectricAuth,
   shiftSqlPositionalParams,
 } from "../src/http/auth.ts";
 import { startElectricServer } from "../src/http/server.ts";
@@ -236,6 +237,7 @@ describe("In-Process Auth & Row Scoping (`electric.auth.ts`)", () => {
       path.resolve(import.meta.dirname, "../src/index.ts")
     ).href;
     const authFilePath = path.join(tmpDir, "electric.auth.ts");
+    const namedAuthPath = path.join(tmpDir, "named.auth.ts");
 
     writeFileSync(
       authFilePath,
@@ -254,6 +256,23 @@ export default defineAuth(async ({ request }) => {
     columns: ["id", "title"],
   };
 });
+`,
+      "utf8"
+    );
+
+    writeFileSync(
+      namedAuthPath,
+      `export function authenticate(request) {
+  const userId = request.headers.get("x-user-id");
+  return userId ? { userId } : null;
+}
+export const tables = {
+  todos: {
+    filter: (user) => ({ user_id: user.userId }),
+    columns: ["id", "title", "done"],
+    clientWhere: ["done"],
+  },
+};
 `,
       "utf8"
     );
@@ -296,6 +315,35 @@ export default defineAuth(async ({ request }) => {
         ]);
       } finally {
         await server.stop();
+      }
+
+      // Named exports (`export const authenticate` + `export const tables`) also load cleanly
+      const policyServer = await startElectricServer({
+        listenHttp: false,
+        authFile: namedAuthPath,
+        snapshotProvider: {
+          async queryTableSnapshot() {
+            return { relation: todosRel, lsn: 601n, rows: seedRows };
+          },
+        },
+      });
+
+      try {
+        const aliceRes = await policyServer.handler(
+          new Request(
+            `${policyServer.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("done = false")}`,
+            { headers: { "x-user-id": "user_alice" } }
+          )
+        );
+        assert.equal(aliceRes.status, 200);
+        const rows = ((await aliceRes.json()) as ShapeLogMessage[])
+          .filter(isChangeMessage)
+          .map((m) => m.value);
+        assert.deepEqual(rows, [
+          { id: "1", title: "Alice open", done: "false" },
+        ]);
+      } finally {
+        await policyServer.stop();
       }
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
@@ -380,6 +428,619 @@ export default defineAuth(async ({ request }) => {
         res.headers.get("cache-control")?.includes("public"),
         `Expected public Cache-Control, got: ${res.headers.get("cache-control")}`
       );
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("enforces declarative RLS-style `tables` policies with typed `authenticate`, `filter`, `where`, `columns`, `clientWhere`, `public`, and schema isolation", async () => {
+    const projectTodosRel: RelationInfo = {
+      oid: 9201,
+      schema: "public",
+      table: "todos",
+      replicaIdentity: "d",
+      columns: [
+        {
+          name: "id",
+          typeOid: 23,
+          typeName: "int4",
+          typeMod: -1,
+          isKey: true,
+          pkIndex: 0,
+          notNull: true,
+        },
+        { name: "user_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "project_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "title", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "done", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+        { name: "deleted_at", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "secret_note", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const projectsRel: RelationInfo = {
+      oid: 9202,
+      schema: "public",
+      table: "projects",
+      replicaIdentity: "d",
+      columns: [
+        {
+          name: "id",
+          typeOid: 25,
+          typeName: "text",
+          typeMod: -1,
+          isKey: true,
+          pkIndex: 0,
+          notNull: true,
+        },
+        { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const featuredProjectsRel: RelationInfo = {
+      oid: 9203,
+      schema: "public",
+      table: "featured_projects",
+      replicaIdentity: "d",
+      columns: [
+        {
+          name: "id",
+          typeOid: 23,
+          typeName: "int4",
+          typeMod: -1,
+          isKey: true,
+          pkIndex: 0,
+          notNull: true,
+        },
+        { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+        { name: "project_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const billingInvoicesRel: RelationInfo = {
+      oid: 9204,
+      schema: "billing",
+      table: "invoices",
+      replicaIdentity: "d",
+      columns: [
+        {
+          name: "id",
+          typeOid: 23,
+          typeName: "int4",
+          typeMod: -1,
+          isKey: true,
+          pkIndex: 0,
+          notNull: true,
+        },
+        { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "amount_cents", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+        { name: "status", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const announcementsRel: RelationInfo = {
+      oid: 9205,
+      schema: "public",
+      table: "announcements",
+      replicaIdentity: "d",
+      columns: [
+        {
+          name: "id",
+          typeOid: 23,
+          typeName: "int4",
+          typeMod: -1,
+          isKey: true,
+          pkIndex: 0,
+          notNull: true,
+        },
+        { name: "headline", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const todoRows = [
+      {
+        id: "1",
+        user_id: "user_alice",
+        org_id: "org_1",
+        project_id: "p1",
+        title: "Ship policies",
+        done: "false",
+        deleted_at: null,
+        secret_note: "sk_live_alice_1",
+      },
+      {
+        id: "2",
+        user_id: "user_alice",
+        org_id: "org_1",
+        project_id: "p2",
+        title: "Write docs",
+        done: "true",
+        deleted_at: null,
+        secret_note: "sk_live_alice_2",
+      },
+      {
+        id: "3",
+        user_id: "user_alice",
+        org_id: "org_1",
+        project_id: "p1",
+        title: "Soft deleted",
+        done: "false",
+        deleted_at: "2026-12-01",
+        secret_note: "sk_live_deleted",
+      },
+      {
+        id: "4",
+        user_id: "user_bob",
+        org_id: "org_2",
+        project_id: "p1",
+        title: "Bob task",
+        done: "false",
+        deleted_at: null,
+        secret_note: "sk_live_bob",
+      },
+    ];
+
+    const sessions = new Map([
+      [
+        "tok_alice",
+        {
+          userId: "user_alice",
+          orgIds: ["org_1"] as readonly string[],
+          isAdmin: false,
+          brokenClaim: undefined as string | undefined,
+        },
+      ],
+      [
+        "tok_bob_no_orgs",
+        {
+          userId: "user_bob",
+          orgIds: [] as readonly string[],
+          isAdmin: false,
+          brokenClaim: undefined as string | undefined,
+        },
+      ],
+      [
+        "tok_admin",
+        {
+          userId: "user_admin",
+          orgIds: ["org_1", "org_2"] as readonly string[],
+          isAdmin: true,
+          brokenClaim: "ok",
+        },
+      ],
+    ]);
+
+    let snapshotQueryCount = 0;
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      auth: defineAuth({
+        async authenticate(request) {
+          const tok = request.headers
+            .get("authorization")
+            ?.replace(/^Bearer\s+/i, "");
+          if (!tok) return null;
+          return sessions.get(tok) ?? null;
+        },
+
+        tables: {
+          todos: {
+            filter: (user) => ({
+              user_id: user.userId,
+              org_id: user.orgIds,
+              deleted_at: null,
+            }),
+            columns: ["id", "project_id", "title", "done"],
+            clientWhere: ["done", "project_id"],
+            headers: (user) => ({ "x-policy-user": user.userId }),
+          },
+
+          projects: {
+            // Server-authored `IN (SELECT ...)` subquery is allowed even though client subqueries are blocked!
+            where: (user) => ({
+              sql: "org_id = ANY($1) OR id IN (SELECT project_id FROM featured_projects WHERE active = true)",
+              params: [user.orgIds],
+            }),
+            clientWhere: false,
+          },
+
+          "billing.invoices": {
+            allow: (user) => user.isAdmin,
+            filter: (user) => ({ org_id: user.orgIds }),
+            columns: ["id", "org_id", "amount_cents", "status"],
+            clientWhere: ["status"],
+          },
+
+          broken_claims: {
+            // Returning `{ col: undefined }` must fail closed (403) rather than exposing all rows
+            filter: (user) => ({ org_id: user.brokenClaim as unknown as string }),
+          },
+
+          announcements: {
+            public: true,
+            clientWhere: false,
+          },
+        },
+      }),
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          snapshotQueryCount++;
+          if (def.schema === "public" && def.table === "todos") {
+            return { relation: projectTodosRel, lsn: 900n, rows: todoRows };
+          }
+          if (def.schema === "public" && def.table === "projects") {
+            return {
+              relation: projectsRel,
+              lsn: 900n,
+              rows: [
+                { id: "p1", org_id: "org_1", name: "Core" },
+                { id: "p_guest", org_id: "org_99", name: "Guest Shared" },
+                { id: "p_other", org_id: "org_2", name: "Other Org" },
+              ],
+            };
+          }
+          if (def.schema === "public" && def.table === "featured_projects") {
+            return {
+              relation: featuredProjectsRel,
+              lsn: 900n,
+              rows: [
+                { id: "1", active: "true", project_id: "p_guest" },
+                { id: "2", active: "false", project_id: "p_other" },
+              ],
+            };
+          }
+          if (def.schema === "billing" && def.table === "invoices") {
+            return {
+              relation: billingInvoicesRel,
+              lsn: 900n,
+              rows: [
+                { id: "10", org_id: "org_1", amount_cents: "5000", status: "paid" },
+                { id: "11", org_id: "org_2", amount_cents: "9000", status: "open" },
+              ],
+            };
+          }
+          if (def.schema === "public" && def.table === "announcements") {
+            return {
+              relation: announcementsRel,
+              lsn: 900n,
+              rows: [{ id: "1", headline: "Welcome to electric-ts" }],
+            };
+          }
+          throw new Error(`Unexpected snapshot query for ${def.schema}.${def.table}`);
+        },
+      },
+    });
+
+    const doFetch = (urlPath: string, init?: RequestInit) =>
+      server.handler(new Request(`${server.url}${urlPath}`, init));
+
+    try {
+      // 1. Static `public: true` table works without token and emits `Cache-Control: public`
+      const pubRes = await doFetch("/v1/shape?table=announcements&offset=-1");
+      assert.equal(pubRes.status, 200);
+      assert.ok(pubRes.headers.get("cache-control")?.includes("public"));
+      const pubRows = ((await pubRes.json()) as ShapeLogMessage[])
+        .filter(isChangeMessage)
+        .map((m) => m.value);
+      assert.deepEqual(pubRows, [{ id: "1", headline: "Welcome to electric-ts" }]);
+
+      // 2. Non-public table without token returns 401
+      const unauth = await doFetch("/v1/shape?table=todos&offset=-1");
+      assert.equal(unauth.status, 401);
+      assert.equal(unauth.headers.get("access-control-allow-origin"), "*");
+
+      // 3. Unlisted table AND same-named table in another schema (`other.todos`) fail closed with 403
+      const beforeForbiddenCount = snapshotQueryCount;
+      for (const tbl of ["secrets", "other.todos", "invoices"]) {
+        const res = await doFetch(`/v1/shape?table=${encodeURIComponent(tbl)}&offset=-1`, {
+          headers: { authorization: "Bearer tok_alice" },
+        });
+        assert.equal(res.status, 403, `Expected 403 for table=${tbl}`);
+      }
+      assert.equal(
+        snapshotQueryCount,
+        beforeForbiddenCount,
+        "Forbidden tables must not touch SnapshotProvider"
+      );
+
+      // 4. Alice reads `todos`: `filter` enforces `user_id = 'user_alice'`, `org_id = ANY(['org_1'])`,
+      //    `deleted_at IS NULL`, and `columns` hides `user_id`, `org_id`, `deleted_at`, and `secret_note`
+      const aliceTodosRes = await doFetch("/v1/shape?table=todos&offset=-1", {
+        headers: { authorization: "Bearer tok_alice" },
+      });
+      assert.equal(aliceTodosRes.status, 200);
+      assert.equal(aliceTodosRes.headers.get("x-policy-user"), "user_alice");
+      assert.ok(aliceTodosRes.headers.get("cache-control")?.includes("private"));
+      const aliceTodos = ((await aliceTodosRes.json()) as ShapeLogMessage[])
+        .filter(isChangeMessage)
+        .map((m) => m.value);
+      assert.deepEqual(aliceTodos, [
+        { id: "1", project_id: "p1", title: "Ship policies", done: "false" },
+        { id: "2", project_id: "p2", title: "Write docs", done: "true" },
+      ]);
+
+      // 5. Client requesting a narrower `columns=id,title` intersects cleanly instead of returning all 4 columns
+      const narrowRes = await doFetch(
+        "/v1/shape?table=todos&offset=-1&columns=id,title",
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(narrowRes.status, 200);
+      const narrowRows = ((await narrowRes.json()) as ShapeLogMessage[])
+        .filter(isChangeMessage)
+        .map((m) => m.value);
+      assert.deepEqual(narrowRows, [
+        { id: "1", title: "Ship policies" },
+        { id: "2", title: "Write docs" },
+      ]);
+
+      // 6. Client allowed `where` on `clientWhere: ["done", "project_id"]` merges with server `filter`
+      const filteredRes = await doFetch(
+        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("done = $1 AND project_id = $2")}&params[1]=false&params[2]=p1`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(filteredRes.status, 200);
+      const filteredRows = ((await filteredRes.json()) as ShapeLogMessage[])
+        .filter(isChangeMessage)
+        .map((m) => m.value);
+      assert.deepEqual(filteredRows, [
+        { id: "1", project_id: "p1", title: "Ship policies", done: "false" },
+      ]);
+
+      // 7. Empty array in `filter` (`orgIds: []`) matches 0 rows cleanly
+      const bobEmptyRes = await doFetch("/v1/shape?table=todos&offset=-1", {
+        headers: { authorization: "Bearer tok_bob_no_orgs" },
+      });
+      assert.equal(bobEmptyRes.status, 200);
+      const bobRows = ((await bobEmptyRes.json()) as ShapeLogMessage[]).filter(
+        isChangeMessage
+      );
+      assert.equal(bobRows.length, 0);
+
+      // 8. Undefined value in `filter` fails closed with 403
+      const brokenRes = await doFetch("/v1/shape?table=broken_claims&offset=-1", {
+        headers: { authorization: "Bearer tok_alice" },
+      });
+      assert.equal(brokenRes.status, 403);
+
+      // 9. AST Security Guards: none of these probes may touch SnapshotProvider!
+      const beforeProbeCount = snapshotQueryCount;
+
+      // 9a. Requesting hidden column in `columns` -> 400
+      const badColRes = await doFetch(
+        "/v1/shape?table=todos&offset=-1&columns=id,secret_note",
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(badColRes.status, 400);
+
+      // 9b. Filtering on visible-but-not-in-clientWhere column (`title`) -> 400
+      const disallowedClientWhereCol = await doFetch(
+        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("title = 'Ship policies'")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(disallowedClientWhereCol.status, 400);
+
+      // 9c. Filtering or casting hidden column (`secret_note::int4 = 1`) -> 400
+      const hiddenWhereProbe = await doFetch(
+        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("secret_note::int4 = 1")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(hiddenWhereProbe.status, 400);
+
+      // 9d. Cross-table `IN (SELECT ...)` subquery in client `where` -> 400
+      const subqueryEscape = await doFetch(
+        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("project_id IN (SELECT id FROM projects)")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(subqueryEscape.status, 400);
+
+      // 9e. Unbound `$1` / `$2` parameter probe attempting to read server `filter` params -> 400
+      const unboundParamProbe = await doFetch(
+        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("project_id = $1")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(unboundParamProbe.status, 400);
+
+      assert.equal(
+        snapshotQueryCount,
+        beforeProbeCount,
+        "Rejected AST probes must not execute any SnapshotProvider queries"
+      );
+
+      // 9f. Hidden column probes via GET `subset__where`, `subset__order_by`, and POST structured subset -> 400
+      const subsetHiddenWhere = await doFetch(
+        `/v1/shape?table=todos&offset=-1&subset__where=${encodeURIComponent("secret_note LIKE 'sk_%'")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(subsetHiddenWhere.status, 400);
+
+      const subsetHiddenOrder = await doFetch(
+        "/v1/shape?table=todos&offset=-1&subset__order_by=secret_note%20DESC",
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(subsetHiddenOrder.status, 400);
+
+      const postHiddenExpr = await doFetch("/v1/shape?table=todos", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer tok_alice",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          where_expr: {
+            type: "func",
+            name: "eq",
+            args: [
+              { type: "ref", column: "secret_note" },
+              { type: "val", paramIndex: 1 },
+            ],
+          },
+          params: { "1": "sk_live_alice_1" },
+        }),
+      });
+      assert.equal(postHiddenExpr.status, 400);
+
+      const postHiddenOrderByExpr = await doFetch("/v1/shape?table=todos", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer tok_alice",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          order_by_expr: [{ column: "secret_note", direction: "desc" }],
+        }),
+      });
+      assert.equal(postHiddenOrderByExpr.status, 400);
+
+      // 10. Server-side `IN (SELECT ...)` subquery on `projects` works + `clientWhere: false` locks shape `where`
+      //     while still allowing on-demand `subset__where` against the canonical shape!
+      const projectsClientWhereRejected = await doFetch(
+        `/v1/shape?table=projects&offset=-1&where=${encodeURIComponent("name = 'Core'")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(projectsClientWhereRejected.status, 400);
+
+      const aliceProjectsRes = await doFetch("/v1/shape?table=projects&offset=-1", {
+        headers: { authorization: "Bearer tok_alice" },
+      });
+      assert.equal(aliceProjectsRes.status, 200);
+      const aliceProjects = ((await aliceProjectsRes.json()) as ShapeLogMessage[])
+        .filter(isChangeMessage)
+        .map((m) => m.value.id)
+        .sort();
+      assert.deepEqual(aliceProjects, ["p1", "p_guest"]);
+
+      const aliceProjectSubsetRes = await doFetch(
+        `/v1/shape?table=projects&offset=-1&subset__where=${encodeURIComponent("name = 'Guest Shared'")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(aliceProjectSubsetRes.status, 200);
+      const subsetPayload = (await aliceProjectSubsetRes.json()) as {
+        data: Array<{ value: Record<string, unknown> }>;
+      };
+      assert.deepEqual(
+        subsetPayload.data.map((d) => d.value.id),
+        ["p_guest"]
+      );
+
+      // 11. `allow: (user) => user.isAdmin` + schema-qualified `"billing.invoices"`
+      const aliceBilling = await doFetch(
+        "/v1/shape?table=billing.invoices&offset=-1",
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(aliceBilling.status, 403);
+
+      const adminBilling = await doFetch(
+        `/v1/shape?schema=billing&table=invoices&offset=-1&where=${encodeURIComponent("status = $1")}&params[1]=paid`,
+        { headers: { authorization: "Bearer tok_admin" } }
+      );
+      assert.equal(adminBilling.status, 200);
+      const adminInvoices = ((await adminBilling.json()) as ShapeLogMessage[])
+        .filter(isChangeMessage)
+        .map((m) => m.value.id);
+      assert.deepEqual(adminInvoices, ["10"]);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("fails closed on invalid auth configurations, unrecognized hook return values, and POST body reads", async () => {
+    // Unknown policy key (`clientwhere` typo) throws at startup
+    assert.throws(
+      () =>
+        normalizeElectricAuth({
+          tables: {
+            todos: {
+              public: true,
+              clientwhere: false,
+            } as unknown as { public: true },
+          },
+        }),
+      /unknown option "clientwhere"/
+    );
+
+    // Duplicate table policy (`todos` and `public.todos`) throws at startup
+    assert.throws(
+      () =>
+        normalizeElectricAuth({
+          tables: {
+            todos: { public: true },
+            "public.todos": { public: true },
+          },
+        }),
+      /Duplicate table policy/
+    );
+
+    // Low-level hook: misspelled key `{ andwhere: ... }` denies with 500 instead of failing open,
+    // thrown error hides internal message, and POST body remains readable via `request.json()`
+    const server = await startElectricServer({
+      listenHttp: false,
+      auth: defineAuth(async ({ request, method }) => {
+        const mode = request.headers.get("x-test-mode");
+        if (mode === "typo") {
+          return { andwhere: "user_id = 'nobody'" } as unknown as Record<
+            string,
+            never
+          >;
+        }
+        if (mode === "throw") {
+          throw new Error("DB_PASSWORD_LEAK_12345");
+        }
+        if (method === "POST") {
+          const body = (await request.json()) as Record<string, unknown>;
+          assert.equal(typeof body, "object");
+        }
+        return {
+          andWhere: { sql: "user_id = $1", params: ["user_alice"] },
+          columns: ["id", "title"],
+        };
+      }),
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          return { relation: todosRel, lsn: 950n, rows: seedRows };
+        },
+      },
+    });
+
+    try {
+      const typoRes = await server.handler(
+        new Request(`${server.url}/v1/shape?table=todos&offset=-1`, {
+          headers: { "x-test-mode": "typo" },
+        })
+      );
+      assert.equal(typoRes.status, 500);
+
+      const throwRes = await server.handler(
+        new Request(`${server.url}/v1/shape?table=todos&offset=-1`, {
+          headers: { "x-test-mode": "throw" },
+        })
+      );
+      assert.equal(throwRes.status, 500);
+      const throwText = await throwRes.text();
+      assert.ok(
+        !throwText.includes("DB_PASSWORD_LEAK_12345"),
+        "Internal auth exception details must not leak to clients"
+      );
+
+      // Low-level hook can read POST JSON body AND still blocks hidden-column subset filters
+      const postOk = await server.handler(
+        new Request(`${server.url}/v1/shape?table=todos`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ where: "id = 1" }),
+        })
+      );
+      assert.equal(postOk.status, 200);
+
+      const postHiddenCol = await server.handler(
+        new Request(`${server.url}/v1/shape?table=todos`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ where: "done = true" }),
+        })
+      );
+      assert.equal(postHiddenCol.status, 400);
     } finally {
       await server.stop();
     }

@@ -46,7 +46,9 @@ import {
 import {
   applyAuthTransformToDefinition,
   ensureAuthResponseCors,
+  invalidAuthTransformReason,
   normalizeElectricAuth,
+  validateClientFilterScope,
   type ElectricAuthConfig,
   type ElectricAuthResult,
   type NormalizedElectricAuth,
@@ -138,9 +140,35 @@ export function createElectricHttpHandler(
     }
 
     if (normalizedAuth?.onRequest) {
-      const intercepted = await normalizedAuth.onRequest(request);
+      let intercepted: unknown;
+      try {
+        const reqForHook = request.body !== null ? request.clone() : request;
+        intercepted = await normalizedAuth.onRequest(reqForHook);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "auth onRequest hook threw an exception",
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+        return jsonError("Internal authentication error", 500, sendCacheHeaders);
+      }
       if (intercepted instanceof Response) {
         return ensureAuthResponseCors(intercepted);
+      }
+      if (intercepted !== undefined && intercepted !== null) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "auth onRequest hook returned a non-Response value, request denied",
+          })
+        );
+        return jsonError(
+          "Auth hook returned an unsupported value",
+          500,
+          sendCacheHeaders
+        );
       }
     }
 
@@ -245,11 +273,12 @@ export function createElectricHttpHandler(
     }
 
     let postBody: Record<string, unknown> | null = null;
+    let postBodyText: string | null = null;
     if (request.method === "POST") {
       try {
-        const text = await request.text();
-        if (text.trim()) {
-          const parsed = JSON.parse(text);
+        postBodyText = await request.text();
+        if (postBodyText.trim()) {
+          const parsed = JSON.parse(postBodyText);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
             return jsonError("Request body must be a JSON object", 400, sendCacheHeaders);
           }
@@ -278,10 +307,21 @@ export function createElectricHttpHandler(
 
     let extraAuthHeaders: Record<string, string> | undefined;
     if (normalizedAuth?.shape) {
+      const clientWhere = parsedReq.definition.where;
+      const clientParams = parsedReq.definition.params;
+      const hookRequest =
+        postBodyText !== null
+          ? new Request(request.url, {
+              method: request.method,
+              headers: request.headers,
+              body: postBodyText,
+            })
+          : request;
+
       let authResult: ElectricAuthResult;
       try {
         authResult = await normalizedAuth.shape({
-          request,
+          request: hookRequest,
           url,
           method: request.method,
           shape: parsedReq.definition,
@@ -292,8 +332,18 @@ export function createElectricHttpHandler(
         if (err instanceof ShapeValidationError) {
           return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
         }
+        if (err instanceof SqlSyntaxError) {
+          return validationErrorResponse("where", [err.message], sendCacheHeaders);
+        }
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "auth shape hook threw an exception",
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
         return jsonError(
-          err instanceof Error ? err.message : "Auth authorization error",
+          "Internal authentication error",
           500,
           sendCacheHeaders
         );
@@ -305,6 +355,67 @@ export function createElectricHttpHandler(
       if (authResult === false) {
         return jsonError("Forbidden", 403, sendCacheHeaders);
       }
+      if (
+        authResult !== true &&
+        authResult !== null &&
+        authResult !== undefined
+      ) {
+        const invalidReason = invalidAuthTransformReason(authResult);
+        if (invalidReason) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              msg: "auth shape hook returned an unsupported value, request denied",
+              returned: invalidReason,
+            })
+          );
+          return jsonError(
+            "Auth hook returned an unsupported value",
+            500,
+            sendCacheHeaders
+          );
+        }
+      }
+
+      const hookReplacedWhere =
+        authResult !== null &&
+        typeof authResult === "object" &&
+        "where" in authResult;
+      const hookAllowedColumnsSet =
+        authResult !== null &&
+        typeof authResult === "object" &&
+        Array.isArray(authResult.columns)
+          ? new Set(authResult.columns)
+          : undefined;
+
+      if (!hasValidSecret) {
+        try {
+          validateClientFilterScope({
+            table: parsedReq.definition.table,
+            clientWhere: hookReplacedWhere ? undefined : clientWhere,
+            clientParams,
+            subset: parsedReq.subset,
+            allowedColumnsSet: hookAllowedColumnsSet,
+          });
+        } catch (err) {
+          if (err instanceof ShapeValidationError) {
+            return validationErrorResponse(
+              err.field,
+              err.reasons,
+              sendCacheHeaders
+            );
+          }
+          if (err instanceof SqlSyntaxError) {
+            return validationErrorResponse(
+              "where",
+              [err.message],
+              sendCacheHeaders
+            );
+          }
+          throw err;
+        }
+      }
+
       if (authResult && typeof authResult === "object") {
         try {
           parsedReq.definition = applyAuthTransformToDefinition(
