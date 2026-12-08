@@ -1386,11 +1386,16 @@ export function findCollationProblems(
   const checkNumber = (domain: SqlType | undefined, ...operands: WhereAst[]) => {
     if (domain !== "numeric") return;
     for (const operand of operands) {
+      // '1e1001'::text::numeric is the same constant: a cast to text leaves the text as it is.
+      let constant = operand;
+      while (constant.kind === "cast" && !constant.isArray && nodeInfo(constant, colMap).type === "text") {
+        constant = constant.expr;
+      }
       const value =
-        operand.kind === "literal"
-          ? operand.value
-          : operand.kind === "param"
-            ? resolveParam?.(operand.index)
+        constant.kind === "literal"
+          ? constant.value
+          : constant.kind === "param"
+            ? resolveParam?.(constant.index)
             : undefined;
       if (typeof value === "string" && numericExponentOutOfRange(value)) {
         report(
@@ -1450,12 +1455,20 @@ export function findCollationProblems(
     operands.forEach(checkOperand);
   };
 
-  /** Row comparisons: an array constant in a field is read as the other field's array type. */
-  const checkRowArrayNumbers = (left: WhereAst, right: WhereAst) => {
+  /**
+   * Row comparisons compare field by field, each pair in its own type: a constant in a field
+   * is read as a number when the other field is numeric, and an array constant as the other
+   * field's array type. The comparison as a whole has no number type, so the checks on the
+   * comparison's own operands never see these.
+   */
+  const checkRowNumbers = (left: WhereAst, right: WhereAst) => {
     if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return;
-    const elems = rowFieldArrayElems(left, right, colMap);
-    if (!elems) return;
-    elems.forEach((elem, i) => {
+    rowFieldDomains(left, right, colMap)?.forEach((domain, i) => {
+      checkNumber(domain, left.elements[i]!, right.elements[i]!);
+      // A row inside a row is compared the same way.
+      checkRowNumbers(left.elements[i]!, right.elements[i]!);
+    });
+    rowFieldArrayElems(left, right, colMap)?.forEach((elem, i) => {
       checkArrayNumbers(elem?.type, left.elements[i]!, right.elements[i]!);
     });
   };
@@ -1487,7 +1500,7 @@ export function findCollationProblems(
         }
         if (node.op !== "AND" && node.op !== "OR") {
           checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.left, node.right);
-          checkRowArrayNumbers(node.left, node.right);
+          checkRowNumbers(node.left, node.right);
         }
         if (node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") {
           check(node, `"${node.op}"`, true);
@@ -1503,8 +1516,8 @@ export function findCollationProblems(
         checkNumber(nodeInfo(node, colMap).domain, node.expr, node.low);
         checkNumber(nodeInfo(node, colMap).domainHigh, node.expr, node.high);
         checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.expr, node.low, node.high);
-        checkRowArrayNumbers(node.expr, node.low);
-        checkRowArrayNumbers(node.expr, node.high);
+        checkRowNumbers(node.expr, node.low);
+        checkRowNumbers(node.expr, node.high);
         check(node, "BETWEEN", true);
         check(node, "BETWEEN", true, nodeInfo(node, colMap).domainHigh);
         visit(node.expr);
@@ -1526,7 +1539,7 @@ export function findCollationProblems(
         checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.expr, ...node.list);
         for (const item of node.list) {
           checkRows(node.expr, item, "IN", false);
-          checkRowArrayNumbers(node.expr, item);
+          checkRowNumbers(node.expr, item);
         }
         visit(node.expr);
         for (const item of node.list) visit(item);
@@ -1534,7 +1547,7 @@ export function findCollationProblems(
       case "is_distinct":
         checkNumber(nodeInfo(node, colMap).domain, node.left, node.right);
         checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.left, node.right);
-        checkRowArrayNumbers(node.left, node.right);
+        checkRowNumbers(node.left, node.right);
         check(node, "IS DISTINCT FROM", false);
         checkRows(node.left, node.right, "IS DISTINCT FROM", false);
         visit(node.left);
@@ -1550,6 +1563,13 @@ export function findCollationProblems(
           check(node, `${node.fnName.toLowerCase()}()`, true);
         } else if (node.fnName === "NULLIF" || node.fnName === "LIKE" || node.fnName === "ILIKE") {
           check(node, `${node.fnName.toLowerCase()}()`, false);
+        }
+        // coalesce(n, '1e1001'), greatest(n, $1), nullif(n, '1e1001'): an untyped argument is
+        // read in the type the arguments resolve to.
+        if (node.fnName === "COALESCE" || node.fnName === "GREATEST" || node.fnName === "LEAST") {
+          checkNumber(nodeInfo(node, colMap).type, ...node.args);
+        } else if (node.fnName === "NULLIF") {
+          checkNumber(nodeInfo(node, colMap).domain, ...node.args);
         }
         checkArrayNumbers(
           nodeInfo(node, colMap).arrayElem ??
@@ -1571,6 +1591,7 @@ export function findCollationProblems(
         visit(node.expr);
         return;
       case "in_subquery":
+        // The tested side is a column or a tuple of columns (the shape refuses anything else).
         visit(node.expr);
         return;
       case "row_tuple":
