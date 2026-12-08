@@ -22,6 +22,7 @@
  *   `LIMIT`, and `OFFSET`
  */
 
+import { createHash } from "node:crypto";
 import {
   D2,
   MultiSet,
@@ -84,13 +85,20 @@ import {
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
 import {
+  createSqliteAlgebraicGroupByOperator,
   createSqliteDistinctOperator,
+  createSqliteExistsSummaryOperator,
   createSqliteJoinOperator,
   createSqliteReduceOperator,
+  createSqliteSharedRightJoinOperator,
   createSqliteTopKOperator,
+  tryBuildAlgebraicAggSpecs,
+  type AlgebraicAggSpec,
+  type DeltaBucket,
   type JoinMode,
   type SqliteIvmStateStore,
 } from "./sqlite-ivm-store.ts";
+import type { TablePushdownPredicate } from "./predicate-pushdown.ts";
 
 function unwrapSelectStmt(node: Node | undefined): SelectStmt | undefined {
   if (node && "SelectStmt" in node && node.SelectStmt) {
@@ -121,7 +129,33 @@ export interface SqliteCircuitStateBinding {
   readonly handle: string;
   /** When `true`, reattaches to persisted SQLite operator state without re-seeding `unitInput`. */
   readonly rehydrateExistingState?: boolean;
+  /**
+   * When `true` (managed by `LiveQueryManager`), parameter-free single-table equijoin right-hand
+   * sides share one physical SQLite B-tree (`sharedHandle`) and reverse active-key subscriber map
+   * across all tenant queries!
+   */
+  readonly enableSharedRightJoin?: boolean;
+  /** Optional pushed-down base-table predicates so shared join handles incorporate static `WHERE` gates. */
+  readonly pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
 }
+
+export interface SharedRightTableDescriptor {
+  readonly tableKey: string;
+  readonly sharedHandle: string;
+  readonly relation: RelationInfo;
+  /**
+   * Maps a coerced `RowData` (after any `TableFence.rowGate`) through right-side `ON` pre-filters
+   * and equijoin key evaluation into `[joinKey, ["0", tuple]]` (or `null` if filtered out / non-matching `NULL` key).
+   */
+  mapCoercedRowToJoinItem(
+    coercedRow: RowData
+  ): KeyValue<string, [string, TupleValues]> | null;
+}
+
+export type ExternalSharedDeltaMap = ReadonlyMap<
+  string,
+  ReadonlyMap<string, DeltaBucket<string, [string, TupleValues]>>
+>;
 
 export interface IncrementalChangeOp {
   readonly operation: "insert" | "update" | "delete";
@@ -135,9 +169,12 @@ export interface CompiledLiveSqlCircuit {
   readonly graph: D2;
   readonly columns: readonly CompiledColumnMeta[];
   readonly hasOrderBy: boolean;
+  /** Parameter-free right-hand equijoin tables managed via cross-query shared SQLite B-trees. */
+  readonly sharedRightTables: ReadonlyMap<string, SharedRightTableDescriptor>;
   /** Push base-table row deltas (`+1` for insert, `-1` for delete) and step the IVM graph. */
   pushTableDeltas(
-    deltasByTableKey: ReadonlyMap<string, Array<[RowData, number]>>
+    deltasByTableKey: ReadonlyMap<string, Array<[RowData, number]>>,
+    externalSharedDeltas?: ExternalSharedDeltaMap
   ): void;
   /** Returns the current materialized SQL result rows (in `ORDER BY` order if specified, with bag duplicates preserved). */
   getOrderedRows(): RowData[];
@@ -214,6 +251,11 @@ interface CompiledRelation {
   readonly semanticKeyIndices?: readonly number[];
   /** Optional comparator over projected `TupleValues` when top-level `ORDER BY` is active. */
   readonly outputComparator?: (a: TupleValues, b: TupleValues) => number;
+  /** Present when this relation is an unaliased-column root scan of a single physical base table. */
+  readonly directBaseTable?: {
+    readonly tableKey: string;
+    readonly relation: RelationInfo;
+  };
 }
 
 interface CompiledCteEntry {
@@ -246,6 +288,33 @@ interface OperatorBackend {
   ): PipedOperator<
     KeyValue<string, TupleValues>,
     KeyValue<string, TupleValues>
+  >;
+  opExistsSummary?(): PipedOperator<
+    KeyValue<string, TupleValues>,
+    KeyValue<string, SublinkRuntimeValue>
+  >;
+  opAlgebraicGroupBy?(options: {
+    specs: readonly AlgebraicAggSpec[];
+    groupExprs: readonly Node[];
+    corrIndicesInInput: readonly number[];
+    preGroupCtx: EvalContext;
+    domainStream?: ScopedStream;
+  }): PipedOperator<
+    KeyValue<string, TupleValues>,
+    KeyValue<string, TupleValues>
+  >;
+  opSharedRightJoin?(
+    sharedRightHandle: string,
+    other: IStreamBuilder<KeyValue<string, [string, TupleValues]>>,
+    mode: "inner" | "left"
+  ): PipedOperator<
+    KeyValue<string, [string, TupleValues]>,
+    KeyValue<
+      string,
+      | [[string, TupleValues], [string, TupleValues]]
+      | [[string, TupleValues], null]
+      | [null, [string, TupleValues]]
+    >
   >;
 }
 
@@ -351,7 +420,8 @@ function createInMemoryOperatorBackend(): OperatorBackend {
 }
 
 function createSqliteOperatorBackend(
-  binding: SqliteCircuitStateBinding
+  binding: SqliteCircuitStateBinding,
+  getActiveExternalSharedDeltas: () => ExternalSharedDeltaMap | null
 ): OperatorBackend {
   let opCounter = 0;
   return {
@@ -392,6 +462,32 @@ function createSqliteOperatorBackend(
         canonicalTupleKey
       );
     },
+    opExistsSummary() {
+      return createSqliteExistsSummaryOperator(
+        binding.store,
+        binding.handle,
+        ++opCounter
+      );
+    },
+    opAlgebraicGroupBy(opts) {
+      return createSqliteAlgebraicGroupByOperator({
+        store: binding.store,
+        handle: binding.handle,
+        opId: ++opCounter,
+        ...opts,
+      });
+    },
+    opSharedRightJoin(sharedRightHandle, other, mode) {
+      return createSqliteSharedRightJoinOperator(
+        binding.store,
+        binding.handle,
+        ++opCounter,
+        sharedRightHandle,
+        other,
+        mode,
+        () => getActiveExternalSharedDeltas()?.get(sharedRightHandle) ?? null
+      );
+    },
   };
 }
 
@@ -407,6 +503,9 @@ interface CompilerEnv extends OperatorBackend {
   readonly unitInput: RootStreamBuilder<KeyValue<string, TupleValues>>;
   readonly ctes: ReadonlyMap<string, CompiledCteEntry>;
   readonly domain: DomainContext;
+  readonly ivmBinding?: SqliteCircuitStateBinding;
+  readonly physicalTableOccurrences: ReadonlyMap<string, number>;
+  readonly sharedRightTables: Map<string, SharedRightTableDescriptor>;
   nextNullSalt: () => number;
 }
 
@@ -451,9 +550,15 @@ export function compileLiveSqlCircuit(options: {
     corrKeys: [],
   };
 
+  let activeExternalSharedDeltas: ExternalSharedDeltaMap | null = null;
   const opBackend = ivmState
-    ? createSqliteOperatorBackend(ivmState)
+    ? createSqliteOperatorBackend(ivmState, () => activeExternalSharedDeltas)
     : createInMemoryOperatorBackend();
+  const physicalTableOccurrences = countRangeVarOccurrences(
+    parsed.stmt,
+    defaultSchema
+  );
+  const sharedRightTables = new Map<string, SharedRightTableDescriptor>();
 
   const env: CompilerEnv = {
     ...opBackend,
@@ -465,6 +570,9 @@ export function compileLiveSqlCircuit(options: {
     unitInput,
     ctes: new Map(),
     domain: rootDomain,
+    ivmBinding: ivmState,
+    physicalTableOccurrences,
+    sharedRightTables,
     nextNullSalt: () => ++saltCounter,
   };
 
@@ -602,8 +710,9 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
+    sharedRightTables,
 
-    pushTableDeltas(deltasByTableKey) {
+    pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
       lastTickTouched.clear();
       const exec = () => {
         let pushed = false;
@@ -627,8 +736,25 @@ export function compileLiveSqlCircuit(options: {
             pushed = true;
           }
         }
-        if (pushed) {
-          graph.run();
+        let hasExternal = false;
+        if (externalSharedDeltas && sharedRightTables.size > 0) {
+          for (const desc of sharedRightTables.values()) {
+            const extMap = externalSharedDeltas.get(desc.sharedHandle);
+            if (extMap && extMap.size > 0) {
+              hasExternal = true;
+              break;
+            }
+          }
+        }
+        if (pushed || hasExternal) {
+          activeExternalSharedDeltas = hasExternal
+            ? (externalSharedDeltas ?? null)
+            : null;
+          try {
+            graph.run();
+          } finally {
+            activeExternalSharedDeltas = null;
+          }
         }
       };
 
@@ -640,12 +766,12 @@ export function compileLiveSqlCircuit(options: {
     },
 
     tryConsumeIncrementalOps(getPrevRow) {
+      if (lastTickTouched.size === 0) {
+        return [];
+      }
       if (outComparator) {
         lastTickTouched.clear();
         return null;
-      }
-      if (lastTickTouched.size === 0) {
-        return [];
       }
 
       if (!semanticIndices || semanticIndices.length === 0) {
@@ -1635,6 +1761,8 @@ function evaluateOneRecursiveStep(
       outerLayout: new RowLayout([]),
       corrKeys: [],
     },
+    physicalTableOccurrences: parentEnv.physicalTableOccurrences,
+    sharedRightTables: new Map(),
     nextNullSalt: () => ++salt,
   };
 
@@ -2071,6 +2199,9 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
         typeName: c.typeName,
       })),
       semanticKeyIndices: pkIndices.length > 0 ? pkIndices : undefined,
+      directBaseTable: !colAliases
+        ? { tableKey, relation: baseEntry.relation }
+        : undefined,
     };
   }
 
@@ -2683,23 +2814,6 @@ function combineStreamsWithJoin(
   void leftFullWidth;
   void rightFullWidth;
 
-  // Extract equijoin key pairs + any residual non-equi predicate
-  let equiPairs: EquiJoinPair[] = [];
-  let residualQual: Node | null = null;
-
-  if (usingResolved.length > 0) {
-    equiPairs = usingResolved.map((u) => ({
-      leftExpr: makeSlotDirectAst(u.leftIdx),
-      rightExpr: makeSlotDirectAst(u.rightIdx),
-      nullMatchesNull: false,
-    }));
-    residualQual = quals ?? null;
-  } else if (quals) {
-    const split = extractEquiJoinPairs(quals, left.layout, right.layout);
-    equiPairs = split.equiPairs;
-    residualQual = split.residual;
-  }
-
   const leftCtx: EvalContext = {
     layout: left.layout,
     params: env.params,
@@ -2710,6 +2824,77 @@ function combineStreamsWithJoin(
     params: env.params,
     outerSlotMap: right.outerSlotMap,
   };
+
+  // Pre-Join Single-Side `ON` Conjunct Pushdown:
+  // Pushing single-side predicates onto the non-preserved (nullable/inner) side BEFORE the join
+  // (e.g. `LEFT JOIN orders o ON o.user_id = u.id AND o.status = 'paid'`) collapses `residualQual`
+  // to `null` (avoiding the 3-operator residual outer+anti-join decomposition!) and shrinks `indexB`.
+  const leftPreFilters: Node[] = [];
+  const rightPreFilters: Node[] = [];
+  let effectiveQuals: Node | undefined = quals;
+
+  if (usingResolved.length === 0 && quals && joinType !== "JOIN_FULL") {
+    const rawConjuncts = flattenAndConjuncts(quals);
+    const crossConjuncts: Node[] = [];
+    for (const conj of rawConjuncts) {
+      const side = classifyJoinPreFilterSide(conj, left.layout, right.layout);
+      if (
+        side === "right" &&
+        (joinType === "JOIN_INNER" || joinType === "JOIN_LEFT")
+      ) {
+        rightPreFilters.push(conj);
+      } else if (
+        side === "left" &&
+        (joinType === "JOIN_INNER" || joinType === "JOIN_RIGHT")
+      ) {
+        leftPreFilters.push(conj);
+      } else if (side === "const") {
+        if (joinType === "JOIN_LEFT") {
+          rightPreFilters.push(conj);
+        } else {
+          leftPreFilters.push(conj);
+        }
+      } else {
+        crossConjuncts.push(conj);
+      }
+    }
+    effectiveQuals = buildAndNode(crossConjuncts) ?? undefined;
+  }
+
+  // Extract equijoin key pairs + any residual non-equi predicate
+  let equiPairs: EquiJoinPair[] = [];
+  let residualQual: Node | null = null;
+
+  if (usingResolved.length > 0) {
+    equiPairs = usingResolved.map((u) => ({
+      leftExpr: makeSlotDirectAst(u.leftIdx),
+      rightExpr: makeSlotDirectAst(u.rightIdx),
+      nullMatchesNull: false,
+    }));
+    residualQual = effectiveQuals ?? null;
+  } else if (effectiveQuals) {
+    const split = extractEquiJoinPairs(effectiveQuals, left.layout, right.layout);
+    equiPairs = split.equiPairs;
+    residualQual = split.residual;
+  }
+
+  const effectiveLeftStream: ScopedStream =
+    leftPreFilters.length > 0
+      ? left.stream.pipe(
+          filter(([_ck, lTup]) =>
+            leftPreFilters.every((f) => evalSqlPredicate(f, lTup, leftCtx))
+          )
+        )
+      : left.stream;
+
+  const effectiveRightStream: ScopedStream =
+    rightPreFilters.length > 0
+      ? right.stream.pipe(
+          filter(([_ck, rTup]) =>
+            rightPreFilters.every((f) => evalSqlPredicate(f, rTup, rightCtx))
+          )
+        )
+      : right.stream;
 
   const ivmJoinType =
     joinType === "JOIN_LEFT"
@@ -2745,14 +2930,14 @@ function combineStreamsWithJoin(
     return key;
   }
 
-  const leftKeyed = left.stream.pipe(
+  const leftKeyed = effectiveLeftStream.pipe(
     map(([corrKey, lTup]) => [
       evalSideJoinKey(corrKey, lTup, "left"),
       [corrKey, lTup] as [string, TupleValues],
     ] as KeyValue<string, [string, TupleValues]>)
   );
 
-  const rightKeyed = right.stream.pipe(
+  const rightKeyed = effectiveRightStream.pipe(
     map(([corrKey, rTup]) => [
       evalSideJoinKey(corrKey, rTup, "right"),
       [corrKey, rTup] as [string, TupleValues],
@@ -2765,8 +2950,114 @@ function combineStreamsWithJoin(
 
   // Fast Direct Path: Pure equijoin (no residual non-equi condition) OR `INNER JOIN` with residual filter!
   if (!residualQual || joinType === "JOIN_INNER") {
+    let sharedRightHandle: string | null = null;
+
+    if (
+      env.ivmBinding?.enableSharedRightJoin &&
+      env.opSharedRightJoin &&
+      env.domain.corrKeys.length === 0 &&
+      (ivmJoinType === "inner" || ivmJoinType === "left") &&
+      usingResolved.length === 0 &&
+      equiPairs.length > 0 &&
+      right.directBaseTable &&
+      (env.physicalTableOccurrences.get(right.directBaseTable.tableKey) ?? 0) ===
+        1 &&
+      !env.sharedRightTables.has(right.directBaseTable.tableKey) &&
+      equiPairs.every(
+        (p) => !p.nullMatchesNull && !containsParamRef(p.rightExpr)
+      ) &&
+      rightPreFilters.every((f) => !containsParamRef(f))
+    ) {
+      const rightTableKey = right.directBaseTable.tableKey;
+      const rightRelation = right.directBaseTable.relation;
+      const rightPush = env.ivmBinding.pushdowns?.get(rightTableKey);
+      const pushIsParamFree =
+        !rightPush ||
+        (!rightPush.whereParams &&
+          rightPush.astConjuncts.every((c) => !containsParamRef(c)));
+
+      if (pushIsParamFree) {
+        const sigPayload = JSON.stringify({
+          t: rightTableKey,
+          cols: rightRelation.columns.map((c) => `${c.name}:${c.typeName}`),
+          w: rightPush?.whereSql ?? null,
+          wAst: rightPush
+            ? rightPush.astConjuncts.map((c) =>
+                normalizeLocalAstForSharedSig(c, right.layout)
+              )
+            : null,
+          pre: rightPreFilters.map((f) =>
+            normalizeLocalAstForSharedSig(f, right.layout)
+          ),
+          eq: equiPairs.map((p) =>
+            normalizeLocalAstForSharedSig(p.rightExpr, right.layout)
+          ),
+        });
+        const sigHash = createHash("sha256")
+          .update(sigPayload)
+          .digest("hex")
+          .slice(0, 20);
+        sharedRightHandle = `__sjoin__:${rightTableKey}:${sigHash}`;
+
+        const paramFreeRightCtx: EvalContext = {
+          layout: right.layout,
+          params: [],
+          outerSlotMap: right.outerSlotMap,
+        };
+        const rightCols = rightRelation.columns;
+        env.sharedRightTables.set(rightTableKey, {
+          tableKey: rightTableKey,
+          sharedHandle: sharedRightHandle,
+          relation: rightRelation,
+          mapCoercedRowToJoinItem(coercedRow: RowData) {
+            const tuple = new Array<unknown>(rightCols.length);
+            for (let i = 0; i < rightCols.length; i++) {
+              const v = coercedRow[rightCols[i]!.name];
+              tuple[i] = v === undefined ? null : v;
+            }
+            for (const f of rightPreFilters) {
+              if (!evalSqlPredicate(f, tuple, paramFreeRightCtx)) {
+                return null;
+              }
+            }
+            let joinKey = "0";
+            for (const pair of equiPairs) {
+              const val = isDirectSlotAst(pair.rightExpr)
+                ? tuple[pair.rightExpr.__directSlotIdx]
+                : evalSqlExpr(pair.rightExpr, tuple, paramFreeRightCtx);
+              if (containsAnyNull(val)) {
+                // In `inner` / `left` joins, a `NULL` equijoin key on the right side never matches any left row!
+                return null;
+              }
+              joinKey += `|${canonicalValueKey(val)}`;
+            }
+            return [joinKey, ["0", tuple]];
+          },
+        });
+      }
+    }
+
+    type JoinedPairPayload =
+      | [[string, TupleValues], [string, TupleValues]]
+      | [[string, TupleValues], null]
+      | [null, [string, TupleValues]];
+
+    const joinOperator: PipedOperator<
+      KeyValue<string, [string, TupleValues]>,
+      KeyValue<string, JoinedPairPayload>
+    > =
+      sharedRightHandle &&
+      env.opSharedRightJoin &&
+      (ivmJoinType === "inner" || ivmJoinType === "left")
+        ? env.opSharedRightJoin(sharedRightHandle, rightKeyed, ivmJoinType)
+        : env.opJoin<
+            string,
+            [string, TupleValues],
+            [string, TupleValues]
+          >(rightKeyed, ivmJoinType);
+
     let joinedStream: ScopedStream = leftKeyed.pipe(
-      env.opJoin(rightKeyed, ivmJoinType),
+      joinOperator,
       map(([_jk, [lPair, rPair]]) => {
         const corrKey = lPair ? lPair[0] : rPair![0];
         const merged = buildMergedTuple(
@@ -2852,7 +3143,7 @@ function combineStreamsWithJoin(
   );
 
   if (joinType === "JOIN_LEFT" || joinType === "JOIN_FULL") {
-    const leftByIdentity = left.stream.pipe(
+    const leftByIdentity = effectiveLeftStream.pipe(
       map(([ck, lTup]) => [
         `${ck}|${canonicalTupleKey(lTup)}`,
         [ck, lTup] as [string, TupleValues],
@@ -2881,7 +3172,7 @@ function combineStreamsWithJoin(
   }
 
   if (joinType === "JOIN_RIGHT" || joinType === "JOIN_FULL") {
-    const rightByIdentity = right.stream.pipe(
+    const rightByIdentity = effectiveRightStream.pipe(
       map(([ck, rTup]) => [
         `${ck}|${canonicalTupleKey(rTup)}`,
         [ck, rTup] as [string, TupleValues],
@@ -2999,6 +3290,110 @@ function buildAndNode(nodes: readonly Node[]): Node | null {
       args: [...nodes],
     },
   } as Node;
+}
+
+function classifyJoinPreFilterSide(
+  expr: Node,
+  leftLayout: RowLayout,
+  rightLayout: RowLayout
+): "left" | "right" | "both" | "const" {
+  if (containsSubLink(expr)) return "both";
+  const refs = collectColumnRefsInSingleLevelExpr(expr);
+  let usesLeft = false;
+  let usesRight = false;
+
+  for (const ref of refs) {
+    const lRes = leftLayout.resolve(ref.qualifier, ref.name);
+    const rRes = rightLayout.resolve(ref.qualifier, ref.name);
+    if (lRes.kind === "ambiguous" || rRes.kind === "ambiguous") return "both";
+    const inLeft = lRes.kind === "local";
+    const inRight = rRes.kind === "local";
+    if (inLeft && inRight) return "both";
+    if (!inLeft && !inRight) {
+      // Only allow if it resolves unambiguously to an enclosing outer correlation slot
+      if (lRes.kind !== "outer" && rRes.kind !== "outer") return "both";
+      continue;
+    }
+    if (inLeft) usesLeft = true;
+    else if (inRight) usesRight = true;
+  }
+
+  if (usesLeft && usesRight) return "both";
+  if (usesLeft) return "left";
+  if (usesRight) return "right";
+  return "const";
+}
+
+function containsParamRef(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some(containsParamRef);
+  const rec = node as Record<string, unknown>;
+  if ("ParamRef" in rec && rec.ParamRef) return true;
+  return Object.values(rec).some(containsParamRef);
+}
+
+function countRangeVarOccurrences(
+  node: unknown,
+  defaultSchema: string
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  function walk(n: unknown): void {
+    if (!n || typeof n !== "object") return;
+    if (Array.isArray(n)) {
+      for (const item of n) walk(item);
+      return;
+    }
+    const rec = n as Record<string, unknown>;
+    if ("RangeVar" in rec && rec.RangeVar) {
+      const rv = rec.RangeVar as RangeVar;
+      const schema = rv.schemaname || defaultSchema;
+      const rel = rv.relname ?? "";
+      const key = `${schema}.${rel}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    for (const v of Object.values(rec)) {
+      if (v && typeof v === "object") walk(v);
+    }
+  }
+  walk(node);
+  return counts;
+}
+
+function normalizeLocalAstForSharedSig(
+  node: unknown,
+  layout: RowLayout
+): unknown {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) {
+    return node.map((item) => normalizeLocalAstForSharedSig(item, layout));
+  }
+  const rec = node as Record<string, unknown>;
+  if ("__directSlotIdx" in rec) {
+    return { __colSlot: rec.__directSlotIdx };
+  }
+  if ("ColumnRef" in rec && rec.ColumnRef) {
+    const fields = (rec.ColumnRef as { fields?: Node[] }).fields ?? [];
+    let qualifier: string | undefined;
+    let name: string | null = null;
+    if (fields.length === 1) {
+      name = extractPgString(fields[0]);
+    } else if (fields.length >= 2) {
+      qualifier = extractPgString(fields[fields.length - 2]) ?? undefined;
+      name = extractPgString(fields[fields.length - 1]);
+    }
+    if (name) {
+      const res = layout.resolve(qualifier, name);
+      if (res.kind === "local") {
+        return { __colSlot: res.index };
+      }
+    }
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(rec).sort()) {
+    if (key === "location") continue;
+    out[key] = normalizeLocalAstForSharedSig(rec[key], layout);
+  }
+  return out;
 }
 
 function classifyExprSide(
@@ -3881,6 +4276,10 @@ function summarizeSubqueryStream(
   subLinkType: string,
   env: CompilerEnv
 ): IStreamBuilder<KeyValue<string, SublinkRuntimeValue>> {
+  if (subLinkType === "EXISTS_SUBLINK" && env.opExistsSummary) {
+    return subRel.stream.pipe(env.opExistsSummary());
+  }
+
   const colCount = subRel.outputColumns.length;
   const interner = new TupleInterner<SublinkRuntimeValue>();
 
@@ -4478,8 +4877,21 @@ function compileGroupByAndAggregates(
 
   const interner = new TupleInterner<KeyValue<string, TupleValues>>();
   let groupedStream: ScopedStream;
+  const algebraicSpecs = env.opAlgebraicGroupBy
+    ? tryBuildAlgebraicAggSpecs(aggCalls)
+    : null;
 
-  if (groupCount > 0) {
+  if (algebraicSpecs !== null && env.opAlgebraicGroupBy) {
+    groupedStream = preGroupRel.stream.pipe(
+      env.opAlgebraicGroupBy({
+        specs: algebraicSpecs,
+        groupExprs,
+        corrIndicesInInput: corrEntries.map(([, idx]) => idx),
+        preGroupCtx,
+        domainStream: groupCount === 0 ? env.domain.stream : undefined,
+      })
+    );
+  } else if (groupCount > 0) {
     // Explicit `GROUP BY`: empty input produces 0 groups!
     groupedStream = preGroupRel.stream.pipe(
       map(([corrKey, tup]) => {

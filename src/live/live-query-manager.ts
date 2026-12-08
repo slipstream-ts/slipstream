@@ -15,6 +15,9 @@
 import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
+import type { KeyValue } from "@tanstack/db-ivm";
+import { coerceTypedValue } from "../pg/oids.ts";
+import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
   PgOutputTransactionAssembler,
   SchemaChangeEvent,
@@ -26,14 +29,22 @@ import type {
 import type { ShapeLogStore } from "../storage/interface.ts";
 import type {
   CommittedTransaction,
+  PgSnapshot,
   QualifiedTable,
   RelationInfo,
   RowData,
   ShapeDefinition,
   SnapshotProvider,
+  TableSnapshot,
+  WalChange,
 } from "../types.ts";
 import {
+  coerceBaseRow,
+  getCoercedKeyRow,
+  getCoercedNewRow,
+  getCoercedOldRow,
   LiveQueryInstance,
+  type PreCoercedChangeCache,
   type TableSnapshotMeta,
 } from "./live-query-instance.ts";
 import {
@@ -42,10 +53,18 @@ import {
   type ParsedLiveSelect,
 } from "./pg-ast.ts";
 import {
+  compileTableRowGate,
   extractTablePushdownPredicates,
+  type CompiledRowGate,
   type TablePushdownPredicate,
 } from "./predicate-pushdown.ts";
-import { SqliteIvmStateStore } from "./sqlite-ivm-store.ts";
+import type { SharedRightTableDescriptor } from "./sql-compiler.ts";
+import { canonicalValueKey, type TupleValues } from "./sql-evaluator.ts";
+import {
+  buildDeltaMapFromItems,
+  SqliteIvmStateStore,
+  type DeltaBucket,
+} from "./sqlite-ivm-store.ts";
 
 function normalizeQueryParamForKey(value: unknown): unknown {
   if (typeof value === "bigint") return { __bigint__: value.toString(10) };
@@ -121,6 +140,41 @@ export interface SubscribeLiveQueryResult {
 const LIVE_HANDLE_PREFIX = "lq-";
 const DEFAULT_SNAPSHOT_BATCH_SIZE = 2000;
 
+/** PostgreSQL types where SQL `=` matches `canonicalValueKey(coerceTypedValue(v))` 1:1 (no trailing-space/scale quirks). */
+const EXACT_EQUALITY_PARTITION_TYPES = new Set([
+  "int2",
+  "int4",
+  "int8",
+  "oid",
+  "bool",
+  "text",
+  "varchar",
+  "uuid",
+  "name",
+]);
+
+interface LiveTableRouter {
+  /** Queries referencing this table without an exact equality partition predicate. */
+  readonly unpartitioned: Set<LiveQueryInstance>;
+  /** `exactColName` -> `canonicalValueKey(coercedVal)` -> `Set<LiveQueryInstance>` */
+  readonly equalityIndex: Map<string, Map<string, Set<LiveQueryInstance>>>;
+  /** Every query referencing this table (for `TRUNCATE` and `ALTER TABLE`). */
+  readonly all: Set<LiveQueryInstance>;
+}
+
+interface SharedRightJoinEntry {
+  readonly sharedHandle: string;
+  readonly tableKey: string;
+  relation: RelationInfo;
+  snapshotLsn: bigint;
+  pgSnapshot?: PgSnapshot;
+  lastAppliedLsn: bigint;
+  readonly pkColumns: readonly string[];
+  readonly rowGate: CompiledRowGate | null;
+  readonly descriptor: SharedRightTableDescriptor;
+  readonly refHandles: Set<string>;
+}
+
 function detectCompanionIvmSqlitePath(store: ShapeLogStore): string {
   const maybeDb = (store as unknown as { db?: DatabaseSync }).db;
   if (maybeDb && typeof maybeDb.prepare === "function") {
@@ -165,8 +219,23 @@ export class LiveQueryManager {
     Promise<LiveQueryInstance>
   >();
   private readonly inflightWakes = new Map<string, Promise<void>>();
-  /** Table `"schema.table"` -> Set of subscribed `LiveQueryInstance`s for O(1) WAL routing! */
-  private readonly byTable = new Map<string, Set<LiveQueryInstance>>();
+  /** Table `"schema.table"` -> `O(1)` equality partition router + unpartitioned fallback! */
+  private readonly tableRouters = new Map<string, LiveTableRouter>();
+  private readonly instanceTableEqBinding = new Map<
+    string,
+    Map<string, { col: string; valKey: string }>
+  >();
+  /** Cross-query shared parameter-free right-hand equijoin B-trees (`sharedHandle -> entry`). */
+  private readonly activeSharedJoins = new Map<string, SharedRightJoinEntry>();
+  private readonly sharedJoinsByTable = new Map<
+    string,
+    Set<SharedRightJoinEntry>
+  >();
+  private readonly inflightSharedJoinInits = new Map<
+    string,
+    Promise<SharedRightJoinEntry>
+  >();
+  private readonly instanceSharedHandles = new Map<string, Set<string>>();
   private readonly knownRelations = new Map<number, RelationInfo>();
   private readonly knownRelationsByName = new Map<string, RelationInfo>();
   private assembler: PgOutputTransactionAssembler | null = null;
@@ -269,7 +338,7 @@ export class LiveQueryManager {
   public hibernateQuery(handle: string): boolean {
     const inst = this.byHandle.get(handle);
     if (!inst) return false;
-    return inst.hibernate();
+    return this.hibernateInstanceInternal(inst);
   }
 
   /**
@@ -284,7 +353,7 @@ export class LiveQueryManager {
         continue;
       }
       if (nowMs - inst.getLastAccessedAtMs() >= ttl) {
-        if (inst.hibernate()) {
+        if (this.hibernateInstanceInternal(inst)) {
           count++;
         }
       }
@@ -353,45 +422,162 @@ export class LiveQueryManager {
 
   /**
    * Applies an atomic committed WAL transaction across only the `LiveQueryInstance`s
-   * whose base tables were touched in `tx.changes`, isolating per-query errors so
-   * one failing query never crashes the replication loop.
+   * matching `O(1)` equality partition buckets, `O(1)` reverse shared-join key subscribers,
+   * or unpartitioned fallbacks — coercing each WAL row at most **once** per transaction
+   * and isolating per-query errors.
    */
   public async applyTransaction(tx: CommittedTransaction): Promise<void> {
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
     }
 
+    const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
-    for (const change of tx.changes) {
-      if (change.kind === "truncate") {
-        for (const rel of change.relations) {
-          const set = this.byTable.get(`${rel.schema}.${rel.table}`);
-          if (set) {
-            for (const inst of set) affected.add(inst);
+    const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
+
+    this.ivmStore.runInLazyBatch(() => {
+      // 1. Cross-Query Shared Right Join Pass:
+      // Build `deltaB` ONCE per shared right join (updating `(sharedHandle)` base rows),
+      // look up ONLY the tenant handles whose private `indexA` currently holds a matching join key,
+      // and hold `(sharedHandle, 0)` at `B_old` until all `affected` instances finish `graph.run()`!
+      const externalSharedDeltas = new Map<
+        string,
+        Map<string, DeltaBucket<string, [string, TupleValues]>>
+      >();
+      const touchedSharedEntries = new Set<SharedRightJoinEntry>();
+
+      if (this.sharedJoinsByTable.size > 0) {
+        for (const change of tx.changes) {
+          if (change.kind === "truncate") {
+            for (const rel of change.relations) {
+              const entries = this.sharedJoinsByTable.get(
+                `${rel.schema}.${rel.table}`
+              );
+              if (entries) {
+                for (const e of entries) touchedSharedEntries.add(e);
+              }
+            }
+          } else {
+            const entries = this.sharedJoinsByTable.get(
+              `${change.relation.schema}.${change.relation.table}`
+            );
+            if (entries) {
+              let cacheEntry = coercedCache.get(change);
+              if (!cacheEntry) {
+                cacheEntry = {};
+                coercedCache.set(change, cacheEntry);
+              }
+              for (const e of entries) touchedSharedEntries.add(e);
+            }
           }
         }
-      } else {
-        const rel = change.relation;
-        const set = this.byTable.get(`${rel.schema}.${rel.table}`);
-        if (set) {
-          for (const inst of set) affected.add(inst);
+      }
+
+      const activeSharedEntriesForTx: SharedRightJoinEntry[] = [];
+      for (const entry of touchedSharedEntries) {
+        if (!this.shouldApplyTxToSharedEntry(tx, entry)) continue;
+        activeSharedEntriesForTx.push(entry);
+        const deltaB = this.buildSharedJoinDeltaForTx(entry, tx, coercedCache);
+        if (deltaB.size > 0) {
+          externalSharedDeltas.set(entry.sharedHandle, deltaB);
+          const subHandles = this.ivmStore.getSharedKeySubscribers(
+            entry.sharedHandle,
+            deltaB.keys()
+          );
+          for (const qh of subHandles) {
+            if (!entry.refHandles.has(qh)) continue;
+            const subInst = this.byHandle.get(qh);
+            if (
+              subInst &&
+              !subInst.isInvalidated() &&
+              !subInst.isHibernated()
+            ) {
+              affected.add(subInst);
+            }
+          }
         }
       }
-    }
 
-    if (affected.size === 0) return;
+      // 2. Private / Partitioned Base-Table Router Pass:
+      for (const change of tx.changes) {
+        if (change.kind === "truncate") {
+          for (const rel of change.relations) {
+            const tKey = `${rel.schema}.${rel.table}`;
+            const router = this.tableRouters.get(tKey);
+            if (router) {
+              for (const inst of router.all) {
+                if (!inst.getSharedRightTables().has(tKey)) {
+                  affected.add(inst);
+                }
+              }
+            }
+          }
+          continue;
+        }
 
-    const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
-    this.ivmStore.runInLazyBatch(() => {
-      for (const inst of affected) {
-        if (inst.isInvalidated()) continue;
-        try {
-          inst.applyTransaction(tx);
-        } catch (err) {
-          failing.push({
-            inst,
-            err: err instanceof Error ? err : new Error(String(err)),
-          });
+        const rel = change.relation;
+        const router = this.tableRouters.get(`${rel.schema}.${rel.table}`);
+        if (!router) continue;
+        for (const inst of router.all) {
+          if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
+            affected.add(inst);
+          }
+        }
+        if (router.unpartitioned.size === 0 && router.equalityIndex.size === 0) {
+          continue;
+        }
+
+        let cacheEntry = coercedCache.get(change);
+        if (!cacheEntry) {
+          cacheEntry = {};
+          coercedCache.set(change, cacheEntry);
+        }
+
+        for (const inst of router.unpartitioned) {
+          affected.add(inst);
+        }
+
+        if (router.equalityIndex.size > 0) {
+          this.collectPartitionedCandidates(
+            router,
+            change,
+            rel,
+            cacheEntry,
+            affected
+          );
+        }
+      }
+
+      // 3. Execute ONLY the `affected` query circuits while `(sharedHandle, 0)` still holds `B_old`,
+      //    then commit `externalSharedDeltas` ONCE in `finally`!
+      try {
+        const sharedDeltasArg =
+          externalSharedDeltas.size > 0 ? externalSharedDeltas : undefined;
+        for (const inst of affected) {
+          if (inst.isInvalidated()) continue;
+          try {
+            inst.applyTransaction(tx, coercedCache, sharedDeltasArg);
+          } catch (err) {
+            failing.push({
+              inst,
+              err: err instanceof Error ? err : new Error(String(err)),
+            });
+          }
+        }
+      } finally {
+        for (const [sharedHandle, deltaB] of externalSharedDeltas) {
+          this.ivmStore.commitSharedDeltaMap(sharedHandle, deltaB);
+        }
+        if (tx.lsn > 0n) {
+          for (const entry of activeSharedEntriesForTx) {
+            if (tx.lsn > entry.lastAppliedLsn) {
+              entry.lastAppliedLsn = tx.lsn;
+            }
+            this.ivmStore.updateQueryLastAppliedLsn(
+              entry.sharedHandle,
+              entry.lastAppliedLsn
+            );
+          }
         }
       }
     });
@@ -401,14 +587,105 @@ export class LiveQueryManager {
     }
   }
 
+  private collectPartitionedCandidates(
+    router: LiveTableRouter,
+    change: Exclude<WalChange, { kind: "truncate" }>,
+    rel: RelationInfo,
+    cacheEntry: PreCoercedChangeCache,
+    out: Set<LiveQueryInstance>
+  ): void {
+    const addMatchesFromRow = (row: RowData | null): void => {
+      if (!row) return;
+      for (const [col, valMap] of router.equalityIndex) {
+        const v = row[col];
+        if (v === null || v === undefined) continue;
+        const set = valMap.get(canonicalValueKey(v));
+        if (set) {
+          for (const inst of set) out.add(inst);
+        }
+      }
+    };
+
+    if (change.kind === "insert") {
+      addMatchesFromRow(getCoercedNewRow(change, rel, cacheEntry));
+      return;
+    }
+
+    if (change.kind === "update") {
+      addMatchesFromRow(getCoercedNewRow(change, rel, cacheEntry));
+      if (change.oldRow) {
+        const coercedOld = getCoercedOldRow(change, rel, cacheEntry)!;
+        for (const [col, valMap] of router.equalityIndex) {
+          if (change.unchangedToastColumns.has(col)) {
+            // Unchanged TOAST column already matched via `coercedNew` or broadcast
+            for (const set of valMap.values()) {
+              for (const inst of set) out.add(inst);
+            }
+            continue;
+          }
+          const v = coercedOld[col];
+          if (v === null || v === undefined) continue;
+          const set = valMap.get(canonicalValueKey(v));
+          if (set) {
+            for (const inst of set) out.add(inst);
+          }
+        }
+      } else {
+        // `REPLICA IDENTITY DEFAULT` fallback when `oldRow` wasn't sent:
+        // Note: `coerceBaseRow` normalizes missing columns to `null`, so check `change.keyRow[col] !== undefined`!
+        const rawKey = change.keyRow;
+        const coercedKey = getCoercedKeyRow(change, rel, cacheEntry);
+        for (const [col, valMap] of router.equalityIndex) {
+          if (rawKey && rawKey[col] !== undefined && coercedKey) {
+            const v = coercedKey[col];
+            if (v !== null && v !== undefined) {
+              const set = valMap.get(canonicalValueKey(v));
+              if (set) {
+                for (const inst of set) out.add(inst);
+              }
+            }
+          } else {
+            for (const set of valMap.values()) {
+              for (const inst of set) out.add(inst);
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    // `delete`
+    if (change.oldRow) {
+      addMatchesFromRow(getCoercedOldRow(change, rel, cacheEntry));
+    } else {
+      const rawKey = change.keyRow;
+      const coercedKey = getCoercedKeyRow(change, rel, cacheEntry);
+      for (const [col, valMap] of router.equalityIndex) {
+        if (rawKey && rawKey[col] !== undefined && coercedKey) {
+          const v = coercedKey[col];
+          if (v !== null && v !== undefined) {
+            const set = valMap.get(canonicalValueKey(v));
+            if (set) {
+              for (const inst of set) out.add(inst);
+            }
+          }
+        } else {
+          for (const set of valMap.values()) {
+            for (const inst of set) out.add(inst);
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
     const tKey = `${evt.current.schema}.${evt.current.table}`;
-    const set = this.byTable.get(tKey);
-    if (!set) return;
-    for (const inst of [...set]) {
+    const router = this.tableRouters.get(tKey);
+    if (!router) return;
+    for (const inst of [...router.all]) {
       this.isolateQueryError(
         inst,
         new Error(`Schema changed on referenced table "${tKey}"`)
@@ -464,10 +741,18 @@ export class LiveQueryManager {
     let excess = awake.length - this.maxActiveQueries;
     for (const cand of hibernateCandidates) {
       if (excess <= 0) break;
-      if (cand.hibernate()) {
+      if (this.hibernateInstanceInternal(cand)) {
         excess--;
       }
     }
+  }
+
+  private hibernateInstanceInternal(inst: LiveQueryInstance): boolean {
+    const ok = inst.hibernate();
+    if (ok) {
+      this.detachSharedJoinsForHandle(inst.handle);
+    }
+    return ok;
   }
 
   private async wakeHibernatedInstance(inst: LiveQueryInstance): Promise<void> {
@@ -497,6 +782,7 @@ export class LiveQueryManager {
       this.pushdownsByHandle.set(inst.handle, pushdowns);
 
       await this.streamSnapshotsIntoInstance(inst, parsed, pushdowns, true);
+      this.attachSharedJoinsForInstance(inst);
     })().finally(() => {
       this.inflightWakes.delete(inst.handle);
     });
@@ -591,6 +877,7 @@ export class LiveQueryManager {
       baseTables: parsed.baseTables,
       store: this.store,
       ivmStore: this.ivmStore,
+      enableSharedRightJoin: true,
       parsedSelect: parsed,
       pushdownByTable: pushdowns,
       chunkBytesThreshold: this.chunkBytesThreshold,
@@ -617,6 +904,7 @@ export class LiveQueryManager {
         await this.publicationManager.addShape(handle, snapRels);
       }
     } catch (err) {
+      this.detachSharedJoinsForHandle(handle);
       this.pushdownsByHandle.delete(handle);
       this.ivmStore.deleteQueryAll(handle);
       if (this.publicationManager && parsed.baseTables.length > 0) {
@@ -734,12 +1022,10 @@ export class LiveQueryManager {
       return metas;
     }
 
-    // Multi-table query or non-streaming mock `SnapshotProvider`:
-    // If `queryTableSnapshotStream` + `knownRelationsByName` has all `RelationInfo`s,
-    // we can `beginStreamingInit` immediately and stream each table sequentially in 2,000-row batches
-    // (peak V8 RAM = 1 batch of 2,000 rows!), updating each table's exact `snapshotLsn`/`pgSnapshot`!
+    // Multi-table query when `knownRelationsByName` already has all `RelationInfo`s:
+    // Compile the circuit up front so any parameter-free `SharedRightJoin` table reuses the
+    // existing cross-query shared SQLite B-tree with ZERO Postgres snapshot queries!
     if (
-      typeof this.snapshotProvider.queryTableSnapshotStream === "function" &&
       parsed.baseTables.every((qt) =>
         this.knownRelationsByName.has(`${qt.schema}.${qt.table}`)
       )
@@ -752,9 +1038,29 @@ export class LiveQueryManager {
         });
       }
       inst.beginStreamingInit(metas, { isRehydrate });
+      const sharedDescs = inst.getSharedRightTables();
 
+      // Phase 1: Ensure any shared right-hand equijoin tables are populated FIRST!
+      for (const [tKey, desc] of sharedDescs) {
+        const sharedEntry = await this.ensureSharedRightJoinPopulated(
+          desc,
+          pushdowns.get(tKey)
+        );
+        this.bindHandleToSharedJoin(inst.handle, sharedEntry);
+        metas.set(tKey, {
+          relation: sharedEntry.relation,
+          lsn:
+            sharedEntry.lastAppliedLsn > sharedEntry.snapshotLsn
+              ? sharedEntry.lastAppliedLsn
+              : sharedEntry.snapshotLsn,
+          pgSnapshot: sharedEntry.pgSnapshot,
+        });
+      }
+
+      // Phase 2: Stream ONLY `inst`'s private/partitioned tables (`!sharedDescs.has(tKey)`)!
       for (const qt of parsed.baseTables) {
         const tKey = `${qt.schema}.${qt.table}`;
+        if (sharedDescs.has(tKey)) continue;
         const push = pushdowns.get(tKey);
         const def: ShapeDefinition = {
           schema: qt.schema,
@@ -763,29 +1069,51 @@ export class LiveQueryManager {
           ...(push?.whereParams ? { params: push.whereParams } : {}),
           replica: "full",
         };
-        const tableMeta = await this.snapshotProvider.queryTableSnapshotStream(
-          def,
-          (batchRows, batchMeta) => {
-            metas.set(tKey, batchMeta);
+
+        if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
+          const tableMeta = await this.snapshotProvider.queryTableSnapshotStream(
+            def,
+            (batchRows, batchMeta) => {
+              metas.set(tKey, batchMeta);
+              const ops = inst.ingestSnapshotRowsBatch(
+                tKey,
+                batchRows,
+                seenStatelessKeys
+              );
+              for (const op of ops) statelessRehydrateOps.push(op);
+            },
+            this.snapshotBatchSize,
+            this.knownRelationsByName.get(tKey)
+          );
+          metas.set(tKey, tableMeta);
+          this.recordKnownRelation(tableMeta.relation);
+          if (tableMeta.lsn > this.globalLastSeenLsn) {
+            this.globalLastSeenLsn = tableMeta.lsn;
+          }
+        } else {
+          const snap = await this.snapshotProvider.queryTableSnapshot(def);
+          this.recordKnownRelation(snap.relation);
+          if (snap.lsn > this.globalLastSeenLsn) {
+            this.globalLastSeenLsn = snap.lsn;
+          }
+          metas.set(tKey, {
+            relation: snap.relation,
+            lsn: snap.lsn,
+            pgSnapshot: snap.pgSnapshot,
+          });
+          for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
             const ops = inst.ingestSnapshotRowsBatch(
               tKey,
-              batchRows,
+              snap.rows.slice(i, i + this.snapshotBatchSize),
               seenStatelessKeys
             );
             for (const op of ops) statelessRehydrateOps.push(op);
-          },
-          this.snapshotBatchSize,
-          this.knownRelationsByName.get(tKey)
-        );
-        metas.set(tKey, tableMeta);
-        this.recordKnownRelation(tableMeta.relation);
-        if (tableMeta.lsn > this.globalLastSeenLsn) {
-          this.globalLastSeenLsn = tableMeta.lsn;
+          }
         }
       }
 
       // Refresh exact per-table snapshot fences (`snapshotLsn` & `pgSnapshot`) captured from each stream
-      this.refreshInstanceFencesAfterMultiStream(inst, metas);
+      inst.refreshTableFencesMeta(metas);
 
       if (isRehydrate) {
         inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
@@ -795,7 +1123,7 @@ export class LiveQueryManager {
       return metas;
     }
 
-    // Fallback for custom/mock `SnapshotProvider` without `queryTableSnapshotStream` or `getRelationInfo`
+    // Fallback for first-ever query on a custom/mock `SnapshotProvider` without `getRelationInfo`
     const snapshots = await Promise.all(
       parsed.baseTables.map(async (qt) => {
         const tKey = `${qt.schema}.${qt.table}`;
@@ -822,7 +1150,31 @@ export class LiveQueryManager {
     );
 
     inst.beginStreamingInit(metas, { isRehydrate });
+    const sharedDescs = inst.getSharedRightTables();
+
+    // Phase 1: Populate any shared right-hand equijoin tables FIRST
     for (const [tKey, snap] of snapshots) {
+      const desc = sharedDescs.get(tKey);
+      if (!desc) continue;
+      const sharedEntry = this.populateSharedRightJoinFromLoadedSnapshot(
+        desc,
+        pushdowns.get(tKey),
+        snap
+      );
+      this.bindHandleToSharedJoin(inst.handle, sharedEntry);
+      metas.set(tKey, {
+        relation: sharedEntry.relation,
+        lsn:
+          sharedEntry.lastAppliedLsn > sharedEntry.snapshotLsn
+            ? sharedEntry.lastAppliedLsn
+            : sharedEntry.snapshotLsn,
+        pgSnapshot: sharedEntry.pgSnapshot,
+      });
+    }
+
+    // Phase 2: Ingest private tables (`!sharedDescs.has(tKey)`)
+    for (const [tKey, snap] of snapshots) {
+      if (sharedDescs.has(tKey)) continue;
       for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
         const ops = inst.ingestSnapshotRowsBatch(
           tKey,
@@ -833,6 +1185,8 @@ export class LiveQueryManager {
       }
     }
 
+    inst.refreshTableFencesMeta(metas);
+
     if (isRehydrate) {
       inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
     } else {
@@ -841,52 +1195,645 @@ export class LiveQueryManager {
     return metas;
   }
 
-  private refreshInstanceFencesAfterMultiStream(
-    inst: LiveQueryInstance,
-    metas: ReadonlyMap<string, TableSnapshotMeta>
+  // ==========================================================================
+  // Cross-Query Shared Right Join Coordinator
+  // ==========================================================================
+
+  private bindHandleToSharedJoin(
+    queryHandle: string,
+    entry: SharedRightJoinEntry
   ): void {
-    // Patch exact `snapshotLsn` and `pgSnapshot` captured per streamed table before WAL traffic attaches
-    const internal = inst as unknown as {
-      tableFences: Map<
-        string,
-        {
-          tableKey: string;
-          relation: RelationInfo;
-          snapshotLsn: bigint;
-          pgSnapshot?: import("../types.ts").PgSnapshot;
-          pkColumns: readonly string[];
-          rowGate: import("./predicate-pushdown.ts").CompiledRowGate | null;
-        }
-      >;
-      streamingMaxSnapLsn: bigint;
-    };
-    let maxLsn = 0n;
-    for (const [tKey, m] of metas) {
-      if (m.lsn > maxLsn) maxLsn = m.lsn;
-      const existing = internal.tableFences.get(tKey);
-      if (existing) {
-        internal.tableFences.set(tKey, {
-          ...existing,
-          relation: m.relation,
-          snapshotLsn: m.lsn,
-          pgSnapshot: m.pgSnapshot,
-        });
+    entry.refHandles.add(queryHandle);
+    let set = this.instanceSharedHandles.get(queryHandle);
+    if (!set) {
+      set = new Set();
+      this.instanceSharedHandles.set(queryHandle, set);
+    }
+    set.add(entry.sharedHandle);
+  }
+
+  private attachSharedJoinsForInstance(inst: LiveQueryInstance): void {
+    for (const desc of inst.getSharedRightTables().values()) {
+      const entry = this.activeSharedJoins.get(desc.sharedHandle);
+      if (entry) {
+        this.bindHandleToSharedJoin(inst.handle, entry);
       }
     }
-    internal.streamingMaxSnapLsn = maxLsn;
+  }
+
+  private detachSharedJoinsForHandle(queryHandle: string): void {
+    const sharedHandles = this.instanceSharedHandles.get(queryHandle);
+    if (!sharedHandles) return;
+    this.instanceSharedHandles.delete(queryHandle);
+    for (const sh of sharedHandles) {
+      const entry = this.activeSharedJoins.get(sh);
+      if (!entry) continue;
+      entry.refHandles.delete(queryHandle);
+      if (entry.refHandles.size === 0) {
+        this.activeSharedJoins.delete(sh);
+        const byTable = this.sharedJoinsByTable.get(entry.tableKey);
+        if (byTable) {
+          byTable.delete(entry);
+          if (byTable.size === 0) {
+            this.sharedJoinsByTable.delete(entry.tableKey);
+          }
+        }
+        this.ivmStore.clearSharedIndex(sh);
+      }
+    }
+  }
+
+  private registerSharedJoinEntry(entry: SharedRightJoinEntry): void {
+    this.activeSharedJoins.set(entry.sharedHandle, entry);
+    let set = this.sharedJoinsByTable.get(entry.tableKey);
+    if (!set) {
+      set = new Set();
+      this.sharedJoinsByTable.set(entry.tableKey, set);
+    }
+    set.add(entry);
+  }
+
+  private persistSharedJoinMeta(entry: SharedRightJoinEntry): void {
+    this.ivmStore.saveQueryState({
+      handle: entry.sharedHandle,
+      queryKey: "__shared_join__",
+      executionMode: "dbsp",
+      lastAppliedLsn: entry.lastAppliedLsn,
+      fences: [
+        {
+          tableKey: entry.tableKey,
+          relation: entry.relation,
+          snapshotLsn: entry.snapshotLsn,
+          pgSnapshot: entry.pgSnapshot,
+        },
+      ],
+    });
+  }
+
+  private async ensureSharedRightJoinPopulated(
+    desc: SharedRightTableDescriptor,
+    pushdown: TablePushdownPredicate | undefined
+  ): Promise<SharedRightJoinEntry> {
+    const existing = this.activeSharedJoins.get(desc.sharedHandle);
+    if (existing) return existing;
+
+    const inflight = this.inflightSharedJoinInits.get(desc.sharedHandle);
+    if (inflight) return inflight;
+
+    const initPromise = (async (): Promise<SharedRightJoinEntry> => {
+      const again = this.activeSharedJoins.get(desc.sharedHandle);
+      if (again) return again;
+
+      this.ivmStore.clearSharedIndex(desc.sharedHandle);
+      const [schema, table] = desc.tableKey.split(".") as [string, string];
+      const def: ShapeDefinition = {
+        schema,
+        table,
+        ...(pushdown?.whereSql ? { where: pushdown.whereSql } : {}),
+        replica: "full",
+      };
+
+      const entry: SharedRightJoinEntry = {
+        sharedHandle: desc.sharedHandle,
+        tableKey: desc.tableKey,
+        relation: desc.relation,
+        snapshotLsn: 0n,
+        pgSnapshot: undefined,
+        lastAppliedLsn: 0n,
+        pkColumns: desc.relation.columns
+          .filter((c) => c.isKey)
+          .map((c) => c.name),
+        rowGate: compileTableRowGate(pushdown, desc.relation, []),
+        descriptor: desc,
+        refHandles: new Set(),
+      };
+
+      if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
+        const finalMeta = await this.snapshotProvider.queryTableSnapshotStream(
+          def,
+          (batchRows, batchMeta) => {
+            entry.relation = batchMeta.relation;
+            entry.snapshotLsn = batchMeta.lsn;
+            entry.pgSnapshot = batchMeta.pgSnapshot;
+            this.ingestSharedJoinSnapshotBatch(entry, batchRows);
+          },
+          this.snapshotBatchSize,
+          this.knownRelationsByName.get(desc.tableKey) ?? desc.relation
+        );
+        entry.relation = finalMeta.relation;
+        entry.snapshotLsn = finalMeta.lsn;
+        entry.pgSnapshot = finalMeta.pgSnapshot;
+      } else {
+        const snap = await this.snapshotProvider.queryTableSnapshot(def);
+        entry.relation = snap.relation;
+        entry.snapshotLsn = snap.lsn;
+        entry.pgSnapshot = snap.pgSnapshot;
+        for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
+          this.ingestSharedJoinSnapshotBatch(
+            entry,
+            snap.rows.slice(i, i + this.snapshotBatchSize)
+          );
+        }
+      }
+
+      entry.lastAppliedLsn = entry.snapshotLsn;
+      this.recordKnownRelation(entry.relation);
+      if (entry.snapshotLsn > this.globalLastSeenLsn) {
+        this.globalLastSeenLsn = entry.snapshotLsn;
+      }
+      this.persistSharedJoinMeta(entry);
+      this.registerSharedJoinEntry(entry);
+      return entry;
+    })().finally(() => {
+      this.inflightSharedJoinInits.delete(desc.sharedHandle);
+    });
+
+    this.inflightSharedJoinInits.set(desc.sharedHandle, initPromise);
+    return initPromise;
+  }
+
+  private populateSharedRightJoinFromLoadedSnapshot(
+    desc: SharedRightTableDescriptor,
+    pushdown: TablePushdownPredicate | undefined,
+    snap: TableSnapshot
+  ): SharedRightJoinEntry {
+    const existing = this.activeSharedJoins.get(desc.sharedHandle);
+    if (existing) return existing;
+
+    this.ivmStore.clearSharedIndex(desc.sharedHandle);
+    const entry: SharedRightJoinEntry = {
+      sharedHandle: desc.sharedHandle,
+      tableKey: desc.tableKey,
+      relation: snap.relation,
+      snapshotLsn: snap.lsn,
+      pgSnapshot: snap.pgSnapshot,
+      lastAppliedLsn: snap.lsn,
+      pkColumns: snap.relation.columns
+        .filter((c) => c.isKey)
+        .map((c) => c.name),
+      rowGate: compileTableRowGate(pushdown, snap.relation, []),
+      descriptor: desc,
+      refHandles: new Set(),
+    };
+
+    for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
+      this.ingestSharedJoinSnapshotBatch(
+        entry,
+        snap.rows.slice(i, i + this.snapshotBatchSize)
+      );
+    }
+    this.persistSharedJoinMeta(entry);
+    this.registerSharedJoinEntry(entry);
+    return entry;
+  }
+
+  private ingestSharedJoinSnapshotBatch(
+    entry: SharedRightJoinEntry,
+    rawRows: readonly RowData[]
+  ): void {
+    if (rawRows.length === 0) return;
+    this.ivmStore.runInTransaction(() => {
+      const items: Array<
+        [KeyValue<string, [string, TupleValues]>, number]
+      > = [];
+      for (const rawRow of rawRows) {
+        const coerced = coerceBaseRow(rawRow, entry.relation);
+        if (entry.rowGate && !entry.rowGate(coerced)) continue;
+        this.putOrAddSharedBaseRow(entry, coerced, 1);
+        const joinItem = entry.descriptor.mapCoercedRowToJoinItem(coerced);
+        if (joinItem) {
+          items.push([joinItem, 1]);
+        }
+      }
+      if (items.length > 0) {
+        const deltaB = buildDeltaMapFromItems(items);
+        this.ivmStore.commitSharedDeltaMap(entry.sharedHandle, deltaB);
+      }
+    });
+  }
+
+  private tryRestoreSharedJoinsFromDisk(
+    inst: LiveQueryInstance,
+    pushdowns: ReadonlyMap<string, TablePushdownPredicate>
+  ): boolean {
+    const sharedDescs = inst.getSharedRightTables();
+    if (sharedDescs.size === 0) return true;
+
+    const restoredEntries: SharedRightJoinEntry[] = [];
+    for (const [tKey, desc] of sharedDescs) {
+      const existing = this.activeSharedJoins.get(desc.sharedHandle);
+      if (existing) {
+        restoredEntries.push(existing);
+        continue;
+      }
+      const persisted = this.ivmStore.getQueryState(desc.sharedHandle);
+      if (!persisted || persisted.fences.length === 0) {
+        return false;
+      }
+      const f = persisted.fences[0]!;
+      const entry: SharedRightJoinEntry = {
+        sharedHandle: desc.sharedHandle,
+        tableKey: tKey,
+        relation: f.relation,
+        snapshotLsn: f.snapshotLsn,
+        pgSnapshot: f.pgSnapshot,
+        lastAppliedLsn:
+          persisted.lastAppliedLsn > f.snapshotLsn
+            ? persisted.lastAppliedLsn
+            : f.snapshotLsn,
+        pkColumns: f.relation.columns
+          .filter((c) => c.isKey)
+          .map((c) => c.name),
+        rowGate: compileTableRowGate(pushdowns.get(tKey), f.relation, []),
+        descriptor: desc,
+        refHandles: new Set(),
+      };
+      this.registerSharedJoinEntry(entry);
+      restoredEntries.push(entry);
+    }
+
+    for (const entry of restoredEntries) {
+      this.bindHandleToSharedJoin(inst.handle, entry);
+    }
+    return true;
+  }
+
+  private shouldApplyTxToSharedEntry(
+    tx: CommittedTransaction,
+    entry: SharedRightJoinEntry
+  ): boolean {
+    if (entry.pgSnapshot && tx.xid > 0) {
+      return !isVisibleInSnapshot(tx.xid, entry.pgSnapshot);
+    }
+    const fenceLsn =
+      entry.lastAppliedLsn > entry.snapshotLsn
+        ? entry.lastAppliedLsn
+        : entry.snapshotLsn;
+    if (fenceLsn > 0n && tx.lsn > 0n) {
+      return tx.lsn > fenceLsn;
+    }
+    return true;
+  }
+
+  private computeSharedBaseRowIdentity(
+    entry: SharedRightJoinEntry,
+    row: RowData
+  ): string {
+    if (entry.pkColumns.length > 0) {
+      let k = "PK";
+      for (const pk of entry.pkColumns) {
+        k += `|${canonicalValueKey(row[pk])}`;
+      }
+      return k;
+    }
+    let k = "FULL";
+    for (const col of entry.relation.columns) {
+      k += `|${canonicalValueKey(row[col.name])}`;
+    }
+    return k;
+  }
+
+  private putOrAddSharedBaseRow(
+    entry: SharedRightJoinEntry,
+    coercedRow: RowData,
+    delta: number
+  ): void {
+    const id = this.computeSharedBaseRowIdentity(entry, coercedRow);
+    if (entry.pkColumns.length > 0 && delta === 1) {
+      this.ivmStore.putPkBaseRow(
+        entry.sharedHandle,
+        entry.tableKey,
+        id,
+        coercedRow
+      );
+      return;
+    }
+    this.ivmStore.addBaseRowDelta(
+      entry.sharedHandle,
+      entry.tableKey,
+      id,
+      coercedRow,
+      delta
+    );
+  }
+
+  private removeOrSubtractSharedBaseRow(
+    entry: SharedRightJoinEntry,
+    coercedRow: RowData
+  ): void {
+    const id = this.computeSharedBaseRowIdentity(entry, coercedRow);
+    if (entry.pkColumns.length > 0) {
+      this.ivmStore.deletePkBaseRow(entry.sharedHandle, entry.tableKey, id);
+      return;
+    }
+    this.ivmStore.addBaseRowDelta(
+      entry.sharedHandle,
+      entry.tableKey,
+      id,
+      coercedRow,
+      -1
+    );
+  }
+
+  private resolveStoredSharedOldRow(
+    entry: SharedRightJoinEntry,
+    rawOld: RowData,
+    cache?: PreCoercedChangeCache
+  ): { row: RowData; wasStored: boolean } {
+    const coercedPartial =
+      cache?.coercedOld ??
+      cache?.coercedKey ??
+      coerceBaseRow(rawOld, entry.relation);
+    if (entry.pkColumns.length > 0) {
+      const id = this.computeSharedBaseRowIdentity(entry, coercedPartial);
+      const stored = this.ivmStore.getBaseRow(
+        entry.sharedHandle,
+        entry.tableKey,
+        id
+      );
+      if (stored) {
+        return { row: stored, wasStored: true };
+      }
+    }
+    return { row: coercedPartial, wasStored: false };
+  }
+
+  private buildSharedJoinDeltaForTx(
+    entry: SharedRightJoinEntry,
+    tx: CommittedTransaction,
+    coercedCache: WeakMap<WalChange, PreCoercedChangeCache>
+  ): Map<string, DeltaBucket<string, [string, TupleValues]>> {
+    const items: Array<
+      [KeyValue<string, [string, TupleValues]>, number]
+    > = [];
+    let truncated = false;
+    let baseTruncateMap: Map<
+      string,
+      DeltaBucket<string, [string, TupleValues]>
+    > | null = null;
+
+    for (const change of tx.changes) {
+      if (change.kind === "truncate") {
+        const matches = change.relations.some(
+          (r) => `${r.schema}.${r.table}` === entry.tableKey
+        );
+        if (!matches) continue;
+        if (!truncated) {
+          truncated = true;
+          baseTruncateMap = this.ivmStore.buildTruncateDeltaForSharedIndex<
+            [string, TupleValues]
+          >(entry.sharedHandle);
+        }
+        items.length = 0;
+        this.ivmStore.clearBaseRowsForTable(
+          entry.sharedHandle,
+          entry.tableKey
+        );
+        continue;
+      }
+
+      if (
+        `${change.relation.schema}.${change.relation.table}` !== entry.tableKey
+      ) {
+        continue;
+      }
+
+      const cCache = coercedCache.get(change);
+
+      if (change.kind === "insert") {
+        const coercedNew = getCoercedNewRow(change, entry.relation, cCache);
+        if (entry.rowGate && !entry.rowGate(coercedNew)) continue;
+        this.putOrAddSharedBaseRow(entry, coercedNew, 1);
+        const joinItem = entry.descriptor.mapCoercedRowToJoinItem(coercedNew);
+        if (joinItem) items.push([joinItem, 1]);
+      } else if (change.kind === "delete") {
+        const rawOld = change.oldRow ?? change.keyRow;
+        if (!rawOld) continue;
+        const { row: resolvedOld, wasStored } = change.oldRow
+          ? {
+              row: getCoercedOldRow(change, entry.relation, cCache)!,
+              wasStored: false,
+            }
+          : this.resolveStoredSharedOldRow(entry, rawOld, cCache);
+        if (!wasStored && entry.rowGate && !entry.rowGate(resolvedOld)) {
+          continue;
+        }
+        this.removeOrSubtractSharedBaseRow(entry, resolvedOld);
+        const joinItem = entry.descriptor.mapCoercedRowToJoinItem(resolvedOld);
+        if (joinItem) items.push([joinItem, -1]);
+      } else if (change.kind === "update") {
+        const rawOld = change.oldRow ?? change.keyRow;
+        let resolvedOld: RowData | null = null;
+        let oldPassedGate = false;
+
+        if (rawOld) {
+          if (change.oldRow && change.unchangedToastColumns.size === 0) {
+            resolvedOld = getCoercedOldRow(change, entry.relation, cCache)!;
+            oldPassedGate = !entry.rowGate || entry.rowGate(resolvedOld);
+          } else {
+            const res = this.resolveStoredSharedOldRow(entry, rawOld, cCache);
+            resolvedOld = res.row;
+            oldPassedGate =
+              res.wasStored || !entry.rowGate || entry.rowGate(resolvedOld);
+          }
+        }
+
+        let coercedNew: RowData;
+        if (change.unchangedToastColumns.size > 0 && resolvedOld) {
+          const mergedRawNew: RowData = { ...change.newRow };
+          for (const toastCol of change.unchangedToastColumns) {
+            if (mergedRawNew[toastCol] === undefined) {
+              mergedRawNew[toastCol] = resolvedOld[toastCol];
+            }
+          }
+          coercedNew = coerceBaseRow(mergedRawNew, entry.relation);
+        } else {
+          coercedNew = getCoercedNewRow(change, entry.relation, cCache);
+        }
+
+        const newPassedGate = !entry.rowGate || entry.rowGate(coercedNew);
+        if (!oldPassedGate && !newPassedGate) continue;
+
+        if (
+          entry.pkColumns.length > 0 &&
+          oldPassedGate &&
+          newPassedGate &&
+          resolvedOld
+        ) {
+          const oldId = this.computeSharedBaseRowIdentity(entry, resolvedOld);
+          const newId = this.computeSharedBaseRowIdentity(entry, coercedNew);
+          if (oldId === newId) {
+            this.ivmStore.putPkBaseRow(
+              entry.sharedHandle,
+              entry.tableKey,
+              newId,
+              coercedNew
+            );
+          } else {
+            this.ivmStore.deletePkBaseRow(
+              entry.sharedHandle,
+              entry.tableKey,
+              oldId
+            );
+            this.ivmStore.putPkBaseRow(
+              entry.sharedHandle,
+              entry.tableKey,
+              newId,
+              coercedNew
+            );
+          }
+          const oldJoinItem =
+            entry.descriptor.mapCoercedRowToJoinItem(resolvedOld);
+          if (oldJoinItem) items.push([oldJoinItem, -1]);
+          const newJoinItem =
+            entry.descriptor.mapCoercedRowToJoinItem(coercedNew);
+          if (newJoinItem) items.push([newJoinItem, 1]);
+        } else {
+          if (oldPassedGate && resolvedOld) {
+            this.removeOrSubtractSharedBaseRow(entry, resolvedOld);
+            const oldJoinItem =
+              entry.descriptor.mapCoercedRowToJoinItem(resolvedOld);
+            if (oldJoinItem) items.push([oldJoinItem, -1]);
+          }
+          if (newPassedGate) {
+            this.putOrAddSharedBaseRow(entry, coercedNew, 1);
+            const newJoinItem =
+              entry.descriptor.mapCoercedRowToJoinItem(coercedNew);
+            if (newJoinItem) items.push([newJoinItem, 1]);
+          }
+        }
+      }
+    }
+
+    if (!baseTruncateMap) {
+      return items.length > 0 ? buildDeltaMapFromItems(items) : new Map();
+    }
+    if (items.length === 0) {
+      return baseTruncateMap;
+    }
+    // Merge post-truncate inserts into `baseTruncateMap`
+    const postMap = buildDeltaMapFromItems(items);
+    for (const [idxKey, postB] of postMap) {
+      const existingB = baseTruncateMap.get(idxKey);
+      if (!existingB) {
+        baseTruncateMap.set(idxKey, postB);
+      } else {
+        for (const [valHash, pe] of postB.entries) {
+          const ee = existingB.entries.get(valHash);
+          if (!ee) {
+            existingB.entries.set(valHash, pe);
+          } else {
+            const nextM = ee.mult + pe.mult;
+            if (nextM === 0) existingB.entries.delete(valHash);
+            else ee.mult = nextM;
+          }
+        }
+        existingB.totalMult += postB.totalMult;
+        if (existingB.entries.size === 0 && existingB.totalMult === 0) {
+          baseTruncateMap.delete(idxKey);
+        }
+      }
+    }
+    return baseTruncateMap;
   }
 
   private registerInstance(inst: LiveQueryInstance): void {
     this.byHandle.set(inst.handle, inst);
     this.byQueryKey.set(inst.queryKey, inst);
+    this.attachSharedJoinsForInstance(inst);
+
+    const sharedTables = inst.getSharedRightTables();
+    const pushdowns = this.pushdownsByHandle.get(inst.handle);
+    const eqBindingsForHandle = new Map<
+      string,
+      { col: string; valKey: string }
+    >();
+
     for (const qt of inst.baseTables) {
       const tKey = `${qt.schema}.${qt.table}`;
-      let set = this.byTable.get(tKey);
-      if (!set) {
-        set = new Set();
-        this.byTable.set(tKey, set);
+      let router = this.tableRouters.get(tKey);
+      if (!router) {
+        router = {
+          unpartitioned: new Set(),
+          equalityIndex: new Map(),
+          all: new Set(),
+        };
+        this.tableRouters.set(tKey, router);
       }
-      set.add(inst);
+      router.all.add(inst);
+
+      // Shared right-hand equijoin tables route WAL mutations in `O(1)` via `ivm_shared_key_subs`!
+      if (sharedTables.has(tKey)) {
+        continue;
+      }
+
+      const rel = this.knownRelationsByName.get(tKey);
+      const push = pushdowns?.get(tKey);
+      let bestCol: string | null = null;
+      let bestValKey: string | null = null;
+      let bestBucketSize = Number.POSITIVE_INFINITY;
+      let bestColDistinct = -1;
+
+      if (rel && push && push.equalityCandidates.length > 0) {
+        for (const cand of push.equalityCandidates) {
+          const colInfo = rel.columns.find(
+            (c) => c.name.toLowerCase() === cand.column.toLowerCase()
+          );
+          if (!colInfo || (colInfo.dimensions ?? 0) > 0) continue;
+          const tName = colInfo.typeName.toLowerCase();
+          if (!EXACT_EQUALITY_PARTITION_TYPES.has(tName)) continue;
+
+          const coercedVal = coerceTypedValue(cand.rawValue, colInfo.typeName, 0);
+          if (coercedVal === null || coercedVal === undefined) continue;
+          if (typeof coercedVal === "number" && !Number.isFinite(coercedVal)) {
+            continue;
+          }
+          if (
+            (tName === "int2" ||
+              tName === "int4" ||
+              tName === "oid") &&
+            typeof coercedVal === "number" &&
+            !Number.isInteger(coercedVal)
+          ) {
+            continue;
+          }
+
+          const valKey = canonicalValueKey(coercedVal);
+          const colMap = router.equalityIndex.get(colInfo.name);
+          const bSize = colMap?.get(valKey)?.size ?? 0;
+          const distinct = colMap?.size ?? 0;
+          if (
+            bSize < bestBucketSize ||
+            (bSize === bestBucketSize && distinct > bestColDistinct)
+          ) {
+            bestCol = colInfo.name;
+            bestValKey = valKey;
+            bestBucketSize = bSize;
+            bestColDistinct = distinct;
+          }
+        }
+      }
+
+      if (bestCol !== null && bestValKey !== null) {
+        let colMap = router.equalityIndex.get(bestCol);
+        if (!colMap) {
+          colMap = new Map();
+          router.equalityIndex.set(bestCol, colMap);
+        }
+        let set = colMap.get(bestValKey);
+        if (!set) {
+          set = new Set();
+          colMap.set(bestValKey, set);
+        }
+        set.add(inst);
+        eqBindingsForHandle.set(tKey, { col: bestCol, valKey: bestValKey });
+      } else {
+        router.unpartitioned.add(inst);
+      }
+    }
+
+    if (eqBindingsForHandle.size > 0) {
+      this.instanceTableEqBinding.set(inst.handle, eqBindingsForHandle);
     }
   }
 
@@ -896,12 +1843,33 @@ export class LiveQueryManager {
     if (this.byQueryKey.get(inst.queryKey) === inst) {
       this.byQueryKey.delete(inst.queryKey);
     }
+    this.detachSharedJoinsForHandle(inst.handle);
+
+    const eqBindings = this.instanceTableEqBinding.get(inst.handle);
+    this.instanceTableEqBinding.delete(inst.handle);
+
     for (const qt of inst.baseTables) {
       const tKey = `${qt.schema}.${qt.table}`;
-      const set = this.byTable.get(tKey);
-      if (set) {
-        set.delete(inst);
-        if (set.size === 0) this.byTable.delete(tKey);
+      const router = this.tableRouters.get(tKey);
+      if (!router) continue;
+      router.all.delete(inst);
+      router.unpartitioned.delete(inst);
+
+      const binding = eqBindings?.get(tKey);
+      if (binding) {
+        const colMap = router.equalityIndex.get(binding.col);
+        if (colMap) {
+          const set = colMap.get(binding.valKey);
+          if (set) {
+            set.delete(inst);
+            if (set.size === 0) colMap.delete(binding.valKey);
+          }
+          if (colMap.size === 0) router.equalityIndex.delete(binding.col);
+        }
+      }
+
+      if (router.all.size === 0) {
+        this.tableRouters.delete(tKey);
       }
     }
     if (this.publicationManager && inst.baseTables.length > 0) {
@@ -958,13 +1926,17 @@ export class LiveQueryManager {
             baseTables: parsed.baseTables,
             store: this.store,
             ivmStore: this.ivmStore,
+            enableSharedRightJoin: true,
             parsedSelect: parsed,
             pushdownByTable: pushdowns,
             chunkBytesThreshold:
               meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
           });
 
-          if (inst.rehydrateFromPersistedIvmState(persistedIvm)) {
+          if (
+            inst.rehydrateFromPersistedIvmState(persistedIvm) &&
+            this.tryRestoreSharedJoinsFromDisk(inst, pushdowns)
+          ) {
             if (this.publicationManager && persistedIvm.fences.length > 0) {
               const snapRels: PublishedRelation[] = persistedIvm.fences.map(
                 (f) => ({
@@ -998,6 +1970,7 @@ export class LiveQueryManager {
           baseTables: parsed.baseTables,
           store: this.store,
           ivmStore: this.ivmStore,
+          enableSharedRightJoin: true,
           parsedSelect: parsed,
           pushdownByTable: pushdowns,
           chunkBytesThreshold:

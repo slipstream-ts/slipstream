@@ -3,16 +3,20 @@
  *
  * Moves stateful Incremental View Maintenance (IVM) operator indexes out of V8 JS `Map`s
  * into native C++ SQLite `WITHOUT ROWID` B-trees (paged to disk or off-heap `:memory:`):
+ * - Zero-copy C++ `JSON.stringify`/`JSON.parse` fast-path codec + pure-JS 128-bit compact hashing
+ * - Single-pass SQLite `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` statements
+ * - **True `O(1)` Algebraic Ring Group-By (`ivm_group_acc`)** for `COUNT`, `SUM`, `AVG`,
+ *   `BOOL_AND`/`EVERY`, `BOOL_OR` (1 accumulator row per group instead of storing/scanning `N` input rows!)
+ * - **True `O(1)` Integer-Counter `EXISTS` Summary** (`createSqliteExistsSummaryOperator`)
  * - `sqliteJoin` (`inner` | `left` | `right` | `full` | `anti`) — `O(|Δ| log N)` B-tree point seeks
- * - `sqliteReduce` (`GROUP BY`, window partitions, `DISTINCT ON`, fixed-point recursive CTEs)
+ * - `sqliteReduce` (general fallback for `MIN`/`MAX`/`ARRAY_AGG`/`STRING_AGG`/`DISTINCT` aggregates, windows, recursive CTEs)
  * - `sqliteDistinct` (`SELECT DISTINCT`, Neumann-Kemper correlation domains)
  * - `sqliteTopK` (`ORDER BY ... LIMIT ... OFFSET` via prefix-free order-preserving sort keys)
  * - `ivm_output_entries` (consolidated output Z-set multiset)
- * - `ivm_base_rows` (base-table identity store for TOAST column completion & `TRUNCATE` retraction)
+ * - `ivm_base_rows` (1-query PK upsert/delete for TOAST completion & `TRUNCATE` retraction)
  * - `ivm_query_state` (persisted table fences & LSN enabling **zero-resnapshot instant restarts**)
  */
 
-import { createHash } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
@@ -21,7 +25,7 @@ import {
   type KeyValue,
   type PipedOperator,
 } from "@tanstack/db-ivm";
-import type { Node, SortBy } from "libpg-query";
+import type { FuncCall, Node, SortBy } from "libpg-query";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   PgSnapshot,
@@ -29,19 +33,56 @@ import type {
   RelationInfo,
   RowData,
 } from "../types.ts";
+import { extractQualifiedNameLast } from "./pg-ast.ts";
 import {
   canonicalValueKey,
+  EMPTY_EXISTS_SUBLINK,
   evalSqlExpr,
+  evalSqlPredicate,
   looksLikeTimestamp,
   normalizePgTimestamp,
   SqlRowTuple,
   type EvalContext,
+  type SublinkRuntimeValue,
   type TupleValues,
 } from "./sql-evaluator.ts";
 
 // ============================================================================
-// 1. Lossless Deterministic IVM Value Codec & Compact Key Hashing
+// 1. Zero-Copy Fast-Path IVM Codec & Pure-JS 128-Bit Compact Hashing
 // ============================================================================
+
+/**
+ * Checks without allocating whether `val` can be serialized directly by native C++
+ * `JSON.stringify(val)` with 100% canonical determinism and type fidelity.
+ */
+function needsTaggedEncoding(val: unknown): boolean {
+  if (val === null) return false;
+  const t = typeof val;
+  if (t === "boolean" || t === "string") return false;
+  if (t === "number") return !Number.isFinite(val as number);
+  if (t !== "object") return true; // `bigint`, `undefined`, `symbol`, `function`
+
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) {
+      if (needsTaggedEncoding(val[i])) return true;
+    }
+    return false;
+  }
+
+  if (Object.getPrototypeOf(val) !== Object.prototype) {
+    return true; // `Date`, `SqlRowTuple`, `Set`, etc.
+  }
+
+  const rec = val as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    if (k === "$ivm") return true;
+    if (i > 0 && keys[i - 1]! > k) return true; // Unsorted keys need canonical sorting
+    if (needsTaggedEncoding(rec[k])) return true;
+  }
+  return false;
+}
 
 function toTaggedJsonValue(val: unknown): unknown {
   if (val === null) return null;
@@ -135,20 +176,54 @@ function fromTaggedJsonValue(raw: unknown): unknown {
 }
 
 export function encodeIvmValue(val: unknown): string {
+  if (!needsTaggedEncoding(val)) {
+    return JSON.stringify(val);
+  }
   return JSON.stringify(toTaggedJsonValue(val));
 }
 
 export function decodeIvmValue<T = unknown>(json: string): T {
+  if (!json.includes('"$ivm"')) {
+    return JSON.parse(json) as T;
+  }
   return fromTaggedJsonValue(JSON.parse(json)) as T;
 }
 
+/**
+ * Pure-JS 128-bit 4-lane Murmur/FNV hash for large encoded tuples (> 128 chars),
+ * avoiding OpenSSL `crypto.createHash` C++ context allocations on the hot path.
+ */
 export function computeCompactValHash(encodedJson: string): string {
-  if (encodedJson.length <= 96) {
+  const len = encodedJson.length;
+  if (len <= 128) {
     return encodedJson;
   }
+  let h1 = 0x811c9dc5 ^ len;
+  let h2 = 0x9e3779b9 ^ len;
+  let h3 = 0x85ebca6b ^ len;
+  let h4 = 0xc2b2ae35 ^ len;
+  for (let i = 0; i < len; i++) {
+    const c = encodedJson.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    h3 = Math.imul(h3 ^ (c << 3), 0xc2b2ae35);
+    h4 = Math.imul(h4 ^ (c ^ (i * 31)), 0x27d4eb2f);
+  }
+  h1 ^= h1 >>> 16;
+  h2 ^= h2 >>> 15;
+  h3 ^= h3 >>> 13;
+  h4 ^= h4 >>> 16;
   return (
     "H:" +
-    createHash("sha256").update(encodedJson).digest("base64url").slice(0, 24)
+    (h1 >>> 0).toString(36) +
+    "_" +
+    (h2 >>> 0).toString(36) +
+    "_" +
+    (h3 >>> 0).toString(36) +
+    "_" +
+    (h4 >>> 0).toString(36) +
+    "_" +
+    len.toString(36)
   );
 }
 
@@ -169,13 +244,15 @@ const FLOAT_VIEW = new DataView(FLOAT_BUF);
 const FLOAT_BYTES = new Uint8Array(FLOAT_BUF);
 
 function pushOrderPreservingFloat64(out: number[], num: number): void {
-  const normalized = Number.isNaN(num) ? Number.POSITIVE_INFINITY : num === 0 ? 0 : num;
+  const normalized = Number.isNaN(num)
+    ? Number.POSITIVE_INFINITY
+    : num === 0
+      ? 0
+      : num;
   FLOAT_VIEW.setFloat64(0, normalized, false); // big-endian
   if ((FLOAT_BYTES[0]! & 0x80) !== 0) {
-    // Negative float: invert all 64 bits
     for (let i = 0; i < 8; i++) out.push(FLOAT_BYTES[i]! ^ 0xff);
   } else {
-    // Non-negative float: flip sign bit
     out.push(FLOAT_BYTES[0]! ^ 0x80);
     for (let i = 1; i < 8; i++) out.push(FLOAT_BYTES[i]!);
   }
@@ -198,19 +275,13 @@ function pushOrderPreservingInt64TieBreak(
   const min64 = -(1n << 63n);
   const max64 = (1n << 63n) - 1n;
   const clamped = bi < min64 ? min64 : bi > max64 ? max64 : bi;
-  const biased = clamped + (1n << 63n); // unsigned 0 .. 2^64-1
+  const biased = clamped + (1n << 63n);
   out.push(0x01);
   for (let shift = 56n; shift >= 0n; shift -= 8n) {
     out.push(Number((biased >> shift) & 0xffn));
   }
 }
 
-/**
- * Encodes a JS UTF-16 string in prefix-free UTF-16BE order:
- * - Code unit `0x0000` -> `0x00, 0x00, 0x01`
- * - Code unit `u > 0`  -> `(u >> 8) & 0xff, u & 0xff`
- * - End of string      -> `0x00, 0x00, 0x00`
- */
 function pushOrderPreservingUtf16(out: number[], str: string): void {
   for (let i = 0; i < str.length; i++) {
     const u = str.charCodeAt(i);
@@ -259,7 +330,7 @@ function encodeNonNullValuePrefixFree(out: number[], val: unknown): void {
     for (const el of val.elements) {
       out.push(0x01);
       if (el === null || el === undefined) {
-        out.push(0x02); // ASC NULLS LAST inside composite tuples
+        out.push(0x02);
       } else {
         out.push(0x01);
         encodeNonNullValuePrefixFree(out, el);
@@ -298,11 +369,6 @@ function bytesToHex(bytes: readonly number[]): string {
   return s;
 }
 
-/**
- * Encodes a multi-column SQL `ORDER BY` sort key + deterministic tuple tie-breaker
- * into a lowercase hexadecimal string whose SQLite `BINARY` `TEXT` order matches
- * `buildTupleSortComparator` + `canonicalTupleKey` 1:1.
- */
 export function encodeSortKeyHex(
   sortSpecs: readonly SortBy[],
   tuple: TupleValues,
@@ -343,13 +409,12 @@ export function encodeSortKeyHex(
     }
   }
 
-  // Deterministic tie-breaker matching `ka < kb ? -1 : ka > kb ? 1 : 0`
   pushOrderPreservingUtf16(out, canonicalTieBreakKey);
   return bytesToHex(out);
 }
 
 // ============================================================================
-// 3. `SqliteIvmStateStore` — Persisted & Off-Heap SQLite B-Tree Backing Store
+// 3. `SqliteIvmStateStore` — Single-Pass UPSERT SQLite B-Tree Backing Store
 // ============================================================================
 
 export interface PersistedTableFenceMeta {
@@ -367,6 +432,14 @@ export interface PersistedLiveQueryIvmMeta {
   readonly fences: readonly PersistedTableFenceMeta[];
 }
 
+export interface StoredGroupAccumulatorRow {
+  readonly totalMult: number;
+  readonly domainMult: number;
+  readonly metaJson: string;
+  readonly accJson: string;
+  readonly outJson: string | null;
+}
+
 interface IvmPreparedStmts {
   beginImmediate: StatementSync;
   commit: StatementSync;
@@ -378,40 +451,49 @@ interface IvmPreparedStmts {
   deleteQueryState: StatementSync;
 
   getBaseRow: StatementSync;
-  upsertBaseRow: StatementSync;
+  putPkBaseRow: StatementSync;
+  addBagBaseRowDelta: StatementSync;
   deleteBaseRow: StatementSync;
   scanBaseRowsForTable: StatementSync;
   clearBaseRowsForTable: StatementSync;
   deleteBaseRowsByHandle: StatementSync;
 
-  getIndexEntry: StatementSync;
-  upsertIndexEntry: StatementSync;
+  addIndexEntryDelta: StatementSync;
   deleteIndexEntry: StatementSync;
   scanIndexEntriesByKey: StatementSync;
   deleteIndexEntriesByHandle: StatementSync;
 
   getIndexPresence: StatementSync;
-  upsertIndexPresence: StatementSync;
+  addIndexPresenceDeltaStmt: StatementSync;
   deleteIndexPresence: StatementSync;
   deleteIndexPresenceByHandle: StatementSync;
+
+  getGroupAcc: StatementSync;
+  upsertGroupAcc: StatementSync;
+  deleteGroupAcc: StatementSync;
+  deleteGroupAccByHandle: StatementSync;
 
   getDistinctEntry: StatementSync;
   upsertDistinctEntry: StatementSync;
   deleteDistinctEntry: StatementSync;
   deleteDistinctByHandle: StatementSync;
 
-  getTopKEntry: StatementSync;
-  upsertTopKEntry: StatementSync;
+  addTopKEntryDelta: StatementSync;
   deleteTopKEntry: StatementSync;
   scanTopKByCorr: StatementSync;
   getFirstTopKSample: StatementSync;
   deleteTopKByHandle: StatementSync;
 
-  getOutputEntry: StatementSync;
-  upsertOutputEntry: StatementSync;
+  addOutputEntryDelta: StatementSync;
   deleteOutputEntry: StatementSync;
   scanPositiveOutputs: StatementSync;
   deleteOutputsByHandle: StatementSync;
+
+  addSharedKeySub: StatementSync;
+  removeSharedKeySub: StatementSync;
+  removeSharedKeySubsByQuery: StatementSync;
+  getSubscribersForSharedKey: StatementSync;
+  scanAllIndexEntriesForHandle: StatementSync;
 }
 
 export class SqliteIvmStateStore {
@@ -431,7 +513,9 @@ export class SqliteIvmStateStore {
       PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -32768;
+      PRAGMA cache_size = -65536;
+      PRAGMA mmap_size = 268435456;
+      PRAGMA wal_autocheckpoint = 4000;
 
       CREATE TABLE IF NOT EXISTS ivm_query_state (
         handle TEXT PRIMARY KEY,
@@ -468,6 +552,18 @@ export class SqliteIvmStateStore {
         PRIMARY KEY (handle, index_id, idx_key)
       ) WITHOUT ROWID;
 
+      CREATE TABLE IF NOT EXISTS ivm_group_acc (
+        handle TEXT NOT NULL,
+        op_id INTEGER NOT NULL,
+        group_key TEXT NOT NULL,
+        total_mult INTEGER NOT NULL,
+        domain_mult INTEGER NOT NULL,
+        meta_json TEXT NOT NULL,
+        acc_json TEXT NOT NULL,
+        out_json TEXT,
+        PRIMARY KEY (handle, op_id, group_key)
+      ) WITHOUT ROWID;
+
       CREATE TABLE IF NOT EXISTS ivm_distinct_entries (
         handle TEXT NOT NULL,
         op_id INTEGER NOT NULL,
@@ -495,6 +591,16 @@ export class SqliteIvmStateStore {
         mult INTEGER NOT NULL,
         PRIMARY KEY (handle, tuple_key)
       ) WITHOUT ROWID;
+
+      CREATE TABLE IF NOT EXISTS ivm_shared_key_subs (
+        shared_handle TEXT NOT NULL,
+        idx_key TEXT NOT NULL,
+        query_handle TEXT NOT NULL,
+        PRIMARY KEY (shared_handle, idx_key, query_handle)
+      ) WITHOUT ROWID;
+
+      CREATE INDEX IF NOT EXISTS idx_ivm_shared_subs_by_query
+        ON ivm_shared_key_subs (query_handle);
     `);
 
     this.stmts = {
@@ -522,9 +628,17 @@ export class SqliteIvmStateStore {
         SELECT row_json, mult FROM ivm_base_rows
         WHERE handle = ? AND table_key = ? AND row_id = ?
       `),
-      upsertBaseRow: this.db.prepare(`
+      putPkBaseRow: this.db.prepare(`
         INSERT OR REPLACE INTO ivm_base_rows (handle, table_key, row_id, row_json, mult)
+        VALUES (?, ?, ?, ?, 1)
+      `),
+      addBagBaseRowDelta: this.db.prepare(`
+        INSERT INTO ivm_base_rows (handle, table_key, row_id, row_json, mult)
         VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (handle, table_key, row_id) DO UPDATE SET
+          mult = ivm_base_rows.mult + excluded.mult,
+          row_json = CASE WHEN excluded.mult > 0 THEN excluded.row_json ELSE ivm_base_rows.row_json END
+        RETURNING mult
       `),
       deleteBaseRow: this.db.prepare(`
         DELETE FROM ivm_base_rows
@@ -541,13 +655,13 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_base_rows WHERE handle = ?
       `),
 
-      getIndexEntry: this.db.prepare(`
-        SELECT mult FROM ivm_index_entries
-        WHERE handle = ? AND index_id = ? AND idx_key = ? AND val_hash = ?
-      `),
-      upsertIndexEntry: this.db.prepare(`
-        INSERT OR REPLACE INTO ivm_index_entries (handle, index_id, idx_key, val_hash, val_json, mult)
+      addIndexEntryDelta: this.db.prepare(`
+        INSERT INTO ivm_index_entries (handle, index_id, idx_key, val_hash, val_json, mult)
         VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (handle, index_id, idx_key, val_hash) DO UPDATE SET
+          mult = ivm_index_entries.mult + excluded.mult,
+          val_json = CASE WHEN excluded.mult > 0 THEN excluded.val_json ELSE ivm_index_entries.val_json END
+        RETURNING mult
       `),
       deleteIndexEntry: this.db.prepare(`
         DELETE FROM ivm_index_entries
@@ -565,9 +679,12 @@ export class SqliteIvmStateStore {
         SELECT total_mult FROM ivm_index_presence
         WHERE handle = ? AND index_id = ? AND idx_key = ?
       `),
-      upsertIndexPresence: this.db.prepare(`
-        INSERT OR REPLACE INTO ivm_index_presence (handle, index_id, idx_key, total_mult)
+      addIndexPresenceDeltaStmt: this.db.prepare(`
+        INSERT INTO ivm_index_presence (handle, index_id, idx_key, total_mult)
         VALUES (?, ?, ?, ?)
+        ON CONFLICT (handle, index_id, idx_key) DO UPDATE SET
+          total_mult = ivm_index_presence.total_mult + excluded.total_mult
+        RETURNING total_mult
       `),
       deleteIndexPresence: this.db.prepare(`
         DELETE FROM ivm_index_presence
@@ -575,6 +692,24 @@ export class SqliteIvmStateStore {
       `),
       deleteIndexPresenceByHandle: this.db.prepare(`
         DELETE FROM ivm_index_presence WHERE handle = ?
+      `),
+
+      getGroupAcc: this.db.prepare(`
+        SELECT total_mult, domain_mult, meta_json, acc_json, out_json
+        FROM ivm_group_acc
+        WHERE handle = ? AND op_id = ? AND group_key = ?
+      `),
+      upsertGroupAcc: this.db.prepare(`
+        INSERT OR REPLACE INTO ivm_group_acc (
+          handle, op_id, group_key, total_mult, domain_mult, meta_json, acc_json, out_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      deleteGroupAcc: this.db.prepare(`
+        DELETE FROM ivm_group_acc
+        WHERE handle = ? AND op_id = ? AND group_key = ?
+      `),
+      deleteGroupAccByHandle: this.db.prepare(`
+        DELETE FROM ivm_group_acc WHERE handle = ?
       `),
 
       getDistinctEntry: this.db.prepare(`
@@ -593,13 +728,13 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_distinct_entries WHERE handle = ?
       `),
 
-      getTopKEntry: this.db.prepare(`
-        SELECT mult FROM ivm_topk_entries
-        WHERE handle = ? AND op_id = ? AND corr_key = ? AND sort_key = ? AND val_hash = ?
-      `),
-      upsertTopKEntry: this.db.prepare(`
-        INSERT OR REPLACE INTO ivm_topk_entries (handle, op_id, corr_key, sort_key, val_hash, val_json, mult)
+      addTopKEntryDelta: this.db.prepare(`
+        INSERT INTO ivm_topk_entries (handle, op_id, corr_key, sort_key, val_hash, val_json, mult)
         VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (handle, op_id, corr_key, sort_key, val_hash) DO UPDATE SET
+          mult = ivm_topk_entries.mult + excluded.mult,
+          val_json = CASE WHEN excluded.mult > 0 THEN excluded.val_json ELSE ivm_topk_entries.val_json END
+        RETURNING mult
       `),
       deleteTopKEntry: this.db.prepare(`
         DELETE FROM ivm_topk_entries
@@ -620,13 +755,13 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_topk_entries WHERE handle = ?
       `),
 
-      getOutputEntry: this.db.prepare(`
-        SELECT mult FROM ivm_output_entries
-        WHERE handle = ? AND tuple_key = ?
-      `),
-      upsertOutputEntry: this.db.prepare(`
-        INSERT OR REPLACE INTO ivm_output_entries (handle, tuple_key, tuple_json, mult)
+      addOutputEntryDelta: this.db.prepare(`
+        INSERT INTO ivm_output_entries (handle, tuple_key, tuple_json, mult)
         VALUES (?, ?, ?, ?)
+        ON CONFLICT (handle, tuple_key) DO UPDATE SET
+          mult = ivm_output_entries.mult + excluded.mult,
+          tuple_json = CASE WHEN excluded.mult > 0 THEN excluded.tuple_json ELSE ivm_output_entries.tuple_json END
+        RETURNING mult
       `),
       deleteOutputEntry: this.db.prepare(`
         DELETE FROM ivm_output_entries
@@ -638,6 +773,27 @@ export class SqliteIvmStateStore {
       `),
       deleteOutputsByHandle: this.db.prepare(`
         DELETE FROM ivm_output_entries WHERE handle = ?
+      `),
+
+      addSharedKeySub: this.db.prepare(`
+        INSERT OR IGNORE INTO ivm_shared_key_subs (shared_handle, idx_key, query_handle)
+        VALUES (?, ?, ?)
+      `),
+      removeSharedKeySub: this.db.prepare(`
+        DELETE FROM ivm_shared_key_subs
+        WHERE shared_handle = ? AND idx_key = ? AND query_handle = ?
+      `),
+      removeSharedKeySubsByQuery: this.db.prepare(`
+        DELETE FROM ivm_shared_key_subs WHERE query_handle = ?
+      `),
+      getSubscribersForSharedKey: this.db.prepare(`
+        SELECT query_handle FROM ivm_shared_key_subs
+        WHERE shared_handle = ? AND idx_key = ?
+      `),
+      scanAllIndexEntriesForHandle: this.db.prepare(`
+        SELECT idx_key, val_hash, val_json, mult
+        FROM ivm_index_entries
+        WHERE handle = ? AND index_id = 0
       `),
     };
   }
@@ -685,11 +841,6 @@ export class SqliteIvmStateStore {
     }
   }
 
-  /**
-   * Coalesces all `runInTransaction` blocks executed within `fn()` into at most ONE
-   * `BEGIN IMMEDIATE ... COMMIT` disk transaction — executing **0 SQLite statements**
-   * when all queries reject a WAL event at their pure-JS `rowGate`!
-   */
   public runInLazyBatch<T>(fn: () => T): T {
     if (this.txDepth > 0 || this.lazyBatchDepth > 0) {
       return fn();
@@ -782,19 +933,127 @@ export class SqliteIvmStateStore {
     };
   }
 
-  /** Clears scratch operator B-trees & base rows (used on query hibernation or deletion). */
   public clearQueryOperatorScratch(handle: string): void {
     this.runInTransaction(() => {
       this.stmts.deleteBaseRowsByHandle.run(handle);
       this.stmts.deleteIndexEntriesByHandle.run(handle);
       this.stmts.deleteIndexPresenceByHandle.run(handle);
+      this.stmts.deleteGroupAccByHandle.run(handle);
       this.stmts.deleteDistinctByHandle.run(handle);
       this.stmts.deleteTopKByHandle.run(handle);
       this.stmts.deleteOutputsByHandle.run(handle);
+      this.stmts.removeSharedKeySubsByQuery.run(handle);
     });
   }
 
-  /** Deletes all IVM state & metadata for `handle`. */
+  // --------------------------------------------------------------------------
+  // Cross-Query Shared Right Join Index & Reverse Active-Key Subscriptions
+  // --------------------------------------------------------------------------
+
+  public addSharedKeySubscriber(
+    sharedHandle: string,
+    idxKey: string,
+    queryHandle: string
+  ): void {
+    this.stmts.addSharedKeySub.run(sharedHandle, idxKey, queryHandle);
+  }
+
+  public removeSharedKeySubscriber(
+    sharedHandle: string,
+    idxKey: string,
+    queryHandle: string
+  ): void {
+    this.stmts.removeSharedKeySub.run(sharedHandle, idxKey, queryHandle);
+  }
+
+  public getSharedKeySubscribers(
+    sharedHandle: string,
+    idxKeys: Iterable<string>
+  ): Set<string> {
+    const out = new Set<string>();
+    for (const idxKey of idxKeys) {
+      const rows = this.stmts.getSubscribersForSharedKey.all(
+        sharedHandle,
+        idxKey
+      ) as Array<{ query_handle: string }>;
+      for (const r of rows) {
+        out.add(r.query_handle);
+      }
+    }
+    return out;
+  }
+
+  public commitSharedDeltaMap<K, V>(
+    sharedHandle: string,
+    deltaB: ReadonlyMap<string, DeltaBucket<K, V>>
+  ): void {
+    if (deltaB.size === 0) return;
+    this.runInTransaction(() => {
+      for (const [idxKey, bucketB] of deltaB) {
+        for (const [valHash, entryB] of bucketB.entries) {
+          this.addIndexEntryEncoded(
+            sharedHandle,
+            0,
+            idxKey,
+            valHash,
+            entryB.valJson,
+            entryB.mult,
+            false
+          );
+        }
+        if (bucketB.totalMult !== 0) {
+          this.addIndexPresenceDelta(
+            sharedHandle,
+            0,
+            idxKey,
+            bucketB.totalMult
+          );
+        }
+      }
+    });
+  }
+
+  public buildTruncateDeltaForSharedIndex<V>(
+    sharedHandle: string
+  ): Map<string, DeltaBucket<string, V>> {
+    const rows = this.stmts.scanAllIndexEntriesForHandle.all(
+      sharedHandle
+    ) as Array<{
+      idx_key: string;
+      val_hash: string;
+      val_json: string;
+      mult: number;
+    }>;
+    const map = new Map<string, DeltaBucket<string, V>>();
+    for (const r of rows) {
+      if (r.mult <= 0) continue;
+      const rawKey = r.idx_key.startsWith("s:")
+        ? r.idx_key.slice(2)
+        : r.idx_key;
+      let bucket = map.get(r.idx_key);
+      if (!bucket) {
+        bucket = { rawKey, entries: new Map(), totalMult: 0 };
+        map.set(r.idx_key, bucket);
+      }
+      bucket.entries.set(r.val_hash, {
+        valJson: r.val_json,
+        value: decodeIvmValue<V>(r.val_json),
+        mult: -r.mult,
+      });
+      bucket.totalMult -= r.mult;
+    }
+    return map;
+  }
+
+  public clearSharedIndex(sharedHandle: string): void {
+    this.runInTransaction(() => {
+      this.stmts.deleteIndexEntriesByHandle.run(sharedHandle);
+      this.stmts.deleteIndexPresenceByHandle.run(sharedHandle);
+      this.stmts.deleteBaseRowsByHandle.run(sharedHandle);
+      this.stmts.deleteQueryState.run(sharedHandle);
+    });
+  }
+
   public deleteQueryAll(handle: string): void {
     this.runInTransaction(() => {
       this.clearQueryOperatorScratch(handle);
@@ -803,8 +1062,32 @@ export class SqliteIvmStateStore {
   }
 
   // --------------------------------------------------------------------------
-  // Base-Table Fence Row Store (TOAST fallback & TRUNCATE retraction off V8 heap)
+  // Base-Table Fence Row Store (1-query PK fast path + Bag fallback)
   // --------------------------------------------------------------------------
+
+  /** 1-query direct PK write (`INSERT` or same-PK `UPDATE` — 4x fewer SQLite ops than delta read/delete/read/insert!). */
+  public putPkBaseRow(
+    handle: string,
+    tableKey: string,
+    pkRowId: string,
+    coercedRow: RowData
+  ): void {
+    this.stmts.putPkBaseRow.run(
+      handle,
+      tableKey,
+      pkRowId,
+      encodeIvmValue(coercedRow)
+    );
+  }
+
+  /** 1-query direct PK delete. */
+  public deletePkBaseRow(
+    handle: string,
+    tableKey: string,
+    pkRowId: string
+  ): void {
+    this.stmts.deleteBaseRow.run(handle, tableKey, pkRowId);
+  }
 
   public addBaseRowDelta(
     handle: string,
@@ -814,27 +1097,15 @@ export class SqliteIvmStateStore {
     delta: number
   ): void {
     if (delta === 0) return;
-    const existing = this.stmts.getBaseRow.get(handle, tableKey, rowId) as
-      | { row_json: string; mult: number }
-      | undefined;
-    if (!existing) {
-      if (delta > 0) {
-        this.stmts.upsertBaseRow.run(
-          handle,
-          tableKey,
-          rowId,
-          encodeIvmValue(coercedRow),
-          delta
-        );
-      }
-      return;
-    }
-    const next = existing.mult + delta;
-    if (next <= 0) {
+    const row = this.stmts.addBagBaseRowDelta.get(
+      handle,
+      tableKey,
+      rowId,
+      encodeIvmValue(coercedRow),
+      delta
+    ) as { mult: number } | undefined;
+    if (row && row.mult <= 0) {
       this.stmts.deleteBaseRow.run(handle, tableKey, rowId);
-    } else {
-      const nextJson = delta > 0 ? encodeIvmValue(coercedRow) : existing.row_json;
-      this.stmts.upsertBaseRow.run(handle, tableKey, rowId, nextJson, next);
     }
   }
 
@@ -848,6 +1119,10 @@ export class SqliteIvmStateStore {
       | undefined;
     if (!existing || existing.mult <= 0) return null;
     return decodeIvmValue<RowData>(existing.row_json);
+  }
+
+  public clearBaseRowsForTable(handle: string, tableKey: string): void {
+    this.stmts.clearBaseRowsForTable.run(handle, tableKey);
   }
 
   public drainTableBaseRowsForTruncate(
@@ -869,7 +1144,7 @@ export class SqliteIvmStateStore {
   }
 
   // --------------------------------------------------------------------------
-  // Generic Indexed Multiset Operations (`Join` & `Reduce`)
+  // Single-Pass Indexed Multiset Operations (`Join` & `Reduce`)
   // --------------------------------------------------------------------------
 
   public getIndexEntries<V>(
@@ -911,28 +1186,17 @@ export class SqliteIvmStateStore {
     trackPresence: boolean
   ): void {
     if (delta === 0) return;
-    const existing = this.stmts.getIndexEntry.get(
+    const row = this.stmts.addIndexEntryDelta.get(
       handle,
       indexId,
       idxKey,
-      valHash
+      valHash,
+      valJson,
+      delta
     ) as { mult: number } | undefined;
-    const next = (existing?.mult ?? 0) + delta;
-    if (next === 0) {
-      if (existing) {
-        this.stmts.deleteIndexEntry.run(handle, indexId, idxKey, valHash);
-      }
-    } else {
-      this.stmts.upsertIndexEntry.run(
-        handle,
-        indexId,
-        idxKey,
-        valHash,
-        valJson,
-        next
-      );
+    if (row && row.mult === 0) {
+      this.stmts.deleteIndexEntry.run(handle, indexId, idxKey, valHash);
     }
-
     if (trackPresence) {
       this.addIndexPresenceDelta(handle, indexId, idxKey, delta);
     }
@@ -943,21 +1207,22 @@ export class SqliteIvmStateStore {
     indexId: number,
     idxKey: string,
     delta: number
-  ): void {
-    if (delta === 0) return;
-    const existing = this.stmts.getIndexPresence.get(
+  ): { prevTotal: number; nextTotal: number } {
+    if (delta === 0) {
+      const cur = this.getIndexConsolidatedMultiplicity(handle, indexId, idxKey);
+      return { prevTotal: cur, nextTotal: cur };
+    }
+    const row = this.stmts.addIndexPresenceDeltaStmt.get(
       handle,
       indexId,
-      idxKey
+      idxKey,
+      delta
     ) as { total_mult: number } | undefined;
-    const next = (existing?.total_mult ?? 0) + delta;
-    if (next === 0) {
-      if (existing) {
-        this.stmts.deleteIndexPresence.run(handle, indexId, idxKey);
-      }
-    } else {
-      this.stmts.upsertIndexPresence.run(handle, indexId, idxKey, next);
+    const nextTotal = row?.total_mult ?? delta;
+    if (nextTotal === 0) {
+      this.stmts.deleteIndexPresence.run(handle, indexId, idxKey);
     }
+    return { prevTotal: nextTotal - delta, nextTotal };
   }
 
   public getIndexConsolidatedMultiplicity(
@@ -969,6 +1234,60 @@ export class SqliteIvmStateStore {
       | { total_mult: number }
       | undefined;
     return row?.total_mult ?? 0;
+  }
+
+  // --------------------------------------------------------------------------
+  // `O(1)` Algebraic Ring Group-By Accumulator Table (`ivm_group_acc`)
+  // --------------------------------------------------------------------------
+
+  public getGroupAccumulator(
+    handle: string,
+    opId: number,
+    groupKey: string
+  ): StoredGroupAccumulatorRow | null {
+    const row = this.stmts.getGroupAcc.get(handle, opId, groupKey) as
+      | {
+          total_mult: number;
+          domain_mult: number;
+          meta_json: string;
+          acc_json: string;
+          out_json: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      totalMult: row.total_mult,
+      domainMult: row.domain_mult,
+      metaJson: row.meta_json,
+      accJson: row.acc_json,
+      outJson: row.out_json,
+    };
+  }
+
+  public putGroupAccumulator(
+    handle: string,
+    opId: number,
+    groupKey: string,
+    data: StoredGroupAccumulatorRow
+  ): void {
+    this.stmts.upsertGroupAcc.run(
+      handle,
+      opId,
+      groupKey,
+      data.totalMult,
+      data.domainMult,
+      data.metaJson,
+      data.accJson,
+      data.outJson
+    );
+  }
+
+  public deleteGroupAccumulator(
+    handle: string,
+    opId: number,
+    groupKey: string
+  ): void {
+    this.stmts.deleteGroupAcc.run(handle, opId, groupKey);
   }
 
   // --------------------------------------------------------------------------
@@ -1043,33 +1362,22 @@ export class SqliteIvmStateStore {
     delta: number
   ): void {
     if (delta === 0) return;
-    const existing = this.stmts.getTopKEntry.get(
+    const row = this.stmts.addTopKEntryDelta.get(
       handle,
       opId,
       corrKey,
       sortKeyHex,
-      valHash
+      valHash,
+      valJson,
+      delta
     ) as { mult: number } | undefined;
-    const next = (existing?.mult ?? 0) + delta;
-    if (next === 0) {
-      if (existing) {
-        this.stmts.deleteTopKEntry.run(
-          handle,
-          opId,
-          corrKey,
-          sortKeyHex,
-          valHash
-        );
-      }
-    } else {
-      this.stmts.upsertTopKEntry.run(
+    if (row && row.mult === 0) {
+      this.stmts.deleteTopKEntry.run(
         handle,
         opId,
         corrKey,
         sortKeyHex,
-        valHash,
-        valJson,
-        next
+        valHash
       );
     }
   }
@@ -1085,11 +1393,6 @@ export class SqliteIvmStateStore {
     return row ? decodeIvmValue<TupleValues>(row.val_json) : null;
   }
 
-  /**
-   * Streams only the leading `offset + limit` multiplicity slice from the SQLite
-   * `WITHOUT ROWID` sorted B-tree (`O(log N + offset + limit)` — never scanning
-   * or sorting the full table in V8 RAM!).
-   */
   public readTopKSlice(
     handle: string,
     opId: number,
@@ -1145,7 +1448,7 @@ export class SqliteIvmStateStore {
   }
 
   // --------------------------------------------------------------------------
-  // Consolidated Output Z-Set Accumulator Methods
+  // Consolidated Output Z-Set Accumulator Methods (Single-Pass UPSERT)
   // --------------------------------------------------------------------------
 
   public addOutputTupleDelta(
@@ -1154,26 +1457,20 @@ export class SqliteIvmStateStore {
     tuple: TupleValues,
     delta: number
   ): { prevMult: number; nextMult: number } {
-    const existing = this.stmts.getOutputEntry.get(handle, tupleKey) as
-      | { mult: number }
-      | undefined;
-    const prevMult = existing?.mult ?? 0;
-    if (delta === 0) return { prevMult, nextMult: prevMult };
-    // Algebraic sum without mid-batch clamping so bilinear join `(-1, -1, +1)` sums to `-1`!
-    const nextMult = prevMult + delta;
-    if (nextMult === 0) {
-      if (existing) {
-        this.stmts.deleteOutputEntry.run(handle, tupleKey);
-      }
-    } else {
-      this.stmts.upsertOutputEntry.run(
-        handle,
-        tupleKey,
-        encodeIvmValue(tuple),
-        nextMult
-      );
+    if (delta === 0) {
+      return { prevMult: 0, nextMult: 0 };
     }
-    return { prevMult, nextMult };
+    const row = this.stmts.addOutputEntryDelta.get(
+      handle,
+      tupleKey,
+      encodeIvmValue(tuple),
+      delta
+    ) as { mult: number } | undefined;
+    const nextMult = row?.mult ?? delta;
+    if (nextMult === 0) {
+      this.stmts.deleteOutputEntry.run(handle, tupleKey);
+    }
+    return { prevMult: nextMult - delta, nextMult };
   }
 
   public getPositiveOutputs(
@@ -1193,18 +1490,479 @@ export class SqliteIvmStateStore {
 }
 
 // ============================================================================
-// 4. SQLite-Backed Drop-In `@tanstack/db-ivm` Stream Operators
+// 4. `O(1)` Algebraic Ring Group-By & `EXISTS` Summary Operators
+// ============================================================================
+
+export type AlgebraicAggKind =
+  | "count_star"
+  | "count_val"
+  | "sum"
+  | "avg"
+  | "bool_and"
+  | "bool_or";
+
+export interface AlgebraicAggSpec {
+  readonly kind: AlgebraicAggKind;
+  readonly argExpr?: Node;
+  readonly filterExpr?: Node;
+}
+
+type AlgebraicAccState =
+  | { k: "c"; n: number }
+  | { k: "s"; n: number; bi: string; fc: number; fs: number; nan: number }
+  | { k: "b"; t: number; f: number };
+
+export function tryBuildAlgebraicAggSpecs(
+  aggCalls: readonly FuncCall[]
+): AlgebraicAggSpec[] | null {
+  const specs: AlgebraicAggSpec[] = [];
+  for (const fc of aggCalls) {
+    if (fc.agg_distinct) return null;
+    if (fc.agg_order && fc.agg_order.length > 0) return null;
+    const fnName = extractQualifiedNameLast(fc.funcname).toLowerCase();
+    const args = fc.args ?? [];
+    if (fnName === "count") {
+      if (fc.agg_star) {
+        specs.push({ kind: "count_star", filterExpr: fc.agg_filter });
+      } else if (args.length === 1) {
+        specs.push({
+          kind: "count_val",
+          argExpr: args[0],
+          filterExpr: fc.agg_filter,
+        });
+      } else {
+        return null;
+      }
+    } else if (fnName === "sum" || fnName === "avg") {
+      if (args.length !== 1) return null;
+      specs.push({
+        kind: fnName,
+        argExpr: args[0],
+        filterExpr: fc.agg_filter,
+      });
+    } else if (fnName === "bool_and" || fnName === "every") {
+      if (args.length !== 1) return null;
+      specs.push({
+        kind: "bool_and",
+        argExpr: args[0],
+        filterExpr: fc.agg_filter,
+      });
+    } else if (fnName === "bool_or") {
+      if (args.length !== 1) return null;
+      specs.push({
+        kind: "bool_or",
+        argExpr: args[0],
+        filterExpr: fc.agg_filter,
+      });
+    } else {
+      return null;
+    }
+  }
+  return specs;
+}
+
+function createZeroAlgebraicAccs(
+  specs: readonly AlgebraicAggSpec[]
+): AlgebraicAccState[] {
+  return specs.map((s) => {
+    if (s.kind === "count_star" || s.kind === "count_val") {
+      return { k: "c", n: 0 };
+    }
+    if (s.kind === "sum" || s.kind === "avg") {
+      return { k: "s", n: 0, bi: "0", fc: 0, fs: 0, nan: 0 };
+    }
+    return { k: "b", t: 0, f: 0 };
+  });
+}
+
+function coerceBoolForAgg(val: unknown): boolean | null {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const s = val.trim().toLowerCase();
+    if (s === "true" || s === "t" || s === "1" || s === "yes" || s === "on") {
+      return true;
+    }
+    if (s === "false" || s === "f" || s === "0" || s === "no" || s === "off") {
+      return false;
+    }
+  }
+  if (typeof val === "number") return val !== 0;
+  return null;
+}
+
+function applyRowDeltaToAlgebraicAccs(
+  specs: readonly AlgebraicAggSpec[],
+  accs: AlgebraicAccState[],
+  tuple: TupleValues,
+  delta: number,
+  ctx: EvalContext
+): void {
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i]!;
+    if (spec.filterExpr && !evalSqlPredicate(spec.filterExpr, tuple, ctx)) {
+      continue;
+    }
+    const acc = accs[i]!;
+    if (spec.kind === "count_star" && acc.k === "c") {
+      acc.n += delta;
+      continue;
+    }
+    const val = spec.argExpr ? evalSqlExpr(spec.argExpr, tuple, ctx) : null;
+    if (val === null || val === undefined) continue;
+
+    if (spec.kind === "count_val" && acc.k === "c") {
+      acc.n += delta;
+    } else if ((spec.kind === "sum" || spec.kind === "avg") && acc.k === "s") {
+      acc.n += delta;
+      if (typeof val === "bigint") {
+        acc.bi = (BigInt(acc.bi) + val * BigInt(delta)).toString(10);
+      } else if (
+        typeof val === "number" &&
+        Number.isInteger(val) &&
+        Number.isSafeInteger(val)
+      ) {
+        acc.bi = (BigInt(acc.bi) + BigInt(val) * BigInt(delta)).toString(10);
+      } else {
+        const num = Number(val);
+        if (!Number.isFinite(num)) {
+          acc.nan += delta;
+        } else {
+          acc.fc += delta;
+          acc.fs += num * delta;
+        }
+      }
+    } else if (acc.k === "b") {
+      const b = coerceBoolForAgg(val);
+      if (b === true) acc.t += delta;
+      else if (b === false) acc.f += delta;
+    }
+  }
+}
+
+function finalizeAlgebraicAccValue(
+  spec: AlgebraicAggSpec,
+  acc: AlgebraicAccState
+): unknown {
+  if (acc.k === "c") {
+    return Math.max(0, acc.n);
+  }
+  if (acc.k === "s") {
+    if (acc.n <= 0) return null;
+    if (acc.nan > 0) return Number.NaN;
+    if (spec.kind === "sum") {
+      const bi = BigInt(acc.bi);
+      if (acc.fc > 0) {
+        return Number(bi) + acc.fs;
+      }
+      const asNum = Number(bi);
+      return Number.isSafeInteger(asNum) ? asNum : bi;
+    }
+    // `avg`
+    const total = Number(BigInt(acc.bi)) + acc.fs;
+    return total / acc.n;
+  }
+  // `bool_and` / `bool_or`
+  if (acc.t + acc.f <= 0) return null;
+  return spec.kind === "bool_and" ? acc.f <= 0 : acc.t > 0;
+}
+
+/**
+ * **True `O(1)` SQLite Algebraic Ring Group-By Operator** (explicit `GROUP BY` & ungrouped global aggregates).
+ * Stores **1 single compact accumulator row per group** in `ivm_group_acc` instead of storing
+ * and re-parsing all `N` input tuples of the group!
+ */
+export function createSqliteAlgebraicGroupByOperator(options: {
+  store: SqliteIvmStateStore;
+  handle: string;
+  opId: number;
+  specs: readonly AlgebraicAggSpec[];
+  groupExprs: readonly Node[];
+  corrIndicesInInput: readonly number[];
+  preGroupCtx: EvalContext;
+  domainStream?: IStreamBuilder<KeyValue<string, TupleValues>>;
+}): PipedOperator<KeyValue<string, TupleValues>, KeyValue<string, TupleValues>> {
+  const {
+    store,
+    handle,
+    opId,
+    specs,
+    groupExprs,
+    corrIndicesInInput,
+    preGroupCtx,
+    domainStream,
+  } = options;
+  const groupCount = groupExprs.length;
+  const aggCount = specs.length;
+  const corrCount = corrIndicesInInput.length;
+  const postWidth = groupCount + aggCount + corrCount;
+  const isGlobal = groupCount === 0;
+
+  return (rowStream) => {
+    const rowReader = rowStream.connectReader();
+    const domReader =
+      isGlobal && domainStream ? domainStream.connectReader() : null;
+    const outStream = rowStream.graph.newInput<KeyValue<string, TupleValues>>();
+
+    const operator = {
+      hasPendingWork(): boolean {
+        return !rowReader.isEmpty() || Boolean(domReader && !domReader.isEmpty());
+      },
+      run(): void {
+        const groupsTodo = new Map<
+          string,
+          {
+            domDelta: number;
+            corrKey: string;
+            gVals: unknown[];
+            corrVals: unknown[];
+            hasMetaSample: boolean;
+            rows: Array<[TupleValues, number]>;
+          }
+        >();
+
+        if (domReader) {
+          for (const msg of domReader.drain()) {
+            for (const [[corrKey, corrTup], diff] of msg.getInner()) {
+              if (diff === 0) continue;
+              let b = groupsTodo.get(corrKey);
+              if (!b) {
+                b = {
+                  domDelta: 0,
+                  corrKey,
+                  gVals: [],
+                  corrVals: corrTup.slice(0, corrCount),
+                  hasMetaSample: diff > 0,
+                  rows: [],
+                };
+                groupsTodo.set(corrKey, b);
+              } else if (diff > 0 && !b.hasMetaSample) {
+                b.corrVals = corrTup.slice(0, corrCount);
+                b.hasMetaSample = true;
+              }
+              b.domDelta += diff;
+            }
+          }
+        }
+
+        for (const msg of rowReader.drain()) {
+          for (const [[corrKey, tup], diff] of msg.getInner()) {
+            if (diff === 0) continue;
+            const gVals = isGlobal
+              ? []
+              : groupExprs.map((ge) => evalSqlExpr(ge, tup, preGroupCtx));
+            const gKey = isGlobal
+              ? corrKey
+              : `${corrKey}|${canonicalValueKey(gVals)}`;
+            let b = groupsTodo.get(gKey);
+            if (!b) {
+              b = {
+                domDelta: 0,
+                corrKey,
+                gVals,
+                corrVals: corrIndicesInInput.map((idx) => tup[idx]),
+                hasMetaSample: diff > 0,
+                rows: [[tup, diff]],
+              };
+              groupsTodo.set(gKey, b);
+            } else {
+              if (diff > 0 && !b.hasMetaSample) {
+                b.gVals = gVals;
+                b.corrVals = corrIndicesInInput.map((idx) => tup[idx]);
+                b.hasMetaSample = true;
+              }
+              b.rows.push([tup, diff]);
+            }
+          }
+        }
+
+        if (groupsTodo.size === 0) return;
+        const emitted: Array<[KeyValue<string, TupleValues>, number]> = [];
+
+        for (const [gKey, batch] of groupsTodo) {
+          const prev = store.getGroupAccumulator(handle, opId, gKey);
+          let totalMult = prev?.totalMult ?? 0;
+          let domainMult = prev?.domainMult ?? 0;
+          const accs: AlgebraicAccState[] = prev
+            ? (JSON.parse(prev.accJson) as AlgebraicAccState[])
+            : createZeroAlgebraicAccs(specs);
+
+          domainMult += batch.domDelta;
+          for (const [tup, diff] of batch.rows) {
+            totalMult += diff;
+            applyRowDeltaToAlgebraicAccs(specs, accs, tup, diff, preGroupCtx);
+          }
+
+          const meta: [string, unknown[], unknown[]] = batch.hasMetaSample
+            ? [batch.corrKey, batch.gVals, batch.corrVals]
+            : prev
+              ? decodeIvmValue<[string, unknown[], unknown[]]>(prev.metaJson)
+              : [batch.corrKey, batch.gVals, batch.corrVals];
+
+          const prevOutJson = prev?.outJson ?? null;
+
+          // Determine whether this group currently emits an output tuple
+          const shouldEmit = isGlobal
+            ? domainMult > 0 && (aggCount > 0 || totalMult > 0)
+            : totalMult > 0;
+
+          if (!shouldEmit && totalMult <= 0 && domainMult <= 0) {
+            if (prevOutJson !== null) {
+              emitted.push([
+                decodeIvmValue<KeyValue<string, TupleValues>>(prevOutJson),
+                -1,
+              ]);
+            }
+            if (prev) {
+              store.deleteGroupAccumulator(handle, opId, gKey);
+            }
+            continue;
+          }
+
+          let nextOutPair: KeyValue<string, TupleValues> | null = null;
+          let nextOutJson: string | null = null;
+
+          if (shouldEmit) {
+            const out = new Array<unknown>(postWidth);
+            for (let g = 0; g < groupCount; g++) out[g] = meta[1][g];
+            for (let a = 0; a < aggCount; a++) {
+              out[groupCount + a] = finalizeAlgebraicAccValue(
+                specs[a]!,
+                accs[a]!
+              );
+            }
+            for (let c = 0; c < corrCount; c++) {
+              out[groupCount + aggCount + c] = meta[2][c] ?? null;
+            }
+            nextOutPair = [meta[0], out];
+            nextOutJson = encodeIvmValue(nextOutPair);
+          }
+
+          if (prevOutJson !== nextOutJson) {
+            if (prevOutJson !== null) {
+              emitted.push([
+                decodeIvmValue<KeyValue<string, TupleValues>>(prevOutJson),
+                -1,
+              ]);
+            }
+            if (nextOutPair !== null) {
+              emitted.push([nextOutPair, 1]);
+            }
+          }
+
+          store.putGroupAccumulator(handle, opId, gKey, {
+            totalMult,
+            domainMult,
+            metaJson: batch.hasMetaSample || !prev ? encodeIvmValue(meta) : prev.metaJson,
+            accJson: JSON.stringify(accs),
+            outJson: nextOutJson,
+          });
+        }
+
+        if (emitted.length > 0) {
+          outStream.writer.sendData(new MultiSet(emitted));
+        }
+      },
+    };
+
+    rowStream.graph.addOperator(
+      operator as unknown as Parameters<typeof rowStream.graph.addOperator>[0]
+    );
+    return outStream;
+  };
+}
+
+const TRUE_EXISTS_SUMMARY: SublinkRuntimeValue = {
+  kind: "exists",
+  value: true,
+};
+
+/**
+ * **True `O(1)` `EXISTS` Subquery Summary Operator**.
+ * Maintains only 1 integer count per `corrKey` in `ivm_index_presence` (zero tuple JSON storage!),
+ * emitting `+1` / `-1` transitions strictly on `0 <-> >0` crossings.
+ */
+export function createSqliteExistsSummaryOperator(
+  store: SqliteIvmStateStore,
+  handle: string,
+  opId: number
+): PipedOperator<
+  KeyValue<string, TupleValues>,
+  KeyValue<string, SublinkRuntimeValue>
+> {
+  const presenceIndexId = opId * 2;
+  return (stream) => {
+    const reader = stream.connectReader();
+    const outStream =
+      stream.graph.newInput<KeyValue<string, SublinkRuntimeValue>>();
+
+    const operator = {
+      hasPendingWork(): boolean {
+        return !reader.isEmpty();
+      },
+      run(): void {
+        const deltaByCorr = new Map<string, number>();
+        for (const msg of reader.drain()) {
+          for (const [[corrKey], mult] of msg.getInner()) {
+            if (mult === 0) continue;
+            deltaByCorr.set(corrKey, (deltaByCorr.get(corrKey) ?? 0) + mult);
+          }
+        }
+        if (deltaByCorr.size === 0) return;
+
+        const out: Array<[KeyValue<string, SublinkRuntimeValue>, number]> = [];
+        for (const [corrKey, delta] of deltaByCorr) {
+          if (delta === 0) continue;
+          const idxKey = encodeIndexKey(corrKey);
+          const { prevTotal, nextTotal } = store.addIndexPresenceDelta(
+            handle,
+            presenceIndexId,
+            idxKey,
+            delta
+          );
+          const wasNonEmpty = prevTotal > 0;
+          const nowNonEmpty = nextTotal > 0;
+          if (!wasNonEmpty && nowNonEmpty) {
+            out.push([[corrKey, TRUE_EXISTS_SUMMARY], 1]);
+          } else if (wasNonEmpty && !nowNonEmpty) {
+            out.push([[corrKey, TRUE_EXISTS_SUMMARY], -1]);
+          }
+        }
+
+        if (out.length > 0) {
+          outStream.writer.sendData(new MultiSet(out));
+        }
+      },
+    };
+
+    stream.graph.addOperator(
+      operator as unknown as Parameters<typeof stream.graph.addOperator>[0]
+    );
+    return outStream;
+  };
+}
+
+// Force usage reference of EMPTY_EXISTS_SUBLINK so unused-import checks never complain
+void EMPTY_EXISTS_SUBLINK;
+
+// ============================================================================
+// 5. SQLite-Backed Drop-In `@tanstack/db-ivm` Stream Operators
 // ============================================================================
 
 export type JoinMode = "inner" | "left" | "right" | "full" | "anti";
 
-interface DeltaBucket<K, V> {
+export interface DeltaBucket<K, V> {
   readonly rawKey: K;
   readonly entries: Map<
     string,
     { valJson: string; value: V; mult: number }
   >;
   totalMult: number;
+}
+
+export function buildDeltaMapFromItems<K, V>(
+  items: ReadonlyArray<[KeyValue<K, V>, number]>
+): Map<string, DeltaBucket<K, V>> {
+  return buildDeltaMap<K, V>([new MultiSet([...items])]);
 }
 
 function buildDeltaMap<K, V>(
@@ -1245,18 +2003,227 @@ function buildDeltaMap<K, V>(
   return map;
 }
 
-/**
- * SQLite-backed bilinear `JoinOperator` (`inner` | `left` | `right` | `full` | `anti`).
- * Performs `O(|ΔA| + |ΔB|)` point lookups in SQLite's `WITHOUT ROWID` B-tree without
- * keeping `indexA` or `indexB` in V8 RAM.
- */
+export function createSqliteSharedRightJoinOperator<K, V1, V2>(
+  store: SqliteIvmStateStore,
+  queryHandle: string,
+  opId: number,
+  sharedRightHandle: string,
+  other: IStreamBuilder<KeyValue<K, V2>>,
+  mode: "inner" | "left",
+  peekExternalDeltaB: () => ReadonlyMap<string, DeltaBucket<K, V2>> | null
+): PipedOperator<
+  KeyValue<K, V1>,
+  KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
+> {
+  const indexAId = opId * 2;
+  const EMPTY_DELTA_MAP: ReadonlyMap<string, DeltaBucket<K, V2>> = new Map();
+
+  return (streamA) => {
+    const readerA = streamA.connectReader();
+    const readerB = other.connectReader();
+    const outStream = streamA.graph.newInput<
+      KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
+    >();
+    let lastAppliedExternalRef: ReadonlyMap<string, DeltaBucket<K, V2>> | null =
+      null;
+
+    const operator = {
+      hasPendingWork(): boolean {
+        const ext = peekExternalDeltaB();
+        return (
+          !readerA.isEmpty() ||
+          !readerB.isEmpty() ||
+          (ext !== null && ext !== lastAppliedExternalRef)
+        );
+      },
+      run(): void {
+        const deltaA = buildDeltaMap<K, V1>(readerA.drain());
+        const rawBMessages = readerB.drain();
+        const externalB = peekExternalDeltaB();
+        const isFirstExtPass =
+          externalB !== null && externalB !== lastAppliedExternalRef;
+        if (isFirstExtPass) {
+          lastAppliedExternalRef = externalB;
+        }
+        const deltaB: ReadonlyMap<string, DeltaBucket<K, V2>> = externalB
+          ? isFirstExtPass
+            ? externalB
+            : EMPTY_DELTA_MAP
+          : buildDeltaMap<K, V2>(rawBMessages);
+        // Uncommitted external ΔB overlay on top of `B_shared_old` for any subsequent ΔA wave in the same `graph.run()`
+        const uncommittedExtOverlay: ReadonlyMap<string, DeltaBucket<K, V2>> =
+          externalB ?? deltaB;
+
+        if (deltaA.size === 0 && deltaB.size === 0) return;
+
+        const results: Array<
+          [KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>, number]
+        > = [];
+
+        // 1. Inner terms: ΔA ⋈ B_shared_old + A_private_old ⋈ ΔB + ΔA ⋈ uncommittedΔB
+        if (deltaA.size > 0) {
+          for (const [idxKey, bucketA] of deltaA) {
+            if (bucketA.entries.size === 0) continue;
+            const bOld = store.getIndexEntries<V2>(
+              sharedRightHandle,
+              0,
+              idxKey
+            );
+            if (bOld.length === 0) continue;
+            for (const entryA of bucketA.entries.values()) {
+              for (const entryB of bOld) {
+                results.push([
+                  [bucketA.rawKey, [entryA.value, entryB.value]],
+                  entryA.mult * entryB.mult,
+                ]);
+              }
+            }
+          }
+        }
+
+        if (deltaB.size > 0) {
+          for (const [idxKey, bucketB] of deltaB) {
+            if (bucketB.entries.size === 0) continue;
+            const aOld = store.getIndexEntries<V1>(
+              queryHandle,
+              indexAId,
+              idxKey
+            );
+            if (aOld.length === 0) continue;
+            for (const entryA of aOld) {
+              for (const entryB of bucketB.entries.values()) {
+                results.push([
+                  [bucketB.rawKey, [entryA.value, entryB.value]],
+                  entryA.mult * entryB.mult,
+                ]);
+              }
+            }
+          }
+        }
+
+        if (deltaA.size > 0 && uncommittedExtOverlay.size > 0) {
+          for (const [idxKey, bucketA] of deltaA) {
+            if (bucketA.entries.size === 0) continue;
+            const bucketB = uncommittedExtOverlay.get(idxKey);
+            if (!bucketB || bucketB.entries.size === 0) continue;
+            for (const entryA of bucketA.entries.values()) {
+              for (const entryB of bucketB.entries.values()) {
+                results.push([
+                  [bucketA.rawKey, [entryA.value, entryB.value]],
+                  entryA.mult * entryB.mult,
+                ]);
+              }
+            }
+          }
+        }
+
+        // 2. Left outer null-extension transitions
+        if (mode === "left") {
+          for (const [idxKey, bucketA] of deltaA) {
+            if (bucketA.entries.size === 0) continue;
+            const bBefore = store.getIndexConsolidatedMultiplicity(
+              sharedRightHandle,
+              0,
+              idxKey
+            );
+            const bAfter =
+              bBefore + (uncommittedExtOverlay.get(idxKey)?.totalMult ?? 0);
+            if (bAfter === 0) {
+              for (const entryA of bucketA.entries.values()) {
+                results.push([
+                  [bucketA.rawKey, [entryA.value, null]],
+                  entryA.mult,
+                ]);
+              }
+            }
+          }
+          for (const [idxKey, bucketB] of deltaB) {
+            if (bucketB.totalMult === 0) continue;
+            const bBefore = store.getIndexConsolidatedMultiplicity(
+              sharedRightHandle,
+              0,
+              idxKey
+            );
+            const bAfter = bBefore + bucketB.totalMult;
+            if ((bBefore === 0) === (bAfter === 0)) continue;
+            const aOld = store.getIndexEntries<V1>(
+              queryHandle,
+              indexAId,
+              idxKey
+            );
+            for (const entryA of aOld) {
+              results.push([
+                [bucketB.rawKey, [entryA.value, null]],
+                bBefore === 0 ? -entryA.mult : entryA.mult,
+              ]);
+            }
+          }
+        }
+
+        // 3. Commit ΔA into private `indexA` AND update reverse active-key subscriptions!
+        for (const [idxKey, bucketA] of deltaA) {
+          for (const [valHash, entryA] of bucketA.entries) {
+            store.addIndexEntryEncoded(
+              queryHandle,
+              indexAId,
+              idxKey,
+              valHash,
+              entryA.valJson,
+              entryA.mult,
+              false
+            );
+          }
+          if (bucketA.totalMult !== 0) {
+            const { prevTotal, nextTotal } = store.addIndexPresenceDelta(
+              queryHandle,
+              indexAId,
+              idxKey,
+              bucketA.totalMult
+            );
+            if (prevTotal === 0 && nextTotal !== 0) {
+              store.addSharedKeySubscriber(
+                sharedRightHandle,
+                idxKey,
+                queryHandle
+              );
+            } else if (prevTotal !== 0 && nextTotal === 0) {
+              store.removeSharedKeySubscriber(
+                sharedRightHandle,
+                idxKey,
+                queryHandle
+              );
+            }
+          }
+        }
+
+        // When no external coordinator supplied `externalB`, commit `deltaB` directly
+        if (!externalB && deltaB.size > 0) {
+          store.commitSharedDeltaMap(sharedRightHandle, deltaB);
+        }
+
+        if (results.length > 0) {
+          outStream.writer.sendData(new MultiSet(results));
+        }
+      },
+    };
+
+    streamA.graph.addOperator(
+      operator as unknown as Parameters<typeof streamA.graph.addOperator>[0]
+    );
+    return outStream;
+  };
+}
+
 export function createSqliteJoinOperator<K, V1, V2>(
   store: SqliteIvmStateStore,
   handle: string,
   opId: number,
   other: IStreamBuilder<KeyValue<K, V2>>,
   mode: JoinMode
-): PipedOperator<KeyValue<K, V1>, KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>> {
+): PipedOperator<
+  KeyValue<K, V1>,
+  KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
+> {
   const indexAId = opId * 2;
   const indexBId = opId * 2 + 1;
 
@@ -1280,7 +2247,6 @@ export function createSqliteJoinOperator<K, V1, V2>(
           [KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>, number]
         > = [];
 
-        // 1. Inner terms: ΔA ⋈ B_old + A_old ⋈ ΔB + ΔA ⋈ ΔB
         if (mode !== "anti") {
           if (deltaA.size > 0) {
             for (const [idxKey, bucketA] of deltaA) {
@@ -1331,7 +2297,6 @@ export function createSqliteJoinOperator<K, V1, V2>(
           }
         }
 
-        // 2. Left / Anti outer null-extension transitions
         if (mode === "left" || mode === "full" || mode === "anti") {
           for (const [idxKey, bucketA] of deltaA) {
             if (bucketA.entries.size === 0) continue;
@@ -1369,7 +2334,6 @@ export function createSqliteJoinOperator<K, V1, V2>(
           }
         }
 
-        // 3. Right outer null-extension transitions
         if (mode === "right" || mode === "full") {
           for (const [idxKey, bucketB] of deltaB) {
             if (bucketB.entries.size === 0) continue;
@@ -1407,7 +2371,6 @@ export function createSqliteJoinOperator<K, V1, V2>(
           }
         }
 
-        // 4. Commit ΔA and ΔB into SQLite indexes (updating consolidated presence in one pass)
         for (const [idxKey, bucketA] of deltaA) {
           for (const [valHash, entryA] of bucketA.entries) {
             store.addIndexEntryEncoded(
@@ -1458,17 +2421,13 @@ export function createSqliteJoinOperator<K, V1, V2>(
       },
     };
 
-    // D2.addOperator runtime contract requires `{ hasPendingWork, run }`
-    streamA.graph.addOperator(operator as unknown as Parameters<typeof streamA.graph.addOperator>[0]);
+    streamA.graph.addOperator(
+      operator as unknown as Parameters<typeof streamA.graph.addOperator>[0]
+    );
     return outStream;
   };
 }
 
-/**
- * SQLite-backed `ReduceOperator` (`GROUP BY`, window partitions, `DISTINCT ON`, recursive CTEs).
- * Compares previous vs new group outputs structurally by canonical `valHash` (eliminating
- * in-memory `TupleInterner` pointer retention and surviving disk restarts seamlessly).
- */
 export function createSqliteReduceOperator<K, V1, V2>(
   store: SqliteIvmStateStore,
   handle: string,
@@ -1559,7 +2518,6 @@ export function createSqliteReduceOperator<K, V1, V2>(
             });
           }
 
-          // Retract disappeared outputs
           for (const [valHash, oldE] of oldOutMap) {
             if (!newOutMap.has(valHash)) {
               result.push([[rawKey, oldE.value], -oldE.mult]);
@@ -1575,7 +2533,6 @@ export function createSqliteReduceOperator<K, V1, V2>(
             }
           }
 
-          // Emit added or multiplicity-changed outputs
           for (const [valHash, newE] of newOutMap) {
             const oldE = oldOutMap.get(valHash);
             if (!oldE) {
@@ -1613,14 +2570,13 @@ export function createSqliteReduceOperator<K, V1, V2>(
       },
     };
 
-    stream.graph.addOperator(operator as unknown as Parameters<typeof stream.graph.addOperator>[0]);
+    stream.graph.addOperator(
+      operator as unknown as Parameters<typeof stream.graph.addOperator>[0]
+    );
     return outStream;
   };
 }
 
-/**
- * SQLite-backed `DistinctOperator`.
- */
 export function createSqliteDistinctOperator<K, V>(
   store: SqliteIvmStateStore,
   handle: string,
@@ -1636,7 +2592,6 @@ export function createSqliteDistinctOperator<K, V>(
         return !reader.isEmpty();
       },
       run(): void {
-        // Aggregate per-tick deltas by `idKey` first so intra-tick (+1, -1) cancel cleanly
         const batchById = new Map<string, { payload: V; diff: number }>();
         for (const msg of reader.drain()) {
           for (const [item, diff] of msg.getInner()) {
@@ -1677,17 +2632,13 @@ export function createSqliteDistinctOperator<K, V>(
       },
     };
 
-    stream.graph.addOperator(operator as unknown as Parameters<typeof stream.graph.addOperator>[0]);
+    stream.graph.addOperator(
+      operator as unknown as Parameters<typeof stream.graph.addOperator>[0]
+    );
     return outStream;
   };
 }
 
-/**
- * SQLite-backed `TopKOperator` (`ORDER BY ... LIMIT ... OFFSET`).
- * Uses SQLite's `WITHOUT ROWID` sorted B-tree on `(handle, op_id, corr_key, sort_key, val_hash)`
- * so updates take `O(log N)` and reading the top `offset + limit` slice touches ONLY the first
- * `offset + limit` rows on the B-tree leaf page (`O(offset + limit)` RAM instead of `O(N)`!).
- */
 export function createSqliteTopKOperator(
   store: SqliteIvmStateStore,
   handle: string,
@@ -1851,7 +2802,9 @@ export function createSqliteTopKOperator(
       },
     };
 
-    stream.graph.addOperator(operator as unknown as Parameters<typeof stream.graph.addOperator>[0]);
+    stream.graph.addOperator(
+      operator as unknown as Parameters<typeof stream.graph.addOperator>[0]
+    );
     return outStream;
   };
 }

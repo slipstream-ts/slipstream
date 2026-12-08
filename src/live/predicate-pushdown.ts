@@ -58,12 +58,19 @@ import {
   type TupleValues,
 } from "./sql-evaluator.ts";
 
+export interface RawEqualityCandidate {
+  readonly column: string;
+  readonly rawValue: unknown;
+}
+
 export interface TablePushdownPredicate {
   readonly schema: string;
   readonly table: string;
   readonly tableKey: string;
   /** AST conjuncts (referencing only this table's columns, rewritten to table-local `ColumnRef`s). */
   readonly astConjuncts: readonly Node[];
+  /** Extracted `col = literal | $param` candidates for `O(1)` WAL equality partition routing in `LiveQueryManager`. */
+  readonly equalityCandidates: readonly RawEqualityCandidate[];
   /** Safe deparsed SQL `WHERE` clause (no `WHERE` keyword, column names double-quoted without table alias) when SQL-pushable. */
   readonly whereSql?: string;
   /** Re-indexed parameter map (`{ "1": val1, "2": val2 }`) matching `whereSql` placeholders. */
@@ -616,8 +623,13 @@ export function extractTablePushdownPredicates(options: {
 
     const sqlParts: string[] = [];
     const paramValues: unknown[] = [];
+    const equalityCandidates: RawEqualityCandidate[] = [];
 
     for (const conj of conjuncts) {
+      const eqCand = extractSingleColumnEqualityCandidate(conj, options.params);
+      if (eqCand) {
+        equalityCandidates.push(eqCand);
+      }
       const trialParams = [...paramValues];
       const sqlFrag = deparsePushableSqlExpr(conj, options.params, trialParams);
       if (sqlFrag !== null) {
@@ -649,6 +661,7 @@ export function extractTablePushdownPredicates(options: {
       table: binding.table,
       tableKey,
       astConjuncts: conjuncts,
+      equalityCandidates,
       whereSql,
       whereParams,
     });
@@ -715,6 +728,69 @@ function splitAndConjuncts(node: Node): Node[] {
     return out;
   }
   return [node];
+}
+
+function extractStaticScalarForEquality(
+  node: Node | undefined,
+  params: readonly unknown[]
+): { ok: true; value: unknown } | { ok: false } {
+  if (!node) return { ok: false };
+  if ("A_Const" in node && node.A_Const) {
+    return { ok: true, value: decodeAConst(node.A_Const) };
+  }
+  if ("ParamRef" in node && node.ParamRef) {
+    const num = node.ParamRef.number ?? 0;
+    if (num >= 1 && num <= params.length) {
+      return { ok: true, value: params[num - 1] };
+    }
+  }
+  return { ok: false };
+}
+
+function extractSimpleColumnName(node: Node | undefined): string | null {
+  if (!node || !("ColumnRef" in node) || !node.ColumnRef) return null;
+  const fields = node.ColumnRef.fields ?? [];
+  if (fields.length === 0) return null;
+  const last = fields[fields.length - 1];
+  if (!last || "A_Star" in last) return null;
+  return extractPgString(last) ?? null;
+}
+
+function extractSingleColumnEqualityCandidate(
+  conj: Node,
+  params: readonly unknown[]
+): RawEqualityCandidate | null {
+  if (!("A_Expr" in conj) || !conj.A_Expr) return null;
+  const ae: A_Expr = conj.A_Expr;
+  if ((ae.kind ?? "AEXPR_OP") !== "AEXPR_OP") return null;
+  if (extractQualifiedNameLast(ae.name) !== "=") return null;
+
+  const leftCol = extractSimpleColumnName(ae.lexpr);
+  const rightCol = extractSimpleColumnName(ae.rexpr);
+
+  let col: string | null = null;
+  let valRes: { ok: true; value: unknown } | { ok: false } = { ok: false };
+
+  if (leftCol && !rightCol) {
+    col = leftCol;
+    valRes = extractStaticScalarForEquality(ae.rexpr, params);
+  } else if (rightCol && !leftCol) {
+    col = rightCol;
+    valRes = extractStaticScalarForEquality(ae.lexpr, params);
+  }
+
+  if (!col || !valRes.ok) return null;
+  const raw = valRes.value;
+  if (raw === null || raw === undefined) return null;
+  if (
+    typeof raw !== "number" &&
+    typeof raw !== "bigint" &&
+    typeof raw !== "string" &&
+    typeof raw !== "boolean"
+  ) {
+    return null;
+  }
+  return { column: col, rawValue: raw };
 }
 
 function analyzeFromTreeForPushdown(

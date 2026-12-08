@@ -46,6 +46,7 @@ import type {
   ShapeLogMessage,
   ShapeSchema,
   TableSnapshot,
+  WalChange,
 } from "../types.ts";
 import type { WaitResult } from "../engine/shape-instance.ts";
 import { parseLiveSelectSync, type ParsedLiveSelect } from "./pg-ast.ts";
@@ -60,7 +61,9 @@ import {
   compileLiveSql,
   type CompiledColumnMeta,
   type CompiledLiveSqlCircuit,
+  type ExternalSharedDeltaMap,
   type IncrementalChangeOp,
+  type SharedRightTableDescriptor,
   type TableSchemaCatalog,
 } from "./sql-compiler.ts";
 import { canonicalValueKey } from "./sql-evaluator.ts";
@@ -81,6 +84,60 @@ export interface TableSnapshotMeta {
   readonly pgSnapshot?: PgSnapshot;
 }
 
+/**
+ * Per-transaction lazily coerced view of a `WalChange` shared across all subscribed
+ * `LiveQueryInstance`s so `coerceBaseRow` runs at most **once** per WAL row instead of `O(Q)` times!
+ */
+export interface PreCoercedChangeCache {
+  coercedNew?: RowData;
+  coercedOld?: RowData;
+  coercedKey?: RowData;
+}
+
+export function getCoercedNewRow(
+  change: Extract<WalChange, { kind: "insert" | "update" }>,
+  relation: RelationInfo,
+  cache?: PreCoercedChangeCache
+): RowData {
+  if (cache) {
+    if (!cache.coercedNew) {
+      cache.coercedNew = coerceBaseRow(change.newRow, relation);
+    }
+    return cache.coercedNew;
+  }
+  return coerceBaseRow(change.newRow, relation);
+}
+
+export function getCoercedOldRow(
+  change: Extract<WalChange, { kind: "update" | "delete" }>,
+  relation: RelationInfo,
+  cache?: PreCoercedChangeCache
+): RowData | null {
+  if (!change.oldRow) return null;
+  if (cache) {
+    if (!cache.coercedOld) {
+      cache.coercedOld = coerceBaseRow(change.oldRow, relation);
+    }
+    return cache.coercedOld;
+  }
+  return coerceBaseRow(change.oldRow, relation);
+}
+
+export function getCoercedKeyRow(
+  change: Extract<WalChange, { kind: "update" | "delete" }>,
+  relation: RelationInfo,
+  cache?: PreCoercedChangeCache
+): RowData | null {
+  if (!change.keyRow) return null;
+  if (cache) {
+    if (!cache.coercedKey) {
+      cache.coercedKey = coerceBaseRow(change.keyRow, relation);
+    }
+    return cache.coercedKey;
+  }
+  return coerceBaseRow(change.keyRow, relation);
+}
+
 interface TableFence {
   readonly tableKey: string;
   readonly relation: RelationInfo;
@@ -91,6 +148,10 @@ interface TableFence {
 }
 
 const STREAM_FLUSH_BATCH_SIZE = 2000;
+const EMPTY_SHARED_RIGHT_TABLES: ReadonlyMap<
+  string,
+  SharedRightTableDescriptor
+> = new Map();
 
 export class LiveQueryInstance {
   public readonly handle: string;
@@ -104,6 +165,7 @@ export class LiveQueryInstance {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
   private readonly ownsDefaultIvmStore: boolean;
+  private readonly enableSharedRightJoin: boolean;
   private readonly pushdownByTable: ReadonlyMap<string, TablePushdownPredicate>;
   private parsedSelect: ParsedLiveSelect | null = null;
 
@@ -145,6 +207,7 @@ export class LiveQueryInstance {
     baseTables: readonly QualifiedTable[];
     store: ShapeLogStore;
     ivmStore?: SqliteIvmStateStore;
+    enableSharedRightJoin?: boolean;
     parsedSelect?: ParsedLiveSelect;
     pushdownByTable?: ReadonlyMap<string, TablePushdownPredicate>;
     chunkBytesThreshold?: number;
@@ -163,6 +226,7 @@ export class LiveQueryInstance {
       this.ivmStore = new SqliteIvmStateStore(":memory:");
       this.ownsDefaultIvmStore = true;
     }
+    this.enableSharedRightJoin = Boolean(options.enableSharedRightJoin);
     this.parsedSelect = options.parsedSelect ?? null;
     this.pushdownByTable = options.pushdownByTable ?? new Map();
     this.chunkBytesThreshold = options.chunkBytesThreshold;
@@ -186,6 +250,37 @@ export class LiveQueryInstance {
 
   public getExecutionMode(): "stateless" | "dbsp" {
     return this.executionMode;
+  }
+
+  public getSharedRightTables(): ReadonlyMap<
+    string,
+    SharedRightTableDescriptor
+  > {
+    if (!this.enableSharedRightJoin || !this.circuit) {
+      return EMPTY_SHARED_RIGHT_TABLES;
+    }
+    return this.circuit.sharedRightTables;
+  }
+
+  public refreshTableFencesMeta(
+    metas: ReadonlyMap<string, TableSnapshotMeta>
+  ): void {
+    let maxLsn = 0n;
+    for (const [tKey, m] of metas) {
+      if (m.lsn > maxLsn) maxLsn = m.lsn;
+      const existing = this.tableFences.get(tKey);
+      if (existing) {
+        this.tableFences.set(tKey, {
+          ...existing,
+          relation: m.relation,
+          snapshotLsn: m.lsn,
+          pgSnapshot: m.pgSnapshot,
+        });
+      }
+    }
+    if (maxLsn > this.streamingMaxSnapLsn) {
+      this.streamingMaxSnapLsn = maxLsn;
+    }
   }
 
   public hasActiveWaiters(): boolean {
@@ -304,6 +399,8 @@ export class LiveQueryInstance {
           store: this.ivmStore,
           handle: this.handle,
           rehydrateExistingState: false,
+          enableSharedRightJoin: this.enableSharedRightJoin,
+          pushdowns: this.pushdownByTable,
         },
       });
       this.columns = this.circuit.columns;
@@ -435,13 +532,17 @@ export class LiveQueryInstance {
     // Stateful SQLite-backed DBSP batch ingestion
     const circuit = this.circuit;
     if (!circuit) return [];
+    if (this.enableSharedRightJoin && circuit.sharedRightTables.has(tableKey)) {
+      // Shared right join tables are populated directly under `sharedHandle` by `LiveQueryManager`!
+      return [];
+    }
 
     this.ivmStore.runInTransaction(() => {
       const gatedBatch: Array<[RowData, number]> = [];
       for (const rawRow of rawRows) {
         const coerced = coerceBaseRow(rawRow, fence.relation);
         if (fence.rowGate && !fence.rowGate(coerced)) continue;
-        this.recordBaseRowDelta(fence, coerced, 1);
+        this.putOrAddBaseRow(fence, coerced, 1);
         gatedBatch.push([coerced, 1]);
       }
       if (gatedBatch.length > 0) {
@@ -673,6 +774,8 @@ export class LiveQueryInstance {
           store: this.ivmStore,
           handle: this.handle,
           rehydrateExistingState: true,
+          enableSharedRightJoin: this.enableSharedRightJoin,
+          pushdowns: this.pushdownByTable,
         },
       });
       this.columns = this.circuit.columns;
@@ -887,7 +990,11 @@ export class LiveQueryInstance {
   // Real-Time PostgreSQL WAL Ingestion
   // ==========================================================================
 
-  public applyTransaction(tx: CommittedTransaction): void {
+  public applyTransaction(
+    tx: CommittedTransaction,
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>,
+    externalSharedDeltas?: ExternalSharedDeltaMap
+  ): void {
     if (!this.initialized || this.invalidated) return;
 
     if (tx.lsn > this.globalLastSeenLsn) {
@@ -918,21 +1025,36 @@ export class LiveQueryInstance {
     }
 
     if (this.executionMode === "stateless" && this.statelessPlan) {
-      this.applyStatelessLinearTransaction(tx, this.statelessPlan);
+      this.applyStatelessLinearTransaction(tx, this.statelessPlan, coercedCache);
       return;
     }
 
     if (!this.circuit) return;
     const circuit = this.circuit;
+    const sharedRightTables = this.enableSharedRightJoin
+      ? circuit.sharedRightTables
+      : EMPTY_SHARED_RIGHT_TABLES;
 
-    // Pre-gate pure JS fast check: skip opening any SQLite transaction or touching disk
-    // when every change in `tx.changes` is rejected by `fence.rowGate`!
-    const relevantChanges: typeof tx.changes = [];
+    let hasRelevantSharedDelta = false;
+    if (externalSharedDeltas && sharedRightTables.size > 0) {
+      for (const desc of sharedRightTables.values()) {
+        const extMap = externalSharedDeltas.get(desc.sharedHandle);
+        if (extMap && extMap.size > 0) {
+          hasRelevantSharedDelta = true;
+          break;
+        }
+      }
+    }
+
+    // Pre-gate pure JS fast check (reusing shared `coercedCache` so rows coerce once across all queries!)
+    const relevantChanges: WalChange[] = [];
     for (const change of tx.changes) {
       if (change.kind === "truncate") {
         if (
           change.relations.some((rel) => {
-            const fence = this.tableFences.get(`${rel.schema}.${rel.table}`);
+            const tKey = `${rel.schema}.${rel.table}`;
+            if (sharedRightTables.has(tKey)) return false;
+            const fence = this.tableFences.get(tKey);
             return Boolean(fence && this.shouldApplyTxToFence(tx, fence));
           })
         ) {
@@ -942,23 +1064,26 @@ export class LiveQueryInstance {
       }
 
       const rel = change.relation;
-      const fence = this.tableFences.get(`${rel.schema}.${rel.table}`);
+      const tKey = `${rel.schema}.${rel.table}`;
+      if (sharedRightTables.has(tKey)) continue;
+      const fence = this.tableFences.get(tKey);
       if (!fence || !this.shouldApplyTxToFence(tx, fence)) continue;
 
+      const cCache = coercedCache?.get(change);
       if (fence.rowGate) {
         if (change.kind === "insert") {
-          const coercedNew = coerceBaseRow(change.newRow, fence.relation);
+          const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
           if (!fence.rowGate(coercedNew)) continue;
         } else if (change.kind === "delete" && change.oldRow) {
-          const coercedOld = coerceBaseRow(change.oldRow, fence.relation);
+          const coercedOld = getCoercedOldRow(change, fence.relation, cCache)!;
           if (!fence.rowGate(coercedOld)) continue;
         } else if (
           change.kind === "update" &&
           change.oldRow &&
           change.unchangedToastColumns.size === 0
         ) {
-          const coercedOld = coerceBaseRow(change.oldRow, fence.relation);
-          const coercedNew = coerceBaseRow(change.newRow, fence.relation);
+          const coercedOld = getCoercedOldRow(change, fence.relation, cCache)!;
+          const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
           if (!fence.rowGate(coercedOld) && !fence.rowGate(coercedNew)) {
             continue;
           }
@@ -968,7 +1093,7 @@ export class LiveQueryInstance {
       relevantChanges.push(change);
     }
 
-    if (relevantChanges.length === 0) return;
+    if (relevantChanges.length === 0 && !hasRelevantSharedDelta) return;
 
     this.ivmStore.runInTransaction(() => {
       const deltasByTable = new Map<string, Array<[RowData, number]>>();
@@ -977,6 +1102,7 @@ export class LiveQueryInstance {
         if (change.kind === "truncate") {
           for (const rel of change.relations) {
             const tKey = `${rel.schema}.${rel.table}`;
+            if (sharedRightTables.has(tKey)) continue;
             const fence = this.tableFences.get(tKey);
             if (!fence || !this.shouldApplyTxToFence(tx, fence)) continue;
             const retractions = this.ivmStore.drainTableBaseRowsForTruncate(
@@ -995,25 +1121,26 @@ export class LiveQueryInstance {
         const tKey = `${rel.schema}.${rel.table}`;
         const fence = this.tableFences.get(tKey);
         if (!fence || !this.shouldApplyTxToFence(tx, fence)) continue;
+        const cCache = coercedCache?.get(change);
 
         if (change.kind === "insert") {
-          const coercedNew = coerceBaseRow(change.newRow, fence.relation);
+          const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
           if (fence.rowGate && !fence.rowGate(coercedNew)) continue;
-          this.recordBaseRowDelta(fence, coercedNew, 1);
+          this.putOrAddBaseRow(fence, coercedNew, 1);
           getOrCreateDeltaList(deltasByTable, tKey).push([coercedNew, 1]);
         } else if (change.kind === "delete") {
           const rawOld = change.oldRow ?? change.keyRow;
           if (!rawOld) continue;
           const { row: resolvedOld, wasStored } = change.oldRow
             ? {
-                row: coerceBaseRow(change.oldRow, fence.relation),
+                row: getCoercedOldRow(change, fence.relation, cCache)!,
                 wasStored: false,
               }
-            : this.resolveStoredOldRow(fence, rawOld);
+            : this.resolveStoredOldRow(fence, rawOld, cCache);
           if (!wasStored && fence.rowGate && !fence.rowGate(resolvedOld)) {
             continue;
           }
-          this.recordBaseRowDelta(fence, resolvedOld, -1);
+          this.removeOrSubtractBaseRow(fence, resolvedOld);
           getOrCreateDeltaList(deltasByTable, tKey).push([resolvedOld, -1]);
         } else if (change.kind === "update") {
           const rawOld = change.oldRow ?? change.keyRow;
@@ -1022,50 +1149,76 @@ export class LiveQueryInstance {
 
           if (rawOld) {
             if (change.oldRow && change.unchangedToastColumns.size === 0) {
-              resolvedOld = coerceBaseRow(change.oldRow, fence.relation);
+              resolvedOld = getCoercedOldRow(change, fence.relation, cCache)!;
               oldPassedGate = !fence.rowGate || fence.rowGate(resolvedOld);
             } else {
-              const res = this.resolveStoredOldRow(fence, rawOld);
+              const res = this.resolveStoredOldRow(fence, rawOld, cCache);
               resolvedOld = res.row;
               oldPassedGate =
                 res.wasStored || !fence.rowGate || fence.rowGate(resolvedOld);
             }
           }
 
-          let mergedRawNew = change.newRow;
+          let coercedNew: RowData;
           if (change.unchangedToastColumns.size > 0 && resolvedOld) {
-            mergedRawNew = { ...change.newRow };
+            const mergedRawNew: RowData = { ...change.newRow };
             for (const toastCol of change.unchangedToastColumns) {
               if (mergedRawNew[toastCol] === undefined) {
                 mergedRawNew[toastCol] = resolvedOld[toastCol];
               }
             }
+            coercedNew = coerceBaseRow(mergedRawNew, fence.relation);
+          } else {
+            coercedNew = getCoercedNewRow(change, fence.relation, cCache);
           }
 
-          const coercedNew = coerceBaseRow(mergedRawNew, fence.relation);
           const newPassedGate = !fence.rowGate || fence.rowGate(coercedNew);
 
           if (!oldPassedGate && !newPassedGate) {
-            continue; // Neither before nor after passes the pushed-down gate!
+            continue;
           }
 
           const list = getOrCreateDeltaList(deltasByTable, tKey);
-          if (oldPassedGate && resolvedOld) {
-            this.recordBaseRowDelta(fence, resolvedOld, -1);
+          if (fence.pkColumns.length > 0 && oldPassedGate && newPassedGate && resolvedOld) {
+            // Fast 1-query PK overwrite when PK did not change!
+            const oldId = this.computeBaseRowIdentity(fence, resolvedOld);
+            const newId = this.computeBaseRowIdentity(fence, coercedNew);
+            if (oldId === newId) {
+              this.ivmStore.putPkBaseRow(
+                this.handle,
+                fence.tableKey,
+                newId,
+                coercedNew
+              );
+            } else {
+              this.ivmStore.deletePkBaseRow(this.handle, fence.tableKey, oldId);
+              this.ivmStore.putPkBaseRow(
+                this.handle,
+                fence.tableKey,
+                newId,
+                coercedNew
+              );
+            }
             list.push([resolvedOld, -1]);
-          }
-          if (newPassedGate) {
-            this.recordBaseRowDelta(fence, coercedNew, 1);
             list.push([coercedNew, 1]);
+          } else {
+            if (oldPassedGate && resolvedOld) {
+              this.removeOrSubtractBaseRow(fence, resolvedOld);
+              list.push([resolvedOld, -1]);
+            }
+            if (newPassedGate) {
+              this.putOrAddBaseRow(fence, coercedNew, 1);
+              list.push([coercedNew, 1]);
+            }
           }
         }
       }
 
-      if (deltasByTable.size === 0) {
+      if (deltasByTable.size === 0 && !hasRelevantSharedDelta) {
         return;
       }
 
-      circuit.pushTableDeltas(deltasByTable);
+      circuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
       if (tx.lsn > 0n) {
         this.ivmStore.updateQueryLastAppliedLsn(
           this.handle,
@@ -1089,13 +1242,12 @@ export class LiveQueryInstance {
 
   private applyStatelessLinearTransaction(
     tx: CommittedTransaction,
-    plan: StatelessLinearPlan
+    plan: StatelessLinearPlan,
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>
   ): void {
     const fence = this.tableFences.get(plan.tableKey);
     if (!fence || !this.shouldApplyTxToFence(tx, fence)) return;
 
-    // Intra-transaction overlay over `this.store.getRowState` so multi-op transactions
-    // on the same PK (e.g. INSERT + UPDATE, or INSERT + DELETE) coalesce atomically!
     const beforeTxByKey = new Map<string, RowData | undefined>();
     const txOverlay = new Map<string, RowData | null>();
 
@@ -1140,17 +1292,19 @@ export class LiveQueryInstance {
       const rel = change.relation;
       if (`${rel.schema}.${rel.table}` !== plan.tableKey) continue;
       touchedTable = true;
+      const cCache = coercedCache?.get(change);
 
       if (change.kind === "insert") {
-        const coercedNew = coerceBaseRow(change.newRow, fence.relation);
+        const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
         const evaluated = plan.evaluateBaseRow(coercedNew);
         if (evaluated) {
           setEffectiveRow(evaluated.key, evaluated.row);
         }
       } else if (change.kind === "delete") {
-        const rawOld = change.oldRow ?? change.keyRow;
-        if (!rawOld) continue;
-        const coercedOld = coerceBaseRow(rawOld, fence.relation);
+        const coercedOld = change.oldRow
+          ? getCoercedOldRow(change, fence.relation, cCache)
+          : getCoercedKeyRow(change, fence.relation, cCache);
+        if (!coercedOld) continue;
         const oldKey = plan.computeKeyFromPartialBaseRow(coercedOld);
         if (!oldKey) continue;
         if (change.oldRow && !txOverlay.has(oldKey)) {
@@ -1161,28 +1315,27 @@ export class LiveQueryInstance {
         }
       } else if (change.kind === "update") {
         if (change.oldRow && change.unchangedToastColumns.size === 0) {
-          const coercedOld = coerceBaseRow(change.oldRow, fence.relation);
+          const coercedOld = getCoercedOldRow(change, fence.relation, cCache)!;
           const oldKey = plan.computeKeyFromPartialBaseRow(coercedOld);
           if (!oldKey || !txOverlay.has(oldKey)) {
             const oldEvaluated = plan.evaluateBaseRow(coercedOld);
-            const coercedNew = coerceBaseRow(change.newRow, fence.relation);
+            const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
             const newEvaluated = plan.evaluateBaseRow(coercedNew);
             if (!oldEvaluated && !newEvaluated) continue;
           }
         }
 
-        const rawOld = change.oldRow ?? change.keyRow;
-        const coercedOld = rawOld
-          ? coerceBaseRow(rawOld, fence.relation)
-          : null;
+        const coercedOld = change.oldRow
+          ? getCoercedOldRow(change, fence.relation, cCache)
+          : getCoercedKeyRow(change, fence.relation, cCache);
         const oldKey = coercedOld
           ? plan.computeKeyFromPartialBaseRow(coercedOld)
           : null;
         const prevEffective = oldKey ? getEffectiveRow(oldKey) : undefined;
 
-        let mergedRawNew = change.newRow;
+        let coercedNew: RowData;
         if (change.unchangedToastColumns.size > 0) {
-          mergedRawNew = { ...change.newRow };
+          const mergedRawNew: RowData = { ...change.newRow };
           for (const toastCol of change.unchangedToastColumns) {
             if (mergedRawNew[toastCol] === undefined) {
               if (change.oldRow && change.oldRow[toastCol] !== undefined) {
@@ -1192,9 +1345,11 @@ export class LiveQueryInstance {
               }
             }
           }
+          coercedNew = coerceBaseRow(mergedRawNew, fence.relation);
+        } else {
+          coercedNew = getCoercedNewRow(change, fence.relation, cCache);
         }
 
-        const coercedNew = coerceBaseRow(mergedRawNew, fence.relation);
         const newEvaluated = plan.evaluateBaseRow(coercedNew);
 
         if (oldKey && prevEffective !== undefined) {
@@ -1409,12 +1564,16 @@ export class LiveQueryInstance {
     return k;
   }
 
-  private recordBaseRowDelta(
+  private putOrAddBaseRow(
     fence: TableFence,
     coercedRow: RowData,
     delta: number
   ): void {
     const id = this.computeBaseRowIdentity(fence, coercedRow);
+    if (fence.pkColumns.length > 0 && delta === 1) {
+      this.ivmStore.putPkBaseRow(this.handle, fence.tableKey, id, coercedRow);
+      return;
+    }
     this.ivmStore.addBaseRowDelta(
       this.handle,
       fence.tableKey,
@@ -1424,11 +1583,33 @@ export class LiveQueryInstance {
     );
   }
 
+  private removeOrSubtractBaseRow(
+    fence: TableFence,
+    coercedRow: RowData
+  ): void {
+    const id = this.computeBaseRowIdentity(fence, coercedRow);
+    if (fence.pkColumns.length > 0) {
+      this.ivmStore.deletePkBaseRow(this.handle, fence.tableKey, id);
+      return;
+    }
+    this.ivmStore.addBaseRowDelta(
+      this.handle,
+      fence.tableKey,
+      id,
+      coercedRow,
+      -1
+    );
+  }
+
   private resolveStoredOldRow(
     fence: TableFence,
-    rawOld: RowData
+    rawOld: RowData,
+    cache?: PreCoercedChangeCache
   ): { row: RowData; wasStored: boolean } {
-    const coercedPartial = coerceBaseRow(rawOld, fence.relation);
+    const coercedPartial =
+      cache?.coercedOld ??
+      cache?.coercedKey ??
+      coerceBaseRow(rawOld, fence.relation);
     if (fence.pkColumns.length > 0) {
       const id = this.computeBaseRowIdentity(fence, coercedPartial);
       const stored = this.ivmStore.getBaseRow(this.handle, fence.tableKey, id);
@@ -1608,7 +1789,7 @@ export class LiveQueryInstance {
   }
 }
 
-function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
+export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
   const out: RowData = {};
   for (const col of relation.columns) {
     const val = raw[col.name];

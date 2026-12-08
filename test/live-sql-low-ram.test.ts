@@ -622,4 +622,449 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
       await server.stop();
     }
   });
+
+  it("maintains O(1) algebraic GROUP BY accumulators (COUNT, SUM, AVG, BOOL_AND, BOOL_OR, FILTER, BigInt & empty-table global aggregates)", async () => {
+    const ledgerRel: RelationInfo = {
+      oid: 8201,
+      schema: "public",
+      table: "ledger",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "org_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+        { name: "cents", typeOid: 20, typeName: "int8", typeMod: -1, isKey: false },
+        { name: "settled", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const initialRows: RowData[] = [
+      { id: 1, org_id: 10, cents: "100", settled: true },
+      { id: 2, org_id: 10, cents: "300", settled: false },
+    ];
+
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "ledger" ? ledgerRel : null;
+      },
+      async queryTableSnapshot() {
+        return { relation: ledgerRel, lsn: 10n, rows: initialRows };
+      },
+    };
+
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider,
+    });
+
+    try {
+      const groupedSql = `
+        SELECT
+          org_id,
+          COUNT(*) AS total_cnt,
+          COUNT(*) FILTER (WHERE settled) AS settled_cnt,
+          SUM(cents) AS sum_cents,
+          AVG(cents) AS avg_cents,
+          BOOL_AND(settled) AS all_settled,
+          BOOL_OR(settled) AS any_settled
+        FROM ledger
+        GROUP BY org_id
+        ORDER BY org_id ASC
+      `;
+
+      const globalSql = `
+        SELECT
+          COUNT(*) AS cnt,
+          COALESCE(SUM(cents), 0) AS total
+        FROM ledger
+        WHERE org_id = $1
+      `;
+
+      const { instance: grouped } = await manager.getOrCreateQuery({
+        sql: groupedSql,
+      });
+      // Empty-group ungrouped aggregate (`org_id = 99` initially has 0 rows -> must emit 1 row with `cnt = 0, total = 0`!)
+      const { instance: globalEmpty } = await manager.getOrCreateQuery({
+        sql: globalSql,
+        params: [99],
+      });
+
+      assert.deepEqual(grouped.getCurrentOrderedRows(), [
+        {
+          org_id: 10,
+          total_cnt: 2,
+          settled_cnt: 1,
+          sum_cents: 400,
+          avg_cents: 200,
+          all_settled: false,
+          any_settled: true,
+        },
+      ]);
+      assert.deepEqual(globalEmpty.getCurrentOrderedRows(), [
+        { cnt: 0, total: 0 },
+      ]);
+
+      // Update row 2 to settled=true and insert row 3 in org 99
+      await manager.applyTransaction({
+        xid: 21,
+        lsn: 21n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "update",
+            relation: ledgerRel,
+            oldRow: { id: 2, org_id: 10, cents: "300", settled: false },
+            keyRow: null,
+            newRow: { id: 2, org_id: 10, cents: "500", settled: true },
+            unchangedToastColumns: new Set(),
+          },
+          {
+            kind: "insert",
+            relation: ledgerRel,
+            newRow: { id: 3, org_id: 99, cents: "750", settled: true },
+          },
+        ],
+      });
+
+      assert.deepEqual(grouped.getCurrentOrderedRows(), [
+        {
+          org_id: 10,
+          total_cnt: 2,
+          settled_cnt: 2,
+          sum_cents: 600,
+          avg_cents: 300,
+          all_settled: true,
+          any_settled: true,
+        },
+        {
+          org_id: 99,
+          total_cnt: 1,
+          settled_cnt: 1,
+          sum_cents: 750,
+          avg_cents: 750,
+          all_settled: true,
+          any_settled: true,
+        },
+      ]);
+      assert.deepEqual(globalEmpty.getCurrentOrderedRows(), [
+        { cnt: 1, total: 750 },
+      ]);
+
+      // Delete row 3 from org 99: grouped removes org 99 completely, while global aggregate returns to `{ cnt: 0, total: 0 }`!
+      await manager.applyTransaction({
+        xid: 22,
+        lsn: 22n,
+        commitTimestampUs: 2000n,
+        changes: [
+          {
+            kind: "delete",
+            relation: ledgerRel,
+            oldRow: { id: 3, org_id: 99, cents: "750", settled: true },
+            keyRow: null,
+          },
+        ],
+      });
+
+      assert.deepEqual(grouped.getCurrentOrderedRows().length, 1);
+      assert.equal(grouped.getCurrentOrderedRows()[0]!.org_id, 10);
+      assert.deepEqual(globalEmpty.getCurrentOrderedRows(), [
+        { cnt: 0, total: 0 },
+      ]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("routes partitioned WAL updates in O(1) including cross-tenant UPDATE moves and REPLICA IDENTITY DEFAULT keyRow deletes", async () => {
+    const initialPosts: RowData[] = [
+      { id: 1, org_id: 10, title: "Ten-A", views: 5 },
+      { id: 2, org_id: 20, title: "Twenty-A", views: 8 },
+    ];
+
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "posts" ? postsRel : null;
+      },
+      async queryTableSnapshot() {
+        return { relation: postsRel, lsn: 10n, rows: initialPosts };
+      },
+    };
+
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider,
+    });
+
+    try {
+      const qSql = `SELECT org_id, COUNT(*) AS cnt, COALESCE(SUM(views), 0) AS v FROM posts WHERE org_id = $1 GROUP BY org_id`;
+      const { instance: q10 } = await manager.getOrCreateQuery({
+        sql: qSql,
+        params: [10],
+      });
+      const { instance: q20 } = await manager.getOrCreateQuery({
+        sql: qSql,
+        params: [20],
+      });
+
+      assert.deepEqual(q10.getCurrentOrderedRows(), [{ org_id: 10, cnt: 1, v: 5 }]);
+      assert.deepEqual(q20.getCurrentOrderedRows(), [{ org_id: 20, cnt: 1, v: 8 }]);
+
+      // 1. Move row id=1 from org_id=10 -> org_id=20 in a single UPDATE
+      await manager.applyTransaction({
+        xid: 31,
+        lsn: 31n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "update",
+            relation: postsRel,
+            oldRow: { id: 1, org_id: 10, title: "Ten-A", views: 5 },
+            keyRow: null,
+            newRow: { id: 1, org_id: 20, title: "Moved", views: 12 },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      assert.deepEqual(q10.getCurrentOrderedRows(), []);
+      assert.deepEqual(q20.getCurrentOrderedRows(), [{ org_id: 20, cnt: 2, v: 20 }]);
+
+      // 2. Delete row id=2 using `REPLICA IDENTITY DEFAULT` (`oldRow: null, keyRow: { id: 2 }`)
+      await manager.applyTransaction({
+        xid: 32,
+        lsn: 32n,
+        commitTimestampUs: 2000n,
+        changes: [
+          {
+            kind: "delete",
+            relation: postsRel,
+            oldRow: null,
+            keyRow: { id: 2 },
+          },
+        ],
+      });
+
+      assert.deepEqual(q20.getCurrentOrderedRows(), [{ org_id: 20, cnt: 1, v: 12 }]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("shares parameter-free right-hand equijoin B-trees across tenants (1 right-table snapshot, simultaneous ΔA⋈ΔB, TRUNCATE, and 0-resnapshot disk restart)", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "electric-ts-shared-join-")
+    );
+    const dbPath = path.join(tmpDir, "shapes.db");
+
+    const postsData: RowData[] = [
+      { id: 1, org_id: 1, title: "Org1-P1", views: 10 },
+      { id: 2, org_id: 2, title: "Org2-P2", views: 20 },
+      { id: 3, org_id: 3, title: "Org3-P3", views: 30 },
+    ];
+    const commentsData: RowData[] = [
+      { id: 101, post_id: 1, approved: true, points: 5 },
+      { id: 102, post_id: 1, approved: false, points: 99 },
+      { id: 103, post_id: 2, approved: true, points: 15 },
+    ];
+
+    let commentsSnapshotCount = 0;
+    let postsSnapshotCount = 0;
+
+    const makeProvider = (): SnapshotProvider => ({
+      async getRelationInfo(_s, t) {
+        if (t === "posts") return postsRel;
+        if (t === "comments") return commentsRel;
+        return null;
+      },
+      async queryTableSnapshot(def) {
+        if (def.table === "comments") {
+          commentsSnapshotCount++;
+          return { relation: commentsRel, lsn: 50n, rows: commentsData };
+        }
+        postsSnapshotCount++;
+        const orgParam =
+          def.params?.["1"] !== undefined ? Number(def.params["1"]) : null;
+        const filtered = orgParam
+          ? postsData.filter((p) => p.org_id === orgParam)
+          : postsData;
+        return { relation: postsRel, lsn: 50n, rows: filtered };
+      },
+    });
+
+    const tenantJoinSql = `
+      SELECT
+        p.id,
+        p.title,
+        COUNT(c.id) AS approved_cnt,
+        COALESCE(SUM(c.points), 0) AS pts
+      FROM posts p
+      LEFT JOIN comments c ON c.post_id = p.id AND c.approved = true
+      WHERE p.org_id = $1
+      GROUP BY p.id, p.title
+      ORDER BY p.id ASC
+    `;
+
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({
+      store: store1,
+      snapshotProvider: makeProvider(),
+    });
+
+    let h1 = "";
+    let h2 = "";
+    let h3 = "";
+
+    try {
+      const r1 = await manager1.getOrCreateQuery({
+        sql: tenantJoinSql,
+        params: [1],
+      });
+      const r2 = await manager1.getOrCreateQuery({
+        sql: tenantJoinSql,
+        params: [2],
+      });
+      const r3 = await manager1.getOrCreateQuery({
+        sql: tenantJoinSql,
+        params: [3],
+      });
+
+      h1 = r1.instance.handle;
+      h2 = r2.instance.handle;
+      h3 = r3.instance.handle;
+
+      assert.equal(r1.instance.getSharedRightTables().has("public.comments"), true);
+      // `comments` was snapshotted ONCE across all 3 tenant queries!
+      assert.equal(commentsSnapshotCount, 1);
+      assert.equal(postsSnapshotCount, 3);
+
+      assert.deepEqual(r1.instance.getCurrentOrderedRows(), [
+        { id: 1, title: "Org1-P1", approved_cnt: 1, pts: 5 },
+      ]);
+      assert.deepEqual(r2.instance.getCurrentOrderedRows(), [
+        { id: 2, title: "Org2-P2", approved_cnt: 1, pts: 15 },
+      ]);
+      assert.deepEqual(r3.instance.getCurrentOrderedRows(), [
+        { id: 3, title: "Org3-P3", approved_cnt: 0, pts: 0 },
+      ]);
+
+      // 1. Simultaneous ΔA (new post id=4 in org 2) + ΔB (approved comment for post id=4) in ONE WAL tx!
+      await manager1.applyTransaction({
+        xid: 51,
+        lsn: 51n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: postsRel,
+            newRow: { id: 4, org_id: 2, title: "Org2-P4", views: 1 },
+          },
+          {
+            kind: "insert",
+            relation: commentsRel,
+            newRow: { id: 104, post_id: 4, approved: true, points: 40 },
+          },
+        ],
+      });
+
+      assert.deepEqual(r2.instance.getCurrentOrderedRows(), [
+        { id: 2, title: "Org2-P2", approved_cnt: 1, pts: 15 },
+        { id: 4, title: "Org2-P4", approved_cnt: 1, pts: 40 },
+      ]);
+
+      // 2. Subsequent comment insert on post id=4 wakes org 2 via `ivm_shared_key_subs`!
+      await manager1.applyTransaction({
+        xid: 52,
+        lsn: 52n,
+        commitTimestampUs: 2000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: commentsRel,
+            newRow: { id: 105, post_id: 4, approved: true, points: 10 },
+          },
+        ],
+      });
+
+      assert.deepEqual(r2.instance.getCurrentOrderedRows(), [
+        { id: 2, title: "Org2-P2", approved_cnt: 1, pts: 15 },
+        { id: 4, title: "Org2-P4", approved_cnt: 2, pts: 50 },
+      ]);
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    // 3. Zero-resnapshot disk restart: 0 snapshot calls on restart, and shared right join + TRUNCATE continue seamlessly!
+    commentsSnapshotCount = 0;
+    postsSnapshotCount = 0;
+
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({
+      store: store2,
+      snapshotProvider: makeProvider(),
+    });
+
+    try {
+      await manager2.ensureRehydrated();
+      assert.equal(commentsSnapshotCount, 0);
+      assert.equal(postsSnapshotCount, 0);
+
+      const q1 = (
+        await manager2.getOrCreateQuery({
+          sql: tenantJoinSql,
+          params: [1],
+          handle: h1,
+        })
+      ).instance;
+      const q2 = (
+        await manager2.getOrCreateQuery({
+          sql: tenantJoinSql,
+          params: [2],
+          handle: h2,
+        })
+      ).instance;
+      const q3 = (
+        await manager2.getOrCreateQuery({
+          sql: tenantJoinSql,
+          params: [3],
+          handle: h3,
+        })
+      ).instance;
+
+      assert.equal(commentsSnapshotCount, 0);
+      assert.equal(postsSnapshotCount, 0);
+
+      // Atomic TRUNCATE comments + post-truncate INSERT for post id=3 in one transaction!
+      await manager2.applyTransaction({
+        xid: 60,
+        lsn: 60n,
+        commitTimestampUs: 3000n,
+        changes: [
+          {
+            kind: "truncate",
+            relations: [commentsRel],
+          },
+          {
+            kind: "insert",
+            relation: commentsRel,
+            newRow: { id: 201, post_id: 3, approved: true, points: 77 },
+          },
+        ],
+      });
+
+      assert.deepEqual(q1.getCurrentOrderedRows(), [
+        { id: 1, title: "Org1-P1", approved_cnt: 0, pts: 0 },
+      ]);
+      assert.deepEqual(q2.getCurrentOrderedRows(), [
+        { id: 2, title: "Org2-P2", approved_cnt: 0, pts: 0 },
+        { id: 4, title: "Org2-P4", approved_cnt: 0, pts: 0 },
+      ]);
+      assert.deepEqual(q3.getCurrentOrderedRows(), [
+        { id: 3, title: "Org3-P3", approved_cnt: 1, pts: 77 },
+      ]);
+    } finally {
+      manager2.close();
+      store2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
