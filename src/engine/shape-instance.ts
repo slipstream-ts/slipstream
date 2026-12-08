@@ -63,13 +63,28 @@ interface LiveWaiter {
 
 export interface SubqueryProjectionSubscriber {
   columns: string[];
-  lastSet: Set<string>;
+  byRowKey: Map<string, string>;
+  valueCounts: Map<string, number>;
+  activeSet: Set<string>;
+  lastNotifiedSet: Set<string>;
   onChange: (
     added: Set<string>,
     removed: Set<string>,
     txContext: { lsn: bigint; xid: number },
     currentSet: ReadonlySet<string>
   ) => void | Promise<void>;
+}
+
+function shallowArrayEquals<T>(
+  a: readonly T[] | undefined,
+  b: readonly T[] | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 export class ShapeInstance {
@@ -221,9 +236,24 @@ export class ShapeInstance {
     columns: string[],
     onChange: SubqueryProjectionSubscriber["onChange"]
   ): () => void {
+    const byRowKey = new Map<string, string>();
+    const valueCounts = new Map<string, number>();
+    const activeSet = new Set<string>();
+    const rows = this.store.getAllRowStates(this.handle);
+    for (const [rk, row] of rows) {
+      const tupleKey = encodeSubqueryTupleKey(columns.map((c) => row[c]));
+      byRowKey.set(rk, tupleKey);
+      const prev = valueCounts.get(tupleKey) ?? 0;
+      valueCounts.set(tupleKey, prev + 1);
+      if (prev === 0) activeSet.add(tupleKey);
+    }
+
     const sub: SubqueryProjectionSubscriber = {
       columns,
-      lastSet: this.computeProjectedValueSet(columns),
+      byRowKey,
+      valueCounts,
+      activeSet,
+      lastNotifiedSet: new Set(activeSet),
       onChange,
     };
     this.projectionSubscribers.add(sub);
@@ -232,24 +262,70 @@ export class ShapeInstance {
     };
   }
 
+  private applyRowMutationsToSubscribers(
+    rowMutations: RowStateMutation[]
+  ): void {
+    if (this.projectionSubscribers.size === 0 || rowMutations.length === 0) {
+      return;
+    }
+    for (const sub of this.projectionSubscribers) {
+      for (const mut of rowMutations) {
+        if (mut.kind === "upsert") {
+          const nextTuple = encodeSubqueryTupleKey(
+            sub.columns.map((c) => mut.row[c])
+          );
+          const prevTuple = sub.byRowKey.get(mut.key);
+          if (prevTuple === nextTuple) continue;
+
+          if (prevTuple !== undefined) {
+            const c = (sub.valueCounts.get(prevTuple) ?? 1) - 1;
+            if (c <= 0) {
+              sub.valueCounts.delete(prevTuple);
+              sub.activeSet.delete(prevTuple);
+            } else {
+              sub.valueCounts.set(prevTuple, c);
+            }
+          }
+          sub.byRowKey.set(mut.key, nextTuple);
+          const nextCount = (sub.valueCounts.get(nextTuple) ?? 0) + 1;
+          sub.valueCounts.set(nextTuple, nextCount);
+          if (nextCount === 1) {
+            sub.activeSet.add(nextTuple);
+          }
+        } else {
+          const prevTuple = sub.byRowKey.get(mut.key);
+          if (prevTuple !== undefined) {
+            sub.byRowKey.delete(mut.key);
+            const c = (sub.valueCounts.get(prevTuple) ?? 1) - 1;
+            if (c <= 0) {
+              sub.valueCounts.delete(prevTuple);
+              sub.activeSet.delete(prevTuple);
+            } else {
+              sub.valueCounts.set(prevTuple, c);
+            }
+          }
+        }
+      }
+    }
+  }
+
   private async notifyProjectionSubscribers(txContext: {
     lsn: bigint;
     xid: number;
   }): Promise<void> {
     if (this.projectionSubscribers.size === 0) return;
     for (const sub of Array.from(this.projectionSubscribers)) {
-      const nextSet = this.computeProjectedValueSet(sub.columns);
       const added = new Set<string>();
       const removed = new Set<string>();
-      for (const v of nextSet) {
-        if (!sub.lastSet.has(v)) added.add(v);
+      for (const v of sub.activeSet) {
+        if (!sub.lastNotifiedSet.has(v)) added.add(v);
       }
-      for (const v of sub.lastSet) {
-        if (!nextSet.has(v)) removed.add(v);
+      for (const v of sub.lastNotifiedSet) {
+        if (!sub.activeSet.has(v)) removed.add(v);
       }
-      sub.lastSet = nextSet;
       if (added.size > 0 || removed.size > 0) {
-        await sub.onChange(added, removed, txContext, nextSet);
+        sub.lastNotifiedSet = new Set(sub.activeSet);
+        await sub.onChange(added, removed, txContext, sub.activeSet);
       }
     }
   }
@@ -374,6 +450,7 @@ export class ShapeInstance {
         rowMutations,
         batchLatest
       );
+      this.applyRowMutationsToSubscribers(rowMutations);
     }
   }
 
@@ -539,6 +616,9 @@ export class ShapeInstance {
 
     // Always use catalog-inspected `this.relation` for PK & type dimensions
     const rel = this.relation;
+    const relTuple = this.relationTuple;
+    const txIds = tx.xid ? [tx.xid] : [];
+    const txLsnStr = txOffset.toString(10);
 
     for (const change of changes) {
       if (change.kind === "truncate") {
@@ -566,9 +646,9 @@ export class ShapeInstance {
           value: this.projectRow(change.newRow),
           headers: {
             operation: "insert",
-            relation: [rel.schema, rel.table],
-            txids: tx.xid ? [tx.xid] : [],
-            lsn: txOffset.toString(10),
+            relation: relTuple,
+            txids: txIds,
+            lsn: txLsnStr,
             op_position: pos,
           },
           offset,
@@ -618,9 +698,9 @@ export class ShapeInstance {
           value: deleteValue,
           headers: {
             operation: "delete",
-            relation: [rel.schema, rel.table],
-            txids: tx.xid ? [tx.xid] : [],
-            lsn: txOffset.toString(10),
+            relation: relTuple,
+            txids: txIds,
+            lsn: txLsnStr,
             op_position: pos,
           },
           offset,
@@ -864,9 +944,11 @@ export class ShapeInstance {
               subqueryTagsChanged = true;
             }
             if (
-              JSON.stringify(oldMeta.tags) !== JSON.stringify(newMeta.tags) ||
-              JSON.stringify(oldMeta.activeConditions) !==
-                JSON.stringify(newMeta.activeConditions)
+              !shallowArrayEquals(oldMeta.tags, newMeta.tags) ||
+              !shallowArrayEquals(
+                oldMeta.activeConditions,
+                newMeta.activeConditions
+              )
             ) {
               subqueryTagsChanged = true;
             }
@@ -943,6 +1025,7 @@ export class ShapeInstance {
         rowMutations,
         this.latestOffset
       );
+      this.applyRowMutationsToSubscribers(rowMutations);
       if (entries.length > 0) {
         this.notifyChanges();
       }
@@ -1129,6 +1212,7 @@ export class ShapeInstance {
         rowMutations,
         this.latestOffset
       );
+      this.applyRowMutationsToSubscribers(rowMutations);
       if (entries.length > 0) {
         this.notifyChanges();
       }
@@ -1284,6 +1368,7 @@ export class ShapeInstance {
         rowMutations,
         this.latestOffset
       );
+      this.applyRowMutationsToSubscribers(rowMutations);
       if (entries.length > 0) {
         this.notifyChanges();
       }
@@ -1303,7 +1388,10 @@ export class ShapeInstance {
       subqueryValues: this.subqueryValues,
       depHandles: this.subqueryHandles,
     });
-    if (meta.tags.length > 0 || this.subqueryPlan.subqueryPositions.some((s) => !s.negated)) {
+    if (
+      meta.tags.length > 0 ||
+      this.subqueryPlan.positiveSubqueryPositions.length > 0
+    ) {
       msg.headers.tags = meta.tags;
     }
     if (meta.activeConditions) {
