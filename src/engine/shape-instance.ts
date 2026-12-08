@@ -1278,6 +1278,18 @@ export class ShapeInstance {
           subqueryValues: this.subqueryValues,
           depHandles: this.subqueryHandles,
         });
+        // The stored row may sit under another subquery value (it changed in Postgres
+        // and this move-in query saw it before, or instead of, its own WAL update).
+        // Tell the client which tags the row lost, or it keeps them and the row
+        // survives the move-out of the value it now belongs to.
+        const removedTags = computeRowSubqueryMetadata({
+          plan: this.subqueryPlan,
+          row: existing,
+          relation: this.relation,
+          params: this.definition.params,
+          subqueryValues: this.subqueryValues,
+          depHandles: this.subqueryHandles,
+        }).tags.filter((t) => !meta.tags.includes(t));
         const pos = opIdx++;
         const offset = formatOffset(txOffset, pos);
         const updMsg: ChangeMessage = {
@@ -1287,6 +1299,7 @@ export class ShapeInstance {
             operation: "update",
             relation: [this.relation.schema, this.relation.table],
             tags: meta.tags,
+            ...(removedTags.length > 0 ? { removed_tags: removedTags } : {}),
             ...(meta.activeConditions
               ? { active_conditions: meta.activeConditions }
               : {}),
