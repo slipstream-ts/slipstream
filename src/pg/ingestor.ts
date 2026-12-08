@@ -110,6 +110,27 @@ export class PgOutputTransactionAssembler {
 
       case "relation": {
         const prevRel = this.relations.get(msg.relationOid);
+        // A new OID under a name that is already tracked means the old table was
+        // dropped (or renamed away) and another one was created in its place.
+        // Shapes built on the old table must not receive this table's changes.
+        let replacedRel: RelationInfo | undefined;
+        if (!prevRel) {
+          for (const known of this.relations.values()) {
+            if (
+              known.schema === msg.namespace &&
+              known.table === msg.relationName &&
+              typeof known.oid === "number" &&
+              known.oid > 0 &&
+              known.oid !== msg.relationOid
+            ) {
+              replacedRel = known;
+              break;
+            }
+          }
+          if (replacedRel) {
+            this.relations.delete(replacedRel.oid);
+          }
+        }
         let pkCounter = 0;
         const columns: RelationColumn[] = msg.columns.map((c, idx) => {
           const { typeName, dimensions, isBuiltin } = resolvePgTypeOid(
@@ -166,6 +187,11 @@ export class PgOutputTransactionAssembler {
         if (prevRel && !relationsHaveSameShape(prevRel, nextRel)) {
           await this.callbacks.onSchemaChange?.({
             previous: prevRel,
+            current: nextRel,
+          });
+        } else if (replacedRel) {
+          await this.callbacks.onSchemaChange?.({
+            previous: replacedRel,
             current: nextRel,
           });
         }

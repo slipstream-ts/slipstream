@@ -15,6 +15,7 @@ import {
 } from "../engine/log-chunker.ts";
 import {
   compareNumericOffsets,
+  compareOffsets,
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
@@ -272,7 +273,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         SELECT row_key, operation, offset_str, message_json
         FROM shape_log
         WHERE handle = ?
-        ORDER BY tx_sort ASC, op_offset ASC
+        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
       scanAfterChanges: this.db.prepare(`
         SELECT offset_str, message_json
@@ -280,7 +281,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         WHERE handle = ?
           AND operation NOT IN ('control', 'event')
           AND (tx_sort, op_offset) > (?, ?)
-        ORDER BY tx_sort ASC, op_offset ASC
+        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
         LIMIT ?
       `),
       scanInitialRawChunk: this.db.prepare(`
@@ -300,7 +301,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         SELECT seq, tx_sort, op_offset, offset_str, row_key, operation, message_json
         FROM shape_log
         WHERE handle = ?
-        ORDER BY tx_sort ASC, op_offset ASC
+        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
       deleteLogBySeq: this.db.prepare(`DELETE FROM shape_log WHERE seq = ?`),
       deleteChunksByHandle: this.db.prepare(
@@ -327,7 +328,21 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.db.exec(`ALTER TABLE shapes ADD COLUMN pg_snapshot_json TEXT`);
     }
     if (!names.has("snapshot_end_offset")) {
-      this.db.exec(`ALTER TABLE shapes ADD COLUMN snapshot_end_offset TEXT`);
+      // Shapes stored before this column existed were all complete. Give them the
+      // value the engine used to fall back to, so that NULL can mean "the initial
+      // snapshot never finished" from here on. One transaction: a crash between
+      // the two statements would otherwise leave every shape looking unfinished.
+      this.db.exec(`BEGIN IMMEDIATE`);
+      try {
+        this.db.exec(`
+          ALTER TABLE shapes ADD COLUMN snapshot_end_offset TEXT;
+          UPDATE shapes SET snapshot_end_offset = latest_offset;
+        `);
+        this.db.exec(`COMMIT`);
+      } catch (err) {
+        this.db.exec(`ROLLBACK`);
+        throw err;
+      }
     }
     if (!names.has("chunk_bytes_threshold")) {
       this.db.exec(
@@ -998,10 +1013,20 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       pushUniqueCheckpoint(nextCheckpoints, snapEnd);
     }
 
+    const lastHeadRow = headRows[headRows.length - 1]!;
+    const sameOffsetTailRows = tailRows.filter(
+      (r) =>
+        r.tx_sort === lastHeadRow.tx_sort &&
+        Number(r.op_offset) === Number(lastHeadRow.op_offset)
+    );
+
     let updatedMinValid: ShapeLogOffset | undefined;
     try {
       this.withWriteTx(() => {
         for (const r of headRows) {
+          this.stmts.deleteLogBySeq.run(r.seq);
+        }
+        for (const r of sameOffsetTailRows) {
           this.stmts.deleteLogBySeq.run(r.seq);
         }
         this.stmts.deleteChunksByHandle.run(handle);
@@ -1017,15 +1042,32 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             serializeStoredEntryJson(entry)
           );
         }
+        for (const r of sameOffsetTailRows) {
+          this.stmts.insertLog.run(
+            handle,
+            r.tx_sort,
+            r.op_offset,
+            r.offset_str,
+            r.row_key,
+            r.operation,
+            r.message_json
+          );
+        }
 
         for (const cp of nextCheckpoints) {
           this.insertCheckpointDb(handle, cp);
         }
 
         if (purgeTombstones && headEntries.length > 0) {
+          // Never move backwards: an earlier purge may have reached further into
+          // the log, and clients behind that point still miss the deletes it
+          // removed.
           const minValid = headEntries[headEntries.length - 1]!.offset;
-          this.stmts.updateMinValidOffset.run(minValid, handle);
-          updatedMinValid = minValid;
+          const current = meta?.minValidOffset ?? "-1";
+          if (current === "-1" || compareOffsets(minValid, current) > 0) {
+            this.stmts.updateMinValidOffset.run(minValid, handle);
+            updatedMinValid = minValid;
+          }
         }
       });
       if (meta && updatedMinValid) {

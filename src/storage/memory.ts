@@ -383,7 +383,15 @@ export class MemoryShapeLogStore implements ShapeLogStore {
 
     const compactedHead = compactEntrySlice(head, purgeTombstones);
     if (purgeTombstones && head.length > 0) {
-      bucket.meta.minValidOffset = head[head.length - 1]!.offset;
+      // Never move backwards: an earlier purge may have reached further into the
+      // log, and clients behind that point still miss the deletes it removed.
+      const minValid = head[head.length - 1]!.offset;
+      if (
+        bucket.meta.minValidOffset === "-1" ||
+        compareOffsets(minValid, bucket.meta.minValidOffset) > 0
+      ) {
+        bucket.meta.minValidOffset = minValid;
+      }
     }
 
     bucket.entries = [...compactedHead, ...tail];
@@ -500,6 +508,11 @@ export function compactEntrySlice(
 
   const byKey = new Map<string, KeyAccumulator>();
   const passthroughEntries: StoredLogEntry[] = [];
+  // Position of each entry in `head`, so entries sharing an offset (the last
+  // snapshot row and the `snapshot-end` control) keep their original order.
+  const position = new Map<StoredLogEntry, number>();
+  head.forEach((entry, i) => position.set(entry, i));
+  const order = new Map<StoredLogEntry, number>();
 
   for (const entry of head) {
     if (
@@ -542,13 +555,14 @@ export function compactEntrySlice(
   }
 
   const survivors: StoredLogEntry[] = [...passthroughEntries];
+  for (const e of passthroughEntries) order.set(e, position.get(e)!);
   for (const acc of byKey.values()) {
     const latestMsg = acc.latestEntry.message as ChangeMessage;
     if (acc.lastOp === "delete") {
       if (purgeTombstones) {
         continue;
       }
-      survivors.push({
+      const survivor: StoredLogEntry = {
         ...acc.latestEntry,
         operation: "delete",
         rawJson: undefined,
@@ -560,7 +574,9 @@ export function compactEntrySlice(
             operation: "delete",
           },
         },
-      });
+      };
+      order.set(survivor, position.get(acc.latestEntry)!);
+      survivors.push(survivor);
     } else {
       const effectiveOp = acc.lastOp;
       const compactedMsg: ChangeMessage = {
@@ -572,18 +588,22 @@ export function compactEntrySlice(
         },
       };
       delete compactedMsg.old_value;
-      survivors.push({
+      const survivor: StoredLogEntry = {
         ...acc.latestEntry,
         operation: effectiveOp,
         rawJson: undefined,
         byteSize: undefined,
         message: compactedMsg,
-      });
+      };
+      order.set(survivor, position.get(acc.latestEntry)!);
+      survivors.push(survivor);
     }
   }
 
-  survivors.sort((a, b) =>
-    compareNumericOffsets(a.txOffset, a.opOffset, b.txOffset, b.opOffset)
+  survivors.sort(
+    (a, b) =>
+      compareNumericOffsets(a.txOffset, a.opOffset, b.txOffset, b.opOffset) ||
+      order.get(a)! - order.get(b)!
   );
   return survivors;
 }
