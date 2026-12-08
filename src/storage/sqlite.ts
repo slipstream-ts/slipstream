@@ -121,7 +121,10 @@ interface PreparedStmts {
   scanAfterChanges: StatementSync;
   scanInitialRawChunk: StatementSync;
   scanAfterRawChunk: StatementSync;
-  selectAllLogForCompact: StatementSync;
+  selectCompactBoundary: StatementSync;
+  selectCompactCandidateKeys: StatementSync;
+  scanHeadForCompact: StatementSync;
+  scanLogSizesForChunks: StatementSync;
   deleteLogBySeq: StatementSync;
   deleteChunksByHandle: StatementSync;
   deleteLogByHandle: StatementSync;
@@ -138,6 +141,14 @@ export interface SqliteStoreOptions {
   walAutocheckpointPages?: number;
   /** Max journal/WAL size retained after checkpoint in bytes (default: 33554432 = 32 MiB) */
   journalSizeLimitBytes?: number;
+  /** SQLite page cache per connection, in MB. Used when `cacheSizeKb` is not set. */
+  cacheSizeMb?: number;
+  /**
+   * Memory-mapped I/O window, in MB (0 disables). Used when `mmapSizeBytes` is not set.
+   * Mapped pages are file cache the kernel can drop, but they count towards RSS and
+   * some container limits.
+   */
+  mmapSizeMb?: number;
 }
 
 /**
@@ -207,15 +218,25 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const autoBudget = computeDefaultSqliteMemoryBudget(
       detectAvailableMemoryBytes()
     );
+    // Explicit sizes win: KiB/bytes first, then MB (the server fills those from
+    // ELECTRIC_SQLITE_CACHE_MB / ELECTRIC_SQLITE_MMAP_MB). Otherwise the KB/bytes
+    // environment variables apply, then a budget scaled to the machine's memory.
     const cacheSizeKb =
       options.cacheSizeKb ??
-      parseNonNegativeIntEnv("ELECTRIC_SQLITE_CACHE_KB", autoBudget.cacheSizeKb);
+      (options.cacheSizeMb !== undefined
+        ? Math.round(options.cacheSizeMb * 1024)
+        : parseNonNegativeIntEnv(
+            "ELECTRIC_SQLITE_CACHE_KB",
+            autoBudget.cacheSizeKb
+          ));
     const mmapSizeBytes =
       options.mmapSizeBytes ??
-      parseNonNegativeIntEnv(
-        "ELECTRIC_SQLITE_MMAP_BYTES",
-        autoBudget.mmapSizeBytes
-      );
+      (options.mmapSizeMb !== undefined
+        ? Math.round(options.mmapSizeMb * 1024 * 1024)
+        : parseNonNegativeIntEnv(
+            "ELECTRIC_SQLITE_MMAP_BYTES",
+            autoBudget.mmapSizeBytes
+          ));
     const walAutocheckpointPages =
       options.walAutocheckpointPages ??
       parseNonNegativeIntEnv("ELECTRIC_SQLITE_WAL_AUTOCHECKPOINT", 1000);
@@ -383,11 +404,39 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           AND (tx_sort, op_offset) > (?, ?)
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
-      selectAllLogForCompact: this.db.prepare(`
+      // Compaction reads the log in offset order and never holds all of it in memory.
+      selectCompactBoundary: this.db.prepare(`
+        SELECT tx_sort, op_offset, offset_str
+        FROM shape_log
+        WHERE handle = ?
+        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
+        LIMIT 1 OFFSET ?
+      `),
+      // Keys whose head entries can change when compacted: more than one change, or a
+      // lone update/delete. A lone insert is already in its compacted form.
+      selectCompactCandidateKeys: this.db.prepare(`
+        SELECT row_key, COUNT(*) AS cnt
+        FROM shape_log
+        WHERE handle = ?
+          AND operation IN ('insert', 'update', 'delete')
+          AND (tx_sort, op_offset) <= (?, ?)
+        GROUP BY row_key
+        HAVING COUNT(*) > 1 OR SUM(operation <> 'insert') > 0
+      `),
+      scanHeadForCompact: this.db.prepare(`
         SELECT seq, tx_sort, op_offset, offset_str, row_key, operation, message_json
         FROM shape_log
         WHERE handle = ?
-        ORDER BY tx_sort ASC, op_offset ASC
+          AND operation IN ('insert', 'update', 'delete')
+          AND (tx_sort, op_offset) <= (?, ?)
+        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
+      `),
+      scanLogSizesForChunks: this.db.prepare(`
+        SELECT tx_sort, op_offset, offset_str,
+          length(CAST(message_json AS BLOB)) AS bytes
+        FROM shape_log
+        WHERE handle = ?
+        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
       deleteLogBySeq: this.db.prepare(`DELETE FROM shape_log WHERE seq = ?`),
       deleteChunksByHandle: this.db.prepare(
@@ -1003,6 +1052,15 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return count;
   }
 
+  /**
+   * Folds every head entry (all but the newest `keepTailCount`) into one entry per row key.
+   *
+   * Memory stays proportional to the rows that changed since the last compaction, not
+   * to the size of the shape: SQL picks the keys whose entries can change, one
+   * streaming pass loads only those, and chunk boundaries are recomputed from stored
+   * byte lengths without parsing any JSON. A lone insert is already compacted and is
+   * left where it is.
+   */
   compact(handle: string, options: CompactionOptions = {}): CompactionStats {
     const keepTail = Math.max(0, options.keepTailCount ?? 0);
     const purgeTombstones = options.purgeTombstones ?? false;
@@ -1010,108 +1068,155 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const threshold =
       meta?.chunkBytesThreshold ?? DEFAULT_CHUNK_BYTES_THRESHOLD;
 
-    const allRows = this.stmts.selectAllLogForCompact.all(handle) as Array<{
-      seq: number;
-      tx_sort: string;
-      op_offset: number;
-      offset_str: string;
-      row_key: string;
-      operation: StoredEntryOperation;
-      message_json: string;
-    }>;
-
-    const total = allRows.length;
+    const total = Number(
+      (this.stmts.countEntries.get(handle) as { cnt: number }).cnt
+    );
     const compactCount = total - keepTail;
     if (compactCount <= 1) {
       this.entryCounts.set(handle, total);
       return { removedEntries: 0, remainingEntries: total };
     }
 
-    const headRows = allRows.slice(0, compactCount);
-    const tailRows = allRows.slice(compactCount);
-    const maxHeadSeq = headRows[headRows.length - 1]!.seq;
-    const headEntries: StoredLogEntry[] = headRows.map((r) => ({
-      txOffset: BigInt(r.tx_sort),
-      opOffset: decodeSqliteOp(Number(r.op_offset), r.offset_str),
-      offset: r.offset_str as ShapeLogOffset,
-      key: r.row_key,
-      operation: r.operation,
-      message: JSON.parse(r.message_json) as ShapeLogMessage,
-    }));
+    // Last head entry, in log order.
+    const boundary = this.stmts.selectCompactBoundary.get(
+      handle,
+      compactCount - 1
+    ) as { tx_sort: string; op_offset: number; offset_str: string };
+    const boundTx = boundary.tx_sort;
+    const boundOp = Number(boundary.op_offset);
 
-    const compacted = compactEntrySlice(headEntries, purgeTombstones);
+    // Head entry count per key whose entries can change.
+    const pendingCounts = new Map<string, number>();
+    for (const r of this.stmts.selectCompactCandidateKeys.iterate(
+      handle,
+      boundTx,
+      boundOp
+    ) as Iterable<{ row_key: string; cnt: number }>) {
+      pendingCounts.set(r.row_key, Number(r.cnt));
+    }
+
+    // One pass over the head in log order. A key is folded as soon as its last head
+    // entry is read, so only keys still in progress are held as parsed objects.
+    const candidateSeqs: number[] = [];
+    const compacted: Array<{
+      txSort: string;
+      opCol: number;
+      offset: ShapeLogOffset;
+      key: string;
+      operation: StoredEntryOperation;
+      json: string;
+    }> = [];
+    if (pendingCounts.size > 0) {
+      const open = new Map<string, StoredLogEntry[]>();
+      for (const r of this.stmts.scanHeadForCompact.iterate(
+        handle,
+        boundTx,
+        boundOp
+      ) as Iterable<{
+        seq: number;
+        tx_sort: string;
+        op_offset: number;
+        offset_str: string;
+        row_key: string;
+        operation: StoredEntryOperation;
+        message_json: string;
+      }>) {
+        const expected = pendingCounts.get(r.row_key);
+        if (expected === undefined) continue;
+        candidateSeqs.push(Number(r.seq));
+        let entries = open.get(r.row_key);
+        if (!entries) {
+          entries = [];
+          open.set(r.row_key, entries);
+        }
+        entries.push({
+          txOffset: BigInt(r.tx_sort),
+          opOffset: decodeSqliteOp(Number(r.op_offset), r.offset_str),
+          offset: r.offset_str as ShapeLogOffset,
+          key: r.row_key,
+          operation: r.operation,
+          message: JSON.parse(r.message_json) as ShapeLogMessage,
+        });
+        if (entries.length < expected) continue;
+        open.delete(r.row_key);
+        pendingCounts.delete(r.row_key);
+        for (const survivor of compactEntrySlice(entries, purgeTombstones)) {
+          compacted.push({
+            txSort: encodeSortableTx(survivor.txOffset),
+            opCol: encodeSqliteOp(survivor.opOffset),
+            offset: survivor.offset,
+            key: survivor.key,
+            operation: survivor.operation,
+            json: serializeStoredEntryJson(survivor),
+          });
+        }
+      }
+    }
+    pendingCounts.clear();
+
+    const snapEnd = meta?.snapshotEndOffset;
+    const parsedSnapEnd = snapEnd ? parseConcreteOffset(snapEnd) : null;
+    const snapTx = parsedSnapEnd ? encodeSortableTx(parsedSnapEnd.txOffset) : null;
+    const snapOp = parsedSnapEnd ? encodeSqliteOp(parsedSnapEnd.opOffset) : 0;
 
     const nextCheckpoints: ShapeLogOffset[] = [];
     let currentBytes = 0;
-    const snapEnd = meta?.snapshotEndOffset;
-    const parsedSnapEnd = snapEnd ? parseConcreteOffset(snapEnd) : null;
-
-    for (const entry of compacted) {
-      const fit = fitIntoChunk(
-        estimateEntryByteSize(entry),
-        currentBytes,
-        threshold
-      );
-      currentBytes = fit.chunkBytesSize;
-      if (fit.exceeded) {
-        pushUniqueCheckpoint(nextCheckpoints, entry.offset);
-      }
-      if (
-        snapEnd &&
-        parsedSnapEnd &&
-        compareNumericOffsets(
-          entry.txOffset,
-          entry.opOffset,
-          parsedSnapEnd.txOffset,
-          parsedSnapEnd.opOffset
-        ) === 0
-      ) {
-        pushUniqueCheckpoint(nextCheckpoints, snapEnd);
-        currentBytes = 0;
-      }
-    }
-    for (const r of tailRows) {
-      const entryOffset = r.offset_str as ShapeLogOffset;
-      const fit = fitIntoChunk(
-        Buffer.byteLength(r.message_json, "utf8") + 1,
-        currentBytes,
-        threshold
-      );
-      currentBytes = fit.chunkBytesSize;
-      if (fit.exceeded) {
-        pushUniqueCheckpoint(nextCheckpoints, entryOffset);
-      }
-    }
-    if (snapEnd) {
-      pushUniqueCheckpoint(nextCheckpoints, snapEnd);
-    }
 
     let updatedMinValid: ShapeLogOffset | undefined;
     try {
       this.withWriteTx(() => {
-        for (const r of headRows) {
-          this.stmts.deleteLogBySeq.run(r.seq);
+        for (const seq of candidateSeqs) {
+          this.stmts.deleteLogBySeq.run(seq);
         }
         this.stmts.deleteChunksByHandle.run(handle);
 
         for (const entry of compacted) {
           this.stmts.insertLog.run(
             handle,
-            encodeSortableTx(entry.txOffset),
-            encodeSqliteOp(entry.opOffset),
+            entry.txSort,
+            entry.opCol,
             entry.offset,
             entry.key,
             entry.operation,
-            serializeStoredEntryJson(entry)
+            entry.json
           );
+        }
+
+        // Recompute chunk boundaries over the new log from stored byte lengths.
+        for (const r of this.stmts.scanLogSizesForChunks.iterate(
+          handle
+        ) as Iterable<{
+          tx_sort: string;
+          op_offset: number;
+          offset_str: string;
+          bytes: number;
+        }>) {
+          const fit = fitIntoChunk(Number(r.bytes) + 1, currentBytes, threshold);
+          currentBytes = fit.chunkBytesSize;
+          if (fit.exceeded) {
+            pushUniqueCheckpoint(nextCheckpoints, r.offset_str as ShapeLogOffset);
+          }
+          const opCol = Number(r.op_offset);
+          if (
+            snapEnd &&
+            snapTx !== null &&
+            compareEncodedCursor(r.tx_sort, opCol, boundTx, boundOp) <= 0 &&
+            compareEncodedCursor(r.tx_sort, opCol, snapTx, snapOp) === 0
+          ) {
+            pushUniqueCheckpoint(nextCheckpoints, snapEnd);
+            currentBytes = 0;
+          }
+        }
+        if (snapEnd) {
+          pushUniqueCheckpoint(nextCheckpoints, snapEnd);
         }
 
         for (const cp of nextCheckpoints) {
           this.insertCheckpointDb(handle, cp);
         }
 
-        if (purgeTombstones && headEntries.length > 0) {
-          const minValid = headEntries[headEntries.length - 1]!.offset;
+        if (purgeTombstones) {
+          const minValid = boundary.offset_str as ShapeLogOffset;
           this.stmts.updateMinValidOffset.run(minValid, handle);
           updatedMinValid = minValid;
         }
@@ -1126,7 +1231,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       throw err;
     }
 
-    const remainingEntries = compacted.length + (total - compactCount);
+    const remainingEntries = total - candidateSeqs.length + compacted.length;
     this.entryCounts.set(handle, remainingEntries);
     return {
       removedEntries: total - remainingEntries,
