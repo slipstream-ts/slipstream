@@ -116,23 +116,22 @@ export class PgOutputTransactionAssembler {
             c.typeOid,
             this.customTypes
           );
-          const prevCol =
-            prevRel &&
-            prevRel.columns[idx]?.name === c.name &&
-            prevRel.columns[idx]?.typeOid === c.typeOid
-              ? prevRel.columns[idx]
-              : undefined;
+          const prevCol = prevRel?.columns.find(
+            (pc) => pc.name === c.name && pc.typeOid === c.typeOid
+          );
 
           // Under REPLICA IDENTITY FULL ('f'), pgoutput sets flags=1 on ALL columns.
-          // Preserve catalog-inspected PK metadata if we already know the true PKs.
+          // Preserve catalog-inspected PK metadata if we already know the true PKs,
+          // and default newly added columns to isKey=false.
           const hasTruePrevPk =
             prevRel !== undefined &&
             prevRel.columns.some((pc) => pc.isKey) &&
-            !prevRel.columns.every((pc) => pc.isKey);
+            (prevRel.columns.length === 1 ||
+              !prevRel.columns.every((pc) => pc.isKey));
 
           const isKey =
-            msg.replicaIdentity === "f" && hasTruePrevPk && prevCol
-              ? prevCol.isKey
+            msg.replicaIdentity === "f" && hasTruePrevPk
+              ? (prevCol?.isKey ?? false)
               : (c.flags & 1) !== 0;
 
           const col: RelationColumn = {

@@ -39,6 +39,7 @@ interface ShapeRoutingMeta {
 }
 
 interface TableRoutingBucket {
+  boundInstances: Set<ShapeInstance>;
   unfiltered: Set<ShapeInstance>;
   complexFiltered: Set<ShapeInstance>;
   equalityIndex: Map<string, Map<string, Set<ShapeInstance>>>;
@@ -175,6 +176,10 @@ export class ShapeManager {
         this.registerShapeRouting(bucket, instance);
         this.byHandle.set(handle, instance);
         this.activeByShapeKey.set(meta.shapeKey, instance);
+      } else {
+        // Incomplete snapshot left over from a crash — clean it up so next request re-snapshots cleanly
+        this.unregisterShapeRouting(tableKey, bucket, instance);
+        this.store.deleteShape(handle);
       }
     }
   }
@@ -192,6 +197,7 @@ export class ShapeManager {
     bucket: TableRoutingBucket,
     instance: ShapeInstance
   ): void {
+    bucket.boundInstances.add(instance);
     const meta = this.ensureRoutingMeta(instance);
     instance.onRowMembershipChange = (rowKey, isMember, inst) => {
       let set = bucket.rowMembership.get(rowKey);
@@ -302,10 +308,20 @@ export class ShapeManager {
   ): Promise<ShapeInstance> {
     const handle = `${Date.now()}-${randomUUID().slice(0, 12)}`;
 
-    // 1. Initialize any subquery dependency Shapes first so their value sets & handles are ready
+    // 1. Validate & compile WHERE clause + subquery DNF plan upfront (before creating dependencies,
+    // touching publications, or registering an in-flight WAL buffer)
     const parsedFilter = def.where
       ? compileWhereClause(def.where, def.params)
       : null;
+    const instance = new ShapeInstance({
+      handle,
+      shapeKey,
+      definition: def,
+      store: this.store,
+      chunkBytesThreshold: this.chunkBytesThreshold,
+      stackId: this.stackId,
+      whereFilter: parsedFilter,
+    });
 
     const depShapes: Array<{
       depIndex: number;
@@ -334,52 +350,47 @@ export class ShapeManager {
       }
     }
 
-    // 2. Ensure PostgreSQL PUBLICATION + REPLICA IDENTITY FULL BEFORE taking snapshot!
-    let preFetchedRel: RelationInfo | null = null;
-    if (this.publicationManager && this.snapshotProvider.getRelationInfo) {
-      preFetchedRel = await this.snapshotProvider.getRelationInfo(
-        def.schema,
-        def.table
-      );
-      if (!preFetchedRel) {
-        throw new Error(
-          `Relation "${def.schema}"."${def.table}" does not exist`
+    const addedPubHandles: string[] = [];
+    const walBuffer: CommittedTransaction[] = [];
+    const tableKey = `${def.schema}.${def.table}`;
+    let bucket: TableRoutingBucket | null = null;
+    const unsubs: Array<() => void> = [];
+
+    try {
+      // 2. Ensure PostgreSQL PUBLICATION + REPLICA IDENTITY FULL BEFORE taking snapshot!
+      let preFetchedRel: RelationInfo | null = null;
+      if (this.publicationManager && this.snapshotProvider.getRelationInfo) {
+        preFetchedRel = await this.snapshotProvider.getRelationInfo(
+          def.schema,
+          def.table
         );
-      }
-      await this.publicationManager.addShape(handle, {
-        schema: preFetchedRel.schema,
-        table: preFetchedRel.table,
-        oid: preFetchedRel.oid,
-      });
-      if (preFetchedRel.children && preFetchedRel.children.length > 0) {
-        for (const child of preFetchedRel.children) {
-          if (child.oid !== undefined) {
-            await this.publicationManager.addShape(
-              `${handle}:part:${child.schema}.${child.table}`,
-              {
+        if (!preFetchedRel) {
+          throw new Error(
+            `Relation "${def.schema}"."${def.table}" does not exist`
+          );
+        }
+        await this.publicationManager.addShape(handle, {
+          schema: preFetchedRel.schema,
+          table: preFetchedRel.table,
+          oid: preFetchedRel.oid,
+        });
+        addedPubHandles.push(handle);
+        if (preFetchedRel.children && preFetchedRel.children.length > 0) {
+          for (const child of preFetchedRel.children) {
+            if (child.oid !== undefined) {
+              const childHandle = `${handle}:part:${child.schema}.${child.table}`;
+              await this.publicationManager.addShape(childHandle, {
                 schema: child.schema,
                 table: child.table,
                 oid: child.oid,
-              }
-            );
+              });
+              addedPubHandles.push(childHandle);
+            }
           }
         }
       }
-    }
 
-    const walBuffer: CommittedTransaction[] = [];
-    this.inFlightWalBuffers.add(walBuffer);
-
-    try {
-      const instance = new ShapeInstance({
-        handle,
-        shapeKey,
-        definition: def,
-        store: this.store,
-        chunkBytesThreshold: this.chunkBytesThreshold,
-        stackId: this.stackId,
-        whereFilter: parsedFilter,
-      });
+      this.inFlightWalBuffers.add(walBuffer);
 
       // Seed subquery dependency sets prior to snapshot initialization
       for (const dep of depShapes) {
@@ -390,10 +401,6 @@ export class ShapeManager {
           initialSet
         );
       }
-
-      const tableKey = `${def.schema}.${def.table}`;
-      const bucket = this.ensureTableBucket(tableKey);
-      this.bindRowMembershipCallback(bucket, instance);
 
       if (this.snapshotProvider.queryTableSnapshotStream) {
         let beganStream = false;
@@ -413,6 +420,8 @@ export class ShapeManager {
                   oid: batchMeta.relation.oid,
                 });
               }
+              bucket = this.ensureTableBucket(tableKey);
+              this.bindRowMembershipCallback(bucket, instance);
               instance.beginSnapshotStream(batchMeta);
             }
             instance.appendSnapshotRowsBatch(batchRows);
@@ -433,6 +442,8 @@ export class ShapeManager {
               oid: meta.relation.oid,
             });
           }
+          bucket = this.ensureTableBucket(tableKey);
+          this.bindRowMembershipCallback(bucket, instance);
           instance.beginSnapshotStream(meta);
         }
         instance.finalizeSnapshotStream();
@@ -451,12 +462,13 @@ export class ShapeManager {
           });
         }
 
+        bucket = this.ensureTableBucket(tableKey);
+        this.bindRowMembershipCallback(bucket, instance);
         instance.seedFromSnapshot(snapshot);
       }
 
       // Wire live projection listeners from dependency Shapes -> outer `instance`
       if (depShapes.length > 0) {
-        const unsubs: Array<() => void> = [];
         for (const dep of depShapes) {
           let depChildren = this.dependentChildren.get(dep.shape.handle);
           if (!depChildren) {
@@ -551,14 +563,35 @@ export class ShapeManager {
         instance.applyChanges(bufferedTx, expandedChanges);
       }
 
-      this.registerShapeRouting(bucket, instance);
+      const resolvedBucket = bucket ?? this.ensureTableBucket(tableKey);
+      this.registerShapeRouting(resolvedBucket, instance);
       this.byHandle.set(handle, instance);
       this.activeByShapeKey.set(shapeKey, instance);
 
       return instance;
     } catch (err) {
+      for (const fn of unsubs) fn();
+      this.dependencyUnsubscribers.delete(handle);
+      for (const dep of depShapes) {
+        const depChildren = this.dependentChildren.get(dep.shape.handle);
+        if (depChildren) {
+          depChildren.delete(instance);
+          if (depChildren.size === 0) {
+            this.dependentChildren.delete(dep.shape.handle);
+          }
+        }
+      }
+      if (bucket) {
+        this.unregisterShapeRouting(tableKey, bucket, instance);
+      }
+      this.store.deleteShape(handle);
       if (this.publicationManager) {
-        await this.publicationManager.removeShape(handle).catch(() => {});
+        if (!addedPubHandles.includes(handle)) {
+          addedPubHandles.push(handle);
+        }
+        for (const h of addedPubHandles) {
+          await this.publicationManager.removeShape(h).catch(() => {});
+        }
       }
       throw err;
     } finally {
@@ -752,8 +785,14 @@ export class ShapeManager {
   }
 
   handleSchemaChange(event: SchemaChangeEvent): void {
-    const tableKey = `${event.current.schema}.${event.current.table}`;
-    const expanded = this.partitions.expandTruncatedTables([tableKey]);
+    const tables = [`${event.current.schema}.${event.current.table}`];
+    if (event.previous) {
+      const prevKey = `${event.previous.schema}.${event.previous.table}`;
+      if (prevKey !== tables[0]) {
+        tables.push(prevKey);
+      }
+    }
+    const expanded = this.partitions.expandTruncatedTables(tables);
     for (const tk of expanded) {
       this.invalidateTableShapes(tk);
     }
@@ -770,6 +809,7 @@ export class ShapeManager {
     if (!instance) return false;
 
     this.invalidateShapeInstance(instance, null);
+    this.byHandle.delete(instance.handle);
     this.store.deleteShape(instance.handle);
     return true;
   }
@@ -815,7 +855,7 @@ export class ShapeManager {
     const tableKey = `${shape.definition.schema}.${shape.definition.table}`;
     const bucket = this.tableRouters.get(tableKey);
     if (bucket) {
-      this.unregisterShapeRouting(bucket, shape);
+      this.unregisterShapeRouting(tableKey, bucket, shape);
     }
     if (this.activeByShapeKey.get(shape.shapeKey) === shape) {
       this.activeByShapeKey.delete(shape.shapeKey);
@@ -858,6 +898,7 @@ export class ShapeManager {
     let bucket = this.tableRouters.get(tableKey);
     if (!bucket) {
       bucket = {
+        boundInstances: new Set(),
         unfiltered: new Set(),
         complexFiltered: new Set(),
         equalityIndex: new Map(),
@@ -920,9 +961,12 @@ export class ShapeManager {
   }
 
   private unregisterShapeRouting(
+    tableKey: string,
     bucket: TableRoutingBucket,
     instance: ShapeInstance
   ): void {
+    instance.onRowMembershipChange = undefined;
+    bucket.boundInstances.delete(instance);
     bucket.unfiltered.delete(instance);
     bucket.complexFiltered.delete(instance);
 
@@ -949,6 +993,17 @@ export class ShapeManager {
         }
       }
       meta.rowKeys.clear();
+    }
+
+    if (
+      bucket.boundInstances.size === 0 &&
+      bucket.unfiltered.size === 0 &&
+      bucket.complexFiltered.size === 0 &&
+      bucket.equalityIndex.size === 0 &&
+      bucket.rowMembership.size === 0 &&
+      this.tableRouters.get(tableKey) === bucket
+    ) {
+      this.tableRouters.delete(tableKey);
     }
   }
 
