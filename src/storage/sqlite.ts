@@ -17,6 +17,7 @@ import {
 } from "../engine/log-chunker.ts";
 import {
   compareNumericOffsets,
+  compareOffsets,
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
@@ -1268,9 +1269,15 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         }
 
         if (purgeTombstones) {
+          // Never move backwards: an earlier purge may have reached further into
+          // the log, and clients behind that point still miss the deletes it
+          // removed.
           const minValid = boundary.offset_str as ShapeLogOffset;
-          this.stmts.updateMinValidOffset.run(minValid, handle);
-          updatedMinValid = minValid;
+          const current = meta?.minValidOffset ?? "-1";
+          if (current === "-1" || compareOffsets(minValid, current) > 0) {
+            this.stmts.updateMinValidOffset.run(minValid, handle);
+            updatedMinValid = minValid;
+          }
         }
       });
       if (meta && updatedMinValid) {

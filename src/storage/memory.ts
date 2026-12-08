@@ -392,7 +392,15 @@ export class MemoryShapeLogStore implements ShapeLogStore {
 
     const compactedHead = compactEntrySlice(head, purgeTombstones);
     if (purgeTombstones && head.length > 0) {
-      bucket.meta.minValidOffset = head[head.length - 1]!.offset;
+      // Never move backwards: an earlier purge may have reached further into the
+      // log, and clients behind that point still miss the deletes it removed.
+      const minValid = head[head.length - 1]!.offset;
+      if (
+        bucket.meta.minValidOffset === "-1" ||
+        compareOffsets(minValid, bucket.meta.minValidOffset) > 0
+      ) {
+        bucket.meta.minValidOffset = minValid;
+      }
     }
 
     bucket.entries = [...compactedHead, ...tail];

@@ -147,3 +147,56 @@ describe("Compaction keeps entries that share an offset in their original order"
     }
   }
 });
+
+describe("Tombstone purge never moves minValidOffset backwards", () => {
+  for (const [name, make] of stores) {
+    it(`${name}: a later purge with a larger keepTailCount keeps the earlier cut-off`, () => {
+      const store = make();
+      try {
+        initStore(store);
+        store.appendBatch(
+          HANDLE,
+          [
+            change(100n, 0, "1", "insert", { id: "1", v: "a" }),
+            change(101n, 0, "2", "insert", { id: "2", v: "b" }),
+            change(102n, 0, "3", "insert", { id: "3", v: "c" }),
+            change(103n, 0, "1", "delete", { id: "1" }),
+          ],
+          [],
+          "103_0"
+        );
+        // Purges the insert and delete of row 1: a client that stopped before
+        // 103_0 still holds row 1 and can no longer learn that it was deleted.
+        store.compact(HANDLE, { purgeTombstones: true });
+        assert.equal(store.getShapeMeta(HANDLE)!.minValidOffset, "103_0");
+        assert.deepEqual(readAll(store, "-1", 100), [
+          `101_0 insert "public"."items"/"2"`,
+          `102_0 insert "public"."items"/"3"`,
+        ]);
+
+        store.appendBatch(
+          HANDLE,
+          [
+            change(104n, 0, "4", "insert", { id: "4", v: "d" }),
+            change(105n, 0, "5", "insert", { id: "5", v: "e" }),
+          ],
+          [],
+          "105_0"
+        );
+        // The head is now [101_0, 102_0], which ends before the earlier cut-off.
+        store.compact(HANDLE, { purgeTombstones: true, keepTailCount: 2 });
+        assert.equal(
+          store.getShapeMeta(HANDLE)!.minValidOffset,
+          "103_0",
+          "minValidOffset moved backwards, so a client at 102_0 would keep row 1 forever"
+        );
+
+        // A purge that reaches further still advances it.
+        store.compact(HANDLE, { purgeTombstones: true, keepTailCount: 1 });
+        assert.equal(store.getShapeMeta(HANDLE)!.minValidOffset, "104_0");
+      } finally {
+        store.close?.();
+      }
+    });
+  }
+});
