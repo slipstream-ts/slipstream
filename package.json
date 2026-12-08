@@ -13,6 +13,8 @@
   },
   "scripts": {
     "start": "node src/cli.ts",
+    "demo": "npm --prefix examples/todo install --no-audit --no-fund --loglevel=error && node examples/todo/server.ts",
+    "demo:check": "npm --prefix examples/todo install --no-audit --no-fund --loglevel=error && node examples/todo/check.ts",
     "deploy": "node scripts/deploy.ts",
     "deploy:railway": "node scripts/deploy.ts railway",
     "deploy:fly": "node scripts/deploy.ts fly",

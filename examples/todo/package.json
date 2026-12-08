@@ -1,0 +1,21 @@
+{
+  "name": "electric-ts-todo-demo",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Live multi-client todo list on electric-ts, the official @electric-sql/client, and your own Postgres",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node server.ts",
+    "check": "node check.ts"
+  },
+  "dependencies": {
+    "@electric-sql/client": "1.5.28",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.11.10"
+  }
+}

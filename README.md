@@ -40,6 +40,20 @@ Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per 
 
 ---
 
+## Demo
+
+A live todo list that syncs across every open window, using the official `@electric-sql/client` against `electric-ts` and your own Postgres. One command, same requirements as above:
+
+```bash
+npm run demo            # then open http://localhost:4000/split
+```
+
+![Two browser clients and a psql pane staying in sync](examples/todo/docs/demo.gif)
+
+It creates an `electric_demo` database, starts the sync service, and serves the app. Reads stream through `electric-ts`; writes are plain SQL behind a small API; rows changed straight from `psql` show up too. The code and a walkthrough are in [`examples/todo`](examples/todo), including how to point TanStack DB at the same endpoints.
+
+---
+
 ## Deploy (Always-On Single Replica)
 
 PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`):
