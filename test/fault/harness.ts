@@ -143,6 +143,22 @@ export async function freePort(): Promise<number> {
 // ---------------------------------------------------------------------------------------------
 
 /**
+ * Closes a socket with a TCP reset (RST) where that is safe, and with a plain close otherwise.
+ *
+ * `resetAndDestroy()` on a socket that has already been ended, while its FIN is still being
+ * sent, fails with EINVAL, and Node (22 and 24) then leaves the TCP handle open but marked as
+ * closing. Nothing notices until the process tries to exit: Node waits for that handle forever,
+ * spinning in its exit cleanup after every test has passed. A proxied connection is in that
+ * state for a moment whenever its other side has just closed, which is exactly when
+ * `ChaosProxy.stop()` runs.
+ */
+export function resetSocket(sock: net.Socket): void {
+  if (sock.destroyed) return;
+  if (sock.writableEnded || typeof sock.resetAndDestroy !== "function") sock.destroy();
+  else sock.resetAndDestroy();
+}
+
+/**
  * Transparent TCP proxy. `severAll()` resets every open connection (like a NAT timeout or a
  * Postgres failover), `setRefusing(true)` rejects new connections (Postgres down).
  */
@@ -202,7 +218,7 @@ export class ChaosProxy {
   severAll(): number {
     let n = 0;
     for (const { client, upstream } of this.pairs) {
-      client.resetAndDestroy?.() ?? client.destroy();
+      resetSocket(client);
       upstream.destroy();
       n++;
     }
