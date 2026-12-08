@@ -108,6 +108,11 @@ export class ShapeManager {
     ShapeInstance,
     Promise<void>
   >();
+  // Dependency shapes of shapes that are still being created. They are not in
+  // `dependentChildren` until the outer snapshot has finished, so they are pinned here
+  // (dependency handle -> number of creations, and shapeKey of the creation -> its pins).
+  private readonly creationPinCounts = new Map<string, number>();
+  private readonly creationPinsByShapeKey = new Map<string, string[]>();
   private activeAssembler: PgOutputTransactionAssembler | null = null;
   private globalLastProcessedLsn = 0n;
 
@@ -651,6 +656,34 @@ export class ShapeManager {
       return await creationPromise;
     } finally {
       this.inFlightByShapeKey.delete(shapeKey);
+      this.releaseCreationPins(shapeKey);
+    }
+  }
+
+  private pinDependencyForCreation(shapeKey: string, depHandle: string): void {
+    let pins = this.creationPinsByShapeKey.get(shapeKey);
+    if (!pins) {
+      pins = [];
+      this.creationPinsByShapeKey.set(shapeKey, pins);
+    }
+    pins.push(depHandle);
+    this.creationPinCounts.set(
+      depHandle,
+      (this.creationPinCounts.get(depHandle) ?? 0) + 1
+    );
+  }
+
+  private releaseCreationPins(shapeKey: string): void {
+    const pins = this.creationPinsByShapeKey.get(shapeKey);
+    if (!pins) return;
+    this.creationPinsByShapeKey.delete(shapeKey);
+    for (const depHandle of pins) {
+      const left = (this.creationPinCounts.get(depHandle) ?? 1) - 1;
+      if (left > 0) {
+        this.creationPinCounts.set(depHandle, left);
+      } else {
+        this.creationPinCounts.delete(depHandle);
+      }
     }
   }
 
@@ -718,6 +751,8 @@ export class ShapeManager {
           replica: "full",
         };
         const depShape = await this.getOrCreateShape(depDef);
+        // Keep the dependency out of TTL/LRU eviction while this shape takes its snapshot.
+        this.pinDependencyForCreation(shapeKey, depShape.handle);
         depShapes.push({
           depIndex: idx,
           columns: sub.columns,
@@ -1514,6 +1549,7 @@ export class ShapeManager {
 
     const canEvict = (handle: string): boolean => {
       if (handle === keepHandle) return false;
+      if (this.creationPinCounts.has(handle)) return false;
       const children = this.dependentChildren.get(handle);
       return !children || children.size === 0;
     };

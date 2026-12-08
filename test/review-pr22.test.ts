@@ -216,4 +216,64 @@ describe("Shape eviction: never evicts what is still in use", () => {
     }
   });
 
+
+  it("keeps a subquery dependency alive while the shape that needs it is still taking its snapshot", async () => {
+    const db = createFakeDb();
+    let releaseTasks!: () => void;
+    db.gates.set("tasks", new Promise<void>((r) => (releaseTasks = r)));
+    // SQLite is the production store. (The in-memory store throws on a deleted handle, so
+    // there the same race fails the request instead of leaving a shape that never updates.)
+    const { manager, store } = createManager({
+      maxShapes: 2,
+      db,
+      store: new SqliteShapeLogStore(":memory:"),
+    });
+
+    await manager.getOrCreateShape(notesDef("a"));
+
+    // The dependency shape on `users` is created first; the `tasks` snapshot then blocks.
+    const outerPromise = manager.getOrCreateShape(tasksOfActiveUsersDef);
+    const deadline = Date.now() + 2000;
+    while (handlesForTable(store, "users").length === 0) {
+      assert.ok(Date.now() < deadline, "dependency shape was never created");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const [depHandle] = handlesForTable(store, "users");
+
+    // Two more shapes push the cache over `maxShapes` twice while the snapshot is running.
+    await manager.getOrCreateShape(notesDef("b"));
+    await manager.getOrCreateShape(notesDef("c"));
+
+    releaseTasks();
+    const outer = await outerPromise;
+
+    assert.ok(
+      isLive(manager, depHandle!),
+      "the dependency shape was evicted underneath the shape being created"
+    );
+
+    // The outer shape must still follow its dependency: activating u2 moves t2 in.
+    db.tables.users!.rows[1]!.active = "true";
+    await manager.applyTransaction({
+      xid: 90,
+      lsn: 20n,
+      commitTimestampUs: 1000n,
+      changes: [
+        {
+          kind: "update",
+          relation: usersRel,
+          oldRow: { id: "u2", active: "false" },
+          keyRow: null,
+          newRow: { id: "u2", active: "true" },
+          unchangedToastColumns: new Set(),
+        },
+      ],
+    });
+    assert.equal(outer.isInvalidated, false);
+    const ids = new Set(
+      outer.readAfter("-1", 50)!.entries.map((e) => e.value.id)
+    );
+    assert.ok(ids.has("t2"), "the move-in for t2 never reached the outer shape");
+  });
+
 });
