@@ -11,6 +11,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ReplicaMode, ShapeDefinition, SubsetParams } from "../types.ts";
 import { tokenizeWhereClause } from "../where/lexer.ts";
+import { parseWhereClause } from "../where/parser.ts";
 import { validateSequentialParams } from "../where/subset.ts";
 import { baseCorsHeaders } from "./headers.ts";
 
@@ -238,9 +239,13 @@ export function applyAuthTransformToDefinition(
 
     if (extraSql) {
       if (next.where) {
+        // Parse both predicates independently so unbalanced parens or `--` comments
+        // in client-supplied `where` cannot break out of the `AND` tenant scope.
+        parseWhereClause(next.where);
+        parseWhereClause(extraSql);
         const baseCount = next.params ? Object.keys(next.params).length : 0;
         const shiftedSql = shiftSqlPositionalParams(extraSql, baseCount);
-        next.where = `(${next.where}) AND (${shiftedSql})`;
+        next.where = `(${next.where}\n) AND (${shiftedSql}\n)`;
         if (extraParams) {
           const merged: Record<string, unknown> = { ...(next.params ?? {}) };
           for (const [k, v] of Object.entries(extraParams)) {
@@ -249,7 +254,7 @@ export function applyAuthTransformToDefinition(
           next.params = merged;
         }
       } else {
-        tokenizeWhereClause(extraSql);
+        parseWhereClause(extraSql);
         next.where = extraSql;
         next.params = extraParams;
       }

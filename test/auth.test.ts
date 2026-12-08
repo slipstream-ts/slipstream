@@ -192,6 +192,15 @@ describe("In-Process Auth & Row Scoping (`electric.auth.ts`)", () => {
       // Matches id="1" (`done = false`) AND id="2" (`title = 'costs $1'`) ONLY for Alice (not Bob's id=3,4!)
       assert.deepEqual(filteredIds, ["1", "2"]);
 
+      // 5b. Unbalanced parens or `--` comments in client `where` cannot break out of `andWhere`
+      for (const breakout of ["true) OR (true", "true) OR true --"]) {
+        const attempt = await doFetch(
+          `${server.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent(breakout)}`,
+          { headers: { authorization: "Bearer clerk_tok_alice" } }
+        );
+        assert.equal(attempt.status, 400);
+      }
+
       // 6. Bob attempting to read Alice's handle gets 409 must-refetch with Bob's own handle
       const hijackAttempt = await doFetch(
         `${server.url}/v1/shape?table=todos&offset=0_0&handle=${encodeURIComponent(aliceHandle)}`,

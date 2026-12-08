@@ -165,7 +165,7 @@ export function createElectricHttpHandler(
         : null;
       hasValidSecret =
         querySecret === options.secret || bearer === options.secret;
-      if (!hasValidSecret && !normalizedAuth) {
+      if (!hasValidSecret && !normalizedAuth?.shape) {
         return jsonError(
           "Unauthorized: invalid or missing secret",
           401,
@@ -227,7 +227,7 @@ export function createElectricHttpHandler(
           if (delDecision instanceof Response) {
             return ensureAuthResponseCors(delDecision);
           }
-          if (delDecision === false) {
+          if (delDecision !== true) {
             return jsonError("Forbidden", 403, sendCacheHeaders);
           }
         }
