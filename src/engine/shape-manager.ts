@@ -81,6 +81,10 @@ export class ShapeManager {
   private readonly knownRelations = new Map<string, RelationInfo>();
   private readonly dependencyUnsubscribers = new Map<string, Array<() => void>>();
   private readonly dependentChildren = new Map<string, Set<ShapeInstance>>();
+  private readonly subqueryMoveQueues = new WeakMap<
+    ShapeInstance,
+    Promise<void>
+  >();
   private activeAssembler: PgOutputTransactionAssembler | null = null;
   private globalLastProcessedLsn = 0n;
 
@@ -464,70 +468,177 @@ export class ShapeManager {
 
           const unsub = dep.shape.subscribeProjectedValues(
             dep.columns,
-            async (added, removed, txContext, currentSet) => {
+            (added, removed, txContext) => {
               if (instance.isInvalidated) return;
-              try {
-                const polarity =
-                  instance.subqueryPlan?.dependencyPolarities.get(dep.depIndex) ??
-                  "positive";
-                const updatedSet = new Set(currentSet);
+              const polarity =
+                instance.subqueryPlan?.dependencyPolarities.get(dep.depIndex) ??
+                "positive";
 
-                if (polarity === "positive") {
-                  if (removed.size > 0) {
-                    await instance.applySubqueryMoveOut({
-                      dependencyIndex: dep.depIndex,
-                      depHandle: dep.shape.handle,
-                      polarity: "positive",
-                      changedValues: removed,
-                      updatedDependencySet: updatedSet,
-                      txContext,
-                    });
-                  }
-                  if (added.size > 0) {
-                    const moveInData = await this.queryMoveInCandidates(
-                      instance,
-                      dep.depIndex,
-                      added
-                    );
-                    await instance.applySubqueryMoveIn({
-                      dependencyIndex: dep.depIndex,
-                      updatedDependencySet: updatedSet,
-                      candidateRows: moveInData.rows,
-                      pgSnapshot: moveInData.pgSnapshot,
-                      txContext,
-                    });
-                  }
-                } else {
-                  // Negated (`NOT IN`)
-                  if (added.size > 0) {
-                    await instance.applySubqueryMoveOut({
-                      dependencyIndex: dep.depIndex,
-                      depHandle: dep.shape.handle,
-                      polarity: "negated",
-                      changedValues: added,
-                      updatedDependencySet: updatedSet,
-                      txContext,
-                    });
-                  }
-                  if (removed.size > 0) {
-                    const moveInData = await this.queryMoveInCandidates(
-                      instance,
-                      dep.depIndex,
-                      removed,
-                      true
-                    );
-                    await instance.applySubqueryMoveIn({
-                      dependencyIndex: dep.depIndex,
-                      updatedDependencySet: updatedSet,
-                      candidateRows: moveInData.rows,
-                      pgSnapshot: moveInData.pgSnapshot,
-                      txContext,
-                    });
-                  }
-                }
-              } catch (err) {
-                this.isolateShapeError(instance, err);
+              // Immediately prune revoked authorizations synchronously so concurrent WAL rows
+              // arriving while an earlier move-in snapshot query is in flight cannot leak (#4861).
+              if (polarity === "positive" && removed.size > 0) {
+                const pruned = new Set(
+                  instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                );
+                for (const r of removed) pruned.delete(r);
+                instance.setSubqueryDependencyState(
+                  dep.depIndex,
+                  dep.shape.handle,
+                  pruned
+                );
+              } else if (polarity === "negated" && added.size > 0) {
+                const expandedBlocklist = new Set(
+                  instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                );
+                for (const a of added) expandedBlocklist.add(a);
+                instance.setSubqueryDependencyState(
+                  dep.depIndex,
+                  dep.shape.handle,
+                  expandedBlocklist
+                );
               }
+
+              return this.enqueueSubqueryMove(instance, async () => {
+                if (instance.isInvalidated) return;
+                try {
+                  if (polarity === "positive") {
+                    if (removed.size > 0) {
+                      const liveSetForOut = dep.shape.computeProjectedValueSet(
+                        dep.columns
+                      );
+                      // Exclude any not-yet-moved-in values from premature activation while keeping live removals
+                      const safeOutSet = new Set(
+                        instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                      );
+                      for (const v of safeOutSet) {
+                        if (!liveSetForOut.has(v)) safeOutSet.delete(v);
+                      }
+                      await instance.applySubqueryMoveOut({
+                        dependencyIndex: dep.depIndex,
+                        depHandle: dep.shape.handle,
+                        polarity: "positive",
+                        changedValues: removed,
+                        updatedDependencySet: safeOutSet,
+                        txContext,
+                      });
+                    }
+                    if (added.size > 0) {
+                      const preQueryLiveSet =
+                        dep.shape.computeProjectedValueSet(dep.columns);
+                      const stillAdded = new Set<string>();
+                      for (const v of added) {
+                        if (preQueryLiveSet.has(v)) stillAdded.add(v);
+                      }
+                      if (stillAdded.size === 0) return;
+
+                      const moveInData = await this.queryMoveInCandidates(
+                        instance,
+                        dep.depIndex,
+                        stillAdded
+                      );
+                      if (instance.isInvalidated) return;
+
+                      // Re-check live dependency set after async Postgres query so values revoked
+                      // while the query was in flight are never delivered or re-enabled (#4861).
+                      const postQueryLiveSet =
+                        dep.shape.computeProjectedValueSet(dep.columns);
+                      let anyStillAuthorized = false;
+                      for (const v of stillAdded) {
+                        if (postQueryLiveSet.has(v)) {
+                          anyStillAuthorized = true;
+                          break;
+                        }
+                      }
+                      if (!anyStillAuthorized) return;
+
+                      const nextActiveSet = new Set(
+                        instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                      );
+                      for (const v of stillAdded) {
+                        if (postQueryLiveSet.has(v)) nextActiveSet.add(v);
+                      }
+                      for (const v of Array.from(nextActiveSet)) {
+                        if (!postQueryLiveSet.has(v)) nextActiveSet.delete(v);
+                      }
+
+                      await instance.applySubqueryMoveIn({
+                        dependencyIndex: dep.depIndex,
+                        updatedDependencySet: nextActiveSet,
+                        candidateRows: moveInData.rows,
+                        pgSnapshot: moveInData.pgSnapshot,
+                        txContext,
+                      });
+                    }
+                  } else {
+                    // Negated (`NOT IN`)
+                    if (added.size > 0) {
+                      const liveSetForOut = dep.shape.computeProjectedValueSet(
+                        dep.columns
+                      );
+                      const safeBlockSet = new Set(
+                        instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                      );
+                      for (const v of liveSetForOut) safeBlockSet.add(v);
+                      await instance.applySubqueryMoveOut({
+                        dependencyIndex: dep.depIndex,
+                        depHandle: dep.shape.handle,
+                        polarity: "negated",
+                        changedValues: added,
+                        updatedDependencySet: safeBlockSet,
+                        txContext,
+                      });
+                    }
+                    if (removed.size > 0) {
+                      const preQueryLiveSet =
+                        dep.shape.computeProjectedValueSet(dep.columns);
+                      const stillRemoved = new Set<string>();
+                      for (const v of removed) {
+                        if (!preQueryLiveSet.has(v)) stillRemoved.add(v);
+                      }
+                      if (stillRemoved.size === 0) return;
+
+                      const moveInData = await this.queryMoveInCandidates(
+                        instance,
+                        dep.depIndex,
+                        stillRemoved,
+                        true
+                      );
+                      if (instance.isInvalidated) return;
+
+                      const postQueryLiveSet =
+                        dep.shape.computeProjectedValueSet(dep.columns);
+                      let anyStillUnblocked = false;
+                      for (const v of stillRemoved) {
+                        if (!postQueryLiveSet.has(v)) {
+                          anyStillUnblocked = true;
+                          break;
+                        }
+                      }
+                      if (!anyStillUnblocked) return;
+
+                      const nextBlockSet = new Set(
+                        instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                      );
+                      for (const v of stillRemoved) {
+                        if (!postQueryLiveSet.has(v)) nextBlockSet.delete(v);
+                      }
+                      for (const v of postQueryLiveSet) {
+                        nextBlockSet.add(v);
+                      }
+
+                      await instance.applySubqueryMoveIn({
+                        dependencyIndex: dep.depIndex,
+                        updatedDependencySet: nextBlockSet,
+                        candidateRows: moveInData.rows,
+                        pgSnapshot: moveInData.pgSnapshot,
+                        txContext,
+                      });
+                    }
+                  }
+                } catch (err) {
+                  this.isolateShapeError(instance, err);
+                }
+              });
             }
           );
           unsubs.push(unsub);
@@ -718,6 +829,16 @@ export class ShapeManager {
       const txContext = { lsn: tx.lsn, xid: tx.xid };
       return this.flushDependencyProjections(mutatedDependencyShapes, txContext);
     }
+  }
+
+  private enqueueSubqueryMove(
+    instance: ShapeInstance,
+    task: () => Promise<void>
+  ): Promise<void> {
+    const prev = this.subqueryMoveQueues.get(instance) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    this.subqueryMoveQueues.set(instance, next);
+    return next;
   }
 
   private async flushDependencyProjections(
