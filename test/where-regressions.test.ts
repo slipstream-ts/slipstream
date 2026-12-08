@@ -53,6 +53,15 @@ describe("WHERE regressions found by fuzzing", () => {
     assert.equal(f.evaluate({ id: "1", t: "a🙂" }, rel), true);
   });
 
+  it("trim() stays linear on a long run of inner spaces", () => {
+    const t = `  a${" ".repeat(200_000)}b  `;
+    const filter = compileWhereClause("length(trim(t)) = 200002");
+    const startedAt = performance.now();
+    assert.equal(filter.evaluate({ id: "1", t }, rel), true);
+    // The regex this replaced took over a second for 40,000 spaces.
+    assert.ok(performance.now() - startedAt < 250);
+  });
+
   it("trim() strips spaces only, like Postgres", () => {
     assert.equal(compileWhereClause("trim(t) = 'a'").evaluate({ id: "1", t: "  a " }, rel), true);
     assert.equal(compileWhereClause("trim(t) = 'a'").evaluate({ id: "1", t: "\ta" }, rel), false);
