@@ -407,3 +407,123 @@ describe("PR #2 review: dependency shape invalidated during the outer snapshot",
     }
   });
 });
+
+describe("PR #2 review: projection subscriber contract", () => {
+  // PR #2 made notifyProjectionSubscribers hand `onChange` the subscriber's live value
+  // set (main handed out a copy per notification). #31 keeps that reference as
+  // `latestLiveSet` and re-checks it after a move-in query. Subscribers of one
+  // dependency shape are notified one after another, so shape B can be told about a
+  // revocation late, while shape A's handler for the same commit awaits Postgres. Only
+  // the live set lets B's in-flight move-in see the revocation in that window.
+  it("lets an in-flight move-in see a revocation its own notification has not delivered yet", async () => {
+    const notesRel: RelationInfo = {
+      ...tasksRel,
+      oid: 41002,
+      table: "notes",
+    };
+    const projects = new Map<string, RowData>([["1", { id: "1", active: "t" }]]);
+    const rowsByTable: Record<string, RowData[]> = {
+      tasks: [
+        { id: "10", project_id: "1" },
+        { id: "30", project_id: "3" },
+      ],
+      notes: [
+        { id: "100", project_id: "1" },
+        { id: "200", project_id: "2" },
+      ],
+    };
+    let lsn = 100n;
+    const gates = new Map<string, { started: () => void; hold: Promise<void> }>();
+    const gateNext = (table: string) => {
+      let release!: () => void;
+      let started!: () => void;
+      const hold = new Promise<void>((r) => (release = r));
+      const startedP = new Promise<void>((r) => (started = r));
+      gates.set(table, { started, hold });
+      return { started: startedP, release };
+    };
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: {
+        async queryTableSnapshot(def: { table: string }) {
+          if (def.table === "projects") {
+            return { relation: projectsRel, lsn, rows: [...projects.values()].map((r) => ({ ...r })) };
+          }
+          // Reads at query start, like a Postgres snapshot; a gate only delays delivery.
+          const active = new Set(
+            [...projects.values()].filter((p) => p.active === "t").map((p) => p.id)
+          );
+          const rows = rowsByTable[def.table]!
+            .filter((r) => active.has(r.project_id))
+            .map((r) => ({ ...r }));
+          const gate = gates.get(def.table);
+          if (gate) {
+            gates.delete(def.table);
+            gate.started();
+            await gate.hold;
+          }
+          return { relation: def.table === "tasks" ? tasksRel : notesRel, lsn, rows };
+        },
+      },
+    });
+    try {
+      const where = "project_id IN (SELECT id FROM projects WHERE active = true)";
+      // Shape A subscribes to the dependency first, so it is notified first.
+      await server.shapeManager.getOrCreateShape({ schema: "public", table: "tasks", where, replica: "full" });
+      const shapeB = await server.shapeManager.getOrCreateShape({ schema: "public", table: "notes", where, replica: "full" });
+
+      // 1. Project 2 becomes active. B's move-in query reads note 200 and is slow.
+      const bMoveIn = gateNext("notes");
+      projects.set("2", { id: "2", active: "t" });
+      const tx1 = server.shapeManager.applyTransaction({
+        xid: 1001,
+        lsn: (lsn += 10n),
+        commitTimestampUs: 0n,
+        changes: [{ kind: "insert", relation: projectsRel, newRow: { id: "2", active: "t" } }],
+      });
+      await bMoveIn.started;
+
+      // 2. One commit revokes project 2 and activates project 3. A is notified first
+      //    and its handler awaits a slow move-in query for project 3, so B's
+      //    notification of the revocation is still waiting behind it.
+      const aMoveIn = gateNext("tasks");
+      projects.set("2", { id: "2", active: "f" });
+      projects.set("3", { id: "3", active: "t" });
+      const tx2 = server.shapeManager.applyTransaction({
+        xid: 1002,
+        lsn: (lsn += 10n),
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "update",
+            relation: projectsRel,
+            oldRow: { id: "2", active: "t" },
+            keyRow: null,
+            newRow: { id: "2", active: "f" },
+            unchangedToastColumns: new Set<string>(),
+          },
+          { kind: "insert", relation: projectsRel, newRow: { id: "3", active: "t" } },
+        ],
+      });
+      await aMoveIn.started;
+
+      // 3. B's move-in query returns note 200 while project 2 is already revoked.
+      bMoveIn.release();
+      await tx1;
+      assert.deepEqual(
+        shapeRowIds(server, shapeB.handle),
+        ["100"],
+        "note 200 belongs to the revoked project 2 and must not be delivered"
+      );
+
+      aMoveIn.release();
+      await tx2;
+      assert.deepEqual(shapeRowIds(server, shapeB.handle), ["100"]);
+      assert.equal(shapeB.getSubqueryValuesMap().get(0)?.has("v:2"), false);
+    } finally {
+      await server.stop();
+    }
+  });
+});

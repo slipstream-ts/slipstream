@@ -72,6 +72,12 @@ export interface SubqueryProjectionSubscriber {
    * told what changed between that seed and the moment it subscribed.
    */
   catchUpPending: boolean;
+  /**
+   * `currentSet` is the subscriber's live `activeSet`, not a copy: it keeps changing
+   * with every later row mutation, before the notification for that mutation is
+   * delivered. ShapeManager depends on this to re-check a move-in after its query
+   * (a revocation is visible at once). Copy it if you need the set as of this call.
+   */
   onChange: (
     added: Set<string>,
     removed: Set<string>,
