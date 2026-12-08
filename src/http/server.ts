@@ -667,6 +667,10 @@ export async function startElectricServer(
         await closed;
 
         // 5. End the replication stream after the last transaction is saved and acknowledged.
+        if (evictionTimer) {
+          clearInterval(evictionTimer);
+          evictionTimer = null;
+        }
         abortController.abort();
         if (replicationLoopPromise) {
           await replicationLoopPromise.catch(() => {});
