@@ -267,6 +267,9 @@ function startEditing(li) {
     const next = input.value.trim();
     li.classList.remove("editing");
     title.textContent = original;
+    // The row may have been renamed by someone else while the editor was open;
+    // dropping the signature makes the next render write the current title.
+    delete li.dataset.signature;
     if (save && next && next !== original) updateTodo(li.dataset.id, { title: next });
     else render("local");
   };

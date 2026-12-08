@@ -147,6 +147,16 @@ interface Electric {
   stop(): Promise<void>;
 }
 
+/**
+ * Stops the child and waits for it to exit. Set as soon as the child is
+ * spawned, so a shutdown that arrives while it is still starting can stop it
+ * before the replication slot is dropped (an active slot cannot be dropped).
+ */
+let stopElectricChild: (() => Promise<void>) | undefined;
+
+/** Parks a startup step once shutdown has begun; shutdown() ends the process. */
+const never = () => new Promise<never>(() => {});
+
 async function startElectric(): Promise<Electric> {
   if (EXTERNAL_ELECTRIC_URL) {
     return {
@@ -155,6 +165,8 @@ async function startElectric(): Promise<Electric> {
       async stop() {},
     };
   }
+
+  if (shuttingDown) return never();
 
   // The secret stays on the server: the browser only ever talks to /api/shape.
   const secret = randomBytes(24).toString("hex");
@@ -215,10 +227,12 @@ async function startElectric(): Promise<Electric> {
     }
     rmSync(storageDir, { recursive: true, force: true });
   };
+  stopElectricChild = stop;
 
   // Wait until replication is connected.
   const deadline = Date.now() + 30_000;
   for (;;) {
+    if (shuttingDown) return never();
     if (exited) {
       rmSync(storageDir, { recursive: true, force: true });
       throw new DemoError(
@@ -614,7 +628,7 @@ async function main(): Promise<void> {
     log("\nstopping…");
     server.close();
     server.closeAllConnections();
-    await electric?.stop().catch(() => {});
+    await stopElectricChild?.().catch(() => {});
     if (!EXTERNAL_ELECTRIC_URL) await dropReplicationObjects(pool);
     await pool.end().catch(() => {});
     process.exit(code);
