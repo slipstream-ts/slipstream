@@ -74,6 +74,15 @@ export function tokenizeWhereClause(input: string): Token[] {
   let i = 0;
   const len = input.length;
 
+  // A NUL can never be part of PostgreSQL text, and on the wire it ends the
+  // query string early, so PostgreSQL would run a different (shorter) text than
+  // the one checked here. Reject it everywhere, including inside string
+  // literals, quoted identifiers and comments.
+  const nul = input.indexOf("\0");
+  if (nul !== -1) {
+    throw new SqlSyntaxError("invalid NUL character in expression", nul);
+  }
+
   while (i < len) {
     const ch = input[i]!;
 
@@ -160,29 +169,12 @@ export function tokenizeWhereClause(input: string): Token[] {
       while (i < len) {
         const c = input[i]!;
         if (isEscaped && c === "\\") {
+          const escStart = i;
           i++;
           if (i >= len) break;
-          const esc = input[i++]!;
-          switch (esc) {
-            case "n":
-              str += "\n";
-              break;
-            case "r":
-              str += "\r";
-              break;
-            case "t":
-              str += "\t";
-              break;
-            case "\\":
-              str += "\\";
-              break;
-            case "'":
-              str += "'";
-              break;
-            default:
-              str += esc;
-              break;
-          }
+          const decoded = readEscapeSequence(input, i, escStart);
+          str += decoded.text;
+          i = decoded.next;
           continue;
         }
         if (c === "'") {
@@ -343,6 +335,127 @@ export function tokenizeWhereClause(input: string): Token[] {
 
   tokens.push({ type: "EOF", value: "", position: len, endPosition: len });
   return tokens;
+}
+
+function isHexDigit(ch: string | undefined): boolean {
+  return (
+    ch !== undefined &&
+    ((ch >= "0" && ch <= "9") ||
+      (ch >= "a" && ch <= "f") ||
+      (ch >= "A" && ch <= "F"))
+  );
+}
+
+function isOctalDigit(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= "0" && ch <= "7";
+}
+
+/** Reads exactly `digits` hex digits at `pos`, or returns null. */
+function readHexCodePoint(
+  input: string,
+  pos: number,
+  digits: number
+): number | null {
+  for (let k = 0; k < digits; k++) {
+    if (!isHexDigit(input[pos + k])) return null;
+  }
+  return parseInt(input.slice(pos, pos + digits), 16);
+}
+
+/**
+ * Decodes one backslash escape of an `E'...'` string the way PostgreSQL does
+ * (`scan.l`: `\b \f \n \r \t`, octal `\o` `\oo` `\ooo`, hex `\xh` `\xhh`, Unicode
+ * `\uXXXX` / `\UXXXXXXXX`, and any other character standing for itself).
+ *
+ * The evaluator compares rows against the decoded value while PostgreSQL runs
+ * the raw text, so the two must agree. Escapes whose result PostgreSQL rejects,
+ * or that cannot be represented here exactly (a NUL, a single byte above 0x7F,
+ * and `\v`, which PostgreSQL versions read differently), are rejected.
+ *
+ * `pos` is the index of the character after the backslash at `escStart`.
+ */
+function readEscapeSequence(
+  input: string,
+  pos: number,
+  escStart: number
+): { text: string; next: number } {
+  const esc = input[pos]!;
+
+  if (isOctalDigit(esc)) {
+    let end = pos + 1;
+    while (end < pos + 3 && isOctalDigit(input[end])) end++;
+    // PostgreSQL keeps the low 8 bits (`\777` is the byte 0xFF).
+    const byte = parseInt(input.slice(pos, end), 8) & 0xff;
+    return { text: escapedByteToText(byte, escStart), next: end };
+  }
+
+  if (esc === "x" && isHexDigit(input[pos + 1])) {
+    let end = pos + 2;
+    if (isHexDigit(input[end])) end++;
+    const byte = parseInt(input.slice(pos + 1, end), 16);
+    return { text: escapedByteToText(byte, escStart), next: end };
+  }
+
+  if (esc === "u" || esc === "U") {
+    const digits = esc === "u" ? 4 : 8;
+    let codePoint = readHexCodePoint(input, pos + 1, digits);
+    let end = pos + 1 + digits;
+    if (codePoint === null) {
+      throw new SqlSyntaxError("invalid Unicode escape", escStart);
+    }
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff) {
+      // A high surrogate must be followed directly by an escaped low surrogate.
+      let low: number | null = null;
+      if (input[end] === "\\" && (input[end + 1] === "u" || input[end + 1] === "U")) {
+        const lowDigits = input[end + 1] === "u" ? 4 : 8;
+        low = readHexCodePoint(input, end + 2, lowDigits);
+        if (low !== null) end += 2 + lowDigits;
+      }
+      if (low === null || low < 0xdc00 || low > 0xdfff) {
+        throw new SqlSyntaxError("invalid Unicode surrogate pair", escStart);
+      }
+      codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
+    } else if (codePoint >= 0xdc00 && codePoint <= 0xdfff) {
+      throw new SqlSyntaxError("invalid Unicode surrogate pair", escStart);
+    }
+    if (codePoint === 0 || codePoint > 0x10ffff) {
+      throw new SqlSyntaxError("invalid Unicode escape value", escStart);
+    }
+    return { text: String.fromCodePoint(codePoint), next: end };
+  }
+
+  switch (esc) {
+    case "b":
+      return { text: "\b", next: pos + 1 };
+    case "f":
+      return { text: "\f", next: pos + 1 };
+    case "n":
+      return { text: "\n", next: pos + 1 };
+    case "r":
+      return { text: "\r", next: pos + 1 };
+    case "t":
+      return { text: "\t", next: pos + 1 };
+    case "v":
+      throw new SqlSyntaxError(
+        "unsupported escape sequence \\v in string literal",
+        escStart
+      );
+    default:
+      // Any other character stands for itself (`\\`, `\'`, `\x` without digits, ...).
+      return { text: esc, next: pos + 1 };
+  }
+}
+
+function escapedByteToText(byte: number, escStart: number): string {
+  if (byte === 0 || byte > 0x7f) {
+    // PostgreSQL rejects a NUL, and reads a byte above 0x7F as part of a
+    // multi-byte character in the server encoding.
+    throw new SqlSyntaxError(
+      "unsupported byte escape in string literal (use \\uXXXX for non-ASCII characters)",
+      escStart
+    );
+  }
+  return String.fromCharCode(byte);
 }
 
 function isIdentStart(ch: string): boolean {
