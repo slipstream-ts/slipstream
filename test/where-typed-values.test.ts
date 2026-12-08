@@ -96,6 +96,7 @@ const CANONICAL: Record<string, string> = {
   'uuid:A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11': "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
   '"public"."mood":sad': "sad",
   '"public"."mood":ok': "ok",
+  '"public"."mood":happy': "happy",
   "date[]:{2026-1-1,2026-2-1}": "{2026-01-01,2026-02-01}",
   "date>timestamp:2026-01-01": "2026-01-01 00:00:00",
   "date:epoch": "1970-01-01",
@@ -255,6 +256,10 @@ describe("WHERE on date/time, interval, uuid and enum columns", () => {
     assert.equal(await matches("m > 'sad'", { m: "happy" }), true); // 'happy' < 'sad' as text
     assert.equal(await matches("m > 'sad'", { m: "sad" }), false);
     assert.equal(await matches("m BETWEEN 'sad' AND 'ok'", { m: "happy" }), false);
+    // BETWEEN SYMMETRIC takes the bounds in either order, in the enum's order
+    assert.equal(await matches("m BETWEEN SYMMETRIC 'happy' AND 'ok'", { m: "happy" }), true);
+    assert.equal(await matches("m BETWEEN SYMMETRIC 'happy' AND 'ok'", { m: "sad" }), false);
+    assert.equal(await matches("m NOT BETWEEN SYMMETRIC $1 AND $2", { m: "sad" }, { "1": "happy", "2": "ok" }), true);
     assert.equal(await matches("greatest(m, 'ok') = 'ok'", { m: "sad" }), true);
     assert.equal(await matches("m = 'ok'", { m: "ok" }), true);
     assert.equal(await matches("m::text > 'ok'", { m: "sad" }), true); // text order when cast

@@ -799,8 +799,9 @@ class ClauseBuilder {
       }
       case "between": {
         const not = r.bool(0.3) ? " NOT" : "";
+        const mode = r.pick(["", "", " SYMMETRIC"]);
         return this.wrap(
-          (a, lo, hi) => `(${a}${not} BETWEEN ${lo} AND ${hi})`,
+          (a, lo, hi) => `(${a}${not} BETWEEN${mode} ${lo} AND ${hi})`,
           this.typedExpr(fam),
           this.typedOperand(fam),
           this.typedOperand(fam)
@@ -883,7 +884,8 @@ class ClauseBuilder {
           return this.wrap((a, x, y) => `(${a}${not} IN (${x}, ${y}))`, arr, other(), other());
         }
         if (kind === 1) {
-          return this.wrap((a, lo, hi) => `(${a} BETWEEN ${lo} AND ${hi})`, arr, other(), other());
+          const mode = r.pick(["", "", " SYMMETRIC"]);
+          return this.wrap((a, lo, hi) => `(${a} BETWEEN${mode} ${lo} AND ${hi})`, arr, other(), other());
         }
         if (kind === 2) {
           // (ds, i) < ('{2026-1-1}', 3): an array as a field of a row comparison
