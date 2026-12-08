@@ -23,6 +23,12 @@ import {
   createElectricHttpHandler,
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
+import {
+  createLiveQueryHttpHandler,
+  type ElectricLiveQueryAuthFn,
+  type LiveQueryHttpHandlerOptions,
+} from "../live/http-handler.ts";
+import { LiveQueryManager } from "../live/live-query-manager.ts";
 
 export interface ElectricServerConfig {
   port?: number;
@@ -43,6 +49,7 @@ export interface ElectricServerConfig {
   snapshotWorkerPoolSize?: number;
   snapshotBatchSize?: number;
   onShapeError?: (handle: string, error: Error) => void;
+  onQueryError?: (handle: string, error: Error) => void;
   secret?: string;
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
@@ -57,6 +64,8 @@ export interface ElectricServerConfig {
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
+  authorizeQuery?: ElectricLiveQueryAuthFn;
+  authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"];
 }
 
 export interface RunningElectricServer {
@@ -64,6 +73,7 @@ export interface RunningElectricServer {
   readonly url: string;
   readonly handler: (request: Request) => Promise<Response>;
   readonly shapeManager: ShapeManager;
+  readonly liveQueryManager: LiveQueryManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
   stop(): Promise<void>;
@@ -144,6 +154,15 @@ export async function startElectricServer(
     onShapeError: config.onShapeError,
   });
 
+  const liveQueryManager = new LiveQueryManager({
+    store,
+    snapshotProvider,
+    publicationManager,
+    chunkBytesThreshold,
+    onQueryError: config.onQueryError ?? config.onShapeError,
+  });
+  await liveQueryManager.ensureRehydrated();
+
   let replicationConnected = !config.databaseUrl;
   const abortController = new AbortController();
   let replicationLoopPromise: Promise<void> | null = null;
@@ -169,6 +188,7 @@ export async function startElectricServer(
       createSlotIfMissing: config.createSlotIfMissing ?? true,
       store,
       shapeManager,
+      liveQueryManager,
       signal: abortController.signal,
       onConnected: () => {
         replicationConnected = true;
@@ -180,7 +200,7 @@ export async function startElectricServer(
     });
   }
 
-  const handler = createElectricHttpHandler({
+  const shapeHandler = createElectricHttpHandler({
     shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
@@ -194,6 +214,29 @@ export async function startElectricServer(
     isHealthy: () => replicationConnected,
     authorizeRequest: config.authorizeRequest,
   });
+
+  const liveQueryHandler = createLiveQueryHttpHandler({
+    liveQueryManager,
+    defaultPageSize: config.defaultPageSize,
+    livePollTimeoutMs: config.livePollTimeoutMs,
+    sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
+    sseTimeoutMs: config.sseTimeoutMs,
+    cacheMaxAge,
+    cacheStaleAge,
+    allowQueryDeletion: config.allowShapeDeletion,
+    sendCacheHeaders: config.sendCacheHeaders,
+    secret: config.secret,
+    authorizeQuery: config.authorizeQuery,
+    authorizeDeleteQuery: config.authorizeDeleteQuery,
+  });
+
+  const handler = async (request: Request): Promise<Response> => {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === "/v1/query") {
+      return liveQueryHandler(request);
+    }
+    return shapeHandler(request);
+  };
 
   const hostname = config.hostname ?? "127.0.0.1";
   const requestedPort = config.port ?? 3000;
@@ -210,6 +253,7 @@ export async function startElectricServer(
       url: `http://${hostname}:3000`,
       handler,
       shapeManager,
+      liveQueryManager,
       publicationManager,
       store,
       async stop() {
@@ -382,6 +426,7 @@ export async function startElectricServer(
     url: `http://${hostname}:${actualPort}`,
     handler,
     shapeManager,
+    liveQueryManager,
     publicationManager,
     store,
     async stop() {
@@ -420,6 +465,7 @@ async function runReplicationWithReconnect(opts: {
   createSlotIfMissing: boolean;
   store: ShapeLogStore;
   shapeManager: ShapeManager;
+  liveQueryManager: LiveQueryManager;
   signal: AbortSignal;
   onConnected: () => void;
   onDisconnected: () => void;
@@ -443,18 +489,25 @@ async function runReplicationWithReconnect(opts: {
         startLsn: resumeLsn,
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
-        seedRelations: opts.shapeManager.getKnownRelations(),
+        seedRelations: [
+          ...opts.shapeManager.getKnownRelations(),
+          ...opts.liveQueryManager.getKnownRelations(),
+        ],
         onAssemblerReady: (assembler) => {
           opts.shapeManager.attachAssembler(assembler);
+          opts.liveQueryManager.attachAssembler(assembler);
         },
         onRelation: async (rel) => {
           await opts.shapeManager.handleObservedRelation(rel);
+          opts.liveQueryManager.handleObservedRelation(rel);
         },
         onTransaction: async (tx) => {
           await opts.shapeManager.applyTransaction(tx);
+          await opts.liveQueryManager.applyTransaction(tx);
         },
         onSchemaChange: (evt) => {
           opts.shapeManager.handleSchemaChange(evt);
+          opts.liveQueryManager.handleSchemaChange(evt);
         },
       });
     } catch {

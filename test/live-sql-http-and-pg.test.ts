@@ -1,0 +1,532 @@
+/**
+ * HTTP / Long-Poll / SSE Protocol, Built-In `authorizeQuery` Auth Architecture,
+ * Disk SQLite Zero-Downtime Restart Rehydration, and Live PostgreSQL 17 Logical
+ * Replication E2E Tests for Arbitrary Live SQL (`/v1/query`).
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import {
+  CHUNK_LAST_OFFSET_HEADER,
+  CHUNK_UP_TO_DATE_HEADER,
+  LiveQueryStream,
+  PostgresWireClient,
+  SHAPE_HANDLE_HEADER,
+  SqliteShapeLogStore,
+  startElectricServer,
+  type CommittedTransaction,
+  type RelationInfo,
+  type RowData,
+  type RunningElectricServer,
+  type SnapshotProvider,
+} from "../src/index.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
+
+async function waitFor(fn: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error("Timed out waiting for live query condition");
+}
+
+function createInMemoryTables() {
+  const usersRel: RelationInfo = {
+    oid: 5001,
+    schema: "public",
+    table: "users",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "org_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+      { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    ],
+  };
+
+  const tasksRel: RelationInfo = {
+    oid: 5002,
+    schema: "public",
+    table: "tasks",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "user_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+      { name: "points", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+      { name: "done", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+    ],
+  };
+
+  const state = {
+    lsn: 50n,
+    users: [
+      { id: 1, org_id: 100, name: "Alice" },
+      { id: 2, org_id: 100, name: "Bob" },
+      { id: 3, org_id: 200, name: "Cara" },
+    ] as RowData[],
+    tasks: [
+      { id: 10, user_id: 1, points: 5, done: true },
+      { id: 11, user_id: 1, points: 8, done: false },
+      { id: 12, user_id: 3, points: 13, done: true },
+    ] as RowData[],
+  };
+
+  const snapshotProvider: SnapshotProvider = {
+    getRelationInfo: async (_schema, table) =>
+      table === "users" ? usersRel : table === "tasks" ? tasksRel : null,
+    queryTableSnapshot: async (def) => {
+      if (def.table === "users") {
+        return { relation: usersRel, lsn: state.lsn, rows: [...state.users] };
+      }
+      if (def.table === "tasks") {
+        return { relation: tasksRel, lsn: state.lsn, rows: [...state.tasks] };
+      }
+      throw new Error(`Relation "${def.schema}.${def.table}" does not exist`);
+    },
+  };
+
+  return { usersRel, tasksRel, state, snapshotProvider };
+}
+
+describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () => {
+  it("enforces Electric HTTP offset=-1 / up-to-date invariants, rejects volatile/DDL SQL, and streams live long-poll & SSE updates", async () => {
+    const { tasksRel, state, snapshotProvider } = createInMemoryTables();
+    const server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      livePollTimeoutMs: 400,
+      sseHeartbeatIntervalMs: 250,
+    });
+
+    try {
+      const baseUrl = `${server.url}/v1/query`;
+
+      // 1. Reject non-SELECT and volatile SQL with 400
+      for (const badSql of [
+        "DELETE FROM users",
+        "SELECT * FROM users FOR UPDATE",
+        "SELECT id, random() FROM users",
+        "SELECT id FROM users WHERE xmin = '1'",
+      ]) {
+        const badRes = await fetch(
+          `${baseUrl}?sql=${encodeURIComponent(badSql)}&offset=-1`
+        );
+        assert.equal(badRes.status, 400);
+      }
+
+      // 2. Verify `offset=-1` NEVER includes `electric-up-to-date` header (AGENTS.md invariant!)
+      const sql = `
+        SELECT u.id, u.name, COALESCE(SUM(t.points), 0) AS done_points
+        FROM users u
+        LEFT JOIN tasks t ON t.user_id = u.id AND t.done = true
+        GROUP BY u.id, u.name
+        ORDER BY done_points DESC, u.id ASC
+      `;
+      const initRes = await fetch(
+        `${baseUrl}?sql=${encodeURIComponent(sql)}&offset=-1`
+      );
+      assert.equal(initRes.status, 200);
+      assert.equal(
+        initRes.headers.has(CHUNK_UP_TO_DATE_HEADER),
+        false,
+        "offset=-1 must never emit electric-up-to-date header"
+      );
+      const handle = initRes.headers.get(SHAPE_HANDLE_HEADER);
+      const nextOffset = initRes.headers.get(CHUNK_LAST_OFFSET_HEADER);
+      assert.ok(handle?.startsWith("lq-"));
+      assert.equal(nextOffset, "0_inf");
+
+      // Second non-live catch-up request MUST emit `electric-up-to-date`
+      const catchupRes = await fetch(
+        `${baseUrl}?sql=${encodeURIComponent(sql)}&offset=${nextOffset}&handle=${handle}`
+      );
+      assert.equal(catchupRes.status, 200);
+      assert.equal(catchupRes.headers.has(CHUNK_UP_TO_DATE_HEADER), true);
+
+      // 3. Subscribe two concurrent `LiveQueryStream` clients (one long-poll, one `liveSse: true` SSE!)
+      const pollStream = new LiveQueryStream<{
+        id: number;
+        name: string;
+        done_points: number;
+      }>({
+        url: baseUrl,
+        sql,
+        liveSse: false,
+      });
+
+      const sseStream = new LiveQueryStream<{
+        id: number;
+        name: string;
+        done_points: number;
+      }>({
+        url: baseUrl,
+        sql,
+        liveSse: true,
+      });
+
+      try {
+        await pollStream.waitForUpToDate();
+        await sseStream.waitForUpToDate();
+
+        const expectedInitial = [
+          { id: 3, name: "Cara", done_points: 13 },
+          { id: 1, name: "Alice", done_points: 5 },
+          { id: 2, name: "Bob", done_points: 0 },
+        ];
+        assert.deepEqual(pollStream.rows, expectedInitial);
+        assert.deepEqual(sseStream.rows, expectedInitial);
+        // Both clients share the exact same deduplicated IVM circuit handle!
+        assert.equal(pollStream.handle, sseStream.handle);
+
+        // Push a WAL transaction marking task 11 (`points=8` for Alice) done + inserting task 13 (`points=20` for Bob)!
+        state.lsn = 60n;
+        const tx: CommittedTransaction = {
+          xid: 20,
+          lsn: 60n,
+          commitTimestampUs: BigInt(Date.now()) * 1000n,
+          changes: [
+            {
+              kind: "update",
+              relation: tasksRel,
+              oldRow: { id: 11, user_id: 1, points: 8, done: false },
+              keyRow: { id: 11, user_id: 1, points: 8, done: false },
+              newRow: { id: 11, user_id: 1, points: 8, done: true },
+              unchangedToastColumns: new Set(),
+            },
+            {
+              kind: "insert",
+              relation: tasksRel,
+              newRow: { id: 13, user_id: 2, points: 20, done: true },
+            },
+          ],
+        };
+        await server.liveQueryManager.applyTransaction(tx);
+
+        const expectedUpdated = [
+          { id: 2, name: "Bob", done_points: 20 },
+          { id: 1, name: "Alice", done_points: 13 },
+          { id: 3, name: "Cara", done_points: 13 },
+        ];
+
+        await waitFor(
+          () =>
+            JSON.stringify(pollStream.rows) === JSON.stringify(expectedUpdated) &&
+            JSON.stringify(sseStream.rows) === JSON.stringify(expectedUpdated)
+        );
+        assert.deepEqual(pollStream.rows, expectedUpdated);
+        assert.deepEqual(sseStream.rows, expectedUpdated);
+      } finally {
+        pollStream.close();
+        sseStream.close();
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("integrates directly with built-in authorizeQuery auth (Bearer tokens, named queries, andWhere tenant scoping, and injection breakout resistance)", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+    const server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      secret: "admin-secret",
+      authorizeQuery: async ({ request, queryName, sql, hasValidSecret }) => {
+        if (hasValidSecret) return true;
+
+        const token = request.headers
+          .get("authorization")
+          ?.replace(/^Bearer\s+/i, "");
+        if (!token) {
+          return Response.json({ error: "Missing bearer token" }, { status: 401 });
+        }
+        const orgId = token === "tok-org-100" ? 100 : token === "tok-org-200" ? 200 : null;
+        if (!orgId) {
+          return false; // 403 Forbidden
+        }
+
+        // Named query mode: client doesn't send raw SQL at all!
+        if (queryName === "orgSummary") {
+          return {
+            sql: `
+              SELECT u.id, u.name, (SELECT COUNT(*) FROM tasks t WHERE t.user_id = u.id) AS task_count
+              FROM users u
+              WHERE u.org_id = $1
+              ORDER BY u.id ASC
+            `,
+            params: [orgId],
+            headers: { "x-tenant-org": String(orgId) },
+          };
+        }
+
+        // Arbitrary client SQL mode with mandatory `andWhere` tenant isolation!
+        if (sql) {
+          return {
+            andWhere: {
+              sql: "org_id = $1",
+              params: [orgId],
+            },
+          };
+        }
+
+        return false;
+      },
+    });
+
+    try {
+      const baseUrl = `${server.url}/v1/query`;
+
+      // 1. Missing token -> 401 with CORS headers intact!
+      const unauthRes = await fetch(`${baseUrl}?name=orgSummary&format=rows`);
+      assert.equal(unauthRes.status, 401);
+      assert.equal(unauthRes.headers.get("access-control-allow-origin"), "*");
+
+      // 2. Bad token -> 403
+      const forbiddenRes = await fetch(`${baseUrl}?name=orgSummary&format=rows`, {
+        headers: { Authorization: "Bearer bad-token" },
+      });
+      assert.equal(forbiddenRes.status, 403);
+
+      // 3. Named query (`?name=orgSummary`) scoped to org 100 vs org 200
+      const org100Stream = new LiveQueryStream({
+        url: baseUrl,
+        name: "orgSummary",
+        subscribe: false,
+        headers: { Authorization: async () => "Bearer tok-org-100" },
+      });
+      const rows100 = await org100Stream.waitForUpToDate();
+      org100Stream.close();
+      assert.deepEqual(rows100, [
+        { id: 1, name: "Alice", task_count: 2 },
+        { id: 2, name: "Bob", task_count: 0 },
+      ]);
+
+      // 4. Client SQL with `$1` param + `andWhere` tenant injection (`$1` shifts automatically to `$2`!)
+      const clientSql = `
+        SELECT u.id, u.org_id, u.name
+        FROM users u
+        WHERE u.id >= $1 -- trailing SQL comment trying to swallow andWhere!
+      `;
+      const scopedRes = await fetch(
+        `${baseUrl}?sql=${encodeURIComponent(clientSql)}&params=${encodeURIComponent("[1]")}&offset=-1`,
+        { headers: { Authorization: "Bearer tok-org-200" } }
+      );
+      assert.equal(scopedRes.status, 200);
+      assert.match(scopedRes.headers.get("cache-control") ?? "", /private/);
+      const scopedMsgs = (await scopedRes.json()) as Array<{
+        value?: RowData;
+        headers: { operation?: string };
+      }>;
+      const insertedRows = scopedMsgs
+        .filter((m) => m.headers.operation === "insert")
+        .map((m) => m.value);
+      // Only Cara (org_id = 200) is visible — comment breakout did NOT bypass `org_id = $2`!
+      assert.deepEqual(insertedRows, [{ id: 3, org_id: 200, name: "Cara" }]);
+
+      // 5. Client DELETE without secret or `authorizeDeleteQuery` is blocked (403)
+      const delBlocked = await fetch(
+        `${baseUrl}?handle=${org100Stream.handle}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: "Bearer tok-org-100" },
+        }
+      );
+      assert.equal(delBlocked.status, 403);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("persists live SQL queries in disk SQLite (`SqliteShapeLogStore`) and rehydrates cleanly across restarts without 409 storms", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ets-live-sql-"));
+    const sqlitePath = path.join(tmpDir, "shapes.sqlite");
+    const { state, snapshotProvider } = createInMemoryTables();
+
+    const sql = `
+      SELECT u.org_id, COUNT(t.id) AS task_cnt, COALESCE(SUM(t.points), 0) AS total_pts
+      FROM users u
+      LEFT JOIN tasks t ON t.user_id = u.id
+      GROUP BY u.org_id
+      ORDER BY u.org_id ASC
+    `;
+
+    let savedHandle = "";
+    let savedOffset = "";
+
+    // Boot #1: create subscription and persist initial state to disk SQLite
+    const server1 = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      sqlitePath,
+      snapshotProvider,
+    });
+    try {
+      const res1 = await fetch(
+        `${server1.url}/v1/query?sql=${encodeURIComponent(sql)}&offset=-1`
+      );
+      assert.equal(res1.status, 200);
+      savedHandle = res1.headers.get(SHAPE_HANDLE_HEADER)!;
+      savedOffset = res1.headers.get(CHUNK_LAST_OFFSET_HEADER)!;
+      assert.ok(savedHandle.startsWith("lq-"));
+    } finally {
+      await server1.stop();
+    }
+
+    // Mutate underlying DB state while server is down (simulate deploy window)
+    state.lsn = 90n;
+    state.tasks.push({ id: 99, user_id: 2, points: 50, done: true });
+
+    // Boot #2: restart on the SAME `sqlitePath` and resume client from `(savedHandle, savedOffset)`!
+    const store2 = new SqliteShapeLogStore(sqlitePath);
+    const server2 = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      store: store2,
+      snapshotProvider,
+    });
+    try {
+      const resumeRes = await fetch(
+        `${server2.url}/v1/query?sql=${encodeURIComponent(sql)}&handle=${savedHandle}&offset=${savedOffset}`
+      );
+      // Zero 409 storm — client resumes cleanly on the exact same handle and receives the catch-up update!
+      assert.equal(resumeRes.status, 200);
+      assert.equal(resumeRes.headers.get(SHAPE_HANDLE_HEADER), savedHandle);
+
+      const fullStream = new LiveQueryStream({
+        url: `${server2.url}/v1/query`,
+        sql,
+        subscribe: false,
+      });
+      const converged = await fullStream.waitForUpToDate();
+      fullStream.close();
+      assert.deepEqual(converged, [
+        { org_id: 100, task_cnt: 3, total_pts: 63 },
+        { org_id: 200, task_cnt: 1, total_pts: 13 },
+      ]);
+    } finally {
+      await server2.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ============================================================================
+// Live PostgreSQL 17 Logical Replication E2E Suite (Runs in CI with postgres:17)
+// ============================================================================
+
+const pgAvailable = await probeLivePostgres();
+
+describe(
+  "Live PostgreSQL Logical Replication E2E: Arbitrary Live SQL & IVM",
+  { skip: !pgAvailable },
+  () => {
+    const runTag = `${Date.now().toString(36)}_lq`;
+    const schemaName = `ets_lq_${runTag}`;
+    const slotName = `ets_lq_slot_${runTag}`;
+    const pubName = `ets_lq_pub_${runTag}`;
+    let admin: PostgresWireClient;
+    let electric: RunningElectricServer;
+
+    before(async () => {
+      admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await admin.connect();
+      await admin.query(`CREATE SCHEMA IF NOT EXISTS "${schemaName}"`);
+      await admin.query(`
+        CREATE TABLE "${schemaName}".channels (
+          id INT PRIMARY KEY,
+          name TEXT NOT NULL
+        );
+        CREATE TABLE "${schemaName}".messages (
+          id INT PRIMARY KEY,
+          channel_id INT NOT NULL,
+          author TEXT NOT NULL,
+          score INT NOT NULL
+        );
+        INSERT INTO "${schemaName}".channels VALUES (1, 'general'), (2, 'eng'), (3, 'random');
+        INSERT INTO "${schemaName}".messages VALUES
+          (10, 1, 'alice', 5),
+          (11, 2, 'bob', 20),
+          (12, 2, 'cara', 15);
+      `);
+
+      electric = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: LIVE_PG_URL,
+        slotName,
+        publicationName: pubName,
+        livePollTimeoutMs: 500,
+        sseHeartbeatIntervalMs: 300,
+      });
+    });
+
+    after(async () => {
+      await electric?.stop();
+      if (admin) {
+        await admin
+          .query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
+          .catch(() => {});
+        await admin
+          .query(`SELECT pg_drop_replication_slot('${slotName}')`)
+          .catch(() => {});
+        await admin
+          .query(`DROP PUBLICATION IF EXISTS "${pubName}"`)
+          .catch(() => {});
+        await admin.close().catch(() => {});
+      }
+    });
+
+    it("streams multi-table JOIN + correlated subquery + GROUP BY + ORDER BY LIMIT live over real Postgres WAL", async () => {
+      const sql = `
+        SELECT
+          c.id,
+          c.name,
+          COUNT(m.id) AS msg_count,
+          COALESCE(SUM(m.score), 0) AS total_score,
+          (SELECT m2.author FROM "${schemaName}".messages m2 WHERE m2.channel_id = c.id ORDER BY m2.score DESC, m2.id ASC LIMIT 1) AS top_author
+        FROM "${schemaName}".channels c
+        LEFT JOIN "${schemaName}".messages m ON m.channel_id = c.id
+        GROUP BY c.id, c.name
+        ORDER BY total_score DESC, c.id ASC
+        LIMIT 2
+      `;
+
+      const stream = new LiveQueryStream({
+        url: `${electric.url}/v1/query`,
+        sql,
+        liveSse: true,
+      });
+
+      try {
+        await stream.waitForUpToDate();
+        assert.deepEqual(stream.rows, [
+          { id: 2, name: "eng", msg_count: 2, total_score: 35, top_author: "bob" },
+          { id: 1, name: "general", msg_count: 1, total_score: 5, top_author: "alice" },
+        ]);
+
+        // Write to real Postgres: insert high-scoring message in `random` (id=3) -> pushes `general` out of LIMIT 2!
+        await admin.query(`
+          INSERT INTO "${schemaName}".messages VALUES (13, 3, 'dan', 100);
+          UPDATE "${schemaName}".messages SET score = 50 WHERE id = 12;
+        `);
+
+        const expectedAfter = [
+          { id: 3, name: "random", msg_count: 1, total_score: 100, top_author: "dan" },
+          { id: 2, name: "eng", msg_count: 2, total_score: 70, top_author: "cara" },
+        ];
+
+        await waitFor(
+          () => JSON.stringify(stream.rows) === JSON.stringify(expectedAfter),
+          6000
+        );
+        assert.deepEqual(stream.rows, expectedAfter);
+      } finally {
+        stream.close();
+      }
+    });
+  }
+);
