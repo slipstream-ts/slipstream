@@ -5,7 +5,10 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { makeSubqueryValueHash } from "../src/engine/subquery-tags.ts";
-import type { PublicationManager, PublishedRelation } from "../src/pg/publication-manager.ts";
+import {
+  PublicationManager,
+  type PublishedRelation,
+} from "../src/pg/publication-manager.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   isChangeMessage,
@@ -252,5 +255,37 @@ describe("Subquery Dependency & Publication Rehydration Across SQLite Restarts (
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("coalesces bulk restoreShapes() into a single scheduled flush & single PG connection with default zero debounce", async () => {
+    let connectionAttempts = 0;
+    let flushPasses = 0;
+
+    const pm = new PublicationManager({
+      publicationName: "electric_publication_default",
+      databaseUrl: "postgresql://postgres:password@127.0.0.1:5432/electric",
+      updateDebounceTimeoutMs: 0,
+      onConfigureCast() {
+        flushPasses++;
+      },
+      pgStreamFactory() {
+        connectionAttempts++;
+        throw new Error("simulated connection close");
+      },
+    });
+
+    const entries = Array.from({ length: 25 }, (_, i) => ({
+      handle: `restored-handle-${i}`,
+      relations: [{ oid: 9000 + (i % 5), schema: "public", table: `t_${i % 5}` }],
+    }));
+
+    await assert.rejects(
+      () => pm.restoreShapes(entries),
+      /simulated connection close/
+    );
+
+    assert.equal(flushPasses, 1);
+    assert.equal(connectionAttempts, 1);
+    await pm.close();
   });
 });

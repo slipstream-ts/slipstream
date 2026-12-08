@@ -112,6 +112,8 @@ export class PublicationManager {
 
   private pendingWaiters: PendingWaiter[] = [];
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private microtaskScheduled = false;
+  private microtaskGeneration = 0;
   private flushInFlight: Promise<void> | null = null;
   private needsAnotherPass = false;
   private restorePromise: Promise<void> = Promise.resolve();
@@ -218,7 +220,13 @@ export class PublicationManager {
       const allCommitted = Array.from(existingHandleMap.keys()).every((k) =>
         this.committedRelKeys.has(k)
       );
-      if (allCommitted && !this.debounceTimer && !this.flushInFlight && !opts?.selectsGeneratedColumns) {
+      if (
+        allCommitted &&
+        !this.debounceTimer &&
+        !this.microtaskScheduled &&
+        !this.flushInFlight &&
+        !opts?.selectsGeneratedColumns
+      ) {
         return;
       }
     }
@@ -250,7 +258,12 @@ export class PublicationManager {
     }
 
     // Fast path: every relation is already committed in the publication and no pending flush is reconfiguring it
-    if (allAlreadyCommitted && !this.debounceTimer && !this.flushInFlight) {
+    if (
+      allAlreadyCommitted &&
+      !this.debounceTimer &&
+      !this.microtaskScheduled &&
+      !this.flushInFlight
+    ) {
       return;
     }
 
@@ -312,9 +325,15 @@ export class PublicationManager {
         }
       }
       this.pendingWaiters = remaining;
-      if (this.pendingWaiters.length === 0 && this.debounceTimer) {
-        clearTimeout(this.debounceTimer);
-        this.debounceTimer = null;
+      if (this.pendingWaiters.length === 0) {
+        if (this.debounceTimer) {
+          clearTimeout(this.debounceTimer);
+          this.debounceTimer = null;
+        }
+        if (this.microtaskScheduled) {
+          this.microtaskScheduled = false;
+          this.microtaskGeneration++;
+        }
       }
       return;
     }
@@ -353,6 +372,10 @@ export class PublicationManager {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.microtaskScheduled) {
+      this.microtaskScheduled = false;
+      this.microtaskGeneration++;
+    }
     if (this.flushInFlight) {
       await this.flushInFlight.catch(() => {});
     }
@@ -364,12 +387,16 @@ export class PublicationManager {
       this.needsAnotherPass = true;
       return;
     }
-    if (this.debounceTimer) {
+    if (this.debounceTimer || this.microtaskScheduled) {
       return;
     }
 
+    const gen = ++this.microtaskGeneration;
     const run = () => {
+      if (this.microtaskGeneration !== gen) return;
       this.debounceTimer = null;
+      this.microtaskScheduled = false;
+      if (this.closed) return;
       this.flushInFlight = this.executeFlushPass().finally(() => {
         this.flushInFlight = null;
         if (this.needsAnotherPass || this.pendingWaiters.length > 0) {
@@ -380,6 +407,7 @@ export class PublicationManager {
     };
 
     if (this.updateDebounceTimeoutMs <= 0) {
+      this.microtaskScheduled = true;
       queueMicrotask(run);
     } else {
       this.debounceTimer = setTimeout(run, this.updateDebounceTimeoutMs);
