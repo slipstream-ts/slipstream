@@ -163,5 +163,70 @@ describe(
       );
       assert.equal(res.status, 400, res.body);
     });
+
+    it("keeps LIMIT when `subset__order_by` ends with a line comment", async () => {
+      const res = await getShape(electric, {
+        table,
+        offset: "-1",
+        subset__order_by: "id -- newest last",
+        subset__limit: "1",
+      });
+      assert.equal(res.status, 200, res.body);
+      assert.equal(orgsIn(res.body).length, 1, "LIMIT 1 was commented out");
+    });
+
+    it("serves a subset when a where clause ends with a line comment", async () => {
+      const res = await getShape(electric, {
+        table,
+        offset: "-1",
+        where: "org = 2 -- tenant filter",
+        subset__where: "id > 0 -- everything",
+        subset__order_by: "id",
+        subset__limit: "10",
+      });
+      assert.equal(res.status, 200, res.body);
+      assert.deepEqual(orgsIn(res.body), ["2", "2"]);
+    });
+
+    it("runs subquery move-ins when the where clause ends with a line comment", async () => {
+      const teams = `rv23_teams_${runTag}`;
+      const members = `rv23_members_${runTag}`;
+      await admin.query(
+        `CREATE TABLE "${teams}" (id TEXT PRIMARY KEY, active BOOLEAN NOT NULL);
+         CREATE TABLE "${members}" (id TEXT PRIMARY KEY, team_id TEXT NOT NULL, username TEXT NOT NULL);
+         INSERT INTO "${teams}" VALUES ('t1', true), ('t2', false);
+         INSERT INTO "${members}" VALUES ('m1', 't1', 'alice'), ('m2', 't2', 'bob')`
+      );
+      try {
+        const where = `team_id IN (SELECT id FROM "${teams}" WHERE active = true) -- active teams only`;
+        const first = await getShape(electric, { table: members, offset: "-1", where });
+        assert.equal(first.status, 200, first.body);
+        assert.match(first.body, /alice/);
+        assert.doesNotMatch(first.body, /bob/);
+
+        // Activating t2 moves bob in. The move-in query appends
+        // `AND "team_id" = ANY($1)` after the where clause.
+        await admin.query(`UPDATE "${teams}" SET active = true WHERE id = 't2'`);
+        let offset = first.offset!;
+        let seen = "";
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline && !/bob/.test(seen)) {
+          const live = await getShape(electric, {
+            table: members,
+            offset,
+            handle: first.handle!,
+            where,
+            live: "true",
+          });
+          assert.equal(live.status, 200, live.body);
+          seen += live.body;
+          offset = live.offset ?? offset;
+        }
+        assert.match(seen, /bob/, "bob never moved in");
+      } finally {
+        await admin.query(`DROP TABLE IF EXISTS "${members}"`).catch(() => {});
+        await admin.query(`DROP TABLE IF EXISTS "${teams}"`).catch(() => {});
+      }
+    });
   }
 );

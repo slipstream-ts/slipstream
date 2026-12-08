@@ -1764,13 +1764,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         ? buildOrderedParamList(subset.params, subset.where)
         : [];
 
+      // Each client-written fragment is followed by a newline: a fragment may end
+      // with a `--` comment, which would otherwise comment out what comes next
+      // (the closing parenthesis, or LIMIT / OFFSET).
       const whereParts: string[] = [];
       if (def.where) {
-        whereParts.push(`(${def.where})`);
+        whereParts.push(`(${def.where}\n)`);
       }
       if (subset.where) {
         const shifted = shiftSqlPlaceholders(subset.where, baseParams.length);
-        whereParts.push(`(${shifted})`);
+        whereParts.push(`(${shifted}\n)`);
       }
 
       let sql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
@@ -1778,7 +1781,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         sql += ` WHERE ${whereParts.join(" AND ")}`;
       }
       if (subset.orderBy) {
-        sql += ` ORDER BY ${subset.orderBy}`;
+        sql += ` ORDER BY ${subset.orderBy}\n`;
       }
       if (subset.limit !== undefined) {
         sql += ` LIMIT ${Math.floor(subset.limit)}`;
