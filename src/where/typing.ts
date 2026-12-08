@@ -662,14 +662,97 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   }
 }
 
+/** Functions that return a part of their first argument, in another case or trimmed. */
+const TEXT_PART_FNS = new Set(["LOWER", "UPPER", "TRIM", "BTRIM"]);
+/** Functions that return one of their arguments as it is. */
+const WHOLE_ARGUMENT_FNS = new Set(["COALESCE", "GREATEST", "LEAST"]);
+
+type TextSource = "row" | "constant" | "built";
+const textSources = new WeakMap<WhereAst, TextSource>();
+
 /**
- * Whether the value of `node` is a column's own value: the column, or casts of it. Text built
- * by an expression (`t || 'e9999'`) is not, since part of it comes from the where clause.
+ * Where the text of `node` comes from, for a text that is read as a number:
+ * - "row": from values of the row. `t`, `lower(t)`, `t || u` and `coalesce(t, '0')` are: every
+ *   character comes from a column, or the whole text is a constant of the where clause (which
+ *   `findCollationProblems` holds to the limit for constants, see `wholeValueConstants`).
+ * - "constant": a constant of the where clause.
+ * - "built": anything else. In `t || 'e9999'` the where clause supplies part of the number, so
+ *   the limit for constants still applies to the result.
  */
-export function isColumnValue(node: WhereAst): boolean {
-  let n = node;
-  while (n.kind === "cast") n = n.expr;
-  return n.kind === "column";
+function textSource(node: WhereAst): TextSource {
+  const known = textSources.get(node);
+  if (known !== undefined) return known;
+  const oneOf = (nodes: WhereAst[]): TextSource => {
+    const sources = nodes.map(textSource);
+    if (sources.length === 0 || sources.includes("built")) return "built";
+    return sources.includes("row") ? "row" : "constant";
+  };
+  const allRow = (nodes: WhereAst[]): TextSource =>
+    nodes.length > 0 && nodes.every((n) => textSource(n) === "row") ? "row" : "built";
+  let source: TextSource = "built";
+  switch (node.kind) {
+    case "column":
+      source = "row";
+      break;
+    case "literal":
+    case "param":
+      source = "constant";
+      break;
+    case "cast":
+      source = textSource(node.expr);
+      break;
+    case "array":
+      source = oneOf(node.elements);
+      break;
+    case "binary":
+      if (node.op === "||") source = allRow([node.left, node.right]);
+      break;
+    case "call":
+      if (WHOLE_ARGUMENT_FNS.has(node.fnName)) source = oneOf(node.args);
+      else if (node.fnName === "NULLIF") source = oneOf(node.args.slice(0, 1));
+      else if (TEXT_PART_FNS.has(node.fnName)) source = allRow(node.args.slice(0, 1));
+      else if (node.fnName === "CONCAT") source = allRow(node.args);
+      break;
+    default:
+      break;
+  }
+  textSources.set(node, source);
+  return source;
+}
+
+/**
+ * Whether the text of `node` is a value of the row and not a constant of the where clause (see
+ * `PgNumeric.parse`): a column, or an expression that only passes on, joins, trims or changes
+ * the case of column text.
+ */
+export function isRowText(node: WhereAst): boolean {
+  return textSource(node) === "row";
+}
+
+/**
+ * The constants that can be the whole value of `node`: the '0' of `coalesce(t, '0')`, the
+ * elements of `ARRAY[t, '5']`, the argument of `lower('1E5')`. A cast of `node` to numeric
+ * reads them as numbers.
+ */
+function wholeValueConstants(node: WhereAst): WhereAst[] {
+  switch (node.kind) {
+    case "literal":
+    case "param":
+      return [node];
+    case "cast":
+      return wholeValueConstants(node.expr);
+    case "array":
+      return node.elements.flatMap(wholeValueConstants);
+    case "call":
+      if (WHOLE_ARGUMENT_FNS.has(node.fnName)) return node.args.flatMap(wholeValueConstants);
+      // lower('1E1001') and trim(' 1e1001 ') are that constant as well.
+      if ((node.fnName === "NULLIF" || TEXT_PART_FNS.has(node.fnName)) && node.args[0]) {
+        return wholeValueConstants(node.args[0]);
+      }
+      return [];
+    default:
+      return [];
+  }
 }
 
 export function referencesColumn(node: WhereAst): boolean {
@@ -1662,14 +1745,20 @@ export function findCollationProblems(
         );
         for (const a of node.args) visit(a);
         return;
-      case "cast":
+      case "cast": {
+        // coalesce(t, '1e1001')::numeric: a constant that can be the whole value is read as a
+        // number too, the same as '1e1001'::numeric.
+        const constants = wholeValueConstants(node.expr);
         if (!node.isArray) {
-          checkNumber(nodeInfo(node, colMap).type, node.expr);
+          checkNumber(nodeInfo(node, colMap).type, node.expr, ...constants);
         } else {
-          checkArrayNumbers(arrayElementInfo(node, colMap).type, node.expr);
+          const elem = arrayElementInfo(node, colMap).type;
+          checkNumber(elem, ...constants);
+          checkArrayNumbers(elem, node.expr, ...constants);
         }
         visit(node.expr);
         return;
+      }
       case "unary":
       case "is":
         visit(node.expr);
