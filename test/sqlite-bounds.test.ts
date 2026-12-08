@@ -31,6 +31,9 @@ describe("SQLite memory & disk bounds", () => {
       journalSizeLimitBytes: 8_388_608,
     });
 
+    // The store holds an exclusive lock on its file while open, so inspect it
+    // from a second connection only after closing.
+    store.close();
     try {
       const inspect = new DatabaseSync(dbPath);
       try {
@@ -43,7 +46,6 @@ describe("SQLite memory & disk bounds", () => {
         inspect.close();
       }
     } finally {
-      store.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

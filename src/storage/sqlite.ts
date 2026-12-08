@@ -149,6 +149,11 @@ export interface SqliteStoreOptions {
    * some container limits.
    */
   mmapSizeMb?: number;
+  /**
+   * How long to wait for another process that still has this SQLite file open
+   * (default 60000 ms). See the exclusive-lock note in the constructor.
+   */
+  lockTimeoutMs?: number;
 }
 
 /**
@@ -245,6 +250,38 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       parseNonNegativeIntEnv("ELECTRIC_SQLITE_JOURNAL_SIZE_LIMIT", 33_554_432);
 
     this.db = new DatabaseSync(filename);
+    const onDisk = filename !== ":memory:" && filename !== "";
+    if (onDisk) {
+      // One process owns the file at a time. In exclusive locking mode with WAL, the
+      // first read takes an exclusive lock that is held until `close()` (or until the
+      // process dies). During a rolling deploy on one machine, the new process waits
+      // here until the old one has finished its graceful shutdown, so it never loads
+      // shape state that the old process is still writing, and it only starts
+      // replication after the old process has released the slot.
+      const lockTimeoutMs = options.lockTimeoutMs ?? 60_000;
+      this.db.exec(`
+        PRAGMA locking_mode = EXCLUSIVE;
+        PRAGMA busy_timeout = ${Math.max(0, Math.floor(lockTimeoutMs))};
+      `);
+      try {
+        // auto_vacuum only takes effect if it is set before the database file is
+        // initialised, which switching a new file to WAL does.
+        this.db.exec(`
+          PRAGMA auto_vacuum = INCREMENTAL;
+          PRAGMA journal_mode = WAL;
+        `);
+      } catch (err) {
+        this.db.close();
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/locked|busy/i.test(msg)) {
+          throw new Error(
+            `SQLite file "${filename}" is still in use by another electric-ts process ` +
+              `(waited ${lockTimeoutMs} ms for it to stop)`
+          );
+        }
+        throw err;
+      }
+    }
     this.db.exec(`
       PRAGMA auto_vacuum = INCREMENTAL;
       PRAGMA journal_mode = WAL;
@@ -1284,12 +1321,19 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     }
   }
 
+  /**
+   * Flushes the SQLite WAL into the main database file and closes it, so the next
+   * process opens a clean file without replaying a large WAL.
+   */
   close(): void {
+    if (!this.db.isOpen) return;
     if (this.reclaimTimer) {
       clearTimeout(this.reclaimTimer);
       this.reclaimTimer = null;
     }
-    this.reclaimDiskSpace(512, "PASSIVE");
+    // Reclaim freed pages, then fold the WAL into the main file so the next process
+    // opens a clean database.
+    this.reclaimDiskSpace(512, "TRUNCATE");
     this.db.close();
   }
 }

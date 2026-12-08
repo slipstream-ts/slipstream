@@ -1186,6 +1186,8 @@ export class PostgresWireClient {
     startLsn?: bigint;
     createSlotIfMissing?: boolean;
     statusIntervalMs?: number;
+    /** After `signal` aborts, how long to wait for Postgres to end the stream before closing the socket. */
+    stopTimeoutMs?: number;
     signal?: AbortSignal;
     seedRelations?: RelationInfo[];
     onAssemblerReady?: (assembler: PgOutputTransactionAssembler) => void;
@@ -1269,13 +1271,35 @@ export class PostgresWireClient {
       statusTimer.unref();
     }
 
+    // Graceful stop: when `signal` aborts, finish the transaction being applied, report
+    // the final applied LSN to Postgres, then send CopyDone so the walsender ends the
+    // stream and releases the replication slot right away for the next instance.
+    let copyDoneSent = false;
+    let applying = false;
+    let forceCloseTimer: ReturnType<typeof setTimeout> | null = null;
+    const beginStop = async () => {
+      if (copyDoneSent) return;
+      copyDoneSent = true;
+      forceCloseTimer = setTimeout(() => {
+        void this.close();
+      }, options.stopTimeoutMs ?? 3_000);
+      try {
+        await sendStandbyStatusUpdate(false);
+        await this.writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
+      } catch {
+        void this.close();
+      }
+    };
     const onAbort = () => {
-      void this.close();
+      if (!applying) void beginStop();
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      while (!options.signal?.aborted) {
+      if (options.signal?.aborted) {
+        await beginStop();
+      }
+      while (true) {
         const frame = await this.requireFrames().nextFrame();
 
         if (frame.type === "d") {
@@ -1297,7 +1321,13 @@ export class PostgresWireClient {
               lastReceivedLsn = walStart;
             }
 
-            const committed = await assembler.pushBinaryFrame(pgOutputPayload);
+            applying = true;
+            let committed: CommittedTransaction | null;
+            try {
+              committed = await assembler.pushBinaryFrame(pgOutputPayload);
+            } finally {
+              applying = false;
+            }
             if (committed) {
               if (committed.lsn > lastAppliedLsn) {
                 lastAppliedLsn = committed.lsn;
@@ -1306,6 +1336,9 @@ export class PostgresWireClient {
                 lastReceivedLsn = lastAppliedLsn;
               }
               await sendStandbyStatusUpdate(false);
+            }
+            if (options.signal?.aborted && !copyDoneSent) {
+              await beginStop();
             }
           } else if (subType === "k") {
             const walEnd = view.getBigUint64(1, false);
@@ -1318,7 +1351,12 @@ export class PostgresWireClient {
             }
           }
         } else if (frame.type === "c") {
-          await this.writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
+          if (copyDoneSent) {
+            // Postgres confirmed our CopyDone. Report anything applied after it was sent.
+            await sendStandbyStatusUpdate(false).catch(() => {});
+          } else {
+            await this.writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
+          }
           break;
         } else if (frame.type === "E") {
           const errFields = parseErrorFields(frame.payload);
@@ -1329,6 +1367,7 @@ export class PostgresWireClient {
       }
     } finally {
       clearInterval(statusTimer);
+      if (forceCloseTimer) clearTimeout(forceCloseTimer);
       options.signal?.removeEventListener("abort", onAbort);
     }
   }
