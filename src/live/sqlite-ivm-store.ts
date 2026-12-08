@@ -244,11 +244,12 @@ const FLOAT_VIEW = new DataView(FLOAT_BUF);
 const FLOAT_BYTES = new Uint8Array(FLOAT_BUF);
 
 function pushOrderPreservingFloat64(out: number[], num: number): void {
-  const normalized = Number.isNaN(num)
-    ? Number.POSITIVE_INFINITY
-    : num === 0
-      ? 0
-      : num;
+  if (Number.isNaN(num)) {
+    // PostgreSQL IEEE-754 float ordering places `NaN > +Infinity` (`0xfff0...`)
+    out.push(0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
+    return;
+  }
+  const normalized = num === 0 ? 0 : num;
   FLOAT_VIEW.setFloat64(0, normalized, false); // big-endian
   if ((FLOAT_BYTES[0]! & 0x80) !== 0) {
     for (let i = 0; i < 8; i++) out.push(FLOAT_BYTES[i]! ^ 0xff);
@@ -413,6 +414,25 @@ export function encodeSortKeyHex(
   return bytesToHex(out);
 }
 
+/**
+ * Prefix-free order-preserving sort key for a single non-null scalar value,
+ * enabling `O(log U)` `MIN(x)` (`isDesc=false`) and `MAX(x)` (`isDesc=true`)
+ * lookups in SQLite's `WITHOUT ROWID` `ivm_topk_entries` B-tree.
+ */
+export function encodeScalarExtremaSortKeyHex(
+  val: unknown,
+  isDesc: boolean
+): string {
+  const compBytes: number[] = [];
+  encodeNonNullValuePrefixFree(compBytes, val);
+  if (isDesc) {
+    for (let i = 0; i < compBytes.length; i++) {
+      compBytes[i] = compBytes[i]! ^ 0xff;
+    }
+  }
+  return bytesToHex(compBytes);
+}
+
 // ============================================================================
 // 3. `SqliteIvmStateStore` — Single-Pass UPSERT SQLite B-Tree Backing Store
 // ============================================================================
@@ -482,6 +502,7 @@ interface IvmPreparedStmts {
   deleteTopKEntry: StatementSync;
   scanTopKByCorr: StatementSync;
   getFirstTopKSample: StatementSync;
+  getFirstTopKEntry: StatementSync;
   deleteTopKByHandle: StatementSync;
 
   addOutputEntryDelta: StatementSync;
@@ -747,6 +768,12 @@ export class SqliteIvmStateStore {
       `),
       getFirstTopKSample: this.db.prepare(`
         SELECT val_json FROM ivm_topk_entries
+        WHERE handle = ? AND op_id = ? AND corr_key = ? AND mult > 0
+        ORDER BY sort_key ASC, val_hash ASC
+        LIMIT 1
+      `),
+      getFirstTopKEntry: this.db.prepare(`
+        SELECT sort_key, val_hash, val_json FROM ivm_topk_entries
         WHERE handle = ? AND op_id = ? AND corr_key = ? AND mult > 0
         ORDER BY sort_key ASC, val_hash ASC
         LIMIT 1
@@ -1393,6 +1420,22 @@ export class SqliteIvmStateStore {
     return row ? decodeIvmValue<TupleValues>(row.val_json) : null;
   }
 
+  public getFirstTopKEntry(
+    handle: string,
+    opId: number,
+    corrKey: string
+  ): { sortKey: string; valHash: string; valJson: string } | null {
+    const row = this.stmts.getFirstTopKEntry.get(handle, opId, corrKey) as
+      | { sort_key: string; val_hash: string; val_json: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      sortKey: row.sort_key,
+      valHash: row.val_hash,
+      valJson: row.val_json,
+    };
+  }
+
   public readTopKSlice(
     handle: string,
     opId: number,
@@ -1499,7 +1542,9 @@ export type AlgebraicAggKind =
   | "sum"
   | "avg"
   | "bool_and"
-  | "bool_or";
+  | "bool_or"
+  | "min"
+  | "max";
 
 export interface AlgebraicAggSpec {
   readonly kind: AlgebraicAggKind;
@@ -1510,7 +1555,14 @@ export interface AlgebraicAggSpec {
 type AlgebraicAccState =
   | { k: "c"; n: number }
   | { k: "s"; n: number; bi: string; fc: number; fs: number; nan: number }
-  | { k: "b"; t: number; f: number };
+  | { k: "b"; t: number; f: number }
+  | {
+      k: "m";
+      n: number;
+      sk: string | null;
+      vh: string | null;
+      vj: string | null;
+    };
 
 export function tryBuildAlgebraicAggSpecs(
   aggCalls: readonly FuncCall[]
@@ -1554,6 +1606,13 @@ export function tryBuildAlgebraicAggSpecs(
         argExpr: args[0],
         filterExpr: fc.agg_filter,
       });
+    } else if (fnName === "min" || fnName === "max") {
+      if (args.length !== 1) return null;
+      specs.push({
+        kind: fnName,
+        argExpr: args[0],
+        filterExpr: fc.agg_filter,
+      });
     } else {
       return null;
     }
@@ -1570,6 +1629,9 @@ function createZeroAlgebraicAccs(
     }
     if (s.kind === "sum" || s.kind === "avg") {
       return { k: "s", n: 0, bi: "0", fc: 0, fs: 0, nan: 0 };
+    }
+    if (s.kind === "min" || s.kind === "max") {
+      return { k: "m", n: 0, sk: null, vh: null, vj: null };
     }
     return { k: "b", t: 0, f: 0 };
   });
@@ -1590,12 +1652,21 @@ function coerceBoolForAgg(val: unknown): boolean | null {
   return null;
 }
 
+function extremaSubOpId(opId: number, aggIdx: number): number {
+  return -(opId * 1024 + aggIdx + 1);
+}
+
 function applyRowDeltaToAlgebraicAccs(
   specs: readonly AlgebraicAggSpec[],
   accs: AlgebraicAccState[],
   tuple: TupleValues,
   delta: number,
-  ctx: EvalContext
+  ctx: EvalContext,
+  store: SqliteIvmStateStore,
+  handle: string,
+  opId: number,
+  gKey: string,
+  extremaNeedsReseek: boolean[] | null
 ): void {
   for (let i = 0; i < specs.length; i++) {
     const spec = specs[i]!;
@@ -1631,6 +1702,37 @@ function applyRowDeltaToAlgebraicAccs(
           acc.fs += num * delta;
         }
       }
+    } else if ((spec.kind === "min" || spec.kind === "max") && acc.k === "m") {
+      const sortHex = encodeScalarExtremaSortKeyHex(val, spec.kind === "max");
+      const valJson = encodeIvmValue(val);
+      const valHash = computeCompactValHash(valJson);
+      store.addTopKEntryEncoded(
+        handle,
+        extremaSubOpId(opId, i),
+        gKey,
+        sortHex,
+        valHash,
+        valJson,
+        delta
+      );
+      acc.n += delta;
+      if (delta > 0) {
+        if (!extremaNeedsReseek || !extremaNeedsReseek[i]) {
+          if (
+            acc.sk === null ||
+            sortHex < acc.sk ||
+            (sortHex === acc.sk && (acc.vh === null || valHash < acc.vh))
+          ) {
+            acc.sk = sortHex;
+            acc.vh = valHash;
+            acc.vj = valJson;
+          }
+        }
+      } else if (extremaNeedsReseek) {
+        if (acc.sk === null || sortHex <= acc.sk) {
+          extremaNeedsReseek[i] = true;
+        }
+      }
     } else if (acc.k === "b") {
       const b = coerceBoolForAgg(val);
       if (b === true) acc.t += delta;
@@ -1660,6 +1762,10 @@ function finalizeAlgebraicAccValue(
     // `avg`
     const total = Number(BigInt(acc.bi)) + acc.fs;
     return total / acc.n;
+  }
+  if (acc.k === "m") {
+    if (acc.n <= 0 || acc.vj === null) return null;
+    return decodeIvmValue(acc.vj);
   }
   // `bool_and` / `bool_or`
   if (acc.t + acc.f <= 0) return null;
@@ -1696,6 +1802,9 @@ export function createSqliteAlgebraicGroupByOperator(options: {
   const corrCount = corrIndicesInInput.length;
   const postWidth = groupCount + aggCount + corrCount;
   const isGlobal = groupCount === 0;
+  const hasExtremaAggs = specs.some(
+    (s) => s.kind === "min" || s.kind === "max"
+  );
 
   return (rowStream) => {
     const rowReader = rowStream.connectReader();
@@ -1786,10 +1895,52 @@ export function createSqliteAlgebraicGroupByOperator(options: {
             ? (JSON.parse(prev.accJson) as AlgebraicAccState[])
             : createZeroAlgebraicAccs(specs);
 
+          const extremaNeedsReseek = hasExtremaAggs
+            ? new Array<boolean>(aggCount).fill(false)
+            : null;
           domainMult += batch.domDelta;
           for (const [tup, diff] of batch.rows) {
             totalMult += diff;
-            applyRowDeltaToAlgebraicAccs(specs, accs, tup, diff, preGroupCtx);
+            applyRowDeltaToAlgebraicAccs(
+              specs,
+              accs,
+              tup,
+              diff,
+              preGroupCtx,
+              store,
+              handle,
+              opId,
+              gKey,
+              extremaNeedsReseek
+            );
+          }
+
+          if (hasExtremaAggs && extremaNeedsReseek) {
+            for (let a = 0; a < aggCount; a++) {
+              const acc = accs[a]!;
+              if (acc.k !== "m") continue;
+              if (acc.n <= 0) {
+                acc.n = 0;
+                acc.sk = null;
+                acc.vh = null;
+                acc.vj = null;
+              } else if (extremaNeedsReseek[a] || acc.vj === null) {
+                const top = store.getFirstTopKEntry(
+                  handle,
+                  extremaSubOpId(opId, a),
+                  gKey
+                );
+                if (top) {
+                  acc.sk = top.sortKey;
+                  acc.vh = top.valHash;
+                  acc.vj = top.valJson;
+                } else {
+                  acc.sk = null;
+                  acc.vh = null;
+                  acc.vj = null;
+                }
+              }
+            }
           }
 
           const meta: [string, unknown[], unknown[]] = batch.hasMetaSample
