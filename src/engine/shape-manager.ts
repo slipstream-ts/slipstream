@@ -1593,6 +1593,16 @@ export class ShapeManager {
     }
 
     if (this.maxShapes > 0 && this.byHandle.size > this.maxShapes) {
+      // Shapes that were already invalidated (TRUNCATE, schema change, isolated error) stay
+      // in `byHandle` and count towards the cap but serve nothing: drop them before any
+      // live shape, wherever they sit in LRU order.
+      for (const [handle, instance] of Array.from(this.byHandle.entries())) {
+        if (this.byHandle.size <= this.maxShapes) break;
+        if (!instance.isInvalidated || handle === keepHandle) continue;
+        if (this.deleteShape({ handle })) {
+          evicted.push(handle);
+        }
+      }
       for (const [handle, lastAccess] of Array.from(this.lastAccessedAt.entries())) {
         if (this.byHandle.size <= this.maxShapes) break;
         if (nowMs - lastAccess < this.maxShapesGraceMs) continue;

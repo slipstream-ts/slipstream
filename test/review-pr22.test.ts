@@ -519,4 +519,42 @@ describe("Shape eviction: bookkeeping", () => {
     assert.deepEqual(store.listHandles(), []);
   });
 
+  it("evicts already-invalidated shapes before live ones when over maxShapes", async () => {
+    const { manager } = createManager({ maxShapes: 2 });
+    const live = await manager.getOrCreateShape(notesDef("a"));
+    const doomed = await manager.getOrCreateShape({
+      schema: "public",
+      table: "users",
+      replica: "default",
+    });
+
+    await manager.applyTransaction({
+      xid: 91,
+      lsn: 20n,
+      commitTimestampUs: 1000n,
+      changes: [
+        {
+          kind: "truncate",
+          relations: [usersRel],
+          cascade: false,
+          restartIdentity: false,
+        },
+      ],
+    });
+    assert.equal(doomed.isInvalidated, true);
+
+    const replacement = await manager.getOrCreateShape({
+      schema: "public",
+      table: "users",
+      replica: "default",
+    });
+
+    assert.equal(replacement.isInvalidated, false);
+    assert.equal(
+      live.isInvalidated,
+      false,
+      "a live shape was evicted while a dead one still held a slot"
+    );
+  });
+
 });
