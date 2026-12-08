@@ -437,3 +437,63 @@ describe(
     });
   }
 );
+
+describe(
+  "PR #23 review: publication names with capitals (live PostgreSQL)",
+  { skip: !pgAvailable },
+  () => {
+    const runTag = Date.now().toString(36);
+    const table = `rv23_pub_items_${runTag}`;
+    const slotName = `rv23_pubcase_slot_${runTag}`;
+    const pubName = `Rv23_Mixed,Case_${runTag}`;
+    let admin: PostgresWireClient;
+    let electric: RunningElectricServer;
+
+    before(async () => {
+      admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await admin.connect();
+      await admin.query(
+        `CREATE TABLE "${table}" (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO "${table}" VALUES (1, 'a')`
+      );
+      electric = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: LIVE_PG_URL,
+        slotName,
+        publicationName: pubName,
+        livePollTimeoutMs: 3000,
+      });
+    });
+
+    after(async () => {
+      await electric?.stop();
+      if (admin) {
+        await admin.query(`DROP TABLE IF EXISTS "${table}"`).catch(() => {});
+        await admin
+          .query(`SELECT pg_drop_replication_slot('${slotName}')`)
+          .catch(() => {});
+        await admin
+          .query(`DROP PUBLICATION IF EXISTS "${pubName}"`)
+          .catch(() => {});
+        await admin.close().catch(() => {});
+      }
+    });
+
+    it("streams changes when the publication name needs quoting", async () => {
+      // pgoutput splits `publication_names` like a list of SQL identifiers: it
+      // folds unquoted names to lower case and splits them at commas.
+      const first = await getShape(electric, { table, offset: "-1" });
+      assert.equal(first.status, 200, first.body);
+      await admin.query(`INSERT INTO "${table}" VALUES (2, 'live')`);
+      const live = await getShape(electric, {
+        table,
+        offset: first.offset!,
+        handle: first.handle!,
+        live: "true",
+      });
+      assert.equal(live.status, 200, live.body);
+      assert.match(live.body, /"name":"live"/);
+    });
+  }
+);

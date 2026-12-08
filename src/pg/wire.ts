@@ -1205,7 +1205,10 @@ export class PostgresWireClient {
     await this.applyDisplaySettings();
 
     const quotedSlot = `"${options.slotName.replace(/"/g, '""')}"`;
-    const quotedPub = `'${options.publicationName.replace(/'/g, "''")}'`;
+    // pgoutput reads `publication_names` as a comma-separated list of SQL
+    // identifiers: an unquoted name is folded to lower case and split at commas.
+    // So the name is quoted as an identifier first, then as a string literal.
+    const quotedPub = quoteLiteral(quoteIdent(options.publicationName));
 
     if (options.createSlotIfMissing) {
       try {
