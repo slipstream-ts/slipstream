@@ -1375,53 +1375,80 @@ function quoteLiteral(val: string): string {
   return `'${val.replace(/'/g, "''")}'`;
 }
 
-/**
- * Extracts ordered `$1..$n` parameter array from a `{ "1": ..., "2": ... }` record.
- */
-export function buildOrderedParamList(
-  params?: Record<string, unknown>,
-  sql?: string
-): unknown[] {
-  if (!params || Object.keys(params).length === 0) {
-    if (!sql) return [];
-  }
-  let maxIdx = 0;
-  if (params) {
-    for (const key of Object.keys(params)) {
-      const n = Number(key);
-      if (Number.isInteger(n) && n > maxIdx) {
-        maxIdx = n;
-      }
-    }
-  }
-  if (sql) {
-    const placeholderRe = /\$(\d+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = placeholderRe.exec(sql)) !== null) {
-      const n = Number(m[1]);
-      if (n > maxIdx) maxIdx = n;
-    }
-  }
-  const out: unknown[] = [];
-  for (let i = 1; i <= maxIdx; i++) {
-    out.push(params ? (params[String(i)] ?? null) : null);
-  }
-  return out;
+function isSqlIdentStart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code >= 0x80
+  );
+}
+
+function isSqlIdentCont(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    isSqlIdentStart(ch) ||
+    (code >= 48 && code <= 57) ||
+    code === 36 // $
+  );
 }
 
 /**
- * Shifts `$1, $2, ...` parameter placeholders outside string/identifier quotes by `offset`.
+ * Scans a PostgreSQL SQL fragment and invokes `onParam(n, raw)` for every positional
+ * parameter placeholder (`$1`, `$2`, ...) outside single-quoted strings (`'...'`),
+ * escape-string literals (`E'...'` / `e'...'`), dollar-quoted strings (`$$...$$` / `$tag$...$tag$`),
+ * double-quoted identifiers (`"..."`), unquoted identifiers (`col$2`), and `--` / nested `/* ... *\/` comments.
  */
-export function shiftSqlPlaceholders(sql: string, offset: number): string {
-  if (offset === 0) return sql;
+export function rewriteSqlPlaceholders(
+  sql: string,
+  onParam: (index: number, rawToken: string) => string
+): string {
   let out = "";
   let i = 0;
-  while (i < sql.length) {
+  const len = sql.length;
+
+  while (i < len) {
     const ch = sql[i]!;
+
+    // Escape-string literal (`E'...'` or `e'...'` with `\` and `''` escapes)
+    if (
+      (ch === "e" || ch === "E") &&
+      sql[i + 1] === "'" &&
+      (i === 0 || !isSqlIdentCont(sql[i - 1]!))
+    ) {
+      out += ch + "'";
+      i += 2;
+      while (i < len) {
+        const c = sql[i]!;
+        if (c === "\\") {
+          out += c;
+          i++;
+          if (i < len) {
+            out += sql[i]!;
+            i++;
+          }
+          continue;
+        }
+        out += c;
+        i++;
+        if (c === "'") {
+          if (sql[i] === "'") {
+            out += "'";
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Standard single-quoted string literal (`'...'` with `''` escape)
     if (ch === "'") {
       out += ch;
       i++;
-      while (i < sql.length) {
+      while (i < len) {
         const c = sql[i]!;
         out += c;
         i++;
@@ -1436,10 +1463,12 @@ export function shiftSqlPlaceholders(sql: string, offset: number): string {
       }
       continue;
     }
+
+    // Double-quoted identifier (`"..."` with `""` escape)
     if (ch === '"') {
       out += ch;
       i++;
-      while (i < sql.length) {
+      while (i < len) {
         const c = sql[i]!;
         out += c;
         i++;
@@ -1454,18 +1483,138 @@ export function shiftSqlPlaceholders(sql: string, offset: number): string {
       }
       continue;
     }
-    if (ch === "$" && i + 1 < sql.length && /\d/.test(sql[i + 1]!)) {
-      let j = i + 1;
-      while (j < sql.length && /\d/.test(sql[j]!)) j++;
-      const num = Number(sql.slice(i + 1, j));
-      out += `$${num + offset}`;
-      i = j;
+
+    // Single-line comment (`-- ...\n`)
+    if (ch === "-" && sql[i + 1] === "-") {
+      const start = i;
+      i += 2;
+      while (i < len && sql[i] !== "\n") i++;
+      out += sql.slice(start, i);
       continue;
     }
+
+    // Block comment (`/* ... */`, supporting PostgreSQL nested block comments)
+    if (ch === "/" && sql[i + 1] === "*") {
+      const start = i;
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth++;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      out += sql.slice(start, i);
+      continue;
+    }
+
+    // Dollar-quoted string (`$$...$$` or `$tag$...$tag$`; tag cannot start with a digit)
+    if (ch === "$") {
+      const next = sql[i + 1];
+      if (next === "$" || (next !== undefined && isSqlIdentStart(next))) {
+        let tagEnd = i + 1;
+        if (next !== "$") {
+          tagEnd++;
+          while (
+            tagEnd < len &&
+            sql[tagEnd] !== "$" &&
+            isSqlIdentCont(sql[tagEnd]!)
+          ) {
+            tagEnd++;
+          }
+        }
+        if (tagEnd < len && sql[tagEnd] === "$") {
+          const tag = sql.slice(i, tagEnd + 1);
+          const closeIdx = sql.indexOf(tag, tagEnd + 1);
+          if (closeIdx >= 0) {
+            out += sql.slice(i, closeIdx + tag.length);
+            i = closeIdx + tag.length;
+            continue;
+          }
+          out += sql.slice(i);
+          break;
+        }
+      }
+
+      // Positional parameter `$1`, `$2`, ...
+      if (next !== undefined && next >= "0" && next <= "9") {
+        let j = i + 1;
+        while (j < len && sql[j]! >= "0" && sql[j]! <= "9") j++;
+        const rawToken = sql.slice(i, j);
+        const num = Number(sql.slice(i + 1, j));
+        out += num >= 1 ? onParam(num, rawToken) : rawToken;
+        i = j;
+        continue;
+      }
+    }
+
+    // Unquoted identifier (may contain `$` in continuation characters, e.g. `col$2` or `date'...'`)
+    if (isSqlIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < len && isSqlIdentCont(sql[i]!)) i++;
+      out += sql.slice(start, i);
+      continue;
+    }
+
     out += ch;
     i++;
   }
+
   return out;
+}
+
+/**
+ * Extracts ordered `$1..$n` parameter array from a `{ "1": ..., "2": ... }` record.
+ */
+export function buildOrderedParamList(
+  params?: Record<string, unknown>,
+  sql?: string
+): unknown[] {
+  if (!params || Object.keys(params).length === 0) {
+    if (!sql) return [];
+  }
+  let maxIdx = 0;
+  if (params) {
+    for (const key of Object.keys(params)) {
+      const normalized = key.startsWith("$") ? key.slice(1) : key;
+      const n = Number(normalized);
+      if (Number.isInteger(n) && n > maxIdx) {
+        maxIdx = n;
+      }
+    }
+  }
+  if (sql) {
+    rewriteSqlPlaceholders(sql, (n, raw) => {
+      if (n > maxIdx) maxIdx = n;
+      return raw;
+    });
+  }
+  const out: unknown[] = [];
+  for (let i = 1; i <= maxIdx; i++) {
+    const val = params
+      ? String(i) in params
+        ? params[String(i)]
+        : `$${i}` in params
+          ? params[`$${i}`]
+          : null
+      : null;
+    out.push(val ?? null);
+  }
+  return out;
+}
+
+/**
+ * Shifts `$1, $2, ...` parameter placeholders outside string/identifier quotes by `offset`.
+ */
+export function shiftSqlPlaceholders(sql: string, offset: number): string {
+  if (offset === 0) return sql;
+  return rewriteSqlPlaceholders(sql, (num) => `$${num + offset}`);
 }
 
 /**
