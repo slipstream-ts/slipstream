@@ -706,7 +706,8 @@ describe("Shapes keep their canonical constants across a restart", () => {
         () => "created",
         (err: Error) => err.message
       );
-    assert.match(droppedJson, /orders jsonb values/);
+    // #27's check (findCollationProblems) reports this before findTypeProblems does.
+    assert.match(droppedJson, /"<" on jsonb is not supported/);
 
     const errors: string[] = [];
     const manager2 = new ShapeManager({
@@ -906,7 +907,7 @@ describe("Typed WHERE values against live Postgres", { skip: !pgOk }, () => {
   };
 
   it("answers 400 for what it can't reproduce of JSON", async () => {
-    assert.match((await whereError("j < '1'")).where![0]!, /"<" orders jsonb values/);
+    assert.match((await whereError("j < '1'")).where![0]!, /"<" on jsonb is not supported/);
     assert.match((await whereError(`(j || '{}') IS NOT NULL`)).where![0]!, /"\|\|" on jsonb values/);
     assert.match((await whereError("j @> '{not json'")).where![0]!, /invalid input syntax for type json/);
   });
