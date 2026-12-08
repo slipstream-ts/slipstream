@@ -124,7 +124,7 @@ Normally with ElectricSQL, you have to deploy a separate backend API proxy to ve
 
 With `electric-ts`, you can skip the extra server and drop an optional **`electric.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
 - **Auto-discovered on boot** (or specify a path via `ELECTRIC_AUTH=./path/to/auth.ts` or `electric-ts --auth ./path/to/auth.ts`; set `ELECTRIC_AUTH=false` to disable).
-- **`ELECTRIC_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
+- **`ELECTRIC_SECRET` becomes optional** when the auth file has a `shape` hook (an auth file with only `onRequest` / `onDelete` still needs it), so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
 - **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `ELECTRIC_SECRET` or `onDelete` allows them.
 
 ### 1. Server: `electric.auth.ts` (e.g. with Clerk)
@@ -216,7 +216,7 @@ export default defineAuth({
 | `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
 | `ELECTRIC_AUTH` | `electric.auth.ts` | Optional path to in-process auth/scoping module |
 | `ELECTRIC_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
-| `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
+| `ELECTRIC_SECRET` | *(required unless the auth file has a `shape` hook)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP/HTTPS listen port |

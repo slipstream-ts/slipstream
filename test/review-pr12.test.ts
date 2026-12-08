@@ -481,4 +481,47 @@ describe("Auth hook: CORS and startup", () => {
       await server.stop();
     }
   });
+
+  it("the CLI still requires ELECTRIC_SECRET when the auth file has no `shape` hook", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-auth-cli-"));
+    const authFile = path.join(tmpDir, "electric.auth.ts");
+    // Only a custom route: nothing in this file authorizes /v1/shape.
+    writeFileSync(
+      authFile,
+      `export default {
+  async onRequest(request: Request) {
+    if (new URL(request.url).pathname === "/v1/whoami") return Response.json({ ok: true });
+  },
+};
+`,
+      "utf8"
+    );
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        // Unroutable on purpose: the process must exit before it tries to connect.
+        DATABASE_URL: "postgresql://nobody:nothing@127.0.0.1:1/none",
+        ELECTRIC_STORAGE_DIR: tmpDir,
+        PORT: "3429",
+      };
+      delete env.ELECTRIC_SECRET;
+      delete env.ELECTRIC_INSECURE;
+      delete env.ELECTRIC_AUTH;
+      const cli = path.resolve(import.meta.dirname, "../src/cli.ts");
+      const run = spawnSync(process.execPath, [cli, "--auth", authFile], {
+        env,
+        cwd: tmpDir,
+        encoding: "utf8",
+        timeout: 8000,
+      });
+      assert.equal(
+        run.status,
+        1,
+        `expected exit 1, got status=${run.status} signal=${run.signal}\nstdout: ${run.stdout}\nstderr: ${run.stderr}`
+      );
+      assert.match(run.stderr, /ELECTRIC_SECRET/);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
