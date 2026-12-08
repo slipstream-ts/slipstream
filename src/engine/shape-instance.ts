@@ -447,7 +447,10 @@ export class ShapeInstance {
    */
   rehydrateFromStore(relation: RelationInfo): boolean {
     const meta = this.store.getShapeMeta(this.handle);
-    if (!meta) return false;
+    // `snapshotEndOffset` is only written by `finalizeSnapshotStream()`. Without it
+    // the process died while the initial snapshot was still streaming, and the
+    // stored rows are only a prefix of the table.
+    if (!meta || !meta.snapshotEndOffset) return false;
     this.relation = relation;
     this.relationTuple = [relation.schema, relation.table];
     this.projectedColumns = resolveProjectedColumns(
@@ -458,7 +461,7 @@ export class ShapeInstance {
     this.schemaJson = JSON.stringify(meta.schema);
     this.snapshotLsn = meta.snapshotLsn;
     this.pgSnapshot = meta.pgSnapshot;
-    this.snapshotEndOffset = meta.snapshotEndOffset ?? meta.latestOffset;
+    this.snapshotEndOffset = meta.snapshotEndOffset;
     const parsedLatest = parseConcreteOffset(meta.latestOffset);
     this.globalLastSeenLsn =
       parsedLatest && parsedLatest.txOffset > meta.snapshotLsn
@@ -1333,10 +1336,11 @@ export class ShapeInstance {
 
   /**
    * Reads log entries strictly after `afterOffset`.
-   * Returns `null` if `afterOffset` was invalidated by tombstone compaction (`must-refetch`).
+   * Returns `null` if the shape was invalidated (its stored log is gone) or if
+   * `afterOffset` was invalidated by tombstone compaction (`must-refetch`).
    */
   readAfter(afterOffset: string, limit: number): ReadLogResult<ChangeMessage> | null {
-    if (!this.initialized) return null;
+    if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&
       this.minValidOffset !== "-1" &&
@@ -1351,7 +1355,7 @@ export class ShapeInstance {
     afterOffset: string,
     limit: number
   ): ReadLogResult<import("../types.ts").ShapeLogMessage> | null {
-    if (!this.initialized) return null;
+    if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&
       this.minValidOffset !== "-1" &&
@@ -1366,7 +1370,7 @@ export class ShapeInstance {
     afterOffset: string,
     limit: number
   ): ReadRawChunkResult | null {
-    if (!this.initialized) return null;
+    if (!this.initialized || this.invalidated) return null;
     if (
       afterOffset !== "-1" &&
       this.minValidOffset !== "-1" &&

@@ -1622,6 +1622,45 @@ function numericLiteral(ast: Extract<WhereAst, { kind: "literal" }>): unknown {
   return v;
 }
 
+/** A parsed json/jsonb object (a `PgNumeric` is an object too, but a number). */
+function isJsonObject(v: unknown): v is Record<string, unknown> {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    v !== JSON_NULL &&
+    !Array.isArray(v) &&
+    !(v instanceof PgNumeric)
+  );
+}
+
+/**
+ * jsonb equality: same JSON type and same content at every level, with object keys
+ * compared as a set. Unlike `sqlEquals`, nothing is coerced, because inside a JSON
+ * document `1`, `"1"` and `true` are different values.
+ */
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (!jsonValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (isJsonObject(a) && isJsonObject(b)) {
+    const aKeys = Object.keys(a);
+    if (aKeys.length !== Object.keys(b).length) return false;
+    for (const k of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!jsonValuesEqual(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 export function sqlEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   // A JSON null equals only itself (it is an object here, but not a JSON object).
@@ -1630,6 +1669,10 @@ export function sqlEquals(a: unknown, b: unknown): boolean {
   if (numDomain !== undefined) {
     const c = compareTyped(numDomain, a, b);
     if (c !== undefined) return c === 0;
+  }
+  // Only a json/jsonb value can be a plain object, and it only equals another object.
+  if (isJsonObject(a) || isJsonObject(b)) {
+    return isJsonObject(a) && isJsonObject(b) && jsonValuesEqual(a, b);
   }
   if (Array.isArray(a) || Array.isArray(b)) {
     const arrA = Array.isArray(a)
@@ -1686,25 +1729,6 @@ export function sqlEquals(a: unknown, b: unknown): boolean {
     } catch {
       return false;
     }
-  }
-  if (
-    typeof a === "object" &&
-    typeof b === "object" &&
-    a !== null &&
-    b !== null &&
-    !Array.isArray(a) &&
-    !Array.isArray(b)
-  ) {
-    const aRec = a as Record<string, unknown>;
-    const bRec = b as Record<string, unknown>;
-    const aKeys = Object.keys(aRec);
-    const bKeys = Object.keys(bRec);
-    if (aKeys.length !== bKeys.length) return false;
-    for (const k of aKeys) {
-      if (!Object.prototype.hasOwnProperty.call(bRec, k)) return false;
-      if (!sqlEquals(aRec[k], bRec[k])) return false;
-    }
-    return true;
   }
   return String(a) === String(b);
 }

@@ -965,6 +965,52 @@ export class ShapeManager {
       return;
     }
 
+    // Every shape write for this WAL commit and the saved replication position go
+    // into one store transaction, so a crash can never persist one without the other.
+    const touched: ShapeInstance[] = [];
+    let mutatedDependencyShapes: ShapeInstance[];
+    if (this.store.transaction) {
+      const invalidatedInTx: string[] = [];
+      this.invalidatedInStoreTx = invalidatedInTx;
+      try {
+        mutatedDependencyShapes = this.store.transaction(() =>
+          this.applyTransactionWrites(tx, touched)
+        );
+        this.invalidatedInStoreTx = null;
+      } catch (err) {
+        this.invalidatedInStoreTx = null;
+        // Nothing from this WAL commit reached disk, but the touched shapes already
+        // changed their in-memory state (offsets, row membership, routing). Their
+        // state can't be trusted, so send their clients `409 must-refetch`. The error
+        // propagates, the LSN is not acknowledged, and Postgres resends the commit.
+        for (const shape of touched) {
+          this.invalidateShapeInstance(
+            shape,
+            `${Date.now()}-${randomUUID().slice(0, 12)}`
+          );
+        }
+        // Shapes invalidated inside the transaction (TRUNCATE, an isolated shape
+        // error) stay invalidated in memory, but the rollback restored their stored
+        // logs. Delete those again, or the next start rehydrates them as live.
+        for (const handle of invalidatedInTx) {
+          this.dropStoredShape(handle);
+        }
+        throw err;
+      }
+    } else {
+      mutatedDependencyShapes = this.applyTransactionWrites(tx, touched);
+    }
+
+    if (mutatedDependencyShapes.length > 0) {
+      const txContext = { lsn: tx.lsn, xid: tx.xid };
+      return this.flushDependencyProjections(mutatedDependencyShapes, txContext);
+    }
+  }
+
+  private applyTransactionWrites(
+    tx: CommittedTransaction,
+    touched: ShapeInstance[]
+  ): ShapeInstance[] {
     const perShapeChanges = new Map<ShapeInstance, WalChange[]>();
     const rawTruncatedTables = new Set<string>();
     const hasPartitions = this.partitions.hasAnyPartitions();
@@ -1001,14 +1047,20 @@ export class ShapeManager {
     const mutatedDependencyShapes: ShapeInstance[] = [];
 
     for (const [shape, changes] of perShapeChanges) {
+      touched.push(shape);
       try {
-        const { didMutateRows } = shape.applyChanges(tx, changes);
+        // Nested store transaction (a savepoint): if this shape fails part-way, only
+        // its own writes are undone and sibling shapes still commit.
+        const { didMutateRows } = this.store.transaction
+          ? this.store.transaction(() => shape.applyChanges(tx, changes))
+          : shape.applyChanges(tx, changes);
         if (didMutateRows && shape.hasProjectionSubscribers) {
           mutatedDependencyShapes.push(shape);
         }
         if (
           this.autoCompactThreshold > 0 &&
           !shape.subqueryPlan &&
+          !shape.isInvalidated &&
           shape.totalEntryCount > this.autoCompactThreshold
         ) {
           shape.compact({ keepTailCount: this.autoCompactKeepTail });
@@ -1033,10 +1085,7 @@ export class ShapeManager {
       this.store.setLastAppliedLsn(tx.lsn);
     }
 
-    if (mutatedDependencyShapes.length > 0) {
-      const txContext = { lsn: tx.lsn, xid: tx.xid };
-      return this.flushDependencyProjections(mutatedDependencyShapes, txContext);
-    }
+    return mutatedDependencyShapes;
   }
 
   private enqueueSubqueryMove(
@@ -1087,6 +1136,30 @@ export class ShapeManager {
     }
     const expanded = this.partitions.expandTruncatedTables(tables);
     for (const tk of expanded) {
+      this.invalidateTableShapes(tk);
+    }
+  }
+
+  /**
+   * While a WAL commit's store transaction is open: handles of shapes invalidated
+   * inside it. Their stored logs must be deleted again if the transaction rolls back.
+   */
+  private invalidatedInStoreTx: string[] | null = null;
+
+  /**
+   * Invalidates every shape on the given tables. The PublicationManager calls this
+   * (through `onRemoveShapesForRelations`) when it finds that a published table was
+   * dropped or renamed, or could not be added to the publication: no more changes
+   * will arrive for those shapes, so they must not keep serving their old rows.
+   */
+  invalidateShapesForRelations(
+    relations: Iterable<{ schema: string; table: string }>
+  ): void {
+    const tables: string[] = [];
+    for (const rel of relations) {
+      tables.push(`${rel.schema}.${rel.table}`);
+    }
+    for (const tk of this.partitions.expandTruncatedTables(tables)) {
       this.invalidateTableShapes(tk);
     }
   }
@@ -1174,6 +1247,12 @@ export class ShapeManager {
 
     shape.invalidate(replacementHandle);
 
+    // Drop the stored log as well. The instance stays in `byHandle` so requests for
+    // the old handle get `409 must-refetch`, but a log left in the store would be
+    // rehydrated as a live shape on the next start and serve the stale rows again.
+    this.invalidatedInStoreTx?.push(shape.handle);
+    this.dropStoredShape(shape.handle);
+
     // Cascade invalidation to any outer subquery shapes depending on `shape`
     const dependents = this.dependentChildren.get(shape.handle);
     if (dependents) {
@@ -1183,6 +1262,22 @@ export class ShapeManager {
           const nextParentReplacement = `${Date.now()}-${randomUUID().slice(0, 12)}`;
           this.invalidateShapeInstance(parentShape, nextParentReplacement);
         }
+      }
+    }
+  }
+
+  /** Deletes a shape's stored log; a storage failure is reported, never thrown. */
+  private dropStoredShape(handle: string): void {
+    try {
+      this.store.deleteShape(handle);
+    } catch (err) {
+      try {
+        this.onShapeError?.(
+          handle,
+          err instanceof Error ? err : new Error(String(err))
+        );
+      } catch {
+        // Never let an error hook interrupt invalidation
       }
     }
   }

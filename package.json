@@ -28,7 +28,8 @@
     "bench:compare": "node bench/compare.ts",
     "load": "node bench/load.ts",
     "test:upstream": "node scripts/run-upstream-vitest.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "bench": "node scripts/bench.ts"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",
