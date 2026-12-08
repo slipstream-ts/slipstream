@@ -97,6 +97,9 @@ interface PreparedStmts {
   beginImmediate: StatementSync;
   commit: StatementSync;
   rollback: StatementSync;
+  savepoint: StatementSync;
+  releaseSavepoint: StatementSync;
+  rollbackToSavepoint: StatementSync;
   getLsn: StatementSync;
   setLsn: StatementSync;
   upsertShape: StatementSync;
@@ -197,6 +200,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private cachedLastAppliedLsn: bigint | null = null;
   private readonly isFileBacked: boolean;
   private reclaimTimer: ReturnType<typeof setTimeout> | null = null;
+  private writeTxDepth = 0;
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.isFileBacked = filename !== ":memory:" && !filename.startsWith("file::memory:");
@@ -289,6 +293,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       beginImmediate: this.db.prepare(`BEGIN IMMEDIATE`),
       commit: this.db.prepare(`COMMIT`),
       rollback: this.db.prepare(`ROLLBACK`),
+      savepoint: this.db.prepare(`SAVEPOINT nested_write`),
+      releaseSavepoint: this.db.prepare(`RELEASE nested_write`),
+      rollbackToSavepoint: this.db.prepare(`ROLLBACK TO nested_write`),
       getLsn: this.db.prepare(
         `SELECT value FROM replication_meta WHERE key = 'last_applied_lsn'`
       ),
@@ -414,6 +421,73 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         `ALTER TABLE shapes ADD COLUMN chunk_bytes_threshold INTEGER`
       );
     }
+  }
+
+  /**
+   * Runs `fn` inside one SQLite write transaction. Every store write made inside `fn`
+   * (`appendBatch`, `compact`, `deleteShape`, `setLastAppliedLsn`, ...) joins it, so a
+   * whole WAL commit (all touched shapes plus the replication position) costs one
+   * `BEGIN IMMEDIATE`/`COMMIT`. Writes inside nest as savepoints: a single failing
+   * write rolls back only its own changes and the outer transaction still commits.
+   * Whenever a transaction or savepoint rolls back, the write-through caches are
+   * dropped so they are reloaded from what is actually on disk.
+   */
+  transaction<T>(fn: () => T): T {
+    try {
+      return this.withWriteTx(fn);
+    } catch (err) {
+      // Writes that succeeded inside `fn` already updated the write-through caches,
+      // but SQLite just rolled them back (whole transaction or savepoint). Reload
+      // from disk on next access.
+      this.dropCaches();
+      throw err;
+    }
+  }
+
+  private withWriteTx<T>(fn: () => T): T {
+    const nested = this.writeTxDepth > 0;
+    if (nested) {
+      this.stmts.savepoint.run();
+    } else {
+      this.stmts.beginImmediate.run();
+    }
+    this.writeTxDepth++;
+    let result: T;
+    try {
+      result = fn();
+    } catch (err) {
+      this.writeTxDepth--;
+      if (nested) {
+        this.stmts.rollbackToSavepoint.run();
+        this.stmts.releaseSavepoint.run();
+      } else {
+        this.stmts.rollback.run();
+      }
+      throw err;
+    }
+    this.writeTxDepth--;
+    if (nested) {
+      this.stmts.releaseSavepoint.run();
+    } else {
+      try {
+        this.stmts.commit.run();
+      } catch (err) {
+        try {
+          this.stmts.rollback.run();
+        } catch {
+          // COMMIT failures can leave no open transaction to roll back.
+        }
+        throw err;
+      }
+    }
+    return result;
+  }
+
+  private dropCaches(): void {
+    this.metaCache.clear();
+    this.checkpointsCache.clear();
+    this.entryCounts.clear();
+    this.cachedLastAppliedLsn = null;
   }
 
   getLastAppliedLsn(): bigint {
@@ -543,9 +617,6 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const prevCount = this.getEntryCount(handle);
 
     const {
-      beginImmediate,
-      commit,
-      rollback,
       insertLog,
       insertChunk,
       upsertRow,
@@ -554,79 +625,78 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       updateSnapEnd,
     } = this.stmts;
 
-    beginImmediate.run();
     try {
-      for (const entry of entries) {
-        const msgJson = serializeStoredEntryJson(entry);
-        const txSort = encodeSortableTx(entry.txOffset);
-        const opCol = encodeSqliteOp(entry.opOffset);
-        insertLog.run(
-          handle,
-          txSort,
-          opCol,
-          entry.offset,
-          entry.key,
-          entry.operation,
-          msgJson
-        );
-
-        const byteSize =
-          entry.byteSize ?? Buffer.byteLength(msgJson, "utf8") + 1;
-        entry.byteSize = byteSize;
-        const fit = fitIntoChunk(byteSize, chunkBytes, threshold);
-        chunkBytes = fit.chunkBytesSize;
-        if (fit.exceeded) {
-          insertChunk.run(handle, txSort, opCol, entry.offset);
-          pushUniqueCheckpoint(checkpoints, entry.offset);
-        }
-      }
-
-      if (options?.snapshotEndOffset) {
-        updateSnapEnd.run(options.snapshotEndOffset, handle);
-        const p = parseConcreteOffset(options.snapshotEndOffset);
-        if (p) {
-          insertChunk.run(
+      this.withWriteTx(() => {
+        for (const entry of entries) {
+          const msgJson = serializeStoredEntryJson(entry);
+          const txSort = encodeSortableTx(entry.txOffset);
+          const opCol = encodeSqliteOp(entry.opOffset);
+          insertLog.run(
             handle,
-            encodeSortableTx(p.txOffset),
-            encodeSqliteOp(p.opOffset),
-            options.snapshotEndOffset
+            txSort,
+            opCol,
+            entry.offset,
+            entry.key,
+            entry.operation,
+            msgJson
           );
-          pushUniqueCheckpoint(checkpoints, options.snapshotEndOffset);
-        }
-        meta.snapshotEndOffset = options.snapshotEndOffset;
-      }
 
-      if (options?.forceChunkCheckpoint) {
-        const cpOffset =
-          entries.length > 0 ? entries[entries.length - 1]!.offset : latestOffset;
-        const parsed = parseConcreteOffset(cpOffset);
-        if (parsed) {
-          insertChunk.run(
-            handle,
-            encodeSortableTx(parsed.txOffset),
-            encodeSqliteOp(parsed.opOffset),
-            cpOffset
-          );
-          pushUniqueCheckpoint(checkpoints, cpOffset);
+          const byteSize =
+            entry.byteSize ?? Buffer.byteLength(msgJson, "utf8") + 1;
+          entry.byteSize = byteSize;
+          const fit = fitIntoChunk(byteSize, chunkBytes, threshold);
+          chunkBytes = fit.chunkBytesSize;
+          if (fit.exceeded) {
+            insertChunk.run(handle, txSort, opCol, entry.offset);
+            pushUniqueCheckpoint(checkpoints, entry.offset);
+          }
         }
-        chunkBytes = 0;
-      }
 
-      for (const mut of rowMutations) {
-        if (mut.kind === "upsert") {
-          upsertRow.run(handle, mut.key, JSON.stringify(mut.row));
-        } else {
-          deleteRow.run(handle, mut.key);
+        if (options?.snapshotEndOffset) {
+          updateSnapEnd.run(options.snapshotEndOffset, handle);
+          const p = parseConcreteOffset(options.snapshotEndOffset);
+          if (p) {
+            insertChunk.run(
+              handle,
+              encodeSortableTx(p.txOffset),
+              encodeSqliteOp(p.opOffset),
+              options.snapshotEndOffset
+            );
+            pushUniqueCheckpoint(checkpoints, options.snapshotEndOffset);
+          }
+          meta.snapshotEndOffset = options.snapshotEndOffset;
         }
-      }
-      updateLatestOffset.run(latestOffset, handle);
-      commit.run();
+
+        if (options?.forceChunkCheckpoint) {
+          const cpOffset =
+            entries.length > 0 ? entries[entries.length - 1]!.offset : latestOffset;
+          const parsed = parseConcreteOffset(cpOffset);
+          if (parsed) {
+            insertChunk.run(
+              handle,
+              encodeSortableTx(parsed.txOffset),
+              encodeSqliteOp(parsed.opOffset),
+              cpOffset
+            );
+            pushUniqueCheckpoint(checkpoints, cpOffset);
+          }
+          chunkBytes = 0;
+        }
+
+        for (const mut of rowMutations) {
+          if (mut.kind === "upsert") {
+            upsertRow.run(handle, mut.key, JSON.stringify(mut.row));
+          } else {
+            deleteRow.run(handle, mut.key);
+          }
+        }
+        updateLatestOffset.run(latestOffset, handle);
+      });
 
       meta.latestOffset = latestOffset;
       this.currentChunkBytes.set(handle, chunkBytes);
       this.entryCounts.set(handle, prevCount + entries.length);
     } catch (err) {
-      rollback.run();
       this.checkpointsCache.delete(handle);
       throw err;
     }
@@ -1016,44 +1086,42 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       pushUniqueCheckpoint(nextCheckpoints, snapEnd);
     }
 
-    this.stmts.beginImmediate.run();
     let updatedMinValid: ShapeLogOffset | undefined;
     try {
-      for (const r of headRows) {
-        this.stmts.deleteLogBySeq.run(r.seq);
-      }
-      this.stmts.deleteChunksByHandle.run(handle);
+      this.withWriteTx(() => {
+        for (const r of headRows) {
+          this.stmts.deleteLogBySeq.run(r.seq);
+        }
+        this.stmts.deleteChunksByHandle.run(handle);
 
-      for (const entry of compacted) {
-        this.stmts.insertLog.run(
-          handle,
-          encodeSortableTx(entry.txOffset),
-          encodeSqliteOp(entry.opOffset),
-          entry.offset,
-          entry.key,
-          entry.operation,
-          serializeStoredEntryJson(entry)
-        );
-      }
+        for (const entry of compacted) {
+          this.stmts.insertLog.run(
+            handle,
+            encodeSortableTx(entry.txOffset),
+            encodeSqliteOp(entry.opOffset),
+            entry.offset,
+            entry.key,
+            entry.operation,
+            serializeStoredEntryJson(entry)
+          );
+        }
 
-      for (const cp of nextCheckpoints) {
-        this.insertCheckpointDb(handle, cp);
-      }
+        for (const cp of nextCheckpoints) {
+          this.insertCheckpointDb(handle, cp);
+        }
 
-      if (purgeTombstones && headEntries.length > 0) {
-        const minValid = headEntries[headEntries.length - 1]!.offset;
-        this.stmts.updateMinValidOffset.run(minValid, handle);
-        updatedMinValid = minValid;
-      }
-
-      this.stmts.commit.run();
+        if (purgeTombstones && headEntries.length > 0) {
+          const minValid = headEntries[headEntries.length - 1]!.offset;
+          this.stmts.updateMinValidOffset.run(minValid, handle);
+          updatedMinValid = minValid;
+        }
+      });
       if (meta && updatedMinValid) {
         meta.minValidOffset = updatedMinValid;
       }
       this.checkpointsCache.set(handle, nextCheckpoints);
       this.currentChunkBytes.set(handle, currentBytes);
     } catch (err) {
-      this.stmts.rollback.run();
       this.checkpointsCache.delete(handle);
       throw err;
     }
@@ -1067,21 +1135,16 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   deleteShape(handle: string): void {
-    this.stmts.beginImmediate.run();
-    try {
+    this.withWriteTx(() => {
       this.stmts.deleteLogByHandle.run(handle);
       this.stmts.deleteChunksByHandle.run(handle);
       this.stmts.deleteRowsByHandle.run(handle);
       this.stmts.deleteShapeByHandle.run(handle);
-      this.stmts.commit.run();
-      this.metaCache.delete(handle);
-      this.checkpointsCache.delete(handle);
-      this.entryCounts.delete(handle);
-      this.currentChunkBytes.delete(handle);
-    } catch (err) {
-      this.stmts.rollback.run();
-      throw err;
-    }
+    });
+    this.metaCache.delete(handle);
+    this.checkpointsCache.delete(handle);
+    this.entryCounts.delete(handle);
+    this.currentChunkBytes.delete(handle);
     this.scheduleDiskReclaim();
   }
 

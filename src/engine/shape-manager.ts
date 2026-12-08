@@ -650,6 +650,42 @@ export class ShapeManager {
       return;
     }
 
+    // Every shape write for this WAL commit and the saved replication position go
+    // into one store transaction, so a crash can never persist one without the other.
+    const touched: ShapeInstance[] = [];
+    let mutatedDependencyShapes: ShapeInstance[];
+    if (this.store.transaction) {
+      try {
+        mutatedDependencyShapes = this.store.transaction(() =>
+          this.applyTransactionWrites(tx, touched)
+        );
+      } catch (err) {
+        // Nothing from this WAL commit reached disk, but the touched shapes already
+        // changed their in-memory state (offsets, row membership, routing). Their
+        // state can't be trusted, so send their clients `409 must-refetch`. The error
+        // propagates, the LSN is not acknowledged, and Postgres resends the commit.
+        for (const shape of touched) {
+          this.invalidateShapeInstance(
+            shape,
+            `${Date.now()}-${randomUUID().slice(0, 12)}`
+          );
+        }
+        throw err;
+      }
+    } else {
+      mutatedDependencyShapes = this.applyTransactionWrites(tx, touched);
+    }
+
+    if (mutatedDependencyShapes.length > 0) {
+      const txContext = { lsn: tx.lsn, xid: tx.xid };
+      return this.flushDependencyProjections(mutatedDependencyShapes, txContext);
+    }
+  }
+
+  private applyTransactionWrites(
+    tx: CommittedTransaction,
+    touched: ShapeInstance[]
+  ): ShapeInstance[] {
     const perShapeChanges = new Map<ShapeInstance, WalChange[]>();
     const rawTruncatedTables = new Set<string>();
     const hasPartitions = this.partitions.hasAnyPartitions();
@@ -686,8 +722,13 @@ export class ShapeManager {
     const mutatedDependencyShapes: ShapeInstance[] = [];
 
     for (const [shape, changes] of perShapeChanges) {
+      touched.push(shape);
       try {
-        const { didMutateRows } = shape.applyChanges(tx, changes);
+        // Nested store transaction (a savepoint): if this shape fails part-way, only
+        // its own writes are undone and sibling shapes still commit.
+        const { didMutateRows } = this.store.transaction
+          ? this.store.transaction(() => shape.applyChanges(tx, changes))
+          : shape.applyChanges(tx, changes);
         if (didMutateRows && shape.hasProjectionSubscribers) {
           mutatedDependencyShapes.push(shape);
         }
@@ -718,10 +759,7 @@ export class ShapeManager {
       this.store.setLastAppliedLsn(tx.lsn);
     }
 
-    if (mutatedDependencyShapes.length > 0) {
-      const txContext = { lsn: tx.lsn, xid: tx.xid };
-      return this.flushDependencyProjections(mutatedDependencyShapes, txContext);
-    }
+    return mutatedDependencyShapes;
   }
 
   private async flushDependencyProjections(
