@@ -9,14 +9,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=electric-ts
-Group=electric-ts
 UMask=0077
 NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/electric-ts
 WorkingDirectory=/opt/electric-ts
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0

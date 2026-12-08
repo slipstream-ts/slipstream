@@ -751,7 +751,7 @@ export class PostgresWireClient {
             const iterations = Number(attrs.i ?? "4096");
             if (
               !Number.isInteger(iterations) ||
-              iterations < 4096 ||
+              iterations < 1 ||
               iterations > 1_000_000
             ) {
               throw new Error(`Invalid SCRAM iteration count: ${attrs.i}`);
