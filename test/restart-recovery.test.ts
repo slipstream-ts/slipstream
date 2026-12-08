@@ -209,6 +209,18 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
       );
       const rows = (await resync.json()) as Array<{ value?: { id: string } }>;
       assert.ok(rows.some((m) => m.value?.id === "1"));
+
+      // The table is back in the publication now. Another restart must not bring
+      // the stale handle back as valid.
+      service.proc.kill("SIGTERM");
+      await service.exited;
+      service = startService();
+      await waitHealthy();
+      const again = await fetch(
+        `http://127.0.0.1:${port}/v1/shape?table=${schema}.pub_gone&handle=${shape.handle}&offset=${shape.offset}`
+      );
+      await again.arrayBuffer();
+      assert.equal(again.status, 409);
     } finally {
       service.proc.kill("SIGTERM");
       await service.exited;
