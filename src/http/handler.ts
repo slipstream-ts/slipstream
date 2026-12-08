@@ -1393,7 +1393,9 @@ function serveLiveSsePlan(
           }
 
           if (waitRes === "timeout") {
-            if (Date.now() - startedAt >= sseTimeoutMs) {
+            // A drain wake-up also resolves as "timeout": end the stream with
+            // `up-to-date` (top of the loop) instead of sending an eager keep-alive.
+            if (shapeManager.isDraining || Date.now() - startedAt >= sseTimeoutMs) {
               continue;
             }
             controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));

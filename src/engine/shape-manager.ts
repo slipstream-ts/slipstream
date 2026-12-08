@@ -222,6 +222,9 @@ export class ShapeManager {
           shape,
           `${Date.now()}-${randomUUID().slice(0, 12)}`
         );
+        // Delete it from storage too, so a later restart (after the table is back in
+        // the publication) can't rehydrate the stale handle as valid.
+        this.store.deleteShape(shape.handle);
         continue;
       }
       entries.push({

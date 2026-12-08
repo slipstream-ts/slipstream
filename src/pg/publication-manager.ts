@@ -113,6 +113,10 @@ export class PublicationManager {
   private pendingWaiters: PendingWaiter[] = [];
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private flushInFlight: Promise<void> | null = null;
+  // True while a zero-debounce flush is queued as a microtask, so that every
+  // addShape() in the same tick (e.g. restoring N shapes at startup) shares
+  // one flush pass instead of each opening its own connection.
+  private flushQueued = false;
   private needsAnotherPass = false;
   private restorePromise: Promise<void> = Promise.resolve();
   private closed = false;
@@ -218,7 +222,7 @@ export class PublicationManager {
       const allCommitted = Array.from(existingHandleMap.keys()).every((k) =>
         this.committedRelKeys.has(k)
       );
-      if (allCommitted && !this.debounceTimer && !this.flushInFlight && !opts?.selectsGeneratedColumns) {
+      if (allCommitted && !this.flushPending() && !opts?.selectsGeneratedColumns) {
         return;
       }
     }
@@ -250,7 +254,7 @@ export class PublicationManager {
     }
 
     // Fast path: every relation is already committed in the publication and no pending flush is reconfiguring it
-    if (allAlreadyCommitted && !this.debounceTimer && !this.flushInFlight) {
+    if (allAlreadyCommitted && !this.flushPending()) {
       return;
     }
 
@@ -365,13 +369,18 @@ export class PublicationManager {
     }
   }
 
+  private flushPending(): boolean {
+    return this.debounceTimer !== null || this.flushQueued || this.flushInFlight !== null;
+  }
+
   private scheduleFlush(): void {
     if (this.closed) return;
     if (this.flushInFlight) {
       this.needsAnotherPass = true;
       return;
     }
-    if (this.flushScheduled || this.debounceTimer) {
+    // #24 and #15 each guard the same-tick double flush; either flag is enough.
+    if (this.flushScheduled || this.debounceTimer || this.flushQueued) {
       return;
     }
     this.flushScheduled = true;
@@ -390,7 +399,11 @@ export class PublicationManager {
     };
 
     if (this.updateDebounceTimeoutMs <= 0) {
-      queueMicrotask(run);
+      this.flushQueued = true;
+      queueMicrotask(() => {
+        this.flushQueued = false;
+        run();
+      });
     } else {
       this.debounceTimer = setTimeout(run, this.updateDebounceTimeoutMs);
     }

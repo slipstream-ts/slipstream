@@ -58,6 +58,8 @@ describe("graceful shutdown", () => {
 
     const events = await sseText;
     assert.match(events, /"control":"up-to-date"/);
+    // Draining must not send an eager keep-alive (heartbeat is 30 s here).
+    assert.doesNotMatch(events, /: keep-alive/);
 
     await stopped;
     assert.ok(Date.now() - startedAt < 2_000, "stop() should not wait for live timeouts");
