@@ -316,10 +316,13 @@ export class ShapeManager {
     if (parsedFilter && parsedFilter.subqueries.length > 0) {
       for (let idx = 0; idx < parsedFilter.subqueries.length; idx++) {
         const sub = parsedFilter.subqueries[idx]!;
+        const { where: depWhere, params: depParams } =
+          remapSubqueryWhereAndParams(sub.whereSql, def.params);
         const depDef: ShapeDefinition = {
           schema: sub.schema ?? def.schema,
           table: sub.table,
-          where: sub.whereSql,
+          where: depWhere,
+          ...(depParams ? { params: depParams } : {}),
           replica: "full",
         };
         const depShape = await this.getOrCreateShape(depDef);
@@ -996,4 +999,123 @@ export class ShapeManager {
 
     return out;
   }
+}
+
+/**
+ * Extracts and renumbers `$N` placeholders referenced inside a subquery `WHERE` clause
+ * into a dense `1..K` parameter map so:
+ * 1. PostgreSQL Extended Query `Parse` never encounters unused leading `$1` holes (`42P18`)
+ * 2. Dependency `ShapeDefinition`s carry their bound parameter values for live WAL & key scoping
+ * 3. Unparameterized inner subqueries omit `params` and deduplicate across outer shapes
+ */
+export function remapSubqueryWhereAndParams(
+  whereSql: string | undefined,
+  outerParams?: Record<string, unknown>
+): { where?: string; params?: Record<string, unknown> } {
+  if (!whereSql) {
+    return { where: whereSql };
+  }
+
+  const indexMap = new Map<number, number>();
+  const remappedParams: Record<string, unknown> = {};
+  let nextIdx = 1;
+  let out = "";
+  let i = 0;
+
+  while (i < whereSql.length) {
+    const ch = whereSql[i]!;
+
+    // Single-quoted string literal (`'...'` with `''` escape)
+    if (ch === "'") {
+      out += ch;
+      i++;
+      while (i < whereSql.length) {
+        const c = whereSql[i]!;
+        out += c;
+        i++;
+        if (c === "'") {
+          if (whereSql[i] === "'") {
+            out += "'";
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Double-quoted identifier (`"..."` with `""` escape)
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < whereSql.length) {
+        const c = whereSql[i]!;
+        out += c;
+        i++;
+        if (c === '"') {
+          if (whereSql[i] === '"') {
+            out += '"';
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Line comment (`-- ...\n`)
+    if (ch === "-" && whereSql[i + 1] === "-") {
+      while (i < whereSql.length && whereSql[i] !== "\n") {
+        out += whereSql[i]!;
+        i++;
+      }
+      continue;
+    }
+
+    // Block comment (`/* ... */`)
+    if (ch === "/" && whereSql[i + 1] === "*") {
+      out += "/*";
+      i += 2;
+      while (i < whereSql.length) {
+        if (whereSql[i] === "*" && whereSql[i + 1] === "/") {
+          out += "*/";
+          i += 2;
+          break;
+        }
+        out += whereSql[i]!;
+        i++;
+      }
+      continue;
+    }
+
+    // Positional parameter `$1`, `$2`, ...
+    if (ch === "$" && i + 1 < whereSql.length && /\d/.test(whereSql[i + 1]!)) {
+      let j = i + 1;
+      while (j < whereSql.length && /\d/.test(whereSql[j]!)) j++;
+      const oldNum = Number(whereSql.slice(i + 1, j));
+      if (oldNum >= 1) {
+        let newNum = indexMap.get(oldNum);
+        if (newNum === undefined) {
+          newNum = nextIdx++;
+          indexMap.set(oldNum, newNum);
+          remappedParams[String(newNum)] = outerParams
+            ? (outerParams[String(oldNum)] ?? null)
+            : null;
+        }
+        out += `$${newNum}`;
+        i = j;
+        continue;
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+
+  if (indexMap.size === 0) {
+    return { where: whereSql };
+  }
+  return { where: out, params: remappedParams };
 }
