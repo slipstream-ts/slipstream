@@ -8,5 +8,5 @@ data/
 *.sqlite-wal
 .DS_Store
 next-env.d.ts
-tsconfig.tsbuildinfo
+*.tsbuildinfo
 src/generated/prisma/
