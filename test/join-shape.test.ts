@@ -29,9 +29,11 @@ const QUERY = `SELECT t.id, t.title, u.name FROM todos t JOIN users u ON u.id = 
 
 type Script = (statement: SqlStatement) => JoinResultRow[] | Promise<JoinResultRow[]>;
 
-function setup(script: Script, limits: { maxRows?: number } = {}) {
+function setup(script: Script, limits: { maxRows?: number; batchSize?: number } = {}) {
   const statements: SqlStatement[] = [];
   const failures: Error[] = [];
+  /** Rows handed over batch by batch, as a portal would: reading stops when a batch is refused. */
+  const handed = { rows: 0 };
   let latestLsn = 100n;
   const session: JoinQuerySession = {
     lsn: 100n,
@@ -40,9 +42,14 @@ function setup(script: Script, limits: { maxRows?: number } = {}) {
       statements.push(statement);
       return script(statement);
     },
-    async queryBatches(statement, _batchSize, onBatch) {
+    async queryBatches(statement, batchSize, onBatch) {
       statements.push(statement);
-      await onBatch(await script(statement));
+      const rows = await script(statement);
+      for (let at = 0; at < rows.length || at === 0; at += batchSize) {
+        const batch = rows.slice(at, at + batchSize);
+        handed.rows += batch.length;
+        await onBatch(batch);
+      }
     },
   };
   const runner: JoinQueryRunner = {
@@ -52,7 +59,7 @@ function setup(script: Script, limits: { maxRows?: number } = {}) {
   const host: JoinShapeHost = {
     runner,
     store: new MemoryShapeLogStore(),
-    snapshotBatchSize: 100,
+    snapshotBatchSize: limits.batchSize ?? 100,
     autoCompactThreshold: 0,
     autoCompactKeepTail: 0,
     retryDelayMs: 1,
@@ -73,7 +80,7 @@ function setup(script: Script, limits: { maxRows?: number } = {}) {
   };
   const note = (xid: number, lsn: bigint, changes: WalChange[]) =>
     shape.noteTransaction(tx(xid, lsn, changes), changes as never);
-  return { shape, statements, failures, note };
+  return { shape, statements, failures, note, handed };
 }
 
 const isSnapshot = (s: SqlStatement) => !s.sql.includes("DISTINCT") && !s.sql.includes("ANY(");
@@ -192,6 +199,29 @@ describe("join shapes: maintenance loop", () => {
       shape.initialize(),
       (err: unknown) => err instanceof JoinQueryError && /more than 1 rows/.test(err.message)
     );
+  });
+
+  it("stops reading a refresh that would push the shape over the row limit", async () => {
+    let delivered = 0;
+    const { shape, failures, note, handed } = setup(
+      (statement) => {
+        if (isSnapshot(statement)) return [row("10", "milk", "ann", "1")];
+        if (isProbe(statement)) return [{ r0: "10" }];
+        delivered++;
+        return Array.from({ length: 9 }, (_, i) => row("10", "milk", "ANN", String(i + 1)));
+      },
+      { maxRows: 2, batchSize: 1 }
+    );
+    await shape.initialize();
+    const before = handed.rows;
+    note(70, 130n, [renameUser("1", "ann", "ANN")]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(delivered, 1, "not retried: the result will not get smaller");
+    // One probe row, then the re-query is given up at the third of its nine rows.
+    assert.equal(handed.rows - before, 1 + 3, "the rest of the result was never read");
+    assert.equal(failures.length, 1);
+    assert.match(failures[0]!.message, /more than 2 rows/);
+    assert.equal(shape.currentRows().length, 1, "nothing from the oversized result was stored");
   });
 
   it("builds a shape again when a TRUNCATE lands during its first snapshot", async () => {

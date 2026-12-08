@@ -264,13 +264,15 @@ export class JoinShape {
     }
   }
 
+  private tooLarge(): never {
+    throw new JoinQueryError(
+      `The join returns more than ${this.host.maxRows} rows. Narrow it with a WHERE clause or raise the limit`
+    );
+  }
+
   private checkSize(): void {
     const max = this.host.maxRows;
-    if (max > 0 && this.rowCount > max) {
-      throw new JoinQueryError(
-        `The join returns more than ${max} rows. Narrow it with a WHERE clause or raise the limit`
-      );
-    }
+    if (max > 0 && this.rowCount > max) this.tooLarge();
   }
 
   private isInSnapshot(xid: number): boolean {
@@ -340,7 +342,7 @@ export class JoinShape {
       );
     }
 
-    if (oldRow && newRow) {
+    if (oldRow && newRow && !alias.readsGenerated) {
       let relevant = false;
       for (const col of alias.relevantColumns) {
         if (cellText(oldRow[col]) !== cellText(newRow[col])) {
@@ -452,6 +454,8 @@ export class JoinShape {
     const relation = this.plan.virtualRelation;
     const roots = new Set(marks.roots);
     const fresh = new Map<string, { row: RowData; rootKey: string }>();
+    const batchSize = this.host.snapshotBatchSize;
+    const maxRows = this.host.maxRows;
 
     await this.host.runner.read(async (session) => {
       for (const [aliasIndex, versions] of marks.probes) {
@@ -460,13 +464,15 @@ export class JoinShape {
           Array.from(versions.values())
         );
         for (const statement of statements) {
-          for (const raw of await session.query(statement)) {
-            const tuple: Array<string | null> = [];
-            for (let i = 0; i < this.plan.rootKeyOutputs.length; i++) {
-              tuple.push(raw[`r${i}`] ?? null);
+          await session.queryBatches(statement, batchSize, (rawRows) => {
+            for (const raw of rawRows) {
+              const tuple: Array<string | null> = [];
+              for (let i = 0; i < this.plan.rootKeyOutputs.length; i++) {
+                tuple.push(raw[`r${i}`] ?? null);
+              }
+              roots.add(encodeKeyTuple(this.normalizeRootTuple(tuple)));
             }
-            roots.add(encodeKeyTuple(this.normalizeRootTuple(tuple)));
-          }
+          });
         }
       }
 
@@ -475,13 +481,19 @@ export class JoinShape {
         Array.from(roots, (encoded) => decodeKeyTuple(encoded))
       );
       for (const statement of statements) {
-        for (const raw of await session.query(statement)) {
-          const row = this.toOutputRow(raw);
-          fresh.set(buildRowKey(relation, row), {
-            row,
-            rootKey: this.plan.rootKeyOf(row),
-          });
-        }
+        await session.queryBatches(statement, batchSize, (rawRows) => {
+          for (const raw of rawRows) {
+            const row = this.toOutputRow(raw);
+            fresh.set(buildRowKey(relation, row), {
+              row,
+              rootKey: this.plan.rootKeyOf(row),
+            });
+          }
+          // The fresh rows replace what is stored for these roots, so the shape will hold at
+          // least this many. Stop reading as soon as that is over the limit, before a runaway
+          // fan-out is held in memory.
+          if (maxRows > 0 && fresh.size > maxRows) this.tooLarge();
+        });
       }
     });
 

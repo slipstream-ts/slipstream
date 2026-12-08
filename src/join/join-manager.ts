@@ -65,12 +65,22 @@ function requestKey(
 }
 
 /** Compares a table as the catalog described it with how the replication stream describes it. */
-function sameLayout(planned: RelationInfo, observed: RelationInfo): boolean {
+function sameLayout(
+  planned: RelationInfo,
+  generated: ReadonlySet<string>,
+  observed: RelationInfo
+): boolean {
   if (planned.schema !== observed.schema || planned.table !== observed.table) return false;
-  // Generated columns are not replicated, so the stream does not list them.
-  const plannedColumns = planned.columns.filter((c) => !c.isGenerated);
-  const observedColumns = observed.columns.filter((c) => !c.isGenerated);
-  if (plannedColumns.length !== observedColumns.length) return false;
+  const plannedColumns = planned.columns;
+  let observedColumns = observed.columns;
+  if (plannedColumns.length !== observedColumns.length) {
+    // Generated columns are normally not replicated, so the stream does not list them.
+    const withoutGenerated = plannedColumns.filter((c) => !generated.has(c.name));
+    if (withoutGenerated.length !== observedColumns.length) return false;
+    observedColumns = plannedColumns.map(
+      (c) => observedColumns.find((o) => o.name === c.name) ?? c
+    );
+  }
   for (let i = 0; i < plannedColumns.length; i++) {
     const a = plannedColumns[i]!;
     const b = observedColumns[i]!;
@@ -228,15 +238,25 @@ export class JoinShapeManager {
       session.query({
         sql:
           "SELECT a.attrelid::text AS rel, a.attname AS name, " +
-          "pg_catalog.format_type(a.atttypid, a.atttypmod) AS type " +
+          "pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, " +
+          "(a.attgenerated <> '') AS generated " +
           "FROM pg_catalog.pg_attribute a " +
           "WHERE a.attrelid = ANY(CAST($1 AS oid[])) AND a.attnum > 0 AND NOT a.attisdropped",
         params: [oids.map(String)],
       })
     );
     const typesByOid = new Map<string, Map<string, string>>();
+    const generatedByOid = new Map<string, Set<string>>();
     for (const row of typeRows) {
       if (!row.rel || !row.name || !row.type) continue;
+      if (row.generated === "t" || row.generated === "true") {
+        let generated = generatedByOid.get(row.rel);
+        if (!generated) {
+          generated = new Set();
+          generatedByOid.set(row.rel, generated);
+        }
+        generated.add(row.name);
+      }
       let types = typesByOid.get(row.rel);
       if (!types) {
         types = new Map();
@@ -248,6 +268,7 @@ export class JoinShapeManager {
     const catalogs: JoinTableCatalog[] = relations.map((relation) => ({
       relation,
       sqlTypes: typesByOid.get(String(relation.oid)) ?? new Map(),
+      generatedColumns: generatedByOid.get(String(relation.oid)),
     }));
     return new JoinPlan(ast, catalogs, params);
   }
@@ -438,7 +459,7 @@ export class JoinShapeManager {
     if (!shapes) return;
     for (const shape of Array.from(shapes)) {
       const planned = shape.plan.aliases.find((a) => a.relation.oid === observed.oid);
-      if (planned && sameLayout(planned.relation, observed)) continue;
+      if (planned && sameLayout(planned.relation, planned.generatedColumns, observed)) continue;
       try {
         this.invalidate(shape, true);
       } catch (err) {

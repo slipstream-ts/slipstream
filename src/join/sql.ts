@@ -405,10 +405,26 @@ class StatementParser {
 
     const lastTok = this.tokens[endPos - 1]!;
     const text = this.sql.slice(startTok.position, lastTok.endPosition);
+    const startPos = this.pos;
     this.pos = endPos;
 
+    // Postgres types `2.0` and `1e3` as numeric, and that picks the operators: `id / 2.0` is not
+    // integer division. The expression parser keeps only the value, so these literals are given
+    // an explicit numeric cast, which it does keep.
+    const decimals = this.tokens
+      .slice(startPos, endPos)
+      .filter((tok) => tok.type === "NUMBER" && !/^\d+$/.test(tok.value));
+
     try {
-      return parseWhereClause(text);
+      const ast = parseWhereClause(text);
+      if (decimals.length === 0) return ast;
+      let typed = text;
+      for (const tok of decimals.reverse()) {
+        const from = tok.position - startTok.position;
+        const to = tok.endPosition - startTok.position;
+        typed = `${typed.slice(0, from)}(${tok.value}::numeric)${typed.slice(to)}`;
+      }
+      return parseWhereClause(typed);
     } catch (err) {
       if (err instanceof SqlSyntaxError) {
         throw new JoinQueryError(

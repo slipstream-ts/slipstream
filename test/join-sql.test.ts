@@ -29,7 +29,7 @@ function column(
 function catalog(
   table: string,
   columns: RelationColumn[],
-  options: { schema?: string; relkind?: "r" | "p"; oid?: number } = {}
+  options: { schema?: string; relkind?: "r" | "p"; oid?: number; generated?: string[] } = {}
 ): JoinTableCatalog {
   const relation: RelationInfo = {
     oid: options.oid ?? 1000 + table.length,
@@ -42,7 +42,7 @@ function catalog(
   const sqlTypes = new Map(
     columns.map((c) => [c.name, c.typeName === "int4" ? "integer" : c.typeName])
   );
-  return { relation, sqlTypes };
+  return { relation, sqlTypes, generatedColumns: new Set(options.generated ?? []) };
 }
 
 const USERS = catalog("users", [
@@ -308,6 +308,60 @@ describe("join shapes: planner", () => {
       `SELECT t.id FROM todos t JOIN users u ON u.id = t.user_id WHERE t.title::regclass IS NULL`,
       /regclass/,
       [TODOS, USERS]
+    );
+  });
+
+  it("keeps decimal literals numeric, so Postgres picks the same operators", () => {
+    const p = plan(
+      `SELECT t.id FROM todos t JOIN users u ON u.id = t.user_id
+       WHERE t.id / 2.0 = 1.5 AND t.id < 1e3 AND t.id / 2 > 0`,
+      [TODOS, USERS]
+    );
+    const { sql } = p.fullStatement();
+    assert.match(sql, /\(t0\."id" \/ CAST\(2 AS numeric\)\) = CAST\(1\.5 AS numeric\)/);
+    assert.match(sql, /t0\."id" < CAST\(1000 AS numeric\)/);
+    assert.match(sql, /\(t0\."id" \/ 2\) > 0/, "integer literals stay integers");
+  });
+
+  it("compares an array-typed key as a whole value", () => {
+    const paths = catalog("paths", [column("path", "int4", 0), column("label", "text")]);
+    (paths.sqlTypes as Map<string, string>).set("path", "integer[]");
+    const p = plan(`SELECT p.path, p.label, u.name FROM paths p JOIN users u ON u.id = 1`, [
+      paths,
+      USERS,
+    ]);
+    const [stmt] = p.rootStatements([["{1,2}"], ["{3}"]]);
+    assert.match(
+      stmt!.sql,
+      /WHERE \(\(t0\."path" = CAST\(\$1 AS integer\[\]\)\) OR \(t0\."path" = CAST\(\$2 AS integer\[\]\)\)\)$/
+    );
+    assert.deepEqual(stmt!.params, ["{1,2}", "{3}"]);
+  });
+
+  it("knows which tables cannot skip updates because the query reads a generated column", () => {
+    const priced = catalog(
+      "priced",
+      [column("id", "int4", 0), column("base", "int4"), column("doubled", "int4")],
+      { generated: ["doubled"] }
+    );
+    const reads = plan(`SELECT p.id, p.doubled, u.name FROM priced p JOIN users u ON u.id = p.base`, [
+      priced,
+      USERS,
+    ]);
+    assert.equal(reads.aliases[0]!.readsGenerated, true);
+    assert.equal(reads.aliases[1]!.readsGenerated, false);
+    const plain = plan(`SELECT p.id, u.name FROM priced p JOIN users u ON u.id = p.base`, [
+      priced,
+      USERS,
+    ]);
+    assert.equal(plain.aliases[0]!.readsGenerated, false);
+    // As the root table a generated column may even sit in another table's ON condition:
+    // root rows are found by primary key.
+    plan(`SELECT p.id, u.name FROM priced p JOIN users u ON u.id = p.doubled`, [priced, USERS]);
+    rejects(
+      `SELECT u.id, p.id AS pid FROM users u JOIN priced p ON p.doubled = u.id`,
+      /Generated column "p"\."doubled"/,
+      [USERS, priced]
     );
   });
 

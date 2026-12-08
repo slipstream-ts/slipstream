@@ -108,7 +108,8 @@ Options (`experimentalJoins: { ... }`): `maxShapes` (1000), `maxRowsPerShape` (1
 
 Request: `GET /v1/join?query=<SQL>&offset=-1`, then the usual `handle`, `offset`, `live`,
 `live_sse`, `cursor`, `replica` parameters. Query parameters go in `params[1]=...` like shape
-`where` parameters. `DELETE /v1/join?query=...` or `?handle=...` drops a shape.
+`where` parameters. `DELETE /v1/join?query=...` or `?handle=...` drops a shape. With an
+authorizer, a delete by handle is checked against the query that created the shape.
 
 Supported SQL:
 
@@ -126,7 +127,13 @@ FROM table [AS] alias
   `IS [NOT] NULL`, `IN (...)`, `BETWEEN`, `LIKE`/`ILIKE`, arithmetic, `$n` parameters, casts to
   an allowlisted set of plain types, and an allowlisted set of functions (`lower`, `upper`,
   `coalesce`, `length`, ...). Anything else is a `400` that names the problem.
-- Every table needs a primary key and must not be partitioned.
+- Literals keep their Postgres type: `2.0` and `1e3` stay `numeric`, so `id / 2.0` is not
+  integer division.
+- Every table needs a primary key and must not be partitioned. Array-typed keys work.
+- Generated columns can be selected and used in `WHERE` or in another table's `ON`. They cannot
+  be part of a primary key or appear in the `ON` condition of their own table, because logical
+  replication does not carry their values. A table whose generated column the query reads is
+  re-queried on every update.
 - Not supported yet: `RIGHT`/`FULL`/`CROSS`/`NATURAL` joins, `USING`, expressions in the select
   list, `DISTINCT`, `GROUP BY`, aggregates, `ORDER BY`, `LIMIT`, set operations, subqueries.
 
@@ -235,7 +242,10 @@ little work and produce no log entries.
   security awareness. For production, allow a fixed list of queries in the authorizer or in your
   proxy (the idea behind Neon's sealed queries).
 - Resource limits: 16 KB of SQL, 8 tables, `maxShapes`, `maxRowsPerShape`, a statement timeout,
-  and a small dedicated connection pool, so join queries cannot starve snapshots.
+  and a small dedicated connection pool, so join queries cannot starve snapshots. The row limit
+  is enforced while results are read, for the first snapshot and for every re-query, so an
+  oversized result is abandoned instead of buffered.
+- Stopping the server ends join queries that are still running.
 
 ## Limits
 
@@ -253,10 +263,11 @@ little work and produce no log entries.
 
 - `test/join-sql.test.ts`: parser and planner, including the exact SQL generated.
 - `test/join-shape.test.ts`: the maintenance loop with a scripted runner (changes during the
-  first snapshot, retries, limits, interrupted snapshot).
+  first snapshot, retries, limits while reading, interrupted snapshot).
 - `test/join-live.test.ts`: end to end on Postgres with the bundled client: inner, left,
   anti-join, three tables, composite keys, self-join, parameters, SSE, replica modes, errors,
-  `TRUNCATE`, schema change, delete, auth.
+  `TRUNCATE`, schema change, delete, auth (including delete by handle), decimal literals,
+  generated columns, array keys, the row limit and shutdown with a query in flight.
 - `test/join-oracle.test.ts`: random transactions (including primary key moves and rollbacks)
   against 12 join shapes over five tables, with Postgres as the oracle after each batch. Both the
   stored rows and a from-scratch replay of the HTTP log must equal the query result.

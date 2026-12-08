@@ -250,8 +250,20 @@ export function createJoinHttpHandler(
 
     if (request.method === "DELETE") {
       if (!sql.trim()) {
-        if (!sp.get("handle")) {
+        const handle = sp.get("handle");
+        if (!handle) {
           return validationError("query", ["can't be blank"], sendCacheHeaders);
+        }
+        if (options.authorize) {
+          // A handle alone says nothing about what is being deleted, so the authorizer is asked
+          // about the query that created the shape.
+          const target = joinManager.getByHandle(handle);
+          if (!target) return jsonError("Shape not found", 404, sendCacheHeaders);
+          const denied = await options.authorize(request, {
+            sql: target.source.sql,
+            params: target.source.params,
+          });
+          if (denied) return denied;
         }
         return delegate("DELETE");
       }

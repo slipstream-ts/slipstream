@@ -55,6 +55,8 @@ export class PgJoinQueryRunner implements JoinQueryRunner {
   private readonly maxConnections: number;
   private readonly statementTimeoutMs: number;
   private readonly idle: PostgresWireClient[] = [];
+  /** Every open connection, idle or in use, so shutdown can end running queries too. */
+  private readonly all = new Set<PostgresWireClient>();
   private readonly waiters: Array<{
     resolve: (client: PostgresWireClient) => void;
     reject: (err: Error) => void;
@@ -71,12 +73,15 @@ export class PgJoinQueryRunner implements JoinQueryRunner {
 
   private async connect(): Promise<PostgresWireClient> {
     const client = PostgresWireClient.fromUrl(this.databaseUrl, false, this.streamFactory);
-    await client.connect();
+    this.all.add(client);
     try {
+      await client.connect();
       await client.applyDisplaySettings();
       await client.query("SET standard_conforming_strings = on");
       await client.query(`SET statement_timeout = ${this.statementTimeoutMs}`);
+      if (this.closed) throw new Error("Join query runner is closed");
     } catch (err) {
+      this.all.delete(client);
       await client.close().catch(() => {});
       throw err;
     }
@@ -91,6 +96,7 @@ export class PgJoinQueryRunner implements JoinQueryRunner {
         client.ref();
         return client;
       }
+      this.all.delete(client);
       this.open--;
     }
     if (this.open < this.maxConnections) {
@@ -117,6 +123,7 @@ export class PgJoinQueryRunner implements JoinQueryRunner {
   private async release(client: PostgresWireClient, healthy: boolean): Promise<void> {
     if (!healthy || this.closed || !client.isConnected) {
       this.open--;
+      this.all.delete(client);
       await client.close().catch(() => {});
       if (!this.closed) this.wakeWaiter();
       return;
@@ -133,6 +140,9 @@ export class PgJoinQueryRunner implements JoinQueryRunner {
   async read<T>(fn: (session: JoinQuerySession) => Promise<T>): Promise<T> {
     const client = await this.acquire();
     let healthy = true;
+    // Set when a batch callback throws mid-result. The connection is then part-way through a
+    // portal, so it is closed instead of reused.
+    let abandonedPortal = false;
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       const ctx = await client.query(
@@ -154,7 +164,12 @@ export class PgJoinQueryRunner implements JoinQueryRunner {
             statement.params,
             batchSize,
             async (rows) => {
-              await onBatch(rows);
+              try {
+                await onBatch(rows);
+              } catch (err) {
+                abandonedPortal = true;
+                throw err;
+              }
             }
           );
         },
@@ -164,7 +179,7 @@ export class PgJoinQueryRunner implements JoinQueryRunner {
       return result;
     } catch (err) {
       try {
-        if (client.isConnected) {
+        if (client.isConnected && !abandonedPortal && !this.closed) {
           await client.query("ROLLBACK");
         } else {
           healthy = false;
@@ -183,6 +198,11 @@ export class PgJoinQueryRunner implements JoinQueryRunner {
     for (const waiter of this.waiters.splice(0)) {
       waiter.reject(new Error("Join query runner is closed"));
     }
-    await Promise.allSettled(this.idle.splice(0).map((c) => c.close()));
+    this.idle.length = 0;
+    // Closing a connection that is running a query makes that query fail in `read`, which then
+    // releases it. Nothing keeps running after shutdown.
+    const clients = Array.from(this.all);
+    this.all.clear();
+    await Promise.allSettled(clients.map((c) => c.close()));
   }
 }

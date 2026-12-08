@@ -8,7 +8,10 @@ import { after, before, describe, it } from "node:test";
 import { Shape, ShapeStream } from "../src/client/shape-stream.ts";
 import { startElectricServer } from "../src/http/server.ts";
 import { createJoinHttpHandler } from "../src/join/http.ts";
-import { PostgresWireClient } from "../src/pg/wire.ts";
+import { JoinShapeManager } from "../src/join/join-manager.ts";
+import { PgJoinQueryRunner } from "../src/join/runner.ts";
+import { JoinQueryError } from "../src/join/sql.ts";
+import { PostgresSnapshotProvider, PostgresWireClient } from "../src/pg/wire.ts";
 import type { RowData } from "../src/types.ts";
 import { canonicalRows, startJoinHarness, waitFor, type JoinHarness } from "./join-harness.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -365,6 +368,128 @@ describe("Join shapes on live PostgreSQL", { skip: !pgAvailable }, () => {
       )
     );
     assert.equal(denied.status, 403);
+
+    // Deleting by handle is authorized against the query that made the shape.
+    const handle = ok.headers.get("electric-handle")!;
+    const guarded = createJoinHttpHandler({
+      joinManager: h.electric.joinManager!,
+      fallback,
+      authorize: (_req, q) => {
+        seen.push(`delete:${q.sql}`);
+        return new Response("no", { status: 403 });
+      },
+    });
+    const refused = await guarded(
+      new Request(`http://test/v1/join?handle=${handle}`, { method: "DELETE" })
+    );
+    assert.equal(refused.status, 403);
+    assert.equal(seen[seen.length - 1], `delete:${query}`);
+    assert.equal(h.electric.joinManager!.getByHandle(handle)!.isInvalidated, false);
+    const unknown = await guarded(
+      new Request(`http://test/v1/join?handle=nope`, { method: "DELETE" })
+    );
+    assert.equal(unknown.status, 404);
+  });
+
+  it("types decimal literals as Postgres does", async () => {
+    const query = `SELECT t.id, u.name FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE t.id / 2.0 >= 5.5 AND t.id / 2 <= 6`;
+    const log = await h.readLog(query);
+    const expected = await h.rows(`${query} ORDER BY 1`);
+    assert.ok(expected.length > 0 && expected.some((r) => Number(r.id) % 2 === 1));
+    assert.deepEqual(
+      canonicalRows(log.rows.values(), ["id", "name"]),
+      canonicalRows(expected, ["id", "name"])
+    );
+  });
+
+  it("follows generated columns and array-typed keys", async () => {
+    await h.exec(`
+      CREATE TABLE "${s}".priced (id int PRIMARY KEY, base int NOT NULL, doubled int GENERATED ALWAYS AS (base * 2) STORED, owner int);
+      CREATE TABLE "${s}".paths (path int[] PRIMARY KEY, owner int, label text);
+      INSERT INTO "${s}".priced VALUES (1, 5, DEFAULT, 1), (2, 7, DEFAULT, 2);
+      INSERT INTO "${s}".paths VALUES ('{1,2}', 1, 'a'), ('{3}', 2, 'b');
+    `);
+    const generated = `SELECT p.id, p.doubled, u.name FROM "${s}".priced p JOIN "${s}".users u ON u.id = p.owner WHERE p.doubled > 4`;
+    const joined = `SELECT u.id, u.name, p.doubled FROM "${s}".users u JOIN "${s}".priced p ON p.owner = u.id`;
+    const arrays = `SELECT p.path, p.label, u.name FROM "${s}".paths p JOIN "${s}".users u ON u.id = p.owner`;
+    const handles = new Map<string, string>();
+    const check = async () => {
+      await h.settle();
+      for (const [query, cols] of [
+        [generated, ["id", "doubled", "name"]],
+        [joined, ["id", "name", "doubled"]],
+        [arrays, ["path", "label", "name"]],
+      ] as const) {
+        const log = await h.readLog(query);
+        if (!handles.has(query)) handles.set(query, log.handle);
+        assert.equal(log.handle, handles.get(query), "the shape was not rebuilt");
+        assert.deepEqual(
+          canonicalRows(log.rows.values(), [...cols]),
+          canonicalRows(await h.rows(query), [...cols]),
+          query
+        );
+      }
+    };
+    await check();
+    // Only `base` changes in the replicated row. `doubled` follows it in Postgres.
+    await h.exec(`UPDATE "${s}".priced SET base = 50 WHERE id = 1`);
+    await check();
+    await h.exec(`UPDATE "${s}".priced SET base = 1 WHERE id = 2`);
+    await check();
+    await h.exec(`UPDATE "${s}".paths SET label = 'A' WHERE path = '{1,2}'; UPDATE "${s}".users SET name = initcap(name)`);
+    await check();
+    await h.exec(`UPDATE "${s}".paths SET path = '{9,9}' WHERE path = '{3}'; DELETE FROM "${s}".paths WHERE path = '{1,2}'`);
+    await check();
+    assert.deepEqual(h.shapeErrors, []);
+
+    const res = await fetch(
+      h.joinUrl(`SELECT u.id, p.id AS pid FROM "${s}".users u JOIN "${s}".priced p ON p.doubled = u.id`, { offset: "-1" })
+    );
+    assert.equal(res.status, 400);
+    assert.match(((await res.json()) as { errors: { query: string[] } }).errors.query[0]!, /Generated column/);
+  });
+
+  it("ends running join queries when the runner closes", async () => {
+    const runner = new PgJoinQueryRunner({ databaseUrl: LIVE_PG_URL, maxConnections: 2 });
+    const started = Date.now();
+    const running = runner.read((session) =>
+      session.query({ sql: "SELECT pg_sleep(30)::text AS slept", params: [] })
+    );
+    const outcome = running.then(
+      () => "finished",
+      () => "ended"
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    await runner.close();
+    assert.equal(await outcome, "ended");
+    assert.ok(Date.now() - started < 5_000, "close() did not wait for the query");
+    await assert.rejects(runner.read(async () => 1));
+  });
+
+  it("enforces the row limit against Postgres and keeps its connections usable", async () => {
+    const manager = new JoinShapeManager({
+      runner: new PgJoinQueryRunner({ databaseUrl: LIVE_PG_URL, maxConnections: 1 }),
+      snapshotProvider: new PostgresSnapshotProvider(LIVE_PG_URL),
+      maxRowsPerShape: 3,
+      snapshotBatchSize: 2,
+    });
+    try {
+      // todos and users already have REPLICA IDENTITY FULL from the tests above.
+      await assert.rejects(
+        manager.prepare(`SELECT a.id, b.id AS other FROM "${s}".todos a JOIN "${s}".todos b ON b.id >= a.id`, undefined, "default"),
+        (err: unknown) => err instanceof JoinQueryError && /more than 3 rows/.test(err.message)
+      );
+      // The refused query stopped part-way through its result. The next one must still work.
+      const small = await manager.prepare(
+        `SELECT t.id, u.name FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE t.id = 11`,
+        undefined,
+        "default"
+      );
+      assert.equal(small.currentRows().length, 1);
+      assert.equal(manager.shapeCount, 1);
+    } finally {
+      await manager.close();
+    }
   });
 
   it("requires REPLICA IDENTITY FULL and survives a table that loses it", async () => {

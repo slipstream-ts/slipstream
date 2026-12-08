@@ -21,6 +21,11 @@ import {
 } from "./sql.ts";
 
 export interface JoinTableCatalog {
+  /**
+   * Stored generated columns. Postgres leaves them out of the replication stream unless the
+   * publication asks for them, so a change to one cannot be seen directly.
+   */
+  generatedColumns?: ReadonlySet<string>;
   relation: RelationInfo;
   /** Column name -> SQL type as written by `format_type`, used to cast bind parameters. */
   sqlTypes: ReadonlyMap<string, string>;
@@ -41,6 +46,12 @@ export interface BoundAlias {
   joinColumns: string[];
   /** Every column of this table the query reads. An update that changes none of them is ignored. */
   relevantColumns: Set<string>;
+  generatedColumns: ReadonlySet<string>;
+  /**
+   * The query reads a generated column of this table. Its value is missing from replicated rows,
+   * so no update to the table can be ruled out as irrelevant.
+   */
+  readsGenerated: boolean;
 }
 
 export interface JoinOutputColumn {
@@ -339,6 +350,15 @@ export class JoinPlan {
         );
       }
 
+      const generatedColumns = catalog.generatedColumns ?? new Set<string>();
+      for (const pk of pkColumns) {
+        if (generatedColumns.has(pk)) {
+          throw new JoinQueryError(
+            `${describeTable(relation)} has a generated column ("${pk}") in its primary key, which join queries cannot follow`
+          );
+        }
+      }
+
       binder.aliases.push({
         index,
         name: ref.alias,
@@ -351,11 +371,14 @@ export class JoinPlan {
         pkColumns,
         joinColumns: [],
         relevantColumns: new Set(pkColumns),
+        generatedColumns,
+        readsGenerated: false,
       });
     });
 
     const markRelevant = (alias: BoundAlias, column: string) => {
       alias.relevantColumns.add(column);
+      if (alias.generatedColumns.has(column)) alias.readsGenerated = true;
     };
 
     // FROM / JOIN ... ON
@@ -369,6 +392,15 @@ export class JoinPlan {
         if (refAlias === alias) joinCols.add(column);
       });
       alias.joinColumns = Array.from(joinCols).sort();
+      for (const column of alias.joinColumns) {
+        if (alias.generatedColumns.has(column)) {
+          // The probe needs the old and new value of this column, and replicated rows of this
+          // table do not carry it.
+          throw new JoinQueryError(
+            `Generated column "${alias.name}"."${column}" cannot be used in the ON condition that joins its own table. Use the columns it is computed from`
+          );
+        }
+      }
       return onSql;
     });
 
@@ -580,7 +612,9 @@ export class JoinPlan {
     const head = `SELECT ${this.selectSql} FROM ${this.fromSql()} WHERE ${where}`;
     const out: SqlStatement[] = [];
 
-    if (root.pkColumns.length === 1) {
+    // One array parameter for a single scalar key. An array-typed key cannot use this form
+    // (`= ANY` would compare against the key's elements), so it takes the general path.
+    if (root.pkColumns.length === 1 && !types[0]!.endsWith("]")) {
       for (let i = 0; i < rootKeys.length; i += SINGLE_KEY_CHUNK) {
         const chunk = rootKeys.slice(i, i + SINGLE_KEY_CHUNK).map((k) => k[0]!);
         out.push(
