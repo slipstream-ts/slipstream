@@ -95,6 +95,8 @@ export interface ElectricServerConfig {
   autoCompactKeepTail?: number;
   shapeTtlMs?: number;
   maxShapes?: number;
+  /** See `ShapeManagerOptions.maxShapesGraceMs` (default 5000). */
+  maxShapesGraceMs?: number;
   auth?: ElectricAuthConfig;
   authFile?: string;
   corsOrigin?: string | readonly string[];
@@ -229,6 +231,7 @@ export async function startElectricServer(
     autoCompactKeepTail: config.autoCompactKeepTail,
     shapeTtlMs,
     maxShapes,
+    maxShapesGraceMs: config.maxShapesGraceMs,
     onShapeError: config.onShapeError,
     deferPublicationRestore: true,
   });
@@ -247,8 +250,19 @@ export async function startElectricServer(
   });
 
   let evictionTimer: ReturnType<typeof setInterval> | null = null;
+  const sweepIntervals: number[] = [];
   if (shapeTtlMs && shapeTtlMs > 0) {
-    const sweepMs = Math.min(Math.max(Math.floor(shapeTtlMs / 4), 1000), 60_000);
+    sweepIntervals.push(Math.min(Math.max(Math.floor(shapeTtlMs / 4), 1000), 60_000));
+  }
+  // `maxShapes` is only enforced when a shape is created, and it leaves alone any shape
+  // used within the grace window. Without a sweep, a burst of shapes created inside that
+  // window would stay over the cap until the next shape is created, which may be never.
+  const maxShapesGraceMs = config.maxShapesGraceMs ?? 5000;
+  if (maxShapes && maxShapes > 0 && maxShapesGraceMs > 0) {
+    sweepIntervals.push(Math.min(Math.max(maxShapesGraceMs, 1000), 5000));
+  }
+  if (sweepIntervals.length > 0) {
+    const sweepMs = Math.min(...sweepIntervals);
     evictionTimer = setInterval(() => {
       try {
         shapeManager.evictStaleShapes();

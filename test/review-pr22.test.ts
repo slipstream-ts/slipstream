@@ -204,6 +204,46 @@ describe("Shape eviction: sweep timer lifecycle", () => {
   });
 });
 
+describe("Shape eviction: maxShapes without a TTL", () => {
+  // Found by Codex on PR #40: the grace window can leave the cache over `maxShapes`, and
+  // with no TTL there was no sweep timer, so the excess stayed until the next shape was
+  // created.
+  it("sweeps the excess once the grace window has passed, without a new shape being created", async () => {
+    const db = createFakeDb();
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: fakeProvider(db),
+      maxShapes: 1,
+      maxShapesGraceMs: 100,
+    });
+    try {
+      const first = await server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "notes",
+        where: "tenant = 'a'",
+        replica: "full",
+      });
+      const second = await server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "notes",
+        where: "tenant = 'b'",
+        replica: "full",
+      });
+      assert.equal(first.isInvalidated, false, "both shapes are within the grace window");
+      assert.equal(second.isInvalidated, false);
+
+      // Both clients go away. Nothing else is created.
+      await new Promise((r) => setTimeout(r, 1500));
+
+      assert.equal(first.isInvalidated, true, "the older shape is evicted by the sweep");
+      assert.equal(second.isInvalidated, false, "the cap still keeps the newest shape");
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
 describe("Shape eviction: never evicts what is still in use", () => {
   it("does not evict the shape it has just created when every older shape is pinned", async () => {
     const { manager } = createManager({ maxShapes: 1 });
