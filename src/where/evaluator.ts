@@ -180,15 +180,21 @@ function subqueryKeyScan(set: ReadonlySet<string>, options: unknown[][]): boolea
   const wanted = options.map((forms) => new Set(forms.map(namespaceSubqueryScalar)));
   let best: number[] | null = null;
   for (let i = 0; i < wanted.length; i++) {
-    const ids: number[] = [];
+    // Posting lists can hold every tuple, so they are concatenated, never spread into push().
+    let ids: number[] = [];
     for (const w of wanted[i]!) {
       const hit = index.positions[i]!.get(w);
-      if (hit) ids.push(...hit);
+      if (hit) ids = ids.length === 0 ? hit : ids.concat(hit);
     }
     if (ids.length === 0) return false;
     if (best === null || ids.length < best.length) best = ids;
   }
   return (best ?? []).some((id) => index.tuples[id]!.every((p, i) => wanted[i]!.has(p)));
+}
+
+function castToText(v: unknown, type: SqlType): string {
+  if (typeof v === "boolean") return v ? "true" : "false";
+  return pgText(v, type);
 }
 
 function subqueryKeyForms(
@@ -588,18 +594,21 @@ function evalExpr(
         case ">=":
           return applyComparisonOp(ast.op, l, r, nodeInfo(ast, colMap).domain);
         case "||": {
-          if (Array.isArray(l) && Array.isArray(r)) {
-            return [...l, ...r];
+          if (Array.isArray(l) || Array.isArray(r)) {
+            // Both operands are converted to the common element type: ARRAY[0.1] || ARRAY[r]
+            // is real[], and so is 0.1 || ARRAY[r].
+            const elemType = arrayElementInfo(ast, colMap).type;
+            const part = (v: unknown, node: WhereAst): unknown[] =>
+              Array.isArray(v)
+                ? (coerceArrayElements(v, arrayElementInfo(node, colMap).type, elemType) as unknown[])
+                : [coerceResult(v, nodeInfo(node, colMap).type, elemType)];
+            return [...part(l, ast.left), ...part(r, ast.right)];
           }
-          if (Array.isArray(l)) {
-            return [...l, r];
-          }
-          if (Array.isArray(r)) {
-            return [l, ...r];
-          }
+          // `||` casts a non-text operand to text (true -> 'true'); concat() uses the output
+          // function instead (true -> 't').
           return (
-            pgText(l, nodeInfo(ast.left, colMap).type) +
-            pgText(r, nodeInfo(ast.right, colMap).type)
+            castToText(l, nodeInfo(ast.left, colMap).type) +
+            castToText(r, nodeInfo(ast.right, colMap).type)
           );
         }
         case "+":
@@ -771,9 +780,16 @@ function evalExpr(
         return null;
       }
 
-      const args = ast.args.map((a) =>
+      let args = ast.args.map((a) =>
         evalExpr(a, row, params, colMap, subqueryValues)
       );
+      if ((ast.fnName === "GREATEST" || ast.fnName === "LEAST") && isArrayNode(ast, colMap)) {
+        // Array arguments are compared, and returned, in the common element type.
+        const elemType = arrayElementInfo(ast, colMap).type;
+        args = args.map((v, i) =>
+          coerceArrayElements(v, arrayElementInfo(ast.args[i]!, colMap).type, elemType)
+        );
+      }
       switch (ast.fnName) {
         case "GREATEST": {
           const gDomain = nodeInfo(ast, colMap).domain;

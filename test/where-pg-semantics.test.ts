@@ -254,6 +254,18 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(matches("coalesce(ARRAY[0.1], ARRAY[r]) = ARRAY[r]", { r: "0.1" }), true);
   });
 
+  it("array concat, greatest/least and boolean || (eighth review)", () => {
+    assert.equal(matches("(ARRAY[0.1] || ARRAY[r]) = ARRAY[r, r]", { r: "0.1" }), true);
+    assert.equal(matches("(0.1 || ARRAY[r]) = ARRAY[r, r]", { r: "0.1" }), true);
+    assert.equal(matches("(ARRAY[i] || 0.5) = ARRAY[1.0, 0.50]", { i: "1" }), true);
+    assert.equal(matches("least(ARRAY[0.1], ARRAY[r]) = ARRAY[r]", { r: "0.1" }), true);
+    assert.equal(matches("greatest(ARRAY[0.1], ARRAY[r]) = ARRAY[r]", { r: "0.1" }), true);
+    assert.equal(matches("(true || '') = 'true'", {}), true);
+    assert.equal(matches("('' || false) = 'false'", {}), true);
+    assert.equal(matches("concat(true, '') = 't'", {}), true);
+    assert.equal(matches("(n || 'x') = '1.50x'", { n: "1.50" }), true);
+  });
+
   it("wide composite keys use a per-position index (seventh review)", () => {
     const cols = Array.from({ length: 10 }, () => "r");
     const f = compileWhereClause(`(${cols.join(", ")}) IN (SELECT ${cols.join(", ")} FROM child)`);
@@ -413,5 +425,19 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     assert.match(body.errors.where[0]!, /collation "en-US-x-icu"/);
     // equality is collation-independent for deterministic collations
     assert.equal((await request("x = 'b'")).status, 200);
+  });
+});
+
+// Declared after the live-Postgres probe above: building 150k keys blocks the event loop long
+// enough to time that probe out if this runs while it is pending.
+describe("WHERE evaluator: large dependency sets (#27 review)", () => {
+  it("wide composite keys with long posting lists do not overflow the stack (eighth review)", () => {
+    const cols = Array.from({ length: 9 }, () => "r");
+    const f = compileWhereClause(`(${cols.join(", ")}) IN (SELECT ${cols.join(", ")} FROM child)`);
+    const keys = new Set<string>();
+    for (let i = 0; i < 150000; i++) keys.add(JSON.stringify(cols.map((_, j) => `v:${j === 8 ? i : 0.1}`)));
+    assert.equal(f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, keys]])), false);
+    keys.add(JSON.stringify(cols.map(() => "v:0.1")));
+    assert.equal(f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, new Set(keys)]])), true);
   });
 });
