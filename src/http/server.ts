@@ -68,6 +68,9 @@ export interface ElectricServerConfig {
   sseHeartbeatIntervalMs?: number;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  maxSnapshotWalBufferBytes?: number;
+  maxTotalSnapshotWalBufferBytes?: number;
+  snapshotWalSpillThresholdBytes?: number;
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
   authorizeQuery?: ElectricLiveQueryAuthFn;
   authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"];
@@ -177,6 +180,9 @@ export async function startElectricServer(
     maxActiveQueries: config.maxActiveQueries,
     autoCompactThreshold: config.autoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
+    maxSnapshotWalBufferBytes: config.maxSnapshotWalBufferBytes,
+    maxTotalSnapshotWalBufferBytes: config.maxTotalSnapshotWalBufferBytes,
+    snapshotWalSpillThresholdBytes: config.snapshotWalSpillThresholdBytes,
     chunkBytesThreshold,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });

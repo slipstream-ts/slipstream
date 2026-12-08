@@ -107,6 +107,13 @@ function toTaggedJsonValue(val: unknown): unknown {
     const t = val.getTime();
     return { $ivm: "dt", v: Number.isNaN(t) ? "NaN" : t };
   }
+  if (val instanceof Uint8Array) {
+    const isBuf = typeof Buffer !== "undefined" && Buffer.isBuffer(val);
+    const b64 = Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString(
+      "base64"
+    );
+    return { $ivm: isBuf ? "buf" : "u8", v: b64 };
+  }
   if (val instanceof SqlRowTuple) {
     return { $ivm: "rt", e: val.elements.map(toTaggedJsonValue) };
   }
@@ -156,6 +163,12 @@ function fromTaggedJsonValue(raw: unknown): unknown {
         return Number.NEGATIVE_INFINITY;
       case "dt":
         return new Date(rec.v === "NaN" ? Number.NaN : (rec.v as number));
+      case "buf":
+        return Buffer.from((rec.v as string) ?? "", "base64");
+      case "u8": {
+        const b = Buffer.from((rec.v as string) ?? "", "base64");
+        return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      }
       case "rt":
         return new SqlRowTuple(
           Array.isArray(rec.e) ? rec.e.map(fromTaggedJsonValue) : []
@@ -711,6 +724,10 @@ interface IvmPreparedStmts {
   removeSharedKeySubsByQuery: StatementSync;
   getSubscribersForSharedKey: StatementSync;
   scanAllIndexEntriesForHandle: StatementSync;
+
+  insertInflightWal: StatementSync;
+  readInflightWalPage: StatementSync;
+  deleteInflightWalByBuf: StatementSync;
 }
 
 export class SqliteIvmStateStore {
@@ -818,6 +835,15 @@ export class SqliteIvmStateStore {
 
       CREATE INDEX IF NOT EXISTS idx_ivm_shared_subs_by_query
         ON ivm_shared_key_subs (query_handle);
+
+      CREATE TABLE IF NOT EXISTS ivm_inflight_wal (
+        buf_id INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (buf_id, seq)
+      ) WITHOUT ROWID;
+
+      DELETE FROM ivm_inflight_wal;
     `);
 
     this.stmts = {
@@ -1018,6 +1044,21 @@ export class SqliteIvmStateStore {
         FROM ivm_index_entries
         WHERE handle = ? AND index_id = 0
       `),
+
+      insertInflightWal: this.db.prepare(`
+        INSERT INTO ivm_inflight_wal (buf_id, seq, payload)
+        VALUES (?, ?, ?)
+      `),
+      readInflightWalPage: this.db.prepare(`
+        SELECT seq, payload
+        FROM ivm_inflight_wal
+        WHERE buf_id = ? AND seq > ?
+        ORDER BY seq ASC
+        LIMIT ?
+      `),
+      deleteInflightWalByBuf: this.db.prepare(`
+        DELETE FROM ivm_inflight_wal WHERE buf_id = ?
+      `),
     };
   }
 
@@ -1089,6 +1130,50 @@ export class SqliteIvmStateStore {
       this.lazyBatchDepth = 0;
       this.lazyBatchBegun = false;
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // Bounded In-Flight Snapshot WAL Spill Storage (`ivm_inflight_wal`)
+  // --------------------------------------------------------------------------
+
+  public appendInflightWal(bufId: number, seq: number, payload: string): void {
+    if (this.closed) return;
+    this.runInTransaction(() => {
+      this.stmts.insertInflightWal.run(bufId, seq, payload);
+    });
+  }
+
+  public appendInflightWalBatch(
+    bufId: number,
+    entries: ReadonlyArray<{ seq: number; payload: string }>
+  ): void {
+    if (this.closed || entries.length === 0) return;
+    this.runInTransaction(() => {
+      for (const e of entries) {
+        this.stmts.insertInflightWal.run(bufId, e.seq, e.payload);
+      }
+    });
+  }
+
+  public readInflightWalPage(
+    bufId: number,
+    afterSeq: number,
+    limit: number
+  ): Array<{ seq: number; payload: string }> {
+    if (this.closed || limit <= 0) return [];
+    const rows = this.stmts.readInflightWalPage.all(
+      bufId,
+      afterSeq,
+      limit
+    ) as Array<{ seq: number; payload: string }>;
+    return rows;
+  }
+
+  public clearInflightWal(bufId: number): void {
+    if (this.closed) return;
+    this.runInTransaction(() => {
+      this.stmts.deleteInflightWalByBuf.run(bufId);
+    });
   }
 
   // --------------------------------------------------------------------------

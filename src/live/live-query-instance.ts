@@ -807,6 +807,12 @@ export class LiveQueryInstance {
     return this.globalLastSeenLsn;
   }
 
+  public advanceGlobalLastSeenLsn(lsn: bigint): void {
+    if (lsn > this.globalLastSeenLsn) {
+      this.globalLastSeenLsn = lsn;
+    }
+  }
+
   public getColumns(): readonly CompiledColumnMeta[] {
     return this.columns;
   }

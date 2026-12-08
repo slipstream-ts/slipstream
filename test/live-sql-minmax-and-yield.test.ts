@@ -16,8 +16,10 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  createLiveQueryHttpHandler,
   LiveQueryManager,
   MemoryShapeLogStore,
+  SnapshotWalBufferOverflowError,
   SqliteShapeLogStore,
   type RelationInfo,
   type RowData,
@@ -1463,6 +1465,468 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
           neg_max: "-9223372036854775809",
         },
       ]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("filters unrelated tables and non-matching pushed-down rows to 0 buffered WAL bytes during slow snapshots", async () => {
+    const auditLogsRel: RelationInfo = {
+      oid: 9701,
+      schema: "public",
+      table: "audit_logs",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "payload", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    let releaseSnapshot!: () => void;
+    const snapshotGate = new Promise<void>((res) => {
+      releaseSnapshot = res;
+    });
+    let notifySnapshotStarted!: () => void;
+    const snapshotStarted = new Promise<void>((res) => {
+      notifySnapshotStarted = res;
+    });
+
+    const store = new MemoryShapeLogStore();
+    const manager = new LiveQueryManager({
+      store,
+      snapshotBatchSize: 2,
+      snapshotProvider: {
+        async getRelationInfo(_s, t) {
+          if (t === "readings") return readingsRel;
+          if (t === "audit_logs") return auditLogsRel;
+          return null;
+        },
+        async queryTableSnapshotStream(_def, onRowsBatch) {
+          notifySnapshotStarted();
+          await snapshotGate;
+          await onRowsBatch(
+            [
+              {
+                id: 1,
+                sensor_id: 7,
+                score: 10,
+                big_seq: "100",
+                label: "init",
+                active: true,
+              },
+            ],
+            { relation: readingsRel, lsn: 100n }
+          );
+          return { relation: readingsRel, lsn: 100n };
+        },
+        async queryTableSnapshot() {
+          throw new Error("expected streaming snapshot path");
+        },
+      },
+    });
+
+    try {
+      const createPromise = manager.getOrCreateQuery({
+        sql: "SELECT id, score FROM readings WHERE sensor_id = $1",
+        params: [7],
+      });
+      await snapshotStarted;
+
+      const bigBlob = "x".repeat(4096);
+      // 1. 200 heavy transactions on an unrelated table -> 0 bytes buffered!
+      for (let i = 1; i <= 200; i++) {
+        await manager.applyTransaction({
+          xid: 100 + i,
+          lsn: BigInt(100 + i),
+          commitTimestampUs: BigInt(1000 + i),
+          changes: [
+            {
+              kind: "insert",
+              relation: auditLogsRel,
+              newRow: { id: i, payload: bigBlob },
+            },
+          ],
+        });
+      }
+      // 2. 200 heavy transactions on the SAME table for a different `sensor_id` (999 !== 7) -> 0 bytes buffered!
+      for (let i = 1; i <= 200; i++) {
+        await manager.applyTransaction({
+          xid: 500 + i,
+          lsn: BigInt(500 + i),
+          commitTimestampUs: BigInt(5000 + i),
+          changes: [
+            {
+              kind: "insert",
+              relation: readingsRel,
+              newRow: {
+                id: 10_000 + i,
+                sensor_id: 999,
+                score: i,
+                big_seq: "1",
+                label: bigBlob,
+                active: true,
+              },
+            },
+          ],
+        });
+      }
+
+      assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 1);
+      assert.equal(manager.getInFlightWalBufferStats().totalBufferedBytes, 0);
+      assert.equal(manager.getInFlightWalBufferStats().totalInMemoryBytes, 0);
+
+      // 3. Matching change for `sensor_id = 7` IS buffered and replayed!
+      await manager.applyTransaction({
+        xid: 901,
+        lsn: 901n,
+        commitTimestampUs: 9000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: readingsRel,
+            newRow: {
+              id: 2,
+              sensor_id: 7,
+              score: 55,
+              big_seq: "200",
+              label: "live",
+              active: true,
+            },
+          },
+        ],
+      });
+      assert.ok(manager.getInFlightWalBufferStats().totalBufferedBytes > 0);
+
+      // Unrelated high-LSN transaction still advances `globalLastSeenLsn` monotonically in O(1)
+      await manager.applyTransaction({
+        xid: 950,
+        lsn: 950n,
+        commitTimestampUs: 9500n,
+        changes: [
+          {
+            kind: "insert",
+            relation: auditLogsRel,
+            newRow: { id: 999, payload: "tail" },
+          },
+        ],
+      });
+
+      releaseSnapshot();
+      const { instance } = await createPromise;
+      assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 0);
+      assert.equal(manager.getInFlightWalBufferStats().totalBufferedBytes, 0);
+      assert.equal(instance.getGlobalLastSeenLsn(), 950n);
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        { id: 1, score: 10 },
+        { id: 2, score: 55 },
+      ]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("spills pending snapshot WAL to SQLite in O(1) V8 heap and replays in bounded pages", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "electric-ts-wal-spill-")
+    );
+    const dbPath = path.join(tmpDir, "shapes.db");
+
+    let releaseSnapshot!: () => void;
+    const snapshotGate = new Promise<void>((res) => {
+      releaseSnapshot = res;
+    });
+    let notifySnapshotStarted!: () => void;
+    const snapshotStarted = new Promise<void>((res) => {
+      notifySnapshotStarted = res;
+    });
+
+      const toastedLabel = "kept-toast-".repeat(60);
+      const store = new SqliteShapeLogStore(dbPath);
+      const manager = new LiveQueryManager({
+        store,
+        snapshotWalSpillThresholdBytes: 1024,
+        snapshotProvider: {
+          async getRelationInfo(_s, t) {
+            return t === "readings" ? readingsRel : null;
+          },
+          async queryTableSnapshotStream(_def, onRowsBatch) {
+            notifySnapshotStarted();
+            await snapshotGate;
+            await onRowsBatch(
+              [
+                {
+                  id: 1,
+                  sensor_id: 1,
+                  score: 100,
+                  big_seq: "10",
+                  label: toastedLabel,
+                  active: true,
+                },
+              ],
+              { relation: readingsRel, lsn: 50n }
+            );
+            return { relation: readingsRel, lsn: 50n };
+          },
+          async queryTableSnapshot() {
+            throw new Error("expected streaming snapshot path");
+          },
+        },
+      });
+
+    try {
+      const createPromise = manager.getOrCreateQuery({
+        sql: "SELECT sensor_id, COUNT(*) AS cnt, MIN(score) AS min_s, MAX(score) AS max_s FROM readings GROUP BY sensor_id",
+      });
+      await snapshotStarted;
+
+      // Push 160 matching transactions (> 128 replay page size) including TOAST updates and deletes
+      for (let i = 2; i <= 161; i++) {
+        await manager.applyTransaction({
+          xid: 100 + i,
+          lsn: BigInt(100 + i),
+          commitTimestampUs: BigInt(1000 + i),
+          changes: [
+            {
+              kind: "insert",
+              relation: readingsRel,
+              newRow: {
+                id: i,
+                sensor_id: 1,
+                score: i * 10,
+                big_seq: String(i),
+                label: `row-${i}`,
+                active: true,
+              },
+            },
+          ],
+        });
+      }
+      // Update row 1 with an unchanged TOAST column and delete row 161 (`score = 1610`)
+      await manager.applyTransaction({
+        xid: 300,
+        lsn: 300n,
+        commitTimestampUs: 3000n,
+        changes: [
+          {
+            kind: "update",
+            relation: readingsRel,
+            oldRow: {
+              id: 1,
+              sensor_id: 1,
+              score: 100,
+              big_seq: "10",
+              active: true,
+            },
+            keyRow: null,
+            newRow: {
+              id: 1,
+              sensor_id: 1,
+              score: 5,
+              big_seq: "10",
+              active: true,
+            },
+            unchangedToastColumns: new Set(["label"]),
+          },
+          {
+            kind: "delete",
+            relation: readingsRel,
+            oldRow: {
+              id: 161,
+              sensor_id: 1,
+              score: 1610,
+              big_seq: "161",
+              label: "row-161",
+              active: true,
+            },
+            keyRow: null,
+          },
+        ],
+      });
+
+      const midStats = manager.getInFlightWalBufferStats();
+      assert.equal(midStats.activeBuffers, 1);
+      assert.equal(midStats.totalInMemoryBytes, 0);
+      assert.ok(midStats.totalBufferedBytes > 1024);
+
+      releaseSnapshot();
+      const { instance } = await createPromise;
+      const endStats = manager.getInFlightWalBufferStats();
+      assert.equal(endStats.activeBuffers, 0);
+      assert.equal(endStats.totalInMemoryBytes, 0);
+      assert.equal(endStats.totalBufferedBytes, 0);
+
+      // Rows 1..160 remain: row 1 updated to score=5, rows 2..160 have scores 20..1600
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        { sensor_id: 1, cnt: 160, min_s: 5, max_s: 1600 },
+      ]);
+    } finally {
+      manager.close();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces maxSnapshotWalBufferBytes backpressure (HTTP 503) on stalled snapshots while keeping existing queries uninterrupted", async () => {
+    let stallNextSnapshot = false;
+    let releaseStalledBatch!: () => void;
+    const stalledBatchGate = new Promise<void>((res) => {
+      releaseStalledBatch = res;
+    });
+    let notifyStalledStarted!: () => void;
+    const stalledStarted = new Promise<void>((res) => {
+      notifyStalledStarted = res;
+    });
+
+    const store = new MemoryShapeLogStore();
+    const manager = new LiveQueryManager({
+      store,
+      snapshotBatchSize: 1,
+      maxSnapshotWalBufferBytes: 4096,
+      snapshotProvider: {
+        async getRelationInfo(_s, t) {
+          return t === "readings" ? readingsRel : null;
+        },
+        async queryTableSnapshotStream(_def, onRowsBatch) {
+          if (!stallNextSnapshot) {
+            await onRowsBatch(
+              [
+                {
+                  id: 1,
+                  sensor_id: 1,
+                  score: 10,
+                  big_seq: "1",
+                  label: "ok",
+                  active: true,
+                },
+              ],
+              { relation: readingsRel, lsn: 10n }
+            );
+            return { relation: readingsRel, lsn: 10n };
+          }
+          await onRowsBatch(
+            [
+              {
+                id: 1,
+                sensor_id: 2,
+                score: 20,
+                big_seq: "1",
+                label: "b1",
+                active: true,
+              },
+            ],
+            { relation: readingsRel, lsn: 10n }
+          );
+          notifyStalledStarted();
+          await stalledBatchGate;
+          await onRowsBatch(
+            [
+              {
+                id: 2,
+                sensor_id: 2,
+                score: 30,
+                big_seq: "2",
+                label: "b2",
+                active: true,
+              },
+            ],
+            { relation: readingsRel, lsn: 10n }
+          );
+          return { relation: readingsRel, lsn: 10n };
+        },
+        async queryTableSnapshot() {
+          throw new Error("expected streaming snapshot path");
+        },
+      },
+    });
+    const handler = createLiveQueryHttpHandler({ liveQueryManager: manager });
+
+    try {
+      // 1. Existing active query stays online and healthy throughout the overflow!
+      const { instance: existingInst } = await manager.getOrCreateQuery({
+        sql: "SELECT id, score FROM readings WHERE sensor_id = 1",
+      });
+
+      // 2. Start a stalled query bootstrap via HTTP `/v1/query`
+      stallNextSnapshot = true;
+      const httpPromise = handler(
+        new Request(
+          "http://localhost/v1/query?sql=" +
+            encodeURIComponent(
+              "SELECT id, score FROM readings WHERE sensor_id = 2"
+            ) +
+            "&offset=-1"
+        )
+      );
+      await stalledStarted;
+
+      // Flood matching WAL changes for `sensor_id = 2` past `maxSnapshotWalBufferBytes` (4096)
+      // plus an update for `sensor_id = 1` to verify `existingInst` is completely unaffected!
+      const bigLabel = "z".repeat(1200);
+      for (let i = 10; i < 20; i++) {
+        await manager.applyTransaction({
+          xid: 100 + i,
+          lsn: BigInt(100 + i),
+          commitTimestampUs: BigInt(1000 + i),
+          changes: [
+            {
+              kind: "insert",
+              relation: readingsRel,
+              newRow: {
+                id: i,
+                sensor_id: 2,
+                score: i,
+                big_seq: "1",
+                label: bigLabel,
+                active: true,
+              },
+            },
+          ],
+        });
+      }
+
+      // Overflow immediately purged buffered memory even BEFORE `releaseStalledBatch()`!
+      assert.equal(manager.getInFlightWalBufferStats().totalBufferedBytes, 0);
+      assert.equal(manager.getInFlightWalBufferStats().totalInMemoryBytes, 0);
+
+      await manager.applyTransaction({
+        xid: 250,
+        lsn: 250n,
+        commitTimestampUs: 2500n,
+        changes: [
+          {
+            kind: "insert",
+            relation: readingsRel,
+            newRow: {
+              id: 2,
+              sensor_id: 1,
+              score: 99,
+              big_seq: "2",
+              label: "healthy",
+              active: true,
+            },
+          },
+        ],
+      });
+      assert.deepEqual(existingInst.getCurrentOrderedRows(), [
+        { id: 1, score: 10 },
+        { id: 2, score: 99 },
+      ]);
+
+      releaseStalledBatch();
+      const res = await httpPromise;
+      assert.equal(res.status, 503);
+      assert.equal(res.headers.get("retry-after"), "1");
+      const body = (await res.json()) as { message: string };
+      assert.match(body.message, /maxSnapshotWalBufferBytes/);
+      assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 0);
+
+      // Direct manager API throws `SnapshotWalBufferOverflowError` cleanly, and once unstalled, retries succeed!
+      stallNextSnapshot = false;
+      const { instance: recovered } = await manager.getOrCreateQuery({
+        sql: "SELECT id, score FROM readings WHERE sensor_id = 2",
+      });
+      assert.ok(recovered);
+      assert.ok(new SnapshotWalBufferOverflowError("test") instanceof Error);
     } finally {
       manager.close();
     }

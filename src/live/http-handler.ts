@@ -18,7 +18,10 @@ import {
 } from "../http/headers.ts";
 import { compareOffsets, isValidShapeOffset } from "../offset.ts";
 import type { ControlMessage } from "../types.ts";
-import { LiveQueryManager } from "./live-query-manager.ts";
+import {
+  LiveQueryManager,
+  SnapshotWalBufferOverflowError,
+} from "./live-query-manager.ts";
 import {
   ensurePgParserLoaded,
   LiveSqlSyntaxError,
@@ -558,7 +561,12 @@ export function createLiveQueryHttpHandler(
           request.signal
         );
         if (waitRes === "invalidated" || instance.isInvalidated()) {
-          const fresh = await liveQueryManager.getOrCreateQuery({ sql, params });
+          let fresh;
+          try {
+            fresh = await liveQueryManager.getOrCreateQuery({ sql, params });
+          } catch (err) {
+            return mapQueryErrorToResponse(err, effectiveSendCache);
+          }
           return attachExtraHeaders(
             mustRefetchResponse(fresh.instance.handle, effectiveSendCache),
             extraAuthHeaders
@@ -904,6 +912,15 @@ function mapQueryErrorToResponse(
   err: unknown,
   sendCacheHeaders: boolean
 ): Response {
+  if (err instanceof SnapshotWalBufferOverflowError) {
+    const res = jsonResponse(
+      { message: err.message },
+      err.statusCode,
+      sendCacheHeaders
+    );
+    res.headers.set("retry-after", "1");
+    return res;
+  }
   if (
     err instanceof LiveSqlSyntaxError ||
     err instanceof LiveSqlValidationError
