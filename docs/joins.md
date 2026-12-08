@@ -113,7 +113,8 @@ the location, and `:memory:` turns storing off.
 
 Request: `GET /v1/join?query=<SQL>&offset=-1`, then the usual `handle`, `offset`, `live`,
 `live_sse`, `cursor`, `replica` parameters. Query parameters go in `params[1]=...` like shape
-`where` parameters. `DELETE /v1/join?query=...` or `?handle=...` drops a shape. With an
+`where` parameters (or `params={"1": ...}`). A parameter name must be the parameter's number.
+Anything else is a `400`, so every part of the server sees the same values for a request. `DELETE /v1/join?query=...` or `?handle=...` drops a shape. With an
 authorizer, a delete by handle is checked against the query that created the shape.
 
 Supported SQL:
@@ -139,6 +140,9 @@ FROM table [AS] alias
   `B'...'`, `X'...'`, `N'...'`. Write the characters themselves or send a parameter.
 - A column or output named `__proto__` cannot be used.
 - Every table needs a primary key and must not be partitioned. Array-typed keys work.
+- A table that other tables inherit from (`CREATE TABLE child () INHERITS (parent)`) is refused:
+  Postgres returns the children's rows for it, but their changes arrive under the children's
+  names. A child table can be joined on its own.
 - Generated columns can be selected and used in `WHERE` or in another table's `ON`. They cannot
   be part of a primary key or appear in the `ON` condition of their own table, because logical
   replication does not carry their values. A table whose generated column the query reads is
@@ -312,7 +316,11 @@ transactions the manager asks Postgres for a snapshot just to empty it.
 - A changed primary key on a joined table is not noticed while the server runs (with
   `REPLICA IDENTITY FULL` the replication stream does not say which columns form the key). It
   is noticed when a shape is created or reconciled.
-- No eviction: shapes live until deleted or invalidated.
+- A table that gains its first inheriting child while a shape on it is live is noticed like a
+  changed primary key: when the shape is next created or reconciled.
+- No eviction: shapes live until deleted or invalidated. What is remembered about request
+  texts that lead to a shape is capped (2048 texts, 4 MB), so differently spelled requests for
+  one shape cannot grow the server.
 - Start-up cost grows with the stored join shapes: each is reconciled with one full query, and
   its stored rows are held in memory while that runs.
 - A commit that is delivered but stays invisible across a server restart (a synchronous standby

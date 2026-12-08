@@ -724,4 +724,27 @@ describe("join shapes: maintenance loop", () => {
     assert.equal(sessions, asked + 1, "one snapshot for 4096 delivered transactions");
     await second.close();
   });
+
+  it("keeps a bounded number of request spellings per shape", async () => {
+    const manager = scriptedManager();
+    const cache = (manager as unknown as { byRequest: Map<string, JoinShape> }).byRequest;
+    const perShape = (manager as unknown as { requestKeysByShape: Map<JoinShape, Set<string>> })
+      .requestKeysByShape;
+    // The same query under many alias names, each padded to about 4 KB of SQL.
+    const spelling = (i: number) =>
+      `SELECT a${i}.id, a${i}.title, u.name FROM todos a${i} JOIN users u ON u.id = a${i}.user_id` +
+      " ".repeat(4000);
+    const first = await manager.prepare(spelling(0), undefined, "default");
+    for (let i = 1; i < 3000; i++) {
+      assert.equal(await manager.prepare(spelling(i), undefined, "default"), first);
+    }
+    assert.equal(manager.shapeCount, 1);
+    assert.ok(cache.size <= 2048, `${cache.size} spellings kept`);
+    const chars = [...cache.keys()].reduce((n, key) => n + key.length, 0);
+    assert.ok(chars <= 4 * 1024 * 1024, `${chars} characters kept`);
+    assert.equal(perShape.get(first)!.size, cache.size, "both indexes forget together");
+    // A spelling that was dropped still finds its shape.
+    assert.equal(await manager.prepare(spelling(0), undefined, "default"), first);
+    await manager.close();
+  });
 });

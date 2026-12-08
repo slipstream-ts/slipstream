@@ -436,6 +436,28 @@ describe("join shapes: planner", () => {
     );
   });
 
+  it("refuses a table that other tables inherit from", () => {
+    const parent = { ...catalog("vehicles", [column("id", "int4", 0), column("owner", "int4")]), hasChildren: true };
+    rejects(
+      `SELECT v.id, u.name FROM vehicles v JOIN users u ON u.id = v.owner`,
+      /"public"\."vehicles" has child tables that inherit from it/,
+      [parent, USERS]
+    );
+    rejects(
+      `SELECT u.id, v.id AS vid FROM users u LEFT JOIN vehicles v ON v.owner = u.id`,
+      /child tables/,
+      [USERS, parent]
+    );
+  });
+
+  it("reads parameter values only from the record's own entries", () => {
+    const sql = `SELECT t.id FROM todos t JOIN users u ON u.id = t.user_id WHERE u.name = $1`;
+    const inherited = Object.create({ "1": "ann" }) as Record<string, unknown>;
+    assert.throws(() => plan(sql, [TODOS, USERS], inherited), /No value was given for parameter \$1/);
+    const viaProto = JSON.parse(`{"__proto__":{"1":"ann"}}`) as Record<string, unknown>;
+    assert.throws(() => plan(sql, [TODOS, USERS], viaProto), /No value was given for parameter \$1/);
+  });
+
   it("checks parameters against the query", () => {
     const sql = `SELECT t.id FROM todos t JOIN users u ON u.id = t.user_id WHERE u.name = $1`;
     assert.throws(() => plan(sql, [TODOS, USERS]), /No value was given for parameter \$1/);

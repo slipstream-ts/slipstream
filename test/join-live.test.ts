@@ -267,6 +267,78 @@ describe("Join shapes on live PostgreSQL", { skip: !pgAvailable }, () => {
     assert.ok(!live.some((sql) => sql.includes("pg_read_file") || sql.includes("RIGHT JOIN")));
   });
 
+  it("accepts only parameter numbers as parameter names", async () => {
+    // With `__proto__` as a name, the values would end up inherited instead of stored. The
+    // planner would read them, the request cache would not, and two requests for different
+    // users would share one cached shape.
+    const query = `SELECT t.id, u.name FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE u.name = $1 AND t.done = $2`;
+    const get = async (extra: Record<string, string>) => {
+      const res = await fetch(h.joinUrl(query, { offset: "-1", ...extra }));
+      const text = await res.text();
+      return { status: res.status, handle: res.headers.get("electric-handle"), text };
+    };
+    const before = h.electric.joinManager!.shapeCount;
+    const refused: Array<Record<string, string>> = [
+      { params: `{"__proto__":{"1":"ann"},"2":"false"}` },
+      { params: `{"__proto__":{"1":"bob"},"2":"false"}` },
+      { "params[__proto__]": "x", "params[1]": "ann", "params[2]": "false" },
+      { "params.constructor": "x", "params[1]": "ann", "params[2]": "false" },
+      { params: `{"1":"ann","2":"false","toString":"x"}` },
+      { "params[01]": "ann", "params[2]": "false" },
+    ];
+    for (const extra of refused) {
+      const res = await get(extra);
+      assert.equal(res.status, 400, JSON.stringify(extra));
+      assert.match(res.text, /parameter names must be numbers/, JSON.stringify(extra));
+    }
+    assert.equal(h.electric.joinManager!.shapeCount, before, "no shape was made or shared");
+
+    // Different values still mean different shapes, in both ways of passing them.
+    const names = (await h.rows(`SELECT DISTINCT u.name FROM "${s}".users u JOIN "${s}".todos t ON t.user_id = u.id ORDER BY 1`)).map((r) => r.name!);
+    const one = names[0]!;
+    const other = names[1] ?? "nobody";
+    const expected = async (name: string) =>
+      canonicalRows(await h.rows(query.replace("$1", `'${name}'`).replace("$2", "false")), ["id", "name"]);
+    const a = await h.readLog(query, { params: JSON.stringify({ "1": one, "2": "false" }) });
+    const b = await h.readLog(query, { "params[1]": other, "params[2]": "false" });
+    assert.notEqual(a.handle, b.handle);
+    assert.deepEqual(canonicalRows(a.rows.values(), ["id", "name"]), await expected(one));
+    assert.deepEqual(canonicalRows(b.rows.values(), ["id", "name"]), await expected(other));
+    assert.ok((await expected(one)).length > 0);
+  });
+
+  it("refuses a table that others inherit from, and takes the children on their own", async () => {
+    await h.exec(`
+      CREATE TABLE "${s}".vehicle (id int PRIMARY KEY, owner int, label text);
+      CREATE TABLE "${s}".truck (load int, PRIMARY KEY (id)) INHERITS ("${s}".vehicle);
+      INSERT INTO "${s}".vehicle VALUES (1, 1, 'bike');
+      INSERT INTO "${s}".truck VALUES (2, 1, 'rig', 40);
+    `);
+    // Postgres returns the truck for a query on vehicle, but its changes arrive as "truck".
+    const parent = `SELECT v.id, v.label, u.name FROM "${s}".vehicle v JOIN "${s}".users u ON u.id = v.owner`;
+    assert.equal((await h.rows(parent)).length, 2);
+    for (const query of [
+      parent,
+      `SELECT u.id, v.id AS vid FROM "${s}".users u JOIN "${s}".vehicle v ON v.owner = u.id`,
+    ]) {
+      const res = await fetch(h.joinUrl(query, { offset: "-1" }));
+      assert.equal(res.status, 400);
+      assert.match(
+        ((await res.json()) as { errors: { query: string[] } }).errors.query[0]!,
+        /"vehicle" has child tables that inherit from it/
+      );
+    }
+
+    const child = `SELECT v.id, v.label, v.load, u.name FROM "${s}".truck v JOIN "${s}".users u ON u.id = v.owner`;
+    const first = await h.readLog(child);
+    assert.deepEqual([...first.rows.values()].map((r) => `${r.id}:${r.label}:${r.load}`), ["2:rig:40"]);
+    await h.exec(`UPDATE "${s}".truck SET label = 'big rig', load = 44`);
+    await h.settle();
+    const log = await h.readLog(child);
+    assert.deepEqual([...log.rows.values()].map((r) => `${r.id}:${r.label}:${r.load}`), ["2:big rig:44"]);
+    assert.equal(log.handle, first.handle);
+  });
+
   it("turns TRUNCATE and schema changes into 409 must-refetch, and clients recover", async () => {
     await h.exec(`
       CREATE TABLE "${s}".p (id int PRIMARY KEY, v text);

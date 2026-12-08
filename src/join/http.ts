@@ -103,8 +103,25 @@ function validationError(
   );
 }
 
+/**
+ * Collects the values for `$1`, `$2`, ... Only parameter numbers are accepted as names. That
+ * keeps a name like `__proto__` from ever being assigned to the record: it would change what
+ * the record inherits instead of adding an entry, and then the planner, the authorizer and the
+ * request cache could each see different parameters for the same request.
+ */
 function extractParams(sp: URLSearchParams): Record<string, unknown> | undefined {
   const out: Record<string, unknown> = {};
+  let count = 0;
+  const set = (name: string, value: unknown): void => {
+    if (!/^[1-9][0-9]{0,4}$/.test(name)) {
+      throw new ShapeValidationError(
+        "params",
+        `parameter names must be numbers, as in params[1] for $1 (got ${JSON.stringify(name.slice(0, 40))})`
+      );
+    }
+    if (!Object.hasOwn(out, name)) count++;
+    out[name] = value;
+  };
   const rawJson = sp.get("params");
   if (rawJson) {
     let parsed: unknown;
@@ -116,18 +133,19 @@ function extractParams(sp: URLSearchParams): Record<string, unknown> | undefined
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new ShapeValidationError("params", "must be valid JSON object");
     }
-    Object.assign(out, parsed);
+    // `JSON.parse` makes every name an own entry, `__proto__` included.
+    for (const [name, value] of Object.entries(parsed)) set(name, value);
   }
   for (const [key, value] of sp.entries()) {
     const bracket = /^params\[([^\]]+)\]$/.exec(key);
     if (bracket) {
-      out[bracket[1]!] = value;
+      set(bracket[1]!, value);
       continue;
     }
     const dot = /^params\.(.+)$/.exec(key);
-    if (dot) out[dot[1]!] = value;
+    if (dot) set(dot[1]!, value);
   }
-  return Object.keys(out).length > 0 ? out : undefined;
+  return count > 0 ? out : undefined;
 }
 
 export function createJoinHttpHandler(

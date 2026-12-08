@@ -27,6 +27,11 @@ export interface JoinTableCatalog {
    */
   generatedColumns?: ReadonlySet<string>;
   relation: RelationInfo;
+  /**
+   * Other tables inherit from this one (`CREATE TABLE child () INHERITS (parent)`). A query on
+   * the parent returns their rows too, but their changes arrive under their own names.
+   */
+  hasChildren?: boolean;
   /** Column name -> SQL type as written by `format_type`, used to cast bind parameters. */
   sqlTypes: ReadonlyMap<string, string>;
 }
@@ -348,6 +353,11 @@ export class JoinPlan {
           `${describeTable(relation)} is a partitioned table. Partitioned tables are not supported in join queries yet`
         );
       }
+      if (catalog.hasChildren) {
+        throw new JoinQueryError(
+          `${describeTable(relation)} has child tables that inherit from it. Their rows are part of the table but their changes are not followed yet, so it cannot be used in a join query`
+        );
+      }
       const pkColumns = relation.columns
         .filter((c) => c.isKey && c.pkIndex !== undefined)
         .sort((a, b) => a.pkIndex! - b.pkIndex!)
@@ -508,7 +518,8 @@ export class JoinPlan {
           `Parameters must be numbered without gaps: $${i} is not used but $${maxParam} is`
         );
       }
-      const value = provided[String(i)];
+      // Own entries only: the request cache and the stored shape see nothing else either.
+      const value = Object.hasOwn(provided, String(i)) ? provided[String(i)] : undefined;
       if (value === undefined) {
         throw new JoinQueryError(`No value was given for parameter $${i}`);
       }

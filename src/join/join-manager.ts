@@ -81,6 +81,11 @@ type DmlChange = Exclude<WalChange, { kind: "truncate" }>;
  * cannot be asked, for example with no connection left for queries).
  */
 const CONFIRM_XIDS_AT = 4096;
+
+/** Bounds of the request-text cache: entries, and characters over all of them. */
+const MAX_REMEMBERED_REQUESTS = 2048;
+const MAX_REMEMBERED_REQUEST_CHARS = 4 * 1024 * 1024;
+
 const MAX_UNCONFIRMED_XIDS = 65_536;
 
 /**
@@ -176,6 +181,7 @@ export class JoinShapeManager {
   /** Request text -> shape, so a repeat request skips parsing and the catalog. */
   private readonly byRequest = new Map<string, JoinShape>();
   private readonly requestKeysByShape = new Map<JoinShape, Set<string>>();
+  private requestChars = 0;
   /** Requests of recently invalidated shapes, so a waiting client can be given the new handle. */
   private readonly retired = new Map<string, JoinShapeSource & { replica: ReplicaMode }>();
   /** Stored shapes that are still being reconciled, by registry key and by handle. */
@@ -428,14 +434,39 @@ export class JoinShapeManager {
     return this.byHandle.get(handle);
   }
 
+  /**
+   * Remembers which shape a request text led to. Many spellings can lead to one shape, and each
+   * is kept with its full text, so the oldest are dropped once there are too many or they are
+   * too long together. A dropped spelling is planned again when it comes back.
+   */
   private rememberRequest(reqKey: string, shape: JoinShape): void {
+    this.forgetRequest(reqKey);
     this.byRequest.set(reqKey, shape);
+    this.requestChars += reqKey.length;
     let keys = this.requestKeysByShape.get(shape);
     if (!keys) {
       keys = new Set();
       this.requestKeysByShape.set(shape, keys);
     }
     keys.add(reqKey);
+
+    while (
+      this.byRequest.size > MAX_REMEMBERED_REQUESTS ||
+      this.requestChars > MAX_REMEMBERED_REQUEST_CHARS
+    ) {
+      const oldest = this.byRequest.keys().next().value;
+      if (oldest === undefined || oldest === reqKey) break;
+      this.forgetRequest(oldest);
+    }
+  }
+
+  private forgetRequest(reqKey: string): void {
+    const shape = this.byRequest.get(reqKey);
+    if (!shape) return;
+    this.byRequest.delete(reqKey);
+    this.requestChars -= reqKey.length;
+    const keys = this.requestKeysByShape.get(shape);
+    if (keys?.delete(reqKey) && keys.size === 0) this.requestKeysByShape.delete(shape);
   }
 
   private async loadRelation(ref: JoinTableRef): Promise<RelationInfo> {
@@ -461,8 +492,8 @@ export class JoinShapeManager {
     const relations = await Promise.all(refs.map((ref) => this.loadRelation(ref)));
 
     const oids = Array.from(new Set(relations.map((r) => r.oid)));
-    const typeRows = await this.runner.read((session) =>
-      session.query({
+    const { typeRows, parentRows } = await this.runner.read(async (session) => ({
+      typeRows: await session.query({
         sql:
           "SELECT a.attrelid::text AS rel, a.attname AS name, " +
           "pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, " +
@@ -470,8 +501,15 @@ export class JoinShapeManager {
           "FROM pg_catalog.pg_attribute a " +
           "WHERE a.attrelid = ANY(CAST($1 AS oid[])) AND a.attnum > 0 AND NOT a.attisdropped",
         params: [oids.map(String)],
-      })
-    );
+      }),
+      // Tables that others inherit from. (Partitioned tables are refused by their kind.)
+      parentRows: await session.query({
+        sql:
+          "SELECT DISTINCT i.inhparent::text AS rel FROM pg_catalog.pg_inherits i " +
+          "WHERE i.inhparent = ANY(CAST($1 AS oid[]))",
+        params: [oids.map(String)],
+      }),
+    }));
     const typesByOid = new Map<string, Map<string, string>>();
     const generatedByOid = new Map<string, Set<string>>();
     for (const row of typeRows) {
@@ -492,10 +530,13 @@ export class JoinShapeManager {
       types.set(row.name, row.type);
     }
 
+    const parents = new Set(parentRows.map((row) => row.rel));
+
     const catalogs: JoinTableCatalog[] = relations.map((relation) => ({
       relation,
       sqlTypes: typesByOid.get(String(relation.oid)) ?? new Map(),
       generatedColumns: generatedByOid.get(String(relation.oid)),
+      hasChildren: parents.has(String(relation.oid)),
     }));
     return new JoinPlan(ast, catalogs, params);
   }
@@ -786,8 +827,8 @@ export class JoinShapeManager {
     if (this.active.get(shape.registryKey) === shape) {
       this.active.delete(shape.registryKey);
     }
-    for (const reqKey of this.requestKeysByShape.get(shape) ?? []) {
-      if (this.byRequest.get(reqKey) === shape) this.byRequest.delete(reqKey);
+    for (const reqKey of Array.from(this.requestKeysByShape.get(shape) ?? [])) {
+      this.forgetRequest(reqKey);
     }
     this.requestKeysByShape.delete(shape);
 
