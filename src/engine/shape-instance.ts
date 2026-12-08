@@ -362,6 +362,10 @@ export class ShapeInstance {
           );
         }
       }
+      const collationProblems = this.whereFilter.collationProblems(meta.relation);
+      if (collationProblems.length > 0) {
+        throw new ShapeValidationError("where", collationProblems);
+      }
     }
 
     this.relation = meta.relation;

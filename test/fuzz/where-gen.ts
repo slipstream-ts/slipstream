@@ -10,7 +10,7 @@
  * remaining surface stays green while the divergence is tracked separately.
  */
 
-import type { RelationInfo, RowData } from "../../src/types.ts";
+import type { PgCollationInfo, RelationInfo, RowData } from "../../src/types.ts";
 import type { Rng } from "./prng.ts";
 
 export interface GenFeatures {
@@ -34,6 +34,12 @@ export interface GenFeatures {
   quantified: boolean;
   /** text[] column with @>, <@, && */
   arrays: boolean;
+  /** `::int` / `::numeric` / `::float8` / `::text` casts, number-to-text concatenation. */
+  casts: boolean;
+  /** `/` on numeric and float operands (numeric division scale, float division). */
+  numericDivision: boolean;
+  /** greatest() / least() over numbers. */
+  greatestLeast: boolean;
 }
 
 export const ALL_FEATURES: GenFeatures = {
@@ -47,6 +53,9 @@ export const ALL_FEATURES: GenFeatures = {
   functions: true,
   quantified: true,
   arrays: true,
+  casts: true,
+  numericDivision: true,
+  greatestLeast: true,
 };
 
 /**
@@ -68,9 +77,17 @@ export const FUZZ_TABLE_COLUMNS = [
   { name: "tags", sql: `text[] COLLATE "${TEXT_COLLATION}"`, typeOid: 1009, typeName: "text", dimensions: 1 },
 ] as const;
 
+/** What the catalog reports for the fuzz database (C) and the configured column collation. */
+const C_COLLATION: PgCollationInfo = { name: "C", byteOrder: true, asciiCase: true, deterministic: true };
+const columnCollation: PgCollationInfo =
+  TEXT_COLLATION === "C" || TEXT_COLLATION === "POSIX"
+    ? C_COLLATION
+    : { name: TEXT_COLLATION, byteOrder: false, asciiCase: false, deterministic: true };
+
 export function fuzzRelation(schema: string, table: string, oid = 424242): RelationInfo {
   return {
     oid,
+    defaultCollation: C_COLLATION,
     schema,
     table,
     replicaIdentity: "f",
@@ -82,15 +99,18 @@ export function fuzzRelation(schema: string, table: string, oid = 424242): Relat
       isKey: c.name === "id",
       ...(c.name === "id" ? { pkIndex: 0, notNull: true } : {}),
       ...("dimensions" in c ? { dimensions: c.dimensions } : {}),
+      ...(c.typeName === "text" ? { collation: columnCollation } : {}),
       ...(idx === 0 ? {} : {}),
     })),
   };
 }
 
 const TEXT_ALPHABET = "aAbBzZ09 _%-";
-// No accented letters: whether upper('é') folds depends on the column collation ("C" only folds
-// ASCII), so it isn't a stable oracle. Emoji (surrogate pairs) and tabs are collation-neutral.
-const UNICODE_TEXT_ALPHABET = "aAbBzZ09 _%-\t🙂";
+// Accented letters only fold under a Unicode ctype ("C" folds ASCII only); the evaluator reads
+// the column collation from the relation. "ｱ" (U+FF71) sorts after emoji by code point but
+// before them by UTF-16 code unit.
+const UNICODE_TEXT_ALPHABET =
+  TEXT_COLLATION === "C" || TEXT_COLLATION === "POSIX" ? "aAbBzZ09 _%-\t🙂éÉｱ" : "aAbBzZ09 _%-\t🙂";
 const TAG_WORDS = ["red", "green", "blue", "x", "Y", ""];
 
 function sqlQuote(s: string): string {
@@ -213,6 +233,10 @@ class ClauseBuilder {
         : this.wrap((a) => `length(${a})`, this.textExpr(depth - 1));
     }
     if (r.bool(0.1)) return this.wrap((a) => `(- ${a})`, this.intExpr(depth - 1));
+    if (this.f.casts && r.bool(0.1)) {
+      // numeric -> int rounds half away from zero, float -> int rounds half to even
+      return this.wrap((a) => `((${a})::int8)`, this.numExpr(depth - 1, this.f.numericArithmetic));
+    }
     const left = this.intExpr(depth - 1);
     // keep divisors non-zero literals so Postgres never raises division_by_zero
     const right = op === "/" || op === "%" ? this.same(String(r.pick([1, 2, 3, -2, 7]))) : this.intExpr(depth - 1);
@@ -229,8 +253,22 @@ class ClauseBuilder {
       if (choice === 3) return this.same(r.pick(["1.5", "0.1", "2.25", "100"]));
       return this.intLeaf();
     }
-    const op = r.pick(["+", "-", "*"]);
     const allowN = this.f.numericArithmetic;
+    if (this.f.casts && r.bool(0.15)) {
+      return r.bool()
+        ? this.wrap((a) => `((${a})::numeric)`, r.bool() ? this.intExpr(depth - 1) : this.numExpr(depth - 1, allowN))
+        : this.wrap((a) => `((${a})::float8)`, this.numExpr(depth - 1, allowN));
+    }
+    if (this.f.greatestLeast && r.bool(0.1)) {
+      const fn = r.pick(["greatest", "least"]);
+      return this.wrap((a, b) => `${fn}(${a}, ${b})`, this.numExpr(depth - 1, allowN), this.numExpr(depth - 1, allowN));
+    }
+    if (this.f.numericDivision && r.bool(0.15)) {
+      // non-zero literal divisors so Postgres never raises division_by_zero
+      const divisor = this.same(r.pick(["3", "7", "0.5", "2.5", "1.10", "(-3)"]));
+      return this.wrap((a, b) => `(${a} / ${b})`, this.numExpr(depth - 1, allowN), divisor);
+    }
+    const op = r.pick(["+", "-", "*"]);
     return this.wrap((a, b) => `(${a} ${op} ${b})`, this.numExpr(depth - 1, allowN), this.numExpr(depth - 1, allowN));
   }
 
@@ -248,6 +286,11 @@ class ClauseBuilder {
     if (this.f.functions && r.bool(0.5)) {
       const fn = r.pick(["lower", "upper", "trim"]);
       return this.wrap((a) => `${fn}(${a})`, this.textExpr(depth - 1));
+    }
+    if (this.f.casts && r.bool(0.2)) {
+      return r.bool()
+        ? this.wrap((a) => `((${a})::text)`, this.numExpr(depth - 1, this.f.numericArithmetic))
+        : this.wrap((a, b) => `(${a} || ${b})`, this.textExpr(depth - 1), this.numExpr(0, this.f.numericArithmetic));
     }
     return this.wrap((a, b) => `(${a} || ${b})`, this.textExpr(depth - 1), this.textExpr(depth - 1));
   }

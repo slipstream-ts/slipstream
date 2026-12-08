@@ -1,0 +1,272 @@
+/**
+ * The WHERE evaluator must select exactly the rows Postgres selects (issue #17). These cover
+ * the number, text-ordering and collation divergences found by test/fuzz/where-differential.
+ *
+ * The live section checks the catalog collation lookup and the 400 for text ordering under a
+ * non-"C" collation against a real Postgres.
+ */
+
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { PostgresWireClient } from "../src/pg/wire.ts";
+import type { PgCollationInfo, RelationInfo, RowData } from "../src/types.ts";
+import { compileWhereClause } from "../src/where/evaluator.ts";
+import { PgNumeric, compareCodePoints, formatPgFloat } from "../src/where/numeric.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
+
+const C: PgCollationInfo = { name: "C", byteOrder: true, asciiCase: true, deterministic: true };
+const EN_US: PgCollationInfo = {
+  name: "en_US.utf8",
+  byteOrder: false,
+  asciiCase: false,
+  deterministic: true,
+};
+
+function relation(textCollation: PgCollationInfo = C, dbDefault: PgCollationInfo = C): RelationInfo {
+  const col = (name: string, typeOid: number, typeName: string) => ({
+    name,
+    typeOid,
+    typeName,
+    typeMod: -1,
+    isKey: name === "id",
+    ...(name === "id" ? { pkIndex: 0 } : {}),
+  });
+  return {
+    oid: 7001,
+    schema: "public",
+    table: "t",
+    replicaIdentity: "f",
+    defaultCollation: dbDefault,
+    columns: [
+      col("id", 23, "int4"),
+      col("i", 23, "int4"),
+      col("b", 20, "int8"),
+      col("f", 701, "float8"),
+      col("r", 700, "float4"),
+      col("n", 1700, "numeric"),
+      { ...col("t", 25, "text"), collation: textCollation },
+      col("u", 2950, "uuid"),
+      col("ts", 1114, "timestamp"),
+      { ...col("status", 99999, "mood"), isBuiltinType: false },
+    ],
+  };
+}
+
+const rel = relation();
+
+function matches(where: string, row: RowData, params?: Record<string, string>, r = rel): boolean {
+  return compileWhereClause(where, params).evaluate({ id: "1", ...row }, r);
+}
+
+describe("WHERE evaluator: Postgres number semantics (#17)", () => {
+  it("integer / truncates toward zero and % is the integer remainder", () => {
+    assert.equal(matches("i / 2 = 1", { i: "3" }), true);
+    assert.equal(matches("i / 2 = -1", { i: "-3" }), true);
+    assert.equal(matches("i % 3 = -1", { i: "-7" }), true);
+    assert.equal(matches("3 / 2 = 1", {}), true);
+    assert.equal(matches("(i / 2) * 2 = i", { i: "5" }), false);
+    // a numeric operand makes it numeric division
+    assert.equal(matches("i / 2.0 = 1.5", { i: "3" }), true);
+    // a float operand makes it float division
+    assert.equal(matches("i / f = 1.5", { i: "3", f: "2" }), true);
+  });
+
+  it("int8 stays exact past 2^53", () => {
+    assert.equal(matches("b % 2 = 1", { b: "9007199254740993" }), true);
+    assert.equal(matches("b = 9007199254740992", { b: "9007199254740993" }), false);
+    assert.equal(matches("b > $1", { b: "9007199254740993" }, { "1": "9007199254740992" }), true);
+    assert.equal(matches("b + 1 = 9007199254740994", { b: "9007199254740993" }), true);
+    assert.equal(matches("i * 4000000000 = 12000000000000000", { i: "3000000" }), true);
+  });
+
+  it("numeric arithmetic is exact decimal", () => {
+    assert.equal(matches("n * n = 0.01", { n: "0.10" }), true);
+    assert.equal(matches("n + 0.2 = 0.3", { n: "0.1" }), true);
+    assert.equal(matches("n = 1000000000000000000001", { n: "1000000000000000000001" }), true);
+    assert.equal(matches("n > 1000000000000000000000", { n: "1000000000000000000001" }), true);
+    assert.equal(matches("n % 2 = 1", { n: "1000000000000000000001" }), true);
+    // numeric compared with float8 is compared as float8: 0.010 vs 0.010000000000000002
+    assert.equal(matches("n * n >= f * f", { n: "0.10", f: "0.1" }), false);
+  });
+
+  it("numeric division uses Postgres' result scale", () => {
+    // 1/3 has 20 digits in Postgres (select_div_scale)
+    assert.equal(matches("(n / 3)::text = '0.33333333333333333333'", { n: "1" }), true);
+    assert.equal(matches("(n / 7)::text = '1.4285714285714286'", { n: "10" }), true);
+    assert.equal(matches("n / 3 * 3 = 1", { n: "1" }), false);
+    assert.equal(PgNumeric.parse("2")!.div(PgNumeric.parse("3")!)!.toString(), "0.66666666666666666667");
+    assert.equal(PgNumeric.parse("1.50")!.mul(PgNumeric.parse("2")!).toString(), "3.00");
+    assert.equal(PgNumeric.parse("-7.5")!.mod(PgNumeric.parse("2")!)!.toString(), "-1.5");
+  });
+
+  it("NaN equals NaN and sorts above everything, for float and numeric", () => {
+    assert.equal(matches("f = f", { f: "NaN" }), true);
+    assert.equal(matches("f > 1e300", { f: "NaN" }), true);
+    assert.equal(matches("-3 >= f", { f: "NaN" }), false);
+    assert.equal(matches("f >= f - f", { f: "-Infinity" }), false);
+    assert.equal(matches("f > 'Infinity'", { f: "NaN" }), true);
+    assert.equal(matches("n > 'Infinity'", { n: "NaN" }), true);
+    assert.equal(matches("n = 'NaN'", { n: "NaN" }), true);
+    assert.equal(matches("greatest(f, 1) = f", { f: "NaN" }), true);
+  });
+
+  it("float4 values compare as float4, then widen to float8", () => {
+    assert.equal(matches("r = 0.1", { r: "0.1" }), false); // float4 0.1 != float8 0.1
+    assert.equal(matches("r = '0.1'", { r: "0.1" }), true); // the literal is read as float4
+  });
+
+  it("casts round like Postgres", () => {
+    assert.equal(matches("f::int = 2", { f: "2.5" }), true); // half to even
+    assert.equal(matches("f::int = 4", { f: "3.5" }), true);
+    assert.equal(matches("n::int = 3", { n: "2.5" }), true); // half away from zero
+    assert.equal(matches("n::int = -3", { n: "-2.5" }), true);
+    assert.equal(matches("f::numeric = 0.1", { f: "0.1" }), true);
+  });
+
+  it("number-to-text matches Postgres output", () => {
+    assert.equal(matches("'x' || n = 'x1.50'", { n: "1.50" }), true);
+    assert.equal(matches("f::text = '1e+15'", { f: "1e+15" }), true);
+    assert.equal(matches("f::text = '1e-05'", { f: "0.00001" }), true);
+    assert.equal(formatPgFloat(123456789012345), "123456789012345");
+    assert.equal(formatPgFloat(0.0001), "0.0001");
+    assert.equal(formatPgFloat(-0), "-0");
+    assert.equal(formatPgFloat(Math.fround(0.1), true), "0.1");
+  });
+});
+
+describe("WHERE evaluator: text under the C collation (#17)", () => {
+  it("orders by code point, not UTF-16 code unit", () => {
+    // U+FF71 < U+1F642 by code point; JS `<` says the opposite
+    assert.equal(compareCodePoints("ｱ", "🙂"), -1);
+    assert.equal(matches("t < $1", { t: "ｱ" }, { "1": "🙂" }), true);
+  });
+
+  it("lower()/upper()/ILIKE only fold ASCII under a C ctype", () => {
+    assert.equal(matches("lower(t) = 'é'", { t: "É" }), false);
+    assert.equal(matches("upper(t) = 'ÉA'", { t: "éa" }), false);
+    assert.equal(matches("t ILIKE 'é'", { t: "É" }), false);
+    assert.equal(matches("t ILIKE 'A'", { t: "a" }), true);
+    const en = relation(EN_US);
+    assert.equal(matches("lower(t) = 'é'", { t: "É" }, undefined, en), true);
+  });
+});
+
+describe("Shapes that depend on a non-C collation are rejected (#17)", () => {
+  it("flags text ordering under a non-C collation, but not equality", () => {
+    const en = relation(EN_US);
+    assert.equal(compileWhereClause("t < 'b'").collationProblems(en).length, 1);
+    assert.match(compileWhereClause("t BETWEEN 'a' AND 'b'").collationProblems(en)[0]!, /COLLATE "C"/);
+    assert.equal(compileWhereClause("greatest(t, 'x') = 'x'").collationProblems(en).length, 1);
+    assert.deepEqual(compileWhereClause("t = 'b' AND t IN ('a') AND t LIKE 'a%'").collationProblems(en), []);
+    assert.deepEqual(compileWhereClause("i < 3 AND f > 1").collationProblems(en), []);
+    assert.deepEqual(compileWhereClause("t < 'b'").collationProblems(rel), []);
+    // two literals compare under the database default
+    assert.equal(compileWhereClause("$1 < 'b'").collationProblems(relation(C, EN_US)).length, 1);
+    assert.deepEqual(compileWhereClause("t < $1").collationProblems(relation(C, EN_US)), []);
+  });
+
+  it("flags any text comparison under a nondeterministic collation", () => {
+    const ci = relation({ name: "ci", byteOrder: false, asciiCase: false, deterministic: false });
+    assert.equal(compileWhereClause("t = 'a'").collationProblems(ci).length, 1);
+    assert.equal(compileWhereClause("t IN ('a', 'b')").collationProblems(ci).length, 1);
+  });
+});
+
+describe("Equality routing keys use the stored text form (#17)", () => {
+  const eq = (where: string, params?: Record<string, string>) =>
+    Object.fromEntries(compileWhereClause(where, params).extractStaticEqualities(rel));
+
+  it("canonicalizes integers, bools and uuids, and skips types without a canonical form", () => {
+    assert.deepEqual(eq("i = '05'"), { i: "5" });
+    assert.deepEqual(eq("b = $1", { "1": "+9007199254740993" }), { b: "9007199254740993" });
+    assert.deepEqual(eq("u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'"), {
+      u: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+    });
+    assert.deepEqual(eq("t = 'Hello'"), { t: "Hello" });
+    assert.deepEqual(eq("status = 'happy'"), { status: "happy" }); // enum: printed as written
+    assert.deepEqual(eq("n = 1.5"), {}); // stored as 1.50 would be missed
+    assert.deepEqual(eq("f = 1"), {});
+    assert.deepEqual(eq("ts = '2024-01-01'"), {});
+    assert.deepEqual(eq("i = 1.5"), {});
+    assert.deepEqual(eq("i::text = '5'"), {});
+  });
+});
+
+const pgOk = await probeLivePostgres();
+
+describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => {
+  const tag = Date.now().toString(36);
+  const schema = `ets_coll_${tag}`;
+  const slotName = `ets_coll_slot_${tag}`;
+  const pubName = `ets_coll_pub_${tag}`;
+  let admin: PostgresWireClient;
+  let electric: RunningElectricServer;
+  let icu = false;
+
+  before(async () => {
+    admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    await admin.connect();
+    const [res] = await admin.query(
+      "SELECT count(*) AS n FROM pg_collation WHERE collname = 'en-US-x-icu'"
+    );
+    icu = res!.rows[0]!.n !== "0";
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    await admin.query(
+      `CREATE TABLE "${schema}".items (id int PRIMARY KEY, c text COLLATE "C", n numeric, ${
+        icu ? `x text COLLATE "en-US-x-icu"` : "x text"
+      })`
+    );
+    await admin.query(
+      `INSERT INTO "${schema}".items VALUES (1, 'a', 1.50, 'a'), (2, 'B', 0.10, 'B')`
+    );
+    electric = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      databaseUrl: LIVE_PG_URL,
+      slotName,
+      publicationName: pubName,
+      livePollTimeoutMs: 300,
+    });
+  });
+
+  after(async () => {
+    await electric?.stop();
+    await admin?.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+    await admin?.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
+    await admin?.query(`DROP PUBLICATION IF EXISTS "${pubName}"`).catch(() => {});
+    await admin?.close().catch(() => {});
+  });
+
+  const request = (where: string) =>
+    fetch(
+      `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.items`)}&offset=-1&where=${encodeURIComponent(where)}`
+    );
+
+  it("serves text ordering on a COLLATE \"C\" column", async () => {
+    const res = await request("c < 'a'");
+    assert.equal(res.status, 200);
+    const rows = ((await res.json()) as Array<{ value?: { id: string } }>).filter((m) => m.value);
+    assert.deepEqual(rows.map((m) => m.value!.id), ["2"]); // 'B' < 'a' in C
+  });
+
+  it("serves exact numeric comparisons", async () => {
+    const res = await request("n * n = 0.01");
+    assert.equal(res.status, 200);
+    const rows = ((await res.json()) as Array<{ value?: { id: string } }>).filter((m) => m.value);
+    assert.deepEqual(rows.map((m) => m.value!.id), ["2"]);
+  });
+
+  it("rejects text ordering on a linguistic collation with a 400", async (t) => {
+    if (!icu) {
+      t.skip("Postgres was built without ICU");
+      return;
+    }
+    const res = await request("x < 'b'");
+    assert.equal(res.status, 400);
+    const body = (await res.json()) as { errors: { where: string[] } };
+    assert.match(body.errors.where[0]!, /collation "en-US-x-icu"/);
+    // equality is collation-independent for deterministic collations
+    assert.equal((await request("x = 'b'")).status, 200);
+  });
+});

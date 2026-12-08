@@ -120,6 +120,23 @@ export interface RelationColumn {
   dimensions?: number;
   isBuiltinType?: boolean;
   isGenerated?: boolean;
+  /** Effective collation of a collatable (text-like) column, from the catalog. */
+  collation?: PgCollationInfo;
+}
+
+/**
+ * What the WHERE evaluator needs to know about a Postgres collation. JS compares strings by
+ * code unit/code point, which only matches Postgres under "C"-style collations.
+ */
+export interface PgCollationInfo {
+  /** Collation (or database locale) name, for error messages. */
+  name: string;
+  /** Text sorts by code point / UTF-8 byte order ("C", "POSIX", builtin "C.UTF-8"). */
+  byteOrder: boolean;
+  /** lower()/upper()/ILIKE only fold ASCII letters ("C"/"POSIX" ctype). */
+  asciiCase: boolean;
+  /** False for nondeterministic ICU collations (e.g. case-insensitive equality). */
+  deterministic: boolean;
 }
 
 export interface QualifiedTable {
@@ -137,6 +154,8 @@ export interface RelationInfo {
   parent?: QualifiedTable;
   children?: QualifiedTable[];
   columns: RelationColumn[];
+  /** The database's default collation (used for text literals compared to each other). */
+  defaultCollation?: PgCollationInfo;
 }
 
 export type RowData = Record<string, unknown>;

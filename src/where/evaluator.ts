@@ -5,11 +5,28 @@
 
 import { coerceTypedValue, parsePgArrayLiteral } from "../pg/oids.ts";
 import type { RelationColumn, RelationInfo, RowData } from "../types.ts";
+import { PgNumeric, asciiLower, compareCodePoints, compareFloat } from "./numeric.ts";
 import {
   parseWhereClauseWithSubqueries,
   type SubquerySpec,
   type WhereAst,
 } from "./parser.ts";
+import {
+  arithmeticDynamic,
+  arithmeticTyped,
+  canonicalRoutingKey,
+  castTyped,
+  compareTyped,
+  dynamicNumberDomain,
+  findCollationProblems,
+  lowerFor,
+  nodeInfo,
+  pgText,
+  sqlTypeOfPgType,
+  readTypedColumn,
+  upperFor,
+  type SqlType,
+} from "./typing.ts";
 
 export type SubqueryValueSets = ReadonlyMap<number, ReadonlySet<string>>;
 
@@ -23,7 +40,14 @@ export interface CompiledWhereFilter {
     relation?: RelationInfo,
     subqueryValues?: SubqueryValueSets
   ): boolean;
-  extractStaticEqualities(): ReadonlyMap<string, string>;
+  /**
+   * Top-level `col = constant` pairs for O(1) routing. With `relation`, each value is put in the
+   * exact text form Postgres prints for that column type, and pairs on types without a single
+   * canonical form (numeric, timestamps, ...) are left out.
+   */
+  extractStaticEqualities(relation?: RelationInfo): ReadonlyMap<string, string>;
+  /** Reasons this clause can't be evaluated faithfully for `relation` (collation); empty if fine. */
+  collationProblems(relation: RelationInfo): string[];
 }
 
 const PG_CAST_ALIASES: Record<string, string> = {
@@ -79,6 +103,7 @@ export function compileWhereClause(
   const precompiled = precompileWhereAst(ast, params);
 
   let cachedEqualities: Map<string, string> | null = null;
+  const typedEqualities = new WeakMap<RelationInfo, Map<string, string>>();
 
   return {
     sql: whereSql,
@@ -101,12 +126,24 @@ export function compileWhereClause(
       );
       return toSqlTriBool(result) === true;
     },
-    extractStaticEqualities(): ReadonlyMap<string, string> {
+    extractStaticEqualities(relation?: RelationInfo): ReadonlyMap<string, string> {
+      if (relation) {
+        let typed = typedEqualities.get(relation);
+        if (!typed) {
+          typed = new Map<string, string>();
+          collectConjunctiveEqualities(ast, params, typed, buildColumnMap(relation));
+          typedEqualities.set(relation, typed);
+        }
+        return typed;
+      }
       if (!cachedEqualities) {
         cachedEqualities = new Map<string, string>();
         collectConjunctiveEqualities(ast, params, cachedEqualities);
       }
       return cachedEqualities;
+    },
+    collationProblems(relation: RelationInfo): string[] {
+      return findCollationProblems(ast, relation);
     },
   };
 }
@@ -191,18 +228,19 @@ function collectColumns(ast: WhereAst, out: Set<string>): void {
 function collectConjunctiveEqualities(
   ast: WhereAst,
   params: Record<string, unknown> | undefined,
-  out: Map<string, string>
+  out: Map<string, string>,
+  colMap?: Map<string, RelationColumn>
 ): void {
   if (ast.kind === "binary" && ast.op === "AND") {
-    collectConjunctiveEqualities(ast.left, params, out);
-    collectConjunctiveEqualities(ast.right, params, out);
+    collectConjunctiveEqualities(ast.left, params, out, colMap);
+    collectConjunctiveEqualities(ast.right, params, out, colMap);
     return;
   }
 
   if (ast.kind === "binary" && ast.op === "=") {
     const pair =
-      matchColAndConst(ast.left, ast.right, params) ??
-      matchColAndConst(ast.right, ast.left, params);
+      matchColAndConst(ast.left, ast.right, params, colMap) ??
+      matchColAndConst(ast.right, ast.left, params, colMap);
     if (pair && !out.has(pair.col)) {
       out.set(pair.col, pair.val);
     }
@@ -216,22 +254,30 @@ function unwrapCast(node: WhereAst): WhereAst {
 function matchColAndConst(
   colSide: WhereAst,
   valSide: WhereAst,
-  params: Record<string, unknown> | undefined
+  params: Record<string, unknown> | undefined,
+  colMap?: Map<string, RelationColumn>
 ): { col: string; val: string } | null {
-  const c = unwrapCast(colSide);
+  // With column types known, a cast on the column changes what is compared (`n::int = 2` is
+  // true for n = 1.5), so only a bare column can be routed by its stored text.
+  const c = colMap ? colSide : unwrapCast(colSide);
   if (c.kind !== "column") return null;
 
   const v = unwrapCast(valSide);
+  let raw: unknown;
   if (v.kind === "literal" && v.value !== null) {
-    return { col: c.name, val: canonicalIndexString(v.value) };
-  }
-  if (v.kind === "param") {
+    raw = v.numericText !== undefined ? PgNumeric.parse(v.numericText) : v.value;
+  } else if (v.kind === "param") {
     const bound = resolveParam(params, v.index);
-    if (bound !== null && bound !== undefined && typeof bound !== "object") {
-      return { col: c.name, val: canonicalIndexString(bound) };
-    }
+    if (bound === null || bound === undefined || typeof bound === "object") return null;
+    raw = bound;
+  } else {
+    return null;
   }
-  return null;
+  if (colMap) {
+    const key = canonicalRoutingKey(raw, colMap.get(c.name));
+    return key === null ? null : { col: c.name, val: key };
+  }
+  return { col: c.name, val: canonicalIndexString(raw) };
 }
 
 export function canonicalIndexString(val: unknown): string {
@@ -428,7 +474,7 @@ function evalExpr(
 ): unknown {
   switch (ast.kind) {
     case "literal":
-      return ast.value;
+      return ast.numericText === undefined ? ast.value : numericLiteral(ast);
 
     case "param":
       return resolveParam(params, ast.index);
@@ -439,7 +485,7 @@ function evalExpr(
       if (raw === null || raw === undefined) return null;
       const meta = colMap?.get(ast.name);
       if (meta) {
-        return coerceTypedValue(raw, meta.typeName, meta.dimensions ?? 0);
+        return readTypedColumn(raw, meta, coerceTypedValue);
       }
       return raw;
     }
@@ -461,6 +507,13 @@ function evalExpr(
       );
       if (inner === null || inner === undefined) return null;
       const pgType = PG_CAST_ALIASES[ast.targetType] ?? ast.targetType;
+      if (!ast.isArray) {
+        const target = sqlTypeOfPgType(pgType);
+        if (target !== "other") {
+          const typed = castTyped(inner, nodeInfo(ast.expr, colMap).type, target);
+          if (typed !== undefined) return typed;
+        }
+      }
       return coerceTypedValue(inner, pgType, ast.isArray ? 1 : 0);
     }
 
@@ -478,8 +531,10 @@ function evalExpr(
         return b === null ? null : !b;
       }
       if (v === null || v === undefined) return null;
-      const num = typeof v === "bigint" ? v : Number(v);
-      return ast.op === "-" ? -num : +Number(num);
+      if (v instanceof PgNumeric) return ast.op === "-" ? v.neg() : v;
+      if (typeof v === "bigint") return ast.op === "-" ? -v : v;
+      const num = Number(v);
+      return ast.op === "-" ? -num : num;
     }
 
     case "is": {
@@ -527,7 +582,7 @@ function evalExpr(
       } else if (lNull || rNull) {
         same = false;
       } else {
-        same = sqlCompare(l, r) === 0;
+        same = sqlEqualsIn(nodeInfo(ast, colMap).domain, l, r);
       }
       return ast.not ? same : !same;
     }
@@ -581,17 +636,12 @@ function evalExpr(
 
       switch (ast.op) {
         case "=":
-          return sqlEquals(l, r);
         case "!=":
-          return !sqlEquals(l, r);
         case "<":
-          return sqlCompare(l, r) < 0;
         case "<=":
-          return sqlCompare(l, r) <= 0;
         case ">":
-          return sqlCompare(l, r) > 0;
         case ">=":
-          return sqlCompare(l, r) >= 0;
+          return applyComparisonOp(ast.op, l, r, nodeInfo(ast, colMap).domain);
         case "||": {
           if (Array.isArray(l) && Array.isArray(r)) {
             return [...l, ...r];
@@ -602,21 +652,18 @@ function evalExpr(
           if (Array.isArray(r)) {
             return [l, ...r];
           }
-          return `${String(l)}${String(r)}`;
+          return (
+            pgText(l, nodeInfo(ast.left, colMap).type) +
+            pgText(r, nodeInfo(ast.right, colMap).type)
+          );
         }
         case "+":
-          return Number(l) + Number(r);
         case "-":
-          return Number(l) - Number(r);
         case "*":
-          return Number(l) * Number(r);
-        case "/": {
-          const denom = Number(r);
-          return denom === 0 ? null : Number(l) / denom;
-        }
+        case "/":
         case "%": {
-          const denom = Number(r);
-          return denom === 0 ? null : Number(l) % denom;
+          const typed = arithmeticTyped(ast.op, nodeInfo(ast, colMap).type, l, r);
+          return typed !== undefined ? typed : arithmeticDynamic(ast.op, l, r);
         }
         case "@>":
           return evalContains(l, r);
@@ -638,10 +685,18 @@ function evalExpr(
         precompiled
       );
       if (leftVal === null || leftVal === undefined) return null;
+      const inDomain = nodeInfo(ast, colMap).domain;
 
       const staticIn = precompiled?.inListByNode.get(ast);
       if (staticIn !== undefined) {
-        if (staticIn.allStringsSet && typeof leftVal === "string") {
+        // The hash-set shortcuts only hold where equality is plain value equality:
+        // text in a number domain compares numerically ('1.0' = '1'), and float4
+        // rounds both sides first.
+        if (
+          staticIn.allStringsSet &&
+          typeof leftVal === "string" &&
+          !isNumberDomain(inDomain)
+        ) {
           if (staticIn.allStringsSet.has(leftVal)) {
             return ast.not ? false : true;
           }
@@ -650,7 +705,8 @@ function evalExpr(
         if (
           staticIn.allNumbersSet &&
           typeof leftVal === "number" &&
-          !Number.isNaN(leftVal)
+          !Number.isNaN(leftVal) &&
+          inDomain !== "float4"
         ) {
           if (staticIn.allNumbersSet.has(leftVal)) {
             return ast.not ? false : true;
@@ -658,7 +714,7 @@ function evalExpr(
           return staticIn.hasNull ? null : ast.not ? true : false;
         }
         for (let i = 0; i < staticIn.nonNullValues.length; i++) {
-          if (sqlEquals(leftVal, staticIn.nonNullValues[i])) {
+          if (sqlEqualsIn(inDomain, leftVal, staticIn.nonNullValues[i])) {
             return ast.not ? false : true;
           }
         }
@@ -679,7 +735,7 @@ function evalExpr(
           sawNull = true;
           continue;
         }
-        if (sqlEquals(leftVal, itemVal)) {
+        if (sqlEqualsIn(inDomain, leftVal, itemVal)) {
           return ast.not ? false : true;
         }
       }
@@ -753,15 +809,16 @@ function evalExpr(
         subqueryValues,
         precompiled
       );
+      const btwInfo = nodeInfo(ast, colMap);
 
       const geLow =
         v === null || v === undefined || low === null || low === undefined
           ? null
-          : sqlCompare(v, low) >= 0;
+          : sqlCompareIn(btwInfo.domain, v, low) >= 0;
       const leHigh =
         v === null || v === undefined || high === null || high === undefined
           ? null
-          : sqlCompare(v, high) <= 0;
+          : sqlCompareIn(btwInfo.domainHigh, v, high) <= 0;
 
       let res: boolean | null;
       if (geLow === false || leHigh === false) res = false;
@@ -784,7 +841,13 @@ function evalExpr(
       if (target === null || target === undefined) {
         return null;
       }
-      const preRegex = precompiled?.likeRegexByNode.get(ast);
+      // Under a "C" ctype, ILIKE only folds ASCII letters (lower() semantics), which
+      // the matcher precompiled without column info does not do.
+      const asciiFold =
+        ast.caseInsensitive && nodeInfo(ast, colMap).collation?.asciiCase === true;
+      const preRegex = asciiFold
+        ? undefined
+        : precompiled?.likeRegexByNode.get(ast);
       if (preRegex !== undefined) {
         if (preRegex === "NULL") return null;
         const matched = preRegex.test(String(target));
@@ -801,8 +864,9 @@ function evalExpr(
       if (pat === null || pat === undefined) {
         return null;
       }
-      const regex = compileLikeRegex(String(pat), ast.caseInsensitive);
-      const matched = regex.test(String(target));
+      const matched = asciiFold
+        ? compileLikeRegex(asciiLower(String(pat)), false).test(asciiLower(String(target)))
+        : compileLikeRegex(String(pat), ast.caseInsensitive).test(String(target));
       return ast.not ? !matched : matched;
     }
 
@@ -838,12 +902,13 @@ function evalExpr(
       }
 
       let sawNull = false;
+      const qDomain = nodeInfo(ast, colMap).domain;
       for (const el of arr) {
         if (el === null || el === undefined) {
           sawNull = true;
           continue;
         }
-        const ok = applyComparisonOp(ast.op, leftVal, el);
+        const ok = applyComparisonOp(ast.op, leftVal, el, qDomain);
         if (ast.quantifier === "ANY") {
           if (ok) return true;
         } else {
@@ -873,7 +938,11 @@ function evalExpr(
 
       if (ast.fnName === "LIKE" || ast.fnName === "ILIKE") {
         if (ast.args.length < 2) return null;
-        const preRegex = precompiled?.likeRegexByNode.get(ast);
+        const preRegex =
+          ast.fnName === "ILIKE" &&
+          nodeInfo(ast, colMap).collation?.asciiCase === true
+            ? undefined
+            : precompiled?.likeRegexByNode.get(ast);
         if (preRegex !== undefined) {
           const target = evalExpr(
             ast.args[0]!,
@@ -895,20 +964,22 @@ function evalExpr(
       );
       switch (ast.fnName) {
         case "GREATEST": {
+          const gDomain = nodeInfo(ast, colMap).domain;
           let best: unknown = null;
           for (const a of args) {
             if (a === null || a === undefined) continue;
-            if (best === null || sqlCompare(a, best) > 0) {
+            if (best === null || sqlCompareIn(gDomain, a, best) > 0) {
               best = a;
             }
           }
           return best;
         }
         case "LEAST": {
+          const lDomain = nodeInfo(ast, colMap).domain;
           let best: unknown = null;
           for (const a of args) {
             if (a === null || a === undefined) continue;
-            if (best === null || sqlCompare(a, best) < 0) {
+            if (best === null || sqlCompareIn(lDomain, a, best) < 0) {
               best = a;
             }
           }
@@ -925,6 +996,14 @@ function evalExpr(
           ) {
             return null;
           }
+          if (
+            ast.fnName === "ILIKE" &&
+            nodeInfo(ast, colMap).collation?.asciiCase === true
+          ) {
+            return compileLikeRegex(asciiLower(String(args[1])), false).test(
+              asciiLower(String(args[0]))
+            );
+          }
           const regex = compileLikeRegex(
             String(args[1]),
             ast.fnName === "ILIKE"
@@ -937,7 +1016,7 @@ function evalExpr(
           if (
             args[1] !== null &&
             args[1] !== undefined &&
-            sqlEquals(args[0], args[1])
+            sqlEqualsIn(nodeInfo(ast, colMap).domain, args[0], args[1])
           ) {
             return null;
           }
@@ -946,11 +1025,11 @@ function evalExpr(
         case "LOWER":
           return args[0] === null || args[0] === undefined
             ? null
-            : String(args[0]).toLowerCase();
+            : lowerFor(String(args[0]), nodeInfo(ast, colMap).collation);
         case "UPPER":
           return args[0] === null || args[0] === undefined
             ? null
-            : String(args[0]).toUpperCase();
+            : upperFor(String(args[0]), nodeInfo(ast, colMap).collation);
         case "LENGTH":
         case "CHAR_LENGTH":
         case "CHARACTER_LENGTH":
@@ -964,14 +1043,20 @@ function evalExpr(
           return args[0] === null || args[0] === undefined
             ? null
             : String(args[0]).replace(/^ +| +$/g, "");
-        case "ABS":
-          return args[0] === null || args[0] === undefined
-            ? null
-            : Math.abs(Number(args[0]));
+        case "ABS": {
+          const a = args[0];
+          if (a === null || a === undefined) return null;
+          if (a instanceof PgNumeric) return a.abs();
+          if (typeof a === "bigint") return a < 0n ? -a : a;
+          return Math.abs(Number(a));
+        }
         case "CONCAT":
           return args
-            .filter((a) => a !== null && a !== undefined)
-            .map(String)
+            .map((a, i) =>
+              a === null || a === undefined
+                ? ""
+                : pgText(a, nodeInfo(ast.args[i]!, colMap).type)
+            )
             .join("");
         default:
           throw new Error(
@@ -985,26 +1070,67 @@ function evalExpr(
 function applyComparisonOp(
   op: "=" | "!=" | "<" | "<=" | ">" | ">=",
   a: unknown,
-  b: unknown
+  b: unknown,
+  domain?: SqlType
 ): boolean {
   switch (op) {
     case "=":
-      return sqlEquals(a, b);
+      return sqlEqualsIn(domain, a, b);
     case "!=":
-      return !sqlEquals(a, b);
+      return !sqlEqualsIn(domain, a, b);
     case "<":
-      return sqlCompare(a, b) < 0;
+      return sqlCompareIn(domain, a, b) < 0;
     case "<=":
-      return sqlCompare(a, b) <= 0;
+      return sqlCompareIn(domain, a, b) <= 0;
     case ">":
-      return sqlCompare(a, b) > 0;
+      return sqlCompareIn(domain, a, b) > 0;
     case ">=":
-      return sqlCompare(a, b) >= 0;
+      return sqlCompareIn(domain, a, b) >= 0;
   }
+}
+
+/** Compares as Postgres does for the operands' static type, falling back to `sqlCompare`. */
+function sqlCompareIn(domain: SqlType | undefined, a: unknown, b: unknown): number {
+  if (domain !== undefined) {
+    const c = compareTyped(domain, a, b);
+    if (c !== undefined) return c;
+  }
+  return sqlCompare(a, b);
+}
+
+function sqlEqualsIn(domain: SqlType | undefined, a: unknown, b: unknown): boolean {
+  if (typeof a === "string" && typeof b === "string" && !isNumberDomain(domain)) {
+    return a === b;
+  }
+  if (domain !== undefined && domain !== "text") {
+    const c = compareTyped(domain, a, b);
+    if (c !== undefined) return c === 0;
+  }
+  return sqlEquals(a, b);
+}
+
+function isNumberDomain(domain: SqlType | undefined): boolean {
+  return domain === "int" || domain === "numeric" || domain === "float8" || domain === "float4";
+}
+
+const numericLiteralCache = new WeakMap<WhereAst, PgNumeric | string>();
+
+function numericLiteral(ast: Extract<WhereAst, { kind: "literal" }>): unknown {
+  let v = numericLiteralCache.get(ast);
+  if (v === undefined) {
+    v = PgNumeric.parse(ast.numericText!) ?? ast.numericText!;
+    numericLiteralCache.set(ast, v);
+  }
+  return v;
 }
 
 export function sqlEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;
+  const numDomain = dynamicNumberDomain(a, b);
+  if (numDomain !== undefined) {
+    const c = compareTyped(numDomain, a, b);
+    if (c !== undefined) return c === 0;
+  }
   if (Array.isArray(a) || Array.isArray(b)) {
     const arrA = Array.isArray(a)
       ? a
@@ -1088,6 +1214,12 @@ export function sqlCompareValues(a: unknown, b: unknown): number {
 }
 
 function sqlCompare(a: unknown, b: unknown): number {
+  const numDomain = dynamicNumberDomain(a, b);
+  if (numDomain !== undefined) {
+    const c = compareTyped(numDomain, a, b);
+    if (c !== undefined) return c;
+  }
+  if (typeof a === "number" && typeof b === "number") return compareFloat(a, b);
   if (sqlEquals(a, b)) return 0;
 
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -1121,9 +1253,7 @@ function sqlCompare(a: unknown, b: unknown): number {
       return na < Number(b) ? -1 : 1;
     }
   }
-  const sa = String(a);
-  const sb = String(b);
-  return sa < sb ? -1 : sa > sb ? 1 : 0;
+  return compareCodePoints(String(a), String(b));
 }
 
 interface LikeMatcher {
