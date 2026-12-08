@@ -470,17 +470,12 @@ export class ShapeManager {
             instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
           );
           const valueEpochs = new Map<string, number>();
+          const pendingEpochRefs = new Map<string, number>();
 
           const unsub = dep.shape.subscribeProjectedValues(
             dep.columns,
             (added, removed, txContext, currentSet) => {
               latestLiveSet = currentSet;
-              for (const v of added) {
-                valueEpochs.set(v, (valueEpochs.get(v) ?? 0) + 1);
-              }
-              for (const v of removed) {
-                valueEpochs.set(v, (valueEpochs.get(v) ?? 0) + 1);
-              }
               if (instance.isInvalidated) return;
 
               const polarity =
@@ -494,13 +489,27 @@ export class ShapeManager {
                 (polarity === "positive" && added.size > 0) ||
                 (polarity === "negated" && removed.size > 0);
 
-              const moveInCandidateEpochs = new Map<string, number>();
-              if (polarity === "positive") {
-                for (const v of added) {
-                  moveInCandidateEpochs.set(v, valueEpochs.get(v)!);
+              // Bump epochs for any key currently watched by an in-flight/queued move-in so
+              // concurrent revocations/regrants invalidate stale queries without retaining idle keys.
+              for (const v of added) {
+                if (valueEpochs.has(v)) {
+                  valueEpochs.set(v, valueEpochs.get(v)! + 1);
                 }
-              } else {
-                for (const v of removed) {
+              }
+              for (const v of removed) {
+                if (valueEpochs.has(v)) {
+                  valueEpochs.set(v, valueEpochs.get(v)! + 1);
+                }
+              }
+
+              const moveInCandidateEpochs = new Map<string, number>();
+              if (hasMoveIn) {
+                const moveInKeys = polarity === "positive" ? added : removed;
+                for (const v of moveInKeys) {
+                  if (!valueEpochs.has(v)) {
+                    valueEpochs.set(v, 1);
+                  }
+                  pendingEpochRefs.set(v, (pendingEpochRefs.get(v) ?? 0) + 1);
                   moveInCandidateEpochs.set(v, valueEpochs.get(v)!);
                 }
               }
@@ -555,11 +564,11 @@ export class ShapeManager {
               }
 
               const moveInPromise = this.enqueueSubqueryMove(instance, async () => {
-                if (moveOutPromise) {
-                  await moveOutPromise;
-                }
-                if (instance.isInvalidated) return;
                 try {
+                  if (moveOutPromise) {
+                    await moveOutPromise;
+                  }
+                  if (instance.isInvalidated) return;
                   if (polarity === "positive") {
                     const stillAdded = new Set<string>();
                     for (const [v, expectedEpoch] of moveInCandidateEpochs) {
@@ -661,6 +670,16 @@ export class ShapeManager {
                   }
                 } catch (err) {
                   this.isolateShapeError(instance, err);
+                } finally {
+                  for (const v of moveInCandidateEpochs.keys()) {
+                    const remaining = (pendingEpochRefs.get(v) ?? 1) - 1;
+                    if (remaining <= 0) {
+                      pendingEpochRefs.delete(v);
+                      valueEpochs.delete(v);
+                    } else {
+                      pendingEpochRefs.set(v, remaining);
+                    }
+                  }
                 }
               });
 
