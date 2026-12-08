@@ -13,6 +13,7 @@ import { PostgresWireClient } from "../src/pg/wire.ts";
 import type { PgCollationInfo, RelationInfo, RowData } from "../src/types.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
 import { PgNumeric, compareCodePoints, formatPgFloat } from "../src/where/numeric.ts";
+import { toFloatValue } from "../src/where/typing.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const C: PgCollationInfo = { name: "C", byteOrder: true, asciiCase: true, deterministic: true };
@@ -847,5 +848,115 @@ describe("The cost of a where clause stays in proportion to its length (#27, sec
     for (let k = 3; k < 800; k++) v = v.div(tiny)!;
     assert.equal(v.scale, 16);
     assert.equal(v.toString().length, 5 + 800 * 16 + 1 + 16);
+  });
+});
+
+describe("WHERE evaluator: fourteenth review of #27", () => {
+  it("reads an untyped array constant inside a row as the array it is compared with", () => {
+    const withArray: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "rs", typeOid: 1021, typeName: "float4", typeMod: -1, isKey: false, dimensions: 1 },
+      ],
+    };
+    const m = (where: string, row: RowData, params?: Record<string, string>) =>
+      matches(where, { rs: "{0.1}", i: "1", r: "0.1", ...row }, params, withArray);
+    // '{0.1}' is a real[] here, so its element is the real 0.1 and not the float8 0.1
+    assert.equal(m("rs = '{0.1}'", {}), true);
+    assert.equal(m("(rs, i) = ('{0.1}', 1)", {}), true);
+    assert.equal(m("(rs, i) <> ('{0.1}', 1)", {}), false);
+    assert.equal(m("(rs, i) = ($1, 1)", {}, { "1": "{0.1}" }), true);
+    assert.equal(m("(rs, i) IN (('{0.2}', 1), ('{0.1}', 1))", {}), true);
+    assert.equal(m("(rs, i) NOT IN (('{0.1}', 1))", {}), false);
+    assert.equal(m("(rs, i) IS NOT DISTINCT FROM ('{0.1}', 1)", {}), true);
+    assert.equal(m("(rs, i) IS DISTINCT FROM ('{0.1}', 1)", {}), false);
+    assert.equal(m("(rs, i) < ('{0.2}', 1)", {}), true);
+    assert.equal(m("(rs, i) <= ('{0.1}', 1)", {}), true);
+    assert.equal(m("(rs, i) BETWEEN ('{0.1}', 0) AND ('{0.1}', 2)", {}), true);
+    assert.equal(m("(i, rs) = (1, '{0.1}')", {}), true);
+    // scalars keep their own rule: an untyped constant is a real, a numeric constant is not
+    assert.equal(m("(r, i) = ('0.1', 1)", {}), true);
+    assert.equal(m("(r, i) = (0.1, 1)", {}), false);
+  });
+
+  it("negating an integer or numeric zero gives 0, only floats have -0", () => {
+    const zero = { i: "0", b: "0", f: "0", r: "0", n: "0" };
+    assert.equal(matches("(-i)::text = '0'", zero), true);
+    assert.equal(matches("((-i) || '') = '0'", zero), true);
+    assert.equal(matches("concat(-i) = '0'", zero), true);
+    assert.equal(matches("(-b)::text = '0'", zero), true);
+    assert.equal(matches("(-i)::float8::text = '0'", zero), true);
+    assert.equal(matches("(-n)::text = '0'", zero), true);
+    assert.equal(matches("(-(i::numeric))::text = '0'", zero), true);
+    assert.equal(matches("(-f)::text = '-0'", zero), true);
+    assert.equal(matches("(-r)::text = '-0'", zero), true);
+    assert.equal(matches("(-(i::float8))::text = '-0'", zero), true);
+    assert.equal(matches("(-i)::text = '-3'", { i: "3" }), true);
+  });
+
+  it("prints floats with the digits Postgres chooses", () => {
+    // Postgres never prints a decimal that is exactly half-way to the next float, although
+    // it would read back by round-half-even. Expected values are from Postgres 16.
+    assert.equal(formatPgFloat(1e23), "9.999999999999999e+22");
+    assert.equal(formatPgFloat(8.41e21), "8.409999999999999e+21");
+    assert.equal(formatPgFloat(-5e22), "-4.9999999999999996e+22");
+    assert.equal(formatPgFloat(9007199254740992), "9.007199254740992e+15");
+    assert.equal(formatPgFloat(1e22), "1e+22");
+    assert.equal(formatPgFloat(127874944, true), "1.27874944e+08");
+    // two candidates equally close: the even digit
+    assert.equal(formatPgFloat(3735678.25, true), "3.7356782e+06");
+    assert.equal(formatPgFloat(363975.125, true), "363975.12");
+    assert.equal(formatPgFloat(Math.fround(0.1), true), "0.1");
+    assert.equal(formatPgFloat(16777216, true), "1.6777216e+07");
+    assert.equal(formatPgFloat(-2.5, true), "-2.5");
+    assert.equal(matches("f::text = '9.999999999999999e+22'", { f: "9.999999999999999e+22" }), true);
+    assert.equal(matches("(r || '') = '363975.12'", { r: "363975.12" }), true);
+  });
+
+  it("rounds decimal text, numerics and integers to real in one step", () => {
+    // 7.038531e-26 is just below the point half-way between two reals. Its double is that
+    // point, and rounding the double again went up to the even neighbour. This is the example
+    // in Postgres' float4in.
+    assert.equal(toFloatValue("7.038531e-26", true), 7.038530691851209e-26);
+    assert.equal(toFloatValue("-7.038531e-26", true), -7.038530691851209e-26);
+    assert.equal(toFloatValue(PgNumeric.parse("7.038531e-26"), true), 7.038530691851209e-26);
+    assert.equal(matches("'7.038531e-26'::real > 7.038531e-26", {}), false);
+    assert.equal(matches("n::real > 7.038531e-26", { n: "0.00000000000000000000000007038531" }), false);
+    assert.equal(matches("r < 7.038531e-26", { r: "7.038531e-26" }), true);
+    assert.equal(matches("r = '7.038531e-26'", { r: "7.038531e-26" }), true);
+    // and it prints as the shortest text that reads back as the same real
+    assert.equal(formatPgFloat(7.038530691851209e-26, true), "7.038531e-26");
+    assert.equal(matches("r::text = '7.038531e-26'", { r: "7.038531e-26" }), true);
+    // the same for the elements of a real[] column
+    const withArray: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "rs", typeOid: 1021, typeName: "float4", typeMod: -1, isKey: false, dimensions: 1 },
+      ],
+    };
+    assert.equal(matches("7.038531e-26 > ALL(rs)", { rs: "{7.038531e-26}" }, undefined, withArray), true);
+    assert.equal(matches("rs = '{7.038531e-26}'", { rs: "{7.038531e-26}" }, undefined, withArray), true);
+    // either side of 1 + 2^-24 and of 1 + 3 * 2^-24: both are 1.0000001 as a real
+    assert.equal(toFloatValue("1.0000000596046448", true), Math.fround(1.0000001));
+    assert.equal(toFloatValue("1.0000000596046447", true), 1);
+    assert.equal(toFloatValue("1.0000001788139343", true), Math.fround(1.0000001));
+    assert.equal(toFloatValue("1.0000001788139344", true), Math.fround(1.0000002));
+    assert.equal(matches("r = 1.0000000596046448::real", { r: "1.0000001" }), true);
+    // exactly half-way: ties go to the even neighbour, as before
+    assert.equal(toFloatValue("1.000000059604644775390625", true), 1);
+    assert.equal(toFloatValue("16777217", true), 16777216);
+    // int8 -> real: 2^60 + 2^36 is half-way between two reals, one more must round up
+    assert.equal(toFloatValue((1n << 60n) + (1n << 36n), true), 2 ** 60);
+    assert.equal(toFloatValue((1n << 60n) + (1n << 36n) + 1n, true), 2 ** 60 + 2 ** 37);
+    assert.equal(toFloatValue(-((1n << 60n) + (1n << 36n) + 1n), true), -(2 ** 60 + 2 ** 37));
+    // the ends of the range
+    assert.equal(formatPgFloat(Math.fround(1.4e-45), true), "1e-45");
+    assert.equal(formatPgFloat(3.4028234663852886e38, true), "3.4028235e+38");
+    assert.equal(toFloatValue("0.7006492321624086e-45", true), Math.fround(1.4e-45));
+    assert.equal(toFloatValue("3.4028235e38", true), 3.4028234663852886e38);
+    assert.equal(toFloatValue("Infinity", true), Infinity);
+    assert.ok(Number.isNaN(toFloatValue("NaN", true)));
   });
 });

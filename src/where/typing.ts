@@ -18,6 +18,7 @@ import {
   asciiUpper,
   compareCodePoints,
   compareFloat,
+  floatTextParts,
   formatPgFloat,
   normalizeInt,
   numericExponentMagnitude,
@@ -25,6 +26,7 @@ import {
   parsePgFloat,
   parsePgInteger,
   roundHalfEven,
+  roundToFloat4,
 } from "./numeric.ts";
 import type { WhereAst } from "./parser.ts";
 
@@ -141,6 +143,31 @@ export function rowFieldDomains(
   return left.elements.map((el, i) =>
     comparisonDomain(commonType(nodeInfo(el, colMap).type, nodeInfo(right.elements[i]!, colMap).type))
   );
+}
+
+/**
+ * Per field pair of two row constructors: the element type when either field is an array, so
+ * that an untyped constant in the other field is read as that array type, as it is in a
+ * comparison of its own (`(rs, i) = ('{0.1}', 1)` on a real[] column). Undefined when no field
+ * is an array.
+ */
+export function rowFieldArrayElems(
+  left: WhereAst,
+  right: WhereAst,
+  colMap: ColumnMap | undefined
+): Array<SqlType | undefined> | undefined {
+  if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return undefined;
+  if (left.elements.length !== right.elements.length) return undefined;
+  let any = false;
+  const elems = left.elements.map((el, i) => {
+    let t: SqlType | undefined;
+    for (const p of [el, right.elements[i]!]) {
+      if (isArrayNode(p, colMap)) t = unionType(t ?? "unknown", arrayElementInfo(p, colMap).type);
+    }
+    if (t !== undefined) any = true;
+    return t;
+  });
+  return any ? elems : undefined;
 }
 
 export type SubqueryKeyDomain = "numeric" | "float8" | "float4";
@@ -511,10 +538,22 @@ export function readTypedColumn(
     return toNumericLoose(raw);
   }
   if (meta.typeName === "float4") {
-    if (dims > 0) return mapArray(coerce(raw, "float4", dims), fround);
-    return fround(coerce(raw, "float4", 0));
+    if (dims > 0) return mapArray(coerce(raw, "text", dims), (el) => readReal(el, coerce));
+    return readReal(raw, coerce);
   }
   return coerce(raw, meta.typeName, dims);
+}
+
+/**
+ * A real from the text Postgres prints for it. The text is the shortest that identifies the
+ * float4, not the float8, so it has to be rounded to float4 directly (see `roundToFloat4`).
+ */
+function readReal(raw: unknown, coerce: (raw: unknown, typeName: string, dims: number) => unknown): unknown {
+  if (typeof raw === "string") {
+    const f = toFloatValue(raw, true);
+    if (f !== null) return f;
+  }
+  return fround(coerce(raw, "float4", 0));
 }
 
 /**
@@ -540,10 +579,15 @@ export function castArrayTyped(
     });
   }
   if (target === "numeric") return mapArray(coerce(v, "text", 1), toNumericLoose);
-  if (target === "float4" || target === "float8") {
-    const f4 = target === "float4";
+  if (target === "float4") {
+    // from the element text, so that each one is rounded to float4 once
+    return mapArray(coerce(v, "text", 1), (el) =>
+      el === null || el === undefined ? el : toFloatValue(el, true) ?? el
+    );
+  }
+  if (target === "float8") {
     return mapArray(coerce(v, pgType, 1), (el) =>
-      el === null || el === undefined ? el : toFloatValue(el, f4) ?? el
+      el === null || el === undefined ? el : toFloatValue(el) ?? el
     );
   }
   return coerce(v, pgType, 1);
@@ -639,14 +683,25 @@ export function toNumericValue(v: unknown): PgNumeric | null {
   return null;
 }
 
+/**
+ * `v` as a float8, or as a float4 (`float4`). Text, numerics and integers are exact values, and
+ * Postgres rounds them to a real in one step, so they must not be rounded to a double first.
+ */
 export function toFloatValue(v: unknown, float4 = false): number | null {
-  let n: number | null;
-  if (typeof v === "number") n = v;
-  else if (typeof v === "bigint") n = Number(v);
-  else if (v instanceof PgNumeric) n = v.toNumber();
-  else if (typeof v === "string") n = parsePgFloat(v);
-  else return null;
-  return n !== null && float4 ? Math.fround(n) : n;
+  if (typeof v === "number") return float4 ? Math.fround(v) : v;
+  if (typeof v === "bigint") {
+    const n = Number(v);
+    return float4 ? roundToFloat4(n, () => ({ coef: v < 0n ? -v : v, exp10: 0 })) : n;
+  }
+  if (v instanceof PgNumeric) {
+    const n = v.toNumber();
+    return float4 ? roundToFloat4(n, () => ({ coef: v.coef < 0n ? -v.coef : v.coef, exp10: -v.scale })) : n;
+  }
+  if (typeof v === "string") {
+    const n = parsePgFloat(v);
+    return n !== null && float4 ? roundToFloat4(n, () => floatTextParts(v)) : n;
+  }
+  return null;
 }
 
 /** Postgres text output of a value (what `||` and concat() append). */

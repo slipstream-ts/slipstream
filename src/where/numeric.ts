@@ -541,6 +541,69 @@ export function parsePgFloat(text: string): number | null {
   return Number.isFinite(n) ? n : null; // overflow is an error in Postgres
 }
 
+const FLOAT_PARTS = /^[+-]?(\d*)\.?(\d*)(?:[eE]([+-]?\d+))?$/;
+
+/** The magnitude of a number in float input syntax as coef * 10^exp10, or null. */
+export function floatTextParts(text: string): { coef: bigint; exp10: number } | null {
+  const m = FLOAT_PARTS.exec(text.trim());
+  if (!m || (m[1] === "" && m[2] === "")) return null;
+  return { coef: BigInt(m[1]! + m[2]!), exp10: Number(m[3] ?? 0) - m[2]!.length };
+}
+
+const f32 = new Float32Array(1);
+const u32 = new Uint32Array(f32.buffer);
+const FLOAT4_MAX = 3.4028234663852886e38;
+const FLOAT4_MIN = 1.401298464324817e-45;
+const FLOAT4_OVERFLOW = 2 ** 128;
+
+/** Sign of coef * 10^exp10 - d, for coef >= 0 and a finite d > 0. */
+function compareDecimalToDouble(coef: bigint, exp10: number, d: number): number {
+  f64.setFloat64(0, d);
+  const hi = f64.getUint32(0);
+  const biased = hi >>> 20;
+  let mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(f64.getUint32(4));
+  let exp2 = -1074;
+  if (biased !== 0) {
+    mant |= 1n << 52n;
+    exp2 = biased - 1075;
+  }
+  // coef * 10^exp10 against mant * 2^exp2, with the negative powers moved across
+  const left = (exp10 > 0 ? coef * pow10(exp10) : coef) << BigInt(exp2 < 0 ? -exp2 : 0);
+  const right = (exp10 < 0 ? mant * pow10(-exp10) : mant) << BigInt(exp2 > 0 ? exp2 : 0);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Rounds an exact value to a float4 in one step, as Postgres' float4 input (strtof) does.
+ * `d` is the value rounded to a double, `exact` gives its magnitude as coef * 10^exp10.
+ *
+ * Math.fround(d) alone rounds twice, which goes wrong when the first rounding lands exactly
+ * half-way between two float4 values: '7.038531e-26' is just below such a point, its double is
+ * the point itself, and fround then takes the even neighbour above instead of the one below.
+ * Every other double is on the same side of the half-way point as the exact value.
+ */
+export function roundToFloat4(d: number, exact: () => { coef: bigint; exp10: number } | null): number {
+  const f = Math.fround(d);
+  if (f === d || !Number.isFinite(d)) return f;
+  // The float4 on the other side of d, with 2^128 standing in for the overflow to infinity.
+  const near = Number.isFinite(f) ? f : f > 0 ? FLOAT4_OVERFLOW : -FLOAT4_OVERFLOW;
+  let far: number;
+  if (!Number.isFinite(f)) far = f > 0 ? FLOAT4_MAX : -FLOAT4_MAX;
+  else if (f === 0) far = d > 0 ? FLOAT4_MIN : -FLOAT4_MIN;
+  else {
+    f32[0] = f;
+    u32[0] = u32[0]! + ((d > f) === (f > 0) ? 1 : -1);
+    far = f32[0]!;
+  }
+  if ((near + far) / 2 !== d) return f;
+  const parts = exact();
+  if (parts === null) return f;
+  const side = compareDecimalToDouble(parts.coef, parts.exp10, Math.abs(d));
+  if (side === 0) return f; // a real tie: round to even, as fround did
+  const nearIsSmaller = Math.abs(near) < Math.abs(far);
+  return Math.fround((side < 0) === nearIsSmaller ? near : far);
+}
+
 /** Postgres float comparison: NaN equals NaN and sorts above everything; -0 = 0. */
 export function compareFloat(a: number, b: number): number {
   if (a < b) return -1;
@@ -558,6 +621,82 @@ export function roundHalfEven(v: number): number {
   return Math.abs(v % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r;
 }
 
+/** A positive double as mant * 2^exp2. */
+function decomposeDouble(d: number): { mant: bigint; exp2: number } {
+  f64.setFloat64(0, d);
+  const hi = f64.getUint32(0);
+  const biased = hi >>> 20;
+  const mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(f64.getUint32(4));
+  return biased === 0 ? { mant, exp2: -1074 } : { mant: mant | (1n << 52n), exp2: biased - 1075 };
+}
+
+/**
+ * The digits Postgres prints for a positive float (its Ryu-based output): the fewest digits
+ * that read back as the same value, and of those the closest to it, an exact tie going to the
+ * even digit. A decimal exactly half-way to a neighbouring float is never used, although it
+ * would read back by round-half-even: 1e23 prints as 9.999999999999999e+22, and the real
+ * 127874944 needs all nine digits. Returns the digits and the exponent of the first one.
+ */
+function shortestDecimal(v: number, float4: boolean): { digits: string; exp: number } {
+  let prev: number;
+  let next: number;
+  if (float4) {
+    f32[0] = v;
+    const bits = u32[0]!;
+    u32[0] = bits - 1;
+    prev = f32[0]!;
+    u32[0] = bits + 1;
+    next = Number.isFinite(f32[0]!) ? f32[0]! : v + (v - prev);
+  } else {
+    f64.setFloat64(0, v);
+    const bits = f64.getBigUint64(0);
+    f64.setBigUint64(0, bits - 1n);
+    prev = f64.getFloat64(0);
+    f64.setBigUint64(0, bits + 1n);
+    next = f64.getFloat64(0);
+  }
+  const dv = decomposeDouble(v);
+  const dp = prev === 0 ? { mant: 0n, exp2: dv.exp2 } : decomposeDouble(prev);
+  const base = Math.min(dv.exp2, dp.exp2);
+  const xv = dv.mant << BigInt(dv.exp2 - base);
+  const xp = dp.mant << BigInt(dp.exp2 - base);
+  // The step up is never smaller than the step down, and equals it except at a power of two.
+  // (Past the largest double there is no next one: the same step again.)
+  const dn = Number.isFinite(next) ? decomposeDouble(next) : null;
+  const xn = dn ? dn.mant << BigInt(dn.exp2 - base) : xv + (xv - xp);
+  // Bounds of the values that read back as v, in units of 2^(base - 1).
+  const low = xp + xv;
+  const high = xv + xn;
+  const unit2 = base - 1;
+
+  // v in full: N / 10^frac
+  const frac = dv.exp2 < 0 ? -dv.exp2 : 0;
+  const all = (dv.exp2 < 0 ? dv.mant * 5n ** BigInt(frac) : dv.mant << BigInt(dv.exp2)).toString();
+  const inside = (c: bigint, exp10: number): boolean => {
+    // low * 2^unit2 < c * 10^exp10 < high * 2^unit2
+    const left = (exp10 > 0 ? c * pow10(exp10) : c) << BigInt(unit2 < 0 ? -unit2 : 0);
+    const scale = exp10 < 0 ? pow10(-exp10) : 1n;
+    const shift = BigInt(unit2 > 0 ? unit2 : 0);
+    return left > (low * scale) << shift && left < (high * scale) << shift;
+  };
+  for (let p = 1; p < all.length; p++) {
+    const down = BigInt(all.slice(0, p));
+    const rest = all.slice(p);
+    const exp10 = rest.length - frac;
+    const half = rest.charCodeAt(0) - 53; // against '5'
+    const tie = half === 0 && /^50*$/.test(rest);
+    const roundUp = half > 0 || (half === 0 && (!tie || down % 2n === 1n));
+    for (const c of roundUp ? [down + 1n, down] : [down, down + 1n]) {
+      if (c !== 0n && inside(c, exp10)) {
+        const text = c.toString().replace(/0+$/, "");
+        return { digits: text, exp: c.toString().length - 1 + exp10 };
+      }
+    }
+  }
+  const text = all.replace(/0+$/, "");
+  return { digits: text, exp: all.length - 1 - frac };
+}
+
 /**
  * Postgres float8/float4 text output (shortest round-trip digits; fixed notation for decimal
  * exponents in [-4, 15) for float8 and [-4, 6) for float4, else `1e+15` style).
@@ -567,20 +706,18 @@ export function formatPgFloat(v: number, float4 = false): string {
   if (v === Number.POSITIVE_INFINITY) return "Infinity";
   if (v === Number.NEGATIVE_INFINITY) return "-Infinity";
   if (v === 0) return Object.is(v, -0) ? "-0" : "0";
-  let sci: string;
-  if (float4) {
-    sci = "";
-    for (let p = 1; p <= 9; p++) {
-      sci = v.toExponential(p - 1);
-      if (Math.fround(Number(sci)) === v) break;
-    }
+  const neg = v < 0;
+  let digits: string;
+  let exp: number;
+  if (float4 || Math.abs(v) >= 2 ** 52) {
+    ({ digits, exp } = shortestDecimal(Math.abs(v), float4));
   } else {
-    sci = v.toExponential();
+    // Below 2^52 no decimal of 17 digits or fewer sits exactly between two doubles, and then
+    // JavaScript's shortest digits are the ones Postgres prints.
+    const [mant, expStr] = Math.abs(v).toExponential().split("e");
+    digits = mant!.replace(".", "");
+    exp = Number(expStr);
   }
-  const [mant, expStr] = sci.split("e");
-  const exp = Number(expStr);
-  const neg = mant!.startsWith("-");
-  const digits = mant!.replace("-", "").replace(".", "");
   const hi = float4 ? 6 : 15;
   let out: string;
   if (exp >= -4 && exp < hi) {

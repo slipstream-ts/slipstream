@@ -124,6 +124,13 @@ function pgArrayLiteral(items: (string | null)[]): string {
     .join(",")}}`;
 }
 
+/**
+ * Decimals a hair off the point half-way between two float4 values (1 + 2^-24 and 1 + 3 * 2^-24).
+ * Rounded to a double first they land on that point and then go to the wrong real; Postgres
+ * rounds them in one step, to 1.0000001 both times.
+ */
+const FLOAT4_TIES = ["1.0000000596046448", "1.0000001788139343"];
+
 /** Random row in Postgres text output format (what pgoutput / snapshots hand the evaluator). */
 export function randomRow(rng: Rng, id: number, features: GenFeatures): Record<string, string | null> {
   const maybe = <T>(fn: () => T, pNull = 0.15): T | null => (rng.bool(pNull) ? null : fn());
@@ -135,6 +142,7 @@ export function randomRow(rng: Rng, id: number, features: GenFeatures): Record<s
       "0.1",
       "1e+15",
       "-3.5",
+      "1.0000001", // the real next to 1: see FLOAT4_TIES
     ]);
   };
   return {
@@ -251,11 +259,13 @@ class ClauseBuilder {
       const choice = r.int(0, 4);
       if (choice === 0) return this.same(r.pick(["f", "r"]));
       if (choice === 1 && this.f.numeric && allowNumericCol) return this.same("n");
-      if (choice === 2) return this.param(r.pick(["1.5", "0.1", "-2", "10"]));
-      if (choice === 3) return this.same(r.pick(["1.5", "0.1", "2.25", "100"]));
+      if (choice === 2) return this.param(r.pick(["1.5", "0.1", "-2", "10", ...FLOAT4_TIES]));
+      if (choice === 3) return this.same(r.pick(["1.5", "0.1", "2.25", "100", ...FLOAT4_TIES]));
       return this.intLeaf();
     }
     const allowN = this.f.numericArithmetic;
+    // -x of a zero: "-0" as text for a float, "0" for an integer or a numeric
+    if (r.bool(0.06)) return this.wrap((a) => `(- ${a})`, this.numExpr(depth - 1, allowN));
     if (this.f.casts && r.bool(0.15)) {
       const target = r.pick(["numeric", "float8", "float4"]);
       return target === "numeric"
@@ -296,6 +306,11 @@ class ClauseBuilder {
       return this.wrap((a) => `${fn}(${a})`, this.textExpr(depth - 1));
     }
     if (this.f.casts && r.bool(0.2)) {
+      if (r.bool(0.25)) {
+        return r.bool()
+          ? this.wrap((a) => `((${a})::text)`, this.intExpr(depth))
+          : this.wrap((a, b) => `(${a} || ${b})`, this.textExpr(depth - 1), this.intExpr(depth));
+      }
       return r.bool()
         ? this.wrap((a) => `((${a})::text)`, this.numExpr(depth - 1, this.f.numericArithmetic))
         : this.wrap((a, b) => `(${a} || ${b})`, this.textExpr(depth - 1), this.numExpr(0, this.f.numericArithmetic));
@@ -436,11 +451,25 @@ class ClauseBuilder {
   private rowComparison(): { electric: string; pg: string } {
     const r = this.rng;
     const types = Array.from({ length: r.int(2, 3) }, () => r.pick<Ty>(["int", "int", "num", "text"]));
-    const row = () => this.wrap((...fields) => `(${fields.join(", ")})`, ...types.map((ty) => this.expr(ty, 0)));
+    // Sometimes one more field: an array on the left against an untyped array constant, which
+    // Postgres reads in the array's type as it does outside a row.
+    const arrayCol = this.f.arrays && r.bool(0.25) ? r.pick(this.f.numeric ? ["r", "r", "f", "n", "i"] : ["r", "r", "f", "i"]) : null;
+    const arrayConstant = () => {
+      const pool = arrayCol === "i" ? ["1", "-2", "10", "0"] : ["0.1", "1.5", "-2", "10", "1e-1", "0.10", "100"];
+      const literal = `{${Array.from({ length: r.int(0, 2) }, () => r.pick(pool)).join(",")}}`;
+      return r.bool(0.3) ? this.param(literal) : this.same(sqlQuote(literal));
+    };
+    const row = () =>
+      this.wrap(
+        (...fields) => `(${fields.join(", ")})`,
+        ...types.map((ty) => this.expr(ty, 0)),
+        ...(arrayCol ? [this.same(`ARRAY[${arrayCol}]`)] : [])
+      );
     const nullableRow = () =>
       this.wrap(
         (...fields) => `(${fields.join(", ")})`,
-        ...types.map((ty) => (r.bool(0.1) ? this.same("NULL") : this.expr(ty, 0)))
+        ...types.map((ty) => (r.bool(0.1) ? this.same("NULL") : this.expr(ty, 0))),
+        ...(arrayCol ? [arrayConstant()] : [])
       );
     const kind = r.int(0, 9);
     if (kind <= 1) {

@@ -23,6 +23,7 @@ import {
   canonicalNumberKey,
   subqueryKeyDomain,
   type SubqueryKeyDomain,
+  rowFieldArrayElems,
   rowFieldDomains,
   castTyped,
   coerceResult,
@@ -620,7 +621,13 @@ function evalExpr(
       if (typeof v === "bigint") return ast.op === "-" ? -v : v;
       const num = typeof v === "string" ? toFloatValue(v) : Number(v);
       if (num === null) return null;
-      return ast.op === "-" ? -num : num;
+      if (ast.op !== "-") return num;
+      if (num === 0) {
+        // Only floats have a negative zero: -i is 0 for an integer 0, and prints as "0".
+        const type = nodeInfo(ast.expr, colMap).type;
+        return type === "float8" || type === "float4" ? -num : 0;
+      }
+      return -num;
     }
 
     case "is": {
@@ -644,7 +651,8 @@ function evalExpr(
       let same: boolean;
       const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
       if (rowDomains && Array.isArray(l) && Array.isArray(r)) {
-        same = rowsNotDistinct(l, r, rowDomains);
+        const [lf, rf] = readRowArrayFields(l, r, ast.left, ast.right, colMap);
+        same = rowsNotDistinct(lf, rf, rowDomains);
       } else if (lNull && rNull) {
         same = true;
       } else if (lNull || rNull) {
@@ -692,11 +700,12 @@ function evalExpr(
       if (ast.left.kind === "row_tuple" && Array.isArray(l) && Array.isArray(r)) {
         const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
         if (rowDomains) {
+          const [lf, rf] = readRowArrayFields(l, r, ast.left, ast.right, colMap);
           switch (ast.op) {
             case "=":
-              return rowEquals(l, r, rowDomains);
+              return rowEquals(lf, rf, rowDomains);
             case "!=": {
-              const eq = rowEquals(l, r, rowDomains);
+              const eq = rowEquals(lf, rf, rowDomains);
               return eq === null ? null : !eq;
             }
             case "<":
@@ -705,8 +714,8 @@ function evalExpr(
             case ">=":
               return rowOrder(
                 ast.op,
-                l,
-                r,
+                lf,
+                rf,
                 rowDomains,
                 rowFieldSqlArrays(ast.left, ast.right, colMap)
               );
@@ -801,7 +810,8 @@ function evalExpr(
         const rowDomains = rowFieldDomains(ast.expr, ast.list[idx]!, colMap);
         if (rowDomains && Array.isArray(leftVal) && Array.isArray(itemVal)) {
           // (a, b) IN ((1, 2)) is a row comparison: a NULL field makes it unknown.
-          const eq = rowEquals(leftVal, itemVal, rowDomains);
+          const [lf, rf] = readRowArrayFields(leftVal, itemVal, ast.expr, ast.list[idx]!, colMap);
+          const eq = rowEquals(lf, rf, rowDomains);
           if (eq === true) return ast.not ? false : true;
           if (eq === null) sawNull = true;
           continue;
@@ -1146,7 +1156,8 @@ function compareToBound(
   if (Array.isArray(v) && Array.isArray(bound)) {
     const rowDomains = rowFieldDomains(exprNode, boundNode, colMap);
     if (rowDomains) {
-      return rowOrder(op, v, bound, rowDomains, rowFieldSqlArrays(exprNode, boundNode, colMap));
+      const [lf, rf] = readRowArrayFields(v, bound, exprNode, boundNode, colMap);
+      return rowOrder(op, lf, rf, rowDomains, rowFieldSqlArrays(exprNode, boundNode, colMap));
     }
   }
   const c = sqlCompareIn(domain, v, bound, sqlArrays);
@@ -1163,6 +1174,22 @@ function rowFieldSqlArrays(
   return left.elements.map(
     (el, i) => isArrayNode(el, colMap) || isArrayNode(right.elements[i]!, colMap)
   );
+}
+
+/**
+ * Fields of two rows with untyped array constants read as the array type of the field they are
+ * compared with (see `asArrayOf`). The rows are returned as they are when no field is an array.
+ */
+function readRowArrayFields(
+  l: unknown[],
+  r: unknown[],
+  left: WhereAst,
+  right: WhereAst,
+  colMap: Map<string, RelationColumn> | undefined
+): [unknown[], unknown[]] {
+  const elems = rowFieldArrayElems(left, right, colMap);
+  if (!elems) return [l, r];
+  return [l.map((v, i) => asArrayOf(v, elems[i])), r.map((v, i) => asArrayOf(v, elems[i]))];
 }
 
 /** `(a, b) IS NOT DISTINCT FROM (c, d)`: every pair is both NULL or equal. */
