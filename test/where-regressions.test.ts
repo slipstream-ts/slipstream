@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { startElectricServer } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
-import { compileWhereClause } from "../src/where/evaluator.ts";
+import { compileWhereClause, matchSqlLike } from "../src/where/evaluator.ts";
 import { SqlSyntaxError } from "../src/where/lexer.ts";
 
 const rel: RelationInfo = {
@@ -93,5 +93,144 @@ describe("WHERE regressions found by fuzzing", () => {
     const many = compileWhereClause(`t LIKE '${"%a".repeat(30)}%b'`);
     assert.equal(many.evaluate({ id: "1", t: "a".repeat(5_000) }, rel), false);
     assert.ok(performance.now() - started < 2_000);
+  });
+
+  it("LIKE does not go quadratic when a long literal after % mismatches late", () => {
+    // A matcher that retries the literal at every position needs n * n comparisons here:
+    // with n = 20,000 that is seconds per row. Each case below is linear, or n * n / 32.
+    const n = 20_000;
+    const as = "a".repeat(n);
+    const cases: Array<[input: string, pattern: string, expected: boolean]> = [
+      [`${as}b`, `%${"a".repeat(n - 1)}cb`, false],
+      [`${as}b`, `%${as}b`, true],
+      [as, `%${"a".repeat(n / 2)}b%`, false],
+      [`${as}b${as}`, `%${"a".repeat(n / 2)}b%`, true],
+      [as, `%${"a_".repeat(n / 4)}b%`, false],
+      [`${as}b`, `%${"a_".repeat(n / 4)}b%`, true],
+      [as, `${"%a".repeat(n / 2)}%b`, false],
+    ];
+    const started = performance.now();
+    for (const [input, pattern, expected] of cases) {
+      assert.equal(matchSqlLike(input, pattern, false), expected);
+    }
+    assert.ok(performance.now() - started < 2_000, `took ${performance.now() - started} ms`);
+  });
+
+  it("LIKE segments between % may not overlap or run into the anchored ends", () => {
+    assert.equal(matchSqlLike("aba", "%ab%ba%", false), false);
+    assert.equal(matchSqlLike("abba", "%ab%ba%", false), true);
+    assert.equal(matchSqlLike("aba", "ab%ba", false), false);
+    assert.equal(matchSqlLike("abba", "ab%ba", false), true);
+    assert.equal(matchSqlLike("aXa", "%a_%_a%", false), false);
+    assert.equal(matchSqlLike("aXYa", "%a_%_a%", false), true);
+    assert.equal(matchSqlLike("ab", "a%b%b", false), false);
+    assert.equal(matchSqlLike("", "%", false), true);
+    assert.equal(matchSqlLike("", "", false), true);
+    assert.equal(matchSqlLike("a", "", false), false);
+    assert.equal(matchSqlLike("", "_", false), false);
+    assert.equal(matchSqlLike("%", "\\%", false), true);
+    assert.equal(matchSqlLike("a", "\\%", false), false);
+  });
+
+  it("LIKE agrees with a straightforward reference matcher on random patterns", () => {
+    // Reference: the textbook dynamic programme over (pattern, input), by code point.
+    const fold = (ch: string) => {
+      if (ch.length !== 1) return ch;
+      const upper = ch.toUpperCase();
+      if (upper.length !== 1) return ch;
+      return ch.charCodeAt(0) >= 128 && upper.charCodeAt(0) < 128 ? ch : upper;
+    };
+    const reference = (input: string, pattern: string, ci: boolean): boolean => {
+      const s = Array.from(input);
+      const p = Array.from(pattern);
+      const tokens: Array<{ kind: "lit" | "one" | "run"; ch?: string }> = [];
+      for (let i = 0; i < p.length; i++) {
+        if (p[i] === "\\" && i + 1 < p.length) tokens.push({ kind: "lit", ch: p[++i] });
+        else if (p[i] === "%") tokens.push({ kind: "run" });
+        else if (p[i] === "_") tokens.push({ kind: "one" });
+        else tokens.push({ kind: "lit", ch: p[i] });
+      }
+      let row = new Array<boolean>(s.length + 1).fill(false);
+      row[0] = true;
+      for (const tok of tokens) {
+        const next = new Array<boolean>(s.length + 1).fill(false);
+        if (tok.kind === "run") {
+          let seen = false;
+          for (let j = 0; j <= s.length; j++) {
+            seen ||= row[j]!;
+            next[j] = seen;
+          }
+        } else {
+          for (let j = 1; j <= s.length; j++) {
+            const same =
+              tok.kind === "one" ||
+              (ci ? fold(tok.ch!) === fold(s[j - 1]!) : tok.ch === s[j - 1]);
+            next[j] = row[j - 1]! && same;
+          }
+        }
+        row = next;
+      }
+      return row[s.length]!;
+    };
+
+    // Deterministic generator, so a failure reproduces.
+    let seed = 0x2f6e2b1;
+    const rand = (n: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % n;
+    };
+    const alphabet = ["a", "b", "A", "🙂", "é", "ſ"];
+    const randomText = (len: number) =>
+      Array.from({ length: len }, () => alphabet[rand(alphabet.length)]!).join("");
+
+    let matched = 0;
+    for (let round = 0; round < 6_000; round++) {
+      // Lengths cross the 32 and 64 element word boundaries of the wildcard automaton.
+      const text = randomText(rand(round % 5 === 0 ? 140 : 12));
+      let pattern: string;
+      if (rand(3) === 0) {
+        pattern = Array.from({ length: rand(10) }, () => {
+          const r = rand(10);
+          if (r < 2) return "%";
+          if (r < 4) return "_";
+          if (r === 4) return rand(2) ? "\\_" : "\\%";
+          return alphabet[rand(alphabet.length)]!;
+        }).join("");
+      } else {
+        // Derived from the text, so that most patterns nearly match: blank out characters,
+        // cut pieces out behind a %, and sometimes break one character.
+        const chars = Array.from(text);
+        const wildcardRate = 2 + rand(8);
+        pattern = "";
+        for (let i = 0; i < chars.length; i++) {
+          const r = rand(40);
+          if (r === 0) {
+            pattern += "%";
+            i += rand(4);
+          } else if (r === 1) {
+            pattern += "%";
+            i--;
+          } else if (r === 2 && rand(4) === 0) {
+            pattern += "b";
+          } else if (rand(wildcardRate) === 0) {
+            pattern += "_";
+          } else {
+            pattern += chars[i];
+          }
+        }
+        if (rand(6) === 0) pattern += "%";
+      }
+      for (const ci of [false, true]) {
+        const expected = reference(text, pattern, ci);
+        if (expected) matched++;
+        assert.equal(
+          matchSqlLike(text, pattern, ci),
+          expected,
+          `${JSON.stringify(text)} ${ci ? "ILIKE" : "LIKE"} ${JSON.stringify(pattern)}`
+        );
+      }
+    }
+    // The generator has to exercise both outcomes to mean anything.
+    assert.ok(matched > 1_500, `only ${matched} matches`);
   });
 });
