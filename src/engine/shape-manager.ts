@@ -1509,20 +1509,11 @@ export class ShapeManager {
       const children = this.dependentChildren.get(handle);
       return !children || children.size === 0;
     };
-    // A shape is only touched when a request for it starts. A quiet shape with a client
-    // parked in a live long-poll or SSE stream can therefore look older than the TTL
-    // while it is in use, and evicting it would 409 a connected client for nothing.
-    const hasWaitingClients = (handle: string): boolean =>
-      this.byHandle.get(handle)?.hasLiveWaiters === true;
 
     if (this.shapeTtlMs > 0) {
       for (const [handle, lastAccess] of Array.from(this.lastAccessedAt.entries())) {
         if (nowMs - lastAccess < this.shapeTtlMs) break;
         if (!canEvict(handle)) continue;
-        if (hasWaitingClients(handle)) {
-          this.touchShape(handle, nowMs);
-          continue;
-        }
         if (this.deleteShape({ handle })) {
           evicted.push(handle);
         }
@@ -1530,21 +1521,11 @@ export class ShapeManager {
     }
 
     if (this.maxShapes > 0 && this.byHandle.size > this.maxShapes) {
-      // Least recently used first, but shapes nobody is waiting on go before shapes
-      // with connected clients. The limit is still a hard one: if every remaining
-      // shape has a waiting client, the least recently used of those is evicted.
-      // The most recently used shape (the one being created or requested right now) is
-      // never the one to go while an older shape can.
-      for (const sparingWaited of [true, false]) {
-        const lru = Array.from(this.lastAccessedAt.keys());
-        const newest = lru[lru.length - 1];
-        for (const handle of lru) {
-          if (this.byHandle.size <= this.maxShapes) break;
-          if (!canEvict(handle)) continue;
-          if (sparingWaited && (handle === newest || hasWaitingClients(handle))) continue;
-          if (this.deleteShape({ handle })) {
-            evicted.push(handle);
-          }
+      for (const handle of Array.from(this.lastAccessedAt.keys())) {
+        if (this.byHandle.size <= this.maxShapes) break;
+        if (!canEvict(handle)) continue;
+        if (this.deleteShape({ handle })) {
+          evicted.push(handle);
         }
       }
     }
