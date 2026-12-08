@@ -40,6 +40,12 @@ export interface NodeInfo {
   readonly domain?: SqlType;
   /** BETWEEN only: domain of the `<= high` half (Postgres resolves each half separately). */
   readonly domainHigh?: SqlType;
+  /**
+   * IN only: comparison domain per list item. Postgres resolves the items without column
+   * references together with the left side, and each item that references a column as its
+   * own `=` comparison (transformAExprIn).
+   */
+  readonly itemDomains?: readonly SqlType[];
   /** Collation that applies to a text-valued node (column-derived, else undefined = default). */
   readonly collation?: PgCollationInfo;
 }
@@ -206,12 +212,18 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       const e = nodeInfo(node.expr, colMap);
       let t = e.type;
       let collation = e.collation;
-      for (const item of node.list) {
-        const i = nodeInfo(item, colMap);
-        t = commonType(t, i.type);
-        collation ??= i.collation;
-      }
-      return { type: "bool", domain: comparisonDomain(t), collation };
+      const items = node.list.map((item) => nodeInfo(item, colMap));
+      node.list.forEach((item, idx) => {
+        if (!referencesColumn(item)) t = commonType(t, items[idx]!.type);
+        collation ??= items[idx]!.collation;
+      });
+      const constDomain = comparisonDomain(t);
+      const itemDomains = node.list.map((item, idx) =>
+        referencesColumn(item)
+          ? comparisonDomain(commonType(e.type, items[idx]!.type))
+          : constDomain
+      );
+      return { type: "bool", domain: constDomain, itemDomains, collation };
     }
     case "between": {
       const e = nodeInfo(node.expr, colMap);
@@ -254,8 +266,9 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           let t: SqlType = "unknown";
           for (const a of args) t = commonType(t, a.type);
           const domain = comparisonDomain(t);
-          const type = node.fnName === "NULLIF" ? (args[0]?.type ?? "unknown") : domain;
-          return { type, domain, collation: firstCollation };
+          // NULLIF returns the first argument of the implied `=`, which may have been promoted
+          // to the second argument's type: NULLIF(1, 2.2) is numeric.
+          return { type: domain, domain, collation: firstCollation };
         }
         case "ABS": {
           // abs('...') resolves to abs(float8), the preferred numeric type.
@@ -279,6 +292,31 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           return OTHER;
       }
     }
+  }
+}
+
+function referencesColumn(node: WhereAst): boolean {
+  switch (node.kind) {
+    case "column":
+      return true;
+    case "literal":
+    case "param":
+      return false;
+    case "unary":
+    case "cast":
+    case "is":
+      return referencesColumn(node.expr);
+    case "binary":
+    case "is_distinct":
+    case "quantified":
+      return referencesColumn(node.left) || referencesColumn(node.right);
+    case "row_tuple":
+    case "array":
+      return node.elements.some(referencesColumn);
+    case "call":
+      return node.args.some(referencesColumn);
+    default:
+      return true;
   }
 }
 
@@ -700,7 +738,7 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
         visit(node.right);
         return;
       case "in":
-        check(node, "IN", false);
+        for (const d of new Set(nodeInfo(node, colMap).itemDomains ?? [])) check(node, "IN", false, d);
         visit(node.expr);
         for (const item of node.list) visit(item);
         return;
@@ -765,7 +803,9 @@ export function canonicalRoutingKey(value: unknown, meta: RelationColumn | undef
   }
   if (t === "text" || t === "varchar" || t === "name") {
     if (meta.collation && !meta.collation.deterministic) return null;
-    return typeof value === "string" ? value : null;
+    // Same normalization the row side gets in ShapeManager (canonicalIndexString maps the
+    // strings "t"/"f" to "true"/"false"); a collision only adds a candidate the evaluator rejects.
+    return typeof value === "string" ? rowSideKey(value) : null;
   }
   if (t === "bool") {
     if (typeof value === "boolean") return value ? "true" : "false";
@@ -783,7 +823,21 @@ export function canonicalRoutingKey(value: unknown, meta: RelationColumn | undef
   // Enums and other user-defined types print their value exactly as written; keep the old
   // behaviour for those. Built-in types with non-canonical input (numeric, floats, dates,
   // timestamps, json, bpchar, ...) can't be routed by text equality.
-  if (meta.isBuiltinType === false) return typeof value === "string" ? value : String(value);
+  if (meta.isBuiltinType === false) {
+    return typeof value === "string" ? rowSideKey(value) : rowSideKey(String(value));
+  }
   return null;
+}
+
+function rowSideKey(s: string): string {
+  return s === "t" ? "true" : s === "f" ? "false" : s;
+}
+
+/** Converts a value of static type `from` to `to` where Postgres would (numbers only). */
+export function coerceResult(v: unknown, from: SqlType, to: SqlType | undefined): unknown {
+  if (to === undefined || from === to || v === null || v === undefined) return v;
+  if (!isNumberFamily(to) || (from !== "unknown" && !isNumberFamily(from))) return v;
+  const c = castTyped(v, from, to);
+  return c === undefined || c === null ? v : c;
 }
 
