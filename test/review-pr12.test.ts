@@ -215,6 +215,21 @@ describe(
       assert.equal(res.status, 400);
     });
 
+    it("a client where cannot read another table through a subquery", async () => {
+      // The hook answers 403 for `secrets`. Without the fix this request returns
+      // Alice's row 1 when the guess about the token is right and no rows when it
+      // is wrong, so the token can be read one character at a time.
+      const res = await fetch(
+        liveUrl({
+          where: `id IN (SELECT id FROM "${schema}".secrets WHERE token LIKE 'sk_live_a%')`,
+        }),
+        asAlice
+      );
+      const text = await res.text();
+      assert.equal(res.status, 400, text);
+      assert.match(text, /subquer/i);
+    });
+
     it("normal scoped requests still work", async () => {
       const res = await fetch(liveUrl({ where: "done = false -- open only" }), asAlice);
       assert.equal(res.status, 200);
@@ -257,6 +272,44 @@ describe("Auth hook: client-supplied filters cannot widen the hook's scope", () 
         (await changeRows(ok)).map((r) => r.id),
         ["1"]
       );
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("rejects subqueries in a client where, which would read tables the hook never authorized", async () => {
+    const server = await startMockServer(scopeByUser);
+    try {
+      const res = await server.handler(
+        new Request(
+          shapeUrl(server.url, {
+            where: "id IN (SELECT todo_id FROM secrets WHERE token LIKE 'sk_%')",
+          }),
+          { headers: { authorization: "Bearer user_alice" } }
+        )
+      );
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { errors?: Record<string, string[]> };
+      assert.match(JSON.stringify(body), /subquer/i);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("still allows subqueries the hook itself writes", async () => {
+    const server = await startMockServer(
+      defineAuth(async () => ({
+        where: "user_id = $1 AND id IN (SELECT id FROM todos WHERE done = false)",
+        params: ["user_alice"],
+      }))
+    );
+    try {
+      const res = await server.handler(
+        new Request(shapeUrl(server.url, { where: "ignored = 1" }))
+      );
+      // The mock snapshot provider cannot resolve the dependency rows, but the
+      // request must get past validation instead of being rejected as a client subquery.
+      assert.notEqual(res.status, 400);
     } finally {
       await server.stop();
     }

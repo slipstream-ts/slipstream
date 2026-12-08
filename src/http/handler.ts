@@ -42,6 +42,7 @@ import type {
 } from "../types.ts";
 import { compileWhereClause } from "../where/evaluator.ts";
 import { SqlSyntaxError } from "../where/lexer.ts";
+import { parseWhereClauseWithSubqueries } from "../where/parser.ts";
 import { validateSequentialParams } from "../where/subset.ts";
 import {
   BASE_CORS_HEADERS,
@@ -369,6 +370,7 @@ export function createElectricCoreHandler(
 
     let extraAuthHeaders: Record<string, string> | undefined;
     if (normalizedAuth?.shape) {
+      const clientWhere = parsedReq.definition.where;
       let authResult: ElectricAuthResult;
       try {
         authResult = await normalizedAuth.shape({
@@ -423,6 +425,38 @@ export function createElectricCoreHandler(
           sendCacheHeaders = authResult.cache === "public";
         }
         extraAuthHeaders = authResult.headers;
+      }
+
+      // The hook authorizes the one table in `shape.table`. A subquery in a `where`
+      // the client wrote reads a second table the hook never saw, and the rows that
+      // come back say what that table holds. Subqueries the hook writes itself
+      // (`where` / `andWhere`) are fine; a hook that wants to pass a client's
+      // subquery through can return `{ where: shape.where, params: shape.params }`.
+      const hookReplacedWhere =
+        authResult !== null &&
+        typeof authResult === "object" &&
+        "where" in authResult;
+      if (clientWhere && !hookReplacedWhere && !hasValidSecret) {
+        let clientSubqueries: number;
+        try {
+          clientSubqueries =
+            parseWhereClauseWithSubqueries(clientWhere).subqueries.length;
+        } catch (err) {
+          return validationErrorPlan(
+            "where",
+            [err instanceof Error ? err.message : "Invalid WHERE clause"],
+            sendCacheHeaders
+          );
+        }
+        if (clientSubqueries > 0) {
+          return validationErrorPlan(
+            "where",
+            [
+              "Subqueries are not allowed in a client-supplied where clause when an auth hook is active",
+            ],
+            sendCacheHeaders
+          );
+        }
       }
     }
 
