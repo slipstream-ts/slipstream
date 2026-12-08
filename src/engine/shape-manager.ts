@@ -544,6 +544,9 @@ export class ShapeManager {
     bucket: TableRoutingBucket,
     instance: ShapeInstance
   ): void {
+    // A long-poll or SSE wait is a use of the shape for as long as it lasts, not only when
+    // the request arrived, so the end of the wait refreshes the shape's last access.
+    instance.onLiveWaitSettled = (inst) => this.touchShape(inst.handle);
     // Row membership only matters for shapes routed through the equality index:
     // an UPDATE that moves a row out of `col = val` may carry no old value for
     // `col`, so the row key is the only way to find the shape. Unfiltered and
@@ -1536,7 +1539,8 @@ export class ShapeManager {
 
   /**
    * Evicts shapes that have exceeded `shapeTtlMs` or exceed `maxShapes` (LRU order).
-   * Shapes currently referenced as subquery dependencies by active child shapes are skipped.
+   * Shapes currently referenced as subquery dependencies by active child shapes are skipped,
+   * and so are shapes that a live request is waiting on.
    * `keepHandle` is never evicted: it is the shape whose creation triggered this pass, which
    * is about to be handed to the request that asked for it. `maxShapes` is therefore a soft
    * cap: when nothing else can be evicted the cache temporarily holds more.
@@ -1550,6 +1554,13 @@ export class ShapeManager {
     const canEvict = (handle: string): boolean => {
       if (handle === keepHandle) return false;
       if (this.creationPinCounts.has(handle)) return false;
+      // A shape with a parked long-poll or SSE request is in use right now. Evicting it would
+      // 409 that client, which re-creates the shape at once (a new snapshot) and, at the cap,
+      // evicts the next watched shape in turn. The connection counts as a use up to this pass.
+      if (this.byHandle.get(handle)?.hasLiveWaiters) {
+        this.touchShape(handle, nowMs);
+        return false;
+      }
       const children = this.dependentChildren.get(handle);
       return !children || children.size === 0;
     };

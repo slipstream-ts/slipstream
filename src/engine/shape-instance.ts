@@ -130,6 +130,9 @@ export class ShapeInstance {
   private readonly subqueryHandles = new Map<number, string>();
   private readonly projectionSubscribers = new Set<SubqueryProjectionSubscriber>();
 
+  /** Invoked each time a parked live request (`waitForChanges`) settles. */
+  public onLiveWaitSettled?: (instance: ShapeInstance) => void;
+
   public onRowMembershipChange?: (
     rowKey: string,
     member: boolean,
@@ -1495,6 +1498,11 @@ export class ShapeInstance {
     return this.projectRow(row);
   }
 
+  /** True while at least one live request (long-poll or SSE) is parked on this shape. */
+  get hasLiveWaiters(): boolean {
+    return this.waiters.size > 0;
+  }
+
   waitForChanges(
     afterOffset: string,
     timeoutMs: number,
@@ -1522,6 +1530,7 @@ export class ShapeInstance {
         signal?.removeEventListener("abort", onAbort);
         this.waiters.delete(waiter);
         resolve(result);
+        this.onLiveWaitSettled?.(this);
       };
 
       const waiter: LiveWaiter = {

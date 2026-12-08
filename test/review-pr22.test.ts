@@ -277,6 +277,76 @@ describe("Shape eviction: never evicts what is still in use", () => {
   });
 
 
+  it("does not TTL-evict a shape that a live request is waiting on", async () => {
+    const { manager } = createManager({ shapeTtlMs: 60_000 });
+    const watched = await manager.getOrCreateShape(notesDef("a"));
+    const idle = await manager.getOrCreateShape(notesDef("b"));
+
+    const abort = new AbortController();
+    const wait = watched.waitForChanges(watched.currentOffset, 30_000, abort.signal);
+
+    const t0 = Date.now();
+    manager.touchShape(watched.handle, t0 - 120_000);
+    manager.touchShape(idle.handle, t0 - 120_000);
+
+    assert.deepEqual(manager.evictStaleShapes(t0), [idle.handle]);
+    assert.equal(watched.isInvalidated, false);
+
+    // The connection counted as use up to this sweep, so the shape is not dropped the
+    // instant the request ends and before the client has had a chance to reconnect.
+    abort.abort();
+    assert.equal(await wait, "aborted");
+    assert.deepEqual(manager.evictStaleShapes(t0 + 1000), []);
+    assert.deepEqual(manager.evictStaleShapes(t0 + 61_000), [watched.handle]);
+  });
+
+
+  it("counts a live request as a use of the shape until the request ends", async () => {
+    const { manager } = createManager({ shapeTtlMs: 60_000 });
+    const shape = await manager.getOrCreateShape(notesDef("a"));
+
+    // A long-poll that arrived two minutes ago and has only just returned.
+    const abort = new AbortController();
+    const wait = shape.waitForChanges(shape.currentOffset, 30_000, abort.signal);
+    manager.touchShape(shape.handle, Date.now() - 120_000);
+    abort.abort();
+    assert.equal(await wait, "aborted");
+
+    // The client is about to reconnect; the shape must not look two minutes idle.
+    assert.deepEqual(manager.evictStaleShapes(), []);
+    assert.equal(shape.isInvalidated, false);
+  });
+
+
+  it("does not LRU-evict shapes that live requests are waiting on", async () => {
+    const { manager } = createManager({ maxShapes: 2 });
+    const a = await manager.getOrCreateShape(notesDef("a"));
+    const b = await manager.getOrCreateShape(notesDef("b"));
+
+    const abort = new AbortController();
+    const waits = [
+      a.waitForChanges(a.currentOffset, 30_000, abort.signal),
+      b.waitForChanges(b.currentOffset, 30_000, abort.signal),
+    ];
+    // Both long-polls arrived a minute ago and are still parked.
+    manager.touchShape(a.handle, Date.now() - 60_000);
+    manager.touchShape(b.handle, Date.now() - 60_000);
+
+    const c = await manager.getOrCreateShape(notesDef("c"));
+    assert.equal(a.isInvalidated, false, "a has a live request");
+    assert.equal(b.isInvalidated, false, "b has a live request");
+    assert.equal(c.isInvalidated, false, "c was just created");
+
+    // Once the requests are gone the cap is enforced again. `a` and `b` were in use until
+    // a moment ago, so the least recently used shape is now `c`.
+    abort.abort();
+    await Promise.all(waits);
+    assert.deepEqual(manager.evictStaleShapes(Date.now() + 60_000), [c.handle]);
+    assert.equal(a.isInvalidated, false);
+    assert.equal(b.isInvalidated, false);
+  });
+
+
   it("answers 409, not 500, when a shape is evicted before the request that created it has read it", async () => {
     const db = createFakeDb();
     const server = await startElectricServer({
