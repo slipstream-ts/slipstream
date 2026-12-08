@@ -28,8 +28,9 @@
  * row it holds). Subquery shapes produce both by design as well (tags decide membership there).
  * Use --strict-ops together with --env ELECTRIC_AUTO_COMPACT_THRESHOLD=0 and without --subquery.
  *
- * With ELECTRIC_MAX_SHAPES / ELECTRIC_SHAPE_TTL_SECONDS in --env, or with --subquery (a restart
- * makes subquery clients refetch), add --allow-refetch.
+ * With ELECTRIC_MAX_SHAPES / ELECTRIC_SHAPE_TTL_SECONDS in --env, or with --subquery (a server
+ * killed between a commit and the move-in it causes makes that shape's clients refetch), add
+ * --allow-refetch.
  */
 
 import { mkdtempSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
