@@ -9,6 +9,7 @@ import { parseLsn } from "../src/offset.ts";
 import {
   startElectricServer,
   type ElectricServerConfig,
+  type ExperimentalJoinsConfig,
   type RunningElectricServer,
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
@@ -54,6 +55,8 @@ export interface JoinHarness {
 export interface JoinHarnessOptions {
   /** Keep join shapes in a SQLite file, so they survive `restart`. */
   persist?: boolean;
+  /** Join limits to start the server with, for example `{ maxAffectedRoots: 3 }`. */
+  joins?: Omit<ExperimentalJoinsConfig, "sqlitePath">;
 }
 
 export async function waitFor(
@@ -101,9 +104,10 @@ export async function startJoinHarness(
       sseHeartbeatIntervalMs: 300,
       // Only join shapes are stored on disk: main does not yet put the tables of its own
       // restored shapes back into the publication (PR #15 does).
-      experimentalJoins: storageDir
-        ? { sqlitePath: path.join(storageDir, "joins.sqlite") }
-        : true,
+      experimentalJoins: {
+        ...options.joins,
+        ...(storageDir ? { sqlitePath: path.join(storageDir, "joins.sqlite") } : {}),
+      },
       onShapeError: (_handle, error) => errors.push(error),
       ...config,
     });

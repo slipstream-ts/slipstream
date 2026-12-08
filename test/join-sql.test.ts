@@ -333,6 +333,50 @@ describe("join shapes: planner", () => {
     assert.match(exact, /<> 12345678901234567890\b/);
   });
 
+  it("refuses string forms it would read differently from Postgres", () => {
+    const where = (literal: string) =>
+      `SELECT t.id FROM todos t JOIN users u ON u.id = t.user_id WHERE t.title = ${literal}`;
+    // Postgres reads these as A, A, A, A, backspace and form feed. Rebuilt from what the shared
+    // lexer keeps, they would reach Postgres as 'x41', '101', 'u0041', ...
+    for (const literal of [
+      "E'\\x41'",
+      "e'\\101'",
+      "E'\\u0041'",
+      "E'\\U00000041'",
+      "E'a\\bc'",
+      "E'\\f'",
+      "E'it''s \\\\ \\7'",
+    ]) {
+      rejects(where(literal), /The escape \\[xu0-7Ubf] in an E'\.\.\.' string is not supported \(at position 75\)/);
+    }
+    rejects(
+      `SELECT t.id FROM todos t JOIN users u ON u.id = t.user_id AND u.name = E'\\x41'`,
+      /escape \\x/
+    );
+    for (const literal of ["B'101'", "x'1F'", "N'abc'"]) {
+      rejects(where(literal), /^[BXN]'\.\.\.' literals are not supported \(at position 75\)/);
+    }
+
+    // Escapes both sides read alike stay available, and a backslash is only special after E.
+    const sql = plan(
+      where("E'a\\nb\\t\\\\x41\\'\\q\\xg' AND t.title <> 'C:\\x41\\101' AND t.title <> E'\\\\u0041'"),
+      [TODOS, USERS]
+    ).fullStatement().sql;
+    assert.ok(sql.includes(`= 'a\nb\t\\x41''qxg'`), sql);
+    assert.ok(sql.includes(`<> 'C:\\x41\\101'`), sql);
+    assert.ok(sql.includes(`<> '\\u0041'`), sql);
+  });
+
+  it("tells apart tables whose quoted names differ only in where the dot is", () => {
+    const cols = [column("id", "int4", 0), column("v", "text")];
+    const p = plan(
+      `SELECT x.id, x.v, y.v AS w FROM public."a.b" x JOIN "public.a".b y ON y.id = x.id`,
+      [catalog("a.b", cols, { oid: 1 }), catalog("b", cols, { schema: "public.a", oid: 2 })]
+    );
+    assert.equal(p.tableKeys.size, 2);
+    assert.notEqual(p.aliases[0]!.tableKey, p.aliases[1]!.tableKey);
+  });
+
   it("refuses the one column name a row object cannot hold", () => {
     const odd = catalog("odd", [column("id", "int4", 0), column("__proto__", "text"), column("v", "text")]);
     rejects(

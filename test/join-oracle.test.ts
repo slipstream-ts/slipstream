@@ -10,8 +10,12 @@
  * and sometimes with work still pending. The shapes must come back under the same handles, and a
  * client that kept its offset must end up with the same rows as one that starts over.
  *
+ * On even seeds the server follows at most four changed or affected rows one by one, so most
+ * rounds mix ordinary passes with the fallback that compares a shape against its full query.
+ *
  * JOIN_FUZZ_SEED picks the random sequence (printed on failure), JOIN_FUZZ_ROUNDS its length,
- * JOIN_FUZZ_RESTART_EVERY how often the server restarts (0 for never).
+ * JOIN_FUZZ_RESTART_EVERY how often the server restarts (0 for never), JOIN_FUZZ_MAX_AFFECTED
+ * the server's `maxAffectedRoots`.
  */
 
 import assert from "node:assert/strict";
@@ -31,6 +35,7 @@ const pgAvailable = await probeLivePostgres();
 const SEED = Number(process.env.JOIN_FUZZ_SEED ?? (Date.now() & 0x7fffffff));
 const ROUNDS = Number(process.env.JOIN_FUZZ_ROUNDS ?? 60);
 const RESTART_EVERY = Number(process.env.JOIN_FUZZ_RESTART_EVERY ?? 15);
+const MAX_AFFECTED = Number(process.env.JOIN_FUZZ_MAX_AFFECTED ?? (SEED % 2 === 0 ? 4 : 50_000));
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -270,7 +275,11 @@ describe("Join shapes: random transactions with Postgres as the oracle", { skip:
   }
 
   before(async () => {
-    h = await startJoinHarness("jfz", {}, { persist: true });
+    h = await startJoinHarness(
+      "jfz",
+      {},
+      { persist: true, joins: { maxAffectedRoots: MAX_AFFECTED } }
+    );
     s = `"${h.schema}"`;
     await h.exec(`
       CREATE TABLE ${s}.a (id int PRIMARY KEY, k int, v text, flag boolean NOT NULL DEFAULT true);
@@ -365,7 +374,7 @@ describe("Join shapes: random transactions with Postgres as the oracle", { skip:
       );
     } catch (err) {
       console.error(
-        `\nJoin oracle test failed. Reproduce with JOIN_FUZZ_SEED=${SEED} JOIN_FUZZ_ROUNDS=${ROUNDS}\n` +
+        `\nJoin oracle test failed. Reproduce with JOIN_FUZZ_SEED=${SEED} JOIN_FUZZ_ROUNDS=${ROUNDS} JOIN_FUZZ_MAX_AFFECTED=${MAX_AFFECTED}\n` +
           `Last transactions:\n  ${lastTransactions.join("\n  ")}\n`
       );
       throw err;

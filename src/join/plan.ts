@@ -132,6 +132,14 @@ function quoteLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+/**
+ * Identity of a table for routing changes. Schema and table are kept apart by a character no
+ * Postgres identifier can contain, so `public."a.b"` and `"public.a".b` stay different tables.
+ */
+export function tableKeyOf(schema: string, table: string): string {
+  return `${schema}\u0000${table}`;
+}
+
 function describeTable(ref: { schema: string; table: string }): string {
   return `"${ref.schema}"."${ref.table}"`;
 }
@@ -364,7 +372,7 @@ export class JoinPlan {
         name: ref.alias,
         schema: relation.schema,
         table: relation.table,
-        tableKey: `${relation.schema}.${relation.table}`,
+        tableKey: tableKeyOf(relation.schema, relation.table),
         relation,
         sqlTypes: catalog.sqlTypes,
         joinType: index === 0 ? "root" : ast.joins[index - 1]!.type,

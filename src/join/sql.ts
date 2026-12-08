@@ -500,5 +500,54 @@ export function parseJoinQuery(sql: string): JoinQueryAst {
     }
     throw err;
   }
+  checkStringLiterals(text, tokens);
   return new StatementParser(text, tokens).parse();
+}
+
+/**
+ * The shared lexer reads the string forms shape filters need. Postgres has more, and reading
+ * one of those differently from Postgres would quietly change which rows the query returns,
+ * because the query sent to Postgres is rebuilt from what was read. They are refused instead:
+ *
+ * - In `E'...'`, the escapes `\b`, `\f`, octal (`\101`), hex (`\x41`) and Unicode (`\u0041`,
+ *   `\U00000041`). The lexer knows `\n`, `\r`, `\t`, `\\` and `\'`; after any other backslash
+ *   both it and Postgres take the next character as it is.
+ * - `B'...'`, `X'...'` and `N'...'`, which the lexer would read as a cast to a type of that name.
+ */
+function checkStringLiterals(text: string, tokens: Token[]): void {
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t]!;
+    if (tok.type !== "STRING") continue;
+    const fail = (message: string, position: number): never => {
+      throw new JoinQueryError(
+        `${message} (at position ${position + 1}). Write the characters themselves or send the value as a parameter`
+      );
+    };
+
+    const prev = tokens[t - 1];
+    if (
+      prev &&
+      prev.endPosition === tok.position &&
+      /^[bxn]$/i.test(text.slice(prev.position, prev.endPosition))
+    ) {
+      fail(`${text[prev.position]!.toUpperCase()}'...' literals are not supported`, prev.position);
+    }
+
+    const first = text[tok.position];
+    if (first !== "e" && first !== "E") continue;
+    for (let i = tok.position + 2; i < tok.endPosition - 1; i++) {
+      if (text[i] !== "\\") continue;
+      const next = text[++i]!;
+      const special =
+        next === "b" ||
+        next === "f" ||
+        next === "u" ||
+        next === "U" ||
+        (next >= "0" && next <= "7") ||
+        (next === "x" && /[0-9a-fA-F]/.test(text[i + 1] ?? ""));
+      if (special) {
+        fail(`The escape \\${next} in an E'...' string is not supported`, tok.position);
+      }
+    }
+  }
 }

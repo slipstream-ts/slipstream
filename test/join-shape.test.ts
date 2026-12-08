@@ -12,7 +12,13 @@ import type { JoinQueryRunner, JoinQuerySession, JoinResultRow } from "../src/jo
 import { JoinQueryError, parseJoinQuery } from "../src/join/sql.ts";
 import { PostgresQueryError } from "../src/pg/wire.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
-import type { CommittedTransaction, RelationColumn, RelationInfo, WalChange } from "../src/types.ts";
+import type {
+  CommittedTransaction,
+  PgSnapshot,
+  RelationColumn,
+  RelationInfo,
+  WalChange,
+} from "../src/types.ts";
 
 function column(name: string, typeName: string, pkIndex?: number): RelationColumn {
   return { name, typeOid: 0, typeName, typeMod: -1, isKey: pkIndex !== undefined, pkIndex };
@@ -31,14 +37,21 @@ type Script = (statement: SqlStatement) => JoinResultRow[] | Promise<JoinResultR
 
 function setup(
   script: Script,
-  limits: { maxRows?: number; batchSize?: number; store?: MemoryShapeLogStore } = {}
+  limits: {
+    maxRows?: number;
+    maxAffectedRoots?: number;
+    batchSize?: number;
+    store?: MemoryShapeLogStore;
+  } = {}
 ) {
   const statements: SqlStatement[] = [];
   const failures: Error[] = [];
   /** Rows handed over batch by batch, as a portal would: reading stops when a batch is refused. */
   const handed = { rows: 0 };
   let latestLsn = 100n;
-  const session: JoinQuerySession = {
+  /** What the replication stream has delivered and no query is known to include yet. */
+  const delivered: number[] = [];
+  const session: JoinQuerySession & { pgSnapshot: PgSnapshot } = {
     lsn: 100n,
     pgSnapshot: { xmin: 50n, xmax: 60n, xipList: [55n] },
     async query(statement) {
@@ -67,6 +80,9 @@ function setup(
     autoCompactKeepTail: 0,
     retryDelayMs: 1,
     maxRows: limits.maxRows ?? 0,
+    maxAffectedRoots: limits.maxAffectedRoots ?? 50_000,
+    unconfirmedXids: () => delivered.slice(),
+    confirmSnapshot: () => {},
     latestTransactionLsn: () => latestLsn,
     fail: (_shape, error) => failures.push(error),
   };
@@ -83,7 +99,7 @@ function setup(
   };
   const note = (xid: number, lsn: bigint, changes: WalChange[]) =>
     shape.noteTransaction(tx(xid, lsn, changes), changes as never);
-  return { shape, statements, failures, note, handed, store: host.store };
+  return { shape, statements, failures, note, handed, store: host.store, delivered, session };
 }
 
 const isSnapshot = (s: SqlStatement) => !s.sql.includes("DISTINCT") && !s.sql.includes("ANY(");
@@ -304,7 +320,12 @@ describe("join shapes: maintenance loop", () => {
     let manager!: JoinShapeManager;
     const session: JoinQuerySession = {
       lsn: 100n,
-      pgSnapshot: { xmin: 50n, xmax: 60n, xipList: [] },
+      // The second snapshot is taken after transaction 70, the TRUNCATE, and includes it.
+      get pgSnapshot() {
+        return snapshots === 0
+          ? { xmin: 50n, xmax: 60n, xipList: [] }
+          : { xmin: 80n, xmax: 80n, xipList: [] };
+      },
       async query(statement) {
         if (!statement.sql.includes("pg_attribute")) return [];
         return [TODOS, USERS].flatMap((t) =>
@@ -353,6 +374,8 @@ describe("join shapes: maintenance loop", () => {
       persistent?: boolean;
       publication?: { addShape: (handle: string) => Promise<void>; removeShape: (handle: string) => Promise<void> };
       rows?: () => JoinResultRow[];
+      /** The snapshot each query session gets. Called once per session. */
+      snapshot?: () => PgSnapshot;
     } = {}
   ): JoinShapeManager {
     const session: JoinQuerySession = {
@@ -373,7 +396,10 @@ describe("join shapes: maintenance loop", () => {
       },
     };
     return new JoinShapeManager({
-      runner: { read: (fn) => fn(session), close: async () => {} },
+      runner: {
+        read: (fn) => fn(options.snapshot ? { ...session, pgSnapshot: options.snapshot() } : session),
+        close: async () => {},
+      },
       snapshotProvider: {
         getRelationInfo: async (_schema: string, name: string) =>
           [TODOS, USERS].find((t) => t.relation.table === name)?.relation ?? null,
@@ -497,5 +523,205 @@ describe("join shapes: maintenance loop", () => {
         ]),
       (err: unknown) => err instanceof JoinQueryError && /REPLICA IDENTITY FULL/.test(err.message)
     );
+  });
+
+  it("compares against one full query when a change reaches more root rows than it may hold", async () => {
+    let full = 0;
+    const { shape, statements, failures, note, handed } = setup(
+      (statement) => {
+        if (isProbe(statement)) {
+          // The user is joined to far more todos than the query's result holds.
+          return Array.from({ length: 40 }, (_, i) => ({ r0: String(10 + i) }));
+        }
+        if (isSnapshot(statement)) {
+          return ++full === 1
+            ? [row("10", "milk", "ann", "1"), row("11", "tea", "ann", "1")]
+            : [row("10", "milk", "ANN", "1"), row("12", "jam", "ANN", "1")];
+        }
+        return [];
+      },
+      { maxAffectedRoots: 5, batchSize: 2 }
+    );
+    await shape.initialize();
+    const before = handed.rows;
+    note(70, 130n, [renameUser("1", "ann", "ANN")]);
+    await shape.whenSettled(130n);
+
+    assert.deepEqual(failures, []);
+    assert.equal(statements.filter(isRequery).length, 0, "no root-by-root query was built");
+    assert.equal(full, 2, "one full query instead");
+    // The probe is given up at the batch that takes it past 5 root rows, then 2 rows are read.
+    assert.equal(handed.rows - before, 6 + 2, "the other 34 probe rows were never read");
+    const rows = shape.currentRows().map((r) => `${r.id}:${r.title}:${r.name}`).sort();
+    assert.deepEqual(rows, ["10:milk:ANN", "12:jam:ANN"], "updated, inserted and deleted");
+    assert.equal(shape.settledLsn, 130n);
+  });
+
+  it("does not follow a transaction row by row once it changes more rows than it may hold", async () => {
+    let full = 0;
+    let releaseProbe!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseProbe = resolve));
+    const { shape, statements, failures, note } = setup(
+      async (statement) => {
+        if (isProbe(statement)) {
+          await gate;
+          return [];
+        }
+        if (!isSnapshot(statement)) return [];
+        return ++full === 1
+          ? [row("10", "milk", "ann", "1")]
+          : [row("10", "milk", "ann2", "1"), row("23", "t23", "ann2", "1")];
+      },
+      { maxAffectedRoots: 3 }
+    );
+    await shape.initialize();
+    // A small change starts a pass, which waits on its probe.
+    note(70, 130n, [renameUser("1", "ann", "ann1")]);
+    // Meanwhile a transaction inserts more rows than the shape may remember one by one...
+    const inserts: WalChange[] = Array.from({ length: 8 }, (_, i) => ({
+      kind: "insert",
+      relation: TODOS.relation,
+      newRow: { id: String(20 + i), user_id: i === 3 ? "1" : "99", title: `t${20 + i}` },
+    }));
+    note(71, 131n, inserts);
+    // ...and whatever follows adds nothing to remember: the full query covers it too.
+    note(72, 132n, [renameUser("1", "ann1", "ann2")]);
+    releaseProbe();
+    await shape.whenSettled(132n);
+
+    assert.deepEqual(failures, []);
+    assert.equal(statements.filter(isProbe).length, 1, "only the first, small change is probed");
+    assert.equal(statements.filter(isRequery).length, 0);
+    assert.equal(full, 2, "one full query for everything after it");
+    const rows = shape.currentRows().map((r) => `${r.id}:${r.name}`).sort();
+    assert.deepEqual(rows, ["10:ann2", "23:ann2"]);
+  });
+
+  it("keeps only the labels of what commits during a first snapshot once that is too much", async () => {
+    for (const missedBySnapshot of [true, false]) {
+      let releaseSnapshot!: () => void;
+      const gate = new Promise<void>((resolve) => (releaseSnapshot = resolve));
+      let full = 0;
+      const { shape, statements, failures, note } = setup(
+        async (statement) => {
+          if (!isSnapshot(statement)) return [];
+          if (++full === 1) {
+            await gate;
+            return [row("10", "milk", "ann", "1")];
+          }
+          return [row("10", "milk", "ann", "1"), row("21", "t21", "ann", "1")];
+        },
+        { maxAffectedRoots: 3 }
+      );
+      const ready = shape.initialize();
+      const inserts = (from: number): WalChange[] =>
+        Array.from({ length: 3 }, (_, i) => ({
+          kind: "insert",
+          relation: TODOS.relation,
+          newRow: { id: String(from + i), user_id: "1", title: `t${from + i}` },
+        }));
+      // xid 40 and 41 are in the snapshot (xmin 50). xid 55 was still running when it was taken.
+      note(40, 90n, inserts(20));
+      note(missedBySnapshot ? 55 : 41, 120n, inserts(30));
+      releaseSnapshot();
+      await ready;
+      await shape.whenSettled(120n);
+
+      assert.deepEqual(failures, []);
+      assert.equal(statements.filter(isRequery).length, 0);
+      if (missedBySnapshot) {
+        assert.equal(full, 2, "a transaction the snapshot missed is settled with one full query");
+        assert.deepEqual(shape.currentRows().map((r) => r.id).sort(), ["10", "21"]);
+      } else {
+        assert.equal(full, 1, "the snapshot holds everything that was noted");
+        assert.deepEqual(shape.currentRows().map((r) => r.id), ["10"]);
+      }
+    }
+  });
+
+  it("does not query for a commit before Postgres shows it", async () => {
+    // Postgres delivers a commit as soon as its WAL record is flushed, a moment before queries
+    // can see the transaction. A query in that moment returns the rows as they were.
+    for (const wide of [false, true]) {
+      let full = 0;
+      const { shape, statements, failures, note, delivered, session } = setup(
+        (statement) => {
+          if (isProbe(statement)) return [{ r0: "10" }];
+          if (isSnapshot(statement) && ++full === 1) return [row("10", "milk", "ann", "1")];
+          return [row("10", "milk", "ANN", "1")];
+        },
+        { maxAffectedRoots: wide ? 0 : 50_000 }
+      );
+      await shape.initialize();
+      const before = statements.length;
+
+      delivered.push(70);
+      // Transaction 70 is delivered while Postgres still lists it as running.
+      session.pgSnapshot = { xmin: 50n, xmax: 80n, xipList: [70n] };
+      note(70, 130n, [renameUser("1", "ann", "ANN")]);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(statements.length, before, "no query ran under a snapshot that lacks the commit");
+      assert.equal(shape.isBusy, true);
+      assert.ok(shape.settledLsn < 130n, "and the shape does not claim to be up to date");
+
+      session.pgSnapshot = { xmin: 80n, xmax: 80n, xipList: [] };
+      await shape.whenSettled(130n);
+      assert.deepEqual(failures, []);
+      assert.deepEqual(shape.currentRows().map((r) => r.name), ["ANN"]);
+      assert.equal(statements.filter(isProbe).length, wide ? 0 : 1, "queried once, afterwards");
+    }
+  });
+
+  it("makes a first snapshot and a restart wait for what was delivered just before", async () => {
+    let snapshot: PgSnapshot = { xmin: 50n, xmax: 60n, xipList: [58n] };
+    let sessions = 0;
+    const store = new MemoryShapeLogStore();
+    const options = {
+      store,
+      persistent: true,
+      snapshot: () => {
+        sessions++;
+        return snapshot;
+      },
+    };
+    const tx = (xid: number): CommittedTransaction => ({
+      xid,
+      lsn: BigInt(100 + xid),
+      commitTimestampUs: 0n,
+      changes: [],
+    });
+
+    const manager = scriptedManager(options);
+    // Delivered before any shape listens, and Postgres still lists transaction 58 as running.
+    manager.applyTransaction(tx(57));
+    manager.applyTransaction(tx(58));
+    let created: JoinShape | undefined;
+    const creating = manager.prepare(QUERY, undefined, "default").then((s) => (created = s));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(created, undefined, "the snapshot waits");
+    assert.ok(sessions >= 2, "by asking again");
+    snapshot = { xmin: 60n, xmax: 60n, xipList: [] };
+    await creating;
+    assert.equal(created!.currentRows().length, 1);
+    await manager.close();
+
+    // The same after a restart, for the query that brings a stored shape up to date.
+    snapshot = { xmin: 50n, xmax: 70n, xipList: [61n] };
+    const second = scriptedManager(options);
+    second.applyTransaction(tx(61));
+    let recovered = false;
+    void second.whenRecovered().then(() => (recovered = true));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(recovered, false);
+    snapshot = { xmin: 70n, xmax: 70n, xipList: [] };
+    await second.whenRecovered();
+    assert.equal(second.getByHandle(created!.handle)?.currentRows().length, 1);
+
+    // With no join query for a long time, Postgres is asked what has become visible.
+    const asked = sessions;
+    for (let xid = 100; xid < 100 + 4096; xid++) second.applyTransaction(tx(xid));
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(sessions, asked + 1, "one snapshot for 4096 delivered transactions");
+    await second.close();
   });
 });

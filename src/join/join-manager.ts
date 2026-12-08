@@ -17,10 +17,12 @@ import type { ShapeManager } from "../engine/shape-manager.ts";
 import type { SchemaChangeEvent } from "../pg/ingestor.ts";
 import { DbConfigurationError, type PublicationManager } from "../pg/publication-manager.ts";
 import { PostgresQueryError } from "../pg/wire.ts";
+import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type { ShapeLogStore, StoredShapeMeta } from "../storage/interface.ts";
 import { SqliteShapeLogStore } from "../storage/sqlite.ts";
 import type {
   CommittedTransaction,
+  PgSnapshot,
   RelationInfo,
   ReplicaMode,
   ShapeDefinition,
@@ -35,7 +37,7 @@ import {
   type JoinShapeHost,
   type JoinShapeSource,
 } from "./join-shape.ts";
-import { JoinPlan, type JoinTableCatalog } from "./plan.ts";
+import { JoinPlan, tableKeyOf, type JoinTableCatalog } from "./plan.ts";
 import { isPermanentQueryError, type JoinQueryRunner } from "./runner.ts";
 import { JoinQueryError, parseJoinQuery, type JoinTableRef } from "./sql.ts";
 
@@ -62,10 +64,24 @@ export interface JoinShapeManagerOptions {
   maxShapes?: number;
   /** Upper bound on the rows of one join shape. Default 1,000,000. 0 means no limit. */
   maxRowsPerShape?: number;
+  /**
+   * How many changed rows and affected root rows a shape follows one by one. When a change
+   * reaches further, the shape is compared against one full run of its query instead.
+   * Default 50,000.
+   */
+  maxAffectedRoots?: number;
   onShapeError?: (handle: string, error: Error) => void;
 }
 
 type DmlChange = Exclude<WalChange, { kind: "truncate" }>;
+
+/**
+ * How many delivered transactions are remembered before Postgres is asked which of them
+ * queries can see by now, and the most that are ever kept (reached only while that question
+ * cannot be asked, for example with no connection left for queries).
+ */
+const CONFIRM_XIDS_AT = 4096;
+const MAX_UNCONFIRMED_XIDS = 65_536;
 
 /**
  * Where join shapes are stored for a server whose ordinary shapes live in `sqlitePath`: a file
@@ -141,6 +157,15 @@ export class JoinShapeManager {
   private readonly ownsStore: boolean;
   private readonly persistent: boolean;
 
+  /**
+   * Transactions the replication stream delivered that no join query is known to include yet,
+   * oldest first. See `JoinShapeHost.unconfirmedXids`. Almost always empty or a handful: every
+   * join query reports its snapshot, and a transaction is visible within moments of its commit.
+   */
+  private unconfirmed: number[] = [];
+  private confirmAt = CONFIRM_XIDS_AT;
+  private confirming = false;
+
   private readonly byHandle = new Map<string, JoinShape>();
   private readonly active = new Map<string, JoinShape>();
   private readonly inFlight = new Map<string, Promise<JoinShape>>();
@@ -180,6 +205,9 @@ export class JoinShapeManager {
       autoCompactKeepTail: options.autoCompactKeepTail ?? 500,
       retryDelayMs: 200,
       maxRows: options.maxRowsPerShape ?? 1_000_000,
+      maxAffectedRoots: Math.max(1, options.maxAffectedRoots ?? 50_000),
+      unconfirmedXids: () => this.unconfirmed.slice(),
+      confirmSnapshot: (snapshot) => this.confirmSnapshot(snapshot),
       latestTransactionLsn: () => this.lastTxLsn,
       fail: (shape, error) => this.failShape(shape, error),
     };
@@ -601,10 +629,46 @@ export class JoinShapeManager {
     }
   }
 
+  /** Forgets the delivered transactions a query under `snapshot` sees. They stay visible. */
+  private confirmSnapshot(snapshot: PgSnapshot): void {
+    const list = this.unconfirmed;
+    let kept = 0;
+    for (const xid of list) {
+      if (!isVisibleInSnapshot(xid, snapshot)) list[kept++] = xid;
+    }
+    list.length = kept;
+  }
+
+  /**
+   * Asks Postgres for a snapshot when no join query has reported one for a while (no join shape
+   * is being maintained, or none is touched by what is written), so the list stays short.
+   */
+  private confirmDelivered(): void {
+    if (this.confirming) return;
+    this.confirming = true;
+    void this.runner
+      .read(async (session) => this.confirmSnapshot(session.pgSnapshot))
+      .catch(() => {
+        // Tried again once more transactions have arrived.
+      })
+      .finally(() => {
+        this.confirming = false;
+        const list = this.unconfirmed;
+        if (list.length > MAX_UNCONFIRMED_XIDS) list.splice(0, list.length - MAX_UNCONFIRMED_XIDS);
+        this.confirmAt = Math.max(CONFIRM_XIDS_AT, list.length + CONFIRM_XIDS_AT / 4);
+      });
+  }
+
   /** Routes one committed transaction. Never awaits: the shapes do their Postgres work later. */
   applyTransaction(tx: CommittedTransaction): void {
     if (this.closed) return;
     if (tx.lsn > this.lastTxLsn) this.lastTxLsn = tx.lsn;
+    // Remembered even with no join shape yet: the first snapshot of the next one has to include
+    // what was delivered just before it started listening.
+    if (tx.xid > 0) {
+      this.unconfirmed.push(tx.xid);
+      if (this.unconfirmed.length >= this.confirmAt) this.confirmDelivered();
+    }
     if (this.byTable.size === 0) return;
 
     const perShape = new Map<JoinShape, DmlChange[]>();
@@ -613,14 +677,14 @@ export class JoinShapeManager {
     for (const change of tx.changes) {
       if (change.kind === "truncate") {
         for (const rel of change.relations) {
-          for (const shape of this.byTable.get(`${rel.schema}.${rel.table}`) ?? []) {
+          for (const shape of this.byTable.get(tableKeyOf(rel.schema, rel.table)) ?? []) {
             truncated.add(shape);
           }
         }
         continue;
       }
       const shapes = this.byTable.get(
-        `${change.relation.schema}.${change.relation.table}`
+        tableKeyOf(change.relation.schema, change.relation.table)
       );
       if (!shapes) continue;
       for (const shape of shapes) {
@@ -676,8 +740,8 @@ export class JoinShapeManager {
 
   handleSchemaChange(event: SchemaChangeEvent): void {
     const keys = new Set([
-      `${event.previous.schema}.${event.previous.table}`,
-      `${event.current.schema}.${event.current.table}`,
+      tableKeyOf(event.previous.schema, event.previous.table),
+      tableKeyOf(event.current.schema, event.current.table),
     ]);
     for (const key of keys) {
       for (const shape of Array.from(this.byTable.get(key) ?? [])) {

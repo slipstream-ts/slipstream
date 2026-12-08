@@ -402,6 +402,69 @@ describe("Join shapes on live PostgreSQL", { skip: !pgAvailable }, () => {
     );
   });
 
+  it("reads the string escapes it accepts as Postgres does and refuses the rest", async () => {
+    const literal = String.raw`E'a\nb\t\\x41\'\q\xg'`;
+    await h.exec(`INSERT INTO "${s}".todos VALUES (60, 1, ${literal}, false), (61, 1, 'x41', false), (62, 1, 'A', false)`);
+    try {
+      const query = `SELECT t.id, u.name FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE t.title = ${literal} OR t.title = 'C:\\x41'`;
+      const log = await h.readLog(query);
+      assert.deepEqual([...log.rows.values()].map((r) => r.id), ["60"]);
+      assert.deepEqual(
+        canonicalRows(log.rows.values(), ["id", "name"]),
+        canonicalRows(await h.rows(query), ["id", "name"])
+      );
+
+      // Postgres reads E'\x41' as 'A' (row 62). Passed on as 'x41' it would return row 61.
+      const hex = `SELECT t.id, u.name FROM "${s}".todos t JOIN "${s}".users u ON u.id = t.user_id WHERE t.title = E'\\x41'`;
+      assert.deepEqual((await h.rows(hex)).map((r) => r.id), ["62"]);
+      const res = await fetch(h.joinUrl(hex, { offset: "-1" }));
+      assert.equal(res.status, 400);
+      assert.match(
+        ((await res.json()) as { errors: { query: string[] } }).errors.query[0]!,
+        /escape \\x in an E'\.\.\.' string is not supported/
+      );
+    } finally {
+      await h.exec(`DELETE FROM "${s}".todos WHERE id IN (60, 61, 62)`);
+    }
+  });
+
+  it("keeps apart tables whose quoted names differ only in where the dot is", async () => {
+    // Joined with a dot, both names read `<schema>.a.b`.
+    await h.exec(`
+      CREATE SCHEMA "${s}.a";
+      CREATE TABLE "${s}"."a.b" (id int PRIMARY KEY, v text);
+      CREATE TABLE "${s}.a".b (id int PRIMARY KEY, v text);
+      INSERT INTO "${s}"."a.b" VALUES (1, 'left');
+      INSERT INTO "${s}.a".b VALUES (1, 'right');
+    `);
+    try {
+      const query = `SELECT x.id, x.v, y.v AS w FROM "${s}"."a.b" x JOIN "${s}.a".b y ON y.id = x.id`;
+      const view = (log: { rows: Map<string, RowData> }) =>
+        [...log.rows.values()].map((r) => `${r.id}:${r.v}:${r.w}`);
+      const first = await h.readLog(query);
+      assert.deepEqual(view(first), ["1:left:right"]);
+      const published = await h.rows(
+        `SELECT schemaname || '/' || tablename AS t FROM pg_publication_tables
+         WHERE schemaname IN ('${s}', '${s}.a') AND tablename IN ('a.b', 'b') ORDER BY 1`
+      );
+      assert.deepEqual(published.map((r) => r.t), [`${s}.a/b`, `${s}/a.b`]);
+
+      // One change per table, each in its own transaction: both must reach the shape.
+      await h.exec(`UPDATE "${s}"."a.b" SET v = 'LEFT'`);
+      await h.settle();
+      let log = await h.readLog(query);
+      assert.deepEqual(view(log), ["1:LEFT:right"]);
+      await h.exec(`UPDATE "${s}.a".b SET v = 'RIGHT'`);
+      await h.settle();
+      log = await h.readLog(query);
+      assert.deepEqual(view(log), ["1:LEFT:RIGHT"]);
+      assert.equal(log.handle, first.handle);
+      assert.deepEqual(h.shapeErrors, []);
+    } finally {
+      await h.exec(`DROP SCHEMA "${s}.a" CASCADE; DROP TABLE "${s}"."a.b"`);
+    }
+  });
+
   it("follows generated columns and array-typed keys", async () => {
     await h.exec(`
       CREATE TABLE "${s}".priced (id int PRIMARY KEY, base int NOT NULL, doubled int GENERATED ALWAYS AS (base * 2) STORED, owner int);
@@ -518,6 +581,68 @@ describe("Join shapes on live PostgreSQL", { skip: !pgAvailable }, () => {
     assert.equal(stale.status, 409);
     const fresh = await h.readLog(query);
     assert.deepEqual([...fresh.rows.values()].map((r) => r.v), ["changed"]);
+  });
+});
+
+describe("Join shapes with a small budget for following changes", { skip: !pgAvailable }, () => {
+  let h: JoinHarness;
+  let s: string;
+
+  before(async () => {
+    h = await startJoinHarness("jbud", {}, { joins: { maxAffectedRoots: 5 } });
+    s = h.schema;
+    await h.exec(`
+      CREATE TABLE "${s}".a (id int PRIMARY KEY, enabled boolean NOT NULL, v text);
+      CREATE TABLE "${s}".b (id int PRIMARY KEY, a_id int, v text);
+      INSERT INTO "${s}".a SELECT g, g = 7, 'a' || g FROM generate_series(1, 400) g;
+    `);
+  });
+
+  after(async () => {
+    await h?.stop();
+  });
+
+  it("stays equal to Postgres when a change reaches far more rows than it follows one by one", async () => {
+    // Every row of b is joined to all 400 rows of a, of which the WHERE clause keeps one.
+    const cross = `SELECT a.id, a.v, b.id AS bid, b.v AS bv FROM "${s}".a a JOIN "${s}".b b ON TRUE WHERE a.enabled`;
+    const keyed = `SELECT a.id, a.v, b.v AS bv FROM "${s}".a a LEFT JOIN "${s}".b b ON b.a_id = a.id WHERE a.id % 3 = 0`;
+    const handles = new Map<string, string>();
+    const check = async (label: string) => {
+      await h.settle();
+      for (const [query, cols] of [
+        [cross, ["id", "v", "bid", "bv"]],
+        [keyed, ["id", "v", "bv"]],
+      ] as const) {
+        const log = await h.readLog(query);
+        if (!handles.has(query)) handles.set(query, log.handle);
+        assert.equal(log.handle, handles.get(query), `the shape was not rebuilt: ${label}`);
+        assert.deepEqual(
+          canonicalRows(log.rows.values(), [...cols]),
+          canonicalRows(await h.rows(query), [...cols]),
+          `${label}: ${query}`
+        );
+        assert.equal(
+          h.electric.joinManager!.getByHandle(log.handle)!.currentRows().length,
+          log.rows.size,
+          `stored rows: ${label}`
+        );
+      }
+      assert.deepEqual(h.shapeErrors.map((e) => e.message), [], label);
+    };
+
+    await check("empty b");
+    await h.exec(`INSERT INTO "${s}".b VALUES (1, 3, 'one')`);
+    await check("an insert that is joined to every row of a");
+    await h.exec(`INSERT INTO "${s}".b SELECT g, g, 'b' || g FROM generate_series(2, 300) g`);
+    await check("a transaction with hundreds of rows");
+    await h.exec(`UPDATE "${s}".a SET v = v || '!' WHERE id % 2 = 0; UPDATE "${s}".b SET v = upper(v) WHERE id = 6`);
+    await check("hundreds of root rows and one joined row");
+    await h.exec(`UPDATE "${s}".a SET enabled = (id IN (8, 9)); DELETE FROM "${s}".b WHERE id > 4`);
+    await check("rows leave and enter through the WHERE clause while most of b goes");
+    await h.exec(`UPDATE "${s}".b SET v = 'small' WHERE id = 2`);
+    await check("a small change afterwards");
+    await h.exec(`DELETE FROM "${s}".b`);
+    await check("b emptied");
   });
 });
 

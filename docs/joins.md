@@ -104,7 +104,8 @@ asked; the query-back path is also where the performance work would go.
 
 Enable with `ELECTRIC_EXPERIMENTAL_JOINS=true` or `startElectricServer({ experimentalJoins: true })`.
 Options (`experimentalJoins: { ... }`): `maxShapes` (1000), `maxRowsPerShape` (1,000,000),
-`maxConnections` (2), `statementTimeoutMs` (120000), `authorize`, `sqlitePath`.
+`maxAffectedRoots` (50,000), `maxConnections` (2), `statementTimeoutMs` (120000), `authorize`,
+`sqlitePath`.
 
 Join shapes are stored in a SQLite file of their own next to the main one (`shapes.sqlite` gives
 `shapes.joins.sqlite`), or in memory when the main store is in memory. `sqlitePath` overrides
@@ -131,8 +132,12 @@ FROM table [AS] alias
   `IS [NOT] NULL`, `IN (...)`, `BETWEEN`, `LIKE`/`ILIKE`, arithmetic, `$n` parameters, casts to
   an allowlisted set of plain types, and an allowlisted set of functions (`lower`, `upper`,
   `coalesce`, `length`, ...). Anything else is a `400` that names the problem.
-- Literals keep their Postgres type: `2.0` and `1e3` stay `numeric`, so `id / 2.0` is not
-  integer division.
+- Literals keep their Postgres type and value: `2.0` and `1e3` stay `numeric`, so `id / 2.0` is
+  not integer division, and a decimal reaches Postgres digit for digit as written.
+- String forms the parser would read differently from Postgres are refused rather than passed on
+  changed: in `E'...'` the escapes `\b`, `\f`, octal, `\x` and `\u`/`\U` (the others work), and
+  `B'...'`, `X'...'`, `N'...'`. Write the characters themselves or send a parameter.
+- A column or output named `__proto__` cannot be used.
 - Every table needs a primary key and must not be partitioned. Array-typed keys work.
 - Generated columns can be selected and used in `WHERE` or in another table's `ON`. They cannot
   be part of a primary key or appear in the `ON` condition of their own table, because logical
@@ -189,6 +194,16 @@ An asynchronous loop per shape then takes everything marked so far and, in one
 WAL ingestion never waits for these queries. Under load, many transactions collapse into one
 pass, so the work is bounded by the number of distinct affected roots, not by the write rate.
 
+**When too much changes at once.** The marks and the affected root keys are held in memory, and
+they can be far larger than the shape: with `a JOIN b ON TRUE WHERE a.enabled`, one insert into
+`b` is joined to every row of `a`, of which the `WHERE` clause may keep one. So a pass follows at
+most `maxAffectedRoots` changed rows and affected root rows one by one. Past that it stops
+reading, forgets which rows changed, and compares the shape with one run of its full query, the
+same way a stored shape is reconciled at start. That costs one full query, and memory stays
+bounded by the size of the shape instead of the size of the tables behind it. The same applies
+to a single transaction that changes more rows than that, and to what commits during a long
+first snapshot.
+
 **Restarts.** A join shape is stored with the query and parameters that made it. At start, each
 stored shape is planned again from the catalog and reconciled: the full query runs once in a
 `REPEATABLE READ READ ONLY` transaction, the result is compared with the stored rows, and only the
@@ -238,6 +253,17 @@ makes null-extension and anti-joins come out right: a root's rows are replaced a
 The probe is deliberately a superset (it ignores `WHERE` and later tables). Extra roots cost a
 little work and produce no log entries.
 
+**The pass's snapshot has to include what it is run for.** Postgres sends a commit over logical
+replication once its WAL record is flushed, and the transaction becomes visible to queries a
+moment later (longer when the commit waits for a synchronous standby). A query started in that
+moment returns the rows as they were, finds no difference and would leave the shape stale until
+the next change to the same rows. So the manager keeps the ids of delivered transactions that no
+join query has been seen to include, and every pass, first snapshot and restart reconcile checks
+its snapshot against them before it runs anything. If one is missing, nothing is read and the
+query is tried again a few milliseconds later. A transaction that is visible in one snapshot is
+visible in all later ones, so the list empties itself, and when no join query has run for 4096
+transactions the manager asks Postgres for a snapshot just to empty it.
+
 ## Consistency
 
 - **Convergent.** When writes stop, the shape equals the query result.
@@ -266,10 +292,11 @@ little work and produce no log entries.
   a proxy, anyone holding the secret can read any table that role can read. There is no row-level
   security awareness. For production, allow a fixed list of queries in the authorizer or in your
   proxy (the idea behind Neon's sealed queries).
-- Resource limits: 16 KB of SQL, 8 tables, `maxShapes`, `maxRowsPerShape`, a statement timeout,
-  and a small dedicated connection pool, so join queries cannot starve snapshots. The row limit
-  is enforced while results are read, for the first snapshot and for every re-query, so an
-  oversized result is abandoned instead of buffered.
+- Resource limits: 16 KB of SQL, 8 tables, `maxShapes`, `maxRowsPerShape`, `maxAffectedRoots`,
+  a statement timeout, and a small dedicated connection pool, so join queries cannot starve
+  snapshots. The row limit is enforced while results are read, for the first snapshot and for
+  every re-query, so an oversized result is abandoned instead of buffered. What one pass keeps
+  about a change is capped as well (see "When too much changes at once").
 - Stopping the server ends join queries that are still running.
 
 ## Limits
@@ -288,6 +315,18 @@ little work and produce no log entries.
 - No eviction: shapes live until deleted or invalidated.
 - Start-up cost grows with the stored join shapes: each is reconciled with one full query, and
   its stored rows are held in memory while that runs.
+- A commit that is delivered but stays invisible across a server restart (a synchronous standby
+  that is down for that long) is not covered: the new process was never sent it, and the
+  reconcile query cannot see it yet.
+- The same wait is not applied to a table's very first use. A transaction that committed just
+  before the table was added to the publication is not sent at all, so if it is still invisible
+  when the first snapshot runs, it is missed. Adding a table takes a lock and several round
+  trips, which in practice is far longer than that moment.
+- A change that reaches more than `maxAffectedRoots` root rows costs one full query for each
+  shape it reaches. On a large shape with frequent wide changes, that is the cost to watch.
+- Tables are told apart by schema and name inside join shapes. The ordinary shape engine keys
+  tables as `schema.table`, so two tables whose quoted names differ only in where a dot sits are
+  not reliably told apart there.
 - The join store uses the same SQLite settings as the main store (`synchronous = NORMAL`), so a
   power loss can lose its last writes. A killed process cannot.
 
@@ -296,19 +335,27 @@ little work and produce no log entries.
 - `test/join-sql.test.ts`: parser and planner, including the exact SQL generated.
 - `test/join-shape.test.ts`: the maintenance loop with a scripted runner (changes during the
   first snapshot, retries, limits while reading, interrupted snapshot, continuing a stored
-  shape).
+  shape, and the fallback to a full query when a probe, a transaction or the backlog of a first
+  snapshot goes past `maxAffectedRoots`).
 - `test/join-live.test.ts`: end to end on Postgres with the bundled client: inner, left,
   anti-join, three tables, composite keys, self-join, parameters, SSE, replica modes, errors,
   `TRUNCATE`, schema change, delete, auth (including delete by handle), decimal literals,
-  generated columns, array keys, the row limit and shutdown with a query in flight.
+  string escapes, table names with dots, generated columns, array keys, the row limit and
+  shutdown with a query in flight. A second server with `maxAffectedRoots: 5` is checked against
+  Postgres through changes that reach hundreds of rows.
 - `test/join-oracle.test.ts`: random transactions (including primary key moves and rollbacks)
   against 12 join shapes over five tables, with Postgres as the oracle after each batch. Both the
   stored rows and a from-scratch replay of the HTTP log must equal the query result.
   A third client keeps its offset from round to round. Every 15 rounds the server is stopped and
   started again on the same stores, with writes while it is down and sometimes with work still
   pending, and all three views must still equal Postgres under the same handles.
-  `JOIN_FUZZ_SEED`, `JOIN_FUZZ_ROUNDS` and `JOIN_FUZZ_RESTART_EVERY` control it; it prints the
-  seed on failure.
+  On even seeds the server runs with `maxAffectedRoots: 4`, so ordinary passes and full-query
+  fallbacks alternate. `JOIN_FUZZ_SEED`, `JOIN_FUZZ_ROUNDS`, `JOIN_FUZZ_RESTART_EVERY` and
+  `JOIN_FUZZ_MAX_AFFECTED` control it; it prints the seed on failure.
+- `test/join-visibility.test.ts`: holds a commit in the state where it has been delivered but is
+  not visible yet (by naming a synchronous standby that does not exist) and checks that a pass
+  and a first snapshot wait for it. It changes a server-wide Postgres setting for under a
+  second, so it only runs with `JOIN_TEST_SYNC_STANDBY=1`.
 - `test/join-restart.test.ts`: restarts in detail: only the difference is appended, a live
   client stays on its shape without a `must-refetch`, nothing is appended when nothing changed,
   work pending at the stop is caught up, and a shape whose columns changed while stopped is

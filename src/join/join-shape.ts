@@ -29,6 +29,7 @@ import type {
 import {
   decodeKeyTuple,
   encodeKeyTuple,
+  tableKeyOf,
   type BoundAlias,
   type JoinPlan,
 } from "./plan.ts";
@@ -42,6 +43,31 @@ interface DirtyMarks {
   roots: Set<string>;
   /** Per joined table: distinct versions of the columns its ON condition reads. */
   probes: Map<number, Map<string, Array<string | null>>>;
+  /** Entries held in `roots` and `probes` together. */
+  size: number;
+  /**
+   * More changed than is worth following row by row. Nothing is remembered about which rows:
+   * the next pass compares the whole query result with what is stored.
+   */
+  all: boolean;
+}
+
+/** Thrown inside a pass that finds more affected root rows than `maxAffectedRoots`. */
+class TooManyAffectedRoots extends Error {}
+
+/** A query was not run because its snapshot does not yet include a delivered transaction. */
+const BEHIND = Symbol("behind");
+type Behind = typeof BEHIND;
+
+interface RowDiff {
+  changes: WalChange[];
+  /** Updates to the root index, to apply once the diff is taken over. */
+  tracked: Array<() => void>;
+}
+
+interface FullDiff extends RowDiff {
+  snapshot: PgSnapshot;
+  lsn: bigint;
 }
 
 interface TxLabel {
@@ -51,23 +77,53 @@ interface TxLabel {
 }
 
 function emptyMarks(): DirtyMarks {
-  return { roots: new Set(), probes: new Map() };
+  return { roots: new Set(), probes: new Map(), size: 0, all: false };
 }
 
 function marksAreEmpty(marks: DirtyMarks): boolean {
-  return marks.roots.size === 0 && marks.probes.size === 0;
+  return !marks.all && marks.size === 0;
 }
 
-function mergeMarks(into: DirtyMarks, from: DirtyMarks): void {
-  for (const root of from.roots) into.roots.add(root);
-  for (const [aliasIndex, versions] of from.probes) {
-    let target = into.probes.get(aliasIndex);
-    if (!target) {
-      target = new Map();
-      into.probes.set(aliasIndex, target);
-    }
-    for (const [key, version] of versions) target.set(key, version);
+function markAll(marks: DirtyMarks): void {
+  marks.all = true;
+  marks.roots = new Set();
+  marks.probes = new Map();
+  marks.size = 0;
+}
+
+function markRoot(marks: DirtyMarks, root: string): void {
+  if (marks.roots.has(root)) return;
+  marks.roots.add(root);
+  marks.size++;
+}
+
+function markProbe(
+  marks: DirtyMarks,
+  aliasIndex: number,
+  key: string,
+  version: Array<string | null>
+): void {
+  let versions = marks.probes.get(aliasIndex);
+  if (!versions) {
+    versions = new Map();
+    marks.probes.set(aliasIndex, versions);
   }
+  if (!versions.has(key)) marks.size++;
+  versions.set(key, version);
+}
+
+/** Adds `from` to `into`. Past `budget` entries the detail is dropped in favour of `all`. */
+function mergeMarks(into: DirtyMarks, from: DirtyMarks, budget: number): void {
+  if (into.all) return;
+  if (from.all) {
+    markAll(into);
+    return;
+  }
+  for (const root of from.roots) markRoot(into, root);
+  for (const [aliasIndex, versions] of from.probes) {
+    for (const [key, version] of versions) markProbe(into, aliasIndex, key, version);
+  }
+  if (into.size > budget) markAll(into);
 }
 
 function cellText(value: unknown): string | null {
@@ -87,6 +143,21 @@ export interface JoinShapeHost {
   retryDelayMs: number;
   /** A shape whose result grows past this many rows is refused or given up. 0 means no limit. */
   maxRows: number;
+  /**
+   * How many changed rows and affected root rows one pass follows individually. Past it the
+   * pass compares the whole query result with what is stored, which costs one full query but
+   * keeps memory bounded by the size of the shape instead of the size of the tables.
+   */
+  maxAffectedRoots: number;
+  /**
+   * Transactions the replication stream has delivered that no join query is known to include
+   * yet. Postgres sends a commit a moment before queries can see it (the WAL record is flushed
+   * first, the transaction leaves the list of running ones after), so a query that answers for
+   * delivered transactions first checks that its snapshot includes them. Returns a copy.
+   */
+  unconfirmedXids(): number[];
+  /** Reports the snapshot of a join query, so the host can forget what that includes. */
+  confirmSnapshot(snapshot: PgSnapshot): void;
   /** LSN of the newest transaction the manager has routed. */
   latestTransactionLsn(): bigint;
   /** Called when the shape can no longer be maintained. The host invalidates it. */
@@ -133,6 +204,7 @@ export class JoinShape {
 
   private initialSnapshot: PgSnapshot | null = null;
   private preInit: Array<{ label: TxLabel; marks: DirtyMarks }> = [];
+  private preInitSize = 0;
   private dirty: DirtyMarks = emptyMarks();
   private dirtyLabel: TxLabel | null = null;
   private draining = false;
@@ -246,32 +318,60 @@ export class JoinShape {
   async initialize(): Promise<void> {
     const relation = this.plan.virtualRelation;
     let snapshot: PgSnapshot | null = null;
+    // Whatever was delivered before this shape was listening has to be in the snapshot.
+    const mustSee = this.host.unconfirmedXids();
 
-    await this.host.runner.read(async (session) => {
-      snapshot = session.pgSnapshot;
-      this.instance.beginSnapshotStream({
-        relation,
-        lsn: session.lsn,
-        pgSnapshot: session.pgSnapshot,
-      });
-      await session.queryBatches(
-        this.plan.fullStatement(),
-        this.host.snapshotBatchSize,
-        (rawRows) => {
-          if (this.isInvalidated) throw new JoinShapeInterrupted();
-          const rows = rawRows.map((raw) => this.toOutputRow(raw));
-          for (const row of rows) {
-            this.trackRow(this.plan.rootKeyOf(row), buildRowKey(relation, row));
+    for (let attempt = 0; ; attempt++) {
+      const taken = await this.host.runner.read(async (session) => {
+        if (!this.includes(session.pgSnapshot, mustSee)) return false;
+        snapshot = session.pgSnapshot;
+        this.instance.beginSnapshotStream({
+          relation,
+          lsn: session.lsn,
+          pgSnapshot: session.pgSnapshot,
+        });
+        await session.queryBatches(
+          this.plan.fullStatement(),
+          this.host.snapshotBatchSize,
+          (rawRows) => {
+            if (this.isInvalidated) throw new JoinShapeInterrupted();
+            const rows = rawRows.map((raw) => this.toOutputRow(raw));
+            for (const row of rows) {
+              this.trackRow(this.plan.rootKeyOf(row), buildRowKey(relation, row));
+            }
+            this.checkSize();
+            this.instance.appendSnapshotRowsBatch(rows);
           }
-          this.checkSize();
-          this.instance.appendSnapshotRowsBatch(rows);
-        }
-      );
-    });
+        );
+        return true;
+      });
+      if (this.isInvalidated) throw new JoinShapeInterrupted();
+      if (taken) break;
+      await this.waitForVisibility(attempt);
+    }
 
     if (this.isInvalidated) throw new JoinShapeInterrupted();
     this.instance.finalizeSnapshotStream();
     this.startMaintaining(snapshot!);
+  }
+
+  /**
+   * Whether a query under `snapshot` sees every transaction in `mustSee`. Drops the ones it
+   * does from the list: a transaction that is visible once stays visible.
+   */
+  private includes(snapshot: PgSnapshot, mustSee: number[]): boolean {
+    this.host.confirmSnapshot(snapshot);
+    let kept = 0;
+    for (const xid of mustSee) {
+      if (!isVisibleInSnapshot(xid, snapshot)) mustSee[kept++] = xid;
+    }
+    mustSee.length = kept;
+    return kept === 0;
+  }
+
+  /** The gap between a commit being delivered and being visible is normally far under 1 ms. */
+  private waitForVisibility(attempt: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, Math.min(2 ** attempt, 250)));
   }
 
   /** Takes over from a full query: what it already contains needs no work, the rest is applied. */
@@ -279,10 +379,11 @@ export class JoinShape {
     this.initialSnapshot = snapshot;
     for (const pending of this.preInit) {
       if (this.isInSnapshot(pending.label.xid)) continue;
-      mergeMarks(this.dirty, pending.marks);
+      mergeMarks(this.dirty, pending.marks, this.host.maxAffectedRoots);
       this.dirtyLabel = pending.label;
     }
     this.preInit = [];
+    this.preInitSize = 0;
     if (marksAreEmpty(this.dirty)) {
       this.markSettled();
     } else {
@@ -302,21 +403,65 @@ export class JoinShape {
     if (!this.instance.rehydrateFromStore(relation)) {
       throw new JoinQueryError("The stored join shape is incomplete");
     }
+    // Every stored row is read once here anyway, to learn which root row it belongs to. Keeping
+    // them for the comparison saves a second read of each from the store.
     const stored = this.host.store.getAllRowStates(this.handle);
     for (const [rowKey, row] of stored) {
       this.trackRow(this.plan.rootKeyOf(row), rowKey);
     }
 
+    // As in `initialize`: what was delivered before this shape was listening is not noted, so
+    // the query has to include it.
+    const mustSee = this.host.unconfirmedXids();
+    let diff: FullDiff | Behind | null;
+    for (let attempt = 0; ; attempt++) {
+      diff = await this.diffAll(mustSee, (rowKey) => stored.get(rowKey));
+      if (diff !== BEHIND) break;
+      if (this.isInvalidated || this.stopped) throw new JoinShapeInterrupted();
+      await this.waitForVisibility(attempt);
+    }
+    if (!diff || this.isInvalidated || this.stopped) throw new JoinShapeInterrupted();
+    for (const apply of diff.tracked) apply();
+
+    if (diff.changes.length > 0) {
+      // No transaction id: the difference belongs to no single transaction, and an invented id
+      // could satisfy a client that waits for a real one. Without an id the log only accepts
+      // positions after the first snapshot, which any later reading of the WAL position is.
+      const floor = (this.host.store.getShapeMeta(this.handle)?.snapshotLsn ?? 0n) + 1n;
+      const tx: CommittedTransaction = {
+        xid: 0,
+        lsn: diff.lsn > floor ? diff.lsn : floor,
+        commitTimestampUs: BigInt(Date.now()) * 1000n,
+        changes: diff.changes,
+      };
+      this.instance.applyChanges(tx, diff.changes);
+    }
+    // The rows now reflect everything committed up to the query, which is at or past whatever
+    // position clients were told before the restart.
+    this.instance.advanceGlobalLsn(diff.lsn);
+    this.startMaintaining(diff.snapshot);
+  }
+
+  /**
+   * Runs the full query and compares every row with what is stored, read from the store row by
+   * row unless the caller has the rows at hand. Memory is bounded by the shape: the keys of its
+   * rows and the changes found, never the tables behind it.
+   * Returns null when the shape was invalidated or stopped meanwhile, and `BEHIND` without
+   * having run the query when its snapshot does not include everything in `mustSee`.
+   */
+  private async diffAll(
+    mustSee: number[],
+    storedRow: (rowKey: string) => RowData | null | undefined = (rowKey) =>
+      this.host.store.getRowState(this.handle, rowKey)
+  ): Promise<FullDiff | Behind | null> {
+    const relation = this.plan.virtualRelation;
+    const maxRows = this.host.maxRows;
     const seen = new Set<string>();
     const changes: WalChange[] = [];
-    const added: Array<{ rootKey: string; rowKey: string }> = [];
-    const maxRows = this.host.maxRows;
-    let snapshot: PgSnapshot | null = null;
-    let lsn = 0n;
+    const tracked: Array<() => void> = [];
 
-    await this.host.runner.read(async (session) => {
-      snapshot = session.pgSnapshot;
-      lsn = session.lsn;
+    const session = await this.host.runner.read(async (session) => {
+      if (!this.includes(session.pgSnapshot, mustSee)) return BEHIND;
       await session.queryBatches(
         this.plan.fullStatement(),
         this.host.snapshotBatchSize,
@@ -325,11 +470,13 @@ export class JoinShape {
           for (const raw of rawRows) {
             const row = this.toOutputRow(raw);
             const rowKey = buildRowKey(relation, row);
+            if (seen.has(rowKey)) continue;
             seen.add(rowKey);
-            const oldRow = stored.get(rowKey);
+            const oldRow = storedRow(rowKey);
             if (!oldRow) {
+              const rootKey = this.plan.rootKeyOf(row);
               changes.push({ kind: "insert", relation, newRow: row });
-              added.push({ rootKey: this.plan.rootKeyOf(row), rowKey });
+              tracked.push(() => this.trackRow(rootKey, rowKey));
             } else if (this.rowDiffers(oldRow, row)) {
               changes.push({
                 kind: "update",
@@ -344,33 +491,20 @@ export class JoinShape {
           if (maxRows > 0 && seen.size > maxRows) this.tooLarge();
         }
       );
+      return { snapshot: session.pgSnapshot, lsn: session.lsn };
     });
-    if (this.isInvalidated || this.stopped) throw new JoinShapeInterrupted();
+    if (this.isInvalidated || this.stopped) return null;
+    if (session === BEHIND) return BEHIND;
 
-    for (const [rowKey, oldRow] of stored) {
-      if (seen.has(rowKey)) continue;
-      changes.push({ kind: "delete", relation, oldRow, keyRow: null });
-      this.untrackRow(this.plan.rootKeyOf(oldRow), rowKey);
+    for (const [rootKey, rowKeys] of this.rowsByRoot) {
+      for (const rowKey of rowKeys) {
+        if (seen.has(rowKey)) continue;
+        tracked.push(() => this.untrackRow(rootKey, rowKey));
+        const oldRow = storedRow(rowKey);
+        if (oldRow) changes.push({ kind: "delete", relation, oldRow, keyRow: null });
+      }
     }
-    for (const { rootKey, rowKey } of added) this.trackRow(rootKey, rowKey);
-
-    if (changes.length > 0) {
-      // No transaction id: the difference belongs to no single transaction, and an invented id
-      // could satisfy a client that waits for a real one. Without an id the log only accepts
-      // positions after the first snapshot, which any later reading of the WAL position is.
-      const floor = (this.host.store.getShapeMeta(this.handle)?.snapshotLsn ?? 0n) + 1n;
-      const tx: CommittedTransaction = {
-        xid: 0,
-        lsn: lsn > floor ? lsn : floor,
-        commitTimestampUs: BigInt(Date.now()) * 1000n,
-        changes,
-      };
-      this.instance.applyChanges(tx, changes);
-    }
-    // The rows now reflect everything committed up to the query, which is at or past whatever
-    // position clients were told before the restart.
-    this.instance.advanceGlobalLsn(lsn);
-    this.startMaintaining(snapshot!);
+    return { changes, tracked, snapshot: session.snapshot, lsn: session.lsn };
   }
 
   private rowDiffers(oldRow: RowData, row: RowData): boolean {
@@ -407,13 +541,19 @@ export class JoinShape {
     if (this.isInvalidated || this.stopped) return;
     if (this.isInitialized && this.isInSnapshot(tx.xid)) return;
 
+    const budget = this.host.maxAffectedRoots;
     const marks = emptyMarks();
     for (const change of changes) {
-      const tableKey = `${change.relation.schema}.${change.relation.table}`;
+      const tableKey = tableKeyOf(change.relation.schema, change.relation.table);
       for (const alias of this.plan.aliases) {
         if (alias.tableKey === tableKey) {
           this.markChange(alias, change, marks);
         }
+      }
+      if (marks.size > budget) {
+        // A transaction this large is not followed row by row, see `DirtyMarks.all`.
+        markAll(marks);
+        break;
       }
     }
     if (marksAreEmpty(marks)) return;
@@ -425,9 +565,16 @@ export class JoinShape {
     };
     if (!this.isInitialized) {
       this.preInit.push({ label, marks });
+      this.preInitSize += marks.size;
+      if (this.preInitSize > budget) {
+        // Only the labels are kept: which of these transactions the first query already
+        // contains is known once it has run.
+        for (const pending of this.preInit) markAll(pending.marks);
+        this.preInitSize = 0;
+      }
       return;
     }
-    mergeMarks(this.dirty, marks);
+    mergeMarks(this.dirty, marks, budget);
     this.dirtyLabel = label;
     this.schedule();
   }
@@ -472,16 +619,11 @@ export class JoinShape {
     for (const row of [oldRow, newRow]) {
       if (!row) continue;
       if (alias.index === 0) {
-        marks.roots.add(encodeKeyTuple(alias.pkColumns.map((pk) => cellText(row[pk]))));
+        markRoot(marks, encodeKeyTuple(alias.pkColumns.map((pk) => cellText(row[pk]))));
         continue;
       }
       const version = alias.joinColumns.map((col) => cellText(row[col]));
-      let versions = marks.probes.get(alias.index);
-      if (!versions) {
-        versions = new Map();
-        marks.probes.set(alias.index, versions);
-      }
-      versions.set(encodeKeyTuple(version), version);
+      markProbe(marks, alias.index, encodeKeyTuple(version), version);
     }
   }
 
@@ -525,6 +667,7 @@ export class JoinShape {
     for (const waiter of this.settleWaiters.splice(0)) waiter.reject(error);
     this.dirty = emptyMarks();
     this.preInit = [];
+    this.preInitSize = 0;
   }
 
   /**
@@ -548,11 +691,14 @@ export class JoinShape {
         const marks = this.dirty;
         const label = this.dirtyLabel!;
         this.dirty = emptyMarks();
+        // Everything these marks stand for has been delivered by now, so it is in this list
+        // unless a query has already been seen to include it.
+        const mustSee = this.host.unconfirmedXids();
 
         let attempt = 0;
         for (;;) {
           try {
-            await this.refresh(marks, label);
+            await this.refresh(marks, label, mustSee);
             break;
           } catch (err) {
             if (this.isInvalidated || this.stopped) return;
@@ -578,54 +724,110 @@ export class JoinShape {
     if (!this.isInvalidated && !this.stopped) this.markSettled();
   }
 
-  private async refresh(marks: DirtyMarks, label: TxLabel): Promise<void> {
+  private async refresh(marks: DirtyMarks, label: TxLabel, mustSee: number[]): Promise<void> {
+    let diff: RowDiff | Behind | null;
+    for (let attempt = 0; ; attempt++) {
+      diff = marks.all ? null : await this.diffRoots(marks, mustSee);
+      if (this.isInvalidated || this.stopped) return;
+      // Too much changed to follow row by row: one full query settles it.
+      if (!diff) diff = await this.diffAll(mustSee);
+      if (!diff || this.isInvalidated || this.stopped) return;
+      if (diff !== BEHIND) break;
+      // The queries would not have seen what they are run for. Nothing was read. Try again
+      // with a new snapshot.
+      await this.waitForVisibility(attempt);
+      if (this.isInvalidated || this.stopped) return;
+    }
+
+    for (const apply of diff.tracked) apply();
+    if (diff.changes.length === 0) return;
+    this.checkSize();
+
+    const tx: CommittedTransaction = {
+      xid: label.xid > 0 ? label.xid : this.nextSyntheticXid(),
+      lsn: label.lsn,
+      commitTimestampUs: label.commitTimestampUs,
+      changes: diff.changes,
+    };
+    this.instance.applyChanges(tx, diff.changes);
+
+    const threshold = this.host.autoCompactThreshold;
+    if (
+      threshold > 0 &&
+      this.instance.totalEntryCount >
+        Math.max(threshold, 2 * this.rowCount + this.host.autoCompactKeepTail)
+    ) {
+      this.instance.compact({ keepTailCount: this.host.autoCompactKeepTail });
+    }
+  }
+
+  /**
+   * Finds the root rows the marks affect, runs the query for just those and compares the result
+   * with what is stored for them. Returns null when more than `maxAffectedRoots` root rows are
+   * affected: a table joined to most of the root table can match millions of root rows that the
+   * WHERE clause then drops, and none of that may be held here. Returns `BEHIND` without having
+   * run a query when the snapshot does not include everything in `mustSee`.
+   */
+  private async diffRoots(marks: DirtyMarks, mustSee: number[]): Promise<RowDiff | Behind | null> {
     const relation = this.plan.virtualRelation;
     const roots = new Set(marks.roots);
     const fresh = new Map<string, { row: RowData; rootKey: string }>();
     const batchSize = this.host.snapshotBatchSize;
     const maxRows = this.host.maxRows;
+    const budget = this.host.maxAffectedRoots;
 
-    await this.host.runner.read(async (session) => {
-      for (const [aliasIndex, versions] of marks.probes) {
-        const statements = this.plan.probeStatements(
-          aliasIndex,
-          Array.from(versions.values())
+    try {
+      const ran = await this.host.runner.read(async (session) => {
+        if (!this.includes(session.pgSnapshot, mustSee)) return false;
+        for (const [aliasIndex, versions] of marks.probes) {
+          const statements = this.plan.probeStatements(
+            aliasIndex,
+            Array.from(versions.values())
+          );
+          for (const statement of statements) {
+            await session.queryBatches(statement, batchSize, (rawRows) => {
+              for (const raw of rawRows) {
+                const tuple: Array<string | null> = [];
+                for (let i = 0; i < this.plan.rootKeyOutputs.length; i++) {
+                  tuple.push(raw[`r${i}`] ?? null);
+                }
+                roots.add(encodeKeyTuple(this.normalizeRootTuple(tuple)));
+              }
+              if (roots.size > budget) throw new TooManyAffectedRoots();
+            });
+          }
+        }
+
+        if (roots.size === 0) return true;
+        const statements = this.plan.rootStatements(
+          Array.from(roots, (encoded) => decodeKeyTuple(encoded))
         );
         for (const statement of statements) {
           await session.queryBatches(statement, batchSize, (rawRows) => {
             for (const raw of rawRows) {
-              const tuple: Array<string | null> = [];
-              for (let i = 0; i < this.plan.rootKeyOutputs.length; i++) {
-                tuple.push(raw[`r${i}`] ?? null);
-              }
-              roots.add(encodeKeyTuple(this.normalizeRootTuple(tuple)));
+              const row = this.toOutputRow(raw);
+              fresh.set(buildRowKey(relation, row), {
+                row,
+                rootKey: this.plan.rootKeyOf(row),
+              });
             }
+            // The fresh rows replace what is stored for these roots, so the shape will hold at
+            // least this many. Stop reading as soon as that is over the limit, before a runaway
+            // fan-out is held in memory.
+            if (maxRows > 0 && fresh.size > maxRows) this.tooLarge();
           });
         }
-      }
+        return true;
+      });
+      if (!ran) return BEHIND;
+    } catch (err) {
+      if (err instanceof TooManyAffectedRoots) return null;
+      throw err;
+    }
 
-      if (roots.size === 0) return;
-      const statements = this.plan.rootStatements(
-        Array.from(roots, (encoded) => decodeKeyTuple(encoded))
-      );
-      for (const statement of statements) {
-        await session.queryBatches(statement, batchSize, (rawRows) => {
-          for (const raw of rawRows) {
-            const row = this.toOutputRow(raw);
-            fresh.set(buildRowKey(relation, row), {
-              row,
-              rootKey: this.plan.rootKeyOf(row),
-            });
-          }
-          // The fresh rows replace what is stored for these roots, so the shape will hold at
-          // least this many. Stop reading as soon as that is over the limit, before a runaway
-          // fan-out is held in memory.
-          if (maxRows > 0 && fresh.size > maxRows) this.tooLarge();
-        });
-      }
-    });
-
-    if (this.isInvalidated || this.stopped || roots.size === 0) return;
+    const changes: WalChange[] = [];
+    const tracked: Array<() => void> = [];
+    if (this.isInvalidated || this.stopped || roots.size === 0) return { changes, tracked };
 
     // Root keys from the WAL and from query results are both Postgres text output under the same
     // session settings, so they match. Should a fresh row still come back under a root key spelled
@@ -633,9 +835,7 @@ export class JoinShape {
     for (const { rootKey } of fresh.values()) roots.add(rootKey);
 
     // Diff the fresh rows of the affected roots against what is stored for them.
-    const changes: WalChange[] = [];
     const store = this.host.store;
-    const tracked: Array<() => void> = [];
 
     for (const rootKey of roots) {
       const existing = this.rowsByRoot.get(rootKey);
@@ -667,27 +867,7 @@ export class JoinShape {
         });
       }
     }
-
-    for (const apply of tracked) apply();
-    if (changes.length === 0) return;
-    this.checkSize();
-
-    const tx: CommittedTransaction = {
-      xid: label.xid > 0 ? label.xid : this.nextSyntheticXid(),
-      lsn: label.lsn,
-      commitTimestampUs: label.commitTimestampUs,
-      changes,
-    };
-    this.instance.applyChanges(tx, changes);
-
-    const threshold = this.host.autoCompactThreshold;
-    if (
-      threshold > 0 &&
-      this.instance.totalEntryCount >
-        Math.max(threshold, 2 * this.rowCount + this.host.autoCompactKeepTail)
-    ) {
-      this.instance.compact({ keepTailCount: this.host.autoCompactKeepTail });
-    }
+    return { changes, tracked };
   }
 
   /** Probe results come back in wire form. Booleans need the same text form the rows use. */

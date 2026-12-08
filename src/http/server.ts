@@ -33,6 +33,11 @@ export interface ExperimentalJoinsConfig {
   maxShapes?: number;
   /** Upper bound on the rows of one join shape. Default 1,000,000. */
   maxRowsPerShape?: number;
+  /**
+   * Changed rows and affected root rows a join shape follows one by one before it falls back to
+   * comparing against one full run of its query. Default 50,000.
+   */
+  maxAffectedRoots?: number;
   /** Postgres connections used for join queries. Default 2. */
   maxConnections?: number;
   /** Statement timeout for join queries. Default 120000. */
@@ -209,6 +214,7 @@ export async function startElectricServer(
           autoCompactKeepTail: config.autoCompactKeepTail,
           maxShapes: joinsConfig.maxShapes,
           maxRowsPerShape: joinsConfig.maxRowsPerShape,
+          maxAffectedRoots: joinsConfig.maxAffectedRoots,
           onShapeError: config.onShapeError,
         })
       : undefined;
