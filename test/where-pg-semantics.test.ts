@@ -12,6 +12,13 @@ import { startElectricServer, type RunningElectricServer } from "../src/http/ser
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import type { PgCollationInfo, RelationInfo, RowData } from "../src/types.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
+import {
+  buildMoveOutPatterns,
+  compileSubqueryPlan,
+  computeRowSubqueryMetadata,
+  doesTagMatchPattern,
+  makeSubqueryValueHash,
+} from "../src/engine/subquery-tags.ts";
 import { PgNumeric, compareCodePoints, formatPgFloat } from "../src/where/numeric.ts";
 import { toFloatValue } from "../src/where/typing.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -648,8 +655,15 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     assert.equal(withParam.status, 400);
     const body = (await withParam.json()) as { errors: { where: string[] } };
     assert.match(body.errors.where[0]!, /numeric constant "1e100000" is out of range/);
+    // the elements of an array constant read as numerics have the same limit (sixteenth review)
+    for (const where of ["n = ANY('{1e1001}')", "n = ANY('{1, 1e1001}'::numeric[])"]) {
+      const res = await request(where);
+      assert.equal(res.status, 400, where);
+      const errors = ((await res.json()) as { errors: { where: string[] } }).errors.where;
+      assert.match(errors[0]!, /numeric constant "1e1001" is out of range/);
+    }
     // the largest supported exponent, and the same text on a text column, are served
-    for (const where of ["n < 1e1000", "c = '1e100000'"]) {
+    for (const where of ["n < 1e1000", "c = '1e100000'", "n = ANY('{1e1000}')", "c = ANY('{1e1001}')"]) {
       const res = await request(where);
       assert.equal(res.status, 200, where);
       await res.arrayBuffer();
@@ -725,6 +739,58 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
       ids.push(...body.filter((m) => m.value).map((m) => m.value!.id));
     }
     assert.deepEqual(ids, ["2"]);
+  });
+
+  it("moves a row out when the dependency value it equals is printed differently (sixteenth review)", async () => {
+    await admin.query(`CREATE TABLE "${schema}".fees (id int PRIMARY KEY, x numeric)`);
+    await admin.query(`CREATE TABLE "${schema}".bills (id int PRIMARY KEY, n numeric)`);
+    await admin.query(`INSERT INTO "${schema}".fees VALUES (1, 1.50), (2, 1.5)`);
+    const url = `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.bills`)}&where=${encodeURIComponent(
+      `n IN (SELECT x FROM "${schema}".fees)`
+    )}`;
+    const first = await fetch(`${url}&offset=-1`);
+    assert.equal(first.status, 200, await first.clone().text());
+    await first.arrayBuffer();
+    const handle = first.headers.get("electric-handle")!;
+    let offset = first.headers.get("electric-offset")!;
+    type Msg = {
+      value?: { id: string };
+      headers: { tags?: string[]; event?: string; patterns?: Array<{ pos: number; value: string }> };
+    };
+    const poll = async (until: (m: Msg) => boolean, ms = 10_000): Promise<Msg[]> => {
+      const seen: Msg[] = [];
+      const deadline = Date.now() + ms;
+      while (!seen.some(until) && Date.now() < deadline) {
+        const res = await fetch(`${url}&handle=${handle}&offset=${offset}&live=true`);
+        assert.ok(res.status === 200 || res.status === 204, `status ${res.status}`);
+        offset = res.headers.get("electric-offset") ?? offset;
+        if (res.status === 200) seen.push(...((await res.json()) as Msg[]));
+      }
+      return seen;
+    };
+    // 1.500 equals both dependency values, which print as 1.50 and 1.5.
+    await admin.query(`INSERT INTO "${schema}".bills VALUES (1, 1.500)`);
+    const inserted = (await poll((m) => m.value?.id === "1")).find((m) => m.value?.id === "1");
+    assert.ok(inserted, "the row is delivered");
+    const tags = inserted.headers.tags ?? [];
+    assert.equal(tags.length, 1);
+    // One of the two equal dependency values goes: the row still matches, nothing moves out.
+    await admin.query(`DELETE FROM "${schema}".fees WHERE id = 1`);
+    await admin.query(`INSERT INTO "${schema}".bills VALUES (2, 7)`); // a marker that is filtered out
+    const quiet = await poll((m) => m.headers.event === "move-out", 1_500);
+    assert.deepEqual(quiet.filter((m) => m.headers.event === "move-out"), []);
+    // The last one goes: the move-out pattern must be the tag the row was given.
+    await admin.query(`DELETE FROM "${schema}".fees WHERE id = 2`);
+    const moved = (await poll((m) => m.headers.event === "move-out")).find((m) => m.headers.event === "move-out");
+    assert.ok(moved, "a move-out is delivered");
+    assert.ok(
+      moved.headers.patterns!.some((p) => tags[0]!.split("|")[p.pos] === p.value),
+      `no pattern ${JSON.stringify(moved.headers.patterns)} matches the row's tag ${tags[0]}`
+    );
+    const [left] = await admin.query(
+      `SELECT id FROM "${schema}".bills WHERE n IN (SELECT x FROM "${schema}".fees)`
+    );
+    assert.deepEqual(left!.rows, []);
   });
 
   it("delivers inserts for equality on a domain over numeric and on an enum (tenth review)", async () => {
@@ -1040,5 +1106,251 @@ describe("WHERE evaluator: fourteenth review of #27", () => {
     assert.equal(toFloatValue("3.4028235e38", true), 3.4028234663852886e38);
     assert.equal(toFloatValue("Infinity", true), Infinity);
     assert.ok(Number.isNaN(toFloatValue("NaN", true)));
+  });
+});
+
+describe("WHERE evaluator: sixteenth review of #27", () => {
+  it("move-out patterns are made from the key the rows were tagged with", () => {
+    const STACK = "stack";
+    const HANDLE = "dep-handle";
+    const setup = (where: string, types: string[]) => {
+      const filter = compileWhereClause(where);
+      filter.subqueries[0]!.columnTypes = types;
+      const plan = compileSubqueryPlan(filter.ast, STACK);
+      const tagOf = (row: RowData, keys: string[]): string | undefined =>
+        computeRowSubqueryMetadata({
+          plan,
+          row: { id: "1", ...row },
+          relation: rel,
+          subqueryValues: new Map([[0, new Set(keys)]]),
+          depHandles: new Map([[0, HANDLE]]),
+        }).tags[0];
+      const patterns = (removed: string[], remaining: string[]) =>
+        buildMoveOutPatterns({
+          plan,
+          dependencyIndex: 0,
+          depHandle: HANDLE,
+          removedNamespacedValues: removed,
+          relation: rel,
+          remainingNamespacedValues: new Set(remaining),
+        });
+      return { tagOf, patterns };
+    };
+    const movesOut = (
+      where: string,
+      types: string[],
+      row: RowData,
+      depKey: string
+    ): boolean => {
+      const { tagOf, patterns } = setup(where, types);
+      const tag = tagOf(row, [depKey]);
+      assert.ok(tag, `${where}: the row is tagged`);
+      return patterns([depKey], []).some((p) => doesTagMatchPattern(tag, p));
+    };
+
+    // numeric: 1.5 and 1.50 are one value
+    assert.equal(movesOut("n IN (SELECT x FROM child)", ["numeric"], { n: "1.5" }, "v:1.50"), true);
+    assert.equal(movesOut("n IN (SELECT x FROM child)", ["numeric"], { n: "1.500" }, "v:1.5"), true);
+    assert.equal(movesOut("i IN (SELECT x FROM child)", ["numeric"], { i: "1" }, "v:1.0"), true);
+    // a real next to a float8 is compared as the float8 it widens to
+    assert.equal(
+      movesOut("r IN (SELECT x FROM child)", ["float8"], { r: "1e-05" }, "v:9.999999747378752e-06"),
+      true
+    );
+    assert.equal(movesOut("f IN (SELECT x FROM child)", ["float8"], { f: "0" }, "v:-0"), true);
+    assert.equal(
+      movesOut("f IN (SELECT x FROM child)", ["int8"], { f: "9.007199254740992e+15" }, "v:9007199254740993"),
+      true
+    );
+    // a cast on the SELECT target is applied to the dependency value first
+    assert.equal(
+      movesOut("f IN (SELECT x::float8 FROM child)", ["float4"], { f: "9.999999747378752e-06" }, "v:1e-05"),
+      true
+    );
+    assert.equal(movesOut("i IN (SELECT x::int FROM child)", ["numeric"], { i: "2" }, "v:1.5"), true);
+    // composite keys, with one number column
+    assert.equal(
+      movesOut("(i, n) IN (SELECT x, y FROM child)", ["int4", "numeric"], { i: "1", n: "1.5" }, '["v:1","v:1.50"]'),
+      true
+    );
+    assert.equal(
+      movesOut("(t, n) IN (SELECT x, y FROM child)", ["text", "numeric"], { t: "a", n: "2" }, '["v:a","v:2.00"]'),
+      true
+    );
+
+    // Two dependency values that are equal: the row stays until the last one is gone.
+    const both = setup("n IN (SELECT x FROM child)", ["numeric"]);
+    const tag = both.tagOf({ n: "1.500" }, ["v:1.5", "v:1.50"])!;
+    assert.deepEqual(both.patterns(["v:1.50"], ["v:1.5"]), []);
+    assert.deepEqual(both.patterns(["v:1.5"], ["v:1.50"]), []);
+    assert.equal(both.patterns(["v:1.5"], ["v:2"]).some((p) => doesTagMatchPattern(tag, p)), true);
+    assert.equal(both.patterns(["v:1.5", "v:1.50"], []).some((p) => doesTagMatchPattern(tag, p)), true);
+    // a different value does not move the row out
+    assert.equal(both.patterns(["v:2.50"], ["v:1.5"]).some((p) => doesTagMatchPattern(tag, p)), false);
+    // rows tagged before tags had this form (by the dependency's own text) are still found
+    assert.ok(
+      both.patterns(["v:1.50"], []).some((p) => p.value === makeSubqueryValueHash(STACK, HANDLE, "v:1.50"))
+    );
+
+    // Keys compared by their text are tagged and moved out as before.
+    for (const [where, types, row, key] of [
+      ["t IN (SELECT x FROM child)", ["text"], { t: "1.50" }, "v:1.50"],
+      ["i IN (SELECT x FROM child)", ["int4"], { i: "7" }, "v:7"],
+      ["b IN (SELECT x FROM child)", ["int8"], { b: "9007199254740993" }, "v:9007199254740993"],
+      ["(i, t) IN (SELECT x, y FROM child)", ["int4", "text"], { i: "7", t: "a" }, '["v:7","v:a"]'],
+    ] as Array<[string, string[], RowData, string]>) {
+      const s = setup(where, types);
+      const hash = makeSubqueryValueHash(STACK, HANDLE, key);
+      assert.equal(s.tagOf(row, [key]), hash, where);
+      assert.deepEqual(s.patterns([key], []), [{ pos: 0, value: hash }], where);
+    }
+    // and so is a shape whose dependency column types are not known yet
+    const untyped = compileWhereClause("n IN (SELECT x FROM child)");
+    const untypedPlan = compileSubqueryPlan(untyped.ast, STACK);
+    assert.deepEqual(
+      buildMoveOutPatterns({
+        plan: untypedPlan,
+        dependencyIndex: 0,
+        depHandle: HANDLE,
+        removedNamespacedValues: ["v:1.50"],
+      }),
+      [{ pos: 0, value: makeSubqueryValueHash(STACK, HANDLE, "v:1.50") }]
+    );
+  });
+
+  it("a numeric array constant with an exponent beyond the supported range is refused", () => {
+    const withArrays: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "ns", typeOid: 1231, typeName: "numeric", typeMod: -1, isKey: false, dimensions: 1 },
+        { name: "fs", typeOid: 1022, typeName: "float8", typeMod: -1, isKey: false, dimensions: 1 },
+        { name: "tags", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
+      ],
+    };
+    const problems = (where: string, params?: Record<string, string>) =>
+      compileWhereClause(where, params).collationProblems(withArrays);
+    for (const [where, params] of [
+      ["n = ANY('{1e1001}'::numeric[])"],
+      ["n = ANY('{1e1001}')"],
+      ["n = ANY('{1, \"1e1001\"}'::decimal[])"],
+      ["n = ANY($1::numeric[])", { "1": "{1e1001}" }],
+      ["n = ALL($1)", { "1": "{1, 1e-1001}" }],
+      ["ns = '{1e1001}'"],
+      ["ns = $1", { "1": "{1e1001}" }],
+      ["ns @> '{{1},{1e1001}}'"],
+      ["ns && '{1e1001}'"],
+      ["ns IN ('{1}', '{1e1001}')"],
+      ["ns BETWEEN '{1}' AND '{1e1001}'"],
+      ["ns IS DISTINCT FROM '{1e1001}'"],
+      ["ns || '{1e1001}' = ns"],
+      ["coalesce(ns, '{1e1001}') = ns"],
+      ["(ns, i) = ('{1e1001}', 1)"],
+      ["(ns, i) IN (('{1e1001}', 1))"],
+      ["ns = ARRAY['1e1001']::numeric[]"],
+    ] as Array<[string, Record<string, string>?]>) {
+      const found = problems(where, params);
+      assert.equal(found.length, 1, where);
+      assert.match(found[0]!, /numeric constant "1e-?1001" is out of range/, where);
+    }
+    // In range, not numeric, or not an array of numbers: served.
+    for (const where of [
+      "n = ANY('{1e1000, 2e-1000}')",
+      "ns = '{1e1000}'",
+      "f = ANY('{1e300}')",
+      "fs = '{1e300}'",
+      "t = ANY('{1e1001}')",
+      "tags && '{1e1001}'",
+      "tags = '{1e1001}'::text[]",
+    ]) {
+      assert.deepEqual(problems(where), [], where);
+    }
+    const big = `1${"0".repeat(1000)}`;
+    assert.equal(matches("n = ANY('{1e1000}')", { n: big }, undefined, withArrays), true);
+    assert.equal(matches("ns = '{1e1000}'", { ns: `{${big}}` }, undefined, withArrays), true);
+    // The array is read for every row, so its exponents count toward the total of the clause.
+    const many = Array.from({ length: 5 }, (_, i) => `${i + 1}e1000`).join(",");
+    assert.match(problems(`n = ANY('{${many}}')`)[0]!, /add up to 5000/);
+    assert.deepEqual(problems(`t = ANY('{${many}}')`), []);
+    assert.deepEqual(problems("n = ANY('{1e1000,2e1000,3e1000,4e1000}')"), []);
+  });
+
+  it("a JSON null is a value, not SQL NULL", () => {
+    const withJson: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "j", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+        { name: "js", typeOid: 3807, typeName: "jsonb", typeMod: -1, isKey: false, dimensions: 1 },
+      ],
+    };
+    const m = (where: string, row: RowData) => matches(where, row, undefined, withJson);
+    const N = { j: "null", i: "1" };
+    // Expected values are what Postgres 16 returns (unknown counts as not selected).
+    for (const [where, expected] of [
+      ["(j, i) = ('null'::jsonb, 1)", true],
+      ["(j, i) <> ('null'::jsonb, 1)", false],
+      ["(j, i) IN (('1'::jsonb, 1), ('null'::jsonb, 1))", true],
+      ["(j, i) NOT IN (('null'::jsonb, 1))", false],
+      ["(j, i) IS NOT DISTINCT FROM ('null'::jsonb, 1)", true],
+      ["(j, i) IS DISTINCT FROM ('null'::jsonb, 1)", false],
+      ["(j, i) < ('1'::jsonb, 1)", true],
+      ["(j, i) <= ('null'::jsonb, 1)", true],
+      ["j = 'null'::jsonb", true],
+      ["j <> 'null'::jsonb", false],
+      ["j IS NULL", false],
+      ["j IS NOT NULL", true],
+      ["j IN ('1'::jsonb, 'null'::jsonb)", true],
+      ["j NOT IN ('1'::jsonb)", true],
+      ["j <> '1'::jsonb", true],
+      ["j = '{}'::jsonb", false],
+      ["j = '[]'::jsonb", false],
+      ["j IS DISTINCT FROM '1'::jsonb", true],
+      ["j IS NOT DISTINCT FROM 'null'::jsonb", true],
+      ["j BETWEEN 'null'::jsonb AND '1'::jsonb", true],
+      ["nullif(j, 'null'::jsonb) IS NULL", true],
+      ["nullif(j, '1'::jsonb) IS NULL", false],
+      ["coalesce(j, '1'::jsonb) = 'null'::jsonb", true],
+      ["j::text = 'null'", true],
+      ["j::text || 'x' = 'nullx'", true],
+      // jsonb orders null before everything except an empty array
+      ["j < '1'::jsonb", true],
+      ["j < '\"a\"'::jsonb", true],
+      ["j < 'false'::jsonb", true],
+      ["j < '{}'::jsonb", true],
+      ["j < '[1]'::jsonb", true],
+      ["j < '[]'::jsonb", false],
+      ["j > '[]'::jsonb", true],
+      // containment
+      ["j @> 'null'::jsonb", true],
+      ["j <@ '[1, null]'::jsonb", true],
+      ["j @> '[null]'::jsonb", false],
+      ["'[null]'::jsonb @> j", true],
+      ["'[1]'::jsonb @> j", false],
+      ["'[[null]]'::jsonb @> j", false],
+      ["'{\"a\":1}'::jsonb @> j", false],
+      ["j @> '{}'::jsonb", false],
+    ] as Array<[string, boolean]>) {
+      assert.equal(m(where, N), expected, where);
+    }
+    // SQL NULL is still NULL
+    assert.equal(m("j IS NULL", { j: null }), true);
+    assert.equal(m("j = 'null'::jsonb", { j: null }), false);
+    assert.equal(m("(j, i) = ('null'::jsonb, 1)", { j: null, i: "1" }), false);
+    assert.equal(m("(j, i) IS NOT DISTINCT FROM ('null'::jsonb, 1)", { j: null, i: "1" }), false);
+    assert.equal(m("coalesce(j, 'null'::jsonb) = 'null'::jsonb", { j: null }), true);
+    // and other JSON values are not a JSON null
+    assert.equal(m("j = 'null'::jsonb", { j: "[null]" }), false);
+    assert.equal(m("j = 'null'::jsonb", { j: '"null"' }), false);
+    assert.equal(m("j = 'null'::jsonb", { j: "0" }), false);
+    assert.equal(m("j = 'null'::jsonb", { j: "false" }), false);
+    assert.equal(m("j = '[null]'::jsonb", { j: "[null]" }), true);
+    assert.equal(m(`j @> '{"a": null}'::jsonb`, { j: '{"a": null, "b": 1}' }), true);
+    // elements of a jsonb[]: a JSON null element is not a NULL element
+    assert.equal(m("js @> ARRAY['null'::jsonb]", { js: '{"null"}' }), true);
+    assert.equal(m("js = ARRAY['null'::jsonb]", { js: '{"null"}' }), true);
+    assert.equal(m("js = ARRAY['null'::jsonb]", { js: "{NULL}" }), false);
+    assert.equal(m("'null'::jsonb = ANY(js)", { js: '{"null","1"}' }), true);
+    assert.equal(m("'null'::jsonb = ANY(js)", { js: '{NULL,"1"}' }), false);
   });
 });

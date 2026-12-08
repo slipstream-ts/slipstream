@@ -1014,6 +1014,8 @@ export class ShapeInstance {
         dependencyIndex,
         depHandle,
         removedNamespacedValues: changedValues,
+        relation: this.relation,
+        remainingNamespacedValues: this.subqueryValues.get(dependencyIndex),
       });
 
       if (patterns.length > 0) {

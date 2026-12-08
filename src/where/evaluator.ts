@@ -3,7 +3,7 @@
  * subquery membership evaluator, and O(1) conjunctive equality extractor for Shape routing.
  */
 
-import { coerceTypedValue, parsePgArrayLiteral } from "../pg/oids.ts";
+import { JSON_NULL, coerceTypedValue, parsePgArrayLiteral } from "../pg/oids.ts";
 import type { RelationColumn, RelationInfo, RowData } from "../types.ts";
 import { PgNumeric, asciiLower, compareCodePoints, compareFloat } from "./numeric.ts";
 import {
@@ -121,12 +121,7 @@ function subqueryKeyMatches(
   colMap: Map<string, RelationColumn> | undefined,
   subquery?: SubquerySpec
 ): boolean {
-  const exprTypes = nodes.map((node) => nodeInfo(node, colMap).type);
-  // A cast whose target was not recorded can't be followed: match by text forms below.
-  const castsKnown = !subquery?.hasCasts || subquery.columnCasts !== undefined;
-  const plans = castsKnown
-    ? subqueryKeyPlans(exprTypes, subquery?.columnTypes, subquery?.columnCasts, PG_CAST_ALIASES)
-    : undefined;
+  const { exprTypes, plans } = subqueryTypedPlans(nodes, colMap, subquery);
   if (plans) return typedSubqueryKeyMatches(set, vals, exprTypes, plans);
   if (set.has(encodeSubqueryTupleKey(vals))) return true;
   const options = vals.map((v, i) => subqueryKeyForms(v, nodes[i]!, colMap));
@@ -146,6 +141,116 @@ function subqueryKeyMatches(
   return search(0);
 }
 
+/** The key plans of `nodes IN (SELECT ...)`, when its two sides can be compared by type. */
+function subqueryTypedPlans(
+  nodes: WhereAst[],
+  colMap: Map<string, RelationColumn> | undefined,
+  subquery: SubquerySpec | undefined
+): { exprTypes: SqlType[]; plans: SubqueryKeyPlan[] | undefined } {
+  const exprTypes = nodes.map((node) => nodeInfo(node, colMap).type);
+  // A cast whose target was not recorded can't be followed: match by text forms.
+  const castsKnown = !subquery?.hasCasts || subquery.columnCasts !== undefined;
+  const plans = castsKnown
+    ? subqueryKeyPlans(exprTypes, subquery?.columnTypes, subquery?.columnCasts, PG_CAST_ALIASES)
+    : undefined;
+  return { exprTypes, plans };
+}
+
+/** Whether `plans` change any key: without a number domain the raw texts are compared. */
+function plansNormalize(plans: SubqueryKeyPlan[] | undefined): plans is SubqueryKeyPlan[] {
+  return plans !== undefined && plans.some((p) => p.domain !== undefined);
+}
+
+/** The key of this side's values in the comparison domains of `plans`. */
+function typedSubqueryRowKey(vals: unknown[], exprTypes: SqlType[], plans: SubqueryKeyPlan[]): string {
+  const parts = vals.map((v, i) => {
+    const plan = plans[i]!;
+    if (plan.domain === undefined) return namespaceSubqueryScalar(v);
+    // An untyped value takes the type it is compared with.
+    const from = exprTypes[i] === "unknown" ? plan.castType ?? plan.colType : exprTypes[i]!;
+    const key = subqueryNumberKey(plan.domain, v, from);
+    return key === null ? namespaceSubqueryScalar(v) : `v:${key}`;
+  });
+  return parts.length === 1 ? parts[0]! : JSON.stringify(parts);
+}
+
+/** A dependency key (raw column text) in the comparison domains of `plans`. */
+function normalizeDependencyKey(key: string, plans: SubqueryKeyPlan[]): string {
+  const normalize = (part: unknown, i: number): unknown => {
+    const plan = plans[i]!;
+    if (plan.domain === undefined || typeof part !== "string" || !part.startsWith("v:")) return part;
+    const typed = subqueryDependencyKey(plan, part.slice(2));
+    return typed === null ? part : `v:${typed}`;
+  };
+  if (plans.length === 1) return normalize(key, 0) as string;
+  let parts: unknown;
+  try {
+    parts = JSON.parse(key);
+  } catch {
+    parts = null;
+  }
+  return Array.isArray(parts) && parts.length === plans.length
+    ? JSON.stringify(parts.map(normalize))
+    : key;
+}
+
+type InSubqueryAst = Extract<WhereAst, { kind: "in_subquery" }>;
+
+function inSubqueryNodes(ast: InSubqueryAst): WhereAst[] {
+  return ast.expr.kind === "row_tuple" ? ast.expr.elements : [ast.expr];
+}
+
+/**
+ * The key a row's move tag is made from for `expr IN (SELECT ...)`. A row is in the shape when
+ * its value equals a dependency value in the type Postgres compares them in (numeric 1.5
+ * equals 1.50, a real is widened next to a float8), so the tag has to be made from that
+ * common form too: the move-out for the dependency value must find the row's tag
+ * (see `subqueryMoveOutKeys`). Null when a value is NULL (no tag); undefined when the two
+ * sides are compared by their raw text, where the tag is made from the row's own text.
+ */
+export function subqueryRowTagKey(
+  ast: InSubqueryAst,
+  row: RowData,
+  params: Record<string, unknown> | undefined,
+  relation: RelationInfo | undefined
+): string | null | undefined {
+  const colMap = relation ? buildColumnMap(relation) : undefined;
+  const nodes = inSubqueryNodes(ast);
+  const { exprTypes, plans } = subqueryTypedPlans(nodes, colMap, ast.subquery);
+  if (!plansNormalize(plans)) return undefined;
+  const vals = nodes.map((node) => evalExpr(node, row, params, colMap));
+  if (vals.some((v) => v === null || v === undefined)) return null;
+  return typedSubqueryRowKey(vals, exprTypes, plans);
+}
+
+/**
+ * The keys to send move-out patterns for when the dependency values `removed` (raw keys) are
+ * gone and `remaining` is what the dependency holds now. With typed matching a key is the
+ * common form of `subqueryRowTagKey`, and it is only moved out when no remaining dependency
+ * value has the same form: with 1.5 and 1.50 in the dependency, removing 1.50 moves nothing
+ * out. The raw key is kept as well when it differs, for rows tagged before tags had this
+ * form.
+ */
+export function subqueryMoveOutKeys(
+  ast: InSubqueryAst,
+  relation: RelationInfo | undefined,
+  removed: Iterable<string>,
+  remaining: ReadonlySet<string> | undefined
+): string[] {
+  const colMap = relation ? buildColumnMap(relation) : undefined;
+  const { plans } = subqueryTypedPlans(inSubqueryNodes(ast), colMap, ast.subquery);
+  if (!plansNormalize(plans)) return [...removed];
+  const remainingKeys = remaining && remaining.size > 0 ? normalizedKeySet(remaining, plans) : undefined;
+  const out = new Set<string>();
+  for (const raw of removed) {
+    const key = normalizeDependencyKey(raw, plans);
+    if (remainingKeys?.has(key)) continue;
+    out.add(key);
+    out.add(raw);
+  }
+  return [...out];
+}
+
 /**
  * Membership with the dependency column types known: both sides are brought to the type
  * Postgres compares them in. A real 1e-05 is not the float8 1e-05 although both print the
@@ -158,17 +263,8 @@ function typedSubqueryKeyMatches(
   exprTypes: SqlType[],
   plans: SubqueryKeyPlan[]
 ): boolean {
-  if (plans.every((p) => p.domain === undefined)) return set.has(encodeSubqueryTupleKey(vals));
-  const parts = vals.map((v, i) => {
-    const plan = plans[i]!;
-    if (plan.domain === undefined) return namespaceSubqueryScalar(v);
-    // An untyped value takes the type it is compared with.
-    const from = exprTypes[i] === "unknown" ? plan.castType ?? plan.colType : exprTypes[i]!;
-    const key = subqueryNumberKey(plan.domain, v, from);
-    return key === null ? namespaceSubqueryScalar(v) : `v:${key}`;
-  });
-  const key = parts.length === 1 ? parts[0]! : JSON.stringify(parts);
-  return normalizedKeySet(set, plans).has(key);
+  if (!plansNormalize(plans)) return set.has(encodeSubqueryTupleKey(vals));
+  return normalizedKeySet(set, plans).has(typedSubqueryRowKey(vals, exprTypes, plans));
 }
 
 const normalizedKeySets = new WeakMap<
@@ -191,30 +287,8 @@ function normalizedKeySet(set: ReadonlySet<string>, plans: SubqueryKeyPlan[]): S
   }
   const cached = bySignature.get(signature);
   if (cached && cached.size === set.size) return cached.keys;
-  const normalize = (part: unknown, i: number): unknown => {
-    const plan = plans[i]!;
-    if (plan.domain === undefined || typeof part !== "string" || !part.startsWith("v:")) return part;
-    const key = subqueryDependencyKey(plan, part.slice(2));
-    return key === null ? part : `v:${key}`;
-  };
   const keys = new Set<string>();
-  for (const key of set) {
-    if (plans.length === 1) {
-      keys.add(normalize(key, 0) as string);
-      continue;
-    }
-    let parts: unknown;
-    try {
-      parts = JSON.parse(key);
-    } catch {
-      parts = null;
-    }
-    keys.add(
-      Array.isArray(parts) && parts.length === plans.length
-        ? JSON.stringify(parts.map(normalize))
-        : key
-    );
-  }
+  for (const key of set) keys.add(normalizeDependencyKey(key, plans));
   bySignature.set(signature, { size: set.size, keys });
   return keys;
 }
@@ -1289,6 +1363,8 @@ function numericLiteral(ast: Extract<WhereAst, { kind: "literal" }>): unknown {
 
 export function sqlEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;
+  // A JSON null equals only itself (it is an object here, but not a JSON object).
+  if (a === JSON_NULL || b === JSON_NULL) return false;
   const numDomain = dynamicNumberDomain(a, b);
   if (numDomain !== undefined) {
     const c = compareTyped(numDomain, a, b);
@@ -1422,6 +1498,13 @@ function compareArrays(a: unknown[], b: unknown[]): number {
 }
 
 function sqlCompare(a: unknown, b: unknown, sqlArrays = true): number {
+  if (a === JSON_NULL || b === JSON_NULL) {
+    // jsonb orders null before every other value, except an empty top-level array.
+    if (a === b) return 0;
+    const other = a === JSON_NULL ? b : a;
+    const nullFirst = !(Array.isArray(other) && other.length === 0);
+    return (a === JSON_NULL) === nullFirst ? -1 : 1;
+  }
   if (sqlArrays && (Array.isArray(a) || Array.isArray(b))) {
     const arrA = arrayOperand(a);
     const arrB = arrayOperand(b);
@@ -1761,6 +1844,16 @@ function toArrayVal(v: unknown): unknown[] {
 }
 
 function evalContains(container: unknown, subset: unknown, sqlArrays = false): boolean {
+  if (container === JSON_NULL || subset === JSON_NULL) {
+    if (container === subset) return true;
+    // A jsonb array contains a scalar that is one of its elements: '[null]' @> 'null'.
+    return (
+      !sqlArrays &&
+      subset === JSON_NULL &&
+      Array.isArray(container) &&
+      container.some((el) => el === null)
+    );
+  }
   if (
     typeof container === "object" &&
     container !== null &&

@@ -9,6 +9,7 @@
  * - unknown adopts the other operand's type; int + numeric -> numeric; anything + float -> float8
  */
 
+import { parsePgArrayLiteral } from "../pg/oids.ts";
 import type { PgCollationInfo, RelationColumn, RelationInfo } from "../types.ts";
 import {
   NUMERIC_MAX_INPUT_EXPONENT,
@@ -1113,11 +1114,70 @@ export function findCollationProblems(
   };
 
   /**
+   * The same for the elements of an array constant read as a numeric array: `'{1e1001}'` next
+   * to a numeric[] operand, cast to numeric[], or the list of `n = ANY('{...}')`. Their
+   * exponents count toward the total of the clause as well (the array is read for every row).
+   */
+  let exponentTotal = 0;
+  const countedArrays = new Set<WhereAst>();
+  const checkArrayNumbers = (elem: SqlType | undefined, ...operands: WhereAst[]) => {
+    if (elem !== "numeric") return;
+    const checkElement = (el: unknown, count: boolean): void => {
+      if (Array.isArray(el)) {
+        for (const inner of el) checkElement(inner, count);
+      } else if (typeof el === "string") {
+        if (numericExponentOutOfRange(el)) {
+          report(
+            `numeric constant "${el.slice(0, 40)}" is out of range: where clauses support exponents up to ${NUMERIC_MAX_INPUT_EXPONENT}.`
+          );
+        } else if (count) {
+          exponentTotal += numericExponentMagnitude(el);
+        }
+      }
+    };
+    const checkOperand = (operand: WhereAst): void => {
+      if (operand.kind === "array") {
+        // ARRAY['1e1001']::numeric[]: each element is read as a numeric.
+        for (const el of operand.elements) {
+          checkNumber("numeric", el);
+          checkOperand(el);
+        }
+        return;
+      }
+      const value =
+        operand.kind === "literal"
+          ? operand.value
+          : operand.kind === "param"
+            ? resolveParam?.(operand.index)
+            : undefined;
+      // Only array text can hold an out-of-range element: skip the parse for everything else.
+      if (typeof value !== "string" || !/[eE]/.test(value) || !value.trimStart().startsWith("{")) return;
+      const count = !countedArrays.has(operand);
+      countedArrays.add(operand);
+      try {
+        checkElement(parsePgArrayLiteral(value.trim()), count);
+      } catch {
+        // Not an array the evaluator can read: it is compared as text.
+      }
+    };
+    operands.forEach(checkOperand);
+  };
+
+  /** Row comparisons: an array constant in a field is read as the other field's array type. */
+  const checkRowArrayNumbers = (left: WhereAst, right: WhereAst) => {
+    if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return;
+    const elems = rowFieldArrayElems(left, right, colMap);
+    if (!elems) return;
+    elems.forEach((elem, i) => {
+      checkArrayNumbers(elem, left.elements[i]!, right.elements[i]!);
+    });
+  };
+
+  /**
    * Exponents of every constant that could be read as a number, added up. The context is not
    * looked at: a text constant like '1e500' counts too, which is harmless at this limit.
    * Constants beyond NUMERIC_MAX_INPUT_EXPONENT are never read as numbers, so they don't count.
    */
-  let exponentTotal = 0;
   const countExponent = (text: unknown) => {
     if (typeof text !== "string") return;
     const magnitude = numericExponentMagnitude(text);
@@ -1138,6 +1198,10 @@ export function findCollationProblems(
         } else if (node.op !== "AND" && node.op !== "OR") {
           checkNumber(nodeInfo(node, colMap).domain, node.left, node.right);
         }
+        if (node.op !== "AND" && node.op !== "OR") {
+          checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.left, node.right);
+          checkRowArrayNumbers(node.left, node.right);
+        }
         if (node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") {
           check(node, `"${node.op}"`, true);
           checkRows(node.left, node.right, `"${node.op}"`, true);
@@ -1151,6 +1215,9 @@ export function findCollationProblems(
       case "between":
         checkNumber(nodeInfo(node, colMap).domain, node.expr, node.low);
         checkNumber(nodeInfo(node, colMap).domainHigh, node.expr, node.high);
+        checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.expr, node.low, node.high);
+        checkRowArrayNumbers(node.expr, node.low);
+        checkRowArrayNumbers(node.expr, node.high);
         check(node, "BETWEEN", true);
         check(node, "BETWEEN", true, nodeInfo(node, colMap).domainHigh);
         visit(node.expr);
@@ -1158,6 +1225,8 @@ export function findCollationProblems(
         visit(node.high);
         return;
       case "quantified":
+        // The elements of `n = ANY('{...}')` are compared one by one in the node's domain.
+        checkArrayNumbers(nodeInfo(node, colMap).domain, node.right);
         check(node, `"${node.op} ${node.quantifier}"`, node.op !== "=" && node.op !== "!=");
         visit(node.left);
         visit(node.right);
@@ -1167,12 +1236,18 @@ export function findCollationProblems(
           checkNumber(d, node.expr, node.list[i]!);
         });
         for (const d of new Set(nodeInfo(node, colMap).itemDomains ?? [])) check(node, "IN", false, d);
-        for (const item of node.list) checkRows(node.expr, item, "IN", false);
+        checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.expr, ...node.list);
+        for (const item of node.list) {
+          checkRows(node.expr, item, "IN", false);
+          checkRowArrayNumbers(node.expr, item);
+        }
         visit(node.expr);
         for (const item of node.list) visit(item);
         return;
       case "is_distinct":
         checkNumber(nodeInfo(node, colMap).domain, node.left, node.right);
+        checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.left, node.right);
+        checkRowArrayNumbers(node.left, node.right);
         check(node, "IS DISTINCT FROM", false);
         checkRows(node.left, node.right, "IS DISTINCT FROM", false);
         visit(node.left);
@@ -1189,11 +1264,18 @@ export function findCollationProblems(
         } else if (node.fnName === "NULLIF" || node.fnName === "LIKE" || node.fnName === "ILIKE") {
           check(node, `${node.fnName.toLowerCase()}()`, false);
         }
+        checkArrayNumbers(
+          nodeInfo(node, colMap).arrayElem ??
+            (isArrayNode(node, colMap) ? arrayElementInfo(node, colMap).type : undefined),
+          ...node.args
+        );
         for (const a of node.args) visit(a);
         return;
       case "cast":
         if (!node.isArray) {
           checkNumber(nodeInfo(node, colMap).type, node.expr);
+        } else {
+          checkArrayNumbers(arrayElementInfo(node, colMap).type, node.expr);
         }
         visit(node.expr);
         return;
