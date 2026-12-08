@@ -116,7 +116,7 @@ function subqueryKeyMatches(
   if (options.every((o) => o.length === 1)) return false;
   let combos = 1;
   for (const o of options) combos *= o.length;
-  if (combos > 256) return false;
+  if (combos > 256) return subqueryKeyScan(set, options);
   const pick: unknown[] = new Array(vals.length);
   const search = (i: number): boolean => {
     if (i === vals.length) return set.has(encodeSubqueryTupleKey(pick));
@@ -127,6 +127,28 @@ function subqueryKeyMatches(
     return false;
   };
   return search(0);
+}
+
+/** Too many form combinations to try: check each dependency key position by position. */
+function subqueryKeyScan(set: ReadonlySet<string>, options: unknown[][]): boolean {
+  const wanted = options.map((forms) => new Set(forms.map(namespaceSubqueryScalar)));
+  for (const key of set) {
+    if (!key.startsWith("[")) continue;
+    let parts: unknown;
+    try {
+      parts = JSON.parse(key);
+    } catch {
+      continue;
+    }
+    if (
+      Array.isArray(parts) &&
+      parts.length === wanted.length &&
+      parts.every((p, i) => wanted[i]!.has(p as string))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function subqueryKeyForms(

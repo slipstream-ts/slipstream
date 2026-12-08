@@ -349,10 +349,18 @@ export function referencesColumn(node: WhereAst): boolean {
   }
 }
 
+const ARRAY_PASSTHROUGH_FNS = new Set(["COALESCE", "NULLIF", "GREATEST", "LEAST"]);
+
 function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
   if (node.kind === "array") return true;
   if (node.kind === "cast") return node.isArray;
   if (node.kind === "column") return (colMap?.get(node.name)?.dimensions ?? 0) > 0;
+  if (node.kind === "binary" && node.op === "||") {
+    return isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap);
+  }
+  if (node.kind === "call" && ARRAY_PASSTHROUGH_FNS.has(node.fnName)) {
+    return node.args.some((a) => isArrayNode(a, colMap));
+  }
   return false;
 }
 
@@ -375,6 +383,24 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
     }
   }
   if (node.kind === "cast" && node.isArray) return { type: sqlTypeOfPgType(node.targetType) };
+  // Array-valued expressions keep their element type: ARRAY[r] || ARRAY[r] is real[], and
+  // array || element appends an element of the array's type.
+  const parts =
+    node.kind === "binary" && node.op === "||" && isArrayNode(node, colMap)
+      ? [node.left, node.right]
+      : node.kind === "call" && ARRAY_PASSTHROUGH_FNS.has(node.fnName) && isArrayNode(node, colMap)
+        ? node.args
+        : null;
+  if (parts) {
+    let t: SqlType = "unknown";
+    let collation: PgCollationInfo | undefined;
+    for (const p of parts) {
+      const i = isArrayNode(p, colMap) ? arrayElementInfo(p, colMap) : nodeInfo(p, colMap);
+      t = unionType(t, i.type);
+      collation ??= i.collation;
+    }
+    return { type: t, collation };
+  }
   return UNKNOWN;
 }
 

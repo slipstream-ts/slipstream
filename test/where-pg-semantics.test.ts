@@ -228,6 +228,22 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     );
     assert.equal(run("f IN (SELECT b FROM child)", { f: "1e+15" }, ["v:1000000000000001"]), false);
   });
+
+  it("wide composite keys are checked without a combination limit (sixth review)", () => {
+    const cols = Array.from({ length: 10 }, () => "r");
+    const where = `(${cols.join(", ")}) IN (SELECT ${cols.join(", ")} FROM child)`;
+    const key = (v: string) => JSON.stringify(cols.map(() => `v:${v}`));
+    const f = compileWhereClause(where);
+    const run = (keys: string[]) => f.evaluate({ id: "1", r: "0.1" }, rel, new Map([[0, new Set(keys)]]));
+    assert.equal(run([key("0.1")]), true);
+    assert.equal(run([key("0.2")]), false);
+  });
+
+  it("array-valued expressions keep their element type (sixth review)", () => {
+    assert.equal(matches("(ARRAY[r] || ARRAY[r])::numeric[] = '{0.1,0.1}'::numeric[]", { r: "0.1" }), true);
+    assert.equal(matches("(ARRAY[r] || r)::numeric[] = '{0.1,0.1}'::numeric[]", { r: "0.1" }), true);
+    assert.equal(matches("coalesce(ARRAY[r], ARRAY[r])::numeric[] = '{0.1}'::numeric[]", { r: "0.1" }), true);
+  });
 });
 
 describe("WHERE evaluator: text under the C collation (#17)", () => {
