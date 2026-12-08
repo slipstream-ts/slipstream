@@ -1420,6 +1420,24 @@ export class ShapeManager {
     }
   }
 
+  /**
+   * Invalidates every shape on the given tables. The PublicationManager calls this
+   * (through `onRemoveShapesForRelations`) when it finds that a published table was
+   * dropped or renamed, or could not be added to the publication: no more changes
+   * will arrive for those shapes, so they must not keep serving their old rows.
+   */
+  invalidateShapesForRelations(
+    relations: Iterable<{ schema: string; table: string }>
+  ): void {
+    const tables: string[] = [];
+    for (const rel of relations) {
+      tables.push(`${rel.schema}.${rel.table}`);
+    }
+    for (const tk of this.partitions.expandTruncatedTables(tables)) {
+      this.invalidateTableShapes(tk);
+    }
+  }
+
   deleteShape(target: { handle?: string; definition?: ShapeDefinition }): boolean {
     let instance: ShapeInstance | undefined;
     if (target.handle) {

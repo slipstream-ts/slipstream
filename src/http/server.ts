@@ -168,6 +168,9 @@ export async function startElectricServer(
     config.managePublications ?? Boolean(config.databaseUrl && !config.pgStreamFactory);
 
   const publicationName = config.publicationName ?? "electric_publication";
+  // The ShapeManager is built after the PublicationManager it depends on, so the
+  // removal hook reaches it through this late-bound reference.
+  let shapeManagerForRemovals: ShapeManager | undefined;
   const publicationManager =
     config.publicationManager ??
     (config.databaseUrl && shouldManagePublications
@@ -176,6 +179,9 @@ export async function startElectricServer(
           publicationName,
           pgStreamFactory: config.pgStreamFactory,
           updateDebounceTimeoutMs: config.publicationRefreshDebounceMs ?? 0,
+          onRemoveShapesForRelations: (relations) => {
+            shapeManagerForRemovals?.invalidateShapesForRelations(relations);
+          },
         })
       : undefined);
 
@@ -226,6 +232,7 @@ export async function startElectricServer(
     onShapeError: config.onShapeError,
     deferPublicationRestore: true,
   });
+  shapeManagerForRemovals = shapeManager;
 
   // Re-register rehydrated shapes before replication starts, so the publication keeps
   // their tables (and shapes whose table went missing get a clean 409 resync).
