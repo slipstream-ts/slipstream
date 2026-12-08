@@ -574,23 +574,23 @@ export async function startElectricServer(
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
         // 0. Flip `/v1/health` to `503 {"status":"draining"}` immediately. If a pre-drain
-        //    LB grace window is configured, keep serving `/v1/shape` while proxies cut over.
+        //    LB grace window is configured, keep serving `/v1/shape` (with `Connection: close`)
+        //    while proxies cut over; do not close idle keep-alive sockets yet so clients
+        //    pipelining their next request never hit a TCP RST (`ECONNRESET`).
         healthDraining = true;
         if (preDrainDelayMs > 0) {
-          nodeServer.closeIdleConnections?.();
           await new Promise((r) => setTimeout(r, preDrainDelayMs));
         }
 
         // 1. Reject new `/v1/shape` requests with a fast 503 + `Retry-After: 1` + `Connection: close`,
-        //    mark in-flight responses `shouldKeepAlive = false`, and close idle keep-alive sockets
-        //    gracefully via TCP FIN (`closeIdleConnections`) without resetting active requests.
+        //    and mark in-flight responses `shouldKeepAlive = false`. Keep pooled idle sockets open
+        //    briefly so any client pipelining onto an existing keep-alive socket gets a clean 503.
         draining = true;
         const toDrain = new Set(inFlight);
         for (const res of toDrain) {
           res.shouldKeepAlive = false;
           if (!res.headersSent) res.setHeader("connection", "close");
         }
-        nodeServer.closeIdleConnections?.();
 
         // 2. Answer pending long-polls and end SSE streams at each client's current offset.
         shapeManager.drainLiveRequests();
@@ -617,7 +617,15 @@ export async function startElectricServer(
           drainDeadline
         );
 
-        // 4. Stop listening, let any final 503 responses flush and sockets close via FIN,
+        // 3b. Give pooled keep-alive clients that just finished a 200 response a short grace
+        //     window (up to 200ms, or 0ms once all sockets retire) to send their next request
+        //     and receive `503 Retry-After: 1` + `Connection: close` instead of racing a FIN/RST.
+        await waitUntil(
+          () => activeSockets.size === 0 && inFlight.size === 0,
+          Math.min(drainDeadline, Date.now() + 200)
+        );
+
+        // 4. Stop listening, close any truly idle sockets via FIN, let final 503 responses flush,
         //    and only force-destroy sockets that linger past the deadline.
         const closed = new Promise<void>((resolve) =>
           nodeServer.close(() => resolve())

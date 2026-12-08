@@ -691,6 +691,159 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("tight keep-alive fetch loops never hit ECONNRESET across repeated graceful stop() cycles", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "ets-keepalive-drain-"));
+    const sqlitePath = path.join(dir, "shapes.db");
+    const pg = new MockPostgresTcpServer({
+      authMode: "trust",
+      initialLsn: 0x5000n,
+      enforceSingleActiveSlot: true,
+    });
+
+    const rows: RowData[] = [{ id: "1", title: "init", done: "f" }];
+    pg.registerTable(todosRel, rows);
+
+    const port = await new Promise<number>((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const p = (probe.address() as net.AddressInfo).port;
+        probe.close(() => resolve(p));
+      });
+    });
+
+    const startInstance = () =>
+      startElectricServer({
+        port,
+        hostname: "127.0.0.1",
+        databaseUrl: pg.connectionUrl,
+        pgStreamFactory: () => pg.connectInMemoryStream(),
+        sqlitePath,
+        slotName: "keepalive_slot",
+        livePollTimeoutMs: 2_000,
+      });
+
+    let activeServer: RunningElectricServer | undefined = await startInstance();
+    const base = `http://127.0.0.1:${port}/v1/shape?table=todos`;
+
+    let writing = true;
+    let following = true;
+    let unexpectedErrors = 0;
+
+    try {
+      // Prime initial snapshot
+      const initRes = await fetch(`${base}&offset=-1`);
+      assert.equal(initRes.status, 200);
+      const initHandle = initRes.headers.get("electric-handle")!;
+      const initOffset = initRes.headers.get("electric-offset")!;
+      await initRes.arrayBuffer();
+
+      const relFrame = {
+        tag: "relation" as const,
+        relationOid: todosRel.oid,
+        namespace: "public",
+        relationName: "todos",
+        replicaIdentity: "d" as const,
+        columns: [
+          { flags: 1, name: "id", typeOid: 23, typeMod: -1 },
+          { flags: 0, name: "title", typeOid: 25, typeMod: -1 },
+          { flags: 0, name: "done", typeOid: 16, typeMod: -1 },
+        ],
+      };
+
+      let nextId = 2;
+      let nextLsn = 0x5000n;
+      let nextXid = 900;
+      let sentRel = false;
+
+      // Continuous 2ms writer so keep-alive long-polls return 200 immediately and pipeline
+      const writer = (async () => {
+        while (writing) {
+          if (pg.activeReplicationClientCount > 0) {
+            const idStr = String(nextId++);
+            const row: RowData = { id: idStr, title: "live", done: "f" };
+            rows.push(row);
+            pg.setTableRows("public", "todos", rows);
+            const prefix = sentRel ? [] : ((sentRel = true), [relFrame]);
+            nextLsn += 0x20n;
+            pg.broadcastPgOutputTransaction(nextXid++, nextLsn, [
+              ...prefix,
+              {
+                tag: "insert",
+                relationOid: todosRel.oid,
+                newTuple: [
+                  { kind: "text", value: idStr },
+                  { kind: "text", value: "live" },
+                  { kind: "text", value: "f" },
+                ],
+              },
+            ]);
+          }
+          await sleep(2);
+        }
+      })();
+
+      // 4 concurrent tight keep-alive followers (zero sleep on 200 OK)
+      const followers = Array.from({ length: 4 }, () =>
+        (async () => {
+          let handle = initHandle;
+          let offset = initOffset;
+          while (following) {
+            try {
+              const res = await fetch(
+                `${base}&live=true&handle=${handle}&offset=${offset}`
+              );
+              if (res.status === 200) {
+                handle = res.headers.get("electric-handle") ?? handle;
+                offset = res.headers.get("electric-offset") ?? offset;
+                await res.arrayBuffer();
+              } else {
+                await res.arrayBuffer();
+                await sleep(25);
+              }
+            } catch (err) {
+              const e = err as { code?: string; cause?: { code?: string } };
+              const code = e.cause?.code ?? e.code;
+              if (code !== "ECONNREFUSED" && code !== "ConnectionRefused") {
+                unexpectedErrors++;
+              }
+              await sleep(25);
+            }
+          }
+        })()
+      );
+
+      for (let cycle = 0; cycle < 3; cycle++) {
+        await sleep(60);
+        await activeServer!.stop();
+        activeServer = undefined;
+        sentRel = false;
+        await sleep(20);
+        activeServer = await startInstance();
+      }
+
+      await sleep(40);
+      writing = false;
+      following = false;
+      await writer;
+      await activeServer.stop();
+      activeServer = undefined;
+      await Promise.all(followers);
+
+      assert.equal(
+        unexpectedErrors,
+        0,
+        "graceful stop() must never reset pooled keep-alive requests with ECONNRESET"
+      );
+    } finally {
+      writing = false;
+      following = false;
+      await activeServer?.stop().catch(() => {});
+      await pg.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 const pgAvailable = await probeLivePostgres();
