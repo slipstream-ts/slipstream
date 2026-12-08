@@ -10,6 +10,7 @@ import {
 } from "../src/http/server.ts";
 import type { DashboardStats } from "../src/http/dashboard.ts";
 import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const SECRET = "dash_secret_123";
 const auth = { authorization: `Bearer ${SECRET}` };
@@ -211,26 +212,11 @@ describe("Dashboard enablement", () => {
   });
 });
 
-const PG_URL =
-  process.env.DATABASE_URL ?? "postgresql://postgres:password@127.0.0.1:5432/electric";
-
-async function postgresReachable(): Promise<boolean> {
-  const net = await import("node:net");
-  return new Promise<boolean>((resolve) => {
-    const sock = net.createConnection({ host: "127.0.0.1", port: 5432 });
-    const done = (ok: boolean) => {
-      sock.destroy();
-      resolve(ok);
-    };
-    sock.setTimeout(600, () => done(false));
-    sock.once("connect", () => done(true));
-    sock.once("error", () => done(false));
-  });
-}
+const PG_URL = LIVE_PG_URL;
 
 describe(
   "Dashboard against live Postgres",
-  { skip: !(await postgresReachable()) },
+  { skip: !(await probeLivePostgres()) },
   () => {
     const tag = Date.now().toString(36);
     const schema = `ets_dash_${tag}`;
@@ -359,6 +345,54 @@ describe("Dashboard hardening", () => {
       assert.ok(s.store.getShapeMeta("in-flight-handle"), "storage left intact");
     } finally {
       await s.stop();
+    }
+  });
+});
+
+describe("Dashboard row-count throttling", () => {
+  it("recounts a busy shape at most once per cooldown and caps counting per poll", async () => {
+    const { createDashboard } = await import("../src/http/dashboard.ts");
+    let offset = "1_0";
+    let calls = 0;
+    const handles = Array.from({ length: 50 }, (_, i) => `h${i}`);
+    const store = {
+      listHandles: () => handles,
+      getShapeMeta: (h: string) => ({
+        handle: h,
+        definition: { schema: "public", table: "t", replica: "default" },
+        latestOffset: offset,
+        createdAtMs: 1,
+      }),
+      getEntryCount: () => 0,
+      getLastAppliedLsn: () => 0n,
+      getShapeStats: () => {
+        calls++;
+        const until = performance.now() + 2; // each count "costs" 2 ms
+        while (performance.now() < until) {}
+        return { rowCount: 7, chunkCount: 1 };
+      },
+    };
+    const shapeManager = {
+      getShapeByHandle: () => ({ currentOffset: offset, isInvalidated: false, subqueryPlan: null }),
+    };
+    const dash = createDashboard({ store: store as any, shapeManager: shapeManager as any });
+    try {
+      dash.collectStats();
+      assert.ok(calls < 10, `per-poll budget bounds counting (got ${calls} counts)`);
+      // Later polls catch up on the uncounted shapes.
+      for (let i = 0; i < 20 && calls < handles.length; i++) dash.collectStats();
+      assert.equal(calls, handles.length);
+      const counted = calls;
+
+      // Offsets move on every poll, but the cooldown keeps cached counts.
+      for (let i = 0; i < 5; i++) {
+        offset = `${i + 2}_0`;
+        dash.collectStats();
+      }
+      assert.equal(calls, counted);
+      assert.ok(dash.collectStats().shapes.rows.every((r) => r.rowCount === 7 && r.countsAsOfMs));
+    } finally {
+      dash.close();
     }
   });
 });

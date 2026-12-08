@@ -295,7 +295,7 @@ export const DASHBOARD_HTML = /* html */ `<!doctype html>
         '<td class="mono">' + esc(x.table) + (x.columns ? '<div class="muted">' + esc(x.columns.join(", ")) + "</div>" : "") + "</td>" +
         '<td class="mono where" title="' + esc(x.where || "") + '">' + (x.where ? esc(x.where) : '<span class="muted">all rows</span>') + "</td>" +
         "<td>" + pill(cls, label) + "</td>" +
-        '<td class="num">' + fmtInt(x.rowCount) + "</td>" +
+        '<td class="num"' + (x.countsAsOfMs ? ' title="counted ' + esc(ago(x.countsAsOfMs)) + '"' : "") + ">" + fmtInt(x.rowCount) + "</td>" +
         '<td class="num">' + fmtInt(x.logEntries) + "</td>" +
         '<td class="num">' + fmtInt(x.chunkCount) + "</td>" +
         '<td class="mono">' + esc(x.latestOffset) + "</td>" +

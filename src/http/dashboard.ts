@@ -20,7 +20,7 @@ import { timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import type http from "node:http";
-import { monitorEventLoopDelay, type IntervalHistogram } from "node:perf_hooks";
+import { monitorEventLoopDelay, performance, type IntervalHistogram } from "node:perf_hooks";
 import { formatLsn } from "../offset.ts";
 import type { ShapeManager } from "../engine/shape-manager.ts";
 import {
@@ -84,9 +84,12 @@ export interface DashboardShapeRow {
   where: string | null;
   columns: string[] | null;
   status: "active" | "invalidated" | "unloaded";
+  /** Materialized rows; may lag behind the log (see `countsAsOfMs`). Null until first counted. */
   rowCount: number | null;
   logEntries: number;
   chunkCount: number | null;
+  /** When `rowCount`/`chunkCount` were last counted. Counting is throttled to protect the event loop. */
+  countsAsOfMs: number | null;
   latestOffset: string;
   createdAtMs: number;
   hasSubqueries: boolean;
@@ -200,8 +203,54 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
   const timer = setInterval(sample, options.sampleIntervalMs ?? 2000);
   timer.unref?.();
 
-  // Row counts are a COUNT(*) on SQLite; only recount when the shape's offset moved.
-  const statsCache = new Map<string, { offset: string; rowCount: number; chunkCount: number }>();
+  // Row counts are a synchronous COUNT(*) on SQLite, which blocks the event loop. Bound it:
+  // - only shapes in the returned page are counted,
+  // - a shape is recounted only after its offset moved AND its cooldown passed (30 s, or
+  //   2000x the last count's duration for big shapes, capped at 10 min),
+  // - each poll spends at most COUNT_BUDGET_MS on counting; the rest reuse cached (possibly stale)
+  //   values and catch up on later polls.
+  const COUNT_BUDGET_MS = 10;
+  const statsCache = new Map<
+    string,
+    { offset: string; rowCount: number; chunkCount: number; countedAt: number; cooldownMs: number }
+  >();
+
+  function fillCounts(rows: DashboardShapeRow[]): void {
+    if (!store.getShapeStats) return;
+    const started = performance.now();
+    const now = Date.now();
+    // Uncounted shapes first, then the stalest.
+    const order = rows
+      .map((row) => ({ row, cached: statsCache.get(row.handle) }))
+      .sort((a, b) => (a.cached?.countedAt ?? -1) - (b.cached?.countedAt ?? -1));
+    for (const { row, cached } of order) {
+      if (cached) {
+        row.rowCount = cached.rowCount;
+        row.chunkCount = cached.chunkCount;
+        row.countsAsOfMs = cached.countedAt;
+        const fresh = cached.offset === row.latestOffset || now - cached.countedAt < cached.cooldownMs;
+        if (fresh) continue;
+      }
+      if (performance.now() - started >= COUNT_BUDGET_MS) continue;
+      try {
+        const t0 = performance.now();
+        const st = store.getShapeStats(row.handle);
+        const tookMs = performance.now() - t0;
+        const cooldownMs = Math.min(600_000, Math.max(30_000, tookMs * 2000));
+        statsCache.set(row.handle, {
+          offset: row.latestOffset,
+          ...st,
+          countedAt: now,
+          cooldownMs,
+        });
+        row.rowCount = st.rowCount;
+        row.chunkCount = st.chunkCount;
+        row.countsAsOfMs = now;
+      } catch {
+        // leave cached/null values
+      }
+    }
+  }
 
   function collectShapes(): DashboardStats["shapes"] {
     let handles: string[];
@@ -215,25 +264,6 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
       const meta = store.getShapeMeta(handle);
       if (!meta) continue;
       const instance = shapeManager.getShapeByHandle(handle);
-      const latestOffset = instance?.currentOffset ?? meta.latestOffset;
-      let rowCount: number | null = null;
-      let chunkCount: number | null = null;
-      if (store.getShapeStats) {
-        const cached = statsCache.get(handle);
-        if (cached && cached.offset === latestOffset) {
-          rowCount = cached.rowCount;
-          chunkCount = cached.chunkCount;
-        } else {
-          try {
-            const s = store.getShapeStats(handle);
-            rowCount = s.rowCount;
-            chunkCount = s.chunkCount;
-            statsCache.set(handle, { offset: latestOffset, ...s });
-          } catch {
-            // leave as null
-          }
-        }
-      }
       const def = meta.definition;
       rows.push({
         handle,
@@ -241,10 +271,11 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
         where: def.where ?? null,
         columns: def.columns ?? null,
         status: !instance ? "unloaded" : instance.isInvalidated ? "invalidated" : "active",
-        rowCount,
+        rowCount: null,
         logEntries: safe(() => store.getEntryCount(handle), 0),
-        chunkCount,
-        latestOffset,
+        chunkCount: null,
+        countsAsOfMs: null,
+        latestOffset: instance?.currentOffset ?? meta.latestOffset,
         createdAtMs: meta.createdAtMs,
         hasSubqueries: Boolean(instance?.subqueryPlan),
       });
@@ -252,11 +283,9 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
     const live = new Set(handles);
     for (const h of statsCache.keys()) if (!live.has(h)) statsCache.delete(h);
     rows.sort((a, b) => b.createdAtMs - a.createdAtMs);
-    return {
-      total: rows.length,
-      truncated: rows.length > maxShapes,
-      rows: rows.slice(0, maxShapes),
-    };
+    const page = rows.slice(0, maxShapes);
+    fillCounts(page);
+    return { total: rows.length, truncated: rows.length > maxShapes, rows: page };
   }
 
   function collectStats(): DashboardStats {
