@@ -212,6 +212,14 @@ export async function startElectricServer(
       ? Number(process.env.ELECTRIC_MAX_SHAPES)
       : undefined);
 
+  // Log entries a shape may gain before it is compacted (default 10000; 0 turns automatic
+  // compaction off, which the chaos soak uses to check delivery op by op).
+  const autoCompactThreshold =
+    config.autoCompactThreshold ??
+    (process.env.ELECTRIC_AUTO_COMPACT_THRESHOLD
+      ? Number(process.env.ELECTRIC_AUTO_COMPACT_THRESHOLD)
+      : undefined);
+
   const shapeManager = new ShapeManager({
     store,
     snapshotProvider,
@@ -219,7 +227,7 @@ export async function startElectricServer(
     chunkBytesThreshold,
     snapshotBatchSize: config.snapshotBatchSize,
     stackId: config.stackId,
-    autoCompactThreshold: config.autoCompactThreshold,
+    autoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
     shapeTtlMs,
     maxShapes,

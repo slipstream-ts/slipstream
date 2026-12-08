@@ -248,11 +248,22 @@ export class ChaosProxy {
 
 type Row = Record<string, string | null>;
 
-interface Msg {
+export interface Msg {
   key?: string;
+  offset?: string;
   value?: Row;
-  headers: { operation?: string; control?: string };
+  headers: {
+    operation?: string;
+    control?: string;
+    /** subquery shapes: "move-out" removes `tags` matching `patterns` from every row */
+    event?: string;
+    patterns?: { pos: number; value: string }[];
+    tags?: string[];
+    removed_tags?: string[];
+  };
 }
+
+export type AnomalyKind = "duplicate-insert" | "orphan-update" | "orphan-delete" | "offset-regression";
 
 export interface FollowerStats {
   requests: number;
@@ -263,6 +274,13 @@ export interface FollowerStats {
   duplicateInserts: number;
   /** update/delete for a key we don't hold (lost insert) */
   orphanChanges: number;
+  /**
+   * change whose offset is not after the previous change's offset: the log went backwards or
+   * repeated itself (a replayed commit). Unlike the two counters above, log compaction can never
+   * explain this one (compaction may legitimately turn history into an insert for a row a
+   * lagging client holds, or leave a delete for a row a new client never saw).
+   */
+  offsetRegressions: number;
   /** handle changed without an explicit must-refetch */
   silentHandleChanges: number;
   upToDate: number;
@@ -282,9 +300,15 @@ export class ShapeFollower {
     mustRefetch: 0,
     duplicateInserts: 0,
     orphanChanges: 0,
+    offsetRegressions: 0,
     silentHandleChanges: 0,
     upToDate: 0,
   };
+  private lastChangeOffset: [bigint, bigint] | null = null;
+  /** subquery shapes: the reasons (tags) each row is in the shape; a row with none left is gone */
+  private readonly rowTags = new Map<string, Set<string>>();
+  /** the most recent 4xx/5xx (other than 409) this follower received, for failure messages */
+  lastHttpError: { status: number; body: string; url: string } | null = null;
   handle: string | null = null;
   offset = "-1";
   lastUpToDateAt = 0;
@@ -296,17 +320,27 @@ export class ShapeFollower {
   private readonly table: string;
   private readonly extraParams: Record<string, string>;
   private readonly onChange: ((op: string, row: Row, receivedAt: number) => void) | undefined;
+  private readonly onMessage: ((msg: Msg, requestOffset: string) => void) | undefined;
+  private readonly onAnomaly: ((kind: AnomalyKind, msg: Msg, at: { offset: string; requestOffset: string; live: boolean }) => void) | undefined;
 
   constructor(
     baseUrl: string | (() => string),
     table: string,
     extraParams: Record<string, string> = {},
-    opts: { onChange?: (op: string, row: Row, receivedAt: number) => void } = {}
+    opts: {
+      onChange?: (op: string, row: Row, receivedAt: number) => void;
+      /** called for every message of every response, before it is applied (for tracing) */
+      onMessage?: (msg: Msg, requestOffset: string) => void;
+      /** called for every counted anomaly, with the message and where in the log it arrived */
+      onAnomaly?: (kind: AnomalyKind, msg: Msg, at: { offset: string; requestOffset: string; live: boolean }) => void;
+    } = {}
   ) {
     this.baseUrl = typeof baseUrl === "string" ? () => baseUrl : baseUrl;
     this.table = table;
     this.extraParams = extraParams;
     this.onChange = opts.onChange;
+    this.onAnomaly = opts.onAnomaly;
+    this.onMessage = opts.onMessage;
   }
 
   start(): this {
@@ -322,6 +356,8 @@ export class ShapeFollower {
 
   private reset(): void {
     this.rows.clear();
+    this.rowTags.clear();
+    this.lastChangeOffset = null;
     this.handle = null;
     this.offset = "-1";
   }
@@ -329,6 +365,7 @@ export class ShapeFollower {
   private async run(): Promise<void> {
     let backoff = 50;
     while (!this.stopped) {
+      const requestOffset = this.offset;
       const params = new URLSearchParams({ table: this.table, offset: this.offset, replica: "full", ...this.extraParams });
       if (this.handle) params.set("handle", this.handle);
       if (this.offset !== "-1" && this.lastUpToDateAt > 0) params.set("live", "true");
@@ -367,6 +404,7 @@ export class ShapeFollower {
       }
       if (res.status >= 400) {
         this.stats.httpErrors[res.status] = (this.stats.httpErrors[res.status] ?? 0) + 1;
+        this.lastHttpError = { status: res.status, body: JSON.stringify(body).slice(0, 300), url: `offset=${requestOffset} handle=${params.get("handle")} live=${params.has("live")}` };
         await sleep(200);
         continue;
       }
@@ -380,6 +418,7 @@ export class ShapeFollower {
       if (newOffset) this.offset = newOffset;
 
       for (const m of body) {
+        this.onMessage?.(m, requestOffset);
         if (m.headers.control === "must-refetch") {
           this.stats.mustRefetch++;
           this.reset();
@@ -390,25 +429,71 @@ export class ShapeFollower {
           this.lastUpToDateAt = Date.now();
           continue;
         }
+        if (m.headers.event === "move-out") {
+          // Same rule as the Electric client: drop every tag a pattern matches, and drop the
+          // row when its last tag goes.
+          const patterns = m.headers.patterns ?? [];
+          for (const [key, tags] of [...this.rowTags]) {
+            for (const tag of [...tags]) {
+              const parts = tag.split("|");
+              if (patterns.some((p) => parts[p.pos] === p.value)) tags.delete(tag);
+            }
+            if (tags.size === 0) {
+              this.rowTags.delete(key);
+              this.rows.delete(key);
+            }
+          }
+          continue;
+        }
         if (!m.key || !m.headers.operation) continue;
         if (this.onChange && m.value && this.lastUpToDateAt > 0) this.onChange(m.headers.operation, m.value, Date.now());
+        if (typeof m.offset === "string" && /^\d+_\d+$/.test(m.offset)) {
+          const [tx, op] = m.offset.split("_").map((x) => BigInt(x)) as [bigint, bigint];
+          const last = this.lastChangeOffset;
+          if (last && (tx < last[0] || (tx === last[0] && op <= last[1]))) {
+            this.stats.offsetRegressions++;
+            this.onAnomaly?.("offset-regression", m, { offset: this.offset, requestOffset, live: params.has("live") });
+          }
+          this.lastChangeOffset = [tx, op];
+        }
         switch (m.headers.operation) {
           case "insert":
-            if (this.rows.has(m.key)) this.stats.duplicateInserts++;
+            if (this.rows.has(m.key)) {
+              this.stats.duplicateInserts++;
+              this.onAnomaly?.("duplicate-insert", m, { offset: this.offset, requestOffset, live: params.has("live") });
+            }
             this.rows.set(m.key, { ...(m.value ?? {}) });
+            this.applyTags(m);
             break;
           case "update": {
             const prev = this.rows.get(m.key);
-            if (!prev) this.stats.orphanChanges++;
+            if (!prev) {
+              this.stats.orphanChanges++;
+              this.onAnomaly?.("orphan-update", m, { offset: this.offset, requestOffset, live: params.has("live") });
+            }
             this.rows.set(m.key, { ...(prev ?? {}), ...(m.value ?? {}) });
+            this.applyTags(m);
             break;
           }
           case "delete":
-            if (!this.rows.delete(m.key)) this.stats.orphanChanges++;
+            this.rowTags.delete(m.key);
+            if (!this.rows.delete(m.key)) {
+              this.stats.orphanChanges++;
+              this.onAnomaly?.("orphan-delete", m, { offset: this.offset, requestOffset, live: params.has("live") });
+            }
             break;
         }
       }
     }
+  }
+
+  private applyTags(m: Msg): void {
+    if (!m.key || (!m.headers.tags && !m.headers.removed_tags)) return;
+    const tags = this.rowTags.get(m.key) ?? new Set<string>();
+    for (const t of m.headers.removed_tags ?? []) tags.delete(t);
+    for (const t of m.headers.tags ?? []) tags.add(t);
+    if (tags.size > 0) this.rowTags.set(m.key, tags);
+    else this.rowTags.delete(m.key);
   }
 
   /** Rows keyed by primary key column value, for comparison with Postgres. */
@@ -529,6 +614,8 @@ export interface ChildServerOptions {
   slotName: string;
   publicationName: string;
   env?: Record<string, string>;
+  /** run another checkout's `src/cli.ts` (to compare revisions with the same test code) */
+  repoRoot?: string;
 }
 
 export class ChildServer {
@@ -548,8 +635,9 @@ export class ChildServer {
   async start(): Promise<void> {
     this.starts++;
     const runtime = process.execPath; // node or bun, whichever runs the tests
-    this.proc = spawn(runtime, [path.join(REPO_ROOT, "src/cli.ts")], {
-      cwd: REPO_ROOT,
+    const root = this.opts.repoRoot ?? REPO_ROOT;
+    this.proc = spawn(runtime, [path.join(root, "src/cli.ts")], {
+      cwd: root,
       env: {
         ...process.env,
         DATABASE_URL: this.opts.databaseUrl,
