@@ -776,6 +776,42 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     assert.equal((await gauges("t::numeric = '1e1001'")).status, 400);
   });
 
+  it("reads column text passed through functions as a number the way Postgres does (twentieth review)", async () => {
+    await admin.query(`CREATE TABLE "${schema}".dials (id int PRIMARY KEY, t text, v text, n numeric)`);
+    await admin.query(
+      `INSERT INTO "${schema}".dials VALUES
+        (1, '1E1001', '0', '1e1001'), (2, ' 1e1500 ', NULL, '1'), (3, NULL, '1e1002', '1'),
+        (4, '7', '7', '7'), (5, '0.5', '3', '3'), (6, '-2.5e2000', '1', '1')`
+    );
+    const dials = (where: string) =>
+      fetch(
+        `${electric.url}/v1/shape?table=${encodeURIComponent(`${schema}.dials`)}&offset=-1&where=${encodeURIComponent(where)}`
+      );
+    for (const where of [
+      "lower(t)::numeric IS NULL",
+      "lower(t)::numeric = n",
+      "trim(t)::numeric > 0",
+      "coalesce(t, '0')::numeric > 0",
+      "coalesce(t, v)::numeric > n",
+      "nullif(t, '7')::numeric > 1",
+      "coalesce(nullif(trim(t), ''), '0')::numeric >= n",
+      "(t || v)::numeric > 0",
+      "n = ANY(ARRAY[lower(t), v]::numeric[])",
+    ]) {
+      const res = await dials(where);
+      assert.equal(res.status, 200, where);
+      const rows = ((await res.json()) as Array<{ value?: { id: string } }>).filter((m) => m.value);
+      const [pg] = await admin.query(`SELECT id FROM "${schema}".dials WHERE ${where} ORDER BY id`);
+      assert.deepEqual(
+        rows.map((m) => m.value!.id).sort(),
+        pg!.rows.map((r) => String(r.id)),
+        where
+      );
+    }
+    // A constant that can be the value of the cast is held to the limit for constants.
+    assert.equal((await dials("coalesce(t, '1e1001')::numeric > 0")).status, 400);
+  });
+
   it("matches a subquery on numeric columns whose values print differently (eleventh review)", async () => {
     await admin.query(`CREATE TABLE "${schema}".rates (id int PRIMARY KEY, x numeric)`);
     await admin.query(`CREATE TABLE "${schema}".orders (id int PRIMARY KEY, n numeric)`);
@@ -1682,5 +1718,98 @@ describe("WHERE evaluator: nineteenth review of #27", () => {
     assert.equal(m("length((n * n)::text) = 16385", { n: b }), true);
     // Postgres: right((n * n)::text, 12) is 395061728395 (the digit after it is a 0)
     assert.equal(m("(n * n)::text LIKE '%395061728395'", { n: b }), true);
+  });
+});
+
+describe("WHERE evaluator: twentieth review of #27", () => {
+  const withTexts: RelationInfo = {
+    ...rel,
+    columns: [
+      ...rel.columns,
+      { name: "v", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, collation: C },
+      { name: "tx", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
+    ],
+  };
+  const m = (where: string, row: RowData) => matches(where, row, undefined, withTexts);
+  const problems = (where: string, params?: Record<string, string>) =>
+    compileWhereClause(where, params).collationProblems(withTexts);
+  const big = `1${"0".repeat(1001)}`;
+
+  it("column text passed through functions is read as a number without the limit for constants", () => {
+    // Expected values are what Postgres 16 returns. lower(t), coalesce(t, '0') and t || v are
+    // still row data: no part of the number comes from the where clause.
+    const row = { t: "1E1001", v: "1e1002", n: big, tx: '{"1e1001"}', i: "1" };
+    for (const [where, expected] of [
+      ["lower(t)::numeric IS NULL", false],
+      ["lower(t)::numeric = n", true],
+      ["upper(t)::numeric > 0", true],
+      ["trim(t)::numeric = n", true],
+      ["btrim(t, 'x')::numeric = n", true],
+      ["lower(t)::text::numeric = n", true],
+      ["coalesce(t, '0')::numeric IS NULL", false],
+      ["coalesce(t, '0')::numeric = n", true],
+      ["coalesce(t, v, '7')::numeric = n", true],
+      ["nullif(t, '')::numeric > 0", true],
+      ["nullif(t, v)::numeric = n", true],
+      ["least(t, '5')::numeric = n", true],
+      ["coalesce(nullif(trim(t), ''), '0')::numeric = n", true],
+      ["lower(v)::numeric > lower(t)::numeric", true],
+      ["lower(t)::numeric + 1 > n", true],
+      ["(lower(t)::numeric, i) = (n, 1)", true],
+      ["n = ANY(ARRAY[lower(t)]::numeric[])", true],
+      ["ARRAY[t, '5']::numeric[] = ARRAY[n, 5]", true],
+      ["ARRAY[coalesce(t, '0')]::numeric[] = ARRAY[n]", true],
+      ["coalesce(tx, '{}')::numeric[] = ARRAY[n]", true],
+      ["nullif(tx, '{}')::numeric[] = ARRAY[n]", true],
+      ["(tx || t)::numeric[] = ARRAY[n, n]", true],
+    ] as Array<[string, boolean]>) {
+      assert.deepEqual(problems(where), [], where);
+      assert.equal(m(where, row), expected, where);
+    }
+    // The other argument is used when the column is NULL.
+    assert.equal(m("coalesce(t, '7')::numeric = 7", { t: null }), true);
+    assert.equal(m("coalesce(t, v)::numeric > n", { t: null, v: "1e1002", n: big }), true);
+    // Column texts joined to one number.
+    assert.equal(m("(t || v)::numeric = n", { t: "1E10", v: "01", n: big }), true);
+    assert.equal(m("concat(lower(t), v)::numeric = n", { t: "1E10", v: "01", n: big }), true);
+    // Beyond the numeric format Postgres raises an error for the row; it is not selected.
+    assert.equal(m("lower(t)::numeric > 0 OR lower(t)::numeric <= 0", { t: "1E131072" }), false);
+    assert.equal(m("lower(t)::numeric = n", { t: "1E131071", n: `1${"0".repeat(131071)}` }), true);
+  });
+
+  it("a constant that can be the value of a numeric cast is held to the limit for constants", () => {
+    for (const [where, params] of [
+      ["coalesce(t, '1e1001')::numeric > 0"],
+      ["coalesce(t, $1)::numeric > 0", { "1": "1e1001" }],
+      ["coalesce('1e1001', t)::numeric > 0"],
+      ["least(t, '1e1001')::numeric > 0"],
+      ["greatest(lower(t), '1e1001')::numeric > 0"],
+      ["nullif('1e1001', t)::numeric > 0"],
+      ["lower('1E1001')::numeric > 0"],
+      ["trim(' 1e1001 ')::numeric > 0"],
+      ["upper($1)::numeric > 0", { "1": "1e1001" }],
+      ["ARRAY[coalesce(t, '1e1001')]::numeric[] = ARRAY[n]"],
+      ["coalesce(tx, '{1e1001}')::numeric[] = ARRAY[n]"],
+    ] as Array<[string, Record<string, string>?]>) {
+      const found = problems(where, params);
+      assert.equal(found.length, 1, where);
+      assert.match(found[0]!, /is out of range: where clauses support exponents up to 1000/, where);
+    }
+    // Not read as a number, or within the limit: served.
+    for (const where of [
+      "coalesce(t, '1e1001') = '1e1001'",
+      "lower(t) = '1e1001'",
+      "(t || 'e1001') = '1e1001'",
+      "nullif(t, '1e1001')::numeric > 0",
+      "coalesce(t, '1e1000')::numeric > 0",
+      "coalesce(tx, '{1e1000}')::numeric[] = ARRAY[n]",
+    ]) {
+      assert.deepEqual(problems(where), [], where);
+    }
+    assert.equal(m("coalesce(t, '1e1000')::numeric = n", { t: null, n: `1${"0".repeat(1000)}` }), true);
+    assert.equal(m("nullif(t, '1e1001')::numeric IS NULL", { t: "1e1001" }), true);
+    // Text joined with a constant is read as before.
+    assert.equal(m("('0' || t)::numeric = 5", { t: "5" }), true);
+    assert.equal(m("(t || '')::numeric = n", { t: "1e1000", n: `1${"0".repeat(1000)}` }), true);
   });
 });

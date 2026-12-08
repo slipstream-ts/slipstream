@@ -205,8 +205,8 @@ export class PgNumeric {
 
   /**
    * Parses Postgres numeric input syntax. Returns null where Postgres would raise an error.
-   * `rowValue` says the text is a value of the row and not a constant of the where clause:
-   * only constants have the NUMERIC_MAX_INPUT_EXPONENT limit.
+   * `rowValue` says the text is a value of the row and not a constant of the where clause
+   * (`isRowText` in typing.ts): only constants have the NUMERIC_MAX_INPUT_EXPONENT limit.
    */
   static parse(text: string, rowValue = false): PgNumeric | null {
     const fast = PgNumeric.parseSimple(text);
