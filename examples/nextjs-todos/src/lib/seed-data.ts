@@ -1,15 +1,17 @@
-import type { TodoPriority, TodoTag } from "./types.ts";
+import type { TodoPriority, TodoTag } from "../generated/prisma/enums.ts";
 
-export const TODOS_TABLE_SQL = `
-CREATE TABLE IF NOT EXISTS public.todos (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  completed BOOLEAN NOT NULL DEFAULT FALSE,
-  priority TEXT NOT NULL DEFAULT 'medium',
-  tag TEXT NOT NULL DEFAULT 'Engine',
-  created_at TEXT NOT NULL
-);
-`;
+export const TODOS_SCHEMA_SETUP_SQL = [
+  `DO $$ BEGIN CREATE TYPE "TodoPriority" AS ENUM ('low', 'medium', 'high'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "TodoTag" AS ENUM ('Engine', 'Infra', 'Design', 'Docs'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `CREATE TABLE IF NOT EXISTS "public"."todos" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "title" TEXT NOT NULL,
+    "completed" BOOLEAN NOT NULL DEFAULT FALSE,
+    "priority" "TodoPriority" NOT NULL DEFAULT 'medium',
+    "tag" "TodoTag" NOT NULL DEFAULT 'Engine',
+    "created_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
+];
 
 export interface SeedTodoItem {
   id: string;

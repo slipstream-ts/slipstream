@@ -1,51 +1,19 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { Shape, ShapeStream } from "@electric-sql/client";
+import { TodoPriority, TodoTag } from "../src/generated/prisma/browser.ts";
 import {
-  clearCompletedTodos,
-  createTodo,
-  deleteTodo,
-  updateTodo,
-} from "../src/lib/db.ts";
+  createTodosCollection,
+  type TodosCollection,
+} from "../src/lib/collections.ts";
 import { INITIAL_SEED_TODOS } from "../src/lib/seed-data.ts";
-import type { Todo } from "../src/lib/types.ts";
 import {
   startLocalSyncStack,
   type RunningLocalSyncStack,
 } from "../scripts/sync-stack.ts";
 
-async function waitForShape(
-  shape: Shape<Todo>,
-  predicate: (rows: Todo[]) => boolean,
-  timeoutMs = 4000
-): Promise<Todo[]> {
-  if (predicate(shape.currentRows)) {
-    return shape.currentRows;
-  }
-  return new Promise<Todo[]>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      unsubscribe();
-      reject(
-        new Error(
-          `Timed out waiting for shape state (current rows: ${shape.currentRows.length})`
-        )
-      );
-    }, timeoutMs);
-
-    const unsubscribe = shape.subscribe(({ rows }) => {
-      if (predicate(rows)) {
-        clearTimeout(timer);
-        unsubscribe();
-        resolve(rows);
-      }
-    });
-  });
-}
-
-describe("Next.js Todos + electric-ts real-time sync", () => {
+describe("Next.js Todos: Prisma + Server Actions + TanStack DB + electric-ts", () => {
   let stack: RunningLocalSyncStack;
-  let controller: AbortController;
-  let shape: Shape<Todo>;
+  let collection: TodosCollection;
 
   before(async () => {
     stack = await startLocalSyncStack({
@@ -54,73 +22,78 @@ describe("Next.js Todos + electric-ts real-time sync", () => {
       forceEmbeddedPg: true,
     });
 
-    controller = new AbortController();
-    const stream = new ShapeStream<Todo>({
-      url: `${stack.electricUrl}/v1/shape`,
-      params: { table: "todos" },
-      liveSse: true,
-      signal: controller.signal,
+    collection = createTodosCollection({
+      shapeUrl: `${stack.electricUrl}/v1/shape`,
     });
-    shape = new Shape<Todo>(stream);
+    await collection.preload();
   });
 
   after(async () => {
-    controller?.abort();
-    shape?.unsubscribeAll();
+    await collection?.cleanup();
     await new Promise((r) => setTimeout(r, 30));
     await stack?.stop();
   });
 
-  it("streams all seeded todos on initial snapshot", async () => {
-    const rows = await shape.rows;
-    assert.equal(rows.length, INITIAL_SEED_TODOS.length);
-    const titles = new Set(rows.map((r) => r.title));
+  it("preloads all Prisma-seeded todos into the TanStack DB collection with Date fields", () => {
+    assert.equal(collection.size, INITIAL_SEED_TODOS.length);
     for (const seeded of INITIAL_SEED_TODOS) {
+      const item = collection.get(seeded.id);
+      assert.ok(item, `Expected seeded todo "${seeded.id}" in collection`);
+      assert.equal(item.title, seeded.title);
+      assert.equal(item.completed, seeded.completed);
       assert.ok(
-        titles.has(seeded.title),
-        `Expected seeded todo "${seeded.title}"`
+        item.created_at instanceof Date,
+        "Expected timestamptz parser to hydrate created_at as Date"
       );
     }
   });
 
-  it("streams live INSERT, UPDATE, and DELETE mutations over SSE", async () => {
-    const created = await createTodo({
-      title: "Verify live SSE sync end-to-end",
-      priority: "high",
-      tag: "Engine",
+  it("persists optimistic insert, update, and delete via Prisma Server Actions + awaitTxId", async () => {
+    const id = "todo-tanstack-prisma-e2e";
+
+    const insertTx = collection.insert({
+      id,
+      title: "Verify Prisma Server Action + awaitTxId",
+      completed: false,
+      priority: TodoPriority.high,
+      tag: TodoTag.Engine,
+      created_at: new Date(),
     });
+    await insertTx.when("settled");
 
-    const afterInsert = await waitForShape(shape, (rows) =>
-      rows.some((r) => r.id === created.id)
-    );
-    const syncedInsert = afterInsert.find((r) => r.id === created.id)!;
-    assert.equal(syncedInsert.title, "Verify live SSE sync end-to-end");
-    assert.equal(Boolean(syncedInsert.completed), false);
+    const inserted = collection.get(id);
+    assert.ok(inserted);
+    assert.equal(inserted.title, "Verify Prisma Server Action + awaitTxId");
+    assert.equal(inserted.completed, false);
 
-    await updateTodo(created.id, { completed: true });
-    await waitForShape(shape, (rows) =>
-      rows.some(
-        (r) =>
-          r.id === created.id &&
-          (r.completed === true || String(r.completed) === "true")
-      )
-    );
+    const updateTx = collection.update(id, (draft) => {
+      draft.completed = true;
+      draft.priority = TodoPriority.low;
+    });
+    await updateTx.when("settled");
 
-    await deleteTodo(created.id);
-    const afterDelete = await waitForShape(
-      shape,
-      (rows) => !rows.some((r) => r.id === created.id)
-    );
-    assert.equal(afterDelete.length, INITIAL_SEED_TODOS.length);
+    const updated = collection.get(id);
+    assert.ok(updated);
+    assert.equal(updated.completed, true);
+    assert.equal(updated.priority, TodoPriority.low);
+
+    const deleteTx = collection.delete(id);
+    await deleteTx.when("settled");
+
+    assert.equal(collection.get(id), undefined);
+    assert.equal(collection.size, INITIAL_SEED_TODOS.length);
   });
 
-  it("clears completed todos in bulk", async () => {
-    await clearCompletedTodos();
+  it("clears completed todos in bulk via collection.delete(ids)", async () => {
+    const completedIds = Array.from(collection.values())
+      .filter((t) => t.completed)
+      .map((t) => t.id);
+    assert.ok(completedIds.length > 0);
+
+    const bulkDeleteTx = collection.delete(completedIds);
+    await bulkDeleteTx.when("settled");
+
     const activeExpected = INITIAL_SEED_TODOS.filter((t) => !t.completed).length;
-    const rows = await waitForShape(
-      shape,
-      (r) => r.length === activeExpected
-    );
-    assert.equal(rows.length, activeExpected);
+    assert.equal(collection.size, activeExpected);
   });
 });

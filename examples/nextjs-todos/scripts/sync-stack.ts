@@ -16,7 +16,8 @@ import {
   startElectricServer,
   type RunningElectricServer,
 } from "../../../src/http/server.ts";
-import { closePool, ensureAndSeedTodos } from "../src/lib/db.ts";
+import { closePrisma } from "../src/lib/prisma.ts";
+import { ensureAndSeedTodos } from "../src/lib/seed.ts";
 import { EmbeddedTodosPgServer } from "./embedded-pg.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -148,7 +149,7 @@ export async function startLocalSyncStack(
     mode: useRealPostgres ? "postgres" : "embedded",
     electric,
     async stop() {
-      await closePool();
+      await closePrisma();
       await electric.stop();
       if (embeddedPg) {
         await embeddedPg.stop();

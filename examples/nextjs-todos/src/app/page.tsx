@@ -1,5 +1,5 @@
 import { TodosApp } from "@/components/todos-app";
-import { ensureAndSeedTodos } from "@/lib/db";
+import { ensureAndSeedTodos } from "@/lib/seed";
 
 export const dynamic = "force-dynamic";
 

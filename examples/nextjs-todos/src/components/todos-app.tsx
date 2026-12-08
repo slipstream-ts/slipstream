@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Shape, ShapeStream } from "@electric-sql/client";
+import { useLiveQuery } from "@tanstack/react-db";
 import {
   CheckCircle2,
   CircleDot,
@@ -17,6 +17,7 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
+import { resetTodosSeedAction } from "@/app/actions/todos";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,7 +39,16 @@ import {
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import type { Todo, TodoPriority, TodoTag } from "@/lib/types";
+import {
+  TodoPriority,
+  TodoTag,
+  type Todo,
+} from "@/generated/prisma/browser";
+import {
+  createTodosCollection,
+  type SyncStatusSnapshot,
+  type TodosCollection,
+} from "@/lib/collections";
 import { cn } from "@/lib/utils";
 
 const PRIORITIES: {
@@ -46,48 +56,37 @@ const PRIORITIES: {
   label: string;
   dotClass: string;
 }[] = [
-  { value: "high", label: "High", dotClass: "bg-rose-500" },
-  { value: "medium", label: "Medium", dotClass: "bg-amber-500" },
-  { value: "low", label: "Low", dotClass: "bg-zinc-400 dark:bg-zinc-500" },
+  { value: TodoPriority.high, label: "High", dotClass: "bg-rose-500" },
+  { value: TodoPriority.medium, label: "Medium", dotClass: "bg-amber-500" },
+  {
+    value: TodoPriority.low,
+    label: "Low",
+    dotClass: "bg-zinc-400 dark:bg-zinc-500",
+  },
 ];
 
-const TAGS: TodoTag[] = ["Engine", "Infra", "Design", "Docs"];
+const TAGS: TodoTag[] = [
+  TodoTag.Engine,
+  TodoTag.Infra,
+  TodoTag.Design,
+  TodoTag.Docs,
+];
 
 const TAG_STYLES: Record<TodoTag, string> = {
   Engine:
     "border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  Infra:
-    "border-sky-500/20 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+  Infra: "border-sky-500/20 bg-sky-500/10 text-sky-700 dark:text-sky-300",
   Design:
     "border-violet-500/20 bg-violet-500/10 text-violet-700 dark:text-violet-300",
-  Docs:
-    "border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  Docs: "border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300",
 };
 
-function coerceTodo(raw: Record<string, unknown>): Todo {
-  const completed =
-    raw.completed === true ||
-    raw.completed === "true" ||
-    raw.completed === "t" ||
-    raw.completed === 1 ||
-    raw.completed === "1";
-  const p = raw.priority;
-  const t = raw.tag;
-  return {
-    id: String(raw.id),
-    title: String(raw.title ?? ""),
-    completed,
-    priority: p === "low" || p === "medium" || p === "high" ? p : "medium",
-    tag:
-      t === "Engine" || t === "Infra" || t === "Design" || t === "Docs"
-        ? t
-        : "Engine",
-    created_at: String(raw.created_at ?? new Date().toISOString()),
-  };
+function toMillis(date: Date | string): number {
+  return date instanceof Date ? date.getTime() : Date.parse(String(date));
 }
 
-function formatRelativeTime(iso: string): string {
-  const ts = Date.parse(iso);
+function formatRelativeTime(date: Date | string): string {
+  const ts = toMillis(date);
   if (Number.isNaN(ts)) return "now";
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 45) return "just now";
@@ -98,28 +97,6 @@ function formatRelativeTime(iso: string): string {
   return `${Math.floor(hrs / 24)}d ago`;
 }
 
-interface SyncState {
-  status: "connecting" | "live" | "error";
-  offset: string;
-  handle?: string;
-  pulseKey: number;
-  errorMessage?: string;
-}
-
-type TodoPatch = Partial<
-  Pick<Todo, "title" | "completed" | "priority" | "tag">
->;
-
-function applyPatch(base: Todo, patch: TodoPatch): Todo {
-  return {
-    ...base,
-    title: patch.title !== undefined ? patch.title : base.title,
-    completed: patch.completed !== undefined ? patch.completed : base.completed,
-    priority: patch.priority !== undefined ? patch.priority : base.priority,
-    tag: patch.tag !== undefined ? patch.tag : base.tag,
-  };
-}
-
 export function TodosApp({
   initialTodos,
   electricUrl,
@@ -127,15 +104,165 @@ export function TodosApp({
   initialTodos: Todo[];
   electricUrl?: string;
 }) {
-  const [serverTodos, setServerTodos] = React.useState<Todo[]>(initialTodos);
-  const [optimisticPatches, setOptimisticPatches] = React.useState<
-    Record<string, TodoPatch | null>
-  >({});
-  const [optimisticAdds, setOptimisticAdds] = React.useState<Todo[]>([]);
+  const [collection, setCollection] = React.useState<TodosCollection | null>(
+    null
+  );
+  const [sync, setSync] = React.useState<SyncStatusSnapshot>({
+    status: "connecting",
+    pulseKey: 0,
+  });
 
+  React.useEffect(() => {
+    const resolvedUrl =
+      electricUrl ?? `${window.location.origin}/api/shape`;
+    const col = createTodosCollection({
+      shapeUrl: resolvedUrl,
+      onSyncActivity: (patch) => {
+        setSync((prev) => ({
+          ...prev,
+          ...patch,
+          pulseKey: prev.pulseKey + 1,
+        }));
+      },
+    });
+    setCollection(col);
+    return () => {
+      void col.cleanup();
+    };
+  }, [electricUrl]);
+
+  if (!collection) {
+    return (
+      <TodosSurface
+        todos={initialTodos}
+        sync={sync}
+        onAdd={() => {}}
+        onToggle={() => {}}
+        onPriorityChange={() => {}}
+        onSaveTitle={() => {}}
+        onDelete={() => {}}
+        onClearCompleted={() => {}}
+        onResetSeed={async () => {}}
+      />
+    );
+  }
+
+  return (
+    <LiveTodosBridge
+      collection={collection}
+      initialTodos={initialTodos}
+      sync={sync}
+      onSyncUpdate={(patch) =>
+        setSync((prev) => ({
+          ...prev,
+          ...patch,
+          pulseKey: prev.pulseKey + 1,
+        }))
+      }
+    />
+  );
+}
+
+function LiveTodosBridge({
+  collection,
+  initialTodos,
+  sync,
+  onSyncUpdate,
+}: {
+  collection: TodosCollection;
+  initialTodos: Todo[];
+  sync: SyncStatusSnapshot;
+  onSyncUpdate: (patch: Partial<SyncStatusSnapshot>) => void;
+}) {
+  const { data: liveRows, isReady } = useLiveQuery({
+    queryKey: ["todos"],
+    query: (q) => q.from({ todo: collection }),
+  });
+
+  React.useEffect(() => {
+    if (isReady && sync.status === "connecting") {
+      onSyncUpdate({ status: "live" });
+    }
+  }, [isReady, sync.status, onSyncUpdate]);
+
+  const todos = isReady ? liveRows : initialTodos;
+
+  return (
+    <TodosSurface
+      todos={todos}
+      sync={isReady && sync.status === "connecting" ? { ...sync, status: "live" } : sync}
+      onAdd={(input) => {
+        collection.insert({
+          id: crypto.randomUUID(),
+          title: input.title,
+          completed: false,
+          priority: input.priority,
+          tag: input.tag,
+          created_at: new Date(),
+        });
+      }}
+      onToggle={(todo) => {
+        collection.update(todo.id, (draft) => {
+          draft.completed = !draft.completed;
+        });
+      }}
+      onPriorityChange={(todo, nextPriority) => {
+        collection.update(todo.id, (draft) => {
+          draft.priority = nextPriority;
+        });
+      }}
+      onSaveTitle={(todo, nextTitle) => {
+        collection.update(todo.id, (draft) => {
+          draft.title = nextTitle;
+        });
+      }}
+      onDelete={(id) => {
+        collection.delete(id);
+      }}
+      onClearCompleted={(completedIds) => {
+        if (completedIds.length > 0) {
+          collection.delete(completedIds);
+        }
+      }}
+      onResetSeed={async () => {
+        const result = await resetTodosSeedAction();
+        await collection.utils.awaitTxId(result.txid);
+        onSyncUpdate({ status: "live", txid: result.txid });
+      }}
+    />
+  );
+}
+
+function TodosSurface({
+  todos: rawTodos,
+  sync,
+  onAdd,
+  onToggle,
+  onPriorityChange,
+  onSaveTitle,
+  onDelete,
+  onClearCompleted,
+  onResetSeed,
+}: {
+  todos: Todo[];
+  sync: SyncStatusSnapshot;
+  onAdd: (input: {
+    title: string;
+    priority: TodoPriority;
+    tag: TodoTag;
+  }) => void;
+  onToggle: (todo: Todo) => void;
+  onPriorityChange: (todo: Todo, priority: TodoPriority) => void;
+  onSaveTitle: (todo: Todo, title: string) => void;
+  onDelete: (id: string) => void;
+  onClearCompleted: (completedIds: string[]) => void;
+  onResetSeed: () => Promise<void>;
+}) {
   const [title, setTitle] = React.useState("");
-  const [priority, setPriority] = React.useState<TodoPriority>("medium");
-  const [tag, setTag] = React.useState<TodoTag>("Engine");
+  const [priority, setPriority] = React.useState<TodoPriority>(
+    TodoPriority.medium
+  );
+  const [tag, setTag] = React.useState<TodoTag>(TodoTag.Engine);
   const [filterTab, setFilterTab] = React.useState<
     "all" | "active" | "completed"
   >("all");
@@ -146,20 +273,13 @@ export function TodosApp({
   const [editingTitle, setEditingTitle] = React.useState("");
   const [isResetting, setIsResetting] = React.useState(false);
   const [isDark, setIsDark] = React.useState(false);
-  const [sync, setSync] = React.useState<SyncState>({
-    status: "connecting",
-    offset: "-1",
-    pulseKey: 0,
-  });
 
   const inputRef = React.useRef<HTMLInputElement>(null);
 
-  // Sync theme state on mount
   React.useEffect(() => {
     setIsDark(document.documentElement.classList.contains("dark"));
   }, []);
 
-  // Cmd/Ctrl + K focuses task composer
   React.useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -170,81 +290,6 @@ export function TodosApp({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
-
-  // Connect @electric-sql/client ShapeStream -> electric-ts
-  React.useEffect(() => {
-    const controller = new AbortController();
-    const resolvedUrl =
-      electricUrl ??
-      (typeof window !== "undefined"
-        ? `${window.location.origin}/api/shape`
-        : "http://127.0.0.1:3001/v1/shape");
-
-    const stream = new ShapeStream<Todo>({
-      url: resolvedUrl,
-      params: { table: "todos" },
-      liveSse: true,
-      signal: controller.signal,
-      onError: (err) => {
-        setSync((prev) => ({
-          ...prev,
-          status: "error",
-          errorMessage: err instanceof Error ? err.message : String(err),
-        }));
-      },
-    });
-
-    const shape = new Shape<Todo>(stream);
-
-    const applySnapshot = (rawRows: Todo[]) => {
-      const normalized = rawRows.map((r) => coerceTodo(r));
-      setServerTodos(normalized);
-      // Clear optimistic adds/patches that have arrived from WAL
-      const seenIds = new Set(normalized.map((t) => t.id));
-      setOptimisticAdds((prev) =>
-        prev.length === 0 ? prev : prev.filter((t) => !seenIds.has(t.id))
-      );
-      setOptimisticPatches((prev) => {
-        if (Object.keys(prev).length === 0) return prev;
-        const next: Record<string, TodoPatch | null> = {};
-        for (const [id, patch] of Object.entries(prev)) {
-          const serverRow = normalized.find((r) => r.id === id);
-          if (patch === null) {
-            if (serverRow) next[id] = null;
-          } else if (serverRow) {
-            const matches = Object.entries(patch).every(
-              ([k, v]) => serverRow[k as keyof Todo] === v
-            );
-            if (!matches) next[id] = patch;
-          }
-        }
-        return next;
-      });
-      setSync((prev) => ({
-        status: "live",
-        offset: shape.lastOffset,
-        handle: shape.handle,
-        pulseKey: prev.pulseKey + 1,
-      }));
-    };
-
-    const unsubscribe = shape.subscribe(({ rows }) => {
-      applySnapshot(rows);
-    });
-
-    void shape.rows
-      .then((rows) => {
-        if (!controller.signal.aborted) {
-          applySnapshot(rows);
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      unsubscribe();
-      controller.abort();
-    };
-  }, [electricUrl]);
 
   const toggleTheme = () => {
     const next = !isDark;
@@ -257,24 +302,13 @@ export function TodosApp({
     }
   };
 
-  // Merge server WAL state + in-flight optimistic mutations, sorted newest first
-  const todos = React.useMemo(() => {
-    const byId = new Map<string, Todo>();
-    for (const item of serverTodos) {
-      const patch = optimisticPatches[item.id];
-      if (patch === null) continue;
-      byId.set(item.id, patch ? applyPatch(item, patch) : item);
-    }
-    for (const added of optimisticAdds) {
-      if (!byId.has(added.id) && optimisticPatches[added.id] !== null) {
-        const patch = optimisticPatches[added.id];
-        byId.set(added.id, patch ? applyPatch(added, patch) : added);
-      }
-    }
-    return Array.from(byId.values()).toSorted((a, b) =>
-      b.created_at.localeCompare(a.created_at)
-    );
-  }, [serverTodos, optimisticPatches, optimisticAdds]);
+  const todos = React.useMemo(
+    () =>
+      rawTodos.toSorted(
+        (a, b) => toMillis(b.created_at) - toMillis(a.created_at)
+      ),
+    [rawTodos]
+  );
 
   const counts = React.useMemo(() => {
     let completed = 0;
@@ -296,122 +330,25 @@ export function TodosApp({
     });
   }, [todos, filterTab, activeTagFilter]);
 
-  async function handleAddTodo(e: React.FormEvent) {
+  function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     const trimmed = title.trim();
     if (!trimmed) return;
-
-    const tempId = `optimistic-${Date.now()}`;
-    const optimisticTodo: Todo = {
-      id: tempId,
-      title: trimmed,
-      completed: false,
-      priority,
-      tag,
-      created_at: new Date().toISOString(),
-    };
-
     setTitle("");
-    setOptimisticAdds((prev) => [optimisticTodo, ...prev]);
-
-    try {
-      const res = await fetch("/api/todos", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: trimmed, priority, tag }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { todo: Todo };
-        setOptimisticAdds((prev) =>
-          prev.map((item) => (item.id === tempId ? data.todo : item))
-        );
-      } else {
-        setOptimisticAdds((prev) => prev.filter((item) => item.id !== tempId));
-      }
-    } catch {
-      setOptimisticAdds((prev) => prev.filter((item) => item.id !== tempId));
-    }
+    onAdd({ title: trimmed, priority, tag });
   }
 
-  async function handleToggle(todo: Todo) {
-    const nextCompleted = !todo.completed;
-    setOptimisticPatches((prev) => ({
-      ...prev,
-      [todo.id]: { ...prev[todo.id], completed: nextCompleted },
-    }));
-
-    try {
-      await fetch(`/api/todos/${encodeURIComponent(todo.id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ completed: nextCompleted }),
-      });
-    } catch {
-      setOptimisticPatches((prev) => {
-        const copy = { ...prev };
-        delete copy[todo.id];
-        return copy;
-      });
-    }
-  }
-
-  async function handlePriorityChange(todo: Todo, nextPriority: TodoPriority) {
-    setOptimisticPatches((prev) => ({
-      ...prev,
-      [todo.id]: { ...prev[todo.id], priority: nextPriority },
-    }));
-    await fetch(`/api/todos/${encodeURIComponent(todo.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ priority: nextPriority }),
-    });
-  }
-
-  async function handleSaveEdit(todo: Todo) {
+  function commitInlineEdit(todo: Todo) {
     const trimmed = editingTitle.trim();
     setEditingId(null);
     if (!trimmed || trimmed === todo.title) return;
-
-    setOptimisticPatches((prev) => ({
-      ...prev,
-      [todo.id]: { ...prev[todo.id], title: trimmed },
-    }));
-    await fetch(`/api/todos/${encodeURIComponent(todo.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: trimmed }),
-    });
+    onSaveTitle(todo, trimmed);
   }
 
-  async function handleDelete(id: string) {
-    setOptimisticPatches((prev) => ({ ...prev, [id]: null }));
-    await fetch(`/api/todos/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
-  }
-
-  async function handleClearCompleted() {
-    const completedIds = todos.filter((t) => t.completed).map((t) => t.id);
-    if (completedIds.length === 0) return;
-
-    setOptimisticPatches((prev) => {
-      const next = { ...prev };
-      for (const id of completedIds) next[id] = null;
-      return next;
-    });
-    await fetch("/api/todos", { method: "DELETE" });
-  }
-
-  async function handleResetSeed() {
+  async function handleReset() {
     setIsResetting(true);
     try {
-      const res = await fetch("/api/todos/reset", { method: "POST" });
-      if (res.ok) {
-        const data = (await res.json()) as { todos: Todo[] };
-        setOptimisticAdds([]);
-        setOptimisticPatches({});
-        setServerTodos(data.todos);
-      }
+      await onResetSeed();
     } finally {
       setIsResetting(false);
     }
@@ -422,14 +359,12 @@ export function TodosApp({
 
   return (
     <div className="relative min-h-screen overflow-x-hidden">
-      {/* Subtle radial & grid surface wash */}
       <div
         aria-hidden="true"
         className="pointer-events-none fixed inset-0 -z-10 bg-[radial-gradient(ellipse_80%_50%_at_50%_-15%,rgba(16,185,129,0.09),transparent)] dark:bg-[radial-gradient(ellipse_80%_50%_at_50%_-15%,rgba(16,185,129,0.14),transparent)]"
       />
 
       <main className="mx-auto flex max-w-2xl flex-col gap-6 px-4 py-10 sm:px-6 sm:py-16">
-        {/* Top bar */}
         <header className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="bg-primary text-primary-foreground flex size-8 items-center justify-center rounded-lg shadow-xs">
@@ -446,13 +381,12 @@ export function TodosApp({
                 </span>
               </div>
               <span className="text-muted-foreground text-[11px]">
-                Zero-dependency Postgres WAL sync engine
+                TanStack DB · Prisma · Next.js Server Actions
               </span>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Live Sync Status Pill */}
             <div
               data-testid="sync-status-pill"
               className="bg-card/80 flex items-center gap-2 rounded-full border px-3 py-1 text-xs shadow-2xs backdrop-blur-xs"
@@ -482,16 +416,18 @@ export function TodosApp({
                     ? "Offline"
                     : "Syncing"}
               </span>
-              <span className="text-muted-foreground font-mono text-[11px]">
-                {sync.offset}
-              </span>
+              {sync.txid !== undefined ? (
+                <span className="text-muted-foreground font-mono text-[11px]">
+                  tx {sync.txid}
+                </span>
+              ) : null}
             </div>
 
             <Button
               type="button"
               variant="outline"
               size="sm"
-              onClick={handleResetSeed}
+              onClick={() => void handleReset()}
               disabled={isResetting}
               title="Reset sample tasks"
               className="h-7 gap-1.5 rounded-full px-2.5 text-xs"
@@ -519,7 +455,6 @@ export function TodosApp({
           </div>
         </header>
 
-        {/* Main Tasks Card */}
         <Card className="border-border/80 overflow-hidden shadow-sm">
           <CardHeader className="border-border/60 bg-muted/20 border-b pb-5">
             <div className="flex items-start justify-between gap-4">
@@ -528,10 +463,15 @@ export function TodosApp({
                   Workspace Tasks
                 </CardTitle>
                 <CardDescription className="text-xs sm:text-sm">
-                  Streamed straight from Postgres logical replication into{" "}
+                  Shared{" "}
                   <code className="bg-muted text-foreground rounded px-1 py-0.5 font-mono text-[11px]">
-                    @electric-sql/client
-                  </code>
+                    Prisma.Todo
+                  </code>{" "}
+                  model across{" "}
+                  <code className="bg-muted text-foreground rounded px-1 py-0.5 font-mono text-[11px]">
+                    @tanstack/react-db
+                  </code>{" "}
+                  & Server Actions
                 </CardDescription>
               </div>
 
@@ -549,8 +489,7 @@ export function TodosApp({
           </CardHeader>
 
           <CardContent className="flex flex-col gap-5 pt-5">
-            {/* Quick-Add Form */}
-            <form onSubmit={handleAddTodo} className="flex flex-col gap-2.5">
+            <form onSubmit={handleSubmit} className="flex flex-col gap-2.5">
               <div className="flex items-center gap-2">
                 <div className="relative flex-1">
                   <Plus className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" />
@@ -577,7 +516,6 @@ export function TodosApp({
                 </Button>
               </div>
 
-              {/* Composer metadata selectors */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <DropdownMenu>
@@ -649,7 +587,6 @@ export function TodosApp({
               </div>
             </form>
 
-            {/* Filter Tabs & Tag Filter Pills */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Tabs
                 value={filterTab}
@@ -701,7 +638,6 @@ export function TodosApp({
               </div>
             </div>
 
-            {/* Todo Rows */}
             <div
               data-testid="todos-list"
               className="border-border/70 bg-background/40 divide-border/60 divide-y overflow-hidden rounded-lg border"
@@ -746,7 +682,7 @@ export function TodosApp({
                     >
                       <Checkbox
                         checked={todo.completed}
-                        onCheckedChange={() => void handleToggle(todo)}
+                        onCheckedChange={() => onToggle(todo)}
                         aria-label={`Mark "${todo.title}" as ${
                           todo.completed ? "incomplete" : "complete"
                         }`}
@@ -758,10 +694,10 @@ export function TodosApp({
                             autoFocus
                             value={editingTitle}
                             onChange={(e) => setEditingTitle(e.target.value)}
-                            onBlur={() => void handleSaveEdit(todo)}
+                            onBlur={() => commitInlineEdit(todo)}
                             onKeyDown={(e) => {
                               if (e.key === "Enter") {
-                                void handleSaveEdit(todo);
+                                commitInlineEdit(todo);
                               } else if (e.key === "Escape") {
                                 setEditingId(null);
                               }
@@ -816,10 +752,7 @@ export function TodosApp({
                             <DropdownMenuRadioGroup
                               value={todo.priority}
                               onValueChange={(v) =>
-                                void handlePriorityChange(
-                                  todo,
-                                  v as TodoPriority
-                                )
+                                onPriorityChange(todo, v as TodoPriority)
                               }
                             >
                               {PRIORITIES.map((p) => (
@@ -848,7 +781,7 @@ export function TodosApp({
                           type="button"
                           variant="ghost"
                           size="icon"
-                          onClick={() => void handleDelete(todo.id)}
+                          onClick={() => onDelete(todo.id)}
                           aria-label={`Delete "${todo.title}"`}
                           className="text-muted-foreground hover:text-destructive size-7 opacity-70 transition-opacity group-hover:opacity-100 sm:opacity-0"
                         >
@@ -861,22 +794,20 @@ export function TodosApp({
               )}
             </div>
 
-            {/* Footer bar inside Card */}
             <div className="text-muted-foreground flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
               <div className="flex items-center gap-2 font-mono text-[11px]">
                 <Layers className="size-3.5 shrink-0" />
-                <span>GET /v1/shape?table=todos</span>
-                {sync.handle ? (
-                  <span className="text-muted-foreground/70 hidden sm:inline">
-                    · handle {sync.handle.slice(0, 12)}
-                  </span>
-                ) : null}
+                <span>electricCollectionOptions&lt;Todo&gt;</span>
               </div>
 
               {counts.completed > 0 ? (
                 <button
                   type="button"
-                  onClick={() => void handleClearCompleted()}
+                  onClick={() =>
+                    onClearCompleted(
+                      todos.filter((t) => t.completed).map((t) => t.id)
+                    )
+                  }
                   className="text-muted-foreground hover:text-foreground cursor-pointer text-xs underline-offset-4 transition-colors hover:underline"
                 >
                   Clear completed ({counts.completed})
@@ -891,15 +822,14 @@ export function TodosApp({
           </CardContent>
         </Card>
 
-        {/* Subtle architectural callout */}
         <footer className="text-muted-foreground flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
           <span className="inline-flex items-center gap-1.5">
             <Flame className="size-3 text-emerald-500" />
-            Mutations write to Postgres via{" "}
-            <code className="font-mono">/api/todos</code>; updates stream back
-            via <code className="font-mono">electric-ts</code> SSE.
+            Optimistic mutations via{" "}
+            <code className="font-mono">@tanstack/react-db</code> → Prisma
+            Server Actions → <code className="font-mono">awaitTxId</code>
           </span>
-          <span className="font-mono">Node 24 · node:sqlite · shadcn/ui</span>
+          <span className="font-mono">Prisma · TanStack DB · shadcn/ui</span>
         </footer>
       </main>
     </div>

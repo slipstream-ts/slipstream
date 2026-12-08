@@ -5,9 +5,10 @@
  * on `127.0.0.1:5432` and `DATABASE_URL` is not set — so anyone cloning the repo can run
  * `npm run dev` immediately without installing Docker or PostgreSQL first.
  *
- * Speaks standard PostgreSQL v3 TCP wire protocol (`Simple` + `Extended` queries) so
- * Next.js API routes use unmodified `pg` (`node-postgres`) `Pool`, while every committed
- * mutation emits a `CommittedTransaction` directly into `electric-ts`'s `ShapeManager`.
+ * Speaks standard PostgreSQL v3 TCP wire protocol (`Simple` + `Extended` queries, transactions,
+ * `RETURNING`, and `pg_current_xact_id()`) so Prisma (`@prisma/adapter-pg`) runs unmodified
+ * while every committed transaction emits a `CommittedTransaction` (with matching `xid`) into
+ * `electric-ts`'s `ShapeManager`.
  */
 
 import net from "node:net";
@@ -69,22 +70,31 @@ export const TODOS_RELATION: RelationInfo = {
     },
     {
       name: "created_at",
-      typeOid: 25,
-      typeName: "text",
+      typeOid: 1184,
+      typeName: "timestamptz",
       typeMod: -1,
       isKey: false,
     },
   ],
 };
 
-const SELECT_TODOS_COLUMNS = [
+const ALL_TODO_COLUMNS: Array<{ name: keyof SqliteTodoRow; typeOid: number }> = [
   { name: "id", typeOid: 25 },
   { name: "title", typeOid: 25 },
   { name: "completed", typeOid: 16 },
   { name: "priority", typeOid: 25 },
   { name: "tag", typeOid: 25 },
-  { name: "created_at", typeOid: 25 },
+  { name: "created_at", typeOid: 1184 },
 ];
+
+const COL_TYPE_MAP: Record<string, number> = {
+  id: 25,
+  title: 25,
+  completed: 16,
+  priority: 25,
+  tag: 25,
+  created_at: 1184,
+};
 
 function frame(typeChar: string, payload: Uint8Array): Buffer {
   const out = Buffer.allocUnsafe(5 + payload.byteLength);
@@ -178,15 +188,23 @@ function toRowData(row: SqliteTodoRow): RowData {
   };
 }
 
-function toWireValues(row: SqliteTodoRow): Array<string | null> {
-  return [
-    row.id,
-    row.title,
-    row.completed === 1 ? "t" : "f",
-    row.priority,
-    row.tag,
-    row.created_at,
-  ];
+function formatColWireValue(row: SqliteTodoRow, colName: string): string | null {
+  switch (colName) {
+    case "id":
+      return row.id;
+    case "title":
+      return row.title;
+    case "completed":
+      return row.completed === 1 ? "t" : "f";
+    case "priority":
+      return row.priority;
+    case "tag":
+      return row.tag;
+    case "created_at":
+      return row.created_at;
+    default:
+      return null;
+  }
 }
 
 function parseBoolParam(val: string | null | undefined): number {
@@ -195,13 +213,153 @@ function parseBoolParam(val: string | null | undefined): number {
   return v === "true" || v === "t" || v === "1" ? 1 : 0;
 }
 
+function normalizeTimestamp(val: string | null | undefined): string {
+  if (!val) return new Date().toISOString();
+  const parsed = Date.parse(val);
+  return Number.isNaN(parsed) ? val : new Date(parsed).toISOString();
+}
+
+function splitTopLevel(input: string, sep = ","): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      cur += ch;
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      cur += ch;
+    } else if (!inSingle && !inDouble) {
+      if (ch === "(") {
+        depth++;
+        cur += ch;
+      } else if (ch === ")") {
+        depth = Math.max(0, depth - 1);
+        cur += ch;
+      } else if (ch === sep && depth === 0) {
+        out.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim().length > 0) out.push(cur.trim());
+  return out;
+}
+
+function extractBalancedParens(
+  input: string,
+  startIdx: number
+): { content: string; endIdx: number } | null {
+  const openIdx = input.indexOf("(", startIdx);
+  if (openIdx === -1) return null;
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = openIdx; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (!inSingle && !inDouble) {
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0) {
+          return {
+            content: input.slice(openIdx + 1, i),
+            endIdx: i + 1,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseProjectionColumns(
+  selectList: string
+): Array<{ name: string; col: string; typeOid: number }> {
+  const trimmed = selectList.trim();
+  if (trimmed === "*") {
+    return ALL_TODO_COLUMNS.map((c) => ({
+      name: c.name,
+      col: c.name,
+      typeOid: c.typeOid,
+    }));
+  }
+  return splitTopLevel(trimmed).map((part) => {
+    const asMatch = /\bAS\s+"?([A-Za-z0-9_$.]+)"?\s*$/i.exec(part.trim());
+    const rawExpr = asMatch
+      ? part.trim().slice(0, asMatch.index).trim()
+      : part.trim();
+    const castInner = /^CAST\s*\((.+?)\s+AS\s+.+\)$/i.exec(rawExpr);
+    const unwrapped = castInner ? castInner[1]! : rawExpr;
+    const exprPart = unwrapped.replace(/::[A-Za-z0-9_".[\]]+/g, "").trim();
+    const identParts = exprPart
+      .split(".")
+      .map((s) => s.replace(/^"|"$/g, "").trim());
+    const col = identParts[identParts.length - 1]!.toLowerCase();
+    const alias = asMatch ? asMatch[1]! : identParts[identParts.length - 1]!;
+    return {
+      name: alias,
+      col,
+      typeOid: rawExpr.includes("::text") ? 25 : (COL_TYPE_MAP[col] ?? 25),
+    };
+  });
+}
+
+function parsePostgresArrayLiteral(raw: string): string[] {
+  const t = raw.trim();
+  if (t.startsWith("[") && t.endsWith("]")) {
+    try {
+      const arr = JSON.parse(t) as unknown[];
+      return arr.map(String);
+    } catch {
+      // fall through
+    }
+  }
+  if (t.startsWith("{") && t.endsWith("}")) {
+    const inner = t.slice(1, -1);
+    if (!inner) return [];
+    const out: string[] = [];
+    let cur = "";
+    let inQuotes = false;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i]!;
+      if (ch === '"' && inner[i - 1] !== "\\") {
+        inQuotes = !inQuotes;
+      } else if (ch === "," && !inQuotes) {
+        out.push(cur);
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    out.push(cur);
+    return out;
+  }
+  return [t];
+}
+
+interface ActiveConnectionTx {
+  xid: number;
+  changes: WalChange[];
+}
+
 export class EmbeddedTodosPgServer {
   public port = 0;
   private readonly db: DatabaseSync;
   private server: net.Server | null = null;
   private readonly sockets = new Set<net.Socket>();
   private currentLsn = 0x1000n;
-  private currentXid = 100;
+  private currentXid = 500;
   private txListeners: Array<(tx: CommittedTransaction) => Promise<void> | void> =
     [];
   private mutationChain: Promise<void> = Promise.resolve();
@@ -268,10 +426,10 @@ export class EmbeddedTodosPgServer {
     this.db.close();
   }
 
-  private selectAllRows(): SqliteTodoRow[] {
+  private selectAllRows(dir: "ASC" | "DESC" = "DESC"): SqliteTodoRow[] {
     return this.db
       .prepare(
-        "SELECT id, title, completed, priority, tag, created_at FROM todos ORDER BY created_at DESC"
+        `SELECT id, title, completed, priority, tag, created_at FROM todos ORDER BY created_at ${dir}`
       )
       .all() as unknown as SqliteTodoRow[];
   }
@@ -284,12 +442,11 @@ export class EmbeddedTodosPgServer {
       .get(id) as unknown as SqliteTodoRow | undefined;
   }
 
-  private emitTx(changes: WalChange[]): Promise<void> {
+  private broadcastCommittedTx(xid: number, changes: WalChange[]): Promise<void> {
     if (changes.length === 0) return Promise.resolve();
     this.currentLsn += 0x100n;
-    this.currentXid += 1;
     const tx: CommittedTransaction = {
-      xid: this.currentXid,
+      xid,
       lsn: this.currentLsn,
       commitTimestampUs: BigInt(Date.now()) * 1000n,
       changes,
@@ -302,20 +459,59 @@ export class EmbeddedTodosPgServer {
     return this.mutationChain;
   }
 
+  private recordChanges(
+    connTx: ActiveConnectionTx | null,
+    changes: WalChange[]
+  ): Promise<void> {
+    if (changes.length === 0) return Promise.resolve();
+    if (connTx) {
+      connTx.changes.push(...changes);
+      return Promise.resolve();
+    }
+    this.currentXid += 1;
+    return this.broadcastCommittedTx(this.currentXid, changes);
+  }
+
   private describeSql(sql: string): Array<{ name: string; typeOid: number }> | null {
-    const normalized = sql.trim().replace(/\s+/g, " ");
-    if (/^SELECT\s+COUNT\(\*\)\s+AS\s+count/i.test(normalized)) {
-      return [{ name: "count", typeOid: 20 }];
+    const normalized = sql.trim().replace(/;$/, "").replace(/\s+/g, " ");
+
+    if (/pg_current_xact_id/i.test(normalized)) {
+      const aliasMatch = /\bAS\s+"?([A-Za-z0-9_$]+)"?/i.exec(normalized);
+      return [{ name: aliasMatch?.[1] ?? "txid", typeOid: 25 }];
     }
+
+    if (/^SELECT\s+COUNT\(/i.test(normalized)) {
+      const aliasMatch = /\bAS\s+"?([A-Za-z0-9_$]+)"?/i.exec(normalized);
+      return [{ name: aliasMatch?.[1] ?? "count", typeOid: 20 }];
+    }
+
     if (/^SELECT\s+/i.test(normalized)) {
-      return SELECT_TODOS_COLUMNS;
+      const fromMatch = /^SELECT\s+(.+?)\s+FROM\s+/i.exec(normalized);
+      if (fromMatch) {
+        return parseProjectionColumns(fromMatch[1]!).map((p) => ({
+          name: p.name,
+          typeOid: p.typeOid,
+        }));
+      }
+      return [{ name: "?column?", typeOid: 25 }];
     }
+
+    const returningMatch = /\bRETURNING\s+(.+)$/i.exec(normalized);
+    if (returningMatch) {
+      return parseProjectionColumns(returningMatch[1]!).map((p) => ({
+        name: p.name,
+        typeOid: p.typeOid,
+      }));
+    }
+
     return null;
   }
 
   private async executeSql(
     sql: string,
-    params: Array<string | null>
+    params: Array<string | null>,
+    getConnTx: () => ActiveConnectionTx | null,
+    setConnTx: (tx: ActiveConnectionTx | null) => void
   ): Promise<{
     columns: Array<{ name: string; typeOid: number }> | null;
     rows: Array<Array<string | null>>;
@@ -323,62 +519,186 @@ export class EmbeddedTodosPgServer {
   }> {
     const normalized = sql.trim().replace(/;$/, "").replace(/\s+/g, " ");
 
-    if (/^CREATE\s+TABLE/i.test(normalized)) {
-      return { columns: null, rows: [], tag: "CREATE TABLE" };
+    if (/^BEGIN\b|^START\s+TRANSACTION\b/i.test(normalized)) {
+      this.currentXid += 1;
+      setConnTx({ xid: this.currentXid, changes: [] });
+      return { columns: null, rows: [], tag: "BEGIN" };
     }
 
-    if (/^SELECT\s+COUNT\(\*\)\s+AS\s+count\s+FROM\s+(?:public\.)?todos/i.test(normalized)) {
+    if (/^COMMIT\b/i.test(normalized)) {
+      const active = getConnTx();
+      setConnTx(null);
+      if (active && active.changes.length > 0) {
+        await this.broadcastCommittedTx(active.xid, active.changes);
+      }
+      return { columns: null, rows: [], tag: "COMMIT" };
+    }
+
+    if (/^ROLLBACK\b/i.test(normalized)) {
+      setConnTx(null);
+      return { columns: null, rows: [], tag: "ROLLBACK" };
+    }
+
+    if (/^(?:SAVEPOINT|RELEASE\s+SAVEPOINT|SET\b|DEALLOCATE\b|DISCARD\b)/i.test(normalized)) {
+      return { columns: null, rows: [], tag: "OK" };
+    }
+
+    if (/^(?:DO\s+\$\$|CREATE\s+TYPE|CREATE\s+TABLE)/i.test(normalized)) {
+      return { columns: null, rows: [], tag: "OK" };
+    }
+
+    if (/pg_current_xact_id/i.test(normalized)) {
+      let active = getConnTx();
+      if (!active) {
+        this.currentXid += 1;
+        active = { xid: this.currentXid, changes: [] };
+        setConnTx(active);
+      }
+      const cols = this.describeSql(normalized)!;
+      return {
+        columns: cols,
+        rows: [[String(active.xid)]],
+        tag: "SELECT 1",
+      };
+    }
+
+    if (/^SELECT\s+1\b/i.test(normalized) && !/\bFROM\b/i.test(normalized)) {
+      return {
+        columns: [{ name: "?column?", typeOid: 23 }],
+        rows: [["1"]],
+        tag: "SELECT 1",
+      };
+    }
+
+    // COUNT(*) queries from Prisma (`SELECT COUNT(*) AS "_count$_all" FROM ...`)
+    if (/^SELECT\s+COUNT\(/i.test(normalized)) {
+      const cols = this.describeSql(normalized)!;
       const row = this.db
         .prepare("SELECT COUNT(*) AS count FROM todos")
         .get() as { count: number };
       return {
-        columns: [{ name: "count", typeOid: 20 }],
+        columns: cols,
         rows: [[String(row.count)]],
         tag: "SELECT 1",
       };
     }
 
-    if (/^SELECT\s+.*FROM\s+(?:public\.)?todos\s+WHERE\s+id\s*=\s*\$1/i.test(normalized)) {
-      const found = this.selectRowById(String(params[0] ?? ""));
+    // SELECT FROM todos
+    if (/^SELECT\s+(.+?)\s+FROM\s+(?:"?public"?\.)?"?todos"?/i.test(normalized)) {
+      const fromMatch = /^SELECT\s+(.+?)\s+FROM\s+(?:"?public"?\.)?"?todos"?(.*)$/i.exec(
+        normalized
+      )!;
+      const proj = parseProjectionColumns(fromMatch[1]!);
+      const tail = fromMatch[2] ?? "";
+      const asc = /\bORDER\s+BY\b[^]*\bASC\b/i.test(tail);
+      let matched = this.selectAllRows(asc ? "ASC" : "DESC");
+
+      if (/\bWHERE\b/i.test(tail)) {
+        const idEqMatch = /"?id"?\s*=\s*\$(\d+)/i.exec(tail);
+        const inMatch = /"?id"?\s+IN\s*\(([^)]+)\)/i.exec(tail);
+        const anyMatch = /"?id"?\s*=\s*ANY\s*\(\$(\d+)/i.exec(tail);
+        if (idEqMatch) {
+          const pIdx = Number(idEqMatch[1]!) - 1;
+          const targetId = String(params[pIdx] ?? "");
+          matched = matched.filter((r) => r.id === targetId);
+        } else if (inMatch) {
+          const ids = new Set(
+            inMatch[1]!
+              .split(",")
+              .map((tok) => {
+                const m = /\$(\d+)/.exec(tok);
+                return m ? String(params[Number(m[1]!) - 1] ?? "") : "";
+              })
+          );
+          matched = matched.filter((r) => ids.has(r.id));
+        } else if (anyMatch) {
+          const raw = String(params[Number(anyMatch[1]!) - 1] ?? "{}");
+          const ids = new Set(parsePostgresArrayLiteral(raw));
+          matched = matched.filter((r) => ids.has(r.id));
+        }
+      }
+
+      const limitMatch = /\bLIMIT\s+\$(\d+|\d+)/i.exec(normalized);
+      if (limitMatch) {
+        const raw = limitMatch[1]!;
+        const lim = normalized.includes(`LIMIT $${raw}`)
+          ? Number(params[Number(raw) - 1] ?? matched.length)
+          : Number(raw);
+        if (!Number.isNaN(lim) && lim >= 0) {
+          matched = matched.slice(0, lim);
+        }
+      }
+
       return {
-        columns: SELECT_TODOS_COLUMNS,
-        rows: found ? [toWireValues(found)] : [],
-        tag: `SELECT ${found ? 1 : 0}`,
+        columns: proj.map((p) => ({ name: p.name, typeOid: p.typeOid })),
+        rows: matched.map((r) => proj.map((p) => formatColWireValue(r, p.col))),
+        tag: `SELECT ${matched.length}`,
       };
     }
 
-    if (/^SELECT\s+.*FROM\s+(?:public\.)?todos/i.test(normalized)) {
-      const all = this.selectAllRows();
-      return {
-        columns: SELECT_TODOS_COLUMNS,
-        rows: all.map(toWireValues),
-        tag: `SELECT ${all.length}`,
-      };
-    }
+    // INSERT INTO todos (...) VALUES (...) [RETURNING ...]
+    if (/^INSERT\s+INTO\s+(?:"?public"?\.)?"?todos"?/i.test(normalized)) {
+      const tableHeader = /^INSERT\s+INTO\s+(?:"?public"?\.)?"?todos"?/i.exec(
+        normalized
+      )!;
+      const colsParen = extractBalancedParens(
+        normalized,
+        tableHeader[0].length
+      );
+      const valuesKwIdx = colsParen
+        ? normalized.toUpperCase().indexOf("VALUES", colsParen.endIdx)
+        : normalized.toUpperCase().indexOf("VALUES");
+      const valsParen =
+        valuesKwIdx !== -1
+          ? extractBalancedParens(normalized, valuesKwIdx)
+          : null;
 
-    if (/^INSERT\s+INTO\s+(?:public\.)?todos/i.test(normalized)) {
-      const id = String(params[0] ?? "");
-      const title = String(params[1] ?? "");
-      const completed = parseBoolParam(params[2]);
-      const priority = String(params[3] ?? "medium");
-      const tag = String(params[4] ?? "Engine");
-      const createdAt = String(params[5] ?? new Date().toISOString());
+      const colNames = colsParen
+        ? splitTopLevel(colsParen.content).map((c) =>
+            c.replace(/"/g, "").trim().toLowerCase()
+          )
+        : ["id", "title", "completed", "priority", "tag", "created_at"];
+      const valTokens = valsParen
+        ? splitTopLevel(valsParen.content)
+        : ["$1", "$2", "$3", "$4", "$5", "$6"];
+
+      const record: Record<string, string | null> = {};
+      for (let i = 0; i < colNames.length; i++) {
+        const col = colNames[i]!;
+        const tok = valTokens[i] ?? "";
+        const pMatch = /\$(\d+)/.exec(tok);
+        if (pMatch) {
+          record[col] = params[Number(pMatch[1]!) - 1] ?? null;
+        } else if (/^DEFAULT$|^CURRENT_TIMESTAMP$|^NOW\(\)$/i.test(tok)) {
+          record[col] = null;
+        } else {
+          record[col] = tok.replace(/^'|'$/g, "");
+        }
+      }
+
+      const inserted: SqliteTodoRow = {
+        id: String(record.id ?? crypto.randomUUID()),
+        title: String(record.title ?? ""),
+        completed: parseBoolParam(record.completed),
+        priority: String(record.priority ?? "medium"),
+        tag: String(record.tag ?? "Engine"),
+        created_at: normalizeTimestamp(record.created_at),
+      };
 
       this.db
         .prepare(
           "INSERT OR REPLACE INTO todos (id, title, completed, priority, tag, created_at) VALUES (?, ?, ?, ?, ?, ?)"
         )
-        .run(id, title, completed, priority, tag, createdAt);
+        .run(
+          inserted.id,
+          inserted.title,
+          inserted.completed,
+          inserted.priority,
+          inserted.tag,
+          inserted.created_at
+        );
 
-      const inserted: SqliteTodoRow = {
-        id,
-        title,
-        completed,
-        priority,
-        tag,
-        created_at: createdAt,
-      };
-      await this.emitTx([
+      await this.recordChanges(getConnTx(), [
         {
           kind: "insert",
           relation: TODOS_RELATION,
@@ -386,81 +706,88 @@ export class EmbeddedTodosPgServer {
         },
       ]);
 
+      const returningMatch = /\bRETURNING\s+(.+)$/i.exec(normalized);
+      if (returningMatch) {
+        const proj = parseProjectionColumns(returningMatch[1]!);
+        return {
+          columns: proj.map((p) => ({ name: p.name, typeOid: p.typeOid })),
+          rows: [proj.map((p) => formatColWireValue(inserted, p.col))],
+          tag: "INSERT 0 1",
+        };
+      }
       return { columns: null, rows: [], tag: "INSERT 0 1" };
     }
 
-    if (/^UPDATE\s+(?:public\.)?todos\s+SET\s+completed\s*=\s*\$1\s+WHERE\s+id\s*=\s*\$2/i.test(normalized)) {
-      const completed = parseBoolParam(params[0]);
-      const id = String(params[1] ?? "");
-      const before = this.selectRowById(id);
-      if (!before) return { columns: null, rows: [], tag: "UPDATE 0" };
+    // UPDATE todos SET ... WHERE ... [RETURNING ...]
+    if (/^UPDATE\s+(?:"?public"?\.)?"?todos"?\s+SET\s+/i.test(normalized)) {
+      const updMatch =
+        /^UPDATE\s+(?:"?public"?\.)?"?todos"?\s+SET\s+(.+?)\s+WHERE\s+(.+?)(?:\s+RETURNING\s+(.+))?$/i.exec(
+          normalized
+        );
+      if (!updMatch) return { columns: null, rows: [], tag: "UPDATE 0" };
 
-      this.db
-        .prepare("UPDATE todos SET completed = ? WHERE id = ?")
-        .run(completed, id);
-      const after: SqliteTodoRow = { ...before, completed };
-      await this.emitTx([
-        {
-          kind: "update",
-          relation: TODOS_RELATION,
-          oldRow: toRowData(before),
-          keyRow: null,
-          newRow: toRowData(after),
-          unchangedToastColumns: new Set(),
-        },
-      ]);
-      return { columns: null, rows: [], tag: "UPDATE 1" };
-    }
+      const setClause = updMatch[1]!;
+      const whereClause = updMatch[2]!;
+      const returningClause = updMatch[3];
 
-    if (/^UPDATE\s+(?:public\.)?todos\s+SET\s+(title|priority|tag)\s*=\s*\$1\s+WHERE\s+id\s*=\s*\$2/i.test(normalized)) {
-      const match = /^UPDATE\s+(?:public\.)?todos\s+SET\s+(title|priority|tag)\s*=/i.exec(
-        normalized
-      )!;
-      const col = match[1]!.toLowerCase() as "title" | "priority" | "tag";
-      const val = String(params[0] ?? "");
-      const id = String(params[1] ?? "");
-      const before = this.selectRowById(id);
-      if (!before) return { columns: null, rows: [], tag: "UPDATE 0" };
+      const idMatch = /"?id"?\s*=\s*\$(\d+)/i.exec(whereClause);
+      const targetId = idMatch
+        ? String(params[Number(idMatch[1]!) - 1] ?? "")
+        : "";
+      const before = this.selectRowById(targetId);
+      if (!before) {
+        return {
+          columns: returningClause
+            ? parseProjectionColumns(returningClause).map((p) => ({
+                name: p.name,
+                typeOid: p.typeOid,
+              }))
+            : null,
+          rows: [],
+          tag: "UPDATE 0",
+        };
+      }
 
-      this.db
-        .prepare(`UPDATE todos SET ${col} = ? WHERE id = ?`)
-        .run(val, id);
-      const after: SqliteTodoRow = { ...before, [col]: val };
-      await this.emitTx([
-        {
-          kind: "update",
-          relation: TODOS_RELATION,
-          oldRow: toRowData(before),
-          keyRow: null,
-          newRow: toRowData(after),
-          unchangedToastColumns: new Set(),
-        },
-      ]);
-      return { columns: null, rows: [], tag: "UPDATE 1" };
-    }
+      const after: SqliteTodoRow = { ...before };
+      for (const assign of splitTopLevel(setClause)) {
+        const eqIdx = assign.indexOf("=");
+        if (eqIdx === -1) continue;
+        const col = assign
+          .slice(0, eqIdx)
+          .replace(/"/g, "")
+          .trim()
+          .toLowerCase();
+        const rhs = assign.slice(eqIdx + 1).trim();
+        const pMatch = /\$(\d+)/.exec(rhs);
+        const val = pMatch ? params[Number(pMatch[1]!) - 1] : rhs.replace(/^'|'$/g, "");
 
-    if (/^UPDATE\s+(?:public\.)?todos\s+SET\s+title\s*=\s*\$1,\s*completed\s*=\s*\$2,\s*priority\s*=\s*\$3,\s*tag\s*=\s*\$4\s+WHERE\s+id\s*=\s*\$5/i.test(normalized)) {
-      const title = String(params[0] ?? "");
-      const completed = parseBoolParam(params[1]);
-      const priority = String(params[2] ?? "medium");
-      const tag = String(params[3] ?? "Engine");
-      const id = String(params[4] ?? "");
-      const before = this.selectRowById(id);
-      if (!before) return { columns: null, rows: [], tag: "UPDATE 0" };
+        if (col === "title" && val !== null && val !== undefined) {
+          after.title = String(val);
+        } else if (col === "completed") {
+          after.completed = parseBoolParam(val);
+        } else if (col === "priority" && val !== null && val !== undefined) {
+          after.priority = String(val);
+        } else if (col === "tag" && val !== null && val !== undefined) {
+          after.tag = String(val);
+        } else if (col === "created_at" && val !== null && val !== undefined) {
+          after.created_at = normalizeTimestamp(val);
+        }
+      }
 
       this.db
         .prepare(
-          "UPDATE todos SET title = ?, completed = ?, priority = ?, tag = ? WHERE id = ?"
+          "UPDATE todos SET title = ?, completed = ?, priority = ?, tag = ?, created_at = ? WHERE id = ?"
         )
-        .run(title, completed, priority, tag, id);
-      const after: SqliteTodoRow = {
-        ...before,
-        title,
-        completed,
-        priority,
-        tag,
-      };
-      await this.emitTx([
+        .run(
+          after.title,
+          after.completed,
+          after.priority,
+          after.tag,
+          after.created_at,
+          after.id
+        );
+
+      await this.recordChanges(getConnTx(), [
         {
           kind: "update",
           relation: TODOS_RELATION,
@@ -470,31 +797,68 @@ export class EmbeddedTodosPgServer {
           unchangedToastColumns: new Set(),
         },
       ]);
+
+      if (returningClause) {
+        const proj = parseProjectionColumns(returningClause);
+        return {
+          columns: proj.map((p) => ({ name: p.name, typeOid: p.typeOid })),
+          rows: [proj.map((p) => formatColWireValue(after, p.col))],
+          tag: "UPDATE 1",
+        };
+      }
       return { columns: null, rows: [], tag: "UPDATE 1" };
     }
 
-    if (/^DELETE\s+FROM\s+(?:public\.)?todos\s+WHERE\s+id\s*=\s*\$1/i.test(normalized)) {
-      const id = String(params[0] ?? "");
-      const before = this.selectRowById(id);
-      if (!before) return { columns: null, rows: [], tag: "DELETE 0" };
+    // DELETE FROM todos [WHERE ...] [RETURNING ...]
+    if (/^DELETE\s+FROM\s+(?:"?public"?\.)?"?todos"?/i.test(normalized)) {
+      const delMatch =
+        /^DELETE\s+FROM\s+(?:"?public"?\.)?"?todos"?(?:\s+WHERE\s+(.+?))?(?:\s+RETURNING\s+(.+))?$/i.exec(
+          normalized
+        );
+      const whereClause = delMatch?.[1] ?? "";
+      const returningClause = delMatch?.[2];
 
-      this.db.prepare("DELETE FROM todos WHERE id = ?").run(id);
-      const oldRow = toRowData(before);
-      await this.emitTx([
-        {
-          kind: "delete",
-          relation: TODOS_RELATION,
-          oldRow,
-          keyRow: oldRow,
-        },
-      ]);
-      return { columns: null, rows: [], tag: "DELETE 1" };
-    }
+      let targets = this.selectAllRows();
+      if (whereClause && !/^1\s*=\s*1$/.test(whereClause.trim())) {
+        const inMatch = /"?id"?\s+IN\s*\(([^)]+)\)/i.exec(whereClause);
+        const anyMatch = /"?id"?\s*=\s*ANY\s*\(\$(\d+)/i.exec(whereClause);
+        const idEqMatch = /"?id"?\s*=\s*\$(\d+)/i.exec(whereClause);
+        const completedEqMatch = /"?completed"?\s*=\s*(?:\$(\d+)|TRUE|FALSE)/i.exec(
+          whereClause
+        );
 
-    if (/^DELETE\s+FROM\s+(?:public\.)?todos\s+WHERE\s+completed\s*=\s*TRUE/i.test(normalized)) {
-      const targets = this.selectAllRows().filter((r) => r.completed === 1);
-      this.db.prepare("DELETE FROM todos WHERE completed = 1").run();
-      await this.emitTx(
+        if (inMatch) {
+          const ids = new Set(
+            inMatch[1]!.split(",").map((tok) => {
+              const m = /\$(\d+)/.exec(tok);
+              return m ? String(params[Number(m[1]!) - 1] ?? "") : "";
+            })
+          );
+          targets = targets.filter((r) => ids.has(r.id));
+        } else if (anyMatch) {
+          const raw = String(params[Number(anyMatch[1]!) - 1] ?? "{}");
+          const ids = new Set(parsePostgresArrayLiteral(raw));
+          targets = targets.filter((r) => ids.has(r.id));
+        } else if (idEqMatch) {
+          const targetId = String(params[Number(idEqMatch[1]!) - 1] ?? "");
+          targets = targets.filter((r) => r.id === targetId);
+        } else if (completedEqMatch) {
+          const want = completedEqMatch[1]
+            ? parseBoolParam(params[Number(completedEqMatch[1]) - 1])
+            : /TRUE/i.test(completedEqMatch[0])
+              ? 1
+              : 0;
+          targets = targets.filter((r) => r.completed === want);
+        }
+      }
+
+      const delStmt = this.db.prepare("DELETE FROM todos WHERE id = ?");
+      for (const row of targets) {
+        delStmt.run(row.id);
+      }
+
+      await this.recordChanges(
+        getConnTx(),
         targets.map((r) => {
           const oldRow = toRowData(r);
           return {
@@ -505,23 +869,17 @@ export class EmbeddedTodosPgServer {
           };
         })
       );
-      return { columns: null, rows: [], tag: `DELETE ${targets.length}` };
-    }
 
-    if (/^DELETE\s+FROM\s+(?:public\.)?todos$/i.test(normalized)) {
-      const targets = this.selectAllRows();
-      this.db.prepare("DELETE FROM todos").run();
-      await this.emitTx(
-        targets.map((r) => {
-          const oldRow = toRowData(r);
-          return {
-            kind: "delete" as const,
-            relation: TODOS_RELATION,
-            oldRow,
-            keyRow: oldRow,
-          };
-        })
-      );
+      if (returningClause) {
+        const proj = parseProjectionColumns(returningClause);
+        return {
+          columns: proj.map((p) => ({ name: p.name, typeOid: p.typeOid })),
+          rows: targets.map((r) =>
+            proj.map((p) => formatColWireValue(r, p.col))
+          ),
+          tag: `DELETE ${targets.length}`,
+        };
+      }
       return { columns: null, rows: [], tag: `DELETE ${targets.length}` };
     }
 
@@ -531,10 +889,12 @@ export class EmbeddedTodosPgServer {
   private async handleClient(socket: net.Socket): Promise<void> {
     let buffer: Buffer = Buffer.alloc(0);
     let closed = false;
+    let activeTx: ActiveConnectionTx | null = null;
     const waiters: Array<() => void> = [];
 
     socket.on("data", (chunk: Buffer) => {
-      buffer = buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([buffer, chunk]);
+      buffer =
+        buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([buffer, chunk]);
       const w = waiters.shift();
       if (w) w();
     });
@@ -552,7 +912,6 @@ export class EmbeddedTodosPgServer {
       return buffer.length >= n;
     };
 
-    // Read StartupMessage (or SSLRequest 80877103)
     if (!(await waitBytes(8))) return;
     let startupLen = buffer.readInt32BE(0);
     const startupCode = buffer.readInt32BE(4);
@@ -565,16 +924,12 @@ export class EmbeddedTodosPgServer {
     if (!(await waitBytes(startupLen))) return;
     buffer = buffer.subarray(startupLen);
 
-    // Trust AuthOk + Server metadata + ReadyForQuery
     const authOk = Buffer.alloc(4);
     authOk.writeInt32BE(0, 0);
     socket.write(frame("R", authOk));
-    socket.write(
-      frame("S", encoder.encode("server_version\0" + "17.0\0"))
-    );
-    socket.write(
-      frame("S", encoder.encode("client_encoding\0" + "UTF8\0"))
-    );
+    socket.write(frame("S", encoder.encode("server_version\0" + "17.0\0")));
+    socket.write(frame("S", encoder.encode("client_encoding\0" + "UTF8\0")));
+    socket.write(frame("S", encoder.encode("TimeZone\0" + "UTC\0")));
     const keyData = Buffer.alloc(8);
     keyData.writeInt32BE(1, 0);
     keyData.writeInt32BE(2, 4);
@@ -586,6 +941,8 @@ export class EmbeddedTodosPgServer {
       string,
       { sql: string; params: Array<string | null> }
     >();
+
+    const txStateChar = (): "I" | "T" => (activeTx ? "T" : "I");
 
     while (!closed) {
       if (!(await waitBytes(5))) break;
@@ -605,7 +962,14 @@ export class EmbeddedTodosPgServer {
           .decode(payload.subarray(0, payload.length - 1))
           .trim();
         try {
-          const result = await this.executeSql(sql, []);
+          const result = await this.executeSql(
+            sql,
+            [],
+            () => activeTx,
+            (next) => {
+              activeTx = next;
+            }
+          );
           if (result.columns) {
             socket.write(encodeRowDescription(result.columns));
             for (const row of result.rows) {
@@ -621,7 +985,7 @@ export class EmbeddedTodosPgServer {
             )
           );
         }
-        socket.write(encodeReadyForQuery("I"));
+        socket.write(encodeReadyForQuery(txStateChar()));
         continue;
       }
 
@@ -715,7 +1079,14 @@ export class EmbeddedTodosPgServer {
           continue;
         }
         try {
-          const result = await this.executeSql(portal.sql, portal.params);
+          const result = await this.executeSql(
+            portal.sql,
+            portal.params,
+            () => activeTx,
+            (next) => {
+              activeTx = next;
+            }
+          );
           for (const row of result.rows) {
             socket.write(encodeDataRow(row));
           }
@@ -732,13 +1103,12 @@ export class EmbeddedTodosPgServer {
       }
 
       if (type === "C") {
-        // Close statement or portal -> CloseComplete ('3')
         socket.write(frame("3", new Uint8Array(0)));
         continue;
       }
 
       if (type === "S") {
-        socket.write(encodeReadyForQuery("I"));
+        socket.write(encodeReadyForQuery(txStateChar()));
         continue;
       }
     }
