@@ -203,6 +203,47 @@ export function shiftSqlPositionalParams(sql: string, offset: number): string {
   return out;
 }
 
+const AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
+  "schema",
+  "table",
+  "where",
+  "params",
+  "andWhere",
+  "columns",
+  "replica",
+  "cache",
+  "headers",
+]);
+
+/**
+ * Says why a value returned by the `shape` hook is not a usable transform, or
+ * returns `null` when it is one.
+ *
+ * Anything that is not understood must deny the request. Treating it as "no
+ * changes" would serve the shape exactly as the client asked for it, which is what
+ * happens with a misspelled key (`andwhere`), or with a `Response` built by another
+ * fetch implementation (`undici`, `node-fetch`): it is not an instance of the global
+ * `Response` and has no own keys.
+ */
+export function invalidAuthTransformReason(value: unknown): string | null {
+  if (typeof value !== "object" || value === null) {
+    return `a ${value === null ? "null" : typeof value}`;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    const ctorName =
+      (proto as { constructor?: { name?: string } }).constructor?.name ||
+      "unknown class";
+    return `a ${ctorName} instance instead of a plain object (to send a response, return the global Response)`;
+  }
+  for (const key of Object.keys(value)) {
+    if (!AUTH_TRANSFORM_KEYS.has(key)) {
+      return `an object with the unknown key "${key}"`;
+    }
+  }
+  return null;
+}
+
 function highestPositionalParam(sql: string): number {
   let highest = 0;
   for (const tok of tokenizeWhereClause(sql)) {

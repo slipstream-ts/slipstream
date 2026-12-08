@@ -55,6 +55,7 @@ import {
 import {
   applyAuthTransformToDefinition,
   ensureAuthResponseCors,
+  invalidAuthTransformReason,
   normalizeElectricAuth,
   type ElectricAuthConfig,
   type ElectricAuthResult,
@@ -397,6 +398,30 @@ export function createElectricCoreHandler(
       }
       if (authResult === false) {
         return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
+      }
+      if (
+        authResult !== true &&
+        authResult !== null &&
+        authResult !== undefined
+      ) {
+        // Only `true` / `undefined` / `null` allow the shape unchanged. Any other
+        // value that is not a valid transform denies the request (see
+        // `invalidAuthTransformReason`): the alternative is serving it unscoped.
+        const invalidReason = invalidAuthTransformReason(authResult);
+        if (invalidReason) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              msg: "auth shape hook returned an unsupported value, request denied",
+              returned: invalidReason,
+            })
+          );
+          return jsonErrorPlan(
+            "Auth hook returned an unsupported value",
+            500,
+            sendCacheHeaders
+          );
+        }
       }
       if (authResult && typeof authResult === "object") {
         try {

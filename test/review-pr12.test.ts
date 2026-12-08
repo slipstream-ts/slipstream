@@ -315,3 +315,50 @@ describe("Auth hook: client-supplied filters cannot widen the hook's scope", () 
     }
   });
 });
+
+describe("Auth hook: unexpected return values fail closed", () => {
+  const cases: Array<[string, unknown]> = [
+    // e.g. `import { Response } from "undici"` or node-fetch: not `instanceof` the global Response.
+    [
+      "a Response from another fetch implementation",
+      { status: 401, statusText: "Unauthorized", headers: new Map(), body: null },
+    ],
+    ["a misspelled transform key", { andwhere: { sql: "user_id = $1", params: ["user_alice"] } }],
+    ["a string", "forbidden"],
+    ["a number", 403],
+  ];
+  for (const [label, value] of cases) {
+    it(`does not serve the unscoped shape when the hook returns ${label}`, async () => {
+      const server = await startMockServer(
+        (async () => value) as unknown as ElectricAuthConfig
+      );
+      try {
+        const res = await server.handler(
+          new Request(shapeUrl(server.url, {}))
+        );
+        const text = await res.text();
+        assert.ok(
+          res.status >= 400,
+          `expected an error, got ${res.status} with body ${text.slice(0, 200)}`
+        );
+        assert.ok(!text.includes("user_bob"), "must not serve other users' rows");
+      } finally {
+        await server.stop();
+      }
+    });
+  }
+
+  it("still allows `true`, `undefined`, `null` and an empty transform", async () => {
+    for (const value of [true, undefined, null, {}]) {
+      const server = await startMockServer(
+        (async () => value) as unknown as ElectricAuthConfig
+      );
+      try {
+        const res = await server.handler(new Request(shapeUrl(server.url, {})));
+        assert.equal(res.status, 200, `value ${String(value)} should allow`);
+      } finally {
+        await server.stop();
+      }
+    }
+  });
+});
