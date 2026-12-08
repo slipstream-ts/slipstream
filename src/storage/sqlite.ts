@@ -216,11 +216,38 @@ export function computeDefaultSqliteMemoryBudget(totalMemBytes: number): {
   };
 }
 
+/**
+ * Reads a whole, non-negative number from the environment. Anything else is an
+ * error: `Number.parseInt` would read "64MB" as 64, which silently turns a 64 MiB
+ * cache into 64 KiB.
+ */
 function parseNonNegativeIntEnv(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === "") return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  const trimmed = raw.trim();
+  const parsed = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(parsed)) {
+    throw new Error(
+      `${name} must be a non-negative whole number without a unit suffix, got "${raw}"`
+    );
+  }
+  return parsed;
+}
+
+const INT32_MAX = 2_147_483_647;
+
+/**
+ * Validates a number before it is interpolated into a PRAGMA statement. Negative,
+ * non-finite or oversized values otherwise become SQL syntax errors
+ * (`cache_size = --5` starts a comment) or are silently read as 0 by SQLite.
+ */
+function pragmaInt(name: string, value: number, max: number): number {
+  if (!Number.isFinite(value) || value < 0 || value > max) {
+    throw new RangeError(
+      `SQLite option ${name} must be a number between 0 and ${max}, got ${value}`
+    );
+  }
+  return Math.floor(value);
 }
 
 export class SqliteShapeLogStore implements ShapeLogStore {
@@ -247,28 +274,40 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     // Explicit sizes win: KiB/bytes first, then MB (the server fills those from
     // ELECTRIC_SQLITE_CACHE_MB / ELECTRIC_SQLITE_MMAP_MB). Otherwise the KB/bytes
     // environment variables apply, then a budget scaled to the machine's memory.
-    const cacheSizeKb =
+    const cacheSizeKb = pragmaInt(
+      options.cacheSizeKb !== undefined ? "cacheSizeKb" : "cacheSizeMb",
       options.cacheSizeKb ??
-      (options.cacheSizeMb !== undefined
-        ? Math.round(options.cacheSizeMb * 1024)
-        : parseNonNegativeIntEnv(
-            "ELECTRIC_SQLITE_CACHE_KB",
-            autoBudget.cacheSizeKb
-          ));
-    const mmapSizeBytes =
+        (options.cacheSizeMb !== undefined
+          ? Math.round(options.cacheSizeMb * 1024)
+          : parseNonNegativeIntEnv(
+              "ELECTRIC_SQLITE_CACHE_KB",
+              autoBudget.cacheSizeKb
+            )),
+      INT32_MAX
+    );
+    const mmapSizeBytes = pragmaInt(
+      options.mmapSizeBytes !== undefined ? "mmapSizeBytes" : "mmapSizeMb",
       options.mmapSizeBytes ??
-      (options.mmapSizeMb !== undefined
-        ? Math.round(options.mmapSizeMb * 1024 * 1024)
-        : parseNonNegativeIntEnv(
-            "ELECTRIC_SQLITE_MMAP_BYTES",
-            autoBudget.mmapSizeBytes
-          ));
-    const walAutocheckpointPages =
+        (options.mmapSizeMb !== undefined
+          ? Math.round(options.mmapSizeMb * 1024 * 1024)
+          : parseNonNegativeIntEnv(
+              "ELECTRIC_SQLITE_MMAP_BYTES",
+              autoBudget.mmapSizeBytes
+            )),
+      Number.MAX_SAFE_INTEGER
+    );
+    const walAutocheckpointPages = pragmaInt(
+      "walAutocheckpointPages",
       options.walAutocheckpointPages ??
-      parseNonNegativeIntEnv("ELECTRIC_SQLITE_WAL_AUTOCHECKPOINT", 1000);
-    const journalSizeLimitBytes =
+        parseNonNegativeIntEnv("ELECTRIC_SQLITE_WAL_AUTOCHECKPOINT", 1000),
+      INT32_MAX
+    );
+    const journalSizeLimitBytes = pragmaInt(
+      "journalSizeLimitBytes",
       options.journalSizeLimitBytes ??
-      parseNonNegativeIntEnv("ELECTRIC_SQLITE_JOURNAL_SIZE_LIMIT", 33_554_432);
+        parseNonNegativeIntEnv("ELECTRIC_SQLITE_JOURNAL_SIZE_LIMIT", 33_554_432),
+      Number.MAX_SAFE_INTEGER
+    );
 
     const autoVacuumMigrateMaxBytes =
       options.autoVacuumMigrateMaxBytes ??

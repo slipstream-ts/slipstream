@@ -351,3 +351,107 @@ describe("PR #21 review: SQLite disk reclaim", () => {
     }
   });
 });
+
+describe("PR #21 review: SQLite tuning knobs", () => {
+  function withEnv(vars: Record<string, string>, fn: () => void): void {
+    const saved: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(vars)) {
+      saved[k] = process.env[k];
+      process.env[k] = v;
+    }
+    try {
+      fn();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+
+  it("applies the cache, mmap, autocheckpoint and journal limits it was given", () => {
+    const { dir, dbPath } = tmpDb("electric-sqlite-knobs-");
+    const store = new SqliteShapeLogStore(dbPath, {
+      cacheSizeKb: 8192,
+      mmapSizeBytes: 16_777_216,
+      walAutocheckpointPages: 500,
+      journalSizeLimitBytes: 8_388_608,
+    });
+    try {
+      assert.equal(pragmaOf(store, "cache_size"), -8192);
+      assert.equal(pragmaOf(store, "mmap_size"), 16_777_216);
+      assert.equal(pragmaOf(store, "wal_autocheckpoint"), 500);
+      assert.equal(pragmaOf(store, "journal_size_limit"), 8_388_608);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies MB-named sizes, including fractions, and lets KiB/bytes options win", () => {
+    const store = new SqliteShapeLogStore(":memory:", {
+      cacheSizeMb: 0.5,
+      mmapSizeMb: 0,
+    });
+    try {
+      assert.equal(pragmaOf(store, "cache_size"), -512);
+    } finally {
+      store.close();
+    }
+    const explicit = new SqliteShapeLogStore(":memory:", {
+      cacheSizeKb: 2048,
+      cacheSizeMb: 64,
+    });
+    try {
+      assert.equal(pragmaOf(explicit, "cache_size"), -2048);
+    } finally {
+      explicit.close();
+    }
+  });
+
+  it("rejects a size with a unit suffix instead of silently reading it as KiB or bytes", () => {
+    for (const [name, value] of [
+      ["ELECTRIC_SQLITE_CACHE_KB", "64MB"],
+      ["ELECTRIC_SQLITE_MMAP_BYTES", "64MiB"],
+      ["ELECTRIC_SQLITE_WAL_AUTOCHECKPOINT", "1e3"],
+      ["ELECTRIC_SQLITE_JOURNAL_SIZE_LIMIT", "32m"],
+      ["ELECTRIC_SQLITE_CACHE_KB", "-1"],
+    ] as const) {
+      withEnv({ [name]: value }, () => {
+        let store: SqliteShapeLogStore | undefined;
+        try {
+          assert.throws(
+            () => {
+              store = new SqliteShapeLogStore(":memory:");
+            },
+            new RegExp(name),
+            `${name}=${value} must be rejected`
+          );
+        } finally {
+          store?.close();
+        }
+      });
+    }
+  });
+
+  it("rejects out-of-range option values with a clear error", () => {
+    for (const options of [
+      { cacheSizeKb: -5 },
+      { cacheSizeKb: Number.NaN },
+      { mmapSizeBytes: -1 },
+      { walAutocheckpointPages: 1e20 },
+      { journalSizeLimitBytes: Number.POSITIVE_INFINITY },
+      // The MB-named options the server fills from ELECTRIC_SQLITE_CACHE_MB / _MMAP_MB.
+      { cacheSizeMb: -1 },
+      { cacheSizeMb: Number.NaN },
+      { mmapSizeMb: -0.5 },
+      { cacheSizeMb: 1e12 },
+    ]) {
+      assert.throws(
+        () => new SqliteShapeLogStore(":memory:", options),
+        RangeError,
+        `${JSON.stringify(options)} must be rejected with a RangeError`
+      );
+    }
+  });
+});
