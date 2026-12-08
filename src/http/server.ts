@@ -250,7 +250,12 @@ export async function startElectricServer(
   if (shapeTtlMs && shapeTtlMs > 0) {
     const sweepMs = Math.min(Math.max(Math.floor(shapeTtlMs / 4), 1000), 60_000);
     evictionTimer = setInterval(() => {
-      shapeManager.evictStaleShapes();
+      try {
+        shapeManager.evictStaleShapes();
+      } catch {
+        // An exception thrown from a timer is an uncaught exception: a failed sweep must
+        // not take the server down. The next sweep tries again.
+      }
     }, sweepMs);
     evictionTimer.unref?.();
   }

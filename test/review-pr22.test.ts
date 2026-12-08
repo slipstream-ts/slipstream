@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
+import type { PublicationManager } from "../src/pg/publication-manager.ts";
 import { startElectricServer } from "../src/http/server.ts";
 import type { ShapeLogStore } from "../src/storage/interface.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
@@ -177,6 +178,29 @@ describe("Shape eviction: sweep timer lifecycle", () => {
     assert.equal(sweeps, 0, "the sweep timer must not fire after stop()");
   });
 
+  it("does not let a failing sweep escape the timer as an uncaught exception", async () => {
+    const db = createFakeDb();
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: fakeProvider(db),
+      shapeTtlMs: 4000, // sweeps every 1000 ms
+    });
+
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    process.on("uncaughtException", onUncaught);
+    try {
+      server.shapeManager.evictStaleShapes = () => {
+        throw new Error("disk I/O error");
+      };
+      await new Promise((r) => setTimeout(r, 1300));
+      assert.deepEqual(uncaught, []);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      await server.stop();
+    }
+  });
 });
 
 describe("Shape eviction: never evicts what is still in use", () => {
@@ -192,7 +216,6 @@ describe("Shape eviction: never evicts what is still in use", () => {
       ["t1"]
     );
   });
-
 
   it("serves a new subquery shape over HTTP when maxShapes is smaller than its dependency chain", async () => {
     const db = createFakeDb();
@@ -218,7 +241,6 @@ describe("Shape eviction: never evicts what is still in use", () => {
       await server.stop();
     }
   });
-
 
   it("keeps a subquery dependency alive while the shape that needs it is still taking its snapshot", async () => {
     const db = createFakeDb();
@@ -279,7 +301,6 @@ describe("Shape eviction: never evicts what is still in use", () => {
     assert.ok(ids.has("t2"), "the move-in for t2 never reached the outer shape");
   });
 
-
   it("does not TTL-evict a shape that a live request is waiting on", async () => {
     const { manager } = createManager({ shapeTtlMs: 60_000 });
     const watched = await manager.getOrCreateShape(notesDef("a"));
@@ -303,7 +324,6 @@ describe("Shape eviction: never evicts what is still in use", () => {
     assert.deepEqual(manager.evictStaleShapes(t0 + 61_000), [watched.handle]);
   });
 
-
   it("counts a live request as a use of the shape until the request ends", async () => {
     const { manager } = createManager({ shapeTtlMs: 60_000 });
     const shape = await manager.getOrCreateShape(notesDef("a"));
@@ -319,7 +339,6 @@ describe("Shape eviction: never evicts what is still in use", () => {
     assert.deepEqual(manager.evictStaleShapes(), []);
     assert.equal(shape.isInvalidated, false);
   });
-
 
   it("does not LRU-evict shapes that live requests are waiting on", async () => {
     const { manager } = createManager({ maxShapes: 2 });
@@ -348,7 +367,6 @@ describe("Shape eviction: never evicts what is still in use", () => {
     assert.equal(a.isInvalidated, false);
     assert.equal(b.isInvalidated, false);
   });
-
 
   it("answers 409, not 500, when a shape is evicted before the request that created it has read it", async () => {
     const db = createFakeDb();
@@ -387,7 +405,6 @@ describe("Shape eviction: never evicts what is still in use", () => {
     }
   });
 
-
   it("does not LRU-evict a shape that was used a moment ago", async () => {
     const { manager } = createManager({ maxShapes: 1, maxShapesGraceMs: 5000 });
     const a = await manager.getOrCreateShape(notesDef("a"));
@@ -403,7 +420,6 @@ describe("Shape eviction: never evicts what is still in use", () => {
     assert.deepEqual(manager.evictStaleShapes(Date.now() + 6000), [a.handle]);
     assert.equal(b.isInvalidated, false);
   });
-
 
   it("does not thrash when more shapes are being watched than maxShapes allows", async () => {
     const db = createFakeDb();
@@ -557,7 +573,6 @@ describe("Shape eviction: bookkeeping", () => {
     );
   });
 
-
   it("counts a request that reuses an existing shape as a use of it", async () => {
     const { manager } = createManager({ maxShapes: 2 });
     const a = await manager.getOrCreateShape(notesDef("a"));
@@ -571,4 +586,125 @@ describe("Shape eviction: bookkeeping", () => {
     assert.equal(b.isInvalidated, true);
   });
 
+  it("keeps a shape whose storage could not be deleted and carries on with the others", async () => {
+    const store = new MemoryShapeLogStore();
+    const realDelete = store.deleteShape.bind(store);
+    let failuresLeft = 1;
+    store.deleteShape = (handle: string) => {
+      if (failuresLeft > 0) {
+        failuresLeft--;
+        throw new Error("database or disk is full");
+      }
+      realDelete(handle);
+    };
+    const errors: string[] = [];
+    const db = createFakeDb();
+    const manager = new ShapeManager({
+      store,
+      shapeTtlMs: 60_000,
+      snapshotProvider: fakeProvider(db),
+      onShapeError: (handle) => errors.push(handle),
+    });
+
+    const a = await manager.getOrCreateShape(notesDef("a"));
+    const b = await manager.getOrCreateShape(notesDef("b"));
+    const t0 = Date.now();
+    manager.touchShape(a.handle, t0 - 120_000);
+    manager.touchShape(b.handle, t0 - 120_000);
+
+    let evicted: string[] = [];
+    assert.doesNotThrow(() => {
+      evicted = manager.evictStaleShapes(t0);
+    });
+    assert.deepEqual(evicted, [b.handle], "the sweep stopped at the first failure");
+
+    // `a` still has its rows on disk, so it must keep serving them rather than be
+    // half-deleted (gone from memory, back from the dead after a restart).
+    assert.equal(a.isInvalidated, false);
+    assert.ok(store.getShapeMeta(a.handle));
+    assert.deepEqual(errors, [a.handle]);
+
+    assert.deepEqual(manager.evictStaleShapes(t0), [a.handle]);
+    assert.deepEqual(store.listHandles(), []);
+  });
+
+  it("does not unpublish a new shape's table when evicting another shape fails", async () => {
+    const store = new MemoryShapeLogStore();
+    const realDelete = store.deleteShape.bind(store);
+    let failuresLeft = 1;
+    store.deleteShape = (handle: string) => {
+      if (failuresLeft > 0) {
+        failuresLeft--;
+        throw new Error("database or disk is full");
+      }
+      realDelete(handle);
+    };
+    const published = new Map<string, string>();
+    const publicationManager = {
+      async addShape(handle: string, rel: { table: string }) {
+        published.set(handle, rel.table);
+      },
+      async removeShape(handle: string) {
+        published.delete(handle);
+      },
+    } as unknown as PublicationManager;
+    const db = createFakeDb();
+    const manager = new ShapeManager({
+      store,
+      maxShapes: 1,
+      maxShapesGraceMs: 0,
+      publicationManager,
+      snapshotProvider: {
+        ...fakeProvider(db),
+        async getRelationInfo(_schema, table) {
+          return db.tables[table]!.rel;
+        },
+      },
+    });
+
+    const users = await manager.getOrCreateShape({
+      schema: "public",
+      table: "users",
+      replica: "default",
+    });
+    // Creating `notes` pushes the cache over the cap; evicting `users` fails.
+    const notes = await manager.getOrCreateShape({
+      schema: "public",
+      table: "notes",
+      replica: "default",
+    });
+
+    assert.equal(notes.isInvalidated, false);
+    assert.equal(users.isInvalidated, false, "its storage is still there");
+    assert.deepEqual(
+      Array.from(new Set(published.values())).sort(),
+      ["notes", "users"],
+      "a live shape's table was removed from the publication"
+    );
+  });
+
+  it("removes an evicted shape's rows from the row-membership index", async () => {
+    // The routing cleanup reads the shape's row keys from the store, and eviction now
+    // deletes the storage first: the keys must be collected before that.
+    for (const store of [
+      new MemoryShapeLogStore(),
+      new SqliteShapeLogStore(":memory:"),
+    ]) {
+      const { manager } = createManager({ shapeTtlMs: 60_000, store });
+      const shape = await manager.getOrCreateShape(notesDef("a"));
+      const routers = (
+        manager as unknown as {
+          tableRouters: Map<string, { rowMembership: Map<string, unknown> }>;
+        }
+      ).tableRouters;
+      const membership = routers.get("public.notes")!.rowMembership;
+      assert.equal(membership.size, 1, "the equality-routed shape tracks its row");
+
+      const t0 = Date.now();
+      manager.touchShape(shape.handle, t0 - 120_000);
+      assert.deepEqual(manager.evictStaleShapes(t0), [shape.handle]);
+      assert.equal(membership.size, 0, "the evicted shape is still in the index");
+      assert.deepEqual(store.listHandles(), []);
+    }
+  });
 });

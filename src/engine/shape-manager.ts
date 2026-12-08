@@ -1540,10 +1540,18 @@ export class ShapeManager {
     }
     if (!instance) return false;
 
-    this.invalidateShapeInstance(instance, null);
+    // Storage first: if this throws (disk full, I/O error) the shape is left fully intact.
+    // The other order leaves it gone from memory but still on disk, and the next restart
+    // would rehydrate it under its old handle without the changes it missed.
+    // Unregistering the shape's routing reads its row keys from the store (#19), so they
+    // are collected before the store forgets them.
+    const routedRowKeys = instance.isInvalidated
+      ? undefined
+      : this.routedRowKeys(instance);
+    this.store.deleteShape(instance.handle);
+    this.invalidateShapeInstance(instance, null, routedRowKeys);
     this.byHandle.delete(instance.handle);
     this.lastAccessedAt.delete(instance.handle);
-    this.store.deleteShape(instance.handle);
     return true;
   }
 
@@ -1561,6 +1569,25 @@ export class ShapeManager {
     if (this.shapeTtlMs <= 0 && this.maxShapes <= 0) {
       return evicted;
     }
+
+    // One shape whose storage cannot be deleted must not abort the pass (or, from the sweep
+    // timer, the process). It stays in service and a later pass tries again.
+    const evict = (handle: string): void => {
+      try {
+        if (this.deleteShape({ handle })) {
+          evicted.push(handle);
+        }
+      } catch (err) {
+        try {
+          this.onShapeError?.(
+            handle,
+            err instanceof Error ? err : new Error(String(err))
+          );
+        } catch {
+          // Never let an error hook break the eviction pass
+        }
+      }
+    };
 
     const canEvict = (handle: string): boolean => {
       if (handle === keepHandle) return false;
@@ -1587,9 +1614,7 @@ export class ShapeManager {
       for (const [handle, lastAccess] of Array.from(this.lastAccessedAt.entries())) {
         if (nowMs - lastAccess < this.shapeTtlMs) break;
         if (!canEvict(handle)) continue;
-        if (this.deleteShape({ handle })) {
-          evicted.push(handle);
-        }
+        evict(handle);
       }
     }
 
@@ -1600,17 +1625,13 @@ export class ShapeManager {
       for (const [handle, instance] of Array.from(this.byHandle.entries())) {
         if (this.byHandle.size <= this.maxShapes) break;
         if (!instance.isInvalidated || handle === keepHandle) continue;
-        if (this.deleteShape({ handle })) {
-          evicted.push(handle);
-        }
+        evict(handle);
       }
       for (const [handle, lastAccess] of Array.from(this.lastAccessedAt.entries())) {
         if (this.byHandle.size <= this.maxShapes) break;
         if (nowMs - lastAccess < this.maxShapesGraceMs) continue;
         if (!canEvict(handle)) continue;
-        if (this.deleteShape({ handle })) {
-          evicted.push(handle);
-        }
+        evict(handle);
       }
     }
 
@@ -1675,14 +1696,15 @@ export class ShapeManager {
 
   private invalidateShapeInstance(
     shape: ShapeInstance,
-    replacementHandle: string | null
+    replacementHandle: string | null,
+    routedRowKeys?: Iterable<string>
   ): void {
     if (shape.isInvalidated) return;
 
     const tableKey = `${shape.definition.schema}.${shape.definition.table}`;
     const bucket = this.tableRouters.get(tableKey);
     if (bucket) {
-      this.unregisterShapeRouting(bucket, shape);
+      this.unregisterShapeRouting(bucket, shape, routedRowKeys);
     }
     if (this.activeByShapeKey.get(shape.shapeKey) === shape) {
       this.activeByShapeKey.delete(shape.shapeKey);
@@ -1810,9 +1832,25 @@ export class ShapeManager {
     meta.eq = { col: bestCol, val: bestVal };
   }
 
+  /**
+   * The row keys `instance` added to its table's membership index (none for shapes that
+   * are not routed through the equality index). Materialized, so the result stays valid
+   * after the shape's storage is deleted.
+   */
+  private routedRowKeys(instance: ShapeInstance): string[] {
+    if (!instance.onRowMembershipChange) return [];
+    // The store holds exactly the rows this shape added to the membership index.
+    return Array.from(
+      this.store.getRowKeys
+        ? this.store.getRowKeys(instance.handle)
+        : this.store.getAllRowStates(instance.handle).keys()
+    );
+  }
+
   private unregisterShapeRouting(
     bucket: TableRoutingBucket,
-    instance: ShapeInstance
+    instance: ShapeInstance,
+    routedRowKeys?: Iterable<string>
   ): void {
     bucket.unfiltered.delete(instance);
     bucket.complexFiltered.delete(instance);
@@ -1833,9 +1871,11 @@ export class ShapeManager {
 
     if (instance.onRowMembershipChange) {
       // The store holds exactly the rows this shape added to the membership index.
-      const keys = this.store.getRowKeys
-        ? this.store.getRowKeys(instance.handle)
-        : this.store.getAllRowStates(instance.handle).keys();
+      const keys =
+        routedRowKeys ??
+        (this.store.getRowKeys
+          ? this.store.getRowKeys(instance.handle)
+          : this.store.getAllRowStates(instance.handle).keys());
       for (const rowKey of keys) {
         removeRowMember(bucket.rowMembership, rowKey, instance);
       }
