@@ -7,6 +7,7 @@ import {
   pgArrayParser,
   resolvePgTypeOid,
 } from "../src/pg/oids.ts";
+import { PublicationManager } from "../src/pg/publication-manager.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { compactEntrySlice } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
@@ -213,5 +214,176 @@ describe("Correctness fixes", () => {
       (manager as unknown as { inFlightWalBuffers: Set<unknown> }).inFlightWalBuffers.size,
       0
     );
+  });
+
+  it("PublicationManager resets flushScheduled when removeShape cancels debounceTimer", async () => {
+    let alterCalls = 0;
+    const pub = new PublicationManager({
+      databaseUrl: "postgres://localhost:5432/fake",
+      publicationName: "electric_pub",
+      updateDebounceTimeoutMs: 40,
+      overrideAddTableToPublication: async () => {
+        alterCalls++;
+      },
+    });
+    // Stub out DB client queries inside withClient so executeFlushPass runs offline
+    (
+      pub as unknown as {
+        withClient: <T>(fn: (client: unknown) => Promise<T>) => Promise<T>;
+      }
+    ).withClient = async (fn) =>
+      fn({
+        async query(sql: string) {
+          if (sql.includes("FROM pg_publication p")) {
+            return [
+              {
+                rows: [
+                  {
+                    can_alter_publication: "t",
+                    publishes_all_operations: "t",
+                    publishes_generated_columns: "f",
+                  },
+                ],
+              },
+            ];
+          }
+          if (sql.includes("FROM pg_publication_rel")) {
+            return [{ rows: [] }];
+          }
+          if (sql.includes("JOIN pg_namespace pn")) {
+            return [
+              {
+                rows: [{ schema: "public", table: "items", replident: "f" }],
+              },
+            ];
+          }
+          if (sql.includes("SELECT relreplident FROM pg_class")) {
+            return [{ rows: [{ relreplident: "f" }] }];
+          }
+          return [{ rows: [] }];
+        },
+      });
+
+    try {
+      const firstAdd = pub.addShape("h1", {
+        oid: 5001,
+        schema: "public",
+        table: "items",
+      });
+      // Immediately catch rejection before removeShape cancels it
+      const firstResult = firstAdd.then(
+        () => "unexpected-resolve",
+        (err: Error) => err.message
+      );
+      await pub.removeShape("h1");
+      assert.match(await firstResult, /removed before updating publication/i);
+
+      // Subsequent addShape after cancellation must schedule and execute a fresh flush
+      await pub.addShape("h2", {
+        oid: 5001,
+        schema: "public",
+        table: "items",
+      });
+      assert.equal(alterCalls, 1);
+    } finally {
+      await pub.close();
+    }
+  });
+
+  it("ShapeManager does not leak empty tableRouters entries on failed or deleted shapes", async () => {
+    let failMidStream = false;
+    const manager = new ShapeManager({
+      store: new MemoryShapeLogStore(),
+      publicationManager: {
+        async addShape() {},
+        async removeShape() {},
+      } as never,
+      snapshotProvider: {
+        async getRelationInfo(_schema, table) {
+          if (table.startsWith("missing_")) return null;
+          return {
+            oid: 9201,
+            schema: "public",
+            table,
+            replicaIdentity: "f",
+            columns: [
+              {
+                name: "id",
+                typeOid: 23,
+                typeName: "int4",
+                typeMod: -1,
+                isKey: true,
+                pkIndex: 0,
+                notNull: true,
+              },
+            ],
+          };
+        },
+        async queryTableSnapshotStream(def, onBatch) {
+          const relation = {
+            oid: 9201,
+            schema: "public",
+            table: def.table,
+            replicaIdentity: "f" as const,
+            columns: [
+              {
+                name: "id",
+                typeOid: 23,
+                typeName: "int4",
+                typeMod: -1,
+                isKey: true,
+                pkIndex: 0,
+                notNull: true,
+              },
+            ],
+          };
+          await onBatch([{ id: 1 }], { relation, lsn: 10n });
+          if (failMidStream) {
+            throw new Error("simulated mid-stream snapshot failure");
+          }
+          return { relation, lsn: 10n };
+        },
+        async queryTableSnapshot() {
+          throw new Error("unused");
+        },
+      },
+    });
+
+    const routers = (
+      manager as unknown as { tableRouters: Map<string, unknown> }
+    ).tableRouters;
+
+    for (let i = 0; i < 50; i++) {
+      await assert.rejects(() =>
+        manager.getOrCreateShape({
+          schema: "public",
+          table: `missing_${i}`,
+          replica: "default",
+        })
+      );
+    }
+    assert.equal(routers.size, 0);
+
+    // Mid-stream failure after bucket allocation must also clean up empty bucket
+    failMidStream = true;
+    await assert.rejects(() =>
+      manager.getOrCreateShape({
+        schema: "public",
+        table: "stream_fail_tbl",
+        replica: "default",
+      })
+    );
+    assert.equal(routers.size, 0);
+
+    // Valid shape allocates 1 bucket, and deleting the last shape removes the empty bucket
+    failMidStream = false;
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "temp_tbl",
+      replica: "default",
+    });
+    assert.equal(routers.size, 1);
+    assert.equal(manager.deleteShape({ handle: shape.handle }), true);
+    assert.equal(routers.size, 0);
   });
 });
