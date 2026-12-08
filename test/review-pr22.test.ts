@@ -469,3 +469,54 @@ describe("Shape eviction: never evicts what is still in use", () => {
     }
   });
 });
+
+describe("Shape eviction: bookkeeping", () => {
+  it("evicts a subquery dependency once the shapes that needed it are gone", async () => {
+    const { manager, store } = createManager({ shapeTtlMs: 60_000 });
+    const outer = await manager.getOrCreateShape(tasksOfActiveUsersDef);
+    const [depHandle] = handlesForTable(store, "users");
+    assert.ok(depHandle);
+
+    const t0 = Date.now();
+    manager.touchShape(depHandle, t0 - 120_000);
+    manager.touchShape(outer.handle, t0 - 120_000);
+
+    assert.deepEqual(manager.evictStaleShapes(t0), [outer.handle]);
+    assert.deepEqual(
+      manager.evictStaleShapes(t0),
+      [depHandle],
+      "the dependency stays pinned by a shape that no longer exists"
+    );
+    assert.deepEqual(store.listHandles(), []);
+  });
+
+  it("pins a dependency re-wired after a restart, and lets it go with its dependents", async () => {
+    const first = createManager({ shapeTtlMs: 60_000 });
+    const outer = await first.manager.getOrCreateShape(tasksOfActiveUsersDef);
+    const [depHandle] = handlesForTable(first.store, "users");
+    assert.ok(depHandle);
+
+    // "Restart": a second manager rehydrates both shapes from the same store.
+    const { manager, store } = createManager({
+      shapeTtlMs: 60_000,
+      store: first.store,
+      db: first.db,
+    });
+    assert.ok(manager.getShapeByHandle(outer.handle), "the outer shape is rehydrated");
+
+    const t0 = Date.now();
+    manager.touchShape(depHandle, t0 - 120_000);
+    assert.deepEqual(
+      manager.evictStaleShapes(t0),
+      [],
+      "the rehydrated outer shape still needs its dependency"
+    );
+
+    manager.touchShape(depHandle, t0 - 120_000);
+    manager.touchShape(outer.handle, t0 - 120_000);
+    assert.deepEqual(manager.evictStaleShapes(t0), [outer.handle]);
+    assert.deepEqual(manager.evictStaleShapes(t0), [depHandle]);
+    assert.deepEqual(store.listHandles(), []);
+  });
+
+});

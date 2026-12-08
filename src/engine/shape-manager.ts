@@ -1572,7 +1572,14 @@ export class ShapeManager {
         return false;
       }
       const children = this.dependentChildren.get(handle);
-      return !children || children.size === 0;
+      if (!children) return true;
+      // A shape that was evicted or invalidated no longer needs its dependencies.
+      for (const child of children) {
+        if (child.isInvalidated) children.delete(child);
+      }
+      if (children.size > 0) return false;
+      this.dependentChildren.delete(handle);
+      return true;
     };
 
     if (this.shapeTtlMs > 0) {
