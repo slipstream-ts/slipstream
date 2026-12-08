@@ -36,19 +36,20 @@ import type {
   ShapeLogStore,
   StoredLogEntry,
 } from "../storage/interface.ts";
-import type {
-  ChangeMessage,
-  CommittedTransaction,
-  ControlMessage,
-  PgSnapshot,
-  QualifiedTable,
-  RelationInfo,
-  RowData,
-  ShapeDefinition,
-  ShapeLogMessage,
-  ShapeSchema,
-  TableSnapshot,
-  WalChange,
+import {
+  isChangeMessage,
+  type ChangeMessage,
+  type CommittedTransaction,
+  type ControlMessage,
+  type PgSnapshot,
+  type QualifiedTable,
+  type RelationInfo,
+  type RowData,
+  type ShapeDefinition,
+  type ShapeLogMessage,
+  type ShapeSchema,
+  type TableSnapshot,
+  type WalChange,
 } from "../types.ts";
 import type { WaitResult } from "../engine/shape-instance.ts";
 import { parseLiveSelectSync, type ParsedLiveSelect } from "./pg-ast.ts";
@@ -370,15 +371,14 @@ export class LiveQueryInstance {
    * recent deltas so active polling clients continue without `409` resets.
    */
   public compact(options?: CompactionOptions): CompactionStats {
+    const prevTotal = this.store.getEntryCount(this.handle);
     const keepTailCount = options?.keepTailCount ?? this.autoCompactKeepTail;
-    const stats = this.store.compact(this.handle, {
+    let stats = this.store.compact(this.handle, {
       keepTailCount,
       purgeTombstones: options?.purgeTombstones,
     });
     if (options?.purgeTombstones) {
-      this.minValidOffset =
-        this.store.getShapeMeta(this.handle)?.minValidOffset ??
-        this.minValidOffset;
+      stats = this.rebaseSnapshotAfterPurge(prevTotal, stats);
     }
     if (this.autoCompactThreshold > 0) {
       const step = Math.max(
@@ -392,6 +392,211 @@ export class LiveQueryInstance {
       );
     }
     return stats;
+  }
+
+  /**
+   * When `compact(..., { purgeTombstones: true })` advances `minValidOffset` past the original
+   * `0_inf` snapshot boundary, rebases the compacted head snapshot onto `(rebaseTx, maxOp+1 .. inf)`
+   * and sets `minValidOffset` to the first rebased snapshot offset (`rebaseTx_(maxOp+1)` or `rebaseTx_inf`).
+   *
+   * That guarantees:
+   * 1. Every historical pre-compaction offset `<= rebaseTx_maxOp` is `< minValidOffset` -> `409 must-refetch`.
+   * 2. Every retained tail offset (`txOffset > rebaseTx`) is `> minValidOffset` -> uninterrupted incremental polling.
+   * 3. Every fresh / refetching `offset=-1` initial sync paginates across chunk boundaries `>= minValidOffset`
+   *    with zero `409` refetch loops (even under small `chunkBytesThreshold` / `defaultPageSize`).
+   */
+  private rebaseSnapshotAfterPurge(
+    prevTotal: number,
+    baseStats: CompactionStats
+  ): CompactionStats {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta || meta.minValidOffset === "-1") {
+      return baseStats;
+    }
+
+    const parsedMin = parseConcreteOffset(meta.minValidOffset);
+    if (!parsedMin) {
+      this.minValidOffset = meta.minValidOffset;
+      return baseStats;
+    }
+
+    if (parsedMin.txOffset === 0n) {
+      // Only initial snapshot entries (`0_0 .. 0_inf`) were in the compacted head — zero post-snapshot
+      // WAL tombstones could have been purged, so keep `minValidOffset` aligned with `this.minValidOffset`.
+      return baseStats;
+    }
+
+    if (!Number.isFinite(parsedMin.opOffset)) {
+      // Already rebased at `<rebaseTx>_inf` with zero intervening WAL transactions in the head
+      this.minValidOffset = meta.minValidOffset;
+      return baseStats;
+    }
+
+    const rebaseTx = parsedMin.txOffset;
+    const allMsgs: ShapeLogMessage[] = [];
+    let cursor = "-1";
+    while (true) {
+      const res = this.store.readChunk(this.handle, cursor, 100_000);
+      for (const m of res.entries) allMsgs.push(m);
+      if (!res.hasMore && !res.hitChunkBoundary) break;
+      if (res.nextOffset === cursor) break;
+      cursor = res.nextOffset;
+    }
+
+    const headAcc = new Map<string, { value: RowData; rank?: number }>();
+    const tailEntries: StoredLogEntry[] = [];
+    let maxOpInRebaseTx = parsedMin.opOffset;
+
+    for (const m of allMsgs) {
+      if (!isChangeMessage(m)) continue;
+      const parsed = m.offset ? parseConcreteOffset(m.offset) : null;
+      if (!parsed || parsed.txOffset <= rebaseTx) {
+        if (
+          parsed &&
+          parsed.txOffset === rebaseTx &&
+          Number.isFinite(parsed.opOffset) &&
+          parsed.opOffset > maxOpInRebaseTx
+        ) {
+          maxOpInRebaseTx = parsed.opOffset;
+        }
+        const op = m.headers.operation;
+        if (op === "insert") {
+          headAcc.set(m.key, {
+            value: { ...m.value },
+            rank: m.headers.op_position,
+          });
+        } else if (op === "update") {
+          const prev = headAcc.get(m.key);
+          headAcc.set(m.key, {
+            value: prev ? { ...prev.value, ...m.value } : { ...m.value },
+            rank: m.headers.op_position ?? prev?.rank,
+          });
+        } else if (op === "delete") {
+          headAcc.delete(m.key);
+        }
+      } else {
+        const rawJson = JSON.stringify(m);
+        tailEntries.push({
+          txOffset: parsed.txOffset,
+          opOffset: parsed.opOffset,
+          offset: m.offset,
+          key: m.key,
+          operation: m.headers.operation,
+          message: m,
+          rawJson,
+          byteSize: Buffer.byteLength(rawJson, "utf8"),
+        });
+      }
+    }
+
+    const baseOpStart = maxOpInRebaseTx + 1;
+    const newSnapshotEndOffset = `${rebaseTx}_inf` as ShapeLogOffset;
+    const newMinValidOffset: ShapeLogOffset =
+      headAcc.size > 0
+        ? formatOffset(rebaseTx, baseOpStart)
+        : newSnapshotEndOffset;
+
+    const currentRows: RowStateMutation[] = [
+      ...this.store.getAllRowStates(this.handle).entries(),
+    ].map(([key, row]) => ({ kind: "upsert" as const, key, row }));
+
+    this.store.deleteShape(this.handle);
+    this.store.initShape({
+      ...meta,
+      snapshotEndOffset: newSnapshotEndOffset,
+      latestOffset: newSnapshotEndOffset,
+      minValidOffset: newMinValidOffset,
+    });
+
+    let batchEntries: StoredLogEntry[] = [];
+    let opIdx = baseOpStart;
+    for (const [rowKey, item] of headAcc) {
+      const offset = formatOffset(rebaseTx, opIdx);
+      const msg: ChangeMessage = {
+        key: rowKey,
+        value: item.value,
+        headers: {
+          operation: "insert",
+          relation: [this.defaultSchema, "__live_sql__"],
+          ...(item.rank !== undefined ? { op_position: item.rank } : {}),
+        },
+        offset,
+      };
+      const rawJson = JSON.stringify(msg);
+      batchEntries.push({
+        txOffset: rebaseTx,
+        opOffset: opIdx,
+        offset,
+        key: rowKey,
+        operation: "insert",
+        message: msg,
+        rawJson,
+        byteSize: Buffer.byteLength(rawJson, "utf8"),
+      });
+      opIdx++;
+
+      if (batchEntries.length >= STREAM_FLUSH_BATCH_SIZE) {
+        this.store.appendBatch(
+          this.handle,
+          batchEntries,
+          [],
+          newSnapshotEndOffset
+        );
+        batchEntries = [];
+      }
+    }
+
+    const snapEndControlOffset = formatOffset(
+      rebaseTx,
+      headAcc.size > 0 ? opIdx - 1 : baseOpStart
+    );
+    const snapEndControl: ControlMessage = {
+      headers: {
+        control: "snapshot-end",
+        database_lsn: String(this.globalLastSeenLsn),
+      },
+      offset: snapEndControlOffset,
+    };
+    const snapEndJson = JSON.stringify(snapEndControl);
+    batchEntries.push({
+      txOffset: rebaseTx,
+      opOffset: opIdx,
+      offset: newSnapshotEndOffset,
+      key: "__control:snapshot-end",
+      operation: "control",
+      message: snapEndControl,
+      rawJson: snapEndJson,
+      byteSize: Buffer.byteLength(snapEndJson, "utf8"),
+    });
+
+    this.store.appendBatch(
+      this.handle,
+      batchEntries,
+      currentRows,
+      newSnapshotEndOffset,
+      {
+        forceChunkCheckpoint: true,
+        snapshotEndOffset: newSnapshotEndOffset,
+      }
+    );
+
+    const newLatestOffset =
+      tailEntries.length > 0
+        ? tailEntries[tailEntries.length - 1]!.offset
+        : newSnapshotEndOffset;
+    if (tailEntries.length > 0) {
+      this.store.appendBatch(this.handle, tailEntries, [], newLatestOffset);
+    }
+
+    this.snapshotEndOffset = newSnapshotEndOffset;
+    this.latestOffset = newLatestOffset;
+    this.minValidOffset = newMinValidOffset;
+
+    const remainingEntries = this.store.getEntryCount(this.handle);
+    return {
+      removedEntries: Math.max(0, prevTotal - remainingEntries),
+      remainingEntries,
+    };
   }
 
   public getGlobalLastSeenLsn(): bigint {

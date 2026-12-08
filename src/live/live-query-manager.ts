@@ -410,7 +410,12 @@ export class LiveQueryManager {
     const ttl = this.idleQueryTtlMs ?? 0;
     let count = 0;
     for (const inst of this.byHandle.values()) {
-      if (inst.isHibernated() || inst.isInvalidated() || inst.hasActiveWaiters()) {
+      if (
+        inst.isHibernated() ||
+        inst.isInvalidated() ||
+        inst.hasActiveWaiters() ||
+        this.inflightWakes.has(inst.handle)
+      ) {
         continue;
       }
       if (nowMs - inst.getLastAccessedAtMs() >= ttl) {
@@ -436,7 +441,13 @@ export class LiveQueryManager {
     if (ttl === undefined || ttl < 0) return 0;
     let evicted = 0;
     for (const inst of [...this.byHandle.values()]) {
-      if (inst.isInvalidated() || inst.hasActiveWaiters()) continue;
+      if (
+        inst.isInvalidated() ||
+        inst.hasActiveWaiters() ||
+        this.inflightWakes.has(inst.handle)
+      ) {
+        continue;
+      }
       if (nowMs - inst.getLastAccessedAtMs() >= ttl) {
         this.unregisterInstance(inst);
         inst.invalidate();
@@ -499,10 +510,11 @@ export class LiveQueryManager {
         !existingByHandle.isInvalidated() &&
         existingByHandle.queryKey === queryKey
       ) {
+        existingByHandle.touch();
         if (existingByHandle.isHibernated()) {
           await this.wakeHibernatedInstance(existingByHandle);
+          existingByHandle.touch();
         }
-        existingByHandle.touch();
         this.enforceMaxActiveQueries(existingByHandle.handle);
         return { instance: existingByHandle, handleStale: false };
       }
@@ -515,10 +527,11 @@ export class LiveQueryManager {
 
     const active = this.byQueryKey.get(queryKey);
     if (active && !active.isInvalidated()) {
+      active.touch();
       if (active.isHibernated()) {
         await this.wakeHibernatedInstance(active);
+        active.touch();
       }
-      active.touch();
       this.enforceMaxActiveQueries(active.handle);
       return { instance: active, handleStale: false };
     }
@@ -862,7 +875,10 @@ export class LiveQueryManager {
     // Sort idle candidates oldest-accessed first
     const hibernateCandidates = awake
       .filter(
-        (inst) => inst.handle !== exemptHandle && !inst.hasActiveWaiters()
+        (inst) =>
+          inst.handle !== exemptHandle &&
+          !inst.hasActiveWaiters() &&
+          !this.inflightWakes.has(inst.handle)
       )
       .sort((a, b) => a.getLastAccessedAtMs() - b.getLastAccessedAtMs());
 
@@ -885,6 +901,7 @@ export class LiveQueryManager {
 
   private async wakeHibernatedInstance(inst: LiveQueryInstance): Promise<void> {
     if (!inst.isHibernated() || inst.isInvalidated()) return;
+    inst.touch();
 
     // Instant 0-query wake for clean stateless queries!
     if (inst.tryWakeCleanStatelessHibernation()) {
@@ -951,8 +968,10 @@ export class LiveQueryManager {
   ): Promise<LiveQueryInstance> {
     const existing = this.byQueryKey.get(queryKey);
     if (existing && !existing.isInvalidated()) {
+      existing.touch();
       if (existing.isHibernated()) {
         await this.wakeHibernatedInstance(existing);
+        existing.touch();
       }
       return existing;
     }
