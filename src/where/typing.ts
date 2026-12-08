@@ -1988,7 +1988,32 @@ export function findTypeProblems(
         const ordering = node.op !== "=" && node.op !== "!=";
         const domain = info(node).domain;
         const elem = arrayElementInfo(node.right, colMap).type;
-        if (domain === "json" || domain === "jsonb") {
+        // Postgres: "op ANY/ALL (array) requires array on right side". An untyped constant is
+        // read as an array; a typed value that is not one (`j = ANY(j)` on a jsonb column,
+        // `i = ANY(5)`, a row) has no reading at all, and evaluating it anyway parsed the value
+        // as an array literal.
+        const rightType = info(node.right).type;
+        const notArray =
+          node.right.kind === "row_tuple"
+            ? "a row"
+            : !isArrayNode(node.right, colMap) && rightType !== "unknown" && rightType !== "other"
+              ? typeLabel(rightType)
+              : null;
+        if (notArray !== null) {
+          report(
+            `${what} needs an array on its right side, and ${notArray} is not an array. Postgres rejects this clause as well.`
+          );
+        } else if (
+          !isArrayNode(node.right, colMap) &&
+          rightType === "other" &&
+          isOpaqueType(info(node.left).type)
+        ) {
+          // `j = ANY(''::sometype)`: a value of a type the evaluator doesn't know, where the
+          // left side needs its elements in a known form to compare them.
+          report(
+            `${what} between ${typeLabel(info(node.left).type)} and a value of a type electric-ts does not know is not supported in where clauses. Cast the right side to an array of the left side's type.`
+          );
+        } else if (domain === "json" || domain === "jsonb") {
           checkComparison(what, domain, ordering, [node.left]);
         } else if (domain === "other") {
           const left = info(node.left).type;

@@ -657,6 +657,51 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
     assert.deepEqual(problems("d = ts AND ts < tz AND tm < ttz"), []);
   });
 
+  it("rejects ANY/ALL over a value that is not an array, as Postgres does", () => {
+    // Postgres: "op ANY/ALL (array) requires array on right side". The evaluator read the
+    // value as an array literal instead, and `j = ANY(j)` on a jsonb column threw for the row.
+    for (const [where, what] of [
+      ["j = ANY(j)", "jsonb"],
+      ["j2 <> ALL(j)", "jsonb"],
+      ["i = ANY(j)", "jsonb"],
+      ["j = ANY(t)", "text"],
+      ["i = ANY(i)", "integer"],
+      ["i = ANY(5)", "integer"],
+      ["t = ANY(lower(t))", "text"],
+      ["t = ANY(ds::text)", "text"],
+      ["d = ANY(ts)", "timestamp"],
+      ["u = ANY(u)", "uuid"],
+      ["m > ALL(m)", "enum"],
+      ["i = ANY((i, t))", "a row"],
+    ] as const) {
+      assert.match(
+        problems(where).join("\n"),
+        new RegExp(`ANY|ALL" needs an array on its right side, and ${what} is not an array\\.`),
+        where
+      );
+    }
+    for (const ok of [
+      "d = ANY(ds)",
+      "j = ANY(js)",
+      "j = ANY('{1}')",
+      "j = ANY(ARRAY[j, j2])",
+      "i = ANY($1)",
+      "i = ANY(NULL)",
+      "d = ANY(coalesce(ds, '{}'))",
+      "d = ANY(ds || d)",
+      "t = ANY('{a}'::text[])",
+      "t = ANY((ds::text[]))",
+    ]) {
+      assert.deepEqual(problems(ok, { "1": "{1}" }), [], ok);
+    }
+    // A cast to a type name the evaluator doesn't know, next to a value it compares by type.
+    assert.match(
+      problems("j <> ANY(''::intjs)")[0]!,
+      /"!= ANY" between jsonb and a value of a type electric-ts does not know/
+    );
+    assert.match(problems("d = ANY('{}'::sometype)")[0]!, /"= ANY" between date and a value of a type/);
+  });
+
   it("rejects a parameter used as two types (Codex review on #39)", () => {
     const numbers: RelationInfo = {
       ...rel,
@@ -1049,6 +1094,7 @@ describe("Typed WHERE values against live Postgres", { skip: !pgOk }, () => {
     assert.match((await whereError("j < '1'")).where![0]!, /"<" on jsonb is not supported/);
     assert.match((await whereError(`(j || '{}') IS NOT NULL`)).where![0]!, /"\|\|" on jsonb values/);
     assert.match((await whereError("j @> '{not json'")).where![0]!, /invalid input syntax for type json/);
+    assert.match((await whereError("j = ANY(j)")).where![0]!, /"= ANY" needs an array on its right side, and jsonb is not an array/);
   });
 
   it("answers 400 with Postgres's message for a constant it rejects", async () => {
