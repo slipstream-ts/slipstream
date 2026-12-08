@@ -9,6 +9,8 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import os from "node:os";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
   fitIntoChunk,
@@ -124,6 +126,67 @@ interface PreparedStmts {
   deleteShapeByHandle: StatementSync;
 }
 
+export interface SqliteStoreOptions {
+  /** SQLite page cache size in KiB (default: auto-scaled ~5% of container/host RAM, clamped 8–128 MiB, or `ELECTRIC_SQLITE_CACHE_KB`) */
+  cacheSizeKb?: number;
+  /** SQLite mmap size in bytes (default: auto-scaled ~15% of container/host RAM, clamped 32–512 MiB, or `ELECTRIC_SQLITE_MMAP_BYTES`; 0 disables) */
+  mmapSizeBytes?: number;
+  /** WAL autocheckpoint threshold in pages (default: 1000 ≈ 4 MiB) */
+  walAutocheckpointPages?: number;
+  /** Max journal/WAL size retained after checkpoint in bytes (default: 33554432 = 32 MiB) */
+  journalSizeLimitBytes?: number;
+}
+
+/**
+ * Detects effective available RAM, respecting Linux cgroup v2/v1 container limits
+ * when running inside Docker/Railway/Render so we don't size off the host machine.
+ */
+export function detectAvailableMemoryBytes(): number {
+  const hostMem = os.totalmem();
+  for (const cgroupPath of [
+    "/sys/fs/cgroup/memory.max",
+    "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+  ]) {
+    try {
+      const raw = readFileSync(cgroupPath, "utf8").trim();
+      if (!raw || raw === "max") continue;
+      const limit = Number(raw);
+      if (Number.isFinite(limit) && limit > 0 && limit < hostMem) {
+        return limit;
+      }
+    } catch {
+      // Not Linux or cgroup file unavailable
+    }
+  }
+  return hostMem;
+}
+
+export function computeDefaultSqliteMemoryBudget(totalMemBytes: number): {
+  cacheSizeKb: number;
+  mmapSizeBytes: number;
+} {
+  const MiB = 1024 * 1024;
+  const cacheBytes = Math.min(
+    128 * MiB,
+    Math.max(8 * MiB, Math.floor(totalMemBytes * 0.05))
+  );
+  const mmapBytes = Math.min(
+    512 * MiB,
+    Math.max(32 * MiB, Math.floor(totalMemBytes * 0.15))
+  );
+  return {
+    cacheSizeKb: Math.floor(cacheBytes / 1024),
+    mmapSizeBytes: mmapBytes,
+  };
+}
+
+function parseNonNegativeIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly db: DatabaseSync;
   private readonly stmts: PreparedStmts;
@@ -132,17 +195,41 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly entryCounts = new Map<string, number>();
   private readonly currentChunkBytes = new Map<string, number>();
   private cachedLastAppliedLsn: bigint | null = null;
+  private readonly isFileBacked: boolean;
+  private reclaimTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(filename = ":memory:") {
+  constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
+    this.isFileBacked = filename !== ":memory:" && !filename.startsWith("file::memory:");
+    const autoBudget = computeDefaultSqliteMemoryBudget(
+      detectAvailableMemoryBytes()
+    );
+    const cacheSizeKb =
+      options.cacheSizeKb ??
+      parseNonNegativeIntEnv("ELECTRIC_SQLITE_CACHE_KB", autoBudget.cacheSizeKb);
+    const mmapSizeBytes =
+      options.mmapSizeBytes ??
+      parseNonNegativeIntEnv(
+        "ELECTRIC_SQLITE_MMAP_BYTES",
+        autoBudget.mmapSizeBytes
+      );
+    const walAutocheckpointPages =
+      options.walAutocheckpointPages ??
+      parseNonNegativeIntEnv("ELECTRIC_SQLITE_WAL_AUTOCHECKPOINT", 1000);
+    const journalSizeLimitBytes =
+      options.journalSizeLimitBytes ??
+      parseNonNegativeIntEnv("ELECTRIC_SQLITE_JOURNAL_SIZE_LIMIT", 33_554_432);
+
     this.db = new DatabaseSync(filename);
     this.db.exec(`
+      PRAGMA auto_vacuum = INCREMENTAL;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -65536;
-      PRAGMA mmap_size = 268435456;
-      PRAGMA wal_autocheckpoint = 4000;
+      PRAGMA cache_size = -${cacheSizeKb};
+      PRAGMA mmap_size = ${mmapSizeBytes};
+      PRAGMA wal_autocheckpoint = ${walAutocheckpointPages};
+      PRAGMA journal_size_limit = ${journalSizeLimitBytes};
 
       CREATE TABLE IF NOT EXISTS replication_meta (
         key TEXT PRIMARY KEY,
@@ -995,9 +1082,46 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.stmts.rollback.run();
       throw err;
     }
+    this.scheduleDiskReclaim();
+  }
+
+  private scheduleDiskReclaim(): void {
+    if (!this.isFileBacked || this.reclaimTimer) return;
+    this.reclaimTimer = setTimeout(() => {
+      this.reclaimTimer = null;
+      this.reclaimDiskSpace(512, "PASSIVE");
+    }, 5000);
+    this.reclaimTimer.unref?.();
+  }
+
+  /**
+   * Reclaims freed SQLite pages via incremental vacuum and checkpoints the WAL file
+   * so deleted/compacted shapes shrink disk usage without stalling the hot path.
+   */
+  reclaimDiskSpace(
+    maxPages = 512,
+    checkpointMode: "PASSIVE" | "TRUNCATE" = "TRUNCATE"
+  ): void {
+    if (!this.isFileBacked) return;
+    try {
+      const pages = Math.max(0, Math.floor(maxPages));
+      this.db.exec(
+        pages > 0
+          ? `PRAGMA incremental_vacuum(${pages});`
+          : `PRAGMA incremental_vacuum;`
+      );
+      this.db.exec(`PRAGMA wal_checkpoint(${checkpointMode});`);
+    } catch {
+      // Best-effort: skip if another reader currently holds a WAL lock
+    }
   }
 
   close(): void {
+    if (this.reclaimTimer) {
+      clearTimeout(this.reclaimTimer);
+      this.reclaimTimer = null;
+    }
+    this.reclaimDiskSpace(512, "PASSIVE");
     this.db.close();
   }
 }
