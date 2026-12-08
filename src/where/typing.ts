@@ -357,7 +357,7 @@ function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
 }
 
 /** Element type of an array-valued node (`ARRAY[...]`, an array column or `::type[]`). */
-function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
+export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   if (node.kind === "array") {
     let t: SqlType = "unknown";
     let collation: PgCollationInfo | undefined;
@@ -399,21 +399,28 @@ export function readTypedColumn(
   return coerce(raw, meta.typeName, dims);
 }
 
-/** `value::type[]`: numeric and real elements get the same representation as columns. */
+/**
+ * `value::type[]`: numeric and float elements get the same representation as columns. An
+ * already-evaluated array is converted element by element from its own element type, so
+ * `ARRAY[r]::numeric[]` converts the real at real precision (0.1, not 0.100000001490116).
+ */
 export function castArrayTyped(
   v: unknown,
   pgType: string,
+  fromElement: SqlType,
   coerce: (raw: unknown, typeName: string, dims: number) => unknown
 ): unknown {
-  if (pgType === "numeric") {
-    const els = typeof v === "string" ? coerce(v, "text", 1) : v;
-    return mapArray(els, (el) =>
-      el === null || el === undefined || typeof el === "string" ? toNumericLoose(el) : toNumericValue(el) ?? el
-    );
+  const target = sqlTypeOfPgType(pgType);
+  if (Array.isArray(v) && isNumberFamily(target)) {
+    return mapArray(v, (el) => {
+      if (el === null || el === undefined) return el;
+      const c = castTyped(el, fromElement, target);
+      return c === undefined || c === null ? el : c;
+    });
   }
-  if (pgType === "float4" || pgType === "float8") {
-    // Elements of an ARRAY[...] input are already values (exact decimals for 0.1): convert each.
-    const f4 = pgType === "float4";
+  if (target === "numeric") return mapArray(coerce(v, "text", 1), toNumericLoose);
+  if (target === "float4" || target === "float8") {
+    const f4 = target === "float4";
     return mapArray(coerce(v, pgType, 1), (el) =>
       el === null || el === undefined ? el : toFloatValue(el, f4) ?? el
     );

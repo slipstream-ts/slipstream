@@ -14,6 +14,7 @@ import {
 import {
   arithmeticDynamic,
   arithmeticTyped,
+  arrayElementInfo,
   canonicalRoutingKey,
   castArrayTyped,
   castTyped,
@@ -98,30 +99,52 @@ export function encodeSubqueryTupleKey(values: unknown[]): string {
 }
 
 /**
- * Dependency shapes key their values by the raw text Postgres printed (`1.50`, `0.1`, `1e+15`).
- * Floats on this side are printed the way Postgres prints their type (a real 0.1 is held as
- * 0.10000000149011612), and a numeric may be printed at another scale, so it is also tried
- * with trailing fractional zeros removed (how numbers were keyed before numeric became exact).
+ * Dependency shapes key their values by the raw text Postgres printed for the dependency
+ * column (`1.50`, `0.1`, `1e+15`, `1000000000000000`), which may be another type than this
+ * side. So a number here is tried in each form that type's text could take: as Postgres prints
+ * this side's type (a real 0.1 is held as 0.10000000149011612), as an integer when integral,
+ * as before this PR (`String(v)`), and for a numeric with trailing fractional zeros removed.
  */
 function subqueryKeyMatches(
   set: ReadonlySet<string>,
-  rawVals: unknown[],
+  vals: unknown[],
   nodes: WhereAst[],
   colMap: Map<string, RelationColumn> | undefined
 ): boolean {
-  const vals = rawVals.map((v, i) => {
-    if (typeof v !== "number") return v;
-    const type = nodeInfo(nodes[i]!, colMap).type;
-    return type === "float4" || type === "float8" ? pgText(v, type) : v;
-  });
   if (set.has(encodeSubqueryTupleKey(vals))) return true;
-  if (!vals.some((v) => v instanceof PgNumeric)) return false;
-  const trimmed = vals.map((v) =>
-    v instanceof PgNumeric && v.isFinite && v.scale > 0
-      ? v.toString().replace(/\.?0+$/, "")
-      : v
-  );
-  return set.has(encodeSubqueryTupleKey(trimmed));
+  const options = vals.map((v, i) => subqueryKeyForms(v, nodes[i]!, colMap));
+  if (options.every((o) => o.length === 1)) return false;
+  let combos = 1;
+  for (const o of options) combos *= o.length;
+  if (combos > 256) return false;
+  const pick: unknown[] = new Array(vals.length);
+  const search = (i: number): boolean => {
+    if (i === vals.length) return set.has(encodeSubqueryTupleKey(pick));
+    for (const form of options[i]!) {
+      pick[i] = form;
+      if (search(i + 1)) return true;
+    }
+    return false;
+  };
+  return search(0);
+}
+
+function subqueryKeyForms(
+  v: unknown,
+  node: WhereAst,
+  colMap: Map<string, RelationColumn> | undefined
+): unknown[] {
+  if (v instanceof PgNumeric) {
+    if (!v.isFinite || v.scale === 0) return [v];
+    const trimmed = v.toString().replace(/\.?0+$/, "");
+    return trimmed === v.toString() ? [v] : [v, trimmed];
+  }
+  if (typeof v !== "number") return [v];
+  const forms = new Set<string>([String(v)]);
+  const type = nodeInfo(node, colMap).type;
+  if (type === "float4" || type === "float8") forms.add(pgText(v, type));
+  if (Number.isInteger(v) && !Object.is(v, -0)) forms.add(BigInt(v).toString());
+  return [...forms];
 }
 
 export function compileWhereClause(
@@ -386,10 +409,21 @@ function evalExpr(
     }
 
     case "row_tuple":
-    case "array":
       return ast.elements.map((el) =>
         evalExpr(el, row, params, colMap, subqueryValues)
       );
+
+    case "array": {
+      // ARRAY[...] converts every element to the common element type (ARRAY[r, 0.1] is real[]).
+      const elemType = arrayElementInfo(ast, colMap).type;
+      return ast.elements.map((el) =>
+        coerceResult(
+          evalExpr(el, row, params, colMap, subqueryValues),
+          nodeInfo(el, colMap).type,
+          elemType
+        )
+      );
+    }
 
     case "cast": {
       const inner = evalExpr(ast.expr, row, params, colMap, subqueryValues);
@@ -403,7 +437,7 @@ function evalExpr(
         }
       }
       return ast.isArray
-        ? castArrayTyped(inner, pgType, coerceTypedValue)
+        ? castArrayTyped(inner, pgType, arrayElementInfo(ast.expr, colMap).type, coerceTypedValue)
         : coerceTypedValue(inner, pgType, 0);
     }
 

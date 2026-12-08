@@ -207,6 +207,27 @@ describe("WHERE evaluator: result types of functions and IN lists (#27 review)",
     assert.equal(matches("+'3' / i = 1.5", { i: "2" }), true);
     assert.equal(matches("+$1 / i = 1.5", { i: "2" }, { "1": "3" }), true);
   });
+
+  it("array elements take the common or cast element type (fifth review)", () => {
+    assert.equal(matches("ARRAY[r]::numeric[] = '{0.1}'::numeric[]", { r: "0.1" }), true);
+    assert.equal(matches("ARRAY[r, 0.1] = ARRAY[r, r]", { r: "0.1" }), true);
+    assert.equal(matches("ARRAY[f, 0.1] = ARRAY[f, f]", { f: "0.1" }), true);
+    assert.equal(matches("ARRAY[i, 1.5] = ARRAY[1, 1.50]", { i: "1" }), true);
+    assert.equal(matches("ARRAY[i]::int8[] = ARRAY[1]", { i: "1" }), true);
+  });
+
+  it("subquery keys also match a dependency of another number type (fifth review)", () => {
+    const run = (where: string, row: RowData, keys: string[]) =>
+      compileWhereClause(where).evaluate({ id: "1", ...row }, rel, new Map([[0, new Set(keys)]]));
+    assert.equal(run("f IN (SELECT b FROM child)", { f: "1e+15" }, ["v:1000000000000000"]), true);
+    assert.equal(run("f IN (SELECT f FROM child)", { f: "1e+15" }, ["v:1e+15"]), true);
+    assert.equal(run("f IN (SELECT n FROM child)", { f: "0.5" }, ["v:0.5"]), true);
+    assert.equal(
+      run("(f, n) IN (SELECT b, n FROM child)", { f: "1e+15", n: "1.50" }, ['["v:1000000000000000","v:1.5"]']),
+      true
+    );
+    assert.equal(run("f IN (SELECT b FROM child)", { f: "1e+15" }, ["v:1000000000000001"]), false);
+  });
 });
 
 describe("WHERE evaluator: text under the C collation (#17)", () => {

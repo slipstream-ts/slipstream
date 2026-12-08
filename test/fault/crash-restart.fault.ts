@@ -76,12 +76,12 @@ describe("fault: SIGKILL and restart while WAL is flowing", { skip: !pgOk }, () 
       new ShapeFollower(server.url, table).start(),
       new ShapeFollower(server.url, table, { where: "grp IN (0, 2)" }).start(),
     ];
+    // Stop the never-give-up followers even if a later step (initial sync included) throws.
+    t.after(() => Promise.all(followers.map((f) => f.stop())));
     await waitUntil("initial sync", () => followers.every((f) => f.lastUpToDateAt > 0), 20_000);
     const handlesBefore = followers.map((f) => f.handle);
 
     const writer = new RandomWriter(LIVE_PG_URL, table, { idSpace: 400, pauseMs: 2 }).start();
-    // Stop the never-give-up followers even if a later step throws.
-    t.after(() => Promise.all(followers.map((f) => f.stop())));
     try {
       for (let i = 0; i < CRASHES; i++) {
         await sleep(400 + Math.random() * 1200);

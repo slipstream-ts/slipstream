@@ -71,11 +71,11 @@ describe("fault: Postgres connection drops during replication", { skip: !pgOk },
       new ShapeFollower(server.url, table, { where: "grp = 1" }).start(),
       new ShapeFollower(server.url, table, { where: "n % 2 = 0" }).start(),
     ];
+    // Stop the never-give-up followers even if a later step (initial sync included) throws.
+    t.after(() => Promise.all(followers.map((f) => f.stop())));
     await waitUntil("initial sync", () => followers.every((f) => f.lastUpToDateAt > 0), 15_000);
 
     const writer = new RandomWriter(LIVE_PG_URL, table, { idSpace: 300 }).start();
-    // Stop the never-give-up followers even if a later step throws.
-    t.after(() => Promise.all(followers.map((f) => f.stop())));
     let walsenderKills = 0;
     try {
       for (let round = 0; round < ROUNDS; round++) {
