@@ -307,47 +307,88 @@ function pushOrderPreservingUtf16(out: number[], str: string): void {
 
 type TemporalEncodingMode = "none" | "iso-heuristic" | "pg-temporal";
 
-function parsePgTemporalEpochAndSubMs(
-  raw: string
-): { ms: number; subMsMicros: number } | null {
+const PG_TEMPORAL_BIAS_72 = 1n << 71n;
+const PG_TEMPORAL_MIN_72 = -PG_TEMPORAL_BIAS_72;
+const PG_TEMPORAL_MAX_72 = PG_TEMPORAL_BIAS_72 - 1n;
+
+/**
+ * Exact proleptic Gregorian days since `1970-01-01` (Howard Hinnant's civil-to-days algorithm),
+ * covering PostgreSQL's entire `4713 BC .. 5874897 AD` `date` and `timestamp`/`timestamptz` range
+ * without JavaScript `Date` (`±275,760 AD`) overflow or floating-point precision loss.
+ */
+function prolepticGregorianDaysFromEpoch(
+  year: bigint,
+  month: bigint,
+  day: bigint
+): bigint {
+  const y = month <= 2n ? year - 1n : year;
+  const era = y >= 0n ? y / 400n : (y - 399n) / 400n;
+  const yoe = y - era * 400n; // [0, 399]
+  const mAdj = month > 2n ? month - 3n : month + 9n; // [0, 11] (Mar=0 .. Feb=11)
+  const doy = (153n * mAdj + 2n) / 5n + day - 1n; // [0, 365]
+  const doe = yoe * 365n + yoe / 4n - yoe / 100n + doy; // [0, 146096]
+  return era * 146097n + doe - 719468n;
+}
+
+function pushOrderPreservingTemporalMicros72(
+  out: number[],
+  utcMicros: bigint
+): void {
+  const clamped =
+    utcMicros < PG_TEMPORAL_MIN_72
+      ? PG_TEMPORAL_MIN_72
+      : utcMicros > PG_TEMPORAL_MAX_72
+        ? PG_TEMPORAL_MAX_72
+        : utcMicros;
+  const biased = clamped + PG_TEMPORAL_BIAS_72;
+  for (let shift = 64n; shift >= 0n; shift -= 8n) {
+    out.push(Number((biased >> shift) & 0xffn));
+  }
+}
+
+function parsePgTemporalEpochMicros(raw: string): bigint | null {
   const s = raw.trim();
   const m =
-    /^(\d{1,7})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?)?)?(?:\s+(BC|AD))?$/i.exec(
+    /^(\d{1,8})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?)?)?(?:\s+(BC|AD))?$/i.exec(
       s
     );
   if (!m) return null;
 
-  const rawYear = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const rawYear = BigInt(m[1]!);
+  const monthNum = Number(m[2]);
+  const dayNum = Number(m[3]);
+  if (monthNum < 1 || monthNum > 12 || dayNum < 1 || dayNum > 31) return null;
 
-  const hh = m[4] !== undefined ? Number(m[4]) : 0;
-  const mm = m[5] !== undefined ? Number(m[5]) : 0;
-  const ss = m[6] !== undefined ? Number(m[6]) : 0;
+  const hh = m[4] !== undefined ? BigInt(m[4]) : 0n;
+  const mm = m[5] !== undefined ? BigInt(m[5]) : 0n;
+  const ss = m[6] !== undefined ? BigInt(m[6]) : 0n;
   const frac6 = (m[7] ?? "").padEnd(6, "0").slice(0, 6);
-  const millis = Number(frac6.slice(0, 3));
-  const subMsMicros = Number(frac6.slice(3, 6));
+  const fracMicros = BigInt(frac6);
   const era = m[9]?.toUpperCase();
-  const astroYear = era === "BC" ? 1 - rawYear : rawYear;
+  if (era === "BC" && rawYear <= 0n) return null;
+  const astroYear = era === "BC" ? 1n - rawYear : rawYear;
 
-  const d = new Date(0);
-  d.setUTCFullYear(astroYear, month - 1, day);
-  d.setUTCHours(hh, mm, ss, millis);
-  let utcMs = d.getTime();
-  if (Number.isNaN(utcMs)) return null;
+  const days = prolepticGregorianDaysFromEpoch(
+    astroYear,
+    BigInt(monthNum),
+    BigInt(dayNum)
+  );
+  let utcMicros =
+    days * 86_400_000_000n +
+    (hh * 3600n + mm * 60n + ss) * 1_000_000n +
+    fracMicros;
 
   const tz = m[8];
   if (tz && tz !== "Z" && tz !== "z") {
-    const sign = tz[0] === "-" ? -1 : 1;
+    const sign = tz[0] === "-" ? -1n : 1n;
     const digits = tz.slice(1).replace(/:/g, "");
-    const tzH = Number(digits.slice(0, 2) || "0");
-    const tzM = Number(digits.slice(2, 4) || "0");
-    const tzS = Number(digits.slice(4, 6) || "0");
-    utcMs -= sign * ((tzH * 3600 + tzM * 60 + tzS) * 1000);
+    const tzH = BigInt(digits.slice(0, 2) || "0");
+    const tzM = BigInt(digits.slice(2, 4) || "0");
+    const tzS = BigInt(digits.slice(4, 6) || "0");
+    utcMicros -= sign * ((tzH * 3600n + tzM * 60n + tzS) * 1_000_000n);
   }
 
-  return { ms: utcMs, subMsMicros };
+  return utcMicros;
 }
 
 function encodeNonNullValuePrefixFree(
@@ -366,9 +407,14 @@ function encodeNonNullValuePrefixFree(
     return;
   }
   if (val instanceof Date) {
-    out.push(0x28);
-    pushOrderPreservingFloat64(out, val.getTime());
-    out.push(0x00, 0x00);
+    const ms = val.getTime();
+    if (Number.isNaN(ms)) {
+      out.push(0x28, 0x03);
+      pushOrderPreservingUtf16(out, "");
+      return;
+    }
+    out.push(0x28, 0x01);
+    pushOrderPreservingTemporalMicros72(out, BigInt(Math.trunc(ms)) * 1000n);
     pushOrderPreservingUtf16(out, "");
     return;
   }
@@ -376,36 +422,27 @@ function encodeNonNullValuePrefixFree(
     if (temporalMode === "pg-temporal") {
       const lower = val.trim().toLowerCase();
       if (lower === "-infinity") {
-        out.push(0x28);
-        pushOrderPreservingFloat64(out, Number.NEGATIVE_INFINITY);
-        out.push(0x00, 0x00);
+        out.push(0x28, 0x00);
         pushOrderPreservingUtf16(out, "");
         return;
       }
       if (lower === "infinity" || lower === "+infinity") {
-        out.push(0x28);
-        pushOrderPreservingFloat64(out, Number.POSITIVE_INFINITY);
-        out.push(0x00, 0x00);
+        out.push(0x28, 0x02);
         pushOrderPreservingUtf16(out, "");
         return;
       }
-      const parsedTemporal = parsePgTemporalEpochAndSubMs(val);
-      if (parsedTemporal) {
-        out.push(0x28);
-        pushOrderPreservingFloat64(out, parsedTemporal.ms);
-        out.push(
-          (parsedTemporal.subMsMicros >> 8) & 0xff,
-          parsedTemporal.subMsMicros & 0xff
-        );
+      const utcMicros = parsePgTemporalEpochMicros(val);
+      if (utcMicros !== null) {
+        out.push(0x28, 0x01);
+        pushOrderPreservingTemporalMicros72(out, utcMicros);
         pushOrderPreservingUtf16(out, val);
         return;
       }
     } else if (temporalMode === "iso-heuristic" && looksLikeTimestamp(val)) {
       const ts = Date.parse(normalizePgTimestamp(val));
       if (!Number.isNaN(ts)) {
-        out.push(0x28);
-        pushOrderPreservingFloat64(out, ts);
-        out.push(0x00, 0x00);
+        out.push(0x28, 0x01);
+        pushOrderPreservingTemporalMicros72(out, BigInt(Math.trunc(ts)) * 1000n);
         pushOrderPreservingUtf16(out, val);
         return;
       }

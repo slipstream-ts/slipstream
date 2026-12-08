@@ -469,7 +469,7 @@ function createSqliteOperatorBackend(
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
       const id = ++opCounter;
-      planRecorder.tokens.push(`TK${id}:sk3`);
+      planRecorder.tokens.push(`TK${id}:sk4`);
       planRecorder.usesTopK = true;
       return createSqliteTopKOperator(
         binding.store,
@@ -494,7 +494,7 @@ function createSqliteOperatorBackend(
     opAlgebraicGroupBy(opts) {
       const id = ++opCounter;
       const specSig = opts.specs
-        .map((s) => `${s.kind}${s.temporalStrings ? "@t3" : ""}`)
+        .map((s) => `${s.kind}${s.temporalStrings ? "@t4" : ""}`)
         .join(",");
       planRecorder.tokens.push(`AG${id}[${specSig}]`);
       if (opts.specs.some((s) => s.kind === "min" || s.kind === "max")) {
@@ -751,7 +751,7 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
-    planSignature: `v3:${planRecorder.tokens.join(";")}`,
+    planSignature: `v4:${planRecorder.tokens.join(";")}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,

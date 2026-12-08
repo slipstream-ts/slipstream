@@ -577,6 +577,33 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
               recorded_at: "2026-01-01 10:00:00.000900+01", // 09:00:00.000900Z (> 09:00:00+00!)
             },
           },
+          {
+            kind: "insert",
+            relation: eventsRel,
+            newRow: {
+              id: 7,
+              label: "far_future_pg_date",
+              recorded_at: "300000-01-01", // beyond JS Date ±275,760 AD range, strictly < infinity!
+            },
+          },
+          {
+            kind: "insert",
+            relation: eventsRel,
+            newRow: {
+              id: 8,
+              label: "pg_max_date",
+              recorded_at: "5874897-12-31", // PostgreSQL max DATE (`5874897 AD`), strictly < infinity!
+            },
+          },
+          {
+            kind: "insert",
+            relation: eventsRel,
+            newRow: {
+              id: 9,
+              label: "pg_min_date",
+              recorded_at: "4713-01-01 BC", // PostgreSQL min DATE (`4713 BC`), strictly > -infinity!
+            },
+          },
         ],
       });
 
@@ -589,7 +616,8 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
         },
       ]);
 
-      // Delete `-infinity` and `infinity` -> promotes `0044-03-15 00:00:00+00 BC` as MIN and `.000900+01` as MAX!
+      // Delete `-infinity` and `infinity` -> promotes `4713-01-01 BC` as MIN and `5874897-12-31` as MAX,
+      // then delete `4713-01-01 BC` and `5874897-12-31` -> promotes `0044-03-15 00:00:00+00 BC` and `300000-01-01`!
       await manager.applyTransaction({
         xid: 21,
         lsn: 21n,
@@ -612,6 +640,70 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
               id: 5,
               label: "pos_inf",
               recorded_at: "infinity",
+            },
+            keyRow: null,
+          },
+        ],
+      });
+
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        {
+          min_lbl: "000",
+          max_lbl: "sub_ms",
+          min_ts: "4713-01-01 BC",
+          max_ts: "5874897-12-31",
+        },
+      ]);
+
+      await manager.applyTransaction({
+        xid: 22,
+        lsn: 22n,
+        commitTimestampUs: 3000n,
+        changes: [
+          {
+            kind: "delete",
+            relation: eventsRel,
+            oldRow: {
+              id: 9,
+              label: "pg_min_date",
+              recorded_at: "4713-01-01 BC",
+            },
+            keyRow: null,
+          },
+          {
+            kind: "delete",
+            relation: eventsRel,
+            oldRow: {
+              id: 8,
+              label: "pg_max_date",
+              recorded_at: "5874897-12-31",
+            },
+            keyRow: null,
+          },
+        ],
+      });
+
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        {
+          min_lbl: "000",
+          max_lbl: "sub_ms",
+          min_ts: "0044-03-15 00:00:00+00 BC",
+          max_ts: "300000-01-01",
+        },
+      ]);
+
+      await manager.applyTransaction({
+        xid: 23,
+        lsn: 23n,
+        commitTimestampUs: 4000n,
+        changes: [
+          {
+            kind: "delete",
+            relation: eventsRel,
+            oldRow: {
+              id: 7,
+              label: "far_future_pg_date",
+              recorded_at: "300000-01-01",
             },
             keyRow: null,
           },
@@ -927,7 +1019,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
         manager2
           .getIvmStore()
           .getQueryState(origHandle)
-          ?.planSignature?.includes("TK1:sk3")
+          ?.planSignature?.includes("TK1:sk4")
       );
 
       await manager2.applyTransaction({
