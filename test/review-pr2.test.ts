@@ -260,6 +260,180 @@ describe("PR #2 review: subquery dependency changes during the outer snapshot", 
   });
 });
 
+describe("PR #2 review: outer-table changes buffered during the outer snapshot", () => {
+  // Found by Codex on PR #40: the dependency catch-up wrote its move-out / move-in at the
+  // newest processed LSN before the buffered WAL was replayed, so the shape's offset was
+  // already past the buffered commits and the replay skipped them as duplicates.
+  for (const kind of ["removed", "added"] as const) {
+    it(`keeps an outer-table change that committed before a dependency value was ${kind}`, async () => {
+      const h = makeHarness();
+      h.projects.set("1", { id: "1", active: "t" });
+      h.projects.set("2", { id: "2", active: kind === "removed" ? "t" : "f" });
+      h.tasks.set("10", { id: "10", project_id: "1" });
+      h.tasks.set("20", { id: "20", project_id: "2" });
+
+      const server = await startElectricServer({
+        listenHttp: false,
+        store: new MemoryShapeLogStore(),
+        snapshotProvider: h.snapshotProvider,
+      });
+      try {
+        await server.shapeManager.getOrCreateShape({
+          schema: "public",
+          table: "projects",
+          where: "active = true",
+          replica: "full",
+        });
+
+        // The outer snapshot reads its rows now (LSN 100) and delivers them late.
+        const gate = h.gateTasksSnapshot(true);
+        const creating = server.shapeManager.getOrCreateShape({
+          schema: "public",
+          table: "tasks",
+          where: OUTER_WHERE,
+          replica: "full",
+        });
+        await gate.started;
+
+        // LSN 110: a new task in project 1, which stays active throughout.
+        h.tasks.set("11", { id: "11", project_id: "1" });
+        await server.shapeManager.applyTransaction({
+          xid: 701,
+          lsn: h.nextLsn(),
+          commitTimestampUs: 0n,
+          changes: [
+            { kind: "insert", relation: tasksRel, newRow: { id: "11", project_id: "1" } },
+          ],
+        });
+
+        // LSN 120: project 2 leaves or joins the dependency set.
+        const before = kind === "removed" ? "t" : "f";
+        const after = kind === "removed" ? "f" : "t";
+        h.projects.set("2", { id: "2", active: after });
+        await server.shapeManager.applyTransaction({
+          xid: 702,
+          lsn: h.nextLsn(),
+          commitTimestampUs: 0n,
+          changes: [
+            {
+              kind: "update",
+              relation: projectsRel,
+              oldRow: { id: "2", active: before },
+              keyRow: null,
+              newRow: { id: "2", active: after },
+              unchangedToastColumns: new Set<string>(),
+            },
+          ],
+        });
+
+        gate.release();
+        const outer = await creating;
+
+        assert.deepEqual(
+          shapeRowIds(server, outer.handle),
+          kind === "removed" ? ["10", "11"] : ["10", "11", "20"],
+          "task 11 committed while the snapshot was in flight and must be in the shape"
+        );
+
+        // The log stays in commit order: later commits are still applied.
+        h.tasks.set("12", { id: "12", project_id: "1" });
+        await server.shapeManager.applyTransaction({
+          xid: 703,
+          lsn: h.nextLsn(),
+          commitTimestampUs: 0n,
+          changes: [
+            { kind: "insert", relation: tasksRel, newRow: { id: "12", project_id: "1" } },
+          ],
+        });
+        assert.ok(shapeRowIds(server, outer.handle).includes("12"));
+      } finally {
+        await server.stop();
+      }
+    });
+  }
+
+  it("keeps an outer-table change that commits together with a dependency change while the catch-up is in flight", async () => {
+    const h = makeHarness();
+    h.projects.set("1", { id: "1", active: "t" });
+    h.projects.set("3", { id: "3", active: "t" });
+    h.tasks.set("10", { id: "10", project_id: "1" });
+    h.tasks.set("20", { id: "20", project_id: "2" });
+    h.tasks.set("30", { id: "30", project_id: "3" });
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: h.snapshotProvider,
+    });
+    try {
+      await server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "projects",
+        where: "active = true",
+        replica: "full",
+      });
+
+      const snapshotGate = h.gateTasksSnapshot();
+      const creating = server.shapeManager.getOrCreateShape({
+        schema: "public",
+        table: "tasks",
+        where: OUTER_WHERE,
+        replica: "full",
+      });
+      await snapshotGate.started;
+
+      // 1. Project 2 becomes active during the outer snapshot -> a catch-up move-in.
+      h.projects.set("2", { id: "2", active: "t" });
+      await server.shapeManager.applyTransaction({
+        xid: 711,
+        lsn: h.nextLsn(),
+        commitTimestampUs: 0n,
+        changes: [
+          { kind: "insert", relation: projectsRel, newRow: { id: "2", active: "t" } },
+        ],
+      });
+
+      // 2. The catch-up's move-in query is slow to return.
+      const moveInGate = h.gateTasksSnapshot(true);
+      snapshotGate.release();
+      await moveInGate.started;
+
+      // 3. One commit adds task 11 to project 1 and deactivates project 3. The
+      //    deactivation reaches the new shape at once as a move-out at this commit's LSN.
+      h.tasks.set("11", { id: "11", project_id: "1" });
+      h.projects.set("3", { id: "3", active: "f" });
+      const committed = server.shapeManager.applyTransaction({
+        xid: 712,
+        lsn: h.nextLsn(),
+        commitTimestampUs: 0n,
+        changes: [
+          { kind: "insert", relation: tasksRel, newRow: { id: "11", project_id: "1" } },
+          {
+            kind: "update",
+            relation: projectsRel,
+            oldRow: { id: "3", active: "t" },
+            keyRow: null,
+            newRow: { id: "3", active: "f" },
+            unchangedToastColumns: new Set<string>(),
+          },
+        ],
+      });
+
+      moveInGate.release();
+      await committed;
+      const outer = await creating;
+
+      assert.deepEqual(
+        shapeRowIds(server, outer.handle),
+        ["10", "11", "20"],
+        "task 11 must not be dropped as a duplicate of the move-out written at its LSN"
+      );
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
 describe("PR #2 review: catch-up racing a later revocation", () => {
   it("does not let a slow catch-up move-in overtake a revocation that commits while it is in flight", async () => {
     const h = makeHarness();

@@ -1157,30 +1157,11 @@ export class ShapeManager {
           unsubs.push(unsub);
         }
         this.dependencyUnsubscribers.set(handle, unsubs);
-
-        // The dependency sets above were read before the snapshot query, and the
-        // subscriptions only start now. Dependency rows that changed in between were
-        // applied to the dependency shape but never reached `instance`: its snapshot
-        // rows were filtered against the old set, and no later notification would
-        // repeat the change. Deliver that difference now through the ordinary handler
-        // above (immediate move-outs, queued and epoch-checked move-ins), before the
-        // buffered WAL commits are replayed.
-        const catchUpContext = { lsn: this.globalLastProcessedLsn, xid: 0 };
-        for (const dep of depShapes) {
-          if (dep.shape.isInvalidated) break;
-          await dep.shape.flushSeededProjectionSubscribers(catchUpContext);
-        }
-
-        // The catch-up above awaits, so a dependency can also die while it runs.
-        discardIfDependencyDied();
-        if (instance.isInvalidated) {
-          throw new Error(
-            `Shape on "${def.schema}"."${def.table}" failed while catching up with its subquery dependencies`
-          );
-        }
       }
 
-      // Replay any WAL commits that arrived while the snapshot query was executing
+      // Replay any WAL commits that arrived while the snapshot query was executing.
+      // Nothing awaits between the snapshot and the routing registration below, so the
+      // buffer is complete and the shape receives every later commit live, in order.
       for (const bufferedTx of walBuffer) {
         const expandedChanges: WalChange[] = [];
         for (const ch of bufferedTx.changes) {
@@ -1199,6 +1180,47 @@ export class ShapeManager {
       }
 
       this.registerShapeRouting(bucket, instance);
+      this.inFlightWalBuffers.delete(walBuffer);
+
+      if (depShapes.length > 0) {
+        // The dependency sets were read before the snapshot query, and the subscriptions
+        // only started after it. Dependency rows that changed in between were applied to
+        // the dependency shape but never reached `instance`: its snapshot rows were
+        // filtered against the old set, and no later notification would repeat the
+        // change. Deliver that difference now through the ordinary handler above
+        // (immediate move-outs, queued and epoch-checked move-ins).
+        //
+        // This runs after the buffered commits were replayed and with the shape already
+        // routed, like any other late dependency notification. The catch-up entries are
+        // written at the newest processed LSN; written before the replay, they put the
+        // shape's offset past the buffered commits, which were then skipped as duplicates.
+        // The shape is not reachable by clients yet (no handle or shape-key lookup).
+        for (const dep of depShapes) {
+          if (dep.shape.isInvalidated || instance.isInvalidated) break;
+          await dep.shape.flushSeededProjectionSubscribers({
+            lsn: this.globalLastProcessedLsn,
+            xid: 0,
+          });
+        }
+
+        // The catch-up awaits, so a reset, a dead dependency, a TRUNCATE of the outer
+        // table or a failed move-in can end the shape while it runs: build it again.
+        if (epoch !== this.resetEpoch) {
+          throw new SnapshotSupersededError();
+        }
+        if (depShapes.some((dep) => dep.shape.isInvalidated)) {
+          instance.invalidate(null);
+          throw new SnapshotSupersededError(
+            "a subquery dependency shape was invalidated"
+          );
+        }
+        if (instance.isInvalidated) {
+          throw new SnapshotSupersededError(
+            `the shape on "${def.schema}"."${def.table}" was invalidated while catching up with its subquery dependencies`
+          );
+        }
+      }
+
       this.byHandle.set(handle, instance);
       this.activeByShapeKey.set(shapeKey, instance);
       this.touchShape(handle);
