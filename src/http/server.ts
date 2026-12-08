@@ -169,15 +169,37 @@ export async function startElectricServer(
 
   // Re-register rehydrated shapes before replication starts, so the publication keeps
   // their tables (and shapes whose table went missing get a clean 409 resync).
-  await shapeManager.restorePublication().catch((err) => {
-    console.error(
-      JSON.stringify({
-        level: "error",
-        msg: "failed to restore publication tables for persisted shapes",
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
-  });
+  // This must succeed before serving: with persisted shapes valid but unregistered, the
+  // next publication update would drop their tables and those shapes would silently
+  // stop receiving writes. Retry transient failures, then fail startup.
+  const restoreBackoffMs = [250, 500, 1000, 2000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await shapeManager.restorePublication();
+      break;
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      const delayMs = restoreBackoffMs[attempt];
+      console.error(
+        JSON.stringify({
+          level: "error",
+          msg: "failed to restore publication tables for persisted shapes",
+          attempt: attempt + 1,
+          willRetry: delayMs !== undefined,
+          error,
+        })
+      );
+      if (delayMs === undefined) {
+        await publicationManager?.close().catch(() => {});
+        await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+        store.close?.();
+        throw new Error(
+          `Could not restore publication tables for persisted shapes: ${error}`
+        );
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
 
   let replicationConnected = !config.databaseUrl;
   const abortController = new AbortController();
