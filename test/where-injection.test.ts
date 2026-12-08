@@ -341,6 +341,33 @@ describe(
       assert.equal(res.status, 400, res.body);
     });
 
+    it("does not run stacked statements hidden behind `--\\r` in a subset", async () => {
+      // A subset query without parameters goes through the Simple Query
+      // protocol, which runs several statements. COMMIT leaves the read-only
+      // snapshot transaction, so what follows can write.
+      const pwned = `inj_pwned_${runTag}`;
+      try {
+        const res = await getShape(electric, {
+          table,
+          offset: "-1",
+          subset__where: `1 = 1 --\r); COMMIT; CREATE TABLE "${pwned}" (x INT); COMMIT; SELECT (1`,
+          subset__order_by: "id",
+          subset__limit: "5",
+        });
+        const exists = await admin.query(
+          `SELECT count(*) AS n FROM pg_class WHERE relname = '${pwned}'`
+        );
+        assert.equal(
+          Number(exists[0]!.rows[0]!.n),
+          0,
+          "a CREATE TABLE hidden behind `--\\r` in subset__where was executed"
+        );
+        assert.equal(res.status, 400, res.body);
+      } finally {
+        await admin.query(`DROP TABLE IF EXISTS "${pwned}"`).catch(() => {});
+      }
+    });
+
     it("does not run a subquery hidden behind `--\\r` inside an IN (SELECT ...) filter", async () => {
       const key = 2323004;
       const res = await getShape(electric, {
