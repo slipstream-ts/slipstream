@@ -111,4 +111,66 @@ describe("publication restore at startup", () => {
     });
     await server.stop();
   });
+
+  it("invalidates a persisted shape when its published table was recreated under a new OID while offline", async () => {
+    const subDir = mkdtempSync(path.join(tmpdir(), "electric-ts-puboid-"));
+    const subSqlite = path.join(subDir, "shapes.sqlite");
+    try {
+      const s1 = await startElectricServer({
+        listenHttp: false,
+        sqlitePath: subSqlite,
+        snapshotProvider: provider,
+      });
+      const r1 = await s1.handler(
+        new Request("http://localhost/v1/shape?table=todos&offset=-1")
+      );
+      await r1.arrayBuffer();
+      const oldHandle = r1.headers.get("electric-handle")!;
+      await s1.stop();
+
+      const restored: string[] = [];
+      const pmNewOid = {
+        publicationName: "fake",
+        async ensurePublicationExists() {
+          return { created: false, canAlter: true };
+        },
+        async getPublicationTables() {
+          return [
+            {
+              oid: 99999,
+              schema: rel.schema,
+              table: rel.table,
+              replicaIdentity: "f",
+            },
+          ];
+        },
+        async restoreShapes(entries: Array<{ handle: string }>) {
+          restored.push(...entries.map((e) => e.handle));
+        },
+        async addShape() {},
+        async removeShape() {},
+        async close() {},
+      } as unknown as PublicationManager;
+
+      const s2 = await startElectricServer({
+        listenHttp: false,
+        sqlitePath: subSqlite,
+        snapshotProvider: provider,
+        publicationManager: pmNewOid,
+      });
+      try {
+        assert.deepEqual(restored, []);
+        const r2 = await s2.handler(
+          new Request(
+            `http://localhost/v1/shape?table=todos&offset=0_0&handle=${oldHandle}`
+          )
+        );
+        assert.equal(r2.status, 409);
+      } finally {
+        await s2.stop();
+      }
+    } finally {
+      rmSync(subDir, { recursive: true, force: true });
+    }
+  });
 });

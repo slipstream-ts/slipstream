@@ -10,6 +10,11 @@ import { baseCorsHeaders } from "./headers.ts";
 import {
   PublicationManager,
 } from "../pg/publication-manager.ts";
+import {
+  checkReplicationSlot,
+  describeSlotCheck,
+  recreateReplicationSlot,
+} from "../pg/replication-slot.ts";
 import { WorkerSnapshotProvider } from "../pg/snapshot-worker.ts";
 import {
   PostgresSnapshotProvider,
@@ -132,8 +137,19 @@ export async function startElectricServer(
         })
       : undefined);
 
+  const cleanupStartupResources = async () => {
+    await publicationManager?.close().catch(() => {});
+    await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+    store.close?.();
+  };
+
   if (publicationManager) {
-    await publicationManager.ensurePublicationExists();
+    try {
+      await publicationManager.ensurePublicationExists();
+    } catch (err) {
+      await cleanupStartupResources();
+      throw err;
+    }
   }
 
   const chunkBytesThreshold =
@@ -158,6 +174,7 @@ export async function startElectricServer(
     store,
     snapshotProvider,
     publicationManager,
+    deferPublicationRestore: true,
     chunkBytesThreshold,
     snapshotBatchSize: config.snapshotBatchSize,
     stackId: config.stackId,
@@ -190,9 +207,7 @@ export async function startElectricServer(
         })
       );
       if (delayMs === undefined) {
-        await publicationManager?.close().catch(() => {});
-        await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
-        store.close?.();
+        await cleanupStartupResources();
         throw new Error(
           `Could not restore publication tables for persisted shapes: ${error}`
         );
@@ -464,10 +479,19 @@ export async function startElectricServer(
     sock.on("close", () => activeSockets.delete(sock));
   });
 
-  await new Promise<void>((resolve, reject) => {
-    nodeServer.once("error", reject);
-    nodeServer.listen(requestedPort, hostname, () => resolve());
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      nodeServer.once("error", reject);
+      nodeServer.listen(requestedPort, hostname, () => resolve());
+    });
+  } catch (err) {
+    abortController.abort();
+    if (replicationLoopPromise) {
+      await replicationLoopPromise.catch(() => {});
+    }
+    await cleanupStartupResources();
+    throw err;
+  }
 
   if (initialConnectPromise) {
     await Promise.race([
@@ -591,6 +615,7 @@ async function runReplicationWithReconnect(opts: {
     );
     try {
       await client.connect();
+      await ensureSlotCanResume(client, opts);
       backoffMs = 200;
       opts.onConnected();
       const resumeLsn = opts.store.getLastAppliedLsn();
@@ -623,10 +648,107 @@ async function runReplicationWithReconnect(opts: {
       const slotBusy =
         err instanceof Error &&
         (err.message.includes("55006") || /slot .* is active/i.test(err.message));
-      await new Promise((r) => setTimeout(r, slotBusy ? 250 : backoffMs));
+      const retryInMs = slotBusy ? 250 : backoffMs;
+      console.error(
+        JSON.stringify({
+          level: "warn",
+          msg: "replication stream failed, reconnecting",
+          error: err instanceof Error ? err.message : String(err),
+          retryInMs,
+        })
+      );
+      await sleepWithAbort(retryInMs, opts.signal);
       if (!slotBusy) backoffMs = Math.min(backoffMs * 2, 10_000);
     } finally {
       await client.close().catch(() => {});
     }
   }
+}
+
+/**
+ * Makes sure the slot still holds every change after the store's last applied LSN.
+ * If it doesn't (lost, dropped or recreated slot), every shape is dropped so clients
+ * refetch, and replication continues from a fresh slot instead of going silently
+ * stale or retrying a dead slot forever.
+ */
+async function ensureSlotCanResume(
+  client: PostgresWireClient,
+  opts: {
+    slotName: string;
+    createSlotIfMissing: boolean;
+    store: ShapeLogStore;
+    shapeManager: ShapeManager;
+  }
+): Promise<void> {
+  const storedLsn = opts.store.getLastAppliedLsn();
+  const check = await checkReplicationSlot(client, opts.slotName, storedLsn);
+  const hasShapes = opts.store.listHandles().length > 0;
+
+  if (check.kind === "ok") {
+    if (storedLsn > 0n) return;
+    // Nothing applied yet, so record where the slot starts. Later checks compare
+    // against it and can spot a slot that was recreated while we were down.
+    const baseline = check.confirmedFlushLsn ?? 0n;
+    if (!hasShapes) {
+      if (baseline > 0n) opts.store.setLastAppliedLsn(baseline);
+      return;
+    }
+    // Shapes were stored before any position was recorded (snapshots only, or a
+    // store from an older version). Continuity can't be proven, so start over.
+    const dropped = opts.shapeManager.resetAllShapes(baseline);
+    opts.store.setLastAppliedLsn(baseline);
+    logSlotReset(
+      `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
+      dropped
+    );
+    return;
+  }
+
+  if (check.kind === "missing" && !opts.createSlotIfMissing) {
+    throw new Error(describeSlotCheck(check, opts.slotName));
+  }
+  // A missing slot with no stored shapes is a normal first start. Create the slot
+  // here so its starting point is recorded before any snapshot is persisted.
+  if (check.kind === "missing" && !hasShapes && storedLsn === 0n) {
+    opts.store.setLastAppliedLsn(
+      await recreateReplicationSlot(client, opts.slotName)
+    );
+    return;
+  }
+
+  // Fix the new stream position first, then reset. Snapshots that start after the
+  // reset are taken after the new slot exists; ones already in flight are retaken.
+  const consistentPoint =
+    check.kind === "gap"
+      ? check.confirmedFlushLsn
+      : await recreateReplicationSlot(client, opts.slotName);
+  const dropped = opts.shapeManager.resetAllShapes(consistentPoint);
+  opts.store.setLastAppliedLsn(consistentPoint);
+  logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
+}
+
+function logSlotReset(reason: string, droppedShapes: number): void {
+  console.error(
+    JSON.stringify({
+      level: "warn",
+      msg: "replication slot cannot resume stored shapes; dropped them so clients refetch",
+      reason,
+      droppedShapes,
+    })
+  );
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
