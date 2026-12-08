@@ -111,15 +111,15 @@ export class PartitionRegistry {
       }
       set.add(selfKey);
     } else if (isAuthoritativeCatalog) {
-      // Authoritative catalog confirms `relation` has no parent (e.g. `ALTER TABLE ... DETACH PARTITION`)
+      // Authoritative catalog confirms `relation` has no parent (e.g. `ALTER TABLE ... DETACH PARTITION`).
+      // Retain `relation.oid` in `trackedHierarchyOids` if it was previously part of a hierarchy so a
+      // subsequent `ATTACH PARTITION` Relation frame remains eligible for catalog re-inspection.
       const oldRoot = this.partitionToRoot.get(selfKey);
       if (oldRoot) {
         this.partitionToRoot.delete(selfKey);
         this.rootToPartitions.get(oldRoot)?.delete(selfKey);
         detachedRoots.add(oldRoot);
-      }
-      if (relation.relkind !== "p") {
-        this.trackedHierarchyOids.delete(relation.oid);
+        this.trackedHierarchyOids.set(relation.oid, selfKey);
       }
     }
 
@@ -185,7 +185,12 @@ export class PartitionRegistry {
   }
 
   hasAnyPartitions(): boolean {
-    return this.partitionToRoot.size > 0 || this.rootToPartitions.size > 0;
+    return (
+      this.partitionToRoot.size > 0 ||
+      this.rootToPartitions.size > 0 ||
+      this.rootRelations.size > 0 ||
+      this.trackedHierarchyOids.size > 0
+    );
   }
 
   /**

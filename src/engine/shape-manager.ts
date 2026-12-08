@@ -119,10 +119,18 @@ export class ShapeManager {
     return best.toString(10);
   }
 
-  private recordKnownRelation(rel: RelationInfo): Set<string> {
+  private recordKnownRelation(
+    rel: RelationInfo,
+    invalidateDetached = true
+  ): Set<string> {
     this.knownRelations.set(`${rel.schema}.${rel.table}`, rel);
     const { detachedRoots } = this.partitions.registerRelation(rel);
     this.activeAssembler?.seedRelation(rel);
+    if (invalidateDetached) {
+      for (const rootKey of detachedRoots) {
+        this.invalidateTableShapes(rootKey);
+      }
+    }
     return detachedRoots;
   }
 
@@ -146,10 +154,7 @@ export class ShapeManager {
           rel.oid
         );
         if (fullRel) {
-          const detachedRoots = this.recordKnownRelation(fullRel);
-          for (const rootKey of detachedRoots) {
-            this.invalidateTableShapes(rootKey);
-          }
+          this.recordKnownRelation(fullRel);
         } else if (this.partitions.isTrackedHierarchyOid(rel.oid)) {
           const { detachedRoots } = this.partitions.evictRelation({
             oid: rel.oid,
@@ -171,7 +176,7 @@ export class ShapeManager {
       const meta = this.store.getShapeMeta(handle);
       if (!meta || !meta.relation) continue;
 
-      this.recordKnownRelation(meta.relation);
+      this.recordKnownRelation(meta.relation, false);
 
       const instance = new ShapeInstance({
         handle: meta.handle,

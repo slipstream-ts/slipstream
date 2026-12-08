@@ -171,6 +171,64 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
       ["3"]
     );
 
+    // 2b. Reattaching the previously detached child (`ALTER TABLE events ATTACH PARTITION events_us`)
+    // restores `events_us -> events` routing on the next Relation frame because detached OIDs remain eligible for reinspection.
+    usAttached = true;
+    await manager.handleObservedRelation({
+      oid: 50001,
+      schema: "public",
+      table: "events_us",
+      replicaIdentity: "f",
+      columns,
+    });
+    assert.equal(
+      manager.partitions.getRootForPartition("public.events_us"),
+      "public.events"
+    );
+
+    const root2OffsetBeforeReattachWrite = rootShape2.currentOffset;
+    await manager.applyTransaction({
+      xid: 602,
+      lsn: 160n,
+      commitTimestampUs: 2000n,
+      changes: [
+        {
+          kind: "insert",
+          relation: {
+            oid: 50001,
+            schema: "public",
+            table: "events_us",
+            replicaIdentity: "f",
+            columns,
+          },
+          newRow: { id: "5", region: "us", payload: "reattached-us" },
+        },
+      ],
+    });
+    const root2ReattachedChanges = rootShape2
+      .readChunk(root2OffsetBeforeReattachWrite, 100)!
+      .entries.filter(isChangeMessage);
+    assert.deepEqual(
+      root2ReattachedChanges.map((m) => m.value.id),
+      ["5"]
+    );
+
+    // 2c. Detachment discovered via snapshot registration (creating a direct child shape before any WAL Relation frame)
+    // also invalidates existing root shapes.
+    usAttached = false;
+    const directUsFiltered = await manager.getOrCreateShape({
+      schema: "public",
+      table: "events_us",
+      where: "id = 1",
+      replica: "default",
+    });
+    assert.equal(directUsFiltered.isInvalidated, false);
+    assert.equal(rootShape2.isInvalidated, true);
+    assert.equal(
+      manager.partitions.getRootForPartition("public.events_us"),
+      undefined
+    );
+
     // 3. Vanished partition (dropped before getRelationInfoByOid runs -> returns null) also evicts cleanly
     let euDropped = false;
     const managerDrop = new ShapeManager({
