@@ -48,6 +48,12 @@ export interface NodeInfo {
   readonly itemDomains?: readonly SqlType[];
   /** Collation that applies to a text-valued node (column-derived, else undefined = default). */
   readonly collation?: PgCollationInfo;
+  /**
+   * Set when an operand of a comparison, containment, `||`, IN, BETWEEN or
+   * COALESCE/NULLIF/GREATEST/LEAST is an array: the element type an untyped literal or
+   * parameter next to it is read as (`rs = '{0.1}'` compares two real[] values).
+   */
+  readonly arrayElem?: SqlType;
 }
 
 export type ColumnMap = Map<string, RelationColumn>;
@@ -85,6 +91,21 @@ export function commonType(a: SqlType, b: SqlType): SqlType {
   return "other";
 }
 
+const NUMBER_RANK: Partial<Record<SqlType, number>> = { int: 0, numeric: 1, float4: 2, float8: 3 };
+
+/**
+ * Common type of a set of values, as Postgres's select_common_type resolves COALESCE,
+ * GREATEST/LEAST, CASE, ARRAY[...] and IN lists. Unlike operator resolution (`commonType`),
+ * real stays real when mixed with integers or numeric: coalesce(r, 0.1) is real, while
+ * r = 0.1 compares as float8.
+ */
+export function unionType(a: SqlType, b: SqlType): SqlType {
+  const ra = NUMBER_RANK[a];
+  const rb = NUMBER_RANK[b];
+  if (ra !== undefined && rb !== undefined) return ra >= rb ? a : b;
+  return commonType(a, b);
+}
+
 /** Result type of an arithmetic operator. */
 function arithmeticType(op: string, a: SqlType, b: SqlType): SqlType {
   if (a === "unknown" && b === "unknown") return "unknown";
@@ -99,6 +120,23 @@ function arithmeticType(op: string, a: SqlType, b: SqlType): SqlType {
 /** Collapses an unresolved comparison domain: two unknowns compare as text in Postgres. */
 function comparisonDomain(t: SqlType): SqlType {
   return t === "unknown" ? "text" : t;
+}
+
+/**
+ * Comparison domain of each field pair of `(a, b) op (c, d)`: Postgres compares row
+ * constructors field by field, each pair with its own operator. Undefined unless both nodes
+ * are row constructors of the same length.
+ */
+export function rowFieldDomains(
+  left: WhereAst,
+  right: WhereAst,
+  colMap: ColumnMap | undefined
+): SqlType[] | undefined {
+  if (left.kind !== "row_tuple" || right.kind !== "row_tuple") return undefined;
+  if (left.elements.length !== right.elements.length) return undefined;
+  return left.elements.map((el, i) =>
+    comparisonDomain(commonType(nodeInfo(el, colMap).type, nodeInfo(right.elements[i]!, colMap).type))
+  );
 }
 
 const infoMemo = new WeakMap<object, WeakMap<WhereAst, NodeInfo>>();
@@ -130,6 +168,8 @@ function nodeInfoSlow(node: WhereAst, key: object, colMap: ColumnMap | undefined
   let info = memo.get(node);
   if (!info) {
     info = inferNode(node, colMap);
+    const arrayElem = arrayOperandElem(node, colMap);
+    if (arrayElem !== undefined) info = { ...info, arrayElem };
     memo.set(node, info);
   }
   return info;
@@ -165,9 +205,12 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       const type = node.isArray ? "other" : sqlTypeOfPgType(node.targetType);
       return type === "text" ? { type, collation: inner.collation } : { type };
     }
-    case "unary":
+    case "unary": {
       if (node.op === "NOT") return BOOL;
-      return { type: nodeInfo(node.expr, colMap).type };
+      const t = nodeInfo(node.expr, colMap).type;
+      // +'3' resolves to float8 + (the preferred numeric type); -'3' is ambiguous in Postgres.
+      return { type: t === "unknown" && node.op === "+" ? "float8" : t };
+    }
     case "binary": {
       const l = nodeInfo(node.left, colMap);
       const r = nodeInfo(node.right, colMap);
@@ -213,15 +256,19 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       let t = e.type;
       let collation = e.collation;
       const items = node.list.map((item) => nodeInfo(item, colMap));
-      node.list.forEach((item, idx) => {
-        if (!referencesColumn(item)) t = commonType(t, items[idx]!.type);
+      // Postgres compares column-free items as one `= ANY(array)` in their common type, but
+      // only when there are at least two of them; otherwise every item gets its own `=`.
+      const constant = node.list.map((item) => !referencesColumn(item));
+      const grouped = constant.filter(Boolean).length > 1;
+      node.list.forEach((_item, idx) => {
+        if (constant[idx]) t = grouped ? unionType(t, items[idx]!.type) : commonType(t, items[idx]!.type);
         collation ??= items[idx]!.collation;
       });
       const constDomain = comparisonDomain(t);
-      const itemDomains = node.list.map((item, idx) =>
-        referencesColumn(item)
-          ? comparisonDomain(commonType(e.type, items[idx]!.type))
-          : constDomain
+      const itemDomains = node.list.map((_item, idx) =>
+        constant[idx] && grouped
+          ? constDomain
+          : comparisonDomain(commonType(e.type, items[idx]!.type))
       );
       return { type: "bool", domain: constDomain, itemDomains, collation };
     }
@@ -261,14 +308,21 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       switch (node.fnName) {
         case "COALESCE":
         case "GREATEST":
-        case "LEAST":
-        case "NULLIF": {
+        case "LEAST": {
           let t: SqlType = "unknown";
-          for (const a of args) t = commonType(t, a.type);
+          for (const a of args) t = unionType(t, a.type);
           const domain = comparisonDomain(t);
-          // NULLIF returns the first argument of the implied `=`, which may have been promoted
-          // to the second argument's type: NULLIF(1, 2.2) is numeric.
           return { type: domain, domain, collation: firstCollation };
+        }
+        case "NULLIF": {
+          const a = args[0]?.type ?? "unknown";
+          const b = args[1]?.type ?? "unknown";
+          const domain = comparisonDomain(commonType(a, b));
+          // NULLIF returns the first argument of the implied `=`, which may have been promoted
+          // to the second argument's type: NULLIF(1, 2.2) is numeric. real is not promoted,
+          // because real = float8 has its own operator: NULLIF(r, 0.1) stays real.
+          const type = a === "float4" && domain === "float8" ? "float4" : domain;
+          return { type, domain, collation: firstCollation };
         }
         case "ABS": {
           // abs('...') resolves to abs(float8), the preferred numeric type.
@@ -295,7 +349,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   }
 }
 
-function referencesColumn(node: WhereAst): boolean {
+export function referencesColumn(node: WhereAst): boolean {
   switch (node.kind) {
     case "column":
       return true;
@@ -320,21 +374,61 @@ function referencesColumn(node: WhereAst): boolean {
   }
 }
 
-function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
+const ARRAY_PASSTHROUGH_FNS = new Set(["COALESCE", "NULLIF", "GREATEST", "LEAST"]);
+
+export function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
   if (node.kind === "array") return true;
   if (node.kind === "cast") return node.isArray;
   if (node.kind === "column") return (colMap?.get(node.name)?.dimensions ?? 0) > 0;
+  if (node.kind === "binary" && node.op === "||") {
+    return isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap);
+  }
+  if (node.kind === "call" && ARRAY_PASSTHROUGH_FNS.has(node.fnName)) {
+    return node.args.some((a) => isArrayNode(a, colMap));
+  }
   return false;
 }
 
+/** Element type of the array operands of `node`, if it has any (see NodeInfo.arrayElem). */
+function arrayOperandElem(node: WhereAst, colMap: ColumnMap | undefined): SqlType | undefined {
+  let parts: readonly WhereAst[];
+  switch (node.kind) {
+    case "binary":
+      if (node.op === "AND" || node.op === "OR") return undefined;
+      parts = [node.left, node.right];
+      break;
+    case "is_distinct":
+      parts = [node.left, node.right];
+      break;
+    case "in":
+      parts = [node.expr, ...node.list];
+      break;
+    case "between":
+      parts = [node.expr, node.low, node.high];
+      break;
+    case "call":
+      if (!ARRAY_PASSTHROUGH_FNS.has(node.fnName)) return undefined;
+      parts = node.args;
+      break;
+    default:
+      return undefined;
+  }
+  let t: SqlType | undefined;
+  for (const p of parts) {
+    if (isArrayNode(p, colMap)) t = unionType(t ?? "unknown", arrayElementInfo(p, colMap).type);
+  }
+  return t;
+}
+
 /** Element type of an array-valued node (`ARRAY[...]`, an array column or `::type[]`). */
-function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
+export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   if (node.kind === "array") {
     let t: SqlType = "unknown";
     let collation: PgCollationInfo | undefined;
     for (const el of node.elements) {
-      const i = nodeInfo(el, colMap);
-      t = commonType(t, i.type);
+      // ARRAY[ARRAY[r]] is a two-dimensional real[]: nested arrays pass their element type up.
+      const i = isArrayNode(el, colMap) ? arrayElementInfo(el, colMap) : nodeInfo(el, colMap);
+      t = unionType(t, i.type);
       collation ??= i.collation;
     }
     return { type: t, collation };
@@ -346,6 +440,24 @@ function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeIn
     }
   }
   if (node.kind === "cast" && node.isArray) return { type: sqlTypeOfPgType(node.targetType) };
+  // Array-valued expressions keep their element type: ARRAY[r] || ARRAY[r] is real[], and
+  // array || element appends an element of the array's type.
+  const parts =
+    node.kind === "binary" && node.op === "||" && isArrayNode(node, colMap)
+      ? [node.left, node.right]
+      : node.kind === "call" && ARRAY_PASSTHROUGH_FNS.has(node.fnName) && isArrayNode(node, colMap)
+        ? node.args
+        : null;
+  if (parts) {
+    let t: SqlType = "unknown";
+    let collation: PgCollationInfo | undefined;
+    for (const p of parts) {
+      const i = isArrayNode(p, colMap) ? arrayElementInfo(p, colMap) : nodeInfo(p, colMap);
+      t = unionType(t, i.type);
+      collation ??= i.collation;
+    }
+    return { type: t, collation };
+  }
   return UNKNOWN;
 }
 
@@ -368,6 +480,80 @@ export function readTypedColumn(
     return fround(coerce(raw, "float4", 0));
   }
   return coerce(raw, meta.typeName, dims);
+}
+
+/**
+ * `value::type[]`: numeric and float elements get the same representation as columns. An
+ * already-evaluated array is converted element by element from its own element type, so
+ * `ARRAY[r]::numeric[]` converts the real at real precision (0.1, not 0.100000001490116).
+ */
+export function castArrayTyped(
+  v: unknown,
+  pgType: string,
+  fromElement: SqlType,
+  coerce: (raw: unknown, typeName: string, dims: number) => unknown
+): unknown {
+  const target = sqlTypeOfPgType(pgType);
+  // ARRAY[r]::text[] casts each element as r::text does ('0.1', not the widened float).
+  const elementwise =
+    isNumberFamily(target) || (target === "text" && fromElement !== "text" && fromElement !== "unknown");
+  if (Array.isArray(v) && elementwise) {
+    return mapArray(v, (el) => {
+      if (el === null || el === undefined) return el;
+      const c = castTyped(el, fromElement, target);
+      return c === undefined || c === null ? el : c;
+    });
+  }
+  if (target === "numeric") return mapArray(coerce(v, "text", 1), toNumericLoose);
+  if (target === "float4" || target === "float8") {
+    const f4 = target === "float4";
+    return mapArray(coerce(v, pgType, 1), (el) =>
+      el === null || el === undefined ? el : toFloatValue(el, f4) ?? el
+    );
+  }
+  return coerce(v, pgType, 1);
+}
+
+const ELEMENT_PG_TYPE: Partial<Record<SqlType, string>> = {
+  int: "int8",
+  numeric: "numeric",
+  float4: "float4",
+  float8: "float8",
+  text: "text",
+  bool: "bool",
+};
+
+/**
+ * Reads an untyped array literal (`'{0.1}'` or a parameter) as an array of `elem`, as Postgres
+ * does when the other operand is an array of that type. Other values are returned unchanged.
+ */
+export function readUnknownArray(
+  v: unknown,
+  elem: SqlType,
+  coerce: (raw: unknown, typeName: string, dims: number) => unknown
+): unknown {
+  if (typeof v !== "string") return v;
+  const pgType = ELEMENT_PG_TYPE[elem];
+  if (pgType === undefined) return v;
+  try {
+    const arr = castArrayTyped(v, pgType, "unknown", coerce);
+    return Array.isArray(arr) ? arr : v;
+  } catch {
+    return v;
+  }
+}
+
+/**
+ * Converts the elements of an array-valued result to the expression's common element type:
+ * coalesce(ARRAY[0.1], ARRAY[r]) is real[], so the chosen numeric[] argument becomes real[].
+ */
+export function coerceArrayElements(v: unknown, from: SqlType, to: SqlType): unknown {
+  if (from === to || !Array.isArray(v) || !isNumberFamily(to)) return v;
+  return mapArray(v, (el) => {
+    if (el === null || el === undefined) return el;
+    const c = castTyped(el, from, to);
+    return c === undefined || c === null ? el : c;
+  });
 }
 
 function fround(v: unknown): unknown {
@@ -453,6 +639,9 @@ export function castTyped(v: unknown, from: SqlType, target: SqlType): unknown {
     }
     case "numeric":
       if (typeof v === "number" && from === "float4") return PgNumeric.fromFloat4(v);
+      // float8 -> numeric keeps 15 significant digits, also for whole numbers:
+      // 1000000000000003::float8::numeric is 1000000000000000.
+      if (typeof v === "number" && from === "float8") return PgNumeric.fromFloat8(v);
       return toNumericValue(v);
     case "float8":
       return toFloatValue(v);
@@ -701,7 +890,23 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
   const check = (node: WhereAst, what: string, ordering: boolean, domain?: SqlType) => {
     const info = nodeInfo(node, colMap);
     if ((domain ?? info.domain) !== "text") return;
-    const coll = info.collation ?? fallback;
+    checkCollation(info.collation, what, ordering);
+  };
+
+  /** Row comparisons compare field by field, so each text pair has its own collation. */
+  const checkRows = (left: WhereAst, right: WhereAst, what: string, ordering: boolean) => {
+    const domains = rowFieldDomains(left, right, colMap);
+    if (!domains || left.kind !== "row_tuple" || right.kind !== "row_tuple") return;
+    domains.forEach((domain, i) => {
+      if (domain !== "text") return;
+      const collation =
+        nodeInfo(left.elements[i]!, colMap).collation ?? nodeInfo(right.elements[i]!, colMap).collation;
+      checkCollation(collation, what, ordering);
+    });
+  };
+
+  const checkCollation = (collation: PgCollationInfo | undefined, what: string, ordering: boolean) => {
+    const coll = collation ?? fallback;
     if (!coll) return;
     if (ordering && !coll.byteOrder) {
       report(
@@ -719,8 +924,10 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
       case "binary":
         if (node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") {
           check(node, `"${node.op}"`, true);
+          checkRows(node.left, node.right, `"${node.op}"`, true);
         } else if (node.op === "=" || node.op === "!=") {
           check(node, `"${node.op}"`, false);
+          checkRows(node.left, node.right, `"${node.op}"`, false);
         }
         visit(node.left);
         visit(node.right);
@@ -739,11 +946,13 @@ export function findCollationProblems(ast: WhereAst, relation: RelationInfo): st
         return;
       case "in":
         for (const d of new Set(nodeInfo(node, colMap).itemDomains ?? [])) check(node, "IN", false, d);
+        for (const item of node.list) checkRows(node.expr, item, "IN", false);
         visit(node.expr);
         for (const item of node.list) visit(item);
         return;
       case "is_distinct":
         check(node, "IS DISTINCT FROM", false);
+        checkRows(node.left, node.right, "IS DISTINCT FROM", false);
         visit(node.left);
         visit(node.right);
         return;
@@ -796,6 +1005,11 @@ export function canonicalRoutingKey(value: unknown, meta: RelationColumn | undef
   if ((meta.dimensions ?? 0) > 0) return null;
   const t = meta.typeName;
   if (INT_TYPES.has(t)) {
+    if (value instanceof PgNumeric) {
+      if (value.special !== 0) return null;
+      const n = value.toBigInt();
+      return n !== null && value.compare(PgNumeric.fromBigInt(n)) === 0 ? n.toString() : null;
+    }
     const v = typeof value === "number" || typeof value === "bigint" ? value : parsePgInteger(String(value));
     if (v === null) return null;
     if (typeof v === "number" && !Number.isInteger(v)) return null;
@@ -820,10 +1034,11 @@ export function canonicalRoutingKey(value: unknown, meta: RelationColumn | undef
     if (!UUID_HEX.test(hex)) return null;
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
-  // Enums and other user-defined types print their value exactly as written; keep the old
-  // behaviour for those. Built-in types with non-canonical input (numeric, floats, dates,
-  // timestamps, json, bpchar, ...) can't be routed by text equality.
-  if (meta.isBuiltinType === false) {
+  // An enum value prints exactly as its label, so equality is text equality. Every other type
+  // is evaluated row by row: built-in types with non-canonical input (numeric, floats, dates,
+  // timestamps, json, bpchar, ...), and user-defined ones whose equality we can't know (a
+  // domain over numeric prints 1.5 for a row that equals 1.50, citext ignores case).
+  if (meta.isEnum === true) {
     return typeof value === "string" ? rowSideKey(value) : rowSideKey(String(value));
   }
   return null;

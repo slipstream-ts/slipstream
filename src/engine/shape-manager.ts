@@ -64,6 +64,11 @@ export interface ShapeManagerOptions {
   /** Maximum number of active shapes to retain; oldest unused shapes are evicted LRU (optional; disabled when unset or <= 0) */
   maxShapes?: number;
   onShapeError?: (handle: string, error: Error) => void;
+  /**
+   * When true, the constructor does not re-register rehydrated shapes with the
+   * publication; the caller awaits `restorePublication()` instead.
+   */
+  deferPublicationRestore?: boolean;
 }
 
 export class ShapeManager {
@@ -78,6 +83,7 @@ export class ShapeManager {
   private readonly shapeTtlMs: number;
   private readonly maxShapes: number;
   private readonly onShapeError?: (handle: string, error: Error) => void;
+  private readonly deferPublicationRestore: boolean;
 
   public readonly partitions = new PartitionRegistry();
 
@@ -98,6 +104,10 @@ export class ShapeManager {
   private readonly knownRelations = new Map<string, RelationInfo>();
   private readonly dependencyUnsubscribers = new Map<string, Array<() => void>>();
   private readonly dependentChildren = new Map<string, Set<ShapeInstance>>();
+  private readonly subqueryMoveQueues = new WeakMap<
+    ShapeInstance,
+    Promise<void>
+  >();
   private activeAssembler: PgOutputTransactionAssembler | null = null;
   private globalLastProcessedLsn = 0n;
 
@@ -109,6 +119,7 @@ export class ShapeManager {
     this.store = options.store;
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
+    this.deferPublicationRestore = options.deferPublicationRestore === true;
     this.chunkBytesThreshold = options.chunkBytesThreshold;
     this.snapshotBatchSize = options.snapshotBatchSize ?? 2000;
     this.stackId = options.stackId ?? "electric-ts";
@@ -160,17 +171,30 @@ export class ShapeManager {
     return best.toString(10);
   }
 
-  private recordKnownRelation(rel: RelationInfo): void {
+  private recordKnownRelation(
+    rel: RelationInfo,
+    invalidateDetached = true
+  ): Set<string> {
     this.knownRelations.set(`${rel.schema}.${rel.table}`, rel);
-    this.partitions.registerRelation(rel);
+    const { detachedRoots } = this.partitions.registerRelation(rel);
     this.activeAssembler?.seedRelation(rel);
+    if (invalidateDetached) {
+      for (const rootKey of detachedRoots) {
+        this.invalidateTableShapes(rootKey);
+      }
+    }
+    return detachedRoots;
   }
 
   /**
-   * Invoked when `pgoutput` emits a `Relation` frame (e.g. for a newly attached partition).
+   * Invoked when `pgoutput` emits a `Relation` frame (e.g. for a newly attached or
+   * freshly detached/dropped partition after a PostgreSQL relcache invalidation).
    */
   async handleObservedRelation(rel: RelationInfo): Promise<void> {
-    if (this.partitions.hasInspectedOid(rel.oid)) {
+    const shouldInspect =
+      !this.partitions.hasInspectedOid(rel.oid) ||
+      this.partitions.isTrackedHierarchyOid(rel.oid);
+    if (!shouldInspect) {
       return;
     }
     if (
@@ -183,6 +207,15 @@ export class ShapeManager {
         );
         if (fullRel) {
           this.recordKnownRelation(fullRel);
+        } else if (this.partitions.isTrackedHierarchyOid(rel.oid)) {
+          const { detachedRoots } = this.partitions.evictRelation({
+            oid: rel.oid,
+            schema: rel.schema,
+            table: rel.table,
+          });
+          for (const rootKey of detachedRoots) {
+            this.invalidateTableShapes(rootKey);
+          }
         }
       } catch {
         // Ignore transient catalog lookup errors
@@ -246,11 +279,13 @@ export class ShapeManager {
   }
 
   private rehydratePersistedShapes(): void {
+    const restoredInstances: ShapeInstance[] = [];
+
     for (const handle of this.store.listHandles()) {
       const meta = this.store.getShapeMeta(handle);
       if (!meta || !meta.relation) continue;
 
-      this.recordKnownRelation(meta.relation);
+      this.recordKnownRelation(meta.relation, false);
 
       const instance = new ShapeInstance({
         handle: meta.handle,
@@ -285,11 +320,217 @@ export class ShapeManager {
         this.byHandle.set(handle, instance);
         this.activeByShapeKey.set(meta.shapeKey, instance);
         this.touchShape(handle);
+        restoredInstances.push(instance);
       } else {
         // Incomplete snapshot left over from a crash — clean it up so next request re-snapshots cleanly
         this.store.deleteShape(handle);
       }
     }
+
+    // Second pass: re-seed subquery dependency value sets & live projection subscribers,
+    // evicting any outer subquery shape whose inner dependency shape is missing from storage (#4493).
+    const wiredHandles = new Set<string>();
+    const failedHandles = new Set<string>();
+
+    const evictOrphanedRehydratedShape = (inst: ShapeInstance): void => {
+      failedHandles.add(inst.handle);
+      const tk = `${inst.definition.schema}.${inst.definition.table}`;
+      // Also drops the row-membership index, routing metadata and LRU entry that the
+      // first pass set up (#19, #22).
+      this.discardUnregisteredShape(inst, this.tableRouters.get(tk));
+      this.byHandle.delete(inst.handle);
+      this.lastAccessedAt.delete(inst.handle);
+      if (this.activeByShapeKey.get(inst.shapeKey) === inst) {
+        this.activeByShapeKey.delete(inst.shapeKey);
+      }
+      this.store.deleteShape(inst.handle);
+    };
+
+    const ensureRehydratedDependencies = (
+      inst: ShapeInstance,
+      visiting: Set<string>
+    ): boolean => {
+      if (!inst.whereFilter || inst.whereFilter.subqueries.length === 0) {
+        return true;
+      }
+      if (wiredHandles.has(inst.handle)) {
+        return true;
+      }
+      if (failedHandles.has(inst.handle) || visiting.has(inst.handle)) {
+        return false;
+      }
+
+      visiting.add(inst.handle);
+      const depShapes: Array<{
+        depIndex: number;
+        columns: string[];
+        shape: ShapeInstance;
+      }> = [];
+
+      for (let idx = 0; idx < inst.whereFilter.subqueries.length; idx++) {
+        const sub = inst.whereFilter.subqueries[idx]!;
+        const depDef: ShapeDefinition = {
+          schema: sub.schema ?? inst.definition.schema,
+          table: sub.table,
+          where: sub.whereSql,
+          replica: "full",
+        };
+        const depShape = this.activeByShapeKey.get(computeShapeKey(depDef));
+        if (!depShape || !ensureRehydratedDependencies(depShape, visiting)) {
+          visiting.delete(inst.handle);
+          evictOrphanedRehydratedShape(inst);
+          return false;
+        }
+        depShapes.push({
+          depIndex: idx,
+          columns: sub.columns,
+          shape: depShape,
+        });
+      }
+
+      visiting.delete(inst.handle);
+
+      for (const dep of depShapes) {
+        const initialSet = dep.shape.computeProjectedValueSet(dep.columns);
+        inst.setSubqueryDependencyState(
+          dep.depIndex,
+          dep.shape.handle,
+          initialSet
+        );
+      }
+      this.wireRehydratedSubquerySubscribers(inst, depShapes);
+      wiredHandles.add(inst.handle);
+      return true;
+    };
+
+    for (const inst of restoredInstances) {
+      if (!failedHandles.has(inst.handle)) {
+        ensureRehydratedDependencies(inst, new Set());
+      }
+    }
+
+    // Re-register surviving restored shapes with PublicationManager so reference counts persist across restarts.
+    // The server defers this to `restorePublication()`, which it awaits before replication
+    // starts and which first invalidates shapes whose table dropped out of the publication.
+    if (this.publicationManager && !this.deferPublicationRestore) {
+      const pubEntries: Array<{
+        handle: string;
+        relations: Array<{ oid: number; schema: string; table: string }>;
+      }> = [];
+      for (const inst of restoredInstances) {
+        if (failedHandles.has(inst.handle)) continue;
+        const rel = inst.currentRelation;
+        if (!rel) continue;
+        pubEntries.push({
+          handle: inst.handle,
+          relations: [{ oid: rel.oid, schema: rel.schema, table: rel.table }],
+        });
+        if (rel.children && rel.children.length > 0) {
+          for (const child of rel.children) {
+            if (child.oid !== undefined) {
+              pubEntries.push({
+                handle: `${inst.handle}:part:${child.schema}.${child.table}`,
+                relations: [
+                  { oid: child.oid, schema: child.schema, table: child.table },
+                ],
+              });
+            }
+          }
+        }
+      }
+      if (pubEntries.length > 0) {
+        void this.publicationManager.restoreShapes(pubEntries).catch(() => {});
+      }
+    }
+  }
+
+  private wireRehydratedSubquerySubscribers(
+    instance: ShapeInstance,
+    depShapes: Array<{
+      depIndex: number;
+      columns: string[];
+      shape: ShapeInstance;
+    }>
+  ): void {
+    const unsubs: Array<() => void> = [];
+    for (const dep of depShapes) {
+      let depChildren = this.dependentChildren.get(dep.shape.handle);
+      if (!depChildren) {
+        depChildren = new Set();
+        this.dependentChildren.set(dep.shape.handle, depChildren);
+      }
+      depChildren.add(instance);
+
+      const unsub = dep.shape.subscribeProjectedValues(
+        dep.columns,
+        async (added, removed, txContext, currentSet) => {
+          if (instance.isInvalidated) return;
+          try {
+            const polarity =
+              instance.subqueryPlan?.dependencyPolarities.get(dep.depIndex) ??
+              "positive";
+            const updatedSet = new Set(currentSet);
+
+            if (polarity === "positive") {
+              if (removed.size > 0) {
+                await instance.applySubqueryMoveOut({
+                  dependencyIndex: dep.depIndex,
+                  depHandle: dep.shape.handle,
+                  polarity: "positive",
+                  changedValues: removed,
+                  updatedDependencySet: updatedSet,
+                  txContext,
+                });
+              }
+              if (added.size > 0) {
+                const moveInData = await this.queryMoveInCandidates(
+                  instance,
+                  dep.depIndex,
+                  added
+                );
+                await instance.applySubqueryMoveIn({
+                  dependencyIndex: dep.depIndex,
+                  updatedDependencySet: updatedSet,
+                  candidateRows: moveInData.rows,
+                  pgSnapshot: moveInData.pgSnapshot,
+                  txContext,
+                });
+              }
+            } else {
+              if (added.size > 0) {
+                await instance.applySubqueryMoveOut({
+                  dependencyIndex: dep.depIndex,
+                  depHandle: dep.shape.handle,
+                  polarity: "negated",
+                  changedValues: added,
+                  updatedDependencySet: updatedSet,
+                  txContext,
+                });
+              }
+              if (removed.size > 0) {
+                const moveInData = await this.queryMoveInCandidates(
+                  instance,
+                  dep.depIndex,
+                  removed,
+                  true
+                );
+                await instance.applySubqueryMoveIn({
+                  dependencyIndex: dep.depIndex,
+                  updatedDependencySet: updatedSet,
+                  candidateRows: moveInData.rows,
+                  pgSnapshot: moveInData.pgSnapshot,
+                  txContext,
+                });
+              }
+            }
+          } catch (err) {
+            this.isolateShapeError(instance, err);
+          }
+        }
+      );
+      unsubs.push(unsub);
+    }
+    this.dependencyUnsubscribers.set(instance.handle, unsubs);
   }
 
   private ensureRoutingMeta(instance: ShapeInstance): ShapeRoutingMeta {
@@ -446,10 +687,20 @@ export class ShapeManager {
     const epoch = this.resetEpoch;
     const handle = `${Date.now()}-${randomUUID().slice(0, 12)}`;
 
-    // 1. Initialize any subquery dependency Shapes first so their value sets & handles are ready
+    // 1. Validate & compile WHERE clause + subquery DNF plan upfront (before creating dependencies,
+    // touching publications, or registering an in-flight WAL buffer)
     const parsedFilter = def.where
       ? compileWhereClause(def.where, def.params)
       : null;
+    const instance = new ShapeInstance({
+      handle,
+      shapeKey,
+      definition: def,
+      store: this.store,
+      chunkBytesThreshold: this.chunkBytesThreshold,
+      stackId: this.stackId,
+      whereFilter: parsedFilter,
+    });
 
     const depShapes: Array<{
       depIndex: number;
@@ -460,10 +711,13 @@ export class ShapeManager {
     if (parsedFilter && parsedFilter.subqueries.length > 0) {
       for (let idx = 0; idx < parsedFilter.subqueries.length; idx++) {
         const sub = parsedFilter.subqueries[idx]!;
+        const { where: depWhere, params: depParams } =
+          remapSubqueryWhereAndParams(sub.whereSql, def.params);
         const depDef: ShapeDefinition = {
           schema: sub.schema ?? def.schema,
           table: sub.table,
-          where: sub.whereSql,
+          where: depWhere,
+          ...(depParams ? { params: depParams } : {}),
           replica: "full",
         };
         const depShape = await this.getOrCreateShape(depDef);
@@ -475,60 +729,53 @@ export class ShapeManager {
       }
     }
 
-    // 2. Ensure PostgreSQL PUBLICATION + REPLICA IDENTITY FULL BEFORE taking snapshot!
-    let preFetchedRel: RelationInfo | null = null;
-    if (this.publicationManager && this.snapshotProvider.getRelationInfo) {
-      preFetchedRel = await this.snapshotProvider.getRelationInfo(
-        def.schema,
-        def.table
-      );
-      if (!preFetchedRel) {
-        throw new Error(
-          `Relation "${def.schema}"."${def.table}" does not exist`
-        );
-      }
-      // Reject before touching the publication: a clause whose rows depend on a collation the
-      // evaluator can't reproduce would silently diverge from Postgres (#17).
-      const collationProblems = parsedFilter?.collationProblems(preFetchedRel) ?? [];
-      if (collationProblems.length > 0) {
-        throw new ShapeValidationError("where", collationProblems);
-      }
-      await this.publicationManager.addShape(handle, {
-        schema: preFetchedRel.schema,
-        table: preFetchedRel.table,
-        oid: preFetchedRel.oid,
-      });
-      if (preFetchedRel.children && preFetchedRel.children.length > 0) {
-        for (const child of preFetchedRel.children) {
-          if (child.oid !== undefined) {
-            await this.publicationManager.addShape(
-              `${handle}:part:${child.schema}.${child.table}`,
-              {
-                schema: child.schema,
-                table: child.table,
-                oid: child.oid,
-              }
-            );
-          }
-        }
-      }
-    }
-
+    const addedPubHandles: string[] = [];
     const walBuffer: CommittedTransaction[] = [];
-    this.inFlightWalBuffers.add(walBuffer);
-    const instance = new ShapeInstance({
-      handle,
-      shapeKey,
-      definition: def,
-      store: this.store,
-      chunkBytesThreshold: this.chunkBytesThreshold,
-      stackId: this.stackId,
-      whereFilter: parsedFilter,
-    });
     const tableKey = `${def.schema}.${def.table}`;
     const bucket = this.ensureTableBucket(tableKey);
 
     try {
+      // 2. Ensure PostgreSQL PUBLICATION + REPLICA IDENTITY FULL BEFORE taking snapshot!
+      let preFetchedRel: RelationInfo | null = null;
+      if (this.publicationManager && this.snapshotProvider.getRelationInfo) {
+        preFetchedRel = await this.snapshotProvider.getRelationInfo(
+          def.schema,
+          def.table
+        );
+        if (!preFetchedRel) {
+          throw new Error(
+            `Relation "${def.schema}"."${def.table}" does not exist`
+          );
+        }
+        // Reject before touching the publication: a clause whose rows depend on a collation the
+        // evaluator can't reproduce would silently diverge from Postgres (#17).
+        const collationProblems = parsedFilter?.collationProblems(preFetchedRel) ?? [];
+        if (collationProblems.length > 0) {
+          throw new ShapeValidationError("where", collationProblems);
+        }
+        await this.publicationManager.addShape(handle, {
+          schema: preFetchedRel.schema,
+          table: preFetchedRel.table,
+          oid: preFetchedRel.oid,
+        });
+        addedPubHandles.push(handle);
+        if (preFetchedRel.children && preFetchedRel.children.length > 0) {
+          for (const child of preFetchedRel.children) {
+            if (child.oid !== undefined) {
+              const childHandle = `${handle}:part:${child.schema}.${child.table}`;
+              await this.publicationManager.addShape(childHandle, {
+                schema: child.schema,
+                table: child.table,
+                oid: child.oid,
+              });
+              addedPubHandles.push(childHandle);
+            }
+          }
+        }
+      }
+
+      this.inFlightWalBuffers.add(walBuffer);
+
       // Seed subquery dependency sets prior to snapshot initialization
       for (const dep of depShapes) {
         const initialSet = dep.shape.computeProjectedValueSet(dep.columns);
@@ -612,72 +859,226 @@ export class ShapeManager {
           }
           depChildren.add(instance);
 
+          let latestLiveSet: ReadonlySet<string> = new Set(
+            instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+          );
+          const valueEpochs = new Map<string, number>();
+          const pendingEpochRefs = new Map<string, number>();
+
           const unsub = dep.shape.subscribeProjectedValues(
             dep.columns,
-            async (added, removed, txContext, currentSet) => {
+            (added, removed, txContext, currentSet) => {
+              latestLiveSet = currentSet;
               if (instance.isInvalidated) return;
-              try {
-                const polarity =
-                  instance.subqueryPlan?.dependencyPolarities.get(dep.depIndex) ??
-                  "positive";
-                const updatedSet = new Set(currentSet);
 
-                if (polarity === "positive") {
-                  if (removed.size > 0) {
-                    await instance.applySubqueryMoveOut({
-                      dependencyIndex: dep.depIndex,
-                      depHandle: dep.shape.handle,
-                      polarity: "positive",
-                      changedValues: removed,
-                      updatedDependencySet: updatedSet,
-                      txContext,
-                    });
+              const polarity =
+                instance.subqueryPlan?.dependencyPolarities.get(dep.depIndex) ??
+                "positive";
+
+              const hasMoveOut =
+                (polarity === "positive" && removed.size > 0) ||
+                (polarity === "negated" && added.size > 0);
+              const hasMoveIn =
+                (polarity === "positive" && added.size > 0) ||
+                (polarity === "negated" && removed.size > 0);
+
+              // Bump epochs for any key currently watched by an in-flight/queued move-in so
+              // concurrent revocations/regrants invalidate stale queries without retaining idle keys.
+              for (const v of added) {
+                if (valueEpochs.has(v)) {
+                  valueEpochs.set(v, valueEpochs.get(v)! + 1);
+                }
+              }
+              for (const v of removed) {
+                if (valueEpochs.has(v)) {
+                  valueEpochs.set(v, valueEpochs.get(v)! + 1);
+                }
+              }
+
+              const moveInCandidateEpochs = new Map<string, number>();
+              if (hasMoveIn) {
+                const moveInKeys = polarity === "positive" ? added : removed;
+                for (const v of moveInKeys) {
+                  if (!valueEpochs.has(v)) {
+                    valueEpochs.set(v, 1);
                   }
-                  if (added.size > 0) {
+                  pendingEpochRefs.set(v, (pendingEpochRefs.get(v) ?? 0) + 1);
+                  moveInCandidateEpochs.set(v, valueEpochs.get(v)!);
+                }
+              }
+
+              // Execute move-out revocations immediately (without waiting behind an in-flight move-in
+              // query) so nested subquery hierarchies (e.g. messages -> rooms -> orgs) evict revoked
+              // rows and propagate downstream projection removals before concurrent WAL arrives (#4861).
+              let moveOutPromise: Promise<void> | undefined;
+              if (hasMoveOut) {
+                moveOutPromise = (async () => {
+                  if (instance.isInvalidated) return;
+                  try {
+                    if (polarity === "positive") {
+                      const safeOutSet = new Set(
+                        instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                      );
+                      for (const r of removed) safeOutSet.delete(r);
+                      for (const v of Array.from(safeOutSet)) {
+                        if (!latestLiveSet.has(v)) safeOutSet.delete(v);
+                      }
+                      await instance.applySubqueryMoveOut({
+                        dependencyIndex: dep.depIndex,
+                        depHandle: dep.shape.handle,
+                        polarity: "positive",
+                        changedValues: removed,
+                        updatedDependencySet: safeOutSet,
+                        txContext,
+                      });
+                    } else {
+                      const safeBlockSet = new Set(
+                        instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                      );
+                      for (const a of added) safeBlockSet.add(a);
+                      for (const v of latestLiveSet) safeBlockSet.add(v);
+                      await instance.applySubqueryMoveOut({
+                        dependencyIndex: dep.depIndex,
+                        depHandle: dep.shape.handle,
+                        polarity: "negated",
+                        changedValues: added,
+                        updatedDependencySet: safeBlockSet,
+                        txContext,
+                      });
+                    }
+                  } catch (err) {
+                    this.isolateShapeError(instance, err);
+                  }
+                })();
+              }
+
+              if (!hasMoveIn) {
+                return moveOutPromise;
+              }
+
+              const moveInPromise = this.enqueueSubqueryMove(instance, async () => {
+                try {
+                  if (moveOutPromise) {
+                    await moveOutPromise;
+                  }
+                  if (instance.isInvalidated) return;
+                  if (polarity === "positive") {
+                    const stillAdded = new Set<string>();
+                    for (const [v, expectedEpoch] of moveInCandidateEpochs) {
+                      if (
+                        latestLiveSet.has(v) &&
+                        valueEpochs.get(v) === expectedEpoch
+                      ) {
+                        stillAdded.add(v);
+                      }
+                    }
+                    if (stillAdded.size === 0) return;
+
                     const moveInData = await this.queryMoveInCandidates(
                       instance,
                       dep.depIndex,
-                      added
+                      stillAdded
                     );
+                    if (instance.isInvalidated) return;
+
+                    // Re-check cached projection set & epoch after async Postgres query so values
+                    // revoked while the query was in flight are never delivered or re-enabled (#4861).
+                    const postQueryAuthorized = new Set<string>();
+                    for (const v of stillAdded) {
+                      if (
+                        latestLiveSet.has(v) &&
+                        valueEpochs.get(v) === moveInCandidateEpochs.get(v)
+                      ) {
+                        postQueryAuthorized.add(v);
+                      }
+                    }
+                    if (postQueryAuthorized.size === 0) return;
+
+                    const nextActiveSet = new Set(
+                      instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                    );
+                    for (const v of postQueryAuthorized) {
+                      nextActiveSet.add(v);
+                    }
+                    for (const v of Array.from(nextActiveSet)) {
+                      if (!latestLiveSet.has(v)) nextActiveSet.delete(v);
+                    }
+
                     await instance.applySubqueryMoveIn({
                       dependencyIndex: dep.depIndex,
-                      updatedDependencySet: updatedSet,
+                      updatedDependencySet: nextActiveSet,
                       candidateRows: moveInData.rows,
                       pgSnapshot: moveInData.pgSnapshot,
                       txContext,
                     });
-                  }
-                } else {
-                  // Negated (`NOT IN`)
-                  if (added.size > 0) {
-                    await instance.applySubqueryMoveOut({
-                      dependencyIndex: dep.depIndex,
-                      depHandle: dep.shape.handle,
-                      polarity: "negated",
-                      changedValues: added,
-                      updatedDependencySet: updatedSet,
-                      txContext,
-                    });
-                  }
-                  if (removed.size > 0) {
+                  } else {
+                    // Negated (`NOT IN`)
+                    const stillRemoved = new Set<string>();
+                    for (const [v, expectedEpoch] of moveInCandidateEpochs) {
+                      if (
+                        !latestLiveSet.has(v) &&
+                        valueEpochs.get(v) === expectedEpoch
+                      ) {
+                        stillRemoved.add(v);
+                      }
+                    }
+                    if (stillRemoved.size === 0) return;
+
                     const moveInData = await this.queryMoveInCandidates(
                       instance,
                       dep.depIndex,
-                      removed,
+                      stillRemoved,
                       true
                     );
+                    if (instance.isInvalidated) return;
+
+                    const postQueryUnblocked = new Set<string>();
+                    for (const v of stillRemoved) {
+                      if (
+                        !latestLiveSet.has(v) &&
+                        valueEpochs.get(v) === moveInCandidateEpochs.get(v)
+                      ) {
+                        postQueryUnblocked.add(v);
+                      }
+                    }
+                    if (postQueryUnblocked.size === 0) return;
+
+                    const nextBlockSet = new Set(
+                      instance.getSubqueryValuesMap().get(dep.depIndex) ?? []
+                    );
+                    for (const v of postQueryUnblocked) {
+                      nextBlockSet.delete(v);
+                    }
+                    for (const v of latestLiveSet) {
+                      nextBlockSet.add(v);
+                    }
+
                     await instance.applySubqueryMoveIn({
                       dependencyIndex: dep.depIndex,
-                      updatedDependencySet: updatedSet,
+                      updatedDependencySet: nextBlockSet,
                       candidateRows: moveInData.rows,
                       pgSnapshot: moveInData.pgSnapshot,
                       txContext,
                     });
                   }
+                } catch (err) {
+                  this.isolateShapeError(instance, err);
+                } finally {
+                  for (const v of moveInCandidateEpochs.keys()) {
+                    const remaining = (pendingEpochRefs.get(v) ?? 1) - 1;
+                    if (remaining <= 0) {
+                      pendingEpochRefs.delete(v);
+                      valueEpochs.delete(v);
+                    } else {
+                      pendingEpochRefs.set(v, remaining);
+                    }
+                  }
                 }
-              } catch (err) {
-                this.isolateShapeError(instance, err);
-              }
+              });
+
+              return moveOutPromise
+                ? Promise.all([moveOutPromise, moveInPromise]).then(() => {})
+                : moveInPromise;
             }
           );
           unsubs.push(unsub);
@@ -720,7 +1121,12 @@ export class ShapeManager {
         // best effort: a reset may already have removed the record
       }
       if (this.publicationManager) {
-        await this.publicationManager.removeShape(handle).catch(() => {});
+        if (!addedPubHandles.includes(handle)) {
+          addedPubHandles.push(handle);
+        }
+        for (const h of addedPubHandles) {
+          await this.publicationManager.removeShape(h).catch(() => {});
+        }
       }
       throw err;
     } finally {
@@ -955,6 +1361,16 @@ export class ShapeManager {
     if (total - baseline <= Math.max(this.autoCompactThreshold, baseline)) return;
     const stats = shape.compact({ keepTailCount: this.autoCompactKeepTail });
     this.compactedEntryCounts.set(shape, stats.remainingEntries);
+  }
+
+  private enqueueSubqueryMove(
+    instance: ShapeInstance,
+    task: () => Promise<void>
+  ): Promise<void> {
+    const prev = this.subqueryMoveQueues.get(instance) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    this.subqueryMoveQueues.set(instance, next);
+    return next;
   }
 
   private async flushDependencyProjections(
@@ -1373,4 +1789,123 @@ class SnapshotSupersededError extends Error {
   constructor() {
     super("shape snapshot superseded by a replication reset");
   }
+}
+
+/**
+ * Extracts and renumbers `$N` placeholders referenced inside a subquery `WHERE` clause
+ * into a dense `1..K` parameter map so:
+ * 1. PostgreSQL Extended Query `Parse` never encounters unused leading `$1` holes (`42P18`)
+ * 2. Dependency `ShapeDefinition`s carry their bound parameter values for live WAL & key scoping
+ * 3. Unparameterized inner subqueries omit `params` and deduplicate across outer shapes
+ */
+export function remapSubqueryWhereAndParams(
+  whereSql: string | undefined,
+  outerParams?: Record<string, unknown>
+): { where?: string; params?: Record<string, unknown> } {
+  if (!whereSql) {
+    return { where: whereSql };
+  }
+
+  const indexMap = new Map<number, number>();
+  const remappedParams: Record<string, unknown> = {};
+  let nextIdx = 1;
+  let out = "";
+  let i = 0;
+
+  while (i < whereSql.length) {
+    const ch = whereSql[i]!;
+
+    // Single-quoted string literal (`'...'` with `''` escape)
+    if (ch === "'") {
+      out += ch;
+      i++;
+      while (i < whereSql.length) {
+        const c = whereSql[i]!;
+        out += c;
+        i++;
+        if (c === "'") {
+          if (whereSql[i] === "'") {
+            out += "'";
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Double-quoted identifier (`"..."` with `""` escape)
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < whereSql.length) {
+        const c = whereSql[i]!;
+        out += c;
+        i++;
+        if (c === '"') {
+          if (whereSql[i] === '"') {
+            out += '"';
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Line comment (`-- ...\n`)
+    if (ch === "-" && whereSql[i + 1] === "-") {
+      while (i < whereSql.length && whereSql[i] !== "\n") {
+        out += whereSql[i]!;
+        i++;
+      }
+      continue;
+    }
+
+    // Block comment (`/* ... */`)
+    if (ch === "/" && whereSql[i + 1] === "*") {
+      out += "/*";
+      i += 2;
+      while (i < whereSql.length) {
+        if (whereSql[i] === "*" && whereSql[i + 1] === "/") {
+          out += "*/";
+          i += 2;
+          break;
+        }
+        out += whereSql[i]!;
+        i++;
+      }
+      continue;
+    }
+
+    // Positional parameter `$1`, `$2`, ...
+    if (ch === "$" && i + 1 < whereSql.length && /\d/.test(whereSql[i + 1]!)) {
+      let j = i + 1;
+      while (j < whereSql.length && /\d/.test(whereSql[j]!)) j++;
+      const oldNum = Number(whereSql.slice(i + 1, j));
+      if (oldNum >= 1) {
+        let newNum = indexMap.get(oldNum);
+        if (newNum === undefined) {
+          newNum = nextIdx++;
+          indexMap.set(oldNum, newNum);
+          remappedParams[String(newNum)] = outerParams
+            ? (outerParams[String(oldNum)] ?? null)
+            : null;
+        }
+        out += `$${newNum}`;
+        i = j;
+        continue;
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+
+  if (indexMap.size === 0) {
+    return { where: whereSql };
+  }
+  return { where: out, params: remappedParams };
 }

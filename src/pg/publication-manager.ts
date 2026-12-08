@@ -112,6 +112,9 @@ export class PublicationManager {
 
   private pendingWaiters: PendingWaiter[] = [];
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  // Bumped to cancel a flush that is already queued (#30): a queued run with an older
+  // generation returns without doing anything.
+  private microtaskGeneration = 0;
   private flushInFlight: Promise<void> | null = null;
   // True while a zero-debounce flush is queued as a microtask, so that every
   // addShape() in the same tick (e.g. restoring N shapes at startup) shares
@@ -316,9 +319,17 @@ export class PublicationManager {
         }
       }
       this.pendingWaiters = remaining;
-      if (this.pendingWaiters.length === 0 && this.debounceTimer) {
-        clearTimeout(this.debounceTimer);
-        this.debounceTimer = null;
+      if (this.pendingWaiters.length === 0) {
+        if (this.debounceTimer) {
+          clearTimeout(this.debounceTimer);
+          this.debounceTimer = null;
+        }
+        if (this.flushQueued) {
+          this.flushQueued = false;
+          this.microtaskGeneration++;
+        }
+        // The cancelled flush will never run, so nothing else clears this flag (#24).
+        this.flushScheduled = false;
       }
       return;
     }
@@ -360,6 +371,10 @@ export class PublicationManager {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.flushQueued) {
+      this.flushQueued = false;
+      this.microtaskGeneration++;
+    }
     const waiters = this.pendingWaiters.splice(0, this.pendingWaiters.length);
     for (const w of waiters) {
       w.reject(new Error("PublicationManager closed"));
@@ -379,15 +394,18 @@ export class PublicationManager {
       this.needsAnotherPass = true;
       return;
     }
-    // #24 and #15 each guard the same-tick double flush; either flag is enough.
+    // #24, #15 and #30 each guard the same-tick double flush; one queued-flush flag covers all three.
     if (this.flushScheduled || this.debounceTimer || this.flushQueued) {
       return;
     }
     this.flushScheduled = true;
 
+    const gen = ++this.microtaskGeneration;
     const run = () => {
+      if (this.microtaskGeneration !== gen) return;
       this.debounceTimer = null;
       this.flushScheduled = false;
+      this.flushQueued = false;
       if (this.closed) return;
       this.flushInFlight = this.executeFlushPass().finally(() => {
         this.flushInFlight = null;
@@ -400,10 +418,7 @@ export class PublicationManager {
 
     if (this.updateDebounceTimeoutMs <= 0) {
       this.flushQueued = true;
-      queueMicrotask(() => {
-        this.flushQueued = false;
-        run();
-      });
+      queueMicrotask(run);
     } else {
       this.debounceTimer = setTimeout(run, this.updateDebounceTimeoutMs);
     }

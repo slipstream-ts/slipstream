@@ -38,7 +38,7 @@ export interface GenFeatures {
   casts: boolean;
   /** `/` on numeric and float operands (numeric division scale, float division). */
   numericDivision: boolean;
-  /** greatest() / least() over numbers. */
+  /** greatest() / least() / coalesce() / nullif() over numbers. */
   greatestLeast: boolean;
 }
 
@@ -70,6 +70,7 @@ export const FUZZ_TABLE_COLUMNS = [
   { name: "i", sql: "int4", typeOid: 23, typeName: "int4" },
   { name: "b", sql: "int8", typeOid: 20, typeName: "int8" },
   { name: "f", sql: "float8", typeOid: 701, typeName: "float8" },
+  { name: "r", sql: "float4", typeOid: 700, typeName: "float4" },
   { name: "n", sql: "numeric", typeOid: 1700, typeName: "numeric" },
   { name: "t", sql: `text COLLATE "${TEXT_COLLATION}"`, typeOid: 25, typeName: "text" },
   { name: "u", sql: `text COLLATE "${TEXT_COLLATION}"`, typeOid: 25, typeName: "text" },
@@ -141,6 +142,7 @@ export function randomRow(rng: Rng, id: number, features: GenFeatures): Record<s
     i: maybe(() => String(rng.int(-10, 10))),
     b: maybe(() => features.hugeIntegers && rng.bool(0.2) ? rng.pick(["9007199254740993", "-9007199254740993"]) : String(rng.int(-10, 10))),
     f: maybe(floatVal),
+    r: maybe(floatVal),
     n: features.numeric ? maybe(() => features.hugeIntegers && rng.bool(0.1) ? "1000000000000000000001" : rng.pick([String(rng.int(-10, 10)), "1.50", "0.10", "-2.25"])) : null,
     t: maybe(() => rng.string(features.unicodeText ? UNICODE_TEXT_ALPHABET : TEXT_ALPHABET, 0, 5)),
     u: maybe(() => rng.string(features.unicodeText ? UNICODE_TEXT_ALPHABET : TEXT_ALPHABET, 0, 3)),
@@ -247,7 +249,7 @@ class ClauseBuilder {
     const r = this.rng;
     if (depth <= 0 || r.bool(0.5)) {
       const choice = r.int(0, 4);
-      if (choice === 0) return this.same("f");
+      if (choice === 0) return this.same(r.pick(["f", "r"]));
       if (choice === 1 && this.f.numeric && allowNumericCol) return this.same("n");
       if (choice === 2) return this.param(r.pick(["1.5", "0.1", "-2", "10"]));
       if (choice === 3) return this.same(r.pick(["1.5", "0.1", "2.25", "100"]));
@@ -255,12 +257,13 @@ class ClauseBuilder {
     }
     const allowN = this.f.numericArithmetic;
     if (this.f.casts && r.bool(0.15)) {
-      return r.bool()
+      const target = r.pick(["numeric", "float8", "float4"]);
+      return target === "numeric"
         ? this.wrap((a) => `((${a})::numeric)`, r.bool() ? this.intExpr(depth - 1) : this.numExpr(depth - 1, allowN))
-        : this.wrap((a) => `((${a})::float8)`, this.numExpr(depth - 1, allowN));
+        : this.wrap((a) => `((${a})::${target})`, this.numExpr(depth - 1, allowN));
     }
     if (this.f.greatestLeast && r.bool(0.1)) {
-      const fn = r.pick(["greatest", "least"]);
+      const fn = r.pick(["greatest", "least", "coalesce", "nullif"]);
       return this.wrap((a, b) => `${fn}(${a}, ${b})`, this.numExpr(depth - 1, allowN), this.numExpr(depth - 1, allowN));
     }
     if (this.f.numericDivision && r.bool(0.15)) {
@@ -284,7 +287,12 @@ class ClauseBuilder {
     const r = this.rng;
     if (depth <= 0 || r.bool(0.6)) return this.textLeaf();
     if (this.f.functions && r.bool(0.5)) {
-      const fn = r.pick(["lower", "upper", "trim"]);
+      const fn = r.pick(["lower", "upper", "trim", "btrim", "btrim"]);
+      if (fn === "btrim" && r.bool(0.7)) {
+        // The two-argument form strips any of the given characters from both ends.
+        const chars = sqlQuote(r.string(TEXT_ALPHABET, 0, 3));
+        return this.wrap((a) => `btrim(${a}, ${chars})`, this.textExpr(depth - 1));
+      }
       return this.wrap((a) => `${fn}(${a})`, this.textExpr(depth - 1));
     }
     if (this.f.casts && r.bool(0.2)) {
@@ -311,6 +319,7 @@ class ClauseBuilder {
       "distinct",
       "in",
       "between",
+      "row",
     ];
     if (this.f.like) kinds.push("like");
     if (this.f.quantified) kinds.push("any");
@@ -344,7 +353,7 @@ class ClauseBuilder {
         );
       }
       case "in": {
-        const ty = r.pick<Ty>(["int", "text"]);
+        const ty = r.pick<Ty>(["int", "num", "text"]);
         const n = r.int(1, 4);
         const items = Array.from({ length: n }, () => (r.bool(0.1) ? this.same("NULL") : this.expr(ty, 0)));
         const not = r.bool(0.3) ? " NOT" : "";
@@ -354,11 +363,14 @@ class ClauseBuilder {
           ...items
         );
       }
+      case "row":
+        return this.rowComparison();
       case "between": {
         const ty = r.pick<Ty>(["int", "num", "text"]);
         const not = r.bool(0.3) ? " NOT" : "";
+        const mode = r.pick(["", "", " SYMMETRIC", " ASYMMETRIC"]);
         return this.wrap(
-          (a, lo, hi) => `(${a}${not} BETWEEN ${lo} AND ${hi})`,
+          (a, lo, hi) => `(${a}${not} BETWEEN${mode} ${lo} AND ${hi})`,
           this.expr(ty, depth - 1),
           this.expr(ty, 0),
           this.expr(ty, 0)
@@ -382,6 +394,7 @@ class ClauseBuilder {
         );
       }
       case "array": {
+        if (r.bool(0.5)) return this.numberArray();
         const op = r.pick(["@>", "<@", "&&"]);
         const n = r.int(0, 2);
         const lit = `ARRAY[${Array.from({ length: n }, () => sqlQuote(r.pick(TAG_WORDS))).join(", ")}]::text[]`;
@@ -389,6 +402,59 @@ class ClauseBuilder {
       }
     }
     return this.comparison(depth - 1);
+  }
+
+  /**
+   * An array built from a number column against an untyped array literal or parameter, which
+   * Postgres reads in the array's element type: `ARRAY[r] = '{0.1}'` compares two real[].
+   */
+  private numberArray(): { electric: string; pg: string } {
+    const r = this.rng;
+    const col = r.pick(this.f.numeric ? ["r", "r", "f", "n", "i", "b"] : ["r", "r", "f", "i", "b"]);
+    const pool =
+      col === "i" || col === "b"
+        ? ["1", "-2", "10", "0", "3"]
+        : ["0.1", "1.5", "-2", "10", "1e-1", "0.10", "2.25", "100"];
+    const elements = Array.from({ length: r.int(0, 2) }, () =>
+      r.bool(0.15) ? r.pick(["NULL", "null"]) : r.pick(pool)
+    );
+    const literal = `{${elements.join(r.pick([",", ", "]))}}`;
+    let array = r.bool(0.8) ? `ARRAY[${col}]` : `ARRAY[${col}, ${col}]`;
+    // ARRAY[r]::text[] casts each element as r::text does.
+    if (this.f.casts && r.bool(0.15)) array = `${array}::text[]`;
+    const op = r.pick(["=", "<>", "<", ">=", "@>", "<@", "&&", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]);
+    const other = r.bool(0.3) ? this.param(literal) : this.same(sqlQuote(literal));
+    return r.bool(0.7)
+      ? this.wrap((o) => `(${array} ${op} ${o})`, other)
+      : this.wrap((o) => `(${o} ${op} ${array})`, other);
+  }
+
+  /**
+   * Row constructors compare field by field with three-valued logic: `(a, b) > (1, 2)` is
+   * unknown when the deciding field is NULL.
+   */
+  private rowComparison(): { electric: string; pg: string } {
+    const r = this.rng;
+    const types = Array.from({ length: r.int(2, 3) }, () => r.pick<Ty>(["int", "int", "num", "text"]));
+    const row = () => this.wrap((...fields) => `(${fields.join(", ")})`, ...types.map((ty) => this.expr(ty, 0)));
+    const nullableRow = () =>
+      this.wrap(
+        (...fields) => `(${fields.join(", ")})`,
+        ...types.map((ty) => (r.bool(0.1) ? this.same("NULL") : this.expr(ty, 0)))
+      );
+    const kind = r.int(0, 9);
+    if (kind <= 1) {
+      const not = r.bool(0.4) ? " NOT" : "";
+      const items = Array.from({ length: r.int(1, 3) }, nullableRow);
+      return this.wrap((a, ...rest) => `(${a}${not} IN (${rest.join(", ")}))`, row(), ...items);
+    }
+    const op =
+      kind === 2
+        ? r.pick(["IS DISTINCT FROM", "IS NOT DISTINCT FROM"])
+        : r.pick(["=", "<>", "<", "<=", ">", ">="]);
+    const cmp = this.wrap((a, b) => `(${a} ${op} ${b})`, row(), nullableRow());
+    // IS NULL makes an unknown result visible instead of filtering the row either way.
+    return r.bool(0.2) ? this.wrap((c) => `(${c} IS NULL)`, cmp) : cmp;
   }
 
   private comparison(depth: number): { electric: string; pg: string } {

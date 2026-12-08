@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Live todos · electric-ts</title>
+    <link rel="icon" href="/bolt.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+    <!-- No bundler: the official client is served straight from node_modules. -->
+    <script type="importmap">
+      { "imports": { "@electric-sql/client": "/vendor/electric-client.js" } }
+    </script>
+    <script>
+      // Optional ?theme=dark|light override (otherwise follows the OS setting).
+      const theme = new URLSearchParams(location.search).get("theme");
+      if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
+      if (new URLSearchParams(location.search).has("embed")) document.documentElement.dataset.embed = "";
+    </script>
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" target="_top">
+        <svg class="bolt" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 2 4 13.5h6.5L9.5 22 20 9.5h-6.5L13.5 2Z" /></svg>
+        <span>electric-ts</span>
+      </a>
+      <span id="status" class="pill" data-state="connecting"><i></i><span>connecting</span></span>
+      <span class="spacer"></span>
+      <span class="me" title="This browser tab's name. Each tab gets its own.">
+        <span class="avatar" id="me-avatar"></span><span id="me-name"></span>
+      </span>
+    </header>
+
+    <main class="app">
+      <section class="intro">
+        <h1>Live todos</h1>
+        <p>
+          Every client streams this list from your own Postgres through electric-ts.
+          Writes are plain SQL behind a small API.
+        </p>
+      </section>
+
+      <form id="new-todo" class="composer" autocomplete="off">
+        <input id="new-title" name="title" maxlength="200" placeholder="What needs doing?" aria-label="New todo" autofocus />
+        <button type="submit">Add</button>
+      </form>
+
+      <div class="toolbar">
+        <div class="filters" role="tablist" aria-label="Filter todos">
+          <button role="tab" data-filter="all" aria-selected="true">All <span id="count-all" class="count"></span></button>
+          <button role="tab" data-filter="active" aria-selected="false">Active <span id="count-active" class="count"></span></button>
+          <button role="tab" data-filter="done" aria-selected="false">Done <span id="count-done" class="count"></span></button>
+        </div>
+        <button id="clear-completed" class="ghost" type="button">Clear done</button>
+      </div>
+
+      <ul id="list" class="todos" aria-live="polite"></ul>
+      <p id="empty" class="empty" hidden></p>
+
+      <footer class="meta">
+        <span id="latency" class="latency" title="Click, API, Postgres commit, WAL, electric-ts, and back to this tab.">&nbsp;</span>
+        <span class="hint">
+          Open this page in <a href="/" target="_blank" rel="noopener">another window</a>, or see two clients and
+          a psql pane in the <a href="/split" target="_top">split view</a>.
+        </span>
+      </footer>
+    </main>
+
+    <div id="toast" class="toast" role="alert" hidden></div>
+  </body>
+</html>

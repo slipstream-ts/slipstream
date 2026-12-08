@@ -40,6 +40,45 @@ Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per 
 
 ---
 
+## Demo
+
+A live todo list that syncs across every open window, using the official `@electric-sql/client` against `electric-ts` and your own Postgres. One command, same requirements as above:
+
+```bash
+npm run demo            # then open http://localhost:4000/split
+```
+
+![Two browser clients and a psql pane staying in sync](examples/todo/docs/demo.gif)
+
+It creates an `electric_demo` database, starts the sync service, and serves the app. Reads stream through `electric-ts`; writes are plain SQL behind a small API; rows changed straight from `psql` show up too. The code and a walkthrough are in [`examples/todo`](examples/todo), including how to point TanStack DB at the same endpoints.
+
+---
+
+## Running on Bun (opt-in)
+
+Node.js 24+ is the default runtime: `npm start`, the deploy configs and the docs all use it. **Bun 1.4+** is supported as an opt-in. It runs the same entry point and the same server code through Bun's Node compatibility layer (`node:http`, `node:sqlite`), so every feature behaves the same on both runtimes, and CI runs the full test suite on both.
+
+```bash
+DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
+ELECTRIC_INSECURE="true" \
+npm run start:bun       # same as: bun src/cli.ts
+```
+
+`npm run test:bun` runs the test suite on Bun, and `npm run test:upstream:bun` runs the upstream client suite against a server on Bun (Vitest itself still runs on Node).
+
+The startup log line reports which runtime is active (`"runtime":"bun","runtimeVersion":"1.4.5"`). Bun older than 1.4 has no built-in `node:sqlite` and stops at startup with `No such built-in module: node:sqlite`.
+
+To deploy on Bun instead of Node:
+
+| Target | How to opt in |
+| :--- | :--- |
+| Fly.io | `npm run deploy:fly -- --runtime bun` (builds `deploy/fly.bun.Dockerfile` instead of `deploy/fly.Dockerfile`) |
+| Railway | In `railway.json`, set `"startCommand": "bun src/cli.ts"`. Pin the version with the service variable `RAILPACK_BUN_VERSION`. |
+| Render | In `render.yaml`, set `startCommand: bun src/cli.ts` and add a `BUN_VERSION` env var (Render only installs Bun when it is set). |
+| Linux VPS | Install Bun, then change `ExecStart` in `electric-ts.service` to `/usr/bin/env bun src/cli.ts`. |
+
+---
+
 ## Deploy (Always-On Single Replica)
 
 PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`):

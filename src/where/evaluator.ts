@@ -14,7 +14,13 @@ import {
 import {
   arithmeticDynamic,
   arithmeticTyped,
+  arrayElementInfo,
+  coerceArrayElements,
+  isArrayNode,
   canonicalRoutingKey,
+  castArrayTyped,
+  readUnknownArray,
+  rowFieldDomains,
   castTyped,
   coerceResult,
   compareTyped,
@@ -24,8 +30,10 @@ import {
   nodeInfo,
   type NodeInfo,
   pgText,
+  referencesColumn,
   sqlTypeOfPgType,
   readTypedColumn,
+  toFloatValue,
   upperFor,
   type SqlType,
 } from "./typing.ts";
@@ -96,19 +104,118 @@ export function encodeSubqueryTupleKey(values: unknown[]): string {
 }
 
 /**
- * Dependency shapes key their values by the raw text Postgres printed (`1.50`), while a numeric
- * on this side may be printed at another scale. Try the value as printed and with trailing
- * fractional zeros removed (how numbers were keyed before numeric became exact).
+ * Dependency shapes key their values by the raw text Postgres printed for the dependency
+ * column (`1.50`, `0.1`, `1e+15`, `1000000000000000`), which may be another type than this
+ * side. So a number here is tried in each form that type's text could take: as Postgres prints
+ * this side's type (a real 0.1 is held as 0.10000000149011612), as an integer when integral,
+ * as before this PR (`String(v)`), and for a numeric with trailing fractional zeros removed.
  */
-function subqueryKeyMatches(set: ReadonlySet<string>, vals: unknown[]): boolean {
+function subqueryKeyMatches(
+  set: ReadonlySet<string>,
+  vals: unknown[],
+  nodes: WhereAst[],
+  colMap: Map<string, RelationColumn> | undefined
+): boolean {
   if (set.has(encodeSubqueryTupleKey(vals))) return true;
-  if (!vals.some((v) => v instanceof PgNumeric)) return false;
-  const trimmed = vals.map((v) =>
-    v instanceof PgNumeric && v.isFinite && v.scale > 0
-      ? v.toString().replace(/\.?0+$/, "")
-      : v
-  );
-  return set.has(encodeSubqueryTupleKey(trimmed));
+  const options = vals.map((v, i) => subqueryKeyForms(v, nodes[i]!, colMap));
+  if (options.every((o) => o.length === 1)) return false;
+  let combos = 1;
+  for (const o of options) combos *= o.length;
+  if (combos > 256) return subqueryKeyScan(set, options);
+  const pick: unknown[] = new Array(vals.length);
+  const search = (i: number): boolean => {
+    if (i === vals.length) return set.has(encodeSubqueryTupleKey(pick));
+    for (const form of options[i]!) {
+      pick[i] = form;
+      if (search(i + 1)) return true;
+    }
+    return false;
+  };
+  return search(0);
+}
+
+interface TupleKeyIndex {
+  size: number;
+  tuples: string[][];
+  /** Per position: element key (`v:...`) -> ids of the tuples that have it there. */
+  positions: Map<string, number[]>[];
+}
+
+const tupleKeyIndexes = new WeakMap<ReadonlySet<string>, TupleKeyIndex>();
+
+/** Builds (once per dependency set) a per-position index of its composite keys. */
+function tupleKeyIndex(set: ReadonlySet<string>, width: number): TupleKeyIndex {
+  const cached = tupleKeyIndexes.get(set);
+  if (cached && cached.size === set.size && cached.positions.length === width) return cached;
+  const index: TupleKeyIndex = {
+    size: set.size,
+    tuples: [],
+    positions: Array.from({ length: width }, () => new Map<string, number[]>()),
+  };
+  for (const key of set) {
+    if (!key.startsWith("[")) continue;
+    let parts: unknown;
+    try {
+      parts = JSON.parse(key);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parts) || parts.length !== width) continue;
+    const id = index.tuples.length;
+    index.tuples.push(parts as string[]);
+    parts.forEach((p, i) => {
+      const m = index.positions[i]!;
+      const ids = m.get(p as string);
+      if (ids) ids.push(id);
+      else m.set(p as string, [id]);
+    });
+  }
+  tupleKeyIndexes.set(set, index);
+  return index;
+}
+
+/**
+ * Too many form combinations to try one by one: look the candidates up per position in an
+ * index of the dependency keys, starting from the most selective position.
+ */
+function subqueryKeyScan(set: ReadonlySet<string>, options: unknown[][]): boolean {
+  const index = tupleKeyIndex(set, options.length);
+  const wanted = options.map((forms) => new Set(forms.map(namespaceSubqueryScalar)));
+  let best: number[] | null = null;
+  for (let i = 0; i < wanted.length; i++) {
+    // Posting lists can hold every tuple, so they are concatenated, never spread into push().
+    let ids: number[] = [];
+    for (const w of wanted[i]!) {
+      const hit = index.positions[i]!.get(w);
+      if (hit) ids = ids.length === 0 ? hit : ids.concat(hit);
+    }
+    if (ids.length === 0) return false;
+    if (best === null || ids.length < best.length) best = ids;
+  }
+  return (best ?? []).some((id) => index.tuples[id]!.every((p, i) => wanted[i]!.has(p)));
+}
+
+function castToText(v: unknown, type: SqlType): string {
+  if (typeof v === "boolean") return v ? "true" : "false";
+  return pgText(v, type);
+}
+
+function subqueryKeyForms(
+  v: unknown,
+  node: WhereAst,
+  colMap: Map<string, RelationColumn> | undefined
+): unknown[] {
+  if (v instanceof PgNumeric) {
+    if (!v.isFinite || v.scale === 0) return [v];
+    const trimmed = v.toString().replace(/\.?0+$/, "");
+    return trimmed === v.toString() ? [v] : [v, trimmed];
+  }
+  if (typeof v !== "number") return [v];
+  const forms = new Set<string>([String(v)]);
+  const type = nodeInfo(node, colMap).type;
+  if (type === "float4" || type === "float8") forms.add(pgText(v, type));
+  if (Number.isInteger(v) && !Object.is(v, -0)) forms.add(BigInt(v).toString());
+  return [...forms];
 }
 
 export function compileWhereClause(
@@ -256,9 +363,11 @@ function collectConjunctiveEqualities(
   }
 
   if (ast.kind === "binary" && ast.op === "=") {
-    const pair =
-      matchColAndConst(ast.left, ast.right, params, colMap) ??
-      matchColAndConst(ast.right, ast.left, params, colMap);
+    const pair = colMap
+      ? matchTypedColAndConst(ast, ast.left, ast.right, params, colMap) ??
+        matchTypedColAndConst(ast, ast.right, ast.left, params, colMap)
+      : matchColAndConst(ast.left, ast.right, params) ??
+        matchColAndConst(ast.right, ast.left, params);
     if (pair && !out.has(pair.col)) {
       out.set(pair.col, pair.val);
     }
@@ -269,31 +378,57 @@ function unwrapCast(node: WhereAst): WhereAst {
   return node.kind === "cast" ? unwrapCast(node.expr) : node;
 }
 
-function matchColAndConst(
+/**
+ * Routing pair for `col = value` when column types are known. Only a bare column compared in
+ * its own type can be routed by one stored key: `n::int = 2` is true for n = 1.5, and
+ * `b = 9007199254740993e0::float8` compares b as float8, so it is true for two int8 values.
+ * The value side is evaluated with the evaluator's own casts, so the key is the value that
+ * Postgres compares against.
+ */
+function matchTypedColAndConst(
+  eq: WhereAst,
   colSide: WhereAst,
   valSide: WhereAst,
   params: Record<string, unknown> | undefined,
-  colMap?: Map<string, RelationColumn>
+  colMap: Map<string, RelationColumn>
 ): { col: string; val: string } | null {
-  // With column types known, a cast on the column changes what is compared (`n::int = 2` is
-  // true for n = 1.5), so only a bare column can be routed by its stored text.
-  const c = colMap ? colSide : unwrapCast(colSide);
+  if (colSide.kind !== "column" || referencesColumn(valSide)) return null;
+  const meta = colMap.get(colSide.name);
+  if (!meta) return null;
+  const colType = sqlTypeOfPgType(meta.typeName, meta.dimensions ?? 0);
+  const domain = nodeInfo(eq, colMap).domain;
+  // An integer column compared as numeric is still exact: only an integral value can match.
+  if (domain !== colType && !(colType === "int" && domain === "numeric")) return null;
+  let value: unknown;
+  try {
+    value = evalExpr(valSide, {}, params, colMap);
+  } catch {
+    return null;
+  }
+  if (value === null || value === undefined) return null;
+  if (typeof value === "object" && !(value instanceof PgNumeric)) return null;
+  const key = canonicalRoutingKey(value, meta);
+  return key === null ? null : { col: colSide.name, val: key };
+}
+
+function matchColAndConst(
+  colSide: WhereAst,
+  valSide: WhereAst,
+  params: Record<string, unknown> | undefined
+): { col: string; val: string } | null {
+  const c = unwrapCast(colSide);
   if (c.kind !== "column") return null;
 
   const v = unwrapCast(valSide);
   let raw: unknown;
   if (v.kind === "literal" && v.value !== null) {
-    raw = v.numericText !== undefined ? PgNumeric.parse(v.numericText) : v.value;
+    raw = v.value;
   } else if (v.kind === "param") {
     const bound = resolveParam(params, v.index);
     if (bound === null || bound === undefined || typeof bound === "object") return null;
     raw = bound;
   } else {
     return null;
-  }
-  if (colMap) {
-    const key = canonicalRoutingKey(raw, colMap.get(c.name));
-    return key === null ? null : { col: c.name, val: key };
   }
   return { col: c.name, val: canonicalIndexString(raw) };
 }
@@ -514,10 +649,20 @@ function evalExpr(
     }
 
     case "row_tuple":
-    case "array":
       return ast.elements.map((el) =>
         evalExpr(el, row, params, colMap, subqueryValues, precompiled)
       );
+
+    case "array": {
+      // ARRAY[...] converts every element to the common element type (ARRAY[r, 0.1] is real[]).
+      const elemType = arrayElementInfo(ast, colMap).type;
+      return ast.elements.map((el) => {
+        const v = evalExpr(el, row, params, colMap, subqueryValues, precompiled);
+        return isArrayNode(el, colMap)
+          ? coerceArrayElements(v, arrayElementInfo(el, colMap).type, elemType)
+          : coerceResult(v, nodeInfo(el, colMap).type, elemType);
+      });
+    }
 
     case "cast": {
       const inner = evalExpr(
@@ -537,7 +682,9 @@ function evalExpr(
           if (typed !== undefined) return typed;
         }
       }
-      return coerceTypedValue(inner, pgType, ast.isArray ? 1 : 0);
+      return ast.isArray
+        ? castArrayTyped(inner, pgType, arrayElementInfo(ast.expr, colMap).type, coerceTypedValue)
+        : coerceTypedValue(inner, pgType, 0);
     }
 
     case "unary": {
@@ -556,7 +703,8 @@ function evalExpr(
       if (v === null || v === undefined) return null;
       if (v instanceof PgNumeric) return ast.op === "-" ? v.neg() : v;
       if (typeof v === "bigint") return ast.op === "-" ? -v : v;
-      const num = Number(v);
+      const num = typeof v === "string" ? toFloatValue(v) : Number(v);
+      if (num === null) return null;
       return ast.op === "-" ? -num : num;
     }
 
@@ -600,12 +748,16 @@ function evalExpr(
       const lNull = l === null || l === undefined;
       const rNull = r === null || r === undefined;
       let same: boolean;
-      if (lNull && rNull) {
+      const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
+      if (rowDomains && Array.isArray(l) && Array.isArray(r)) {
+        same = rowsNotDistinct(l, r, rowDomains);
+      } else if (lNull && rNull) {
         same = true;
       } else if (lNull || rNull) {
         same = false;
       } else {
-        same = sqlEqualsIn(nodeInfo(ast, colMap).domain, l, r);
+        const info = nodeInfo(ast, colMap);
+        same = sqlEqualsIn(info.domain, asArrayOf(l, info.arrayElem), asArrayOf(r, info.arrayElem));
       }
       return ast.not ? same : !same;
     }
@@ -657,6 +809,25 @@ function evalExpr(
         return null;
       }
 
+      if (ast.left.kind === "row_tuple" && Array.isArray(l) && Array.isArray(r)) {
+        const rowDomains = rowFieldDomains(ast.left, ast.right, colMap);
+        if (rowDomains) {
+          switch (ast.op) {
+            case "=":
+              return rowEquals(l, r, rowDomains);
+            case "!=": {
+              const eq = rowEquals(l, r, rowDomains);
+              return eq === null ? null : !eq;
+            }
+            case "<":
+            case "<=":
+            case ">":
+            case ">=":
+              return rowOrder(ast.op, l, r, rowDomains);
+          }
+        }
+      }
+
       switch (ast.op) {
         case "=":
         case "!=":
@@ -664,20 +835,40 @@ function evalExpr(
         case "<=":
         case ">":
         case ">=":
-          return applyComparisonOp(ast.op, l, r, nodeInfo(ast, colMap).domain);
+        {
+          const info = nodeInfo(ast, colMap);
+          return applyComparisonOp(
+            ast.op,
+            asArrayOf(l, info.arrayElem),
+            asArrayOf(r, info.arrayElem),
+            info.domain
+          );
+        }
         case "||": {
-          if (Array.isArray(l) && Array.isArray(r)) {
-            return [...l, ...r];
+          if (Array.isArray(l) || Array.isArray(r)) {
+            // Both operands are converted to the common element type: ARRAY[0.1] || ARRAY[r]
+            // is real[], and so is 0.1 || ARRAY[r]. An untyped literal is an array, not an
+            // element: rs || '{0.1}' appends the elements of a real[].
+            const elemType = arrayElementInfo(ast, colMap).type;
+            const part = (v: unknown, node: WhereAst): unknown[] => {
+              if (Array.isArray(v)) {
+                return coerceArrayElements(
+                  v,
+                  arrayElementInfo(node, colMap).type,
+                  elemType
+                ) as unknown[];
+              }
+              const type = nodeInfo(node, colMap).type;
+              const arr = type === "unknown" ? asArrayOf(v, elemType) : v;
+              return Array.isArray(arr) ? arr : [coerceResult(v, type, elemType)];
+            };
+            return [...part(l, ast.left), ...part(r, ast.right)];
           }
-          if (Array.isArray(l)) {
-            return [...l, r];
-          }
-          if (Array.isArray(r)) {
-            return [l, ...r];
-          }
+          // `||` casts a non-text operand to text (true -> 'true'); concat() uses the output
+          // function instead (true -> 't').
           return (
-            pgText(l, nodeInfo(ast.left, colMap).type) +
-            pgText(r, nodeInfo(ast.right, colMap).type)
+            castToText(l, nodeInfo(ast.left, colMap).type) +
+            castToText(r, nodeInfo(ast.right, colMap).type)
           );
         }
         case "+":
@@ -689,28 +880,34 @@ function evalExpr(
           return typed !== undefined ? typed : arithmeticDynamic(ast.op, l, r);
         }
         case "@>":
-          return evalContains(l, r);
         case "<@":
-          return evalContains(r, l);
-        case "&&":
-          return evalArrayOverlap(l, r);
+        case "&&": {
+          const elem = nodeInfo(ast, colMap).arrayElem;
+          const la = asArrayOf(l, elem);
+          const ra = asArrayOf(r, elem);
+          if (ast.op === "&&") return evalArrayOverlap(la, ra);
+          return ast.op === "@>" ? evalContains(la, ra) : evalContains(ra, la);
+        }
       }
       return null;
     }
 
     case "in": {
-      const leftVal = evalExpr(
-        ast.expr,
-        row,
-        params,
-        colMap,
-        subqueryValues,
-        precompiled
+      const inInfo = nodeInfo(ast, colMap);
+      const inElem = inInfo.arrayElem;
+      const leftVal = asArrayOf(
+        evalExpr(ast.expr, row, params, colMap, subqueryValues, precompiled),
+        inElem
       );
       if (leftVal === null || leftVal === undefined) return null;
-      const inInfo = nodeInfo(ast, colMap);
 
-      const staticIn = precompiled?.inListByNode.get(ast);
+      // The precompiled list holds raw literal values; array comparisons need each item
+      // normalised to the common element type first, and row comparisons go field by
+      // field (a NULL field makes them unknown), so both take the general path below.
+      const staticIn =
+        inElem === undefined && ast.expr.kind !== "row_tuple"
+          ? precompiled?.inListByNode.get(ast)
+          : undefined;
       if (staticIn !== undefined) {
         // The hash-set shortcuts only hold where equality is plain value equality:
         // text in a number domain compares numerically ('1.0' = '1'), and float4
@@ -749,16 +946,20 @@ function evalExpr(
 
       let sawNull = false;
       for (let idx = 0; idx < ast.list.length; idx++) {
-        const itemVal = evalExpr(
-          ast.list[idx]!,
-          row,
-          params,
-          colMap,
-          subqueryValues,
-          precompiled
+        const itemVal = asArrayOf(
+          evalExpr(ast.list[idx]!, row, params, colMap, subqueryValues, precompiled),
+          inElem
         );
         if (itemVal === null || itemVal === undefined) {
           sawNull = true;
+          continue;
+        }
+        const rowDomains = rowFieldDomains(ast.expr, ast.list[idx]!, colMap);
+        if (rowDomains && Array.isArray(leftVal) && Array.isArray(itemVal)) {
+          // (a, b) IN ((1, 2)) is a row comparison: a NULL field makes it unknown.
+          const eq = rowEquals(leftVal, itemVal, rowDomains);
+          if (eq === true) return ast.not ? false : true;
+          if (eq === null) sawNull = true;
           continue;
         }
         if (sqlEqualsIn(inInfo.itemDomains?.[idx] ?? inInfo.domain, leftVal, itemVal)) {
@@ -781,7 +982,7 @@ function evalExpr(
           evalExpr(el, row, params, colMap, subqueryValues, precompiled)
         );
         const anyNull = tupleVals.some((v) => v === null || v === undefined);
-        if (!anyNull && subqueryKeyMatches(set, tupleVals)) {
+        if (!anyNull && subqueryKeyMatches(set, tupleVals, ast.expr.elements, colMap)) {
           return ast.not ? false : true;
         }
         if (anyNull) return null;
@@ -799,7 +1000,7 @@ function evalExpr(
       if (leftVal === null || leftVal === undefined) {
         return null;
       }
-      if (subqueryKeyMatches(set, [leftVal])) {
+      if (subqueryKeyMatches(set, [leftVal], [ast.expr], colMap)) {
         return ast.not ? false : true;
       }
       if (set.has("NULL")) {
@@ -809,31 +1010,20 @@ function evalExpr(
     }
 
     case "between": {
-      const v = evalExpr(
-        ast.expr,
-        row,
-        params,
-        colMap,
-        subqueryValues,
-        precompiled
-      );
-      const low = evalExpr(
-        ast.low,
-        row,
-        params,
-        colMap,
-        subqueryValues,
-        precompiled
-      );
-      const high = evalExpr(
-        ast.high,
-        row,
-        params,
-        colMap,
-        subqueryValues,
-        precompiled
-      );
       const btwInfo = nodeInfo(ast, colMap);
+      const btwElem = btwInfo.arrayElem;
+      const v = asArrayOf(
+        evalExpr(ast.expr, row, params, colMap, subqueryValues, precompiled),
+        btwElem
+      );
+      const low = asArrayOf(
+        evalExpr(ast.low, row, params, colMap, subqueryValues, precompiled),
+        btwElem
+      );
+      const high = asArrayOf(
+        evalExpr(ast.high, row, params, colMap, subqueryValues, precompiled),
+        btwElem
+      );
 
       const geLow =
         v === null || v === undefined || low === null || low === undefined
@@ -947,6 +1137,7 @@ function evalExpr(
     case "call": {
       if (ast.fnName === "COALESCE") {
         const resultType = nodeInfo(ast, colMap).type;
+        const arrayValued = isArrayNode(ast, colMap);
         for (const argAst of ast.args) {
           const val = evalExpr(
             argAst,
@@ -957,7 +1148,11 @@ function evalExpr(
             precompiled
           );
           if (val !== null && val !== undefined) {
-            return coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
+            if (!arrayValued) return coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
+            const elemType = arrayElementInfo(ast, colMap).type;
+            return typeof val === "string"
+              ? asArrayOf(val, elemType)
+              : coerceArrayElements(val, arrayElementInfo(argAst, colMap).type, elemType);
           }
         }
         return null;
@@ -986,9 +1181,21 @@ function evalExpr(
         }
       }
 
-      const args = ast.args.map((a) =>
+      let args = ast.args.map((a) =>
         evalExpr(a, row, params, colMap, subqueryValues, precompiled)
       );
+      if ((ast.fnName === "GREATEST" || ast.fnName === "LEAST") && isArrayNode(ast, colMap)) {
+        // Array arguments are compared, and returned, in the common element type.
+        const elemType = arrayElementInfo(ast, colMap).type;
+        args = args.map((v, i) =>
+          typeof v === "string"
+            ? asArrayOf(v, elemType)
+            : coerceArrayElements(v, arrayElementInfo(ast.args[i]!, colMap).type, elemType)
+        );
+      } else if (ast.fnName === "NULLIF") {
+        const elem = nodeInfo(ast, colMap).arrayElem;
+        if (elem !== undefined) args = args.map((v) => asArrayOf(v, elem));
+      }
       switch (ast.fnName) {
         case "GREATEST": {
           const gDomain = nodeInfo(ast, colMap).domain;
@@ -1081,10 +1288,12 @@ function evalExpr(
             : codePointLength(String(args[0]));
         case "TRIM":
         case "BTRIM":
-          // Postgres trim()/btrim() strip spaces only, not tabs/newlines.
-          return args[0] === null || args[0] === undefined
-            ? null
-            : trimSpaces(String(args[0]));
+          // Postgres trim()/btrim() strip spaces only, not tabs/newlines. With a second
+          // argument they strip any of its characters instead: btrim('abca', 'a') is 'bc'.
+          if (args[0] === null || args[0] === undefined) return null;
+          if (args.length < 2) return trimSpaces(String(args[0]));
+          if (args[1] === null || args[1] === undefined) return null;
+          return trimChars(String(args[0]), String(args[1]));
         case "ABS": {
           const a = args[0];
           if (a === null || a === undefined) return null;
@@ -1107,6 +1316,70 @@ function evalExpr(
       }
     }
   }
+}
+
+/**
+ * `(a, b) = (c, d)`: false when a pair of non-null fields differs, otherwise unknown when a
+ * field is NULL, otherwise true.
+ */
+function rowEquals(l: unknown[], r: unknown[], domains: SqlType[]): boolean | null {
+  let unknown = false;
+  for (let i = 0; i < domains.length; i++) {
+    const a = l[i];
+    const b = r[i];
+    if (a === null || a === undefined || b === null || b === undefined) {
+      unknown = true;
+    } else if (!sqlEqualsIn(domains[i], a, b)) {
+      return false;
+    }
+  }
+  return unknown ? null : true;
+}
+
+/**
+ * `(a, b) < (c, d)`: fields are compared left to right up to the first pair that is unequal
+ * or has a NULL. A NULL there makes the result unknown; otherwise that pair decides.
+ */
+function rowOrder(
+  op: "<" | "<=" | ">" | ">=",
+  l: unknown[],
+  r: unknown[],
+  domains: SqlType[]
+): boolean | null {
+  for (let i = 0; i < domains.length; i++) {
+    const a = l[i];
+    const b = r[i];
+    if (a === null || a === undefined || b === null || b === undefined) return null;
+    const c = sqlCompareIn(domains[i], a, b);
+    if (c !== 0) return op === "<" || op === "<=" ? c < 0 : c > 0;
+  }
+  return op === "<=" || op === ">=";
+}
+
+/** `(a, b) IS NOT DISTINCT FROM (c, d)`: every pair is both NULL or equal. */
+function rowsNotDistinct(l: unknown[], r: unknown[], domains: SqlType[]): boolean {
+  for (let i = 0; i < domains.length; i++) {
+    const a = l[i];
+    const b = r[i];
+    const aNull = a === null || a === undefined;
+    const bNull = b === null || b === undefined;
+    if (aNull || bNull) {
+      if (aNull !== bNull) return false;
+    } else if (!sqlEqualsIn(domains[i], a, b)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * An untyped literal or parameter next to an array is read as that array's type, as Postgres
+ * resolves `rs = '{0.1}'`: the real 0.1 is not the float8 the text would otherwise parse to.
+ */
+function asArrayOf(v: unknown, elem: SqlType | undefined): unknown {
+  return elem === undefined || typeof v !== "string"
+    ? v
+    : readUnknownArray(v, elem, coerceTypedValue);
 }
 
 function applyComparisonOp(
@@ -1277,7 +1550,57 @@ export function sqlCompareValues(a: unknown, b: unknown): number {
   return sqlCompare(a, b);
 }
 
+function arrayOperand(v: unknown): unknown[] | null {
+  if (Array.isArray(v)) return v;
+  return typeof v === "string" && v.trim().startsWith("{") ? parsePgArrayLiteral(v) : null;
+}
+
+function arrayDims(v: unknown): number[] {
+  const dims: number[] = [];
+  while (Array.isArray(v) && v.length > 0) {
+    dims.push(v.length);
+    v = v[0];
+  }
+  return dims;
+}
+
+/**
+ * Orders two arrays as Postgres' array_cmp does: element by element in storage order, where a
+ * NULL element sorts after every other value; then the array with fewer elements comes first,
+ * then the one with fewer dimensions, then the one with the shorter dimension.
+ */
+function compareArrays(a: unknown[], b: unknown[]): number {
+  const fa = a.flat(Infinity);
+  const fb = b.flat(Infinity);
+  const n = Math.min(fa.length, fb.length);
+  for (let i = 0; i < n; i++) {
+    const x = fa[i];
+    const y = fb[i];
+    const xNull = x === null || x === undefined;
+    const yNull = y === null || y === undefined;
+    if (xNull || yNull) {
+      if (xNull && yNull) continue;
+      return xNull ? 1 : -1;
+    }
+    const c = sqlCompare(x, y);
+    if (c !== 0) return c;
+  }
+  if (fa.length !== fb.length) return fa.length < fb.length ? -1 : 1;
+  const da = arrayDims(a);
+  const db = arrayDims(b);
+  if (da.length !== db.length) return da.length < db.length ? -1 : 1;
+  for (let i = 0; i < da.length; i++) {
+    if (da[i] !== db[i]) return da[i]! < db[i]! ? -1 : 1;
+  }
+  return 0;
+}
+
 function sqlCompare(a: unknown, b: unknown): number {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    const arrA = arrayOperand(a);
+    const arrB = arrayOperand(b);
+    if (arrA !== null && arrB !== null) return compareArrays(arrA, arrB);
+  }
   const numDomain = dynamicNumberDomain(a, b);
   if (numDomain !== undefined) {
     const c = compareTyped(numDomain, a, b);
@@ -1324,6 +1647,17 @@ interface LikeMatcher {
   test(input: string): boolean;
 }
 
+/** Strips the code points of `chars` from both ends of `s`, as btrim(s, chars) does. */
+function trimChars(s: string, chars: string): string {
+  const set = new Set(chars);
+  const points = Array.from(s);
+  let start = 0;
+  let end = points.length;
+  while (start < end && set.has(points[start]!)) start++;
+  while (end > start && set.has(points[end - 1]!)) end--;
+  return start === 0 && end === points.length ? s : points.slice(start, end).join("");
+}
+
 /**
  * Strips leading and trailing spaces (U+0020 only) in linear time. A regex such as
  * `/ +$/` retries every run of inner spaces and goes quadratic on long ones.
@@ -1336,12 +1670,36 @@ function trimSpaces(s: string): string {
   return start === 0 && end === s.length ? s : s.slice(start, end);
 }
 
-/** One pattern element: a literal code point, `_` (any one code point) or `%` (any run). */
-type LikeToken = string | typeof LIKE_ANY_ONE | typeof LIKE_ANY_RUN;
+/** One pattern element: a literal code point, or `_` (any one code point). */
+type LikeToken = string | typeof LIKE_ANY_ONE;
 const LIKE_ANY_ONE = Symbol("_");
-const LIKE_ANY_RUN = Symbol("%");
+
+/**
+ * A run of pattern elements between two `%`. Without `_` it is found with KMP; with `_`
+ * it is found with a Shift-And automaton (one bit per element, 32 elements per word).
+ */
+interface LikeSegment {
+  tokens: LikeToken[];
+  /** KMP failure table. Null when the segment contains `_`. */
+  failure: Int32Array | null;
+  /** Shift-And tables. Null when the segment has no `_`. */
+  wild: LikeWildTables | null;
+}
+
+interface LikeWildTables {
+  words: number;
+  /** Bits set at the `_` positions: these accept every character. */
+  anyMask: Uint32Array;
+  /** Characters at many positions: `anyMask` plus their own positions, ready to AND. */
+  dense: Map<string, Uint32Array>;
+  /** Characters at few positions: just the positions. Keeps the tables linear in size. */
+  sparse: Map<string, number[]>;
+}
 
 const likeMatcherCache = new Map<string, LikeMatcher>();
+let likeMatcherCacheChars = 0;
+/** Total pattern length the cache may hold; a few huge patterns must not pin memory. */
+const LIKE_CACHE_MAX_CHARS = 262_144;
 
 /**
  * Case-folds one code point the way Postgres ILIKE does for the cases the tests
@@ -1356,85 +1714,188 @@ function foldLikeChar(ch: string): string {
   return upper;
 }
 
-function tokenizeLikePattern(
-  pattern: string,
-  caseInsensitive: boolean
-): LikeToken[] {
+function buildLikeSegment(tokens: LikeToken[]): LikeSegment {
+  const m = tokens.length;
+  if (!tokens.includes(LIKE_ANY_ONE)) {
+    // KMP: failure[i] is the length of the longest proper prefix of tokens[0..i]
+    // that is also a suffix of it.
+    const failure = new Int32Array(m);
+    for (let i = 1, k = 0; i < m; i++) {
+      while (k > 0 && tokens[i] !== tokens[k]) k = failure[k - 1]!;
+      if (tokens[i] === tokens[k]) k++;
+      failure[i] = k;
+    }
+    return { tokens, failure, wild: null };
+  }
+
+  const words = (m + 31) >>> 5;
+  const anyMask = new Uint32Array(words);
+  const positions = new Map<string, number[]>();
+  for (let i = 0; i < m; i++) {
+    const tok = tokens[i]!;
+    if (tok === LIKE_ANY_ONE) {
+      anyMask[i >>> 5]! |= 1 << (i & 31);
+    } else {
+      const list = positions.get(tok);
+      if (list) list.push(i);
+      else positions.set(tok, [i]);
+    }
+  }
+  // A character gets a full mask only when it sits at more positions than the mask has
+  // words. At most 32 characters can, so the tables stay O(m) however long the pattern.
+  const dense = new Map<string, Uint32Array>();
+  const sparse = new Map<string, number[]>();
+  for (const [ch, list] of positions) {
+    if (list.length > words) {
+      const mask = Uint32Array.from(anyMask);
+      for (const p of list) mask[p >>> 5]! |= 1 << (p & 31);
+      dense.set(ch, mask);
+    } else {
+      sparse.set(ch, list);
+    }
+  }
+  return { tokens, failure: null, wild: { words, anyMask, dense, sparse } };
+}
+
+/** Splits a LIKE pattern on its unescaped `%` into segments of literals and `_`. */
+function compileLikeSegments(pattern: string, caseInsensitive: boolean): LikeSegment[] {
   // `Array.from` splits by code point, so a surrogate pair (e.g. an emoji) is one
   // character, as it is to Postgres. A lone surrogate stays a character of its own.
   const chars = Array.from(pattern);
-  const tokens: LikeToken[] = [];
+  const segments: LikeToken[][] = [[]];
+  let lastWasRun = false;
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i]!;
+    if (ch === "%") {
+      // `%%` is the same as `%`.
+      if (!lastWasRun) segments.push([]);
+      lastWasRun = true;
+      continue;
+    }
+    lastWasRun = false;
+    const current = segments[segments.length - 1]!;
     if (ch === "\\" && i + 1 < chars.length) {
       i++;
-      tokens.push(caseInsensitive ? foldLikeChar(chars[i]!) : chars[i]!);
-    } else if (ch === "%") {
-      if (tokens[tokens.length - 1] !== LIKE_ANY_RUN) tokens.push(LIKE_ANY_RUN);
+      current.push(caseInsensitive ? foldLikeChar(chars[i]!) : chars[i]!);
     } else if (ch === "_") {
-      tokens.push(LIKE_ANY_ONE);
+      current.push(LIKE_ANY_ONE);
     } else {
-      tokens.push(caseInsensitive ? foldLikeChar(ch) : ch);
+      current.push(caseInsensitive ? foldLikeChar(ch) : ch);
     }
   }
-  return tokens;
+  return segments.map(buildLikeSegment);
 }
 
-function matchLikeTokens(
-  input: string,
-  tokens: LikeToken[],
-  caseInsensitive: boolean
-): boolean {
-  const s = Array.from(input);
-  let si = 0;
-  let pi = 0;
-  let starPi = -1;
-  let starSi = 0;
-
-  while (si < s.length) {
-    const token = pi < tokens.length ? tokens[pi] : undefined;
-    if (token === LIKE_ANY_RUN) {
-      starPi = pi;
-      pi++;
-      starSi = si;
-      continue;
-    }
-    if (
-      token !== undefined &&
-      (token === LIKE_ANY_ONE ||
-        token === (caseInsensitive ? foldLikeChar(s[si]!) : s[si]))
-    ) {
-      si++;
-      pi++;
-      continue;
-    }
-    if (starPi === -1) return false;
-    // Backtrack: let the last `%` swallow one more character.
-    starSi++;
-    si = starSi;
-    pi = starPi + 1;
+/** True when `tokens` matches `s` starting at index `at` (the caller checks the bounds). */
+function likeSegmentMatchesAt(s: string[], tokens: LikeToken[], at: number): boolean {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok !== LIKE_ANY_ONE && tok !== s[at + i]) return false;
   }
-
-  while (pi < tokens.length && tokens[pi] === LIKE_ANY_RUN) pi++;
-  return pi === tokens.length;
+  return true;
 }
 
 /**
- * SQL LIKE / ILIKE matcher. Runs in O(N*M) with a single backtrack point, so it is
- * immune to the catastrophic backtracking a RegExp translation has on patterns
- * such as `%a%a%a%a%b`. Matches by code point (`_` is one emoji, not half of one)
- * and ILIKE uses simple case mapping only, like Postgres.
+ * Leftmost index in `[from, limit - length]` where the segment matches, or -1.
+ * KMP reads each character once. Shift-And does `words` word operations per character.
+ */
+function findLikeSegment(s: string[], seg: LikeSegment, from: number, limit: number): number {
+  const m = seg.tokens.length;
+  if (limit - from < m) return -1;
+  if (m === 0) return from;
+
+  if (seg.failure) {
+    const { tokens, failure } = seg;
+    for (let i = from, j = 0; i < limit; i++) {
+      while (j > 0 && s[i] !== tokens[j]) j = failure[j - 1]!;
+      if (s[i] === tokens[j]) j++;
+      if (j === m) return i - m + 1;
+    }
+    return -1;
+  }
+
+  const { words, anyMask, dense, sparse } = seg.wild!;
+  // Bit i of `state` is set when tokens[0..i] match the text ending at the current index.
+  const state = new Uint32Array(words);
+  const shifted = new Uint32Array(words);
+  const lastWord = (m - 1) >>> 5;
+  const lastBit = 1 << ((m - 1) & 31);
+  for (let i = from; i < limit; i++) {
+    const ch = s[i]!;
+    const mask = dense.get(ch);
+    let carry = 1; // a match may start at every index
+    if (mask) {
+      for (let w = 0; w < words; w++) {
+        const cur = state[w]!;
+        state[w] = ((cur << 1) | carry) & mask[w]!;
+        carry = cur >>> 31;
+      }
+    } else {
+      for (let w = 0; w < words; w++) {
+        const cur = state[w]!;
+        const next = (cur << 1) | carry;
+        shifted[w] = next;
+        state[w] = next & anyMask[w]!;
+        carry = cur >>> 31;
+      }
+      const own = sparse.get(ch);
+      if (own) {
+        for (const p of own) {
+          const bit = 1 << (p & 31);
+          if (shifted[p >>> 5]! & bit) state[p >>> 5]! |= bit;
+        }
+      }
+    }
+    if (state[lastWord]! & lastBit) return i - m + 1;
+  }
+  return -1;
+}
+
+function matchLikeSegments(
+  input: string,
+  segments: LikeSegment[],
+  caseInsensitive: boolean
+): boolean {
+  const s = Array.from(input);
+  if (caseInsensitive) {
+    for (let i = 0; i < s.length; i++) s[i] = foldLikeChar(s[i]!);
+  }
+  const first = segments[0]!.tokens;
+  if (segments.length === 1) {
+    // No `%`: the whole input has to match element by element.
+    return s.length === first.length && likeSegmentMatchesAt(s, first, 0);
+  }
+  // The part before the first `%` is anchored at the start and the part after the last
+  // `%` at the end. Each segment in between takes its leftmost match after the previous
+  // one; taking the leftmost leaves the most room for the rest, so no backtracking is needed.
+  const last = segments[segments.length - 1]!.tokens;
+  const limit = s.length - last.length;
+  if (first.length > limit) return false;
+  if (!likeSegmentMatchesAt(s, first, 0)) return false;
+  if (!likeSegmentMatchesAt(s, last, limit)) return false;
+  let pos = first.length;
+  for (let k = 1; k < segments.length - 1; k++) {
+    const seg = segments[k]!;
+    const at = findLikeSegment(s, seg, pos, limit);
+    if (at < 0) return false;
+    pos = at + seg.tokens.length;
+  }
+  return true;
+}
+
+/**
+ * SQL LIKE / ILIKE matcher without regular expressions and without backtracking.
+ * Time is linear in the input for patterns whose segments have no `_`, and
+ * O(input x segment / 32) for segments that do; memory is linear in the pattern.
+ * Matches by code point (`_` is one emoji, not half of one) and ILIKE uses simple case
+ * mapping only, like Postgres.
  */
 export function matchSqlLike(
   input: string,
   pattern: string,
   caseInsensitive: boolean
 ): boolean {
-  return matchLikeTokens(
-    input,
-    tokenizeLikePattern(pattern, caseInsensitive),
-    caseInsensitive
-  );
+  return compileLikeRegex(pattern, caseInsensitive).test(input);
 }
 
 function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatcher {
@@ -1442,14 +1903,21 @@ function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatche
   const cached = likeMatcherCache.get(cacheKey);
   if (cached) return cached;
 
-  const tokens = tokenizeLikePattern(pattern, caseInsensitive);
+  const segments = compileLikeSegments(pattern, caseInsensitive);
   const matcher: LikeMatcher = {
-    test: (input: string) => matchLikeTokens(input, tokens, caseInsensitive),
+    test: (input: string) => matchLikeSegments(input, segments, caseInsensitive),
   };
-  if (likeMatcherCache.size > 1024) {
+  if (
+    likeMatcherCache.size >= 1024 ||
+    likeMatcherCacheChars + pattern.length > LIKE_CACHE_MAX_CHARS
+  ) {
     likeMatcherCache.clear();
+    likeMatcherCacheChars = 0;
   }
-  likeMatcherCache.set(cacheKey, matcher);
+  if (pattern.length <= LIKE_CACHE_MAX_CHARS) {
+    likeMatcherCache.set(cacheKey, matcher);
+    likeMatcherCacheChars += pattern.length;
+  }
   return matcher;
 }
 
@@ -1499,14 +1967,20 @@ function evalContains(container: unknown, subset: unknown): boolean {
 
   const arrA = toArrayVal(container);
   const arrB = toArrayVal(subset);
+  // Array containment never matches a NULL element: ARRAY[NULL] <@ '{NULL}' is false.
   return arrB.every((itemB) =>
+    itemB !== null &&
+    itemB !== undefined &&
     arrA.some((itemA) => {
+      if (itemA === null || itemA === undefined) return false;
       if (
         typeof itemA === "object" &&
         itemA !== null &&
+        !(itemA instanceof PgNumeric) &&
         typeof itemB === "object" &&
         typeof itemB !== "function" &&
-        itemB !== null
+        itemB !== null &&
+        !(itemB instanceof PgNumeric)
       ) {
         return evalContains(itemA, itemB);
       }

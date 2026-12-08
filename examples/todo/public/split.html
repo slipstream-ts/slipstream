@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Split view · electric-ts</title>
+    <link rel="icon" href="/bolt.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script>
+      const theme = new URLSearchParams(location.search).get("theme");
+      if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
+    </script>
+    <script type="module" src="/split.js"></script>
+  </head>
+  <body class="split-page">
+    <header class="topbar">
+      <a class="brand" href="/">
+        <svg class="bolt" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 2 4 13.5h6.5L9.5 22 20 9.5h-6.5L13.5 2Z" /></svg>
+        <span>electric-ts</span>
+      </a>
+      <span class="spacer"></span>
+      <a href="/">Single client</a>
+    </header>
+
+    <section class="split-hero">
+      <h1>Two clients, one Postgres</h1>
+      <p>
+        Both windows hold their own sync stream. Change something in one and it lands in the other.
+        The pane on the right writes to the table directly, the way a cron job or another service would.
+      </p>
+    </section>
+
+    <section class="panes">
+      <div class="window">
+        <div class="chrome"><span class="dots"><i></i><i></i><i></i></span><span class="address" id="address-a"></span></div>
+        <iframe id="client-a" title="Client A"></iframe>
+      </div>
+      <div class="window">
+        <div class="chrome"><span class="dots"><i></i><i></i><i></i></span><span class="address" id="address-b"></span></div>
+        <iframe id="client-b" title="Client B"></iframe>
+      </div>
+      <div class="window terminal">
+        <div class="chrome"><span class="dots"><i></i><i></i><i></i></span><span class="title-text">psql</span></div>
+        <div class="statements" id="statements">
+          <p>Write straight to Postgres, skipping the app:</p>
+        </div>
+        <pre class="scrollback" id="scrollback" aria-live="polite"></pre>
+      </div>
+    </section>
+  </body>
+</html>
