@@ -206,4 +206,175 @@ describe("Subquery Async Move-In vs Concurrent Move-Out Revocation Race (#4861)"
       true
     );
   });
+
+  it("propagates nested revocations (messages -> rooms -> orgs) immediately without waiting for an in-flight move-in query and avoids redundant projection rescans", async () => {
+    const orgsRel: RelationInfo = {
+      oid: 8301,
+      schema: "public",
+      table: "orgs",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 25, typeName: "text", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false, notNull: true },
+      ],
+    };
+    const roomsRel: RelationInfo = {
+      oid: 8302,
+      schema: "public",
+      table: "rooms",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 25, typeName: "text", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: true },
+      ],
+    };
+
+    const orgsRows: RowData[] = [{ id: "org_keep", active: "true" }];
+    const roomsRows: RowData[] = [
+      { id: "room_keep", org_id: "org_keep" },
+      { id: "room_slow", org_id: "org_slow" },
+    ];
+    const messagesRows: RowData[] = [
+      { id: "m_keep", room_id: "room_keep", body: "Initial message" },
+    ];
+
+    let releaseRoomsSlowQuery!: () => void;
+    const roomsSlowQueryGate = new Promise<void>((resolve) => {
+      releaseRoomsSlowQuery = resolve;
+    });
+    let notifyRoomsQueryStarted!: () => void;
+    const roomsQueryStarted = new Promise<void>((resolve) => {
+      notifyRoomsQueryStarted = resolve;
+    });
+
+    const store = new MemoryShapeLogStore();
+    const manager = new ShapeManager({
+      store,
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          if (def.table === "orgs") {
+            return {
+              relation: orgsRel,
+              lsn: 100n,
+              rows: orgsRows.filter((o) => o.active === "true"),
+            };
+          }
+          if (def.table === "rooms") {
+            return { relation: roomsRel, lsn: 100n, rows: [...roomsRows] };
+          }
+          return { relation: messagesRel, lsn: 100n, rows: [...messagesRows] };
+        },
+        async queryRows(_schema, table) {
+          if (table === "rooms") {
+            const snap = [...roomsRows];
+            notifyRoomsQueryStarted();
+            await roomsSlowQueryGate;
+            return {
+              relation: roomsRel,
+              lsn: 110n,
+              pgSnapshot: { xmin: 10n, xmax: 20n, xipList: [] },
+              rows: snap,
+            };
+          }
+          return {
+            relation: messagesRel,
+            lsn: 110n,
+            pgSnapshot: { xmin: 10n, xmax: 20n, xipList: [] },
+            rows: [...messagesRows],
+          };
+        },
+      },
+    });
+
+    const messagesShape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "messages",
+      where:
+        "room_id IN (SELECT id FROM rooms WHERE org_id IN (SELECT id FROM orgs WHERE active = true))",
+      replica: "default",
+    });
+    const orgsShape = manager.getActiveShapeByDefinition({
+      schema: "public",
+      table: "orgs",
+      where: "active = true",
+      replica: "full",
+    })!;
+    assert.ok(orgsShape);
+
+    // Spy on `orgsShape.computeProjectedValueSet` to ensure move-in consults cached projections
+    // rather than performing extra pre-query / post-query full-shape scans
+    let orgsProjectionScans = 0;
+    const origCompute = orgsShape.computeProjectedValueSet.bind(orgsShape);
+    orgsShape.computeProjectedValueSet = (cols: string[]) => {
+      orgsProjectionScans++;
+      return origCompute(cols);
+    };
+
+    const offsetAfterInit = messagesShape.currentOffset;
+
+    // 1. Add `org_slow` -> starts delayed `rooms` move-in query
+    const orgSlow = { id: "org_slow", active: "true" };
+    orgsRows.push(orgSlow);
+    const tx1 = Promise.resolve(
+      manager.applyTransaction({
+        xid: 501,
+        lsn: 120n,
+        commitTimestampUs: 1000n,
+        changes: [{ kind: "insert", relation: orgsRel, newRow: orgSlow }],
+      })
+    );
+    await roomsQueryStarted;
+
+    // 2. While `rooms` move-in query is still suspended, revoke `org_keep`!
+    //    `rooms` must immediately evict `room_keep` and notify `messages` without waiting for `tx1`.
+    orgsRows.splice(0, 1);
+    await manager.applyTransaction({
+      xid: 502,
+      lsn: 130n,
+      commitTimestampUs: 2000n,
+      changes: [
+        {
+          kind: "delete",
+          relation: orgsRel,
+          oldRow: { id: "org_keep", active: "true" },
+          keyRow: { id: "org_keep", active: "true" },
+        },
+      ],
+    });
+
+    // 3. Before releasing `rooms` move-in query, insert a message into `room_keep` (whose org was revoked).
+    //    Because nested move-out propagated immediately, `messages` must reject it!
+    await manager.applyTransaction({
+      xid: 503,
+      lsn: 140n,
+      commitTimestampUs: 3000n,
+      changes: [
+        {
+          kind: "insert",
+          relation: messagesRel,
+          newRow: {
+            id: "m_nested_revoked_leak",
+            room_id: "room_keep",
+            body: "Must not leak through nested room while move-in is queued",
+          },
+        },
+      ],
+    });
+
+    releaseRoomsSlowQuery();
+    await tx1;
+
+    const entries = messagesShape.readChunk(offsetAfterInit, 100)!.entries;
+    const insertedIds = entries
+      .filter(isChangeMessage)
+      .filter((m) => m.headers.operation === "insert")
+      .map((m) => m.value.id);
+    assert.deepEqual(insertedIds, []);
+    assert.equal(
+      entries.some((m) => isEventMessage(m) && m.headers.event === "move-out"),
+      true
+    );
+    // Only 2 projection scans on `orgsShape` (1 for Tx 501 insert, 1 for Tx 502 delete inside notifyProjectionSubscribers) — zero extra pre/post move-in scans!
+    assert.equal(orgsProjectionScans, 2);
+  });
 });
