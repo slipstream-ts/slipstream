@@ -492,7 +492,7 @@ export class LiveQueryManager {
       if (
         inst.isHibernated() ||
         inst.isInvalidated() ||
-        inst.hasActiveWaiters() ||
+        inst.hasActiveConsumers() ||
         this.inflightWakes.has(inst.handle)
       ) {
         continue;
@@ -522,7 +522,7 @@ export class LiveQueryManager {
     for (const inst of [...this.byHandle.values()]) {
       if (
         inst.isInvalidated() ||
-        inst.hasActiveWaiters() ||
+        inst.hasActiveConsumers() ||
         this.inflightWakes.has(inst.handle)
       ) {
         continue;
@@ -1001,7 +1001,7 @@ export class LiveQueryManager {
       .filter(
         (inst) =>
           inst.handle !== exemptHandle &&
-          !inst.hasActiveWaiters() &&
+          !inst.hasActiveConsumers() &&
           !this.inflightWakes.has(inst.handle)
       )
       .sort((a, b) => a.getLastAccessedAtMs() - b.getLastAccessedAtMs());
