@@ -575,7 +575,7 @@ export function HeroSyncStage() {
     >
       <div className="mx-auto grid max-w-[1440px] grid-cols-1 border-x border-white/10 lg:grid-cols-12">
         {/* LEFT HERO COLUMN */}
-        <div className="flex flex-col justify-center border-b border-white/15 p-7 sm:p-10 lg:col-span-5 lg:border-r lg:border-b-0 xl:p-12">
+        <div className="flex flex-col justify-center p-7 sm:border-b sm:border-white/15 sm:p-10 lg:col-span-5 lg:border-r lg:border-b-0 xl:p-12">
           <div>
             <div className="mb-6 font-mono text-[11px] tracking-[0.14em] text-zinc-400 uppercase">
               REAL-TIME POSTGRES SYNC
@@ -646,8 +646,8 @@ export function HeroSyncStage() {
           </div>
         </div>
 
-        {/* RIGHT HERO COLUMN: 2-Device Todo Sync Demo */}
-        <div className="flex flex-col justify-center p-6 sm:p-10 lg:col-span-7 xl:p-12">
+        {/* RIGHT HERO COLUMN: 2-Device Todo Sync Demo (hidden on mobile) */}
+        <div className="hidden flex-col justify-center p-6 sm:flex sm:p-10 lg:col-span-7 xl:p-12">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
             <span className="font-medium text-zinc-200">
               Try it — edit either list

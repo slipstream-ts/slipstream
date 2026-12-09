@@ -5,6 +5,13 @@ import { CodeBlock } from "./code-block";
 
 const DEPLOY_OPTIONS = [
   {
+    id: "interactive",
+    name: "INTERACTIVE",
+    meta: "guided CLI",
+    note: "Walks you through Railway, Fly.io, Render, or a Linux VPS step by step.",
+    code: `npx electric-ts deploy`,
+  },
+  {
     id: "railway",
     name: "RAILWAY",
     meta: "~$1.50/mo",
@@ -100,7 +107,7 @@ export function Todos() {
 
 export function QuickSetup() {
   const [deployId, setDeployId] =
-    useState<(typeof DEPLOY_OPTIONS)[number]["id"]>("railway");
+    useState<(typeof DEPLOY_OPTIONS)[number]["id"]>("interactive");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const activeDeploy =
@@ -178,20 +185,15 @@ export function QuickSetup() {
 
             <div className="flex flex-col bg-[#040507] text-white lg:col-span-7">
               {/* Deploy target tabs */}
-              <div className="grid grid-cols-2 border-b border-white/15 sm:grid-cols-5">
-                {DEPLOY_OPTIONS.map((opt, idx) => {
+              <div className="grid grid-cols-2 border-b border-white/15 sm:grid-cols-3 xl:grid-cols-6">
+                {DEPLOY_OPTIONS.map((opt) => {
                   const active = opt.id === activeDeploy.id;
-                  const isLastOdd =
-                    idx === DEPLOY_OPTIONS.length - 1 &&
-                    DEPLOY_OPTIONS.length % 2 === 1;
                   return (
                     <button
                       key={opt.id}
                       type="button"
                       onClick={() => setDeployId(opt.id)}
-                      className={`border-r border-b border-white/15 px-3 py-2.5 text-left font-mono transition-colors last:border-r-0 sm:border-b-0 cursor-pointer ${
-                        isLastOdd ? "col-span-2 border-b-0 sm:col-span-1" : ""
-                      } ${
+                      className={`border-r border-b border-white/15 px-3 py-2.5 text-left font-mono transition-colors last:border-r-0 xl:border-b-0 cursor-pointer ${
                         active
                           ? "bg-[#1f69eb] text-white"
                           : "bg-transparent text-zinc-400 hover:bg-white/[0.05] hover:text-white"
