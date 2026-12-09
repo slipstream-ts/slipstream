@@ -523,6 +523,11 @@ export function coerceTypedValue(
       return raw;
     }
     default:
+      if (raw instanceof Date) {
+        return typeName === "date"
+          ? raw.toISOString().slice(0, 10)
+          : raw.toISOString();
+      }
       return typeof raw === "string" ? raw : String(raw);
   }
 }

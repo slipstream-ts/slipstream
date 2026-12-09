@@ -41,9 +41,11 @@ import {
   evalSqlExpr,
   evalSqlPredicate,
   looksLikeTimestamp,
-  normalizePgTimestamp,
+  parsePgTimestampMicros,
   SqlRowTuple,
+  SqlTimestamp,
   type EvalContext,
+  type SqlTemporalKind,
   type SublinkRuntimeValue,
   type TupleValues,
 } from "./sql-evaluator.ts";
@@ -103,6 +105,14 @@ function toTaggedJsonValue(val: unknown): unknown {
     const t = val.getTime();
     return { $ivm: "dt", v: Number.isNaN(t) ? "NaN" : t };
   }
+  if (val instanceof SqlTimestamp) {
+    return {
+      $ivm: "ts",
+      raw: val.raw,
+      m: val.micros.toString(10),
+      k: val.kind,
+    };
+  }
   if (val instanceof SqlRowTuple) {
     return { $ivm: "rt", e: val.elements.map(toTaggedJsonValue) };
   }
@@ -154,6 +164,12 @@ function fromTaggedJsonValue(raw: unknown): unknown {
         return Number.NEGATIVE_INFINITY;
       case "dt":
         return new Date(rec.v === "NaN" ? Number.NaN : (rec.v as number));
+      case "ts":
+        return new SqlTimestamp(
+          String(rec.raw ?? ""),
+          BigInt(String(rec.m ?? "0")),
+          (rec.k as SqlTemporalKind | undefined) ?? "timestamptz"
+        );
       case "rt":
         return new SqlRowTuple(
           Array.isArray(rec.e) ? rec.e.map(fromTaggedJsonValue) : []
@@ -309,21 +325,25 @@ function encodeNonNullValuePrefixFree(out: number[], val: unknown): void {
     pushOrderPreservingInt64TieBreak(out, val);
     return;
   }
+  if (val instanceof SqlTimestamp) {
+    out.push(0x28);
+    pushOrderPreservingInt64TieBreak(out, val.micros);
+    return;
+  }
   if (val instanceof Date) {
     out.push(0x28);
-    pushOrderPreservingFloat64(out, val.getTime());
-    pushOrderPreservingUtf16(out, "");
+    const ms = val.getTime();
+    pushOrderPreservingInt64TieBreak(
+      out,
+      Number.isNaN(ms) ? (1n << 62n) : BigInt(ms) * 1000n
+    );
     return;
   }
   if (typeof val === "string") {
-    if (looksLikeTimestamp(val)) {
-      const ts = Date.parse(normalizePgTimestamp(val));
-      if (!Number.isNaN(ts)) {
-        out.push(0x28);
-        pushOrderPreservingFloat64(out, ts);
-        pushOrderPreservingUtf16(out, val);
-        return;
-      }
+    if (looksLikeTimestamp(val) && parsePgTimestampMicros(val) !== null) {
+      out.push(0x30);
+      pushOrderPreservingUtf16(out, val);
+      return;
     }
     out.push(0x30);
     pushOrderPreservingUtf16(out, val);
