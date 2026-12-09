@@ -141,6 +141,8 @@ export interface LiveQueryManagerOptions {
   autoCompactThreshold?: number;
   /** Number of recent tail log entries preserved intact during automatic compaction (default: `1000`). */
   autoCompactKeepTail?: number;
+  /** Per-step and materialized output tuple work budget for stateful DBSP queries (default: `500_000`). */
+  maxQueryWorkBudget?: number;
   defaultSchema?: string;
   chunkBytesThreshold?: number;
   onQueryError?: (handle: string, error: Error) => void;
@@ -234,6 +236,7 @@ export class LiveQueryManager {
   private readonly maxActiveQueries?: number;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
+  private readonly maxQueryWorkBudget?: number;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
   private readonly defaultSchema: string;
@@ -312,6 +315,7 @@ export class LiveQueryManager {
             Math.max(1, Math.floor(this.autoCompactThreshold / 5))
           )
         : 0);
+    this.maxQueryWorkBudget = options.maxQueryWorkBudget;
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
     this.defaultSchema = options.defaultSchema ?? "public";
@@ -1173,6 +1177,7 @@ export class LiveQueryManager {
       chunkBytesThreshold: this.chunkBytesThreshold,
       autoCompactThreshold: this.autoCompactThreshold,
       autoCompactKeepTail: this.autoCompactKeepTail,
+      maxQueryWorkBudget: this.maxQueryWorkBudget,
     });
 
     try {
@@ -2266,6 +2271,7 @@ export class LiveQueryManager {
               meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
             autoCompactThreshold: this.autoCompactThreshold,
             autoCompactKeepTail: this.autoCompactKeepTail,
+            maxQueryWorkBudget: this.maxQueryWorkBudget,
           });
 
           if (
@@ -2315,6 +2321,7 @@ export class LiveQueryManager {
             meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
           autoCompactThreshold: this.autoCompactThreshold,
           autoCompactKeepTail: this.autoCompactKeepTail,
+          maxQueryWorkBudget: this.maxQueryWorkBudget,
         });
 
         const metas = await this.streamSnapshotsIntoInstance(

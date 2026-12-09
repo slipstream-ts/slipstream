@@ -86,6 +86,7 @@ export interface ElectricServerConfig {
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
   maxActiveQueries?: number;
+  maxQueryWorkBudget?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
@@ -270,6 +271,7 @@ export async function startElectricServer(
     maxActiveQueries: config.maxActiveQueries,
     autoCompactThreshold: config.autoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
+    maxQueryWorkBudget: config.maxQueryWorkBudget,
     chunkBytesThreshold,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });

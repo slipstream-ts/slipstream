@@ -951,12 +951,16 @@ function evalExpr(
     case "array": {
       // ARRAY[...] converts every element to the common element type (ARRAY[r, 0.1] is real[]).
       const elemType = arrayElementInfo(ast, colMap).type;
-      return ast.elements.map((el) => {
+      const elements = ast.elements.map((el) => {
         const v = evalExpr(el, row, params, colMap, subqueryValues, precompiled);
         return isArrayNode(el, colMap)
           ? coerceArrayElements(v, arrayElementInfo(el, colMap).type, elemType)
           : coerceResult(v, nodeInfo(el, colMap).type, elemType);
       });
+      // In Postgres, ARRAY[ARRAY[]]::int[] and ARRAY[ARRAY[], ARRAY[]]::int[] collapse to '{}'.
+      return elements.length > 0 && elements.every((el) => Array.isArray(el) && el.length === 0)
+        ? []
+        : elements;
     }
 
     case "cast": {
