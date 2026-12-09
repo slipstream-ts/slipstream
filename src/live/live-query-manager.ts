@@ -313,7 +313,7 @@ export class LiveQueryManager {
     Promise<SharedRightJoinEntry>
   >();
   private readonly instanceSharedHandles = new Map<string, Set<string>>();
-  private readonly principalsByHandle = new Map<string, Set<string>>();
+  private readonly ownerByHandle = new Map<string, string>();
   private readonly handlesByPrincipal = new Map<string, Set<string>>();
   private readonly inflightCreatesByPrincipal = new Map<string, number>();
   private readonly knownRelations = new Map<number, RelationInfo>();
@@ -1002,7 +1002,7 @@ export class LiveQueryManager {
     this.activeSharedJoins.clear();
     this.sharedJoinsByTable.clear();
     this.instanceSharedHandles.clear();
-    this.principalsByHandle.clear();
+    this.ownerByHandle.clear();
     this.handlesByPrincipal.clear();
     this.inflightCreatesByPrincipal.clear();
     for (const handle of this.store.listHandles()) {
@@ -1166,12 +1166,8 @@ export class LiveQueryManager {
 
   private bindPrincipalToHandle(handle: string, principalId?: string): void {
     if (!principalId || !this.byHandle.has(handle)) return;
-    let pSet = this.principalsByHandle.get(handle);
-    if (!pSet) {
-      pSet = new Set();
-      this.principalsByHandle.set(handle, pSet);
-    }
-    pSet.add(principalId);
+    if (this.ownerByHandle.has(handle)) return;
+    this.ownerByHandle.set(handle, principalId);
 
     let hSet = this.handlesByPrincipal.get(principalId);
     if (!hSet) {
@@ -1182,16 +1178,14 @@ export class LiveQueryManager {
   }
 
   private unbindPrincipalsForHandle(handle: string): void {
-    const pSet = this.principalsByHandle.get(handle);
-    if (!pSet) return;
-    this.principalsByHandle.delete(handle);
-    for (const pid of pSet) {
-      const hSet = this.handlesByPrincipal.get(pid);
-      if (hSet) {
-        hSet.delete(handle);
-        if (hSet.size === 0) {
-          this.handlesByPrincipal.delete(pid);
-        }
+    const pid = this.ownerByHandle.get(handle);
+    if (!pid) return;
+    this.ownerByHandle.delete(handle);
+    const hSet = this.handlesByPrincipal.get(pid);
+    if (hSet) {
+      hSet.delete(handle);
+      if (hSet.size === 0) {
+        this.handlesByPrincipal.delete(pid);
       }
     }
   }
@@ -1210,9 +1204,6 @@ export class LiveQueryManager {
         let oldestVictim: LiveQueryInstance | null = null;
         if (ownedHandles) {
           for (const h of ownedHandles) {
-            // Only evict a handle if it is idle AND not currently shared with another principal
-            const owners = this.principalsByHandle.get(h);
-            if (owners && owners.size > 1) continue;
             const cand = this.byHandle.get(h);
             if (
               cand &&
@@ -1234,29 +1225,42 @@ export class LiveQueryManager {
       }
     }
 
-    // 2. Global persistent-query quota (`maxPersistedQueries`)
+    // 2. Global persistent-query quota (`maxPersistedQueries`), evicting caller's own idle handles first
     if (this.maxPersistedQueries > 0) {
       while (
         this.byHandle.size + this.inflightCreates.size >=
         this.maxPersistedQueries
       ) {
-        let oldestVictim: LiveQueryInstance | null = null;
+        let oldestSelfVictim: LiveQueryInstance | null = null;
+        let oldestGlobalVictim: LiveQueryInstance | null = null;
         for (const cand of this.byHandle.values()) {
+          if (cand.isInvalidated() || !this.isInstanceIdleForEviction(cand)) {
+            continue;
+          }
           if (
-            !cand.isInvalidated() &&
-            this.isInstanceIdleForEviction(cand) &&
-            (!oldestVictim ||
-              cand.getLastAccessedAtMs() < oldestVictim.getLastAccessedAtMs())
+            principalId &&
+            this.ownerByHandle.get(cand.handle) === principalId &&
+            (!oldestSelfVictim ||
+              cand.getLastAccessedAtMs() <
+                oldestSelfVictim.getLastAccessedAtMs())
           ) {
-            oldestVictim = cand;
+            oldestSelfVictim = cand;
+          }
+          if (
+            !oldestGlobalVictim ||
+            cand.getLastAccessedAtMs() <
+              oldestGlobalVictim.getLastAccessedAtMs()
+          ) {
+            oldestGlobalVictim = cand;
           }
         }
-        if (!oldestVictim) {
+        const victim = oldestSelfVictim ?? oldestGlobalVictim;
+        if (!victim) {
           throw new LiveQueryQuotaExceededError(
             `Global live query quota exceeded (maxPersistedQueries=${this.maxPersistedQueries})`
           );
         }
-        this.hardEvictInstance(oldestVictim);
+        this.hardEvictInstance(victim);
       }
     }
   }
