@@ -305,6 +305,7 @@ export async function startElectricServer(
   }
 
   const gzipAsync = promisify(zlib.gzip);
+  const utf8BodyDecoder = new TextDecoder();
   const defaultOrigin = `http://${hostname}:${requestedPort}`;
   const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 
@@ -455,7 +456,7 @@ export async function startElectricServer(
         },
         async readBodyText() {
           const buf = await readBodyBuffer();
-          return buf.toString("utf8");
+          return utf8BodyDecoder.decode(buf);
         },
         getSignal,
         toWebRequest() {
@@ -870,7 +871,6 @@ async function streamLargeRawJsonArray(
     const gzip = zlib.createGzip({
       level: 4,
       chunkSize: 256 * 1024,
-      highWaterMark: 512 * 1024,
     });
     gzip.on("error", () => {
       if (!res.destroyed) res.destroy();
