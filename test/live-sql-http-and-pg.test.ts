@@ -12,6 +12,7 @@ import { after, before, describe, it } from "node:test";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   CHUNK_UP_TO_DATE_HEADER,
+  defineAuth,
   LiveQueryStream,
   PostgresWireClient,
   SHAPE_HANDLE_HEADER,
@@ -840,6 +841,159 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await reader.cancel();
     } finally {
       await server.stop();
+    }
+  });
+
+  it("integrates with defineAuth (query, onRequest, corsOrigin) and fails closed symmetrically across /v1/shape and /v1/query", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+
+    // 1. `defineAuth({ tables })` without `query` must fail closed (403) on `/v1/query`
+    const tableOnlyServer = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      auth: defineAuth({
+        tables: {
+          users: { public: true, where: { org_id: 100 } },
+        },
+      }),
+    });
+    try {
+      const shapeRes = await fetch(
+        `${tableOnlyServer.url}/v1/shape?table=users&offset=-1`
+      );
+      assert.equal(shapeRes.status, 200);
+
+      const bypassAttempt = await fetch(
+        `${tableOnlyServer.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM users")}&format=rows`
+      );
+      assert.equal(bypassAttempt.status, 403);
+    } finally {
+      await tableOnlyServer.stop();
+    }
+
+    // 2. `defineAuth({ query })` without `tables`/`shape` must fail closed (403) on `/v1/shape`
+    const queryOnlyServer = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      corsOrigin: "https://app.example.com",
+      auth: defineAuth({
+        async onRequest(req) {
+          if (req.headers.get("x-block") === "1") {
+            return Response.json({ blocked: true }, { status: 429 });
+          }
+          if (req.method === "POST") {
+            // Inspecting POST body in `onRequest` must not consume `/v1/query`'s body
+            await req.json();
+          }
+          return undefined;
+        },
+        async query({ request, method }) {
+          if (method === "POST") {
+            const body = (await request.json()) as Record<string, unknown>;
+            if (body.mode === "misspelled") {
+              return { andwhere: "org_id = 100" } as never;
+            }
+            if (body.mode === "throw") {
+              throw new Error("secret_db_password=supersecret");
+            }
+          }
+          return {
+            andWhere: { sql: "org_id = $1", params: [100] },
+          };
+        },
+      }),
+    });
+
+    const origConsoleError = console.error;
+    console.error = () => {};
+    try {
+      const shapeBypass = await fetch(
+        `${queryOnlyServer.url}/v1/shape?table=users&offset=-1`
+      );
+      assert.equal(shapeBypass.status, 403);
+
+      const blockedRes = await fetch(
+        `${queryOnlyServer.url}/v1/query?sql=SELECT%201&format=rows`,
+        {
+          headers: {
+            "x-block": "1",
+            Origin: "https://app.example.com",
+          },
+        }
+      );
+      assert.equal(blockedRes.status, 429);
+      assert.equal(
+        blockedRes.headers.get("access-control-allow-origin"),
+        "https://app.example.com"
+      );
+      assert.equal(
+        blockedRes.headers.get("access-control-allow-credentials"),
+        "true"
+      );
+
+      const postOk = await fetch(`${queryOnlyServer.url}/v1/query`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://app.example.com",
+        },
+        body: JSON.stringify({
+          sql: "SELECT id, org_id, name FROM users ORDER BY id ASC",
+          format: "rows",
+        }),
+      });
+      assert.equal(postOk.status, 200);
+      assert.equal(
+        postOk.headers.get("access-control-allow-origin"),
+        "https://app.example.com"
+      );
+      const payload = (await postOk.json()) as { rows: RowData[] };
+      assert.deepEqual(payload.rows, [
+        { id: 1, org_id: 100, name: "Alice" },
+        { id: 2, org_id: 100, name: "Bob" },
+      ]);
+
+      // Unallowed CORS origin gets no `Access-Control-Allow-Origin`
+      const disallowedCors = await fetch(
+        `${queryOnlyServer.url}/v1/query?sql=${encodeURIComponent("SELECT id, org_id FROM users")}&format=rows`,
+        { headers: { Origin: "https://evil.example.com" } }
+      );
+      assert.equal(disallowedCors.status, 200);
+      assert.equal(
+        disallowedCors.headers.get("access-control-allow-origin"),
+        null
+      );
+
+      // Misspelled transform key (`andwhere`) fails closed with 500
+      const misspelledRes = await fetch(`${queryOnlyServer.url}/v1/query`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sql: "SELECT id FROM users",
+          format: "rows",
+          mode: "misspelled",
+        }),
+      });
+      assert.equal(misspelledRes.status, 500);
+
+      // Thrown hook exception fails closed with 500 without leaking raw message
+      const thrownRes = await fetch(`${queryOnlyServer.url}/v1/query`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sql: "SELECT id FROM users",
+          format: "rows",
+          mode: "throw",
+        }),
+      });
+      assert.equal(thrownRes.status, 500);
+      const thrownText = await thrownRes.text();
+      assert.ok(!thrownText.includes("supersecret"), thrownText);
+    } finally {
+      console.error = origConsoleError;
+      await queryOnlyServer.stop();
     }
   });
 });

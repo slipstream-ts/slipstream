@@ -10,7 +10,11 @@ import net from "node:net";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { ShapeManager } from "../engine/shape-manager.ts";
-import { BASE_CORS_HEADERS } from "./headers.ts";
+import {
+  BASE_CORS_HEADERS,
+  baseCorsHeaders,
+  parseCorsOrigins,
+} from "./headers.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
@@ -34,6 +38,12 @@ import {
   yieldRawJsonArraySlices,
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
+import {
+  loadElectricAuthFile,
+  normalizeElectricAuth,
+  type ElectricAuthConfig,
+  type NormalizedElectricAuth,
+} from "./auth.ts";
 import {
   createLiveQueryHttpHandler,
   type ElectricLiveQueryAuthFn,
@@ -99,6 +109,9 @@ export interface ElectricServerConfig {
   maxSnapshotWalBufferBytes?: number;
   maxTotalSnapshotWalBufferBytes?: number;
   snapshotWalSpillThresholdBytes?: number;
+  auth?: ElectricAuthConfig;
+  authFile?: string;
+  corsOrigin?: string | readonly string[];
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
   authorizeQuery?: ElectricLiveQueryAuthFn;
   authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"];
@@ -138,6 +151,12 @@ class RequestTimeoutError extends Error {
 export async function startElectricServer(
   config: ElectricServerConfig
 ): Promise<RunningElectricServer> {
+  const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
+    ? normalizeElectricAuth(config.auth)
+    : config.authFile
+      ? await loadElectricAuthFile(config.authFile)
+      : undefined;
+
   const store =
     config.store ??
     new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
@@ -344,6 +363,23 @@ export async function startElectricServer(
     });
   }
 
+  const hasShapeAuthPolicy = Boolean(
+    resolvedAuth?.shape || config.authorizeRequest
+  );
+  const hasQueryAuthPolicy = Boolean(
+    config.authorizeQuery || resolvedAuth?.query
+  );
+
+  // Fail closed across endpoints so neither `/v1/shape` nor `/v1/query` acts as an
+  // unauthenticated bypass when only the other endpoint's policy was configured.
+  const effectiveShapeAuth: NormalizedElectricAuth | undefined =
+    !hasShapeAuthPolicy && hasQueryAuthPolicy
+      ? {
+          ...resolvedAuth,
+          shape: () => false,
+        }
+      : resolvedAuth;
+
   const handlerOptions: ElectricHttpHandlerOptions = {
     shapeManager,
     defaultPageSize: config.defaultPageSize,
@@ -356,6 +392,8 @@ export async function startElectricServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isHealthy: () => replicationConnected,
+    auth: effectiveShapeAuth,
+    corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
   };
 
@@ -373,8 +411,14 @@ export async function startElectricServer(
     allowQueryDeletion: config.allowShapeDeletion,
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
-    authorizeQuery: config.authorizeQuery,
-    authorizeDeleteQuery: config.authorizeDeleteQuery,
+    corsOrigin: config.corsOrigin,
+    onRequest: resolvedAuth?.onRequest,
+    authorizeQuery:
+      config.authorizeQuery ??
+      resolvedAuth?.query ??
+      (hasShapeAuthPolicy ? () => false : undefined),
+    authorizeDeleteQuery:
+      config.authorizeDeleteQuery ?? resolvedAuth?.onDeleteQuery,
   });
 
   const handler = async (request: Request): Promise<Response> => {
@@ -423,7 +467,17 @@ export async function startElectricServer(
 
   const gzipAsync = promisify(zlib.gzip);
   const utf8BodyDecoder = new TextDecoder();
+  const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
   let defaultOrigin = `${scheme}://${hostname}:${requestedPort}`;
+  const corsHeadersFor = (
+    req: HttpNodeRequest
+  ): Readonly<Record<string, string>> =>
+    allowedCorsOrigins
+      ? baseCorsHeaders(
+          headerToSingleString(req.headers.origin) ?? null,
+          allowedCorsOrigins
+        )
+      : BASE_CORS_HEADERS;
 
   const keepAliveTimeoutMs = config.keepAliveTimeoutMs ?? 65_000;
   const headersTimeoutMs = config.headersTimeoutMs ?? 66_000;
@@ -501,7 +555,7 @@ export async function startElectricServer(
         // with backoff; HTTP/1.1 closes the connection while HTTP/2 omits forbidden headers.
         const body = '{"message":"Server is shutting down, retry shortly"}';
         const headers: Record<string, string> = {
-          ...BASE_CORS_HEADERS,
+          ...corsHeadersFor(req),
           "retry-after": "1",
           "cache-control": "no-store",
           "content-type": "application/json; charset=utf-8",
@@ -523,18 +577,18 @@ export async function startElectricServer(
 
       // Zero-allocation fast paths for CORS preflight & health probes
       if (method === "OPTIONS") {
-        res.writeHead(204, BASE_CORS_HEADERS);
+        res.writeHead(204, corsHeadersFor(req));
         res.end();
         return;
       }
-      if (isHealthProbe) {
+      if (!resolvedAuth?.onRequest && isHealthProbe) {
         const body = draining
           ? '{"status":"draining"}'
           : replicationConnected
             ? '{"status":"active"}'
             : '{"status":"starting"}';
         const headers: Record<string, string> = {
-          ...BASE_CORS_HEADERS,
+          ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(body.length),
         };
@@ -566,7 +620,7 @@ export async function startElectricServer(
       if (!parsedUrl) {
         const body = '{"message":"Invalid request target or Host header"}';
         res.writeHead(400, {
-          ...BASE_CORS_HEADERS,
+          ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(body.length),
         });
@@ -636,39 +690,36 @@ export async function startElectricServer(
       };
 
       let lazyWebReq: Request | null = null;
-      const toWebRequest = (): Request => {
-        if (!lazyWebReq) {
-          const headersInit = new Headers();
-          for (const [k, v] of Object.entries(req.headers)) {
-            // Skip HTTP/2 pseudo-headers (`:method`, `:path`, `:scheme`, `:authority`)
-            if (k.startsWith(":")) continue;
-            if (Array.isArray(v)) {
-              for (const item of v) headersInit.append(k, item);
-            } else if (v !== undefined) {
-              headersInit.set(k, v);
-            }
+      const buildWebRequest = (): Request => {
+        const headersInit = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          // Skip HTTP/2 pseudo-headers (`:method`, `:path`, `:scheme`, `:authority`)
+          if (k.startsWith(":")) continue;
+          if (Array.isArray(v)) {
+            for (const item of v) headersInit.append(k, item);
+          } else if (v !== undefined) {
+            headersInit.set(k, v);
           }
-          if (authorityHeader && !headersInit.has("host")) {
-            headersInit.set("host", authorityHeader);
-          }
-          lazyWebReq = new Request(parsedUrl.href, {
-            method,
-            headers: headersInit,
-            body:
-              cachedBodyBuf && cachedBodyBuf.byteLength > 0
-                ? new Uint8Array(cachedBodyBuf)
-                : undefined,
-            signal: getSignal(),
-          });
         }
-        return lazyWebReq;
+        if (authorityHeader && !headersInit.has("host")) {
+          headersInit.set("host", authorityHeader);
+        }
+        return new Request(parsedUrl.href, {
+          method,
+          headers: headersInit,
+          body:
+            cachedBodyBuf && cachedBodyBuf.byteLength > 0
+              ? new Uint8Array(cachedBodyBuf)
+              : undefined,
+          signal: getSignal(),
+        });
       };
 
       if (parsedUrl.pathname === "/v1/query") {
         if (method !== "GET" && method !== "HEAD" && method !== "DELETE") {
           await readBodyBuffer();
         }
-        const liveRes = await liveQueryHandler(toWebRequest());
+        const liveRes = await liveQueryHandler(buildWebRequest());
         await sendCustomWebResponse(
           req,
           res,
@@ -680,9 +731,9 @@ export async function startElectricServer(
         return;
       }
 
-      // Pre-read POST body before invoking `authorizeRequest` so `toWebRequest()` stays synchronous
+      // Pre-read POST body before invoking auth / `authorizeRequest` hooks so `toWebRequest()` stays synchronous
       if (
-        config.authorizeRequest &&
+        (config.authorizeRequest || effectiveShapeAuth) &&
         method !== "GET" &&
         method !== "HEAD" &&
         method !== "DELETE"
@@ -708,7 +759,15 @@ export async function startElectricServer(
           return utf8BodyDecoder.decode(buf);
         },
         getSignal,
-        toWebRequest,
+        toWebRequest() {
+          if (cachedBodyBuf && cachedBodyBuf.byteLength > 0) {
+            return buildWebRequest();
+          }
+          if (!lazyWebReq) {
+            lazyWebReq = buildWebRequest();
+          }
+          return lazyWebReq;
+        },
       });
 
       if (isH2) {
@@ -791,7 +850,7 @@ export async function startElectricServer(
         if (!res.headersSent) {
           const payload = '{"error":"Payload too large"}';
           const headers: Record<string, string> = {
-            ...BASE_CORS_HEADERS,
+            ...corsHeadersFor(req),
             "content-type": "application/json; charset=utf-8",
             "content-length": String(payload.length),
           };
@@ -819,7 +878,7 @@ export async function startElectricServer(
         if (!res.headersSent) {
           const payload = '{"message":"Request timeout"}';
           const headers: Record<string, string> = {
-            ...BASE_CORS_HEADERS,
+            ...corsHeadersFor(req),
             "content-type": "application/json; charset=utf-8",
             "content-length": String(payload.length),
           };
@@ -850,7 +909,7 @@ export async function startElectricServer(
           message: err instanceof Error ? err.message : "Internal Server Error",
         });
         res.writeHead(500, {
-          ...BASE_CORS_HEADERS,
+          ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(Buffer.byteLength(msg)),
         });
@@ -1723,6 +1782,15 @@ async function sendCustomWebResponse(
   res.end(rawBuf);
 }
 
+function addVaryAcceptEncoding(headers: Record<string, string>): void {
+  const existing = headers["vary"];
+  if (!existing) {
+    headers["vary"] = "Accept-Encoding";
+  } else if (!/\baccept-encoding\b/i.test(existing)) {
+    headers["vary"] = `${existing}, Accept-Encoding`;
+  }
+}
+
 async function sendBufferedText(
   req: HttpNodeRequest,
   res: CompatServerResponse,
@@ -1737,7 +1805,7 @@ async function sendBufferedText(
   const rawBuf = Buffer.from(text, "utf8");
   const contentType = headers["content-type"] ?? "";
   if (status === 200 && contentType.includes("application/json")) {
-    headers["vary"] = mergeVaryValue(headers["vary"], "Accept-Encoding");
+    addVaryAcceptEncoding(headers);
     const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
     if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
       const compressed = await gzipAsyncFn(rawBuf, { level: 4 });
@@ -1800,7 +1868,7 @@ async function streamLargeRawJsonArray(
   trailingJson: string | null,
   useGzip: boolean
 ): Promise<void> {
-  headers["vary"] = mergeVaryValue(headers["vary"], "Accept-Encoding");
+  addVaryAcceptEncoding(headers);
   if (useGzip) {
     headers["content-encoding"] = "gzip";
   }
