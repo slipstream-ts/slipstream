@@ -79,17 +79,17 @@ export function HeroSyncStage() {
       // 2. Your Backend -> Postgres
       schedule(() => {
         setPhase("to_pg");
-      }, 420);
+      }, 650);
 
       // 3. Postgres -> electric-ts
       schedule(() => {
         setPhase("to_electric");
-      }, 840);
+      }, 1300);
 
       // 4. electric-ts -> other client (blue sync arrow flows down)
       schedule(() => {
         setPhase("to_peer");
-      }, 1240);
+      }, 1950);
 
       // 5. Other client receives update with blue highlight
       schedule(() => {
@@ -97,7 +97,7 @@ export function HeroSyncStage() {
         setSource((prev) =>
           prev.map((t) => (t.flash ? { ...t, flash: undefined } : t))
         );
-      }, 1520);
+      }, 2400);
 
       // 6. Settle cleanly
       schedule(() => {
@@ -105,7 +105,7 @@ export function HeroSyncStage() {
           prev.map((t) => (t.flash ? { ...t, flash: undefined } : t))
         );
         setPhase("idle");
-      }, 2250);
+      }, 3300);
     },
     []
   );
@@ -186,7 +186,7 @@ export function HeroSyncStage() {
 
   useEffect(() => {
     const initial = window.setTimeout(runAutoInteraction, 1500);
-    const interval = window.setInterval(runAutoInteraction, 4800);
+    const interval = window.setInterval(runAutoInteraction, 5800);
     return () => {
       window.clearTimeout(initial);
       window.clearInterval(interval);
@@ -197,47 +197,20 @@ export function HeroSyncStage() {
     phase === "to_peer" ? 0.55 : phase === "to_electric" ? 0.4 : 0;
 
   const renderInnerArrow = (active: boolean, color: string) => (
-    <div className="flex items-center justify-center">
-      {/* Desktop horizontal arrow */}
-      <svg
-        viewBox="0 0 28 20"
-        className="hidden h-5 w-7 sm:block"
-        aria-hidden="true"
-      >
-        <line
-          x1="1"
-          y1="10"
-          x2="21"
-          y2="10"
-          stroke={active ? color : "rgba(255,255,255,0.22)"}
-          strokeWidth={active ? "2" : "1.2"}
-          strokeDasharray="4 4"
-          className={active ? "animate-dash-flow" : undefined}
-        />
-        <polygon
-          points="26,10 19,6.5 19,13.5"
-          fill={active ? color : "rgba(255,255,255,0.38)"}
-        />
-      </svg>
-
-      {/* Mobile vertical arrow */}
-      <svg
-        viewBox="0 0 20 20"
-        className="h-5 w-5 sm:hidden"
-        aria-hidden="true"
-      >
+    <div className="flex h-6 items-center justify-center">
+      <svg viewBox="0 0 20 24" className="h-6 w-5" aria-hidden="true">
         <line
           x1="10"
           y1="1"
           x2="10"
-          y2="14"
+          y2="18"
           stroke={active ? color : "rgba(255,255,255,0.22)"}
           strokeWidth={active ? "2" : "1.2"}
           strokeDasharray="4 4"
           className={active ? "animate-dash-flow" : undefined}
         />
         <polygon
-          points="10,19 6.5,13 13.5,13"
+          points="10,23 6.5,17 13.5,17"
           fill={active ? color : "rgba(255,255,255,0.38)"}
         />
       </svg>
@@ -245,138 +218,124 @@ export function HeroSyncStage() {
   );
 
   const renderUnifiedServerBox = () => {
-    const backendActive = phase === "to_api" || phase === "to_pg";
-    const pgGreen = phase === "to_pg";
-    const pgBlue = phase === "to_electric";
-    const electricActive = phase === "to_electric" || phase === "to_peer";
+    const backendActive = phase === "to_api";
+    const pgActive = phase === "to_pg";
+    const electricActive = phase === "to_electric";
+    const serverBoxActive = backendActive || pgActive || electricActive;
 
     return (
       <div
-        className={`border bg-[#080c12]/95 px-4 py-3.5 transition-colors duration-200 ${
-          electricActive
-            ? "border-[#5ea0ff]"
-            : backendActive || pgGreen
-              ? "border-[#c4f86b]/80"
-              : "border-white/25"
+        className={`flex h-[186px] flex-col justify-between border bg-[#080c12]/95 px-4 py-3 transition-colors duration-200 ${
+          serverBoxActive ? "border-[#5ea0ff]" : "border-white/25"
         }`}
       >
-        <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_40px_1fr_40px_1fr] sm:gap-0">
-          {/* 1. Your Backend */}
-          <div className="flex min-w-0 items-center justify-center gap-2.5">
-            <div
-              className={`flex h-7 w-7 shrink-0 items-center justify-center border bg-[#040507] transition-colors ${
-                backendActive ? "border-[#c4f86b]/80" : "border-white/20"
-              }`}
+        {/* 1. Your Backend */}
+        <div className="flex items-center justify-center gap-2.5">
+          <div
+            className={`flex h-7 w-7 shrink-0 items-center justify-center border bg-[#040507] transition-colors ${
+              backendActive ? "border-[#5ea0ff]" : "border-white/20"
+            }`}
+          >
+            <svg
+              viewBox="0 0 12 12"
+              className="h-5 w-5"
+              shapeRendering="crispEdges"
+              aria-hidden="true"
             >
-              <svg
-                viewBox="0 0 12 12"
-                className="h-5 w-5"
-                shapeRendering="crispEdges"
-                aria-hidden="true"
-              >
-                {/* Pixel stacked server rack */}
-                <rect x="1" y="1" width="10" height="4" fill={backendActive ? "#c4f86b" : "#a1a1aa"} />
-                <rect x="2" y="2" width="8" height="2" fill="#090d14" />
-                <rect x="3" y="2" width="1" height="2" fill="#c4f86b" />
-                <rect x="6" y="3" width="3" height="1" fill={backendActive ? "#c4f86b" : "#71717a"} />
+              {/* Pixel stacked server rack */}
+              <rect x="1" y="1" width="10" height="4" fill={backendActive ? "#5ea0ff" : "#a1a1aa"} />
+              <rect x="2" y="2" width="8" height="2" fill="#090d14" />
+              <rect x="3" y="2" width="1" height="2" fill="#5ea0ff" />
+              <rect x="6" y="3" width="3" height="1" fill={backendActive ? "#5ea0ff" : "#71717a"} />
 
-                <rect x="1" y="7" width="10" height="4" fill={backendActive ? "#c4f86b" : "#a1a1aa"} />
-                <rect x="2" y="8" width="8" height="2" fill="#090d14" />
-                <rect x="3" y="8" width="1" height="2" fill="#c4f86b" />
-                <rect x="6" y="9" width="3" height="1" fill={backendActive ? "#c4f86b" : "#71717a"} />
-              </svg>
-            </div>
-            <div
-              className={`truncate text-xs font-medium transition-colors ${
-                backendActive ? "text-[#c4f86b]" : "text-white"
-              }`}
+              <rect x="1" y="7" width="10" height="4" fill={backendActive ? "#5ea0ff" : "#a1a1aa"} />
+              <rect x="2" y="8" width="8" height="2" fill="#090d14" />
+              <rect x="3" y="8" width="1" height="2" fill="#5ea0ff" />
+              <rect x="6" y="9" width="3" height="1" fill={backendActive ? "#5ea0ff" : "#71717a"} />
+            </svg>
+          </div>
+          <div
+            className={`truncate text-xs font-medium transition-colors ${
+              backendActive ? "text-[#7fb2ff]" : "text-white"
+            }`}
+          >
+            Your Backend
+          </div>
+        </div>
+
+        {renderInnerArrow(phase === "to_pg", "#5ea0ff")}
+
+        {/* 2. Postgres */}
+        <div className="flex items-center justify-center gap-2.5">
+          <div
+            className={`flex h-7 w-7 shrink-0 items-center justify-center border bg-[#040507] transition-colors ${
+              pgActive ? "border-[#5ea0ff]" : "border-white/20"
+            }`}
+          >
+            <svg
+              viewBox="0 0 12 12"
+              className="h-5 w-5"
+              shapeRendering="crispEdges"
+              aria-hidden="true"
             >
-              Your Backend
+              {/* Pixel database cylinder */}
+              <rect x="3" y="1" width="6" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="2" y="2" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="3" y="2" width="6" height="1" fill="#1e3a5f" />
+              <rect x="9" y="2" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="2" y="3" width="8" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="2" y="4" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="3" y="4" width="6" height="1" fill="#0f233d" />
+              <rect x="9" y="4" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="2" y="5" width="8" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="2" y="6" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="3" y="6" width="6" height="1" fill="#0f233d" />
+              <rect x="9" y="6" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="2" y="7" width="8" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="2" y="8" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="3" y="8" width="6" height="1" fill="#0f233d" />
+              <rect x="9" y="8" width="1" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="2" y="9" width="8" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+              <rect x="3" y="10" width="6" height="1" fill={pgActive ? "#7fb2ff" : "#5ea0ff"} />
+            </svg>
+          </div>
+          <div
+            className={`truncate text-xs font-medium transition-colors ${
+              pgActive ? "text-[#7fb2ff]" : "text-white"
+            }`}
+          >
+            Postgres
+          </div>
+        </div>
+
+        {renderInnerArrow(phase === "to_electric", "#5ea0ff")}
+
+        {/* 3. electric-ts */}
+        <div className="flex items-center justify-center gap-2.5">
+          <div
+            className={`relative h-7 w-7 shrink-0 overflow-hidden rounded-full border transition-colors ${
+              electricActive ? "border-[#5ea0ff]" : "border-white/20"
+            }`}
+          >
+            <DitherCanvas
+              variant="orbital"
+              fgColor="#1f69eb"
+              bgColor="#040507"
+              pixelSize={2}
+              speed={1.15}
+              pulseBoost={pulseBoost}
+            />
+            <div className="absolute inset-0 flex items-center justify-center">
+              <span className="h-1.5 w-1.5 rounded-full bg-white" />
             </div>
           </div>
 
-          {renderInnerArrow(phase === "to_pg", "#c4f86b")}
-
-          {/* 2. Postgres */}
-          <div className="flex min-w-0 items-center justify-center gap-2.5">
-            <div
-              className={`flex h-7 w-7 shrink-0 items-center justify-center border bg-[#040507] transition-colors ${
-                pgGreen
-                  ? "border-[#c4f86b]/80"
-                  : pgBlue
-                    ? "border-[#5ea0ff]"
-                    : "border-white/20"
-              }`}
-            >
-              <svg
-                viewBox="0 0 12 12"
-                className="h-5 w-5"
-                shapeRendering="crispEdges"
-                aria-hidden="true"
-              >
-                {/* Pixel database cylinder */}
-                <rect x="3" y="1" width="6" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="2" y="2" width="1" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="3" y="2" width="6" height="1" fill="#1e3a5f" />
-                <rect x="9" y="2" width="1" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="2" y="3" width="8" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="2" y="4" width="1" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="3" y="4" width="6" height="1" fill="#0f233d" />
-                <rect x="9" y="4" width="1" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="2" y="5" width="8" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="2" y="6" width="1" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="3" y="6" width="6" height="1" fill="#0f233d" />
-                <rect x="9" y="6" width="1" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="2" y="7" width="8" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="2" y="8" width="1" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="3" y="8" width="6" height="1" fill="#0f233d" />
-                <rect x="9" y="8" width="1" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="2" y="9" width="8" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-                <rect x="3" y="10" width="6" height="1" fill={pgGreen ? "#c4f86b" : pgBlue ? "#67e8f9" : "#5ea0ff"} />
-              </svg>
-            </div>
-            <div
-              className={`truncate text-xs font-medium transition-colors ${
-                pgGreen
-                  ? "text-[#c4f86b]"
-                  : pgBlue
-                    ? "text-[#7fb2ff]"
-                    : "text-white"
-              }`}
-            >
-              Postgres
-            </div>
-          </div>
-
-          {renderInnerArrow(phase === "to_electric", "#5ea0ff")}
-
-          {/* 3. electric-ts */}
-          <div className="flex min-w-0 items-center justify-center gap-2.5">
-            <div
-              className={`relative h-7 w-7 shrink-0 overflow-hidden rounded-full border transition-colors ${
-                electricActive ? "border-[#5ea0ff]" : "border-white/20"
-              }`}
-            >
-              <DitherCanvas
-                variant="orbital"
-                fgColor="#1f69eb"
-                bgColor="#040507"
-                pixelSize={2}
-                speed={1.15}
-                pulseBoost={pulseBoost}
-              />
-              <div className="absolute inset-0 flex items-center justify-center">
-                <span className="h-1.5 w-1.5 rounded-full bg-white" />
-              </div>
-            </div>
-
-            <div
-              className={`truncate text-xs font-medium transition-colors ${
-                electricActive ? "text-[#7fb2ff]" : "text-white"
-              }`}
-            >
-              electric-ts
-            </div>
+          <div
+            className={`truncate text-xs font-medium transition-colors ${
+              electricActive ? "text-[#7fb2ff]" : "text-white"
+            }`}
+          >
+            electric-ts
           </div>
         </div>
       </div>
@@ -391,39 +350,27 @@ export function HeroSyncStage() {
     setDraft: (v: string) => void
   ) => {
     const isWriting =
-      (phase === "to_api" || phase === "to_pg") && writer === id;
+      (clicking?.client === id) || (phase === "to_api" && writer === id);
     const isReceiving = phase === "to_peer" && writer !== id;
 
     return (
       <div
         className={`flex flex-col border bg-[#090d14]/95 transition-colors duration-200 ${
-          isWriting
-            ? "border-[#c4f86b]"
-            : isReceiving
-              ? "border-[#5ea0ff]"
-              : "border-white/20"
+          isWriting || isReceiving ? "border-[#5ea0ff]" : "border-white/20"
         }`}
       >
         <div className="flex items-center justify-between border-b border-white/10 px-3.5 py-2.5">
           <div className="flex items-center gap-2 text-xs font-medium text-white">
             <span
               className={`inline-block h-2 w-2 rounded-full ${
-                isWriting
-                  ? "bg-[#c4f86b]"
-                  : isReceiving
-                    ? "bg-[#5ea0ff]"
-                    : "bg-emerald-400"
+                isWriting || isReceiving ? "bg-[#5ea0ff]" : "bg-emerald-400"
               }`}
             />
             <span>{name}</span>
           </div>
           <span
             className={`text-[11px] ${
-              isWriting
-                ? "text-[#c4f86b]"
-                : isReceiving
-                  ? "text-[#7fb2ff]"
-                  : "text-zinc-500"
+              isWriting || isReceiving ? "text-[#7fb2ff]" : "text-zinc-500"
             }`}
           >
             {isWriting ? "Instant" : isReceiving ? "Updated!" : "Synced"}
@@ -448,7 +395,7 @@ export function HeroSyncStage() {
             type="submit"
             className={`relative border-l border-white/10 px-3 text-xs font-medium transition-colors cursor-pointer ${
               clicking?.client === id && clicking.kind === "add"
-                ? "bg-[#c4f86b] text-black"
+                ? "bg-[#1f69eb] text-white"
                 : "text-zinc-300 hover:bg-[#1f69eb] hover:text-white"
             }`}
           >
@@ -458,7 +405,7 @@ export function HeroSyncStage() {
                 className="pointer-events-none absolute -right-1 -bottom-2 z-20 flex items-center"
                 aria-hidden="true"
               >
-                <span className="absolute -top-1 -left-1 h-4 w-4 animate-ping rounded-full bg-[#c4f86b]/70" />
+                <span className="absolute -top-1 -left-1 h-4 w-4 animate-ping rounded-full bg-[#5ea0ff]/75" />
                 <svg
                   width="14"
                   height="14"
@@ -468,7 +415,7 @@ export function HeroSyncStage() {
                 >
                   <path
                     d="M3 1.5L13 8.2L8.4 9.1L6.2 13.8L3 1.5Z"
-                    fill="#c4f86b"
+                    fill="#5ea0ff"
                     stroke="#040507"
                     strokeWidth="1.2"
                   />
@@ -495,12 +442,10 @@ export function HeroSyncStage() {
                   key={item.id}
                   className={`group relative flex items-center justify-between gap-2 px-2 py-2 transition-all duration-150 ${
                     isBeingClicked
-                      ? "scale-[0.985] bg-[#c4f86b]/20 ring-1 ring-[#c4f86b]/70"
-                      : item.flash === "local"
-                        ? "bg-[#c4f86b]/15 ring-1 ring-[#c4f86b]/50"
-                        : item.flash === "remote"
-                          ? "bg-[#1f69eb]/25 ring-1 ring-[#5ea0ff]/70"
-                          : "hover:bg-white/[0.03]"
+                      ? "scale-[0.985] bg-[#1f69eb]/25 ring-1 ring-[#5ea0ff]/80"
+                      : item.flash === "local" || item.flash === "remote"
+                        ? "bg-[#1f69eb]/25 ring-1 ring-[#5ea0ff]/70"
+                        : "hover:bg-white/[0.03]"
                   }`}
                 >
                   <button
@@ -511,7 +456,7 @@ export function HeroSyncStage() {
                     <span
                       className={`relative flex h-4 w-4 shrink-0 items-center justify-center border text-[10px] ${
                         isBeingClicked
-                          ? "border-[#c4f86b] bg-[#c4f86b]/25 text-[#c4f86b]"
+                          ? "border-[#5ea0ff] bg-[#1f69eb]/35 text-[#7fb2ff]"
                           : item.done
                             ? "border-[#1f69eb] bg-[#1f69eb] text-white"
                             : "border-zinc-500"
@@ -523,7 +468,7 @@ export function HeroSyncStage() {
                           className="pointer-events-none absolute top-1 left-1 z-20"
                           aria-hidden="true"
                         >
-                          <span className="absolute -top-2 -left-2 h-5 w-5 animate-ping rounded-full bg-[#c4f86b]/75" />
+                          <span className="absolute -top-2 -left-2 h-5 w-5 animate-ping rounded-full bg-[#5ea0ff]/75" />
                           <svg
                             width="15"
                             height="15"
@@ -533,7 +478,7 @@ export function HeroSyncStage() {
                           >
                             <path
                               d="M3 1.5L13 8.2L8.4 9.1L6.2 13.8L3 1.5Z"
-                              fill="#c4f86b"
+                              fill="#5ea0ff"
                               stroke="#040507"
                               strokeWidth="1.2"
                             />
@@ -658,119 +603,136 @@ export function HeroSyncStage() {
             </span>
           </div>
 
-          {/* DESKTOP (sm+): Unified server box on top, single clean forked connector to side-by-side devices */}
+          {/* DESKTOP (sm+): Narrow stacked server box in center; outer green arrows UP into Your Backend, bottom blue arrows DOWN from electric-ts */}
           <div className="hidden sm:block">
-            {renderUnifiedServerBox()}
+            <div className="relative h-[222px] w-full">
+              {/* Outer write arrows (UP from clients -> left/right of Your Backend) + bottom sync arrows (DOWN from electric-ts -> clients) */}
+              <svg
+                viewBox="0 0 600 222"
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 h-full w-full"
+                aria-hidden="true"
+              >
+                {/* Left outer write path: Alec -> up -> right into Your Backend */}
+                <path
+                  d="M72,222 L72,28 L161,28"
+                  fill="none"
+                  stroke={
+                    phase === "to_api" && writer === "a"
+                      ? "#5ea0ff"
+                      : "rgba(255,255,255,0.2)"
+                  }
+                  strokeWidth={
+                    phase === "to_api" && writer === "a" ? "2" : "1.2"
+                  }
+                  strokeDasharray="4 4"
+                  className={
+                    phase === "to_api" && writer === "a"
+                      ? "animate-dash-flow"
+                      : undefined
+                  }
+                />
+                <polygon
+                  points="167,28 159,24 159,32"
+                  fill={
+                    phase === "to_api" && writer === "a"
+                      ? "#5ea0ff"
+                      : "rgba(255,255,255,0.32)"
+                  }
+                />
 
-            <div className="grid grid-cols-2 gap-4">
-              {/* Straight vertical connector: Alec <-> Server box */}
-              <div className="flex h-12 items-center justify-center">
-                <svg
-                  viewBox="0 0 24 48"
-                  className="h-full w-6"
-                  aria-hidden="true"
-                >
-                  <line
-                    x1="12"
-                    y1="7"
-                    x2="12"
-                    y2="41"
-                    stroke={
-                      phase === "to_api" && writer === "a"
-                        ? "#c4f86b"
-                        : phase === "to_peer" && writer === "b"
-                          ? "#5ea0ff"
-                          : "rgba(255,255,255,0.2)"
-                    }
-                    strokeWidth={
-                      (phase === "to_api" && writer === "a") ||
-                      (phase === "to_peer" && writer === "b")
-                        ? "2"
-                        : "1.2"
-                    }
-                    strokeDasharray="4 4"
-                    className={
-                      phase === "to_api" && writer === "a"
-                        ? "animate-dash-flow-reverse"
-                        : phase === "to_peer" && writer === "b"
-                          ? "animate-dash-flow"
-                          : undefined
-                    }
-                  />
-                  {/* Top arrowhead (write up) */}
-                  <polygon
-                    points="12,1 8.5,7 15.5,7"
-                    fill={
-                      phase === "to_api" && writer === "a"
-                        ? "#c4f86b"
-                        : "rgba(255,255,255,0.28)"
-                    }
-                  />
-                  {/* Bottom arrowhead (sync down) */}
-                  <polygon
-                    points="12,47 8.5,41 15.5,41"
-                    fill={
-                      phase === "to_peer" && writer === "b"
-                        ? "#5ea0ff"
-                        : "rgba(255,255,255,0.28)"
-                    }
-                  />
-                </svg>
-              </div>
+                {/* Right outer write path: Sam -> up -> left into Your Backend */}
+                <path
+                  d="M528,222 L528,28 L439,28"
+                  fill="none"
+                  stroke={
+                    phase === "to_api" && writer === "b"
+                      ? "#5ea0ff"
+                      : "rgba(255,255,255,0.2)"
+                  }
+                  strokeWidth={
+                    phase === "to_api" && writer === "b" ? "2" : "1.2"
+                  }
+                  strokeDasharray="4 4"
+                  className={
+                    phase === "to_api" && writer === "b"
+                      ? "animate-dash-flow"
+                      : undefined
+                  }
+                />
+                <polygon
+                  points="433,28 441,24 441,32"
+                  fill={
+                    phase === "to_api" && writer === "b"
+                      ? "#5ea0ff"
+                      : "rgba(255,255,255,0.32)"
+                  }
+                />
 
-              {/* Straight vertical connector: Sam <-> Server box */}
-              <div className="flex h-12 items-center justify-center">
-                <svg
-                  viewBox="0 0 24 48"
-                  className="h-full w-6"
-                  aria-hidden="true"
-                >
-                  <line
-                    x1="12"
-                    y1="7"
-                    x2="12"
-                    y2="41"
-                    stroke={
-                      phase === "to_api" && writer === "b"
-                        ? "#c4f86b"
-                        : phase === "to_peer" && writer === "a"
-                          ? "#5ea0ff"
-                          : "rgba(255,255,255,0.2)"
-                    }
-                    strokeWidth={
-                      (phase === "to_api" && writer === "b") ||
-                      (phase === "to_peer" && writer === "a")
-                        ? "2"
-                        : "1.2"
-                    }
-                    strokeDasharray="4 4"
-                    className={
-                      phase === "to_api" && writer === "b"
-                        ? "animate-dash-flow-reverse"
-                        : phase === "to_peer" && writer === "a"
-                          ? "animate-dash-flow"
-                          : undefined
-                    }
-                  />
-                  {/* Top arrowhead (write up) */}
-                  <polygon
-                    points="12,1 8.5,7 15.5,7"
-                    fill={
-                      phase === "to_api" && writer === "b"
-                        ? "#c4f86b"
-                        : "rgba(255,255,255,0.28)"
-                    }
-                  />
-                  {/* Bottom arrowhead (sync down) */}
-                  <polygon
-                    points="12,47 8.5,41 15.5,41"
-                    fill={
-                      phase === "to_peer" && writer === "a"
-                        ? "#5ea0ff"
-                        : "rgba(255,255,255,0.28)"
-                    }
-                  />
-                </svg>
+                {/* Bottom-left sync arrow: electric-ts -> straight down into Alec */}
+                <line
+                  x1="228"
+                  y1="186"
+                  x2="228"
+                  y2="215"
+                  stroke={
+                    phase === "to_peer" && writer === "b"
+                      ? "#5ea0ff"
+                      : "rgba(255,255,255,0.2)"
+                  }
+                  strokeWidth={
+                    phase === "to_peer" && writer === "b" ? "2" : "1.2"
+                  }
+                  strokeDasharray="4 4"
+                  className={
+                    phase === "to_peer" && writer === "b"
+                      ? "animate-dash-flow"
+                      : undefined
+                  }
+                />
+                <polygon
+                  points="228,221 224,214 232,214"
+                  fill={
+                    phase === "to_peer" && writer === "b"
+                      ? "#5ea0ff"
+                      : "rgba(255,255,255,0.32)"
+                  }
+                />
+
+                {/* Bottom-right sync arrow: electric-ts -> straight down into Sam */}
+                <line
+                  x1="372"
+                  y1="186"
+                  x2="372"
+                  y2="215"
+                  stroke={
+                    phase === "to_peer" && writer === "a"
+                      ? "#5ea0ff"
+                      : "rgba(255,255,255,0.2)"
+                  }
+                  strokeWidth={
+                    phase === "to_peer" && writer === "a" ? "2" : "1.2"
+                  }
+                  strokeDasharray="4 4"
+                  className={
+                    phase === "to_peer" && writer === "a"
+                      ? "animate-dash-flow"
+                      : undefined
+                  }
+                />
+                <polygon
+                  points="372,221 368,214 376,214"
+                  fill={
+                    phase === "to_peer" && writer === "a"
+                      ? "#5ea0ff"
+                      : "rgba(255,255,255,0.32)"
+                  }
+                />
+              </svg>
+
+              {/* Centered narrow stacked server box (44% width -> x=168..432) */}
+              <div className="relative z-10 mx-auto w-[44%]">
+                {renderUnifiedServerBox()}
               </div>
             </div>
 
