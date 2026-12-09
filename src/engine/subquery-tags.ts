@@ -91,13 +91,17 @@ function extractTagColumns(expr: WhereAst): {
     const cols = unwrapped.elements.map((el) => {
       const u = el.kind === "cast" ? el.expr : el;
       if (u.kind !== "column") {
-        throw new Error("Subquery tuple elements must be column references");
+        throw new ShapeValidationError(
+          "where",
+          "Subquery tuple elements must be column references"
+        );
       }
       return u.name;
     });
     return { columns: cols, isCompositeTuple: true };
   }
-  throw new Error(
+  throw new ShapeValidationError(
+    "where",
     "Left-hand side of subquery IN (...) must be a column or column tuple"
   );
 }
