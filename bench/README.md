@@ -41,15 +41,53 @@ Long-running load / soak tests with many shapes and clients live in `load.ts` (s
 ```bash
 npm run load                                    # 60s: 200 shapes, 400 clients, 100 tx/s × 3 rows
 npm run load -- --duration 1800 --check         # 30-minute soak; exit 1 on leaks / errors
-npm run load -- --shapes 2000 --clients 1000 --rate 300 --out bench-results/load.json
+npm run load -- --shapes 2000 --clients 1000 --rate 300 --transport sse --out bench-results/load.json
+npm run load -- --target-url http://10.0.0.2:3000 --slot electric_ts_slot_default --transport h2
 ```
 
-Runs electric-ts as a child process with a 20k-row table, attaches `--clients` HTTP clients to
-`WHERE tenant = k` shapes (several clients per shape), and commits `--rate` tx/s of upserts and
-deletes. Reports initial-sync time, delivered changes/s, commit-to-client latency percentiles,
-server RSS over time, protocol anomalies (duplicates, orphan updates/deletes, refetches) and
-whether every client converged to exactly what Postgres holds.
+Runs against either a locally spawned `electric-ts` child process or any external `--target-url`
+(separate 512 MB VM, upstream Elixir Electric, or a CDN URL). Uses an **open-loop multi-connection
+writer pool** (eliminates Coordinated Omission), separates Postgres commit time from commit-to-client
+sync latency, samples Postgres `pg_replication_slots` WAL lag every second, supports `h1`, `h2`,
+and `sse` transports (forwarding `electric-cursor` for CDN collapsing) plus custom `--header` auth
+headers, and checks convergence against Postgres.
 
-`--check` fails on: any client not converging, any anomaly, p99 above `--max-p99-ms` (2000), or
-anonymous memory (`RssAnon`, which excludes SQLite's growing mmap of its database file) growing
-faster than `--max-rss-growth-mb-per-min` (10) over the second half of runs ≥ 2 minutes.
+`--check` fails on: writer errors or throughput shortfall, any client not converging, any protocol
+anomaly, sync p99 above `--max-p99-ms`, WAL lag above `--max-wal-lag-mb` or growing faster than
+`--max-wal-lag-growth-mb-per-min`, peak RSS above `--max-rss-mb`, or anonymous memory (`RssAnon`)
+growing faster than `--max-rss-growth-mb-per-min` over the second half of runs ≥ 2 minutes.
+
+## Find-the-Cliff capacity ceilings (`cliff.ts`, needs Postgres)
+
+Ramps one axis step-by-step until an SLO breaks, outputting a single scalar ceiling for hill-climbing:
+
+```bash
+npm run bench:cliff -- --axis write                     # max sustainable tx/s & rows/s
+npm run bench:cliff -- --axis shapes --max-rss-mb 420   # max active shapes inside 512 MB cap
+npm run bench:cliff -- --axis clients --transport sse   # max concurrent live clients
+npm run bench:cliff -- --axis write --target-url http://127.0.0.1:3002 --label elixir
+```
+
+## Head-to-head 512 MB Parity Shootout vs. Elixir Electric (`parity.ts`)
+
+Runs the identical workload against `electric-ts` and `electricsql/electric:latest` under identical
+`512 MB / 1 vCPU` (swap disabled) Docker cgroup caps:
+
+```bash
+docker compose -f bench/docker-compose.parity.yml up -d --build
+DATABASE_URL="postgresql://postgres:password@127.0.0.1:5432/electric" \
+  npm run bench:parity -- --mode load --out bench-results/parity.json
+DATABASE_URL="postgresql://postgres:password@127.0.0.1:5432/electric" \
+  npm run bench:parity -- --mode cliff --axis write --out bench-results/parity-cliff.json
+docker compose -f bench/docker-compose.parity.yml down -v
+```
+
+## Production Edge-Case & CDN Collapse Evals (`edge-evals.ts`, needs Postgres)
+
+```bash
+npm run bench:edge -- --eval bulk-tx --sizes 10000,50000    # single-tx backfill OOM & WAL drain
+npm run bench:edge -- --eval herd --clients 200             # simultaneous cold-start storm
+npm run bench:edge -- --eval restart --clients 100          # SIGTERM & SIGKILL (0 409s goal)
+npm run bench:edge -- --eval cdn --clients 200              # request collapsing + auth-bypass audit
+npm run bench:edge -- --eval cdn --target-url https://your-cf-domain.example --clients 200
+```
