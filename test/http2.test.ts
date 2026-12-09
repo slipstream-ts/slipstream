@@ -5,7 +5,9 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Transform } from "node:stream";
 import { after, before, describe, it } from "node:test";
+import zlib from "node:zlib";
 import { resolveTlsConfig } from "../src/cli.ts";
 import {
   CHUNK_LAST_OFFSET_HEADER,
@@ -522,6 +524,849 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
         assert.ok(explicit);
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("HTTP/2 + TLS Red-Team Security, Streaming & Graceful Drain", () => {
+    const H2_FORBIDDEN_HEADERS = [
+      "connection",
+      "keep-alive",
+      "transfer-encoding",
+      "upgrade",
+      "proxy-connection",
+    ] as const;
+
+    const assertNoForbiddenH2Headers = (
+      headers: http2.IncomingHttpHeaders,
+      context: string
+    ) => {
+      for (const forbidden of H2_FORBIDDEN_HEADERS) {
+        assert.equal(
+          headers[forbidden],
+          undefined,
+          `${context}: forbidden HTTP/2 header "${forbidden}" must be omitted`
+        );
+      }
+    };
+
+    const bigRel: RelationInfo = { ...todosRel, oid: 4199, table: "big_h2" };
+    const mediumRel: RelationInfo = {
+      ...todosRel,
+      oid: 4198,
+      table: "medium_h2",
+    };
+
+    it("enforces RFC 9113 header hygiene, :authority/Host parsing, 413 limits, UTF-8 BOM, authorizeRequest cookies/SSE, and gzip RST_STREAM over h2c and TLS h2", async () => {
+      for (const mode of ["h2c", "h2"] as const) {
+        const authorizeCalls: string[] = [];
+        let customSseCancelled = false;
+        const server = await startElectricServer({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls:
+            mode === "h2"
+              ? { cert: TEST_TLS_CERT, key: TEST_TLS_KEY }
+              : undefined,
+          requestTimeoutMs: 120,
+          authorizeRequest: (req) => {
+            const url = new URL(req.url);
+            authorizeCalls.push(url.pathname);
+            if (url.searchParams.get("deny") === "cookies-forbidden") {
+              const headers = new Headers({
+                "content-type": "text/plain",
+                connection: "keep-alive",
+                "keep-alive": "timeout=5",
+                "transfer-encoding": "chunked",
+                upgrade: "h2c",
+                "proxy-connection": "keep-alive",
+              });
+              headers.append("set-cookie", "a=1; Path=/");
+              headers.append("set-cookie", "b=2; Path=/");
+              return new Response("denied", { status: 403, headers });
+            }
+            if (url.searchParams.get("deny") === "sse") {
+              const enc = new TextEncoder();
+              const stream = new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(enc.encode("data: auth-sse-event\n\n"));
+                },
+                cancel() {
+                  customSseCancelled = true;
+                },
+              });
+              return new Response(stream, {
+                status: 200,
+                headers: {
+                  "content-type": "text/event-stream; charset=utf-8",
+                  connection: "keep-alive",
+                  "keep-alive": "timeout=5",
+                },
+              });
+            }
+            return null;
+          },
+          snapshotProvider: {
+            async queryTableSnapshot(def) {
+              if (def.table === "medium_h2") {
+                const rows: Record<string, string>[] = [];
+                for (let i = 0; i < 2000; i++) {
+                  rows.push({
+                    id: String(i),
+                    title: `med-${"m".repeat(120)}-${i}`,
+                  });
+                }
+                return { relation: mediumRel, lsn: 300n, rows };
+              }
+              if (def.table === "big_h2") {
+                const rows: Record<string, string>[] = [];
+                for (let i = 0; i < 4000; i++) {
+                  rows.push({
+                    id: String(i),
+                    title: `big-${"x".repeat(300)}-${i}`,
+                  });
+                }
+                return { relation: bigRel, lsn: 300n, rows };
+              }
+              return {
+                relation: todosRel,
+                lsn: 300n,
+                rows: [
+                  { id: "1", title: "Alpha" },
+                  { id: "2", title: "Beta" },
+                ],
+              };
+            },
+          },
+        });
+
+        const session =
+          mode === "h2"
+            ? http2.connect(server.url, {
+                ca: TEST_TLS_CERT,
+                servername: "localhost",
+              })
+            : http2.connect(server.url);
+
+        try {
+          // 1. Authority confusion & malformed :authority / Host
+          for (const target of [
+            "//evil.example/v1/shape?table=todos&offset=-1",
+            "/\\evil.example/v1/shape?table=todos&offset=-1",
+            "///v1/shape?table=todos&offset=-1",
+          ]) {
+            authorizeCalls.length = 0;
+            const res = await h2Request(session, {
+              ":method": "GET",
+              ":path": target,
+            });
+            assert.equal(res.status, 404, `${mode} ${target}`);
+            assertNoForbiddenH2Headers(res.headers, `${mode} 404`);
+            assert.deepEqual(authorizeCalls, []);
+          }
+
+          const badPortAuth = await h2Request(session, {
+            ":method": "GET",
+            ":path": "/v1/shape?table=todos&offset=-1",
+            ":authority": "example.com:99999",
+          });
+          assert.equal(badPortAuth.status, 400);
+          assert.equal(badPortAuth.headers["access-control-allow-origin"], "*");
+          assertNoForbiddenH2Headers(badPortAuth.headers, `${mode} 400 bad port`);
+
+          const mismatchedHost = await h2Request(session, {
+            ":method": "GET",
+            ":path": "/v1/shape?table=todos&offset=-1",
+            ":authority": `127.0.0.1:${server.port}`,
+            host: "evil.example",
+          });
+          assert.equal(mismatchedHost.status, 400);
+          assert.equal(
+            mismatchedHost.headers["access-control-allow-origin"],
+            "*"
+          );
+          assertNoForbiddenH2Headers(
+            mismatchedHost.headers,
+            `${mode} 400 mismatched host`
+          );
+
+          // Node nghttp2 rejects slash-containing `:authority` at the frame layer with
+          // NGHTTP2_PROTOCOL_ERROR; Bun forwards to JS where parseRequestTarget returns 400.
+          authorizeCalls.length = 0;
+          let smuggledRes: {
+            status: number;
+            headers: http2.IncomingHttpHeaders;
+            body: string;
+          } | null = null;
+          let smuggledErr: NodeJS.ErrnoException | null = null;
+          try {
+            smuggledRes = await h2Request(session, {
+              ":method": "GET",
+              ":path": "/x&table=todos&offset=-1",
+              ":authority": "example.com/v1/shape?",
+            });
+          } catch (err) {
+            smuggledErr = err as NodeJS.ErrnoException;
+          }
+          if (smuggledRes) {
+            assert.equal(smuggledRes.status, 400);
+            assert.equal(
+              smuggledRes.headers["access-control-allow-origin"],
+              "*"
+            );
+            assertNoForbiddenH2Headers(
+              smuggledRes.headers,
+              `${mode} 400 smuggled authority`
+            );
+          } else {
+            assert.equal(smuggledErr?.code, "ERR_HTTP2_STREAM_ERROR");
+          }
+          assert.deepEqual(authorizeCalls, []);
+
+          // 2. Multi-Set-Cookie + forbidden header stripping on custom authorizeRequest response
+          const deniedRes = await h2Request(session, {
+            ":method": "GET",
+            ":path": "/v1/shape?table=todos&offset=-1&deny=cookies-forbidden",
+          });
+          assert.equal(deniedRes.status, 403);
+          assertNoForbiddenH2Headers(
+            deniedRes.headers,
+            `${mode} custom auth 403`
+          );
+          assert.deepEqual(deniedRes.headers["set-cookie"], [
+            "a=1; Path=/",
+            "b=2; Path=/",
+          ]);
+          assert.equal(deniedRes.body, "denied");
+
+          // 3. Open text/event-stream from authorizeRequest over HTTP/2 (including backpressure) + abort cancellation
+          customSseCancelled = false;
+          await new Promise<void>((resolve, reject) => {
+            const req = session.request({
+              ":method": "GET",
+              ":path": "/v1/shape?table=todos&offset=-1&deny=sse",
+            });
+            let headers: http2.IncomingHttpHeaders = {};
+            let acc = "";
+            req.on("response", (h) => {
+              headers = h;
+            });
+            req.on("data", (chunk) => {
+              acc += Buffer.isBuffer(chunk)
+                ? chunk.toString("utf8")
+                : String(chunk);
+              if (acc.includes("auth-sse-event")) {
+                assert.equal(Number(headers[":status"]), 200);
+                assertNoForbiddenH2Headers(headers, `${mode} custom sse`);
+                req.close();
+                resolve();
+              }
+            });
+            req.on("error", reject);
+            req.end();
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          assert.equal(
+            customSseCancelled,
+            true,
+            `${mode}: cancelling H2 SSE stream must cancel authorizeRequest ReadableStream`
+          );
+
+          // 3b. Backpressured live_sse=true over HTTP/2 (> 256 KiB batch while client pauses reads)
+          const sseInit = await h2Request(session, {
+            ":method": "GET",
+            ":path": "/v1/shape?table=todos&offset=-1",
+          });
+          assert.equal(sseInit.status, 200);
+          const sseHandle = String(sseInit.headers[SHAPE_HANDLE_HEADER]);
+          const sseOffset = String(sseInit.headers[CHUNK_LAST_OFFSET_HEADER]);
+          // Apply 40 updates (~256+ KiB) before subscribing via SSE, and pause reader briefly
+          const bigTitle = "bp-" + "z".repeat(7000);
+          for (let i = 0; i < 40; i++) {
+            server.shapeManager.applyTransaction({
+              xid: 5000 + i + (mode === "h2" ? 1000 : 0),
+              lsn: BigInt(10_000 + i + (mode === "h2" ? 1000 : 0)),
+              commitTimestampUs: BigInt(10_000 + i),
+              changes: [
+                {
+                  kind: "insert",
+                  relation: todosRel,
+                  newRow: { id: String(100 + i), title: `${bigTitle}-${i}` },
+                },
+              ],
+            });
+          }
+          const bpSseBody = await new Promise<string>((resolve, reject) => {
+            const req = session.request({
+              ":method": "GET",
+              ":path": `/v1/shape?table=todos&handle=${encodeURIComponent(sseHandle)}&offset=${encodeURIComponent(sseOffset)}&live=true&live_sse=true`,
+            });
+            let headers: http2.IncomingHttpHeaders = {};
+            let acc = "";
+            let pausedOnce = false;
+            req.on("response", (h) => {
+              headers = h;
+            });
+            req.on("data", (chunk) => {
+              acc += Buffer.isBuffer(chunk)
+                ? chunk.toString("utf8")
+                : String(chunk);
+              if (!pausedOnce) {
+                pausedOnce = true;
+                req.pause();
+                setTimeout(() => req.resume(), 40);
+              }
+              if (acc.includes('"control":"up-to-date"')) {
+                assert.equal(Number(headers[":status"]), 200);
+                assertNoForbiddenH2Headers(headers, `${mode} backpressured sse`);
+                req.close();
+                resolve(acc);
+              }
+            });
+            req.on("error", reject);
+            req.end();
+          });
+          assert.ok(bpSseBody.includes(`${bigTitle}-39`));
+
+          // 4. UTF-8 BOM stripping on POST /v1/shape over HTTP/2
+          const bomPayload = Buffer.concat([
+            Buffer.from([0xef, 0xbb, 0xbf]),
+            Buffer.from(
+              JSON.stringify({ where: "id = $1", params: { "1": "1" } }),
+              "utf8"
+            ),
+          ]);
+          const bomRes = await new Promise<{
+            status: number;
+            body: string;
+          }>((resolve, reject) => {
+            const req = session.request({
+              ":method": "POST",
+              ":path": "/v1/shape?table=todos&offset=-1",
+              "content-type": "application/json",
+            });
+            let status = 0;
+            const chunks: Buffer[] = [];
+            req.on("response", (h) => {
+              status = Number(h[":status"] ?? 0);
+            });
+            req.on("data", (c) =>
+              chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+            );
+            req.on("end", () =>
+              resolve({
+                status,
+                body: Buffer.concat(chunks).toString("utf8"),
+              })
+            );
+            req.on("error", reject);
+            req.end(bomPayload);
+          });
+          assert.equal(bomRes.status, 200, `${mode} UTF-8 BOM POST`);
+          assert.equal(
+            ((JSON.parse(bomRes.body) as { data: unknown[] }).data ?? [])
+              .length,
+            1
+          );
+
+          // Also verify HTTP/1.1 UTF-8 BOM POST parity on h2c cleartext server
+          if (mode === "h2c") {
+            const h1BomRes = await fetch(
+              `${server.url}/v1/shape?table=todos&offset=-1`,
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: bomPayload,
+              }
+            );
+            assert.equal(h1BomRes.status, 200);
+            const h1BomJson = (await h1BomRes.json()) as { data: unknown[] };
+            assert.equal(h1BomJson.data.length, 1);
+          }
+
+          // Stalled POST body over HTTP/2 triggers requestTimeoutMs -> 408
+          const h2StalledPost = await new Promise<{
+            status: number;
+            headers: http2.IncomingHttpHeaders;
+            body: string;
+          }>((resolve, reject) => {
+            const req = session.request({
+              ":method": "POST",
+              ":path": "/v1/shape?table=todos&offset=-1",
+              "content-type": "application/json",
+            });
+            let headers: http2.IncomingHttpHeaders = {};
+            const chunks: Buffer[] = [];
+            req.on("response", (h) => {
+              headers = h;
+            });
+            req.on("data", (c) =>
+              chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+            );
+            req.on("end", () =>
+              resolve({
+                status: Number(headers[":status"] ?? 0),
+                headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              })
+            );
+            req.on("error", reject);
+            req.write('{"where":');
+          });
+          assert.equal(h2StalledPost.status, 408);
+          assertNoForbiddenH2Headers(h2StalledPost.headers, `${mode} 408`);
+
+          // 5. POST /v1/shape > 1 MiB -> 413 (both immediate and multi-chunk exceeding flow-control window)
+          const oversizedSingle = await h2Request(
+            session,
+            {
+              ":method": "POST",
+              ":path": "/v1/shape?table=todos&offset=-1",
+              "content-type": "application/json",
+            },
+            `{"where":"${"a".repeat(1024 * 1024 + 64)}"}`
+          );
+          assert.equal(oversizedSingle.status, 413);
+          assertNoForbiddenH2Headers(oversizedSingle.headers, `${mode} 413`);
+          assert.deepEqual(JSON.parse(oversizedSingle.body), {
+            error: "Payload too large",
+          });
+
+          const oversizedStreaming = await new Promise<{
+            status: number;
+            body: string;
+          }>((resolve, reject) => {
+            const req = session.request({
+              ":method": "POST",
+              ":path": "/v1/shape?table=todos&offset=-1",
+              "content-type": "application/json",
+            });
+            let status = 0;
+            const chunks: Buffer[] = [];
+            req.on("response", (h) => {
+              status = Number(h[":status"] ?? 0);
+            });
+            req.on("data", (c) =>
+              chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+            );
+            req.on("end", () =>
+              resolve({
+                status,
+                body: Buffer.concat(chunks).toString("utf8"),
+              })
+            );
+            req.on("error", reject);
+            req.write("a".repeat(600 * 1024));
+            setTimeout(() => {
+              if (!req.closed && !req.destroyed) {
+                req.write("b".repeat(600 * 1024));
+                setTimeout(() => {
+                  if (!req.closed && !req.destroyed) req.end();
+                }, 25);
+              }
+            }, 15);
+          });
+          assert.equal(oversizedStreaming.status, 413);
+          assert.deepEqual(JSON.parse(oversizedStreaming.body), {
+            error: "Payload too large",
+          });
+
+          // 6. Medium (>512 rows, <=1 MiB) one-shot gzip & Large (>1 MiB) streaming gzip over HTTP/2
+          for (const table of ["medium_h2", "big_h2"] as const) {
+            const expectedCount = table === "medium_h2" ? 2000 : 4000;
+            const gzRes = await new Promise<{
+              status: number;
+              headers: http2.IncomingHttpHeaders;
+              raw: Buffer;
+            }>((resolve, reject) => {
+              const req = session.request({
+                ":method": "GET",
+                ":path": `/v1/shape?table=${table}&offset=-1`,
+                "accept-encoding": "gzip",
+              });
+              let headers: http2.IncomingHttpHeaders = {};
+              const chunks: Buffer[] = [];
+              req.on("response", (h) => {
+                headers = h;
+              });
+              req.on("data", (c) =>
+                chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+              );
+              req.on("end", () =>
+                resolve({
+                  status: Number(headers[":status"] ?? 0),
+                  headers,
+                  raw: Buffer.concat(chunks),
+                })
+              );
+              req.on("error", reject);
+              req.end();
+            });
+            assert.equal(gzRes.status, 200);
+            assert.equal(gzRes.headers["content-encoding"], "gzip");
+            assertNoForbiddenH2Headers(gzRes.headers, `${mode} gzip ${table}`);
+            const decoded = JSON.parse(
+              zlib.gunzipSync(gzRes.raw).toString("utf8")
+            ) as unknown[];
+            assert.equal(decoded.length, expectedCount);
+          }
+
+          // 7. Mid-stream gzip failure must send RST_STREAM(INTERNAL_ERROR), never clean close
+          const origCreateGzip = Object.getOwnPropertyDescriptor(
+            zlib,
+            "createGzip"
+          )!;
+          let slicesSeen = 0;
+          Object.defineProperty(zlib, "createGzip", {
+            configurable: true,
+            writable: true,
+            value: () =>
+              new Transform({
+                transform(chunk, _enc, cb) {
+                  if (slicesSeen++ === 0) cb(null, chunk);
+                  else cb(new Error("simulated h2 gzip failure"));
+                },
+              }),
+          });
+          try {
+            const failedStream = await new Promise<{
+              status: number;
+              ended: boolean;
+              errorCode: string | null;
+              rstCode: number;
+            }>((resolve) => {
+              const req = session.request({
+                ":method": "GET",
+                ":path": "/v1/shape?table=big_h2&offset=-1",
+                "accept-encoding": "gzip",
+              });
+              let status = 0;
+              let ended = false;
+              let errorCode: string | null = null;
+              req.on("response", (h) => {
+                status = Number(h[":status"] ?? 0);
+              });
+              req.resume();
+              req.on("end", () => {
+                ended = true;
+              });
+              req.on("error", (err: NodeJS.ErrnoException) => {
+                errorCode = err.code ?? err.message;
+              });
+              req.on("close", () => {
+                resolve({
+                  status,
+                  ended,
+                  errorCode,
+                  rstCode: req.rstCode,
+                });
+              });
+              req.end();
+            });
+            assert.equal(failedStream.status, 200);
+            assert.ok(slicesSeen >= 2);
+            assert.equal(
+              failedStream.ended,
+              false,
+              `${mode}: truncated gzip stream must NOT emit clean 'end'`
+            );
+            assert.equal(failedStream.errorCode, "ERR_HTTP2_STREAM_ERROR");
+            assert.notEqual(failedStream.rstCode, 0);
+          } finally {
+            Object.defineProperty(zlib, "createGzip", origCreateGzip);
+          }
+        } finally {
+          session.close();
+          await server.stop();
+        }
+      }
+    });
+
+    it("handles 1-byte TCP fragmentation of the full 24-byte h2c preface and times out stalled <14-byte, 14..23-byte, 0-byte, and handshake-stalled connections without leaking sockets", async () => {
+      const server = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        headersTimeoutMs: 75,
+        requestTimeoutMs: 100,
+        keepAliveTimeoutMs: 120,
+        snapshotProvider: {
+          async queryTableSnapshot() {
+            return {
+              relation: todosRel,
+              lsn: 100n,
+              rows: [{ id: "1", title: "Alpha" }],
+            };
+          },
+        },
+      });
+
+      try {
+        // 1. 1-byte-at-a-time fragmented 24-byte h2c preface + SETTINGS + GET /v1/health
+        const h2WireResponse = await new Promise<Buffer>((resolve, reject) => {
+          const sock = net.connect(server.port, "127.0.0.1", () => {
+            const preface = Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            // Empty client SETTINGS frame (9 bytes)
+            const settings = Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+            // Stream 1 HEADERS (END_STREAM | END_HEADERS):
+            // :method GET (0x82), :scheme http (0x86), :path /v1/health, :authority 127.0.0.1
+            const pathVal = Buffer.from("/v1/health");
+            const authVal = Buffer.from("127.0.0.1");
+            const hpack = Buffer.concat([
+              Buffer.from([0x82, 0x86, 0x04, pathVal.length]),
+              pathVal,
+              Buffer.from([0x01, authVal.length]),
+              authVal,
+            ]);
+            const headersFrame = Buffer.concat([
+              Buffer.from([
+                (hpack.length >> 16) & 0xff,
+                (hpack.length >> 8) & 0xff,
+                hpack.length & 0xff,
+                0x01, // HEADERS
+                0x05, // END_STREAM | END_HEADERS
+                0,
+                0,
+                0,
+                1, // Stream 1
+              ]),
+              hpack,
+            ]);
+            const wire = Buffer.concat([preface, settings, headersFrame]);
+            let offset = 0;
+            const sendNextByte = () => {
+              if (offset >= wire.length) return;
+              sock.write(wire.subarray(offset, offset + 1));
+              offset++;
+              setTimeout(sendNextByte, 1);
+            };
+            sendNextByte();
+          });
+          const chunks: Buffer[] = [];
+          sock.on("data", (c) => {
+            chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+            const joined = Buffer.concat(chunks);
+            if (joined.toString("utf8").includes('{"status":"active"}')) {
+              sock.destroy();
+              resolve(joined);
+            }
+          });
+          sock.on("error", reject);
+          setTimeout(() => {
+            sock.destroy();
+            reject(new Error("Timed out waiting for fragmented h2c response"));
+          }, 2000).unref?.();
+        });
+        assert.ok(
+          h2WireResponse.toString("utf8").includes('{"status":"active"}')
+        );
+
+        // 2. Slowloris & half-open sockets: 0 bytes, 1-byte 'P', <14 bytes "PRI * ",
+        //    18 bytes "PRI * HTTP/2.0\r\n\r\n" (past 14-byte prefix, short of 24-byte preface),
+        //    and 24-byte preface without SETTINGS frame. All must close cleanly!
+        const expectClosed = (payload?: Buffer | string, endHalf = false) =>
+          new Promise<{ closedAt: number; data: string }>((resolve, reject) => {
+            const started = Date.now();
+            const chunks: Buffer[] = [];
+            const sock = net.connect(server.port, "127.0.0.1", () => {
+              if (payload !== undefined) sock.write(payload);
+              if (endHalf) sock.end();
+            });
+            sock.on("data", (c) =>
+              chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+            );
+            sock.on("error", () => {});
+            sock.on("close", () =>
+              resolve({
+                closedAt: Date.now() - started,
+                data: Buffer.concat(chunks).toString("utf8"),
+              })
+            );
+            setTimeout(
+              () => reject(new Error("Slowloris socket leaked open")),
+              1500
+            ).unref?.();
+          });
+
+        const [zeroBytes, oneByteP, partialSix, partialEighteen, prefaceNoSettings, halfClosed] =
+          await Promise.all([
+            expectClosed(undefined),
+            expectClosed("P"),
+            expectClosed("PRI * "),
+            expectClosed("PRI * HTTP/2.0\r\n\r\n"),
+            expectClosed("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+            expectClosed("PRI", true),
+          ]);
+
+        assert.ok(zeroBytes.closedAt < 500);
+        assert.ok(oneByteP.data.startsWith("HTTP/1.1 408 "));
+        assert.ok(partialSix.closedAt < 500);
+        assert.ok(partialEighteen.closedAt < 500);
+        assert.ok(prefaceNoSettings.closedAt < 500);
+        assert.ok(halfClosed.closedAt < 500);
+      } finally {
+        const stopStarted = Date.now();
+        await server.stop();
+        assert.ok(
+          Date.now() - stopStarted < 500,
+          "server.stop() should finish immediately with zero leaked slowloris sockets"
+        );
+      }
+    });
+
+    it("gracefully drains active HTTP/2 long-poll & SSE streams with GOAWAY + 503 during server.stop() without forbidden connection headers", async () => {
+      for (const mode of ["h2c", "h2"] as const) {
+        const server = await startElectricServer({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls:
+            mode === "h2"
+              ? { cert: TEST_TLS_CERT, key: TEST_TLS_KEY }
+              : undefined,
+          livePollTimeoutMs: 60_000,
+          sseTimeoutMs: 60_000,
+          sseHeartbeatIntervalMs: 30_000,
+          drainTimeoutMs: 2_000,
+          snapshotProvider: {
+            async queryTableSnapshot() {
+              return {
+                relation: todosRel,
+                lsn: 400n,
+                rows: [{ id: "1", title: "Drain H2" }],
+              };
+            },
+          },
+        });
+
+        const session =
+          mode === "h2"
+            ? http2.connect(server.url, {
+                ca: TEST_TLS_CERT,
+                servername: "localhost",
+              })
+            : http2.connect(server.url);
+
+        let goawayCount = 0;
+        session.on("goaway", () => {
+          goawayCount++;
+        });
+        session.on("error", () => {});
+
+        const initRes = await h2Request(session, {
+          ":method": "GET",
+          ":path": "/v1/shape?table=todos&offset=-1",
+        });
+        assert.equal(initRes.status, 200);
+        const handle = String(initRes.headers[SHAPE_HANDLE_HEADER]);
+        const offset = String(initRes.headers[CHUNK_LAST_OFFSET_HEADER]);
+
+        // Open active long-poll + active SSE stream over the same HTTP/2 session
+        const pollPromise = h2Request(session, {
+          ":method": "GET",
+          ":path": `/v1/shape?table=todos&handle=${encodeURIComponent(handle)}&offset=${encodeURIComponent(offset)}&live=true`,
+        });
+
+        const ssePromise = new Promise<{
+          status: number;
+          headers: http2.IncomingHttpHeaders;
+          body: string;
+        }>((resolve, reject) => {
+          const req = session.request({
+            ":method": "GET",
+            ":path": `/v1/shape?table=todos&handle=${encodeURIComponent(handle)}&offset=${encodeURIComponent(offset)}&live=true&live_sse=true`,
+          });
+          let headers: http2.IncomingHttpHeaders = {};
+          const chunks: Buffer[] = [];
+          req.on("response", (h) => {
+            headers = h;
+          });
+          req.on("data", (c) =>
+            chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+          );
+          req.on("end", () =>
+            resolve({
+              status: Number(headers[":status"] ?? 0),
+              headers,
+              body: Buffer.concat(chunks).toString("utf8"),
+            })
+          );
+          req.on("error", reject);
+          req.end();
+        });
+
+        await new Promise((r) => setTimeout(r, 80));
+
+        const stopStarted = Date.now();
+        const stopPromise = server.stop();
+
+        // While draining, a separate H2 connection receives 503 with NO forbidden connection header
+        const drainCheckSess =
+          mode === "h2"
+            ? http2.connect(server.url, {
+                ca: TEST_TLS_CERT,
+                servername: "localhost",
+              })
+            : http2.connect(server.url);
+        drainCheckSess.on("error", () => {});
+        let drainResponses:
+          | [
+              { status: number; headers: http2.IncomingHttpHeaders; body: string },
+              { status: number; headers: http2.IncomingHttpHeaders; body: string },
+            ]
+          | null = null;
+        try {
+          drainResponses = await Promise.all([
+            h2Request(drainCheckSess, {
+              ":method": "GET",
+              ":path": "/v1/shape?table=todos&offset=-1",
+            }),
+            h2Request(drainCheckSess, {
+              ":method": "GET",
+              ":path": "/v1/health",
+            }),
+          ]);
+        } catch {
+          // Listener may close immediately after in-flight drains
+        } finally {
+          drainCheckSess.close();
+        }
+        assert.ok(
+          drainResponses,
+          `${mode}: expected draining 503 responses before listener closed`
+        );
+        const [drainShape, drainHealth] = drainResponses;
+        assert.equal(drainShape.status, 503);
+        assertNoForbiddenH2Headers(drainShape.headers, `${mode} draining 503`);
+        assert.equal(drainHealth.status, 503);
+        assertNoForbiddenH2Headers(
+          drainHealth.headers,
+          `${mode} draining health 503`
+        );
+        assert.deepEqual(JSON.parse(drainHealth.body), {
+          status: "draining",
+        });
+
+        const [pollRes, sseRes] = await Promise.all([pollPromise, ssePromise]);
+        await stopPromise;
+
+        assert.ok(
+          Date.now() - stopStarted < 2_000,
+          `${mode}: stop() must drain quickly without waiting 60s live timeouts`
+        );
+        assert.ok(goawayCount >= 1, `${mode}: expected GOAWAY on stop()`);
+
+        assert.equal(pollRes.status, 200);
+        assertNoForbiddenH2Headers(pollRes.headers, `${mode} drained poll`);
+        const pollMsgs = JSON.parse(pollRes.body) as Array<{
+          headers: { control?: string };
+        }>;
+        assert.equal(pollMsgs.at(-1)?.headers.control, "up-to-date");
+
+        assert.equal(sseRes.status, 200);
+        assertNoForbiddenH2Headers(sseRes.headers, `${mode} drained sse`);
+        assert.match(sseRes.body, /"control":"up-to-date"/);
+        assert.doesNotMatch(sseRes.body, /: keep-alive/);
+
+        session.close();
       }
     });
   });

@@ -100,8 +100,13 @@ export function resolvePgTypeOid(
   }
   const custom = customTypes?.get(oid);
   if (custom) {
-    if (custom.name.startsWith("_")) {
-      const elem = custom.name.slice(1);
+    const treatAsArray =
+      custom.isArray === true ||
+      (custom.isArray === undefined && custom.name.startsWith("_"));
+    if (treatAsArray) {
+      const elem = custom.name.startsWith("_")
+        ? custom.name.slice(1)
+        : custom.name;
       return {
         typeName: elem,
         dimensions: 1,
@@ -110,7 +115,7 @@ export function resolvePgTypeOid(
     }
     return {
       typeName: custom.name,
-      dimensions: custom.isArray ? 1 : 0,
+      dimensions: 0,
       isBuiltin: BUILTIN_TYPE_NAMES.has(custom.name),
     };
   }
@@ -198,7 +203,7 @@ export function applyTypeModifierToSchema(
     return;
   }
 
-  if (TIME_TYPES_WITH_PRECISION.has(typeName) && typeMod > 0) {
+  if (TIME_TYPES_WITH_PRECISION.has(typeName) && typeMod >= 0) {
     target.precision = typeMod;
     return;
   }
@@ -276,7 +281,7 @@ export function pgArrayParser(
   elementParser?: (val: string | null) => unknown
 ): unknown[] {
   const applyParser = elementParser ?? ((v: string | null) => v);
-  const s = value.trim();
+  const s = value.trim().replace(/^(?:\[-?\d+:-?\d+\])+=/, "");
   if (s === "{}") return [];
 
   let i = 0;
@@ -333,9 +338,9 @@ export function pgArrayParser(
           raw += s[i++]!;
         }
         const trimmedElem = raw.trim();
-        result.push(
-          trimmedElem === "NULL" ? applyParser(null) : applyParser(trimmedElem)
-        );
+        // An unquoted NULL is a null element in any letter case ('{1,null}'), as in array_in.
+        const isNull = trimmedElem.length === 4 && trimmedElem.toUpperCase() === "NULL";
+        result.push(isNull ? applyParser(null) : applyParser(trimmedElem));
       }
 
       skipWs();
@@ -430,6 +435,23 @@ export class MessageParser {
   }
 }
 
+class JsonNull {
+  toJSON(): null {
+    return null;
+  }
+  toString(): string {
+    return "null";
+  }
+}
+
+/**
+ * The JSON value `null` of a json/jsonb column or cast (`'null'::jsonb`). It is a value and not
+ * SQL NULL: `j IS NULL` is false for it, `j = 'null'::jsonb` is true, and it does not make a
+ * row comparison unknown. Only the top-level value needs this: a null inside an array or
+ * object stays a JavaScript null.
+ */
+export const JSON_NULL: unknown = Object.freeze(new JsonNull());
+
 /**
  * Coerces a wire value into a comparable JS value for server-side SQL `WHERE` evaluation.
  * (Unlike client `MessageParser`, `numeric` is coerced to `number` so `amount > 10.5` compares numerically.)
@@ -492,7 +514,8 @@ export function coerceTypedValue(
     case "jsonb": {
       if (typeof raw === "string") {
         try {
-          return JSON.parse(raw);
+          const parsed: unknown = JSON.parse(raw);
+          return parsed === null ? JSON_NULL : parsed;
         } catch {
           return raw;
         }
