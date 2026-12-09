@@ -1713,4 +1713,145 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       await server.stop();
     }
   });
+
+  it("redacts secrets & URL credentials and SHA-256 hashes persisted localStorage shape-cache keys on 409 recovery", async () => {
+    const { sha256HexSync, computeCanonicalShapeCacheKey } = await import(
+      "../src/client/transport.ts"
+    );
+    // Verify FIPS 180-4 SHA-256 test vectors
+    assert.equal(
+      sha256HexSync(""),
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert.equal(
+      sha256HexSync("abc"),
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // Sensitive query params (`secret`, `token`, `api_key`) and URL `user:pass@` credentials
+    // are stripped before hashing AND never appear in the resulting `sha256:` key!
+    const key1 = computeCanonicalShapeCacheKey(
+      new URL(
+        "https://admin:topsecretpw@electric.local/v1/shape?table=items&where=org_id%3D42&secret=my-electric-secret-1&token=jwt-abc"
+      )
+    );
+    const key2 = computeCanonicalShapeCacheKey(
+      new URL(
+        "https://electric.local/v1/shape?table=items&where=org_id%3D42&secret=rotated-secret-2&api_key=key-xyz"
+      )
+    );
+    assert.match(key1, /^sha256:[0-9a-f]{64}$/);
+    assert.equal(key1, key2);
+    assert.equal(key1.includes("my-electric-secret"), false);
+    assert.equal(key1.includes("topsecretpw"), false);
+    assert.equal(key1.includes("org_id"), false);
+
+    // End-to-end 409 `must-refetch` with `ShapeStream({ secret: "s3cr3t-electric-key" })`
+    // persists ONLY hashed `sha256:` keys in `localStorage` and still matches across rotated secrets!
+    const backing = new Map<string, string>();
+    const origStorage = (globalThis as { localStorage?: unknown }).localStorage;
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        backing.set(k, v);
+      },
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+    };
+
+    try {
+      clearShapeCaches();
+      let step = 0;
+      const seenUrls: string[] = [];
+      const stream = new ShapeStream({
+        url: "http://electric.local/v1/shape?token=ephemeral-bearer-123",
+        secret: "s3cr3t-electric-key",
+        params: { table: "items" },
+        liveSse: false,
+        subscribe: false,
+        fetchClient: async (input) => {
+          const u = typeof input === "string" ? input : input.toString();
+          seenUrls.push(u);
+          step++;
+          if (step === 1) {
+            return new Response(
+              JSON.stringify([
+                {
+                  key: '"public"."items"/"1"',
+                  value: { id: 1 },
+                  headers: { operation: "insert" },
+                },
+              ]),
+              {
+                status: 200,
+                headers: {
+                  [SHAPE_HANDLE_HEADER]: "h-stale-secret-test",
+                  [CHUNK_LAST_OFFSET_HEADER]: "0_0",
+                },
+              }
+            );
+          }
+          if (step === 2) {
+            // 409 without replacement handle header -> forces `?expired_handle=h-stale-secret-test` on refetch!
+            return new Response(
+              JSON.stringify([{ headers: { control: "must-refetch" } }]),
+              { status: 409 }
+            );
+          }
+          return new Response(
+            JSON.stringify([{ headers: { control: "up-to-date" } }]),
+            {
+              status: 200,
+              headers: {
+                [SHAPE_HANDLE_HEADER]: "h-fresh-secret-test",
+                [CHUNK_LAST_OFFSET_HEADER]: "0_0",
+                [CHUNK_UP_TO_DATE_HEADER]: "",
+              },
+            }
+          );
+        },
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("Timed out waiting for 409 recovery")),
+          2_000
+        );
+        const unsub = stream.subscribe(() => {
+          if (stream.isUpToDate) {
+            clearTimeout(timer);
+            unsub();
+            resolve();
+          }
+        });
+      });
+      stream.stop();
+
+      // Recovery request still attaches `expired_handle=h-stale-secret-test` AND `secret=s3cr3t-electric-key` on the wire
+      assert.equal(
+        seenUrls.some(
+          (u) =>
+            u.includes("expired_handle=h-stale-secret-test") &&
+            u.includes("secret=s3cr3t-electric-key")
+        ),
+        true
+      );
+
+      // Inspect persisted `localStorage` payload: ZERO secrets, tokens, or table names in plaintext!
+      const persistedRaw = backing.get("electric_expired_handles_v1") ?? "";
+      assert.ok(persistedRaw.length > 0);
+      assert.equal(persistedRaw.includes("s3cr3t-electric-key"), false);
+      assert.equal(persistedRaw.includes("ephemeral-bearer-123"), false);
+      assert.equal(persistedRaw.includes("items"), false);
+      const persistedObj = JSON.parse(persistedRaw) as Record<string, string>;
+      for (const k of Object.keys(persistedObj)) {
+        assert.match(k, /^sha256:[0-9a-f]{64}$/);
+      }
+      assert.equal(Object.values(persistedObj)[0], "h-stale-secret-test");
+    } finally {
+      clearShapeCaches();
+      (globalThis as { localStorage?: unknown }).localStorage = origStorage;
+    }
+  });
 });
