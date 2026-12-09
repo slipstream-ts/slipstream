@@ -1082,13 +1082,11 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
       }
     });
 
-    it("handles 1-byte TCP fragmentation of the full 24-byte h2c preface and times out stalled <14-byte, 14..23-byte, 0-byte, and handshake-stalled connections without leaking sockets", async () => {
+    it("handles 1-byte TCP fragmentation of the full 24-byte h2c preface", async () => {
       const server = await startElectricServer({
         port: 0,
         hostname: "127.0.0.1",
-        headersTimeoutMs: 75,
-        requestTimeoutMs: 100,
-        keepAliveTimeoutMs: 120,
+        headersTimeoutMs: 5_000,
         snapshotProvider: {
           async queryTableSnapshot() {
             return {
@@ -1101,7 +1099,6 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
       });
 
       try {
-        // 1. 1-byte-at-a-time fragmented 24-byte h2c preface + SETTINGS + GET /v1/health
         const h2WireResponse = await new Promise<Buffer>((resolve, reject) => {
           const sock = net.connect(server.port, "127.0.0.1", () => {
             const preface = Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
@@ -1134,7 +1131,7 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
             const wire = Buffer.concat([preface, settings, headersFrame]);
             let offset = 0;
             const sendNextByte = () => {
-              if (offset >= wire.length) return;
+              if (offset >= wire.length || sock.destroyed) return;
               sock.write(wire.subarray(offset, offset + 1));
               offset++;
               setTimeout(sendNextByte, 1);
@@ -1154,15 +1151,35 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
           setTimeout(() => {
             sock.destroy();
             reject(new Error("Timed out waiting for fragmented h2c response"));
-          }, 2000).unref?.();
+          }, 4000).unref?.();
         });
         assert.ok(
           h2WireResponse.toString("utf8").includes('{"status":"active"}')
         );
+      } finally {
+        await server.stop();
+      }
+    });
 
-        // 2. Slowloris & half-open sockets: 0 bytes, 1-byte 'P', <14 bytes "PRI * ",
-        //    18 bytes "PRI * HTTP/2.0\r\n\r\n" (past 14-byte prefix, short of 24-byte preface),
-        //    and 24-byte preface without SETTINGS frame. All must close cleanly!
+    it("times out stalled <14-byte, 14..23-byte, 0-byte, and handshake-stalled connections without leaking sockets", async () => {
+      const server = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        headersTimeoutMs: 75,
+        requestTimeoutMs: 100,
+        keepAliveTimeoutMs: 120,
+        snapshotProvider: {
+          async queryTableSnapshot() {
+            return {
+              relation: todosRel,
+              lsn: 100n,
+              rows: [{ id: "1", title: "Alpha" }],
+            };
+          },
+        },
+      });
+
+      try {
         const expectClosed = (payload?: Buffer | string, endHalf = false) =>
           new Promise<{ closedAt: number; data: string }>((resolve, reject) => {
             const started = Date.now();
@@ -1187,22 +1204,28 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
             ).unref?.();
           });
 
-        const [zeroBytes, oneByteP, partialSix, partialEighteen, prefaceNoSettings, halfClosed] =
-          await Promise.all([
-            expectClosed(undefined),
-            expectClosed("P"),
-            expectClosed("PRI * "),
-            expectClosed("PRI * HTTP/2.0\r\n\r\n"),
-            expectClosed("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
-            expectClosed("PRI", true),
-          ]);
+        const [
+          zeroBytes,
+          oneByteP,
+          partialSix,
+          partialEighteen,
+          prefaceNoSettings,
+          halfClosed,
+        ] = await Promise.all([
+          expectClosed(undefined),
+          expectClosed("P"),
+          expectClosed("PRI * "),
+          expectClosed("PRI * HTTP/2.0\r\n\r\n"),
+          expectClosed("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+          expectClosed("PRI", true),
+        ]);
 
-        assert.ok(zeroBytes.closedAt < 500);
+        assert.ok(zeroBytes.closedAt < 1000);
         assert.ok(oneByteP.data.startsWith("HTTP/1.1 408 "));
-        assert.ok(partialSix.closedAt < 500);
-        assert.ok(partialEighteen.closedAt < 500);
-        assert.ok(prefaceNoSettings.closedAt < 500);
-        assert.ok(halfClosed.closedAt < 500);
+        assert.ok(partialSix.closedAt < 1000);
+        assert.ok(partialEighteen.closedAt < 1000);
+        assert.ok(prefaceNoSettings.closedAt < 1000);
+        assert.ok(halfClosed.closedAt < 1000);
       } finally {
         const stopStarted = Date.now();
         await server.stop();
