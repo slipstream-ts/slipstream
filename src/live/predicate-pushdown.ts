@@ -198,6 +198,7 @@ export function tryCompileStatelessLinearQuery(options: {
   let outerAliasName: string | undefined;
   let outerColNames: Node[] | undefined;
   let innerWhereNode: Node | undefined;
+  let innerProjectedCols: readonly string[] | undefined;
 
   if ("RangeVar" in fromItem && fromItem.RangeVar) {
     rv = fromItem.RangeVar;
@@ -210,6 +211,7 @@ export function tryCompileStatelessLinearQuery(options: {
     outerAliasName = unwrapped.outerAliasName;
     outerColNames = unwrapped.outerColNames;
     innerWhereNode = unwrapped.innerWhere;
+    innerProjectedCols = unwrapped.projectedColumns;
   }
 
   const relname = rv.relname ?? "";
@@ -252,13 +254,64 @@ export function tryCompileStatelessLinearQuery(options: {
   }));
   const innerLayout = new RowLayout(innerSlots);
 
-  const slots: ColumnSlot[] = relation.columns.map((c, idx) => ({
-    tableAlias: aliasName,
-    name: colAliases?.[idx] ?? c.name,
-    index: idx,
-    typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
-  }));
+  let slots: ColumnSlot[];
+  let starSlots: ColumnSlot[];
+
+  if (innerProjectedCols) {
+    const projectedRelIndices: number[] = [];
+    for (const projCol of innerProjectedCols) {
+      const relIdx = relation.columns.findIndex(
+        (c) => c.name.toLowerCase() === projCol.toLowerCase()
+      );
+      if (relIdx < 0) return null;
+      projectedRelIndices.push(relIdx);
+    }
+    if (colAliases && colAliases.length > projectedRelIndices.length) {
+      return null;
+    }
+    const projOrderByRelIdx = new Map<number, number>();
+    projectedRelIndices.forEach((relIdx, k) => {
+      if (!projOrderByRelIdx.has(relIdx)) {
+        projOrderByRelIdx.set(relIdx, k);
+      }
+    });
+    slots = relation.columns.map((c, idx) => {
+      const k = projOrderByRelIdx.get(idx);
+      if (k === undefined) {
+        return {
+          tableAlias: "",
+          name: `__hidden_${idx}`,
+          index: idx,
+          typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+          hiddenFromStar: true,
+          internal: true,
+        };
+      }
+      return {
+        tableAlias: aliasName,
+        name: colAliases?.[k] ?? c.name,
+        index: idx,
+        typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+      };
+    });
+    starSlots = projectedRelIndices.map((relIdx) => slots[relIdx]!);
+  } else {
+    if (colAliases && colAliases.length > relation.columns.length) {
+      return null;
+    }
+    slots = relation.columns.map((c, idx) => ({
+      tableAlias: aliasName,
+      name: colAliases?.[idx] ?? c.name,
+      index: idx,
+      typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    }));
+    starSlots = slots;
+  }
   const layout = new RowLayout(slots);
+
+  if (stmt.whereClause && !allColumnRefsResolveInLayout(stmt.whereClause, layout)) {
+    return null;
+  }
 
   // Expand `SELECT` target list (`*`, `alias.*`, or scalar expressions)
   const expanded: Array<{
@@ -280,7 +333,7 @@ export function tryCompileStatelessLinearQuery(options: {
       const last = fields[fields.length - 1];
       if (last && "A_Star" in last) {
         if (fields.length === 1) {
-          for (const slot of slots) {
+          for (const slot of starSlots) {
             expanded.push({
               name: slot.name,
               typeName: slot.typeName ?? "text",
@@ -294,7 +347,7 @@ export function tryCompileStatelessLinearQuery(options: {
           if (!qualifier || qualifier.toLowerCase() !== aliasName.toLowerCase()) {
             return null;
           }
-          for (const slot of slots) {
+          for (const slot of starSlots) {
             expanded.push({
               name: slot.name,
               typeName: slot.typeName ?? "text",
@@ -318,6 +371,9 @@ export function tryCompileStatelessLinearQuery(options: {
       continue;
     }
 
+    if (!allColumnRefsResolveInLayout(val, layout)) {
+      return null;
+    }
     expanded.push({
       name: rt.name || inferTargetColumnName(rt),
       typeName: inferSimpleExprType(val, layout),
@@ -489,6 +545,23 @@ function inferSimpleExprType(node: Node, layout: RowLayout): string {
   return "text";
 }
 
+function allColumnRefsResolveInLayout(node: unknown, layout: RowLayout): boolean {
+  if (!node || typeof node !== "object") return true;
+  if (Array.isArray(node)) {
+    return node.every((item) => allColumnRefsResolveInLayout(item, layout));
+  }
+  const rec = node as Record<string, unknown>;
+  if ("ColumnRef" in rec && rec.ColumnRef) {
+    return resolveSingleTableColumnSlot(rec.ColumnRef as ColumnRef, layout) !== null;
+  }
+  for (const val of Object.values(rec)) {
+    if (val && typeof val === "object" && !allColumnRefsResolveInLayout(val, layout)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function containsNonLinearExpr(node: unknown): boolean {
   if (!node || typeof node !== "object") return false;
   if (Array.isArray(node)) {
@@ -520,6 +593,7 @@ interface AliasBinding {
   readonly table: string;
   readonly tableKey: string;
   readonly hasColumnAliases: boolean;
+  readonly allowedColumnsLower?: ReadonlySet<string>;
 }
 
 /**
@@ -631,6 +705,8 @@ export function extractTablePushdownPredicates(options: {
           const rel = options.knownRelations.get(b.tableKey);
           if (!rel) return;
           if (
+            (!b.allowedColumnsLower ||
+              b.allowedColumnsLower.has(ref.column.toLowerCase())) &&
             rel.columns.some(
               (c) => c.name.toLowerCase() === ref.column.toLowerCase()
             )
@@ -654,6 +730,13 @@ export function extractTablePushdownPredicates(options: {
     if (!targetBinding) return;
     if (targetBinding.hasColumnAliases) return;
     if ((occurrenceCounts.get(targetBinding.tableKey) ?? 0) !== 1) return;
+    if (targetBinding.allowedColumnsLower) {
+      for (const ref of refs) {
+        if (!targetBinding.allowedColumnsLower.has(ref.column.toLowerCase())) {
+          return;
+        }
+      }
+    }
 
     // Verify all referenced columns exist if `knownRelations` already has this table
     const knownRel = options.knownRelations?.get(targetBinding.tableKey);
@@ -913,6 +996,7 @@ function unwrapSimpleStarTableSubselect(node: Node): {
   outerAliasName?: string;
   outerColNames?: Node[];
   innerWhere?: Node;
+  projectedColumns?: readonly string[];
 } | null {
   if (!("RangeSubselect" in node) || !node.RangeSubselect) return null;
   const rs = node.RangeSubselect;
@@ -930,24 +1014,68 @@ function unwrapSimpleStarTableSubselect(node: Node): {
   if (s.limitCount || s.limitOffset) return null;
   if (s.valuesLists && s.valuesLists.length > 0) return null;
   if (!s.fromClause || s.fromClause.length !== 1) return null;
-  if (!s.targetList || s.targetList.length !== 1) return null;
+  if (!s.targetList || s.targetList.length === 0) return null;
   const fi = s.fromClause[0]!;
   if (!("RangeVar" in fi) || !fi.RangeVar) return null;
   const rv = fi.RangeVar;
   if (rv.alias?.colnames && rv.alias.colnames.length > 0) return null;
-  const t0 = s.targetList[0]!;
-  if (!("ResTarget" in t0) || !t0.ResTarget?.val) return null;
-  if (t0.ResTarget.name) return null;
-  const val = t0.ResTarget.val;
-  if (!("ColumnRef" in val) || !val.ColumnRef) return null;
-  const fields = val.ColumnRef.fields ?? [];
-  if (fields.length !== 1 || !("A_Star" in fields[0]!)) return null;
+
+  if (s.targetList.length === 1) {
+    const t0 = s.targetList[0]!;
+    if (
+      "ResTarget" in t0 &&
+      t0.ResTarget?.val &&
+      !t0.ResTarget.name &&
+      "ColumnRef" in t0.ResTarget.val &&
+      t0.ResTarget.val.ColumnRef
+    ) {
+      const fields = t0.ResTarget.val.ColumnRef.fields ?? [];
+      if (fields.length === 1 && "A_Star" in fields[0]!) {
+        return {
+          rv,
+          outerAliasName: rs.alias?.aliasname,
+          outerColNames: rs.alias?.colnames,
+          innerWhere: s.whereClause,
+        };
+      }
+    }
+  }
+
+  // Also unwrap RLS column-ceiling barrier subselects (`SELECT "c1", "c2", ... FROM "schema"."table" [WHERE ...]`)
+  const innerAliasLower = (rv.alias?.aliasname ?? rv.relname ?? "").toLowerCase();
+  const projectedColumns: string[] = [];
+  const seenLower = new Set<string>();
+  for (const tNode of s.targetList) {
+    if (!("ResTarget" in tNode) || !tNode.ResTarget?.val) return null;
+    if (tNode.ResTarget.name) return null;
+    const val = tNode.ResTarget.val;
+    if (!("ColumnRef" in val) || !val.ColumnRef) return null;
+    const fields = val.ColumnRef.fields ?? [];
+    let colName: string | null = null;
+    if (fields.length === 1) {
+      if ("A_Star" in fields[0]!) return null;
+      colName = extractPgString(fields[0]);
+    } else if (fields.length === 2) {
+      const qual = extractPgString(fields[0]);
+      if (!qual || qual.toLowerCase() !== innerAliasLower) return null;
+      if ("A_Star" in fields[1]!) return null;
+      colName = extractPgString(fields[1]);
+    } else {
+      return null;
+    }
+    if (!colName) return null;
+    const low = colName.toLowerCase();
+    if (seenLower.has(low)) return null;
+    seenLower.add(low);
+    projectedColumns.push(colName);
+  }
 
   return {
     rv,
     outerAliasName: rs.alias?.aliasname,
     outerColNames: rs.alias?.colnames,
     innerWhere: s.whereClause,
+    projectedColumns,
   };
 }
 
@@ -1004,6 +1132,9 @@ function analyzeFromTreeForPushdown(
       hasColumnAliases: Boolean(
         unwrapped.outerColNames && unwrapped.outerColNames.length > 0
       ),
+      allowedColumnsLower: unwrapped.projectedColumns
+        ? new Set(unwrapped.projectedColumns.map((c) => c.toLowerCase()))
+        : undefined,
     };
     const innerAliasOriginal = rv.alias?.aliasname ?? relname;
     const innerBinding: AliasBinding = {
@@ -1633,6 +1764,37 @@ function deparsePushableSqlExpr(
       if (lo === null || hi === null) return null;
       const kw = kind === "AEXPR_NOT_BETWEEN" ? "NOT BETWEEN" : "BETWEEN";
       return `(${l} ${kw} ${lo} AND ${hi})`;
+    }
+
+    if (
+      kind === "AEXPR_OP_ANY" &&
+      opName === "=" &&
+      ae.rexpr &&
+      "ParamRef" in ae.rexpr &&
+      ae.rexpr.ParamRef
+    ) {
+      const l = deparsePushableSqlExpr(ae.lexpr, queryParams, outParams);
+      if (l === null) return null;
+      const num = ae.rexpr.ParamRef.number ?? 0;
+      if (num < 1 || num > queryParams.length) return null;
+      const arr = queryParams[num - 1];
+      if (!Array.isArray(arr) || arr.length > 256) return null;
+      if (arr.length === 0) return "FALSE";
+      const placeholders: string[] = [];
+      for (const elem of arr) {
+        if (
+          typeof elem !== "string" &&
+          typeof elem !== "number" &&
+          typeof elem !== "bigint" &&
+          typeof elem !== "boolean"
+        ) {
+          return null;
+        }
+        if (typeof elem === "number" && !Number.isFinite(elem)) return null;
+        outParams.push(typeof elem === "bigint" ? elem.toString(10) : elem);
+        placeholders.push(`$${outParams.length}`);
+      }
+      return `(${l} IN (${placeholders.join(", ")}))`;
     }
   }
 

@@ -7,9 +7,11 @@
  * with Postgres RLS-style automatic policy enforcement across nested `IN (SELECT ...)` subqueries.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { scanSync } from "libpg-query";
 import {
   parseTableIdentifier,
   ShapeValidationError,
@@ -31,10 +33,20 @@ import {
   validateSequentialParams,
 } from "../where/subset.ts";
 import { baseCorsHeaders } from "./headers.ts";
-import type {
-  ElectricLiveQueryAuthFn,
-  LiveQueryHttpHandlerOptions,
+import {
+  invalidLiveQueryAuthTransformReason,
+  normalizeLiveAuthParams,
+  type ElectricLiveQueryAuthFn,
+  type ElectricLiveQueryAuthTransform,
+  type LiveQueryHttpHandlerOptions,
+  type LiveQueryTableSecurityPolicy,
 } from "../live/http-handler.ts";
+import {
+  ensurePgParserLoaded,
+  LiveSqlSyntaxError,
+  LiveSqlValidationError,
+  parseLiveSelectSync,
+} from "../live/pg-ast.ts";
 
 export const PREVALIDATED_AUTH_TRANSFORM = Symbol.for(
   "electric-ts.prevalidatedAuthTransform"
@@ -737,6 +749,104 @@ function compileServerWhereSql(
     paramCount,
     paramSpans,
   };
+}
+
+function compileLiveQueryTableWhereInput(
+  input: ElectricTableWhere
+): CompiledPredicate | null {
+  try {
+    return compileTableWhereInput(input);
+  } catch (err) {
+    // Allow full PostgreSQL expressions (such as `EXISTS (...)`, JSONB operators, etc.) in dynamic
+    // `tables.*.where` predicates on `/v1/query` when `/v1/shape`'s subset `parseWhereClause` rejects syntax.
+    if (!(err instanceof SqlSyntaxError)) {
+      throw err;
+    }
+    const rawSql =
+      typeof input === "string"
+        ? input.trim()
+        : isPlainObject(input) && typeof input.sql === "string"
+          ? input.sql.trim()
+          : null;
+    if (rawSql === null) throw err;
+    const rawParams =
+      isPlainObject(input) && "sql" in input
+        ? (input.params as AuthParamsInput | undefined)
+        : undefined;
+    const normalizedParams = normalizeAuthParams(rawParams);
+    const paramCount = normalizedParams ? Object.keys(normalizedParams).length : 0;
+    if (!rawSql) {
+      if (paramCount > 0) {
+        throw new AuthPolicyDeniedError(
+          "Table policy `where` supplied `params` with an empty SQL string"
+        );
+      }
+      return null;
+    }
+    parseLiveSelectSync(`SELECT 1 WHERE ${rawSql}`, "public");
+    const scanned = scanSync(rawSql);
+    const buf = Buffer.from(rawSql, "utf8");
+    const paramSpans: ParamSpan[] = [];
+    let highest = 0;
+    for (const tok of scanned.tokens ?? []) {
+      if (tok.tokenName === "PARAM") {
+        const idx = Number(buf.subarray(tok.start, tok.end).toString("utf8").slice(1));
+        if (idx > highest) highest = idx;
+        paramSpans.push({
+          start: tok.start,
+          end: tok.end,
+          index: idx,
+        });
+      }
+    }
+    if (highest > paramCount) {
+      throw new AuthPolicyDeniedError(
+        `Table policy \`where\` references $${highest} but only ${paramCount} parameter(s) were supplied`
+      );
+    }
+    return {
+      sql: rawSql,
+      params: normalizedParams,
+      paramCount,
+      paramSpans,
+    };
+  }
+}
+
+function derivePrincipalIdFromUserAndPolicies(
+  user: unknown,
+  tablePolicies: Readonly<Record<string, LiveQueryTableSecurityPolicy>>
+): string | undefined {
+  let userHint: string | undefined;
+  if (user && typeof user === "object") {
+    const rec = user as Record<string, unknown>;
+    const candidate = rec.id ?? rec.userId ?? rec.sub;
+    if (typeof candidate === "string" && candidate.length > 0) {
+      userHint = candidate;
+    } else if (typeof candidate === "number" && Number.isFinite(candidate)) {
+      userHint = String(candidate);
+    }
+  }
+  if (userHint) {
+    return userHint;
+  }
+  const keys = Object.keys(tablePolicies).sort();
+  const scoped: Record<string, unknown> = {};
+  let hasWhere = false;
+  for (const k of keys) {
+    const tp = tablePolicies[k]!;
+    if (tp.where !== undefined) {
+      scoped[k] = tp.where;
+      hasWhere = true;
+    }
+  }
+  if (hasWhere) {
+    return createHash("sha256")
+      .update(JSON.stringify(scoped), "utf8")
+      .digest("hex")
+      .slice(0, 24);
+  }
+  return undefined;
 }
 
 export function compileTableWhereInput(
@@ -1770,11 +1880,311 @@ function compileTablePoliciesAuth(
     return prevalidated;
   };
 
+  const hasAnyPublicTable = [...compiledTables.values()].some((p) => p.isPublic);
+
+  const queryHook: ElectricLiveQueryAuthFn = async (qCtx) => {
+    let sql = qCtx.sql;
+    let params: readonly unknown[] = qCtx.params;
+    let customPrincipalId: string | undefined;
+    let customCache: "private" | "public" | undefined;
+    let customHeaders: Record<string, string> | undefined;
+    let customAndWhere: ElectricLiveQueryAuthTransform["andWhere"];
+    let customTablePolicies:
+      | Readonly<Record<string, LiveQueryTableSecurityPolicy>>
+      | undefined;
+
+    // 1. If user also supplied a custom `query` hook alongside `tables` (e.g. named-query resolution),
+    // run it first, then enforce declarative `tables` RLS policies on every table in the resulting SQL.
+    if (config.query) {
+      const customRes = await config.query(qCtx);
+      if (customRes instanceof Response) {
+        return customRes;
+      }
+      if (customRes === false) {
+        return Response.json({ error: "Forbidden" }, { status: 403 });
+      }
+      if (
+        customRes !== true &&
+        customRes !== null &&
+        customRes !== undefined
+      ) {
+        const invalidReason = invalidLiveQueryAuthTransformReason(customRes);
+        if (invalidReason) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              msg: "auth query hook returned an unsupported value, request denied",
+              returned: invalidReason,
+            })
+          );
+          return Response.json(
+            { message: "Auth hook returned an unsupported value" },
+            { status: 500 }
+          );
+        }
+        if ("sql" in customRes && customRes.sql !== undefined) {
+          sql = customRes.sql;
+          params = normalizeLiveAuthParams(customRes.params);
+        } else if (customRes.params !== undefined) {
+          params = normalizeLiveAuthParams(customRes.params);
+        }
+        customAndWhere = customRes.andWhere;
+        customTablePolicies = customRes.tablePolicies;
+        customPrincipalId = customRes.principalId;
+        customCache = customRes.cache;
+        customHeaders = customRes.headers;
+      }
+    }
+
+    const trimmedSql = sql.trim();
+    if (!trimmedSql) {
+      return Response.json(
+        { message: "Missing required `sql` (or `query`) parameter" },
+        { status: 400 }
+      );
+    }
+
+    if (compiledTables.size === 0) {
+      return Response.json({ error: "Forbidden" }, { status: 403 });
+    }
+
+    await ensurePgParserLoaded();
+    let parsed;
+    try {
+      parsed = parseLiveSelectSync(trimmedSql, "public");
+    } catch (err) {
+      if (
+        err instanceof LiveSqlSyntaxError ||
+        err instanceof LiveSqlValidationError
+      ) {
+        return Response.json(
+          { message: err.message },
+          { status: err.statusCode }
+        );
+      }
+      throw err;
+    }
+
+    let authResolved = false;
+    let resolvedUser: unknown = null;
+    let authFailureResponse: Response | null = null;
+
+    const makeCompatAuthCtx = (
+      schema: string,
+      table: string
+    ): ElectricAuthContext => ({
+      request: qCtx.request,
+      url: qCtx.url,
+      method: qCtx.method,
+      shape: { schema, table, replica: "full" },
+      hasValidSecret: qCtx.hasValidSecret,
+    });
+
+    const resolveAuthOnce = async (
+      requireAuth: boolean,
+      forSchema: string,
+      forTable: string
+    ): Promise<
+      { ok: true; user: unknown } | { ok: false; response: Response }
+    > => {
+      if (!authResolved) {
+        authResolved = true;
+        if (!config.authenticate) {
+          resolvedUser = null;
+        } else {
+          const authOut = await config.authenticate(
+            qCtx.request,
+            makeCompatAuthCtx(forSchema, forTable)
+          );
+          if (authOut instanceof Response) {
+            authFailureResponse = authOut;
+            resolvedUser = null;
+          } else if (
+            authOut === null ||
+            authOut === undefined ||
+            authOut === false
+          ) {
+            resolvedUser = null;
+          } else {
+            resolvedUser = authOut;
+          }
+        }
+      }
+
+      if (requireAuth) {
+        if (authFailureResponse) {
+          return { ok: false, response: authFailureResponse };
+        }
+        if (resolvedUser === null) {
+          return {
+            ok: false,
+            response: Response.json({ error: "Unauthorized" }, { status: 401 }),
+          };
+        }
+        return { ok: true, user: resolvedUser };
+      }
+
+      if (authFailureResponse && authFailureResponse.status !== 401) {
+        return { ok: false, response: authFailureResponse };
+      }
+      return { ok: true, user: resolvedUser };
+    };
+
+    if (parsed.baseTables.length === 0) {
+      if (!hasAnyPublicTable) {
+        const authCheck = await resolveAuthOnce(true, "public", "");
+        if (!authCheck.ok) return authCheck.response;
+      }
+      const derivedPrincipal =
+        customPrincipalId ??
+        derivePrincipalIdFromUserAndPolicies(resolvedUser, {});
+      return {
+        sql: trimmedSql,
+        params,
+        ...(customTablePolicies ? { tablePolicies: customTablePolicies } : {}),
+        ...(customAndWhere !== undefined ? { andWhere: customAndWhere } : {}),
+        ...(derivedPrincipal ? { principalId: derivedPrincipal } : {}),
+        cache:
+          customCache ??
+          (hasAnyPublicTable && !config.authenticate ? "public" : "private"),
+        ...(customHeaders ? { headers: customHeaders } : {}),
+      };
+    }
+
+    let effectiveCache: "private" | "public" = customCache ?? "public";
+    const mergedHeaders: Record<string, string> = {};
+    let hasAnyHeaders = false;
+    const tablePolicies: Record<string, LiveQueryTableSecurityPolicy> =
+      customTablePolicies ? { ...customTablePolicies } : {};
+
+    for (const qt of parsed.baseTables) {
+      const policy = compiledTables.get(`${qt.schema}\0${qt.table}`);
+      if (!policy) {
+        return Response.json({ error: "Forbidden" }, { status: 403 });
+      }
+
+      const compatCtx = makeCompatAuthCtx(policy.schema, policy.table);
+      let userForPolicy: unknown = null;
+      if (!policy.isPublic) {
+        const authRes = await resolveAuthOnce(
+          true,
+          policy.schema,
+          policy.table
+        );
+        if (!authRes.ok) return authRes.response;
+        userForPolicy = authRes.user;
+      } else if (policy.hasDynamicCallbacks && config.authenticate) {
+        const authRes = await resolveAuthOnce(
+          false,
+          policy.schema,
+          policy.table
+        );
+        if (!authRes.ok) return authRes.response;
+        userForPolicy = authRes.user;
+      }
+
+      if (customCache === undefined && policy.cache === "private") {
+        effectiveCache = "private";
+      }
+
+      if (policy.allow !== undefined) {
+        const decision =
+          typeof policy.allow === "function"
+            ? await policy.allow(userForPolicy, compatCtx)
+            : policy.allow;
+        if (decision instanceof Response) return decision;
+        if (decision !== true) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+      }
+
+      let predicate: CompiledPredicate | null = null;
+      if (policy.where !== undefined) {
+        try {
+          predicate =
+            typeof policy.where === "function"
+              ? compileLiveQueryTableWhereInput(
+                  await policy.where(userForPolicy, compatCtx)
+                )
+              : (policy.staticWhere ?? null);
+        } catch (err) {
+          if (err instanceof AuthPolicyDeniedError) {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                msg: "auth table policy rejected invalid where value",
+                table: `${policy.schema}.${policy.table}`,
+                reason: err.message,
+              })
+            );
+            return Response.json(
+              { error: "Forbidden" },
+              { status: err.status }
+            );
+          }
+          throw err;
+        }
+      }
+
+      if (policy.headers !== undefined) {
+        const rawHeaders =
+          typeof policy.headers === "function"
+            ? await policy.headers(userForPolicy, compatCtx)
+            : policy.headers;
+        if (rawHeaders !== undefined) {
+          if (!isPlainObject(rawHeaders)) {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                msg: "auth table policy headers must return a plain object",
+                table: `${policy.schema}.${policy.table}`,
+              })
+            );
+            return Response.json({ error: "Forbidden" }, { status: 403 });
+          }
+          Object.assign(mergedHeaders, rawHeaders);
+          hasAnyHeaders = true;
+        }
+      }
+
+      tablePolicies[`${policy.schema}.${policy.table}`] = {
+        ...(policy.columns ? { columns: policy.columns } : {}),
+        ...(predicate
+          ? {
+              where: {
+                sql: predicate.sql,
+                ...(predicate.params ? { params: predicate.params } : {}),
+              },
+            }
+          : {}),
+      };
+    }
+
+    if (customHeaders) {
+      Object.assign(mergedHeaders, customHeaders);
+      hasAnyHeaders = true;
+    }
+
+    const derivedPrincipal =
+      customPrincipalId ??
+      derivePrincipalIdFromUserAndPolicies(resolvedUser, tablePolicies);
+
+    return {
+      sql: trimmedSql,
+      params,
+      tablePolicies,
+      ...(customAndWhere !== undefined ? { andWhere: customAndWhere } : {}),
+      ...(derivedPrincipal ? { principalId: derivedPrincipal } : {}),
+      cache: effectiveCache,
+      ...(hasAnyHeaders ? { headers: mergedHeaders } : {}),
+    };
+  };
+
   return {
     onRequest: config.onRequest,
     shape: shapeHook,
     onDelete: config.onDelete,
-    query: config.query,
+    query: queryHook,
     onDeleteQuery: config.onDeleteQuery,
   };
 }

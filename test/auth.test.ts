@@ -1773,11 +1773,392 @@ export const tables = {
         )
       );
       assert.equal(corrFilterRes.status, 400);
+
+      // 3. `/v1/query` arbitrary Live SQL (multi-table JOIN + aliased tables + column ceiling) against live PostgreSQL!
+      const liveJoinSql = encodeURIComponent(
+        `SELECT t.id, t.title, p.name AS project_name FROM "${schemaName}"."todos" AS t JOIN ${subTableSql} AS p ON p.id = t.project_id ORDER BY t.id`
+      );
+      const liveJoinRes = await server.handler(
+        new Request(`${server.url}/v1/query?sql=${liveJoinSql}&format=rows`)
+      );
+      assert.equal(liveJoinRes.status, 200);
+      const liveJoinBody = (await liveJoinRes.json()) as { rows: unknown[] };
+      assert.deepEqual(liveJoinBody.rows, [
+        { id: 1, title: "Allowed task", project_name: "Core" },
+      ]);
+
+      const hiddenColQueryRes = await server.handler(
+        new Request(
+          `${server.url}/v1/query?sql=${encodeURIComponent(`SELECT secret_note FROM "${schemaName}"."todos"`)}&format=rows`
+        )
+      );
+      assert.equal(hiddenColQueryRes.status, 400);
     } finally {
       await server.stop();
       await pgSnapshots.close();
       await admin.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
       await admin.close();
+    }
+  });
+
+  it("enforces declarative RLS `tables` policies across arbitrary `/v1/query` Live SQL (JOINs, CTEs, subqueries, hidden filter columns, pushdown, and live WAL)", async () => {
+    const queryTodosRel: RelationInfo = {
+      oid: 9301,
+      schema: "public",
+      table: "todos",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "user_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "project_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "title", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "done", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+        { name: "secret_note", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const queryProjectsRel: RelationInfo = {
+      oid: 9302,
+      schema: "public",
+      table: "projects",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 25, typeName: "text", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "secret_budget", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const queryFeaturedRel: RelationInfo = {
+      oid: 9303,
+      schema: "public",
+      table: "featured_projects",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "project_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const queryAnnouncementsRel: RelationInfo = {
+      oid: 9304,
+      schema: "public",
+      table: "announcements",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "headline", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const queryInvoicesRel: RelationInfo = {
+      oid: 9305,
+      schema: "billing",
+      table: "invoices",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "amount_cents", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const observedSnapshotDefs: Array<{ table: string; where?: string; params?: Record<string, unknown> }> = [];
+
+    const sessions = new Map([
+      ["tok_alice", { id: "u_alice", orgIds: ["org_1"], isAdmin: false }],
+      ["tok_bob", { id: "u_bob", orgIds: ["org_2"], isAdmin: false }],
+      ["tok_admin", { id: "u_admin", orgIds: ["org_1", "org_2"], isAdmin: true }],
+    ]);
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      auth: defineAuth({
+        async authenticate(req) {
+          const tok = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+          return tok ? (sessions.get(tok) ?? null) : null;
+        },
+        tables: {
+          todos: {
+            // Filters on `user_id`, which is NOT in `columns` (exact landing-page RLS pattern!)
+            where: (user) => ({ user_id: user.id }),
+            columns: ["id", "project_id", "title", "done"],
+            headers: (user) => ({ "x-rls-user": user.id }),
+          },
+          projects: {
+            // Multi-org array + server-authored subquery referencing unlisted `featured_projects`
+            where: (user) => ({
+              sql: "org_id = ANY($1) OR id IN (SELECT project_id FROM featured_projects WHERE active = true)",
+              params: [user.orgIds],
+            }),
+            columns: ["id", "org_id", "name"],
+          },
+          "billing.invoices": {
+            allow: (user) => user.isAdmin,
+            where: (user) => ({ org_id: user.orgIds }),
+            columns: ["id", "org_id", "amount_cents"],
+          },
+          announcements: {
+            public: true,
+          },
+        },
+        query: ({ queryName }) => {
+          if (queryName === "open_todos") {
+            return { sql: "SELECT id, title, done FROM todos WHERE done = false" };
+          }
+          return true;
+        },
+      }),
+      snapshotProvider: {
+        async getRelationInfo(schema, table) {
+          if (schema === "public" && table === "todos") return queryTodosRel;
+          if (schema === "public" && table === "projects") return queryProjectsRel;
+          if (schema === "public" && table === "featured_projects") return queryFeaturedRel;
+          if (schema === "public" && table === "announcements") return queryAnnouncementsRel;
+          if (schema === "billing" && table === "invoices") return queryInvoicesRel;
+          return null;
+        },
+        async queryTableSnapshot(def) {
+          observedSnapshotDefs.push({
+            table: `${def.schema}.${def.table}`,
+            where: def.where,
+            params: def.params,
+          });
+          if (def.schema === "public" && def.table === "todos") {
+            return {
+              relation: queryTodosRel,
+              lsn: 100n,
+              rows: [
+                { id: 1, user_id: "u_alice", project_id: "p1", title: "Alice open", done: false, secret_note: "sk_alice_1" },
+                { id: 2, user_id: "u_alice", project_id: "p2", title: "Alice done", done: true, secret_note: "sk_alice_2" },
+                { id: 3, user_id: "u_bob", project_id: "p1", title: "Bob open", done: false, secret_note: "sk_bob_1" },
+              ],
+            };
+          }
+          if (def.schema === "public" && def.table === "projects") {
+            return {
+              relation: queryProjectsRel,
+              lsn: 100n,
+              rows: [
+                { id: "p1", org_id: "org_1", name: "Core", secret_budget: 50000 },
+                { id: "p_feat", org_id: "org_99", name: "Featured Shared", secret_budget: 10000 },
+                { id: "p_other", org_id: "org_2", name: "Bob Private", secret_budget: 90000 },
+              ],
+            };
+          }
+          if (def.schema === "public" && def.table === "featured_projects") {
+            return {
+              relation: queryFeaturedRel,
+              lsn: 100n,
+              rows: [
+                { id: 1, project_id: "p_feat", active: true },
+                { id: 2, project_id: "p_other", active: false },
+              ],
+            };
+          }
+          if (def.schema === "public" && def.table === "announcements") {
+            return {
+              relation: queryAnnouncementsRel,
+              lsn: 100n,
+              rows: [{ id: 1, headline: "RLS Live SQL" }],
+            };
+          }
+          if (def.schema === "billing" && def.table === "invoices") {
+            return {
+              relation: queryInvoicesRel,
+              lsn: 100n,
+              rows: [
+                { id: 10, org_id: "org_1", amount_cents: 2500 },
+                { id: 11, org_id: "org_2", amount_cents: 4000 },
+              ],
+            };
+          }
+          throw new Error(`Unexpected snapshot ${def.schema}.${def.table}`);
+        },
+      },
+    });
+
+    try {
+      // 1. Unauthenticated access: non-public table -> 401; `public: true` table -> 200 with public Cache-Control!
+      const unauthTodos = await server.handler(
+        new Request(`${server.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM todos")}&format=rows`)
+      );
+      assert.equal(unauthTodos.status, 401);
+
+      const pubAnnounce = await server.handler(
+        new Request(`${server.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM announcements")}&offset=-1`)
+      );
+      assert.equal(pubAnnounce.status, 200);
+      assert.ok(pubAnnounce.headers.get("cache-control")?.includes("public"));
+
+      // 2. Exact landing-page query (`SELECT * FROM todos WHERE done = false`):
+      //    - Filters on hidden `user_id` without exposing `user_id` or `secret_note` in `SELECT *`!
+      //    - Pushes BOTH `("user_id" = $1)` AND `("done" = FALSE)` down to `queryTableSnapshot`!
+      //    - Uses Tier-1 `O(1)`-RAM stateless linear execution!
+      observedSnapshotDefs.length = 0;
+      const aliceTodosRes = await server.handler(
+        new Request(
+          `${server.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM todos WHERE done = false")}&format=rows`,
+          { headers: { Authorization: "Bearer tok_alice" } }
+        )
+      );
+      assert.equal(aliceTodosRes.status, 200);
+      assert.equal(aliceTodosRes.headers.get("x-rls-user"), "u_alice");
+      const aliceTodosBody = (await aliceTodosRes.json()) as { handle: string; rows: unknown[] };
+      assert.deepEqual(aliceTodosBody.rows, [
+        { id: 1, project_id: "p1", title: "Alice open", done: false },
+      ]);
+      assert.equal(
+        server.liveQueryManager.getByHandle(aliceTodosBody.handle)?.getExecutionMode(),
+        "stateless",
+        "Single-table RLS query with column ceiling must still run on O(1)-RAM stateless linear fast path"
+      );
+      const todoSnapDef = observedSnapshotDefs.find((d) => d.table === "public.todos");
+      assert.ok(todoSnapDef?.where?.includes('"user_id" = $1'), JSON.stringify(todoSnapDef));
+      assert.ok(todoSnapDef?.where?.includes('"done" = FALSE'), JSON.stringify(todoSnapDef));
+      assert.deepEqual(todoSnapDef?.params, { "1": "u_alice" });
+
+      // Named query resolved by custom `query` hook STILL goes through `tables` RLS!
+      const namedRes = await server.handler(
+        new Request(`${server.url}/v1/query?name=open_todos&format=rows`, {
+          headers: { Authorization: "Bearer tok_bob" },
+        })
+      );
+      assert.equal(namedRes.status, 200);
+      assert.deepEqual(((await namedRes.json()) as { rows: unknown[] }).rows, [
+        { id: 3, title: "Bob open", done: false },
+      ]);
+
+      // 3. Multi-table JOIN + CTE + server-authored subquery (`featured_projects`) + live WAL maintenance!
+      //    ALSO verify an attacker CTE named `WITH featured_projects AS (...)` CANNOT shadow the server's RLS subquery table!
+      const cteShadowAttackRes = await server.handler(
+        new Request(
+          `${server.url}/v1/query?sql=${encodeURIComponent(
+            "WITH featured_projects AS (SELECT 'p_other'::text AS project_id, true AS active) SELECT id, name FROM projects ORDER BY id"
+          )}&format=rows`,
+          { headers: { Authorization: "Bearer tok_alice" } }
+        )
+      );
+      assert.equal(cteShadowAttackRes.status, 200);
+      assert.deepEqual(
+        ((await cteShadowAttackRes.json()) as { rows: unknown[] }).rows,
+        [
+          { id: "p1", name: "Core" },
+          { id: "p_feat", name: "Featured Shared" },
+        ],
+        "Client CTE must never shadow an unqualified table inside a server RLS policy subquery"
+      );
+
+      const joinRes = await server.handler(
+        new Request(
+          `${server.url}/v1/query?sql=${encodeURIComponent(
+            "WITH my_projects AS (SELECT id, name FROM projects) SELECT p.id, p.name, COUNT(t.id) AS todo_count FROM my_projects p LEFT JOIN todos t ON t.project_id = p.id GROUP BY p.id, p.name ORDER BY p.id"
+          )}&format=rows`,
+          { headers: { Authorization: "Bearer tok_alice" } }
+        )
+      );
+      assert.equal(joinRes.status, 200);
+      assert.deepEqual(((await joinRes.json()) as { rows: unknown[] }).rows, [
+        { id: "p1", name: "Core", todo_count: 1 },
+        { id: "p_feat", name: "Featured Shared", todo_count: 0 },
+      ]);
+
+      // Flip `featured_projects` id=2 (`p_other`) to `active = true` over WAL -> `p_other` appears live in Alice's query!
+      await server.liveQueryManager.applyTransaction({
+        xid: 101,
+        lsn: 101n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "update",
+            relation: queryFeaturedRel,
+            oldRow: { id: 2, project_id: "p_other", active: false },
+            keyRow: null,
+            newRow: { id: 2, project_id: "p_other", active: true },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      const joinAfterWalRes = await server.handler(
+        new Request(
+          `${server.url}/v1/query?sql=${encodeURIComponent(
+            "WITH my_projects AS (SELECT id, name FROM projects) SELECT p.id, p.name, COUNT(t.id) AS todo_count FROM my_projects p LEFT JOIN todos t ON t.project_id = p.id GROUP BY p.id, p.name ORDER BY p.id"
+          )}&format=rows`,
+          { headers: { Authorization: "Bearer tok_alice" } }
+        )
+      );
+      assert.deepEqual(((await joinAfterWalRes.json()) as { rows: unknown[] }).rows, [
+        { id: "p1", name: "Core", todo_count: 1 },
+        { id: "p_feat", name: "Featured Shared", todo_count: 0 },
+        { id: "p_other", name: "Bob Private", todo_count: 0 },
+      ]);
+
+      // 4. Direct or subquery client access to unlisted `featured_projects` is blocked with 403 Forbidden!
+      for (const forbiddenSql of [
+        "SELECT * FROM featured_projects",
+        "SELECT id FROM projects WHERE EXISTS (SELECT 1 FROM featured_projects)",
+        "SELECT id::text FROM announcements UNION ALL SELECT project_id FROM featured_projects",
+      ]) {
+        const res = await server.handler(
+          new Request(
+            `${server.url}/v1/query?sql=${encodeURIComponent(forbiddenSql)}&format=rows`,
+            { headers: { Authorization: "Bearer tok_alice" } }
+          )
+        );
+        assert.equal(res.status, 403, `Expected 403 for: ${forbiddenSql}`);
+      }
+
+      // 5. `allow: (user) => user.isAdmin` on `billing.invoices` blocks Alice (403) and allows Admin (200) with multi-org pushdown!
+      const aliceInv = await server.handler(
+        new Request(
+          `${server.url}/v1/query?sql=${encodeURIComponent("SELECT SUM(amount_cents) AS total FROM billing.invoices")}&format=rows`,
+          { headers: { Authorization: "Bearer tok_alice" } }
+        )
+      );
+      assert.equal(aliceInv.status, 403);
+
+      observedSnapshotDefs.length = 0;
+      const adminInv = await server.handler(
+        new Request(
+          `${server.url}/v1/query?sql=${encodeURIComponent("SELECT SUM(amount_cents) AS total FROM billing.invoices")}&format=rows`,
+          { headers: { Authorization: "Bearer tok_admin" } }
+        )
+      );
+      assert.equal(adminInv.status, 200);
+      assert.deepEqual(((await adminInv.json()) as { rows: unknown[] }).rows, [
+        { total: 6500 },
+      ]);
+      const invSnapDef = observedSnapshotDefs.find((d) => d.table === "billing.invoices");
+      assert.equal(invSnapDef?.where, `("org_id" IN ($1, $2))`);
+      assert.deepEqual(invSnapDef?.params, { "1": "org_1", "2": "org_2" });
+
+      // 6. Probing excluded columns (`user_id`, `secret_note`, excess column aliases) or appended `$1` params fails closed with 400!
+      observedSnapshotDefs.length = 0;
+      for (const badSql of [
+        "SELECT secret_note FROM todos",
+        "SELECT user_id FROM todos",
+        "SELECT id FROM todos WHERE secret_note LIKE 'sk_%'",
+        "SELECT a FROM todos AS t(a, b, c, d, e)",
+        "SELECT $1 FROM todos",
+      ]) {
+        const res = await server.handler(
+          new Request(
+            `${server.url}/v1/query?sql=${encodeURIComponent(badSql)}&format=rows`,
+            { headers: { Authorization: "Bearer tok_alice" } }
+          )
+        );
+        assert.equal(res.status, 400, `Expected 400 for: ${badSql}`);
+      }
+      assert.equal(
+        observedSnapshotDefs.some((d) => d.where?.includes("secret_note")),
+        false,
+        "Excluded column must never push down to SnapshotProvider"
+      );
+    } finally {
+      await server.stop();
     }
   });
 });
