@@ -496,7 +496,7 @@ function buildWhereFilter(
 ): CompiledWhereFilter {
   const referencedColumns = new Set<string>();
   collectColumns(ast, referencedColumns);
-  const precompiled = precompileWhereAst(ast, params);
+  let precompiled: PrecompiledWhereContext | null | undefined;
 
   let cachedEqualities: Map<string, string> | null = null;
   const typedEqualities = new WeakMap<RelationInfo, Map<string, string>>();
@@ -512,6 +512,9 @@ function buildWhereFilter(
       relation?: RelationInfo,
       subqueryValues?: SubqueryValueSets
     ): boolean {
+      if (precompiled === undefined) {
+        precompiled = precompileWhereAst(ast, params);
+      }
       const colMap = relation ? buildColumnMap(relation) : undefined;
       const result = evalExpr(
         ast,
@@ -519,7 +522,7 @@ function buildWhereFilter(
         params,
         colMap,
         subqueryValues,
-        precompiled
+        precompiled ?? undefined
       );
       return toSqlTriBool(result) === true;
     },
@@ -747,8 +750,8 @@ interface PrecompiledInList {
 }
 
 interface PrecompiledWhereContext {
-  likeRegexByNode: Map<WhereAst, LikeMatcher | "NULL">;
-  inListByNode: Map<WhereAst, PrecompiledInList>;
+  likeRegexByNode?: Map<WhereAst, LikeMatcher | "NULL">;
+  inListByNode?: Map<WhereAst, PrecompiledInList>;
 }
 
 const EMPTY_STATIC_ROW: RowData = Object.freeze({});
@@ -774,11 +777,9 @@ function isStaticAst(ast: WhereAst): boolean {
 function precompileWhereAst(
   root: WhereAst,
   params: Record<string, unknown> | undefined
-): PrecompiledWhereContext {
-  const ctx: PrecompiledWhereContext = {
-    likeRegexByNode: new Map(),
-    inListByNode: new Map(),
-  };
+): PrecompiledWhereContext | null {
+  let likeRegexByNode: Map<WhereAst, LikeMatcher | "NULL"> | undefined;
+  let inListByNode: Map<WhereAst, PrecompiledInList> | undefined;
 
   const visit = (ast: WhereAst): void => {
     switch (ast.kind) {
@@ -832,7 +833,7 @@ function precompileWhereAst(
                 }
               }
             }
-            ctx.inListByNode.set(ast, {
+            (inListByNode ??= new Map()).set(ast, {
               hasNull,
               nonNullValues,
               nonNullIndexes,
@@ -862,7 +863,7 @@ function precompileWhereAst(
               params,
               undefined
             );
-            ctx.likeRegexByNode.set(
+            (likeRegexByNode ??= new Map()).set(
               ast,
               pat === null || pat === undefined
                 ? "NULL"
@@ -888,7 +889,7 @@ function precompileWhereAst(
               params,
               undefined
             );
-            ctx.likeRegexByNode.set(
+            (likeRegexByNode ??= new Map()).set(
               ast,
               pat === null || pat === undefined
                 ? "NULL"
@@ -909,7 +910,8 @@ function precompileWhereAst(
   };
 
   visit(root);
-  return ctx;
+  if (!likeRegexByNode && !inListByNode) return null;
+  return { likeRegexByNode, inListByNode };
 }
 
 function evalExpr(
@@ -1197,7 +1199,7 @@ function evalExpr(
 
       const staticIn =
         inElem === undefined && ast.expr.kind !== "row_tuple"
-          ? precompiled?.inListByNode.get(ast)
+          ? precompiled?.inListByNode?.get(ast)
           : undefined;
       if (staticIn !== undefined) {
         const shortcuts = inShortcutsFor(inInfo);
@@ -1343,7 +1345,7 @@ function evalExpr(
         ast.caseInsensitive && nodeInfo(ast, colMap).collation?.asciiCase === true;
       const preRegex = asciiFold
         ? undefined
-        : precompiled?.likeRegexByNode.get(ast);
+        : precompiled?.likeRegexByNode?.get(ast);
       if (preRegex !== undefined) {
         if (preRegex === "NULL") return null;
         const matched = preRegex.test(String(target));
@@ -1429,7 +1431,7 @@ function evalExpr(
           ast.fnName === "ILIKE" &&
           nodeInfo(ast, colMap).collation?.asciiCase === true
             ? undefined
-            : precompiled?.likeRegexByNode.get(ast);
+            : precompiled?.likeRegexByNode?.get(ast);
         if (preRegex !== undefined) {
           const target = evalExpr(
             ast.args[0]!,
