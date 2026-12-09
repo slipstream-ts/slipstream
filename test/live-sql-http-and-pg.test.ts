@@ -706,6 +706,142 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       }
     }
   });
+
+  it("preserves JSON string scalars & JSON null across wire serialization and bounds SSE backlog backpressure", async () => {
+    const docsRel: RelationInfo = {
+      oid: 5099,
+      schema: "public",
+      table: "docs",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "payload", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+      ],
+    };
+    const initialDocs: RowData[] = [
+      { id: 1, payload: '"hello"' },
+      { id: 2, payload: '"123"' },
+      { id: 3, payload: "null" },
+      { id: 4, payload: null },
+      { id: 5, payload: '{"ok":true}' },
+    ];
+    const snapshotProvider: SnapshotProvider = {
+      getRelationInfo: async (_s, t) => (t === "docs" ? docsRel : null),
+      queryTableSnapshot: async () => ({
+        relation: docsRel,
+        lsn: 10n,
+        rows: [...initialDocs],
+      }),
+    };
+
+    const server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+    });
+
+    try {
+      // 1. Stateless linear query (no ORDER BY) AND DBSP query (with ORDER BY)
+      for (const sql of [
+        "SELECT id, payload FROM docs",
+        "SELECT id, payload, '\"quoted\"'::jsonb AS lit FROM docs ORDER BY id ASC",
+      ]) {
+        const directRes = await fetch(
+          `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&format=rows`
+        );
+        assert.equal(directRes.status, 200);
+        const directBody = (await directRes.json()) as { rows: RowData[] };
+        const sortedDirect = [...directBody.rows].sort(
+          (a, b) => Number(a.id) - Number(b.id)
+        );
+        assert.equal(sortedDirect[0]?.payload, "hello");
+        assert.equal(sortedDirect[1]?.payload, "123");
+        assert.equal(sortedDirect[2]?.payload, null);
+        assert.equal(sortedDirect[3]?.payload, null);
+        assert.deepEqual(sortedDirect[4]?.payload, { ok: true });
+
+        const stream = new LiveQueryStream({
+          url: `${server.url}/v1/query`,
+          sql,
+          subscribe: false,
+        });
+        try {
+          const rows = [...(await stream.waitForUpToDate())].sort(
+            (a, b) => Number(a.id) - Number(b.id)
+          );
+          assert.equal(rows[0]?.payload, "hello");
+          assert.equal(typeof rows[1]?.payload, "string");
+          assert.equal(rows[1]?.payload, "123");
+          assert.equal(rows[2]?.payload, null);
+          assert.equal(rows[3]?.payload, null);
+          assert.deepEqual(rows[4]?.payload, { ok: true });
+          if (sql.includes("lit")) {
+            assert.equal(rows[0]?.lit, "quoted");
+          }
+        } finally {
+          stream.close();
+        }
+      }
+
+      // 2. Demand-driven SSE backpressure: generate a 3,500-row backlog and verify
+      // `serveLiveQuerySse` pauses `readChunkRaw` while the ReadableStream consumer is paused!
+      const sql = "SELECT id, payload FROM docs";
+      const initRes = await fetch(
+        `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&offset=-1`
+      );
+      const handle = initRes.headers.get(SHAPE_HANDLE_HEADER)!;
+      const startOffset = initRes.headers.get(CHUNK_LAST_OFFSET_HEADER)!;
+
+      const bulkChanges = Array.from({ length: 3500 }, (_, idx) => ({
+        kind: "insert" as const,
+        relation: docsRel,
+        newRow: { id: 100 + idx, payload: '"item"' },
+      }));
+      await server.liveQueryManager.applyTransaction({
+        xid: 1,
+        lsn: 20n,
+        commitTimestampUs: 1000n,
+        changes: bulkChanges,
+      });
+
+      const inst = server.liveQueryManager.getByHandle(handle)!;
+      const origReadChunkRaw = inst.readChunkRaw.bind(inst);
+      let rowsScannedBySse = 0;
+      inst.readChunkRaw = (afterOffset: string, limit: number) => {
+        const res = origReadChunkRaw(afterOffset, limit);
+        rowsScannedBySse += res.rawJsonItems.length;
+        return res;
+      };
+
+      const sseReq = new Request(
+        `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&offset=${startOffset}&handle=${handle}&live=true&live_sse=true`
+      );
+      const sseWebRes = await server.handler(sseReq);
+      assert.equal(sseWebRes.status, 200);
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Without pulling from `sseWebRes.body`, highWaterMark (4 chunks * 256 items = 1024)
+      // must stop `drainPending` well before scanning all 3,500 backlog rows!
+      assert.ok(
+        rowsScannedBySse <= 2048,
+        `expected SSE backpressure to bound scanned backlog <= 2048 rows before pull, got ${rowsScannedBySse}`
+      );
+
+      // Now consume the stream and verify all 3,500 rows + `up-to-date` arrive cleanly, then cancel
+      const reader = sseWebRes.body!.getReader();
+      const decoder = new TextDecoder();
+      let combined = "";
+      while (!combined.includes('"control":"up-to-date"')) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        combined += decoder.decode(value, { stream: true });
+      }
+      assert.equal(rowsScannedBySse, 3500);
+      await reader.cancel();
+    } finally {
+      await server.stop();
+    }
+  });
 });
 
 // ============================================================================

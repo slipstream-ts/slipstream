@@ -26,6 +26,7 @@ import {
   type PipedOperator,
 } from "@tanstack/db-ivm";
 import type { FuncCall, Node, SortBy } from "libpg-query";
+import { JSON_NULL } from "../pg/oids.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   PgSnapshot,
@@ -92,6 +93,7 @@ function needsTaggedEncoding(val: unknown): boolean {
 
 function toTaggedJsonValue(val: unknown): unknown {
   if (val === null) return null;
+  if (val === JSON_NULL) return { $ivm: "jn" };
   if (val === undefined) return { $ivm: "u" };
   if (typeof val === "boolean" || typeof val === "string") return val;
   if (typeof val === "number") {
@@ -155,6 +157,8 @@ function fromTaggedJsonValue(raw: unknown): unknown {
     switch (rec.$ivm) {
       case "u":
         return undefined;
+      case "jn":
+        return JSON_NULL;
       case "bi":
         return BigInt(rec.v as string);
       case "num":

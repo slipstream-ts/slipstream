@@ -19,13 +19,16 @@ import {
   createLiveQueryHttpHandler,
   LiveQueryManager,
   MemoryShapeLogStore,
+  PostgresWireClient,
   SnapshotWalBufferOverflowError,
   SqliteShapeLogStore,
+  WorkerSnapshotProvider,
   type RelationInfo,
   type RowData,
   type SnapshotProvider,
 } from "../src/index.ts";
 import { canonicalValueKey } from "../src/live/sql-evaluator.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const readingsRel: RelationInfo = {
   oid: 9601,
@@ -1929,6 +1932,67 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       assert.ok(new SnapshotWalBufferOverflowError("test") instanceof Error);
     } finally {
       manager.close();
+    }
+  });
+
+  it("bounds WorkerSnapshotProvider batch delivery across setImmediate yields and aborts worker cursor early on callback error", async (t) => {
+    if (!(await probeLivePostgres())) {
+      t.skip("PostgreSQL not reachable");
+      return;
+    }
+    const tbl = `ets_wk_flow_${Date.now().toString(36)}`;
+    const admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    await admin.connect();
+    const workerProvider = new WorkerSnapshotProvider({
+      databaseUrl: LIVE_PG_URL,
+      poolSize: 1,
+    });
+    try {
+      await admin.query(`
+        CREATE TABLE public."${tbl}" (id int4 PRIMARY KEY, val text);
+        INSERT INTO public."${tbl}" SELECT g, 'row-' || g FROM generate_series(1, 50) AS g;
+      `);
+
+      // 1. Cooperative `setImmediate` + delay on every batch of 2 rows (25 batches total)
+      let deliveredRows = 0;
+      await workerProvider.queryTableSnapshotStream(
+        { schema: "public", table: tbl, replica: "full" },
+        async (rows) => {
+          await new Promise<void>((r) => setImmediate(r));
+          await new Promise<void>((r) => setTimeout(r, 2));
+          deliveredRows += rows.length;
+        },
+        2
+      );
+      assert.equal(deliveredRows, 50);
+
+      // 2. Throwing `SnapshotWalBufferOverflowError` on batch 2 sends `streamAbort`,
+      // stopping the worker well before fetching all 25 batches and preserving the error!
+      let batchesSeenOnAbort = 0;
+      await assert.rejects(
+        () =>
+          workerProvider.queryTableSnapshotStream(
+            { schema: "public", table: tbl, replica: "full" },
+            async () => {
+              batchesSeenOnAbort++;
+              await new Promise<void>((r) => setImmediate(r));
+              if (batchesSeenOnAbort === 2) {
+                throw new SnapshotWalBufferOverflowError("overflow on batch 2");
+              }
+            },
+            2
+          ),
+        (err: unknown) =>
+          err instanceof Error && err.message.includes("overflow on batch 2")
+      );
+      assert.ok(
+        batchesSeenOnAbort <= 5,
+        `expected streamAbort credit window to stop worker early (<= 5 batches), saw ${batchesSeenOnAbort}`
+      );
+    } finally {
+      await workerProvider.close();
+      await admin.query(`DROP TABLE IF EXISTS public."${tbl}"`).catch(() => {});
+      await admin.close().catch(() => {});
     }
   });
 });
