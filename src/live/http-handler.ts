@@ -10,7 +10,7 @@
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
-import { scanSync } from "libpg-query";
+import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { ElectricAuthConfigObject } from "../http/auth.ts";
 import {
   baseCorsHeaders,
@@ -27,6 +27,7 @@ import {
 } from "./live-query-manager.ts";
 import {
   ensurePgParserLoaded,
+  extractStringList,
   LiveSqlSyntaxError,
   LiveSqlValidationError,
   parseLiveSelectSync,
@@ -64,8 +65,10 @@ export interface ElectricLiveQueryAuthTransform {
   /** Positional `$1..$N` parameters (`[v1, v2]` or `{ "1": v1, "2": v2 }`) */
   params?: LiveAuthParamsInput;
   /**
-   * Safely scope any client `SELECT` query by wrapping it in
-   * `SELECT * FROM (<query>) AS "__auth_scope" WHERE (<andWhere>)`
+   * Safely scope any client `SELECT` query by rewriting every physical base-table scan
+   * (across `FROM`, `JOIN`, subqueries, `UNION` branches, and CTE bodies) into a
+   * PostgreSQL RLS-style security-barrier subquery `(SELECT * FROM "schema"."table" WHERE (<andWhere>)) AS "alias"`
+   * BEFORE client `WHERE`, `JOIN`, aggregation, or `SELECT` projections run,
    * after AST validation via `libpg-query` and automatic `$1..$N` parameter shifting.
    */
   andWhere?:
@@ -268,6 +271,264 @@ export function shiftPostgresParams(sql: string, offset: number): string {
   return pieces.join("");
 }
 
+function quotePgIdent(ident: string): string {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
+function highestPostgresParam(sql: string): number {
+  const scanned = scanSync(sql);
+  const buf = Buffer.from(sql, "utf8");
+  let highest = 0;
+  for (const tok of scanned.tokens ?? []) {
+    if (tok.tokenName === "PARAM") {
+      const rawParam = buf.subarray(tok.start, tok.end).toString("utf8");
+      const num = Number(rawParam.slice(1));
+      if (num > highest) highest = num;
+    }
+  }
+  return highest;
+}
+
+/**
+ * Rewrites every physical base-table `RangeVar` in `sql` into an RLS-style
+ * security-barrier subquery `(SELECT * FROM "schema"."table" WHERE (<shiftedExtra>)) AS "alias"`
+ * so client projections (`SELECT 100 AS org_id`), `LEFT JOIN`s, subqueries, and CTEs
+ * can NEVER bypass or spoof the server's tenant predicate!
+ */
+function rewriteBaseTablesWithAuthPredicate(
+  sql: string,
+  physicalRangeVars: readonly RangeVar[],
+  shiftedExtra: string,
+  defaultSchema: string
+): string {
+  if (physicalRangeVars.length === 0) {
+    throw new LiveSqlValidationError(
+      "Tenant-scoped query must reference at least one base table"
+    );
+  }
+
+  const scanned = scanSync(sql);
+  const tokens = scanned.tokens ?? [];
+  const buf = Buffer.from(sql, "utf8");
+  const tokText = (idx: number): string => {
+    const t = tokens[idx];
+    if (!t) return "";
+    return buf.subarray(t.start, t.end).toString("utf8");
+  };
+  const tokIdxByStart = new Map<number, number>();
+  for (let i = 0; i < tokens.length; i++) {
+    tokIdxByStart.set(tokens[i]!.start, i);
+  }
+
+  const edits: Array<{ start: number; end: number; replacement: string }> = [];
+
+  for (const rv of physicalRangeVars) {
+    const loc = rv.location;
+    if (typeof loc !== "number" || loc < 0) {
+      throw new LiveSqlValidationError("Unable to locate base table reference in query");
+    }
+    const baseIdx = tokIdxByStart.get(loc);
+    if (baseIdx === undefined) {
+      throw new LiveSqlValidationError("Unable to align base table token in query");
+    }
+
+    let startIdx = baseIdx;
+    let cur = baseIdx;
+    if (tokText(cur).toLowerCase() === "only") {
+      cur++;
+    } else if (
+      rv.inh === false &&
+      startIdx > 0 &&
+      tokText(startIdx - 1).toLowerCase() === "only"
+    ) {
+      startIdx--;
+    }
+
+    if (rv.catalogname) {
+      cur++;
+      if (tokText(cur) !== ".") {
+        throw new LiveSqlValidationError("Malformed catalog-qualified table reference");
+      }
+      cur++;
+    }
+    if (rv.schemaname) {
+      cur++;
+      if (tokText(cur) !== ".") {
+        throw new LiveSqlValidationError("Malformed schema-qualified table reference");
+      }
+      cur++;
+    }
+
+    // Consume `relname`
+    if (cur >= tokens.length) {
+      throw new LiveSqlValidationError("Unexpected end of tokens in table reference");
+    }
+    cur++;
+
+    // Optional `FROM tbl *` inheritance marker
+    if (tokText(cur) === "*") {
+      cur++;
+    }
+
+    if (rv.alias) {
+      if (tokText(cur).toLowerCase() === "as") {
+        cur++;
+      }
+      if (cur >= tokens.length) {
+        throw new LiveSqlValidationError("Unexpected end of tokens in table alias");
+      }
+      cur++;
+
+      if (rv.alias.colnames && rv.alias.colnames.length > 0) {
+        if (tokText(cur) !== "(") {
+          throw new LiveSqlValidationError("Expected '(' for column alias list");
+        }
+        let depth = 0;
+        while (cur < tokens.length) {
+          const t = tokText(cur);
+          cur++;
+          if (t === "(") depth++;
+          else if (t === ")") {
+            depth--;
+            if (depth === 0) break;
+          }
+        }
+        if (depth !== 0) {
+          throw new LiveSqlValidationError("Unclosed column alias list");
+        }
+      }
+    }
+
+    const spanStart = tokens[startIdx]!.start;
+    const spanEnd = tokens[cur - 1]!.end;
+
+    const schema = rv.schemaname || defaultSchema;
+    const table = rv.relname ?? "";
+    const effectiveAlias = rv.alias?.aliasname || table;
+    const onlyPrefix = rv.inh === false ? "ONLY " : "";
+    const colAliases =
+      rv.alias?.colnames && rv.alias.colnames.length > 0
+        ? ` (${extractStringList(rv.alias.colnames).map(quotePgIdent).join(", ")})`
+        : "";
+
+    const replacement = `(SELECT * FROM ${onlyPrefix}${quotePgIdent(schema)}.${quotePgIdent(table)} WHERE (${shiftedExtra}\n)) AS ${quotePgIdent(effectiveAlias)}${colAliases}`;
+    edits.push({ start: spanStart, end: spanEnd, replacement });
+  }
+
+  edits.sort((a, b) => a.start - b.start);
+  for (let i = 1; i < edits.length; i++) {
+    if (edits[i]!.start < edits[i - 1]!.end) {
+      throw new LiveSqlValidationError("Overlapping table references in query");
+    }
+  }
+
+  const pieces: string[] = [];
+  let cursor = 0;
+  for (const edit of edits) {
+    pieces.push(buf.subarray(cursor, edit.start).toString("utf8"));
+    pieces.push(edit.replacement);
+    cursor = edit.end;
+  }
+  pieces.push(buf.subarray(cursor).toString("utf8"));
+  return pieces.join("");
+}
+
+/**
+ * Post-rewrite structural AST invariant: verifies that 100% of physical base-table
+ * `RangeVar`s in the rewritten `SelectStmt` sit inside single-table `SELECT * FROM tbl WHERE ...`
+ * barrier subqueries.
+ */
+function assertAllBaseTablesInsideAuthBarrier(
+  stmt: SelectStmt,
+  visibleCtes: ReadonlySet<string> = new Set(),
+  isBarrierSubselect = false
+): void {
+  const nextCtes = new Set(visibleCtes);
+  if (stmt.withClause?.ctes) {
+    const isRecursive = Boolean(stmt.withClause.recursive);
+    for (const cteNode of stmt.withClause.ctes) {
+      if (!("CommonTableExpr" in cteNode) || !cteNode.CommonTableExpr) continue;
+      const cte = cteNode.CommonTableExpr;
+      const cteName = cte.ctename ?? "";
+      if (isRecursive && cteName) nextCtes.add(cteName.toLowerCase());
+      if (cte.ctequery && "SelectStmt" in cte.ctequery && cte.ctequery.SelectStmt) {
+        assertAllBaseTablesInsideAuthBarrier(cte.ctequery.SelectStmt, nextCtes, false);
+      }
+      if (cteName) nextCtes.add(cteName.toLowerCase());
+    }
+  }
+
+  if (stmt.op && stmt.op !== "SETOP_NONE") {
+    if (stmt.larg) assertAllBaseTablesInsideAuthBarrier(stmt.larg, nextCtes, false);
+    if (stmt.rarg) assertAllBaseTablesInsideAuthBarrier(stmt.rarg, nextCtes, false);
+    return;
+  }
+
+  const checkFrom = (node: Node, allowPhysical: boolean): void => {
+    if ("RangeVar" in node && node.RangeVar) {
+      const rv = node.RangeVar;
+      if (!rv.schemaname && nextCtes.has((rv.relname ?? "").toLowerCase())) {
+        return;
+      }
+      if (!allowPhysical) {
+        throw new LiveSqlValidationError(
+          "Internal auth scope error: unwrapped physical table scan detected"
+        );
+      }
+      return;
+    }
+    if ("JoinExpr" in node && node.JoinExpr) {
+      if (node.JoinExpr.larg) checkFrom(node.JoinExpr.larg, false);
+      if (node.JoinExpr.rarg) checkFrom(node.JoinExpr.rarg, false);
+      if (node.JoinExpr.quals) checkExpr(node.JoinExpr.quals);
+      return;
+    }
+    if ("RangeSubselect" in node && node.RangeSubselect) {
+      const sub = node.RangeSubselect.subquery;
+      if (sub && "SelectStmt" in sub && sub.SelectStmt) {
+        const s = sub.SelectStmt;
+        const looksLikeBarrier =
+          Boolean(s.whereClause) &&
+          s.fromClause?.length === 1 &&
+          "RangeVar" in s.fromClause[0]! &&
+          (!s.op || s.op === "SETOP_NONE");
+        assertAllBaseTablesInsideAuthBarrier(s, nextCtes, looksLikeBarrier);
+      }
+    }
+  };
+
+  const checkExpr = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) checkExpr(item);
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    if ("SubLink" in rec && rec.SubLink) {
+      const sl = rec.SubLink as { testexpr?: unknown; subselect?: { SelectStmt?: SelectStmt } };
+      checkExpr(sl.testexpr);
+      if (sl.subselect?.SelectStmt) {
+        assertAllBaseTablesInsideAuthBarrier(sl.subselect.SelectStmt, nextCtes, false);
+      }
+      return;
+    }
+    for (const v of Object.values(rec)) checkExpr(v);
+  };
+
+  for (const fi of stmt.fromClause ?? []) {
+    checkFrom(fi, isBarrierSubselect && (stmt.fromClause?.length ?? 0) === 1 && Boolean(stmt.whereClause));
+  }
+  checkExpr(stmt.targetList);
+  checkExpr(stmt.whereClause);
+  checkExpr(stmt.groupClause);
+  checkExpr(stmt.havingClause);
+  checkExpr(stmt.windowClause);
+  checkExpr(stmt.sortClause);
+  checkExpr(stmt.limitCount);
+  checkExpr(stmt.limitOffset);
+  checkExpr(stmt.valuesLists);
+}
+
 /**
  * Applies an `ElectricLiveQueryAuthTransform` (`sql`, `params`, `andWhere`) safely
  * after validating both SQL fragments through PostgreSQL's C parser (`libpg-query`).
@@ -295,9 +556,18 @@ export function applyLiveQueryAuthTransform(
   }
 
   // Validate base query AST first so multi-statement or comment injection cannot escape parens
-  parseLiveSelectSync(sql, defaultSchema);
+  const parsedBase = parseLiveSelectSync(sql, defaultSchema);
 
   if (transform.andWhere !== undefined) {
+    // Reject client queries that reference `$N` beyond `params.length` so clients
+    // cannot probe parameters appended by `andWhere`!
+    const highestBaseParam = highestPostgresParam(sql);
+    if (highestBaseParam > params.length) {
+      throw new LiveSqlValidationError(
+        `there is no parameter $${highestBaseParam}`
+      );
+    }
+
     const extraRaw =
       typeof transform.andWhere === "string"
         ? transform.andWhere.trim()
@@ -309,12 +579,38 @@ export function applyLiveQueryAuthTransform(
 
     if (extraRaw.length > 0) {
       // Validate predicate independently via Postgres parser (`SELECT 1 WHERE <extraRaw>`)
-      parseLiveSelectSync(`SELECT 1 WHERE ${extraRaw}`, defaultSchema);
+      const parsedPred = parseLiveSelectSync(
+        `SELECT 1 WHERE ${extraRaw}`,
+        defaultSchema
+      );
+      const highestExtraParam = highestPostgresParam(extraRaw);
+      if (highestExtraParam > extraParams.length) {
+        throw new LiveSqlValidationError(
+          `andWhere predicate references $${highestExtraParam} but only ${extraParams.length} parameter(s) were supplied`
+        );
+      }
+
       const shiftedExtra = shiftPostgresParams(extraRaw, params.length);
-      sql = `SELECT * FROM (${sql}\n) AS "__auth_scope" WHERE (${shiftedExtra}\n)`;
+      sql = rewriteBaseTablesWithAuthPredicate(
+        sql,
+        parsedBase.physicalRangeVars,
+        shiftedExtra,
+        defaultSchema
+      );
       params = [...params, ...extraParams];
-      // Verify combined query parses cleanly
-      parseLiveSelectSync(sql, defaultSchema);
+      // Verify combined query parses cleanly and all physical base tables are inside auth barriers
+      const reparsed = parseLiveSelectSync(sql, defaultSchema);
+      if (
+        reparsed.physicalRangeVars.length !==
+        parsedBase.physicalRangeVars.length + parsedPred.physicalRangeVars.length * parsedBase.physicalRangeVars.length
+      ) {
+        throw new LiveSqlValidationError(
+          "Unexpected base table count after applying auth scope"
+        );
+      }
+      if (parsedPred.physicalRangeVars.length === 0) {
+        assertAllBaseTablesInsideAuthBarrier(reparsed.stmt);
+      }
     }
   }
 

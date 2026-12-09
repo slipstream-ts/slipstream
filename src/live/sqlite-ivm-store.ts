@@ -2830,7 +2830,8 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
   sharedRightHandle: string,
   other: IStreamBuilder<KeyValue<K, V2>>,
   mode: "inner" | "left",
-  peekExternalDeltaB: () => ReadonlyMap<string, DeltaBucket<K, V2>> | null
+  peekExternalDeltaB: () => ReadonlyMap<string, DeltaBucket<K, V2>> | null,
+  chargeWork?: (units: number) => void
 ): PipedOperator<
   KeyValue<K, V1>,
   KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
@@ -2890,6 +2891,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
               idxKey
             );
             if (bOld.length === 0) continue;
+            chargeWork?.(bucketA.entries.size * bOld.length);
             for (const entryA of bucketA.entries.values()) {
               for (const entryB of bOld) {
                 results.push([
@@ -2910,6 +2912,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
               idxKey
             );
             if (aOld.length === 0) continue;
+            chargeWork?.(aOld.length * bucketB.entries.size);
             for (const entryA of aOld) {
               for (const entryB of bucketB.entries.values()) {
                 results.push([
@@ -2926,6 +2929,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
             if (bucketA.entries.size === 0) continue;
             const bucketB = uncommittedExtOverlay.get(idxKey);
             if (!bucketB || bucketB.entries.size === 0) continue;
+            chargeWork?.(bucketA.entries.size * bucketB.entries.size);
             for (const entryA of bucketA.entries.values()) {
               for (const entryB of bucketB.entries.values()) {
                 results.push([
@@ -2971,6 +2975,7 @@ export function createSqliteSharedRightJoinOperator<K, V1, V2>(
               indexAId,
               idxKey
             );
+            chargeWork?.(aOld.length);
             for (const entryA of aOld) {
               results.push([
                 [bucketB.rawKey, [entryA.value, null]],
@@ -3039,7 +3044,8 @@ export function createSqliteJoinOperator<K, V1, V2>(
   handle: string,
   opId: number,
   other: IStreamBuilder<KeyValue<K, V2>>,
-  mode: JoinMode
+  mode: JoinMode,
+  chargeWork?: (units: number) => void
 ): PipedOperator<
   KeyValue<K, V1>,
   KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
@@ -3073,6 +3079,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
               if (bucketA.entries.size === 0) continue;
               const bOld = store.getIndexEntries<V2>(handle, indexBId, idxKey);
               if (bOld.length === 0) continue;
+              chargeWork?.(bucketA.entries.size * bOld.length);
               for (const entryA of bucketA.entries.values()) {
                 for (const entryB of bOld) {
                   results.push([
@@ -3089,6 +3096,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
               if (bucketB.entries.size === 0) continue;
               const aOld = store.getIndexEntries<V1>(handle, indexAId, idxKey);
               if (aOld.length === 0) continue;
+              chargeWork?.(aOld.length * bucketB.entries.size);
               for (const entryA of aOld) {
                 for (const entryB of bucketB.entries.values()) {
                   results.push([
@@ -3105,6 +3113,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
               if (bucketA.entries.size === 0) continue;
               const bucketB = deltaB.get(idxKey);
               if (!bucketB || bucketB.entries.size === 0) continue;
+              chargeWork?.(bucketA.entries.size * bucketB.entries.size);
               for (const entryA of bucketA.entries.values()) {
                 for (const entryB of bucketB.entries.values()) {
                   results.push([
@@ -3145,6 +3154,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
             const bAfter = bBefore + bucketB.totalMult;
             if ((bBefore === 0) === (bAfter === 0)) continue;
             const aOld = store.getIndexEntries<V1>(handle, indexAId, idxKey);
+            chargeWork?.(aOld.length);
             for (const entryA of aOld) {
               results.push([
                 [bucketB.rawKey, [entryA.value, null]],
@@ -3182,6 +3192,7 @@ export function createSqliteJoinOperator<K, V1, V2>(
             const aAfter = aBefore + bucketA.totalMult;
             if ((aBefore === 0) === (aAfter === 0)) continue;
             const bOld = store.getIndexEntries<V2>(handle, indexBId, idxKey);
+            chargeWork?.(bOld.length);
             for (const entryB of bOld) {
               results.push([
                 [bucketA.rawKey, [null, entryB.value]],
@@ -3232,6 +3243,211 @@ export function createSqliteJoinOperator<K, V1, V2>(
               idxKey,
               bucketB.totalMult
             );
+          }
+        }
+
+        if (results.length > 0) {
+          outStream.writer.sendData(new MultiSet(results));
+        }
+      },
+    };
+
+    streamA.graph.addOperator(
+      operator as unknown as Parameters<typeof streamA.graph.addOperator>[0]
+    );
+    return outStream;
+  };
+}
+
+export function createBoundedInMemoryJoinOperator<K, V1, V2>(
+  other: IStreamBuilder<KeyValue<K, V2>>,
+  mode: JoinMode,
+  chargeWork?: (units: number) => void
+): PipedOperator<
+  KeyValue<K, V1>,
+  KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
+> {
+  const indexA = new Map<string, Map<string, { value: V1; mult: number }>>();
+  const indexB = new Map<string, Map<string, { value: V2; mult: number }>>();
+  const presenceA = new Map<string, number>();
+  const presenceB = new Map<string, number>();
+
+  return (streamA) => {
+    const readerA = streamA.connectReader();
+    const readerB = other.connectReader();
+    const outStream = streamA.graph.newInput<
+      KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
+    >();
+
+    const operator = {
+      hasPendingWork(): boolean {
+        return !readerA.isEmpty() || !readerB.isEmpty();
+      },
+      run(): void {
+        const deltaA = buildDeltaMap<K, V1>(readerA.drain());
+        const deltaB = buildDeltaMap<K, V2>(readerB.drain());
+        if (deltaA.size === 0 && deltaB.size === 0) return;
+
+        const results: Array<
+          [KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>, number]
+        > = [];
+
+        if (mode !== "anti") {
+          if (deltaA.size > 0) {
+            for (const [idxKey, bucketA] of deltaA) {
+              if (bucketA.entries.size === 0) continue;
+              const bOld = indexB.get(idxKey);
+              if (!bOld || bOld.size === 0) continue;
+              chargeWork?.(bucketA.entries.size * bOld.size);
+              for (const entryA of bucketA.entries.values()) {
+                for (const entryB of bOld.values()) {
+                  results.push([
+                    [bucketA.rawKey, [entryA.value, entryB.value]],
+                    entryA.mult * entryB.mult,
+                  ]);
+                }
+              }
+            }
+          }
+
+          if (deltaB.size > 0) {
+            for (const [idxKey, bucketB] of deltaB) {
+              if (bucketB.entries.size === 0) continue;
+              const aOld = indexA.get(idxKey);
+              if (!aOld || aOld.size === 0) continue;
+              chargeWork?.(aOld.size * bucketB.entries.size);
+              for (const entryA of aOld.values()) {
+                for (const entryB of bucketB.entries.values()) {
+                  results.push([
+                    [bucketB.rawKey, [entryA.value, entryB.value]],
+                    entryA.mult * entryB.mult,
+                  ]);
+                }
+              }
+            }
+          }
+
+          if (deltaA.size > 0 && deltaB.size > 0) {
+            for (const [idxKey, bucketA] of deltaA) {
+              if (bucketA.entries.size === 0) continue;
+              const bucketB = deltaB.get(idxKey);
+              if (!bucketB || bucketB.entries.size === 0) continue;
+              chargeWork?.(bucketA.entries.size * bucketB.entries.size);
+              for (const entryA of bucketA.entries.values()) {
+                for (const entryB of bucketB.entries.values()) {
+                  results.push([
+                    [bucketA.rawKey, [entryA.value, entryB.value]],
+                    entryA.mult * entryB.mult,
+                  ]);
+                }
+              }
+            }
+          }
+        }
+
+        if (mode === "left" || mode === "full" || mode === "anti") {
+          for (const [idxKey, bucketA] of deltaA) {
+            if (bucketA.entries.size === 0) continue;
+            const bBefore = presenceB.get(idxKey) ?? 0;
+            const bAfter = bBefore + (deltaB.get(idxKey)?.totalMult ?? 0);
+            if (bAfter === 0) {
+              chargeWork?.(bucketA.entries.size);
+              for (const entryA of bucketA.entries.values()) {
+                results.push([
+                  [bucketA.rawKey, [entryA.value, null]],
+                  entryA.mult,
+                ]);
+              }
+            }
+          }
+          for (const [idxKey, bucketB] of deltaB) {
+            if (bucketB.totalMult === 0) continue;
+            const bBefore = presenceB.get(idxKey) ?? 0;
+            const bAfter = bBefore + bucketB.totalMult;
+            if ((bBefore === 0) === (bAfter === 0)) continue;
+            const aOld = indexA.get(idxKey);
+            if (aOld && aOld.size > 0) {
+              chargeWork?.(aOld.size);
+              for (const entryA of aOld.values()) {
+                results.push([
+                  [bucketB.rawKey, [entryA.value, null]],
+                  bBefore === 0 ? -entryA.mult : entryA.mult,
+                ]);
+              }
+            }
+          }
+        }
+
+        if (mode === "right" || mode === "full") {
+          for (const [idxKey, bucketB] of deltaB) {
+            if (bucketB.entries.size === 0) continue;
+            const aBefore = presenceA.get(idxKey) ?? 0;
+            const aAfter = aBefore + (deltaA.get(idxKey)?.totalMult ?? 0);
+            if (aAfter === 0) {
+              chargeWork?.(bucketB.entries.size);
+              for (const entryB of bucketB.entries.values()) {
+                results.push([
+                  [bucketB.rawKey, [null, entryB.value]],
+                  entryB.mult,
+                ]);
+              }
+            }
+          }
+          for (const [idxKey, bucketA] of deltaA) {
+            if (bucketA.totalMult === 0) continue;
+            const aBefore = presenceA.get(idxKey) ?? 0;
+            const aAfter = aBefore + bucketA.totalMult;
+            if ((aBefore === 0) === (aAfter === 0)) continue;
+            const bOld = indexB.get(idxKey);
+            if (bOld && bOld.size > 0) {
+              chargeWork?.(bOld.size);
+              for (const entryB of bOld.values()) {
+                results.push([
+                  [bucketA.rawKey, [null, entryB.value]],
+                  aBefore === 0 ? -entryB.mult : entryB.mult,
+                ]);
+              }
+            }
+          }
+        }
+
+        for (const [idxKey, bucketA] of deltaA) {
+          let mapA = indexA.get(idxKey);
+          if (!mapA) {
+            mapA = new Map();
+            indexA.set(idxKey, mapA);
+          }
+          for (const [valHash, entryA] of bucketA.entries) {
+            const ex = mapA.get(valHash);
+            const next = (ex?.mult ?? 0) + entryA.mult;
+            if (next === 0) mapA.delete(valHash);
+            else mapA.set(valHash, { value: entryA.value, mult: next });
+          }
+          if (mapA.size === 0) indexA.delete(idxKey);
+          if (bucketA.totalMult !== 0) {
+            const nextP = (presenceA.get(idxKey) ?? 0) + bucketA.totalMult;
+            if (nextP === 0) presenceA.delete(idxKey);
+            else presenceA.set(idxKey, nextP);
+          }
+        }
+
+        for (const [idxKey, bucketB] of deltaB) {
+          let mapB = indexB.get(idxKey);
+          if (!mapB) {
+            mapB = new Map();
+            indexB.set(idxKey, mapB);
+          }
+          for (const [valHash, entryB] of bucketB.entries) {
+            const ex = mapB.get(valHash);
+            const next = (ex?.mult ?? 0) + entryB.mult;
+            if (next === 0) mapB.delete(valHash);
+            else mapB.set(valHash, { value: entryB.value, mult: next });
+          }
+          if (mapB.size === 0) indexB.delete(idxKey);
+          if (bucketB.totalMult !== 0) {
+            const nextP = (presenceB.get(idxKey) ?? 0) + bucketB.totalMult;
+            if (nextP === 0) presenceB.delete(idxKey);
+            else presenceB.set(idxKey, nextP);
           }
         }
 

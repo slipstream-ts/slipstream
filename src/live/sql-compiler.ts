@@ -30,7 +30,6 @@ import {
   consolidate,
   distinct,
   filter,
-  join,
   map,
   output,
   reduce,
@@ -87,6 +86,7 @@ import {
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
 import {
+  createBoundedInMemoryJoinOperator,
   createSqliteAlgebraicGroupByOperator,
   createSqliteDistinctOperator,
   createSqliteExistsSummaryOperator,
@@ -399,16 +399,22 @@ function createInMemoryTopKOperator(
   });
 }
 
-function createInMemoryOperatorBackend(): OperatorBackend {
+/** Default per-step and materialized output work budget preventing Cartesian join CPU/RAM DoS. */
+export const DEFAULT_MAX_QUERY_WORK_UNITS = 500_000;
+
+function createInMemoryOperatorBackend(
+  chargeWork?: (units: number) => void
+): OperatorBackend {
   return {
     opJoin<K, V1, V2>(
       other: IStreamBuilder<KeyValue<K, V2>>,
       mode: JoinMode
     ) {
-      return join(other, mode) as unknown as PipedOperator<
-        KeyValue<K, V1>,
-        KeyValue<K, [V1, V2] | [V1, null] | [null, V2]>
-      >;
+      return createBoundedInMemoryJoinOperator<K, V1, V2>(
+        other,
+        mode,
+        chargeWork
+      );
     },
     opReduce(fn) {
       return reduce(fn);
@@ -434,7 +440,8 @@ function createSqliteOperatorBackend(
     tokens: string[];
     usesAlgebraicExtrema: boolean;
     usesTopK: boolean;
-  }
+  },
+  chargeWork?: (units: number) => void
 ): OperatorBackend {
   let opCounter = 0;
   return {
@@ -446,7 +453,8 @@ function createSqliteOperatorBackend(
         binding.handle,
         id,
         other,
-        mode
+        mode,
+        chargeWork
       );
     },
     opReduce(fn) {
@@ -519,7 +527,8 @@ function createSqliteOperatorBackend(
         sharedRightHandle,
         other,
         mode,
-        () => getActiveExternalSharedDeltas()?.get(sharedRightHandle) ?? null
+        () => getActiveExternalSharedDeltas()?.get(sharedRightHandle) ?? null,
+        chargeWork
       );
     },
   };
@@ -540,6 +549,7 @@ interface CompilerEnv extends OperatorBackend {
   readonly ivmBinding?: SqliteCircuitStateBinding;
   readonly physicalTableOccurrences: ReadonlyMap<string, number>;
   readonly sharedRightTables: Map<string, SharedRightTableDescriptor>;
+  readonly chargeWork: (units: number) => void;
   nextNullSalt: () => number;
 }
 
@@ -549,11 +559,26 @@ export function compileLiveSqlCircuit(options: {
   catalog: TableSchemaCatalog;
   defaultSchema?: string;
   ivmState?: SqliteCircuitStateBinding;
+  maxQueryWorkBudget?: number;
 }): CompiledLiveSqlCircuit {
   const defaultSchema = options.defaultSchema ?? "public";
   const params = options.params ?? [];
   const parsed = parseLiveSelectSync(options.sql, defaultSchema);
   const ivmState = options.ivmState;
+  const maxWorkBudget =
+    options.maxQueryWorkBudget ?? DEFAULT_MAX_QUERY_WORK_UNITS;
+  let stepWorkUnits = 0;
+  let totalMaterializedOutputRows = 0;
+
+  const chargeWork = (units: number): void => {
+    if (units <= 0 || maxWorkBudget <= 0) return;
+    stepWorkUnits += units;
+    if (stepWorkUnits > maxWorkBudget) {
+      throw new LiveSqlValidationError(
+        `Query exceeded maximum evaluation work budget (${maxWorkBudget} tuple operations); add join predicates or tighten filters`
+      );
+    }
+  };
 
   const graph = new D2();
   const baseTableStreams = new Map<
@@ -594,9 +619,10 @@ export function compileLiveSqlCircuit(options: {
     ? createSqliteOperatorBackend(
         ivmState,
         () => activeExternalSharedDeltas,
-        planRecorder
+        planRecorder,
+        chargeWork
       )
-    : createInMemoryOperatorBackend();
+    : createInMemoryOperatorBackend(chargeWork);
   const physicalTableOccurrences = countRangeVarOccurrences(
     parsed.stmt,
     defaultSchema
@@ -616,6 +642,7 @@ export function compileLiveSqlCircuit(options: {
     ivmBinding: ivmState,
     physicalTableOccurrences,
     sharedRightTables,
+    chargeWork,
     nextNullSalt: () => ++saltCounter,
   };
 
@@ -633,7 +660,9 @@ export function compileLiveSqlCircuit(options: {
 
   compiled.stream.pipe(
     output((ms) => {
-      for (const [[_corrKey, tuple], delta] of ms.getInner()) {
+      const inner = ms.getInner();
+      chargeWork(inner.length);
+      for (const [[_corrKey, tuple], delta] of inner) {
         if (delta === 0) continue;
         const tKey = canonicalTupleKey(tuple);
         let prevMult: number;
@@ -662,6 +691,19 @@ export function compileLiveSqlCircuit(options: {
             existing.count = nextMult;
             if (delta > 0) existing.tuple = tuple;
           }
+        }
+
+        const posBefore = Math.max(0, prevMult);
+        const posAfter = Math.max(0, nextMult);
+        totalMaterializedOutputRows += posAfter - posBefore;
+        if (
+          maxWorkBudget > 0 &&
+          posAfter > posBefore &&
+          totalMaterializedOutputRows > maxWorkBudget
+        ) {
+          throw new LiveSqlValidationError(
+            `Query exceeded maximum materialized output cardinality (${maxWorkBudget} rows); add filters or LIMIT`
+          );
         }
 
         const touched = lastTickTouched.get(tKey);
@@ -765,6 +807,7 @@ export function compileLiveSqlCircuit(options: {
     sharedRightTables,
 
     pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
+      stepWorkUnits = 0;
       lastTickTouched.clear();
       const exec = () => {
         let pushed = false;
@@ -1773,6 +1816,7 @@ function compileRecursiveCte(
             baseSnapshot,
             env
           );
+          env.chargeWork(stepOut.length);
           const nextWorking: TupleValues[] = [];
           for (const row of stepOut) {
             const tk = canonicalTupleKey(row);
@@ -1869,7 +1913,7 @@ function evaluateOneRecursiveStep(
 
   let salt = 0;
   const miniEnv: CompilerEnv = {
-    ...createInMemoryOperatorBackend(),
+    ...createInMemoryOperatorBackend(parentEnv.chargeWork),
     graph: miniGraph,
     catalog: parentEnv.catalog,
     defaultSchema: parentEnv.defaultSchema,
@@ -1884,6 +1928,7 @@ function evaluateOneRecursiveStep(
     },
     physicalTableOccurrences: parentEnv.physicalTableOccurrences,
     sharedRightTables: new Map(),
+    chargeWork: parentEnv.chargeWork,
     nextNullSalt: () => ++salt,
   };
 
@@ -2111,7 +2156,7 @@ function compileSetOperation(
 function compileValuesStmt(
   stmt: SelectStmt,
   env: CompilerEnv,
-  _isRootQuery: boolean
+  isRootQuery: boolean
 ): CompiledRelation {
   const rowsNodes = (stmt.valuesLists ?? []).map((rowNode) => {
     if (Array.isArray(rowNode)) return rowNode as Node[];
@@ -2130,7 +2175,7 @@ function compileValuesStmt(
   }
 
   const slots: ColumnSlot[] = colNames.map((name, idx) => ({
-    tableAlias: "",
+    tableAlias: `__select_${idx}__`,
     name,
     index: idx,
   }));
@@ -2174,12 +2219,53 @@ function compileValuesStmt(
     combined = combined ? combined.pipe(concat(rowStream)) : rowStream;
   }
 
-  return {
+  let resultRel: CompiledRelation = {
     stream: combined ?? env.domain.stream,
     layout,
     outerSlotMap,
     outputColumns: colNames.map((name) => ({ name, typeName: "text" })),
   };
+
+  if (
+    (stmt.sortClause && stmt.sortClause.length > 0) ||
+    stmt.limitCount ||
+    stmt.limitOffset
+  ) {
+    const ctx: EvalContext = {
+      layout: resultRel.layout,
+      params: env.params,
+      outerSlotMap: resultRel.outerSlotMap,
+    };
+    const resolvedSort = resolveSortClauseOrdinals(
+      stmt.sortClause ?? [],
+      0,
+      colCount,
+      colNames.map((name, idx) => ({
+        name,
+        expr: makeLocalSlotRefNode("", name),
+        fromStarSlotIndex: idx,
+      }))
+    );
+    const sortCmp =
+      resolvedSort.length > 0
+        ? buildTupleSortComparator(resolvedSort, ctx)
+        : undefined;
+
+    if (stmt.limitCount || stmt.limitOffset) {
+      resultRel = {
+        ...resultRel,
+        stream: resultRel.stream.pipe(
+          env.opTopK(resolvedSort, stmt.limitCount, stmt.limitOffset, ctx)
+        ),
+      };
+    }
+
+    if (isRootQuery && sortCmp) {
+      resultRel = { ...resultRel, outputComparator: sortCmp };
+    }
+  }
+
+  return resultRel;
 }
 
 // ============================================================================
@@ -2449,7 +2535,11 @@ function compileRangeFunction(
         const args = (fc.args ?? []).map((a) =>
           evalSqlExpr(a, corrTuple, domainCtx)
         );
-        const generatedValues = evaluateSetReturningFunction(fnName, args);
+        const generatedValues = evaluateSetReturningFunction(
+          fnName,
+          args,
+          env.chargeWork
+        );
 
         const counts = new Map<string, { val: TupleValues; count: number }>();
         for (const v of generatedValues) {
@@ -2495,7 +2585,8 @@ function compileRangeFunction(
 
 function evaluateSetReturningFunction(
   fnName: string,
-  args: readonly unknown[]
+  args: readonly unknown[],
+  chargeWork?: (units: number) => void
 ): unknown[] {
   if (fnName === "generate_series") {
     if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
@@ -2504,11 +2595,28 @@ function evaluateSetReturningFunction(
     const start = Number(args[0]);
     const stop = Number(args[1]);
     const step = args.length >= 3 ? Number(args[2]) : 1;
-    if (step === 0 || Number.isNaN(start) || Number.isNaN(stop) || Number.isNaN(step)) {
+    if (
+      step === 0 ||
+      !Number.isFinite(start) ||
+      !Number.isFinite(stop) ||
+      !Number.isFinite(step)
+    ) {
       throw new LiveSqlValidationError("step size cannot equal zero in generate_series");
     }
-    const out: number[] = [];
     const MAX_SERIES = 100_000;
+    const expectedLen =
+      (step > 0 && start > stop) || (step < 0 && start < stop)
+        ? 0
+        : Math.floor((stop - start) / step) + 1;
+    if (expectedLen > MAX_SERIES) {
+      throw new LiveSqlValidationError(
+        `generate_series() result (${expectedLen} rows) exceeds maximum live query series size (${MAX_SERIES})`
+      );
+    }
+    if (expectedLen > 0) {
+      chargeWork?.(expectedLen);
+    }
+    const out: number[] = [];
     if (step > 0) {
       for (let v = start; v <= stop && out.length < MAX_SERIES; v += step) {
         out.push(v);
@@ -2524,7 +2632,9 @@ function evaluateSetReturningFunction(
   if (fnName === "unnest") {
     const arr = args[0];
     if (arr === null || arr === undefined) return [];
-    return Array.isArray(arr) ? arr : [arr];
+    const list = Array.isArray(arr) ? arr : [arr];
+    chargeWork?.(list.length);
+    return list;
   }
 
   throw new LiveSqlValidationError(
@@ -4833,6 +4943,7 @@ export function compileLiveSql(options: {
   catalog: TableSchemaCatalog;
   defaultSchema?: string;
   ivmState?: SqliteCircuitStateBinding;
+  maxQueryWorkBudget?: number;
 }): CompiledLiveSqlCircuit {
   const prev = findOuterCorrelationRefsCatalogRef;
   findOuterCorrelationRefsCatalogRef = {

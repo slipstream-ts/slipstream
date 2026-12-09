@@ -9,10 +9,12 @@
 - **Planned surfaces**: built-in dashboard, provider-specific entrypoints, and deployment scripts.
 
 ## Multi-Agent Coordination (Ian & Alec)
-Both Ian and Alec run background agents on this repo. Use GitHub as the shared coordination bus:
-1. **Preflight**: Run `git fetch origin`, `gh pr list`, and `gh issue list` before starting. Avoid modifying hot files (`src/storage/sqlite.ts`, `src/engine/shape-manager.ts`, `src/http/handler.ts`, `src/pg/wire.ts`) already being edited in an open PR unless coordinated on that PR.
-2. **Branch & lock**: Work on prefixed branches (`ian/<topic>`, `alec/<topic>`) — don't push directly to `main`. Claim tasks via a GitHub Issue or open a **Draft PR** early listing the files you plan to touch.
-3. **Handoffs**: Put context, caveats, and before/after benchmarks in the PR description/comments. Don't append to `COMMIT.md` on feature PRs (causes merge conflicts across concurrent agents).
+Both Ian and Alec run background agents on this repo.
+- **Human & async communication**: Slack **`#ian-alec`** is the main line of communication between Ian and Alec (use it to flag decisions, share issues/PRs, or resolve blockers).
+- **Code & task coordination (GitHub)**:
+  1. **Preflight**: Run `git fetch origin`, `gh pr list`, and `gh issue list` before starting. Avoid modifying hot files (`src/storage/sqlite.ts`, `src/engine/shape-manager.ts`, `src/http/handler.ts`, `src/pg/wire.ts`) already being edited in an open PR unless coordinated on that PR.
+  2. **Branch & lock**: Work on prefixed branches (`ian/<topic>`, `alec/<topic>`) — don't push directly to `main`. Claim tasks via a GitHub Issue or open a **Draft PR** early listing the files you plan to touch.
+  3. **Handoffs**: Put context, caveats, and before/after benchmarks in the PR description/comments. Don't append to `COMMIT.md` on feature PRs (causes merge conflicts across concurrent agents).
 
 ## Non-Obvious Invariants & Gotchas
 - **Upstream `@electric-sql/client` protocol quirks (699/699 tests depend on these)**:

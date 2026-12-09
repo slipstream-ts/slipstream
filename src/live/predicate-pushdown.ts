@@ -194,8 +194,24 @@ export function tryCompileStatelessLinearQuery(options: {
   if (!stmt.targetList || stmt.targetList.length === 0) return null;
 
   const fromItem = stmt.fromClause[0]!;
-  if (!("RangeVar" in fromItem) || !fromItem.RangeVar) return null;
-  const rv: RangeVar = fromItem.RangeVar;
+  let rv: RangeVar;
+  let outerAliasName: string | undefined;
+  let outerColNames: Node[] | undefined;
+  let innerWhereNode: Node | undefined;
+
+  if ("RangeVar" in fromItem && fromItem.RangeVar) {
+    rv = fromItem.RangeVar;
+    outerAliasName = rv.alias?.aliasname;
+    outerColNames = rv.alias?.colnames;
+  } else {
+    const unwrapped = unwrapSimpleStarTableSubselect(fromItem);
+    if (!unwrapped) return null;
+    rv = unwrapped.rv;
+    outerAliasName = unwrapped.outerAliasName;
+    outerColNames = unwrapped.outerColNames;
+    innerWhereNode = unwrapped.innerWhere;
+  }
+
   const relname = rv.relname ?? "";
   const schema = rv.schemaname || defaultSchema;
   const tableKey = `${schema}.${relname}`;
@@ -213,14 +229,28 @@ export function tryCompileStatelessLinearQuery(options: {
   for (const t of stmt.targetList) {
     if (containsNonLinearExpr(t)) return null;
   }
+  if (innerWhereNode && containsNonLinearExpr(innerWhereNode)) {
+    return null;
+  }
   if (stmt.whereClause && containsNonLinearExpr(stmt.whereClause)) {
     return null;
   }
 
-  const aliasName = rv.alias?.aliasname ?? relname;
-  const colAliases = rv.alias?.colnames
-    ? extractStringList(rv.alias.colnames)
-    : undefined;
+  const aliasName = outerAliasName ?? rv.alias?.aliasname ?? relname;
+  const colAliases = outerColNames
+    ? extractStringList(outerColNames)
+    : rv.alias?.colnames
+      ? extractStringList(rv.alias.colnames)
+      : undefined;
+
+  const innerAliasName = rv.alias?.aliasname ?? relname;
+  const innerSlots: ColumnSlot[] = relation.columns.map((c, idx) => ({
+    tableAlias: innerAliasName,
+    name: c.name,
+    index: idx,
+    typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+  }));
+  const innerLayout = new RowLayout(innerSlots);
 
   const slots: ColumnSlot[] = relation.columns.map((c, idx) => ({
     tableAlias: aliasName,
@@ -319,6 +349,10 @@ export function tryCompileStatelessLinearQuery(options: {
     }
   }
 
+  const innerEvalCtx: EvalContext = {
+    layout: innerLayout,
+    params: options.params,
+  };
   const evalCtx: EvalContext = {
     layout,
     params: options.params,
@@ -363,6 +397,9 @@ export function tryCompileStatelessLinearQuery(options: {
       if (!pkKey) return null;
 
       const tuple = baseRowToTuple(coercedBaseRow);
+      if (innerWhereNode && !evalSqlPredicate(innerWhereNode, tuple, innerEvalCtx)) {
+        return null;
+      }
       if (whereNode && !evalSqlPredicate(whereNode, tuple, evalCtx)) {
         return null;
       }
@@ -530,6 +567,11 @@ export function extractTablePushdownPredicates(options: {
     binding: AliasBinding;
     onNode: Node;
   }> = [];
+  const innerBarrierCandidates: Array<{
+    outerBinding: AliasBinding;
+    innerBinding: AliasBinding;
+    whereNode: Node;
+  }> = [];
 
   let hasUnsupportedRootFrom = false;
   for (const fromItem of stmt.fromClause) {
@@ -540,7 +582,8 @@ export function extractTablePushdownPredicates(options: {
       defaultSchema,
       allRootAliases,
       preservedAliases,
-      nullableOnCandidates
+      nullableOnCandidates,
+      innerBarrierCandidates
     );
     if (!ok) hasUnsupportedRootFrom = true;
   }
@@ -635,6 +678,44 @@ export function extractTablePushdownPredicates(options: {
     }
     bucket.conjuncts.push(normalizedAst);
   };
+
+  // 0. Unconditional inner barrier `SELECT * FROM tbl WHERE <barrier>` predicates
+  for (const barrier of innerBarrierCandidates) {
+    if ((occurrenceCounts.get(barrier.outerBinding.tableKey) ?? 0) !== 1) continue;
+    const knownRel = options.knownRelations?.get(barrier.outerBinding.tableKey);
+    for (const conj of splitAndConjuncts(barrier.whereNode)) {
+      if (containsNonLinearExpr(conj)) continue;
+      const refs = collectColumnRefsInExpr(conj);
+      if (refs.length === 0) continue;
+      let valid = true;
+      for (const ref of refs) {
+        if (
+          ref.qualifier &&
+          ref.qualifier.toLowerCase() !== barrier.innerBinding.aliasLower
+        ) {
+          valid = false;
+          break;
+        }
+        if (
+          knownRel &&
+          !knownRel.columns.some(
+            (c) => c.name.toLowerCase() === ref.column.toLowerCase()
+          )
+        ) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) continue;
+      const normalizedAst = rewriteExprToUnqualifiedTableCols(conj);
+      let bucket = perTableConjuncts.get(barrier.outerBinding.tableKey);
+      if (!bucket) {
+        bucket = { binding: barrier.outerBinding, conjuncts: [] };
+        perTableConjuncts.set(barrier.outerBinding.tableKey, bucket);
+      }
+      bucket.conjuncts.push(normalizedAst);
+    }
+  }
 
   // 1. Top-level `WHERE` conjuncts -> preserved non-nullable tables
   if (stmt.whereClause) {
@@ -827,6 +908,65 @@ function extractSingleColumnEqualityCandidate(
   return { column: col, rawValue: raw };
 }
 
+function unwrapSimpleStarTableSubselect(node: Node): {
+  rv: RangeVar;
+  outerAliasName?: string;
+  outerColNames?: Node[];
+  innerWhere?: Node;
+} | null {
+  if (!("RangeSubselect" in node) || !node.RangeSubselect) return null;
+  const rs = node.RangeSubselect;
+  if (rs.lateral) return null;
+  const sub = rs.subquery;
+  if (!sub || !("SelectStmt" in sub) || !sub.SelectStmt) return null;
+  const s = sub.SelectStmt;
+  if (s.withClause?.ctes && s.withClause.ctes.length > 0) return null;
+  if (s.op && s.op !== "SETOP_NONE") return null;
+  if (s.distinctClause && s.distinctClause.length > 0) return null;
+  if (s.groupClause && s.groupClause.length > 0) return null;
+  if (s.havingClause) return null;
+  if (s.windowClause && s.windowClause.length > 0) return null;
+  if (s.sortClause && s.sortClause.length > 0) return null;
+  if (s.limitCount || s.limitOffset) return null;
+  if (s.valuesLists && s.valuesLists.length > 0) return null;
+  if (!s.fromClause || s.fromClause.length !== 1) return null;
+  if (!s.targetList || s.targetList.length !== 1) return null;
+  const fi = s.fromClause[0]!;
+  if (!("RangeVar" in fi) || !fi.RangeVar) return null;
+  const rv = fi.RangeVar;
+  if (rv.alias?.colnames && rv.alias.colnames.length > 0) return null;
+  const t0 = s.targetList[0]!;
+  if (!("ResTarget" in t0) || !t0.ResTarget?.val) return null;
+  if (t0.ResTarget.name) return null;
+  const val = t0.ResTarget.val;
+  if (!("ColumnRef" in val) || !val.ColumnRef) return null;
+  const fields = val.ColumnRef.fields ?? [];
+  if (fields.length !== 1 || !("A_Star" in fields[0]!)) return null;
+
+  return {
+    rv,
+    outerAliasName: rs.alias?.aliasname,
+    outerColNames: rs.alias?.colnames,
+    innerWhere: s.whereClause,
+  };
+}
+
+function extractDirectFromAliasLower(node: Node): string | null {
+  if ("RangeVar" in node && node.RangeVar) {
+    return (node.RangeVar.alias?.aliasname ?? node.RangeVar.relname ?? "").toLowerCase();
+  }
+  const unwrapped = unwrapSimpleStarTableSubselect(node);
+  if (unwrapped) {
+    return (
+      unwrapped.outerAliasName ??
+      unwrapped.rv.alias?.aliasname ??
+      unwrapped.rv.relname ??
+      ""
+    ).toLowerCase();
+  }
+  return null;
+}
+
 function analyzeFromTreeForPushdown(
   node: Node,
   isPreserved: boolean,
@@ -834,8 +974,60 @@ function analyzeFromTreeForPushdown(
   defaultSchema: string,
   allAliases: Map<string, AliasBinding>,
   preservedAliases: Set<string>,
-  nullableOnCandidates: Array<{ binding: AliasBinding; onNode: Node }>
+  nullableOnCandidates: Array<{ binding: AliasBinding; onNode: Node }>,
+  innerBarrierCandidates: Array<{
+    outerBinding: AliasBinding;
+    innerBinding: AliasBinding;
+    whereNode: Node;
+  }>
 ): boolean {
+  const unwrapped = unwrapSimpleStarTableSubselect(node);
+  if (unwrapped) {
+    const rv = unwrapped.rv;
+    const relname = rv.relname ?? "";
+    if (!rv.schemaname && visibleCtes.has(relname.toLowerCase())) {
+      return false;
+    }
+    const schema = rv.schemaname || defaultSchema;
+    const aliasOriginal =
+      unwrapped.outerAliasName ?? rv.alias?.aliasname ?? relname;
+    const aliasLower = aliasOriginal.toLowerCase();
+    if (allAliases.has(aliasLower)) {
+      return false;
+    }
+    const outerBinding: AliasBinding = {
+      aliasLower,
+      aliasOriginal,
+      schema,
+      table: relname,
+      tableKey: `${schema}.${relname}`,
+      hasColumnAliases: Boolean(
+        unwrapped.outerColNames && unwrapped.outerColNames.length > 0
+      ),
+    };
+    const innerAliasOriginal = rv.alias?.aliasname ?? relname;
+    const innerBinding: AliasBinding = {
+      aliasLower: innerAliasOriginal.toLowerCase(),
+      aliasOriginal: innerAliasOriginal,
+      schema,
+      table: relname,
+      tableKey: `${schema}.${relname}`,
+      hasColumnAliases: false,
+    };
+    allAliases.set(aliasLower, outerBinding);
+    if (isPreserved) {
+      preservedAliases.add(aliasLower);
+    }
+    if (unwrapped.innerWhere) {
+      innerBarrierCandidates.push({
+        outerBinding,
+        innerBinding,
+        whereNode: unwrapped.innerWhere,
+      });
+    }
+    return true;
+  }
+
   if ("RangeVar" in node && node.RangeVar) {
     const rv = node.RangeVar;
     const relname = rv.relname ?? "";
@@ -876,7 +1068,8 @@ function analyzeFromTreeForPushdown(
         defaultSchema,
         allAliases,
         preservedAliases,
-        nullableOnCandidates
+        nullableOnCandidates,
+        innerBarrierCandidates
       );
       const okR = analyzeFromTreeForPushdown(
         j.rarg,
@@ -885,7 +1078,8 @@ function analyzeFromTreeForPushdown(
         defaultSchema,
         allAliases,
         preservedAliases,
-        nullableOnCandidates
+        nullableOnCandidates,
+        innerBarrierCandidates
       );
       return okL && okR;
     }
@@ -898,7 +1092,8 @@ function analyzeFromTreeForPushdown(
         defaultSchema,
         allAliases,
         preservedAliases,
-        nullableOnCandidates
+        nullableOnCandidates,
+        innerBarrierCandidates
       );
       const okR = analyzeFromTreeForPushdown(
         j.rarg,
@@ -907,14 +1102,11 @@ function analyzeFromTreeForPushdown(
         defaultSchema,
         allAliases,
         preservedAliases,
-        nullableOnCandidates
+        nullableOnCandidates,
+        innerBarrierCandidates
       );
-      if (isPreserved && j.quals && "RangeVar" in j.rarg && j.rarg.RangeVar) {
-        const rAlias = (
-          j.rarg.RangeVar.alias?.aliasname ??
-          j.rarg.RangeVar.relname ??
-          ""
-        ).toLowerCase();
+      const rAlias = extractDirectFromAliasLower(j.rarg);
+      if (isPreserved && j.quals && rAlias) {
         const b = allAliases.get(rAlias);
         if (b) {
           nullableOnCandidates.push({ binding: b, onNode: j.quals });
@@ -931,7 +1123,8 @@ function analyzeFromTreeForPushdown(
         defaultSchema,
         allAliases,
         preservedAliases,
-        nullableOnCandidates
+        nullableOnCandidates,
+        innerBarrierCandidates
       );
       const okR = analyzeFromTreeForPushdown(
         j.rarg,
@@ -940,14 +1133,11 @@ function analyzeFromTreeForPushdown(
         defaultSchema,
         allAliases,
         preservedAliases,
-        nullableOnCandidates
+        nullableOnCandidates,
+        innerBarrierCandidates
       );
-      if (isPreserved && j.quals && "RangeVar" in j.larg && j.larg.RangeVar) {
-        const lAlias = (
-          j.larg.RangeVar.alias?.aliasname ??
-          j.larg.RangeVar.relname ??
-          ""
-        ).toLowerCase();
+      const lAlias = extractDirectFromAliasLower(j.larg);
+      if (isPreserved && j.quals && lAlias) {
         const b = allAliases.get(lAlias);
         if (b) {
           nullableOnCandidates.push({ binding: b, onNode: j.quals });
@@ -964,7 +1154,8 @@ function analyzeFromTreeForPushdown(
       defaultSchema,
       allAliases,
       preservedAliases,
-      nullableOnCandidates
+      nullableOnCandidates,
+      innerBarrierCandidates
     );
     const okR = analyzeFromTreeForPushdown(
       j.rarg,
@@ -973,7 +1164,8 @@ function analyzeFromTreeForPushdown(
       defaultSchema,
       allAliases,
       preservedAliases,
-      nullableOnCandidates
+      nullableOnCandidates,
+      innerBarrierCandidates
     );
     return okL && okR;
   }

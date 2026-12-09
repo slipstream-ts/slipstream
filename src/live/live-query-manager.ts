@@ -168,6 +168,13 @@ export interface LiveQueryManagerOptions {
    * `SqliteIvmStateStore` (`ivm_inflight_wal`) (default: `64 KiB` on disk IVM store).
    */
   snapshotWalSpillThresholdBytes?: number;
+  /**
+   * Maximum number of concurrent in-flight snapshot initializations/wakes before rejecting bursts
+   * with `SnapshotWalBufferOverflowError` (HTTP 503 `Retry-After: 1`) (default: `64`).
+   */
+  maxConcurrentSnapshots?: number;
+  /** Per-step and materialized output tuple work budget for stateful DBSP queries (default: `500_000`). */
+  maxQueryWorkBudget?: number;
   defaultSchema?: string;
   chunkBytesThreshold?: number;
   onQueryError?: (handle: string, error: Error) => void;
@@ -194,6 +201,7 @@ const DEFAULT_DISK_MAX_SNAPSHOT_WAL_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MEM_MAX_SNAPSHOT_WAL_BYTES = 8 * 1024 * 1024;
 const DEFAULT_DISK_MAX_TOTAL_SNAPSHOT_WAL_BYTES = 128 * 1024 * 1024;
 const DEFAULT_MEM_MAX_TOTAL_SNAPSHOT_WAL_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_CONCURRENT_SNAPSHOTS = 64;
 const INFLIGHT_WAL_REPLAY_PAGE_SIZE = 128;
 
 /** PostgreSQL types where SQL `=` matches `canonicalValueKey(coerceTypedValue(v))` 1:1 (no trailing-space/scale quirks). */
@@ -362,6 +370,11 @@ class BoundedSnapshotWalBuffer {
   private readonly relevantTables: Set<string>;
   private readonly pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
   private readonly params: readonly unknown[];
+  private readonly onExcludeTable?: (
+    buf: BoundedSnapshotWalBuffer,
+    tableKey: string
+  ) => void;
+  private readonly onUnregister?: (buf: BoundedSnapshotWalBuffer) => void;
   private readonly gateCacheByRelRef = new WeakMap<
     RelationInfo,
     CompiledRowGate | null
@@ -387,16 +400,34 @@ class BoundedSnapshotWalBuffer {
     relevantTables: Iterable<string>;
     pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
     params?: readonly unknown[];
+    onExcludeTable?: (buf: BoundedSnapshotWalBuffer, tableKey: string) => void;
+    onUnregister?: (buf: BoundedSnapshotWalBuffer) => void;
   }) {
     this.bufId = options.bufId;
     this.coordinator = options.coordinator;
     this.relevantTables = new Set(options.relevantTables);
     this.pushdowns = options.pushdowns;
     this.params = options.params ?? [];
+    this.onExcludeTable = options.onExcludeTable;
+    this.onUnregister = options.onUnregister;
+  }
+
+  public getRelevantTables(): ReadonlySet<string> {
+    return this.relevantTables;
   }
 
   public getMaxSeenLsn(): bigint {
     return this.maxSeenLsn;
+  }
+
+  public noteSeenLsn(lsn: bigint): void {
+    if (lsn > this.maxSeenLsn) {
+      this.maxSeenLsn = lsn;
+    }
+  }
+
+  public isOverflowed(): boolean {
+    return this.overflowError !== null;
   }
 
   public getInMemoryBytes(): number {
@@ -409,7 +440,9 @@ class BoundedSnapshotWalBuffer {
 
   public excludeTables(tables: Iterable<string>): void {
     for (const t of tables) {
-      this.relevantTables.delete(t);
+      if (this.relevantTables.delete(t)) {
+        this.onExcludeTable?.(this, t);
+      }
     }
   }
 
@@ -568,12 +601,14 @@ class BoundedSnapshotWalBuffer {
     if (!this.overflowError) {
       this.overflowError = new SnapshotWalBufferOverflowError(message);
     }
+    this.onUnregister?.(this);
     this.releaseStorage();
   }
 
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.onUnregister?.(this);
     this.coordinator.activeBuffers.delete(this.bufId);
     this.releaseStorage();
   }
@@ -917,6 +952,8 @@ export class LiveQueryManager {
   private readonly maxActiveQueries?: number;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
+  private readonly maxConcurrentSnapshots: number;
+  private readonly maxQueryWorkBudget?: number;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
   private readonly defaultSchema: string;
@@ -955,6 +992,10 @@ export class LiveQueryManager {
   private readonly inFlightWalBuffers = new Map<
     number,
     BoundedSnapshotWalBuffer
+  >();
+  private readonly inFlightWalBuffersByTable = new Map<
+    string,
+    Set<BoundedSnapshotWalBuffer>
   >();
   private readonly walBufferCoordinator: WalBufferCoordinator;
   /**
@@ -1010,6 +1051,9 @@ export class LiveQueryManager {
             Math.max(1, Math.floor(this.autoCompactThreshold / 5))
           )
         : 0);
+    this.maxConcurrentSnapshots =
+      options.maxConcurrentSnapshots ?? DEFAULT_MAX_CONCURRENT_SNAPSHOTS;
+    this.maxQueryWorkBudget = options.maxQueryWorkBudget;
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
     this.defaultSchema = options.defaultSchema ?? "public";
@@ -1085,6 +1129,42 @@ export class LiveQueryManager {
     };
   }
 
+  private registerInFlightWalBuffer(buf: BoundedSnapshotWalBuffer): void {
+    this.inFlightWalBuffers.set(buf.bufId, buf);
+    for (const tKey of buf.getRelevantTables()) {
+      let bucket = this.inFlightWalBuffersByTable.get(tKey);
+      if (!bucket) {
+        bucket = new Set();
+        this.inFlightWalBuffersByTable.set(tKey, bucket);
+      }
+      bucket.add(buf);
+    }
+  }
+
+  private detachWalBufferFromTable(
+    buf: BoundedSnapshotWalBuffer,
+    tKey: string
+  ): void {
+    const bucket = this.inFlightWalBuffersByTable.get(tKey);
+    if (bucket) {
+      bucket.delete(buf);
+      if (bucket.size === 0) {
+        this.inFlightWalBuffersByTable.delete(tKey);
+      }
+    }
+  }
+
+  private unregisterInFlightWalBuffer(buf: BoundedSnapshotWalBuffer): void {
+    if (!this.inFlightWalBuffers.has(buf.bufId)) return;
+    if (!buf.isOverflowed()) {
+      buf.noteSeenLsn(this.globalLastSeenLsn);
+    }
+    this.inFlightWalBuffers.delete(buf.bufId);
+    for (const tKey of buf.getRelevantTables()) {
+      this.detachWalBufferFromTable(buf, tKey);
+    }
+  }
+
   private createInFlightWalBuffer(
     relevantTables: Iterable<string>,
     pushdowns?: ReadonlyMap<string, TablePushdownPredicate>,
@@ -1098,9 +1178,11 @@ export class LiveQueryManager {
       relevantTables,
       pushdowns,
       params,
+      onExcludeTable: (b, tKey) => this.detachWalBufferFromTable(b, tKey),
+      onUnregister: (b) => this.unregisterInFlightWalBuffer(b),
     });
     if (register) {
-      this.inFlightWalBuffers.set(bufId, buf);
+      this.registerInFlightWalBuffer(buf);
     }
     return buf;
   }
@@ -1410,8 +1492,28 @@ export class LiveQueryManager {
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
 
     this.ivmStore.runInLazyBatch(() => {
-      if (this.inFlightWalBuffers.size > 0) {
-        for (const buf of this.inFlightWalBuffers.values()) {
+      if (this.inFlightWalBuffersByTable.size > 0 && tx.changes.length > 0) {
+        const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
+        for (const change of tx.changes) {
+          if (change.kind === "truncate") {
+            for (const rel of change.relations) {
+              const bucket = this.inFlightWalBuffersByTable.get(
+                `${rel.schema}.${rel.table}`
+              );
+              if (bucket) {
+                for (const buf of bucket) matchingWalBuffers.add(buf);
+              }
+            }
+          } else {
+            const bucket = this.inFlightWalBuffersByTable.get(
+              `${change.relation.schema}.${change.relation.table}`
+            );
+            if (bucket) {
+              for (const buf of bucket) matchingWalBuffers.add(buf);
+            }
+          }
+        }
+        for (const buf of matchingWalBuffers) {
           buf.push(tx, coercedCache);
         }
       }
@@ -1726,6 +1828,7 @@ export class LiveQueryManager {
       buf.dispose();
     }
     this.inFlightWalBuffers.clear();
+    this.inFlightWalBuffersByTable.clear();
     this.byHandle.clear();
     this.byQueryKey.clear();
     this.pushdownsByHandle.clear();
@@ -1839,6 +1942,16 @@ export class LiveQueryManager {
       return;
     }
 
+    if (
+      this.maxConcurrentSnapshots > 0 &&
+      this.inflightCreates.size + this.inflightWakes.size >=
+        this.maxConcurrentSnapshots
+    ) {
+      throw new SnapshotWalBufferOverflowError(
+        `Too many concurrent live query snapshots in flight (maxConcurrentSnapshots=${this.maxConcurrentSnapshots})`
+      );
+    }
+
     const wakePromise = (async () => {
       const parsed = await parseLiveSelect(inst.sql, inst.defaultSchema);
       const pushdowns =
@@ -1875,7 +1988,7 @@ export class LiveQueryManager {
           }
           throw err;
         } finally {
-          this.inFlightWalBuffers.delete(walBuf.bufId);
+          this.unregisterInFlightWalBuffer(walBuf);
         }
         this.replayBufferedWalOnInstance(inst, walBuf);
       } finally {
@@ -1917,6 +2030,16 @@ export class LiveQueryManager {
 
     const inflight = this.inflightCreates.get(queryKey);
     if (inflight) return inflight;
+
+    if (
+      this.maxConcurrentSnapshots > 0 &&
+      this.inflightCreates.size + this.inflightWakes.size >=
+        this.maxConcurrentSnapshots
+    ) {
+      throw new SnapshotWalBufferOverflowError(
+        `Too many concurrent live query snapshots in flight (maxConcurrentSnapshots=${this.maxConcurrentSnapshots})`
+      );
+    }
 
     const promise = this.createInstanceAcrossResets(queryKey, sql, params).finally(
       () => {
@@ -2002,6 +2125,7 @@ export class LiveQueryManager {
       chunkBytesThreshold: this.chunkBytesThreshold,
       autoCompactThreshold: this.autoCompactThreshold,
       autoCompactKeepTail: this.autoCompactKeepTail,
+      maxQueryWorkBudget: this.maxQueryWorkBudget,
     });
 
     const walBuf = this.createInFlightWalBuffer(
@@ -2036,7 +2160,7 @@ export class LiveQueryManager {
           }
         );
       } catch (err) {
-        this.inFlightWalBuffers.delete(walBuf.bufId);
+        this.unregisterInFlightWalBuffer(walBuf);
         this.detachSharedJoinsForHandle(handle);
         this.pushdownsByHandle.delete(handle);
         this.ivmStore.deleteQueryAll(handle);
@@ -2051,7 +2175,7 @@ export class LiveQueryManager {
         throw err;
       }
 
-      this.inFlightWalBuffers.delete(walBuf.bufId);
+      this.unregisterInFlightWalBuffer(walBuf);
       try {
         this.replayBufferedWalOnInstance(inst, walBuf);
       } catch (err) {
@@ -2679,7 +2803,7 @@ export class LiveQueryManager {
           this.ivmStore.clearSharedIndex(desc.sharedHandle);
           throw err;
         } finally {
-          this.inFlightWalBuffers.delete(walBuf.bufId);
+          this.unregisterInFlightWalBuffer(walBuf);
         }
 
         entry.lastAppliedLsn = entry.snapshotLsn;
@@ -2737,7 +2861,7 @@ export class LiveQueryManager {
         if (preSnapshotWalBuf) {
           walBuf.seedFrom(preSnapshotWalBuf);
         }
-        this.inFlightWalBuffers.set(walBuf.bufId, walBuf);
+        this.registerInFlightWalBuffer(walBuf);
 
         this.ivmStore.clearSharedIndex(desc.sharedHandle);
         const entry: SharedRightJoinEntry = {
@@ -2770,7 +2894,7 @@ export class LiveQueryManager {
           this.ivmStore.clearSharedIndex(desc.sharedHandle);
           throw err;
         } finally {
-          this.inFlightWalBuffers.delete(walBuf.bufId);
+          this.unregisterInFlightWalBuffer(walBuf);
         }
 
         try {
@@ -3450,6 +3574,7 @@ export class LiveQueryManager {
               meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
             autoCompactThreshold: this.autoCompactThreshold,
             autoCompactKeepTail: this.autoCompactKeepTail,
+            maxQueryWorkBudget: this.maxQueryWorkBudget,
           });
 
           if (
@@ -3499,6 +3624,7 @@ export class LiveQueryManager {
             meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
           autoCompactThreshold: this.autoCompactThreshold,
           autoCompactKeepTail: this.autoCompactKeepTail,
+          maxQueryWorkBudget: this.maxQueryWorkBudget,
         });
 
         const walBuf = this.createInFlightWalBuffer(
@@ -3533,7 +3659,7 @@ export class LiveQueryManager {
               }
             );
           } finally {
-            this.inFlightWalBuffers.delete(walBuf.bufId);
+            this.unregisterInFlightWalBuffer(walBuf);
           }
           this.replayBufferedWalOnInstance(inst, walBuf);
           this.registerInstance(inst);
