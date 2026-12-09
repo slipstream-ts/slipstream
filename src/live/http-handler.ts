@@ -821,11 +821,9 @@ export function createLiveQueryHttpHandler(
 
     let forcePrivateCache = Boolean(options.secret);
     let extraAuthHeaders: Record<string, string> | undefined;
-    let principalId: string | undefined;
-    const rawAuthHeader = request.headers.get("authorization");
-    if (rawAuthHeader) {
-      principalId = `auth:${createHash("sha256").update(rawAuthHeader, "utf8").digest("hex").slice(0, 24)}`;
-    }
+    let principalId: string | undefined = hasValidSecret
+      ? "principal:__secret__"
+      : undefined;
 
     if (options.authorizeQuery) {
       await ensurePgParserLoaded();
@@ -937,6 +935,19 @@ export function createLiveQueryHttpHandler(
         }
         extraAuthHeaders = authRes.headers;
       }
+      if (!principalId) {
+        const rawCookieHeader = request.headers.get("cookie");
+        const rawAuthHeader = request.headers.get("authorization");
+        if (rawCookieHeader) {
+          principalId = `cookie:${createHash("sha256").update(rawCookieHeader, "utf8").digest("hex").slice(0, 24)}`;
+        } else if (rawAuthHeader) {
+          principalId = `auth:${createHash("sha256").update(rawAuthHeader, "utf8").digest("hex").slice(0, 24)}`;
+        } else {
+          principalId = "anon";
+        }
+      }
+    } else if (!principalId) {
+      principalId = "anon";
     }
 
     if (!sql) {

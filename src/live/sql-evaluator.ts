@@ -1833,19 +1833,19 @@ function evalScalarFuncCall(
       const s = String(args[0]);
       if (args.length < 2) return s.trim();
       const chars = escapeCharClass(String(args[1]));
-      return s.replace(new RegExp(`^[${chars}]+|[${chars}]+$`, "g"), "");
+      return s.replace(new RegExp(`^[${chars}]+|[${chars}]+$`, "gu"), "");
     }
     case "ltrim": {
       const s = String(args[0]);
       if (args.length < 2) return s.replace(/^\s+/, "");
       const chars = escapeCharClass(String(args[1]));
-      return s.replace(new RegExp(`^[${chars}]+`, "g"), "");
+      return s.replace(new RegExp(`^[${chars}]+`, "gu"), "");
     }
     case "rtrim": {
       const s = String(args[0]);
       if (args.length < 2) return s.replace(/\s+$/, "");
       const chars = escapeCharClass(String(args[1]));
-      return s.replace(new RegExp(`[${chars}]+$`, "g"), "");
+      return s.replace(new RegExp(`[${chars}]+$`, "gu"), "");
     }
     case "substr":
     case "substring": {
