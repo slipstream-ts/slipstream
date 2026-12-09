@@ -236,6 +236,9 @@ export class LiveQueryStream<T extends RowData = RowData> {
     if (this.stoppedOnFatalError && this.lastError) {
       throw this.lastError;
     }
+    if (this.closed) {
+      throw new Error("LiveQuery closed before reaching up-to-date");
+    }
     await new Promise<void>((resolve, reject) => {
       this.upToDateWaiters.push({ resolve, reject });
     });
@@ -280,8 +283,13 @@ export class LiveQueryStream<T extends RowData = RowData> {
       this.resumeGateResolve = null;
       wake();
     }
+    const closeErr = new Error("LiveQuery closed before reaching up-to-date");
     for (const w of this.upToDateWaiters.splice(0)) {
-      w.resolve();
+      if (this.upToDate) {
+        w.resolve();
+      } else {
+        w.reject(closeErr);
+      }
     }
   }
 

@@ -1143,6 +1143,12 @@ export class Shape<T extends RowData = RowData> {
   }
 
   unsubscribe(): void {
+    if (!this.readySettled) {
+      this.readySettled = true;
+      this.rejectReady(
+        new Error("Shape unsubscribed before initial sync completed")
+      );
+    }
     this.unsubscribeError?.();
     this.unsubscribeError = null;
     this.unsubscribeStream?.();

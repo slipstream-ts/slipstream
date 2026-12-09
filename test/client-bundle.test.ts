@@ -25,6 +25,7 @@ import {
   createElectricReactHooks,
   createLiveQuery,
   preloadLiveQuery,
+  preloadShape,
   type DocumentVisibilityTarget,
   type MinimalReactRuntime,
 } from "../src/client/index.ts";
@@ -1192,6 +1193,255 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
 
       rendererB.unmount();
       await Promise.resolve();
+    } finally {
+      clearShapeCaches();
+      await server.stop();
+    }
+  });
+
+  it("isolates shared stores across dynamic auth providers & custom parsers, avoids inline-closure re-render loops, and expires stalled preloads within leaseMs", async () => {
+    clearShapeCaches();
+    const rows: RowData[] = [
+      { id: "1", org_id: "10", label: "Alice-Row", cents: "9223372036854775100" },
+      { id: "2", org_id: "20", label: "Bob-Row", cents: "9223372036854775200" },
+    ];
+    let queryRequests = 0;
+    const store = new MemoryShapeLogStore();
+    const server = await startElectricServer({
+      port: 0,
+      store,
+      sseTimeoutMs: 1_500,
+      livePollTimeoutMs: 1_500,
+      authorizeQuery: ({ request }) => {
+        queryRequests++;
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer alice") {
+          return { andWhere: { sql: "org_id = $1", params: [10] } };
+        }
+        if (auth === "Bearer bob") {
+          return { andWhere: { sql: "org_id = $1", params: [20] } };
+        }
+        return new Response("Unauthorized", { status: 401 });
+      },
+      snapshotProvider: {
+        async getRelationInfo(_s, t) {
+          return t === "items" ? itemsRel : null;
+        },
+        async queryTableSnapshot() {
+          return { relation: itemsRel, lsn: 10n, rows };
+        },
+      },
+    });
+
+    try {
+      const queryUrl = `${server.url}/v1/query`;
+      const sql = `SELECT id, org_id, label, cents FROM items ORDER BY id ASC`;
+
+      // 1. Distinct dynamic authorization callbacks (`() => "Bearer alice"` vs `() => "Bearer bob"`)
+      // MUST NOT share cached rows even when `url` and `sql` are identical!
+      const alicePreload = await preloadLiveQuery<{ id: number; label: string }>(
+        {
+          url: queryUrl,
+          sql,
+          subscribe: false,
+          headers: { Authorization: () => "Bearer alice" },
+        },
+        { leaseMs: 200 }
+      );
+      const bobPreload = await preloadLiveQuery<{ id: number; label: string }>(
+        {
+          url: queryUrl,
+          sql,
+          subscribe: false,
+          headers: { Authorization: () => "Bearer bob" },
+        },
+        { leaseMs: 200 }
+      );
+      assert.deepEqual(
+        alicePreload.rows.map((r) => r.label),
+        ["Alice-Row"]
+      );
+      assert.deepEqual(
+        bobPreload.rows.map((r) => r.label),
+        ["Bob-Row"]
+      );
+      assert.equal(queryRequests >= 2, true);
+
+      // 2. Explicit `authScope` shares one preloaded store across inline closures for the same user,
+      // and immediately switches stores when `authScope` changes to another user!
+      await preloadLiveQuery(
+        {
+          url: queryUrl,
+          sql,
+          headers: { Authorization: () => "Bearer alice" },
+        },
+        { authScope: "user:alice", leaseMs: 5_000 }
+      );
+      const requestsBeforeScopedMount = queryRequests;
+
+      let scopedHooks!: ReturnType<typeof createElectricReactHooks>;
+      const runScopedComp = (props: { user: "alice" | "bob" }) =>
+        scopedHooks.useLiveQuery<{ id: number; label: string }>({
+          url: queryUrl,
+          sql,
+          authScope: `user:${props.user}`,
+          headers: { Authorization: () => `Bearer ${props.user}` },
+        });
+      (
+        runScopedComp as unknown as {
+          __bindRuntime: (rt: MinimalReactRuntime) => void;
+        }
+      ).__bindRuntime = (rt) => {
+        scopedHooks = createElectricReactHooks(rt);
+      };
+      const scopedRenderer = createTestHookRenderer(runScopedComp);
+      const syncFirstAlice = scopedRenderer.render({ user: "alice" });
+      assert.equal(syncFirstAlice.isUpToDate, true);
+      assert.deepEqual(
+        syncFirstAlice.rows.map((r) => r.label),
+        ["Alice-Row"]
+      );
+      assert.equal(queryRequests, requestsBeforeScopedMount);
+
+      scopedRenderer.render({ user: "bob" });
+      const switchedBob = await scopedRenderer.waitFor(
+        (s) => s.isUpToDate && s.rows[0]?.label === "Bob-Row"
+      );
+      assert.deepEqual(
+        switchedBob.rows.map((r) => r.label),
+        ["Bob-Row"]
+      );
+      scopedRenderer.unmount();
+
+      // 3. Un-memoized inline `headers` & `parser` closures in a mounted hook must NOT cause
+      // infinite re-render / re-fetch loops when `onStoreChange` triggers re-render!
+      let inlineHooks!: ReturnType<typeof createElectricReactHooks>;
+      let inlineRenders = 0;
+      const runInlineComp = () => {
+        inlineRenders++;
+        return inlineHooks.useLiveQuery<{ id: number; cents: string }>({
+          url: queryUrl,
+          sql,
+          subscribe: false,
+          headers: { Authorization: () => "Bearer alice" },
+          parser: { int8: (v) => `cents:${v}` },
+        });
+      };
+      (
+        runInlineComp as unknown as {
+          __bindRuntime: (rt: MinimalReactRuntime) => void;
+        }
+      ).__bindRuntime = (rt) => {
+        inlineHooks = createElectricReactHooks(rt);
+      };
+      const inlineRenderer = createTestHookRenderer(runInlineComp);
+      inlineRenderer.render(undefined);
+      const inlineSynced = await inlineRenderer.waitFor((s) => s.isUpToDate);
+      assert.equal(inlineSynced.rows[0]?.cents, "cents:9223372036854775100");
+      const rendersAtSync = inlineRenders;
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(inlineRenders, rendersAtSync);
+      inlineRenderer.unmount();
+
+      // 4. Custom `parser` options MUST isolate materialized stores across consumers!
+      const customParsed = await preloadLiveQuery<{ label: string; cents: string | bigint }>(
+        {
+          url: queryUrl,
+          sql,
+          subscribe: false,
+          headers: { Authorization: "Bearer alice" },
+          parser: {
+            text: (v) => `custom-${v}`,
+            int8: (v) => `int8-${v}`,
+          },
+        },
+        { leaseMs: 200 }
+      );
+      const defaultParsed = await preloadLiveQuery<{ label: string; cents: string | bigint }>(
+        {
+          url: queryUrl,
+          sql,
+          subscribe: false,
+          headers: { Authorization: "Bearer alice" },
+        },
+        { leaseMs: 200 }
+      );
+      assert.equal(customParsed.rows[0]?.label, "custom-Alice-Row");
+      assert.equal(customParsed.rows[0]?.cents, "int8-9223372036854775100");
+      assert.equal(defaultParsed.rows[0]?.label, "Alice-Row");
+      assert.equal(defaultParsed.rows[0]?.cents, 9223372036854775100n);
+
+      const shapeCustomParsed = await preloadShape<{ id: string | number }>(
+        {
+          url: `${server.url}/v1/shape`,
+          params: { table: "items", where: "org_id = 10" },
+          subscribe: false,
+          parser: { int4: (v) => `shape-${v}` },
+        },
+        { leaseMs: 200 }
+      );
+      const shapeDefaultParsed = await preloadShape<{ id: string | number }>(
+        {
+          url: `${server.url}/v1/shape`,
+          params: { table: "items", where: "org_id = 10" },
+          subscribe: false,
+        },
+        { leaseMs: 200 }
+      );
+      assert.equal(shapeCustomParsed.rows[0]?.id, "shape-1");
+      assert.equal(shapeDefaultParsed.rows[0]?.id, 1);
+
+      // 5. Abandoned `preloadLiveQuery` & `preloadShape` expire within `leaseMs` BEFORE reaching `up-to-date`,
+      // aborting stalled requests and stopping retry loops immediately!
+      let retry503Calls = 0;
+      await assert.rejects(
+        () =>
+          preloadLiveQuery(
+            {
+              url: "http://electric.local/v1/query",
+              sql: "SELECT 1",
+              fetchClient: async () => {
+                retry503Calls++;
+                return new Response("Unavailable", {
+                  status: 503,
+                  headers: { "Retry-After": "1" },
+                });
+              },
+            },
+            { leaseMs: 60 }
+          ),
+        /Preload lease expired after 60ms/
+      );
+      const callsAtExpiry = retry503Calls;
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(retry503Calls, callsAtExpiry);
+
+      let stalledSignalAborted = false;
+      await assert.rejects(
+        () =>
+          preloadShape(
+            {
+              url: "http://electric.local/v1/shape",
+              params: { table: "items" },
+              fetchClient: async (_input, init) => {
+                await new Promise<void>((resolve) => {
+                  init?.signal?.addEventListener(
+                    "abort",
+                    () => {
+                      stalledSignalAborted = true;
+                      resolve();
+                    },
+                    { once: true }
+                  );
+                });
+                throw new DOMException("Aborted", "AbortError");
+              },
+            },
+            { leaseMs: 60 }
+          ),
+        /Preload lease expired after 60ms/
+      );
+      assert.equal(stalledSignalAborted, true);
     } finally {
       clearShapeCaches();
       await server.stop();

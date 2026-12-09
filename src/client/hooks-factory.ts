@@ -47,6 +47,12 @@ export interface UseLiveQueryOptions<
 > extends LiveQueryStreamOptions {
   /** Set to `false` to pause/skip fetching until parameters are ready (default: `true`). */
   enabled?: boolean;
+  /**
+   * Optional explicit auth/tenant cache scope (e.g. `userId` or `sessionId`).
+   * Allows sibling components with inline dynamic `headers` functions under the same `authScope`
+   * to share one store while guaranteeing different users never share cached rows.
+   */
+  authScope?: string;
   /** Optional selector projecting a derived value so React only re-renders when the selection changes. */
   selector?: (snapshot: LiveQuerySnapshot<T>) => Selection;
   /** Custom equality comparator for `selector` outputs (defaults to `Object.is`). */
@@ -74,6 +80,12 @@ export interface UseShapeOptions<
 > extends ShapeStreamOptions {
   /** Set to `false` to pause/skip fetching until parameters are ready (default: `true`). */
   enabled?: boolean;
+  /**
+   * Optional explicit auth/tenant cache scope (e.g. `userId` or `sessionId`).
+   * Allows sibling components with inline dynamic `headers` functions under the same `authScope`
+   * to share one store while guaranteeing different users never share cached rows.
+   */
+  authScope?: string;
   /** Optional selector projecting a derived value so React only re-renders when the selection changes. */
   selector?: (snapshot: ShapeSnapshot<T>) => Selection;
   /** Custom equality comparator for `selector` outputs (defaults to `Object.is`). */
@@ -81,16 +93,86 @@ export interface UseShapeOptions<
 }
 
 export interface PreloadOptions {
-  /** How long (ms) an unmounted preloaded store stays warm before auto-closing (`default: 10_000`). */
+  /** How long (ms) an unmounted preloaded store stays warm (and max sync wait if unmounted) before auto-closing (`default: 10_000`). */
   leaseMs?: number;
+  /** Optional explicit auth/tenant cache scope matching `useLiveQuery` / `useShape` `authScope`. */
+  authScope?: string;
 }
 
 const DEFAULT_PRELOAD_LEASE_MS = 10_000;
 
+interface StabilizedFunctionSlot {
+  fn: (...args: never[]) => unknown;
+  source: string;
+  token: string;
+  sawStableRef: boolean;
+}
+
+interface HookFunctionStabilizer {
+  readonly slots: Map<string, StabilizedFunctionSlot>;
+  readonly isSoleOwnerOfCurrentStore: () => boolean;
+}
+
+let nextFunctionIdentityId = 1;
+const functionIdentityMap = new WeakMap<
+  (...args: never[]) => unknown,
+  number
+>();
+
+function getFunctionIdentityToken(fn: (...args: never[]) => unknown): string {
+  let id = functionIdentityMap.get(fn);
+  if (id === undefined) {
+    id = nextFunctionIdentityId++;
+    functionIdentityMap.set(fn, id);
+  }
+  return `__fn_${id}__`;
+}
+
+function resolveFunctionToken(
+  slotName: string,
+  fn: (...args: never[]) => unknown,
+  stabilizer?: HookFunctionStabilizer
+): string {
+  if (!stabilizer) {
+    return getFunctionIdentityToken(fn);
+  }
+  const prev = stabilizer.slots.get(slotName);
+  if (prev) {
+    if (Object.is(prev.fn, fn)) {
+      prev.sawStableRef = true;
+      return prev.token;
+    }
+    const nextSource = Function.prototype.toString.call(fn);
+    // Keep private inline JSX closures (`headers: { Authorization: () => getJwt() }`,
+    // `parser: { int8: v => BigInt(v) }`) stable across re-renders of a single unshared
+    // hook instance while still re-keying whenever `useCallback` dependencies change
+    // (`sawStableRef === true`), a known function ref is swapped in, or the source differs.
+    if (
+      !prev.sawStableRef &&
+      !functionIdentityMap.has(fn) &&
+      prev.source === nextSource &&
+      stabilizer.isSoleOwnerOfCurrentStore()
+    ) {
+      prev.fn = fn;
+      return prev.token;
+    }
+  }
+  const token = getFunctionIdentityToken(fn);
+  stabilizer.slots.set(slotName, {
+    fn,
+    source: Function.prototype.toString.call(fn),
+    token,
+    sawStableRef: false,
+  });
+  return token;
+}
+
 function stableSerializeKey(value: unknown): string {
   return JSON.stringify(value, (_k, v) => {
     if (typeof v === "bigint") return { __bigint__: v.toString(10) };
-    if (typeof v === "function") return "__dynamic_fn__";
+    if (typeof v === "function") {
+      return getFunctionIdentityToken(v as (...args: never[]) => unknown);
+    }
     if (v && typeof v === "object" && !Array.isArray(v)) {
       const sorted: Record<string, unknown> = {};
       for (const key of Object.keys(v as Record<string, unknown>).sort()) {
@@ -103,19 +185,57 @@ function stableSerializeKey(value: unknown): string {
 }
 
 function fingerprintHeaders(
-  headers?: Record<string, HeaderValueProvider | ShapeHeaderValueProvider>
+  headers: Record<string, HeaderValueProvider | ShapeHeaderValueProvider> | undefined,
+  authScope: string | undefined,
+  stabilizer?: HookFunctionStabilizer
 ): Record<string, string> | null {
   if (!headers) return null;
   const out: Record<string, string> = {};
   for (const key of Object.keys(headers).sort()) {
     const val = headers[key];
-    out[key.toLowerCase()] = typeof val === "function" ? "__dynamic_fn__" : String(val);
+    const lower = key.toLowerCase();
+    if (typeof val === "function") {
+      // When `authScope` is explicitly supplied, group dynamic header closures under `authScope`;
+      // otherwise isolate by function identity so distinct auth callbacks never share cached rows.
+      out[lower] =
+        authScope !== undefined
+          ? `__scoped_fn:${authScope}__`
+          : resolveFunctionToken(
+              `header:${lower}`,
+              val as (...args: never[]) => unknown,
+              stabilizer
+            );
+    } else {
+      out[lower] = String(val);
+    }
+  }
+  return out;
+}
+
+function fingerprintParser(
+  parser: LiveQueryStreamOptions["parser"],
+  stabilizer?: HookFunctionStabilizer
+): Record<string, string> | null {
+  if (!parser) return null;
+  const keys = Object.keys(parser).sort();
+  if (keys.length === 0) return null;
+  const out: Record<string, string> = {};
+  for (const k of keys) {
+    const fn = parser[k];
+    if (typeof fn === "function") {
+      out[k] = resolveFunctionToken(
+        `parser:${k}`,
+        fn as (...args: never[]) => unknown,
+        stabilizer
+      );
+    }
   }
   return out;
 }
 
 export function computeLiveQueryHookKey(
-  options: LiveQueryStreamOptions & { enabled?: boolean }
+  options: LiveQueryStreamOptions & { enabled?: boolean; authScope?: string },
+  stabilizer?: HookFunctionStabilizer
 ): string {
   if (options.enabled === false) return "__disabled__";
   return stableSerializeKey({
@@ -127,12 +247,15 @@ export function computeLiveQueryHookKey(
     liveSse: Boolean(options.liveSse),
     subscribe: options.subscribe ?? true,
     secret: options.secret ?? null,
-    headers: fingerprintHeaders(options.headers),
+    authScope: options.authScope ?? null,
+    headers: fingerprintHeaders(options.headers, options.authScope, stabilizer),
+    parser: fingerprintParser(options.parser, stabilizer),
   });
 }
 
 export function computeShapeHookKey(
-  options: ShapeStreamOptions & { enabled?: boolean }
+  options: ShapeStreamOptions & { enabled?: boolean; authScope?: string },
+  stabilizer?: HookFunctionStabilizer
 ): string {
   if (options.enabled === false) return "__disabled__";
   return stableSerializeKey({
@@ -142,7 +265,9 @@ export function computeShapeHookKey(
     subscribe: options.subscribe ?? true,
     subsetMethod: options.subsetMethod ?? "GET",
     secret: options.secret ?? null,
-    headers: fingerprintHeaders(options.headers),
+    authScope: options.authScope ?? null,
+    headers: fingerprintHeaders(options.headers, options.authScope, stabilizer),
+    parser: fingerprintParser(options.parser, stabilizer),
   });
 }
 
@@ -208,6 +333,7 @@ const NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE;
 
 interface SharedManagedStore<Snapshot, Opts> {
   readonly key: string;
+  activeRefCount(): number;
   subscribeWithOptions(
     onStoreChange: () => void,
     getOpts: () => Opts
@@ -271,6 +397,7 @@ function getOrCreateSharedLiveQueryStore(
   let teardownScheduled = false;
   let preloadHolds = 0;
   const preloadTimers = new Set<ReturnType<typeof setTimeout>>();
+  const preloadAborters = new Set<(err: Error) => void>();
 
   const getActiveOptions = (): LiveQueryStreamOptions => {
     const latestGetter = optionGetters[optionGetters.length - 1];
@@ -278,6 +405,10 @@ function getOrCreateSharedLiveQueryStore(
   };
 
   const teardownNow = () => {
+    for (const abortFn of [...preloadAborters]) {
+      abortFn(new Error("Preloaded LiveQuery store was disposed"));
+    }
+    preloadAborters.clear();
     for (const t of preloadTimers) clearTimeout(t);
     preloadTimers.clear();
     preloadHolds = 0;
@@ -339,6 +470,9 @@ function getOrCreateSharedLiveQueryStore(
     LiveQueryStreamOptions
   > = {
     key,
+    activeRefCount() {
+      return listeners.size + preloadHolds;
+    },
     subscribeWithOptions(onStoreChange, getOpts) {
       fallbackOptions = getOpts();
       listeners.add(onStoreChange);
@@ -365,29 +499,92 @@ function getOrCreateSharedLiveQueryStore(
     async preload(opts, leaseMs) {
       fallbackOptions = opts;
       preloadHolds++;
-      ensureActive();
-      try {
-        await liveQuery!.waitForUpToDate();
-        return liveQuery ? liveQuery.getSnapshot() : INITIAL_LOADING_LIVE_SNAPSHOT;
-      } finally {
-        if (leaseMs <= 0) {
-          preloadHolds = Math.max(0, preloadHolds - 1);
-          if (listeners.size === 0 && preloadHolds === 0) {
+      let holdReleased = false;
+      let leaseTimer: ReturnType<typeof setTimeout> | null = null;
+      let rejectPreloadWait: ((err: Error) => void) | null = null;
+
+      const clearLeaseTimer = () => {
+        if (leaseTimer !== null) {
+          clearTimeout(leaseTimer);
+          preloadTimers.delete(leaseTimer);
+          leaseTimer = null;
+        }
+      };
+
+      const armTimer = (ms: number, onFire: () => void) => {
+        clearLeaseTimer();
+        leaseTimer = setTimeout(() => {
+          if (leaseTimer !== null) {
+            preloadTimers.delete(leaseTimer);
+            leaseTimer = null;
+          }
+          onFire();
+        }, ms);
+        if (
+          typeof leaseTimer === "object" &&
+          leaseTimer !== null &&
+          "unref" in leaseTimer
+        ) {
+          (leaseTimer as { unref?: () => void }).unref?.();
+        }
+        preloadTimers.add(leaseTimer);
+      };
+
+      const releaseHold = (immediateTeardown: boolean) => {
+        if (holdReleased) return;
+        holdReleased = true;
+        preloadHolds = Math.max(0, preloadHolds - 1);
+        if (listeners.size === 0 && preloadHolds === 0) {
+          if (immediateTeardown) {
+            teardownNow();
+          } else {
             scheduleTeardownIfIdle();
           }
-        } else {
-          const timer = setTimeout(() => {
-            preloadTimers.delete(timer);
-            preloadHolds = Math.max(0, preloadHolds - 1);
-            if (listeners.size === 0 && preloadHolds === 0) {
-              scheduleTeardownIfIdle();
-            }
-          }, leaseMs);
-          if (typeof timer === "object" && timer !== null && "unref" in timer) {
-            (timer as { unref?: () => void }).unref?.();
-          }
-          preloadTimers.add(timer);
         }
+      };
+
+      const leaseAbortPromise = new Promise<never>((_res, rej) => {
+        rejectPreloadWait = rej;
+      });
+      leaseAbortPromise.catch(() => {});
+
+      const onCancel = (err: Error) => {
+        rejectPreloadWait?.(err);
+      };
+      preloadAborters.add(onCancel);
+
+      if (leaseMs > 0) {
+        armTimer(leaseMs, () => {
+          preloadAborters.delete(onCancel);
+          rejectPreloadWait?.(
+            new Error(
+              `Preload lease expired after ${leaseMs}ms before reaching up-to-date`
+            )
+          );
+          releaseHold(true);
+        });
+      }
+
+      ensureActive();
+      try {
+        await Promise.race([liveQuery!.waitForUpToDate(), leaseAbortPromise]);
+        if (leaseMs > 0) {
+          armTimer(leaseMs, () => {
+            releaseHold(true);
+          });
+        } else {
+          clearLeaseTimer();
+          releaseHold(false);
+        }
+        return liveQuery
+          ? liveQuery.getSnapshot()
+          : INITIAL_LOADING_LIVE_SNAPSHOT;
+      } catch (err) {
+        clearLeaseTimer();
+        releaseHold(true);
+        throw err;
+      } finally {
+        preloadAborters.delete(onCancel);
       }
     },
     disposeIfIdle() {
@@ -417,6 +614,7 @@ function getOrCreateSharedShapeStore(
   let teardownScheduled = false;
   let preloadHolds = 0;
   const preloadTimers = new Set<ReturnType<typeof setTimeout>>();
+  const preloadAborters = new Set<(err: Error) => void>();
   let cached: ShapeSnapshot<RowData> = INITIAL_LOADING_SHAPE_SNAPSHOT;
 
   const getActiveOptions = (): ShapeStreamOptions => {
@@ -445,6 +643,10 @@ function getOrCreateSharedShapeStore(
   };
 
   const teardownNow = () => {
+    for (const abortFn of [...preloadAborters]) {
+      abortFn(new Error("Preloaded Shape store was disposed"));
+    }
+    preloadAborters.clear();
     for (const t of preloadTimers) clearTimeout(t);
     preloadTimers.clear();
     preloadHolds = 0;
@@ -519,6 +721,9 @@ function getOrCreateSharedShapeStore(
 
   const store: SharedManagedStore<ShapeSnapshot<RowData>, ShapeStreamOptions> = {
     key,
+    activeRefCount() {
+      return listeners.size + preloadHolds;
+    },
     subscribeWithOptions(onStoreChange, getOpts) {
       fallbackOptions = getOpts();
       listeners.add(onStoreChange);
@@ -542,29 +747,90 @@ function getOrCreateSharedShapeStore(
     async preload(opts, leaseMs) {
       fallbackOptions = opts;
       preloadHolds++;
-      ensureActive();
-      try {
-        await shape!.rows;
-        return cached;
-      } finally {
-        if (leaseMs <= 0) {
-          preloadHolds = Math.max(0, preloadHolds - 1);
-          if (listeners.size === 0 && preloadHolds === 0) {
+      let holdReleased = false;
+      let leaseTimer: ReturnType<typeof setTimeout> | null = null;
+      let rejectPreloadWait: ((err: Error) => void) | null = null;
+
+      const clearLeaseTimer = () => {
+        if (leaseTimer !== null) {
+          clearTimeout(leaseTimer);
+          preloadTimers.delete(leaseTimer);
+          leaseTimer = null;
+        }
+      };
+
+      const armTimer = (ms: number, onFire: () => void) => {
+        clearLeaseTimer();
+        leaseTimer = setTimeout(() => {
+          if (leaseTimer !== null) {
+            preloadTimers.delete(leaseTimer);
+            leaseTimer = null;
+          }
+          onFire();
+        }, ms);
+        if (
+          typeof leaseTimer === "object" &&
+          leaseTimer !== null &&
+          "unref" in leaseTimer
+        ) {
+          (leaseTimer as { unref?: () => void }).unref?.();
+        }
+        preloadTimers.add(leaseTimer);
+      };
+
+      const releaseHold = (immediateTeardown: boolean) => {
+        if (holdReleased) return;
+        holdReleased = true;
+        preloadHolds = Math.max(0, preloadHolds - 1);
+        if (listeners.size === 0 && preloadHolds === 0) {
+          if (immediateTeardown) {
+            teardownNow();
+          } else {
             scheduleTeardownIfIdle();
           }
-        } else {
-          const timer = setTimeout(() => {
-            preloadTimers.delete(timer);
-            preloadHolds = Math.max(0, preloadHolds - 1);
-            if (listeners.size === 0 && preloadHolds === 0) {
-              scheduleTeardownIfIdle();
-            }
-          }, leaseMs);
-          if (typeof timer === "object" && timer !== null && "unref" in timer) {
-            (timer as { unref?: () => void }).unref?.();
-          }
-          preloadTimers.add(timer);
         }
+      };
+
+      const leaseAbortPromise = new Promise<never>((_res, rej) => {
+        rejectPreloadWait = rej;
+      });
+      leaseAbortPromise.catch(() => {});
+
+      const onCancel = (err: Error) => {
+        rejectPreloadWait?.(err);
+      };
+      preloadAborters.add(onCancel);
+
+      if (leaseMs > 0) {
+        armTimer(leaseMs, () => {
+          preloadAborters.delete(onCancel);
+          rejectPreloadWait?.(
+            new Error(
+              `Preload lease expired after ${leaseMs}ms before reaching up-to-date`
+            )
+          );
+          releaseHold(true);
+        });
+      }
+
+      ensureActive();
+      try {
+        await Promise.race([shape!.rows, leaseAbortPromise]);
+        if (leaseMs > 0) {
+          armTimer(leaseMs, () => {
+            releaseHold(true);
+          });
+        } else {
+          clearLeaseTimer();
+          releaseHold(false);
+        }
+        return cached;
+      } catch (err) {
+        clearLeaseTimer();
+        releaseHold(true);
+        throw err;
+      } finally {
+        preloadAborters.delete(onCancel);
       }
     },
     disposeIfIdle() {
@@ -586,7 +852,10 @@ export async function preloadLiveQuery<T extends RowData = RowData>(
   options: LiveQueryStreamOptions,
   preloadOptions?: PreloadOptions
 ): Promise<LiveQuerySnapshot<T>> {
-  const key = computeLiveQueryHookKey(options);
+  const key = computeLiveQueryHookKey({
+    ...options,
+    authScope: preloadOptions?.authScope,
+  });
   const store = getOrCreateSharedLiveQueryStore(key, options);
   const leaseMs = preloadOptions?.leaseMs ?? DEFAULT_PRELOAD_LEASE_MS;
   return (await store.preload(options, leaseMs)) as LiveQuerySnapshot<T>;
@@ -599,7 +868,10 @@ export async function preloadShape<T extends RowData = RowData>(
   options: ShapeStreamOptions,
   preloadOptions?: PreloadOptions
 ): Promise<ShapeSnapshot<T>> {
-  const key = computeShapeHookKey(options);
+  const key = computeShapeHookKey({
+    ...options,
+    authScope: preloadOptions?.authScope,
+  });
   const store = getOrCreateSharedShapeStore(key, options);
   const leaseMs = preloadOptions?.leaseMs ?? DEFAULT_PRELOAD_LEASE_MS;
   return (await store.preload(options, leaseMs)) as ShapeSnapshot<T>;
@@ -667,17 +939,32 @@ export function createElectricReactHooks(
     T extends RowData = RowData,
     Selection = LiveQuerySnapshot<T>,
   >(options: UseLiveQueryOptions<T, Selection>): Selection {
-    const key = computeLiveQueryHookKey(options);
+    const slotRef = react.useRef<HookBindingSlot<
+      LiveQuerySnapshot<T>,
+      Selection
+    > | null>(null);
+    const fnSlotsRef = react.useRef<Map<string, StabilizedFunctionSlot> | null>(
+      null
+    );
+    if (!fnSlotsRef.current) {
+      fnSlotsRef.current = new Map();
+    }
+    const stabilizer: HookFunctionStabilizer = {
+      slots: fnSlotsRef.current,
+      isSoleOwnerOfCurrentStore: () => {
+        const curKey = slotRef.current?.key;
+        if (!curKey || curKey === "__disabled__") return true;
+        const shared = sharedLiveQueryRegistry.get(curKey);
+        return !shared || shared.activeRefCount() <= 1;
+      },
+    };
+
+    const key = computeLiveQueryHookKey(options, stabilizer);
     const latestOptionsRef =
       react.useRef<UseLiveQueryOptions<T, Selection>>(options);
     // Invalidate memoized selector output if `selector` function identity changes without `rawSnap` changing
     const prevSelector = latestOptionsRef.current.selector;
     latestOptionsRef.current = options;
-
-    const slotRef = react.useRef<HookBindingSlot<
-      LiveQuerySnapshot<T>,
-      Selection
-    > | null>(null);
 
     if (slotRef.current && prevSelector !== options.selector) {
       slotRef.current.memoState.hasValue = false;
@@ -768,16 +1055,31 @@ export function createElectricReactHooks(
     T extends RowData = RowData,
     Selection = ShapeSnapshot<T>,
   >(options: UseShapeOptions<T, Selection>): Selection {
-    const key = computeShapeHookKey(options);
-    const latestOptionsRef =
-      react.useRef<UseShapeOptions<T, Selection>>(options);
-    const prevSelector = latestOptionsRef.current.selector;
-    latestOptionsRef.current = options;
-
     const slotRef = react.useRef<HookBindingSlot<
       ShapeSnapshot<T>,
       Selection
     > | null>(null);
+    const fnSlotsRef = react.useRef<Map<string, StabilizedFunctionSlot> | null>(
+      null
+    );
+    if (!fnSlotsRef.current) {
+      fnSlotsRef.current = new Map();
+    }
+    const stabilizer: HookFunctionStabilizer = {
+      slots: fnSlotsRef.current,
+      isSoleOwnerOfCurrentStore: () => {
+        const curKey = slotRef.current?.key;
+        if (!curKey || curKey === "__disabled__") return true;
+        const shared = sharedShapeRegistry.get(curKey);
+        return !shared || shared.activeRefCount() <= 1;
+      },
+    };
+
+    const key = computeShapeHookKey(options, stabilizer);
+    const latestOptionsRef =
+      react.useRef<UseShapeOptions<T, Selection>>(options);
+    const prevSelector = latestOptionsRef.current.selector;
+    latestOptionsRef.current = options;
 
     if (slotRef.current && prevSelector !== options.selector) {
       slotRef.current.memoState.hasValue = false;
