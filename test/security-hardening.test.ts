@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { startElectricServer } from "../src/http/server.ts";
-import { matchSqlLike } from "../src/where/evaluator.ts";
+import { compileWhereClause, matchSqlLike } from "../src/where/evaluator.ts";
 import { parseWhereClause } from "../src/where/parser.ts";
 import { SqlSyntaxError } from "../src/where/lexer.ts";
 import type { RelationInfo } from "../src/types.ts";
@@ -91,5 +91,28 @@ describe("Security hardening", () => {
 
     const deepUnaryMinus = "id = " + "- ".repeat(200) + "1";
     assert.throws(() => parseWhereClause(deepUnaryMinus), SqlSyntaxError);
+
+    // Loop-parsed postfix and left-associative chains are also bounded by MAX_AST_DEPTH (512)
+    const chains: Record<string, string> = {
+      "cast chain": "id" + "::int4".repeat(1500) + " > 0",
+      "IS NULL chain": "id" + " IS NULL".repeat(1500),
+      "OR chain": "id = 1" + " OR id = 1".repeat(1500),
+      "AND chain": "id = 1" + " AND id = 1".repeat(1500),
+      "arithmetic chain": "id" + " + 1".repeat(1500) + " > 0",
+      "concat chain": "name" + " || 'x'".repeat(1500) + " = 'y'",
+      "LIKE chain": "name" + " LIKE 'a'".repeat(1500),
+      "IN chain": "id" + " IN (1)".repeat(1500),
+      "BETWEEN chain": "id" + " BETWEEN 0 AND 5".repeat(1500),
+    };
+    for (const [label, where] of Object.entries(chains)) {
+      assert.throws(() => parseWhereClause(where), SqlSyntaxError, label);
+    }
+
+    // Reasonable multi-hundred OR / AND chains still compile and evaluate
+    const or400 = compileWhereClause(
+      Array.from({ length: 400 }, (_, i) => `id = ${i}`).join(" OR ")
+    );
+    assert.equal(or400.evaluate({ id: "399", name: "a" }, itemsRel), true);
+    assert.equal(or400.evaluate({ id: "400", name: "a" }, itemsRel), false);
   });
 });

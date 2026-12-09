@@ -253,7 +253,7 @@ describe("Correctness fixes", () => {
           if (sql.includes("JOIN pg_namespace pn")) {
             return [
               {
-                rows: [{ schema: "public", table: "items", replident: "f" }],
+                rows: [{ oid: "5001", schema: "public", table: "items", replident: "f" }],
               },
             ];
           }

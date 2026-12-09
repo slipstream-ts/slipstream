@@ -1962,6 +1962,17 @@ export class LiveQueryInstance {
     this.waiters.clear();
   }
 
+  /**
+   * Resolves every pending long-poll / SSE waiter as `"timeout"` without invalidating
+   * the query, so in-flight live requests end cleanly at their current offset during
+   * graceful shutdown (`drainLiveRequests()`).
+   */
+  public releaseWaiters(): void {
+    for (const w of [...this.waiters]) {
+      w.resolve("timeout");
+    }
+  }
+
   public readChunk(
     afterOffset: string,
     limit: number

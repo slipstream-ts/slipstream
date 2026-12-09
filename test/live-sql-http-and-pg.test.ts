@@ -621,6 +621,91 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await authServer.stop();
     }
   });
+
+  it("drains active /v1/query long-poll & SSE requests cleanly on stop() and isolates shape/query resets", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+    const server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      livePollTimeoutMs: 30_000,
+      sseHeartbeatIntervalMs: 30_000,
+      sseTimeoutMs: 60_000,
+      drainTimeoutMs: 2_000,
+    });
+
+    let stopped = false;
+    try {
+      // 1. Create both a `/v1/shape` and a `/v1/query` sharing the same `ShapeLogStore`
+      const shapeRes = await fetch(`${server.url}/v1/shape?table=users&offset=-1`);
+      assert.equal(shapeRes.status, 200);
+      const shapeHandle = shapeRes.headers.get(SHAPE_HANDLE_HEADER)!;
+
+      const sql = "SELECT id, name FROM users ORDER BY id ASC";
+      const initRes = await fetch(`${server.url}/v1/query`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sql, offset: "-1" }),
+      });
+      assert.equal(initRes.status, 200);
+      const queryHandle = initRes.headers.get(SHAPE_HANDLE_HEADER)!;
+      const queryOffset = initRes.headers.get(CHUNK_LAST_OFFSET_HEADER)!;
+
+      // `shapeManager.resetAllShapes()` must NOT delete `lq-*` live query handles
+      server.shapeManager.resetAllShapes(100n);
+      assert.equal(server.store.getShapeMeta(shapeHandle), null);
+      assert.notEqual(server.store.getShapeMeta(queryHandle), null);
+
+      // `liveQueryManager.resetAllQueries()` invalidates `/v1/query` -> old handle gets `409 must-refetch`
+      server.liveQueryManager.resetAllQueries(200n);
+      assert.equal(server.store.getShapeMeta(queryHandle), null);
+      const staleRes = await fetch(
+        `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&offset=${queryOffset}&handle=${queryHandle}`
+      );
+      assert.equal(staleRes.status, 409);
+
+      // Re-initialize fresh handle and open BOTH a pending long-poll and an active SSE stream
+      const freshRes = await fetch(
+        `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&offset=-1`
+      );
+      assert.equal(freshRes.status, 200);
+      const freshHandle = freshRes.headers.get(SHAPE_HANDLE_HEADER)!;
+      const freshOffset = freshRes.headers.get(CHUNK_LAST_OFFSET_HEADER)!;
+
+      const longPollPromise = fetch(
+        `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&offset=${freshOffset}&handle=${freshHandle}&live=true`
+      );
+      const sseRes = await fetch(
+        `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&offset=${freshOffset}&handle=${freshHandle}&live=true&live_sse=true`
+      );
+      assert.equal(sseRes.status, 200);
+      const sseTextPromise = sseRes.text();
+
+      await new Promise((r) => setTimeout(r, 40));
+
+      const t0 = Date.now();
+      await server.stop();
+      stopped = true;
+      const stopElapsedMs = Date.now() - t0;
+      assert.ok(
+        stopElapsedMs < 2_500,
+        `expected graceful stop() to drain /v1/query rapidly, took ${stopElapsedMs}ms`
+      );
+
+      const lpRes = await longPollPromise;
+      assert.equal(lpRes.status, 200);
+      const lpMsgs = (await lpRes.json()) as Array<{ headers: { control?: string } }>;
+      assert.equal(lpMsgs.at(-1)?.headers.control, "up-to-date");
+
+      const sseBody = await sseTextPromise;
+      assert.match(sseBody, /"control":"up-to-date"/);
+      assert.doesNotMatch(sseBody, /: keep-alive/);
+    } finally {
+      if (!stopped) {
+        await server.stop();
+      }
+    }
+  });
 });
 
 // ============================================================================
