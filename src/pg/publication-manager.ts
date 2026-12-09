@@ -112,6 +112,8 @@ export class PublicationManager {
 
   private pendingWaiters: PendingWaiter[] = [];
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private microtaskScheduled = false;
+  private microtaskGeneration = 0;
   private flushInFlight: Promise<void> | null = null;
   private needsAnotherPass = false;
   private restorePromise: Promise<void> = Promise.resolve();
@@ -206,6 +208,10 @@ export class PublicationManager {
     opts?: { selectsGeneratedColumns?: boolean }
   ): Promise<void> {
     if (!this.databaseUrl) return;
+    // No flush runs after close(), so a waiter queued now would never settle.
+    if (this.closed) {
+      throw new Error("PublicationManager closed");
+    }
 
     const relations = Array.isArray(relationsInput)
       ? relationsInput
@@ -218,7 +224,14 @@ export class PublicationManager {
       const allCommitted = Array.from(existingHandleMap.keys()).every((k) =>
         this.committedRelKeys.has(k)
       );
-      if (allCommitted && !this.debounceTimer && !this.flushInFlight && !opts?.selectsGeneratedColumns) {
+      if (
+        allCommitted &&
+        !this.flushScheduled &&
+        !this.debounceTimer &&
+        !this.microtaskScheduled &&
+        !this.flushInFlight &&
+        !opts?.selectsGeneratedColumns
+      ) {
         return;
       }
     }
@@ -250,7 +263,13 @@ export class PublicationManager {
     }
 
     // Fast path: every relation is already committed in the publication and no pending flush is reconfiguring it
-    if (allAlreadyCommitted && !this.debounceTimer && !this.flushInFlight) {
+    if (
+      allAlreadyCommitted &&
+      !this.flushScheduled &&
+      !this.debounceTimer &&
+      !this.microtaskScheduled &&
+      !this.flushInFlight
+    ) {
       return;
     }
 
@@ -312,9 +331,16 @@ export class PublicationManager {
         }
       }
       this.pendingWaiters = remaining;
-      if (this.pendingWaiters.length === 0 && this.debounceTimer) {
-        clearTimeout(this.debounceTimer);
-        this.debounceTimer = null;
+      if (this.pendingWaiters.length === 0) {
+        if (this.debounceTimer) {
+          clearTimeout(this.debounceTimer);
+          this.debounceTimer = null;
+        }
+        if (this.microtaskScheduled) {
+          this.microtaskScheduled = false;
+          this.microtaskGeneration++;
+        }
+        this.flushScheduled = false;
       }
       return;
     }
@@ -347,11 +373,22 @@ export class PublicationManager {
     return this.withClient((client) => this.queryPublicationTables(client));
   }
 
+  private flushScheduled = false;
+
   async close(): Promise<void> {
     this.closed = true;
+    this.flushScheduled = false;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    if (this.microtaskScheduled) {
+      this.microtaskScheduled = false;
+      this.microtaskGeneration++;
+    }
+    const waiters = this.pendingWaiters.splice(0, this.pendingWaiters.length);
+    for (const w of waiters) {
+      w.reject(new Error("PublicationManager closed"));
     }
     if (this.flushInFlight) {
       await this.flushInFlight.catch(() => {});
@@ -364,15 +401,21 @@ export class PublicationManager {
       this.needsAnotherPass = true;
       return;
     }
-    if (this.debounceTimer) {
+    if (this.flushScheduled || this.debounceTimer || this.microtaskScheduled) {
       return;
     }
+    this.flushScheduled = true;
 
+    const gen = ++this.microtaskGeneration;
     const run = () => {
+      if (!this.flushScheduled || this.microtaskGeneration !== gen) return;
       this.debounceTimer = null;
+      this.microtaskScheduled = false;
+      this.flushScheduled = false;
+      if (this.closed) return;
       this.flushInFlight = this.executeFlushPass().finally(() => {
         this.flushInFlight = null;
-        if (this.needsAnotherPass || this.pendingWaiters.length > 0) {
+        if (!this.closed && (this.needsAnotherPass || this.pendingWaiters.length > 0)) {
           this.needsAnotherPass = false;
           this.scheduleFlush();
         }
@@ -380,6 +423,7 @@ export class PublicationManager {
     };
 
     if (this.updateDebounceTimeoutMs <= 0) {
+      this.microtaskScheduled = true;
       queueMicrotask(run);
     } else {
       this.debounceTimer = setTimeout(run, this.updateDebounceTimeoutMs);
@@ -438,19 +482,43 @@ export class PublicationManager {
           }
         }
 
-        // 1. Check if any desired relations were dropped or renamed since OID lookup
+        // 1. Batch-check all desired relations (existence, rename, and current relreplident) in 1 query
         const toInvalidate = new Map<string, PublishedRelation>();
-        for (const [k, rel] of desiredMap.entries()) {
+        const replIdentByKey = new Map<string, string>();
+        if (desiredMap.size > 0) {
+          const uniqueOids = new Set<number>();
+          for (const r of desiredMap.values()) {
+            if (!Number.isInteger(r.oid) || r.oid < 0 || r.oid > 0xffff_ffff) {
+              throw new Error(`Invalid PostgreSQL relation OID: ${String(r.oid)}`);
+            }
+            uniqueOids.add(r.oid);
+          }
+          const oidList = Array.from(uniqueOids).join(", ");
           const checkRes = await this.execSql(
             client,
-            `SELECT pn.nspname AS schema, pc.relname AS table, pc.relreplident AS replident
+            `SELECT pc.oid AS oid, pn.nspname AS schema, pc.relname AS table, pc.relreplident AS replident
              FROM pg_class pc
              JOIN pg_namespace pn ON pn.oid = pc.relnamespace
-             WHERE pc.oid = ${rel.oid}`
+             WHERE pc.oid IN (${oidList})`
           );
-          const row = checkRes[0]?.rows[0];
-          if (!row || row.schema !== rel.schema || row.table !== rel.table) {
-            toInvalidate.set(k, rel);
+          const byOid = new Map<
+            number,
+            { schema: string; table: string; replident: string }
+          >();
+          for (const row of checkRes[0]?.rows ?? []) {
+            byOid.set(Number(row.oid ?? "0"), {
+              schema: row.schema ?? "",
+              table: row.table ?? "",
+              replident: row.replident ?? "d",
+            });
+          }
+          for (const [k, rel] of desiredMap.entries()) {
+            const found = byOid.get(rel.oid);
+            if (!found || found.schema !== rel.schema || found.table !== rel.table) {
+              toInvalidate.set(k, rel);
+            } else {
+              replIdentByKey.set(k, found.replident);
+            }
           }
         }
 
@@ -474,11 +542,7 @@ export class PublicationManager {
           const inPub = pubByKey.get(k);
           if (!inPub) {
             toAdd.set(k, rel);
-            const replRes = await this.execSql(
-              client,
-              `SELECT relreplident FROM pg_class WHERE oid = ${rel.oid}`
-            );
-            const repl = replRes[0]?.rows[0]?.relreplident ?? "d";
+            const repl = replIdentByKey.get(k) ?? "d";
             if (repl !== "f") {
               toConfigureReplica.set(k, rel);
             }
@@ -786,9 +850,6 @@ export class PublicationManager {
     client: PostgresWireClient,
     sql: string
   ): Promise<PgQueryResult[]> {
-    if (this.options.role) {
-      await client.query(`SET ROLE ${quoteIdent(this.options.role)}`);
-    }
     return client.query(sql);
   }
 
@@ -802,6 +863,9 @@ export class PublicationManager {
     );
     await client.connect();
     try {
+      if (this.options.role) {
+        await client.query(`SET ROLE ${quoteIdent(this.options.role)}`);
+      }
       return await fn(client);
     } finally {
       await client.close();
