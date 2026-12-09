@@ -613,7 +613,7 @@ export function createLiveQueryHttpHandler(
       if (chunk.rawJsonItems.length === 0) {
         const waitRes = await instance.waitForChanges(
           rawOffset,
-          livePollTimeoutMs,
+          liveQueryManager.isDraining ? 0 : livePollTimeoutMs,
           request.signal
         );
         if (waitRes === "invalidated" || instance.isInvalidated()) {
@@ -746,23 +746,25 @@ function serveLiveQuerySse(opts: {
 
   let cursorOffset = opts.afterOffset;
   let closed = false;
+  const abortController = new AbortController();
+  const onReqAbort = () => {
+    closed = true;
+    abortController.abort();
+  };
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      const abortController = new AbortController();
-      const onReqAbort = () => {
-        closed = true;
-        abortController.abort();
-      };
       request.signal.addEventListener("abort", onReqAbort, { once: true });
 
       const deadline = Date.now() + sseTimeoutMs;
+      let sentUpToDate = false;
 
       const emitItems = (rawItems: string[], emitUpToDate: boolean) => {
         for (const raw of rawItems) {
           controller.enqueue(textEncoder.encode(`data: ${raw}\n\n`));
         }
         if (emitUpToDate) {
+          sentUpToDate = true;
           const lsnStr = String(
             liveQueryManager.getGlobalLastSeenLsn() ||
               instance.getGlobalLastSeenLsn()
@@ -777,19 +779,30 @@ function serveLiveQuerySse(opts: {
         }
       };
 
+      const drainPending = () => {
+        let batch = instance.readChunkRaw(cursorOffset, pageSize);
+        while (batch.rawJsonItems.length > 0 && !closed) {
+          cursorOffset = batch.nextOffset;
+          emitItems(batch.rawJsonItems, !batch.hasMore);
+          if (!batch.hasMore) break;
+          batch = instance.readChunkRaw(cursorOffset, pageSize);
+        }
+      };
+
       try {
         // Drain any already-queued entries; if already caught up, emit `up-to-date` (NEVER eager `: keep-alive`!)
-        let initial = instance.readChunkRaw(cursorOffset, pageSize);
-        while (initial.rawJsonItems.length > 0 && !closed) {
-          cursorOffset = initial.nextOffset;
-          emitItems(initial.rawJsonItems, !initial.hasMore);
-          if (!initial.hasMore) break;
-          initial = instance.readChunkRaw(cursorOffset, pageSize);
-        }
+        drainPending();
 
         while (!closed && !request.signal.aborted) {
           const remainingMs = deadline - Date.now();
-          if (remainingMs <= 0) break;
+          if (remainingMs <= 0 || liveQueryManager.isDraining) {
+            sentUpToDate = false;
+            drainPending();
+            if (!closed && !sentUpToDate) {
+              emitItems([], true);
+            }
+            break;
+          }
 
           const waitDuration = Math.min(heartbeatIntervalMs, remainingMs);
           const waitRes = await instance.waitForChanges(
@@ -808,20 +821,16 @@ function serveLiveQuerySse(opts: {
           }
 
           if (waitRes === "timeout") {
-            if (Date.now() >= deadline) break;
+            if (liveQueryManager.isDraining || Date.now() >= deadline) {
+              continue;
+            }
             // Protocol invariant (AGENTS.md): send `: keep-alive` ONLY on idle heartbeat intervals!
             controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
             continue;
           }
 
           if (waitRes === "changes") {
-            let nextChunk = instance.readChunkRaw(cursorOffset, pageSize);
-            while (nextChunk.rawJsonItems.length > 0 && !closed) {
-              cursorOffset = nextChunk.nextOffset;
-              emitItems(nextChunk.rawJsonItems, !nextChunk.hasMore);
-              if (!nextChunk.hasMore) break;
-              nextChunk = instance.readChunkRaw(cursorOffset, pageSize);
-            }
+            drainPending();
           }
         }
       } finally {
@@ -836,6 +845,8 @@ function serveLiveQuerySse(opts: {
     },
     cancel() {
       closed = true;
+      abortController.abort();
+      request.signal.removeEventListener("abort", onReqAbort);
     },
   });
 

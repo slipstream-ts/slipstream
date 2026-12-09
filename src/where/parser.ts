@@ -4,6 +4,7 @@
  */
 
 import { SqlSyntaxError, tokenizeWhereClause, type Token } from "./lexer.ts";
+import { NUMERIC_MAX_INPUT_EXPONENT, numericExponentOutOfRange } from "./numeric.ts";
 
 /** Scalar functions the evaluator implements (see `evalExpr` "call" in evaluator.ts). */
 export const SUPPORTED_WHERE_FUNCTIONS: ReadonlySet<string> = new Set([
@@ -26,6 +27,19 @@ export const SUPPORTED_WHERE_FUNCTIONS: ReadonlySet<string> = new Set([
 
 export interface SubquerySpec {
   columns: string[];
+  /** True when a SELECT target carries a cast, so the keys are not in the column's own type. */
+  hasCasts?: boolean;
+  /**
+   * Cast target of each SELECT target (`SELECT r::float8` gives "float8", an array cast ends in
+   * "[]"), undefined for a plain column. Only present when `hasCasts` is.
+   */
+  columnCasts?: (string | undefined)[];
+  /**
+   * Postgres type name of each selected column (undefined for arrays and unknown columns),
+   * filled in by the shape once the dependency's relation is known. The evaluator needs it to
+   * test membership the way `expr = column` is resolved for the two types.
+   */
+  columnTypes?: (string | undefined)[];
   schema?: string;
   table: string;
   alias?: string;
@@ -34,8 +48,28 @@ export interface SubquerySpec {
 }
 
 export type WhereAst =
-  | { kind: "literal"; value: string | number | bigint | boolean | null }
+  | {
+      kind: "literal";
+      value: string | number | bigint | boolean | null;
+      /**
+       * Source text of a numeric-typed constant (`1.50`, `1e3`, or an integer too large for
+       * int8). Postgres types these as `numeric`, so the evaluator does exact decimal math.
+       */
+      numericText?: string;
+    }
   | { kind: "param"; index: number }
+  | {
+      /**
+       * Never produced by the parser. A constant that Postgres has converted to its canonical
+       * text for `type` (see constants.ts): a string, or for `isArray` an array of strings and
+       * nulls. `enumType` is a `PgEnumType` when `type` is "enum".
+       */
+      kind: "const";
+      value: unknown;
+      type: import("./typing.ts").SqlType;
+      isArray: boolean;
+      enumType?: import("./typing.ts").PgEnumType;
+    }
   | { kind: "column"; name: string; qualifier?: string }
   | { kind: "row_tuple"; elements: WhereAst[] }
   | { kind: "array"; elements: WhereAst[] }
@@ -94,6 +128,8 @@ export type WhereAst =
       low: WhereAst;
       high: WhereAst;
       not: boolean;
+      /** BETWEEN SYMMETRIC: the bounds are accepted in either order. */
+      symmetric?: boolean;
     }
   | {
       kind: "like";
@@ -123,6 +159,77 @@ export type WhereAst =
 
 const MAX_PARSE_DEPTH = 64;
 const MAX_SUBQUERY_DEPTH = 8;
+
+/**
+ * Maximum height of a parsed expression tree across all constructs.
+ *
+ * `MAX_PARSE_DEPTH` only limits recursive constructs (`(`, `NOT`, unary signs, function args).
+ * Left-associative and postfix constructs (`a OR b OR ...`, `x + 1 + 1 ...`, `x::int::int ...`,
+ * `x IS NULL IS NULL ...`) are parsed in loops without parser recursion, yet downstream AST
+ * walkers recurse once per tree level and would overflow the stack around ~1,100–1,400 levels.
+ */
+const MAX_AST_DEPTH = 512;
+
+function pushAstChildren(node: WhereAst, out: WhereAst[]): void {
+  switch (node.kind) {
+    case "literal":
+    case "param":
+    case "const":
+    case "column":
+      return;
+    case "row_tuple":
+    case "array":
+      for (const el of node.elements) out.push(el);
+      return;
+    case "unary":
+    case "is":
+    case "cast":
+      out.push(node.expr);
+      return;
+    case "binary":
+    case "is_distinct":
+    case "quantified":
+      out.push(node.left, node.right);
+      return;
+    case "in":
+      out.push(node.expr);
+      for (const item of node.list) out.push(item);
+      return;
+    case "in_subquery":
+      out.push(node.expr);
+      if (node.subquery.whereAst) out.push(node.subquery.whereAst);
+      return;
+    case "between":
+      out.push(node.expr, node.low, node.high);
+      return;
+    case "like":
+      out.push(node.expr, node.pattern);
+      return;
+    case "call":
+      for (const arg of node.args) out.push(arg);
+      return;
+    default: {
+      const _exhaustive: never = node;
+      return _exhaustive;
+    }
+  }
+}
+
+function assertAstDepthWithinLimit(root: WhereAst): void {
+  let level: WhereAst[] = [root];
+  let depth = 0;
+  while (level.length > 0) {
+    if (++depth > MAX_AST_DEPTH) {
+      throw new SqlSyntaxError(
+        `expression nesting exceeds maximum depth of ${MAX_AST_DEPTH}`,
+        0
+      );
+    }
+    const next: WhereAst[] = [];
+    for (const node of level) pushAstChildren(node, next);
+    level = next;
+  }
+}
 
 class Parser {
   private readonly rawSql: string;
@@ -196,6 +303,7 @@ class Parser {
         trailing.position
       );
     }
+    assertAstDepthWithinLimit(expr);
     return expr;
   }
 
@@ -315,10 +423,21 @@ class Parser {
       }
 
       if (this.matchKeyword("BETWEEN")) {
+        // BETWEEN [ASYMMETRIC | SYMMETRIC]: the symmetric form accepts the bounds in either
+        // order, x BETWEEN SYMMETRIC a AND b = (x BETWEEN a AND b) OR (x BETWEEN b AND a).
+        // It stays one node: writing it out as that OR would put x, a and b in the tree twice,
+        // and nesting it n deep would make every walk of the tree visit 2^n nodes.
+        const modifier = this.peek();
+        const modifierName =
+          modifier.type === "IDENT" || modifier.type === "KEYWORD" ? modifier.value.toUpperCase() : "";
+        const symmetric = modifierName === "SYMMETRIC";
+        if (symmetric || modifierName === "ASYMMETRIC") this.consume();
         const low = this.parseConcat();
         this.expectKeyword("AND");
         const high = this.parseConcat();
-        left = { kind: "between", expr: left, low, high, not: hasNot };
+        left = symmetric
+          ? { kind: "between", expr: left, low, high, not: hasNot, symmetric: true }
+          : { kind: "between", expr: left, low, high, not: hasNot };
         continue;
       }
 
@@ -478,6 +597,14 @@ class Parser {
 
     return {
       columns,
+      ...(selectTargets.some((target) => target.kind === "cast")
+        ? {
+            hasCasts: true,
+            columnCasts: selectTargets.map((target) =>
+              target.kind === "cast" ? `${target.targetType}${target.isArray ? "[]" : ""}` : undefined
+            ),
+          }
+        : {}),
       schema,
       table,
       alias,
@@ -540,11 +667,20 @@ class Parser {
     const tok = this.peek();
     if (tok.type === "OP" && (tok.value === "+" || tok.value === "-")) {
       this.consume();
-      return this.withDepth(() => ({
-        kind: "unary",
-        op: tok.value as "+" | "-",
-        expr: this.parseUnary(),
-      }));
+      return this.withDepth((): WhereAst => {
+        const expr = this.parseUnary();
+        // Postgres folds a minus sign into a numeric constant before typing it, so
+        // -9223372036854775808 is an int8, although 9223372036854775808 alone is numeric.
+        if (
+          tok.value === "-" &&
+          expr.kind === "literal" &&
+          expr.value === 9223372036854775808n &&
+          expr.numericText !== undefined
+        ) {
+          return { kind: "literal", value: -9223372036854775808n };
+        }
+        return { kind: "unary", op: tok.value as "+" | "-", expr };
+      });
     }
     return this.parsePostfix();
   }
@@ -615,9 +751,18 @@ class Parser {
         if (Number.isSafeInteger(asNum)) {
           return { kind: "literal", value: asNum };
         }
-        return { kind: "literal", value: BigInt(tok.value) };
+        const big = BigInt(tok.value);
+        return big <= 9223372036854775807n
+          ? { kind: "literal", value: big }
+          : { kind: "literal", value: big, numericText: tok.value };
       }
-      return { kind: "literal", value: Number(tok.value) };
+      if (numericExponentOutOfRange(tok.value)) {
+        throw new SqlSyntaxError(
+          `numeric constant "${tok.value.slice(0, 40)}" is out of range: where clauses support exponents up to ${NUMERIC_MAX_INPUT_EXPONENT}`,
+          tok.position
+        );
+      }
+      return { kind: "literal", value: Number(tok.value), numericText: tok.value };
     }
 
     if (tok.type === "PARAM") {
