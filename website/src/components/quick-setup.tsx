@@ -90,9 +90,9 @@ const todos = createCollection(
       liveSse: true,
     },
     // Built-in optimistic updates — return { txid } to sync with WAL
-    onInsert: ({ transaction }) => api.createTodo(transaction),
-    onUpdate: ({ transaction }) => api.updateTodo(transaction),
-    onDelete: ({ transaction }) => api.deleteTodo(transaction),
+    onInsert: (tx) => api.createTodo(tx),
+    onUpdate: (tx) => api.updateTodo(tx),
+    onDelete: (tx) => api.deleteTodo(tx),
   })
 );
 
@@ -126,7 +126,7 @@ export function QuickSetup() {
       id="setup"
       className="w-full border-b border-[#0b222c]/15 bg-white text-[#0b222c]"
     >
-      <div className="mx-auto max-w-[1440px] border-x border-[#0b222c]/15">
+      <div className="mx-auto max-w-[1440px] 2xl:border-x 2xl:border-[#0b222c]/15">
         {/* Section header */}
         <div className="border-b border-[#0b222c]/15 px-7 py-14 sm:px-12 sm:py-16">
           <div className="inline-flex items-center gap-2 border border-[#0b222c]/20 bg-[#f4f6f9] px-2.5 py-1 font-mono text-[11px] tracking-[0.12em] text-[#0b222c] uppercase">
