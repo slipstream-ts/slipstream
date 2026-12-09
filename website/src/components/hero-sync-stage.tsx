@@ -620,7 +620,7 @@ export function HeroSyncStage() {
               Zero-dependency TypeScript &amp; Node 24 re-implementation of{" "}
               <span className="text-zinc-200">ElectricSQL v1</span>. Stream live
               PostgreSQL tables to your React app—with built-in auth, row-level
-              scoping, and SQLite persistence on one{" "}
+              security, and optimistic updates on one{" "}
               <span className="font-medium text-white">$1.50/mo</span> process.
             </p>
 
