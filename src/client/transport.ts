@@ -11,12 +11,23 @@
  * zero `node:*`, `Buffer`, or `process` references.
  */
 
+import {
+  CHUNK_LAST_OFFSET_HEADER,
+  CHUNK_UP_TO_DATE_HEADER,
+  LIVE_CACHE_BUSTER_HEADER,
+  SHAPE_HANDLE_HEADER,
+  SHAPE_SCHEMA_HEADER,
+} from "../http/headers.ts";
 import { compareOffsets, parseConcreteOffset } from "../offset.ts";
+import { MessageParser, type ScalarParserFn } from "../pg/oids.ts";
 import {
   isChangeMessage,
   isControlMessage,
   isEventMessage,
+  type ChangeMessage,
   type ShapeLogMessage,
+  type ShapeOffset,
+  type ShapeSchema,
 } from "../types.ts";
 
 export type ClientHeaderValueProvider =
@@ -826,4 +837,553 @@ export function attachVisibilityPauseController(options: {
     clearPauseTimer();
     doc.removeEventListener("visibilitychange", handleVisibilityChange);
   };
+}
+
+// ============================================================================
+// Unified Protocol Sync Engine (`LiveQueryStream` + `ShapeStream`)
+// ============================================================================
+
+export function serializeBigIntSafe(value: unknown): string {
+  return JSON.stringify(value, (_k, v) =>
+    typeof v === "bigint" ? v.toString(10) : v
+  );
+}
+
+export function applyExpiredHandleAndCacheBuster(
+  url: URL,
+  options: {
+    offset: string;
+    handle: string | undefined;
+    expiredHandle?: string;
+    forceCacheBuster?: boolean;
+  }
+): void {
+  if (
+    options.expiredHandle &&
+    !options.handle &&
+    (options.offset === "-1" || options.offset === "now")
+  ) {
+    url.searchParams.set(EXPIRED_HANDLE_QUERY_PARAM, options.expiredHandle);
+  }
+  if (options.forceCacheBuster) {
+    url.searchParams.set(
+      CACHE_BUSTER_QUERY_PARAM,
+      `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    );
+  }
+}
+
+export interface SyncEngineBuildRequestArgs {
+  readonly offset: string;
+  readonly handle: string | undefined;
+  readonly cursor: string | undefined;
+  readonly isLive: boolean;
+  readonly isSse: boolean;
+  readonly headers: Record<string, string>;
+  readonly signal: AbortSignal;
+  readonly expiredHandle?: string;
+  readonly forceCacheBuster?: boolean;
+}
+
+export interface ElectricSyncEngineConfig {
+  readonly errorPrefix: string;
+  readonly initialOffset?: ShapeOffset;
+  readonly initialHandle?: string;
+  readonly subscribe?: boolean;
+  readonly liveSse?: boolean;
+  readonly liveRequestTimeoutMs?: number | false;
+  readonly backgroundPauseDelayMs?: number | false;
+  readonly visibilityTarget?: DocumentVisibilityTarget;
+  readonly autoStart?: boolean;
+  readonly signal?: AbortSignal;
+  readonly headers?: Record<string, ClientHeaderValueProvider>;
+  readonly bearerSecret?: string;
+  readonly parser?: Record<string, ScalarParserFn>;
+  readonly fetchClient?: typeof fetch;
+  readonly onError?: ClientErrorHandler;
+  readonly canStart?: () => boolean;
+  readonly computeCacheKey: () => string;
+  readonly buildRequest: (args: SyncEngineBuildRequestArgs) => {
+    url: string;
+    init: RequestInit;
+  };
+  readonly onValidatedBatch: (
+    messages: ShapeLogMessage[],
+    upToDateReached: boolean
+  ) => void | Promise<void>;
+  readonly onReset: () => void | Promise<void>;
+  readonly onErrorStateChange: (err: Error | null, isFatal: boolean) => void;
+  readonly onParamsRecovery?: (
+    params: Record<string, unknown> | readonly unknown[]
+  ) => void;
+  readonly onClose?: () => void;
+}
+
+export class ElectricSyncEngine {
+  private readonly cfg: ElectricSyncEngineConfig;
+  public activeHeaders: Record<string, ClientHeaderValueProvider> | undefined;
+  public readonly messageParser: MessageParser;
+  public readonly lifecycleAbort = new AbortController();
+
+  public currentOffset: string;
+  public currentHandle: string | undefined;
+  public currentCursor: string | undefined;
+  public currentSchema: ShapeSchema | undefined;
+  public lastError: Error | null = null;
+  public lastSyncedAtMs: number | undefined = undefined;
+  public upToDate = false;
+  public paused = false;
+  public closed = false;
+  public stoppedOnFatalError = false;
+
+  private externalHoldCount = 0;
+  private activeWatchdog: LiveRequestWatchdog | null = null;
+  private resumeGateResolve: (() => void) | null = null;
+  private loopRunning = false;
+  private readonly disposeVisibility: () => void;
+
+  constructor(cfg: ElectricSyncEngineConfig) {
+    this.cfg = cfg;
+    this.activeHeaders = cfg.headers;
+    this.messageParser = new MessageParser(cfg.parser);
+    this.currentOffset = cfg.initialOffset ?? "-1";
+    this.currentHandle = cfg.initialHandle;
+    this.paused = cfg.autoStart === false;
+
+    if (cfg.signal) {
+      if (cfg.signal.aborted) {
+        this.closed = true;
+        this.lifecycleAbort.abort(cfg.signal.reason);
+      } else {
+        cfg.signal.addEventListener("abort", () => this.close(), {
+          once: true,
+        });
+      }
+    }
+
+    this.disposeVisibility = attachVisibilityPauseController({
+      delayMs: cfg.backgroundPauseDelayMs,
+      target: cfg.visibilityTarget,
+      onPause: () => this.pause(),
+      onResume: () => this.resume(),
+    });
+  }
+
+  public isHeldOrPaused(): boolean {
+    return this.paused || this.externalHoldCount > 0;
+  }
+
+  public ensureStarted(): void {
+    if (this.loopRunning || this.closed || this.isHeldOrPaused()) return;
+    if (this.cfg.canStart && !this.cfg.canStart()) return;
+    this.loopRunning = true;
+    void this.runSyncLoop().finally(() => {
+      this.loopRunning = false;
+    });
+  }
+
+  public pause(): void {
+    if (this.closed || this.paused) return;
+    this.paused = true;
+    this.activeWatchdog?.abort();
+  }
+
+  public resume(): void {
+    if (this.closed) return;
+    const wasPaused = this.paused;
+    this.paused = false;
+    this.wakeGate();
+    if (wasPaused || !this.loopRunning) {
+      this.ensureStarted();
+    }
+  }
+
+  public beginHold(): void {
+    this.externalHoldCount++;
+    this.activeWatchdog?.abort();
+  }
+
+  public endHold(): void {
+    this.externalHoldCount = Math.max(0, this.externalHoldCount - 1);
+    if (this.externalHoldCount === 0 && !this.paused && !this.closed) {
+      this.wakeGate();
+      this.ensureStarted();
+    }
+  }
+
+  public close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.paused = false;
+    this.disposeVisibility();
+    this.activeWatchdog?.abort();
+    this.lifecycleAbort.abort();
+    this.wakeGate();
+    this.cfg.onClose?.();
+  }
+
+  public deserializeMessages(
+    messages: ShapeLogMessage[],
+    explicitSchema?: ShapeSchema
+  ): ShapeLogMessage[] {
+    const schema = explicitSchema ?? this.currentSchema;
+    if (!schema) return messages;
+    return messages.map((msg) => {
+      if (!isChangeMessage(msg)) return msg;
+      const out: ChangeMessage = {
+        ...msg,
+        value: this.messageParser.transformRow(msg.value, schema),
+      };
+      if (msg.old_value) {
+        out.old_value = this.messageParser.transformRow(msg.old_value, schema);
+      }
+      return out;
+    });
+  }
+
+  private wakeGate(): void {
+    if (this.resumeGateResolve) {
+      const wake = this.resumeGateResolve;
+      this.resumeGateResolve = null;
+      wake();
+    }
+  }
+
+  private setError(err: Error | null, isFatal = false): void {
+    if (this.lastError === err && !isFatal) return;
+    this.lastError = err;
+    this.cfg.onErrorStateChange(err, isFatal);
+  }
+
+  private async triggerReset(
+    cacheKey: string,
+    previousHandle: string | undefined,
+    nextHandle: string | undefined,
+    isAborted: boolean
+  ): Promise<void> {
+    if (previousHandle && previousHandle !== nextHandle) {
+      expiredHandlesCache.markExpired(cacheKey, previousHandle, isAborted);
+    }
+    this.currentHandle = nextHandle;
+    this.currentOffset = "-1";
+    this.currentCursor = undefined;
+    this.upToDate = false;
+    await this.cfg.onReset();
+  }
+
+  private async waitWhileHeldOrPaused(): Promise<void> {
+    while (this.isHeldOrPaused() && !this.closed) {
+      await new Promise<void>((resolve) => {
+        this.resumeGateResolve = resolve;
+      });
+    }
+  }
+
+  private async runSyncLoop(): Promise<void> {
+    const fetchFn = this.cfg.fetchClient ?? fetch;
+    const shouldSubscribe = this.cfg.subscribe ?? true;
+    let backoffMs = 100;
+    let forceLongPollUntilUpToDate = false;
+    let forceOneShotCacheBuster = false;
+
+    while (!this.closed && !this.lifecycleAbort.signal.aborted) {
+      await this.waitWhileHeldOrPaused();
+      if (this.closed || this.lifecycleAbort.signal.aborted) return;
+
+      const isLive =
+        this.upToDate &&
+        this.currentOffset !== "-1" &&
+        this.currentOffset !== "now" &&
+        Boolean(this.currentHandle);
+      if (isLive && !shouldSubscribe) return;
+
+      const useSse =
+        isLive && Boolean(this.cfg.liveSse) && !forceLongPollUntilUpToDate;
+      const cacheKey = this.cfg.computeCacheKey();
+
+      const watchdog = createLiveRequestWatchdog(
+        this.lifecycleAbort.signal,
+        isLive
+          ? (this.cfg.liveRequestTimeoutMs ?? DEFAULT_LIVE_REQUEST_TIMEOUT_MS)
+          : false
+      );
+      this.activeWatchdog = watchdog;
+
+      try {
+        const headers = await resolveHeaderRecord(
+          this.activeHeaders,
+          this.cfg.bearerSecret
+        );
+        if (watchdog.isAborted()) continue;
+
+        const expiredHandle =
+          !this.currentHandle &&
+          (this.currentOffset === "-1" || this.currentOffset === "now")
+            ? expiredHandlesCache.get(cacheKey)
+            : undefined;
+        const useCacheBuster = forceOneShotCacheBuster;
+        forceOneShotCacheBuster = false;
+
+        const { url: reqUrl, init } = this.cfg.buildRequest({
+          offset: this.currentOffset,
+          handle: this.currentHandle,
+          cursor: this.currentCursor,
+          isLive,
+          isSse: useSse,
+          headers,
+          signal: watchdog.signal,
+          expiredHandle,
+          forceCacheBuster: useCacheBuster,
+        });
+        if (watchdog.isAborted()) continue;
+
+        const res = await raceWithWatchdog(fetchFn(reqUrl, init), watchdog);
+        if (watchdog.isAborted()) {
+          await res.body?.cancel().catch(() => {});
+          continue;
+        }
+        watchdog.rearm();
+
+        const respHandle = res.headers.get(SHAPE_HANDLE_HEADER);
+        const respCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
+        const respSchemaRaw = res.headers.get(SHAPE_SCHEMA_HEADER);
+        const respNextOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
+
+        if (res.status === 409) {
+          await res.body?.cancel().catch(() => {});
+          await this.triggerReset(
+            cacheKey,
+            this.currentHandle,
+            respHandle ?? undefined,
+            watchdog.isAborted()
+          );
+          forceLongPollUntilUpToDate = false;
+          backoffMs = 100;
+          continue;
+        }
+
+        if (res.status === 204) {
+          this.setError(null);
+          backoffMs = 100;
+          continue;
+        }
+
+        if (!res.ok) {
+          const retryAfterMs = parseRetryAfterMs(
+            res.headers.get("retry-after")
+          );
+          const text = await readResponseTextWithWatchdog(res, watchdog).catch(
+            () => res.statusText
+          );
+          throw new FetchBackoffError(
+            `${this.cfg.errorPrefix} HTTP ${res.status}: ${text}`,
+            res.status,
+            retryAfterMs
+          );
+        }
+
+        if (
+          !this.currentHandle &&
+          expiredHandle &&
+          respHandle === expiredHandle
+        ) {
+          await res.body?.cancel().catch(() => {});
+          forceOneShotCacheBuster = true;
+          continue;
+        }
+
+        if (useSse && res.body) {
+          const proposedSchema = respSchemaRaw
+            ? (JSON.parse(respSchemaRaw) as ShapeSchema)
+            : this.currentSchema;
+          this.setError(null);
+          backoffMs = 100;
+          if (respHandle) this.currentHandle = respHandle;
+          if (respCursor) this.currentCursor = respCursor;
+          if (proposedSchema) this.currentSchema = proposedSchema;
+
+          const sseRes = await consumeSseStreamAtomic({
+            body: res.body,
+            watchdog,
+            initialOffset: this.currentOffset,
+            responseHeaderOffset: respNextOffset,
+            onMustRefetch: async () => {
+              await this.triggerReset(
+                cacheKey,
+                this.currentHandle,
+                undefined,
+                watchdog.isAborted()
+              );
+              forceLongPollUntilUpToDate = false;
+            },
+            onUpToDateBatch: async (rawBatch, committedOffset) => {
+              const deserialized = this.deserializeMessages(
+                rawBatch,
+                this.currentSchema
+              );
+              this.currentOffset = advanceOffsetMonotonic(
+                this.currentOffset,
+                committedOffset
+              );
+              this.upToDate = true;
+              this.lastSyncedAtMs = Date.now();
+              await this.cfg.onValidatedBatch(deserialized, true);
+              return (
+                this.isHeldOrPaused() ||
+                this.closed ||
+                this.lifecycleAbort.signal.aborted
+              );
+            },
+          });
+
+          if (sseRes.hadUnflushedMessages) {
+            forceLongPollUntilUpToDate = true;
+          }
+          continue;
+        }
+
+        const rawJson = await readResponseJsonWithWatchdog(res, watchdog);
+        if (watchdog.isAborted()) continue;
+        if (!Array.isArray(rawJson)) {
+          throw new FetchBackoffError(
+            `${this.cfg.errorPrefix} expected JSON array response body`,
+            res.status
+          );
+        }
+        const proposedSchema = respSchemaRaw
+          ? (JSON.parse(respSchemaRaw) as ShapeSchema)
+          : this.currentSchema;
+        const messages = this.deserializeMessages(
+          rawJson as ShapeLogMessage[],
+          proposedSchema
+        );
+        if (watchdog.isAborted()) continue;
+
+        let sawMustRefetch = false;
+        let sawUpToDate = res.headers.has(CHUNK_UP_TO_DATE_HEADER);
+        for (const msg of messages) {
+          if (isControlMessage(msg)) {
+            if (msg.headers.control === "must-refetch") {
+              sawMustRefetch = true;
+              break;
+            }
+            if (msg.headers.control === "up-to-date") {
+              sawUpToDate = true;
+            }
+          }
+        }
+
+        if (sawMustRefetch) {
+          await this.triggerReset(
+            cacheKey,
+            respHandle ?? this.currentHandle,
+            undefined,
+            watchdog.isAborted()
+          );
+          forceLongPollUntilUpToDate = false;
+          continue;
+        }
+
+        this.setError(null);
+        backoffMs = 100;
+        if (respHandle) this.currentHandle = respHandle;
+        if (respCursor) this.currentCursor = respCursor;
+        if (proposedSchema) this.currentSchema = proposedSchema;
+
+        for (const msg of messages) {
+          if ((isChangeMessage(msg) || isControlMessage(msg)) && msg.offset) {
+            this.currentOffset = advanceOffsetMonotonic(
+              this.currentOffset,
+              msg.offset
+            );
+          }
+        }
+        if (respNextOffset) {
+          this.currentOffset = advanceOffsetMonotonic(
+            this.currentOffset,
+            respNextOffset
+          );
+        }
+
+        if (sawUpToDate) {
+          this.upToDate = true;
+          this.lastSyncedAtMs = Date.now();
+          forceLongPollUntilUpToDate = false;
+        }
+
+        await this.cfg.onValidatedBatch(messages, sawUpToDate);
+
+        if (this.upToDate && !shouldSubscribe) {
+          return;
+        }
+      } catch (err) {
+        if (
+          err &&
+          typeof err === "object" &&
+          (err as { hadUnflushedSseMessages?: boolean }).hadUnflushedSseMessages
+        ) {
+          forceLongPollUntilUpToDate = true;
+        }
+        if (this.closed || this.lifecycleAbort.signal.aborted) return;
+        if (
+          this.isHeldOrPaused() ||
+          watchdog.didTimeout() ||
+          watchdog.isAborted()
+        ) {
+          continue;
+        }
+
+        const errorObj = err instanceof Error ? err : new Error(String(err));
+        let directive;
+        try {
+          directive = await this.cfg.onError?.(errorObj);
+        } catch {
+          directive = undefined;
+        }
+        if (this.closed || this.lifecycleAbort.signal.aborted) return;
+
+        if (directive && typeof directive === "object") {
+          if (directive.headers) {
+            this.activeHeaders = mergeHeaderProviders(
+              this.activeHeaders,
+              directive.headers
+            );
+          }
+          if (directive.params !== undefined) {
+            this.cfg.onParamsRecovery?.(directive.params);
+          }
+        }
+
+        const shouldRetry =
+          directive && typeof directive === "object"
+            ? (directive.retry ?? true)
+            : err instanceof FetchBackoffError
+              ? isRetryableHttpStatus(err.status)
+              : true;
+
+        if (!shouldRetry) {
+          this.stoppedOnFatalError = true;
+        }
+        this.setError(errorObj, !shouldRetry);
+
+        if (!shouldRetry) {
+          return;
+        }
+
+        const retryAfterMs =
+          err instanceof FetchBackoffError ? err.retryAfterMs : 0;
+        const waitMs = computeRetryDelayMs({
+          attemptBackoffMs: backoffMs,
+          retryAfterMs,
+        });
+        await abortableSleep(waitMs, this.lifecycleAbort.signal);
+        backoffMs = Math.min(backoffMs * 2, 15_000);
+      } finally {
+        watchdog.stop();
+        if (this.activeWatchdog === watchdog) {
+          this.activeWatchdog = null;
+        }
+      }
+    }
+  }
 }
