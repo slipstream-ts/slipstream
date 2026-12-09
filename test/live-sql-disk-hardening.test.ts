@@ -732,4 +732,104 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       }
     }
   });
+
+  it("protects backpressured SSE drains from abandoned-query eviction and emits must-refetch if purgeTombstones advances past the SSE cursor", async () => {
+    const initialRows: RowData[] = [];
+    for (let i = 1; i <= 2500; i++) {
+      initialRows.push({ id: i, org_id: 1, hits: i, notes: "seed" });
+    }
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "metrics" ? metricsRel : null;
+      },
+      async queryTableSnapshot() {
+        return {
+          relation: metricsRel,
+          lsn: 10n,
+          rows: initialRows,
+        };
+      },
+    };
+
+    const server = await startElectricServer({
+      port: 0,
+      listenHttp: false,
+      snapshotProvider,
+      autoCompactThreshold: 0,
+      sseTimeoutMs: 5_000,
+    });
+
+    try {
+      const sql = `SELECT id, hits FROM metrics WHERE org_id = 1`;
+      const created = await server.liveQueryManager.getOrCreateQuery({ sql });
+      const handle = created.instance.handle;
+
+      // Add a delete + tail updates after initial snapshot so `purgeTombstones: true` advances watermark
+      await server.liveQueryManager.applyTransaction({
+        xid: 201,
+        lsn: 201n,
+        commitTimestampUs: 2001n,
+        changes: [
+          {
+            kind: "delete",
+            relation: metricsRel,
+            oldRow: { id: 1, org_id: 1, hits: 1, notes: "seed" },
+            keyRow: null,
+          },
+        ],
+      });
+      await server.liveQueryManager.applyTransaction({
+        xid: 202,
+        lsn: 202n,
+        commitTimestampUs: 2002n,
+        changes: [
+          {
+            kind: "update",
+            relation: metricsRel,
+            oldRow: { id: 2, org_id: 1, hits: 2, notes: "seed" },
+            keyRow: null,
+            newRow: { id: 2, org_id: 1, hits: 99, notes: "seed" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      // Open an SSE stream from `"0_0"` so it hits backpressure mid-drain (`2,500` items > `highWaterMark: 4 * 256`)
+      const sseRes = await server.handler(
+        new Request(
+          `http://127.0.0.1:3000/v1/query?sql=${encodeURIComponent(sql)}&handle=${handle}&offset=0_0&live=true&live_sse=true`
+        )
+      );
+      assert.equal(sseRes.status, 200);
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 1. Active backpressured SSE stream must NOT be evicted or hibernated even with `ttlOverrideMs = 0`!
+      assert.equal(created.instance.hasActiveConsumers(), true);
+      assert.equal(
+        server.liveQueryManager.evictAbandonedQueries(Date.now() + 60_000, 0),
+        0
+      );
+      assert.equal(created.instance.isInvalidated(), false);
+
+      // 2. Purge tombstones while SSE stream is paused mid-drain -> advances `minValidOffset` past `cursorOffset`
+      server.liveQueryManager.compactQuery(handle, {
+        keepTailCount: 1,
+        purgeTombstones: true,
+      });
+
+      // Resume reading SSE stream -> must emit `must-refetch` and close cleanly!
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      let sseText = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseText += decoder.decode(value, { stream: true });
+      }
+      assert.match(sseText, /"control":"must-refetch"/);
+      assert.equal(created.instance.hasActiveConsumers(), false);
+    } finally {
+      await server.stop();
+    }
+  });
 });

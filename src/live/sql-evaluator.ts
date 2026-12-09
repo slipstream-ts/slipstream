@@ -32,6 +32,33 @@ export class SqlRowTuple {
   }
 }
 
+export type SqlTemporalKind = "date" | "timestamp" | "timestamptz";
+
+/**
+ * Type-aware PostgreSQL temporal value (`date`, `timestamp`, `timestamptz`) retaining
+ * both the original display string and 64-bit microsecond instant for exact equality,
+ * ordering, hashing, and window peer detection.
+ */
+export class SqlTimestamp {
+  public readonly raw: string;
+  public readonly micros: bigint;
+  public readonly kind: SqlTemporalKind;
+
+  constructor(raw: string, micros: bigint, kind: SqlTemporalKind = "timestamptz") {
+    this.raw = raw;
+    this.micros = micros;
+    this.kind = kind;
+  }
+
+  public toString(): string {
+    return this.raw;
+  }
+
+  public toJSON(): string {
+    return this.raw;
+  }
+}
+
 export interface ColumnSlot {
   /** Table or range alias in current FROM scope ("" for anonymous/merged USING columns). */
   readonly tableAlias: string;
@@ -50,8 +77,14 @@ export interface ColumnSlot {
 }
 
 export type ColumnResolution =
-  | { kind: "local"; index: number }
-  | { kind: "outer"; outerDepth: number; index: number; key: string }
+  | { kind: "local"; index: number; typeName?: string }
+  | {
+      kind: "outer";
+      outerDepth: number;
+      index: number;
+      key: string;
+      typeName?: string;
+    }
   | { kind: "ambiguous"; description: string }
   | { kind: "missing"; description: string };
 
@@ -124,13 +157,16 @@ export class RowLayout {
       const qKey = `${qualifier.toLowerCase()}.${colLower}`;
       const hits = this.byQualified.get(qKey);
       if (hits && hits.length === 1) {
+        const idx = hits[0]!;
+        const typeName = this.slots[idx]?.typeName;
         return depth === 0
-          ? { kind: "local", index: hits[0]! }
+          ? { kind: "local", index: idx, typeName }
           : {
               kind: "outer",
               outerDepth: depth,
-              index: hits[0]!,
-              key: `${depth}:${hits[0]!}`,
+              index: idx,
+              key: `${depth}:${idx}`,
+              typeName,
             };
       }
       if (hits && hits.length > 1) {
@@ -142,24 +178,29 @@ export class RowLayout {
     } else {
       const mergedIdx = this.mergedUsingByCol.get(colLower);
       if (mergedIdx !== undefined) {
+        const typeName = this.slots[mergedIdx]?.typeName;
         return depth === 0
-          ? { kind: "local", index: mergedIdx }
+          ? { kind: "local", index: mergedIdx, typeName }
           : {
               kind: "outer",
               outerDepth: depth,
               index: mergedIdx,
               key: `${depth}:${mergedIdx}`,
+              typeName,
             };
       }
       const hits = this.byUnqualified.get(colLower);
       if (hits && hits.length === 1) {
+        const idx = hits[0]!;
+        const typeName = this.slots[idx]?.typeName;
         return depth === 0
-          ? { kind: "local", index: hits[0]! }
+          ? { kind: "local", index: idx, typeName }
           : {
               kind: "outer",
               outerDepth: depth,
-              index: hits[0]!,
-              key: `${depth}:${hits[0]!}`,
+              index: idx,
+              key: `${depth}:${idx}`,
+              typeName,
             };
       }
       if (hits && hits.length > 1) {
@@ -284,8 +325,11 @@ export function canonicalValueKey(val: unknown): string {
   if (typeof val === "string") {
     return `S:${JSON.stringify(val)}`;
   }
+  if (val instanceof SqlTimestamp) {
+    return `TS:${val.micros.toString(10)}`;
+  }
   if (val instanceof Date) {
-    return `T:${val.getTime()}`;
+    return `TS:${(BigInt(val.getTime()) * 1000n).toString(10)}`;
   }
   if (val instanceof SqlRowTuple) {
     return `R:[${val.elements.map(canonicalValueKey).join(",")}]`;
@@ -402,11 +446,16 @@ export function sqlCompareNonNull(a: unknown, b: unknown): number {
     }
   }
 
-  if (a instanceof Date || b instanceof Date) {
-    const ta = a instanceof Date ? a.getTime() : Date.parse(String(a));
-    const tb = b instanceof Date ? b.getTime() : Date.parse(String(b));
-    if (!Number.isNaN(ta) && !Number.isNaN(tb)) {
-      return ta < tb ? -1 : ta > tb ? 1 : 0;
+  if (
+    a instanceof SqlTimestamp ||
+    b instanceof SqlTimestamp ||
+    a instanceof Date ||
+    b instanceof Date
+  ) {
+    const ma = extractTemporalMicros(a);
+    const mb = extractTemporalMicros(b);
+    if (ma !== null && mb !== null) {
+      return ma < mb ? -1 : ma > mb ? 1 : 0;
     }
   }
 
@@ -446,19 +495,159 @@ export function sqlCompareNonNull(a: unknown, b: unknown): number {
 
   const sa = String(a);
   const sb = String(b);
-  // Check ISO date/timestamp strings before falling back to lexicographic
-  if (looksLikeTimestamp(sa) && looksLikeTimestamp(sb)) {
-    const ta = Date.parse(normalizePgTimestamp(sa));
-    const tb = Date.parse(normalizePgTimestamp(sb));
-    if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
-      return ta < tb ? -1 : 1;
-    }
-  }
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
+const MIN_PG_TIMESTAMP_MICROS = -(1n << 62n);
+const MAX_PG_TIMESTAMP_MICROS = (1n << 62n) - 1n;
+
+const PG_TIMESTAMP_RE =
+  /^\s*(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?))?)?\s*$/i;
+
+export interface ParsedPgTimestamp {
+  readonly micros: bigint;
+  readonly dateOnlyMicros: bigint;
+  readonly isDateOnly: boolean;
+  readonly hasTz: boolean;
+}
+
+/**
+ * Parses a PostgreSQL ISO `date`, `timestamp`, or `timestamptz` string into 64-bit
+ * epoch microseconds (preserving full 6-digit microsecond precision and `±infinity`).
+ */
+export function parsePgTimestampMicros(raw: string): ParsedPgTimestamp | null {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "infinity" || lower === "+infinity") {
+    return {
+      micros: MAX_PG_TIMESTAMP_MICROS,
+      dateOnlyMicros: MAX_PG_TIMESTAMP_MICROS,
+      isDateOnly: false,
+      hasTz: true,
+    };
+  }
+  if (lower === "-infinity") {
+    return {
+      micros: MIN_PG_TIMESTAMP_MICROS,
+      dateOnlyMicros: MIN_PG_TIMESTAMP_MICROS,
+      isDateOnly: false,
+      hasTz: true,
+    };
+  }
+
+  const m = PG_TIMESTAMP_RE.exec(trimmed);
+  if (!m) return null;
+
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const checkDate = new Date(0);
+  checkDate.setUTCFullYear(year, month - 1, day);
+  checkDate.setUTCHours(0, 0, 0, 0);
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const dateOnlyMs = checkDate.getTime();
+  const dateOnlyMicros = BigInt(dateOnlyMs) * 1000n;
+
+  const isDateOnly = m[4] === undefined;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  let fracMicros = 0;
+
+  if (!isDateOnly) {
+    hour = Number(m[4]);
+    minute = Number(m[5]);
+    second = Number(m[6]);
+    const fracRaw = m[7] ?? "";
+    if (fracRaw.length > 0) {
+      const sixDigits = Number(fracRaw.slice(0, 6).padEnd(6, "0"));
+      const roundUp =
+        fracRaw.length >= 7 && Number(fracRaw[6]) >= 5 ? 1 : 0;
+      fracMicros = sixDigits + roundUp;
+    }
+    const isExact24 =
+      hour === 24 && minute === 0 && second === 0 && fracMicros === 0;
+    if (
+      !isExact24 &&
+      (hour < 0 ||
+        hour > 23 ||
+        minute < 0 ||
+        minute > 59 ||
+        second < 0 ||
+        second > 59)
+    ) {
+      return null;
+    }
+  }
+
+  let tzOffsetSec = 0;
+  const hasTz = m[8] !== undefined;
+  if (hasTz && m[8]!.toUpperCase() !== "Z") {
+    const sign = m[9] === "-" ? -1 : 1;
+    const tzH = Number(m[10]);
+    const tzM = m[11] !== undefined ? Number(m[11]) : 0;
+    const tzS = m[12] !== undefined ? Number(m[12]) : 0;
+    if (tzH > 15 || tzM > 59 || tzS > 59) return null;
+    tzOffsetSec = sign * (tzH * 3600 + tzM * 60 + tzS);
+  }
+
+  const timeOfDaySec = hour * 3600 + minute * 60 + second - tzOffsetSec;
+  const micros =
+    dateOnlyMicros + BigInt(timeOfDaySec) * 1_000_000n + BigInt(fracMicros);
+
+  return {
+    micros,
+    dateOnlyMicros,
+    isDateOnly,
+    hasTz,
+  };
+}
+
+function extractTemporalMicros(val: unknown): bigint | null {
+  if (val instanceof SqlTimestamp) return val.micros;
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    return Number.isNaN(ms) ? null : BigInt(ms) * 1000n;
+  }
+  const parsed = parsePgTimestampMicros(String(val));
+  if (!parsed) {
+    throw new LiveSqlValidationError(
+      `invalid input syntax for type timestamp: "${String(val)}"`
+    );
+  }
+  return parsed.micros;
+}
+
+function wrapTemporalSlotValue(val: unknown, typeName?: string): unknown {
+  if (val === null || val === undefined || val instanceof SqlTimestamp) {
+    return val;
+  }
+  if (!typeName || typeof val !== "string") return val;
+  const lower = typeName.toLowerCase();
+  if (
+    lower === "timestamptz" ||
+    lower === "timestamp" ||
+    lower === "date"
+  ) {
+    const parsed = parsePgTimestampMicros(val);
+    if (parsed) {
+      const micros = lower === "date" ? parsed.dateOnlyMicros : parsed.micros;
+      return new SqlTimestamp(val, micros, lower);
+    }
+  }
+  return val;
+}
+
 export function looksLikeTimestamp(s: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2})?/.test(s);
+  return PG_TIMESTAMP_RE.test(s);
 }
 
 export function normalizePgTimestamp(s: string): string {
@@ -693,9 +882,47 @@ function castScalarType(val: unknown, baseType: string): unknown {
     case "char":
     case "name":
     case "uuid": {
+      if (val instanceof SqlTimestamp) return val.raw;
       if (typeof val === "boolean") return val ? "true" : "false";
       if (typeof val === "object") return JSON.stringify(val);
       return String(val);
+    }
+    case "date":
+    case "timestamp":
+    case "timestamptz": {
+      if (val instanceof SqlTimestamp) {
+        if (val.kind === baseType) return val;
+        const parsed = parsePgTimestampMicros(val.raw);
+        const micros =
+          baseType === "date" && parsed ? parsed.dateOnlyMicros : val.micros;
+        return new SqlTimestamp(val.raw, micros, baseType);
+      }
+      if (val instanceof Date) {
+        const ms = val.getTime();
+        if (Number.isNaN(ms)) {
+          throw new LiveSqlValidationError(
+            `invalid input syntax for type ${baseType}: "Invalid Date"`
+          );
+        }
+        const iso =
+          baseType === "date" ? val.toISOString().slice(0, 10) : val.toISOString();
+        const parsed = parsePgTimestampMicros(iso)!;
+        return new SqlTimestamp(
+          iso,
+          baseType === "date" ? parsed.dateOnlyMicros : parsed.micros,
+          baseType
+        );
+      }
+      const rawStr = String(val);
+      const parsed = parsePgTimestampMicros(rawStr);
+      if (!parsed) {
+        throw new LiveSqlValidationError(
+          `invalid input syntax for type ${baseType}: "${rawStr}"`
+        );
+      }
+      const micros =
+        baseType === "date" ? parsed.dateOnlyMicros : parsed.micros;
+      return new SqlTimestamp(rawStr, micros, baseType);
     }
     case "json":
     case "jsonb": {
@@ -984,15 +1211,18 @@ function readResolvedColumn(
   ctx: EvalContext
 ): unknown {
   if (res.kind === "local") {
-    return tuple[res.index] ?? null;
+    return wrapTemporalSlotValue(tuple[res.index] ?? null, res.typeName);
   }
   if (res.kind === "outer") {
     const mappedIdx = ctx.outerSlotMap?.get(res.key);
     if (mappedIdx !== undefined) {
-      return tuple[mappedIdx] ?? null;
+      return wrapTemporalSlotValue(tuple[mappedIdx] ?? null, res.typeName);
     }
     if (ctx.outerDirectValues?.has(res.key)) {
-      return ctx.outerDirectValues.get(res.key) ?? null;
+      return wrapTemporalSlotValue(
+        ctx.outerDirectValues.get(res.key) ?? null,
+        res.typeName
+      );
     }
     throw new LiveSqlValidationError(
       `Internal planner error: unbound outer correlation key "${res.key}"`
