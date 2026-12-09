@@ -9,11 +9,14 @@
  * and `LiveQueryStream` work directly against `/v1/query` with zero extra proxy server.
  */
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import { scanSync } from "libpg-query";
+import type { ElectricAuthConfigObject } from "../http/auth.ts";
 import {
   baseCorsHeaders,
   buildShapeResponseHeaders,
   computeNextLiveCursor,
+  parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
 import { isValidShapeOffset } from "../offset.ts";
@@ -100,6 +103,8 @@ export interface LiveQueryHttpHandlerOptions {
   allowQueryDeletion?: boolean;
   sendCacheHeaders?: boolean;
   secret?: string;
+  corsOrigin?: string | readonly string[];
+  onRequest?: ElectricAuthConfigObject["onRequest"];
   /**
    * Built-in `electric.auth.ts` / `defineAuth` hook for authorizing, resolving,
    * or tenant-scoping `/v1/query` requests directly in-process (no `seal()` round-trip required).
@@ -116,8 +121,76 @@ export interface LiveQueryHttpHandlerOptions {
     | Promise<Response | boolean | void | null | undefined>;
 }
 
+const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 const textEncoder = new TextEncoder();
 let monotonicEtagNonce = 1;
+
+const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
+  "sql",
+  "params",
+  "andWhere",
+  "cache",
+  "headers",
+]);
+
+function constantTimeSecretEqual(a: string | null, b: string): boolean {
+  if (a === null) return false;
+  const da = createHash("sha256").update(a, "utf8").digest();
+  const db = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(da, db);
+}
+
+function invalidLiveQueryAuthTransformReason(value: unknown): string | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return `a ${value === null ? "null" : Array.isArray(value) ? "Array" : typeof value}`;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    const ctorName =
+      (proto as { constructor?: { name?: string } }).constructor?.name ||
+      "unknown class";
+    return `a ${ctorName} instance instead of a plain object (to send a response, return the global Response)`;
+  }
+  for (const key of Object.keys(value)) {
+    if (!LIVE_QUERY_AUTH_TRANSFORM_KEYS.has(key)) {
+      return `an object with the unknown key "${key}"`;
+    }
+  }
+  return null;
+}
+
+function applyLiveCorsHeaders(
+  res: Response,
+  requestOrigin: string | null,
+  allowedOrigins: readonly string[] | undefined
+): Response {
+  if (!allowedOrigins) {
+    return ensureCorsHeaders(res);
+  }
+  const cors = baseCorsHeaders(requestOrigin, allowedOrigins);
+  const headers = new Headers();
+  res.headers.forEach((value, key) => {
+    if (key.toLowerCase() === "set-cookie") return;
+    headers.set(key, value);
+  });
+  for (const cookie of res.headers.getSetCookie()) {
+    headers.append("set-cookie", cookie);
+  }
+  headers.delete("access-control-allow-origin");
+  headers.delete("access-control-allow-credentials");
+  for (const [k, v] of Object.entries(cors)) {
+    if (k === "vary") {
+      appendHeaderToken(headers, "vary", v);
+    } else {
+      headers.set(k, v);
+    }
+  }
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
 
 function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
   if (!headerVal) return false;
@@ -246,13 +319,19 @@ export function applyLiveQueryAuthTransform(
 }
 
 function ensureCorsHeaders(res: Response, varyAuth = false): Response {
-  const headers = res.headers.has("access-control-allow-origin")
-    ? new Headers(res.headers)
-    : (() => {
-        const h = new Headers(baseCorsHeaders());
-        res.headers.forEach((v, k) => h.set(k, v));
-        return h;
-      })();
+  const headers = new Headers();
+  if (!res.headers.has("access-control-allow-origin")) {
+    for (const [k, v] of Object.entries(baseCorsHeaders())) {
+      headers.set(k, v);
+    }
+  }
+  res.headers.forEach((value, key) => {
+    if (key.toLowerCase() === "set-cookie") return;
+    headers.set(key, value);
+  });
+  for (const cookie of res.headers.getSetCookie()) {
+    headers.append("set-cookie", cookie);
+  }
   if (varyAuth) {
     appendHeaderToken(headers, "vary", "Authorization");
   }
@@ -274,15 +353,66 @@ export function createLiveQueryHttpHandler(
   const cacheStaleAge = options.cacheStaleAge ?? 300;
   const allowQueryDeletion = options.allowQueryDeletion ?? true;
   const sendCacheHeaders = options.sendCacheHeaders ?? true;
+  const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
   const { liveQueryManager } = options;
 
   return async function handleLiveQueryRequest(
     request: Request
   ): Promise<Response> {
+    const requestOrigin = request.headers.get("origin");
+    const response = await handleLiveQueryRequestInner(request, requestOrigin);
+    return applyLiveCorsHeaders(response, requestOrigin, allowedCorsOrigins);
+  };
+
+  async function handleLiveQueryRequestInner(
+    request: Request,
+    requestOrigin: string | null
+  ): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: baseCorsHeaders() });
+      return new Response(null, {
+        status: 204,
+        headers: baseCorsHeaders(requestOrigin, allowedCorsOrigins),
+      });
+    }
+
+    if (options.onRequest) {
+      let intercepted: unknown;
+      try {
+        intercepted = await options.onRequest(
+          request.body !== null ? request.clone() : request
+        );
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "auth onRequest hook threw an exception",
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+        return jsonResponse(
+          { message: "Internal authentication error" },
+          500,
+          false
+        );
+      }
+      if (intercepted instanceof Response) {
+        return ensureCorsHeaders(intercepted);
+      }
+      if (intercepted !== undefined && intercepted !== null) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "auth onRequest hook returned a non-Response value, request denied",
+          })
+        );
+        return jsonResponse(
+          { message: "Auth hook returned an unsupported value" },
+          500,
+          false
+        );
+      }
     }
 
     if (url.pathname !== "/v1/query") {
@@ -291,8 +421,11 @@ export function createLiveQueryHttpHandler(
 
     const hasValidSecret = checkSecretMatch(request, url, options.secret);
 
-    // When no `authorizeQuery` hook is configured, enforce `options.secret` if set
-    if (!options.authorizeQuery && options.secret && !hasValidSecret) {
+    // When no query auth hook can handle this method, enforce `options.secret` if set
+    const canDelegateToAuth =
+      Boolean(options.authorizeQuery) ||
+      (request.method === "DELETE" && Boolean(options.authorizeDeleteQuery));
+    if (!canDelegateToAuth && options.secret && !hasValidSecret) {
       return attachExtraHeaders(
         jsonResponse(
           { message: "Unauthorized: invalid or missing secret" },
@@ -327,9 +460,14 @@ export function createLiveQueryHttpHandler(
     }
 
     let postBody: Record<string, unknown> | null = null;
+    let postBodyText: string | undefined;
     if (request.method === "POST") {
+      const text = await request.text();
+      if (Buffer.byteLength(text, "utf8") > MAX_REQUEST_BODY_BYTES) {
+        return jsonResponse({ error: "Payload too large" }, 413, false);
+      }
+      postBodyText = text;
       try {
-        const text = await request.text();
         if (text.trim().length > 0) {
           const parsed = JSON.parse(text);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -380,15 +518,45 @@ export function createLiveQueryHttpHandler(
     if (options.authorizeQuery) {
       await ensurePgParserLoaded();
       forcePrivateCache = true;
-      const authRes = await options.authorizeQuery({
-        request,
-        url,
-        method: request.method,
-        sql,
-        queryName,
-        params,
-        hasValidSecret,
-      });
+      const hookRequest =
+        postBodyText !== undefined
+          ? new Request(request.url, {
+              method: request.method,
+              headers: request.headers,
+              body: postBodyText,
+              signal: request.signal,
+            })
+          : request;
+
+      let authRes: ElectricLiveQueryAuthResult;
+      try {
+        authRes = await options.authorizeQuery({
+          request: hookRequest,
+          url,
+          method: request.method,
+          sql,
+          queryName,
+          params,
+          hasValidSecret,
+        });
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "auth query hook threw an exception",
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+        return attachExtraHeaders(
+          jsonResponse(
+            { message: "Internal authentication error" },
+            500,
+            false
+          ),
+          undefined,
+          true
+        );
+      }
 
       if (authRes instanceof Response) {
         return ensureCorsHeaders(authRes, true);
@@ -399,6 +567,31 @@ export function createLiveQueryHttpHandler(
           undefined,
           true
         );
+      }
+      if (
+        authRes !== true &&
+        authRes !== null &&
+        authRes !== undefined
+      ) {
+        const invalidReason = invalidLiveQueryAuthTransformReason(authRes);
+        if (invalidReason) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              msg: "auth query hook returned an unsupported value, request denied",
+              returned: invalidReason,
+            })
+          );
+          return attachExtraHeaders(
+            jsonResponse(
+              { message: "Auth hook returned an unsupported value" },
+              500,
+              false
+            ),
+            undefined,
+            true
+          );
+        }
       }
       if (authRes && typeof authRes === "object") {
         try {
@@ -928,12 +1121,28 @@ async function handleDeleteLiveQuery(
   const handle = url.searchParams.get("handle") ?? undefined;
 
   if (authorizeDeleteQuery) {
-    const res = await authorizeDeleteQuery({
-      request,
-      url,
-      handle,
-      hasValidSecret,
-    });
+    let res: unknown;
+    try {
+      res = await authorizeDeleteQuery({
+        request,
+        url,
+        handle,
+        hasValidSecret,
+      });
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          msg: "auth onDeleteQuery hook threw an exception",
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      return jsonResponse(
+        { message: "Internal authentication error" },
+        500,
+        false
+      );
+    }
     if (res instanceof Response) return ensureCorsHeaders(res);
     if (res !== true) {
       return jsonResponse({ message: "Forbidden" }, 403, false);
@@ -968,7 +1177,10 @@ function checkSecretMatch(
   const bearer = authHeader?.startsWith("Bearer ")
     ? authHeader.slice(7).trim()
     : null;
-  return qSecret === secret || bearer === secret;
+  return (
+    constantTimeSecretEqual(qSecret, secret) ||
+    constantTimeSecretEqual(bearer, secret)
+  );
 }
 
 function extractQueryParams(

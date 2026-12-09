@@ -16,6 +16,7 @@ function constantTimeSecretEqual(a: string | null, b: string): boolean {
 import {
   buildRowKey,
   computeShapeKey,
+  getEffectiveKeyColumns,
   parseColumnsParameter,
   parseTableIdentifier,
   ShapeValidationError,
@@ -33,6 +34,7 @@ import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   ControlMessage,
   LogMode,
+  RelationInfo,
   ReplicaMode,
   SerializedExpression,
   SerializedOrderByClause,
@@ -49,8 +51,20 @@ import {
   baseCorsHeaders,
   buildShapeResponseHeadersRecord,
   computeNextLiveCursor,
+  parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
 } from "./headers.ts";
+import {
+  applyAuthTransformToDefinition,
+  ensureAuthResponseCors,
+  invalidAuthTransformReason,
+  isPrevalidatedAuthTransform,
+  normalizeElectricAuth,
+  validateClientFilterScope,
+  type ElectricAuthConfig,
+  type ElectricAuthResult,
+  type NormalizedElectricAuth,
+} from "./auth.ts";
 
 export interface ElectricHttpHandlerOptions {
   shapeManager: ShapeManager;
@@ -64,6 +78,8 @@ export interface ElectricHttpHandlerOptions {
   sendCacheHeaders?: boolean;
   secret?: string;
   isHealthy?: () => boolean;
+  auth?: ElectricAuthConfig | NormalizedElectricAuth;
+  corsOrigin?: string | readonly string[];
   authorizeRequest?: (
     req: Request,
     def: ShapeDefinition
@@ -173,21 +189,145 @@ export function createElectricCoreHandler(
   const sseTimeoutMs = options.sseTimeoutMs ?? 60_000;
   const cacheMaxAge = options.cacheMaxAge ?? 60;
   const cacheStaleAge = options.cacheStaleAge ?? 300;
+  const normalizedAuth: NormalizedElectricAuth | undefined = options.auth
+    ? normalizeElectricAuth(options.auth as ElectricAuthConfig)
+    : undefined;
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
-  const sendCacheHeaders = options.sendCacheHeaders ?? true;
+  const defaultSendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
+  const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
   const { shapeManager } = options;
+
+  function applyCorsToPlan(
+    plan: ElectricResponsePlan,
+    requestOrigin: string | null
+  ): ElectricResponsePlan {
+    if (!allowedCorsOrigins) {
+      if (plan.body.kind === "web-response") {
+        return {
+          status: plan.body.response.status,
+          headers: {},
+          body: {
+            kind: "web-response",
+            response: ensureAuthResponseCors(plan.body.response),
+          },
+        };
+      }
+      return plan;
+    }
+
+    const cors = baseCorsHeaders(requestOrigin, allowedCorsOrigins);
+    if (plan.body.kind === "web-response") {
+      const response = plan.body.response;
+      const headers = new Headers();
+      response.headers.forEach((value, key) => {
+        if (key.toLowerCase() === "set-cookie") return;
+        headers.set(key, value);
+      });
+      for (const cookie of response.headers.getSetCookie()) {
+        headers.append("set-cookie", cookie);
+      }
+      headers.delete("access-control-allow-origin");
+      headers.delete("access-control-allow-credentials");
+      for (const [k, v] of Object.entries(cors)) {
+        if (k === "vary") {
+          const existing = headers.get("vary");
+          if (!existing) {
+            headers.set("vary", v);
+          } else if (!/\borigin\b/i.test(existing)) {
+            headers.set("vary", `${existing}, ${v}`);
+          }
+        } else {
+          headers.set(k, v);
+        }
+      }
+      return {
+        status: response.status,
+        headers: {},
+        body: {
+          kind: "web-response",
+          response: new Response(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers,
+          }),
+        },
+      };
+    }
+
+    delete plan.headers["access-control-allow-origin"];
+    delete plan.headers["access-control-allow-credentials"];
+    for (const [k, v] of Object.entries(cors)) {
+      if (k === "vary") {
+        const existing = plan.headers["vary"];
+        if (!existing) {
+          plan.headers["vary"] = v;
+        } else if (!/\borigin\b/i.test(existing)) {
+          plan.headers["vary"] = `${existing}, ${v}`;
+        }
+      } else {
+        plan.headers[k] = v;
+      }
+    }
+    return plan;
+  }
 
   return async function handleCoreRequest(
     req: ElectricRequestView
   ): Promise<ElectricResponsePlan> {
+    const requestOrigin = req.getHeader("origin");
+    const plan = await handleCoreRequestInner(req, requestOrigin);
+    return applyCorsToPlan(plan, requestOrigin);
+  };
+
+  async function handleCoreRequestInner(
+    req: ElectricRequestView,
+    requestOrigin: string | null
+  ): Promise<ElectricResponsePlan> {
+    let sendCacheHeaders = defaultSendCacheHeaders;
     const { url, method } = req;
 
     if (method === "OPTIONS") {
       return {
         status: 204,
-        headers: baseCorsHeaders(),
+        headers: baseCorsHeaders(requestOrigin, allowedCorsOrigins),
         body: { kind: "empty" },
       };
+    }
+
+    if (normalizedAuth?.onRequest) {
+      let intercepted: unknown;
+      try {
+        intercepted = await normalizedAuth.onRequest(req.toWebRequest());
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "auth onRequest hook threw an exception",
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+        return jsonErrorPlan("Internal authentication error", 500, sendCacheHeaders);
+      }
+      if (intercepted instanceof Response) {
+        return {
+          status: intercepted.status,
+          headers: {},
+          body: { kind: "web-response", response: intercepted },
+        };
+      }
+      if (intercepted !== undefined && intercepted !== null) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "auth onRequest hook returned a non-Response value, request denied",
+          })
+        );
+        return jsonErrorPlan(
+          "Auth hook returned an unsupported value",
+          500,
+          sendCacheHeaders
+        );
+      }
     }
 
     if (url.pathname === "/v1/health" && method === "GET") {
@@ -202,16 +342,20 @@ export function createElectricCoreHandler(
       return jsonPlan({ error: "Not found" }, 404);
     }
 
+    let hasValidSecret = false;
     if (options.secret) {
       const querySecret = url.searchParams.get("secret");
       const authHeader = req.getHeader("authorization");
       const bearer = authHeader?.startsWith("Bearer ")
         ? authHeader.slice(7).trim()
         : null;
-      if (
-        !constantTimeSecretEqual(querySecret, options.secret) &&
-        !constantTimeSecretEqual(bearer, options.secret)
-      ) {
+      hasValidSecret =
+        constantTimeSecretEqual(querySecret, options.secret) ||
+        constantTimeSecretEqual(bearer, options.secret);
+      const canDelegateToAuth =
+        Boolean(normalizedAuth?.shape) ||
+        (method === "DELETE" && Boolean(normalizedAuth?.onDelete));
+      if (!hasValidSecret && !canDelegateToAuth) {
         return jsonErrorPlan(
           "Unauthorized: invalid or missing secret",
           401,
@@ -221,6 +365,83 @@ export function createElectricCoreHandler(
     }
 
     if (method === "DELETE") {
+      if (normalizedAuth) {
+        if (!hasValidSecret) {
+          if (!normalizedAuth.onDelete) {
+            return jsonErrorPlan(
+              "Forbidden: shape deletion requires ELECTRIC_SECRET or an onDelete auth hook",
+              403,
+              sendCacheHeaders
+            );
+          }
+          const sp = url.searchParams;
+          const delHandle = sp.get("handle") ?? undefined;
+          let delShape: ShapeDefinition | undefined;
+          const rawDelTable = sp.get("table") ?? undefined;
+          if (rawDelTable) {
+            try {
+              const { schema, table } = parseTableIdentifier(
+                rawDelTable,
+                sp.get("schema") ?? undefined
+              );
+              const params = extractBaseShapeParams(sp, url.search);
+              const columns = sp.has("columns")
+                ? parseColumnsParameter(sp.get("columns")!)
+                : undefined;
+              delShape = {
+                schema,
+                table,
+                where: sp.get("where") ?? undefined,
+                params,
+                columns,
+                replica: sp.get("replica") === "full" ? "full" : "default",
+              };
+            } catch (err) {
+              if (err instanceof ShapeValidationError) {
+                return validationErrorPlan(
+                  err.field,
+                  err.reasons,
+                  sendCacheHeaders
+                );
+              }
+              return jsonErrorPlan("Invalid request", 400, sendCacheHeaders);
+            }
+          }
+          let delDecision: unknown;
+          try {
+            delDecision = await normalizedAuth.onDelete({
+              request: req.toWebRequest(),
+              url,
+              handle: delHandle,
+              shape: delShape,
+              hasValidSecret,
+            });
+          } catch (err) {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                msg: "auth onDelete hook threw an exception",
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+            return jsonErrorPlan(
+              "Internal authentication error",
+              500,
+              sendCacheHeaders
+            );
+          }
+          if (delDecision instanceof Response) {
+            return {
+              status: delDecision.status,
+              headers: {},
+              body: { kind: "web-response", response: delDecision },
+            };
+          }
+          if (delDecision !== true) {
+            return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
+          }
+        }
+      }
       return handleDeleteShapePlan(
         url,
         shapeManager,
@@ -276,6 +497,157 @@ export function createElectricCoreHandler(
       );
     }
 
+    let extraAuthHeaders: Record<string, string> | undefined;
+    let authAllowedColumnsSet: ReadonlySet<string> | undefined;
+    if (normalizedAuth?.shape) {
+      const clientWhere = parsedReq.definition.where;
+      const clientParams = parsedReq.definition.params;
+
+      let authResult: ElectricAuthResult;
+      try {
+        authResult = await normalizedAuth.shape({
+          request: req.toWebRequest(),
+          url,
+          method,
+          shape: parsedReq.definition,
+          subset: parsedReq.subset,
+          hasValidSecret,
+        });
+      } catch (err) {
+        if (err instanceof ShapeValidationError) {
+          return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+        }
+        if (err instanceof SqlSyntaxError) {
+          return validationErrorPlan("where", [err.message], sendCacheHeaders);
+        }
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "auth shape hook threw an exception",
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+        return jsonErrorPlan(
+          "Internal authentication error",
+          500,
+          sendCacheHeaders
+        );
+      }
+
+      if (authResult instanceof Response) {
+        return {
+          status: authResult.status,
+          headers: {},
+          body: { kind: "web-response", response: authResult },
+        };
+      }
+      if (authResult === false) {
+        return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
+      }
+      if (isPrevalidatedAuthTransform(authResult)) {
+        authAllowedColumnsSet = authResult.policyAllowedColumnsSet;
+        parsedReq.definition = applyAuthTransformToDefinition(
+          parsedReq.definition,
+          authResult
+        );
+        if (authResult.cache !== undefined) {
+          sendCacheHeaders = authResult.cache === "public";
+        }
+        extraAuthHeaders = authResult.headers;
+      } else {
+        if (
+          authResult !== true &&
+          authResult !== null &&
+          authResult !== undefined
+        ) {
+          const invalidReason = invalidAuthTransformReason(authResult);
+          if (invalidReason) {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                msg: "auth shape hook returned an unsupported value, request denied",
+                returned: invalidReason,
+              })
+            );
+            return jsonErrorPlan(
+              "Auth hook returned an unsupported value",
+              500,
+              sendCacheHeaders
+            );
+          }
+        }
+
+        const hookReplacedWhere =
+          authResult !== null &&
+          typeof authResult === "object" &&
+          "where" in authResult;
+        const hookAllowedColumnsSet =
+          authResult !== null &&
+          typeof authResult === "object" &&
+          Array.isArray(authResult.columns)
+            ? new Set(authResult.columns)
+            : undefined;
+
+        if (!hasValidSecret) {
+          authAllowedColumnsSet = hookAllowedColumnsSet;
+          try {
+            validateClientFilterScope({
+              table: parsedReq.definition.table,
+              clientWhere: hookReplacedWhere ? undefined : clientWhere,
+              clientParams,
+              subset: parsedReq.subset,
+              allowedColumnsSet: hookAllowedColumnsSet,
+            });
+          } catch (err) {
+            if (err instanceof ShapeValidationError) {
+              return validationErrorPlan(
+                err.field,
+                err.reasons,
+                sendCacheHeaders
+              );
+            }
+            if (err instanceof SqlSyntaxError) {
+              return validationErrorPlan(
+                "where",
+                [err.message],
+                sendCacheHeaders
+              );
+            }
+            throw err;
+          }
+        }
+
+        if (authResult && typeof authResult === "object") {
+          try {
+            parsedReq.definition = applyAuthTransformToDefinition(
+              parsedReq.definition,
+              authResult
+            );
+          } catch (err) {
+            if (err instanceof ShapeValidationError) {
+              return validationErrorPlan(
+                err.field,
+                err.reasons,
+                sendCacheHeaders
+              );
+            }
+            if (err instanceof SqlSyntaxError) {
+              return validationErrorPlan(
+                "where",
+                [err.message],
+                sendCacheHeaders
+              );
+            }
+            throw err;
+          }
+          if (authResult.cache !== undefined) {
+            sendCacheHeaders = authResult.cache === "public";
+          }
+          extraAuthHeaders = authResult.headers;
+        }
+      }
+    }
+
     if (options.authorizeRequest) {
       const denied = await options.authorizeRequest(
         req.toWebRequest(),
@@ -289,6 +661,16 @@ export function createElectricCoreHandler(
         };
       }
     }
+
+    const withExtraHeaders = (
+      plan: ElectricResponsePlan
+    ): ElectricResponsePlan => {
+      if (!extraAuthHeaders) return plan;
+      for (const [k, v] of Object.entries(extraAuthHeaders)) {
+        plan.headers[k.toLowerCase()] = v;
+      }
+      return plan;
+    };
 
     let shape: ShapeInstance;
 
@@ -327,6 +709,14 @@ export function createElectricCoreHandler(
           let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
           try {
             const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+            if (
+              hasExcludedEffectiveKeyColumn(
+                fresh.currentRelation,
+                authAllowedColumnsSet
+              )
+            ) {
+              return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
+            }
             replacementHandle = fresh.handle;
           } catch (err) {
             if (err instanceof ShapeValidationError) {
@@ -388,6 +778,22 @@ export function createElectricCoreHandler(
       }
     }
 
+    if (
+      hasExcludedEffectiveKeyColumn(
+        shape.currentRelation,
+        authAllowedColumnsSet
+      )
+    ) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          msg: "auth columns ceiling excludes effective row-key column on PK-less table, request denied",
+          table: `${shape.currentRelation.schema}.${shape.currentRelation.table}`,
+        })
+      );
+      return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
+    }
+
     // Structured subset snapshot (`subset__*` or `POST /v1/shape`)
     if (parsedReq.subset) {
       if (parsedReq.liveSse) {
@@ -397,12 +803,14 @@ export function createElectricCoreHandler(
           sendCacheHeaders
         );
       }
-      return serveSubsetSnapshotPlan(
-        method,
-        shape,
-        shapeManager,
-        parsedReq.subset,
-        sendCacheHeaders
+      return withExtraHeaders(
+        await serveSubsetSnapshotPlan(
+          method,
+          shape,
+          shapeManager,
+          parsedReq.subset,
+          sendCacheHeaders
+        )
       );
     }
 
@@ -430,11 +838,11 @@ export function createElectricCoreHandler(
       });
       headers["etag"] =
         `"${shape.handle}:now:${shape.currentOffset}:${monotonicEtagNonce++}"`;
-      return {
+      return withExtraHeaders({
         status: 200,
         headers,
         body: { kind: "text", text: JSON.stringify([upToDateMsg]) },
-      };
+      });
     }
 
     // `offset=-1` with `log=changes_only`: emit initial `snapshot-end` at `initialSnapshotEndOffset`
@@ -467,36 +875,40 @@ export function createElectricCoreHandler(
       });
       headers["etag"] = etag;
       if (matchIfNoneMatch(req.getHeader("if-none-match"), etag)) {
-        return { status: 304, headers, body: { kind: "empty" } };
+        return withExtraHeaders({ status: 304, headers, body: { kind: "empty" } });
       }
-      return {
+      return withExtraHeaders({
         status: 200,
         headers,
         body: { kind: "text", text: JSON.stringify([snapEndMsg]) },
-      };
+      });
     }
 
     if (parsedReq.live && parsedReq.liveSse) {
-      return serveLiveSsePlan(
-        req.getSignal(),
-        shape,
-        shapeManager,
-        parsedReq,
-        sseHeartbeatIntervalMs,
-        sseTimeoutMs,
-        sendCacheHeaders
+      return withExtraHeaders(
+        serveLiveSsePlan(
+          req.getSignal(),
+          shape,
+          shapeManager,
+          parsedReq,
+          sseHeartbeatIntervalMs,
+          sseTimeoutMs,
+          sendCacheHeaders
+        )
       );
     }
 
     if (parsedReq.live) {
-      return serveLiveLongPollPlan(
-        method,
-        req.getSignal(),
-        shape,
-        shapeManager,
-        parsedReq,
-        livePollTimeoutMs,
-        sendCacheHeaders
+      return withExtraHeaders(
+        await serveLiveLongPollPlan(
+          method,
+          req.getSignal(),
+          shape,
+          shapeManager,
+          parsedReq,
+          livePollTimeoutMs,
+          sendCacheHeaders
+        )
       );
     }
 
@@ -540,10 +952,10 @@ export function createElectricCoreHandler(
     headers["etag"] = etag;
 
     if (matchIfNoneMatch(req.getHeader("if-none-match"), etag)) {
-      return { status: 304, headers, body: { kind: "empty" } };
+      return withExtraHeaders({ status: 304, headers, body: { kind: "empty" } });
     }
 
-    return {
+    return withExtraHeaders({
       status: 200,
       headers,
       body: {
@@ -551,7 +963,7 @@ export function createElectricCoreHandler(
         rawItems: readRes.rawJsonItems,
         trailingJson,
       },
-    };
+    });
   };
 }
 
@@ -562,24 +974,48 @@ export function createElectricHttpHandler(
 
   return async function handleRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    const hasBody = request.body !== null;
+    let bodyText: string | undefined;
     const plan = await coreHandler({
       method: request.method,
       url,
       getHeader(lowerName) {
         return request.headers.get(lowerName);
       },
-      readBodyText() {
-        return request.text();
+      async readBodyText() {
+        if (bodyText === undefined) bodyText = await request.text();
+        return bodyText;
       },
       getSignal() {
         return request.signal;
       },
       toWebRequest() {
-        return request;
+        if (!hasBody) return request;
+        return bodyText === undefined
+          ? request.clone()
+          : new Request(request.url, {
+              method: request.method,
+              headers: request.headers,
+              body: bodyText,
+              signal: request.signal,
+            });
       },
     });
     return planToWebResponse(plan);
   };
+}
+
+function hasExcludedEffectiveKeyColumn(
+  relation: RelationInfo,
+  allowedColumnsSet: ReadonlySet<string> | undefined
+): boolean {
+  if (!allowedColumnsSet) return false;
+  for (const keyCol of getEffectiveKeyColumns(relation)) {
+    if (!allowedColumnsSet.has(keyCol.name)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean {
