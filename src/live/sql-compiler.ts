@@ -2487,6 +2487,39 @@ function compileRangeSubselect(
   return reAliasRelation(subRel, aliasName, colAliases);
 }
 
+function flatMapLinearStream<In, Out>(
+  fn: (item: In) => ReadonlyArray<Out>
+): PipedOperator<In, Out> {
+  return (stream) => {
+    const reader = stream.connectReader();
+    const outStream = stream.graph.newInput<Out>();
+    const operator = {
+      hasPendingWork(): boolean {
+        return !reader.isEmpty();
+      },
+      run(): void {
+        const out: Array<[Out, number]> = [];
+        for (const msg of reader.drain()) {
+          for (const [item, mult] of msg.getInner()) {
+            if (mult === 0) continue;
+            const mapped = fn(item);
+            for (let i = 0; i < mapped.length; i++) {
+              out.push([mapped[i]!, mult]);
+            }
+          }
+        }
+        if (out.length > 0) {
+          outStream.writer.sendData(new MultiSet(out));
+        }
+      },
+    };
+    stream.graph.addOperator(
+      operator as unknown as Parameters<typeof stream.graph.addOperator>[0]
+    );
+    return outStream;
+  };
+}
+
 function compileRangeFunction(
   rf: RangeFunction,
   env: CompilerEnv
@@ -2524,39 +2557,28 @@ function compileRangeFunction(
     outerSlotMap: domainSlotMap,
   };
 
-  const interner = new TupleInterner<TupleValues>();
   const stream: ScopedStream = env.domain.stream.pipe(
-    env.opReduce((entries) => {
-      const results: Array<[TupleValues, number]> = [];
-      const mark = interner.beginPass();
-
-      for (const [corrTuple, mult] of entries) {
-        if (mult <= 0) continue;
-        const args = (fc.args ?? []).map((a) =>
-          evalSqlExpr(a, corrTuple, domainCtx)
-        );
-        const generatedValues = evaluateSetReturningFunction(
-          fnName,
-          args,
-          env.chargeWork
-        );
-
-        const counts = new Map<string, { val: TupleValues; count: number }>();
-        for (const v of generatedValues) {
-          const row = new Array<unknown>(1 + corrKeys.length);
-          row[0] = v;
-          for (let c = 0; c < corrKeys.length; c++) row[1 + c] = corrTuple[c];
-          const tk = canonicalTupleKey(row);
-          const ex = counts.get(tk);
-          if (ex) ex.count += mult;
-          else counts.set(tk, { val: interner.intern(tk, row, mark), count: mult });
+    flatMapLinearStream(([corrKey, corrTuple]) => {
+      const args = (fc.args ?? []).map((a) =>
+        evalSqlExpr(a, corrTuple, domainCtx)
+      );
+      const generatedValues = evaluateSetReturningFunction(
+        fnName,
+        args,
+        env.chargeWork
+      );
+      const rows = new Array<KeyValue<string, TupleValues>>(
+        generatedValues.length
+      );
+      for (let i = 0; i < generatedValues.length; i++) {
+        const row = new Array<unknown>(1 + corrKeys.length);
+        row[0] = generatedValues[i];
+        for (let c = 0; c < corrKeys.length; c++) {
+          row[1 + c] = corrTuple[c];
         }
-        for (const e of counts.values()) {
-          results.push([e.val, e.count]);
-        }
+        rows[i] = [corrKey, row];
       }
-      interner.sweep(mark);
-      return results;
+      return rows;
     })
   );
 
