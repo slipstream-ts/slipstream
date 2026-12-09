@@ -51,6 +51,7 @@ import type {
   SubLink,
   WindowDef,
 } from "libpg-query";
+import { JSON_NULL } from "../pg/oids.ts";
 import type { RelationInfo, RowData } from "../types.ts";
 import {
   decodeAConst,
@@ -696,14 +697,20 @@ export function compileLiveSqlCircuit(options: {
   lastTickTouched.clear();
 
   const colNames = compiled.outputColumns.map((c) => c.name);
+  const colIsScalarJson = compiled.outputColumns.map(
+    (c) => c.typeName === "json" || c.typeName === "jsonb"
+  );
   const semanticIndices = compiled.semanticKeyIndices;
   const outComparator = compiled.outputComparator;
 
-  function tupleToRowObject(tuple: TupleValues): RowData {
+  function tupleToRowObject(tuple: TupleValues, forWire = true): RowData {
     const obj: RowData = {};
     for (let i = 0; i < colNames.length; i++) {
       const v = tuple[i];
-      obj[colNames[i]!] = v === undefined ? null : normalizeOutputJsonValue(v);
+      obj[colNames[i]!] =
+        v === undefined
+          ? null
+          : normalizeOutputJsonValue(v, colIsScalarJson[i]!, forWire);
     }
     return obj;
   }
@@ -936,7 +943,7 @@ export function compileLiveSqlCircuit(options: {
       const sorted = getSortedEntries();
       const rows: RowData[] = [];
       for (const entry of sorted) {
-        const rowObj = tupleToRowObject(entry.tuple);
+        const rowObj = tupleToRowObject(entry.tuple, false);
         for (let c = 0; c < entry.count; c++) {
           rows.push(c === 0 ? rowObj : { ...rowObj });
         }
@@ -988,17 +995,27 @@ export function compileLiveSqlCircuit(options: {
   };
 }
 
-function normalizeOutputJsonValue(val: unknown): unknown {
+function normalizeOutputJsonValue(
+  val: unknown,
+  isScalarJsonCol = false,
+  forWire = false
+): unknown {
   if (val === null || val === undefined) return null;
+  if (val === JSON_NULL) {
+    return forWire && isScalarJsonCol ? "null" : null;
+  }
+  if (forWire && isScalarJsonCol && typeof val === "string") {
+    return JSON.stringify(val);
+  }
   if (val instanceof SqlRowTuple) {
-    return val.elements.map(normalizeOutputJsonValue);
+    return val.elements.map((el) => normalizeOutputJsonValue(el, false, false));
   }
   if (typeof val === "bigint") {
     const asNum = Number(val);
     return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
   }
   if (Array.isArray(val)) {
-    return val.map(normalizeOutputJsonValue);
+    return val.map((el) => normalizeOutputJsonValue(el, false, false));
   }
   return val;
 }
@@ -1547,6 +1564,17 @@ function inferProjectedColumnType(
     return layout.slots[target.fromStarSlotIndex]?.typeName;
   }
   const expr = target.expr;
+  if ("TypeCast" in expr && expr.TypeCast?.typeName?.names) {
+    if (
+      expr.TypeCast.typeName.arrayBounds &&
+      expr.TypeCast.typeName.arrayBounds.length > 0
+    ) {
+      const elem = extractQualifiedNameLast(expr.TypeCast.typeName.names);
+      return elem ? `${elem.toLowerCase()}[]` : "text[]";
+    }
+    const last = extractQualifiedNameLast(expr.TypeCast.typeName.names);
+    if (last) return last.toLowerCase();
+  }
   if ("ColumnRef" in expr && expr.ColumnRef) {
     const fields = expr.ColumnRef.fields ?? [];
     if (fields.length === 1) {
@@ -2246,7 +2274,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
     tableAlias: aliasName,
     name: colAliases?.[idx] ?? col.name,
     index: idx,
-    typeName: col.typeName,
+    typeName: (col.dimensions ?? 0) > 0 ? `${col.typeName}[]` : col.typeName,
   }));
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2275,7 +2303,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
       outerSlotMap,
       outputColumns: cols.map((c, idx) => ({
         name: colAliases?.[idx] ?? c.name,
-        typeName: c.typeName,
+        typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
       })),
       semanticKeyIndices: pkIndices.length > 0 ? pkIndices : undefined,
       directBaseTable: !colAliases
@@ -2314,7 +2342,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
     outerSlotMap,
     outputColumns: cols.map((c, idx) => ({
       name: colAliases?.[idx] ?? c.name,
-      typeName: c.typeName,
+      typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
     })),
   };
 }
@@ -3893,7 +3921,7 @@ function compileCorrelatedSelectOptimized(
             outerSlotMap,
             outputColumns: cols.map((c, idx) => ({
               name: colAliases?.[idx] ?? c.name,
-              typeName: c.typeName,
+              typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
             })),
           };
           const rewrittenCtes = new Map(env.ctes);

@@ -29,6 +29,7 @@ import {
   LiveQueryInstance,
   LiveQueryManager,
   MemoryShapeLogStore,
+  MessageParser,
   type CommittedTransaction,
   type RelationColumn,
   type RelationInfo,
@@ -329,6 +330,8 @@ class PgliteIvmOracleHarness {
   }
 
   private drainLogIntoClient(sub: TrackedSubscription): void {
+    const parser = new MessageParser();
+    const schema = sub.instance.getSchema();
     while (true) {
       const chunk = sub.instance.readChunk(sub.lastReadOffset, 10_000);
       if (chunk.entries.length === 0) break;
@@ -337,14 +340,15 @@ class PgliteIvmOracleHarness {
         if (!isChangeMessage(msg)) continue;
         const op = msg.headers.operation;
         const rank = msg.headers.op_position;
+        const decodedVal = parser.transformRow(msg.value, schema) as RowData;
         if (op === "delete") {
           sub.clientMap.delete(msg.key);
         } else if (op === "insert") {
-          sub.clientMap.set(msg.key, { row: msg.value, rank });
+          sub.clientMap.set(msg.key, { row: decodedVal, rank });
         } else if (op === "update") {
           const prev = sub.clientMap.get(msg.key);
           sub.clientMap.set(msg.key, {
-            row: prev ? { ...prev.row, ...msg.value } : msg.value,
+            row: prev ? { ...prev.row, ...decodedVal } : decodedVal,
             rank: rank ?? prev?.rank,
           });
         }
