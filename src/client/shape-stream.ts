@@ -183,7 +183,7 @@ export class ShapeStream {
   }
 
   get isPaused(): boolean {
-    return this.engine.paused;
+    return this.engine.isEffectivePaused;
   }
 
   subscribe(callback: ShapeStreamSubscriber): () => void {

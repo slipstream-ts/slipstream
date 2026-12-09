@@ -159,7 +159,7 @@ export class LiveQueryStream<T extends RowData = RowData> {
   }
 
   public get isPaused(): boolean {
-    return this.engine.paused;
+    return this.engine.isEffectivePaused;
   }
 
   public onStateChange(listener: () => void): () => void {

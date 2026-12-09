@@ -933,6 +933,7 @@ export class ElectricSyncEngine {
   public lastSyncedAtMs: number | undefined = undefined;
   public upToDate = false;
   public paused = false;
+  public visibilityPaused = false;
   public closed = false;
   public stoppedOnFatalError = false;
 
@@ -964,13 +965,17 @@ export class ElectricSyncEngine {
     this.disposeVisibility = attachVisibilityPauseController({
       delayMs: cfg.backgroundPauseDelayMs,
       target: cfg.visibilityTarget,
-      onPause: () => this.pause(),
-      onResume: () => this.resume(),
+      onPause: () => this.pauseForVisibility(),
+      onResume: () => this.resumeFromVisibility(),
     });
   }
 
+  public get isEffectivePaused(): boolean {
+    return this.paused || this.visibilityPaused;
+  }
+
   public isHeldOrPaused(): boolean {
-    return this.paused || this.externalHoldCount > 0;
+    return this.paused || this.visibilityPaused || this.externalHoldCount > 0;
   }
 
   public ensureStarted(): void {
@@ -992,8 +997,25 @@ export class ElectricSyncEngine {
     if (this.closed) return;
     const wasPaused = this.paused;
     this.paused = false;
-    this.wakeGate();
-    if (wasPaused || !this.loopRunning) {
+    if (!this.isHeldOrPaused()) {
+      this.wakeGate();
+      if (wasPaused || !this.loopRunning) {
+        this.ensureStarted();
+      }
+    }
+  }
+
+  private pauseForVisibility(): void {
+    if (this.closed || this.visibilityPaused) return;
+    this.visibilityPaused = true;
+    this.activeWatchdog?.abort();
+  }
+
+  private resumeFromVisibility(): void {
+    if (this.closed || !this.visibilityPaused) return;
+    this.visibilityPaused = false;
+    if (!this.isHeldOrPaused()) {
+      this.wakeGate();
       this.ensureStarted();
     }
   }
@@ -1015,6 +1037,7 @@ export class ElectricSyncEngine {
     if (this.closed) return;
     this.closed = true;
     this.paused = false;
+    this.visibilityPaused = false;
     this.disposeVisibility();
     this.activeWatchdog?.abort();
     this.lifecycleAbort.abort();

@@ -1044,6 +1044,32 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       for (const fn of visibilityListeners) fn();
       assert.equal(shapeStream.isPaused, false);
 
+      // Explicit `pause()` and `autoStart: false` MUST NOT be overridden by hidden -> visible transitions
+      shapeStream.pause();
+      assert.equal(shapeStream.isPaused, true);
+      let idleStreamCalls = 0;
+      const idleQueryStream = new LiveQueryStream({
+        url: "/v1/query",
+        sql: "SELECT 1",
+        autoStart: false,
+        backgroundPauseDelayMs: 0,
+        visibilityTarget: fakeDoc,
+        fetchClient: async () => {
+          idleStreamCalls++;
+          return new Response("[]", { status: 200 });
+        },
+      });
+      fakeDoc.visibilityState = "hidden";
+      for (const fn of visibilityListeners) fn();
+      await new Promise((r) => setTimeout(r, 60));
+      fakeDoc.visibilityState = "visible";
+      for (const fn of visibilityListeners) fn();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(shapeStream.isPaused, true);
+      assert.equal(idleQueryStream.isPaused, true);
+      assert.equal(idleStreamCalls, 0);
+      idleQueryStream.close();
+
       shape.unsubscribe();
       shapeStream.stop();
       assert.equal(visibilityListeners.size, 0);
