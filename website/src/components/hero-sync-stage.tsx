@@ -28,24 +28,6 @@ const AUTO_TASKS = [
   "Update billing card",
 ];
 
-const CLI_MODES = [
-  {
-    id: "npx",
-    label: "NPX",
-    cmd: 'DATABASE_URL="postgres://localhost:5432/app" npx electric-ts',
-  },
-  {
-    id: "node24",
-    label: "NODE 24",
-    cmd: 'DATABASE_URL="postgres://localhost:5432/app" node src/cli.ts',
-  },
-  {
-    id: "bun",
-    label: "BUN",
-    cmd: 'DATABASE_URL="postgres://localhost:5432/app" bun src/cli.ts',
-  },
-] as const;
-
 export function HeroSyncStage() {
   const [clientATodos, setClientATodos] = useState<TodoItem[]>(INITIAL_TODOS);
   const [clientBTodos, setClientBTodos] = useState<TodoItem[]>(INITIAL_TODOS);
@@ -59,10 +41,6 @@ export function HeroSyncStage() {
     todoId?: string;
     kind: "toggle" | "add";
   } | null>(null);
-
-  const [cliMode, setCliMode] =
-    useState<(typeof CLI_MODES)[number]["id"]>("npx");
-  const [copied, setCopied] = useState(false);
 
   const nextIdRef = useRef(4);
   const autoTaskIdxRef = useRef(0);
@@ -215,15 +193,8 @@ export function HeroSyncStage() {
     };
   }, [runAutoInteraction]);
 
-  const activeCli = CLI_MODES.find((m) => m.id === cliMode) ?? CLI_MODES[0];
   const pulseBoost =
     phase === "to_peer" ? 0.55 : phase === "to_electric" ? 0.4 : 0;
-
-  const copyCommand = () => {
-    navigator.clipboard?.writeText(activeCli.cmd);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
-  };
 
   const renderInnerArrow = (active: boolean, color: string) => (
     <div className="flex items-center justify-center">
@@ -604,7 +575,7 @@ export function HeroSyncStage() {
     >
       <div className="mx-auto grid max-w-[1440px] grid-cols-1 border-x border-white/10 lg:grid-cols-12">
         {/* LEFT HERO COLUMN */}
-        <div className="flex flex-col justify-between border-b border-white/15 p-7 sm:p-10 lg:col-span-5 lg:border-r lg:border-b-0 xl:p-12">
+        <div className="flex flex-col justify-center border-b border-white/15 p-7 sm:p-10 lg:col-span-5 lg:border-r lg:border-b-0 xl:p-12">
           <div>
             <div className="mb-6 font-mono text-[11px] tracking-[0.14em] text-zinc-400 uppercase">
               REAL-TIME POSTGRES SYNC
@@ -671,40 +642,6 @@ export function HeroSyncStage() {
                   $1.50/mo
                 </div>
               </div>
-            </div>
-          </div>
-
-          {/* Interactive CLI snippet */}
-          <div className="mt-10 border border-white/15 bg-[#07090d]">
-            <div className="flex items-center justify-between border-b border-white/10 px-3 py-1.5">
-              <div className="flex items-center gap-1">
-                {CLI_MODES.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => setCliMode(m.id)}
-                    className={`px-2 py-0.5 font-mono text-[10px] tracking-[0.1em] transition-colors cursor-pointer ${
-                      cliMode === m.id
-                        ? "bg-[#1f69eb] text-white"
-                        : "text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                onClick={copyCommand}
-                className="font-mono text-[10px] tracking-[0.1em] text-zinc-400 hover:text-white cursor-pointer"
-              >
-                {copied ? "[COPIED ✓]" : "[COPY]"}
-              </button>
-            </div>
-            <div className="overflow-x-auto px-3.5 py-3 font-mono text-[12px] leading-relaxed text-zinc-200">
-              <span className="mr-2 text-zinc-500 select-none">$</span>
-              <span>{activeCli.cmd}</span>
-              <span className="animate-cursor-blink ml-1 inline-block h-3.5 w-2 translate-y-0.5 bg-white" />
             </div>
           </div>
         </div>
