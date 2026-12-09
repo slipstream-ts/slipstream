@@ -1732,8 +1732,10 @@ export class SqliteIvmStateStore {
     valHash: string,
     valJson: string,
     delta: number
-  ): void {
-    if (delta === 0) return;
+  ): { prevMult: number; nextMult: number } {
+    if (delta === 0) {
+      return { prevMult: 0, nextMult: 0 };
+    }
     const row = this.stmts.addTopKEntryDelta.get(
       handle,
       opId,
@@ -1743,7 +1745,8 @@ export class SqliteIvmStateStore {
       valJson,
       delta
     ) as { mult: number } | undefined;
-    if (row && row.mult === 0) {
+    const nextMult = row?.mult ?? delta;
+    if (nextMult === 0) {
       this.stmts.deleteTopKEntry.run(
         handle,
         opId,
@@ -1752,6 +1755,7 @@ export class SqliteIvmStateStore {
         valHash
       );
     }
+    return { prevMult: nextMult - delta, nextMult };
   }
 
   public getFirstTopKSampleTuple(
@@ -2331,9 +2335,12 @@ function applyRowDeltaToAlgebraicAccs(
   handle: string,
   opId: number,
   gKey: string,
-  extremaNeedsReseek: boolean[] | null
+  extremaNeedsReseek: boolean[] | null,
+  chargeWork?: (units: number) => void,
+  chargeMaterializedState?: (deltaUnits: number) => void
 ): void {
   for (let i = 0; i < specs.length; i++) {
+    chargeWork?.(1);
     const spec = specs[i]!;
     if (spec.filterExpr && !evalSqlPredicate(spec.filterExpr, tuple, ctx)) {
       continue;
@@ -2374,8 +2381,13 @@ function applyRowDeltaToAlgebraicAccs(
         Boolean(spec.temporalStrings)
       );
       const valJson = encodeIvmValue(val);
+      const entryUnits = Math.max(
+        1,
+        Math.ceil((sortHex.length + valJson.length) / 256)
+      );
+      chargeWork?.(entryUnits);
       const valHash = computeCompactValHash(valJson);
-      store.addTopKEntryEncoded(
+      const { prevMult, nextMult } = store.addTopKEntryEncoded(
         handle,
         extremaSubOpId(opId, i),
         gKey,
@@ -2384,6 +2396,11 @@ function applyRowDeltaToAlgebraicAccs(
         valJson,
         delta
       );
+      if (prevMult <= 0 && nextMult > 0) {
+        chargeMaterializedState?.(entryUnits);
+      } else if (prevMult > 0 && nextMult <= 0) {
+        chargeMaterializedState?.(-entryUnits);
+      }
       acc.n += delta;
       if (delta > 0) {
         if (!extremaNeedsReseek || !extremaNeedsReseek[i]) {
@@ -2455,6 +2472,8 @@ export function createSqliteAlgebraicGroupByOperator(options: {
   corrIndicesInInput: readonly number[];
   preGroupCtx: EvalContext;
   domainStream?: IStreamBuilder<KeyValue<string, TupleValues>>;
+  chargeWork?: (units: number) => void;
+  chargeMaterializedState?: (deltaUnits: number) => void;
 }): PipedOperator<KeyValue<string, TupleValues>, KeyValue<string, TupleValues>> {
   const {
     store,
@@ -2465,6 +2484,8 @@ export function createSqliteAlgebraicGroupByOperator(options: {
     corrIndicesInInput,
     preGroupCtx,
     domainStream,
+    chargeWork,
+    chargeMaterializedState,
   } = options;
   const groupCount = groupExprs.length;
   const aggCount = specs.length;
@@ -2580,7 +2601,9 @@ export function createSqliteAlgebraicGroupByOperator(options: {
               handle,
               opId,
               gKey,
-              extremaNeedsReseek
+              extremaNeedsReseek,
+              chargeWork,
+              chargeMaterializedState
             );
           }
 
@@ -3468,7 +3491,8 @@ export function createSqliteReduceOperator<K, V1, V2>(
   store: SqliteIvmStateStore,
   handle: string,
   opId: number,
-  fn: (values: Array<[V1, number]>) => Array<[V2, number]>
+  fn: (values: Array<[V1, number]>) => Array<[V2, number]>,
+  chargeWork?: (units: number) => void
 ): PipedOperator<KeyValue<K, V1>, KeyValue<K, V2>> {
   const indexInId = opId * 2;
   const indexOutId = opId * 2 + 1;
@@ -3489,6 +3513,7 @@ export function createSqliteReduceOperator<K, V1, V2>(
             const [rawKey, value] = item;
             const idxKey = encodeIndexKey(rawKey);
             const valJson = encodeIvmValue(value);
+            chargeWork?.(Math.max(1, Math.ceil(valJson.length / 256)));
             const valHash = computeCompactValHash(valJson);
             store.addIndexEntryEncoded(
               handle,
@@ -3514,6 +3539,7 @@ export function createSqliteReduceOperator<K, V1, V2>(
             indexInId,
             idxKey
           );
+          chargeWork?.(currEntries.length);
           const currPairs: Array<[V1, number]> = currEntries.map((e) => [
             e.value,
             e.mult,
@@ -3617,7 +3643,8 @@ export function createSqliteDistinctOperator<K, V>(
   store: SqliteIvmStateStore,
   handle: string,
   opId: number,
-  by: (item: KeyValue<K, V>) => unknown
+  by: (item: KeyValue<K, V>) => unknown,
+  chargeWork?: (units: number) => void
 ): PipedOperator<KeyValue<K, V>, KeyValue<number, V>> {
   return (stream) => {
     const reader = stream.connectReader();
@@ -3635,6 +3662,7 @@ export function createSqliteDistinctOperator<K, V>(
             const rawId = by(item);
             const idKey =
               typeof rawId === "string" ? rawId : encodeIvmValue(rawId);
+            chargeWork?.(Math.max(1, Math.ceil(idKey.length / 256)));
             const ex = batchById.get(idKey);
             if (!ex) {
               batchById.set(idKey, { payload: item[1], diff });
@@ -3683,7 +3711,9 @@ export function createSqliteTopKOperator(
   limitNode: Node | undefined,
   offsetNode: Node | undefined,
   evalCtx: EvalContext,
-  canonicalTieBreakFn: (tuple: TupleValues) => string
+  canonicalTieBreakFn: (tuple: TupleValues) => string,
+  chargeWork?: (units: number) => void,
+  chargeMaterializedState?: (deltaUnits: number) => void
 ): PipedOperator<KeyValue<string, TupleValues>, KeyValue<string, TupleValues>> {
   const indexOutId = opId * 2 + 1;
   const sortSpecs = sortNodes
@@ -3711,8 +3741,13 @@ export function createSqliteTopKOperator(
               tieKey
             );
             const valJson = encodeIvmValue(tuple);
+            const entryUnits = Math.max(
+              1,
+              Math.ceil((sortKeyHex.length + valJson.length) / 256)
+            );
+            chargeWork?.(entryUnits);
             const valHash = computeCompactValHash(valJson);
-            store.addTopKEntryEncoded(
+            const { prevMult, nextMult } = store.addTopKEntryEncoded(
               handle,
               opId,
               corrKey,
@@ -3721,6 +3756,11 @@ export function createSqliteTopKOperator(
               valJson,
               diff
             );
+            if (prevMult <= 0 && nextMult > 0) {
+              chargeMaterializedState?.(entryUnits);
+            } else if (prevMult > 0 && nextMult <= 0) {
+              chargeMaterializedState?.(-entryUnits);
+            }
             corrKeysTodo.add(corrKey);
           }
         }

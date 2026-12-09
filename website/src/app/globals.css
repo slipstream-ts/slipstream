@@ -1,0 +1,100 @@
+@import "tailwindcss";
+
+:root {
+  --paper: #ffffff;
+  --paper-muted: #f5f6f8;
+  --ink: #0b222c;
+  --ink-muted: #4b616b;
+  --stage-black: #040507;
+  --stage-panel: #0a0d12;
+  --cobalt: #1f69eb;
+  --cobalt-deep: #1248b3;
+  --vermilion: #eb3615;
+  --oxblood: #220602;
+  --violet: #240d4a;
+  --lilac: #dab8ff;
+  --forest: #082919;
+  --lime: #c4f86b;
+  --hairline-light: rgba(11, 34, 44, 0.14);
+  --hairline-dark: rgba(255, 255, 255, 0.13);
+}
+
+@theme inline {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+* {
+  border-radius: 0px;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--stage-black);
+  color: var(--ink);
+}
+
+body {
+  font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+}
+
+/* Prime Intellect style 36px '+' coordinate crosshair grid on pitch-black stage */
+.prime-crosshair-grid {
+  background-color: #040507;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='36' height='36' viewBox='0 0 36 36'%3E%3Cpath d='M18 15.5v5M15.5 18h5' stroke='rgba(255,255,255,0.13)' stroke-width='1'/%3E%3C/svg%3E");
+  background-position: center top;
+}
+
+/* Crisp light Swiss coordinate '+' grid for technical white sections */
+.swiss-crosshair-light {
+  background-color: #ffffff;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 40 40'%3E%3Cpath d='M20 17.5v5M17.5 20h5' stroke='rgba(11,34,44,0.10)' stroke-width='1'/%3E%3C/svg%3E");
+}
+
+@keyframes cursor-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.animate-cursor-blink {
+  animation: cursor-blink 1.05s steps(1, end) infinite;
+}
+
+@keyframes dash-flow {
+  from {
+    stroke-dashoffset: 32;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-dash-flow {
+  animation: dash-flow 1.15s linear infinite;
+}
+
+@keyframes dash-flow-reverse {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 32;
+  }
+}
+
+.animate-dash-flow-reverse {
+  animation: dash-flow-reverse 1.15s linear infinite;
+}
+
+/* Sharp custom selection */
+::selection {
+  background: #1f69eb;
+  color: #ffffff;
+}

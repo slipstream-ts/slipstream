@@ -1123,6 +1123,21 @@ describe("Live SQL IVM vs Real Postgres (PGlite): electric-circuits conformance 
          ORDER BY k ASC`,
         { label: "window_frame_exclusions", ordered: true }
       );
+
+      // JSON null extraction (`->` / `#>` vs `->>` / `#>>` vs missing keys) and Unicode code-point string slicing
+      await h.subscribe(
+        `SELECT
+           (('{"a":null}'::jsonb -> 'a') IS NULL) AS arrow_jnull_is_null,
+           (('{"a":null}'::jsonb ->> 'a') IS NULL) AS arrow_text_jnull_is_null,
+           (('{"a":null}'::jsonb -> 'missing') IS NULL) AS arrow_missing_is_null,
+           (('{"a":[null]}'::jsonb #> '{a,0}') IS NULL) AS path_jnull_is_null,
+           (('{"a":[null]}'::jsonb #>> '{a,0}') IS NULL) AS path_text_jnull_is_null,
+           left('😀x', 1) AS left_emoji,
+           right('😀x', 1) AS right_emoji,
+           substring('😀x', 2, 1) AS sub_after_emoji,
+           position('x' IN '😀x') AS pos_after_emoji`,
+        { label: "json_null_extract_and_unicode_strings" }
+      );
     } finally {
       await h.close();
     }
