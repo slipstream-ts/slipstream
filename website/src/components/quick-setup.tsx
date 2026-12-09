@@ -55,6 +55,7 @@ export default defineAuth({
     const user = await verifySession(req);
     return { id: user.id };
   },
+  // Control which tables and rows each user can sync (all others are blocked)
   tables: {
     todos: {
       // Scopes every client query & subquery to this user
@@ -74,8 +75,10 @@ const todos = createCollection(
     id: "todos",
     getKey: (todo) => todo.id,
     shapeOptions: {
-      url: "https://sync.myapp.com/v1/shape",
-      params: { table: "todos" },
+      url: "https://sync.myapp.com/v1/query",
+      params: {
+        sql: "SELECT id, title, done FROM todos WHERE done = false",
+      },
       headers: { Authorization: () => \`Bearer \${getToken()}\` },
       liveSse: true,
     },
@@ -159,7 +162,7 @@ export function QuickSetup() {
                   <code className="bg-[#eff2f6] px-1 py-0.5 font-mono text-[13px] text-[#0b222c]">
                     /data
                   </code>{" "}
-                  volume so SQLite state survives restarts cleanly. Run{" "}
+                  volume for zero-downtime deploys and restarts. Run{" "}
                   <code className="bg-[#eff2f6] px-1 py-0.5 font-mono text-[13px] text-[#0b222c]">
                     npx electric-ts deploy
                   </code>{" "}
@@ -282,16 +285,16 @@ export function QuickSetup() {
                 </div>
 
                 <h3 className="mt-4 text-[24px] leading-[1.15] font-medium tracking-[-0.025em] text-[#0b222c] sm:text-[28px]">
-                  Query live Postgres rows in React
+                  Stream live SQL queries in React
                 </h3>
 
                 <p className="mt-3 max-w-[420px] text-[15px] leading-[1.6] text-[#425863]">
-                  Bind a TanStack DB collection straight to your{" "}
+                  Bind a TanStack DB collection to any live SQL query—joins,
+                  filters, sorts, and limits—against{" "}
                   <code className="bg-[#eff2f6] px-1 py-0.5 font-mono text-[13px] text-[#0b222c]">
-                    electric-ts
-                  </code>{" "}
-                  endpoint. Initial snapshots hydrate automatically and WAL
-                  writes stream in over live HTTP/2 SSE.
+                    /v1/query
+                  </code>
+                  . Results hydrate automatically and stay live over HTTP/2 SSE.
                 </p>
               </div>
 
