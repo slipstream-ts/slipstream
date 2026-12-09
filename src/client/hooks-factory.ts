@@ -233,6 +233,28 @@ function fingerprintParser(
   return out;
 }
 
+function fingerprintFetchClient(
+  fetchClient: typeof fetch | undefined,
+  stabilizer?: HookFunctionStabilizer
+): string | null {
+  if (typeof fetchClient !== "function") return null;
+  return resolveFunctionToken(
+    "fetchClient",
+    fetchClient as unknown as (...args: never[]) => unknown,
+    stabilizer
+  );
+}
+
+function toAbortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new DOMException(
+    signal.reason !== undefined
+      ? String(signal.reason)
+      : "The operation was aborted.",
+    "AbortError"
+  );
+}
+
 export function computeLiveQueryHookKey(
   options: LiveQueryStreamOptions & { enabled?: boolean; authScope?: string },
   stabilizer?: HookFunctionStabilizer
@@ -243,13 +265,18 @@ export function computeLiveQueryHookKey(
     sql: options.sql ?? null,
     name: options.name ?? null,
     params: options.params ?? null,
+    offset: options.offset ?? "-1",
+    handle: options.handle ?? null,
     method: options.method ?? "GET",
     liveSse: Boolean(options.liveSse),
     subscribe: options.subscribe ?? true,
+    liveRequestTimeoutMs: options.liveRequestTimeoutMs ?? null,
+    backgroundPauseDelayMs: options.backgroundPauseDelayMs ?? false,
     secret: options.secret ?? null,
     authScope: options.authScope ?? null,
     headers: fingerprintHeaders(options.headers, options.authScope, stabilizer),
     parser: fingerprintParser(options.parser, stabilizer),
+    fetchClient: fingerprintFetchClient(options.fetchClient, stabilizer),
   });
 }
 
@@ -261,13 +288,18 @@ export function computeShapeHookKey(
   return stableSerializeKey({
     url: options.url,
     params: options.params,
+    offset: options.offset ?? "-1",
+    handle: options.handle ?? null,
     liveSse: Boolean(options.liveSse),
     subscribe: options.subscribe ?? true,
     subsetMethod: options.subsetMethod ?? "GET",
+    liveRequestTimeoutMs: options.liveRequestTimeoutMs ?? null,
+    backgroundPauseDelayMs: options.backgroundPauseDelayMs ?? false,
     secret: options.secret ?? null,
     authScope: options.authScope ?? null,
     headers: fingerprintHeaders(options.headers, options.authScope, stabilizer),
     parser: fingerprintParser(options.parser, stabilizer),
+    fetchClient: fingerprintFetchClient(options.fetchClient, stabilizer),
   });
 }
 
@@ -390,6 +422,7 @@ function getOrCreateSharedLiveQueryStore(
   if (existing) return existing;
 
   const listeners = new Set<() => void>();
+  const activeListeners = new Set<() => void>();
   const optionGetters: Array<() => LiveQueryStreamOptions> = [];
   let fallbackOptions: LiveQueryStreamOptions = seedOptions;
   let liveQuery: LiveQuery<RowData> | null = null;
@@ -428,7 +461,7 @@ function getOrCreateSharedLiveQueryStore(
     teardownScheduled = true;
     queueMicrotask(() => {
       teardownScheduled = false;
-      if (listeners.size === 0 && preloadHolds === 0) {
+      if (activeListeners.size === 0 && preloadHolds === 0) {
         teardownNow();
       }
     });
@@ -440,9 +473,22 @@ function getOrCreateSharedLiveQueryStore(
     const proxiedHeaders = buildDynamicProxyHeaders(
       () => getActiveOptions().headers
     );
+    const seedFetcher = baseOpts.fetchClient;
     liveQuery = new LiveQuery<RowData>({
       ...baseOpts,
+      // Never bind a single consumer's `AbortSignal` to the shared stream lifecycle!
+      signal: undefined,
+      autoStart: true,
       ...(proxiedHeaders ? { headers: proxiedHeaders } : {}),
+      ...(seedFetcher
+        ? {
+            fetchClient: ((input, init) =>
+              (getActiveOptions().fetchClient ?? seedFetcher)(
+                input,
+                init
+              )) as typeof fetch,
+          }
+        : {}),
       async onError(err) {
         let lastDirective;
         const seen = new Set<LiveQueryStreamOptions["onError"]>();
@@ -471,18 +517,44 @@ function getOrCreateSharedLiveQueryStore(
   > = {
     key,
     activeRefCount() {
-      return listeners.size + preloadHolds;
+      return activeListeners.size + preloadHolds;
     },
     subscribeWithOptions(onStoreChange, getOpts) {
-      fallbackOptions = getOpts();
+      const initialOpts = getOpts();
+      const subSignal = initialOpts.signal;
       listeners.add(onStoreChange);
+
+      if (subSignal?.aborted) {
+        return () => {
+          listeners.delete(onStoreChange);
+          if (activeListeners.size === 0 && preloadHolds === 0) {
+            scheduleTeardownIfIdle();
+          }
+        };
+      }
+
+      fallbackOptions = initialOpts;
+      activeListeners.add(onStoreChange);
       optionGetters.push(getOpts);
       ensureActive();
-      return () => {
-        listeners.delete(onStoreChange);
+
+      const onSubAbort = () => {
+        activeListeners.delete(onStoreChange);
         const idx = optionGetters.indexOf(getOpts);
         if (idx !== -1) optionGetters.splice(idx, 1);
-        if (listeners.size === 0 && preloadHolds === 0) {
+        if (activeListeners.size === 0 && preloadHolds === 0) {
+          teardownNow();
+        }
+      };
+      subSignal?.addEventListener("abort", onSubAbort, { once: true });
+
+      return () => {
+        subSignal?.removeEventListener("abort", onSubAbort);
+        listeners.delete(onStoreChange);
+        activeListeners.delete(onStoreChange);
+        const idx = optionGetters.indexOf(getOpts);
+        if (idx !== -1) optionGetters.splice(idx, 1);
+        if (activeListeners.size === 0 && preloadHolds === 0) {
           scheduleTeardownIfIdle();
         }
       };
@@ -497,6 +569,14 @@ function getOrCreateSharedLiveQueryStore(
       return INITIAL_LOADING_LIVE_SNAPSHOT;
     },
     async preload(opts, leaseMs) {
+      const callerSignal = opts.signal;
+      if (callerSignal?.aborted) {
+        if (activeListeners.size === 0 && preloadHolds === 0) {
+          teardownNow();
+        }
+        throw toAbortError(callerSignal);
+      }
+
       fallbackOptions = opts;
       preloadHolds++;
       let holdReleased = false;
@@ -530,11 +610,21 @@ function getOrCreateSharedLiveQueryStore(
         preloadTimers.add(leaseTimer);
       };
 
+      const onCallerAbort = () => {
+        clearLeaseTimer();
+        preloadAborters.delete(onCancel);
+        if (callerSignal) {
+          rejectPreloadWait?.(toAbortError(callerSignal));
+        }
+        releaseHold(true);
+      };
+
       const releaseHold = (immediateTeardown: boolean) => {
         if (holdReleased) return;
         holdReleased = true;
+        callerSignal?.removeEventListener("abort", onCallerAbort);
         preloadHolds = Math.max(0, preloadHolds - 1);
-        if (listeners.size === 0 && preloadHolds === 0) {
+        if (activeListeners.size === 0 && preloadHolds === 0) {
           if (immediateTeardown) {
             teardownNow();
           } else {
@@ -552,6 +642,7 @@ function getOrCreateSharedLiveQueryStore(
         rejectPreloadWait?.(err);
       };
       preloadAborters.add(onCancel);
+      callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
 
       if (leaseMs > 0) {
         armTimer(leaseMs, () => {
@@ -568,6 +659,9 @@ function getOrCreateSharedLiveQueryStore(
       ensureActive();
       try {
         await Promise.race([liveQuery!.waitForUpToDate(), leaseAbortPromise]);
+        if (callerSignal?.aborted) {
+          throw toAbortError(callerSignal);
+        }
         if (leaseMs > 0) {
           armTimer(leaseMs, () => {
             releaseHold(true);
@@ -588,7 +682,7 @@ function getOrCreateSharedLiveQueryStore(
       }
     },
     disposeIfIdle() {
-      if (listeners.size === 0) {
+      if (activeListeners.size === 0) {
         teardownNow();
       }
     },
@@ -606,6 +700,7 @@ function getOrCreateSharedShapeStore(
   if (existing) return existing;
 
   const listeners = new Set<() => void>();
+  const activeListeners = new Set<() => void>();
   const optionGetters: Array<() => ShapeStreamOptions> = [];
   let fallbackOptions: ShapeStreamOptions = seedOptions;
   let stream: ShapeStream | null = null;
@@ -668,7 +763,7 @@ function getOrCreateSharedShapeStore(
     teardownScheduled = true;
     queueMicrotask(() => {
       teardownScheduled = false;
-      if (listeners.size === 0 && preloadHolds === 0) {
+      if (activeListeners.size === 0 && preloadHolds === 0) {
         teardownNow();
       }
     });
@@ -680,6 +775,7 @@ function getOrCreateSharedShapeStore(
     const proxiedHeaders = buildDynamicProxyHeaders(
       () => getActiveOptions().headers
     );
+    const seedFetcher = baseOpts.fetchClient;
     cached = {
       rows: EMPTY_ROWS as RowData[],
       data: EMPTY_ROWS as RowData[],
@@ -695,7 +791,19 @@ function getOrCreateSharedShapeStore(
     };
     stream = new ShapeStream({
       ...baseOpts,
+      // Never bind a single consumer's `AbortSignal` to the shared stream lifecycle!
+      signal: undefined,
+      autoStart: true,
       ...(proxiedHeaders ? { headers: proxiedHeaders } : {}),
+      ...(seedFetcher
+        ? {
+            fetchClient: ((input, init) =>
+              (getActiveOptions().fetchClient ?? seedFetcher)(
+                input,
+                init
+              )) as typeof fetch,
+          }
+        : {}),
       async onError(err) {
         let lastDirective;
         const seen = new Set<ShapeStreamOptions["onError"]>();
@@ -722,18 +830,44 @@ function getOrCreateSharedShapeStore(
   const store: SharedManagedStore<ShapeSnapshot<RowData>, ShapeStreamOptions> = {
     key,
     activeRefCount() {
-      return listeners.size + preloadHolds;
+      return activeListeners.size + preloadHolds;
     },
     subscribeWithOptions(onStoreChange, getOpts) {
-      fallbackOptions = getOpts();
+      const initialOpts = getOpts();
+      const subSignal = initialOpts.signal;
       listeners.add(onStoreChange);
+
+      if (subSignal?.aborted) {
+        return () => {
+          listeners.delete(onStoreChange);
+          if (activeListeners.size === 0 && preloadHolds === 0) {
+            scheduleTeardownIfIdle();
+          }
+        };
+      }
+
+      fallbackOptions = initialOpts;
+      activeListeners.add(onStoreChange);
       optionGetters.push(getOpts);
       ensureActive();
-      return () => {
-        listeners.delete(onStoreChange);
+
+      const onSubAbort = () => {
+        activeListeners.delete(onStoreChange);
         const idx = optionGetters.indexOf(getOpts);
         if (idx !== -1) optionGetters.splice(idx, 1);
-        if (listeners.size === 0 && preloadHolds === 0) {
+        if (activeListeners.size === 0 && preloadHolds === 0) {
+          teardownNow();
+        }
+      };
+      subSignal?.addEventListener("abort", onSubAbort, { once: true });
+
+      return () => {
+        subSignal?.removeEventListener("abort", onSubAbort);
+        listeners.delete(onStoreChange);
+        activeListeners.delete(onStoreChange);
+        const idx = optionGetters.indexOf(getOpts);
+        if (idx !== -1) optionGetters.splice(idx, 1);
+        if (activeListeners.size === 0 && preloadHolds === 0) {
           scheduleTeardownIfIdle();
         }
       };
@@ -745,6 +879,14 @@ function getOrCreateSharedShapeStore(
       return INITIAL_LOADING_SHAPE_SNAPSHOT;
     },
     async preload(opts, leaseMs) {
+      const callerSignal = opts.signal;
+      if (callerSignal?.aborted) {
+        if (activeListeners.size === 0 && preloadHolds === 0) {
+          teardownNow();
+        }
+        throw toAbortError(callerSignal);
+      }
+
       fallbackOptions = opts;
       preloadHolds++;
       let holdReleased = false;
@@ -778,11 +920,21 @@ function getOrCreateSharedShapeStore(
         preloadTimers.add(leaseTimer);
       };
 
+      const onCallerAbort = () => {
+        clearLeaseTimer();
+        preloadAborters.delete(onCancel);
+        if (callerSignal) {
+          rejectPreloadWait?.(toAbortError(callerSignal));
+        }
+        releaseHold(true);
+      };
+
       const releaseHold = (immediateTeardown: boolean) => {
         if (holdReleased) return;
         holdReleased = true;
+        callerSignal?.removeEventListener("abort", onCallerAbort);
         preloadHolds = Math.max(0, preloadHolds - 1);
-        if (listeners.size === 0 && preloadHolds === 0) {
+        if (activeListeners.size === 0 && preloadHolds === 0) {
           if (immediateTeardown) {
             teardownNow();
           } else {
@@ -800,6 +952,7 @@ function getOrCreateSharedShapeStore(
         rejectPreloadWait?.(err);
       };
       preloadAborters.add(onCancel);
+      callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
 
       if (leaseMs > 0) {
         armTimer(leaseMs, () => {
@@ -816,6 +969,9 @@ function getOrCreateSharedShapeStore(
       ensureActive();
       try {
         await Promise.race([shape!.rows, leaseAbortPromise]);
+        if (callerSignal?.aborted) {
+          throw toAbortError(callerSignal);
+        }
         if (leaseMs > 0) {
           armTimer(leaseMs, () => {
             releaseHold(true);
@@ -834,7 +990,7 @@ function getOrCreateSharedShapeStore(
       }
     },
     disposeIfIdle() {
-      if (listeners.size === 0) {
+      if (activeListeners.size === 0) {
         teardownNow();
       }
     },
@@ -964,11 +1120,15 @@ export function createElectricReactHooks(
       react.useRef<UseLiveQueryOptions<T, Selection>>(options);
     // Invalidate memoized selector output if `selector` function identity changes without `rawSnap` changing
     const prevSelector = latestOptionsRef.current.selector;
+    const prevSignal = latestOptionsRef.current.signal;
     latestOptionsRef.current = options;
 
     if (slotRef.current && prevSelector !== options.selector) {
       slotRef.current.memoState.hasValue = false;
       slotRef.current.ssrMemoState.hasValue = false;
+    }
+    if (slotRef.current && prevSignal !== options.signal) {
+      slotRef.current = null;
     }
 
     if (!slotRef.current || slotRef.current.key !== key) {
@@ -1079,11 +1239,15 @@ export function createElectricReactHooks(
     const latestOptionsRef =
       react.useRef<UseShapeOptions<T, Selection>>(options);
     const prevSelector = latestOptionsRef.current.selector;
+    const prevSignal = latestOptionsRef.current.signal;
     latestOptionsRef.current = options;
 
     if (slotRef.current && prevSelector !== options.selector) {
       slotRef.current.memoState.hasValue = false;
       slotRef.current.ssrMemoState.hasValue = false;
+    }
+    if (slotRef.current && prevSignal !== options.signal) {
+      slotRef.current = null;
     }
 
     if (!slotRef.current || slotRef.current.key !== key) {

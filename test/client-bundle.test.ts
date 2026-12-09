@@ -1442,6 +1442,117 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
         /Preload lease expired after 60ms/
       );
       assert.equal(stalledSignalAborted, true);
+
+      // 6. Distinct custom `fetchClient` wrappers MUST isolate shared stores even when `headers` is omitted!
+      const aliceFetcher: typeof fetch = (input, init) => {
+        const hdrs = new Headers(init?.headers);
+        hdrs.set("authorization", "Bearer alice");
+        return fetch(input, { ...init, headers: hdrs });
+      };
+      const bobFetcher: typeof fetch = (input, init) => {
+        const hdrs = new Headers(init?.headers);
+        hdrs.set("authorization", "Bearer bob");
+        return fetch(input, { ...init, headers: hdrs });
+      };
+      const viaAliceFetch = await preloadLiveQuery<{ label: string }>(
+        { url: queryUrl, sql, subscribe: false, fetchClient: aliceFetcher },
+        { leaseMs: 200 }
+      );
+      const viaBobFetch = await preloadLiveQuery<{ label: string }>(
+        { url: queryUrl, sql, subscribe: false, fetchClient: bobFetcher },
+        { leaseMs: 200 }
+      );
+      assert.deepEqual(
+        viaAliceFetch.rows.map((r) => r.label),
+        ["Alice-Row"]
+      );
+      assert.deepEqual(
+        viaBobFetch.rows.map((r) => r.label),
+        ["Bob-Row"]
+      );
+
+      // 7. Consumer `AbortSignal` cancels ONLY that consumer without killing a shared stream held by
+      // sibling consumers, and evicts the store once the last consumer aborts so a 3rd preload fetches fresh!
+      let sharedInitialFetchCount = 0;
+      let releaseInitialGate!: () => void;
+      const initialGate = new Promise<void>((r) => {
+        releaseInitialGate = r;
+      });
+      const sharedSignalFetcher: typeof fetch = async (input, init) => {
+        const u = new URL(String(input));
+        if ((u.searchParams.get("offset") ?? "-1") === "-1") {
+          sharedInitialFetchCount++;
+          await initialGate;
+          return new Response(
+            JSON.stringify([
+              {
+                key: "k1",
+                value: { id: sharedInitialFetchCount },
+                headers: { operation: "insert" },
+                offset: "0_0",
+              },
+              { headers: { control: "up-to-date" } },
+            ]),
+            {
+              status: 200,
+              headers: {
+                [SHAPE_HANDLE_HEADER]: `h-sig-${sharedInitialFetchCount}`,
+                [CHUNK_LAST_OFFSET_HEADER]: "0_0",
+                [CHUNK_UP_TO_DATE_HEADER]: "",
+              },
+            }
+          );
+        }
+        await new Promise<void>((resolve) => {
+          init?.signal?.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+        throw new DOMException("Aborted", "AbortError");
+      };
+
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const p1 = preloadLiveQuery<{ id: number }>(
+        {
+          url: "http://electric.local/v1/query",
+          sql: "SELECT id FROM shared_sig",
+          fetchClient: sharedSignalFetcher,
+          signal: ac1.signal,
+        },
+        { leaseMs: 5_000 }
+      );
+      const p2 = preloadLiveQuery<{ id: number }>(
+        {
+          url: "http://electric.local/v1/query",
+          sql: "SELECT id FROM shared_sig",
+          fetchClient: sharedSignalFetcher,
+          signal: ac2.signal,
+        },
+        { leaseMs: 5_000 }
+      );
+
+      // Abort caller 1 BEFORE initial sync completes -> caller 1 rejects, caller 2 STILL resolves on the shared request!
+      ac1.abort();
+      await assert.rejects(() => p1, /aborted|AbortError/i);
+      releaseInitialGate();
+      const snap2 = await p2;
+      assert.deepEqual(snap2.rows, [{ id: 1 }]);
+      assert.equal(sharedInitialFetchCount, 1);
+
+      // Now abort caller 2 (the last remaining holder) -> disposes & evicts the store so caller 3 fetches fresh!
+      ac2.abort();
+      const snap3 = await preloadLiveQuery<{ id: number }>(
+        {
+          url: "http://electric.local/v1/query",
+          sql: "SELECT id FROM shared_sig",
+          subscribe: false,
+          fetchClient: sharedSignalFetcher,
+        },
+        { leaseMs: 200 }
+      );
+      assert.equal(sharedInitialFetchCount, 2);
+      assert.deepEqual(snap3.rows, [{ id: 2 }]);
     } finally {
       clearShapeCaches();
       await server.stop();
