@@ -867,9 +867,14 @@ function arrayElemOfParts(
   return t === "enum" && enumType ? { type: t, enumType } : { type: t };
 }
 
+function isEmptyArrayConstructor(node: WhereAst): boolean {
+  return node.kind === "array" && node.elements.every(isEmptyArrayConstructor);
+}
+
 /** Element type of an array-valued node (`ARRAY[...]`, an array column or `::type[]`). */
 export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   if (node.kind === "array") {
+    if (isEmptyArrayConstructor(node)) return UNKNOWN;
     let t: SqlType = "unknown";
     let collation: PgCollationInfo | undefined;
     for (const el of node.elements) {
@@ -878,9 +883,11 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
       t = unionType(t, i.type);
       collation ??= i.collation;
     }
+    // Postgres resolves ARRAY['a'] and ARRAY[NULL] to text[] (select_common_type).
+    const type = comparisonDomain(t);
     const enumType =
-      t === "enum" ? node.elements.map((el) => nodeInfo(el, colMap)).find((i) => i.enumType)?.enumType : undefined;
-    return { type: t, collation, ...(enumType ? { enumType } : {}) };
+      type === "enum" ? node.elements.map((el) => nodeInfo(el, colMap)).find((i) => i.enumType)?.enumType : undefined;
+    return { type, collation, ...(enumType ? { enumType } : {}) };
   }
   if (node.kind === "const" && node.isArray) {
     return node.enumType ? { type: node.type, enumType: node.enumType } : { type: node.type };
@@ -1688,7 +1695,9 @@ export function findCollationProblems(
         visit(node.high);
         return;
       case "quantified":
-        // The elements of `n = ANY('{...}')` are compared one by one in the node's domain.
+        // The elements of `n = ANY('{...}')` are compared one by one in the node's domain,
+        // and an untyped constant on the left (`'1e1001' = ANY(ARRAY[n])`) is read in it too.
+        checkNumber(nodeInfo(node, colMap).domain, node.left);
         checkArrayNumbers(nodeInfo(node, colMap).domain, node.right);
         check(node, `"${node.op} ${node.quantifier}"`, node.op !== "=" && node.op !== "!=");
         if (node.op !== "=" && node.op !== "!=") {
@@ -1861,7 +1870,7 @@ export function findTypeProblems(
         const userTyped = operands.find((o) => {
           if (o.kind !== "column") return false;
           const meta = colMap.get(o.name);
-          return meta?.isBuiltinType === false && (meta.dimensions ?? 0) === 0;
+          return meta?.isBuiltinType === false;
         });
         if (userTyped && userTyped.kind === "column") {
           report(
@@ -1891,7 +1900,7 @@ export function findTypeProblems(
     }
   };
 
-  const visit = (node: WhereAst): void => {
+  const visit = (node: WhereAst, inArrayCast = false): void => {
     switch (node.kind) {
       case "binary": {
         const { op, left, right } = node;
@@ -1988,7 +1997,40 @@ export function findTypeProblems(
         const ordering = node.op !== "=" && node.op !== "!=";
         const domain = info(node).domain;
         const elem = arrayElementInfo(node.right, colMap).type;
-        if (domain === "json" || domain === "jsonb") {
+        // Postgres: "op ANY/ALL (array) requires array on right side". An untyped constant is
+        // read as an array; a typed value that is not one (`j = ANY(j)` on a jsonb column,
+        // `i = ANY(5)`, a row) has no reading at all, and evaluating it anyway parsed the value
+        // as an array literal.
+        const rightType = info(node.right).type;
+        const notArray =
+          node.right.kind === "row_tuple"
+            ? "a row"
+            : !isArrayNode(node.right, colMap) && rightType !== "unknown" && rightType !== "other"
+              ? typeLabel(rightType)
+              : null;
+        if (node.left.kind === "row_tuple") {
+          report(
+            `${what} with a row on its left side is not supported in where clauses; use IN ((...), ...) instead.`
+          );
+        } else if (isArrayNode(node.left, colMap)) {
+          report(
+            `${what} cannot have an array on its left side. Postgres arrays have scalar elements, so Postgres rejects this clause as well.`
+          );
+        } else if (notArray !== null) {
+          report(
+            `${what} needs an array on its right side, and ${notArray} is not an array. Postgres rejects this clause as well.`
+          );
+        } else if (
+          !isArrayNode(node.right, colMap) &&
+          rightType === "other" &&
+          isOpaqueType(info(node.left).type)
+        ) {
+          // `j = ANY(''::sometype)`: a value of a type the evaluator doesn't know, where the
+          // left side needs its elements in a known form to compare them.
+          report(
+            `${what} between ${typeLabel(info(node.left).type)} and a value of a type electric-ts does not know is not supported in where clauses. Cast the right side to an array of the left side's type.`
+          );
+        } else if (domain === "json" || domain === "jsonb") {
           checkComparison(what, domain, ordering, [node.left]);
         } else if (domain === "other") {
           const left = info(node.left).type;
@@ -1998,6 +2040,8 @@ export function findTypeProblems(
             report(
               `${what} between ${typeLabel(left)} and an array of ${typeLabel(elem)} is not supported in where clauses.`
             );
+          } else {
+            checkComparison(what, domain, ordering, [node.left, node.right]);
           }
         }
         visit(node.left);
@@ -2043,7 +2087,9 @@ export function findTypeProblems(
         if ((from === "json" || from === "jsonb") && to !== "text" && to !== "json" && to !== "jsonb") {
           report(`Casting a json/jsonb value to ${typeLabel(to)} is not supported in where clauses.`);
         }
-        visit(node.expr);
+        // `ARRAY[]::int[]` and `ARRAY[ARRAY[]]::int[]` propagate the array cast into nested
+        // array constructors in Postgres (transformTypeCast -> transformArrayExpr).
+        visit(node.expr, node.isArray);
         return;
       }
       case "is":
@@ -2063,8 +2109,16 @@ export function findTypeProblems(
         return;
       }
       case "row_tuple":
-      case "array":
         for (const el of node.elements) visit(el);
+        return;
+      case "array":
+        if (node.elements.length === 0 && !inArrayCast) {
+          report(
+            "An empty ARRAY[] needs a type cast (for example ARRAY[]::text[]), as Postgres requires."
+          );
+          return;
+        }
+        for (const el of node.elements) visit(el, inArrayCast && el.kind === "array");
         return;
       default:
         return;
