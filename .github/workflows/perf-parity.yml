@@ -1,0 +1,129 @@
+name: Perf & Elixir Parity Shootout
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Workload mode (load, cliff, or edge)"
+        required: false
+        default: "load"
+        type: choice
+        options:
+          - load
+          - cliff
+          - edge
+      axis:
+        description: "Cliff axis (when mode=cliff)"
+        required: false
+        default: "write"
+        type: choice
+        options:
+          - write
+          - shapes
+          - clients
+      duration:
+        description: "Duration in seconds (or per step for cliff)"
+        required: false
+        default: "45"
+        type: string
+      rate:
+        description: "Target write rate tx/s (when mode=load)"
+        required: false
+        default: "100"
+        type: string
+      shapes:
+        description: "Number of shapes"
+        required: false
+        default: "200"
+        type: string
+      clients:
+        description: "Number of concurrent clients"
+        required: false
+        default: "400"
+        type: string
+      transport:
+        description: "Client transport (h1, h2, sse)"
+        required: false
+        default: "h1"
+        type: choice
+        options:
+          - h1
+          - h2
+          - sse
+
+jobs:
+  parity:
+    name: 512MB Parity Shootout (electric-ts vs Elixir Electric)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install devDependencies
+        run: npm install
+
+      - name: Start 512MB / 1 vCPU parity stack (Postgres 17 + electric-ts + Elixir Electric)
+        run: |
+          docker compose -f bench/docker-compose.parity.yml up -d --build
+          for port in 3001 3002; do
+            echo "Waiting for http://127.0.0.1:${port}/v1/health..."
+            for i in $(seq 1 60); do
+              if curl -fsS "http://127.0.0.1:${port}/v1/health" >/dev/null 2>&1; then
+                echo "Port ${port} healthy"
+                break
+              fi
+              sleep 2
+            done
+            curl -fsS "http://127.0.0.1:${port}/v1/health"
+          done
+
+      - name: Run shootout
+        env:
+          DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
+        run: |
+          mkdir -p bench-results
+          MODE="${{ inputs.mode }}"
+          if [ "$MODE" = "edge" ]; then
+            npm run bench:edge -- \
+              --eval all \
+              --clients "${{ inputs.clients }}" \
+              --shapes "${{ inputs.shapes }}" \
+              --rate "${{ inputs.rate }}" \
+              --transport "${{ inputs.transport }}" \
+              --out bench-results/edge.json | tee bench-results/summary.md
+          else
+            npm run bench:parity -- \
+              --mode "$MODE" \
+              --axis "${{ inputs.axis }}" \
+              --shapes "${{ inputs.shapes }}" \
+              --clients "${{ inputs.clients }}" \
+              --rate "${{ inputs.rate }}" \
+              --duration "${{ inputs.duration }}" \
+              --transport "${{ inputs.transport }}" \
+              --out "bench-results/parity-${MODE}.json" | tee bench-results/summary.md
+          fi
+          cat bench-results/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Capture container stats & logs on failure
+        if: failure()
+        run: |
+          docker stats --no-stream || true
+          docker compose -f bench/docker-compose.parity.yml logs --tail=100 || true
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-results-${{ inputs.mode }}-${{ github.run_id }}
+          path: bench-results/
+
+      - name: Tear down parity stack
+        if: always()
+        run: docker compose -f bench/docker-compose.parity.yml down -v || true

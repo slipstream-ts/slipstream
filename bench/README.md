@@ -82,6 +82,18 @@ DATABASE_URL="postgresql://postgres:password@127.0.0.1:5432/electric" \
 docker compose -f bench/docker-compose.parity.yml down -v
 ```
 
+## Ephemeral 2-VM Hetzner Performance Lab (`hetzner-lab.ts`)
+
+Spins up two Hetzner VMs in a private VPC (`10.10.0.0/16`) — a tiny SUT VM running 512 MB / 1 vCPU
+`electric-ts` + `electricsql/electric:latest` containers and a beefy 8-vCPU LoadGen/Postgres 17 VM —
+runs the suite, downloads results to `bench-results/hetzner`, and auto-destroys both VMs in `finally`:
+
+```bash
+npm run bench:hetzner -- --dry-run                                        # preview specs & cost ($0)
+HCLOUD_TOKEN=... npm run bench:hetzner -- --mode parity --location fsn1   # ~$0.04/hr (~$0.05/run)
+HCLOUD_TOKEN=... npm run bench:hetzner -- --mode all --branch main        # parity + cliff + edge
+```
+
 ## Production Edge-Case & CDN Collapse Evals (`edge-evals.ts`, needs Postgres)
 
 ```bash

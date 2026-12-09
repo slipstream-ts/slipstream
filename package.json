@@ -30,6 +30,7 @@
     "bench:cliff": "node bench/cliff.ts",
     "bench:edge": "node bench/edge-evals.ts",
     "bench:parity": "node bench/parity.ts",
+    "bench:hetzner": "node bench/hetzner-lab.ts",
     "load": "node bench/load.ts",
     "test:upstream": "node scripts/run-upstream-vitest.ts",
     "typecheck": "tsc --noEmit"
