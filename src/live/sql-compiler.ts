@@ -2400,6 +2400,11 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
 
   const cols = baseEntry.relation.columns;
   const colCount = cols.length;
+  if (colAliases && colAliases.length > colCount) {
+    throw new LiveSqlValidationError(
+      `table "${aliasName}" has ${colCount} columns available but ${colAliases.length} columns specified`
+    );
+  }
   const corrKeys = env.domain.corrKeys;
 
   const slots: ColumnSlot[] = cols.map((col, idx) => ({
@@ -2485,6 +2490,11 @@ function reAliasRelation(
   colAliases?: readonly string[]
 ): CompiledRelation {
   const visibleCount = rel.outputColumns.length;
+  if (colAliases && colAliases.length > visibleCount) {
+    throw new LiveSqlValidationError(
+      `table "${aliasName}" has ${visibleCount} columns available but ${colAliases.length} columns specified`
+    );
+  }
   const newSlots: ColumnSlot[] = rel.layout.slots.map((s, idx) => {
     if (s.internal || idx >= visibleCount) return s;
     return {

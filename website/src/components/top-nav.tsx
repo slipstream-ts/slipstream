@@ -44,7 +44,7 @@ export function TopNav() {
 
           <a
             href="#sync-flow"
-            className="flex shrink-0 items-center gap-2.5 border-r border-white/15 px-3 text-sm font-semibold whitespace-nowrap tracking-[-0.02em] text-white hover:bg-white/[0.04] sm:px-4"
+            className="flex shrink-0 items-center gap-2.5 px-3 text-sm font-semibold whitespace-nowrap tracking-[-0.02em] text-white hover:bg-white/[0.04] sm:px-4 md:border-r md:border-white/15"
           >
             <span>electric-ts</span>
             <span className="hidden border border-white/20 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-normal tracking-wider text-zinc-300 sm:inline-block">
