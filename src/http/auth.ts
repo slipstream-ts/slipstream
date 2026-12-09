@@ -98,6 +98,7 @@ export interface PrevalidatedElectricAuthTransform
   extends ElectricShapeAuthTransform {
   readonly [PREVALIDATED_AUTH_TRANSFORM]: true;
   readonly normalizedParams?: Record<string, unknown>;
+  readonly policyAllowedColumnsSet?: ReadonlySet<string>;
 }
 
 export type ElectricAuthResult =
@@ -823,6 +824,7 @@ function rewriteSubqueriesInTokenRange(
   subqueryPredicates: ReadonlyArray<{
     schema: string;
     table: string;
+    hasExplicitSchema: boolean;
     alias?: string;
     predicate: CompiledPredicate | null;
   }>,
@@ -850,6 +852,7 @@ function rewriteSubqueriesInTokenRange(
       );
 
       let parenDepth = 0;
+      let fromTokIdx = -1;
       let whereTokIdx = -1;
       let j = i + 1;
       while (j < endTokIdx) {
@@ -859,19 +862,27 @@ function rewriteSubqueriesInTokenRange(
         } else if (t.type === "RPAREN") {
           if (parenDepth === 0) break;
           parenDepth--;
-        } else if (
-          parenDepth === 0 &&
-          whereTokIdx === -1 &&
-          t.type === "KEYWORD" &&
-          t.value === "WHERE"
-        ) {
-          whereTokIdx = j;
+        } else if (parenDepth === 0 && t.type === "KEYWORD") {
+          if (fromTokIdx === -1 && t.value === "FROM") {
+            fromTokIdx = j;
+          } else if (whereTokIdx === -1 && t.value === "WHERE") {
+            whereTokIdx = j;
+          }
         }
         j++;
       }
 
       const closeParenIdx = j;
       const closeParenPos = tokens[closeParenIdx]!.position;
+
+      // Schema-qualify unqualified subquery `FROM tbl` -> `FROM "schema"."tbl"` so both
+      // PostgreSQL (`search_path`) and `ShapeManager` target the exact authorized relation.
+      if (!subEntry.hasExplicitSchema && fromTokIdx !== -1) {
+        const tableTok = tokens[fromTokIdx + 1]!;
+        out += rawSql.slice(charCursor, tableTok.position);
+        out += `${quoteIdent(subEntry.schema)}.${quoteIdent(subEntry.table)}`;
+        charCursor = tableTok.endPosition;
+      }
 
       if (whereTokIdx === -1) {
         out += rawSql.slice(charCursor, closeParenPos);
@@ -1396,6 +1407,7 @@ function compileTablePoliciesAuth(
       const subqueryEntries: Array<{
         schema: string;
         table: string;
+        hasExplicitSchema: boolean;
         alias?: string;
         predicate: CompiledPredicate | null;
       }> = [];
@@ -1482,9 +1494,9 @@ function compileTablePoliciesAuth(
               const leftDenied = await walk(node.expr);
               if (leftDenied) return leftDenied;
 
-              // 2. Resolve and enforce referenced subquery table's policy (RLS-style)
+              // 2. Resolve and enforce referenced subquery table's policy relative to the containing table's schema
               const sub = node.subquery;
-              const subSchema = sub.schema ?? ctx.shape.schema;
+              const subSchema = sub.schema ?? tablePolicy.schema;
               const subPolicy = compiledTables.get(
                 `${subSchema}\0${sub.table}`
               );
@@ -1513,6 +1525,7 @@ function compileTablePoliciesAuth(
               subqueryEntries.push({
                 schema: subSchema,
                 table: sub.table,
+                hasExplicitSchema: sub.schema !== undefined,
                 alias: sub.alias,
                 predicate: subEval.predicate,
               });
@@ -1628,6 +1641,7 @@ function compileTablePoliciesAuth(
       [PREVALIDATED_AUTH_TRANSFORM]: true,
       where: finalWhere,
       normalizedParams: finalParams,
+      policyAllowedColumnsSet: outerPolicy.allowedColumnsSet,
       cache: effectiveCache,
       ...(effectiveColumns !== undefined ? { columns: effectiveColumns } : {}),
       ...(outerPolicy.replica !== undefined

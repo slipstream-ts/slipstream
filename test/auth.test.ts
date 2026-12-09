@@ -1146,6 +1146,10 @@ export const tables = {
             where: (u) => ({ user_id: u.userId }),
             columns: ["id", "project_id", "done"],
           },
+          "billing.tasks": {
+            where: (u) => ({ user_id: u.userId }),
+            columns: ["id", "project_id"],
+          },
           projects: {
             where: (u) => ({ org_id: u.orgId }),
             columns: ["id", "workspace_id", "name"],
@@ -1194,9 +1198,9 @@ export const tables = {
     assert.ok(transformed.where);
     assert.ok(
       transformed.where.includes(
-        `SELECT id FROM workspaces WHERE ("region" = $3\n)`
+        `SELECT id FROM "public"."workspaces" WHERE ("region" = $3\n)`
       ),
-      `Expected workspaces policy in inner subquery, got: ${transformed.where}`
+      `Expected schema-qualified workspaces policy in inner subquery, got: ${transformed.where}`
     );
     assert.ok(
       transformed.where.includes(`AND ("org_id" = $4\n)`),
@@ -1210,6 +1214,34 @@ export const tables = {
     const reparsed = compileWhereClause(transformed.where, transformed.params);
     assert.equal(reparsed.subqueries.length, 1);
     assert.equal(reparsed.subqueries[0]?.table, "projects");
+
+    // Cross-schema nested subquery: `billing.tasks` -> `public.projects` -> unqualified `workspaces`
+    // resolves `workspaces` relative to `public.projects` (`public.workspaces`), NOT `billing.workspaces`!
+    const crossSchemaShape = {
+      schema: "billing",
+      table: "tasks",
+      where:
+        "project_id IN (SELECT id FROM public.projects WHERE workspace_id IN (SELECT id FROM workspaces))",
+      replica: "default" as const,
+    };
+    const crossRes = await normalized.shape!({
+      request: req,
+      url: new URL(req.url),
+      method: "GET",
+      shape: crossSchemaShape,
+      hasValidSecret: false,
+    });
+    assert.ok(crossRes && typeof crossRes === "object" && !(crossRes instanceof Response));
+    const crossTransformed = applyAuthTransformToDefinition(
+      crossSchemaShape,
+      crossRes as ElectricShapeAuthTransform
+    );
+    assert.ok(
+      crossTransformed.where?.includes(
+        `SELECT id FROM "public"."workspaces" WHERE ("region" = $1\n)`
+      ),
+      `Expected cross-schema nested subquery to resolve public.workspaces, got: ${crossTransformed.where}`
+    );
   });
 
   it("executes parameterized multi-table RLS subqueries end-to-end, normalizes bigint parameters for SQLite/shape keys, and blocks `--\\r` & unsafe SQL functions", async () => {
@@ -1407,6 +1439,91 @@ export const tables = {
         { headers: { "x-user": "alice" } }
       );
       assert.equal(safeFnRes.status, 200);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("prevents excluded columns from leaking inside row `key`s on primary-key-less tables", async () => {
+    const pklessSecretsRel: RelationInfo = {
+      oid: 9401,
+      schema: "public",
+      table: "pkless_notes",
+      replicaIdentity: "f",
+      columns: [
+        { name: "title", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "secret_token", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const pklessTagsRel: RelationInfo = {
+      oid: 9402,
+      schema: "public",
+      table: "pkless_tags",
+      replicaIdentity: "f",
+      columns: [
+        { name: "tag", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "category", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      auth: defineAuth({
+        tables: {
+          pkless_notes: {
+            public: true,
+            // Excludes `secret_token`, which would otherwise fall into `buildRowKey()` on a PK-less table!
+            columns: ["title"],
+          },
+          pkless_tags: {
+            public: true,
+            // Covers all columns of the PK-less table -> no hidden column can leak in `key`
+            columns: ["tag", "category"],
+          },
+        },
+      }),
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          if (def.table === "pkless_notes") {
+            return {
+              relation: pklessSecretsRel,
+              lsn: 1100n,
+              rows: [{ title: "Public title", secret_token: "TOP_SECRET_KEY_LEAK" }],
+            };
+          }
+          return {
+            relation: pklessTagsRel,
+            lsn: 1100n,
+            rows: [{ tag: "typescript", category: "lang" }],
+          };
+        },
+      },
+    });
+
+    try {
+      const leakAttempt = await server.handler(
+        new Request(`${server.url}/v1/shape?table=pkless_notes&offset=-1`)
+      );
+      assert.equal(leakAttempt.status, 403);
+      const leakBody = await leakAttempt.text();
+      assert.ok(!leakBody.includes("TOP_SECRET_KEY_LEAK"));
+
+      const subsetLeakAttempt = await server.handler(
+        new Request(`${server.url}/v1/shape?table=pkless_notes`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ where: "title = 'Public title'" }),
+        })
+      );
+      assert.equal(subsetLeakAttempt.status, 403);
+      assert.ok(!(await subsetLeakAttempt.text()).includes("TOP_SECRET_KEY_LEAK"));
+
+      // PK-less table where policy ceiling allows all columns (even if client narrows `columns=tag`) succeeds
+      const allowedPkless = await server.handler(
+        new Request(`${server.url}/v1/shape?table=pkless_tags&offset=-1&columns=tag`)
+      );
+      assert.equal(allowedPkless.status, 200);
     } finally {
       await server.stop();
     }

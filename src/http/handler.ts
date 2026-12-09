@@ -9,6 +9,7 @@ import { randomInt } from "node:crypto";
 import {
   buildRowKey,
   computeShapeKey,
+  getEffectiveKeyColumns,
   parseColumnsParameter,
   parseTableIdentifier,
   ShapeValidationError,
@@ -25,6 +26,7 @@ import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   ControlMessage,
   LogMode,
+  RelationInfo,
   ReplicaMode,
   SerializedExpression,
   SerializedOrderByClause,
@@ -307,6 +309,7 @@ export function createElectricHttpHandler(
     }
 
     let extraAuthHeaders: Record<string, string> | undefined;
+    let authAllowedColumnsSet: ReadonlySet<string> | undefined;
     if (normalizedAuth?.shape) {
       const clientWhere = parsedReq.definition.where;
       const clientParams = parsedReq.definition.params;
@@ -357,6 +360,7 @@ export function createElectricHttpHandler(
         return jsonError("Forbidden", 403, sendCacheHeaders);
       }
       if (isPrevalidatedAuthTransform(authResult)) {
+        authAllowedColumnsSet = authResult.policyAllowedColumnsSet;
         parsedReq.definition = applyAuthTransformToDefinition(
           parsedReq.definition,
           authResult
@@ -400,6 +404,7 @@ export function createElectricHttpHandler(
             : undefined;
 
         if (!hasValidSecret) {
+          authAllowedColumnsSet = hookAllowedColumnsSet;
           try {
             validateClientFilterScope({
               table: parsedReq.definition.table,
@@ -508,6 +513,14 @@ export function createElectricHttpHandler(
           let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
           try {
             const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+            if (
+              hasExcludedEffectiveKeyColumn(
+                fresh.currentRelation,
+                authAllowedColumnsSet
+              )
+            ) {
+              return jsonError("Forbidden", 403, sendCacheHeaders);
+            }
             replacementHandle = fresh.handle;
           } catch (err) {
             if (err instanceof ShapeValidationError) {
@@ -555,6 +568,22 @@ export function createElectricHttpHandler(
         }
         return jsonError(message, 400, sendCacheHeaders);
       }
+    }
+
+    if (
+      hasExcludedEffectiveKeyColumn(
+        shape.currentRelation,
+        authAllowedColumnsSet
+      )
+    ) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          msg: "auth columns ceiling excludes effective row-key column on PK-less table, request denied",
+          table: `${shape.currentRelation.schema}.${shape.currentRelation.table}`,
+        })
+      );
+      return jsonError("Forbidden", 403, sendCacheHeaders);
     }
 
     // Structured subset snapshot (`subset__*` or `POST /v1/shape`)
@@ -727,6 +756,19 @@ export function createElectricHttpHandler(
       )
     );
   };
+}
+
+function hasExcludedEffectiveKeyColumn(
+  relation: RelationInfo,
+  allowedColumnsSet: ReadonlySet<string> | undefined
+): boolean {
+  if (!allowedColumnsSet) return false;
+  for (const keyCol of getEffectiveKeyColumns(relation)) {
+    if (!allowedColumnsSet.has(keyCol.name)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean {
