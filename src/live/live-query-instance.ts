@@ -531,8 +531,33 @@ export class LiveQueryInstance {
     this.circuit.pushTableDeltas(EMPTY_TABLE_DELTAS, externalSharedDeltas);
   }
 
+  private activeStreamCount = 0;
+
   public hasActiveWaiters(): boolean {
     return this.waiters.size > 0;
+  }
+
+  public hasActiveConsumers(): boolean {
+    return this.waiters.size > 0 || this.activeStreamCount > 0;
+  }
+
+  public beginActiveStream(): void {
+    this.activeStreamCount++;
+    this.touch();
+  }
+
+  public endActiveStream(): void {
+    this.activeStreamCount = Math.max(0, this.activeStreamCount - 1);
+    this.touch();
+  }
+
+  public isOffsetBelowPurgedWatermark(offset: string): boolean {
+    return (
+      offset !== "-1" &&
+      offset !== "now" &&
+      this.minValidOffset !== "-1" &&
+      compareOffsets(offset, this.minValidOffset) < 0
+    );
   }
 
   public getActiveWaiterCount(): number {

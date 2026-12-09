@@ -79,6 +79,7 @@ import {
   RowLayout,
   sqlCompareTotalOrder,
   SqlRowTuple,
+  SqlTimestamp,
   type ColumnSlot,
   type EvalContext,
   type SublinkRuntimeValue,
@@ -1004,6 +1005,9 @@ function normalizeOutputJsonValue(
   if (val === JSON_NULL) {
     return forWire && isScalarJsonCol ? "null" : null;
   }
+  if (val instanceof SqlTimestamp) {
+    return forWire && isScalarJsonCol ? JSON.stringify(val.raw) : val.raw;
+  }
   if (forWire && isScalarJsonCol && typeof val === "string") {
     return JSON.stringify(val);
   }
@@ -1016,6 +1020,17 @@ function normalizeOutputJsonValue(
   }
   if (Array.isArray(val)) {
     return val.map((el) => normalizeOutputJsonValue(el, false, false));
+  }
+  if (typeof val === "object" && !(val instanceof Date)) {
+    const rec = val as Record<string, unknown>;
+    let mutated = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const norm = normalizeOutputJsonValue(v, false, false);
+      if (norm !== v) mutated = true;
+      out[k] = norm;
+    }
+    return mutated ? out : val;
   }
   return val;
 }

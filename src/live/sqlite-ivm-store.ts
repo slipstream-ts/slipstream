@@ -47,9 +47,12 @@ import {
   evalSqlPredicate,
   looksLikeTimestamp,
   normalizePgTimestamp,
+  parsePgTimestampMicros,
   RowLayout,
   SqlRowTuple,
+  SqlTimestamp,
   type EvalContext,
+  type SqlTemporalKind,
   type SublinkRuntimeValue,
   type TupleValues,
 } from "./sql-evaluator.ts";
@@ -116,6 +119,14 @@ function toTaggedJsonValue(val: unknown): unknown {
     );
     return { $ivm: isBuf ? "buf" : "u8", v: b64 };
   }
+  if (val instanceof SqlTimestamp) {
+    return {
+      $ivm: "ts",
+      raw: val.raw,
+      m: val.micros.toString(10),
+      k: val.kind,
+    };
+  }
   if (val instanceof SqlRowTuple) {
     return { $ivm: "rt", e: val.elements.map(toTaggedJsonValue) };
   }
@@ -173,6 +184,12 @@ function fromTaggedJsonValue(raw: unknown): unknown {
         const b = Buffer.from((rec.v as string) ?? "", "base64");
         return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
       }
+      case "ts":
+        return new SqlTimestamp(
+          String(rec.raw ?? ""),
+          BigInt(String(rec.m ?? "0")),
+          (rec.k as SqlTemporalKind | undefined) ?? "timestamptz"
+        );
       case "rt":
         return new SqlRowTuple(
           Array.isArray(rec.e) ? rec.e.map(fromTaggedJsonValue) : []
@@ -487,6 +504,23 @@ function encodeNonNullValuePrefixFree(
     pushOrderPreservingNumericValue(out, val);
     return;
   }
+  if (val instanceof SqlTimestamp) {
+    const lower = val.raw.trim().toLowerCase();
+    if (lower === "-infinity") {
+      out.push(0x28, 0x00);
+      pushOrderPreservingUtf16(out, "");
+      return;
+    }
+    if (lower === "infinity" || lower === "+infinity") {
+      out.push(0x28, 0x02);
+      pushOrderPreservingUtf16(out, "");
+      return;
+    }
+    out.push(0x28, 0x01);
+    pushOrderPreservingTemporalMicros72(out, val.micros);
+    pushOrderPreservingUtf16(out, "");
+    return;
+  }
   if (val instanceof Date) {
     const ms = val.getTime();
     if (Number.isNaN(ms)) {
@@ -512,19 +546,12 @@ function encodeNonNullValuePrefixFree(
         pushOrderPreservingUtf16(out, "");
         return;
       }
-      const utcMicros = parsePgTemporalEpochMicros(val);
+      const utcMicros =
+        parsePgTemporalEpochMicros(val) ?? parsePgTimestampMicros(val)?.micros ?? null;
       if (utcMicros !== null) {
         out.push(0x28, 0x01);
         pushOrderPreservingTemporalMicros72(out, utcMicros);
-        pushOrderPreservingUtf16(out, val);
-        return;
-      }
-    } else if (temporalMode === "iso-heuristic" && looksLikeTimestamp(val)) {
-      const ts = Date.parse(normalizePgTimestamp(val));
-      if (!Number.isNaN(ts)) {
-        out.push(0x28, 0x01);
-        pushOrderPreservingTemporalMicros72(out, BigInt(Math.trunc(ts)) * 1000n);
-        pushOrderPreservingUtf16(out, val);
+        pushOrderPreservingUtf16(out, "");
         return;
       }
     }
