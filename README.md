@@ -95,15 +95,9 @@ export default defineAuth({
       // multi-item arrays -> `= ANY($N)`, null -> `IS NULL`
       where: (user) => ({ user_id: user.userId, deleted_at: null }),
 
-      // Column ceiling: intersects narrower client `columns` AND blocks client `where`,
-      // subqueries, or `subset__*` from probing or sorting on unexposed columns
+      // Optional column ceiling: intersects narrower client `columns` AND blocks client
+      // `where`, subqueries, or `subset__*` from probing or sorting on unexposed columns
       columns: ["id", "project_id", "title", "done"],
-
-      // Optional control over client `where` columns on this table:
-      // - ["done", "project_id"]: clients may only filter on these columns
-      // - false: disallow client `WHERE` predicates on this table (1 canonical shape per user)
-      // - true (default): any predicate over allowed `columns`, including `IN (SELECT ...)` subqueries!
-      clientWhere: ["done", "project_id"],
     },
 
     projects: {
@@ -117,7 +111,6 @@ export default defineAuth({
 
     announcements: {
       public: true, // Skips `authenticate` and defaults `Cache-Control: public`
-      clientWhere: false,
     },
   },
 });
@@ -144,6 +137,8 @@ const stream = new ShapeStream({
 });
 ```
 
+> **Performance tip — avoid shape proliferation:** Every distinct `(table, where, params)` tuple creates its own server-side shape (with its own initial Postgres snapshot and SQLite log). Scope shapes at coarse, stable boundaries (e.g. per user, org, workspace, or project) and do ephemeral UI filtering like live search-box typing in memory on the client (or via one-off `subset__*` queries) rather than creating a new shape on every keystroke.
+
 ### 3. Table Policy Options & Low-Level Hook Escape Hatch
 
 Each entry in `tables` supports:
@@ -151,7 +146,6 @@ Each entry in `tables` supports:
 - **`allow: boolean | (user, ctx) => boolean | Response`** — extra role/entitlement gate (e.g. `allow: (u) => u.isAdmin`).
 - **`where: record | sql | { sql, params } | (user, ctx) => ...`** — row-level policy `AND`ed onto every direct request or `IN (SELECT ...)` subquery touching that table (`undefined` values fail closed with `403`).
 - **`columns: string[]`** — column allowlist ceiling for projection, `where`, subquery `SELECT`/`WHERE`, `subset__where`, and `subset__order_by`.
-- **`clientWhere: false | string[] | true`** — disallow or restrict client-supplied `WHERE` columns against that table to prevent shape proliferation.
 - **`cache: "private" | "public"`**, **`replica: "default" | "full"`**, **`headers: record | (user, ctx) => record`**.
 
 Need custom HTTP routes (e.g. webhooks), `DELETE /v1/shape` authorization, or a dynamic low-level `shape(ctx)` hook?

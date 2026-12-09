@@ -3,9 +3,8 @@
  *
  * Eliminates the need to deploy a separate backend proxy in front of `electric-ts`:
  * users verify Clerk / JWT / session tokens directly in-process and declare
- * fail-closed per-table row policies (`where`), column ceilings (`columns`), and
- * client filter rules (`clientWhere`) — with Postgres RLS-style automatic policy
- * enforcement across nested `IN (SELECT ...)` subqueries.
+ * fail-closed per-table row policies (`where`) and column ceilings (`columns`)
+ * with Postgres RLS-style automatic policy enforcement across nested `IN (SELECT ...)` subqueries.
  */
 
 import { existsSync } from "node:fs";
@@ -177,15 +176,6 @@ export interface ElectricBaseTablePolicy {
    * If a client requests a narrower `columns` subset, it is intersected against this list.
    */
   columns?: readonly string[];
-  /**
-   * Controls whether and how clients may pass their own `where` filter against this table:
-   * - `false`: disallow client `WHERE` predicates on this table (enforces 1 canonical shape per user/tenant;
-   *   `subset__*` and unscoped `IN (SELECT col FROM this_table)` subqueries still work)
-   * - `readonly string[]`: allow client `WHERE` predicates ONLY over these listed columns
-   * - `true` (default): allow any client `WHERE` predicate over allowed `columns` (including `IN (SELECT ...)`
-   *   subqueries, which recursively enforce each referenced table's policy)
-   */
-  clientWhere?: boolean | readonly string[];
   /** Override replica mode (`"default"` | `"full"`) */
   replica?: ReplicaMode;
   /**
@@ -368,7 +358,6 @@ const ALLOWED_TABLE_POLICY_KEYS: ReadonlySet<string> = new Set([
   "allow",
   "where",
   "columns",
-  "clientWhere",
   "replica",
   "cache",
   "headers",
@@ -419,8 +408,6 @@ interface CompiledTablePolicy {
   readonly staticWhere?: CompiledPredicate | null;
   readonly columns?: readonly string[];
   readonly allowedColumnsSet?: ReadonlySet<string>;
-  readonly clientWhereMode: "allow" | "deny" | "columns";
-  readonly allowedClientWhereSet?: ReadonlySet<string>;
   readonly replica?: ReplicaMode;
   readonly cache: "private" | "public";
   readonly headers?: ElectricTablePolicy["headers"];
@@ -858,18 +845,13 @@ export function validateClientFilterScope(options: {
   clientParams?: Record<string, unknown>;
   subset?: SubsetParams;
   allowedColumnsSet?: ReadonlySet<string>;
-  clientWhereMode?: "allow" | "deny" | "columns";
-  allowedClientWhereSet?: ReadonlySet<string>;
 }): void {
   const {
-    table,
     clientColumns,
     clientWhere,
     clientParams,
     subset,
     allowedColumnsSet,
-    clientWhereMode = "allow",
-    allowedClientWhereSet,
   } = options;
 
   if (clientColumns && allowedColumnsSet) {
@@ -885,13 +867,6 @@ export function validateClientFilterScope(options: {
 
   const trimmedWhere = clientWhere?.trim();
   if (trimmedWhere) {
-    if (clientWhereMode === "deny") {
-      throw new ShapeValidationError(
-        "where",
-        `Client where clauses are not allowed on table "${table}"`
-      );
-    }
-
     let compiled;
     try {
       compiled = compileWhereClause(trimmedWhere, clientParams);
@@ -920,16 +895,7 @@ export function validateClientFilterScope(options: {
       );
     }
 
-    if (clientWhereMode === "columns" && allowedClientWhereSet) {
-      for (const col of compiled.referencedColumns) {
-        if (!allowedClientWhereSet.has(col)) {
-          throw new ShapeValidationError(
-            "where",
-            `Column "${col}" is not allowed in client where clauses on table "${table}"`
-          );
-        }
-      }
-    } else if (allowedColumnsSet) {
+    if (allowedColumnsSet) {
       for (const col of compiled.referencedColumns) {
         if (!allowedColumnsSet.has(col)) {
           throw new ShapeValidationError(
@@ -1074,34 +1040,6 @@ function compileTablePoliciesAuth(
       allowedColumnsSet = new Set(columns);
     }
 
-    let clientWhereMode: "allow" | "deny" | "columns" = "allow";
-    let allowedClientWhereSet: ReadonlySet<string> | undefined;
-    if (policy.clientWhere !== undefined) {
-      if (policy.clientWhere === false) {
-        clientWhereMode = "deny";
-      } else if (policy.clientWhere === true) {
-        clientWhereMode = "allow";
-      } else if (Array.isArray(policy.clientWhere)) {
-        for (const c of policy.clientWhere) {
-          if (typeof c !== "string" || c.trim().length === 0) {
-            throw new Error(
-              `Invalid policy for table "${rawKey}": \`clientWhere\` entries must be non-empty strings.`
-            );
-          }
-        }
-        if (policy.clientWhere.length === 0) {
-          clientWhereMode = "deny";
-        } else {
-          clientWhereMode = "columns";
-          allowedClientWhereSet = new Set(policy.clientWhere);
-        }
-      } else {
-        throw new Error(
-          `Invalid policy for table "${rawKey}": \`clientWhere\` must be a boolean or string array.`
-        );
-      }
-    }
-
     if (
       policy.replica !== undefined &&
       policy.replica !== "default" &&
@@ -1151,8 +1089,6 @@ function compileTablePoliciesAuth(
       staticWhere,
       columns,
       allowedColumnsSet,
-      clientWhereMode,
-      allowedClientWhereSet,
       replica: policy.replica,
       cache,
       headers: policy.headers,
@@ -1345,13 +1281,6 @@ function compileTablePoliciesAuth(
           : undefined;
       }
     } else {
-      if (outerPolicy.clientWhereMode === "deny") {
-        throw new ShapeValidationError(
-          "where",
-          `Client where clauses are not allowed on table "${outerPolicy.table}"`
-        );
-      }
-
       let tokens: Token[];
       let rootAst: WhereAst;
       try {
@@ -1495,14 +1424,8 @@ function compileTablePoliciesAuth(
                 predicate: subEval.predicate,
               });
 
-              // Validate `WHERE ...` inside the subquery against `subPolicy.clientWhere` & `subPolicy.columns`
+              // Validate `WHERE ...` inside the subquery against `subPolicy.columns`
               if (sub.whereAst) {
-                if (subPolicy.clientWhereMode === "deny") {
-                  throw new ShapeValidationError(
-                    "where",
-                    `Client where clauses are not allowed on table "${subPolicy.table}"`
-                  );
-                }
                 const innerDenied = await validateAstForTable(
                   sub.whereAst,
                   subPolicy,
@@ -1522,19 +1445,7 @@ function compileTablePoliciesAuth(
         const subDenied = await walk(ast);
         if (subDenied) return subDenied;
 
-        if (
-          tablePolicy.clientWhereMode === "columns" &&
-          tablePolicy.allowedClientWhereSet
-        ) {
-          for (const col of localColumns) {
-            if (!tablePolicy.allowedClientWhereSet.has(col)) {
-              throw new ShapeValidationError(
-                "where",
-                `Column "${col}" is not allowed in client where clauses on table "${tablePolicy.table}"`
-              );
-            }
-          }
-        } else if (tablePolicy.allowedColumnsSet) {
+        if (tablePolicy.allowedColumnsSet) {
           for (const col of localColumns) {
             if (!tablePolicy.allowedColumnsSet.has(col)) {
               throw new ShapeValidationError(

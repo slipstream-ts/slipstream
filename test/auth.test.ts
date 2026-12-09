@@ -274,7 +274,6 @@ export const tables = {
   todos: {
     where: (user) => ({ user_id: user.userId }),
     columns: ["id", "title", "done"],
-    clientWhere: ["done"],
   },
 };
 `,
@@ -437,7 +436,7 @@ export const tables = {
     }
   });
 
-  it("enforces declarative RLS-style `tables` policies with unified `where`, recursive subquery scoping, `columns`, `clientWhere`, `public`, and O(1) WAL equality preservation", async () => {
+  it("enforces declarative RLS-style `tables` policies with unified `where`, recursive subquery scoping, `columns`, `public`, and O(1) WAL equality preservation", async () => {
     // 0. 1-element array in `where` object shorthand compiles to `"org_id" = $1` so ShapeManager
     //    indexes it for O(1) WAL hash-bucket routing (`extractStaticEqualities()`), while 2+ uses `ANY($1)`
     const singleOrgPred = compileWhereRecordToSql({ org_id: ["org_1"] });
@@ -657,7 +656,6 @@ export const tables = {
               deleted_at: null,
             }),
             columns: ["id", "project_id", "title", "done"],
-            clientWhere: ["done", "project_id"],
             headers: (user) => ({ "x-policy-user": user.userId }),
           },
 
@@ -668,21 +666,18 @@ export const tables = {
               params: [user.orgIds],
             }),
             columns: ["id", "org_id", "name", "is_active"],
-            clientWhere: false,
           },
 
           active_projects: {
             // Non-public table with row policy used to test end-to-end RLS subquery filtering & Cache-Control downgrade
             where: "is_active = true",
             columns: ["id", "name"],
-            clientWhere: ["name"],
           },
 
           "billing.invoices": {
             allow: (user) => user.isAdmin,
             where: (user) => ({ org_id: user.orgIds }),
             columns: ["id", "org_id", "amount_cents", "status"],
-            clientWhere: ["status"],
           },
 
           broken_claims: {
@@ -855,19 +850,18 @@ export const tables = {
       );
       assert.equal(badColRes.status, 400);
 
-      // 9b. Filtering on visible-but-not-in-clientWhere column (`title`) -> 400
-      const disallowedClientWhereCol = await doFetch(
-        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("title = 'Ship policies'")}`,
-        { headers: { authorization: "Bearer tok_alice" } }
-      );
-      assert.equal(disallowedClientWhereCol.status, 400);
-
-      // 9c. Filtering or casting hidden column (`secret_note::int4 = 1`) -> 400
+      // 9b. Filtering or casting hidden column (`secret_note` / `user_id`) -> 400
       const hiddenWhereProbe = await doFetch(
         `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("secret_note::int4 = 1")}`,
         { headers: { authorization: "Bearer tok_alice" } }
       );
       assert.equal(hiddenWhereProbe.status, 400);
+
+      const hiddenUserWhereProbe = await doFetch(
+        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("user_id = 'user_alice'")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(hiddenUserWhereProbe.status, 400);
 
       // 9d. Cross-table `IN (SELECT ...)` subquery touching an unlisted table (`secrets`)
       //     or `allow: false` table (`billing.invoices` for non-admin Alice) -> 403 Forbidden!
@@ -889,8 +883,6 @@ export const tables = {
         "project_id IN (SELECT id FROM active_projects WHERE secret_budget > 0)",
         "project_id IN (SELECT todos.secret_note FROM active_projects)",
         "project_id IN (SELECT id FROM active_projects WHERE todos.secret_note = 'sk')",
-        // `projects` has `clientWhere: false`, so adding a client `WHERE` inside `SELECT ... FROM projects WHERE ...` is rejected
-        "project_id IN (SELECT id FROM projects WHERE name = 'Core')",
       ]) {
         const res = await doFetch(
           `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent(badSubWhere)}`,
@@ -994,14 +986,7 @@ export const tables = {
       });
       assert.equal(postHiddenOrderByExpr.status, 400);
 
-      // 10. Server-side `IN (SELECT ...)` subquery on `projects` works + `clientWhere: false` locks shape `where`
-      //     while still allowing on-demand `subset__where` against the canonical shape!
-      const projectsClientWhereRejected = await doFetch(
-        `/v1/shape?table=projects&offset=-1&where=${encodeURIComponent("name = 'Core'")}`,
-        { headers: { authorization: "Bearer tok_alice" } }
-      );
-      assert.equal(projectsClientWhereRejected.status, 400);
-
+      // 10. Server-side `IN (SELECT ...)` subquery on `projects` works + on-demand `subset__where` works!
       const aliceProjectsRes = await doFetch("/v1/shape?table=projects&offset=-1", {
         headers: { authorization: "Bearer tok_alice" },
       });
