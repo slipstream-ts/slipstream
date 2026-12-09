@@ -41,6 +41,7 @@ const unicodeRel: RelationInfo = {
   ],
 };
 
+const mediumRel: RelationInfo = { ...todosRel, oid: 4104, table: "medium" };
 const bigRel: RelationInfo = { ...todosRel, oid: 4103, table: "big" };
 
 interface RawResponse {
@@ -141,10 +142,18 @@ describe("node:http direct dispatch (PR #10 review)", () => {
               rows: [{ id: "1", 名前: "太郎", café: "noir", "emoji_😀": "x" }],
             };
           }
+          if (def.table === "medium") {
+            const rows: Record<string, string>[] = [];
+            for (let i = 0; i < 2500; i++) {
+              rows.push({ id: String(i), title: `row-${"x".repeat(120)}-${i}` });
+            }
+            return { relation: mediumRel, lsn: 100n, rows };
+          }
           if (def.table === "big") {
+            // > 1 MiB serialized JSON so it takes the byte-budgeted streaming gzip path
             const rows: Record<string, string>[] = [];
             for (let i = 0; i < 4000; i++) {
-              rows.push({ id: String(i), title: `row-${"x".repeat(120)}-${i}` });
+              rows.push({ id: String(i), title: `row-${"x".repeat(300)}-${i}` });
             }
             return { relation: bigRel, lsn: 100n, rows };
           }
@@ -329,5 +338,28 @@ describe("node:http direct dispatch (PR #10 review)", () => {
     assert.match(new TextDecoder().decode(first.value), /data: custom-event/);
     ac.abort();
     reader.releaseLock();
+  });
+
+  it("compresses medium (>512 rows, <=1 MiB) chunks with one-shot gzip and Content-Length", async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/shape?table=medium&offset=-1`, {
+      headers: { "accept-encoding": "gzip" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-encoding"), "gzip");
+    assert.ok(
+      Number(res.headers.get("content-length") ?? "0") > 0,
+      "medium gzip payload should include Content-Length from one-shot threadpool gzip"
+    );
+    assert.equal(((await res.json()) as unknown[]).length, 2500);
+  });
+
+  it("decodes percent-encoded params and subset__ query keys identically to full scans", async () => {
+    // %70arams[1] -> params[1], %73ubset__order_by / %73ubset__limit -> subset__order_by / subset__limit
+    const res = await fetch(
+      `http://127.0.0.1:${port}/v1/shape?table=todos&where=id%3D%241&%70arams%5B1%5D=1&%73ubset__order_by=id&%73ubset__limit=1&offset=-1`
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { data: unknown[] };
+    assert.equal(body.data.length, 1);
   });
 });

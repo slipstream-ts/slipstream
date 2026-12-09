@@ -28,6 +28,8 @@ import {
   createElectricCoreHandler,
   createElectricHttpHandler,
   PayloadTooLargeError,
+  rawJsonArrayExceedsChars,
+  yieldRawJsonArraySlices,
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
 
@@ -503,7 +505,7 @@ export async function startElectricServer(
         }
         case "raw-json-array": {
           const { rawItems, trailingJson } = plan.body;
-          if (rawItems.length <= 512) {
+          if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
             const text =
               rawItems.length === 0
                 ? trailingJson
@@ -549,7 +551,11 @@ export async function startElectricServer(
                 await reader.cancel().catch(() => {});
                 break;
               }
-              res.write(value);
+              const ok = await writeBackpressured(res, value);
+              if (!ok) {
+                await reader.cancel().catch(() => {});
+                break;
+              }
             }
           } finally {
             reader.releaseLock();
@@ -860,9 +866,12 @@ async function streamLargeRawJsonArray(
   }
   res.writeHead(status, headers);
 
-  const SLICE_BATCH = 256;
   if (useGzip) {
-    const gzip = zlib.createGzip({ level: 4 });
+    const gzip = zlib.createGzip({
+      level: 4,
+      chunkSize: 256 * 1024,
+      highWaterMark: 512 * 1024,
+    });
     gzip.on("error", () => {
       if (!res.destroyed) res.destroy();
     });
@@ -874,17 +883,11 @@ async function streamLargeRawJsonArray(
 
     let completed = true;
     try {
-      for (let offset = 0; offset < rawItems.length; offset += SLICE_BATCH) {
+      for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
         if (res.destroyed || gzip.destroyed) {
           completed = false;
           break;
         }
-        const end = Math.min(offset + SLICE_BATCH, rawItems.length);
-        const prefix = offset === 0 ? "[" : ",";
-        const isLast = end >= rawItems.length;
-        const suffix = isLast ? (trailingJson ? `,${trailingJson}]` : "]") : "";
-        const sliceStr =
-          prefix + rawItems.slice(offset, end).join(",") + suffix;
         const ok = await writeBackpressured(gzip, sliceStr);
         if (!ok) {
           completed = false;
@@ -914,13 +917,8 @@ async function streamLargeRawJsonArray(
     return;
   }
 
-  for (let offset = 0; offset < rawItems.length; offset += SLICE_BATCH) {
+  for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
     if (res.destroyed) return;
-    const end = Math.min(offset + SLICE_BATCH, rawItems.length);
-    const prefix = offset === 0 ? "[" : ",";
-    const isLast = end >= rawItems.length;
-    const suffix = isLast ? (trailingJson ? `,${trailingJson}]` : "]") : "";
-    const sliceStr = prefix + rawItems.slice(offset, end).join(",") + suffix;
     const ok = await writeBackpressured(res, sliceStr);
     if (!ok) {
       if (!res.destroyed) res.destroy();

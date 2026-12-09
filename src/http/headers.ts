@@ -56,14 +56,35 @@ export function computeNextLiveCursor(
 
 const NON_PRINTABLE_ASCII = /[^\x20-\x7e]/;
 const NON_PRINTABLE_ASCII_GLOBAL = /[^\x20-\x7e]/g;
+const MAX_ASCII_SAFE_JSON_CACHE = 512;
+const asciiSafeJsonCache = new Map<string, string>();
 
 /**
  * Escapes every character outside printable ASCII in a JSON text as `\uXXXX`
  * so that it can be sent as a header value (`node:http` and Web `Headers` throw
  * on code points above U+00FF, and proxies/CDNs/HTTP/2 disagree on raw >0x7f bytes).
  * `JSON.parse` on the client restores the original names.
+ *
+ * Results for normal-sized schema strings (`<= 16 KiB`) are memoized in a bounded
+ * FIFO map so repeated chunk responses for the same `ShapeInstance` pay `O(1)` lookup.
  */
 export function asciiSafeJson(json: string): string {
+  if (json.length <= 16_384) {
+    const cached = asciiSafeJsonCache.get(json);
+    if (cached !== undefined) return cached;
+    const safe = NON_PRINTABLE_ASCII.test(json)
+      ? json.replace(
+          NON_PRINTABLE_ASCII_GLOBAL,
+          (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")
+        )
+      : json;
+    if (asciiSafeJsonCache.size >= MAX_ASCII_SAFE_JSON_CACHE) {
+      const oldest = asciiSafeJsonCache.keys().next().value;
+      if (oldest !== undefined) asciiSafeJsonCache.delete(oldest);
+    }
+    asciiSafeJsonCache.set(json, safe);
+    return safe;
+  }
   if (!NON_PRINTABLE_ASCII.test(json)) return json;
   return json.replace(
     NON_PRINTABLE_ASCII_GLOBAL,

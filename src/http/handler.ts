@@ -104,6 +104,63 @@ export class PayloadTooLargeError extends Error {
 
 const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 
+/**
+ * Responses whose serialized JSON array stays at or below ~1 MiB (in UTF-16 code units)
+ * are joined once and compressed with one-shot async `zlib.gzip` on the libuv threadpool
+ * (preserving `Content-Length` and avoiding stream transform overhead on small/medium chunks).
+ * Larger payloads stream in ~128 KiB byte-budgeted slices so peak heap/RSS stays flat.
+ */
+export const DEFAULT_STREAMING_JSON_CHAR_THRESHOLD = 1024 * 1024;
+export const STREAMING_JSON_SLICE_TARGET_CHARS = 256 * 1024;
+
+export function rawJsonArrayExceedsChars(
+  rawItems: readonly string[],
+  trailingJson: string | null,
+  maxChars = DEFAULT_STREAMING_JSON_CHAR_THRESHOLD
+): boolean {
+  const len = rawItems.length;
+  if (len === 0) {
+    return (trailingJson ? trailingJson.length + 2 : 2) > maxChars;
+  }
+  let total = 2 + (len - 1) + (trailingJson ? 1 + trailingJson.length : 0);
+  if (total > maxChars) return true;
+  for (let i = 0; i < len; i++) {
+    total += rawItems[i]!.length;
+    if (total > maxChars) return true;
+  }
+  return false;
+}
+
+export function* yieldRawJsonArraySlices(
+  rawItems: readonly string[],
+  trailingJson: string | null,
+  targetSliceChars = STREAMING_JSON_SLICE_TARGET_CHARS
+): Generator<string, void, undefined> {
+  const len = rawItems.length;
+  if (len === 0) {
+    yield trailingJson ? `[${trailingJson}]` : "[]";
+    return;
+  }
+  let offset = 0;
+  while (offset < len) {
+    let sliceChars = rawItems[offset]!.length;
+    let end = offset + 1;
+    while (end < len && sliceChars < targetSliceChars) {
+      sliceChars += 1 + rawItems[end]!.length;
+      end++;
+    }
+    const prefix = offset === 0 ? "[" : ",";
+    const isLast = end >= len;
+    const suffix = isLast ? (trailingJson ? `,${trailingJson}]` : "]") : "";
+    const body =
+      end === offset + 1
+        ? rawItems[offset]!
+        : rawItems.slice(offset, end).join(",");
+    yield prefix + body + suffix;
+    offset = end;
+  }
+}
+
 const textEncoder = new TextEncoder();
 let monotonicEtagNonce = 1;
 
@@ -244,6 +301,48 @@ export function createElectricCoreHandler(
       ) {
         shape = byHandle;
       } else {
+        const requestedShapeKey = computeShapeKey(parsedReq.definition);
+        if (
+          byHandle &&
+          !byHandle.isInvalidated &&
+          byHandle.shapeKey === requestedShapeKey
+        ) {
+          shape = byHandle;
+        } else {
+          if (parsedReq.definition.where) {
+            try {
+              compileWhereClause(
+                parsedReq.definition.where,
+                parsedReq.definition.params
+              );
+            } catch (err) {
+              const msg =
+                err instanceof SqlSyntaxError || err instanceof Error
+                  ? err.message
+                  : "Invalid WHERE clause";
+              return validationErrorPlan("where", [msg], sendCacheHeaders);
+            }
+          }
+
+          let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
+          try {
+            const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+            replacementHandle = fresh.handle;
+          } catch (err) {
+            if (err instanceof ShapeValidationError) {
+              return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+            }
+          }
+          return mustRefetchPlan(replacementHandle, sendCacheHeaders);
+        }
+      }
+    } else {
+      const existingActive = shapeManager.getActiveShapeByDefinition(
+        parsedReq.definition
+      );
+      if (existingActive) {
+        shape = existingActive;
+      } else {
         if (parsedReq.definition.where) {
           try {
             compileWhereClause(
@@ -259,68 +358,33 @@ export function createElectricCoreHandler(
           }
         }
 
-        const requestedShapeKey = computeShapeKey(parsedReq.definition);
-        if (
-          byHandle &&
-          !byHandle.isInvalidated &&
-          byHandle.shapeKey === requestedShapeKey
-        ) {
-          shape = byHandle;
-        } else {
-          let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
-          try {
-            const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-            replacementHandle = fresh.handle;
-          } catch (err) {
-            if (err instanceof ShapeValidationError) {
-              return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
-            }
-          }
-          return mustRefetchPlan(replacementHandle, sendCacheHeaders);
-        }
-      }
-    } else {
-      if (parsedReq.definition.where) {
         try {
-          compileWhereClause(
-            parsedReq.definition.where,
-            parsedReq.definition.params
-          );
+          shape = await shapeManager.getOrCreateShape(parsedReq.definition);
         } catch (err) {
-          const msg =
-            err instanceof SqlSyntaxError || err instanceof Error
-              ? err.message
-              : "Invalid WHERE clause";
-          return validationErrorPlan("where", [msg], sendCacheHeaders);
+          if (err instanceof ShapeValidationError) {
+            return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+          }
+          if (err instanceof DbConfigurationError) {
+            return jsonErrorPlan(err.message, 400, sendCacheHeaders);
+          }
+          const message =
+            err instanceof Error ? err.message : "Failed to initialize shape";
+          // Only a missing table: Postgres words a missing column, type or function the same
+          // way, and those are problems with the where clause.
+          if (/\brelation\b.*\bdoes not exist/i.test(message)) {
+            return validationErrorPlan(
+              "table",
+              [
+                `Table "${parsedReq.definition.schema}"."${parsedReq.definition.table}" does not exist. If the table name contains capitals or special characters you must quote it.`,
+              ],
+              sendCacheHeaders
+            );
+          }
+          if (isTransientDatabaseError(err)) {
+            return transientDatabaseErrorPlan(sendCacheHeaders);
+          }
+          return jsonErrorPlan(message, 400, sendCacheHeaders);
         }
-      }
-
-      try {
-        shape = await shapeManager.getOrCreateShape(parsedReq.definition);
-      } catch (err) {
-        if (err instanceof ShapeValidationError) {
-          return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
-        }
-        if (err instanceof DbConfigurationError) {
-          return jsonErrorPlan(err.message, 400, sendCacheHeaders);
-        }
-        const message =
-          err instanceof Error ? err.message : "Failed to initialize shape";
-        // Only a missing table: Postgres words a missing column, type or function the same
-        // way, and those are problems with the where clause.
-        if (/\brelation\b.*\bdoes not exist/i.test(message)) {
-          return validationErrorPlan(
-            "table",
-            [
-              `Table "${parsedReq.definition.schema}"."${parsedReq.definition.table}" does not exist. If the table name contains capitals or special characters you must quote it.`,
-            ],
-            sendCacheHeaders
-          );
-        }
-        if (isTransientDatabaseError(err)) {
-          return transientDatabaseErrorPlan(sendCacheHeaders);
-        }
-        return jsonErrorPlan(message, 400, sendCacheHeaders);
       }
     }
 
@@ -683,7 +747,8 @@ function parseShapeRequest(
     liveSseParam !== "false" &&
     liveSseParam !== "0";
 
-  const subset = extractSubsetParams(method, sp, postBody);
+  const rawSearch = url.search;
+  const subset = extractSubsetParams(method, sp, rawSearch, postBody);
 
   if (liveSse && !live && !subset) {
     throw new ShapeValidationError(
@@ -693,8 +758,8 @@ function parseShapeRequest(
   }
 
   const where = sp.get("where") ?? undefined;
-  const baseParams = extractBaseShapeParams(sp);
-  if (Object.keys(baseParams).length > 0) {
+  const baseParams = extractBaseShapeParams(sp, rawSearch);
+  if (baseParams) {
     validateSequentialParams(baseParams, "params");
   }
 
@@ -741,7 +806,7 @@ function parseShapeRequest(
       schema,
       table,
       where,
-      params: Object.keys(baseParams).length > 0 ? baseParams : undefined,
+      params: baseParams,
       columns,
       replica,
     },
@@ -756,14 +821,20 @@ function parseShapeRequest(
   };
 }
 
-function extractBaseShapeParams(sp: URLSearchParams): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+function extractBaseShapeParams(
+  sp: URLSearchParams,
+  rawSearch: string
+): Record<string, unknown> | undefined {
+  if (!rawSearch.includes("params") && !rawSearch.includes("%")) {
+    return undefined;
+  }
+  let out: Record<string, unknown> | undefined;
   const rawJsonParams = sp.get("params");
   if (rawJsonParams) {
     try {
       const parsed = JSON.parse(rawJsonParams) as Record<string, unknown>;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        Object.assign(out, parsed);
+        out = { ...parsed };
       }
     } catch {
       throw new ShapeValidationError("params", "must be valid JSON object");
@@ -771,17 +842,18 @@ function extractBaseShapeParams(sp: URLSearchParams): Record<string, unknown> {
   }
 
   for (const [key, value] of sp.entries()) {
+    if (!key.startsWith("params")) continue;
     const bracketMatch = /^params\[([^\]]+)\]$/.exec(key);
     if (bracketMatch) {
-      out[bracketMatch[1]!] = value;
+      (out ??= {})[bracketMatch[1]!] = value;
       continue;
     }
     const dotMatch = /^params\.(.+)$/.exec(key);
     if (dotMatch) {
-      out[dotMatch[1]!] = value;
+      (out ??= {})[dotMatch[1]!] = value;
     }
   }
-  return out;
+  return out && Object.keys(out).length > 0 ? out : undefined;
 }
 
 const SUBSET_BODY_KEYS = new Set([
@@ -800,87 +872,102 @@ const SUBSET_BODY_KEYS = new Set([
 function extractSubsetParams(
   method: string,
   sp: URLSearchParams,
+  rawSearch: string,
   postBody: Record<string, unknown> | null
 ): SubsetParams | undefined {
-  let hasAnySubsetParam = method === "POST";
+  const mayHaveQuerySubset =
+    rawSearch.includes("subset__") || rawSearch.includes("%");
+  if (method !== "POST" && !postBody && !mayHaveQuerySubset) {
+    return undefined;
+  }
+
+  let hasQuerySubsetParam = false;
+  if (mayHaveQuerySubset) {
+    for (const key of sp.keys()) {
+      if (key.startsWith("subset__")) {
+        hasQuerySubsetParam = true;
+        break;
+      }
+    }
+  }
+  if (method !== "POST" && !postBody && !hasQuerySubsetParam) {
+    return undefined;
+  }
+
+  let hasAnySubsetParam = method === "POST" || hasQuerySubsetParam;
   const subset: SubsetParams = {};
-
-  // 1. Check `subset__*` query parameters
-  for (const key of sp.keys()) {
-    if (key.startsWith("subset__")) {
-      hasAnySubsetParam = true;
-      break;
-    }
-  }
-
-  if (sp.has("subset__where")) {
-    subset.where = sp.get("subset__where")!;
-  }
-  if (sp.has("subset__order_by")) {
-    subset.orderBy = sp.get("subset__order_by")!;
-  }
-  if (sp.has("subset__limit")) {
-    const raw = sp.get("subset__limit")!;
-    const n = Number(raw);
-    if (!Number.isFinite(n) || raw.trim() === "") {
-      throw new ShapeValidationError("subset.limit", "must be an integer");
-    }
-    subset.limit = n;
-  }
-  if (sp.has("subset__offset")) {
-    const raw = sp.get("subset__offset")!;
-    const n = Number(raw);
-    if (!Number.isFinite(n) || raw.trim() === "") {
-      throw new ShapeValidationError("subset.offset", "must be an integer");
-    }
-    subset.offset = n;
-  }
-  if (sp.has("subset__where_expr")) {
-    try {
-      subset.whereExpr = JSON.parse(
-        sp.get("subset__where_expr")!
-      ) as SerializedExpression;
-    } catch {
-      throw new ShapeValidationError(
-        "subset.where_expr",
-        "must be valid JSON"
-      );
-    }
-  }
-  if (sp.has("subset__order_by_expr")) {
-    try {
-      subset.orderByExpr = JSON.parse(
-        sp.get("subset__order_by_expr")!
-      ) as SerializedOrderByClause[];
-    } catch {
-      throw new ShapeValidationError(
-        "subset.order_by_expr",
-        "must be valid JSON"
-      );
-    }
-  }
-
   const subsetParamsObj: Record<string, unknown> = {};
-  if (sp.has("subset__params")) {
-    try {
-      const parsed = JSON.parse(sp.get("subset__params")!);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+
+  if (hasQuerySubsetParam) {
+    if (sp.has("subset__where")) {
+      subset.where = sp.get("subset__where")!;
+    }
+    if (sp.has("subset__order_by")) {
+      subset.orderBy = sp.get("subset__order_by")!;
+    }
+    if (sp.has("subset__limit")) {
+      const raw = sp.get("subset__limit")!;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || raw.trim() === "") {
+        throw new ShapeValidationError("subset.limit", "must be an integer");
+      }
+      subset.limit = n;
+    }
+    if (sp.has("subset__offset")) {
+      const raw = sp.get("subset__offset")!;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || raw.trim() === "") {
+        throw new ShapeValidationError("subset.offset", "must be an integer");
+      }
+      subset.offset = n;
+    }
+    if (sp.has("subset__where_expr")) {
+      try {
+        subset.whereExpr = JSON.parse(
+          sp.get("subset__where_expr")!
+        ) as SerializedExpression;
+      } catch {
         throw new ShapeValidationError(
-          "subset.params",
-          "must be a JSON map of parameter indices"
+          "subset.where_expr",
+          "must be valid JSON"
         );
       }
-      Object.assign(subsetParamsObj, parsed);
-    } catch (err) {
-      if (err instanceof ShapeValidationError) throw err;
-      throw new ShapeValidationError("subset.params", "must be valid JSON");
     }
-  }
-  for (const [key, value] of sp.entries()) {
-    const m = /^subset__params(?:\[([^\]]+)\]|\.(.+))$/.exec(key);
-    if (m) {
-      const paramKey = (m[1] ?? m[2])!;
-      subsetParamsObj[paramKey] = value;
+    if (sp.has("subset__order_by_expr")) {
+      try {
+        subset.orderByExpr = JSON.parse(
+          sp.get("subset__order_by_expr")!
+        ) as SerializedOrderByClause[];
+      } catch {
+        throw new ShapeValidationError(
+          "subset.order_by_expr",
+          "must be valid JSON"
+        );
+      }
+    }
+
+    if (sp.has("subset__params")) {
+      try {
+        const parsed = JSON.parse(sp.get("subset__params")!);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new ShapeValidationError(
+            "subset.params",
+            "must be a JSON map of parameter indices"
+          );
+        }
+        Object.assign(subsetParamsObj, parsed);
+      } catch (err) {
+        if (err instanceof ShapeValidationError) throw err;
+        throw new ShapeValidationError("subset.params", "must be valid JSON");
+      }
+    }
+    for (const [key, value] of sp.entries()) {
+      if (!key.startsWith("subset__params")) continue;
+      const m = /^subset__params(?:\[([^\]]+)\]|\.(.+))$/.exec(key);
+      if (m) {
+        const paramKey = (m[1] ?? m[2])!;
+        subsetParamsObj[paramKey] = value;
+      }
     }
   }
 
@@ -1259,7 +1346,7 @@ function handleDeleteShapePlan(
         rawTable,
         sp.get("schema") ?? undefined
       );
-      const params = extractBaseShapeParams(sp);
+      const params = extractBaseShapeParams(sp, url.search);
       const columns = sp.has("columns")
         ? parseColumnsParameter(sp.get("columns")!)
         : undefined;
@@ -1267,7 +1354,7 @@ function handleDeleteShapePlan(
         schema,
         table,
         where: sp.get("where") ?? undefined,
-        params: Object.keys(params).length > 0 ? params : undefined,
+        params,
         columns,
         replica: sp.get("replica") === "full" ? "full" : "default",
       };
@@ -1456,7 +1543,7 @@ function planToWebResponse(plan: ElectricResponsePlan): Response {
           headers: plan.headers,
         });
       }
-      if (rawItems.length <= 512) {
+      if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
         const joined = rawItems.join(",");
         const body = trailingJson
           ? `[${joined},${trailingJson}]`
@@ -1466,36 +1553,15 @@ function planToWebResponse(plan: ElectricResponsePlan): Response {
           headers: plan.headers,
         });
       }
-      const SLICE_BATCH = 256;
-      let offset = 0;
+      const iter = yieldRawJsonArraySlices(rawItems, trailingJson);
       const stream = new ReadableStream<Uint8Array>({
         pull(controller) {
-          if (offset === 0) {
-            const end = Math.min(SLICE_BATCH, rawItems.length);
-            const firstSlice = "[" + rawItems.slice(0, end).join(",");
-            offset = end;
-            if (offset >= rawItems.length) {
-              const suffix = trailingJson ? `,${trailingJson}]` : "]";
-              controller.enqueue(textEncoder.encode(firstSlice + suffix));
-              controller.close();
-            } else {
-              controller.enqueue(textEncoder.encode(firstSlice));
-            }
+          const next = iter.next();
+          if (next.done) {
+            controller.close();
             return;
           }
-
-          if (offset < rawItems.length) {
-            const end = Math.min(offset + SLICE_BATCH, rawItems.length);
-            const sliceStr = "," + rawItems.slice(offset, end).join(",");
-            offset = end;
-            if (offset >= rawItems.length) {
-              const suffix = trailingJson ? `,${trailingJson}]` : "]";
-              controller.enqueue(textEncoder.encode(sliceStr + suffix));
-              controller.close();
-            } else {
-              controller.enqueue(textEncoder.encode(sliceStr));
-            }
-          }
+          controller.enqueue(textEncoder.encode(next.value));
         },
       });
       return new Response(stream, {
