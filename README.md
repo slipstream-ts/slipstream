@@ -66,40 +66,59 @@ With `electric-ts`, you can skip the extra server and drop an optional **`electr
 - **`ELECTRIC_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
 - **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `ELECTRIC_SECRET` or `onDelete` allows them.
 
-### 1. Server: `electric.auth.ts` (e.g. with Clerk)
+### 1. Server: Declarative Table Policies in `electric.auth.ts`
 
-Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-auth`, etc.) and export `defineAuth(...)`:
+Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-auth`, etc.) and declare fail-closed per-table policies with `defineAuth({ authenticate, tables })`:
 
 ```ts
 // electric.auth.ts
 import { verifyToken } from "@clerk/backend";
 import { defineAuth } from "./src/index.ts";
 
-export default defineAuth(async ({ request, shape }) => {
-  const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-  if (!token) return Response.json({ error: "Missing token" }, { status: 401 });
+export default defineAuth({
+  // 1. Verify identity once per request (returning null/false -> 401 Unauthorized)
+  async authenticate(request) {
+    const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+    if (!token) return null;
 
-  const session = await verifyToken(token, {
-    secretKey: process.env.CLERK_SECRET_KEY!,
-  }).catch(() => null);
-  if (!session?.sub) return Response.json({ error: "Invalid token" }, { status: 401 });
+    const s = await verifyToken(token, {
+      secretKey: process.env.CLERK_SECRET_KEY!,
+    }).catch(() => null);
+    return s?.sub ? { userId: s.sub, orgIds: s.orgs ?? [] } : null;
+  },
 
-  if (shape.table === "todos") {
-    return {
-      // Appends `(client_where) AND (user_id = $N)` and shifts $1..$n automatically
-      andWhere: { sql: "user_id = $1", params: [session.sub] },
-      // Optional: restrict visible columns (PK columns are always preserved)
-      columns: ["id", "user_id", "title", "done"],
-    };
-  }
+  // 2. Fail-closed table map ("todos" -> "public"."todos", or "schema.table").
+  //    Any table not listed here is automatically 403 Forbidden (both directly and in subqueries).
+  tables: {
+    todos: {
+      // Object shorthand: scalars/1-item arrays -> `= $N` (O(1) WAL hash routing),
+      // multi-item arrays -> `= ANY($N)`, null -> `IS NULL`
+      where: (user) => ({ user_id: user.userId, deleted_at: null }),
 
-  return Response.json({ error: "Forbidden table" }, { status: 403 });
+      // Optional column ceiling: intersects narrower client `columns` AND blocks client
+      // `where`, subqueries, or `subset__*` from probing or sorting on unexposed columns
+      columns: ["id", "project_id", "title", "done"],
+    },
+
+    projects: {
+      // Or pass full SQL `{ sql, params }` (or a static SQL string) when you need `OR`, `>`, etc.
+      where: (user) => ({
+        sql: "org_id = ANY($1) OR is_public = true",
+        params: [user.orgIds],
+      }),
+      columns: ["id", "org_id", "name"],
+    },
+
+    announcements: {
+      public: true, // Skips `authenticate` and defaults `Cache-Control: public`
+    },
+  },
 });
 ```
 
-### 2. Client: Connect `@electric-sql/client` Directly
+### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
 
-Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL with a dynamic `Authorization` header:
+Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
 
 ```ts
 import { ShapeStream } from "@electric-sql/client";
@@ -108,8 +127,9 @@ const stream = new ShapeStream({
   url: "https://your-electric-ts.up.railway.app/v1/shape",
   params: {
     table: "todos",
-    where: "done = $1",   // Optional client filter — safely ANDed with auth's `andWhere`
-    params: { "1": "false" },
+    // `todos` policy scopes `todos`, and `projects` policy automatically scopes `SELECT id FROM projects`!
+    where: "done = $1 AND project_id IN (SELECT id FROM projects WHERE name = $2)",
+    params: { "1": "false", "2": "Core" },
   },
   headers: {
     Authorization: async () => `Bearer ${await window.Clerk.session.getToken()}`,
@@ -117,18 +137,18 @@ const stream = new ShapeStream({
 });
 ```
 
-### 3. Auth Return Values & Lifecycle Hooks
+> **Performance tip — avoid shape proliferation:** Every distinct `(table, where, params)` tuple creates its own server-side shape (with its own initial Postgres snapshot and SQLite log). Scope shapes at coarse, stable boundaries (e.g. per user, org, workspace, or project) and do ephemeral UI filtering like live search-box typing in memory on the client (or via one-off `subset__*` queries) rather than creating a new shape on every keystroke.
 
-Your `shape(ctx)` function receives `{ request, url, method, shape, subset, hasValidSecret }` and can return:
-- **`Response`** — custom HTTP response (e.g. `401` / `403` / `429`), with CORS headers added automatically if omitted.
-- **`false`** — shorthand for `403 Forbidden`.
-- **`void` / `true`** — allow the client's requested shape unchanged.
-- **`{ schema?, table?, where?, params?, andWhere?, columns?, replica?, cache?, headers? }`** — rewrite or scope the shape before `ShapeManager` resolves it:
-  - Use **`andWhere: { sql, params }`** to enforce a tenant filter while still letting the client pass its own `where` filter.
-  - Use **`where` + `params`** to ignore and replace any client-supplied `where` clause completely.
-  - Use **`cache: "public"`** for public/shared tables to emit upstream Electric's CDN-friendly `Cache-Control: public, max-age=..., stale-while-revalidate=...` headers (defaults to `"private"`).
+### 3. Table Policy Options & Low-Level Hook Escape Hatch
 
-Need custom HTTP routes (e.g. webhooks) or custom `DELETE /v1/shape` auth? Pass a config object to `defineAuth`:
+Each entry in `tables` supports:
+- **`public: true`** — allows unauthenticated reads (defaults `Cache-Control: public` when static; automatically downgrades to `private` if filtered via a subquery on a private table).
+- **`allow: boolean | (user, ctx) => boolean | Response`** — extra role/entitlement gate (e.g. `allow: (u) => u.isAdmin`).
+- **`where: record | sql | { sql, params } | (user, ctx) => ...`** — row-level policy `AND`ed onto every direct request or `IN (SELECT ...)` subquery touching that table (`undefined` values fail closed with `403`).
+- **`columns: string[]`** — column allowlist ceiling for projection, `where`, subquery `SELECT`/`WHERE`, `subset__where`, and `subset__order_by`.
+- **`cache: "private" | "public"`**, **`replica: "default" | "full"`**, **`headers: record | (user, ctx) => record`**.
+
+Need custom HTTP routes (e.g. webhooks), `DELETE /v1/shape` authorization, or a dynamic low-level `shape(ctx)` hook?
 
 ```ts
 export default defineAuth({
@@ -137,12 +157,13 @@ export default defineAuth({
       return Response.json({ ok: true });
     }
   },
-  async shape({ request, shape }) {
-    // ...authorize & scope GET / POST /v1/shape
-  },
-  async onDelete({ request, handle, shape, hasValidSecret }) {
+  async onDelete({ hasValidSecret }) {
     return hasValidSecret; // Return true to allow DELETE /v1/shape, false for 403
   },
+  // You can combine `onRequest` / `onDelete` with `authenticate` + `tables`,
+  // or pass a low-level `shape({ request, shape, subset })` transform hook instead.
+  authenticate: async (request) => /* ... */,
+  tables: { /* ... */ },
 });
 ```
 
