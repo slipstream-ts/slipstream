@@ -844,11 +844,11 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     }
   });
 
-  it("integrates with defineAuth (query, onRequest, corsOrigin) and fails closed symmetrically across /v1/shape and /v1/query", async () => {
+  it("integrates with defineAuth (tables, shape, query, onRequest, corsOrigin) and fails closed symmetrically across /v1/shape and /v1/query", async () => {
     const { snapshotProvider } = createInMemoryTables();
 
-    // 1. `defineAuth({ tables })` without `query` must fail closed (403) on `/v1/query`
-    const tableOnlyServer = await startElectricServer({
+    // 1a. `defineAuth({ tables })` enforces table allowlist + RLS symmetrically across `/v1/shape` and `/v1/query`
+    const tablePolicyServer = await startElectricServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
@@ -860,16 +860,51 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     });
     try {
       const shapeRes = await fetch(
-        `${tableOnlyServer.url}/v1/shape?table=users&offset=-1`
+        `${tablePolicyServer.url}/v1/shape?table=users&offset=-1`
+      );
+      assert.equal(shapeRes.status, 200);
+
+      const allowedQueryRes = await fetch(
+        `${tablePolicyServer.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM users ORDER BY id")}&format=rows`
+      );
+      assert.equal(allowedQueryRes.status, 200);
+      const allowedRows = (await allowedQueryRes.json()) as {
+        rows: Array<{ id: number; org_id: number; name: string }>;
+      };
+      assert.deepEqual(allowedRows.rows, [
+        { id: 1, org_id: 100, name: "Alice" },
+        { id: 2, org_id: 100, name: "Bob" },
+      ]);
+
+      const unlistedQueryRes = await fetch(
+        `${tablePolicyServer.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM tasks")}&format=rows`
+      );
+      assert.equal(unlistedQueryRes.status, 403);
+    } finally {
+      await tablePolicyServer.stop();
+    }
+
+    // 1b. Low-level `defineAuth({ shape })` without `tables` or `query` must fail closed (403) on `/v1/query`
+    const shapeOnlyServer = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      auth: defineAuth({
+        shape: () => true,
+      }),
+    });
+    try {
+      const shapeRes = await fetch(
+        `${shapeOnlyServer.url}/v1/shape?table=users&offset=-1`
       );
       assert.equal(shapeRes.status, 200);
 
       const bypassAttempt = await fetch(
-        `${tableOnlyServer.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM users")}&format=rows`
+        `${shapeOnlyServer.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM users")}&format=rows`
       );
       assert.equal(bypassAttempt.status, 403);
     } finally {
-      await tableOnlyServer.stop();
+      await shapeOnlyServer.stop();
     }
 
     // 2. `defineAuth({ query })` without `tables`/`shape` must fail closed (403) on `/v1/shape`
