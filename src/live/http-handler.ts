@@ -59,11 +59,32 @@ export interface ElectricLiveQueryDeleteAuthContext {
   readonly hasValidSecret: boolean;
 }
 
+export interface LiveQueryTableSecurityPolicy {
+  /**
+   * Optional ceiling of columns exposed to the client query (`SELECT "c1", "c2" ...`).
+   * Note: `where` is evaluated against the underlying physical table BEFORE projecting `columns`,
+   * so RLS policies can filter on hidden columns (such as `user_id` or `deleted_at`) without exposing them!
+   */
+  readonly columns?: readonly string[];
+  /** Optional server-enforced row predicate (`WHERE (...)`) for this physical table. */
+  readonly where?:
+    | string
+    | {
+        sql: string;
+        params?: LiveAuthParamsInput;
+      };
+}
+
 export interface ElectricLiveQueryAuthTransform {
   /** Replace or define the SQL `SELECT` query to execute (e.g. resolving `queryName` or overriding client SQL) */
   sql?: string;
   /** Positional `$1..$N` parameters (`[v1, v2]` or `{ "1": v1, "2": v2 }`) */
   params?: LiveAuthParamsInput;
+  /**
+   * Per-table RLS security-barrier policies (`"schema.table"` or `"table"` -> `{ columns, where }`).
+   * Automatically synthesized when using declarative `defineAuth({ authenticate, tables })`.
+   */
+  tablePolicies?: Readonly<Record<string, LiveQueryTableSecurityPolicy>>;
   /**
    * Safely scope any client `SELECT` query by rewriting every physical base-table scan
    * (across `FROM`, `JOIN`, subqueries, `UNION` branches, and CTE bodies) into a
@@ -139,6 +160,7 @@ let monotonicEtagNonce = 1;
 const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
   "sql",
   "params",
+  "tablePolicies",
   "andWhere",
   "principalId",
   "cache",
@@ -152,7 +174,7 @@ function constantTimeSecretEqual(a: string | null, b: string): boolean {
   return timingSafeEqual(da, db);
 }
 
-function invalidLiveQueryAuthTransformReason(value: unknown): string | null {
+export function invalidLiveQueryAuthTransformReason(value: unknown): string | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return `a ${value === null ? "null" : Array.isArray(value) ? "Array" : typeof value}`;
   }
@@ -296,15 +318,82 @@ function highestPostgresParam(sql: string): number {
 }
 
 /**
- * Rewrites every physical base-table `RangeVar` in `sql` into an RLS-style
- * security-barrier subquery `(SELECT * FROM "schema"."table" WHERE (<shiftedExtra>)) AS "alias"`
- * so client projections (`SELECT 100 AS org_id`), `LEFT JOIN`s, subqueries, and CTEs
- * can NEVER bypass or spoof the server's tenant predicate!
+ * Schema-qualifies any unqualified physical `RangeVar` inside a server-authored `where` / `andWhere`
+ * predicate (`FROM featured_projects` -> `FROM "public"."featured_projects"`) so a malicious client
+ * query can NEVER shadow a policy subquery table using `WITH featured_projects AS (...)`!
  */
-function rewriteBaseTablesWithAuthPredicate(
+function schemaQualifyPredicatePhysicalTables(
+  predicateSql: string,
+  defaultSchema: string
+): { readonly sql: string; readonly physicalTableCount: number } {
+  const prefix = "SELECT 1 WHERE ";
+  const wrapped = `${prefix}${predicateSql}`;
+  const parsedPred = parseLiveSelectSync(wrapped, defaultSchema);
+  const unqualified = parsedPred.physicalRangeVars.filter(
+    (rv) => !rv.schemaname && typeof rv.location === "number" && rv.location >= 0
+  );
+  if (unqualified.length === 0) {
+    return {
+      sql: predicateSql,
+      physicalTableCount: parsedPred.physicalRangeVars.length,
+    };
+  }
+
+  const prefixBytes = Buffer.byteLength(prefix, "utf8");
+  const wrappedBuf = Buffer.from(wrapped, "utf8");
+  const predBuf = Buffer.from(predicateSql, "utf8");
+  const tokens = (scanSync(wrapped).tokens ?? []).filter(
+    (t) => t.tokenName !== "C_COMMENT" && t.tokenName !== "SQL_COMMENT"
+  );
+  const idxByStart = new Map<number, number>();
+  tokens.forEach((t, idx) => idxByStart.set(t.start, idx));
+
+  const insertOffsets: number[] = [];
+  for (const rv of unqualified) {
+    let idx = idxByStart.get(rv.location!);
+    if (idx === undefined) continue;
+    const text = wrappedBuf
+      .subarray(tokens[idx]!.start, tokens[idx]!.end)
+      .toString("utf8");
+    if (text.toLowerCase() === "only" && idx + 1 < tokens.length) {
+      idx++;
+    }
+    const relByteOffset = tokens[idx]!.start - prefixBytes;
+    if (relByteOffset >= 0 && relByteOffset <= predBuf.length) {
+      insertOffsets.push(relByteOffset);
+    }
+  }
+
+  insertOffsets.sort((a, b) => a - b);
+  const schemaPrefix = `${quotePgIdent(defaultSchema)}.`;
+  const pieces: string[] = [];
+  let cursor = 0;
+  for (const off of insertOffsets) {
+    pieces.push(predBuf.subarray(cursor, off).toString("utf8"));
+    pieces.push(schemaPrefix);
+    cursor = off;
+  }
+  pieces.push(predBuf.subarray(cursor).toString("utf8"));
+
+  return {
+    sql: pieces.join(""),
+    physicalTableCount: parsedPred.physicalRangeVars.length,
+  };
+}
+
+/**
+ * Rewrites every physical base-table `RangeVar` in `sql` into an RLS-style
+ * security-barrier subquery `(SELECT <cols|*> FROM "schema"."table" [WHERE (<shiftedExtra>)]) AS "alias"`
+ * so client projections (`SELECT 100 AS org_id`), excluded-column probes, `LEFT JOIN`s,
+ * subqueries, and CTEs can NEVER bypass or spoof the server's per-table policies!
+ */
+function rewriteBaseTablesWithResolvedBarriers(
   sql: string,
   physicalRangeVars: readonly RangeVar[],
-  shiftedExtra: string,
+  resolveBarrierForTable: (
+    schema: string,
+    table: string
+  ) => { readonly projSql: string; readonly shiftedWhere?: string },
   defaultSchema: string
 ): string {
   if (physicalRangeVars.length === 0) {
@@ -419,7 +508,11 @@ function rewriteBaseTablesWithAuthPredicate(
         ? ` (${extractStringList(rv.alias.colnames).map(quotePgIdent).join(", ")})`
         : "";
 
-    const replacement = `(SELECT * FROM ${onlyPrefix}${quotePgIdent(schema)}.${quotePgIdent(table)} WHERE (${shiftedExtra}\n)) AS ${quotePgIdent(effectiveAlias)}${colAliases}`;
+    const barrier = resolveBarrierForTable(schema, table);
+    const whereClause = barrier.shiftedWhere
+      ? ` WHERE (${barrier.shiftedWhere}\n)`
+      : "";
+    const replacement = `(SELECT ${barrier.projSql} FROM ${onlyPrefix}${quotePgIdent(schema)}.${quotePgIdent(table)}${whereClause}) AS ${quotePgIdent(effectiveAlias)}${colAliases}`;
     edits.push({ start: spanStart, end: spanEnd, replacement });
   }
 
@@ -442,12 +535,13 @@ function rewriteBaseTablesWithAuthPredicate(
 }
 
 /**
- * Post-rewrite structural AST invariant: verifies that 100% of physical base-table
- * `RangeVar`s in the rewritten `SelectStmt` sit inside single-table `SELECT * FROM tbl WHERE ...`
- * barrier subqueries.
+ * Post-rewrite structural AST invariant: verifies that 100% of client physical base-table
+ * `RangeVar`s in the rewritten `SelectStmt` sit inside single-table barrier subqueries.
  */
 function assertAllBaseTablesInsideAuthBarrier(
   stmt: SelectStmt,
+  defaultSchema = "public",
+  unfilteredAllowedTables: ReadonlySet<string> = new Set(),
   visibleCtes: ReadonlySet<string> = new Set(),
   isBarrierSubselect = false
 ): void {
@@ -460,15 +554,37 @@ function assertAllBaseTablesInsideAuthBarrier(
       const cteName = cte.ctename ?? "";
       if (isRecursive && cteName) nextCtes.add(cteName.toLowerCase());
       if (cte.ctequery && "SelectStmt" in cte.ctequery && cte.ctequery.SelectStmt) {
-        assertAllBaseTablesInsideAuthBarrier(cte.ctequery.SelectStmt, nextCtes, false);
+        assertAllBaseTablesInsideAuthBarrier(
+          cte.ctequery.SelectStmt,
+          defaultSchema,
+          unfilteredAllowedTables,
+          nextCtes,
+          false
+        );
       }
       if (cteName) nextCtes.add(cteName.toLowerCase());
     }
   }
 
   if (stmt.op && stmt.op !== "SETOP_NONE") {
-    if (stmt.larg) assertAllBaseTablesInsideAuthBarrier(stmt.larg, nextCtes, false);
-    if (stmt.rarg) assertAllBaseTablesInsideAuthBarrier(stmt.rarg, nextCtes, false);
+    if (stmt.larg) {
+      assertAllBaseTablesInsideAuthBarrier(
+        stmt.larg,
+        defaultSchema,
+        unfilteredAllowedTables,
+        nextCtes,
+        false
+      );
+    }
+    if (stmt.rarg) {
+      assertAllBaseTablesInsideAuthBarrier(
+        stmt.rarg,
+        defaultSchema,
+        unfilteredAllowedTables,
+        nextCtes,
+        false
+      );
+    }
     return;
   }
 
@@ -495,12 +611,22 @@ function assertAllBaseTablesInsideAuthBarrier(
       const sub = node.RangeSubselect.subquery;
       if (sub && "SelectStmt" in sub && sub.SelectStmt) {
         const s = sub.SelectStmt;
+        let innerTableKey = "";
+        if (s.fromClause?.length === 1 && "RangeVar" in s.fromClause[0]! && s.fromClause[0]!.RangeVar) {
+          const innerRv = s.fromClause[0]!.RangeVar;
+          innerTableKey = `${innerRv.schemaname || defaultSchema}.${innerRv.relname ?? ""}`;
+        }
         const looksLikeBarrier =
-          Boolean(s.whereClause) &&
-          s.fromClause?.length === 1 &&
-          "RangeVar" in s.fromClause[0]! &&
+          innerTableKey.length > 0 &&
+          (Boolean(s.whereClause) || unfilteredAllowedTables.has(innerTableKey)) &&
           (!s.op || s.op === "SETOP_NONE");
-        assertAllBaseTablesInsideAuthBarrier(s, nextCtes, looksLikeBarrier);
+        assertAllBaseTablesInsideAuthBarrier(
+          s,
+          defaultSchema,
+          unfilteredAllowedTables,
+          nextCtes,
+          looksLikeBarrier
+        );
       }
     }
   };
@@ -516,7 +642,13 @@ function assertAllBaseTablesInsideAuthBarrier(
       const sl = rec.SubLink as { testexpr?: unknown; subselect?: { SelectStmt?: SelectStmt } };
       checkExpr(sl.testexpr);
       if (sl.subselect?.SelectStmt) {
-        assertAllBaseTablesInsideAuthBarrier(sl.subselect.SelectStmt, nextCtes, false);
+        assertAllBaseTablesInsideAuthBarrier(
+          sl.subselect.SelectStmt,
+          defaultSchema,
+          unfilteredAllowedTables,
+          nextCtes,
+          false
+        );
       }
       return;
     }
@@ -524,10 +656,18 @@ function assertAllBaseTablesInsideAuthBarrier(
   };
 
   for (const fi of stmt.fromClause ?? []) {
-    checkFrom(fi, isBarrierSubselect && (stmt.fromClause?.length ?? 0) === 1 && Boolean(stmt.whereClause));
+    let allowHere = false;
+    if (isBarrierSubselect && (stmt.fromClause?.length ?? 0) === 1 && "RangeVar" in fi && fi.RangeVar) {
+      const tKey = `${fi.RangeVar.schemaname || defaultSchema}.${fi.RangeVar.relname ?? ""}`;
+      allowHere = Boolean(stmt.whereClause) || unfilteredAllowedTables.has(tKey);
+    }
+    checkFrom(fi, allowHere);
   }
   checkExpr(stmt.targetList);
-  checkExpr(stmt.whereClause);
+  // Inside a server-constructed barrier subselect, `stmt.whereClause` is the server's own trusted RLS predicate
+  if (!isBarrierSubselect) {
+    checkExpr(stmt.whereClause);
+  }
   checkExpr(stmt.groupClause);
   checkExpr(stmt.havingClause);
   checkExpr(stmt.windowClause);
@@ -538,8 +678,8 @@ function assertAllBaseTablesInsideAuthBarrier(
 }
 
 /**
- * Applies an `ElectricLiveQueryAuthTransform` (`sql`, `params`, `andWhere`) safely
- * after validating both SQL fragments through PostgreSQL's C parser (`libpg-query`).
+ * Applies an `ElectricLiveQueryAuthTransform` (`sql`, `params`, `tablePolicies`, `andWhere`) safely
+ * after validating SQL fragments through PostgreSQL's C parser (`libpg-query`).
  */
 export function applyLiveQueryAuthTransform(
   baseSql: string,
@@ -564,18 +704,127 @@ export function applyLiveQueryAuthTransform(
   }
 
   // Validate base query AST first so multi-statement or comment injection cannot escape parens
-  const parsedBase = parseLiveSelectSync(sql, defaultSchema);
+  let parsedBase = parseLiveSelectSync(sql, defaultSchema);
 
-  if (transform.andWhere !== undefined) {
+  if (transform.tablePolicies !== undefined || transform.andWhere !== undefined) {
     // Reject client queries that reference `$N` beyond `params.length` so clients
-    // cannot probe parameters appended by `andWhere`!
+    // cannot probe parameters appended by `tablePolicies` or `andWhere`!
     const highestBaseParam = highestPostgresParam(sql);
     if (highestBaseParam > params.length) {
       throw new LiveSqlValidationError(
         `there is no parameter $${highestBaseParam}`
       );
     }
+  }
 
+  if (
+    transform.tablePolicies !== undefined &&
+    parsedBase.physicalRangeVars.length > 0
+  ) {
+    const policiesRecord = transform.tablePolicies;
+    const resolvedByTableKey = new Map<
+      string,
+      {
+        projSql: string;
+        shiftedWhere?: string;
+        predPhysicalTableCount: number;
+      }
+    >();
+    const unfilteredAllowedTables = new Set<string>();
+    const nextParams = [...params];
+
+    for (const rv of parsedBase.physicalRangeVars) {
+      const schema = rv.schemaname || defaultSchema;
+      const table = rv.relname ?? "";
+      const tKey = `${schema}.${table}`;
+      if (resolvedByTableKey.has(tKey)) continue;
+
+      const tp =
+        policiesRecord[tKey] ??
+        (schema === defaultSchema ? policiesRecord[table] : undefined);
+      if (!tp) {
+        throw new LiveSqlValidationError(
+          `Table "${tKey}" is not permitted by tablePolicies`
+        );
+      }
+
+      const uniqueCols =
+        tp.columns && tp.columns.length > 0
+          ? [...new Set(tp.columns)]
+          : undefined;
+      const projSql = uniqueCols
+        ? uniqueCols.map(quotePgIdent).join(", ")
+        : "*";
+
+      const extraRaw =
+        tp.where === undefined
+          ? ""
+          : typeof tp.where === "string"
+            ? tp.where.trim()
+            : tp.where.sql.trim();
+      const extraParams =
+        tp.where === undefined || typeof tp.where === "string"
+          ? []
+          : normalizeLiveAuthParams(tp.where.params);
+
+      let shiftedWhere: string | undefined;
+      let predPhysicalTableCount = 0;
+
+      if (extraRaw.length > 0) {
+        const highestExtraParam = highestPostgresParam(extraRaw);
+        if (highestExtraParam > extraParams.length) {
+          throw new LiveSqlValidationError(
+            `Table policy predicate for "${tKey}" references $${highestExtraParam} but only ${extraParams.length} parameter(s) were supplied`
+          );
+        }
+        const qualifiedPred = schemaQualifyPredicatePhysicalTables(
+          extraRaw,
+          defaultSchema
+        );
+        shiftedWhere = shiftPostgresParams(qualifiedPred.sql, nextParams.length);
+        nextParams.push(...extraParams);
+        predPhysicalTableCount = qualifiedPred.physicalTableCount;
+      } else {
+        unfilteredAllowedTables.add(tKey);
+      }
+
+      resolvedByTableKey.set(tKey, {
+        projSql,
+        shiftedWhere,
+        predPhysicalTableCount,
+      });
+    }
+
+    let expectedPhysicalCount = 0;
+    for (const rv of parsedBase.physicalRangeVars) {
+      const tKey = `${rv.schemaname || defaultSchema}.${rv.relname ?? ""}`;
+      const info = resolvedByTableKey.get(tKey)!;
+      expectedPhysicalCount += 1 + info.predPhysicalTableCount;
+    }
+
+    sql = rewriteBaseTablesWithResolvedBarriers(
+      sql,
+      parsedBase.physicalRangeVars,
+      (schema, table) => resolvedByTableKey.get(`${schema}.${table}`)!,
+      defaultSchema
+    );
+    params = nextParams;
+
+    const reparsed = parseLiveSelectSync(sql, defaultSchema);
+    if (reparsed.physicalRangeVars.length !== expectedPhysicalCount) {
+      throw new LiveSqlValidationError(
+        "Unexpected base table count after applying tablePolicies"
+      );
+    }
+    assertAllBaseTablesInsideAuthBarrier(
+      reparsed.stmt,
+      defaultSchema,
+      unfilteredAllowedTables
+    );
+    parsedBase = reparsed;
+  }
+
+  if (transform.andWhere !== undefined) {
     const extraRaw =
       typeof transform.andWhere === "string"
         ? transform.andWhere.trim()
@@ -586,23 +835,23 @@ export function applyLiveQueryAuthTransform(
         : normalizeLiveAuthParams(transform.andWhere.params);
 
     if (extraRaw.length > 0) {
-      // Validate predicate independently via Postgres parser (`SELECT 1 WHERE <extraRaw>`)
-      const parsedPred = parseLiveSelectSync(
-        `SELECT 1 WHERE ${extraRaw}`,
-        defaultSchema
-      );
+      // Validate predicate independently via Postgres parser & schema-qualify subquery tables against CTE shadowing
       const highestExtraParam = highestPostgresParam(extraRaw);
       if (highestExtraParam > extraParams.length) {
         throw new LiveSqlValidationError(
           `andWhere predicate references $${highestExtraParam} but only ${extraParams.length} parameter(s) were supplied`
         );
       }
+      const qualifiedPred = schemaQualifyPredicatePhysicalTables(
+        extraRaw,
+        defaultSchema
+      );
 
-      const shiftedExtra = shiftPostgresParams(extraRaw, params.length);
-      sql = rewriteBaseTablesWithAuthPredicate(
+      const shiftedExtra = shiftPostgresParams(qualifiedPred.sql, params.length);
+      sql = rewriteBaseTablesWithResolvedBarriers(
         sql,
         parsedBase.physicalRangeVars,
-        shiftedExtra,
+        () => ({ projSql: "*", shiftedWhere: shiftedExtra }),
         defaultSchema
       );
       params = [...params, ...extraParams];
@@ -610,15 +859,14 @@ export function applyLiveQueryAuthTransform(
       const reparsed = parseLiveSelectSync(sql, defaultSchema);
       if (
         reparsed.physicalRangeVars.length !==
-        parsedBase.physicalRangeVars.length + parsedPred.physicalRangeVars.length * parsedBase.physicalRangeVars.length
+        parsedBase.physicalRangeVars.length +
+          qualifiedPred.physicalTableCount * parsedBase.physicalRangeVars.length
       ) {
         throw new LiveSqlValidationError(
           "Unexpected base table count after applying auth scope"
         );
       }
-      if (parsedPred.physicalRangeVars.length === 0) {
-        assertAllBaseTablesInsideAuthBarrier(reparsed.stmt);
-      }
+      assertAllBaseTablesInsideAuthBarrier(reparsed.stmt, defaultSchema);
     }
   }
 
@@ -927,6 +1175,8 @@ export function createLiveQueryHttpHandler(
         }
         if (typeof authRes.principalId === "string" && authRes.principalId.length > 0) {
           principalId = `principal:${authRes.principalId}`;
+        } else if (authRes.tablePolicies !== undefined) {
+          principalId = `scope:${createHash("sha256").update(JSON.stringify(authRes.tablePolicies), "utf8").digest("hex").slice(0, 24)}`;
         } else if (authRes.andWhere !== undefined) {
           principalId = `scope:${createHash("sha256").update(JSON.stringify(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
         }
