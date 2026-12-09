@@ -170,6 +170,7 @@ export class LiveQueryInstance {
   public readonly defaultSchema: string;
   public readonly baseTables: readonly QualifiedTable[];
   public readonly chunkBytesThreshold?: number;
+  public readonly maxQueryWorkBudget?: number;
 
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
@@ -220,6 +221,7 @@ export class LiveQueryInstance {
     parsedSelect?: ParsedLiveSelect;
     pushdownByTable?: ReadonlyMap<string, TablePushdownPredicate>;
     chunkBytesThreshold?: number;
+    maxQueryWorkBudget?: number;
   }) {
     this.handle = options.handle;
     this.queryKey = options.queryKey;
@@ -239,6 +241,7 @@ export class LiveQueryInstance {
     this.parsedSelect = options.parsedSelect ?? null;
     this.pushdownByTable = options.pushdownByTable ?? new Map();
     this.chunkBytesThreshold = options.chunkBytesThreshold;
+    this.maxQueryWorkBudget = options.maxQueryWorkBudget;
   }
 
   public isInitialized(): boolean {
@@ -412,6 +415,7 @@ export class LiveQueryInstance {
         params: this.params,
         catalog,
         defaultSchema: this.defaultSchema,
+        maxQueryWorkBudget: this.maxQueryWorkBudget,
         ivmState: {
           store: this.ivmStore,
           handle: this.handle,
@@ -787,6 +791,7 @@ export class LiveQueryInstance {
         params: this.params,
         catalog,
         defaultSchema: this.defaultSchema,
+        maxQueryWorkBudget: this.maxQueryWorkBudget,
         ivmState: {
           store: this.ivmStore,
           handle: this.handle,

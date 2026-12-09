@@ -123,6 +123,8 @@ export interface LiveQueryManagerOptions {
   idleQueryTtlMs?: number;
   /** Maximum number of concurrently awake queries in memory; least-recently-accessed idle queries hibernate when exceeded. */
   maxActiveQueries?: number;
+  /** Per-step and materialized output tuple work budget for stateful DBSP queries (default: `500_000`). */
+  maxQueryWorkBudget?: number;
   defaultSchema?: string;
   chunkBytesThreshold?: number;
   onQueryError?: (handle: string, error: Error) => void;
@@ -211,6 +213,7 @@ export class LiveQueryManager {
   private readonly snapshotBatchSize: number;
   private readonly idleQueryTtlMs?: number;
   private readonly maxActiveQueries?: number;
+  private readonly maxQueryWorkBudget?: number;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
   private readonly defaultSchema: string;
@@ -277,6 +280,7 @@ export class LiveQueryManager {
       options.snapshotBatchSize ?? DEFAULT_SNAPSHOT_BATCH_SIZE;
     this.idleQueryTtlMs = options.idleQueryTtlMs;
     this.maxActiveQueries = options.maxActiveQueries;
+    this.maxQueryWorkBudget = options.maxQueryWorkBudget;
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
     this.defaultSchema = options.defaultSchema ?? "public";
@@ -1048,6 +1052,7 @@ export class LiveQueryManager {
       parsedSelect: parsed,
       pushdownByTable: pushdowns,
       chunkBytesThreshold: this.chunkBytesThreshold,
+      maxQueryWorkBudget: this.maxQueryWorkBudget,
     });
 
     try {
@@ -2106,6 +2111,7 @@ export class LiveQueryManager {
             pushdownByTable: pushdowns,
             chunkBytesThreshold:
               meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
+            maxQueryWorkBudget: this.maxQueryWorkBudget,
           });
 
           if (
@@ -2153,6 +2159,7 @@ export class LiveQueryManager {
           pushdownByTable: pushdowns,
           chunkBytesThreshold:
             meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
+          maxQueryWorkBudget: this.maxQueryWorkBudget,
         });
 
         const metas = await this.streamSnapshotsIntoInstance(

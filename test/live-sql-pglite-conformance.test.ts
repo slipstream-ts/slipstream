@@ -1103,6 +1103,26 @@ describe("Live SQL IVM vs Real Postgres (PGlite): electric-circuits conformance 
       await h.mutateAndVerify(
         `INSERT INTO ts_events VALUES (4, '2025-12-31 19:00:00-05', 'inserted_est')`
       );
+
+      // JSON null cast (`'null'::jsonb IS NULL` -> false), `VALUES ... ORDER BY ... LIMIT`, and `WINDOW ... EXCLUDE`
+      await h.subscribe(
+        `SELECT
+           ('null'::jsonb IS NULL) AS jnull_is_sql_null,
+           ('null'::jsonb = 'null'::jsonb) AS jnull_eq,
+           (SELECT x FROM (VALUES (1), (3), (2) ORDER BY 1 DESC LIMIT 1 OFFSET 1) AS v(x)) AS second_val`,
+        { label: "json_null_cast_and_values_order_limit" }
+      );
+
+      await h.subscribe(
+        `SELECT
+           k,
+           COUNT(*) OVER (ORDER BY grp RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS ex_cur,
+           COUNT(*) OVER (ORDER BY grp RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS ex_grp,
+           COUNT(*) OVER (ORDER BY grp RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) AS ex_ties
+         FROM (VALUES (1, 'a'), (2, 'a'), (3, 'b')) AS t(k, grp)
+         ORDER BY k ASC`,
+        { label: "window_frame_exclusions", ordered: true }
+      );
     } finally {
       await h.close();
     }

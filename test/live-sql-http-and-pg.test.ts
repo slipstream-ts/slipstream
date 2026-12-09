@@ -996,6 +996,127 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await queryOnlyServer.stop();
     }
   });
+
+  it("applies andWhere security-barrier predicates on every base table before client projections, CTEs, subqueries, or column aliases", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+
+    const authServer = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      auth: defineAuth({
+        shape: () => false,
+        query: () => ({
+          andWhere: { sql: "org_id = $1", params: [100] },
+        }),
+      }),
+    });
+
+    try {
+      // 1. Legitimate query WITHOUT projecting `org_id` succeeds and returns only org 100 (`Alice`, `Bob`, never `Cara`)
+      const cleanRes = await fetch(
+        `${authServer.url}/v1/query?sql=${encodeURIComponent("SELECT id, name FROM users ORDER BY id ASC")}&format=rows`
+      );
+      assert.equal(cleanRes.status, 200);
+      assert.deepEqual(((await cleanRes.json()) as { rows: RowData[] }).rows, [
+        { id: 1, name: "Alice" },
+        { id: 2, name: "Bob" },
+      ]);
+
+      // 2. Forged alias projection (`SELECT id, 100 AS org_id, name FROM users WHERE org_id = 200`) MUST NOT bypass tenant filter!
+      const forgedProjRes = await fetch(
+        `${authServer.url}/v1/query?sql=${encodeURIComponent("SELECT id, 100 AS org_id, name FROM users WHERE org_id = 200")}&format=rows`
+      );
+      assert.equal(forgedProjRes.status, 200);
+      assert.deepEqual(
+        ((await forgedProjRes.json()) as { rows: RowData[] }).rows,
+        []
+      );
+
+      // 3. Forged column-alias list (`FROM users AS u(org_id, real_org, name)`) MUST NOT remap physical `org_id` (`id=1..3 != 100`) inside barrier!
+      const forgedColAliasRes = await fetch(
+        `${authServer.url}/v1/query?sql=${encodeURIComponent("SELECT u.org_id, u.real_org, u.name FROM users AS u(org_id, real_org, name) WHERE u.real_org = 200")}&format=rows`
+      );
+      assert.equal(forgedColAliasRes.status, 200);
+      assert.deepEqual(
+        ((await forgedColAliasRes.json()) as { rows: RowData[] }).rows,
+        []
+      );
+
+      // 4. CTE + scalar subquery cross-tenant exfiltration probes return 0 leaked org-200 rows
+      const cteProbeRes = await fetch(
+        `${authServer.url}/v1/query?sql=${encodeURIComponent("WITH leak AS (SELECT * FROM users WHERE org_id = 200) SELECT 100 AS org_id, name FROM leak")}&format=rows`
+      );
+      assert.equal(cteProbeRes.status, 200);
+      assert.deepEqual(
+        ((await cteProbeRes.json()) as { rows: RowData[] }).rows,
+        []
+      );
+
+      const sublinkProbeRes = await fetch(
+        `${authServer.url}/v1/query?sql=${encodeURIComponent("SELECT id, (SELECT name FROM users WHERE org_id = 200 LIMIT 1) AS leaked FROM users WHERE id = 1")}&format=rows`
+      );
+      assert.equal(sublinkProbeRes.status, 200);
+      assert.deepEqual(
+        ((await sublinkProbeRes.json()) as { rows: RowData[] }).rows,
+        [{ id: 1, leaked: null }]
+      );
+
+      // 5. Client `$2` parameter probe beyond client `params.length` is rejected with 400
+      const paramProbeRes = await fetch(`${authServer.url}/v1/query`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sql: "SELECT id, $2 AS leaked_hook_param FROM users WHERE id = $1",
+          params: [1],
+          format: "rows",
+        }),
+      });
+      assert.equal(paramProbeRes.status, 400);
+
+      // 6. 0-table scalar query under non-empty `andWhere` is rejected with 400
+      const zeroTableRes = await fetch(
+        `${authServer.url}/v1/query?sql=${encodeURIComponent("SELECT 100 AS org_id")}&format=rows`
+      );
+      assert.equal(zeroTableRes.status, 400);
+    } finally {
+      await authServer.stop();
+    }
+  });
+
+  it("rejects Cartesian join work-budget blowups fast with HTTP 400 before materializing cross products", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+    const budgetServer = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+    });
+
+    try {
+      const startMs = performance.now();
+      const crossRes = await fetch(
+        `${budgetServer.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM generate_series(1, 100000) a(x) CROSS JOIN generate_series(1, 100000) b(y)")}&format=rows`
+      );
+      const elapsedMs = performance.now() - startMs;
+      assert.equal(crossRes.status, 400);
+      assert.ok(elapsedMs < 2000, `Expected fast rejection, took ${elapsedMs}ms`);
+      const crossText = await crossRes.text();
+      assert.match(crossText, /work budget/i);
+
+      const lateralStartMs = performance.now();
+      const lateralRes = await fetch(
+        `${budgetServer.url}/v1/query?sql=${encodeURIComponent("SELECT * FROM generate_series(1, 50000) a(x), LATERAL generate_series(1, 50000) b(y)")}&format=rows`
+      );
+      const lateralElapsedMs = performance.now() - lateralStartMs;
+      assert.equal(lateralRes.status, 400);
+      assert.ok(
+        lateralElapsedMs < 2000,
+        `Expected fast LATERAL rejection, took ${lateralElapsedMs}ms`
+      );
+    } finally {
+      await budgetServer.stop();
+    }
+  });
 });
 
 // ============================================================================
