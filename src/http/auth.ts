@@ -327,15 +327,16 @@ export const DEFAULT_AUTH_FILENAMES = [
 /**
  * Type-safe helper for authoring an `electric.auth.ts` module.
  */
+export function defineAuth(auth: ElectricAuthFn): ElectricAuthFn;
 export function defineAuth<TAuthReturn>(
   auth: ElectricPolicyAuthConfigWithAuth<TAuthReturn>
 ): ElectricPolicyAuthConfigWithAuth<TAuthReturn>;
 export function defineAuth(
   auth: ElectricPolicyAuthConfigWithoutAuth
 ): ElectricPolicyAuthConfigWithoutAuth;
-export function defineAuth<T extends ElectricAuthFn | ElectricAuthConfigObject>(
-  auth: T
-): T;
+export function defineAuth(
+  auth: ElectricAuthConfigObject
+): ElectricAuthConfigObject;
 export function defineAuth(auth: ElectricAuthConfig): ElectricAuthConfig {
   return auth;
 }
@@ -448,6 +449,7 @@ function assertSupportedFunctionsInAst(ast: WhereAst, field: string): void {
       break;
     case "literal":
     case "param":
+    case "const":
     case "column":
       break;
   }
@@ -1636,6 +1638,7 @@ function compileTablePoliciesAuth(
 
             case "literal":
             case "param":
+            case "const":
               return null;
           }
         };
@@ -1994,8 +1997,12 @@ export function ensureAuthResponseCors(response: Response): Response {
   }
   const headers = new Headers(baseCorsHeaders());
   response.headers.forEach((value, key) => {
+    if (key.toLowerCase() === "set-cookie") return;
     headers.set(key, value);
   });
+  for (const cookie of response.headers.getSetCookie()) {
+    headers.append("set-cookie", cookie);
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

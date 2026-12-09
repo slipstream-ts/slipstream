@@ -1637,12 +1637,19 @@ export const tables = {
       for (const suffix of ["", "&subset__limit=10&subset__order_by=id"]) {
         const probeTarget = await server.handler(
           new Request(
-            `${server.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("'SECRET_NEEDLE_99' IN (SELECT secret_note FROM projects)")}${suffix}`
+            `${server.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("project_id IN (SELECT secret_note FROM projects)")}${suffix}`
           )
         );
         assert.equal(probeTarget.status, 400);
         const errJson = (await probeTarget.json()) as { errors: { where: string[] } };
         assert.match(errJson.errors.where[0] ?? "", /secret_note/);
+
+        const probeLiteralLhs = await server.handler(
+          new Request(
+            `${server.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("'SECRET_NEEDLE_99' IN (SELECT secret_note FROM projects)")}${suffix}`
+          )
+        );
+        assert.equal(probeLiteralLhs.status, 400);
       }
 
       // 3. Correlated outer-column probing via subquery WHERE clause (`secret_note` exists on `todos`, NOT `projects`)

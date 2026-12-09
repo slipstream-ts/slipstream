@@ -5,7 +5,14 @@
  * long-polling, and Server-Sent Events (`live_sse`).
  */
 
-import { randomInt } from "node:crypto";
+import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+
+function constantTimeSecretEqual(a: string | null, b: string): boolean {
+  if (a === null) return false;
+  const da = createHash("sha256").update(a, "utf8").digest();
+  const db = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(da, db);
+}
 import {
   buildRowKey,
   computeShapeKey,
@@ -22,6 +29,7 @@ import {
   type ShapeLogOffset,
 } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
+import { PostgresQueryError } from "../pg/wire.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   ControlMessage,
@@ -39,8 +47,9 @@ import { compileWhereClause } from "../where/evaluator.ts";
 import { SqlSyntaxError } from "../where/lexer.ts";
 import { validateSequentialParams } from "../where/subset.ts";
 import {
+  BASE_CORS_HEADERS,
   baseCorsHeaders,
-  buildShapeResponseHeaders,
+  buildShapeResponseHeadersRecord,
   computeNextLiveCursor,
   parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
@@ -77,12 +86,103 @@ export interface ElectricHttpHandlerOptions {
   ) => Response | null | Promise<Response | null>;
 }
 
+export interface ElectricRequestView {
+  readonly method: string;
+  readonly url: URL;
+  getHeader(lowerName: string): string | null;
+  readBodyText(): Promise<string>;
+  getSignal(): AbortSignal;
+  toWebRequest(): Request;
+}
+
+export type ElectricResponseBodyPlan =
+  | { kind: "empty" }
+  | { kind: "text"; text: string }
+  | {
+      kind: "raw-json-array";
+      rawItems: string[];
+      trailingJson: string | null;
+    }
+  | { kind: "sse"; stream: ReadableStream<Uint8Array> }
+  | { kind: "web-response"; response: Response };
+
+export interface ElectricResponsePlan {
+  status: number;
+  headers: Record<string, string>;
+  body: ElectricResponseBodyPlan;
+}
+
+export class PayloadTooLargeError extends Error {
+  constructor() {
+    super("Payload too large");
+  }
+}
+
+const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
+
+/**
+ * Responses whose serialized JSON array stays at or below ~1 MiB (in UTF-16 code units)
+ * are joined once and compressed with one-shot async `zlib.gzip` on the libuv threadpool
+ * (preserving `Content-Length` and avoiding stream transform overhead on small/medium chunks).
+ * Larger payloads stream in ~128 KiB byte-budgeted slices so peak heap/RSS stays flat.
+ */
+export const DEFAULT_STREAMING_JSON_CHAR_THRESHOLD = 1024 * 1024;
+export const STREAMING_JSON_SLICE_TARGET_CHARS = 256 * 1024;
+
+export function rawJsonArrayExceedsChars(
+  rawItems: readonly string[],
+  trailingJson: string | null,
+  maxChars = DEFAULT_STREAMING_JSON_CHAR_THRESHOLD
+): boolean {
+  const len = rawItems.length;
+  if (len === 0) {
+    return (trailingJson ? trailingJson.length + 2 : 2) > maxChars;
+  }
+  let total = 2 + (len - 1) + (trailingJson ? 1 + trailingJson.length : 0);
+  if (total > maxChars) return true;
+  for (let i = 0; i < len; i++) {
+    total += rawItems[i]!.length;
+    if (total > maxChars) return true;
+  }
+  return false;
+}
+
+export function* yieldRawJsonArraySlices(
+  rawItems: readonly string[],
+  trailingJson: string | null,
+  targetSliceChars = STREAMING_JSON_SLICE_TARGET_CHARS
+): Generator<string, void, undefined> {
+  const len = rawItems.length;
+  if (len === 0) {
+    yield trailingJson ? `[${trailingJson}]` : "[]";
+    return;
+  }
+  let offset = 0;
+  while (offset < len) {
+    let sliceChars = rawItems[offset]!.length;
+    let end = offset + 1;
+    while (end < len && sliceChars < targetSliceChars) {
+      sliceChars += 1 + rawItems[end]!.length;
+      end++;
+    }
+    const prefix = offset === 0 ? "[" : ",";
+    const isLast = end >= len;
+    const suffix = isLast ? (trailingJson ? `,${trailingJson}]` : "]") : "";
+    const body =
+      end === offset + 1
+        ? rawItems[offset]!
+        : rawItems.slice(offset, end).join(",");
+    yield prefix + body + suffix;
+    offset = end;
+  }
+}
+
 const textEncoder = new TextEncoder();
 let monotonicEtagNonce = 1;
 
-export function createElectricHttpHandler(
+export function createElectricCoreHandler(
   options: ElectricHttpHandlerOptions
-): (request: Request) => Promise<Response> {
+): (req: ElectricRequestView) => Promise<ElectricResponsePlan> {
   const defaultPageSize = options.defaultPageSize ?? 100_000;
   const livePollTimeoutMs = options.livePollTimeoutMs ?? 20_000;
   const sseHeartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? 15_000;
@@ -97,56 +197,107 @@ export function createElectricHttpHandler(
   const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
   const { shapeManager } = options;
 
-  function applyCors(response: Response, requestOrigin: string | null): Response {
-    if (!allowedCorsOrigins) return response;
+  function applyCorsToPlan(
+    plan: ElectricResponsePlan,
+    requestOrigin: string | null
+  ): ElectricResponsePlan {
+    if (!allowedCorsOrigins) {
+      if (plan.body.kind === "web-response") {
+        return {
+          status: plan.body.response.status,
+          headers: {},
+          body: {
+            kind: "web-response",
+            response: ensureAuthResponseCors(plan.body.response),
+          },
+        };
+      }
+      return plan;
+    }
+
     const cors = baseCorsHeaders(requestOrigin, allowedCorsOrigins);
-    const headers = new Headers(response.headers);
-    headers.delete("access-control-allow-origin");
-    headers.delete("access-control-allow-credentials");
+    if (plan.body.kind === "web-response") {
+      const response = plan.body.response;
+      const headers = new Headers();
+      response.headers.forEach((value, key) => {
+        if (key.toLowerCase() === "set-cookie") return;
+        headers.set(key, value);
+      });
+      for (const cookie of response.headers.getSetCookie()) {
+        headers.append("set-cookie", cookie);
+      }
+      headers.delete("access-control-allow-origin");
+      headers.delete("access-control-allow-credentials");
+      for (const [k, v] of Object.entries(cors)) {
+        if (k === "vary") {
+          const existing = headers.get("vary");
+          if (!existing) {
+            headers.set("vary", v);
+          } else if (!/\borigin\b/i.test(existing)) {
+            headers.set("vary", `${existing}, ${v}`);
+          }
+        } else {
+          headers.set(k, v);
+        }
+      }
+      return {
+        status: response.status,
+        headers: {},
+        body: {
+          kind: "web-response",
+          response: new Response(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers,
+          }),
+        },
+      };
+    }
+
+    delete plan.headers["access-control-allow-origin"];
+    delete plan.headers["access-control-allow-credentials"];
     for (const [k, v] of Object.entries(cors)) {
       if (k === "vary") {
-        const existing = headers.get("vary");
+        const existing = plan.headers["vary"];
         if (!existing) {
-          headers.set("vary", v);
-        } else if (!existing.toLowerCase().includes("origin")) {
-          headers.set("vary", `${existing}, ${v}`);
+          plan.headers["vary"] = v;
+        } else if (!/\borigin\b/i.test(existing)) {
+          plan.headers["vary"] = `${existing}, ${v}`;
         }
       } else {
-        headers.set(k, v);
+        plan.headers[k] = v;
       }
     }
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers,
-    });
+    return plan;
   }
 
-  return async function handleRequest(request: Request): Promise<Response> {
-    const requestOrigin = request.headers.get("origin");
-    const response = await handleRequestInner(request, requestOrigin);
-    return applyCors(response, requestOrigin);
+  return async function handleCoreRequest(
+    req: ElectricRequestView
+  ): Promise<ElectricResponsePlan> {
+    const requestOrigin = req.getHeader("origin");
+    const plan = await handleCoreRequestInner(req, requestOrigin);
+    return applyCorsToPlan(plan, requestOrigin);
   };
 
-  async function handleRequestInner(
-    request: Request,
+  async function handleCoreRequestInner(
+    req: ElectricRequestView,
     requestOrigin: string | null
-  ): Promise<Response> {
+  ): Promise<ElectricResponsePlan> {
     let sendCacheHeaders = defaultSendCacheHeaders;
-    const url = new URL(request.url);
+    const { url, method } = req;
 
-    if (request.method === "OPTIONS") {
-      return new Response(null, {
+    if (method === "OPTIONS") {
+      return {
         status: 204,
         headers: baseCorsHeaders(requestOrigin, allowedCorsOrigins),
-      });
+        body: { kind: "empty" },
+      };
     }
 
     if (normalizedAuth?.onRequest) {
       let intercepted: unknown;
       try {
-        const reqForHook = request.body !== null ? request.clone() : request;
-        intercepted = await normalizedAuth.onRequest(reqForHook);
+        intercepted = await normalizedAuth.onRequest(req.toWebRequest());
       } catch (err) {
         console.error(
           JSON.stringify({
@@ -155,10 +306,14 @@ export function createElectricHttpHandler(
             error: err instanceof Error ? err.message : String(err),
           })
         );
-        return jsonError("Internal authentication error", 500, sendCacheHeaders);
+        return jsonErrorPlan("Internal authentication error", 500, sendCacheHeaders);
       }
       if (intercepted instanceof Response) {
-        return ensureAuthResponseCors(intercepted);
+        return {
+          status: intercepted.status,
+          headers: {},
+          body: { kind: "web-response", response: intercepted },
+        };
       }
       if (intercepted !== undefined && intercepted !== null) {
         console.error(
@@ -167,7 +322,7 @@ export function createElectricHttpHandler(
             msg: "auth onRequest hook returned a non-Response value, request denied",
           })
         );
-        return jsonError(
+        return jsonErrorPlan(
           "Auth hook returned an unsupported value",
           500,
           sendCacheHeaders
@@ -175,29 +330,30 @@ export function createElectricHttpHandler(
       }
     }
 
-    if (url.pathname === "/v1/health" && request.method === "GET") {
+    if (url.pathname === "/v1/health" && method === "GET") {
       const healthy = options.isHealthy ? options.isHealthy() : true;
-      return jsonResponse(
+      return jsonPlan(
         { status: healthy ? "active" : "starting" },
         healthy ? 200 : 503
       );
     }
 
     if (url.pathname !== "/v1/shape") {
-      return jsonResponse({ error: "Not found" }, 404);
+      return jsonPlan({ error: "Not found" }, 404);
     }
 
     let hasValidSecret = false;
     if (options.secret) {
       const querySecret = url.searchParams.get("secret");
-      const authHeader = request.headers.get("authorization");
+      const authHeader = req.getHeader("authorization");
       const bearer = authHeader?.startsWith("Bearer ")
         ? authHeader.slice(7).trim()
         : null;
       hasValidSecret =
-        querySecret === options.secret || bearer === options.secret;
+        constantTimeSecretEqual(querySecret, options.secret) ||
+        constantTimeSecretEqual(bearer, options.secret);
       if (!hasValidSecret && !normalizedAuth?.shape) {
-        return jsonError(
+        return jsonErrorPlan(
           "Unauthorized: invalid or missing secret",
           401,
           sendCacheHeaders
@@ -205,11 +361,11 @@ export function createElectricHttpHandler(
       }
     }
 
-    if (request.method === "DELETE") {
+    if (method === "DELETE") {
       if (normalizedAuth) {
         if (!hasValidSecret) {
           if (!normalizedAuth.onDelete) {
-            return jsonError(
+            return jsonErrorPlan(
               "Forbidden: shape deletion requires ELECTRIC_SECRET or an onDelete auth hook",
               403,
               sendCacheHeaders
@@ -225,7 +381,7 @@ export function createElectricHttpHandler(
                 rawDelTable,
                 sp.get("schema") ?? undefined
               );
-              const params = extractBaseShapeParams(sp);
+              const params = extractBaseShapeParams(sp, url.search);
               const columns = sp.has("columns")
                 ? parseColumnsParameter(sp.get("columns")!)
                 : undefined;
@@ -233,37 +389,57 @@ export function createElectricHttpHandler(
                 schema,
                 table,
                 where: sp.get("where") ?? undefined,
-                params: Object.keys(params).length > 0 ? params : undefined,
+                params,
                 columns,
                 replica: sp.get("replica") === "full" ? "full" : "default",
               };
             } catch (err) {
               if (err instanceof ShapeValidationError) {
-                return validationErrorResponse(
+                return validationErrorPlan(
                   err.field,
                   err.reasons,
                   sendCacheHeaders
                 );
               }
-              return jsonError("Invalid request", 400, sendCacheHeaders);
+              return jsonErrorPlan("Invalid request", 400, sendCacheHeaders);
             }
           }
-          const delDecision = await normalizedAuth.onDelete({
-            request,
-            url,
-            handle: delHandle,
-            shape: delShape,
-            hasValidSecret,
-          });
+          let delDecision: unknown;
+          try {
+            delDecision = await normalizedAuth.onDelete({
+              request: req.toWebRequest(),
+              url,
+              handle: delHandle,
+              shape: delShape,
+              hasValidSecret,
+            });
+          } catch (err) {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                msg: "auth onDelete hook threw an exception",
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+            return jsonErrorPlan(
+              "Internal authentication error",
+              500,
+              sendCacheHeaders
+            );
+          }
           if (delDecision instanceof Response) {
-            return ensureAuthResponseCors(delDecision);
+            return {
+              status: delDecision.status,
+              headers: {},
+              body: { kind: "web-response", response: delDecision },
+            };
           }
           if (delDecision !== true) {
-            return jsonError("Forbidden", 403, sendCacheHeaders);
+            return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
           }
         }
       }
-      return handleDeleteShape(
+      return handleDeleteShapePlan(
         url,
         shapeManager,
         allowShapeDeletion,
@@ -271,37 +447,47 @@ export function createElectricHttpHandler(
       );
     }
 
-    if (request.method !== "GET" && request.method !== "POST") {
-      return jsonResponse({ error: `Method ${request.method} not allowed` }, 405);
+    if (method !== "GET" && method !== "POST") {
+      return jsonPlan({ error: `Method ${method} not allowed` }, 405);
     }
 
     let postBody: Record<string, unknown> | null = null;
-    let postBodyText: string | null = null;
-    if (request.method === "POST") {
+    if (method === "POST") {
+      const text = await req.readBodyText();
+      if (Buffer.byteLength(text, "utf8") > MAX_REQUEST_BODY_BYTES) {
+        return jsonPlan({ error: "Payload too large" }, 413);
+      }
       try {
-        postBodyText = await request.text();
-        if (postBodyText.trim()) {
-          const parsed = JSON.parse(postBodyText);
+        if (text.trim()) {
+          const parsed = JSON.parse(text);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            return jsonError("Request body must be a JSON object", 400, sendCacheHeaders);
+            return jsonErrorPlan(
+              "Request body must be a JSON object",
+              400,
+              sendCacheHeaders
+            );
           }
           postBody = parsed as Record<string, unknown>;
         } else {
           postBody = {};
         }
       } catch {
-        return jsonError("Invalid JSON body in POST /v1/shape", 400, sendCacheHeaders);
+        return jsonErrorPlan(
+          "Invalid JSON body in POST /v1/shape",
+          400,
+          sendCacheHeaders
+        );
       }
     }
 
     let parsedReq: ParsedShapeRequest;
     try {
-      parsedReq = parseShapeRequest(request.method, url, postBody, defaultPageSize);
+      parsedReq = parseShapeRequest(method, url, postBody, defaultPageSize);
     } catch (err) {
       if (err instanceof ShapeValidationError) {
-        return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+        return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
       }
-      return jsonError(
+      return jsonErrorPlan(
         err instanceof Error ? err.message : "Invalid request",
         400,
         sendCacheHeaders
@@ -313,31 +499,23 @@ export function createElectricHttpHandler(
     if (normalizedAuth?.shape) {
       const clientWhere = parsedReq.definition.where;
       const clientParams = parsedReq.definition.params;
-      const hookRequest =
-        postBodyText !== null
-          ? new Request(request.url, {
-              method: request.method,
-              headers: request.headers,
-              body: postBodyText,
-            })
-          : request;
 
       let authResult: ElectricAuthResult;
       try {
         authResult = await normalizedAuth.shape({
-          request: hookRequest,
+          request: req.toWebRequest(),
           url,
-          method: request.method,
+          method,
           shape: parsedReq.definition,
           subset: parsedReq.subset,
           hasValidSecret,
         });
       } catch (err) {
         if (err instanceof ShapeValidationError) {
-          return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+          return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
         }
         if (err instanceof SqlSyntaxError) {
-          return validationErrorResponse("where", [err.message], sendCacheHeaders);
+          return validationErrorPlan("where", [err.message], sendCacheHeaders);
         }
         console.error(
           JSON.stringify({
@@ -346,7 +524,7 @@ export function createElectricHttpHandler(
             error: err instanceof Error ? err.message : String(err),
           })
         );
-        return jsonError(
+        return jsonErrorPlan(
           "Internal authentication error",
           500,
           sendCacheHeaders
@@ -354,10 +532,14 @@ export function createElectricHttpHandler(
       }
 
       if (authResult instanceof Response) {
-        return ensureAuthResponseCors(authResult);
+        return {
+          status: authResult.status,
+          headers: {},
+          body: { kind: "web-response", response: authResult },
+        };
       }
       if (authResult === false) {
-        return jsonError("Forbidden", 403, sendCacheHeaders);
+        return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
       }
       if (isPrevalidatedAuthTransform(authResult)) {
         authAllowedColumnsSet = authResult.policyAllowedColumnsSet;
@@ -384,7 +566,7 @@ export function createElectricHttpHandler(
                 returned: invalidReason,
               })
             );
-            return jsonError(
+            return jsonErrorPlan(
               "Auth hook returned an unsupported value",
               500,
               sendCacheHeaders
@@ -415,14 +597,14 @@ export function createElectricHttpHandler(
             });
           } catch (err) {
             if (err instanceof ShapeValidationError) {
-              return validationErrorResponse(
+              return validationErrorPlan(
                 err.field,
                 err.reasons,
                 sendCacheHeaders
               );
             }
             if (err instanceof SqlSyntaxError) {
-              return validationErrorResponse(
+              return validationErrorPlan(
                 "where",
                 [err.message],
                 sendCacheHeaders
@@ -440,14 +622,14 @@ export function createElectricHttpHandler(
             );
           } catch (err) {
             if (err instanceof ShapeValidationError) {
-              return validationErrorResponse(
+              return validationErrorPlan(
                 err.field,
                 err.reasons,
                 sendCacheHeaders
               );
             }
             if (err instanceof SqlSyntaxError) {
-              return validationErrorResponse(
+              return validationErrorPlan(
                 "where",
                 [err.message],
                 sendCacheHeaders
@@ -464,16 +646,27 @@ export function createElectricHttpHandler(
     }
 
     if (options.authorizeRequest) {
-      const denied = await options.authorizeRequest(request, parsedReq.definition);
-      if (denied) return denied;
+      const denied = await options.authorizeRequest(
+        req.toWebRequest(),
+        parsedReq.definition
+      );
+      if (denied) {
+        return {
+          status: denied.status,
+          headers: {},
+          body: { kind: "web-response", response: denied },
+        };
+      }
     }
 
-    const withExtraHeaders = (response: Response): Response => {
-      if (!extraAuthHeaders) return response;
+    const withExtraHeaders = (
+      plan: ElectricResponsePlan
+    ): ElectricResponsePlan => {
+      if (!extraAuthHeaders) return plan;
       for (const [k, v] of Object.entries(extraAuthHeaders)) {
-        response.headers.set(k, v);
+        plan.headers[k.toLowerCase()] = v;
       }
-      return response;
+      return plan;
     };
 
     let shape: ShapeInstance;
@@ -487,6 +680,56 @@ export function createElectricHttpHandler(
       ) {
         shape = byHandle;
       } else {
+        const requestedShapeKey = computeShapeKey(parsedReq.definition);
+        if (
+          byHandle &&
+          !byHandle.isInvalidated &&
+          byHandle.shapeKey === requestedShapeKey
+        ) {
+          shape = byHandle;
+        } else {
+          if (parsedReq.definition.where) {
+            try {
+              compileWhereClause(
+                parsedReq.definition.where,
+                parsedReq.definition.params
+              );
+            } catch (err) {
+              const msg =
+                err instanceof SqlSyntaxError || err instanceof Error
+                  ? err.message
+                  : "Invalid WHERE clause";
+              return validationErrorPlan("where", [msg], sendCacheHeaders);
+            }
+          }
+
+          let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
+          try {
+            const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+            if (
+              hasExcludedEffectiveKeyColumn(
+                fresh.currentRelation,
+                authAllowedColumnsSet
+              )
+            ) {
+              return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
+            }
+            replacementHandle = fresh.handle;
+          } catch (err) {
+            if (err instanceof ShapeValidationError) {
+              return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+            }
+          }
+          return mustRefetchPlan(replacementHandle, sendCacheHeaders);
+        }
+      }
+    } else {
+      const existingActive = shapeManager.getActiveShapeByDefinition(
+        parsedReq.definition
+      );
+      if (existingActive) {
+        shape = existingActive;
+      } else {
         if (parsedReq.definition.where) {
           try {
             compileWhereClause(
@@ -498,75 +741,37 @@ export function createElectricHttpHandler(
               err instanceof SqlSyntaxError || err instanceof Error
                 ? err.message
                 : "Invalid WHERE clause";
-            return validationErrorResponse("where", [msg], sendCacheHeaders);
+            return validationErrorPlan("where", [msg], sendCacheHeaders);
           }
         }
 
-        const requestedShapeKey = computeShapeKey(parsedReq.definition);
-        if (
-          byHandle &&
-          !byHandle.isInvalidated &&
-          byHandle.shapeKey === requestedShapeKey
-        ) {
-          shape = byHandle;
-        } else {
-          let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
-          try {
-            const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-            if (
-              hasExcludedEffectiveKeyColumn(
-                fresh.currentRelation,
-                authAllowedColumnsSet
-              )
-            ) {
-              return jsonError("Forbidden", 403, sendCacheHeaders);
-            }
-            replacementHandle = fresh.handle;
-          } catch (err) {
-            if (err instanceof ShapeValidationError) {
-              return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
-            }
-          }
-          return mustRefetchResponse(replacementHandle, sendCacheHeaders);
-        }
-      }
-    } else {
-      if (parsedReq.definition.where) {
         try {
-          compileWhereClause(
-            parsedReq.definition.where,
-            parsedReq.definition.params
-          );
+          shape = await shapeManager.getOrCreateShape(parsedReq.definition);
         } catch (err) {
-          const msg =
-            err instanceof SqlSyntaxError || err instanceof Error
-              ? err.message
-              : "Invalid WHERE clause";
-          return validationErrorResponse("where", [msg], sendCacheHeaders);
+          if (err instanceof ShapeValidationError) {
+            return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+          }
+          if (err instanceof DbConfigurationError) {
+            return jsonErrorPlan(err.message, 400, sendCacheHeaders);
+          }
+          const message =
+            err instanceof Error ? err.message : "Failed to initialize shape";
+          // Only a missing table: Postgres words a missing column, type or function the same
+          // way, and those are problems with the where clause.
+          if (/\brelation\b.*\bdoes not exist/i.test(message)) {
+            return validationErrorPlan(
+              "table",
+              [
+                `Table "${parsedReq.definition.schema}"."${parsedReq.definition.table}" does not exist. If the table name contains capitals or special characters you must quote it.`,
+              ],
+              sendCacheHeaders
+            );
+          }
+          if (isTransientDatabaseError(err)) {
+            return transientDatabaseErrorPlan(sendCacheHeaders);
+          }
+          return jsonErrorPlan(message, 400, sendCacheHeaders);
         }
-      }
-
-      try {
-        shape = await shapeManager.getOrCreateShape(parsedReq.definition);
-      } catch (err) {
-        if (err instanceof ShapeValidationError) {
-          return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
-        }
-        if (err instanceof DbConfigurationError) {
-          return jsonError(err.message, 400, sendCacheHeaders);
-        }
-        const message =
-          err instanceof Error ? err.message : "Failed to initialize shape";
-        if (message.toLowerCase().includes("does not exist")) {
-          return validationErrorResponse(
-            "table",
-            [
-              `Table "${parsedReq.definition.schema}"."${parsedReq.definition.table}" does not exist. If the table name contains capitals or special characters you must quote it.`,
-            ],
-            sendCacheHeaders
-          );
-        }
-        return jsonError(message, 400, sendCacheHeaders);
       }
     }
 
@@ -583,21 +788,21 @@ export function createElectricHttpHandler(
           table: `${shape.currentRelation.schema}.${shape.currentRelation.table}`,
         })
       );
-      return jsonError("Forbidden", 403, sendCacheHeaders);
+      return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
     }
 
     // Structured subset snapshot (`subset__*` or `POST /v1/shape`)
     if (parsedReq.subset) {
       if (parsedReq.liveSse) {
-        return jsonError(
+        return jsonErrorPlan(
           "Subset snapshots are a stable view of data, so SSE is not applicable",
           400,
           sendCacheHeaders
         );
       }
       return withExtraHeaders(
-        await serveSubsetSnapshot(
-          request,
+        await serveSubsetSnapshotPlan(
+          method,
           shape,
           shapeManager,
           parsedReq.subset,
@@ -615,7 +820,7 @@ export function createElectricHttpHandler(
           global_last_seen_lsn: globalLsn,
         },
       };
-      const headers = buildShapeResponseHeaders({
+      const headers = buildShapeResponseHeadersRecord({
         handle: shape.handle,
         offset: shape.currentOffset,
         schemaJson: shape.currentSchemaJson,
@@ -623,21 +828,18 @@ export function createElectricHttpHandler(
         isUpToDate: true,
         isInitialOffset: false,
         hasData: false,
-        method: request.method,
+        method,
         sendCacheHeaders,
         cacheMaxAge,
         cacheStaleAge,
       });
-      headers.set(
-        "etag",
-        `"${shape.handle}:now:${shape.currentOffset}:${monotonicEtagNonce++}"`
-      );
-      return withExtraHeaders(
-        new Response(JSON.stringify([upToDateMsg]), {
-          status: 200,
-          headers,
-        })
-      );
+      headers["etag"] =
+        `"${shape.handle}:now:${shape.currentOffset}:${monotonicEtagNonce++}"`;
+      return withExtraHeaders({
+        status: 200,
+        headers,
+        body: { kind: "text", text: JSON.stringify([upToDateMsg]) },
+      });
     }
 
     // `offset=-1` with `log=changes_only`: emit initial `snapshot-end` at `initialSnapshotEndOffset`
@@ -654,8 +856,8 @@ export function createElectricHttpHandler(
         },
       };
       const endOffset = shape.initialSnapshotEndOffset;
-      const etag = `"${shape.handle}:-1:${endOffset}"`;
-      const headers = buildShapeResponseHeaders({
+      const etag = `"${shape.handle}:-1:${endOffset}:changes_only"`;
+      const headers = buildShapeResponseHeadersRecord({
         handle: shape.handle,
         offset: endOffset,
         schemaJson: shape.currentSchemaJson,
@@ -663,27 +865,26 @@ export function createElectricHttpHandler(
         isUpToDate: false,
         isInitialOffset: true,
         hasData: true,
-        method: request.method,
+        method,
         sendCacheHeaders,
         cacheMaxAge,
         cacheStaleAge,
       });
-      headers.set("etag", etag);
-      if (matchIfNoneMatch(request.headers.get("if-none-match"), etag)) {
-        return withExtraHeaders(new Response(null, { status: 304, headers }));
+      headers["etag"] = etag;
+      if (matchIfNoneMatch(req.getHeader("if-none-match"), etag)) {
+        return withExtraHeaders({ status: 304, headers, body: { kind: "empty" } });
       }
-      return withExtraHeaders(
-        new Response(JSON.stringify([snapEndMsg]), {
-          status: 200,
-          headers,
-        })
-      );
+      return withExtraHeaders({
+        status: 200,
+        headers,
+        body: { kind: "text", text: JSON.stringify([snapEndMsg]) },
+      });
     }
 
     if (parsedReq.live && parsedReq.liveSse) {
       return withExtraHeaders(
-        serveLiveSse(
-          request,
+        serveLiveSsePlan(
+          req.getSignal(),
           shape,
           shapeManager,
           parsedReq,
@@ -696,8 +897,9 @@ export function createElectricHttpHandler(
 
     if (parsedReq.live) {
       return withExtraHeaders(
-        await serveLiveLongPoll(
-          request,
+        await serveLiveLongPollPlan(
+          method,
+          req.getSignal(),
           shape,
           shapeManager,
           parsedReq,
@@ -709,26 +911,29 @@ export function createElectricHttpHandler(
 
     const readRes = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!readRes) {
-      const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-      return mustRefetchResponse(fresh.handle, sendCacheHeaders);
+      let replacementHandle: string | null = null;
+      try {
+        const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+        replacementHandle = fresh.handle;
+      } catch (err) {
+        if (err instanceof ShapeValidationError) {
+          return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+        }
+      }
+      return mustRefetchPlan(replacementHandle, sendCacheHeaders);
     }
 
     // Upstream Electric (`api.ex` line 532): `offset=-1` NEVER sets `up-to-date`!
     const isUpToDate = !readRes.hasMore && parsedReq.offset !== "-1";
-    let trailingMessage: ShapeLogMessage | null = null;
+    let trailingJson: string | null = null;
     if (isUpToDate) {
       const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
-      trailingMessage = {
-        headers: {
-          control: "up-to-date",
-          global_last_seen_lsn: globalLsn,
-        },
-      };
+      trailingJson = `{"headers":{"control":"up-to-date","global_last_seen_lsn":${JSON.stringify(globalLsn)}}}`;
     }
 
     const etag = `"${shape.handle}:${parsedReq.offset}:${readRes.nextOffset}"`;
 
-    const headers = buildShapeResponseHeaders({
+    const headers = buildShapeResponseHeadersRecord({
       handle: shape.handle,
       offset: readRes.nextOffset,
       schemaJson: shape.currentSchemaJson,
@@ -736,25 +941,64 @@ export function createElectricHttpHandler(
       isUpToDate,
       isInitialOffset: parsedReq.offset === "-1",
       hasData: readRes.rawJsonItems.length > 0 || isUpToDate,
-      method: request.method,
+      method,
       sendCacheHeaders,
       cacheMaxAge,
       cacheStaleAge,
     });
-    headers.set("etag", etag);
+    headers["etag"] = etag;
 
-    if (matchIfNoneMatch(request.headers.get("if-none-match"), etag)) {
-      return withExtraHeaders(new Response(null, { status: 304, headers }));
+    if (matchIfNoneMatch(req.getHeader("if-none-match"), etag)) {
+      return withExtraHeaders({ status: 304, headers, body: { kind: "empty" } });
     }
 
-    return withExtraHeaders(
-      buildRawJsonArrayResponse(
-        readRes.rawJsonItems,
-        trailingMessage,
-        200,
-        headers
-      )
-    );
+    return withExtraHeaders({
+      status: 200,
+      headers,
+      body: {
+        kind: "raw-json-array",
+        rawItems: readRes.rawJsonItems,
+        trailingJson,
+      },
+    });
+  };
+}
+
+export function createElectricHttpHandler(
+  options: ElectricHttpHandlerOptions
+): (request: Request) => Promise<Response> {
+  const coreHandler = createElectricCoreHandler(options);
+
+  return async function handleRequest(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const hasBody = request.body !== null;
+    let bodyText: string | undefined;
+    const plan = await coreHandler({
+      method: request.method,
+      url,
+      getHeader(lowerName) {
+        return request.headers.get(lowerName);
+      },
+      async readBodyText() {
+        if (bodyText === undefined) bodyText = await request.text();
+        return bodyText;
+      },
+      getSignal() {
+        return request.signal;
+      },
+      toWebRequest() {
+        if (!hasBody) return request;
+        return bodyText === undefined
+          ? request.clone()
+          : new Request(request.url, {
+              method: request.method,
+              headers: request.headers,
+              body: bodyText,
+              signal: request.signal,
+            });
+      },
+    });
+    return planToWebResponse(plan);
   };
 }
 
@@ -812,13 +1056,13 @@ function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
   });
 }
 
-async function serveSubsetSnapshot(
-  request: Request,
+async function serveSubsetSnapshotPlan(
+  method: string,
   shape: ShapeInstance,
   shapeManager: ShapeManager,
   rawSubset: SubsetParams,
   sendCacheHeaders: boolean
-): Promise<Response> {
+): Promise<ElectricResponsePlan> {
   try {
     const { result } = await shapeManager.querySubsetSnapshot(shape, rawSubset);
     const snapshotMark = randomInt(1, 0x7fffffff);
@@ -845,7 +1089,7 @@ async function serveSubsetSnapshot(
       },
     }));
 
-    const headers = buildShapeResponseHeaders({
+    const headers = buildShapeResponseHeadersRecord({
       handle: shape.handle,
       offset: shape.currentOffset,
       schemaJson: shape.currentSchemaJson,
@@ -853,19 +1097,23 @@ async function serveSubsetSnapshot(
       isUpToDate: false,
       isInitialOffset: false,
       isSubset: true,
-      method: request.method,
+      method,
       sendCacheHeaders,
     });
 
-    return new Response(JSON.stringify({ metadata, data }), {
+    return {
       status: 200,
       headers,
-    });
+      body: { kind: "text", text: JSON.stringify({ metadata, data }) },
+    };
   } catch (err) {
     if (err instanceof ShapeValidationError) {
-      return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+      return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
     }
-    return jsonError(
+    if (isTransientDatabaseError(err)) {
+      return transientDatabaseErrorPlan(sendCacheHeaders);
+    }
+    return jsonErrorPlan(
       err instanceof Error ? err.message : "Invalid subset query",
       400,
       sendCacheHeaders
@@ -932,7 +1180,8 @@ function parseShapeRequest(
     liveSseParam !== "false" &&
     liveSseParam !== "0";
 
-  const subset = extractSubsetParams(method, sp, postBody);
+  const rawSearch = url.search;
+  const subset = extractSubsetParams(method, sp, rawSearch, postBody);
 
   if (liveSse && !live && !subset) {
     throw new ShapeValidationError(
@@ -942,8 +1191,8 @@ function parseShapeRequest(
   }
 
   const where = sp.get("where") ?? undefined;
-  const baseParams = extractBaseShapeParams(sp);
-  if (Object.keys(baseParams).length > 0) {
+  const baseParams = extractBaseShapeParams(sp, rawSearch);
+  if (baseParams) {
     validateSequentialParams(baseParams, "params");
   }
 
@@ -990,7 +1239,7 @@ function parseShapeRequest(
       schema,
       table,
       where,
-      params: Object.keys(baseParams).length > 0 ? baseParams : undefined,
+      params: baseParams,
       columns,
       replica,
     },
@@ -1005,14 +1254,20 @@ function parseShapeRequest(
   };
 }
 
-function extractBaseShapeParams(sp: URLSearchParams): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+function extractBaseShapeParams(
+  sp: URLSearchParams,
+  rawSearch: string
+): Record<string, unknown> | undefined {
+  if (!rawSearch.includes("params") && !rawSearch.includes("%")) {
+    return undefined;
+  }
+  let out: Record<string, unknown> | undefined;
   const rawJsonParams = sp.get("params");
   if (rawJsonParams) {
     try {
       const parsed = JSON.parse(rawJsonParams) as Record<string, unknown>;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        Object.assign(out, parsed);
+        out = { ...parsed };
       }
     } catch {
       throw new ShapeValidationError("params", "must be valid JSON object");
@@ -1020,17 +1275,18 @@ function extractBaseShapeParams(sp: URLSearchParams): Record<string, unknown> {
   }
 
   for (const [key, value] of sp.entries()) {
+    if (!key.startsWith("params")) continue;
     const bracketMatch = /^params\[([^\]]+)\]$/.exec(key);
     if (bracketMatch) {
-      out[bracketMatch[1]!] = value;
+      (out ??= {})[bracketMatch[1]!] = value;
       continue;
     }
     const dotMatch = /^params\.(.+)$/.exec(key);
     if (dotMatch) {
-      out[dotMatch[1]!] = value;
+      (out ??= {})[dotMatch[1]!] = value;
     }
   }
-  return out;
+  return out && Object.keys(out).length > 0 ? out : undefined;
 }
 
 const SUBSET_BODY_KEYS = new Set([
@@ -1049,87 +1305,102 @@ const SUBSET_BODY_KEYS = new Set([
 function extractSubsetParams(
   method: string,
   sp: URLSearchParams,
+  rawSearch: string,
   postBody: Record<string, unknown> | null
 ): SubsetParams | undefined {
-  let hasAnySubsetParam = method === "POST";
+  const mayHaveQuerySubset =
+    rawSearch.includes("subset__") || rawSearch.includes("%");
+  if (method !== "POST" && !postBody && !mayHaveQuerySubset) {
+    return undefined;
+  }
+
+  let hasQuerySubsetParam = false;
+  if (mayHaveQuerySubset) {
+    for (const key of sp.keys()) {
+      if (key.startsWith("subset__")) {
+        hasQuerySubsetParam = true;
+        break;
+      }
+    }
+  }
+  if (method !== "POST" && !postBody && !hasQuerySubsetParam) {
+    return undefined;
+  }
+
+  let hasAnySubsetParam = method === "POST" || hasQuerySubsetParam;
   const subset: SubsetParams = {};
-
-  // 1. Check `subset__*` query parameters
-  for (const key of sp.keys()) {
-    if (key.startsWith("subset__")) {
-      hasAnySubsetParam = true;
-      break;
-    }
-  }
-
-  if (sp.has("subset__where")) {
-    subset.where = sp.get("subset__where")!;
-  }
-  if (sp.has("subset__order_by")) {
-    subset.orderBy = sp.get("subset__order_by")!;
-  }
-  if (sp.has("subset__limit")) {
-    const raw = sp.get("subset__limit")!;
-    const n = Number(raw);
-    if (!Number.isFinite(n) || raw.trim() === "") {
-      throw new ShapeValidationError("subset.limit", "must be an integer");
-    }
-    subset.limit = n;
-  }
-  if (sp.has("subset__offset")) {
-    const raw = sp.get("subset__offset")!;
-    const n = Number(raw);
-    if (!Number.isFinite(n) || raw.trim() === "") {
-      throw new ShapeValidationError("subset.offset", "must be an integer");
-    }
-    subset.offset = n;
-  }
-  if (sp.has("subset__where_expr")) {
-    try {
-      subset.whereExpr = JSON.parse(
-        sp.get("subset__where_expr")!
-      ) as SerializedExpression;
-    } catch {
-      throw new ShapeValidationError(
-        "subset.where_expr",
-        "must be valid JSON"
-      );
-    }
-  }
-  if (sp.has("subset__order_by_expr")) {
-    try {
-      subset.orderByExpr = JSON.parse(
-        sp.get("subset__order_by_expr")!
-      ) as SerializedOrderByClause[];
-    } catch {
-      throw new ShapeValidationError(
-        "subset.order_by_expr",
-        "must be valid JSON"
-      );
-    }
-  }
-
   const subsetParamsObj: Record<string, unknown> = {};
-  if (sp.has("subset__params")) {
-    try {
-      const parsed = JSON.parse(sp.get("subset__params")!);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+
+  if (hasQuerySubsetParam) {
+    if (sp.has("subset__where")) {
+      subset.where = sp.get("subset__where")!;
+    }
+    if (sp.has("subset__order_by")) {
+      subset.orderBy = sp.get("subset__order_by")!;
+    }
+    if (sp.has("subset__limit")) {
+      const raw = sp.get("subset__limit")!;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || raw.trim() === "") {
+        throw new ShapeValidationError("subset.limit", "must be an integer");
+      }
+      subset.limit = n;
+    }
+    if (sp.has("subset__offset")) {
+      const raw = sp.get("subset__offset")!;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || raw.trim() === "") {
+        throw new ShapeValidationError("subset.offset", "must be an integer");
+      }
+      subset.offset = n;
+    }
+    if (sp.has("subset__where_expr")) {
+      try {
+        subset.whereExpr = JSON.parse(
+          sp.get("subset__where_expr")!
+        ) as SerializedExpression;
+      } catch {
         throw new ShapeValidationError(
-          "subset.params",
-          "must be a JSON map of parameter indices"
+          "subset.where_expr",
+          "must be valid JSON"
         );
       }
-      Object.assign(subsetParamsObj, parsed);
-    } catch (err) {
-      if (err instanceof ShapeValidationError) throw err;
-      throw new ShapeValidationError("subset.params", "must be valid JSON");
     }
-  }
-  for (const [key, value] of sp.entries()) {
-    const m = /^subset__params(?:\[([^\]]+)\]|\.(.+))$/.exec(key);
-    if (m) {
-      const paramKey = (m[1] ?? m[2])!;
-      subsetParamsObj[paramKey] = value;
+    if (sp.has("subset__order_by_expr")) {
+      try {
+        subset.orderByExpr = JSON.parse(
+          sp.get("subset__order_by_expr")!
+        ) as SerializedOrderByClause[];
+      } catch {
+        throw new ShapeValidationError(
+          "subset.order_by_expr",
+          "must be valid JSON"
+        );
+      }
+    }
+
+    if (sp.has("subset__params")) {
+      try {
+        const parsed = JSON.parse(sp.get("subset__params")!);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new ShapeValidationError(
+            "subset.params",
+            "must be a JSON map of parameter indices"
+          );
+        }
+        Object.assign(subsetParamsObj, parsed);
+      } catch (err) {
+        if (err instanceof ShapeValidationError) throw err;
+        throw new ShapeValidationError("subset.params", "must be valid JSON");
+      }
+    }
+    for (const [key, value] of sp.entries()) {
+      if (!key.startsWith("subset__params")) continue;
+      const m = /^subset__params(?:\[([^\]]+)\]|\.(.+))$/.exec(key);
+      if (m) {
+        const paramKey = (m[1] ?? m[2])!;
+        subsetParamsObj[paramKey] = value;
+      }
     }
   }
 
@@ -1209,25 +1480,26 @@ function extractSubsetParams(
   return subset;
 }
 
-async function serveLiveLongPoll(
-  request: Request,
+async function serveLiveLongPollPlan(
+  method: string,
+  signal: AbortSignal,
   shape: ShapeInstance,
   shapeManager: ShapeManager,
   parsedReq: ParsedShapeRequest,
   timeoutMs: number,
   sendCacheHeaders: boolean
-): Promise<Response> {
+): Promise<ElectricResponsePlan> {
   let immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
   if (!immediate) {
     const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-    return mustRefetchResponse(fresh.handle, sendCacheHeaders);
+    return mustRefetchPlan(fresh.handle, sendCacheHeaders);
   }
 
   if (immediate.rawJsonItems.length === 0) {
     const waitResult = await shape.waitForChanges(
       parsedReq.offset,
-      timeoutMs,
-      request.signal
+      shapeManager.isDraining ? 0 : timeoutMs,
+      signal
     );
 
     if (waitResult === "invalidated" || shape.isInvalidated) {
@@ -1238,31 +1510,30 @@ async function serveLiveLongPoll(
       } catch {
         // Ignore
       }
-      return mustRefetchResponse(replacement, sendCacheHeaders);
+      return mustRefetchPlan(replacement, sendCacheHeaders);
     }
 
     if (waitResult === "aborted") {
-      return new Response(null, { status: 204, headers: baseCorsHeaders() });
+      return {
+        status: 204,
+        headers: baseCorsHeaders(),
+        body: { kind: "empty" },
+      };
     }
 
     immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!immediate) {
       const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-      return mustRefetchResponse(fresh.handle, sendCacheHeaders);
+      return mustRefetchPlan(fresh.handle, sendCacheHeaders);
     }
   }
 
   const noChanges = immediate.rawJsonItems.length === 0;
   const isUpToDate = !immediate.hasMore;
-  let trailingMessage: ShapeLogMessage | null = null;
+  let trailingJson: string | null = null;
   if (isUpToDate) {
     const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
-    trailingMessage = {
-      headers: {
-        control: "up-to-date",
-        global_last_seen_lsn: globalLsn,
-      },
-    };
+    trailingJson = `{"headers":{"control":"up-to-date","global_last_seen_lsn":${JSON.stringify(globalLsn)}}}`;
   }
 
   const nextCursor = computeNextLiveCursor(parsedReq.cursor, timeoutMs);
@@ -1270,36 +1541,39 @@ async function serveLiveLongPoll(
     ? `"${shape.handle}:${parsedReq.offset}:${immediate.nextOffset}:${monotonicEtagNonce++}"`
     : `"${shape.handle}:${parsedReq.offset}:${immediate.nextOffset}"`;
 
-  const headers = buildShapeResponseHeaders({
+  const headers = buildShapeResponseHeadersRecord({
     handle: shape.handle,
     offset: immediate.nextOffset,
     isLive: true,
     isUpToDate,
     isInitialOffset: false,
     hasData: !noChanges,
-    method: request.method,
+    method,
     sendCacheHeaders,
     cursor: nextCursor,
   });
-  headers.set("etag", etag);
+  headers["etag"] = etag;
 
-  return buildRawJsonArrayResponse(
-    immediate.rawJsonItems,
-    trailingMessage,
-    200,
-    headers
-  );
+  return {
+    status: 200,
+    headers,
+    body: {
+      kind: "raw-json-array",
+      rawItems: immediate.rawJsonItems,
+      trailingJson,
+    },
+  };
 }
 
-function serveLiveSse(
-  request: Request,
+function serveLiveSsePlan(
+  signal: AbortSignal,
   shape: ShapeInstance,
   shapeManager: ShapeManager,
   parsedReq: ParsedShapeRequest,
   heartbeatIntervalMs: number,
   sseTimeoutMs: number,
   sendCacheHeaders: boolean
-): Response {
+): ElectricResponsePlan {
   let cursorOffset = parsedReq.offset;
   let closed = false;
   const abortController = new AbortController();
@@ -1308,7 +1582,11 @@ function serveLiveSse(
     closed = true;
     abortController.abort();
   };
-  request.signal.addEventListener("abort", onReqAbort, { once: true });
+  if (signal.aborted) {
+    onReqAbort();
+  } else {
+    signal.addEventListener("abort", onReqAbort, { once: true });
+  }
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
     const parsed = parseConcreteOffset(offsetStr);
@@ -1346,6 +1624,8 @@ function serveLiveSse(
         }
       };
 
+      // Set whenever flushPending() ends a batch with its own `up-to-date` message.
+      let sentUpToDate = false;
       const flushPending = (): boolean => {
         while (true) {
           const batch = shape.readChunkRaw(cursorOffset, parsedReq.limit);
@@ -1359,6 +1639,7 @@ function serveLiveSse(
           cursorOffset = batch.nextOffset;
           enqueueSseRawItems(batch.rawJsonItems);
           if (!batch.hasMore) {
+            sentUpToDate = true;
             enqueueSseMessages([
               {
                 headers: {
@@ -1383,8 +1664,14 @@ function serveLiveSse(
         const startedAt = Date.now();
         while (!closed && !abortController.signal.aborted) {
           const remainingSseLifetime = sseTimeoutMs - (Date.now() - startedAt);
-          if (remainingSseLifetime <= 0) {
-            // Close idle SSE connection cleanly after `sseTimeoutMs` matching upstream `sse_timeout`
+          if (remainingSseLifetime <= 0 || shapeManager.isDraining) {
+            // Close idle SSE connection cleanly after `sseTimeoutMs` matching upstream `sse_timeout`,
+            // or right away while the server drains for shutdown.
+            // A transaction can be applied between the wake-up and this point. The closing
+            // `up-to-date` advertises `global_last_seen_lsn`, which the client resumes from,
+            // so deliver anything pending first or the client would skip it for good.
+            sentUpToDate = false;
+            if (!flushPending() || sentUpToDate) break;
             enqueueSseMessages([
               {
                 headers: {
@@ -1415,7 +1702,9 @@ function serveLiveSse(
           }
 
           if (waitRes === "timeout") {
-            if (Date.now() - startedAt >= sseTimeoutMs) {
+            // A drain wake-up also resolves as "timeout": end the stream with
+            // `up-to-date` (top of the loop) instead of sending an eager keep-alive.
+            if (shapeManager.isDraining || Date.now() - startedAt >= sseTimeoutMs) {
               continue;
             }
             controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
@@ -1430,7 +1719,7 @@ function serveLiveSse(
         // Client disconnected
       } finally {
         closed = true;
-        request.signal.removeEventListener("abort", onReqAbort);
+        signal.removeEventListener("abort", onReqAbort);
         try {
           controller.close();
         } catch {
@@ -1441,11 +1730,11 @@ function serveLiveSse(
     cancel() {
       closed = true;
       abortController.abort();
-      request.signal.removeEventListener("abort", onReqAbort);
+      signal.removeEventListener("abort", onReqAbort);
     },
   });
 
-  const headers = buildShapeResponseHeaders({
+  const headers = buildShapeResponseHeadersRecord({
     handle: shape.handle,
     offset: shape.currentOffset,
     isLive: true,
@@ -1457,19 +1746,18 @@ function serveLiveSse(
     cursor: computeNextLiveCursor(parsedReq.cursor),
     contentType: "text/event-stream",
   });
-  headers.set("connection", "keep-alive");
 
-  return new Response(stream, { status: 200, headers });
+  return { status: 200, headers, body: { kind: "sse", stream } };
 }
 
-function handleDeleteShape(
+function handleDeleteShapePlan(
   url: URL,
   shapeManager: ShapeManager,
   allowShapeDeletion: boolean,
   sendCacheHeaders: boolean
-): Response {
+): ElectricResponsePlan {
   if (!allowShapeDeletion) {
-    return jsonError("Shape deletion is disabled", 405, sendCacheHeaders);
+    return jsonErrorPlan("Shape deletion is disabled", 405, sendCacheHeaders);
   }
 
   const sp = url.searchParams;
@@ -1477,7 +1765,7 @@ function handleDeleteShape(
   const rawTable = sp.get("table") ?? undefined;
 
   if (!handle && !rawTable) {
-    return validationErrorResponse(
+    return validationErrorPlan(
       "handle",
       ["DELETE /v1/shape requires either 'handle' or 'table'"],
       sendCacheHeaders
@@ -1491,7 +1779,7 @@ function handleDeleteShape(
         rawTable,
         sp.get("schema") ?? undefined
       );
-      const params = extractBaseShapeParams(sp);
+      const params = extractBaseShapeParams(sp, url.search);
       const columns = sp.has("columns")
         ? parseColumnsParameter(sp.get("columns")!)
         : undefined;
@@ -1499,154 +1787,220 @@ function handleDeleteShape(
         schema,
         table,
         where: sp.get("where") ?? undefined,
-        params: Object.keys(params).length > 0 ? params : undefined,
+        params,
         columns,
         replica: sp.get("replica") === "full" ? "full" : "default",
       };
     } catch (err) {
       if (err instanceof ShapeValidationError) {
-        return validationErrorResponse(err.field, err.reasons, sendCacheHeaders);
+        return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
       }
-      return jsonError("Invalid request", 400, sendCacheHeaders);
+      return jsonErrorPlan("Invalid request", 400, sendCacheHeaders);
     }
   }
 
   if (definition && handle) {
     const active = shapeManager.getActiveShapeByDefinition(definition);
     if (active && active.handle !== handle) {
-      return jsonError(
+      return jsonErrorPlan(
         "The specified shape definition and handle do not match.",
         400,
         sendCacheHeaders
       );
     }
     if (!active && !shapeManager.getShapeByHandle(handle)) {
-      return jsonError("Shape not found", 404, sendCacheHeaders);
+      return jsonErrorPlan("Shape not found", 404, sendCacheHeaders);
     }
   } else if (definition && !handle) {
     const active = shapeManager.getActiveShapeByDefinition(definition);
     if (!active) {
-      return jsonError("Shape not found", 404, sendCacheHeaders);
+      return jsonErrorPlan("Shape not found", 404, sendCacheHeaders);
     }
   } else if (handle && !shapeManager.getShapeByHandle(handle)) {
-    return jsonError("Shape not found", 404, sendCacheHeaders);
+    return jsonErrorPlan("Shape not found", 404, sendCacheHeaders);
   }
 
   shapeManager.deleteShape({ handle, definition });
-  return new Response(null, { status: 202, headers: baseCorsHeaders() });
+  return {
+    status: 202,
+    headers: baseCorsHeaders(),
+    body: { kind: "empty" },
+  };
 }
 
-function mustRefetchResponse(
+const MUST_REFETCH_BODY_JSON = JSON.stringify([
+  { headers: { control: "must-refetch" } },
+]);
+
+function mustRefetchPlan(
   replacementHandle: string | null,
   sendCacheHeaders = true
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
-  if (sendCacheHeaders) {
-    const age = replacementHandle ? 60 : 1;
-    headers.set("cache-control", `public, max-age=${age}, must-revalidate`);
-  } else {
-    headers.set("cache-control", "max-age=0, private, must-revalidate");
-  }
+): ElectricResponsePlan {
+  const headers: Record<string, string> = {
+    ...BASE_CORS_HEADERS,
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": sendCacheHeaders
+      ? `public, max-age=${replacementHandle ? 60 : 1}, must-revalidate`
+      : "max-age=0, private, must-revalidate",
+  };
   if (replacementHandle) {
-    headers.set(SHAPE_HANDLE_HEADER, replacementHandle);
+    headers[SHAPE_HANDLE_HEADER] = replacementHandle;
   }
-  const body: ShapeLogMessage[] = [{ headers: { control: "must-refetch" } }];
-  return new Response(JSON.stringify(body), { status: 409, headers });
+  return {
+    status: 409,
+    headers,
+    body: { kind: "text", text: MUST_REFETCH_BODY_JSON },
+  };
 }
 
-function validationErrorResponse(
+function validationErrorPlan(
   field: string,
   reasons: string[],
   sendCacheHeaders = true
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
+): ElectricResponsePlan {
+  const headers: Record<string, string> = {
+    ...BASE_CORS_HEADERS,
+    "content-type": "application/json; charset=utf-8",
+  };
   if (sendCacheHeaders) {
-    headers.set("cache-control", "no-store");
-    headers.set("surrogate-control", "no-store");
+    headers["cache-control"] = "no-store";
+    headers["surrogate-control"] = "no-store";
   }
-  return new Response(
-    JSON.stringify({
-      message: "Invalid request",
-      errors: { [field]: reasons },
-    }),
-    { status: 400, headers }
-  );
-}
-
-function buildRawJsonArrayResponse(
-  rawItems: string[],
-  trailingMessage: ShapeLogMessage | null,
-  status: number,
-  headers: Headers
-): Response {
-  const trailingJson = trailingMessage ? JSON.stringify(trailingMessage) : null;
-  if (rawItems.length === 0) {
-    const body = trailingJson ? `[${trailingJson}]` : "[]";
-    return new Response(body, { status, headers });
-  }
-
-  // Fast synchronous assembly for modest chunks
-  if (rawItems.length <= 512) {
-    const joined = rawItems.join(",");
-    const body = trailingJson ? `[${joined},${trailingJson}]` : `[${joined}]`;
-    return new Response(body, { status, headers });
-  }
-
-  // Chunked UTF-8 streaming for large log slices so V8 never allocates one giant string
-  const SLICE_BATCH = 256;
-  let offset = 0;
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (offset === 0) {
-        const end = Math.min(SLICE_BATCH, rawItems.length);
-        const firstSlice = "[" + rawItems.slice(0, end).join(",");
-        offset = end;
-        if (offset >= rawItems.length) {
-          const suffix = trailingJson ? `,${trailingJson}]` : "]";
-          controller.enqueue(textEncoder.encode(firstSlice + suffix));
-          controller.close();
-        } else {
-          controller.enqueue(textEncoder.encode(firstSlice));
-        }
-        return;
-      }
-
-      if (offset < rawItems.length) {
-        const end = Math.min(offset + SLICE_BATCH, rawItems.length);
-        const sliceStr = "," + rawItems.slice(offset, end).join(",");
-        offset = end;
-        if (offset >= rawItems.length) {
-          const suffix = trailingJson ? `,${trailingJson}]` : "]";
-          controller.enqueue(textEncoder.encode(sliceStr + suffix));
-          controller.close();
-        } else {
-          controller.enqueue(textEncoder.encode(sliceStr));
-        }
-      }
+  return {
+    status: 400,
+    headers,
+    body: {
+      kind: "text",
+      text: JSON.stringify({
+        message: "Invalid request",
+        errors: { [field]: reasons },
+      }),
     },
-  });
-
-  return new Response(stream, { status, headers });
+  };
 }
 
-function jsonResponse(data: unknown, status: number): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
-  return new Response(JSON.stringify(data), { status, headers });
+function jsonPlan(data: unknown, status: number): ElectricResponsePlan {
+  return {
+    status,
+    headers: {
+      ...BASE_CORS_HEADERS,
+      "content-type": "application/json; charset=utf-8",
+    },
+    body: { kind: "text", text: JSON.stringify(data) },
+  };
 }
 
-function jsonError(
+/** SQLSTATE classes and codes that mean "try again", not "your request is wrong". */
+const TRANSIENT_SQLSTATE =
+  /^(?:08...|53...|57...|40001|40P01|55P03|55006)$/;
+
+/** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
+const TRANSIENT_CONNECTION_MESSAGE =
+  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
+
+/**
+ * True when creating a shape failed because Postgres could not be reached or was shutting
+ * down, restarting or out of connections, rather than because of the shape definition.
+ * Errors that cross the snapshot worker boundary arrive as plain `Error`s, so the SQLSTATE
+ * is also read from the `Postgres query error (XXXXX): ...` message.
+ */
+export function isTransientDatabaseError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const sqlState =
+    err instanceof PostgresQueryError
+      ? err.code
+      : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
+  if (sqlState) return TRANSIENT_SQLSTATE.test(sqlState);
+  const errno = (err as NodeJS.ErrnoException).code;
+  if (typeof errno === "string" && TRANSIENT_CONNECTION_MESSAGE.test(errno)) {
+    return true;
+  }
+  return TRANSIENT_CONNECTION_MESSAGE.test(err.message);
+}
+
+function transientDatabaseErrorPlan(
+  sendCacheHeaders: boolean
+): ElectricResponsePlan {
+  const plan = jsonErrorPlan(
+    "Database is temporarily unavailable, retry shortly",
+    503,
+    sendCacheHeaders
+  );
+  plan.headers["retry-after"] = "1";
+  plan.headers["cache-control"] = "no-store";
+  return plan;
+}
+
+function jsonErrorPlan(
   message: string,
   status: number,
   sendCacheHeaders = true
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
+): ElectricResponsePlan {
+  const headers: Record<string, string> = {
+    ...BASE_CORS_HEADERS,
+    "content-type": "application/json; charset=utf-8",
+  };
   if (sendCacheHeaders) {
-    headers.set("cache-control", "no-store");
-    headers.set("surrogate-control", "no-store");
+    headers["cache-control"] = "no-store";
+    headers["surrogate-control"] = "no-store";
   }
-  return new Response(JSON.stringify({ message }), { status, headers });
+  return {
+    status,
+    headers,
+    body: { kind: "text", text: JSON.stringify({ message }) },
+  };
+}
+
+function planToWebResponse(plan: ElectricResponsePlan): Response {
+  switch (plan.body.kind) {
+    case "web-response":
+      return plan.body.response;
+    case "empty":
+      return new Response(null, { status: plan.status, headers: plan.headers });
+    case "text":
+      return new Response(plan.body.text, {
+        status: plan.status,
+        headers: plan.headers,
+      });
+    case "sse":
+      return new Response(plan.body.stream, {
+        status: plan.status,
+        headers: plan.headers,
+      });
+    case "raw-json-array": {
+      const { rawItems, trailingJson } = plan.body;
+      if (rawItems.length === 0) {
+        const body = trailingJson ? `[${trailingJson}]` : "[]";
+        return new Response(body, {
+          status: plan.status,
+          headers: plan.headers,
+        });
+      }
+      if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
+        const joined = rawItems.join(",");
+        const body = trailingJson
+          ? `[${joined},${trailingJson}]`
+          : `[${joined}]`;
+        return new Response(body, {
+          status: plan.status,
+          headers: plan.headers,
+        });
+      }
+      const iter = yieldRawJsonArraySlices(rawItems, trailingJson);
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = iter.next();
+          if (next.done) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(textEncoder.encode(next.value));
+        },
+      });
+      return new Response(stream, {
+        status: plan.status,
+        headers: plan.headers,
+      });
+    }
+  }
 }
