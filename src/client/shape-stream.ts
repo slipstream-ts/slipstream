@@ -12,6 +12,7 @@
  */
 
 import { doesTagMatchPattern } from "../engine/subquery-tags.ts";
+import { compareOffsets, parseConcreteOffset } from "../offset.ts";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   CHUNK_UP_TO_DATE_HEADER,
@@ -545,7 +546,16 @@ export class ShapeStream {
               typeof parsed.headers.global_last_seen_lsn === "string" &&
               parsed.headers.global_last_seen_lsn.length > 0
             ) {
-              this.currentOffset = `${parsed.headers.global_last_seen_lsn}_0`;
+              const candidate: `${string}_${number}` = `${parsed.headers.global_last_seen_lsn}_0`;
+              if (
+                parseConcreteOffset(candidate) !== null &&
+                (this.currentOffset === "-1" ||
+                  this.currentOffset === "now" ||
+                  (parseConcreteOffset(this.currentOffset) !== null &&
+                    compareOffsets(candidate, this.currentOffset) > 0))
+              ) {
+                this.currentOffset = candidate;
+              }
             }
             if (parsed.headers.control === "must-refetch") {
               await this.handleReset(undefined);
