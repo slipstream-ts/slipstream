@@ -1234,6 +1234,33 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
     } finally {
       await quotaServer.stop();
     }
+
+    // 4. Unauthenticated / open endpoints pin callers to `"anon"` so rotating unverified
+    // `Authorization` headers cannot mint fake principal buckets beyond `maxPersistedQueriesPerPrincipal`!
+    const openQuotaServer = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      maxPersistedQueriesPerPrincipal: 2,
+      maxPersistedQueries: 10,
+      livePollTimeoutMs: 5_000,
+    });
+    try {
+      for (let i = 1; i <= 5; i++) {
+        const r = await fetch(
+          `${openQuotaServer.url}/v1/query?sql=${encodeURIComponent(`SELECT id, ${i} AS seq FROM users`)}&format=rows`,
+          { headers: { Authorization: `Bearer forged-${i}` } }
+        );
+        assert.equal(r.status, 200);
+      }
+      assert.equal(
+        openQuotaServer.liveQueryManager.listAllHandles().length,
+        2,
+        "Unauthenticated requests rotating forged Authorization headers must stay capped at maxPersistedQueriesPerPrincipal"
+      );
+    } finally {
+      await openQuotaServer.stop();
+    }
   });
 });
 
