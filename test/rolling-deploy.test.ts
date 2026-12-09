@@ -799,8 +799,10 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
                 offset = res.headers.get("electric-offset") ?? offset;
                 await res.arrayBuffer();
               } else {
+                const retryHeader = Number(res.headers.get("retry-after") ?? "0");
                 await res.arrayBuffer();
-                await sleep(25);
+                // Honor the server's Retry-After signal (capped for fast test runtime)
+                await sleep(retryHeader > 0 ? 220 : 25);
               }
             } catch (err) {
               const e = err as { code?: string; cause?: { code?: string } };

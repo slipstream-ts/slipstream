@@ -357,6 +357,7 @@ export async function startElectricServer(
 
   const activeSockets = new Set<import("node:net").Socket>();
   const inFlight = new Set<http.ServerResponse>();
+  let tracksConnections = false;
   let servedAnyRequest = false;
   let draining = false;
   let onRequestDone: (() => void) | null = null;
@@ -533,6 +534,7 @@ export async function startElectricServer(
   nodeServer.headersTimeout = 66_000;
 
   nodeServer.on("connection", (sock) => {
+    tracksConnections = true;
     activeSockets.add(sock);
     sock.on("close", () => {
       activeSockets.delete(sock);
@@ -620,24 +622,40 @@ export async function startElectricServer(
         );
 
         if (servedAnyRequest) {
-          // 3b. Short grace so pooled keep-alive clients that just got a 200 response send
-          //     their next request now and receive `503 Retry-After: 1` + `Connection: close`
-          //     instead of racing `nodeServer.close()`. Note: Bun's uWebSockets `node:http`
-          //     does not emit `server.on("connection")` (`activeSockets.size` is always 0 on Bun),
-          //     so we must not short-circuit this grace window on `activeSockets.size === 0`.
-          await new Promise((r) =>
-            setTimeout(r, Math.max(0, Math.min(200, drainDeadline - Date.now())))
-          );
+          if (tracksConnections) {
+            // 3b (Node): `activeSockets` tracks every accepted TCP socket; exit as soon as
+            //    pooled keep-alive sockets retire (typically <5ms) so `listen_fd` closes
+            //    before fast-polling clients reconnect.
+            await waitUntil(
+              () => activeSockets.size === 0 && inFlight.size === 0,
+              Math.min(drainDeadline, Date.now() + 200)
+            );
+          } else {
+            // 3b (Bun): uWebSockets `node:http` never emits `server.on("connection")`, so
+            //    give pooled keep-alive clients a short grace window to send their next
+            //    request and observe `503 Retry-After: 1` + `Connection: close`.
+            await new Promise((r) =>
+              setTimeout(r, Math.max(0, Math.min(200, drainDeadline - Date.now())))
+            );
+          }
         }
 
-        // 4. Stop listening, close any truly idle sockets via FIN, let final 503 responses flush,
-        //    and only force-destroy sockets that linger past the deadline.
+        // 4. Stop accepting new TCP connections first, let any socket accepted right before
+        //    `nodeServer.close()` deliver its request and receive 503, then close idle sockets.
         const closed = new Promise<void>((resolve) =>
           nodeServer.close(() => resolve())
         );
+        if (tracksConnections && activeSockets.size > 0) {
+          await waitUntil(
+            () => activeSockets.size === 0 && inFlight.size === 0,
+            Math.min(drainDeadline, Date.now() + 50)
+          );
+        }
         nodeServer.closeIdleConnections?.();
         await waitUntil(
-          () => inFlight.size === 0 && activeSockets.size === 0,
+          () =>
+            inFlight.size === 0 &&
+            (!tracksConnections || activeSockets.size === 0),
           Math.min(drainDeadline, Date.now() + 500)
         );
         for (const sock of activeSockets) {
