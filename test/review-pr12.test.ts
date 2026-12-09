@@ -651,4 +651,45 @@ describe("Auth hook: CORS and startup", () => {
       }
     }
   });
+
+  it("allows an onDelete hook to authorize DELETE requests without a shape hook when ELECTRIC_SECRET protects reads", async () => {
+    const server = await startMockServer(
+      defineAuth({
+        async onDelete({ request }) {
+          return request.headers.get("x-delete-admin") === "yes";
+        },
+      }),
+      { secret: "read-secret-123" }
+    );
+    try {
+      // Reads still require ELECTRIC_SECRET because there is no `shape` hook
+      const unauthRead = await server.handler(
+        new Request(shapeUrl(server.url, {}))
+      );
+      assert.equal(unauthRead.status, 401);
+
+      const authRead = await server.handler(
+        new Request(shapeUrl(server.url, { secret: "read-secret-123" }))
+      );
+      assert.equal(authRead.status, 200);
+      const handle = authRead.headers.get("electric-handle")!;
+
+      // Unauthenticated DELETE without admin header is denied by `onDelete` (403, not 401)
+      const deniedDel = await server.handler(
+        new Request(shapeUrl(server.url, { handle }), { method: "DELETE" })
+      );
+      assert.equal(deniedDel.status, 403);
+
+      // Admin-authorized DELETE succeeds via `onDelete` without needing ELECTRIC_SECRET
+      const okDel = await server.handler(
+        new Request(shapeUrl(server.url, { handle }), {
+          method: "DELETE",
+          headers: { "x-delete-admin": "yes" },
+        })
+      );
+      assert.equal(okDel.status, 202);
+    } finally {
+      await server.stop();
+    }
+  });
 });

@@ -352,7 +352,10 @@ export function createElectricCoreHandler(
       hasValidSecret =
         constantTimeSecretEqual(querySecret, options.secret) ||
         constantTimeSecretEqual(bearer, options.secret);
-      if (!hasValidSecret && !normalizedAuth?.shape) {
+      const canDelegateToAuth =
+        Boolean(normalizedAuth?.shape) ||
+        (method === "DELETE" && Boolean(normalizedAuth?.onDelete));
+      if (!hasValidSecret && !canDelegateToAuth) {
         return jsonErrorPlan(
           "Unauthorized: invalid or missing secret",
           401,
