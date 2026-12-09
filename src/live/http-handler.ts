@@ -117,6 +117,36 @@ export interface LiveQueryHttpHandlerOptions {
 }
 
 const textEncoder = new TextEncoder();
+let monotonicEtagNonce = 1;
+
+function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
+  if (!headerVal) return false;
+  const cleanTarget = etag.replace(/^W\//, "").replace(/^"|"$/g, "");
+  return headerVal.split(",").some((part) => {
+    const trimmed = part.trim();
+    if (trimmed === "*") return true;
+    const cleanPart = trimmed.replace(/^W\//, "").replace(/^"|"$/g, "");
+    return cleanPart === cleanTarget;
+  });
+}
+
+function appendHeaderToken(
+  headers: Headers,
+  headerName: string,
+  token: string
+): void {
+  const existing = headers.get(headerName);
+  if (!existing) {
+    headers.set(headerName, token);
+    return;
+  }
+  const hasToken = existing
+    .split(",")
+    .some((p) => p.trim().toLowerCase() === token.toLowerCase());
+  if (!hasToken) {
+    headers.set(headerName, `${existing}, ${token}`);
+  }
+}
 
 export function normalizeLiveAuthParams(
   input: LiveAuthParamsInput | undefined
@@ -215,10 +245,17 @@ export function applyLiveQueryAuthTransform(
   return { sql, params };
 }
 
-function ensureCorsHeaders(res: Response): Response {
-  if (res.headers.has("access-control-allow-origin")) return res;
-  const headers = new Headers(baseCorsHeaders());
-  res.headers.forEach((v, k) => headers.set(k, v));
+function ensureCorsHeaders(res: Response, varyAuth = false): Response {
+  const headers = res.headers.has("access-control-allow-origin")
+    ? new Headers(res.headers)
+    : (() => {
+        const h = new Headers(baseCorsHeaders());
+        res.headers.forEach((v, k) => h.set(k, v));
+        return h;
+      })();
+  if (varyAuth) {
+    appendHeaderToken(headers, "vary", "Authorization");
+  }
   return new Response(res.body, {
     status: res.status,
     statusText: res.statusText,
@@ -256,10 +293,14 @@ export function createLiveQueryHttpHandler(
 
     // When no `authorizeQuery` hook is configured, enforce `options.secret` if set
     if (!options.authorizeQuery && options.secret && !hasValidSecret) {
-      return jsonResponse(
-        { message: "Unauthorized: invalid or missing secret" },
-        401,
-        sendCacheHeaders
+      return attachExtraHeaders(
+        jsonResponse(
+          { message: "Unauthorized: invalid or missing secret" },
+          401,
+          false
+        ),
+        undefined,
+        true
       );
     }
 
@@ -333,7 +374,7 @@ export function createLiveQueryHttpHandler(
       );
     }
 
-    let forcePrivateCache = false;
+    let forcePrivateCache = Boolean(options.secret);
     let extraAuthHeaders: Record<string, string> | undefined;
 
     if (options.authorizeQuery) {
@@ -350,10 +391,14 @@ export function createLiveQueryHttpHandler(
       });
 
       if (authRes instanceof Response) {
-        return ensureCorsHeaders(authRes);
+        return ensureCorsHeaders(authRes, true);
       }
       if (authRes === false) {
-        return jsonResponse({ message: "Forbidden" }, 403, false);
+        return attachExtraHeaders(
+          jsonResponse({ message: "Forbidden" }, 403, false),
+          undefined,
+          true
+        );
       }
       if (authRes && typeof authRes === "object") {
         try {
@@ -365,10 +410,14 @@ export function createLiveQueryHttpHandler(
             err instanceof LiveSqlSyntaxError ||
             err instanceof LiveSqlValidationError
           ) {
-            return jsonResponse(
-              { message: err.message },
-              err.statusCode,
-              false
+            return attachExtraHeaders(
+              jsonResponse(
+                { message: err.message },
+                err.statusCode,
+                false
+              ),
+              undefined,
+              true
             );
           }
           throw err;
@@ -415,7 +464,8 @@ export function createLiveQueryHttpHandler(
             200,
             false
           ),
-          extraAuthHeaders
+          extraAuthHeaders,
+          forcePrivateCache
         );
       } catch (err) {
         return mapQueryErrorToResponse(err, effectiveSendCache);
@@ -482,7 +532,8 @@ export function createLiveQueryHttpHandler(
     if (handleStale) {
       return attachExtraHeaders(
         mustRefetchResponse(instance.handle, effectiveSendCache),
-        extraAuthHeaders
+        extraAuthHeaders,
+        forcePrivateCache
       );
     }
 
@@ -528,9 +579,17 @@ export function createLiveQueryHttpHandler(
         cacheMaxAge,
         cacheStaleAge,
       });
+      if (request.method === "GET") {
+        headers.set(
+          "etag",
+          `"${instance.handle}:now:${latest}:${monotonicEtagNonce++}"`
+        );
+        appendHeaderToken(headers, "access-control-expose-headers", "etag");
+      }
       return attachExtraHeaders(
         new Response(`[${JSON.stringify(upToDate)}]`, { status: 200, headers }),
-        extraAuthHeaders
+        extraAuthHeaders,
+        forcePrivateCache
       );
     }
 
@@ -546,7 +605,7 @@ export function createLiveQueryHttpHandler(
         prevCursor,
         sendCacheHeaders: effectiveSendCache,
       });
-      return attachExtraHeaders(sseRes, extraAuthHeaders);
+      return attachExtraHeaders(sseRes, extraAuthHeaders, forcePrivateCache);
     }
 
     if (isLive) {
@@ -561,7 +620,8 @@ export function createLiveQueryHttpHandler(
           const fresh = await liveQueryManager.getOrCreateQuery({ sql, params });
           return attachExtraHeaders(
             mustRefetchResponse(fresh.instance.handle, effectiveSendCache),
-            extraAuthHeaders
+            extraAuthHeaders,
+            forcePrivateCache
           );
         }
         chunk = instance.readChunkRaw(rawOffset, defaultPageSize);
@@ -599,31 +659,17 @@ export function createLiveQueryHttpHandler(
       });
       return attachExtraHeaders(
         new Response(`[${items.join(",")}]`, { status: 200, headers }),
-        extraAuthHeaders
+        extraAuthHeaders,
+        forcePrivateCache
       );
     }
 
     // Non-live initial / catch-up chunk read (`offset=-1` or concrete offset)
     const isInitialOffset = rawOffset === "-1";
     const chunk = instance.readChunkRaw(rawOffset, defaultPageSize);
-    const items = [...chunk.rawJsonItems];
 
     // Protocol invariant (AGENTS.md): `offset=-1` responses must NEVER include `electric-up-to-date`!
     const isUpToDate = !isInitialOffset && !chunk.hasMore;
-    if (isUpToDate) {
-      const lsnStr = String(
-        liveQueryManager.getGlobalLastSeenLsn() ||
-          instance.getGlobalLastSeenLsn()
-      );
-      items.push(
-        JSON.stringify({
-          headers: {
-            control: "up-to-date",
-            global_last_seen_lsn: lsnStr,
-          },
-        } satisfies ControlMessage)
-      );
-    }
 
     const headers = buildShapeResponseHeaders({
       handle: instance.handle,
@@ -639,9 +685,39 @@ export function createLiveQueryHttpHandler(
       cacheStaleAge,
     });
 
+    if (request.method === "GET") {
+      const etag = `"${instance.handle}:${rawOffset}:${chunk.nextOffset}"`;
+      headers.set("etag", etag);
+      appendHeaderToken(headers, "access-control-expose-headers", "etag");
+      if (matchIfNoneMatch(request.headers.get("if-none-match"), etag)) {
+        return attachExtraHeaders(
+          new Response(null, { status: 304, headers }),
+          extraAuthHeaders,
+          forcePrivateCache
+        );
+      }
+    }
+
+    const items = [...chunk.rawJsonItems];
+    if (isUpToDate) {
+      const lsnStr = String(
+        liveQueryManager.getGlobalLastSeenLsn() ||
+          instance.getGlobalLastSeenLsn()
+      );
+      items.push(
+        JSON.stringify({
+          headers: {
+            control: "up-to-date",
+            global_last_seen_lsn: lsnStr,
+          },
+        } satisfies ControlMessage)
+      );
+    }
+
     return attachExtraHeaders(
       new Response(`[${items.join(",")}]`, { status: 200, headers }),
-      extraAuthHeaders
+      extraAuthHeaders,
+      forcePrivateCache
     );
   };
 }
@@ -932,12 +1008,21 @@ function jsonResponse(
 
 function attachExtraHeaders(
   response: Response,
-  extra?: Record<string, string>
+  extra?: Record<string, string>,
+  varyAuthorization = false
 ): Response {
-  if (!extra) return response;
+  if (!extra && !varyAuthorization) return response;
   const headers = new Headers(response.headers);
-  for (const [k, v] of Object.entries(extra)) {
-    headers.set(k, v);
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      headers.set(k, v);
+    }
+  }
+  if (varyAuthorization) {
+    appendHeaderToken(headers, "vary", "Authorization");
+  }
+  if (headers.has("etag")) {
+    appendHeaderToken(headers, "access-control-expose-headers", "etag");
   }
   return new Response(response.body, {
     status: response.status,

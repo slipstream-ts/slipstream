@@ -412,6 +412,215 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("supports public & tenant-scoped ETag / If-None-Match 304 Not Modified revalidation and Vary: Authorization isolation", async () => {
+    const { usersRel, state, snapshotProvider } = createInMemoryTables();
+
+    // 1. Public server (no `authorizeQuery` or `secret`): long-lived public `Cache-Control` + `ETag` + `304 Not Modified`
+    const publicServer = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+    });
+    try {
+      const pubUrl = `${publicServer.url}/v1/query`;
+      const sql = "SELECT id, name FROM users ORDER BY id ASC";
+
+      const res1 = await fetch(
+        `${pubUrl}?sql=${encodeURIComponent(sql)}&offset=-1`
+      );
+      assert.equal(res1.status, 200);
+      assert.match(
+        res1.headers.get("cache-control") ?? "",
+        /public,\s*max-age=604800/
+      );
+      const pubHandle = res1.headers.get(SHAPE_HANDLE_HEADER)!;
+      const pubOffset = res1.headers.get(CHUNK_LAST_OFFSET_HEADER)!;
+      const pubEtag = res1.headers.get("etag")!;
+      assert.equal(pubEtag, `"${pubHandle}:-1:${pubOffset}"`);
+      assert.match(
+        res1.headers.get("access-control-expose-headers") ?? "",
+        /\betag\b/i
+      );
+
+      // Revalidation with exact ETag, weak `W/` ETag, and comma-separated ETag list -> `304 Not Modified`
+      for (const inm of [pubEtag, `W/${pubEtag}`, `"other-tag", ${pubEtag}`]) {
+        const res304 = await fetch(
+          `${pubUrl}?sql=${encodeURIComponent(sql)}&offset=-1`,
+          { headers: { "If-None-Match": inm } }
+        );
+        assert.equal(res304.status, 304);
+        assert.equal(await res304.text(), "");
+        assert.equal(res304.headers.get(SHAPE_HANDLE_HEADER), pubHandle);
+        assert.equal(res304.headers.get(CHUNK_LAST_OFFSET_HEADER), pubOffset);
+        assert.equal(res304.headers.get("etag"), pubEtag);
+        assert.equal(
+          res304.headers.has(CHUNK_UP_TO_DATE_HEADER),
+          false,
+          "offset=-1 304 must never include electric-up-to-date"
+        );
+      }
+
+      // Non-live catch-up offset also supports ETag / 304 until WAL advances `nextOffset`
+      const catchup1 = await fetch(
+        `${pubUrl}?sql=${encodeURIComponent(sql)}&offset=${pubOffset}&handle=${pubHandle}`
+      );
+      assert.equal(catchup1.status, 200);
+      const catchupEtag = catchup1.headers.get("etag")!;
+      assert.ok(catchupEtag.includes(pubHandle));
+
+      const catchup304 = await fetch(
+        `${pubUrl}?sql=${encodeURIComponent(sql)}&offset=${pubOffset}&handle=${pubHandle}`,
+        { headers: { "If-None-Match": catchupEtag } }
+      );
+      assert.equal(catchup304.status, 304);
+      assert.equal(catchup304.headers.has(CHUNK_UP_TO_DATE_HEADER), true);
+
+      // Applying a WAL insert advances `nextOffset`, so old `catchupEtag` now returns `200` with delta!
+      state.lsn = 75n;
+      await publicServer.liveQueryManager.applyTransaction({
+        xid: 30,
+        lsn: 75n,
+        commitTimestampUs: 3000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: usersRel,
+            newRow: { id: 4, org_id: 100, name: "Dan" },
+          },
+        ],
+      });
+      const catchupAfterWal = await fetch(
+        `${pubUrl}?sql=${encodeURIComponent(sql)}&offset=${pubOffset}&handle=${pubHandle}`,
+        { headers: { "If-None-Match": catchupEtag } }
+      );
+      assert.equal(catchupAfterWal.status, 200);
+      assert.notEqual(catchupAfterWal.headers.get("etag"), catchupEtag);
+
+      // `offset=now` emits monotonic distinct ETags
+      const now1 = await fetch(
+        `${pubUrl}?sql=${encodeURIComponent(sql)}&offset=now`
+      );
+      const now2 = await fetch(
+        `${pubUrl}?sql=${encodeURIComponent(sql)}&offset=now`
+      );
+      assert.ok(now1.headers.get("etag")?.includes(":now:"));
+      assert.notEqual(now1.headers.get("etag"), now2.headers.get("etag"));
+    } finally {
+      await publicServer.stop();
+    }
+
+    // 2. Authenticated server (`authorizeQuery`): private `Cache-Control`, `Vary: Authorization`,
+    // and handle-scoped ETags that NEVER match across tenants or unauthenticated callers!
+    const authServer = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      authorizeQuery: ({ request, queryName }) => {
+        const token = request.headers
+          .get("authorization")
+          ?.replace(/^Bearer\s+/i, "");
+        if (!token) {
+          return Response.json({ error: "Missing token" }, { status: 401 });
+        }
+        const orgId =
+          token === "tok-org-100" ? 100 : token === "tok-org-200" ? 200 : null;
+        if (!orgId) return false;
+
+        if (queryName === "orgUsers") {
+          return {
+            sql: "SELECT id, org_id, name FROM users WHERE org_id = $1 ORDER BY id ASC",
+            params: [orgId],
+            headers: {
+              Vary: "Origin",
+              "x-tenant-org": String(orgId),
+            },
+          };
+        }
+        return {
+          andWhere: { sql: "org_id = $1", params: [orgId] },
+        };
+      },
+    });
+
+    try {
+      const authUrl = `${authServer.url}/v1/query?name=orgUsers&offset=-1`;
+
+      // User A (org 100) initial GET
+      const org100Res = await fetch(authUrl, {
+        headers: { Authorization: "Bearer tok-org-100" },
+      });
+      assert.equal(org100Res.status, 200);
+      assert.equal(
+        org100Res.headers.get("cache-control"),
+        "max-age=0, private, must-revalidate"
+      );
+      const varyVal = org100Res.headers.get("vary") ?? "";
+      assert.match(varyVal, /\bOrigin\b/i);
+      assert.match(varyVal, /\bAuthorization\b/i);
+
+      const org100Handle = org100Res.headers.get(SHAPE_HANDLE_HEADER)!;
+      const org100Etag = org100Res.headers.get("etag")!;
+      assert.ok(org100Etag.includes(org100Handle));
+
+      // Same User A sending `If-None-Match` -> `304 Not Modified` with custom auth headers & `Vary` intact
+      const org100Reval = await fetch(authUrl, {
+        headers: {
+          Authorization: "Bearer tok-org-100",
+          "If-None-Match": org100Etag,
+        },
+      });
+      assert.equal(org100Reval.status, 304);
+      assert.equal(await org100Reval.text(), "");
+      assert.equal(org100Reval.headers.get(SHAPE_HANDLE_HEADER), org100Handle);
+      assert.equal(org100Reval.headers.get("x-tenant-org"), "100");
+      assert.match(org100Reval.headers.get("vary") ?? "", /\bAuthorization\b/i);
+
+      // User B (org 200) on the EXACT SAME URL sending User A's `If-None-Match` -> `200 OK` with Org 200's rows!
+      const org200Res = await fetch(authUrl, {
+        headers: {
+          Authorization: "Bearer tok-org-200",
+          "If-None-Match": org100Etag,
+        },
+      });
+      assert.equal(org200Res.status, 200);
+      const org200Handle = org200Res.headers.get(SHAPE_HANDLE_HEADER)!;
+      assert.notEqual(org200Handle, org100Handle);
+      assert.notEqual(org200Res.headers.get("etag"), org100Etag);
+      const org200Msgs = (await org200Res.json()) as Array<{
+        value?: RowData;
+        headers: { operation?: string };
+      }>;
+      const org200Names = org200Msgs
+        .filter((m) => m.headers.operation === "insert")
+        .map((m) => m.value?.name);
+      assert.deepEqual(org200Names, ["Cara"]);
+
+      // Unauthenticated or invalid token sending User A's `If-None-Match` -> `401` / `403` (never `304`!)
+      const unauthWithEtag = await fetch(authUrl, {
+        headers: { "If-None-Match": org100Etag },
+      });
+      assert.equal(unauthWithEtag.status, 401);
+      assert.match(
+        unauthWithEtag.headers.get("vary") ?? "",
+        /\bAuthorization\b/i
+      );
+
+      const forbiddenWithEtag = await fetch(authUrl, {
+        headers: {
+          Authorization: "Bearer invalid-tok",
+          "If-None-Match": org100Etag,
+        },
+      });
+      assert.equal(forbiddenWithEtag.status, 403);
+      assert.match(
+        forbiddenWithEtag.headers.get("vary") ?? "",
+        /\bAuthorization\b/i
+      );
+    } finally {
+      await authServer.stop();
+    }
+  });
 });
 
 // ============================================================================
