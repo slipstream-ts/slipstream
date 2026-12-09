@@ -485,7 +485,8 @@ export class ShapeManager {
       depIndex: number;
       columns: string[];
       shape: ShapeInstance;
-    }>
+    }>,
+    seededSets?: ReadonlyMap<number, ReadonlySet<string>>
   ): Array<() => void> {
     const unsubs: Array<() => void> = [];
     for (const dep of depShapes) {
@@ -716,7 +717,10 @@ export class ShapeManager {
           return moveOutPromise
             ? Promise.all([moveOutPromise, moveInPromise]).then(() => {})
             : moveInPromise;
-        }
+        },
+        seededSets?.has(dep.depIndex)
+          ? { seededSet: seededSets.get(dep.depIndex) }
+          : undefined
       );
       unsubs.push(unsub);
     }
@@ -1050,8 +1054,10 @@ export class ShapeManager {
       this.inFlightWalBuffers.add(walBuffer);
 
       // Seed subquery dependency sets prior to snapshot initialization
+      const seededSets = new Map<number, Set<string>>();
       for (const dep of depShapes) {
         const initialSet = dep.shape.computeProjectedValueSet(dep.columns);
+        seededSets.set(dep.depIndex, initialSet);
         instance.setSubqueryDependencyState(
           dep.depIndex,
           dep.shape.handle,
@@ -1130,10 +1136,18 @@ export class ShapeManager {
 
       // Wire live projection listeners from dependency Shapes -> outer `instance`
       if (depShapes.length > 0) {
-        unsubs.push(...this.wireSubqueryDependencySubscribers(instance, depShapes));
+        if (depShapes.some((dep) => dep.shape.isInvalidated)) {
+          instance.invalidate(null);
+          throw new SnapshotSupersededError();
+        }
+        unsubs.push(
+          ...this.wireSubqueryDependencySubscribers(instance, depShapes, seededSets)
+        );
       }
 
-      // Replay any WAL commits that arrived while the snapshot query was executing
+      // Replay any WAL commits that arrived while the snapshot query was executing.
+      // Nothing awaits between the snapshot and the routing registration below, so the
+      // buffer is complete and the shape receives every later commit live, in order.
       for (const bufferedTx of walBuffer) {
         const expandedChanges: WalChange[] = [];
         for (const ch of bufferedTx.changes) {
@@ -1150,8 +1164,31 @@ export class ShapeManager {
         throw new SnapshotSupersededError();
       }
 
-      const resolvedBucket = bucket ?? this.ensureTableBucket(tableKey);
-      this.registerShapeRouting(resolvedBucket, instance);
+      bucket = bucket ?? this.ensureTableBucket(tableKey);
+      this.registerShapeRouting(bucket, instance);
+      this.inFlightWalBuffers.delete(walBuffer);
+
+      if (depShapes.length > 0) {
+        for (const dep of depShapes) {
+          if (dep.shape.isInvalidated || instance.isInvalidated) break;
+          await dep.shape.flushSeededProjectionSubscribers({
+            lsn: this.globalLastProcessedLsn,
+            xid: 0,
+          });
+        }
+
+        if (epoch !== this.resetEpoch) {
+          throw new SnapshotSupersededError();
+        }
+        if (depShapes.some((dep) => dep.shape.isInvalidated)) {
+          instance.invalidate(null);
+          throw new SnapshotSupersededError();
+        }
+        if (instance.isInvalidated) {
+          throw new SnapshotSupersededError();
+        }
+      }
+
       this.byHandle.set(handle, instance);
       this.activeByShapeKey.set(shapeKey, instance);
 
