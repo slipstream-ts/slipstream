@@ -42,11 +42,14 @@ Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per 
 
 ## Deploy (Always-On Single Replica)
 
-PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`):
+PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`) — ideally **colocated in the same region as your Postgres database** for lowest WAL replication latency.
 
 ```bash
 npm run deploy          # Interactive deployer (Railway, Fly.io, Render, or VPS)
+                        # Auto-detects DB region from DATABASE_URL and recommends the closest provider region
 ```
+
+You can also pass `--db-region <region>` (e.g. `us-east-1`, `eu-central-1`) or `--region <code>` (e.g. `iad`, `fra`, `frankfurt`, `us-east4-eqdc4a`) non-interactively.
 
 ### 1. Railway (~$1.50–$3/mo usage, covered by $5 Hobby credit)
 Runs `node src/cli.ts` natively via `railway.json` (zero Docker):
