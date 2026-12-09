@@ -396,10 +396,17 @@ export class ShapeManager {
 
       for (let idx = 0; idx < inst.whereFilter.subqueries.length; idx++) {
         const sub = inst.whereFilter.subqueries[idx]!;
+        const depSchema = sub.schema ?? inst.definition.schema;
         const { where: depWhere, params: depParams } =
-          remapSubqueryWhereAndParams(sub.whereSql, inst.definition.params);
+          remapSubqueryWhereAndParams(
+            sub.whereSql,
+            inst.definition.params,
+            sub.alias,
+            depSchema,
+            sub.table
+          );
         const depDef: ShapeDefinition = {
-          schema: sub.schema ?? inst.definition.schema,
+          schema: depSchema,
           table: sub.table,
           where: depWhere,
           ...(depParams ? { params: depParams } : {}),

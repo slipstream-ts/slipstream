@@ -692,4 +692,72 @@ describe("Auth hook: CORS and startup", () => {
       await server.stop();
     }
   });
+
+  it("preserves aliased subquery shapes across a SQLite server restart without 409 must-refetch", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-alias-rehydrate-"));
+    const sqlitePath = path.join(tmpDir, "shapes.sqlite");
+    const projectsRel: RelationInfo = {
+      oid: 9901,
+      schema: "public",
+      table: "projects",
+      replicaIdentity: "d",
+      columns: [
+        { name: "id", typeOid: 25, typeName: "text", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+    const itemsRel: RelationInfo = {
+      oid: 9902,
+      schema: "public",
+      table: "items",
+      replicaIdentity: "d",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "project_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+    const makeServer = () =>
+      startElectricServer({
+        listenHttp: false,
+        sqlitePath,
+        auth: defineAuth(async () => ({
+          where: "project_id IN (SELECT p.id FROM projects AS p WHERE p.org_id = $1)",
+          params: ["org_1"],
+        })),
+        snapshotProvider: {
+          async queryTableSnapshot(def) {
+            if (def.table === "projects") {
+              return { relation: projectsRel, lsn: 500n, rows: [{ id: "p1", org_id: "org_1" }] };
+            }
+            return { relation: itemsRel, lsn: 500n, rows: [{ id: "1", project_id: "p1" }] };
+          },
+        },
+      });
+
+    try {
+      const s1 = await makeServer();
+      const r1 = await s1.handler(
+        new Request("http://localhost:3000/v1/shape?table=items&offset=-1")
+      );
+      assert.equal(r1.status, 200);
+      const handle = r1.headers.get("electric-handle")!;
+      const offset = r1.headers.get("electric-offset")!;
+      await r1.text();
+      await s1.stop();
+
+      const s2 = await makeServer();
+      try {
+        const r2 = await s2.handler(
+          new Request(
+            `http://localhost:3000/v1/shape?table=items&handle=${encodeURIComponent(handle)}&offset=${encodeURIComponent(offset)}`
+          )
+        );
+        assert.equal(r2.status, 200, "rehydrated aliased subquery shape must resume with 200, not 409");
+      } finally {
+        await s2.stop();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
