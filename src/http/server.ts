@@ -396,7 +396,20 @@ export async function startElectricServer(
       const rawBuf = Buffer.from(await webRes.arrayBuffer());
       const acceptEnc = String(req.headers["accept-encoding"] ?? "");
       if (webRes.status === 200 && contentType.includes("application/json")) {
-        res.setHeader("vary", "Accept-Encoding");
+        const existingVary = res.getHeader("vary");
+        if (!existingVary) {
+          res.setHeader("vary", "Accept-Encoding");
+        } else {
+          const prevStr = Array.isArray(existingVary)
+            ? existingVary.join(", ")
+            : String(existingVary);
+          const alreadyHas = prevStr
+            .split(",")
+            .some((p) => p.trim().toLowerCase() === "accept-encoding");
+          if (!alreadyHas) {
+            res.setHeader("vary", `${prevStr}, Accept-Encoding`);
+          }
+        }
         if (
           rawBuf.byteLength >= 1024 &&
           acceptsGzipEncoding(acceptEnc)
