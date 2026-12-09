@@ -1179,7 +1179,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   close(): void {
     if (!this.db.isOpen) return;
     try {
-      this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE)`);
+      this.db.exec(
+        `PRAGMA locking_mode = NORMAL; SELECT 1 FROM sqlite_schema LIMIT 1; PRAGMA wal_checkpoint(TRUNCATE);`
+      );
     } catch {
       // Another connection may hold a read lock; SQLite checkpoints on next open.
     }
