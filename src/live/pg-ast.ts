@@ -6,6 +6,7 @@
 import {
   loadModule,
   parseSync,
+  scanSync,
   type A_Const,
   type CommonTableExpr,
   type Node,
@@ -54,6 +55,35 @@ export async function ensurePgParserLoaded(): Promise<void> {
 
 export function isPgParserLoaded(): boolean {
   return wasmLoaded;
+}
+
+/**
+ * Normalizes a SQL string into a comment- & whitespace-invariant canonical token representation
+ * using PostgreSQL's C lexer (`scanSync`) when loaded, so inert comment/whitespace variants
+ * (e.g. `SELECT 1 /* nonce *\/`) coalesce onto the exact same deduplicated `queryKey`.
+ */
+export function normalizeSqlForQueryKey(sql: string): string {
+  const trimmed = sql.trim();
+  if (!wasmLoaded || !trimmed) return trimmed;
+  try {
+    const scanned = scanSync(trimmed);
+    const tokens = scanned.tokens;
+    if (!tokens || tokens.length === 0) return trimmed;
+    const buf = Buffer.from(trimmed, "utf8");
+    const parts: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.tokenName === "C_COMMENT" || tok.tokenName === "SQL_COMMENT") {
+        continue;
+      }
+      parts.push(
+        `${tok.tokenName ?? ""}:${buf.subarray(tok.start, tok.end).toString("utf8")}`
+      );
+    }
+    return parts.join("\0");
+  } catch {
+    return trimmed;
+  }
 }
 
 /**

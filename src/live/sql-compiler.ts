@@ -441,7 +441,8 @@ function createSqliteOperatorBackend(
     usesAlgebraicExtrema: boolean;
     usesTopK: boolean;
   },
-  chargeWork?: (units: number) => void
+  chargeWork?: (units: number) => void,
+  chargeMaterializedState?: (deltaUnits: number) => void
 ): OperatorBackend {
   let opCounter = 0;
   return {
@@ -464,7 +465,8 @@ function createSqliteOperatorBackend(
         binding.store,
         binding.handle,
         id,
-        fn
+        fn,
+        chargeWork
       );
     },
     opDistinct(by) {
@@ -474,7 +476,8 @@ function createSqliteOperatorBackend(
         binding.store,
         binding.handle,
         id,
-        by
+        by,
+        chargeWork
       );
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
@@ -489,7 +492,9 @@ function createSqliteOperatorBackend(
         limitNode,
         offsetNode,
         evalCtx,
-        canonicalTupleKey
+        canonicalTupleKey,
+        chargeWork,
+        chargeMaterializedState
       );
     },
     opExistsSummary() {
@@ -515,6 +520,8 @@ function createSqliteOperatorBackend(
         handle: binding.handle,
         opId: id,
         ...opts,
+        chargeWork,
+        chargeMaterializedState,
       });
     },
     opSharedRightJoin(sharedRightHandle, other, mode) {
@@ -569,6 +576,7 @@ export function compileLiveSqlCircuit(options: {
     options.maxQueryWorkBudget ?? DEFAULT_MAX_QUERY_WORK_UNITS;
   let stepWorkUnits = 0;
   let totalMaterializedOutputRows = 0;
+  let totalMaterializedStateUnits = 0;
 
   const chargeWork = (units: number): void => {
     if (units <= 0 || maxWorkBudget <= 0) return;
@@ -576,6 +584,19 @@ export function compileLiveSqlCircuit(options: {
     if (stepWorkUnits > maxWorkBudget) {
       throw new LiveSqlValidationError(
         `Query exceeded maximum evaluation work budget (${maxWorkBudget} tuple operations); add join predicates or tighten filters`
+      );
+    }
+  };
+
+  const chargeMaterializedState = (deltaUnits: number): void => {
+    if (deltaUnits === 0 || maxWorkBudget <= 0) return;
+    totalMaterializedStateUnits = Math.max(
+      0,
+      totalMaterializedStateUnits + deltaUnits
+    );
+    if (deltaUnits > 0 && totalMaterializedStateUnits > maxWorkBudget) {
+      throw new LiveSqlValidationError(
+        `Query exceeded maximum materialized evaluation state budget (${maxWorkBudget} work units); simplify aggregates or tighten filters`
       );
     }
   };
@@ -620,7 +641,8 @@ export function compileLiveSqlCircuit(options: {
         ivmState,
         () => activeExternalSharedDeltas,
         planRecorder,
-        chargeWork
+        chargeWork,
+        chargeMaterializedState
       )
     : createInMemoryOperatorBackend(chargeWork);
   const physicalTableOccurrences = countRangeVarOccurrences(
@@ -809,6 +831,8 @@ export function compileLiveSqlCircuit(options: {
     pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
       stepWorkUnits = 0;
       lastTickTouched.clear();
+      const prevMaterializedOutputRows = totalMaterializedOutputRows;
+      const prevMaterializedStateUnits = totalMaterializedStateUnits;
       const exec = () => {
         let pushed = false;
         for (const [tableKey, deltas] of deltasByTableKey) {
@@ -853,10 +877,17 @@ export function compileLiveSqlCircuit(options: {
         }
       };
 
-      if (ivmState) {
-        ivmState.store.runInTransaction(exec);
-      } else {
-        exec();
+      try {
+        if (ivmState) {
+          ivmState.store.runInTransaction(exec);
+        } else {
+          exec();
+        }
+      } catch (err) {
+        totalMaterializedOutputRows = prevMaterializedOutputRows;
+        totalMaterializedStateUnits = prevMaterializedStateUnits;
+        lastTickTouched.clear();
+        throw err;
       }
     },
 

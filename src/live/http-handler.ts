@@ -23,6 +23,7 @@ import { compareOffsets, isValidShapeOffset } from "../offset.ts";
 import type { ControlMessage } from "../types.ts";
 import {
   LiveQueryManager,
+  LiveQueryQuotaExceededError,
   SnapshotWalBufferOverflowError,
 } from "./live-query-manager.ts";
 import {
@@ -77,6 +78,11 @@ export interface ElectricLiveQueryAuthTransform {
         sql: string;
         params?: LiveAuthParamsInput;
       };
+  /**
+   * Optional tenant/user principal identifier used to isolate per-principal persistent live-query quotas
+   * (`maxPersistedQueriesPerPrincipal`). Defaults automatically to a SHA-256 fingerprint of `andWhere` or `Authorization`.
+   */
+  principalId?: string;
   /**
    * Override `Cache-Control` visibility (defaults to `"private"` when `authorizeQuery` is active
    * to prevent cross-user CDN caching, or `"public"` when `"public"` is specified).
@@ -135,6 +141,7 @@ const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
   "sql",
   "params",
   "andWhere",
+  "principalId",
   "cache",
   "headers",
 ]);
@@ -308,7 +315,9 @@ function rewriteBaseTablesWithAuthPredicate(
   }
 
   const scanned = scanSync(sql);
-  const tokens = scanned.tokens ?? [];
+  const tokens = (scanned.tokens ?? []).filter(
+    (t) => t.tokenName !== "C_COMMENT" && t.tokenName !== "SQL_COMMENT"
+  );
   const buf = Buffer.from(sql, "utf8");
   const tokText = (idx: number): string => {
     const t = tokens[idx];
@@ -813,6 +822,11 @@ export function createLiveQueryHttpHandler(
 
     let forcePrivateCache = Boolean(options.secret);
     let extraAuthHeaders: Record<string, string> | undefined;
+    let principalId: string | undefined;
+    const rawAuthHeader = request.headers.get("authorization");
+    if (rawAuthHeader) {
+      principalId = `auth:${createHash("sha256").update(rawAuthHeader, "utf8").digest("hex").slice(0, 24)}`;
+    }
 
     if (options.authorizeQuery) {
       await ensurePgParserLoaded();
@@ -914,6 +928,11 @@ export function createLiveQueryHttpHandler(
           }
           throw err;
         }
+        if (typeof authRes.principalId === "string" && authRes.principalId.length > 0) {
+          principalId = `principal:${authRes.principalId}`;
+        } else if (authRes.andWhere !== undefined) {
+          principalId = `scope:${createHash("sha256").update(JSON.stringify(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
+        }
         if (authRes.cache === "public") {
           forcePrivateCache = false;
         }
@@ -944,6 +963,7 @@ export function createLiveQueryHttpHandler(
         const { instance } = await liveQueryManager.getOrCreateQuery({
           sql,
           params,
+          principalId,
         });
         return attachExtraHeaders(
           jsonResponse(
@@ -1014,6 +1034,7 @@ export function createLiveQueryHttpHandler(
         sql,
         params,
         handle: requestedHandle,
+        principalId,
       });
       instance = resolved.instance;
       handleStale = resolved.handleStale;
@@ -1107,7 +1128,11 @@ export function createLiveQueryHttpHandler(
         if (waitRes === "invalidated" || instance.isInvalidated()) {
           let fresh;
           try {
-            fresh = await liveQueryManager.getOrCreateQuery({ sql, params });
+            fresh = await liveQueryManager.getOrCreateQuery({
+              sql,
+              params,
+              principalId,
+            });
           } catch (err) {
             return mapQueryErrorToResponse(err, effectiveSendCache);
           }
@@ -1624,6 +1649,11 @@ function mapQueryErrorToResponse(
     err instanceof LiveSqlValidationError
   ) {
     return jsonResponse({ message: err.message }, err.statusCode, sendCacheHeaders);
+  }
+  if (err instanceof LiveQueryQuotaExceededError) {
+    const res = jsonResponse({ message: err.message }, err.statusCode, false);
+    res.headers.set("retry-after", "1");
+    return res;
   }
   const message = err instanceof Error ? err.message : String(err);
   if (/does not exist/i.test(message)) {

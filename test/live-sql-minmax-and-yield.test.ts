@@ -2140,4 +2140,64 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       manager.close();
     }
   });
+
+  it("charges MIN/MAX extrema candidate writes against maxQueryWorkBudget across single and multi-batch snapshots", async () => {
+    const rows: RowData[] = Array.from({ length: 200 }, (_, i) => ({
+      id: i + 1,
+      sensor_id: 1,
+      score: i + 1,
+      big_seq: String(i + 1),
+      label: `val-${String(i).padStart(4, "0")}-${"x".repeat(1024)}`,
+      active: true,
+    }));
+
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "readings" ? readingsRel : null;
+      },
+      async queryTableSnapshot() {
+        return { relation: readingsRel, lsn: 10n, rows };
+      },
+      async queryTableSnapshotStream(_def, onRowsBatch, batchSize = 5) {
+        const meta = { relation: readingsRel, lsn: 10n };
+        for (let i = 0; i < rows.length; i += batchSize) {
+          await onRowsBatch(rows.slice(i, i + batchSize), meta);
+        }
+        return meta;
+      },
+    };
+
+    // Even with tiny 5-row batches (testing cumulative materialized extrema budget) and a 1-row summary output,
+    // 250 MIN(...) expressions over 1 KiB values must trip `maxQueryWorkBudget` with HTTP 400 and leave 0 persisted handles!
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider,
+      snapshotBatchSize: 5,
+      maxQueryWorkBudget: 50_000,
+    });
+    const handler = createLiveQueryHttpHandler({ liveQueryManager: manager });
+
+    try {
+      const exprs = Array.from(
+        { length: 250 },
+        (_, i) => `MIN(label || '${i}') AS m${i}`
+      ).join(", ");
+      const res = await handler(
+        new Request("http://localhost/v1/query", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sql: `SELECT ${exprs} FROM readings`,
+            format: "rows",
+          }),
+        })
+      );
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { message: string };
+      assert.match(body.message, /budget/i);
+      assert.equal(manager.listActiveHandles().length, 0);
+    } finally {
+      manager.close();
+    }
+  });
 });
