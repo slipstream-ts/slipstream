@@ -46,6 +46,8 @@ import {
   mergeHeaderProviders,
   parseRetryAfterMs,
   raceWithWatchdog,
+  readResponseJsonWithWatchdog,
+  readResponseTextWithWatchdog,
   resolveClientUrl,
   resolveHeaderRecord,
   type ClientErrorHandler,
@@ -635,7 +637,7 @@ export class LiveQueryStream<T extends RowData = RowData> {
           const retryAfterMs = parseRetryAfterMs(
             res.headers.get("retry-after")
           );
-          const text = await raceWithWatchdog(res.text(), watchdog).catch(
+          const text = await readResponseTextWithWatchdog(res, watchdog).catch(
             () => res.statusText
           );
           throw new FetchBackoffError(
@@ -701,8 +703,9 @@ export class LiveQueryStream<T extends RowData = RowData> {
           continue;
         }
 
-        // HTTP / Long-Poll: Validate JSON array body & schema BEFORE adopting response metadata (#4844)!
-        const rawJson = await raceWithWatchdog(res.json(), watchdog);
+        // HTTP / Long-Poll: Read body incrementally (rearming watchdog on each byte chunk) and
+        // validate JSON array body & schema BEFORE adopting response metadata (#4844)!
+        const rawJson = await readResponseJsonWithWatchdog(res, watchdog);
         if (watchdog.isAborted()) continue;
         if (!Array.isArray(rawJson)) {
           throw new FetchBackoffError(

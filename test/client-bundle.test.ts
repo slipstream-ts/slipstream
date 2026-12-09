@@ -1553,6 +1553,133 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       );
       assert.equal(sharedInitialFetchCount, 2);
       assert.deepEqual(snap3.rows, [{ id: 2 }]);
+
+      // 8. Incremental long-poll body reading rearms `liveRequestTimeoutMs` on each incoming byte chunk
+      // so slow downloads (8 chunks x 12ms = 96ms > 45ms timeout) complete without spurious reconnects!
+      const enc = new TextEncoder();
+      const makeSlowChunkedFetcher = (handleName: string) => {
+        let livePollAttempts = 0;
+        const fetcher: typeof fetch = async (input, init) => {
+          const u = new URL(String(input));
+          const offset = u.searchParams.get("offset") ?? "-1";
+          if (offset === "-1") {
+            return new Response(
+              JSON.stringify([
+                {
+                  key: "k1",
+                  value: { id: 1 },
+                  headers: { operation: "insert" },
+                  offset: "0_0",
+                },
+                { headers: { control: "up-to-date" } },
+              ]),
+              {
+                status: 200,
+                headers: {
+                  [SHAPE_HANDLE_HEADER]: handleName,
+                  [CHUNK_LAST_OFFSET_HEADER]: "0_0",
+                  [CHUNK_UP_TO_DATE_HEADER]: "",
+                },
+              }
+            );
+          }
+
+          livePollAttempts++;
+          if (livePollAttempts === 1) {
+            const fullJson = JSON.stringify([
+              {
+                key: "k2",
+                value: { id: 2, pad: "x".repeat(128) },
+                headers: { operation: "insert" },
+                offset: "10_0",
+              },
+              { headers: { control: "up-to-date" } },
+            ]);
+            const sliceSize = Math.ceil(fullJson.length / 8);
+            const parts: string[] = [];
+            for (let i = 0; i < fullJson.length; i += sliceSize) {
+              parts.push(fullJson.slice(i, i + sliceSize));
+            }
+            const body = new ReadableStream<Uint8Array>({
+              async start(ctrl) {
+                for (const part of parts) {
+                  await new Promise((r) => setTimeout(r, 12));
+                  if (init?.signal?.aborted) return;
+                  ctrl.enqueue(enc.encode(part));
+                }
+                ctrl.close();
+              },
+            });
+            return new Response(body, {
+              status: 200,
+              headers: {
+                [SHAPE_HANDLE_HEADER]: handleName,
+                [CHUNK_LAST_OFFSET_HEADER]: "10_0",
+                [CHUNK_UP_TO_DATE_HEADER]: "",
+              },
+            });
+          }
+
+          await new Promise<void>((resolve) => {
+            init?.signal?.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+          });
+          throw new DOMException("Aborted", "AbortError");
+        };
+        return { fetcher, getLivePollAttempts: () => livePollAttempts };
+      };
+
+      const slowLq = makeSlowChunkedFetcher("h-slow-lq");
+      const lqSlow = createLiveQuery<{ id: number }>({
+        url: "http://electric.local/v1/query",
+        sql: "SELECT id FROM slow_poll",
+        liveSse: false,
+        liveRequestTimeoutMs: 45,
+        fetchClient: slowLq.fetcher,
+      });
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(
+          () => reject(new Error("Timed out waiting for slow long-poll LiveQuery")),
+          2_000
+        );
+        const unsub = lqSlow.subscribe((snap) => {
+          if (snap.rows.some((r) => r.id === 2)) {
+            clearTimeout(t);
+            unsub();
+            resolve();
+          }
+        });
+      });
+      // livePollAttempts === 1 for the 96ms chunked download + at most 1 steady-state follow-up poll
+      assert.equal(slowLq.getLivePollAttempts() <= 2, true);
+      lqSlow.close();
+
+      const slowShape = makeSlowChunkedFetcher("h-slow-shape");
+      const shapeSlowStream = new ShapeStream({
+        url: "http://electric.local/v1/shape",
+        params: { table: "items" },
+        liveSse: false,
+        liveRequestTimeoutMs: 45,
+        fetchClient: slowShape.fetcher,
+      });
+      const shapeSlow = new Shape<{ id: number }>(shapeSlowStream);
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(
+          () => reject(new Error("Timed out waiting for slow long-poll Shape")),
+          2_000
+        );
+        const unsub = shapeSlow.subscribe(({ rows: r }) => {
+          if (r.some((row) => row.id === 2)) {
+            clearTimeout(t);
+            unsub();
+            resolve();
+          }
+        });
+      });
+      assert.equal(slowShape.getLivePollAttempts() <= 2, true);
+      shapeSlow.unsubscribe();
+      shapeSlowStream.stop();
     } finally {
       clearShapeCaches();
       await server.stop();

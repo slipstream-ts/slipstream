@@ -502,6 +502,59 @@ export function raceWithWatchdog<T>(
   return Promise.race([op, watchdog.timedOutPromise]);
 }
 
+/**
+ * Reads an HTTP `Response` body incrementally while rearming `watchdog` on every arriving
+ * byte chunk so slow/large responses that are actively streaming bytes never spuriously
+ * trigger the silence watchdog, while genuinely stalled connections abort promptly.
+ */
+export async function readResponseTextWithWatchdog(
+  res: Response,
+  watchdog: LiveRequestWatchdog
+): Promise<string> {
+  if (!res.body) {
+    const text = await raceWithWatchdog(res.text(), watchdog);
+    watchdog.rearm();
+    return text;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const chunks: string[] = [];
+  try {
+    while (true) {
+      let readRes: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readRes = await raceWithWatchdog(reader.read(), watchdog);
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        throw err;
+      }
+      if (readRes.done) {
+        const tail = decoder.decode();
+        if (tail) chunks.push(tail);
+        return chunks.join("");
+      }
+      watchdog.rearm();
+      if (readRes.value && readRes.value.byteLength > 0) {
+        chunks.push(decoder.decode(readRes.value, { stream: true }));
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors
+    }
+  }
+}
+
+export async function readResponseJsonWithWatchdog<T = unknown>(
+  res: Response,
+  watchdog: LiveRequestWatchdog
+): Promise<T> {
+  const rawText = await readResponseTextWithWatchdog(res, watchdog);
+  return JSON.parse(rawText) as T;
+}
+
 // ============================================================================
 // RFC 8895 SSE Reader with Atomic `up-to-date` Commit (`#4836`, `#4807`, `#4840`)
 // ============================================================================
