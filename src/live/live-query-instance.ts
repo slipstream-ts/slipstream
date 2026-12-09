@@ -2148,6 +2148,7 @@ export class LiveQueryInstance {
       params: this.params,
       catalog,
       defaultSchema: this.defaultSchema,
+      maxQueryWorkBudget: this.maxQueryWorkBudget,
       ivmState: {
         store: this.ivmStore,
         handle: this.handle,

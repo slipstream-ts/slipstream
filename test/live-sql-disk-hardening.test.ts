@@ -832,4 +832,76 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       await server.stop();
     }
   });
+
+  it("preserves configured maxQueryWorkBudget across TRUNCATE circuit resets on REPLICA IDENTITY FULL tables", async () => {
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "metrics" ? metricsRel : null;
+      },
+      async queryTableSnapshot() {
+        return {
+          relation: metricsRel,
+          lsn: 10n,
+          rows: [{ id: 1, org_id: 1, hits: 5, notes: "seed" }],
+        };
+      },
+    };
+
+    const isolatedErrors: Error[] = [];
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider,
+      maxQueryWorkBudget: 4,
+      onQueryError: (_h, err) => isolatedErrors.push(err),
+    });
+
+    try {
+      // Stateful single-table `GROUP BY` over `metricsRel` (`replicaIdentity: "f"` -> elided base-row fence!)
+      const { instance } = await manager.getOrCreateQuery({
+        sql: `SELECT org_id, COUNT(*) AS cnt FROM metrics GROUP BY org_id`,
+      });
+      assert.deepEqual(instance.getCurrentOrderedRows(), [
+        { org_id: 1, cnt: 1 },
+      ]);
+
+      // Apply TRUNCATE (recompiles the stateful single-table circuit via `resetSingleTableCircuitOnTruncate`)
+      await manager.applyTransaction({
+        xid: 11,
+        lsn: 11n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "truncate",
+            relations: [metricsRel],
+            cascade: false,
+            restartIdentity: false,
+          },
+        ],
+      });
+      assert.deepEqual(instance.getCurrentOrderedRows(), []);
+      assert.equal(instance.isInvalidated(), false);
+
+      // Insert 6 distinct groups in one tx (> `maxQueryWorkBudget: 4`) -> must trip the preserved budget!
+      await manager.applyTransaction({
+        xid: 12,
+        lsn: 12n,
+        commitTimestampUs: 2000n,
+        changes: Array.from({ length: 6 }, (_, i) => ({
+          kind: "insert" as const,
+          relation: metricsRel,
+          newRow: { id: i + 10, org_id: i + 10, hits: 1, notes: "post-trunc" },
+        })),
+      });
+
+      assert.equal(
+        instance.isInvalidated(),
+        true,
+        "Recompiled circuit after TRUNCATE must preserve custom maxQueryWorkBudget"
+      );
+      assert.equal(isolatedErrors.length, 1);
+      assert.match(isolatedErrors[0]!.message, /budget|cardinality/i);
+    } finally {
+      manager.close();
+    }
+  });
 });
