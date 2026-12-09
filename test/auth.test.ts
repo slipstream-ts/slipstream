@@ -16,6 +16,7 @@ import {
 } from "../src/http/auth.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
 import { startElectricServer } from "../src/http/server.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   isChangeMessage,
   type RelationInfo,
@@ -1209,5 +1210,205 @@ export const tables = {
     const reparsed = compileWhereClause(transformed.where, transformed.params);
     assert.equal(reparsed.subqueries.length, 1);
     assert.equal(reparsed.subqueries[0]?.table, "projects");
+  });
+
+  it("executes parameterized multi-table RLS subqueries end-to-end, normalizes bigint parameters for SQLite/shape keys, and blocks `--\\r` & unsafe SQL functions", async () => {
+    const workspacesRel: RelationInfo = {
+      oid: 9301,
+      schema: "public",
+      table: "workspaces",
+      replicaIdentity: "d",
+      columns: [
+        { name: "id", typeOid: 25, typeName: "text", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "region", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "tier", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const projectsRel: RelationInfo = {
+      oid: 9302,
+      schema: "public",
+      table: "projects",
+      replicaIdentity: "d",
+      columns: [
+        { name: "id", typeOid: 25, typeName: "text", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "workspace_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const tasksRel: RelationInfo = {
+      oid: 9303,
+      schema: "public",
+      table: "tasks",
+      replicaIdentity: "d",
+      columns: [
+        { name: "id", typeOid: 20, typeName: "int8", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "user_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "project_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "title", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const sqliteStore = new SqliteShapeLogStore(":memory:");
+    const server = await startElectricServer({
+      listenHttp: false,
+      store: sqliteStore,
+      auth: defineAuth({
+        authenticate(request) {
+          const mode = request.headers.get("x-user");
+          if (mode === "alice") {
+            return {
+              userId: "user_alice",
+              orgId: "org_1",
+              region: "us-east",
+              pinnedIds: [9007199254740993n, 9007199254740995n] as const,
+              singleBigId: 9007199254740993n,
+            };
+          }
+          return null;
+        },
+        tables: {
+          tasks: {
+            where: (u) => ({ user_id: u.userId }),
+            columns: ["id", "project_id", "title"],
+          },
+          pinned_tasks: {
+            // Multi-element bigint[] in record shorthand
+            where: (u) => ({ id: u.pinnedIds }),
+          },
+          single_bigint_task: {
+            // Scalar bigint in record shorthand
+            where: (u) => ({ id: u.singleBigId }),
+          },
+          sql_bigint_task: {
+            // Bigint in `{ sql, params }`
+            where: (u) => ({ sql: "id = $1", params: [u.singleBigId] }),
+          },
+          projects: {
+            where: (u) => ({ org_id: u.orgId }),
+            columns: ["id", "workspace_id"],
+          },
+          workspaces: {
+            where: (u) => ({ region: u.region }),
+            columns: ["id", "tier"],
+          },
+        },
+      }),
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          if (def.table === "workspaces") {
+            return {
+              relation: workspacesRel,
+              lsn: 1000n,
+              rows: [
+                { id: "ws_us_pro", region: "us-east", tier: "pro" },
+                { id: "ws_eu_pro", region: "eu-west", tier: "pro" },
+              ],
+            };
+          }
+          if (def.table === "projects") {
+            return {
+              relation: projectsRel,
+              lsn: 1000n,
+              rows: [
+                { id: "p_valid", org_id: "org_1", workspace_id: "ws_us_pro" },
+                // Wrong region on workspace (`eu-west` vs Alice's `us-east`)
+                { id: "p_eu_ws", org_id: "org_1", workspace_id: "ws_eu_pro" },
+                // Wrong org (`org_2` vs Alice's `org_1`) even though workspace is `ws_us_pro`
+                { id: "p_other_org", org_id: "org_2", workspace_id: "ws_us_pro" },
+              ],
+            };
+          }
+          return {
+            relation: { ...tasksRel, table: def.table },
+            lsn: 1000n,
+            rows: [
+              { id: "9007199254740993", user_id: "user_alice", project_id: "p_valid", title: "Matches all 3 policies" },
+              { id: "9007199254740994", user_id: "user_alice", project_id: "p_eu_ws", title: "Excluded by workspace region policy" },
+              { id: "9007199254740995", user_id: "user_alice", project_id: "p_other_org", title: "Excluded by project org policy" },
+              { id: "9007199254740996", user_id: "user_bob", project_id: "p_valid", title: "Excluded by outer user policy" },
+            ],
+          };
+        },
+      },
+    });
+
+    const doFetch = (urlPath: string, init?: RequestInit) =>
+      server.handler(new Request(`${server.url}${urlPath}`, init));
+
+    try {
+      // 1. End-to-end 3-level parameterized RLS subquery (`tasks` -> `projects` -> `workspaces`)
+      //    evaluates every dependency shape with its bound policy parameters!
+      const nestedQuery = encodeURIComponent(
+        "project_id IN (SELECT id FROM projects WHERE workspace_id IN (SELECT id FROM workspaces WHERE tier = $1))"
+      );
+      const nestedRes = await doFetch(
+        `/v1/shape?table=tasks&offset=-1&where=${nestedQuery}&params[1]=pro`,
+        { headers: { "x-user": "alice" } }
+      );
+      assert.equal(nestedRes.status, 200);
+      const nestedIds = ((await nestedRes.json()) as ShapeLogMessage[])
+        .filter(isChangeMessage)
+        .map((m) => m.value.id);
+      assert.deepEqual(nestedIds, ["9007199254740993"]);
+
+      // 2. BigInt & BigInt[] parameters serialize cleanly into computeShapeKey + SQLite store
+      for (const [tbl, expected] of [
+        ["pinned_tasks", ["9007199254740993", "9007199254740995"]],
+        ["single_bigint_task", ["9007199254740993"]],
+        ["sql_bigint_task", ["9007199254740993"]],
+      ] as const) {
+        const res = await doFetch(`/v1/shape?table=${tbl}&offset=-1`, {
+          headers: { "x-user": "alice" },
+        });
+        assert.equal(res.status, 200, `Expected 200 for bigint policy table=${tbl}`);
+        const ids = ((await res.json()) as ShapeLogMessage[])
+          .filter(isChangeMessage)
+          .map((m) => m.value.id);
+        assert.deepEqual(ids, [...expected]);
+      }
+
+      // 3. `--\r` carriage-return comment escape cannot break out of policy `AND` scope
+      for (const crPayload of [
+        "true --\r) OR (true --",
+        "true --\r) OR true",
+      ]) {
+        const res = await doFetch(
+          `/v1/shape?table=tasks&offset=-1&where=${encodeURIComponent(crPayload)}`,
+          { headers: { "x-user": "alice" } }
+        );
+        assert.equal(res.status, 400);
+      }
+
+      // 4. Arbitrary PostgreSQL functions (`query_to_xml`, `set_config`, `pg_sleep`, `current_setting`)
+      //    are rejected with 400 in both `where` and `subset__where`, while allowlisted `LOWER()` works
+      for (const unsafeFn of [
+        "query_to_xml('select 1', true, true, '')::text = ''",
+        "set_config('statement_timeout', '1', false) = '1'",
+        "current_setting('server_version') LIKE '1%'",
+        "pg_sleep(1)::text = ''",
+      ]) {
+        const wRes = await doFetch(
+          `/v1/shape?table=tasks&offset=-1&where=${encodeURIComponent(unsafeFn)}`,
+          { headers: { "x-user": "alice" } }
+        );
+        assert.equal(wRes.status, 400, `Expected 400 for where=${unsafeFn}`);
+
+        const sRes = await doFetch(
+          `/v1/shape?table=tasks&offset=-1&subset__where=${encodeURIComponent(unsafeFn)}`,
+          { headers: { "x-user": "alice" } }
+        );
+        assert.equal(sRes.status, 400, `Expected 400 for subset__where=${unsafeFn}`);
+      }
+
+      const safeFnRes = await doFetch(
+        `/v1/shape?table=tasks&offset=-1&where=${encodeURIComponent("LOWER(title) LIKE 'matches%'")}`,
+        { headers: { "x-user": "alice" } }
+      );
+      assert.equal(safeFnRes.status, 200);
+    } finally {
+      await server.stop();
+    }
   });
 });

@@ -83,10 +83,10 @@ export function tokenizeWhereClause(input: string): Token[] {
       continue;
     }
 
-    // Single-line SQL comment `-- ...`
+    // Single-line SQL comment `-- ...` (PostgreSQL terminates `--` at `\n` or `\r`)
     if (ch === "-" && input[i + 1] === "-") {
       i += 2;
-      while (i < len && input[i] !== "\n") i++;
+      while (i < len && input[i] !== "\n" && input[i] !== "\r") i++;
       continue;
     }
 

@@ -25,6 +25,7 @@ import {
   canonicalIndexString,
   compileWhereClause,
 } from "../where/evaluator.ts";
+import { tokenizeWhereClause } from "../where/lexer.ts";
 import {
   evaluateSubsetInMemory,
   normalizeAndValidateSubset,
@@ -316,10 +317,13 @@ export class ShapeManager {
     if (parsedFilter && parsedFilter.subqueries.length > 0) {
       for (let idx = 0; idx < parsedFilter.subqueries.length; idx++) {
         const sub = parsedFilter.subqueries[idx]!;
+        const { where: depWhere, params: depParams } =
+          remapSubqueryWhereAndParams(sub.whereSql, def.params);
         const depDef: ShapeDefinition = {
           schema: sub.schema ?? def.schema,
           table: sub.table,
-          where: sub.whereSql,
+          where: depWhere,
+          ...(depParams ? { params: depParams } : {}),
           replica: "full",
         };
         const depShape = await this.getOrCreateShape(depDef);
@@ -996,4 +1000,53 @@ export class ShapeManager {
 
     return out;
   }
+}
+
+/**
+ * Extracts and renumbers `$N` placeholders referenced inside a subquery `WHERE` clause
+ * into a dense `1..K` parameter map so dependency `ShapeDefinition`s carry their bound
+ * parameter values for snapshot queries, in-memory evaluation, and live WAL scoping.
+ */
+export function remapSubqueryWhereAndParams(
+  whereSql: string | undefined,
+  outerParams?: Record<string, unknown>
+): { where?: string; params?: Record<string, unknown> } {
+  if (!whereSql) {
+    return { where: whereSql };
+  }
+
+  const tokens = tokenizeWhereClause(whereSql);
+  const indexMap = new Map<number, number>();
+  const remappedParams: Record<string, unknown> = {};
+  let nextIdx = 1;
+  let out = "";
+  let cursor = 0;
+
+  for (const tok of tokens) {
+    if (tok.type === "PARAM") {
+      const oldNum = Number(tok.value);
+      let newNum = indexMap.get(oldNum);
+      if (newNum === undefined) {
+        newNum = nextIdx++;
+        indexMap.set(oldNum, newNum);
+        const bound = outerParams
+          ? String(oldNum) in outerParams
+            ? outerParams[String(oldNum)]
+            : `$${oldNum}` in outerParams
+              ? outerParams[`$${oldNum}`]
+              : null
+          : null;
+        remappedParams[String(newNum)] = bound ?? null;
+      }
+      out += whereSql.slice(cursor, tok.position);
+      out += `$${newNum}`;
+      cursor = tok.endPosition;
+    }
+  }
+
+  if (indexMap.size === 0) {
+    return { where: whereSql };
+  }
+  out += whereSql.slice(cursor);
+  return { where: out, params: remappedParams };
 }

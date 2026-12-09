@@ -23,7 +23,6 @@ import {
 } from "../where/lexer.ts";
 import {
   parseWhereClause,
-  parseWhereClauseWithSubqueries,
   type WhereAst,
 } from "../where/parser.ts";
 import {
@@ -371,6 +370,88 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const SUPPORTED_CLIENT_WHERE_FUNCTIONS: ReadonlySet<string> = new Set([
+  "COALESCE",
+  "NULLIF",
+  "GREATEST",
+  "LEAST",
+  "LIKE",
+  "ILIKE",
+  "LOWER",
+  "UPPER",
+  "LENGTH",
+  "CHAR_LENGTH",
+  "CHARACTER_LENGTH",
+  "TRIM",
+  "BTRIM",
+  "ABS",
+  "CONCAT",
+]);
+
+function normalizeJsonSafeParamValue(val: unknown): unknown {
+  if (typeof val === "bigint") {
+    return val.toString();
+  }
+  if (Array.isArray(val)) {
+    return val.map(normalizeJsonSafeParamValue);
+  }
+  return val;
+}
+
+function assertSupportedFunctionsInAst(ast: WhereAst, field: string): void {
+  switch (ast.kind) {
+    case "call":
+      if (!SUPPORTED_CLIENT_WHERE_FUNCTIONS.has(ast.fnName)) {
+        throw new ShapeValidationError(
+          field,
+          `Unknown or unsupported function ${ast.fnName}/${ast.args.length}`
+        );
+      }
+      for (const arg of ast.args) {
+        assertSupportedFunctionsInAst(arg, field);
+      }
+      break;
+    case "row_tuple":
+    case "array":
+      for (const el of ast.elements) assertSupportedFunctionsInAst(el, field);
+      break;
+    case "unary":
+    case "is":
+    case "cast":
+      assertSupportedFunctionsInAst(ast.expr, field);
+      break;
+    case "binary":
+    case "is_distinct":
+    case "quantified":
+      assertSupportedFunctionsInAst(ast.left, field);
+      assertSupportedFunctionsInAst(ast.right, field);
+      break;
+    case "in":
+      assertSupportedFunctionsInAst(ast.expr, field);
+      for (const item of ast.list) assertSupportedFunctionsInAst(item, field);
+      break;
+    case "in_subquery":
+      assertSupportedFunctionsInAst(ast.expr, field);
+      if (ast.subquery.whereAst) {
+        assertSupportedFunctionsInAst(ast.subquery.whereAst, field);
+      }
+      break;
+    case "between":
+      assertSupportedFunctionsInAst(ast.expr, field);
+      assertSupportedFunctionsInAst(ast.low, field);
+      assertSupportedFunctionsInAst(ast.high, field);
+      break;
+    case "like":
+      assertSupportedFunctionsInAst(ast.expr, field);
+      assertSupportedFunctionsInAst(ast.pattern, field);
+      break;
+    case "literal":
+    case "param":
+    case "column":
+      break;
+  }
+}
+
 function quoteIdent(ident: string): string {
   return `"${ident.replace(/"/g, '""')}"`;
 }
@@ -477,7 +558,7 @@ export function compileWhereRecordToSql(
     }
 
     if (Array.isArray(val)) {
-      const cleanArr: ElectricWhereScalar[] = [];
+      const cleanArr: Array<string | number | boolean> = [];
       for (const elem of val) {
         if (
           typeof elem !== "string" &&
@@ -489,7 +570,7 @@ export function compileWhereRecordToSql(
             `Table policy \`where\` array for column "${col}" contains an invalid element`
           );
         }
-        cleanArr.push(elem);
+        cleanArr.push(typeof elem === "bigint" ? elem.toString() : elem);
       }
       paramIdx++;
       // Single-element array `[x]` compiles to `"col" = $N` so `ShapeManager` indexes
@@ -519,7 +600,8 @@ export function compileWhereRecordToSql(
       (typeof val === "number" && Number.isFinite(val))
     ) {
       paramIdx++;
-      params[String(paramIdx)] = val;
+      params[String(paramIdx)] =
+        typeof val === "bigint" ? val.toString() : val;
       clauses.push({
         prefix: `${quotedCol} = `,
         suffix: "",
@@ -885,6 +967,8 @@ export function validateClientFilterScope(options: {
       );
     }
 
+    assertSupportedFunctionsInAst(compiled.ast, "where");
+
     const clientParamCount = clientParams ? Object.keys(clientParams).length : 0;
     const highestClientParam = highestPositionalParam(trimmedWhere);
     if (highestClientParam > clientParamCount) {
@@ -907,14 +991,14 @@ export function validateClientFilterScope(options: {
     }
   }
 
-  validateClientSubsetColumns(subset, allowedColumnsSet);
+  validateClientSubsetScope(subset, allowedColumnsSet);
 }
 
-function validateClientSubsetColumns(
+function validateClientSubsetScope(
   subset: SubsetParams | undefined,
   allowedColumnsSet: ReadonlySet<string> | undefined
 ): void {
-  if (!subset || !allowedColumnsSet) return;
+  if (!subset) return;
   const normSubset = normalizeAndValidateSubset(subset);
   if (normSubset.where) {
     const whereField = subset.where ? "subset.where" : "subset.where_expr";
@@ -922,16 +1006,19 @@ function validateClientSubsetColumns(
       normSubset.where,
       normSubset.params
     );
-    for (const col of compiledSubset.referencedColumns) {
-      if (!allowedColumnsSet.has(col)) {
-        throw new ShapeValidationError(
-          whereField,
-          `Column "${col}" is not available in this shape`
-        );
+    assertSupportedFunctionsInAst(compiledSubset.ast, whereField);
+    if (allowedColumnsSet) {
+      for (const col of compiledSubset.referencedColumns) {
+        if (!allowedColumnsSet.has(col)) {
+          throw new ShapeValidationError(
+            whereField,
+            `Column "${col}" is not available in this shape`
+          );
+        }
       }
     }
   }
-  if (normSubset.orderBy) {
+  if (normSubset.orderBy && allowedColumnsSet) {
     const orderField = subset.orderBy
       ? "subset.order_by"
       : "subset.order_by_expr";
@@ -1266,7 +1353,7 @@ function compileTablePoliciesAuth(
         }
       }
     }
-    validateClientSubsetColumns(ctx.subset, outerPolicy.allowedColumnsSet);
+    validateClientSubsetScope(ctx.subset, outerPolicy.allowedColumnsSet);
 
     // 3. Validate & RLS-rewrite client `where` (including nested `IN (SELECT ...)` subqueries) in 1 pass
     let finalWhere: string | undefined;
@@ -1378,6 +1465,12 @@ function compileTablePoliciesAuth(
             }
 
             case "call":
+              if (!SUPPORTED_CLIENT_WHERE_FUNCTIONS.has(node.fnName)) {
+                throw new ShapeValidationError(
+                  "where",
+                  `Unknown or unsupported function ${node.fnName}/${node.args.length}`
+                );
+              }
               for (const arg of node.args) {
                 const denied = await walk(arg);
                 if (denied) return denied;
@@ -1611,13 +1704,13 @@ export function normalizeAuthParams(
   const out: Record<string, unknown> = {};
   if (Array.isArray(input)) {
     for (let i = 0; i < input.length; i++) {
-      out[String(i + 1)] = input[i];
+      out[String(i + 1)] = normalizeJsonSafeParamValue(input[i]);
     }
   } else {
     const rec = input as Record<string, unknown>;
     for (const [rawKey, value] of Object.entries(rec)) {
       const cleanKey = rawKey.startsWith("$") ? rawKey.slice(1) : rawKey;
-      out[cleanKey] = value;
+      out[cleanKey] = normalizeJsonSafeParamValue(value);
     }
   }
 
@@ -1782,13 +1875,6 @@ export function applyAuthTransformToDefinition(
   }
 
   return next;
-}
-
-/**
- * Checks whether a client-supplied `where` contains any `IN (SELECT ...)` subqueries.
- */
-export function clientWhereHasSubqueries(whereSql: string): boolean {
-  return parseWhereClauseWithSubqueries(whereSql).subqueries.length > 0;
 }
 
 /**
