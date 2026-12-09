@@ -50,11 +50,19 @@ on:
           - h1
           - h2
           - sse
+      runner:
+        description: "Jog runner tier"
+        required: false
+        default: "jog"
+        type: choice
+        options:
+          - jog
+          - jog-max
 
 jobs:
   parity:
     name: 512MB Parity Shootout (electric-ts vs Elixir Electric)
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'jog' }}
     timeout-minutes: 45
 
     steps:
