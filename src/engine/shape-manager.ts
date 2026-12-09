@@ -30,7 +30,11 @@ import {
   evaluateSubsetInMemory,
   normalizeAndValidateSubset,
 } from "../where/subset.ts";
-import { buildRowKey, computeShapeKey } from "./key.ts";
+import {
+  buildRowKey,
+  computeShapeKey,
+  ShapeValidationError,
+} from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
 import { ShapeInstance } from "./shape-instance.ts";
 
@@ -317,16 +321,44 @@ export class ShapeManager {
     if (parsedFilter && parsedFilter.subqueries.length > 0) {
       for (let idx = 0; idx < parsedFilter.subqueries.length; idx++) {
         const sub = parsedFilter.subqueries[idx]!;
+        const depSchema = sub.schema ?? def.schema;
         const { where: depWhere, params: depParams } =
-          remapSubqueryWhereAndParams(sub.whereSql, def.params);
+          remapSubqueryWhereAndParams(
+            sub.whereSql,
+            def.params,
+            sub.alias,
+            depSchema,
+            sub.table
+          );
         const depDef: ShapeDefinition = {
-          schema: sub.schema ?? def.schema,
+          schema: depSchema,
           table: sub.table,
           where: depWhere,
           ...(depParams ? { params: depParams } : {}),
           replica: "full",
         };
         const depShape = await this.getOrCreateShape(depDef);
+        const validDepCols = new Set(
+          depShape.currentRelation.columns.map((c) => c.name)
+        );
+        for (const col of sub.columns) {
+          if (!validDepCols.has(col)) {
+            throw new ShapeValidationError(
+              "where",
+              `Column "${col}" does not exist on table "${depShape.currentRelation.schema}"."${depShape.currentRelation.table}"`
+            );
+          }
+        }
+        if (depShape.whereFilter) {
+          for (const col of depShape.whereFilter.referencedColumns) {
+            if (!validDepCols.has(col)) {
+              throw new ShapeValidationError(
+                "where",
+                `Column "${col}" does not exist on table "${depShape.currentRelation.schema}"."${depShape.currentRelation.table}"`
+              );
+            }
+          }
+        }
         depShapes.push({
           depIndex: idx,
           columns: sub.columns,
@@ -1002,14 +1034,22 @@ export class ShapeManager {
   }
 }
 
+function quoteIdent(ident: string): string {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
 /**
  * Extracts and renumbers `$N` placeholders referenced inside a subquery `WHERE` clause
- * into a dense `1..K` parameter map so dependency `ShapeDefinition`s carry their bound
- * parameter values for snapshot queries, in-memory evaluation, and live WAL scoping.
+ * into a dense `1..K` parameter map (and rebinds any outer subquery `alias.` qualifier
+ * to `"schema"."table".`) so dependency `ShapeDefinition`s carry valid standalone SQL
+ * and bound parameters for snapshot queries, in-memory evaluation, and live WAL scoping.
  */
 export function remapSubqueryWhereAndParams(
   whereSql: string | undefined,
-  outerParams?: Record<string, unknown>
+  outerParams?: Record<string, unknown>,
+  alias?: string,
+  schema?: string,
+  table?: string
 ): { where?: string; params?: Record<string, unknown> } {
   if (!whereSql) {
     return { where: whereSql };
@@ -1018,11 +1058,38 @@ export function remapSubqueryWhereAndParams(
   const tokens = tokenizeWhereClause(whereSql);
   const indexMap = new Map<number, number>();
   const remappedParams: Record<string, unknown> = {};
+  const canRewriteAlias =
+    alias !== undefined && schema !== undefined && table !== undefined;
+  const tableQual = canRewriteAlias
+    ? `${quoteIdent(schema)}.${quoteIdent(table)}`
+    : "";
+  const nestedSelectDepths: number[] = [];
+  let parenDepth = 0;
+  let mutatedSql = false;
   let nextIdx = 1;
   let out = "";
   let cursor = 0;
 
-  for (const tok of tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok.type === "LPAREN") {
+      parenDepth++;
+      if (tokens[i + 1]?.type === "KEYWORD" && tokens[i + 1]?.value === "SELECT") {
+        nestedSelectDepths.push(parenDepth);
+      }
+      continue;
+    }
+    if (tok.type === "RPAREN") {
+      if (
+        nestedSelectDepths.length > 0 &&
+        nestedSelectDepths[nestedSelectDepths.length - 1] === parenDepth
+      ) {
+        nestedSelectDepths.pop();
+      }
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+
     if (tok.type === "PARAM") {
       const oldNum = Number(tok.value);
       let newNum = indexMap.get(oldNum);
@@ -1041,12 +1108,32 @@ export function remapSubqueryWhereAndParams(
       out += whereSql.slice(cursor, tok.position);
       out += `$${newNum}`;
       cursor = tok.endPosition;
+      mutatedSql = true;
+      continue;
+    }
+
+    if (
+      canRewriteAlias &&
+      nestedSelectDepths.length === 0 &&
+      (tok.type === "IDENT" || tok.type === "QUOTED_IDENT") &&
+      tok.value === alias &&
+      tokens[i + 1]?.type === "DOT" &&
+      tokens[i - 1]?.type !== "DOT" &&
+      tokens[i - 1]?.type !== "CAST"
+    ) {
+      out += whereSql.slice(cursor, tok.position);
+      out += tableQual;
+      cursor = tok.endPosition;
+      mutatedSql = true;
     }
   }
 
-  if (indexMap.size === 0) {
+  if (!mutatedSql) {
     return { where: whereSql };
   }
   out += whereSql.slice(cursor);
-  return { where: out, params: remappedParams };
+  return {
+    where: out,
+    ...(indexMap.size > 0 ? { params: remappedParams } : {}),
+  };
 }

@@ -782,39 +782,104 @@ function assertValidColumnQualifier(
 }
 
 /**
- * Validates any `qual.col` or `schema.tbl.col` targets inside `SELECT ... FROM` of a subquery
- * so correlated outer-table qualifiers (e.g. `SELECT todos.secret FROM projects`) are rejected.
+ * Validates column qualifiers and rewrites every column reference (`col`, `alias.col`,
+ * `tbl.col`, `schema.tbl.col`) in the flat token slice `[sliceStartIdx, sliceEndIdx)`
+ * (which contains no `SELECT ... FROM` headers) to `"schema"."table"."col"`.
+ *
+ * Explicit 2-part qualification guarantees PostgreSQL never resolves an unqualified
+ * column inside a subquery as a correlated reference to an outer table's hidden column,
+ * and allows stripping subquery aliases (`AS p`) cleanly so server policies using
+ * table-qualified SQL (`projects.org_id = $1`) and standalone dependency snapshots both work.
  */
-function validateSubquerySelectQualifiers(
+function qualifyAndValidateTokenSlice(
   tokens: readonly Token[],
-  selectTokIdx: number,
-  schema: string,
-  table: string,
-  alias?: string
-): void {
-  let i = selectTokIdx + 1;
-  while (i < tokens.length) {
-    const tok = tokens[i]!;
-    if (tok.type === "KEYWORD" && tok.value === "FROM") {
-      break;
+  rawSql: string,
+  sliceStartIdx: number,
+  sliceEndIdx: number,
+  sliceEndCharPos: number,
+  scope: { schema: string; table: string; alias?: string; tableQual: string }
+): string {
+  if (sliceStartIdx >= sliceEndIdx) {
+    return "";
+  }
+  let out = "";
+  let charCursor = tokens[sliceStartIdx]!.position;
+  let k = sliceStartIdx;
+
+  while (k < sliceEndIdx) {
+    const t = tokens[k]!;
+
+    // `expr::type[(precision, ...)]` — type name after `::` is not a column
+    if (t.type === "CAST") {
+      k++;
+      if (k < sliceEndIdx) k++;
+      if (k < sliceEndIdx && tokens[k]!.type === "LPAREN") {
+        let depth = 1;
+        k++;
+        while (k < sliceEndIdx && depth > 0) {
+          if (tokens[k]!.type === "LPAREN") depth++;
+          else if (tokens[k]!.type === "RPAREN") depth--;
+          k++;
+        }
+      }
+      continue;
     }
-    if (tok.type === "DOT" && i >= 1) {
-      const prev = tokens[i - 1]!;
-      if (tokens[i + 2]?.type === "DOT" && tokens[i + 1]) {
-        const twoPartQual = `${prev.value}.${tokens[i + 1]!.value}`;
-        assertValidColumnQualifier(twoPartQual, schema, table, alias);
-        i += 3;
+
+    if (t.type === "IDENT" || t.type === "QUOTED_IDENT") {
+      // Typed string literal (`uuid '...'`, `timestamptz '...'`)
+      if (t.type === "IDENT" && tokens[k + 1]?.type === "STRING") {
+        k += 2;
         continue;
       }
-      assertValidColumnQualifier(prev.value, schema, table, alias);
+      // Function call (`lower(col)`, `coalesce(a, b)`) — arguments inside `(...)` are still visited
+      if (t.type === "IDENT" && tokens[k + 1]?.type === "LPAREN") {
+        k++;
+        continue;
+      }
+
+      const parts = [t.value];
+      let endIdx = k;
+      while (
+        endIdx + 2 < sliceEndIdx &&
+        tokens[endIdx + 1]?.type === "DOT" &&
+        (tokens[endIdx + 2]?.type === "IDENT" ||
+          tokens[endIdx + 2]?.type === "QUOTED_IDENT")
+      ) {
+        endIdx += 2;
+        parts.push(tokens[endIdx]!.value);
+      }
+
+      if (parts.length > 1) {
+        assertValidColumnQualifier(
+          parts.slice(0, -1).join("."),
+          scope.schema,
+          scope.table,
+          scope.alias
+        );
+      }
+
+      const colName = parts[parts.length - 1]!;
+      out += rawSql.slice(charCursor, t.position);
+      out += `${scope.tableQual}.${quoteIdent(colName)}`;
+      charCursor = tokens[endIdx]!.endPosition;
+      k = endIdx + 1;
+      continue;
     }
-    i++;
+
+    k++;
   }
+
+  if (charCursor < sliceEndCharPos) {
+    out += rawSql.slice(charCursor, sliceEndCharPos);
+  }
+  return out;
 }
 
 /**
- * Recursively splices per-table row policies into every `IN (SELECT ...)` subquery
- * in `[startTokIdx, endTokIdx)`, preserving strictly ascending left-to-right `$N` order.
+ * Recursively canonicalizes every `IN (SELECT ...)` subquery in `[startTokIdx, endTokIdx)`:
+ * - Rewrites `FROM [schema.]table [AS alias]` to canonical `FROM "schema"."table"`
+ * - Qualifies every subquery column reference (`SELECT` list and `WHERE` body) as `"schema"."table"."col"`
+ * - Splices per-table row policies in strictly ascending left-to-right `$N` order
  */
 function rewriteSubqueriesInTokenRange(
   tokens: readonly Token[],
@@ -824,32 +889,56 @@ function rewriteSubqueriesInTokenRange(
   subqueryPredicates: ReadonlyArray<{
     schema: string;
     table: string;
-    hasExplicitSchema: boolean;
     alias?: string;
     predicate: CompiledPredicate | null;
   }>,
   cursorState: { idx: number },
-  allocateShiftedSql: (pred: CompiledPredicate) => string
+  allocateShiftedSql: (pred: CompiledPredicate) => string,
+  enclosingScope?: {
+    schema: string;
+    table: string;
+    alias?: string;
+    tableQual: string;
+  }
 ): string {
   let out = "";
+  let segmentStartTokIdx = startTokIdx;
   let charCursor = tokens[startTokIdx]!.position;
   let i = startTokIdx;
+
+  const flushPlainSegment = (upToTokIdx: number, upToCharPos: number): void => {
+    if (enclosingScope) {
+      if (upToTokIdx > segmentStartTokIdx) {
+        const segPos = tokens[segmentStartTokIdx]!.position;
+        if (charCursor < segPos) {
+          out += rawSql.slice(charCursor, segPos);
+        }
+        out += qualifyAndValidateTokenSlice(
+          tokens,
+          rawSql,
+          segmentStartTokIdx,
+          upToTokIdx,
+          upToCharPos,
+          enclosingScope
+        );
+      } else if (charCursor < upToCharPos) {
+        out += rawSql.slice(charCursor, upToCharPos);
+      }
+    } else if (charCursor < upToCharPos) {
+      out += rawSql.slice(charCursor, upToCharPos);
+    }
+    charCursor = upToCharPos;
+  };
 
   while (i < endTokIdx) {
     const tok = tokens[i]!;
     if (tok.type === "KEYWORD" && tok.value === "SELECT") {
+      flushPlainSegment(i, tok.position);
+
       const subEntry = subqueryPredicates[cursorState.idx++];
       if (!subEntry) {
         throw new Error("Internal subquery AST/token mismatch");
       }
-
-      validateSubquerySelectQualifiers(
-        tokens,
-        i,
-        subEntry.schema,
-        subEntry.table,
-        subEntry.alias
-      );
 
       let parenDepth = 0;
       let fromTokIdx = -1;
@@ -873,27 +962,34 @@ function rewriteSubqueriesInTokenRange(
       }
 
       const closeParenIdx = j;
-      const closeParenPos = tokens[closeParenIdx]!.position;
+      const subScope = {
+        schema: subEntry.schema,
+        table: subEntry.table,
+        alias: subEntry.alias,
+        tableQual: `${quoteIdent(subEntry.schema)}.${quoteIdent(subEntry.table)}`,
+      };
 
-      // Schema-qualify unqualified subquery `FROM tbl` -> `FROM "schema"."tbl"` so both
-      // PostgreSQL (`search_path`) and `ShapeManager` target the exact authorized relation.
-      if (!subEntry.hasExplicitSchema && fromTokIdx !== -1) {
-        const tableTok = tokens[fromTokIdx + 1]!;
-        out += rawSql.slice(charCursor, tableTok.position);
-        out += `${quoteIdent(subEntry.schema)}.${quoteIdent(subEntry.table)}`;
-        charCursor = tableTok.endPosition;
-      }
+      // 1. Validate & qualify `SELECT ...` column targets up to `FROM`
+      out += qualifyAndValidateTokenSlice(
+        tokens,
+        rawSql,
+        i,
+        fromTokIdx,
+        tokens[fromTokIdx]!.position,
+        subScope
+      );
 
+      // 2. Canonicalize `FROM [schema.]table [AS alias]` -> `FROM "schema"."table"`
+      out += `FROM ${subScope.tableQual}`;
+
+      // 3. Rewrite subquery `WHERE` clause (recursively qualifying nested scopes) + splice server policy
       if (whereTokIdx === -1) {
-        out += rawSql.slice(charCursor, closeParenPos);
         if (subEntry.predicate) {
           const shifted = allocateShiftedSql(subEntry.predicate);
           out += ` WHERE (${shifted}\n)`;
         }
       } else {
         const whereExprStartIdx = whereTokIdx + 1;
-        const whereExprStartPos = tokens[whereExprStartIdx]!.position;
-        out += rawSql.slice(charCursor, whereExprStartPos);
         const rewrittenInner = rewriteSubqueriesInTokenRange(
           tokens,
           rawSql,
@@ -901,29 +997,27 @@ function rewriteSubqueriesInTokenRange(
           closeParenIdx,
           subqueryPredicates,
           cursorState,
-          allocateShiftedSql
+          allocateShiftedSql,
+          subScope
         );
         if (subEntry.predicate) {
           const shifted = allocateShiftedSql(subEntry.predicate);
-          out += `(${rewrittenInner}\n) AND (${shifted}\n)`;
+          out += ` WHERE (${rewrittenInner}\n) AND (${shifted}\n)`;
         } else {
-          out += rewrittenInner;
+          out += ` WHERE ${rewrittenInner}`;
         }
       }
 
-      charCursor = closeParenPos;
-      i = closeParenIdx + 1;
       out += ")";
       charCursor = tokens[closeParenIdx]!.endPosition;
+      i = closeParenIdx + 1;
+      segmentStartTokIdx = i;
       continue;
     }
     i++;
   }
 
-  const endCharPos = tokens[endTokIdx]!.position;
-  if (charCursor < endCharPos) {
-    out += rawSql.slice(charCursor, endCharPos);
-  }
+  flushPlainSegment(endTokIdx, tokens[endTokIdx]!.position);
   return out;
 }
 
@@ -1407,7 +1501,6 @@ function compileTablePoliciesAuth(
       const subqueryEntries: Array<{
         schema: string;
         table: string;
-        hasExplicitSchema: boolean;
         alias?: string;
         predicate: CompiledPredicate | null;
       }> = [];
@@ -1525,7 +1618,6 @@ function compileTablePoliciesAuth(
               subqueryEntries.push({
                 schema: subSchema,
                 table: sub.table,
-                hasExplicitSchema: sub.schema !== undefined,
                 alias: sub.alias,
                 predicate: subEval.predicate,
               });

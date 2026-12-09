@@ -16,12 +16,14 @@ import {
 } from "../src/http/auth.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
 import { startElectricServer } from "../src/http/server.ts";
+import { PostgresSnapshotProvider, PostgresWireClient } from "../src/pg/wire.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   isChangeMessage,
   type RelationInfo,
   type ShapeLogMessage,
 } from "../src/types.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const todosRel: RelationInfo = {
   oid: 9101,
@@ -1198,7 +1200,7 @@ export const tables = {
     assert.ok(transformed.where);
     assert.ok(
       transformed.where.includes(
-        `SELECT id FROM "public"."workspaces" WHERE ("region" = $3\n)`
+        `SELECT "public"."workspaces"."id" FROM "public"."workspaces" WHERE ("region" = $3\n)`
       ),
       `Expected schema-qualified workspaces policy in inner subquery, got: ${transformed.where}`
     );
@@ -1238,7 +1240,7 @@ export const tables = {
     );
     assert.ok(
       crossTransformed.where?.includes(
-        `SELECT id FROM "public"."workspaces" WHERE ("region" = $1\n)`
+        `SELECT "public"."workspaces"."id" FROM "public"."workspaces" WHERE ("region" = $1\n)`
       ),
       `Expected cross-schema nested subquery to resolve public.workspaces, got: ${crossTransformed.where}`
     );
@@ -1526,6 +1528,249 @@ export const tables = {
       assert.equal(allowedPkless.status, 200);
     } finally {
       await server.stop();
+    }
+  });
+
+  it("canonicalizes aliased subqueries (`FROM tbl AS p`) for table-qualified SQL policies and blocks correlated outer-column probing via subqueries", async () => {
+    const server = await startElectricServer({
+      listenHttp: false,
+      auth: defineAuth({
+        authenticate: () => ({ userId: "user_alice", orgId: "org_1" }),
+        tables: {
+          todos: {
+            where: (u) => ({ user_id: u.userId }),
+            // Hides `secret_note` on outer `todos`
+            columns: ["id", "project_id", "title", "done"],
+          },
+          projects: {
+            // Table-qualified SQL policy (`projects.org_id = $1`) WITH NO `columns` ceiling on `projects`
+            where: (u) => ({
+              sql: "projects.org_id = $1",
+              params: [u.orgId],
+            }),
+          },
+        },
+      }),
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          if (def.table === "projects") {
+            return {
+              relation: {
+                oid: 9501,
+                schema: "public",
+                table: "projects",
+                replicaIdentity: "d",
+                columns: [
+                  { name: "id", typeOid: 25, typeName: "text", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+                  { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+                  { name: "parent_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+                  { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+                ],
+              },
+              lsn: 1200n,
+              rows: [
+                { id: "p_root", org_id: "org_1", parent_id: null, name: "Root" },
+                { id: "p_core", org_id: "org_1", parent_id: "p_root", name: "Core" },
+                { id: "p_other_org", org_id: "org_2", parent_id: "p_root", name: "Core" },
+              ],
+            };
+          }
+          return {
+            relation: {
+              oid: 9502,
+              schema: "public",
+              table: "todos",
+              replicaIdentity: "d",
+              columns: [
+                { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+                { name: "user_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+                { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+                { name: "project_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+                { name: "title", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+                { name: "done", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+                { name: "secret_note", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+              ],
+            },
+            lsn: 1200n,
+            rows: [
+              {
+                id: 1,
+                user_id: "user_alice",
+                org_id: "org_1",
+                project_id: "p_core",
+                title: "Shipped",
+                done: false,
+                secret_note: "SECRET_NEEDLE_99",
+              },
+              {
+                id: 2,
+                user_id: "user_alice",
+                org_id: "org_1",
+                project_id: "p_other_org",
+                title: "Wrong org project",
+                done: false,
+                secret_note: "OTHER_SECRET",
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    try {
+      // 1. Aliased `FROM projects AS p` + function call + cast + nested aliased self-subquery `FROM projects p2`
+      const aliasedWhere =
+        "project_id IN (SELECT DISTINCT p.id::text FROM projects AS p WHERE lower(p.name) = $1 AND p.parent_id IN (SELECT p2.id FROM projects p2 WHERE p2.name = 'Root'))";
+      const okRes = await server.handler(
+        new Request(
+          `${server.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent(aliasedWhere)}&params[1]=core`
+        )
+      );
+      assert.equal(okRes.status, 200);
+      const okBody = (await okRes.json()) as ShapeLogMessage[];
+      const okRows = okBody.filter(isChangeMessage).map((m) => m.value);
+      assert.deepEqual(okRows, [
+        { id: 1, project_id: "p_core", title: "Shipped", done: false },
+      ]);
+
+      // 2. Correlated outer-column probing via subquery SELECT target (`secret_note` exists on `todos`, NOT `projects`)
+      for (const suffix of ["", "&subset__limit=10&subset__order_by=id"]) {
+        const probeTarget = await server.handler(
+          new Request(
+            `${server.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("'SECRET_NEEDLE_99' IN (SELECT secret_note FROM projects)")}${suffix}`
+          )
+        );
+        assert.equal(probeTarget.status, 400);
+        const errJson = (await probeTarget.json()) as { errors: { where: string[] } };
+        assert.match(errJson.errors.where[0] ?? "", /secret_note/);
+      }
+
+      // 3. Correlated outer-column probing via subquery WHERE clause (`secret_note` exists on `todos`, NOT `projects`)
+      for (const suffix of ["", "&subset__limit=10&subset__order_by=id"]) {
+        const probeWhere = await server.handler(
+          new Request(
+            `${server.url}/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("project_id IN (SELECT id FROM projects WHERE secret_note = 'SECRET_NEEDLE_99')")}${suffix}`
+          )
+        );
+        assert.equal(probeWhere.status, 400);
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("executes aliased subqueries with table-qualified SQL policies and rejects correlated outer-column subset probes on live PostgreSQL", async (t) => {
+    const pgUp = await probeLivePostgres();
+    if (!pgUp) {
+      t.skip("PostgreSQL not reachable on 127.0.0.1:5432");
+      return;
+    }
+
+    const schemaName = `ets_auth_pg_${Date.now().toString(36)}`;
+    const admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    await admin.connect();
+    const pgSnapshots = new PostgresSnapshotProvider(LIVE_PG_URL);
+
+    await admin.query(`CREATE SCHEMA "${schemaName}"`);
+    await admin.query(`
+      CREATE TABLE "${schemaName}"."projects" (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        name TEXT NOT NULL
+      );
+      CREATE TABLE "${schemaName}"."todos" (
+        id INT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        secret_note TEXT NOT NULL
+      );
+      INSERT INTO "${schemaName}"."projects" (id, org_id, name) VALUES
+        ('p1', 'org_1', 'Core'),
+        ('p2', 'org_2', 'Core');
+      INSERT INTO "${schemaName}"."todos" (id, user_id, project_id, title, secret_note) VALUES
+        (1, 'user_alice', 'p1', 'Allowed task', 'HIDDEN_SECRET_VALUE'),
+        (2, 'user_alice', 'p2', 'Other org task', 'OTHER_HIDDEN');
+    `);
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      snapshotProvider: pgSnapshots,
+      auth: defineAuth({
+        authenticate: () => ({ userId: "user_alice", orgId: "org_1" }),
+        tables: {
+          [`${schemaName}.todos`]: {
+            where: (u) => ({ user_id: u.userId }),
+            columns: ["id", "project_id", "title"],
+          },
+          [`${schemaName}.projects`]: {
+            // Table-qualified SQL policy (`projects.org_id = $1`) with no column ceiling
+            where: (u) => ({
+              sql: "projects.org_id = $1",
+              params: [u.orgId],
+            }),
+          },
+        },
+      }),
+    });
+
+    try {
+      const tableParam = encodeURIComponent(`"${schemaName}"."todos"`);
+      const subTableSql = `"${schemaName}"."projects"`;
+
+      // 1. Aliased subquery (`FROM "schema"."projects" AS p`) + `projects.org_id = $1` policy works on live PG (both snapshot & subset)!
+      const aliasedWhere = encodeURIComponent(
+        `project_id IN (SELECT p.id FROM ${subTableSql} AS p WHERE p.name = $1)`
+      );
+      const snapRes = await server.handler(
+        new Request(
+          `${server.url}/v1/shape?table=${tableParam}&offset=-1&where=${aliasedWhere}&params[1]=Core`
+        )
+      );
+      assert.equal(snapRes.status, 200);
+      const snapMsgs = (await snapRes.json()) as ShapeLogMessage[];
+      assert.deepEqual(
+        snapMsgs.filter(isChangeMessage).map((m) => m.value),
+        [{ id: "1", project_id: "p1", title: "Allowed task" }]
+      );
+
+      const subsetRes = await server.handler(
+        new Request(
+          `${server.url}/v1/shape?table=${tableParam}&offset=-1&where=${aliasedWhere}&params[1]=Core&subset__limit=5&subset__order_by=id`
+        )
+      );
+      assert.equal(subsetRes.status, 200);
+      const subsetBody = (await subsetRes.json()) as { data: Array<{ value: unknown }> };
+      assert.deepEqual(
+        subsetBody.data.map((d) => d.value),
+        [{ id: "1", project_id: "p1", title: "Allowed task" }]
+      );
+
+      // 2. Correlated outer-column subset probe (`id` vs `secret_note` on `todos` via `projects`) fails closed with 400 on live PG!
+      const corrTargetWhere = encodeURIComponent(
+        `'HIDDEN_SECRET_VALUE' IN (SELECT secret_note FROM ${subTableSql})`
+      );
+      const corrSubsetRes = await server.handler(
+        new Request(
+          `${server.url}/v1/shape?table=${tableParam}&offset=-1&where=${corrTargetWhere}&subset__limit=5&subset__order_by=id`
+        )
+      );
+      assert.equal(corrSubsetRes.status, 400);
+
+      const corrFilterWhere = encodeURIComponent(
+        `project_id IN (SELECT id FROM ${subTableSql} WHERE secret_note = 'HIDDEN_SECRET_VALUE')`
+      );
+      const corrFilterRes = await server.handler(
+        new Request(
+          `${server.url}/v1/shape?table=${tableParam}&offset=-1&where=${corrFilterWhere}&subset__limit=5&subset__order_by=id`
+        )
+      );
+      assert.equal(corrFilterRes.status, 400);
+    } finally {
+      await server.stop();
+      await pgSnapshots.close();
+      await admin.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+      await admin.close();
     }
   });
 });
