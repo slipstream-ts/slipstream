@@ -204,8 +204,10 @@ const UNCHANGED_TUPLE_COL: TupleColumnValue = Object.freeze({
 
 function readTupleData(reader: BinaryReader): TupleColumnValue[] {
   const numCols = reader.readInt16();
-  if (numCols < 0) {
-    throw new RangeError(`Invalid negative column count ${numCols} in TupleData`);
+  if (numCols < 0 || numCols > reader.remaining) {
+    throw new RangeError(
+      `Invalid column count ${numCols} in TupleData for ${reader.remaining} remaining bytes`
+    );
   }
   const cols: TupleColumnValue[] = new Array(numCols);
   for (let i = 0; i < numCols; i++) {
@@ -278,6 +280,11 @@ export function decodePgOutputMessage(payload: Uint8Array): PgOutputMessage {
           ? replChar
           : "d";
       const numCols = reader.readInt16();
+      if (numCols < 0 || numCols * 10 > reader.remaining) {
+        throw new RangeError(
+          `Invalid Relation column count ${numCols} for ${reader.remaining} remaining bytes`
+        );
+      }
       const columns: PgOutputRelationColumn[] = new Array(numCols);
       for (let i = 0; i < numCols; i++) {
         const flags = reader.readUint8();

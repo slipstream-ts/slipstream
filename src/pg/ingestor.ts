@@ -7,6 +7,7 @@
  * `CommittedTransaction` batches.
  */
 
+import { Buffer } from "node:buffer";
 import type {
   CommittedTransaction,
   RelationColumn,
@@ -24,7 +25,16 @@ import {
   type TupleColumnValue,
 } from "./pgoutput.ts";
 
-const EMPTY_UNCHANGED_SET: Set<string> = new Set();
+const EMPTY_UNCHANGED_SET: Set<string> = (() => {
+  const s = new Set<string>();
+  const deny = (): never => {
+    throw new TypeError("Cannot mutate shared EMPTY_UNCHANGED_SET");
+  };
+  s.add = deny;
+  s.delete = deny;
+  s.clear = deny;
+  return Object.freeze(s);
+})();
 
 function bytesToPgHexBytea(bytes: Uint8Array): string {
   return (
@@ -220,15 +230,6 @@ export class PgOutputTransactionAssembler {
    */
   async pushMessage(msg: PgOutputMessage): Promise<CommittedTransaction | null> {
     switch (msg.tag) {
-      case "type": {
-        this.customTypes.set(msg.typeOid, {
-          namespace: msg.namespace,
-          name: msg.name,
-          isArray: msg.name.startsWith("_"),
-        });
-        return null;
-      }
-
       case "relation": {
         const prevRel = this.relations.get(msg.relationOid);
         // A new OID under a name that is already tracked means the old table was
@@ -320,106 +321,6 @@ export class PgOutputTransactionAssembler {
         return null;
       }
 
-      case "begin": {
-        this.currentTx = {
-          xid: msg.xid,
-          finalLsn: msg.finalLsn,
-          commitTimestampUs: msg.commitTimestampUs,
-          changes: [],
-        };
-        return null;
-      }
-
-      case "origin":
-      case "message":
-      case "unsupported": {
-        return null;
-      }
-
-      case "insert": {
-        const tx = this.ensureTx();
-        const rel = this.requireRelation(msg.relationOid);
-        const { row } = decodeTupleToRow(rel, msg.newTuple);
-        tx.changes.push({
-          kind: "insert",
-          relation: rel,
-          newRow: row,
-        });
-        return null;
-      }
-
-      case "update": {
-        const tx = this.ensureTx();
-        const rel = this.requireRelation(msg.relationOid);
-        let oldRow: RowData | null = null;
-        let keyRow: RowData | null = null;
-
-        if (msg.oldTuple && msg.oldTupleType === "O") {
-          oldRow = decodeTupleToRow(rel, msg.oldTuple).row;
-        } else if (msg.oldTuple && msg.oldTupleType === "K") {
-          keyRow = decodeTupleToRow(rel, msg.oldTuple, true).row;
-        }
-
-        const { row: newRow, unchangedColumns } = decodeTupleToRow(
-          rel,
-          msg.newTuple
-        );
-
-        // Fill in unchanged TOAST columns from oldRow if REPLICA IDENTITY FULL provided them
-        if (oldRow && unchangedColumns.size > 0) {
-          for (const colName of unchangedColumns) {
-            if (colName in oldRow) {
-              newRow[colName] = oldRow[colName];
-            }
-          }
-        }
-
-        tx.changes.push({
-          kind: "update",
-          relation: rel,
-          oldRow,
-          keyRow,
-          newRow,
-          unchangedToastColumns: unchangedColumns,
-        });
-        return null;
-      }
-
-      case "delete": {
-        const tx = this.ensureTx();
-        const rel = this.requireRelation(msg.relationOid);
-        let oldRow: RowData | null = null;
-        let keyRow: RowData | null = null;
-
-        if (msg.oldTupleType === "O") {
-          oldRow = decodeTupleToRow(rel, msg.oldTuple).row;
-        } else {
-          keyRow = decodeTupleToRow(rel, msg.oldTuple, true).row;
-        }
-
-        tx.changes.push({
-          kind: "delete",
-          relation: rel,
-          oldRow,
-          keyRow,
-        });
-        return null;
-      }
-
-      case "truncate": {
-        const tx = this.ensureTx();
-        const relations = msg.relationOids.map((oid) =>
-          this.requireRelation(oid)
-        );
-        tx.changes.push({
-          kind: "truncate",
-          relations,
-          cascade: msg.cascade,
-          restartIdentity: msg.restartIdentity,
-        });
-        return null;
-      }
-
       case "commit": {
         const tx = this.currentTx;
         this.currentTx = null;
@@ -431,6 +332,11 @@ export class PgOutputTransactionAssembler {
         };
         await this.callbacks.onTransaction?.(committed);
         return committed;
+      }
+
+      default: {
+        this.applySyncMessage(msg);
+        return null;
       }
     }
   }

@@ -486,9 +486,14 @@ export class PublicationManager {
         const toInvalidate = new Map<string, PublishedRelation>();
         const replIdentByKey = new Map<string, string>();
         if (desiredMap.size > 0) {
-          const oidList = Array.from(desiredMap.values())
-            .map((r) => Math.floor(r.oid))
-            .join(", ");
+          const uniqueOids = new Set<number>();
+          for (const r of desiredMap.values()) {
+            if (!Number.isInteger(r.oid) || r.oid < 0 || r.oid > 0xffff_ffff) {
+              throw new Error(`Invalid PostgreSQL relation OID: ${String(r.oid)}`);
+            }
+            uniqueOids.add(r.oid);
+          }
+          const oidList = Array.from(uniqueOids).join(", ");
           const checkRes = await this.execSql(
             client,
             `SELECT pc.oid AS oid, pn.nspname AS schema, pc.relname AS table, pc.relreplident AS replident
