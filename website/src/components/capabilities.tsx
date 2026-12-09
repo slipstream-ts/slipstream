@@ -1,8 +1,8 @@
 const CAPABILITIES = [
   {
     code: "01",
-    title: "Live SQL Filtering & Subqueries",
-    body: "Filter synced tables with parameterized WHERE clauses, arrays, JSONB, and nested IN (SELECT ...) subqueries—rows move in and out live as parent records change.",
+    title: "Arbitrary Live SQL Queries",
+    body: "Stream live SELECT queries—JOINs, parameterized WHERE filters, ORDER BY, LIMIT, and subqueries—straight from Postgres as rows change in real time.",
   },
   {
     code: "02",
@@ -11,8 +11,8 @@ const CAPABILITIES = [
   },
   {
     code: "03",
-    title: "Zero-Refetch Deploys",
-    body: "Built-in node:sqlite persists shape handles, schemas, and WAL offsets on disk so restarts and deploys resume cleanly without forcing clients to re-download.",
+    title: "Zero-Downtime Deploys",
+    body: "Graceful connection draining and built-in node:sqlite state persistence let you roll out deploys cleanly without dropping live clients or forcing full re-downloads.",
   },
   {
     code: "04",
