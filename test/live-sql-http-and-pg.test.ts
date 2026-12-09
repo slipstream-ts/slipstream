@@ -1117,6 +1117,124 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await budgetServer.stop();
     }
   });
+
+  it("deduplicates SQL comment/whitespace variants and enforces per-principal & global persistent live-query quotas with idle LRU eviction", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+    const quotaServer = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      maxPersistedQueriesPerPrincipal: 2,
+      maxPersistedQueries: 4,
+      livePollTimeoutMs: 2_000,
+      auth: defineAuth({
+        shape: () => false,
+        query: ({ request }) => {
+          const auth = request.headers.get("authorization");
+          if (auth === "Bearer org-100") {
+            return { andWhere: { sql: "org_id = $1", params: [100] } };
+          }
+          if (auth === "Bearer org-200") {
+            return { andWhere: { sql: "org_id = $1", params: [200] } };
+          }
+          return false;
+        },
+      }),
+    });
+
+    try {
+      // 1. Inert SQL comment & whitespace variants coalesce onto 1 single handle!
+      const c1 = await fetch(
+        `${quotaServer.url}/v1/query?sql=${encodeURIComponent("SELECT id FROM users /* nonce 1 */")}&format=rows`,
+        { headers: { Authorization: "Bearer org-100" } }
+      );
+      const c2 = await fetch(
+        `${quotaServer.url}/v1/query?sql=${encodeURIComponent("SELECT   id   FROM users /* nonce 2 */ -- trailing")}&format=rows`,
+        { headers: { Authorization: "Bearer org-100" } }
+      );
+      assert.equal(c1.status, 200);
+      assert.equal(c2.status, 200);
+      const h1 = ((await c1.json()) as { handle: string }).handle;
+      const h2 = ((await c2.json()) as { handle: string }).handle;
+      assert.equal(h1, h2);
+      assert.equal(quotaServer.liveQueryManager.listAllHandles().length, 1);
+
+      // 2. Tenant org-200 creates an idle handle; org-100 spamming 5 distinct queries
+      // hard-evicts ONLY org-100's oldest idle handles (`<= 2` handles) without touching org-200!
+      const org200Res = await fetch(
+        `${quotaServer.url}/v1/query?sql=${encodeURIComponent("SELECT id, name FROM users")}&format=rows`,
+        { headers: { Authorization: "Bearer org-200" } }
+      );
+      assert.equal(org200Res.status, 200);
+      const org200Handle = ((await org200Res.json()) as { handle: string }).handle;
+
+      let latestOrg100Entries: Array<{ handle: string; offset: string; seq: number }> = [];
+      for (let i = 1; i <= 5; i++) {
+        const r = await fetch(
+          `${quotaServer.url}/v1/query?sql=${encodeURIComponent(`SELECT id, ${i} AS seq FROM users`)}&format=rows`,
+          { headers: { Authorization: "Bearer org-100" } }
+        );
+        assert.equal(r.status, 200);
+        const body = (await r.json()) as { handle: string; offset: string };
+        latestOrg100Entries.push({ handle: body.handle, offset: body.offset, seq: i });
+      }
+      latestOrg100Entries = latestOrg100Entries.slice(-2);
+
+      // Total persisted handles in memory AND store is strictly 3 (1 for org-200 + 2 for org-100)!
+      const allHandles = quotaServer.liveQueryManager.listAllHandles();
+      assert.equal(allHandles.length, 3);
+      assert.equal(quotaServer.store.listHandles().length, 3);
+      assert.equal(allHandles.includes(org200Handle), true);
+      for (const e of latestOrg100Entries) {
+        assert.equal(allHandles.includes(e.handle), true);
+      }
+
+      // 3. When org-100 holds live long-polls open on both of its 2 quota slots,
+      // a 3rd distinct query from org-100 is rejected with HTTP 503 Retry-After: 1!
+      const ac = new AbortController();
+      const livePolls = latestOrg100Entries.map((e) =>
+        fetch(
+          `${quotaServer.url}/v1/query?sql=${encodeURIComponent(
+            `SELECT id, ${e.seq} AS seq FROM users`
+          )}&handle=${encodeURIComponent(e.handle)}&offset=${encodeURIComponent(e.offset)}&live=true`,
+          {
+            headers: { Authorization: "Bearer org-100" },
+            signal: ac.signal,
+          }
+        ).catch(() => null)
+      );
+
+      // Give both long-polls a brief moment to register active waiters
+      await waitFor(
+        () =>
+          latestOrg100Entries.every(
+            (e) =>
+              (quotaServer.liveQueryManager.getByHandle(e.handle)?.getActiveWaiterCount() ??
+                0) > 0
+          ),
+        2_000
+      );
+
+      const overQuotaRes = await fetch(
+        `${quotaServer.url}/v1/query?sql=${encodeURIComponent("SELECT id, 999 AS seq FROM users")}&format=rows`,
+        { headers: { Authorization: "Bearer org-100" } }
+      );
+      assert.equal(overQuotaRes.status, 503);
+      assert.equal(overQuotaRes.headers.get("retry-after"), "1");
+
+      // Meanwhile org-200 is completely unaffected and can still create its 2nd query!
+      const org200Second = await fetch(
+        `${quotaServer.url}/v1/query?sql=${encodeURIComponent("SELECT id, 2 AS seq FROM users")}&format=rows`,
+        { headers: { Authorization: "Bearer org-200" } }
+      );
+      assert.equal(org200Second.status, 200);
+
+      ac.abort();
+      await Promise.allSettled(livePolls);
+    } finally {
+      await quotaServer.stop();
+    }
+  });
 });
 
 // ============================================================================

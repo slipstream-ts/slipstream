@@ -85,6 +85,8 @@ export interface ElectricServerConfig {
   liveQueryRehydrateMode?: "persisted" | "resnapshot";
   idleQueryTtlMs?: number;
   maxActiveQueries?: number;
+  maxPersistedQueries?: number;
+  maxPersistedQueriesPerPrincipal?: number;
   maxQueryWorkBudget?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
@@ -267,6 +269,8 @@ export async function startElectricServer(
     snapshotBatchSize: config.snapshotBatchSize,
     idleQueryTtlMs: config.idleQueryTtlMs,
     maxActiveQueries: config.maxActiveQueries,
+    maxPersistedQueries: config.maxPersistedQueries,
+    maxPersistedQueriesPerPrincipal: config.maxPersistedQueriesPerPrincipal,
     maxQueryWorkBudget: config.maxQueryWorkBudget,
     chunkBytesThreshold,
     onQueryError: config.onQueryError ?? config.onShapeError,
