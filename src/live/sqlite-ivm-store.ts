@@ -1061,6 +1061,22 @@ export class SqliteIvmStateStore {
     });
   }
 
+  public clearAll(): void {
+    this.runInTransaction(() => {
+      this.db.exec(`
+        DELETE FROM ivm_query_state;
+        DELETE FROM ivm_base_rows;
+        DELETE FROM ivm_index_entries;
+        DELETE FROM ivm_index_presence;
+        DELETE FROM ivm_group_acc;
+        DELETE FROM ivm_distinct_entries;
+        DELETE FROM ivm_topk_entries;
+        DELETE FROM ivm_output_entries;
+        DELETE FROM ivm_shared_key_subs;
+      `);
+    });
+  }
+
   // --------------------------------------------------------------------------
   // Base-Table Fence Row Store (1-query PK fast path + Bag fallback)
   // --------------------------------------------------------------------------

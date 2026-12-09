@@ -79,8 +79,25 @@ export interface ShapeLogStore {
   getShapeMeta(handle: string): StoredShapeMeta | null;
   listHandles(): string[];
 
+  /**
+   * Runs `fn` as one atomic write unit. Stores that support it (SQLite) group every
+   * write made inside `fn` into a single transaction; writes inside still fail and
+   * roll back individually. Stores without it run `fn` directly.
+   */
+  transaction?<T>(fn: () => T): T;
+
   getLastAppliedLsn(): bigint;
   setLastAppliedLsn(lsn: bigint): void;
+
+  /**
+   * Handles of dependency shapes whose projected values changed in a stored WAL commit
+   * while the resulting move-ins and move-outs may not have reached the subquery shapes
+   * that depend on them yet. Written in the same store transaction as the commit and
+   * cleared once the move is applied, so a restart can tell that it stopped in between.
+   * An empty list clears the marker.
+   */
+  getPendingDependencyFlush?(): string[];
+  setPendingDependencyFlush?(handles: string[]): void;
 
   appendBatch(
     handle: string,
