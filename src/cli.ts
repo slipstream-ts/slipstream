@@ -3,14 +3,24 @@
  * CLI entry point for running `electric-ts` as a standalone Node.js 24+ sync service.
  */
 
-import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   discoverAuthFilePath,
   loadElectricAuthFile,
 } from "./http/auth.ts";
-import { startElectricServer } from "./http/server.ts";
+import {
+  startElectricServer,
+  type ElectricTlsConfig,
+} from "./http/server.ts";
 
 function isWritableDir(dir: string): boolean {
   try {
@@ -33,23 +43,85 @@ function resolveSqlitePath(): string {
   return path.join(storageDir, "shapes.sqlite");
 }
 
-function parseAuthCliArg(argv: string[]): string | undefined {
-  for (let i = 2; i < argv.length; i++) {
+function readCliFlagValue(argv: readonly string[], flag: string): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (arg === "--auth" && i + 1 < argv.length) {
-      return argv[i + 1]!;
+    if (arg === flag) {
+      return argv[i + 1];
     }
-    if (arg.startsWith("--auth=")) {
-      return arg.slice("--auth=".length);
+    if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1);
     }
   }
   return undefined;
 }
 
+export function resolveTlsConfig(options: {
+  argv?: readonly string[];
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+} = {}): ElectricTlsConfig | undefined {
+  const argv = options.argv ?? process.argv.slice(2);
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+
+  const certPathArg =
+    readCliFlagValue(argv, "--tls-cert") ?? env.ELECTRIC_TLS_CERT?.trim();
+  const keyPathArg =
+    readCliFlagValue(argv, "--tls-key") ?? env.ELECTRIC_TLS_KEY?.trim();
+
+  if (certPathArg || keyPathArg) {
+    if (!certPathArg || !keyPathArg) {
+      throw new Error(
+        "Both ELECTRIC_TLS_CERT (--tls-cert) and ELECTRIC_TLS_KEY (--tls-key) must be provided together."
+      );
+    }
+    return {
+      cert: readFileSync(path.resolve(cwd, certPathArg)),
+      key: readFileSync(path.resolve(cwd, keyPathArg)),
+    };
+  }
+
+  const httpsRequested =
+    argv.includes("--https") ||
+    env.ELECTRIC_HTTPS === "true" ||
+    env.ELECTRIC_HTTPS === "1";
+
+  if (!httpsRequested) {
+    return undefined;
+  }
+
+  const searchDirs = [".", ".certs", "certs"];
+  const mkcertStems = [
+    "localhost",
+    "localhost+1",
+    "localhost+2",
+    "localhost+3",
+  ];
+
+  for (const dir of searchDirs) {
+    for (const stem of mkcertStems) {
+      const certCandidate = path.resolve(cwd, dir, `${stem}.pem`);
+      const keyCandidate = path.resolve(cwd, dir, `${stem}-key.pem`);
+      if (existsSync(certCandidate) && existsSync(keyCandidate)) {
+        return {
+          cert: readFileSync(certCandidate),
+          key: readFileSync(keyCandidate),
+        };
+      }
+    }
+  }
+
+  throw new Error(
+    "HTTPS requested (--https / ELECTRIC_HTTPS=true), but no TLS certificate was found. " +
+      "Run `mkcert -install && mkcert localhost` in your project directory, or set ELECTRIC_TLS_CERT and ELECTRIC_TLS_KEY."
+  );
+}
+
 async function main(): Promise<void> {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
-      `Usage: electric-ts [--auth <file>]\n\nOptions:\n  --auth <file>            Path to auth/scoping module (auto-discovers electric.auth.ts)\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_AUTH            Optional path to auth module (or auto-discovers electric.auth.ts)\n  ELECTRIC_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_AUTH or ELECTRIC_INSECURE=true)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP port (default: 3000)`
+      `Usage: electric-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --auth <file>            Path to auth/scoping module (auto-discovers electric.auth.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_AUTH            Optional path to auth module (or auto-discovers electric.auth.ts)\n  ELECTRIC_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_AUTH or ELECTRIC_INSECURE=true)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  ELECTRIC_TLS_CERT        Path to TLS certificate PEM file\n  ELECTRIC_TLS_KEY         Path to TLS private key PEM file\n  ELECTRIC_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
     );
     process.exit(0);
   }
@@ -72,7 +144,8 @@ async function main(): Promise<void> {
   const authDisabled =
     rawAuthEnv === "false" || rawAuthEnv === "0" || rawAuthEnv === "none";
   const explicitAuthArg =
-    parseAuthCliArg(process.argv) ?? (authDisabled ? undefined : rawAuthEnv);
+    readCliFlagValue(process.argv.slice(2), "--auth") ??
+    (authDisabled ? undefined : rawAuthEnv);
   const authFilePath = authDisabled
     ? null
     : discoverAuthFilePath(explicitAuthArg);
@@ -108,6 +181,19 @@ async function main(): Promise<void> {
   }
   const hostname = process.env.HOST ?? "0.0.0.0";
   const sqlitePath = resolveSqlitePath();
+  const http2Enabled =
+    process.env.ELECTRIC_HTTP2 !== "false" &&
+    process.env.ELECTRIC_HTTP2 !== "0";
+
+  let tls: ElectricTlsConfig | undefined;
+  try {
+    tls = resolveTlsConfig();
+  } catch (err) {
+    console.error(
+      `Error: ${err instanceof Error ? err.message : String(err)}`
+    );
+    process.exit(1);
+  }
 
   const streamId = process.env.ELECTRIC_REPLICATION_STREAM_ID ?? "default";
   const slotName =
@@ -119,6 +205,8 @@ async function main(): Promise<void> {
   const server = await startElectricServer({
     port,
     hostname,
+    tls,
+    http2: http2Enabled,
     databaseUrl,
     sqlitePath,
     sqliteLockTimeoutMs: process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS
@@ -137,6 +225,11 @@ async function main(): Promise<void> {
       level: "info",
       msg: "electric-ts sync service listening",
       url: server.url,
+      protocols: http2Enabled
+        ? tls
+          ? ["h2", "http/1.1"]
+          : ["h2c", "http/1.1"]
+        : ["http/1.1"],
       sqlitePath,
       slotName,
       publicationName,

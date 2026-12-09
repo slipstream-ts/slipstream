@@ -1,8 +1,12 @@
 /**
- * Pure Node.js HTTP & PostgreSQL WAL Replication Server (`node:http`).
+ * Pure Node.js HTTP/2 (`h2` + `h2c`) + HTTP/1.1 & PostgreSQL WAL Replication Server
+ * (`node:http2`, `node:http`, `node:https`).
  */
 
 import http from "node:http";
+import http2 from "node:http2";
+import https from "node:https";
+import net from "node:net";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { ShapeManager } from "../engine/shape-manager.ts";
@@ -11,9 +15,7 @@ import {
   baseCorsHeaders,
   parseCorsOrigins,
 } from "./headers.ts";
-import {
-  PublicationManager,
-} from "../pg/publication-manager.ts";
+import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
   describeSlotCheck,
@@ -43,10 +45,25 @@ import {
   type NormalizedElectricAuth,
 } from "./auth.ts";
 
+export interface ElectricTlsConfig {
+  cert: string | Buffer;
+  key: string | Buffer;
+}
+
 export interface ElectricServerConfig {
   port?: number;
   hostname?: string;
   listenHttp?: boolean;
+  /** Optional TLS certificate + private key. Enables HTTPS with ALPN HTTP/2 (`h2`) + HTTP/1.1 fallback. */
+  tls?: ElectricTlsConfig;
+  /** Enable native HTTP/2 (`h2` over TLS, and `h2c` cleartext prior-knowledge alongside HTTP/1.1). Defaults to `true`. */
+  http2?: boolean;
+  /** HTTP/1.1 keep-alive idle socket timeout in ms (default: `65_000`). */
+  keepAliveTimeoutMs?: number;
+  /** Maximum time in ms allowed to receive complete request headers / h2 preface & SETTINGS (default: `66_000`). */
+  headersTimeoutMs?: number;
+  /** Maximum time in ms allowed to receive a complete request body (default: `300_000`). */
+  requestTimeoutMs?: number;
   databaseUrl?: string;
   pgStreamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   slotName?: string;
@@ -97,11 +114,20 @@ export interface RunningElectricServer {
   readonly store: ShapeLogStore;
   /**
    * Graceful shutdown: report `draining` on health checks, answer new requests with 503,
-   * answer pending long-polls and end SSE streams at each client's current offset,
-   * wait for in-flight requests, end the replication stream after the last applied
-   * transaction is saved and acknowledged, then checkpoint and close SQLite.
+   * send GOAWAY on HTTP/2 sessions, answer pending long-polls and end SSE streams at each
+   * client's current offset, wait for in-flight requests, end the replication stream after
+   * the last applied transaction is saved and acknowledged, then checkpoint and close SQLite.
    */
   stop(): Promise<void>;
+}
+
+const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
+const NGHTTP2_NO_ERROR = http2.constants?.NGHTTP2_NO_ERROR ?? 0;
+
+class RequestTimeoutError extends Error {
+  constructor() {
+    super("Request timeout");
+  }
 }
 
 export async function startElectricServer(
@@ -297,6 +323,9 @@ export async function startElectricServer(
 
   const hostname = config.hostname ?? "127.0.0.1";
   const requestedPort = config.port ?? 3000;
+  const isTls = Boolean(config.tls);
+  const scheme = isTls ? "https" : "http";
+  const enableHttp2 = config.http2 ?? true;
 
   if (config.listenHttp === false) {
     if (initialConnectPromise) {
@@ -307,7 +336,7 @@ export async function startElectricServer(
     }
     return {
       port: 0,
-      url: `http://${hostname}:3000`,
+      url: `${scheme}://${hostname}:3000`,
       handler,
       shapeManager,
       publicationManager,
@@ -328,53 +357,112 @@ export async function startElectricServer(
   const gzipAsync = promisify(zlib.gzip);
   const utf8BodyDecoder = new TextDecoder();
   const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
-  const defaultOrigin = `http://${hostname}:${requestedPort}`;
-  const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
+  let defaultOrigin = `${scheme}://${hostname}:${requestedPort}`;
   const corsHeadersFor = (
-    req: http.IncomingMessage
+    req: HttpNodeRequest
   ): Readonly<Record<string, string>> =>
     allowedCorsOrigins
       ? baseCorsHeaders(
-          typeof req.headers.origin === "string" ? req.headers.origin : null,
+          headerToSingleString(req.headers.origin) ?? null,
           allowedCorsOrigins
         )
       : BASE_CORS_HEADERS;
 
-  const activeSockets = new Set<import("node:net").Socket>();
-  const inFlight = new Set<http.ServerResponse>();
+  const keepAliveTimeoutMs = config.keepAliveTimeoutMs ?? 65_000;
+  const headersTimeoutMs = config.headersTimeoutMs ?? 66_000;
+  const requestTimeoutMs = config.requestTimeoutMs ?? 300_000;
+
+  const activeSockets = new Set<net.Socket>();
+  const activeH2Sessions = new Set<http2.ServerHttp2Session>();
+  const inFlight = new Set<InFlightEntry>();
   let draining = false;
   let onRequestDone: (() => void) | null = null;
-  const nodeServer = http.createServer(async (req, res) => {
-    inFlight.add(res);
-    res.once("close", () => {
-      inFlight.delete(res);
+
+  const trackSocket = (sock: net.Socket) => {
+    activeSockets.add(sock);
+    sock.on("close", () => {
+      activeSockets.delete(sock);
       onRequestDone?.();
     });
-    if (draining && !(req.method === "GET" && req.url?.startsWith("/v1/health"))) {
-      // Requests that arrive while draining get a quick 503 the Electric client retries
-      // with backoff, and the connection closes so the retry goes to the next instance.
-      const body = '{"message":"Server is shutting down, retry shortly"}';
-      res.shouldKeepAlive = false;
-      res.writeHead(503, {
-        ...corsHeadersFor(req),
-        connection: "close",
-        "retry-after": "1",
-        "cache-control": "no-store",
-        "content-type": "application/json; charset=utf-8",
-        "content-length": String(body.length),
-      });
-      res.end(body);
-      return;
-    }
-    if (draining) {
-      res.shouldKeepAlive = false;
-      res.setHeader("connection", "close");
-    }
+  };
+  const trackH2Session = (
+    session: http2.ServerHttp2Session,
+    handshakeBudgetMs = headersTimeoutMs
+  ) => {
+    activeH2Sessions.add(session);
+    session.on("close", () => {
+      activeH2Sessions.delete(session);
+      onRequestDone?.();
+    });
+    session.on("error", () => {
+      if (!session.destroyed) session.destroy();
+    });
+
+    // Ensure half-opened HTTP/2 connections that stall before completing SETTINGS don't linger
+    let settingsReceived = false;
+    const handshakeTimer = setTimeout(() => {
+      if (!settingsReceived && !session.destroyed) {
+        session.destroy();
+      }
+    }, Math.max(1, handshakeBudgetMs));
+    handshakeTimer.unref?.();
+    session.once("remoteSettings", () => {
+      settingsReceived = true;
+      clearTimeout(handshakeTimer);
+    });
+    session.once("close", () => {
+      clearTimeout(handshakeTimer);
+    });
+  };
+
+  const handleNodeRequest = async (
+    req: HttpNodeRequest,
+    rawRes: HttpNodeResponse
+  ): Promise<void> => {
+    const res = rawRes as CompatServerResponse;
+    const isH2 = req.httpVersionMajor >= 2;
+    const entry: InFlightEntry = { res, isH2 };
+    inFlight.add(entry);
+    const markDone = () => {
+      if (inFlight.delete(entry)) {
+        onRequestDone?.();
+      }
+    };
+    res.once("close", markDone);
+    res.once("finish", markDone);
 
     let cleanupAbortListeners: (() => void) | null = null;
     try {
       const method = req.method ?? "GET";
       const rawUrl = req.url ?? "/";
+      const isHealthProbe =
+        method === "GET" &&
+        (rawUrl === "/v1/health" || rawUrl.startsWith("/v1/health?"));
+
+      if (draining && !isHealthProbe) {
+        // Requests that arrive while draining get a quick 503 the Electric client retries
+        // with backoff; HTTP/1.1 closes the connection while HTTP/2 omits forbidden headers.
+        const body = '{"message":"Server is shutting down, retry shortly"}';
+        const headers: Record<string, string> = {
+          ...corsHeadersFor(req),
+          "retry-after": "1",
+          "cache-control": "no-store",
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(body.length),
+        };
+        if (!isH2) {
+          res.shouldKeepAlive = false;
+          headers["connection"] = "close";
+        }
+        res.writeHead(503, headers);
+        res.end(body);
+        return;
+      }
+
+      if (draining && !isH2) {
+        res.shouldKeepAlive = false;
+        res.setHeader("connection", "close");
+      }
 
       // Zero-allocation fast paths for CORS preflight & health probes
       if (method === "OPTIONS") {
@@ -382,31 +470,42 @@ export async function startElectricServer(
         res.end();
         return;
       }
-      if (
-        !resolvedAuth?.onRequest &&
-        method === "GET" &&
-        (rawUrl === "/v1/health" || rawUrl.startsWith("/v1/health?"))
-      ) {
+      if (!resolvedAuth?.onRequest && isHealthProbe) {
         const body = draining
           ? '{"status":"draining"}'
           : replicationConnected
             ? '{"status":"active"}'
             : '{"status":"starting"}';
-        res.writeHead(replicationConnected && !draining ? 200 : 503, {
+        const headers: Record<string, string> = {
           ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(body.length),
-        });
+        };
+        if (draining && !isH2) {
+          headers["connection"] = "close";
+        }
+        res.writeHead(replicationConnected && !draining ? 200 : 503, headers);
         res.end(body);
         return;
       }
 
-      const parsedUrl = parseRequestTarget(
-        rawUrl,
-        req.headers.host,
-        defaultOrigin,
-        "http"
-      );
+      const authorityHeader = headerToSingleString(req.headers[":authority"]);
+      const hostHeader = headerToSingleString(req.headers.host);
+      const effectiveHost = authorityHeader ?? hostHeader;
+
+      // On HTTP/2, validate both `:authority` and `host` (if present) so neither can smuggle.
+      const hostMismatchOrInvalid =
+        isH2 &&
+        hostHeader !== undefined &&
+        (hostHeader === "" ||
+          HOST_HEADER_FORBIDDEN.test(hostHeader) ||
+          (authorityHeader !== undefined &&
+            authorityHeader.toLowerCase() !== hostHeader.toLowerCase()));
+
+      const parsedUrl = hostMismatchOrInvalid
+        ? null
+        : parseRequestTarget(rawUrl, effectiveHost, defaultOrigin, scheme);
+
       if (!parsedUrl) {
         const body = '{"message":"Invalid request target or Host header"}';
         res.writeHead(400, {
@@ -419,6 +518,8 @@ export async function startElectricServer(
       }
 
       let reqAbort: AbortController | null = null;
+      const reqStream =
+        "stream" in req && req.stream ? req.stream : undefined;
       const getSignal = (): AbortSignal => {
         if (!reqAbort) {
           reqAbort = new AbortController();
@@ -427,14 +528,28 @@ export async function startElectricServer(
               reqAbort!.abort();
             }
           };
-          if ((req.aborted || res.destroyed) && !res.writableEnded) {
+          if (
+            (req.aborted ||
+              isResponseDestroyed(res) ||
+              reqStream?.aborted ||
+              reqStream?.closed) &&
+            !res.writableEnded
+          ) {
             reqAbort.abort();
           } else {
             req.on("aborted", onClose);
             res.on("close", onClose);
+            if (reqStream) {
+              reqStream.on("aborted", onClose);
+              reqStream.on("close", onClose);
+            }
             cleanupAbortListeners = () => {
               req.off("aborted", onClose);
               res.off("close", onClose);
+              if (reqStream) {
+                reqStream.off("aborted", onClose);
+                reqStream.off("close", onClose);
+              }
             };
           }
         }
@@ -448,22 +563,18 @@ export async function startElectricServer(
           cachedBodyBuf = Buffer.alloc(0);
           return cachedBodyBuf;
         }
-        const chunks: Buffer[] = [];
-        let totalBodyBytes = 0;
-        for await (const c of req) {
-          const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-          totalBodyBytes += buf.length;
-          if (totalBodyBytes > MAX_REQUEST_BODY_BYTES) {
+        const declaredLength = headerToSingleString(req.headers["content-length"]);
+        if (declaredLength !== undefined) {
+          const n = Number(declaredLength);
+          if (Number.isFinite(n) && n > MAX_REQUEST_BODY_BYTES) {
             throw new PayloadTooLargeError();
           }
-          chunks.push(buf);
         }
-        cachedBodyBuf =
-          chunks.length === 0
-            ? Buffer.alloc(0)
-            : chunks.length === 1
-              ? chunks[0]!
-              : Buffer.concat(chunks);
+        cachedBodyBuf = await readStreamBodyWithLimit(
+          req,
+          MAX_REQUEST_BODY_BYTES,
+          isH2 ? requestTimeoutMs : 0
+        );
         return cachedBodyBuf;
       };
 
@@ -481,11 +592,16 @@ export async function startElectricServer(
       const buildWebRequest = (): Request => {
         const headersInit = new Headers();
         for (const [k, v] of Object.entries(req.headers)) {
+          // Skip HTTP/2 pseudo-headers (`:method`, `:path`, `:scheme`, `:authority`)
+          if (k.startsWith(":")) continue;
           if (Array.isArray(v)) {
             for (const item of v) headersInit.append(k, item);
           } else if (v !== undefined) {
             headersInit.set(k, v);
           }
+        }
+        if (authorityHeader && !headersInit.has("host")) {
+          headersInit.set("host", authorityHeader);
         }
         return new Request(parsedUrl.href, {
           method,
@@ -502,8 +618,13 @@ export async function startElectricServer(
         url: parsedUrl,
         getHeader(lowerName) {
           const val = req.headers[lowerName];
-          if (val === undefined) return null;
-          return Array.isArray(val) ? val.join(", ") : val;
+          if (val !== undefined) {
+            return Array.isArray(val) ? val.join(", ") : val;
+          }
+          if (lowerName === "host" && authorityHeader !== undefined) {
+            return authorityHeader;
+          }
+          return null;
         },
         async readBodyText() {
           const buf = await readBodyBuffer();
@@ -521,9 +642,13 @@ export async function startElectricServer(
         },
       });
 
+      if (isH2) {
+        sanitizeH2Headers(plan.headers);
+      }
+
       switch (plan.body.kind) {
         case "web-response": {
-          await sendCustomWebResponse(res, plan.body.response, getSignal);
+          await sendCustomWebResponse(res, isH2, plan.body.response, getSignal);
           return;
         }
         case "empty": {
@@ -564,7 +689,7 @@ export async function startElectricServer(
             return;
           }
 
-          const acceptEnc = String(req.headers["accept-encoding"] ?? "");
+          const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
           const useGzip =
             plan.status === 200 && acceptsGzipEncoding(acceptEnc);
           await streamLargeRawJsonArray(
@@ -580,28 +705,8 @@ export async function startElectricServer(
         case "sse": {
           const sig = getSignal();
           res.writeHead(plan.status, plan.headers);
-          res.flushHeaders();
-          const reader = plan.body.stream.getReader();
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (res.destroyed || sig.aborted) {
-                await reader.cancel().catch(() => {});
-                break;
-              }
-              const ok = await writeBackpressured(res, value);
-              if (!ok) {
-                await reader.cancel().catch(() => {});
-                break;
-              }
-            }
-          } finally {
-            reader.releaseLock();
-          }
-          if (!res.writableEnded) {
-            res.end();
-          }
+          flushHeadersCompat(res);
+          await pumpSseStream(res, plan.body.stream, sig);
           return;
         }
       }
@@ -609,48 +714,161 @@ export async function startElectricServer(
       if (err instanceof PayloadTooLargeError) {
         if (!res.headersSent) {
           const payload = '{"error":"Payload too large"}';
-          res.writeHead(413, {
+          const headers: Record<string, string> = {
             ...corsHeadersFor(req),
             "content-type": "application/json; charset=utf-8",
             "content-length": String(payload.length),
-          });
-          res.end(payload);
+          };
+          if (!isH2) {
+            res.shouldKeepAlive = false;
+            headers["connection"] = "close";
+          }
+          res.writeHead(413, headers);
+          if (isH2) {
+            res.end(payload, () => finishOversizedRequest(req, true));
+          } else {
+            // Drain & discard any in-flight client body bytes briefly so `fetch`/`undici`
+            // finishes flushing its write buffer and reads the 413 instead of hitting EPIPE,
+            // while still tearing down runaway uploads after 200ms.
+            res.end(payload);
+            finishOversizedRequest(req, false);
+          }
+        } else {
+          finishOversizedRequest(req, isH2);
         }
-        req.destroy();
         return;
       }
+
+      if (err instanceof RequestTimeoutError) {
+        if (!res.headersSent) {
+          const payload = '{"message":"Request timeout"}';
+          const headers: Record<string, string> = {
+            ...corsHeadersFor(req),
+            "content-type": "application/json; charset=utf-8",
+            "content-length": String(payload.length),
+          };
+          if (!isH2) {
+            res.shouldKeepAlive = false;
+            headers["connection"] = "close";
+          }
+          res.writeHead(408, headers);
+          res.end(payload, () => {
+            if (isH2) {
+              finishOversizedRequest(req, true);
+            } else if (!req.destroyed) {
+              req.destroy();
+            }
+          });
+        } else {
+          if (isH2) {
+            finishOversizedRequest(req, true);
+          } else if (!req.destroyed) {
+            req.destroy();
+          }
+        }
+        return;
+      }
+
       if (!res.headersSent) {
-        res.statusCode = 500;
-        res.setHeader("content-type", "application/json; charset=utf-8");
-        res.end(
-          JSON.stringify({
-            message:
-              err instanceof Error ? err.message : "Internal Server Error",
-          })
-        );
+        const msg = JSON.stringify({
+          message: err instanceof Error ? err.message : "Internal Server Error",
+        });
+        res.writeHead(500, {
+          ...BASE_CORS_HEADERS,
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(Buffer.byteLength(msg)),
+        });
+        res.end(msg);
       } else if (!res.writableEnded) {
-        res.end();
+        abortResponseStream(
+          res,
+          err instanceof Error ? err : new Error("Internal Server Error")
+        );
       }
     } finally {
       if (cleanupAbortListeners) {
         (cleanupAbortListeners as () => void)();
       }
+      if (res.writableEnded || isResponseDestroyed(res)) {
+        markDone();
+      }
     }
-  });
+  };
 
-  // Match reverse-proxy / CDN upstream idle timeouts (60s) to avoid 502 race conditions
-  nodeServer.keepAliveTimeout = 65_000;
-  nodeServer.headersTimeout = 66_000;
-
-  nodeServer.on("connection", (sock) => {
-    activeSockets.add(sock);
-    sock.on("close", () => activeSockets.delete(sock));
-  });
+  let listenerServer: net.Server;
+  let closeIdleSockets: (() => void) | null = null;
+  if (config.tls) {
+    if (enableHttp2) {
+      const h2Secure = http2.createSecureServer(
+        {
+          key: config.tls.key,
+          cert: config.tls.cert,
+          allowHTTP1: true,
+        },
+        handleNodeRequest
+      );
+      configureHttp1Timeouts(
+        h2Secure,
+        keepAliveTimeoutMs,
+        headersTimeoutMs,
+        requestTimeoutMs
+      );
+      h2Secure.on("connection", trackSocket);
+      h2Secure.on("secureConnection", trackSocket);
+      h2Secure.on("session", (session) => trackH2Session(session));
+      h2Secure.on("sessionError", () => {});
+      listenerServer = h2Secure as unknown as net.Server;
+    } else {
+      const h1Secure = https.createServer(
+        {
+          key: config.tls.key,
+          cert: config.tls.cert,
+        },
+        handleNodeRequest
+      );
+      configureHttp1Timeouts(
+        h1Secure,
+        keepAliveTimeoutMs,
+        headersTimeoutMs,
+        requestTimeoutMs
+      );
+      h1Secure.on("connection", trackSocket);
+      h1Secure.on("secureConnection", trackSocket);
+      closeIdleSockets = () => h1Secure.closeIdleConnections?.();
+      listenerServer = h1Secure;
+    }
+  } else if (enableHttp2) {
+    const mux = createCleartextHttp1And2Server({
+      onRequest: handleNodeRequest,
+      trackSocket,
+      trackH2Session,
+      keepAliveTimeoutMs,
+      headersTimeoutMs,
+      requestTimeoutMs,
+    });
+    closeIdleSockets = mux.closeIdleSockets;
+    listenerServer = mux.server;
+  } else {
+    const h1Server = http.createServer(handleNodeRequest);
+    configureHttp1Timeouts(
+      h1Server,
+      keepAliveTimeoutMs,
+      headersTimeoutMs,
+      requestTimeoutMs
+    );
+    h1Server.on("connection", trackSocket);
+    closeIdleSockets = () => h1Server.closeIdleConnections?.();
+    listenerServer = h1Server;
+  }
 
   try {
     await new Promise<void>((resolve, reject) => {
-      nodeServer.once("error", reject);
-      nodeServer.listen(requestedPort, hostname, () => resolve());
+      const onListenError = (err: Error) => reject(err);
+      listenerServer.once("error", onListenError);
+      listenerServer.listen(requestedPort, hostname, () => {
+        listenerServer.off("error", onListenError);
+        resolve();
+      });
     });
   } catch (err) {
     abortController.abort();
@@ -671,13 +889,14 @@ export async function startElectricServer(
   const drainTimeoutMs = config.drainTimeoutMs ?? 5_000;
   let stopPromise: Promise<void> | null = null;
 
-  const addr = nodeServer.address();
+  const addr = listenerServer.address();
   const actualPort =
     typeof addr === "object" && addr ? addr.port : requestedPort;
+  defaultOrigin = `${scheme}://${hostname}:${actualPort}`;
 
   return {
     port: actualPort,
-    url: `http://${hostname}:${actualPort}`,
+    url: defaultOrigin,
     handler,
     shapeManager,
     publicationManager,
@@ -685,15 +904,23 @@ export async function startElectricServer(
     async stop() {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
-        // 1. Fail health checks so load balancers move on. New requests from here on
-        //    get a fast 503 + `Connection: close`, and in-flight responses close their
-        //    connection when done, so no client reuses a keep-alive socket we are
-        //    about to close.
+        // 1. Fail health checks so load balancers move on. New HTTP/1.1 requests get 503 +
+        //    `Connection: close`, in-flight HTTP/1.1 responses close when done, and active
+        //    HTTP/2 sessions receive graceful `GOAWAY` (NO_ERROR) so clients open no new streams.
         draining = true;
         const toDrain = new Set(inFlight);
-        for (const res of toDrain) {
-          res.shouldKeepAlive = false;
-          if (!res.headersSent) res.setHeader("connection", "close");
+        for (const entry of toDrain) {
+          if (!entry.isH2) {
+            entry.res.shouldKeepAlive = false;
+            if (!entry.res.headersSent) {
+              entry.res.setHeader("connection", "close");
+            }
+          }
+        }
+        for (const session of activeH2Sessions) {
+          if (!session.closed && !session.destroyed) {
+            session.goaway(NGHTTP2_NO_ERROR, 0x7fffffff);
+          }
         }
 
         // 2. Answer pending long-polls and end SSE streams at each client's current offset.
@@ -718,16 +945,34 @@ export async function startElectricServer(
         );
         // Short grace so keep-alive clients that just got a response send their next
         // request now (and get the 503) instead of racing the socket close below.
-        await new Promise((r) =>
-          setTimeout(r, Math.max(0, Math.min(200, drainDeadline - Date.now())))
-        );
+        if (activeSockets.size > 0 || activeH2Sessions.size > 0) {
+          await new Promise((r) =>
+            setTimeout(r, Math.max(0, Math.min(200, drainDeadline - Date.now())))
+          );
+        }
 
-        // 4. Stop listening, let the last 503s finish, then close what is left.
-        const closed = new Promise<void>((resolve) =>
-          nodeServer.close(() => resolve())
+        // 4. Stop listening, close idle keep-alive sockets and gracefully close HTTP/2 sessions,
+        //    let newly accepted connections receive 503 + close cleanly, then destroy stragglers.
+        const closed = listenerServer.listening
+          ? new Promise<void>((resolve) => listenerServer.close(() => resolve()))
+          : Promise.resolve();
+        closeIdleSockets?.();
+        for (const session of activeH2Sessions) {
+          if (!session.closed && !session.destroyed) {
+            session.close();
+          }
+        }
+        await waitUntil(
+          () =>
+            inFlight.size === 0 &&
+            activeH2Sessions.size === 0 &&
+            activeSockets.size === 0,
+          Math.min(drainDeadline, Date.now() + 250)
         );
-        nodeServer.closeIdleConnections();
-        await waitUntil(() => inFlight.size === 0, Math.min(drainDeadline, Date.now() + 500));
+        for (const session of activeH2Sessions) {
+          if (!session.destroyed) session.destroy();
+        }
+        activeH2Sessions.clear();
         for (const sock of activeSockets) {
           sock.destroy();
         }
@@ -750,14 +995,522 @@ export async function startElectricServer(
   };
 }
 
+type HttpNodeRequest = http.IncomingMessage | http2.Http2ServerRequest;
+type HttpNodeResponse = http.ServerResponse | http2.Http2ServerResponse;
+
+interface InFlightEntry {
+  res: CompatServerResponse;
+  isH2: boolean;
+}
+
 /**
- * Characters that end the authority of a URL or are forbidden in a `Host` header.
+ * Common subset of `http.ServerResponse` and `http2.Http2ServerResponse` so
+ * overloaded method unions (`writeHead`, `write`, `end`, `destroy`) typecheck
+ * under strict TypeScript.
+ */
+interface CompatServerResponse {
+  statusCode: number;
+  shouldKeepAlive?: boolean;
+  readonly headersSent: boolean;
+  readonly writableEnded: boolean;
+  readonly destroyed?: boolean;
+  readonly stream?: http2.ServerHttp2Stream;
+  setHeader(name: string, value: number | string | readonly string[]): unknown;
+  writeHead(
+    statusCode: number,
+    headers?: http.OutgoingHttpHeaders
+  ): unknown;
+  flushHeaders?(): void;
+  write(chunk: Uint8Array | string): boolean;
+  end(chunk?: Uint8Array | string, cb?: () => void): unknown;
+  destroy(error?: Error): unknown;
+  listenerCount(event: string): number;
+  on(event: "close" | "drain" | "error", listener: (...args: unknown[]) => void): unknown;
+  once(event: "close" | "finish" | "error", listener: (...args: unknown[]) => void): unknown;
+  off(event: "close" | "drain" | "finish" | "error", listener: (...args: unknown[]) => void): unknown;
+}
+
+/**
+ * RFC 9113 §8.2.2 forbids connection-specific HTTP/1.1 headers in HTTP/2 responses.
+ */
+const HTTP2_FORBIDDEN_RESPONSE_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+function sanitizeH2Headers(headers: Record<string, string>): void {
+  for (const key of Object.keys(headers)) {
+    if (HTTP2_FORBIDDEN_RESPONSE_HEADERS.has(key.toLowerCase())) {
+      delete headers[key];
+    }
+  }
+}
+
+function headerToSingleString(
+  val: string | string[] | undefined
+): string | undefined {
+  if (val === undefined) return undefined;
+  return Array.isArray(val) ? val.join(", ") : val;
+}
+
+function isResponseDestroyed(res: CompatServerResponse): boolean {
+  return Boolean(res.destroyed || res.stream?.destroyed || res.stream?.closed);
+}
+
+function abortResponseStream(res: CompatServerResponse, err: Error): void {
+  if (isResponseDestroyed(res)) return;
+  if (res.listenerCount("error") === 0) {
+    res.on("error", () => {});
+  }
+  res.destroy(err);
+}
+
+function flushHeadersCompat(res: CompatServerResponse): void {
+  if (typeof res.flushHeaders === "function") {
+    res.flushHeaders();
+  } else if (!res.headersSent) {
+    res.writeHead(res.statusCode);
+  }
+}
+
+function readStreamBodyWithLimit(
+  req: HttpNodeRequest,
+  maxBytes: number,
+  timeoutMs: number
+): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBodyBytes = 0;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      // Pause instead of `req.destroy()` (which `for await` unwinding triggers) so
+      // HTTP/1.1 sockets stay alive long enough to flush the 413/408 response.
+      req.pause?.();
+      reject(err);
+    };
+
+    const onData = (c: Buffer | string) => {
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      totalBodyBytes += buf.length;
+      if (totalBodyBytes > maxBytes) {
+        fail(new PayloadTooLargeError());
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(
+        chunks.length === 0
+          ? Buffer.alloc(0)
+          : chunks.length === 1
+            ? chunks[0]!
+            : Buffer.concat(chunks)
+      );
+    };
+
+    const onError = (err: Error) => fail(err);
+    const onAborted = () => fail(new Error("Request aborted"));
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => fail(new RequestTimeoutError()), timeoutMs);
+      timer.unref?.();
+    }
+
+    req.on("data", onData);
+    req.once("end", onEnd);
+    req.once("error", onError);
+    req.once("aborted", onAborted);
+  });
+}
+
+function finishOversizedRequest(req: HttpNodeRequest, isH2: boolean): void {
+  if (isH2) {
+    const stream = "stream" in req ? req.stream : undefined;
+    if (!req.complete && stream && !stream.closed && !stream.destroyed) {
+      stream.close(NGHTTP2_NO_ERROR);
+    }
+    return;
+  }
+  if (req.complete || req.destroyed) {
+    if (!req.destroyed) req.destroy();
+    return;
+  }
+  const killTimer = setTimeout(() => {
+    if (!req.destroyed) req.destroy();
+  }, 200);
+  killTimer.unref?.();
+  req.once("end", () => {
+    clearTimeout(killTimer);
+    if (!req.destroyed) req.destroy();
+  });
+  req.once("error", () => clearTimeout(killTimer));
+  req.resume();
+}
+
+function configureHttp1Timeouts(
+  server: object,
+  keepAliveTimeoutMs: number,
+  headersTimeoutMs: number,
+  requestTimeoutMs: number
+): void {
+  const target = server as {
+    keepAliveTimeout?: number;
+    headersTimeout?: number;
+    requestTimeout?: number;
+  };
+  target.keepAliveTimeout = keepAliveTimeoutMs;
+  target.headersTimeout = headersTimeoutMs;
+  target.requestTimeout = requestTimeoutMs;
+}
+
+/**
+ * Full 24-byte RFC 9113 §3.4 HTTP/2 client connection preface
+ * (`"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"`). `PRI` is reserved so no valid HTTP/1.1
+ * request starts with these bytes.
+ */
+const H2_PREFACE = Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+function sendHttp1TimeoutAndDestroy(
+  socket: net.Socket,
+  res?: http.ServerResponse
+): void {
+  if (socket.destroyed) return;
+  if (res && !res.headersSent && !res.writableEnded) {
+    res.shouldKeepAlive = false;
+    res.writeHead(408, {
+      connection: "close",
+      "content-length": "0",
+    });
+    res.end(() => {
+      if (!socket.destroyed) socket.destroy();
+    });
+    setTimeout(() => {
+      if (!socket.destroyed) socket.destroy();
+    }, 50).unref?.();
+    return;
+  }
+  if (socket.writable) {
+    socket.write(
+      "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+      () => {
+        if (!socket.destroyed) socket.destroy();
+      }
+    );
+    setTimeout(() => {
+      if (!socket.destroyed) socket.destroy();
+    }, 50).unref?.();
+  } else {
+    socket.destroy();
+  }
+}
+
+interface Http1SocketTimeoutController {
+  onRequest(req: http.IncomingMessage, res: http.ServerResponse): void;
+}
+
+/**
+ * Multiplexes cleartext HTTP/2 (`h2c` prior knowledge) and HTTP/1.1 onto a single
+ * TCP listener by peeking the initial bytes on each incoming socket.
+ *
+ * Because `h1Server` receives handed-off sockets via `emit("connection")` without
+ * calling `h1Server.listen()`, Node does not run its internal `ConnectionsList`
+ * interval on `h1Server`; we therefore enforce `headersTimeoutMs`, `requestTimeoutMs`,
+ * and `keepAliveTimeoutMs` explicitly per handed-off socket.
+ */
+function createCleartextHttp1And2Server(opts: {
+  onRequest: (req: HttpNodeRequest, res: HttpNodeResponse) => void;
+  trackSocket: (sock: net.Socket) => void;
+  trackH2Session: (
+    session: http2.ServerHttp2Session,
+    handshakeBudgetMs?: number
+  ) => void;
+  keepAliveTimeoutMs: number;
+  headersTimeoutMs: number;
+  requestTimeoutMs: number;
+}): { server: net.Server; closeIdleSockets: () => void } {
+  const h1Server = http.createServer(opts.onRequest);
+  configureHttp1Timeouts(
+    h1Server,
+    opts.keepAliveTimeoutMs,
+    opts.headersTimeoutMs,
+    opts.requestTimeoutMs
+  );
+
+  const idleH1Sockets = new Map<net.Socket, number>();
+  const h1SocketControllers = new WeakMap<
+    net.Socket,
+    Http1SocketTimeoutController
+  >();
+  h1Server.on("request", (req, res) => {
+    h1SocketControllers.get(req.socket)?.onRequest(req, res);
+  });
+
+  const attachHttp1Timeouts = (
+    socket: net.Socket,
+    initialHeadersBudgetMs: number
+  ) => {
+    let inFlightRequests = 0;
+    let awaitingHeaders = true;
+    let headersTimer: ReturnType<typeof setTimeout> | null = null;
+    let idlePollTimer: ReturnType<typeof setTimeout> | null = null;
+    let bytesReadAtIdle = 0;
+
+    const clearSocketTimers = () => {
+      if (headersTimer) {
+        clearTimeout(headersTimer);
+        headersTimer = null;
+      }
+      if (idlePollTimer) {
+        clearTimeout(idlePollTimer);
+        idlePollTimer = null;
+      }
+    };
+
+    const startHeadersTimer = (budgetMs: number) => {
+      idleH1Sockets.delete(socket);
+      if (headersTimer) clearTimeout(headersTimer);
+      awaitingHeaders = true;
+      headersTimer = setTimeout(() => {
+        headersTimer = null;
+        if (awaitingHeaders && inFlightRequests === 0 && !socket.destroyed) {
+          sendHttp1TimeoutAndDestroy(socket);
+        }
+      }, budgetMs);
+      headersTimer.unref?.();
+    };
+
+    const scheduleKeepAliveWatch = (idleStartedAt: number) => {
+      if (idlePollTimer) clearTimeout(idlePollTimer);
+      idleH1Sockets.set(socket, bytesReadAtIdle);
+      const pollStepMs = Math.max(
+        10,
+        Math.min(
+          Math.floor(
+            Math.min(opts.headersTimeoutMs, opts.keepAliveTimeoutMs) / 2
+          ) || 10,
+          1_000
+        )
+      );
+      idlePollTimer = setTimeout(() => {
+        idlePollTimer = null;
+        if (socket.destroyed || inFlightRequests > 0 || awaitingHeaders) return;
+        // Node's C++ `llhttp` consumes follow-up keep-alive requests directly off
+        // `socket._handle`, incrementing `socket.bytesRead` without emitting JS `'data'`.
+        if (socket.bytesRead > bytesReadAtIdle) {
+          startHeadersTimer(opts.headersTimeoutMs);
+          return;
+        }
+        if (Date.now() - idleStartedAt >= opts.keepAliveTimeoutMs) {
+          socket.destroy();
+          return;
+        }
+        scheduleKeepAliveWatch(idleStartedAt);
+      }, pollStepMs);
+      idlePollTimer.unref?.();
+    };
+
+    h1SocketControllers.set(socket, {
+      onRequest(req, res) {
+        idleH1Sockets.delete(socket);
+        awaitingHeaders = false;
+        clearSocketTimers();
+        inFlightRequests++;
+
+        let bodyTimer: ReturnType<typeof setTimeout> | null = null;
+        const clearBodyTimer = () => {
+          if (bodyTimer) {
+            clearTimeout(bodyTimer);
+            bodyTimer = null;
+          }
+        };
+
+        if (!req.complete && opts.requestTimeoutMs > 0) {
+          bodyTimer = setTimeout(() => {
+            bodyTimer = null;
+            if (!req.complete && !socket.destroyed) {
+              sendHttp1TimeoutAndDestroy(socket, res);
+            }
+          }, opts.requestTimeoutMs);
+          bodyTimer.unref?.();
+          req.once("end", clearBodyTimer);
+        }
+
+        let finished = false;
+        const onResDone = () => {
+          if (finished) return;
+          finished = true;
+          clearBodyTimer();
+          inFlightRequests = Math.max(0, inFlightRequests - 1);
+          if (inFlightRequests === 0 && !socket.destroyed) {
+            bytesReadAtIdle = socket.bytesRead;
+            scheduleKeepAliveWatch(Date.now());
+          }
+        };
+        res.once("finish", onResDone);
+        res.once("close", onResDone);
+      },
+    });
+
+    const onData = () => {
+      idleH1Sockets.delete(socket);
+      if (inFlightRequests === 0 && !awaitingHeaders) {
+        if (idlePollTimer) {
+          clearTimeout(idlePollTimer);
+          idlePollTimer = null;
+        }
+        startHeadersTimer(opts.headersTimeoutMs);
+      }
+    };
+
+    socket.on("data", onData);
+    socket.once("close", () => {
+      idleH1Sockets.delete(socket);
+      clearSocketTimers();
+      socket.removeListener("data", onData);
+    });
+
+    startHeadersTimer(initialHeadersBudgetMs);
+  };
+
+  const h2cBudgets = new WeakMap<net.Socket, number>();
+  const h2cServer = http2.createServer(opts.onRequest);
+  h2cServer.on("sessionError", () => {});
+  h2cServer.on("session", (session) => {
+    const budget = session.socket
+      ? (h2cBudgets.get(session.socket as net.Socket) ?? opts.headersTimeoutMs)
+      : opts.headersTimeoutMs;
+    opts.trackH2Session(session, budget);
+  });
+
+  const server = net.createServer((socket) => {
+    opts.trackSocket(socket);
+    const connectedAt = Date.now();
+
+    let pending: Buffer | null = null;
+    let handedOff = false;
+
+    const cleanupPeek = () => {
+      clearTimeout(idleTimer);
+      socket.removeListener("readable", onReadable);
+      socket.removeListener("end", onPreHandoffEnd);
+      socket.removeListener("error", onPreHandoffError);
+      socket.removeListener("close", cleanupPeek);
+    };
+
+    const onPreHandoffError = () => {
+      cleanupPeek();
+      socket.destroy();
+    };
+
+    const onPreHandoffEnd = () => {
+      if (!handedOff) {
+        cleanupPeek();
+        socket.destroy();
+      }
+    };
+
+    const idleTimer = setTimeout(() => {
+      if (!handedOff) {
+        const partialLen = pending?.length ?? 0;
+        cleanupPeek();
+        if (partialLen > 0 && partialLen < 4) {
+          sendHttp1TimeoutAndDestroy(socket);
+        } else {
+          socket.destroy();
+        }
+      }
+    }, opts.headersTimeoutMs);
+    idleTimer.unref?.();
+
+    const handoff = (
+      target: http.Server | http2.Http2Server,
+      buf: Buffer
+    ) => {
+      handedOff = true;
+      cleanupPeek();
+      const remainingHeadersMs = Math.max(
+        1,
+        opts.headersTimeoutMs - (Date.now() - connectedAt)
+      );
+      if (target === h1Server) {
+        attachHttp1Timeouts(socket, remainingHeadersMs);
+      } else {
+        h2cBudgets.set(socket, remainingHeadersMs);
+      }
+      socket.unshift(buf);
+      target.emit("connection", socket);
+    };
+
+    const onReadable = () => {
+      while (!handedOff) {
+        const chunk = socket.read() as Buffer | null;
+        if (!chunk) return;
+        const buf = pending ? Buffer.concat([pending, chunk]) : chunk;
+        const checkLen = Math.min(buf.length, H2_PREFACE.length);
+        for (let i = 0; i < checkLen; i++) {
+          if (buf[i] !== H2_PREFACE[i]) {
+            handoff(h1Server, buf);
+            return;
+          }
+        }
+        if (buf.length >= H2_PREFACE.length) {
+          handoff(h2cServer, buf);
+          return;
+        }
+        pending = buf;
+      }
+    };
+
+    socket.on("error", onPreHandoffError);
+    socket.on("close", cleanupPeek);
+    socket.on("end", onPreHandoffEnd);
+    socket.on("readable", onReadable);
+  });
+
+  return {
+    server,
+    closeIdleSockets: () => {
+      h1Server.closeIdleConnections?.();
+      for (const [sock, bytesAtIdle] of idleH1Sockets) {
+        if (sock.bytesRead === bytesAtIdle && !sock.destroyed) {
+          sock.destroy();
+        }
+      }
+    },
+  };
+}
+
+/**
+ * Characters that end the authority of a URL or are forbidden in a `Host` / `:authority` header.
  */
 const HOST_HEADER_FORBIDDEN = /[\x00-\x20\x7f/\\?#@]/;
 
 /**
- * Builds the request URL from the request target and the `Host` header, or returns
- * `null` when either is malformed (answered with 400).
+ * Builds the request URL from the request target and the `Host` / `:authority` header,
+ * or returns `null` when either is malformed (answered with 400).
  *
  * Origin-form targets (`/path?query`) are appended directly to the origin rather than
  * resolved via `new URL(rawUrl, origin)` so `GET //evil.example/v1/shape` keeps
@@ -783,8 +1536,46 @@ function parseRequestTarget(
   }
 }
 
+async function pumpSseStream(
+  res: CompatServerResponse,
+  stream: ReadableStream<Uint8Array>,
+  sig: AbortSignal
+): Promise<void> {
+  const reader = stream.getReader();
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (sig.aborted) {
+    onAbort();
+  } else {
+    sig.addEventListener("abort", onAbort, { once: true });
+  }
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (isResponseDestroyed(res) || sig.aborted) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      const ok = await writeBackpressured(res, value);
+      if (!ok) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } finally {
+    sig.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
+  if (!res.writableEnded && !isResponseDestroyed(res)) {
+    res.end();
+  }
+}
+
 async function sendCustomWebResponse(
-  res: http.ServerResponse,
+  res: CompatServerResponse,
+  isH2: boolean,
   webRes: Response,
   getSignal: () => AbortSignal
 ): Promise<void> {
@@ -792,7 +1583,9 @@ async function sendCustomWebResponse(
   // `Headers.forEach` yields each `Set-Cookie` separately and `setHeader` replaces,
   // so forward `Set-Cookie` as an array via `getSetCookie()`.
   webRes.headers.forEach((v, k) => {
-    if (k.toLowerCase() === "set-cookie") return;
+    const lower = k.toLowerCase();
+    if (lower === "set-cookie") return;
+    if (isH2 && HTTP2_FORBIDDEN_RESPONSE_HEADERS.has(lower)) return;
     res.setHeader(k, v);
   });
   const cookies = webRes.headers.getSetCookie();
@@ -806,31 +1599,12 @@ async function sendCustomWebResponse(
   const contentType = (webRes.headers.get("content-type") ?? "").toLowerCase();
   if (contentType.includes("text/event-stream")) {
     const sig = getSignal();
-    res.flushHeaders();
-    const reader = webRes.body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (res.destroyed || sig.aborted) {
-          await reader.cancel().catch(() => {});
-          break;
-        }
-        const ok = await writeBackpressured(res, value);
-        if (!ok) {
-          await reader.cancel().catch(() => {});
-          break;
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    if (!res.writableEnded) {
-      res.end();
-    }
+    flushHeadersCompat(res);
+    await pumpSseStream(res, webRes.body, sig);
     return;
   }
   const buf = Buffer.from(await webRes.arrayBuffer());
+  if (isResponseDestroyed(res) || res.writableEnded) return;
   res.setHeader("content-length", String(buf.byteLength));
   res.end(buf);
 }
@@ -845,8 +1619,8 @@ function addVaryAcceptEncoding(headers: Record<string, string>): void {
 }
 
 async function sendBufferedText(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
+  req: HttpNodeRequest,
+  res: CompatServerResponse,
   status: number,
   headers: Record<string, string>,
   text: string,
@@ -859,9 +1633,10 @@ async function sendBufferedText(
   const contentType = headers["content-type"] ?? "";
   if (status === 200 && contentType.includes("application/json")) {
     addVaryAcceptEncoding(headers);
-    const acceptEnc = String(req.headers["accept-encoding"] ?? "");
+    const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
     if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
       const compressed = await gzipAsyncFn(rawBuf, { level: 4 });
+      if (isResponseDestroyed(res) || res.writableEnded) return;
       headers["content-encoding"] = "gzip";
       headers["content-length"] = String(compressed.byteLength);
       res.writeHead(status, headers);
@@ -869,16 +1644,28 @@ async function sendBufferedText(
       return;
     }
   }
+  if (isResponseDestroyed(res) || res.writableEnded) return;
   headers["content-length"] = String(rawBuf.byteLength);
   res.writeHead(status, headers);
   res.end(rawBuf);
 }
 
+type BackpressuredWritable =
+  | CompatServerResponse
+  | (import("node:stream").Writable & { stream?: undefined });
+
 async function writeBackpressured(
-  writable: import("node:stream").Writable,
+  writable: BackpressuredWritable,
   chunk: string | Uint8Array
 ): Promise<boolean> {
-  if (writable.destroyed || writable.writableEnded) return false;
+  if (
+    writable.destroyed ||
+    writable.writableEnded ||
+    writable.stream?.destroyed ||
+    writable.stream?.closed
+  ) {
+    return false;
+  }
   if (writable.write(chunk)) return true;
   return new Promise<boolean>((resolve) => {
     const onDrain = () => {
@@ -901,7 +1688,7 @@ async function writeBackpressured(
 }
 
 async function streamLargeRawJsonArray(
-  res: http.ServerResponse,
+  res: CompatServerResponse,
   status: number,
   headers: Record<string, string>,
   rawItems: string[],
@@ -919,19 +1706,22 @@ async function streamLargeRawJsonArray(
       level: 4,
       chunkSize: 256 * 1024,
     });
-    gzip.on("error", () => {
-      if (!res.destroyed) res.destroy();
+    gzip.on("error", (err) => {
+      abortResponseStream(
+        res,
+        err instanceof Error ? err : new Error("Compression stream error")
+      );
     });
     const onResClose = () => {
       if (!gzip.destroyed) gzip.destroy();
     };
     res.on("close", onResClose);
-    gzip.pipe(res);
+    gzip.pipe(res as unknown as NodeJS.WritableStream);
 
     let completed = true;
     try {
       for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
-        if (res.destroyed || gzip.destroyed) {
+        if (isResponseDestroyed(res) || gzip.destroyed) {
           completed = false;
           break;
         }
@@ -942,10 +1732,10 @@ async function streamLargeRawJsonArray(
         }
       }
       if (!completed) {
-        if (!res.destroyed) res.destroy();
+        abortResponseStream(res, new Error("Gzip stream aborted"));
         return;
       }
-      if (!res.destroyed && !gzip.destroyed) {
+      if (!isResponseDestroyed(res) && !gzip.destroyed) {
         await new Promise<void>((resolve) => {
           const onDone = () => {
             res.off("finish", onDone);
@@ -965,14 +1755,14 @@ async function streamLargeRawJsonArray(
   }
 
   for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
-    if (res.destroyed) return;
+    if (isResponseDestroyed(res)) return;
     const ok = await writeBackpressured(res, sliceStr);
     if (!ok) {
-      if (!res.destroyed) res.destroy();
+      abortResponseStream(res, new Error("Response stream aborted"));
       return;
     }
   }
-  if (!res.writableEnded) {
+  if (!res.writableEnded && !isResponseDestroyed(res)) {
     res.end();
   }
 }
