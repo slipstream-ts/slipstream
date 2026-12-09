@@ -691,6 +691,8 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
       "d = ANY(ds || d)",
       "t = ANY('{a}'::text[])",
       "t = ANY((ds::text[]))",
+      "j = ANY(ARRAY[]::jsonb[])",
+      "i = ANY((ARRAY[])::int[])",
     ]) {
       assert.deepEqual(problems(ok, { "1": "{1}" }), [], ok);
     }
@@ -700,6 +702,67 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
       /"!= ANY" between jsonb and a value of a type electric-ts does not know/
     );
     assert.match(problems("d = ANY('{}'::sometype)")[0]!, /"= ANY" between date and a value of a type/);
+    // Non-empty ARRAY[...] over untyped literals resolves to text[] as in Postgres, so jsonb/date
+    // comparisons reject it rather than decoding arbitrary text as JSON on evaluation.
+    assert.match(problems("j = ANY(ARRAY['not json'])")[0]!, /"= ANY" between jsonb and an array of text/);
+    assert.match(problems("j = ANY(ARRAY[NULL])")[0]!, /"= ANY" between jsonb and an array of text/);
+    assert.match(problems("d = ANY(ARRAY['2026-1-1'])")[0]!, /"= ANY" between date and an array of text/);
+    assert.match(problems("j = ANY(coalesce(ARRAY['not json'], js))")[0]!, /"= ANY" between jsonb and an array of/);
+    assert.equal(compileWhereClause("js = ARRAY['not json']").evaluate({ js: '{"{\\"k\\": 1}"}' }, rel), false);
+    // Uncast empty ARRAY[] is rejected as Postgres 42P18 rejects it.
+    assert.match(problems("j = ANY(ARRAY[])")[0]!, /empty ARRAY\[\] needs a type cast/);
+    assert.match(problems("j = ANY(ARRAY[] || 'not json')")[0]!, /empty ARRAY\[\] needs a type cast/);
+    // Row constructors and arrays on the left side of ANY/ALL cannot be evaluated faithfully.
+    assert.match(
+      problems("(j, i) = ANY(ARRAY[(j2, 1)])")[0]!,
+      /"= ANY" with a row on its left side is not supported/
+    );
+    assert.match(
+      problems("ds = ANY(ARRAY[ds])")[0]!,
+      /"= ANY" cannot have an array on its left side/
+    );
+    assert.match(
+      problems("ARRAY[i] = ANY('{{1}}')")[0]!,
+      /"= ANY" cannot have an array on its left side/
+    );
+    // Restored v1 catalog shapes without enum labels cannot order enum columns in ANY/ALL either.
+    const staleRel: RelationInfo = {
+      ...rel,
+      catalogVersion: 1,
+      columns: [
+        ...rel.columns.map((c) => (c.enumLabels ? { ...c, enumLabels: undefined } : c)),
+        {
+          name: "ms",
+          typeOid: 90002,
+          typeName: "mood",
+          typeMod: -1,
+          isKey: false,
+          isBuiltinType: false,
+          dimensions: 1,
+        },
+      ],
+    };
+    assert.match(
+      compileWhereClause("m < ANY('{ok}')").typeProblems(staleRel, { restored: true })[0]!,
+      /"< ANY" on column "m" needs the sort order/
+    );
+    assert.match(
+      compileWhereClause("'ok' < ANY(ms)").typeProblems(staleRel, { restored: true })[0]!,
+      /"< ANY" on column "ms" needs the sort order/
+    );
+    // Out-of-range numeric constant on the left of ANY/ALL is caught like `'1e1001' = n`.
+    const numericRel: RelationInfo = {
+      ...rel,
+      columns: [...rel.columns, { name: "n", typeOid: 1700, typeName: "numeric", typeMod: -1, isKey: false }],
+    };
+    assert.match(
+      compileWhereClause("'1e1001' = ANY(ARRAY[n])").collationProblems(numericRel)[0]!,
+      /numeric constant "1e1001" is out of range/
+    );
+    assert.match(
+      compileWhereClause("$1 = ANY(ARRAY[n])", { "1": "1e1001" }).collationProblems(numericRel)[0]!,
+      /numeric constant "1e1001" is out of range/
+    );
   });
 
   it("rejects a parameter used as two types (Codex review on #39)", () => {
@@ -1095,6 +1158,8 @@ describe("Typed WHERE values against live Postgres", { skip: !pgOk }, () => {
     assert.match((await whereError(`(j || '{}') IS NOT NULL`)).where![0]!, /"\|\|" on jsonb values/);
     assert.match((await whereError("j @> '{not json'")).where![0]!, /invalid input syntax for type json/);
     assert.match((await whereError("j = ANY(j)")).where![0]!, /"= ANY" needs an array on its right side, and jsonb is not an array/);
+    assert.match((await whereError("j = ANY(ARRAY['not json'])")).where![0]!, /"= ANY" between jsonb and an array of text/);
+    assert.match((await whereError("(j, id) = ANY(ARRAY[(j, 1)])")).where![0]!, /"= ANY" with a row on its left side/);
   });
 
   it("answers 400 with Postgres's message for a constant it rejects", async () => {
