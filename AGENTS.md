@@ -35,3 +35,4 @@ npm test               # Node 24 native runner (node --test)
 npm run test:bun       # Run when changing runtime/SQLite/socket/TLS code
 npm run test:upstream  # Requires local Postgres 17 + UPSTREAM_CLIENT_DIR
 ```
+For performance benchmarking, 512 MB Elixir Electric parity shootouts on Jog (`perf-parity.yml`), capacity cliffs, edge evals, and soak/CDN testing, load the repo skill `.agents/skills/perf-bench/SKILL.md`.
