@@ -88,30 +88,31 @@ export default defineAuth({
   },
 
   // 2. Fail-closed table map ("todos" -> "public"."todos", or "schema.table").
-  //    Any table not listed here is automatically 403 Forbidden.
+  //    Any table not listed here is automatically 403 Forbidden (both directly and in subqueries).
   tables: {
     todos: {
-      // Structured shorthand: scalars -> `= $N`, arrays -> `= ANY($N)`, null -> `IS NULL`
-      filter: (user) => ({ user_id: user.userId, deleted_at: null }),
+      // Object shorthand: scalars/1-item arrays -> `= $N` (O(1) WAL hash routing),
+      // multi-item arrays -> `= ANY($N)`, null -> `IS NULL`
+      where: (user) => ({ user_id: user.userId, deleted_at: null }),
 
-      // Column ceiling: intersects narrower client `columns` AND blocks client `where` / `subset__*`
-      // from probing or sorting on unexposed columns
+      // Column ceiling: intersects narrower client `columns` AND blocks client `where`,
+      // subqueries, or `subset__*` from probing or sorting on unexposed columns
       columns: ["id", "project_id", "title", "done"],
 
-      // Control client `where`:
-      // - ["done", "project_id"]: clients may only filter on these columns (subqueries always blocked)
-      // - false: disallow client `where` (enforces 1 canonical shape per user; `subset__*` still works)
-      // - true (default): any non-subquery predicate over allowed `columns`
+      // Optional control over client `where` columns on this table:
+      // - ["done", "project_id"]: clients may only filter on these columns
+      // - false: disallow client `WHERE` predicates on this table (1 canonical shape per user)
+      // - true (default): any predicate over allowed `columns`, including `IN (SELECT ...)` subqueries!
       clientWhere: ["done", "project_id"],
     },
 
     projects: {
-      // Server policies may use SQL + `IN (SELECT ...)` subqueries even though client `where` cannot
+      // Or pass full SQL `{ sql, params }` (or a static SQL string) when you need `OR`, `>`, etc.
       where: (user) => ({
-        sql: "org_id = ANY($1) OR id IN (SELECT project_id FROM featured_projects WHERE active = true)",
+        sql: "org_id = ANY($1) OR is_public = true",
         params: [user.orgIds],
       }),
-      clientWhere: false,
+      columns: ["id", "org_id", "name"],
     },
 
     announcements: {
@@ -122,9 +123,9 @@ export default defineAuth({
 });
 ```
 
-### 2. Client: Connect `@electric-sql/client` Directly
+### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
 
-Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL with a dynamic `Authorization` header:
+Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
 
 ```ts
 import { ShapeStream } from "@electric-sql/client";
@@ -133,8 +134,9 @@ const stream = new ShapeStream({
   url: "https://your-electric-ts.up.railway.app/v1/shape",
   params: {
     table: "todos",
-    where: "done = $1",   // Checked against `clientWhere` & `columns`, then ANDed with server `filter`
-    params: { "1": "false" },
+    // `todos` policy scopes `todos`, and `projects` policy automatically scopes `SELECT id FROM projects`!
+    where: "done = $1 AND project_id IN (SELECT id FROM projects WHERE name = $2)",
+    params: { "1": "false", "2": "Core" },
   },
   headers: {
     Authorization: async () => `Bearer ${await window.Clerk.session.getToken()}`,
@@ -145,12 +147,11 @@ const stream = new ShapeStream({
 ### 3. Table Policy Options & Low-Level Hook Escape Hatch
 
 Each entry in `tables` supports:
-- **`public: true`** — allows unauthenticated reads (defaults `Cache-Control: public` when static).
+- **`public: true`** — allows unauthenticated reads (defaults `Cache-Control: public` when static; automatically downgrades to `private` if filtered via a subquery on a private table).
 - **`allow: boolean | (user, ctx) => boolean | Response`** — extra role/entitlement gate (e.g. `allow: (u) => u.isAdmin`).
-- **`filter: record | (user, ctx) => record`** — structured equality (`= $N`), array (`= ANY($N)`), and `null` (`IS NULL`) predicates (`undefined` values fail closed with `403`).
-- **`where: sql | { sql, params } | (user, ctx) => ...`** — parameterized SQL predicate `AND`ed with `filter` and any allowed client `where`.
-- **`columns: string[]`** — column allowlist ceiling for projection, `where`, `subset__where`, and `subset__order_by`.
-- **`clientWhere: false | string[] | true`** — disallow or restrict client-supplied `where` columns to prevent shape proliferation. Client `where` clauses can never contain `IN (SELECT ...)` subqueries or bind to server parameters.
+- **`where: record | sql | { sql, params } | (user, ctx) => ...`** — row-level policy `AND`ed onto every direct request or `IN (SELECT ...)` subquery touching that table (`undefined` values fail closed with `403`).
+- **`columns: string[]`** — column allowlist ceiling for projection, `where`, subquery `SELECT`/`WHERE`, `subset__where`, and `subset__order_by`.
+- **`clientWhere: false | string[] | true`** — disallow or restrict client-supplied `WHERE` columns against that table to prevent shape proliferation.
 - **`cache: "private" | "public"`**, **`replica: "default" | "full"`**, **`headers: record | (user, ctx) => record`**.
 
 Need custom HTTP routes (e.g. webhooks), `DELETE /v1/shape` authorization, or a dynamic low-level `shape(ctx)` hook?

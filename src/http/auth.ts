@@ -2,9 +2,10 @@
  * Optional in-process Auth & Declarative Row-Level Table Policies (`electric.auth.ts`).
  *
  * Eliminates the need to deploy a separate backend proxy in front of `electric-ts`:
- * users can verify Clerk / JWT / session tokens directly in-process and declare
- * fail-closed per-table row filters, column ceilings, and client `where` rules
- * before requests ever touch `ShapeManager` or PostgreSQL.
+ * users verify Clerk / JWT / session tokens directly in-process and declare
+ * fail-closed per-table row policies (`where`), column ceilings (`columns`), and
+ * client filter rules (`clientWhere`) — with Postgres RLS-style automatic policy
+ * enforcement across nested `IN (SELECT ...)` subqueries.
  */
 
 import { existsSync } from "node:fs";
@@ -16,10 +17,15 @@ import {
 } from "../engine/key.ts";
 import type { ReplicaMode, ShapeDefinition, SubsetParams } from "../types.ts";
 import { compileWhereClause } from "../where/evaluator.ts";
-import { SqlSyntaxError, tokenizeWhereClause } from "../where/lexer.ts";
+import {
+  SqlSyntaxError,
+  tokenizeWhereClause,
+  type Token,
+} from "../where/lexer.ts";
 import {
   parseWhereClause,
   parseWhereClauseWithSubqueries,
+  type WhereAst,
 } from "../where/parser.ts";
 import {
   normalizeAndValidateSubset,
@@ -27,6 +33,10 @@ import {
   validateSequentialParams,
 } from "../where/subset.ts";
 import { baseCorsHeaders } from "./headers.ts";
+
+export const PREVALIDATED_AUTH_TRANSFORM = Symbol.for(
+  "electric-ts.prevalidatedAuthTransform"
+);
 
 export type AuthParamsInput = Record<string, unknown> | readonly unknown[];
 
@@ -86,6 +96,12 @@ export interface ElectricShapeAuthTransform {
   headers?: Record<string, string>;
 }
 
+export interface PrevalidatedElectricAuthTransform
+  extends ElectricShapeAuthTransform {
+  readonly [PREVALIDATED_AUTH_TRANSFORM]: true;
+  readonly normalizedParams?: Record<string, unknown>;
+}
+
 export type ElectricAuthResult =
   | Response
   | ElectricShapeAuthTransform
@@ -129,34 +145,45 @@ export interface ElectricAuthConfigObject {
 // Declarative RLS-Style Table Policies (`defineAuth({ authenticate, tables })`)
 // ============================================================================
 
-export type ElectricFilterScalar = string | number | boolean | bigint;
+export type ElectricWhereScalar = string | number | boolean | bigint;
 
-export type ElectricFilterValue =
-  | ElectricFilterScalar
+export type ElectricWhereValue =
+  | ElectricWhereScalar
   | null
-  | readonly ElectricFilterScalar[];
+  | readonly ElectricWhereScalar[];
 
-export type ElectricFilterRecord = Record<string, ElectricFilterValue>;
+export type ElectricWhereRecord = Readonly<Record<string, ElectricWhereValue>>;
 
-export type ElectricWhereClause =
+export interface ElectricWhereSql {
+  readonly sql: string;
+  readonly params?: AuthParamsInput;
+}
+
+/**
+ * Row-level policy predicate for a table:
+ * - Object shorthand: `{ user_id: user.id, org_id: user.orgIds, deleted_at: null }`
+ * - SQL + params: `{ sql: "owner_id = $1 OR is_public = true", params: [user.id] }`
+ * - Static SQL string: `"is_public = true"`
+ */
+export type ElectricTableWhere =
   | string
-  | {
-      sql: string;
-      params?: AuthParamsInput;
-    };
+  | ElectricWhereSql
+  | ElectricWhereRecord;
 
 export interface ElectricBaseTablePolicy {
   /**
-   * Ceiling of columns clients may project or reference in `where` / `subset__*`.
+   * Ceiling of columns clients may project or reference in `where`, subqueries, or `subset__*`.
    * Include primary key column(s) so clients can filter or order by them.
    * If a client requests a narrower `columns` subset, it is intersected against this list.
    */
   columns?: readonly string[];
   /**
-   * Controls whether and how clients may pass their own `where` filter on `/v1/shape`:
-   * - `false`: disallow client `where` (enforces 1 canonical shape per user/tenant; `subset__*` still works)
-   * - `readonly string[]`: allow client `where` ONLY over these listed columns (subqueries always blocked)
-   * - `true` (default): allow any non-subquery client `where` over allowed `columns`
+   * Controls whether and how clients may pass their own `where` filter against this table:
+   * - `false`: disallow client `WHERE` predicates on this table (enforces 1 canonical shape per user/tenant;
+   *   `subset__*` and unscoped `IN (SELECT col FROM this_table)` subqueries still work)
+   * - `readonly string[]`: allow client `WHERE` predicates ONLY over these listed columns
+   * - `true` (default): allow any client `WHERE` predicate over allowed `columns` (including `IN (SELECT ...)`
+   *   subqueries, which recursively enforce each referenced table's policy)
    */
   clientWhere?: boolean | readonly string[];
   /** Override replica mode (`"default"` | `"full"`) */
@@ -180,28 +207,18 @@ export interface ElectricAuthenticatedTablePolicy<TUser = unknown>
         ctx: ElectricAuthContext
       ) => boolean | Response | Promise<boolean | Response>);
   /**
-   * Structured row-level equality/membership filter ANDed onto every shape request:
-   * - `{ user_id: user.id }` -> `"user_id" = $N`
-   * - `{ org_id: user.orgIds }` -> `"org_id" = ANY($N)`
-   * - `{ deleted_at: null }` -> `"deleted_at" IS NULL`
-   */
-  filter?:
-    | ElectricFilterRecord
-    | ((
-        user: TUser,
-        ctx: ElectricAuthContext
-      ) => ElectricFilterRecord | Promise<ElectricFilterRecord>);
-  /**
-   * SQL row-level predicate (`"published = true"` or `{ sql, params }`) ANDed onto every shape request.
-   * Server `where` rules may use `IN (SELECT ...)` subqueries even though client `where` cannot.
+   * Row-level restriction `AND`ed onto every direct request or `IN (SELECT ...)` subquery touching this table:
+   * - Object shorthand: `(user) => ({ user_id: user.id, org_id: user.orgIds })`
+   * - Parameterized SQL: `(user) => ({ sql: "org_id = $1 OR is_public = true", params: [user.orgId] })`
+   * - Static SQL: `"published = true"`
    */
   where?:
-    | ElectricWhereClause
+    | ElectricTableWhere
     | ((
         user: TUser,
         ctx: ElectricAuthContext
-      ) => ElectricWhereClause | Promise<ElectricWhereClause>);
-  /** Extra HTTP headers to attach to `/v1/shape` responses */
+      ) => ElectricTableWhere | Promise<ElectricTableWhere>);
+  /** Extra HTTP headers to attach to `/v1/shape` responses when this is the top-level table */
   headers?:
     | Record<string, string>
     | ((
@@ -223,18 +240,12 @@ export interface ElectricPublicTablePolicy<TUser = unknown>
         user: TUser | null,
         ctx: ElectricAuthContext
       ) => boolean | Response | Promise<boolean | Response>);
-  filter?:
-    | ElectricFilterRecord
-    | ((
-        user: TUser | null,
-        ctx: ElectricAuthContext
-      ) => ElectricFilterRecord | Promise<ElectricFilterRecord>);
   where?:
-    | ElectricWhereClause
+    | ElectricTableWhere
     | ((
         user: TUser | null,
         ctx: ElectricAuthContext
-      ) => ElectricWhereClause | Promise<ElectricWhereClause>);
+      ) => ElectricTableWhere | Promise<ElectricTableWhere>);
   headers?:
     | Record<string, string>
     | ((
@@ -264,7 +275,7 @@ export interface ElectricPolicyAuthConfigWithAuth<TAuthReturn> {
   authenticate: (request: Request, ctx: ElectricAuthContext) => TAuthReturn;
   /**
    * Fail-closed allowlist of accessible tables (`"todos"` -> `"public"."todos"`, or `"schema.table"`).
-   * Any table not listed in `tables` is automatically rejected with `403 Forbidden`.
+   * Any table not listed in `tables` is automatically rejected with `403 Forbidden` (both directly and in subqueries).
    */
   tables: Record<
     string,
@@ -355,7 +366,6 @@ const ALLOWED_HOOK_TOP_KEYS: ReadonlySet<string> = new Set([
 const ALLOWED_TABLE_POLICY_KEYS: ReadonlySet<string> = new Set([
   "public",
   "allow",
-  "filter",
   "where",
   "columns",
   "clientWhere",
@@ -385,19 +395,26 @@ class AuthPolicyDeniedError extends Error {
   }
 }
 
+interface ParamSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly index: number;
+}
+
 interface CompiledPredicate {
-  sql: string;
-  params?: Record<string, unknown>;
+  readonly sql: string;
+  readonly params?: Record<string, unknown>;
+  readonly paramCount: number;
+  readonly paramSpans: readonly ParamSpan[];
 }
 
 interface CompiledTablePolicy {
+  readonly mapKey: string;
   readonly schema: string;
   readonly table: string;
   readonly isPublic: boolean;
   readonly hasDynamicCallbacks: boolean;
   readonly allow?: ElectricTablePolicy["allow"];
-  readonly filter?: ElectricTablePolicy["filter"];
-  readonly staticFilter?: CompiledPredicate | null;
   readonly where?: ElectricTablePolicy["where"];
   readonly staticWhere?: CompiledPredicate | null;
   readonly columns?: readonly string[];
@@ -409,12 +426,34 @@ interface CompiledTablePolicy {
   readonly headers?: ElectricTablePolicy["headers"];
 }
 
-export function compileFilterRecordToSql(
-  record: ElectricFilterRecord
+/**
+ * Shifts `$1..$k` in a `CompiledPredicate` by `offset` using pre-recorded token spans
+ * in O(paramCount) string slices with zero re-lexing.
+ */
+function shiftCompiledPredicateSql(
+  pred: CompiledPredicate,
+  offset: number
+): string {
+  if (offset === 0 || pred.paramSpans.length === 0) {
+    return pred.sql;
+  }
+  let out = "";
+  let cursor = 0;
+  for (const span of pred.paramSpans) {
+    out += pred.sql.slice(cursor, span.start);
+    out += `$${span.index + offset}`;
+    cursor = span.end;
+  }
+  out += pred.sql.slice(cursor);
+  return out;
+}
+
+export function compileWhereRecordToSql(
+  record: ElectricWhereRecord
 ): CompiledPredicate | null {
   if (!isPlainObject(record)) {
     throw new AuthPolicyDeniedError(
-      "Table policy `filter` must return a plain object"
+      "Table policy `where` object must be a plain object"
     );
   }
 
@@ -423,31 +462,35 @@ export function compileFilterRecordToSql(
     return null;
   }
 
-  const clauses: string[] = [];
+  const clauses: Array<{
+    prefix: string;
+    suffix: string;
+    paramIndex?: number;
+  }> = [];
   const params: Record<string, unknown> = {};
   let paramIdx = 0;
 
   for (const [col, val] of entries) {
     if (!col || col.trim().length === 0) {
       throw new AuthPolicyDeniedError(
-        "Table policy `filter` contains an empty column name"
+        "Table policy `where` contains an empty column name"
       );
     }
     if (val === undefined) {
       throw new AuthPolicyDeniedError(
-        `Table policy \`filter\` value for column "${col}" is undefined`
+        `Table policy \`where\` value for column "${col}" is undefined`
       );
     }
 
     const quotedCol = quoteIdent(col);
 
     if (val === null) {
-      clauses.push(`${quotedCol} IS NULL`);
+      clauses.push({ prefix: `${quotedCol} IS NULL`, suffix: "" });
       continue;
     }
 
     if (Array.isArray(val)) {
-      const cleanArr: ElectricFilterScalar[] = [];
+      const cleanArr: ElectricWhereScalar[] = [];
       for (const elem of val) {
         if (
           typeof elem !== "string" &&
@@ -456,14 +499,29 @@ export function compileFilterRecordToSql(
           (typeof elem !== "number" || !Number.isFinite(elem))
         ) {
           throw new AuthPolicyDeniedError(
-            `Table policy \`filter\` array for column "${col}" contains an invalid element`
+            `Table policy \`where\` array for column "${col}" contains an invalid element`
           );
         }
         cleanArr.push(elem);
       }
       paramIdx++;
-      params[String(paramIdx)] = cleanArr;
-      clauses.push(`${quotedCol} = ANY($${paramIdx})`);
+      // Single-element array `[x]` compiles to `"col" = $N` so `ShapeManager` indexes
+      // it in O(1) WAL hash-routing buckets rather than falling back to O(N) `ANY($N)`.
+      if (cleanArr.length === 1) {
+        params[String(paramIdx)] = cleanArr[0]!;
+        clauses.push({
+          prefix: `${quotedCol} = `,
+          suffix: "",
+          paramIndex: paramIdx,
+        });
+      } else {
+        params[String(paramIdx)] = cleanArr;
+        clauses.push({
+          prefix: `${quotedCol} = ANY(`,
+          suffix: ")",
+          paramIndex: paramIdx,
+        });
+      }
       continue;
     }
 
@@ -475,48 +533,55 @@ export function compileFilterRecordToSql(
     ) {
       paramIdx++;
       params[String(paramIdx)] = val;
-      clauses.push(`${quotedCol} = $${paramIdx}`);
+      clauses.push({
+        prefix: `${quotedCol} = `,
+        suffix: "",
+        paramIndex: paramIdx,
+      });
       continue;
     }
 
     throw new AuthPolicyDeniedError(
-      `Table policy \`filter\` value for column "${col}" has unsupported type`
+      `Table policy \`where\` value for column "${col}" has unsupported type`
     );
   }
 
-  const sql =
-    clauses.length === 1
-      ? clauses[0]!
-      : clauses.map((c) => `(${c})`).join(" AND ");
+  const wrapParens = clauses.length > 1;
+  const paramSpans: ParamSpan[] = [];
+  let sql = "";
+
+  for (let i = 0; i < clauses.length; i++) {
+    if (i > 0) sql += " AND ";
+    const c = clauses[i]!;
+    if (wrapParens) sql += "(";
+    sql += c.prefix;
+    if (c.paramIndex !== undefined) {
+      const placeholder = `$${c.paramIndex}`;
+      const start = sql.length;
+      sql += placeholder;
+      paramSpans.push({
+        start,
+        end: start + placeholder.length,
+        index: c.paramIndex,
+      });
+    }
+    sql += c.suffix;
+    if (wrapParens) sql += ")";
+  }
+
   return {
     sql,
     params: paramIdx > 0 ? params : undefined,
+    paramCount: paramIdx,
+    paramSpans,
   };
 }
 
-function compileServerWhereInput(
-  input: ElectricWhereClause
+function compileServerWhereSql(
+  rawSqlInput: string,
+  rawParams?: AuthParamsInput
 ): CompiledPredicate | null {
-  let rawSql: string;
-  let rawParams: AuthParamsInput | undefined;
-
-  if (typeof input === "string") {
-    rawSql = input.trim();
-  } else if (isPlainObject(input) && typeof input.sql === "string") {
-    for (const k of Object.keys(input)) {
-      if (k !== "sql" && k !== "params") {
-        throw new AuthPolicyDeniedError(
-          `Table policy \`where\` object contains unknown key "${k}"`
-        );
-      }
-    }
-    rawSql = input.sql.trim();
-    rawParams = input.params as AuthParamsInput | undefined;
-  } else {
-    throw new AuthPolicyDeniedError(
-      "Table policy `where` must be a SQL string or `{ sql, params }`"
-    );
-  }
+  const rawSql = rawSqlInput.trim();
 
   if (rawParams !== undefined) {
     const values = Array.isArray(rawParams)
@@ -539,8 +604,10 @@ function compileServerWhereInput(
   }
 
   const normalizedParams = normalizeAuthParams(rawParams);
+  const paramCount = normalizedParams ? Object.keys(normalizedParams).length : 0;
+
   if (!rawSql) {
-    if (normalizedParams) {
+    if (paramCount > 0) {
       throw new AuthPolicyDeniedError(
         "Table policy `where` supplied `params` with an empty SQL string"
       );
@@ -549,8 +616,20 @@ function compileServerWhereInput(
   }
 
   parseWhereClause(rawSql);
-  const paramCount = normalizedParams ? Object.keys(normalizedParams).length : 0;
-  const highest = highestPositionalParam(rawSql);
+  const tokens = tokenizeWhereClause(rawSql);
+  const paramSpans: ParamSpan[] = [];
+  let highest = 0;
+  for (const tok of tokens) {
+    if (tok.type === "PARAM") {
+      const idx = Number(tok.value);
+      if (idx > highest) highest = idx;
+      paramSpans.push({
+        start: tok.position,
+        end: tok.endPosition,
+        index: idx,
+      });
+    }
+  }
   if (highest > paramCount) {
     throw new AuthPolicyDeniedError(
       `Table policy \`where\` references $${highest} but only ${paramCount} parameter(s) were supplied`
@@ -560,39 +639,217 @@ function compileServerWhereInput(
   return {
     sql: rawSql,
     params: normalizedParams,
+    paramCount,
+    paramSpans,
   };
 }
 
-function combineCompiledPredicates(
-  first: CompiledPredicate | null,
-  second: CompiledPredicate | null
+export function compileTableWhereInput(
+  input: ElectricTableWhere
 ): CompiledPredicate | null {
-  if (!first) return second;
-  if (!second) return first;
+  if (typeof input === "string") {
+    return compileServerWhereSql(input);
+  }
+  if (isPlainObject(input)) {
+    if ("sql" in input) {
+      if (typeof input.sql !== "string") {
+        throw new AuthPolicyDeniedError(
+          "Table policy `where.sql` must be a SQL string"
+        );
+      }
+      for (const k of Object.keys(input)) {
+        if (k !== "sql" && k !== "params") {
+          throw new AuthPolicyDeniedError(
+            `Table policy \`where\` SQL object contains unknown key "${k}"`
+          );
+        }
+      }
+      return compileServerWhereSql(
+        input.sql,
+        input.params as AuthParamsInput | undefined
+      );
+    }
+    return compileWhereRecordToSql(input as ElectricWhereRecord);
+  }
+  throw new AuthPolicyDeniedError(
+    "Table policy `where` must be a `{ column: value }` object, a SQL string, or `{ sql, params }`"
+  );
+}
 
-  const firstCount = first.params ? Object.keys(first.params).length : 0;
-  const shiftedSecondSql = shiftSqlPositionalParams(second.sql, firstCount);
-  const combinedSql = `(${first.sql}\n) AND (${shiftedSecondSql}\n)`;
-
-  let combinedParams: Record<string, unknown> | undefined = first.params
-    ? { ...first.params }
-    : undefined;
-  if (second.params) {
-    combinedParams = combinedParams ?? {};
-    for (const [k, v] of Object.entries(second.params)) {
-      combinedParams[String(Number(k) + firstCount)] = v;
+function highestParamFromTokens(tokens: readonly Token[]): number {
+  let highest = 0;
+  for (const tok of tokens) {
+    if (tok.type === "PARAM") {
+      const n = Number(tok.value);
+      if (n > highest) highest = n;
     }
   }
+  return highest;
+}
 
-  return {
-    sql: combinedSql,
-    params: combinedParams,
-  };
+function assertValidColumnQualifier(
+  qualifier: string | undefined,
+  schema: string,
+  table: string,
+  alias?: string
+): void {
+  if (qualifier === undefined) return;
+  if (alias !== undefined) {
+    if (qualifier !== alias) {
+      throw new ShapeValidationError(
+        "where",
+        `Invalid column qualifier "${qualifier}" in subquery on table "${table}"`
+      );
+    }
+    return;
+  }
+  if (qualifier !== table && qualifier !== `${schema}.${table}`) {
+    throw new ShapeValidationError(
+      "where",
+      `Invalid column qualifier "${qualifier}" on table "${table}"`
+    );
+  }
 }
 
 /**
- * Validates client-supplied `columns`, `where`, and `subset` against column ceilings
- * and subquery restrictions before `ShapeManager` or PostgreSQL ever sees the request.
+ * Validates any `qual.col` or `schema.tbl.col` targets inside `SELECT ... FROM` of a subquery
+ * so correlated outer-table qualifiers (e.g. `SELECT todos.secret FROM projects`) are rejected.
+ */
+function validateSubquerySelectQualifiers(
+  tokens: readonly Token[],
+  selectTokIdx: number,
+  schema: string,
+  table: string,
+  alias?: string
+): void {
+  let i = selectTokIdx + 1;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok.type === "KEYWORD" && tok.value === "FROM") {
+      break;
+    }
+    if (tok.type === "DOT" && i >= 1) {
+      const prev = tokens[i - 1]!;
+      if (tokens[i + 2]?.type === "DOT" && tokens[i + 1]) {
+        const twoPartQual = `${prev.value}.${tokens[i + 1]!.value}`;
+        assertValidColumnQualifier(twoPartQual, schema, table, alias);
+        i += 3;
+        continue;
+      }
+      assertValidColumnQualifier(prev.value, schema, table, alias);
+    }
+    i++;
+  }
+}
+
+/**
+ * Recursively splices per-table row policies into every `IN (SELECT ...)` subquery
+ * in `[startTokIdx, endTokIdx)`, preserving strictly ascending left-to-right `$N` order.
+ */
+function rewriteSubqueriesInTokenRange(
+  tokens: readonly Token[],
+  rawSql: string,
+  startTokIdx: number,
+  endTokIdx: number,
+  subqueryPredicates: ReadonlyArray<{
+    schema: string;
+    table: string;
+    alias?: string;
+    predicate: CompiledPredicate | null;
+  }>,
+  cursorState: { idx: number },
+  allocateShiftedSql: (pred: CompiledPredicate) => string
+): string {
+  let out = "";
+  let charCursor = tokens[startTokIdx]!.position;
+  let i = startTokIdx;
+
+  while (i < endTokIdx) {
+    const tok = tokens[i]!;
+    if (tok.type === "KEYWORD" && tok.value === "SELECT") {
+      const subEntry = subqueryPredicates[cursorState.idx++];
+      if (!subEntry) {
+        throw new Error("Internal subquery AST/token mismatch");
+      }
+
+      validateSubquerySelectQualifiers(
+        tokens,
+        i,
+        subEntry.schema,
+        subEntry.table,
+        subEntry.alias
+      );
+
+      let parenDepth = 0;
+      let whereTokIdx = -1;
+      let j = i + 1;
+      while (j < endTokIdx) {
+        const t = tokens[j]!;
+        if (t.type === "LPAREN") {
+          parenDepth++;
+        } else if (t.type === "RPAREN") {
+          if (parenDepth === 0) break;
+          parenDepth--;
+        } else if (
+          parenDepth === 0 &&
+          whereTokIdx === -1 &&
+          t.type === "KEYWORD" &&
+          t.value === "WHERE"
+        ) {
+          whereTokIdx = j;
+        }
+        j++;
+      }
+
+      const closeParenIdx = j;
+      const closeParenPos = tokens[closeParenIdx]!.position;
+
+      if (whereTokIdx === -1) {
+        out += rawSql.slice(charCursor, closeParenPos);
+        if (subEntry.predicate) {
+          const shifted = allocateShiftedSql(subEntry.predicate);
+          out += ` WHERE (${shifted}\n)`;
+        }
+      } else {
+        const whereExprStartIdx = whereTokIdx + 1;
+        const whereExprStartPos = tokens[whereExprStartIdx]!.position;
+        out += rawSql.slice(charCursor, whereExprStartPos);
+        const rewrittenInner = rewriteSubqueriesInTokenRange(
+          tokens,
+          rawSql,
+          whereExprStartIdx,
+          closeParenIdx,
+          subqueryPredicates,
+          cursorState,
+          allocateShiftedSql
+        );
+        if (subEntry.predicate) {
+          const shifted = allocateShiftedSql(subEntry.predicate);
+          out += `(${rewrittenInner}\n) AND (${shifted}\n)`;
+        } else {
+          out += rewrittenInner;
+        }
+      }
+
+      charCursor = closeParenPos;
+      i = closeParenIdx + 1;
+      out += ")";
+      charCursor = tokens[closeParenIdx]!.endPosition;
+      continue;
+    }
+    i++;
+  }
+
+  const endCharPos = tokens[endTokIdx]!.position;
+  if (charCursor < endCharPos) {
+    out += rawSql.slice(charCursor, endCharPos);
+  }
+  return out;
+}
+
+/**
+ * Validates client-supplied `columns`, `where`, and `subset` for low-level `shape` hooks
+ * (where no declarative `tables` map exists, so client subqueries remain disallowed).
  */
 export function validateClientFilterScope(options: {
   table: string;
@@ -649,7 +906,7 @@ export function validateClientFilterScope(options: {
     if (compiled.subqueries.length > 0) {
       throw new ShapeValidationError(
         "where",
-        "Subqueries are not allowed in a client-supplied where clause when auth is active"
+        "Subqueries are not allowed in a client-supplied where clause when a low-level auth hook is active; use declarative `tables` policies for RLS-scoped subqueries"
       );
     }
 
@@ -684,34 +941,40 @@ export function validateClientFilterScope(options: {
     }
   }
 
-  if (subset && allowedColumnsSet) {
-    const normSubset = normalizeAndValidateSubset(subset);
-    if (normSubset.where) {
-      const whereField = subset.where ? "subset.where" : "subset.where_expr";
-      const compiledSubset = compileWhereClause(
-        normSubset.where,
-        normSubset.params
-      );
-      for (const col of compiledSubset.referencedColumns) {
-        if (!allowedColumnsSet.has(col)) {
-          throw new ShapeValidationError(
-            whereField,
-            `Column "${col}" is not available in this shape`
-          );
-        }
+  validateClientSubsetColumns(subset, allowedColumnsSet);
+}
+
+function validateClientSubsetColumns(
+  subset: SubsetParams | undefined,
+  allowedColumnsSet: ReadonlySet<string> | undefined
+): void {
+  if (!subset || !allowedColumnsSet) return;
+  const normSubset = normalizeAndValidateSubset(subset);
+  if (normSubset.where) {
+    const whereField = subset.where ? "subset.where" : "subset.where_expr";
+    const compiledSubset = compileWhereClause(
+      normSubset.where,
+      normSubset.params
+    );
+    for (const col of compiledSubset.referencedColumns) {
+      if (!allowedColumnsSet.has(col)) {
+        throw new ShapeValidationError(
+          whereField,
+          `Column "${col}" is not available in this shape`
+        );
       }
     }
-    if (normSubset.orderBy) {
-      const orderField = subset.orderBy
-        ? "subset.order_by"
-        : "subset.order_by_expr";
-      for (const item of parseOrderBySql(normSubset.orderBy)) {
-        if (!allowedColumnsSet.has(item.column)) {
-          throw new ShapeValidationError(
-            orderField,
-            `Column "${item.column}" is not available in this shape`
-          );
-        }
+  }
+  if (normSubset.orderBy) {
+    const orderField = subset.orderBy
+      ? "subset.order_by"
+      : "subset.order_by_expr";
+    for (const item of parseOrderBySql(normSubset.orderBy)) {
+      if (!allowedColumnsSet.has(item.column)) {
+        throw new ShapeValidationError(
+          orderField,
+          `Column "${item.column}" is not available in this shape`
+        );
       }
     }
   }
@@ -776,19 +1039,6 @@ function compileTablePoliciesAuth(
       );
     }
 
-    let staticFilter: CompiledPredicate | null | undefined;
-    if (policy.filter !== undefined) {
-      if (typeof policy.filter === "function") {
-        staticFilter = undefined;
-      } else if (isPlainObject(policy.filter)) {
-        staticFilter = compileFilterRecordToSql(policy.filter);
-      } else {
-        throw new Error(
-          `Invalid policy for table "${rawKey}": \`filter\` must be a plain object or function.`
-        );
-      }
-    }
-
     let staticWhere: CompiledPredicate | null | undefined;
     if (policy.where !== undefined) {
       if (typeof policy.where === "function") {
@@ -797,10 +1047,10 @@ function compileTablePoliciesAuth(
         typeof policy.where === "string" ||
         isPlainObject(policy.where)
       ) {
-        staticWhere = compileServerWhereInput(policy.where);
+        staticWhere = compileTableWhereInput(policy.where);
       } else {
         throw new Error(
-          `Invalid policy for table "${rawKey}": \`where\` must be a SQL string, \`{ sql, params }\`, or function.`
+          `Invalid policy for table "${rawKey}": \`where\` must be a \`{ column: value }\` object, SQL string, \`{ sql, params }\`, or function.`
         );
       }
     }
@@ -884,7 +1134,6 @@ function compileTablePoliciesAuth(
 
     const hasDynamicCallbacks =
       typeof policy.allow === "function" ||
-      typeof policy.filter === "function" ||
       typeof policy.where === "function" ||
       typeof policy.headers === "function";
 
@@ -892,13 +1141,12 @@ function compileTablePoliciesAuth(
       policy.cache ?? (isPublic && !hasDynamicCallbacks ? "public" : "private");
 
     compiledTables.set(mapKey, {
+      mapKey,
       schema,
       table,
       isPublic,
       hasDynamicCallbacks,
       allow: policy.allow,
-      filter: policy.filter,
-      staticFilter,
       where: policy.where,
       staticWhere,
       columns,
@@ -912,146 +1160,478 @@ function compileTablePoliciesAuth(
   }
 
   const shapeHook: ElectricAuthFn = async (ctx) => {
-    const policy = compiledTables.get(
+    const outerPolicy = compiledTables.get(
       `${ctx.shape.schema}\0${ctx.shape.table}`
     );
-    if (!policy) {
+    if (!outerPolicy) {
       return Response.json({ error: "Forbidden" }, { status: 403 });
     }
 
-    let user: unknown = null;
-    if (policy.isPublic) {
-      if (policy.hasDynamicCallbacks && config.authenticate) {
-        const authOut = await config.authenticate(ctx.request, ctx);
-        if (authOut instanceof Response) {
-          if (authOut.status !== 401) {
-            return authOut;
-          }
-          user = null;
-        } else if (
-          authOut === null ||
-          authOut === undefined ||
-          authOut === false
-        ) {
-          user = null;
+    // Lazily authenticate at most once per HTTP request across the outer table and any subqueries
+    let authResolved = false;
+    let resolvedUser: unknown = null;
+    let authFailureResponse: Response | null = null;
+
+    const resolveAuthOnce = async (
+      requireAuth: boolean
+    ): Promise<{ ok: true; user: unknown } | { ok: false; response: Response }> => {
+      if (!authResolved) {
+        authResolved = true;
+        if (!config.authenticate) {
+          resolvedUser = null;
         } else {
-          user = authOut;
+          const authOut = await config.authenticate(ctx.request, ctx);
+          if (authOut instanceof Response) {
+            authFailureResponse = authOut;
+            resolvedUser = null;
+          } else if (
+            authOut === null ||
+            authOut === undefined ||
+            authOut === false
+          ) {
+            resolvedUser = null;
+          } else {
+            resolvedUser = authOut;
+          }
         }
+      }
+
+      if (requireAuth) {
+        if (authFailureResponse) {
+          return { ok: false, response: authFailureResponse };
+        }
+        if (resolvedUser === null && !config.authenticate) {
+          return {
+            ok: false,
+            response: Response.json({ error: "Unauthorized" }, { status: 401 }),
+          };
+        }
+        if (resolvedUser === null) {
+          return {
+            ok: false,
+            response: Response.json({ error: "Unauthorized" }, { status: 401 }),
+          };
+        }
+        return { ok: true, user: resolvedUser };
+      }
+
+      if (authFailureResponse && authFailureResponse.status !== 401) {
+        return { ok: false, response: authFailureResponse };
+      }
+      return { ok: true, user: resolvedUser };
+    };
+
+    let effectiveCache: "private" | "public" = outerPolicy.cache;
+    const policyEvalCache = new Map<
+      string,
+      { ok: true; predicate: CompiledPredicate | null; user: unknown } | { ok: false; response: Response }
+    >();
+
+    const evaluatePolicyForTable = async (
+      policy: CompiledTablePolicy
+    ): Promise<
+      | { ok: true; predicate: CompiledPredicate | null; user: unknown }
+      | { ok: false; response: Response }
+    > => {
+      const cached = policyEvalCache.get(policy.mapKey);
+      if (cached) return cached;
+
+      let userForPolicy: unknown = null;
+      if (!policy.isPublic) {
+        const authRes = await resolveAuthOnce(true);
+        if (!authRes.ok) {
+          policyEvalCache.set(policy.mapKey, authRes);
+          return authRes;
+        }
+        userForPolicy = authRes.user;
+      } else if (policy.hasDynamicCallbacks && config.authenticate) {
+        const authRes = await resolveAuthOnce(false);
+        if (!authRes.ok) {
+          policyEvalCache.set(policy.mapKey, authRes);
+          return authRes;
+        }
+        userForPolicy = authRes.user;
+      }
+
+      if (policy.cache === "private") {
+        effectiveCache = "private";
+      }
+
+      if (policy.allow !== undefined) {
+        const decision =
+          typeof policy.allow === "function"
+            ? await policy.allow(userForPolicy, ctx)
+            : policy.allow;
+        if (decision instanceof Response) {
+          const denied = { ok: false as const, response: decision };
+          policyEvalCache.set(policy.mapKey, denied);
+          return denied;
+        }
+        if (decision !== true) {
+          const denied = {
+            ok: false as const,
+            response: Response.json({ error: "Forbidden" }, { status: 403 }),
+          };
+          policyEvalCache.set(policy.mapKey, denied);
+          return denied;
+        }
+      }
+
+      let predicate: CompiledPredicate | null = null;
+      if (policy.where !== undefined) {
+        try {
+          predicate =
+            typeof policy.where === "function"
+              ? compileTableWhereInput(await policy.where(userForPolicy, ctx))
+              : (policy.staticWhere ?? null);
+        } catch (err) {
+          if (err instanceof AuthPolicyDeniedError) {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                msg: "auth table policy rejected invalid where value",
+                table: `${policy.schema}.${policy.table}`,
+                reason: err.message,
+              })
+            );
+            const denied = {
+              ok: false as const,
+              response: Response.json(
+                { error: "Forbidden" },
+                { status: err.status }
+              ),
+            };
+            policyEvalCache.set(policy.mapKey, denied);
+            return denied;
+          }
+          throw err;
+        }
+      }
+
+      const result = { ok: true as const, predicate, user: userForPolicy };
+      policyEvalCache.set(policy.mapKey, result);
+      return result;
+    };
+
+    // 1. Evaluate outer table policy (auth + allow + where)
+    const outerEval = await evaluatePolicyForTable(outerPolicy);
+    if (!outerEval.ok) {
+      return outerEval.response;
+    }
+
+    // 2. Validate client `columns` & `subset` against outer table's `columns` ceiling
+    if (ctx.shape.columns && outerPolicy.allowedColumnsSet) {
+      for (const col of ctx.shape.columns) {
+        if (!outerPolicy.allowedColumnsSet.has(col)) {
+          throw new ShapeValidationError(
+            "columns",
+            `Column "${col}" is not available in this shape`
+          );
+        }
+      }
+    }
+    validateClientSubsetColumns(ctx.subset, outerPolicy.allowedColumnsSet);
+
+    // 3. Validate & RLS-rewrite client `where` (including nested `IN (SELECT ...)` subqueries) in 1 pass
+    let finalWhere: string | undefined;
+    let finalParams: Record<string, unknown> | undefined;
+
+    const trimmedClientWhere = ctx.shape.where?.trim();
+    if (!trimmedClientWhere) {
+      if (outerEval.predicate) {
+        finalWhere = outerEval.predicate.sql;
+        finalParams = outerEval.predicate.params
+          ? { ...outerEval.predicate.params }
+          : undefined;
       }
     } else {
-      if (!config.authenticate) {
-        return Response.json({ error: "Unauthorized" }, { status: 401 });
-      }
-      const authOut = await config.authenticate(ctx.request, ctx);
-      if (authOut instanceof Response) {
-        return authOut;
-      }
-      if (authOut === null || authOut === undefined || authOut === false) {
-        return Response.json({ error: "Unauthorized" }, { status: 401 });
-      }
-      user = authOut;
-    }
-
-    if (policy.allow !== undefined) {
-      const decision =
-        typeof policy.allow === "function"
-          ? await policy.allow(user, ctx)
-          : policy.allow;
-      if (decision instanceof Response) {
-        return decision;
-      }
-      if (decision !== true) {
-        return Response.json({ error: "Forbidden" }, { status: 403 });
-      }
-    }
-
-    validateClientFilterScope({
-      table: policy.table,
-      clientColumns: ctx.shape.columns,
-      clientWhere: ctx.shape.where,
-      clientParams: ctx.shape.params,
-      subset: ctx.subset,
-      allowedColumnsSet: policy.allowedColumnsSet,
-      clientWhereMode: policy.clientWhereMode,
-      allowedClientWhereSet: policy.allowedClientWhereSet,
-    });
-
-    let filterPred: CompiledPredicate | null = null;
-    let wherePred: CompiledPredicate | null = null;
-    let resolvedHeaders: Record<string, string> | undefined;
-
-    try {
-      if (policy.filter !== undefined) {
-        filterPred =
-          typeof policy.filter === "function"
-            ? compileFilterRecordToSql(await policy.filter(user, ctx))
-            : (policy.staticFilter ?? null);
-      }
-
-      if (policy.where !== undefined) {
-        wherePred =
-          typeof policy.where === "function"
-            ? compileServerWhereInput(await policy.where(user, ctx))
-            : (policy.staticWhere ?? null);
-      }
-
-      if (policy.headers !== undefined) {
-        const rawHeaders =
-          typeof policy.headers === "function"
-            ? await policy.headers(user, ctx)
-            : policy.headers;
-        if (rawHeaders !== undefined) {
-          if (!isPlainObject(rawHeaders)) {
-            throw new AuthPolicyDeniedError(
-              "Table policy `headers` must return a plain object or undefined"
-            );
-          }
-          resolvedHeaders = rawHeaders as Record<string, string>;
-        }
-      }
-    } catch (err) {
-      if (err instanceof AuthPolicyDeniedError) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth table policy rejected invalid filter/where value",
-            table: `${policy.schema}.${policy.table}`,
-            reason: err.message,
-          })
+      if (outerPolicy.clientWhereMode === "deny") {
+        throw new ShapeValidationError(
+          "where",
+          `Client where clauses are not allowed on table "${outerPolicy.table}"`
         );
-        return Response.json({ error: "Forbidden" }, { status: err.status });
       }
-      throw err;
+
+      let tokens: Token[];
+      let rootAst: WhereAst;
+      try {
+        tokens = tokenizeWhereClause(trimmedClientWhere);
+        rootAst = parseWhereClause(trimmedClientWhere);
+      } catch (err) {
+        const msg =
+          err instanceof SqlSyntaxError || err instanceof Error
+            ? err.message
+            : "Invalid WHERE clause";
+        throw new ShapeValidationError("where", msg);
+      }
+
+      const clientParamCount = ctx.shape.params
+        ? Object.keys(ctx.shape.params).length
+        : 0;
+      const highestClientParam = highestParamFromTokens(tokens);
+      if (highestClientParam > clientParamCount) {
+        throw new ShapeValidationError(
+          "params",
+          `where clause references $${highestClientParam} but only ${clientParamCount} ` +
+            `parameter${clientParamCount === 1 ? " was" : "s were"} supplied`
+        );
+      }
+
+      const subqueryEntries: Array<{
+        schema: string;
+        table: string;
+        alias?: string;
+        predicate: CompiledPredicate | null;
+      }> = [];
+
+      const validateAstForTable = async (
+        ast: WhereAst,
+        tablePolicy: CompiledTablePolicy,
+        alias?: string
+      ): Promise<Response | null> => {
+        const localColumns = new Set<string>();
+
+        const walk = async (node: WhereAst): Promise<Response | null> => {
+          switch (node.kind) {
+            case "column":
+              assertValidColumnQualifier(
+                node.qualifier,
+                tablePolicy.schema,
+                tablePolicy.table,
+                alias
+              );
+              localColumns.add(node.name);
+              return null;
+
+            case "row_tuple":
+            case "array":
+              for (const el of node.elements) {
+                const denied = await walk(el);
+                if (denied) return denied;
+              }
+              return null;
+
+            case "unary":
+            case "is":
+            case "cast":
+              return walk(node.expr);
+
+            case "binary":
+            case "is_distinct":
+            case "quantified": {
+              const leftDenied = await walk(node.left);
+              if (leftDenied) return leftDenied;
+              return walk(node.right);
+            }
+
+            case "in": {
+              const exprDenied = await walk(node.expr);
+              if (exprDenied) return exprDenied;
+              for (const item of node.list) {
+                const itemDenied = await walk(item);
+                if (itemDenied) return itemDenied;
+              }
+              return null;
+            }
+
+            case "between": {
+              const e1 = await walk(node.expr);
+              if (e1) return e1;
+              const e2 = await walk(node.low);
+              if (e2) return e2;
+              return walk(node.high);
+            }
+
+            case "like": {
+              const e1 = await walk(node.expr);
+              if (e1) return e1;
+              return walk(node.pattern);
+            }
+
+            case "call":
+              for (const arg of node.args) {
+                const denied = await walk(arg);
+                if (denied) return denied;
+              }
+              return null;
+
+            case "in_subquery": {
+              // 1. Validate left-hand expression in current table's scope
+              const leftDenied = await walk(node.expr);
+              if (leftDenied) return leftDenied;
+
+              // 2. Resolve and enforce referenced subquery table's policy (RLS-style)
+              const sub = node.subquery;
+              const subSchema = sub.schema ?? ctx.shape.schema;
+              const subPolicy = compiledTables.get(
+                `${subSchema}\0${sub.table}`
+              );
+              if (!subPolicy) {
+                return Response.json({ error: "Forbidden" }, { status: 403 });
+              }
+
+              const subEval = await evaluatePolicyForTable(subPolicy);
+              if (!subEval.ok) {
+                return subEval.response;
+              }
+
+              // Validate projected `SELECT col1, col2` columns against `subPolicy.columns`
+              if (subPolicy.allowedColumnsSet) {
+                for (const selCol of sub.columns) {
+                  if (!subPolicy.allowedColumnsSet.has(selCol)) {
+                    throw new ShapeValidationError(
+                      "where",
+                      `Column "${selCol}" is not available on table "${subPolicy.table}"`
+                    );
+                  }
+                }
+              }
+
+              // Record in pre-order (before recursing into `sub.whereAst`) to match `SELECT` tokens
+              subqueryEntries.push({
+                schema: subSchema,
+                table: sub.table,
+                alias: sub.alias,
+                predicate: subEval.predicate,
+              });
+
+              // Validate `WHERE ...` inside the subquery against `subPolicy.clientWhere` & `subPolicy.columns`
+              if (sub.whereAst) {
+                if (subPolicy.clientWhereMode === "deny") {
+                  throw new ShapeValidationError(
+                    "where",
+                    `Client where clauses are not allowed on table "${subPolicy.table}"`
+                  );
+                }
+                const innerDenied = await validateAstForTable(
+                  sub.whereAst,
+                  subPolicy,
+                  sub.alias
+                );
+                if (innerDenied) return innerDenied;
+              }
+              return null;
+            }
+
+            case "literal":
+            case "param":
+              return null;
+          }
+        };
+
+        const subDenied = await walk(ast);
+        if (subDenied) return subDenied;
+
+        if (
+          tablePolicy.clientWhereMode === "columns" &&
+          tablePolicy.allowedClientWhereSet
+        ) {
+          for (const col of localColumns) {
+            if (!tablePolicy.allowedClientWhereSet.has(col)) {
+              throw new ShapeValidationError(
+                "where",
+                `Column "${col}" is not allowed in client where clauses on table "${tablePolicy.table}"`
+              );
+            }
+          }
+        } else if (tablePolicy.allowedColumnsSet) {
+          for (const col of localColumns) {
+            if (!tablePolicy.allowedColumnsSet.has(col)) {
+              throw new ShapeValidationError(
+                "where",
+                `Column "${col}" is not available on table "${tablePolicy.table}"`
+              );
+            }
+          }
+        }
+
+        return null;
+      };
+
+      const astDenied = await validateAstForTable(rootAst, outerPolicy);
+      if (astDenied) {
+        return astDenied;
+      }
+
+      const mergedParams: Record<string, unknown> = ctx.shape.params
+        ? { ...ctx.shape.params }
+        : {};
+      let paramCounter = clientParamCount;
+
+      const allocateShiftedSql = (pred: CompiledPredicate): string => {
+        if (pred.paramCount === 0 || !pred.params) {
+          return pred.sql;
+        }
+        const offset = paramCounter;
+        for (let k = 1; k <= pred.paramCount; k++) {
+          paramCounter++;
+          mergedParams[String(paramCounter)] = pred.params[String(k)];
+        }
+        return shiftCompiledPredicateSql(pred, offset);
+      };
+
+      const rewrittenClientSql =
+        subqueryEntries.length === 0
+          ? trimmedClientWhere
+          : rewriteSubqueriesInTokenRange(
+              tokens,
+              trimmedClientWhere,
+              0,
+              tokens.length - 1,
+              subqueryEntries,
+              { idx: 0 },
+              allocateShiftedSql
+            );
+
+      if (outerEval.predicate) {
+        const outerPolicySql = allocateShiftedSql(outerEval.predicate);
+        finalWhere = `(${rewrittenClientSql}\n) AND (${outerPolicySql}\n)`;
+      } else {
+        finalWhere = rewrittenClientSql;
+      }
+      finalParams = paramCounter > 0 ? mergedParams : undefined;
     }
 
-    const serverPredicate = combineCompiledPredicates(filterPred, wherePred);
+    // 4. Resolve headers on outer table policy
+    let resolvedHeaders: Record<string, string> | undefined;
+    if (outerPolicy.headers !== undefined) {
+      const rawHeaders =
+        typeof outerPolicy.headers === "function"
+          ? await outerPolicy.headers(outerEval.user, ctx)
+          : outerPolicy.headers;
+      if (rawHeaders !== undefined) {
+        if (!isPlainObject(rawHeaders)) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              msg: "auth table policy headers must return a plain object",
+              table: `${outerPolicy.schema}.${outerPolicy.table}`,
+            })
+          );
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+        resolvedHeaders = rawHeaders as Record<string, string>;
+      }
+    }
 
-    // Intersect client-requested columns with policy ceiling when both exist
-    const effectiveColumns = policy.columns
+    const effectiveColumns = outerPolicy.columns
       ? ctx.shape.columns
         ? [...ctx.shape.columns]
-        : [...policy.columns]
+        : [...outerPolicy.columns]
       : undefined;
 
-    const transform: ElectricShapeAuthTransform = {
-      cache: policy.cache,
+    const prevalidated: PrevalidatedElectricAuthTransform = {
+      [PREVALIDATED_AUTH_TRANSFORM]: true,
+      where: finalWhere,
+      normalizedParams: finalParams,
+      cache: effectiveCache,
+      ...(effectiveColumns !== undefined ? { columns: effectiveColumns } : {}),
+      ...(outerPolicy.replica !== undefined
+        ? { replica: outerPolicy.replica }
+        : {}),
+      ...(resolvedHeaders !== undefined ? { headers: resolvedHeaders } : {}),
     };
-    if (serverPredicate) {
-      transform.andWhere = {
-        sql: serverPredicate.sql,
-        params: serverPredicate.params,
-      };
-    }
-    if (effectiveColumns !== undefined) {
-      transform.columns = effectiveColumns;
-    }
-    if (policy.replica !== undefined) {
-      transform.replica = policy.replica;
-    }
-    if (resolvedHeaders !== undefined) {
-      transform.headers = resolvedHeaders;
-    }
-    return transform;
+    return prevalidated;
   };
 
   return {
@@ -1157,14 +1737,7 @@ export function shiftSqlPositionalParams(sql: string, offset: number): string {
 }
 
 export function highestPositionalParam(sql: string): number {
-  let highest = 0;
-  for (const tok of tokenizeWhereClause(sql)) {
-    if (tok.type === "PARAM") {
-      const n = Number(tok.value);
-      if (n > highest) highest = n;
-    }
-  }
-  return highest;
+  return highestParamFromTokens(tokenizeWhereClause(sql));
 }
 
 const AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
@@ -1202,10 +1775,38 @@ export function invalidAuthTransformReason(value: unknown): string | null {
   return null;
 }
 
+export function isPrevalidatedAuthTransform(
+  value: unknown
+): value is PrevalidatedElectricAuthTransform {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as PrevalidatedElectricAuthTransform)[
+      PREVALIDATED_AUTH_TRANSFORM
+    ] === true
+  );
+}
+
 export function applyAuthTransformToDefinition(
   base: ShapeDefinition,
   transform: ElectricShapeAuthTransform
 ): ShapeDefinition {
+  if (isPrevalidatedAuthTransform(transform)) {
+    return {
+      schema: base.schema,
+      table: base.table,
+      where: transform.where,
+      params: transform.normalizedParams,
+      columns:
+        transform.columns !== undefined
+          ? transform.columns
+          : base.columns
+            ? [...base.columns]
+            : undefined,
+      replica: transform.replica ?? base.replica,
+    };
+  }
+
   const next: ShapeDefinition = {
     schema: transform.schema ?? base.schema,
     table: transform.table ?? base.table,

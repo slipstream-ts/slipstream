@@ -47,6 +47,7 @@ import {
   applyAuthTransformToDefinition,
   ensureAuthResponseCors,
   invalidAuthTransformReason,
+  isPrevalidatedAuthTransform,
   normalizeElectricAuth,
   validateClientFilterScope,
   type ElectricAuthConfig,
@@ -355,94 +356,105 @@ export function createElectricHttpHandler(
       if (authResult === false) {
         return jsonError("Forbidden", 403, sendCacheHeaders);
       }
-      if (
-        authResult !== true &&
-        authResult !== null &&
-        authResult !== undefined
-      ) {
-        const invalidReason = invalidAuthTransformReason(authResult);
-        if (invalidReason) {
-          console.error(
-            JSON.stringify({
-              level: "error",
-              msg: "auth shape hook returned an unsupported value, request denied",
-              returned: invalidReason,
-            })
-          );
-          return jsonError(
-            "Auth hook returned an unsupported value",
-            500,
-            sendCacheHeaders
-          );
-        }
-      }
-
-      const hookReplacedWhere =
-        authResult !== null &&
-        typeof authResult === "object" &&
-        "where" in authResult;
-      const hookAllowedColumnsSet =
-        authResult !== null &&
-        typeof authResult === "object" &&
-        Array.isArray(authResult.columns)
-          ? new Set(authResult.columns)
-          : undefined;
-
-      if (!hasValidSecret) {
-        try {
-          validateClientFilterScope({
-            table: parsedReq.definition.table,
-            clientWhere: hookReplacedWhere ? undefined : clientWhere,
-            clientParams,
-            subset: parsedReq.subset,
-            allowedColumnsSet: hookAllowedColumnsSet,
-          });
-        } catch (err) {
-          if (err instanceof ShapeValidationError) {
-            return validationErrorResponse(
-              err.field,
-              err.reasons,
-              sendCacheHeaders
-            );
-          }
-          if (err instanceof SqlSyntaxError) {
-            return validationErrorResponse(
-              "where",
-              [err.message],
-              sendCacheHeaders
-            );
-          }
-          throw err;
-        }
-      }
-
-      if (authResult && typeof authResult === "object") {
-        try {
-          parsedReq.definition = applyAuthTransformToDefinition(
-            parsedReq.definition,
-            authResult
-          );
-        } catch (err) {
-          if (err instanceof ShapeValidationError) {
-            return validationErrorResponse(
-              err.field,
-              err.reasons,
-              sendCacheHeaders
-            );
-          }
-          if (err instanceof SqlSyntaxError) {
-            return validationErrorResponse(
-              "where",
-              [err.message],
-              sendCacheHeaders
-            );
-          }
-          throw err;
-        }
+      if (isPrevalidatedAuthTransform(authResult)) {
+        parsedReq.definition = applyAuthTransformToDefinition(
+          parsedReq.definition,
+          authResult
+        );
         if (authResult.cache !== undefined) {
           sendCacheHeaders = authResult.cache === "public";
         }
         extraAuthHeaders = authResult.headers;
+      } else {
+        if (
+          authResult !== true &&
+          authResult !== null &&
+          authResult !== undefined
+        ) {
+          const invalidReason = invalidAuthTransformReason(authResult);
+          if (invalidReason) {
+            console.error(
+              JSON.stringify({
+                level: "error",
+                msg: "auth shape hook returned an unsupported value, request denied",
+                returned: invalidReason,
+              })
+            );
+            return jsonError(
+              "Auth hook returned an unsupported value",
+              500,
+              sendCacheHeaders
+            );
+          }
+        }
+
+        const hookReplacedWhere =
+          authResult !== null &&
+          typeof authResult === "object" &&
+          "where" in authResult;
+        const hookAllowedColumnsSet =
+          authResult !== null &&
+          typeof authResult === "object" &&
+          Array.isArray(authResult.columns)
+            ? new Set(authResult.columns)
+            : undefined;
+
+        if (!hasValidSecret) {
+          try {
+            validateClientFilterScope({
+              table: parsedReq.definition.table,
+              clientWhere: hookReplacedWhere ? undefined : clientWhere,
+              clientParams,
+              subset: parsedReq.subset,
+              allowedColumnsSet: hookAllowedColumnsSet,
+            });
+          } catch (err) {
+            if (err instanceof ShapeValidationError) {
+              return validationErrorResponse(
+                err.field,
+                err.reasons,
+                sendCacheHeaders
+              );
+            }
+            if (err instanceof SqlSyntaxError) {
+              return validationErrorResponse(
+                "where",
+                [err.message],
+                sendCacheHeaders
+              );
+            }
+            throw err;
+          }
+        }
+
+        if (authResult && typeof authResult === "object") {
+          try {
+            parsedReq.definition = applyAuthTransformToDefinition(
+              parsedReq.definition,
+              authResult
+            );
+          } catch (err) {
+            if (err instanceof ShapeValidationError) {
+              return validationErrorResponse(
+                err.field,
+                err.reasons,
+                sendCacheHeaders
+              );
+            }
+            if (err instanceof SqlSyntaxError) {
+              return validationErrorResponse(
+                "where",
+                [err.message],
+                sendCacheHeaders
+              );
+            }
+            throw err;
+          }
+          if (authResult.cache !== undefined) {
+            sendCacheHeaders = authResult.cache === "public";
+          }
+          extraAuthHeaders = authResult.headers;
+        }
       }
     }
 

@@ -6,11 +6,15 @@ import { describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import { SHAPE_HANDLE_HEADER } from "../src/http/headers.ts";
 import {
+  applyAuthTransformToDefinition,
+  compileWhereRecordToSql,
   defineAuth,
   discoverAuthFilePath,
   normalizeElectricAuth,
   shiftSqlPositionalParams,
+  type ElectricShapeAuthTransform,
 } from "../src/http/auth.ts";
+import { compileWhereClause } from "../src/where/evaluator.ts";
 import { startElectricServer } from "../src/http/server.ts";
 import {
   isChangeMessage,
@@ -268,7 +272,7 @@ export default defineAuth(async ({ request }) => {
 }
 export const tables = {
   todos: {
-    filter: (user) => ({ user_id: user.userId }),
+    where: (user) => ({ user_id: user.userId }),
     columns: ["id", "title", "done"],
     clientWhere: ["done"],
   },
@@ -433,7 +437,24 @@ export const tables = {
     }
   });
 
-  it("enforces declarative RLS-style `tables` policies with typed `authenticate`, `filter`, `where`, `columns`, `clientWhere`, `public`, and schema isolation", async () => {
+  it("enforces declarative RLS-style `tables` policies with unified `where`, recursive subquery scoping, `columns`, `clientWhere`, `public`, and O(1) WAL equality preservation", async () => {
+    // 0. 1-element array in `where` object shorthand compiles to `"org_id" = $1` so ShapeManager
+    //    indexes it for O(1) WAL hash-bucket routing (`extractStaticEqualities()`), while 2+ uses `ANY($1)`
+    const singleOrgPred = compileWhereRecordToSql({ org_id: ["org_1"] });
+    assert.ok(singleOrgPred);
+    assert.equal(singleOrgPred.sql, `"org_id" = $1`);
+    assert.deepEqual(singleOrgPred.params, { "1": "org_1" });
+    assert.equal(
+      compileWhereClause(singleOrgPred.sql, singleOrgPred.params)
+        .extractStaticEqualities()
+        .get("org_id"),
+      "org_1"
+    );
+
+    const multiOrgPred = compileWhereRecordToSql({ org_id: ["org_1", "org_2"] });
+    assert.ok(multiOrgPred);
+    assert.equal(multiOrgPred.sql, `"org_id" = ANY($1)`);
+    assert.deepEqual(multiOrgPred.params, { "1": ["org_1", "org_2"] });
     const projectTodosRel: RelationInfo = {
       oid: 9201,
       schema: "public",
@@ -476,6 +497,8 @@ export const tables = {
         },
         { name: "org_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
         { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "is_active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false },
+        { name: "secret_budget", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
       ],
     };
 
@@ -536,6 +559,7 @@ export const tables = {
           notNull: true,
         },
         { name: "headline", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "project_id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
       ],
     };
 
@@ -627,7 +651,7 @@ export const tables = {
 
         tables: {
           todos: {
-            filter: (user) => ({
+            where: (user) => ({
               user_id: user.userId,
               org_id: user.orgIds,
               deleted_at: null,
@@ -638,29 +662,36 @@ export const tables = {
           },
 
           projects: {
-            // Server-authored `IN (SELECT ...)` subquery is allowed even though client subqueries are blocked!
+            // Server-authored `IN (SELECT ...)` subquery + row filter
             where: (user) => ({
               sql: "org_id = ANY($1) OR id IN (SELECT project_id FROM featured_projects WHERE active = true)",
               params: [user.orgIds],
             }),
+            columns: ["id", "org_id", "name", "is_active"],
             clientWhere: false,
+          },
+
+          active_projects: {
+            // Non-public table with row policy used to test end-to-end RLS subquery filtering & Cache-Control downgrade
+            where: "is_active = true",
+            columns: ["id", "name"],
+            clientWhere: ["name"],
           },
 
           "billing.invoices": {
             allow: (user) => user.isAdmin,
-            filter: (user) => ({ org_id: user.orgIds }),
+            where: (user) => ({ org_id: user.orgIds }),
             columns: ["id", "org_id", "amount_cents", "status"],
             clientWhere: ["status"],
           },
 
           broken_claims: {
             // Returning `{ col: undefined }` must fail closed (403) rather than exposing all rows
-            filter: (user) => ({ org_id: user.brokenClaim as unknown as string }),
+            where: (user) => ({ org_id: user.brokenClaim as unknown as string }),
           },
 
           announcements: {
             public: true,
-            clientWhere: false,
           },
         },
       }),
@@ -670,14 +701,18 @@ export const tables = {
           if (def.schema === "public" && def.table === "todos") {
             return { relation: projectTodosRel, lsn: 900n, rows: todoRows };
           }
-          if (def.schema === "public" && def.table === "projects") {
+          if (
+            def.schema === "public" &&
+            (def.table === "projects" || def.table === "active_projects")
+          ) {
             return {
-              relation: projectsRel,
+              relation: { ...projectsRel, table: def.table },
               lsn: 900n,
               rows: [
-                { id: "p1", org_id: "org_1", name: "Core" },
-                { id: "p_guest", org_id: "org_99", name: "Guest Shared" },
-                { id: "p_other", org_id: "org_2", name: "Other Org" },
+                { id: "p1", org_id: "org_1", name: "Core", is_active: "true", secret_budget: "50000" },
+                { id: "p2", org_id: "org_1", name: "Archived", is_active: "false", secret_budget: "99999" },
+                { id: "p_guest", org_id: "org_99", name: "Guest Shared", is_active: "true", secret_budget: "10000" },
+                { id: "p_other", org_id: "org_2", name: "Other Org", is_active: "true", secret_budget: "75000" },
               ],
             };
           }
@@ -705,7 +740,10 @@ export const tables = {
             return {
               relation: announcementsRel,
               lsn: 900n,
-              rows: [{ id: "1", headline: "Welcome to electric-ts" }],
+              rows: [
+                { id: "1", headline: "Welcome to electric-ts", project_id: "p1" },
+                { id: "2", headline: "Draft announcement", project_id: "p2" },
+              ],
             };
           }
           throw new Error(`Unexpected snapshot query for ${def.schema}.${def.table}`);
@@ -724,7 +762,10 @@ export const tables = {
       const pubRows = ((await pubRes.json()) as ShapeLogMessage[])
         .filter(isChangeMessage)
         .map((m) => m.value);
-      assert.deepEqual(pubRows, [{ id: "1", headline: "Welcome to electric-ts" }]);
+      assert.deepEqual(pubRows, [
+        { id: "1", headline: "Welcome to electric-ts", project_id: "p1" },
+        { id: "2", headline: "Draft announcement", project_id: "p2" },
+      ]);
 
       // 2. Non-public table without token returns 401
       const unauth = await doFetch("/v1/shape?table=todos&offset=-1");
@@ -828,14 +869,37 @@ export const tables = {
       );
       assert.equal(hiddenWhereProbe.status, 400);
 
-      // 9d. Cross-table `IN (SELECT ...)` subquery in client `where` -> 400
-      const subqueryEscape = await doFetch(
-        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("project_id IN (SELECT id FROM projects)")}`,
+      // 9d. Cross-table `IN (SELECT ...)` subquery touching an unlisted table (`secrets`)
+      //     or `allow: false` table (`billing.invoices` for non-admin Alice) -> 403 Forbidden!
+      const subqueryUnlisted = await doFetch(
+        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("project_id IN (SELECT id FROM secrets)")}`,
         { headers: { authorization: "Bearer tok_alice" } }
       );
-      assert.equal(subqueryEscape.status, 400);
+      assert.equal(subqueryUnlisted.status, 403);
 
-      // 9e. Unbound `$1` / `$2` parameter probe attempting to read server `filter` params -> 400
+      const subqueryDisallowedRole = await doFetch(
+        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("project_id IN (SELECT status FROM billing.invoices)")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(subqueryDisallowedRole.status, 403);
+
+      // 9e. Subquery projecting or filtering a hidden column (`secret_budget`) or correlated outer table (`todos.secret_note`) -> 400!
+      for (const badSubWhere of [
+        "project_id IN (SELECT secret_budget::text FROM projects)",
+        "project_id IN (SELECT id FROM active_projects WHERE secret_budget > 0)",
+        "project_id IN (SELECT todos.secret_note FROM active_projects)",
+        "project_id IN (SELECT id FROM active_projects WHERE todos.secret_note = 'sk')",
+        // `projects` has `clientWhere: false`, so adding a client `WHERE` inside `SELECT ... FROM projects WHERE ...` is rejected
+        "project_id IN (SELECT id FROM projects WHERE name = 'Core')",
+      ]) {
+        const res = await doFetch(
+          `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent(badSubWhere)}`,
+          { headers: { authorization: "Bearer tok_alice" } }
+        );
+        assert.equal(res.status, 400, `Expected 400 for subquery: ${badSubWhere}`);
+      }
+
+      // 9f. Unbound `$1` / `$2` parameter probe attempting to read server `where` params -> 400
       const unboundParamProbe = await doFetch(
         `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("project_id = $1")}`,
         { headers: { authorization: "Bearer tok_alice" } }
@@ -845,8 +909,45 @@ export const tables = {
       assert.equal(
         snapshotQueryCount,
         beforeProbeCount,
-        "Rejected AST probes must not execute any SnapshotProvider queries"
+        "Rejected AST & subquery probes must not execute any SnapshotProvider queries"
       );
+
+      // 9g. Allowed RLS-scoped client subquery: `todos` filtered by `project_id IN (SELECT id FROM active_projects)`
+      //     automatically injects `active_projects`'s policy (`is_active = true`), excluding `p2` ("Archived")!
+      const rlsSubqueryRes = await doFetch(
+        `/v1/shape?table=todos&offset=-1&where=${encodeURIComponent("project_id IN (SELECT id FROM active_projects WHERE name != 'None')")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(rlsSubqueryRes.status, 200);
+      const rlsSubqueryRows = ((await rlsSubqueryRes.json()) as ShapeLogMessage[])
+        .filter(isChangeMessage)
+        .map((m) => m.value.id);
+      // Alice owns todo 1 (project p1, is_active=true) and todo 2 (project p2, is_active=false); only todo 1 matches!
+      assert.deepEqual(rlsSubqueryRows, ["1"]);
+
+      // 9h. Public outer table (`announcements`) with a subquery referencing a private table (`active_projects`):
+      //     - Anonymous caller -> 401 Unauthorized
+      //     - Authenticated Alice -> 200 OK, AND `Cache-Control` downgrades from `public` to `private`!
+      const anonPubSubquery = await doFetch(
+        `/v1/shape?table=announcements&offset=-1&where=${encodeURIComponent("project_id IN (SELECT id FROM active_projects)")}`
+      );
+      assert.equal(anonPubSubquery.status, 401);
+
+      const authedPubSubquery = await doFetch(
+        `/v1/shape?table=announcements&offset=-1&where=${encodeURIComponent("project_id IN (SELECT id FROM active_projects)")}`,
+        { headers: { authorization: "Bearer tok_alice" } }
+      );
+      assert.equal(authedPubSubquery.status, 200);
+      assert.ok(
+        authedPubSubquery.headers.get("cache-control")?.includes("private"),
+        "Public outer table filtered by private subquery must downgrade Cache-Control to private"
+      );
+      const authedAnnouncements = (
+        (await authedPubSubquery.json()) as ShapeLogMessage[]
+      )
+        .filter(isChangeMessage)
+        .map((m) => m.value.id);
+      assert.deepEqual(authedAnnouncements, ["1"]);
 
       // 9f. Hidden column probes via GET `subset__where`, `subset__order_by`, and POST structured subset -> 400
       const subsetHiddenWhere = await doFetch(
@@ -909,7 +1010,7 @@ export const tables = {
         .filter(isChangeMessage)
         .map((m) => m.value.id)
         .sort();
-      assert.deepEqual(aliceProjects, ["p1", "p_guest"]);
+      assert.deepEqual(aliceProjects, ["p1", "p2", "p_guest"]);
 
       const aliceProjectSubsetRes = await doFetch(
         `/v1/shape?table=projects&offset=-1&subset__where=${encodeURIComponent("name = 'Guest Shared'")}`,
@@ -1044,5 +1145,84 @@ export const tables = {
     } finally {
       await server.stop();
     }
+  });
+
+  it("rewrites 3-level nested `IN (SELECT ...)` subqueries with per-table parameterized policies in ascending `$1..$N` order", async () => {
+    const normalized = normalizeElectricAuth(
+      defineAuth({
+        authenticate: () => ({
+          userId: "user_alice",
+          orgId: "org_1",
+          region: "us-east",
+        }),
+        tables: {
+          todos: {
+            where: (u) => ({ user_id: u.userId }),
+            columns: ["id", "project_id", "done"],
+          },
+          projects: {
+            where: (u) => ({ org_id: u.orgId }),
+            columns: ["id", "workspace_id", "name"],
+          },
+          workspaces: {
+            where: (u) => ({ region: u.region }),
+            columns: ["id", "tier"],
+          },
+        },
+      })
+    );
+
+    const clientShape = {
+      schema: "public",
+      table: "todos",
+      where:
+        "done = $1 AND project_id IN (SELECT id FROM projects WHERE name = $2 AND workspace_id IN (SELECT id FROM workspaces))",
+      params: { "1": "false", "2": "Core" },
+      replica: "default" as const,
+    };
+
+    const req = new Request("http://localhost:3000/v1/shape?table=todos&offset=-1");
+    const authRes = await normalized.shape!({
+      request: req,
+      url: new URL(req.url),
+      method: "GET",
+      shape: clientShape,
+      hasValidSecret: false,
+    });
+
+    assert.ok(authRes && typeof authRes === "object" && !(authRes instanceof Response));
+    const transformed = applyAuthTransformToDefinition(
+      clientShape,
+      authRes as ElectricShapeAuthTransform
+    );
+
+    // Every nested subquery receives its own table's policy (`$3` for workspaces, `$4` for projects, `$5` for outer todos),
+    // and the resulting SQL parses cleanly back into a valid 3-level subquery AST!
+    assert.deepEqual(transformed.params, {
+      "1": "false",
+      "2": "Core",
+      "3": "us-east",
+      "4": "org_1",
+      "5": "user_alice",
+    });
+    assert.ok(transformed.where);
+    assert.ok(
+      transformed.where.includes(
+        `SELECT id FROM workspaces WHERE ("region" = $3\n)`
+      ),
+      `Expected workspaces policy in inner subquery, got: ${transformed.where}`
+    );
+    assert.ok(
+      transformed.where.includes(`AND ("org_id" = $4\n)`),
+      `Expected projects policy in middle subquery, got: ${transformed.where}`
+    );
+    assert.ok(
+      transformed.where.endsWith(`AND ("user_id" = $5\n)`),
+      `Expected todos policy on outer query, got: ${transformed.where}`
+    );
+
+    const reparsed = compileWhereClause(transformed.where, transformed.params);
+    assert.equal(reparsed.subqueries.length, 1);
+    assert.equal(reparsed.subqueries[0]?.table, "projects");
   });
 });
