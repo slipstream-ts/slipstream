@@ -25,7 +25,7 @@ function resolveSqlitePath(): string {
     process.env.ELECTRIC_STORAGE_DIR ??
     process.env.RAILWAY_VOLUME_MOUNT_PATH ??
     (isWritableDir("/data") ? "/data" : "./data");
-  mkdirSync(storageDir, { recursive: true });
+  mkdirSync(storageDir, { recursive: true, mode: 0o700 });
   return path.join(storageDir, "shapes.sqlite");
 }
 
@@ -54,7 +54,16 @@ async function main(): Promise<void> {
   const insecure =
     process.env.ELECTRIC_INSECURE === "true" ||
     process.env.ELECTRIC_INSECURE === "1";
-  const secret = insecure ? undefined : process.env.ELECTRIC_SECRET;
+  const rawSecret = process.env.ELECTRIC_SECRET?.trim() || undefined;
+  const secret = insecure ? undefined : rawSecret;
+  if (insecure) {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        msg: "ELECTRIC_INSECURE is enabled; authentication is disabled",
+      })
+    );
+  }
   if (!secret && !insecure) {
     console.error(
       "Error: ELECTRIC_SECRET is required in production (or set ELECTRIC_INSECURE=true for local development)."
@@ -62,7 +71,12 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const port = Number(process.env.ELECTRIC_PORT ?? process.env.PORT ?? "3000");
+  const rawPort = (process.env.ELECTRIC_PORT ?? process.env.PORT ?? "").trim();
+  const port = rawPort === "" ? 3000 : Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error(`Error: Invalid PORT value "${rawPort}" (expected integer 1-65535).`);
+    process.exit(1);
+  }
   const hostname = process.env.HOST ?? "0.0.0.0";
   const sqlitePath = resolveSqlitePath();
 
@@ -78,6 +92,9 @@ async function main(): Promise<void> {
     hostname,
     databaseUrl,
     sqlitePath,
+    sqliteLockTimeoutMs: process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS
+      ? Number(process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS)
+      : undefined,
     secret,
     slotName,
     publicationName,
@@ -95,30 +112,83 @@ async function main(): Promise<void> {
     })
   );
 
+  // Graceful shutdown on SIGTERM / SIGINT: drain HTTP clients, save and acknowledge the
+  // last replicated transaction, release the replication slot, checkpoint SQLite.
+  // A second signal, or ELECTRIC_SHUTDOWN_TIMEOUT_MS (default 20s), forces exit.
+  const shutdownTimeoutMs = Number(
+    process.env.ELECTRIC_SHUTDOWN_TIMEOUT_MS ?? "20000"
+  );
   let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) return;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) {
+      console.log(
+        JSON.stringify({ level: "warn", msg: "forced exit on second signal", signal })
+      );
+      process.exit(1);
+    }
     shuttingDown = true;
+    const startedAt = Date.now();
     console.log(
-      JSON.stringify({ level: "info", msg: "shutting down electric-ts" })
+      JSON.stringify({ level: "info", msg: "shutting down electric-ts", signal })
     );
-    await server.stop();
+    const forceTimer = setTimeout(() => {
+      console.log(
+        JSON.stringify({
+          level: "error",
+          msg: "graceful shutdown timed out, forcing exit",
+          timeoutMs: shutdownTimeoutMs,
+        })
+      );
+      process.exit(1);
+    }, shutdownTimeoutMs);
+    forceTimer.unref();
+    try {
+      await server.stop();
+    } catch (err) {
+      console.log(
+        JSON.stringify({
+          level: "error",
+          msg: "error during shutdown",
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      process.exit(1);
+    }
+    console.log(
+      JSON.stringify({
+        level: "info",
+        msg: "electric-ts stopped",
+        durationMs: Date.now() - startedAt,
+      })
+    );
     process.exit(0);
   };
 
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
 }
+
+const runMain = () => {
+  main().catch((err) => {
+    console.error(
+      JSON.stringify({
+        level: "error",
+        msg: err instanceof Error ? err.message : String(err),
+      })
+    );
+    process.exit(1);
+  });
+};
 
 const invokedPath = process.argv[1];
 if (invokedPath) {
   try {
     if (import.meta.url === pathToFileURL(realpathSync(invokedPath)).href) {
-      void main();
+      runMain();
     }
   } catch {
     if (import.meta.url === pathToFileURL(invokedPath).href) {
-      void main();
+      runMain();
     }
   }
 }
