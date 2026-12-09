@@ -814,12 +814,12 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
         })()
       );
 
-      for (let cycle = 0; cycle < 3; cycle++) {
-        await sleep(60);
+      for (let cycle = 0; cycle < 6; cycle++) {
+        await sleep(35);
         await activeServer!.stop();
         activeServer = undefined;
         sentRel = false;
-        await sleep(20);
+        await sleep(15);
         activeServer = await startInstance();
       }
 
