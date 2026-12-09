@@ -10,6 +10,8 @@ import { ShapeValidationError } from "./key.ts";
 import {
   evalAstTriBool,
   namespaceSubqueryScalar,
+  subqueryMoveOutKeys,
+  subqueryRowTagKey,
   type SubqueryValueSets,
 } from "../where/evaluator.ts";
 import type { WhereAst } from "../where/parser.ts";
@@ -35,16 +37,23 @@ export type DnfPositionInfo =
 
 export interface DnfDisjunct {
   positions: number[];
+  posSet: ReadonlySet<number>;
+  hasAnyPositiveSub: boolean;
 }
 
 export interface CompiledSubqueryPlan {
   readonly stackId: string;
   readonly positions: DnfPositionInfo[];
   readonly subqueryPositions: DnfSubqueryPosition[];
+  readonly positiveSubqueryPositions: DnfSubqueryPosition[];
   readonly disjuncts: DnfDisjunct[];
   readonly dependencyPolarities: ReadonlyMap<number, "positive" | "negated">;
   readonly dependencyPositions: ReadonlyMap<number, number[]>;
 }
+
+const MAX_TAG_HASH_CACHE = 4096;
+const MAX_TAG_HASH_KEY_CHARS = 512;
+const tagHashCache = new Map<string, string>();
 
 /**
  * Matches `Electric.Shapes.SubqueryTags.make_value_hash/3`:
@@ -55,9 +64,19 @@ export function makeSubqueryValueHash(
   depShapeHandle: string,
   namespacedValue: string
 ): string {
-  return createHash("md5")
-    .update(`${stackId}${depShapeHandle}${namespacedValue}`)
-    .digest("hex");
+  const input = `${stackId}${depShapeHandle}${namespacedValue}`;
+  if (input.length > MAX_TAG_HASH_KEY_CHARS) {
+    return createHash("md5").update(input).digest("hex");
+  }
+  const cached = tagHashCache.get(input);
+  if (cached !== undefined) return cached;
+  const hash = createHash("md5").update(input).digest("hex");
+  if (tagHashCache.size >= MAX_TAG_HASH_CACHE) {
+    const oldest = tagHashCache.keys().next().value;
+    if (oldest !== undefined) tagHashCache.delete(oldest);
+  }
+  tagHashCache.set(input, hash);
+  return hash;
 }
 
 function extractTagColumns(expr: WhereAst): {
@@ -160,13 +179,28 @@ export function compileSubqueryPlan(
       }
       posIndices.push(pos);
     }
-    disjuncts.push({ positions: posIndices });
+    const posSet = new Set(posIndices);
+    disjuncts.push({
+      positions: posIndices,
+      posSet,
+      hasAnyPositiveSub: false,
+    });
+  }
+
+  const positiveSubqueryPositions = subqueryPositions.filter(
+    (sp) => !sp.negated
+  );
+  for (const d of disjuncts) {
+    d.hasAnyPositiveSub = positiveSubqueryPositions.some((sp) =>
+      d.posSet.has(sp.position)
+    );
   }
 
   return {
     stackId,
     positions,
     subqueryPositions,
+    positiveSubqueryPositions,
     disjuncts,
     dependencyPolarities,
     dependencyPositions,
@@ -307,30 +341,26 @@ export function computeRowSubqueryMetadata(options: {
     );
   });
 
-  // Positive subquery positions in order
-  const positiveSubPositions = plan.subqueryPositions.filter(
-    (sp) => !sp.negated
-  );
+  const positiveSubPositions = plan.positiveSubqueryPositions;
 
   const tags: MoveTag[] = [];
   const seenTags = new Set<string>();
 
   if (positiveSubPositions.length > 0) {
     for (const disj of plan.disjuncts) {
+      if (!disj.hasAnyPositiveSub) continue;
       const disjActive = disj.positions.every((p) => posTruth[p] === true);
       if (!disjActive) continue;
 
-      const disjSet = new Set(disj.positions);
-      const hasAnyPositiveSub = positiveSubPositions.some((sp) =>
-        disjSet.has(sp.position)
-      );
-      if (!hasAnyPositiveSub) continue;
-
       const segments = positiveSubPositions.map((sp) => {
-        if (!disjSet.has(sp.position)) {
+        if (!disj.posSet.has(sp.position)) {
           return "";
         }
-        const namespacedKey = encodeRowSubqueryKey(sp, row);
+        // The same key the membership test compares (numeric 1.5 for a row holding 1.50),
+        // so that the move-out for a dependency value finds this tag.
+        const typedKey = subqueryRowTagKey(sp.ast, row, params, relation);
+        const namespacedKey =
+          typedKey === undefined ? encodeRowSubqueryKey(sp, row) : typedKey;
         if (!namespacedKey) return "";
         const depHandle =
           depHandles.get(sp.dependencyIndex) ?? `dep-${sp.dependencyIndex}`;
@@ -353,22 +383,33 @@ export function computeRowSubqueryMetadata(options: {
 
 /**
  * Builds `MovePattern[]` (`{ pos, value }`) for a set of removed namespaced values on `dependencyIndex`.
+ *
+ * `relation` and `remainingNamespacedValues` (the dependency's values after the removal) let
+ * the patterns use the key the rows were tagged with when the two sides are compared by type:
+ * see `subqueryMoveOutKeys`.
  */
 export function buildMoveOutPatterns(options: {
   plan: CompiledSubqueryPlan;
   dependencyIndex: number;
   depHandle: string;
   removedNamespacedValues: Iterable<string>;
+  relation?: RelationInfo;
+  remainingNamespacedValues?: ReadonlySet<string>;
 }): MovePattern[] {
-  const { plan, dependencyIndex, depHandle, removedNamespacedValues } = options;
-  const positiveSubPositions = plan.subqueryPositions.filter(
-    (sp) => !sp.negated
-  );
+  const { plan, dependencyIndex, depHandle, relation, remainingNamespacedValues } = options;
+  const removedNamespacedValues = [...options.removedNamespacedValues];
+  const positiveSubPositions = plan.positiveSubqueryPositions;
 
   const patterns: MovePattern[] = [];
   positiveSubPositions.forEach((sp, slotIdx) => {
     if (sp.dependencyIndex !== dependencyIndex) return;
-    for (const nsVal of removedNamespacedValues) {
+    const keys = subqueryMoveOutKeys(
+      sp.ast,
+      relation,
+      removedNamespacedValues,
+      remainingNamespacedValues
+    );
+    for (const nsVal of keys) {
       patterns.push({
         pos: slotIdx,
         value: makeSubqueryValueHash(plan.stackId, depHandle, nsVal),

@@ -122,6 +122,8 @@ export interface LiveQueryManagerOptions {
   store: ShapeLogStore;
   snapshotProvider: SnapshotProvider;
   publicationManager?: PublicationManager;
+  /** Defer `restorePublication()` during startup so `startElectricServer` can coordinate with `ShapeManager`. */
+  deferPublicationRestore?: boolean;
   /** Optional explicit `SqliteIvmStateStore` instance for DBSP operator B-trees. */
   ivmStore?: SqliteIvmStateStore;
   /** Optional disk file path for `SqliteIvmStateStore` (defaults to `<storeDb>.ivm` on disk or `:memory:`). */
@@ -897,10 +899,17 @@ function detectCompanionIvmSqlitePath(store: ShapeLogStore): string {
   return ":memory:";
 }
 
+class LiveQuerySnapshotSupersededError extends Error {
+  constructor() {
+    super("Live query snapshot superseded by replication slot reset");
+  }
+}
+
 export class LiveQueryManager {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
   private readonly ownsIvmStore: boolean;
+  private readonly deferPublicationRestore: boolean;
   private readonly rehydrateMode: "persisted" | "resnapshot";
   private readonly snapshotBatchSize: number;
   private readonly idleQueryTtlMs?: number;
@@ -959,14 +968,21 @@ export class LiveQueryManager {
   >();
   private readonly knownRelations = new Map<number, RelationInfo>();
   private readonly knownRelationsByName = new Map<string, RelationInfo>();
+  private readonly pendingPublicationRels = new Map<
+    string,
+    { rels: PublishedRelation[]; fromPersistedIvm: boolean }
+  >();
   private assembler: PgOutputTransactionAssembler | null = null;
   private globalLastSeenLsn = 0n;
+  private resetEpoch = 0;
+  private draining = false;
   private rehydratedPromise: Promise<void> | null = null;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
   constructor(options: LiveQueryManagerOptions) {
     this.store = options.store;
+    this.deferPublicationRestore = Boolean(options.deferPublicationRestore);
     if (options.ivmStore) {
       this.ivmStore = options.ivmStore;
       this.ownsIvmStore = false;
@@ -1089,6 +1105,21 @@ export class LiveQueryManager {
     return buf;
   }
 
+  public get isDraining(): boolean {
+    return this.draining;
+  }
+
+  /**
+   * Marks the manager as draining and wakes all active long-poll / SSE waiters so
+   * in-flight live requests close cleanly at their current offset during `server.stop()`.
+   */
+  public drainLiveRequests(): void {
+    this.draining = true;
+    for (const inst of this.byHandle.values()) {
+      inst.releaseWaiters();
+    }
+  }
+
   public close(): void {
     this.closed = true;
     if (this.idleSweepTimer) {
@@ -1108,9 +1139,71 @@ export class LiveQueryManager {
    */
   public async ensureRehydrated(): Promise<void> {
     if (!this.rehydratedPromise) {
-      this.rehydratedPromise = this.rehydratePersistedQueries();
+      this.rehydratedPromise = this.rehydratePersistedQueries().catch((err) => {
+        this.rehydratedPromise = null;
+        throw err;
+      });
     }
     await this.rehydratedPromise;
+  }
+
+  /**
+   * Re-registers rehydrated live queries on `PublicationManager` and invalidates/drops
+   * any zero-resnapshot persisted query whose table left the publication or changed OID
+   * while the server was down.
+   */
+  public async restorePublication(
+    preloadedTables?: ReadonlyArray<{
+      oid: number;
+      schema: string;
+      table: string;
+    }>
+  ): Promise<void> {
+    const pm = this.publicationManager;
+    if (!pm || this.pendingPublicationRels.size === 0) return;
+
+    const rawTables =
+      preloadedTables ??
+      (typeof pm.getPublicationTables === "function"
+        ? await pm.getPublicationTables()
+        : null);
+    const publishedByName = rawTables
+      ? new Map(rawTables.map((t) => [`${t.schema}.${t.table}`, t]))
+      : null;
+
+    const toAdd: Array<Promise<void>> = [];
+    for (const [handle, pending] of [...this.pendingPublicationRels.entries()]) {
+      const inst = this.byHandle.get(handle);
+      if (!inst || inst.isInvalidated()) {
+        this.pendingPublicationRels.delete(handle);
+        continue;
+      }
+
+      if (publishedByName && pending.fromPersistedIvm) {
+        const missingOrRecreated = pending.rels.some((rel) => {
+          const pub = publishedByName.get(`${rel.schema}.${rel.table}`);
+          if (!pub) return true;
+          return rel.oid > 0 && pub.oid > 0 && pub.oid !== rel.oid;
+        });
+        if (missingOrRecreated) {
+          this.pendingPublicationRels.delete(handle);
+          this.unregisterInstance(inst);
+          inst.invalidate();
+          this.store.deleteShape(handle);
+          continue;
+        }
+      }
+
+      toAdd.push(
+        pm.addShape(handle, pending.rels).then(() => {
+          this.pendingPublicationRels.delete(handle);
+        })
+      );
+    }
+
+    if (toAdd.length > 0) {
+      await Promise.all(toAdd);
+    }
   }
 
   public getGlobalLastSeenLsn(): bigint {
@@ -1589,6 +1682,69 @@ export class LiveQueryManager {
   }
 
   /**
+   * Invalidates live queries referencing tables removed from the publication
+   * (invoked by `PublicationManager` via `onRemoveShapesForRelations`).
+   */
+  public invalidateQueriesForRelations(
+    relations: Iterable<{ oid?: number; schema: string; table: string }>
+  ): void {
+    for (const rel of relations) {
+      const tKey = `${rel.schema}.${rel.table}`;
+      const router = this.tableRouters.get(tKey);
+      if (!router) continue;
+      for (const inst of [...router.all]) {
+        this.isolateQueryError(
+          inst,
+          new Error(`Referenced table "${tKey}" was removed from publication`)
+        );
+      }
+    }
+  }
+
+  /**
+   * Drops every live query in memory, `ShapeLogStore` (`lq-*`), and `SqliteIvmStateStore`
+   * when the PostgreSQL replication slot was lost, dropped, or recreated with an LSN gap,
+   * so `/v1/query` clients receive `409 must-refetch` and resync cleanly.
+   */
+  public resetAllQueries(newBaselineLsn?: bigint): number {
+    this.resetEpoch++;
+    if (newBaselineLsn !== undefined) {
+      this.globalLastSeenLsn = newBaselineLsn;
+    }
+    const activeQueries = [...this.byHandle.values()].filter(
+      (inst) => !inst.isInvalidated()
+    );
+    for (const inst of activeQueries) {
+      this.unregisterInstance(inst);
+      inst.invalidate();
+    }
+    for (const state of this.inFlightPhase2ByHandle.values()) {
+      state.error = new LiveQuerySnapshotSupersededError();
+    }
+    this.inFlightPhase2ByHandle.clear();
+    for (const buf of [...this.inFlightWalBuffers.values()]) {
+      buf.dispose();
+    }
+    this.inFlightWalBuffers.clear();
+    this.byHandle.clear();
+    this.byQueryKey.clear();
+    this.pushdownsByHandle.clear();
+    this.pendingPublicationRels.clear();
+    this.tableRouters.clear();
+    this.instanceTableEqBinding.clear();
+    this.activeSharedJoins.clear();
+    this.sharedJoinsByTable.clear();
+    this.instanceSharedHandles.clear();
+    for (const handle of this.store.listHandles()) {
+      if (handle.startsWith(LIVE_HANDLE_PREFIX)) {
+        this.store.deleteShape(handle);
+      }
+    }
+    this.ivmStore.clearAll();
+    return activeQueries.length;
+  }
+
+  /**
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
@@ -1762,7 +1918,7 @@ export class LiveQueryManager {
     const inflight = this.inflightCreates.get(queryKey);
     if (inflight) return inflight;
 
-    const promise = this.createInstanceInternal(queryKey, sql, params).finally(
+    const promise = this.createInstanceAcrossResets(queryKey, sql, params).finally(
       () => {
         this.inflightCreates.delete(queryKey);
       }
@@ -1771,10 +1927,29 @@ export class LiveQueryManager {
     return promise;
   }
 
-  private async createInstanceInternal(
+  private async createInstanceAcrossResets(
     queryKey: string,
     sql: string,
     params: readonly unknown[]
+  ): Promise<LiveQueryInstance> {
+    for (let attempt = 0; ; attempt++) {
+      const epoch = this.resetEpoch;
+      try {
+        return await this.createInstanceInternal(queryKey, sql, params, epoch);
+      } catch (err) {
+        const superseded =
+          err instanceof LiveQuerySnapshotSupersededError ||
+          epoch !== this.resetEpoch;
+        if (!superseded || attempt >= 3) throw err;
+      }
+    }
+  }
+
+  private async createInstanceInternal(
+    queryKey: string,
+    sql: string,
+    params: readonly unknown[],
+    expectedEpoch = this.resetEpoch
   ): Promise<LiveQueryInstance> {
     const parsed = await parseLiveSelect(sql, this.defaultSchema);
     const handle = `${LIVE_HANDLE_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`;
@@ -1865,6 +2040,11 @@ export class LiveQueryManager {
         this.detachSharedJoinsForHandle(handle);
         this.pushdownsByHandle.delete(handle);
         this.ivmStore.deleteQueryAll(handle);
+        try {
+          this.store.deleteShape(handle);
+        } catch {
+          // Best-effort cleanup
+        }
         if (this.publicationManager && parsed.baseTables.length > 0) {
           await this.publicationManager.removeShape(handle).catch(() => {});
         }
@@ -1875,11 +2055,32 @@ export class LiveQueryManager {
       try {
         this.replayBufferedWalOnInstance(inst, walBuf);
       } catch (err) {
+        this.detachSharedJoinsForHandle(handle);
+        this.pushdownsByHandle.delete(handle);
         this.ivmStore.deleteQueryAll(handle);
+        try {
+          this.store.deleteShape(handle);
+        } catch {
+          // Best-effort cleanup
+        }
         if (this.publicationManager && parsed.baseTables.length > 0) {
           await this.publicationManager.removeShape(handle).catch(() => {});
         }
         throw err;
+      }
+      if (expectedEpoch !== this.resetEpoch) {
+        this.detachSharedJoinsForHandle(handle);
+        this.pushdownsByHandle.delete(handle);
+        this.ivmStore.deleteQueryAll(handle);
+        try {
+          this.store.deleteShape(handle);
+        } catch {
+          // Best-effort cleanup
+        }
+        if (this.publicationManager && parsed.baseTables.length > 0) {
+          await this.publicationManager.removeShape(handle).catch(() => {});
+        }
+        throw new LiveQuerySnapshotSupersededError();
       }
       this.registerInstance(inst);
       return inst;
@@ -3255,6 +3456,7 @@ export class LiveQueryManager {
             inst.rehydrateFromPersistedIvmState(persistedIvm) &&
             this.tryRestoreSharedJoinsFromDisk(inst, pushdowns)
           ) {
+            this.registerInstance(inst);
             if (this.publicationManager && persistedIvm.fences.length > 0) {
               const snapRels: PublishedRelation[] = persistedIvm.fences.map(
                 (f) => ({
@@ -3263,9 +3465,11 @@ export class LiveQueryManager {
                   table: f.relation.table,
                 })
               );
-              await this.publicationManager.addShape(handle, snapRels);
+              this.pendingPublicationRels.set(handle, {
+                rels: snapRels,
+                fromPersistedIvm: true,
+              });
             }
-            this.registerInstance(inst);
             continue;
           }
         }
@@ -3303,22 +3507,27 @@ export class LiveQueryManager {
           params
         );
         try {
+          let metas: Map<string, TableSnapshotMeta>;
           try {
-            await this.streamSnapshotsIntoInstance(
+            metas = await this.streamSnapshotsIntoInstance(
               inst,
               parsed,
               pushdowns,
               true,
               walBuf,
-              async (metas) => {
-                if (this.publicationManager && parsed.baseTables.length > 0) {
-                  const snapRels: PublishedRelation[] = [...metas.values()].map(
-                    (m) => ({
-                      oid: m.relation.oid,
-                      schema: m.relation.schema,
-                      table: m.relation.table,
-                    })
-                  );
+              async (streamedMetas) => {
+                if (
+                  !this.deferPublicationRestore &&
+                  this.publicationManager &&
+                  parsed.baseTables.length > 0
+                ) {
+                  const snapRels: PublishedRelation[] = [
+                    ...streamedMetas.values(),
+                  ].map((m) => ({
+                    oid: m.relation.oid,
+                    schema: m.relation.schema,
+                    table: m.relation.table,
+                  }));
                   await this.publicationManager.addShape(handle, snapRels);
                 }
               }
@@ -3327,12 +3536,29 @@ export class LiveQueryManager {
             this.inFlightWalBuffers.delete(walBuf.bufId);
           }
           this.replayBufferedWalOnInstance(inst, walBuf);
+          this.registerInstance(inst);
+          if (
+            this.deferPublicationRestore &&
+            this.publicationManager &&
+            parsed.baseTables.length > 0
+          ) {
+            const snapRels: PublishedRelation[] = [...metas.values()].map(
+              (m) => ({
+                oid: m.relation.oid,
+                schema: m.relation.schema,
+                table: m.relation.table,
+              })
+            );
+            this.pendingPublicationRels.set(handle, {
+              rels: snapRels,
+              fromPersistedIvm: false,
+            });
+          }
         } finally {
           walBuf.dispose();
         }
-
-        this.registerInstance(inst);
       } catch (err) {
+        this.pendingPublicationRels.delete(handle);
         this.pushdownsByHandle.delete(handle);
         this.ivmStore.deleteQueryAll(handle);
         this.store.deleteShape(handle);
@@ -3341,6 +3567,10 @@ export class LiveQueryManager {
           err instanceof Error ? err : new Error(String(err))
         );
       }
+    }
+
+    if (!this.deferPublicationRestore && this.publicationManager) {
+      await this.restorePublication();
     }
   }
 }
