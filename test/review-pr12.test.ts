@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -756,6 +756,46 @@ describe("Auth hook: CORS and startup", () => {
       } finally {
         await s2.stop();
       }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates auth/authFile before opening SQLite or background resources in startElectricServer", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "electric-auth-startup-"));
+    const sqlitePath = path.join(tmpDir, "should-not-exist.sqlite");
+    try {
+      await assert.rejects(
+        () =>
+          startElectricServer({
+            listenHttp: false,
+            sqlitePath,
+            authFile: path.join(tmpDir, "missing.auth.ts"),
+            snapshotProvider: {
+              async queryTableSnapshot() {
+                return { relation: todosRel, lsn: 1n, rows: [] };
+              },
+            },
+          }),
+        /not found/i
+      );
+      assert.equal(
+        existsSync(sqlitePath),
+        false,
+        "SQLite file must not be created when authFile validation fails"
+      );
+      // After the failed startup, starting with the same sqlitePath succeeds immediately with no leaked lock
+      const okServer = await startElectricServer({
+        listenHttp: false,
+        sqlitePath,
+        sqliteLockTimeoutMs: 50,
+        snapshotProvider: {
+          async queryTableSnapshot() {
+            return { relation: todosRel, lsn: 1n, rows: [] };
+          },
+        },
+      });
+      await okServer.stop();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

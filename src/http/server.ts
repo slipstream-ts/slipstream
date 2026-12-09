@@ -133,6 +133,12 @@ class RequestTimeoutError extends Error {
 export async function startElectricServer(
   config: ElectricServerConfig
 ): Promise<RunningElectricServer> {
+  const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
+    ? normalizeElectricAuth(config.auth)
+    : config.authFile
+      ? await loadElectricAuthFile(config.authFile)
+      : undefined;
+
   const store =
     config.store ??
     new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
@@ -294,12 +300,6 @@ export async function startElectricServer(
       },
     });
   }
-
-  const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
-    ? normalizeElectricAuth(config.auth)
-    : config.authFile
-      ? await loadElectricAuthFile(config.authFile)
-      : undefined;
 
   const handlerOptions: ElectricHttpHandlerOptions = {
     shapeManager,
