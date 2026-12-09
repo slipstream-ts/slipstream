@@ -1,7 +1,7 @@
 import { TopNav } from "@/components/top-nav";
 import { HeroSyncStage } from "@/components/hero-sync-stage";
-import { ArchitectureThesis } from "@/components/architecture-thesis";
-import { ProtocolColorBlocks } from "@/components/protocol-color-blocks";
+import { QuickSetup } from "@/components/quick-setup";
+import { Capabilities } from "@/components/capabilities";
 import { DeployMatrix } from "@/components/deploy-matrix";
 
 export default function HomePage() {
@@ -10,8 +10,8 @@ export default function HomePage() {
       <TopNav />
       <main>
         <HeroSyncStage />
-        <ArchitectureThesis />
-        <ProtocolColorBlocks />
+        <QuickSetup />
+        <Capabilities />
         <DeployMatrix />
       </main>
     </div>

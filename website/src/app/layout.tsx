@@ -4,9 +4,9 @@ import { GeistMono } from "geist/font/mono";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "electric-ts — Zero-Dependency Postgres-to-Shape Sync Engine",
+  title: "electric-ts — Own Your Postgres Sync Engine",
   description:
-    "Pure TypeScript + Node 24 re-implementation of ElectricSQL v1. Stream PostgreSQL logical replication down to live clients with built-in node:sqlite and 699/699 upstream parity.",
+    "Zero-dependency TypeScript & Node 24 Postgres sync engine with built-in auth, row-level scoping, and node:sqlite persistence.",
 };
 
 export default function RootLayout({
