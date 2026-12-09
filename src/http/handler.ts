@@ -5,7 +5,14 @@
  * long-polling, and Server-Sent Events (`live_sse`).
  */
 
-import { randomInt } from "node:crypto";
+import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+
+function constantTimeSecretEqual(a: string | null, b: string): boolean {
+  if (a === null) return false;
+  const da = createHash("sha256").update(a, "utf8").digest();
+  const db = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(da, db);
+}
 import {
   buildRowKey,
   computeShapeKey,
@@ -21,6 +28,7 @@ import {
   type ShapeLogOffset,
 } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
+import { PostgresQueryError } from "../pg/wire.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   ControlMessage,
@@ -88,6 +96,14 @@ export interface ElectricResponsePlan {
   body: ElectricResponseBodyPlan;
 }
 
+export class PayloadTooLargeError extends Error {
+  constructor() {
+    super("Payload too large");
+  }
+}
+
+const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
+
 const textEncoder = new TextEncoder();
 let monotonicEtagNonce = 1;
 
@@ -135,7 +151,10 @@ export function createElectricCoreHandler(
       const bearer = authHeader?.startsWith("Bearer ")
         ? authHeader.slice(7).trim()
         : null;
-      if (querySecret !== options.secret && bearer !== options.secret) {
+      if (
+        !constantTimeSecretEqual(querySecret, options.secret) &&
+        !constantTimeSecretEqual(bearer, options.secret)
+      ) {
         return jsonErrorPlan(
           "Unauthorized: invalid or missing secret",
           401,
@@ -159,8 +178,11 @@ export function createElectricCoreHandler(
 
     let postBody: Record<string, unknown> | null = null;
     if (method === "POST") {
+      const text = await req.readBodyText();
+      if (Buffer.byteLength(text, "utf8") > MAX_REQUEST_BODY_BYTES) {
+        return jsonPlan({ error: "Payload too large" }, 413);
+      }
       try {
-        const text = await req.readBodyText();
         if (text.trim()) {
           const parsed = JSON.parse(text);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -247,17 +269,11 @@ export function createElectricCoreHandler(
         } else {
           let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
           try {
-            const fresh = await shapeManager.getOrCreateShape(
-              parsedReq.definition
-            );
+            const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
             replacementHandle = fresh.handle;
           } catch (err) {
             if (err instanceof ShapeValidationError) {
-              return validationErrorPlan(
-                err.field,
-                err.reasons,
-                sendCacheHeaders
-              );
+              return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
             }
           }
           return mustRefetchPlan(replacementHandle, sendCacheHeaders);
@@ -290,7 +306,9 @@ export function createElectricCoreHandler(
         }
         const message =
           err instanceof Error ? err.message : "Failed to initialize shape";
-        if (message.toLowerCase().includes("does not exist")) {
+        // Only a missing table: Postgres words a missing column, type or function the same
+        // way, and those are problems with the where clause.
+        if (/\brelation\b.*\bdoes not exist/i.test(message)) {
           return validationErrorPlan(
             "table",
             [
@@ -298,6 +316,9 @@ export function createElectricCoreHandler(
             ],
             sendCacheHeaders
           );
+        }
+        if (isTransientDatabaseError(err)) {
+          return transientDatabaseErrorPlan(sendCacheHeaders);
         }
         return jsonErrorPlan(message, 400, sendCacheHeaders);
       }
@@ -323,9 +344,7 @@ export function createElectricCoreHandler(
 
     // `offset=now`: skip history, return immediate `up-to-date` at tip
     if (parsedReq.offset === "now") {
-      const globalLsn = shapeManager.getGlobalLastSeenLsnString(
-        shape.lastSeenLsn
-      );
+      const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
       const upToDateMsg: ControlMessage = {
         headers: {
           control: "up-to-date",
@@ -368,7 +387,7 @@ export function createElectricCoreHandler(
         },
       };
       const endOffset = shape.initialSnapshotEndOffset;
-      const etag = `"${shape.handle}:-1:${endOffset}"`;
+      const etag = `"${shape.handle}:-1:${endOffset}:changes_only"`;
       const headers = buildShapeResponseHeadersRecord({
         handle: shape.handle,
         offset: endOffset,
@@ -419,17 +438,23 @@ export function createElectricCoreHandler(
 
     const readRes = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!readRes) {
-      const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-      return mustRefetchPlan(fresh.handle, sendCacheHeaders);
+      let replacementHandle: string | null = null;
+      try {
+        const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+        replacementHandle = fresh.handle;
+      } catch (err) {
+        if (err instanceof ShapeValidationError) {
+          return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+        }
+      }
+      return mustRefetchPlan(replacementHandle, sendCacheHeaders);
     }
 
     // Upstream Electric (`api.ex` line 532): `offset=-1` NEVER sets `up-to-date`!
     const isUpToDate = !readRes.hasMore && parsedReq.offset !== "-1";
     let trailingJson: string | null = null;
     if (isUpToDate) {
-      const globalLsn = shapeManager.getGlobalLastSeenLsnString(
-        shape.lastSeenLsn
-      );
+      const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
       trailingJson = `{"headers":{"control":"up-to-date","global_last_seen_lsn":${JSON.stringify(globalLsn)}}}`;
     }
 
@@ -587,6 +612,9 @@ async function serveSubsetSnapshotPlan(
   } catch (err) {
     if (err instanceof ShapeValidationError) {
       return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+    }
+    if (isTransientDatabaseError(err)) {
+      return transientDatabaseErrorPlan(sendCacheHeaders);
     }
     return jsonErrorPlan(
       err instanceof Error ? err.message : "Invalid subset query",
@@ -950,7 +978,7 @@ async function serveLiveLongPollPlan(
   if (immediate.rawJsonItems.length === 0) {
     const waitResult = await shape.waitForChanges(
       parsedReq.offset,
-      timeoutMs,
+      shapeManager.isDraining ? 0 : timeoutMs,
       signal
     );
 
@@ -1034,7 +1062,11 @@ function serveLiveSsePlan(
     closed = true;
     abortController.abort();
   };
-  signal.addEventListener("abort", onReqAbort, { once: true });
+  if (signal.aborted) {
+    onReqAbort();
+  } else {
+    signal.addEventListener("abort", onReqAbort, { once: true });
+  }
 
   const computeSseUpToDateLsn = (offsetStr: string): string => {
     const parsed = parseConcreteOffset(offsetStr);
@@ -1042,6 +1074,9 @@ function serveLiveSsePlan(
       shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn)
     );
     if (!parsed) return rawGlobal.toString(10);
+    // `@electric-sql/client` derives SSE offset from `${global_last_seen_lsn}_0`.
+    // When `opOffset > 0`, bump by 1 byte in LSN space so reconnects at `${lsn}_0`
+    // are strictly past all operations of `parsed.txOffset`.
     const minNeeded =
       parsed.opOffset > 0 ? parsed.txOffset + 1n : parsed.txOffset;
     const effective = rawGlobal > minNeeded ? rawGlobal : minNeeded;
@@ -1069,6 +1104,8 @@ function serveLiveSsePlan(
         }
       };
 
+      // Set whenever flushPending() ends a batch with its own `up-to-date` message.
+      let sentUpToDate = false;
       const flushPending = (): boolean => {
         while (true) {
           const batch = shape.readChunkRaw(cursorOffset, parsedReq.limit);
@@ -1082,6 +1119,7 @@ function serveLiveSsePlan(
           cursorOffset = batch.nextOffset;
           enqueueSseRawItems(batch.rawJsonItems);
           if (!batch.hasMore) {
+            sentUpToDate = true;
             enqueueSseMessages([
               {
                 headers: {
@@ -1102,10 +1140,18 @@ function serveLiveSsePlan(
           return;
         }
 
+        // Send initial up-to-date if no pending entries so fresh SSE streams establish LSN state
         const startedAt = Date.now();
         while (!closed && !abortController.signal.aborted) {
           const remainingSseLifetime = sseTimeoutMs - (Date.now() - startedAt);
-          if (remainingSseLifetime <= 0) {
+          if (remainingSseLifetime <= 0 || shapeManager.isDraining) {
+            // Close idle SSE connection cleanly after `sseTimeoutMs` matching upstream `sse_timeout`,
+            // or right away while the server drains for shutdown.
+            // A transaction can be applied between the wake-up and this point. The closing
+            // `up-to-date` advertises `global_last_seen_lsn`, which the client resumes from,
+            // so deliver anything pending first or the client would skip it for good.
+            sentUpToDate = false;
+            if (!flushPending() || sentUpToDate) break;
             enqueueSseMessages([
               {
                 headers: {
@@ -1136,7 +1182,9 @@ function serveLiveSsePlan(
           }
 
           if (waitRes === "timeout") {
-            if (Date.now() - startedAt >= sseTimeoutMs) {
+            // A drain wake-up also resolves as "timeout": end the stream with
+            // `up-to-date` (top of the loop) instead of sending an eager keep-alive.
+            if (shapeManager.isDraining || Date.now() - startedAt >= sseTimeoutMs) {
               continue;
             }
             controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
@@ -1178,7 +1226,6 @@ function serveLiveSsePlan(
     cursor: computeNextLiveCursor(parsedReq.cursor),
     contentType: "text/event-stream",
   });
-  headers["connection"] = "keep-alive";
 
   return { status: 200, headers, body: { kind: "sse", stream } };
 }
@@ -1321,6 +1368,47 @@ function jsonPlan(data: unknown, status: number): ElectricResponsePlan {
     },
     body: { kind: "text", text: JSON.stringify(data) },
   };
+}
+
+/** SQLSTATE classes and codes that mean "try again", not "your request is wrong". */
+const TRANSIENT_SQLSTATE =
+  /^(?:08...|53...|57...|40001|40P01|55P03|55006)$/;
+
+/** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
+const TRANSIENT_CONNECTION_MESSAGE =
+  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
+
+/**
+ * True when creating a shape failed because Postgres could not be reached or was shutting
+ * down, restarting or out of connections, rather than because of the shape definition.
+ * Errors that cross the snapshot worker boundary arrive as plain `Error`s, so the SQLSTATE
+ * is also read from the `Postgres query error (XXXXX): ...` message.
+ */
+export function isTransientDatabaseError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const sqlState =
+    err instanceof PostgresQueryError
+      ? err.code
+      : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
+  if (sqlState) return TRANSIENT_SQLSTATE.test(sqlState);
+  const errno = (err as NodeJS.ErrnoException).code;
+  if (typeof errno === "string" && TRANSIENT_CONNECTION_MESSAGE.test(errno)) {
+    return true;
+  }
+  return TRANSIENT_CONNECTION_MESSAGE.test(err.message);
+}
+
+function transientDatabaseErrorPlan(
+  sendCacheHeaders: boolean
+): ElectricResponsePlan {
+  const plan = jsonErrorPlan(
+    "Database is temporarily unavailable, retry shortly",
+    503,
+    sendCacheHeaders
+  );
+  plan.headers["retry-after"] = "1";
+  plan.headers["cache-control"] = "no-store";
+  return plan;
 }
 
 function jsonErrorPlan(

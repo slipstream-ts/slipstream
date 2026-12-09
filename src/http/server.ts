@@ -10,6 +10,11 @@ import { BASE_CORS_HEADERS } from "./headers.ts";
 import {
   PublicationManager,
 } from "../pg/publication-manager.ts";
+import {
+  checkReplicationSlot,
+  describeSlotCheck,
+  recreateReplicationSlot,
+} from "../pg/replication-slot.ts";
 import { WorkerSnapshotProvider } from "../pg/snapshot-worker.ts";
 import {
   PostgresSnapshotProvider,
@@ -22,6 +27,7 @@ import type { SnapshotProvider } from "../types.ts";
 import {
   createElectricCoreHandler,
   createElectricHttpHandler,
+  PayloadTooLargeError,
   type ElectricHttpHandlerOptions,
 } from "./handler.ts";
 
@@ -38,6 +44,8 @@ export interface ElectricServerConfig {
   publicationRefreshDebounceMs?: number;
   publicationManager?: PublicationManager;
   sqlitePath?: string;
+  /** How long to wait for another process to release `sqlitePath` at startup (default 60000 ms). */
+  sqliteLockTimeoutMs?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
@@ -58,6 +66,11 @@ export interface ElectricServerConfig {
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
+  /**
+   * How long `stop()` waits for in-flight HTTP requests to finish after waking live
+   * requests, before closing the remaining sockets (default 5000 ms).
+   */
+  drainTimeoutMs?: number;
 }
 
 export interface RunningElectricServer {
@@ -67,6 +80,12 @@ export interface RunningElectricServer {
   readonly shapeManager: ShapeManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
+  /**
+   * Graceful shutdown: report `draining` on health checks, answer new requests with 503,
+   * answer pending long-polls and end SSE streams at each client's current offset,
+   * wait for in-flight requests, end the replication stream after the last applied
+   * transaction is saved and acknowledged, then checkpoint and close SQLite.
+   */
   stop(): Promise<void>;
 }
 
@@ -74,7 +93,10 @@ export async function startElectricServer(
   config: ElectricServerConfig
 ): Promise<RunningElectricServer> {
   const store =
-    config.store ?? new SqliteShapeLogStore(config.sqlitePath ?? ":memory:");
+    config.store ??
+    new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
+      lockTimeoutMs: config.sqliteLockTimeoutMs,
+    });
   const useWorkerPool =
     config.useSnapshotWorkerPool ??
     Boolean(config.databaseUrl && !config.pgStreamFactory);
@@ -100,6 +122,9 @@ export async function startElectricServer(
     config.managePublications ?? Boolean(config.databaseUrl && !config.pgStreamFactory);
 
   const publicationName = config.publicationName ?? "electric_publication";
+  // The ShapeManager is built after the PublicationManager it depends on, so the
+  // removal hook reaches it through this late-bound reference.
+  let shapeManagerForRemovals: ShapeManager | undefined;
   const publicationManager =
     config.publicationManager ??
     (config.databaseUrl && shouldManagePublications
@@ -108,11 +133,25 @@ export async function startElectricServer(
           publicationName,
           pgStreamFactory: config.pgStreamFactory,
           updateDebounceTimeoutMs: config.publicationRefreshDebounceMs ?? 0,
+          onRemoveShapesForRelations: (relations) => {
+            shapeManagerForRemovals?.invalidateShapesForRelations(relations);
+          },
         })
       : undefined);
 
+  const cleanupStartupResources = async () => {
+    await publicationManager?.close().catch(() => {});
+    await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+    store.close?.();
+  };
+
   if (publicationManager) {
-    await publicationManager.ensurePublicationExists();
+    try {
+      await publicationManager.ensurePublicationExists();
+    } catch (err) {
+      await cleanupStartupResources();
+      throw err;
+    }
   }
 
   const chunkBytesThreshold =
@@ -137,6 +176,7 @@ export async function startElectricServer(
     store,
     snapshotProvider,
     publicationManager,
+    deferPublicationRestore: true,
     chunkBytesThreshold,
     snapshotBatchSize: config.snapshotBatchSize,
     stackId: config.stackId,
@@ -144,6 +184,39 @@ export async function startElectricServer(
     autoCompactKeepTail: config.autoCompactKeepTail,
     onShapeError: config.onShapeError,
   });
+  shapeManagerForRemovals = shapeManager;
+
+  // Re-register rehydrated shapes before replication starts, so the publication keeps
+  // their tables (and shapes whose table went missing get a clean 409 resync).
+  // This must succeed before serving: with persisted shapes valid but unregistered, the
+  // next publication update would drop their tables and those shapes would silently
+  // stop receiving writes. Retry transient failures, then fail startup.
+  const restoreBackoffMs = [250, 500, 1000, 2000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await shapeManager.restorePublication();
+      break;
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      const delayMs = restoreBackoffMs[attempt];
+      console.error(
+        JSON.stringify({
+          level: "error",
+          msg: "failed to restore publication tables for persisted shapes",
+          attempt: attempt + 1,
+          willRetry: delayMs !== undefined,
+          error,
+        })
+      );
+      if (delayMs === undefined) {
+        await cleanupStartupResources();
+        throw new Error(
+          `Could not restore publication tables for persisted shapes: ${error}`
+        );
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
 
   let replicationConnected = !config.databaseUrl;
   const abortController = new AbortController();
@@ -217,6 +290,7 @@ export async function startElectricServer(
       publicationManager,
       store,
       async stop() {
+        shapeManager.drainLiveRequests();
         abortController.abort();
         if (replicationLoopPromise) {
           await replicationLoopPromise.catch(() => {});
@@ -230,9 +304,39 @@ export async function startElectricServer(
 
   const gzipAsync = promisify(zlib.gzip);
   const defaultOrigin = `http://${hostname}:${requestedPort}`;
+  const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 
   const activeSockets = new Set<import("node:net").Socket>();
+  const inFlight = new Set<http.ServerResponse>();
+  let draining = false;
+  let onRequestDone: (() => void) | null = null;
   const nodeServer = http.createServer(async (req, res) => {
+    inFlight.add(res);
+    res.once("close", () => {
+      inFlight.delete(res);
+      onRequestDone?.();
+    });
+    if (draining && !(req.method === "GET" && req.url?.startsWith("/v1/health"))) {
+      // Requests that arrive while draining get a quick 503 the Electric client retries
+      // with backoff, and the connection closes so the retry goes to the next instance.
+      const body = '{"message":"Server is shutting down, retry shortly"}';
+      res.shouldKeepAlive = false;
+      res.writeHead(503, {
+        ...BASE_CORS_HEADERS,
+        connection: "close",
+        "retry-after": "1",
+        "cache-control": "no-store",
+        "content-type": "application/json; charset=utf-8",
+        "content-length": String(body.length),
+      });
+      res.end(body);
+      return;
+    }
+    if (draining) {
+      res.shouldKeepAlive = false;
+      res.setHeader("connection", "close");
+    }
+
     let cleanupAbortListeners: (() => void) | null = null;
     try {
       const method = req.method ?? "GET";
@@ -248,10 +352,12 @@ export async function startElectricServer(
         method === "GET" &&
         (rawUrl === "/v1/health" || rawUrl.startsWith("/v1/health?"))
       ) {
-        const body = replicationConnected
-          ? '{"status":"active"}'
-          : '{"status":"starting"}';
-        res.writeHead(replicationConnected ? 200 : 503, {
+        const body = draining
+          ? '{"status":"draining"}'
+          : replicationConnected
+            ? '{"status":"active"}'
+            : '{"status":"starting"}';
+        res.writeHead(replicationConnected && !draining ? 200 : 503, {
           ...BASE_CORS_HEADERS,
           "content-type": "application/json; charset=utf-8",
           "content-length": String(body.length),
@@ -260,8 +366,22 @@ export async function startElectricServer(
         return;
       }
 
-      const origin = req.headers.host ? `http://${req.headers.host}` : defaultOrigin;
-      const parsedUrl = new URL(rawUrl, origin);
+      const parsedUrl = parseRequestTarget(
+        rawUrl,
+        req.headers.host,
+        defaultOrigin,
+        "http"
+      );
+      if (!parsedUrl) {
+        const body = '{"message":"Invalid request target or Host header"}';
+        res.writeHead(400, {
+          ...BASE_CORS_HEADERS,
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(body.length),
+        });
+        res.end(body);
+        return;
+      }
 
       let reqAbort: AbortController | null = null;
       const getSignal = (): AbortSignal => {
@@ -272,12 +392,16 @@ export async function startElectricServer(
               reqAbort!.abort();
             }
           };
-          req.on("aborted", onClose);
-          res.on("close", onClose);
-          cleanupAbortListeners = () => {
-            req.off("aborted", onClose);
-            res.off("close", onClose);
-          };
+          if ((req.aborted || res.destroyed) && !res.writableEnded) {
+            reqAbort.abort();
+          } else {
+            req.on("aborted", onClose);
+            res.on("close", onClose);
+            cleanupAbortListeners = () => {
+              req.off("aborted", onClose);
+              res.off("close", onClose);
+            };
+          }
         }
         return reqAbort.signal;
       };
@@ -290,8 +414,14 @@ export async function startElectricServer(
           return cachedBodyBuf;
         }
         const chunks: Buffer[] = [];
+        let totalBodyBytes = 0;
         for await (const c of req) {
-          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          totalBodyBytes += buf.length;
+          if (totalBodyBytes > MAX_REQUEST_BODY_BYTES) {
+            throw new PayloadTooLargeError();
+          }
+          chunks.push(buf);
         }
         cachedBodyBuf =
           chunks.length === 0
@@ -302,7 +432,7 @@ export async function startElectricServer(
         return cachedBodyBuf;
       };
 
-      // Pre-read POST body before invoking `authorizeRequest` if needed so `toWebRequest()` stays synchronous
+      // Pre-read POST body before invoking `authorizeRequest` so `toWebRequest()` stays synchronous
       if (
         config.authorizeRequest &&
         method !== "GET" &&
@@ -431,6 +561,19 @@ export async function startElectricServer(
         }
       }
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        if (!res.headersSent) {
+          const payload = '{"error":"Payload too large"}';
+          res.writeHead(413, {
+            ...BASE_CORS_HEADERS,
+            "content-type": "application/json; charset=utf-8",
+            "content-length": String(payload.length),
+          });
+          res.end(payload);
+        }
+        req.destroy();
+        return;
+      }
       if (!res.headersSent) {
         res.statusCode = 500;
         res.setHeader("content-type", "application/json; charset=utf-8");
@@ -459,10 +602,19 @@ export async function startElectricServer(
     sock.on("close", () => activeSockets.delete(sock));
   });
 
-  await new Promise<void>((resolve, reject) => {
-    nodeServer.once("error", reject);
-    nodeServer.listen(requestedPort, hostname, () => resolve());
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      nodeServer.once("error", reject);
+      nodeServer.listen(requestedPort, hostname, () => resolve());
+    });
+  } catch (err) {
+    abortController.abort();
+    if (replicationLoopPromise) {
+      await replicationLoopPromise.catch(() => {});
+    }
+    await cleanupStartupResources();
+    throw err;
+  }
 
   if (initialConnectPromise) {
     await Promise.race([
@@ -470,6 +622,9 @@ export async function startElectricServer(
       new Promise<void>((r) => setTimeout(r, 2000)),
     ]);
   }
+
+  const drainTimeoutMs = config.drainTimeoutMs ?? 5_000;
+  let stopPromise: Promise<void> | null = null;
 
   const addr = nodeServer.address();
   const actualPort =
@@ -483,20 +638,104 @@ export async function startElectricServer(
     publicationManager,
     store,
     async stop() {
-      abortController.abort();
-      for (const sock of activeSockets) {
-        sock.destroy();
-      }
-      activeSockets.clear();
-      await new Promise<void>((resolve) => nodeServer.close(() => resolve()));
-      if (replicationLoopPromise) {
-        await replicationLoopPromise.catch(() => {});
-      }
-      await publicationManager?.close().catch(() => {});
-      await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
-      store.close?.();
+      if (stopPromise) return stopPromise;
+      stopPromise = (async () => {
+        // 1. Fail health checks so load balancers move on. New requests from here on
+        //    get a fast 503 + `Connection: close`, and in-flight responses close their
+        //    connection when done, so no client reuses a keep-alive socket we are
+        //    about to close.
+        draining = true;
+        const toDrain = new Set(inFlight);
+        for (const res of toDrain) {
+          res.shouldKeepAlive = false;
+          if (!res.headersSent) res.setHeader("connection", "close");
+        }
+
+        // 2. Answer pending long-polls and end SSE streams at each client's current offset.
+        shapeManager.drainLiveRequests();
+
+        // 3. Wait for those responses to finish.
+        const drainDeadline = Date.now() + drainTimeoutMs;
+        const waitUntil = async (done: () => boolean, deadline: number) => {
+          while (!done() && Date.now() < deadline) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await new Promise<void>((resolve) => {
+              onRequestDone = resolve;
+              timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+            });
+            clearTimeout(timer);
+            onRequestDone = null;
+          }
+        };
+        await waitUntil(
+          () => [...toDrain].every((r) => !inFlight.has(r)),
+          drainDeadline
+        );
+        // Short grace so keep-alive clients that just got a response send their next
+        // request now (and get the 503) instead of racing the socket close below.
+        await new Promise((r) =>
+          setTimeout(r, Math.max(0, Math.min(200, drainDeadline - Date.now())))
+        );
+
+        // 4. Stop listening, let the last 503s finish, then close what is left.
+        const closed = new Promise<void>((resolve) =>
+          nodeServer.close(() => resolve())
+        );
+        nodeServer.closeIdleConnections();
+        await waitUntil(() => inFlight.size === 0, Math.min(drainDeadline, Date.now() + 500));
+        for (const sock of activeSockets) {
+          sock.destroy();
+        }
+        activeSockets.clear();
+        await closed;
+
+        // 5. End the replication stream after the last transaction is saved and acknowledged.
+        abortController.abort();
+        if (replicationLoopPromise) {
+          await replicationLoopPromise.catch(() => {});
+        }
+
+        // 6. Release Postgres connections, then checkpoint and close SQLite.
+        await publicationManager?.close().catch(() => {});
+        await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+        store.close?.();
+      })();
+      return stopPromise;
     },
   };
+}
+
+/**
+ * Characters that end the authority of a URL or are forbidden in a `Host` header.
+ */
+const HOST_HEADER_FORBIDDEN = /[\x00-\x20\x7f/\\?#@]/;
+
+/**
+ * Builds the request URL from the request target and the `Host` header, or returns
+ * `null` when either is malformed (answered with 400).
+ *
+ * Origin-form targets (`/path?query`) are appended directly to the origin rather than
+ * resolved via `new URL(rawUrl, origin)` so `GET //evil.example/v1/shape` keeps
+ * pathname `//evil.example/v1/shape` (404) instead of rewriting the authority.
+ */
+function parseRequestTarget(
+  rawUrl: string,
+  hostHeader: string | undefined,
+  defaultOrigin: string,
+  scheme: string
+): URL | null {
+  try {
+    if (rawUrl.charCodeAt(0) === 47 /* "/" */) {
+      if (hostHeader === undefined) return new URL(defaultOrigin + rawUrl);
+      if (hostHeader === "" || HOST_HEADER_FORBIDDEN.test(hostHeader)) return null;
+      return new URL(`${scheme}://${hostHeader}${rawUrl}`);
+    }
+    // Absolute-form (RFC 9112 section 3.2.2), as sent to a forward proxy.
+    if (/^https?:\/\//i.test(rawUrl)) return new URL(rawUrl);
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 async function sendCustomWebResponse(
@@ -504,7 +743,16 @@ async function sendCustomWebResponse(
   webRes: Response
 ): Promise<void> {
   res.statusCode = webRes.status;
-  webRes.headers.forEach((v, k) => res.setHeader(k, v));
+  // `Headers.forEach` yields each `Set-Cookie` separately and `setHeader` replaces,
+  // so forward `Set-Cookie` as an array via `getSetCookie()`.
+  webRes.headers.forEach((v, k) => {
+    if (k.toLowerCase() === "set-cookie") return;
+    res.setHeader(k, v);
+  });
+  const cookies = webRes.headers.getSetCookie();
+  if (cookies.length > 0) {
+    res.setHeader("set-cookie", cookies);
+  }
   if (!webRes.body) {
     res.end();
     return;
@@ -587,16 +835,22 @@ async function streamLargeRawJsonArray(
   const SLICE_BATCH = 256;
   if (useGzip) {
     const gzip = zlib.createGzip({ level: 4 });
-    gzip.on("error", () => {});
+    gzip.on("error", () => {
+      if (!res.destroyed) res.destroy();
+    });
     const onResClose = () => {
       if (!gzip.destroyed) gzip.destroy();
     };
     res.on("close", onResClose);
     gzip.pipe(res);
 
+    let completed = true;
     try {
       for (let offset = 0; offset < rawItems.length; offset += SLICE_BATCH) {
-        if (res.destroyed || gzip.destroyed) break;
+        if (res.destroyed || gzip.destroyed) {
+          completed = false;
+          break;
+        }
         const end = Math.min(offset + SLICE_BATCH, rawItems.length);
         const prefix = offset === 0 ? "[" : ",";
         const isLast = end >= rawItems.length;
@@ -604,12 +858,24 @@ async function streamLargeRawJsonArray(
         const sliceStr =
           prefix + rawItems.slice(offset, end).join(",") + suffix;
         const ok = await writeBackpressured(gzip, sliceStr);
-        if (!ok) break;
+        if (!ok) {
+          completed = false;
+          break;
+        }
+      }
+      if (!completed) {
+        if (!res.destroyed) res.destroy();
+        return;
       }
       if (!res.destroyed && !gzip.destroyed) {
         await new Promise<void>((resolve) => {
-          res.once("finish", resolve);
-          res.once("close", resolve);
+          const onDone = () => {
+            res.off("finish", onDone);
+            res.off("close", onDone);
+            resolve();
+          };
+          res.once("finish", onDone);
+          res.once("close", onDone);
           gzip.end();
         });
       }
@@ -628,7 +894,10 @@ async function streamLargeRawJsonArray(
     const suffix = isLast ? (trailingJson ? `,${trailingJson}]` : "]") : "";
     const sliceStr = prefix + rawItems.slice(offset, end).join(",") + suffix;
     const ok = await writeBackpressured(res, sliceStr);
-    if (!ok) return;
+    if (!ok) {
+      if (!res.destroyed) res.destroy();
+      return;
+    }
   }
   if (!res.writableEnded) {
     res.end();
@@ -668,6 +937,7 @@ async function runReplicationWithReconnect(opts: {
     );
     try {
       await client.connect();
+      await ensureSlotCanResume(client, opts);
       backoffMs = 200;
       opts.onConnected();
       const resumeLsn = opts.store.getLastAppliedLsn();
@@ -691,13 +961,116 @@ async function runReplicationWithReconnect(opts: {
           opts.shapeManager.handleSchemaChange(evt);
         },
       });
-    } catch {
+    } catch (err) {
       opts.onDisconnected();
       if (opts.signal.aborted) break;
-      await new Promise((r) => setTimeout(r, backoffMs));
-      backoffMs = Math.min(backoffMs * 2, 10_000);
+      // During a rolling deploy the previous instance may still hold the replication
+      // slot ("replication slot ... is active", SQLSTATE 55006). It releases the slot
+      // as soon as it stops, so retry at a short fixed interval to take over quickly.
+      const slotBusy =
+        err instanceof Error &&
+        (err.message.includes("55006") || /slot .* is active/i.test(err.message));
+      const retryInMs = slotBusy ? 250 : backoffMs;
+      console.error(
+        JSON.stringify({
+          level: "warn",
+          msg: "replication stream failed, reconnecting",
+          error: err instanceof Error ? err.message : String(err),
+          retryInMs,
+        })
+      );
+      await sleepWithAbort(retryInMs, opts.signal);
+      if (!slotBusy) backoffMs = Math.min(backoffMs * 2, 10_000);
     } finally {
       await client.close().catch(() => {});
     }
   }
+}
+
+/**
+ * Makes sure the slot still holds every change after the store's last applied LSN.
+ * If it doesn't (lost, dropped or recreated slot), every shape is dropped so clients
+ * refetch, and replication continues from a fresh slot instead of going silently
+ * stale or retrying a dead slot forever.
+ */
+async function ensureSlotCanResume(
+  client: PostgresWireClient,
+  opts: {
+    slotName: string;
+    createSlotIfMissing: boolean;
+    store: ShapeLogStore;
+    shapeManager: ShapeManager;
+  }
+): Promise<void> {
+  const storedLsn = opts.store.getLastAppliedLsn();
+  const check = await checkReplicationSlot(client, opts.slotName, storedLsn);
+  const hasShapes = opts.store.listHandles().length > 0;
+
+  if (check.kind === "ok") {
+    if (storedLsn > 0n) return;
+    // Nothing applied yet, so record where the slot starts. Later checks compare
+    // against it and can spot a slot that was recreated while we were down.
+    const baseline = check.confirmedFlushLsn ?? 0n;
+    if (!hasShapes) {
+      if (baseline > 0n) opts.store.setLastAppliedLsn(baseline);
+      return;
+    }
+    // Shapes were stored before any position was recorded (snapshots only, or a
+    // store from an older version). Continuity can't be proven, so start over.
+    const dropped = opts.shapeManager.resetAllShapes(baseline);
+    opts.store.setLastAppliedLsn(baseline);
+    logSlotReset(
+      `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
+      dropped
+    );
+    return;
+  }
+
+  if (check.kind === "missing" && !opts.createSlotIfMissing) {
+    throw new Error(describeSlotCheck(check, opts.slotName));
+  }
+  // A missing slot with no stored shapes is a normal first start. Create the slot
+  // here so its starting point is recorded before any snapshot is persisted.
+  if (check.kind === "missing" && !hasShapes && storedLsn === 0n) {
+    opts.store.setLastAppliedLsn(
+      await recreateReplicationSlot(client, opts.slotName)
+    );
+    return;
+  }
+
+  // Fix the new stream position first, then reset. Snapshots that start after the
+  // reset are taken after the new slot exists; ones already in flight are retaken.
+  const consistentPoint =
+    check.kind === "gap"
+      ? check.confirmedFlushLsn
+      : await recreateReplicationSlot(client, opts.slotName);
+  const dropped = opts.shapeManager.resetAllShapes(consistentPoint);
+  opts.store.setLastAppliedLsn(consistentPoint);
+  logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
+}
+
+function logSlotReset(reason: string, droppedShapes: number): void {
+  console.error(
+    JSON.stringify({
+      level: "warn",
+      msg: "replication slot cannot resume stored shapes; dropped them so clients refetch",
+      reason,
+      droppedShapes,
+    })
+  );
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }

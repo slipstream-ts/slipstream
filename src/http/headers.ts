@@ -54,6 +54,23 @@ export function computeNextLiveCursor(
   return String(cursor);
 }
 
+const NON_PRINTABLE_ASCII = /[^\x20-\x7e]/;
+const NON_PRINTABLE_ASCII_GLOBAL = /[^\x20-\x7e]/g;
+
+/**
+ * Escapes every character outside printable ASCII in a JSON text as `\uXXXX`
+ * so that it can be sent as a header value (`node:http` and Web `Headers` throw
+ * on code points above U+00FF, and proxies/CDNs/HTTP/2 disagree on raw >0x7f bytes).
+ * `JSON.parse` on the client restores the original names.
+ */
+export function asciiSafeJson(json: string): string {
+  if (!NON_PRINTABLE_ASCII.test(json)) return json;
+  return json.replace(
+    NON_PRINTABLE_ASCII_GLOBAL,
+    (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")
+  );
+}
+
 export interface ShapeResponseHeaderOptions {
   handle: string;
   offset: string;
@@ -89,8 +106,9 @@ export function buildShapeResponseHeadersRecord(
   };
 
   if (!options.isLive && (options.schemaJson || options.schema)) {
-    headers[SHAPE_SCHEMA_HEADER] =
-      options.schemaJson ?? JSON.stringify(options.schema);
+    headers[SHAPE_SCHEMA_HEADER] = asciiSafeJson(
+      options.schemaJson ?? JSON.stringify(options.schema)
+    );
   }
 
   if (options.isSubset) {
