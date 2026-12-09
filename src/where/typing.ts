@@ -867,10 +867,14 @@ function arrayElemOfParts(
   return t === "enum" && enumType ? { type: t, enumType } : { type: t };
 }
 
+function isEmptyArrayConstructor(node: WhereAst): boolean {
+  return node.kind === "array" && node.elements.every(isEmptyArrayConstructor);
+}
+
 /** Element type of an array-valued node (`ARRAY[...]`, an array column or `::type[]`). */
 export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
   if (node.kind === "array") {
-    if (node.elements.length === 0) return UNKNOWN;
+    if (isEmptyArrayConstructor(node)) return UNKNOWN;
     let t: SqlType = "unknown";
     let collation: PgCollationInfo | undefined;
     for (const el of node.elements) {
@@ -1896,7 +1900,7 @@ export function findTypeProblems(
     }
   };
 
-  const visit = (node: WhereAst): void => {
+  const visit = (node: WhereAst, inArrayCast = false): void => {
     switch (node.kind) {
       case "binary": {
         const { op, left, right } = node;
@@ -2083,11 +2087,9 @@ export function findTypeProblems(
         if ((from === "json" || from === "jsonb") && to !== "text" && to !== "json" && to !== "jsonb") {
           report(`Casting a json/jsonb value to ${typeLabel(to)} is not supported in where clauses.`);
         }
-        // `ARRAY[]::int[]` is the one place Postgres accepts an empty ARRAY[].
-        if (node.isArray && node.expr.kind === "array" && node.expr.elements.length === 0) {
-          return;
-        }
-        visit(node.expr);
+        // `ARRAY[]::int[]` and `ARRAY[ARRAY[]]::int[]` propagate the array cast into nested
+        // array constructors in Postgres (transformTypeCast -> transformArrayExpr).
+        visit(node.expr, node.isArray);
         return;
       }
       case "is":
@@ -2110,13 +2112,13 @@ export function findTypeProblems(
         for (const el of node.elements) visit(el);
         return;
       case "array":
-        if (node.elements.length === 0) {
+        if (node.elements.length === 0 && !inArrayCast) {
           report(
             "An empty ARRAY[] needs a type cast (for example ARRAY[]::text[]), as Postgres requires."
           );
           return;
         }
-        for (const el of node.elements) visit(el);
+        for (const el of node.elements) visit(el, inArrayCast && el.kind === "array");
         return;
       default:
         return;

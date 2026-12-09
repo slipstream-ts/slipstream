@@ -692,7 +692,10 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
       "t = ANY('{a}'::text[])",
       "t = ANY((ds::text[]))",
       "j = ANY(ARRAY[]::jsonb[])",
+      "j = ANY(ARRAY[ARRAY[]]::jsonb[])",
       "i = ANY((ARRAY[])::int[])",
+      "i = ANY(ARRAY[ARRAY[]]::int[])",
+      "i = ANY(ARRAY[ARRAY[], ARRAY[]]::int[])",
     ]) {
       assert.deepEqual(problems(ok, { "1": "{1}" }), [], ok);
     }
@@ -709,9 +712,14 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
     assert.match(problems("d = ANY(ARRAY['2026-1-1'])")[0]!, /"= ANY" between date and an array of text/);
     assert.match(problems("j = ANY(coalesce(ARRAY['not json'], js))")[0]!, /"= ANY" between jsonb and an array of/);
     assert.equal(compileWhereClause("js = ARRAY['not json']").evaluate({ js: '{"{\\"k\\": 1}"}' }, rel), false);
-    // Uncast empty ARRAY[] is rejected as Postgres 42P18 rejects it.
+    // Uncast empty ARRAY[] is rejected as Postgres 42P18 rejects it (including nested ones
+    // without an outer array cast, or hidden inside a non-constructor expression).
     assert.match(problems("j = ANY(ARRAY[])")[0]!, /empty ARRAY\[\] needs a type cast/);
+    assert.match(problems("j = ANY(ARRAY[ARRAY[]])")[0]!, /empty ARRAY\[\] needs a type cast/);
+    assert.match(problems("i = ANY(ARRAY[coalesce(ARRAY[], ARRAY[1])]::int[])")[0]!, /empty ARRAY\[\] needs a type cast/);
     assert.match(problems("j = ANY(ARRAY[] || 'not json')")[0]!, /empty ARRAY\[\] needs a type cast/);
+    assert.equal(compileWhereClause("ARRAY[ARRAY[]]::int[] = '{}'::int[]").evaluate({}, rel), true);
+    assert.equal(compileWhereClause("(ARRAY[ARRAY[]]::int[])::text = '{}'").evaluate({}, rel), true);
     // Row constructors and arrays on the left side of ANY/ALL cannot be evaluated faithfully.
     assert.match(
       problems("(j, i) = ANY(ARRAY[(j2, 1)])")[0]!,
@@ -1087,6 +1095,7 @@ describe("Typed WHERE values against live Postgres", { skip: !pgOk }, () => {
     "'{{2026-1-1,2026-3-1},{2026-1-2,2026-1-3}}' @> ARRAY[d]",
     "d = ANY('{{2026-1-1,2026-3-1},{2026-1-2,2026-1-3}}')",
     "ARRAY[ARRAY[d], ARRAY[d]] && '{2026-3-1}'",
+    "j <> ALL(ARRAY[ARRAY[]]::jsonb[]) AND id <> ALL(ARRAY[ARRAY[]]::int[])",
   ];
 
   for (const where of CASES) {
