@@ -190,12 +190,18 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     const pkgJson = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")
     ) as {
-      exports?: Record<string, string>;
+      exports?: Record<string, string | { types?: string; default?: string }>;
       peerDependenciesMeta?: Record<string, { optional?: boolean }>;
     };
 
-    assert.equal(pkgJson.exports?.["./client"], "./src/client/index.ts");
-    assert.equal(pkgJson.exports?.["./react"], "./src/client/react.ts");
+    assert.deepEqual(pkgJson.exports?.["./client"], {
+      types: "./dist/client/index.d.ts",
+      default: "./dist/client/index.js",
+    });
+    assert.deepEqual(pkgJson.exports?.["./react"], {
+      types: "./dist/client/react.d.ts",
+      default: "./dist/client/react.js",
+    });
     assert.equal(pkgJson.peerDependenciesMeta?.react?.optional, true);
 
     const entryFiles = [

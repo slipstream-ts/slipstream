@@ -1,15 +1,34 @@
 {
-  "name": "electric-ts",
+  "name": "@wattsbros/electric",
   "version": "0.1.0",
-  "description": "Zero-dependency Node.js TypeScript re-implementation of the ElectricSQL v1 Postgres-to-Shape sync engine",
+  "description": "Node.js TypeScript re-implementation of the ElectricSQL v1 Postgres-to-Shape & Live SQL sync engine",
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./client": "./src/client/index.ts",
-    "./react": "./src/client/react.ts",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./react": {
+      "types": "./dist/client/react.d.ts",
+      "default": "./dist/client/react.js"
+    },
     "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WattsBros/electric-ts.git"
   },
   "peerDependencies": {
     "react": ">=18.0.0"
@@ -20,13 +39,19 @@
     }
   },
   "bin": {
-    "electric-ts": "./src/cli.ts"
+    "electric": "./dist/cli.js",
+    "electric-ts": "./dist/cli.js"
   },
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
     "start": "node src/cli.ts",
+    "build": "node scripts/build-packages.ts",
+    "build:server": "node scripts/build-packages.ts --server",
+    "build:client": "node scripts/build-packages.ts --client",
+    "prepack": "node scripts/build-packages.ts --server",
+    "rename-packages": "node scripts/rename-packages.ts",
     "deploy": "node scripts/deploy.ts",
     "deploy:railway": "node scripts/deploy.ts railway",
     "deploy:fly": "node scripts/deploy.ts fly",

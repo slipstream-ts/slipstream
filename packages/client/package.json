@@ -1,0 +1,57 @@
+{
+  "name": "@wattsbros/electric-client",
+  "version": "0.1.0",
+  "description": "Zero-dependency universal browser, edge, and React 18/19 client SDK for Postgres Shape & Live SQL sync",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/client/index.js",
+  "types": "./dist/client/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./react": {
+      "types": "./dist/client/react.d.ts",
+      "default": "./dist/client/react.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WattsBros/electric-ts.git",
+    "directory": "packages/client"
+  },
+  "keywords": [
+    "electric",
+    "electricsql",
+    "postgres",
+    "sync",
+    "live-query",
+    "realtime",
+    "react"
+  ],
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "build": "node ../../scripts/build-packages.ts --client",
+    "prepack": "node ../../scripts/build-packages.ts --client"
+  },
+  "license": "Apache-2.0"
+}
