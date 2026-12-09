@@ -35,6 +35,7 @@ import type {
   SelectStmt,
   TypeCast,
 } from "libpg-query";
+import { JSON_NULL } from "../pg/oids.ts";
 import type { RelationInfo, RowData } from "../types.ts";
 import {
   decodeAConst,
@@ -117,17 +118,27 @@ export function hashLiveRowKeyShort(s: string): string {
   );
 }
 
-function normalizeOutputValue(val: unknown): unknown {
+function normalizeOutputValue(
+  val: unknown,
+  isScalarJsonCol = false,
+  forWire = false
+): unknown {
   if (val === null || val === undefined) return null;
+  if (val === JSON_NULL) {
+    return forWire && isScalarJsonCol ? "null" : null;
+  }
+  if (forWire && isScalarJsonCol && typeof val === "string") {
+    return JSON.stringify(val);
+  }
   if (val instanceof SqlRowTuple) {
-    return val.elements.map(normalizeOutputValue);
+    return val.elements.map((el) => normalizeOutputValue(el, false, false));
   }
   if (typeof val === "bigint") {
     const asNum = Number(val);
     return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
   }
   if (Array.isArray(val)) {
-    return val.map(normalizeOutputValue);
+    return val.map((el) => normalizeOutputValue(el, false, false));
   }
   return val;
 }
@@ -200,7 +211,7 @@ export function tryCompileStatelessLinearQuery(options: {
     tableAlias: aliasName,
     name: colAliases?.[idx] ?? c.name,
     index: idx,
-    typeName: c.typeName,
+    typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
   }));
   const layout = new RowLayout(slots);
 
@@ -349,9 +360,10 @@ export function tryCompileStatelessLinearQuery(options: {
           item.directSlotIndex !== undefined
             ? tuple[item.directSlotIndex]
             : evalSqlExpr(item.expr, tuple, evalCtx);
-        const normVal = normalizeOutputValue(rawVal);
-        outTuple[i] = normVal;
-        outRow[item.name] = normVal;
+        const isScalarJson =
+          item.typeName === "json" || item.typeName === "jsonb";
+        outTuple[i] = normalizeOutputValue(rawVal, false, false);
+        outRow[item.name] = normalizeOutputValue(rawVal, isScalarJson, true);
       }
 
       return {
@@ -403,8 +415,15 @@ function inferSimpleExprType(node: Node, layout: RowLayout): string {
     if (idx !== null) return layout.slots[idx]?.typeName ?? "text";
   }
   if ("TypeCast" in node && node.TypeCast?.typeName?.names) {
+    if (
+      node.TypeCast.typeName.arrayBounds &&
+      node.TypeCast.typeName.arrayBounds.length > 0
+    ) {
+      const elem = extractQualifiedNameLast(node.TypeCast.typeName.names);
+      return elem ? `${elem.toLowerCase()}[]` : "text[]";
+    }
     const last = extractQualifiedNameLast(node.TypeCast.typeName.names);
-    if (last) return last;
+    if (last) return last.toLowerCase();
   }
   if ("BoolExpr" in node || "NullTest" in node || "BooleanTest" in node) {
     return "bool";
