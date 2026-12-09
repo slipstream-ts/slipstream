@@ -117,6 +117,19 @@ describe("node:http direct dispatch (PR #10 review)", () => {
           headers.append("set-cookie", "b=2; Path=/");
           return new Response("denied", { status: 403, headers });
         }
+        if (url.searchParams.get("deny") === "sse") {
+          const enc = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(enc.encode("data: custom-event\n\n"));
+              // Leave stream open until client disconnects!
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream; charset=utf-8" },
+          });
+        }
         return null;
       },
       snapshotProvider: {
@@ -301,5 +314,20 @@ describe("node:http direct dispatch (PR #10 review)", () => {
     });
     assert.equal(res.status, 413);
     assert.deepEqual(await res.json(), { error: "Payload too large" });
+  });
+
+  it("streams open text/event-stream responses returned by authorizeRequest without buffering", async () => {
+    const ac = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${port}/v1/shape?table=todos&offset=-1&deny=sse`, {
+      signal: ac.signal,
+    });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /text\/event-stream/);
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    assert.match(new TextDecoder().decode(first.value), /data: custom-event/);
+    ac.abort();
+    reader.releaseLock();
   });
 });

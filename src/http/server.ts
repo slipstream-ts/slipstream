@@ -482,7 +482,7 @@ export async function startElectricServer(
 
       switch (plan.body.kind) {
         case "web-response": {
-          await sendCustomWebResponse(res, plan.body.response);
+          await sendCustomWebResponse(res, plan.body.response, getSignal);
           return;
         }
         case "empty": {
@@ -740,7 +740,8 @@ function parseRequestTarget(
 
 async function sendCustomWebResponse(
   res: http.ServerResponse,
-  webRes: Response
+  webRes: Response,
+  getSignal: () => AbortSignal
 ): Promise<void> {
   res.statusCode = webRes.status;
   // `Headers.forEach` yields each `Set-Cookie` separately and `setHeader` replaces,
@@ -755,6 +756,33 @@ async function sendCustomWebResponse(
   }
   if (!webRes.body) {
     res.end();
+    return;
+  }
+  const contentType = (webRes.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.includes("text/event-stream")) {
+    const sig = getSignal();
+    res.flushHeaders();
+    const reader = webRes.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (res.destroyed || sig.aborted) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        const ok = await writeBackpressured(res, value);
+        if (!ok) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (!res.writableEnded) {
+      res.end();
+    }
     return;
   }
   const buf = Buffer.from(await webRes.arrayBuffer());
@@ -794,7 +822,7 @@ async function sendBufferedText(
 
 async function writeBackpressured(
   writable: import("node:stream").Writable,
-  chunk: string
+  chunk: string | Uint8Array
 ): Promise<boolean> {
   if (writable.destroyed || writable.writableEnded) return false;
   if (writable.write(chunk)) return true;
