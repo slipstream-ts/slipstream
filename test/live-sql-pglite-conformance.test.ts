@@ -1056,4 +1056,55 @@ describe("Live SQL IVM vs Real Postgres (PGlite): electric-circuits conformance 
       await h.close();
     }
   });
+
+  it("matches Postgres on equivalent timestamptz instants across timezone offsets, microsecond precision, window peer groups, and ::text casts", async () => {
+    const h = await PgliteIvmOracleHarness.create();
+    try {
+      await h.setupSchema(`
+        CREATE TABLE ts_events (
+          id int PRIMARY KEY,
+          occurred_at timestamptz NOT NULL,
+          raw_label text NOT NULL
+        );
+        INSERT INTO ts_events VALUES
+          (1, '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00'),
+          (2, '2026-01-01 00:00:01+00', '2025-12-31 19:00:00-05'),
+          (3, '2026-01-01 00:00:02+00', '2026-01-01 00:00:00+00');
+      `);
+
+      await h.subscribe(
+        `SELECT
+           '2026-01-01 00:00:00+00'::timestamptz = '2025-12-31 19:00:00-05'::timestamptz AS tz_eq,
+           '2026-01-01 00:00:00+00'::text = '2025-12-31 19:00:00-05'::text AS txt_eq,
+           '2026-01-01 00:00:00.000100+00'::timestamptz < '2026-01-01 00:00:00.000200+00'::timestamptz AS micro_lt`,
+        { label: "timestamptz_vs_text_scalars" }
+      );
+
+      await h.subscribe(
+        `SELECT id
+         FROM ts_events
+         WHERE occurred_at = '2025-12-31 19:00:00-05'
+         ORDER BY id ASC`,
+        { label: "timestamptz_col_cross_tz_predicate", ordered: true }
+      );
+
+      await h.subscribe(
+        `SELECT label, RANK() OVER (ORDER BY ts ASC) AS rnk
+         FROM (
+           VALUES
+             ('utc', '2026-01-01 00:00:00+00'::timestamptz),
+             ('est', '2025-12-31 19:00:00-05'::timestamptz),
+             ('later_micro', '2026-01-01 00:00:00.000100+00'::timestamptz)
+         ) AS v(label, ts)
+         ORDER BY rnk ASC, label ASC`,
+        { label: "timestamptz_window_peers", ordered: true }
+      );
+
+      await h.mutateAndVerify(
+        `INSERT INTO ts_events VALUES (4, '2025-12-31 19:00:00-05', 'inserted_est')`
+      );
+    } finally {
+      await h.close();
+    }
+  });
 });

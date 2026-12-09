@@ -358,19 +358,15 @@ export class LiveQueryStream<T extends RowData = RowData> {
         const res = await fetchFn(reqUrl, init);
 
         const nextHandle = res.headers.get(SHAPE_HANDLE_HEADER);
-        if (nextHandle) {
-          this.currentHandle = nextHandle;
-        }
         const nextCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
-        if (nextCursor) {
-          this.currentCursor = nextCursor;
-        }
         const respSchema = res.headers.get(SHAPE_SCHEMA_HEADER);
-        if (respSchema) {
-          this.currentSchema = JSON.parse(respSchema) as ShapeSchema;
-        }
 
         if (res.status === 409) {
+          if (nextHandle) this.currentHandle = nextHandle;
+          if (nextCursor) this.currentCursor = nextCursor;
+          if (respSchema) {
+            this.currentSchema = JSON.parse(respSchema) as ShapeSchema;
+          }
           this.rowsByKey.clear();
           this.currentOffset = "-1";
           this.upToDate = false;
@@ -390,17 +386,41 @@ export class LiveQueryStream<T extends RowData = RowData> {
         backoffMs = 100;
 
         if (useSse && res.body) {
+          if (nextHandle) this.currentHandle = nextHandle;
+          if (nextCursor) this.currentCursor = nextCursor;
+          if (respSchema) {
+            this.currentSchema = JSON.parse(respSchema) as ShapeSchema;
+          }
           await this.consumeSseBody(res.body);
           continue;
         }
 
+        const rawPayload: unknown = await res.json();
+        if (!Array.isArray(rawPayload)) {
+          throw new Error("Invalid LiveQuery response payload: expected JSON array");
+        }
+        const parsedSchema = respSchema
+          ? (JSON.parse(respSchema) as ShapeSchema)
+          : undefined;
+        if (parsedSchema) {
+          this.currentSchema = parsedSchema;
+        }
+        const messages = this.deserializeMessages(
+          rawPayload as ShapeLogMessage[]
+        );
+
+        // Commit handle/cursor/offset only after decoding the full JSON response body
+        if (nextHandle) {
+          this.currentHandle = nextHandle;
+        }
+        if (nextCursor) {
+          this.currentCursor = nextCursor;
+        }
         const nextOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
         if (nextOffset) {
           this.currentOffset = nextOffset;
         }
 
-        const rawMessages = (await res.json()) as ShapeLogMessage[];
-        const messages = this.deserializeMessages(rawMessages);
         const headerUpToDate = res.headers.has(CHUNK_UP_TO_DATE_HEADER);
         const reset = this.applyMessages(messages);
         if (!reset && headerUpToDate && !this.upToDate) {

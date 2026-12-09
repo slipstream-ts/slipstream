@@ -54,6 +54,7 @@ import {
   isWindowFuncCall,
   RowLayout,
   SqlRowTuple,
+  SqlTimestamp,
   type ColumnSlot,
   type EvalContext,
   type TupleValues,
@@ -127,6 +128,9 @@ function normalizeOutputValue(
   if (val === JSON_NULL) {
     return forWire && isScalarJsonCol ? "null" : null;
   }
+  if (val instanceof SqlTimestamp) {
+    return forWire && isScalarJsonCol ? JSON.stringify(val.raw) : val.raw;
+  }
   if (forWire && isScalarJsonCol && typeof val === "string") {
     return JSON.stringify(val);
   }
@@ -139,6 +143,17 @@ function normalizeOutputValue(
   }
   if (Array.isArray(val)) {
     return val.map((el) => normalizeOutputValue(el, false, false));
+  }
+  if (typeof val === "object" && !(val instanceof Date)) {
+    const rec = val as Record<string, unknown>;
+    let mutated = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const norm = normalizeOutputValue(v, false, false);
+      if (norm !== v) mutated = true;
+      out[k] = norm;
+    }
+    return mutated ? out : val;
   }
   return val;
 }
