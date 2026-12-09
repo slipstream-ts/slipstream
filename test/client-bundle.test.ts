@@ -295,6 +295,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       snapshotProvider,
       sseTimeoutMs: 1_500,
       livePollTimeoutMs: 1_500,
+      authorizeRequest: () => null,
       authorizeQuery: ({ request }) => {
         const auth = request.headers.get("authorization");
         if (auth !== "Bearer dynamic-client-jwt") {
@@ -1212,6 +1213,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       store,
       sseTimeoutMs: 1_500,
       livePollTimeoutMs: 1_500,
+      authorizeRequest: () => null,
       authorizeQuery: ({ request }) => {
         queryRequests++;
         const auth = request.headers.get("authorization");
