@@ -362,4 +362,14 @@ describe("node:http direct dispatch (PR #10 review)", () => {
     const body = (await res.json()) as { data: unknown[] };
     assert.equal(body.data.length, 1);
   });
+
+  it("strips a leading UTF-8 BOM on POST JSON bodies just like Web Request.text()", async () => {
+    const bomJson = Buffer.from([0xef, 0xbb, 0xbf, 0x7b, 0x7d]); // UTF-8 BOM + "{}"
+    const res = await fetch(`http://127.0.0.1:${port}/v1/shape?table=todos`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: bomJson,
+    });
+    assert.equal(res.status, 200);
+  });
 });
