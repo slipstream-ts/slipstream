@@ -926,8 +926,10 @@ function castScalarType(val: unknown, baseType: string): unknown {
     }
     case "json":
     case "jsonb": {
+      if (val === JSON_NULL) return JSON_NULL;
       if (typeof val === "string") {
-        return JSON.parse(val);
+        const parsed: unknown = JSON.parse(val);
+        return parsed === null ? JSON_NULL : parsed;
       }
       return val;
     }
@@ -2307,6 +2309,9 @@ const FRAMEOPTION_START_OFFSET_PRECEDING = 0x00800;
 const FRAMEOPTION_END_OFFSET_PRECEDING = 0x01000;
 const FRAMEOPTION_START_OFFSET_FOLLOWING = 0x02000;
 const FRAMEOPTION_END_OFFSET_FOLLOWING = 0x04000;
+const FRAMEOPTION_EXCLUDE_CURRENT_ROW = 0x08000;
+const FRAMEOPTION_EXCLUDE_GROUP = 0x10000;
+const FRAMEOPTION_EXCLUDE_TIES = 0x20000;
 
 /**
  * Evaluates a PostgreSQL window function (`fc` with `WindowDef`) across an ordered
@@ -2460,21 +2465,43 @@ export function evaluateWindowCallForPartition(
     const clampedStart = Math.max(0, fStart);
     const clampedEnd = Math.min(n - 1, fEnd);
 
-    if (clampedStart > clampedEnd) {
+    const excludeCurrent = (frameOpts & FRAMEOPTION_EXCLUDE_CURRENT_ROW) !== 0;
+    const excludeGroup = (frameOpts & FRAMEOPTION_EXCLUDE_GROUP) !== 0;
+    const excludeTies = (frameOpts & FRAMEOPTION_EXCLUDE_TIES) !== 0;
+
+    const includedIndices: number[] = [];
+    if (clampedStart <= clampedEnd) {
+      const pStart = peerStart[i]!;
+      const pEnd = peerEnd[i]!;
+      for (let k = clampedStart; k <= clampedEnd; k++) {
+        if (excludeCurrent && k === i) continue;
+        if (excludeGroup && k >= pStart && k <= pEnd) continue;
+        if (excludeTies && k >= pStart && k <= pEnd && k !== i) continue;
+        includedIndices.push(k);
+      }
+    }
+
+    const strippedFc: FuncCall = { ...fc, over: undefined };
+
+    if (includedIndices.length === 0) {
       if (fnName === "first_value" || fnName === "last_value" || fnName === "nth_value") {
         out[i] = null;
       } else {
-        out[i] = evaluateAggregateCall(fc, [], ctx);
+        out[i] = evaluateAggregateCall(strippedFc, [], ctx);
       }
       continue;
     }
 
     if (fnName === "first_value") {
-      out[i] = evalSqlExpr(args[0], orderedTuples[clampedStart]!, ctx);
+      out[i] = evalSqlExpr(args[0], orderedTuples[includedIndices[0]!]!, ctx);
       continue;
     }
     if (fnName === "last_value") {
-      out[i] = evalSqlExpr(args[0], orderedTuples[clampedEnd]!, ctx);
+      out[i] = evalSqlExpr(
+        args[0],
+        orderedTuples[includedIndices[includedIndices.length - 1]!]!,
+        ctx
+      );
       continue;
     }
     if (fnName === "nth_value") {
@@ -2482,21 +2509,18 @@ export function evaluateWindowCallForPartition(
       if (nth < 1) {
         throw new LiveSqlValidationError("argument of nth_value must be greater than zero");
       }
-      const idx = clampedStart + nth - 1;
       out[i] =
-        idx <= clampedEnd
-          ? evalSqlExpr(args[0], orderedTuples[idx]!, ctx)
+        nth <= includedIndices.length
+          ? evalSqlExpr(args[0], orderedTuples[includedIndices[nth - 1]!]!, ctx)
           : null;
       continue;
     }
 
     // Windowed Aggregate (`SUM(...) OVER (...)`, `COUNT(...) OVER (...)`, etc.)
-    const frameEntries: WeightedRowEntry[] = [];
-    for (let k = clampedStart; k <= clampedEnd; k++) {
-      frameEntries.push({ tuple: orderedTuples[k]!, multiplicity: 1 });
-    }
-    // Evaluate aggregate without `over` flag
-    const strippedFc: FuncCall = { ...fc, over: undefined };
+    const frameEntries: WeightedRowEntry[] = includedIndices.map((idx) => ({
+      tuple: orderedTuples[idx]!,
+      multiplicity: 1,
+    }));
     out[i] = evaluateAggregateCall(strippedFc, frameEntries, ctx);
   }
 

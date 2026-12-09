@@ -86,6 +86,7 @@ export interface ElectricServerConfig {
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
   maxActiveQueries?: number;
+  maxQueryWorkBudget?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
@@ -109,6 +110,7 @@ export interface ElectricServerConfig {
   maxSnapshotWalBufferBytes?: number;
   maxTotalSnapshotWalBufferBytes?: number;
   snapshotWalSpillThresholdBytes?: number;
+  maxConcurrentSnapshots?: number;
   auth?: ElectricAuthConfig;
   authFile?: string;
   corsOrigin?: string | readonly string[];
@@ -276,6 +278,8 @@ export async function startElectricServer(
     maxSnapshotWalBufferBytes: config.maxSnapshotWalBufferBytes,
     maxTotalSnapshotWalBufferBytes: config.maxTotalSnapshotWalBufferBytes,
     snapshotWalSpillThresholdBytes: config.snapshotWalSpillThresholdBytes,
+    maxConcurrentSnapshots: config.maxConcurrentSnapshots,
+    maxQueryWorkBudget: config.maxQueryWorkBudget,
     chunkBytesThreshold,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });

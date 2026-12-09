@@ -1995,4 +1995,149 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       await admin.close().catch(() => {});
     }
   });
+
+  it("caps concurrent pending snapshots with HTTP 503, routes WAL only to matching table buffers, and detaches overflowed buffers immediately", async () => {
+    const otherRel: RelationInfo = {
+      oid: 9699,
+      schema: "public",
+      table: "other_events",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "payload", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+
+    const releaseCallbacks: Array<() => void> = [];
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        if (t === "readings") return readingsRel;
+        if (t === "other_events") return otherRel;
+        return null;
+      },
+      async queryTableSnapshot(def) {
+        await new Promise<void>((resolve) => {
+          releaseCallbacks.push(resolve);
+        });
+        return {
+          relation: def.table === "other_events" ? otherRel : readingsRel,
+          lsn: 10n,
+          rows: [],
+        };
+      },
+    };
+
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider,
+      maxConcurrentSnapshots: 2,
+      maxSnapshotWalBufferBytes: 1500,
+    });
+    const handler = createLiveQueryHttpHandler({ liveQueryManager: manager });
+
+    try {
+      // Launch 2 distinct pending snapshots (`sensor_id = 1` and `sensor_id = 2`)
+      const req1 = handler(
+        new Request(
+          "http://localhost/v1/query?sql=" +
+            encodeURIComponent("SELECT id FROM readings WHERE sensor_id = 1") +
+            "&format=rows"
+        )
+      );
+      const req2 = handler(
+        new Request(
+          "http://localhost/v1/query?sql=" +
+            encodeURIComponent("SELECT id FROM readings WHERE sensor_id = 2") +
+            "&format=rows"
+        )
+      );
+
+      // Wait until both snapshot queries are parked in flight
+      while (releaseCallbacks.length < 2) {
+        await new Promise<void>((r) => setTimeout(r, 5));
+      }
+      assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 2);
+
+      // Deduplicated request for an ALREADY in-flight query key (`sensor_id = 1`) coalesces without hitting 503
+      const req1Dup = handler(
+        new Request(
+          "http://localhost/v1/query?sql=" +
+            encodeURIComponent("SELECT id FROM readings WHERE sensor_id = 1") +
+            "&format=rows"
+        )
+      );
+
+      // 3rd distinct concurrent snapshot (`sensor_id = 3`) is rejected immediately with 503 Retry-After: 1
+      const res3 = await handler(
+        new Request(
+          "http://localhost/v1/query?sql=" +
+            encodeURIComponent("SELECT id FROM readings WHERE sensor_id = 3") +
+            "&format=rows"
+        )
+      );
+      assert.equal(res3.status, 503);
+      assert.equal(res3.headers.get("retry-after"), "1");
+      assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 2);
+
+      // Unrelated table WAL commits (`other_events`) buffer 0 bytes and do NOT overflow `readings` buffers
+      for (let i = 1; i <= 20; i++) {
+        await manager.applyTransaction({
+          xid: 100 + i,
+          lsn: BigInt(100 + i),
+          commitTimestampUs: 1000n,
+          changes: [
+            {
+              kind: "insert",
+              relation: otherRel,
+              newRow: { id: i, payload: "x".repeat(400) },
+            },
+          ],
+        });
+      }
+      assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 2);
+      assert.equal(manager.getInFlightWalBufferStats().totalBufferedBytes, 0);
+
+      // Overflowing buffer #1 (`sensor_id = 1`) detaches it from `inFlightWalBuffers` IMMEDIATELY
+      // even BEFORE its stalled snapshot Promise resolves!
+      await manager.applyTransaction({
+        xid: 500,
+        lsn: 500n,
+        commitTimestampUs: 2000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: readingsRel,
+            newRow: {
+              id: 99,
+              sensor_id: 1,
+              score: 10,
+              big_seq: "1",
+              label: "y".repeat(2000),
+              active: true,
+            },
+          },
+        ],
+      });
+      assert.equal(
+        manager.getInFlightWalBufferStats().activeBuffers,
+        1,
+        "Overflowed buffer must unregister immediately before snapshot I/O settles"
+      );
+
+      // Release both parked snapshots: #1 (and its duplicate) return 503, #2 succeeds with 200 and LSN 500!
+      while (releaseCallbacks.length > 0) {
+        releaseCallbacks.shift()!();
+      }
+      const [res1, res1Dup, res2] = await Promise.all([req1, req1Dup, req2]);
+      assert.equal(res1.status, 503);
+      assert.equal(res1Dup.status, 503);
+      assert.equal(res2.status, 200);
+      assert.equal(manager.getInFlightWalBufferStats().activeBuffers, 0);
+    } finally {
+      while (releaseCallbacks.length > 0) {
+        releaseCallbacks.shift()!();
+      }
+      manager.close();
+    }
+  });
 });

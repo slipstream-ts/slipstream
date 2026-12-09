@@ -10,6 +10,7 @@ import {
   type CommonTableExpr,
   type Node,
   type ParseResult,
+  type RangeVar,
   type ResTarget,
   type SelectStmt,
 } from "libpg-query";
@@ -92,6 +93,7 @@ export interface ParsedLiveSelect {
   readonly sql: string;
   readonly stmt: SelectStmt;
   readonly baseTables: QualifiedTable[];
+  readonly physicalRangeVars: readonly RangeVar[];
 }
 
 /**
@@ -148,12 +150,20 @@ export function parseLiveSelectSync(
 
   const selectStmt = rootNode.SelectStmt;
   const tableMap = new Map<string, QualifiedTable>();
-  validateAndCollectSelect(selectStmt, new Set<string>(), defaultSchema, tableMap);
+  const physicalRangeVars: RangeVar[] = [];
+  validateAndCollectSelect(
+    selectStmt,
+    new Set<string>(),
+    defaultSchema,
+    tableMap,
+    physicalRangeVars
+  );
 
   return {
     sql: trimmed,
     stmt: selectStmt,
     baseTables: [...tableMap.values()],
+    physicalRangeVars,
   };
 }
 
@@ -169,7 +179,8 @@ function validateAndCollectSelect(
   stmt: SelectStmt,
   visibleCtes: ReadonlySet<string>,
   defaultSchema: string,
-  tableMap: Map<string, QualifiedTable>
+  tableMap: Map<string, QualifiedTable>,
+  physicalRangeVars: RangeVar[]
 ): void {
   if (stmt.intoClause) {
     throw new LiveSqlValidationError("SELECT INTO is not allowed in live queries");
@@ -203,7 +214,8 @@ function validateAndCollectSelect(
         cte.ctequery.SelectStmt,
         nextCtes,
         defaultSchema,
-        tableMap
+        tableMap,
+        physicalRangeVars
       );
       if (cteName) {
         nextCtes.add(cteName.toLowerCase());
@@ -213,21 +225,21 @@ function validateAndCollectSelect(
 
   if (stmt.op && stmt.op !== "SETOP_NONE") {
     if (stmt.larg) {
-      validateAndCollectSelect(stmt.larg, nextCtes, defaultSchema, tableMap);
+      validateAndCollectSelect(stmt.larg, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
     if (stmt.rarg) {
-      validateAndCollectSelect(stmt.rarg, nextCtes, defaultSchema, tableMap);
+      validateAndCollectSelect(stmt.rarg, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
     if (stmt.sortClause) {
       for (const s of stmt.sortClause) {
-        walkExprNode(s, nextCtes, defaultSchema, tableMap);
+        walkExprNode(s, nextCtes, defaultSchema, tableMap, physicalRangeVars);
       }
     }
     if (stmt.limitCount) {
-      walkExprNode(stmt.limitCount, nextCtes, defaultSchema, tableMap);
+      walkExprNode(stmt.limitCount, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
     if (stmt.limitOffset) {
-      walkExprNode(stmt.limitOffset, nextCtes, defaultSchema, tableMap);
+      walkExprNode(stmt.limitOffset, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
     return;
   }
@@ -241,56 +253,56 @@ function validateAndCollectSelect(
 
   if (stmt.fromClause) {
     for (const fromItem of stmt.fromClause) {
-      collectFromItem(fromItem, nextCtes, defaultSchema, tableMap);
+      collectFromItem(fromItem, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
   }
 
   if (stmt.valuesLists) {
     for (const row of stmt.valuesLists) {
       if (Array.isArray(row)) {
-        for (const cell of row) walkExprNode(cell, nextCtes, defaultSchema, tableMap);
+        for (const cell of row) walkExprNode(cell, nextCtes, defaultSchema, tableMap, physicalRangeVars);
       } else {
-        walkExprNode(row as Node, nextCtes, defaultSchema, tableMap);
+        walkExprNode(row as Node, nextCtes, defaultSchema, tableMap, physicalRangeVars);
       }
     }
   }
 
   if (stmt.targetList) {
     for (const t of stmt.targetList) {
-      walkExprNode(t, nextCtes, defaultSchema, tableMap);
+      walkExprNode(t, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
   }
   if (stmt.distinctClause) {
     for (const d of stmt.distinctClause) {
-      walkExprNode(d, nextCtes, defaultSchema, tableMap);
+      walkExprNode(d, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
   }
   if (stmt.whereClause) {
-    walkExprNode(stmt.whereClause, nextCtes, defaultSchema, tableMap);
+    walkExprNode(stmt.whereClause, nextCtes, defaultSchema, tableMap, physicalRangeVars);
   }
   if (stmt.groupClause) {
     for (const g of stmt.groupClause) {
-      walkExprNode(g, nextCtes, defaultSchema, tableMap);
+      walkExprNode(g, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
   }
   if (stmt.havingClause) {
-    walkExprNode(stmt.havingClause, nextCtes, defaultSchema, tableMap);
+    walkExprNode(stmt.havingClause, nextCtes, defaultSchema, tableMap, physicalRangeVars);
   }
   if (stmt.windowClause) {
     for (const w of stmt.windowClause) {
-      walkExprNode(w, nextCtes, defaultSchema, tableMap);
+      walkExprNode(w, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
   }
   if (stmt.sortClause) {
     for (const s of stmt.sortClause) {
-      walkExprNode(s, nextCtes, defaultSchema, tableMap);
+      walkExprNode(s, nextCtes, defaultSchema, tableMap, physicalRangeVars);
     }
   }
   if (stmt.limitCount) {
-    walkExprNode(stmt.limitCount, nextCtes, defaultSchema, tableMap);
+    walkExprNode(stmt.limitCount, nextCtes, defaultSchema, tableMap, physicalRangeVars);
   }
   if (stmt.limitOffset) {
-    walkExprNode(stmt.limitOffset, nextCtes, defaultSchema, tableMap);
+    walkExprNode(stmt.limitOffset, nextCtes, defaultSchema, tableMap, physicalRangeVars);
   }
 }
 
@@ -298,7 +310,8 @@ function collectFromItem(
   node: Node,
   visibleCtes: ReadonlySet<string>,
   defaultSchema: string,
-  tableMap: Map<string, QualifiedTable>
+  tableMap: Map<string, QualifiedTable>,
+  physicalRangeVars: RangeVar[]
 ): void {
   if ("RangeVar" in node && node.RangeVar) {
     const rv = node.RangeVar;
@@ -306,6 +319,7 @@ function collectFromItem(
     if (!rv.schemaname && visibleCtes.has(relname.toLowerCase())) {
       return;
     }
+    physicalRangeVars.push(rv);
     const schema = rv.schemaname || defaultSchema;
     const key = `${schema}.${relname}`;
     if (!tableMap.has(key)) {
@@ -316,9 +330,9 @@ function collectFromItem(
 
   if ("JoinExpr" in node && node.JoinExpr) {
     const j = node.JoinExpr;
-    if (j.larg) collectFromItem(j.larg, visibleCtes, defaultSchema, tableMap);
-    if (j.rarg) collectFromItem(j.rarg, visibleCtes, defaultSchema, tableMap);
-    if (j.quals) walkExprNode(j.quals, visibleCtes, defaultSchema, tableMap);
+    if (j.larg) collectFromItem(j.larg, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+    if (j.rarg) collectFromItem(j.rarg, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+    if (j.quals) walkExprNode(j.quals, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
     return;
   }
 
@@ -329,7 +343,8 @@ function collectFromItem(
         sub.SelectStmt,
         visibleCtes,
         defaultSchema,
-        tableMap
+        tableMap,
+        physicalRangeVars
       );
     }
     return;
@@ -339,7 +354,7 @@ function collectFromItem(
     const rf = node.RangeFunction;
     if (rf.functions) {
       for (const fnItem of rf.functions) {
-        walkExprNode(fnItem, visibleCtes, defaultSchema, tableMap);
+        walkExprNode(fnItem, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
       }
     }
     return;
@@ -356,12 +371,13 @@ function walkExprNode(
   node: unknown,
   visibleCtes: ReadonlySet<string>,
   defaultSchema: string,
-  tableMap: Map<string, QualifiedTable>
+  tableMap: Map<string, QualifiedTable>,
+  physicalRangeVars: RangeVar[]
 ): void {
   if (!node || typeof node !== "object") return;
   if (Array.isArray(node)) {
     for (const item of node) {
-      walkExprNode(item, visibleCtes, defaultSchema, tableMap);
+      walkExprNode(item, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
     }
     return;
   }
@@ -412,14 +428,15 @@ function walkExprNode(
   if ("SubLink" in rec && rec.SubLink) {
     const sl = rec.SubLink as { testexpr?: Node; subselect?: Node };
     if (sl.testexpr) {
-      walkExprNode(sl.testexpr, visibleCtes, defaultSchema, tableMap);
+      walkExprNode(sl.testexpr, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
     }
     if (sl.subselect && "SelectStmt" in sl.subselect && sl.subselect.SelectStmt) {
       validateAndCollectSelect(
         sl.subselect.SelectStmt,
         visibleCtes,
         defaultSchema,
-        tableMap
+        tableMap,
+        physicalRangeVars
       );
     }
     return;
@@ -427,7 +444,7 @@ function walkExprNode(
 
   for (const val of Object.values(rec)) {
     if (val && typeof val === "object") {
-      walkExprNode(val, visibleCtes, defaultSchema, tableMap);
+      walkExprNode(val, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
     }
   }
 }

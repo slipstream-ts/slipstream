@@ -381,6 +381,7 @@ export class LiveQueryInstance {
   public readonly defaultSchema: string;
   public readonly baseTables: readonly QualifiedTable[];
   public readonly chunkBytesThreshold?: number;
+  public readonly maxQueryWorkBudget?: number;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private nextAutoCompactAt = 0;
@@ -436,6 +437,7 @@ export class LiveQueryInstance {
     chunkBytesThreshold?: number;
     autoCompactThreshold?: number;
     autoCompactKeepTail?: number;
+    maxQueryWorkBudget?: number;
   }) {
     this.handle = options.handle;
     this.queryKey = options.queryKey;
@@ -462,6 +464,7 @@ export class LiveQueryInstance {
         Math.max(1, Math.floor(this.autoCompactThreshold / 5))
     );
     this.nextAutoCompactAt = this.autoCompactThreshold;
+    this.maxQueryWorkBudget = options.maxQueryWorkBudget;
   }
 
   public isInitialized(): boolean {
@@ -923,6 +926,7 @@ export class LiveQueryInstance {
         params: this.params,
         catalog,
         defaultSchema: this.defaultSchema,
+        maxQueryWorkBudget: this.maxQueryWorkBudget,
         ivmState: {
           store: this.ivmStore,
           handle: this.handle,
@@ -1299,6 +1303,7 @@ export class LiveQueryInstance {
         params: this.params,
         catalog,
         defaultSchema: this.defaultSchema,
+        maxQueryWorkBudget: this.maxQueryWorkBudget,
         ivmState: {
           store: this.ivmStore,
           handle: this.handle,
