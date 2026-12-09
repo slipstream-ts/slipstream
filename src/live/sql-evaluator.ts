@@ -1519,18 +1519,31 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
 
     // JSON / JSONB extraction & containment operators
     case "->": {
+      if (l === JSON_NULL) return null;
       const obj = typeof l === "string" ? safeJsonParse(l) : l;
       if (obj === null || typeof obj !== "object") return null;
       if (Array.isArray(obj)) {
         const idx = Number(r);
+        if (!Number.isInteger(idx)) return null;
         const resolved = idx < 0 ? obj.length + idx : idx;
-        return obj[resolved] ?? null;
+        if (resolved < 0 || resolved >= obj.length) return null;
+        const elem = obj[resolved];
+        return elem === null || elem === JSON_NULL ? JSON_NULL : (elem ?? null);
       }
-      return (obj as Record<string, unknown>)[String(r)] ?? null;
+      const key = String(r);
+      if (!Object.prototype.hasOwnProperty.call(obj, key)) return null;
+      const prop = (obj as Record<string, unknown>)[key];
+      return prop === null || prop === JSON_NULL ? JSON_NULL : (prop ?? null);
     }
     case "->>": {
       const extracted = evalBinaryOperator("->", l, r);
-      if (extracted === null || extracted === undefined) return null;
+      if (
+        extracted === null ||
+        extracted === undefined ||
+        extracted === JSON_NULL
+      ) {
+        return null;
+      }
       return typeof extracted === "object"
         ? JSON.stringify(extracted)
         : String(extracted);
@@ -1542,20 +1555,36 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
         : typeof r === "string"
           ? pgArrayParser(r).map(String)
           : [String(r)];
-      let cur: unknown = typeof l === "string" ? safeJsonParse(l) : l;
+      let cur: unknown =
+        l === JSON_NULL ? JSON_NULL : typeof l === "string" ? safeJsonParse(l) : l;
+      if (cur === null && typeof l === "string" && l.trim() === "null") {
+        cur = JSON_NULL;
+      }
       for (const seg of pathArr) {
-        if (cur === null || cur === undefined || typeof cur !== "object") {
+        if (
+          cur === null ||
+          cur === undefined ||
+          cur === JSON_NULL ||
+          typeof cur !== "object"
+        ) {
           return null;
         }
         if (Array.isArray(cur)) {
           const idx = Number(seg);
-          cur = cur[idx < 0 ? cur.length + idx : idx] ?? null;
+          if (!Number.isInteger(idx)) return null;
+          const resolved = idx < 0 ? cur.length + idx : idx;
+          if (resolved < 0 || resolved >= cur.length) return null;
+          const elem = cur[resolved];
+          cur = elem === null || elem === JSON_NULL ? JSON_NULL : elem;
         } else {
-          cur = (cur as Record<string, unknown>)[seg] ?? null;
+          if (!Object.prototype.hasOwnProperty.call(cur, seg)) return null;
+          const prop = (cur as Record<string, unknown>)[seg];
+          cur = prop === null || prop === JSON_NULL ? JSON_NULL : prop;
         }
       }
       if (cur === null || cur === undefined) return null;
       if (op === "#>>") {
+        if (cur === JSON_NULL) return null;
         return typeof cur === "object" ? JSON.stringify(cur) : String(cur);
       }
       return cur;
@@ -1820,24 +1849,26 @@ function evalScalarFuncCall(
     }
     case "substr":
     case "substring": {
-      const s = String(args[0]);
+      const chars = [...String(args[0])];
       const start1 = Number(args[1]);
       const startIdx = Math.max(0, start1 - 1);
       if (args.length >= 3) {
         const len = Math.max(0, Number(args[2]) + Math.min(0, start1 - 1));
-        return s.slice(startIdx, startIdx + len);
+        return chars.slice(startIdx, startIdx + len).join("");
       }
-      return s.slice(startIdx);
+      return chars.slice(startIdx).join("");
     }
     case "left": {
-      const s = String(args[0]);
+      const chars = [...String(args[0])];
       const n = Number(args[1]);
-      return n >= 0 ? s.slice(0, n) : s.slice(0, Math.max(0, s.length + n));
+      return (n >= 0 ? chars.slice(0, n) : chars.slice(0, Math.max(0, chars.length + n))).join("");
     }
     case "right": {
-      const s = String(args[0]);
+      const chars = [...String(args[0])];
       const n = Number(args[1]);
-      return n >= 0 ? (n === 0 ? "" : s.slice(-n)) : s.slice(-n);
+      if (n === 0) return "";
+      if (n > 0) return chars.slice(-n).join("");
+      return chars.slice(Math.min(chars.length, -n)).join("");
     }
     case "replace":
       return String(args[0]).split(String(args[1])).join(String(args[2]));
@@ -1853,8 +1884,11 @@ function evalScalarFuncCall(
     case "strpos":
     case "position": {
       // Note: Postgres `POSITION(sub IN str)` parses as `position(str, sub)`!
-      const idx = String(args[0]).indexOf(String(args[1]));
-      return idx === -1 ? 0 : idx + 1;
+      const hay = String(args[0]);
+      const needle = String(args[1]);
+      if (needle.length === 0) return 1;
+      const idx = hay.indexOf(needle);
+      return idx === -1 ? 0 : [...hay.slice(0, idx)].length + 1;
     }
     case "starts_with":
       return String(args[0]).startsWith(String(args[1]));
@@ -1863,16 +1897,30 @@ function evalScalarFuncCall(
     case "repeat":
       return String(args[0]).repeat(Math.max(0, Number(args[1])));
     case "lpad": {
-      const s = String(args[0]);
+      const chars = [...String(args[0])];
       const len = Math.max(0, Number(args[1]));
-      const fill = args.length >= 3 ? String(args[2]) : " ";
-      return s.length >= len ? s.slice(0, len) : s.padStart(len, fill);
+      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
+      if (chars.length >= len) return chars.slice(0, len).join("");
+      if (fillChars.length === 0) return chars.join("");
+      const needed = len - chars.length;
+      const prefix: string[] = [];
+      for (let i = 0; i < needed; i++) {
+        prefix.push(fillChars[i % fillChars.length]!);
+      }
+      return prefix.join("") + chars.join("");
     }
     case "rpad": {
-      const s = String(args[0]);
+      const chars = [...String(args[0])];
       const len = Math.max(0, Number(args[1]));
-      const fill = args.length >= 3 ? String(args[2]) : " ";
-      return s.length >= len ? s.slice(0, len) : s.padEnd(len, fill);
+      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
+      if (chars.length >= len) return chars.slice(0, len).join("");
+      if (fillChars.length === 0) return chars.join("");
+      const needed = len - chars.length;
+      const suffix: string[] = [];
+      for (let i = 0; i < needed; i++) {
+        suffix.push(fillChars[i % fillChars.length]!);
+      }
+      return chars.join("") + suffix.join("");
     }
     case "regexp_replace": {
       const s = String(args[0]);

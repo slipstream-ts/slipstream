@@ -55,6 +55,7 @@ import {
 } from "./live-query-instance.ts";
 import {
   ensurePgParserLoaded,
+  normalizeSqlForQueryKey,
   parseLiveSelect,
   type ParsedLiveSelect,
 } from "./pg-ast.ts";
@@ -86,9 +87,36 @@ function normalizeQueryParamForKey(value: unknown): unknown {
   return value;
 }
 
+export class LiveQueryQuotaExceededError extends Error {
+  public readonly statusCode = 503;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "LiveQueryQuotaExceededError";
+  }
+}
+
+function computeLegacyRawLiveQueryKey(
+  sql: string,
+  params: readonly unknown[] = [],
+  defaultSchema = "public"
+): string {
+  const canonical = JSON.stringify({
+    schema: defaultSchema,
+    sql: sql.trim(),
+    params: params.map(normalizeQueryParamForKey),
+  });
+  const digest = createHash("sha256")
+    .update(canonical)
+    .digest("hex")
+    .slice(0, 24);
+  return `liveq:${digest}`;
+}
+
 /**
  * Computes a canonical deduplication key for `(sql, params, defaultSchema)` so
- * concurrent clients authorized for the same query share one IVM circuit and log.
+ * concurrent clients authorized for the same query share one IVM circuit and log,
+ * stripping SQL comments and whitespace differences (`SELECT 1 /* nonce *\/` -> `SELECT 1`).
  */
 export function computeLiveQueryKey(
   sql: string,
@@ -97,7 +125,7 @@ export function computeLiveQueryKey(
 ): string {
   const canonical = JSON.stringify({
     schema: defaultSchema,
-    sql: sql.trim(),
+    sql: normalizeSqlForQueryKey(sql),
     params: params.map(normalizeQueryParamForKey),
   });
   const digest = createHash("sha256")
@@ -141,6 +169,15 @@ export interface LiveQueryManagerOptions {
   autoCompactThreshold?: number;
   /** Number of recent tail log entries preserved intact during automatic compaction (default: `1000`). */
   autoCompactKeepTail?: number;
+  /**
+   * Hard global cap on total persisted live query handles in memory and SQLite (`byHandle` + `ShapeLogStore` + `SqliteIvmStateStore`).
+   * Oldest idle queries are automatically deleted before creating new handles; if all slots have active live consumers, returns HTTP 503 (default: `4096`; `0` disables).
+   */
+  maxPersistedQueries?: number;
+  /**
+   * Hard per-tenant/principal cap on persisted live query handles (`principalId`), preventing one tenant from filling shared memory/disk or evicting other tenants (default: `512`; `0` disables).
+   */
+  maxPersistedQueriesPerPrincipal?: number;
   /** Per-step and materialized output tuple work budget for stateful DBSP queries (default: `500_000`). */
   maxQueryWorkBudget?: number;
   defaultSchema?: string;
@@ -152,6 +189,7 @@ export interface SubscribeLiveQueryRequest {
   sql: string;
   params?: readonly unknown[];
   handle?: string;
+  principalId?: string;
 }
 
 export interface SubscribeLiveQueryResult {
@@ -163,6 +201,8 @@ const LIVE_HANDLE_PREFIX = "lq-";
 const DEFAULT_SNAPSHOT_BATCH_SIZE = 2000;
 const DEFAULT_LIVE_AUTO_COMPACT_THRESHOLD = 5000;
 const DEFAULT_LIVE_AUTO_COMPACT_KEEP_TAIL = 1000;
+const DEFAULT_MAX_PERSISTED_QUERIES = 4096;
+const DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL = 512;
 
 /** PostgreSQL types where SQL `=` matches `canonicalValueKey(coerceTypedValue(v))` 1:1 (no trailing-space/scale quirks). */
 const EXACT_EQUALITY_PARTITION_TYPES = new Set([
@@ -236,6 +276,8 @@ export class LiveQueryManager {
   private readonly maxActiveQueries?: number;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
+  private readonly maxPersistedQueries: number;
+  private readonly maxPersistedQueriesPerPrincipal: number;
   private readonly maxQueryWorkBudget?: number;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
@@ -271,6 +313,9 @@ export class LiveQueryManager {
     Promise<SharedRightJoinEntry>
   >();
   private readonly instanceSharedHandles = new Map<string, Set<string>>();
+  private readonly principalsByHandle = new Map<string, Set<string>>();
+  private readonly handlesByPrincipal = new Map<string, Set<string>>();
+  private readonly inflightCreatesByPrincipal = new Map<string, number>();
   private readonly knownRelations = new Map<number, RelationInfo>();
   private readonly knownRelationsByName = new Map<string, RelationInfo>();
   private readonly pendingPublicationRels = new Map<
@@ -315,6 +360,11 @@ export class LiveQueryManager {
             Math.max(1, Math.floor(this.autoCompactThreshold / 5))
           )
         : 0);
+    this.maxPersistedQueries =
+      options.maxPersistedQueries ?? DEFAULT_MAX_PERSISTED_QUERIES;
+    this.maxPersistedQueriesPerPrincipal =
+      options.maxPersistedQueriesPerPrincipal ??
+      DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL;
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
@@ -591,19 +641,28 @@ export class LiveQueryManager {
       if (
         existingByHandle &&
         !existingByHandle.isInvalidated() &&
-        existingByHandle.queryKey === queryKey
+        (existingByHandle.queryKey === queryKey ||
+          existingByHandle.queryKey ===
+            computeLegacyRawLiveQueryKey(req.sql, params, this.defaultSchema))
       ) {
         existingByHandle.touch();
         if (existingByHandle.isHibernated()) {
           await this.wakeHibernatedInstance(existingByHandle);
           existingByHandle.touch();
         }
+        this.bindPrincipalToHandle(existingByHandle.handle, req.principalId);
         this.enforceMaxActiveQueries(existingByHandle.handle);
         return { instance: existingByHandle, handleStale: false };
       }
       // Handle was invalidated, deleted, or belongs to a different query -> create/get fresh & flag 409!
-      const fresh = await this.ensureInstanceForKey(queryKey, req.sql, params);
+      const fresh = await this.ensureInstanceForKey(
+        queryKey,
+        req.sql,
+        params,
+        req.principalId
+      );
       fresh.touch();
+      this.bindPrincipalToHandle(fresh.handle, req.principalId);
       this.enforceMaxActiveQueries(fresh.handle);
       return { instance: fresh, handleStale: true };
     }
@@ -615,12 +674,19 @@ export class LiveQueryManager {
         await this.wakeHibernatedInstance(active);
         active.touch();
       }
+      this.bindPrincipalToHandle(active.handle, req.principalId);
       this.enforceMaxActiveQueries(active.handle);
       return { instance: active, handleStale: false };
     }
 
-    const created = await this.ensureInstanceForKey(queryKey, req.sql, params);
+    const created = await this.ensureInstanceForKey(
+      queryKey,
+      req.sql,
+      params,
+      req.principalId
+    );
     created.touch();
+    this.bindPrincipalToHandle(created.handle, req.principalId);
     this.enforceMaxActiveQueries(created.handle);
     return { instance: created, handleStale: false };
   }
@@ -628,9 +694,7 @@ export class LiveQueryManager {
   public async deleteQuery(handle: string): Promise<boolean> {
     const inst = this.byHandle.get(handle);
     if (!inst) return false;
-    this.unregisterInstance(inst);
-    inst.invalidate();
-    this.store.deleteShape(handle);
+    this.hardEvictInstance(inst);
     return true;
   }
 
@@ -938,6 +1002,9 @@ export class LiveQueryManager {
     this.activeSharedJoins.clear();
     this.sharedJoinsByTable.clear();
     this.instanceSharedHandles.clear();
+    this.principalsByHandle.clear();
+    this.handlesByPrincipal.clear();
+    this.inflightCreatesByPrincipal.clear();
     for (const handle of this.store.listHandles()) {
       if (handle.startsWith(LIVE_HANDLE_PREFIX)) {
         this.store.deleteShape(handle);
@@ -1075,10 +1142,130 @@ export class LiveQueryManager {
     this.onQueryError?.(inst.handle, error);
   }
 
+  private isInstanceIdleForEviction(inst: LiveQueryInstance): boolean {
+    if (this.inflightWakes.has(inst.handle)) return false;
+    const maybeConsumers = (
+      inst as unknown as { hasActiveConsumers?: () => boolean }
+    ).hasActiveConsumers;
+    if (typeof maybeConsumers === "function") {
+      return !maybeConsumers.call(inst);
+    }
+    return !inst.hasActiveWaiters();
+  }
+
+  private hardEvictInstance(inst: LiveQueryInstance): void {
+    this.unregisterInstance(inst);
+    inst.invalidate();
+    this.ivmStore.deleteQueryAll(inst.handle);
+    try {
+      this.store.deleteShape(inst.handle);
+    } catch {
+      // Ignore secondary cleanup error
+    }
+  }
+
+  private bindPrincipalToHandle(handle: string, principalId?: string): void {
+    if (!principalId || !this.byHandle.has(handle)) return;
+    let pSet = this.principalsByHandle.get(handle);
+    if (!pSet) {
+      pSet = new Set();
+      this.principalsByHandle.set(handle, pSet);
+    }
+    pSet.add(principalId);
+
+    let hSet = this.handlesByPrincipal.get(principalId);
+    if (!hSet) {
+      hSet = new Set();
+      this.handlesByPrincipal.set(principalId, hSet);
+    }
+    hSet.add(handle);
+  }
+
+  private unbindPrincipalsForHandle(handle: string): void {
+    const pSet = this.principalsByHandle.get(handle);
+    if (!pSet) return;
+    this.principalsByHandle.delete(handle);
+    for (const pid of pSet) {
+      const hSet = this.handlesByPrincipal.get(pid);
+      if (hSet) {
+        hSet.delete(handle);
+        if (hSet.size === 0) {
+          this.handlesByPrincipal.delete(pid);
+        }
+      }
+    }
+  }
+
+  private enforcePersistentQueryQuotasBeforeCreate(principalId?: string): void {
+    // 1. Per-principal persistent-query quota (`maxPersistedQueriesPerPrincipal`)
+    if (principalId && this.maxPersistedQueriesPerPrincipal > 0) {
+      const inflightForPrincipal =
+        this.inflightCreatesByPrincipal.get(principalId) ?? 0;
+      while (
+        (this.handlesByPrincipal.get(principalId)?.size ?? 0) +
+          inflightForPrincipal >=
+        this.maxPersistedQueriesPerPrincipal
+      ) {
+        const ownedHandles = this.handlesByPrincipal.get(principalId);
+        let oldestVictim: LiveQueryInstance | null = null;
+        if (ownedHandles) {
+          for (const h of ownedHandles) {
+            // Only evict a handle if it is idle AND not currently shared with another principal
+            const owners = this.principalsByHandle.get(h);
+            if (owners && owners.size > 1) continue;
+            const cand = this.byHandle.get(h);
+            if (
+              cand &&
+              !cand.isInvalidated() &&
+              this.isInstanceIdleForEviction(cand) &&
+              (!oldestVictim ||
+                cand.getLastAccessedAtMs() < oldestVictim.getLastAccessedAtMs())
+            ) {
+              oldestVictim = cand;
+            }
+          }
+        }
+        if (!oldestVictim) {
+          throw new LiveQueryQuotaExceededError(
+            `Per-tenant live query quota exceeded (maxPersistedQueriesPerPrincipal=${this.maxPersistedQueriesPerPrincipal})`
+          );
+        }
+        this.hardEvictInstance(oldestVictim);
+      }
+    }
+
+    // 2. Global persistent-query quota (`maxPersistedQueries`)
+    if (this.maxPersistedQueries > 0) {
+      while (
+        this.byHandle.size + this.inflightCreates.size >=
+        this.maxPersistedQueries
+      ) {
+        let oldestVictim: LiveQueryInstance | null = null;
+        for (const cand of this.byHandle.values()) {
+          if (
+            !cand.isInvalidated() &&
+            this.isInstanceIdleForEviction(cand) &&
+            (!oldestVictim ||
+              cand.getLastAccessedAtMs() < oldestVictim.getLastAccessedAtMs())
+          ) {
+            oldestVictim = cand;
+          }
+        }
+        if (!oldestVictim) {
+          throw new LiveQueryQuotaExceededError(
+            `Global live query quota exceeded (maxPersistedQueries=${this.maxPersistedQueries})`
+          );
+        }
+        this.hardEvictInstance(oldestVictim);
+      }
+    }
+  }
+
   private async ensureInstanceForKey(
     queryKey: string,
     sql: string,
-    params: readonly unknown[]
+    params: readonly unknown[],
+    principalId?: string
   ): Promise<LiveQueryInstance> {
     const existing = this.byQueryKey.get(queryKey);
     if (existing && !existing.isInvalidated()) {
@@ -1093,11 +1280,32 @@ export class LiveQueryManager {
     const inflight = this.inflightCreates.get(queryKey);
     if (inflight) return inflight;
 
-    const promise = this.createInstanceAcrossResets(queryKey, sql, params).finally(
-      () => {
+    this.enforcePersistentQueryQuotasBeforeCreate(principalId);
+
+    if (principalId) {
+      this.inflightCreatesByPrincipal.set(
+        principalId,
+        (this.inflightCreatesByPrincipal.get(principalId) ?? 0) + 1
+      );
+    }
+
+    const promise = this.createInstanceAcrossResets(queryKey, sql, params)
+      .then((inst) => {
+        this.bindPrincipalToHandle(inst.handle, principalId);
+        return inst;
+      })
+      .finally(() => {
         this.inflightCreates.delete(queryKey);
-      }
-    );
+        if (principalId) {
+          const next =
+            (this.inflightCreatesByPrincipal.get(principalId) ?? 1) - 1;
+          if (next <= 0) {
+            this.inflightCreatesByPrincipal.delete(principalId);
+          } else {
+            this.inflightCreatesByPrincipal.set(principalId, next);
+          }
+        }
+      });
     this.inflightCreates.set(queryKey, promise);
     return promise;
   }
@@ -2177,6 +2385,7 @@ export class LiveQueryManager {
   private unregisterInstance(inst: LiveQueryInstance): void {
     this.byHandle.delete(inst.handle);
     this.pushdownsByHandle.delete(inst.handle);
+    this.unbindPrincipalsForHandle(inst.handle);
     if (this.byQueryKey.get(inst.queryKey) === inst) {
       this.byQueryKey.delete(inst.queryKey);
     }
@@ -2217,8 +2426,22 @@ export class LiveQueryManager {
   private async rehydratePersistedQueries(): Promise<void> {
     recoverInterruptedSnapshotRewrites(this.store);
     const handles = this.store.listHandles();
-    const liveHandles = handles.filter((h) => h.startsWith(LIVE_HANDLE_PREFIX));
+    let liveHandles = handles.filter((h) => h.startsWith(LIVE_HANDLE_PREFIX));
     if (liveHandles.length === 0) return;
+
+    if (
+      this.maxPersistedQueries > 0 &&
+      liveHandles.length > this.maxPersistedQueries
+    ) {
+      // Keep the newest `maxPersistedQueries` handles and purge older excess handles from disk
+      const excessCount = liveHandles.length - this.maxPersistedQueries;
+      const toPurge = liveHandles.slice(0, excessCount);
+      liveHandles = liveHandles.slice(excessCount);
+      for (const h of toPurge) {
+        this.ivmStore.deleteQueryAll(h);
+        this.store.deleteShape(h);
+      }
+    }
 
     await ensurePgParserLoaded();
 
