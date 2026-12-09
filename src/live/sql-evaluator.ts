@@ -13,6 +13,7 @@ import type {
   WindowDef,
 } from "libpg-query";
 import { pgArrayParser } from "../pg/oids.ts";
+import { JSON_NULL } from "../pg/oids.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -270,6 +271,7 @@ export interface EvalContext {
  */
 export function canonicalValueKey(val: unknown): string {
   if (val === null || val === undefined) return "N";
+  if (val === JSON_NULL) return "JN:null";
   if (typeof val === "boolean") return val ? "B:1" : "B:0";
   if (typeof val === "number") {
     if (Number.isNaN(val)) return "F:NaN";

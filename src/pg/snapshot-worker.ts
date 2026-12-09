@@ -69,6 +69,21 @@ type WorkerRpcRequest =
       oid: number;
     };
 
+type WorkerControlMessage =
+  | { id: number; action: "streamAck" }
+  | { id: number; action: "streamAbort" };
+
+type WorkerInboundMessage = WorkerRpcRequest | WorkerControlMessage;
+
+const MAX_INFLIGHT_STREAM_BATCHES = 2;
+
+class StreamAbortedByMainError extends Error {
+  constructor() {
+    super("Snapshot stream aborted by main thread");
+    this.name = "StreamAbortedByMainError";
+  }
+}
+
 type SnapshotMetaPayload = {
   relation: RelationInfo;
   lsn: bigint;
@@ -94,6 +109,13 @@ if (!isMainThread && parentPort) {
   const providersByUrl = new Map<string, PostgresSnapshotProvider>();
   const port = parentPort;
 
+  interface StreamCreditState {
+    credits: number;
+    aborted: boolean;
+    wake: (() => void) | null;
+  }
+  const streamCredits = new Map<number, StreamCreditState>();
+
   const getProvider = (url: string): PostgresSnapshotProvider => {
     let p = providersByUrl.get(url);
     if (!p) {
@@ -104,7 +126,29 @@ if (!isMainThread && parentPort) {
     return p;
   };
 
-  port.on("message", async (req: WorkerRpcRequest) => {
+  port.on("message", async (msg: WorkerInboundMessage) => {
+    if (msg.action === "streamAck") {
+      const st = streamCredits.get(msg.id);
+      if (st) {
+        st.credits++;
+        const w = st.wake;
+        st.wake = null;
+        w?.();
+      }
+      return;
+    }
+    if (msg.action === "streamAbort") {
+      const st = streamCredits.get(msg.id);
+      if (st) {
+        st.aborted = true;
+        const w = st.wake;
+        st.wake = null;
+        w?.();
+      }
+      return;
+    }
+
+    const req = msg;
     try {
       const provider = getProvider(req.databaseUrl);
       switch (req.action) {
@@ -119,31 +163,50 @@ if (!isMainThread && parentPort) {
         }
         case "queryTableSnapshotStream": {
           let sentMeta = false;
-          const meta = await provider.queryTableSnapshotStream(
-            req.def,
-            (rows, batchMeta) => {
-              if (!sentMeta) {
-                sentMeta = true;
+          const creditState: StreamCreditState = {
+            credits: MAX_INFLIGHT_STREAM_BATCHES,
+            aborted: false,
+            wake: null,
+          };
+          streamCredits.set(req.id, creditState);
+          try {
+            const meta = await provider.queryTableSnapshotStream(
+              req.def,
+              async (rows, batchMeta) => {
+                while (creditState.credits <= 0 && !creditState.aborted) {
+                  await new Promise<void>((resolve) => {
+                    creditState.wake = resolve;
+                  });
+                }
+                if (creditState.aborted) {
+                  throw new StreamAbortedByMainError();
+                }
+                creditState.credits--;
+                if (!sentMeta) {
+                  sentMeta = true;
+                  port.postMessage({
+                    id: req.id,
+                    type: "meta",
+                    meta: batchMeta,
+                  } satisfies WorkerRpcResponse);
+                }
                 port.postMessage({
                   id: req.id,
-                  type: "meta",
-                  meta: batchMeta,
+                  type: "batch",
+                  rows,
                 } satisfies WorkerRpcResponse);
-              }
-              port.postMessage({
-                id: req.id,
-                type: "batch",
-                rows,
-              } satisfies WorkerRpcResponse);
-            },
-            req.batchSize,
-            req.knownRelation
-          );
-          port.postMessage({
-            id: req.id,
-            type: "done",
-            result: meta,
-          } satisfies WorkerRpcResponse);
+              },
+              req.batchSize,
+              req.knownRelation
+            );
+            port.postMessage({
+              id: req.id,
+              type: "done",
+              result: meta,
+            } satisfies WorkerRpcResponse);
+          } finally {
+            streamCredits.delete(req.id);
+          }
           break;
         }
         case "querySubsetSnapshot": {
@@ -213,6 +276,8 @@ interface PendingCall {
   meta?: SnapshotMetaPayload;
   onBatch?: (rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>;
   batchChain: Promise<void>;
+  aborted?: boolean;
+  batchError?: Error;
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
 }
@@ -402,15 +467,45 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           }
 
           if (msg.type === "batch") {
+            if (pending.aborted) return;
             if (pending.onBatch && pending.meta) {
               const fn = pending.onBatch;
               const batchMeta = pending.meta;
-              pending.batchChain = pending.batchChain.then(() =>
-                fn(msg.rows, batchMeta)
-              );
+              pending.batchChain = pending.batchChain.then(async () => {
+                if (pending.aborted) return;
+                try {
+                  await fn(msg.rows, batchMeta);
+                  if (
+                    !this.closed &&
+                    slot.inflight.has(msg.id) &&
+                    !pending.aborted
+                  ) {
+                    worker.postMessage({
+                      id: msg.id,
+                      action: "streamAck",
+                    } satisfies WorkerControlMessage);
+                  }
+                } catch (err) {
+                  pending.aborted = true;
+                  pending.batchError =
+                    err instanceof Error ? err : new Error(String(err));
+                  if (!this.closed && slot.inflight.has(msg.id)) {
+                    worker.postMessage({
+                      id: msg.id,
+                      action: "streamAbort",
+                    } satisfies WorkerControlMessage);
+                  }
+                  throw pending.batchError;
+                }
+              });
               // The rejection is reported when the worker finishes; until then
               // keep a failed batch from surfacing as an unhandled rejection.
               pending.batchChain.catch(() => {});
+            } else if (!this.closed && slot.inflight.has(msg.id)) {
+              worker.postMessage({
+                id: msg.id,
+                action: "streamAck",
+              } satisfies WorkerControlMessage);
             }
             return;
           }
@@ -424,15 +519,26 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
             const err = new Error(msg.message);
             err.name = msg.name;
             pending.batchChain.then(
-              () => pending.reject(err),
-              () => pending.reject(err)
+              () => pending.reject(pending.batchError ?? err),
+              (chainErr) =>
+                pending.reject(
+                  pending.batchError ??
+                    (chainErr instanceof Error ? chainErr : err)
+                )
             );
           } else {
             pending.batchChain
-              .then(() => pending.resolve(msg.result))
+              .then(() => {
+                if (pending.batchError) {
+                  pending.reject(pending.batchError);
+                } else {
+                  pending.resolve(msg.result);
+                }
+              })
               .catch((err) =>
                 pending.reject(
-                  err instanceof Error ? err : new Error(String(err))
+                  pending.batchError ??
+                    (err instanceof Error ? err : new Error(String(err)))
                 )
               );
           }

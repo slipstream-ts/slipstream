@@ -732,109 +732,162 @@ function serveLiveQuerySse(opts: {
 
   let cursorOffset = opts.afterOffset;
   let closed = false;
+  let pullResolve: (() => void) | null = null;
+  const wakePull = () => {
+    const r = pullResolve;
+    pullResolve = null;
+    r?.();
+  };
   const abortController = new AbortController();
   const onReqAbort = () => {
     closed = true;
     abortController.abort();
+    wakePull();
   };
 
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      request.signal.addEventListener("abort", onReqAbort, { once: true });
-
-      const deadline = Date.now() + sseTimeoutMs;
-      let sentUpToDate = false;
-
-      const emitItems = (rawItems: string[], emitUpToDate: boolean) => {
-        for (const raw of rawItems) {
-          controller.enqueue(textEncoder.encode(`data: ${raw}\n\n`));
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        if (request.signal.aborted) {
+          onReqAbort();
+        } else {
+          request.signal.addEventListener("abort", onReqAbort, { once: true });
         }
-        if (emitUpToDate) {
-          sentUpToDate = true;
-          const lsnStr = String(
-            liveQueryManager.getGlobalLastSeenLsn() ||
-              instance.getGlobalLastSeenLsn()
-          );
-          const upMsg = JSON.stringify({
-            headers: {
-              control: "up-to-date",
-              global_last_seen_lsn: lsnStr,
-            },
-          });
-          controller.enqueue(textEncoder.encode(`data: ${upMsg}\n\n`));
-        }
-      };
 
-      const drainPending = () => {
-        let batch = instance.readChunkRaw(cursorOffset, pageSize);
-        while (batch.rawJsonItems.length > 0 && !closed) {
-          cursorOffset = batch.nextOffset;
-          emitItems(batch.rawJsonItems, !batch.hasMore);
-          if (!batch.hasMore) break;
-          batch = instance.readChunkRaw(cursorOffset, pageSize);
-        }
-      };
+        const deadline = Date.now() + sseTimeoutMs;
+        let sentUpToDate = false;
 
-      try {
-        // Drain any already-queued entries; if already caught up, emit `up-to-date` (NEVER eager `: keep-alive`!)
-        drainPending();
-
-        while (!closed && !request.signal.aborted) {
-          const remainingMs = deadline - Date.now();
-          if (remainingMs <= 0 || liveQueryManager.isDraining) {
-            sentUpToDate = false;
-            drainPending();
-            if (!closed && !sentUpToDate) {
-              emitItems([], true);
-            }
-            break;
-          }
-
-          const waitDuration = Math.min(heartbeatIntervalMs, remainingMs);
-          const waitRes = await instance.waitForChanges(
-            cursorOffset,
-            waitDuration,
-            abortController.signal
-          );
-          if (closed || request.signal.aborted) break;
-
-          if (waitRes === "invalidated" || instance.isInvalidated()) {
-            const refetchMsg = JSON.stringify({
-              headers: { control: "must-refetch" },
+        const waitForConsumerDemand = async () => {
+          while (
+            !closed &&
+            !request.signal.aborted &&
+            controller.desiredSize !== null &&
+            controller.desiredSize <= 0
+          ) {
+            await new Promise<void>((resolve) => {
+              pullResolve = resolve;
             });
-            controller.enqueue(textEncoder.encode(`data: ${refetchMsg}\n\n`));
-            break;
           }
+        };
 
-          if (waitRes === "timeout") {
-            if (liveQueryManager.isDraining || Date.now() >= deadline) {
-              continue;
+        const emitItems = async (rawItems: string[], emitUpToDate: boolean) => {
+          const BATCH = 256;
+          for (let i = 0; i < rawItems.length && !closed; i += BATCH) {
+            const slice = rawItems.slice(i, i + BATCH);
+            controller.enqueue(
+              textEncoder.encode(`data: ${slice.join("\n\ndata: ")}\n\n`)
+            );
+            if ((controller.desiredSize ?? 1) <= 0) {
+              await waitForConsumerDemand();
             }
-            // Protocol invariant (AGENTS.md): send `: keep-alive` ONLY on idle heartbeat intervals!
-            controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
-            continue;
           }
+          if (emitUpToDate && !closed) {
+            sentUpToDate = true;
+            const lsnStr = String(
+              liveQueryManager.getGlobalLastSeenLsn() ||
+                instance.getGlobalLastSeenLsn()
+            );
+            const upMsg = JSON.stringify({
+              headers: {
+                control: "up-to-date",
+                global_last_seen_lsn: lsnStr,
+              },
+            });
+            controller.enqueue(textEncoder.encode(`data: ${upMsg}\n\n`));
+          }
+        };
 
-          if (waitRes === "changes") {
-            drainPending();
+        const drainPending = async () => {
+          const readStep = Math.max(1, Math.min(pageSize, 1024));
+          let batch = instance.readChunkRaw(cursorOffset, readStep);
+          while (batch.rawJsonItems.length > 0 && !closed) {
+            cursorOffset = batch.nextOffset;
+            await emitItems(batch.rawJsonItems, !batch.hasMore);
+            if (!batch.hasMore || closed) break;
+            if ((controller.desiredSize ?? 1) <= 0) {
+              await waitForConsumerDemand();
+            } else {
+              await new Promise<void>((r) => setImmediate(r));
+            }
+            if (closed) break;
+            batch = instance.readChunkRaw(cursorOffset, readStep);
           }
-        }
-      } finally {
+        };
+
+        void (async () => {
+          try {
+            // Drain any already-queued entries; if already caught up, emit `up-to-date` (NEVER eager `: keep-alive`!)
+            await drainPending();
+
+            while (!closed && !request.signal.aborted) {
+              const remainingMs = deadline - Date.now();
+              if (remainingMs <= 0 || liveQueryManager.isDraining) {
+                sentUpToDate = false;
+                await drainPending();
+                if (!closed && !sentUpToDate) {
+                  await emitItems([], true);
+                }
+                break;
+              }
+
+              const waitDuration = Math.min(heartbeatIntervalMs, remainingMs);
+              const waitRes = await instance.waitForChanges(
+                cursorOffset,
+                waitDuration,
+                abortController.signal
+              );
+              if (closed || request.signal.aborted) break;
+
+              if (waitRes === "invalidated" || instance.isInvalidated()) {
+                const refetchMsg = JSON.stringify({
+                  headers: { control: "must-refetch" },
+                });
+                controller.enqueue(textEncoder.encode(`data: ${refetchMsg}\n\n`));
+                break;
+              }
+
+              if (waitRes === "timeout") {
+                if (liveQueryManager.isDraining || Date.now() >= deadline) {
+                  continue;
+                }
+                // Protocol invariant (AGENTS.md): send `: keep-alive` ONLY on idle heartbeat intervals!
+                controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
+                if ((controller.desiredSize ?? 1) <= 0) {
+                  await waitForConsumerDemand();
+                }
+                continue;
+              }
+
+              if (waitRes === "changes") {
+                await drainPending();
+              }
+            }
+          } catch {
+            // Client disconnected
+          } finally {
+            closed = true;
+            wakePull();
+            request.signal.removeEventListener("abort", onReqAbort);
+            try {
+              controller.close();
+            } catch {
+              // Already closed
+            }
+          }
+        })();
+      },
+      pull() {
+        wakePull();
+      },
+      cancel() {
         closed = true;
+        abortController.abort();
+        wakePull();
         request.signal.removeEventListener("abort", onReqAbort);
-        try {
-          controller.close();
-        } catch {
-          // Already closed
-        }
-      }
+      },
     },
-    cancel() {
-      closed = true;
-      abortController.abort();
-      request.signal.removeEventListener("abort", onReqAbort);
-    },
-  });
+    { highWaterMark: 4 }
+  );
 
   const headers = buildShapeResponseHeaders({
     handle: instance.handle,

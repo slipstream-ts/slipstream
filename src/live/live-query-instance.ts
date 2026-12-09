@@ -25,7 +25,7 @@ import {
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
-import { coerceTypedValue } from "../pg/oids.ts";
+import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
   ReadLogResult,
@@ -147,6 +147,15 @@ interface TableFence {
   readonly rowGate: CompiledRowGate | null;
 }
 
+const statelessJsonWireDecoder = new MessageParser({
+  // Only decode JSON string scalars stored in wire form; keep safe integers/strings untouched
+  int2: (v) => v,
+  int4: (v) => v,
+  int8: (v) => v,
+  float4: (v) => v,
+  float8: (v) => v,
+  bool: (v) => v,
+});
 const STREAM_FLUSH_BATCH_SIZE = 2000;
 const EMPTY_SHARED_RIGHT_TABLES: ReadonlyMap<
   string,
@@ -335,11 +344,19 @@ export class LiveQueryInstance {
     this.touch();
     if (this.executionMode === "stateless" && this.statelessPlan) {
       const plan = this.statelessPlan;
+      const hasJsonCol = this.columns.some(
+        (c) => c.typeName === "json" || c.typeName === "jsonb"
+      );
       const allRows = this.store.getAllRowStates(this.handle);
-      const decorated = [...allRows.values()].map((row) => ({
-        tKey: plan.computeOutputTupleKey(row),
-        row,
-      }));
+      const decorated = [...allRows.values()].map((rawRow) => {
+        const row = hasJsonCol
+          ? (statelessJsonWireDecoder.transformRow(rawRow, this.schema) as RowData)
+          : rawRow;
+        return {
+          tKey: plan.computeOutputTupleKey(row),
+          row,
+        };
+      });
       decorated.sort((a, b) =>
         a.tKey < b.tKey ? -1 : a.tKey > b.tKey ? 1 : 0
       );
@@ -1647,7 +1664,12 @@ export class LiveQueryInstance {
   private buildOutputSchema(): void {
     const schema: ShapeSchema = {};
     for (const col of this.columns) {
-      schema[col.name] = { type: col.typeName || "text" };
+      const rawType = col.typeName || "text";
+      if (rawType.endsWith("[]")) {
+        schema[col.name] = { type: rawType.slice(0, -2) || "text", dims: 1 };
+      } else {
+        schema[col.name] = { type: rawType };
+      }
     }
     this.schema = schema;
     this.schemaJson = JSON.stringify(schema);
