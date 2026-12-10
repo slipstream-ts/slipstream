@@ -102,7 +102,7 @@ describe("CommitVisibilityGate", () => {
     const gate = new CommitVisibilityGate(5_000);
     gate.noteCommit(7);
     assert.equal(gate.requirement()?.maxWaitMs, 5_000);
-    gate.noteTimeout();
+    gate.noteTimeout(5_000);
     assert.equal(gate.requirement()?.maxWaitMs, 250);
     // The read of rows that move into a subquery shape keeps the full limit.
     assert.equal(gate.requirement(true)?.maxWaitMs, 5_000);
@@ -111,16 +111,29 @@ describe("CommitVisibilityGate", () => {
   it("returns to the full limit even when the short waits ran out too", async () => {
     const gate = new CommitVisibilityGate(60);
     gate.noteCommit(7);
-    gate.noteTimeout();
+    gate.noteTimeout(60);
     assert.equal(gate.requirement()?.maxWaitMs, 60);
     const slow = new CommitVisibilityGate(400);
     slow.noteCommit(7);
-    slow.noteTimeout();
+    slow.noteTimeout(400);
     await sleep(250);
-    slow.noteTimeout(); // a short wait ran out: must not push the full limit further away
+    slow.noteTimeout(250); // a short wait ran out: must not push the full limit further away
     assert.equal(slow.requirement()?.maxWaitMs, 250);
     await sleep(200);
+    // A short wait that began before the shortened period ended and ran out after it
+    // must not start a new period either.
+    slow.noteTimeout(250);
     assert.equal(slow.requirement()?.maxWaitMs, 400);
+  });
+
+  it("a full wait that runs out during the shortened period extends it", async () => {
+    const gate = new CommitVisibilityGate(400);
+    gate.noteCommit(7);
+    gate.noteTimeout(400);
+    await sleep(250);
+    gate.noteTimeout(400); // a move-in read waited the full limit: the standby is still away
+    await sleep(200);
+    assert.equal(gate.requirement()?.maxWaitMs, 250);
   });
 
   it("asks Postgres for a snapshot when commits pile up with no snapshot taken", async () => {

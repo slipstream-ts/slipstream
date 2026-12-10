@@ -295,6 +295,8 @@ interface PendingCall {
   batchError?: Error;
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
+  /** Wait limit of the visibility requirement sent with the request, if any. */
+  visibilityWaitMs?: number;
 }
 
 interface PoolSlot {
@@ -584,7 +586,8 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
             let err: Error;
             if (msg.name === "CommitNotVisibleError") {
               err = new CommitNotVisibleError(msg.message);
-              this.fallback.commitVisibility.noteTimeout();
+              // Only a wait of the full limit starts the shortened waits.
+              this.fallback.commitVisibility.noteTimeout(pending.visibilityWaitMs ?? 0);
             } else {
               err = new Error(msg.message);
               err.name = msg.name;
@@ -706,18 +709,19 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
         slot.idleTimer = undefined;
       }
       slot.worker.ref();
-      slot.inflight.set(req.id, {
-        onBatch,
-        batchChain: Promise.resolve(),
-        resolve: resolve as (v: unknown) => void,
-        reject,
-      });
       // Read as late as possible: commits noted after this point are in the caller's
       // buffer, and the worker takes the snapshot only after it receives the message.
       const visibility =
         req.action === "getRelationInfo" || req.action === "getRelationInfoByOid"
           ? undefined
           : this.fallback.commitVisibility.requirement(req.action === "queryRows");
+      slot.inflight.set(req.id, {
+        onBatch,
+        batchChain: Promise.resolve(),
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        visibilityWaitMs: visibility?.maxWaitMs,
+      });
       slot.worker.postMessage(visibility ? { ...req, visibility } : req);
     });
   }

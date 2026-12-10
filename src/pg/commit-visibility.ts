@@ -186,15 +186,16 @@ export class CommitVisibilityGate {
   }
 
   /**
-   * A snapshot waited its whole limit. Until the limit has passed once more, later
-   * snapshots give up after a short wait, so a standby outage does not hold a database
-   * connection for the full limit on every request. A short wait that runs out does not
-   * prolong this: once the time is up the next snapshot waits the full limit again, so
-   * a standby that is merely slow is not refused for good.
+   * A snapshot gave up after waiting `waitedLimitMs` (the `maxWaitMs` of the requirement
+   * it was given). When that was the full limit, later snapshots give up after a short
+   * wait until the limit has passed once more, so a standby outage does not hold a
+   * database connection for the full limit on every request. A short wait that runs out
+   * changes nothing, whenever it ends: once the time is up the next snapshot waits the
+   * full limit again, so a standby that is merely slow is not refused for good.
    */
-  noteTimeout(): void {
-    const now = Date.now();
-    if (now >= this.shortWaitUntil) this.shortWaitUntil = now + this.maxWaitMs;
+  noteTimeout(waitedLimitMs: number): void {
+    if (waitedLimitMs < this.maxWaitMs) return;
+    this.shortWaitUntil = Date.now() + this.maxWaitMs;
   }
 
   private maybeProbe(): void {

@@ -2128,7 +2128,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
       const remainingMs = required.maxWaitMs - (Date.now() - startedAt);
       if (remainingMs <= 0) {
-        this.commitVisibility.noteTimeout();
+        this.commitVisibility.noteTimeout(required.maxWaitMs);
         throw new CommitNotVisibleError();
       }
       // End the transaction before waiting, so the wait holds no snapshot open.
