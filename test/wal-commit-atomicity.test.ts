@@ -271,6 +271,47 @@ describe("a WAL commit that fails without a crash", () => {
     });
   });
 
+  it("the live query pass fails and then the store commit fails too: the dropped queries do not come back", async () => {
+    await withDbFile(async (dbFile) => {
+      const snapshotsAt = { txCount: 1 };
+      const { server, store } = await bootWithSyncedClients(dbFile, snapshotsAt);
+      try {
+        const ivm = server.liveQueryManager.getIvmStore();
+        const runInLazyBatch = ivm.runInLazyBatch.bind(ivm);
+        ivm.runInLazyBatch = <T>(fn: () => T): T =>
+          runInLazyBatch(() => {
+            fn();
+            ivm.runInLazyBatch = runInLazyBatch;
+            throw new Error("disk I/O error");
+          });
+        // The live queries are dropped inside the store transaction, and then that
+        // transaction rolls back: storage has every query again, as of before the
+        // commit, while memory has none.
+        failNextStoreCommit(store, "database or disk is full");
+        assert.throws(
+          () => applyWalCommit(server.shapeManager, server.liveQueryManager, TRANSACTIONS[1]!),
+          /database or disk is full/
+        );
+        assert.equal(store.getLastAppliedLsn(), 100n);
+
+        // Nothing in memory would apply the resent commits to those stored queries,
+        // so they must be gone from storage before the position moves past them.
+        assert.deepEqual(await resendFromSavedPosition(server), [200n, 300n]);
+      } finally {
+        await server.stop();
+      }
+
+      // A restart must not find them and serve them as they were.
+      const restarted = await startServer(dbFile, snapshotProvider(() => TRANSACTIONS.length));
+      try {
+        const fresh = SUBSCRIPTIONS.map((s) => newClient(s.name));
+        await assertAnswersMatchPostgres(restarted.server, fresh, TRANSACTIONS.length);
+      } finally {
+        await restarted.server.stop();
+      }
+    });
+  });
+
   it("the store commit fails: nothing is stored, Postgres resends, and no query applies the commit twice", async () => {
     await withDbFile(async (dbFile) => {
       const snapshotsAt = { txCount: 1 };

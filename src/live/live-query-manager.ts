@@ -1054,6 +1054,13 @@ export class LiveQueryManager {
    */
   private resetOwedAfterFailedCommit: Error | null = null;
   /**
+   * True when that reset ran inside the store transaction of the commit now being
+   * applied. Its deletes are only as durable as that transaction: if it rolls back,
+   * storage has every query again while memory has none, and the reset is owed anew
+   * (`handleFailedStoreCommit`).
+   */
+  private resetRanInOpenStoreTx = false;
+  /**
    * True with `ivmSqlitePath` or a caller's own `ivmStore` on disk: query state then
    * lives in a second SQLite file that cannot commit together with the shape store.
    */
@@ -1586,8 +1593,10 @@ export class LiveQueryManager {
    * rolls back, the position stays where it was and Postgres resends the commit.
    */
   public applyTransactionInStoreTx(tx: CommittedTransaction): void {
+    this.resetRanInOpenStoreTx = false;
     if (this.resetOwedAfterFailedCommit) {
       this.settleResetOwedAfterFailedCommit();
+      this.resetRanInOpenStoreTx = true;
     }
     try {
       if (this.ivmCommitsApart) {
@@ -1604,6 +1613,7 @@ export class LiveQueryManager {
       this.resetOwedAfterFailedCommit =
         err instanceof Error ? err : new Error(String(err));
       this.settleResetOwedAfterFailedCommit();
+      this.resetRanInOpenStoreTx = true;
     }
   }
 
@@ -1614,9 +1624,20 @@ export class LiveQueryManager {
    * buffered WAL of snapshots in flight) and would apply it a second time. They
    * can't be told apart cheaply from the ones it only passed by, so if the commit
    * touched any live query state at all, every live query is dropped.
+   *
+   * The same goes for a reset that ran inside that transaction: the rollback brought
+   * the stored queries back, and nothing in memory would apply the resent commits to
+   * them, so a restart would serve them as they were. It is done again here, outside
+   * the failed transaction.
    */
   public handleFailedStoreCommit(tx: CommittedTransaction, cause: unknown): void {
-    if (!this.resetOwedAfterFailedCommit && !this.commitTouchesLiveState(tx)) {
+    const resetWasRolledBack = this.resetRanInOpenStoreTx;
+    this.resetRanInOpenStoreTx = false;
+    if (
+      !resetWasRolledBack &&
+      !this.resetOwedAfterFailedCommit &&
+      !this.commitTouchesLiveState(tx)
+    ) {
       return;
     }
     this.resetOwedAfterFailedCommit ??=
