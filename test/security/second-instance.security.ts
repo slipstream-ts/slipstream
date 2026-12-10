@@ -12,6 +12,9 @@
  *     shared volume). The second one cannot know the shapes of the first.
  *   - Both use one storage directory (a rolling deploy on a volume). The new instance
  *     continues where the old one stopped, and clients must not have to start over.
+ *   - Storage of their own again, but nothing stops: the serving instance freezes for a
+ *     moment and Postgres ends its replication connection, the waiting instance takes
+ *     the slot, and the first one carries on without it.
  *
  * What must hold:
  *
@@ -473,4 +476,96 @@ describe("a rolling deploy on shared storage: the new instance starts before the
   });
 
   clientCases("on the waiting instance after the serving one died", () => phases[2], () => setupError, (c) => (c.route ? CRASH_GAP : undefined));
+});
+
+describe("the serving instance loses its replication connection for a moment while another one waits", { skip: !pgAvailable }, () => {
+  const stage = new Stage();
+  let a: TargetServer | undefined;
+  let b: TargetServer | undefined;
+  let setupError: string | undefined;
+  const phases: Array<Map<string, string | undefined>> = [];
+  const facts: {
+    swapMs?: number;
+    published?: string[];
+    loserAlive?: boolean;
+    loserHealth?: Answer;
+    backMs?: number;
+  } = {};
+
+  before(async () => {
+    try {
+      await stage.createTables();
+      a = await TargetServer.start({ env: ENV });
+      await stage.open(a);
+      b = await TargetServer.start({ env: ENV, streamId: a.streamId, startTimeoutMs: 3_000, keepUnhealthy: true });
+      await listening(b);
+
+      // The serving instance freezes (a stalled container, a long pause) and its
+      // replication connection is ended. The waiting instance takes the slot.
+      const [slot] = await rowsOf(stage.admin, `SELECT active_pid::text AS pid FROM pg_replication_slots WHERE slot_name = '${a.slotName}'`);
+      process.kill(a.pid!, "SIGSTOP");
+      try {
+        await stage.admin.query(`SELECT pg_terminate_backend(${Number(slot?.pid)})`);
+        facts.swapMs = await healthyWithin(b, TAKEOVER_LIMIT_MS);
+      } finally {
+        process.kill(a.pid!, "SIGCONT");
+      }
+      await sleep(1_000);
+      facts.loserAlive = a.alive();
+      facts.loserHealth = await answerOf(a, "/v1/health");
+
+      // The first instance is not ready any more, so clients are sent to the second.
+      // Its first transaction moves the slot past what the first instance had applied,
+      // which is when that one notices that it cannot continue from where it was.
+      stage.target = b;
+      phases[0] = await stage.settle(10_000);
+      await stage.write();
+      await sleep(2_000);
+      facts.published = await stage.publishedTables(a);
+      await stage.write();
+      phases[1] = await stage.settle(10_000);
+
+      // The second instance stops and the first one gets the slot back.
+      await b.end("SIGTERM");
+      facts.backMs = await healthyWithin(a, TAKEOVER_LIMIT_MS);
+      stage.target = a;
+      await stage.write();
+      phases[2] = await stage.settle(10_000);
+    } catch (err) {
+      setupError = String((err as Error)?.stack ?? err).slice(0, 600);
+    }
+  });
+
+  after(async () => {
+    await stage.close([a, b]);
+  });
+
+  const ready = (): void => assert.equal(setupError, undefined, "the scenario could not be set up");
+
+  it(`the waiting instance is ready within ${TAKEOVER_LIMIT_MS / 1000} s of the slot becoming free`, () => {
+    ready();
+    assert.ok(facts.swapMs !== undefined, "it never became healthy");
+  });
+
+  it("the instance that lost the slot keeps running and says it is not ready", () => {
+    ready();
+    assert.equal(facts.loserAlive, true, "it ended");
+    assert.equal(facts.loserHealth?.status, 503, `health answered ${facts.loserHealth?.status}`);
+  });
+
+  it("the instance that lost the slot leaves the publication of the serving one alone", knownGap(RETURN_GAP), () => {
+    ready();
+    assert.deepEqual(facts.published, [stage.children, stage.parents].sort(), "tables in the publication after the slot changed hands");
+  });
+
+  clientCases("on the instance that took the slot, before anything is written", () => phases[0], () => setupError);
+
+  clientCases("on the instance that took the slot, after writes", () => phases[1], () => setupError, () => RETURN_GAP);
+
+  it(`the first instance is ready within ${TAKEOVER_LIMIT_MS / 1000} s of the second one stopping`, () => {
+    ready();
+    assert.ok(facts.backMs !== undefined, "it never became healthy");
+  });
+
+  clientCases("back on the first instance after the second one stopped", () => phases[2], () => setupError);
 });
