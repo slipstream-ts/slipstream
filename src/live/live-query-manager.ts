@@ -19,6 +19,7 @@ import type { KeyValue } from "@tanstack/db-ivm";
 import { coerceTypedValue } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import { RELATION_CATALOG_VERSION } from "../pg/wire.ts";
+import { isTransientDatabaseError } from "../pg/transient-errors.ts";
 import type {
   PgOutputTransactionAssembler,
   SchemaChangeEvent,
@@ -3789,6 +3790,8 @@ export class LiveQueryManager {
     }
 
     for (const handle of liveHandles) {
+      // Restored by an earlier attempt that a database outage cut short.
+      if (this.byHandle.has(handle)) continue;
       const meta = this.store.getShapeMeta(handle);
       if (
         !meta ||
@@ -3821,7 +3824,11 @@ export class LiveQueryManager {
           this.knownRelationsByName.delete(`${f.relation.schema}.${f.relation.table}`);
           const fresh = await this.snapshotProvider
             .getRelationInfo?.(f.relation.schema, f.relation.table)
-            .catch(() => null);
+            .catch((err: unknown) => {
+              // Postgres unreachable: fail the restore (startup retries it) rather than the query.
+              if (isTransientDatabaseError(err)) throw err;
+              return null;
+            });
           if (fresh) this.recordKnownRelation(fresh);
         }
 
@@ -3973,6 +3980,9 @@ export class LiveQueryManager {
       } catch (err) {
         this.pendingPublicationRels.delete(handle);
         this.pushdownsByHandle.delete(handle);
+        // Postgres was unreachable, which says nothing about the query: keep what is stored and
+        // fail the restore, which startup retries (queries restored so far are kept).
+        if (isTransientDatabaseError(err)) throw err;
         this.ivmStore.deleteQueryAll(handle);
         this.store.deleteShape(handle);
         this.onQueryError?.(

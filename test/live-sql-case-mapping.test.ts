@@ -431,6 +431,68 @@ describe("live queries kept on disk from before the case-mapping change", () => 
   });
 });
 
+describe("restoring queries while Postgres is unreachable", () => {
+  it("keeps a query whose table metadata must be fetched again, and restores it later", async () => {
+    const rel: RelationInfo = {
+      oid: 9702,
+      schema: "public",
+      table: "words",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "s", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+      defaultCollation: { name: "en-US-x-icu", byteOrder: false, asciiCase: false, caseRules: "full", deterministic: true },
+      catalogVersion: 3,
+    };
+    const { caseRules: _dropped, ...withoutRules } = rel.defaultCollation!;
+    const old: RelationInfo = { ...rel, defaultCollation: withoutRules, catalogVersion: 2 };
+    const rows: RowData[] = [{ id: 1, s: "straße" }];
+    let served = old;
+    let reachable = true;
+    const down = () => new Error("PostgreSQL stream ended by server");
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_schema, table) {
+        if (!reachable) throw down();
+        return table === "words" ? served : null;
+      },
+      async queryTableSnapshot() {
+        if (!reachable) throw down();
+        return { relation: served, lsn: 20n, rows };
+      },
+    };
+    const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-case-outage-")), "shapes.db");
+    const sql = "SELECT id, upper(s) AS u FROM words";
+    let handle = "";
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+    try {
+      handle = (await manager1.getOrCreateQuery({ sql })).instance.handle;
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    served = rel;
+    reachable = false;
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
+    try {
+      await assert.rejects(manager2.ensureRehydrated(), /stream ended by server/);
+      assert.ok(store2.getShapeMeta(handle), "the stored query is not deleted");
+      assert.ok(manager2.getIvmStore().getQueryState(handle), "nor is its saved state");
+      reachable = true;
+      await manager2.ensureRehydrated();
+      const restored = manager2.getByHandle(handle);
+      assert.ok(restored, "the query keeps its handle");
+      assert.deepEqual(restored.getCurrentOrderedRows().map((r) => r.u), ["STRASSE"]);
+    } finally {
+      manager2.close();
+      store2.close();
+    }
+  });
+});
+
 describe("a query that reads no table", () => {
   it("fails, rather than guessing case rules, while the database's collation can't be read", async () => {
     const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-case-tableless-")), "shapes.db");
