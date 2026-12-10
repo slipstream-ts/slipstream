@@ -27,6 +27,7 @@ FUZZ_SEED=123 npm run test:security    # replay a fuzz failure
 | `disk.security.ts` | Another account on the same machine cannot read the data at rest. | Reads the storage directory after a sync: no credential is ever written, and the files must be private even in a directory the operator created. |
 | `listener.security.ts` | The server's own HTTPS port cannot be talked down to something weaker. | Handshakes with old protocol versions and with suites that have no encryption or no authentication, plain HTTP sent to the TLS port, the secret on HTTP/1.1 and HTTP/2, 1,000 connections that never start a handshake, and every wrong TLS setting, which must stop startup instead of falling back to plain HTTP. |
 | `schema-change.security.ts` | After a schema change a client holds what Postgres holds, or is told to start over. Data that was dropped is not served, and a filter or column list is never applied to a column that merely took over a name. | 21 kinds of change (columns added, dropped, renamed, retyped; names swapped under `columns` and `where`; migrations in one transaction; a moved primary key; truncate, rename, drop and recreate of the table), each made while the server runs and while it is down, on `/v1/shape` and `/v1/query`. A follower and a newly arriving client are compared with Postgres value by value. |
+| `table-locks.security.ts` | The server does not block the application's own queries. | Another session keeps a table open (a read in an open transaction, as `pg_dump` does, or an uncommitted write) while a client asks for the first shape on it. The application's own `SELECT` and `INSERT` on that table are timed, and so is a first shape on an unrelated table. |
 
 ## How leaks are detected
 
@@ -71,7 +72,9 @@ security options (#81), outages answered with 400 or 500 (#82), a frozen databas
 being noticed (#83), storage files readable by other local accounts and no `nosniff`
 header (#87), responses buffered whole for clients that do not read them (#89), a
 mistyped `ELECTRIC_HTTPS` starting the server without TLS (#93), a dropped table still
-being served and schema changes without a later write going unnoticed (#102).
+being served and schema changes without a later write going unnoticed (#102), table
+locks taken without a timeout, so a first shape can block the application's own queries
+on that table (#103).
 
 When you fix one, delete the wrapper in the same pull request. When you find a new
 weakness, add the attack to `corpus.ts` (or a bomb to `resource.security.ts`) first, see
