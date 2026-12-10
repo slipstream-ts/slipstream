@@ -190,6 +190,35 @@ describe("SilenceWatchdog", () => {
     void state;
   });
 
+  it("follows a timeout that changes while it runs", async () => {
+    let timeoutMs = 4000;
+    const { state, run } = harness({ timeoutMs: () => timeoutMs });
+    await run(1500);
+    assert.equal(state.timeouts, 0, "the longer timeout applies");
+    // The owner shortens it while the peer is already silent: silence so far counts.
+    timeoutMs = 1000;
+    await run(100);
+    assert.equal(state.timeouts, 1);
+
+    // And the other way round: a longer timeout gives a silent peer more time.
+    timeoutMs = 1000;
+    const second = harness({ timeoutMs: () => timeoutMs });
+    await second.run(900);
+    timeoutMs = 3000;
+    await second.run(2000);
+    assert.equal(second.state.timeouts, 0);
+    await second.run(200);
+    assert.equal(second.state.timeouts, 1);
+
+    // Zero means no timeout for now, not "time out at once".
+    timeoutMs = 1000;
+    const third = harness({ timeoutMs: () => timeoutMs });
+    timeoutMs = 0;
+    await third.run(5000);
+    assert.equal(third.state.timeouts, 0);
+    assert.equal(third.dog.running, true);
+  });
+
   it("stops itself when the connection is gone", async () => {
     const { state, dog, run } = harness();
     await run(300);
@@ -466,6 +495,129 @@ describe("connect deadline", () => {
 });
 
 const livePg = await probeLivePostgres();
+
+describe("a silent query whose connection wakes up while the probe is out", () => {
+  const frame = (type: string, payload: Buffer) => {
+    const head = Buffer.alloc(5);
+    head.write(type, 0, "latin1");
+    head.writeInt32BE(payload.length + 4, 1);
+    return Buffer.concat([head, payload]);
+  };
+  const authOk = frame("R", Buffer.from([0, 0, 0, 0]));
+  const ready = frame("Z", Buffer.from("I"));
+  const notice = frame("N", Buffer.from("SNOTICE\0Mstill working\0\0", "latin1"));
+  const done = frame("C", Buffer.from("SELECT 0\0", "latin1"));
+
+  /**
+   * Stands in for a Postgres that answers its first connection and no later one. Its
+   * first query is silent for `silentMs`, then sends a notice every 100 ms until
+   * `finishAfterMs`, then completes: the query is alive while new connections get no
+   * answer.
+   */
+  async function standIn(silentMs: number, finishAfterMs: number) {
+    const sockets = new Set<net.Socket>();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    let connections = 0;
+    let notices = 0;
+    const server = net.createServer((sock) => {
+      sockets.add(sock);
+      sock.on("error", () => {});
+      sock.on("close", () => sockets.delete(sock));
+      const first = ++connections === 1;
+      let started = false;
+      let querying = false;
+      sock.on("data", (chunk) => {
+        if (!first) return; // a later connection: accept and say nothing
+        if (!started) {
+          started = true; // the startup message
+          sock.write(Buffer.concat([authOk, ready]));
+          return;
+        }
+        if (chunk[0] !== 0x51 /* Q */ || querying) return;
+        querying = true;
+        const queryAt = Date.now();
+        const tick = () => {
+          if (sock.destroyed) return;
+          if (Date.now() - queryAt >= finishAfterMs) {
+            sock.write(Buffer.concat([done, ready]));
+            return;
+          }
+          sock.write(notice);
+          notices++;
+          timers.add(setTimeout(tick, 100));
+        };
+        timers.add(setTimeout(tick, silentMs));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    return {
+      port: (server.address() as net.AddressInfo).port,
+      connections: () => connections,
+      notices: () => notices,
+      close: async () => {
+        for (const t of timers) clearTimeout(t);
+        for (const s of sockets) s.destroy();
+        await new Promise<void>((r) => server.close(() => r()));
+      },
+    };
+  }
+
+  it("keeps the query: bytes on its own connection outweigh a probe that got no answer", async () => {
+    // Silent for 500 ms (the response timeout is 300 ms, so the probe goes out), then
+    // talking again well before the probe gives up at about 300 + 700 ms.
+    const srv = await standIn(500, 1600);
+    const client = new PostgresWireClient({
+      host: "127.0.0.1",
+      port: srv.port,
+      user: "postgres",
+      database: "postgres",
+      sslMode: "disable",
+      connectTimeoutMs: 700,
+      responseTimeoutMs: 300,
+    });
+    try {
+      await client.connect();
+      const startedAt = Date.now();
+      const res = await client.query("SELECT 1 WHERE false");
+      const took = Date.now() - startedAt;
+      assert.equal(res.length, 1);
+      assert.ok(took >= 1500, `the query ran to its end (took ${took} ms)`);
+      assert.equal(srv.connections(), 2, "the probe was sent, and got no answer");
+      assert.ok(srv.notices() >= 8, `notices sent: ${srv.notices()}`);
+      assert.equal(client.isConnected, true);
+    } finally {
+      await client.close().catch(() => {});
+      await srv.close();
+    }
+  });
+
+  it("still gives up when the connection stays silent while the probe gets no answer", async () => {
+    const srv = await standIn(60_000, 120_000);
+    const client = new PostgresWireClient({
+      host: "127.0.0.1",
+      port: srv.port,
+      user: "postgres",
+      database: "postgres",
+      sslMode: "disable",
+      connectTimeoutMs: 400,
+      responseTimeoutMs: 300,
+    });
+    try {
+      await client.connect();
+      const startedAt = Date.now();
+      await assert.rejects(client.query("SELECT 1"), (err: Error) => {
+        assert.match(err.message, /stopped answering: no response for/);
+        assert.equal(isTransientDatabaseError(err), true);
+        return true;
+      });
+      const took = Date.now() - startedAt;
+      assert.ok(took >= 650 && took < 5000, `took ${took} ms`);
+    } finally {
+      await client.close().catch(() => {});
+      await srv.close();
+    }
+  });
+});
 
 describe("a Postgres that goes quiet without closing its connections", { skip: !livePg }, () => {
   const target = parsePostgresUrl(LIVE_PG_URL);
@@ -1042,11 +1194,16 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
         assert.equal(await rows(), 0); // creates the shape, so the table is published
 
         /** The stream comes up, applies nothing, and goes quiet until it times out. */
+        let lastStallTookMs = 0;
         const stallOnce = async () => {
           const before = nextTimeouts.length;
           await until("replication is up", 20_000, async () => (await health()) === 200);
           proxy.freeze("drop");
-          await until("the stream times out", 30_000, () => nextTimeouts.length > before);
+          lastStallTookMs = await until(
+            "the stream times out",
+            30_000,
+            () => nextTimeouts.length > before
+          );
           proxy.thaw();
           return nextTimeouts[nextTimeouts.length - 1];
         };
@@ -1054,12 +1211,22 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
         assert.equal(await stallOnce(), 1500, "a first timeout changes nothing");
         assert.equal(await stallOnce(), 3000, "a second one in a row doubles it");
         assert.equal(await stallOnce(), 6000);
+        assert.ok(
+          lastStallTookMs >= 2500,
+          `the third stream was allowed the doubled 3 s (took ${lastStallTookMs} ms)`
+        );
 
-        // A commit gets through: whatever stalled the stream is behind us.
+        // A commit gets through: whatever stalled the stream is behind us. The stream
+        // that applied it started with the 6 s timeout. It must not keep it: the next
+        // outage, on that same stream, is noticed after the ordinary 1.5 s.
         await until("replication is up", 20_000, async () => (await health()) === 200);
         await admin.query(`INSERT INTO ${table} VALUES (1)`);
         await until("the commit is applied", 20_000, async () => (await rows()) === 1);
         assert.equal(await stallOnce(), 1500);
+        assert.ok(
+          lastStallTookMs < 4000,
+          `back to the 1.5 s timeout on the running stream (took ${lastStallTookMs} ms)`
+        );
       } finally {
         console.error = realError;
         proxy.thaw();

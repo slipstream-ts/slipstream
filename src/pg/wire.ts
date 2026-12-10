@@ -1292,7 +1292,10 @@ export class PostgresWireClient {
     /**
      * Supplies the idle timeout instead of `idleTimeoutMs` and is told how each stream
      * fared, so a caller that reconnects can lengthen the timeout when streams keep
-     * going quiet with nothing applied in between (see `ReplicationIdlePolicy`).
+     * going quiet with nothing applied in between (see `ReplicationIdlePolicy`). The
+     * policy's base is what `wal_sender_timeout` is set to; its current timeout is
+     * read while the stream runs, so a lengthened timeout ends with the first commit
+     * this stream applies.
      */
     idlePolicy?: ReplicationIdlePolicy;
     /** Called when the idle timeout fires, just before the stream is closed. */
@@ -1330,8 +1333,11 @@ export class PostgresWireClient {
       }
     }
 
+    // The timeout this stream starts with is the policy's base, not its current,
+    // lengthened value: the session's `wal_sender_timeout` cannot be changed once the
+    // stream runs, and the watchdog below must be able to come back down to it.
     let idleTimeoutMs =
-      options.idlePolicy?.timeoutMs ??
+      options.idlePolicy?.baseMs ??
       options.idleTimeoutMs ??
       (this.config.streamFactory
         ? 0
@@ -1415,9 +1421,19 @@ export class PostgresWireClient {
     // timeout as dead: close it, which ends the loop below with the timeout error, and
     // the caller reconnects from the last applied LSN exactly as it does after a
     // closed connection.
+    //
+    // After streams kept timing out with nothing applied, the policy allows a longer
+    // silence (see `ReplicationIdlePolicy`). It is read on every check, so the moment
+    // a commit is applied this stream is back to the ordinary timeout and a later
+    // outage is noticed as fast as on a fresh stream.
     const streamFrames = this.requireFrames();
     const streamWatchdog = new SilenceWatchdog({
-      timeoutMs: idleTimeoutMs,
+      timeoutMs: () =>
+        Math.max(idleTimeoutMs, options.idlePolicy?.timeoutMs ?? 0),
+      checkIntervalMs: Math.min(
+        5_000,
+        Math.max(20, Math.floor(idleTimeoutMs / 12))
+      ),
       quietAfterMs: 0,
       activity: () => streamFrames.dataEvents,
       isClosed: () => !this.isConnected,
@@ -1612,9 +1628,16 @@ export class PostgresWireClient {
       expecting: () => frames.hasWaiter && !this.streamingReplication,
       isClosed: () => !this.isConnected,
       onTimeout: async (silentMs) => {
+        const seen = frames.dataEvents;
         if (await probePostgresAnswers(this.config)) return true;
+        // The probe usually ends on a timer, and timers run before socket reads in
+        // an event-loop turn: let pending reads on this connection be counted first.
+        await new Promise<void>((resolve) => setImmediate(resolve));
         const sock = this.socket;
         if (!sock || sock.destroyed || !frames.hasWaiter) return true;
+        // This connection said something while the probe was out. Whatever is wrong
+        // with new connections, this query is being answered: keep waiting.
+        if (frames.dataEvents !== seen) return true;
         sock.destroy(
           new PgTimeoutError(
             `Postgres at ${this.config.host}:${this.config.port} stopped answering: no response for ${formatSeconds(Math.round(silentMs))} and a new connection got no answer either`

@@ -92,8 +92,12 @@ export function withDeadline<T>(
 }
 
 export interface SilenceWatchdogOptions {
-  /** Silence, in milliseconds, after which `onTimeout` runs. */
-  timeoutMs: number;
+  /**
+   * Silence, in milliseconds, after which `onTimeout` runs. A function is read on
+   * every check, so the timeout of a running watchdog can change; `0` or less then
+   * means "no timeout for now".
+   */
+  timeoutMs: number | (() => number);
   /** A counter that grows whenever the peer sends anything. */
   activity: () => number;
   /**
@@ -113,7 +117,10 @@ export interface SilenceWatchdogOptions {
    * closed). While a returned promise is pending no further checks run.
    */
   onTimeout: (silentMs: number) => boolean | Promise<boolean>;
-  /** How often to check (default: a twelfth of `timeoutMs`, between 20 ms and 5 s). */
+  /**
+   * How often to check (default: a twelfth of `timeoutMs` as it is when the watchdog
+   * is created, between 20 ms and 5 s).
+   */
   checkIntervalMs?: number;
   /** False leaves calling `check()` to the caller (tests with a fake clock). */
   autoCheck?: boolean;
@@ -147,7 +154,12 @@ export class SilenceWatchdog {
     this.now = opts.now ?? (() => performance.now());
     this.checkIntervalMs =
       opts.checkIntervalMs ??
-      Math.min(5_000, Math.max(20, Math.floor(opts.timeoutMs / 12)));
+      Math.min(5_000, Math.max(20, Math.floor(this.timeoutMs() / 12)));
+  }
+
+  private timeoutMs(): number {
+    const t = this.opts.timeoutMs;
+    return typeof t === "function" ? t() : t;
   }
 
   get running(): boolean {
@@ -155,7 +167,7 @@ export class SilenceWatchdog {
   }
 
   start(): void {
-    if (this.started || !(this.opts.timeoutMs > 0)) return;
+    if (this.started || !(this.timeoutMs() > 0)) return;
     this.started = true;
     const now = this.now();
     this.lastCount = this.opts.activity();
@@ -201,7 +213,8 @@ export class SilenceWatchdog {
     }
 
     const silentMs = now - this.lastActivityAt;
-    if (silentMs >= this.opts.timeoutMs) {
+    const timeoutMs = this.timeoutMs();
+    if (timeoutMs > 0 && silentMs >= timeoutMs) {
       this.decide(count);
       return;
     }
@@ -289,7 +302,10 @@ export class ReplicationIdlePolicy {
     this.now = opts.now ?? (() => performance.now());
   }
 
-  /** The timeout for the next stream (`0`: no timeout). */
+  /**
+   * The timeout that applies now (`0`: no timeout). A running stream reads it on
+   * every check, so it comes back down as soon as that stream applies a commit.
+   */
   get timeoutMs(): number {
     const scale = Math.min(this.maxScale, 2 ** Math.max(0, this.stalls - 1));
     return this.baseMs * scale;
