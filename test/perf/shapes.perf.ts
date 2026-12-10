@@ -133,7 +133,8 @@ describe("shape path costs", { skip: !pgAvailable }, () => {
 
   it("200 live clients each receive every change", async (t) => {
     const clients = 200;
-    const txs = 50;
+    // 30,000 deliveries: about half a second of server CPU, enough to measure in 10 ms ticks.
+    const txs = 150;
     const cursors: ShapeCursor[] = Array.from({ length: clients }, () => ({ ...all }));
     const { cost } = await target.measure(async () => {
       const followers = cursors.map((cursor) => followShape(target, { table }, cursor, txs));

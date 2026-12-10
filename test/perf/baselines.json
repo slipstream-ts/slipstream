@@ -6,7 +6,7 @@
     "note": "CPU time of test/perf/calibrate.ts on the machine that recorded these baselines; times below are in that machine's milliseconds"
   },
   "live.fanout.cpu_ms_per_1k_deliveries": {
-    "value": 18.5,
+    "value": 11.4,
     "unit": "ms",
     "kind": "budget",
     "tolerance": 1
@@ -121,6 +121,30 @@
     "kind": "exact",
     "note": "Postgres statements to come back with 43 shapes"
   },
+  "restart.stream.crash.cpu_ms_to_healthy": {
+    "value": 461,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "restart.stream.crash.statements": {
+    "value": 10,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 shapes"
+  },
+  "restart.stream.deploy.cpu_ms_to_healthy": {
+    "value": 424,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "restart.stream.deploy.statements": {
+    "value": 10,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 shapes"
+  },
   "shape.filtered.cpu_ms_per_shape": {
     "value": 12.2,
     "unit": "ms",
@@ -193,6 +217,26 @@
     "unit": "statements",
     "kind": "exact",
     "note": "Postgres statements while replicating 800 transactions to 120 clients"
+  },
+  "sustained.stream.burst.cpu_ms_per_tx": {
+    "value": 0.772,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction when writes arrive as fast as Postgres commits them"
+  },
+  "sustained.stream.cpu_ms_per_tx": {
+    "value": 1.51,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction (3 changes, delivered to about 13 streaming clients); 1000 divided by this is the transactions a second one core carries"
+  },
+  "sustained.stream.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while replicating 800 transactions to 120 streaming clients"
   },
   "wal.ingest.cpu_ms_per_1k_changes": {
     "value": 88.1,

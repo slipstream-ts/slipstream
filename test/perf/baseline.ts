@@ -162,5 +162,7 @@ export function flush(): void {
     const header = `| Metric | Measured | Baseline | Limit | |\n| --- | --- | --- | --- | --- |\n`;
     const note = calibrationMs === undefined ? "" : `\nThis machine runs the calibration workload in ${roundTo3(calibrationMs)} ms; times are scaled by ${roundTo3(machineFactor)}.\n`;
     fs.appendFileSync(REPORT, `${header}${rows.join("\n")}\n${note}\n`);
+    // A file with two suites calls this twice: each call reports only its own rows.
+    rows.length = 0;
   }
 }

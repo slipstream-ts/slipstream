@@ -5,7 +5,9 @@
  * long-polling over keep-alive connections, and a writer whose transactions insert a row,
  * move a row between two shapes and change a row in place. The benchmarks elsewhere in
  * this directory measure one thing at a time; this one answers "how many writes a second
- * can one core carry, and what does a crash or a deploy cost while it does".
+ * can one core carry, and what does a crash or a deploy cost while it does". It is asked
+ * twice: for clients that long-poll and for clients that hold one streaming (server-sent
+ * events) response open, because the two are served by different code.
  */
 
 import assert from "node:assert/strict";
@@ -49,18 +51,37 @@ class Fleet {
   errors = 0;
   /** 409 must-refetch answers: the client lost its place and had to start over. */
   refetches = 0;
+  /** Streaming responses the server ended (expected only around a restart, or after a minute). */
+  streamsEnded = 0;
   private readonly agent = new http.Agent({ keepAlive: true, maxSockets: Infinity });
   private readonly loops: Array<Promise<void>> = [];
   private stopped = false;
   private readonly target: PerfTarget;
   private readonly defs: Array<Record<string, string>>;
 
-  constructor(target: PerfTarget, defs: Array<Record<string, string>>, cursors: LogCursor[], clients: number) {
+  constructor(target: PerfTarget, defs: Array<Record<string, string>>, cursors: LogCursor[], clients: number, mode: "poll" | "stream" = "poll") {
     this.target = target;
     this.defs = defs;
     this.seen = Array.from({ length: clients }, () => new Set<number>());
     this.shapeOf = Array.from({ length: clients }, (_unused, c) => c % defs.length);
-    for (let c = 0; c < clients; c++) this.loops.push(this.follow(c, { ...cursors[this.shapeOf[c]!]! }));
+    for (let c = 0; c < clients; c++) {
+      const cursor = { ...cursors[this.shapeOf[c]!]! };
+      this.loops.push(mode === "poll" ? this.follow(c, cursor) : this.followStream(c, cursor));
+    }
+  }
+
+  private note(client: number, text: string): void {
+    const seen = this.seen[client]!;
+    const now = performance.now();
+    for (const match of text.matchAll(/"val":"m(\d+)"/g)) {
+      const seq = Number(match[1]);
+      if (seen.has(seq)) continue;
+      seen.add(seq);
+      if (!this.recording) continue;
+      const list = this.arrivals.get(seq);
+      if (list) list.push(now);
+      else this.arrivals.set(seq, [now]);
+    }
   }
 
   private get(params: Record<string, string>): Promise<Reply> {
@@ -80,7 +101,6 @@ class Fleet {
 
   private async follow(client: number, cursor: LogCursor): Promise<void> {
     const def = this.defs[this.shapeOf[client]!]!;
-    const seen = this.seen[client]!;
     while (!this.stopped) {
       const res = await this.get({
         ...def,
@@ -105,16 +125,69 @@ class Fleet {
       cursor.handle = String(res.headers["electric-handle"] ?? cursor.handle);
       cursor.offset = String(res.headers["electric-offset"] ?? cursor.offset);
       cursor.live = String(res.headers["electric-cursor"] ?? cursor.live);
-      if (res.status !== 200) continue;
-      const now = performance.now();
-      for (const match of res.body.matchAll(/"val":"m(\d+)"/g)) {
-        const seq = Number(match[1]);
-        if (seen.has(seq)) continue;
-        seen.add(seq);
-        if (!this.recording) continue;
-        const list = this.arrivals.get(seq);
-        if (list) list.push(now);
-        else this.arrivals.set(seq, [now]);
+      if (res.status === 200) this.note(client, res.body);
+    }
+  }
+
+  /**
+   * One streaming response, read to its end. As the official client does, the place to
+   * resume from is taken from each `up-to-date` event (`<global_last_seen_lsn>_0`), so rows
+   * of a batch that was cut off are asked for again.
+   */
+  private stream(client: number, def: Record<string, string>, cursor: LogCursor): Promise<"ended" | "refetch" | "error"> {
+    return new Promise((resolve) => {
+      const params = { ...def, handle: cursor.handle, offset: cursor.offset, live: "true", live_sse: "true" };
+      const req = http.get(
+        { host: "127.0.0.1", port: this.target.port, path: `/v1/shape?${new URLSearchParams(params)}`, agent: this.agent },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            resolve(res.statusCode === 409 ? "refetch" : "error");
+            return;
+          }
+          let buffered = "";
+          let outcome: "ended" | "refetch" = "ended";
+          res.on("data", (chunk: Buffer) => {
+            buffered += chunk.toString();
+            for (let end = buffered.indexOf("\n\n"); end >= 0; end = buffered.indexOf("\n\n")) {
+              const event = buffered.slice(0, end);
+              buffered = buffered.slice(end + 2);
+              if (!event.startsWith("data: ")) continue;
+              this.note(client, event);
+              if (!event.includes('"control"')) continue;
+              let headers: { control?: string; global_last_seen_lsn?: string } | undefined;
+              try {
+                headers = (JSON.parse(event.slice(6)) as { headers?: typeof headers }).headers;
+              } catch {
+                continue;
+              }
+              if (headers?.control === "must-refetch") outcome = "refetch";
+              if (headers?.control === "up-to-date" && headers.global_last_seen_lsn) cursor.offset = `${headers.global_last_seen_lsn}_0`;
+            }
+          });
+          res.on("end", () => resolve(outcome));
+          res.on("error", () => resolve("error"));
+        }
+      );
+      req.on("error", () => resolve("error"));
+    });
+  }
+
+  private async followStream(client: number, cursor: LogCursor): Promise<void> {
+    const def = this.defs[this.shapeOf[client]!]!;
+    while (!this.stopped) {
+      const outcome = await this.stream(client, def, cursor);
+      if (this.stopped) return;
+      this.polls++;
+      if (outcome === "refetch") {
+        this.refetches++;
+        const fresh = await syncShape(this.target, def).catch(() => undefined);
+        if (fresh) Object.assign(cursor, fresh);
+      } else if (outcome === "error") {
+        this.errors++;
+        await sleep(25);
+      } else {
+        this.streamsEnded++;
       }
     }
   }
@@ -153,10 +226,14 @@ function percentile(sorted: number[], p: number): number {
   return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] ?? 0;
 }
 
-describe("sustained load: 43 shapes, 120 live clients, one writer", { skip: !pgAvailable }, () => {
+for (const mode of ["poll", "stream"] as const) {
+// Metric names: the long-poll ones are plain, the streaming ones carry ".stream".
+const tag = mode === "poll" ? "" : ".stream";
+const how = mode === "poll" ? "long-polling" : "streaming";
+describe(`sustained load: 43 shapes, 120 ${how} clients, one writer`, { skip: !pgAvailable }, () => {
   let target: PerfTarget;
   let fleet: Fleet;
-  const table = tableName("sus");
+  const table = tableName(mode === "poll" ? "sus" : "sse");
   /** Markers written so far; marker `seq` goes to tenant `seq % TENANTS`. */
   let seq = 0;
   /** When each marker's transaction was acknowledged by Postgres. */
@@ -201,7 +278,7 @@ describe("sustained load: 43 shapes, 120 live clients, one writer", { skip: !pgA
     defs.push({ table, where: "tenant IN (0, 2, 5)" }, { table, where: "val LIKE 'v1%'" }, { table, where: "n > 1000 AND n <= 50000" });
     const cursors: LogCursor[] = [];
     for (const def of defs) cursors.push(await syncShape(target, def));
-    fleet = new Fleet(target, defs, cursors, CLIENTS);
+    fleet = new Fleet(target, defs, cursors, CLIENTS, mode);
     // Let every client park, then warm the path once.
     await sleep(300);
     await write(40, 0);
@@ -236,18 +313,19 @@ describe("sustained load: 43 shapes, 120 live clients, one writer", { skip: !pgA
     lags.sort((a, b) => a - b);
     assert.ok(lags.length >= txs, `only ${lags.length} deliveries were seen for ${txs} transactions`);
     assert.equal(fleet.refetches, 0, "a client was told to refetch under steady load");
+    assert.equal(fleet.streamsEnded, 0, "the server ended a streaming response under steady load");
 
-    gate(t, "sustained.statements", cost.statements, { unit: "statements", kind: "exact", note: "Postgres statements while replicating 800 transactions to 120 clients" });
-    gate(t, "sustained.cpu_ms_per_tx", cost.cpuMs / txs, {
+    gate(t, `sustained${tag}.statements`, cost.statements, { unit: "statements", kind: "exact", note: `Postgres statements while replicating 800 transactions to 120 ${how} clients` });
+    gate(t, `sustained${tag}.cpu_ms_per_tx`, cost.cpuMs / txs, {
       unit: "ms",
       kind: "budget",
       tolerance: 1,
       machine: true,
-      note: "server CPU per transaction (3 changes, about 13 long-poll answers); 1000 divided by this is the transactions a second one core carries",
+      note: `server CPU per transaction (3 changes, delivered to about 13 ${how} clients); 1000 divided by this is the transactions a second one core carries`,
     });
-    limit(t, "sustained.lag_p50_ms", percentile(lags, 0.5), 100, "ms", { machine: true });
-    limit(t, "sustained.lag_p99_ms", percentile(lags, 0.99), 300, "ms", { machine: true });
-    limit(t, "sustained.worst_stall_ms", cost.worstStallMs, STALL_LIMIT_MS, "ms", { machine: true });
+    limit(t, `sustained${tag}.lag_p50_ms`, percentile(lags, 0.5), 100, "ms", { machine: true });
+    limit(t, `sustained${tag}.lag_p99_ms`, percentile(lags, 0.99), 300, "ms", { machine: true });
+    limit(t, `sustained${tag}.worst_stall_ms`, cost.worstStallMs, STALL_LIMIT_MS, "ms", { machine: true });
   });
 
   let burst: Cost | undefined;
@@ -262,7 +340,7 @@ describe("sustained load: 43 shapes, 120 live clients, one writer", { skip: !pgA
       await fleet.waitCaughtUp(seq, 30_000);
       endToEndMs = performance.now() - started;
     });
-    gate(t, "sustained.burst.cpu_ms_per_tx", cost.cpuMs / txs, {
+    gate(t, `sustained${tag}.burst.cpu_ms_per_tx`, cost.cpuMs / txs, {
       unit: "ms",
       kind: "budget",
       tolerance: 1,
@@ -270,7 +348,7 @@ describe("sustained load: 43 shapes, 120 live clients, one writer", { skip: !pgA
       note: "server CPU per transaction when writes arrive as fast as Postgres commits them",
     });
     // The floor: 2 ms a transaction end to end is 500 transactions a second.
-    limit(t, "sustained.burst.ms_per_tx_end_to_end", endToEndMs / txs, 2, "ms", { machine: true });
+    limit(t, `sustained${tag}.burst.ms_per_tx_end_to_end`, endToEndMs / txs, 2, "ms", { machine: true });
     burst = cost;
   });
 
@@ -279,7 +357,7 @@ describe("sustained load: 43 shapes, 120 live clients, one writer", { skip: !pgA
     knownGap("WAL ingest does not yield to the event loop: 1,500 transactions across 43 shapes hold every request for about half a second (#79)"),
     (t) => {
       assert.ok(burst, "the burst test did not run");
-      limit(t, "sustained.burst.worst_stall_ms", burst.worstStallMs, STALL_TARGET_MS, "ms", { machine: true });
+      limit(t, `sustained${tag}.burst.worst_stall_ms`, burst.worstStallMs, STALL_TARGET_MS, "ms", { machine: true });
     }
   );
 
@@ -320,15 +398,16 @@ describe("sustained load: 43 shapes, 120 live clients, one writer", { skip: !pgA
       const afterwards = target.proxy.counts();
 
       assert.equal(fleet.refetches - refetchesBefore, 0, "clients lost their place: the restart answered 409 must-refetch");
-      gate(t, `restart.${key}.statements`, afterwards.statements - before.statements, {
+      gate(t, `restart${tag}.${key}.statements`, afterwards.statements - before.statements, {
         unit: "statements",
         kind: "exact",
         note: "Postgres statements to come back with 43 shapes",
       });
-      gate(t, `restart.${key}.cpu_ms_to_healthy`, cpuToHealthy, { unit: "ms", kind: "budget", tolerance: 1, machine: true });
-      if (signal === "SIGTERM") limit(t, "restart.deploy.exit_ms", exitMs, 2_000, "ms", { machine: true });
-      limit(t, `restart.${key}.start_ms`, startMs, 2_000, "ms", { machine: true });
-      limit(t, `restart.${key}.clients_current_ms`, caughtUpMs, 4_000, "ms", { machine: true });
+      gate(t, `restart${tag}.${key}.cpu_ms_to_healthy`, cpuToHealthy, { unit: "ms", kind: "budget", tolerance: 1, machine: true });
+      if (signal === "SIGTERM") limit(t, `restart${tag}.deploy.exit_ms`, exitMs, 2_000, "ms", { machine: true });
+      limit(t, `restart${tag}.${key}.start_ms`, startMs, 2_000, "ms", { machine: true });
+      limit(t, `restart${tag}.${key}.clients_current_ms`, caughtUpMs, 4_000, "ms", { machine: true });
     });
   }
 });
+}
