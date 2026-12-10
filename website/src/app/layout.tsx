@@ -17,6 +17,7 @@ export default function RootLayout({
   return (
     <html
       lang="en"
+      data-scroll-behavior="smooth"
       className={`${GeistSans.variable} ${GeistMono.variable}`}
     >
       <body className="bg-[#040507] text-[#0b222c] antialiased">

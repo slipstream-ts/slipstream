@@ -24,7 +24,7 @@ export function DocCode({
   };
 
   return (
-    <div className="my-6 overflow-hidden border border-[#0b222c]/20 bg-[#040507] text-white">
+    <div className="-mx-6 my-6 overflow-hidden border-y border-[#0b222c]/20 bg-[#040507] text-white sm:mx-0 sm:border">
       <div className="flex items-center justify-between border-b border-white/12 bg-[#0a0d12] px-4 py-2 font-mono text-[11px] tracking-[0.08em]">
         <div className="flex items-center gap-2.5 text-zinc-400">
           <span className="inline-block h-1.5 w-1.5 bg-[#1f69eb]" />
