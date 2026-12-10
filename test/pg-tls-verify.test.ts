@@ -247,6 +247,24 @@ describe("Postgres TLS verification modes", () => {
     }
   });
 
+  it("verifies against an explicit tlsOptions.servername (tunnel to an IP)", async () => {
+    const pg = await mockTlsPostgres(dnsOnlyCert);
+    try {
+      const config = parsePostgresUrl(
+        `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-full&sslrootcert=${encodeURIComponent(caPath)}`
+      );
+      const client = new PostgresWireClient({
+        ...config,
+        tlsOptions: { servername: "db.example.internal" },
+      });
+      await client.connect();
+      assert.equal(client.isTls, true);
+      await client.close();
+    } finally {
+      await pg.close();
+    }
+  });
+
   it("closes the connection when sslcert/sslkey are not valid PEM", async () => {
     const pg = await mockTlsPostgres(ipCert);
     const junk = path.join(dir, "junk.pem");

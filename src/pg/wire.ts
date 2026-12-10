@@ -120,24 +120,32 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
   // URL parameters win; libpq's PGSSL* environment variables are the fallback.
   const param = (name: string, envName: string): string | undefined =>
     url.searchParams.get(name) ?? (process.env[envName] || undefined);
-  const rawSslMode = param("sslmode", "PGSSLMODE")?.toLowerCase();
+  // Explicit URL settings (sslmode, then ssl=true|false) win over PGSSLMODE, so the
+  // environment can never downgrade a URL that asks for TLS.
+  const urlSslMode = url.searchParams.get("sslmode")?.toLowerCase();
   const rawSsl = url.searchParams.get("ssl")?.toLowerCase();
-  let sslMode: PgSslMode = "disable";
-  if (rawSslMode) {
+  const envSslMode = process.env.PGSSLMODE?.toLowerCase();
+  const checkSslMode = (raw: string): PgSslMode => {
     // A typo here used to fall through to "disable" and connect in plaintext. libpq
     // refuses unknown values, and so do we.
-    if (!SSL_MODES.has(rawSslMode)) {
+    if (!SSL_MODES.has(raw)) {
       throw new Error(
-        `Invalid sslmode "${rawSslMode}" in DATABASE_URL (or PGSSLMODE); use one of ${[...SSL_MODES].join(", ")}`
+        `Invalid sslmode "${raw}" in DATABASE_URL (or PGSSLMODE); use one of ${[...SSL_MODES].join(", ")}`
       );
     }
-    sslMode = rawSslMode as PgSslMode;
+    return raw as PgSslMode;
+  };
+  let sslMode: PgSslMode = "disable";
+  if (urlSslMode) {
+    sslMode = checkSslMode(urlSslMode);
   } else if (rawSsl) {
     if (rawSsl === "true" || rawSsl === "1" || rawSsl === "require") {
       sslMode = "require";
     } else if (rawSsl !== "false" && rawSsl !== "0" && rawSsl !== "disable") {
       throw new Error(`Invalid ssl value "${rawSsl}" in DATABASE_URL; use true or false, or sslmode=...`);
     }
+  } else if (envSslMode) {
+    sslMode = checkSslMode(envSslMode);
   }
   const sslRootCert = param("sslrootcert", "PGSSLROOTCERT");
   // libpq: with a root CA file, sslmode=require also verifies the server's chain.
@@ -711,13 +719,14 @@ async function negotiatePostgresTls(
     // Node checks the certificate against `servername || host || "localhost"`. SNI may
     // not carry an IP address, so without an explicit check a verify-full connection to
     // an IP literal was compared with "localhost" and always failed. verify-ca checks
-    // the chain only, like libpq.
+    // the chain only, like libpq. An explicit tlsOptions.servername (e.g. through a
+    // tunnel) is still the name the certificate must carry.
     const checkServerIdentity =
       config.tlsOptions?.checkServerIdentity ??
       (mode === "verify-ca"
         ? () => undefined
         : (_host: string, cert: tls.PeerCertificate) =>
-            tls.checkServerIdentity(config.host, cert));
+            tls.checkServerIdentity(config.tlsOptions?.servername ?? config.host, cert));
     const fileOptions: tls.ConnectionOptions = {};
     if (config.sslMinProtocolVersion) fileOptions.minVersion = config.sslMinProtocolVersion;
     if (config.sslMaxProtocolVersion) fileOptions.maxVersion = config.sslMaxProtocolVersion;

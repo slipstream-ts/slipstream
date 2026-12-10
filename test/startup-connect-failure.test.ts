@@ -64,6 +64,7 @@ describe("startup when replication is refused", () => {
         HOST: "127.0.0.1",
         PORT: String(httpPort),
         ELECTRIC_STORAGE_DIR: dir,
+        SQLITE_PATH: path.join(dir, "shapes.sqlite"),
       },
       stdio: ["ignore", "pipe", "pipe"],
     });

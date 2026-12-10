@@ -82,6 +82,15 @@ describe("DATABASE_URL sslmode validation", () => {
     assert.throws(() => parsePostgresUrl(BASE), /Invalid sslmode "verify_full".*PGSSLMODE/);
   });
 
+  it("lets URL TLS settings win over PGSSLMODE", () => {
+    process.env.PGSSLMODE = "disable";
+    assert.equal(parsePostgresUrl(`${BASE}?ssl=true`).sslMode, "require");
+    assert.equal(parsePostgresUrl(`${BASE}?sslmode=verify-full`).sslMode, "verify-full");
+    assert.equal(parsePostgresUrl(BASE).sslMode, "disable");
+    process.env.PGSSLMODE = "require";
+    assert.equal(parsePostgresUrl(BASE).sslMode, "require");
+  });
+
   it("accepts every libpq sslmode, case-insensitively", () => {
     for (const mode of ["disable", "allow", "prefer", "require", "verify-ca", "verify-full", "no-verify"]) {
       assert.equal(parsePostgresUrl(`${BASE}?sslmode=${mode.toUpperCase()}`).sslMode, mode);
