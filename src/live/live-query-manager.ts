@@ -17,6 +17,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
 import { notSyncableMessage } from "../engine/key.ts";
+import { projectChangeOntoRoot } from "../engine/partitions.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
@@ -69,7 +70,11 @@ import {
   type TablePushdownPredicate,
 } from "./predicate-pushdown.ts";
 import type { SharedRightTableDescriptor } from "./sql-compiler.ts";
-import { canonicalValueKey, type TupleValues } from "./sql-evaluator.ts";
+import {
+  canonicalValueKey,
+  findColumnIndex,
+  type TupleValues,
+} from "./sql-evaluator.ts";
 import {
   buildDeltaMapFromItems,
   decodeIvmValue,
@@ -998,6 +1003,20 @@ export class LiveQueryManager {
   private readonly inflightWakes = new Map<string, Promise<void>>();
   /** Table `"schema.table"` -> `O(1)` equality partition router + unpartitioned fallback! */
   private readonly tableRouters = new Map<string, LiveTableRouter>();
+  /**
+   * Tables live queries read whose rows are stored in other tables: partitioned tables and
+   * tables others inherit from (`"schema.table"` -> catalog relation listing every table
+   * below it). Postgres replicates a row under the table it is stored in (a partition, a
+   * child), never under the table a query names, so `applyTransaction` copies each such
+   * change onto every table here above it (#118).
+   */
+  private readonly hierarchyRoots = new Map<string, RelationInfo>();
+  /** `"schema.table"` of a partition or child table -> the tracked tables above it. */
+  private readonly rootsByChild = new Map<string, Set<string>>();
+  /** OIDs of tracked tables and every table below them. */
+  private readonly hierarchyOids = new Set<number>();
+  /** OIDs whose `Relation` frame was already checked against the tracked tables. */
+  private readonly hierarchyInspectedOids = new Set<number>();
   private readonly instanceTableEqBinding = new Map<
     string,
     Map<string, { col: string; valKey: string }>
@@ -1536,10 +1555,12 @@ export class LiveQueryManager {
    * or unpartitioned fallbacks — coercing each WAL row at most **once** per transaction
    * and isolating per-query errors.
    */
-  public async applyTransaction(tx: CommittedTransaction): Promise<void> {
-    if (tx.lsn > this.globalLastSeenLsn) {
-      this.globalLastSeenLsn = tx.lsn;
+  public async applyTransaction(rawTx: CommittedTransaction): Promise<void> {
+    if (rawTx.lsn > this.globalLastSeenLsn) {
+      this.globalLastSeenLsn = rawTx.lsn;
     }
+    const { tx, truncatedRoots } = this.expandHierarchyChanges(rawTx);
+    if (truncatedRoots) this.invalidateTruncatedRoots(truncatedRoots);
 
     const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
@@ -1913,18 +1934,222 @@ export class LiveQueryManager {
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
     const tKey = `${evt.current.schema}.${evt.current.table}`;
-    const router = this.tableRouters.get(tKey);
-    if (!router) return;
-    for (const inst of [...router.all]) {
-      this.isolateQueryError(
-        inst,
-        new Error(`Schema changed on referenced table "${tKey}"`)
-      );
+    // A column change on a partitioned table reaches the stream as one on each partition.
+    const keys = [tKey, ...(this.rootsByChild.get(tKey) ?? [])];
+    for (const key of keys) {
+      const router = this.tableRouters.get(key);
+      if (!router) continue;
+      for (const inst of [...router.all]) {
+        this.isolateQueryError(
+          inst,
+          new Error(`Schema changed on referenced table "${key}"`)
+        );
+      }
     }
   }
 
-  public handleObservedRelation(rel: RelationInfo): void {
+  public async handleObservedRelation(rel: RelationInfo): Promise<void> {
     this.recordKnownRelation(rel);
+    await this.refreshHierarchiesOnRelation(rel);
+  }
+
+  // ==========================================================================
+  // Partitioned tables and table inheritance (#118)
+  // ==========================================================================
+
+  /**
+   * Starts (or refreshes) routing the changes of the tables below `rel` to it, when `rel`
+   * is a partitioned table or has tables that inherit from it. Only catalog relations
+   * (`relkind` set) are trusted: a `Relation` frame from the stream carries the children
+   * a relation was seeded with, which can be out of date.
+   */
+  private trackHierarchy(rel: RelationInfo): void {
+    if (rel.relkind === undefined) return;
+    const key = `${rel.schema}.${rel.table}`;
+    const hasChildren = (rel.children?.length ?? 0) > 0;
+    if (!hasChildren && rel.relkind !== "p") {
+      if (this.hierarchyRoots.delete(key)) this.rebuildHierarchyIndex();
+      return;
+    }
+    this.hierarchyRoots.set(key, rel);
+    this.rebuildHierarchyIndex();
+  }
+
+  private rebuildHierarchyIndex(): void {
+    this.rootsByChild.clear();
+    this.hierarchyOids.clear();
+    for (const [rootKey, root] of this.hierarchyRoots) {
+      this.hierarchyOids.add(root.oid);
+      for (const child of root.children ?? []) {
+        const childKey = `${child.schema}.${child.table}`;
+        if (childKey === rootKey) continue;
+        let roots = this.rootsByChild.get(childKey);
+        if (!roots) {
+          roots = new Set();
+          this.rootsByChild.set(childKey, roots);
+        }
+        roots.add(rootKey);
+        if (child.oid !== undefined) this.hierarchyOids.add(child.oid);
+      }
+    }
+  }
+
+  /** Whether a live query being served or loading reads the table `key`. */
+  private isTableInUse(key: string): boolean {
+    return (
+      (this.tableRouters.get(key)?.all.size ?? 0) > 0 ||
+      (this.inFlightWalBuffersByTable.get(key)?.size ?? 0) > 0
+    );
+  }
+
+  /**
+   * A `Relation` frame arrives before the first change of a table in each replication
+   * session, and again after the table's definition changed: the first write to a
+   * partition created or attached since, or to one detached from its parent. Re-reads the
+   * tracked tables from the catalog then, so their changes go where they belong now.
+   * Tables no live query reads any more stop being tracked.
+   */
+  private async refreshHierarchiesOnRelation(rel: RelationInfo): Promise<void> {
+    if (this.hierarchyRoots.size === 0) return;
+    if (
+      this.hierarchyInspectedOids.has(rel.oid) &&
+      !this.hierarchyOids.has(rel.oid)
+    ) {
+      return;
+    }
+    this.hierarchyInspectedOids.add(rel.oid);
+    const provider = this.snapshotProvider;
+    let changed = false;
+    for (const [key, root] of [...this.hierarchyRoots]) {
+      if (!this.isTableInUse(key)) {
+        this.hierarchyRoots.delete(key);
+        changed = true;
+        continue;
+      }
+      let fresh: RelationInfo | null = null;
+      try {
+        fresh = provider.getRelationInfoByOid
+          ? await provider.getRelationInfoByOid(root.oid)
+          : provider.getRelationInfo
+            ? await provider.getRelationInfo(root.schema, root.table)
+            : null;
+      } catch {
+        // Keep the routing we have; the next relation frame tries again.
+        this.hierarchyInspectedOids.delete(rel.oid);
+        continue;
+      }
+      // A dropped or renamed table is the schema watcher's to report.
+      if (
+        !fresh ||
+        fresh.oid !== root.oid ||
+        `${fresh.schema}.${fresh.table}` !== key
+      ) {
+        continue;
+      }
+      this.hierarchyRoots.set(key, fresh);
+      changed = true;
+    }
+    if (changed) this.rebuildHierarchyIndex();
+  }
+
+  /**
+   * Copies each change written to a partition or child table onto every tracked table
+   * above it (cut down to that table's columns), so live queries that name the parent see
+   * it. A truncated partition cannot be replayed on the parent (which of its rows came
+   * from that partition is not known), so the parents are returned to be re-read instead.
+   */
+  private expandHierarchyChanges(tx: CommittedTransaction): {
+    tx: CommittedTransaction;
+    truncatedRoots: Set<string> | null;
+  } {
+    if (this.rootsByChild.size === 0) return { tx, truncatedRoots: null };
+    let out: WalChange[] | null = null;
+    let truncatedRoots: Set<string> | null = null;
+    const changes = tx.changes;
+    for (let i = 0; i < changes.length; i++) {
+      const change = changes[i]!;
+      if (change.kind === "truncate") {
+        for (const rel of change.relations) {
+          const roots = this.rootsByChild.get(`${rel.schema}.${rel.table}`);
+          if (!roots) continue;
+          truncatedRoots ??= new Set();
+          for (const r of roots) truncatedRoots.add(r);
+        }
+        out?.push(change);
+        continue;
+      }
+      const roots = this.rootsByChild.get(
+        `${change.relation.schema}.${change.relation.table}`
+      );
+      if (!roots) {
+        out?.push(change);
+        continue;
+      }
+      out ??= changes.slice(0, i);
+      out.push(change);
+      for (const rootKey of roots) {
+        const root = this.hierarchyRoots.get(rootKey);
+        if (root) out.push(projectChangeOntoRoot(change, root));
+      }
+    }
+    return {
+      tx: out ? { ...tx, changes: out } : tx,
+      truncatedRoots,
+    };
+  }
+
+  /**
+   * Live queries on a table one of whose partitions (or children) was truncated are
+   * dropped, so clients refetch (`409`), and loading ones are asked to retry (`503`).
+   */
+  private invalidateTruncatedRoots(roots: Set<string>): void {
+    for (const key of roots) {
+      const router = this.tableRouters.get(key);
+      if (router) {
+        for (const inst of [...router.all]) {
+          this.isolateQueryError(
+            inst,
+            new Error(`A table below referenced table "${key}" was truncated`)
+          );
+        }
+      }
+      const loading = this.inFlightWalBuffersByTable.get(key);
+      if (loading) {
+        for (const buf of [...loading]) {
+          buf.triggerOverflow(
+            `A table below referenced table "${key}" was truncated while the live query was loading`
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * What to register on `PublicationManager` for these tables: each table, and every table
+   * below a partitioned or inherited one. Registering the children themselves makes the
+   * publication manager give them `REPLICA IDENTITY FULL` (a deleted row in a child must
+   * arrive whole to be removed from the parent's results) and, with `ADD TABLE ONLY`, is
+   * what publishes an inherited child at all.
+   */
+  private publicationRelsFor(
+    rels: Iterable<RelationInfo>
+  ): PublishedRelation[] {
+    const out: PublishedRelation[] = [];
+    const seen = new Set<string>();
+    const add = (r: PublishedRelation) => {
+      const k = `${r.schema}.${r.table}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(r);
+    };
+    for (const rel of rels) {
+      add({ oid: rel.oid, schema: rel.schema, table: rel.table });
+      for (const child of rel.children ?? []) {
+        if (child.oid === undefined) continue;
+        add({ oid: child.oid, schema: child.schema, table: child.table });
+      }
+    }
+    return out;
   }
 
   public getKnownRelations(): RelationInfo[] {
@@ -2288,7 +2513,7 @@ export class LiveQueryManager {
     // 2. Unqualified columns in multi-table joins can resolve unambiguously for `WHERE` pushdown!
     let publishedPreSnapshot = false;
     if (parsed.baseTables.length > 0 && this.snapshotProvider.getRelationInfo) {
-      const preRels: PublishedRelation[] = [];
+      const preRels: RelationInfo[] = [];
       for (const qt of parsed.baseTables) {
         const rel = await this.snapshotProvider.getRelationInfo(
           qt.schema,
@@ -2299,14 +2524,19 @@ export class LiveQueryManager {
           const notSyncable = notSyncableMessage(rel);
           if (notSyncable) throw new LiveSqlValidationError(notSyncable);
           this.recordKnownRelation(rel);
-          preRels.push({ oid: rel.oid, schema: rel.schema, table: rel.table });
+          // Before the snapshot starts, so changes written meanwhile reach it (#118).
+          this.trackHierarchy(rel);
+          preRels.push(rel);
         }
       }
       if (
         this.publicationManager &&
         preRels.length === parsed.baseTables.length
       ) {
-        await this.publicationManager.addShape(handle, preRels);
+        await this.publicationManager.addShape(
+          handle,
+          this.publicationRelsFor(preRels)
+        );
         publishedPreSnapshot = true;
       }
     }
@@ -2357,18 +2587,17 @@ export class LiveQueryManager {
               parsed.baseTables.length > 0 &&
               !publishedPreSnapshot
             ) {
-              const snapRels: PublishedRelation[] = [...metas.values()].map(
+              const snapRels: RelationInfo[] = [...metas.values()].map(
                 (m) => {
                   const notSyncable = notSyncableMessage(m.relation);
                   if (notSyncable) throw new LiveSqlValidationError(notSyncable);
-                  return {
-                    oid: m.relation.oid,
-                    schema: m.relation.schema,
-                    table: m.relation.table,
-                  };
+                  return m.relation;
                 }
               );
-              await this.publicationManager.addShape(handle, snapRels);
+              await this.publicationManager.addShape(
+                handle,
+                this.publicationRelsFor(snapRels)
+              );
             }
           }
         );
@@ -3594,6 +3823,13 @@ export class LiveQueryManager {
     this.byHandle.set(inst.handle, inst);
     this.byQueryKey.set(inst.queryKey, inst);
     this.attachSharedJoinsForInstance(inst);
+    // Restored queries learn their tables here (#118). A table already tracked keeps the
+    // relation it has, which may be fresher than the one this query was built on.
+    for (const rel of inst.getTableRelations()) {
+      if (!this.hierarchyRoots.has(`${rel.schema}.${rel.table}`)) {
+        this.trackHierarchy(rel);
+      }
+    }
 
     const sharedTables = inst.getSharedRightTables();
     const pushdowns = this.pushdownsByHandle.get(inst.handle);
@@ -3629,9 +3865,7 @@ export class LiveQueryManager {
 
       if (rel && push && push.equalityCandidates.length > 0) {
         for (const cand of push.equalityCandidates) {
-          const colInfo = rel.columns.find(
-            (c) => c.name.toLowerCase() === cand.column.toLowerCase()
-          );
+          const colInfo = rel.columns[findColumnIndex(rel.columns, cand.column)];
           if (!colInfo || (colInfo.dimensions ?? 0) > 0) continue;
           const tName = colInfo.typeName.toLowerCase();
           if (!EXACT_EQUALITY_PARTITION_TYPES.has(tName)) continue;
@@ -3811,12 +4045,8 @@ export class LiveQueryManager {
           ) {
             this.registerInstance(inst);
             if (this.publicationManager && persistedIvm.fences.length > 0) {
-              const snapRels: PublishedRelation[] = persistedIvm.fences.map(
-                (f) => ({
-                  oid: f.relation.oid,
-                  schema: f.relation.schema,
-                  table: f.relation.table,
-                })
+              const snapRels = this.publicationRelsFor(
+                persistedIvm.fences.map((f) => f.relation)
               );
               this.pendingPublicationRels.set(handle, {
                 rels: snapRels,
@@ -3875,13 +4105,9 @@ export class LiveQueryManager {
                   this.publicationManager &&
                   parsed.baseTables.length > 0
                 ) {
-                  const snapRels: PublishedRelation[] = [
-                    ...streamedMetas.values(),
-                  ].map((m) => ({
-                    oid: m.relation.oid,
-                    schema: m.relation.schema,
-                    table: m.relation.table,
-                  }));
+                  const snapRels = this.publicationRelsFor(
+                    [...streamedMetas.values()].map((m) => m.relation)
+                  );
                   await this.publicationManager.addShape(handle, snapRels);
                 }
               }
@@ -3896,12 +4122,8 @@ export class LiveQueryManager {
             this.publicationManager &&
             parsed.baseTables.length > 0
           ) {
-            const snapRels: PublishedRelation[] = [...metas.values()].map(
-              (m) => ({
-                oid: m.relation.oid,
-                schema: m.relation.schema,
-                table: m.relation.table,
-              })
+            const snapRels = this.publicationRelsFor(
+              [...metas.values()].map((m) => m.relation)
             );
             this.pendingPublicationRels.set(handle, {
               rels: snapRels,

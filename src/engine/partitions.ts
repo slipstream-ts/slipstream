@@ -279,7 +279,7 @@ function pick(row: RowData, names: Set<string>): RowData {
   return out;
 }
 
-function projectChangeOntoRoot(
+export function projectChangeOntoRoot(
   change: Exclude<WalChange, { kind: "truncate" }>,
   rootRel: RelationInfo
 ): Exclude<WalChange, { kind: "truncate" }> {

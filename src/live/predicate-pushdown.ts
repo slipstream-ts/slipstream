@@ -50,6 +50,7 @@ import {
   canonicalValueKey,
   evalSqlExpr,
   evalSqlPredicate,
+  findColumnIndex,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
@@ -260,9 +261,7 @@ export function tryCompileStatelessLinearQuery(options: {
   if (innerProjectedCols) {
     const projectedRelIndices: number[] = [];
     for (const projCol of innerProjectedCols) {
-      const relIdx = relation.columns.findIndex(
-        (c) => c.name.toLowerCase() === projCol.toLowerCase()
-      );
+      const relIdx = findColumnIndex(relation.columns, projCol);
       if (relIdx < 0) return null;
       projectedRelIndices.push(relIdx);
     }

@@ -2086,7 +2086,7 @@ async function runReplicationWithReconnect(opts: {
         },
         onRelation: async (rel) => {
           await opts.shapeManager.handleObservedRelation(rel);
-          opts.liveQueryManager.handleObservedRelation(rel);
+          await opts.liveQueryManager.handleObservedRelation(rel);
         },
         onTransaction: async (tx) => {
           await opts.shapeManager.applyTransaction(tx);
