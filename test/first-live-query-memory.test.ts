@@ -194,18 +194,22 @@ describe(
         }
       })();
 
-      // Enough distinct parses that V8 would tier the parser up without the flag.
-      for (let i = 0; i < 40; i++) {
-        const sql = `select g, g * ${i} as v from generate_series(1, 3) g where g > ${i % 2} order by 1`;
-        const res = await fetch(
-          `http://127.0.0.1:${port}/v1/query?offset=-1&sql=${encodeURIComponent(sql)}`
-        );
-        const body = await res.text();
-        assert.equal(res.status, 200, body);
+      try {
+        // Enough distinct parses that V8 would tier the parser up without the flag.
+        for (let i = 0; i < 40; i++) {
+          const sql = `select g, g * ${i} as v from generate_series(1, 3) g where g > ${i % 2} order by 1`;
+          const res = await fetch(
+            `http://127.0.0.1:${port}/v1/query?offset=-1&sql=${encodeURIComponent(sql)}`
+          );
+          const body = await res.text();
+          assert.equal(res.status, 200, body);
+        }
+        await sleep(1_000);
+      } finally {
+        // Stop sampling even when a query fails, or the pending timers keep the run alive.
+        watching = false;
+        await watcher;
       }
-      await sleep(1_000);
-      watching = false;
-      await watcher;
 
       assert.ok(peak > 0, "could not read the server's memory");
       assert.ok(
