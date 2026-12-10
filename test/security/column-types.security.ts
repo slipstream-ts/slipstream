@@ -20,6 +20,9 @@
  * new client after the changes), or the filter is refused with a 400 from the start.
  * What must not happen is a shape that quietly holds other rows, or none.
  *
+ * Two neighbours of the filter are covered as well: a subquery that joins on such a
+ * column, and a primary key of such a type (the server builds row keys from it).
+ *
  * Extensions the database does not have yet are created for the run and dropped again.
  * Known gaps are marked with their issue and fail under SECURITY_STRICT=1. Live queries
  * deliver arrays as JSON arrays by design, so the array column is left out there.
@@ -42,6 +45,8 @@ const LIVE_VALUES_GAP = "a live query orders and adds up pg_lsn, inet, money and
 const TAG = uniqueTag().toLowerCase().replace(/[^a-z0-9_]/g, "_");
 const S = `ct_${TAG}`;
 const T = `${S}.t`;
+const P = `${S}.parents`;
+const C = `${S}.children`;
 const EXTENSIONS = ["citext", "hstore", "ltree", "cube", "pg_trgm"];
 
 const PHASES = ["first sync", "a client that followed along, after changes", "a new client, after changes"] as const;
@@ -75,9 +80,35 @@ const CHANGES = [
      arr_ci = '{z}', inet_c = '192.168.0.0/16', mac = '08:00:2b:ff:ff:ff', vb = B'0', mon = 99, o = 99, n = 'zz', lsn = '0/FF', pt = '(9,9)',
      cu = '(9)', mr = '{}', tsv = 'dog' WHERE id = 3`,
   `DELETE FROM ${T} WHERE id = 1`,
+  // The subquery tables: parents switch on and off in another spelling, children arrive in a third.
+  `UPDATE ${P} SET active = true WHERE pci = 'bob'`,
+  `UPDATE ${P} SET active = false WHERE pci = 'ALICE'`,
+  `INSERT INTO ${C} VALUES (6, 'CaRoL', 3, '10.0.0.3/32', 'f'), (7, 'ALICE', 2, '10.0.0.2', 'g')`,
+  `UPDATE ${P} SET pnum = 1.0, pinet = '10.0.0.4' WHERE pci = 'carol'`,
 ];
 
-const FAMILIES: Array<{ family: string; filters: string[] }> = [
+/**
+ * Primary keys of these types: three rows, then one is updated, one changes its key,
+ * one is deleted and the freed key is used again.
+ */
+const KEYS: Array<{ type: string; name: string; keys: [string, string, string]; movedTo: string }> = [
+  { type: "citext", name: "k_citext", keys: ["'Alice'", "'bob'", "'Carol'"], movedTo: "'ALICE2'" },
+  { type: "ltree", name: "k_ltree", keys: ["'a.b'", "'a.c'", "'b'"], movedTo: "'z.z'" },
+  { type: "int4range", name: "k_int4range", keys: ["'[1,3)'", "'[3,8)'", "'empty'"], movedTo: "'[9,10]'" },
+  { type: "tstzrange", name: "k_tstzrange", keys: ["'[2026-01-01 00:00+00, 2026-01-02 00:00+00)'", "'[2026-01-02 00:00+00, 2026-01-03 00:00+00)'", "'empty'"], movedTo: "'[2027-01-01 00:00+00,)'" },
+  { type: "money", name: "k_money", keys: ["'1.5'", "'2.25'", "'10'"], movedTo: "'99.99'" },
+  { type: "pg_lsn", name: "k_pg_lsn", keys: ["'0/1A'", "'0/9A'", "'0/10A'"], movedTo: "'1/0'" },
+  { type: "macaddr", name: "k_macaddr", keys: ["'08:00:2b:01:02:03'", "'08:00:2b:01:02:04'", "'ff:ff:ff:ff:ff:ff'"], movedTo: "'00-00-00-00-00-01'" },
+  { type: "hstore", name: "k_hstore", keys: ["'a=>1'", "'a=>2'", "'b=>1, a=>1'"], movedTo: "'z=>9'" },
+  { type: "cube", name: "k_cube", keys: ["'(1,2)'", "'(1,3)'", "'(2)'"], movedTo: "'(9,9,9)'" },
+  { type: `${S}.mood`, name: "k_enum", keys: ["'sad'", "'ok'", "'happy'"], movedTo: "'meh'" },
+  { type: `${S}.email`, name: "k_domain", keys: ["'a@x'", "'b@x'", "'C@x'"], movedTo: "'d@x'" },
+  { type: "bit(4)", name: "k_bit", keys: ["B'0001'", "B'0010'", "B'1111'"], movedTo: "B'1000'" },
+  { type: "name", name: "k_name", keys: ["'a'", "'b'", "'C'"], movedTo: "'d'" },
+  { type: "oid", name: "k_oid", keys: ["1", "2", "30"], movedTo: "400" },
+];
+
+const FAMILIES: Array<{ family: string; table?: string; filters: string[] }> = [
   {
     family: "citext (case-insensitive text)",
     filters: [
@@ -133,6 +164,16 @@ const FAMILIES: Array<{ family: string; filters: string[] }> = [
   },
   { family: "pg_lsn", filters: [`lsn = '0/3A'`, `lsn = '0/3a'`, `lsn = '0/03A'`, `lsn > '0/3A'`, `lsn > '0/9A'`, `lsn < '0/10A'`] },
   { family: "cube", filters: [`cu = '(3,2,3)'`, `cu = '(3, 2, 3)'`, `cu = '3,2,3'`] },
+  {
+    family: "a subquery that joins on such a column",
+    table: C,
+    filters: [
+      `ci IN (SELECT pci FROM ${P} WHERE active)`,
+      `ci NOT IN (SELECT pci FROM ${P} WHERE active)`,
+      `num IN (SELECT pnum FROM ${P} WHERE active)`,
+      `addr IN (SELECT pinet FROM ${P} WHERE active)`,
+    ],
+  },
 ];
 
 /**
@@ -142,6 +183,8 @@ const FAMILIES: Array<{ family: string; filters: string[] }> = [
  * off when fixed.
  */
 const KNOWN_WRONG = new Map<string, string>([
+  [`ci IN (SELECT pci FROM ${P} WHERE active)`, "123"],
+  [`ci NOT IN (SELECT pci FROM ${P} WHERE active)`, "23"],
   [`ci = 'alice'`, "123"],
   [`ci = 'ALICE'`, "123"],
   [`ci = 'Alice'`, "123"],
@@ -232,6 +275,8 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
   const refused = new Map<string, string>();
   const values = new Map<Phase, string | undefined>();
   const live = new Map<string, { first: string | undefined; later: string | undefined; refused?: string }>();
+  /** "<key table> | shape or live | first or later" to what differs. */
+  const keyVerdicts = new Map<string, string | undefined>();
 
   const truth = async (sql: string): Promise<string[]> => (await rowsOf(admin, sql)).map(canonicalRow);
   const held = (mirror: ShapeMirror): string[] => [...mirror.rows.values()].map(canonicalRow);
@@ -251,10 +296,19 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
         CREATE DOMAIN ${S}.money2 AS numeric(10,2);
         CREATE DOMAIN ${S}.posint AS int CHECK (VALUE > 0);
         CREATE TYPE ${S}.pair AS (a int, b text);
-        CREATE TYPE ${S}.mood AS ENUM ('sad', 'ok', 'happy');
+        CREATE TYPE ${S}.mood AS ENUM ('sad', 'ok', 'happy', 'meh');
         CREATE TABLE ${T} (${COLUMNS});
         ALTER TABLE ${T} REPLICA IDENTITY FULL;
-        INSERT INTO ${T} VALUES ${[1, 2, 3, 4, 5, 6, 10, 11, 12].map(rowSql).join(", ")}`);
+        INSERT INTO ${T} VALUES ${[1, 2, 3, 4, 5, 6, 10, 11, 12].map(rowSql).join(", ")};
+        CREATE TABLE ${P} (pci citext PRIMARY KEY, pnum numeric(10,2), pinet inet, active boolean);
+        CREATE TABLE ${C} (id int PRIMARY KEY, ci citext, num int, addr inet, note text);
+        INSERT INTO ${P} VALUES ('alice', 1.00, '10.0.0.1', true), ('Bob', 2.00, '10.0.0.2/32', false), ('CAROL', 3.50, '10.0.0.3', true);
+        INSERT INTO ${C} VALUES (1, 'Alice', 1, '10.0.0.1/32', 'a'), (2, 'alice', 2, '10.0.0.2', 'b'), (3, 'BOB', 3, '10.0.0.3', 'c'),
+          (4, 'carol', 1, '10.0.0.4', 'd'), (5, 'dave', 2, '10.0.0.1', 'e')`);
+      for (const { type, name, keys } of KEYS) {
+        await admin.query(`CREATE TABLE ${S}.${name} (k ${type} PRIMARY KEY, n int, note text);
+          INSERT INTO ${S}.${name} VALUES ${keys.map((key, i) => `(${key}, ${i}, 'n${i}')`).join(", ")}`);
+      }
       server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
       const port = (): number => server.port;
 
@@ -262,10 +316,11 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
       await all.catchUp();
       values.set(PHASES[0], all.refused ?? difference(held(all), await truth(`SELECT * FROM ${T}`)));
 
+      const tableOf = new Map(FAMILIES.flatMap((f) => f.filters.map((where) => [where, f.table ?? T] as const)));
       const followers = new Map<string, ShapeMirror>();
-      for (const where of FAMILIES.flatMap((f) => f.filters)) {
-        const want = await truth(`SELECT * FROM ${T} WHERE ${where}`);
-        const mirror = new ShapeMirror(port, { table: T, where });
+      for (const [where, table] of tableOf) {
+        const want = await truth(`SELECT * FROM ${table} WHERE ${where}`);
+        const mirror = new ShapeMirror(port, { table, where });
         await mirror.catchUp().catch((err: unknown) => {
           mirror.refused = `no answer: ${String(err).slice(0, 120)}`;
         });
@@ -290,7 +345,26 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
         live.set(sql, { first: difference(held(mirror), await truth(sql)), later: undefined });
       }
 
+      const keyFollowers = new Map<string, { shape: ShapeMirror; query: ShapeMirror }>();
+      for (const { name } of KEYS) {
+        const shape = new ShapeMirror(port, { table: `${S}.${name}` });
+        const query = new ShapeMirror(port, { sql: `SELECT n, note FROM ${S}.${name}` }, "/v1/query");
+        for (const [kind, mirror, sql] of [["shape", shape, `SELECT * FROM ${S}.${name}`], ["live", query, `SELECT n, note FROM ${S}.${name}`]] as const) {
+          await mirror.catchUp().catch((err: unknown) => {
+            mirror.refused = `no answer: ${String(err).slice(0, 120)}`;
+          });
+          keyVerdicts.set(`${name} | ${kind} | first`, mirror.refused ?? difference(held(mirror), await truth(sql)));
+        }
+        keyFollowers.set(name, { shape, query });
+      }
+
       for (const change of CHANGES) await admin.query(change);
+      for (const { name, keys, movedTo } of KEYS) {
+        await admin.query(`UPDATE ${S}.${name} SET note = 'upd' WHERE k = ${keys[0]}`);
+        await admin.query(`UPDATE ${S}.${name} SET k = ${movedTo}, n = 77 WHERE k = ${keys[1]}`);
+        await admin.query(`DELETE FROM ${S}.${name} WHERE k = ${keys[2]}`);
+        await admin.query(`INSERT INTO ${S}.${name} VALUES (${keys[1]}, 55, 'reused')`);
+      }
       await admin.query(`UPDATE ${T} SET id = id WHERE id = 2`);
       const lsn = (await rowsOf(admin, `SELECT pg_current_wal_lsn()::text AS lsn`))[0]?.lsn;
       for (const deadline = Date.now() + 10_000; ; await sleep(50)) {
@@ -305,13 +379,24 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
       await fresh.catchUp();
       values.set(PHASES[2], fresh.refused ?? difference(held(fresh), await truth(`SELECT * FROM ${T}`)));
 
+      for (const [name, { shape, query }] of keyFollowers) {
+        for (const [kind, mirror, sql] of [["shape", shape, `SELECT * FROM ${S}.${name}`], ["live", query, `SELECT n, note FROM ${S}.${name}`]] as const) {
+          if (mirror.refused) continue;
+          await mirror.catchUp().catch((err: unknown) => {
+            mirror.refused = `no answer: ${String(err).slice(0, 120)}`;
+          });
+          keyVerdicts.set(`${name} | ${kind} | later`, mirror.refused ?? difference(held(mirror), await truth(sql)));
+        }
+      }
+
       for (const [where, mirror] of followers) {
-        const want = await truth(`SELECT * FROM ${T} WHERE ${where}`);
+        const table = tableOf.get(where) ?? T;
+        const want = await truth(`SELECT * FROM ${table} WHERE ${where}`);
         await mirror.catchUp().catch((err: unknown) => {
           mirror.refused = `no answer: ${String(err).slice(0, 120)}`;
         });
         verdicts.set(`${where} | ${PHASES[1]}`, mirror.refused ? `refused later: ${mirror.refused}` : difference(held(mirror), want));
-        const newcomer = new ShapeMirror(port, { table: T, where });
+        const newcomer = new ShapeMirror(port, { table, where });
         await newcomer.catchUp().catch((err: unknown) => {
           newcomer.refused = `no answer: ${String(err).slice(0, 120)}`;
         });
@@ -349,7 +434,7 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
   for (const { family, filters } of FAMILIES) {
     describe(`filters on ${family}`, () => {
       for (const where of filters) {
-        describe(where, () => {
+        describe(where.replaceAll(`${S}.`, ""), () => {
           for (const phase of PHASES) {
             it(phase, KNOWN_WRONG.get(where)?.includes(String(PHASES.indexOf(phase) + 1)) ? knownGap(GAP) : {}, () => {
               assert.equal(setupError, undefined, "the scenario could not be set up");
@@ -368,6 +453,24 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
       }
     });
   }
+
+  describe("a primary key of such a type", () => {
+    for (const { type, name } of KEYS) {
+      describe(type.replace(`${S}.`, "") + (name === "k_enum" ? " (enum)" : name === "k_domain" ? " (domain over text)" : ""), () => {
+        for (const kind of ["shape", "live"] as const) {
+          for (const when of ["first", "later"] as const) {
+            const label = `${kind === "shape" ? "a shape" : "a live query"} holds what Postgres holds ${when === "first" ? "at first sync" : "after an update, a key change, a delete and a reused key"}`;
+            it(label, () => {
+              assert.equal(setupError, undefined, "the scenario could not be set up");
+              const key = `${name} | ${kind} | ${when}`;
+              assert.ok(keyVerdicts.has(key), "not checked");
+              assert.equal(keyVerdicts.get(key), undefined);
+            });
+          }
+        }
+      });
+    }
+  });
 
   describe("live queries over the same columns", () => {
     for (const { sql, gap } of LIVE_QUERIES) {
