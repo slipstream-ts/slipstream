@@ -398,6 +398,46 @@ describe("shapes stored before the case rules were recorded", () => {
     assert.ok(r.manager.getShapeByHandle(second.handle) && !r.manager.getShapeByHandle(second.handle)!.isInvalidated);
   });
 
+  it("removes a kept row whose text changed while the server was down", async () => {
+    // Before: upper('straße') was 'STRASSE', so the row is in the stored shape. It became 'xyz'
+    // while the server was down, so Postgres has no such character left and the shape is kept.
+    const store = new MemoryShapeLogStore();
+    const manager1 = new ShapeManager({
+      store,
+      snapshotProvider: snapshotOf(relation(ICU, ICU, 3), [{ id: "9", s: "straße", j: null }]),
+    });
+    const stored = await manager1.getOrCreateShape({
+      schema: "public",
+      table: "items",
+      where: "upper(s) = 'STRASSE'",
+      replica: "default",
+    });
+    // Stored as an older version did: metadata without the case rules.
+    store.setShapeRelation(stored.handle, legacyRel);
+    const { manager } = restart(store, relation(LIBC, LIBC, 3), []);
+    await manager.restorePublication();
+    const shape = manager.getShapeByHandle(stored.handle)!;
+    assert.ok(!shape.isInvalidated);
+    // Replaying the change: the row is a member, so it leaves the shape.
+    manager.applyTransaction({
+      xid: 30,
+      lsn: 30n,
+      commitTimestampUs: 30n,
+      changes: [
+        {
+          kind: "update",
+          relation: shape.currentRelation,
+          oldRow: null,
+          keyRow: { id: "9" },
+          newRow: { id: "9", s: "xyz", j: null },
+          unchangedToastColumns: new Set(),
+        },
+      ],
+    });
+    const ops = shape.readAfter("-1", 10)!.entries.map((e) => `${e.headers.operation}:${e.key}`);
+    assert.deepEqual(ops.slice(-1), [`delete:"public"."items"/"9"`]);
+  });
+
   it("drops the shape when a row holds such a character", async () => {
     const { store, handle } = await storedShape("upper(s) = 'STRASSE'");
     const { manager, errors } = restart(store, relation(LIBC, LIBC, 3), [{ id: "9", s: "straße", j: null }]);
