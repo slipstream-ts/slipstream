@@ -56,11 +56,12 @@ export class PerfTarget {
     this.env = env;
   }
 
-  static async start(env: Record<string, string> = { ELECTRIC_INSECURE: "true" }): Promise<PerfTarget> {
+  /** `https`: the environment gives the server a certificate, so its health is asked for over TLS. */
+  static async start(env: Record<string, string> = { ELECTRIC_INSECURE: "true" }, opts: { https?: boolean } = {}): Promise<PerfTarget> {
     const admin = await openAdmin();
     const proxy = await startPgProxy(LIVE_PG_URL);
     try {
-      const server = await TargetServer.start({ env, databaseUrl: proxy.url });
+      const server = await TargetServer.start({ env, databaseUrl: proxy.url, https: opts.https });
       return new PerfTarget(server, proxy, admin, env);
     } catch (err) {
       await proxy.close();

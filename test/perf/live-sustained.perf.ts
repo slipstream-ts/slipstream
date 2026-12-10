@@ -532,10 +532,13 @@ describe("live queries under sustained load: 43 queries, 120 clients, one writer
     });
     await fleet.assertMatchesPostgres(10_000, "after a burst of 1,500 transactions");
     assert.equal(fleet.refetches, 0, "a client was told to start over during a burst");
+    // Three times the baseline, not twice: how often waiting clients are answered while the
+    // burst is still arriving depends on timing, so this moves more between runs and
+    // machines than the steady cost does (see the same gate in sustained.perf.ts).
     gate(t, "query.sustained.burst.cpu_ms_per_tx", cost.cpuMs / txs, {
       unit: "ms",
       kind: "budget",
-      tolerance: 1,
+      tolerance: 2,
       machine: true,
       note: "server CPU per transaction when writes arrive as fast as Postgres commits them",
     });

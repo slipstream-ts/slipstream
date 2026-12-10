@@ -5,7 +5,7 @@ benchmarks in `bench/`: a benchmark tells you how fast something is on one machi
 gate tells you that a cost went up, on any machine, with a number a reviewer can read.
 
 ```sh
-npm run test:perf        # about 2 minutes, needs Postgres (see test/live-pg.ts)
+npm run test:perf        # about 2.5 minutes, needs Postgres (see test/live-pg.ts)
 npm run perf:update      # accept the current costs: rewrites baselines.json (3 passes)
 PERF_STRICT=1 npm run test:perf   # known gaps fail instead of being reported as todo
 ```
@@ -32,6 +32,7 @@ client used for setup, so the gate survives internal rewrites.
 | `live-query.perf.ts` | `/v1/query`: first answer for a filter, a join and an aggregate, repeats, and keeping all three current through 1,000 changes. Also 450 clients each following a live query of their own while 150 more arrive: the limit of 512 per caller identity must not cost the first 450 their queries. |
 | `sustained.perf.ts` | The chaos soak's workload, measured twice: once with 120 long-polling clients and once with 120 clients on streaming (`live_sse`) responses, which are served by different code. 43 shapes on one table, a writer that inserts, moves and updates rows. CPU per transaction at 100 writes a second (1000 divided by it is what one core carries), delivery lag, a throughput floor for a burst (500 transactions a second end to end), and what a crash and a deploy cost under load: statements, time to healthy, time until every client is current, and no client told to refetch. |
 | `live-sustained.perf.ts` | The same load against `/v1/query`: 43 live queries (40 filters, a join, two aggregates) followed by 120 clients, half long-polling and half streaming, while a writer inserts, moves, updates and deletes rows and now and then moves a whole group in or out of the join. Each client keeps the answer it was sent, the way an application does, and after every phase each answer is compared with what Postgres returns for the query. Phases: 100 transactions a second (CPU per transaction, lag, no statements), a burst of 1,500, a deploy and a crash under load (statements, time until every client is current, no client starting over), and a crash while a 5,000-row transaction is being applied. |
+| `https.perf.ts` | The server's own HTTPS port, which no other file touches. A new connection with a full TLS handshake (server CPU, and that a returning client can resume its session on TLS 1.2 and 1.3), a 20,000-row read over plain HTTP, TLS and HTTP/2 (ratio limits, no baseline), 100 transactions a second with 120 long-polls multiplexed on one HTTP/2 connection as a browser tab does, a deploy and a crash under that load, and the same load with 120 clients on HTTP/1.1 over TLS. The client transports are in `transports.ts`. |
 | `scaling.perf.ts` | Ratios between two sizes of the same workload: rows in a first sync, length of the log behind a catch-up read, shapes that do not match a change, table size under a live query. No baseline needed. Also 1,000 shapes on one table (cost per shape stays flat, a restart costs the same 10 statements and no client starts over) and churn: 60,000 updates to the same 200 rows must not keep growing the disk or what a new client downloads (log compaction under load). |
 
 ## Baselines

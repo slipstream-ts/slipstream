@@ -5,6 +5,39 @@
     "kind": "budget",
     "note": "CPU time of test/perf/calibrate.ts on the machine that recorded these baselines; times below are in that machine's milliseconds"
   },
+  "https.h1.cpu_ms_per_tx": {
+    "value": 2.73,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction with 120 long-polling clients over HTTP/1.1 and TLS, one connection each; the same load over plain HTTP is sustained.cpu_ms_per_tx"
+  },
+  "https.h1.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while replicating 600 transactions to 120 clients over HTTP/1.1 and TLS, one connection each"
+  },
+  "https.h2.cpu_ms_per_tx": {
+    "value": 2.86,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction with 120 long-polling clients over one HTTP/2 connection; the same load over plain HTTP is sustained.cpu_ms_per_tx"
+  },
+  "https.h2.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while replicating 600 transactions to 120 clients over one HTTP/2 connection"
+  },
+  "https.handshake.cpu_ms": {
+    "value": 0.669,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU for one new TLS connection (full handshake, ECDSA P-256 certificate) and one small request"
+  },
   "live.fanout.cpu_ms_per_1k_deliveries": {
     "value": 11.4,
     "unit": "ms",
@@ -113,7 +146,7 @@
     "value": 1.87,
     "unit": "ms",
     "kind": "budget",
-    "tolerance": 1,
+    "tolerance": 2,
     "note": "server CPU per transaction when writes arrive as fast as Postgres commits them"
   },
   "query.sustained.cpu_ms_per_tx": {
@@ -234,7 +267,7 @@
     "value": 0.482,
     "unit": "ms",
     "kind": "budget",
-    "tolerance": 1,
+    "tolerance": 2,
     "note": "server CPU per transaction when writes arrive as fast as Postgres commits them"
   },
   "sustained.cpu_ms_per_tx": {
@@ -254,7 +287,7 @@
     "value": 0.772,
     "unit": "ms",
     "kind": "budget",
-    "tolerance": 1,
+    "tolerance": 2,
     "note": "server CPU per transaction when writes arrive as fast as Postgres commits them"
   },
   "sustained.stream.cpu_ms_per_tx": {
