@@ -83,6 +83,24 @@ SELECT pg_drop_replication_slot('electric_ts_slot_default');
 DROP PUBLICATION IF EXISTS electric_ts_publication_default;
 ```
 
+### Table locks for the first shape on a table
+
+The first shape on a table adds the table to the publication and, unless it already has it, sets
+`REPLICA IDENTITY FULL`. Both need table locks, and `REPLICA IDENTITY` needs `ACCESS EXCLUSIVE`.
+If another session has the table open (a `pg_dump`, a long report, a session idle in a transaction),
+the request has to wait, and Postgres makes every later query on that table wait behind it,
+including your application's.
+
+So electric-ts waits at most `ELECTRIC_PUBLICATION_LOCK_TIMEOUT_MS` (default `1000`) for those locks.
+If that is not enough, nothing is changed, the client gets `503` with `Retry-After`, and the table is
+not tried again for 2 s, then 4, 8 and so on up to 30 s, so a long backup does not keep stalling
+your queries. Shapes on other tables are not held up. The server logs a warning naming the table
+each time. `0` turns the timeout off (wait as long as it takes).
+
+To take this off the request path, set `REPLICA IDENTITY FULL` yourself in a migration: the first
+shape then only needs a lock that conflicts with open writes, not with readers. If you also add the
+table to the publication yourself, the first shape takes no table lock at all.
+
 ## Small machines (256–512 MB)
 
 Measured with `scripts/mem-profile.ts` (200k-row table, one full-table shape plus 2,000 filtered

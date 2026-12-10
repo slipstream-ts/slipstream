@@ -20,6 +20,7 @@ import {
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
 import { compareOffsets, isValidShapeOffset } from "../offset.ts";
+import { DbConfigurationError } from "../pg/publication-manager.ts";
 import type { ControlMessage } from "../types.ts";
 import {
   LiveQueryManager,
@@ -1938,6 +1939,16 @@ function mapQueryErrorToResponse(
   if (err instanceof LiveQueryQuotaExceededError) {
     const res = jsonResponse({ message: err.message }, err.statusCode, false);
     res.headers.set("retry-after", "1");
+    return res;
+  }
+  if (err instanceof DbConfigurationError && err.type === "table_lock_timeout") {
+    // Another session holds one of the query's tables; nothing is wrong with the request.
+    const res = jsonResponse({ message: err.message }, 503, sendCacheHeaders);
+    res.headers.set(
+      "retry-after",
+      String(Math.max(1, Math.ceil((err.retryAfterMs ?? 1000) / 1000)))
+    );
+    res.headers.set("cache-control", "no-store");
     return res;
   }
   const message = err instanceof Error ? err.message : String(err);

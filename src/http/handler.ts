@@ -776,6 +776,14 @@ export function createElectricCoreHandler(
             return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
           }
           if (err instanceof DbConfigurationError) {
+            if (err.type === "table_lock_timeout") {
+              // Another session holds the table; nothing is wrong with the request.
+              const plan = retryableUnavailablePlan(err.message, sendCacheHeaders);
+              plan.headers["retry-after"] = String(
+                Math.max(1, Math.ceil((err.retryAfterMs ?? 1000) / 1000))
+              );
+              return plan;
+            }
             return jsonErrorPlan(err.message, 400, sendCacheHeaders);
           }
           const message =
