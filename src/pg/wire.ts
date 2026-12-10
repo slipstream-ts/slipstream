@@ -735,18 +735,30 @@ async function negotiatePostgresTls(
     }
 
     return await new Promise<tls.TLSSocket>((resolve, reject) => {
-      const tlsSock = tls.connect(
-        {
-          ...fileOptions,
-          ...config.tlsOptions,
-          socket: rawSocket as net.Socket,
-          servername,
-          rejectUnauthorized,
-          checkServerIdentity,
-        },
-        () => resolve(tlsSock)
-      );
-      tlsSock.once("error", reject);
+      let tlsSock: tls.TLSSocket;
+      try {
+        // Throws synchronously on a malformed cert/key/CA; the caller never sees the
+        // raw socket, so release it here.
+        tlsSock = tls.connect(
+          {
+            ...fileOptions,
+            ...config.tlsOptions,
+            socket: rawSocket as net.Socket,
+            servername,
+            rejectUnauthorized,
+            checkServerIdentity,
+          },
+          () => resolve(tlsSock)
+        );
+      } catch (err) {
+        rawSocket.destroy();
+        reject(new Error(`Invalid Postgres TLS credentials: ${(err as Error).message}`));
+        return;
+      }
+      tlsSock.once("error", (err) => {
+        rawSocket.destroy();
+        reject(err);
+      });
       rawSocket.resume();
     });
   }

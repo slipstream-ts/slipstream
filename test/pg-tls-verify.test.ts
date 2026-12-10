@@ -53,7 +53,12 @@ function issue(name: string, san: string): { key: string; cert: string } {
 async function mockTlsPostgres(
   creds: { key: string; cert: string },
   opts: { requestCert?: boolean; maxVersion?: tls.SecureVersion } = {}
-): Promise<{ port: number; close: () => Promise<void>; clientCertSubjects: string[] }> {
+): Promise<{
+  port: number;
+  close: () => Promise<void>;
+  clientCertSubjects: string[];
+  connections: () => Promise<number>;
+}> {
   const clientCertSubjects: string[] = [];
   const server = net.createServer((sock) => {
     sock.on("error", () => {});
@@ -85,6 +90,7 @@ async function mockTlsPostgres(
   return {
     port: (server.address() as net.AddressInfo).port,
     clientCertSubjects,
+    connections: () => new Promise<number>((r) => server.getConnections((_e, n) => r(n))),
     close: () =>
       new Promise<void>((r) => {
         server.close(() => r());
@@ -236,6 +242,28 @@ describe("Postgres TLS verification modes", () => {
         connect(`postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-full&sslrootcert=/nope/ca.pem`),
         /Cannot read Postgres TLS file/
       );
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("closes the connection when sslcert/sslkey are not valid PEM", async () => {
+    const pg = await mockTlsPostgres(ipCert);
+    const junk = path.join(dir, "junk.pem");
+    fs.writeFileSync(junk, "not a certificate\n");
+    try {
+      await assert.rejects(
+        connect(
+          `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=require` +
+            `&sslcert=${encodeURIComponent(junk)}&sslkey=${encodeURIComponent(junk)}`
+        ),
+        /Invalid Postgres TLS credentials/
+      );
+      const deadline = Date.now() + 2000;
+      while ((await pg.connections()) > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(await pg.connections(), 0);
     } finally {
       await pg.close();
     }
