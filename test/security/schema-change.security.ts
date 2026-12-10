@@ -26,6 +26,14 @@ const pgAvailable = await probeLivePostgres();
 const UNANNOUNCED =
   "Postgres announces a schema change on the replication stream only with the next write to the table, and never announces a dropped table; until then the server answers from what it stored (#102)";
 
+/**
+ * How long a schema change that Postgres does not announce may go unnoticed. The server
+ * can only find such a change by looking, so it gets time for a look; the setting below
+ * asks it to look often (a server that does not know the setting ignores it).
+ */
+const NOTICED_WITHIN_MS = 8_000;
+const SERVER_ENV = { ELECTRIC_INSECURE: "true", ELECTRIC_SCHEMA_CHECK_INTERVAL_MS: "500" };
+
 type Route = "/v1/shape" | "/v1/query";
 type When = "running" | "down";
 
@@ -248,6 +256,7 @@ function differences(who: string, mirror: Mirror, truth: Truth): string[] {
 }
 
 interface Case {
+  route: Route;
   table: string;
   scenario: Scenario;
   params: Record<string, string>;
@@ -283,9 +292,26 @@ function suite(title: string, when: When, scenarios: Scenario[]): void {
       throw new Error("the server did not apply the changes within 20 s");
     }
 
+    /**
+     * Changes Postgres does not announce: waits until a new client of each of them gets
+     * what Postgres has, for at most NOTICED_WITHIN_MS. The tests then judge what is there.
+     */
+    async function noticed(): Promise<void> {
+      // After a restart there is no grace: a server that is up has looked at the tables.
+      const pending = when === "running" ? [...cases.values()].filter((c) => c.scenario.gap?.(when)) : [];
+      for (const deadline = Date.now() + NOTICED_WITHIN_MS; pending.length > 0 && Date.now() < deadline; ) {
+        for (const c of [...pending]) {
+          const arriving = new Mirror(() => server.port, c.route, c.params);
+          await arriving.catchUp();
+          if (differences("a new client", arriving, await truthOf(admin, c.table, c.scenario)).length === 0) pending.splice(pending.indexOf(c), 1);
+        }
+        if (pending.length > 0) await sleep(250);
+      }
+    }
+
     before(async () => {
       admin = await openAdmin();
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+      server = await TargetServer.start({ env: SERVER_ENV });
       tables.push(clock);
       await admin.query(`CREATE TABLE "${clock}" (id int PRIMARY KEY, tick int); INSERT INTO "${clock}" VALUES (1, 0)`);
       const clockShape = await request(server.port, `/v1/shape?table=${clock}&offset=-1`);
@@ -307,7 +333,7 @@ function suite(title: string, when: When, scenarios: Scenario[]): void {
           await follower.catchUp();
           assert.equal(follower.refused, undefined, `${route}: the first sync of "${scenario.name}" was refused`);
           assert.equal(follower.rows.size, scenario.where ? 5 : 10);
-          cases.set(`${route} ${scenario.name}`, { table, scenario, params, follower });
+          cases.set(`${route} ${scenario.name}`, { route, table, scenario, params, follower });
         }
       }
 
@@ -317,8 +343,9 @@ function suite(title: string, when: When, scenarios: Scenario[]): void {
           await admin.query(sql.replaceAll("{pk}", `"${table}_pkey"`).replaceAll("{r}", `"${table}_r"`).replaceAll("{t}", `"${table}"`));
         }
       }
-      if (when === "down") server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: server });
+      if (when === "down") server = await TargetServer.start({ env: SERVER_ENV, resume: server });
       await applied();
+      await noticed();
     });
 
     after(async () => {
