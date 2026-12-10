@@ -37,10 +37,29 @@ import type { PostgresWireClient } from "../../src/pg/wire.ts";
 
 const pgAvailable = await probeLivePostgres();
 
+/**
+ * Whether the test database sorts text by language rules (`en_US.UTF-8`, an ICU locale)
+ * instead of by bytes. The Postgres container image does; a `C` or `C.UTF-8` database
+ * does not. One filter below orders a domain over text, and its answer depends on it.
+ */
+let linguisticDatabase = false;
+if (pgAvailable) {
+  const probe = await openAdmin();
+  try {
+    const db = (await rowsOf(probe, `SELECT datcollate, datlocprovider FROM pg_database WHERE datname = current_database()`))[0];
+    linguisticDatabase = db?.datlocprovider === "i" || (db?.datlocprovider === "c" && !/^(C|POSIX)(\.utf-?8)?$/i.test(String(db?.datcollate)));
+  } finally {
+    await probe.close();
+  }
+}
+
 const ISSUE = "(#141)";
 const GAP = `a filter on a column type the server does not model is compared as text and selects other rows than Postgres ${ISSUE}`;
 const LIVE_GAP = `a live query compares a column type the server does not model as text ${ISSUE}`;
 const LIVE_VALUES_GAP = "a live query orders and adds up pg_lsn, inet, money and enum values as text (#108)";
+const COLLATION_GAP = "a filter that orders a text domain is compared byte by byte where Postgres uses language rules (#143)";
+/** Filters that differ from Postgres only in a database that sorts text by language rules, with their phases. */
+const KNOWN_WRONG_LINGUISTIC = new Map<string, string>([[`em > 'U2'`, "23"]]);
 
 const TAG = uniqueTag().toLowerCase().replace(/[^a-z0-9_]/g, "_");
 const S = `ct_${TAG}`;
@@ -436,7 +455,9 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
       for (const where of filters) {
         describe(where.replaceAll(`${S}.`, ""), () => {
           for (const phase of PHASES) {
-            it(phase, KNOWN_WRONG.get(where)?.includes(String(PHASES.indexOf(phase) + 1)) ? knownGap(GAP) : {}, () => {
+            const n = String(PHASES.indexOf(phase) + 1);
+            const gap = KNOWN_WRONG.get(where)?.includes(n) ? knownGap(GAP) : linguisticDatabase && KNOWN_WRONG_LINGUISTIC.get(where)?.includes(n) ? knownGap(COLLATION_GAP) : {};
+            it(phase, gap, () => {
               assert.equal(setupError, undefined, "the scenario could not be set up");
               const declined = refused.get(where);
               if (declined !== undefined) {
