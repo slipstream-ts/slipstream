@@ -193,10 +193,15 @@ export class SchemaWatcher {
       }),
     ]).finally(() => clearTimeout(timer));
 
-    // Relations created after the catalog was read are compared on the next check.
+    // Only relations still in use once the catalog is read: a replication `Relation` message
+    // may have dropped the old instances meanwhile, and their replacements (built on the new
+    // columns) must not be dropped again. Relations created after the read are compared on
+    // the next check.
+    const stillInUse = new Set(this.options.relationsInUse());
     const stale: StaleRelation[] = [];
     const seen = new Set<RelationInfo>();
     for (const rel of relations) {
+      if (!stillInUse.has(rel)) continue;
       if (seen.has(rel)) continue;
       seen.add(rel);
       if (!checked.has(rel.oid)) continue;
@@ -283,10 +288,14 @@ export class CatalogReader {
         client = PostgresWireClient.fromUrl(this.databaseUrl, false, this.streamFactory);
         this.client = client;
         await client.connect();
+        // Abandoned (timed out or closed) while connecting: the socket did not exist yet
+        // when `reset()` or `close()` ran, so close it here instead of leaking it.
+        if (this.client !== client) throw new Error("catalog connection abandoned");
       }
       client.ref();
       const res = await client.query(catalogQuery(oids));
       client.unref();
+      if (this.client !== client) throw new Error("catalog connection abandoned");
       return parseCatalogRows(res[0]?.rows ?? []);
     } catch (err) {
       if (this.client === client) this.client = null;

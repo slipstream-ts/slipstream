@@ -11,11 +11,13 @@
 
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
 import {
+  CatalogReader,
   catalogQuery,
   compareWithCatalog,
   parseCatalogRows,
@@ -127,6 +129,25 @@ describe("SchemaWatcher", () => {
     assert.equal(a.stale.length, 1);
   });
 
+  it("does not report a relation that went out of use while the catalog was read", async () => {
+    const old = rel([["id", 23]]);
+    const replacement = rel([["id", 23], ["extra", 25]]);
+    let inUse = [old];
+    const reported: RelationInfo[] = [];
+    const watcher = new SchemaWatcher({
+      readCatalog: async () => {
+        // A Relation message replaced the old instances meanwhile.
+        inUse = [replacement];
+        return new Map([[4242, cat([["id", 23], ["extra", 25]])]]);
+      },
+      relationsInUse: () => inUse,
+      onStale: (stale) => reported.push(...stale.map((s) => s.relation)),
+      intervalMs: 0,
+    });
+    assert.deepEqual((await watcher.check()).stale, []);
+    assert.deepEqual(reported, []);
+  });
+
   it("gives up on a stuck read and tries again on the next check", async () => {
     let calls = 0;
     let timeouts = 0;
@@ -145,6 +166,41 @@ describe("SchemaWatcher", () => {
     await assert.rejects(watcher.check(), /timed out/);
     assert.equal(timeouts, 1);
     assert.deepEqual((await watcher.check()).stale, []);
+  });
+});
+
+describe("CatalogReader", { skip: !pgAvailable }, () => {
+  it("closes a connection that finishes opening after the check was abandoned", async () => {
+    const target = new URL(LIVE_PG_URL);
+    const sockets: net.Socket[] = [];
+    // A slow network: the socket exists only 300 ms after the read starts, so `reset()`
+    // during that time has nothing to close yet.
+    const slowFactory = async () => {
+      await sleep(300);
+      const socket = net.connect(Number(target.port || 5432), target.hostname);
+      sockets.push(socket);
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", () => resolve());
+        socket.once("error", reject);
+      });
+      return socket;
+    };
+    const reader = new CatalogReader(LIVE_PG_URL, slowFactory);
+    try {
+      const read = reader.read([1259]);
+      await sleep(50);
+      reader.reset();
+      await assert.rejects(read, /abandoned/);
+      await sleep(100);
+      assert.equal(sockets.length, 1);
+      assert.ok(sockets[0]!.destroyed, "the abandoned connection was left open");
+      // The next check opens a fresh connection and works.
+      const catalog = await reader.read([1259]);
+      assert.equal(catalog.get(1259)?.table, "pg_class");
+    } finally {
+      await reader.close();
+      for (const s of sockets) s.destroy();
+    }
   });
 });
 
