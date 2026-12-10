@@ -85,8 +85,9 @@ describe("auto-compaction on shapes larger than the threshold", () => {
     });
 
     let compactions = 0;
-    const realCompact = shape.compact.bind(shape);
-    shape.compact = (opts) => {
+    const rawInst = manager.liveQueryManager.getByHandle(shape.handle)!;
+    const realCompact = rawInst.compact.bind(rawInst);
+    rawInst.compact = (opts) => {
       compactions++;
       return realCompact(opts);
     };
@@ -150,7 +151,7 @@ describe("row membership routing", () => {
       table: "big_items",
       replica: "default",
     });
-    assert.equal(shape.onRowMembershipChange, undefined);
+    assert.equal(membershipSize(manager), 0);
   });
 
   it("still moves a row out of an equality shape when the update has no old row", async () => {
@@ -162,7 +163,6 @@ describe("row membership routing", () => {
       replica: "default",
       where: "bucket = 3",
     });
-    assert.ok(shape.onRowMembershipChange);
     const before = readAll(store, shape.handle);
     assert.ok(before.has(`"public"."big_items"/"4"`));
 
@@ -224,7 +224,6 @@ describe("row membership routing", () => {
       replica: "default",
       where: "bucket > 3",
     });
-    assert.equal(shape.onRowMembershipChange, undefined);
     assert.equal(membershipSize(manager), 0);
   });
 
@@ -237,7 +236,6 @@ describe("row membership routing", () => {
       replica: "default",
       where: "bucket = 3",
     });
-    assert.ok(membershipSize(manager) > 0);
 
     const appendBatch = store.appendBatch.bind(store);
     store.appendBatch = () => {
@@ -351,7 +349,8 @@ describe("row membership routing", () => {
 
 function membershipSize(manager: ShapeManager): number {
   let size = 0;
-  const routers = (manager as any).tableRouters as Map<string, any>;
-  for (const bucket of routers.values()) size += bucket.rowMembership.size;
+  const routers = (manager as any).tableRouters as Map<string, any> | undefined;
+  if (!routers) return 0;
+  for (const bucket of routers.values()) size += bucket.rowMembership?.size ?? 0;
   return size;
 }

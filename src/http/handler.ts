@@ -24,8 +24,12 @@ import {
   parseTableIdentifier,
   ShapeValidationError,
 } from "../engine/key.ts";
-import type { ShapeInstance } from "../engine/shape-instance.ts";
-import type { ShapeManager } from "../engine/shape-manager.ts";
+import type { LiveQueryManager } from "../live/live-query-manager.ts";
+import {
+  createLiveQueryShapeBackend,
+  type ShapeBackend,
+  type ShapeHandleView,
+} from "../live/shape-adapter.ts";
 import {
   isValidShapeOffset,
   parseConcreteOffset,
@@ -70,7 +74,10 @@ import {
 } from "./auth.ts";
 
 export interface ElectricHttpHandlerOptions {
-  shapeManager: ShapeManager;
+  /** Shape backend (optional when `liveQueryManager` is provided). */
+  shapeManager?: ShapeBackend;
+  /** Unified single-engine backend: runs `/v1/shape` directly on `LiveQueryManager`. */
+  liveQueryManager?: LiveQueryManager;
   defaultPageSize?: number;
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
@@ -202,7 +209,14 @@ export function createElectricCoreHandler(
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
   const defaultSendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
   const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
-  const { shapeManager } = options;
+  const shapeManager: ShapeBackend = options.liveQueryManager
+    ? createLiveQueryShapeBackend(options.liveQueryManager)
+    : options.shapeManager!;
+  if (!shapeManager) {
+    throw new Error(
+      "createElectricCoreHandler requires either `liveQueryManager` or `shapeManager`"
+    );
+  }
 
   function applyCorsToPlan(
     plan: ElectricResponsePlan,
@@ -696,7 +710,7 @@ export function createElectricCoreHandler(
       return plan;
     };
 
-    let shape: ShapeInstance;
+    let shape: ShapeHandleView;
 
     if (parsedReq.handle) {
       const byHandle = shapeManager.getShapeByHandle(parsedReq.handle);
@@ -1056,8 +1070,8 @@ function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean
 
 async function serveSubsetSnapshotPlan(
   method: string,
-  shape: ShapeInstance,
-  shapeManager: ShapeManager,
+  shape: ShapeHandleView,
+  shapeManager: ShapeBackend,
   rawSubset: SubsetParams,
   sendCacheHeaders: boolean
 ): Promise<ElectricResponsePlan> {
@@ -1480,7 +1494,7 @@ function extractSubsetParams(
 
 function handleDeleteShapePlan(
   url: URL,
-  shapeManager: ShapeManager,
+  shapeManager: ShapeBackend,
   allowShapeDeletion: boolean,
   sendCacheHeaders: boolean
 ): ElectricResponsePlan {

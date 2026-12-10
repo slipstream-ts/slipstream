@@ -810,7 +810,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       let rowsScannedBySse = 0;
       inst.readChunkRaw = (afterOffset: string, limit: number) => {
         const res = origReadChunkRaw(afterOffset, limit);
-        rowsScannedBySse += res.rawJsonItems.length;
+        rowsScannedBySse += res?.rawJsonItems.length ?? 0;
         return res;
       };
 

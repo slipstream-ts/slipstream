@@ -9,8 +9,6 @@ import https from "node:https";
 import net from "node:net";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
-import { ShapeManager } from "../engine/shape-manager.ts";
-import { UnifiedSyncEngine } from "../engine/sync-engine.ts";
 import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
@@ -52,6 +50,10 @@ import {
   type LiveQueryHttpHandlerOptions,
 } from "../live/http-handler.ts";
 import { LiveQueryManager } from "../live/live-query-manager.ts";
+import {
+  createLiveQueryShapeBackend,
+  type LiveQueryShapeFacade,
+} from "../live/shape-adapter.ts";
 
 export interface ElectricTlsConfig {
   cert: string | Buffer;
@@ -143,7 +145,7 @@ export interface RunningElectricServer {
   readonly port: number;
   readonly url: string;
   readonly handler: (request: Request) => Promise<Response>;
-  readonly shapeManager: ShapeManager;
+  readonly shapeManager: LiveQueryShapeFacade;
   readonly liveQueryManager: LiveQueryManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
@@ -210,7 +212,7 @@ export async function startElectricServer(
     config.managePublications ?? Boolean(config.databaseUrl && !config.pgStreamFactory);
 
   const publicationName = config.publicationName ?? "electric_publication";
-  let syncEngineForRemovals: UnifiedSyncEngine | undefined;
+  let liveQueryManagerForRemovals: LiveQueryManager | undefined;
   const publicationManager =
     config.publicationManager ??
     (config.databaseUrl && shouldManagePublications
@@ -220,7 +222,7 @@ export async function startElectricServer(
           pgStreamFactory: config.pgStreamFactory,
           updateDebounceTimeoutMs: config.publicationRefreshDebounceMs ?? 0,
           onRemoveShapesForRelations: (relations) => {
-            syncEngineForRemovals?.invalidateForRelations(relations);
+            liveQueryManagerForRemovals?.invalidateQueriesForRelations(relations);
           },
         })
       : undefined);
@@ -228,7 +230,7 @@ export async function startElectricServer(
   const cleanupStartupResources = async () => {
     await publicationManager?.close().catch(() => {});
     await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
-    syncEngineForRemovals?.close();
+    liveQueryManagerForRemovals?.close();
     store.close?.();
   };
 
@@ -259,19 +261,6 @@ export async function startElectricServer(
       ? Number(process.env.ELECTRIC_CACHE_STALE_AGE)
       : undefined);
 
-  const shapeManager = new ShapeManager({
-    store,
-    snapshotProvider,
-    publicationManager,
-    deferPublicationRestore: true,
-    chunkBytesThreshold,
-    snapshotBatchSize: config.snapshotBatchSize,
-    stackId: config.stackId,
-    autoCompactThreshold: config.autoCompactThreshold,
-    autoCompactKeepTail: config.autoCompactKeepTail,
-    onShapeError: config.onShapeError,
-  });
-
   const liveQueryManager = new LiveQueryManager({
     store,
     snapshotProvider,
@@ -297,8 +286,8 @@ export async function startElectricServer(
     chunkBytesThreshold,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });
-  const syncEngine = new UnifiedSyncEngine(shapeManager, liveQueryManager);
-  syncEngineForRemovals = syncEngine;
+  liveQueryManagerForRemovals = liveQueryManager;
+  const shapeManager = createLiveQueryShapeBackend(liveQueryManager);
 
   // Re-register rehydrated shapes & live queries before replication starts, so the
   // publication keeps all their tables in a single coordinated update (and persisted
@@ -315,12 +304,7 @@ export async function startElectricServer(
           typeof publicationManager.getPublicationTables === "function"
             ? await publicationManager.getPublicationTables()
             : undefined;
-        await Promise.all([
-          shapeManager.restorePublication(publishedTables),
-          liveQueryManager.restorePublication(publishedTables),
-        ]);
-      } else {
-        await shapeManager.restorePublication();
+        await liveQueryManager.restorePublication(publishedTables);
       }
       break;
     } catch (err) {
@@ -371,7 +355,7 @@ export async function startElectricServer(
       publicationName,
       createSlotIfMissing: config.createSlotIfMissing ?? true,
       store,
-      syncEngine,
+      liveQueryManager,
       signal: abortController.signal,
       onConnected: () => {
         replicationConnected = true;
@@ -402,7 +386,7 @@ export async function startElectricServer(
       : resolvedAuth;
 
   const handlerOptions: ElectricHttpHandlerOptions = {
-    shapeManager,
+    liveQueryManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
@@ -498,7 +482,7 @@ export async function startElectricServer(
           if (preDrainDelayMs > 0) {
             await new Promise((r) => setTimeout(r, preDrainDelayMs));
           }
-          syncEngine.drainLiveRequests();
+          liveQueryManager.drainLiveRequests();
           const deadline = Date.now() + drainTimeoutMs;
           while (inFlightHandlerCalls > 0 && Date.now() < deadline) {
             let timer: ReturnType<typeof setTimeout> | undefined;
@@ -515,7 +499,7 @@ export async function startElectricServer(
           }
           await publicationManager?.close().catch(() => {});
           await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
-          syncEngine.close();
+          liveQueryManager.close();
           store.close?.();
         })();
         return stopPromise;
@@ -1130,7 +1114,7 @@ export async function startElectricServer(
         }
 
         // 2. Answer pending long-polls and end SSE streams at each client's current offset.
-        syncEngine.drainLiveRequests();
+        liveQueryManager.drainLiveRequests();
 
         // 3. Wait for in-flight responses and handler calls to finish.
         const drainDeadline = Date.now() + drainTimeoutMs;
@@ -2022,7 +2006,7 @@ async function runReplicationWithReconnect(opts: {
   publicationName: string;
   createSlotIfMissing: boolean;
   store: ShapeLogStore;
-  syncEngine: UnifiedSyncEngine;
+  liveQueryManager: LiveQueryManager;
   signal: AbortSignal;
   onConnected: () => void;
   onDisconnected: () => void;
@@ -2045,17 +2029,17 @@ async function runReplicationWithReconnect(opts: {
         startLsn: resumeLsn,
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
-        seedRelations: opts.syncEngine.getKnownRelations(),
+        seedRelations: opts.liveQueryManager.getKnownRelations(),
         onAssemblerReady: (assembler) => {
-          opts.syncEngine.attachAssembler(assembler);
+          opts.liveQueryManager.attachAssembler(assembler);
           // Mark `/v1/health` active and `initialSlotReady` ONLY after `START_REPLICATION`
           // receives `CopyBothResponse ('W')`, never before a `55006 slot is active` rejection!
           backoffMs = 200;
           opts.onConnected();
         },
-        onRelation: (rel) => opts.syncEngine.handleObservedRelation(rel),
-        onTransaction: (tx) => opts.syncEngine.applyTransaction(tx),
-        onSchemaChange: (evt) => opts.syncEngine.handleSchemaChange(evt),
+        onRelation: (rel) => opts.liveQueryManager.handleObservedRelation(rel),
+        onTransaction: (tx) => opts.liveQueryManager.applyTransaction(tx),
+        onSchemaChange: (evt) => opts.liveQueryManager.handleSchemaChange(evt),
       });
     } catch (err) {
       opts.onDisconnected();
@@ -2105,7 +2089,7 @@ async function ensureSlotCanResume(
     slotName: string;
     createSlotIfMissing: boolean;
     store: ShapeLogStore;
-    syncEngine: UnifiedSyncEngine;
+    liveQueryManager: LiveQueryManager;
   }
 ): Promise<void> {
   const storedLsn = opts.store.getLastAppliedLsn();
@@ -2123,7 +2107,7 @@ async function ensureSlotCanResume(
     }
     // Shapes were stored before any position was recorded (snapshots only, or a
     // store from an older version). Continuity can't be proven, so start over.
-    const dropped = opts.syncEngine.resetAll(baseline);
+    const dropped = opts.liveQueryManager.resetAllQueries(baseline);
     opts.store.setLastAppliedLsn(baseline);
     logSlotReset(
       `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
@@ -2150,7 +2134,7 @@ async function ensureSlotCanResume(
     check.kind === "gap"
       ? check.confirmedFlushLsn
       : await recreateReplicationSlot(client, opts.slotName);
-  const dropped = opts.syncEngine.resetAll(consistentPoint);
+  const dropped = opts.liveQueryManager.resetAllQueries(consistentPoint);
   opts.store.setLastAppliedLsn(consistentPoint);
   logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
 }

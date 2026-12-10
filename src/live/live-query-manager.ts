@@ -16,11 +16,28 @@ import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
+import { computeShapeKey } from "../engine/key.ts";
+import { PartitionRegistry } from "../engine/partitions.ts";
 import {
   registerEqualityRoute,
   unregisterEqualityRoute,
 } from "../engine/table-router.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
+import {
+  compileShapeDefinitionToSql,
+  prepareShapeWhereFilter,
+  type ShapeWireConfig,
+} from "./shape-adapter.ts";
+import { ShapeValidationError } from "../engine/key.ts";
+import { restoreWhereConstants } from "../where/constants.ts";
+import {
+  compileWhereClause,
+  type CompiledWhereFilter,
+} from "../where/evaluator.ts";
+import {
+  evaluateSubsetInMemory,
+  normalizeAndValidateSubset,
+} from "../where/subset.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
   PgOutputTransactionAssembler,
@@ -227,6 +244,10 @@ export interface SubscribeLiveQueryRequest {
   params?: readonly unknown[];
   handle?: string;
   principalId?: string;
+  /** Optional Electric `/v1/shape` wire compatibility mode (`"schema"."table"/"pk"` keys, `replica=default|full`). */
+  shapeConfig?: ShapeWireConfig;
+  /** Optional explicit dedup key (e.g. `computeShapeKey(def)` for `/v1/shape`). */
+  customQueryKey?: string;
 }
 
 export interface SubscribeLiveQueryResult {
@@ -1040,6 +1061,7 @@ export class LiveQueryManager {
   private readonly inflightCreatesByPrincipal = new Map<string, number>();
   private readonly knownRelations = new Map<number, RelationInfo>();
   private readonly knownRelationsByName = new Map<string, RelationInfo>();
+  public readonly partitions = new PartitionRegistry();
   private readonly pendingPublicationRels = new Map<
     string,
     { rels: PublishedRelation[]; fromPersistedIvm: boolean }
@@ -1300,6 +1322,10 @@ export class LiveQueryManager {
       ? new Map(rawTables.map((t) => [`${t.schema}.${t.table}`, t]))
       : null;
 
+    const toRestore: Array<{
+      handle: string;
+      relations: PublishedRelation[];
+    }> = [];
     const toAdd: Array<Promise<void>> = [];
     for (const [handle, pending] of [...this.pendingPublicationRels.entries()]) {
       const inst = this.byHandle.get(handle);
@@ -1308,7 +1334,7 @@ export class LiveQueryManager {
         continue;
       }
 
-      if (publishedByName && pending.fromPersistedIvm) {
+      if (publishedByName) {
         const missingOrRecreated = pending.rels.some((rel) => {
           const pub = publishedByName.get(`${rel.schema}.${rel.table}`);
           if (!pub) return true;
@@ -1323,13 +1349,23 @@ export class LiveQueryManager {
         }
       }
 
-      toAdd.push(
-        pm.addShape(handle, pending.rels).then(() => {
-          this.pendingPublicationRels.delete(handle);
-        })
-      );
+      if (typeof pm.restoreShapes === "function") {
+        toRestore.push({ handle, relations: pending.rels });
+      } else {
+        toAdd.push(
+          pm.addShape(handle, pending.rels).then(() => {
+            this.pendingPublicationRels.delete(handle);
+          })
+        );
+      }
     }
 
+    if (toRestore.length > 0 && typeof pm.restoreShapes === "function") {
+      await pm.restoreShapes(toRestore);
+      for (const entry of toRestore) {
+        this.pendingPublicationRels.delete(entry.handle);
+      }
+    }
     if (toAdd.length > 0) {
       await Promise.all(toAdd);
     }
@@ -1469,7 +1505,9 @@ export class LiveQueryManager {
     await ensurePgParserLoaded();
 
     const params = req.params ?? [];
-    const queryKey = computeLiveQueryKey(req.sql, params, this.defaultSchema);
+    const queryKey =
+      req.customQueryKey ??
+      computeLiveQueryKey(req.sql, params, this.defaultSchema);
 
     if (req.handle) {
       const existingByHandle = this.byHandle.get(req.handle);
@@ -1494,7 +1532,8 @@ export class LiveQueryManager {
         queryKey,
         req.sql,
         params,
-        req.principalId
+        req.principalId,
+        req.shapeConfig
       );
       fresh.touch();
       this.bindPrincipalToHandle(fresh.handle, req.principalId);
@@ -1518,12 +1557,186 @@ export class LiveQueryManager {
       queryKey,
       req.sql,
       params,
-      req.principalId
+      req.principalId,
+      req.shapeConfig
     );
     created.touch();
     this.bindPrincipalToHandle(created.handle, req.principalId);
     this.enforceMaxActiveQueries(created.handle);
     return { instance: created, handleStale: false };
+  }
+
+  /**
+   * Resolves or creates a `/v1/shape` subscription directly on the unified `LiveQueryManager`
+   * engine by compiling `def` into `SELECT <cols> FROM "schema"."table" [WHERE <where>]`
+   * with Electric wire compatibility (`"schema"."table"/"pk"` keys, `replica`, `electric-schema`).
+   */
+  public async getOrCreateShape(
+    def: ShapeDefinition,
+    opts?: {
+      handle?: string;
+      principalId?: string;
+      whereFilter?: ShapeWireConfig["whereFilter"];
+    }
+  ): Promise<SubscribeLiveQueryResult> {
+    const shapeKey = computeShapeKey(def);
+    const existing = this.byQueryKey.get(shapeKey);
+    if (existing && !existing.isInvalidated()) {
+      existing.touch();
+      return { instance: existing, handleStale: false };
+    }
+
+    let whereFilter: CompiledWhereFilter | undefined = opts?.whereFilter;
+    let storedDef = def;
+    if (!def.where && this.snapshotProvider.getRelationInfo) {
+      const preFetchedRel = await this.snapshotProvider.getRelationInfo(
+        def.schema,
+        def.table
+      );
+      if (!preFetchedRel) {
+        throw new Error(
+          `Relation "${def.schema}"."${def.table}" does not exist`
+        );
+      }
+    }
+    if (def.where) {
+      let parsedFilter: CompiledWhereFilter;
+      try {
+        parsedFilter = whereFilter ?? compileWhereClause(def.where, def.params);
+      } catch (err) {
+        if (err instanceof ShapeValidationError) throw err;
+        throw new ShapeValidationError(
+          "where",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+      if (this.snapshotProvider.getRelationInfo) {
+        const preFetchedRel = await this.snapshotProvider.getRelationInfo(
+          def.schema,
+          def.table
+        );
+        if (!preFetchedRel) {
+          throw new Error(
+            `Relation "${def.schema}"."${def.table}" does not exist`
+          );
+        }
+        const prepared = await prepareShapeWhereFilter(
+          parsedFilter,
+          preFetchedRel,
+          this.snapshotProvider
+        );
+        if (prepared.filter.subqueries.length === 0) {
+          whereFilter = prepared.filter;
+        } else {
+          whereFilter = undefined;
+        }
+        if (Object.keys(prepared.constants).length > 0) {
+          storedDef = { ...def, whereConstants: prepared.constants };
+        }
+      } else if (parsedFilter.subqueries.length === 0) {
+        whereFilter = parsedFilter;
+      } else {
+        whereFilter = undefined;
+      }
+    }
+
+    const { sql, params } = compileShapeDefinitionToSql(storedDef);
+    const shapeConfig: ShapeWireConfig = {
+      schema: storedDef.schema,
+      table: storedDef.table,
+      replica: storedDef.replica,
+      projectedColumns: storedDef.columns,
+      whereFilter,
+      definition: storedDef,
+    };
+    try {
+      return await this.getOrCreateQuery({
+        sql,
+        params,
+        handle: opts?.handle,
+        principalId: opts?.principalId,
+        shapeConfig,
+        customQueryKey: shapeKey,
+      });
+    } catch (err) {
+      if (
+        !(err instanceof ShapeValidationError) &&
+        err instanceof Error &&
+        /column|unknown|correlated|subquery|does not exist/i.test(err.message) &&
+        !/relation .* does not exist/i.test(err.message)
+      ) {
+        throw new ShapeValidationError("where", err.message);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Executes a structured subset snapshot (`GET subset__*` / `POST /v1/shape`) for a
+   * shape instance backed by `LiveQueryManager`.
+   */
+  public async querySubsetSnapshot(
+    instance: LiveQueryInstance,
+    def: ShapeDefinition,
+    rawSubset: import("../types.ts").SubsetParams
+  ): Promise<{
+    result: import("../types.ts").SubsetSnapshotResult;
+    subset: import("../types.ts").SubsetParams;
+  }> {
+    const subset = normalizeAndValidateSubset(rawSubset);
+    const relation = instance.getPrimaryRelation();
+    if (this.snapshotProvider.querySubsetSnapshot) {
+      const result = await this.snapshotProvider.querySubsetSnapshot(
+        def,
+        subset,
+        relation
+      );
+      return { result, subset };
+    }
+    const resolvedRelation: RelationInfo = relation ?? {
+      oid: 0,
+      schema: def.schema,
+      table: def.table,
+      replicaIdentity: "d",
+      columns: [],
+    };
+    const allRows = [...this.store.getAllRowStates(instance.handle).values()];
+    const filtered = evaluateSubsetInMemory(allRows, resolvedRelation, subset);
+    return {
+      subset,
+      result: {
+        relation: resolvedRelation,
+        lsn: instance.getGlobalLastSeenLsn(),
+        pgSnapshot: instance.getCurrentPgSnapshot() ?? {
+          xmin: 0n,
+          xmax: 0n,
+          xipList: [],
+        },
+        rows: filtered,
+      },
+    };
+  }
+
+  public deleteShape(opts: {
+    handle?: string;
+    definition?: ShapeDefinition;
+  }): boolean {
+    if (opts.handle) {
+      const inst = this.byHandle.get(opts.handle);
+      if (inst) {
+        this.hardEvictInstance(inst);
+        return true;
+      }
+    }
+    if (opts.definition) {
+      const key = computeShapeKey(opts.definition);
+      const inst = this.byQueryKey.get(key);
+      if (inst) {
+        this.hardEvictInstance(inst);
+        return true;
+      }
+    }
+    return false;
   }
 
   public async deleteQuery(handle: string): Promise<boolean> {
@@ -1539,7 +1752,62 @@ export class LiveQueryManager {
    * or unpartitioned fallbacks — coercing each WAL row at most **once** per transaction
    * and isolating per-query errors.
    */
-  public async applyTransaction(tx: CommittedTransaction): Promise<void> {
+  public applyTransaction(rawTx: CommittedTransaction): void {
+    // Expand child partition DML to subscribed parent partitioned tables so both
+    // `/v1/shape` and `/v1/query` receive writes from partitioned tables seamlessly.
+    let expandedChanges: WalChange[] | null = null;
+    for (let i = 0; i < rawTx.changes.length; i++) {
+      const change = rawTx.changes[i]!;
+      if (change.kind === "truncate") {
+        const expandedKeys = this.partitions.expandTruncatedTables(
+          change.relations.map((r) => `${r.schema}.${r.table}`)
+        );
+        if (expandedKeys.size > change.relations.length) {
+          const existingKeys = new Set(
+            change.relations.map((r) => `${r.schema}.${r.table}`)
+          );
+          const extraRels = [...change.relations];
+          for (const key of expandedKeys) {
+            if (existingKeys.has(key)) continue;
+            const known = this.knownRelationsByName.get(key);
+            if (known) {
+              extraRels.push(known);
+            } else {
+              const dot = key.indexOf(".");
+              const schema = dot >= 0 ? key.slice(0, dot) : this.defaultSchema;
+              const table = dot >= 0 ? key.slice(dot + 1) : key;
+              extraRels.push({
+                oid: 0,
+                schema,
+                table,
+                replicaIdentity: "d",
+                columns: [],
+              });
+            }
+          }
+          if (!expandedChanges) {
+            expandedChanges = rawTx.changes.slice(0, i);
+          }
+          expandedChanges.push({ ...change, relations: extraRels });
+        } else if (expandedChanges) {
+          expandedChanges.push(change);
+        }
+        continue;
+      }
+      const extras = this.partitions.expandDmlChange(change);
+      if (extras.length > 1) {
+        if (!expandedChanges) {
+          expandedChanges = rawTx.changes.slice(0, i);
+        }
+        for (const e of extras) expandedChanges.push(e);
+      } else if (expandedChanges) {
+        expandedChanges.push(change);
+      }
+    }
+    const tx: CommittedTransaction = expandedChanges
+      ? { ...rawTx, changes: expandedChanges }
+      : rawTx;
+
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
     }
@@ -1552,7 +1820,9 @@ export class LiveQueryManager {
     }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
 
-    this.ivmStore.runInLazyBatch(() => {
+    const truncatedInstances: LiveQueryInstance[] = [];
+    const runBody = () => {
+      this.ivmStore.runInLazyBatch(() => {
       if (this.inFlightWalBuffersByTable.size > 0 && tx.changes.length > 0) {
         const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
         for (const change of tx.changes) {
@@ -1707,6 +1977,11 @@ export class LiveQueryManager {
           externalSharedDeltas.size > 0 ? externalSharedDeltas : undefined;
         for (const inst of affected) {
           if (inst.isInvalidated()) continue;
+          if (inst.shouldInvalidateOnTruncate(tx)) {
+            truncatedInstances.push(inst);
+            this.hardEvictInstance(inst);
+            continue;
+          }
           try {
             inst.applyTransaction(tx, coercedCache, sharedDeltasArg);
           } catch (err) {
@@ -1748,8 +2023,38 @@ export class LiveQueryManager {
       }
     });
 
-    for (const { inst, err } of failing) {
-      this.isolateQueryError(inst, err);
+      for (const { inst, err } of failing) {
+        this.isolateQueryError(inst, err);
+      }
+
+      if (tx.lsn > 0n) {
+        this.store.setLastAppliedLsn(tx.lsn);
+      }
+    };
+
+    try {
+      if (this.store.transaction) {
+        this.store.transaction(runBody);
+      } else {
+        runBody();
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      // If the outer SQLite transaction rolled back, invalidate all affected shapes so
+      // in-memory state never diverges from SQLite, and clean up truncated shapes.
+      for (const inst of affected) {
+        if (!inst.isInvalidated()) {
+          this.isolateQueryError(inst, error);
+        }
+      }
+      for (const inst of truncatedInstances) {
+        try {
+          this.store.deleteShape(inst.handle);
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+      throw err;
     }
   }
 
@@ -1851,8 +2156,15 @@ export class LiveQueryManager {
   public invalidateQueriesForRelations(
     relations: Iterable<{ oid?: number; schema: string; table: string }>
   ): void {
+    const keysToInvalidate = new Set<string>();
     for (const rel of relations) {
-      const tKey = `${rel.schema}.${rel.table}`;
+      keysToInvalidate.add(`${rel.schema}.${rel.table}`);
+      const { detachedRoots } = this.partitions.evictRelation(rel);
+      for (const rootKey of detachedRoots) {
+        keysToInvalidate.add(rootKey);
+      }
+    }
+    for (const tKey of keysToInvalidate) {
       const router = this.tableRouters.get(tKey);
       if (!router) continue;
       for (const inst of [...router.all]) {
@@ -1869,6 +2181,24 @@ export class LiveQueryManager {
    * when the PostgreSQL replication slot was lost, dropped, or recreated with an LSN gap,
    * so `/v1/query` clients receive `409 must-refetch` and resync cleanly.
    */
+  public resetAllShapes(newBaselineLsn?: bigint): number {
+    this.resetEpoch++;
+    if (newBaselineLsn !== undefined && newBaselineLsn > this.globalLastSeenLsn) {
+      this.globalLastSeenLsn = newBaselineLsn;
+    }
+    const activeShapes = [...this.byHandle.values()].filter(
+      (inst) => !inst.isInvalidated() && inst.getShapeDefinition() !== undefined
+    );
+    for (const inst of activeShapes) {
+      this.hardEvictInstance(inst);
+    }
+    for (const state of this.inFlightPhase2ByHandle.values()) {
+      state.error = new LiveQuerySnapshotSupersededError();
+    }
+    this.inFlightPhase2ByHandle.clear();
+    return activeShapes.length;
+  }
+
   public resetAllQueries(newBaselineLsn?: bigint): number {
     this.resetEpoch++;
     if (newBaselineLsn !== undefined) {
@@ -1915,19 +2245,77 @@ export class LiveQueryManager {
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
-    const tKey = `${evt.current.schema}.${evt.current.table}`;
-    const router = this.tableRouters.get(tKey);
-    if (!router) return;
-    for (const inst of [...router.all]) {
-      this.isolateQueryError(
-        inst,
-        new Error(`Schema changed on referenced table "${tKey}"`)
-      );
+    const keys = new Set<string>([
+      `${evt.current.schema}.${evt.current.table}`,
+    ]);
+    if (evt.previous) {
+      keys.add(`${evt.previous.schema}.${evt.previous.table}`);
+    }
+    for (const key of [...keys]) {
+      const root = this.partitions.getRootForPartition(key);
+      if (root) keys.add(root);
+    }
+    for (const tKey of keys) {
+      const router = this.tableRouters.get(tKey);
+      if (!router) continue;
+      for (const inst of [...router.all]) {
+        this.isolateQueryError(
+          inst,
+          new Error(`Schema changed on referenced table "${tKey}"`)
+        );
+      }
     }
   }
 
-  public handleObservedRelation(rel: RelationInfo): void {
+  public async handleObservedRelation(rel: RelationInfo): Promise<void> {
+    const shouldInspect =
+      !this.partitions.hasInspectedOid(rel.oid) ||
+      this.partitions.isTrackedHierarchyOid(rel.oid);
     this.recordKnownRelation(rel);
+    if (!shouldInspect) return;
+    if (
+      this.partitions.hasAnyPartitions() &&
+      this.snapshotProvider.getRelationInfoByOid
+    ) {
+      try {
+        const fullRel = await this.snapshotProvider.getRelationInfoByOid(
+          rel.oid
+        );
+        if (fullRel) {
+          const walRel = this.assembler?.getRelation(rel.oid) ?? rel;
+          const merged: RelationInfo = {
+            ...walRel,
+            relkind: fullRel.relkind,
+            parent: fullRel.parent,
+            children: fullRel.children,
+          };
+          const { detachedRoots } = this.partitions.registerRelation(merged);
+          this.knownRelations.set(merged.oid, merged);
+          this.knownRelationsByName.set(`${merged.schema}.${merged.table}`, merged);
+          this.assembler?.seedRelation(merged);
+          for (const rootKey of detachedRoots) {
+            const dot = rootKey.indexOf(".");
+            const schema = dot >= 0 ? rootKey.slice(0, dot) : this.defaultSchema;
+            const table = dot >= 0 ? rootKey.slice(dot + 1) : rootKey;
+            this.invalidateQueriesForRelations([{ schema, table }]);
+          }
+        } else if (this.partitions.isTrackedHierarchyOid(rel.oid)) {
+          const { detachedRoots } = this.partitions.evictRelation({
+            oid: rel.oid,
+            schema: rel.schema,
+            table: rel.table,
+          });
+          for (const rootKey of detachedRoots) {
+            const dot = rootKey.indexOf(".");
+            const schema = dot >= 0 ? rootKey.slice(0, dot) : this.defaultSchema;
+            const table = dot >= 0 ? rootKey.slice(dot + 1) : rootKey;
+            this.invalidateQueriesForRelations([{ schema, table }]);
+          }
+        }
+      } catch {
+        // Ignore transient catalog lookup errors during WAL ingestion
+      }
+    }
   }
 
   public getKnownRelations(): RelationInfo[] {
@@ -1944,7 +2332,14 @@ export class LiveQueryManager {
   private recordKnownRelation(rel: RelationInfo): void {
     this.knownRelations.set(rel.oid, rel);
     this.knownRelationsByName.set(`${rel.schema}.${rel.table}`, rel);
+    const { detachedRoots } = this.partitions.registerRelation(rel);
     this.assembler?.seedRelation(rel);
+    for (const rootKey of detachedRoots) {
+      const dot = rootKey.indexOf(".");
+      const schema = dot >= 0 ? rootKey.slice(0, dot) : this.defaultSchema;
+      const table = dot >= 0 ? rootKey.slice(dot + 1) : rootKey;
+      this.invalidateQueriesForRelations([{ schema, table }]);
+    }
   }
 
   // ==========================================================================
@@ -2204,7 +2599,8 @@ export class LiveQueryManager {
     queryKey: string,
     sql: string,
     params: readonly unknown[],
-    principalId?: string
+    principalId?: string,
+    shapeConfig?: ShapeWireConfig
   ): Promise<LiveQueryInstance> {
     const existing = this.byQueryKey.get(queryKey);
     if (existing && !existing.isInvalidated()) {
@@ -2238,7 +2634,12 @@ export class LiveQueryManager {
       );
     }
 
-    const promise = this.createInstanceAcrossResets(queryKey, sql, params)
+    const promise = this.createInstanceAcrossResets(
+      queryKey,
+      sql,
+      params,
+      shapeConfig
+    )
       .then((inst) => {
         this.bindPrincipalToHandle(inst.handle, principalId);
         return inst;
@@ -2262,12 +2663,19 @@ export class LiveQueryManager {
   private async createInstanceAcrossResets(
     queryKey: string,
     sql: string,
-    params: readonly unknown[]
+    params: readonly unknown[],
+    shapeConfig?: ShapeWireConfig
   ): Promise<LiveQueryInstance> {
     for (let attempt = 0; ; attempt++) {
       const epoch = this.resetEpoch;
       try {
-        return await this.createInstanceInternal(queryKey, sql, params, epoch);
+        return await this.createInstanceInternal(
+          queryKey,
+          sql,
+          params,
+          epoch,
+          shapeConfig
+        );
       } catch (err) {
         const superseded =
           err instanceof LiveQuerySnapshotSupersededError ||
@@ -2281,7 +2689,8 @@ export class LiveQueryManager {
     queryKey: string,
     sql: string,
     params: readonly unknown[],
-    expectedEpoch = this.resetEpoch
+    expectedEpoch = this.resetEpoch,
+    shapeConfig?: ShapeWireConfig
   ): Promise<LiveQueryInstance> {
     const parsed = await parseLiveSelect(sql, this.defaultSchema);
     const handle = `${LIVE_HANDLE_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`;
@@ -2335,6 +2744,7 @@ export class LiveQueryManager {
       autoCompactThreshold: this.autoCompactThreshold,
       autoCompactKeepTail: this.autoCompactKeepTail,
       maxQueryWorkBudget: this.maxQueryWorkBudget,
+      shapeConfig,
     });
 
     const walBuf = this.createInFlightWalBuffer(
@@ -2368,6 +2778,9 @@ export class LiveQueryManager {
             }
           }
         );
+        if (expectedEpoch !== this.resetEpoch) {
+          throw new LiveQuerySnapshotSupersededError();
+        }
       } catch (err) {
         this.unregisterInFlightWalBuffer(walBuf);
         this.detachSharedJoinsForHandle(handle);
@@ -2477,20 +2890,34 @@ export class LiveQueryManager {
       // open stream, call `beginStreamingInit` on first `onRowsBatch` callback!
     }
 
-    if (
-      parsed.baseTables.length === 1 &&
-      typeof this.snapshotProvider.queryTableSnapshotStream === "function"
-    ) {
-      const qt = parsed.baseTables[0]!;
-      const tKey = `${qt.schema}.${qt.table}`;
-      const push = pushdowns.get(tKey);
-      const def: ShapeDefinition = {
+    const shapeDef = inst.getShapeDefinition();
+    const snapshotDefForTable = (qt: { schema: string; table: string }): ShapeDefinition => {
+      if (shapeDef && parsed.baseTables.length === 1) {
+        return {
+          schema: qt.schema,
+          table: qt.table,
+          ...(shapeDef.where ? { where: shapeDef.where } : {}),
+          ...(shapeDef.params ? { params: shapeDef.params } : {}),
+          replica: "full",
+        };
+      }
+      const push = pushdowns.get(`${qt.schema}.${qt.table}`);
+      return {
         schema: qt.schema,
         table: qt.table,
         ...(push?.whereSql ? { where: push.whereSql } : {}),
         ...(push?.whereParams ? { params: push.whereParams } : {}),
         replica: "full",
       };
+    };
+
+    if (
+      parsed.baseTables.length === 1 &&
+      typeof this.snapshotProvider.queryTableSnapshotStream === "function"
+    ) {
+      const qt = parsed.baseTables[0]!;
+      const tKey = `${qt.schema}.${qt.table}`;
+      const def = snapshotDefForTable(qt);
 
       let began = false;
       let batchCount = 0;
@@ -2590,14 +3017,7 @@ export class LiveQueryManager {
           if (phase2State?.error) throw phase2State.error;
           const tKey = `${qt.schema}.${qt.table}`;
           if (sharedDescs.has(tKey)) continue;
-          const push = pushdowns.get(tKey);
-          const def: ShapeDefinition = {
-            schema: qt.schema,
-            table: qt.table,
-            ...(push?.whereSql ? { where: push.whereSql } : {}),
-            ...(push?.whereParams ? { params: push.whereParams } : {}),
-            replica: "full",
-          };
+          const def = snapshotDefForTable(qt);
 
           if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
             let batchCount = 0;
@@ -2716,14 +3136,7 @@ export class LiveQueryManager {
     const snapshots = await Promise.all(
       parsed.baseTables.map(async (qt) => {
         const tKey = `${qt.schema}.${qt.table}`;
-        const push = pushdowns.get(tKey);
-        const def: ShapeDefinition = {
-          schema: qt.schema,
-          table: qt.table,
-          ...(push?.whereSql ? { where: push.whereSql } : {}),
-          ...(push?.whereParams ? { params: push.whereParams } : {}),
-          replica: "full",
-        };
+        const def = snapshotDefForTable(qt);
         const snap = await this.snapshotProvider.queryTableSnapshot(def);
         this.recordKnownRelation(snap.relation);
         if (snap.lsn > this.globalLastSeenLsn) {
@@ -3618,9 +4031,18 @@ export class LiveQueryManager {
 
       const rel = this.knownRelationsByName.get(tKey);
       const push = pushdowns?.get(tKey);
+      const hasCanonicalizedWhereConstants = Boolean(
+        inst.getShapeDefinition()?.whereConstants &&
+          Object.keys(inst.getShapeDefinition()!.whereConstants!).length > 0
+      );
       const candidates: Array<[string, string]> = [];
 
-      if (rel && push && push.equalityCandidates.length > 0) {
+      if (
+        !hasCanonicalizedWhereConstants &&
+        rel &&
+        push &&
+        push.equalityCandidates.length > 0
+      ) {
         for (const cand of push.equalityCandidates) {
           const colInfo = rel.columns.find(
             (c) => c.name.toLowerCase() === cand.column.toLowerCase()
@@ -3699,10 +4121,130 @@ export class LiveQueryManager {
     }
   }
 
+  /**
+   * Synchronously rehydrates persisted single-table `/v1/shape` handles whose
+   * `RelationInfo` is stored in `ShapeMeta` (zero Postgres re-snapshot).
+   */
+  public rehydratePersistedShapesSync(): void {
+    recoverInterruptedSnapshotRewrites(this.store);
+    const handles = this.store.listHandles();
+    for (const handle of handles) {
+      if (this.byHandle.has(handle)) continue;
+      const meta = this.store.getShapeMeta(handle);
+      if (!meta || meta.definition.table === "__live_sql__" || !meta.relation) {
+        continue;
+      }
+      if (!meta.snapshotEndOffset) {
+        this.store.deleteShape(handle);
+        continue;
+      }
+      try {
+        let whereFilter: CompiledWhereFilter | undefined;
+        if (meta.definition.where) {
+          const cw = compileWhereClause(
+            meta.definition.where,
+            meta.definition.params
+          );
+          if (cw.subqueries.length > 0) {
+            // Multi-table subquery shapes rehydrate via async DBSP IVM path
+            continue;
+          }
+          const collationProblems = cw.collationProblems(meta.relation);
+          const typeProblems = cw.typeProblems(meta.relation);
+          if (collationProblems.length > 0 || typeProblems.length > 0) {
+            this.store.deleteShape(handle);
+            this.onQueryError?.(
+              handle,
+              new ShapeValidationError("where", [
+                ...collationProblems,
+                ...typeProblems,
+              ])
+            );
+            continue;
+          }
+          const restored = restoreWhereConstants(
+            cw,
+            meta.relation,
+            meta.definition.whereConstants
+          );
+          if (restored.unresolved > 0) {
+            this.store.deleteShape(handle);
+            this.onQueryError?.(
+              handle,
+              new ShapeValidationError(
+                "where",
+                "Dropping persisted shape: unresolved WHERE constants"
+              )
+            );
+            continue;
+          }
+          whereFilter = restored.filter;
+        }
+
+        const compiled = compileShapeDefinitionToSql(meta.definition);
+        const shapeConfig: ShapeWireConfig = {
+          schema: meta.definition.schema,
+          table: meta.definition.table,
+          replica: meta.definition.replica,
+          projectedColumns: meta.definition.columns,
+          whereFilter,
+          definition: meta.definition,
+        };
+        this.recordKnownRelation(meta.relation);
+
+        const inst = new LiveQueryInstance({
+          handle,
+          queryKey: meta.shapeKey,
+          sql: compiled.sql,
+          params: compiled.params,
+          defaultSchema: meta.definition.schema || this.defaultSchema,
+          baseTables: [
+            { schema: meta.relation.schema, table: meta.relation.table },
+          ],
+          store: this.store,
+          ivmStore: this.ivmStore,
+          enableSharedRightJoin: false,
+          chunkBytesThreshold:
+            meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
+          autoCompactThreshold: this.autoCompactThreshold,
+          autoCompactKeepTail: this.autoCompactKeepTail,
+          maxQueryWorkBudget: this.maxQueryWorkBudget,
+          shapeConfig,
+        });
+
+        if (inst.rehydrateFromShapeMeta(meta)) {
+          this.registerInstance(inst);
+          const instLsn = inst.getGlobalLastSeenLsn();
+          if (instLsn > this.globalLastSeenLsn) {
+            this.globalLastSeenLsn = instLsn;
+          }
+          if (this.publicationManager) {
+            this.pendingPublicationRels.set(handle, {
+              rels: [
+                {
+                  oid: meta.relation.oid,
+                  schema: meta.relation.schema,
+                  table: meta.relation.table,
+                },
+              ],
+              fromPersistedIvm: true,
+            });
+          }
+        }
+      } catch (err) {
+        this.store.deleteShape(handle);
+        this.onQueryError?.(
+          handle,
+          err instanceof Error ? err : new Error(String(err))
+        );
+      }
+    }
+  }
+
   private async rehydratePersistedQueries(): Promise<void> {
     recoverInterruptedSnapshotRewrites(this.store);
     const handles = this.store.listHandles();
-    let liveHandles = handles.filter((h) => h.startsWith(LIVE_HANDLE_PREFIX));
+    let liveHandles = handles.filter((h) => !this.byHandle.has(h));
     if (liveHandles.length === 0) return;
 
     if (
@@ -3723,17 +4265,42 @@ export class LiveQueryManager {
 
     for (const handle of liveHandles) {
       const meta = this.store.getShapeMeta(handle);
-      if (
-        !meta ||
-        meta.definition.table !== "__live_sql__" ||
-        !meta.definition.where
-      ) {
-        continue;
-      }
+      if (!meta) continue;
+      const isLiveSql = meta.definition.table === "__live_sql__";
+      if (isLiveSql && !meta.definition.where) continue;
       try {
-        const sql = meta.definition.where;
-        const params = decodeParamsRecord(meta.definition.params);
-        const schema = meta.definition.schema || this.defaultSchema;
+        let sql: string;
+        let params: unknown[];
+        let schema: string;
+        let shapeConfig: ShapeWireConfig | undefined;
+        if (isLiveSql) {
+          sql = meta.definition.where!;
+          params = decodeParamsRecord(meta.definition.params);
+          schema = meta.definition.schema || this.defaultSchema;
+        } else {
+          const compiled = compileShapeDefinitionToSql(meta.definition);
+          sql = compiled.sql;
+          params = compiled.params;
+          schema = meta.definition.schema || this.defaultSchema;
+          let whereFilter: import("../where/evaluator.ts").CompiledWhereFilter | undefined;
+          if (meta.definition.where) {
+            const cw = compileWhereClause(
+              meta.definition.where,
+              meta.definition.params
+            );
+            if (cw.subqueries.length === 0) {
+              whereFilter = cw;
+            }
+          }
+          shapeConfig = {
+            schema: meta.definition.schema,
+            table: meta.definition.table,
+            replica: meta.definition.replica,
+            projectedColumns: meta.definition.columns,
+            whereFilter,
+            definition: meta.definition,
+          };
+        }
         const parsed = await parseLiveSelect(sql, schema);
 
         // Fast Path: Zero-Resnapshot Instant Restart from persisted `SqliteIvmStateStore`!
@@ -3745,6 +4312,21 @@ export class LiveQueryManager {
         if (persistedIvm && persistedIvm.queryKey === meta.shapeKey) {
           for (const f of persistedIvm.fences) {
             this.recordKnownRelation(f.relation);
+          }
+          if (shapeConfig?.whereFilter && meta.definition.whereConstants) {
+            const primaryRel = persistedIvm.fences.find(
+              (f) =>
+                f.relation.schema === shapeConfig!.schema &&
+                f.relation.table === shapeConfig!.table
+            )?.relation;
+            if (primaryRel) {
+              const restored = restoreWhereConstants(
+                shapeConfig.whereFilter,
+                primaryRel,
+                meta.definition.whereConstants
+              );
+              shapeConfig = { ...shapeConfig, whereFilter: restored.filter };
+            }
           }
           const pushdowns = extractTablePushdownPredicates({
             parsed,
@@ -3771,6 +4353,7 @@ export class LiveQueryManager {
             autoCompactThreshold: this.autoCompactThreshold,
             autoCompactKeepTail: this.autoCompactKeepTail,
             maxQueryWorkBudget: this.maxQueryWorkBudget,
+            shapeConfig,
           });
 
           if (
@@ -3778,6 +4361,10 @@ export class LiveQueryManager {
             this.tryRestoreSharedJoinsFromDisk(inst, pushdowns)
           ) {
             this.registerInstance(inst);
+            const instLsn = inst.getGlobalLastSeenLsn();
+            if (instLsn > this.globalLastSeenLsn) {
+              this.globalLastSeenLsn = instLsn;
+            }
             if (this.publicationManager && persistedIvm.fences.length > 0) {
               const snapRels: PublishedRelation[] = persistedIvm.fences.map(
                 (f) => ({
@@ -3821,6 +4408,7 @@ export class LiveQueryManager {
           autoCompactThreshold: this.autoCompactThreshold,
           autoCompactKeepTail: this.autoCompactKeepTail,
           maxQueryWorkBudget: this.maxQueryWorkBudget,
+          shapeConfig,
         });
 
         const walBuf = this.createInFlightWalBuffer(
@@ -3859,6 +4447,10 @@ export class LiveQueryManager {
           }
           this.replayBufferedWalOnInstance(inst, walBuf);
           this.registerInstance(inst);
+          const instLsn = inst.getGlobalLastSeenLsn();
+          if (instLsn > this.globalLastSeenLsn) {
+            this.globalLastSeenLsn = instLsn;
+          }
           if (
             this.deferPublicationRestore &&
             this.publicationManager &&

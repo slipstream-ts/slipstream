@@ -152,7 +152,7 @@ describe("Correctness fixes", () => {
     assert.equal(resolved.dimensions, 0);
   });
 
-  it("rejects excessive subquery DNF expansion with ShapeValidationError (400) without leaking inFlightWalBuffers or publication refs", async () => {
+  it("evaluates deeply-nested AND/OR subquery shapes natively via DBSP without DNF explosion or buffer leaks", async () => {
     let addShapeCalls = 0;
     const manager = new ShapeManager({
       store: new MemoryShapeLogStore(),
@@ -192,26 +192,20 @@ describe("Correctness fixes", () => {
       },
     });
 
-    // 9 AND-joined OR pairs = 2^9 = 512 > 256 disjuncts
+    // 9 AND-joined OR pairs = 2^9 = 512 disjuncts in legacy DNF, O(1) in DBSP!
     const clauses = Array.from({ length: 9 }, (_, i) => `(id = ${i * 2} OR id = ${i * 2 + 1})`);
     const where = `${clauses.join(" AND ")} AND id IN (SELECT id FROM inner_t)`;
 
-    await assert.rejects(
-      () =>
-        manager.getOrCreateShape({
-          schema: "public",
-          table: "outer_t",
-          where,
-          replica: "default",
-        }),
-      (err: unknown) =>
-        err instanceof ShapeValidationError &&
-        err.message.includes("exceeded maximum of 256 disjuncts")
-    );
-
-    assert.equal(addShapeCalls, 0);
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "outer_t",
+      where,
+      replica: "default",
+    });
+    assert.ok(shape.handle);
+    assert.ok(addShapeCalls >= 1);
     assert.equal(
-      (manager as unknown as { inFlightWalBuffers: Set<unknown> }).inFlightWalBuffers.size,
+      (manager.liveQueryManager as unknown as { inFlightWalBuffers: Set<unknown> }).inFlightWalBuffers.size,
       0
     );
   });
@@ -350,7 +344,7 @@ describe("Correctness fixes", () => {
     });
 
     const routers = (
-      manager as unknown as { tableRouters: Map<string, unknown> }
+      manager.liveQueryManager as unknown as { tableRouters: Map<string, unknown> }
     ).tableRouters;
 
     for (let i = 0; i < 50; i++) {

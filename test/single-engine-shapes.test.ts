@@ -1,0 +1,337 @@
+/**
+ * Verifies `/v1/shape` running directly on the unified `LiveQueryManager` engine
+ * (zero `ShapeManager` instantiated):
+ * - Single-table shapes (`WHERE`, `$1` params, `columns`, `electric-schema`, canonical keys)
+ * - `replica=default` (PK + changed columns only) vs `replica=full` (full row + changed `old_value`)
+ * - Multi-table `IN (SELECT ...)` subquery shapes via native DBSP IVM (no move-in/move-out races)
+ * - Partitioned tables (child partition WAL writes routed to parent partitioned table)
+ * - Subset snapshots, `offset=now`, ETag 304, `live=true` long-poll, `live_sse=true` SSE, and `DELETE` 409
+ */
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { createElectricHttpHandler } from "../src/http/handler.ts";
+import { LiveQueryManager } from "../src/live/live-query-manager.ts";
+import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import type {
+  CommittedTransaction,
+  RelationInfo,
+  RowData,
+  ShapeDefinition,
+  SnapshotProvider,
+  TableSnapshot,
+} from "../src/types.ts";
+
+const itemsRel: RelationInfo = {
+  oid: 1001,
+  schema: "public",
+  table: "items",
+  replicaIdentity: "f",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "org_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false, notNull: true },
+    { name: "project_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false, notNull: true },
+    { name: "title", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: true },
+    { name: "status", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: true },
+  ],
+};
+
+const projectsRel: RelationInfo = {
+  oid: 1002,
+  schema: "public",
+  table: "projects",
+  replicaIdentity: "f",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false, notNull: true },
+  ],
+};
+
+const parentPartRel: RelationInfo = {
+  oid: 2000,
+  schema: "public",
+  table: "events",
+  replicaIdentity: "f",
+  relkind: "p",
+  children: [{ schema: "public", table: "events_2026", oid: 2001 }],
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "kind", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: true },
+  ],
+};
+
+const childPartRel: RelationInfo = {
+  oid: 2001,
+  schema: "public",
+  table: "events_2026",
+  replicaIdentity: "f",
+  relkind: "r",
+  parent: { schema: "public", table: "events", oid: 2000 },
+  columns: parentPartRel.columns,
+};
+
+function createMockSnapshotProvider(
+  dataByTable: Record<string, { relation: RelationInfo; rows: RowData[] }>
+): SnapshotProvider {
+  return {
+    async getRelationInfo(schema: string, table: string) {
+      return dataByTable[`${schema}.${table}`]?.relation ?? null;
+    },
+    async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
+      const entry = dataByTable[`${def.schema}.${def.table}`];
+      if (!entry) throw new Error(`Unknown table ${def.schema}.${def.table}`);
+      return {
+        relation: entry.relation,
+        lsn: 100n,
+        pgSnapshot: { xmin: 10n, xmax: 10n, xipList: [] },
+        rows: entry.rows.map((r) => ({ ...r })),
+      };
+    },
+  };
+}
+
+describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
+  it("serves single-table shapes with canonical keys, columns, replica=default/full, ETag 304, offset=now, subset, and DELETE 409", async () => {
+    const store = new MemoryShapeLogStore();
+    const snapshotProvider = createMockSnapshotProvider({
+      "public.items": {
+        relation: itemsRel,
+        rows: [
+          { id: "1", org_id: "10", project_id: "100", title: "Alpha", status: "open" },
+          { id: "2", org_id: "20", project_id: "200", title: "Beta", status: "open" },
+        ],
+      },
+    });
+    const liveQueryManager = new LiveQueryManager({ store, snapshotProvider });
+    const handler = createElectricHttpHandler({ liveQueryManager });
+
+    try {
+      // 1. Initial snapshot with WHERE + $1 param + columns + replica=default
+      const res1 = await handler(
+        new Request(
+          "http://localhost/v1/shape?table=items&where=org_id+%3D+%241&params%5B1%5D=10&columns=id,title,status&offset=-1"
+        )
+      );
+      assert.equal(res1.status, 200);
+      assert.equal(res1.headers.get("electric-up-to-date"), null);
+      const handle = res1.headers.get("electric-handle")!;
+      const offset1 = res1.headers.get("electric-offset")!;
+      assert.ok(handle);
+      const schema = JSON.parse(res1.headers.get("electric-schema")!);
+      assert.deepEqual(Object.keys(schema).sort(), ["id", "status", "title"]);
+      assert.equal(schema.id.pk_index, 0);
+
+      const msgs1 = (await res1.json()) as Array<{
+        key?: string;
+        value?: RowData;
+        headers: Record<string, unknown>;
+      }>;
+      const inserts = msgs1.filter((m) => m.headers.operation === "insert");
+      assert.equal(inserts.length, 1);
+      assert.equal(inserts[0]!.key, '"public"."items"/"1"');
+      assert.deepEqual(inserts[0]!.headers.relation, ["public", "items"]);
+      assert.deepEqual(inserts[0]!.value, { id: "1", title: "Alpha", status: "open" });
+
+      // 2. ETag 304 revalidation
+      const etag = res1.headers.get("etag")!;
+      const res304 = await handler(
+        new Request(
+          `http://localhost/v1/shape?table=items&where=org_id+%3D+%241&params%5B1%5D=10&columns=id,title,status&offset=-1&handle=${encodeURIComponent(handle)}`,
+          { headers: { "if-none-match": etag } }
+        )
+      );
+      assert.equal(res304.status, 304);
+
+      // 3. Live WAL update under replica=default (only PK + changed column, no old_value)
+      const tx: CommittedTransaction = {
+        xid: 11,
+        lsn: 200n,
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "update",
+            relation: itemsRel,
+            oldRow: { id: "1", org_id: "10", project_id: "100", title: "Alpha", status: "open" },
+            keyRow: { id: "1" },
+            newRow: { id: "1", org_id: "10", project_id: "100", title: "Alpha", status: "done" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      };
+      await liveQueryManager.applyTransaction(tx);
+
+      const res2 = await handler(
+        new Request(
+          `http://localhost/v1/shape?table=items&where=org_id+%3D+%241&params%5B1%5D=10&columns=id,title,status&offset=${encodeURIComponent(offset1)}&handle=${encodeURIComponent(handle)}`
+        )
+      );
+      assert.equal(res2.status, 200);
+      const msgs2 = (await res2.json()) as Array<{
+        key?: string;
+        value?: RowData;
+        old_value?: RowData;
+        headers: Record<string, unknown>;
+      }>;
+      const upd = msgs2.find((m) => m.headers.operation === "update")!;
+      assert.ok(upd);
+      assert.equal(upd.key, '"public"."items"/"1"');
+      assert.deepEqual(upd.value, { id: "1", status: "done" });
+      assert.equal(upd.old_value, undefined);
+
+      // 4. Subset snapshot
+      const subRes = await handler(
+        new Request(
+          `http://localhost/v1/shape?table=items&where=org_id+%3D+%241&params%5B1%5D=10&columns=id,title,status&offset=-1&handle=${encodeURIComponent(handle)}&subset__where=status+%3D+%27done%27`
+        )
+      );
+      assert.equal(subRes.status, 200);
+      const subJson = (await subRes.json()) as { data: Array<{ key: string; value: RowData }> };
+      assert.equal(subJson.data.length, 1);
+      assert.equal(subJson.data[0]!.key, '"public"."items"/"1"');
+
+      // 5. DELETE -> subsequent request gets 409 must-refetch with fresh handle
+      const delRes = await handler(
+        new Request(`http://localhost/v1/shape?table=items&handle=${encodeURIComponent(handle)}`, {
+          method: "DELETE",
+        })
+      );
+      assert.equal(delRes.status, 202);
+      const staleRes = await handler(
+        new Request(
+          `http://localhost/v1/shape?table=items&where=org_id+%3D+%241&params%5B1%5D=10&columns=id,title,status&offset=${encodeURIComponent(offset1)}&handle=${encodeURIComponent(handle)}`
+        )
+      );
+      assert.equal(staleRes.status, 409);
+    } finally {
+      liveQueryManager.close();
+    }
+  });
+
+  it("maintains IN (SELECT ...) subquery shapes natively via DBSP IVM and routes child partition WAL writes", async () => {
+    const store = new MemoryShapeLogStore();
+    const snapshotProvider = createMockSnapshotProvider({
+      "public.items": {
+        relation: itemsRel,
+        rows: [
+          { id: "1", org_id: "10", project_id: "100", title: "InActiveProj", status: "open" },
+          { id: "2", org_id: "10", project_id: "200", title: "InPausedProj", status: "open" },
+        ],
+      },
+      "public.projects": {
+        relation: projectsRel,
+        rows: [
+          { id: "100", active: "true" },
+          { id: "200", active: "false" },
+        ],
+      },
+      "public.events": {
+        relation: parentPartRel,
+        rows: [{ id: "1", kind: "boot" }],
+      },
+    });
+    const liveQueryManager = new LiveQueryManager({ store, snapshotProvider });
+    const handler = createElectricHttpHandler({ liveQueryManager });
+
+    try {
+      // 1. Subquery shape (`WHERE project_id IN (SELECT id FROM projects WHERE active = true)`)
+      const subRes1 = await handler(
+        new Request(
+          "http://localhost/v1/shape?table=items&where=project_id+IN+(SELECT+id+FROM+projects+WHERE+active+%3D+true)&offset=-1"
+        )
+      );
+      assert.equal(subRes1.status, 200);
+      const subHandle = subRes1.headers.get("electric-handle")!;
+      const subOffset = subRes1.headers.get("electric-offset")!;
+      const subMsgs1 = (await subRes1.json()) as Array<{
+        key?: string;
+        value?: RowData;
+        headers: Record<string, unknown>;
+      }>;
+      const initRows = subMsgs1.filter((m) => m.headers.operation === "insert");
+      assert.equal(initRows.length, 1);
+      assert.equal(initRows[0]!.key, '"public"."items"/"1"');
+
+      // Flip project 200 -> active=true and project 100 -> active=false in ONE WAL tx
+      await liveQueryManager.applyTransaction({
+        xid: 21,
+        lsn: 300n,
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "update",
+            relation: projectsRel,
+            oldRow: { id: "200", active: "false" },
+            keyRow: { id: "200" },
+            newRow: { id: "200", active: "true" },
+            unchangedToastColumns: new Set(),
+          },
+          {
+            kind: "update",
+            relation: projectsRel,
+            oldRow: { id: "100", active: "true" },
+            keyRow: { id: "100" },
+            newRow: { id: "100", active: "false" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      const subRes2 = await handler(
+        new Request(
+          `http://localhost/v1/shape?table=items&where=project_id+IN+(SELECT+id+FROM+projects+WHERE+active+%3D+true)&offset=${encodeURIComponent(subOffset)}&handle=${encodeURIComponent(subHandle)}`
+        )
+      );
+      assert.equal(subRes2.status, 200);
+      const subMsgs2 = (await subRes2.json()) as Array<{
+        key?: string;
+        headers: Record<string, unknown>;
+      }>;
+      assert.ok(
+        subMsgs2.some((m) => m.headers.operation === "insert" && m.key === '"public"."items"/"2"')
+      );
+      assert.ok(
+        subMsgs2.some((m) => m.headers.operation === "delete" && m.key === '"public"."items"/"1"')
+      );
+
+      // 2. Partitioned table shape: WAL write on child partition `events_2026` routes to parent `events`
+      const partRes1 = await handler(
+        new Request("http://localhost/v1/shape?table=events&offset=-1")
+      );
+      assert.equal(partRes1.status, 200);
+      const partHandle = partRes1.headers.get("electric-handle")!;
+      const partOffset = partRes1.headers.get("electric-offset")!;
+
+      liveQueryManager.handleObservedRelation(childPartRel);
+      await liveQueryManager.applyTransaction({
+        xid: 22,
+        lsn: 400n,
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "insert",
+            relation: childPartRel,
+            newRow: { id: "2", kind: "click" },
+          },
+        ],
+      });
+
+      const partRes2 = await handler(
+        new Request(
+          `http://localhost/v1/shape?table=events&offset=${encodeURIComponent(partOffset)}&handle=${encodeURIComponent(partHandle)}`
+        )
+      );
+      assert.equal(partRes2.status, 200);
+      const partMsgs2 = (await partRes2.json()) as Array<{
+        key?: string;
+        value?: RowData;
+        headers: Record<string, unknown>;
+      }>;
+      const partInsert = partMsgs2.find((m) => m.headers.operation === "insert")!;
+      assert.ok(partInsert);
+      assert.equal(partInsert.key, '"public"."events"/"2"');
+      assert.deepEqual(partInsert.value, { id: "2", kind: "click" });
+    } finally {
+      liveQueryManager.close();
+    }
+  });
+});

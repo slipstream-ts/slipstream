@@ -23,12 +23,15 @@ const rel: RelationInfo = {
 describe("resetAllShapes and in-flight snapshots", () => {
   it("retakes a snapshot that was in flight when the shapes were reset", async () => {
     let calls = 0;
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((r) => (markFirstStarted = r));
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((r) => (releaseFirst = r));
     const provider: SnapshotProvider = {
       async queryTableSnapshot() {
         calls++;
         if (calls === 1) {
+          markFirstStarted();
           await firstGate;
           return { relation: rel, lsn: 10n, rows: [{ id: "1", label: "stale" }] };
         }
@@ -39,7 +42,7 @@ describe("resetAllShapes and in-flight snapshots", () => {
     const manager = new ShapeManager({ store, snapshotProvider: provider });
 
     const pending = manager.getOrCreateShape({ schema: "public", table: "items", replica: "default" });
-    await new Promise((r) => setImmediate(r));
+    await firstStarted;
     manager.resetAllShapes();
     releaseFirst();
     const shape = await pending;
@@ -92,12 +95,10 @@ describe("resetAllShapes and in-flight snapshots", () => {
       assert.match(rows, /fresh/);
       assert.doesNotMatch(rows, /stale/);
 
-      // The abandoned attempt must not stay in the row routing index.
-      const routers = (manager as any).tableRouters as Map<string, any>;
+      // The abandoned attempt must not stay in the routing index.
+      const routers = (manager.liveQueryManager as any).tableRouters as Map<string, any>;
       for (const bucket of routers.values()) {
-        for (const members of bucket.rowMembership.values()) {
-          assert.deepEqual([...members], [shape]);
-        }
+        assert.deepEqual([...bucket.all].map((i: any) => i.handle), [shape.handle]);
       }
     });
   }
