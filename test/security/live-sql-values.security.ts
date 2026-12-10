@@ -26,6 +26,8 @@ import { knownGap, messagesOf, openAdmin, qs, request, rowsOf, sleep, TargetServ
 const pgAvailable = await probeLivePostgres();
 
 const ISSUE = "(#108)";
+/** Case mapping and patterns on text beyond ASCII: shared with shape filters, and not part of #108's fix. */
+const ISSUE_TEXT = "(#119)";
 /** Why a case does not hold today. */
 const GAP = {
   decimal: `numeric values are computed and delivered as binary floating point, so digits past the 15th to 17th are lost and decimal arithmetic is inexact ${ISSUE}`,
@@ -39,8 +41,8 @@ const GAP = {
   collate: `an expression with a COLLATE clause gives NULL ${ISSUE}`,
   ordering: `text is ordered and compared by code point, not in the database's collation, so ORDER BY with LIMIT returns other rows ${ISSUE}`,
   overflow: `an expression Postgres rejects (out of range) is answered with a value, or with a 5xx ${ISSUE}`,
-  caseMapping: `upper(), lower() and initcap() use full Unicode case mapping where the database maps one character to one (ß, ligatures, İ, a final Σ), and initcap() treats accented letters as word breaks ${ISSUE}`,
-  likeChar: `LIKE's _ and a regular expression's . do not match one character outside the Basic Multilingual Plane (an emoji), and ILIKE folds İ and a final Σ differently ${ISSUE}`,
+  caseMapping: `upper(), lower() and initcap() use full Unicode case mapping where the database maps one character to one (ß, ligatures, İ, a final Σ), and initcap() treats accented letters as word breaks ${ISSUE_TEXT}`,
+  likeChar: `LIKE's _ and a regular expression's . do not match one character outside the Basic Multilingual Plane (an emoji), and ILIKE folds İ and a final Σ differently ${ISSUE_TEXT}`,
 } as const;
 
 type Why = keyof typeof GAP;
@@ -49,7 +51,7 @@ interface Case {
   /** Shown as the test name. */
   label: string;
   sql: (table: string) => string;
-  /** The same query for Postgres: `id` and `v` as text. */
+  /** The same query for Postgres: `id` and `v` as text, and optionally `ty`, the type of `v`. */
   truth: (table: string) => string;
   /** Non-terminating division: compared to 15 significant digits. */
   inexact?: boolean;
@@ -61,7 +63,7 @@ interface Case {
 const value = (expr: string, gap?: Why, inexact = false): Case => ({
   label: expr,
   sql: (t) => `SELECT id, (${expr}) AS v FROM "${t}"`,
-  truth: (t) => `SELECT id::text AS id, (${expr})::text AS v FROM "${t}"`,
+  truth: (t) => `SELECT id::text AS id, (${expr})::text AS v, pg_typeof((${expr}))::text AS ty FROM "${t}"`,
   gap,
   inexact,
 });
@@ -75,7 +77,7 @@ const where = (pred: string, gap?: Why): Case => ({
 const grouped = (agg: string, gap?: Why, inexact = false): Case => ({
   label: `${agg} GROUP BY j`,
   sql: (t) => `SELECT j AS id, ${agg} AS v FROM "${t}" GROUP BY j`,
-  truth: (t) => `SELECT j::text AS id, (${agg})::text AS v FROM "${t}" GROUP BY j`,
+  truth: (t) => `SELECT j::text AS id, (${agg})::text AS v, pg_typeof((${agg}))::text AS ty FROM "${t}" GROUP BY j`,
   gap,
   inexact,
 });
@@ -277,7 +279,8 @@ const CASES: Case[] = [
   grouped("sum(a)", "decimal"),
   grouped("sum(p)", "decimal"),
   grouped("sum(big)"),
-  grouped("sum(f)"),
+  // A float sum depends on the order the rows are added in, which Postgres is free to change after an update.
+  grouped("sum(f)", undefined, true),
   grouped("avg(i)", undefined, true),
   grouped("avg(a)", undefined, true),
   grouped("min(a)"),
@@ -291,7 +294,7 @@ const CASES: Case[] = [
   // What Postgres rejects must not get an answer.
   rejected("i / (j - j)"),
   rejected("i + 2147483647", "overflow"),
-  rejected("i::smallint * 30000", "overflow"),
+  rejected("i::smallint * 30000::smallint", "overflow"),
   rejected("big * 4", "overflow"),
   rejected("s::int"),
   rejected("sqrt(-1.0 - abs(f))", "overflow"),
@@ -300,6 +303,10 @@ const CASES: Case[] = [
 
 /** Text order, for a database whose collation is a language's (most are) and not "C". */
 const ORDERING: Case[] = [
+  // Equality and an explicit "C" collation do not depend on the language's order: these two are always answerable,
+  // also by a server that refuses the rest.
+  value("s = 'apple'"),
+  where(`s COLLATE "C" < 'b'`, "collate"),
   value("s < 'b'", "ordering"),
   where("s > 'B'"),
   {
@@ -416,13 +423,19 @@ function decimal(text: string): string | null {
   return (zero ? "" : m[1]) + int + (frac ? `.${frac}` : "");
 }
 
-function sameValue(server: unknown, pg: string | null | undefined, inexact: boolean): boolean {
+function sameValue(server: unknown, pg: string | null | undefined, inexact: boolean, type?: string | null): boolean {
   if (pg === null || pg === undefined) return server === null || server === undefined;
   if (server === null || server === undefined) return false;
   if (typeof server === "boolean") return pg === String(server);
   if (typeof server === "object") return JSON.stringify(server) === pg;
   const text = String(server);
   if (typeof server === "string" && text === pg) return true;
+  if ((type === "double precision" || type === "real") && text.trim() !== "") {
+    // A float is the same value whatever digits it is written with: 63050394783186940 and 6.3050394783186944e+16.
+    const a = Number(text);
+    const b = Number(pg);
+    if (a === b || (Number.isNaN(a) && Number.isNaN(b) && /^nan$/i.test(text.trim()))) return true;
+  }
   const a = decimal(text);
   const b = decimal(pg);
   if (a === null || b === null) return false;
@@ -500,11 +513,11 @@ function suite(title: string, CASES: Case[], setup: Setup): void {
           o.problems.push(`${phase}: answered 200 with ${o.rows.size} rows, e.g. ${JSON.stringify([...o.rows.values()][0])}`);
           continue;
         }
-        const truth = new Map((await rowsOf(admin, c.truth(table))).map((r) => [String(r.id), r.v]));
+        const truth = new Map((await rowsOf(admin, c.truth(table))).map((r) => [String(r.id), r]));
         const isFilter = c.label.startsWith("WHERE ");
-        for (const [id, v] of truth) {
+        for (const [id, { v, ty }] of truth) {
           if (!o.rows.has(id)) o.problems.push(`${phase}: row ${id} is missing`);
-          else if (!isFilter && !sameValue(o.rows.get(id), v, c.inexact === true)) {
+          else if (!isFilter && !sameValue(o.rows.get(id), v, c.inexact === true, ty)) {
             o.problems.push(`${phase}: row ${id} is ${JSON.stringify(o.rows.get(id))}, Postgres has ${JSON.stringify(v)}`);
           }
         }
@@ -585,6 +598,15 @@ function suite(title: string, CASES: Case[], setup: Setup): void {
         assert.deepEqual(o.problems.slice(0, 4), [], `${o.problems.length} differences from Postgres`);
       });
     }
+
+    it("every query the suite expects a refusal for is one Postgres rejects", async (t) => {
+      if (unavailable) return t.skip(unavailable);
+      const answered: string[] = [];
+      for (const c of CASES.filter((c) => c.rejected)) {
+        if (await rowsOf(admin, c.truth(table)).then(() => true, () => false)) answered.push(c.label);
+      }
+      assert.deepEqual(answered, []);
+    });
 
     it("the server is still running", (t) => {
       if (unavailable) return t.skip(unavailable);
