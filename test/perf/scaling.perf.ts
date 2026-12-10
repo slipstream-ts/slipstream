@@ -180,4 +180,49 @@ describe("how costs grow", { skip: !pgAvailable }, () => {
     t.diagnostic(`cpu for 600 changes: ${cpu[0]} ms on 2,000 rows, ${cpu[1]} ms on 32,000 rows`);
     limit(t, "scaling.live_query.cpu_ratio_16x_table", cpu[1]! / cpu[0]!, 2, "x");
   });
+
+  // Last in the file: it restarts the server.
+  it("1,000 shapes on one table: the last costs what the first did, and a restart does not depend on their number", async (t) => {
+    // One shape per user is the common way to use a sync engine, so the number of shapes is
+    // the size that grows fastest in production. Creating one must not get slower as they
+    // pile up, each must stay small in memory, and a restart must not touch Postgres once
+    // per shape or make clients start over.
+    const shapes = 1_000;
+    const table = tableName("many");
+    tables.push(table);
+    await target.admin.query(`
+      CREATE TABLE "${table}" (id int PRIMARY KEY, tenant int NOT NULL, v text);
+      INSERT INTO "${table}" SELECT g, g % ${shapes}, md5(g::text) FROM generate_series(1, ${shapes * 10}) g;
+    `);
+    const cursors: LogCursor[] = [await syncShape(target, { table, where: "tenant = 0" })];
+    const cpuPerShape: number[] = [];
+    let rssMb = 0;
+    for (const upTo of [250, 500, 1_000]) {
+      const from = cursors.length;
+      const { cost } = await target.measure(
+        async () => {
+          for (let k = from; k < upTo; k++) cursors.push(await syncShape(target, { table, where: `tenant = ${k}` }));
+        },
+        { watchHealth: false }
+      );
+      cpuPerShape.push(cost.cpuMs / (upTo - from));
+      rssMb += cost.rssMb;
+    }
+    t.diagnostic(`cpu per shape: ${cpuPerShape.map((ms) => ms.toFixed(2)).join(", ")} ms (first 250, next 250, last 500)`);
+    limit(t, "scaling.many_shapes.cpu_ratio_last_vs_first", cpuPerShape[2]! / cpuPerShape[0]!, 1.5, "x");
+    limit(t, "scaling.many_shapes.rss_kb_per_shape", (rssMb * 1024) / shapes, 250, "kB");
+
+    const statementsBefore = target.proxy.counts().statements;
+    const { startMs } = await target.restart("SIGKILL");
+    const statements = target.proxy.counts().statements - statementsBefore;
+    // A client of an early, a middle and a late shape picks up where it was: no 409.
+    for (const k of [1, 499, 999]) {
+      const cursor = cursors[k]!;
+      const res = await target.get("/v1/shape", { table, where: `tenant = ${k}`, offset: cursor.offset, handle: cursor.handle });
+      assert.equal(res.status, 200, `shape ${k} after the restart: ${res.status} ${res.body.slice(0, 200)}`);
+    }
+    t.diagnostic(`restart with ${shapes} shapes: healthy after ${Math.round(startMs)} ms, ${statements} Postgres statements`);
+    limit(t, "scaling.many_shapes.restart_statements", statements, 15, "statements");
+    limit(t, "scaling.many_shapes.restart_ms", startMs, 3_000, "ms");
+  });
 });

@@ -4,8 +4,10 @@
  */
 
 import assert from "node:assert/strict";
+import http from "node:http";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
+import { sleep } from "../security/harness.ts";
 import { calibrate, flush, gate, knownGap, limit } from "./baseline.ts";
 import { followUntil, PerfTarget, syncShape, tableName, type Cost, type LogCursor } from "./harness.ts";
 
@@ -105,6 +107,141 @@ describe("live query costs", { skip: !pgAvailable }, () => {
     (t) => {
       assert.ok(live, "the live measurement did not run");
       limit(t, "query.live.worst_stall_ms", live.worstStallMs, 150, "ms", { machine: true });
+    }
+  );
+});
+
+/**
+ * A client following one live query: reads it from the start, then long-polls, and starts
+ * over when the server answers 409 must-refetch.
+ */
+class QueryFollower {
+  refetches = 0;
+  /** True once the first answer is complete and the client is long-polling. */
+  live = false;
+  /** Rows received while long-polling. */
+  delivered = 0;
+  private stopped = false;
+  private readonly done: Promise<void>;
+
+  constructor(port: number, agent: http.Agent, sql: string) {
+    this.done = this.run(port, agent, sql);
+  }
+
+  private get(port: number, agent: http.Agent, params: Record<string, string>): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+    return new Promise((resolve) => {
+      const failed = () => resolve({ status: 0, headers: {}, body: "" });
+      const req = http.get({ host: "127.0.0.1", port, path: `${QUERY}?${new URLSearchParams(params)}`, agent }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString() }));
+        res.on("error", failed);
+      });
+      req.on("error", failed);
+    });
+  }
+
+  private async run(port: number, agent: http.Agent, sql: string): Promise<void> {
+    let handle = "";
+    let offset = "-1";
+    let cursor = "";
+    while (!this.stopped) {
+      const res = await this.get(port, agent, {
+        sql,
+        offset,
+        ...(handle ? { handle } : {}),
+        ...(this.live ? { live: "true", ...(cursor ? { cursor } : {}) } : {}),
+      });
+      if (res.status === 409) {
+        this.refetches++;
+        handle = "";
+        offset = "-1";
+        cursor = "";
+        this.live = false;
+        continue;
+      }
+      if (res.status !== 200 && res.status !== 204) {
+        // 503 with Retry-After is how the server asks a client to come back later.
+        await sleep(200);
+        continue;
+      }
+      handle = String(res.headers["electric-handle"] ?? handle);
+      offset = String(res.headers["electric-offset"] ?? offset);
+      cursor = String(res.headers["electric-cursor"] ?? cursor);
+      if (this.live && res.status === 200 && res.body.includes('"value"')) this.delivered++;
+      if ("electric-up-to-date" in res.headers) this.live = true;
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await Promise.race([this.done, sleep(2_000)]);
+  }
+}
+
+describe("many live queries at once", { skip: !pgAvailable }, () => {
+  // The server keeps at most 512 live queries for one caller identity, and every caller of
+  // a shared secret is the same identity. 450 clients fit; 150 more do not.
+  const RESIDENTS = 450;
+  const NEWCOMERS = 150;
+  let target: PerfTarget;
+  const table = tableName("lqmany");
+  const agent = new http.Agent({ keepAlive: true, maxSockets: Infinity });
+  const followers: QueryFollower[] = [];
+  const sqlFor = (k: number) => `select id, v from ${table} where tenant = ${k}`;
+
+  before(async () => {
+    target = await PerfTarget.start();
+    await target.admin.query(`
+      CREATE TABLE "${table}" (id int PRIMARY KEY, tenant int NOT NULL, v text);
+      INSERT INTO "${table}" SELECT g, g % ${RESIDENTS + NEWCOMERS}, md5(g::text) FROM generate_series(1, ${(RESIDENTS + NEWCOMERS) * 5}) g;
+    `);
+  });
+
+  after(async () => {
+    flush();
+    await Promise.all(followers.map((follower) => follower.stop()));
+    agent.destroy();
+    await target?.admin.query(`DROP TABLE IF EXISTS "${table}" CASCADE`).catch(() => {});
+    await target?.stop();
+  });
+
+  it(
+    "a live query that a client is following is not taken away to make room for another",
+    knownGap("past 512 live queries per caller identity, a query with no request waiting at that instant is deleted to make room, including one between two long-polls; clients over the limit take turns in a loop of snapshots (#90)"),
+    async (t) => {
+      for (let k = 0; k < RESIDENTS; k++) followers.push(new QueryFollower(target.port, agent, sqlFor(k)));
+      const deadline = Date.now() + 60_000;
+      while (followers.some((follower) => !follower.live)) {
+        assert.ok(Date.now() < deadline, "the first 450 live queries were not all answered within 60 s");
+        await sleep(100);
+      }
+      const residents = followers.slice();
+      assert.equal(residents.reduce((sum, follower) => sum + follower.refetches, 0), 0, "a client was told to refetch before the limit was reached");
+
+      // 150 more clients arrive, each with a query of its own. They may be served or asked
+      // to come back later; the 450 that are already following must not notice.
+      for (let k = RESIDENTS; k < RESIDENTS + NEWCOMERS; k++) followers.push(new QueryFollower(target.port, agent, sqlFor(k)));
+      await sleep(3_000);
+      const statementsBefore = target.proxy.counts().statements;
+      const seconds = 6;
+      let writes = 0;
+      for (const until = Date.now() + seconds * 1000; Date.now() < until; ) {
+        // Each write changes rows of ten of the first 450 queries.
+        await target.admin.query(`UPDATE "${table}" SET v = 'w${++writes}' WHERE tenant < ${RESIDENTS} AND tenant % 45 = ${writes % 45}`);
+        await sleep(100);
+      }
+      await sleep(500);
+      const refetches = residents.reduce((sum, follower) => sum + follower.refetches, 0);
+      const delivered = residents.reduce((sum, follower) => sum + follower.delivered, 0);
+      const statementsPerSecond = (target.proxy.counts().statements - statementsBefore) / seconds;
+      t.diagnostic(`${writes} writes to ten queries each: ${delivered} deliveries, ${refetches} refetches among the first ${RESIDENTS} clients, ${statementsPerSecond.toFixed(0)} Postgres statements a second`);
+      limit(t, "query.many.resident_refetches", refetches, 0, "refetches");
+      // Keeping live queries current costs Postgres nothing. The clients over the limit take
+      // turns at the few free places, a new snapshot of seven statements each time; that has
+      // to stay a trickle.
+      limit(t, "query.many.statements_per_second", statementsPerSecond, 20, "statements");
+      assert.ok(delivered >= writes * 10 * 0.9, `only ${delivered} of ${writes * 10} changes reached the client following that query`);
     }
   );
 });
