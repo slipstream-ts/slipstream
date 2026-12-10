@@ -128,6 +128,7 @@ export interface SyncStreamSource {
   beginActiveStream?(): void;
   endActiveStream?(): void;
   touch?(): void;
+  holdForBacklog?(): Promise<void> | null;
 }
 
 export function constantTimeSecretEqual(a: string | null, b: string): boolean {
@@ -540,6 +541,20 @@ export async function serveLiveLongPollPlan(opts: {
     includeEtag = true,
   } = opts;
 
+  const held = source.holdForBacklog?.();
+  if (held) {
+    await held;
+    if (source.isInvalidated) {
+      const replacement =
+        (await source.recreateOnInvalidation?.().catch(() => null)) ??
+        source.nextHandleAfterInvalidation;
+      return mustRefetchPlan(replacement, sendCacheHeaders);
+    }
+    if (source.isOffsetBelowPurgedWatermark?.(afterOffset)) {
+      return mustRefetchPlan(source.handle, sendCacheHeaders);
+    }
+  }
+
   let immediate = source.readChunkRaw(afterOffset, limit);
   if (!immediate) {
     const replacement =
@@ -572,6 +587,19 @@ export async function serveLiveLongPollPlan(opts: {
         headers: baseCorsHeaders(),
         body: { kind: "empty" },
       };
+    }
+
+    if (waitResult === "changes") {
+      const heldAfterWake = source.holdForBacklog?.();
+      if (heldAfterWake) {
+        await heldAfterWake;
+        if (source.isInvalidated) {
+          const replacement =
+            (await source.recreateOnInvalidation?.().catch(() => null)) ??
+            source.nextHandleAfterInvalidation;
+          return mustRefetchPlan(replacement, sendCacheHeaders);
+        }
+      }
     }
 
     if (source.isOffsetBelowPurgedWatermark?.(afterOffset)) {
@@ -846,6 +874,20 @@ export function serveLiveSsePlan(opts: {
                   await waitForConsumerDemand();
                 }
                 continue;
+              }
+
+              const held = source.holdForBacklog?.();
+              if (held) {
+                await held;
+                if (closed || abortController.signal.aborted) break;
+                if (
+                  source.isInvalidated ||
+                  source.isOffsetBelowPurgedWatermark?.(cursorOffset)
+                ) {
+                  void source.recreateOnInvalidation?.().catch(() => {});
+                  emitMustRefetch();
+                  break;
+                }
               }
 
               if (!(await flushPending())) break;

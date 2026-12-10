@@ -85,6 +85,10 @@ export class ShapeManager implements LiveQueryShapeFacade {
     await this.facade.ensureShapeAwake?.(shape);
   }
 
+  public holdForBacklog(): Promise<void> | null {
+    return this.liveQueryManager.holdForBacklog();
+  }
+
   public querySubsetSnapshot(
     shape: ShapeHandleView,
     rawSubset: SubsetParams

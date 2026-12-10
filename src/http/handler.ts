@@ -766,6 +766,7 @@ export function createElectricCoreHandler(
         const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
         return fresh.handle;
       },
+      holdForBacklog: () => shapeManager.holdForBacklog?.() ?? null,
     };
 
     // `offset=-1` with `log=changes_only`: emit initial `snapshot-end` at `initialSnapshotEndOffset`

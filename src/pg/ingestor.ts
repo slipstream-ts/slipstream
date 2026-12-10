@@ -19,7 +19,7 @@ import {
   normalizeWireValue,
   resolvePgTypeOid,
 } from "./oids.ts";
-import { TurnBudget } from "../event-loop.ts";
+import { BacklogPacer, TurnBudget } from "../event-loop.ts";
 import {
   decodePgOutputMessage,
   type PgOutputMessage,
@@ -61,6 +61,11 @@ export interface AssemblerCallbacks {
    * `pushBinaryFrame`.
    */
   turnBudgetMs?: number;
+  /**
+   * How long (ms) live readers may be held while this assembler works through a
+   * backlog (default `DEFAULT_BACKLOG_HOLD_MS`; `0` never holds). See `backlog`.
+   */
+  backlogHoldMs?: number;
 }
 
 /**
@@ -86,10 +91,19 @@ export class PgOutputTransactionAssembler {
 
   private readonly callbacks: AssemblerCallbacks;
   private readonly turns: TurnBudget;
+  /**
+   * Tells live readers whether this assembler has a backlog of frames, so that they
+   * answer clients once per window instead of once per transaction while it drains.
+   */
+  readonly backlog: BacklogPacer;
 
   constructor(callbacks: AssemblerCallbacks = {}) {
     this.callbacks = callbacks;
-    this.turns = new TurnBudget(callbacks.turnBudgetMs);
+    this.backlog = new BacklogPacer(callbacks.backlogHoldMs);
+    this.turns = new TurnBudget(callbacks.turnBudgetMs, {
+      onYield: () => this.backlog.noteBacklog(),
+      onIdleTurn: () => this.backlog.noteCaughtUp(),
+    });
   }
 
   getRelation(oid: number): RelationInfo | undefined {

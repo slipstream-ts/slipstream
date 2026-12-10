@@ -2407,6 +2407,15 @@ export class LiveQueryManager {
     return [...this.knownRelations.values()];
   }
 
+  /**
+   * Null when live readers should answer now. While the replication stream has a
+   * backlog, a promise to wait for first, so that waiting clients are answered once per
+   * window instead of once per transaction (see `BacklogPacer`).
+   */
+  public holdForBacklog(): Promise<void> | null {
+    return this.assembler?.backlog.hold() ?? null;
+  }
+
   public attachAssembler(assembler: PgOutputTransactionAssembler): void {
     this.assembler = assembler;
     for (const rel of this.knownRelations.values()) {
