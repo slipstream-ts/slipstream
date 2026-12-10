@@ -65,7 +65,7 @@ A cost that is known to be too high is wrapped in `knownGap("reason")`, as in th
 security suite: it runs on every build, is reported as `todo`, and `PERF_STRICT=1` makes
 it fail. Today these are the three stall checks: a burst of writes, a 20,000-row first
 sync and live-query upkeep each hold the event loop long enough that other requests
-wait several hundred milliseconds (#79).
+wait several hundred milliseconds (#79; for the first sync also #85).
 
 ## Adding a metric
 

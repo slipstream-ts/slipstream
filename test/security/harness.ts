@@ -223,6 +223,38 @@ export interface TargetOptions {
   databaseUrl?: string;
   /** Extra flags for the Node binary (ignored when the server runs under Bun). */
   nodeArgs?: string[];
+  /** How long to wait for the first healthy answer. Default 30 s. */
+  startTimeoutMs?: number;
+}
+
+/** The server process ended before it answered a health check. */
+export class StartupFailure extends Error {
+  /** Everything the server wrote before it exited. */
+  readonly logs: string;
+  /** Its exit code, or null when a signal ended it. */
+  readonly exitCode: number | null;
+  /** How long it took to give up. */
+  readonly afterMs: number;
+
+  constructor(logs: string, exitCode: number | null, afterMs: number) {
+    super(`the server exited during startup:\n${logs}`);
+    this.name = "StartupFailure";
+    this.logs = logs;
+    this.exitCode = exitCode;
+    this.afterMs = afterMs;
+  }
+}
+
+/** The server process stayed alive but never answered a health check with 200. */
+export class StartupTimeout extends Error {
+  /** Everything the server wrote while the test waited. */
+  readonly logs: string;
+
+  constructor(logs: string, waitedMs: number) {
+    super(`the server did not become healthy in ${Math.round(waitedMs / 1000)} s:\n${logs}`);
+    this.name = "StartupTimeout";
+    this.logs = logs;
+  }
 }
 
 export class TargetServer {
@@ -280,17 +312,18 @@ export class TargetServer {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const server = new TargetServer(port, storageDir, streamId, proc);
-    const deadline = Date.now() + 30_000;
+    const startedAt = Date.now();
+    const deadline = startedAt + (opts.startTimeoutMs ?? 30_000);
     for (;;) {
       if (!server.alive()) {
         fs.rmSync(storageDir, { recursive: true, force: true });
-        throw new Error(`the server exited during startup:\n${server.logs()}`);
+        throw new StartupFailure(server.logs(), proc.exitCode, Date.now() - startedAt);
       }
       const health = await request(port, "/v1/health", { timeoutMs: 1_000 });
       if (health.status === 200) return server;
       if (Date.now() > deadline) {
         await server.kill();
-        throw new Error(`the server did not become healthy in 30 s:\n${server.logs()}`);
+        throw new StartupTimeout(server.logs(), Date.now() - startedAt);
       }
       await sleep(40);
     }

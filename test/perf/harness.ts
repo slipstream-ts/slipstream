@@ -142,6 +142,8 @@ export class PerfTarget {
   }
 
   async stop(): Promise<void> {
+    // A graceful stop first, so that a profiler attached to the server (--cpu-prof) can write its file.
+    await this.server.stop().catch(() => {});
     await this.server.kill();
     await this.server.dropReplicationObjects(this.admin).catch(() => {});
     await this.proxy.close();

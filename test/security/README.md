@@ -6,7 +6,7 @@ import nothing from `src/` except the Postgres client they use to set up and ins
 database, so they keep working when the server's internals are rewritten.
 
 ```sh
-npm run test:security                  # about 3 minutes, needs Postgres (see test/live-pg.ts)
+npm run test:security                  # about 6 minutes, needs Postgres (see test/live-pg.ts) and the openssl command
 SECURITY_STRICT=1 npm run test:security   # known gaps fail instead of being reported as todo
 SECURITY_SERVER_RUNTIME=bun npm run test:security   # attack the server running under Bun
 SECURITY_FUZZ_SCALE=20 npm run test:security        # 20x the seeded fuzz cases (nightly)
@@ -22,6 +22,7 @@ FUZZ_SEED=123 npm run test:security    # replay a fuzz failure
 | `live-scope.security.ts` | The policy also holds for changes that arrive later over long-poll, SSE and live queries. | Another tenant writes; a row moves in, moves out, changes only a hidden column, is deleted. The follower must see exactly its own changes. |
 | `injection.security.ts` | A caller who holds the secret can read, but can never write to or run code in Postgres. | Stacked statements and traps in every parameter, plus seeded fuzzing; the database is fingerprinted before and after. |
 | `resource.security.ts` | One request cannot take the server down. | Each "bomb" goes to a fresh server while a second connection polls `/v1/health`; the test measures answer time, how long others waited, memory and disk. |
+| `tls.security.ts` | `sslmode` protects the connection to Postgres the way libpq does, and the server copes when the database goes away. | A stand-in for Postgres (`pg-tls-proxy.ts`) presents every kind of certificate, strips TLS, injects plaintext, swaps itself for an impostor, refuses, resets or freezes connections. It counts every session of the process, so one unencrypted connection among many fails the test. |
 
 ## How leaks are detected
 
@@ -34,6 +35,22 @@ that goes green because the fixture broke is caught.
 Side effects are detected by fingerprinting the database (row digests, a trap table, a
 trap role, an advisory lock) before and after the attacks.
 
+## The TLS matrix
+
+`tls.security.ts` reaches the real Postgres through `pg-tls-proxy.ts`, which answers the
+TLS request itself and forwards the session. Certificates come from `tls-certs.ts`: made
+with `openssl` when the tests start and deleted afterwards, nothing is checked in.
+
+The oracle is libpq. `libpq()` in the test file encodes what `psql` does for each
+`sslmode` against each kind of server (checked against `psql` 16 through the same
+stand-in), and the scorecard prints the matrix with the cells that differ. Most tests
+give the server the test authority through `NODE_EXTRA_CA_CERTS`, which needs no support
+in the server, so the matrix also gates builds without `sslrootcert`.
+
+The last group covers outages: the stand-in refuses, resets, fails the handshake, or
+stops carrying bytes without closing anything (`freeze()`), and the tests check what
+`/v1/health`, new shapes and new live queries answer.
+
 ## Known gaps
 
 A test wrapped in `knownGap("reason")` documents a weakness that is not fixed yet. It
@@ -44,7 +61,10 @@ known gap into a failure; use it to check a fix and then remove the `knownGap` w
 Open gaps as of December 2026: one `/v1/query` request can hang or exhaust the server
 (#70), the first live query after a start needs about 650 MB for a moment (#71), client
 mistakes answered with 5xx (#72), bearer-authorised responses marked publicly cacheable
-(#73).
+(#73), `verify-ca`, `verify-full` with an IP address, `sslrootcert`, client certificates
+and `PGSSL*` (fixed by PR #69), a mistyped `sslmode` connecting in plaintext and ignored
+security options (#81), outages answered with 400 or 500 (#82), a frozen database never
+being noticed (#83).
 
 When you fix one, delete the wrapper in the same pull request. When you find a new
 weakness, add the attack to `corpus.ts` (or a bomb to `resource.security.ts`) first, see
@@ -65,5 +85,6 @@ the list picks it up. Keep payloads lower-case. If the server must reject the re
 | `SECURITY_FUZZ_SCALE=n` | Multiply the number of fuzz cases. |
 | `FUZZ_SEED=n` | Seed for the fuzz cases (printed on every run). |
 | `SECURITY_CHILD_LOG=file` | Append the server's output to a file. |
-| `SECURITY_REPORT=file` | Append the resource scorecard as Markdown (CI job summary). |
+| `SECURITY_REPORT=file` | Append the resource scorecard and the TLS matrix as Markdown (CI job summary). |
 | `SECURITY_SERVER_HEAP_MB=n` | Heap ceiling for servers that receive a resource bomb (default 1024). |
+| `SECURITY_FROZEN_DB_BUDGET_S=n` | Seconds the server has to notice a database that went quiet (default 75). |

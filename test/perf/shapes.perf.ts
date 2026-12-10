@@ -73,7 +73,7 @@ describe("shape path costs", { skip: !pgAvailable }, () => {
 
   it(
     "a first sync does not make other requests wait",
-    knownGap("a 20,000-row snapshot holds the event loop for 200 to 300 ms at a time (#79)"),
+    knownGap("a 20,000-row first sync holds the event loop for 150 to 300 ms: snapshot handling (#79) and the synchronous read of the first chunk (#85)"),
     (t) => {
       assert.ok(firstSync, "the first-sync measurement did not run");
       limit(t, "shape.first_sync.worst_stall_ms", firstSync.worstStallMs, STALL_TARGET_MS, "ms", { machine: true });
