@@ -260,6 +260,11 @@ export interface TargetOptions {
    */
   https?: boolean;
   /**
+   * Name for the server's replication slot and publication. Set it when the start may
+   * fail, so that `dropReplicationObjects(admin, streamId)` can clean up afterwards.
+   */
+  streamId?: string;
+  /**
    * Start again as this server, which was ended with `end()`: same port, same storage
    * directory, same replication slot. This is a restart or a deploy, as clients see it.
    */
@@ -333,7 +338,7 @@ export class TargetServer {
     const port = opts.resume?.port ?? (await freePort());
     const storageDir = opts.resume?.storageDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
     if (opts.storageDirMode !== undefined && !opts.resume) fs.chmodSync(storageDir, opts.storageDirMode);
-    const streamId = opts.resume?.streamId ?? `sec_${uniqueTag()}`;
+    const streamId = opts.resume?.streamId ?? opts.streamId ?? `sec_${uniqueTag()}`;
     // Start from a clean environment so that the developer's own ELECTRIC_* settings
     // (a secret, an auth file) cannot change what is being tested.
     const inherited: Record<string, string> = {};
@@ -473,23 +478,32 @@ export class TargetServer {
 
   /** Drops the replication slot and publication the server created. Call after it has exited. */
   async dropReplicationObjects(admin: PostgresWireClient): Promise<void> {
-    for (let attempt = 0; attempt < 30; attempt++) {
-      try {
-        await admin.query(
-          `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots
-            WHERE slot_name = '${this.slotName}' AND active_pid IS NOT NULL`
-        );
-        await admin.query(
-          `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
-            WHERE slot_name = '${this.slotName}'`
-        );
-        break;
-      } catch {
-        await sleep(100);
-      }
-    }
-    await admin.query(`DROP PUBLICATION IF EXISTS "${this.publicationName}"`).catch(() => {});
+    await dropReplicationObjects(admin, this.streamId);
   }
+}
+
+/**
+ * Drops the replication slot and publication of the server that ran with this stream id
+ * (`TargetOptions.streamId`). For starts that failed or timed out, which return no server.
+ */
+export async function dropReplicationObjects(admin: PostgresWireClient, streamId: string): Promise<void> {
+  const slotName = `electric_ts_slot_${streamId}`;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    try {
+      await admin.query(
+        `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots
+          WHERE slot_name = '${slotName}' AND active_pid IS NOT NULL`
+      );
+      await admin.query(
+        `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+          WHERE slot_name = '${slotName}'`
+      );
+      break;
+    } catch {
+      await sleep(100);
+    }
+  }
+  await admin.query(`DROP PUBLICATION IF EXISTS "electric_ts_publication_${streamId}"`).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------

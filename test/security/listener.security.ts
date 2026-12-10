@@ -17,7 +17,20 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import tls from "node:tls";
 import { probeLivePostgres } from "../live-pg.ts";
-import { brief, Findings, knownGap, request, sleep, StartupFailure, StartupTimeout, TargetServer } from "./harness.ts";
+import type { PostgresWireClient } from "../../src/pg/wire.ts";
+import {
+  brief,
+  dropReplicationObjects,
+  Findings,
+  knownGap,
+  openAdmin,
+  request,
+  sleep,
+  StartupFailure,
+  StartupTimeout,
+  TargetServer,
+  uniqueTag,
+} from "./harness.ts";
 import { makeCertificates, opensslAvailable, type TestCertificates } from "./tls-certs.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -121,6 +134,9 @@ describe("the HTTPS port", { skip: !runnable }, () => {
 
   after(async () => {
     await server?.stop();
+    const admin = await openAdmin();
+    await server?.dropReplicationObjects(admin);
+    await admin.close().catch(() => {});
     certs?.cleanup();
   });
 
@@ -223,13 +239,18 @@ describe("the HTTPS port", { skip: !runnable }, () => {
 
 describe("the HTTPS port: wrong settings", { skip: !runnable }, () => {
   let certs: TestCertificates;
+  let admin: PostgresWireClient;
 
-  before(() => {
+  before(async () => {
     certs = makeCertificates();
     fs.writeFileSync(path.join(certs.dir, "garbage.pem"), "this is not a certificate\n");
+    admin = await openAdmin();
   });
 
-  after(() => certs?.cleanup());
+  after(async () => {
+    await admin?.close().catch(() => {});
+    certs?.cleanup();
+  });
 
   /**
    * Starts a server with these settings. Returns "refused" when it exits with an error,
@@ -238,8 +259,10 @@ describe("the HTTPS port: wrong settings", { skip: !runnable }, () => {
    */
   async function outcome(env: Record<string, string>, probe: "tls" | "plain" = "tls"): Promise<"refused" | "tls" | "plain"> {
     let server: TargetServer | undefined;
+    // A start that fails returns no server to clean up after, so the name is chosen here.
+    const streamId = `sec_${uniqueTag()}`;
     try {
-      server = await TargetServer.start({ env: { ELECTRIC_SECRET: SECRET, ...env }, https: probe === "tls", startTimeoutMs: 4_000 });
+      server = await TargetServer.start({ env: { ELECTRIC_SECRET: SECRET, ...env }, https: probe === "tls", startTimeoutMs: 4_000, streamId });
       return probe;
     } catch (err) {
       if (err instanceof StartupFailure) {
@@ -251,6 +274,7 @@ describe("the HTTPS port: wrong settings", { skip: !runnable }, () => {
       return probe === "tls" ? "plain" : "tls";
     } finally {
       await server?.stop();
+      await dropReplicationObjects(admin, streamId);
     }
   }
 
@@ -298,6 +322,7 @@ describe("the HTTPS port: wrong settings", { skip: !runnable }, () => {
       assert.equal((await overTls(server.port, "/v1/health")).status, 200);
     } finally {
       await server.stop();
+      await server.dropReplicationObjects(admin);
     }
   });
 });
