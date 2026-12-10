@@ -62,7 +62,52 @@ export const PG_DISPLAY_SETTINGS = [
   "SET TimeZone = 'UTC'",
   "SET extra_float_digits = 1",
   "SET IntervalStyle = 'iso_8601'",
+  // An operator may attach a statement timeout to the role or database
+  // (`ALTER ROLE ... SET statement_timeout`) as a safety net for the application.
+  // Our reads are a table's first read, which takes as long as the table is big:
+  // cancelled once, it is cancelled on every retry and the table can never sync
+  // (#132). pg_dump and Postgres's own replication workers lift these too. The
+  // queries we send are our own table reads and catalog lookups, never client SQL
+  // run as is. lock_timeout is left alone: it bounds how long we can block the
+  // application's own statements.
+  "SET statement_timeout = 0",
+  "SET idle_in_transaction_session_timeout = 0",
+  // A name without a schema means `public` everywhere (`table=t`, live SQL, the
+  // tables a `where` subquery follows for later changes), so the first read must
+  // resolve it the same way rather than on the role's search_path (#133). Listing
+  // pg_catalog first also keeps a schema on the role's path from shadowing the
+  // built-in functions, operators and types that the in-memory evaluator implements.
+  "SET search_path = pg_catalog, public",
 ];
+
+/** The first Postgres major version (as `server_version_num`) that has `transaction_timeout`. */
+const PG_TRANSACTION_TIMEOUT_SINCE = 170000;
+
+/**
+ * The statements every server connection runs after connecting. Postgres 17 adds
+ * `transaction_timeout`, which a role can carry like `statement_timeout` (#132); setting
+ * it on an older server is an error, so it is only sent when the server has it.
+ */
+export function pgSessionSettings(serverVersionNum: number | undefined): string[] {
+  if (serverVersionNum !== undefined && serverVersionNum >= PG_TRANSACTION_TIMEOUT_SINCE) {
+    return [...PG_DISPLAY_SETTINGS, "SET transaction_timeout = 0"];
+  }
+  return PG_DISPLAY_SETTINGS;
+}
+
+/**
+ * `server_version` as Postgres reports it at startup ("16.4 (Ubuntu ...)", "17beta1",
+ * "9.6.24"), as a `server_version_num`-style number, or undefined if it cannot be read.
+ */
+export function parseServerVersionNum(version: string | undefined): number | undefined {
+  const m = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(version ?? "");
+  if (!m) return undefined;
+  const major = Number(m[1]);
+  const minor = Number(m[2] ?? 0);
+  // Before 10 the version had three parts and the first two were the major version.
+  if (major < 10) return major * 10000 + minor * 100 + Number(m[3] ?? 0);
+  return major * 10000 + minor;
+}
 
 export type PgTransportStream = Duplex & {
   destroyed: boolean;
@@ -1173,14 +1218,20 @@ export class PostgresWireClient {
     }
   }
 
+  /** `server_version` from startup as a number (160004 for 16.4), undefined if not reported. */
+  get serverVersionNum(): number | undefined {
+    return parseServerVersionNum(this.serverParameters.server_version);
+  }
+
   async applyDisplaySettings(): Promise<void> {
+    const settings = pgSessionSettings(this.serverVersionNum);
     try {
-      await this.query(PG_DISPLAY_SETTINGS.join("; "));
+      await this.query(settings.join("; "));
       return;
     } catch {
       // Fallback for mock servers that parse single statements only
     }
-    for (const stmt of PG_DISPLAY_SETTINGS) {
+    for (const stmt of settings) {
       try {
         await this.query(stmt);
       } catch {

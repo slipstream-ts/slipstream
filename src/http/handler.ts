@@ -783,15 +783,28 @@ export function createElectricCoreHandler(
           // Only a missing table: Postgres words a missing column, type or function the same
           // way, and those are problems with the where clause.
           if (/\brelation\b.*\bdoes not exist/i.test(message)) {
+            const missing = missingRelation(message);
+            const { schema, table } = parsedReq.definition;
+            if (missing && !sameRelation(missing, schema, table)) {
+              // A table named inside the where clause (a subquery), not the shape's own.
+              return validationErrorPlan(
+                "where",
+                [
+                  `Table ${formatMissingRelation(missing)} in the where clause does not exist. A table name without a schema means the one in "public"; write the schema to use another. If the table name contains capitals or special characters you must quote it.`,
+                ],
+                sendCacheHeaders
+              );
+            }
             return validationErrorPlan(
               "table",
               [
-                `Table "${parsedReq.definition.schema}"."${parsedReq.definition.table}" does not exist. If the table name contains capitals or special characters you must quote it.`,
+                `Table "${schema}"."${table}" does not exist. If the table name contains capitals or special characters you must quote it.`,
               ],
               sendCacheHeaders
             );
           }
           if (isTransientDatabaseError(err)) {
+            logCancelledRead(err, parsedReq.definition);
             return transientDatabaseErrorPlan(sendCacheHeaders);
           }
           return jsonErrorPlan(message, 400, sendCacheHeaders);
@@ -1940,6 +1953,58 @@ export function isTransientDatabaseError(err: unknown): boolean {
     return true;
   }
   return TRANSIENT_CONNECTION_MESSAGE.test(err.message);
+}
+
+/**
+ * The relation a "does not exist" message names: our own `Relation "s"."t" does not exist`,
+ * or Postgres's `relation "t" does not exist` / `relation "s.t" does not exist` (42P01).
+ */
+function missingRelation(message: string): { schema?: string; table: string } | undefined {
+  const ours = /\brelation "((?:[^"]|"")*)"\."((?:[^"]|"")*)" does not exist/i.exec(message);
+  if (ours) return { schema: ours[1]!.replace(/""/g, '"'), table: ours[2]!.replace(/""/g, '"') };
+  const pg = /\brelation "([^"]*)" does not exist/i.exec(message);
+  if (!pg) return undefined;
+  const name = pg[1]!;
+  const dot = name.lastIndexOf(".");
+  // Postgres prints a qualified name as schema.table without quoting either part.
+  return dot > 0 ? { schema: name.slice(0, dot), table: name.slice(dot + 1) } : { table: name };
+}
+
+function sameRelation(
+  missing: { schema?: string; table: string },
+  schema: string,
+  table: string
+): boolean {
+  return missing.table === table && (missing.schema === undefined || missing.schema === schema);
+}
+
+function formatMissingRelation(missing: { schema?: string; table: string }): string {
+  return missing.schema === undefined
+    ? `"${missing.table}"`
+    : `"${missing.schema}"."${missing.table}"`;
+}
+
+/**
+ * Postgres cancelled one of our reads (57014: a statement timeout, a cancel by an operator or
+ * `pg_cancel_backend`). The server's connections lift the role's statement timeout, so this
+ * should be rare; when it repeats the client only ever sees 503, so the log has to say why.
+ */
+function logCancelledRead(err: unknown, def: { schema: string; table: string }): void {
+  if (!(err instanceof Error)) return;
+  const sqlState =
+    err instanceof PostgresQueryError
+      ? err.code
+      : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
+  if (sqlState !== "57014") return;
+  console.warn(
+    JSON.stringify({
+      level: "warn",
+      msg: "Postgres cancelled the first read of a shape; the client is told to retry",
+      table: `${def.schema}.${def.table}`,
+      sqlstate: sqlState,
+      error: err.message,
+    })
+  );
 }
 
 function retryableUnavailablePlan(
