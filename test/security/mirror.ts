@@ -1,7 +1,8 @@
 /**
  * A client that keeps a copy of one shape, the way an application does: it reads until
  * the server says it is up to date, applies inserts, updates and deletes by key, and
- * starts over when it is told to (409 or must-refetch).
+ * starts over when it is told to (409 or must-refetch). With the route `/v1/query` and
+ * a `sql` parameter it keeps the answer of a live query the same way.
  */
 
 import { messagesOf, qs, request } from "./harness.ts";
@@ -18,10 +19,12 @@ export class ShapeMirror {
   private offset = "-1";
   private readonly port: () => number;
   private readonly params: Record<string, string>;
+  private readonly route: string;
 
-  constructor(port: () => number, params: Record<string, string>) {
+  constructor(port: () => number, params: Record<string, string>, route = "/v1/shape") {
     this.port = port;
     this.params = params;
+    this.route = route;
   }
 
   private startOver(handle?: string): void {
@@ -36,7 +39,7 @@ export class ShapeMirror {
     this.refused = undefined;
     for (let i = 0; i < 100; i++) {
       const query = qs({ ...this.params, offset: this.offset, ...(this.handle ? { handle: this.handle } : {}) });
-      const res = await request(this.port(), `/v1/shape?${query}`, { timeoutMs: 15_000 });
+      const res = await request(this.port(), `${this.route}?${query}`, { timeoutMs: 15_000 });
       if (res.status === 409) {
         this.startOver(res.headers["electric-handle"]);
         continue;
