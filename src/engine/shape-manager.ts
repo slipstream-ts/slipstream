@@ -1359,8 +1359,17 @@ export class ShapeManager {
    * Routes a committed WAL transaction across all matching Shapes in O(1) per equality key.
    * Synchronous WAL mutations execute immediately before returning a Promise if subquery
    * move-in snapshots require async Postgres queries.
+   *
+   * `alsoInStoreTx` runs inside the same store transaction as the shape writes and
+   * the saved replication position, after them. Whatever else has to be stored for
+   * this WAL commit (the live queries, see `applyWalCommit`) goes there, so that a
+   * crash keeps all of it or none of it. If it throws, the whole commit is rolled
+   * back exactly as if a shape write had failed.
    */
-  applyTransaction(tx: CommittedTransaction): void | Promise<void> {
+  applyTransaction(
+    tx: CommittedTransaction,
+    alsoInStoreTx?: () => void
+  ): void | Promise<void> {
     for (const buf of this.inFlightWalBuffers) {
       buf.push(tx);
     }
@@ -1370,6 +1379,9 @@ export class ShapeManager {
     }
 
     if (tx.changes.length === 0) {
+      // Nothing to store but the position, and `alsoInStoreTx` has no changes to
+      // store either, so there is nothing to make atomic.
+      alsoInStoreTx?.();
       if (tx.lsn > 0n) {
         this.store.setLastAppliedLsn(tx.lsn);
       }
@@ -1384,9 +1396,11 @@ export class ShapeManager {
       const invalidatedInTx: string[] = [];
       this.invalidatedInStoreTx = invalidatedInTx;
       try {
-        mutatedDependencyShapes = this.store.transaction(() =>
-          this.applyTransactionWrites(tx, touched)
-        );
+        mutatedDependencyShapes = this.store.transaction(() => {
+          const mutated = this.applyTransactionWrites(tx, touched);
+          alsoInStoreTx?.();
+          return mutated;
+        });
         this.invalidatedInStoreTx = null;
       } catch (err) {
         this.invalidatedInStoreTx = null;
@@ -1414,6 +1428,7 @@ export class ShapeManager {
       }
     } else {
       mutatedDependencyShapes = this.applyTransactionWrites(tx, touched);
+      alsoInStoreTx?.();
     }
 
     const markedFlushes = this.takeMarkedDependencyFlushes();

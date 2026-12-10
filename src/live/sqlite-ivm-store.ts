@@ -710,6 +710,8 @@ interface IvmPreparedStmts {
   updateQueryLsn: StatementSync;
   getQueryState: StatementSync;
   deleteQueryState: StatementSync;
+  setLastWalCommitLsn: StatementSync;
+  getLastWalCommitLsn: StatementSync;
 
   getBaseRow: StatementSync;
   putPkBaseRow: StatementSync;
@@ -890,6 +892,11 @@ export class SqliteIvmStateStore {
       ) WITHOUT ROWID;
 
       DELETE FROM ivm_inflight_wal;
+
+      CREATE TABLE IF NOT EXISTS ivm_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      ) WITHOUT ROWID;
     `);
 
     this.stmts = {
@@ -1105,7 +1112,40 @@ export class SqliteIvmStateStore {
       deleteInflightWalByBuf: this.db.prepare(`
         DELETE FROM ivm_inflight_wal WHERE buf_id = ?
       `),
+
+      setLastWalCommitLsn: this.db.prepare(`
+        INSERT OR REPLACE INTO ivm_meta (key, value) VALUES ('last_wal_commit_lsn', ?)
+      `),
+      getLastWalCommitLsn: this.db.prepare(`
+        SELECT value FROM ivm_meta WHERE key = 'last_wal_commit_lsn'
+      `),
     };
+  }
+
+  /**
+   * False when this store has its own database file. Its writes then commit apart
+   * from the shape store's, so a WAL commit cannot be stored in both atomically.
+   */
+  public sharesStoreDatabase(): boolean {
+    return this.sharedTx !== null;
+  }
+
+  /**
+   * For a store with its own file (`!sharesStoreDatabase()`): records the LSN of the
+   * WAL commit being applied, in the same transaction as its writes. This file
+   * commits before the shape store saves its replication position, so after a crash
+   * a recorded LSN above that position means this file may hold a commit the shape
+   * store does not.
+   */
+  public setLastWalCommitLsn(lsn: bigint): void {
+    this.stmts.setLastWalCommitLsn.run(lsn.toString(10));
+  }
+
+  public getLastWalCommitLsn(): bigint {
+    const row = this.stmts.getLastWalCommitLsn.get() as
+      | { value: string }
+      | undefined;
+    return row ? BigInt(row.value) : 0n;
   }
 
   public isPersistentDisk(): boolean {
@@ -1461,6 +1501,7 @@ export class SqliteIvmStateStore {
         DELETE FROM ivm_output_entries;
         DELETE FROM ivm_shared_key_subs;
         DELETE FROM ivm_inflight_wal;
+        DELETE FROM ivm_meta;
       `);
     });
   }

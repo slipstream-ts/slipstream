@@ -10,6 +10,7 @@ import net from "node:net";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { ShapeManager } from "../engine/shape-manager.ts";
+import { applyWalCommit } from "../engine/wal-commit.ts";
 import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
@@ -2088,10 +2089,10 @@ async function runReplicationWithReconnect(opts: {
           await opts.shapeManager.handleObservedRelation(rel);
           opts.liveQueryManager.handleObservedRelation(rel);
         },
-        onTransaction: async (tx) => {
-          await opts.shapeManager.applyTransaction(tx);
-          await opts.liveQueryManager.applyTransaction(tx);
-        },
+        // One store transaction for shapes, live queries and the saved position:
+        // a crash must never keep the position without all of the commit (#95).
+        onTransaction: (tx) =>
+          applyWalCommit(opts.shapeManager, opts.liveQueryManager, tx),
         onSchemaChange: (evt) => {
           opts.shapeManager.handleSchemaChange(evt);
           opts.liveQueryManager.handleSchemaChange(evt);

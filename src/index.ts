@@ -24,6 +24,7 @@ export * from "./engine/partitions.ts";
 export * from "./engine/subquery-tags.ts";
 export * from "./engine/shape-instance.ts";
 export * from "./engine/shape-manager.ts";
+export * from "./engine/wal-commit.ts";
 export * from "./http/headers.ts";
 export * from "./http/auth.ts";
 export * from "./http/handler.ts";

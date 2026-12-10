@@ -1047,6 +1047,17 @@ export class LiveQueryManager {
   private rehydratedPromise: Promise<void> | null = null;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
+  /**
+   * Set when a WAL commit failed after live queries had already taken it into their
+   * in-memory state. Until the reset it asks for has gone through, in memory and in
+   * storage, no further commit may be stored. See `applyTransactionInStoreTx`.
+   */
+  private resetOwedAfterFailedCommit: Error | null = null;
+  /**
+   * True with `ivmSqlitePath` or a caller's own `ivmStore` on disk: query state then
+   * lives in a second SQLite file that cannot commit together with the shape store.
+   */
+  private readonly ivmCommitsApart: boolean;
 
   constructor(options: LiveQueryManagerOptions) {
     this.store = options.store;
@@ -1131,6 +1142,26 @@ export class LiveQueryManager {
     };
     recoverInterruptedSnapshotRewrites(this.store);
     this.globalLastSeenLsn = this.store.getLastAppliedLsn();
+    this.ivmCommitsApart =
+      this.ivmStore.isPersistentDisk() && !this.ivmStore.sharesStoreDatabase();
+    if (
+      this.ivmCommitsApart &&
+      this.ivmStore.getLastWalCommitLsn() > this.globalLastSeenLsn
+    ) {
+      // The process stopped between this file's commit and the shape store's, so
+      // this file holds a WAL commit that Postgres is about to send again. Start the
+      // query state over: every stored query is rebuilt from a snapshot and keeps
+      // its handle (the streaming path of `rehydratePersistedQueries`).
+      console.error(
+        JSON.stringify({
+          level: "warn",
+          msg: "live query state file is ahead of the stored replication position; rebuilding live queries from snapshots",
+          stateFileLsn: String(this.ivmStore.getLastWalCommitLsn()),
+          storedLsn: String(this.globalLastSeenLsn),
+        })
+      );
+      this.ivmStore.clearAll();
+    }
 
     const activeTtls = [this.idleQueryTtlMs, this.abandonedQueryTtlMs].filter(
       (t): t is number => t !== undefined && t > 0
@@ -1536,6 +1567,108 @@ export class LiveQueryManager {
    * and isolating per-query errors.
    */
   public async applyTransaction(tx: CommittedTransaction): Promise<void> {
+    this.applyTransactionNow(tx);
+  }
+
+  /**
+   * Applies a committed WAL transaction from inside the store transaction that also
+   * holds the shape writes and the saved replication position for it (see
+   * `applyWalCommit`). With live query state in the same SQLite database as the
+   * shape logs, which is the default, one `COMMIT` then stores all of it or none of
+   * it, so after a crash Postgres either resends the transaction to everyone or to
+   * no one.
+   *
+   * A query that fails on its own is dropped as before (`409 must-refetch`). If the
+   * pass fails outside any single query, queries may already hold part of the
+   * transaction in memory, so every live query is dropped instead of leaving some
+   * of them without it. Shapes and the replication position still commit. Only when
+   * even that reset cannot be stored does this throw: the caller's transaction then
+   * rolls back, the position stays where it was and Postgres resends the commit.
+   */
+  public applyTransactionInStoreTx(tx: CommittedTransaction): void {
+    if (this.resetOwedAfterFailedCommit) {
+      this.settleResetOwedAfterFailedCommit();
+    }
+    try {
+      if (this.ivmCommitsApart) {
+        // One transaction in the query state file for everything this commit
+        // writes there, marked with the commit's LSN. See the constructor.
+        this.ivmStore.runInTransaction(() => {
+          this.applyTransactionNow(tx);
+          if (tx.lsn > 0n) this.ivmStore.setLastWalCommitLsn(tx.lsn);
+        });
+      } else {
+        this.applyTransactionNow(tx);
+      }
+    } catch (err) {
+      this.resetOwedAfterFailedCommit =
+        err instanceof Error ? err : new Error(String(err));
+      this.settleResetOwedAfterFailedCommit();
+    }
+  }
+
+  /**
+   * Call when the store transaction around `applyTransactionInStoreTx(tx)` rolled
+   * back. Storage is back to the state before `tx` and Postgres will send it again,
+   * but the queries it touched already moved on in memory (offsets, join state,
+   * buffered WAL of snapshots in flight) and would apply it a second time. They
+   * can't be told apart cheaply from the ones it only passed by, so if the commit
+   * touched any live query state at all, every live query is dropped.
+   */
+  public handleFailedStoreCommit(tx: CommittedTransaction, cause: unknown): void {
+    if (!this.resetOwedAfterFailedCommit && !this.commitTouchesLiveState(tx)) {
+      return;
+    }
+    this.resetOwedAfterFailedCommit ??=
+      cause instanceof Error ? cause : new Error(String(cause));
+    try {
+      this.settleResetOwedAfterFailedCommit();
+    } catch {
+      // Storage is still failing. The flag stays set, and the next commit retries
+      // the reset inside its own store transaction before anything else is stored.
+    }
+  }
+
+  private settleResetOwedAfterFailedCommit(): void {
+    const cause = this.resetOwedAfterFailedCommit;
+    if (!cause) return;
+    // Memory first (clients get `409` at once), then storage. A storage failure
+    // throws with the flag still set.
+    const dropped = this.resetAllQueries();
+    this.resetOwedAfterFailedCommit = null;
+    console.error(
+      JSON.stringify({
+        level: "warn",
+        msg: "a WAL commit failed while live queries were applying it; dropped them so clients refetch",
+        error: cause.message,
+        droppedQueries: dropped,
+      })
+    );
+  }
+
+  /** Whether `tx` changes a table that any live query, shared join or snapshot in flight reads. */
+  private commitTouchesLiveState(tx: CommittedTransaction): boolean {
+    const touches = (tableKey: string): boolean =>
+      this.tableRouters.has(tableKey) ||
+      this.sharedJoinsByTable.has(tableKey) ||
+      this.inFlightWalBuffersByTable.has(tableKey);
+    for (const change of tx.changes) {
+      if (change.kind === "truncate") {
+        if (
+          change.relations.some((rel) => touches(`${rel.schema}.${rel.table}`))
+        ) {
+          return true;
+        }
+      } else if (
+        touches(`${change.relation.schema}.${change.relation.table}`)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private applyTransactionNow(tx: CommittedTransaction): void {
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
     }
