@@ -855,6 +855,13 @@ export class ShapeManager {
     if (stored.oid > 0 && fresh.oid > 0 && stored.oid !== fresh.oid) {
       return "its table was recreated";
     }
+    // Columns changed while the server was down: the stored rows and schema no longer fit.
+    if (
+      !relationsHaveSameShape(stored, fresh) ||
+      stored.columns.some((c, i) => c.isKey !== fresh.columns[i]!.isKey)
+    ) {
+      return "its table's columns changed";
+    }
     const compiled = compileWhereClause(def.where!, def.params);
     const problems = [
       ...compiled.collationProblems(fresh),

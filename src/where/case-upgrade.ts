@@ -177,7 +177,9 @@ export function caseUpgradeCheck(
 
   const collationOf = (node: WhereAst) => nodeInfo(node, colMap).collation ?? relation.defaultCollation;
 
-  // Gathers the columns and constant text `node` reads. False for anything else (a subquery).
+  // Gathers the columns and constant text `node` reads. False for anything else: a subquery,
+  // or another lower() or upper(), whose output can hold characters its input does not
+  // (upper('σ') is 'Σ').
   const sources = (node: WhereAst, cols: Set<string>, texts: string[]): boolean => {
     switch (node.kind) {
       case "column":
@@ -202,6 +204,7 @@ export function caseUpgradeCheck(
       case "is_distinct":
         return sources(node.left, cols, texts) && sources(node.right, cols, texts);
       case "call":
+        if (node.fnName === "LOWER" || node.fnName === "UPPER") return false;
         return node.args.every((a) => sources(a, cols, texts));
       case "like":
         return sources(node.expr, cols, texts) && sources(node.pattern, cols, texts);
@@ -227,7 +230,7 @@ export function caseUpgradeCheck(
     const cols = new Set<string>();
     const texts: string[] = [];
     if (!operands.every((o) => sources(o, cols, texts))) {
-      differs = `its where clause uses ${op === "ilike" ? "ILIKE" : op} on a subquery`;
+      differs = `its where clause applies ${op === "ilike" ? "ILIKE" : op} to a subquery or to another case mapping`;
       return;
     }
     for (const t of texts) {

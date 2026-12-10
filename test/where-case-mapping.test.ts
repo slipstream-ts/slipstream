@@ -309,6 +309,10 @@ describe("shapes stored before the case rules were recorded", () => {
     assert.equal(check("lower(s) = lower('ΣΑΣ')", libc).kind, "differs");
     assert.equal(check("lower(s) = 'abc'", relation(LIBC_TR, LIBC_TR)).kind, "differs");
     assert.deepEqual(check("s LIKE 'a%'", libc), { kind: "same" });
+    // upper('οσ') is 'ΟΣ', whose lower() changed: the column alone can't show it.
+    assert.equal(check("lower(upper(s)) = 'ος'", libc).kind, "differs");
+    assert.equal(check("upper(s) ILIKE 'x'", libc).kind, "differs");
+    assert.equal(check("upper(s) = 'X' AND lower(s) = 'x'", libc).kind, "check");
     assert.equal(charClassRegex(new Set(["İ", "]", "-"])), "[\\-\\]İ]");
   });
 
@@ -423,6 +427,17 @@ describe("shapes stored before the case rules were recorded", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("drops the shape when the table's columns changed while the server was down", async () => {
+    const { store, handle } = await storedShape("lower(s) = 'abc'");
+    const fresh = relation(LIBC, LIBC, 3);
+    fresh.columns.push({ name: "extra", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, collation: LIBC });
+    const { manager, queries, errors } = restart(store, fresh, []);
+    await manager.restorePublication();
+    assert.ok(manager.getShapeByHandle(handle)?.isInvalidated);
+    assert.equal(queries.length, 0);
+    assert.match(errors[0]!, /columns changed/);
   });
 
   it("drops the shape at once outside coordinated startup", async () => {
