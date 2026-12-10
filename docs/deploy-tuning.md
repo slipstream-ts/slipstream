@@ -113,6 +113,22 @@ Database sockets also use TCP keepalive (first probe after 30 s idle), which let
 kernel close a connection whose peer vanished while it was idle and keeps NAT mappings
 of idle pooled connections alive.
 
+### When Postgres refuses the replication connection
+
+Postgres can answer queries and still turn the replication connection away. Two causes
+are common:
+
+- `DATABASE_URL` points at a connection pooler (PgBouncer, or the pooled URL a hosted
+  Postgres hands out). electric-ts needs the direct connection URL of the database.
+- Every walsender is in use (`max_wal_senders`; replicas and other replication clients
+  count).
+
+electric-ts keeps running and keeps trying, with a pause that grows to 10 s. Meanwhile
+`/v1/health` answers 503 and clients are told to retry. The log has one `error` line
+with a `hint` that names the cause and the change, repeated every five minutes while it
+lasts, next to a `warn` line per attempt. Syncing starts by itself once the connection
+is accepted; no restart is needed.
+
 ### Removing a deployment
 
 When you retire an instance, drop its slot and publication so they stop pinning WAL:

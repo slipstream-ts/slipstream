@@ -3,6 +3,7 @@
  * CLI entry point for running `electric-ts` as a standalone Node.js 24+ sync service.
  */
 
+import { failOnEmptyEventLoop } from "./exit-guard.ts";
 import {
   accessSync,
   constants,
@@ -311,6 +312,7 @@ async function main(): Promise<void> {
 }
 
 const runMain = () => {
+  failOnEmptyEventLoop();
   main().catch((err) => {
     console.error(
       JSON.stringify({

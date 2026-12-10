@@ -20,6 +20,7 @@ import {
   ReplicationIdlePolicy,
   pgTimeoutFromEnv,
 } from "../pg/liveness.ts";
+import { ReplicationRefusalReporter } from "../pg/replication-refusal.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
@@ -1071,9 +1072,13 @@ export async function startElectricServer(
   }
 
   if (initialConnectPromise) {
+    // Keep this wait on a ref'd timer. The replication retry loop sleeps on unref'd
+    // timers, so if the first connect failed (wrong password, no REPLICATION attribute,
+    // database unreachable) nothing else held the event loop open: the process exited
+    // with code 0 before listening, which restart policies treat as a clean stop.
     await Promise.race([
       initialConnectPromise,
-      sleepWithAbort(initialConnectTimeoutMs, abortController.signal),
+      sleepWithAbort(initialConnectTimeoutMs, abortController.signal, true),
     ]);
   }
 
@@ -2070,6 +2075,9 @@ async function runReplicationWithReconnect(opts: {
           DEFAULT_REPLICATION_IDLE_TIMEOUT_MS
         )
       );
+  // A refusal that retrying may never fix (a pooler URL, no walsender to spare) gets
+  // an error line of its own that says what to change.
+  const refusals = new ReplicationRefusalReporter();
 
   while (!opts.signal.aborted) {
     const client = PostgresWireClient.fromUrl(
@@ -2129,6 +2137,7 @@ async function runReplicationWithReconnect(opts: {
       });
     } catch (err) {
       opts.onDisconnected();
+      if (!opts.signal.aborted) refusals.log(err);
       if (opts.signal.aborted) break;
       // During a rolling deploy the previous instance may still hold the replication
       // slot ("replication slot ... is active", SQLSTATE 55006). It releases the slot
@@ -2241,7 +2250,11 @@ function logSlotReset(reason: string, droppedShapes: number): void {
   );
 }
 
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+function sleepWithAbort(
+  ms: number,
+  signal: AbortSignal,
+  keepAlive = false
+): Promise<void> {
   if (signal.aborted || ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     const onAbort = () => {
@@ -2252,7 +2265,7 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    if (typeof timer === "object" && "unref" in timer) {
+    if (!keepAlive && typeof timer === "object" && "unref" in timer) {
       timer.unref();
     }
     signal.addEventListener("abort", onAbort, { once: true });
