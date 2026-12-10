@@ -15,6 +15,12 @@ export class ShapeMirror {
   refused: string | undefined;
   /** How often the server made this client start over. */
   refetches = 0;
+  /**
+   * Inserts the server sent for a key this client already held. Recorded, never acted
+   * on. (A delete for a key the client does not hold is not recorded: compaction leaves
+   * such deletes in the log on purpose.)
+   */
+  readonly repeatedInserts: string[] = [];
   private handle = "";
   private offset = "-1";
   private readonly port: () => number;
@@ -58,8 +64,10 @@ export class ShapeMirror {
       for (const m of messages) {
         if (!m.key) continue;
         const op = m.headers.operation;
-        if (op === "insert") this.rows.set(m.key, { ...(m.value ?? {}) });
-        else if (op === "update") this.rows.set(m.key, { ...(this.rows.get(m.key) ?? {}), ...(m.value ?? {}) });
+        if (op === "insert") {
+          if (this.rows.has(m.key)) this.repeatedInserts.push(m.key);
+          this.rows.set(m.key, { ...(m.value ?? {}) });
+        } else if (op === "update") this.rows.set(m.key, { ...(this.rows.get(m.key) ?? {}), ...(m.value ?? {}) });
         else if (op === "delete") this.rows.delete(m.key);
       }
       if ("electric-up-to-date" in res.headers) return;
