@@ -3765,6 +3765,29 @@ export class LiveQueryManager {
 
     await ensurePgParserLoaded();
 
+    // A query that reads no table follows the database's default collation. Ask for it once,
+    // before any query is restored: a failed lookup then fails the whole restore (startup
+    // retries it) instead of reaching the per-query handler below, which deletes the query.
+    let tablelessCollation: PgCollationInfo | undefined;
+    for (const handle of liveHandles) {
+      const meta = this.store.getShapeMeta(handle);
+      if (meta?.definition.table !== "__live_sql__" || !meta.definition.where) continue;
+      let tableless = false;
+      try {
+        const parsed = await parseLiveSelect(
+          meta.definition.where,
+          meta.definition.schema || this.defaultSchema
+        );
+        tableless = parsed.baseTables.length === 0;
+      } catch {
+        // Handled (and the query dropped) when it is restored below.
+      }
+      if (tableless) {
+        tablelessCollation = await this.databaseDefaultCollation();
+        break;
+      }
+    }
+
     for (const handle of liveHandles) {
       const meta = this.store.getShapeMeta(handle);
       if (
@@ -3836,7 +3859,7 @@ export class LiveQueryManager {
             autoCompactKeepTail: this.autoCompactKeepTail,
             maxQueryWorkBudget: this.maxQueryWorkBudget,
             databaseDefaultCollation:
-              parsed.baseTables.length === 0 ? await this.databaseDefaultCollation() : undefined,
+              parsed.baseTables.length === 0 ? tablelessCollation : undefined,
           });
 
           if (
@@ -3888,7 +3911,7 @@ export class LiveQueryManager {
           autoCompactKeepTail: this.autoCompactKeepTail,
           maxQueryWorkBudget: this.maxQueryWorkBudget,
           databaseDefaultCollation:
-            parsed.baseTables.length === 0 ? await this.databaseDefaultCollation() : undefined,
+            parsed.baseTables.length === 0 ? tablelessCollation : undefined,
         });
 
         const walBuf = this.createInFlightWalBuffer(

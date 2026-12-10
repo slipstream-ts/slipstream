@@ -457,4 +457,44 @@ describe("a query that reads no table", () => {
       store.close();
     }
   });
+
+  it("keeps a stored query when the collation lookup fails during a restart", async () => {
+    const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-case-tableless-restart-")), "shapes.db");
+    let reachable = true;
+    const snapshotProvider: SnapshotProvider = {
+      async queryTableSnapshot() {
+        throw new Error("no table is read");
+      },
+      async getDatabaseDefaultCollation() {
+        if (!reachable) throw new Error("connection reset");
+        return { name: "en-US-x-icu", byteOrder: false, asciiCase: false, caseRules: "full", deterministic: true };
+      },
+    };
+    const sql = "SELECT upper('straße') AS v";
+    let handle = "";
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+    try {
+      handle = (await manager1.getOrCreateQuery({ sql })).instance.handle;
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    reachable = false;
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
+    try {
+      await assert.rejects(manager2.ensureRehydrated(), /connection reset/);
+      assert.ok(store2.getShapeMeta(handle), "the stored query is not deleted");
+      reachable = true;
+      await manager2.ensureRehydrated();
+      const restored = manager2.getByHandle(handle);
+      assert.ok(restored, "the query keeps its handle once the lookup works");
+      assert.deepEqual(restored.getCurrentOrderedRows().map((r) => r.v), ["STRASSE"]);
+    } finally {
+      manager2.close();
+      store2.close();
+    }
+  });
 });
