@@ -94,7 +94,8 @@ jobs:
           name="electric-pg-${{ github.run_id }}-${{ github.job }}"
           docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
             -p 127.0.0.1::5432 postgres:17 \
-            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50 \
+            -c max_prepared_transactions=10
           port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
           for i in $(seq 1 60); do docker exec "$name" pg_isready -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
           echo "name=$name" >> "$GITHUB_OUTPUT"
