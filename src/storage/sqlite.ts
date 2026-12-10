@@ -46,7 +46,7 @@ import {
   findNextCheckpoint,
   pushUniqueCheckpoint,
   serializeStoredEntryJson,
-} from "./memory.ts";
+} from "./helpers.ts";
 
 const SQLITE_INF_OP = Number.MAX_SAFE_INTEGER;
 
@@ -865,15 +865,17 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ? encodeSqliteOp(parsedCeiling.opOffset)
       : 0;
 
-    if (afterOffset === "-1") {
-      const rawJsonItems: string[] = [];
-      const seenInserted = new Set<string>();
-      let lastReadOffset: ShapeLogOffset | null = null;
-      let hitChunkBoundary = false;
-      let sawCeilingRow = false;
-      let hasMore = false;
-
-      const iter = this.stmts.scanInitialRawChunk.iterate(handle) as Iterable<{
+    const isInitial = afterOffset === "-1";
+    let iter: Iterable<{
+      tx_sort: string;
+      op_offset: number;
+      row_key?: string;
+      operation?: string;
+      offset_str: string;
+      message_json: string;
+    }>;
+    if (isInitial) {
+      iter = this.stmts.scanInitialRawChunk.iterate(handle) as Iterable<{
         tx_sort: string;
         op_offset: number;
         row_key: string;
@@ -881,95 +883,29 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         offset_str: string;
         message_json: string;
       }>;
-
-      for (const r of iter) {
-        const cmpCeil =
-          ceilTxSort !== null
-            ? compareEncodedCursor(
-                r.tx_sort,
-                Number(r.op_offset),
-                ceilTxSort,
-                ceilOpCol
-              )
-            : -1;
-
-        if (!hitChunkBoundary && rawJsonItems.length < limit) {
-          if (ceilTxSort !== null && cmpCeil > 0) {
-            hitChunkBoundary = true;
-            if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
-              continue;
-            }
-            hasMore = true;
-            break;
-          }
-
-          if (r.operation === "insert") {
-            seenInserted.add(r.row_key);
-          } else if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
-            continue;
-          }
-
-          rawJsonItems.push(r.message_json);
-          lastReadOffset = r.offset_str as ShapeLogOffset;
-
-          if (ceilTxSort !== null && cmpCeil === 0) {
-            sawCeilingRow = true;
-          }
-          continue;
-        }
-
-        // Either `rawJsonItems.length === limit` or we need to verify if another entry shares `ceilingCheckpoint`
-        if (r.operation === "delete" && !seenInserted.has(r.row_key)) {
-          continue;
-        }
-        if (sawCeilingRow && ceilTxSort !== null && cmpCeil > 0) {
-          hitChunkBoundary = true;
-        }
-        hasMore = true;
-        break;
+    } else {
+      const parsed = parseConcreteOffset(afterOffset);
+      if (!parsed) {
+        throw new Error(`Invalid offset "${afterOffset}"`);
       }
-
-      if (sawCeilingRow && !hasMore) {
-        hitChunkBoundary = true;
-      }
-
-      const nextOffset: ShapeLogOffset =
-        lastReadOffset ??
-        (hitChunkBoundary && ceilingCheckpoint
-          ? ceilingCheckpoint
-          : (meta.snapshotEndOffset ?? meta.latestOffset));
-
-      return {
-        rawJsonItems,
-        hasMore,
-        nextOffset,
-        hitChunkBoundary,
-      };
+      iter = this.stmts.scanAfterRawChunk.iterate(
+        handle,
+        encodeSortableTx(parsed.txOffset),
+        encodeSqliteOp(parsed.opOffset)
+      ) as Iterable<{
+        tx_sort: string;
+        op_offset: number;
+        offset_str: string;
+        message_json: string;
+      }>;
     }
-
-    const parsed = parseConcreteOffset(afterOffset);
-    if (!parsed) {
-      throw new Error(`Invalid offset "${afterOffset}"`);
-    }
-    const txSort = encodeSortableTx(parsed.txOffset);
-    const opCol = encodeSqliteOp(parsed.opOffset);
 
     const rawJsonItems: string[] = [];
+    const seenInserted = isInitial ? new Set<string>() : null;
     let lastReadOffset: ShapeLogOffset | null = null;
     let hitChunkBoundary = false;
     let sawCeilingRow = false;
     let hasMore = false;
-
-    const iter = this.stmts.scanAfterRawChunk.iterate(
-      handle,
-      txSort,
-      opCol
-    ) as Iterable<{
-      tx_sort: string;
-      op_offset: number;
-      offset_str: string;
-      message_json: string;
-    }>;
 
     for (const r of iter) {
       const cmpCeil =
@@ -982,20 +918,36 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             )
           : -1;
 
-      if (rawJsonItems.length < limit) {
+      if (!hitChunkBoundary && rawJsonItems.length < limit) {
         if (ceilTxSort !== null && cmpCeil > 0) {
           hitChunkBoundary = true;
+          if (seenInserted && r.operation === "delete" && !seenInserted.has(r.row_key!)) {
+            continue;
+          }
           hasMore = true;
           break;
         }
+
+        if (seenInserted) {
+          if (r.operation === "insert") {
+            seenInserted.add(r.row_key!);
+          } else if (r.operation === "delete" && !seenInserted.has(r.row_key!)) {
+            continue;
+          }
+        }
+
         rawJsonItems.push(r.message_json);
         lastReadOffset = r.offset_str as ShapeLogOffset;
+
         if (ceilTxSort !== null && cmpCeil === 0) {
           sawCeilingRow = true;
         }
         continue;
       }
 
+      if (seenInserted && r.operation === "delete" && !seenInserted.has(r.row_key!)) {
+        continue;
+      }
       if (sawCeilingRow && ceilTxSort !== null && cmpCeil > 0) {
         hitChunkBoundary = true;
       }
@@ -1011,7 +963,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       lastReadOffset ??
       (hitChunkBoundary && ceilingCheckpoint
         ? ceilingCheckpoint
-        : (afterOffset as ShapeLogOffset));
+        : isInitial
+          ? (meta.snapshotEndOffset ?? meta.latestOffset)
+          : (afterOffset as ShapeLogOffset));
 
     return { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
   }

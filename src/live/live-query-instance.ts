@@ -77,10 +77,7 @@ import {
   type PersistedTableFenceMeta,
 } from "./sqlite-ivm-store.ts";
 
-interface LiveWaiter {
-  afterOffset: string;
-  resolve: (res: WaitResult) => void;
-}
+import { WaiterRegistry } from "../engine/waiters.ts";
 
 export interface TableSnapshotMeta {
   readonly relation: RelationInfo;
@@ -420,7 +417,7 @@ export class LiveQueryInstance {
   private dirtyWhileHibernated = false;
   private lastAccessedAtMs = Date.now();
   private replacementHandle: string | null = null;
-  private readonly waiters = new Set<LiveWaiter>();
+  private readonly waiters = new WaiterRegistry();
 
   constructor(options: {
     handle: string;
@@ -2003,10 +2000,7 @@ export class LiveQueryInstance {
     } catch {
       // Ignore secondary cleanup error
     }
-    for (const w of this.waiters) {
-      w.resolve("invalidated");
-    }
-    this.waiters.clear();
+    this.waiters.releaseAll("invalidated");
   }
 
   /**
@@ -2015,9 +2009,7 @@ export class LiveQueryInstance {
    * graceful shutdown (`drainLiveRequests()`).
    */
   public releaseWaiters(): void {
-    for (const w of [...this.waiters]) {
-      w.resolve("timeout");
-    }
+    this.waiters.releaseAll("timeout");
   }
 
   public readChunk(
@@ -2039,40 +2031,13 @@ export class LiveQueryInstance {
     signal?: AbortSignal
   ): Promise<WaitResult> {
     this.touch();
-    if (this.invalidated) return Promise.resolve("invalidated");
-    if (signal?.aborted) return Promise.resolve("aborted");
-    if (
-      afterOffset !== "now" &&
-      compareOffsets(afterOffset, this.latestOffset) < 0
-    ) {
-      return Promise.resolve("changes");
-    }
-
-    return new Promise<WaitResult>((resolve) => {
-      let settled = false;
-      const finish = (res: WaitResult) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        this.waiters.delete(waiter);
-        this.touch();
-        resolve(res);
-      };
-
-      const waiter: LiveWaiter = {
-        afterOffset: afterOffset === "now" ? this.latestOffset : afterOffset,
-        resolve: finish,
-      };
-
-      const onAbort = () => finish("aborted");
-      const timer = setTimeout(() => finish("timeout"), timeoutMs);
-      timer.unref?.();
-
-      if (signal) {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-      this.waiters.add(waiter);
+    return this.waiters.waitForChanges({
+      afterOffset,
+      latestOffset: this.latestOffset,
+      invalidated: this.invalidated,
+      timeoutMs,
+      signal,
+      onSettle: () => this.touch(),
     });
   }
 
@@ -2478,11 +2443,7 @@ export class LiveQueryInstance {
       this.compact({ keepTailCount: this.autoCompactKeepTail });
     }
 
-    for (const waiter of this.waiters) {
-      if (compareOffsets(waiter.afterOffset, this.latestOffset) < 0) {
-        waiter.resolve("changes");
-      }
-    }
+    this.waiters.notifyChanges(this.latestOffset);
   }
 }
 
