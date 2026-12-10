@@ -87,6 +87,8 @@ const CASE_MAPPING = [
   // An explicit COLLATE in one branch decides over another branch's column collation (u is ICU).
   `SELECT upper(x) AS v FROM (SELECT u AS x FROM t UNION SELECT s COLLATE "C" FROM t) d`,
   `SELECT x FROM (SELECT c COLLATE "C" AS x FROM t UNION ALL SELECT u FROM t) d ORDER BY x LIMIT 3`,
+  // COLLATE "default" is explicit too: the database default decides over c's "C".
+  `SELECT upper(x) AS v FROM (SELECT s COLLATE "default" AS x FROM t UNION ALL SELECT c FROM t) d`,
   // A recursive CTE's columns keep the non-recursive term's collation, inside and outside the recursion.
   "WITH RECURSIVE r(id, x, n) AS (SELECT id, c, 1 FROM t UNION ALL SELECT id, lower(x), n + 1 FROM r WHERE n < 2) SELECT id, n, upper(x) AS v FROM r",
   // VALUES columns and set-returning functions keep their expressions' collation.

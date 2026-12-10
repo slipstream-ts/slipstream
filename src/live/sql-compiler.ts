@@ -1727,10 +1727,11 @@ function projectedCollationFields(
   layout: RowLayout
 ): { collation?: PgCollationInfo; collationExplicit?: true } {
   const collation = inferProjectedColumnCollation(target, layout);
-  if (!collation) return {};
-  return target.fromStarSlotIndex === undefined && hasExplicitCollation(target.expr, layout)
-    ? { collation, collationExplicit: true }
-    : { collation };
+  const explicit = target.fromStarSlotIndex === undefined && hasExplicitCollation(target.expr, layout);
+  // `s COLLATE "default"` has no collation of its own to keep (the slot then follows the
+  // database default), but it is still explicit: it decides a set operation's column.
+  if (!collation) return explicit ? { collationExplicit: true } : {};
+  return explicit ? { collation, collationExplicit: true } : { collation };
 }
 
 function inferProjectedColumnType(

@@ -212,6 +212,12 @@ export const PRINTED_EQUALITY_TYPES: ReadonlySet<string> = new Set([
   "tstzmultirange",
 ]);
 
+/**
+ * Types whose casts truncate to a length (`'1010'::bit(2)`): the parser does not keep the
+ * length, so a cast to them is left unmodelled (refused) rather than read at the wrong length.
+ */
+const LENGTH_TYPES = new Set(["bit", "varbit"]);
+
 /** Internal function name of the citext comparison rewrite (`CITEXT_FOLD(x)` = lower(x)). */
 export const CITEXT_FOLD = "\u0000CITEXT_FOLD";
 
@@ -225,7 +231,10 @@ function columnValueInfo(meta: RelationColumn): NodeInfo {
     const sqlName =
       meta.isBuiltinType === false && meta.typeSchema
         ? `${quoteSqlIdent(meta.typeSchema)}.${quoteSqlIdent(typeName)}`
-        : typeName;
+        : // `'1010'::bit` is bit(1), but a constant next to a bit(4) column keeps all its bits.
+          typeName === "bit"
+          ? "varbit"
+          : typeName;
     return { type, opaqueType: { name: typeName, sqlName } };
   }
   return type === "text" ? { type, collation: meta.collation } : { type };
@@ -273,7 +282,11 @@ function resolveEnumCast(
 /** Type a `::name` cast produces. An enum is recognized by a column of the relation having it. */
 function castTargetInfo(targetType: string, colMap: ColumnMap | undefined): NodeInfo {
   const type = sqlTypeOfPgType(targetType);
-  if (type === "other" && PRINTED_EQUALITY_TYPES.has(castTypeBaseName(targetType))) {
+  if (
+    type === "other" &&
+    PRINTED_EQUALITY_TYPES.has(castTypeBaseName(targetType)) &&
+    !LENGTH_TYPES.has(castTypeBaseName(targetType))
+  ) {
     // The name is one of the list's, so it is safe to put in SQL as it is.
     const name = castTypeBaseName(targetType);
     return { type, opaqueType: { name, sqlName: name } };

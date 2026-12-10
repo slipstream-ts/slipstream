@@ -76,6 +76,7 @@ const problemsOf = (where: string, rel = relation()) => compileWhereClause(where
 async function select(where: string, rows: RowData[], rel = relation()): Promise<string[]> {
   assert.deepEqual(problemsOf(where, rel), [], `refused: ${where}`);
   const { filter } = await resolveWhereConstants(compileWhereClause(where), rel);
+  assert.deepEqual(filter.typeProblems(rel), [], `refused once resolved: ${where}`);
   return rows.filter((row) => filter.evaluate(row, rel)).map((row) => String(row.id));
 }
 
@@ -374,6 +375,12 @@ describe("column types against live Postgres", { skip: !pgOk }, () => {
         continue;
       }
       const { filter } = await resolveWhereConstants(compiled, rel, (reqs) => provider.canonicalizeValues(reqs));
+      // The shape checks the resolved filter again before its snapshot.
+      const again = [...filter.collationProblems(rel), ...filter.typeProblems(rel)];
+      if (again.length > 0) {
+        mismatches.push(`${where}: refused once its constants were resolved: ${again.join("; ")}`);
+        continue;
+      }
       const got = rows.filter((row) => filter.evaluate(row, rel)).map((row) => String(row.id)).sort();
       const [res] = await admin.query(`SELECT id FROM ${table} WHERE ${where}`);
       const want = res!.rows.map((r) => String(r.id)).sort();

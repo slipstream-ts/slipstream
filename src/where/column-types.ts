@@ -239,7 +239,9 @@ export function settleColumnTypes(ast: WhereAst, relation: RelationInfo): Column
       if (o.kind === "cast" && referencesColumn(o.expr)) return false;
     }
     if (name === undefined) return false;
-    return operands.every((o) => kindOf(o)?.kind === "opaque" || isUntypedConstant(o));
+    return operands.every(
+      (o) => kindOf(o)?.kind === "opaque" || isUntypedConstant(o) || isPrintedConstant(o)
+    );
   };
 
   /** The first citext or unmodelled operand among `nodes`. */
@@ -525,4 +527,13 @@ function childrenOf(node: WhereAst): WhereAst[] {
     default:
       return [];
   }
+}
+
+/**
+ * A constant `resolveWhereConstants` already put in printed form next to a value of an
+ * unmodelled type: it holds Postgres's output text, so the filter is checked again (before the
+ * shape's snapshot) with the same answer as before the constants were resolved.
+ */
+function isPrintedConstant(node: WhereAst): boolean {
+  return node.kind === "const" && node.type === "other" && !node.isArray;
 }
