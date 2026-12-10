@@ -285,6 +285,34 @@ export class OwnPostgres {
     this.startPg();
   }
 
+  /** An online base backup, as a nightly backup job takes it. Postgres must be running. */
+  baseBackup(): void {
+    const port = this.listen.split(" ")[0];
+    this.sh(`rm -rf ${this.root}/base && ${this.bin}pg_basebackup -h ${this.root} -p ${port} -U postgres -D ${this.root}/base -X stream -c fast >/dev/null`);
+  }
+
+  /**
+   * Point-in-time recovery: the data directory is replaced by the base backup and the
+   * log written since is replayed up to the restore point `name` (made earlier with
+   * `pg_create_restore_point`). Postgres must be stopped. What it comes back as is on
+   * a new timeline, has no replication slots, and lacks every commit after the point.
+   */
+  async recoverTo(name: string): Promise<void> {
+    const port = this.listen.split(" ")[0];
+    this.sh(`rm -rf ${this.root}/walarchive && cp -a ${this.root}/data/pg_wal ${this.root}/walarchive && rm -rf ${this.root}/data && cp -a ${this.root}/base ${this.root}/data && touch ${this.root}/data/recovery.signal`);
+    this.startPg([`restore_command='cp ${this.root}/walarchive/%f %p'`, `recovery_target_name='${name}'`, "recovery_target_action=promote"]);
+    for (const deadline = Date.now() + 60_000; ; await sleep(100)) {
+      let recovering = "t";
+      try {
+        recovering = this.sh(`${this.bin}psql -h ${this.root} -p ${port} -U postgres -d postgres -qAt -c "SELECT pg_is_in_recovery()"`).trim();
+      } catch {
+        // not accepting connections yet
+      }
+      if (recovering === "f") return;
+      if (Date.now() > deadline) throw new Error(`recovery to ${name} did not finish within 60 s: ${this.log(5)}`);
+    }
+  }
+
   /** The last lines of the instance's own log. */
   log(lines = 30): string {
     try {

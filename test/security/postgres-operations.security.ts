@@ -13,7 +13,8 @@
  *   told to start over. After a crash Postgres sends transactions a second time; after
  *   a restore, the rows the server stored belong to a history that no longer exists;
  *   after a failover, the new primary is on another timeline, has no replication slot,
- *   and lacks the commits the replica had not received.
+ *   and lacks the commits the replica had not received; a point-in-time recovery from
+ *   a base backup ends the same way, at the moment the operator chose.
  *
  * None of this can be done to the shared test database, so the suite runs against a
  * Postgres it starts itself (`own-postgres.ts`) and is skipped where it cannot.
@@ -34,6 +35,7 @@ const SHUTDOWN_GAP = "Postgres cannot shut down while the server is attached: it
 const RESTORE_GAP = "a database put back to an earlier state is not noticed: clients keep rows that no longer exist (#139)";
 
 const FAILOVER_GAP = "after a failover to a replica that was behind, the server keeps its old log position and skips every change below it (#139)";
+const RECOVERY_GAP = "after a point-in-time recovery the server keeps its old log position and skips every change below it (#139)";
 
 /** A fast shutdown that takes longer than this was held up. Alone, Postgres needs a fraction of a second. */
 const SHUTDOWN_LIMIT_S = 10;
@@ -559,6 +561,126 @@ describe("the customer's Postgres is operated on while the server is attached", 
       }
 
       it("the server has not confirmed a log position the new primary has not reached", gapWhenBehind, (t) => {
+        if (!usable(t, setupError)) return;
+        assert.equal(slot?.active, "true", "the server's slot is not in use");
+        assert.equal(slot?.ahead, "false");
+      });
+
+      it("the server's log says why clients had to start over", (t) => {
+        if (!usable(t, setupError)) return;
+        assert.ok(logSaysSo, `nothing in the log: ${scenario.server.logs().slice(-300)}`);
+      });
+
+      it("the server is still running", (t) => {
+        if (!usable(t, setupError)) return;
+        assert.ok(scenario.server.alive(), `the server ended: ${scenario.server.logs().slice(-300)}`);
+      });
+    });
+  }
+  // ---------------------------------------------------------------------------------
+  const RECOVERIES = [
+    { label: "under the running server", serverRuns: true },
+    { label: "while the server is stopped", serverRuns: false },
+  ] as const;
+  const RECOVERY_PHASES = ["right after the recovery", "changes made after the recovery", "once the log position has passed where the server had been"] as const;
+
+  for (const mode of RECOVERIES) {
+    describe(`the database is recovered to an earlier point in time from a base backup and its log ${mode.label}`, () => {
+      const scenario = new Scenario();
+      let setupError: string | undefined;
+      let beforeRecovery: Map<string, string | undefined> | undefined;
+      const phases = new Map<string, Map<string, string | undefined>>();
+      let timelineBefore: number | undefined;
+      let timelineAfter: number | undefined;
+      let slot: { ahead?: string; active?: string } | undefined;
+      let logSaysSo = false;
+
+      before(async () => {
+        if (!own) return;
+        try {
+          await scenario.open();
+          const { children, parents } = scenario;
+
+          // The nightly backup, then a day's work, then the moment the operator wants back.
+          timelineBefore = Number((await rowsOf(scenario.admin, `SELECT timeline_id::text AS t FROM pg_control_checkpoint()`))[0]?.t);
+          own.baseBackup();
+          await scenario.admin.query(`INSERT INTO "${children}" SELECT g, 1 + g % 10, g % 100 FROM generate_series(3000, 3019) g`);
+          await scenario.admin.query(`SELECT pg_create_restore_point('point_${scenario.tag}')`);
+
+          // The mistake the recovery takes back. It also puts the server's position well past the point.
+          await scenario.admin.query(`INSERT INTO "${children}" SELECT g, 1 + g % 10, g % 100 FROM generate_series(20000, 24999) g`);
+          await scenario.admin.query(`UPDATE "${children}" SET n = 77 WHERE id <= 10; DELETE FROM "${children}" WHERE id BETWEEN 50 AND 60; UPDATE "${parents}" SET active = NOT active WHERE id = 5`);
+          beforeRecovery = await scenario.settle(15_000);
+
+          await scenario.admin.close().catch(() => {});
+          if (!mode.serverRuns) await scenario.server.end("SIGTERM");
+          await own.stopPg("immediate", 30);
+          await own.recoverTo(`point_${scenario.tag}`);
+          await scenario.reconnect();
+          timelineAfter = Number((await rowsOf(scenario.admin, `SELECT timeline_id::text AS t FROM pg_control_checkpoint()`))[0]?.t);
+          if (!mode.serverRuns) await scenario.restartServer();
+          await sleep(2500);
+          phases.set(RECOVERY_PHASES[0], await scenario.settle(10_000));
+
+          for (let i = 0; i < 10; i++) await scenario.admin.query(`INSERT INTO "${children}" VALUES (${7000 + i}, ${1 + (i % 10)}, ${90 + (i % 10)})`);
+          await scenario.admin.query(`UPDATE "${children}" SET n = 55 WHERE id BETWEEN 20 AND 25; UPDATE "${parents}" SET active = NOT active WHERE id = 3`);
+          phases.set(RECOVERY_PHASES[1], await scenario.settle(6_000));
+          const row = (
+            await rowsOf(
+              scenario.admin,
+              `SELECT (confirmed_flush_lsn > pg_current_wal_lsn())::text AS ahead, active::text AS active FROM pg_replication_slots WHERE slot_name = '${scenario.server.slotName}'`
+            )
+          )[0];
+          slot = { ahead: row?.ahead ?? undefined, active: row?.active ?? undefined };
+
+          await scenario.admin.query(`INSERT INTO "${children}" SELECT g, 1 + g % 10, g % 100 FROM generate_series(30000, 39999) g`);
+          await scenario.admin.query(`DELETE FROM "${children}" WHERE id >= 30000`);
+          for (let i = 0; i < 10; i++) await scenario.admin.query(`INSERT INTO "${children}" VALUES (${8000 + i}, ${1 + (i % 10)}, ${80 + (i % 20)})`);
+          phases.set(RECOVERY_PHASES[2], await scenario.settle(8_000));
+          logSaysSo = /does not exist|restor|recover|earlier state|timeline|history|promot/i.test(scenario.server.logs());
+        } catch (err) {
+          setupError = `${String((err as Error)?.stack ?? err).slice(0, 500)}\n${own.log(8)}`;
+        }
+      });
+
+      after(async () => {
+        if (own && !own.running()) own.startPg();
+        await scenario.close();
+      });
+
+      it("before the recovery every client holds what Postgres holds", (t) => {
+        if (!usable(t, setupError)) return;
+        assert.deepEqual(
+          [...(beforeRecovery ?? [])].filter(([, d]) => d !== undefined),
+          []
+        );
+        assert.equal(beforeRecovery?.size, CLIENTS.length * WHO.length);
+      });
+
+      it("the recovered database is on a new timeline", (t) => {
+        if (!usable(t, setupError)) return;
+        assert.ok(timelineBefore, "the timeline was not read");
+        assert.equal(timelineAfter, timelineBefore + 1);
+      });
+
+      for (const phase of RECOVERY_PHASES) {
+        describe(phase, () => {
+          // Right after the recovery the server finds its slot gone and makes every client start over.
+          const gap = phase === RECOVERY_PHASES[0] ? {} : knownGap(RECOVERY_GAP);
+          for (const who of WHO) {
+            for (const c of CLIENTS) {
+              it(`${who}: ${c.label} holds what the recovered database holds`, gap, (t) => {
+                if (!usable(t, setupError)) return;
+                const key = `${who} | ${c.label}`;
+                assert.ok(phases.get(phase)?.has(key), "the client was not checked");
+                assert.equal(phases.get(phase)!.get(key), undefined);
+              });
+            }
+          }
+        });
+      }
+
+      it("the server has not confirmed a log position the recovered database has not reached", (t) => {
         if (!usable(t, setupError)) return;
         assert.equal(slot?.active, "true", "the server's slot is not in use");
         assert.equal(slot?.ahead, "false");
