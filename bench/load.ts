@@ -1,304 +1,586 @@
 /**
- * Load and soak test: many shapes, many live clients, sustained write rate, real server process.
+ * Open-loop load & soak test: many shapes, many live clients, sustained write rate, real server.
  *
  *   npm run load                                   # 60s: 200 shapes, 400 clients, 100 tx/s
  *   npm run load -- --duration 1800 --check        # 30-minute soak, fail on leaks / errors
- *   npm run load -- --shapes 2000 --clients 1000 --rate 300 --rows-per-tx 5
+ *   npm run load -- --shapes 2000 --clients 1000 --rate 300 --rows-per-tx 5 --transport sse
+ *   npm run load -- --target-url http://10.0.0.2:3000 --slot electric_ts_slot_default
  *   npm run load -- --out bench-results/load.json  # JSON report (comparable across runs)
  *
- * Clients follow `WHERE tenant = k` shapes (several clients share each shape, like real apps)
- * with initial sync then live long-polls. A writer commits `--rate` transactions per second
- * of `--rows-per-tx` upserts/deletes to random tenants, stamping each row with its send time.
- *
- * Reports delivery latency percentiles, delivered changes/s, server RSS over time and its
- * growth rate in the second half (leak signal), protocol anomalies, and whether every client
- * converged to exactly what Postgres holds. With --check, exits 1 on: non-convergence, any
- * duplicate/orphan/refetch anomaly, p99 latency over --max-p99-ms, or RSS growth over
- * --max-rss-growth-mb-per-min.
+ * Uses an open-loop multi-connection Postgres writer pool (eliminates Coordinated Omission),
+ * separates Postgres commit time from sync delivery latency, tracks Postgres WAL lag via
+ * `pg_replication_slots`, supports `h1` / `h2` / `sse` transports + custom headers, and can
+ * target either a freshly spawned local server or any external `--target-url` (remote 512MB
+ * VM, upstream Elixir Electric, or a Cloudflare/Railway/Render CDN URL).
  */
 
-import { writeFileSync, mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { ShapeFollower, diffRows } from "../test/fault/harness.ts";
-import { REPO_ROOT, envFingerprint, percentile } from "./lib.ts";
-import { closePg, pgQuery, pgVersion, spawnServer, type BenchServer } from "./pg-support.ts";
+import {
+  BenchFollower,
+  H2SessionPool,
+  LatencyTracker,
+  PgWriterPool,
+  aggregateFollowerStats,
+  diffRows,
+  evaluateStepSlo,
+  parseHeaderList,
+  runOpenLoop,
+  sampleWalLag,
+  sleep,
+  slopePerMin,
+  type LatencySummary,
+  type SloThresholds,
+  type TransportMode,
+} from "./eval-lib.ts";
+import { REPO_ROOT, envFingerprint, percentile, type EnvFingerprint } from "./lib.ts";
+import { closePg, pgQuery, pgUrl, pgVersion, spawnServer, type BenchServer } from "./pg-support.ts";
 
-const { values: a } = parseArgs({
-  options: {
-    shapes: { type: "string", default: "200" },
-    clients: { type: "string", default: "400" },
-    rate: { type: "string", default: "100" },
-    "rows-per-tx": { type: "string", default: "3" },
-    "seed-rows": { type: "string", default: "20000" },
-    duration: { type: "string", default: "60" },
-    src: { type: "string" },
-    out: { type: "string" },
-    check: { type: "boolean", default: false },
-    "max-p99-ms": { type: "string", default: "2000" },
-    "max-rss-growth-mb-per-min": { type: "string", default: "10" },
-  },
-});
-
-const SHAPES = Number(a.shapes);
-const CLIENTS = Number(a.clients);
-const RATE = Number(a.rate);
-const ROWS_PER_TX = Number(a["rows-per-tx"]);
-const SEED_ROWS = Number(a["seed-rows"]);
-const DURATION_S = Number(a.duration);
-const srcDir = path.resolve(a.src ?? path.join(REPO_ROOT, "src"));
-const table = `load_${process.pid}`;
-const idSpace = SEED_ROWS * 2;
-
-const log = (msg: string) => console.error(`[load ${new Date().toISOString().slice(11, 19)}] ${msg}`);
-
-function slopePerMin(points: { t: number; v: number }[]): number {
-  if (points.length < 3) return 0;
-  const n = points.length;
-  const mt = points.reduce((s, p) => s + p.t, 0) / n;
-  const mv = points.reduce((s, p) => s + p.v, 0) / n;
-  let num = 0;
-  let den = 0;
-  for (const p of points) {
-    num += (p.t - mt) * (p.v - mv);
-    den += (p.t - mt) ** 2;
-  }
-  return den === 0 ? 0 : (num / den) * 60_000; // per minute (t in ms)
+export interface LoadOptions {
+  shapes: number;
+  clients: number;
+  rate: number;
+  rowsPerTx: number;
+  seedRows: number;
+  durationS: number;
+  transport: TransportMode;
+  writers?: number;
+  srcDir?: string;
+  targetUrl?: string;
+  slotName?: string;
+  headers?: Record<string, string>;
+  tableName?: string;
+  label?: string;
+  quiet?: boolean;
+  skipCleanupClosePg?: boolean;
+  slo?: SloThresholds;
 }
 
-const pgv = await pgVersion();
-if (!pgv) throw new Error("load test needs Postgres (DATABASE_URL / npm run test:setup)");
+export interface LoadTimelinePoint {
+  t: number;
+  rssMb: number;
+  anonRssMb: number;
+  walLagMb: number;
+  retainedWalMb: number;
+  delivered: number;
+  committed: number;
+}
 
-// Everything the report needs lives outside the `try`, so cleanup can run in `finally`
-// when the workload fails (sync timeout, a database error) as well as when it succeeds.
-const latencies: number[] = [];
-const followers: ShapeFollower[] = [];
-const timeline: { t: number; rssMb: number; anonRssMb: number; delivered: number; committed: number }[] = [];
-let delivered = 0;
-let committed = 0;
-let writeErrors = 0;
-let initialSyncMs = 0;
-let writeSeconds = 0;
-let converged = false;
-let convergeMs = 0;
-let notConverged: { c: number; diff: string }[] = [];
-let finalRssMb = NaN;
-let server: BenchServer | undefined;
-let writerPg: { close(): Promise<void>; query(sql: string): Promise<unknown>; connect(): Promise<void> } | undefined;
+export interface LoadReport {
+  version: 2;
+  createdAt: string;
+  label: string;
+  env: EnvFingerprint;
+  config: {
+    shapes: number;
+    clients: number;
+    rate: number;
+    rowsPerTx: number;
+    seedRows: number;
+    durationS: number;
+    transport: TransportMode;
+    writers: number;
+    targetUrl: string | null;
+  };
+  results: {
+    initialSyncMs: number;
+    scheduledTxs: number;
+    achievedTxPerSec: number;
+    achievedRowsPerSec: number;
+    writeErrors: number;
+    droppedOverload: number;
+    deliveredChangesPerSec: number;
+    /** Commit-to-client sync latency (excludes Postgres write queue/commit time). */
+    latencyMs: LatencySummary;
+    /** Coordinated-omission-corrected scheduled-to-client E2E latency. */
+    e2eScheduledLatencyMs: LatencySummary;
+    /** Open-loop Postgres write latency (scheduled -> COMMIT). */
+    pgWriteLatencyMs: LatencySummary;
+    walLagMb: {
+      peak: number;
+      end: number;
+      growthMbPerMinSecondHalf: number;
+      retainedPeakMb: number;
+    };
+    rssMb: {
+      start: number;
+      peak: number;
+      end: number;
+      growthMbPerMinSecondHalf: number;
+      anonEnd: number;
+      anonGrowthMbPerMinSecondHalf: number;
+    };
+    converged: boolean;
+    convergeMs: number;
+    notConvergedClients: number;
+    totalRequests: number;
+    cacheStatus: Record<string, number>;
+    anomalies: {
+      duplicateInserts: number;
+      orphanChanges: number;
+      mustRefetch: number;
+      silentHandleChanges: number;
+      networkErrors: number;
+      httpErrors: Record<string, number>;
+    };
+    sloFailures: string[];
+  };
+  timeline: LoadTimelinePoint[];
+}
 
-try {
-  await pgQuery(
-    `DROP TABLE IF EXISTS ${table}; CREATE TABLE ${table} (id int PRIMARY KEY, tenant int NOT NULL, val text, sent_ms float8, n int)`
-  );
-  await pgQuery(
-    `INSERT INTO ${table} SELECT g, g % ${SHAPES}, md5(g::text), 0, 0 FROM generate_series(1, ${SEED_ROWS}) g`
-  );
-  log(`seeded ${SEED_ROWS} rows; starting server from ${srcDir}`);
-  server = await spawnServer(srcDir);
+export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
+  const {
+    shapes: SHAPES,
+    clients: CLIENTS,
+    rate: RATE,
+    rowsPerTx: ROWS_PER_TX,
+    seedRows: SEED_ROWS,
+    durationS: DURATION_S,
+    transport,
+  } = opts;
+  const srcDir = path.resolve(opts.srcDir ?? path.join(REPO_ROOT, "src"));
+  const writersCount = opts.writers ?? Math.min(16, Math.max(2, Math.ceil(RATE / 40)));
+  const table = opts.tableName ?? `load_${process.pid}_${Date.now().toString(36)}`;
+  const idSpace = Math.max(SEED_ROWS * 2, SHAPES * 10);
+  const log = (msg: string) => {
+    if (!opts.quiet) console.error(`[load ${new Date().toISOString().slice(11, 19)}] ${msg}`);
+  };
 
-  const tStartSync = performance.now();
-  for (let c = 0; c < CLIENTS; c++) {
-    const tenant = c % SHAPES;
-    followers.push(
-      new ShapeFollower(server.url, table, { where: `tenant = ${tenant}` }, {
-        onChange: (op, row, at) => {
-          delivered++;
-          const sent = Number(row.sent_ms);
-          if (op !== "delete" && sent > 0) latencies.push(at - sent);
-        },
-      }).start()
+  const pgv = await pgVersion();
+  if (!pgv) throw new Error("load test needs Postgres (DATABASE_URL / npm run test:setup)");
+
+  const syncLat = new LatencyTracker();
+  const e2eLat = new LatencyTracker();
+  const followers: BenchFollower[] = [];
+  const timeline: LoadTimelinePoint[] = [];
+  const commitTimes = new Map<number, { scheduledMs: number; commitMs: number }>();
+
+  let delivered = 0;
+  let committed = 0;
+  let scheduledTxs = 0;
+  let writeErrors = 0;
+  let droppedOverload = 0;
+  let initialSyncMs = 0;
+  let writeSeconds = 0.001;
+  let pgWriteLatencyMs: LatencySummary = { p50: NaN, p90: NaN, p95: NaN, p99: NaN, p999: NaN, max: 0, samples: 0 };
+  let converged = false;
+  let convergeMs = 0;
+  let notConverged: { c: number; diff: string }[] = [];
+  let finalRssMb = NaN;
+  let server: BenchServer | undefined;
+  let writerPool: PgWriterPool | undefined;
+  let h2Pool: H2SessionPool | undefined;
+  let samplerTimer: ReturnType<typeof setInterval> | undefined;
+
+  try {
+    await pgQuery(
+      `DROP TABLE IF EXISTS ${table}; CREATE TABLE ${table} (id int PRIMARY KEY, tenant int NOT NULL, val text, sent_ms float8, n int)`
     );
-  }
-  const deadlineSync = Date.now() + 120_000;
-  while (followers.some((f) => f.lastUpToDateAt === 0)) {
-    if (Date.now() > deadlineSync) throw new Error("initial sync of all clients took > 120s");
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  initialSyncMs = performance.now() - tStartSync;
-  log(`${CLIENTS} clients on ${SHAPES} shapes synced in ${initialSyncMs.toFixed(0)}ms; writing ${RATE} tx/s for ${DURATION_S}s`);
-
-  // --- writer (rate-controlled) + sampler -----------------------------------------------------
-  const { PostgresWireClient } = await import("../src/pg/wire.ts");
-  const { pgUrl } = await import("./pg-support.ts");
-  writerPg = PostgresWireClient.fromUrl(pgUrl, false);
-  await writerPg.connect();
-  let seq = 0;
-  const t0 = Date.now();
-  const endAt = t0 + DURATION_S * 1000;
-  let lastSample = 0;
-  const intervalMs = 1000 / RATE;
-  let nextAt = t0;
-  while (Date.now() < endAt) {
-    const stmts: string[] = [];
-    for (let k = 0; k < ROWS_PER_TX; k++) {
-      const id = 1 + Math.floor(Math.random() * idSpace);
-      const tenant = Math.floor(Math.random() * SHAPES);
-      seq++;
-      stmts.push(
-        Math.random() < 0.9
-          ? `INSERT INTO ${table} (id, tenant, val, sent_ms, n) VALUES (${id}, ${tenant}, 'v${seq}', ${Date.now()}, ${seq}) ON CONFLICT (id) DO UPDATE SET tenant = EXCLUDED.tenant, val = EXCLUDED.val, sent_ms = EXCLUDED.sent_ms, n = EXCLUDED.n`
-          : `DELETE FROM ${table} WHERE id = ${id}`
+    if (SEED_ROWS > 0) {
+      await pgQuery(
+        `INSERT INTO ${table} SELECT g, g % ${SHAPES}, md5(g::text), 0, 0 FROM generate_series(1, ${SEED_ROWS}) g`
       );
     }
-    try {
-      await writerPg.query(`BEGIN; ${stmts.join("; ")}; COMMIT`);
-      committed++;
-    } catch {
-      writeErrors++;
-      await writerPg.query("ROLLBACK").catch(() => {});
+
+    let baseUrl: string;
+    let slotName = opts.slotName;
+    if (opts.targetUrl) {
+      baseUrl = opts.targetUrl.replace(/\/+$/, "");
+      log(`seeded ${SEED_ROWS} rows into ${table}; targeting external ${baseUrl} (${transport})`);
+    } else {
+      log(`seeded ${SEED_ROWS} rows into ${table}; starting server from ${srcDir}`);
+      server = await spawnServer(srcDir);
+      baseUrl = server.url;
+      slotName = server.slotName;
     }
-    const now = Date.now();
-    if (now - lastSample >= 1000) {
-      lastSample = now;
-      timeline.push({
-        t: now - t0,
-        rssMb: (await server.rssKb()) / 1024,
-        anonRssMb: (await server.anonRssKb()) / 1024,
-        delivered,
-        committed,
-      });
-      if (timeline.length % 10 === 0) {
-        const last = timeline[timeline.length - 1]!;
-        log(`t=${(last.t / 1000).toFixed(0)}s committed=${committed} delivered=${delivered} rss=${last.rssMb.toFixed(0)}MB anon=${last.anonRssMb.toFixed(0)}MB p99=${percentile(latencies.slice(-5000), 99)}ms`);
+
+    if (transport === "h2") {
+      h2Pool = new H2SessionPool(baseUrl, Math.min(16, Math.max(2, Math.ceil(CLIENTS / 100))));
+    }
+
+    const tStartSync = performance.now();
+    for (let c = 0; c < CLIENTS; c++) {
+      const tenant = c % SHAPES;
+      followers.push(
+        new BenchFollower(
+          baseUrl,
+          table,
+          { where: `tenant = ${tenant}` },
+          {
+            transport,
+            headers: opts.headers,
+            h2Pool,
+            onChange: (op, row, at) => {
+              delivered++;
+              if (op === "delete") return;
+              const seqNum = Number(row.n);
+              const meta = commitTimes.get(seqNum);
+              if (meta) {
+                syncLat.record(at - meta.commitMs);
+                e2eLat.record(at - meta.scheduledMs);
+              } else {
+                const sent = Number(row.sent_ms);
+                if (sent > 0) {
+                  syncLat.record(at - sent);
+                  e2eLat.record(at - sent);
+                }
+              }
+            },
+          }
+        ).start()
+      );
+    }
+
+    const deadlineSync = Date.now() + 180_000;
+    while (followers.some((f) => f.firstUpToDateAt === 0)) {
+      if (Date.now() > deadlineSync) {
+        const synced = followers.filter((f) => f.firstUpToDateAt > 0).length;
+        throw new Error(`initial sync timed out after 180s (${synced}/${CLIENTS} synced)`);
       }
+      await sleep(100);
     }
-    nextAt += intervalMs;
-    const wait = nextAt - Date.now();
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-  }
-  writeSeconds = (Date.now() - t0) / 1000;
-  await writerPg.close();
-  writerPg = undefined;
+    initialSyncMs = performance.now() - tStartSync;
+    log(
+      `${CLIENTS} clients (${transport}) on ${SHAPES} shapes synced in ${initialSyncMs.toFixed(0)}ms; writing ${RATE} tx/s (${writersCount} open-loop writers) for ${DURATION_S}s`
+    );
 
-  // --- convergence ----------------------------------------------------------------------------
-  log("writer stopped; waiting for every client to converge to Postgres");
-  const [truthRes] = await pgQuery(`SELECT * FROM ${table}`);
-  const byTenant = new Map<string, Map<string, Record<string, string | null>>>();
-  for (const r of truthRes!.rows) {
-    const m = byTenant.get(r.tenant!) ?? new Map();
-    m.set(r.id!, r);
-    byTenant.set(r.tenant!, m);
-  }
-  const truthFor = (c: number) => byTenant.get(String(c % SHAPES)) ?? new Map();
-  const convergeDeadline = Date.now() + 60_000;
-  while (Date.now() < convergeDeadline) {
-    if (followers.every((f, c) => diffRows(truthFor(c), f.snapshotById()) === "")) {
-      converged = true;
-      break;
+    // --- Open-loop Postgres writer pool + 1Hz resource/WAL sampler ----------------------------
+    writerPool = new PgWriterPool({ pgUrl, size: writersCount });
+    await writerPool.connect();
+
+    const t0 = Date.now();
+    let sampleInFlight = false;
+    samplerTimer = setInterval(() => {
+      if (sampleInFlight) return;
+      sampleInFlight = true;
+      void (async () => {
+        try {
+          const [rssKb, anonRssKb, wal] = await Promise.all([
+            server ? server.rssKb() : Promise.resolve(NaN),
+            server ? server.anonRssKb() : Promise.resolve(NaN),
+            sampleWalLag(pgQuery, slotName),
+          ]);
+          const pt: LoadTimelinePoint = {
+            t: Date.now() - t0,
+            rssMb: rssKb / 1024,
+            anonRssMb: anonRssKb / 1024,
+            walLagMb: wal.walLagMb,
+            retainedWalMb: wal.retainedWalMb,
+            delivered,
+            committed,
+          };
+          timeline.push(pt);
+          if (timeline.length % 10 === 0) {
+            const recentP99 = percentile(syncLat.recent(5000), 99);
+            const walStr = Number.isFinite(pt.walLagMb) ? ` walLag=${pt.walLagMb.toFixed(1)}MB` : "";
+            const rssStr = Number.isFinite(pt.rssMb) ? ` rss=${pt.rssMb.toFixed(0)}MB` : "";
+            log(
+              `t=${(pt.t / 1000).toFixed(0)}s committed=${committed} delivered=${delivered}${rssStr}${walStr} syncP99=${Number.isFinite(recentP99) ? recentP99.toFixed(0) : "-"}ms`
+            );
+          }
+          // Prune commitTimes map so long soaks stay bounded
+          if (commitTimes.size > 100_000) {
+            const cutoff = Date.now() - 60_000;
+            for (const [k, v] of commitTimes) {
+              if (v.commitMs < cutoff) commitTimes.delete(k);
+              else break;
+            }
+          }
+        } finally {
+          sampleInFlight = false;
+        }
+      })();
+    }, 1000);
+    samplerTimer.unref();
+
+    let rowSeq = 0;
+    const loopRes = await runOpenLoop({
+      ratePerSec: RATE,
+      durationMs: DURATION_S * 1000,
+      concurrency: writersCount,
+      task: async (_txSeq, scheduledAtMs, workerIdx) => {
+        const client = writerPool!.client(workerIdx);
+        const stmts: string[] = [];
+        const seqsInTx: number[] = [];
+        for (let k = 0; k < ROWS_PER_TX; k++) {
+          const id = 1 + Math.floor(Math.random() * idSpace);
+          const tenant = Math.floor(Math.random() * SHAPES);
+          const s = ++rowSeq;
+          seqsInTx.push(s);
+          stmts.push(
+            Math.random() < 0.9
+              ? `INSERT INTO ${table} (id, tenant, val, sent_ms, n) VALUES (${id}, ${tenant}, 'v${s}', ${scheduledAtMs}, ${s}) ON CONFLICT (id) DO UPDATE SET tenant = EXCLUDED.tenant, val = EXCLUDED.val, sent_ms = EXCLUDED.sent_ms, n = EXCLUDED.n`
+              : `DELETE FROM ${table} WHERE id = ${id}`
+          );
+        }
+        try {
+          await client.query(`BEGIN; ${stmts.join("; ")}; COMMIT`);
+          const commitMs = Date.now();
+          committed++;
+          for (const s of seqsInTx) commitTimes.set(s, { scheduledMs: scheduledAtMs, commitMs });
+        } catch (err) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw err;
+        }
+      },
+    });
+
+    clearInterval(samplerTimer);
+    samplerTimer = undefined;
+
+    scheduledTxs = loopRes.scheduled;
+    writeErrors = loopRes.errors;
+    droppedOverload = loopRes.droppedOverload;
+    writeSeconds = loopRes.durationS;
+    pgWriteLatencyMs = loopRes.taskLatency;
+
+    await writerPool.close();
+    writerPool = undefined;
+
+    // --- Convergence check --------------------------------------------------------------------
+    log("writer stopped; waiting for every client to converge to Postgres");
+    const [truthRes] = await pgQuery(`SELECT * FROM ${table}`);
+    const byTenant = new Map<string, Map<string, Record<string, string | null>>>();
+    for (const r of truthRes!.rows) {
+      const m = byTenant.get(r.tenant!) ?? new Map();
+      m.set(r.id!, r);
+      byTenant.set(r.tenant!, m);
     }
-    await new Promise((r) => setTimeout(r, 250));
+    const truthFor = (c: number) => byTenant.get(String(c % SHAPES)) ?? new Map();
+    const convergeStart = Date.now();
+    const convergeDeadline = convergeStart + 60_000;
+    while (Date.now() < convergeDeadline) {
+      if (followers.every((f, c) => diffRows(truthFor(c), f.snapshotById()) === "")) {
+        converged = true;
+        break;
+      }
+      await sleep(250);
+    }
+    convergeMs = Date.now() - convergeStart;
+    notConverged = followers
+      .map((f, c) => ({ c, diff: diffRows(truthFor(c), f.snapshotById(), 2) }))
+      .filter((x) => x.diff !== "");
+
+    await Promise.all(followers.map((f) => f.stop()));
+    if (server) finalRssMb = (await server.rssKb()) / 1024;
+  } finally {
+    if (samplerTimer) clearInterval(samplerTimer);
+    await Promise.all(followers.map((f) => f.stop().catch(() => {})));
+    await h2Pool?.close().catch(() => {});
+    await writerPool?.close().catch(() => {});
+    await server?.stop().catch(() => {});
+    await pgQuery(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
+    if (!opts.skipCleanupClosePg) {
+      await closePg().catch(() => {});
+    }
   }
-  convergeMs = 60_000 - (convergeDeadline - Date.now());
-  notConverged = followers
-    .map((f, c) => ({ c, diff: diffRows(truthFor(c), f.snapshotById(), 2) }))
-    .filter((x) => x.diff !== "");
 
+  const agg = aggregateFollowerStats(followers);
+  const secondHalfPts = timeline.filter((p) => p.t >= (DURATION_S * 1000) / 2);
+  const rssSecondHalf = secondHalfPts.map((p) => ({ t: p.t, v: p.rssMb }));
+  const anonSecondHalf = secondHalfPts.map((p) => ({ t: p.t, v: p.anonRssMb }));
+  const walSecondHalf = secondHalfPts.map((p) => ({ t: p.t, v: p.walLagMb }));
+  const anonAvailable = anonSecondHalf.length >= 3 && anonSecondHalf.every((p) => Number.isFinite(p.v));
+  const walAvailable = walSecondHalf.length >= 3 && walSecondHalf.some((p) => Number.isFinite(p.v));
 
-  await Promise.all(followers.map((f) => f.stop()));
-  finalRssMb = (await server.rssKb()) / 1024;
-} finally {
-  // Stops the child server (which also drops its replication slot and publication and
-  // removes its SQLite directory) and drops the test table, on failure too.
-  await Promise.all(followers.map((f) => f.stop().catch(() => {})));
-  await writerPg?.close().catch(() => {});
-  await server?.stop().catch(() => {});
-  await pgQuery(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
-  await closePg().catch(() => {});
+  const syncSummary = syncLat.summarize();
+  const e2eSummary = e2eLat.summarize();
+  const achievedTxPerSec = committed / writeSeconds;
+  const walLagPeakMb = timeline.reduce(
+    (m, p) => (Number.isFinite(p.walLagMb) ? Math.max(m, p.walLagMb) : m),
+    NaN
+  );
+  const retainedPeakMb = timeline.reduce(
+    (m, p) => (Number.isFinite(p.retainedWalMb) ? Math.max(m, p.retainedWalMb) : m),
+    NaN
+  );
+  const walLagGrowthMbPerMin = walAvailable ? slopePerMin(walSecondHalf) : NaN;
+  const rssPeakMb = timeline.reduce(
+    (m, p) => (Number.isFinite(p.rssMb) ? Math.max(m, p.rssMb) : m),
+    NaN
+  );
+  const rssGrowthMbPerMin = slopePerMin(rssSecondHalf);
+  const anonGrowthMbPerMin = anonAvailable ? slopePerMin(anonSecondHalf) : NaN;
+
+  const sloFailures = opts.slo
+    ? evaluateStepSlo(
+        {
+          targetRateTxPerSec: RATE,
+          achievedTxPerSec,
+          writeErrors: writeErrors + droppedOverload,
+          syncP99Ms: syncSummary.p99,
+          latencySamples: syncSummary.samples,
+          converged,
+          notConvergedClients: notConverged.length,
+          anomalies: agg.anomalies,
+          walLagPeakMb,
+          walLagGrowthMbPerMin,
+          rssPeakMb,
+          rssGrowthMbPerMin: Number.isFinite(anonGrowthMbPerMin) ? anonGrowthMbPerMin : rssGrowthMbPerMin,
+          durationS: DURATION_S,
+        },
+        opts.slo
+      )
+    : [];
+
+  return {
+    version: 2,
+    createdAt: new Date().toISOString(),
+    label: opts.label ?? (opts.targetUrl ? `remote(${opts.targetUrl})` : "local"),
+    env: envFingerprint(srcDir, pgv),
+    config: {
+      shapes: SHAPES,
+      clients: CLIENTS,
+      rate: RATE,
+      rowsPerTx: ROWS_PER_TX,
+      seedRows: SEED_ROWS,
+      durationS: DURATION_S,
+      transport,
+      writers: writersCount,
+      targetUrl: opts.targetUrl ?? null,
+    },
+    results: {
+      initialSyncMs,
+      scheduledTxs,
+      achievedTxPerSec,
+      achievedRowsPerSec: achievedTxPerSec * ROWS_PER_TX,
+      writeErrors,
+      droppedOverload,
+      deliveredChangesPerSec: delivered / writeSeconds,
+      latencyMs: syncSummary,
+      e2eScheduledLatencyMs: e2eSummary,
+      pgWriteLatencyMs,
+      walLagMb: {
+        peak: walLagPeakMb,
+        end: timeline[timeline.length - 1]?.walLagMb ?? NaN,
+        growthMbPerMinSecondHalf: walLagGrowthMbPerMin,
+        retainedPeakMb,
+      },
+      rssMb: {
+        start: timeline[0]?.rssMb ?? NaN,
+        peak: rssPeakMb,
+        end: finalRssMb,
+        growthMbPerMinSecondHalf: rssGrowthMbPerMin,
+        anonEnd: timeline[timeline.length - 1]?.anonRssMb ?? NaN,
+        anonGrowthMbPerMinSecondHalf: anonGrowthMbPerMin,
+      },
+      converged,
+      convergeMs,
+      notConvergedClients: notConverged.length,
+      totalRequests: agg.totalRequests,
+      cacheStatus: agg.cacheStatus,
+      anomalies: agg.anomalies,
+      sloFailures,
+    },
+    timeline,
+  };
 }
 
-// --- report ---------------------------------------------------------------------------------
-const anomalies = followers.reduce(
-  (acc, f) => {
-    acc.duplicateInserts += f.stats.duplicateInserts;
-    acc.orphanChanges += f.stats.orphanChanges;
-    acc.mustRefetch += f.stats.mustRefetch;
-    acc.networkErrors += f.stats.networkErrors;
-    for (const [k, v] of Object.entries(f.stats.httpErrors)) acc.httpErrors[k] = (acc.httpErrors[k] ?? 0) + v;
-    return acc;
-  },
-  { duplicateInserts: 0, orphanChanges: 0, mustRefetch: 0, networkErrors: 0, httpErrors: {} as Record<string, number> }
-);
-const secondHalfPts = timeline.filter((p) => p.t >= (DURATION_S * 1000) / 2);
-const secondHalf = secondHalfPts.map((p) => ({ t: p.t, v: p.rssMb }));
-const secondHalfAnon = secondHalfPts.map((p) => ({ t: p.t, v: p.anonRssMb }));
-const anonAvailable = secondHalfAnon.every((p) => Number.isFinite(p.v));
-const report = {
-  version: 1,
-  createdAt: new Date().toISOString(),
-  env: envFingerprint(srcDir, pgv),
-  config: { shapes: SHAPES, clients: CLIENTS, rate: RATE, rowsPerTx: ROWS_PER_TX, seedRows: SEED_ROWS, durationS: DURATION_S },
-  results: {
-    initialSyncMs,
-    achievedTxPerSec: committed / writeSeconds,
-    writeErrors,
-    deliveredChangesPerSec: delivered / writeSeconds,
-    latencyMs: {
-      p50: percentile(latencies, 50),
-      p95: percentile(latencies, 95),
-      p99: percentile(latencies, 99),
-      max: latencies.reduce((m, x) => Math.max(m, x), 0),
-      samples: latencies.length,
-    },
-    rssMb: {
-      start: timeline[0]?.rssMb ?? NaN,
-      peak: timeline.reduce((m, p) => Math.max(m, p.rssMb), 0),
-      end: finalRssMb,
-      growthMbPerMinSecondHalf: slopePerMin(secondHalf),
-      /** anonymous memory only (Linux); excludes SQLite mmap, so this is the leak signal */
-      anonEnd: timeline[timeline.length - 1]?.anonRssMb ?? NaN,
-      anonGrowthMbPerMinSecondHalf: anonAvailable ? slopePerMin(secondHalfAnon) : NaN,
-    },
-    converged,
-    convergeMs,
-    notConvergedClients: notConverged.length,
-    anomalies,
-  },
-  timeline,
-};
-
-const r = report.results;
-console.log(
-  [
-    `## Load test: ${SHAPES} shapes, ${CLIENTS} clients, ${RATE} tx/s × ${ROWS_PER_TX} rows, ${DURATION_S}s`,
+export function formatLoadMarkdown(report: LoadReport): string {
+  const c = report.config;
+  const r = report.results;
+  const fmtN = (n: number, digits = 1) => (Number.isFinite(n) ? n.toFixed(digits) : "n/a");
+  const lines = [
+    `## Load test (${report.label}): ${c.shapes} shapes, ${c.clients} clients (${c.transport}), ${c.rate} tx/s × ${c.rowsPerTx} rows, ${c.durationS}s`,
     "",
     `| metric | value |`,
     `| --- | ---: |`,
     `| initial sync of all clients | ${r.initialSyncMs.toFixed(0)} ms |`,
-    `| achieved write rate | ${r.achievedTxPerSec.toFixed(1)} tx/s (${r.writeErrors} errors) |`,
+    `| achieved write rate | ${r.achievedTxPerSec.toFixed(1)} tx/s (${r.achievedRowsPerSec.toFixed(0)} rows/s, ${r.writeErrors} errs, ${r.droppedOverload} dropped) |`,
     `| delivered changes | ${r.deliveredChangesPerSec.toFixed(0)} /s |`,
-    `| latency p50 / p95 / p99 / max | ${r.latencyMs.p50} / ${r.latencyMs.p95} / ${r.latencyMs.p99} / ${r.latencyMs.max} ms |`,
-    `| server RSS start / peak / end | ${r.rssMb.start.toFixed(0)} / ${r.rssMb.peak.toFixed(0)} / ${r.rssMb.end.toFixed(0)} MB |`,
-    `| RSS growth, 2nd half (total / anon) | ${r.rssMb.growthMbPerMinSecondHalf.toFixed(2)} / ${r.rssMb.anonGrowthMbPerMinSecondHalf.toFixed(2)} MB/min |`,
+    `| sync latency (commit→client) p50 / p95 / p99 / max | ${fmtN(r.latencyMs.p50, 0)} / ${fmtN(r.latencyMs.p95, 0)} / ${fmtN(r.latencyMs.p99, 0)} / ${fmtN(r.latencyMs.max, 0)} ms |`,
+    `| E2E latency (scheduled→client) p50 / p95 / p99 | ${fmtN(r.e2eScheduledLatencyMs.p50, 0)} / ${fmtN(r.e2eScheduledLatencyMs.p95, 0)} / ${fmtN(r.e2eScheduledLatencyMs.p99, 0)} ms |`,
+    `| Postgres write latency p50 / p99 | ${fmtN(r.pgWriteLatencyMs.p50, 0)} / ${fmtN(r.pgWriteLatencyMs.p99, 0)} ms |`,
+    `| Postgres WAL lag peak / end / 2nd-half slope | ${fmtN(r.walLagMb.peak)} / ${fmtN(r.walLagMb.end)} MB (${fmtN(r.walLagMb.growthMbPerMinSecondHalf, 2)} MB/min) |`,
+    `| server RSS start / peak / end | ${fmtN(r.rssMb.start, 0)} / ${fmtN(r.rssMb.peak, 0)} / ${fmtN(r.rssMb.end, 0)} MB |`,
+    `| RSS growth, 2nd half (total / anon) | ${fmtN(r.rssMb.growthMbPerMinSecondHalf, 2)} / ${fmtN(r.rssMb.anonGrowthMbPerMinSecondHalf, 2)} MB/min |`,
     `| converged | ${r.converged ? `yes, ${r.convergeMs.toFixed(0)} ms after writes stopped` : `NO (${r.notConvergedClients} clients)`} |`,
-    `| anomalies | dup=${r.anomalies.duplicateInserts} orphan=${r.anomalies.orphanChanges} refetch=${r.anomalies.mustRefetch} net=${r.anomalies.networkErrors} http=${JSON.stringify(r.anomalies.httpErrors)} |`,
-  ].join("\n")
-);
-if (notConverged.length) console.log(`\nfirst divergent clients:\n${notConverged.slice(0, 3).map((x) => `client ${x.c}: ${x.diff}`).join("\n")}`);
-if (a.out) {
-  mkdirSync(path.dirname(path.resolve(a.out)), { recursive: true });
-  writeFileSync(a.out, JSON.stringify(report, null, 2));
+    `| anomalies | dup=${r.anomalies.duplicateInserts} orphan=${r.anomalies.orphanChanges} refetch=${r.anomalies.mustRefetch} silent=${r.anomalies.silentHandleChanges} net=${r.anomalies.networkErrors} http=${JSON.stringify(r.anomalies.httpErrors)} |`,
+  ];
+  if (Object.keys(r.cacheStatus).length > 0) {
+    lines.push(`| CDN cache headers | ${JSON.stringify(r.cacheStatus)} |`);
+  }
+  return lines.join("\n");
 }
 
-if (a.check) {
-  const failures: string[] = [];
-  // The workload itself must have happened, or "converged" proves nothing.
-  if (r.writeErrors > 0) failures.push(`${r.writeErrors} writer transactions failed`);
-  if (r.achievedTxPerSec < RATE * 0.5) failures.push(`writer reached only ${r.achievedTxPerSec.toFixed(1)} of ${RATE} tx/s`);
-  if (r.latencyMs.samples === 0 || !Number.isFinite(r.latencyMs.p99)) failures.push("no live changes were delivered to clients");
-  if (!r.converged) failures.push(`${r.notConvergedClients} clients did not converge`);
-  if (r.anomalies.duplicateInserts || r.anomalies.orphanChanges || r.anomalies.mustRefetch)
-    failures.push(`protocol anomalies ${JSON.stringify(r.anomalies)}`);
-  if (r.latencyMs.p99 > Number(a["max-p99-ms"])) failures.push(`p99 ${r.latencyMs.p99}ms > ${a["max-p99-ms"]}ms`);
-  // Judge leaks on anonymous memory where available: total RSS also counts SQLite's mmap of a
-  // database file that legitimately grows with the shape logs.
-  const growth = Number.isFinite(r.rssMb.anonGrowthMbPerMinSecondHalf)
-    ? r.rssMb.anonGrowthMbPerMinSecondHalf
-    : r.rssMb.growthMbPerMinSecondHalf;
-  if (DURATION_S >= 120 && growth > Number(a["max-rss-growth-mb-per-min"]))
-    failures.push(`memory growing ${growth.toFixed(1)} MB/min in the second half (leak?)`);
-  if (failures.length) {
-    console.error(`\nLOAD CHECK FAILED:\n- ${failures.join("\n- ")}`);
-    process.exit(1);
+async function main(): Promise<void> {
+  const { values: a } = parseArgs({
+    options: {
+      shapes: { type: "string", default: "200" },
+      clients: { type: "string", default: "400" },
+      rate: { type: "string", default: "100" },
+      "rows-per-tx": { type: "string", default: "3" },
+      "seed-rows": { type: "string", default: "20000" },
+      duration: { type: "string", default: "60" },
+      transport: { type: "string", default: "h1" },
+      writers: { type: "string" },
+      src: { type: "string" },
+      "target-url": { type: "string" },
+      slot: { type: "string" },
+      header: { type: "string", multiple: true },
+      label: { type: "string" },
+      out: { type: "string" },
+      check: { type: "boolean", default: false },
+      "max-p99-ms": { type: "string", default: "2000" },
+      "max-wal-lag-mb": { type: "string", default: "64" },
+      "max-wal-lag-growth-mb-per-min": { type: "string", default: "5" },
+      "max-rss-mb": { type: "string" },
+      "max-rss-growth-mb-per-min": { type: "string", default: "10" },
+    },
+  });
+
+  const transport = a.transport as TransportMode;
+  if (transport !== "h1" && transport !== "h2" && transport !== "sse") {
+    throw new Error(`Unsupported --transport "${a.transport}" (expected h1, h2, or sse)`);
   }
-  console.error("\nload check passed");
+
+  const slo: SloThresholds | undefined = a.check
+    ? {
+        maxP99Ms: Number(a["max-p99-ms"]),
+        maxWalLagMb: Number(a["max-wal-lag-mb"]),
+        maxWalLagGrowthMbPerMin: Number(a["max-wal-lag-growth-mb-per-min"]),
+        maxRssMb: a["max-rss-mb"] ? Number(a["max-rss-mb"]) : undefined,
+        maxRssGrowthMbPerMin: Number(a["max-rss-growth-mb-per-min"]),
+        minAchievedRateRatio: 0.5,
+      }
+    : undefined;
+
+  const report = await runLoad({
+    shapes: Number(a.shapes),
+    clients: Number(a.clients),
+    rate: Number(a.rate),
+    rowsPerTx: Number(a["rows-per-tx"]),
+    seedRows: Number(a["seed-rows"]),
+    durationS: Number(a.duration),
+    transport,
+    writers: a.writers ? Number(a.writers) : undefined,
+    srcDir: a.src,
+    targetUrl: a["target-url"],
+    slotName: a.slot,
+    headers: parseHeaderList(a.header),
+    label: a.label,
+    slo,
+  });
+
+  console.log(formatLoadMarkdown(report));
+  if (a.out) {
+    mkdirSync(path.dirname(path.resolve(a.out)), { recursive: true });
+    writeFileSync(a.out, JSON.stringify(report, null, 2));
+  }
+
+  if (a.check) {
+    if (report.results.sloFailures.length > 0) {
+      console.error(`\nLOAD CHECK FAILED:\n- ${report.results.sloFailures.join("\n- ")}`);
+      process.exit(1);
+    }
+    console.error("\nload check passed");
+  }
+}
+
+const isEntrypoint =
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isEntrypoint) {
+  void main();
 }
