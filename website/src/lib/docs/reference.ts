@@ -1,0 +1,438 @@
+import type { DocGroup } from "./types";
+
+export const REFERENCE_GROUP: DocGroup = {
+  id: "reference",
+  code: "04",
+  title: "Reference",
+  pages: [
+    {
+      slug: "env-and-cli",
+      groupId: "reference",
+      title: "CLI Flags & Environment Variables",
+      shortTitle: "CLI & Env Vars",
+      description:
+        "Complete reference for electric-ts CLI flags and environment variables.",
+      blocks: [
+        {
+          type: "heading",
+          id: "cli-usage",
+          level: 2,
+          text: "CLI usage",
+        },
+        {
+          type: "code",
+          language: "bash",
+          filename: "terminal",
+          code: `electric-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]`,
+        },
+        {
+          type: "table",
+          headers: ["Flag", "Description"],
+          rows: [
+            [
+              "`--auth <file>`",
+              "Path to in-process auth/scoping module (auto-discovers `electric.auth.ts` if omitted).",
+            ],
+            [
+              "`--https`",
+              "Enable HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs (`localhost*.pem`).",
+            ],
+            [
+              "`--tls-cert <path>`",
+              "Explicit path to TLS certificate PEM file (must be paired with `--tls-key`).",
+            ],
+            [
+              "`--tls-key <path>`",
+              "Explicit path to TLS private key PEM file.",
+            ],
+            ["`--help`, `-h`", "Print CLI usage and environment variable summary."],
+          ],
+        },
+        {
+          type: "heading",
+          id: "environment-variables",
+          level: 2,
+          text: "Environment variables",
+        },
+        {
+          type: "paragraph",
+          text: "`electric-ts` automatically loads a `.env` file in the current working directory via `process.loadEnvFile()` if present.",
+        },
+        {
+          type: "table",
+          headers: ["Variable", "Default", "Description"],
+          rows: [
+            [
+              "`DATABASE_URL`",
+              "*(required)*",
+              "Direct PostgreSQL connection URL (`?sslmode=require` supported for Neon, Supabase, RDS).",
+            ],
+            [
+              "`ELECTRIC_AUTH`",
+              "`electric.auth.ts`",
+              "Path to auth/scoping module. Set `false`, `0`, or `none` to disable auto-discovery.",
+            ],
+            [
+              "`ELECTRIC_SECRET`",
+              "*(required if no auth file)*",
+              "Shared secret checked via `?secret=` or `Authorization: Bearer`. Also authorizes `DELETE /v1/shape`.",
+            ],
+            [
+              "`ELECTRIC_INSECURE`",
+              "`false`",
+              "Set `true` or `1` to disable authentication for local development.",
+            ],
+            [
+              "`ELECTRIC_CORS_ORIGIN`",
+              "`*`",
+              "Allowed browser origin(s), comma-separated. Explicit origins enable `Access-Control-Allow-Credentials: true`.",
+            ],
+            [
+              "`PORT` / `ELECTRIC_PORT`",
+              "`3000`",
+              "HTTP/HTTPS listen port (`ELECTRIC_PORT` takes precedence over `PORT`).",
+            ],
+            [
+              "`HOST`",
+              "`0.0.0.0`",
+              "Network interface to bind.",
+            ],
+            [
+              "`ELECTRIC_STORAGE_DIR`",
+              "`/data` or `./data`",
+              "Directory where `shapes.sqlite` is stored.",
+            ],
+            [
+              "`SQLITE_PATH`",
+              "*(unset)*",
+              "Explicit full path to the SQLite file (overrides `ELECTRIC_STORAGE_DIR`).",
+            ],
+            [
+              "`ELECTRIC_SQLITE_LOCK_TIMEOUT_MS`",
+              "`60000`",
+              "Time in ms to wait at startup for another process to release `shapes.sqlite`.",
+            ],
+            [
+              "`ELECTRIC_HTTPS`",
+              "`false`",
+              "Set `true` to enable HTTPS + ALPN HTTP/2 using auto-discovered `mkcert` certs.",
+            ],
+            [
+              "`ELECTRIC_TLS_CERT`",
+              "*(unset)*",
+              "Explicit path to TLS certificate PEM file.",
+            ],
+            [
+              "`ELECTRIC_TLS_KEY`",
+              "*(unset)*",
+              "Explicit path to TLS private key PEM file.",
+            ],
+            [
+              "`ELECTRIC_HTTP2`",
+              "`true`",
+              "Enable native HTTP/2 (`h2` + `h2c`). Set `false` for HTTP/1.1-only.",
+            ],
+            [
+              "`ELECTRIC_REPLICATION_STREAM_ID`",
+              "`default`",
+              "Suffix used to derive default slot and publication names.",
+            ],
+            [
+              "`ELECTRIC_REPLICATION_SLOT`",
+              "`electric_ts_slot_<id>`",
+              "PostgreSQL logical replication slot name.",
+            ],
+            [
+              "`ELECTRIC_PUBLICATION_NAME`",
+              "`electric_ts_publication_<id>`",
+              "PostgreSQL publication name.",
+            ],
+            [
+              "`ELECTRIC_SHUTDOWN_TIMEOUT_MS`",
+              "`20000`",
+              "Maximum ms to wait for graceful shutdown on `SIGTERM`/`SIGINT` before forcing exit.",
+            ],
+          ],
+        },
+      ],
+    },
+    {
+      slug: "http-api",
+      groupId: "reference",
+      title: "HTTP API",
+      shortTitle: "HTTP API",
+      description:
+        "Endpoints, query parameters, response headers, and status codes served by electric-ts.",
+      blocks: [
+        {
+          type: "heading",
+          id: "live-query-endpoint",
+          level: 2,
+          text: "GET / POST /v1/query",
+        },
+        {
+          type: "paragraph",
+          text: "Streams the initial snapshot and incremental live diffs for an arbitrary SQL `SELECT` query (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXISTS`). Wire-compatible with Electric's ShapeLog HTTP protocol so TanStack DB (`@tanstack/electric-db-collection`) and `electric-ts/client` work directly.",
+        },
+        {
+          type: "table",
+          headers: ["Parameter (Query or JSON body)", "Required", "Description"],
+          rows: [
+            [
+              "`sql`",
+              "Yes (unless `name` is used)",
+              "SQL `SELECT` statement to maintain incrementally.",
+            ],
+            [
+              "`name`",
+              "No",
+              "Named query identifier resolved by your `query` hook in `electric.auth.ts`.",
+            ],
+            [
+              "`offset`",
+              "Yes",
+              "`-1` for initial snapshot, or the last `electric-offset` value returned by the server.",
+            ],
+            [
+              "`handle`",
+              "After first response",
+              "Query handle from the `electric-handle` response header.",
+            ],
+            [
+              "`params[1]` / `params`",
+              "No",
+              "Positional `$1..$N` parameter values.",
+            ],
+            [
+              "`live` / `live_sse`",
+              "No",
+              "Set `live=true` for long-polling or `live=true&live_sse=true` for Server-Sent Events.",
+            ],
+          ],
+        },
+        {
+          type: "heading",
+          id: "get-shape",
+          level: 2,
+          text: "GET /v1/shape",
+        },
+        {
+          type: "paragraph",
+          text: "Streams the initial snapshot and live change log for a PostgreSQL shape. Compatible with ElectricSQL v1 clients.",
+        },
+        {
+          type: "table",
+          headers: ["Query Parameter", "Required", "Description"],
+          rows: [
+            ["`table`", "Yes", "Table name (`todos` or `schema.table`)."],
+            [
+              "`offset`",
+              "Yes",
+              "`-1` for initial snapshot, or the last `electric-offset` value returned by the server (e.g. `0_0`).",
+            ],
+            [
+              "`handle`",
+              "After first response",
+              "Shape handle from the `electric-handle` response header.",
+            ],
+            [
+              "`where`",
+              "No",
+              "SQL `WHERE` predicate (supports positional `$1..$n` params and `IN (SELECT ...)` subqueries).",
+            ],
+            [
+              "`params[1]`, `params[2]`, ...",
+              "No",
+              "Positional parameter values for `where`.",
+            ],
+            [
+              "`columns`",
+              "No",
+              "Comma-separated list of columns to project.",
+            ],
+            [
+              "`live`",
+              "No",
+              "Set `true` to long-poll for new changes once up to date.",
+            ],
+            [
+              "`live_sse`",
+              "No",
+              "Set `true` (with `live=true`) to stream updates over Server-Sent Events (`text/event-stream`).",
+            ],
+            [
+              "`replica`",
+              "No",
+              "`default` (primary keys + changed columns) or `full` (full row on updates/deletes).",
+            ],
+            [
+              "`subset__*`",
+              "No",
+              "One-off filtered/ordered subset snapshot params (`subset__where`, `subset__order_by`, `subset__limit`, `subset__offset`, `subset__params[...]`).",
+            ],
+          ],
+        },
+        {
+          type: "heading",
+          id: "response-headers",
+          level: 3,
+          text: "Key response headers",
+        },
+        {
+          type: "table",
+          headers: ["Header", "Description"],
+          rows: [
+            ["`electric-handle`", "Unique server handle for the shape instance."],
+            [
+              "`electric-offset`",
+              "Log offset of the last message in this response (`<tx>_<op>`).",
+            ],
+            [
+              "`electric-schema`",
+              "JSON schema map of synced columns and Postgres types.",
+            ],
+            [
+              "`electric-up-to-date`",
+              "Present when the client has caught up to the live log (omitted on `offset=-1` initial snapshot responses).",
+            ],
+            [
+              "`electric-cursor`",
+              "Cache-busting cursor for long-poll requests.",
+            ],
+          ],
+        },
+        {
+          type: "heading",
+          id: "status-codes",
+          level: 3,
+          text: "Common status codes",
+        },
+        {
+          type: "list",
+          items: [
+            "`200 OK` — Snapshot or change log batch (JSON array or SSE stream).",
+            "`204 No Content` — Long-poll timed out with no new changes.",
+            "`400 Bad Request` — Invalid query parameter, SQL syntax error, or unknown table/column.",
+            "`401 Unauthorized` / `403 Forbidden` — Rejected by `ELECTRIC_SECRET` or `electric.auth.ts`.",
+            "`409 Conflict` — Shape handle rotated or reset (`must-refetch`); `@electric-sql/client` automatically clears local state and resyncs.",
+            "`503 Service Unavailable` — Server is shutting down / draining.",
+          ],
+        },
+        {
+          type: "heading",
+          id: "delete-shape",
+          level: 2,
+          text: "DELETE /v1/shape",
+        },
+        {
+          type: "paragraph",
+          text: "Deletes a shape and its stored SQLite log by `handle` or `(table, where, params)`. Requires `ELECTRIC_SECRET` or explicit approval from `onDelete` in `electric.auth.ts`.",
+        },
+        {
+          type: "heading",
+          id: "get-health",
+          level: 2,
+          text: "GET /v1/health",
+        },
+        {
+          type: "paragraph",
+          text: "Health check endpoint for load balancers and orchestrators. Returns `200` with `{\"status\":\"active\"}` when ready, or `503` while starting/draining.",
+        },
+        {
+          type: "code",
+          language: "json",
+          filename: "GET /v1/health",
+          code: `{
+  "status": "active"
+}`,
+        },
+      ],
+    },
+    {
+      slug: "programmatic-api",
+      groupId: "reference",
+      title: "Programmatic API",
+      shortTitle: "Programmatic API",
+      description:
+        "Embed electric-ts directly in a custom Node.js 24+ or Bun server using startElectricServer and defineAuth.",
+      blocks: [
+        {
+          type: "paragraph",
+          text: "Instead of running the CLI, you can import `startElectricServer` and `defineAuth` directly from `electric-ts` to embed the sync engine inside your own Node 24+ or Bun process.",
+        },
+        {
+          type: "heading",
+          id: "start-electric-server",
+          level: 2,
+          text: "startElectricServer(config)",
+        },
+        {
+          type: "code",
+          language: "ts",
+          filename: "server.ts",
+          code: `import { startElectricServer, defineAuth } from "electric-ts";
+
+const auth = defineAuth({
+  async authenticate(request) {
+    const user = await verifySession(request);
+    return user ? { id: user.id } : null;
+  },
+  tables: {
+    todos: {
+      where: (u) => ({ user_id: u.id }),
+      columns: ["id", "title", "done"],
+    },
+  },
+});
+
+const server = await startElectricServer({
+  port: 3000,
+  hostname: "0.0.0.0",
+  http2: true,
+  databaseUrl: process.env.DATABASE_URL!,
+  sqlitePath: "./data/shapes.sqlite",
+  corsOrigin: ["https://app.example.com", "http://localhost:3000"],
+  auth,
+  createSlotIfMissing: true,
+  onShapeError(handle, error) {
+    console.error("Isolated shape error:", handle, error.message);
+  },
+});
+
+console.log("Listening at", server.url);
+
+process.on("SIGTERM", async () => {
+  await server.stop();
+  process.exit(0);
+});`,
+        },
+        {
+          type: "heading",
+          id: "server-config-options",
+          level: 2,
+          text: "Key ElectricServerConfig options",
+        },
+        {
+          type: "table",
+          headers: ["Option", "Default", "Description"],
+          rows: [
+            ["`port`", "`3000`", "TCP listen port (`0` for ephemeral port in tests)."],
+            ["`hostname`", "`0.0.0.0`", "Bind address."],
+            ["`http2`", "`true`", "Enable native HTTP/2 (`h2` over TLS, `h2c` cleartext)."],
+            ["`tls`", "`undefined`", "`{ cert, key }` buffers/strings to enable HTTPS + ALPN `h2`."],
+            ["`databaseUrl`", "*(required)*", "Direct PostgreSQL URL."],
+            ["`sqlitePath`", "In-memory if omitted", "Path to persistent `shapes.sqlite` file."],
+            ["`auth` / `authFile`", "`undefined`", "Inline `defineAuth(...)` object or path to auth module."],
+            ["`secret`", "`undefined`", "Shared secret for `?secret=` / `Bearer` and `DELETE`."],
+            ["`corsOrigin`", "`*`", "Allowed origin string or `string[]`."],
+            ["`useSnapshotWorkerPool`", "`true`", "Run initial Postgres snapshots on worker threads."],
+            ["`snapshotBatchSize`", "`2000`", "Rows per snapshot batch."],
+            ["`livePollTimeoutMs`", "`20000`", "Long-poll timeout before returning `204`."],
+            ["`sseHeartbeatIntervalMs`", "`15000`", "Interval for SSE `: keep-alive` comments."],
+            ["`drainTimeoutMs`", "`5000`", "Graceful HTTP drain window inside `server.stop()`."],
+          ],
+        },
+      ],
+    },
+  ],
+};

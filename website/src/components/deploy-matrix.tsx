@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { DitherCanvas } from "./dither-canvas";
 
 export function DeployMatrix() {
@@ -33,15 +34,18 @@ export function DeployMatrix() {
           <div className="grid grid-cols-2 gap-6 font-mono text-xs">
             <div className="space-y-2.5">
               <div className="text-white/60">SECTIONS</div>
-              <a href="#sync-flow" className="block hover:underline">
+              <Link href="/#sync-flow" className="block hover:underline">
                 How It Works
-              </a>
-              <a href="#setup" className="block hover:underline">
+              </Link>
+              <Link href="/#setup" className="block hover:underline">
                 1-2-3 Setup
-              </a>
-              <a href="#capabilities" className="block hover:underline">
+              </Link>
+              <Link href="/#capabilities" className="block hover:underline">
                 Capabilities
-              </a>
+              </Link>
+              <Link href="/docs" className="block hover:underline">
+                Docs
+              </Link>
             </div>
             <div className="space-y-2.5">
               <div className="text-white/60">LINKS</div>
