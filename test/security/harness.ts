@@ -17,6 +17,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { PostgresWireClient } from "../../src/pg/wire.ts";
 import { LIVE_PG_URL } from "../live-pg.ts";
@@ -217,6 +218,29 @@ function directorySizeBytes(dir: string): number {
   return total;
 }
 
+/** `/v1/health` over TLS and HTTP/1.1, accepting any certificate: this asks "is it up", not "is it trusted". */
+function tlsHealth(port: number, timeoutMs: number): Promise<{ ok: boolean; ms: number }> {
+  return new Promise((resolve) => {
+    const startedAt = performance.now();
+    let received = "";
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      resolve({ ok: /^HTTP\/1\.1 200 /.test(received), ms: performance.now() - startedAt });
+    };
+    const sock = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] }, () => {
+      sock.write(`GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+    });
+    const timer = setTimeout(finish, timeoutMs);
+    sock.on("data", (d: Buffer) => (received += d.toString("latin1")));
+    sock.on("close", finish);
+    sock.on("error", finish);
+  });
+}
+
 export interface TargetOptions {
   /** Server configuration, exactly as an operator would set it. */
   env: Record<string, string>;
@@ -230,6 +254,11 @@ export interface TargetOptions {
    * 0o755 for a directory an operator or a container volume created. Default: private.
    */
   storageDirMode?: number;
+  /**
+   * The environment makes the server listen with TLS (ELECTRIC_TLS_CERT and
+   * ELECTRIC_TLS_KEY, or ELECTRIC_HTTPS): ask for its health over TLS.
+   */
+  https?: boolean;
   /**
    * Start again as this server, which was ended with `end()`: same port, same storage
    * directory, same replication slot. This is a restart or a deploy, as clients see it.
@@ -273,6 +302,8 @@ export class TargetServer {
   readonly streamId: string;
   readonly slotName: string;
   readonly publicationName: string;
+  /** True when the server listens with TLS. */
+  readonly https: boolean;
   private readonly proc: ChildProcess;
   private output = "";
 
@@ -280,8 +311,10 @@ export class TargetServer {
     port: number,
     storageDir: string,
     streamId: string,
-    proc: ChildProcess
+    proc: ChildProcess,
+    https: boolean
   ) {
+    this.https = https;
     this.port = port;
     this.storageDir = storageDir;
     this.streamId = streamId;
@@ -324,7 +357,7 @@ export class TargetServer {
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const server = new TargetServer(port, storageDir, streamId, proc);
+    const server = new TargetServer(port, storageDir, streamId, proc, opts.https ?? opts.resume?.https ?? false);
     const startedAt = Date.now();
     const deadline = startedAt + (opts.startTimeoutMs ?? 30_000);
     for (;;) {
@@ -332,8 +365,8 @@ export class TargetServer {
         if (!opts.resume) fs.rmSync(storageDir, { recursive: true, force: true });
         throw new StartupFailure(server.logs(), proc.exitCode, Date.now() - startedAt);
       }
-      const health = await request(port, "/v1/health", { timeoutMs: 1_000 });
-      if (health.status === 200) return server;
+      const health = await server.health(1_000);
+      if (health.ok) return server;
       if (Date.now() > deadline) {
         await server.kill();
         throw new StartupTimeout(server.logs(), Date.now() - startedAt);
@@ -397,6 +430,7 @@ export class TargetServer {
 
   /** One `/v1/health` round trip. `ok` is false on a timeout or a non-200 answer. */
   async health(timeoutMs = 2_000): Promise<{ ok: boolean; ms: number }> {
+    if (this.https) return tlsHealth(this.port, timeoutMs);
     const res = await request(this.port, "/v1/health", { timeoutMs });
     return { ok: res.status === 200, ms: res.ms };
   }

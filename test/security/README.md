@@ -25,6 +25,7 @@ FUZZ_SEED=123 npm run test:security    # replay a fuzz failure
 | `tls.security.ts` | `sslmode` protects the connection to Postgres the way libpq does, and the server copes when the database goes away. | A stand-in for Postgres (`pg-tls-proxy.ts`) presents every kind of certificate, strips TLS, injects plaintext, swaps itself for an impostor, refuses, resets or freezes connections. It counts every session of the process, so one unencrypted connection among many fails the test. |
 | `browser.security.ts` | A web page on another origin cannot use a visitor's browser to read data. | Every route and kind of answer (data, refusals, validation errors, preflights, unknown paths) against 14 look-alike origins, with the default CORS setting, with `ELECTRIC_CORS_ORIGIN`, and with a policy file. Also: every body is declared as JSON, so markup reflected from a request cannot run. |
 | `disk.security.ts` | Another account on the same machine cannot read the data at rest. | Reads the storage directory after a sync: no credential is ever written, and the files must be private even in a directory the operator created. |
+| `listener.security.ts` | The server's own HTTPS port cannot be talked down to something weaker. | Handshakes with old protocol versions and with suites that have no encryption or no authentication, plain HTTP sent to the TLS port, the secret on HTTP/1.1 and HTTP/2, 1,000 connections that never start a handshake, and every wrong TLS setting, which must stop startup instead of falling back to plain HTTP. |
 
 ## How leaks are detected
 
@@ -67,7 +68,8 @@ mistakes answered with 5xx (#72), bearer-authorised responses marked publicly ca
 and `PGSSL*` (fixed by PR #69), a mistyped `sslmode` connecting in plaintext and ignored
 security options (#81), outages answered with 400 or 500 (#82), a frozen database never
 being noticed (#83), storage files readable by other local accounts and no `nosniff`
-header (#87), responses buffered whole for clients that do not read them (#89).
+header (#87), responses buffered whole for clients that do not read them (#89), a
+mistyped `ELECTRIC_HTTPS` starting the server without TLS (#93).
 
 When you fix one, delete the wrapper in the same pull request. When you find a new
 weakness, add the attack to `corpus.ts` (or a bomb to `resource.security.ts`) first, see
