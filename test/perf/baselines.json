@@ -290,6 +290,70 @@
     "unit": "statements",
     "kind": "exact"
   },
+  "subquery.bulk_flip.cpu_ms": {
+    "value": 402,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.bulk_flip.statements": {
+    "value": 175,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "25 shapes gain rows, 25 lose them"
+  },
+  "subquery.child_writes.cpu_ms_per_tx": {
+    "value": 0.513,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.child_writes.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "a child row is matched against the parents the server already knows"
+  },
+  "subquery.create.cpu_ms_per_shape": {
+    "value": 16.6,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.create.statements": {
+    "value": 726,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to create and snapshot 50 shapes with a subquery on a second table"
+  },
+  "subquery.move_in.cpu_ms_per_parent": {
+    "value": 1.61,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.move_in.statements": {
+    "value": 700,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "100 parents activated one by one, each in one shape"
+  },
+  "subquery.move_out.cpu_ms_per_parent": {
+    "value": 0.391,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "subquery.move_out.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "subquery.parent_other_column.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
   "sustained.cpu_ms_per_tx": {
     "value": 2.58,
     "unit": "ms",

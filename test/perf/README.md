@@ -37,6 +37,7 @@ client used for setup, so the gate survives internal rewrites.
 | `wal-retention.perf.ts` | What the replication slot makes Postgres keep, in bytes of WAL behind the slot's confirmed position: after a change to a synced table (confirmed at once), after 45 MB of WAL from a table nobody syncs while the synced table is idle (must be confirmed within one status report, also after a restart), and a 90 MB backlog written while the server was down (time until the next change arrives). |
 | `pg-connections.perf.ts` | How many connections the server holds to Postgres, counted by the proxy: 300 new shapes at once, 300 new live queries at once (clients told to retry do so), 300 clients waiting on long-polls and then all answered by one write. Never more than a handful (5 measured, limit 12), every client is served, and none is left open afterwards. |
 | `many-tables.perf.ts` | 150 tables on one server, and tables that come and go. The first shape on every table at once (statements per table no more than for one table alone, a handful of connections), one transaction across all tables reaching every client without a statement, a restart that does not depend on the number of tables. The publication follows the shapes: a table leaves it with its last shape (Postgres then sends nothing for it), comes back whole, and a table whose last shape is deleted while a new one is created keeps sending changes. |
+| `subquery.perf.ts` | Shapes that filter by a subquery on a second table (`parent IN (SELECT id FROM parents WHERE owner = 7 AND active)`), the one kind of shape whose upkeep reads from Postgres again. 2,000 parents, 50 owners, 50 shapes: what creating them costs, that writes to the children, parent changes no filter looks at and parents that stop matching cost Postgres nothing, that a parent that starts to match costs one read for the one shape it belongs to, and that one transaction changing every parent costs a read per shape, not per parent. Ends by comparing what a new client receives with Postgres. |
 | `scaling.perf.ts` | Ratios between two sizes of the same workload: rows in a first sync, length of the log behind a catch-up read, shapes that do not match a change, table size under a live query. No baseline needed. Also 1,000 shapes on one table (cost per shape stays flat, a restart costs the same 10 statements and no client starts over) and churn: 60,000 updates to the same 200 rows must not keep growing the disk or what a new client downloads (log compaction under load). |
 
 ## Baselines
@@ -96,7 +97,9 @@ arrives, so 300,000 rows that no shape wants cost about 250 MiB, 100,000 wanted 
 other requests for over a second, and a transaction that does not fit in memory ends the
 server again after every restart. `wal-retention.perf.ts` adds two for #100: the slot is
 confirmed only at commits that touch a synced table, so while those tables are idle
-Postgres keeps every byte of WAL the rest of the database writes.
+Postgres keeps every byte of WAL the rest of the database writes. `subquery.perf.ts` adds one for
+#138: every read for a parent that starts to match looks the table up in the catalog
+again, three of its seven statements.
 
 ## Adding a metric
 
