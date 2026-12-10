@@ -1,0 +1,87 @@
+# Performance gate
+
+Tests that fail a pull request when the server gets more expensive. They complement the
+benchmarks in `bench/`: a benchmark tells you how fast something is on one machine, the
+gate tells you that a cost went up, on any machine, with a number a reviewer can read.
+
+```sh
+npm run test:perf        # about 30 seconds, needs Postgres (see test/live-pg.ts)
+npm run perf:update      # accept the current costs: rewrites baselines.json (3 passes)
+PERF_STRICT=1 npm run test:perf   # known gaps fail instead of being reported as todo
+```
+
+Like the security suite, each file starts the real server (`src/cli.ts`) as a child
+process and drives it over HTTP. Nothing is imported from `src/` except the Postgres
+client used for setup, so the gate survives internal rewrites.
+
+## What is measured
+
+`PerfTarget.measure()` runs a workload against the server and reports what it cost:
+
+| Cost | How | Kind |
+| --- | --- | --- |
+| Statements sent to Postgres | A counting proxy (`pg-proxy.ts`) sits between the server and Postgres. | Exact. The same on every machine; any increase fails. |
+| CPU time of the server | `/proc/<pid>/stat`, all threads. Does not grow while the server waits. | Budget, after machine calibration. |
+| Memory | Resident set: peak during the workload and growth once it has gone quiet. | Budget. |
+| Disk | Growth of the storage directory. | Budget. |
+| Stall | Slowest `/v1/health` answer while the workload runs: how long everyone else waited. | Fixed limit. |
+
+| File | Covers |
+| --- | --- |
+| `shapes.perf.ts` | First sync of 20,000 rows, repeat sync, 50 filtered shapes, 2,000 transactions through the WAL, 200 live clients, 1,000 parked long-polls. |
+| `live-query.perf.ts` | `/v1/query`: first answer for a filter, a join and an aggregate, repeats, and keeping all three current through 1,000 changes. |
+| `scaling.perf.ts` | Ratios between two sizes of the same workload: rows in a first sync, length of the log behind a catch-up read, shapes that do not match a change, table size under a live query. No baseline needed. |
+
+## Baselines
+
+`baselines.json` stores the accepted value of every metric. `gate()` compares a fresh
+measurement with it:
+
+- **exact** metrics fail on any increase. A decrease passes and prints a reminder to
+  lock it in.
+- **budget** metrics fail when they exceed the baseline by more than their tolerance
+  (100% for CPU: the gate catches a cost that doubled, not one that moved 10%; use
+  `npm run bench:ab` for small differences).
+
+When a change makes something more expensive on purpose, run `npm run perf:update` and
+commit `baselines.json`. The diff shows exactly which costs moved, which is the point:
+the cost is accepted by a person in review, not by accident.
+
+## Comparing times between machines
+
+A laptop, the CI runner and a cloud container do not agree on what a millisecond buys.
+`calibrate()` runs a fixed piece of work (`calibrate.ts`: JSON, maps, SQLite inserts)
+and compares its CPU time with the reference stored under `_calibration`. Every time
+metric is scaled by that ratio before it is compared, so a machine half as fast reports
+the same numbers. All times in `baselines.json` are milliseconds on the reference
+machine.
+
+This removes most of the difference between machines, not all of it, which is why time
+budgets are wide and the hard gates are the counts and the scaling ratios.
+
+## Known gaps
+
+A cost that is known to be too high is wrapped in `knownGap("reason")`, as in the
+security suite: it runs on every build, is reported as `todo`, and `PERF_STRICT=1` makes
+it fail. Today these are the three stall checks: a burst of writes, a 20,000-row first
+sync and live-query upkeep each hold the event loop long enough that other requests
+wait several hundred milliseconds (#79).
+
+## Adding a metric
+
+```ts
+const { cost } = await target.measure(() => doTheWorkload());
+gate(t, "area.workload.statements", cost.statements, { unit: "statements", kind: "exact" });
+gate(t, "area.workload.cpu_ms_per_1k_rows", (cost.cpuMs / rows) * 1000, { unit: "ms", kind: "budget", tolerance: 1, machine: true });
+```
+
+Keep the workload large enough to use at least 200 ms of server CPU (the clock ticks
+every 10 ms), then run `npm run perf:update`.
+
+## Environment
+
+| Variable | Effect |
+| --- | --- |
+| `PERF_UPDATE=1` | Store this run's values as the baselines. `min` keeps the lower of stored and measured. |
+| `PERF_STRICT=1` | Known gaps fail. |
+| `PERF_REPORT=file` | Append a Markdown table of every metric (CI job summary). |

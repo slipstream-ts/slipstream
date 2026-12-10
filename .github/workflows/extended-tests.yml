@@ -5,8 +5,9 @@ name: Extended tests & benchmarks
 # fork PRs are additionally excluded via job-level `if` guards below).
 # The fast suites (typecheck, npm test, bun test) live in ci.yml.
 #
-# - pull_request: quick fuzz + fault suites, the black-box security suite, and an A/B
-#   benchmark of the PR against its base (posted to the job summary; informational, never blocks).
+# - pull_request: quick fuzz + fault suites, the black-box security suite, the performance
+#   gate (stored baselines; blocks), and an A/B benchmark of the PR against its base
+#   (posted to the job summary; informational, never blocks).
 # - nightly (schedule): 20x fuzz, 12-round fault injection, security suite with 20x fuzz,
 #   full benchmark, 30-minute soak.
 # - workflow_dispatch: run any of the above by hand, e.g. a 2-hour soak.
@@ -106,6 +107,40 @@ jobs:
         run: |
           if [ "$NIGHTLY" = "true" ]; then export SECURITY_FUZZ_SCALE=20; fi
           SECURITY_REPORT="$GITHUB_STEP_SUMMARY" npm run test:security
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
+
+  perf-gate:
+    name: Performance gate (stored baselines)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: jog
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+
+      # Fails when a cost went up against test/perf/baselines.json: statements sent to
+      # Postgres (exact), CPU, memory and disk (budgets), and scaling ratios. Unlike the
+      # A/B benchmark below, this one blocks. See test/perf/README.md.
+      - name: Performance gate
+        run: PERF_REPORT="$GITHUB_STEP_SUMMARY" npm run test:perf
 
       - name: Stop Postgres
         if: always()

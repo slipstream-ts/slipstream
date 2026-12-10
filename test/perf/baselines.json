@@ -1,0 +1,178 @@
+{
+  "_calibration": {
+    "value": 139,
+    "unit": "ms",
+    "kind": "budget",
+    "note": "CPU time of test/perf/calibrate.ts on the machine that recorded these baselines; times below are in that machine's milliseconds"
+  },
+  "live.fanout.cpu_ms_per_1k_deliveries": {
+    "value": 18.5,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "live.fanout.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "live.parked.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "query.aggregate.first.cpu_ms": {
+    "value": 139,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "query.aggregate.first.peak_rss_mb": {
+    "value": 8.69,
+    "unit": "MB",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "query.aggregate.first.statements": {
+    "value": 12,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "query.filter.first.cpu_ms": {
+    "value": 151,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "query.filter.first.peak_rss_mb": {
+    "value": 37.1,
+    "unit": "MB",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "query.filter.first.statements": {
+    "value": 21,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "query.join.first.cpu_ms": {
+    "value": 463,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "query.join.first.peak_rss_mb": {
+    "value": 26.9,
+    "unit": "MB",
+    "kind": "budget",
+    "tolerance": 2
+  },
+  "query.join.first.statements": {
+    "value": 31,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "query.live.cpu_ms_per_1k_changes": {
+    "value": 426,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1.5,
+    "note": "one inserted row, three live queries"
+  },
+  "query.live.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "incremental maintenance must not go back to Postgres"
+  },
+  "query.repeat.cpu_ms_per_round": {
+    "value": 13.6,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "all three queries read once from offset -1"
+  },
+  "query.repeat.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "shape.filtered.cpu_ms_per_shape": {
+    "value": 12.2,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "shape.filtered.rss_kb_per_shape": {
+    "value": 172,
+    "unit": "kB",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "shape.filtered.statements_per_shape": {
+    "value": 7,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "a second shape on a known table must not repeat publication setup"
+  },
+  "shape.first_sync.cpu_ms_per_1k_rows": {
+    "value": 21.7,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "shape.first_sync.disk_bytes_per_row": {
+    "value": 1576,
+    "unit": "bytes",
+    "kind": "budget",
+    "tolerance": 0.15
+  },
+  "shape.first_sync.peak_rss_mb": {
+    "value": 86.8,
+    "unit": "MB",
+    "kind": "budget",
+    "tolerance": 0.6
+  },
+  "shape.first_sync.response_bytes_per_row": {
+    "value": 303,
+    "unit": "bytes",
+    "kind": "budget",
+    "tolerance": 0.05
+  },
+  "shape.first_sync.statements": {
+    "value": 31,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to create one shape and snapshot it"
+  },
+  "shape.repeat_sync.cpu_ms_per_1k_rows": {
+    "value": 3.6,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "shape.repeat_sync.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact"
+  },
+  "wal.ingest.cpu_ms_per_1k_changes": {
+    "value": 88.1,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "wal.ingest.disk_bytes_per_change": {
+    "value": 1888,
+    "unit": "bytes",
+    "kind": "budget",
+    "tolerance": 0.3,
+    "note": "each change is stored for the unfiltered shape and for one tenant shape"
+  },
+  "wal.ingest.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "changes arrive on the replication stream; ingest must not query"
+  }
+}

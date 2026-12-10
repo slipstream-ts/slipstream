@@ -305,6 +305,24 @@ export class TargetServer {
     return this.proc.exitCode === null && this.proc.signalCode === null;
   }
 
+  /**
+   * CPU time the server process has used so far, all threads, in milliseconds
+   * (0 when it cannot be read). Unlike wall time it does not grow while the process waits.
+   */
+  cpuMs(): number {
+    const pid = this.proc.pid;
+    if (!pid || !this.alive()) return 0;
+    try {
+      // Fields 14 and 15 of /proc/<pid>/stat, counted after the parenthesised command name.
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      const ticks = Number(fields[11]) + Number(fields[12]);
+      return (ticks * 1000) / 100;
+    } catch {
+      return 0;
+    }
+  }
+
   /** Resident memory of the server process in MiB (0 when it cannot be read). */
   rssMb(): number {
     const pid = this.proc.pid;
