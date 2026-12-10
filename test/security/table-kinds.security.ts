@@ -1,5 +1,5 @@
 /**
- * Tables of every kind: what a shape on them holds, and what it does to the application.
+ * Tables of every kind: what a shape or live query on them holds, and what it does to the application.
  *
  * A database is more than plain tables with an `id`. This file points shapes at the
  * other kinds (partitioned tables and their partitions, inherited tables, generated
@@ -33,6 +33,8 @@ const ISSUE_WRITES = "(#110)";
 const ISSUE_PARTITIONS = "(#111)";
 /** Generated columns, inherited columns, rows without a key, 500 for what cannot be published. */
 const ISSUE_KINDS = "(#112)";
+/** A live query on a partitioned table or an inheritance parent never sees a change in the child tables. */
+const ISSUE_LIVE = "(#118)";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -47,7 +49,22 @@ interface Shape {
   params: Record<string, string>;
   /** What the shape should hold, as SQL. */
   truth: string;
+  /** `/v1/query` for a live query; a shape otherwise. */
+  route?: "/v1/query";
+  /** Known to be wrong at every step after the first answer, and why. */
+  gap?: string;
+  /** The known gap also covers the first answer. */
+  gapFromStart?: boolean;
 }
+
+/** A live query as one more client of a scenario: the query is its own truth. */
+function live(label: string, sql: string, gap?: string, gapFromStart = false): Shape {
+  return { label, params: { sql }, truth: sql, route: "/v1/query", ...(gap ? { gap, gapFromStart } : {}) };
+}
+
+const LIVE_PARTITIONS = `a live query on a partitioned table never changes after its first answer ${ISSUE_LIVE}`;
+const LIVE_CHILDREN = `a live query on a parent does not see changes in the tables that inherit from it ${ISSUE_LIVE}`;
+const LIVE_CASE = `a live query on a table with columns that differ only by case is refused as ambiguous ${ISSUE_LIVE}`;
 
 interface Step {
   label: string;
@@ -86,6 +103,9 @@ const SCENARIOS: Scenario[] = [
       { label: "the parent", params: { table: `${T}_part` }, truth: `SELECT * FROM ${T}_part` },
       { label: "one partition", params: { table: `${T}_part_eu` }, truth: `SELECT * FROM ${T}_part_eu` },
       { label: "the parent, filtered", params: { table: `${T}_part`, where: `val <> 'zzz'` }, truth: `SELECT * FROM ${T}_part WHERE val <> 'zzz'` },
+      live("a live query on the parent", `SELECT id, region, val FROM ${T}_part`, LIVE_PARTITIONS),
+      live("a live count per partition key", `SELECT region, count(*) AS n FROM ${T}_part GROUP BY region`, LIVE_PARTITIONS),
+      live("a live query on one partition", `SELECT id, region, val FROM ${T}_part_eu`),
     ],
     steps: [
       { label: "rows written through the parent and straight into a partition", sql: [`INSERT INTO ${T}_part VALUES (3,'eu','c')`, `INSERT INTO ${T}_part_us VALUES (4,'us','d')`] },
@@ -128,7 +148,10 @@ const SCENARIOS: Scenario[] = [
       `INSERT INTO ${T}_inh VALUES (1,'a')`,
       `INSERT INTO ${T}_inh_kid VALUES (2,'b','only the child has this column')`,
     ],
-    shapes: [{ label: "the parent", params: { table: `${T}_inh` }, truth: `SELECT * FROM ${T}_inh` }],
+    shapes: [
+      { label: "the parent", params: { table: `${T}_inh` }, truth: `SELECT * FROM ${T}_inh` },
+      live("a live query on the parent", `SELECT id, val FROM ${T}_inh`, LIVE_CHILDREN),
+    ],
     steps: [
       {
         label: "a row inserted into the child",
@@ -156,6 +179,8 @@ const SCENARIOS: Scenario[] = [
       { label: "every column", params: { table: `${T}_gen` }, truth: `SELECT * FROM ${T}_gen` },
       { label: "filtered on the generated column", params: { table: `${T}_gen`, where: `g > 30` }, truth: `SELECT * FROM ${T}_gen WHERE g > 30` },
       { label: "without the generated column", params: { table: `${T}_gen`, columns: `id,a` }, truth: `SELECT id, a FROM ${T}_gen` },
+      live("a live query with the generated column", `SELECT id, a, g FROM ${T}_gen`),
+      live("a live query filtered on the generated column", `SELECT id, a FROM ${T}_gen WHERE g > 30`),
     ],
     steps: [
       { label: "a row inserted", sql: [`INSERT INTO ${T}_gen VALUES (2, 20)`] },
@@ -178,7 +203,10 @@ const SCENARIOS: Scenario[] = [
     name: "a table without a key",
     mayRefuse: true,
     setup: [`CREATE TABLE ${T}_nokey (a int, b text)`, `INSERT INTO ${T}_nokey VALUES (1,'x'),(1,'x'),(2,'y')`],
-    shapes: [{ label: "every row", params: { table: `${T}_nokey` }, truth: `SELECT DISTINCT * FROM ${T}_nokey` }],
+    shapes: [
+      { label: "every row", params: { table: `${T}_nokey` }, truth: `SELECT DISTINCT * FROM ${T}_nokey` },
+      live("a live count of each row", `SELECT a, b, count(*) AS n FROM ${T}_nokey GROUP BY a, b`),
+    ],
     steps: [
       { label: "a second copy of a row inserted", sql: [`INSERT INTO ${T}_nokey VALUES (2,'y')`] },
       { label: "both copies updated", sql: [`UPDATE ${T}_nokey SET b = 'z' WHERE a = 2`] },
@@ -204,6 +232,9 @@ const SCENARIOS: Scenario[] = [
       { label: "the bare name", params: { table: `${T}_twin` }, truth: `SELECT * FROM public.${T}_twin` },
       { label: "public, spelled out", params: { table: `public.${T}_twin` }, truth: `SELECT * FROM public.${T}_twin` },
       { label: "the other schema", params: { table: `${T}_s2.${T}_twin` }, truth: `SELECT * FROM ${T}_s2.${T}_twin` },
+      live("a live query on the bare name", `SELECT id, val FROM ${T}_twin`),
+      live("a live query on the other schema", `SELECT id, val FROM ${T}_s2.${T}_twin`),
+      live("a live join of the two", `SELECT p.id, p.val AS here, o.val AS there FROM public.${T}_twin p JOIN ${T}_s2.${T}_twin o ON o.id = p.id`),
     ],
     steps: [
       { label: "a row inserted into each", sql: [`INSERT INTO public.${T}_twin VALUES (2,'public')`, `INSERT INTO ${T}_s2.${T}_twin VALUES (3,'other')`] },
@@ -228,6 +259,8 @@ const SCENARIOS: Scenario[] = [
         truth: `SELECT "Id","select","a b" FROM "${T} Mixed ""Q"" é" WHERE "select" <> 'no' AND "a b" IS NOT NULL`,
       },
       { label: "two columns that differ only by case", params: { table: `${T}_case`, where: `id = 'lower' OR "Id" > 1` }, truth: `SELECT * FROM ${T}_case WHERE id = 'lower' OR "Id" > 1` },
+      live("a live query with quoted names", `SELECT "Id", "select", "a b", "ü", "x""y" FROM "${T} Mixed ""Q"" é" WHERE "a b" IS NOT NULL`),
+      live("a live query on columns that differ only by case", `SELECT "Id", id FROM ${T}_case WHERE id = 'lower'`, LIVE_CASE, true),
     ],
     steps: [
       { label: "rows inserted", sql: [`INSERT INTO "${T} Mixed ""Q"" é" VALUES (2,'t','cd','v','z')`, `INSERT INTO ${T}_case VALUES (2,'x')`] },
@@ -247,6 +280,8 @@ const SCENARIOS: Scenario[] = [
     shapes: [
       { label: "a two-column key", params: { table: `${T}_key` }, truth: `SELECT * FROM ${T}_key` },
       { label: "a table the application gave another replica identity", params: { table: `${T}_uniq` }, truth: `SELECT * FROM ${T}_uniq` },
+      live("a live query on the two-column key", `SELECT a, b, val FROM ${T}_key`),
+      live("a live query on the table with another replica identity", `SELECT id, u, val FROM ${T}_uniq`),
     ],
     steps: [
       { label: "keys that would collide if they were joined carelessly", sql: [`INSERT INTO ${T}_key VALUES ('x', 11, 'k1'), ('x/1', 1, 'k2'), ('a', 14, 'k3'), ('a/1/4', 0, 'k4')`] },
@@ -325,7 +360,7 @@ describe("tables of every kind", { skip: !pgAvailable }, () => {
         for (const [i, shape] of scenario.shapes.entries()) {
           for (const [who, client] of [
             ["a client that followed", followers[i]!],
-            ["a new client", new ShapeMirror(() => server.port, shape.params)],
+            ["a new client", new ShapeMirror(() => server.port, shape.params, shape.route)],
           ] as const) {
             const key = `${step} | ${shape.label} | ${who}`;
             let verdict: Verdict;
@@ -365,7 +400,7 @@ describe("tables of every kind", { skip: !pgAvailable }, () => {
 
       before(async () => {
         for (const sql of scenario.setup) await admin.query(sql);
-        const followers = scenario.shapes.map((shape) => new ShapeMirror(() => server.port, shape.params));
+        const followers = scenario.shapes.map((shape) => new ShapeMirror(() => server.port, shape.params, shape.route));
         await compare(FIRST, followers, undefined);
         for (const step of scenario.steps) {
           let failed: string | undefined;
@@ -390,7 +425,11 @@ describe("tables of every kind", { skip: !pgAvailable }, () => {
 
       for (const step of [{ label: FIRST } as Step, ...scenario.steps]) {
         for (const shape of scenario.shapes) {
-          const gap = step.gap?.shapes.includes(shape.label) ? knownGap(step.gap.reason) : {};
+          const gap = step.gap?.shapes.includes(shape.label)
+            ? knownGap(step.gap.reason)
+            : shape.gap && (step.label !== FIRST || shape.gapFromStart)
+              ? knownGap(shape.gap)
+              : {};
           for (const who of ["a client that followed", "a new client"]) {
             it(`${step.label}: ${shape.label}, ${who}`, gap, () => {
               const verdict = verdicts.get(`${step.label} | ${shape.label} | ${who}`);
