@@ -43,6 +43,7 @@ import {
 } from "../where/subset.ts";
 import { ShapeValidationError, buildRowKey, computeShapeKey } from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
+import type { EvictionCandidate, ResourceGuardShapeTarget } from "./resource-guard.ts";
 import { ShapeInstance } from "./shape-instance.ts";
 import { compileSubqueryPlan } from "./subquery-tags.ts";
 
@@ -78,7 +79,7 @@ export interface ShapeManagerOptions {
   onShapeError?: (handle: string, error: Error) => void;
 }
 
-export class ShapeManager {
+export class ShapeManager implements ResourceGuardShapeTarget {
   private readonly store: ShapeLogStore;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
@@ -120,6 +121,8 @@ export class ShapeManager {
   private readonly inFlightWalBuffers = new Set<CommittedTransaction[]>();
   /** Entry count of each shape right after its last auto-compaction. */
   private readonly compactedEntryCounts = new WeakMap<ShapeInstance, number>();
+  /** O(1) LRU access tracker (oldest handle first via Map insertion order). */
+  private readonly lastAccessByHandle = new Map<string, number>();
 
   constructor(options: ShapeManagerOptions) {
     this.store = options.store;
@@ -866,14 +869,27 @@ export class ShapeManager {
     };
   }
 
+  private touchShapeAccess(handle: string, nowMs = Date.now()): void {
+    this.lastAccessByHandle.delete(handle);
+    this.lastAccessByHandle.set(handle, nowMs);
+  }
+
   getShapeByHandle(handle: string): ShapeInstance | undefined {
-    return this.byHandle.get(handle);
+    const inst = this.byHandle.get(handle);
+    if (inst && !inst.isInvalidated) {
+      this.touchShapeAccess(handle);
+    }
+    return inst;
   }
 
   getActiveShapeByDefinition(def: ShapeDefinition): ShapeInstance | undefined {
     const key = computeShapeKey(def);
     const inst = this.activeByShapeKey.get(key);
-    return inst && !inst.isInvalidated ? inst : undefined;
+    if (inst && !inst.isInvalidated) {
+      this.touchShapeAccess(inst.handle);
+      return inst;
+    }
+    return undefined;
   }
 
   /**
@@ -931,6 +947,7 @@ export class ShapeManager {
     const shapeKey = computeShapeKey(def);
     const existing = this.activeByShapeKey.get(shapeKey);
     if (existing && !existing.isInvalidated) {
+      this.touchShapeAccess(existing.handle);
       return existing;
     }
 
@@ -942,7 +959,9 @@ export class ShapeManager {
     const creationPromise = this.createShapeAcrossResets(shapeKey, def);
     this.inFlightByShapeKey.set(shapeKey, creationPromise);
     try {
-      return await creationPromise;
+      const created = await creationPromise;
+      this.touchShapeAccess(created.handle);
+      return created;
     } finally {
       this.inFlightByShapeKey.delete(shapeKey);
     }
@@ -1680,8 +1699,102 @@ export class ShapeManager {
 
     this.invalidateShapeInstance(instance, null);
     this.byHandle.delete(instance.handle);
+    this.lastAccessByHandle.delete(instance.handle);
     this.store.deleteShape(instance.handle);
     return true;
+  }
+
+  evictShapeByHandle(handle: string): boolean {
+    const inst = this.byHandle.get(handle);
+    if (!inst || inst.isInvalidated) return false;
+    const deps = this.dependentChildren.get(handle);
+    if (deps && deps.size > 0) return false;
+    return this.deleteShape({ handle });
+  }
+
+  listEvictionCandidates(options?: { idleOnly?: boolean }): EvictionCandidate[] {
+    const idleOnly = options?.idleOnly ?? false;
+    const out: EvictionCandidate[] = [];
+    // Ensure every active shape has an LRU timestamp (including rehydrated shapes)
+    for (const [handle, inst] of this.byHandle) {
+      if (!inst.isInvalidated && !this.lastAccessByHandle.has(handle)) {
+        this.lastAccessByHandle.set(handle, 0);
+      }
+    }
+    for (const [handle, lastAccessedAtMs] of this.lastAccessByHandle) {
+      const inst = this.byHandle.get(handle);
+      if (!inst || inst.isInvalidated) {
+        this.lastAccessByHandle.delete(handle);
+        continue;
+      }
+      const deps = this.dependentChildren.get(handle);
+      if (deps && deps.size > 0) continue;
+      if (idleOnly && inst.hasActiveWaiters) continue;
+      out.push({
+        kind: "shape",
+        handle,
+        lastAccessedAtMs,
+        hasActiveWaiters: inst.hasActiveWaiters,
+      });
+    }
+    return out;
+  }
+
+  evictStaleShapes(options: {
+    ttlMs?: number;
+    maxShapes?: number;
+    nowMs?: number;
+  }): number {
+    const nowMs = options.nowMs ?? Date.now();
+    let evicted = 0;
+
+    if (options.ttlMs !== undefined && options.ttlMs >= 0) {
+      const candidates = this.listEvictionCandidates({ idleOnly: true });
+      for (const c of candidates) {
+        if (nowMs - c.lastAccessedAtMs >= options.ttlMs) {
+          if (this.evictShapeByHandle(c.handle)) {
+            evicted++;
+          }
+        }
+      }
+    }
+
+    if (options.maxShapes !== undefined && options.maxShapes >= 0) {
+      let activeCount = this.activeByShapeKey.size;
+      if (activeCount > options.maxShapes) {
+        const candidates = this.listEvictionCandidates({ idleOnly: false });
+        candidates.sort((a, b) => {
+          if (a.hasActiveWaiters !== b.hasActiveWaiters) {
+            return a.hasActiveWaiters ? 1 : -1;
+          }
+          return a.lastAccessedAtMs - b.lastAccessedAtMs;
+        });
+        for (const c of candidates) {
+          if (activeCount <= options.maxShapes) break;
+          if (this.evictShapeByHandle(c.handle)) {
+            activeCount--;
+            evicted++;
+          }
+        }
+      }
+    }
+
+    return evicted;
+  }
+
+  compactAllShapes(options?: CompactionOptions): number {
+    let compacted = 0;
+    for (const shape of Array.from(this.activeByShapeKey.values())) {
+      if (!shape.isInvalidated && !shape.subqueryPlan) {
+        try {
+          const stats = shape.compact(options);
+          if (stats.removedEntries > 0) compacted++;
+        } catch (err) {
+          this.isolateShapeError(shape, err);
+        }
+      }
+    }
+    return compacted;
   }
 
   /**

@@ -27,6 +27,10 @@ import type {
   PublishedRelation,
 } from "../pg/publication-manager.ts";
 import type {
+  EvictionCandidate,
+  ResourceGuardQueryTarget,
+} from "../engine/resource-guard.ts";
+import type {
   CompactionOptions,
   CompactionStats,
   ShapeLogStore,
@@ -980,7 +984,7 @@ class LiveQuerySnapshotSupersededError extends Error {
   }
 }
 
-export class LiveQueryManager {
+export class LiveQueryManager implements ResourceGuardQueryTarget {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
   private readonly ownsIvmStore: boolean;
@@ -1159,6 +1163,21 @@ export class LiveQueryManager {
 
   public getIvmStore(): SqliteIvmStateStore {
     return this.ivmStore;
+  }
+
+  public getQueryByHandle(handle: string): LiveQueryInstance | undefined {
+    const inst = this.byHandle.get(handle);
+    return inst && !inst.isInvalidated() ? inst : undefined;
+  }
+
+  public hasActiveQuery(
+    sql: string,
+    params: readonly unknown[] = [],
+    defaultSchema = "public"
+  ): boolean {
+    const queryKey = computeLiveQueryKey(sql, params, defaultSchema);
+    const existing = this.byQueryKey.get(queryKey);
+    return Boolean(existing && !existing.isInvalidated());
   }
 
   public getPushdownPredicates(
@@ -1459,6 +1478,53 @@ export class LiveQueryManager {
       }
     }
     return totalRemoved;
+  }
+
+  public compactAllQueries(options?: CompactionOptions): number {
+    let compacted = 0;
+    for (const inst of this.byHandle.values()) {
+      if (inst.isInvalidated()) continue;
+      try {
+        const stats = inst.compact(options);
+        if (stats.removedEntries > 0) compacted++;
+      } catch (err) {
+        this.isolateQueryError(
+          inst,
+          err instanceof Error ? err : new Error(String(err))
+        );
+      }
+    }
+    return compacted;
+  }
+
+  public listEvictionCandidates(options?: {
+    idleOnly?: boolean;
+  }): EvictionCandidate[] {
+    const idleOnly = options?.idleOnly ?? false;
+    const out: EvictionCandidate[] = [];
+    for (const inst of this.byHandle.values()) {
+      if (inst.isInvalidated() || this.inflightWakes.has(inst.handle)) {
+        continue;
+      }
+      const busy = inst.hasActiveConsumers();
+      if (idleOnly && busy) continue;
+      out.push({
+        kind: "query",
+        handle: inst.handle,
+        lastAccessedAtMs: inst.getLastAccessedAtMs(),
+        hasActiveWaiters: busy,
+      });
+    }
+    return out;
+  }
+
+  public evictQueryByHandle(handle: string): boolean {
+    const inst = this.byHandle.get(handle);
+    if (!inst || inst.isInvalidated() || this.inflightWakes.has(handle)) {
+      return false;
+    }
+    this.hardEvictInstance(inst);
+    return true;
   }
 
   /**

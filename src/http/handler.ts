@@ -82,6 +82,8 @@ export interface ElectricHttpHandlerOptions {
   isDraining?: () => boolean;
   /** False before the initial replication slot check completes on boot, answering `/v1/shape` with 503 Retry-After: 1. */
   isReady?: () => boolean;
+  /** True under critical disk pressure, rejecting creation of brand-new shapes with 503 Retry-After: 5. */
+  isRejectingNewResources?: () => boolean;
   auth?: ElectricAuthConfig | NormalizedElectricAuth;
   corsOrigin?: string | readonly string[];
   authorizeRequest?: (
@@ -754,6 +756,16 @@ export function createElectricCoreHandler(
       if (existingActive) {
         shape = existingActive;
       } else {
+        if (options.isRejectingNewResources?.()) {
+          const plan = jsonErrorPlan(
+            "Server disk space is critically low, retry shortly",
+            503,
+            sendCacheHeaders
+          );
+          plan.headers["retry-after"] = "5";
+          plan.headers["cache-control"] = "no-store";
+          return plan;
+        }
         if (parsedReq.definition.where) {
           try {
             compileWhereClause(

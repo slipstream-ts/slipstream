@@ -19,6 +19,7 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { computeAdaptiveSqliteLimits } from "../engine/resource-guard.ts";
 import {
   MultiSet,
   type IStreamBuilder,
@@ -770,16 +771,40 @@ export class SqliteIvmStateStore {
   private lazyBatchBegun = false;
   private closed = false;
 
-  constructor(filename = ":memory:") {
+  constructor(
+    filename = ":memory:",
+    options: { cacheSizeMb?: number; mmapSizeMb?: number } = {}
+  ) {
     this.filename = filename;
     this.db = new DatabaseSync(filename);
+    const adaptiveLimits =
+      options.cacheSizeMb === undefined || options.mmapSizeMb === undefined
+        ? computeAdaptiveSqliteLimits()
+        : null;
+    const cacheKib = Math.max(
+      0,
+      Math.round((options.cacheSizeMb ?? adaptiveLimits!.cacheSizeMb) * 1024)
+    );
+    const mmapBytes = Math.max(
+      0,
+      Math.round(
+        (options.mmapSizeMb ?? adaptiveLimits!.mmapSizeMb) * 1024 * 1024
+      )
+    );
+    const onDisk = filename !== ":memory:" && filename !== "";
+    if (onDisk) {
+      this.db.exec(`
+        PRAGMA auto_vacuum = INCREMENTAL;
+        PRAGMA journal_size_limit = 67108864;
+      `);
+    }
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -65536;
-      PRAGMA mmap_size = 268435456;
+      PRAGMA cache_size = -${cacheKib};
+      PRAGMA mmap_size = ${mmapBytes};
       PRAGMA wal_autocheckpoint = 4000;
 
       CREATE TABLE IF NOT EXISTS ivm_query_state (
@@ -1101,9 +1126,42 @@ export class SqliteIvmStateStore {
     return this.closed;
   }
 
+  public reclaimDiskSpace(
+    options: {
+      maxPages?: number;
+      checkpointMode?: "PASSIVE" | "TRUNCATE";
+    } = {}
+  ): void {
+    if (this.closed || !this.isPersistentDisk()) return;
+    const maxPages =
+      options.maxPages !== undefined
+        ? Math.max(0, Math.floor(options.maxPages))
+        : 4096;
+    const checkpointMode = options.checkpointMode ?? "PASSIVE";
+    try {
+      if (maxPages > 0) {
+        this.db.exec(`PRAGMA incremental_vacuum(${maxPages});`);
+      } else {
+        this.db.exec(`PRAGMA incremental_vacuum;`);
+      }
+      this.db.exec(`PRAGMA wal_checkpoint(${checkpointMode});`);
+    } catch {
+      // Best-effort disk reclamation
+    }
+  }
+
   public close(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.isPersistentDisk()) {
+      try {
+        this.db.exec(
+          `PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);`
+        );
+      } catch {
+        // Ignore checkpoint error on close
+      }
+    }
     this.db.close();
   }
 
