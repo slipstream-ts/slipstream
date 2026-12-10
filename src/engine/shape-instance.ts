@@ -855,7 +855,12 @@ export class ShapeInstance {
         const oldKey = oldIdentity ? buildRowKey(rel, oldIdentity) : newKey;
 
         if (oldKey !== newKey) {
-          const priorOldRow = getEffectiveRow(oldKey);
+          // A move-in query whose snapshot saw this transaction already sent the row
+          // as it was after it, so skip each half the move-in covered (#151): a move-in
+          // can return the row under its new key before this WAL arrives.
+          const oldKeyCovered = this.isCoveredByMoveInSnapshot(oldKey, tx.xid);
+          const newKeyCovered = this.isCoveredByMoveInSnapshot(newKey, tx.xid);
+          const priorOldRow = oldKeyCovered ? null : getEffectiveRow(oldKey);
           if (priorOldRow !== null) {
             const delPos = opIdx++;
             const delOffset = formatOffset(txOffset, delPos);
@@ -869,7 +874,7 @@ export class ShapeInstance {
               headers: {
                 operation: "delete",
                 relation: [rel.schema, rel.table],
-                key_change_to: newKey,
+                ...(newKeyCovered ? {} : { key_change_to: newKey }),
                 txids: tx.xid ? [tx.xid] : [],
                 lsn: txOffset.toString(10),
                 op_position: delPos,
@@ -888,7 +893,10 @@ export class ShapeInstance {
             batchRowOverlay.set(oldKey, null);
             rowMutations.push({ kind: "delete", key: oldKey });
             this.onRowMembershipChange?.(oldKey, false, this);
+            this.evictMoveInTrackedKey(oldKey);
           }
+
+          if (newKeyCovered) continue;
 
           const fullMovedRow: RowData = {
             ...(priorOldRow ?? {}),

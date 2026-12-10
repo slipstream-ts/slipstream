@@ -378,3 +378,117 @@ describe("Subquery Async Move-In vs Concurrent Move-Out Revocation Race (#4861)"
     assert.equal(orgsProjectionScans, 0);
   });
 });
+
+describe("Primary key change already seen by a move-in query (#151)", () => {
+  const childRow = (id: string, roomId: string): RowData => ({ id, room_id: roomId, body: "hello" });
+
+  async function setup(initialMessages: RowData[]) {
+    const invitesRows: RowData[] = [{ id: "i_keep", room_id: "r_keep", active: "true" }];
+    const manager = new ShapeManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          if (def.table === "invites") {
+            return { relation: invitesRel, lsn: 100n, rows: [...invitesRows] };
+          }
+          return { relation: messagesRel, lsn: 100n, rows: [...initialMessages] };
+        },
+        async queryRows() {
+          // The move-in query runs after the next commit (xid 21) changed the message's
+          // primary key from m1 to m1001, so it already returns the row under m1001.
+          return {
+            relation: messagesRel,
+            lsn: 125n,
+            pgSnapshot: { xmin: 10n, xmax: 30n, xipList: [] },
+            rows: [childRow("m1001", "r_new")],
+          };
+        },
+      },
+    });
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "messages",
+      where: "room_id IN (SELECT room_id FROM invites WHERE active = true)",
+      replica: "full",
+    });
+    return { manager, shape, offset0: shape.currentOffset };
+  }
+
+  function grantRoom(xid: number, lsn: bigint) {
+    return {
+      xid,
+      lsn,
+      commitTimestampUs: 1000n,
+      changes: [
+        {
+          kind: "insert" as const,
+          relation: invitesRel,
+          newRow: { id: "i_new", room_id: "r_new", active: "true" },
+        },
+      ],
+    };
+  }
+
+  function changeKey(oldRow: RowData, newRow: RowData) {
+    return {
+      xid: 21,
+      lsn: 130n,
+      commitTimestampUs: 2000n,
+      changes: [
+        {
+          kind: "update" as const,
+          relation: messagesRel,
+          oldRow,
+          keyRow: null,
+          newRow,
+          unchangedToastColumns: new Set<string>(),
+        },
+      ],
+    };
+  }
+
+  it("sends the row once when the move-in already returned it under its new key", async () => {
+    const { manager, shape, offset0 } = await setup([]);
+    await manager.applyTransaction(grantRoom(20, 120n));
+    await manager.applyTransaction(changeKey(childRow("m1", "r_new"), childRow("m1001", "r_new")));
+
+    const ops = shape
+      .readChunk(offset0, 100)!
+      .entries.filter(isChangeMessage)
+      .map((m) => `${m.headers.operation}:${m.key}`);
+    assert.deepEqual(ops, ['insert:"public"."messages"/"m1001"']);
+  });
+
+  it("still removes the old key the client holds, without pointing it at the new key", async () => {
+    const { manager, shape, offset0 } = await setup([childRow("m1", "r_keep")]);
+    await manager.applyTransaction(grantRoom(20, 120n));
+    await manager.applyTransaction(changeKey(childRow("m1", "r_keep"), childRow("m1001", "r_new")));
+
+    const changes = shape.readChunk(offset0, 100)!.entries.filter(isChangeMessage);
+    assert.deepEqual(
+      changes.map((m) => `${m.headers.operation}:${m.key}`),
+      ['insert:"public"."messages"/"m1001"', 'delete:"public"."messages"/"m1"']
+    );
+    assert.equal(changes[1]!.headers.key_change_to, undefined);
+
+    // A later change to the row is not skipped: the move-in no longer covers it.
+    await manager.applyTransaction({
+      xid: 40,
+      lsn: 140n,
+      commitTimestampUs: 3000n,
+      changes: [
+        {
+          kind: "update",
+          relation: messagesRel,
+          oldRow: childRow("m1001", "r_new"),
+          keyRow: null,
+          newRow: { ...childRow("m1001", "r_new"), body: "edited" },
+          unchangedToastColumns: new Set(),
+        },
+      ],
+    });
+    const last = shape.readChunk(offset0, 100)!.entries.filter(isChangeMessage).at(-1)!;
+    assert.equal(last.headers.operation, "update");
+    assert.equal((last.value as { body?: string }).body, "edited");
+  });
+});
