@@ -6,7 +6,10 @@
  * the publication at any time, and Postgres does not tell the server. From that moment
  * Postgres sends fewer changes than the server believes, or none.
  *
- * (A dropped slot is covered by `test/replication-slot-loss.test.ts`.)
+ * A slot that is lost while the server is stopped is covered for shapes by
+ * `test/replication-slot-loss.test.ts`. The last suite here adds what that file leaves
+ * out: live queries, and a slot that disappears under the running server, which is what
+ * a failover to a replica without the slot looks like from the server's side.
  *
  * The rule: within a few seconds every client again holds what Postgres has, after
  * being told to start over if need be. What must not happen is the quiet outcome:
@@ -256,3 +259,155 @@ describe("the publication is changed under the running server", { skip: !pgAvail
     });
   }
 });
+
+// ---------------------------------------------------------------------------------------
+// The replication slot is lost
+// ---------------------------------------------------------------------------------------
+
+const SLOT_LOSSES = ["while the server is stopped", "under the running server"] as const;
+
+const SLOT_CLIENTS: Array<{ label: string; route?: "/v1/query"; params: (t: string) => Record<string, string>; truth: (t: string) => string }> = [
+  { label: "a shape", params: (t) => ({ table: t }), truth: (t) => `SELECT id, g, v FROM ${t}` },
+  {
+    label: "a filtered shape with a column list",
+    params: (t) => ({ table: t, where: "g = 1", columns: "id,g" }),
+    truth: (t) => `SELECT id, g FROM ${t} WHERE g = 1`,
+  },
+  {
+    label: "a live query that returns rows",
+    route: "/v1/query",
+    params: (t) => ({ sql: `SELECT id, g, v FROM ${t} WHERE g = 1` }),
+    truth: (t) => `SELECT id, g, v FROM ${t} WHERE g = 1`,
+  },
+  {
+    label: "a live query that counts",
+    route: "/v1/query",
+    params: (t) => ({ sql: `SELECT count(*) AS n, sum(g) AS total FROM ${t}` }),
+    truth: (t) => `SELECT count(*) AS n, sum(g) AS total FROM ${t}`,
+  },
+];
+
+async function slotDifference(admin: PostgresWireClient, mirror: ShapeMirror, truth: string): Promise<string | undefined> {
+  try {
+    await mirror.catchUp();
+  } catch (err) {
+    return `no answer: ${String(err).slice(0, 120)}`;
+  }
+  if (mirror.refused) return `refused: ${mirror.refused.slice(0, 160)}`;
+  const want = (await rowsOf(admin, truth)).map(canonicalRow).sort();
+  const got = [...mirror.rows.values()].map(canonicalRow).sort();
+  if (JSON.stringify(want) === JSON.stringify(got)) return undefined;
+  return `Postgres has ${want.length} rows, the client ${got.length}, and they differ`;
+}
+
+for (const [index, loss] of SLOT_LOSSES.entries()) {
+  describe(`the replication slot is lost ${loss}`, { skip: !pgAvailable }, () => {
+    const table = `ro_${TAG}_slot${index}`;
+    let admin: PostgresWireClient;
+    let server: TargetServer | undefined;
+    let setupError: string | undefined;
+    let dropped = false;
+    const afterLoss = new Map<string, string | undefined>();
+    const afterNextWrite = new Map<string, string | undefined>();
+    const refetches = new Map<string, number>();
+    let health = 0;
+    let logs = "";
+
+    before(async () => {
+      admin = await openAdmin();
+      try {
+        await admin.query(`CREATE TABLE ${table} (id int PRIMARY KEY, g int NOT NULL, v text)`);
+        await admin.query(`INSERT INTO ${table} SELECT i, i % 3, 'row ' || i FROM generate_series(1, 60) i`);
+        server = await TargetServer.start({ env: SERVER_ENV });
+        const port = (): number => server!.port;
+        const followers = SLOT_CLIENTS.map((c) => new ShapeMirror(port, c.params(table), c.route));
+        for (const follower of followers) await follower.catchUp();
+        const slot = server.slotName;
+        // What the lost slot would have delivered: rows that enter, leave and change.
+        const unseen = `BEGIN; INSERT INTO ${table} VALUES (201, 1, 'while the slot was gone'), (202, 2, 'x'); UPDATE ${table} SET g = 1, v = 'moved in' WHERE id = 3; DELETE FROM ${table} WHERE id = 4; UPDATE ${table} SET g = 0 WHERE id = 7; COMMIT`;
+        if (loss === "while the server is stopped") {
+          await server.end("SIGTERM");
+          await admin.query(`SELECT pg_drop_replication_slot('${slot}')`);
+          dropped = true;
+          await admin.query(unseen);
+          server = await TargetServer.start({ env: SERVER_ENV, resume: server });
+        } else {
+          for (let i = 0; i < 400 && !dropped; i++) {
+            await admin.query(
+              `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '${slot}' AND active_pid IS NOT NULL`
+            );
+            try {
+              await admin.query(`SELECT pg_drop_replication_slot('${slot}')`);
+              dropped = true;
+            } catch {
+              await sleep(5);
+            }
+          }
+          await admin.query(unseen);
+        }
+        const deadline = Date.now() + NOTICED_WITHIN_MS;
+        for (const [i, c] of SLOT_CLIENTS.entries()) {
+          let follower: string | undefined;
+          let fresh: string | undefined;
+          for (;;) {
+            follower = await slotDifference(admin, followers[i]!, c.truth(table));
+            fresh = await slotDifference(admin, new ShapeMirror(port, c.params(table), c.route), c.truth(table));
+            if ((!follower && !fresh) || Date.now() >= deadline) break;
+            await sleep(250);
+          }
+          afterLoss.set(c.label, follower ? `a client that followed: ${follower}` : fresh ? `a new client: ${fresh}` : undefined);
+        }
+        await admin.query(`INSERT INTO ${table} VALUES (301, 1, 'after'); DELETE FROM ${table} WHERE id = 10`);
+        const second = Date.now() + NOTICED_WITHIN_MS;
+        for (const [i, c] of SLOT_CLIENTS.entries()) {
+          let follower: string | undefined;
+          for (;;) {
+            follower = await slotDifference(admin, followers[i]!, c.truth(table));
+            if (!follower || Date.now() >= second) break;
+            await sleep(250);
+          }
+          afterNextWrite.set(c.label, follower);
+          refetches.set(c.label, followers[i]!.refetches);
+        }
+        health = (await request(server.port, "/v1/health", { timeoutMs: 5_000 })).status;
+        logs = server.logs();
+      } catch (err) {
+        setupError = String(err).slice(0, 300);
+      }
+    });
+
+    after(async () => {
+      if (server?.alive()) await server.stop();
+      await server?.dropReplicationObjects(admin).catch(() => {});
+      await admin.query(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
+      await admin.close();
+    });
+
+    it("the slot was dropped and the server carried on", () => {
+      assert.equal(setupError, undefined);
+      assert.ok(dropped, "the slot could not be dropped");
+      assert.ok(server?.alive(), "the server process ended");
+      assert.equal(health, 200);
+    });
+
+    it("the log says that the slot could not resume and clients were made to start over", () => {
+      assert.match(logs, /slot/i);
+      assert.match(logs, /refetch/i);
+    });
+
+    for (const c of SLOT_CLIENTS) {
+      it(`${c.label}: holds what Postgres holds although the slot never delivered the changes`, () => {
+        assert.ok(afterLoss.has(c.label), `not reached: ${setupError}`);
+        assert.equal(afterLoss.get(c.label), undefined);
+      });
+      it(`${c.label}: follows the next write`, () => {
+        assert.ok(afterNextWrite.has(c.label), `not reached: ${setupError}`);
+        assert.equal(afterNextWrite.get(c.label), undefined);
+      });
+      it(`${c.label}: was told to start over once, not in a loop`, () => {
+        const count = refetches.get(c.label) ?? -1;
+        assert.ok(count >= 1 && count <= 3, `${count} refetches`);
+      });
+    }
+  });
+}
