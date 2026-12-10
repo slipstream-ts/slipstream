@@ -1696,6 +1696,37 @@ export class ShapeManager {
     }
   }
 
+  /**
+   * Invalidates the shapes built on these relations of partitioned tables whose partitions
+   * changed without a replication message (`SchemaWatcher`): a partition attached with rows,
+   * detached or dropped. Only shapes built on the stale relation are dropped; one built
+   * since (on the current partitions) is kept. Removed partitions stop routing their
+   * changes to the parent; the partitions themselves and their own shapes are unaffected.
+   */
+  invalidateShapesForChangedPartitions(
+    changes: Iterable<{
+      relation: RelationInfo;
+      removed: Array<{ oid: number; schema: string; table: string }>;
+    }>
+  ): void {
+    const staleRelations = new Set<RelationInfo>();
+    for (const { relation, removed } of changes) {
+      staleRelations.add(relation);
+      this.partitions.removePartitionsFromRoot(
+        `${relation.schema}.${relation.table}`,
+        removed.map((p) => `${p.schema}.${p.table}`)
+      );
+    }
+    for (const shape of Array.from(this.byHandle.values())) {
+      if (!shape.isInvalidated && staleRelations.has(shape.currentRelation)) {
+        this.invalidateShapeInstance(
+          shape,
+          `${Date.now()}-${randomUUID().slice(0, 12)}`
+        );
+      }
+    }
+  }
+
   deleteShape(target: { handle?: string; definition?: ShapeDefinition }): boolean {
     let instance: ShapeInstance | undefined;
     if (target.handle) {

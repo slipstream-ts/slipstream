@@ -22,6 +22,8 @@ import {
   compareWithCatalog,
   parseCatalogRows,
   SchemaWatcher,
+  addedPartitions,
+  emptyPartitionsQuery,
   type CatalogRelation,
 } from "../src/pg/schema-watcher.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
@@ -103,6 +105,102 @@ describe("compareWithCatalog", () => {
     });
     assert.deepEqual(parsed.get(16401)?.columns, []);
     assert.match(catalogQuery([16400, 16401]), /'\{16400,16401\}'::oid\[\]/);
+  });
+});
+
+describe("partitions in the catalog check (#111)", () => {
+  const cols: Array<[string, number, number?]> = [["id", 23], ["region", 25]];
+  const p = (oid: number) => ({ oid, schema: "public", table: `t_${oid}` });
+  const root = (children: number[]) => rel(cols, { relkind: "p", children: children.map(p) });
+
+  it("reports a partition detached or dropped, and nothing for the same partitions", () => {
+    assert.equal(compareWithCatalog(root([1, 2]), cat(cols, { partitions: [p(1), p(2)] })), null);
+    const stale = compareWithCatalog(root([1, 2]), cat(cols, { partitions: [p(2)] }));
+    assert.equal(stale?.kind, "partitions");
+    assert.deepEqual(stale?.removedPartitions, [p(1)]);
+    assert.match(stale!.reason, /t_1/);
+  });
+
+  it("lists partitions that joined, leaving out accepted ones", () => {
+    const catalog = cat(cols, { partitions: [p(1), p(2), p(3)] });
+    assert.equal(compareWithCatalog(root([1]), catalog), null);
+    assert.deepEqual(addedPartitions(root([1]), catalog), [p(2), p(3)]);
+    assert.deepEqual(addedPartitions(root([1]), catalog, new Set([2])), [p(3)]);
+  });
+
+  it("compares partitions only for a relation read as a partitioned table with partition OIDs", () => {
+    const catalog = cat(cols, { partitions: [p(9)] });
+    for (const r of [
+      rel(cols),
+      rel(cols, { relkind: "r" }),
+      rel(cols, { relkind: "p" }),
+      rel(cols, { relkind: "p", children: [{ schema: "public", table: "no_oid" }] }),
+    ]) {
+      assert.equal(compareWithCatalog(r, catalog), null);
+      assert.deepEqual(addedPartitions(r, catalog), []);
+    }
+    // A catalog row without partitions (an older query, or not partitioned any more).
+    assert.equal(compareWithCatalog(root([1]), cat(cols)), null);
+  });
+
+  it("parses partitions from the catalog query, and only for partitioned tables", () => {
+    const parsed = parseCatalogRows([
+      { oid: "1", schema_name: "s", rel_name: "root", columns: "[]", partitions: '[[16500, "s", "a"], [16501, "x", "b"]]' },
+      { oid: "2", schema_name: "s", rel_name: "plain", columns: "[]", partitions: null },
+    ]);
+    assert.deepEqual(parsed.get(1)?.partitions, [
+      { oid: 16500, schema: "s", table: "a" },
+      { oid: 16501, schema: "x", table: "b" },
+    ]);
+    assert.equal(parsed.get(2)?.partitions, undefined);
+    assert.match(catalogQuery([1]), /pg_inherits/);
+    assert.match(emptyPartitionsQuery([16500, 16501]), /'\{16500,16501\}'::oid\[\]/);
+    assert.match(emptyPartitionsQuery([16500]), /pg_relation_size/);
+  });
+
+  it("accepts a partition that joined empty, for good, and reports one that joined with rows", async () => {
+    const r = root([1]);
+    let catalog = cat(cols, { partitions: [p(1), p(2)] });
+    let empty = new Set([2]);
+    let sizeReads = 0;
+    const reported: string[] = [];
+    const watcher = new SchemaWatcher({
+      readCatalog: async () => new Map([[4242, catalog]]),
+      readEmptyPartitions: async (oids) => {
+        sizeReads++;
+        return new Set(oids.filter((o) => empty.has(o)));
+      },
+      relationsInUse: () => [r],
+      onStale: (stale) => reported.push(...stale.map((s) => s.kind)),
+      intervalMs: 0,
+    });
+    assert.deepEqual((await watcher.check()).stale, []);
+    assert.equal(sizeReads, 1);
+    // Once accepted, its later rows are replicated: it is not asked about again.
+    empty = new Set();
+    assert.deepEqual((await watcher.check()).stale, []);
+    assert.equal(sizeReads, 1);
+    // Another partition attached with rows.
+    catalog = cat(cols, { partitions: [p(1), p(2), p(3)] });
+    const result = await watcher.check();
+    assert.equal(result.stale.length, 1);
+    assert.equal(result.stale[0]!.kind, "partitions");
+    assert.match(result.stale[0]!.reason, /t_3.*never replicated/);
+    assert.deepEqual(reported, ["partitions"]);
+  });
+
+  it("counts every new partition as holding rows when the sizes cannot be read", async () => {
+    for (const readEmptyPartitions of [undefined, async () => { throw new Error("lock timeout"); }]) {
+      const r = root([1]);
+      const watcher = new SchemaWatcher({
+        readCatalog: async () => new Map([[4242, cat(cols, { partitions: [p(1), p(2)] })]]),
+        readEmptyPartitions,
+        relationsInUse: () => [r],
+        onStale: () => {},
+        intervalMs: 0,
+      });
+      assert.equal((await watcher.check()).stale[0]?.kind, "partitions");
+    }
   });
 });
 
@@ -383,5 +481,153 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     assert.equal(await statusOf(base, keep), 200);
     const fresh = await get(base, `${shape("quiet")}&offset=-1`);
     assert.match(JSON.stringify(fresh.body), /"val":"V1"/);
+  });
+});
+
+/** What a new client of this shape ends up with: the `id` of every row. */
+async function idsOf(base: string, p: string): Promise<number[]> {
+  const rows = new Map<string, number>();
+  let res = await get(base, `${p}&offset=-1`);
+  assert.equal(res.status, 200, `${p}: ${JSON.stringify(res.body)}`);
+  for (let i = 0; i < 20; i++) {
+    const messages = res.body as Array<{ key?: string; value?: { id?: string }; headers?: { control?: string; operation?: string } }>;
+    for (const m of messages) {
+      if (!m.key) continue;
+      if (m.headers?.operation === "delete") rows.delete(m.key);
+      else if (m.value?.id !== undefined) rows.set(m.key, Number(m.value.id));
+    }
+    if (messages.some((m) => m.headers?.control === "up-to-date")) return [...rows.values()].sort((a, b) => a - b);
+    res = await get(base, `${p}&handle=${encodeURIComponent(res.handle)}&offset=${res.offset}`);
+    assert.equal(res.status, 200, `${p}: ${JSON.stringify(res.body)}`);
+  }
+  throw new Error(`${p} never got up to date`);
+}
+
+describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable }, () => {
+  const tag = Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36);
+  const schema = `ets_parts_${tag}`;
+  const slotName = `ets_parts_slot_${tag}`;
+  const pubName = `ets_parts_pub_${tag}`;
+  const dir = mkdtempSync(path.join(tmpdir(), "ets-parts-"));
+  let admin: PostgresWireClient;
+  let server: RunningElectricServer | undefined;
+
+  const start = async () => {
+    server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      databaseUrl: LIVE_PG_URL,
+      slotName,
+      publicationName: pubName,
+      sqlitePath: path.join(dir, "shapes.sqlite"),
+      ivmSqlitePath: path.join(dir, "ivm.sqlite"),
+      livePollTimeoutMs: 300,
+      schemaCheckIntervalMs: CHECK_MS,
+    });
+    return server.url;
+  };
+  const q = (sql: string) => admin.query(sql);
+  const shape = (table: string, extra = "") => `/v1/shape?table=${schema}.${table}${extra}`;
+  const root = shape("grid");
+  const filtered = shape("grid", `&where=${encodeURIComponent("val <> 'zzz'")}`);
+
+  before(async () => {
+    admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    await admin.connect();
+    await q(`CREATE SCHEMA "${schema}"`);
+    await q(`SET search_path TO "${schema}"`);
+    await q(`CREATE TABLE grid (id int, region text, val text, PRIMARY KEY (id, region)) PARTITION BY LIST (region)`);
+    await q(`CREATE TABLE grid_eu PARTITION OF grid FOR VALUES IN ('eu')`);
+    await q(`CREATE TABLE grid_us PARTITION OF grid FOR VALUES IN ('us')`);
+    // A second level: grid_ap is itself partitioned.
+    await q(`CREATE TABLE grid_ap PARTITION OF grid FOR VALUES IN ('jp', 'kr') PARTITION BY LIST (region)`);
+    await q(`CREATE TABLE grid_jp PARTITION OF grid_ap FOR VALUES IN ('jp')`);
+    await q(`INSERT INTO grid VALUES (1, 'eu', 'a'), (2, 'us', 'b'), (3, 'jp', 'c')`);
+    await q(`CREATE TABLE staged (id int, region text, val text, PRIMARY KEY (id, region))`);
+    await q(`INSERT INTO staged VALUES (50, 'sa', 'already here')`);
+    await q(`CREATE TABLE staged_kr (id int, region text, val text, PRIMARY KEY (id, region))`);
+    await q(`INSERT INTO staged_kr VALUES (70, 'kr', 'deep')`);
+  });
+
+  after(async () => {
+    await server?.stop().catch(() => {});
+    await q(`SELECT pg_drop_replication_slot('${slotName}') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '${slotName}')`).catch(() => {});
+    await q(`DROP PUBLICATION IF EXISTS "${pubName}"`).catch(() => {});
+    await q(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+    await admin?.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  let eu: Follow;
+
+  it("keeps shapes when an empty partition is created, and its later rows arrive", async () => {
+    const base = await start();
+    const r = await follow(base, root);
+    eu = await follow(base, shape("grid_eu"));
+    await q(`CREATE TABLE grid_as PARTITION OF grid FOR VALUES IN ('as')`);
+    await sleep(CHECK_MS * 5);
+    assert.equal(await statusOf(base, r), 200, "an empty new partition dropped the shape on the parent");
+    await q(`INSERT INTO grid VALUES (4, 'as', 'd')`);
+    await sleep(CHECK_MS * 5);
+    assert.equal(await statusOf(base, r), 200, "the accepted partition was reported once it had rows");
+    assert.deepEqual(await idsOf(base, root), [1, 2, 3, 4]);
+  });
+
+  it("drops shapes on the parent when a table with rows is attached, at any level", async () => {
+    const base = server!.url;
+    const r = await follow(base, root);
+    const f = await follow(base, filtered);
+    await q(`ALTER TABLE grid ATTACH PARTITION staged FOR VALUES IN ('sa')`);
+    await sleep(CHECK_MS * 5);
+    assert.equal(await statusOf(base, r), 409);
+    assert.equal(await statusOf(base, f), 409);
+    assert.equal(await statusOf(base, eu), 200, "a shape on an untouched partition was dropped");
+    assert.deepEqual(await idsOf(base, root), [1, 2, 3, 4, 50]);
+    await q(`INSERT INTO grid VALUES (51, 'sa', 'new')`);
+    await sleep(CHECK_MS * 3);
+    assert.deepEqual(await idsOf(base, filtered), [1, 2, 3, 4, 50, 51]);
+
+    const r2 = await follow(base, root);
+    const mid = await follow(base, shape("grid_ap"));
+    await q(`ALTER TABLE grid_ap ATTACH PARTITION staged_kr FOR VALUES IN ('kr')`);
+    await sleep(CHECK_MS * 5);
+    assert.equal(await statusOf(base, r2), 409, "a partition attached two levels down went unnoticed");
+    assert.equal(await statusOf(base, mid), 409);
+    assert.deepEqual(await idsOf(base, root), [1, 2, 3, 4, 50, 51, 70]);
+  });
+
+  it("drops shapes on the parent when a partition is detached, and stops routing its writes", async () => {
+    const base = server!.url;
+    const r = await follow(base, root);
+    await q(`ALTER TABLE grid DETACH PARTITION grid_us`);
+    await sleep(CHECK_MS * 5);
+    assert.equal(await statusOf(base, r), 409);
+    assert.equal(await statusOf(base, eu), 200);
+    const r2 = await follow(base, root);
+    await q(`INSERT INTO grid_us VALUES (60, 'us', 'on its own now'); INSERT INTO grid VALUES (61, 'eu', 'kept')`);
+    await sleep(CHECK_MS * 3);
+    assert.equal(await statusOf(base, r2), 200);
+    assert.deepEqual(await idsOf(base, root), [1, 3, 4, 50, 51, 61, 70]);
+  });
+
+  it("drops shapes on the parent when a partition is dropped", async () => {
+    const base = server!.url;
+    const r = await follow(base, root);
+    await q(`DROP TABLE grid_as`);
+    await sleep(CHECK_MS * 5);
+    assert.equal(await statusOf(base, r), 409);
+    assert.deepEqual(await idsOf(base, root), [1, 3, 50, 51, 61, 70]);
+  });
+
+  it("drops a stored shape at startup when a partition was dropped while the server was down", async () => {
+    let base = server!.url;
+    const r = await follow(base, root);
+    const keep = await follow(base, shape("grid_eu"));
+    await server!.stop();
+    await q(`DROP TABLE staged`);
+    base = await start();
+    assert.equal(await statusOf(base, r), 409);
+    assert.equal(await statusOf(base, keep), 200);
+    assert.deepEqual(await idsOf(base, root), [1, 3, 61, 70]);
   });
 });

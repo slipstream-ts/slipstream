@@ -21,6 +21,13 @@
  * unnoticed. An event trigger would be exact, but it needs a superuser, which managed
  * Postgres services do not give.
  *
+ * For a partitioned table it also compares the set of partitions (at every level) with the
+ * one the shape was built on. A partition attached with rows brings rows that were never
+ * replicated, and a partition detached or dropped takes its rows away without a replicated
+ * delete, so either one drops what was built on the parent. A partition that joins empty
+ * (`CREATE TABLE ... PARTITION OF`, partitions created ahead of time) changes nothing that
+ * was served: its later rows are replicated like any other, so it is accepted without a 409.
+ *
  * Not detected, because the catalog looks the same afterwards: a column dropped and added
  * back with the same name and type in the last position, `ALTER COLUMN ... TYPE` to the
  * same type with a `USING` expression, and renamed enum labels. The next write to the table
@@ -37,6 +44,8 @@ export interface CatalogRelation {
   schema: string;
   table: string;
   columns: Array<{ name: string; typeOid: number; typeMod: number }>;
+  /** For a partitioned table: every partition below it, at every level. */
+  partitions?: Array<{ oid: number; schema: string; table: string }>;
 }
 
 export interface StaleRelation {
@@ -44,11 +53,22 @@ export interface StaleRelation {
   relation: RelationInfo;
   /**
    * `gone`: no table has this OID any more, or it has another name (dropped, recreated,
-   * renamed or moved). `columns`: same table, different columns.
+   * renamed or moved). `columns`: same table, different columns. `partitions`: a
+   * partitioned table that lost a partition, or gained one that holds rows.
    */
-  kind: "gone" | "columns";
+  kind: "gone" | "columns" | "partitions";
   /** One line for the log. */
   reason: string;
+  /** `partitions` only: the partitions in the catalog now. */
+  partitions?: Array<{ oid: number; schema: string; table: string }>;
+  /** `partitions` only: the partitions the relation had that are no longer below it. */
+  removedPartitions?: Array<{ oid: number; schema: string; table: string }>;
+}
+
+/** Partitions that joined a partitioned table since its relation was read. */
+export interface AddedPartitions {
+  relation: RelationInfo;
+  added: Array<{ oid: number; schema: string; table: string }>;
 }
 
 export interface SchemaCheckResult {
@@ -60,6 +80,12 @@ export interface SchemaCheckResult {
 export interface SchemaWatcherOptions {
   /** Reads the catalog for these OIDs. Missing OIDs are tables that no longer exist. */
   readCatalog: (oids: number[]) => Promise<Map<number, CatalogRelation>>;
+  /**
+   * The OIDs among these partitions that hold no data at all (an empty main fork). Asked
+   * only when a partitioned table gained partitions. Without it, or when it fails, every
+   * new partition counts as holding rows.
+   */
+  readEmptyPartitions?: (oids: number[]) => Promise<Set<number>>;
   /** The relations shapes and live queries are serving from right now. */
   relationsInUse: () => Iterable<RelationInfo>;
   /** Drops what was built on stale relations. Called only when there are some. */
@@ -105,7 +131,54 @@ export function compareWithCatalog(
       reason: `the columns of ${name} changed from (${was}) to (${now})`,
     };
   }
-  return null;
+  return removedPartitions(rel, catalog);
+}
+
+/** The partitions `rel` was built on, by OID; null when they are not to be compared. */
+function partitionsBuiltOn(
+  rel: RelationInfo,
+  catalog: CatalogRelation
+): Map<number, { oid: number; schema: string; table: string }> | null {
+  // Only a relation read as a partitioned table whose partitions all carry an OID.
+  if (rel.relkind !== "p" || !rel.children || !catalog.partitions) return null;
+  const out = new Map<number, { oid: number; schema: string; table: string }>();
+  for (const child of rel.children) {
+    if (child.oid === undefined) return null;
+    out.set(child.oid, { oid: child.oid, schema: child.schema, table: child.table });
+  }
+  return out;
+}
+
+/** A partition detached from `rel`'s table, or dropped, since `rel` was read. */
+function removedPartitions(rel: RelationInfo, catalog: CatalogRelation): StaleRelation | null {
+  const before = partitionsBuiltOn(rel, catalog);
+  if (!before) return null;
+  const now = new Set(catalog.partitions!.map((p) => p.oid));
+  const removed = [...before.values()].filter((p) => !now.has(p.oid));
+  if (removed.length === 0) return null;
+  const names = removed.map((p) => `"${p.schema}"."${p.table}"`).join(", ");
+  return {
+    relation: rel,
+    kind: "partitions",
+    reason: `partition ${names} of "${rel.schema}"."${rel.table}" was detached or dropped`,
+    partitions: catalog.partitions,
+    removedPartitions: removed,
+  };
+}
+
+/**
+ * Partitions that joined `rel`'s table since `rel` was read, leaving out those already
+ * accepted. Whether they make `rel` stale depends on whether they hold rows.
+ */
+export function addedPartitions(
+  rel: RelationInfo,
+  catalog: CatalogRelation | undefined,
+  accepted?: ReadonlySet<number>
+): Array<{ oid: number; schema: string; table: string }> {
+  if (!catalog) return [];
+  const before = partitionsBuiltOn(rel, catalog);
+  if (!before) return [];
+  return catalog.partitions!.filter((p) => !before.has(p.oid) && !accepted?.has(p.oid));
 }
 
 export class SchemaWatcher {
@@ -114,6 +187,11 @@ export class SchemaWatcher {
   private inFlight: Promise<SchemaCheckResult> | null = null;
   private stopped = false;
   private failing = false;
+  /**
+   * Partitions found empty when they joined a partitioned table after its relation was
+   * read: nothing was missed, so they are not reported again once they get rows.
+   */
+  private readonly acceptedPartitions = new WeakMap<RelationInfo, Set<number>>();
 
   constructor(options: SchemaWatcherOptions) {
     this.options = options;
@@ -199,6 +277,7 @@ export class SchemaWatcher {
     // the next check.
     const stillInUse = new Set(this.options.relationsInUse());
     const stale: StaleRelation[] = [];
+    const grown: AddedPartitions[] = [];
     const seen = new Set<RelationInfo>();
     for (const rel of relations) {
       if (!stillInUse.has(rel)) continue;
@@ -206,7 +285,18 @@ export class SchemaWatcher {
       seen.add(rel);
       if (!checked.has(rel.oid)) continue;
       const problem = compareWithCatalog(rel, catalog.get(rel.oid));
-      if (problem) stale.push(problem);
+      if (problem) {
+        stale.push(problem);
+        continue;
+      }
+      const added = addedPartitions(rel, catalog.get(rel.oid), this.acceptedPartitions.get(rel));
+      if (added.length > 0) grown.push({ relation: rel, added });
+    }
+    if (grown.length > 0) {
+      const late = await this.sortAddedPartitions(grown, catalog);
+      // The sizes were read after the in-use check: look again, for the same reason.
+      const inUseNow = new Set(this.options.relationsInUse());
+      stale.push(...late.filter((s) => inUseNow.has(s.relation)));
     }
     if (stale.length > 0 && !this.stopped) {
       const logged = new Set<string>();
@@ -224,18 +314,71 @@ export class SchemaWatcher {
     }
     return { checkedTables: oids.length, stale };
   }
+
+  /**
+   * Sorts partitions that joined since a relation was read. One that holds no data brought
+   * no rows with it and is accepted; one that holds data (attached with rows, or written
+   * since) makes the relation stale. When the sizes cannot be read, every one counts as
+   * holding data.
+   */
+  private async sortAddedPartitions(
+    grown: AddedPartitions[],
+    catalog: Map<number, CatalogRelation>
+  ): Promise<StaleRelation[]> {
+    const oids = [...new Set(grown.flatMap((g) => g.added.map((p) => p.oid)))];
+    let empty = new Set<number>();
+    if (this.options.readEmptyPartitions) {
+      try {
+        empty = await this.options.readEmptyPartitions(oids);
+      } catch {
+        empty = new Set();
+      }
+    }
+    const stale: StaleRelation[] = [];
+    for (const { relation, added } of grown) {
+      const withRows = added.filter((p) => !empty.has(p.oid));
+      if (withRows.length === 0) {
+        let accepted = this.acceptedPartitions.get(relation);
+        if (!accepted) {
+          accepted = new Set();
+          this.acceptedPartitions.set(relation, accepted);
+        }
+        for (const p of added) accepted.add(p.oid);
+        continue;
+      }
+      const names = withRows.map((p) => `"${p.schema}"."${p.table}"`).join(", ");
+      stale.push({
+        relation,
+        kind: "partitions",
+        reason: `partition ${names} joined "${relation.schema}"."${relation.table}" holding rows that were never replicated`,
+        partitions: catalog.get(relation.oid)?.partitions ?? [],
+        removedPartitions: [],
+      });
+    }
+    return stale;
+  }
 }
 
 /**
  * One query for all OIDs: each table's name and its live columns in `attnum` order, read
- * the same way the snapshot reads them (`attnum > 0 AND NOT attisdropped`).
+ * the same way the snapshot reads them (`attnum > 0 AND NOT attisdropped`), and for a
+ * partitioned table every partition below it. It reads catalogs only and takes no lock on
+ * the tables.
  */
 export function catalogQuery(oids: readonly number[]): string {
   const list = oids.map((o) => String(Math.floor(o))).join(",");
   return `SELECT c.oid::int8 AS oid, n.nspname AS schema_name, c.relname AS rel_name,
   COALESCE((SELECT json_agg(json_build_array(a.attname, a.atttypid::int8, a.atttypmod) ORDER BY a.attnum)
     FROM pg_catalog.pg_attribute a
-    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '[]'::json)::text AS columns
+    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '[]'::json)::text AS columns,
+  CASE WHEN c.relkind = 'p' THEN COALESCE((
+    WITH RECURSIVE tree(oid) AS (
+      SELECT i.inhrelid FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid
+      UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN tree t ON i.inhparent = t.oid
+    )
+    SELECT json_agg(json_build_array(pc.oid::int8, pn.nspname, pc.relname) ORDER BY pc.oid)
+    FROM tree JOIN pg_catalog.pg_class pc ON pc.oid = tree.oid
+    JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace), '[]'::json)::text END AS partitions
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE c.oid = ANY('{${list}}'::oid[])`;
@@ -248,7 +391,7 @@ export function parseCatalogRows(
   for (const row of rows) {
     const oid = Number(row.oid);
     const cols = JSON.parse(row.columns ?? "[]") as Array<[string, number, number]>;
-    out.set(oid, {
+    const entry: CatalogRelation = {
       oid,
       schema: row.schema_name ?? "",
       table: row.rel_name ?? "",
@@ -257,9 +400,30 @@ export function parseCatalogRows(
         typeOid: Number(typeOid),
         typeMod: Number(typeMod),
       })),
-    });
+    };
+    if (row.partitions != null) {
+      const parts = JSON.parse(row.partitions) as Array<[number, string, string]>;
+      entry.partitions = parts.map(([poid, schema, table]) => ({ oid: Number(poid), schema, table }));
+    }
+    out.set(oid, entry);
   }
   return out;
+}
+
+/**
+ * The partitions among `oids` whose main fork is empty: a table created empty has none, a
+ * table that ever held a row has at least one page. Partitioned tables and foreign tables
+ * hold no data of their own and count as empty (their own partitions are asked about
+ * separately). `pg_relation_size` takes a brief share lock on each table, so this runs only
+ * when partitions joined, and gives up after `lock_timeout` behind a conflicting lock.
+ */
+export function emptyPartitionsQuery(oids: readonly number[]): string {
+  const list = oids.map((o) => String(Math.floor(o))).join(",");
+  return `SET lock_timeout = '2s';
+SELECT c.oid::int8 AS oid FROM pg_catalog.pg_class c
+WHERE c.oid = ANY('{${list}}'::oid[])
+  AND (c.relkind NOT IN ('r', 'm', 't') OR pg_catalog.pg_relation_size(c.oid) = 0);
+RESET lock_timeout`;
 }
 
 /**
@@ -281,6 +445,17 @@ export class CatalogReader {
   }
 
   async read(oids: number[]): Promise<Map<number, CatalogRelation>> {
+    const res = await this.run(catalogQuery(oids));
+    return parseCatalogRows(res[0]?.rows ?? []);
+  }
+
+  async readEmptyPartitions(oids: number[]): Promise<Set<number>> {
+    const res = await this.run(emptyPartitionsQuery(oids));
+    const rows = res.find((r) => r.commandTag.startsWith("SELECT"))?.rows ?? [];
+    return new Set(rows.map((r) => Number(r.oid)));
+  }
+
+  private async run(sql: string): Promise<Awaited<ReturnType<PostgresWireClient["query"]>>> {
     let client = this.client;
     try {
       if (!client || !client.isConnected) {
@@ -293,10 +468,10 @@ export class CatalogReader {
         if (this.client !== client) throw new Error("catalog connection abandoned");
       }
       client.ref();
-      const res = await client.query(catalogQuery(oids));
+      const res = await client.query(sql);
       client.unref();
       if (this.client !== client) throw new Error("catalog connection abandoned");
-      return parseCatalogRows(res[0]?.rows ?? []);
+      return res;
     } catch (err) {
       if (this.client === client) this.client = null;
       await client?.close().catch(() => {});
@@ -323,6 +498,9 @@ export interface ShapeSchemaTarget {
   relationsInUse(): Iterable<RelationInfo>;
   invalidateShapesForRelations(relations: Iterable<{ oid?: number; schema: string; table: string }>): void;
   invalidateShapesForChangedColumns(relations: Iterable<{ schema: string; table: string }>): void;
+  invalidateShapesForChangedPartitions(
+    changes: Iterable<{ relation: RelationInfo; removed: Array<{ oid: number; schema: string; table: string }> }>
+  ): void;
 }
 
 /** What `startSchemaWatcher` needs from `LiveQueryManager`. */
@@ -353,6 +531,7 @@ export async function startSchemaWatcher(options: {
   const log = options.log ?? ((entry) => console.error(JSON.stringify(entry)));
   const watcher = new SchemaWatcher({
     readCatalog: (oids) => reader.read(oids),
+    readEmptyPartitions: (oids) => reader.readEmptyPartitions(oids),
     relationsInUse: function* () {
       yield* options.shapes.relationsInUse();
       yield* options.liveQueries.relationsInUse();
@@ -360,6 +539,7 @@ export async function startSchemaWatcher(options: {
     onStale: (stale) => {
       const gone = stale.filter((s) => s.kind === "gone").map((s) => s.relation);
       const changed = stale.filter((s) => s.kind === "columns").map((s) => s.relation);
+      const regrouped = stale.filter((s) => s.kind === "partitions");
       if (gone.length > 0) {
         options.shapes.invalidateShapesForRelations(gone);
         options.liveQueries.invalidateQueriesForRelations(gone);
@@ -368,6 +548,14 @@ export async function startSchemaWatcher(options: {
         options.shapes.invalidateShapesForChangedColumns(changed);
         for (const rel of changed) {
           options.liveQueries.handleSchemaChange({ previous: rel, current: rel });
+        }
+      }
+      if (regrouped.length > 0) {
+        options.shapes.invalidateShapesForChangedPartitions(
+          regrouped.map((s) => ({ relation: s.relation, removed: s.removedPartitions ?? [] }))
+        );
+        for (const s of regrouped) {
+          options.liveQueries.handleSchemaChange({ previous: s.relation, current: s.relation });
         }
       }
     },
