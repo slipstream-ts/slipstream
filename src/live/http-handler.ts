@@ -1483,6 +1483,11 @@ function mapQueryErrorToResponse(
     res.headers.set("cache-control", "no-store");
     return res;
   }
+  if (err instanceof DbConfigurationError && err.type === "unsupported_table") {
+    // A table the server will not publish (#110): the request asks for it, so it is the
+    // request that cannot be served.
+    return jsonResponse({ message: err.message }, 400, sendCacheHeaders);
+  }
   const message = err instanceof Error ? err.message : String(err);
   if (/does not exist/i.test(message)) {
     return jsonResponse({ message }, 400, sendCacheHeaders);
