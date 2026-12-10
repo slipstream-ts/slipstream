@@ -189,15 +189,16 @@ async function waitForSsh(host: string, keyPath: string, timeoutMs = 180_000): P
   throw new Error(`Timed out waiting for SSH on ${host}`);
 }
 
-function sutSetupScript(plan: HetznerLabPlan, pgPrivateIp: string): string {
+function sutSetupScript(pgPrivateIp: string): string {
   return `set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl git docker.io >/dev/null
+apt-get install -y -qq ca-certificates curl docker.io >/dev/null
 systemctl enable --now docker
 
 rm -rf /opt/electric-ts
-git clone --depth 1 --branch ${JSON.stringify(plan.branch)} ${JSON.stringify(plan.repoUrl)} /opt/electric-ts
+mkdir -p /opt/electric-ts
+tar -xzf /tmp/electric-ts.tar.gz -C /opt/electric-ts
 cd /opt/electric-ts
 
 docker build -q -f deploy/fly.Dockerfile -t electric-ts:bench .
@@ -243,11 +244,11 @@ done
 `;
 }
 
-function loadgenSetupScript(plan: HetznerLabPlan): string {
+function loadgenSetupScript(): string {
   return `set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl git docker.io >/dev/null
+apt-get install -y -qq ca-certificates curl docker.io >/dev/null
 systemctl enable --now docker
 
 # Install Node 24
@@ -278,9 +279,10 @@ done
 docker exec pg-bench pg_isready -U postgres -d electric
 
 rm -rf /opt/electric-ts
-git clone --depth 1 --branch ${JSON.stringify(plan.branch)} ${JSON.stringify(plan.repoUrl)} /opt/electric-ts
+mkdir -p /opt/electric-ts
+tar -xzf /tmp/electric-ts.tar.gz -C /opt/electric-ts
 cd /opt/electric-ts
-npm install --silent
+npm ci --silent
 mkdir -p bench-results
 `;
 }
@@ -318,11 +320,11 @@ async function main(): Promise<void> {
     options: {
       mode: { type: "string", default: "parity" },
       axis: { type: "string", default: "write" },
-      location: { type: "string", default: "fsn1" },
+      location: { type: "string", default: "ash" },
       "sut-type": { type: "string" },
       "loadgen-type": { type: "string" },
       repo: { type: "string", default: "https://github.com/WattsBros/electric-ts.git" },
-      branch: { type: "string", default: "main" },
+      branch: { type: "string", default: "HEAD" },
       "out-dir": { type: "string", default: "bench-results/hetzner" },
       "keep-sut": { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
@@ -397,32 +399,23 @@ async function main(): Promise<void> {
     networkId = netRes.network.id;
 
     console.error(`[hetzner] provisioning LoadGen (${plan.loadgenType}) and SUT (${plan.sutType}) in ${plan.location}...`);
-    const [lgRes, sutRes] = await Promise.all([
+    const createServer = async (name: string, serverType: string) =>
       client.req<{
         server: { id: number; public_net: { ipv4: { ip: string } }; private_net: Array<{ ip: string }> };
         action: { id: number };
       }>("POST", "/servers", {
-        name: `electric-loadgen-${runId}`,
-        server_type: plan.loadgenType,
+        name,
+        server_type: serverType,
         location: plan.location,
         image: "ubuntu-24.04",
         ssh_keys: [sshKeyId],
         networks: [networkId],
-      }),
-      client.req<{
-        server: { id: number; public_net: { ipv4: { ip: string } }; private_net: Array<{ ip: string }> };
-        action: { id: number };
-      }>("POST", "/servers", {
-        name: `electric-sut-${runId}`,
-        server_type: plan.sutType,
-        location: plan.location,
-        image: "ubuntu-24.04",
-        ssh_keys: [sshKeyId],
-        networks: [networkId],
-      }),
-    ]);
+      });
 
+    // Provision sequentially so a placement error on server #2 never leaks server #1.
+    const lgRes = await createServer(`electric-loadgen-${runId}`, plan.loadgenType);
     loadgenId = lgRes.server.id;
+    const sutRes = await createServer(`electric-sut-${runId}`, plan.sutType);
     sutId = sutRes.server.id;
     await Promise.all([client.waitAction(lgRes.action.id), client.waitAction(sutRes.action.id)]);
 
@@ -446,15 +439,42 @@ async function main(): Promise<void> {
     console.error(`[hetzner] LoadGen=${lgPubIp} (priv ${lgPrivIp}) | SUT=${sutPubIp} (priv ${sutPrivIp})`);
     await Promise.all([waitForSsh(lgPubIp, privKey), waitForSsh(sutPubIp, privKey)]);
 
+    // Upload tracked git archive directly via SCP so private repos need no GitHub token on VMs
+    const tarball = path.join(keyDir, "electric-ts.tar.gz");
+    console.error(`[hetzner] archiving git ref "${plan.branch}" and uploading to both VMs...`);
+    execFileSync("git", ["archive", "--format=tar.gz", "-o", tarball, plan.branch], { stdio: "inherit" });
+    for (const host of [lgPubIp, sutPubIp]) {
+      const scpRes = spawnSync(
+        "scp",
+        [
+          "-i",
+          privKey,
+          "-o",
+          "StrictHostKeyChecking=no",
+          "-o",
+          "UserKnownHostsFile=/dev/null",
+          tarball,
+          `root@${host}:/tmp/electric-ts.tar.gz`,
+        ],
+        { encoding: "utf8" }
+      );
+      if (scpRes.status !== 0) {
+        throw new Error(`SCP upload to ${host} failed: ${scpRes.stderr}`);
+      }
+    }
+
     console.error(`[hetzner] bootstrapping Postgres 17 + Node 24 on LoadGen...`);
-    sshRun(lgPubIp, privKey, loadgenSetupScript(plan));
+    sshRun(lgPubIp, privKey, loadgenSetupScript());
 
     console.error(`[hetzner] bootstrapping 512MB electric-ts + Elixir Electric containers on SUT...`);
-    sshRun(sutPubIp, privKey, sutSetupScript(plan, lgPrivIp));
+    sshRun(sutPubIp, privKey, sutSetupScript(lgPrivIp));
 
     console.error(`[hetzner] running benchmark suite (${plan.mode}) over private VPC...`);
     const out = sshRun(lgPubIp, privKey, benchmarkRunScript(plan, sutPrivIp));
     console.log(out);
+
+    const containerStats = sshRun(sutPubIp, privKey, "docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}'");
+    console.log("\n## SUT Container Resource Usage (512MB / 1 vCPU cap)\n```\n" + containerStats.trim() + "\n```");
 
     const outDir = path.resolve(a["out-dir"]);
     mkdirSync(outDir, { recursive: true });
