@@ -326,4 +326,62 @@ describe("live queries kept on disk from before the case-mapping change", () => 
       assert.equal(await restart(), 0, "current state is reattached without a snapshot");
     });
   }
+
+  it("fetches table metadata saved without case rules again before rebuilding", async () => {
+    const icu = {
+      name: "en-US-x-icu",
+      byteOrder: false,
+      asciiCase: false,
+      caseRules: "full" as const,
+      deterministic: true,
+    };
+    const current: RelationInfo = { ...rel, defaultCollation: icu, catalogVersion: 3 };
+    // What the previous release saved: no case rules, catalog version 2.
+    const { caseRules: _dropped, ...withoutRules } = icu;
+    const old: RelationInfo = { ...rel, defaultCollation: withoutRules, catalogVersion: 2 };
+    const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-case-catalog-")), "shapes.db");
+    let served = old;
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_schema, table) {
+        return table === "words" ? served : null;
+      },
+      async queryTableSnapshot() {
+        return { relation: served, lsn: 20n, rows };
+      },
+    };
+    const sql = "SELECT id, upper(s) AS u FROM words";
+
+    let handle = "";
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+    try {
+      const { instance } = await manager1.getOrCreateQuery({ sql });
+      handle = instance.handle;
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    served = current;
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
+    try {
+      await manager2.ensureRehydrated();
+      const restored = manager2.getByHandle(handle);
+      assert.ok(restored, "the query keeps its handle");
+      assert.deepEqual(
+        restored.getCurrentOrderedRows().map((r) => r.u).sort(),
+        ["STRASSE", "STRASSE"]
+      );
+      const fences = manager2.getIvmStore().getQueryState(handle)?.fences ?? [];
+      assert.deepEqual(
+        fences.map((f) => f.relation.catalogVersion),
+        [3],
+        "the refreshed metadata is what is saved"
+      );
+    } finally {
+      manager2.close();
+      store2.close();
+    }
+  });
 });

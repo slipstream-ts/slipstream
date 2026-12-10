@@ -18,6 +18,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
 import { coerceTypedValue } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
+import { RELATION_CATALOG_VERSION } from "../pg/wire.ts";
 import type {
   PgOutputTransactionAssembler,
   SchemaChangeEvent,
@@ -3785,7 +3786,27 @@ export class LiveQueryManager {
             ? this.ivmStore.getQueryState(handle)
             : null;
 
-        if (persistedIvm && persistedIvm.queryKey === meta.shapeKey) {
+        // Table metadata saved by an older release lacks what evaluation now relies on (such as
+        // a collation's case rules): fetch it again and rebuild the rows from a snapshot.
+        const staleFences =
+          persistedIvm?.fences.filter(
+            (f) =>
+              f.relation.catalogVersion !== undefined &&
+              f.relation.catalogVersion < RELATION_CATALOG_VERSION
+          ) ?? [];
+        for (const f of staleFences) {
+          this.knownRelationsByName.delete(`${f.relation.schema}.${f.relation.table}`);
+          const fresh = await this.snapshotProvider
+            .getRelationInfo?.(f.relation.schema, f.relation.table)
+            .catch(() => null);
+          if (fresh) this.recordKnownRelation(fresh);
+        }
+
+        if (
+          persistedIvm &&
+          persistedIvm.queryKey === meta.shapeKey &&
+          staleFences.length === 0
+        ) {
           for (const f of persistedIvm.fences) {
             this.recordKnownRelation(f.relation);
           }
