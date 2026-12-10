@@ -605,11 +605,13 @@ export class ResourceGuard {
       const previousLevel = this.currentLevel;
 
       if (initialLevel !== "healthy") {
-        // Tier 1 (soft+): compact logs with tombstone purging & reclaim freed pages.
+        // Tier 1 (soft+): compact logs & reclaim freed pages.
+        // Keep shape tombstones so multi-page `offset=-1` initial pagination never breaks
+        // against `minValidOffset`; live queries handle purged watermarks safely.
         // Start with non-blocking `PASSIVE` checkpoint; if pressure remains high/critical
         // (e.g. a large stale `-wal` file), escalate to `TRUNCATE` before evicting handles!
         compactedShapes =
-          this.shapeTarget?.compactAllShapes({ purgeTombstones: true }) ?? 0;
+          this.shapeTarget?.compactAllShapes({ purgeTombstones: false }) ?? 0;
         compactedQueries =
           this.queryTarget?.compactAllQueries({ purgeTombstones: true }) ?? 0;
         this.reclaimAll("PASSIVE");
