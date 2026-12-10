@@ -285,16 +285,29 @@ interface PendingCall {
 interface PoolSlot {
   worker: Worker;
   inflight: Map<number, PendingCall>;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+/** Default worker count: one per core, at most 4. */
+export function defaultSnapshotWorkerCount(): number {
+  return Math.min(4, Math.max(1, os.availableParallelism?.() ?? 2));
 }
 
 export interface WorkerSnapshotProviderOptions {
   databaseUrl: string;
   poolSize?: number;
+  /**
+   * Stop a worker after it has been idle this long (default 30 s; 0 keeps workers
+   * forever). Each worker is a separate V8 isolate holding tens of MB, which matters
+   * on small machines; a new one starts in a few ms when the next snapshot arrives.
+   */
+  idleTimeoutMs?: number;
 }
 
 export class WorkerSnapshotProvider implements SnapshotProvider {
   private readonly databaseUrl: string;
   private readonly maxWorkers: number;
+  private readonly idleTimeoutMs: number;
   private readonly slots: PoolSlot[] = [];
   private readonly fallback: PostgresSnapshotProvider;
   private nextReqId = 1;
@@ -303,11 +316,8 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
 
   constructor(options: WorkerSnapshotProviderOptions) {
     this.databaseUrl = options.databaseUrl;
-    const defaultSize = Math.min(
-      4,
-      Math.max(1, os.availableParallelism?.() ?? 2)
-    );
-    this.maxWorkers = options.poolSize ?? defaultSize;
+    this.maxWorkers = options.poolSize ?? defaultSnapshotWorkerCount();
+    this.idleTimeoutMs = options.idleTimeoutMs ?? 30_000;
     this.fallback = new PostgresSnapshotProvider(options.databaseUrl);
   }
 
@@ -432,12 +442,28 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
 
   async close(): Promise<void> {
     this.closed = true;
+    for (const s of this.slots) {
+      if (s.idleTimer) clearTimeout(s.idleTimer);
+    }
     const terminations = this.slots.map((s) => s.worker.terminate());
     this.slots.length = 0;
     await Promise.allSettled([
       ...terminations,
       this.fallback.close(),
     ]);
+  }
+
+  private scheduleIdleStop(slot: PoolSlot): void {
+    if (this.idleTimeoutMs <= 0 || this.closed) return;
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    slot.idleTimer = setTimeout(() => {
+      slot.idleTimer = undefined;
+      if (slot.inflight.size > 0) return;
+      const idx = this.slots.indexOf(slot);
+      if (idx !== -1) this.slots.splice(idx, 1);
+      void slot.worker.terminate();
+    }, this.idleTimeoutMs);
+    slot.idleTimer.unref();
   }
 
   private acquireSlot(): PoolSlot | null {
@@ -513,6 +539,7 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           slot.inflight.delete(msg.id);
           if (slot.inflight.size === 0) {
             worker.unref();
+            this.scheduleIdleStop(slot);
           }
 
           if (msg.type === "error") {
@@ -624,6 +651,10 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     }
 
     return new Promise<T>((resolve, reject) => {
+      if (slot.idleTimer) {
+        clearTimeout(slot.idleTimer);
+        slot.idleTimer = undefined;
+      }
       slot.worker.ref();
       slot.inflight.set(req.id, {
         onBatch,

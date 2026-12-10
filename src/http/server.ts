@@ -176,10 +176,17 @@ export async function startElectricServer(
     config.store ??
     new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
       lockTimeoutMs: config.sqliteLockTimeoutMs,
+      cacheSizeMb: envNumber("ELECTRIC_SQLITE_CACHE_MB"),
+      mmapSizeMb: envNumber("ELECTRIC_SQLITE_MMAP_MB"),
     });
+  // ELECTRIC_SNAPSHOT_WORKERS=0 runs snapshots on the main thread, which saves a
+  // V8 isolate per worker on small machines.
+  const workerPoolSize =
+    config.snapshotWorkerPoolSize ?? envNumber("ELECTRIC_SNAPSHOT_WORKERS");
   const useWorkerPool =
     config.useSnapshotWorkerPool ??
-    Boolean(config.databaseUrl && !config.pgStreamFactory);
+    (Boolean(config.databaseUrl && !config.pgStreamFactory) &&
+      workerPoolSize !== 0);
 
   const snapshotProvider: SnapshotProvider | null =
     config.snapshotProvider ??
@@ -187,7 +194,7 @@ export async function startElectricServer(
       ? useWorkerPool
         ? new WorkerSnapshotProvider({
             databaseUrl: config.databaseUrl,
-            poolSize: config.snapshotWorkerPoolSize,
+            poolSize: workerPoolSize,
           })
         : new PostgresSnapshotProvider(config.databaseUrl, config.pgStreamFactory)
       : null);
@@ -2118,6 +2125,16 @@ async function runReplicationWithReconnect(opts: {
       await client.close().catch(() => {});
     }
   }
+}
+
+function envNumber(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`${name} must be a non-negative number, got "${raw}"`);
+  }
+  return n;
 }
 
 /**

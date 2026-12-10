@@ -48,15 +48,20 @@ import { compileSubqueryPlan } from "./subquery-tags.ts";
 
 interface ShapeRoutingMeta {
   eq?: { col: string; val: string };
-  rowKeys: Set<string>;
 }
+
+/**
+ * Shapes holding a row. Almost every row sits in at most one shape per table,
+ * so a lone shape is stored directly and a Set is only made for the second.
+ */
+type RowMembers = ShapeInstance | Set<ShapeInstance>;
 
 interface TableRoutingBucket {
   boundInstances: Set<ShapeInstance>;
   unfiltered: Set<ShapeInstance>;
   complexFiltered: Set<ShapeInstance>;
   equalityIndex: Map<string, Map<string, Set<ShapeInstance>>>;
-  rowMembership: Map<string, Set<ShapeInstance>>;
+  rowMembership: Map<string, RowMembers>;
 }
 
 export interface ShapeManagerOptions {
@@ -113,6 +118,8 @@ export class ShapeManager {
   private globalLastProcessedLsn = 0n;
 
   private readonly inFlightWalBuffers = new Set<CommittedTransaction[]>();
+  /** Entry count of each shape right after its last auto-compaction. */
+  private readonly compactedEntryCounts = new WeakMap<ShapeInstance, number>();
 
   constructor(options: ShapeManagerOptions) {
     this.store = options.store;
@@ -827,7 +834,7 @@ export class ShapeManager {
   private ensureRoutingMeta(instance: ShapeInstance): ShapeRoutingMeta {
     let meta = this.shapeRoutingMeta.get(instance);
     if (!meta) {
-      meta = { rowKeys: new Set() };
+      meta = {};
       this.shapeRoutingMeta.set(instance, meta);
     }
     return meta;
@@ -838,24 +845,23 @@ export class ShapeManager {
     instance: ShapeInstance
   ): void {
     bucket.boundInstances.add(instance);
-    const meta = this.ensureRoutingMeta(instance);
+    // Row membership only matters for shapes routed through the equality index:
+    // an UPDATE that moves a row out of `col = val` may carry no old value for
+    // `col`, so the row key is the only way to find the shape. Unfiltered shapes
+    // see every change on their table anyway, so tracking their rows would cost
+    // a key string per row for nothing. Whether a filtered shape uses the
+    // equality index is only known once its relation is (`registerShapeRouting`),
+    // so every filtered shape is tracked until then.
+    if (!instance.whereFilter) {
+      instance.onRowMembershipChange = undefined;
+      return;
+    }
+    this.ensureRoutingMeta(instance);
     instance.onRowMembershipChange = (rowKey, isMember, inst) => {
-      let set = bucket.rowMembership.get(rowKey);
       if (isMember) {
-        meta.rowKeys.add(rowKey);
-        if (!set) {
-          set = new Set();
-          bucket.rowMembership.set(rowKey, set);
-        }
-        set.add(inst);
+        addRowMember(bucket.rowMembership, rowKey, inst);
       } else {
-        meta.rowKeys.delete(rowKey);
-        if (set) {
-          set.delete(inst);
-          if (set.size === 0) {
-            bucket.rowMembership.delete(rowKey);
-          }
-        }
+        removeRowMember(bucket.rowMembership, rowKey, inst);
       }
     };
   }
@@ -1271,8 +1277,7 @@ export class ShapeManager {
     bucket: TableRoutingBucket | undefined,
     unsubs: Array<() => void>
   ): void {
-    instance.onRowMembershipChange = undefined;
-    if (bucket) this.unregisterShapeRouting(tableKey, bucket, instance);
+    if (bucket) this.unregisterShapeRouting(tableKey, bucket, instance, true);
     this.shapeRoutingMeta.delete(instance);
     for (const unsub of unsubs) unsub();
     const registeredUnsubs = this.dependencyUnsubscribers.get(instance.handle);
@@ -1391,9 +1396,12 @@ export class ShapeManager {
         // state can't be trusted, so send their clients `409 must-refetch`. The error
         // propagates, the LSN is not acknowledged, and Postgres resends the commit.
         for (const shape of touched) {
+          // The rollback removed their new rows from the store, so the row index
+          // is cleaned by a scan.
           this.invalidateShapeInstance(
             shape,
-            `${Date.now()}-${randomUUID().slice(0, 12)}`
+            `${Date.now()}-${randomUUID().slice(0, 12)}`,
+            true
           );
         }
         // Shapes invalidated inside the transaction (TRUNCATE, an isolated shape
@@ -1468,14 +1476,7 @@ export class ShapeManager {
         if (didMutateRows && shape.hasProjectionSubscribers) {
           mutatedDependencyShapes.push(shape);
         }
-        if (
-          this.autoCompactThreshold > 0 &&
-          !shape.subqueryPlan &&
-          !shape.isInvalidated &&
-          shape.totalEntryCount > this.autoCompactThreshold
-        ) {
-          shape.compact({ keepTailCount: this.autoCompactKeepTail });
-        }
+        this.maybeAutoCompact(shape);
       } catch (err) {
         // Per-shape fault isolation: isolate a failing shape via `409 must-refetch`
         // without crashing the WAL replication loop or affecting sibling shapes.
@@ -1560,6 +1561,25 @@ export class ShapeManager {
     return next;
   }
 
+  /**
+   * Compacts a shape's log once it has grown by at least
+   * max(autoCompactThreshold, its size after the last compaction).
+   *
+   * Comparing the raw entry count with the threshold is not enough: a shape
+   * with more live rows than the threshold can never compact below it, so it
+   * would rewrite its whole log on every transaction. Doubling keeps the
+   * amortised cost per appended entry constant.
+   */
+  private maybeAutoCompact(shape: ShapeInstance): void {
+    if (this.autoCompactThreshold <= 0 || shape.subqueryPlan) return;
+    const total = shape.totalEntryCount;
+    if (total <= this.autoCompactThreshold) return;
+    const baseline = this.compactedEntryCounts.get(shape) ?? 0;
+    if (total - baseline <= Math.max(this.autoCompactThreshold, baseline)) return;
+    const stats = shape.compact({ keepTailCount: this.autoCompactKeepTail });
+    this.compactedEntryCounts.set(shape, stats.remainingEntries);
+  }
+
   private async flushDependencyProjections(
     shapes: ShapeInstance[],
     txContext: { lsn: bigint; xid: number }
@@ -1582,7 +1602,9 @@ export class ShapeManager {
     }
     const replacementHandle = `${Date.now()}-${randomUUID().slice(0, 12)}`;
     try {
-      this.invalidateShapeInstance(shape, replacementHandle);
+      // The failed write may have been rolled back, so the store can't list the
+      // rows this shape added to the membership index.
+      this.invalidateShapeInstance(shape, replacementHandle, true);
     } catch {
       shape.invalidate(replacementHandle);
     }
@@ -1732,14 +1754,15 @@ export class ShapeManager {
 
   private invalidateShapeInstance(
     shape: ShapeInstance,
-    replacementHandle: string | null
+    replacementHandle: string | null,
+    scanAllRows = false
   ): void {
     if (shape.isInvalidated) return;
 
     const tableKey = `${shape.definition.schema}.${shape.definition.table}`;
     const bucket = this.tableRouters.get(tableKey);
     if (bucket) {
-      this.unregisterShapeRouting(tableKey, bucket, shape);
+      this.unregisterShapeRouting(tableKey, bucket, shape, scanAllRows);
     }
     if (this.activeByShapeKey.get(shape.shapeKey) === shape) {
       this.activeByShapeKey.delete(shape.shapeKey);
@@ -1778,7 +1801,7 @@ export class ShapeManager {
       for (const parentShape of dependents) {
         if (!parentShape.isInvalidated) {
           const nextParentReplacement = `${Date.now()}-${randomUUID().slice(0, 12)}`;
-          this.invalidateShapeInstance(parentShape, nextParentReplacement);
+          this.invalidateShapeInstance(parentShape, nextParentReplacement, scanAllRows);
         }
       }
     }
@@ -1830,6 +1853,9 @@ export class ShapeManager {
     );
     if (eqMap.size === 0) {
       bucket.complexFiltered.add(instance);
+      // Complex-filtered shapes see every change on the table, so the rows
+      // tracked while the snapshot loaded are not needed.
+      this.dropRowMembership(bucket, instance, false);
       return;
     }
 
@@ -1871,9 +1897,10 @@ export class ShapeManager {
   private unregisterShapeRouting(
     tableKey: string,
     bucket: TableRoutingBucket,
-    instance: ShapeInstance
+    instance: ShapeInstance,
+    scanAllRows = false
   ): void {
-    instance.onRowMembershipChange = undefined;
+    const tracksRows = instance.onRowMembershipChange !== undefined;
     bucket.boundInstances.delete(instance);
     bucket.unfiltered.delete(instance);
     bucket.complexFiltered.delete(instance);
@@ -1892,16 +1919,7 @@ export class ShapeManager {
       meta.eq = undefined;
     }
 
-    if (meta) {
-      for (const rowKey of meta.rowKeys) {
-        const set = bucket.rowMembership.get(rowKey);
-        if (set) {
-          set.delete(instance);
-          if (set.size === 0) bucket.rowMembership.delete(rowKey);
-        }
-      }
-      meta.rowKeys.clear();
-    }
+    if (tracksRows) this.dropRowMembership(bucket, instance, scanAllRows);
 
     if (
       bucket.boundInstances.size === 0 &&
@@ -1912,6 +1930,29 @@ export class ShapeManager {
       this.tableRouters.get(tableKey) === bucket
     ) {
       this.tableRouters.delete(tableKey);
+    }
+  }
+
+  /**
+   * Stops tracking `instance`'s rows and removes them from the membership index.
+   * The store normally holds exactly the rows the shape added. When its writes
+   * may be missing there (rolled back, or already deleted), `scanAllRows` walks
+   * the whole index instead: rare, and bounded by the table's tracked rows.
+   */
+  private dropRowMembership(
+    bucket: TableRoutingBucket,
+    instance: ShapeInstance,
+    scanAllRows: boolean
+  ): void {
+    if (!instance.onRowMembershipChange) return;
+    instance.onRowMembershipChange = undefined;
+    const keys = scanAllRows
+      ? Array.from(bucket.rowMembership.keys())
+      : this.store.getRowKeys
+        ? this.store.getRowKeys(instance.handle)
+        : this.store.getAllRowStates(instance.handle).keys();
+    for (const rowKey of keys) {
+      removeRowMember(bucket.rowMembership, rowKey, instance);
     }
   }
 
@@ -1941,8 +1982,10 @@ export class ShapeManager {
         this.knownRelations.get(`${rel.schema}.${rel.table}`) ?? rel;
       const key = buildRowKey(rootRel, row);
       const members = bucket.rowMembership.get(key);
-      if (members) {
+      if (members instanceof Set) {
         for (const s of members) out.add(s);
+      } else if (members) {
+        out.add(members);
       }
     };
 
@@ -1961,6 +2004,40 @@ export class ShapeManager {
     }
 
     return out;
+  }
+}
+
+function addRowMember(
+  index: Map<string, RowMembers>,
+  rowKey: string,
+  shape: ShapeInstance
+): void {
+  const members = index.get(rowKey);
+  if (members === undefined) {
+    index.set(rowKey, shape);
+  } else if (members instanceof Set) {
+    members.add(shape);
+  } else if (members !== shape) {
+    index.set(rowKey, new Set([members, shape]));
+  }
+}
+
+function removeRowMember(
+  index: Map<string, RowMembers>,
+  rowKey: string,
+  shape: ShapeInstance
+): void {
+  const members = index.get(rowKey);
+  if (members === undefined) return;
+  if (members instanceof Set) {
+    members.delete(shape);
+    if (members.size === 1) {
+      index.set(rowKey, members.values().next().value!);
+    } else if (members.size === 0) {
+      index.delete(rowKey);
+    }
+  } else if (members === shape) {
+    index.delete(rowKey);
   }
 }
 
