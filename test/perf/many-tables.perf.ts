@@ -12,7 +12,7 @@
  *   published. The other outcome is the worst kind of failure: a shape that syncs once
  *   and then never changes again, with nothing to tell the client.
  *
- * What the server leaves behind on purpose: `REPLICA IDENTITY FULL` stays on a table after
+ * What the server leaves behind: `REPLICA IDENTITY FULL` stays on a table after
  * its last shape is gone (the test records it, it does not fail on it).
  */
 

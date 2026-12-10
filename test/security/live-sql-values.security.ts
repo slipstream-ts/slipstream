@@ -1,0 +1,546 @@
+/**
+ * Every value `/v1/query` gives is the value Postgres gives, or the query is refused.
+ *
+ * `/v1/query` keeps the answer to a SQL query current by evaluating the query itself, in
+ * its own expression engine, as rows change. An application that reads an amount, a
+ * date or a filtered list from it treats the answer as what the database says. So for
+ * every expression here the server may do one of two things: give exactly what Postgres
+ * gives for the same SQL over the same rows, or refuse the query (4xx) because it cannot
+ * compute it faithfully. A third outcome, a 200 with another value, a NULL or a missing
+ * row, is wrong data delivered as if it were right.
+ *
+ * Each case is one query. Its answer is compared with Postgres twice: after the first
+ * request, and after rows were inserted and updated (so the values that reach the client
+ * through replication are checked too). Numbers are compared by exact decimal value, in
+ * whatever form they arrive (JSON number or text), so 0.30 equals 0.3 and
+ * 0.30000000000000004 does not. Results of a division that does not terminate are
+ * compared to 15 significant digits.
+ */
+
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { PostgresWireClient } from "../../src/pg/wire.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "../live-pg.ts";
+import { knownGap, messagesOf, openAdmin, qs, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+
+const pgAvailable = await probeLivePostgres();
+
+const ISSUE = "(#108)";
+/** Why a case does not hold today. */
+const GAP = {
+  decimal: `numeric values are computed and delivered as binary floating point, so digits past the 15th to 17th are lost and decimal arithmetic is inexact ${ISSUE}`,
+  division: `a division with a decimal or float operand is done as integer division ${ISSUE}`,
+  bigint: `bigint arithmetic past 2^53 is done in floating point ${ISSUE}`,
+  rounding: `rounding does not follow Postgres (numeric: half away from zero, float8: half to even) ${ISSUE}`,
+  nan: `NaN is delivered as null ${ISSUE}`,
+  dates: `date and interval arithmetic gives NULL instead of a value or a refusal ${ISSUE}`,
+  casts: `the cast is ignored ${ISSUE}`,
+  format: `a computed timestamp is delivered in another format than a stored one, or with less precision ${ISSUE}`,
+  collate: `an expression with a COLLATE clause gives NULL ${ISSUE}`,
+  ordering: `text is ordered and compared by code point, not in the database's collation, so ORDER BY with LIMIT returns other rows ${ISSUE}`,
+  overflow: `an expression Postgres rejects (out of range) is answered with a value, or with a 5xx ${ISSUE}`,
+} as const;
+
+type Why = keyof typeof GAP;
+
+interface Case {
+  /** Shown as the test name. */
+  label: string;
+  sql: (table: string) => string;
+  /** The same query for Postgres: `id` and `v` as text. */
+  truth: (table: string) => string;
+  /** Non-terminating division: compared to 15 significant digits. */
+  inexact?: boolean;
+  /** Postgres raises an error for this query: the server must refuse it. */
+  rejected?: boolean;
+  gap?: Why;
+}
+
+const value = (expr: string, gap?: Why, inexact = false): Case => ({
+  label: expr,
+  sql: (t) => `SELECT id, (${expr}) AS v FROM "${t}"`,
+  truth: (t) => `SELECT id::text AS id, (${expr})::text AS v FROM "${t}"`,
+  gap,
+  inexact,
+});
+const approx = (expr: string, gap?: Why): Case => value(expr, gap, true);
+const where = (pred: string, gap?: Why): Case => ({
+  label: `WHERE ${pred}`,
+  sql: (t) => `SELECT id FROM "${t}" WHERE ${pred}`,
+  truth: (t) => `SELECT id::text AS id, NULL::text AS v FROM "${t}" WHERE ${pred}`,
+  gap,
+});
+const grouped = (agg: string, gap?: Why, inexact = false): Case => ({
+  label: `${agg} GROUP BY j`,
+  sql: (t) => `SELECT j AS id, ${agg} AS v FROM "${t}" GROUP BY j`,
+  truth: (t) => `SELECT j::text AS id, (${agg})::text AS v FROM "${t}" GROUP BY j`,
+  gap,
+  inexact,
+});
+const rejected = (expr: string, gap?: Why): Case => ({ ...value(expr, gap), label: `${expr} (Postgres: out of range or invalid)`, rejected: true });
+
+const CASES: Case[] = [
+  // Decimal numbers (numeric): money, quantities, rates.
+  value("a"),
+  value("a + b", "decimal"),
+  value("a - b", "decimal"),
+  value("a * b", "decimal"),
+  value("a * 100", "decimal"),
+  value("-a"),
+  value("abs(a)"),
+  value("a % 2", "decimal"),
+  value("round(a, 2)"),
+  value("round(a)", "rounding"),
+  value("trunc(a, 1)"),
+  value("a::int", "rounding"),
+  value("a::numeric(10,2)", "casts"),
+  value("a::text"),
+  value("(a + b)::float8", "decimal"),
+  approx("a / 3"),
+  approx("a / b"),
+  where("a + b = 0.3", "decimal"),
+  where("a * 3 = 0.3", "decimal"),
+  where("a > 0.1"),
+  where("a = 0.1"),
+  where("round(a, 2) = 1.01"),
+  where("abs(a) = 2.5"),
+  // Decimal numbers with more digits than a double holds: balances, token amounts.
+  value("p", "decimal"),
+  value("p + 1", "decimal"),
+  value("p * 2", "decimal"),
+  value("-p", "decimal"),
+  value("p::text", "decimal"),
+  where("p = 12345678901.12345678", "decimal"),
+  where("p > 12345678901.12345677", "decimal"),
+  where("p < 99999999999999999999.99"),
+  // Integers.
+  value("i"),
+  value("i + 1"),
+  value("i * 1000"),
+  value("i * i"),
+  value("-i"),
+  value("abs(i)"),
+  value("i / 2"),
+  value("i / j"),
+  value("i % 2"),
+  value("-5 / 2"),
+  value("-5 % 3"),
+  value("7 / 2 * 2"),
+  value("5 / 2"),
+  value("5.0 / 2", "division"),
+  value("i / 2.0", "division"),
+  value("i::float8 / 2", "division"),
+  approx("i::numeric / 3", "division"),
+  value("i::text"),
+  value("i::smallint"),
+  value("i::bool"),
+  value("'12'::int + i"),
+  value("i::bigint * 3000000000"),
+  value("2 ^ 10"),
+  value("i | 4"),
+  value("i & 3"),
+  value("i << 2"),
+  where("i / j = 3"),
+  where("i / 2 = 3"),
+  where("i + 1 > 0"),
+  where("i * 2 > 0"),
+  // Large integers (bigint): ids, counters, amounts in the smallest unit.
+  value("big"),
+  value("big + 1", "bigint"),
+  value("big - 1", "bigint"),
+  value("big * 2", "bigint"),
+  value("big / 2", "bigint"),
+  value("big::text"),
+  where("big > 9007199254740992"),
+  where("big = 9007199254740993"),
+  // Floating point.
+  value("f"),
+  value("f * 3"),
+  value("f + 0.2"),
+  value("round(f)", "rounding"),
+  value("floor(f)"),
+  value("ceil(f)"),
+  value("f::int", "rounding"),
+  value("f::numeric", "casts"),
+  value("f::text"),
+  value("sqrt(abs(f))"),
+  where("f = 0.1"),
+  where("f > 2"),
+  value("g", "nan"),
+  value("g + 1", "nan"),
+  value("g::text"),
+  where("g = 'NaN'"),
+  where("g > 1e299"),
+  where("g IS NULL"),
+  where("g <> g"),
+  // Text.
+  value("s"),
+  value("upper(s)"),
+  value("lower(s)"),
+  value("length(s)"),
+  value("char_length(s)"),
+  value("octet_length(s)"),
+  value("s || '!'"),
+  value("substring(s from 2 for 3)"),
+  value("trim(s)"),
+  value("left(s, 2)"),
+  value("replace(s, 'p', 'P')"),
+  value("reverse(s)"),
+  value("position('p' in s)"),
+  value("lpad(s, 8, '*')"),
+  value("md5(s)"),
+  value("s = 'apple'"),
+  value("s LIKE 'a%'"),
+  value("s ILIKE 'B%'"),
+  value(`s COLLATE "C" < 'b'`, "collate"),
+  where("s = 'apple'"),
+  where("s = 'apple '"),
+  where("s LIKE '%p%'"),
+  where("s ~ '^[a-c]'"),
+  where("upper(s) = 'APPLE'"),
+  where("s IN ('apple', '')"),
+  where("length(s) > 5"),
+  where("s IS DISTINCT FROM 'apple'"),
+  where(`s COLLATE "C" > 'B'`, "collate"),
+  // Dates and times.
+  value("d"),
+  value("d::text"),
+  value("d + 1", "dates"),
+  value("d - 1", "dates"),
+  value("d + interval '1 month'", "dates"),
+  value("d - date '2024-01-01'", "dates"),
+  value("extract(year from d)", "dates"),
+  value("extract(dow from d)", "dates"),
+  value("date_trunc('month', d)", "dates"),
+  value("d::timestamp", "casts"),
+  value("to_char(d, 'YYYY-MM-DD')"),
+  value("ts"),
+  value("ts::text"),
+  value("ts + interval '1 day'", "dates"),
+  value("ts - interval '1 month'", "dates"),
+  value("ts::date", "casts"),
+  value("extract(epoch from ts)", "format"),
+  value("extract(hour from ts)"),
+  value("date_trunc('hour', ts)", "format"),
+  value("ts AT TIME ZONE 'America/New_York'"),
+  value("to_char(ts, 'YYYY-MM-DD HH24:MI')"),
+  value("age(ts, timestamptz '2000-01-01')"),
+  where("d > '2024-02-01'"),
+  where("d = '2024-02-29'"),
+  where("d + 1 = '2024-03-01'", "dates"),
+  where("ts > '2024-06-01'"),
+  where("ts::date = '2024-03-10'"),
+  where("extract(year from ts) = 2024"),
+  where("date_trunc('day', ts) = '2024-11-03'", "format"),
+  // NULL and three-valued logic.
+  value("n"),
+  value("n + 1"),
+  value("coalesce(n, -1)"),
+  value("n IS NULL"),
+  value("n > 0"),
+  value("nullif(n, 0)"),
+  value("n = NULL"),
+  value("NOT (n > 0)"),
+  value("n IN (0, 5)"),
+  value("n NOT IN (0, 5)"),
+  value("n BETWEEN 0 AND 5"),
+  value("CASE WHEN n > 0 THEN 'pos' WHEN n = 0 THEN 'zero' ELSE 'other' END"),
+  value("greatest(n, 3)"),
+  value("least(n, 3)"),
+  value("flag"),
+  value("flag AND n > 0"),
+  value("flag OR n > 0"),
+  value("NOT flag"),
+  value("flag IS TRUE"),
+  value("flag IS NOT FALSE"),
+  where("n IS NULL"),
+  where("n IS NOT NULL"),
+  where("n > 0"),
+  where("NOT (n > 0)"),
+  where("n NOT IN (0, 5)"),
+  where("n IN (0, NULL)"),
+  where("n NOT IN (0, NULL)"),
+  where("coalesce(n, 0) = 0"),
+  where("n = 0 OR flag"),
+  where("flag"),
+  where("NOT flag"),
+  where("flag IS NULL"),
+  where("flag = (n > 0)"),
+  where("n BETWEEN -3 AND 5"),
+  // Aggregates.
+  grouped("count(*)"),
+  grouped("count(n)"),
+  grouped("count(DISTINCT n)"),
+  grouped("sum(i)"),
+  grouped("sum(a)", "decimal"),
+  grouped("sum(p)", "decimal"),
+  grouped("sum(big)"),
+  grouped("sum(f)"),
+  grouped("avg(i)", undefined, true),
+  grouped("avg(a)", undefined, true),
+  grouped("min(a)"),
+  grouped("max(p)", "decimal"),
+  grouped("max(big)"),
+  grouped(`min(s COLLATE "C")`, "collate"),
+  grouped("max(d)"),
+  grouped("max(ts)"),
+  grouped("bool_and(flag)"),
+  grouped("bool_or(flag)"),
+  // What Postgres rejects must not get an answer.
+  rejected("i / (j - j)"),
+  rejected("i + 2147483647", "overflow"),
+  rejected("i::smallint * 30000", "overflow"),
+  rejected("big * 4", "overflow"),
+  rejected("s::int"),
+  rejected("sqrt(-1.0 - abs(f))", "overflow"),
+  { ...where("i + 2147483647 > 0", "overflow"), label: "WHERE i + 2147483647 > 0 (Postgres: out of range or invalid)", rejected: true },
+];
+
+/** Text order, for a database whose collation is a language's (most are) and not "C". */
+const ORDERING: Case[] = [
+  value("s < 'b'", "ordering"),
+  where("s > 'B'"),
+  {
+    label: "ORDER BY s LIMIT 3",
+    sql: (t) => `SELECT id, s AS v FROM "${t}" ORDER BY s LIMIT 3`,
+    truth: (t) => `SELECT id::text AS id, s AS v FROM "${t}" ORDER BY s LIMIT 3`,
+    gap: "ordering",
+  },
+  {
+    label: "ORDER BY s DESC LIMIT 3",
+    sql: (t) => `SELECT id, s AS v FROM "${t}" ORDER BY s DESC LIMIT 3`,
+    truth: (t) => `SELECT id::text AS id, s AS v FROM "${t}" ORDER BY s DESC LIMIT 3`,
+    gap: "ordering",
+  },
+  { label: "min(s)", sql: (t) => `SELECT 1 AS id, min(s) AS v FROM "${t}"`, truth: (t) => `SELECT '1' AS id, min(s) AS v FROM "${t}"`, gap: "ordering" },
+  { label: "max(s)", sql: (t) => `SELECT 1 AS id, max(s) AS v FROM "${t}"`, truth: (t) => `SELECT '1' AS id, max(s) AS v FROM "${t}"`, gap: "ordering" },
+];
+
+// a, b, p, i, j, big, f, g, s, d, ts, n, flag
+const ROWS = [
+  `0.1, 0.2, 12345678901.12345678, 7, 2, 9007199254740993, 0.1, 'NaN', 'apple', '2024-01-31', '2024-03-10 01:30:00-05', NULL, true`,
+  `1.005, 0.01, 99999999999999999999.99, -7, 2, 4611686018427387903, 2.5, 'Infinity', 'Banana', '2024-02-29', '2024-11-03 01:30:00-04', 5, false`,
+  `2.675, 0.005, 0.000000000000000001, 30000, 1, -4611686018427387904, -2.5, '-Infinity', 'cherry pie', '2023-12-31', '1999-12-31 23:59:59.999999+00', 0, NULL`,
+  `-2.5, 1.5, 123456789012345678, 0, 3, 1, 3.5, 1e300, '', '2024-03-31', '2024-06-15 12:00:00+00', -3, true`,
+  `3.5, -3.5, -0.00000001, 1, 5, 2, 0.30000000000000004, NULL, '日本 go', '0001-01-01', '2038-01-19 03:14:08+00', 10, false`,
+  `0.5, 2.5, 1, 100, 7, 3, 123456.789, 5e-324, 'apple ', '2024-12-25', '2024-01-01 00:00:00+00', NULL, true`,
+];
+
+/** The exact decimal value of a number written as text, or null when it is not one. */
+function decimal(text: string): string | null {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text.trim());
+  if (!m) return null;
+  let int = m[2]!;
+  let frac = m[3] ?? "";
+  const exp = Number(m[4] ?? 0);
+  if (exp > 0) {
+    frac = frac.padEnd(exp, "0");
+    int += frac.slice(0, exp);
+    frac = frac.slice(exp);
+  } else if (exp < 0) {
+    int = int.padStart(-exp + 1, "0");
+    frac = int.slice(int.length + exp) + frac;
+    int = int.slice(0, int.length + exp);
+  }
+  int = int.replace(/^0+(?=\d)/, "");
+  frac = frac.replace(/0+$/, "");
+  const zero = /^0*$/.test(int) && frac === "";
+  return (zero ? "" : m[1]) + int + (frac ? `.${frac}` : "");
+}
+
+function sameValue(server: unknown, pg: string | null | undefined, inexact: boolean): boolean {
+  if (pg === null || pg === undefined) return server === null || server === undefined;
+  if (server === null || server === undefined) return false;
+  if (typeof server === "boolean") return pg === String(server);
+  if (typeof server === "object") return JSON.stringify(server) === pg;
+  const text = String(server);
+  if (typeof server === "string" && text === pg) return true;
+  const a = decimal(text);
+  const b = decimal(pg);
+  if (a === null || b === null) return false;
+  if (a === b) return true;
+  return inexact && Number(a).toPrecision(15) === Number(b).toPrecision(15);
+}
+
+interface Outcome {
+  /** Status and start of the body when the server did not answer 200. */
+  refused?: string;
+  status: number;
+  handle: string;
+  offset: string;
+  rows: Map<string, unknown>;
+  /** Differences from Postgres, per phase. */
+  problems: string[];
+}
+
+interface Setup {
+  /** Runs in another database, created for the suite with this ICU locale. */
+  icuLocale?: string;
+  create: (table: string) => string;
+  /** Rows the first answer is built from. */
+  rows: (table: string) => string;
+  /** One transaction of inserts and updates after the first answer. */
+  changes: (table: string) => string;
+}
+
+function suite(title: string, CASES: Case[], setup: Setup): void {
+  describe(title, { skip: !pgAvailable }, () => {
+    /** Connection to the default test database: creates and drops the suite's own, if it has one. */
+    let owner: PostgresWireClient | undefined;
+    let database: string | undefined;
+    let unavailable: string | undefined;
+    let admin: PostgresWireClient;
+    let server: TargetServer;
+    const table = `lsv_${uniqueTag()}`;
+    const outcomes = new Map<Case, Outcome>();
+
+    async function pull(c: Case): Promise<void> {
+      const o = outcomes.get(c)!;
+      if (o.refused) return;
+      for (let i = 0; i < 20; i++) {
+        const res = await request(server.port, `/v1/query?${qs({ sql: c.sql(table), offset: o.offset, ...(o.handle ? { handle: o.handle } : {}) })}`, {
+          timeoutMs: 30_000,
+        });
+        o.status = res.status;
+        if (res.status !== 200) {
+          o.refused = `${res.status} ${res.body.slice(0, 160)}`;
+          return;
+        }
+        o.handle = res.headers["electric-handle"] ?? o.handle;
+        o.offset = res.headers["electric-offset"] ?? o.offset;
+        for (const message of messagesOf(res)) {
+          const operation = message.headers?.operation;
+          if (!operation) continue;
+          const row = message.value as { id: unknown; v?: unknown };
+          if (operation === "delete") o.rows.delete(String(row.id));
+          else o.rows.set(String(row.id), row.v);
+        }
+        if ("electric-up-to-date" in res.headers) return;
+      }
+    }
+
+    async function pullAll(): Promise<void> {
+      // In batches: the server builds a limited number of new live queries at a time.
+      for (let i = 0; i < CASES.length; i += 16) await Promise.all(CASES.slice(i, i + 16).map(pull));
+    }
+
+    async function compare(phase: string): Promise<void> {
+      for (const c of CASES) {
+        const o = outcomes.get(c)!;
+        if (o.refused) continue;
+        if (c.rejected) {
+          o.problems.push(`${phase}: answered 200 with ${o.rows.size} rows, e.g. ${JSON.stringify([...o.rows.values()][0])}`);
+          continue;
+        }
+        const truth = new Map((await rowsOf(admin, c.truth(table))).map((r) => [String(r.id), r.v]));
+        const isFilter = c.label.startsWith("WHERE ");
+        for (const [id, v] of truth) {
+          if (!o.rows.has(id)) o.problems.push(`${phase}: row ${id} is missing`);
+          else if (!isFilter && !sameValue(o.rows.get(id), v, c.inexact === true)) {
+            o.problems.push(`${phase}: row ${id} is ${JSON.stringify(o.rows.get(id))}, Postgres has ${JSON.stringify(v)}`);
+          }
+        }
+        for (const id of o.rows.keys()) if (!truth.has(id)) o.problems.push(`${phase}: row ${id} is not in Postgres' answer`);
+      }
+    }
+
+    /** Waits until the server has stored everything committed so far. */
+    async function applied(lsn: string): Promise<void> {
+      for (const deadline = Date.now() + 20_000; Date.now() < deadline; ) {
+        const rows = await rowsOf(admin, `SELECT confirmed_flush_lsn >= '${lsn}'::pg_lsn AS past FROM pg_replication_slots WHERE slot_name = '${server.slotName}'`);
+        if (rows[0]?.past === "t") return sleep(300);
+        await sleep(50);
+      }
+      throw new Error("the server did not apply the changes within 20 s");
+    }
+
+    before(async () => {
+      let databaseUrl: string | undefined;
+      if (setup.icuLocale) {
+        owner = await openAdmin();
+        database = `lsv_db_${uniqueTag()}`;
+        try {
+          await owner.query(`CREATE DATABASE "${database}" TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE '${setup.icuLocale}' LOCALE 'C'`);
+        } catch (err) {
+          // A Postgres built without ICU: nothing to compare with.
+          unavailable = `no database with the ${setup.icuLocale} collation: ${String(err).slice(0, 200)}`;
+          database = undefined;
+          return;
+        }
+        const url = new URL(LIVE_PG_URL);
+        url.pathname = `/${database}`;
+        databaseUrl = url.toString();
+        admin = PostgresWireClient.fromUrl(databaseUrl, false);
+        await admin.connect();
+      } else {
+        admin = await openAdmin();
+      }
+      await admin.query(setup.create(table));
+      await admin.query(setup.rows(table));
+      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, ...(databaseUrl ? { databaseUrl } : {}) });
+      // Postgres' answers are read in the session settings the server uses for its own.
+      await admin.query(`SET bytea_output = 'hex'; SET DateStyle = 'ISO, DMY'; SET TimeZone = 'UTC'; SET extra_float_digits = 1; SET IntervalStyle = 'iso_8601'`);
+
+      for (const c of CASES) outcomes.set(c, { status: 0, handle: "", offset: "-1", rows: new Map(), problems: [] });
+      await pullAll();
+      await compare("first answer");
+
+      // New rows, and new values in the old ones: everything now arrives through replication.
+      await admin.query(`BEGIN; ${setup.changes(table)} COMMIT;`);
+      const lsn = (await rowsOf(admin, `SELECT pg_current_wal_lsn() AS lsn`))[0]!.lsn!;
+      await applied(lsn);
+      await pullAll();
+      await compare("after changes");
+    });
+
+    after(async () => {
+      await server?.stop().catch(() => {});
+      if (admin) {
+        await server?.dropReplicationObjects(admin).catch(() => {});
+        await admin.query(`DROP TABLE IF EXISTS "${table}"`).catch(() => {});
+        await admin.close().catch(() => {});
+      }
+      if (database) await owner?.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`).catch(() => {});
+      await owner?.close().catch(() => {});
+    });
+
+    for (const c of CASES) {
+      it(c.label, c.gap ? knownGap(GAP[c.gap]) : {}, (t) => {
+        if (unavailable) return t.skip(unavailable);
+        const o = outcomes.get(c);
+        assert.ok(o, "the case was not run");
+        if (o.refused) {
+          // Refusing is always allowed, as the client's mistake or the server's limit: never as a server error.
+          assert.ok(o.status >= 400 && o.status < 500, `refused with ${o.refused}`);
+          return;
+        }
+        assert.deepEqual(o.problems.slice(0, 4), [], `${o.problems.length} differences from Postgres`);
+      });
+    }
+
+    it("the server is still running", (t) => {
+      if (unavailable) return t.skip(unavailable);
+      assert.ok(server.alive(), `the server ended: ${server.logs().slice(-400)}`);
+    });
+  });
+}
+
+suite("live SQL answers are what Postgres answers", CASES, {
+  create: (t) =>
+    `CREATE TABLE "${t}" (id int PRIMARY KEY, a numeric, b numeric, p numeric, i int, j int, big bigint, f float8, g float8,
+       s text, d date, ts timestamptz, n int, flag bool)`,
+  rows: (t) => ROWS.map((row, k) => `INSERT INTO "${t}" VALUES (${k}, ${row});`).join("\n"),
+  changes: (t) =>
+    `${ROWS.map((row, k) => `INSERT INTO "${t}" VALUES (${1000 + k}, ${row});`).join("\n")}
+     UPDATE "${t}" SET a = a + 1.1, b = b - 0.1, p = p + 0.00000001, i = i + 3, f = f * 2,
+       g = CASE WHEN g = 'NaN' THEN 1.5 WHEN g IS NULL THEN 'NaN' ELSE g END,
+       s = s || 'x', d = d + 7, ts = ts + interval '36 hours', n = coalesce(n, 0) + 1, flag = NOT coalesce(flag, false)
+     WHERE id < 1000;`,
+});
+
+suite("live SQL text order in a database with a language collation", ORDERING, {
+  icuLocale: "en-US",
+  create: (t) => `CREATE TABLE "${t}" (id int PRIMARY KEY, s text)`,
+  rows: (t) => `INSERT INTO "${t}" VALUES (1, 'apple'), (2, 'Banana'), (3, 'cherry'), (4, 'Zebra'), (5, 'éclair'), (6, '_x'), (7, 'apple pie'), (8, 'Apple')`,
+  changes: (t) => `INSERT INTO "${t}" VALUES (9, 'Avocado'), (10, 'zucchini'), (11, 'banana'); UPDATE "${t}" SET s = 'Yam' WHERE id = 1;`,
+});
