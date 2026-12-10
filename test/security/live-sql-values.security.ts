@@ -39,6 +39,8 @@ const GAP = {
   collate: `an expression with a COLLATE clause gives NULL ${ISSUE}`,
   ordering: `text is ordered and compared by code point, not in the database's collation, so ORDER BY with LIMIT returns other rows ${ISSUE}`,
   overflow: `an expression Postgres rejects (out of range) is answered with a value, or with a 5xx ${ISSUE}`,
+  caseMapping: `upper(), lower() and initcap() use full Unicode case mapping where the database maps one character to one (ß, ligatures, İ, a final Σ), and initcap() treats accented letters as word breaks ${ISSUE}`,
+  likeChar: `LIKE's _ and a regular expression's . do not match one character outside the Basic Multilingual Plane (an emoji), and ILIKE folds İ and a final Σ differently ${ISSUE}`,
 } as const;
 
 type Why = keyof typeof GAP;
@@ -316,6 +318,72 @@ const ORDERING: Case[] = [
   { label: "max(s)", sql: (t) => `SELECT 1 AS id, max(s) AS v FROM "${t}"`, truth: (t) => `SELECT '1' AS id, max(s) AS v FROM "${t}"`, gap: "ordering" },
 ];
 
+/**
+ * Text beyond ASCII: what a function does with a character is the database's to say. Postgres with a libc locale (the
+ * default nearly everywhere) maps one character to one, so `upper('straße')` is `STRAßE`; an ICU database answers
+ * `STRASSE`. The expected values are read from the database the server runs against, whichever it is.
+ */
+const TEXT: Case[] = [
+  value("s"),
+  value("upper(s)", "caseMapping"),
+  value("lower(s)", "caseMapping"),
+  value("initcap(s)", "caseMapping"),
+  value("upper(lower(s))", "caseMapping"),
+  value("length(s)"),
+  value("char_length(s)"),
+  value("octet_length(s)"),
+  value("left(s, 1)"),
+  value("right(s, 1)"),
+  value("substring(s from 1 for 2)"),
+  value("substr(s, 2, 3)"),
+  value("reverse(s)"),
+  value("strpos(s, 'e')"),
+  value("position('B' in s)"),
+  value("lpad(s, 10, '*')"),
+  value("rpad(s, 10, '😀')"),
+  value("s || '!'"),
+  value("concat(s, id)"),
+  value("replace(s, 'ß', 'ss')"),
+  value("repeat(s, 2)"),
+  value("split_part(s, ' ', 1)"),
+  value("btrim(s)"),
+  value("trim(both '😀' from s)"),
+  value("starts_with(s, '😀')"),
+  value("s = 'école'"),
+  value("s LIKE '_ emoji'", "likeChar"),
+  value("s LIKE 'A_B'", "likeChar"),
+  value("s LIKE '___'", "likeChar"),
+  value("s LIKE 'stra_e'"),
+  value("s ILIKE 'STRASSE'"),
+  value("s ILIKE 'STRAßE'"),
+  value("s ILIKE 'ångström'"),
+  value("s ILIKE 'istanbul'", "likeChar"),
+  value("s ILIKE 'σίσυφος'", "likeChar"),
+  value("s ~ '^.{3}$'", "likeChar"),
+  value("s ~* '^ångström$'"),
+  value("s ~* '^istanbul$'"),
+  value("upper(s) = lower(s)", "caseMapping"),
+  where("upper(s) = 'STRASSE'", "caseMapping"),
+  where("upper(s) = 'STRAßE'", "caseMapping"),
+  where("upper(s) = 'ÉCOLE'"),
+  where("upper(s) = 'FI'", "caseMapping"),
+  where("lower(s) = 'istanbul'", "caseMapping"),
+  where("lower(s) = 'ångström'"),
+  where("lower(s) = 'σίσυφοσ'", "caseMapping"),
+  where("s LIKE '_ emoji'", "likeChar"),
+  where("s LIKE '_'"),
+  where("s ILIKE 'ISTANBUL'", "likeChar"),
+  where("s ILIKE 'ｆｕｌｌ'"),
+  where("length(s) = 3"),
+  where("length(s) = 1"),
+];
+
+const TEXTS = [
+  "straße", "STRASSE", "😀 emoji", "İstanbul", "istanbul", "ISTANBUL", "ıstanbul", "ﬁ", "FI", "e\u0301cole", "école", "ÉCOLE", "ÅNGSTRÖM", "ångström",
+  "ΣΊΣΥΦΟΣ", "σίσυφος", "ǆ", "ǅ", "ŉ", "a b", "A😀B", "日本語", "ｆｕｌｌ", "ＦＵＬＬ", "ǰ", "ß", "o'neil mc-donald", "éa ça_va",
+];
+const quoted = (text: string): string => `'${text.replaceAll("'", "''")}'`;
+
 // a, b, p, i, j, big, f, g, s, d, ts, n, flag
 const ROWS = [
   `0.1, 0.2, 12345678901.12345678, 7, 2, 9007199254740993, 0.1, 'NaN', 'apple', '2024-01-31', '2024-03-10 01:30:00-05', NULL, true`,
@@ -543,4 +611,13 @@ suite("live SQL text order in a database with a language collation", ORDERING, {
   create: (t) => `CREATE TABLE "${t}" (id int PRIMARY KEY, s text)`,
   rows: (t) => `INSERT INTO "${t}" VALUES (1, 'apple'), (2, 'Banana'), (3, 'cherry'), (4, 'Zebra'), (5, 'éclair'), (6, '_x'), (7, 'apple pie'), (8, 'Apple')`,
   changes: (t) => `INSERT INTO "${t}" VALUES (9, 'Avocado'), (10, 'zucchini'), (11, 'banana'); UPDATE "${t}" SET s = 'Yam' WHERE id = 1;`,
+});
+
+suite("live SQL text functions on text beyond ASCII", TEXT, {
+  create: (t) => `CREATE TABLE "${t}" (id int PRIMARY KEY, s text)`,
+  rows: (t) => `INSERT INTO "${t}" VALUES ${TEXTS.map((text, k) => `(${k}, ${quoted(text)})`).join(", ")}`,
+  // The same texts again as new rows, and every old row takes its neighbour's text.
+  changes: (t) =>
+    `INSERT INTO "${t}" VALUES ${TEXTS.map((text, k) => `(${1000 + k}, ${quoted(text)})`).join(", ")};
+     ${TEXTS.map((_, k) => `UPDATE "${t}" SET s = ${quoted(TEXTS[(k + 1) % TEXTS.length]!)} WHERE id = ${k};`).join("\n")}`,
 });
