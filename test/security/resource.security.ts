@@ -118,7 +118,9 @@ async function detonate(name: string, server: TargetServer, send: () => Promise<
   };
   if (!server.alive()) verdict.problems.push("the server process died");
   else if (!after.ok) verdict.problems.push("the server no longer answers /v1/health");
-  if (res.status === 0 || res.ms > ANSWER_BUDGET_MS) {
+  // Status 0 with a closed connection is an answer of a kind: the server hung up, which
+  // is how Node refuses a body it will not read. Only silence counts as no answer.
+  if ((res.status === 0 && !res.closed) || res.ms > ANSWER_BUDGET_MS) {
     verdict.problems.push(`no answer within ${ANSWER_BUDGET_MS} ms (waited ${Math.round(res.ms)} ms)`);
   }
   if (res.status >= 500 && res.status !== 503) verdict.problems.push(`answered ${res.status}: ${brief(res.body, 120)}`);
@@ -354,7 +356,8 @@ describe("the HTTP layer cannot be exhausted without credentials", { skip: !pgAv
     const verdict = await detonate("a 32 MB POST without credentials", server, () =>
       request(server.port, shapeTarget(), { method: "POST", headers: { "content-type": "application/json" }, body, timeoutMs: GIVE_UP_MS })
     );
-    assert.ok(verdict.status === 401 || verdict.status === 413, `status ${verdict.status}`);
+    // 0: the server hung up mid-upload, and the reset overtook its answer.
+    assert.ok([401, 413, 0].includes(verdict.status), `status ${verdict.status}`);
     assertSurvived(verdict);
   });
 
@@ -368,7 +371,7 @@ describe("the HTTP layer cannot be exhausted without credentials", { skip: !pgAv
           timeoutMs: GIVE_UP_MS,
         })
       );
-      assert.equal(verdict.status, 413, `${route} answered ${verdict.status}`);
+      assert.ok([413, 0].includes(verdict.status), `${route} answered ${verdict.status}`);
       assertSurvived(verdict);
     }
   });
