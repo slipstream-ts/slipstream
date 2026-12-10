@@ -61,6 +61,9 @@ const CASE_MAPPING = [
   filter("lower(s) = 'σίσυφοσ'"),
   filter("s ILIKE 'İSTANBUL'"),
   filter("s LIKE '_ emoji'"),
+  // A subquery's result keeps its column's collation ("C" here).
+  value("upper((SELECT c FROM t t2 WHERE t2.id = t.id))"),
+  "SELECT upper((SELECT c FROM t WHERE id = 9)) AS v",
   // No table: the database default still decides.
   "SELECT upper('straße') AS v, lower('ΣΑΣ') AS w, upper('ﬁ') AS x",
 ];

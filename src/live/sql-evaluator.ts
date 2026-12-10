@@ -1298,6 +1298,13 @@ function lastTypeName(typeName: TypeName | undefined): string | undefined {
 }
 
 /** The collation Postgres would derive for the text value of an expression. */
+const subLinkCollations = new WeakMap<object, PgCollationInfo | null>();
+
+/** Records the collation of a scalar or ARRAY subquery's result (`undefined`: the default). */
+export function recordSubLinkCollation(node: object, collation: PgCollationInfo | undefined): void {
+  subLinkCollations.set(node, collation ?? null);
+}
+
 function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDerivation {
   if (!node) return { kind: "none" };
   const cached = collationDerivationCache.get(node);
@@ -1338,7 +1345,9 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
       result = target && BYTEWISE_TYPE_NAMES.has(target) ? { kind: "bytes" } : { kind: "default" };
     }
   } else if ("SubLink" in node) {
-    result = { kind: "default" };
+    // A scalar or ARRAY subquery takes its output column's collation (recorded when compiled).
+    const collation = subLinkCollations.get(node);
+    result = collation ? { kind: "implicit", collation } : { kind: "default" };
   } else {
     let children = childExpressionNodes(node);
     if ("CaseExpr" in node && node.CaseExpr) {

@@ -76,6 +76,7 @@ import {
   evaluateWindowCallForPartition,
   isAggregateFuncCall,
   isWindowFuncCall,
+  recordSubLinkCollation,
   RowLayout,
   sqlCompareTotalOrder,
   SqlRowTuple,
@@ -3924,6 +3925,7 @@ function attachExpressionSublinks(
         },
       };
       const subCompiled = compileSelectStmt(subStmt, uncorrEnv, false);
+      noteSubLinkCollation(wrapperNode, sl, subCompiled);
       const summaryStream = summarizeSubqueryStream(
         subCompiled,
         sl.subLinkType ?? "EXPR_SUBLINK",
@@ -4012,6 +4014,7 @@ function attachExpressionSublinks(
     };
 
     const subCompiled = compileCorrelatedSelectOptimized(subStmt, subEnv);
+    noteSubLinkCollation(wrapperNode, sl, subCompiled);
     const summaryByDomainKey = summarizeSubqueryStream(
       subCompiled,
       sl.subLinkType ?? "EXPR_SUBLINK",
@@ -4103,6 +4106,8 @@ function compileCorrelatedSelectOptimized(
           tableAlias: aliasName,
           name: colAliases?.[idx] ?? col.name,
           index: idx,
+          typeName: (col.dimensions ?? 0) > 0 ? `${col.typeName}[]` : col.typeName,
+          collation: col.collation,
         }));
         const outerSlotMap = new Map<string, number>();
         for (let c = 0; c < corrKeys.length; c++) {
@@ -4548,6 +4553,8 @@ function finishPostWhereSelectPipeline(
     tableAlias: "",
     name: t.name,
     index: idx,
+    typeName: inferProjectedColumnType(t, current.layout),
+    collation: inferProjectedColumnCollation(t, current.layout),
   }));
   if (keepCorr) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -4661,6 +4668,23 @@ function defaultEmptySublinkValue(subLinkType: string): SublinkRuntimeValue {
     default:
       return EMPTY_SCALAR_SUBLINK;
   }
+}
+
+/**
+ * A scalar or ARRAY subquery's result has the collation of its output column (a plain column
+ * keeps the table's). Recorded so case mapping and text order follow it, as Postgres does.
+ */
+function noteSubLinkCollation(wrapperNode: object, sl: SubLink, subRel: CompiledRelation): void {
+  const type = sl.subLinkType ?? "EXPR_SUBLINK";
+  if (type !== "EXPR_SUBLINK" && type !== "ARRAY_SUBLINK") return;
+  // A projected relation's layout holds its output columns (plus internal correlation keys);
+  // otherwise the projection is tagged after the input columns.
+  const visible = subRel.layout.slots.filter((s) => !s.internal);
+  const output =
+    visible.length === subRel.outputColumns.length
+      ? visible[0]
+      : subRel.layout.slots.find((s) => s.tableAlias === "__select_0__");
+  if (output) recordSubLinkCollation(wrapperNode, output.collation);
 }
 
 function summarizeSubqueryStream(
