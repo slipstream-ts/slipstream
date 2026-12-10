@@ -29,6 +29,7 @@ FUZZ_SEED=123 npm run test:security    # replay a fuzz failure
 | `schema-change.security.ts` | After a schema change a client holds what Postgres holds, or is told to start over. Data that was dropped is not served, and a filter or column list is never applied to a column that merely took over a name. | 21 kinds of change (columns added, dropped, renamed, retyped; names swapped under `columns` and `where`; migrations in one transaction; a moved primary key; truncate, rename, drop and recreate of the table), each made while the server runs and while it is down, on `/v1/shape` and `/v1/query`. A follower and a newly arriving client are compared with Postgres value by value. A change Postgres does not announce (a dropped table, a change with no write after it) may take up to 8 s to be noticed while the server runs, and no time at all after a restart. |
 | `table-locks.security.ts` | The server does not block the application's own queries. | Another session keeps a table open (a read in an open transaction, as `pg_dump` does, or an uncommitted write) while a client asks for the first shape on it. The application's own `SELECT` and `INSERT` on that table are timed, and so is a first shape on an unrelated table. |
 | `live-sql-values.security.ts` | Every value `/v1/query` gives is the value Postgres gives, or the query is refused. | 212 queries, one expression each (decimal, integer, bigint and float arithmetic, text functions, dates and times, NULL logic, aggregates, what Postgres rejects, and text order in a database with an `en-US` collation), compared with Postgres after the first answer and again after inserts and updates. Numbers are compared by exact decimal value. |
+| `table-kinds.security.ts` | For every kind of table a client ends up with what Postgres has, or is declined with a 4xx; and a shape never makes the application's own statements fail. | Shapes on a partitioned table and one of its partitions (rows moved between partitions, partitions created, attached, detached, dropped, truncated), a table other tables inherit from, a generated column, a table without a key, the same name in two schemas, names that need quoting, keys of several columns and keys that change. Each step is compared with Postgres for a client that followed and for a new one. Ten things that are not tables that can be synced (views, sequences, unlogged tables, `pg_authid`, ...) on both routes. The application's `UPDATE` and `DELETE` on child tables after a shape on the parent. `mirror.ts` is the client that keeps a copy of a shape. |
 
 ## How leaks are detected
 
@@ -78,7 +79,12 @@ locks taken without a timeout, so a first shape can block the application's own 
 on that table (#103). 62 of the live SQL value cases differ from Postgres (#108): decimals are
 computed as doubles, a division with a decimal operand is done as integer division, date
 and interval arithmetic gives NULL, some casts and `COLLATE` are ignored, and text is
-ordered by code point whatever the database's collation.
+ordered by code point whatever the database's collation. A shape on a parent table makes
+the application's `UPDATE` and `DELETE` fail on inherited children and on partitions
+created later that have no key (#110). Partitions attached, detached or dropped under a
+shape on the parent go unnoticed (#111). Generated columns go stale, an inherited child's
+row carries the child's columns, a table without a key loses a row that still exists, and
+`/v1/query` answers 500 for a table that cannot be published (#112).
 
 When you fix one, delete the wrapper in the same pull request. When you find a new
 weakness, add the attack to `corpus.ts` (or a bomb to `resource.security.ts`) first, see
