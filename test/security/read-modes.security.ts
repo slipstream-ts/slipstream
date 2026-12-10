@@ -12,8 +12,9 @@
  *   - with `log=changes_only`, where the client starts with nothing and is sent changes
  *     only, by asking again and by long-polling.
  *
- * The tables then go through eleven kinds of change, one of them the deletion of the
- * shape itself under its clients. After each, every client must hold
+ * The tables then go through thirteen kinds of change. Among them are a deploy and a
+ * crash of the server with writes while it is down, and the deletion of the shape itself
+ * under its clients. After each, every client must hold
  * what Postgres holds for its shape (a `changes_only` client: every row that changed
  * since it started, and no row that Postgres does not hold). With `replica=full` every
  * message is also checked as it arrives: an insert and an update carry every column of
@@ -78,7 +79,7 @@ const MODES: Mode[] = [
 /** A value Postgres stores out of line, so an update that leaves it alone does not carry it. */
 const BIG = `(SELECT string_agg(md5(g::text || '-' || i::text), '') FROM generate_series(1, 150) i)`;
 
-const ROUNDS: Array<{ label: string; deleteShapes?: boolean; sql: (t: string, p: string) => string[] }> = [
+const ROUNDS: Array<{ label: string; deleteShapes?: boolean; restart?: "SIGTERM" | "SIGKILL"; sql: (t: string, p: string) => string[] }> = [
   { label: "inserts", sql: (t) => [`INSERT INTO "${t}" SELECT 500 + g, 1 + g % 6, g * 9, 'added ' || g, NULL FROM generate_series(1, 12) g`] },
   { label: "an update of a column no filter uses", sql: (t) => [`UPDATE "${t}" SET name = name || ' renamed' WHERE id % 5 = 0`] },
   { label: "updates that move rows into and out of a filter", sql: (t) => [`UPDATE "${t}" SET n = 101 - n WHERE id % 7 = 0`] },
@@ -95,6 +96,16 @@ const ROUNDS: Array<{ label: string; deleteShapes?: boolean; sql: (t: string, p:
   },
   { label: "an update that changes nothing, then one more row", sql: (t) => [`UPDATE "${t}" SET n = n WHERE id < 30`, `INSERT INTO "${t}" VALUES (3000, 1, 60, 'after nothing', NULL)`] },
   { label: "a parent that starts to match and one that stops", sql: (_t, p) => [`UPDATE "${p}" SET active = NOT active WHERE id IN (1, 2)`] },
+  {
+    label: "the server is stopped and started again (a deploy), with writes while it is down",
+    restart: "SIGTERM",
+    sql: (t) => [`UPDATE "${t}" SET name = name || ' during the deploy' WHERE id % 6 = 2`, `INSERT INTO "${t}" VALUES (5000, 4, 80, 'new during the deploy', NULL)`, `DELETE FROM "${t}" WHERE id = 9`],
+  },
+  {
+    label: "the server is killed and started again, with writes while it is down",
+    restart: "SIGKILL",
+    sql: (t) => [`UPDATE "${t}" SET n = n + 1, name = name || ' during the outage' WHERE id % 6 = 4`, `INSERT INTO "${t}" VALUES (5001, 2, 90, 'new during the outage', NULL)`, `DELETE FROM "${t}" WHERE id = 13`],
+  },
   {
     label: "the shape is deleted under its clients (DELETE /v1/shape), then rows change",
     deleteShapes: true,
@@ -235,6 +246,13 @@ class Reader {
         continue;
       }
       if (this.stopped) return;
+      // No answer at all: the server is away (a restart). A client waits and asks again.
+      if (res.status === 0) {
+        await sleep(50);
+        continue;
+      }
+      // A refusal only counts while it lasts: the next answer that is not one clears it.
+      if (res.status === 200 || res.status === 204 || res.status === 409) this.refused = undefined;
       if (res.status === 409) this.startOver(res.headers["electric-handle"]);
       else if (res.status === 200) {
         this.handle = res.headers["electric-handle"] ?? this.handle;
@@ -261,6 +279,7 @@ class Reader {
           resolve(res.statusCode === 409 ? "refetch" : "error");
           return;
         }
+        this.refused = undefined;
         let buffered = "";
         let outcome: "ended" | "refetch" = "ended";
         res.on("data", (chunk: Buffer) => {
@@ -352,6 +371,8 @@ describe("every way of reading a shape ends with the rows Postgres holds", { ski
   /** "shape | mode | phase" to what differed. */
   const results = new Map<string, string | undefined>();
   const phases = ["the first sync", ...ROUNDS.map((r) => r.label)];
+  /** Per restart round: the clients that had to start over, and the waiting clients that were sent nothing afterwards. */
+  const acrossRestart = new Map<string, { startedOver: string[]; notPushed: string[] }>();
 
   const truthOf = (shape: ShapeDef): Promise<Row[]> => rowsOf(admin, shape.truth(t, p)) as Promise<Row[]>;
 
@@ -396,13 +417,23 @@ describe("every way of reading a shape ends with the rows Postgres holds", { ski
             }
           }
         }
+        const down = round.restart ? server : undefined;
+        const counts = readers.map((r) => ({ refetches: r.refetches, pushed: r.pushed }));
+        if (down) await down.end(round.restart!);
         for (const sql of round.sql(t, p)) await admin.query(sql);
+        if (down) server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: down });
         for (const shape of SHAPES) {
           const was = before.get(shape)!;
           const changed = (await truthOf(shape)).filter((row) => was.get(String(row.id)) !== canonicalRow(row)).map((row) => String(row.id));
           for (const reader of readers) if (reader.shape === shape && reader.changesOnly) for (const id of changed) reader.expected.add(id);
         }
         await settle(round.label, 15_000);
+        if (down) {
+          acrossRestart.set(round.label, {
+            startedOver: readers.filter((r, i) => r.refetches > counts[i]!.refetches).map((r) => `${r.shape.label}, read by ${r.mode.label}`),
+            notPushed: readers.filter((r, i) => r.mode.transport !== "asking again" && r.pushed === counts[i]!.pushed).map((r) => `${r.shape.label}, read by ${r.mode.label}`),
+          });
+        }
       }
     } catch (err) {
       setupError = String((err as Error).stack ?? err);
@@ -435,6 +466,17 @@ describe("every way of reading a shape ends with the rows Postgres holds", { ski
         if (mode.transport !== "asking again") assert.ok(reader.pushed > 0, "nothing ever arrived on a held request or a stream");
       });
     }
+  }
+
+  // A restart keeps every shape: clients go on from where they were, and what was written meanwhile reaches the waiting ones.
+  for (const round of ROUNDS.filter((r) => r.restart)) {
+    it(`${round.label}: no client had to start over, and every waiting client was sent the changes`, () => {
+      assert.equal(setupError, undefined);
+      const seen = acrossRestart.get(round.label);
+      assert.ok(seen, "this round was not reached");
+      assert.deepEqual(seen.startedOver, [], "clients that were told to fetch the shape again");
+      assert.deepEqual(seen.notPushed, [], "waiting clients that were sent nothing after the restart");
+    });
   }
 
   // Revalidation. Runs after the rounds, on the same server.
