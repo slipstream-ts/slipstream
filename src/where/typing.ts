@@ -2152,7 +2152,20 @@ function staleCaseMapping(
   relation: RelationInfo,
   colMap: ColumnMap
 ): string | undefined {
-  const unknownRules = (node: WhereAst) => {
+  const holdsCondition = (node: WhereAst): boolean => {
+    if (nodeInfo(node, colMap).type === "bool") return true;
+    for (const value of Object.values(node)) {
+      for (const item of Array.isArray(value) ? value : [value]) {
+        if (item && typeof item === "object" && "kind" in item && holdsCondition(item as WhereAst)) return true;
+      }
+    }
+    return false;
+  };
+  const unknownRules = (node: WhereAst, operands: WhereAst[]) => {
+    // The old evaluator also let a condition's collation reach the text around it
+    // (concat(c = 'x', s) took c's), so which rules it used can't be read from the new
+    // propagation: let the startup check decide (case-upgrade.ts considers both).
+    if (operands.some(holdsCondition)) return true;
     const own = nodeInfo(node, colMap).collation;
     // The old evaluator mapped text without a collation of its own (a cast, a literal) by
     // JavaScript's full rules; it now follows the database default, whatever that is.
@@ -2164,14 +2177,17 @@ function staleCaseMapping(
     if (found) return;
     switch (node.kind) {
       case "call":
-        if ((node.fnName === "LOWER" || node.fnName === "UPPER" || node.fnName === "ILIKE") && unknownRules(node)) {
+        if (
+          (node.fnName === "LOWER" || node.fnName === "UPPER" || node.fnName === "ILIKE") &&
+          unknownRules(node, node.args)
+        ) {
           found = node.fnName.toLowerCase();
           return;
         }
         for (const arg of node.args) visit(arg);
         return;
       case "like":
-        if (node.caseInsensitive && unknownRules(node)) {
+        if (node.caseInsensitive && unknownRules(node, [node.expr, node.pattern])) {
           found = "ILIKE";
           return;
         }

@@ -243,6 +243,16 @@ describe("shape filters with lower(), upper() and ILIKE", () => {
     // database; it now follows the database's ASCII rules.
     assert.equal(restored(`upper(j::text) = '"É"'`, relation(c, c, 2)).length, 1);
     assert.deepEqual(restored("s LIKE 'a' AND s = 'b'", relation(legacy, legacy, 2)), []);
+    // The old evaluator let a condition's collation reach the text around it: with c under the
+    // database's (unrecorded) rules and s under "C", concat(c = 'x', s) was mapped by c's rules,
+    // though s's ASCII rules now apply. The shape must go to the startup check.
+    const reversed: RelationInfo = {
+      ...relation(c, legacy, 2),
+      columns: [...relation(c, legacy, 2).columns, { name: "c", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, collation: legacy }],
+    };
+    assert.equal(restored(`upper(concat(c = 'x', s)) = 'TSTRASSE'`, reversed).length, 1);
+    assert.equal(restored(`concat(c = 'x', s) ILIKE 'tstrasse'`, reversed).length, 1);
+    assert.deepEqual(restored(`upper(s) = 'A'`, reversed), []);
   });
 
   it("refuse row comparisons by BETWEEN under a linguistic collation", () => {
