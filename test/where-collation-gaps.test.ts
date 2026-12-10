@@ -20,6 +20,8 @@ const EN: PgCollationInfo = {
   databaseDefault: true,
 };
 const C: PgCollationInfo = { ...EN, name: "C", byteOrder: true, caseRules: "ascii" };
+/** en_US named on a column, not inherited from the database. */
+const { databaseDefault: _, ...EN_COLUMN } = EN;
 const ND: PgCollationInfo = {
   name: "nd_ci",
   byteOrder: false,
@@ -49,7 +51,7 @@ function relation(dbDefault: PgCollationInfo): RelationInfo {
       col("id", "int4", { isKey: true, pkIndex: 0, notNull: true }),
       col("c", "text", { collation: dbDefault }),
       col("arr", "text", { dimensions: 1, collation: dbDefault }),
-      col("al", "text", { dimensions: 1, collation: { ...EN, databaseDefault: false } }),
+      col("al", "text", { dimensions: 1, collation: EN_COLUMN }),
       col("ac", "text", { dimensions: 1, collation: C }),
       col("nd", "text", { collation: ND }),
       col("ndarr", "text", { dimensions: 1, collation: ND }),
