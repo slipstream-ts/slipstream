@@ -607,6 +607,66 @@ describe("WAL intake for shapes: changes that fit neither in memory nor on disk"
       }
     });
   });
+
+  it("a TRUNCATE that was already in the spill file is still applied when the file is given up", async () => {
+    await withDir(async (dir) => {
+      const subject = await shapeArm({ dir, name: "sub", sqlite: true, defs: DEFS, intake: { maxMemoryBytes: 2_000, maxSpillBytes: 3_000, chunkChanges: 5, applyChunkChanges: 4 } });
+      try {
+        await feed(subject, [
+          { tag: "begin", finalLsn: 150n, commitTimestampUs: 150n, xid: 800 },
+          { tag: "insert", relationOid: otherRel.oid, newTuple: tuple(otherRel, { id: "1", label: "old" }) },
+          { tag: "commit", flags: 0, commitLsn: 150n, endLsn: 150n, commitTimestampUs: 150n },
+        ]);
+        const [, , tenantB, , other] = subject.shapes as [ShapeInstance, ShapeInstance, ShapeInstance, ShapeInstance, ShapeInstance];
+        assert.equal(subject.store.getAllRowStates(other.handle).size, 1);
+
+        // Inserts on `items` fill the memory budget and start the spill file, the
+        // TRUNCATE of `other` goes into the file, and more inserts on `items` take
+        // the file past its cap. No other change of this transaction is on `other`.
+        const insert = (id: number): PgOutputMessage => ({
+          tag: "insert",
+          relationOid: itemsRel.oid,
+          newTuple: tuple(itemsRel, { id: String(id), tenant: "a", n: "1", val: "bulk" }),
+        });
+        const messages: PgOutputMessage[] = [{ tag: "begin", finalLsn: 200n, commitTimestampUs: 200n, xid: 900 }];
+        let truncateAt = -1;
+        for (let i = 0; i < 400; i++) {
+          messages.push(insert(100 + i));
+        }
+        // Find where the spill starts by feeding a copy of the head of the transaction.
+        const probe = await shapeArm({ dir, name: "probe", sqlite: true, defs: DEFS, intake: { maxMemoryBytes: 2_000, maxSpillBytes: 3_000, chunkChanges: 5, applyChunkChanges: 4 } });
+        try {
+          for (let i = 0; i < messages.length; i++) {
+            await feed(probe, [messages[i]!]);
+            if (probe.events.some((e) => e.kind === "spill-started")) {
+              truncateAt = i + 1;
+              break;
+            }
+          }
+        } finally {
+          probe.intake!.discard();
+          probe.close();
+        }
+        assert.ok(truncateAt > 0, "the probe never started to spill");
+        messages.splice(truncateAt, 0, {
+          tag: "truncate",
+          relationOids: [otherRel.oid],
+          cascade: false,
+          restartIdentity: false,
+        } as PgOutputMessage);
+        messages.push({ tag: "commit", flags: 0, commitLsn: 200n, endLsn: 200n, commitTimestampUs: 200n });
+        await feed(subject, messages);
+
+        const kinds = subject.events.map((e) => e.kind);
+        assert.ok(kinds.indexOf("spill-started") >= 0 && kinds.indexOf("shapes-lost") > kinds.indexOf("spill-started"), `expected a spill that was given up, got ${kinds.join(", ")}`);
+        assert.equal(other.isInvalidated, true, "the shape on the truncated table must not keep its old rows");
+        assert.equal(tenantB.isInvalidated, false, "a shape that wanted nothing of the transaction is left alone");
+        assert.equal(subject.store.getLastAppliedLsn(), 200n);
+      } finally {
+        subject.close();
+      }
+    });
+  });
 });
 
 describe("WAL intake for shapes: a shape created while a transaction is arriving", () => {

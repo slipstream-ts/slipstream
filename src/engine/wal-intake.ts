@@ -443,7 +443,11 @@ interface IntakeTx {
   /** Shapes that wanted a change which is in the spill file (spill mode). */
   spillWanting: Set<ShapeInstance>;
   lostShapes: Set<ShapeInstance>;
-  /** TRUNCATEs seen after the changes could no longer be kept. */
+  /**
+   * TRUNCATEs that are not in `shapeChanges`: the ones written to the spill file
+   * and the ones seen after the changes could no longer be kept. Applied only in
+   * lost mode (in spill mode they come back from the file, in their place).
+   */
   shapeTruncates: WalChange[];
 
   liveLost: boolean;
@@ -584,6 +588,10 @@ export class WalIntake {
     if (cur.shapeMode === "spill") {
       try {
         cur.spill!.append(change, cost);
+        // A TRUNCATE is also kept outside the file. If the file has to be given
+        // up later, the changes in it are covered by dropping the shapes that
+        // wanted them, but a TRUNCATE names no shapes: it has to be applied.
+        if (change.kind === "truncate") cur.shapeTruncates.push(change);
         return;
       } catch (err) {
         this.loseShapeChanges(
