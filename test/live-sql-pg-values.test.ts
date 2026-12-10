@@ -10,12 +10,22 @@
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
+  LiveQueryManager,
   PostgresWireClient,
+  SqliteShapeLogStore,
   startElectricServer,
+  type RelationInfo,
+  type RowData,
   type RunningElectricServer,
+  type SnapshotProvider,
 } from "../src/index.ts";
+import { rowMayContainToastedValues } from "../src/live/live-query-instance.ts";
+import { hashLiveRowKeyShort, STATELESS_PLAN_SIGNATURE } from "../src/live/predicate-pushdown.ts";
 import * as V from "../src/live/sql-values.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
@@ -213,6 +223,157 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
       [N("1.50"), 2n ** 62n, new V.SqlFloat(1e21), true, "x"].map((v) => V.jsonElementText(V.sqlValueToJsonDocument(v))),
       ["1.50", "4611686018427387904", "1000000000000000000000", "true", "x"]
     );
+  });
+
+  it("a date keeps the checks of the time and zone written after it", () => {
+    for (const ok of ["2024-01-01 24:00:00", "2024-01-01 12:00:60", "2024-01-01 12:00:00+15:59", "2024-01-01T12:00:00Z"]) {
+      assert.equal(show(() => D(ok)), "2024-01-01:date", ok);
+    }
+    for (const bad of [
+      "2024-01-01 25:00:00", "2024-01-01 12:61:00", "2024-01-01 24:00:01", "2024-01-01 12:00:61",
+      "2024-01-01 24:00:00.1", "2024-01-01 12:00:00+25", "2024-01-01 12:00:00+16", "2024-01-01 12:00:00+15:60",
+    ]) {
+      assert.match(show(() => D(bad)), /^ERR /, bad);
+    }
+    // Second 60 is the next minute, and nothing goes past 24:00:00.
+    assert.equal(show(() => TS("2024-01-01 12:00:60")), "2024-01-01 12:01:00:timestamp without time zone");
+    assert.equal(show(() => TS("2024-01-01 23:59:60")), "2024-01-02 00:00:00:timestamp without time zone");
+    assert.match(show(() => TS("2024-01-01 23:59:60.5")), /^ERR /);
+    assert.match(show(() => TS("2024-01-01 12:00:00+16")), /^ERR /);
+    assert.equal(show(() => TS("2024-01-01 12:00:00+05")), "2024-01-01 12:00:00:timestamp without time zone");
+  });
+
+  it("a number in a JSON document keeps every digit and compares as a numeric", () => {
+    const wide = V.parseJsonDocument('{"a": 9007199254740993, "b": [0.1000000000000000055, 1e400], "c": 1.5, "d": "9007199254740993"}') as {
+      a: unknown; b: unknown[]; c: unknown; d: unknown;
+    };
+    assert.equal(show(() => wide.a), "9007199254740993:numeric");
+    assert.equal(show(() => wide.b[0]), "0.1000000000000000055:numeric");
+    assert.equal(V.jsonElementText(wide.b[1]).length, 401);
+    assert.equal(wide.c, 1.5);
+    assert.equal(wide.d, "9007199254740993");
+    // Short numbers stay plain numbers, whatever their notation.
+    assert.deepEqual(V.parseJsonDocument("[1, -2.50, 1e2, 123456789012345, 0.000001]"), [1, -2.5, 100, 123456789012345, 0.000001]);
+    assert.throws(() => V.parseJsonDocument("{oops"), SyntaxError);
+    // 2^53 + 1 is not 2^53, also next to the double of a shorter number.
+    assert.notEqual(V.compareSqlNumbers(9007199254740993n, wide.a as never), 1);
+    assert.equal(V.compareSqlNumbers(9007199254740993n, V.parseJsonDocument("9007199254740992") as never), 1);
+    assert.equal(V.compareSqlNumbers(N("0.1000000000000000055"), 0.1), 1);
+    assert.equal(V.compareSqlNumbers(0.1, N("0.10")), 0);
+    assert.equal(V.compareSqlNumbers(1e20, 10n ** 20n + 1n), -1);
+    // A float goes into a document as the decimal its text spells.
+    assert.equal(V.sqlValueToJsonDocument(new V.SqlFloat(0.1, true)), 0.1);
+    assert.equal(V.compareSqlNumbers(V.sqlValueToJsonDocument(new V.SqlFloat(0.1)) as never, N("0.1000000000000000055")), -1);
+  });
+
+  it("typed values of fixed width do not make a row count as possibly TOASTed", () => {
+    const compact = {
+      id: 1, f: new V.SqlFloat(0.5), r: F4("0.1"), d: D("2024-01-31"), ts: TS("2024-03-10 14:30:00"),
+      tz: TZ("2024-03-10 01:30:00-05"), iv: IV("1 day"), a: N("12345678901.12345678"), big: 2n ** 62n, flag: true, n: null,
+    };
+    assert.equal(rowMayContainToastedValues(compact), false);
+    // A numeric is a varlena: a long one can be stored out of line, like a long text.
+    assert.equal(rowMayContainToastedValues({ ...compact, a: N("1".repeat(120)) }), true);
+    assert.equal(rowMayContainToastedValues({ ...compact, s: "x".repeat(96) }), true);
+    assert.equal(rowMayContainToastedValues({ ...compact, j: { k: 1 } }), true);
+  });
+});
+
+describe("rows a simple live query stored before typed row keys", () => {
+  const itemsRel: RelationInfo = {
+    oid: 9701,
+    schema: "public",
+    table: "items",
+    replicaIdentity: "d",
+    columns: [
+      { name: "id", typeOid: 1700, typeName: "numeric", typeMod: -1, isKey: true },
+      { name: "label", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    ],
+  };
+
+  it("are matched again after an upgrade, so that a later DELETE removes them", async () => {
+    const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-stateless-keys-")), "shapes.db");
+    const rows: RowData[] = [
+      { id: "1000000000000000000000", label: "big" },
+      { id: "0.5", label: "half" },
+    ];
+    let snaps = 0;
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "items" ? itemsRel : null;
+      },
+      async queryTableSnapshot() {
+        snaps++;
+        return { relation: itemsRel, lsn: 20n, rows };
+      },
+    };
+    const sql = "SELECT id, label FROM items";
+
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+    let handle = "";
+    // The key the previous build gave the first row: its primary key was a double there.
+    const oldKey = `live/g/${hashLiveRowKeyShort("D:1e+21")}`;
+    try {
+      const { instance } = await manager1.getOrCreateQuery({ sql });
+      handle = instance.handle;
+      assert.equal(instance.getExecutionMode(), "stateless");
+      const stored = manager1.getIvmStore().getQueryState(handle)!;
+      assert.equal(stored.planSignature, STATELESS_PLAN_SIGNATURE);
+
+      const keys = [...store1.getAllRowStates(handle).keys()];
+      assert.equal(keys.length, 2);
+      assert.ok(!keys.includes(oldKey));
+      const bigKey = keys.find((k) => store1.getRowState(handle, k)!.label === "big")!;
+      // Put the store in the state the previous build left: the row under its old key, and
+      // query state without a version.
+      store1.appendBatch(
+        handle,
+        [],
+        [
+          { kind: "delete", key: bigKey },
+          { kind: "upsert", key: oldKey, row: store1.getRowState(handle, bigKey)! },
+        ],
+        store1.getShapeMeta(handle)!.latestOffset
+      );
+      manager1.getIvmStore().saveQueryState({
+        handle: stored.handle,
+        queryKey: stored.queryKey,
+        executionMode: stored.executionMode,
+        lastAppliedLsn: stored.lastAppliedLsn,
+        fences: stored.fences,
+      });
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    const snapsBeforeBoot = snaps;
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
+    try {
+      await manager2.ensureRehydrated();
+      // State of another version is compared with a fresh snapshot instead of being trusted.
+      assert.equal(snaps, snapsBeforeBoot + 1);
+      assert.equal(manager2.getIvmStore().getQueryState(handle)?.planSignature, STATELESS_PLAN_SIGNATURE);
+      const keys = [...store2.getAllRowStates(handle).keys()];
+      assert.equal(keys.length, 2);
+      assert.ok(!keys.includes(oldKey));
+
+      await manager2.applyTransaction({
+        xid: 25,
+        lsn: 25n,
+        commitTimestampUs: 1000n,
+        changes: [{ kind: "delete", relation: itemsRel, oldRow: null, keyRow: { id: "1000000000000000000000" } }],
+      });
+      assert.deepEqual(
+        [...store2.getAllRowStates(handle).values()].map((r) => r.label),
+        ["half"]
+      );
+    } finally {
+      manager2.close();
+      store2.close();
+    }
   });
 });
 
@@ -526,6 +687,34 @@ const ANSWERED: string[] = [
     "a::numeric(8,0) = 3", "a::numeric(8,0) >= 1", "(a * j)::numeric(6,1) = 0.2", "s::varchar(3) = 'app'",
     "c::char(3) = 'che'", "a::varchar(1) = '0'", "p::numeric(30,2) = -1.50",
   ].map(filter),
+  // A column of a UNION, INTERSECT, EXCEPT or VALUES has one type on every row: the common
+  // type of its branches. An untyped constant in one branch takes the type of the other.
+  "SELECT x + 1 AS v FROM (SELECT 2147483647 AS x UNION ALL SELECT 0.5) q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT id, i AS x FROM t UNION ALL SELECT id + 100, a FROM t) q",
+  "SELECT q.id, q.x / 2 AS v, q.y::text AS w FROM (SELECT id, j AS x, d AS y FROM t UNION ALL SELECT id + 100, f, ts FROM t) q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT id, big AS x FROM t WHERE big BETWEEN 0 AND 100 UNION ALL SELECT id + 100, i FROM t) q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT id, i AS x FROM t UNION ALL SELECT 0, '7') q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT 0 AS id, '7' AS x UNION ALL SELECT id, a FROM t UNION ALL SELECT -1, NULL) q",
+  "SELECT x / 2 AS v FROM (SELECT i AS x FROM t UNION SELECT a FROM t) q",
+  "SELECT x AS v FROM (SELECT r AS x FROM t INTERSECT SELECT a FROM t) q",
+  "SELECT x / 2 AS v FROM (SELECT j AS x FROM t EXCEPT SELECT 2.0) q",
+  "SELECT x::text AS v FROM (SELECT d AS x FROM t UNION SELECT ts FROM t UNION SELECT '2024-01-31') q",
+  "SELECT id, i / 2 AS v FROM t UNION ALL SELECT id + 100, a FROM t",
+  "SELECT t.id, q.x / 2 AS v FROM t, (VALUES (5), (0.5)) q(x)",
+  "SELECT t.id, q.x / t.j AS v, q.y::text AS w FROM t, (VALUES (5, date '2024-01-01'), ('7', timestamp '2024-01-02 03:00:00'), (0.5, NULL)) q(x, y)",
+  // A number inside a jsonb value is a numeric, with every digit.
+  ...[
+    "to_jsonb(big) = '9007199254740992'::jsonb", "to_jsonb(big) = '9007199254740993'::jsonb",
+    "'9007199254740993'::jsonb = '9007199254740992'::jsonb", "'9007199254740993'::jsonb = to_jsonb(big)",
+    `'{"a":9007199254740993}'::jsonb @> '{"a":9007199254740992}'::jsonb`, `jsonb_build_object('a', big) @> '{"a":9007199254740993}'::jsonb`,
+    `'{"a":12345678901234567890.5}'::jsonb ->> 'a'`, `('{"a":12345678901234567890.5}'::jsonb -> 'a')::numeric + a`,
+    "to_jsonb(p) = '12345678901.12345678'::jsonb", "to_jsonb(p) = to_jsonb(p::float8)", "to_jsonb(a) = to_jsonb(a::float8)",
+    "to_jsonb(a) = '0.1'::jsonb", "to_jsonb(a) = '0.1000000000000000055'::jsonb", "to_jsonb(f) = to_jsonb(f::numeric)",
+    "to_jsonb(r) = '0.1'::jsonb", "to_jsonb(r) = to_jsonb(r::float8)", `jsonb_build_object('a', r) @> '{"a":0.1}'::jsonb`,
+    "'[1e400]'::jsonb -> 0 = '1e400'::jsonb", "'1e-400'::jsonb = '0'::jsonb", "to_jsonb(g) = '9007199254740992'::jsonb",
+  ].map(value),
+  // A date written with a time: the time and zone are read, then dropped.
+  ...["'2024-01-01 24:00:00'::date", "'2024-01-01 12:00:60'::date - d", "'2024-01-01 12:00:00+15:59'::date", "'2024-01-01 12:00:60'::timestamp"].map(value),
   // A computed column of a derived table or CTE keeps its number type.
   ...DERIVED_COLUMN_CASES,
   // So does a value after GROUP BY, and an aggregate.
@@ -577,6 +766,12 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("s::char(10485761)"), /length for type char cannot exceed 10485760/],
   [value("s::varchar(0)"), /length for type varchar must be at least 1/],
   [value("abs('x')"), /invalid input syntax for type double precision/],
+  [value("'2024-01-01 25:00:00'::date"), /invalid input syntax for type date/],
+  [value("'2024-01-01 12:61:00'::date"), /invalid input syntax for type date/],
+  [value("'2024-01-01 24:00:01'::date"), /invalid input syntax for type date/],
+  [value("'2024-01-01 12:00:00+16'::date"), /invalid input syntax for type date/],
+  [value("d = '2024-01-31 12:00:00+25'"), /invalid input syntax for type date/],
+  [value("'2024-01-01 12:00:00+16'::timestamp"), /invalid input syntax for type timestamp/],
 ];
 
 const SUITES: Record<string, Suite> = {

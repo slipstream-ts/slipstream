@@ -34,6 +34,7 @@ import {
   newSumState,
   numberKeyText,
   parseIntervalInput,
+  parseJsonDocument,
   parseTemporalInput,
   PgNumeric,
   sqlAbs,
@@ -1991,6 +1992,53 @@ function widenToStaticType(val: unknown, type: StaticType | undefined): unknown 
 }
 
 /**
+ * The type a column of a UNION, INTERSECT or EXCEPT has, from the types of the two branches:
+ * the wider of two number types (`SELECT 5 UNION ALL SELECT 0.5` is a numeric column on every
+ * row) or of two date/timestamp types, and the type of the other branch for an untyped
+ * constant (`SELECT i ... UNION ALL SELECT '5'`). Undefined when the engine cannot tell both
+ * types, or when they are not of one such family (Postgres rejects most of those).
+ */
+export function setOperationColumnType(
+  left: string | undefined,
+  leftUntyped: boolean,
+  right: string | undefined,
+  rightUntyped: boolean
+): string | undefined {
+  const l: StaticType | undefined = leftUntyped ? "unknown" : staticTypeOfName(left);
+  const r: StaticType | undefined = rightUntyped ? "unknown" : staticTypeOfName(right);
+  if (l === undefined || r === undefined) return undefined;
+  const family = (t: StaticType) => isNumberStaticType(t) || isTemporalStaticType(t);
+  if (l === "unknown") return r !== "unknown" && family(r) ? r : undefined;
+  if (r === "unknown") return family(l) ? l : undefined;
+  if (isNumberStaticType(l) && isNumberStaticType(r)) {
+    return NUMBER_TYPE_RANK[l]! >= NUMBER_TYPE_RANK[r]! ? l : r;
+  }
+  if (isTemporalStaticType(l) && isTemporalStaticType(r)) {
+    return TEMPORAL_TYPE_RANK[l]! >= TEMPORAL_TYPE_RANK[r]! ? l : r;
+  }
+  return undefined;
+}
+
+/**
+ * The common number or date/time type of the expressions in one column of a VALUES list
+ * (`VALUES (5), (0.5)` is a numeric column), by name; undefined when there is none to apply.
+ */
+export function staticCommonTypeName(nodes: Array<Node | undefined>, layout: RowLayout): string | undefined {
+  const type = staticCommonType(nodes, layout);
+  return isNumberStaticType(type) || isTemporalStaticType(type) ? type : undefined;
+}
+
+/** True when a column of type `typeName` holds other values than one of type `common`. */
+export function differsFromColumnType(typeName: string | undefined, common: string): boolean {
+  return staticTypeOfName(typeName) !== staticTypeOfName(common);
+}
+
+/** Converts a value to a wider number or date/time type by its name (see `widenToStaticType`). */
+export function widenToTypeName(val: unknown, typeName: string): unknown {
+  return widenToStaticType(val, staticTypeOfName(typeName));
+}
+
+/**
  * The type of `NULLIF(a, b)`: that of `a` as the `=` Postgres picks for the two takes it.
  * Integers compare with integers and floats with floats as they are, but an integer next to
  * a numeric is compared (and returned) as a numeric, and an integer or numeric next to a
@@ -2395,7 +2443,7 @@ function escapeRegExpChar(ch: string): string {
 
 function safeJsonParse(raw: string): unknown {
   try {
-    return JSON.parse(raw);
+    return parseJsonDocument(raw);
   } catch {
     return null;
   }

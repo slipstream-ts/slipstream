@@ -71,7 +71,13 @@ import {
   type TableSchemaCatalog,
 } from "./sql-compiler.ts";
 import { canonicalValueKey } from "./sql-evaluator.ts";
-import { coerceLiveValue } from "./sql-values.ts";
+import {
+  coerceLiveValue,
+  PgNumeric,
+  SqlFloat,
+  SqlInterval,
+  SqlTimestamp,
+} from "./sql-values.ts";
 import {
   SqliteIvmStateStore,
   type PersistedLiveQueryIvmMeta,
@@ -170,6 +176,16 @@ export function rowMayContainToastedValues(coercedRow: RowData): boolean {
     if (t === "string") {
       if ((val as string).length >= 96) return true;
       continue;
+    }
+    // float4/float8, date/timestamp and interval values have a fixed width in Postgres: they
+    // are never TOASTed, whatever class holds them here.
+    if (val instanceof SqlFloat || val instanceof SqlTimestamp || val instanceof SqlInterval) {
+      continue;
+    }
+    // numeric is a varlena: only a short one is certain to arrive in every change.
+    if (val instanceof PgNumeric) {
+      if (val.exactDouble() !== undefined || val.toString().length < 96) continue;
+      return true;
     }
     return true;
   }
@@ -1292,6 +1308,9 @@ export class LiveQueryInstance {
         defaultSchema: this.defaultSchema,
       });
       if (!linearPlan) return false;
+      // Rows stored under another version of the row keys cannot be matched by the keys this
+      // build computes (a later DELETE would miss them): reconcile against a snapshot instead.
+      if (persisted.planSignature !== linearPlan.planSignature) return false;
       this.executionMode = "stateless";
       this.statelessPlan = linearPlan;
       this.circuit = null;
@@ -2153,7 +2172,11 @@ export class LiveQueryInstance {
       executionMode: this.executionMode,
       lastAppliedLsn: lsn,
       fences,
-      ...(this.circuit ? { planSignature: this.circuit.planSignature } : {}),
+      ...(this.circuit
+        ? { planSignature: this.circuit.planSignature }
+        : this.statelessPlan
+          ? { planSignature: this.statelessPlan.planSignature }
+          : {}),
     });
   }
 

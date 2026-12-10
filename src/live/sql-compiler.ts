@@ -68,7 +68,11 @@ import {
   isFloatExpr,
   staticNumberTypeName,
   declareStaticTypeName,
+  differsFromColumnType,
   isFloatTypeName,
+  setOperationColumnType,
+  staticCommonTypeName,
+  widenToTypeName,
   checkTextOrderForNodes,
   containsAnyNull,
   EMPTY_ARRAY_SUBLINK,
@@ -2112,6 +2116,28 @@ function collectReferencedBaseTablesInStmt(
 // Set Operations (`UNION`, `INTERSECT`, `EXCEPT` `[ALL]`) & `VALUES`
 // ============================================================================
 
+/**
+ * True when output column `index` of a plain SELECT is an untyped constant (`'5'`, `NULL`):
+ * in a set operation it takes the type of the other branch's column.
+ */
+function isUntypedConstantTarget(stmt: SelectStmt | undefined, index: number): boolean {
+  if (!stmt || (stmt.op && stmt.op !== "SETOP_NONE") || stmt.valuesLists) return false;
+  const targets = stmt.targetList ?? [];
+  if (index >= targets.length) return false;
+  for (let k = 0; k <= index; k++) {
+    const t = targets[k]!;
+    const val = "ResTarget" in t ? t.ResTarget?.val : undefined;
+    if (!val) return false;
+    // A `*` stands for several columns: positions after it are not those of the list.
+    if ("ColumnRef" in val && (val.ColumnRef?.fields ?? []).some((f) => "A_Star" in f)) return false;
+    if (k < index) continue;
+    if (!("A_Const" in val) || !val.A_Const) return false;
+    const c = val.A_Const as { sval?: unknown; isnull?: boolean };
+    return c.sval !== undefined || c.isnull === true;
+  }
+  return false;
+}
+
 function compileSetOperation(
   stmt: SelectStmt,
   env: CompilerEnv,
@@ -2133,13 +2159,58 @@ function compileSetOperation(
   const op = stmt.op;
   const isAll = Boolean(stmt.all);
 
+  // Each output column has one type in Postgres, the common type of the two branches:
+  // `SELECT 5 AS x UNION ALL SELECT 0.5` is a numeric column, so `x / 2` over it divides as
+  // numerics on the row that came from the integer branch too. Both branches are converted
+  // before they are combined (and before rows are compared for UNION/INTERSECT/EXCEPT).
+  const columnTypes: Array<string | undefined> = [];
+  const leftConvert: number[] = [];
+  const rightConvert: number[] = [];
+  for (let i = 0; i < colCount; i++) {
+    const leftType = left.layout.slots[i]?.typeName;
+    const rightType = right.layout.slots[i]?.typeName;
+    const leftUntyped = isUntypedConstantTarget(stmt.larg, i);
+    const rightUntyped = isUntypedConstantTarget(stmt.rarg, i);
+    const common = setOperationColumnType(leftType, leftUntyped, rightType, rightUntyped);
+    columnTypes.push(common);
+    if (common === undefined) continue;
+    if (leftUntyped || differsFromColumnType(leftType, common)) leftConvert.push(i);
+    if (rightUntyped || differsFromColumnType(rightType, common)) rightConvert.push(i);
+  }
+  const convertBranch = (stream: ScopedStream, indices: readonly number[]): ScopedStream => {
+    if (indices.length === 0) return stream;
+    return stream.pipe(
+      map(([corrKey, tuple]) => {
+        const out = tuple.slice();
+        for (const i of indices) out[i] = widenToTypeName(out[i], columnTypes[i]!);
+        return [corrKey, out] as KeyValue<string, TupleValues>;
+      })
+    );
+  };
+  const leftStream = convertBranch(left.stream, leftConvert);
+  const rightStream = convertBranch(right.stream, rightConvert);
+  const typedSlots: ColumnSlot[] = left.layout.slots.map((s, idx) =>
+    idx < colCount && columnTypes[idx] !== undefined && s.typeName !== columnTypes[idx]
+      ? { ...s, typeName: columnTypes[idx] }
+      : s
+  );
+  const typedLayout =
+    leftConvert.length === 0 && typedSlots.every((s, idx) => s === left.layout.slots[idx])
+      ? left.layout
+      : new RowLayout(typedSlots, { parent: left.layout.parent });
+  const typedOutputColumns: readonly CompiledColumnMeta[] = left.outputColumns.map((c, idx) =>
+    columnTypes[idx] !== undefined && c.typeName !== columnTypes[idx]
+      ? { ...c, typeName: columnTypes[idx]! }
+      : c
+  );
+
   // Fast path for `UNION ALL`: direct Z-set sum (`concat`)!
   let combinedStream: ScopedStream;
   if (op === "SETOP_UNION" && isAll) {
-    combinedStream = left.stream.pipe(concat(right.stream));
+    combinedStream = leftStream.pipe(concat(rightStream));
   } else {
     const interner = new TupleInterner<KeyValue<string, TupleValues>>();
-    const leftTagged = left.stream.pipe(
+    const leftTagged = leftStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
         const rowKey = canonicalTupleKey(proj);
@@ -2149,7 +2220,7 @@ function compileSetOperation(
         ] as KeyValue<string, [number, string, TupleValues]>;
       })
     );
-    const rightTagged = right.stream.pipe(
+    const rightTagged = rightStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
         const rowKey = canonicalTupleKey(proj);
@@ -2210,9 +2281,9 @@ function compileSetOperation(
 
   let resultRel: CompiledRelation = {
     stream: combinedStream,
-    layout: left.layout,
+    layout: typedLayout,
     outerSlotMap: left.outerSlotMap,
-    outputColumns: left.outputColumns,
+    outputColumns: typedOutputColumns,
   };
 
   // Top-level `ORDER BY` / `LIMIT` / `OFFSET` attached to the set operation (`(SELECT ...) UNION (SELECT ...) ORDER BY 1 LIMIT 5`)
@@ -2280,10 +2351,22 @@ function compileValuesStmt(
     outerSlotMap.set(corrKeys[c]!, colCount + c);
   }
 
+  // Evaluate each VALUES row against the domain stream `[corrKey, corrTuple]`
+  const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
+
+  // A column of a VALUES list has one type, the common type of its rows: `VALUES (5), (0.5)`
+  // is a numeric column, and `x / 2` over it divides the 5 as a numeric.
+  const columnTypes: Array<string | undefined> = colNames.map((_name, idx) =>
+    rowsNodes.every((r) => r.length === colCount)
+      ? staticCommonTypeName(rowsNodes.map((r) => r[idx]), domainEvalLayout)
+      : undefined
+  );
+
   const slots: ColumnSlot[] = colNames.map((name, idx) => ({
     tableAlias: `__select_${idx}__`,
     name,
     index: idx,
+    ...(columnTypes[idx] !== undefined ? { typeName: columnTypes[idx] } : {}),
   }));
   for (let c = 0; c < corrKeys.length; c++) {
     slots.push({
@@ -2296,8 +2379,6 @@ function compileValuesStmt(
   }
   const layout = new RowLayout(slots, { parent: env.domain.outerLayout });
 
-  // Evaluate each VALUES row against the domain stream `[corrKey, corrTuple]`
-  const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
   const domainSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
     domainSlotMap.set(corrKeys[c]!, c);
@@ -2315,7 +2396,8 @@ function compileValuesStmt(
       map(([corrKey, corrTuple]) => {
         const out = new Array<unknown>(colCount + corrKeys.length);
         for (let i = 0; i < colCount; i++) {
-          out[i] = evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
+          const v = evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
+          out[i] = columnTypes[i] !== undefined ? widenToTypeName(v, columnTypes[i]!) : v;
         }
         for (let c = 0; c < corrKeys.length; c++) {
           out[colCount + c] = corrTuple[c];
@@ -2330,7 +2412,7 @@ function compileValuesStmt(
     stream: combined ?? env.domain.stream,
     layout,
     outerSlotMap,
-    outputColumns: colNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: colNames.map((name, idx) => ({ name, typeName: columnTypes[idx] ?? "text" })),
   };
 
   if (

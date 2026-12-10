@@ -566,12 +566,29 @@ export function sqlUnary(op: string, v: unknown): unknown {
   }
 }
 
+function isDocumentDecimal(v: SqlNumber): v is number {
+  return typeof v === "number" && !Number.isSafeInteger(v) && Number.isFinite(v);
+}
+
+/** The decimal a finite double prints as (its shortest digits), as an exact numeric. */
+function documentDecimal(v: number): PgNumeric {
+  return PgNumeric.parse(doubleToPlainDecimal(v)) ?? PgNumeric.fromFloat8(v);
+}
+
 /**
  * Orders two numbers as Postgres does: exactly, except that a comparison with a float is made
  * in float8 (so `0.1::float8 = 0.1::numeric`), where NaN equals NaN and sorts last.
  */
 export function compareSqlNumbers(x: SqlNumber, y: SqlNumber): number {
   if (typeof x === "number" && typeof y === "number") return compareFloat(x, y);
+  // A plain JS number that is no integer is a number of a JSON document (or a JSON parameter):
+  // SQL floats are always `SqlFloat`. Such a number is a numeric in Postgres, the decimal its
+  // digits spell, so next to an exact value it is compared exactly and not as a float8.
+  if (isDocumentDecimal(x)) {
+    if (typeof y === "bigint" || y instanceof PgNumeric) return documentDecimal(x).compare(toPgNumeric(y));
+  } else if (isDocumentDecimal(y)) {
+    if (typeof x === "bigint" || x instanceof PgNumeric) return toPgNumeric(x).compare(documentDecimal(y));
+  }
   const a = normNumber(x);
   const b = normNumber(y);
   const rank = Math.max(numberRank(a), numberRank(b));
@@ -764,6 +781,35 @@ function jsonbText(v: unknown): string {
   return JSON.stringify(v);
 }
 
+/** A JSON text that may hold a number a double cannot keep: 16 digits in a row, or a large exponent. */
+const JSON_WIDE_NUMBER_RE = /[\d.]{16}|\d[eE][+-]?\d{3}/;
+
+/**
+ * Parses the text of a json/jsonb value. A jsonb number is a numeric in Postgres, so
+ * `'9007199254740993'::jsonb` and `'9007199254740992'::jsonb` are different values. A number
+ * of at most 15 significant digits stays a JS number (the double gives its digits back); a
+ * longer one, or one outside the range of a double, is kept as an exact `PgNumeric`.
+ * Throws a `SyntaxError` for text that is not JSON.
+ */
+export function parseJsonDocument(text: string): unknown {
+  if (!JSON_WIDE_NUMBER_RE.test(text)) return JSON.parse(text);
+  return JSON.parse(text, function (this: unknown, _key: string, value: unknown, context?: { source?: string }) {
+    if (typeof value !== "number") return value;
+    const source = context?.source;
+    if (typeof source !== "string") return value;
+    const e = source.search(/[eE]/);
+    const mantissa = e < 0 ? source : source.slice(0, e);
+    const digits = mantissa.replace("-", "").replace(".", "").replace(/^0+/, "").replace(/0+$/, "");
+    if (digits.length <= 15 && Number.isFinite(value)) {
+      // Not below the smallest normal double either: a subnormal has fewer digits.
+      if (value === 0 ? digits.length === 0 : Math.abs(value) >= 2.2250738585072014e-308) return value;
+    }
+    const exact = PgNumeric.parse(source);
+    if (exact === null) throw new SyntaxError(`number out of range in JSON: ${clip(source)}`);
+    return exact;
+  } as (this: unknown, key: string, value: unknown) => unknown);
+}
+
 /**
  * A SQL value as it sits inside a JSON document (`to_jsonb`, `jsonb_build_object`, `jsonb_agg`
  * ...): numbers stay numbers with every digit, NaN and the infinities become strings, dates
@@ -773,7 +819,12 @@ function jsonbText(v: unknown): string {
 export function sqlValueToJsonDocument(v: unknown): unknown {
   if (v === null || v === undefined) return null;
   if (typeof v === "string" || typeof v === "boolean" || typeof v === "bigint" || v === JSON_NULL) return v;
-  if (isSqlNumber(v)) return jsonNumberText(v) === null ? sqlValueToText(v) : v;
+  if (isSqlNumber(v)) {
+    if (jsonNumberText(v) === null) return sqlValueToText(v);
+    // A jsonb number is a numeric: a float goes in as the decimal its text spells (0.1 for
+    // 0.1::real), which is what a plain number stands for inside a document.
+    return v instanceof SqlFloat ? v.toJSON() : v;
+  }
   if (v instanceof SqlTimestamp) return jsonTemporalText(v);
   if (v instanceof SqlInterval) return v.toString();
   if (v instanceof Date) return jsonTemporalText(temporalFromDate(v, "timestamptz"));
@@ -956,7 +1007,9 @@ function parseTemporalMicros(
   const day = Number(m[3]);
   if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) return null;
   let micros = BigInt(daysFromCivil(year, month, day)) * MICROS_PER_DAY;
-  if (kind === "date" || m[4] === undefined) return micros;
+  if (m[4] === undefined) return micros;
+  // The time of day and the zone offset are checked for a date as well: Postgres reads the
+  // whole constant before it drops them, so `'2024-01-01 25:00:00'::date` is an error.
   const hour = Number(m[4]);
   const minute = Number(m[5]);
   const second = m[6] === undefined ? 0 : Number(m[6]);
@@ -965,10 +1018,13 @@ function parseTemporalMicros(
     frac = Number(m[7].slice(0, 6).padEnd(6, "0"));
     if (m[7].length > 6 && m[7].charCodeAt(6) >= 53) frac += 1;
   }
-  if (minute > 59 || second > 59) return null;
-  if (hour > 23 && !(hour === 24 && minute === 0 && second === 0 && frac === 0)) return null;
+  // Postgres' time_overflows(): second 60 is read as the next minute, and the whole time may
+  // be 24:00:00 but nothing past it.
+  if (hour > 24 || minute > 59 || second > 60) return null;
   let seconds = hour * 3600 + minute * 60 + second;
-  if (kind === "timestamptz" && m[8] !== undefined && m[8] !== "Z" && m[8] !== "z") {
+  if (BigInt(seconds) * 1_000_000n + BigInt(frac) > MICROS_PER_DAY) return null;
+  let offsetSeconds = 0;
+  if (m[8] !== undefined && m[8] !== "Z" && m[8] !== "z") {
     const sign = m[8][0] === "-" ? -1 : 1;
     const digits = m[8].slice(1).replace(/:/g, "");
     const hours = digits.length <= 2 ? Number(digits) : Number(digits.slice(0, digits.length % 2 === 0 ? 2 : 1));
@@ -976,8 +1032,10 @@ function parseTemporalMicros(
     const mins = Number(digits.slice(restStart, restStart + 2) || "0");
     const secs = Number(digits.slice(restStart + 2, restStart + 4) || "0");
     if (hours > 15 || mins > 59 || secs > 59) return null;
-    seconds -= sign * (hours * 3600 + mins * 60 + secs);
+    offsetSeconds = sign * (hours * 3600 + mins * 60 + secs);
   }
+  if (kind === "date") return micros;
+  if (kind === "timestamptz") seconds -= offsetSeconds;
   micros += BigInt(seconds) * 1_000_000n + BigInt(frac);
   return micros;
 }
@@ -1830,7 +1888,7 @@ export function castSqlScalar(val: unknown, baseType: string, typmods: readonly 
       if (typeof val === "string") {
         let parsed: unknown;
         try {
-          parsed = JSON.parse(val);
+          parsed = parseJsonDocument(val);
         } catch {
           return fail(`invalid input syntax for type json: "${clip(val)}"`);
         }
@@ -2002,7 +2060,7 @@ function coerceLiveScalar(raw: unknown, typeName: string): unknown {
     case "jsonb": {
       if (typeof raw === "string") {
         try {
-          const parsed: unknown = JSON.parse(raw);
+          const parsed: unknown = parseJsonDocument(raw);
           return parsed === null ? JSON_NULL : parsed;
         } catch {
           return raw;

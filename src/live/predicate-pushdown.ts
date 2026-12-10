@@ -88,7 +88,17 @@ export interface StatelessLinearOutputRow {
   readonly tupleKey: string;
 }
 
+/**
+ * Version of what a stateless query stores: its row keys and the JSON of its rows. Stored with
+ * the query; state written under another version (or none) is reconciled against a fresh
+ * snapshot on restart instead of being trusted. v2: numeric, float and bigint key values are
+ * keyed by their exact decimal text (`0.1` was the key text of a double before).
+ */
+export const STATELESS_PLAN_SIGNATURE = "stateless:v2";
+
 export interface StatelessLinearPlan {
+  /** `STATELESS_PLAN_SIGNATURE` of the build that compiled the plan. */
+  readonly planSignature: string;
   readonly schema: string;
   readonly table: string;
   readonly tableKey: string;
@@ -458,6 +468,7 @@ export function tryCompileStatelessLinearQuery(options: {
   }
 
   return {
+    planSignature: STATELESS_PLAN_SIGNATURE,
     schema,
     table: relname,
     tableKey,
