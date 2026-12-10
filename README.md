@@ -198,7 +198,7 @@ export default defineAuth({
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
+| `DATABASE_URL` | *(required)* | Direct PostgreSQL URL. TLS follows libpq: `sslmode=require` (encrypt only), `verify-ca`, `verify-full`, plus `sslrootcert=/path/ca.pem` for a provider CA bundle (RDS, Supabase) and `sslcert`/`sslkey` for client certificates. `PGSSLMODE`/`PGSSLROOTCERT` work as fallbacks. The role needs the `REPLICATION` attribute. Check a new database with `node scripts/cloud-smoke.ts` (see the script header) |
 | `ELECTRIC_AUTH` | `electric.auth.ts` | Optional path to in-process auth/scoping module |
 | `ELECTRIC_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
 | `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
