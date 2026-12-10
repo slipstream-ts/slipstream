@@ -5,14 +5,11 @@
  * long-polling, and Server-Sent Events (`live_sse`).
  */
 
-import { createHash, randomInt, timingSafeEqual } from "node:crypto";
-
-function constantTimeSecretEqual(a: string | null, b: string): boolean {
-  if (a === null) return false;
-  const da = createHash("sha256").update(a, "utf8").digest();
-  const db = createHash("sha256").update(b, "utf8").digest();
-  return timingSafeEqual(da, db);
-}
+import { randomInt } from "node:crypto";
+import {
+  constantTimeSecretEqual,
+  matchIfNoneMatch,
+} from "./shared.ts";
 import {
   buildRowKey,
   computeShapeKey,
@@ -1067,17 +1064,6 @@ function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean
     if (aParams[k] !== bParams[k]) return false;
   }
   return true;
-}
-
-function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
-  if (!headerVal) return false;
-  const cleanTarget = etag.replace(/^W\//, "").replace(/^"|"$/g, "");
-  return headerVal.split(",").some((part) => {
-    const trimmed = part.trim();
-    if (trimmed === "*") return true;
-    const cleanPart = trimmed.replace(/^W\//, "").replace(/^"|"$/g, "");
-    return cleanPart === cleanTarget;
-  });
 }
 
 async function serveSubsetSnapshotPlan(

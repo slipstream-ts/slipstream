@@ -33,6 +33,7 @@ import {
   validateSequentialParams,
 } from "../where/subset.ts";
 import { baseCorsHeaders } from "./headers.ts";
+import { invalidPlainObjectReason } from "./shared.ts";
 import {
   invalidLiveQueryAuthTransformReason,
   normalizeLiveAuthParams,
@@ -1422,28 +1423,34 @@ function compileTablePoliciesAuth(
     });
   }
 
-  const shapeHook: ElectricAuthFn = async (ctx) => {
-    const outerPolicy = compiledTables.get(
-      `${ctx.shape.schema}\0${ctx.shape.table}`
-    );
-    if (!outerPolicy) {
-      return Response.json({ error: "Forbidden" }, { status: 403 });
-    }
+  type AuthResolveResult =
+    | { ok: true; user: unknown }
+    | { ok: false; response: Response };
 
-    // Lazily authenticate at most once per HTTP request across the outer table and any subqueries
+  type PolicyEvalResult =
+    | { ok: true; predicate: CompiledPredicate | null; user: unknown }
+    | { ok: false; response: Response };
+
+  // Shared per-request lazy authenticator + policy (allow + where) evaluator used
+  // by both `shapeHook` (/v1/shape) and `queryHook` (/v1/query).
+  const createRequestPolicyEvaluator = (
+    request: Request,
+    compileWhere: (input: ElectricTableWhere) => CompiledPredicate | null
+  ) => {
     let authResolved = false;
     let resolvedUser: unknown = null;
     let authFailureResponse: Response | null = null;
 
     const resolveAuthOnce = async (
-      requireAuth: boolean
-    ): Promise<{ ok: true; user: unknown } | { ok: false; response: Response }> => {
+      requireAuth: boolean,
+      authCtx: ElectricAuthContext
+    ): Promise<AuthResolveResult> => {
       if (!authResolved) {
         authResolved = true;
         if (!config.authenticate) {
           resolvedUser = null;
         } else {
-          const authOut = await config.authenticate(ctx.request, ctx);
+          const authOut = await config.authenticate(request, authCtx);
           if (authOut instanceof Response) {
             authFailureResponse = authOut;
             resolvedUser = null;
@@ -1463,12 +1470,6 @@ function compileTablePoliciesAuth(
         if (authFailureResponse) {
           return { ok: false, response: authFailureResponse };
         }
-        if (resolvedUser === null && !config.authenticate) {
-          return {
-            ok: false,
-            response: Response.json({ error: "Unauthorized" }, { status: 401 }),
-          };
-        }
         if (resolvedUser === null) {
           return {
             ok: false,
@@ -1484,59 +1485,34 @@ function compileTablePoliciesAuth(
       return { ok: true, user: resolvedUser };
     };
 
-    let effectiveCache: "private" | "public" = outerPolicy.cache;
-    const policyEvalCache = new Map<
-      string,
-      { ok: true; predicate: CompiledPredicate | null; user: unknown } | { ok: false; response: Response }
-    >();
-
-    const evaluatePolicyForTable = async (
-      policy: CompiledTablePolicy
-    ): Promise<
-      | { ok: true; predicate: CompiledPredicate | null; user: unknown }
-      | { ok: false; response: Response }
-    > => {
-      const cached = policyEvalCache.get(policy.mapKey);
-      if (cached) return cached;
-
+    const evaluatePolicy = async (
+      policy: CompiledTablePolicy,
+      authCtx: ElectricAuthContext
+    ): Promise<PolicyEvalResult> => {
       let userForPolicy: unknown = null;
       if (!policy.isPublic) {
-        const authRes = await resolveAuthOnce(true);
-        if (!authRes.ok) {
-          policyEvalCache.set(policy.mapKey, authRes);
-          return authRes;
-        }
+        const authRes = await resolveAuthOnce(true, authCtx);
+        if (!authRes.ok) return authRes;
         userForPolicy = authRes.user;
       } else if (policy.hasDynamicCallbacks && config.authenticate) {
-        const authRes = await resolveAuthOnce(false);
-        if (!authRes.ok) {
-          policyEvalCache.set(policy.mapKey, authRes);
-          return authRes;
-        }
+        const authRes = await resolveAuthOnce(false, authCtx);
+        if (!authRes.ok) return authRes;
         userForPolicy = authRes.user;
-      }
-
-      if (policy.cache === "private") {
-        effectiveCache = "private";
       }
 
       if (policy.allow !== undefined) {
         const decision =
           typeof policy.allow === "function"
-            ? await policy.allow(userForPolicy, ctx)
+            ? await policy.allow(userForPolicy, authCtx)
             : policy.allow;
         if (decision instanceof Response) {
-          const denied = { ok: false as const, response: decision };
-          policyEvalCache.set(policy.mapKey, denied);
-          return denied;
+          return { ok: false, response: decision };
         }
         if (decision !== true) {
-          const denied = {
-            ok: false as const,
+          return {
+            ok: false,
             response: Response.json({ error: "Forbidden" }, { status: 403 }),
           };
-          policyEvalCache.set(policy.mapKey, denied);
-          return denied;
         }
       }
 
@@ -1545,7 +1521,7 @@ function compileTablePoliciesAuth(
         try {
           predicate =
             typeof policy.where === "function"
-              ? compileTableWhereInput(await policy.where(userForPolicy, ctx))
+              ? compileWhere(await policy.where(userForPolicy, authCtx))
               : (policy.staticWhere ?? null);
         } catch (err) {
           if (err instanceof AuthPolicyDeniedError) {
@@ -1557,21 +1533,53 @@ function compileTablePoliciesAuth(
                 reason: err.message,
               })
             );
-            const denied = {
-              ok: false as const,
+            return {
+              ok: false,
               response: Response.json(
                 { error: "Forbidden" },
                 { status: err.status }
               ),
             };
-            policyEvalCache.set(policy.mapKey, denied);
-            return denied;
           }
           throw err;
         }
       }
 
-      const result = { ok: true as const, predicate, user: userForPolicy };
+      return { ok: true, predicate, user: userForPolicy };
+    };
+
+    return {
+      resolveAuthOnce,
+      evaluatePolicy,
+      getResolvedUser: () => resolvedUser,
+    };
+  };
+
+  const shapeHook: ElectricAuthFn = async (ctx) => {
+    const outerPolicy = compiledTables.get(
+      `${ctx.shape.schema}\0${ctx.shape.table}`
+    );
+    if (!outerPolicy) {
+      return Response.json({ error: "Forbidden" }, { status: 403 });
+    }
+
+    const evaluator = createRequestPolicyEvaluator(
+      ctx.request,
+      compileTableWhereInput
+    );
+
+    let effectiveCache: "private" | "public" = outerPolicy.cache;
+    const policyEvalCache = new Map<string, PolicyEvalResult>();
+
+    const evaluatePolicyForTable = async (
+      policy: CompiledTablePolicy
+    ): Promise<PolicyEvalResult> => {
+      const cached = policyEvalCache.get(policy.mapKey);
+      if (cached) return cached;
+      if (policy.cache === "private") {
+        effectiveCache = "private";
+      }
+      const result = await evaluator.evaluatePolicy(policy, ctx);
       policyEvalCache.set(policy.mapKey, result);
       return result;
     };
@@ -1965,10 +1973,6 @@ function compileTablePoliciesAuth(
       throw err;
     }
 
-    let authResolved = false;
-    let resolvedUser: unknown = null;
-    let authFailureResponse: Response | null = null;
-
     const makeCompatAuthCtx = (
       schema: string,
       table: string
@@ -1980,64 +1984,22 @@ function compileTablePoliciesAuth(
       hasValidSecret: qCtx.hasValidSecret,
     });
 
-    const resolveAuthOnce = async (
-      requireAuth: boolean,
-      forSchema: string,
-      forTable: string
-    ): Promise<
-      { ok: true; user: unknown } | { ok: false; response: Response }
-    > => {
-      if (!authResolved) {
-        authResolved = true;
-        if (!config.authenticate) {
-          resolvedUser = null;
-        } else {
-          const authOut = await config.authenticate(
-            qCtx.request,
-            makeCompatAuthCtx(forSchema, forTable)
-          );
-          if (authOut instanceof Response) {
-            authFailureResponse = authOut;
-            resolvedUser = null;
-          } else if (
-            authOut === null ||
-            authOut === undefined ||
-            authOut === false
-          ) {
-            resolvedUser = null;
-          } else {
-            resolvedUser = authOut;
-          }
-        }
-      }
-
-      if (requireAuth) {
-        if (authFailureResponse) {
-          return { ok: false, response: authFailureResponse };
-        }
-        if (resolvedUser === null) {
-          return {
-            ok: false,
-            response: Response.json({ error: "Unauthorized" }, { status: 401 }),
-          };
-        }
-        return { ok: true, user: resolvedUser };
-      }
-
-      if (authFailureResponse && authFailureResponse.status !== 401) {
-        return { ok: false, response: authFailureResponse };
-      }
-      return { ok: true, user: resolvedUser };
-    };
+    const evaluator = createRequestPolicyEvaluator(
+      qCtx.request,
+      compileLiveQueryTableWhereInput
+    );
 
     if (parsed.baseTables.length === 0) {
       if (!hasAnyPublicTable) {
-        const authCheck = await resolveAuthOnce(true, "public", "");
+        const authCheck = await evaluator.resolveAuthOnce(
+          true,
+          makeCompatAuthCtx("public", "")
+        );
         if (!authCheck.ok) return authCheck.response;
       }
       const derivedPrincipal =
         customPrincipalId ??
-        derivePrincipalIdFromUserAndPolicies(resolvedUser, {});
+        derivePrincipalIdFromUserAndPolicies(evaluator.getResolvedUser(), {});
       return {
         sql: trimmedSql,
         params,
@@ -2064,66 +2026,12 @@ function compileTablePoliciesAuth(
       }
 
       const compatCtx = makeCompatAuthCtx(policy.schema, policy.table);
-      let userForPolicy: unknown = null;
-      if (!policy.isPublic) {
-        const authRes = await resolveAuthOnce(
-          true,
-          policy.schema,
-          policy.table
-        );
-        if (!authRes.ok) return authRes.response;
-        userForPolicy = authRes.user;
-      } else if (policy.hasDynamicCallbacks && config.authenticate) {
-        const authRes = await resolveAuthOnce(
-          false,
-          policy.schema,
-          policy.table
-        );
-        if (!authRes.ok) return authRes.response;
-        userForPolicy = authRes.user;
-      }
+      const evalRes = await evaluator.evaluatePolicy(policy, compatCtx);
+      if (!evalRes.ok) return evalRes.response;
+      const { predicate, user: userForPolicy } = evalRes;
 
       if (customCache === undefined && policy.cache === "private") {
         effectiveCache = "private";
-      }
-
-      if (policy.allow !== undefined) {
-        const decision =
-          typeof policy.allow === "function"
-            ? await policy.allow(userForPolicy, compatCtx)
-            : policy.allow;
-        if (decision instanceof Response) return decision;
-        if (decision !== true) {
-          return Response.json({ error: "Forbidden" }, { status: 403 });
-        }
-      }
-
-      let predicate: CompiledPredicate | null = null;
-      if (policy.where !== undefined) {
-        try {
-          predicate =
-            typeof policy.where === "function"
-              ? compileLiveQueryTableWhereInput(
-                  await policy.where(userForPolicy, compatCtx)
-                )
-              : (policy.staticWhere ?? null);
-        } catch (err) {
-          if (err instanceof AuthPolicyDeniedError) {
-            console.error(
-              JSON.stringify({
-                level: "error",
-                msg: "auth table policy rejected invalid where value",
-                table: `${policy.schema}.${policy.table}`,
-                reason: err.message,
-              })
-            );
-            return Response.json(
-              { error: "Forbidden" },
-              { status: err.status }
-            );
-          }
-          throw err;
-        }
       }
 
       if (policy.headers !== undefined) {
@@ -2167,7 +2075,7 @@ function compileTablePoliciesAuth(
 
     const derivedPrincipal =
       customPrincipalId ??
-      derivePrincipalIdFromUserAndPolicies(resolvedUser, tablePolicies);
+      derivePrincipalIdFromUserAndPolicies(evaluator.getResolvedUser(), tablePolicies);
 
     return {
       sql: trimmedSql,
@@ -2309,22 +2217,7 @@ const AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
  * value (such as `{ andwhere: ... }` or a non-global `Response`), or `null` when valid.
  */
 export function invalidAuthTransformReason(value: unknown): string | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return `a ${value === null ? "null" : Array.isArray(value) ? "Array" : typeof value}`;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    const ctorName =
-      (proto as { constructor?: { name?: string } }).constructor?.name ||
-      "unknown class";
-    return `a ${ctorName} instance instead of a plain object (to send a response, return the global Response)`;
-  }
-  for (const key of Object.keys(value)) {
-    if (!AUTH_TRANSFORM_KEYS.has(key)) {
-      return `an object with the unknown key "${key}"`;
-    }
-  }
-  return null;
+  return invalidPlainObjectReason(value, AUTH_TRANSFORM_KEYS);
 }
 
 export function isPrevalidatedAuthTransform(

@@ -9,7 +9,13 @@
  * and `LiveQueryStream` work directly against `/v1/query` with zero extra proxy server.
  */
 
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
+import {
+  appendHeaderToken,
+  constantTimeSecretEqual,
+  invalidPlainObjectReason,
+  matchIfNoneMatch,
+} from "../http/shared.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { ElectricAuthConfigObject } from "../http/auth.ts";
 import {
@@ -170,30 +176,8 @@ const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
   "headers",
 ]);
 
-function constantTimeSecretEqual(a: string | null, b: string): boolean {
-  if (a === null) return false;
-  const da = createHash("sha256").update(a, "utf8").digest();
-  const db = createHash("sha256").update(b, "utf8").digest();
-  return timingSafeEqual(da, db);
-}
-
 export function invalidLiveQueryAuthTransformReason(value: unknown): string | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return `a ${value === null ? "null" : Array.isArray(value) ? "Array" : typeof value}`;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    const ctorName =
-      (proto as { constructor?: { name?: string } }).constructor?.name ||
-      "unknown class";
-    return `a ${ctorName} instance instead of a plain object (to send a response, return the global Response)`;
-  }
-  for (const key of Object.keys(value)) {
-    if (!LIVE_QUERY_AUTH_TRANSFORM_KEYS.has(key)) {
-      return `an object with the unknown key "${key}"`;
-    }
-  }
-  return null;
+  return invalidPlainObjectReason(value, LIVE_QUERY_AUTH_TRANSFORM_KEYS);
 }
 
 function applyLiveCorsHeaders(
@@ -227,35 +211,6 @@ function applyLiveCorsHeaders(
     statusText: res.statusText,
     headers,
   });
-}
-
-function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
-  if (!headerVal) return false;
-  const cleanTarget = etag.replace(/^W\//, "").replace(/^"|"$/g, "");
-  return headerVal.split(",").some((part) => {
-    const trimmed = part.trim();
-    if (trimmed === "*") return true;
-    const cleanPart = trimmed.replace(/^W\//, "").replace(/^"|"$/g, "");
-    return cleanPart === cleanTarget;
-  });
-}
-
-function appendHeaderToken(
-  headers: Headers,
-  headerName: string,
-  token: string
-): void {
-  const existing = headers.get(headerName);
-  if (!existing) {
-    headers.set(headerName, token);
-    return;
-  }
-  const hasToken = existing
-    .split(",")
-    .some((p) => p.trim().toLowerCase() === token.toLowerCase());
-  if (!hasToken) {
-    headers.set(headerName, `${existing}, ${token}`);
-  }
 }
 
 export function normalizeLiveAuthParams(

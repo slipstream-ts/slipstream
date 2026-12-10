@@ -16,17 +16,16 @@ import {
   parseCorsOrigins,
 } from "./headers.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
-import {
-  checkReplicationSlot,
-  describeSlotCheck,
-  recreateReplicationSlot,
-} from "../pg/replication-slot.ts";
+import { runReplicationWithReconnect, sleepWithAbort } from "../pg/replication-loop.ts";
 import { WorkerSnapshotProvider } from "../pg/snapshot-worker.ts";
 import {
   PostgresSnapshotProvider,
-  PostgresWireClient,
   type PgTransportStream,
 } from "../pg/wire.ts";
+import {
+  MAX_REQUEST_BODY_BYTES,
+  mergeHeaderToken,
+} from "./shared.ts";
 import type { ShapeLogStore } from "../storage/interface.ts";
 import { SqliteShapeLogStore } from "../storage/sqlite.ts";
 import type { SnapshotProvider } from "../types.ts";
@@ -154,7 +153,6 @@ export interface RunningElectricServer {
   stop(): Promise<void>;
 }
 
-const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 const NGHTTP2_NO_ERROR = http2.constants?.NGHTTP2_NO_ERROR ?? 0;
 
 class RequestTimeoutError extends Error {
@@ -1768,21 +1766,6 @@ function parseRequestTarget(
   }
 }
 
-function mergeVaryValue(
-  existing: string | number | string[] | undefined,
-  token: string
-): string {
-  if (existing === undefined || existing === "") return token;
-  const prevStr = Array.isArray(existing)
-    ? existing.join(", ")
-    : String(existing);
-  const lowerToken = token.toLowerCase();
-  const hasToken = prevStr
-    .split(",")
-    .some((p) => p.trim().toLowerCase() === lowerToken);
-  return hasToken ? prevStr : `${prevStr}, ${token}`;
-}
-
 async function pumpSseStream(
   res: CompatServerResponse,
   stream: ReadableStream<Uint8Array>,
@@ -1860,7 +1843,7 @@ async function sendCustomWebResponse(
   if (webRes.status === 200 && contentType.includes("application/json")) {
     res.setHeader(
       "vary",
-      mergeVaryValue(webRes.headers.get("vary") ?? undefined, "Accept-Encoding")
+      mergeHeaderToken(webRes.headers.get("vary"), "Accept-Encoding")
     );
     const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
     if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
@@ -1877,12 +1860,7 @@ async function sendCustomWebResponse(
 }
 
 function addVaryAcceptEncoding(headers: Record<string, string>): void {
-  const existing = headers["vary"];
-  if (!existing) {
-    headers["vary"] = "Accept-Encoding";
-  } else if (!/\baccept-encoding\b/i.test(existing)) {
-    headers["vary"] = `${existing}, Accept-Encoding`;
-  }
+  headers["vary"] = mergeHeaderToken(headers["vary"], "Accept-Encoding");
 }
 
 async function sendBufferedText(
@@ -2045,88 +2023,6 @@ function acceptsGzipEncoding(acceptEncoding: string): boolean {
   return false;
 }
 
-async function runReplicationWithReconnect(opts: {
-  databaseUrl: string;
-  pgStreamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
-  slotName: string;
-  publicationName: string;
-  createSlotIfMissing: boolean;
-  store: ShapeLogStore;
-  shapeManager: ShapeManager;
-  liveQueryManager: LiveQueryManager;
-  signal: AbortSignal;
-  onConnected: () => void;
-  onDisconnected: () => void;
-}): Promise<void> {
-  let backoffMs = 200;
-
-  while (!opts.signal.aborted) {
-    const client = PostgresWireClient.fromUrl(
-      opts.databaseUrl,
-      true,
-      opts.pgStreamFactory
-    );
-    try {
-      await client.connect();
-      await ensureSlotCanResume(client, opts);
-      const resumeLsn = opts.store.getLastAppliedLsn();
-      await client.startLogicalReplication({
-        slotName: opts.slotName,
-        publicationName: opts.publicationName,
-        startLsn: resumeLsn,
-        createSlotIfMissing: opts.createSlotIfMissing,
-        signal: opts.signal,
-        seedRelations: [
-          ...opts.shapeManager.getKnownRelations(),
-          ...opts.liveQueryManager.getKnownRelations(),
-        ],
-        onAssemblerReady: (assembler) => {
-          opts.shapeManager.attachAssembler(assembler);
-          opts.liveQueryManager.attachAssembler(assembler);
-          // Mark `/v1/health` active and `initialSlotReady` ONLY after `START_REPLICATION`
-          // receives `CopyBothResponse ('W')`, never before a `55006 slot is active` rejection!
-          backoffMs = 200;
-          opts.onConnected();
-        },
-        onRelation: async (rel) => {
-          await opts.shapeManager.handleObservedRelation(rel);
-          opts.liveQueryManager.handleObservedRelation(rel);
-        },
-        onTransaction: async (tx) => {
-          await opts.shapeManager.applyTransaction(tx);
-          await opts.liveQueryManager.applyTransaction(tx);
-        },
-        onSchemaChange: (evt) => {
-          opts.shapeManager.handleSchemaChange(evt);
-          opts.liveQueryManager.handleSchemaChange(evt);
-        },
-      });
-    } catch (err) {
-      opts.onDisconnected();
-      if (opts.signal.aborted) break;
-      // During a rolling deploy the previous instance may still hold the replication
-      // slot ("replication slot ... is active", SQLSTATE 55006). It releases the slot
-      // as soon as it stops, so retry at a short fixed interval to take over quickly.
-      const slotBusy =
-        err instanceof Error &&
-        (err.message.includes("55006") || /slot .* is active/i.test(err.message));
-      const retryInMs = slotBusy ? 250 : backoffMs;
-      console.error(
-        JSON.stringify({
-          level: "warn",
-          msg: "replication stream failed, reconnecting",
-          error: err instanceof Error ? err.message : String(err),
-          retryInMs,
-        })
-      );
-      await sleepWithAbort(retryInMs, opts.signal);
-      if (!slotBusy) backoffMs = Math.min(backoffMs * 2, 10_000);
-    } finally {
-      await client.close().catch(() => {});
-    }
-  }
-}
-
 function envNumber(name: string): number | undefined {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === "") return undefined;
@@ -2135,100 +2031,4 @@ function envNumber(name: string): number | undefined {
     throw new Error(`${name} must be a non-negative number, got "${raw}"`);
   }
   return n;
-}
-
-/**
- * Makes sure the slot still holds every change after the store's last applied LSN.
- * If it doesn't (lost, dropped or recreated slot), every shape is dropped so clients
- * refetch, and replication continues from a fresh slot instead of going silently
- * stale or retrying a dead slot forever.
- */
-async function ensureSlotCanResume(
-  client: PostgresWireClient,
-  opts: {
-    slotName: string;
-    createSlotIfMissing: boolean;
-    store: ShapeLogStore;
-    shapeManager: ShapeManager;
-    liveQueryManager: LiveQueryManager;
-  }
-): Promise<void> {
-  const storedLsn = opts.store.getLastAppliedLsn();
-  const check = await checkReplicationSlot(client, opts.slotName, storedLsn);
-  const hasShapes = opts.store.listHandles().length > 0;
-
-  if (check.kind === "ok") {
-    if (storedLsn > 0n) return;
-    // Nothing applied yet, so record where the slot starts. Later checks compare
-    // against it and can spot a slot that was recreated while we were down.
-    const baseline = check.confirmedFlushLsn ?? 0n;
-    if (!hasShapes) {
-      if (baseline > 0n) opts.store.setLastAppliedLsn(baseline);
-      return;
-    }
-    // Shapes were stored before any position was recorded (snapshots only, or a
-    // store from an older version). Continuity can't be proven, so start over.
-    const dropped =
-      opts.shapeManager.resetAllShapes(baseline) +
-      opts.liveQueryManager.resetAllQueries(baseline);
-    opts.store.setLastAppliedLsn(baseline);
-    logSlotReset(
-      `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
-      dropped
-    );
-    return;
-  }
-
-  if (check.kind === "missing" && !opts.createSlotIfMissing) {
-    throw new Error(describeSlotCheck(check, opts.slotName));
-  }
-  // A missing slot with no stored shapes is a normal first start. Create the slot
-  // here so its starting point is recorded before any snapshot is persisted.
-  if (check.kind === "missing" && !hasShapes && storedLsn === 0n) {
-    opts.store.setLastAppliedLsn(
-      await recreateReplicationSlot(client, opts.slotName)
-    );
-    return;
-  }
-
-  // Fix the new stream position first, then reset. Snapshots that start after the
-  // reset are taken after the new slot exists; ones already in flight are retaken.
-  const consistentPoint =
-    check.kind === "gap"
-      ? check.confirmedFlushLsn
-      : await recreateReplicationSlot(client, opts.slotName);
-  const dropped =
-    opts.shapeManager.resetAllShapes(consistentPoint) +
-    opts.liveQueryManager.resetAllQueries(consistentPoint);
-  opts.store.setLastAppliedLsn(consistentPoint);
-  logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
-}
-
-function logSlotReset(reason: string, droppedShapes: number): void {
-  console.error(
-    JSON.stringify({
-      level: "warn",
-      msg: "replication slot cannot resume stored shapes; dropped them so clients refetch",
-      reason,
-      droppedShapes,
-    })
-  );
-}
-
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    if (typeof timer === "object" && "unref" in timer) {
-      timer.unref();
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
