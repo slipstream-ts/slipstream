@@ -159,7 +159,7 @@ describe("config file region updaters", () => {
         multiRegionConfig: Record<string, { numReplicas: number }>;
       };
     };
-    assert.equal(parsed.deploy.startCommand, "node src/cli.ts");
+    assert.equal(parsed.deploy.startCommand, "exec node src/cli.ts");
     assert.equal(parsed.deploy.numReplicas, 1);
     assert.deepEqual(parsed.deploy.multiRegionConfig, {
       "europe-west4-drams3a": { numReplicas: 1 },
