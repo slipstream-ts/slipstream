@@ -19,7 +19,6 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { computeAdaptiveSqliteLimits } from "../engine/resource-guard.ts";
 import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import {
   MultiSet,
@@ -774,53 +773,19 @@ export class SqliteIvmStateStore {
   private lazyBatchBegun = false;
   private closed = false;
 
-  constructor(
-    filenameOrShared: string | SharedSqliteDatabase = ":memory:",
-    options: { cacheSizeMb?: number; mmapSizeMb?: number } = {}
-  ) {
+  constructor(filenameOrShared: string | SharedSqliteDatabase = ":memory:") {
     if (typeof filenameOrShared === "string") {
       this.filename = filenameOrShared;
       this.db = new DatabaseSync(filenameOrShared);
       this.ownsDatabase = true;
       this.sharedTx = null;
-      const adaptiveLimits =
-        options.cacheSizeMb === undefined || options.mmapSizeMb === undefined
-          ? computeAdaptiveSqliteLimits()
-          : null;
-      const cacheKib = Math.max(
-        0,
-        Math.round((options.cacheSizeMb ?? adaptiveLimits!.cacheSizeMb) * 1024)
-      );
-      const mmapBytes = Math.max(
-        0,
-        Math.round(
-          (options.mmapSizeMb ?? adaptiveLimits!.mmapSizeMb) * 1024 * 1024
-        )
-      );
-      const onDisk = filenameOrShared !== ":memory:" && filenameOrShared !== "";
-      if (onDisk) {
-        this.db.exec(`
-          PRAGMA auto_vacuum = INCREMENTAL;
-          PRAGMA journal_size_limit = 67108864;
-        `);
-        const avRow = this.db.prepare("PRAGMA auto_vacuum").get() as
-          | { auto_vacuum?: number }
-          | undefined;
-        if (avRow && Number(avRow.auto_vacuum) !== 2) {
-          try {
-            this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`);
-          } catch {
-            // Best-effort one-time migration for pre-existing IVM DBs
-          }
-        }
-      }
       this.db.exec(`
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA busy_timeout = 5000;
         PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -${cacheKib};
-        PRAGMA mmap_size = ${mmapBytes};
+        PRAGMA cache_size = -65536;
+        PRAGMA mmap_size = 268435456;
         PRAGMA wal_autocheckpoint = 4000;
       `);
     } else {
@@ -1151,30 +1116,6 @@ export class SqliteIvmStateStore {
     return this.closed;
   }
 
-  public reclaimDiskSpace(
-    options: {
-      maxPages?: number;
-      checkpointMode?: "PASSIVE" | "TRUNCATE";
-    } = {}
-  ): void {
-    if (this.closed || !this.ownsDatabase || !this.isPersistentDisk()) return;
-    const maxPages =
-      options.maxPages !== undefined
-        ? Math.max(0, Math.floor(options.maxPages))
-        : 4096;
-    const checkpointMode = options.checkpointMode ?? "PASSIVE";
-    try {
-      if (maxPages > 0) {
-        this.db.exec(`PRAGMA incremental_vacuum(${maxPages});`);
-      } else {
-        this.db.exec(`PRAGMA incremental_vacuum;`);
-      }
-      this.db.exec(`PRAGMA wal_checkpoint(${checkpointMode});`);
-    } catch {
-      // Best-effort disk reclamation
-    }
-  }
-
   public isSharedDatabase(): boolean {
     return !this.ownsDatabase;
   }
@@ -1188,15 +1129,6 @@ export class SqliteIvmStateStore {
     }
     if (!this.ownsDatabase) {
       return;
-    }
-    if (this.isPersistentDisk()) {
-      try {
-        this.db.exec(
-          `PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);`
-        );
-      } catch {
-        // Ignore checkpoint error on close
-      }
     }
     this.db.close();
   }

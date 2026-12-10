@@ -138,8 +138,6 @@ export interface LiveQueryHttpHandlerOptions {
   secret?: string;
   /** False before the initial replication slot handshake completes on boot, answering `/v1/query` with 503 Retry-After: 1. */
   isReady?: () => boolean;
-  /** True under critical disk pressure, rejecting creation of brand-new live queries with 503 Retry-After: 5. */
-  isRejectingNewResources?: () => boolean;
   corsOrigin?: string | readonly string[];
   onRequest?: ElectricAuthConfigObject["onRequest"];
   /**
@@ -1246,19 +1244,6 @@ export function createLiveQueryHttpHandler(
 
     // Convenience direct snapshot mode (`?format=rows`) returning `{ handle, offset, columns, rows }`
     if (format === "rows") {
-      if (
-        options.isRejectingNewResources?.() &&
-        !liveQueryManager.hasActiveQuery(sql, params)
-      ) {
-        const res = jsonResponse(
-          { message: "Server disk space is critically low, retry shortly" },
-          503,
-          effectiveSendCache
-        );
-        res.headers.set("retry-after", "5");
-        res.headers.set("cache-control", "no-store");
-        return res;
-      }
       try {
         const { instance } = await liveQueryManager.getOrCreateQuery({
           sql,
@@ -1329,19 +1314,6 @@ export function createLiveQueryHttpHandler(
 
     let instance;
     let handleStale: boolean;
-    if (
-      options.isRejectingNewResources?.() &&
-      !liveQueryManager.hasActiveQuery(sql, params)
-    ) {
-      const res = jsonResponse(
-        { message: "Server disk space is critically low, retry shortly" },
-        503,
-        effectiveSendCache
-      );
-      res.headers.set("retry-after", "5");
-      res.headers.set("cache-control", "no-store");
-      return res;
-    }
     try {
       const resolved = await liveQueryManager.getOrCreateQuery({
         sql,
@@ -1439,19 +1411,6 @@ export function createLiveQueryHttpHandler(
           request.signal
         );
         if (waitRes === "invalidated" || instance.isInvalidated()) {
-          if (
-            options.isRejectingNewResources?.() &&
-            !liveQueryManager.hasActiveQuery(sql, params)
-          ) {
-            const res = jsonResponse(
-              { message: "Server disk space is critically low, retry shortly" },
-              503,
-              effectiveSendCache
-            );
-            res.headers.set("retry-after", "5");
-            res.headers.set("cache-control", "no-store");
-            return attachExtraHeaders(res, extraAuthHeaders, forcePrivateCache);
-          }
           let fresh;
           try {
             fresh = await liveQueryManager.getOrCreateQuery({

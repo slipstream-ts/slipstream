@@ -68,7 +68,6 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       sqlitePath: dbPath,
       liveQueryRehydrateMode: "persisted",
       snapshotProvider,
-      diskCheckIntervalMs: 0,
     });
     try {
       assert.equal(s1.liveQueryManager.getIvmStore().isSharedDatabase(), true);
@@ -103,7 +102,6 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       sqlitePath: dbPath,
       liveQueryRehydrateMode: "persisted",
       snapshotProvider,
-      diskCheckIntervalMs: 0,
     });
     try {
       assert.equal(s2.liveQueryManager.getIvmStore().isSharedDatabase(), true);
@@ -138,7 +136,6 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       listenHttp: false,
       sqlitePath: dbPath,
       snapshotProvider,
-      diskCheckIntervalMs: 0,
     });
     try {
       const ivmStore = server.liveQueryManager.getIvmStore();
@@ -177,7 +174,6 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
       listenHttp: false,
       sqlitePath: dbPath,
       snapshotProvider,
-      diskCheckIntervalMs: 0,
     });
     try {
       const ivmStore = server.liveQueryManager.getIvmStore();
