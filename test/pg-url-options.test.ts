@@ -41,6 +41,7 @@ async function mockPostgres(firstAuthCode: number) {
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   return {
+    connections: () => new Promise<number>((r) => server.getConnections((_e, n) => r(n))),
     url: (params: string) =>
       `postgres://u:p@127.0.0.1:${(server.address() as net.AddressInfo).port}/db?${params}`,
     close: () =>
@@ -144,6 +145,23 @@ describe("require_auth against a server", () => {
       await assert.rejects(connect(pg.url("require_auth=!password")), /"password".*require_auth/);
       await connect(pg.url("require_auth=password,scram-sha-256"));
       await connect(pg.url("require_auth=!md5"));
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("closes the socket when require_auth refuses, without close()", async () => {
+    const pg = await mockPostgres(3);
+    try {
+      for (let i = 0; i < 3; i++) {
+        const client = PostgresWireClient.fromUrl(pg.url("require_auth=scram-sha-256"));
+        await assert.rejects(client.connect(), /require_auth/);
+      }
+      const deadline = Date.now() + 2000;
+      while ((await pg.connections()) > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(await pg.connections(), 0);
     } finally {
       await pg.close();
     }

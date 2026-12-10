@@ -855,8 +855,16 @@ export class PostgresWireClient {
       startupParams.replication = "database";
     }
 
-    await this.writeRaw(buildStartupMessage(startupParams));
-    await this.authenticateAndWaitReady();
+    try {
+      await this.writeRaw(buildStartupMessage(startupParams));
+      await this.authenticateAndWaitReady();
+    } catch (err) {
+      // Callers (e.g. the snapshot pool) drop a client whose connect() failed without
+      // calling close(), so release the socket here; otherwise a refused auth (such as
+      // a require_auth mismatch) leaves the server waiting on an open connection.
+      socket.destroy();
+      throw err;
+    }
   }
 
   private async authenticateAndWaitReady(): Promise<void> {

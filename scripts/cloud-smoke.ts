@@ -129,6 +129,7 @@ function startService(
       ELECTRIC_INSECURE: "true",
       HOST: "127.0.0.1",
       PORT: String(port),
+      ELECTRIC_PORT: String(port),
       ELECTRIC_STORAGE_DIR: dir,
       // SQLITE_PATH wins over ELECTRIC_STORAGE_DIR; never touch an inherited store.
       SQLITE_PATH: path.join(dir, "shapes.sqlite"),
