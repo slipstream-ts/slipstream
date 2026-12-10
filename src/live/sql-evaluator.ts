@@ -1230,14 +1230,12 @@ function combineDerivations(parts: readonly CollationDerivation[]): CollationDer
     const rank = DERIVATION_PRIORITY.indexOf(part.kind);
     const bestRank = DERIVATION_PRIORITY.indexOf(best.kind);
     if (rank < bestRank) best = part;
-    else if (
-      part.kind === "implicit" &&
-      best.kind === "implicit" &&
-      best.collation.byteOrder &&
-      !part.collation.byteOrder
-    ) {
+    else if (part.kind === "implicit" && best.kind === "implicit") {
+      // A column of another collation wins over one of the database default, as in Postgres.
+      if (best.collation.databaseDefault && !part.collation.databaseDefault) best = part;
+      else if (part.collation.databaseDefault && !best.collation.databaseDefault) continue;
       // Two different column collations are an error in Postgres; keep the one that refuses.
-      best = part;
+      else if (best.collation.byteOrder && !part.collation.byteOrder) best = part;
     }
   }
   return best;
@@ -1403,6 +1401,23 @@ const ASCII_CASE_COLLATION: PgCollationInfo = {
   caseRules: "ascii",
   deterministic: true,
 };
+
+/**
+ * The collation of an output column computed by `node` (a derived table's or the query's), as
+ * Postgres derives it: the input column's for an expression over a column, "C" for an explicit
+ * COLLATE "C", and none (the database default) for anything else.
+ */
+export function projectedColumnCollation(
+  node: Node,
+  layout: RowLayout
+): PgCollationInfo | undefined {
+  const derived = deriveCollation(node, layout);
+  if (derived.kind === "implicit") return derived.collation;
+  if (derived.kind === "explicit" && derived.name && ["c", "posix", "ucs_basic"].includes(derived.name)) {
+    return ASCII_CASE_COLLATION;
+  }
+  return undefined;
+}
 
 /**
  * The collation whose case rules lower(), upper(), initcap() and ILIKE of `nodes` follow: a

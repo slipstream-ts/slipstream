@@ -511,6 +511,11 @@ describe("case mapping against live Postgres", { skip: !pgOk }, () => {
     "%c ILIKE '__stanbul'", "%c ILIKE 'σίσυφος'", "%c ILIKE 'k'", "%c ILIKE 's'", "%c ILIKE 'ǅ'",
     "upper(%c) = lower(%c)", "lower(upper(%c)) = %c", "upper(%c || '') = 'STRASSE'", "%c ILIKE 'ß'",
   ];
+  // With a column of the database's default collation, the other column's collation decides.
+  const MIXED = [
+    "upper(d || %c) = 'STRASSESTRASSE'", "upper(%c || d) = 'STRASSESTRASSE'", "lower(d || %c) = 'istanbulistanbul'",
+    "d || %c ILIKE 'İSTANBUL%'", "upper(COALESCE(d, %c)) = 'FI'", "upper(%c) = upper(d)",
+  ];
 
   before(async () => {
     admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
@@ -520,8 +525,9 @@ describe("case mapping against live Postgres", { skip: !pgOk }, () => {
     );
     res!.rows.forEach((r, i) => columns.set(`s${i}`, r.collname!));
     const defs = [...columns].map(([col, name]) => `${col} text COLLATE "${name}"`);
-    await admin.query(`CREATE TABLE ${table} (id int PRIMARY KEY${defs.map((d) => `, ${d}`).join("")})`);
-    const cols = [...columns.keys()];
+    // `d` has the database's default collation.
+    await admin.query(`CREATE TABLE ${table} (id int PRIMARY KEY, d text${defs.map((d) => `, ${d}`).join("")})`);
+    const cols = ["d", ...columns.keys()];
     await admin.query(
       `INSERT INTO ${table} VALUES ${TEXTS.map((t, i) => `(${i}${cols.map(() => `, '${t}'`).join("")})`).join(", ")}`
     );
@@ -537,10 +543,10 @@ describe("case mapping against live Postgres", { skip: !pgOk }, () => {
   it("selects the rows Postgres selects under every collation the server has", async () => {
     assert.ok(columns.has("s0"), "the server has at least the C collation");
     const rel = (await provider.getRelationInfo("public", table))!;
-    const rows = TEXTS.map((t, i) => Object.fromEntries([["id", String(i)], ...[...columns.keys()].map((c) => [c, t])]));
+    const rows = TEXTS.map((t, i) => Object.fromEntries([["id", String(i)], ["d", t], ...[...columns.keys()].map((c) => [c, t])]));
     const mismatches: string[] = [];
     for (const [col, name] of columns) {
-      for (const template of FILTERS) {
+      for (const template of [...FILTERS, ...MIXED]) {
         const where = template.replaceAll("%c", col);
         const [res] = await admin.query(`SELECT id FROM ${table} WHERE ${where} ORDER BY id`);
         const want = res!.rows.map((r) => TEXTS[Number(r.id)]);

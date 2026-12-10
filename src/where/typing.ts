@@ -482,10 +482,25 @@ function nodeInfoSlow(node: WhereAst, key: object, colMap: ColumnMap | undefined
   return info;
 }
 
+/**
+ * The collation an expression over operands of these infos has: a column's, where a column of
+ * another collation wins over one of the database default (as in Postgres, `c || s` has c's).
+ */
+function commonCollation(infos: readonly NodeInfo[]): PgCollationInfo | undefined {
+  let found: PgCollationInfo | undefined;
+  for (const info of infos) {
+    const c = info.collation;
+    if (!c) continue;
+    if (!c.databaseDefault) return c;
+    found ??= c;
+  }
+  return found;
+}
+
 /** Info of a node that compares its operands (of infos `a`, `b`, ...) in `type`. */
 function comparisonInfo(type: SqlType, ...operands: NodeInfo[]): NodeInfo {
   const domain = comparisonDomain(type);
-  const collation = operands.find((o) => o.collation)?.collation;
+  const collation = commonCollation(operands);
   const enumType = domain === "enum" ? operands.find((o) => o.enumType)?.enumType : undefined;
   return { type: "bool", domain, collation, ...(enumType ? { enumType } : {}) };
 }
@@ -547,7 +562,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           return comparisonInfo(commonType(l.type, r.type), l, r);
         case "||": {
           if (isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap)) return OTHER;
-          return { type: "text", collation: l.collation ?? r.collation };
+          return { type: "text", collation: commonCollation([l, r]) };
         }
         default:
           return { type: arithmeticType(node.op, l.type, r.type) };
@@ -563,15 +578,14 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "in": {
       const e = nodeInfo(node.expr, colMap);
       let t = e.type;
-      let collation = e.collation;
       const items = node.list.map((item) => nodeInfo(item, colMap));
+      const collation = commonCollation([e, ...items]);
       // Postgres compares column-free items as one `= ANY(array)` in their common type, but
       // only when there are at least two of them; otherwise every item gets its own `=`.
       const constant = node.list.map((item) => !referencesColumn(item));
       const grouped = constant.filter(Boolean).length > 1;
       node.list.forEach((_item, idx) => {
         if (constant[idx]) t = grouped ? unionType(t, items[idx]!.type) : commonType(t, items[idx]!.type);
-        collation ??= items[idx]!.collation;
       });
       const constDomain = comparisonDomain(t);
       const itemDomains = node.list.map((_item, idx) =>
@@ -599,7 +613,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "like": {
       const e = nodeInfo(node.expr, colMap);
       const p = nodeInfo(node.pattern, colMap);
-      return { type: "bool", domain: "text", collation: e.collation ?? p.collation };
+      return { type: "bool", domain: "text", collation: commonCollation([e, p]) };
     }
     case "in_subquery":
       return BOOL;
@@ -608,7 +622,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       return OTHER;
     case "call": {
       const args = node.args.map((a) => nodeInfo(a, colMap));
-      const firstCollation = args.find((a) => a.collation)?.collation;
+      const firstCollation = commonCollation(args);
       switch (node.fnName) {
         case "COALESCE":
         case "GREATEST":

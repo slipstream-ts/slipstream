@@ -89,6 +89,7 @@ import {
   type TextOrderPolicy,
   type WeightedRowEntry,
   deriveCollationFrom,
+  projectedColumnCollation,
 } from "./sql-evaluator.ts";
 import { PgNumeric, SqlFloat, SqlInterval, sqlNumberToJs, sqlValueToJson } from "./sql-values.ts";
 import {
@@ -1698,26 +1699,8 @@ function inferProjectedColumnCollation(
   if (target.fromStarSlotIndex !== undefined) {
     return layout.slots[target.fromStarSlotIndex]?.collation;
   }
-  const expr = target.expr;
-  if ("CollateClause" in expr && expr.CollateClause) {
-    const names = extractStringList(expr.CollateClause.collname ?? []);
-    const name = names[names.length - 1] ?? "";
-    if (["c", "posix", "ucs_basic"].includes(name.toLowerCase())) {
-      return { name, byteOrder: true, asciiCase: true, deterministic: true };
-    }
-    return undefined;
-  }
-  if ("ColumnRef" in expr && expr.ColumnRef) {
-    const fields = expr.ColumnRef.fields ?? [];
-    const name = extractPgString(fields[fields.length - 1]);
-    const qualifier =
-      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
-    if (name) {
-      const res = layout.resolve(qualifier, name);
-      if (res.kind === "local") return layout.slots[res.index]?.collation;
-    }
-  }
-  return undefined;
+  // A computed column keeps the collation Postgres derives for its expression (`s || ''` keeps s's).
+  return projectedColumnCollation(target.expr, layout);
 }
 
 function inferProjectedColumnType(

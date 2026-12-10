@@ -160,6 +160,11 @@ export interface PgCollationInfo {
   caseLanguage?: string;
   /** False for nondeterministic ICU collations (e.g. case-insensitive equality). */
   deterministic: boolean;
+  /**
+   * The column uses the database's default collation. When an expression mixes it with a
+   * column of another collation, Postgres uses the other one (`c || s` has c's collation).
+   */
+  databaseDefault?: true;
 }
 
 export interface QualifiedTable {

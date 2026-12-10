@@ -2428,7 +2428,9 @@ export function collationFromCatalog(
     const str = (k: string) => (typeof c[k] === "string" ? (c[k] as string) : undefined);
     const name = str("collname") ?? "default";
     const provider = str("collprovider");
-    if (name === "default" || provider === "d") return databaseDefault;
+    if (name === "default" || provider === "d") {
+      return databaseDefault && { ...databaseDefault, databaseDefault: true };
+    }
     if (name === "C" || name === "POSIX") {
       return { name, byteOrder: true, asciiCase: true, caseRules: "ascii", deterministic: true };
     }

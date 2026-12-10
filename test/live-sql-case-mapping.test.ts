@@ -74,6 +74,11 @@ const CASE_MAPPING = [
   "SELECT id, upper(max(c)) AS v FROM t GROUP BY id",
   "SELECT c, count(*) AS n FROM t GROUP BY c HAVING upper(c) = c",
   "SELECT c, count(*) AS n FROM t GROUP BY c HAVING max(c) ILIKE 'ÉCOLE'",
+  // A derived table's computed column keeps the collation of the expression ("C" here).
+  "SELECT id, upper(x) AS v FROM (SELECT id, c || '' AS x FROM t) d",
+  "WITH d AS (SELECT id, lower(c) AS x FROM t) SELECT id, upper(x) AS v, x ILIKE 'ÉCOLE' AS w FROM d",
+  "SELECT id, upper(x) AS v FROM (SELECT id, c || s AS x FROM t) d",
+  "SELECT id, upper(x) AS v FROM (SELECT id, s || '' AS x FROM t) d",
   // No table: the database default still decides.
   "SELECT upper('straße') AS v, lower('ΣΑΣ') AS w, upper('ﬁ') AS x",
 ];
