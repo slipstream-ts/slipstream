@@ -234,9 +234,26 @@ export function caseUpgradeCheck(
     }
   };
 
+  const holdsCondition = (node: WhereAst): boolean => {
+    if (nodeInfo(node, storedColMap).type === "bool") return true;
+    for (const value of Object.values(node)) {
+      for (const item of Array.isArray(value) ? value : [value]) {
+        if (item && typeof item === "object" && "kind" in item && holdsCondition(item as WhereAst)) return true;
+      }
+    }
+    return false;
+  };
+
   const caseNode = (node: WhereAst, op: CaseOp, operands: WhereAst[]) => {
     const legacyAscii = nodeInfo(node, storedColMap).collation?.asciiCase === true;
-    const set = divergentChars(op, collationOf(node), legacyAscii);
+    let set = divergentChars(op, collationOf(node), legacyAscii);
+    // The old evaluator also let a condition's collation reach the text around it
+    // (concat(c = 'x', s) took c's); conditions no longer do. Its rules can't be told apart
+    // then, so check the characters on which either old rule differs from the new one.
+    if (set && operands.some(holdsCondition)) {
+      const other = divergentChars(op, collationOf(node), !legacyAscii);
+      set = other ? new Set([...set, ...other]) : null;
+    }
     if (!set) {
       differs = `its where clause uses ${op === "ilike" ? "ILIKE" : op} under a collation with language case rules`;
       return;

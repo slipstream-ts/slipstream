@@ -84,6 +84,9 @@ const CASE_MAPPING = [
   // A set operation's column takes the collation of the branch that has one ("C" here).
   "SELECT upper(x) AS v FROM (SELECT 'x'::text AS x UNION SELECT c FROM t) d",
   "SELECT upper(x) AS v FROM (SELECT c AS x FROM t UNION SELECT s FROM t) d",
+  // An explicit COLLATE in one branch decides over another branch's column collation (u is ICU).
+  `SELECT upper(x) AS v FROM (SELECT u AS x FROM t UNION SELECT s COLLATE "C" FROM t) d`,
+  `SELECT x FROM (SELECT c COLLATE "C" AS x FROM t UNION ALL SELECT u FROM t) d ORDER BY x LIMIT 3`,
   // A recursive CTE's columns keep the non-recursive term's collation, inside and outside the recursion.
   "WITH RECURSIVE r(id, x, n) AS (SELECT id, c, 1 FROM t UNION ALL SELECT id, lower(x), n + 1 FROM r WHERE n < 2) SELECT id, n, upper(x) AS v FROM r",
   // VALUES columns and set-returning functions keep their expressions' collation.
@@ -230,8 +233,9 @@ for (const [title, suite] of Object.entries(SUITES)) {
       url.pathname = `/${database}`;
       admin = PostgresWireClient.fromUrl(url.toString(), false);
       await admin.connect();
-      await admin.query(`CREATE TABLE t (id int PRIMARY KEY, s text, c text COLLATE "C")`);
+      await admin.query(`CREATE TABLE t (id int PRIMARY KEY, s text, c text COLLATE "C", u text COLLATE "und-x-icu")`);
       await admin.query(`INSERT INTO t VALUES ${TEXTS.map((text, k) => `(${k}, ${quoted(text)}, ${quoted(text)})`).join(", ")}`);
+      await admin.query(`UPDATE t SET u = s`);
 
       electric = await startElectricServer({
         port: 0,

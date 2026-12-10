@@ -81,6 +81,11 @@ export interface ColumnSlot {
   readonly internal?: boolean;
   /** Collation of a text column, when the catalog gave one. */
   readonly collation?: PgCollationInfo;
+  /**
+   * The collation comes from an explicit COLLATE in this SELECT's output expression. Only a
+   * set operation looks at it: there an explicit collation in one branch wins over the others.
+   */
+  readonly collationExplicit?: true;
 }
 
 export type ColumnResolution =
@@ -1463,6 +1468,11 @@ export function projectedColumnCollation(
     return ASCII_CASE_COLLATION;
   }
   return undefined;
+}
+
+/** Whether `node`'s collation comes from an explicit COLLATE (as Postgres derives it). */
+export function hasExplicitCollation(node: Node, layout: RowLayout): boolean {
+  return deriveCollation(node, layout).kind === "explicit";
 }
 
 /**

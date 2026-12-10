@@ -90,6 +90,7 @@ import {
   type WeightedRowEntry,
   deriveCollationFrom,
   projectedColumnCollation,
+  hasExplicitCollation,
 } from "./sql-evaluator.ts";
 import { PgNumeric, SqlFloat, SqlInterval, sqlNumberToJs, sqlValueToJson } from "./sql-values.ts";
 import {
@@ -1356,7 +1357,7 @@ function compileSelectStmt(
       name: t.name,
       index: preWidth + i,
       typeName: inferProjectedColumnType(t, current.layout),
-      collation: inferProjectedColumnCollation(t, current.layout),
+      ...projectedCollationFields(t, current.layout),
     }))
   );
 
@@ -1610,7 +1611,7 @@ function compileSelectStmt(
       name: t.name,
       index: idx,
       typeName: inferProjectedColumnType(t, current.layout),
-      collation: inferProjectedColumnCollation(t, current.layout),
+      ...projectedCollationFields(t, current.layout),
     }));
     for (let s = 0; s < extraHiddenSortCount; s++) {
       outSlots.push({
@@ -1666,7 +1667,7 @@ function compileSelectStmt(
     name: t.name,
     index: idx,
     typeName: inferProjectedColumnType(t, current.layout),
-    collation: inferProjectedColumnCollation(t, current.layout),
+    ...projectedCollationFields(t, current.layout),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1702,6 +1703,18 @@ function inferProjectedColumnCollation(
   }
   // A computed column keeps the collation Postgres derives for its expression (`s || ''` keeps s's).
   return projectedColumnCollation(target.expr, layout);
+}
+
+/** A projected slot's collation, marked when an explicit COLLATE gave it. */
+function projectedCollationFields(
+  target: { name: string; expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout
+): { collation?: PgCollationInfo; collationExplicit?: true } {
+  const collation = inferProjectedColumnCollation(target, layout);
+  if (!collation) return {};
+  return target.fromStarSlotIndex === undefined && hasExplicitCollation(target.expr, layout)
+    ? { collation, collationExplicit: true }
+    : { collation };
 }
 
 function inferProjectedColumnType(
@@ -2131,11 +2144,20 @@ function setOperationLayout(left: RowLayout, right: RowLayout, colCount: number)
   let changed = false;
   const slots = left.slots.map((slot, i) => {
     if (i >= colCount) return slot;
+    const other = right.slots[i];
     const a = slot.collation;
-    const pick = commonSlotCollation(a, right.slots[i]?.collation);
-    if (pick === a) return slot;
+    // An explicit COLLATE in one branch decides the column (Postgres errors on two different
+    // explicit ones); otherwise implicit collations combine as in expressions.
+    const pick = slot.collationExplicit
+      ? a
+      : other?.collationExplicit
+        ? other.collation
+        : commonSlotCollation(a, other?.collation);
+    // The set operation's own output column is implicit to whatever uses it.
+    if (pick === a && !slot.collationExplicit) return slot;
     changed = true;
-    return { ...slot, collation: pick };
+    const { collationExplicit: _explicit, collation: _collation, ...rest } = slot;
+    return pick ? { ...rest, collation: pick } : rest;
   });
   return changed ? new RowLayout(slots, { parent: left.parent }) : left;
 }
@@ -4472,7 +4494,7 @@ function finishPostWhereSelectPipeline(
       name: t.name,
       index: preWidth + i,
       typeName: inferProjectedColumnType(t, current.layout),
-      collation: inferProjectedColumnCollation(t, current.layout),
+      ...projectedCollationFields(t, current.layout),
     }))
   );
 
@@ -4613,7 +4635,7 @@ function finishPostWhereSelectPipeline(
     name: t.name,
     index: idx,
     typeName: inferProjectedColumnType(t, current.layout),
-    collation: inferProjectedColumnCollation(t, current.layout),
+    ...projectedCollationFields(t, current.layout),
   }));
   if (keepCorr) {
     for (let c = 0; c < corrEntries.length; c++) {

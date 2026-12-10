@@ -337,6 +337,21 @@ describe("shapes stored before the case rules were recorded", () => {
       relation(cStored, cStored, 2)
     );
     assert.equal(castCheck.kind, "check");
+    // The old evaluator let a condition's collation reach the text around it: in an ICU database
+    // concat(c = 'x', s) mapped case by c's ASCII rules, now by s's ICU rules.
+    const mixed: RelationInfo = {
+      ...relation(ICU, ICU),
+      columns: [...relation(ICU, ICU).columns, { name: "c", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, collation: cStored }],
+    };
+    const mixedStored: RelationInfo = { ...mixed, catalogVersion: 2 };
+    const condCheck = caseUpgradeCheck(
+      compileWhereClause(`upper(concat(c = 'x', s)) = 'TSTRASSE'`).ast,
+      mixed,
+      () => null,
+      mixedStored
+    );
+    assert.equal(condCheck.kind, "check");
+    assert.ok(condCheck.kind === "check" && condCheck.chars.has("ß") && condCheck.columns.has("s"));
     assert.ok(castCheck.kind === "check" && castCheck.chars.has("é") && castCheck.columns.has("j"));
     assert.deepEqual(
       caseUpgradeCheck(compileWhereClause("upper(s) = 'A'").ast, relation(ASCII, ASCII), () => null, relation(cStored, cStored, 2)),
