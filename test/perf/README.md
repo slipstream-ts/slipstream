@@ -38,6 +38,7 @@ client used for setup, so the gate survives internal rewrites.
 | `pg-connections.perf.ts` | How many connections the server holds to Postgres, counted by the proxy: 300 new shapes at once, 300 new live queries at once (clients told to retry do so), 300 clients waiting on long-polls and then all answered by one write. Never more than a handful (5 measured, limit 12), every client is served, and none is left open afterwards. |
 | `many-tables.perf.ts` | 150 tables on one server, and tables that come and go. The first shape on every table at once (statements per table no more than for one table alone, a handful of connections), one transaction across all tables reaching every client without a statement, a restart that does not depend on the number of tables. The publication follows the shapes: a table leaves it with its last shape (Postgres then sends nothing for it), comes back whole, and a table whose last shape is deleted while a new one is created keeps sending changes. |
 | `subquery.perf.ts` | Shapes that filter by a subquery on a second table (`parent IN (SELECT id FROM parents WHERE owner = 7 AND active)`), the one kind of shape whose upkeep reads from Postgres again. 2,000 parents, 50 owners, 50 shapes: what creating them costs, that writes to the children, parent changes no filter looks at and parents that stop matching cost Postgres nothing, that a parent that starts to match costs one read for the one shape it belongs to, and that one transaction changing every parent costs a read per shape, not per parent. Ends by comparing what a new client receives with Postgres. |
+| `history-growth.perf.ts` | What a new client downloads after a lot has happened to a small table. 20 rows that stay while 40,000 rows come and go (a queue): a shape on the table, a shape with a filter and a live query. 500 rows updated 40,000 times: a live query on one table, one with GROUP BY and one with a join. Counts the row messages a new client reads; the limit is half of the changes written. |
 | `scaling.perf.ts` | Ratios between two sizes of the same workload: rows in a first sync, length of the log behind a catch-up read, shapes that do not match a change, table size under a live query. No baseline needed. Also 1,000 shapes on one table (cost per shape stays flat, a restart costs the same 10 statements and no client starts over) and churn: 60,000 updates to the same 200 rows must not keep growing the disk or what a new client downloads (log compaction under load). |
 
 ## Baselines
@@ -101,7 +102,10 @@ Postgres keeps every byte of WAL the rest of the database writes. `subquery.perf
 #138: every read for a parent that starts to match looks the table up in the catalog
 again, three of its seven statements. It also has one for #153: the history of a shape
 with a subquery filter is never compacted, so after 40,000 updates to 500 rows a new
-client reads 40,500 row messages where a plain shape's client reads 10,500.
+client reads 40,500 row messages where a plain shape's client reads 10,500. `history-growth.perf.ts`
+adds four for #155: the `delete` message of a row that left is kept for good, so a new
+client of a 20-row table that 40,000 rows passed through reads 44,000 messages, and a
+live query with a join, whose rows are keyed by their content, keeps one for every update.
 
 ## Adding a metric
 
