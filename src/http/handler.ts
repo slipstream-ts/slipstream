@@ -53,6 +53,7 @@ import {
   computeNextLiveCursor,
   parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
+  withContentTypeOptions,
 } from "./headers.ts";
 import {
   applyAuthTransformToDefinition,
@@ -1022,7 +1023,7 @@ export function createElectricHttpHandler(
             });
       },
     });
-    return planToWebResponse(plan);
+    return withContentTypeOptions(planToWebResponse(plan));
   };
 }
 

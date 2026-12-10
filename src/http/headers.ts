@@ -24,6 +24,30 @@ export const EXPOSED_ELECTRIC_HEADERS = [
   "retry-after",
 ].join(", ");
 
+/**
+ * Sent on every response. Bodies are JSON and some repeat caller input (table and column
+ * names in errors, live-query values); `nosniff` tells browsers never to reinterpret such
+ * a body as HTML or script, as a second layer behind the JSON content type.
+ */
+export const CONTENT_TYPE_OPTIONS_HEADER = "x-content-type-options";
+export const CONTENT_TYPE_OPTIONS_VALUE = "nosniff";
+
+/**
+ * Adds `X-Content-Type-Options: nosniff` to a web `Response` that lacks it. Responses
+ * with immutable headers (one returned by `fetch()` from a hook) are passed through
+ * unchanged; the Node server sets the header on its own side for those.
+ */
+export function withContentTypeOptions(response: Response): Response {
+  try {
+    if (!response.headers.has(CONTENT_TYPE_OPTIONS_HEADER)) {
+      response.headers.set(CONTENT_TYPE_OPTIONS_HEADER, CONTENT_TYPE_OPTIONS_VALUE);
+    }
+  } catch {
+    // Immutable headers.
+  }
+  return response;
+}
+
 export const BASE_CORS_HEADERS: Readonly<Record<string, string>> = Object.freeze(
   {
     "access-control-allow-origin": "*",

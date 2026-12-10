@@ -18,6 +18,7 @@ import {
   computeNextLiveCursor,
   parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
+  withContentTypeOptions,
 } from "../http/headers.ts";
 import { compareOffsets, isValidShapeOffset } from "../offset.ts";
 import type { ControlMessage } from "../types.ts";
@@ -914,9 +915,13 @@ export function createLiveQueryHttpHandler(
   const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
   const { liveQueryManager } = options;
 
-  return async function handleLiveQueryRequest(
+  return async function handleLiveQueryRequestWithHeaders(
     request: Request
   ): Promise<Response> {
+    return withContentTypeOptions(await handleLiveQueryRequest(request));
+  };
+
+  async function handleLiveQueryRequest(request: Request): Promise<Response> {
     const requestOrigin = request.headers.get("origin");
     const response = await handleLiveQueryRequestInner(request, requestOrigin);
     return applyLiveCorsHeaders(response, requestOrigin, allowedCorsOrigins);
@@ -1529,7 +1534,7 @@ export function createLiveQueryHttpHandler(
       extraAuthHeaders,
       forcePrivateCache
     );
-  };
+  }
 }
 
 function serveLiveQuerySse(opts: {

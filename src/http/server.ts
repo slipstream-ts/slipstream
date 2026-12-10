@@ -13,6 +13,8 @@ import { ShapeManager } from "../engine/shape-manager.ts";
 import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
+  CONTENT_TYPE_OPTIONS_HEADER,
+  CONTENT_TYPE_OPTIONS_VALUE,
   parseCorsOrigins,
 } from "./headers.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
@@ -596,6 +598,9 @@ export async function startElectricServer(
   ): Promise<void> => {
     servedAnyRequest = true;
     const res = rawRes as CompatServerResponse;
+    // Every answer, including fast paths, errors and plans written directly, carries
+    // nosniff; `writeHead(status, headers)` merges with headers set here.
+    res.setHeader(CONTENT_TYPE_OPTIONS_HEADER, CONTENT_TYPE_OPTIONS_VALUE);
     const isH2 = req.httpVersionMajor >= 2;
     const entry: InFlightEntry = { res, isH2 };
     inFlight.add(entry);
@@ -1431,6 +1436,7 @@ function sendHttp1TimeoutAndDestroy(
     res.writeHead(408, {
       connection: "close",
       "content-length": "0",
+      [CONTENT_TYPE_OPTIONS_HEADER]: CONTENT_TYPE_OPTIONS_VALUE,
     });
     res.end(() => {
       if (!socket.destroyed) socket.destroy();
@@ -1442,7 +1448,8 @@ function sendHttp1TimeoutAndDestroy(
   }
   if (socket.writable) {
     socket.write(
-      "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+      "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n" +
+        `${CONTENT_TYPE_OPTIONS_HEADER}: ${CONTENT_TYPE_OPTIONS_VALUE}\r\n\r\n`,
       () => {
         if (!socket.destroyed) socket.destroy();
       }
