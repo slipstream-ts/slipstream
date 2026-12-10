@@ -1,31 +1,24 @@
 /**
  * `@electric-sql/client`-compatible `ShapeStream` and `Shape` client SDK in TypeScript.
  *
- * Implements:
- * - Initial snapshot sync (`offset=-1`) & pagination across byte-sized chunks
- * - `electric-schema` column metadata parsing (`int2`, `int4`, `int8`, `float8`, `bool`, `jsonb`, arrays)
- * - Live HTTP long-polling (`live=true` + `electric-cursor`)
- * - Live Server-Sent Events (`liveSse: true`)
- * - Structured Subset Snapshots (`fetchSnapshot` / `requestSnapshot` over `GET` or `POST /v1/shape`)
- * - Subquery `tags` / `removed_tags` / `event: "move-out"` materialization
- * - Automatic `409 Conflict` / `must-refetch` reset & clean re-sync
+ * Delegates HTTP/SSE transport, silence watchdogs, `Retry-After` jitter, `409` CDN cache-busting,
+ * `onError` recovery, and `pause()` / `resume()` to `ElectricSyncEngine` (`./transport.ts`),
+ * while adding structured subset snapshots (`fetchSnapshot` / `requestSnapshot`) and
+ * subquery `tags` / `removed_tags` / `event: "move-out"` materialization.
  */
 
-import { doesTagMatchPattern } from "../engine/subquery-tags.ts";
-import { compareOffsets, parseConcreteOffset } from "../offset.ts";
 import {
   CHUNK_LAST_OFFSET_HEADER,
-  CHUNK_UP_TO_DATE_HEADER,
-  LIVE_CACHE_BUSTER_HEADER,
   SHAPE_HANDLE_HEADER,
   SHAPE_SCHEMA_HEADER,
 } from "../http/headers.ts";
-import { MessageParser, type ScalarParserFn } from "../pg/oids.ts";
+import type { ScalarParserFn } from "../pg/oids.ts";
 import {
-  isChangeMessage,
   isControlMessage,
   isEventMessage,
   type ChangeMessage,
+  type MovePattern,
+  type MoveTag,
   type ReplicaMode,
   type RowData,
   type ShapeLogMessage,
@@ -34,6 +27,32 @@ import {
   type SnapshotMetadata,
   type SubsetParams,
 } from "../types.ts";
+import {
+  abortableSleep,
+  applyExpiredHandleAndCacheBuster,
+  computeCanonicalShapeCacheKey,
+  computeRetryDelayMs,
+  ElectricSyncEngine,
+  FetchBackoffError,
+  isRetryableHttpStatus,
+  parseRetryAfterMs,
+  resolveClientUrl,
+  resolveHeaderRecord,
+  serializeBigIntSafe,
+  type ClientErrorHandler,
+  type ClientHeaderValueProvider,
+  type DocumentVisibilityTarget,
+  type SyncEngineBuildRequestArgs,
+} from "./transport.ts";
+
+export { FetchBackoffError, parseRetryAfterMs };
+
+function doesTagMatchPattern(tag: MoveTag, pattern: MovePattern): boolean {
+  const parts = tag.split("|");
+  return parts[pattern.pos] === pattern.value;
+}
+
+export type ShapeHeaderValueProvider = ClientHeaderValueProvider;
 
 export interface ShapeStreamParams {
   table: string;
@@ -54,131 +73,122 @@ export interface ShapeStreamOptions {
   liveSse?: boolean;
   subsetMethod?: "GET" | "POST";
   secret?: string;
-  headers?: Record<string, string>;
+  headers?: Record<string, ShapeHeaderValueProvider>;
   parser?: Record<string, ScalarParserFn>;
+  /** Silence watchdog timeout (ms) for live long-poll & SSE requests (`default: 45_000`; `false` disables). */
+  liveRequestTimeoutMs?: number | false;
+  /** Optional delay (ms) before automatically pausing live sync when the browser tab becomes hidden (`default: false`). */
+  backgroundPauseDelayMs?: number | false;
+  /** Optional custom visibility event target (defaults to `globalThis.document` in browsers). */
+  visibilityTarget?: DocumentVisibilityTarget;
+  /** Start syncing on first `subscribe()` (`default: true`; set `false` to start paused until `resume()`). */
+  autoStart?: boolean;
   signal?: AbortSignal;
   fetchClient?: typeof fetch;
-  onError?: (err: Error) => void;
+  onError?: ClientErrorHandler;
 }
 
 export type ShapeStreamSubscriber = (
   messages: ShapeLogMessage[]
 ) => void | Promise<void>;
 
-export class FetchBackoffError extends Error {
-  public readonly status: number;
-  public readonly retryAfterMs: number;
-
-  constructor(message: string, status: number, retryAfterMs = 0) {
-    super(message);
-    this.name = "FetchBackoffError";
-    this.status = status;
-    this.retryAfterMs = retryAfterMs;
-  }
-}
-
-export function parseRetryAfterMs(retryAfter: string | null | undefined): number {
-  if (!retryAfter) return 0;
-  const sec = Number(retryAfter);
-  if (Number.isFinite(sec) && sec > 0) {
-    return Math.min(Math.round(sec * 1000), 3_600_000);
-  }
-  const dateMs = Date.parse(retryAfter);
-  if (!Number.isNaN(dateMs)) {
-    return Math.max(0, Math.min(dateMs - Date.now(), 3_600_000));
-  }
-  return 0;
-}
-
-function abortableClientSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    if (typeof timer === "object" && "unref" in timer) {
-      timer.unref();
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 function formatColumnsParam(columns: string | string[]): string {
   if (typeof columns === "string") return columns;
   return columns
-    .map((c) =>
-      c.includes(",") || c.includes('"') || c.includes(" ")
-        ? `"${c.replace(/"/g, '""')}"`
-        : c
-    )
+    .map((c) => (/^[a-z_][a-z0-9_]*$/.test(c) ? c : `"${c.replace(/"/g, '""')}"`))
     .join(",");
 }
 
-function bigintSafeJson(val: unknown): string {
-  return JSON.stringify(val, (_k, v) =>
-    typeof v === "bigint" ? v.toString() : v
-  );
-}
-
 export class ShapeStream {
-  private readonly options: ShapeStreamOptions;
-  private readonly messageParser: MessageParser;
+  public readonly options: ShapeStreamOptions;
+  private activeQueryParams: Record<string, unknown> | undefined;
+  private readonly engine: ElectricSyncEngine;
   private readonly subscribers = new Set<ShapeStreamSubscriber>();
   private readonly resetListeners = new Set<() => void>();
-  private currentOffset: string;
-  private currentHandle: string | undefined;
-  private currentCursor: string | undefined;
-  private schema: ShapeSchema | undefined;
-  private upToDate = false;
-  private started = false;
-  private internalAbort = new AbortController();
+  private readonly errorListeners = new Set<
+    (err: Error | null, isFatal: boolean) => void
+  >();
 
   constructor(options: ShapeStreamOptions) {
     this.options = options;
-    this.messageParser = new MessageParser(options.parser);
-    this.currentOffset = options.offset ?? "-1";
-    this.currentHandle = options.handle;
-
-    if (options.signal) {
-      if (options.signal.aborted) {
-        this.internalAbort.abort();
-      } else {
-        options.signal.addEventListener(
-          "abort",
-          () => this.internalAbort.abort(),
-          { once: true }
-        );
-      }
-    }
+    this.activeQueryParams = options.params.params;
+    this.engine = new ElectricSyncEngine({
+      errorPrefix: "Electric",
+      initialOffset: options.offset,
+      initialHandle: options.handle,
+      subscribe: options.subscribe,
+      liveSse: options.liveSse,
+      liveRequestTimeoutMs: options.liveRequestTimeoutMs,
+      backgroundPauseDelayMs: options.backgroundPauseDelayMs,
+      visibilityTarget: options.visibilityTarget,
+      autoStart: options.autoStart,
+      signal: options.signal,
+      headers: options.headers,
+      parser: options.parser,
+      fetchClient: options.fetchClient,
+      onError: options.onError,
+      canStart: () => this.subscribers.size > 0,
+      computeCacheKey: () => this.computeCacheKey(),
+      buildRequest: (args) => this.buildRequest(args),
+      onValidatedBatch: async (messages) => {
+        if (messages.length > 0) {
+          await this.emit(messages);
+        }
+      },
+      onReset: async () => {
+        for (const listener of this.resetListeners) {
+          listener();
+        }
+        await this.emit([{ headers: { control: "must-refetch" } }]);
+      },
+      onErrorStateChange: (err, isFatal) => {
+        for (const l of this.errorListeners) {
+          l(err, isFatal);
+        }
+      },
+      onParamsRecovery: (params) => {
+        if (!Array.isArray(params)) {
+          this.activeQueryParams = params as Record<string, unknown>;
+        }
+      },
+    });
   }
 
   get shapeHandle(): string | undefined {
-    return this.currentHandle;
+    return this.engine.currentHandle;
   }
 
   get lastOffset(): string {
-    return this.currentOffset;
+    return this.engine.currentOffset;
   }
 
   get isUpToDate(): boolean {
-    return this.upToDate;
+    return this.engine.upToDate;
   }
 
   get currentSchema(): ShapeSchema | undefined {
-    return this.schema;
+    return this.engine.currentSchema;
+  }
+
+  get error(): Error | null {
+    return this.engine.lastError;
+  }
+
+  get isError(): boolean {
+    return this.engine.lastError !== null;
+  }
+
+  get lastSyncedAt(): number | undefined {
+    return this.engine.lastSyncedAtMs;
+  }
+
+  get isPaused(): boolean {
+    return this.engine.isEffectivePaused;
   }
 
   subscribe(callback: ShapeStreamSubscriber): () => void {
     this.subscribers.add(callback);
-    if (!this.started) {
-      this.started = true;
-      void this.runSyncLoop();
-    }
+    this.engine.ensureStarted();
     return () => {
       this.subscribers.delete(callback);
       if (this.subscribers.size === 0) {
@@ -194,50 +204,106 @@ export class ShapeStream {
     };
   }
 
-  stop(): void {
-    this.internalAbort.abort();
+  onErrorStateChange(
+    listener: (err: Error | null, isFatal: boolean) => void
+  ): () => void {
+    this.errorListeners.add(listener);
+    return () => {
+      this.errorListeners.delete(listener);
+    };
   }
 
-  /**
-   * Fetches an on-demand structured subset snapshot (`GET` `subset__*` or `POST /v1/shape`).
-   */
-  async fetchSnapshot(subset: SubsetParams): Promise<{
-    metadata: SnapshotMetadata;
-    data: ChangeMessage[];
-  }> {
-    const fetchFn = this.options.fetchClient ?? fetch;
-    const method = subset.method ?? this.options.subsetMethod ?? "GET";
-    const url = new URL(this.options.url);
-    const p = this.options.params;
+  pause(): void {
+    this.engine.pause();
+  }
 
+  resume(): void {
+    this.engine.resume();
+  }
+
+  stop(): void {
+    this.engine.close();
+  }
+
+  private applyBaseShapeParamsToUrl(url: URL): void {
+    const p = this.options.params;
     url.searchParams.set("table", p.table);
     if (p.schema) url.searchParams.set("schema", p.schema);
-    url.searchParams.set("offset", this.currentOffset);
-    if (
-      this.currentHandle &&
-      this.currentOffset !== "-1" &&
-      this.currentOffset !== "now"
-    ) {
-      url.searchParams.set("handle", this.currentHandle);
-    }
-    if (p.where) url.searchParams.set("where", p.where);
-    if (p.columns) url.searchParams.set("columns", formatColumnsParam(p.columns));
     if (p.replica) url.searchParams.set("replica", p.replica);
-    if (p.params) {
-      for (const [k, v] of Object.entries(p.params)) {
+    if (p.log) url.searchParams.set("log", p.log);
+    if (p.where) url.searchParams.set("where", p.where);
+    if (p.columns) {
+      url.searchParams.set("columns", formatColumnsParam(p.columns));
+    }
+    if (this.activeQueryParams) {
+      for (const [k, v] of Object.entries(this.activeQueryParams)) {
         url.searchParams.set(
           `params[${k}]`,
-          typeof v === "string" ? v : bigintSafeJson(v)
+          typeof v === "string" ? v : serializeBigIntSafe(v)
         );
       }
     }
     if (this.options.secret) {
       url.searchParams.set("secret", this.options.secret);
     }
+  }
 
-    const headers: Record<string, string> = {
-      ...(this.options.headers ?? {}),
+  private computeCacheKey(): string {
+    const url = resolveClientUrl(this.options.url);
+    this.applyBaseShapeParamsToUrl(url);
+    return computeCanonicalShapeCacheKey(url);
+  }
+
+  private buildRequest(args: SyncEngineBuildRequestArgs): {
+    url: string;
+    init: RequestInit;
+  } {
+    const url = resolveClientUrl(this.options.url);
+    this.applyBaseShapeParamsToUrl(url);
+    url.searchParams.set("offset", args.offset);
+    applyExpiredHandleAndCacheBuster(url, args);
+
+    if (args.handle && args.offset !== "-1" && args.offset !== "now") {
+      url.searchParams.set("handle", args.handle);
+    }
+    if (args.isLive) {
+      url.searchParams.set("live", "true");
+      if (args.cursor) url.searchParams.set("cursor", args.cursor);
+      if (args.isSse) url.searchParams.set("live_sse", "true");
+    }
+
+    return {
+      url: url.toString(),
+      init: {
+        method: "GET",
+        headers: args.headers,
+        signal: args.signal,
+      },
     };
+  }
+
+  private async fetchSnapshotInternal(subset: SubsetParams): Promise<{
+    metadata: SnapshotMetadata;
+    data: ChangeMessage[];
+    responseHandle: string | null;
+    responseOffset: string | null;
+  }> {
+    const fetchFn = this.options.fetchClient ?? fetch;
+    const method = subset.method ?? this.options.subsetMethod ?? "GET";
+    const url = resolveClientUrl(this.options.url);
+    this.applyBaseShapeParamsToUrl(url);
+
+    url.searchParams.set("offset", this.engine.currentOffset);
+    if (
+      this.engine.currentHandle &&
+      this.engine.currentOffset !== "-1" &&
+      this.engine.currentOffset !== "now"
+    ) {
+      url.searchParams.set("handle", this.engine.currentHandle);
+    }
+
+    const headers = await resolveHeaderRecord(this.engine.activeHeaders);
+    const abortSignal = this.engine.lifecycleAbort.signal;
 
     let init: RequestInit;
     if (method === "POST") {
@@ -245,7 +311,7 @@ export class ShapeStream {
       init = {
         method: "POST",
         headers,
-        body: bigintSafeJson({
+        body: serializeBigIntSafe({
           where: subset.where,
           params: subset.params,
           limit: subset.limit,
@@ -254,10 +320,13 @@ export class ShapeStream {
           where_expr: subset.whereExpr,
           order_by_expr: subset.orderByExpr,
         }),
+        signal: abortSignal,
       };
     } else {
       if (subset.where) url.searchParams.set("subset__where", subset.where);
-      if (subset.orderBy) url.searchParams.set("subset__order_by", subset.orderBy);
+      if (subset.orderBy) {
+        url.searchParams.set("subset__order_by", subset.orderBy);
+      }
       if (subset.limit !== undefined) {
         url.searchParams.set("subset__limit", String(subset.limit));
       }
@@ -265,411 +334,151 @@ export class ShapeStream {
         url.searchParams.set("subset__offset", String(subset.offset));
       }
       if (subset.params) {
-        url.searchParams.set("subset__params", bigintSafeJson(subset.params));
+        url.searchParams.set(
+          "subset__params",
+          serializeBigIntSafe(subset.params)
+        );
       }
       if (subset.whereExpr) {
         url.searchParams.set(
           "subset__where_expr",
-          bigintSafeJson(subset.whereExpr)
+          serializeBigIntSafe(subset.whereExpr)
         );
       }
       if (subset.orderByExpr) {
         url.searchParams.set(
           "subset__order_by_expr",
-          bigintSafeJson(subset.orderByExpr)
+          serializeBigIntSafe(subset.orderByExpr)
         );
       }
-      init = { method: "GET", headers, signal: this.internalAbort.signal };
+      init = { method: "GET", headers, signal: abortSignal };
     }
 
-    if (method === "POST") {
-      init.signal = this.internalAbort.signal;
-    }
-
-    let res: Response | undefined;
+    let res!: Response;
     let attemptBackoff = 200;
     for (let attempt = 0; ; attempt++) {
       try {
         res = await fetchFn(url.toString(), init);
         if (
-          (res.status >= 500 || res.status === 429) &&
+          isRetryableHttpStatus(res.status) &&
           attempt < 4 &&
-          !this.internalAbort.signal.aborted
+          !abortSignal.aborted
         ) {
-          const retryMs = Math.max(
-            parseRetryAfterMs(res.headers.get("retry-after")),
-            Math.floor((0.5 + Math.random() * 0.5) * attemptBackoff)
-          );
-          await res.arrayBuffer().catch(() => {});
-          await abortableClientSleep(retryMs, this.internalAbort.signal);
+          const waitMs = computeRetryDelayMs({
+            attemptBackoffMs: attemptBackoff,
+            retryAfterMs: parseRetryAfterMs(res.headers.get("retry-after")),
+          });
+          await res.body?.cancel().catch(() => {});
+          await abortableSleep(waitMs, abortSignal);
           attemptBackoff = Math.min(attemptBackoff * 2, 4_000);
           continue;
         }
         break;
       } catch (err) {
-        if (attempt >= 4 || this.internalAbort.signal.aborted) throw err;
-        const retryMs = Math.floor((0.5 + Math.random() * 0.5) * attemptBackoff);
-        await abortableClientSleep(retryMs, this.internalAbort.signal);
+        if (attempt >= 4 || abortSignal.aborted) throw err;
+        const waitMs = computeRetryDelayMs({ attemptBackoffMs: attemptBackoff });
+        await abortableSleep(waitMs, abortSignal);
         attemptBackoff = Math.min(attemptBackoff * 2, 4_000);
       }
     }
 
     if (!res.ok) {
+      const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
       const text = await res.text().catch(() => "");
       throw new FetchBackoffError(
         `Electric subset HTTP ${res.status}: ${text}`,
         res.status,
-        parseRetryAfterMs(res.headers.get("retry-after"))
+        retryAfterMs
+      );
+    }
+
+    const payload = (await res.json()) as {
+      metadata: SnapshotMetadata;
+      data: ChangeMessage[];
+    };
+    if (!payload || !Array.isArray(payload.data)) {
+      throw new FetchBackoffError(
+        "Electric subset expected JSON object with `data` array",
+        res.status
       );
     }
 
     const respSchema = res.headers.get(SHAPE_SCHEMA_HEADER);
     const activeSchema = respSchema
       ? (JSON.parse(respSchema) as ShapeSchema)
-      : this.schema;
+      : this.engine.currentSchema;
 
-    const payload = (await res.json()) as {
-      metadata: SnapshotMetadata;
-      data: ChangeMessage[];
-    };
     const parsedData = activeSchema
-      ? (this.deserializeMessages(payload.data, activeSchema) as ChangeMessage[])
+      ? (this.engine.deserializeMessages(
+          payload.data,
+          activeSchema
+        ) as ChangeMessage[])
       : payload.data;
 
-    return { metadata: payload.metadata, data: parsedData };
+    if (activeSchema && !this.engine.currentSchema) {
+      this.engine.currentSchema = activeSchema;
+    }
+
+    return {
+      metadata: payload.metadata,
+      data: parsedData,
+      responseHandle: res.headers.get(SHAPE_HANDLE_HEADER),
+      responseOffset: res.headers.get(CHUNK_LAST_OFFSET_HEADER),
+    };
   }
 
-  /**
-   * Fetches a subset snapshot and injects its messages + `snapshot-end` + `subset-end` into subscribers.
-   */
+  async fetchSnapshot(subset: SubsetParams): Promise<{
+    metadata: SnapshotMetadata;
+    data: ChangeMessage[];
+  }> {
+    const { metadata, data } = await this.fetchSnapshotInternal(subset);
+    return { metadata, data };
+  }
+
   async requestSnapshot(subset: SubsetParams): Promise<{
     metadata: SnapshotMetadata;
     data: ChangeMessage[];
   }> {
-    const { metadata, data } = await this.fetchSnapshot(subset);
-    const injected: ShapeLogMessage[] = [
-      ...data,
-      {
-        headers: {
-          control: "snapshot-end",
-          xmin: metadata.xmin,
-          xmax: metadata.xmax,
-          xip_list: metadata.xip_list,
-          snapshot_mark: metadata.snapshot_mark,
-        },
-      },
-      {
-        headers: {
-          control: "subset-end",
-          ...subset,
-        },
-      },
-    ];
-    await this.emit(injected);
-    return { metadata, data };
-  }
-
-  private async runSyncLoop(): Promise<void> {
-    const fetchFn = this.options.fetchClient ?? fetch;
-    const shouldSubscribeLive = this.options.subscribe ?? true;
-    let backoffMs = 100;
-
-    while (!this.internalAbort.signal.aborted) {
-      try {
-        const isLive =
-          this.upToDate &&
-          this.currentOffset !== "-1" &&
-          this.currentOffset !== "now" &&
-          Boolean(this.currentHandle);
-
-        if (isLive && !shouldSubscribeLive) {
-          return;
-        }
-
-        if (isLive && this.options.liveSse) {
-          await this.consumeSseStream(fetchFn);
-          backoffMs = 100;
-          continue;
-        }
-
-        const { requestUrl, init } = this.buildFetchRequest(isLive, false);
-        const res = await fetchFn(requestUrl, init);
-
-        if (res.status === 409) {
-          const nextHandle = res.headers.get(SHAPE_HANDLE_HEADER) ?? undefined;
-          await this.handleReset(nextHandle);
-          backoffMs = 100;
-          continue;
-        }
-
-        if (res.status === 204) {
-          continue;
-        }
-
-        if (!res.ok) {
-          const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
-          const text = await res.text().catch(() => "");
-          throw new FetchBackoffError(
-            `Electric HTTP ${res.status}: ${text}`,
-            res.status,
-            retryAfterMs
-          );
-        }
-
-        backoffMs = 100;
-
-        const respHandle = res.headers.get(SHAPE_HANDLE_HEADER);
-        if (respHandle) this.currentHandle = respHandle;
-
-        const respOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
-        if (respOffset) this.currentOffset = respOffset;
-
-        const respCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
-        if (respCursor) this.currentCursor = respCursor;
-
-        const respSchema = res.headers.get(SHAPE_SCHEMA_HEADER);
-        if (respSchema) {
-          this.schema = JSON.parse(respSchema) as ShapeSchema;
-        }
-
-        const rawMessages = (await res.json()) as ShapeLogMessage[];
-        const parsedMessages = this.deserializeMessages(rawMessages);
-
-        let sawMustRefetch = false;
-        let sawUpToDate = res.headers.has(CHUNK_UP_TO_DATE_HEADER);
-
-        for (const msg of parsedMessages) {
-          if (isControlMessage(msg)) {
-            if (msg.headers.control === "must-refetch") {
-              sawMustRefetch = true;
-            } else if (msg.headers.control === "up-to-date") {
-              sawUpToDate = true;
-            }
-          }
-        }
-
-        if (sawMustRefetch) {
-          await this.handleReset(undefined);
-          continue;
-        }
-
-        if (sawUpToDate) {
-          this.upToDate = true;
-        }
-
-        if (parsedMessages.length > 0) {
-          await this.emit(parsedMessages);
-        }
-      } catch (err) {
-        if (this.internalAbort.signal.aborted) return;
-        const error = err instanceof Error ? err : new Error(String(err));
-        this.options.onError?.(error);
-        if (
-          err instanceof FetchBackoffError &&
-          err.status >= 400 &&
-          err.status < 500 &&
-          err.status !== 429
-        ) {
-          return;
-        }
-        const serverMinMs =
-          err instanceof FetchBackoffError ? err.retryAfterMs : 0;
-        const jitteredMs = Math.floor((0.5 + Math.random() * 0.5) * backoffMs);
-        await abortableClientSleep(
-          Math.max(serverMinMs, jitteredMs),
-          this.internalAbort.signal
-        );
-        if (this.internalAbort.signal.aborted) return;
-        backoffMs = Math.min(backoffMs * 2, 5_000);
-      }
-    }
-  }
-
-  private async consumeSseStream(fetchFn: typeof fetch): Promise<void> {
-    const { requestUrl, init } = this.buildFetchRequest(true, true);
-    const res = await fetchFn(requestUrl, init);
-
-    if (res.status === 409) {
-      const nextHandle = res.headers.get(SHAPE_HANDLE_HEADER) ?? undefined;
-      await this.handleReset(nextHandle);
-      return;
-    }
-    if (!res.ok || !res.body) {
-      const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
-      const text = await res.text().catch(() => "");
-      throw new FetchBackoffError(
-        `Electric SSE HTTP ${res.status}: ${text}`,
-        res.status,
-        retryAfterMs
-      );
-    }
-
-    const respHandle = res.headers.get(SHAPE_HANDLE_HEADER);
-    if (respHandle) this.currentHandle = respHandle;
-    const respCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
-    if (respCursor) this.currentCursor = respCursor;
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
+    this.engine.beginHold();
     try {
-      while (!this.internalAbort.signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        let boundary: number;
-        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
-          const rawEvent = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-
-          const dataLines: string[] = [];
-          for (const line of rawEvent.split("\n")) {
-            if (line.startsWith(":")) continue;
-            if (line.startsWith("data:")) {
-              dataLines.push(line.slice(5).trimStart());
-            }
-          }
-          if (dataLines.length === 0) continue;
-
-          const parsed = JSON.parse(dataLines.join("\n")) as ShapeLogMessage;
-          if (isChangeMessage(parsed) && parsed.offset) {
-            this.currentOffset = parsed.offset;
-          } else if (isEventMessage(parsed) && parsed.offset) {
-            this.currentOffset = parsed.offset;
-          } else if (isControlMessage(parsed)) {
-            if (parsed.offset) {
-              this.currentOffset = parsed.offset;
-            } else if (
-              parsed.headers.control === "up-to-date" &&
-              typeof parsed.headers.global_last_seen_lsn === "string" &&
-              parsed.headers.global_last_seen_lsn.length > 0
-            ) {
-              const candidate: `${string}_${number}` = `${parsed.headers.global_last_seen_lsn}_0`;
-              if (
-                parseConcreteOffset(candidate) !== null &&
-                (this.currentOffset === "-1" ||
-                  this.currentOffset === "now" ||
-                  (parseConcreteOffset(this.currentOffset) !== null &&
-                    compareOffsets(candidate, this.currentOffset) > 0))
-              ) {
-                this.currentOffset = candidate;
-              }
-            }
-            if (parsed.headers.control === "must-refetch") {
-              await this.handleReset(undefined);
-              return;
-            }
-            if (parsed.headers.control === "up-to-date") {
-              this.upToDate = true;
-            }
-          }
-
-          const deserialized = this.deserializeMessages([parsed]);
-          await this.emit(deserialized);
-        }
+      const { metadata, data, responseHandle, responseOffset } =
+        await this.fetchSnapshotInternal(subset);
+      if (this.engine.lifecycleAbort.signal.aborted) {
+        return { metadata, data };
       }
+
+      if (this.engine.currentOffset === "now") {
+        if (responseHandle) this.engine.currentHandle = responseHandle;
+        if (responseOffset) this.engine.currentOffset = responseOffset;
+        this.engine.upToDate = true;
+        this.engine.lastSyncedAtMs = Date.now();
+      } else if (!this.engine.currentHandle && responseHandle) {
+        this.engine.currentHandle = responseHandle;
+      }
+
+      const injected: ShapeLogMessage[] = [
+        ...data,
+        {
+          headers: {
+            control: "snapshot-end",
+            xmin: metadata.xmin,
+            xmax: metadata.xmax,
+            xip_list: metadata.xip_list,
+            snapshot_mark: metadata.snapshot_mark,
+          },
+        },
+        {
+          headers: {
+            control: "subset-end",
+            ...subset,
+          },
+        },
+      ];
+      await this.emit(injected);
+      return { metadata, data };
     } finally {
-      reader.releaseLock();
+      this.engine.endHold();
     }
-  }
-
-  private buildFetchRequest(
-    isLive: boolean,
-    isSse: boolean
-  ): { requestUrl: string; init: RequestInit } {
-    const url = new URL(this.options.url);
-    const p = this.options.params;
-
-    url.searchParams.set("table", p.table);
-    if (p.schema) url.searchParams.set("schema", p.schema);
-    url.searchParams.set("offset", this.currentOffset);
-
-    if (
-      this.currentHandle &&
-      this.currentOffset !== "-1" &&
-      this.currentOffset !== "now"
-    ) {
-      url.searchParams.set("handle", this.currentHandle);
-    }
-    if (p.replica) {
-      url.searchParams.set("replica", p.replica);
-    }
-    if (p.log) {
-      url.searchParams.set("log", p.log);
-    }
-    if (isLive) {
-      url.searchParams.set("live", "true");
-      if (this.currentCursor) {
-        url.searchParams.set("cursor", this.currentCursor);
-      }
-      if (isSse) {
-        url.searchParams.set("live_sse", "true");
-      }
-    }
-    if (this.options.secret) {
-      url.searchParams.set("secret", this.options.secret);
-    }
-    if (p.where) url.searchParams.set("where", p.where);
-    if (p.columns) {
-      url.searchParams.set("columns", formatColumnsParam(p.columns));
-    }
-    if (p.params) {
-      for (const [k, v] of Object.entries(p.params)) {
-        url.searchParams.set(
-          `params[${k}]`,
-          typeof v === "string" ? v : bigintSafeJson(v)
-        );
-      }
-    }
-
-    const headers: Record<string, string> = {
-      ...(this.options.headers ?? {}),
-    };
-
-    return {
-      requestUrl: url.toString(),
-      init: {
-        method: "GET",
-        headers,
-        signal: this.internalAbort.signal,
-      },
-    };
-  }
-
-  private deserializeMessages(
-    messages: ShapeLogMessage[],
-    explicitSchema?: ShapeSchema
-  ): ShapeLogMessage[] {
-    const schema = explicitSchema ?? this.schema;
-    if (!schema) return messages;
-
-    return messages.map((msg) => {
-      if (!isChangeMessage(msg)) return msg;
-      const cloned: ChangeMessage = {
-        ...msg,
-        value: this.messageParser.transformRow(msg.value, schema),
-      };
-      if (msg.old_value) {
-        cloned.old_value = this.messageParser.transformRow(
-          msg.old_value,
-          schema
-        );
-      }
-      return cloned;
-    });
-  }
-
-  private async handleReset(nextHandle: string | undefined): Promise<void> {
-    this.currentHandle = nextHandle;
-    this.currentOffset = "-1";
-    this.currentCursor = undefined;
-    this.upToDate = false;
-    for (const listener of this.resetListeners) {
-      listener();
-    }
-    await this.emit([{ headers: { control: "must-refetch" } }]);
   }
 
   private async emit(messages: ShapeLogMessage[]): Promise<void> {
@@ -693,20 +502,35 @@ export class Shape<T extends RowData = RowData> {
   private readonly data = new Map<string, T>();
   private readonly rowTags = new Map<string, Set<string>>();
   private readonly subscribers = new Set<ShapeSubscriber<T>>();
+  private readonly stateListeners = new Set<() => void>();
   private unsubscribeStream: (() => void) | null = null;
+  private unsubscribeError: (() => void) | null = null;
   private readyResolved = false;
+  private readySettled = false;
   private readyPromise: Promise<T[]>;
   private resolveReady!: (rows: T[]) => void;
+  private rejectReady!: (err: Error) => void;
 
   constructor(stream: ShapeStream) {
     this.stream = stream;
-    this.readyPromise = new Promise<T[]>((res) => {
+    this.readyPromise = new Promise<T[]>((res, rej) => {
       this.resolveReady = res;
+      this.rejectReady = rej;
     });
+    this.readyPromise.catch(() => {});
 
     this.stream.onReset(() => {
       this.data.clear();
       this.rowTags.clear();
+      this.notifyStateListeners();
+    });
+
+    this.unsubscribeError = this.stream.onErrorStateChange((err, isFatal) => {
+      if (isFatal && err && !this.readySettled) {
+        this.readySettled = true;
+        this.rejectReady(err);
+      }
+      this.notifyStateListeners();
     });
 
     this.unsubscribeStream = this.stream.subscribe((messages) => {
@@ -781,12 +605,16 @@ export class Shape<T extends RowData = RowData> {
         const snapshotRows = this.currentRows;
         if (!this.readyResolved) {
           this.readyResolved = true;
-          this.resolveReady(snapshotRows);
+          if (!this.readySettled) {
+            this.readySettled = true;
+            this.resolveReady(snapshotRows);
+          }
         }
         for (const sub of Array.from(this.subscribers)) {
           sub({ rows: snapshotRows, value: new Map(this.data) });
         }
       }
+      this.notifyStateListeners();
     });
   }
 
@@ -798,11 +626,40 @@ export class Shape<T extends RowData = RowData> {
     return new Map(this.data);
   }
 
+  get error(): Error | null {
+    return this.stream.error;
+  }
+
+  get isError(): boolean {
+    return this.stream.isError;
+  }
+
+  get isLoading(): boolean {
+    return !this.stream.isUpToDate && this.stream.error === null;
+  }
+
+  get lastSyncedAt(): number | undefined {
+    return this.stream.lastSyncedAt;
+  }
+
   get rows(): Promise<T[]> {
     if (this.readyResolved) {
       return Promise.resolve(this.currentRows);
     }
     return this.readyPromise;
+  }
+
+  onStateChange(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  private notifyStateListeners(): void {
+    for (const l of this.stateListeners) {
+      l();
+    }
   }
 
   subscribe(callback: ShapeSubscriber<T>): () => void {
@@ -816,8 +673,17 @@ export class Shape<T extends RowData = RowData> {
   }
 
   unsubscribe(): void {
+    if (!this.readySettled) {
+      this.readySettled = true;
+      this.rejectReady(
+        new Error("Shape unsubscribed before initial sync completed")
+      );
+    }
+    this.unsubscribeError?.();
+    this.unsubscribeError = null;
     this.unsubscribeStream?.();
     this.unsubscribeStream = null;
     this.subscribers.clear();
+    this.stateListeners.clear();
   }
 }

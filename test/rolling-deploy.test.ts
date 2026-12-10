@@ -233,6 +233,20 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
         true
       );
 
+      const queryWhileStarting = await serverB.handler(
+        new Request(
+          `http://localhost/v1/query?sql=${encodeURIComponent("SELECT id, title FROM todos")}&offset=-1`
+        )
+      );
+      assert.equal(queryWhileStarting.status, 503);
+      assert.equal(queryWhileStarting.headers.get("retry-after"), "1");
+      assert.equal(
+        queryWhileStarting.headers
+          .get("access-control-expose-headers")
+          ?.includes("retry-after"),
+        true
+      );
+
       // Now gracefully stop serverA: it sends CopyDone, releases `shared_slot`,
       // and serverB's 250ms `slotBusy` loop immediately takes over and becomes ready!
       await serverA.stop();
@@ -253,9 +267,18 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
       assert.equal(shapeReady.status, 200);
       await shapeReady.arrayBuffer();
 
-      // Once serverB starts draining, handler itself returns 503 Retry-After: 1 on both long-poll and SSE
+      const queryReady = await serverB.handler(
+        new Request(
+          `http://localhost/v1/query?sql=${encodeURIComponent("SELECT id, title FROM todos")}&offset=-1`
+        )
+      );
+      assert.equal(queryReady.status, 200);
+      await queryReady.arrayBuffer();
+
+      // Once serverB starts draining, handler itself returns 503 Retry-After: 1 on both /v1/shape and /v1/query
       // (preventing 0ms tight loops and <1000ms short-SSE fallback).
       serverB.shapeManager.drainLiveRequests();
+      serverB.liveQueryManager.drainLiveRequests();
       const healthDraining = await serverB.handler(
         new Request("http://localhost/v1/health")
       );
@@ -269,6 +292,14 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
       );
       assert.equal(sseWhileDraining.status, 503);
       assert.equal(sseWhileDraining.headers.get("retry-after"), "1");
+
+      const queryWhileDraining = await serverB.handler(
+        new Request(
+          `http://localhost/v1/query?sql=${encodeURIComponent("SELECT id, title FROM todos")}&offset=-1`
+        )
+      );
+      assert.equal(queryWhileDraining.status, 503);
+      assert.equal(queryWhileDraining.headers.get("retry-after"), "1");
     } finally {
       await serverA?.stop().catch(() => {});
       await serverB?.stop().catch(() => {});

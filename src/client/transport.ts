@@ -1,0 +1,1560 @@
+/**
+ * Shared Zero-Dependency Browser-Safe Client Transport Core (`electric-ts/client`).
+ *
+ * Unifies HTTP chunk fetching, live long-polling, Server-Sent Events (SSE),
+ * atomic `up-to-date` SSE batching, monotonic offset progression, byte-level
+ * live/SSE silence watchdogs, `Retry-After` + positive-jitter backoff,
+ * CDN `expired_handle` cache-busting, and tab visibility pause/resume across
+ * both `LiveQueryStream` (`/v1/query`) and `ShapeStream` (`/v1/shape`).
+ *
+ * Pure Web standards (`fetch`, `URL`, `ReadableStream`, `TextDecoder`, `AbortController`) —
+ * zero `node:*`, `Buffer`, or `process` references.
+ */
+
+import {
+  CHUNK_LAST_OFFSET_HEADER,
+  CHUNK_UP_TO_DATE_HEADER,
+  LIVE_CACHE_BUSTER_HEADER,
+  SHAPE_HANDLE_HEADER,
+  SHAPE_SCHEMA_HEADER,
+} from "../http/headers.ts";
+import { compareOffsets, parseConcreteOffset } from "../offset.ts";
+import { MessageParser, type ScalarParserFn } from "../pg/oids.ts";
+import {
+  isChangeMessage,
+  isControlMessage,
+  isEventMessage,
+  type ChangeMessage,
+  type ShapeLogMessage,
+  type ShapeOffset,
+  type ShapeSchema,
+} from "../types.ts";
+
+export type ClientHeaderValueProvider =
+  | string
+  | (() => string | Promise<string>);
+
+export interface ClientErrorRetryDirective {
+  /** Override whether the stream retries (`true` forces retry even on 401/403; `false` stops). */
+  retry?: boolean;
+  /** Optional replacement headers (e.g. refreshed `Authorization` bearer token). */
+  headers?: Record<string, ClientHeaderValueProvider>;
+  /** Optional replacement query parameters. */
+  params?: Record<string, unknown> | readonly unknown[];
+}
+
+export type ClientErrorHandler = (
+  err: Error
+) =>
+  | void
+  | ClientErrorRetryDirective
+  | Promise<void | ClientErrorRetryDirective>;
+
+export interface DocumentVisibilityTarget {
+  readonly visibilityState?: "visible" | "hidden" | string;
+  addEventListener(type: "visibilitychange", listener: () => void): void;
+  removeEventListener(type: "visibilitychange", listener: () => void): void;
+}
+
+/** Default silence timeout for live long-poll & SSE requests (`45s` > `15–21s` server heartbeat). */
+export const DEFAULT_LIVE_REQUEST_TIMEOUT_MS = 45_000;
+
+export const EXPIRED_HANDLE_QUERY_PARAM = "expired_handle";
+export const CACHE_BUSTER_QUERY_PARAM = "cache-buster";
+
+const EXPIRED_HANDLES_STORAGE_KEY = "electric_expired_handles_v1";
+const MAX_EXPIRED_HANDLES_ENTRIES = 250;
+
+const TRANSIENT_PROTOCOL_PARAMS = new Set([
+  "offset",
+  "handle",
+  "live",
+  "live_sse",
+  "experimental_live_sse",
+  "cursor",
+  EXPIRED_HANDLE_QUERY_PARAM,
+  CACHE_BUSTER_QUERY_PARAM,
+]);
+
+const SENSITIVE_CACHE_KEY_PARAMS = new Set([
+  "secret",
+  "token",
+  "access_token",
+  "id_token",
+  "refresh_token",
+  "api_key",
+  "apikey",
+  "auth",
+  "authorization",
+  "key",
+  "password",
+  "sig",
+  "signature",
+  "x-amz-credential",
+  "x-amz-security-token",
+  "x-amz-signature",
+  "x-goog-credential",
+  "x-goog-signature",
+]);
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+const utf8KeyEncoder = new TextEncoder();
+
+/**
+ * Pure Web-standard synchronous FIPS 180-4 SHA-256 hex digest (zero `node:crypto` or `Buffer` usage).
+ */
+export function sha256HexSync(input: string): string {
+  const msg = utf8KeyEncoder.encode(input);
+  const bitLen = msg.length * 8;
+  const paddedLen = (((msg.length + 9 + 63) >> 6) << 6);
+  const buf = new Uint8Array(paddedLen);
+  buf.set(msg);
+  buf[msg.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const w15 = w[i - 15]!;
+      const s0 =
+        ((w15 >>> 7) | (w15 << 25)) ^
+        ((w15 >>> 18) | (w15 << 14)) ^
+        (w15 >>> 3);
+      const w2 = w[i - 2]!;
+      const s1 =
+        ((w2 >>> 17) | (w2 << 15)) ^
+        ((w2 >>> 19) | (w2 << 13)) ^
+        (w2 >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 =
+        ((e >>> 6) | (e << 26)) ^
+        ((e >>> 11) | (e << 21)) ^
+        ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 =
+        ((a >>> 2) | (a << 30)) ^
+        ((a >>> 13) | (a << 19)) ^
+        ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return (
+    h0.toString(16).padStart(8, "0") +
+    h1.toString(16).padStart(8, "0") +
+    h2.toString(16).padStart(8, "0") +
+    h3.toString(16).padStart(8, "0") +
+    h4.toString(16).padStart(8, "0") +
+    h5.toString(16).padStart(8, "0") +
+    h6.toString(16).padStart(8, "0") +
+    h7.toString(16).padStart(8, "0")
+  );
+}
+
+export class FetchBackoffError extends Error {
+  public readonly status: number;
+  public readonly retryAfterMs: number;
+
+  constructor(message: string, status: number, retryAfterMs = 0) {
+    super(message);
+    this.name = "FetchBackoffError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export class LiveRequestWatchdogTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Electric live request timed out after ${timeoutMs}ms of silence`);
+    this.name = "LiveRequestWatchdogTimeoutError";
+  }
+}
+
+/**
+ * Resolves relative URLs (e.g. `"/v1/query"` or `"/api/electric/v1/shape"`) safely in browsers,
+ * sandboxed iframes (`location.origin === "null"`), Workers, and Node/Bun.
+ */
+export function resolveClientUrl(rawUrl: string): URL {
+  const loc = (
+    globalThis as unknown as {
+      location?: { origin?: string; href?: string };
+    }
+  ).location;
+  const origin =
+    typeof loc?.origin === "string" &&
+    loc.origin.length > 0 &&
+    loc.origin !== "null"
+      ? loc.origin
+      : "http://localhost";
+  return new URL(rawUrl, origin);
+}
+
+/**
+ * Parses an HTTP `Retry-After` header (delta-seconds or HTTP-date) into milliseconds.
+ */
+export function parseRetryAfterMs(
+  retryAfter: string | null | undefined,
+  nowMs = Date.now()
+): number {
+  if (!retryAfter) return 0;
+  const trimmed = retryAfter.trim();
+  if (trimmed.length === 0) return 0;
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec)) {
+    return sec > 0 ? Math.min(Math.round(sec * 1000), 3_600_000) : 0;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, Math.min(dateMs - nowMs, 3_600_000));
+  }
+  return 0;
+}
+
+/**
+ * Computes retry wait duration:
+ * - When `retryAfterMs > 0` (`electric#4823`): waits `max(retryAfterMs, attemptBackoffMs)` PLUS
+ *   bounded positive jitter `0 .. min(10% of retryAfterMs, 5_000ms)` so clients never retry early
+ *   and never synchronize in a thundering herd.
+ * - Otherwise: equal-jitter exponential backoff (`50%..100%` of `attemptBackoffMs`).
+ */
+export function computeRetryDelayMs(options: {
+  attemptBackoffMs: number;
+  retryAfterMs?: number;
+  random?: () => number;
+}): number {
+  const rand = options.random ?? Math.random;
+  const serverMinMs = options.retryAfterMs ?? 0;
+  if (serverMinMs > 0) {
+    const baseMs = Math.max(serverMinMs, options.attemptBackoffMs);
+    const maxJitterMs = Math.min(serverMinMs * 0.1, 5_000);
+    return Math.round(baseMs + rand() * maxJitterMs);
+  }
+  return Math.max(10, Math.floor(options.attemptBackoffMs * (0.5 + rand() * 0.5)));
+}
+
+/**
+ * Classifies whether an HTTP failure status is transient/retryable by default (`5xx`, `429`, `408`, `425`)
+ * vs. fatal client configuration/auth error (`400`, `401`, `403`, `404`, `422`).
+ */
+export function isRetryableHttpStatus(status: number): boolean {
+  return status >= 500 || status === 429 || status === 408 || status === 425;
+}
+
+export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (typeof timer === "object" && timer !== null && "unref" in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Advances `currentOffset` monotonically (`electric#4807`): never regresses a multi-op
+ * concrete offset like `"100_2"` backwards to `"100_0"` when an `up-to-date` carries `lsn=100`.
+ */
+export function advanceOffsetMonotonic(
+  currentOffset: string,
+  candidateOffset: string | null | undefined
+): string {
+  if (
+    !candidateOffset ||
+    candidateOffset === "-1" ||
+    candidateOffset === "now"
+  ) {
+    return currentOffset;
+  }
+  if (parseConcreteOffset(candidateOffset) === null) {
+    return currentOffset;
+  }
+  if (currentOffset === "-1" || currentOffset === "now") {
+    return candidateOffset;
+  }
+  if (parseConcreteOffset(currentOffset) === null) {
+    return candidateOffset;
+  }
+  return compareOffsets(candidateOffset, currentOffset) > 0
+    ? candidateOffset
+    : currentOffset;
+}
+
+export function mergeHeaderProviders<T extends ClientHeaderValueProvider>(
+  base: Record<string, T> | undefined,
+  overrides: Record<string, T> | undefined
+): Record<string, T> | undefined {
+  if (!overrides) return base;
+  const out: Record<string, T> = {};
+  const keyByLower = new Map<string, string>();
+  if (base) {
+    for (const [k, v] of Object.entries(base)) {
+      out[k] = v;
+      keyByLower.set(k.toLowerCase(), k);
+    }
+  }
+  for (const [k, v] of Object.entries(overrides)) {
+    const existingKey = keyByLower.get(k.toLowerCase());
+    if (existingKey && existingKey !== k) {
+      delete out[existingKey];
+    }
+    out[k] = v;
+    keyByLower.set(k.toLowerCase(), k);
+  }
+  return out;
+}
+
+export async function resolveHeaderRecord(
+  headers?: Record<string, ClientHeaderValueProvider>,
+  secret?: string
+): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  const keyByLower = new Map<string, string>();
+  if (secret) {
+    out["authorization"] = `Bearer ${secret}`;
+    keyByLower.set("authorization", "authorization");
+  }
+  if (headers) {
+    for (const [k, provider] of Object.entries(headers)) {
+      const val = typeof provider === "function" ? await provider() : provider;
+      const existingKey = keyByLower.get(k.toLowerCase());
+      if (existingKey && existingKey !== k) {
+        delete out[existingKey];
+      }
+      out[k] = val;
+      keyByLower.set(k.toLowerCase(), k);
+    }
+  }
+  return out;
+}
+
+// ============================================================================
+// CDN `expired_handle` Cache (`electric#4799`, `electric#4827`, `electric#4869`)
+// ============================================================================
+
+export function computeCanonicalShapeCacheKey(
+  url: URL,
+  extraIdentity?: string
+): string {
+  const pairs: Array<[string, string]> = [];
+  url.searchParams.forEach((val, key) => {
+    if (
+      !TRANSIENT_PROTOCOL_PARAMS.has(key) &&
+      !SENSITIVE_CACHE_KEY_PARAMS.has(key.toLowerCase())
+    ) {
+      pairs.push([key, val]);
+    }
+  });
+  pairs.sort((a, b) =>
+    a[0] !== b[0]
+      ? a[0] < b[0]
+        ? -1
+        : 1
+      : a[1] < b[1]
+        ? -1
+        : a[1] > b[1]
+          ? 1
+          : 0
+  );
+  const query = pairs
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join("&");
+  const preimage = `${url.protocol}//${url.host}${url.pathname}?${query}${extraIdentity ? `#${extraIdentity}` : ""}`;
+  return `sha256:${sha256HexSync(preimage)}`;
+}
+
+const HASHED_CACHE_KEY_RE = /^sha256:[0-9a-f]{64}$/;
+
+class ExpiredHandlesRegistry {
+  private readonly entries = new Map<string, string>();
+  private hydratedFromStorage = false;
+
+  private ensureHydrated(): void {
+    if (this.hydratedFromStorage) return;
+    this.hydratedFromStorage = true;
+    try {
+      const storage = (
+        globalThis as unknown as {
+          localStorage?: { getItem(k: string): string | null };
+        }
+      ).localStorage;
+      if (!storage) return;
+      const raw = storage.getItem(EXPIRED_HANDLES_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        let skippedLegacyPlaintext = false;
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!HASHED_CACHE_KEY_RE.test(k)) {
+            skippedLegacyPlaintext = true;
+            continue;
+          }
+          if (typeof v === "string" && v.length > 0) {
+            this.entries.set(k, v);
+          }
+        }
+        this.trimToCap();
+        if (skippedLegacyPlaintext) {
+          this.persistToStorage();
+        }
+      }
+    } catch {
+      // Tolerate SecurityError / QuotaExceededError when localStorage is denied (#4827)
+    }
+  }
+
+  private persistToStorage(): void {
+    try {
+      const storage = (
+        globalThis as unknown as {
+          localStorage?: {
+            setItem(k: string, v: string): void;
+            removeItem(k: string): void;
+          };
+        }
+      ).localStorage;
+      if (!storage) return;
+      if (this.entries.size === 0) {
+        storage.removeItem(EXPIRED_HANDLES_STORAGE_KEY);
+        return;
+      }
+      const obj: Record<string, string> = {};
+      for (const [k, v] of this.entries) {
+        obj[k] = v;
+      }
+      storage.setItem(EXPIRED_HANDLES_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // Tolerate denied or full localStorage (#4827)
+    }
+  }
+
+  private trimToCap(): void {
+    while (this.entries.size > MAX_EXPIRED_HANDLES_ENTRIES) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
+  }
+
+  /**
+   * Reads the most recently expired handle for `canonicalKey` WITHOUT writing to `localStorage` (#4799).
+   */
+  public get(canonicalKey: string): string | undefined {
+    this.ensureHydrated();
+    return this.entries.get(canonicalKey);
+  }
+
+  /**
+   * Records `expiredHandle` so future `offset=-1` requests bust stale CDN caches via `?expired_handle=`.
+   * Skips writes if the owning request/stream was already aborted (#4869).
+   */
+  public markExpired(
+    canonicalKey: string,
+    expiredHandle: string | undefined,
+    isAborted = false
+  ): void {
+    if (isAborted || !expiredHandle) return;
+    this.ensureHydrated();
+    if (this.entries.get(canonicalKey) === expiredHandle) return;
+    this.entries.delete(canonicalKey);
+    this.entries.set(canonicalKey, expiredHandle);
+    this.trimToCap();
+    this.persistToStorage();
+  }
+
+  public clear(): void {
+    this.hydratedFromStorage = true;
+    this.entries.clear();
+    this.persistToStorage();
+  }
+}
+
+export const expiredHandlesCache = new ExpiredHandlesRegistry();
+
+const cacheClearListeners = new Set<() => void>();
+
+export function onClearShapeCaches(listener: () => void): () => void {
+  cacheClearListeners.add(listener);
+  return () => {
+    cacheClearListeners.delete(listener);
+  };
+}
+
+/**
+ * Clears cached expired handles (in-memory + `localStorage`) and any idle preloaded React stores (#4869).
+ */
+export function clearShapeCaches(): void {
+  expiredHandlesCache.clear();
+  for (const listener of cacheClearListeners) {
+    listener();
+  }
+}
+
+// ============================================================================
+// Live Long-Poll & SSE Byte-Level Silence Watchdog (`electric#4840`)
+// ============================================================================
+
+export interface LiveRequestWatchdog {
+  readonly signal: AbortSignal;
+  readonly timedOutPromise: Promise<never>;
+  readonly didTimeout: () => boolean;
+  readonly isAborted: () => boolean;
+  rearm(): void;
+  abort(): void;
+  stop(): void;
+}
+
+export function createLiveRequestWatchdog(
+  parentSignal: AbortSignal,
+  timeoutMs: number | false | undefined
+): LiveRequestWatchdog {
+  const controller = new AbortController();
+  let timedOut = false;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let rejectTimeout: ((err: LiveRequestWatchdogTimeoutError) => void) | null =
+    null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const onParentAbort = () => {
+    clearTimer();
+    if (!controller.signal.aborted) {
+      controller.abort(parentSignal.reason);
+    }
+  };
+
+  if (parentSignal.aborted) {
+    controller.abort(parentSignal.reason);
+  } else {
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+
+  const effectiveTimeoutMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : 0;
+
+  const timedOutPromise = new Promise<never>((_resolve, reject) => {
+    rejectTimeout = reject;
+  });
+  // Prevent unhandled rejection warning if `timedOutPromise` rejects after a race settles
+  timedOutPromise.catch(() => {});
+
+  const armTimer = () => {
+    clearTimer();
+    if (effectiveTimeoutMs <= 0 || stopped || controller.signal.aborted) {
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      if (stopped || controller.signal.aborted) return;
+      timedOut = true;
+      const err = new LiveRequestWatchdogTimeoutError(effectiveTimeoutMs);
+      controller.abort(err);
+      rejectTimeout?.(err);
+    }, effectiveTimeoutMs);
+    if (typeof timer === "object" && timer !== null && "unref" in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+  };
+
+  armTimer();
+
+  return {
+    signal: controller.signal,
+    timedOutPromise,
+    didTimeout: () => timedOut,
+    isAborted: () => stopped || controller.signal.aborted,
+    rearm() {
+      armTimer();
+    },
+    abort() {
+      clearTimer();
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+    },
+    stop() {
+      stopped = true;
+      clearTimer();
+      parentSignal.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+export function raceWithWatchdog<T>(
+  op: Promise<T>,
+  watchdog: LiveRequestWatchdog
+): Promise<T> {
+  return Promise.race([op, watchdog.timedOutPromise]);
+}
+
+/**
+ * Reads an HTTP `Response` body incrementally while rearming `watchdog` on every arriving
+ * byte chunk so slow/large responses that are actively streaming bytes never spuriously
+ * trigger the silence watchdog, while genuinely stalled connections abort promptly.
+ */
+export async function readResponseTextWithWatchdog(
+  res: Response,
+  watchdog: LiveRequestWatchdog
+): Promise<string> {
+  if (!res.body) {
+    const text = await raceWithWatchdog(res.text(), watchdog);
+    watchdog.rearm();
+    return text;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const chunks: string[] = [];
+  try {
+    while (true) {
+      let readRes: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readRes = await raceWithWatchdog(reader.read(), watchdog);
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        throw err;
+      }
+      if (readRes.done) {
+        const tail = decoder.decode();
+        if (tail) chunks.push(tail);
+        return chunks.join("");
+      }
+      watchdog.rearm();
+      if (readRes.value && readRes.value.byteLength > 0) {
+        chunks.push(decoder.decode(readRes.value, { stream: true }));
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors
+    }
+  }
+}
+
+export async function readResponseJsonWithWatchdog<T = unknown>(
+  res: Response,
+  watchdog: LiveRequestWatchdog
+): Promise<T> {
+  const rawText = await readResponseTextWithWatchdog(res, watchdog);
+  return JSON.parse(rawText) as T;
+}
+
+// ============================================================================
+// RFC 8895 SSE Reader with Atomic `up-to-date` Commit (`#4836`, `#4807`, `#4840`)
+// ============================================================================
+
+export interface ConsumeSseOptions {
+  body: ReadableStream<Uint8Array>;
+  watchdog: LiveRequestWatchdog;
+  initialOffset: string;
+  responseHeaderOffset: string | null;
+  onMustRefetch: () => void | Promise<void>;
+  onUpToDateBatch: (
+    messages: ShapeLogMessage[],
+    committedOffset: string
+  ) => boolean | void | Promise<boolean | void>;
+}
+
+export interface ConsumeSseResult {
+  readonly outcome: "closed" | "must-refetch" | "timed-out" | "aborted";
+  readonly hadUnflushedMessages: boolean;
+}
+
+export async function consumeSseStreamAtomic(
+  options: ConsumeSseOptions
+): Promise<ConsumeSseResult> {
+  const reader = options.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let trailingCr = false;
+
+  let committedOffset = options.initialOffset;
+  let stagedOffset = advanceOffsetMonotonic(
+    committedOffset,
+    options.responseHeaderOffset
+  );
+  const pendingMessages: ShapeLogMessage[] = [];
+
+  const appendDecodedChunk = (chunk: string) => {
+    let text = chunk;
+    if (trailingCr) {
+      trailingCr = false;
+      if (text.startsWith("\n")) {
+        text = text.slice(1);
+      }
+    }
+    if (text.endsWith("\r")) {
+      trailingCr = true;
+      text = text.slice(0, -1) + "\n";
+    }
+    buffer += text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  };
+
+  try {
+    while (!options.watchdog.isAborted()) {
+      let readRes: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readRes = await raceWithWatchdog(reader.read(), options.watchdog);
+      } catch (err) {
+        if (options.watchdog.didTimeout()) {
+          await reader.cancel().catch(() => {});
+          return {
+            outcome: "timed-out",
+            hadUnflushedMessages: pendingMessages.length > 0,
+          };
+        }
+        if (options.watchdog.isAborted()) {
+          await reader.cancel().catch(() => {});
+          return {
+            outcome: "aborted",
+            hadUnflushedMessages: pendingMessages.length > 0,
+          };
+        }
+        throw err;
+      }
+
+      if (options.watchdog.isAborted()) {
+        await reader.cancel().catch(() => {});
+        return {
+          outcome: options.watchdog.didTimeout() ? "timed-out" : "aborted",
+          hadUnflushedMessages: pendingMessages.length > 0,
+        };
+      }
+
+      if (readRes.done) {
+        break;
+      }
+
+      // Rearm silence watchdog on EVERY byte chunk — including `: keep-alive` comments (#4840)!
+      options.watchdog.rearm();
+      appendDecodedChunk(decoder.decode(readRes.value, { stream: true }));
+
+      let boundary = buffer.indexOf("\n\n");
+      while (boundary !== -1) {
+        const eventBlock = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        boundary = buffer.indexOf("\n\n");
+
+        const dataLines: string[] = [];
+        const lines = eventBlock.split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]!;
+          if (line.length === 0 || line.startsWith(":")) continue;
+          if (line.startsWith("data:")) {
+            const after = line.slice(5);
+            dataLines.push(after.startsWith(" ") ? after.slice(1) : after);
+          }
+        }
+        if (dataLines.length === 0) continue;
+
+        let parsed: ShapeLogMessage | ShapeLogMessage[];
+        try {
+          parsed = JSON.parse(dataLines.join("\n")) as
+            | ShapeLogMessage
+            | ShapeLogMessage[];
+        } catch (parseErr) {
+          if (pendingMessages.length > 0 && parseErr instanceof Error) {
+            (
+              parseErr as Error & { hadUnflushedSseMessages?: boolean }
+            ).hadUnflushedSseMessages = true;
+          }
+          throw parseErr;
+        }
+        const items = Array.isArray(parsed) ? parsed : [parsed];
+
+        for (let i = 0; i < items.length; i++) {
+          if (options.watchdog.isAborted()) {
+            return {
+              outcome: options.watchdog.didTimeout() ? "timed-out" : "aborted",
+              hadUnflushedMessages: pendingMessages.length > 0,
+            };
+          }
+          const msg = items[i]!;
+
+          if (isControlMessage(msg) && msg.headers.control === "must-refetch") {
+            pendingMessages.length = 0;
+            await options.onMustRefetch();
+            await reader.cancel().catch(() => {});
+            return { outcome: "must-refetch", hadUnflushedMessages: false };
+          }
+
+          if (
+            (isChangeMessage(msg) || isEventMessage(msg) || isControlMessage(msg)) &&
+            msg.offset
+          ) {
+            stagedOffset = advanceOffsetMonotonic(stagedOffset, msg.offset);
+          } else if (
+            isControlMessage(msg) &&
+            msg.headers.control === "up-to-date" &&
+            typeof msg.headers.global_last_seen_lsn === "string" &&
+            /^\d+$/.test(msg.headers.global_last_seen_lsn)
+          ) {
+            stagedOffset = advanceOffsetMonotonic(
+              stagedOffset,
+              `${msg.headers.global_last_seen_lsn}_0`
+            );
+          }
+
+          pendingMessages.push(msg);
+
+          if (isControlMessage(msg) && msg.headers.control === "up-to-date") {
+            const batch = pendingMessages.splice(0);
+            committedOffset = stagedOffset;
+            const shouldStop = await options.onUpToDateBatch(
+              batch,
+              committedOffset
+            );
+            if (shouldStop === true) {
+              await reader.cancel().catch(() => {});
+              return { outcome: "closed", hadUnflushedMessages: false };
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      outcome: "closed",
+      hadUnflushedMessages: pendingMessages.length > 0,
+    };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if lock already released
+    }
+  }
+}
+
+// ============================================================================
+// Tab Visibility Delayed Pause/Resume Controller (`electric#3762`)
+// ============================================================================
+
+export function attachVisibilityPauseController(options: {
+  delayMs: number | false | undefined;
+  target?: DocumentVisibilityTarget;
+  onPause: () => void;
+  onResume: () => void;
+}): () => void {
+  if (
+    options.delayMs === false ||
+    options.delayMs === undefined ||
+    !Number.isFinite(options.delayMs) ||
+    options.delayMs < 0
+  ) {
+    return () => {};
+  }
+
+  const doc =
+    options.target ??
+    (
+      globalThis as unknown as {
+        document?: DocumentVisibilityTarget;
+      }
+    ).document;
+
+  if (
+    !doc ||
+    typeof doc.addEventListener !== "function" ||
+    typeof doc.removeEventListener !== "function"
+  ) {
+    return () => {};
+  }
+
+  const delayMs = options.delayMs;
+  let pauseTimer: ReturnType<typeof setTimeout> | null = null;
+  let pausedByVisibility = false;
+
+  const clearPauseTimer = () => {
+    if (pauseTimer !== null) {
+      clearTimeout(pauseTimer);
+      pauseTimer = null;
+    }
+  };
+
+  const handleVisibilityChange = () => {
+    if (doc.visibilityState === "hidden") {
+      clearPauseTimer();
+      if (delayMs === 0) {
+        pausedByVisibility = true;
+        options.onPause();
+      } else {
+        pauseTimer = setTimeout(() => {
+          pauseTimer = null;
+          pausedByVisibility = true;
+          options.onPause();
+        }, delayMs);
+        if (
+          typeof pauseTimer === "object" &&
+          pauseTimer !== null &&
+          "unref" in pauseTimer
+        ) {
+          (pauseTimer as { unref?: () => void }).unref?.();
+        }
+      }
+    } else {
+      clearPauseTimer();
+      if (pausedByVisibility) {
+        pausedByVisibility = false;
+        options.onResume();
+      }
+    }
+  };
+
+  doc.addEventListener("visibilitychange", handleVisibilityChange);
+  if (doc.visibilityState === "hidden") {
+    handleVisibilityChange();
+  }
+
+  return () => {
+    clearPauseTimer();
+    doc.removeEventListener("visibilitychange", handleVisibilityChange);
+  };
+}
+
+// ============================================================================
+// Unified Protocol Sync Engine (`LiveQueryStream` + `ShapeStream`)
+// ============================================================================
+
+export function serializeBigIntSafe(value: unknown): string {
+  return JSON.stringify(value, (_k, v) =>
+    typeof v === "bigint" ? v.toString(10) : v
+  );
+}
+
+export function applyExpiredHandleAndCacheBuster(
+  url: URL,
+  options: {
+    offset: string;
+    handle: string | undefined;
+    expiredHandle?: string;
+    forceCacheBuster?: boolean;
+  }
+): void {
+  if (
+    options.expiredHandle &&
+    !options.handle &&
+    (options.offset === "-1" || options.offset === "now")
+  ) {
+    url.searchParams.set(EXPIRED_HANDLE_QUERY_PARAM, options.expiredHandle);
+  }
+  if (options.forceCacheBuster) {
+    url.searchParams.set(
+      CACHE_BUSTER_QUERY_PARAM,
+      `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    );
+  }
+}
+
+export interface SyncEngineBuildRequestArgs {
+  readonly offset: string;
+  readonly handle: string | undefined;
+  readonly cursor: string | undefined;
+  readonly isLive: boolean;
+  readonly isSse: boolean;
+  readonly headers: Record<string, string>;
+  readonly signal: AbortSignal;
+  readonly expiredHandle?: string;
+  readonly forceCacheBuster?: boolean;
+}
+
+export interface ElectricSyncEngineConfig {
+  readonly errorPrefix: string;
+  readonly initialOffset?: ShapeOffset;
+  readonly initialHandle?: string;
+  readonly subscribe?: boolean;
+  readonly liveSse?: boolean;
+  readonly liveRequestTimeoutMs?: number | false;
+  readonly backgroundPauseDelayMs?: number | false;
+  readonly visibilityTarget?: DocumentVisibilityTarget;
+  readonly autoStart?: boolean;
+  readonly signal?: AbortSignal;
+  readonly headers?: Record<string, ClientHeaderValueProvider>;
+  readonly bearerSecret?: string;
+  readonly parser?: Record<string, ScalarParserFn>;
+  readonly fetchClient?: typeof fetch;
+  readonly onError?: ClientErrorHandler;
+  readonly canStart?: () => boolean;
+  readonly computeCacheKey: () => string;
+  readonly buildRequest: (args: SyncEngineBuildRequestArgs) => {
+    url: string;
+    init: RequestInit;
+  };
+  readonly onValidatedBatch: (
+    messages: ShapeLogMessage[],
+    upToDateReached: boolean
+  ) => void | Promise<void>;
+  readonly onReset: () => void | Promise<void>;
+  readonly onErrorStateChange: (err: Error | null, isFatal: boolean) => void;
+  readonly onParamsRecovery?: (
+    params: Record<string, unknown> | readonly unknown[]
+  ) => void;
+  readonly onClose?: () => void;
+}
+
+export class ElectricSyncEngine {
+  private readonly cfg: ElectricSyncEngineConfig;
+  public activeHeaders: Record<string, ClientHeaderValueProvider> | undefined;
+  public readonly messageParser: MessageParser;
+  public readonly lifecycleAbort = new AbortController();
+
+  public currentOffset: string;
+  public currentHandle: string | undefined;
+  public currentCursor: string | undefined;
+  public currentSchema: ShapeSchema | undefined;
+  public lastError: Error | null = null;
+  public lastSyncedAtMs: number | undefined = undefined;
+  public upToDate = false;
+  public paused = false;
+  public visibilityPaused = false;
+  public closed = false;
+  public stoppedOnFatalError = false;
+
+  private externalHoldCount = 0;
+  private activeWatchdog: LiveRequestWatchdog | null = null;
+  private resumeGateResolve: (() => void) | null = null;
+  private loopRunning = false;
+  private readonly disposeVisibility: () => void;
+
+  constructor(cfg: ElectricSyncEngineConfig) {
+    this.cfg = cfg;
+    this.activeHeaders = cfg.headers;
+    this.messageParser = new MessageParser(cfg.parser);
+    this.currentOffset = cfg.initialOffset ?? "-1";
+    this.currentHandle = cfg.initialHandle;
+    this.paused = cfg.autoStart === false;
+
+    if (cfg.signal) {
+      if (cfg.signal.aborted) {
+        this.closed = true;
+        this.lifecycleAbort.abort(cfg.signal.reason);
+      } else {
+        cfg.signal.addEventListener("abort", () => this.close(), {
+          once: true,
+        });
+      }
+    }
+
+    this.disposeVisibility = attachVisibilityPauseController({
+      delayMs: cfg.backgroundPauseDelayMs,
+      target: cfg.visibilityTarget,
+      onPause: () => this.pauseForVisibility(),
+      onResume: () => this.resumeFromVisibility(),
+    });
+  }
+
+  public get isEffectivePaused(): boolean {
+    return this.paused || this.visibilityPaused;
+  }
+
+  public isHeldOrPaused(): boolean {
+    return this.paused || this.visibilityPaused || this.externalHoldCount > 0;
+  }
+
+  public ensureStarted(): void {
+    if (this.loopRunning || this.closed || this.isHeldOrPaused()) return;
+    if (this.cfg.canStart && !this.cfg.canStart()) return;
+    this.loopRunning = true;
+    void this.runSyncLoop().finally(() => {
+      this.loopRunning = false;
+    });
+  }
+
+  public pause(): void {
+    if (this.closed || this.paused) return;
+    this.paused = true;
+    this.activeWatchdog?.abort();
+  }
+
+  public resume(): void {
+    if (this.closed) return;
+    const wasPaused = this.paused;
+    this.paused = false;
+    if (!this.isHeldOrPaused()) {
+      this.wakeGate();
+      if (wasPaused || !this.loopRunning) {
+        this.ensureStarted();
+      }
+    }
+  }
+
+  private pauseForVisibility(): void {
+    if (this.closed || this.visibilityPaused) return;
+    this.visibilityPaused = true;
+    this.activeWatchdog?.abort();
+  }
+
+  private resumeFromVisibility(): void {
+    if (this.closed || !this.visibilityPaused) return;
+    this.visibilityPaused = false;
+    if (!this.isHeldOrPaused()) {
+      this.wakeGate();
+      this.ensureStarted();
+    }
+  }
+
+  public beginHold(): void {
+    this.externalHoldCount++;
+    this.activeWatchdog?.abort();
+  }
+
+  public endHold(): void {
+    this.externalHoldCount = Math.max(0, this.externalHoldCount - 1);
+    if (this.externalHoldCount === 0 && !this.paused && !this.closed) {
+      this.wakeGate();
+      this.ensureStarted();
+    }
+  }
+
+  public close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.paused = false;
+    this.visibilityPaused = false;
+    this.disposeVisibility();
+    this.activeWatchdog?.abort();
+    this.lifecycleAbort.abort();
+    this.wakeGate();
+    this.cfg.onClose?.();
+  }
+
+  public deserializeMessages(
+    messages: ShapeLogMessage[],
+    explicitSchema?: ShapeSchema
+  ): ShapeLogMessage[] {
+    const schema = explicitSchema ?? this.currentSchema;
+    if (!schema) return messages;
+    return messages.map((msg) => {
+      if (!isChangeMessage(msg)) return msg;
+      const out: ChangeMessage = {
+        ...msg,
+        value: this.messageParser.transformRow(msg.value, schema),
+      };
+      if (msg.old_value) {
+        out.old_value = this.messageParser.transformRow(msg.old_value, schema);
+      }
+      return out;
+    });
+  }
+
+  private wakeGate(): void {
+    if (this.resumeGateResolve) {
+      const wake = this.resumeGateResolve;
+      this.resumeGateResolve = null;
+      wake();
+    }
+  }
+
+  private setError(err: Error | null, isFatal = false): void {
+    if (this.lastError === err && !isFatal) return;
+    this.lastError = err;
+    this.cfg.onErrorStateChange(err, isFatal);
+  }
+
+  private async triggerReset(
+    cacheKey: string,
+    previousHandle: string | undefined,
+    nextHandle: string | undefined,
+    isAborted: boolean
+  ): Promise<void> {
+    if (previousHandle && previousHandle !== nextHandle) {
+      expiredHandlesCache.markExpired(cacheKey, previousHandle, isAborted);
+    }
+    this.currentHandle = nextHandle;
+    this.currentOffset = "-1";
+    this.currentCursor = undefined;
+    this.upToDate = false;
+    await this.cfg.onReset();
+  }
+
+  private async waitWhileHeldOrPaused(): Promise<void> {
+    while (this.isHeldOrPaused() && !this.closed) {
+      await new Promise<void>((resolve) => {
+        this.resumeGateResolve = resolve;
+      });
+    }
+  }
+
+  private async runSyncLoop(): Promise<void> {
+    const fetchFn = this.cfg.fetchClient ?? fetch;
+    const shouldSubscribe = this.cfg.subscribe ?? true;
+    let backoffMs = 100;
+    let forceLongPollUntilUpToDate = false;
+    let forceOneShotCacheBuster = false;
+
+    while (!this.closed && !this.lifecycleAbort.signal.aborted) {
+      await this.waitWhileHeldOrPaused();
+      if (this.closed || this.lifecycleAbort.signal.aborted) return;
+
+      const isLive =
+        this.upToDate &&
+        this.currentOffset !== "-1" &&
+        this.currentOffset !== "now" &&
+        Boolean(this.currentHandle);
+      if (isLive && !shouldSubscribe) return;
+
+      const useSse =
+        isLive && Boolean(this.cfg.liveSse) && !forceLongPollUntilUpToDate;
+      const cacheKey = this.cfg.computeCacheKey();
+
+      const watchdog = createLiveRequestWatchdog(
+        this.lifecycleAbort.signal,
+        isLive
+          ? (this.cfg.liveRequestTimeoutMs ?? DEFAULT_LIVE_REQUEST_TIMEOUT_MS)
+          : false
+      );
+      this.activeWatchdog = watchdog;
+
+      try {
+        const headers = await resolveHeaderRecord(
+          this.activeHeaders,
+          this.cfg.bearerSecret
+        );
+        if (watchdog.isAborted()) continue;
+
+        const expiredHandle =
+          !this.currentHandle &&
+          (this.currentOffset === "-1" || this.currentOffset === "now")
+            ? expiredHandlesCache.get(cacheKey)
+            : undefined;
+        const useCacheBuster = forceOneShotCacheBuster;
+        forceOneShotCacheBuster = false;
+
+        const { url: reqUrl, init } = this.cfg.buildRequest({
+          offset: this.currentOffset,
+          handle: this.currentHandle,
+          cursor: this.currentCursor,
+          isLive,
+          isSse: useSse,
+          headers,
+          signal: watchdog.signal,
+          expiredHandle,
+          forceCacheBuster: useCacheBuster,
+        });
+        if (watchdog.isAborted()) continue;
+
+        const res = await raceWithWatchdog(fetchFn(reqUrl, init), watchdog);
+        if (watchdog.isAborted()) {
+          await res.body?.cancel().catch(() => {});
+          continue;
+        }
+        watchdog.rearm();
+
+        const respHandle = res.headers.get(SHAPE_HANDLE_HEADER);
+        const respCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
+        const respSchemaRaw = res.headers.get(SHAPE_SCHEMA_HEADER);
+        const respNextOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
+
+        if (res.status === 409) {
+          await res.body?.cancel().catch(() => {});
+          await this.triggerReset(
+            cacheKey,
+            this.currentHandle,
+            respHandle ?? undefined,
+            watchdog.isAborted()
+          );
+          forceLongPollUntilUpToDate = false;
+          backoffMs = 100;
+          continue;
+        }
+
+        if (res.status === 204) {
+          this.setError(null);
+          backoffMs = 100;
+          continue;
+        }
+
+        if (!res.ok) {
+          const retryAfterMs = parseRetryAfterMs(
+            res.headers.get("retry-after")
+          );
+          const text = await readResponseTextWithWatchdog(res, watchdog).catch(
+            () => res.statusText
+          );
+          throw new FetchBackoffError(
+            `${this.cfg.errorPrefix} HTTP ${res.status}: ${text}`,
+            res.status,
+            retryAfterMs
+          );
+        }
+
+        if (
+          !this.currentHandle &&
+          expiredHandle &&
+          respHandle === expiredHandle
+        ) {
+          await res.body?.cancel().catch(() => {});
+          forceOneShotCacheBuster = true;
+          continue;
+        }
+
+        if (useSse && res.body) {
+          const proposedSchema = respSchemaRaw
+            ? (JSON.parse(respSchemaRaw) as ShapeSchema)
+            : this.currentSchema;
+          this.setError(null);
+          backoffMs = 100;
+          if (respHandle) this.currentHandle = respHandle;
+          if (respCursor) this.currentCursor = respCursor;
+          if (proposedSchema) this.currentSchema = proposedSchema;
+
+          const sseRes = await consumeSseStreamAtomic({
+            body: res.body,
+            watchdog,
+            initialOffset: this.currentOffset,
+            responseHeaderOffset: respNextOffset,
+            onMustRefetch: async () => {
+              await this.triggerReset(
+                cacheKey,
+                this.currentHandle,
+                undefined,
+                watchdog.isAborted()
+              );
+              forceLongPollUntilUpToDate = false;
+            },
+            onUpToDateBatch: async (rawBatch, committedOffset) => {
+              const deserialized = this.deserializeMessages(
+                rawBatch,
+                this.currentSchema
+              );
+              this.currentOffset = advanceOffsetMonotonic(
+                this.currentOffset,
+                committedOffset
+              );
+              this.upToDate = true;
+              this.lastSyncedAtMs = Date.now();
+              await this.cfg.onValidatedBatch(deserialized, true);
+              return (
+                this.isHeldOrPaused() ||
+                this.closed ||
+                this.lifecycleAbort.signal.aborted
+              );
+            },
+          });
+
+          if (sseRes.hadUnflushedMessages) {
+            forceLongPollUntilUpToDate = true;
+          }
+          continue;
+        }
+
+        const rawJson = await readResponseJsonWithWatchdog(res, watchdog);
+        if (watchdog.isAborted()) continue;
+        if (!Array.isArray(rawJson)) {
+          throw new FetchBackoffError(
+            `${this.cfg.errorPrefix} expected JSON array response body`,
+            res.status
+          );
+        }
+        const proposedSchema = respSchemaRaw
+          ? (JSON.parse(respSchemaRaw) as ShapeSchema)
+          : this.currentSchema;
+        const messages = this.deserializeMessages(
+          rawJson as ShapeLogMessage[],
+          proposedSchema
+        );
+        if (watchdog.isAborted()) continue;
+
+        let sawMustRefetch = false;
+        let sawUpToDate = res.headers.has(CHUNK_UP_TO_DATE_HEADER);
+        for (const msg of messages) {
+          if (isControlMessage(msg)) {
+            if (msg.headers.control === "must-refetch") {
+              sawMustRefetch = true;
+              break;
+            }
+            if (msg.headers.control === "up-to-date") {
+              sawUpToDate = true;
+            }
+          }
+        }
+
+        if (sawMustRefetch) {
+          await this.triggerReset(
+            cacheKey,
+            respHandle ?? this.currentHandle,
+            undefined,
+            watchdog.isAborted()
+          );
+          forceLongPollUntilUpToDate = false;
+          continue;
+        }
+
+        this.setError(null);
+        backoffMs = 100;
+        if (respHandle) this.currentHandle = respHandle;
+        if (respCursor) this.currentCursor = respCursor;
+        if (proposedSchema) this.currentSchema = proposedSchema;
+
+        for (const msg of messages) {
+          if ((isChangeMessage(msg) || isControlMessage(msg)) && msg.offset) {
+            this.currentOffset = advanceOffsetMonotonic(
+              this.currentOffset,
+              msg.offset
+            );
+          }
+        }
+        if (respNextOffset) {
+          this.currentOffset = advanceOffsetMonotonic(
+            this.currentOffset,
+            respNextOffset
+          );
+        }
+
+        if (sawUpToDate) {
+          this.upToDate = true;
+          this.lastSyncedAtMs = Date.now();
+          forceLongPollUntilUpToDate = false;
+        }
+
+        await this.cfg.onValidatedBatch(messages, sawUpToDate);
+
+        if (this.upToDate && !shouldSubscribe) {
+          return;
+        }
+      } catch (err) {
+        if (
+          err &&
+          typeof err === "object" &&
+          (err as { hadUnflushedSseMessages?: boolean }).hadUnflushedSseMessages
+        ) {
+          forceLongPollUntilUpToDate = true;
+        }
+        if (this.closed || this.lifecycleAbort.signal.aborted) return;
+        if (
+          this.isHeldOrPaused() ||
+          watchdog.didTimeout() ||
+          watchdog.isAborted()
+        ) {
+          continue;
+        }
+
+        const errorObj = err instanceof Error ? err : new Error(String(err));
+        let directive;
+        try {
+          directive = await this.cfg.onError?.(errorObj);
+        } catch {
+          directive = undefined;
+        }
+        if (this.closed || this.lifecycleAbort.signal.aborted) return;
+
+        if (directive && typeof directive === "object") {
+          if (directive.headers) {
+            this.activeHeaders = mergeHeaderProviders(
+              this.activeHeaders,
+              directive.headers
+            );
+          }
+          if (directive.params !== undefined) {
+            this.cfg.onParamsRecovery?.(directive.params);
+          }
+        }
+
+        const shouldRetry =
+          directive && typeof directive === "object"
+            ? (directive.retry ?? true)
+            : err instanceof FetchBackoffError
+              ? isRetryableHttpStatus(err.status)
+              : true;
+
+        if (!shouldRetry) {
+          this.stoppedOnFatalError = true;
+        }
+        this.setError(errorObj, !shouldRetry);
+
+        if (!shouldRetry) {
+          return;
+        }
+
+        const retryAfterMs =
+          err instanceof FetchBackoffError ? err.retryAfterMs : 0;
+        const waitMs = computeRetryDelayMs({
+          attemptBackoffMs: backoffMs,
+          retryAfterMs,
+        });
+        await abortableSleep(waitMs, this.lifecycleAbort.signal);
+        backoffMs = Math.min(backoffMs * 2, 15_000);
+      } finally {
+        watchdog.stop();
+        if (this.activeWatchdog === watchdog) {
+          this.activeWatchdog = null;
+        }
+      }
+    }
+  }
+}

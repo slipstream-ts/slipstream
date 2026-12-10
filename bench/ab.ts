@@ -11,7 +11,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -45,9 +45,14 @@ const sides = [
 ];
 
 try {
+  const repoNodeModules = path.join(REPO_ROOT, "node_modules");
   for (const s of sides) {
     const sha = git("rev-parse", "--short", s.rev);
     git("worktree", "add", "--detach", s.dir, s.rev);
+    const sideNodeModules = path.join(s.dir, "node_modules");
+    if (existsSync(repoNodeModules) && !existsSync(sideNodeModules)) {
+      symlinkSync(repoNodeModules, sideNodeModules, "dir");
+    }
     s.label = `${s.label} ${s.rev}@${sha}`;
   }
   const pg = await pgVersion();
@@ -118,6 +123,11 @@ try {
   process.exitCode = cmp.status ?? 1;
 } finally {
   for (const s of sides) {
+    try {
+      unlinkSync(path.join(s.dir, "node_modules"));
+    } catch {
+      // ignore if absent
+    }
     try {
       git("worktree", "remove", "--force", s.dir);
     } catch {

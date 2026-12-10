@@ -374,7 +374,7 @@ describe("Subquery Async Move-In vs Concurrent Move-Out Revocation Race (#4861)"
       entries.some((m) => isEventMessage(m) && m.headers.event === "move-out"),
       true
     );
-    // Only 2 projection scans on `orgsShape` (1 for Tx 501 insert, 1 for Tx 502 delete inside notifyProjectionSubscribers) — zero extra pre/post move-in scans!
-    assert.equal(orgsProjectionScans, 2);
+    // With incremental O(delta) projection subscribers (#2), notifyProjectionSubscribers does 0 full-table rescans!
+    assert.equal(orgsProjectionScans, 0);
   });
 });
