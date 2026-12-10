@@ -55,6 +55,11 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     ["10::real / 3", () => V.sqlArith("/", F4("10"), 3), "3.3333333333333335:double precision"],
     ["0.1::real + 0.2::real", () => V.sqlArith("+", F4("0.1"), F4("0.2")), "0.3:real"],
     ["mod(7.5, 2)", () => V.sqlArith("%", N("7.5"), 2), "1.5:numeric"],
+    ["1::float8 / NaN", () => V.sqlArith("/", new V.SqlFloat(1), new V.SqlFloat(NaN)), "NaN:double precision"],
+    ["NaN / 0::float8", () => V.sqlArith("/", new V.SqlFloat(NaN), new V.SqlFloat(0)), "NaN:double precision"],
+    ["1::float8 / 0", () => V.sqlArith("/", new V.SqlFloat(1), new V.SqlFloat(0)), "ERR division by zero"],
+    ["1e308::float8 * 10", () => V.sqlArith("*", new V.SqlFloat(1e308), new V.SqlFloat(10)), "ERR value out of range: overflow"],
+    ["Infinity - Infinity", () => V.sqlArith("-", new V.SqlFloat(Infinity), new V.SqlFloat(Infinity)), "NaN:double precision"],
     // Casts round the way Postgres does.
     ["0.1::real::float8", () => V.castSqlScalar(F4("0.1"), "float8"), "0.10000000149011612:double precision"],
     ["0.1::real::numeric", () => V.castSqlScalar(F4("0.1"), "numeric"), "0.1:numeric"],
@@ -433,6 +438,23 @@ const ANSWERED: string[] = [
     "to_jsonb(p) #>> '{}'", "to_jsonb(a)::text", "jsonb_build_object('n', a) @> jsonb_build_object('n', 3.5)",
     "jsonb_build_object('o', jsonb_build_array(a, big)) ->> 'o'",
   ].map(value),
+  // A number in a JSON document is a scalar: it has no keys.
+  ...[
+    "to_jsonb(a)->>'scale'", "to_jsonb(f)->'v'", "to_jsonb(a) #>> '{digits}'", "to_jsonb(a) ? 'scale'",
+    `to_jsonb(a) @> '{"scale": 1}'::jsonb`, `jsonb_build_object('n', a) @> '{"n": {"scale": 2}}'::jsonb`,
+    "to_jsonb(a) @> to_jsonb(3.5)", "jsonb_build_object('n', a)->'n'->>'scale'",
+    // NaN is a value, not an overflow: it passes through arithmetic.
+    "f / 'NaN'::float8", "r / 'NaN'::real", "'NaN'::float8 / (i - 7)", "f * 'NaN'::float8", "'NaN'::float8 - f",
+    "f / 'Infinity'::float8", "'Infinity'::float8 / f",
+    // infinity is later than every date and timestamp Postgres can hold.
+    "ts < 'infinity'", "d > '-infinity'", "timestamp '200000-01-01' < 'infinity'::timestamp",
+    "date '5874897-12-31' < 'infinity'::date", "timestamptz '294276-12-31 00:00:00+00' < 'infinity'::timestamptz",
+    "greatest(ts, timestamp '200000-01-01') < 'infinity'", "least('infinity'::date, d + 100000000)",
+    "greatest(ts, 'infinity')", "date '4713-01-01 BC' > '-infinity'::date",
+  ].map(value),
+  grouped("max(coalesce(ts, timestamp '250000-06-01'))"),
+  grouped("max(coalesce(ts, 'infinity'))"),
+  top("coalesce(ts, 'infinity') DESC, greatest(ts, timestamp '200000-01-01') DESC, id LIMIT 4"),
   grouped("jsonb_build_object('v', jsonb_agg(a ORDER BY id))::text"),
   grouped("jsonb_agg(f ORDER BY id) ->> 0"),
 ];

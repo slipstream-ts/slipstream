@@ -28,6 +28,7 @@ import {
   castTemporal,
   coerceTextLike,
   compareSqlNumbers,
+  isJsonContainer,
   isSqlNumber,
   jsonElementText,
   newSumState,
@@ -54,6 +55,8 @@ import {
   sumStateAdd,
   sumStateAvg,
   sumStateSum,
+  TEMPORAL_NEG_INFINITY,
+  TEMPORAL_POS_INFINITY,
   temporalFromPgText,
   toDouble,
   type SqlTemporalKind,
@@ -513,8 +516,8 @@ export function sqlCompareNonNull(a: unknown, b: unknown): number {
   return compareCodePoints(sqlValueToText(a), sqlValueToText(b));
 }
 
-const MIN_PG_TIMESTAMP_MICROS = -(1n << 62n);
-const MAX_PG_TIMESTAMP_MICROS = (1n << 62n) - 1n;
+const MIN_PG_TIMESTAMP_MICROS = TEMPORAL_NEG_INFINITY;
+const MAX_PG_TIMESTAMP_MICROS = TEMPORAL_POS_INFINITY;
 
 const PG_TIMESTAMP_RE =
   /^\s*(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?))?)?\s*$/i;
@@ -1193,7 +1196,7 @@ export function evalSqlExpr(
         }
       } else if ("String" in ind) {
         const field = extractPgString(ind);
-        if (field !== null && typeof cur === "object" && cur !== null) {
+        if (field !== null && isJsonContainer(cur)) {
           cur = (cur as Record<string, unknown>)[field] ?? null;
         } else {
           cur = null;
@@ -2093,7 +2096,7 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
     case "->": {
       if (l === JSON_NULL) return null;
       const obj = typeof l === "string" ? safeJsonParse(l) : l;
-      if (obj === null || typeof obj !== "object") return null;
+      if (!isJsonContainer(obj)) return null;
       if (Array.isArray(obj)) {
         const idx = toPlainNumber(r);
         if (!Number.isInteger(idx)) return null;
@@ -2131,12 +2134,7 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
         cur = JSON_NULL;
       }
       for (const seg of pathArr) {
-        if (
-          cur === null ||
-          cur === undefined ||
-          cur === JSON_NULL ||
-          typeof cur !== "object"
-        ) {
+        if (!isJsonContainer(cur)) {
           return null;
         }
         if (Array.isArray(cur)) {
@@ -2181,7 +2179,7 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
     case "?": {
       const obj = typeof l === "string" ? safeJsonParse(l) : l;
       if (Array.isArray(obj)) return obj.includes(String(r));
-      if (obj && typeof obj === "object") {
+      if (isJsonContainer(obj)) {
         return Object.prototype.hasOwnProperty.call(obj, String(r));
       }
       return false;
@@ -2228,7 +2226,7 @@ function safeJsonParse(raw: string): unknown {
 }
 
 function jsonContains(container: unknown, needle: unknown): boolean {
-  if (needle === null || typeof needle !== "object" || isSqlNumber(needle)) {
+  if (!isJsonContainer(needle)) {
     return canonicalValueKey(container) === canonicalValueKey(needle);
   }
   if (Array.isArray(needle)) {
@@ -2237,7 +2235,7 @@ function jsonContains(container: unknown, needle: unknown): boolean {
       container.some((cElem) => jsonContains(cElem, nElem))
     );
   }
-  if (!container || typeof container !== "object" || Array.isArray(container)) {
+  if (!isJsonContainer(container) || Array.isArray(container)) {
     return false;
   }
   const cRec = container as Record<string, unknown>;

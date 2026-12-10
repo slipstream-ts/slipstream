@@ -86,9 +86,13 @@ export type SqlTemporalKind = "date" | "timestamp" | "timestamptz";
 const MICROS_PER_SECOND = 1_000_000;
 const MICROS_PER_DAY_N = 86_400_000_000;
 const MICROS_PER_DAY = 86_400_000_000n;
-/** Stand-ins for `infinity` / `-infinity`, outside the range of every finite value. */
-export const TEMPORAL_POS_INFINITY = (1n << 62n) - 1n;
-export const TEMPORAL_NEG_INFINITY = -(1n << 62n);
+/**
+ * Stand-ins for `infinity` / `-infinity`, outside the range of every finite value: the last
+ * date Postgres takes (year 5874897) is about 1.9e20 microseconds from 1970, the last
+ * timestamp (year 294276) about 9.2e18. They still fit the 72-bit sort key of the store.
+ */
+export const TEMPORAL_POS_INFINITY = 1n << 70n;
+export const TEMPORAL_NEG_INFINITY = -(1n << 70n);
 
 /**
  * A `date`, `timestamp` or `timestamptz` value: microseconds since 1970-01-01 00:00 UTC (a date
@@ -355,6 +359,8 @@ function floatPower(a: number, b: number): number {
   return result;
 }
 
+const isInfinity = (v: number): boolean => v === Infinity || v === -Infinity;
+
 function floatArith(op: string, a: number, b: number, single: boolean): SqlFloat {
   let result: number;
   switch (op) {
@@ -362,24 +368,21 @@ function floatArith(op: string, a: number, b: number, single: boolean): SqlFloat
     case "-":
       result = op === "+" ? a + b : a - b;
       if (single) result = Math.fround(result);
-      if (!Number.isFinite(result) && Number.isFinite(a) && Number.isFinite(b)) {
-        fail("value out of range: overflow");
-      }
+      if (isInfinity(result) && !isInfinity(a) && !isInfinity(b)) fail("value out of range: overflow");
       break;
     case "*":
       result = a * b;
       if (single) result = Math.fround(result);
-      if (!Number.isFinite(result) && Number.isFinite(a) && Number.isFinite(b)) {
-        fail("value out of range: overflow");
-      }
+      if (isInfinity(result) && !isInfinity(a) && !isInfinity(b)) fail("value out of range: overflow");
       if (result === 0 && a !== 0 && b !== 0) fail("value out of range: underflow");
       break;
     case "/":
-      if (b === 0) fail("division by zero");
+      // NaN divided by zero is NaN, and anything divided by NaN is NaN: neither is an error.
+      if (b === 0 && !Number.isNaN(a)) fail("division by zero");
       result = a / b;
       if (single) result = Math.fround(result);
-      if (!Number.isFinite(result) && Number.isFinite(a)) fail("value out of range: overflow");
-      if (result === 0 && a !== 0 && Number.isFinite(b)) fail("value out of range: underflow");
+      if (isInfinity(result) && !isInfinity(a)) fail("value out of range: overflow");
+      if (result === 0 && a !== 0 && !isInfinity(b)) fail("value out of range: underflow");
       break;
     case "^":
       return new SqlFloat(floatPower(a, b));
@@ -770,6 +773,25 @@ export function sqlValueToJsonDocument(v: unknown): unknown {
     return out;
   }
   return v;
+}
+
+/**
+ * True for a JSON object or array. A number, a date or an interval is a scalar although the
+ * engine holds it in an object of its own: its fields are not keys of a document.
+ */
+export function isJsonContainer(v: unknown): v is Record<string, unknown> | unknown[] {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    v !== JSON_NULL &&
+    !(v instanceof PgNumeric) &&
+    !(v instanceof SqlFloat) &&
+    !(v instanceof SqlTimestamp) &&
+    !(v instanceof SqlInterval) &&
+    !(v instanceof SqlRowTuple) &&
+    !(v instanceof Date) &&
+    !(v instanceof Set)
+  );
 }
 
 /** What `->>` and `#>>` return for a JSON value: a string as it is, anything else as JSON text. */
