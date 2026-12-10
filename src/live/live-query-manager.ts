@@ -960,25 +960,6 @@ class BoundedSnapshotWalBuffer {
   }
 }
 
-function detectCompanionIvmSqlitePath(store: ShapeLogStore): string {
-  const maybeDb = (store as unknown as { db?: DatabaseSync }).db;
-  if (maybeDb && typeof maybeDb.prepare === "function") {
-    try {
-      const list = maybeDb.prepare("PRAGMA database_list").all() as Array<{
-        name?: string;
-        file?: string;
-      }>;
-      const mainFile = list.find((entry) => entry.name === "main")?.file;
-      if (mainFile && mainFile.length > 0 && mainFile !== ":memory:") {
-        return `${mainFile}.ivm`;
-      }
-    } catch {
-      // Fallback to `:memory:`
-    }
-  }
-  return ":memory:";
-}
-
 class LiveQuerySnapshotSupersededError extends Error {
   constructor() {
     super("Live query snapshot superseded by replication slot reset");
@@ -1095,8 +1076,7 @@ export class LiveQueryManager implements ResourceGuardQueryTarget {
         this.ivmStore = new SqliteIvmStateStore(maybeShared);
         this.ownsIvmStore = true;
       } else {
-        const resolvedPath = detectCompanionIvmSqlitePath(options.store);
-        this.ivmStore = new SqliteIvmStateStore(resolvedPath);
+        this.ivmStore = new SqliteIvmStateStore(":memory:");
         this.ownsIvmStore = true;
       }
     }

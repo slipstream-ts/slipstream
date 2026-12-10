@@ -1235,7 +1235,7 @@ export class SqliteIvmStateStore {
 
   public runInLazyBatch<T>(fn: () => T): T {
     if (this.sharedTx) {
-      return this.sharedTx.withWriteTx(fn);
+      return this.sharedTx.runInLazyWriteBatch(fn);
     }
     if (this.txDepth > 0 || this.lazyBatchDepth > 0) {
       return fn();

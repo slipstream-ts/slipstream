@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  SqliteShapeLogStore,
   startElectricServer,
   type RelationInfo,
   type RowData,
@@ -161,6 +162,58 @@ describe("Unified single-SQLite database (ShapeLogStore + SqliteIvmStateStore)",
 
       // Shape metadata must have been rolled back atomically!
       assert.equal(server.store.getShapeMeta("tx-rollback-handle"), null);
+    } finally {
+      await server.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps runInLazyBatch truly lazy on no-ops and atomically rolls back writes on error", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "ets-unified-lazy-"));
+    const dbPath = path.join(dir, "shapes.sqlite");
+    const { snapshotProvider } = makeProvider();
+
+    const server = await startElectricServer({
+      listenHttp: false,
+      sqlitePath: dbPath,
+      snapshotProvider,
+      diskCheckIntervalMs: 0,
+    });
+    try {
+      const ivmStore = server.liveQueryManager.getIvmStore();
+      assert.ok(server.store instanceof SqliteShapeLogStore);
+      const shared = server.store.getSharedSqliteHandle();
+
+      // 1. No-op lazy batch must NOT start a SQLite write transaction.
+      let inTxDuringNoop = true;
+      ivmStore.runInLazyBatch(() => {
+        inTxDuringNoop = shared.isInWriteTx();
+      });
+      assert.equal(inTxDuringNoop, false);
+      assert.equal(shared.isInWriteTx(), false);
+
+      // 2. First write inside lazy batch starts a transaction, and a subsequent error rolls back everything.
+      let inTxAfterWrite = false;
+      assert.throws(() => {
+        ivmStore.runInLazyBatch(() => {
+          server.store.initShape({
+            handle: "lazy-rollback-handle",
+            shapeKey: "public.lazy_rollback",
+            definition: { schema: "public", table: "todos", replica: "default" },
+            schema: { id: { type: "int4" } },
+            snapshotLsn: 1n,
+            latestOffset: "0_0",
+            minValidOffset: "-1",
+            createdAtMs: Date.now(),
+          });
+          inTxAfterWrite = shared.isInWriteTx();
+          throw new Error("simulated crash in lazy batch");
+        });
+      }, /simulated crash in lazy batch/);
+
+      assert.equal(inTxAfterWrite, true);
+      assert.equal(shared.isInWriteTx(), false);
+      assert.equal(server.store.getShapeMeta("lazy-rollback-handle"), null);
     } finally {
       await server.stop();
       rmSync(dir, { recursive: true, force: true });
