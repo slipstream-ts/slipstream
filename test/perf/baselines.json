@@ -38,6 +38,33 @@
     "tolerance": 1,
     "note": "server CPU for one new TLS connection (full handshake, ECDSA P-256 certificate) and one small request"
   },
+  "large_tx.unwanted.cpu_ms_per_1k_rows": {
+    "value": 3.26,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per 1,000 rows of a transaction that no shape wants"
+  },
+  "large_tx.unwanted.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while 300,000 rows that no shape wants pass through"
+  },
+  "large_tx.wanted.cpu_ms_per_1k_rows": {
+    "value": 17.5,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per 1,000 rows of one transaction, every row wanted by one shape and delivered to one client"
+  },
+  "large_tx.wanted.disk_bytes_per_row": {
+    "value": 1946,
+    "unit": "bytes",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "growth of the storage directory per row of about 170 bytes (log entry plus the write-ahead file)"
+  },
   "live.fanout.cpu_ms_per_1k_deliveries": {
     "value": 11.4,
     "unit": "ms",
