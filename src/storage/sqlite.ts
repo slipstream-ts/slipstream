@@ -13,6 +13,7 @@ import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
   fitIntoChunk,
 } from "../engine/log-chunker.ts";
+import { computeAdaptiveSqliteLimits } from "../engine/resource-guard.ts";
 import {
   compareNumericOffsets,
   compareOffsets,
@@ -162,8 +163,20 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.db = new DatabaseSync(filename);
-    const cacheKib = Math.round((options.cacheSizeMb ?? 64) * 1024);
-    const mmapBytes = Math.round((options.mmapSizeMb ?? 256) * 1024 * 1024);
+    const adaptiveLimits =
+      options.cacheSizeMb === undefined || options.mmapSizeMb === undefined
+        ? computeAdaptiveSqliteLimits()
+        : null;
+    const cacheKib = Math.max(
+      0,
+      Math.round((options.cacheSizeMb ?? adaptiveLimits!.cacheSizeMb) * 1024)
+    );
+    const mmapBytes = Math.max(
+      0,
+      Math.round(
+        (options.mmapSizeMb ?? adaptiveLimits!.mmapSizeMb) * 1024 * 1024
+      )
+    );
     const onDisk = filename !== ":memory:" && filename !== "";
     if (onDisk) {
       // One process owns the file at a time. In exclusive locking mode with WAL, the
@@ -178,7 +191,25 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         PRAGMA busy_timeout = ${Math.max(0, Math.floor(lockTimeoutMs))};
       `);
       try {
-        this.db.exec(`PRAGMA journal_mode = WAL;`);
+        // Must run BEFORE `journal_mode = WAL` (which initializes page 1 on a new DB) so
+        // `incremental_vacuum` can actually return freed pages back to the OS!
+        this.db.exec(`
+          PRAGMA auto_vacuum = INCREMENTAL;
+          PRAGMA journal_mode = WAL;
+          PRAGMA journal_size_limit = 67108864;
+        `);
+        // Existing DBs created with `auto_vacuum = NONE` (0) require a one-time `VACUUM`
+        // to switch page 1 to `INCREMENTAL` (2); subsequent restarts skip this immediately.
+        const avRow = this.db.prepare("PRAGMA auto_vacuum").get() as
+          | { auto_vacuum?: number }
+          | undefined;
+        if (avRow && Number(avRow.auto_vacuum) !== 2) {
+          try {
+            this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`);
+          } catch {
+            // Best-effort migration (e.g. if volume is already near full on boot)
+          }
+        }
       } catch (err) {
         this.db.close();
         const msg = err instanceof Error ? err.message : String(err);
@@ -1331,6 +1362,50 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   /**
+   * Non-blocking WAL checkpoint so long-running processes don't grow `shapes.sqlite-wal`
+   * unboundedly between restarts.
+   */
+  checkpointWal(
+    mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "PASSIVE"
+  ): void {
+    if (!this.db.isOpen) return;
+    try {
+      this.db.exec(`PRAGMA wal_checkpoint(${mode});`);
+    } catch {
+      // Best-effort checkpoint
+    }
+  }
+
+  /**
+   * Returns freed SQLite pages to the OS (`incremental_vacuum`) and checkpoints the WAL.
+   * Defaults to bounded `maxPages = 4096` (~16 MiB) + non-blocking `PASSIVE` checkpoint so
+   * the main event loop stays responsive under load.
+   */
+  reclaimDiskSpace(
+    options: {
+      maxPages?: number;
+      checkpointMode?: "PASSIVE" | "TRUNCATE";
+    } = {}
+  ): void {
+    if (!this.db.isOpen) return;
+    const maxPages =
+      options.maxPages !== undefined
+        ? Math.max(0, Math.floor(options.maxPages))
+        : 4096;
+    const checkpointMode = options.checkpointMode ?? "PASSIVE";
+    try {
+      if (maxPages > 0) {
+        this.db.exec(`PRAGMA incremental_vacuum(${maxPages});`);
+      } else {
+        this.db.exec(`PRAGMA incremental_vacuum;`);
+      }
+    } catch {
+      // Best-effort reclamation
+    }
+    this.checkpointWal(checkpointMode);
+  }
+
+  /**
    * Flushes the SQLite WAL into the main database file and closes it, so the next
    * process opens a clean file without replaying a large WAL.
    */
@@ -1338,7 +1413,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     if (!this.db.isOpen) return;
     try {
       this.db.exec(
-        `PRAGMA locking_mode = NORMAL; SELECT 1 FROM sqlite_schema LIMIT 1; PRAGMA wal_checkpoint(TRUNCATE);`
+        `PRAGMA incremental_vacuum; PRAGMA locking_mode = NORMAL; SELECT 1 FROM sqlite_schema LIMIT 1; PRAGMA wal_checkpoint(TRUNCATE);`
       );
     } catch {
       // Another connection may hold a read lock; SQLite checkpoints on next open.

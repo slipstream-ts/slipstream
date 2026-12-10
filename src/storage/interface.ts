@@ -148,5 +148,10 @@ export interface ShapeLogStore {
   compact(handle: string, options?: CompactionOptions): CompactionStats;
 
   deleteShape(handle: string): void;
+  checkpointWal?(mode?: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE"): void;
+  reclaimDiskSpace?(options?: {
+    maxPages?: number;
+    checkpointMode?: "PASSIVE" | "TRUNCATE";
+  }): void;
   close?(): void;
 }
