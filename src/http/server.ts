@@ -1174,6 +1174,14 @@ export async function startElectricServer(
 
         // 4. Stop accepting new TCP connections, let any newly accepted socket deliver its
         //    request and receive 503, then close idle sockets & HTTP/2 sessions cleanly.
+        //
+        //    Both closes run right after an event-loop poll phase (`afterPendingIo`). Run
+        //    straight from a timer they would miss whatever arrived since the last poll: a
+        //    connection still in the kernel accept queue, or the next request on a pooled
+        //    keep-alive socket that has reached the kernel but not this process. Closing then
+        //    makes the kernel answer with a TCP RST, so the client gets ECONNRESET instead of
+        //    `503 Retry-After: 1` + `Connection: close` (or a clean ECONNREFUSED).
+        await afterPendingIo();
         const closed = listenerServer.listening
           ? new Promise<void>((resolve) => listenerServer.close(() => resolve()))
           : Promise.resolve();
@@ -1183,6 +1191,7 @@ export async function startElectricServer(
             Math.min(drainDeadline, Date.now() + 50)
           );
         }
+        await afterPendingIo();
         closeIdleSockets?.();
         for (const session of activeH2Sessions) {
           if (!session.closed && !session.destroyed) {
@@ -1221,6 +1230,17 @@ export async function startElectricServer(
       return stopPromise;
     },
   };
+}
+
+/**
+ * Resolves only after the event loop has polled for I/O, so pending connections have been
+ * accepted and pending socket data read. A promise continuation that runs from a timer
+ * callback has not seen I/O that arrived since the previous poll. Node polls before the
+ * first `setImmediate` callback; Bun only between two, so wait for two.
+ */
+async function afterPendingIo(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
 }
 
 type HttpNodeRequest = http.IncomingMessage | http2.Http2ServerRequest;
