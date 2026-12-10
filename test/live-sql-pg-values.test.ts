@@ -478,6 +478,15 @@ const ANSWERED: string[] = [
     "floor('-2.5')", "sign('-2')", "power('2', '3')", "power('2', j)", "log('100')", "log10('1000')",
     "round('2.567', 2)", "trunc('2.567', 1)", "abs('-0.1') + a",
   ].map(value),
+  // NULLIF returns its first value in the type it was compared as, and the elements of an
+  // array have one type.
+  ...[
+    "nullif(i, 0.5) / 2", "nullif(i, f) / 2", "nullif(j, big) / 2", "nullif(a, r)", "nullif(big, 0.5) + 1",
+    "nullif(2147483647, 0.5) + i", "nullif('5', j)", "nullif('7', i) + 1", "nullif(i, NULL::numeric) / 2",
+    "nullif('2024-01-31', d)", "nullif(r, 0.5) / 3", "nullif(i, r) / 2",
+    "(ARRAY[i, a])[1] / 2", "(ARRAY[2147483647, 0.5])[1] + i", "(ARRAY[j, f, a])[3]", "ARRAY[big, f]::text",
+    "(ARRAY[i, NULL::numeric])[1] / 2", "(ARRAY[i, big])[1] / 2", "(ARRAY[j, 2.50])[1]::text", "i = ANY(ARRAY[7, 0.5])",
+  ].map(value),
   // A cast keeps its modifiers where the filter is also given to Postgres.
   ...[
     "a::numeric(8,0) = 3", "a::numeric(8,0) >= 1", "(a * j)::numeric(6,1) = 0.2", "s::varchar(3) = 'app'",

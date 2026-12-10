@@ -1167,7 +1167,21 @@ export function evalSqlExpr(
   }
 
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
-    return (node.A_ArrayExpr.elements ?? []).map((e) => evalSqlExpr(e, tuple, ctx));
+    const elementNodes = node.A_ArrayExpr.elements ?? [];
+    const elements = elementNodes.map((e) => evalSqlExpr(e, tuple, ctx));
+    // The elements of an array have one type: `ARRAY[1, 0.5]` is a numeric array.
+    let type = staticCommonType(elementNodes, ctx.layout);
+    if (type === undefined) {
+      // Not known before the row is read: the widest number among the values, if all are numbers.
+      type = "unknown";
+      for (const el of elements) {
+        if (el === null || el === undefined) continue;
+        const t = runtimeStaticType(el);
+        if (!isSqlNumber(el)) return elements;
+        if (type === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[type]!) type = t;
+      }
+    }
+    return isNumberStaticType(type) ? elements.map((el) => widenToStaticType(el, type)) : elements;
   }
 
   if ("A_Indirection" in node && node.A_Indirection) {
@@ -1214,7 +1228,7 @@ export function evalSqlExpr(
     const args = (node.NullIf as { args?: Node[] }).args ?? [];
     const a = evalSqlExpr(args[0], tuple, ctx);
     const b = evalSqlExpr(args[1], tuple, ctx);
-    return sqlCompareTriBool("=", a, b) === true ? null : a;
+    return sqlCompareTriBool("=", a, b) === true ? null : nullifResult(a, b, args[0], args[1], ctx.layout);
   }
 
   if ("SubLink" in node && node.SubLink) {
@@ -1774,10 +1788,13 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
   }
   const first = arg(0);
   switch (name) {
+    case "nullif": {
+      const second = arg(1);
+      return first !== undefined && second !== undefined ? nullifStaticType(first, second) : undefined;
+    }
     case "abs":
     case "min":
     case "max":
-    case "nullif":
       return first === "unknown" ? undefined : first;
     case "round":
     case "trunc":
@@ -1860,7 +1877,8 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
       }
     } else if (expr.kind === "AEXPR_NULLIF") {
       const l = expr.lexpr ? staticTypeOf(expr.lexpr, layout) : undefined;
-      result = l === "unknown" ? undefined : l;
+      const r = expr.rexpr ? staticTypeOf(expr.rexpr, layout) : undefined;
+      result = l !== undefined && r !== undefined ? nullifStaticType(l, r) : undefined;
     } else {
       // IN, BETWEEN, LIKE, IS DISTINCT FROM ... are conditions.
       result = "other";
@@ -1901,27 +1919,69 @@ export function staticNumberTypeName(node: Node, layout: RowLayout): string | un
  * divides as numerics also where `i` was taken.
  */
 function toBranchType(val: unknown, node: Node, layout: RowLayout): unknown {
+  return widenToStaticType(val, staticTypeOf(node, layout));
+}
+
+/** The number type a value has at run time ("unknown" for a string, which may be untyped). */
+function runtimeStaticType(val: unknown): StaticType {
+  if (typeof val === "string") return "unknown";
+  if (typeof val === "number") return Number.isInteger(val) ? "int4" : "float8";
+  if (typeof val === "bigint") return "int8";
+  if (val instanceof PgNumeric) return "numeric";
+  if (val instanceof SqlFloat) return val.single ? "float4" : "float8";
+  return "other";
+}
+
+/** Converts a number (or an untyped literal) to a number type that is wider than its own. */
+function widenToStaticType(val: unknown, type: StaticType | undefined): unknown {
   if (val === null || val === undefined) return val;
-  const type = staticTypeOf(node, layout);
   if (!isNumberStaticType(type)) return val;
   // An untyped literal is read as the common type.
   if (typeof val === "string") return castSqlScalar(val, type as string);
   if (!isSqlNumber(val)) return val;
-  const have =
-    typeof val === "number"
-      ? Number.isInteger(val)
-        ? NUMBER_TYPE_RANK.int4!
-        : NUMBER_TYPE_RANK.float8!
-      : typeof val === "bigint"
-        ? NUMBER_TYPE_RANK.int8!
-        : val instanceof PgNumeric
-          ? NUMBER_TYPE_RANK.numeric!
-          : val.single
-            ? NUMBER_TYPE_RANK.float4!
-            : NUMBER_TYPE_RANK.float8!;
   // Only ever widen: a value that is already of the common type, or wider than the engine
   // worked out, is left as it is.
+  const have = NUMBER_TYPE_RANK[runtimeStaticType(val)]!;
   return have < NUMBER_TYPE_RANK[type as string]! ? castSqlScalar(val, type as string) : val;
+}
+
+/**
+ * The type of `NULLIF(a, b)`: that of `a` as the `=` Postgres picks for the two takes it.
+ * Integers compare with integers and floats with floats as they are, but an integer next to
+ * a numeric is compared (and returned) as a numeric, and an integer or numeric next to a
+ * float as a double precision. An untyped `a` takes the type of `b`.
+ */
+function nullifStaticType(l: StaticType, r: StaticType): StaticType {
+  if (l === "unknown") return r === "unknown" ? "other" : r;
+  if (!isNumberStaticType(l) || !isNumberStaticType(r)) return l;
+  const isFloat = (t: StaticType) => t === "float4" || t === "float8";
+  if (isFloat(l)) return l;
+  if (isFloat(r)) return "float8";
+  return r === "numeric" ? "numeric" : l;
+}
+
+/** What `NULLIF(a, b)` returns when the two are not equal: `a`, in the type it was compared as. */
+function nullifResult(
+  a: unknown,
+  b: unknown,
+  lNode: Node | undefined,
+  rNode: Node | undefined,
+  layout: RowLayout
+): unknown {
+  if (a === null || a === undefined) return a;
+  let ls = lNode ? staticTypeOf(lNode, layout) : undefined;
+  let rs = rNode ? staticTypeOf(rNode, layout) : undefined;
+  // Without a known type, the values say what they are (a NULL says nothing).
+  if (ls === undefined) ls = runtimeStaticType(a);
+  if (rs === undefined) {
+    if (b === null || b === undefined) return a;
+    rs = runtimeStaticType(b);
+  }
+  const type = nullifStaticType(ls, rs);
+  if (isNumberStaticType(type)) return widenToStaticType(a, type);
+  // An untyped literal compared with a date, a timestamp, an interval or a boolean is one.
+  if (typeof a === "string" && ls === "unknown" && b !== null && b !== undefined) return coerceTextLike(a, b);
+  return a;
 }
 
 function evalAExpr(
@@ -1942,7 +2002,7 @@ function evalAExpr(
   if (kind === "AEXPR_NULLIF") {
     const l = evalSqlExpr(expr.lexpr, tuple, ctx);
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
-    return sqlCompareTriBool("=", l, r) === true ? null : l;
+    return sqlCompareTriBool("=", l, r) === true ? null : nullifResult(l, r, expr.lexpr, expr.rexpr, ctx.layout);
   }
 
   if (kind === "AEXPR_IN") {
@@ -2329,7 +2389,7 @@ function evalScalarFuncCall(
   if (fnName === "nullif") {
     const a = evalSqlExpr(rawArgs[0], tuple, ctx);
     const b = evalSqlExpr(rawArgs[1], tuple, ctx);
-    return sqlCompareTriBool("=", a, b) === true ? null : a;
+    return sqlCompareTriBool("=", a, b) === true ? null : nullifResult(a, b, rawArgs[0], rawArgs[1], ctx.layout);
   }
 
   const args = rawArgs.map((a) => evalSqlExpr(a, tuple, ctx));
