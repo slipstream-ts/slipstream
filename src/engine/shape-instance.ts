@@ -177,10 +177,6 @@ export class ShapeInstance {
     return this.invalidated;
   }
 
-  get hasActiveWaiters(): boolean {
-    return this.waiters.size > 0;
-  }
-
   get nextHandleAfterInvalidation(): string | null {
     return this.replacementHandle;
   }

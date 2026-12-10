@@ -43,7 +43,6 @@ import {
 } from "../where/subset.ts";
 import { ShapeValidationError, buildRowKey, computeShapeKey } from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
-import type { EvictionCandidate, ResourceGuardShapeTarget } from "./resource-guard.ts";
 import { ShapeInstance } from "./shape-instance.ts";
 import { compileSubqueryPlan } from "./subquery-tags.ts";
 
@@ -79,7 +78,7 @@ export interface ShapeManagerOptions {
   onShapeError?: (handle: string, error: Error) => void;
 }
 
-export class ShapeManager implements ResourceGuardShapeTarget {
+export class ShapeManager {
   private readonly store: ShapeLogStore;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
@@ -121,13 +120,6 @@ export class ShapeManager implements ResourceGuardShapeTarget {
   private readonly inFlightWalBuffers = new Set<CommittedTransaction[]>();
   /** Entry count of each shape right after its last auto-compaction. */
   private readonly compactedEntryCounts = new WeakMap<ShapeInstance, number>();
-  /** O(1) LRU access tracker (oldest handle first via Map insertion order). */
-  private readonly lastAccessByHandle = new Map<string, number>();
-  /** Tracks last compacted offset per shape so repeated pressure ticks skip unchanged logs. */
-  private readonly lastPressureCompactedOffset = new WeakMap<
-    ShapeInstance,
-    string
-  >();
 
   constructor(options: ShapeManagerOptions) {
     this.store = options.store;
@@ -362,7 +354,6 @@ export class ShapeManager implements ResourceGuardShapeTarget {
         }
         this.registerShapeRouting(bucket, instance);
         this.byHandle.set(handle, instance);
-        this.touchShapeAccess(handle);
         this.activeByShapeKey.set(meta.shapeKey, instance);
         restoredInstances.push(instance);
       } else {
@@ -875,27 +866,14 @@ export class ShapeManager implements ResourceGuardShapeTarget {
     };
   }
 
-  private touchShapeAccess(handle: string, nowMs = Date.now()): void {
-    this.lastAccessByHandle.delete(handle);
-    this.lastAccessByHandle.set(handle, nowMs);
-  }
-
   getShapeByHandle(handle: string): ShapeInstance | undefined {
-    const inst = this.byHandle.get(handle);
-    if (inst && !inst.isInvalidated) {
-      this.touchShapeAccess(handle);
-    }
-    return inst;
+    return this.byHandle.get(handle);
   }
 
   getActiveShapeByDefinition(def: ShapeDefinition): ShapeInstance | undefined {
     const key = computeShapeKey(def);
     const inst = this.activeByShapeKey.get(key);
-    if (inst && !inst.isInvalidated) {
-      this.touchShapeAccess(inst.handle);
-      return inst;
-    }
-    return undefined;
+    return inst && !inst.isInvalidated ? inst : undefined;
   }
 
   /**
@@ -953,7 +931,6 @@ export class ShapeManager implements ResourceGuardShapeTarget {
     const shapeKey = computeShapeKey(def);
     const existing = this.activeByShapeKey.get(shapeKey);
     if (existing && !existing.isInvalidated) {
-      this.touchShapeAccess(existing.handle);
       return existing;
     }
 
@@ -965,9 +942,7 @@ export class ShapeManager implements ResourceGuardShapeTarget {
     const creationPromise = this.createShapeAcrossResets(shapeKey, def);
     this.inFlightByShapeKey.set(shapeKey, creationPromise);
     try {
-      const created = await creationPromise;
-      this.touchShapeAccess(created.handle);
-      return created;
+      return await creationPromise;
     } finally {
       this.inFlightByShapeKey.delete(shapeKey);
     }
@@ -1705,128 +1680,8 @@ export class ShapeManager implements ResourceGuardShapeTarget {
 
     this.invalidateShapeInstance(instance, null);
     this.byHandle.delete(instance.handle);
-    this.lastAccessByHandle.delete(instance.handle);
     this.store.deleteShape(instance.handle);
     return true;
-  }
-
-  private hasActiveDependentChildren(handle: string): boolean {
-    const deps = this.dependentChildren.get(handle);
-    if (!deps || deps.size === 0) return false;
-    for (const child of Array.from(deps)) {
-      if (child.isInvalidated) {
-        deps.delete(child);
-      }
-    }
-    if (deps.size === 0) {
-      this.dependentChildren.delete(handle);
-      return false;
-    }
-    return true;
-  }
-
-  evictShapeByHandle(handle: string): boolean {
-    const inst = this.byHandle.get(handle);
-    if (!inst || inst.isInvalidated) return false;
-    if (this.hasActiveDependentChildren(handle)) return false;
-    return this.deleteShape({ handle });
-  }
-
-  listEvictionCandidates(options?: { idleOnly?: boolean }): EvictionCandidate[] {
-    const idleOnly = options?.idleOnly ?? false;
-    const out: EvictionCandidate[] = [];
-    // Ensure every active shape has an LRU timestamp (including rehydrated shapes,
-    // which start their idle grace period at boot/rehydration rather than epoch 0).
-    const nowMs = Date.now();
-    for (const [handle, inst] of this.byHandle) {
-      if (!inst.isInvalidated && !this.lastAccessByHandle.has(handle)) {
-        this.lastAccessByHandle.set(handle, nowMs);
-      }
-    }
-    for (const [handle, lastAccessedAtMs] of this.lastAccessByHandle) {
-      const inst = this.byHandle.get(handle);
-      if (!inst || inst.isInvalidated) {
-        this.lastAccessByHandle.delete(handle);
-        continue;
-      }
-      if (this.hasActiveDependentChildren(handle)) continue;
-      if (idleOnly && inst.hasActiveWaiters) continue;
-      out.push({
-        kind: "shape",
-        handle,
-        lastAccessedAtMs,
-        hasActiveWaiters: inst.hasActiveWaiters,
-      });
-    }
-    return out;
-  }
-
-  evictStaleShapes(options: {
-    ttlMs?: number;
-    maxShapes?: number;
-    nowMs?: number;
-  }): number {
-    const nowMs = options.nowMs ?? Date.now();
-    let evicted = 0;
-
-    if (options.ttlMs !== undefined && options.ttlMs >= 0) {
-      const candidates = this.listEvictionCandidates({ idleOnly: true });
-      for (const c of candidates) {
-        if (nowMs - c.lastAccessedAtMs >= options.ttlMs) {
-          if (this.evictShapeByHandle(c.handle)) {
-            evicted++;
-          }
-        }
-      }
-    }
-
-    if (options.maxShapes !== undefined && options.maxShapes >= 0) {
-      let activeCount = this.activeByShapeKey.size;
-      if (activeCount > options.maxShapes) {
-        const candidates = this.listEvictionCandidates({ idleOnly: false });
-        candidates.sort((a, b) => {
-          if (a.hasActiveWaiters !== b.hasActiveWaiters) {
-            return a.hasActiveWaiters ? 1 : -1;
-          }
-          return a.lastAccessedAtMs - b.lastAccessedAtMs;
-        });
-        for (const c of candidates) {
-          if (activeCount <= options.maxShapes) break;
-          if (this.evictShapeByHandle(c.handle)) {
-            activeCount--;
-            evicted++;
-          }
-        }
-      }
-    }
-
-    return evicted;
-  }
-
-  compactAllShapes(
-    options?: CompactionOptions & { maxCount?: number }
-  ): number {
-    const maxCount = options?.maxCount ?? 8;
-    let processed = 0;
-    let compacted = 0;
-    for (const shape of Array.from(this.activeByShapeKey.values())) {
-      if (processed >= maxCount) break;
-      if (!shape.isInvalidated && !shape.subqueryPlan) {
-        const curOff = shape.currentOffset;
-        if (this.lastPressureCompactedOffset.get(shape) === curOff) {
-          continue;
-        }
-        processed++;
-        try {
-          const stats = shape.compact(options);
-          this.lastPressureCompactedOffset.set(shape, shape.currentOffset);
-          if (stats.removedEntries > 0) compacted++;
-        } catch (err) {
-          this.isolateShapeError(shape, err);
-        }
-      }
-    }
-    return compacted;
   }
 
   /**

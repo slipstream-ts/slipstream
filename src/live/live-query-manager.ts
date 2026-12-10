@@ -26,10 +26,6 @@ import type {
   PublicationManager,
   PublishedRelation,
 } from "../pg/publication-manager.ts";
-import type {
-  EvictionCandidate,
-  ResourceGuardQueryTarget,
-} from "../engine/resource-guard.ts";
 import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import type {
   CompactionOptions,
@@ -966,7 +962,7 @@ class LiveQuerySnapshotSupersededError extends Error {
   }
 }
 
-export class LiveQueryManager implements ResourceGuardQueryTarget {
+export class LiveQueryManager {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
   private readonly ownsIvmStore: boolean;
@@ -990,11 +986,6 @@ export class LiveQueryManager implements ResourceGuardQueryTarget {
 
   private readonly byHandle = new Map<string, LiveQueryInstance>();
   private readonly byQueryKey = new Map<string, LiveQueryInstance>();
-  /** Tracks last compacted offset per query so repeated pressure ticks skip unchanged logs. */
-  private readonly lastPressureCompactedOffset = new WeakMap<
-    LiveQueryInstance,
-    string
-  >();
   private readonly pushdownsByHandle = new Map<
     string,
     ReadonlyMap<string, TablePushdownPredicate>
@@ -1161,21 +1152,6 @@ export class LiveQueryManager implements ResourceGuardQueryTarget {
 
   public getIvmStore(): SqliteIvmStateStore {
     return this.ivmStore;
-  }
-
-  public getQueryByHandle(handle: string): LiveQueryInstance | undefined {
-    const inst = this.byHandle.get(handle);
-    return inst && !inst.isInvalidated() ? inst : undefined;
-  }
-
-  public hasActiveQuery(
-    sql: string,
-    params: readonly unknown[] = [],
-    defaultSchema = "public"
-  ): boolean {
-    const queryKey = computeLiveQueryKey(sql, params, defaultSchema);
-    const existing = this.byQueryKey.get(queryKey);
-    return Boolean(existing && !existing.isInvalidated());
   }
 
   public getPushdownPredicates(
@@ -1476,64 +1452,6 @@ export class LiveQueryManager implements ResourceGuardQueryTarget {
       }
     }
     return totalRemoved;
-  }
-
-  public compactAllQueries(
-    options?: CompactionOptions & { maxCount?: number }
-  ): number {
-    const maxCount = options?.maxCount ?? 8;
-    let processed = 0;
-    let compacted = 0;
-    for (const inst of this.byHandle.values()) {
-      if (processed >= maxCount) break;
-      if (inst.isInvalidated()) continue;
-      const curOff = inst.getLatestOffset();
-      if (this.lastPressureCompactedOffset.get(inst) === curOff) {
-        continue;
-      }
-      processed++;
-      try {
-        const stats = inst.compact(options);
-        this.lastPressureCompactedOffset.set(inst, inst.getLatestOffset());
-        if (stats.removedEntries > 0) compacted++;
-      } catch (err) {
-        this.isolateQueryError(
-          inst,
-          err instanceof Error ? err : new Error(String(err))
-        );
-      }
-    }
-    return compacted;
-  }
-
-  public listEvictionCandidates(options?: {
-    idleOnly?: boolean;
-  }): EvictionCandidate[] {
-    const idleOnly = options?.idleOnly ?? false;
-    const out: EvictionCandidate[] = [];
-    for (const inst of this.byHandle.values()) {
-      if (inst.isInvalidated() || this.inflightWakes.has(inst.handle)) {
-        continue;
-      }
-      const busy = inst.hasActiveConsumers();
-      if (idleOnly && busy) continue;
-      out.push({
-        kind: "query",
-        handle: inst.handle,
-        lastAccessedAtMs: inst.getLastAccessedAtMs(),
-        hasActiveWaiters: busy,
-      });
-    }
-    return out;
-  }
-
-  public evictQueryByHandle(handle: string): boolean {
-    const inst = this.byHandle.get(handle);
-    if (!inst || inst.isInvalidated() || this.inflightWakes.has(handle)) {
-      return false;
-    }
-    this.hardEvictInstance(inst);
-    return true;
   }
 
   /**

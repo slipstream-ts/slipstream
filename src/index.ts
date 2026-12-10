@@ -22,7 +22,6 @@ export * from "./engine/key.ts";
 export * from "./engine/log-chunker.ts";
 export * from "./engine/partitions.ts";
 export * from "./engine/subquery-tags.ts";
-export * from "./engine/resource-guard.ts";
 export * from "./engine/shape-instance.ts";
 export * from "./engine/shape-manager.ts";
 export * from "./http/headers.ts";
