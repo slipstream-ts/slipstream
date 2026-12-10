@@ -255,6 +255,11 @@ export interface TargetOptions {
    */
   storageDirMode?: number;
   /**
+   * Where the server keeps its data, for example a directory on a small volume the test
+   * mounted. Created if missing, removed by `stop()`. Default: a new temporary directory.
+   */
+  storageDir?: string;
+  /**
    * The environment makes the server listen with TLS (ELECTRIC_TLS_CERT and
    * ELECTRIC_TLS_KEY, or ELECTRIC_HTTPS): ask for its health over TLS.
    */
@@ -336,7 +341,9 @@ export class TargetServer {
 
   static async start(opts: TargetOptions): Promise<TargetServer> {
     const port = opts.resume?.port ?? (await freePort());
-    const storageDir = opts.resume?.storageDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
+    const storageDir =
+      opts.resume?.storageDir ?? opts.storageDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
+    if (opts.storageDir && !opts.resume) fs.mkdirSync(storageDir, { recursive: true, mode: 0o700 });
     if (opts.storageDirMode !== undefined && !opts.resume) fs.chmodSync(storageDir, opts.storageDirMode);
     const streamId = opts.resume?.streamId ?? opts.streamId ?? `sec_${uniqueTag()}`;
     // Start from a clean environment so that the developer's own ELECTRIC_* settings
