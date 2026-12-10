@@ -136,3 +136,38 @@ function simpleLower(s: string, lang: string | undefined): string {
   // leaves the rest to toLowerCase.
   return s.replace(/\u0130/g, "i").replace(/\u03a3/g, "\u03c3").toLowerCase();
 }
+
+// ---------------------------------------------------------------------------------------------
+// initcap()
+
+/**
+ * What glibc's iswalnum() accepts in a UTF-8 locale: Unicode's Alphabetic and decimal digits,
+ * except the combining Latin small letters (checked against Postgres 16 for every code point).
+ */
+const LIBC_ALNUM = /[\p{Alphabetic}\p{Nd}]/u;
+const LIBC_NOT_ALNUM = /[ͣ-ͯᷓ-ᷦ]/;
+const ASCII_ALNUM = /[A-Za-z0-9]/;
+
+/**
+ * initcap() the way Postgres runs it under "ascii" and "simple" rules: each character is
+ * uppercased when the character before it is not a letter or digit, and lowercased when it is
+ * (Postgres' own loop over towupper/towlower/iswalnum; under a "C" ctype only ASCII letters and
+ * digits count). Checked against Postgres 16 for every code point.
+ *
+ * Under "full" rules Postgres hands the text to ICU's u_strToTitle, whose word boundaries
+ * depend on the ICU version, so this returns undefined: the caller refuses the expression.
+ */
+export function pgInitcap(s: string, collation: PgCollationInfo | undefined): string | undefined {
+  const rules = caseRulesOf(collation);
+  if (rules === "full") return undefined;
+  const alnum = (ch: string) =>
+    rules === "ascii" ? ASCII_ALNUM.test(ch) : LIBC_ALNUM.test(ch) && !LIBC_NOT_ALNUM.test(ch);
+  let out = "";
+  let wasAlnum = false;
+  for (const ch of s) {
+    const mapped = wasAlnum ? pgLower(ch, collation) : pgUpper(ch, collation);
+    out += mapped;
+    wasAlnum = alnum(mapped);
+  }
+  return out;
+}

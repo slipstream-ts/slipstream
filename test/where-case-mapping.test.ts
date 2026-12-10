@@ -12,6 +12,7 @@ import { after, before, describe, it } from "node:test";
 import {
   MULTI_CHAR_UPPER,
   caseLanguageOf,
+  pgInitcap,
   caseRulesOf,
   pgLower,
   pgUpper,
@@ -101,6 +102,17 @@ describe("case mapping rules", () => {
     assert.equal(pgLower("ISTANBUL", ICU_TR), "ıstanbul");
     assert.equal(pgLower("İ", ICU_TR), "i");
     assert.equal(pgUpper("istanbul", LIBC), "ISTANBUL");
+  });
+
+  it("capitalizes words the way Postgres' initcap() does under libc and C, and declines ICU", () => {
+    // Accented letters and digits continue a word; ² and combining Latin letters do not.
+    assert.equal(pgInitcap("éa ça_va o'neil", LIBC), "Éa Ça_Va O'Neil");
+    assert.equal(pgInitcap("x²y straße ǆ", LIBC), "X²Y Straße Ǆ");
+    assert.equal(pgInitcap("a\u0363b", LIBC), "A\u0363B");
+    assert.equal(pgInitcap("istanbul", LIBC_TR), "İstanbul");
+    // Under a "C" ctype only ASCII letters and digits continue a word.
+    assert.equal(pgInitcap("éa ça_va", ASCII), "éA çA_Va");
+    assert.equal(pgInitcap("word", ICU), undefined);
   });
 
   it("reads the rules from the catalog", () => {

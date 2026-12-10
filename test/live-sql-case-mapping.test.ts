@@ -1,0 +1,235 @@
+/**
+ * Live SQL (`/v1/query`) maps case the way the database does (issue #119): upper(), lower(),
+ * initcap(), ILIKE, and LIKE's `_` on characters beyond ASCII.
+ *
+ * For each database locale, every query is answered by the live query and by Postgres itself,
+ * first from the initial rows and again after the same texts arrive through replication. A
+ * query the engine can't answer the way Postgres does must be refused with a 400.
+ */
+
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { PostgresWireClient, startElectricServer, type RunningElectricServer } from "../src/index.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
+
+const pgAvailable = await probeLivePostgres();
+
+const TEXTS = [
+  "straße", "STRASSE", "😀 emoji", "İstanbul", "istanbul", "ISTANBUL", "ıstanbul", "ﬁ", "FI", "école", "école",
+  "ÉCOLE", "ΣΊΣΥΦΟΣ", "σίσυφος", "ǆ", "ǅ", "ŉ", "A😀B", "日本語", "ｆｕｌｌ", "ǰ", "ß", "o'neil mc-donald", "éa ça_va",
+  "K", "ᾳ", "x²y", "aͣb",
+];
+
+const quoted = (text: string): string => `'${text.replaceAll("'", "''")}'`;
+const value = (expr: string) => `SELECT id, ${expr} AS v FROM t`;
+const filter = (where: string) => `SELECT id, s FROM t WHERE ${where}`;
+
+const CASE_MAPPING = [
+  value("upper(s)"),
+  value("lower(s)"),
+  value("upper(lower(s))"),
+  value("upper(s) = lower(s)"),
+  value("upper(c)"),
+  value(`lower(s COLLATE "C")`),
+  value("upper(s || '!')"),
+  value("s ILIKE 'istanbul'"),
+  value("s ILIKE 'σίσυφος'"),
+  value("s ILIKE '_stanbul'"),
+  value("s ILIKE 'k'"),
+  value("s NOT ILIKE '%ß%'"),
+  value("c ILIKE 'İSTANBUL'"),
+  value("s LIKE '_ emoji'"),
+  value("s LIKE 'A_B'"),
+  value("s LIKE '___'"),
+  value("s ~~* 'ISTANBUL'"),
+  value("s ILIKE ANY (ARRAY['istanbul', 'ß'])"),
+  filter("upper(s) = 'STRASSE'"),
+  filter("upper(s) = 'STRAßE'"),
+  filter("lower(s) = 'istanbul'"),
+  filter("lower(s) = 'σίσυφοσ'"),
+  filter("s ILIKE 'İSTANBUL'"),
+  filter("s LIKE '_ emoji'"),
+];
+const INITCAP = [value("initcap(s)"), value("initcap(c)"), value(`initcap(s COLLATE "C")`)];
+
+interface Suite {
+  databaseOptions: string;
+  answered: string[];
+  refused: Array<[sql: string, message: RegExp]>;
+}
+
+const SUITES: Record<string, Suite> = {
+  "a libc C.UTF-8 database (one character to one)": {
+    databaseOptions: `ENCODING 'UTF8' LOCALE 'C.UTF-8'`,
+    answered: [...CASE_MAPPING, ...INITCAP],
+    refused: [],
+  },
+  "a C database (ASCII only)": {
+    databaseOptions: `ENCODING 'UTF8' LOCALE 'C'`,
+    answered: [...CASE_MAPPING, ...INITCAP],
+    refused: [],
+  },
+  "an ICU en-US database (full Unicode rules)": {
+    databaseOptions: `ENCODING 'UTF8' LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'`,
+    // initcap() of a "C" column or under COLLATE "C" does not use ICU.
+    answered: [...CASE_MAPPING, INITCAP[1]!, INITCAP[2]!],
+    refused: [[INITCAP[0]!, /initcap\(\) under collation .{1,3}en-US/]],
+  },
+};
+
+const canonicalRow = (row: Record<string, unknown>) =>
+  Object.keys(row)
+    .sort()
+    .map((k) => {
+      const v = row[k];
+      const text = v === null || v === undefined ? "null" : String(v);
+      return `${k}=${text === "true" ? "t" : text === "false" ? "f" : text}`;
+    })
+    .join("|");
+
+interface LiveAnswer {
+  status: number;
+  body: string;
+  handle: string;
+  offset: string;
+  rows: Map<string, Record<string, unknown>>;
+}
+
+async function pull(baseUrl: string, sql: string, answer: LiveAnswer): Promise<void> {
+  for (let i = 0; i < 50; i++) {
+    const params = new URLSearchParams({ sql, offset: answer.offset });
+    if (answer.handle) params.set("handle", answer.handle);
+    const res = await fetch(`${baseUrl}/v1/query?${params}`);
+    answer.status = res.status;
+    answer.body = await res.text();
+    if (res.status !== 200) return;
+    answer.handle = res.headers.get("electric-handle") ?? answer.handle;
+    answer.offset = res.headers.get("electric-offset") ?? answer.offset;
+    for (const message of JSON.parse(answer.body) as Array<{
+      key?: string;
+      value?: Record<string, unknown>;
+      headers?: { operation?: string };
+    }>) {
+      const operation = message.headers?.operation;
+      if (!operation || message.key === undefined) continue;
+      if (operation === "delete") answer.rows.delete(message.key);
+      else answer.rows.set(message.key, { ...(answer.rows.get(message.key) ?? {}), ...message.value });
+    }
+    if (res.headers.has("electric-up-to-date")) return;
+  }
+}
+
+for (const [title, suite] of Object.entries(SUITES)) {
+  describe(`live SQL maps case as Postgres does in ${title}`, { skip: !pgAvailable }, () => {
+    const tag = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+    const database = `ets_lcm_${tag}`;
+    let owner: PostgresWireClient | undefined;
+    let admin: PostgresWireClient | undefined;
+    let electric: RunningElectricServer | undefined;
+    let unavailable: string | undefined;
+    const answers = new Map<string, LiveAnswer>();
+    const problems = new Map<string, string[]>();
+
+    const truth = async (sql: string) =>
+      ((await admin!.query(sql))[0]?.rows ?? []).map((r) => canonicalRow(r as Record<string, unknown>)).sort();
+    const live = (sql: string) => [...answers.get(sql)!.rows.values()].map(canonicalRow).sort();
+
+    async function pullAll(sqls: string[]): Promise<void> {
+      for (let i = 0; i < sqls.length; i += 12) {
+        await Promise.all(sqls.slice(i, i + 12).map((sql) => pull(electric!.url, sql, answers.get(sql)!)));
+      }
+    }
+
+    async function compare(phase: string, sqls: string[]): Promise<string[]> {
+      const differing: string[] = [];
+      for (const sql of sqls) {
+        if (answers.get(sql)!.status !== 200) continue;
+        const want = await truth(sql);
+        const got = live(sql);
+        const missing = want.filter((r) => !got.includes(r));
+        const extra = got.filter((r) => !want.includes(r));
+        if (missing.length || extra.length) {
+          differing.push(sql);
+          problems.set(`${phase}\n${sql}`, [`Postgres only: ${missing.join("  ")}`, `live only:     ${extra.join("  ")}`]);
+        } else {
+          problems.delete(`${phase}\n${sql}`);
+        }
+      }
+      return differing;
+    }
+
+    before(async () => {
+      owner = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await owner.connect();
+      try {
+        await owner.query(`CREATE DATABASE "${database}" TEMPLATE template0 ${suite.databaseOptions}`);
+      } catch (err) {
+        // A server without ICU or without the C.UTF-8 locale has no such database to compare with.
+        unavailable = `this server can't create the database: ${String(err).slice(0, 200)}`;
+        return;
+      }
+      const url = new URL(LIVE_PG_URL);
+      url.pathname = `/${database}`;
+      admin = PostgresWireClient.fromUrl(url.toString(), false);
+      await admin.connect();
+      await admin.query(`CREATE TABLE t (id int PRIMARY KEY, s text, c text COLLATE "C")`);
+      await admin.query(`INSERT INTO t VALUES ${TEXTS.map((text, k) => `(${k}, ${quoted(text)}, ${quoted(text)})`).join(", ")}`);
+
+      electric = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: url.toString(),
+        slotName: `ets_lcm_slot_${tag}`,
+        publicationName: `ets_lcm_pub_${tag}`,
+        livePollTimeoutMs: 300,
+      });
+
+      const all = [...suite.answered, ...suite.refused.map(([sql]) => sql)];
+      for (const sql of all) answers.set(sql, { status: 0, body: "", handle: "", offset: "-1", rows: new Map() });
+      await pullAll(all);
+      for (const sql of suite.answered) {
+        const answer = answers.get(sql)!;
+        if (answer.status !== 200) problems.set(sql, [`first answer: ${answer.status} ${answer.body.slice(0, 200)}`]);
+      }
+      await compare("first answer", suite.answered);
+
+      // The same texts as new rows, and every old row takes its neighbour's text: each text now
+      // reaches each query through replication, as an insert and as an update.
+      await admin.query(
+        `BEGIN; INSERT INTO t VALUES ${TEXTS.map((text, k) => `(${1000 + k}, ${quoted(text)}, ${quoted(text)})`).join(", ")}; ` +
+          TEXTS.map((_, k) => {
+            const next = quoted(TEXTS[(k + 1) % TEXTS.length]!);
+            return `UPDATE t SET s = ${next}, c = ${next} WHERE id = ${k};`;
+          }).join(" ") +
+          " COMMIT;"
+      );
+      let differing = suite.answered.filter((sql) => answers.get(sql)!.status === 200);
+      for (const deadline = Date.now() + 20_000; differing.length > 0 && Date.now() < deadline; ) {
+        await new Promise((r) => setTimeout(r, 150));
+        await pullAll(differing);
+        differing = await compare("after changes", differing);
+      }
+    });
+
+    after(async () => {
+      await electric?.stop().catch(() => {});
+      await admin?.close().catch(() => {});
+      await owner?.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`).catch(() => {});
+      await owner?.close().catch(() => {});
+    });
+
+    it(`answers ${suite.answered.length} queries exactly as Postgres does, before and after changes`, (t) => {
+      if (unavailable) return t.skip(unavailable);
+      const report = [...problems].map(([sql, lines]) => `${sql}\n    ${lines.join("\n    ")}`);
+      assert.deepEqual(report, [], `${report.length} queries differ from Postgres`);
+    });
+
+    it(`refuses ${suite.refused.length} queries it can't answer as Postgres would with a 400`, (t) => {
+      if (unavailable) return t.skip(unavailable);
+      const wrong = suite.refused
+        .filter(([sql, message]) => answers.get(sql)!.status !== 400 || !message.test(answers.get(sql)!.body))
+        .map(([sql]) => `${sql}\n    ${answers.get(sql)!.status} ${answers.get(sql)!.body.slice(0, 200)}`);
+      assert.deepEqual(wrong, []);
+    });
+  });
+}

@@ -16,6 +16,8 @@ import { pgArrayParser } from "../pg/oids.ts";
 import { JSON_NULL } from "../pg/oids.ts";
 import type { PgCollationInfo } from "../types.ts";
 import { compareCodePoints } from "../where/numeric.ts";
+import { pgInitcap, pgLower, pgUpper } from "../where/case-mapping.ts";
+import { matchSqlLike } from "../where/evaluator.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -1202,8 +1204,8 @@ function describeNodeKind(node: Node): string {
 // collation that Postgres would use is known and is not one of those, the query is refused.
 
 type CollationDerivation =
-  /** An explicit COLLATE with a code-point collation. */
-  | { kind: "explicit" }
+  /** An explicit COLLATE with a code-point collation (or "default"), by its lowercase name. */
+  | { kind: "explicit"; name?: string }
   /** A type whose text form does not order like its values (an enum, inet, ...). */
   | { kind: "refused"; typeName: string }
   /** A text column with this collation. */
@@ -1302,7 +1304,7 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
   if (cached && cached.layout === layout) return cached.result;
   let result: CollationDerivation;
   if ("CollateClause" in node && node.CollateClause) {
-    result = { kind: "explicit" };
+    result = { kind: "explicit", name: collationName(node.CollateClause).toLowerCase() };
   } else if (("A_Const" in node && node.A_Const) || ("ParamRef" in node && node.ParamRef)) {
     result = { kind: "none" };
   } else if ("ColumnRef" in node && node.ColumnRef) {
@@ -1353,6 +1355,30 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
   }
   collationDerivationCache.set(node, { layout, result });
   return result;
+}
+
+/** What a COLLATE "C" / "POSIX" / "ucs_basic" maps case by: ASCII letters only. */
+const ASCII_CASE_COLLATION: PgCollationInfo = {
+  name: "C",
+  byteOrder: true,
+  asciiCase: true,
+  caseRules: "ascii",
+  deterministic: true,
+};
+
+/**
+ * The collation whose case rules lower(), upper(), initcap() and ILIKE of `nodes` follow: a
+ * text column's, an explicit COLLATE, else the database default (computed text, constants).
+ * Undefined when nothing is known (a constant query or a test double): libc rules then.
+ */
+function caseCollationFor(
+  ctx: EvalContext,
+  nodes: readonly (Node | undefined)[]
+): PgCollationInfo | undefined {
+  const derived = combineDerivations(nodes.map((n) => deriveCollation(n, ctx.layout)));
+  if (derived.kind === "implicit") return derived.collation;
+  if (derived.kind === "explicit" && derived.name !== "default") return ASCII_CASE_COLLATION;
+  return ctx.textOrder?.databaseDefault;
 }
 
 function refuseTextOrder(collation: PgCollationInfo, what: string): never {
@@ -1496,7 +1522,7 @@ export function evalSubLinkResult(
     }
     const cmp = op
       ? sqlCompareTriBool(op, lhs, rhs)
-      : evalBinaryOperator(rawOp, lhs, rhs);
+      : evalBinaryOperator(rawOp, lhs, rhs, false, likeCollation(rawOp, ctx, [subLink.testexpr]));
     const tri = cmp === null || cmp === undefined ? null : coerceToBool(cmp);
     if (!isAll) {
       if (tri === true) return true;
@@ -1906,7 +1932,12 @@ function evalAExpr(
     }
     const caseInsensitive = kind === "AEXPR_ILIKE" || opName.endsWith("*");
     const negated = opName.startsWith("!");
-    const matched = evalSqlLike(sqlValueToText(l), sqlValueToText(r), caseInsensitive);
+    const matched = matchSqlLike(
+      sqlValueToText(l),
+      sqlValueToText(r),
+      caseInsensitive,
+      caseInsensitive ? caseCollationFor(ctx, [expr.lexpr, expr.rexpr]) : undefined
+    );
     return negated ? !matched : matched;
   }
 
@@ -1929,7 +1960,7 @@ function evalAExpr(
       }
       const res = cmpOp
         ? sqlCompareTriBool(cmpOp, lhs, elem)
-        : evalBinaryOperator(opName, lhs, elem);
+        : evalBinaryOperator(opName, lhs, elem, false, likeCollation(opName, ctx, [expr.lexpr, expr.rexpr]));
       const tri = res === null || res === undefined ? null : coerceToBool(res);
       if (!isAll) {
         if (tri === true) return true;
@@ -1961,11 +1992,27 @@ function evalAExpr(
     typeof l === "number" &&
       typeof r === "number" &&
       isStaticInt2(expr.lexpr, ctx.layout) &&
-      isStaticInt2(expr.rexpr, ctx.layout)
+      isStaticInt2(expr.rexpr, ctx.layout),
+    likeCollation(opName, ctx, [expr.lexpr, expr.rexpr])
   );
 }
 
-function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): unknown {
+/** For `~~*` / `!~~*` (ILIKE), the collation whose case rules apply. */
+function likeCollation(
+  op: string,
+  ctx: EvalContext,
+  nodes: readonly (Node | undefined)[]
+): PgCollationInfo | undefined {
+  return op === "~~*" || op === "!~~*" ? caseCollationFor(ctx, nodes) : undefined;
+}
+
+function evalBinaryOperator(
+  op: string,
+  l: unknown,
+  r: unknown,
+  int2 = false,
+  collation?: PgCollationInfo
+): unknown {
   const cmpOp = normalizeComparisonOp(op);
   if (cmpOp) {
     return sqlCompareTriBool(cmpOp, l, r);
@@ -1995,14 +2042,15 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
     case ">>":
       return sqlArith(op, l, r, int2);
 
+    // LIKE matches code points (`_` is one emoji); ILIKE matches lower() of both sides.
     case "~~":
-      return evalSqlLike(sqlValueToText(l), sqlValueToText(r), false);
+      return matchSqlLike(sqlValueToText(l), sqlValueToText(r), false);
     case "!~~":
-      return !evalSqlLike(sqlValueToText(l), sqlValueToText(r), false);
+      return !matchSqlLike(sqlValueToText(l), sqlValueToText(r), false);
     case "~~*":
-      return evalSqlLike(sqlValueToText(l), sqlValueToText(r), true);
+      return matchSqlLike(sqlValueToText(l), sqlValueToText(r), true, collation);
     case "!~~*":
-      return !evalSqlLike(sqlValueToText(l), sqlValueToText(r), true);
+      return !matchSqlLike(sqlValueToText(l), sqlValueToText(r), true, collation);
 
     case "~":
       return new RegExp(String(r)).test(String(l));
@@ -2117,34 +2165,6 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
   }
 }
 
-function evalSqlLike(
-  str: string,
-  pattern: string,
-  caseInsensitive: boolean,
-  escapeChar = "\\"
-): boolean {
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (escapeChar && ch === escapeChar && i + 1 < pattern.length) {
-      i++;
-      regexStr += escapeRegExpChar(pattern[i]!);
-    } else if (ch === "%") {
-      regexStr += "[\\s\\S]*";
-    } else if (ch === "_") {
-      regexStr += "[\\s\\S]";
-    } else {
-      regexStr += escapeRegExpChar(ch);
-    }
-  }
-  regexStr += "$";
-  return new RegExp(regexStr, caseInsensitive ? "i" : "").test(str);
-}
-
-function escapeRegExpChar(ch: string): string {
-  return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
-}
-
 function safeJsonParse(raw: string): unknown {
   try {
     return JSON.parse(raw);
@@ -2239,14 +2259,22 @@ function evalScalarFuncCall(
 
   switch (fnName) {
     // String functions
+    // Case mapping follows the collation's provider: one character to one under libc, full
+    // Unicode rules under ICU, ASCII only under "C" (src/where/case-mapping.ts).
     case "lower":
-      return sqlValueToText(args[0]).toLowerCase();
+      return pgLower(sqlValueToText(args[0]), caseCollationFor(ctx, [rawArgs[0]]));
     case "upper":
-      return sqlValueToText(args[0]).toUpperCase();
-    case "initcap":
-      return sqlValueToText(args[0])
-        .toLowerCase()
-        .replace(/(?:^|[^a-z0-9])[a-z]/g, (m) => m.toUpperCase());
+      return pgUpper(sqlValueToText(args[0]), caseCollationFor(ctx, [rawArgs[0]]));
+    case "initcap": {
+      const collation = caseCollationFor(ctx, [rawArgs[0]]);
+      const result = pgInitcap(sqlValueToText(args[0]), collation);
+      if (result === undefined) {
+        throw new LiveSqlValidationError(
+          `initcap() under collation "${collation?.name}" is not supported in live queries: Postgres finds words with ICU's word boundaries there, which electric-ts can't reproduce`
+        );
+      }
+      return result;
+    }
     case "length":
     case "char_length":
     case "character_length":
