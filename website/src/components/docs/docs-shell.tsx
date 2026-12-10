@@ -84,7 +84,7 @@ export function DocsShell({
   );
 
   return (
-    <div className="min-h-[calc(100vh-3.5rem)] w-full overflow-x-clip bg-[#f7f8fa] text-[#0b222c]">
+    <div className="min-h-[calc(100vh-3.5rem)] w-full bg-[#f7f8fa] text-[#0b222c]">
       {/* Mobile section bar */}
       <div className="sticky top-14 z-40 flex h-12 items-center justify-between border-b border-[#0b222c]/15 bg-white px-5 lg:hidden">
         <div className="min-w-0 truncate font-mono text-[11px] tracking-[0.08em] text-[#4b616b] uppercase">
@@ -104,16 +104,28 @@ export function DocsShell({
         </button>
       </div>
 
-      {/* Mobile fixed overlay nav drawer */}
+      {/* Mobile full-screen overlay nav drawer */}
       {mobileMenuOpen && (
-        <div className="fixed inset-x-0 top-[6.5rem] bottom-0 z-40 lg:hidden">
-          <button
-            type="button"
-            aria-label="Close documentation menu"
-            onClick={() => setMobileMenuOpen(false)}
-            className="absolute inset-0 bg-[#040507]/50 backdrop-blur-[2px]"
-          />
-          <div className="relative max-h-full overflow-y-auto border-b border-[#0b222c]/15 bg-white px-6 py-6 shadow-xl">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Documentation navigation"
+          className="fixed inset-0 z-[60] flex h-[100dvh] flex-col bg-white lg:hidden"
+        >
+          <div className="flex h-14 shrink-0 items-center justify-between border-b border-[#0b222c]/15 bg-[#040507] px-5 text-white">
+            <div className="flex items-center gap-2.5 font-mono text-[11px] tracking-[0.12em] uppercase">
+              <span className="h-2 w-2 bg-[#1f69eb]" />
+              <span>DOCS NAVIGATION</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              className="cursor-pointer border border-white/25 bg-white/[0.08] px-3 py-1.5 font-mono text-[11px] font-semibold tracking-[0.1em] text-white uppercase active:bg-[#1f69eb]"
+            >
+              CLOSE ✕
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto overscroll-contain px-6 py-6 pb-16">
             {sidebarContent}
           </div>
         </div>
@@ -128,7 +140,7 @@ export function DocsShell({
         </aside>
 
         {/* Main article */}
-        <main className="min-w-0 flex-1 px-6 py-10 sm:px-10 lg:px-14 lg:py-12">
+        <main className="min-w-0 flex-1 overflow-x-clip px-6 py-10 sm:px-10 lg:px-14 lg:py-12">
           <div className="mx-auto max-w-[780px]">
             {/* Breadcrumb */}
             <div className="inline-flex items-center gap-2 border border-[#0b222c]/15 bg-[#f4f6f9] px-2.5 py-1 font-mono text-[10.5px] tracking-[0.12em] text-[#4b616b] uppercase">
