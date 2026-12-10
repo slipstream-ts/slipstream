@@ -12,7 +12,12 @@ import {
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
-import { formatPgSnapshotWire, isVisibleInSnapshot, toXid8 } from "../pg/xid.ts";
+import {
+  formatPgSnapshotWire,
+  isVisibleInSnapshot,
+  isXidLt,
+  toXid8,
+} from "../pg/xid.ts";
 import type {
   CompactionOptions,
   CompactionStats,
@@ -623,6 +628,13 @@ export class ShapeInstance {
     this.latestOffset = meta.latestOffset;
     this.minValidOffset = meta.minValidOffset;
     this.entryCount = this.store.getEntryCount(this.handle);
+    this.activeMoveInSnapshots.length = 0;
+    for (const c of this.store.getMoveInCoverage?.(this.handle) ?? []) {
+      this.activeMoveInSnapshots.push({
+        pgSnapshot: c.pgSnapshot,
+        keys: new Set(c.keys),
+      });
+    }
     this.initialized = true;
 
     if (this.onRowMembershipChange) {
@@ -693,6 +705,8 @@ export class ShapeInstance {
         return { nextOpIndex: startingOpIndex, didMutateRows: false };
       }
     }
+
+    this.pruneMoveInCoverage(tx.xid);
 
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
@@ -1466,11 +1480,13 @@ export class ShapeInstance {
       this.onRowMembershipChange?.(key, true, this);
     }
 
+    let coverageChanged = false;
     if (pgSnapshot && movedKeys.size > 0) {
       this.activeMoveInSnapshots.push({ pgSnapshot, keys: movedKeys });
       if (this.activeMoveInSnapshots.length > 32) {
         this.activeMoveInSnapshots.shift();
       }
+      coverageChanged = true;
     }
 
     if (pgSnapshot && entries.length > 0) {
@@ -1499,12 +1515,22 @@ export class ShapeInstance {
         this.latestOffset = entries[entries.length - 1]!.offset;
       }
       this.entryCount += entries.length;
-      this.store.appendBatch(
-        this.handle,
-        entries,
-        rowMutations,
-        this.latestOffset
-      );
+      const write = () => {
+        // Store the move-in's coverage with its rows: if this instance stops before the WAL
+        // for transactions in `pgSnapshot` arrives, the next one must still skip those rows.
+        if (coverageChanged) this.persistMoveInCoverage();
+        this.store.appendBatch(
+          this.handle,
+          entries,
+          rowMutations,
+          this.latestOffset
+        );
+      };
+      if (this.store.transaction) {
+        this.store.transaction(write);
+      } else {
+        write();
+      }
       if (entries.length > 0) {
         this.notifyChanges();
       }
@@ -1640,6 +1666,35 @@ export class ShapeInstance {
     for (const w of Array.from(this.waiters)) {
       w.resolve("timeout");
     }
+  }
+
+  /**
+   * Drops move-in coverage that can no longer match. A transaction whose xid is at or past
+   * a snapshot's `xmax` started after that snapshot was taken, so it commits after every
+   * transaction the snapshot sees, and WAL arrives in commit order: by the time it arrives,
+   * all of the snapshot's transactions already have.
+   */
+  private pruneMoveInCoverage(xid: number): void {
+    if (xid <= 0 || this.activeMoveInSnapshots.length === 0) return;
+    let pruned = false;
+    for (let i = this.activeMoveInSnapshots.length - 1; i >= 0; i--) {
+      const { xmax } = this.activeMoveInSnapshots[i]!.pgSnapshot;
+      if (!isXidLt(toXid8(xid, xmax), xmax)) {
+        this.activeMoveInSnapshots.splice(i, 1);
+        pruned = true;
+      }
+    }
+    if (pruned) this.persistMoveInCoverage();
+  }
+
+  private persistMoveInCoverage(): void {
+    this.store.setMoveInCoverage?.(
+      this.handle,
+      this.activeMoveInSnapshots.map((c) => ({
+        pgSnapshot: c.pgSnapshot,
+        keys: [...c.keys],
+      }))
+    );
   }
 
   private isCoveredByMoveInSnapshot(key: string, xid: number): boolean {

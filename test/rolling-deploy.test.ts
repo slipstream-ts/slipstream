@@ -599,6 +599,137 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     }
   });
 
+  it("keeps move-in coverage across a restart so lagging WAL never re-inserts rows a move-in already sent", async () => {
+    const orgsRel: RelationInfo = {
+      oid: 43001,
+      schema: "public",
+      table: "orgs",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false, notNull: true },
+      ],
+    };
+    const projsRel: RelationInfo = {
+      oid: 43002,
+      schema: "public",
+      table: "projects",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+        { name: "org_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false, notNull: true },
+        { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: true },
+      ],
+    };
+    const snapshotProvider = {
+      async queryTableSnapshot(def: { table: string }) {
+        if (def.table === "orgs") {
+          return {
+            relation: orgsRel,
+            lsn: 100n,
+            pgSnapshot: { xmin: 10n, xmax: 20n, xipList: [] },
+            rows: [{ id: "1", active: "t" }, { id: "2", active: "f" }],
+          };
+        }
+        return {
+          relation: projsRel,
+          lsn: 100n,
+          pgSnapshot: { xmin: 10n, xmax: 20n, xipList: [] },
+          rows: [{ id: "1", org_id: "1", name: "p1" }],
+        };
+      },
+      async queryRows() {
+        // The move-in query runs while replication lags: xid 51 (the insert of row 26) has
+        // committed and is visible here, but its WAL has not reached the server yet.
+        return {
+          relation: projsRel,
+          lsn: 215n,
+          rows: [{ id: "26", org_id: "2", name: "p26" }],
+          pgSnapshot: { xmin: 20n, xmax: 55n, xipList: [] },
+        };
+      },
+    };
+    const shapeDef = {
+      schema: "public",
+      table: "projects",
+      where: "org_id IN (SELECT id FROM orgs WHERE active = true)",
+      replica: "full" as const,
+    };
+    const dir = mkdtempSync(path.join(tmpdir(), "ets-movein-restart-"));
+    const sqlitePath = path.join(dir, "shapes.db");
+    let server: RunningElectricServer | undefined;
+
+    try {
+      // v1: org 2 turns active (xid 50), the move-in sends row 26, then v1 stops before
+      // the lagging WAL for xid 51 arrives.
+      server = await startElectricServer({ listenHttp: false, sqlitePath, snapshotProvider });
+      const v1Shape = await server.shapeManager.getOrCreateShape(shapeDef);
+      const handle = v1Shape.handle;
+      const offset0 = v1Shape.currentOffset;
+      await server.shapeManager.applyTransaction({
+        xid: 50,
+        lsn: 200n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "update",
+            relation: orgsRel,
+            oldRow: { id: "2", active: "f" },
+            keyRow: null,
+            newRow: { id: "2", active: "t" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+      await server.stop();
+      server = undefined;
+
+      // v2 takes over the same SQLite file and receives the WAL v1 never saw.
+      server = await startElectricServer({ listenHttp: false, sqlitePath, snapshotProvider });
+      const v2Shape = await server.shapeManager.getOrCreateShape(shapeDef);
+      assert.equal(v2Shape.handle, handle, "v2 resumes the same shape");
+      await server.shapeManager.applyTransaction({
+        xid: 51,
+        lsn: 210n,
+        commitTimestampUs: 2000n,
+        changes: [
+          {
+            kind: "insert",
+            relation: projsRel,
+            newRow: { id: "26", org_id: "2", name: "p26" },
+          },
+        ],
+      });
+      // xid 56 started after the move-in snapshot (xmax 55): it is a real change, and it
+      // shows every transaction the snapshot saw has arrived, so the coverage is dropped.
+      await server.shapeManager.applyTransaction({
+        xid: 56,
+        lsn: 220n,
+        commitTimestampUs: 3000n,
+        changes: [
+          {
+            kind: "update",
+            relation: projsRel,
+            oldRow: { id: "26", org_id: "2", name: "p26" },
+            keyRow: null,
+            newRow: { id: "26", org_id: "2", name: "p26-v2" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      const chunk = v2Shape.readChunk(offset0, 100)!;
+      const opsFor26 = chunk.entries
+        .filter((m): m is import("../src/types.ts").ChangeMessage => "key" in m && m.key.endsWith('/"26"'))
+        .map((m) => `${m.headers.operation}:${(m.value as { name?: string }).name}`);
+      assert.deepEqual(opsFor26, ["insert:p26", "update:p26-v2"]);
+      assert.deepEqual(server.store.getMoveInCoverage?.(handle), []);
+    } finally {
+      await server?.stop().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("performs zero-409 multi-version rolling deploys (v1 -> v2 -> v3) across shared SQLite and single active slot with live long-poll, SSE, and filtered Shape clients", async () => {
     const pg = new MockPostgresTcpServer({
       authMode: "trust",

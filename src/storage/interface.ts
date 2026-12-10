@@ -28,6 +28,11 @@ export interface StoredShapeMeta {
   createdAtMs: number;
 }
 
+export interface MoveInCoverage {
+  pgSnapshot: PgSnapshot;
+  keys: string[];
+}
+
 export type StoredEntryOperation =
   | "insert"
   | "update"
@@ -98,6 +103,15 @@ export interface ShapeLogStore {
    */
   getPendingDependencyFlush?(): string[];
   setPendingDependencyFlush?(handles: string[]): void;
+
+  /**
+   * Rows that recent subquery move-ins already delivered to a shape, each with the Postgres
+   * snapshot its query ran in. The WAL for transactions visible in that snapshot can arrive
+   * after the move-in (replication lag) and must not deliver those rows again, also after a
+   * restart or handover to another instance. An empty list clears the record.
+   */
+  getMoveInCoverage?(handle: string): MoveInCoverage[];
+  setMoveInCoverage?(handle: string, coverage: MoveInCoverage[]): void;
 
   appendBatch(
     handle: string,

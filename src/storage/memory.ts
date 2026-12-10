@@ -22,6 +22,7 @@ import {
 import type {
   CompactionOptions,
   CompactionStats,
+  MoveInCoverage,
   ReadLogResult,
   ReadRawChunkResult,
   RowStateMutation,
@@ -92,6 +93,7 @@ export class MemoryShapeLogStore implements ShapeLogStore {
   }
 
   private pendingDependencyFlush: string[] = [];
+  private readonly moveInCoverage = new Map<string, MoveInCoverage[]>();
 
   getPendingDependencyFlush(): string[] {
     return [...this.pendingDependencyFlush];
@@ -99,6 +101,24 @@ export class MemoryShapeLogStore implements ShapeLogStore {
 
   setPendingDependencyFlush(handles: string[]): void {
     this.pendingDependencyFlush = [...handles];
+  }
+
+  getMoveInCoverage(handle: string): MoveInCoverage[] {
+    return (this.moveInCoverage.get(handle) ?? []).map((c) => ({
+      pgSnapshot: c.pgSnapshot,
+      keys: [...c.keys],
+    }));
+  }
+
+  setMoveInCoverage(handle: string, coverage: MoveInCoverage[]): void {
+    if (coverage.length === 0) {
+      this.moveInCoverage.delete(handle);
+    } else {
+      this.moveInCoverage.set(
+        handle,
+        coverage.map((c) => ({ pgSnapshot: c.pgSnapshot, keys: [...c.keys] }))
+      );
+    }
   }
 
   initShape(meta: StoredShapeMeta): void {
@@ -415,6 +435,7 @@ export class MemoryShapeLogStore implements ShapeLogStore {
 
   deleteShape(handle: string): void {
     this.buckets.delete(handle);
+    this.moveInCoverage.delete(handle);
   }
 
   private requireBucket(handle: string): MemoryShapeBucket {

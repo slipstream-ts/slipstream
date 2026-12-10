@@ -32,6 +32,7 @@ import {
 import type {
   CompactionOptions,
   CompactionStats,
+  MoveInCoverage,
   ReadLogResult,
   ReadRawChunkResult,
   RowStateMutation,
@@ -92,6 +93,10 @@ function deserializePgSnapshotJson(raw: unknown): PgSnapshot | undefined {
   };
 }
 
+function moveInCoverageKey(handle: string): string {
+  return `move_in_coverage:${handle}`;
+}
+
 interface PreparedStmts {
   beginImmediate: StatementSync;
   commit: StatementSync;
@@ -104,6 +109,9 @@ interface PreparedStmts {
   getPendingDependencyFlush: StatementSync;
   setPendingDependencyFlush: StatementSync;
   clearPendingDependencyFlush: StatementSync;
+  getMoveInCoverage: StatementSync;
+  setMoveInCoverage: StatementSync;
+  clearMoveInCoverage: StatementSync;
   upsertShape: StatementSync;
   getShape: StatementSync;
   listHandles: StatementSync;
@@ -287,6 +295,15 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ),
       clearPendingDependencyFlush: this.db.prepare(
         `DELETE FROM replication_meta WHERE key = 'pending_dependency_flush'`
+      ),
+      getMoveInCoverage: this.db.prepare(
+        `SELECT value FROM replication_meta WHERE key = ?`
+      ),
+      setMoveInCoverage: this.db.prepare(
+        `INSERT OR REPLACE INTO replication_meta (key, value) VALUES (?, ?)`
+      ),
+      clearMoveInCoverage: this.db.prepare(
+        `DELETE FROM replication_meta WHERE key = ?`
       ),
       upsertShape: this.db.prepare(`
         INSERT OR REPLACE INTO shapes (
@@ -603,6 +620,46 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     } else {
       this.stmts.setPendingDependencyFlush.run(JSON.stringify(handles));
     }
+  }
+
+  getMoveInCoverage(handle: string): MoveInCoverage[] {
+    const row = this.stmts.getMoveInCoverage.get(moveInCoverageKey(handle)) as
+      | { value: string }
+      | undefined;
+    if (!row) return [];
+    try {
+      const parsed = JSON.parse(row.value) as Array<{
+        snapshot: string;
+        keys: string[];
+      }>;
+      const out: MoveInCoverage[] = [];
+      for (const item of parsed) {
+        const pgSnapshot = deserializePgSnapshotJson(item.snapshot);
+        if (pgSnapshot && Array.isArray(item.keys)) {
+          out.push({ pgSnapshot, keys: item.keys });
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  setMoveInCoverage(handle: string, coverage: MoveInCoverage[]): void {
+    const key = moveInCoverageKey(handle);
+    if (coverage.length === 0) {
+      this.stmts.clearMoveInCoverage.run(key);
+      return;
+    }
+    this.stmts.setMoveInCoverage.run(
+      key,
+      JSON.stringify(
+        coverage.map((c) => ({
+          snapshot: serializePgSnapshotJson(c.pgSnapshot),
+          keys: c.keys,
+        }))
+      )
+    );
   }
 
   initShape(meta: StoredShapeMeta): void {
@@ -1376,6 +1433,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.stmts.deleteChunksByHandle.run(handle);
       this.stmts.deleteRowsByHandle.run(handle);
       this.stmts.deleteShapeByHandle.run(handle);
+      this.stmts.clearMoveInCoverage.run(moveInCoverageKey(handle));
     });
     this.metaCache.delete(handle);
     this.checkpointsCache.delete(handle);
