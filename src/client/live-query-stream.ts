@@ -1,34 +1,34 @@
 /**
  * `LiveQueryStream` & `LiveQuery` Client SDK for Arbitrary Live SQL (`/v1/query`).
  *
- * Works seamlessly with `electric-ts`'s built-in auth (`Authorization: async () => ...`,
- * `?secret=`, or named queries `?name=...`), supporting both HTTP long-polling (`live=true`)
- * and Server-Sent Events (`liveSse: true`), `409 must-refetch` automatic recovery,
- * bag/multiset rows, and `ORDER BY` rank preservation.
+ * Delegates HTTP/SSE transport, silence watchdogs, `Retry-After` jitter, `409` CDN cache-busting,
+ * `onError` recovery, and `pause()` / `resume()` to `ElectricSyncEngine` (`./transport.ts`).
  */
 
-import {
-  CHUNK_LAST_OFFSET_HEADER,
-  CHUNK_UP_TO_DATE_HEADER,
-  LIVE_CACHE_BUSTER_HEADER,
-  SHAPE_HANDLE_HEADER,
-  SHAPE_SCHEMA_HEADER,
-} from "../http/headers.ts";
-import { MessageParser, type ScalarParserFn } from "../pg/oids.ts";
+import type { ScalarParserFn } from "../pg/oids.ts";
 import {
   isChangeMessage,
-  isControlMessage,
-  type ChangeMessage,
   type RowData,
   type ShapeLogMessage,
   type ShapeOffset,
   type ShapeSchema,
 } from "../types.ts";
+import {
+  applyExpiredHandleAndCacheBuster,
+  computeCanonicalShapeCacheKey,
+  ElectricSyncEngine,
+  resolveClientUrl,
+  serializeBigIntSafe,
+  type ClientErrorHandler,
+  type ClientHeaderValueProvider,
+  type DocumentVisibilityTarget,
+  type SyncEngineBuildRequestArgs,
+} from "./transport.ts";
 
-export type HeaderValueProvider = string | (() => string | Promise<string>);
+export type HeaderValueProvider = ClientHeaderValueProvider;
 
 export interface LiveQueryStreamOptions {
-  /** URL of the `/v1/query` endpoint (e.g. `"http://localhost:3000/v1/query"`). */
+  /** URL of the `/v1/query` endpoint (supports full URLs and browser-relative paths like `"/v1/query"`). */
   url: string;
   /** SQL `SELECT` query (optional if `name` is resolved by server `authorizeQuery` / `electric.auth.ts`). */
   sql?: string;
@@ -46,9 +46,17 @@ export interface LiveQueryStreamOptions {
   headers?: Record<string, HeaderValueProvider>;
   /** Optional custom column parsers keyed by Postgres type name (e.g. `{ timestamptz: (v) => new Date(v) }`). */
   parser?: Record<string, ScalarParserFn>;
+  /** Silence watchdog timeout (ms) for live long-poll & SSE requests (`default: 45_000`; `false` disables). */
+  liveRequestTimeoutMs?: number | false;
+  /** Optional delay (ms) before automatically pausing live sync when the browser tab becomes hidden (`default: false`). */
+  backgroundPauseDelayMs?: number | false;
+  /** Optional custom visibility event target (defaults to `globalThis.document` in browsers). */
+  visibilityTarget?: DocumentVisibilityTarget;
+  /** Start syncing immediately on construction (`default: true`). */
+  autoStart?: boolean;
   signal?: AbortSignal;
   fetchClient?: typeof fetch;
-  onError?: (err: Error) => void;
+  onError?: ClientErrorHandler;
 }
 
 export type LiveQuerySubscriber<T extends RowData = RowData> = (
@@ -58,61 +66,100 @@ export type LiveQuerySubscriber<T extends RowData = RowData> = (
 
 export class LiveQueryStream<T extends RowData = RowData> {
   private readonly options: LiveQueryStreamOptions;
-  private readonly messageParser: MessageParser;
+  private activeParams: readonly unknown[] | Record<string, unknown> | undefined;
+  private readonly engine: ElectricSyncEngine;
   private readonly subscribers = new Set<LiveQuerySubscriber<T>>();
   private readonly stateListeners = new Set<() => void>();
   private readonly rowsByKey = new Map<string, { row: T; rank?: number }>();
-  private currentOffset: string;
-  private currentHandle: string | undefined;
-  private currentCursor: string | undefined;
-  private currentSchema: ShapeSchema | undefined;
-  private lastError: Error | null = null;
-  private upToDate = false;
-  private closed = false;
-  private readonly internalAbort = new AbortController();
-  private loopPromise: Promise<void> | null = null;
-  private upToDateWaiters: Array<() => void> = [];
+  private upToDateWaiters: Array<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+  }> = [];
 
   constructor(options: LiveQueryStreamOptions) {
     this.options = options;
-    this.messageParser = new MessageParser(options.parser);
-    this.currentOffset = options.offset ?? "-1";
-    this.currentHandle = options.handle;
-
-    if (options.signal) {
-      if (options.signal.aborted) {
-        this.closed = true;
-        this.internalAbort.abort();
-      } else {
-        options.signal.addEventListener("abort", () => this.close(), {
-          once: true,
-        });
-      }
-    }
-
-    if (!this.closed) {
-      this.loopPromise = this.runSyncLoop();
-    }
+    this.activeParams = options.params;
+    this.engine = new ElectricSyncEngine({
+      errorPrefix: "LiveQuery",
+      initialOffset: options.offset,
+      initialHandle: options.handle,
+      subscribe: options.subscribe,
+      liveSse: options.liveSse,
+      liveRequestTimeoutMs: options.liveRequestTimeoutMs,
+      backgroundPauseDelayMs: options.backgroundPauseDelayMs,
+      visibilityTarget: options.visibilityTarget,
+      autoStart: options.autoStart,
+      signal: options.signal,
+      headers: options.headers,
+      bearerSecret: options.secret,
+      parser: options.parser,
+      fetchClient: options.fetchClient,
+      onError: options.onError,
+      computeCacheKey: () => this.computeCacheKey(),
+      buildRequest: (args) => this.buildRequest(args),
+      onValidatedBatch: (messages, sawUpToDate) =>
+        this.applyValidatedBatch(messages, sawUpToDate),
+      onReset: () => {
+        this.rowsByKey.clear();
+        this.notifyStateListeners();
+      },
+      onErrorStateChange: (err, isFatal) => {
+        if (isFatal && err) {
+          for (const w of this.upToDateWaiters.splice(0)) {
+            w.reject(err);
+          }
+        }
+        this.notifyStateListeners();
+      },
+      onParamsRecovery: (params) => {
+        this.activeParams = params;
+      },
+      onClose: () => {
+        const closeErr = new Error(
+          "LiveQuery closed before reaching up-to-date"
+        );
+        for (const w of this.upToDateWaiters.splice(0)) {
+          if (this.engine.upToDate) {
+            w.resolve();
+          } else {
+            w.reject(closeErr);
+          }
+        }
+      },
+    });
+    this.engine.ensureStarted();
   }
 
   public get handle(): string | undefined {
-    return this.currentHandle;
+    return this.engine.currentHandle;
   }
 
   public get offset(): string {
-    return this.currentOffset;
+    return this.engine.currentOffset;
   }
 
   public get isUpToDate(): boolean {
-    return this.upToDate;
+    return this.engine.upToDate;
   }
 
   public get schema(): ShapeSchema | undefined {
-    return this.currentSchema;
+    return this.engine.currentSchema;
   }
 
   public get error(): Error | null {
-    return this.lastError;
+    return this.engine.lastError;
+  }
+
+  public get isError(): boolean {
+    return this.engine.lastError !== null;
+  }
+
+  public get lastSyncedAt(): number | undefined {
+    return this.engine.lastSyncedAtMs;
+  }
+
+  public get isPaused(): boolean {
+    return this.engine.isEffectivePaused;
   }
 
   public onStateChange(listener: () => void): () => void {
@@ -122,10 +169,6 @@ export class LiveQueryStream<T extends RowData = RowData> {
     };
   }
 
-  /**
-   * Returns the current materialized query result array, ordered by `ORDER BY`
-   * rank when the SQL query includes `ORDER BY`.
-   */
   public get rows(): T[] {
     const entries = [...this.rowsByKey.entries()];
     const hasRanks = entries.some(([, v]) => v.rank !== undefined);
@@ -142,139 +185,111 @@ export class LiveQueryStream<T extends RowData = RowData> {
 
   public subscribe(cb: LiveQuerySubscriber<T>): () => void {
     this.subscribers.add(cb);
+    this.engine.ensureStarted();
     return () => {
       this.subscribers.delete(cb);
     };
   }
 
   public async waitForUpToDate(): Promise<T[]> {
-    if (this.upToDate) return this.rows;
-    await new Promise<void>((resolve) => {
-      this.upToDateWaiters.push(resolve);
+    if (this.engine.upToDate) return this.rows;
+    if (this.engine.stoppedOnFatalError && this.engine.lastError) {
+      throw this.engine.lastError;
+    }
+    if (this.engine.closed) {
+      throw new Error("LiveQuery closed before reaching up-to-date");
+    }
+    await new Promise<void>((resolve, reject) => {
+      this.upToDateWaiters.push({ resolve, reject });
     });
     return this.rows;
   }
 
+  public pause(): void {
+    this.engine.pause();
+  }
+
+  public resume(): void {
+    this.engine.resume();
+  }
+
   public close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.internalAbort.abort();
-    for (const w of this.upToDateWaiters.splice(0)) {
-      w();
-    }
+    this.engine.close();
   }
 
-  private async resolveHeaders(): Promise<Record<string, string>> {
-    const out: Record<string, string> = {};
-    if (this.options.secret) {
-      out["authorization"] = `Bearer ${this.options.secret}`;
-    }
-    if (this.options.headers) {
-      for (const [k, provider] of Object.entries(this.options.headers)) {
-        out[k] = typeof provider === "function" ? await provider() : provider;
-      }
-    }
-    return out;
+  private computeCacheKey(): string {
+    const u = resolveClientUrl(this.options.url);
+    const identity = serializeBigIntSafe({
+      sql: this.options.sql ?? null,
+      name: this.options.name ?? null,
+      params: this.activeParams ?? null,
+    });
+    return computeCanonicalShapeCacheKey(u, identity);
   }
 
-  private buildRequest(
-    isLive: boolean,
-    isSse: boolean,
-    headers: Record<string, string>
-  ): { url: string; init: RequestInit } {
+  private buildRequest(args: SyncEngineBuildRequestArgs): {
+    url: string;
+    init: RequestInit;
+  } {
     const method = (this.options.method ?? "GET").toUpperCase();
-    const u = new URL(
-      this.options.url,
-      typeof globalThis.location?.origin === "string"
-        ? globalThis.location.origin
-        : "http://localhost"
-    );
+    const u = resolveClientUrl(this.options.url);
+    applyExpiredHandleAndCacheBuster(u, args);
+    const hasConcreteHandle =
+      Boolean(args.handle) && args.offset !== "-1" && args.offset !== "now";
 
-    if (method === "POST" && !isSse) {
-      u.searchParams.set("offset", this.currentOffset);
-      if (this.currentHandle) {
-        u.searchParams.set("handle", this.currentHandle);
+    if (method === "POST" && !args.isSse) {
+      u.searchParams.set("offset", args.offset);
+      if (hasConcreteHandle && args.handle) {
+        u.searchParams.set("handle", args.handle);
       }
-      if (isLive) {
+      if (args.isLive) {
         u.searchParams.set("live", "true");
-        if (this.currentCursor) {
-          u.searchParams.set("cursor", this.currentCursor);
-        }
+        if (args.cursor) u.searchParams.set("cursor", args.cursor);
       }
-      const postHeaders: Record<string, string> = {
-        "content-type": "application/json",
-        ...headers,
-      };
-      const bodyPayload: Record<string, unknown> = {
-        offset: this.currentOffset,
-        ...(this.options.sql ? { sql: this.options.sql } : {}),
-        ...(this.options.name ? { name: this.options.name } : {}),
-        ...(this.options.params !== undefined
-          ? { params: this.options.params }
-          : {}),
-        ...(this.currentHandle ? { handle: this.currentHandle } : {}),
-        ...(isLive ? { live: true } : {}),
-      };
       return {
         url: u.toString(),
         init: {
           method: "POST",
-          headers: postHeaders,
-          body: JSON.stringify(bodyPayload, (_k, v) =>
-            typeof v === "bigint" ? v.toString(10) : v
-          ),
-          signal: this.internalAbort.signal,
+          headers: { "content-type": "application/json", ...args.headers },
+          body: serializeBigIntSafe({
+            offset: args.offset,
+            ...(this.options.sql ? { sql: this.options.sql } : {}),
+            ...(this.options.name ? { name: this.options.name } : {}),
+            ...(this.activeParams !== undefined
+              ? { params: this.activeParams }
+              : {}),
+            ...(hasConcreteHandle && args.handle
+              ? { handle: args.handle }
+              : {}),
+            ...(args.isLive ? { live: true } : {}),
+          }),
+          signal: args.signal,
         },
       };
     }
 
     if (this.options.sql) u.searchParams.set("sql", this.options.sql);
     if (this.options.name) u.searchParams.set("name", this.options.name);
-    if (this.options.params !== undefined) {
-      u.searchParams.set(
-        "params",
-        JSON.stringify(this.options.params, (_k, v) =>
-          typeof v === "bigint" ? v.toString(10) : v
-        )
-      );
+    if (this.activeParams !== undefined) {
+      u.searchParams.set("params", serializeBigIntSafe(this.activeParams));
     }
-    u.searchParams.set("offset", this.currentOffset);
-    if (this.currentHandle) {
-      u.searchParams.set("handle", this.currentHandle);
+    u.searchParams.set("offset", args.offset);
+    if (hasConcreteHandle && args.handle) {
+      u.searchParams.set("handle", args.handle);
     }
-    if (isLive) {
+    if (args.isLive) {
       u.searchParams.set("live", "true");
-      if (this.currentCursor) {
-        u.searchParams.set("cursor", this.currentCursor);
-      }
-      if (isSse) {
-        u.searchParams.set("live_sse", "true");
-      }
+      if (args.cursor) u.searchParams.set("cursor", args.cursor);
+      if (args.isSse) u.searchParams.set("live_sse", "true");
     }
     return {
       url: u.toString(),
       init: {
         method: "GET",
-        headers,
-        signal: this.internalAbort.signal,
+        headers: args.headers,
+        signal: args.signal,
       },
     };
-  }
-
-  private deserializeMessages(messages: ShapeLogMessage[]): ShapeLogMessage[] {
-    if (!this.currentSchema) return messages;
-    const schema = this.currentSchema;
-    return messages.map((msg) => {
-      if (!isChangeMessage(msg)) return msg;
-      const out: ChangeMessage = {
-        ...msg,
-        value: this.messageParser.transformRow(msg.value, schema),
-      };
-      if (msg.old_value) {
-        out.old_value = this.messageParser.transformRow(msg.old_value, schema);
-      }
-      return out;
-    });
   }
 
   private notifyStateListeners(): void {
@@ -283,206 +298,43 @@ export class LiveQueryStream<T extends RowData = RowData> {
     }
   }
 
-  private applyMessages(messages: ShapeLogMessage[]): boolean {
-    let sawMustRefetch = false;
-    let sawUpToDate = false;
-
+  private applyValidatedBatch(
+    messages: ShapeLogMessage[],
+    sawUpToDate: boolean
+  ): void {
     for (const msg of messages) {
-      if (isControlMessage(msg)) {
-        if (msg.headers.control === "must-refetch") {
-          sawMustRefetch = true;
-          this.rowsByKey.clear();
-          this.currentOffset = "-1";
-          this.upToDate = false;
-          continue;
-        }
-        if (msg.headers.control === "up-to-date") {
-          sawUpToDate = true;
-        }
-        continue;
-      }
-
-      if (isChangeMessage(msg)) {
-        const op = msg.headers.operation;
-        const rank = msg.headers.op_position;
-        if (op === "delete") {
-          this.rowsByKey.delete(msg.key);
-        } else if (op === "insert") {
-          this.rowsByKey.set(msg.key, { row: msg.value as T, rank });
-        } else if (op === "update") {
-          const prev = this.rowsByKey.get(msg.key);
-          const merged = prev
-            ? ({ ...prev.row, ...msg.value } as T)
-            : (msg.value as T);
-          this.rowsByKey.set(msg.key, {
-            row: merged,
-            rank: rank ?? prev?.rank,
-          });
-        }
-        if (msg.offset) {
-          this.currentOffset = msg.offset;
-        }
+      if (!isChangeMessage(msg)) continue;
+      const op = msg.headers.operation;
+      const rank = msg.headers.op_position;
+      if (op === "delete") {
+        this.rowsByKey.delete(msg.key);
+      } else if (op === "insert") {
+        this.rowsByKey.set(msg.key, { row: msg.value as T, rank });
+      } else if (op === "update") {
+        const prev = this.rowsByKey.get(msg.key);
+        const merged = prev
+          ? ({ ...prev.row, ...msg.value } as T)
+          : (msg.value as T);
+        this.rowsByKey.set(msg.key, {
+          row: merged,
+          rank: rank ?? prev?.rank,
+        });
       }
     }
 
     if (sawUpToDate) {
-      this.upToDate = true;
       for (const w of this.upToDateWaiters.splice(0)) {
-        w();
+        w.resolve();
       }
     }
 
-    if (messages.length > 0 && !sawMustRefetch) {
+    if (messages.length > 0) {
       const snap = this.rows;
       for (const sub of this.subscribers) {
         void sub(snap, messages);
       }
     }
     this.notifyStateListeners();
-
-    return sawMustRefetch;
-  }
-
-  private async runSyncLoop(): Promise<void> {
-    const fetchFn = this.options.fetchClient ?? fetch;
-    const shouldSubscribe = this.options.subscribe ?? true;
-    let backoffMs = 100;
-
-    while (!this.closed) {
-      try {
-        const isLive = this.upToDate && shouldSubscribe && this.currentOffset !== "-1";
-        const useSse = isLive && Boolean(this.options.liveSse);
-        const headers = await this.resolveHeaders();
-        const { url: reqUrl, init } = this.buildRequest(isLive, useSse, headers);
-
-        const res = await fetchFn(reqUrl, init);
-
-        const nextHandle = res.headers.get(SHAPE_HANDLE_HEADER);
-        const nextCursor = res.headers.get(LIVE_CACHE_BUSTER_HEADER);
-        const respSchema = res.headers.get(SHAPE_SCHEMA_HEADER);
-
-        if (res.status === 409) {
-          if (nextHandle) this.currentHandle = nextHandle;
-          if (nextCursor) this.currentCursor = nextCursor;
-          if (respSchema) {
-            this.currentSchema = JSON.parse(respSchema) as ShapeSchema;
-          }
-          this.rowsByKey.clear();
-          this.currentOffset = "-1";
-          this.upToDate = false;
-          backoffMs = 100;
-          this.notifyStateListeners();
-          continue;
-        }
-
-        if (!res.ok) {
-          const text = await res.text().catch(() => res.statusText);
-          throw new Error(`LiveQuery HTTP ${res.status}: ${text}`);
-        }
-
-        if (this.lastError !== null) {
-          this.lastError = null;
-        }
-        backoffMs = 100;
-
-        if (useSse && res.body) {
-          if (nextHandle) this.currentHandle = nextHandle;
-          if (nextCursor) this.currentCursor = nextCursor;
-          if (respSchema) {
-            this.currentSchema = JSON.parse(respSchema) as ShapeSchema;
-          }
-          await this.consumeSseBody(res.body);
-          continue;
-        }
-
-        const rawPayload: unknown = await res.json();
-        if (!Array.isArray(rawPayload)) {
-          throw new Error("Invalid LiveQuery response payload: expected JSON array");
-        }
-        const parsedSchema = respSchema
-          ? (JSON.parse(respSchema) as ShapeSchema)
-          : undefined;
-        if (parsedSchema) {
-          this.currentSchema = parsedSchema;
-        }
-        const messages = this.deserializeMessages(
-          rawPayload as ShapeLogMessage[]
-        );
-
-        // Commit handle/cursor/offset only after decoding the full JSON response body
-        if (nextHandle) {
-          this.currentHandle = nextHandle;
-        }
-        if (nextCursor) {
-          this.currentCursor = nextCursor;
-        }
-        const nextOffset = res.headers.get(CHUNK_LAST_OFFSET_HEADER);
-        if (nextOffset) {
-          this.currentOffset = nextOffset;
-        }
-
-        const headerUpToDate = res.headers.has(CHUNK_UP_TO_DATE_HEADER);
-        const reset = this.applyMessages(messages);
-        if (!reset && headerUpToDate && !this.upToDate) {
-          this.upToDate = true;
-          for (const w of this.upToDateWaiters.splice(0)) {
-            w();
-          }
-          this.notifyStateListeners();
-        }
-
-        if (this.upToDate && !shouldSubscribe) {
-          break;
-        }
-      } catch (err) {
-        if (this.closed || this.internalAbort.signal.aborted) break;
-        const errorObj = err instanceof Error ? err : new Error(String(err));
-        this.lastError = errorObj;
-        this.notifyStateListeners();
-        this.options.onError?.(errorObj);
-        await new Promise((r) => setTimeout(r, backoffMs));
-        backoffMs = Math.min(backoffMs * 2, 5_000);
-      }
-    }
-  }
-
-  private async consumeSseBody(body: ReadableStream<Uint8Array>): Promise<void> {
-    const reader = body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    try {
-      while (!this.closed) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        let boundary = buffer.indexOf("\n\n");
-        while (boundary !== -1) {
-          const eventBlock = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          boundary = buffer.indexOf("\n\n");
-
-          const dataLines: string[] = [];
-          for (const line of eventBlock.split("\n")) {
-            if (line.startsWith("data:")) {
-              dataLines.push(line.slice(5).trimStart());
-            }
-          }
-          if (dataLines.length > 0) {
-            const parsed = JSON.parse(dataLines.join("\n")) as
-              | ShapeLogMessage
-              | ShapeLogMessage[];
-            const rawBatch = Array.isArray(parsed) ? parsed : [parsed];
-            const batch = this.deserializeMessages(rawBatch);
-            const reset = this.applyMessages(batch);
-            if (reset) return;
-          }
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
   }
 }
 
@@ -490,7 +342,9 @@ export interface LiveQuerySnapshot<T extends RowData = RowData> {
   readonly rows: T[];
   readonly isLoading: boolean;
   readonly isUpToDate: boolean;
+  readonly isError: boolean;
   readonly error: Error | null;
+  readonly lastSyncedAt: number | undefined;
   readonly handle: string | undefined;
   readonly offset: string;
   readonly schema: ShapeSchema | undefined;
@@ -533,8 +387,16 @@ export class LiveQuery<T extends RowData = RowData> {
     return this.cachedSnapshot.isUpToDate;
   }
 
+  public get isError(): boolean {
+    return this.cachedSnapshot.isError;
+  }
+
   public get error(): Error | null {
     return this.cachedSnapshot.error;
+  }
+
+  public get lastSyncedAt(): number | undefined {
+    return this.cachedSnapshot.lastSyncedAt;
   }
 
   public get handle(): string | undefined {
@@ -549,12 +411,10 @@ export class LiveQuery<T extends RowData = RowData> {
     return this.cachedSnapshot.schema;
   }
 
-  /** Referentially stable snapshot for `React.useSyncExternalStore`. */
   public readonly getSnapshot = (): LiveQuerySnapshot<T> => {
     return this.cachedSnapshot;
   };
 
-  /** `useSyncExternalStore`-compatible change subscription (`() => unsubscribe`). */
   public readonly subscribeStore = (onStoreChange: () => void): (() => void) => {
     this.storeListeners.add(onStoreChange);
     return () => {
@@ -562,7 +422,6 @@ export class LiveQuery<T extends RowData = RowData> {
     };
   };
 
-  /** Value-passing subscription compatible with Svelte's store contract & vanilla callbacks. */
   public subscribe(
     callback: (snapshot: LiveQuerySnapshot<T>) => void
   ): () => void {
@@ -574,6 +433,14 @@ export class LiveQuery<T extends RowData = RowData> {
 
   public waitForUpToDate(): Promise<T[]> {
     return this.stream.waitForUpToDate();
+  }
+
+  public pause(): void {
+    this.stream.pause();
+  }
+
+  public resume(): void {
+    this.stream.resume();
   }
 
   public close(): void {
@@ -589,7 +456,9 @@ export class LiveQuery<T extends RowData = RowData> {
       rows: this.stream.rows,
       isLoading: !isUpToDate && error === null,
       isUpToDate,
+      isError: error !== null,
       error,
+      lastSyncedAt: this.stream.lastSyncedAt,
       handle: this.stream.handle,
       offset: this.stream.offset,
       schema: this.stream.schema,
