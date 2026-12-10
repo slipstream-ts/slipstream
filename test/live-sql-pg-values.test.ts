@@ -477,6 +477,12 @@ const ANSWERED: string[] = [
     "sqrt('4')", "ln('1') + i", "exp('0')", "abs('-3.0')", "round('2.5')", "round('3.5') / 2", "ceil('2.5') / 2",
     "floor('-2.5')", "sign('-2')", "power('2', '3')", "power('2', j)", "log('100')", "log10('1000')",
     "round('2.567', 2)", "trunc('2.567', 1)", "abs('-0.1') + a",
+    // `^` and power() exist for double precision and numeric only: beside an integer or a
+    // float, an untyped operand is a double precision.
+    "power('2.5', 2)", "power(2, '0.5')", "power('2.5', j)", "power(abs(j)::bigint, '0.5')", "power('2', sign(r)::real)", "power(sign(f), '3')",
+    "'2.5' ^ 2", "2 ^ '0.5'", "'1.5' ^ j", "abs(i) ^ '0.5'", "'2' ^ 3::smallint",
+    // The smallest floats are read; zero is zero whatever its exponent.
+    "'1.4e-45'::real", "'2.5e-324'::float8", "'0e-500'::real", "'-0.0e-400'::float8::text", "'-0'::real::text",
   ].map(value),
   // NULLIF returns its first value in the type it was compared as, and the elements of an
   // array have one type.
@@ -545,6 +551,13 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("d + ts"), /./],
   [value("to_char(d, 'YYYY')"), /to_char/],
   [value("trunc('2.5')"), /not unique/],
+  [value("'1e-46'::real"), /1e-46.+ is out of range for type real/],
+  [value("'-7e-46'::real"), /out of range for type real/],
+  [value("'1e-400'::float8"), /1e-400.+ is out of range for type double precision/],
+  [value("'2.4e-324'::float8"), /out of range for type double precision/],
+  [value("'1e400'::float8"), /1e400.+ is out of range for type double precision/],
+  [value("f + '1e-400'"), /out of range for type double precision/],
+  [value("'2.5' * j"), /invalid input syntax for type integer/],
   [value("a::numeric(5,-1001)"), /NUMERIC scale -1001 must be between -1000 and 1000/],
   [value("a::numeric(5,-100000000)"), /NUMERIC scale/],
   [value("a::numeric(5,1001)"), /NUMERIC scale/],

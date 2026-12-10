@@ -440,17 +440,24 @@ function parseNumericText(text: string): PgNumeric {
 }
 
 function parseFloatText(text: string, single: boolean): SqlFloat {
+  const typeName = single ? "real" : "double precision";
   const v = parsePgFloat(text);
+  const parts = () => floatTextParts(text.trim().replace(/^[+-]/, ""));
+  const outOfRange = (): never => fail(`"${clip(text.trim())}" is out of range for type ${typeName}`);
   if (v === null) {
-    fail(
-      `invalid input syntax for type ${single ? "real" : "double precision"}: "${clip(text)}"`
-    );
+    // A number too large for a double is out of range, anything else is not a number.
+    if (parts() !== null) outOfRange();
+    fail(`invalid input syntax for type ${typeName}: "${clip(text)}"`);
   }
-  if (!single) return new SqlFloat(v);
-  const f = roundToFloat4(v, () => floatTextParts(text.trim().replace(/^[+-]/, "")));
-  if (!Number.isFinite(f) && Number.isFinite(v)) {
-    fail(`"${clip(text)}" is out of range for type real`);
+  // A number other than zero that is too small for the type is out of range too, as a number
+  // that is too large is: Postgres does not read '1e-400' as 0.
+  const underflows = (result: number) => result === 0 && (parts()?.coef ?? 0n) !== 0n;
+  if (!single) {
+    if (underflows(v)) outOfRange();
+    return new SqlFloat(v);
   }
+  const f = roundToFloat4(v, parts);
+  if ((!Number.isFinite(f) && Number.isFinite(v)) || underflows(f)) outOfRange();
   return new SqlFloat(f, true);
 }
 
@@ -490,8 +497,14 @@ export function sqlArith(op: string, l: unknown, r: unknown, int2 = false): unkn
   if (typeof l === "string" && typeof r === "string") {
     return fail(`operator is not unique: unknown ${op} unknown; cast an operand to a type`);
   }
-  if (typeof l === "string") l = coerceTextLike(l, r);
-  else if (typeof r === "string") r = coerceTextLike(r, l);
+  // `^` exists for double precision and for numeric only, so an untyped operand next to an
+  // integer or a float is a double precision, not an integer: `'2.5' ^ 2` is 6.25.
+  const asOperand = (text: string, other: unknown) =>
+    op === "^" && isSqlNumber(other) && !(other instanceof PgNumeric)
+      ? parseFloatText(text, false)
+      : coerceTextLike(text, other);
+  if (typeof l === "string") l = asOperand(l, r);
+  else if (typeof r === "string") r = asOperand(r, l);
   if (!isSqlNumber(l) || !isSqlNumber(r)) {
     return fail(`operator does not exist: ${sqlTypeNameOf(l)} ${op} ${sqlTypeNameOf(r)}`);
   }

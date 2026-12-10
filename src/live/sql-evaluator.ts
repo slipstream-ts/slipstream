@@ -2403,7 +2403,8 @@ function isUntypedArgument(node: Node | undefined): boolean {
 function resolveUntypedMathArguments(fnName: string, rawArgs: readonly Node[], args: unknown[]): void {
   const untyped = (i: number) => typeof args[i] === "string" && isUntypedArgument(rawArgs[i]);
   if (fnName === "power" || fnName === "pow") {
-    // Next to a typed argument, an untyped one takes that argument's type (`sqlArith` does that).
+    // Next to a typed argument, an untyped one is a numeric beside a numeric and a double
+    // precision beside anything else (`sqlArith` does that for `^`).
     if (untyped(0) && untyped(1)) {
       args[0] = castSqlScalar(args[0], "float8");
       args[1] = castSqlScalar(args[1], "float8");
