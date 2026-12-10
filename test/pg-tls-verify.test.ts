@@ -1,0 +1,247 @@
+/**
+ * Postgres TLS verification modes against a mock TLS Postgres endpoint.
+ *
+ * Found by the cloud smoke test (issue #4): `sslmode=verify-full` with an IP address in
+ * DATABASE_URL always failed, because Node compared the certificate with "localhost".
+ * Also covers libpq's `sslrootcert` / `sslcert` / `sslkey` parameters, the PGSSL*
+ * environment fallbacks, `verify-ca` (chain only) and `require` + `sslrootcert`
+ * (libpq upgrades it to verify-ca).
+ */
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import tls from "node:tls";
+import { after, before, describe, it } from "node:test";
+import { parsePostgresUrl, PostgresWireClient } from "../src/pg/wire.ts";
+
+function frame(typeChar: string, body: Uint8Array): Buffer {
+  const out = Buffer.alloc(1 + 4 + body.byteLength);
+  out[0] = typeChar.charCodeAt(0);
+  out.writeInt32BE(4 + body.byteLength, 1);
+  out.set(body, 5);
+  return out;
+}
+
+function openssl(args: string[]): void {
+  execFileSync("openssl", args, { stdio: "ignore" });
+}
+
+let dir = "";
+let caPath = "";
+let otherCaPath = "";
+
+/** Issues a server cert from `ca` with the given subjectAltName. */
+function issue(name: string, san: string): { key: string; cert: string } {
+  const key = path.join(dir, `${name}.key`);
+  const csr = path.join(dir, `${name}.csr`);
+  const crt = path.join(dir, `${name}.crt`);
+  const ext = path.join(dir, `${name}.ext`);
+  fs.writeFileSync(ext, `subjectAltName=${san}\n`);
+  openssl(["req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr, "-subj", "/CN=pg"]);
+  openssl([
+    "x509", "-req", "-in", csr, "-CA", caPath, "-CAkey", path.join(dir, "ca.key"),
+    "-CAcreateserial", "-out", crt, "-days", "1", "-extfile", ext,
+  ]);
+  return { key: fs.readFileSync(key, "utf8"), cert: fs.readFileSync(crt, "utf8") };
+}
+
+/** Accepts SSLRequest, upgrades to TLS, answers the startup with AuthOk + ReadyForQuery. */
+async function mockTlsPostgres(
+  creds: { key: string; cert: string },
+  opts: { requestCert?: boolean } = {}
+): Promise<{ port: number; close: () => Promise<void>; clientCertSubjects: string[] }> {
+  const clientCertSubjects: string[] = [];
+  const server = net.createServer((sock) => {
+    sock.on("error", () => {});
+    sock.once("data", () => {
+      sock.write("S", () => {
+        const t = new tls.TLSSocket(sock, {
+          isServer: true,
+          ...creds,
+          requestCert: opts.requestCert ?? false,
+          rejectUnauthorized: false,
+        });
+        t.on("error", () => {});
+        t.once("secure", () => {
+          const peer = t.getPeerCertificate();
+          const cn = peer?.subject?.CN;
+          if (cn) clientCertSubjects.push(...(Array.isArray(cn) ? cn : [cn]));
+        });
+        t.once("data", () => {
+          t.write(
+            Buffer.concat([frame("R", Buffer.from([0, 0, 0, 0])), frame("Z", Buffer.from("I"))])
+          );
+        });
+        sock.resume();
+      });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  return {
+    port: (server.address() as net.AddressInfo).port,
+    clientCertSubjects,
+    close: () =>
+      new Promise<void>((r) => {
+        server.close(() => r());
+        // Drop any lingering sockets so close() resolves.
+        (server as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
+      }),
+  };
+}
+
+async function connect(url: string): Promise<void> {
+  const client = PostgresWireClient.fromUrl(url);
+  await client.connect();
+  assert.equal(client.isTls, true);
+  await client.close();
+}
+
+describe("Postgres TLS verification modes", () => {
+  let ipCert: { key: string; cert: string };
+  let dnsOnlyCert: { key: string; cert: string };
+
+  before(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-pg-tls-"));
+    caPath = path.join(dir, "ca.crt");
+    openssl([
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", path.join(dir, "ca.key"),
+      "-out", caPath, "-days", "1", "-subj", "/CN=test-ca",
+    ]);
+    otherCaPath = path.join(dir, "other-ca.crt");
+    openssl([
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", path.join(dir, "other-ca.key"),
+      "-out", otherCaPath, "-days", "1", "-subj", "/CN=other-ca",
+    ]);
+    ipCert = issue("ip", "IP:127.0.0.1");
+    dnsOnlyCert = issue("dns", "DNS:db.example.internal");
+  });
+
+  after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("verify-full accepts a certificate whose IP SAN matches an IP host", async () => {
+    const pg = await mockTlsPostgres(ipCert);
+    try {
+      await connect(
+        `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-full&sslrootcert=${encodeURIComponent(caPath)}`
+      );
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("verify-full rejects a certificate that does not name the IP host", async () => {
+    const pg = await mockTlsPostgres(dnsOnlyCert);
+    try {
+      await assert.rejects(
+        connect(
+          `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-full&sslrootcert=${encodeURIComponent(caPath)}`
+        ),
+        /127\.0\.0\.1|altnames/i
+      );
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("verify-ca checks the chain but not the host name", async () => {
+    const pg = await mockTlsPostgres(dnsOnlyCert);
+    try {
+      await connect(
+        `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-ca&sslrootcert=${encodeURIComponent(caPath)}`
+      );
+      await assert.rejects(
+        connect(
+          `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-ca&sslrootcert=${encodeURIComponent(otherCaPath)}`
+        ),
+        /self[- ]signed|unable to verify|certificate/i
+      );
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("require + sslrootcert verifies the chain, like libpq", async () => {
+    assert.equal(
+      parsePostgresUrl(`postgres://u@h/db?sslmode=require&sslrootcert=${caPath}`).sslMode,
+      "verify-ca"
+    );
+    assert.equal(
+      parsePostgresUrl("postgres://u@h/db?sslmode=require&sslrootcert=system").sslMode,
+      "require"
+    );
+    const pg = await mockTlsPostgres(ipCert);
+    try {
+      await assert.rejects(
+        connect(
+          `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=require&sslrootcert=${encodeURIComponent(otherCaPath)}`
+        ),
+        /self[- ]signed|unable to verify|certificate/i
+      );
+      // Plain require still skips verification.
+      await connect(`postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=require`);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("falls back to PGSSLMODE / PGSSLROOTCERT when the URL has no TLS parameters", async () => {
+    const saved = { mode: process.env.PGSSLMODE, root: process.env.PGSSLROOTCERT };
+    process.env.PGSSLMODE = "verify-full";
+    process.env.PGSSLROOTCERT = caPath;
+    const pg = await mockTlsPostgres(ipCert);
+    try {
+      const cfg = parsePostgresUrl(`postgresql://u:p@127.0.0.1:${pg.port}/db`);
+      assert.equal(cfg.sslMode, "verify-full");
+      assert.equal(cfg.sslRootCert, caPath);
+      await connect(`postgresql://u:p@127.0.0.1:${pg.port}/db`);
+      // URL parameters win over the environment.
+      assert.equal(parsePostgresUrl("postgresql://u@h/db?sslmode=disable").sslMode, "disable");
+    } finally {
+      await pg.close();
+      if (saved.mode === undefined) delete process.env.PGSSLMODE;
+      else process.env.PGSSLMODE = saved.mode;
+      if (saved.root === undefined) delete process.env.PGSSLROOTCERT;
+      else process.env.PGSSLROOTCERT = saved.root;
+    }
+  });
+
+  it("sends a client certificate from sslcert / sslkey", async () => {
+    const client = issue("client", "DNS:client");
+    fs.writeFileSync(path.join(dir, "client.pem"), client.cert);
+    const pg = await mockTlsPostgres(ipCert, { requestCert: true });
+    try {
+      await connect(
+        `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-full` +
+          `&sslrootcert=${encodeURIComponent(caPath)}` +
+          `&sslcert=${encodeURIComponent(path.join(dir, "client.pem"))}` +
+          `&sslkey=${encodeURIComponent(path.join(dir, "client.key"))}`
+      );
+      assert.deepEqual(pg.clientCertSubjects, ["pg"]);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("reports an unreadable sslrootcert clearly", async () => {
+    const pg = await mockTlsPostgres(ipCert);
+    try {
+      await assert.rejects(
+        connect(`postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-full&sslrootcert=/nope/ca.pem`),
+        /Cannot read Postgres TLS file/
+      );
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("strips brackets from IPv6 hosts", () => {
+    assert.equal(parsePostgresUrl("postgres://u@[::1]:5432/db").host, "::1");
+    assert.equal(parsePostgresUrl("postgres://u@db.example.com/db").host, "db.example.com");
+  });
+});

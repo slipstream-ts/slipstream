@@ -18,6 +18,7 @@ import {
   randomBytes,
   timingSafeEqual,
 } from "node:crypto";
+import { readFileSync } from "node:fs";
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
@@ -86,6 +87,14 @@ export interface PgConnectionConfig {
   database: string;
   replication?: boolean;
   sslMode?: PgSslMode;
+  /**
+   * libpq-style `sslrootcert`: a PEM file of trusted CAs (for example the RDS or
+   * Supabase CA bundle), or `system` for Node's default CA store.
+   */
+  sslRootCert?: string;
+  /** libpq-style client certificate and key files (`sslcert` / `sslkey`). */
+  sslCert?: string;
+  sslKey?: string;
   tlsOptions?: tls.ConnectionOptions;
   streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
 }
@@ -98,11 +107,15 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
   const database = decodeURIComponent(url.pathname.replace(/^\//, "")) || "postgres";
   const user = decodeURIComponent(url.username || "postgres");
   const password = url.password ? decodeURIComponent(url.password) : undefined;
-  const host = url.hostname || "127.0.0.1";
+  // WHATWG URL keeps the brackets on IPv6 literals ("[::1]"); net and tls want them bare.
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1") || "127.0.0.1";
   const port = url.port ? Number(url.port) : 5432;
   const replicationParam = url.searchParams.get("replication");
 
-  const rawSslMode = url.searchParams.get("sslmode")?.toLowerCase();
+  // URL parameters win; libpq's PGSSL* environment variables are the fallback.
+  const param = (name: string, envName: string): string | undefined =>
+    url.searchParams.get(name) ?? (process.env[envName] || undefined);
+  const rawSslMode = param("sslmode", "PGSSLMODE")?.toLowerCase();
   const rawSsl = url.searchParams.get("ssl")?.toLowerCase();
   let sslMode: PgSslMode = "disable";
   if (
@@ -118,6 +131,11 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
   } else if (rawSsl === "true" || rawSsl === "1" || rawSsl === "require") {
     sslMode = "require";
   }
+  const sslRootCert = param("sslrootcert", "PGSSLROOTCERT");
+  // libpq: with a root CA file, sslmode=require also verifies the server's chain.
+  if (sslMode === "require" && sslRootCert && sslRootCert !== "system") {
+    sslMode = "verify-ca";
+  }
 
   return {
     host,
@@ -127,6 +145,9 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
     database,
     replication: replicationParam === "database" || replicationParam === "true",
     sslMode,
+    sslRootCert,
+    sslCert: param("sslcert", "PGSSLCERT"),
+    sslKey: param("sslkey", "PGSSLKEY"),
   };
 }
 
@@ -591,14 +612,39 @@ async function negotiatePostgresTls(
     const servername =
       config.tlsOptions?.servername ??
       (net.isIP(config.host) === 0 ? config.host : undefined);
+    // Node checks the certificate against `servername || host || "localhost"`. SNI may
+    // not carry an IP address, so without an explicit check a verify-full connection to
+    // an IP literal was compared with "localhost" and always failed. verify-ca checks
+    // the chain only, like libpq.
+    const checkServerIdentity =
+      config.tlsOptions?.checkServerIdentity ??
+      (mode === "verify-ca"
+        ? () => undefined
+        : (_host: string, cert: tls.PeerCertificate) =>
+            tls.checkServerIdentity(config.host, cert));
+    const fileOptions: tls.ConnectionOptions = {};
+    try {
+      if (config.sslRootCert && config.sslRootCert !== "system") {
+        fileOptions.ca = readFileSync(config.sslRootCert);
+      }
+      if (config.sslCert) fileOptions.cert = readFileSync(config.sslCert);
+      if (config.sslKey) fileOptions.key = readFileSync(config.sslKey);
+    } catch (err) {
+      rawSocket.destroy();
+      throw new Error(
+        `Cannot read Postgres TLS file: ${(err as Error).message}`
+      );
+    }
 
     return await new Promise<tls.TLSSocket>((resolve, reject) => {
       const tlsSock = tls.connect(
         {
+          ...fileOptions,
           ...config.tlsOptions,
           socket: rawSocket as net.Socket,
           servername,
           rejectUnauthorized,
+          checkServerIdentity,
         },
         () => resolve(tlsSock)
       );

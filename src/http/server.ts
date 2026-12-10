@@ -1066,9 +1066,13 @@ export async function startElectricServer(
   }
 
   if (initialConnectPromise) {
+    // Keep this wait on a ref'd timer. The replication retry loop sleeps on unref'd
+    // timers, so if the first connect failed (wrong password, no REPLICATION attribute,
+    // database unreachable) nothing else held the event loop open: the process exited
+    // with code 0 before listening, which restart policies treat as a clean stop.
     await Promise.race([
       initialConnectPromise,
-      sleepWithAbort(initialConnectTimeoutMs, abortController.signal),
+      sleepWithAbort(initialConnectTimeoutMs, abortController.signal, true),
     ]);
   }
 
@@ -2107,11 +2111,13 @@ async function runReplicationWithReconnect(opts: {
         err instanceof Error &&
         (err.message.includes("55006") || /slot .* is active/i.test(err.message));
       const retryInMs = slotBusy ? 250 : backoffMs;
+      const hint = replicationErrorHint(err);
       console.error(
         JSON.stringify({
-          level: "warn",
+          level: hint ? "error" : "warn",
           msg: "replication stream failed, reconnecting",
           error: err instanceof Error ? err.message : String(err),
+          ...(hint ? { hint } : {}),
           retryInMs,
         })
       );
@@ -2121,6 +2127,33 @@ async function runReplicationWithReconnect(opts: {
       await client.close().catch(() => {});
     }
   }
+}
+
+/**
+ * A next step for errors that retrying will not fix on its own, mostly managed-provider
+ * permission and configuration problems seen on first deploy.
+ */
+export function replicationErrorHint(err: unknown): string | undefined {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/\(42501\)/.test(msg) && /WAL sender|replication/i.test(msg)) {
+    return "The DATABASE_URL role needs the REPLICATION attribute (ALTER ROLE ... WITH REPLICATION; on RDS grant rds_replication, on Supabase/Neon enable logical replication and use the owner role).";
+  }
+  if (/\(55000\)/.test(msg) && /wal_level/i.test(msg)) {
+    return "Postgres must run with wal_level = logical (on managed providers, enable logical replication in the dashboard and restart).";
+  }
+  if (/\(28P01\)|\(28000\)/.test(msg)) {
+    return "Postgres rejected the DATABASE_URL credentials.";
+  }
+  if (/\(3D000\)/.test(msg)) {
+    return "The database named in DATABASE_URL does not exist.";
+  }
+  if (/\(53400\)/.test(msg) && /replication slots/i.test(msg)) {
+    return "No free replication slots: raise max_replication_slots or drop unused slots.";
+  }
+  if (/self[- ]signed|unable to verify|altnames|UNABLE_TO_GET_ISSUER_CERT/i.test(msg)) {
+    return "TLS verification failed: pass the provider's CA with sslrootcert=/path/ca.pem (or sslmode=require to skip verification).";
+  }
+  return undefined;
 }
 
 function envNumber(name: string): number | undefined {
@@ -2211,7 +2244,11 @@ function logSlotReset(reason: string, droppedShapes: number): void {
   );
 }
 
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+function sleepWithAbort(
+  ms: number,
+  signal: AbortSignal,
+  keepAlive = false
+): Promise<void> {
   if (signal.aborted || ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     const onAbort = () => {
@@ -2222,7 +2259,7 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    if (typeof timer === "object" && "unref" in timer) {
+    if (!keepAlive && typeof timer === "object" && "unref" in timer) {
       timer.unref();
     }
     signal.addEventListener("abort", onAbort, { once: true });
