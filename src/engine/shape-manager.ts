@@ -1668,6 +1668,34 @@ export class ShapeManager {
     }
   }
 
+  /**
+   * The relations the shapes being served were built on (read from the catalog when
+   * their snapshot was taken), for `SchemaWatcher` to compare with the catalog now.
+   * Shapes still taking their snapshot are left out: they are compared on the next check.
+   */
+  relationsInUse(): RelationInfo[] {
+    const out: RelationInfo[] = [];
+    for (const shape of this.byHandle.values()) {
+      if (shape.isInvalidated || !shape.isInitialized) continue;
+      out.push(shape.currentRelation);
+    }
+    return out;
+  }
+
+  /**
+   * Invalidates every shape on tables whose columns changed without a `Relation` message
+   * (`SchemaWatcher`). Unlike `invalidateShapesForRelations`, the table still exists, so
+   * its place in a partition hierarchy is kept.
+   */
+  invalidateShapesForChangedColumns(
+    relations: Iterable<{ schema: string; table: string }>
+  ): void {
+    const tables = Array.from(relations, (rel) => `${rel.schema}.${rel.table}`);
+    for (const tk of this.partitions.expandTruncatedTables(tables)) {
+      this.invalidateTableShapes(tk);
+    }
+  }
+
   deleteShape(target: { handle?: string; definition?: ShapeDefinition }): boolean {
     let instance: ShapeInstance | undefined;
     if (target.handle) {

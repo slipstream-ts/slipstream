@@ -1908,6 +1908,19 @@ export class LiveQueryManager {
   }
 
   /**
+   * The relations the live queries being served were built on, for `SchemaWatcher` to
+   * compare with the catalog now. Queries still taking their snapshot are left out.
+   */
+  public relationsInUse(): RelationInfo[] {
+    const out: RelationInfo[] = [];
+    for (const inst of this.byHandle.values()) {
+      if (inst.isInvalidated() || !inst.isInitialized()) continue;
+      for (const rel of inst.getTableRelations()) out.push(rel);
+    }
+    return out;
+  }
+
+  /**
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {

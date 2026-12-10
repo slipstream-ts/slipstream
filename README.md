@@ -214,6 +214,7 @@ export default defineAuth({
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
+| `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table or a schema change Postgres has not announced on the replication stream (also checked at startup; `0` disables). Uses one extra Postgres connection |
 
 Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
 

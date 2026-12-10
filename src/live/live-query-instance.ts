@@ -475,6 +475,11 @@ export class LiveQueryInstance {
     return this.invalidated;
   }
 
+  /** The relation each base table was read with when its snapshot was taken. */
+  public getTableRelations(): RelationInfo[] {
+    return Array.from(this.tableFences.values(), (fence) => fence.relation);
+  }
+
   public isHibernated(): boolean {
     return this.hibernated;
   }

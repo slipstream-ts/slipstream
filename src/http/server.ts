@@ -21,6 +21,7 @@ import {
   describeSlotCheck,
   recreateReplicationSlot,
 } from "../pg/replication-slot.ts";
+import { startSchemaWatcher } from "../pg/schema-watcher.ts";
 import { WorkerSnapshotProvider } from "../pg/snapshot-worker.ts";
 import {
   PostgresSnapshotProvider,
@@ -89,6 +90,13 @@ export interface ElectricServerConfig {
   maxPersistedQueries?: number;
   maxPersistedQueriesPerPrincipal?: number;
   maxQueryWorkBudget?: number;
+  /**
+   * How often to compare the tables that shapes and live queries were built on with the
+   * catalog, to notice a dropped table or a schema change Postgres has not announced on the
+   * replication stream (`ELECTRIC_SCHEMA_CHECK_INTERVAL_MS`, default 5000). The check also
+   * runs once at startup. 0 turns both off. Off by default with `pgStreamFactory`.
+   */
+  schemaCheckIntervalMs?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
@@ -348,10 +356,32 @@ export async function startElectricServer(
     }
   }
 
+  // Before serving: a table dropped or changed while the server was down must not be
+  // served from what was stored before.
+  const schemaCheckIntervalMs =
+    config.schemaCheckIntervalMs ??
+    envNumber("ELECTRIC_SCHEMA_CHECK_INTERVAL_MS") ??
+    (config.pgStreamFactory ? 0 : 5_000);
+  const schemaWatcher =
+    config.databaseUrl && schemaCheckIntervalMs > 0
+      ? await startSchemaWatcher({
+          databaseUrl: config.databaseUrl,
+          pgStreamFactory: config.pgStreamFactory,
+          intervalMs: schemaCheckIntervalMs,
+          shapes: shapeManager,
+          liveQueries: liveQueryManager,
+        })
+      : undefined;
+
   let replicationConnected = !config.databaseUrl;
   let initialSlotReady = !config.databaseUrl;
   let healthDraining = false;
   const abortController = new AbortController();
+  abortController.signal.addEventListener(
+    "abort",
+    () => void schemaWatcher?.stop().catch(() => {}),
+    { once: true }
+  );
   let replicationLoopPromise: Promise<void> | null = null;
   let initialConnectPromise: Promise<void> | null = null;
 
