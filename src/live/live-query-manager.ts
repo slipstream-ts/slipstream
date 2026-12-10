@@ -15,7 +15,7 @@
 import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
-import type { KeyValue } from "@tanstack/db-ivm";
+import type { KeyValue } from "./ivm-graph.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {

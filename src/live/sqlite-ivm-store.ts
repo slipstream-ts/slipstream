@@ -25,7 +25,7 @@ import {
   type IStreamBuilder,
   type KeyValue,
   type PipedOperator,
-} from "@tanstack/db-ivm";
+} from "./ivm-graph.ts";
 import type { FuncCall, Node, SortBy } from "libpg-query";
 import { JSON_NULL } from "../pg/oids.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";

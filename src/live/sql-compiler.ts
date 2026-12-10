@@ -37,7 +37,7 @@ import {
   type KeyValue,
   type PipedOperator,
   type RootStreamBuilder,
-} from "@tanstack/db-ivm";
+} from "./ivm-graph.ts";
 import type {
   CommonTableExpr,
   FuncCall,
