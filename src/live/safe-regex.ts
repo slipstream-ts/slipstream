@@ -24,7 +24,12 @@
  */
 
 import { LiveSqlValidationError } from "./pg-ast.ts";
-import { chargeEvalSteps, chargeBuiltValue, checkValueSize } from "./eval-limits.ts";
+import {
+  chargeBuiltValue,
+  chargeEvalSteps,
+  checkValueSize,
+  runInEvalSlice,
+} from "./eval-limits.ts";
 
 /** Most instructions one compiled pattern may have (bounded repeats are expanded). */
 const MAX_PROGRAM_SIZE = 50_000;
@@ -1208,6 +1213,10 @@ function dfaTest(prog: Program, s: string): boolean {
 
 /** `s ~ pattern` (and `~*` with `caseInsensitive`). */
 export function regexTest(s: string, pattern: string, caseInsensitive: boolean): boolean {
+  return runInEvalSlice(() => regexTestUnsliced(s, pattern, caseInsensitive));
+}
+
+function regexTestUnsliced(s: string, pattern: string, caseInsensitive: boolean): boolean {
   const flags: RegexFlags = {
     caseInsensitive,
     dotExcludesNewline: false,
@@ -1221,6 +1230,18 @@ export function regexTest(s: string, pattern: string, caseInsensitive: boolean):
 
 /** PostgreSQL `regexp_replace(source, pattern, replacement [, flags])`. */
 export function regexReplace(s: string, pattern: string, replacement: string, flagsRaw: string): string {
+  // Leftmost-longest search restarts after every match and may scan the rest of the
+  // input each time (`a|a*b` over "aaaa..."), which is quadratic; bound it in time even
+  // on the WAL path.
+  return runInEvalSlice(() => regexReplaceUnsliced(s, pattern, replacement, flagsRaw));
+}
+
+function regexReplaceUnsliced(
+  s: string,
+  pattern: string,
+  replacement: string,
+  flagsRaw: string
+): string {
   const flags = parseRegexFlags(flagsRaw, true);
   const prog = compileProgram(pattern, flags);
   // Most rows usually do not match; the DFA answers that much faster than the VM.

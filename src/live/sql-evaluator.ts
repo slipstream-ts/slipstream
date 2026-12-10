@@ -1899,9 +1899,12 @@ function evalScalarFuncCall(
     }
     case "lpad": {
       const len = Math.max(0, Math.floor(Number(args[1])) || 0);
-      chargeBuiltValue(len, "lpad()");
-      const chars = [...String(args[0])];
-      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
+      const str = String(args[0]);
+      const fill = args.length >= 3 ? String(args[2]) : " ";
+      // An empty fill never extends the string, so only the input's size is at stake.
+      chargeBuiltValue(fill === "" ? Math.min(len, str.length) : len, "lpad()");
+      const chars = [...str];
+      const fillChars = [...fill];
       if (chars.length >= len) return chars.slice(0, len).join("");
       if (fillChars.length === 0) return chars.join("");
       const needed = len - chars.length;
@@ -1913,9 +1916,12 @@ function evalScalarFuncCall(
     }
     case "rpad": {
       const len = Math.max(0, Math.floor(Number(args[1])) || 0);
-      chargeBuiltValue(len, "rpad()");
-      const chars = [...String(args[0])];
-      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
+      const str = String(args[0]);
+      const fill = args.length >= 3 ? String(args[2]) : " ";
+      // An empty fill never extends the string, so only the input's size is at stake.
+      chargeBuiltValue(fill === "" ? Math.min(len, str.length) : len, "rpad()");
+      const chars = [...str];
+      const fillChars = [...fill];
       if (chars.length >= len) return chars.slice(0, len).join("");
       if (fillChars.length === 0) return chars.join("");
       const needed = len - chars.length;

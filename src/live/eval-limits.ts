@@ -100,6 +100,18 @@ export function runWithEvalLimits<T>(limits: LiveEvalLimits, fn: () => T): T {
 }
 
 /**
+ * Runs `fn` inside the current guarded slice or, when none is active (WAL changes
+ * applied to an existing query), as a slice of its own under the ambient limits. For
+ * single operations whose cost is not linear in their input, such as a global
+ * `regexp_replace` that looks for the longest match at every position, so that one
+ * value cannot stall the event loop on the WAL path either.
+ */
+export function runInEvalSlice<T>(fn: () => T): T {
+  if (active) return fn();
+  return runWithEvalLimits(ambientLimits, fn);
+}
+
+/**
  * Runs `fn` (synchronous) with `limits` as the single-value limits that apply outside a
  * guarded slice, such as WAL changes applied to existing queries. Scoped rather than
  * global so two managers with different limits never see each other's.

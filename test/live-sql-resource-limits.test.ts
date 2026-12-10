@@ -156,6 +156,22 @@ describe("live SQL regular expressions never backtrack", () => {
     );
   });
 
+  it("bounds a quadratic global replacement in time even outside a request (WAL path)", () => {
+    const limits = { ...DEFAULT_LIVE_EVAL_LIMITS, maxEvalMs: 100 };
+    const started = performance.now();
+    assert.throws(
+      () =>
+        withAmbientLiveEvalLimits(limits, () =>
+          regexReplace("a".repeat(20_000), "a|a*b", "X", "g")
+        ),
+      (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxEvalMs"
+    );
+    assert.ok(performance.now() - started < 1_000);
+    // Short inputs are unaffected.
+    assert.equal(regexReplace("aab", "a|a*b", "X", "g"), "X");
+    assert.equal(regexReplace("aaa", "a|a*b", "X", "g"), "XXX");
+  });
+
   it("keeps the cached DFA bounded across many different inputs", () => {
     // Needs about 2^13 DFA states, more than the cache holds.
     const pattern = "[ab]*a[ab]{12}$";
@@ -308,6 +324,12 @@ describe("one /v1/query request cannot take the server down", () => {
     const res = await query("select concat_ws(repeat('x', 1048576), 'a') as v");
     assert.equal(res.status, 200, res.body);
     assert.ok(res.body.includes('"v":"a"'), res.body);
+  });
+
+  it("charges lpad and rpad for what they return when the fill is empty", async () => {
+    const res = await query("select lpad('a', 1048577, '') as l, rpad('a', 1048577, '') as r");
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"l":"a"') && res.body.includes('"r":"a"'), res.body);
   });
 
   const a40b = `${"a".repeat(40)}b`;
