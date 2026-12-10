@@ -1439,6 +1439,19 @@ export function createLiveQueryHttpHandler(
           request.signal
         );
         if (waitRes === "invalidated" || instance.isInvalidated()) {
+          if (
+            options.isRejectingNewResources?.() &&
+            !liveQueryManager.hasActiveQuery(sql, params)
+          ) {
+            const res = jsonResponse(
+              { message: "Server disk space is critically low, retry shortly" },
+              503,
+              effectiveSendCache
+            );
+            res.headers.set("retry-after", "5");
+            res.headers.set("cache-control", "no-store");
+            return attachExtraHeaders(res, extraAuthHeaders, forcePrivateCache);
+          }
           let fresh;
           try {
             fresh = await liveQueryManager.getOrCreateQuery({

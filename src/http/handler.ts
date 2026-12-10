@@ -940,7 +940,8 @@ export function createElectricCoreHandler(
           parsedReq,
           sseHeartbeatIntervalMs,
           sseTimeoutMs,
-          sendCacheHeaders
+          sendCacheHeaders,
+          options.isRejectingNewResources
         )
       );
     }
@@ -954,13 +955,27 @@ export function createElectricCoreHandler(
           shapeManager,
           parsedReq,
           livePollTimeoutMs,
-          sendCacheHeaders
+          sendCacheHeaders,
+          options.isRejectingNewResources
         )
       );
     }
 
     const readRes = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!readRes) {
+      if (
+        options.isRejectingNewResources?.() &&
+        !shapeManager.getActiveShapeByDefinition(parsedReq.definition)
+      ) {
+        const plan = jsonErrorPlan(
+          "Server disk space is critically low, retry shortly",
+          503,
+          sendCacheHeaders
+        );
+        plan.headers["retry-after"] = "5";
+        plan.headers["cache-control"] = "no-store";
+        return withExtraHeaders(plan);
+      }
       let replacementHandle: string | null = null;
       try {
         const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
@@ -1537,12 +1552,38 @@ async function serveLiveLongPollPlan(
   shapeManager: ShapeManager,
   parsedReq: ParsedShapeRequest,
   timeoutMs: number,
-  sendCacheHeaders: boolean
+  sendCacheHeaders: boolean,
+  isRejectingNewResources?: () => boolean
 ): Promise<ElectricResponsePlan> {
+  const rejectOrRecreateOnInvalidation = async (
+    fallbackHandle: string | null
+  ): Promise<ElectricResponsePlan> => {
+    if (
+      isRejectingNewResources?.() &&
+      !shapeManager.getActiveShapeByDefinition(parsedReq.definition)
+    ) {
+      const plan = jsonErrorPlan(
+        "Server disk space is critically low, retry shortly",
+        503,
+        sendCacheHeaders
+      );
+      plan.headers["retry-after"] = "5";
+      plan.headers["cache-control"] = "no-store";
+      return plan;
+    }
+    let replacement = fallbackHandle;
+    try {
+      const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+      replacement = fresh.handle;
+    } catch {
+      // Ignore
+    }
+    return mustRefetchPlan(replacement, sendCacheHeaders);
+  };
+
   let immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
   if (!immediate) {
-    const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-    return mustRefetchPlan(fresh.handle, sendCacheHeaders);
+    return rejectOrRecreateOnInvalidation(shape.nextHandleAfterInvalidation);
   }
 
   if (immediate.rawJsonItems.length === 0) {
@@ -1553,14 +1594,7 @@ async function serveLiveLongPollPlan(
     );
 
     if (waitResult === "invalidated" || shape.isInvalidated) {
-      let replacement = shape.nextHandleAfterInvalidation;
-      try {
-        const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-        replacement = fresh.handle;
-      } catch {
-        // Ignore
-      }
-      return mustRefetchPlan(replacement, sendCacheHeaders);
+      return rejectOrRecreateOnInvalidation(shape.nextHandleAfterInvalidation);
     }
 
     if (waitResult === "aborted") {
@@ -1573,8 +1607,7 @@ async function serveLiveLongPollPlan(
 
     immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
     if (!immediate) {
-      const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-      return mustRefetchPlan(fresh.handle, sendCacheHeaders);
+      return rejectOrRecreateOnInvalidation(shape.nextHandleAfterInvalidation);
     }
   }
 
@@ -1622,7 +1655,8 @@ function serveLiveSsePlan(
   parsedReq: ParsedShapeRequest,
   heartbeatIntervalMs: number,
   sseTimeoutMs: number,
-  sendCacheHeaders: boolean
+  sendCacheHeaders: boolean,
+  isRejectingNewResources?: () => boolean
 ): ElectricResponsePlan {
   let cursorOffset = parsedReq.offset;
   let closed = false;
@@ -1744,9 +1778,11 @@ function serveLiveSsePlan(
           if (closed || abortController.signal.aborted) break;
 
           if (waitRes === "invalidated" || shape.isInvalidated) {
-            void shapeManager
-              .getOrCreateShape(parsedReq.definition)
-              .catch(() => {});
+            if (!isRejectingNewResources?.()) {
+              void shapeManager
+                .getOrCreateShape(parsedReq.definition)
+                .catch(() => {});
+            }
             enqueueSseMessages([{ headers: { control: "must-refetch" } }]);
             break;
           }

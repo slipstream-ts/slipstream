@@ -738,13 +738,27 @@ export class ResourceGuard {
       }
       if (!evictedAny) break;
 
-      this.reclaimAll("TRUNCATE");
-      const snap = this.sampleDiskUsage();
+      // Reclaim all freed pages from this eviction (in bounded passes) before evicting
+      // another handle, so deleting one large >16 MiB shape can relieve pressure alone.
+      let snap = this.sampleDiskUsage();
+      for (let pass = 0; pass < 16; pass++) {
+        const beforeBytes = snap?.sqliteBytes ?? 0;
+        this.reclaimAll("TRUNCATE");
+        const nextSnap = this.sampleDiskUsage();
+        if (!nextSnap) {
+          snap = null;
+          break;
+        }
+        snap = nextSnap;
+        this.lastSnapshot = snap;
+        const lvl = this.classifyPressure(snap);
+        if (stopBelow === "soft" && lvl === "healthy") return { shapes, queries };
+        if (stopBelow === "high" && (lvl === "healthy" || lvl === "soft")) {
+          return { shapes, queries };
+        }
+        if (nextSnap.sqliteBytes >= beforeBytes) break;
+      }
       if (!snap) break;
-      this.lastSnapshot = snap;
-      const lvl = this.classifyPressure(snap);
-      if (stopBelow === "soft" && lvl === "healthy") break;
-      if (stopBelow === "high" && (lvl === "healthy" || lvl === "soft")) break;
     }
 
     return { shapes, queries };

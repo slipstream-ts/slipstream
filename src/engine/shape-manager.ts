@@ -1710,11 +1710,25 @@ export class ShapeManager implements ResourceGuardShapeTarget {
     return true;
   }
 
+  private hasActiveDependentChildren(handle: string): boolean {
+    const deps = this.dependentChildren.get(handle);
+    if (!deps || deps.size === 0) return false;
+    for (const child of Array.from(deps)) {
+      if (child.isInvalidated) {
+        deps.delete(child);
+      }
+    }
+    if (deps.size === 0) {
+      this.dependentChildren.delete(handle);
+      return false;
+    }
+    return true;
+  }
+
   evictShapeByHandle(handle: string): boolean {
     const inst = this.byHandle.get(handle);
     if (!inst || inst.isInvalidated) return false;
-    const deps = this.dependentChildren.get(handle);
-    if (deps && deps.size > 0) return false;
+    if (this.hasActiveDependentChildren(handle)) return false;
     return this.deleteShape({ handle });
   }
 
@@ -1735,8 +1749,7 @@ export class ShapeManager implements ResourceGuardShapeTarget {
         this.lastAccessByHandle.delete(handle);
         continue;
       }
-      const deps = this.dependentChildren.get(handle);
-      if (deps && deps.size > 0) continue;
+      if (this.hasActiveDependentChildren(handle)) continue;
       if (idleOnly && inst.hasActiveWaiters) continue;
       out.push({
         kind: "shape",
