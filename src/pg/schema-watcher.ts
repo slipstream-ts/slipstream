@@ -114,6 +114,11 @@ export interface SchemaWatcherOptions {
    * built on it can record them (and a restart does not report them).
    */
   onPartitionsAccepted?: (relation: RelationInfo, added: PartitionRef[]) => void;
+  /**
+   * Runs after the tables are compared, in the same check and under the same deadline:
+   * verifies (and repairs) the publication the tables are replicated through.
+   */
+  checkPublication?: () => Promise<void>;
   /** Time between checks. 0 or less: only explicit `check()` calls. */
   intervalMs: number;
   /** A check that takes longer is abandoned (and its connection closed). Default 30 s. */
@@ -296,13 +301,6 @@ export class SchemaWatcher {
   }
 
   private async runCheck(): Promise<SchemaCheckResult> {
-    const relations = [...this.options.relationsInUse()];
-    const checked = new Set(
-      relations.map((r) => r.oid).filter((oid) => Number.isInteger(oid) && oid > 0 && oid <= 0xffff_ffff)
-    );
-    const oids = [...checked];
-    if (oids.length === 0) return { checkedTables: 0, stale: [] };
-
     // One deadline for every read of the check: a connection that stops answering must not
     // hold the check (and, at startup, the server) forever.
     const timeoutMs = this.options.timeoutMs ?? 30_000;
@@ -319,6 +317,23 @@ export class SchemaWatcher {
         }),
       ]).finally(() => clearTimeout(timer));
     };
+    const result = await this.checkTables(bounded);
+    if (this.options.checkPublication && !this.stopped) {
+      await bounded(this.options.checkPublication());
+    }
+    return result;
+  }
+
+  private async checkTables(
+    bounded: <T>(read: Promise<T>) => Promise<T>
+  ): Promise<SchemaCheckResult> {
+    const relations = [...this.options.relationsInUse()];
+    const checked = new Set(
+      relations.map((r) => r.oid).filter((oid) => Number.isInteger(oid) && oid > 0 && oid <= 0xffff_ffff)
+    );
+    const oids = [...checked];
+    if (oids.length === 0) return { checkedTables: 0, stale: [] };
+
     const catalog = await bounded(this.options.readCatalog(oids));
 
     // Only relations still in use once the catalog is read: a replication `Relation` message
@@ -513,6 +528,11 @@ export class CatalogReader {
     return new Set(rows.map((r) => Number(r.oid)));
   }
 
+  /** Runs any read-only query on the check's connection. */
+  query(sql: string): Promise<Awaited<ReturnType<PostgresWireClient["query"]>>> {
+    return this.run(sql);
+  }
+
   private async run(sql: string): Promise<Awaited<ReturnType<PostgresWireClient["query"]>>> {
     let client = this.client;
     try {
@@ -584,6 +604,10 @@ export async function startSchemaWatcher(options: {
   intervalMs: number;
   shapes: ShapeSchemaTarget;
   liveQueries: LiveQuerySchemaTarget;
+  /** Verifies the publication on each check, reading through the check's connection. */
+  checkPublication?: (
+    read: (sql: string) => Promise<Awaited<ReturnType<PostgresWireClient["query"]>>>
+  ) => Promise<void>;
   log?: (entry: Record<string, unknown>) => void;
 }): Promise<RunningSchemaWatcher> {
   const reader = new CatalogReader(options.databaseUrl, options.pgStreamFactory);
@@ -627,6 +651,9 @@ export async function startSchemaWatcher(options: {
       }
     },
     onPartitionsAccepted: (relation, added) => options.shapes.adoptEmptyPartitions(relation, added),
+    checkPublication: options.checkPublication
+      ? () => options.checkPublication!((sql) => reader.query(sql))
+      : undefined,
     intervalMs: options.intervalMs,
     onTimeout: () => reader.reset(),
     log,
