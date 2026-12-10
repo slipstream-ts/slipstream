@@ -6,6 +6,7 @@ export * from "./types.ts";
 export * from "./offset.ts";
 export * from "./pg/oids.ts";
 export * from "./pg/xid.ts";
+export * from "./pg/commit-visibility.ts";
 export * from "./pg/pgoutput.ts";
 export * from "./pg/ingestor.ts";
 export * from "./pg/publication-manager.ts";

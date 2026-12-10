@@ -212,6 +212,7 @@ export default defineAuth({
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
+| `ELECTRIC_COMMIT_VISIBILITY_WAIT_MS` | `5000` | How long a new shape or live query waits for a commit that has been replicated but is not visible to queries yet (synchronous replication), before answering `503` with `Retry-After`. See [docs/deploy-tuning.md](docs/deploy-tuning.md#synchronous-replication) |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
 

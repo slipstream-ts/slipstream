@@ -20,6 +20,7 @@ import {
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
 import { compareOffsets, isValidShapeOffset } from "../offset.ts";
+import { CommitNotVisibleError } from "../pg/commit-visibility.ts";
 import type { ControlMessage } from "../types.ts";
 import {
   LiveQueryManager,
@@ -1934,6 +1935,11 @@ function mapQueryErrorToResponse(
     err instanceof LiveSqlValidationError
   ) {
     return jsonResponse({ message: err.message }, err.statusCode, sendCacheHeaders);
+  }
+  if (err instanceof CommitNotVisibleError) {
+    const res = jsonResponse({ message: err.message }, err.statusCode, false);
+    res.headers.set("retry-after", "1");
+    return res;
   }
   if (err instanceof LiveQueryQuotaExceededError) {
     const res = jsonResponse({ message: err.message }, err.statusCode, false);

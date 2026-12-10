@@ -1536,6 +1536,8 @@ export class LiveQueryManager {
    * and isolating per-query errors.
    */
   public async applyTransaction(tx: CommittedTransaction): Promise<void> {
+    // A snapshot taken from here on must show this commit (see `commit-visibility.ts`).
+    this.snapshotProvider.noteReplicatedCommit?.(tx.xid);
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
     }

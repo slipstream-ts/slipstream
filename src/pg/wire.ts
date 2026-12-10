@@ -42,6 +42,12 @@ import {
   normalizeWireValue,
   resolvePgTypeOid,
 } from "./oids.ts";
+import {
+  CommitNotVisibleError,
+  CommitVisibilityGate,
+  type SnapshotVisibilityRequirement,
+  unmetVisibility,
+} from "./commit-visibility.ts";
 import { parsePgSnapshot } from "./xid.ts";
 
 const textEncoder = new TextEncoder();
@@ -1699,15 +1705,35 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   }> = [];
   private activeConnections = 0;
   private closed = false;
+  /**
+   * Replicated commits no snapshot has shown as finished yet. Every snapshot this
+   * provider takes waits until it shows them all (see `captureSnapshotContext`).
+   */
+  readonly commitVisibility: CommitVisibilityGate;
 
   constructor(
     databaseUrl: string,
     streamFactory?: () => PgTransportStream | Promise<PgTransportStream>,
-    maxConnections = 4
+    maxConnections = 4,
+    options: { commitVisibilityWaitMs?: number } = {}
   ) {
     this.databaseUrl = databaseUrl;
     this.streamFactory = streamFactory;
     this.maxConnections = Math.max(1, maxConnections);
+    this.commitVisibility = new CommitVisibilityGate(options.commitVisibilityWaitMs);
+    this.commitVisibility.probe = async () => {
+      if (this.closed) return undefined;
+      return this.withClient(async (client) => {
+        const res = await client.query("SELECT pg_current_snapshot()::text AS snapshot");
+        const text = res[0]?.rows[0]?.snapshot;
+        return text ? parsePgSnapshot(text) : undefined;
+      });
+    };
+  }
+
+  /** Tells the provider that replication delivered the commit of `xid`. */
+  noteReplicatedCommit(xid: number): void {
+    this.commitVisibility.noteCommit(xid);
   }
 
   private async withClient<T>(
@@ -1816,7 +1842,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     await Promise.allSettled(toClose.map((c) => c.close()));
   }
 
-  async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
+  async queryTableSnapshot(
+    def: ShapeDefinition,
+    visibility?: SnapshotVisibilityRequirement
+  ): Promise<TableSnapshot> {
     if (this.streamFactory) {
       return this.withClient(async (client) => {
         const relation = await this.fetchRelationMetadata(
@@ -1831,7 +1860,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         }
 
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-        const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+        const { lsn, pgSnapshot } = await this.captureSnapshotContext(
+          client,
+          visibility
+        );
 
         let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
         let bindParams: unknown[] = [];
@@ -1853,7 +1885,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       def,
       (batch) => {
         for (const r of batch) collected.push(r);
-      }
+      },
+      undefined,
+      undefined,
+      visibility
     );
     return { relation, lsn, pgSnapshot, rows: collected };
   }
@@ -1865,10 +1900,11 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       meta: { relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }
     ) => void | Promise<void>,
     batchSize = 2000,
-    knownRelation?: RelationInfo
+    knownRelation?: RelationInfo,
+    visibility?: SnapshotVisibilityRequirement
   ): Promise<{ relation: RelationInfo; lsn: bigint; pgSnapshot?: PgSnapshot }> {
     if (this.streamFactory) {
-      const snap = await this.queryTableSnapshot(def);
+      const snap = await this.queryTableSnapshot(def, visibility);
       const meta = {
         relation: snap.relation,
         lsn: snap.lsn,
@@ -1892,7 +1928,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
 
-      const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+      const { lsn, pgSnapshot } = await this.captureSnapshotContext(
+        client,
+        visibility
+      );
       const meta = { relation, lsn, pgSnapshot };
 
       let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
@@ -1920,7 +1959,8 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   async querySubsetSnapshot(
     def: ShapeDefinition,
     subset: SubsetParams,
-    knownRelation?: RelationInfo
+    knownRelation?: RelationInfo,
+    visibility?: SnapshotVisibilityRequirement
   ): Promise<SubsetSnapshotResult> {
     return this.withClient(async (client) => {
       const relation =
@@ -1932,7 +1972,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
 
-      const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+      const { lsn, pgSnapshot } = await this.captureSnapshotContext(
+        client,
+        visibility
+      );
 
       const baseParams = def.where
         ? buildOrderedParamList(def.params, def.where)
@@ -1985,7 +2028,8 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     schema: string,
     table: string,
     whereClause?: string,
-    params?: unknown[]
+    params?: unknown[],
+    visibility?: SnapshotVisibilityRequirement
   ): Promise<{
     relation: RelationInfo;
     lsn: bigint;
@@ -1999,7 +2043,12 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
 
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
+      // This is the read of rows a subquery newly selects. A failure resets the shape
+      // for all its clients, so it always waits the full limit for an invisible commit.
+      const { lsn, pgSnapshot } = await this.captureSnapshotContext(
+        client,
+        visibility ?? this.commitVisibility.requirement(true)
+      );
 
       let sql = `SELECT * FROM ${quoteIdent(schema)}.${quoteIdent(table)}`;
       if (whereClause) {
@@ -2047,17 +2096,49 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     });
   }
 
+  /**
+   * Takes the snapshot of the `REPEATABLE READ` transaction the caller has just begun
+   * on `client`, and returns it only once it shows every replicated commit as finished.
+   *
+   * A commit can reach the server through replication before Postgres makes it visible
+   * to queries (see `commit-visibility.ts`). A snapshot taken in that window is thrown
+   * away and taken again in a new transaction after a short wait. `visibility` is given
+   * by a caller on another thread (the snapshot worker); otherwise the provider's own
+   * gate is read here, as late as possible before Postgres takes the snapshot.
+   */
   private async captureSnapshotContext(
-    client: PostgresWireClient
+    client: PostgresWireClient,
+    visibility?: SnapshotVisibilityRequirement
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
-    const res = await client.query(
-      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot"
-    );
-    const row = res[0]?.rows[0];
-    const lsn = parseLsn(row?.lsn ?? "0/0");
-    const snapStr = row?.snapshot ?? null;
-    const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
-    return { lsn, pgSnapshot };
+    let required = visibility ?? this.commitVisibility.requirement();
+    const startedAt = Date.now();
+    let delayMs = 1;
+    for (;;) {
+      const res = await client.query(
+        "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot"
+      );
+      const row = res[0]?.rows[0];
+      const lsn = parseLsn(row?.lsn ?? "0/0");
+      const snapStr = row?.snapshot ?? null;
+      const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
+      if (!pgSnapshot) return { lsn, pgSnapshot };
+      this.commitVisibility.confirm(pgSnapshot);
+      required = required && unmetVisibility(required, pgSnapshot);
+      if (!required) return { lsn, pgSnapshot };
+
+      const remainingMs = required.maxWaitMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) {
+        this.commitVisibility.noteTimeout();
+        throw new CommitNotVisibleError();
+      }
+      // End the transaction before waiting, so the wait holds no snapshot open.
+      await client.query("ROLLBACK");
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, Math.min(delayMs, remainingMs))
+      );
+      delayMs = Math.min(delayMs * 2, 50);
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    }
   }
 
   private normalizeResultRows(

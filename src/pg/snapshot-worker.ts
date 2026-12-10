@@ -21,6 +21,11 @@ import type {
   SubsetSnapshotResult,
   TableSnapshot,
 } from "../types.ts";
+import {
+  CommitNotVisibleError,
+  type CommitVisibilityGate,
+  type SnapshotVisibilityRequirement,
+} from "./commit-visibility.ts";
 import { PostgresSnapshotProvider } from "./wire.ts";
 
 type WorkerRpcRequest =
@@ -29,6 +34,7 @@ type WorkerRpcRequest =
       databaseUrl: string;
       action: "queryTableSnapshot";
       def: ShapeDefinition;
+      visibility?: SnapshotVisibilityRequirement;
     }
   | {
       id: number;
@@ -37,6 +43,7 @@ type WorkerRpcRequest =
       def: ShapeDefinition;
       batchSize: number;
       knownRelation?: RelationInfo;
+      visibility?: SnapshotVisibilityRequirement;
     }
   | {
       id: number;
@@ -45,6 +52,7 @@ type WorkerRpcRequest =
       def: ShapeDefinition;
       subset: SubsetParams;
       knownRelation?: RelationInfo;
+      visibility?: SnapshotVisibilityRequirement;
     }
   | {
       id: number;
@@ -54,6 +62,7 @@ type WorkerRpcRequest =
       table: string;
       where?: string;
       params?: unknown[];
+      visibility?: SnapshotVisibilityRequirement;
     }
   | {
       id: number;
@@ -153,7 +162,10 @@ if (!isMainThread && parentPort) {
       const provider = getProvider(req.databaseUrl);
       switch (req.action) {
         case "queryTableSnapshot": {
-          const result = await provider.queryTableSnapshot(req.def);
+          const result = await provider.queryTableSnapshot(
+            req.def,
+            req.visibility
+          );
           port.postMessage({
             id: req.id,
             type: "done",
@@ -197,7 +209,8 @@ if (!isMainThread && parentPort) {
                 } satisfies WorkerRpcResponse);
               },
               req.batchSize,
-              req.knownRelation
+              req.knownRelation,
+              req.visibility
             );
             port.postMessage({
               id: req.id,
@@ -213,7 +226,8 @@ if (!isMainThread && parentPort) {
           const result = await provider.querySubsetSnapshot(
             req.def,
             req.subset,
-            req.knownRelation
+            req.knownRelation,
+            req.visibility
           );
           port.postMessage({
             id: req.id,
@@ -227,7 +241,8 @@ if (!isMainThread && parentPort) {
             req.schema,
             req.table,
             req.where,
-            req.params
+            req.params,
+            req.visibility
           );
           port.postMessage({
             id: req.id,
@@ -302,6 +317,11 @@ export interface WorkerSnapshotProviderOptions {
    * on small machines; a new one starts in a few ms when the next snapshot arrives.
    */
   idleTimeoutMs?: number;
+  /**
+   * How long a snapshot waits for a replicated commit that queries cannot see yet
+   * (default 5 s), see `commit-visibility.ts`.
+   */
+  commitVisibilityWaitMs?: number;
 }
 
 export class WorkerSnapshotProvider implements SnapshotProvider {
@@ -318,7 +338,22 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     this.databaseUrl = options.databaseUrl;
     this.maxWorkers = options.poolSize ?? defaultSnapshotWorkerCount();
     this.idleTimeoutMs = options.idleTimeoutMs ?? 30_000;
-    this.fallback = new PostgresSnapshotProvider(options.databaseUrl);
+    this.fallback = new PostgresSnapshotProvider(options.databaseUrl, undefined, 4, {
+      commitVisibilityWaitMs: options.commitVisibilityWaitMs,
+    });
+  }
+
+  /**
+   * One gate for all threads: it lives with the main-thread provider. Each request to
+   * a worker carries what its snapshot must show, read when the request is sent.
+   */
+  get commitVisibility(): CommitVisibilityGate {
+    return this.fallback.commitVisibility;
+  }
+
+  /** Tells the provider that replication delivered the commit of `xid`. */
+  noteReplicatedCommit(xid: number): void {
+    this.fallback.commitVisibility.noteCommit(xid);
   }
 
   async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
@@ -489,6 +524,9 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
 
           if (msg.type === "meta") {
             pending.meta = msg.meta;
+            if (msg.meta.pgSnapshot) {
+              this.fallback.commitVisibility.confirm(msg.meta.pgSnapshot);
+            }
             return;
           }
 
@@ -543,8 +581,14 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           }
 
           if (msg.type === "error") {
-            const err = new Error(msg.message);
-            err.name = msg.name;
+            let err: Error;
+            if (msg.name === "CommitNotVisibleError") {
+              err = new CommitNotVisibleError(msg.message);
+              this.fallback.commitVisibility.noteTimeout();
+            } else {
+              err = new Error(msg.message);
+              err.name = msg.name;
+            }
             pending.batchChain.then(
               () => pending.reject(pending.batchError ?? err),
               (chainErr) =>
@@ -554,6 +598,12 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
                 )
             );
           } else {
+            const snapshotOfResult = (
+              msg.result as { pgSnapshot?: PgSnapshot } | null | undefined
+            )?.pgSnapshot;
+            if (snapshotOfResult) {
+              this.fallback.commitVisibility.confirm(snapshotOfResult);
+            }
             pending.batchChain
               .then(() => {
                 if (pending.batchError) {
@@ -662,7 +712,13 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
         resolve: resolve as (v: unknown) => void,
         reject,
       });
-      slot.worker.postMessage(req);
+      // Read as late as possible: commits noted after this point are in the caller's
+      // buffer, and the worker takes the snapshot only after it receives the message.
+      const visibility =
+        req.action === "getRelationInfo" || req.action === "getRelationInfoByOid"
+          ? undefined
+          : this.fallback.commitVisibility.requirement(req.action === "queryRows");
+      slot.worker.postMessage(visibility ? { ...req, visibility } : req);
     });
   }
 }

@@ -1361,6 +1361,9 @@ export class ShapeManager {
    * move-in snapshots require async Postgres queries.
    */
   applyTransaction(tx: CommittedTransaction): void | Promise<void> {
+    // From here on a new shape's first read must show this commit (it is not in that
+    // shape's buffer), and Postgres may not have made it visible to queries yet.
+    this.snapshotProvider.noteReplicatedCommit?.(tx.xid);
     for (const buf of this.inFlightWalBuffers) {
       buf.push(tx);
     }

@@ -93,6 +93,13 @@ export interface ElectricServerConfig {
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
   snapshotWorkerPoolSize?: number;
+  /**
+   * How long (ms) a new shape or live query waits for a commit that replication has
+   * already delivered but Postgres has not made visible to queries yet, before the
+   * request is answered 503 with Retry-After (default 5000,
+   * `ELECTRIC_COMMIT_VISIBILITY_WAIT_MS`).
+   */
+  commitVisibilityWaitMs?: number;
   snapshotBatchSize?: number;
   onShapeError?: (handle: string, error: Error) => void;
   onQueryError?: (handle: string, error: Error) => void;
@@ -188,6 +195,10 @@ export async function startElectricServer(
     (Boolean(config.databaseUrl && !config.pgStreamFactory) &&
       workerPoolSize !== 0);
 
+  const commitVisibilityWaitMs =
+    config.commitVisibilityWaitMs ??
+    envNumber("ELECTRIC_COMMIT_VISIBILITY_WAIT_MS");
+
   const snapshotProvider: SnapshotProvider | null =
     config.snapshotProvider ??
     (config.databaseUrl
@@ -195,8 +206,14 @@ export async function startElectricServer(
         ? new WorkerSnapshotProvider({
             databaseUrl: config.databaseUrl,
             poolSize: workerPoolSize,
+            commitVisibilityWaitMs,
           })
-        : new PostgresSnapshotProvider(config.databaseUrl, config.pgStreamFactory)
+        : new PostgresSnapshotProvider(
+            config.databaseUrl,
+            config.pgStreamFactory,
+            undefined,
+            { commitVisibilityWaitMs }
+          )
       : null);
 
   if (!snapshotProvider) {

@@ -83,6 +83,30 @@ SELECT pg_drop_replication_slot('electric_ts_slot_default');
 DROP PUBLICATION IF EXISTS electric_ts_publication_default;
 ```
 
+## Synchronous replication
+
+With `synchronous_standby_names` set (for example Patroni in synchronous mode), Postgres writes a
+commit to the WAL, waits for the standby, and only then lets queries see the transaction. Logical
+replication sends the commit to electric-ts as soon as it is in the WAL. Two things follow.
+
+- **New shapes and live queries wait for commits in that state.** A first read taken during the
+  wait would not contain the commit, and the commit would never reach that shape. So electric-ts
+  checks every snapshot against the commits it has received and takes the snapshot again until it
+  shows them all. With a healthy standby this adds one standby round trip, and only when a commit
+  is waiting at that moment. If a commit stays invisible for `ELECTRIC_COMMIT_VISIBILITY_WAIT_MS`
+  (default 5000, for example while the standby is down), the request gets `503` with
+  `Retry-After: 1`; shapes that already exist keep serving. A shape filtered by a subquery reads
+  rows the same way when rows move into it; if that read runs into the limit the shape is reset
+  and its clients refetch.
+- **Clients of existing shapes can see a row before the application's `COMMIT` returns.** If the
+  primary fails before the standby has the commit, clients hold a row that the promoted standby
+  does not have. On Postgres 17 and later, list the standby's physical replication slot in
+  `synchronized_standby_slots` to make logical replication wait until the standby has received
+  the WAL.
+
+Without synchronous replication the same window exists but lasts microseconds, and the same check
+covers it.
+
 ## Small machines (256–512 MB)
 
 Measured with `scripts/mem-profile.ts` (200k-row table, one full-table shape plus 2,000 filtered

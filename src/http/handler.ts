@@ -28,6 +28,7 @@ import {
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
+import { CommitNotVisibleError } from "../pg/commit-visibility.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import { PostgresQueryError } from "../pg/wire.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
@@ -791,6 +792,9 @@ export function createElectricCoreHandler(
               sendCacheHeaders
             );
           }
+          if (err instanceof CommitNotVisibleError) {
+            return retryableUnavailablePlan(err.message, sendCacheHeaders);
+          }
           if (isTransientDatabaseError(err)) {
             return transientDatabaseErrorPlan(sendCacheHeaders);
           }
@@ -1133,6 +1137,9 @@ async function serveSubsetSnapshotPlan(
   } catch (err) {
     if (err instanceof ShapeValidationError) {
       return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+    }
+    if (err instanceof CommitNotVisibleError) {
+      return retryableUnavailablePlan(err.message, sendCacheHeaders);
     }
     if (isTransientDatabaseError(err)) {
       return transientDatabaseErrorPlan(sendCacheHeaders);
