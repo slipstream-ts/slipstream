@@ -5,6 +5,7 @@
  * `compileExpression` / `compileOrderBy`.
  */
 
+import { parseSync, type SortBy } from "libpg-query";
 import { ShapeValidationError } from "../engine/key.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
 import type {
@@ -18,7 +19,7 @@ import {
   compileWhereClause,
   sqlCompareValues,
 } from "./evaluator.ts";
-import { SqlSyntaxError, tokenizeWhereClause } from "./lexer.ts";
+import { SqlSyntaxError } from "./lexer.ts";
 
 function quoteIdent(ident: string): string {
   return `"${ident.replace(/"/g, '""')}"`;
@@ -189,86 +190,65 @@ export function compileSerializedOrderBy(
  * Parses and validates a SQL `ORDER BY` clause (`col1 ASC NULLS FIRST, "col2" DESC`).
  */
 export function parseOrderBySql(orderBySql: string): ParsedOrderByItem[] {
-  const tokens = tokenizeWhereClause(orderBySql);
-  const items: ParsedOrderByItem[] = [];
-  let pos = 0;
-
-  while (pos < tokens.length && tokens[pos]!.type !== "EOF") {
-    let tok = tokens[pos]!;
-    if (tok.type !== "IDENT" && tok.type !== "QUOTED_IDENT") {
-      throw new ShapeValidationError(
-        "subset.order_by",
-        `Invalid ORDER BY column at "${tok.value}"`
-      );
-    }
-    pos++;
-    let colName = tok.value;
-    // Allow optional table qualifier `tbl.col`
-    if (tokens[pos]?.type === "DOT") {
-      pos++;
-      const next = tokens[pos];
-      if (!next || (next.type !== "IDENT" && next.type !== "QUOTED_IDENT")) {
-        throw new ShapeValidationError(
-          "subset.order_by",
-          "Expected column identifier after '.'"
-        );
-      }
-      colName = next.value;
-      pos++;
-    }
-
-    let direction: "asc" | "desc" = "asc";
-    tok = tokens[pos]!;
-    if (
-      (tok.type === "IDENT" || tok.type === "KEYWORD") &&
-      (tok.value.toUpperCase() === "ASC" || tok.value.toUpperCase() === "DESC")
-    ) {
-      direction = tok.value.toUpperCase() === "DESC" ? "desc" : "asc";
-      pos++;
-    }
-
-    // PostgreSQL default: ASC -> NULLS LAST, DESC -> NULLS FIRST
-    let nulls: "first" | "last" = direction === "asc" ? "last" : "first";
-    tok = tokens[pos]!;
-    if (
-      (tok.type === "IDENT" || tok.type === "KEYWORD") &&
-      tok.value.toUpperCase() === "NULLS"
-    ) {
-      pos++;
-      const nullsTok = tokens[pos];
-      const upper = nullsTok?.value.toUpperCase();
-      if (upper !== "FIRST" && upper !== "LAST") {
-        throw new ShapeValidationError(
-          "subset.order_by",
-          `Expected FIRST or LAST after NULLS`
-        );
-      }
-      nulls = upper === "FIRST" ? "first" : "last";
-      pos++;
-    }
-
-    items.push({ column: colName, direction, nulls });
-
-    if (tokens[pos]?.type === "COMMA") {
-      pos++;
-      if (tokens[pos]?.type === "EOF") {
-        throw new ShapeValidationError(
-          "subset.order_by",
-          "Trailing comma in ORDER BY"
-        );
-      }
-    } else if (tokens[pos]?.type !== "EOF") {
-      throw new ShapeValidationError(
-        "subset.order_by",
-        `Unexpected token "${tokens[pos]!.value}" in ORDER BY`
-      );
-    }
+  if (orderBySql.includes("\0")) {
+    throw new SqlSyntaxError("Query must not contain a NUL (U+0000) character", orderBySql.indexOf("\0"));
   }
-
-  if (items.length === 0) {
+  if (!orderBySql.trim()) {
     throw new ShapeValidationError("subset.order_by", "can't be empty");
   }
-  return items;
+  let parsed;
+  try {
+    parsed = parseSync(`SELECT 1 ORDER BY ${orderBySql}`);
+  } catch (err) {
+    throw new ShapeValidationError(
+      "subset.order_by",
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+  const stmts = parsed.stmts ?? [];
+  const selectStmt =
+    stmts.length === 1 && stmts[0]?.stmt && "SelectStmt" in stmts[0].stmt
+      ? stmts[0].stmt.SelectStmt
+      : undefined;
+  const sortClause = selectStmt?.sortClause ?? [];
+  if (
+    !selectStmt ||
+    sortClause.length === 0 ||
+    selectStmt.limitCount ||
+    selectStmt.limitOffset ||
+    selectStmt.whereClause ||
+    selectStmt.groupClause?.length
+  ) {
+    throw new ShapeValidationError("subset.order_by", "Invalid ORDER BY clause");
+  }
+
+  return sortClause.map((entry) => {
+    const sb = (entry as { SortBy?: SortBy }).SortBy;
+    const fields =
+      sb?.node && "ColumnRef" in sb.node && sb.node.ColumnRef?.fields
+        ? sb.node.ColumnRef.fields
+        : null;
+    if (!sb || !fields || fields.length === 0 || fields.length > 2) {
+      throw new ShapeValidationError(
+        "subset.order_by",
+        "Invalid ORDER BY clause: items must be column references"
+      );
+    }
+    const lastField = fields[fields.length - 1] as { String?: { sval?: string } };
+    const colName = lastField?.String?.sval;
+    if (!colName) {
+      throw new ShapeValidationError(
+        "subset.order_by",
+        "Expected column identifier in ORDER BY"
+      );
+    }
+    const direction: "asc" | "desc" =
+      sb.sortby_dir === "SORTBY_DESC" ? "desc" : "asc";
+    let nulls: "first" | "last" = direction === "asc" ? "last" : "first";
+    if (sb.sortby_nulls === "SORTBY_NULLS_FIRST") nulls = "first";
+    else if (sb.sortby_nulls === "SORTBY_NULLS_LAST") nulls = "last";
+    return { column: colName, direction, nulls };
+  });
 }
 
 /**
