@@ -15,7 +15,7 @@ import {
   baseCorsHeaders,
   parseCorsOrigins,
 } from "./headers.ts";
-import { PublicationManager, type PublicationRepair } from "../pg/publication-manager.ts";
+import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
   describeSlotCheck,
@@ -31,6 +31,16 @@ import type { ShapeLogStore } from "../storage/interface.ts";
 import { SqliteShapeLogStore } from "../storage/sqlite.ts";
 import type { SnapshotProvider } from "../types.ts";
 import { startSchemaWatcher } from "../pg/schema-watcher.ts";
+import type { PublicationRepair } from "../pg/publication-manager.ts";
+import {
+  MAX_REPLICATION_BACKOFF_MS,
+  MIN_REPLICATION_BACKOFF_MS,
+  STABLE_REPLICATION_MS,
+  isPublicationMissingError,
+  requestReplicationReset,
+  sleepOrWake,
+  type ReplicationControl,
+} from "../pg/replication-control.ts";
 import {
   createElectricCoreHandler,
   createElectricHttpHandler,
@@ -2256,53 +2266,6 @@ async function runReplicationWithReconnect(opts: {
       await client.close().catch(() => {});
     }
   }
-}
-
-const MIN_REPLICATION_BACKOFF_MS = 200;
-const MAX_REPLICATION_BACKOFF_MS = 10_000;
-/** A stream up at least this long counts as healthy, and its next failure retries fast. */
-const STABLE_REPLICATION_MS = 10_000;
-
-/**
- * Lets the rest of the server make the replication loop start over from a fresh slot,
- * dropping every shape and live query (clients get 409 and refetch).
- */
-interface ReplicationControl {
-  /** Why the next connection must recreate the slot, or null. */
-  forceReset: string | null;
-  /** The connection the loop is using now, closed to interrupt it. */
-  client: PostgresWireClient | null;
-  /** Ends the loop's wait between attempts early. */
-  wake: (() => void) | null;
-}
-
-function requestReplicationReset(control: ReplicationControl, reason: string): void {
-  control.forceReset = reason;
-  const client = control.client;
-  if (client) void client.close().catch(() => {});
-  control.wake?.();
-}
-
-/** `publication "<name>" does not exist`, from pgoutput, for our publication. */
-export function isPublicationMissingError(message: string, publicationName: string): boolean {
-  const m = /publication "((?:[^"]|"")*)" does not exist/.exec(message);
-  return m !== null && m[1]!.replace(/""/g, '"') === publicationName;
-}
-
-function sleepOrWake(ms: number, signal: AbortSignal, control: ReplicationControl): Promise<void> {
-  if (signal.aborted || ms <= 0 || control.forceReset !== null) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", done);
-      if (control.wake === done) control.wake = null;
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    if (typeof timer === "object" && "unref" in timer) timer.unref();
-    signal.addEventListener("abort", done, { once: true });
-    control.wake = done;
-  });
 }
 
 function envNumber(name: string): number | undefined {

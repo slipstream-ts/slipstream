@@ -16,7 +16,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { isPublicationMissingError, startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
+import { isPublicationMissingError } from "../src/pg/replication-control.ts";
 import {
   describePublicationProblems,
   inspectPublication,
