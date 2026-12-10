@@ -21,7 +21,6 @@ import {
   describeSlotCheck,
   recreateReplicationSlot,
 } from "../pg/replication-slot.ts";
-import { startSchemaWatcher } from "../pg/schema-watcher.ts";
 import { WorkerSnapshotProvider } from "../pg/snapshot-worker.ts";
 import {
   PostgresSnapshotProvider,
@@ -31,6 +30,7 @@ import {
 import type { ShapeLogStore } from "../storage/interface.ts";
 import { SqliteShapeLogStore } from "../storage/sqlite.ts";
 import type { SnapshotProvider } from "../types.ts";
+import { startSchemaWatcher } from "../pg/schema-watcher.ts";
 import {
   createElectricCoreHandler,
   createElectricHttpHandler,
