@@ -205,7 +205,7 @@ export default defineAuth({
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
 | `PORT` | `3000` | HTTP/HTTPS listen port |
-| `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
+| `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs. Accepts true/false, 1/0, yes/no, on/off; any other value stops startup |
 | `ELECTRIC_TLS_CERT` | *(unset)* | Explicit path to TLS certificate PEM file (enables HTTPS + HTTP/2) |
 | `ELECTRIC_TLS_KEY` | *(unset)* | Explicit path to TLS private key PEM file |
 | `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |

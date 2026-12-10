@@ -468,6 +468,32 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
   });
 
   describe("CLI TLS resolution & mkcert auto-discovery", () => {
+    it("rejects unrecognised ELECTRIC_HTTPS values instead of serving plain HTTP (issue 93)", () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-https-env-"));
+      try {
+        for (const bad of ["ture", "enabled", "y", "2"]) {
+          assert.throws(
+            () => resolveTlsConfig({ argv: [], env: { ELECTRIC_HTTPS: bad }, cwd: tmpDir }),
+            /Invalid ELECTRIC_HTTPS value/,
+            bad
+          );
+        }
+        // Any spelling of "on" asks for HTTPS (and fails here: no certificate).
+        for (const on of ["true", "TRUE", "1", "yes", "On", " true "]) {
+          assert.throws(
+            () => resolveTlsConfig({ argv: [], env: { ELECTRIC_HTTPS: on }, cwd: tmpDir }),
+            /no TLS certificate was found/,
+            on
+          );
+        }
+        for (const off of ["false", "FALSE", "0", "no", "off", ""]) {
+          assert.equal(resolveTlsConfig({ argv: [], env: { ELECTRIC_HTTPS: off }, cwd: tmpDir }), undefined, off);
+        }
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
     it("resolves explicit cert/key flags, auto-discovers mkcert files with --https, and validates missing pairs", () => {
       assert.equal(resolveTlsConfig({ argv: [], env: {} }), undefined);
 
