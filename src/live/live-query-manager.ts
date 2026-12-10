@@ -1061,6 +1061,12 @@ export class LiveQueryManager {
    */
   private resetRanInOpenStoreTx = false;
   /**
+   * Whether the commit now being applied changes a table that any live query state
+   * reads, noted BEFORE it is applied. Applying can drop the very query that read
+   * the table (`isolateQueryError`), and then nothing in memory says so any more.
+   */
+  private openStoreTxTouchesLiveState = false;
+  /**
    * True with `ivmSqlitePath` or a caller's own `ivmStore` on disk: query state then
    * lives in a second SQLite file that cannot commit together with the shape store.
    */
@@ -1598,6 +1604,7 @@ export class LiveQueryManager {
       this.settleResetOwedAfterFailedCommit();
       this.resetRanInOpenStoreTx = true;
     }
+    this.openStoreTxTouchesLiveState = this.commitTouchesLiveState(tx);
     try {
       if (this.ivmCommitsApart) {
         // One transaction in the query state file for everything this commit
@@ -1625,18 +1632,22 @@ export class LiveQueryManager {
    * can't be told apart cheaply from the ones it only passed by, so if the commit
    * touched any live query state at all, every live query is dropped.
    *
-   * The same goes for a reset that ran inside that transaction: the rollback brought
-   * the stored queries back, and nothing in memory would apply the resent commits to
-   * them, so a restart would serve them as they were. It is done again here, outside
-   * the failed transaction.
+   * "Touched" is what was true before the commit was applied. A query that failed
+   * on it was dropped inside the transaction, stored state included, and a reset
+   * may have dropped all of them there. The rollback brought those stored queries
+   * back, nothing in memory would apply the resent commits to them, and a restart
+   * would serve them as they were. So the reset is done (again) here, outside the
+   * failed transaction.
    */
-  public handleFailedStoreCommit(tx: CommittedTransaction, cause: unknown): void {
+  public handleFailedStoreCommit(_tx: CommittedTransaction, cause: unknown): void {
     const resetWasRolledBack = this.resetRanInOpenStoreTx;
+    const touchedLiveState = this.openStoreTxTouchesLiveState;
     this.resetRanInOpenStoreTx = false;
+    this.openStoreTxTouchesLiveState = false;
     if (
       !resetWasRolledBack &&
-      !this.resetOwedAfterFailedCommit &&
-      !this.commitTouchesLiveState(tx)
+      !touchedLiveState &&
+      !this.resetOwedAfterFailedCommit
     ) {
       return;
     }

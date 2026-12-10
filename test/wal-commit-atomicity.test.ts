@@ -20,6 +20,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   applyWalCommit,
+  LiveQueryInstance,
   type CommittedTransaction,
   type RunningElectricServer,
   type SqliteShapeLogStore,
@@ -306,6 +307,46 @@ describe("a WAL commit that fails without a crash", () => {
       try {
         const fresh = SUBSCRIPTIONS.map((s) => newClient(s.name));
         await assertAnswersMatchPostgres(restarted.server, fresh, TRANSACTIONS.length);
+      } finally {
+        await restarted.server.stop();
+      }
+    });
+  });
+
+  it("one live query fails and then the store commit fails too: the dropped query does not come back", async () => {
+    await withDbFile(async (dbFile) => {
+      const filter = SUBSCRIPTIONS.find((s) => s.name === "live query with a filter")!;
+      const { server, store } = await startServer(dbFile, snapshotProvider(() => 0));
+      try {
+        // The only live query, so once it is dropped nothing in memory reads `items`.
+        await catchUp(server.url, newClient(filter.name));
+        await applyWalCommit(server.shapeManager, server.liveQueryManager, TRANSACTIONS[0]!);
+
+        const applyTransaction = LiveQueryInstance.prototype.applyTransaction;
+        LiveQueryInstance.prototype.applyTransaction = function () {
+          LiveQueryInstance.prototype.applyTransaction = applyTransaction;
+          throw new Error("this query cannot apply the commit");
+        };
+        // The query is dropped inside the store transaction (its stored state is
+        // deleted there), and then that transaction rolls back.
+        failNextStoreCommit(store, "database or disk is full");
+        try {
+          assert.throws(
+            () => applyWalCommit(server.shapeManager, server.liveQueryManager, TRANSACTIONS[1]!),
+            /database or disk is full/
+          );
+        } finally {
+          LiveQueryInstance.prototype.applyTransaction = applyTransaction;
+        }
+        assert.equal(store.getLastAppliedLsn(), 100n);
+        assert.deepEqual(await resendFromSavedPosition(server), [200n, 300n]);
+      } finally {
+        await server.stop();
+      }
+
+      const restarted = await startServer(dbFile, snapshotProvider(() => TRANSACTIONS.length));
+      try {
+        await assertAnswersMatchPostgres(restarted.server, [newClient(filter.name)], TRANSACTIONS.length);
       } finally {
         await restarted.server.stop();
       }
