@@ -254,6 +254,12 @@ async function play(scenario: Scenario): Promise<Seen> {
       seen.log = err.logs;
     }
     if (server) {
+      // A server whose replication is not ready listens only after its own wait for the
+      // database (about 5 s). On a slow machine that is later than the watch time, and a
+      // database restart before that moment is another scenario (the last one in this file).
+      for (const until = Date.now() + 15_000; Date.now() < until && server.alive(); await sleep(200)) {
+        if ((await ask(server.port, "/v1/health")).status !== 0) break;
+      }
       seen.health = await ask(server.port, "/v1/health");
       seen.shape = await ask(server.port, `/v1/shape?${qs({ table: "t", offset: "-1" })}`);
       seen.query = await ask(server.port, `/v1/query?${qs({ sql: "SELECT count(*) AS c FROM t", offset: "-1" })}`);
@@ -513,5 +519,95 @@ describe("Postgres comes back from a restart with no walsender to spare, under t
     ready();
     assert.equal(afterwards.health, 200);
     assert.equal(afterwards.alive, true);
+  });
+});
+
+/**
+ * The server's first seconds. Until its first replication handshake has succeeded or
+ * about 5 s have passed, the server does not listen yet. If the database goes away in
+ * that window (here: it is not ready for replication, and the operator restarts it with
+ * the missing setting), the server must still be there afterwards.
+ */
+describe("the database is restarted while the server is still starting", { skip: unavailable && `no Postgres of its own: ${unavailable}` }, () => {
+  const START_GAP = `a database restart in the server's first seconds, while replication is not ready, ends the server with status 0 and no log line ${ISSUE}`;
+  let own: OwnPostgres | undefined;
+  let server: TargetServer | undefined;
+  let setupError: string | undefined;
+  const seen: { aliveAfterMs?: number; exitCode?: number | null; healthyAfterMs?: number; client?: string; log: string } = { log: "" };
+
+  before(async () => {
+    try {
+      const made = await OwnPostgres.start(["wal_level=replica"]);
+      if (typeof made === "string") throw new Error(made);
+      own = made;
+      let admin = await own.connect();
+      await admin.query(`CREATE TABLE t (id int PRIMARY KEY, v text); INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, 20) g`);
+      await admin.close();
+      // 1.5 s after the server process starts, the operator restarts Postgres with the setting it lacked.
+      server = await TargetServer.start({ databaseUrl: own.url, env: ENV, startTimeoutMs: 1_500, keepUnhealthy: true });
+      await own.stopPg("immediate");
+      own.startPg(["wal_level=logical"]);
+      const from = Date.now();
+      while (Date.now() - from < 30_000 && server.alive()) {
+        if ((await server.health(1_000).catch(() => ({ ok: false }))).ok) {
+          seen.healthyAfterMs = Date.now() - from;
+          break;
+        }
+        await sleep(200);
+      }
+      seen.aliveAfterMs = Date.now() - from;
+      seen.log = server.logs();
+      if (!server.alive()) {
+        seen.exitCode = null;
+        seen.client = "the server is not running";
+        return;
+      }
+      if (seen.healthyAfterMs === undefined) {
+        seen.client = "the server did not become healthy";
+        return;
+      }
+      admin = await own.connect();
+      const client = new ShapeMirror(() => server!.port, { table: "t" });
+      await client.catchUp();
+      await admin.query(`INSERT INTO t VALUES (21, 'after the restart')`);
+      const want = (await rowsOf(admin, "SELECT * FROM t")).map(canonicalRow);
+      seen.client = "never compared";
+      for (const until = Date.now() + 10_000; Date.now() < until && seen.client !== undefined; await sleep(150)) {
+        await client.catchUp();
+        seen.client = client.refused ?? compare([...client.rows.values()].map(canonicalRow), want);
+      }
+      await admin.close();
+    } catch (err) {
+      if (err instanceof StartupFailure) {
+        seen.exitCode = err.exitCode;
+        seen.log = err.logs;
+        seen.client = "the server is not running";
+      } else {
+        setupError = String((err as Error)?.stack ?? err).slice(0, 600);
+      }
+    }
+  });
+
+  after(async () => {
+    await server?.stop().catch(() => {});
+    await own?.destroy();
+  });
+
+  it("the server is still running, or has stopped with a failure status and an error in the log", knownGap(START_GAP), () => {
+    assert.equal(setupError, undefined);
+    if (seen.exitCode === undefined) return;
+    assert.ok(seen.exitCode !== 0 && seen.exitCode !== null, `the server ended with status ${String(seen.exitCode)}`);
+    assert.match(seen.log, /"level":"error"/, "no error line in the log");
+  });
+  it("a server that kept running is healthy within 30 s and a client gets what Postgres holds", knownGap(START_GAP), () => {
+    assert.equal(setupError, undefined);
+    // A server that stopped with a failure status is restarted by its supervisor: also fine.
+    if (seen.exitCode !== undefined && seen.exitCode !== 0 && seen.exitCode !== null) return;
+    assert.notEqual(seen.healthyAfterMs, undefined, seen.exitCode === undefined ? "not healthy within 30 s" : `the server ended with status ${String(seen.exitCode)}`);
+    assert.equal(seen.client, undefined);
+  });
+  it("no password in the log", () => {
+    assert.equal(setupError, undefined);
+    assert.doesNotMatch(seen.log, /postgres:\/\/[^\s"]*:[^\s"@]+@/);
   });
 });
