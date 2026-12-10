@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { DocGroup, DocHeading, DocPage } from "@/lib/docs/types";
 
 export function DocsShell({
@@ -22,6 +22,20 @@ export function DocsShell({
   children: React.ReactNode;
 }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   const sidebarContent = (
     <nav aria-label="Documentation" className="space-y-7">
@@ -70,9 +84,9 @@ export function DocsShell({
   );
 
   return (
-    <div className="min-h-[calc(100vh-3.5rem)] w-full bg-[#f7f8fa] text-[#0b222c]">
+    <div className="min-h-[calc(100vh-3.5rem)] w-full overflow-x-clip bg-[#f7f8fa] text-[#0b222c]">
       {/* Mobile section bar */}
-      <div className="sticky top-14 z-30 flex items-center justify-between border-b border-[#0b222c]/15 bg-white px-5 py-3 lg:hidden">
+      <div className="sticky top-14 z-40 flex h-12 items-center justify-between border-b border-[#0b222c]/15 bg-white px-5 lg:hidden">
         <div className="min-w-0 truncate font-mono text-[11px] tracking-[0.08em] text-[#4b616b] uppercase">
           <span className="text-[#1f69eb]">{currentGroup.title}</span>
           <span className="mx-1.5 text-[#0b222c]/30">/</span>
@@ -83,20 +97,29 @@ export function DocsShell({
         <button
           type="button"
           onClick={() => setMobileMenuOpen((v) => !v)}
+          aria-expanded={mobileMenuOpen}
           className="ml-3 shrink-0 cursor-pointer border border-[#0b222c]/20 bg-[#f4f6f9] px-2.5 py-1 font-mono text-[10.5px] font-semibold tracking-[0.1em] text-[#0b222c] uppercase"
         >
           {mobileMenuOpen ? "CLOSE" : "MENU"}
         </button>
       </div>
 
-      {/* Mobile collapsible nav drawer */}
+      {/* Mobile fixed overlay nav drawer */}
       {mobileMenuOpen && (
-        <div className="border-b border-[#0b222c]/15 bg-white px-6 py-6 lg:hidden">
-          {sidebarContent}
+        <div className="fixed inset-x-0 top-[6.5rem] bottom-0 z-40 lg:hidden">
+          <button
+            type="button"
+            aria-label="Close documentation menu"
+            onClick={() => setMobileMenuOpen(false)}
+            className="absolute inset-0 bg-[#040507]/50 backdrop-blur-[2px]"
+          />
+          <div className="relative max-h-full overflow-y-auto border-b border-[#0b222c]/15 bg-white px-6 py-6 shadow-xl">
+            {sidebarContent}
+          </div>
         </div>
       )}
 
-      <div className="mx-auto flex max-w-[1440px] border-x border-[#0b222c]/15 bg-white">
+      <div className="mx-auto flex max-w-[1440px] bg-white xl:border-x xl:border-[#0b222c]/15">
         {/* Desktop left sidebar */}
         <aside className="hidden w-[272px] shrink-0 border-r border-[#0b222c]/15 bg-[#fafbfc] lg:block">
           <div className="sticky top-14 max-h-[calc(100vh-3.5rem)] overflow-y-auto px-6 py-8">
