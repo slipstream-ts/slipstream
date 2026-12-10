@@ -1410,10 +1410,12 @@ const ASCII_CASE_COLLATION: PgCollationInfo = {
  * COLLATE "C", and none (the database default) for anything else.
  */
 export function projectedColumnCollation(
-  node: Node,
+  node: Node | readonly Node[],
   layout: RowLayout
 ): PgCollationInfo | undefined {
-  const derived = deriveCollation(node, layout);
+  // Several expressions (a VALUES column, a function's arguments) share one collation.
+  const nodes: readonly Node[] = Array.isArray(node) ? node : [node as Node];
+  const derived = combineDerivations(nodes.map((n) => deriveCollation(n, layout)));
   if (derived.kind === "implicit") return derived.collation;
   if (derived.kind === "explicit" && derived.name && ["c", "posix", "ucs_basic"].includes(derived.name)) {
     return ASCII_CASE_COLLATION;

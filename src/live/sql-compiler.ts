@@ -1814,6 +1814,11 @@ function compileRecursiveCte(
   const outColNames = anchorRel.outputColumns.map(
     (c, idx) => colAliases?.[idx] ?? c.name
   );
+  // Postgres takes the CTE's column collations from the non-recursive term.
+  const outCollations = outColNames.map((_, idx) => {
+    const slot = anchorRel.layout.slots[idx];
+    return slot?.index === idx ? slot.collation : undefined;
+  });
 
   // Collect all physical base tables referenced in `recursiveStmt` (excluding `cteName`)
   const recTables = new Set<string>();
@@ -1900,6 +1905,7 @@ function compileRecursiveCte(
           const stepOut = evaluateOneRecursiveStep(
             cteName,
             outColNames,
+            outCollations,
             workingTable,
             recursiveStmt,
             baseSnapshot,
@@ -1946,6 +1952,7 @@ function compileRecursiveCte(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(outCollations[idx] ? { collation: outCollations[idx] } : {}),
   }));
 
   return {
@@ -1959,6 +1966,7 @@ function compileRecursiveCte(
 function evaluateOneRecursiveStep(
   cteName: string,
   cteColNames: readonly string[],
+  cteCollations: readonly (PgCollationInfo | undefined)[],
   workingTuples: readonly TupleValues[],
   recursiveStmt: SelectStmt,
   baseSnapshot: ReadonlyMap<string, TupleValues[]>,
@@ -1984,6 +1992,7 @@ function evaluateOneRecursiveStep(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(cteCollations[idx] ? { collation: cteCollations[idx] } : {}),
   }));
   const workingRel: CompiledRelation = {
     stream: workingInput,
@@ -2291,11 +2300,15 @@ function compileValuesStmt(
     outerSlotMap.set(corrKeys[c]!, colCount + c);
   }
 
-  const slots: ColumnSlot[] = colNames.map((name, idx) => ({
-    tableAlias: `__select_${idx}__`,
-    name,
-    index: idx,
-  }));
+  // A VALUES column has the collation its rows' expressions resolve to together.
+  const valuesEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
+  const slots: ColumnSlot[] = colNames.map((name, idx) => {
+    const collation = projectedColumnCollation(
+      rowsNodes.map((row) => row[idx]).filter((n): n is Node => n !== undefined),
+      valuesEvalLayout
+    );
+    return { tableAlias: `__select_${idx}__`, name, index: idx, ...(collation ? { collation } : {}) };
+  });
   for (let c = 0; c < corrKeys.length; c++) {
     slots.push({
       tableAlias: "",
@@ -2715,8 +2728,15 @@ function compileRangeFunction(
     })
   );
 
+  // A set-returning function's text result has its arguments' collation (unnest(c), string_to_table(c, ',')).
+  const resultCollation = projectedColumnCollation(fc.args ?? [], domainEvalLayout);
   const slots: ColumnSlot[] = [
-    { tableAlias: aliasName || fnName, name: outColName, index: 0 },
+    {
+      tableAlias: aliasName || fnName,
+      name: outColName,
+      index: 0,
+      ...(resultCollation ? { collation: resultCollation } : {}),
+    },
   ];
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {

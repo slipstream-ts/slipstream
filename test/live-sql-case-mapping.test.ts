@@ -84,6 +84,11 @@ const CASE_MAPPING = [
   // A set operation's column takes the collation of the branch that has one ("C" here).
   "SELECT upper(x) AS v FROM (SELECT 'x'::text AS x UNION SELECT c FROM t) d",
   "SELECT upper(x) AS v FROM (SELECT c AS x FROM t UNION SELECT s FROM t) d",
+  // A recursive CTE's columns keep the non-recursive term's collation, inside and outside the recursion.
+  "WITH RECURSIVE r(id, x, n) AS (SELECT id, c, 1 FROM t UNION ALL SELECT id, lower(x), n + 1 FROM r WHERE n < 2) SELECT id, n, upper(x) AS v FROM r",
+  // VALUES columns and set-returning functions keep their expressions' collation.
+  `SELECT upper(x) AS v FROM (VALUES ('école' COLLATE "C"), ('straße')) v(x)`,
+  "SELECT id, (SELECT upper(x) FROM unnest(ARRAY[t.c]) AS u(x)) AS v FROM t",
   // No table: the database default still decides.
   "SELECT upper('straße') AS v, lower('ΣΑΣ') AS w, upper('ﬁ') AS x",
 ];
