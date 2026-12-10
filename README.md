@@ -44,6 +44,8 @@ Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per 
 
 PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`) — ideally **colocated in the same region as your Postgres database** for lowest WAL replication latency.
 
+The database role in `DATABASE_URL` needs `REPLICATION`, `SELECT` on the synced tables, and must bypass row-level security on them (superuser, `BYPASSRLS`, or table owner without `FORCE ROW LEVEL SECURITY`): Postgres does not apply row-level security to logical replication, so a table whose policies apply to the role is refused. See [The database role](docs/deploy-tuning.md#the-database-role).
+
 ```bash
 npm run deploy          # Interactive deployer (Railway, Fly.io, Render, or VPS)
                         # Auto-detects DB region from DATABASE_URL and recommends the closest provider region
@@ -211,7 +213,7 @@ export default defineAuth({
 | `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
-| `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream (also checked at startup; `0` disables). Uses one extra Postgres connection |
+| `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream, and row-level security that starts to apply to the server's role (also checked at startup; `0` disables). Uses one extra Postgres connection |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |

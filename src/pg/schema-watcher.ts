@@ -28,6 +28,11 @@
  * (`CREATE TABLE ... PARTITION OF`, partitions created ahead of time) changes nothing that
  * was served: its later rows are replicated like any other, so it is accepted without a 409.
  *
+ * It also reports a table that row-level security applies to for the server's role, such as
+ * one where `ENABLE ROW LEVEL SECURITY` ran after shapes were built on it (#114). Logical
+ * replication ignores row-level security, so its changes would keep reaching clients in
+ * full; dropping what was built on it sends clients back to a first sync, which is refused.
+ *
  * Not detected, because the catalog looks the same afterwards: a column dropped and added
  * back with the same name and type in the last position, `ALTER COLUMN ... TYPE` to the
  * same type with a `USING` expression, and renamed enum labels. The next write to the table
@@ -46,6 +51,12 @@ export interface CatalogRelation {
   columns: Array<{ name: string; typeOid: number; typeMod: number }>;
   /** For a partitioned table: every partition below it, at every level. */
   partitions?: Array<{ oid: number; schema: string; table: string }>;
+  /**
+   * Row-level security applies to the server's role on this table
+   * (`row_security_active`): its first sync would be filtered and its replicated changes
+   * would not (#114).
+   */
+  rowSecurity?: boolean;
 }
 
 export interface StaleRelation {
@@ -55,8 +66,9 @@ export interface StaleRelation {
    * `gone`: no table has this OID any more, or it has another name (dropped, recreated,
    * renamed or moved). `columns`: same table, different columns. `partitions`: a
    * partitioned table that lost a partition, or gained one that holds rows.
+   * `row-security`: row-level security applies to the server's role on the table now.
    */
-  kind: "gone" | "columns" | "partitions";
+  kind: "gone" | "columns" | "partitions" | "row-security";
   /** One line for the log. */
   reason: string;
   /** `partitions` only: the partitions in the catalog now. */
@@ -121,6 +133,13 @@ export function compareWithCatalog(
       relation: rel,
       kind: "gone",
       reason: `table ${name} (oid ${rel.oid}) is now "${catalog.schema}"."${catalog.table}"`,
+    };
+  }
+  if (catalog.rowSecurity) {
+    return {
+      relation: rel,
+      kind: "row-security",
+      reason: `row-level security now applies to the server's role on ${name}`,
     };
   }
   const current: RelationInfo = {
@@ -399,6 +418,7 @@ export class SchemaWatcher {
 export function catalogQuery(oids: readonly number[]): string {
   const list = oids.map((o) => String(Math.floor(o))).join(",");
   return `SELECT c.oid::int8 AS oid, n.nspname AS schema_name, c.relname AS rel_name,
+  pg_catalog.row_security_active(c.oid) AS row_security,
   COALESCE((SELECT json_agg(json_build_array(a.attname, a.atttypid::int8, a.atttypmod) ORDER BY a.attnum)
     FROM pg_catalog.pg_attribute a
     WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '[]'::json)::text AS columns,
@@ -432,6 +452,7 @@ export function parseCatalogRows(
         typeMod: Number(typeMod),
       })),
     };
+    if (row.row_security === "t" || row.row_security === "true") entry.rowSecurity = true;
     if (row.partitions != null) {
       const parts = JSON.parse(row.partitions) as Array<[number, string, string]>;
       entry.partitions = parts.map(([poid, schema, table]) => ({ oid: Number(poid), schema, table }));
@@ -569,6 +590,14 @@ export async function startSchemaWatcher(options: {
     },
     onStale: (stale) => {
       const gone = stale.filter((s) => s.kind === "gone").map((s) => s.relation);
+      // Row-level security on a synced table: the table still exists (its place in a
+      // partition hierarchy is kept), but what was built on it is dropped, so clients start
+      // over and their new first sync is refused (#114).
+      const secured = stale.filter((s) => s.kind === "row-security").map((s) => s.relation);
+      if (secured.length > 0) {
+        options.shapes.invalidateShapesForChangedColumns(secured);
+        options.liveQueries.invalidateQueriesForRelations(secured);
+      }
       const changed = stale.filter((s) => s.kind === "columns").map((s) => s.relation);
       const regrouped = stale.filter((s) => s.kind === "partitions");
       if (gone.length > 0) {

@@ -30,6 +30,7 @@ import {
 } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import { PostgresQueryError } from "../pg/wire.ts";
+import { rowSecurityRefusalMessage } from "../pg/row-security.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   ControlMessage,
@@ -794,7 +795,7 @@ export function createElectricCoreHandler(
           if (isTransientDatabaseError(err)) {
             return transientDatabaseErrorPlan(sendCacheHeaders);
           }
-          return jsonErrorPlan(message, 400, sendCacheHeaders);
+          return jsonErrorPlan(rowSecurityRefusalMessage(err) ?? message, 400, sendCacheHeaders);
         }
       }
     }
@@ -1138,7 +1139,7 @@ async function serveSubsetSnapshotPlan(
       return transientDatabaseErrorPlan(sendCacheHeaders);
     }
     return jsonErrorPlan(
-      err instanceof Error ? err.message : "Invalid subset query",
+      rowSecurityRefusalMessage(err) ?? (err instanceof Error ? err.message : "Invalid subset query"),
       400,
       sendCacheHeaders
     );

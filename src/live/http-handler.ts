@@ -20,6 +20,10 @@ import {
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
 import { compareOffsets, isValidShapeOffset } from "../offset.ts";
+import {
+  isInsufficientPrivilegeError,
+  rowSecurityRefusalMessage,
+} from "../pg/row-security.ts";
 import type { ControlMessage } from "../types.ts";
 import {
   LiveQueryManager,
@@ -1939,6 +1943,12 @@ function mapQueryErrorToResponse(
     const res = jsonResponse({ message: err.message }, err.statusCode, false);
     res.headers.set("retry-after", "1");
     return res;
+  }
+  // The role may not read a table or column the query touches, or row-level security
+  // applies to it (#114): what was asked for is not available, which is no server fault.
+  if (isInsufficientPrivilegeError(err)) {
+    const message = rowSecurityRefusalMessage(err) ?? (err as Error).message;
+    return jsonResponse({ message }, 400, sendCacheHeaders);
   }
   const message = err instanceof Error ? err.message : String(err);
   if (/does not exist/i.test(message)) {
