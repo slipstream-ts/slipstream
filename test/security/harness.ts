@@ -226,6 +226,11 @@ export interface TargetOptions {
   /** How long to wait for the first healthy answer. Default 30 s. */
   startTimeoutMs?: number;
   /**
+   * Permissions of the storage directory before the server first starts, for example
+   * 0o755 for a directory an operator or a container volume created. Default: private.
+   */
+  storageDirMode?: number;
+  /**
    * Start again as this server, which was ended with `end()`: same port, same storage
    * directory, same replication slot. This is a restart or a deploy, as clients see it.
    */
@@ -294,6 +299,7 @@ export class TargetServer {
   static async start(opts: TargetOptions): Promise<TargetServer> {
     const port = opts.resume?.port ?? (await freePort());
     const storageDir = opts.resume?.storageDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
+    if (opts.storageDirMode !== undefined && !opts.resume) fs.chmodSync(storageDir, opts.storageDirMode);
     const streamId = opts.resume?.streamId ?? `sec_${uniqueTag()}`;
     // Start from a clean environment so that the developer's own ELECTRIC_* settings
     // (a secret, an auth file) cannot change what is being tested.

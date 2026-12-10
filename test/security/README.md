@@ -23,6 +23,8 @@ FUZZ_SEED=123 npm run test:security    # replay a fuzz failure
 | `injection.security.ts` | A caller who holds the secret can read, but can never write to or run code in Postgres. | Stacked statements and traps in every parameter, plus seeded fuzzing; the database is fingerprinted before and after. |
 | `resource.security.ts` | One request cannot take the server down. | Each "bomb" goes to a fresh server while a second connection polls `/v1/health`; the test measures answer time, how long others waited, memory and disk. |
 | `tls.security.ts` | `sslmode` protects the connection to Postgres the way libpq does, and the server copes when the database goes away. | A stand-in for Postgres (`pg-tls-proxy.ts`) presents every kind of certificate, strips TLS, injects plaintext, swaps itself for an impostor, refuses, resets or freezes connections. It counts every session of the process, so one unencrypted connection among many fails the test. |
+| `browser.security.ts` | A web page on another origin cannot use a visitor's browser to read data. | Every route and kind of answer (data, refusals, validation errors, preflights, unknown paths) against 14 look-alike origins, with the default CORS setting, with `ELECTRIC_CORS_ORIGIN`, and with a policy file. Also: every body is declared as JSON, so markup reflected from a request cannot run. |
+| `disk.security.ts` | Another account on the same machine cannot read the data at rest. | Reads the storage directory after a sync: no credential is ever written, and the files must be private even in a directory the operator created. |
 
 ## How leaks are detected
 
@@ -64,7 +66,8 @@ mistakes answered with 5xx (#72), bearer-authorised responses marked publicly ca
 (#73), `verify-ca`, `verify-full` with an IP address, `sslrootcert`, client certificates
 and `PGSSL*` (fixed by PR #69), a mistyped `sslmode` connecting in plaintext and ignored
 security options (#81), outages answered with 400 or 500 (#82), a frozen database never
-being noticed (#83).
+being noticed (#83), storage files readable by other local accounts and no `nosniff`
+header (#87), responses buffered whole for clients that do not read them (#89).
 
 When you fix one, delete the wrapper in the same pull request. When you find a new
 weakness, add the attack to `corpus.ts` (or a bomb to `resource.security.ts`) first, see

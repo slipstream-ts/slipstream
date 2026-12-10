@@ -108,6 +108,12 @@ jobs:
           if [ "$NIGHTLY" = "true" ]; then export SECURITY_FUZZ_SCALE=20; fi
           SECURITY_REPORT="$GITHUB_STEP_SUMMARY" npm run test:security
 
+      # Known vulnerabilities in what ships: the runtime dependencies, high severity and up.
+      # Development-only packages never run in the server and are left out.
+      - name: Dependency audit
+        if: always()
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Stop Postgres
         if: always()
         run: docker rm -f "${{ steps.pg.outputs.name }}" || true

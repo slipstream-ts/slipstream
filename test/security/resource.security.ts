@@ -31,7 +31,7 @@ import { after, before, describe, it } from "node:test";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
 import { Fixture } from "./fixtures.ts";
-import { brief, knownGap, openAdmin, qs, rawRequest, request, sleep, TargetServer, type HttpResult } from "./harness.ts";
+import { brief, knownGap, openAdmin, qs, rawRequest, request, sleep, TargetServer, uniqueTag, type HttpResult } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -468,6 +468,73 @@ describe("the HTTP layer cannot be exhausted without credentials", { skip: !pgAv
     assert.equal(server.alive(), true);
     assert.equal((await server.health()).ok, true);
     assert.doesNotMatch(server.logs(), /unhandled|uncaught/i, server.logs().slice(-2000));
+  });
+});
+
+describe("clients that stop reading cannot exhaust the server", { skip: !pgAvailable }, () => {
+  const secret = randomBytes(18).toString("base64url");
+  const table = `sec_slow_${uniqueTag()}`;
+  /** Enough rows of 256 characters to fill one response chunk (about 10 MB). */
+  const ROWS = 25_000;
+  const CLIENTS = 30;
+  let admin: PostgresWireClient;
+  let server: TargetServer;
+
+  const shapeTarget = () => `/v1/shape?${qs({ table, offset: "-1", secret })}`;
+
+  before(async () => {
+    admin = await openAdmin();
+    await admin.query(
+      `CREATE TABLE "${table}" (id int PRIMARY KEY, v text);
+       INSERT INTO "${table}" SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, ${ROWS}) g`
+    );
+    server = await TargetServer.start({ env: { ELECTRIC_SECRET: secret }, nodeArgs: STEADY_STATE });
+    // Build the shape first, so the test measures serving it and not the snapshot.
+    const first = await request(server.port, shapeTarget(), { timeoutMs: 60_000 });
+    assert.equal(first.status, 200, brief(first.body, 200));
+    assert.ok(first.body.length > 5_000_000, `the first response is only ${first.body.length} bytes; the test needs a large one`);
+    await settle(server);
+  });
+
+  after(async () => {
+    await server?.kill();
+    if (admin) {
+      await server?.dropReplicationObjects(admin);
+      await admin.query(`DROP TABLE IF EXISTS "${table}"`).catch(() => {});
+      await admin.close().catch(() => {});
+    }
+  });
+
+  it(
+    `holds ${CLIENTS} clients that ask for a 10 MB response and never read it`,
+    knownGap("each response is buffered whole for its connection, with no backpressure, no cap on bytes in flight and no timeout for a client that does not read (#89)"),
+    async () => {
+      // A phone on a bad network does this by accident; an attacker does it on purpose.
+      // The answer has to wait in the kernel's socket buffer or not be produced yet,
+      // not sit in the server's memory once per connection.
+      const sockets: net.Socket[] = [];
+      const verdict = await detonate(`${CLIENTS} clients that request a 10 MB response and never read it`, server, async () => {
+        for (let i = 0; i < CLIENTS; i++) {
+          const sock = net.createConnection({ host: "127.0.0.1", port: server.port });
+          sock.on("error", () => {});
+          sock.pause();
+          sock.write(`GET ${shapeTarget()} HTTP/1.1\r\nHost: x\r\n\r\n`);
+          sockets.push(sock);
+        }
+        await sleep(4_000);
+        return request(server.port, "/v1/health");
+      });
+      for (const sock of sockets) sock.destroy();
+      assert.equal(verdict.status, 200, "the server did not answer while the clients were connected");
+      assertSurvived(verdict);
+    }
+  );
+
+  it("still serves the whole response to a client that does read", async () => {
+    const res = await request(server.port, shapeTarget(), { timeoutMs: 60_000 });
+    assert.equal(res.status, 200, brief(res.body, 200));
+    assert.ok(res.body.length > 5_000_000, `only ${res.body.length} bytes came back`);
+    assert.equal(server.alive(), true);
   });
 });
 
