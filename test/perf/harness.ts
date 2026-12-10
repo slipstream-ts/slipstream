@@ -43,14 +43,17 @@ export interface MeasureOptions {
 }
 
 export class PerfTarget {
-  readonly server: TargetServer;
+  /** The running server process. `restart()` replaces it. */
+  server: TargetServer;
   readonly proxy: PgProxy;
   readonly admin: PostgresWireClient;
+  private readonly env: Record<string, string>;
 
-  private constructor(server: TargetServer, proxy: PgProxy, admin: PostgresWireClient) {
+  private constructor(server: TargetServer, proxy: PgProxy, admin: PostgresWireClient, env: Record<string, string>) {
     this.server = server;
     this.proxy = proxy;
     this.admin = admin;
+    this.env = env;
   }
 
   static async start(env: Record<string, string> = { ELECTRIC_INSECURE: "true" }): Promise<PerfTarget> {
@@ -58,7 +61,7 @@ export class PerfTarget {
     const proxy = await startPgProxy(LIVE_PG_URL);
     try {
       const server = await TargetServer.start({ env, databaseUrl: proxy.url });
-      return new PerfTarget(server, proxy, admin);
+      return new PerfTarget(server, proxy, admin, env);
     } catch (err) {
       await proxy.close();
       await admin.close().catch(() => {});
@@ -68,6 +71,20 @@ export class PerfTarget {
 
   get port(): number {
     return this.server.port;
+  }
+
+  /**
+   * Ends the server (SIGTERM: a deploy, SIGKILL: a crash) and starts it again on the same
+   * port, storage and replication slot. Returns how long it took to exit and how long the
+   * new process took to answer `/v1/health` with 200.
+   */
+  async restart(signal: "SIGTERM" | "SIGKILL"): Promise<{ exitMs: number; startMs: number }> {
+    const previous = this.server;
+    const t0 = performance.now();
+    await previous.end(signal);
+    const t1 = performance.now();
+    this.server = await TargetServer.start({ env: this.env, databaseUrl: this.proxy.url, resume: previous });
+    return { exitMs: t1 - t0, startMs: performance.now() - t1 };
   }
 
   /** GET against the server; `params` become the query string. */

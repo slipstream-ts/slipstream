@@ -225,6 +225,11 @@ export interface TargetOptions {
   nodeArgs?: string[];
   /** How long to wait for the first healthy answer. Default 30 s. */
   startTimeoutMs?: number;
+  /**
+   * Start again as this server, which was ended with `end()`: same port, same storage
+   * directory, same replication slot. This is a restart or a deploy, as clients see it.
+   */
+  resume?: TargetServer;
 }
 
 /** The server process ended before it answered a health check. */
@@ -260,6 +265,7 @@ export class StartupTimeout extends Error {
 export class TargetServer {
   readonly port: number;
   readonly storageDir: string;
+  readonly streamId: string;
   readonly slotName: string;
   readonly publicationName: string;
   private readonly proc: ChildProcess;
@@ -273,6 +279,7 @@ export class TargetServer {
   ) {
     this.port = port;
     this.storageDir = storageDir;
+    this.streamId = streamId;
     this.slotName = `electric_ts_slot_${streamId}`;
     this.publicationName = `electric_ts_publication_${streamId}`;
     this.proc = proc;
@@ -285,9 +292,9 @@ export class TargetServer {
   }
 
   static async start(opts: TargetOptions): Promise<TargetServer> {
-    const port = await freePort();
-    const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
-    const streamId = `sec_${uniqueTag()}`;
+    const port = opts.resume?.port ?? (await freePort());
+    const storageDir = opts.resume?.storageDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
+    const streamId = opts.resume?.streamId ?? `sec_${uniqueTag()}`;
     // Start from a clean environment so that the developer's own ELECTRIC_* settings
     // (a secret, an auth file) cannot change what is being tested.
     const inherited: Record<string, string> = {};
@@ -316,7 +323,7 @@ export class TargetServer {
     const deadline = startedAt + (opts.startTimeoutMs ?? 30_000);
     for (;;) {
       if (!server.alive()) {
-        fs.rmSync(storageDir, { recursive: true, force: true });
+        if (!opts.resume) fs.rmSync(storageDir, { recursive: true, force: true });
         throw new StartupFailure(server.logs(), proc.exitCode, Date.now() - startedAt);
       }
       const health = await request(port, "/v1/health", { timeoutMs: 1_000 });
@@ -327,6 +334,11 @@ export class TargetServer {
       }
       await sleep(40);
     }
+  }
+
+  /** Process id of the server, for tools that work on a process (taskset, perf, a profiler). */
+  get pid(): number | undefined {
+    return this.proc.pid;
   }
 
   /** Everything the server wrote to stdout and stderr. */
@@ -393,7 +405,15 @@ export class TargetServer {
     await this.signalAndWait("SIGKILL", 5_000);
   }
 
-  private async signalAndWait(signal: NodeJS.Signals, graceMs: number): Promise<void> {
+  /**
+   * Ends the process and keeps its storage directory, so that `start({ resume })` can
+   * bring the same server back: SIGTERM is a deploy, SIGKILL a crash.
+   */
+  async end(signal: "SIGTERM" | "SIGKILL"): Promise<void> {
+    await this.signalAndWait(signal, 10_000, true);
+  }
+
+  private async signalAndWait(signal: NodeJS.Signals, graceMs: number, keepStorage = false): Promise<void> {
     if (this.alive()) {
       const exited = once(this.proc, "exit");
       this.proc.kill(signal);
@@ -408,7 +428,7 @@ export class TargetServer {
         await exited;
       }
     }
-    fs.rmSync(this.storageDir, { recursive: true, force: true });
+    if (!keepStorage) fs.rmSync(this.storageDir, { recursive: true, force: true });
   }
 
   /** Drops the replication slot and publication the server created. Call after it has exited. */

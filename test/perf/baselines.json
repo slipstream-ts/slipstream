@@ -97,6 +97,30 @@
     "unit": "statements",
     "kind": "exact"
   },
+  "restart.crash.cpu_ms_to_healthy": {
+    "value": 539,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "restart.crash.statements": {
+    "value": 10,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 shapes"
+  },
+  "restart.deploy.cpu_ms_to_healthy": {
+    "value": 590,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1
+  },
+  "restart.deploy.statements": {
+    "value": 10,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 shapes"
+  },
   "shape.filtered.cpu_ms_per_shape": {
     "value": 12.2,
     "unit": "ms",
@@ -155,6 +179,26 @@
     "value": 0,
     "unit": "statements",
     "kind": "exact"
+  },
+  "sustained.burst.cpu_ms_per_tx": {
+    "value": 0.482,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction when writes arrive as fast as Postgres commits them"
+  },
+  "sustained.cpu_ms_per_tx": {
+    "value": 2.58,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction (3 changes, about 13 long-poll answers); 1000 divided by this is the transactions a second one core carries"
+  },
+  "sustained.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while replicating 800 transactions to 120 clients"
   },
   "wal.ingest.cpu_ms_per_1k_changes": {
     "value": 88.1,
