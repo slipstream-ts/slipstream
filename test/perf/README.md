@@ -5,7 +5,7 @@ benchmarks in `bench/`: a benchmark tells you how fast something is on one machi
 gate tells you that a cost went up, on any machine, with a number a reviewer can read.
 
 ```sh
-npm run test:perf        # about 90 seconds, needs Postgres (see test/live-pg.ts)
+npm run test:perf        # about 2 minutes, needs Postgres (see test/live-pg.ts)
 npm run perf:update      # accept the current costs: rewrites baselines.json (3 passes)
 PERF_STRICT=1 npm run test:perf   # known gaps fail instead of being reported as todo
 ```
@@ -31,6 +31,7 @@ client used for setup, so the gate survives internal rewrites.
 | `shapes.perf.ts` | First sync of 20,000 rows, repeat sync, 50 filtered shapes, 2,000 transactions through the WAL, 200 live clients, 1,000 parked long-polls. |
 | `live-query.perf.ts` | `/v1/query`: first answer for a filter, a join and an aggregate, repeats, and keeping all three current through 1,000 changes. Also 450 clients each following a live query of their own while 150 more arrive: the limit of 512 per caller identity must not cost the first 450 their queries. |
 | `sustained.perf.ts` | The chaos soak's workload, measured twice: once with 120 long-polling clients and once with 120 clients on streaming (`live_sse`) responses, which are served by different code. 43 shapes on one table, a writer that inserts, moves and updates rows. CPU per transaction at 100 writes a second (1000 divided by it is what one core carries), delivery lag, a throughput floor for a burst (500 transactions a second end to end), and what a crash and a deploy cost under load: statements, time to healthy, time until every client is current, and no client told to refetch. |
+| `live-sustained.perf.ts` | The same load against `/v1/query`: 43 live queries (40 filters, a join, two aggregates) followed by 120 clients, half long-polling and half streaming, while a writer inserts, moves, updates and deletes rows and now and then moves a whole group in or out of the join. Each client keeps the answer it was sent, the way an application does, and after every phase each answer is compared with what Postgres returns for the query. Phases: 100 transactions a second (CPU per transaction, lag, no statements), a burst of 1,500, a deploy and a crash under load (statements, time until every client is current, no client starting over), and a crash while a 5,000-row transaction is being applied. |
 | `scaling.perf.ts` | Ratios between two sizes of the same workload: rows in a first sync, length of the log behind a catch-up read, shapes that do not match a change, table size under a live query. No baseline needed. Also 1,000 shapes on one table (cost per shape stays flat, a restart costs the same 10 statements and no client starts over) and churn: 60,000 updates to the same 200 rows must not keep growing the disk or what a new client downloads (log compaction under load). |
 
 ## Baselines
@@ -69,7 +70,10 @@ and `sustained.perf.ts`), a 20,000-row first sync and live-query upkeep each hol
 event loop long enough that other requests wait several hundred milliseconds (#79; for
 the first sync also #85). A fifth is the
 live-query limit: past 512 queries per caller identity, queries that clients are following
-are deleted and refetched in a loop (#90).
+are deleted and refetched in a loop (#90). `live-sustained.perf.ts` adds three: a burst
+stalls other requests for 2.5 to 3 seconds while live queries are kept current (#79), and
+a transaction committed just before a crash can be missing from live queries afterwards,
+for good (#95, two tests: one waits for it under load, one provokes it every run).
 
 ## Adding a metric
 

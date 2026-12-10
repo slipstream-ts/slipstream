@@ -97,6 +97,38 @@
     "unit": "statements",
     "kind": "exact"
   },
+  "query.restart.crash.statements": {
+    "value": 10,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 live queries"
+  },
+  "query.restart.deploy.statements": {
+    "value": 10,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements to come back with 43 live queries"
+  },
+  "query.sustained.burst.cpu_ms_per_tx": {
+    "value": 1.87,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction when writes arrive as fast as Postgres commits them"
+  },
+  "query.sustained.cpu_ms_per_tx": {
+    "value": 4.88,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "server CPU per transaction (3 to 5 changes, 43 live queries, 120 clients); 1000 divided by this is the transactions a second one core carries"
+  },
+  "query.sustained.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "Postgres statements while keeping 43 live queries current through 800 transactions"
+  },
   "restart.crash.cpu_ms_to_healthy": {
     "value": 539,
     "unit": "ms",
