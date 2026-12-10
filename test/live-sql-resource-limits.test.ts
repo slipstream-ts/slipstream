@@ -19,12 +19,18 @@ import {
   type SnapshotProvider,
 } from "../src/index.ts";
 import { LiveSqlValidationError } from "../src/live/pg-ast.ts";
-import { regexReplace, regexTest } from "../src/live/safe-regex.ts";
+import {
+  reachableDfaStatesForTesting,
+  regexReplace,
+  regexTest,
+} from "../src/live/safe-regex.ts";
 import {
   chargeBuiltValue,
   chargeEvalSteps,
+  DEFAULT_LIVE_EVAL_LIMITS,
   LiveQueryLimitError,
   runWithEvalLimits,
+  withAmbientLiveEvalLimits,
 } from "../src/live/eval-limits.ts";
 
 describe("live SQL regular expressions never backtrack", () => {
@@ -101,6 +107,41 @@ describe("live SQL regular expressions never backtrack", () => {
     assert.throws(() => regexReplace("a", "a", "b", "x"), LiveSqlValidationError);
     assert.throws(() => regexReplace("a", "a", "b", "z"), /invalid regular expression option/);
   });
+
+  it("charges a global replacement for the bytes it builds, not once per match", () => {
+    const n = 50_000;
+    const out = runWithEvalLimits(DEFAULT_LIVE_EVAL_LIMITS, () =>
+      regexReplace("a".repeat(n), "a", "b", "g")
+    );
+    assert.equal(out, "b".repeat(n));
+    // The final size is still capped as one value.
+    assert.throws(
+      () =>
+        runWithEvalLimits({ maxEvalMs: 0, maxValueBytes: 1024, maxBuiltBytes: 0 }, () =>
+          regexReplace("a".repeat(600), "a", "bb", "g")
+        ),
+      (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxValueBytes"
+    );
+  });
+
+  it("keeps the cached DFA bounded across many different inputs", () => {
+    // Needs about 2^13 DFA states, more than the cache holds.
+    const pattern = "[ab]*a[ab]{12}$";
+    let seed = 1;
+    const rand = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff);
+    for (let k = 0; k < 4; k++) {
+      let s = "";
+      for (let i = 0; i < 20_000; i++) s += (rand() >> 16) & 1 ? "a" : "b";
+      regexTest(`${s}c`, pattern, false);
+      assert.ok(
+        reachableDfaStatesForTesting(pattern) <= 2_000,
+        `reachable DFA states after input ${k + 1}: ${reachableDfaStatesForTesting(pattern)}`
+      );
+    }
+    // Still answers correctly after the cache has been reset.
+    assert.equal(regexTest(`${"b".repeat(30)}a${"b".repeat(12)}`, pattern, false), true);
+    assert.equal(regexTest(`${"b".repeat(30)}a${"b".repeat(11)}`, pattern, false), false);
+  });
 });
 
 describe("live SQL evaluation limits", () => {
@@ -130,6 +171,20 @@ describe("live SQL evaluation limits", () => {
         }),
       (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxBuiltBytes"
     );
+  });
+
+  it("scopes the value cap used for WAL changes to the caller's limits", () => {
+    const big = { ...DEFAULT_LIVE_EVAL_LIMITS, maxValueBytes: 2 * 1024 * 1024 };
+    const small = { ...DEFAULT_LIVE_EVAL_LIMITS, maxValueBytes: 1024 };
+    const size = 1_500_000;
+    withAmbientLiveEvalLimits(big, () => chargeBuiltValue(size, "repeat()"));
+    assert.throws(
+      () => withAmbientLiveEvalLimits(small, () => chargeBuiltValue(size, "repeat()")),
+      (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxValueBytes"
+    );
+    // Neither scope leaks: outside both, the defaults apply again.
+    assert.throws(() => chargeBuiltValue(size, "repeat()"), LiveQueryLimitError);
+    withAmbientLiveEvalLimits(big, () => chargeBuiltValue(size, "repeat()"));
   });
 });
 

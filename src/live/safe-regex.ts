@@ -24,7 +24,7 @@
  */
 
 import { LiveSqlValidationError } from "./pg-ast.ts";
-import { chargeEvalSteps, chargeBuiltValue } from "./eval-limits.ts";
+import { chargeEvalSteps, chargeBuiltValue, checkValueSize } from "./eval-limits.ts";
 
 /** Most instructions one compiled pattern may have (bounded repeats are expanded). */
 const MAX_PROGRAM_SIZE = 50_000;
@@ -953,8 +953,8 @@ interface DfaState {
   readonly pcs: Int32Array;
   readonly before: number;
   /** Transitions for ASCII input; `undefined` = not built yet. */
-  readonly ascii: (DfaState | undefined)[];
-  readonly other: Map<number, DfaState>;
+  ascii: (DfaState | undefined)[];
+  other: Map<number, DfaState>;
   /** Accepts when the text ends here; `undefined` = not computed yet. */
   acceptsAtEnd: boolean | undefined;
 }
@@ -988,14 +988,51 @@ function newDfaCache(prog: Program): DfaCache {
   return cache;
 }
 
+/**
+ * Bounded memory: start over, as RE2 does. Every state reachable from `cache.start` is in
+ * `cache.states` (transitions only ever point at states interned since the last reset),
+ * so dropping all transitions of the interned states and keeping only the start state
+ * frees the whole old graph. A state the caller is still standing on may get one new
+ * transition, but nothing retained reaches it.
+ */
+function resetDfaCache(cache: DfaCache): void {
+  for (const state of cache.states.values()) {
+    state.ascii = new Array(128);
+    state.other = new Map();
+  }
+  cache.states.clear();
+  const start = cache.start;
+  if (start !== undefined) cache.states.set(`${start.before}:${start.pcs.join(",")}`, start);
+}
+
+/** Test hook: states reachable from the start state of `pattern`'s cached DFA. */
+export function reachableDfaStatesForTesting(pattern: string, caseInsensitive = false): number {
+  const prog = compileProgram(pattern, {
+    caseInsensitive,
+    dotExcludesNewline: false,
+    lineAnchors: false,
+    literal: false,
+    global: false,
+  });
+  const cache = prog.dfa;
+  if (cache === null) return 0;
+  const seen = new Set<DfaState>();
+  const stack = [cache.start];
+  while (stack.length > 0) {
+    const state = stack.pop()!;
+    if (seen.has(state) || state === ACCEPT) continue;
+    seen.add(state);
+    for (const next of state.ascii) if (next !== undefined) stack.push(next);
+    for (const next of state.other.values()) stack.push(next);
+  }
+  return seen.size;
+}
+
 function internDfaState(prog: Program, cache: DfaCache, pcs: number[], before: number): DfaState {
   const key = `${before}:${pcs.join(",")}`;
   let state = cache.states.get(key);
   if (!state) {
-    if (cache.states.size >= MAX_DFA_STATES) {
-      // Bounded memory: start over (RE2 does the same).
-      cache.states.clear();
-    }
+    if (cache.states.size >= MAX_DFA_STATES) resetDfaCache(cache);
     state = {
       pcs: Int32Array.from(pcs),
       before,
@@ -1160,7 +1197,10 @@ export function regexReplace(s: string, pattern: string, replacement: string, fl
     const end = caps[1]!;
     const piece = s.slice(copiedTo, start) + expandReplacement(replacement, s, caps);
     outLen += piece.length;
-    chargeBuiltValue(outLen + (s.length - end), "regexp_replace()");
+    // The result so far plus the untouched rest must fit in one value; only the new
+    // piece counts as newly built.
+    checkValueSize(outLen + (s.length - end), "regexp_replace()");
+    chargeBuiltValue(piece.length, "regexp_replace()");
     out.push(piece);
     copiedTo = end;
     if (!flags.global) break;
@@ -1173,7 +1213,9 @@ export function regexReplace(s: string, pattern: string, replacement: string, fl
       from = end;
     }
   }
-  out.push(s.slice(copiedTo));
+  const tail = s.slice(copiedTo);
+  chargeBuiltValue(outLen + tail.length, "regexp_replace()");
+  out.push(tail);
   return out.join("");
 }
 

@@ -56,7 +56,7 @@ import {
 } from "./live-query-instance.ts";
 import {
   resolveLiveEvalLimits,
-  setAmbientLiveEvalLimits,
+  withAmbientLiveEvalLimits,
   type LiveEvalLimits,
 } from "./eval-limits.ts";
 import {
@@ -1110,7 +1110,6 @@ export class LiveQueryManager {
       DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL;
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
     this.evalLimits = resolveLiveEvalLimits(options.evalLimits);
-    setAmbientLiveEvalLimits(this.evalLimits);
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
     this.defaultSchema = options.defaultSchema ?? "public";
@@ -1562,7 +1561,8 @@ export class LiveQueryManager {
     }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
 
-    this.ivmStore.runInLazyBatch(() => {
+    // WAL evaluation runs outside a guarded slice; apply this manager's value caps.
+    withAmbientLiveEvalLimits(this.evalLimits, () => this.ivmStore.runInLazyBatch(() => {
       if (this.inFlightWalBuffersByTable.size > 0 && tx.changes.length > 0) {
         const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
         for (const change of tx.changes) {
@@ -1756,7 +1756,7 @@ export class LiveQueryManager {
           }
         }
       }
-    });
+    }));
 
     for (const { inst, err } of failing) {
       this.isolateQueryError(inst, err);
@@ -3220,7 +3220,7 @@ export class LiveQueryManager {
     rawRows: readonly RowData[]
   ): void {
     if (rawRows.length === 0) return;
-    this.ivmStore.runInTransaction(() => {
+    withAmbientLiveEvalLimits(this.evalLimits, () => this.ivmStore.runInTransaction(() => {
       const items: Array<
         [KeyValue<string, [string, TupleValues]>, number]
       > = [];
@@ -3237,7 +3237,7 @@ export class LiveQueryManager {
         const deltaB = buildDeltaMapFromItems(items);
         this.ivmStore.commitSharedDeltaMap(entry.sharedHandle, deltaB);
       }
-    });
+    }));
   }
 
   private tryRestoreSharedJoinsFromDisk(

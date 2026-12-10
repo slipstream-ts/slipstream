@@ -57,6 +57,7 @@ import {
   chargeEvalSteps,
   DEFAULT_LIVE_EVAL_LIMITS,
   runWithEvalLimits,
+  withAmbientLiveEvalLimits,
   type LiveEvalLimits,
 } from "./eval-limits.ts";
 import { parseLiveSelectSync, type ParsedLiveSelect } from "./pg-ast.ts";
@@ -1592,6 +1593,16 @@ export class LiveQueryInstance {
     externalSharedDeltas?: ExternalSharedDeltaMap
   ): void {
     if (!this.initialized || this.invalidated) return;
+    withAmbientLiveEvalLimits(this.evalLimits, () =>
+      this.applyTransactionScoped(tx, coercedCache, externalSharedDeltas)
+    );
+  }
+
+  private applyTransactionScoped(
+    tx: CommittedTransaction,
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>,
+    externalSharedDeltas?: ExternalSharedDeltaMap
+  ): void {
 
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;

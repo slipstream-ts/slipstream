@@ -99,9 +99,19 @@ export function runWithEvalLimits<T>(limits: LiveEvalLimits, fn: () => T): T {
   }
 }
 
-/** Sets the single-value limits used outside guarded slices (WAL changes). */
-export function setAmbientLiveEvalLimits(limits: LiveEvalLimits): void {
+/**
+ * Runs `fn` (synchronous) with `limits` as the single-value limits that apply outside a
+ * guarded slice, such as WAL changes applied to existing queries. Scoped rather than
+ * global so two managers with different limits never see each other's.
+ */
+export function withAmbientLiveEvalLimits<T>(limits: LiveEvalLimits, fn: () => T): T {
+  const previous = ambientLimits;
   ambientLimits = limits;
+  try {
+    return fn();
+  } finally {
+    ambientLimits = previous;
+  }
 }
 
 export class LiveQueryLimitError extends LiveSqlValidationError {
@@ -135,20 +145,30 @@ export function chargeEvalSteps(steps = 1): void {
 }
 
 /**
- * Checks a value of `bytes` that `what` is about to build, before it is built. Throws
- * when the single value is over `maxValueBytes`, or when the slice has built more than
- * `maxBuiltBytes` in total.
+ * Throws when a single value of `bytes` that `what` is about to build is over
+ * `maxValueBytes`. Charges nothing against the slice; use it for a projected final size
+ * that is built in pieces, and `chargeBuiltValue` for the pieces.
  */
-export function chargeBuiltValue(bytes: number, what: string): void {
-  const guard = active;
-  const limits = guard?.limits ?? ambientLimits;
+export function checkValueSize(bytes: number, what: string): void {
+  const limits = active?.limits ?? ambientLimits;
   if (limits.maxValueBytes > 0 && bytes > limits.maxValueBytes) {
     throw new LiveQueryLimitError(
       "maxValueBytes",
       `${what} would build a value of ${formatBytes(bytes)}; the limit is ${formatBytes(limits.maxValueBytes)} (ELECTRIC_LIVE_MAX_VALUE_BYTES)`
     );
   }
+}
+
+/**
+ * Checks a value of `bytes` that `what` is about to build, before it is built. Throws
+ * when the single value is over `maxValueBytes`, or when the slice has built more than
+ * `maxBuiltBytes` in total.
+ */
+export function chargeBuiltValue(bytes: number, what: string): void {
+  checkValueSize(bytes, what);
+  const guard = active;
   if (guard === null) return;
+  const limits = guard.limits;
   guard.built += bytes;
   if (limits.maxBuiltBytes > 0 && guard.built > limits.maxBuiltBytes) {
     throw new LiveQueryLimitError(
