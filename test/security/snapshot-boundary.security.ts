@@ -13,7 +13,10 @@
  * transaction is open that later commits or rolls back, between two transactions that
  * commit in the opposite order to their start, at the same instant as a COMMIT, while a
  * writer commits without pause, and while a commit waits for a synchronous standby (it
- * is in the WAL and already replicated to the server, but no query can see it yet).
+ * is in the WAL and already replicated to the server, but no query can see it yet). A
+ * shape filtered by a subquery has a second such moment, when rows start to be selected
+ * and the server reads them: that is tested with an open transaction and with a waiting
+ * commit too.
  * Afterwards each client must hold exactly what Postgres holds, a new client of the same
  * definition must too, and no client may have been sent an insert for a row it held.
  *
@@ -93,6 +96,8 @@ interface Kind {
 }
 
 const range = (lo: number, hi: number): string => `id >= ${lo} AND id < ${hi}`;
+/** The table `<t>_p` has one row per scenario and `grp`: rows whose `grp` is active there are selected. */
+const viaParents = (t: string, scope: number): string => `grp IN (SELECT grp FROM "${t}_p" WHERE scope = ${scope} AND active)`;
 const live = (label: string, sql: (table: string, lo: number, hi: number) => string): Kind => ({
   label,
   route: "/v1/query",
@@ -111,6 +116,12 @@ const KINDS: Kind[] = [
     label: "a filtered shape with a column list",
     params: (t, lo, hi) => ({ table: t, where: `grp = 1 AND ${range(lo, hi)}`, columns: "id,body" }),
     truth: (t, lo, hi) => `SELECT id, body FROM "${t}" WHERE grp = 1 AND ${range(lo, hi)}`,
+  },
+  {
+    // Both parents are active unless a scenario says otherwise, so this selects the whole range.
+    label: "a shape filtered by a subquery",
+    params: (t, lo, hi) => ({ table: t, where: `${range(lo, hi)} AND ${viaParents(t, lo)}` }),
+    truth: (t, lo, hi) => `SELECT * FROM "${t}" WHERE ${range(lo, hi)} AND ${viaParents(t, lo)}`,
   },
   live("a live query that returns rows", (t, lo, hi) => `SELECT id, body, grp FROM "${t}" WHERE ${range(lo, hi)}`),
   live("a live query that counts", (t, lo, hi) => `SELECT count(*) AS n, sum(id) AS total FROM "${t}" WHERE grp = 1 AND ${range(lo, hi)}`),
@@ -133,6 +144,8 @@ interface Scenario {
   /** Changes a cluster setting for a moment. */
   cluster?: boolean;
   gap?: string;
+  /** The kinds of client the gap is about; the others are expected to be right. Default: all. */
+  only?: string[];
   run: (c: Ctx) => Promise<void>;
 }
 
@@ -243,11 +256,37 @@ const SCENARIOS: Scenario[] = [
     },
   },
   {
+    label: "rows start to be selected by a subquery while a transaction on them is open, which then commits",
+    run: async (c) => {
+      await c.sql("y", `UPDATE "${c.t}_p" SET active = false WHERE scope = ${c.b} AND grp = 1`);
+      await c.create();
+      await c.sql("x", `BEGIN; ${work(c.t, c.b).join("; ")}`);
+      await c.sql("y", `UPDATE "${c.t}_p" SET active = true WHERE scope = ${c.b} AND grp = 1`);
+      await sleep(500);
+      await c.sql("x", "COMMIT");
+    },
+  },
+  {
     label: "a commit that waits for a synchronous standby while the clients are created",
     cluster: true,
     gap: IN_FLIGHT_GAP,
     run: async (c) => {
       await c.whileCommitWaits(inOne(work(c.t, c.b)), () => c.create());
+    },
+  },
+  {
+    label: "a commit that waits for a synchronous standby while its rows start to be selected by a subquery",
+    cluster: true,
+    gap: IN_FLIGHT_GAP,
+    only: ["a shape filtered by a subquery"],
+    run: async (c) => {
+      await c.sql("y", `SET synchronous_commit = local; UPDATE "${c.t}_p" SET active = false WHERE scope = ${c.b} AND grp = 1`);
+      await c.create();
+      await c.whileCommitWaits(inOne(work(c.t, c.b)), async () => {
+        await c.sql("y", `UPDATE "${c.t}_p" SET active = true WHERE scope = ${c.b} AND grp = 1`);
+        // The server reads the newly selected rows now, while the commit is still waiting.
+        await sleep(1_500);
+      });
     },
   },
 ];
@@ -272,8 +311,8 @@ describe("a client's copy begins exactly where the changes continue", { skip: !p
   const brokenScenarios = new Map<string, string>();
   const startedOver: string[] = [];
   let clusterChanged = false;
-  /** What the waiting commit looked like while the clients were created. */
-  let waiting: { waited: boolean; rowsVisible: string | null | undefined; serverHadIt: boolean } | undefined;
+  /** Per scenario: what the waiting commit looked like just before the moment under test. */
+  const waiting = new Map<string, { waited: boolean; rowsVisible: string | null | undefined; serverHadIt: boolean }>();
 
   const mirrorOf = (m: Pick<Member, "kind" | "params">): ShapeMirror => new ShapeMirror(() => server.port, m.params, m.kind.route);
 
@@ -315,7 +354,7 @@ describe("a client's copy begins exactly where the changes continue", { skip: !p
     clusterChanged = false;
   }
 
-  async function whileCommitWaits(text: string, probe: string, during: () => Promise<void>, existing: Member[]): Promise<void> {
+  async function whileCommitWaits(scenario: string, text: string, probe: string, during: () => Promise<void>, existing: Member[]): Promise<void> {
     const watchdog = armWatchdog(standby);
     const waiter = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
     let ended: string | undefined;
@@ -346,8 +385,10 @@ describe("a client's copy begins exactly where the changes continue", { skip: !p
       // Give the server the time to receive and store the transaction, if it does so before it is visible.
       await applied(3_000).catch(() => {});
       const visible = (await rowsOf(admin, probe))[0]?.n;
-      const ahead = await Promise.all(existing.map((m) => difference(m.mirror, m.truth)));
-      waiting = { waited: ended === undefined, rowsVisible: visible, serverHadIt: ahead.some((d) => d !== undefined) };
+      // One at a time: the comparisons share the admin connection.
+      let serverHadIt = false;
+      for (const m of existing) serverHadIt = (await difference(m.mirror, m.truth)) !== undefined || serverHadIt;
+      waiting.set(scenario, { waited: ended === undefined, rowsVisible: visible, serverHadIt });
       await during();
     } finally {
       // Without a standby to wait for, Postgres lets the commit finish.
@@ -368,6 +409,8 @@ describe("a client's copy begins exactly where the changes continue", { skip: !p
     await admin.query(
       `INSERT INTO "${table}" SELECT b + n, 'seed ' || n, (ARRAY[1, 2, 1, 1, 2])[n] FROM unnest(ARRAY[${bases.join(", ")}]) b, generate_series(1, 5) n`
     );
+    await admin.query(`CREATE TABLE "${table}_p" (id int PRIMARY KEY, scope int NOT NULL, grp int NOT NULL, active boolean NOT NULL)`);
+    await admin.query(`INSERT INTO "${table}_p" SELECT b + g, b, g, true FROM unnest(ARRAY[${bases.join(", ")}]) b, generate_series(1, 2) g`);
     server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
 
     const wholeTable: Kind[] = [
@@ -407,7 +450,7 @@ describe("a client's copy begins exactly where the changes continue", { skip: !p
           await Promise.all(group.map((m) => m.mirror.catchUp()));
         },
         whileCommitWaits: (text, during) =>
-          whileCommitWaits(text, `SELECT count(*) AS n FROM "${table}" WHERE id = ${b + 10}`, during, existing),
+          whileCommitWaits(scenario.label, text, `SELECT count(*) AS n FROM "${table}" WHERE id = ${b + 10}`, during, existing),
       };
       try {
         await scenario.run(ctx);
@@ -448,7 +491,7 @@ describe("a client's copy begins exactly where the changes continue", { skip: !p
     await server?.stop().catch(() => {});
     if (admin) {
       await server?.dropReplicationObjects(admin).catch(() => {});
-      await admin.query(`DROP TABLE IF EXISTS "${table}"`).catch(() => {});
+      await admin.query(`DROP TABLE IF EXISTS "${table}", "${table}_p"`).catch(() => {});
       await admin.close().catch(() => {});
     }
   });
@@ -460,17 +503,19 @@ describe("a client's copy begins exactly where the changes continue", { skip: !p
         assert.equal(brokenScenarios.get(scenario.label), undefined);
       });
       for (const label of [...KINDS.map((k) => k.label), EXISTING]) {
-        it(label, scenario.gap && label !== EXISTING ? knownGap(scenario.gap) : {}, () => {
+        const gap = scenario.gap && label !== EXISTING && (scenario.only?.includes(label) ?? true) ? knownGap(scenario.gap) : {};
+        it(label, gap, () => {
           const problems = verdicts.get(`${scenario.label} | ${label}`);
           assert.ok(problems, "the clients were not checked");
           assert.deepEqual(problems.slice(0, 3), [], `${problems.length} clients differ from Postgres`);
         });
       }
       if (scenario.cluster) {
-        it("the commit was in the WAL and waiting, and no query could see its rows, while the clients were created", () => {
-          assert.ok(waiting, "the scenario did not get as far as the waiting commit");
-          assert.equal(waiting.waited, true, "the commit had finished before the clients were created");
-          assert.equal(waiting.rowsVisible, "0", "the commit's rows were already visible");
+        it("the commit was in the WAL and waiting, and no query could see its rows, at that moment", () => {
+          const state = waiting.get(scenario.label);
+          assert.ok(state, "the scenario did not get as far as the waiting commit");
+          assert.equal(state.waited, true, "the commit had already finished");
+          assert.equal(state.rowsVisible, "0", "the commit's rows were already visible");
         });
       }
     });

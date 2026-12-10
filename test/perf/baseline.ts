@@ -180,6 +180,11 @@ export function limit(
   assert.ok(value <= max, `${name} is ${value} ${unit}, over the limit of ${max}`);
 }
 
+/** Whether a time would be over a `limit(..., { machine: true })` of `max`, before any re-check. */
+export function overLimit(raw: number, max: number): boolean {
+  return roundTo3(raw * machineFactor) > max;
+}
+
 function roundTo3(value: number): number {
   if (value === 0 || !Number.isFinite(value)) return value;
   const digits = Math.max(0, 2 - Math.floor(Math.log10(Math.abs(value))));

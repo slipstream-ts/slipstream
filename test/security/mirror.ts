@@ -3,6 +3,10 @@
  * the server says it is up to date, applies inserts, updates and deletes by key, and
  * starts over when it is told to (409 or must-refetch). With the route `/v1/query` and
  * a `sql` parameter it keeps the answer of a live query the same way.
+ *
+ * For a shape whose filter has a subquery it follows the tag protocol the way the
+ * client in `src/client/shape-stream.ts` does: a row carries tags, a `move-out` event
+ * removes the tags that match its patterns, and a row whose last tag is gone is dropped.
  */
 
 import { messagesOf, qs, request } from "./harness.ts";
@@ -21,6 +25,7 @@ export class ShapeMirror {
    * such deletes in the log on purpose.)
    */
   readonly repeatedInserts: string[] = [];
+  private readonly tags = new Map<string, Set<string>>();
   private handle = "";
   private offset = "-1";
   private readonly port: () => number;
@@ -35,9 +40,23 @@ export class ShapeMirror {
 
   private startOver(handle?: string): void {
     this.rows.clear();
+    this.tags.clear();
     this.refetches++;
     this.handle = handle ?? "";
     this.offset = "-1";
+  }
+
+  private moveOut(patterns: Array<{ pos: number; value: string }>): void {
+    for (const [key, set] of [...this.tags]) {
+      for (const tag of [...set]) {
+        const parts = tag.split("|");
+        if (patterns.some((p) => parts[p.pos] === p.value)) set.delete(tag);
+      }
+      if (set.size === 0) {
+        this.tags.delete(key);
+        this.rows.delete(key);
+      }
+    }
   }
 
   /** Reads until the server says there is no more for now, or refuses. */
@@ -62,13 +81,31 @@ export class ShapeMirror {
         continue;
       }
       for (const m of messages) {
-        if (!m.key) continue;
+        if (m.headers.event === "move-out") {
+          this.moveOut((m.headers.patterns ?? []) as Array<{ pos: number; value: string }>);
+          continue;
+        }
+        if (!m.key || typeof m.headers.operation !== "string") continue;
         const op = m.headers.operation;
+        const added = (m.headers.tags ?? []) as string[];
+        const removed = (m.headers.removed_tags ?? []) as string[];
         if (op === "insert") {
           if (this.rows.has(m.key)) this.repeatedInserts.push(m.key);
           this.rows.set(m.key, { ...(m.value ?? {}) });
-        } else if (op === "update") this.rows.set(m.key, { ...(this.rows.get(m.key) ?? {}), ...(m.value ?? {}) });
-        else if (op === "delete") this.rows.delete(m.key);
+          if (added.length) this.tags.set(m.key, new Set([...(this.tags.get(m.key) ?? []), ...added]));
+        } else if (op === "update") {
+          this.rows.set(m.key, { ...(this.rows.get(m.key) ?? {}), ...(m.value ?? {}) });
+          if (added.length || removed.length) {
+            const set = this.tags.get(m.key) ?? new Set<string>();
+            for (const tag of removed) set.delete(tag);
+            for (const tag of added) set.add(tag);
+            if (set.size) this.tags.set(m.key, set);
+            else this.tags.delete(m.key);
+          }
+        } else if (op === "delete") {
+          this.rows.delete(m.key);
+          this.tags.delete(m.key);
+        }
       }
       if ("electric-up-to-date" in res.headers) return;
     }
