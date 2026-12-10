@@ -46,6 +46,7 @@ import {
   type ParsedLiveSelect,
 } from "./pg-ast.ts";
 import type { CompiledColumnMeta, TableSchemaCatalog } from "./sql-compiler.ts";
+import { PgNumeric, SqlFloat, SqlInterval, sqlValueToJson } from "./sql-values.ts";
 import {
   canonicalValueKey,
   evalSqlExpr,
@@ -137,9 +138,14 @@ function normalizeOutputValue(
   if (val instanceof SqlRowTuple) {
     return val.elements.map((el) => normalizeOutputValue(el, false, false));
   }
-  if (typeof val === "bigint") {
-    const asNum = Number(val);
-    return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
+  if (
+    typeof val === "bigint" ||
+    typeof val === "number" ||
+    val instanceof PgNumeric ||
+    val instanceof SqlFloat ||
+    val instanceof SqlInterval
+  ) {
+    return sqlValueToJson(val);
   }
   if (Array.isArray(val)) {
     return val.map((el) => normalizeOutputValue(el, false, false));
@@ -251,6 +257,7 @@ export function tryCompileStatelessLinearQuery(options: {
     name: c.name,
     index: idx,
     typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    collation: c.collation,
   }));
   const innerLayout = new RowLayout(innerSlots);
 
@@ -283,6 +290,7 @@ export function tryCompileStatelessLinearQuery(options: {
           name: `__hidden_${idx}`,
           index: idx,
           typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    collation: c.collation,
           hiddenFromStar: true,
           internal: true,
         };
@@ -292,6 +300,7 @@ export function tryCompileStatelessLinearQuery(options: {
         name: colAliases?.[k] ?? c.name,
         index: idx,
         typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    collation: c.collation,
       };
     });
     starSlots = projectedRelIndices.map((relIdx) => slots[relIdx]!);
@@ -304,6 +313,7 @@ export function tryCompileStatelessLinearQuery(options: {
       name: colAliases?.[idx] ?? c.name,
       index: idx,
       typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+    collation: c.collation,
     }));
     starSlots = slots;
   }
@@ -405,13 +415,16 @@ export function tryCompileStatelessLinearQuery(options: {
     }
   }
 
+  const textOrder = { databaseDefault: relation.defaultCollation };
   const innerEvalCtx: EvalContext = {
     layout: innerLayout,
     params: options.params,
+    textOrder,
   };
   const evalCtx: EvalContext = {
     layout,
     params: options.params,
+    textOrder,
   };
   const whereNode = stmt.whereClause;
   const relCols = relation.columns;
@@ -435,7 +448,11 @@ export function tryCompileStatelessLinearQuery(options: {
       const col = pkColumns[i]!;
       if (!(col in row) || row[col] === undefined) return null;
       if (row[col] === null) return null;
-      parts.push(canonicalValueKey(row[col]));
+      // Row keys outlive a restart: a date/time key stays keyed by its text, as before.
+      const v = row[col];
+      parts.push(
+        canonicalValueKey(v instanceof SqlTimestamp || v instanceof SqlInterval ? v.toString() : v)
+      );
     }
     return `live/g/${hashLiveRowKeyShort(parts.join("|"))}`;
   }
@@ -894,9 +911,14 @@ export function compileTableRowGate(
     name: c.name,
     index: idx,
     typeName: c.typeName,
+    collation: c.collation,
   }));
   const layout = new RowLayout(slots);
-  const evalCtx: EvalContext = { layout, params };
+  const evalCtx: EvalContext = {
+    layout,
+    params,
+    textOrder: { databaseDefault: relation.defaultCollation },
+  };
 
   return (coercedRow: RowData): boolean => {
     const tuple = new Array<unknown>(relCols.length);
@@ -1564,6 +1586,11 @@ function deparsePushableSqlExpr(
   }
 
   if ("A_Const" in node && node.A_Const) {
+    // A decimal constant goes to Postgres as written: a double would lose its digits.
+    const rawDecimal = (node.A_Const as { fval?: { fval?: string } }).fval?.fval;
+    if (typeof rawDecimal === "string" && /^[0-9.]+(?:[eE][+-]?[0-9]+)?$/.test(rawDecimal)) {
+      return rawDecimal;
+    }
     const val = decodeAConst(node.A_Const);
     if (val === null || val === undefined) return "NULL";
     if (typeof val === "boolean") return val ? "TRUE" : "FALSE";

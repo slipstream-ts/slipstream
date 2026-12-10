@@ -51,7 +51,7 @@ import type {
   WindowDef,
 } from "libpg-query";
 import { JSON_NULL } from "../pg/oids.ts";
-import type { RelationInfo, RowData } from "../types.ts";
+import type { PgCollationInfo, RelationInfo, RowData } from "../types.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -64,6 +64,7 @@ import {
 import {
   buildTupleSortComparator,
   canonicalValueKey,
+  checkTextOrderForNodes,
   containsAnyNull,
   EMPTY_ARRAY_SUBLINK,
   EMPTY_EXISTS_SUBLINK,
@@ -83,8 +84,10 @@ import {
   type EvalContext,
   type SublinkRuntimeValue,
   type TupleValues,
+  type TextOrderPolicy,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
+import { PgNumeric, SqlFloat, SqlInterval, sqlNumberToJs, sqlValueToJson } from "./sql-values.ts";
 import {
   createBoundedInMemoryJoinOperator,
   createSqliteAlgebraicGroupByOperator,
@@ -357,11 +360,11 @@ function createInMemoryTopKOperator(
     const offsetNum =
       offsetRaw === null || offsetRaw === undefined
         ? 0
-        : Math.max(0, Number(offsetRaw));
+        : Math.max(0, sqlNumberToJs(offsetRaw));
     const limitNum =
       limitRaw === null || limitRaw === undefined
         ? null
-        : Math.max(0, Number(limitRaw));
+        : Math.max(0, sqlNumberToJs(limitRaw));
 
     expanded.sort((a, b) => {
       if (sortCmp) {
@@ -546,6 +549,8 @@ interface CompilerEnv extends OperatorBackend {
   readonly catalog: TableSchemaCatalog;
   readonly defaultSchema: string;
   readonly params: readonly unknown[];
+  /** How the database orders text, for refusing text orderings that cannot be reproduced. */
+  readonly textOrder?: TextOrderPolicy;
   readonly baseTableStreams: Map<
     string,
     { relation: RelationInfo; input: RootStreamBuilder<TupleValues> }
@@ -621,6 +626,16 @@ export function compileLiveSqlCircuit(options: {
     });
   }
 
+  // Known once a table is read: every table's catalog entry carries the database default.
+  let textOrder: TextOrderPolicy | undefined;
+  for (const { relation } of baseTableStreams.values()) {
+    textOrder ??= { databaseDefault: relation.defaultCollation };
+    if (relation.defaultCollation) {
+      textOrder = { databaseDefault: relation.defaultCollation };
+      break;
+    }
+  }
+
   const unitInput = graph.newInput<KeyValue<string, TupleValues>>();
   let saltCounter = 0;
 
@@ -657,6 +672,7 @@ export function compileLiveSqlCircuit(options: {
     catalog: options.catalog,
     defaultSchema,
     params,
+    textOrder,
     baseTableStreams,
     unitInput,
     ctes: new Map(),
@@ -823,7 +839,7 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
-    planSignature: `v5:${planRecorder.tokens.join(";")}`,
+    planSignature: `v6:${planRecorder.tokens.join(";")}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
@@ -1088,9 +1104,15 @@ function normalizeOutputJsonValue(
   if (val instanceof SqlRowTuple) {
     return val.elements.map((el) => normalizeOutputJsonValue(el, false, false));
   }
-  if (typeof val === "bigint") {
-    const asNum = Number(val);
-    return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
+  if (
+    typeof val === "bigint" ||
+    typeof val === "number" ||
+    val instanceof PgNumeric ||
+    val instanceof SqlFloat ||
+    val instanceof SqlInterval
+  ) {
+    // Exact numbers travel as JSON numbers while a double holds them, otherwise as text.
+    return sqlValueToJson(val);
   }
   if (Array.isArray(val)) {
     return val.map((el) => normalizeOutputJsonValue(el, false, false));
@@ -1168,6 +1190,7 @@ function compileSelectStmt(
     const whereCtx: EvalContext = {
       layout: withWhereSublinks.rel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: withWhereSublinks.rel.outerSlotMap,
       sublinkSlotMap: withWhereSublinks.sublinkSlotMap,
     };
@@ -1295,6 +1318,7 @@ function compileSelectStmt(
   const evalCtxForProjection: EvalContext = {
     layout: current.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: current.outerSlotMap,
     sublinkSlotMap: combinedPrecomputedSlots,
   };
@@ -1315,7 +1339,12 @@ function compileSelectStmt(
   }
   const combinedLayout = buildProjectionAwareLayout(
     current.layout,
-    expandedTargets.map((t, i) => ({ name: t.name, index: preWidth + i }))
+    expandedTargets.map((t, i) => ({
+      name: t.name,
+      index: preWidth + i,
+      typeName: inferProjectedColumnType(t, current.layout),
+      collation: inferProjectedColumnCollation(t, current.layout),
+    }))
   );
 
   // Track whether group keys map 1:1 to projected output column indices
@@ -1377,6 +1406,7 @@ function compileSelectStmt(
   const combinedCtx: EvalContext = {
     layout: combinedLayout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: current.outerSlotMap,
     sublinkSlotMap: combinedPrecomputedSlots,
   };
@@ -1536,11 +1566,13 @@ function compileSelectStmt(
           out[i] = tuple[preWidth + i];
         }
         for (let s = 0; s < extraHiddenSortCount; s++) {
-          out[projCount + s] = evalSqlExpr(
-            evalSortExprs[s]!,
-            tuple,
-            combinedCtx
-          );
+          const sortValue = evalSqlExpr(evalSortExprs[s]!, tuple, combinedCtx);
+          if (typeof sortValue === "string" || Array.isArray(sortValue) || sortValue instanceof SqlRowTuple) {
+            // The order of the rows is part of the answer: refused when the database would
+            // not order this text by code point.
+            checkTextOrderForNodes(combinedCtx, [evalSortExprs[s]], "ORDER BY");
+          }
+          out[projCount + s] = sortValue;
         }
         return [corrKey, out] as KeyValue<string, TupleValues>;
       })
@@ -1565,6 +1597,7 @@ function compileSelectStmt(
       name: t.name,
       index: idx,
       typeName: inferProjectedColumnType(t, current.layout),
+      collation: inferProjectedColumnCollation(t, current.layout),
     }));
     for (let s = 0; s < extraHiddenSortCount; s++) {
       outSlots.push({
@@ -1620,6 +1653,7 @@ function compileSelectStmt(
     name: t.name,
     index: idx,
     typeName: inferProjectedColumnType(t, current.layout),
+    collation: inferProjectedColumnCollation(t, current.layout),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1643,6 +1677,36 @@ function compileSelectStmt(
     })),
     semanticKeyIndices: projectedSemanticIndices,
   };
+}
+
+/** A projected column keeps its collation when it is a plain column (or `col COLLATE "C"`). */
+function inferProjectedColumnCollation(
+  target: { name: string; expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout
+): PgCollationInfo | undefined {
+  if (target.fromStarSlotIndex !== undefined) {
+    return layout.slots[target.fromStarSlotIndex]?.collation;
+  }
+  const expr = target.expr;
+  if ("CollateClause" in expr && expr.CollateClause) {
+    const names = extractStringList(expr.CollateClause.collname ?? []);
+    const name = names[names.length - 1] ?? "";
+    if (["c", "posix", "ucs_basic"].includes(name.toLowerCase())) {
+      return { name, byteOrder: true, asciiCase: true, deterministic: true };
+    }
+    return undefined;
+  }
+  if ("ColumnRef" in expr && expr.ColumnRef) {
+    const fields = expr.ColumnRef.fields ?? [];
+    const name = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (name) {
+      const res = layout.resolve(qualifier, name);
+      if (res.kind === "local") return layout.slots[res.index]?.collation;
+    }
+  }
+  return undefined;
 }
 
 function inferProjectedColumnType(
@@ -1949,6 +2013,7 @@ function evaluateOneRecursiveStep(
     catalog: parentEnv.catalog,
     defaultSchema: parentEnv.defaultSchema,
     params: parentEnv.params,
+    textOrder: parentEnv.textOrder,
     baseTableStreams: miniBase,
     unitInput: miniUnit,
     ctes: miniCtes,
@@ -2150,6 +2215,7 @@ function compileSetOperation(
     const ctx: EvalContext = {
       layout: resultRel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: resultRel.outerSlotMap,
     };
     const resolvedSort = resolveSortClauseOrdinals(
@@ -2230,6 +2296,7 @@ function compileValuesStmt(
   const domainCtx: EvalContext = {
     layout: domainEvalLayout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: domainSlotMap,
   };
 
@@ -2265,6 +2332,7 @@ function compileValuesStmt(
     const ctx: EvalContext = {
       layout: resultRel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: resultRel.outerSlotMap,
     };
     const resolvedSort = resolveSortClauseOrdinals(
@@ -2412,6 +2480,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
     name: colAliases?.[idx] ?? col.name,
     index: idx,
     typeName: (col.dimensions ?? 0) > 0 ? `${col.typeName}[]` : col.typeName,
+    collation: col.collation,
   }));
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2441,6 +2510,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
       outputColumns: cols.map((c, idx) => ({
         name: colAliases?.[idx] ?? c.name,
         typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+        collation: c.collation,
       })),
       semanticKeyIndices: pkIndices.length > 0 ? pkIndices : undefined,
       directBaseTable: !colAliases
@@ -2480,6 +2550,7 @@ function compileRangeVar(rv: RangeVar, env: CompilerEnv): CompiledRelation {
     outputColumns: cols.map((c, idx) => ({
       name: colAliases?.[idx] ?? c.name,
       typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+        collation: c.collation,
     })),
   };
 }
@@ -2595,6 +2666,7 @@ function compileRangeFunction(
   const domainCtx: EvalContext = {
     layout: domainEvalLayout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: domainSlotMap,
   };
 
@@ -2655,9 +2727,9 @@ function evaluateSetReturningFunction(
     if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
       return [];
     }
-    const start = Number(args[0]);
-    const stop = Number(args[1]);
-    const step = args.length >= 3 ? Number(args[2]) : 1;
+    const start = sqlNumberToJs(args[0]);
+    const stop = sqlNumberToJs(args[1]);
+    const step = args.length >= 3 ? sqlNumberToJs(args[2]) : 1;
     if (
       step === 0 ||
       !Number.isFinite(start) ||
@@ -2862,6 +2934,7 @@ function compileLateralJoin(
       const qCtx: EvalContext = {
         layout: withSub.rel.layout,
         params: env.params,
+        textOrder: env.textOrder,
         outerSlotMap: withSub.rel.outerSlotMap,
         sublinkSlotMap: withSub.sublinkSlotMap,
       };
@@ -2904,6 +2977,7 @@ function compileLateralJoin(
   const qCtx: EvalContext = {
     layout: withSub.rel.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: withSub.rel.outerSlotMap,
     sublinkSlotMap: withSub.sublinkSlotMap,
   };
@@ -3035,6 +3109,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + i,
       typeName: s.typeName,
+      collation: s.collation,
       hiddenFromStar:
         s.hiddenFromStar || usingNamesLower.has(s.name.toLowerCase()),
     });
@@ -3047,6 +3122,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + leftVisibleCount + i,
       typeName: s.typeName,
+      collation: s.collation,
       hiddenFromStar:
         s.hiddenFromStar || usingNamesLower.has(s.name.toLowerCase()),
     });
@@ -3114,11 +3190,13 @@ function combineStreamsWithJoin(
   const leftCtx: EvalContext = {
     layout: left.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: left.outerSlotMap,
   };
   const rightCtx: EvalContext = {
     layout: right.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: right.outerSlotMap,
   };
 
@@ -3299,6 +3377,7 @@ function combineStreamsWithJoin(
         const paramFreeRightCtx: EvalContext = {
           layout: right.layout,
           params: [],
+          textOrder: env.textOrder,
           outerSlotMap: right.outerSlotMap,
         };
         const rightCols = rightRelation.columns;
@@ -3379,6 +3458,7 @@ function combineStreamsWithJoin(
       const resCtx: EvalContext = {
         layout: withSub.rel.layout,
         params: env.params,
+        textOrder: env.textOrder,
         outerSlotMap: withSub.rel.outerSlotMap,
         sublinkSlotMap: withSub.sublinkSlotMap,
       };
@@ -3427,6 +3507,7 @@ function combineStreamsWithJoin(
   const resCtx: EvalContext = {
     layout: withSub.rel.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: withSub.rel.outerSlotMap,
     sublinkSlotMap: withSub.sublinkSlotMap,
   };
@@ -4110,6 +4191,7 @@ function compileCorrelatedSelectOptimized(
             outputColumns: cols.map((c, idx) => ({
               name: colAliases?.[idx] ?? c.name,
               typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
+        collation: c.collation,
             })),
           };
           const rewrittenCtes = new Map(env.ctes);
@@ -4178,6 +4260,7 @@ function compileSelectStmtWithPrebuiltFrom(
     const whereCtx: EvalContext = {
       layout: withWhereSublinks.rel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: withWhereSublinks.rel.outerSlotMap,
       sublinkSlotMap: withWhereSublinks.sublinkSlotMap,
     };
@@ -4307,6 +4390,7 @@ function finishPostWhereSelectPipeline(
   const evalCtxForProjection: EvalContext = {
     layout: current.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: current.outerSlotMap,
     sublinkSlotMap: combinedPrecomputedSlots,
   };
@@ -4315,7 +4399,12 @@ function finishPostWhereSelectPipeline(
   const projCount = expandedTargets.length;
   const combinedLayout = buildProjectionAwareLayout(
     current.layout,
-    expandedTargets.map((t, i) => ({ name: t.name, index: preWidth + i }))
+    expandedTargets.map((t, i) => ({
+      name: t.name,
+      index: preWidth + i,
+      typeName: inferProjectedColumnType(t, current.layout),
+      collation: inferProjectedColumnCollation(t, current.layout),
+    }))
   );
 
   let extendedStream: ScopedStream = current.stream.pipe(
@@ -4336,6 +4425,7 @@ function finishPostWhereSelectPipeline(
   const combinedCtx: EvalContext = {
     layout: combinedLayout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: current.outerSlotMap,
     sublinkSlotMap: combinedPrecomputedSlots,
   };
@@ -5118,6 +5208,7 @@ function compileGroupByAndAggregates(
   const preGroupCtx: EvalContext = {
     layout: preGroupRel.layout,
     params: env.params,
+    textOrder: env.textOrder,
     outerSlotMap: preGroupRel.outerSlotMap,
     sublinkSlotMap: withAggSublinks.sublinkSlotMap,
   };
@@ -5303,6 +5394,7 @@ function compileGroupByAndAggregates(
     const havingCtx: EvalContext = {
       layout: withHavingSub.rel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: withHavingSub.rel.outerSlotMap,
       sublinkSlotMap: havingMap,
     };
@@ -5406,6 +5498,7 @@ function compileWindowFunctions(
     const winCtx: EvalContext = {
       layout: curRel.layout,
       params: env.params,
+      textOrder: env.textOrder,
       outerSlotMap: curRel.outerSlotMap,
       sublinkSlotMap: boundNodes,
     };
@@ -5682,7 +5775,12 @@ function extractPositiveIntOrdinal(node: Node): number | null {
  */
 function buildProjectionAwareLayout(
   preLayout: RowLayout,
-  projectedAliases: ReadonlyArray<{ name: string; index: number }>
+  projectedAliases: ReadonlyArray<{
+    name: string;
+    index: number;
+    typeName?: string;
+    collation?: PgCollationInfo;
+  }>
 ): RowLayout {
   const slots: ColumnSlot[] = preLayout.slots.map((s) => ({ ...s }));
   const existingUnqualified = new Set(
@@ -5701,6 +5799,8 @@ function buildProjectionAwareLayout(
         tableAlias: `__select_${ordinal0}__`,
         name: p.name,
         index: p.index,
+        typeName: p.typeName,
+        collation: p.collation,
         hiddenFromStar: true,
       });
     } else {
@@ -5708,6 +5808,8 @@ function buildProjectionAwareLayout(
         tableAlias: `__select_${ordinal0}__`,
         name: p.name,
         index: p.index,
+        typeName: p.typeName,
+        collation: p.collation,
         hiddenFromStar: true,
         qualifiedOnly: true,
       });

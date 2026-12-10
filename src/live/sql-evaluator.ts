@@ -14,6 +14,8 @@ import type {
 } from "libpg-query";
 import { pgArrayParser } from "../pg/oids.ts";
 import { JSON_NULL } from "../pg/oids.ts";
+import type { PgCollationInfo } from "../types.ts";
+import { compareCodePoints } from "../where/numeric.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -21,43 +23,44 @@ import {
   extractStringList,
   LiveSqlValidationError,
 } from "./pg-ast.ts";
+import {
+  castSqlScalar,
+  castTemporal,
+  coerceTextLike,
+  compareSqlNumbers,
+  isSqlNumber,
+  newSumState,
+  numberKeyText,
+  parseIntervalInput,
+  parseTemporalInput,
+  PgNumeric,
+  sqlAbs,
+  sqlAge,
+  sqlArith,
+  sqlDateTrunc,
+  sqlExtract,
+  SqlFloat,
+  sqlFloatFunction,
+  SqlInterval,
+  sqlRoundingFunction,
+  sqlRoundTo,
+  SqlRowTuple,
+  SqlTimestamp,
+  sqlTypeNameOf,
+  sqlUnary,
+  sqlValueToText,
+  sumStateAdd,
+  sumStateAvg,
+  sumStateSum,
+  temporalFromPgText,
+  toDouble,
+  type SqlTemporalKind,
+} from "./sql-values.ts";
+
+export { PgNumeric, SqlFloat, SqlInterval, SqlRowTuple, SqlTimestamp };
+export type { SqlTemporalKind };
 
 export type TupleValues = readonly unknown[];
-
-/** Wrapper distinguishing a SQL `ROW(a, b)` composite tuple from a SQL `ARRAY[a, b]`. */
-export class SqlRowTuple {
-  public readonly elements: readonly unknown[];
-  constructor(elements: readonly unknown[]) {
-    this.elements = elements;
-  }
-}
-
-export type SqlTemporalKind = "date" | "timestamp" | "timestamptz";
-
-/**
- * Type-aware PostgreSQL temporal value (`date`, `timestamp`, `timestamptz`) retaining
- * both the original display string and 64-bit microsecond instant for exact equality,
- * ordering, hashing, and window peer detection.
- */
-export class SqlTimestamp {
-  public readonly raw: string;
-  public readonly micros: bigint;
-  public readonly kind: SqlTemporalKind;
-
-  constructor(raw: string, micros: bigint, kind: SqlTemporalKind = "timestamptz") {
-    this.raw = raw;
-    this.micros = micros;
-    this.kind = kind;
-  }
-
-  public toString(): string {
-    return this.raw;
-  }
-
-  public toJSON(): string {
-    return this.raw;
-  }
-}
 
 export interface ColumnSlot {
   /** Table or range alias in current FROM scope ("" for anonymous/merged USING columns). */
@@ -74,6 +77,8 @@ export interface ColumnSlot {
   readonly qualifiedOnly?: boolean;
   /** Synthetic internal slot (correlation / sublink / precomputed agg) hidden from unqualified column resolution. */
   readonly internal?: boolean;
+  /** Collation of a text column, when the catalog gave one. */
+  readonly collation?: PgCollationInfo;
 }
 
 export type ColumnResolution =
@@ -303,6 +308,17 @@ export interface EvalContext {
   /** Maps `AstNode` object identity (SubLink / FuncCall agg / window) -> local slot index or computed value. */
   readonly sublinkSlotMap?: ReadonlyMap<object, number>;
   readonly precomputedNodeValues?: ReadonlyMap<object, unknown>;
+  /**
+   * What is known about how the database orders text. Present when the query reads tables
+   * whose catalog entry says so; absent (a test double, a constant query) means text is
+   * ordered by code point without a check.
+   */
+  readonly textOrder?: TextOrderPolicy;
+}
+
+export interface TextOrderPolicy {
+  /** The database's default collation: what text without a column collation is ordered by. */
+  readonly databaseDefault?: PgCollationInfo;
 }
 
 /**
@@ -315,15 +331,23 @@ export function canonicalValueKey(val: unknown): string {
   if (val === JSON_NULL) return "JN:null";
   if (typeof val === "boolean") return val ? "B:1" : "B:0";
   if (typeof val === "number") {
+    if (Number.isSafeInteger(val)) return val === 0 ? "D:0" : `D:${val}`;
     if (Number.isNaN(val)) return "F:NaN";
-    if (Object.is(val, -0) || val === 0) return "D:0";
-    return `D:${val}`;
+    return `D:${numberKeyText(val)}`;
   }
   if (typeof val === "bigint") {
     return `D:${val.toString(10)}`;
   }
   if (typeof val === "string") {
     return `S:${JSON.stringify(val)}`;
+  }
+  if (val instanceof PgNumeric || val instanceof SqlFloat) {
+    // One key per value whatever its type and scale: 1, 1.0 and 1e0 are equal in SQL.
+    const text = numberKeyText(val);
+    return text === "NaN" ? "F:NaN" : `D:${text}`;
+  }
+  if (val instanceof SqlInterval) {
+    return `IV:${val.cmpValue().toString(10)}`;
   }
   if (val instanceof SqlTimestamp) {
     return `TS:${val.micros.toString(10)}`;
@@ -358,63 +382,13 @@ export function containsAnyNull(val: unknown): boolean {
   return false;
 }
 
-function toNumericIfBothNumeric(
-  a: unknown,
-  b: unknown
-): [number | bigint, number | bigint] | null {
-  const na = parseNumericOperand(a);
-  if (na === null) return null;
-  const nb = parseNumericOperand(b);
-  if (nb === null) return null;
-  return [na, nb];
-}
-
-function parseNumericOperand(v: unknown): number | bigint | null {
-  if (typeof v === "number") return v;
-  if (typeof v === "bigint") return v;
-  if (typeof v === "string") {
-    const t = v.trim();
-    if (t.length === 0) return null;
-    if (/^-?\d+$/.test(t)) {
-      const n = Number(t);
-      return Number.isSafeInteger(n) ? n : BigInt(t);
-    }
-    const n = Number(t);
-    if (!Number.isNaN(n)) return n;
+/** Reads a string as the type of the number next to it; null when it is not one. */
+function textAsNumberLike(text: string, other: unknown): unknown {
+  try {
+    return coerceTextLike(text, other);
+  } catch {
+    return null;
   }
-  return null;
-}
-
-function compareNumbersOrBigInts(
-  a: number | bigint,
-  b: number | bigint
-): number {
-  if (typeof a === "number" && Number.isNaN(a)) {
-    return typeof b === "number" && Number.isNaN(b) ? 0 : 1;
-  }
-  if (typeof b === "number" && Number.isNaN(b)) {
-    return -1;
-  }
-  if (typeof a === typeof b) {
-    return a < b ? -1 : a > b ? 1 : 0;
-  }
-  const fa = Number(a);
-  const fb = Number(b);
-  if (Number.isSafeInteger(fa) && Number.isSafeInteger(fb)) {
-    return fa < fb ? -1 : fa > fb ? 1 : 0;
-  }
-  if (typeof a === "bigint" && typeof b === "number") {
-    if (!Number.isFinite(b)) return b > 0 ? -1 : 1;
-    const truncB = BigInt(Math.trunc(b));
-    if (a < truncB) return -1;
-    if (a > truncB) return 1;
-    const frac = b - Math.trunc(b);
-    return frac === 0 ? 0 : frac > 0 ? -1 : 1;
-  }
-  if (typeof a === "number" && typeof b === "bigint") {
-    return -compareNumbersOrBigInts(b, a);
-  }
-  return fa < fb ? -1 : fa > fb ? 1 : 0;
 }
 
 /**
@@ -423,19 +397,34 @@ function compareNumbersOrBigInts(
 export function sqlCompareNonNull(a: unknown, b: unknown): number {
   if (a === b) return 0;
 
-  if (
-    (typeof a === "number" || typeof a === "bigint") &&
-    (typeof b === "number" || typeof b === "bigint")
-  ) {
-    return compareNumbersOrBigInts(a, b);
+  if (typeof a === "string" && typeof b === "string") return compareCodePoints(a, b);
+
+  const aNum = isSqlNumber(a);
+  const bNum = isSqlNumber(b);
+  if (aNum && bNum) return compareSqlNumbers(a, b);
+
+  if (aNum && typeof b === "string") {
+    // An untyped constant next to a number is read as that number's type. Text that is not a
+    // number (a text column next to a numeric parameter) is compared as text.
+    const parsed = textAsNumberLike(b, a);
+    return parsed === null ? compareCodePoints(sqlValueToText(a), b) : compareSqlNumbers(a, parsed as never);
+  }
+  if (bNum && typeof a === "string") {
+    const parsed = textAsNumberLike(a, b);
+    return parsed === null ? compareCodePoints(a, sqlValueToText(b)) : compareSqlNumbers(parsed as never, b);
   }
 
-  if (
-    (typeof a === "number" || typeof a === "bigint" || typeof b === "number" || typeof b === "bigint") &&
-    (typeof a === "string" || typeof b === "string")
-  ) {
-    const pair = toNumericIfBothNumeric(a, b);
-    if (pair) return compareNumbersOrBigInts(pair[0], pair[1]);
+  if (a instanceof SqlInterval || b instanceof SqlInterval) {
+    const ia = a instanceof SqlInterval ? a : typeof a === "string" ? parseIntervalInput(a) : null;
+    const ib = b instanceof SqlInterval ? b : typeof b === "string" ? parseIntervalInput(b) : null;
+    if (ia === null || ib === null) {
+      throw new LiveSqlValidationError(
+        `operator does not exist: ${sqlTypeNameOf(a)} = ${sqlTypeNameOf(b)}`
+      );
+    }
+    const ca = ia.cmpValue();
+    const cb = ib.cmpValue();
+    return ca < cb ? -1 : ca > cb ? 1 : 0;
   }
 
   if (typeof a === "boolean" || typeof b === "boolean") {
@@ -452,8 +441,8 @@ export function sqlCompareNonNull(a: unknown, b: unknown): number {
     a instanceof Date ||
     b instanceof Date
   ) {
-    const ma = extractTemporalMicros(a);
-    const mb = extractTemporalMicros(b);
+    const ma = extractTemporalMicros(a, b);
+    const mb = extractTemporalMicros(b, a);
     if (ma !== null && mb !== null) {
       return ma < mb ? -1 : ma > mb ? 1 : 0;
     }
@@ -493,9 +482,7 @@ export function sqlCompareNonNull(a: unknown, b: unknown): number {
     return ka < kb ? -1 : ka > kb ? 1 : 0;
   }
 
-  const sa = String(a);
-  const sb = String(b);
-  return sa < sb ? -1 : sa > sb ? 1 : 0;
+  return compareCodePoints(sqlValueToText(a), sqlValueToText(b));
 }
 
 const MIN_PG_TIMESTAMP_MICROS = -(1n << 62n);
@@ -611,37 +598,33 @@ export function parsePgTimestampMicros(raw: string): ParsedPgTimestamp | null {
   };
 }
 
-function extractTemporalMicros(val: unknown): bigint | null {
+/**
+ * The instant of a date/time value. A string next to a date/time value is an untyped
+ * constant and is read as that value's type (`d > '2024-02-01 10:00'` compares dates).
+ */
+function extractTemporalMicros(val: unknown, other: unknown): bigint | null {
   if (val instanceof SqlTimestamp) return val.micros;
   if (val instanceof Date) {
     const ms = val.getTime();
     return Number.isNaN(ms) ? null : BigInt(ms) * 1000n;
   }
-  const parsed = parsePgTimestampMicros(String(val));
-  if (!parsed) {
+  if (typeof val !== "string") {
     throw new LiveSqlValidationError(
-      `invalid input syntax for type timestamp: "${String(val)}"`
+      `operator does not exist: ${sqlTypeNameOf(other)} = ${sqlTypeNameOf(val)}`
     );
   }
-  return parsed.micros;
+  const kind = other instanceof SqlTimestamp ? other.kind : "timestamptz";
+  return parseTemporalInput(val, kind).micros;
 }
 
+/**
+ * Base rows arrive typed. A value that reached a typed slot another way (a row built by a
+ * test double, state stored by an older version) is wrapped here.
+ */
 function wrapTemporalSlotValue(val: unknown, typeName?: string): unknown {
-  if (val === null || val === undefined || val instanceof SqlTimestamp) {
-    return val;
-  }
-  if (!typeName || typeof val !== "string") return val;
-  const lower = typeName.toLowerCase();
-  if (
-    lower === "timestamptz" ||
-    lower === "timestamp" ||
-    lower === "date"
-  ) {
-    const parsed = parsePgTimestampMicros(val);
-    if (parsed) {
-      const micros = lower === "date" ? parsed.dateOnlyMicros : parsed.micros;
-      return new SqlTimestamp(val, micros, lower);
-    }
+  if (typeof val !== "string" || !typeName) return val;
+  if (typeName === "timestamptz" || typeName === "timestamp" || typeName === "date") {
+    return temporalFromPgText(val, typeName);
   }
   return val;
 }
@@ -797,12 +780,31 @@ export function coerceToBool(val: unknown): boolean | null {
   throw new LiveSqlValidationError(`invalid input syntax for type boolean: "${String(val)}"`);
 }
 
+const typmodCache = new WeakMap<object, readonly number[]>();
+
+/** The numbers in parentheses after a type name: `numeric(10,2)`, `varchar(3)`. */
+function typeModifiers(typeNameNode: TypeName): readonly number[] {
+  const cached = typmodCache.get(typeNameNode);
+  if (cached) return cached;
+  const out: number[] = [];
+  for (const mod of typeNameNode.typmods ?? []) {
+    const value = "A_Const" in mod && mod.A_Const ? decodeAConst(mod.A_Const) : null;
+    if (typeof value !== "number" || !Number.isInteger(value)) {
+      throw new LiveSqlValidationError("type modifiers must be integer constants");
+    }
+    out.push(value);
+  }
+  typmodCache.set(typeNameNode, out);
+  return out;
+}
+
 export function castSqlValue(val: unknown, typeNameNode?: TypeName): unknown {
   if (val === null || val === undefined) return null;
   if (!typeNameNode) return val;
 
   const names = extractStringList(typeNameNode.names).map((s) => s.toLowerCase());
   const baseType = names[names.length - 1] ?? "text";
+  const typmods = typeModifiers(typeNameNode);
   const isArray = Boolean(
     typeNameNode.arrayBounds && typeNameNode.arrayBounds.length > 0
   );
@@ -813,129 +815,90 @@ export function castSqlValue(val: unknown, typeNameNode?: TypeName): unknown {
       : typeof val === "string"
         ? pgArrayParser(val)
         : [val];
-    return arr.map((item) => castScalarType(item, baseType));
+    const castAll = (items: readonly unknown[]): unknown[] =>
+      items.map((item) =>
+        item === null || item === undefined
+          ? null
+          : Array.isArray(item)
+            ? castAll(item)
+            : castSqlScalar(item, baseType, typmods)
+      );
+    return castAll(arr);
   }
 
-  return castScalarType(val, baseType);
+  if (val instanceof SqlRowTuple || Array.isArray(val)) {
+    if (baseType === "text" || baseType === "varchar") return castSqlScalar(val, baseType, typmods);
+    throw new LiveSqlValidationError(
+      `cannot cast type ${sqlTypeNameOf(val)} to ${baseType}`
+    );
+  }
+  return castSqlScalar(val, baseType, typmods);
 }
 
-function castScalarType(val: unknown, baseType: string): unknown {
-  if (val === null || val === undefined) return null;
+const liveConstCache = new WeakMap<object, { value: unknown }>();
 
-  switch (baseType) {
-    case "int2":
-    case "int4":
-    case "int":
-    case "integer":
-    case "smallint":
-    case "oid": {
-      if (typeof val === "boolean") return val ? 1 : 0;
-      if (typeof val === "bigint") return Number(val);
-      const n = Number(String(val).trim());
-      if (Number.isNaN(n)) {
-        throw new LiveSqlValidationError(
-          `invalid input syntax for type integer: "${String(val)}"`
-        );
+/**
+ * The run-time value of a constant, typed as Postgres types it: an integer that fits int4 is
+ * an integer, a larger one a bigint, and anything with a decimal point or an exponent (or
+ * beyond bigint) a numeric. Strings stay untyped until they meet a typed value.
+ */
+function decodeLiveConst(aConst: NonNullable<Extract<Node, { A_Const: unknown }>["A_Const"]>): unknown {
+  const cached = liveConstCache.get(aConst);
+  if (cached) return cached.value;
+  let value: unknown;
+  const fval = (aConst as { fval?: { fval?: string } }).fval;
+  if (fval && typeof fval.fval === "string") {
+    const raw = fval.fval;
+    if (/^\d+$/.test(raw)) {
+      const big = BigInt(raw);
+      value = big <= 9223372036854775807n ? big : PgNumeric.fromBigInt(big);
+    } else {
+      value = PgNumeric.parse(raw);
+      if (value === null) {
+        throw new LiveSqlValidationError(`invalid input syntax for type numeric: "${raw}"`);
       }
-      return Math.round(n);
     }
-    case "int8":
-    case "bigint": {
-      if (typeof val === "bigint") return val;
-      if (typeof val === "boolean") return val ? 1n : 0n;
-      if (typeof val === "number") return BigInt(Math.round(val));
-      const trimmed = String(val).trim();
-      if (/^-?\d+$/.test(trimmed)) {
-        const asNum = Number(trimmed);
-        return Number.isSafeInteger(asNum) ? asNum : BigInt(trimmed);
-      }
-      const n = Number(trimmed);
-      if (Number.isNaN(n)) {
-        throw new LiveSqlValidationError(
-          `invalid input syntax for type bigint: "${String(val)}"`
-        );
-      }
-      return Math.round(n);
+  } else {
+    value = decodeAConst(aConst);
+    if (typeof value === "bigint") value = PgNumeric.fromBigInt(value);
+    else if (typeof value === "number" && !Number.isInteger(value)) {
+      value = PgNumeric.parse(String(value)) ?? new SqlFloat(value);
+    } else if (typeof value === "number" && (value > 2147483647 || value < -2147483648)) {
+      value = BigInt(value);
     }
-    case "float4":
-    case "float8":
-    case "real":
-    case "double":
-    case "numeric":
-    case "decimal": {
-      if (typeof val === "number") return val;
-      if (typeof val === "bigint") return Number(val);
-      const n = Number(String(val).trim());
-      if (Number.isNaN(n) && String(val).trim().toLowerCase() !== "nan") {
-        throw new LiveSqlValidationError(
-          `invalid input syntax for type numeric: "${String(val)}"`
-        );
-      }
-      return n;
-    }
-    case "bool":
-    case "boolean":
-      return coerceToBool(val);
-    case "text":
-    case "varchar":
-    case "bpchar":
-    case "char":
-    case "name":
-    case "uuid": {
-      if (val instanceof SqlTimestamp) return val.raw;
-      if (typeof val === "boolean") return val ? "true" : "false";
-      if (typeof val === "object") return JSON.stringify(val);
-      return String(val);
-    }
-    case "date":
-    case "timestamp":
-    case "timestamptz": {
-      if (val instanceof SqlTimestamp) {
-        if (val.kind === baseType) return val;
-        const parsed = parsePgTimestampMicros(val.raw);
-        const micros =
-          baseType === "date" && parsed ? parsed.dateOnlyMicros : val.micros;
-        return new SqlTimestamp(val.raw, micros, baseType);
-      }
-      if (val instanceof Date) {
-        const ms = val.getTime();
-        if (Number.isNaN(ms)) {
-          throw new LiveSqlValidationError(
-            `invalid input syntax for type ${baseType}: "Invalid Date"`
-          );
-        }
-        const iso =
-          baseType === "date" ? val.toISOString().slice(0, 10) : val.toISOString();
-        const parsed = parsePgTimestampMicros(iso)!;
-        return new SqlTimestamp(
-          iso,
-          baseType === "date" ? parsed.dateOnlyMicros : parsed.micros,
-          baseType
-        );
-      }
-      const rawStr = String(val);
-      const parsed = parsePgTimestampMicros(rawStr);
-      if (!parsed) {
-        throw new LiveSqlValidationError(
-          `invalid input syntax for type ${baseType}: "${rawStr}"`
-        );
-      }
-      const micros =
-        baseType === "date" ? parsed.dateOnlyMicros : parsed.micros;
-      return new SqlTimestamp(rawStr, micros, baseType);
-    }
-    case "json":
-    case "jsonb": {
-      if (val === JSON_NULL) return JSON_NULL;
-      if (typeof val === "string") {
-        const parsed: unknown = JSON.parse(val);
-        return parsed === null ? JSON_NULL : parsed;
-      }
-      return val;
-    }
-    default:
-      return val;
   }
+  liveConstCache.set(aConst, { value });
+  return value;
+}
+
+/** A parameter value as the evaluator's typed value (a JSON number with a fraction is a numeric). */
+function liveParamValue(v: unknown): unknown {
+  if (v === undefined) return null;
+  if (typeof v === "number") {
+    if (Number.isInteger(v)) {
+      return v >= -2147483648 && v <= 2147483647
+        ? v
+        : Number.isSafeInteger(v)
+          ? BigInt(v)
+          : new SqlFloat(v);
+    }
+    return (Number.isFinite(v) ? PgNumeric.parse(String(v)) : null) ?? new SqlFloat(v);
+  }
+  return v;
+}
+
+/** A subscript or count as a JS number (NaN when it is not a number). */
+function toPlainNumber(v: unknown): number {
+  if (isSqlNumber(v)) return toDouble(v);
+  if (typeof v === "string" && v.trim() !== "") return Number(v);
+  return Number.NaN;
+}
+
+const COLLATIONS_BY_CODE_POINT = new Set(["c", "posix", "ucs_basic"]);
+
+function collationName(node: { collname?: Node[] }): string {
+  const names = extractStringList(node.collname ?? []);
+  return names[names.length - 1] ?? "";
 }
 
 /**
@@ -976,7 +939,7 @@ export function evalSqlExpr(
   }
 
   if ("A_Const" in node && node.A_Const) {
-    return decodeAConst(node.A_Const);
+    return decodeLiveConst(node.A_Const);
   }
 
   if ("ParamRef" in node && node.ParamRef) {
@@ -986,8 +949,7 @@ export function evalSqlExpr(
         `there is no parameter $${(node.ParamRef.number ?? 1)}`
       );
     }
-    const v = ctx.params[idx];
-    return v === undefined ? null : v;
+    return liveParamValue(ctx.params[idx]);
   }
 
   if ("ColumnRef" in node && node.ColumnRef) {
@@ -1023,6 +985,17 @@ export function evalSqlExpr(
   if ("TypeCast" in node && node.TypeCast) {
     const inner = evalSqlExpr(node.TypeCast.arg, tuple, ctx);
     return castSqlValue(inner, node.TypeCast.typeName);
+  }
+
+  if ("CollateClause" in node && node.CollateClause) {
+    const name = collationName(node.CollateClause);
+    const lower = name.toLowerCase();
+    if (!COLLATIONS_BY_CODE_POINT.has(lower) && lower !== "default") {
+      throw new LiveSqlValidationError(
+        `COLLATE "${name}" is not supported in live queries: electric-ts orders text by code point, which is what COLLATE "C" does`
+      );
+    }
+    return evalSqlExpr(node.CollateClause.arg, tuple, ctx);
   }
 
   if ("BoolExpr" in node && node.BoolExpr) {
@@ -1103,23 +1076,23 @@ export function evalSqlExpr(
       if (hasSwitchArg) {
         const candidate = evalSqlExpr(cw.expr, tuple, ctx);
         if (sqlCompareTriBool("=", switchVal, candidate) === true) {
-          return evalSqlExpr(cw.result, tuple, ctx);
+          return toBranchType(evalSqlExpr(cw.result, tuple, ctx), node, ctx.layout);
         }
       } else {
         if (evalSqlPredicate(cw.expr, tuple, ctx)) {
-          return evalSqlExpr(cw.result, tuple, ctx);
+          return toBranchType(evalSqlExpr(cw.result, tuple, ctx), node, ctx.layout);
         }
       }
     }
     return node.CaseExpr.defresult
-      ? evalSqlExpr(node.CaseExpr.defresult, tuple, ctx)
+      ? toBranchType(evalSqlExpr(node.CaseExpr.defresult, tuple, ctx), node, ctx.layout)
       : null;
   }
 
   if ("CoalesceExpr" in node && node.CoalesceExpr) {
     for (const arg of node.CoalesceExpr.args ?? []) {
       const v = evalSqlExpr(arg, tuple, ctx);
-      if (v !== null && v !== undefined) return v;
+      if (v !== null && v !== undefined) return toBranchType(v, node, ctx.layout);
     }
     return null;
   }
@@ -1133,13 +1106,14 @@ export function evalSqlExpr(
       if (best === null) {
         best = v;
       } else {
+        checkTextOrder(v, best, ctx, node, "GREATEST/LEAST");
         const cmp = sqlCompareNonNull(v, best);
         if ((isLeast && cmp < 0) || (!isLeast && cmp > 0)) {
           best = v;
         }
       }
     }
-    return best;
+    return toBranchType(best, node, ctx.layout);
   }
 
   if ("RowExpr" in node && node.RowExpr) {
@@ -1159,16 +1133,16 @@ export function evalSqlExpr(
         if (!Array.isArray(cur)) return null;
         if (ind.A_Indices.is_slice) {
           const lo = ind.A_Indices.lidx
-            ? Number(evalSqlExpr(ind.A_Indices.lidx, tuple, ctx))
+            ? toPlainNumber(evalSqlExpr(ind.A_Indices.lidx, tuple, ctx))
             : 1;
           const hi = ind.A_Indices.uidx
-            ? Number(evalSqlExpr(ind.A_Indices.uidx, tuple, ctx))
+            ? toPlainNumber(evalSqlExpr(ind.A_Indices.uidx, tuple, ctx))
             : cur.length;
           if (Number.isNaN(lo) || Number.isNaN(hi)) return null;
           // Postgres 1-based inclusive slice [lo..hi]
           cur = cur.slice(Math.max(0, lo - 1), Math.max(0, hi));
         } else {
-          const idx1 = Number(evalSqlExpr(ind.A_Indices.uidx, tuple, ctx));
+          const idx1 = toPlainNumber(evalSqlExpr(ind.A_Indices.uidx, tuple, ctx));
           if (Number.isNaN(idx1) || idx1 < 1 || idx1 > cur.length) {
             cur = null;
           } else {
@@ -1204,7 +1178,232 @@ export function evalSqlExpr(
     );
   }
 
-  return null;
+  // An expression the evaluator has no rules for (CURRENT_DATE, XML, ...): refusing it is the
+  // only answer that cannot differ from what Postgres would give.
+  throw new LiveSqlValidationError(
+    `Unsupported expression in live SQL: ${describeNodeKind(node)}`
+  );
+}
+
+function describeNodeKind(node: Node): string {
+  const kind = Object.keys(node)[0] ?? "unknown";
+  if (kind === "SQLValueFunction") {
+    return "CURRENT_DATE, CURRENT_TIMESTAMP and similar clock or session values (a live result cannot follow the clock)";
+  }
+  return kind;
+}
+
+// -------------------------------------------------------------------------------------------
+// Text ordering
+//
+// Text is compared by code point here. Postgres compares it in a collation, and only the
+// "C"-style ones order by code point. Equality is the same in every deterministic collation,
+// so only ordering (<, >, BETWEEN, min/max, ORDER BY with LIMIT, ...) is checked: when the
+// collation that Postgres would use is known and is not one of those, the query is refused.
+
+type CollationDerivation =
+  /** An explicit COLLATE with a code-point collation. */
+  | { kind: "explicit" }
+  /** A type whose text form does not order like its values (an enum, inet, ...). */
+  | { kind: "refused"; typeName: string }
+  /** A text column with this collation. */
+  | { kind: "implicit"; collation: PgCollationInfo }
+  /** Computed text: the database's default collation. */
+  | { kind: "default" }
+  /** A type without a collation whose text form orders like its values (uuid, bytea). */
+  | { kind: "bytes" }
+  /** A constant or parameter: takes the collation of what it is compared with. */
+  | { kind: "none" };
+
+const DERIVATION_PRIORITY = ["explicit", "refused", "implicit", "default", "bytes", "none"] as const;
+
+const collationDerivationCache = new WeakMap<
+  object,
+  { layout: RowLayout; result: CollationDerivation }
+>();
+
+function combineDerivations(parts: readonly CollationDerivation[]): CollationDerivation {
+  let best: CollationDerivation = { kind: "none" };
+  for (const part of parts) {
+    const rank = DERIVATION_PRIORITY.indexOf(part.kind);
+    const bestRank = DERIVATION_PRIORITY.indexOf(best.kind);
+    if (rank < bestRank) best = part;
+    else if (
+      part.kind === "implicit" &&
+      best.kind === "implicit" &&
+      best.collation.byteOrder &&
+      !part.collation.byteOrder
+    ) {
+      // Two different column collations are an error in Postgres; keep the one that refuses.
+      best = part;
+    }
+  }
+  return best;
+}
+
+function childExpressionNodes(node: Node): Node[] {
+  const out: Node[] = [];
+  const isNode = (value: unknown): value is Node => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+    const keys = Object.keys(value);
+    return keys.length === 1 && /^[A-Z]/.test(keys[0]!);
+  };
+  const body = (node as Record<string, unknown>)[Object.keys(node)[0] ?? ""];
+  if (body === null || typeof body !== "object") return out;
+  for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
+    if (key === "typeName" || key === "over" || key === "funcname" || key === "name") continue;
+    if (Array.isArray(value)) {
+      for (const item of value) if (isNode(item)) out.push(item);
+    } else if (isNode(value)) out.push(value);
+  }
+  return out;
+}
+
+const TEXT_TYPE_NAMES = new Set(["text", "varchar", "bpchar", "char", "name", "character varying", "character"]);
+/** Types whose values never reach a text comparison, or whose text orders like the value. */
+const BYTEWISE_TYPE_NAMES = new Set([
+  "bool",
+  "boolean",
+  "int2",
+  "int4",
+  "int8",
+  "smallint",
+  "int",
+  "integer",
+  "bigint",
+  "oid",
+  "numeric",
+  "decimal",
+  "float4",
+  "float8",
+  "real",
+  "date",
+  "timestamp",
+  "timestamptz",
+  "interval",
+  "uuid",
+  "json",
+  "jsonb",
+  "bytea",
+  "time",
+  "macaddr",
+]);
+
+function lastTypeName(typeName: TypeName | undefined): string | undefined {
+  if (!typeName) return undefined;
+  const names = extractStringList(typeName.names);
+  return names[names.length - 1]?.toLowerCase();
+}
+
+/** The collation Postgres would derive for the text value of an expression. */
+function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDerivation {
+  if (!node) return { kind: "none" };
+  const cached = collationDerivationCache.get(node);
+  if (cached && cached.layout === layout) return cached.result;
+  let result: CollationDerivation;
+  if ("CollateClause" in node && node.CollateClause) {
+    result = { kind: "explicit" };
+  } else if (("A_Const" in node && node.A_Const) || ("ParamRef" in node && node.ParamRef)) {
+    result = { kind: "none" };
+  } else if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    result = { kind: "default" };
+    if (colName !== null) {
+      let scope: RowLayout | undefined = layout;
+      const res = layout.resolve(qualifier, colName);
+      if (res.kind === "outer") {
+        for (let i = 0; i < res.outerDepth && scope; i++) scope = scope.parent;
+      }
+      const slot =
+        res.kind === "local" || res.kind === "outer" ? scope?.slots[res.index] : undefined;
+      // An array column orders by its elements, so it takes its element type's rule.
+      const typeName = slot?.typeName?.toLowerCase().replace(/(?:\[\])+$/, "");
+      if (slot?.collation) result = { kind: "implicit", collation: slot.collation };
+      else if (typeName && BYTEWISE_TYPE_NAMES.has(typeName)) result = { kind: "bytes" };
+      else if (typeName && !TEXT_TYPE_NAMES.has(typeName)) result = { kind: "refused", typeName };
+    }
+  } else if ("TypeCast" in node && node.TypeCast) {
+    const target = lastTypeName(node.TypeCast.typeName);
+    if (target && TEXT_TYPE_NAMES.has(target)) {
+      // A cast to text keeps the collation of text it is given; anything else cast to text
+      // has the default collation.
+      const inner = deriveCollation(node.TypeCast.arg, layout);
+      result = inner.kind === "explicit" || inner.kind === "implicit" ? inner : { kind: "default" };
+    } else {
+      result = target && BYTEWISE_TYPE_NAMES.has(target) ? { kind: "bytes" } : { kind: "default" };
+    }
+  } else if ("SubLink" in node) {
+    result = { kind: "default" };
+  } else {
+    let children = childExpressionNodes(node);
+    if ("CaseExpr" in node && node.CaseExpr) {
+      // Only the results give a CASE its collation, not the conditions.
+      children = [];
+      for (const when of node.CaseExpr.args ?? []) {
+        if ("CaseWhen" in when && when.CaseWhen?.result) children.push(when.CaseWhen.result);
+      }
+      if (node.CaseExpr.defresult) children.push(node.CaseExpr.defresult);
+    }
+    const combined = combineDerivations(children.map((child) => deriveCollation(child, layout)));
+    // Text computed from inputs without a collation has the default collation.
+    result = combined.kind === "none" || combined.kind === "bytes" ? { kind: "default" } : combined;
+  }
+  collationDerivationCache.set(node, { layout, result });
+  return result;
+}
+
+function refuseTextOrder(collation: PgCollationInfo, what: string): never {
+  throw new LiveSqlValidationError(
+    `${what} on text uses collation "${collation.name}", which electric-ts can't evaluate the way Postgres does. ` +
+      `Only the "C" collation is supported for text ordering; add COLLATE "C" to the expression, give the column COLLATE "C" ` +
+      `(or create the database with LC_COLLATE 'C'), or order by a non-text column.`
+  );
+}
+
+/**
+ * Refuses an ordering of text whose collation is known not to order by code point. `nodes`
+ * are the expressions whose values are being ordered.
+ */
+export function checkTextOrderForNodes(
+  ctx: EvalContext,
+  nodes: readonly (Node | undefined)[],
+  what: string
+): void {
+  const policy = ctx.textOrder;
+  if (!policy) return;
+  const combined = combineDerivations(nodes.map((n) => deriveCollation(n, ctx.layout)));
+  if (combined.kind === "explicit" || combined.kind === "bytes") return;
+  if (combined.kind === "refused") {
+    throw new LiveSqlValidationError(
+      `${what} on values of type "${combined.typeName}" is not supported in live queries: electric-ts would order them as text, and Postgres does not`
+    );
+  }
+  if (combined.kind === "implicit") {
+    if (!combined.collation.byteOrder) refuseTextOrder(combined.collation, what);
+    return;
+  }
+  const fallback = policy.databaseDefault;
+  if (fallback && !fallback.byteOrder) refuseTextOrder(fallback, what);
+}
+
+/** `checkTextOrderForNodes` for one comparison, run only when both values are text. */
+function checkTextOrder(
+  a: unknown,
+  b: unknown,
+  ctx: EvalContext,
+  node: Node | undefined,
+  what: string,
+  other?: Node
+): void {
+  if (typeof a !== "string" || typeof b !== "string" || !ctx.textOrder) return;
+  checkTextOrderForNodes(ctx, other ? [node, other] : childOperandNodes(node), what);
+}
+
+function childOperandNodes(node: Node | undefined): Node[] {
+  return node ? childExpressionNodes(node) : [];
 }
 
 function readResolvedColumn(
@@ -1292,6 +1491,9 @@ export function evalSubLinkResult(
 
   let sawNull = false;
   for (const rhs of setVal.distinctValues) {
+    if (op && isOrderingOp(op)) {
+      checkOrderedOperands(lhs, rhs, ctx, [subLink.testexpr], `"${rawOp}"`);
+    }
     const cmp = op
       ? sqlCompareTriBool(op, lhs, rhs)
       : evalBinaryOperator(rawOp, lhs, rhs);
@@ -1329,6 +1531,294 @@ function normalizeComparisonOp(
     default:
       return null;
   }
+}
+
+function isOrderingOp(op: string): boolean {
+  return op === "<" || op === "<=" || op === ">" || op === ">=";
+}
+
+function holdsText(v: unknown): boolean {
+  if (typeof v === "string") return true;
+  if (v instanceof SqlRowTuple) return v.elements.some(holdsText);
+  return Array.isArray(v) && v.some(holdsText);
+}
+
+/** Refuses an ordering comparison of two text values (or rows/arrays holding text) under a collation that is not by code point. */
+function checkOrderedOperands(
+  l: unknown,
+  r: unknown,
+  ctx: EvalContext,
+  nodes: readonly (Node | undefined)[],
+  what: string
+): void {
+  if (!ctx.textOrder || !holdsText(l) || !holdsText(r)) return;
+  checkTextOrderForNodes(ctx, nodes, what);
+}
+
+const staticInt2Cache = new WeakMap<object, { layout: RowLayout; result: boolean }>();
+
+/**
+ * Whether an expression is known to be a smallint: a smallint column, a cast to smallint, or
+ * arithmetic on two of them. Run-time integers do not say whether they are int2 or int4, and
+ * the difference only matters for the range of the result.
+ */
+function isStaticInt2(node: Node | undefined, layout: RowLayout): boolean {
+  if (!node) return false;
+  const cached = staticInt2Cache.get(node);
+  if (cached && cached.layout === layout) return cached.result;
+  let result = false;
+  if ("TypeCast" in node && node.TypeCast?.typeName) {
+    const tn = node.TypeCast.typeName;
+    const names = extractStringList(tn.names).map((n) => n.toLowerCase());
+    const base = names[names.length - 1];
+    result = (base === "int2" || base === "smallint") && !(tn.arrayBounds && tn.arrayBounds.length > 0);
+  } else if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (colName !== null) {
+      const res = layout.resolve(qualifier, colName);
+      result = (res.kind === "local" || res.kind === "outer") && res.typeName === "int2";
+    }
+  } else if ("A_Expr" in node && node.A_Expr && node.A_Expr.kind === "AEXPR_OP") {
+    const op = extractQualifiedNameLast(node.A_Expr.name);
+    if (["+", "-", "*", "/", "%", "&", "|", "#"].includes(op)) {
+      result =
+        isStaticInt2(node.A_Expr.rexpr, layout) &&
+        (!node.A_Expr.lexpr || isStaticInt2(node.A_Expr.lexpr, layout));
+    }
+  }
+  staticInt2Cache.set(node, { layout, result });
+  return result;
+}
+
+/**
+ * The type Postgres gives an expression, as far as the engine can tell before any row is
+ * read. Values carry their own type at run time, so this is only needed where Postgres
+ * decides one type for several branches (COALESCE, CASE, GREATEST, LEAST): there the value
+ * of one branch must be converted to the type the branches have in common, also for the
+ * rows on which another branch would have been taken.
+ *
+ *  - a number type name;
+ *  - "date" (so that `date - date` is known to be an integer);
+ *  - "other": known, and not a number (text, boolean, timestamp, interval, array ...);
+ *  - "unknown": an untyped literal or NULL, which takes the type of what it is used with;
+ *  - undefined: the engine cannot tell (parameters, derived columns, most functions).
+ */
+type StaticType = "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "date" | "other" | "unknown";
+
+const staticTypeCache = new WeakMap<object, { layout: RowLayout; result: StaticType | undefined }>();
+
+/** Order in which Postgres' implicit casts go: a common type is the last one present. */
+const NUMBER_TYPE_RANK: Record<string, number> = { int2: 1, int4: 2, int8: 3, numeric: 4, float4: 5, float8: 6 };
+
+const STATIC_TYPE_NAMES: Record<string, StaticType> = {
+  int2: "int2",
+  smallint: "int2",
+  int4: "int4",
+  int: "int4",
+  integer: "int4",
+  int8: "int8",
+  bigint: "int8",
+  numeric: "numeric",
+  decimal: "numeric",
+  float4: "float4",
+  real: "float4",
+  float8: "float8",
+  "double precision": "float8",
+  date: "date",
+};
+
+const isNumberStaticType = (t: StaticType | undefined): boolean => t !== undefined && t in NUMBER_TYPE_RANK;
+
+function staticTypeOfName(name: string | undefined): StaticType | undefined {
+  if (!name) return undefined;
+  const lower = name.toLowerCase();
+  if (lower.endsWith("[]")) return "other";
+  return STATIC_TYPE_NAMES[lower] ?? "other";
+}
+
+/** The type of an arithmetic operator's result, from the types of its operands. */
+function staticArithmeticType(op: string, l: StaticType, r: StaticType): StaticType | undefined {
+  if (l === "unknown" && r === "unknown") return undefined;
+  if (l === "date" || r === "date") {
+    if (op === "-" && l === "date" && r === "date") return "int4";
+    const other = l === "date" ? r : l;
+    if ((op === "+" || (op === "-" && l === "date")) && (other === "int2" || other === "int4")) return "date";
+    return "other";
+  }
+  if (l === "other" || r === "other") return "other";
+  const lt = l === "unknown" ? r : l;
+  const rt = r === "unknown" ? l : r;
+  if (op === "^") return lt === "numeric" || rt === "numeric" ? "numeric" : "float8";
+  const isFloat = (t: StaticType) => t === "float4" || t === "float8";
+  if (isFloat(lt) || isFloat(rt)) return lt === "float4" && rt === "float4" ? "float4" : "float8";
+  return NUMBER_TYPE_RANK[lt]! >= NUMBER_TYPE_RANK[rt]! ? lt : rt;
+}
+
+/** The common type of the branches of a COALESCE, CASE, GREATEST or LEAST. */
+function staticCommonType(nodes: Array<Node | undefined>, layout: RowLayout): StaticType | undefined {
+  let common: StaticType = "unknown";
+  for (const node of nodes) {
+    const t = node ? staticTypeOf(node, layout) : "unknown";
+    if (t === undefined) return undefined;
+    if (t === "unknown" || t === common) continue;
+    if (common === "unknown") common = t;
+    else if (isNumberStaticType(t) && isNumberStaticType(common)) {
+      if (NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[common]!) common = t;
+    } else return undefined;
+  }
+  return common;
+}
+
+const FLOAT_RESULT_FUNCTIONS = new Set([
+  "sqrt", "cbrt", "exp", "ln", "log", "log10", "power", "pow", "sin", "cos", "tan", "asin", "acos", "atan",
+  "atan2", "degrees", "radians", "pi", "date_part", "percent_rank", "cume_dist",
+]);
+const INT4_RESULT_FUNCTIONS = new Set([
+  "length", "char_length", "character_length", "octet_length", "bit_length", "position", "strpos", "ascii",
+  "array_length", "cardinality", "ntile",
+]);
+const INT8_RESULT_FUNCTIONS = new Set(["count", "row_number", "rank", "dense_rank"]);
+
+function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undefined {
+  const name = extractQualifiedNameLast(fn.funcname ?? []).toLowerCase();
+  const args = fn.args ?? [];
+  const arg = (i: number) => (args[i] ? staticTypeOf(args[i]!, layout) : undefined);
+  if (INT8_RESULT_FUNCTIONS.has(name)) return "int8";
+  if (INT4_RESULT_FUNCTIONS.has(name)) return "int4";
+  if (name === "extract") return "numeric";
+  if (FLOAT_RESULT_FUNCTIONS.has(name)) {
+    // sqrt(numeric), ln(numeric), power(numeric, numeric) ... stay numeric.
+    return args.every((_, i) => arg(i) !== undefined && arg(i) !== "numeric") ? "float8" : undefined;
+  }
+  const first = arg(0);
+  switch (name) {
+    case "abs":
+    case "min":
+    case "max":
+    case "nullif":
+      return first === "unknown" ? undefined : first;
+    case "round":
+    case "trunc":
+      if (args.length >= 2) return isNumberStaticType(first) || first === "unknown" ? "numeric" : undefined;
+    // fallthrough
+    case "ceil":
+    case "ceiling":
+    case "floor":
+    case "sign":
+      if (first === "numeric") return "numeric";
+      return isNumberStaticType(first) || first === "unknown" ? "float8" : undefined;
+    case "mod": {
+      const second = arg(1);
+      if (!first || !second || !isNumberStaticType(first) || !isNumberStaticType(second)) return undefined;
+      return staticArithmeticType("%", first, second);
+    }
+    case "sum":
+      if (first === "int2" || first === "int4") return "int8";
+      if (first === "int8" || first === "numeric") return "numeric";
+      return first === "float4" || first === "float8" ? first : undefined;
+    case "avg":
+      if (first === "float4" || first === "float8") return "float8";
+      return isNumberStaticType(first) ? "numeric" : undefined;
+    default:
+      return undefined;
+  }
+}
+
+function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
+  const cached = staticTypeCache.get(node);
+  if (cached && cached.layout === layout) return cached.result;
+  let result: StaticType | undefined;
+  if ("A_Const" in node && node.A_Const) {
+    const c = node.A_Const as { isnull?: boolean; ival?: unknown; fval?: { fval?: string }; sval?: unknown; boolval?: unknown };
+    if (c.isnull || c.sval !== undefined) result = "unknown";
+    else if (c.fval !== undefined) {
+      const raw = c.fval?.fval ?? "";
+      result = /^\d+$/.test(raw) && BigInt(raw) <= 9223372036854775807n ? "int8" : "numeric";
+    } else if (c.boolval !== undefined) result = "other";
+    else if (c.ival !== undefined) result = "int4";
+  } else if ("TypeCast" in node && node.TypeCast?.typeName) {
+    const tn = node.TypeCast.typeName;
+    const names = extractStringList(tn.names).map((n) => n.toLowerCase());
+    result = tn.arrayBounds && tn.arrayBounds.length > 0 ? "other" : staticTypeOfName(names[names.length - 1]);
+  } else if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (colName !== null) {
+      const res = layout.resolve(qualifier, colName);
+      if (res.kind === "local" || res.kind === "outer") result = staticTypeOfName(res.typeName);
+    }
+  } else if ("A_Expr" in node && node.A_Expr) {
+    const expr = node.A_Expr;
+    if (expr.kind === "AEXPR_OP") {
+      const op = extractQualifiedNameLast(expr.name);
+      const r = expr.rexpr ? staticTypeOf(expr.rexpr, layout) : undefined;
+      if (normalizeComparisonOp(op) || op === "||" || op === "~~" || op === "!~~" || op === "~~*" || op === "!~~*") {
+        result = "other";
+      } else if (!expr.lexpr) {
+        result = (op === "-" || op === "+") && r !== "unknown" ? r : undefined;
+      } else if (["+", "-", "*", "/", "%", "^"].includes(op)) {
+        const l = staticTypeOf(expr.lexpr, layout);
+        result = l !== undefined && r !== undefined ? staticArithmeticType(op, l, r) : undefined;
+      }
+    } else if (expr.kind === "AEXPR_NULLIF") {
+      const l = expr.lexpr ? staticTypeOf(expr.lexpr, layout) : undefined;
+      result = l === "unknown" ? undefined : l;
+    } else {
+      // IN, BETWEEN, LIKE, IS DISTINCT FROM ... are conditions.
+      result = "other";
+    }
+  } else if (("BoolExpr" in node && node.BoolExpr) || ("NullTest" in node && node.NullTest) || ("BooleanTest" in node && node.BooleanTest) || ("CollateClause" in node && node.CollateClause)) {
+    result = "other";
+  } else if ("CoalesceExpr" in node && node.CoalesceExpr) {
+    result = staticCommonType(node.CoalesceExpr.args ?? [], layout);
+  } else if ("MinMaxExpr" in node && node.MinMaxExpr) {
+    result = staticCommonType(node.MinMaxExpr.args ?? [], layout);
+  } else if ("CaseExpr" in node && node.CaseExpr) {
+    const branches: Array<Node | undefined> = [];
+    for (const when of node.CaseExpr.args ?? []) {
+      if ("CaseWhen" in when && when.CaseWhen) branches.push(when.CaseWhen.result);
+    }
+    branches.push(node.CaseExpr.defresult);
+    result = staticCommonType(branches, layout);
+  } else if ("FuncCall" in node && node.FuncCall) {
+    result = staticFunctionType(node.FuncCall, layout);
+  }
+  staticTypeCache.set(node, { layout, result });
+  return result;
+}
+
+/**
+ * Converts the value a COALESCE, CASE, GREATEST or LEAST picked to the number type its
+ * branches have in common: `coalesce(i, 0.5)` is a numeric on every row, so `/ 2` after it
+ * divides as numerics also where `i` was taken.
+ */
+function toBranchType(val: unknown, node: Node, layout: RowLayout): unknown {
+  if (val === null || val === undefined) return val;
+  const type = staticTypeOf(node, layout);
+  if (!isNumberStaticType(type)) return val;
+  // An untyped literal is read as the common type.
+  if (typeof val === "string") return castSqlScalar(val, type as string);
+  if (!isSqlNumber(val)) return val;
+  const have =
+    typeof val === "number"
+      ? Number.isInteger(val)
+        ? NUMBER_TYPE_RANK.int4!
+        : NUMBER_TYPE_RANK.float8!
+      : typeof val === "bigint"
+        ? NUMBER_TYPE_RANK.int8!
+        : val instanceof PgNumeric
+          ? NUMBER_TYPE_RANK.numeric!
+          : val.single
+            ? NUMBER_TYPE_RANK.float4!
+            : NUMBER_TYPE_RANK.float8!;
+  // Only ever widen: a value that is already of the common type, or wider than the engine
+  // worked out, is left as it is.
+  return have < NUMBER_TYPE_RANK[type as string]! ? castSqlScalar(val, type as string) : val;
 }
 
 function evalAExpr(
@@ -1383,6 +1873,9 @@ function evalAExpr(
     let hi = evalSqlExpr(items[1], tuple, ctx);
     const isSym =
       kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
+    if (typeof val === "string" && (typeof lo === "string" || typeof hi === "string")) {
+      checkTextOrderForNodes(ctx, [expr.lexpr, items[0], items[1]], "BETWEEN");
+    }
     if (
       isSym &&
       lo !== null &&
@@ -1413,7 +1906,7 @@ function evalAExpr(
     }
     const caseInsensitive = kind === "AEXPR_ILIKE" || opName.endsWith("*");
     const negated = opName.startsWith("!");
-    const matched = evalSqlLike(String(l), String(r), caseInsensitive);
+    const matched = evalSqlLike(sqlValueToText(l), sqlValueToText(r), caseInsensitive);
     return negated ? !matched : matched;
   }
 
@@ -1431,6 +1924,9 @@ function evalAExpr(
     let sawNull = false;
     const cmpOp = normalizeComparisonOp(opName);
     for (const elem of arr) {
+      if (cmpOp && isOrderingOp(cmpOp)) {
+        checkOrderedOperands(lhs, elem, ctx, [expr.lexpr, expr.rexpr], `"${opName}"`);
+      }
       const res = cmpOp
         ? sqlCompareTriBool(cmpOp, lhs, elem)
         : evalBinaryOperator(opName, lhs, elem);
@@ -1450,26 +1946,26 @@ function evalAExpr(
   if (!expr.lexpr) {
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
     if (r === null || r === undefined) return null;
-    switch (opName) {
-      case "-":
-        return typeof r === "bigint" ? -r : -Number(r);
-      case "+":
-        return typeof r === "bigint" ? r : Number(r);
-      case "@":
-        return typeof r === "bigint" ? (r < 0n ? -r : r) : Math.abs(Number(r));
-      case "~":
-        return typeof r === "bigint" ? ~r : ~Number(r);
-      default:
-        throw new LiveSqlValidationError(`Unsupported unary operator "${opName}"`);
-    }
+    return sqlUnary(opName, r);
   }
 
   const l = evalSqlExpr(expr.lexpr, tuple, ctx);
   const r = evalSqlExpr(expr.rexpr, tuple, ctx);
-  return evalBinaryOperator(opName, l, r);
+  if (isOrderingOp(opName)) {
+    checkOrderedOperands(l, r, ctx, [expr.lexpr, expr.rexpr], `"${opName}"`);
+  }
+  return evalBinaryOperator(
+    opName,
+    l,
+    r,
+    typeof l === "number" &&
+      typeof r === "number" &&
+      isStaticInt2(expr.lexpr, ctx.layout) &&
+      isStaticInt2(expr.rexpr, ctx.layout)
+  );
 }
 
-function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
+function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): unknown {
   const cmpOp = normalizeComparisonOp(op);
   if (cmpOp) {
     return sqlCompareTriBool(cmpOp, l, r);
@@ -1484,7 +1980,7 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       if (Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
       if (Array.isArray(l)) return [...l, r];
       if (Array.isArray(r)) return [l, ...r];
-      return `${String(l)}${String(r)}`;
+      return sqlValueToText(l, true) + sqlValueToText(r, true);
     }
     case "+":
     case "-":
@@ -1497,16 +1993,16 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
     case "#":
     case "<<":
     case ">>":
-      return evalNumericOp(op, l, r);
+      return sqlArith(op, l, r, int2);
 
     case "~~":
-      return evalSqlLike(String(l), String(r), false);
+      return evalSqlLike(sqlValueToText(l), sqlValueToText(r), false);
     case "!~~":
-      return !evalSqlLike(String(l), String(r), false);
+      return !evalSqlLike(sqlValueToText(l), sqlValueToText(r), false);
     case "~~*":
-      return evalSqlLike(String(l), String(r), true);
+      return evalSqlLike(sqlValueToText(l), sqlValueToText(r), true);
     case "!~~*":
-      return !evalSqlLike(String(l), String(r), true);
+      return !evalSqlLike(sqlValueToText(l), sqlValueToText(r), true);
 
     case "~":
       return new RegExp(String(r)).test(String(l));
@@ -1523,14 +2019,14 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       const obj = typeof l === "string" ? safeJsonParse(l) : l;
       if (obj === null || typeof obj !== "object") return null;
       if (Array.isArray(obj)) {
-        const idx = Number(r);
+        const idx = toPlainNumber(r);
         if (!Number.isInteger(idx)) return null;
         const resolved = idx < 0 ? obj.length + idx : idx;
         if (resolved < 0 || resolved >= obj.length) return null;
         const elem = obj[resolved];
         return elem === null || elem === JSON_NULL ? JSON_NULL : (elem ?? null);
       }
-      const key = String(r);
+      const key = sqlValueToText(r);
       if (!Object.prototype.hasOwnProperty.call(obj, key)) return null;
       const prop = (obj as Record<string, unknown>)[key];
       return prop === null || prop === JSON_NULL ? JSON_NULL : (prop ?? null);
@@ -1621,77 +2117,6 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
   }
 }
 
-function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
-  if (typeof l === "bigint" && typeof r === "bigint") {
-    switch (op) {
-      case "+":
-        return l + r;
-      case "-":
-        return l - r;
-      case "*":
-        return l * r;
-      case "/":
-        if (r === 0n) throw new LiveSqlValidationError("division by zero");
-        return l / r;
-      case "%":
-        if (r === 0n) throw new LiveSqlValidationError("division by zero");
-        return l % r;
-      case "&":
-        return l & r;
-      case "|":
-        return l | r;
-      case "#":
-        return l ^ r;
-      case "<<":
-        return l << r;
-      case ">>":
-        return l >> r;
-    }
-  }
-
-  const nl = Number(l);
-  const nr = Number(r);
-  const bothInts =
-    Number.isInteger(nl) &&
-    Number.isInteger(nr) &&
-    typeof l !== "string" &&
-    typeof r !== "string" &&
-    !/\./.test(String(l)) &&
-    !/\./.test(String(r));
-
-  switch (op) {
-    case "+":
-      return nl + nr;
-    case "-":
-      return nl - nr;
-    case "*":
-      return nl * nr;
-    case "/": {
-      if (nr === 0) throw new LiveSqlValidationError("division by zero");
-      // PostgreSQL integer division truncates toward zero: `5 / 2 === 2`
-      return bothInts ? Math.trunc(nl / nr) : nl / nr;
-    }
-    case "%": {
-      if (nr === 0) throw new LiveSqlValidationError("division by zero");
-      return nl % nr;
-    }
-    case "^":
-      return Math.pow(nl, nr);
-    case "&":
-      return nl & nr;
-    case "|":
-      return nl | nr;
-    case "#":
-      return nl ^ nr;
-    case "<<":
-      return nl << nr;
-    case ">>":
-      return nl >> nr;
-    default:
-      return Number.NaN;
-  }
-}
-
 function evalSqlLike(
   str: string,
   pattern: string,
@@ -1776,15 +2201,15 @@ function evalScalarFuncCall(
   // Non-strict functions (handle NULL args themselves)
   switch (fnName) {
     case "concat":
-      return args.map((a) => (a === null || a === undefined ? "" : String(a))).join("");
+      return args.map((a) => (a === null || a === undefined ? "" : sqlValueToText(a))).join("");
     case "concat_ws": {
       const sep = args[0];
       if (sep === null || sep === undefined) return null;
       return args
         .slice(1)
         .filter((a) => a !== null && a !== undefined)
-        .map(String)
-        .join(String(sep));
+        .map((a) => sqlValueToText(a))
+        .join(sqlValueToText(sep));
     }
     case "json_build_object":
     case "jsonb_build_object": {
@@ -1794,7 +2219,7 @@ function evalScalarFuncCall(
         if (k === null || k === undefined) {
           throw new LiveSqlValidationError("null value not allowed for object key");
         }
-        out[String(k)] = args[i + 1] ?? null;
+        out[sqlValueToText(k)] = args[i + 1] ?? null;
       }
       return out;
     }
@@ -1815,66 +2240,66 @@ function evalScalarFuncCall(
   switch (fnName) {
     // String functions
     case "lower":
-      return String(args[0]).toLowerCase();
+      return sqlValueToText(args[0]).toLowerCase();
     case "upper":
-      return String(args[0]).toUpperCase();
+      return sqlValueToText(args[0]).toUpperCase();
     case "initcap":
-      return String(args[0])
+      return sqlValueToText(args[0])
         .toLowerCase()
         .replace(/(?:^|[^a-z0-9])[a-z]/g, (m) => m.toUpperCase());
     case "length":
     case "char_length":
     case "character_length":
-      return [...String(args[0])].length;
+      return [...sqlValueToText(args[0])].length;
     case "octet_length":
-      return Buffer.byteLength(String(args[0]), "utf8");
+      return Buffer.byteLength(sqlValueToText(args[0]), "utf8");
     case "btrim":
     case "trim": {
-      const s = String(args[0]);
+      const s = sqlValueToText(args[0]);
       if (args.length < 2) return s.trim();
-      const chars = escapeCharClass(String(args[1]));
+      const chars = escapeCharClass(sqlValueToText(args[1]));
       return s.replace(new RegExp(`^[${chars}]+|[${chars}]+$`, "gu"), "");
     }
     case "ltrim": {
-      const s = String(args[0]);
+      const s = sqlValueToText(args[0]);
       if (args.length < 2) return s.replace(/^\s+/, "");
-      const chars = escapeCharClass(String(args[1]));
+      const chars = escapeCharClass(sqlValueToText(args[1]));
       return s.replace(new RegExp(`^[${chars}]+`, "gu"), "");
     }
     case "rtrim": {
-      const s = String(args[0]);
+      const s = sqlValueToText(args[0]);
       if (args.length < 2) return s.replace(/\s+$/, "");
-      const chars = escapeCharClass(String(args[1]));
+      const chars = escapeCharClass(sqlValueToText(args[1]));
       return s.replace(new RegExp(`[${chars}]+$`, "gu"), "");
     }
     case "substr":
     case "substring": {
-      const chars = [...String(args[0])];
-      const start1 = Number(args[1]);
+      const chars = [...sqlValueToText(args[0])];
+      const start1 = toPlainNumber(args[1]);
       const startIdx = Math.max(0, start1 - 1);
       if (args.length >= 3) {
-        const len = Math.max(0, Number(args[2]) + Math.min(0, start1 - 1));
+        const len = Math.max(0, toPlainNumber(args[2]) + Math.min(0, start1 - 1));
         return chars.slice(startIdx, startIdx + len).join("");
       }
       return chars.slice(startIdx).join("");
     }
     case "left": {
-      const chars = [...String(args[0])];
-      const n = Number(args[1]);
+      const chars = [...sqlValueToText(args[0])];
+      const n = toPlainNumber(args[1]);
       return (n >= 0 ? chars.slice(0, n) : chars.slice(0, Math.max(0, chars.length + n))).join("");
     }
     case "right": {
-      const chars = [...String(args[0])];
-      const n = Number(args[1]);
+      const chars = [...sqlValueToText(args[0])];
+      const n = toPlainNumber(args[1]);
       if (n === 0) return "";
       if (n > 0) return chars.slice(-n).join("");
       return chars.slice(Math.min(chars.length, -n)).join("");
     }
     case "replace":
-      return String(args[0]).split(String(args[1])).join(String(args[2]));
+      return sqlValueToText(args[0]).split(sqlValueToText(args[1])).join(sqlValueToText(args[2]));
     case "split_part": {
-      const parts = String(args[0]).split(String(args[1]));
-      const idx = Number(args[2]);
+      const parts = sqlValueToText(args[0]).split(sqlValueToText(args[1]));
+      const idx = toPlainNumber(args[2]);
       if (idx === 0) {
         throw new LiveSqlValidationError("field position must not be zero");
       }
@@ -1884,22 +2309,22 @@ function evalScalarFuncCall(
     case "strpos":
     case "position": {
       // Note: Postgres `POSITION(sub IN str)` parses as `position(str, sub)`!
-      const hay = String(args[0]);
-      const needle = String(args[1]);
+      const hay = sqlValueToText(args[0]);
+      const needle = sqlValueToText(args[1]);
       if (needle.length === 0) return 1;
       const idx = hay.indexOf(needle);
       return idx === -1 ? 0 : [...hay.slice(0, idx)].length + 1;
     }
     case "starts_with":
-      return String(args[0]).startsWith(String(args[1]));
+      return sqlValueToText(args[0]).startsWith(sqlValueToText(args[1]));
     case "reverse":
-      return [...String(args[0])].reverse().join("");
+      return [...sqlValueToText(args[0])].reverse().join("");
     case "repeat":
-      return String(args[0]).repeat(Math.max(0, Number(args[1])));
+      return sqlValueToText(args[0]).repeat(Math.max(0, toPlainNumber(args[1])));
     case "lpad": {
-      const chars = [...String(args[0])];
-      const len = Math.max(0, Number(args[1]));
-      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
+      const chars = [...sqlValueToText(args[0])];
+      const len = Math.max(0, toPlainNumber(args[1]));
+      const fillChars = [...(args.length >= 3 ? sqlValueToText(args[2]) : " ")];
       if (chars.length >= len) return chars.slice(0, len).join("");
       if (fillChars.length === 0) return chars.join("");
       const needed = len - chars.length;
@@ -1910,9 +2335,9 @@ function evalScalarFuncCall(
       return prefix.join("") + chars.join("");
     }
     case "rpad": {
-      const chars = [...String(args[0])];
-      const len = Math.max(0, Number(args[1]));
-      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
+      const chars = [...sqlValueToText(args[0])];
+      const len = Math.max(0, toPlainNumber(args[1]));
+      const fillChars = [...(args.length >= 3 ? sqlValueToText(args[2]) : " ")];
       if (chars.length >= len) return chars.slice(0, len).join("");
       if (fillChars.length === 0) return chars.join("");
       const needed = len - chars.length;
@@ -1923,10 +2348,10 @@ function evalScalarFuncCall(
       return chars.join("") + suffix.join("");
     }
     case "regexp_replace": {
-      const s = String(args[0]);
-      const pat = String(args[1]);
-      const rep = String(args[2]);
-      const flagsRaw = args.length >= 4 ? String(args[3]) : "";
+      const s = sqlValueToText(args[0]);
+      const pat = sqlValueToText(args[1]);
+      const rep = sqlValueToText(args[2]);
+      const flagsRaw = args.length >= 4 ? sqlValueToText(args[3]) : "";
       let jsFlags = "";
       if (flagsRaw.includes("g")) jsFlags += "g";
       if (flagsRaw.includes("i")) jsFlags += "i";
@@ -1934,60 +2359,46 @@ function evalScalarFuncCall(
       return s.replace(new RegExp(pat, jsFlags), rep);
     }
 
-    // Math functions
+    // Math functions: each keeps the type Postgres gives its result.
     case "abs":
-      return typeof args[0] === "bigint"
-        ? args[0] < 0n
-          ? -args[0]
-          : args[0]
-        : Math.abs(Number(args[0]));
+      return sqlAbs(args[0]);
     case "ceil":
     case "ceiling":
-      return Math.ceil(Number(args[0]));
+      return sqlRoundingFunction("ceil", args[0]);
     case "floor":
-      return Math.floor(Number(args[0]));
-    case "round": {
-      const v = Number(args[0]);
-      if (args.length < 2) return Math.round(v);
-      const places = Number(args[1]);
-      const factor = Math.pow(10, places);
-      return Math.round((v + Number.EPSILON) * factor) / factor;
-    }
-    case "trunc": {
-      const v = Number(args[0]);
-      if (args.length < 2) return Math.trunc(v);
-      const places = Number(args[1]);
-      const factor = Math.pow(10, places);
-      return Math.trunc(v * factor) / factor;
-    }
-    case "mod": {
-      const b = Number(args[1]);
-      if (b === 0) throw new LiveSqlValidationError("division by zero");
-      return Number(args[0]) % b;
-    }
+      return sqlRoundingFunction("floor", args[0]);
+    case "sign":
+      return sqlRoundingFunction("sign", args[0]);
+    case "round":
+    case "trunc":
+      return args.length < 2
+        ? sqlRoundingFunction(fnName, args[0])
+        : sqlRoundTo(fnName, args[0], args[1]);
+    case "mod":
+      return sqlArith("%", args[0], args[1]);
     case "power":
     case "pow":
-      return Math.pow(Number(args[0]), Number(args[1]));
+      return sqlArith("^", args[0], args[1]);
     case "sqrt":
-      return Math.sqrt(Number(args[0]));
-    case "sign":
-      return Math.sign(Number(args[0]));
+    case "cbrt":
     case "ln":
-      return Math.log(Number(args[0]));
-    case "log":
-    case "log10":
-      return args.length >= 2
-        ? Math.log(Number(args[1])) / Math.log(Number(args[0]))
-        : Math.log10(Number(args[0]));
     case "exp":
-      return Math.exp(Number(args[0]));
+    case "log10":
+      return sqlFloatFunction(fnName, args[0]);
+    case "log":
+      if (args.length >= 2) {
+        throw new LiveSqlValidationError(
+          "log(base, value) is not supported in live queries; use ln(value::float8) / ln(base::float8)"
+        );
+      }
+      return sqlFloatFunction("log", args[0]);
 
     // Array & JSON helpers
     case "cardinality":
       return Array.isArray(args[0]) ? args[0].length : 0;
     case "array_length": {
       if (!Array.isArray(args[0])) return null;
-      const dim = Number(args[1]);
+      const dim = toPlainNumber(args[1]);
       if (dim !== 1) return null;
       return args[0].length === 0 ? null : args[0].length;
     }
@@ -2001,56 +2412,25 @@ function evalScalarFuncCall(
     case "to_jsonb":
       return args[0];
 
-    // Date/time extraction
+    // Date/time
     case "date_part":
-    case "extract": {
-      const field = String(args[0]).toLowerCase();
-      const d =
-        args[1] instanceof Date
-          ? args[1]
-          : new Date(normalizePgTimestamp(String(args[1])));
-      if (Number.isNaN(d.getTime())) return null;
-      switch (field) {
-        case "year":
-          return d.getUTCFullYear();
-        case "month":
-          return d.getUTCMonth() + 1;
-        case "day":
-          return d.getUTCDate();
-        case "dow":
-          return d.getUTCDay();
-        case "hour":
-          return d.getUTCHours();
-        case "minute":
-          return d.getUTCMinutes();
-        case "second":
-          return d.getUTCSeconds() + d.getUTCMilliseconds() / 1000;
-        case "epoch":
-          return d.getTime() / 1000;
-        default:
-          return null;
+      return sqlExtract(args[0], args[1], true);
+    case "extract":
+      return sqlExtract(args[0], args[1], false);
+    case "date_trunc":
+      if (args.length !== 2) {
+        throw new LiveSqlValidationError(
+          "date_trunc() with a time zone is not supported in live queries"
+        );
       }
-    }
-    case "date_trunc": {
-      const field = String(args[0]).toLowerCase();
-      const d =
-        args[1] instanceof Date
-          ? new Date(args[1].getTime())
-          : new Date(normalizePgTimestamp(String(args[1])));
-      if (Number.isNaN(d.getTime())) return null;
-      if (field === "year") d.setUTCMonth(0, 1);
-      if (field === "year" || field === "month") d.setUTCDate(1);
-      if (field === "year" || field === "month" || field === "day") {
-        d.setUTCHours(0, 0, 0, 0);
-      } else if (field === "hour") {
-        d.setUTCMinutes(0, 0, 0);
-      } else if (field === "minute") {
-        d.setUTCSeconds(0, 0);
-      } else if (field === "second") {
-        d.setUTCMilliseconds(0);
+      return sqlDateTrunc(args[0], args[1]);
+    case "age":
+      if (args.length !== 2) {
+        throw new LiveSqlValidationError(
+          "age() with one argument depends on the current date and is not supported in live queries"
+        );
       }
-      return d.toISOString();
-    }
+      return sqlAge(args[0], args[1]);
 
     default:
       throw new LiveSqlValidationError(
@@ -2149,7 +2529,7 @@ export function evaluateAggregateCall(
   }
 
   if (fnName === "count" && isStar) {
-    return matchingTuples.length;
+    return BigInt(matchingTuples.length);
   }
 
   const argExprs = fc.args ?? [];
@@ -2180,58 +2560,31 @@ export function evaluateAggregateCall(
       for (const item of values) {
         if (item.val !== null && item.val !== undefined) c++;
       }
-      return c;
+      return BigInt(c);
     }
-    case "sum": {
-      let hasAny = false;
-      let bigSum = 0n;
-      let useFloat = false;
-      let floatSum = 0;
-
-      for (const { val } of values) {
-        if (val === null || val === undefined) continue;
-        hasAny = true;
-        if (!useFloat && typeof val === "bigint") {
-          bigSum += val;
-        } else if (
-          !useFloat &&
-          typeof val === "number" &&
-          Number.isInteger(val) &&
-          Number.isSafeInteger(val)
-        ) {
-          bigSum += BigInt(val);
-        } else {
-          if (!useFloat) {
-            useFloat = true;
-            floatSum = Number(bigSum);
-          }
-          floatSum += Number(val);
-        }
-      }
-      if (!hasAny) return null;
-      if (useFloat) return floatSum;
-      const asNum = Number(bigSum);
-      return Number.isSafeInteger(asNum) ? asNum : bigSum;
-    }
+    case "sum":
     case "avg": {
-      let count = 0;
-      let total = 0;
+      const state = newSumState();
       for (const { val } of values) {
         if (val === null || val === undefined) continue;
-        count++;
-        total += Number(val);
+        sumStateAdd(state, fnName, val, 1);
       }
-      return count === 0 ? null : total / count;
+      return fnName === "sum" ? sumStateSum(state) : sumStateAvg(state);
     }
     case "min":
     case "max": {
       const wantMin = fnName === "min";
       let best: unknown = null;
+      let checked = false;
       for (const { val } of values) {
         if (val === null || val === undefined) continue;
         if (best === null) {
           best = val;
         } else {
+          if (!checked && typeof val === "string" && typeof best === "string") {
+            checkTextOrderForNodes(ctx, [firstArg], `${fnName}()`);
+            checked = true;
+          }
           const cmp = sqlCompareNonNull(val, best);
           if ((wantMin && cmp < 0) || (!wantMin && cmp > 0)) {
             best = val;
@@ -2278,34 +2631,21 @@ export function evaluateAggregateCall(
         if (item.val === null || item.val === undefined) continue;
         const sep = secondArg ? evalSqlExpr(secondArg, item.tuple, ctx) : ",";
         if (sep === null || sep === undefined) continue;
-        if (pieces.length > 0) pieces.push(String(sep));
-        pieces.push(String(item.val));
+        if (pieces.length > 0) pieces.push(sqlValueToText(sep));
+        pieces.push(sqlValueToText(item.val));
       }
       return pieces.length === 0 && values.every((v) => v.val === null || v.val === undefined)
         ? null
         : pieces.join("");
     }
-    case "bit_and": {
-      let acc: number | null = null;
-      for (const { val } of values) {
-        if (val === null || val === undefined) continue;
-        acc = acc === null ? Number(val) : acc & Number(val);
-      }
-      return acc;
-    }
-    case "bit_or": {
-      let acc: number | null = null;
-      for (const { val } of values) {
-        if (val === null || val === undefined) continue;
-        acc = acc === null ? Number(val) : acc | Number(val);
-      }
-      return acc;
-    }
+    case "bit_and":
+    case "bit_or":
     case "bit_xor": {
-      let acc: number | null = null;
+      const op = fnName === "bit_and" ? "&" : fnName === "bit_or" ? "|" : "#";
+      let acc: unknown = null;
       for (const { val } of values) {
         if (val === null || val === undefined) continue;
-        acc = acc === null ? Number(val) : acc ^ Number(val);
+        acc = acc === null ? sqlArith("|", val, 0) : sqlArith(op, acc, val);
       }
       return acc;
     }
@@ -2323,6 +2663,7 @@ export function buildTupleSortComparator(
   const specs = sortClause
     .map((n) => ("SortBy" in n && n.SortBy ? n.SortBy : null))
     .filter((s): s is SortBy => s !== null);
+  const textChecked = new Set<SortBy>();
 
   return (a, b) => {
     for (const s of specs) {
@@ -2336,6 +2677,10 @@ export function buildTupleSortComparator(
             : undefined;
       const av = evalSqlExpr(s.node, a, ctx);
       const bv = evalSqlExpr(s.node, b, ctx);
+      if (typeof av === "string" && typeof bv === "string" && !textChecked.has(s)) {
+        checkTextOrderForNodes(ctx, [s.node], "ORDER BY");
+        textChecked.add(s);
+      }
       const cmp = sqlCompareTotalOrder(av, bv, dir, nulls);
       if (cmp !== 0) return cmp;
     }
@@ -2403,13 +2748,14 @@ export function evaluateWindowCallForPartition(
 
   // Ranking & Offset Window Functions
   switch (fnName) {
+    // row_number, rank and dense_rank are bigint; percent_rank and cume_dist are float8.
     case "row_number":
-      return Array.from({ length: n }, (_, i) => i + 1);
+      return Array.from({ length: n }, (_, i) => BigInt(i + 1));
     case "rank":
-      return Array.from({ length: n }, (_, i) => peerStart[i]! + 1);
+      return Array.from({ length: n }, (_, i) => BigInt(peerStart[i]! + 1));
     case "dense_rank": {
-      const out = new Array<number>(n);
-      let dRank = 1;
+      const out = new Array<bigint>(n);
+      let dRank = 1n;
       for (let i = 0; i < n; i++) {
         if (i > 0 && peerStart[i] !== peerStart[i - 1]) dRank++;
         out[i] = dRank;
@@ -2417,14 +2763,14 @@ export function evaluateWindowCallForPartition(
       return out;
     }
     case "percent_rank": {
-      if (n <= 1) return new Array<number>(n).fill(0);
-      return Array.from({ length: n }, (_, i) => peerStart[i]! / (n - 1));
+      if (n <= 1) return Array.from({ length: n }, () => new SqlFloat(0));
+      return Array.from({ length: n }, (_, i) => new SqlFloat(peerStart[i]! / (n - 1)));
     }
     case "cume_dist":
-      return Array.from({ length: n }, (_, i) => (peerEnd[i]! + 1) / n);
+      return Array.from({ length: n }, (_, i) => new SqlFloat((peerEnd[i]! + 1) / n));
     case "ntile": {
       const bucketsRaw = evalSqlExpr(args[0], orderedTuples[0]!, ctx);
-      const buckets = Math.max(1, Number(bucketsRaw ?? 1));
+      const buckets = Math.max(1, toPlainNumber(bucketsRaw ?? 1));
       const base = Math.floor(n / buckets);
       const rem = n % buckets;
       const out = new Array<number>(n);
@@ -2444,7 +2790,7 @@ export function evaluateWindowCallForPartition(
       for (let i = 0; i < n; i++) {
         const offset =
           args.length >= 2
-            ? Number(evalSqlExpr(args[1], orderedTuples[i]!, ctx) ?? 1)
+            ? toPlainNumber(evalSqlExpr(args[1], orderedTuples[i]!, ctx) ?? 1)
             : 1;
         const targetIdx = isLead ? i + offset : i - offset;
         if (targetIdx >= 0 && targetIdx < n) {
@@ -2485,10 +2831,10 @@ export function evaluateWindowCallForPartition(
       } else if (frameOpts & FRAMEOPTION_START_CURRENT_ROW) {
         fStart = isRowsMode ? i : peerStart[i]!;
       } else if (frameOpts & FRAMEOPTION_START_OFFSET_PRECEDING) {
-        const off = Number(evalSqlExpr(winDef.startOffset, orderedTuples[i]!, ctx) ?? 0);
+        const off = toPlainNumber(evalSqlExpr(winDef.startOffset, orderedTuples[i]!, ctx) ?? 0);
         fStart = i - off;
       } else if (frameOpts & FRAMEOPTION_START_OFFSET_FOLLOWING) {
-        const off = Number(evalSqlExpr(winDef.startOffset, orderedTuples[i]!, ctx) ?? 0);
+        const off = toPlainNumber(evalSqlExpr(winDef.startOffset, orderedTuples[i]!, ctx) ?? 0);
         fStart = i + off;
       }
 
@@ -2502,10 +2848,10 @@ export function evaluateWindowCallForPartition(
       } else if (frameOpts & FRAMEOPTION_END_CURRENT_ROW) {
         fEnd = isRowsMode ? i : peerEnd[i]!;
       } else if (frameOpts & FRAMEOPTION_END_OFFSET_PRECEDING) {
-        const off = Number(evalSqlExpr(winDef.endOffset, orderedTuples[i]!, ctx) ?? 0);
+        const off = toPlainNumber(evalSqlExpr(winDef.endOffset, orderedTuples[i]!, ctx) ?? 0);
         fEnd = i - off;
       } else if (frameOpts & FRAMEOPTION_END_OFFSET_FOLLOWING) {
-        const off = Number(evalSqlExpr(winDef.endOffset, orderedTuples[i]!, ctx) ?? 0);
+        const off = toPlainNumber(evalSqlExpr(winDef.endOffset, orderedTuples[i]!, ctx) ?? 0);
         fEnd = i + off;
       }
     }
@@ -2553,7 +2899,7 @@ export function evaluateWindowCallForPartition(
       continue;
     }
     if (fnName === "nth_value") {
-      const nth = Number(evalSqlExpr(args[1], orderedTuples[i]!, ctx) ?? 1);
+      const nth = toPlainNumber(evalSqlExpr(args[1], orderedTuples[i]!, ctx) ?? 1);
       if (nth < 1) {
         throw new LiveSqlValidationError("argument of nth_value must be greater than zero");
       }
