@@ -10,10 +10,15 @@
  *   mid-live      the first live query has applied the transaction, the others not
  *   after-live    everything written, store transaction not committed
  *   committed     the store transaction has committed
+ *
+ * `creating:<n>` is a different crash: the first transaction commits while live query
+ * `<n>` of `SUBSCRIPTIONS` takes its first snapshot (so it is buffered, and behind the
+ * saved position), and the process dies after the snapshot has been stored, just
+ * before the buffered transaction is applied to it.
  */
 
 import fs from "node:fs";
-import { applyWalCommit, LiveQueryInstance } from "../src/index.ts";
+import { applyWalCommit, LiveQueryInstance, LiveQueryManager } from "../src/index.ts";
 import {
   catchUp,
   newClient,
@@ -31,7 +36,23 @@ const die = (): never => {
   for (;;);
 };
 
-const { server } = await startServer(dbFile, snapshotProvider(() => 0), ivmFile);
+const provider = snapshotProvider(() => 0);
+const { server } = await startServer(dbFile, provider, ivmFile);
+
+if (point.startsWith("creating:")) {
+  const sub = SUBSCRIPTIONS[Number(point.split(":")[1])]!;
+  provider.afterRead = async () => {
+    provider.afterRead = undefined;
+    await applyWalCommit(server.shapeManager, server.liveQueryManager, TRANSACTIONS[0]!);
+  };
+  (
+    LiveQueryManager.prototype as unknown as { replayBufferedWalOnInstance: () => void }
+  ).replayBufferedWalOnInstance = die;
+  await catchUp(server.url, newClient(sub.name));
+  fs.writeSync(2, `the server did not die at "${point}"\n`);
+  process.exit(3);
+}
+
 const clients = SUBSCRIPTIONS.map((s) => newClient(s.name));
 for (const client of clients) await catchUp(server.url, client);
 

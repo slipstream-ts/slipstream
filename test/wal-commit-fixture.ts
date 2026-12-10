@@ -202,12 +202,40 @@ export const SUBSCRIPTIONS: Subscription[] = [
 ];
 
 /**
+ * A second query that joins `tenants` on the same column, so it shares the stored
+ * copy of `tenants` with "live query with a join". Not part of `SUBSCRIPTIONS`:
+ * only the tests about that shared copy follow it.
+ */
+export const SECOND_JOIN: Subscription = {
+  name: "second live query with a join",
+  path: query(`SELECT i.id, i.val, t.label FROM items i JOIN tenants t ON t.name = i.tenant`),
+  cols: ["id", "val", "label"],
+  expected: (t) =>
+    [...t.items.values()]
+      .map((r) =>
+        line({ id: r.id, val: r.val, label: t.tenants.get(String(r.tenant))?.label }, ["id", "val", "label"])
+      )
+      .sort(),
+};
+
+export function subscriptionOf(client: { name: string }): Subscription {
+  const sub = [...SUBSCRIPTIONS, SECOND_JOIN].find((s) => s.name === client.name);
+  if (!sub) throw new Error(`no subscription named "${client.name}"`);
+  return sub;
+}
+
+/**
  * Serves snapshots of the state after `snapshotOfTxCount()` transactions, with the
  * matching LSN, and counts how often it is asked.
  */
-export function snapshotProvider(snapshotOfTxCount: () => number): SnapshotProvider & { calls: number } {
+export function snapshotProvider(snapshotOfTxCount: () => number): SnapshotProvider & {
+  calls: number;
+  /** Runs after a snapshot has read its rows and before it is handed over. */
+  afterRead?: (table: string) => void | Promise<void>;
+} {
   const provider = {
     calls: 0,
+    afterRead: undefined as undefined | ((table: string) => void | Promise<void>),
     async getRelationInfo(_schema: string, table: string) {
       return table === "items" ? itemsRel : table === "tenants" ? tenantsRel : null;
     },
@@ -216,6 +244,7 @@ export function snapshotProvider(snapshotOfTxCount: () => number): SnapshotProvi
       const n = snapshotOfTxCount();
       const tables = tablesAfter(n);
       const lsn = n === 0 ? 50n : TRANSACTIONS[n - 1]!.lsn;
+      await provider.afterRead?.(def.table);
       return def.table === "items"
         ? { relation: itemsRel, lsn, rows: [...tables.items.values()] }
         : { relation: tenantsRel, lsn, rows: [...tables.tenants.values()] };
@@ -259,7 +288,7 @@ export function newClient(name: string): ClientState {
 
 /** Requests until the server says the client is up to date, like a real client. */
 export async function catchUp(baseUrl: string, client: ClientState): Promise<void> {
-  const sub = SUBSCRIPTIONS.find((s) => s.name === client.name)!;
+  const sub = subscriptionOf(client);
   for (let request = 0; request < 50; request++) {
     const res = await fetch(
       `${baseUrl}${sub.path}&offset=${client.offset}` +
@@ -309,7 +338,7 @@ export async function catchUp(baseUrl: string, client: ClientState): Promise<voi
 }
 
 export function answerOf(client: ClientState): string[] {
-  const sub = SUBSCRIPTIONS.find((s) => s.name === client.name)!;
+  const sub = subscriptionOf(client);
   return Object.values(client.rows)
     .map((row) => line(row, sub.cols))
     .sort();

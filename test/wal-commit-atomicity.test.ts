@@ -29,8 +29,10 @@ import {
   auditRel,
   catchUp,
   newClient,
+  SECOND_JOIN,
   snapshotProvider,
   startServer,
+  subscriptionOf,
   SUBSCRIPTIONS,
   tablesAfter,
   TRANSACTIONS,
@@ -68,8 +70,7 @@ async function assertAnswersMatchPostgres(
   const tables = tablesAfter(txCount);
   for (const client of clients) {
     await catchUp(server.url, client);
-    const sub = SUBSCRIPTIONS.find((s) => s.name === client.name)!;
-    assert.deepEqual(answerOf(client), sub.expected(tables), client.name);
+    assert.deepEqual(answerOf(client), subscriptionOf(client).expected(tables), client.name);
   }
 }
 
@@ -161,6 +162,35 @@ describe("a crash while a WAL commit is being stored, with live query state in i
           await assertAnswersMatchPostgres(server, clients, TRANSACTIONS.length);
           assert.deepEqual(clients.map((c) => c.refetches), clients.map(() => 0));
           assert.equal(provider.calls > 0, rebuilt, `${provider.calls} snapshots after the restart`);
+        } finally {
+          await server.stop();
+        }
+      });
+    });
+  }
+});
+
+describe("a crash while a live query is being created", () => {
+  // A commit that arrives while a query takes its first snapshot is buffered in
+  // memory and applied once the snapshot is stored. By then it is behind the saved
+  // position, so a crash between "snapshot stored" and "buffer applied" must not
+  // leave a stored query that looks complete: Postgres will not send it again.
+  for (const [index, sub] of SUBSCRIPTIONS.entries()) {
+    if (!sub.name.startsWith("live query")) continue;
+    it(`${sub.name}: a commit buffered during its snapshot is not lost`, async () => {
+      await withDbFile(async (dbFile) => {
+        const child = spawnSync(process.execPath, [CHILD, dbFile, `creating:${index}`], {
+          encoding: "utf8",
+          timeout: 60_000,
+        });
+        assert.equal(child.signal, "SIGKILL", `child output: ${child.stdout}\n${child.stderr}`);
+
+        const { server } = await startServer(dbFile, snapshotProvider(() => TRANSACTIONS.length));
+        try {
+          // The buffered commit was stored for the shapes and is not resent.
+          assert.equal(server.store.getLastAppliedLsn(), 100n);
+          assert.deepEqual(await resendFromSavedPosition(server), [200n, 300n]);
+          await assertAnswersMatchPostgres(server, [newClient(sub.name)], TRANSACTIONS.length);
         } finally {
           await server.stop();
         }
@@ -295,6 +325,51 @@ describe("a WAL commit that fails without a crash", () => {
         await resendFromSavedPosition(server);
         await assertAnswersMatchPostgres(server, clients, 3);
         assert.deepEqual(clients.map((c) => c.refetches), [0, 0, 0, 0]);
+      } finally {
+        await server.stop();
+      }
+    });
+  });
+
+  it("live queries are dropped while a join's shared table is still loading: the half-loaded table is not kept", async () => {
+    await withDbFile(async (dbFile) => {
+      const snapshotsAt = { txCount: 0 };
+      const provider = snapshotProvider(() => snapshotsAt.txCount);
+      const { server } = await startServer(dbFile, provider);
+      try {
+        const first = newClient("live query with a join");
+        const second = newClient(SECOND_JOIN.name);
+        let secondCaughtUp: Promise<void> | undefined;
+        let secondReadsItems: (() => void) | undefined;
+        let dropped = false;
+        provider.afterRead = async (table) => {
+          if (table === "tenants" && !dropped) {
+            // The first query's snapshot of `tenants` (stored once, for every query
+            // that joins it) has read Postgres. Before its rows are in, the live
+            // queries are dropped, as after a failed commit, and two commits
+            // arrive. Nothing holds those commits for the snapshot any more.
+            dropped = true;
+            server.liveQueryManager.resetAllQueries();
+            await applyWalCommit(server.shapeManager, server.liveQueryManager, TRANSACTIONS[0]!);
+            await applyWalCommit(server.shapeManager, server.liveQueryManager, TRANSACTIONS[1]!);
+            snapshotsAt.txCount = 2;
+          } else if (table === "items" && dropped && !secondCaughtUp) {
+            // The first query is still loading its own table and has not noticed
+            // yet. A second query that joins `tenants` starts now, and must not be
+            // handed the copy that missed those two commits. Hold the first query
+            // here until the second has taken whatever copy there is.
+            const taken = new Promise<void>((resolve) => (secondReadsItems = resolve));
+            secondCaughtUp = catchUp(server.url, second);
+            await taken;
+          } else if (table === "items") {
+            secondReadsItems?.();
+          }
+        };
+        await catchUp(server.url, first);
+        await secondCaughtUp;
+        await assertAnswersMatchPostgres(server, [first, second], 2);
+        await applyWalCommit(server.shapeManager, server.liveQueryManager, TRANSACTIONS[2]!);
+        await assertAnswersMatchPostgres(server, [first, second], 3);
       } finally {
         await server.stop();
       }

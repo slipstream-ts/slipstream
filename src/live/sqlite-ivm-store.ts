@@ -712,6 +712,9 @@ interface IvmPreparedStmts {
   deleteQueryState: StatementSync;
   setLastWalCommitLsn: StatementSync;
   getLastWalCommitLsn: StatementSync;
+  markQueryRebuilding: StatementSync;
+  clearQueryRebuilding: StatementSync;
+  isQueryRebuilding: StatementSync;
 
   getBaseRow: StatementSync;
   putPkBaseRow: StatementSync;
@@ -1119,6 +1122,15 @@ export class SqliteIvmStateStore {
       getLastWalCommitLsn: this.db.prepare(`
         SELECT value FROM ivm_meta WHERE key = 'last_wal_commit_lsn'
       `),
+      markQueryRebuilding: this.db.prepare(`
+        INSERT OR REPLACE INTO ivm_meta (key, value) VALUES ('rebuilding:' || ?, '1')
+      `),
+      clearQueryRebuilding: this.db.prepare(`
+        DELETE FROM ivm_meta WHERE key = 'rebuilding:' || ?
+      `),
+      isQueryRebuilding: this.db.prepare(`
+        SELECT 1 AS present FROM ivm_meta WHERE key = 'rebuilding:' || ?
+      `),
     };
   }
 
@@ -1139,6 +1151,26 @@ export class SqliteIvmStateStore {
    */
   public setLastWalCommitLsn(lsn: bigint): void {
     this.stmts.setLastWalCommitLsn.run(lsn.toString(10));
+  }
+
+  /**
+   * Marks a query's stored state as being built from a snapshot. It stays marked
+   * until the WAL that arrived during the snapshot has been applied as well
+   * (`clearQueryRebuilding`, in the same transaction as that replay). A restart
+   * that finds the mark must not trust the stored state: the process stopped while
+   * the state was partly loaded, or before commits that were buffered in memory,
+   * and that Postgres will not send again, had reached it.
+   */
+  public markQueryRebuilding(handle: string): void {
+    this.stmts.markQueryRebuilding.run(handle);
+  }
+
+  public clearQueryRebuilding(handle: string): void {
+    this.stmts.clearQueryRebuilding.run(handle);
+  }
+
+  public isQueryRebuilding(handle: string): boolean {
+    return this.stmts.isQueryRebuilding.get(handle) !== undefined;
   }
 
   public getLastWalCommitLsn(): bigint {
@@ -1485,6 +1517,7 @@ export class SqliteIvmStateStore {
     this.runInTransaction(() => {
       this.clearQueryOperatorScratch(handle);
       this.stmts.deleteQueryState.run(handle);
+      this.stmts.clearQueryRebuilding.run(handle);
     });
   }
 
