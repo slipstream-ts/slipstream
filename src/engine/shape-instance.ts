@@ -54,12 +54,9 @@ import {
   type CompiledSubqueryPlan,
 } from "./subquery-tags.ts";
 
-export type WaitResult = "changes" | "invalidated" | "timeout" | "aborted";
+import { WaiterRegistry, type WaitResult } from "./waiters.ts";
 
-interface LiveWaiter {
-  afterOffset: string;
-  resolve: (res: WaitResult) => void;
-}
+export type { WaitResult };
 
 export interface SubqueryProjectionSubscriber {
   columns: string[];
@@ -124,7 +121,7 @@ export class ShapeInstance {
   private initialized = false;
   private invalidated = false;
   private replacementHandle: string | null = null;
-  private readonly waiters = new Set<LiveWaiter>();
+  private readonly waiters = new WaiterRegistry();
 
   private readonly subqueryValues = new Map<number, Set<string>>();
   private readonly subqueryHandles = new Map<number, string>();
@@ -1595,40 +1592,12 @@ export class ShapeInstance {
     timeoutMs: number,
     signal?: AbortSignal
   ): Promise<WaitResult> {
-    if (this.invalidated) {
-      return Promise.resolve("invalidated");
-    }
-    if (
-      afterOffset !== "-1" &&
-      compareOffsets(this.latestOffset, afterOffset) > 0
-    ) {
-      return Promise.resolve("changes");
-    }
-    if (signal?.aborted) {
-      return Promise.resolve("aborted");
-    }
-
-    return new Promise<WaitResult>((resolve) => {
-      let settled = false;
-      const finish = (result: WaitResult) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        this.waiters.delete(waiter);
-        resolve(result);
-      };
-
-      const waiter: LiveWaiter = {
-        afterOffset,
-        resolve: finish,
-      };
-
-      const onAbort = () => finish("aborted");
-      const timer = setTimeout(() => finish("timeout"), timeoutMs);
-
-      signal?.addEventListener("abort", onAbort, { once: true });
-      this.waiters.add(waiter);
+    return this.waiters.waitForChanges({
+      afterOffset,
+      latestOffset: this.latestOffset,
+      invalidated: this.invalidated,
+      timeoutMs,
+      signal,
     });
   }
 
@@ -1637,9 +1606,7 @@ export class ShapeInstance {
    * client's current offset (used to drain connections on shutdown).
    */
   releaseWaiters(): void {
-    for (const w of Array.from(this.waiters)) {
-      w.resolve("timeout");
-    }
+    this.waiters.releaseAll("timeout");
   }
 
   private isCoveredByMoveInSnapshot(key: string, xid: number): boolean {
@@ -1671,10 +1638,7 @@ export class ShapeInstance {
     this.replacementHandle = replacementHandle;
     this.activeMoveInSnapshots.length = 0;
     this.clearSubscriberPendingDeltas();
-    for (const w of Array.from(this.waiters)) {
-      w.resolve("invalidated");
-    }
-    this.waiters.clear();
+    this.waiters.releaseAll("invalidated");
   }
 
   compact(options?: CompactionOptions): CompactionStats {
@@ -1689,14 +1653,7 @@ export class ShapeInstance {
   }
 
   private notifyChanges(): void {
-    for (const w of Array.from(this.waiters)) {
-      if (
-        w.afterOffset === "-1" ||
-        compareOffsets(this.latestOffset, w.afterOffset) > 0
-      ) {
-        w.resolve("changes");
-      }
-    }
+    this.waiters.notifyChanges(this.latestOffset);
   }
 
   private projectRow(row: RowData): RowData {

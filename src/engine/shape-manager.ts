@@ -44,6 +44,10 @@ import {
 import { ShapeValidationError, buildRowKey, computeShapeKey } from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
 import { ShapeInstance } from "./shape-instance.ts";
+import {
+  registerEqualityRoute,
+  unregisterEqualityRoute,
+} from "./table-router.ts";
 import { compileSubqueryPlan } from "./subquery-tags.ts";
 
 interface ShapeRoutingMeta {
@@ -1859,39 +1863,10 @@ export class ShapeManager {
       return;
     }
 
-    // Pick the equality predicate with the smallest existing bucket size (highest selectivity)
-    let bestCol = "";
-    let bestVal = "";
-    let bestValBucketSize = Number.POSITIVE_INFINITY;
-    let bestColDistinct = -1;
-
-    for (const [col, val] of eqMap) {
-      const cb = bucket.equalityIndex.get(col);
-      const vbSize = cb?.get(val)?.size ?? 0;
-      const distinct = cb?.size ?? 0;
-      if (
-        vbSize < bestValBucketSize ||
-        (vbSize === bestValBucketSize && distinct > bestColDistinct)
-      ) {
-        bestCol = col;
-        bestVal = val;
-        bestValBucketSize = vbSize;
-        bestColDistinct = distinct;
-      }
+    const indexed = registerEqualityRoute(bucket.equalityIndex, eqMap, instance);
+    if (indexed) {
+      meta.eq = { col: indexed.col, val: indexed.val };
     }
-
-    let colBucket = bucket.equalityIndex.get(bestCol);
-    if (!colBucket) {
-      colBucket = new Map();
-      bucket.equalityIndex.set(bestCol, colBucket);
-    }
-    let set = colBucket.get(bestVal);
-    if (!set) {
-      set = new Set();
-      colBucket.set(bestVal, set);
-    }
-    set.add(instance);
-    meta.eq = { col: bestCol, val: bestVal };
   }
 
   private unregisterShapeRouting(
@@ -1907,15 +1882,7 @@ export class ShapeManager {
 
     const meta = this.shapeRoutingMeta.get(instance);
     if (meta?.eq) {
-      const colBucket = bucket.equalityIndex.get(meta.eq.col);
-      if (colBucket) {
-        const set = colBucket.get(meta.eq.val);
-        if (set) {
-          set.delete(instance);
-          if (set.size === 0) colBucket.delete(meta.eq.val);
-        }
-        if (colBucket.size === 0) bucket.equalityIndex.delete(meta.eq.col);
-      }
+      unregisterEqualityRoute(bucket.equalityIndex, meta.eq, instance);
       meta.eq = undefined;
     }
 

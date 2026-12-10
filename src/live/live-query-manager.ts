@@ -16,6 +16,10 @@ import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
+import {
+  registerEqualityRoute,
+  unregisterEqualityRoute,
+} from "../engine/table-router.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
@@ -3614,10 +3618,7 @@ export class LiveQueryManager {
 
       const rel = this.knownRelationsByName.get(tKey);
       const push = pushdowns?.get(tKey);
-      let bestCol: string | null = null;
-      let bestValKey: string | null = null;
-      let bestBucketSize = Number.POSITIVE_INFINITY;
-      let bestColDistinct = -1;
+      const candidates: Array<[string, string]> = [];
 
       if (rel && push && push.equalityCandidates.length > 0) {
         for (const cand of push.equalityCandidates) {
@@ -3634,44 +3635,23 @@ export class LiveQueryManager {
             continue;
           }
           if (
-            (tName === "int2" ||
-              tName === "int4" ||
-              tName === "oid") &&
+            (tName === "int2" || tName === "int4" || tName === "oid") &&
             typeof coercedVal === "number" &&
             !Number.isInteger(coercedVal)
           ) {
             continue;
           }
-
-          const valKey = canonicalValueKey(coercedVal);
-          const colMap = router.equalityIndex.get(colInfo.name);
-          const bSize = colMap?.get(valKey)?.size ?? 0;
-          const distinct = colMap?.size ?? 0;
-          if (
-            bSize < bestBucketSize ||
-            (bSize === bestBucketSize && distinct > bestColDistinct)
-          ) {
-            bestCol = colInfo.name;
-            bestValKey = valKey;
-            bestBucketSize = bSize;
-            bestColDistinct = distinct;
-          }
+          candidates.push([colInfo.name, canonicalValueKey(coercedVal)]);
         }
       }
 
-      if (bestCol !== null && bestValKey !== null) {
-        let colMap = router.equalityIndex.get(bestCol);
-        if (!colMap) {
-          colMap = new Map();
-          router.equalityIndex.set(bestCol, colMap);
-        }
-        let set = colMap.get(bestValKey);
-        if (!set) {
-          set = new Set();
-          colMap.set(bestValKey, set);
-        }
-        set.add(inst);
-        eqBindingsForHandle.set(tKey, { col: bestCol, valKey: bestValKey });
+      const indexed = registerEqualityRoute(
+        router.equalityIndex,
+        candidates,
+        inst
+      );
+      if (indexed) {
+        eqBindingsForHandle.set(tKey, { col: indexed.col, valKey: indexed.val });
       } else {
         router.unpartitioned.add(inst);
       }
@@ -3703,15 +3683,11 @@ export class LiveQueryManager {
 
       const binding = eqBindings?.get(tKey);
       if (binding) {
-        const colMap = router.equalityIndex.get(binding.col);
-        if (colMap) {
-          const set = colMap.get(binding.valKey);
-          if (set) {
-            set.delete(inst);
-            if (set.size === 0) colMap.delete(binding.valKey);
-          }
-          if (colMap.size === 0) router.equalityIndex.delete(binding.col);
-        }
+        unregisterEqualityRoute(
+          router.equalityIndex,
+          { col: binding.col, val: binding.valKey },
+          inst
+        );
       }
 
       if (router.all.size === 0) {
