@@ -1292,7 +1292,8 @@ function compileSelectStmt(
       windowCalls,
       stmt.windowClause ?? [],
       precomputedAggMap,
-      env
+      env,
+      preGroupLayout
     );
     current = windowed.rel;
     precomputedWindowMap = windowed.winKeyToSlot;
@@ -2111,20 +2112,27 @@ function collectReferencedBaseTablesInStmt(
  * collation resolved across both branches as Postgres does (a column of another collation wins
  * over the database default, so `SELECT ''::text UNION ALL SELECT s` has s's collation).
  */
+/** The collation Postgres resolves for two implicit inputs to one output column. */
+function commonSlotCollation(
+  a: ColumnSlot["collation"],
+  b: ColumnSlot["collation"]
+): ColumnSlot["collation"] {
+  const aDefault = !a || a.databaseDefault;
+  const bDefault = !b || b.databaseDefault;
+  if (aDefault && !bDefault) return b;
+  // Two different non-default collations are an error in Postgres; keep the one that
+  // refuses ordering, as expressions do.
+  if (!aDefault && !bDefault && a!.byteOrder && !b!.byteOrder) return b;
+  if (!a && b) return b;
+  return a;
+}
+
 function setOperationLayout(left: RowLayout, right: RowLayout, colCount: number): RowLayout {
   let changed = false;
   const slots = left.slots.map((slot, i) => {
     if (i >= colCount) return slot;
     const a = slot.collation;
-    const b = right.slots[i]?.collation;
-    const aDefault = !a || a.databaseDefault;
-    const bDefault = !b || b.databaseDefault;
-    let pick = a;
-    if (aDefault && !bDefault) pick = b;
-    // Two different non-default collations are an error in Postgres; keep the one that
-    // refuses ordering, as expressions do.
-    else if (!aDefault && !bDefault && a!.byteOrder && !b!.byteOrder) pick = b;
-    else if (!a && b) pick = b;
+    const pick = commonSlotCollation(a, right.slots[i]?.collation);
     if (pick === a) return slot;
     changed = true;
     return { ...slot, collation: pick };
@@ -3132,10 +3140,23 @@ function combineStreamsWithJoin(
 
   const mergedSlots: ColumnSlot[] = [];
   for (let u = 0; u < usingCount; u++) {
+    // Postgres merges a USING column as the left input (INNER/LEFT), the right input
+    // (RIGHT) or COALESCE of both (FULL); it keeps that expression's collation.
+    const lIdx = usingResolved[u]!.leftIdx;
+    const rIdx = usingResolved[u]!.rightIdx;
+    const lCollation = left.layout.slots.find((s) => s.index === lIdx)?.collation;
+    const rCollation = right.layout.slots.find((s) => s.index === rIdx)?.collation;
+    const collation =
+      joinType === "JOIN_RIGHT"
+        ? rCollation
+        : joinType === "JOIN_FULL"
+          ? commonSlotCollation(lCollation, rCollation)
+          : lCollation;
     mergedSlots.push({
       tableAlias: "",
       name: usingResolved[u]!.name,
       index: u,
+      ...(collation ? { collation } : {}),
     });
     mergedUsingMap.set(usingResolved[u]!.name.toLowerCase(), u);
   }
@@ -4403,7 +4424,8 @@ function finishPostWhereSelectPipeline(
       windowCalls,
       stmt.windowClause ?? [],
       precomputedAggMap,
-      env
+      env,
+      preGroupLayout
     );
     current = windowed.rel;
     precomputedWindowMap = windowed.winKeyToSlot;
@@ -5544,7 +5566,8 @@ function compileWindowFunctions(
   windowCalls: ReadonlyArray<{ fc: FuncCall; key: string }>,
   windowClauseDefs: readonly Node[],
   precomputedAggMap: ReadonlyMap<string, number>,
-  env: CompilerEnv
+  env: CompilerEnv,
+  preGroupLayout?: RowLayout
 ): {
   rel: CompiledRelation;
   winKeyToSlot: Map<string, number>;
@@ -5574,7 +5597,13 @@ function compileWindowFunctions(
       ...(winDef.startOffset ? [winDef.startOffset] : []),
       ...(winDef.endOffset ? [winDef.endOffset] : []),
     ];
-    bindAstKeysToNodeRefs(allWinExprs, precomputedAggMap, winKeyToSlot, boundNodes);
+    bindAstKeysToNodeRefs(
+      allWinExprs,
+      precomputedAggMap,
+      winKeyToSlot,
+      boundNodes,
+      preGroupLayout
+    );
 
     const winCtx: EvalContext = {
       layout: curRel.layout,

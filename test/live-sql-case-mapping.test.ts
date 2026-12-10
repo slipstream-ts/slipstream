@@ -89,6 +89,14 @@ const CASE_MAPPING = [
   // VALUES columns and set-returning functions keep their expressions' collation.
   `SELECT upper(x) AS v FROM (VALUES ('école' COLLATE "C"), ('straße')) v(x)`,
   "SELECT id, (SELECT upper(x) FROM unnest(ARRAY[t.c]) AS u(x)) AS v FROM t",
+  // A USING column keeps its input's collation ("C" here), also under RIGHT and FULL joins.
+  "SELECT t.id, upper(c) AS v FROM t JOIN t t2 USING (c)",
+  "SELECT t2.id, upper(c) AS v FROM t RIGHT JOIN t t2 USING (c)",
+  "SELECT t.id, upper(c) AS v FROM t FULL JOIN t t2 USING (c)",
+  "SELECT t.id, c ILIKE 'ÉCOLE' AS v FROM t NATURAL JOIN (SELECT id, c FROM t) t2",
+  // A window over an aggregate keeps the aggregate's collation.
+  "SELECT upper(first_value(string_agg(c, ',' ORDER BY id)) OVER ()) AS v FROM t",
+  "SELECT id, upper(first_value(max(c)) OVER (ORDER BY id)) AS v FROM t GROUP BY id",
   // No table: the database default still decides.
   "SELECT upper('straße') AS v, lower('ΣΑΣ') AS w, upper('ﬁ') AS x",
 ];
