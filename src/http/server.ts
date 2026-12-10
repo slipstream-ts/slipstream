@@ -15,6 +15,11 @@ import {
   baseCorsHeaders,
   parseCorsOrigins,
 } from "./headers.ts";
+import {
+  DEFAULT_REPLICATION_IDLE_TIMEOUT_MS,
+  ReplicationIdlePolicy,
+  pgTimeoutFromEnv,
+} from "../pg/liveness.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
@@ -2055,6 +2060,16 @@ async function runReplicationWithReconnect(opts: {
   onDisconnected: () => void;
 }): Promise<void> {
   let backoffMs = 200;
+  // One policy for all reconnects, so it can tell streams that keep going quiet with
+  // nothing applied in between (a walsender busy with one huge transaction) from an outage.
+  const idlePolicy = opts.pgStreamFactory
+    ? undefined
+    : new ReplicationIdlePolicy(
+        pgTimeoutFromEnv(
+          "ELECTRIC_REPLICATION_IDLE_TIMEOUT_MS",
+          DEFAULT_REPLICATION_IDLE_TIMEOUT_MS
+        )
+      );
 
   while (!opts.signal.aborted) {
     const client = PostgresWireClient.fromUrl(
@@ -2072,6 +2087,21 @@ async function runReplicationWithReconnect(opts: {
         startLsn: resumeLsn,
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
+        idlePolicy,
+        onIdleTimeout: (err) => {
+          // Report unhealthy now. The loop below only notices the closed stream once
+          // the transaction it is applying has finished, and that can be waiting on
+          // the same silent database.
+          opts.onDisconnected();
+          console.error(
+            JSON.stringify({
+              level: "error",
+              msg: "Postgres stopped answering on the replication connection, closing it",
+              error: err.message,
+              nextIdleTimeoutMs: idlePolicy?.timeoutMs,
+            })
+          );
+        },
         seedRelations: [
           ...opts.shapeManager.getKnownRelations(),
           ...opts.liveQueryManager.getKnownRelations(),

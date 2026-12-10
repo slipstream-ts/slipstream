@@ -12,6 +12,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { ElectricAuthConfigObject } from "../http/auth.ts";
+import { isTransientDatabaseError } from "../http/handler.ts";
 import {
   baseCorsHeaders,
   buildShapeResponseHeaders,
@@ -1941,6 +1942,17 @@ function mapQueryErrorToResponse(
     return res;
   }
   const message = err instanceof Error ? err.message : String(err);
+  if (isTransientDatabaseError(err)) {
+    // Postgres is unreachable, restarting or not answering: the request is fine, so
+    // tell the client to come back, as `/v1/shape` does.
+    const res = jsonResponse(
+      { message: "Database is temporarily unavailable, retry shortly" },
+      503,
+      false
+    );
+    res.headers.set("retry-after", "1");
+    return res;
+  }
   if (/does not exist/i.test(message)) {
     return jsonResponse({ message }, 400, sendCacheHeaders);
   }

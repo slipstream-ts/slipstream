@@ -212,10 +212,13 @@ export default defineAuth({
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
+| `ELECTRIC_PG_CONNECT_TIMEOUT_MS` | `10000` | Deadline for opening a Postgres connection (TCP, TLS and authentication). `0` waits for ever |
+| `ELECTRIC_PG_RESPONSE_TIMEOUT_MS` | `10000` | How long a query may get no bytes back before a fresh connection is tried; the query is given up only if that gets no answer either. `0` never checks |
+| `ELECTRIC_REPLICATION_IDLE_TIMEOUT_MS` | `60000` | Close and reconnect the replication stream when Postgres has sent nothing for this long although asked to reply. `0` turns it off |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
 
-Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
+Recommended Postgres settings (including `max_slot_wal_keep_size`), what happens when Postgres stops answering, and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
 
 ---
 
