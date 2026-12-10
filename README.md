@@ -211,6 +211,7 @@ export default defineAuth({
 | `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
+| `ELECTRIC_AUTO_COMPACT_THRESHOLD` | `10000` | Entries a shape's history may gain before it is compacted or, for a shape with a subquery filter, before the shape is started over (`0` turns both off). See [shape history](docs/deploy-tuning.md#shape-history) |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |

@@ -373,6 +373,10 @@ export class MemoryShapeLogStore implements ShapeLogStore {
     return this.requireBucket(handle).rows.keys();
   }
 
+  getRowCount(handle: string): number {
+    return this.buckets.get(handle)?.rows.size ?? 0;
+  }
+
   getEntryCount(handle: string): number {
     return this.buckets.get(handle)?.entries.length ?? 0;
   }

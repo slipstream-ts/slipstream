@@ -83,6 +83,35 @@ SELECT pg_drop_replication_slot('electric_ts_slot_default');
 DROP PUBLICATION IF EXISTS electric_ts_publication_default;
 ```
 
+## Shape history
+
+Every shape keeps a history of the changes to its rows. A client that follows the shape reads
+the new entries, a client that arrives new reads all of it, and it is what the storage
+directory holds. The server keeps it in proportion to the shape's rows in one of two ways.
+
+- **A plain shape is compacted.** Once its history has gained `ELECTRIC_AUTO_COMPACT_THRESHOLD`
+  entries (default `10000`) and has doubled since the last time, the entries of each row are
+  folded into one. Clients keep their handle and their place.
+- **A shape whose `where` has a subquery is started over.** Its history also records which
+  subquery value each row belonged to at each point, and folding it could leave a client that
+  is catching up with a row that has left the shape. So it is left as written. Once it holds
+  more entries beyond the shape's rows than the larger of `ELECTRIC_AUTO_COMPACT_THRESHOLD`
+  and the number of rows, the server drops it. Clients that follow the shape get
+  `409 must-refetch` and read a fresh snapshot under a new handle, which the official clients
+  do on their own. A shape nobody asks for again is simply gone.
+
+What this means for a shape with a subquery filter:
+
+- A new client reads at most about twice the shape's rows (rows + 10,000 for a small shape).
+- A client that follows a busy shape refetches now and then: at most once per 10,000 changes
+  it was sent, and never more rows than it was sent changes since the last time. A shape with
+  500 rows that takes 60 writes a second is started over about every three minutes; one that
+  takes a write a minute, once a week.
+- A shape that only gains rows is never started over.
+
+`ELECTRIC_AUTO_COMPACT_THRESHOLD=0` turns both off: histories then grow with every write.
+A larger value means fewer refetches and more disk.
+
 ## Small machines (256–512 MB)
 
 Measured with `scripts/mem-profile.ts` (200k-row table, one full-table shape plus 2,000 filtered

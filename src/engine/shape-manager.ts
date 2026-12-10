@@ -120,6 +120,8 @@ export class ShapeManager {
   private readonly inFlightWalBuffers = new Set<CommittedTransaction[]>();
   /** Entry count of each shape right after its last auto-compaction. */
   private readonly compactedEntryCounts = new WeakMap<ShapeInstance, number>();
+  /** Entry count at which a subquery shape's log is next compared with its rows. */
+  private readonly rotationCheckAt = new WeakMap<ShapeInstance, number>();
 
   constructor(options: ShapeManagerOptions) {
     this.store = options.store;
@@ -610,6 +612,7 @@ export class ShapeManager {
                     txContext,
                   });
                 }
+                this.rotateOutgrownSubqueryShape(instance);
               } catch (err) {
                 this.isolateShapeError(instance, err);
               }
@@ -725,6 +728,8 @@ export class ShapeManager {
                   txContext,
                 });
               }
+              // Moves grow the log too, also for a shape whose own table is never written.
+              this.rotateOutgrownSubqueryShape(instance);
             } catch (err) {
               this.isolateShapeError(instance, err);
             } finally {
@@ -1473,6 +1478,9 @@ export class ShapeManager {
         const { didMutateRows } = this.store.transaction
           ? this.store.transaction(() => shape.applyChanges(tx, changes))
           : shape.applyChanges(tx, changes);
+        // A shape that was started over has no one left to tell about its rows: the
+        // shapes that depend on it were started over with it.
+        if (this.rotateOutgrownSubqueryShape(shape)) continue;
         if (didMutateRows && shape.hasProjectionSubscribers) {
           mutatedDependencyShapes.push(shape);
         }
@@ -1571,6 +1579,7 @@ export class ShapeManager {
    * amortised cost per appended entry constant.
    */
   private maybeAutoCompact(shape: ShapeInstance): void {
+    // Shapes with a subquery filter are bounded by `rotateOutgrownSubqueryShape`.
     if (this.autoCompactThreshold <= 0 || shape.subqueryPlan) return;
     const total = shape.totalEntryCount;
     if (total <= this.autoCompactThreshold) return;
@@ -1578,6 +1587,72 @@ export class ShapeManager {
     if (total - baseline <= Math.max(this.autoCompactThreshold, baseline)) return;
     const stats = shape.compact({ keepTailCount: this.autoCompactKeepTail });
     this.compactedEntryCounts.set(shape, stats.remainingEntries);
+  }
+
+  /**
+   * Bounds the log of a shape with a subquery filter, which is never compacted.
+   *
+   * Compaction folds a row's history into one entry. For these shapes the history also
+   * says which subquery value a row belongs to at each point (`tags`, `removed_tags`,
+   * `move-out` events), and a client that reads a folded entry while it still holds the
+   * row under an older value can keep a row that has left the shape. So the log is
+   * left as written, and once it holds more entries beyond the shape's rows than
+   * max(autoCompactThreshold, rows), the shape is started over instead: its log is
+   * dropped, clients that follow it get `409 must-refetch`, and the next request
+   * builds a fresh snapshot under a new handle. A client then reads at most about
+   * twice the shape's rows (or rows + autoCompactThreshold for a small shape), and
+   * a follower refetches no more than it has already been sent since the last time.
+   *
+   * Counting the rows reads the store, so it is done only when the log may have
+   * grown enough since the last count. Returns true if the shape was started over.
+   */
+  private rotateOutgrownSubqueryShape(shape: ShapeInstance): boolean {
+    if (
+      this.autoCompactThreshold <= 0 ||
+      !shape.subqueryPlan ||
+      shape.isInvalidated
+    ) {
+      return false;
+    }
+    const total = shape.totalEntryCount;
+    if (total <= this.autoCompactThreshold) return false;
+    const checkAt = this.rotationCheckAt.get(shape);
+    if (checkAt !== undefined && total < checkAt) return false;
+
+    const rows =
+      this.store.getRowCount?.(shape.handle) ??
+      this.store.getAllRowStates(shape.handle).size;
+    const allowance = Math.max(this.autoCompactThreshold, rows);
+    const surplus = total - rows;
+    if (surplus <= allowance) {
+      // Updates use the allowance up one entry at a time. Inserts raise it instead, so
+      // a shape that only grows is counted again after an eighth of it, not every time.
+      this.rotationCheckAt.set(
+        shape,
+        total + Math.max(allowance - surplus + 1, Math.ceil(allowance / 8))
+      );
+      return false;
+    }
+
+    // Shapes that filter by this one are invalidated with it.
+    const dropped = new Set<ShapeInstance>([shape]);
+    for (const s of dropped) {
+      for (const outer of this.dependentChildren.get(s.handle) ?? []) {
+        dropped.add(outer);
+      }
+    }
+    this.invalidateShapeInstance(
+      shape,
+      `${Date.now()}-${randomUUID().slice(0, 12)}`
+    );
+    // A request for an unknown handle is answered like one for an invalidated shape,
+    // so the old instances need not be kept. A busy shape would add one every time.
+    for (const s of dropped) {
+      if (s.isInvalidated && this.byHandle.get(s.handle) === s) {
+        this.byHandle.delete(s.handle);
+      }
+    }
+    return true;
   }
 
   private async flushDependencyProjections(
@@ -1793,6 +1868,13 @@ export class ShapeManager {
     // rehydrated as a live shape on the next start and serve the stale rows again.
     this.invalidatedInStoreTx?.push(shape.handle);
     this.dropStoredShape(shape.handle);
+
+    // Its dependencies no longer need to keep it, nor to be kept for it.
+    for (const [depHandle, children] of this.dependentChildren) {
+      if (children.delete(shape) && children.size === 0) {
+        this.dependentChildren.delete(depHandle);
+      }
+    }
 
     // Cascade invalidation to any outer subquery shapes depending on `shape`
     const dependents = this.dependentChildren.get(shape.handle);

@@ -262,6 +262,11 @@ export async function startElectricServer(
       ? Number(process.env.ELECTRIC_CACHE_STALE_AGE)
       : undefined);
 
+  // Entries a shape's log may gain before it is compacted or, for a shape with a
+  // subquery filter, before the shape is started over (default 10000; 0 turns both off).
+  const shapeAutoCompactThreshold =
+    config.autoCompactThreshold ?? envNumber("ELECTRIC_AUTO_COMPACT_THRESHOLD");
+
   const shapeManager = new ShapeManager({
     store,
     snapshotProvider,
@@ -270,7 +275,7 @@ export async function startElectricServer(
     chunkBytesThreshold,
     snapshotBatchSize: config.snapshotBatchSize,
     stackId: config.stackId,
-    autoCompactThreshold: config.autoCompactThreshold,
+    autoCompactThreshold: shapeAutoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
     onShapeError: config.onShapeError,
   });

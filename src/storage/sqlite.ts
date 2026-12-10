@@ -118,6 +118,7 @@ interface PreparedStmts {
   getRow: StatementSync;
   getAllRows: StatementSync;
   getRowKeys: StatementSync;
+  countRows: StatementSync;
   countEntries: StatementSync;
   scanInitialChanges: StatementSync;
   scanAfterChanges: StatementSync;
@@ -337,6 +338,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ),
       getRowKeys: this.db.prepare(
         `SELECT row_key FROM shape_rows WHERE handle = ?`
+      ),
+      countRows: this.db.prepare(
+        `SELECT COUNT(*) AS cnt FROM shape_rows WHERE handle = ?`
       ),
       countEntries: this.db.prepare(
         `SELECT COUNT(*) AS cnt FROM shape_log WHERE handle = ?`
@@ -1091,6 +1095,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   getRowKeys(handle: string): Iterable<string> {
     const rows = this.stmts.getRowKeys.all(handle) as Array<{ row_key: string }>;
     return rows.map((r) => r.row_key);
+  }
+
+  getRowCount(handle: string): number {
+    const row = this.stmts.countRows.get(handle) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
   }
 
   getEntryCount(handle: string): number {

@@ -142,6 +142,8 @@ export interface ShapeLogStore {
   getRowState(handle: string, rowKey: string): RowData | null;
   getAllRowStates(handle: string): ReadonlyMap<string, RowData>;
   getRowKeys?(handle: string): Iterable<string>;
+  /** Number of rows the shape holds now, without loading them. */
+  getRowCount?(handle: string): number;
 
   getEntryCount(handle: string): number;
 
