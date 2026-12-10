@@ -65,6 +65,8 @@ async function main(): Promise<void> {
       "seed-rows": { type: "string", default: "20000" },
       duration: { type: "string", default: "45" },
       transport: { type: "string", default: "h1" },
+      "where-mode": { type: "string", default: "eq" },
+      only: { type: "string", default: "all" },
       header: { type: "string", multiple: true },
       "max-p99-ms": { type: "string", default: "500" },
       out: { type: "string" },
@@ -75,14 +77,21 @@ async function main(): Promise<void> {
   if (!pgv) throw new Error("bench/parity.ts needs Postgres (DATABASE_URL)");
 
   const transport = a.transport as TransportMode;
+  const whereMode = a["where-mode"] === "range" ? "range" : "eq";
   const headers = parseHeaderList(a.header);
-  const targets: TargetSpec[] = [
+  const allTargets: TargetSpec[] = [
     { name: "electric-ts", url: a["ts-url"], slot: a["ts-slot"] },
     { name: "elixir-electric", url: a["elixir-url"], slot: a["elixir-slot"] },
   ];
   if (a["bun-url"]) {
-    targets.splice(1, 0, { name: "electric-ts (bun)", url: a["bun-url"], slot: a["bun-slot"] });
+    allTargets.splice(1, 0, { name: "electric-ts (bun)", url: a["bun-url"], slot: a["bun-slot"] });
   }
+  const targets =
+    a.only === "ts"
+      ? allTargets.filter((t) => t.name === "electric-ts")
+      : a.only === "elixir"
+        ? allTargets.filter((t) => t.name === "elixir-electric")
+        : allTargets;
 
   for (const t of targets) {
     const res = await fetch(`${t.url.replace(/\/+$/, "")}/v1/health`).catch(() => null);
@@ -117,6 +126,7 @@ async function main(): Promise<void> {
           rowsPerTx: Number(a["rows-per-tx"]),
           seedRows: Number(a["seed-rows"]),
           transport,
+          whereMode,
           targetUrl: t.url,
           slotName: t.slot,
           headers,
@@ -131,19 +141,22 @@ async function main(): Promise<void> {
         });
       }
 
-      const tsR = reports["electric-ts"]!;
-      const elR = reports["elixir-electric"]!;
+      const tsR = reports["electric-ts"];
+      const elR = reports["elixir-electric"];
+      const unit = (tsR ?? elR)!.unit;
       console.log(
         [
-          `## Parity Cliff Scorecard (axis=\`${axis}\`, transport=\`${transport}\`)`,
+          `## Parity Cliff Scorecard (axis=\`${axis}\`, transport=\`${transport}\`, where=\`${whereMode}\`)`,
           "",
-          `| target | max passing (${tsR.unit}) | first failing | ratio vs Elixir |`,
+          `| target | max passing (${unit}) | first failing | ratio vs Elixir |`,
           `| --- | ---: | ---: | ---: |`,
           ...targets.map((t) => {
             const r = reports[t.name]!;
             const ratio =
-              t.name === "elixir-electric"
-                ? "1.00× (baseline)"
+              t.name === "elixir-electric" || !elR
+                ? t.name === "elixir-electric"
+                  ? "1.00× (baseline)"
+                  : "n/a"
                 : fmtRatio(r.maxPassingStep, elR.maxPassingStep, "higher");
             return `| ${t.name} | ${r.maxPassingStep} | ${r.firstFailingStep ?? "-"} | ${ratio} |`;
           }),
@@ -175,6 +188,7 @@ async function main(): Promise<void> {
         seedRows: Number(a["seed-rows"]),
         durationS: Number(a.duration),
         transport,
+        whereMode,
         targetUrl: t.url,
         slotName: t.slot,
         headers,
@@ -183,27 +197,35 @@ async function main(): Promise<void> {
       });
     }
 
-    const ts = reports["electric-ts"]!.results;
-    const el = reports["elixir-electric"]!.results;
+    const ts = reports["electric-ts"]?.results;
+    const el = reports["elixir-electric"]?.results;
     const f = (n: number, d = 1) => (Number.isFinite(n) ? n.toFixed(d) : "n/a");
-    console.log(
-      [
-        `## Head-to-Head Parity Scorecard: \`electric-ts\` vs. Elixir Electric`,
-        `Workload: ${a.shapes} shapes · ${a.clients} clients (${transport}) · ${a.rate} tx/s × ${a["rows-per-tx"]} rows · ${a.duration}s`,
-        "",
-        `| metric | electric-ts | elixir-electric | ratio (ts / elixir) |`,
-        `| --- | ---: | ---: | ---: |`,
-        `| initial sync (ms, ↓) | ${f(ts.initialSyncMs, 0)} | ${f(el.initialSyncMs, 0)} | ${fmtRatio(ts.initialSyncMs, el.initialSyncMs, "lower")} |`,
-        `| achieved tx/s (↑) | ${f(ts.achievedTxPerSec, 1)} | ${f(el.achievedTxPerSec, 1)} | ${fmtRatio(ts.achievedTxPerSec, el.achievedTxPerSec, "higher")} |`,
-        `| delivered changes/s (↑) | ${f(ts.deliveredChangesPerSec, 0)} | ${f(el.deliveredChangesPerSec, 0)} | ${fmtRatio(ts.deliveredChangesPerSec, el.deliveredChangesPerSec, "higher")} |`,
-        `| sync p50 latency (ms, ↓) | ${f(ts.latencyMs.p50, 0)} | ${f(el.latencyMs.p50, 0)} | ${fmtRatio(ts.latencyMs.p50, el.latencyMs.p50, "lower")} |`,
-        `| sync p99 latency (ms, ↓) | ${f(ts.latencyMs.p99, 0)} | ${f(el.latencyMs.p99, 0)} | ${fmtRatio(ts.latencyMs.p99, el.latencyMs.p99, "lower")} |`,
-        `| E2E scheduled p99 (ms, ↓) | ${f(ts.e2eScheduledLatencyMs.p99, 0)} | ${f(el.e2eScheduledLatencyMs.p99, 0)} | ${fmtRatio(ts.e2eScheduledLatencyMs.p99, el.e2eScheduledLatencyMs.p99, "lower")} |`,
-        `| WAL lag peak (MB, ↓) | ${f(ts.walLagMb.peak, 2)} | ${f(el.walLagMb.peak, 2)} | ${fmtRatio(ts.walLagMb.peak, el.walLagMb.peak, "lower")} |`,
-        `| converged | ${ts.converged ? "yes" : "NO"} | ${el.converged ? "yes" : "NO"} | - |`,
-        `| refetches / dupes / orphans | ${ts.anomalies.mustRefetch}/${ts.anomalies.duplicateInserts}/${ts.anomalies.orphanChanges} | ${el.anomalies.mustRefetch}/${el.anomalies.duplicateInserts}/${el.anomalies.orphanChanges} | - |`,
-      ].join("\n")
-    );
+    if (ts && el) {
+      console.log(
+        [
+          `## Head-to-Head Parity Scorecard: \`electric-ts\` vs. Elixir Electric`,
+          `Workload: ${a.shapes} shapes · ${a.clients} clients (${transport}, where=${whereMode}) · ${a.rate} tx/s × ${a["rows-per-tx"]} rows · ${a.duration}s`,
+          "",
+          `| metric | electric-ts | elixir-electric | ratio (ts / elixir) |`,
+          `| --- | ---: | ---: | ---: |`,
+          `| initial sync (ms, ↓) | ${f(ts.initialSyncMs, 0)} | ${f(el.initialSyncMs, 0)} | ${fmtRatio(ts.initialSyncMs, el.initialSyncMs, "lower")} |`,
+          `| achieved tx/s (↑) | ${f(ts.achievedTxPerSec, 1)} | ${f(el.achievedTxPerSec, 1)} | ${fmtRatio(ts.achievedTxPerSec, el.achievedTxPerSec, "higher")} |`,
+          `| delivered changes/s (↑) | ${f(ts.deliveredChangesPerSec, 0)} | ${f(el.deliveredChangesPerSec, 0)} | ${fmtRatio(ts.deliveredChangesPerSec, el.deliveredChangesPerSec, "higher")} |`,
+          `| sync p50 latency (ms, ↓) | ${f(ts.latencyMs.p50, 0)} | ${f(el.latencyMs.p50, 0)} | ${fmtRatio(ts.latencyMs.p50, el.latencyMs.p50, "lower")} |`,
+          `| sync p99 latency (ms, ↓) | ${f(ts.latencyMs.p99, 0)} | ${f(el.latencyMs.p99, 0)} | ${fmtRatio(ts.latencyMs.p99, el.latencyMs.p99, "lower")} |`,
+          `| E2E scheduled p99 (ms, ↓) | ${f(ts.e2eScheduledLatencyMs.p99, 0)} | ${f(el.e2eScheduledLatencyMs.p99, 0)} | ${fmtRatio(ts.e2eScheduledLatencyMs.p99, el.e2eScheduledLatencyMs.p99, "lower")} |`,
+          `| WAL lag peak (MB, ↓) | ${f(ts.walLagMb.peak, 2)} | ${f(el.walLagMb.peak, 2)} | ${fmtRatio(ts.walLagMb.peak, el.walLagMb.peak, "lower")} |`,
+          `| converged | ${ts.converged ? "yes" : "NO"} | ${el.converged ? "yes" : "NO"} | - |`,
+          `| refetches / dupes / orphans | ${ts.anomalies.mustRefetch}/${ts.anomalies.duplicateInserts}/${ts.anomalies.orphanChanges} | ${el.anomalies.mustRefetch}/${el.anomalies.duplicateInserts}/${el.anomalies.orphanChanges} | - |`,
+        ].join("\n")
+      );
+    } else {
+      const onlyName = targets[0]!.name;
+      const r = reports[onlyName]!.results;
+      console.log(
+        `[${onlyName}] initSync=${f(r.initialSyncMs, 0)}ms tx/s=${f(r.achievedTxPerSec, 1)} syncP50=${f(r.latencyMs.p50, 0)}ms syncP99=${f(r.latencyMs.p99, 0)}ms walPeak=${f(r.walLagMb.peak, 2)}MB converged=${r.converged} anomalies=${JSON.stringify(r.anomalies)}`
+      );
+    }
 
     if (a.out) {
       mkdirSync(path.dirname(path.resolve(a.out)), { recursive: true });

@@ -205,42 +205,150 @@ docker build -q -f deploy/fly.Dockerfile -t electric-ts:bench .
 docker pull -q electricsql/electric:latest
 
 mkdir -p /var/lib/electric-ts-data /var/lib/electric-elixir-data
-
 docker rm -f electric-ts electric-elixir 2>/dev/null || true
 
-docker run -d --name electric-ts --restart unless-stopped \
-  --memory=512m --memory-swap=512m --cpus=1.0 \
-  -p 3001:3000 \
-  -v /var/lib/electric-ts-data:/data \
-  -e DATABASE_URL="postgresql://postgres:password@${pgPrivateIp}:5432/electric" \
-  -e ELECTRIC_INSECURE=true \
-  -e ELECTRIC_STORAGE_DIR=/data \
-  -e ELECTRIC_REPLICATION_SLOT=electric_ts_slot_parity \
-  -e ELECTRIC_PUBLICATION_NAME=electric_ts_pub_parity \
-  -e HOST=0.0.0.0 -e PORT=3000 \
-  electric-ts:bench
+cat <<'CTLEOF' >/usr/local/bin/sut-ctl.sh
+#!/usr/bin/env bash
+set -euo pipefail
+PG_IP="${pgPrivateIp}"
+cmd="\${1:-}"
+target="\${2:-}"
+flag="\${3:-}"
 
-docker run -d --name electric-elixir --restart unless-stopped \
-  --memory=512m --memory-swap=512m --cpus=1.0 \
-  -p 3002:3000 \
-  -v /var/lib/electric-elixir-data:/data \
-  -e DATABASE_URL="postgresql://postgres:password@${pgPrivateIp}:5432/electric" \
-  -e ELECTRIC_INSECURE=true \
-  -e ELECTRIC_STORAGE_DIR=/data \
-  -e ELECTRIC_REPLICATION_STREAM_ID=parity \
-  -e ELECTRIC_PORT=3000 \
-  electricsql/electric:latest
-
-for p in 3001 3002; do
-  for i in $(seq 1 60); do
-    if curl -fsS "http://127.0.0.1:\${p}/v1/health" >/dev/null 2>&1; then
-      echo "SUT port \${p} healthy"
-      break
+wait_health() {
+  local port="\$1"
+  for i in \$(seq 1 60); do
+    if curl -fsS "http://127.0.0.1:\${port}/v1/health" >/dev/null 2>&1; then
+      return 0
     fi
-    sleep 2
+    sleep 1
   done
-  curl -fsS "http://127.0.0.1:\${p}/v1/health"
-done
+  echo "SUT port \${port} failed healthcheck" >&2
+  docker logs --tail 40 "\$([ "\$port" = "3001" ] && echo electric-ts || echo electric-elixir)" >&2 || true
+  return 1
+}
+
+case "\$cmd" in
+  start)
+    if [ "\$target" = "ts" ]; then
+      docker rm -f electric-elixir 2>/dev/null || true
+      docker rm -f electric-ts 2>/dev/null || true
+      if [ "\$flag" = "--clean" ]; then
+        rm -rf /var/lib/electric-ts-data/*
+      fi
+      docker run -d --name electric-ts --restart unless-stopped \
+        --memory=512m --memory-swap=512m --cpus=1.0 --ulimit nofile=65536:65536 \
+        -p 3001:3000 \
+        -v /var/lib/electric-ts-data:/data \
+        -e DATABASE_URL="postgresql://postgres:password@\${PG_IP}:5432/electric" \
+        -e ELECTRIC_INSECURE=true \
+        -e ELECTRIC_STORAGE_DIR=/data \
+        -e ELECTRIC_REPLICATION_SLOT=electric_ts_slot_parity \
+        -e ELECTRIC_PUBLICATION_NAME=electric_ts_pub_parity \
+        -e HOST=0.0.0.0 -e PORT=3000 \
+        electric-ts:bench >/dev/null
+      wait_health 3001
+    elif [ "\$target" = "elixir" ]; then
+      docker rm -f electric-ts 2>/dev/null || true
+      docker rm -f electric-elixir 2>/dev/null || true
+      if [ "\$flag" = "--clean" ]; then
+        rm -rf /var/lib/electric-elixir-data/*
+      fi
+      docker run -d --name electric-elixir --restart unless-stopped \
+        --memory=512m --memory-swap=512m --cpus=1.0 --ulimit nofile=65536:65536 \
+        -p 3002:3000 \
+        -v /var/lib/electric-elixir-data:/data \
+        -e DATABASE_URL="postgresql://postgres:password@\${PG_IP}:5432/electric" \
+        -e ELECTRIC_INSECURE=true \
+        -e ELECTRIC_STORAGE_DIR=/data \
+        -e ELECTRIC_REPLICATION_STREAM_ID=parity \
+        -e ELECTRIC_PORT=3000 \
+        -e 'ELECTRIC_MAX_CONCURRENT_REQUESTS={"initial":2000,"existing":20000}' \
+        electricsql/electric:latest >/dev/null
+      wait_health 3002
+    elif [ "\$target" = "both" ]; then
+      docker rm -f electric-ts electric-elixir 2>/dev/null || true
+      docker run -d --name electric-ts --restart unless-stopped \
+        --memory=512m --memory-swap=512m --cpus=1.0 --ulimit nofile=65536:65536 \
+        -p 3001:3000 \
+        -v /var/lib/electric-ts-data:/data \
+        -e DATABASE_URL="postgresql://postgres:password@\${PG_IP}:5432/electric" \
+        -e ELECTRIC_INSECURE=true \
+        -e ELECTRIC_STORAGE_DIR=/data \
+        -e ELECTRIC_REPLICATION_SLOT=electric_ts_slot_parity \
+        -e ELECTRIC_PUBLICATION_NAME=electric_ts_pub_parity \
+        -e HOST=0.0.0.0 -e PORT=3000 \
+        electric-ts:bench >/dev/null
+      docker run -d --name electric-elixir --restart unless-stopped \
+        --memory=512m --memory-swap=512m --cpus=1.0 --ulimit nofile=65536:65536 \
+        -p 3002:3000 \
+        -v /var/lib/electric-elixir-data:/data \
+        -e DATABASE_URL="postgresql://postgres:password@\${PG_IP}:5432/electric" \
+        -e ELECTRIC_INSECURE=true \
+        -e ELECTRIC_STORAGE_DIR=/data \
+        -e ELECTRIC_REPLICATION_STREAM_ID=parity \
+        -e ELECTRIC_PORT=3000 \
+        -e 'ELECTRIC_MAX_CONCURRENT_REQUESTS={"initial":2000,"existing":20000}' \
+        electricsql/electric:latest >/dev/null
+      wait_health 3001
+      wait_health 3002
+    fi
+    ;;
+  stats-start)
+    cname="\$([ "\$target" = "ts" ] && echo electric-ts || echo electric-elixir)"
+    logfile="\${3:-/tmp/sut-stats.log}"
+    rm -f "\$logfile" /tmp/sut-stats.pid
+    (
+      while true; do
+        docker stats --no-stream --format '{{.MemUsage}}\\t{{.CPUPerc}}\\t{{.MemPerc}}' "\$cname" >>"\$logfile" 2>/dev/null || true
+        sleep 2
+      done
+    ) &
+    echo \$! >/tmp/sut-stats.pid
+    ;;
+  stats-stop)
+    logfile="\${2:-/tmp/sut-stats.log}"
+    if [ -f /tmp/sut-stats.pid ]; then
+      kill "\$(cat /tmp/sut-stats.pid)" 2>/dev/null || true
+      rm -f /tmp/sut-stats.pid
+    fi
+    cname="\${3:-}"
+    oom="false"
+    restarts="0"
+    if [ -n "\$cname" ]; then
+      oom="\$(docker inspect -f '{{.State.OOMKilled}}' "\$cname" 2>/dev/null || echo false)"
+      restarts="\$(docker inspect -f '{{.RestartCount}}' "\$cname" 2>/dev/null || echo 0)"
+    fi
+    awk -F'\\t' -v oom="\$oom" -v restarts="\$restarts" '
+      function to_mib(s,   v) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s);
+        v = s;
+        sub(/[^0-9.].*$/, "", v);
+        v = v + 0;
+        if (index(s, "GiB") > 0) return v * 1024;
+        if (index(s, "MiB") > 0) return v;
+        if (index(s, "KiB") > 0) return v / 1024;
+        return v;
+      }
+      NF >= 2 {
+        split(\$1, m, "/");
+        mem = to_mib(m[1]);
+        cpu = \$2; gsub(/%/, "", cpu); cpu += 0;
+        if (mem > maxMem) maxMem = mem;
+        if (cpu > maxCpu) maxCpu = cpu;
+        endMem = mem;
+        n++;
+      }
+      END {
+        printf "samples=%d peakMemMiB=%.1f endMemMiB=%.1f peakCpuPct=%.1f oomKilled=%s restarts=%s\\n", n, maxMem, endMem, maxCpu, oom, restarts;
+      }
+    ' "\$logfile" 2>/dev/null || echo "samples=0"
+    ;;
+esac
+CTLEOF
+chmod +x /usr/local/bin/sut-ctl.sh
+/usr/local/bin/sut-ctl.sh start ts --clean
+echo "SUT ready (sut-ctl.sh installed)"
 `;
 }
 
@@ -469,15 +577,117 @@ async function main(): Promise<void> {
     console.error(`[hetzner] bootstrapping 512MB electric-ts + Elixir Electric containers on SUT...`);
     sshRun(sutPubIp, privKey, sutSetupScript(lgPrivIp));
 
-    console.error(`[hetzner] running benchmark suite (${plan.mode}) over private VPC...`);
-    const out = sshRun(lgPubIp, privKey, benchmarkRunScript(plan, sutPrivIp));
-    console.log(out);
-
-    const containerStats = sshRun(sutPubIp, privKey, "docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}'");
-    console.log("\n## SUT Container Resource Usage (512MB / 1 vCPU cap)\n```\n" + containerStats.trim() + "\n```");
-
     const outDir = path.resolve(a["out-dir"]);
     mkdirSync(outDir, { recursive: true });
+    let sutStatsSummary: Record<string, string> | undefined;
+
+    console.error(`[hetzner] running benchmark suite (${plan.mode}) over private VPC...`);
+    if (plan.mode === "matrix") {
+      // Strictly isolated single-SUT-at-a-time matrix covering all key small-machine caveats:
+      // 1. Fair Parity Load (200 shapes, 400 clients, 100 tx/s, Elixir initial cap raised to 2000)
+      // 2. Shapes Cliff (500 -> 1000 -> 2500 -> 5000 materialized shapes, 200 live clients, 25 tx/s)
+      // 3. Clients Cliff h1 (250 -> 500 -> 1000 -> 2500 clients, 100 shapes, 25 tx/s)
+      // 4. Clients Cliff sse (250 -> 500 -> 1000 -> 2500 SSE clients, 100 shapes, 25 tx/s)
+      // 5. Non-equality Range WHERE Load (200 shapes, 400 clients, 100 tx/s, where="tenant >= N AND tenant < N+1")
+      interface MatrixPhase {
+        id: string;
+        target: "ts" | "elixir";
+        cmd: string;
+      }
+      const baseEnv = 'ulimit -n 65536 2>/dev/null || true; cd /opt/electric-ts && export DATABASE_URL="postgresql://postgres:password@127.0.0.1:5432/electric"';
+      const tsUrl = `http://${sutPrivIp}:3001`;
+      const elUrl = `http://${sutPrivIp}:3002`;
+      const phases: MatrixPhase[] = [
+        {
+          id: "01-parity-load-ts",
+          target: "ts",
+          cmd: `npm run bench:parity -- --mode load --only ts --ts-url ${tsUrl} --elixir-url ${elUrl} --shapes 200 --clients 400 --rate 100 --duration 45 --out bench-results/01-parity-load-ts.json`,
+        },
+        {
+          id: "01-parity-load-elixir",
+          target: "elixir",
+          cmd: `npm run bench:parity -- --mode load --only elixir --ts-url ${tsUrl} --elixir-url ${elUrl} --shapes 200 --clients 400 --rate 100 --duration 45 --out bench-results/01-parity-load-elixir.json`,
+        },
+        {
+          id: "02-cliff-shapes-ts",
+          target: "ts",
+          cmd: `npm run bench:parity -- --mode cliff --axis shapes --only ts --ts-url ${tsUrl} --elixir-url ${elUrl} --steps 500,1000,2500,5000 --clients 200 --rate 25 --duration 30 --out bench-results/02-cliff-shapes-ts.json`,
+        },
+        {
+          id: "02-cliff-shapes-elixir",
+          target: "elixir",
+          cmd: `npm run bench:parity -- --mode cliff --axis shapes --only elixir --ts-url ${tsUrl} --elixir-url ${elUrl} --steps 500,1000,2500,5000 --clients 200 --rate 25 --duration 30 --out bench-results/02-cliff-shapes-elixir.json`,
+        },
+        {
+          id: "03-cliff-clients-h1-ts",
+          target: "ts",
+          cmd: `npm run bench:parity -- --mode cliff --axis clients --transport h1 --only ts --ts-url ${tsUrl} --elixir-url ${elUrl} --steps 250,500,1000,2500 --shapes 100 --rate 25 --duration 30 --out bench-results/03-cliff-clients-h1-ts.json`,
+        },
+        {
+          id: "03-cliff-clients-h1-elixir",
+          target: "elixir",
+          cmd: `npm run bench:parity -- --mode cliff --axis clients --transport h1 --only elixir --ts-url ${tsUrl} --elixir-url ${elUrl} --steps 250,500,1000,2500 --shapes 100 --rate 25 --duration 30 --out bench-results/03-cliff-clients-h1-elixir.json`,
+        },
+        {
+          id: "04-cliff-clients-sse-ts",
+          target: "ts",
+          cmd: `npm run bench:parity -- --mode cliff --axis clients --transport sse --only ts --ts-url ${tsUrl} --elixir-url ${elUrl} --steps 250,500,1000,2500 --shapes 100 --rate 25 --duration 30 --out bench-results/04-cliff-clients-sse-ts.json`,
+        },
+        {
+          id: "04-cliff-clients-sse-elixir",
+          target: "elixir",
+          cmd: `npm run bench:parity -- --mode cliff --axis clients --transport sse --only elixir --ts-url ${tsUrl} --elixir-url ${elUrl} --steps 250,500,1000,2500 --shapes 100 --rate 25 --duration 30 --out bench-results/04-cliff-clients-sse-elixir.json`,
+        },
+        {
+          id: "05-where-range-ts",
+          target: "ts",
+          cmd: `npm run bench:parity -- --mode load --where-mode range --only ts --ts-url ${tsUrl} --elixir-url ${elUrl} --shapes 200 --clients 400 --rate 100 --duration 30 --out bench-results/05-where-range-ts.json`,
+        },
+        {
+          id: "05-where-range-elixir",
+          target: "elixir",
+          cmd: `npm run bench:parity -- --mode load --where-mode range --only elixir --ts-url ${tsUrl} --elixir-url ${elUrl} --shapes 200 --clients 400 --rate 100 --duration 30 --out bench-results/05-where-range-elixir.json`,
+        },
+      ];
+
+      sutStatsSummary = {};
+      for (const phase of phases) {
+        const cname = phase.target === "ts" ? "electric-ts" : "electric-elixir";
+        const slot = phase.target === "ts" ? "electric_ts_slot_parity" : "electric_slot_parity";
+        console.error(`\n[hetzner] === Phase ${phase.id} (isolated ${cname}) ===`);
+        // Stop idle container, drop old PG replication slot, start fresh clean target container
+        sshRun(sutPubIp, privKey, "docker rm -f electric-ts electric-elixir 2>/dev/null || true");
+        sshRun(
+          lgPubIp,
+          privKey,
+          `docker exec pg-bench psql -U postgres -d electric -c "SELECT pg_drop_replication_slot('${slot}') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '${slot}');" >/dev/null || true`
+        );
+        sshRun(sutPubIp, privKey, `/usr/local/bin/sut-ctl.sh start ${phase.target} --clean`);
+        sshRun(sutPubIp, privKey, `/usr/local/bin/sut-ctl.sh stats-start ${phase.target} /tmp/stats-${phase.id}.log`);
+        try {
+          const phaseOut = sshRun(lgPubIp, privKey, `set -euo pipefail; ${baseEnv}; ${phase.cmd}`);
+          console.log(`[${phase.id}]\n${phaseOut.trim()}`);
+        } catch (err) {
+          console.error(`[${phase.id}] FAILED: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const statsLine = sshRun(
+          sutPubIp,
+          privKey,
+          `/usr/local/bin/sut-ctl.sh stats-stop /tmp/stats-${phase.id}.log ${cname}`
+        ).trim();
+        sutStatsSummary[phase.id] = statsLine;
+        console.log(`[${phase.id}] SUT stats: ${statsLine}`);
+      }
+      console.log("\n## Isolated SUT Resource Telemetry (512 MiB / 1 vCPU)\n```json\n" + JSON.stringify(sutStatsSummary, null, 2) + "\n```");
+      writeFileSync(path.join(outDir, "sut-stats.json"), JSON.stringify(sutStatsSummary, null, 2));
+    } else {
+      sshRun(sutPubIp, privKey, "/usr/local/bin/sut-ctl.sh start both");
+      const out = sshRun(lgPubIp, privKey, benchmarkRunScript(plan, sutPrivIp));
+      console.log(out);
+      const containerStats = sshRun(sutPubIp, privKey, "docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}'");
+      console.log("\n## SUT Container Resource Usage (512MB / 1 vCPU cap)\n```\n" + containerStats.trim() + "\n```");
+    }
+
     spawnSync(
       "scp",
       [

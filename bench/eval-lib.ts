@@ -861,10 +861,10 @@ export class BenchFollower {
           const { done, value } = await reader.read();
           if (done) break;
           buf += decoder.decode(value, { stream: true });
-          let sepIdx: number;
-          while ((sepIdx = buf.indexOf("\n\n")) !== -1) {
-            const rawEvent = buf.slice(0, sepIdx);
-            buf = buf.slice(sepIdx + 2);
+          let sepMatch: RegExpExecArray | null;
+          while ((sepMatch = /\r?\n\r?\n/.exec(buf)) !== null) {
+            const rawEvent = buf.slice(0, sepMatch.index);
+            buf = buf.slice(sepMatch.index + sepMatch[0].length);
             const dataLines: string[] = [];
             for (const line of rawEvent.split(/\r?\n/)) {
               if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
