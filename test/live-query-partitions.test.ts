@@ -173,6 +173,28 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await admin.query(`INSERT INTO ${t("events")} VALUES (71, 'eu', 'kept')`);
     await settles(stream, sql, "a write to the detached table");
     assert.ok(!stream.rows.some((r) => String(r.id) === "70"), "the detached table's row must not appear");
+
+    // Attached again: its changes reach the parent again (its own Relation frame was seen
+    // while it stood alone, which must not stop it being looked at once more).
+    await admin.query(`ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_xx")} FOR VALUES IN ('xx')`);
+    await admin.query(`INSERT INTO ${t("events_xx")} VALUES (72, 'xx', 'back again')`);
+    await settles(stream, sql, "a write to the table attached again");
+    assert.ok(stream.rows.some((r) => String(r.id) === "72"), "the reattached table's row must appear");
+  });
+
+  it("follows deletes in a table attached later that has no full replica identity", async () => {
+    const sql = `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`;
+    const stream = await follow(sql);
+    await admin.query(`
+      CREATE TABLE ${t("events_jp")} (id int, region text, val text, PRIMARY KEY (id, region));
+      INSERT INTO ${t("events_jp")} VALUES (90, 'jp', 'shared'), (91, 'jp', 'shared');
+      ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_jp")} FOR VALUES IN ('jp');
+    `);
+    await admin.query(`INSERT INTO ${t("events_jp")} VALUES (92, 'jp', 'shared')`);
+    await settles(stream, sql, "a write to a table attached with rows");
+    await admin.query(`DELETE FROM ${t("events_jp")} WHERE id = 90`);
+    await admin.query(`UPDATE ${t("events_jp")} SET val = 'moved' WHERE id = 91`);
+    await settles(stream, sql, "a delete and an update in that table");
   });
 
   it("starts over when a partition is truncated", async () => {

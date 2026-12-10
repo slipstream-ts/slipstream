@@ -1013,10 +1013,6 @@ export class LiveQueryManager {
   private readonly hierarchyRoots = new Map<string, RelationInfo>();
   /** `"schema.table"` of a partition or child table -> the tracked tables above it. */
   private readonly rootsByChild = new Map<string, Set<string>>();
-  /** OIDs of tracked tables and every table below them. */
-  private readonly hierarchyOids = new Set<number>();
-  /** OIDs whose `Relation` frame was already checked against the tracked tables. */
-  private readonly hierarchyInspectedOids = new Set<number>();
   private readonly instanceTableEqBinding = new Map<
     string,
     Map<string, { col: string; valKey: string }>
@@ -1977,9 +1973,7 @@ export class LiveQueryManager {
 
   private rebuildHierarchyIndex(): void {
     this.rootsByChild.clear();
-    this.hierarchyOids.clear();
     for (const [rootKey, root] of this.hierarchyRoots) {
-      this.hierarchyOids.add(root.oid);
       for (const child of root.children ?? []) {
         const childKey = `${child.schema}.${child.table}`;
         if (childKey === rootKey) continue;
@@ -1989,37 +1983,41 @@ export class LiveQueryManager {
           this.rootsByChild.set(childKey, roots);
         }
         roots.add(rootKey);
-        if (child.oid !== undefined) this.hierarchyOids.add(child.oid);
       }
     }
   }
 
-  /** Whether a live query being served or loading reads the table `key`. */
+  /**
+   * Whether a live query being served or loading reads the table `key`, including as the
+   * shared right-hand side of a join whose query is still loading its own tables.
+   */
   private isTableInUse(key: string): boolean {
     return (
       (this.tableRouters.get(key)?.all.size ?? 0) > 0 ||
-      (this.inFlightWalBuffersByTable.get(key)?.size ?? 0) > 0
+      (this.inFlightWalBuffersByTable.get(key)?.size ?? 0) > 0 ||
+      (this.sharedJoinsByTable.get(key)?.size ?? 0) > 0
     );
   }
 
   /**
    * A `Relation` frame arrives before the first change of a table in each replication
    * session, and again after the table's definition changed: the first write to a
-   * partition created or attached since, or to one detached from its parent. Re-reads the
-   * tracked tables from the catalog then, so their changes go where they belong now.
-   * Tables no live query reads any more stop being tracked.
+   * partition created or attached since, or to one detached from its parent (or attached
+   * again). Re-reads the tracked tables from the catalog then, so their changes go where
+   * they belong now. Every frame counts, because a table outside any tracked tree today
+   * can be attached to one tomorrow; frames are rare (once per table per session and
+   * after DDL). Tables no live query reads any more stop being tracked.
+   *
+   * A table that joined a tracked tree since its live queries were built was never
+   * registered with them on `PublicationManager`, so it lacks `REPLICA IDENTITY FULL` and
+   * its deletes and updates can arrive without the old row. Those live queries are
+   * dropped (409, clients refetch and the new query registers it); loading ones retry.
    */
-  private async refreshHierarchiesOnRelation(rel: RelationInfo): Promise<void> {
+  private async refreshHierarchiesOnRelation(_rel: RelationInfo): Promise<void> {
     if (this.hierarchyRoots.size === 0) return;
-    if (
-      this.hierarchyInspectedOids.has(rel.oid) &&
-      !this.hierarchyOids.has(rel.oid)
-    ) {
-      return;
-    }
-    this.hierarchyInspectedOids.add(rel.oid);
     const provider = this.snapshotProvider;
     let changed = false;
+    const grown: string[] = [];
     for (const [key, root] of [...this.hierarchyRoots]) {
       if (!this.isTableInUse(key)) {
         this.hierarchyRoots.delete(key);
@@ -2035,7 +2033,6 @@ export class LiveQueryManager {
             : null;
       } catch {
         // Keep the routing we have; the next relation frame tries again.
-        this.hierarchyInspectedOids.delete(rel.oid);
         continue;
       }
       // A dropped or renamed table is the schema watcher's to report.
@@ -2046,10 +2043,26 @@ export class LiveQueryManager {
       ) {
         continue;
       }
+      const before = new Set(
+        (root.children ?? []).map((c) => `${c.schema}.${c.table}`)
+      );
+      if (
+        (fresh.children ?? []).some(
+          (c) => !before.has(`${c.schema}.${c.table}`)
+        )
+      ) {
+        grown.push(key);
+      }
       this.hierarchyRoots.set(key, fresh);
       changed = true;
     }
     if (changed) this.rebuildHierarchyIndex();
+    for (const key of grown) {
+      this.dropQueriesOnTable(
+        key,
+        `A table joined referenced table "${key}" (a new partition or child)`
+      );
+    }
   }
 
   /**
@@ -2104,21 +2117,37 @@ export class LiveQueryManager {
    */
   private invalidateTruncatedRoots(roots: Set<string>): void {
     for (const key of roots) {
-      const router = this.tableRouters.get(key);
-      if (router) {
-        for (const inst of [...router.all]) {
-          this.isolateQueryError(
-            inst,
-            new Error(`A table below referenced table "${key}" was truncated`)
-          );
-        }
+      this.dropQueriesOnTable(
+        key,
+        `A table below referenced table "${key}" was truncated`
+      );
+    }
+  }
+
+  /** Drops the live queries reading `key` (409) and makes loading ones retry (503). */
+  private dropQueriesOnTable(key: string, reason: string): void {
+    const router = this.tableRouters.get(key);
+    if (router) {
+      for (const inst of [...router.all]) {
+        this.isolateQueryError(inst, new Error(reason));
       }
-      const loading = this.inFlightWalBuffersByTable.get(key);
-      if (loading) {
-        for (const buf of [...loading]) {
-          buf.triggerOverflow(
-            `A table below referenced table "${key}" was truncated while the live query was loading`
-          );
+    }
+    const loading = this.inFlightWalBuffersByTable.get(key);
+    if (loading) {
+      for (const buf of [...loading]) {
+        buf.triggerOverflow(`${reason} while the live query was loading`);
+      }
+    }
+    const shared = this.sharedJoinsByTable.get(key);
+    if (shared) {
+      for (const entry of [...shared]) {
+        for (const handle of [...entry.refHandles]) {
+          const state = this.inFlightPhase2ByHandle.get(handle);
+          if (state && state.error === null) {
+            state.error = new SnapshotWalBufferOverflowError(
+              `${reason} while the live query was loading`
+            );
+          }
         }
       }
     }
