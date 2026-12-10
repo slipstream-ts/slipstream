@@ -29,6 +29,7 @@ import {
   coerceTextLike,
   compareSqlNumbers,
   isSqlNumber,
+  jsonElementText,
   newSumState,
   numberKeyText,
   parseIntervalInput,
@@ -48,6 +49,7 @@ import {
   SqlTimestamp,
   sqlTypeNameOf,
   sqlUnary,
+  sqlValueToJsonDocument,
   sqlValueToText,
   sumStateAdd,
   sumStateAvg,
@@ -319,6 +321,32 @@ export interface EvalContext {
 export interface TextOrderPolicy {
   /** The database's default collation: what text without a column collation is ordered by. */
   readonly databaseDefault?: PgCollationInfo;
+}
+
+/**
+ * The key two values are matched by where `=` is answered by hashing (joins, `IN (SELECT ...)`).
+ * `asFloat8` says that Postgres compares the two sides as double precision, which it does when
+ * either side is a real or a double precision: a numeric or an integer met by a float is then
+ * equal to it when its nearest double is, so 0.10000000000000001 meets 0.1 and
+ * 9007199254740993 meets 9007199254740992.
+ */
+export function equalityKey(val: unknown, asFloat8: boolean): string {
+  if (asFloat8 && isSqlNumber(val) && !(val instanceof SqlFloat)) {
+    return canonicalValueKey(castSqlScalar(val, "float8"));
+  }
+  return canonicalValueKey(val);
+}
+
+/** True for the name of a type that `=` compares as double precision (`float4`, `float8`). */
+export function isFloatTypeName(typeName: string | undefined): boolean {
+  const type = staticTypeOfName(typeName);
+  return type === "float4" || type === "float8";
+}
+
+/** True when the expression is known to be a real or a double precision. */
+export function isFloatExpr(node: Node, layout: RowLayout): boolean {
+  const type = staticTypeOf(node, layout);
+  return type === "float4" || type === "float8";
 }
 
 /**
@@ -838,6 +866,19 @@ export function castSqlValue(val: unknown, typeNameNode?: TypeName): unknown {
 const liveConstCache = new WeakMap<object, { value: unknown }>();
 
 /**
+ * The type Postgres gives an integer constant the parser kept as text (one beyond the positive
+ * int4 range, or a negated one: the parser folds the minus sign into the constant): int4 when
+ * it fits (only -2147483648 can), int8 when it fits, otherwise numeric. Undefined for a
+ * constant that is not an integer.
+ */
+function integerConstType(raw: string): "int4" | "int8" | "numeric" | undefined {
+  if (!/^-?\d+$/.test(raw)) return undefined;
+  const big = BigInt(raw);
+  if (big >= -2147483648n && big <= 2147483647n) return "int4";
+  return big >= -9223372036854775808n && big <= 9223372036854775807n ? "int8" : "numeric";
+}
+
+/**
  * The run-time value of a constant, typed as Postgres types it: an integer that fits int4 is
  * an integer, a larger one a bigint, and anything with a decimal point or an exponent (or
  * beyond bigint) a numeric. Strings stay untyped until they meet a typed value.
@@ -849,9 +890,10 @@ function decodeLiveConst(aConst: NonNullable<Extract<Node, { A_Const: unknown }>
   const fval = (aConst as { fval?: { fval?: string } }).fval;
   if (fval && typeof fval.fval === "string") {
     const raw = fval.fval;
-    if (/^\d+$/.test(raw)) {
+    const integerType = integerConstType(raw);
+    if (integerType) {
       const big = BigInt(raw);
-      value = big <= 9223372036854775807n ? big : PgNumeric.fromBigInt(big);
+      value = integerType === "int4" ? Number(big) : integerType === "int8" ? big : PgNumeric.fromBigInt(big);
     } else {
       value = PgNumeric.parse(raw);
       if (value === null) {
@@ -1483,7 +1525,7 @@ export function evalSubLinkResult(
     if (lhs === null || lhs === undefined) {
       return null;
     }
-    if (setVal.exactKeys.has(canonicalValueKey(lhs))) {
+    if (setHasEqual(setVal, lhs)) {
       return true;
     }
     return setVal.hasNullScalar ? null : false;
@@ -1509,6 +1551,40 @@ export function evalSubLinkResult(
 
   if (sawNull) return null;
   return isAll;
+}
+
+type SublinkSet = Extract<SublinkRuntimeValue, { kind: "set" }>;
+
+/** Per set of subquery values: whether it holds floats, and its keys as double precision. */
+const sublinkSetFloat8 = new WeakMap<SublinkSet, { hasFloat: boolean; hasExact: boolean; keys?: Set<string> }>();
+
+/**
+ * `lhs = ANY (the set)`, by key. A number is looked up by its own key, except where one side
+ * is a float and the other is not: Postgres then compares both as double precision, so the
+ * lookup is by the double of each.
+ */
+function setHasEqual(setVal: SublinkSet, lhs: unknown): boolean {
+  if (!isSqlNumber(lhs)) return setVal.exactKeys.has(canonicalValueKey(lhs));
+  let info = sublinkSetFloat8.get(setVal);
+  if (!info) {
+    info = { hasFloat: false, hasExact: false };
+    for (const v of setVal.distinctValues) {
+      if (v instanceof SqlFloat) info.hasFloat = true;
+      else if (isSqlNumber(v)) info.hasExact = true;
+    }
+    sublinkSetFloat8.set(setVal, info);
+  }
+  const lhsIsFloat = lhs instanceof SqlFloat;
+  if (lhsIsFloat ? !info.hasExact : !info.hasFloat) {
+    return setVal.exactKeys.has(canonicalValueKey(lhs));
+  }
+  if (!info.keys) {
+    info.keys = new Set<string>();
+    for (const v of setVal.distinctValues) {
+      if (v !== null && v !== undefined) info.keys.add(equalityKey(v, true));
+    }
+  }
+  return info.keys.has(equalityKey(lhs, true));
 }
 
 function normalizeComparisonOp(
@@ -1736,7 +1812,7 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
     if (c.isnull || c.sval !== undefined) result = "unknown";
     else if (c.fval !== undefined) {
       const raw = c.fval?.fval ?? "";
-      result = /^\d+$/.test(raw) && BigInt(raw) <= 9223372036854775807n ? "int8" : "numeric";
+      result = integerConstType(raw) ?? "numeric";
     } else if (c.boolval !== undefined) result = "other";
     else if (c.ival !== undefined) result = "int4";
   } else if ("TypeCast" in node && node.TypeCast?.typeName) {
@@ -2040,9 +2116,7 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
       ) {
         return null;
       }
-      return typeof extracted === "object"
-        ? JSON.stringify(extracted)
-        : String(extracted);
+      return jsonElementText(extracted);
     }
     case "#>":
     case "#>>": {
@@ -2081,7 +2155,7 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
       if (cur === null || cur === undefined) return null;
       if (op === "#>>") {
         if (cur === JSON_NULL) return null;
-        return typeof cur === "object" ? JSON.stringify(cur) : String(cur);
+        return jsonElementText(cur);
       }
       return cur;
     }
@@ -2154,7 +2228,7 @@ function safeJsonParse(raw: string): unknown {
 }
 
 function jsonContains(container: unknown, needle: unknown): boolean {
-  if (needle === null || typeof needle !== "object") {
+  if (needle === null || typeof needle !== "object" || isSqlNumber(needle)) {
     return canonicalValueKey(container) === canonicalValueKey(needle);
   }
   if (Array.isArray(needle)) {
@@ -2219,13 +2293,13 @@ function evalScalarFuncCall(
         if (k === null || k === undefined) {
           throw new LiveSqlValidationError("null value not allowed for object key");
         }
-        out[sqlValueToText(k)] = args[i + 1] ?? null;
+        out[sqlValueToText(k)] = sqlValueToJsonDocument(args[i + 1]);
       }
       return out;
     }
     case "json_build_array":
     case "jsonb_build_array":
-      return args.map((a) => (a === undefined ? null : a));
+      return args.map(sqlValueToJsonDocument);
     case "num_nonnulls":
       return args.filter((a) => a !== null && a !== undefined).length;
     case "num_nulls":
@@ -2410,7 +2484,7 @@ function evalScalarFuncCall(
     }
     case "to_json":
     case "to_jsonb":
-      return args[0];
+      return sqlValueToJsonDocument(args[0]);
 
     // Date/time
     case "date_part":
@@ -2617,11 +2691,13 @@ export function evaluateAggregateCall(
     case "jsonb_agg": {
       // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
       if (matchingTuples.length === 0) return null;
+      // A JSON aggregate holds each value as it sits in a JSON document.
+      const element = fnName === "array_agg" ? (v: unknown) => v ?? null : sqlValueToJsonDocument;
       if (isDistinct) {
-        return values.map((v) => v.val ?? null);
+        return values.map((v) => element(v.val));
       }
       return matchingTuples.map((t) =>
-        firstArg ? (evalSqlExpr(firstArg, t, ctx) ?? null) : null
+        firstArg ? element(evalSqlExpr(firstArg, t, ctx)) : null
       );
     }
     case "string_agg": {

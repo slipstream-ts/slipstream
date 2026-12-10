@@ -64,6 +64,9 @@ import {
 import {
   buildTupleSortComparator,
   canonicalValueKey,
+  equalityKey,
+  isFloatExpr,
+  isFloatTypeName,
   checkTextOrderForNodes,
   containsAnyNull,
   EMPTY_ARRAY_SUBLINK,
@@ -3021,6 +3024,15 @@ interface EquiJoinPair {
   readonly leftExpr: Node;
   readonly rightExpr: Node;
   readonly nullMatchesNull: boolean; // true for `IS NOT DISTINCT FROM`, false for `=`
+  /** One side is a real or a double precision: Postgres compares the pair as double precision. */
+  readonly asFloat8: boolean;
+}
+
+/** True when the expression (or the slot of a USING column) is a real or a double precision. */
+function isFloatJoinSide(expr: Node, layout: RowLayout): boolean {
+  return isDirectSlotAst(expr)
+    ? isFloatTypeName(layout.slots[expr.__directSlotIdx]?.typeName)
+    : isFloatExpr(expr, layout);
 }
 
 function combineStreamsWithJoin(
@@ -3245,6 +3257,9 @@ function combineStreamsWithJoin(
       leftExpr: makeSlotDirectAst(u.leftIdx),
       rightExpr: makeSlotDirectAst(u.rightIdx),
       nullMatchesNull: false,
+      asFloat8:
+        isFloatTypeName(left.layout.slots[u.leftIdx]?.typeName) ||
+        isFloatTypeName(right.layout.slots[u.rightIdx]?.typeName),
     }));
     residualQual = effectiveQuals ?? null;
   } else if (effectiveQuals) {
@@ -3300,7 +3315,7 @@ function combineStreamsWithJoin(
         // SQL `NULL = NULL` is UNKNOWN (never matches!) — give left and right disjoint null namespaces!
         return `${corrKey}|__NULL_${side}__`;
       }
-      key += `|${canonicalValueKey(val)}`;
+      key += `|${equalityKey(val, pair.asFloat8)}`;
     }
     return key;
   }
@@ -3367,6 +3382,9 @@ function combineStreamsWithJoin(
           eq: equiPairs.map((p) =>
             normalizeLocalAstForSharedSig(p.rightExpr, right.layout)
           ),
+          // Keys differ when the pair is compared as double precision: such a join shares
+          // its right side only with joins that key it the same way.
+          ...(equiPairs.some((p) => p.asFloat8) ? { f8: equiPairs.map((p) => p.asFloat8) } : {}),
         });
         const sigHash = createHash("sha256")
           .update(sigPayload)
@@ -3405,7 +3423,7 @@ function combineStreamsWithJoin(
                 // In `inner` / `left` joins, a `NULL` equijoin key on the right side never matches any left row!
                 return null;
               }
-              joinKey += `|${canonicalValueKey(val)}`;
+              joinKey += `|${equalityKey(val, pair.asFloat8)}`;
             }
             return [joinKey, ["0", tuple]];
           },
@@ -3626,6 +3644,8 @@ function extractEquiJoinPairs(
             leftExpr: conj.A_Expr.lexpr,
             rightExpr: conj.A_Expr.rexpr,
             nullMatchesNull: isNotDist,
+            asFloat8:
+              isFloatJoinSide(conj.A_Expr.lexpr, leftLayout) || isFloatJoinSide(conj.A_Expr.rexpr, rightLayout),
           });
           continue;
         }
@@ -3634,6 +3654,8 @@ function extractEquiJoinPairs(
             leftExpr: conj.A_Expr.rexpr,
             rightExpr: conj.A_Expr.lexpr,
             nullMatchesNull: isNotDist,
+            asFloat8:
+              isFloatJoinSide(conj.A_Expr.rexpr, leftLayout) || isFloatJoinSide(conj.A_Expr.lexpr, rightLayout),
           });
           continue;
         }
@@ -4098,6 +4120,8 @@ function compileCorrelatedSelectOptimized(
           tableAlias: aliasName,
           name: colAliases?.[idx] ?? col.name,
           index: idx,
+          typeName: (col.dimensions ?? 0) > 0 ? `${col.typeName}[]` : col.typeName,
+          collation: col.collation,
         }));
         const outerSlotMap = new Map<string, number>();
         for (let c = 0; c < corrKeys.length; c++) {
@@ -4116,7 +4140,7 @@ function compileCorrelatedSelectOptimized(
 
         // Look for `inner.col = outer.col` equijoin pairs in top-level `WHERE` conjuncts
         const conjuncts = flattenAndConjuncts(stmt.whereClause);
-        const eqPairs: Array<{ innerIdx: number; corrPos: number }> = [];
+        const eqPairs: Array<{ innerIdx: number; corrPos: number; asFloat8: boolean }> = [];
         const remainingConjuncts: Node[] = [];
 
         for (const conj of conjuncts) {
@@ -4145,7 +4169,7 @@ function compileCorrelatedSelectOptimized(
                     [corrKey, corrTuple] as [string, TupleValues],
                   ] as KeyValue<string, [string, TupleValues]>;
                 }
-                jk += `|${canonicalValueKey(v)}`;
+                jk += `|${equalityKey(v, p.asFloat8)}`;
               }
               return [
                 jk,
@@ -4162,7 +4186,7 @@ function compileCorrelatedSelectOptimized(
                 if (v === null || v === undefined) {
                   return ["__NULL_TBL__", t] as KeyValue<string, TupleValues>;
                 }
-                jk += `|${canonicalValueKey(v)}`;
+                jk += `|${equalityKey(v, p.asFloat8)}`;
               }
               return [jk, t] as KeyValue<string, TupleValues>;
             })
@@ -4571,7 +4595,7 @@ function matchSimpleInnerOuterEquality(
   conj: Node,
   candLayout: RowLayout,
   corrKeys: readonly string[]
-): { innerIdx: number; corrPos: number } | null {
+): { innerIdx: number; corrPos: number; asFloat8: boolean } | null {
   if (
     !("A_Expr" in conj) ||
     !conj.A_Expr ||
@@ -4587,13 +4611,18 @@ function matchSimpleInnerOuterEquality(
   const rCol = resolveSingleColumnRef(conj.A_Expr.rexpr, candLayout);
   if (!lCol || !rCol) return null;
 
+  // One side a real or a double precision: Postgres compares the pair as double precision.
+  const asFloat8 =
+    (lCol.kind === "local" || lCol.kind === "outer") &&
+    (rCol.kind === "local" || rCol.kind === "outer") &&
+    (isFloatTypeName(lCol.typeName) || isFloatTypeName(rCol.typeName));
   if (lCol.kind === "local" && rCol.kind === "outer") {
     const corrPos = corrKeys.indexOf(rCol.key);
-    if (corrPos !== -1) return { innerIdx: lCol.index, corrPos };
+    if (corrPos !== -1) return { innerIdx: lCol.index, corrPos, asFloat8 };
   }
   if (rCol.kind === "local" && lCol.kind === "outer") {
     const corrPos = corrKeys.indexOf(lCol.key);
-    if (corrPos !== -1) return { innerIdx: rCol.index, corrPos };
+    if (corrPos !== -1) return { innerIdx: rCol.index, corrPos, asFloat8 };
   }
   return null;
 }

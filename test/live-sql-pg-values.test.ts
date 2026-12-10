@@ -66,6 +66,14 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     ["12.7::numeric(10,0)", () => V.castSqlScalar(N("12.7"), "numeric", [10, 0]), "13:numeric"],
     ["123.456::numeric(5,2)", () => V.castSqlScalar(N("123.456"), "numeric", [5, 2]), "123.46:numeric"],
     ["1.005::numeric(10,2)", () => V.castSqlScalar(N("1.005"), "numeric", [10, 2]), "1.01:numeric"],
+    ["1e-400::numeric::float8", () => V.castSqlScalar(N("1e-400"), "float8"), `ERR "0.${"0".repeat(75)}..." is out of range for type double precision`],
+    ["1e-320::numeric::float8", () => V.castSqlScalar(N("1e-320"), "float8"), "1e-320:double precision"],
+    ["0.012::numeric(2,3)", () => V.castSqlScalar(N("0.012"), "numeric", [2, 3]), "0.012:numeric"],
+    [
+      "0.0995::numeric(2,3)",
+      () => V.castSqlScalar(N("0.0995"), "numeric", [2, 3]),
+      "ERR numeric field overflow: a field with precision 2, scale 3 must round to an absolute value less than 10^-1",
+    ],
     ["true::text", () => V.castSqlScalar(true, "text"), "true:text"],
     ["'abc'::varchar(2)", () => V.castSqlScalar("abc", "varchar", [2]), "ab:text"],
     // Rounding functions.
@@ -175,6 +183,32 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
       [1.5, "12345678901234567890.123", 0.1, 5, "4611686018427387904", "NaN"]
     );
   });
+
+  it("a value inside a JSON document is written as jsonb writes it", () => {
+    const doc = {
+      n: N("1.50"),
+      big: 2n ** 62n,
+      f: new V.SqlFloat(1e21),
+      nan: new V.SqlFloat(NaN),
+      ts: TS("2024-03-10 14:30:00.5"),
+      tz: TZ("2024-03-10 01:30:00-05"),
+      d: D("2024-01-31"),
+      iv: IV("1 day 2 hours"),
+      list: [N("0.10"), null, true, "x"],
+    };
+    const inDocument = V.sqlValueToJsonDocument(Object.values(doc)) as unknown[];
+    assert.equal(
+      V.jsonElementText(Object.fromEntries(Object.keys(doc).map((k, i) => [k, inDocument[i]]))),
+      '{"n": 1.50, "big": 4611686018427387904, "f": 1000000000000000000000, "nan": "NaN", ' +
+        '"ts": "2024-03-10T14:30:00.5", "tz": "2024-03-10T06:30:00+00:00", "d": "2024-01-31", "iv": "P1DT2H", ' +
+        '"list": [0.10, null, true, "x"]}'
+    );
+    // What ->> gives for one element: the digits, not a quoted or internal form.
+    assert.deepEqual(
+      [N("1.50"), 2n ** 62n, new V.SqlFloat(1e21), true, "x"].map((v) => V.jsonElementText(V.sqlValueToJsonDocument(v))),
+      ["1.50", "4611686018427387904", "1000000000000000000000", "true", "x"]
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -275,21 +309,22 @@ const CREATE_TABLE = `
   CREATE TABLE t (
     id int PRIMARY KEY,
     a numeric, p numeric, i int, j int, big bigint, f float8, r real,
-    s text, c text COLLATE "C", d date, ts timestamp, tz timestamptz, iv interval, flag bool, n int
+    s text, c text COLLATE "C", d date, ts timestamp, tz timestamptz, iv interval, flag bool, n int,
+    g float8
   )`;
 const INITIAL_ROWS = `
   INSERT INTO t VALUES
-    (1, 0.1,   12345678901.12345678,    7,     2, 9007199254740993,     0.5,   0.1,  'apple',      'apple',      '2024-01-31', '2024-03-10 14:30:00',      '2024-03-10 01:30:00-05',        '1 day 02:00:00',   true,  NULL),
-    (2, 1.005, 99999999999999999999.99, -7,    2, 4611686018427387903,  2.5,   2.5,  'Banana',     'Banana',     '2024-02-29', '2024-02-29 23:59:59.5',    '2024-11-03 01:30:00-04',        '1 mon',            false, 5),
-    (3, 2.675, 0.000000000000000001,    30000, 1, -4611686018427387904, -2.5,  -1.5, 'cherry pie', 'cherry pie', '2023-12-31', '1999-12-31 23:59:59.999999', '1999-12-31 23:59:59.999999+00', '-3 days',          NULL,  0),
-    (4, -2.5,  123456789012345678,      0,     3, 1,                    0.25,  3.25, '',           '',           '2024-03-31', '2024-03-31 10:00:00',      '2024-06-15 12:00:00+00',        '36:00:00',         true,  -3),
-    (5, 3.50,  -0.00000001,             1,     3, 2,                    1e300, 1e10, '日本 go',     '日本 go',     '0001-01-01', '2024-01-01 00:00:00',      '2038-01-19 03:14:08+00',        '1 year 2 mons',    false, 10),
-    (6, NULL,  NULL,                    NULL,  1, NULL,                 NULL,  NULL, NULL,         NULL,         NULL,         NULL,                       NULL,                            NULL,               NULL,  NULL)`;
+    (1, 0.1,   12345678901.12345678,    7,     2, 9007199254740993,     0.5,   0.1,  'apple',      'apple',      '2024-01-31', '2024-03-10 14:30:00',      '2024-03-10 01:30:00-05',        '1 day 02:00:00',   true,  NULL, NULL),
+    (2, 1.005, 99999999999999999999.99, -7,    2, 4611686018427387903,  2.5,   2.5,  'Banana',     'Banana',     '2024-02-29', '2024-02-29 23:59:59.5',    '2024-11-03 01:30:00-04',        '1 mon',            false, 5, 0.1),
+    (3, 2.675, 0.000000000000000001,    30000, 1, -4611686018427387904, -2.5,  -1.5, 'cherry pie', 'cherry pie', '2023-12-31', '1999-12-31 23:59:59.999999', '1999-12-31 23:59:59.999999+00', '-3 days',          NULL,  0, 9007199254740992),
+    (4, -2.5,  123456789012345678,      0,     3, 1,                    0.25,  3.25, '',           '',           '2024-03-31', '2024-03-31 10:00:00',      '2024-06-15 12:00:00+00',        '36:00:00',         true,  -3, NULL),
+    (5, 3.50,  -0.00000001,             1,     3, 2,                    1e300, 1e10, '日本 go',     '日本 go',     '0001-01-01', '2024-01-01 00:00:00',      '2038-01-19 03:14:08+00',        '1 year 2 mons',    false, 10, -2.5),
+    (6, NULL,  NULL,                    NULL,  1, NULL,                 NULL,  NULL, NULL,         NULL,         NULL,         NULL,                       NULL,                            NULL,               NULL,  NULL, NULL)`;
 const CHANGES = `
   BEGIN;
   INSERT INTO t VALUES
-    (7, 0.005, 12345678901.12345679, 100, 2, 3, 123456.75, 0.75, 'apple ', 'apple ', '2024-12-25', '2024-12-25 08:00:00', '2024-01-01 00:00:00+00', '00:00:00.5', true, 1),
-    (8, 1e-20, 1e25,                 -1,  7, -9007199254740993, -0.125, 16777216, 'Zebra', 'Zebra', '2025-01-01', '2025-01-01 00:00:00.000001', '2025-01-01 00:00:00+09', '-1 mon +1 day', false, 2);
+    (7, 0.005, 12345678901.12345679, 100, 2, 3, 123456.75, 0.75, 'apple ', 'apple ', '2024-12-25', '2024-12-25 08:00:00', '2024-01-01 00:00:00+00', '00:00:00.5', true, 1, 0.2),
+    (8, 1e-20, 1e25,                 -1,  7, -9007199254740993, -0.125, 16777216, 'Zebra', 'Zebra', '2025-01-01', '2025-01-01 00:00:00.000001', '2025-01-01 00:00:00+09', '-1 mon +1 day', false, 2, 1e300);
   UPDATE t SET a = 0.2, i = 8, f = 0.75, d = '2024-02-28', iv = '2 days', c = 'apricot' WHERE id = 1;
   UPDATE t SET p = -1.50, big = 9007199254740992, ts = '2024-03-01 00:00:00', n = NULL WHERE id = 2;
   DELETE FROM t WHERE id = 4;
@@ -370,6 +405,36 @@ const ANSWERED: string[] = [
   "SELECT a::int AS k, count(*) AS v FROM t GROUP BY a::int",
   "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.a = y.r::numeric",
   "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.i = y.big",
+  // A number met by a float is compared as double precision: 9007199254740993 equals the
+  // double 9007199254740992, and 0.50000000000000000001 equals 0.5.
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.big = y.g",
+  "SELECT x.id, y.id AS other FROM t x LEFT JOIN t y ON y.g = x.big",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y USING (g)",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.a * 5 + 1e-20 = y.f * 2 - 0.5",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.r = y.g",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.a = y.r",
+  filter("a * 5 + 1e-20 IN (SELECT f * 2 - 0.5 FROM t)"),
+  filter("f * 2 - 0.5 IN (SELECT a * 5 + 1e-20 FROM t)"),
+  filter("big IN (SELECT g FROM t)"),
+  filter("g IN (SELECT big FROM t)"),
+  filter("a IN (SELECT g FROM t)"),
+  filter("EXISTS (SELECT 1 FROM t y WHERE y.g = t.big)"),
+  filter("EXISTS (SELECT 1 FROM t y WHERE y.big = t.g)"),
+  // A negated integer constant is an integer (int4, or int8 beyond it), not a numeric.
+  ...[
+    "-2147483649 / 2", "-2147483648 / 2", "-9223372036854775808 / 3", "-99999999999999999999 / 2",
+    "i + -2147483649", "-2147483649 & 255", "-0.10000000000000000001 + a",
+    // A scale larger than the precision: values below 0.1.
+    "0.012::numeric(2,3)", "(a / 1000)::numeric(2,3)", "(a / 1000)::numeric(3,5)",
+    // Values inside JSON keep their digits and are written as JSON writes them.
+    "jsonb_build_object('n', 1.5)->>'n'", "jsonb_build_object('n', a)->>'n'", "json_build_object('n', p)->>'n'",
+    "jsonb_build_object('b', big, 'i', i, 'n', p)::text", "jsonb_build_object('a', p, 'b', f, 'c', big, 'd', r)::text",
+    "jsonb_build_object('a', d, 'b', ts, 'c', tz, 'd', iv, 'e', flag, 'f', s)::text", "jsonb_build_array(a, f) ->> 1", "jsonb_build_array(d, ts, tz) ->> 2",
+    "to_jsonb(p) #>> '{}'", "to_jsonb(a)::text", "jsonb_build_object('n', a) @> jsonb_build_object('n', 3.5)",
+    "jsonb_build_object('o', jsonb_build_array(a, big)) ->> 'o'",
+  ].map(value),
+  grouped("jsonb_build_object('v', jsonb_agg(a ORDER BY id))::text"),
+  grouped("jsonb_agg(f ORDER BY id) ->> 0"),
 ];
 
 const REFUSED: Array<[string, RegExp]> = [
@@ -379,6 +444,7 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("10 / (i - 7)"), /division by zero/],
   [value("s::int"), /invalid input syntax/],
   [value("p::numeric(5,2)"), /numeric field overflow/],
+  [value("a::numeric(2,3)"), /numeric field overflow/],
   [value("f::real"), /out of range/],
   [value("r::int"), /out of range/],
   [value(`s COLLATE "de-DE-x-icu"`), /collat/i],

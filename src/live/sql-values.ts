@@ -704,13 +704,41 @@ function quoteRowField(text: string): string {
   return text;
 }
 
+/**
+ * A number inside a jsonb document: every digit and no exponent, as jsonb (which holds numbers
+ * as numerics) prints it. Null for NaN and the infinities, which a document holds as strings.
+ */
+function jsonNumberText(v: SqlNumber): string | null {
+  if (typeof v === "bigint") return v.toString(10);
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
+    return Number.isSafeInteger(v) ? String(v) : doubleToPlainDecimal(v);
+  }
+  if (v instanceof PgNumeric) return v.isFinite ? v.toString() : null;
+  if (!Number.isFinite(v.v)) return null;
+  // The digits Postgres prints for the float, read as a numeric: 1e+300 is a 1 and 300 zeros.
+  const text = v.toString();
+  return /[eE]/.test(text) ? (PgNumeric.parse(text)?.toString() ?? text) : text;
+}
+
+/**
+ * A date or timestamp inside a JSON document: ISO 8601, with a `T` and a full zone offset
+ * (`2024-03-10T06:30:00+00:00`).
+ */
+function jsonTemporalText(v: SqlTimestamp): string {
+  if (v.kind === "date" || v.isInfinite) return v.raw;
+  const text = v.raw.replace(" ", "T");
+  return v.kind === "timestamptz" ? text.replace(/([+-]\d{2})( BC)?$/, "$1:00$2") : text;
+}
+
 /** jsonb text output: `{"a": 1, "b": [1, 2]}`. */
 function jsonbText(v: unknown): string {
   if (v === null || v === undefined || v === JSON_NULL) return "null";
   if (Array.isArray(v)) return `[${v.map(jsonbText).join(", ")}]`;
-  if (isSqlNumber(v) || v instanceof SqlTimestamp || v instanceof SqlInterval) {
-    return JSON.stringify(sqlValueToJson(v));
-  }
+  if (isSqlNumber(v)) return jsonNumberText(v) ?? JSON.stringify(sqlValueToText(v));
+  if (v instanceof SqlTimestamp) return JSON.stringify(jsonTemporalText(v));
+  if (v instanceof SqlInterval) return JSON.stringify(v.toString());
+  if (v instanceof SqlRowTuple) return jsonbText(sqlValueToJsonDocument(v));
   if (typeof v === "object") {
     const rec = v as Record<string, unknown>;
     return `{${Object.keys(rec)
@@ -718,6 +746,39 @@ function jsonbText(v: unknown): string {
       .join(", ")}}`;
   }
   return JSON.stringify(v);
+}
+
+/**
+ * A SQL value as it sits inside a JSON document (`to_jsonb`, `jsonb_build_object`, `jsonb_agg`
+ * ...): numbers stay numbers with every digit, NaN and the infinities become strings, dates
+ * and timestamps become ISO 8601 strings, intervals strings, arrays JSON arrays and a row an
+ * object with keys f1, f2 ... A SQL NULL becomes a JSON null.
+ */
+export function sqlValueToJsonDocument(v: unknown): unknown {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string" || typeof v === "boolean" || typeof v === "bigint" || v === JSON_NULL) return v;
+  if (isSqlNumber(v)) return jsonNumberText(v) === null ? sqlValueToText(v) : v;
+  if (v instanceof SqlTimestamp) return jsonTemporalText(v);
+  if (v instanceof SqlInterval) return v.toString();
+  if (v instanceof Date) return jsonTemporalText(temporalFromDate(v, "timestamptz"));
+  if (Array.isArray(v)) return v.map(sqlValueToJsonDocument);
+  if (v instanceof SqlRowTuple) {
+    const out: Record<string, unknown> = {};
+    v.elements.forEach((el, i) => {
+      out[`f${i + 1}`] = sqlValueToJsonDocument(el);
+    });
+    return out;
+  }
+  return v;
+}
+
+/** What `->>` and `#>>` return for a JSON value: a string as it is, anything else as JSON text. */
+export function jsonElementText(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (v instanceof SqlTimestamp) return jsonTemporalText(v);
+  if (v instanceof SqlInterval) return v.toString();
+  return jsonbText(v);
 }
 
 /**
@@ -1589,7 +1650,9 @@ function castToNumeric(val: unknown, typmods: readonly number[]): PgNumeric {
   if (!n.isFinite) fail("numeric field overflow");
   const rounded = n.round(scale);
   const digits = rounded.abs().toString().replace(".", "").replace(/^0+/, "");
-  const integerDigits = Math.max(0, digits.length - Math.max(rounded.scale, 0));
+  // Digits before the decimal point; negative for a value below 0.1 (0.012 has -1), so that
+  // numeric(2,3), whose values stay below 10^-1, takes 0.012.
+  const integerDigits = digits.length - Math.max(rounded.scale, 0);
   if (rounded.sign !== 0 && integerDigits > precision - scale) {
     fail(
       `numeric field overflow: a field with precision ${precision}, scale ${scale} must round to an absolute value less than 10^${precision - scale}`
@@ -1615,11 +1678,16 @@ function castToFloat(val: unknown, single: boolean): SqlFloat {
   if (!Number.isFinite(d) && !(val instanceof PgNumeric && !val.isFinite)) {
     fail(`"${clip(sqlValueToText(val))}" is out of range for type double precision`);
   }
+  // A numeric too small for any double is refused too, not read as zero.
+  if (d === 0 && val instanceof PgNumeric && val.sign !== 0) {
+    fail(`"${clip(sqlValueToText(val))}" is out of range for type double precision`);
+  }
   if (!single) return new SqlFloat(d);
   const f = roundToFloat4(d, () =>
     typeof val === "number" ? null : floatTextParts(sqlValueToText(val).replace(/^-/, ""))
   );
   if (!Number.isFinite(f) && Number.isFinite(d)) fail("value out of range: overflow");
+  if (f === 0 && d !== 0) fail(`"${clip(sqlValueToText(val))}" is out of range for type real`);
   return new SqlFloat(f, true);
 }
 

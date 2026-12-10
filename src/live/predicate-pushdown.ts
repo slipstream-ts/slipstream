@@ -1588,8 +1588,10 @@ function deparsePushableSqlExpr(
   if ("A_Const" in node && node.A_Const) {
     // A decimal constant goes to Postgres as written: a double would lose its digits.
     const rawDecimal = (node.A_Const as { fval?: { fval?: string } }).fval?.fval;
-    if (typeof rawDecimal === "string" && /^[0-9.]+(?:[eE][+-]?[0-9]+)?$/.test(rawDecimal)) {
-      return rawDecimal;
+    if (typeof rawDecimal === "string" && /^-?[0-9.]+(?:[eE][+-]?[0-9]+)?$/.test(rawDecimal)) {
+      // In brackets when negative, so that a cast or operator written after it applies to the
+      // negative constant, as it did in the query.
+      return rawDecimal.startsWith("-") ? `(${rawDecimal})` : rawDecimal;
     }
     const val = decodeAConst(node.A_Const);
     if (val === null || val === undefined) return "NULL";
