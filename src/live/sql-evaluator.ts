@@ -30,10 +30,13 @@ import {
   castTemporal,
   coerceTextLike,
   compareSqlNumbers,
+  isJsonContainer,
   isSqlNumber,
+  jsonElementText,
   newSumState,
   numberKeyText,
   parseIntervalInput,
+  parseJsonDocument,
   parseTemporalInput,
   PgNumeric,
   sqlAbs,
@@ -50,10 +53,13 @@ import {
   SqlTimestamp,
   sqlTypeNameOf,
   sqlUnary,
+  sqlValueToJsonDocument,
   sqlValueToText,
   sumStateAdd,
   sumStateAvg,
   sumStateSum,
+  TEMPORAL_NEG_INFINITY,
+  TEMPORAL_POS_INFINITY,
   temporalFromPgText,
   toDouble,
   type SqlTemporalKind,
@@ -329,6 +335,32 @@ export interface TextOrderPolicy {
 }
 
 /**
+ * The key two values are matched by where `=` is answered by hashing (joins, `IN (SELECT ...)`).
+ * `asFloat8` says that Postgres compares the two sides as double precision, which it does when
+ * either side is a real or a double precision: a numeric or an integer met by a float is then
+ * equal to it when its nearest double is, so 0.10000000000000001 meets 0.1 and
+ * 9007199254740993 meets 9007199254740992.
+ */
+export function equalityKey(val: unknown, asFloat8: boolean): string {
+  if (asFloat8 && isSqlNumber(val) && !(val instanceof SqlFloat)) {
+    return canonicalValueKey(castSqlScalar(val, "float8"));
+  }
+  return canonicalValueKey(val);
+}
+
+/** True for the name of a type that `=` compares as double precision (`float4`, `float8`). */
+export function isFloatTypeName(typeName: string | undefined): boolean {
+  const type = staticTypeOfName(typeName);
+  return type === "float4" || type === "float8";
+}
+
+/** True when the expression is known to be a real or a double precision. */
+export function isFloatExpr(node: Node, layout: RowLayout): boolean {
+  const type = staticTypeOf(node, layout);
+  return type === "float4" || type === "float8";
+}
+
+/**
  * Produces a canonical, type-tagged string key for SQL equality (`=`) and `IS NOT DISTINCT FROM`
  * hashing so `1` (`number`) and `1n` (`bigint`) hash identically while `"1"` (`string`), `true`,
  * and `null` stay distinct.
@@ -492,8 +524,8 @@ export function sqlCompareNonNull(a: unknown, b: unknown): number {
   return compareCodePoints(sqlValueToText(a), sqlValueToText(b));
 }
 
-const MIN_PG_TIMESTAMP_MICROS = -(1n << 62n);
-const MAX_PG_TIMESTAMP_MICROS = (1n << 62n) - 1n;
+const MIN_PG_TIMESTAMP_MICROS = TEMPORAL_NEG_INFINITY;
+const MAX_PG_TIMESTAMP_MICROS = TEMPORAL_POS_INFINITY;
 
 const PG_TIMESTAMP_RE =
   /^\s*(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?))?)?\s*$/i;
@@ -845,6 +877,19 @@ export function castSqlValue(val: unknown, typeNameNode?: TypeName): unknown {
 const liveConstCache = new WeakMap<object, { value: unknown }>();
 
 /**
+ * The type Postgres gives an integer constant the parser kept as text (one beyond the positive
+ * int4 range, or a negated one: the parser folds the minus sign into the constant): int4 when
+ * it fits (only -2147483648 can), int8 when it fits, otherwise numeric. Undefined for a
+ * constant that is not an integer.
+ */
+function integerConstType(raw: string): "int4" | "int8" | "numeric" | undefined {
+  if (!/^-?\d+$/.test(raw)) return undefined;
+  const big = BigInt(raw);
+  if (big >= -2147483648n && big <= 2147483647n) return "int4";
+  return big >= -9223372036854775808n && big <= 9223372036854775807n ? "int8" : "numeric";
+}
+
+/**
  * The run-time value of a constant, typed as Postgres types it: an integer that fits int4 is
  * an integer, a larger one a bigint, and anything with a decimal point or an exponent (or
  * beyond bigint) a numeric. Strings stay untyped until they meet a typed value.
@@ -856,9 +901,10 @@ function decodeLiveConst(aConst: NonNullable<Extract<Node, { A_Const: unknown }>
   const fval = (aConst as { fval?: { fval?: string } }).fval;
   if (fval && typeof fval.fval === "string") {
     const raw = fval.fval;
-    if (/^\d+$/.test(raw)) {
+    const integerType = integerConstType(raw);
+    if (integerType) {
       const big = BigInt(raw);
-      value = big <= 9223372036854775807n ? big : PgNumeric.fromBigInt(big);
+      value = integerType === "int4" ? Number(big) : integerType === "int8" ? big : PgNumeric.fromBigInt(big);
     } else {
       value = PgNumeric.parse(raw);
       if (value === null) {
@@ -1129,7 +1175,23 @@ export function evalSqlExpr(
   }
 
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
-    return (node.A_ArrayExpr.elements ?? []).map((e) => evalSqlExpr(e, tuple, ctx));
+    const elementNodes = node.A_ArrayExpr.elements ?? [];
+    const elements = elementNodes.map((e) => evalSqlExpr(e, tuple, ctx));
+    // The elements of an array have one type: `ARRAY[1, 0.5]` is a numeric array.
+    let type = staticCommonType(elementNodes, ctx.layout);
+    if (type === undefined) {
+      // Not known before the row is read: the widest number among the values, if all are numbers.
+      type = "unknown";
+      for (const el of elements) {
+        if (el === null || el === undefined) continue;
+        const t = runtimeStaticType(el);
+        if (!isSqlNumber(el)) return elements;
+        if (type === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[type]!) type = t;
+      }
+    }
+    return isNumberStaticType(type) || isTemporalStaticType(type)
+      ? elements.map((el) => widenToStaticType(el, type))
+      : elements;
   }
 
   if ("A_Indirection" in node && node.A_Indirection) {
@@ -1158,7 +1220,7 @@ export function evalSqlExpr(
         }
       } else if ("String" in ind) {
         const field = extractPgString(ind);
-        if (field !== null && typeof cur === "object" && cur !== null) {
+        if (field !== null && isJsonContainer(cur)) {
           cur = (cur as Record<string, unknown>)[field] ?? null;
         } else {
           cur = null;
@@ -1176,7 +1238,7 @@ export function evalSqlExpr(
     const args = (node.NullIf as { args?: Node[] }).args ?? [];
     const a = evalSqlExpr(args[0], tuple, ctx);
     const b = evalSqlExpr(args[1], tuple, ctx);
-    return sqlCompareTriBool("=", a, b) === true ? null : a;
+    return sqlCompareTriBool("=", a, b) === true ? null : nullifResult(a, b, args[0], args[1], ctx.layout);
   }
 
   if ("SubLink" in node && node.SubLink) {
@@ -1209,8 +1271,12 @@ function describeNodeKind(node: Node): string {
 // collation that Postgres would use is known and is not one of those, the query is refused.
 
 type CollationDerivation =
-  /** An explicit COLLATE with a code-point collation (or "default"), by its lowercase name. */
-  | { kind: "explicit"; name?: string }
+  /**
+   * An explicit COLLATE, by its lowercase name: a code-point collation, or `COLLATE "default"`
+   * (`databaseDefault`), which names the database's collation whatever the collation of the
+   * column it is put on.
+   */
+  | { kind: "explicit"; name?: string; databaseDefault?: boolean }
   /** A type whose text form does not order like its values (an enum, inet, ...). */
   | { kind: "refused"; typeName: string }
   /** A text column with this collation. */
@@ -1235,7 +1301,10 @@ function combineDerivations(parts: readonly CollationDerivation[]): CollationDer
     const rank = DERIVATION_PRIORITY.indexOf(part.kind);
     const bestRank = DERIVATION_PRIORITY.indexOf(best.kind);
     if (rank < bestRank) best = part;
-    else if (part.kind === "implicit" && best.kind === "implicit") {
+    else if (part.kind === "explicit" && best.kind === "explicit" && part.databaseDefault) {
+      // Two different explicit collations are an error in Postgres; keep the one that may refuse.
+      best = part;
+    } else if (part.kind === "implicit" && best.kind === "implicit") {
       // A column of another collation wins over one of the database default, as in Postgres.
       if (best.collation.databaseDefault && !part.collation.databaseDefault) best = part;
       else if (part.collation.databaseDefault && !best.collation.databaseDefault) continue;
@@ -1345,7 +1414,8 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
   if (cached && cached.layout === layout) return cached.result;
   let result: CollationDerivation;
   if ("CollateClause" in node && node.CollateClause) {
-    result = { kind: "explicit", name: collationName(node.CollateClause).toLowerCase() };
+    const name = collationName(node.CollateClause).toLowerCase();
+    result = name === "default" ? { kind: "explicit", name, databaseDefault: true } : { kind: "explicit", name };
   } else if (("A_Const" in node && node.A_Const) || ("ParamRef" in node && node.ParamRef)) {
     result = { kind: "none" };
   } else if ("ColumnRef" in node && node.ColumnRef) {
@@ -1510,7 +1580,7 @@ export function checkTextOrderForNodes(
   const policy = ctx.textOrder;
   if (!policy) return;
   const combined = combineDerivations(nodes.map((n) => deriveCollation(n, ctx.layout)));
-  if (combined.kind === "explicit" || combined.kind === "bytes") return;
+  if ((combined.kind === "explicit" && !combined.databaseDefault) || combined.kind === "bytes") return;
   if (combined.kind === "refused") {
     throw new LiveSqlValidationError(
       `${what} on values of type "${combined.typeName}" is not supported in live queries: electric-ts would order them as text, and Postgres does not`
@@ -1618,7 +1688,7 @@ export function evalSubLinkResult(
     if (lhs === null || lhs === undefined) {
       return null;
     }
-    if (setVal.exactKeys.has(canonicalValueKey(lhs))) {
+    if (setHasEqual(setVal, lhs)) {
       return true;
     }
     return setVal.hasNullScalar ? null : false;
@@ -1647,6 +1717,40 @@ export function evalSubLinkResult(
 
   if (sawNull) return null;
   return isAll;
+}
+
+type SublinkSet = Extract<SublinkRuntimeValue, { kind: "set" }>;
+
+/** Per set of subquery values: whether it holds floats, and its keys as double precision. */
+const sublinkSetFloat8 = new WeakMap<SublinkSet, { hasFloat: boolean; hasExact: boolean; keys?: Set<string> }>();
+
+/**
+ * `lhs = ANY (the set)`, by key. A number is looked up by its own key, except where one side
+ * is a float and the other is not: Postgres then compares both as double precision, so the
+ * lookup is by the double of each.
+ */
+function setHasEqual(setVal: SublinkSet, lhs: unknown): boolean {
+  if (!isSqlNumber(lhs)) return setVal.exactKeys.has(canonicalValueKey(lhs));
+  let info = sublinkSetFloat8.get(setVal);
+  if (!info) {
+    info = { hasFloat: false, hasExact: false };
+    for (const v of setVal.distinctValues) {
+      if (v instanceof SqlFloat) info.hasFloat = true;
+      else if (isSqlNumber(v)) info.hasExact = true;
+    }
+    sublinkSetFloat8.set(setVal, info);
+  }
+  const lhsIsFloat = lhs instanceof SqlFloat;
+  if (lhsIsFloat ? !info.hasExact : !info.hasFloat) {
+    return setVal.exactKeys.has(canonicalValueKey(lhs));
+  }
+  if (!info.keys) {
+    info.keys = new Set<string>();
+    for (const v of setVal.distinctValues) {
+      if (v !== null && v !== undefined) info.keys.add(equalityKey(v, true));
+    }
+  }
+  return info.keys.has(equalityKey(lhs, true));
 }
 
 function normalizeComparisonOp(
@@ -1739,17 +1843,23 @@ function isStaticInt2(node: Node | undefined, layout: RowLayout): boolean {
  * rows on which another branch would have been taken.
  *
  *  - a number type name;
- *  - "date" (so that `date - date` is known to be an integer);
- *  - "other": known, and not a number (text, boolean, timestamp, interval, array ...);
+ *  - "date" (so that `date - date` is known to be an integer), "timestamp" or "timestamptz":
+ *    branches of these three have the last one present in common;
+ *  - "other": known, and none of the above (text, boolean, interval, array ...);
  *  - "unknown": an untyped literal or NULL, which takes the type of what it is used with;
  *  - undefined: the engine cannot tell (parameters, derived columns, most functions).
  */
-type StaticType = "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "date" | "other" | "unknown";
+type StaticType =
+  | "int2" | "int4" | "int8" | "numeric" | "float4" | "float8"
+  | "date" | "timestamp" | "timestamptz"
+  | "other" | "unknown";
 
 const staticTypeCache = new WeakMap<object, { layout: RowLayout; result: StaticType | undefined }>();
 
 /** Order in which Postgres' implicit casts go: a common type is the last one present. */
 const NUMBER_TYPE_RANK: Record<string, number> = { int2: 1, int4: 2, int8: 3, numeric: 4, float4: 5, float8: 6 };
+/** The same for dates and timestamps: a date beside a timestamp is a timestamp. */
+const TEMPORAL_TYPE_RANK: Record<string, number> = { date: 1, timestamp: 2, timestamptz: 3 };
 
 const STATIC_TYPE_NAMES: Record<string, StaticType> = {
   int2: "int2",
@@ -1766,9 +1876,14 @@ const STATIC_TYPE_NAMES: Record<string, StaticType> = {
   float8: "float8",
   "double precision": "float8",
   date: "date",
+  timestamp: "timestamp",
+  "timestamp without time zone": "timestamp",
+  timestamptz: "timestamptz",
+  "timestamp with time zone": "timestamptz",
 };
 
 const isNumberStaticType = (t: StaticType | undefined): boolean => t !== undefined && t in NUMBER_TYPE_RANK;
+const isTemporalStaticType = (t: StaticType | undefined): boolean => t !== undefined && t in TEMPORAL_TYPE_RANK;
 
 function staticTypeOfName(name: string | undefined): StaticType | undefined {
   if (!name) return undefined;
@@ -1780,10 +1895,20 @@ function staticTypeOfName(name: string | undefined): StaticType | undefined {
 /** The type of an arithmetic operator's result, from the types of its operands. */
 function staticArithmeticType(op: string, l: StaticType, r: StaticType): StaticType | undefined {
   if (l === "unknown" && r === "unknown") return undefined;
+  const isStamp = (t: StaticType) => t === "timestamp" || t === "timestamptz";
+  if (isStamp(l) || isStamp(r)) {
+    // An interval (which is "other" here) added to or taken from a timestamp gives a
+    // timestamp of the same kind; the difference of two timestamps is an interval.
+    if (op === "+" && (l === "other" || r === "other")) return isStamp(l) ? l : r;
+    if (op === "-" && isStamp(l) && r === "other") return l;
+    return "other";
+  }
   if (l === "date" || r === "date") {
     if (op === "-" && l === "date" && r === "date") return "int4";
     const other = l === "date" ? r : l;
     if ((op === "+" || (op === "-" && l === "date")) && (other === "int2" || other === "int4")) return "date";
+    // A date and an interval or a time give a timestamp.
+    if ((op === "+" || (op === "-" && l === "date")) && other === "other") return "timestamp";
     return "other";
   }
   if (l === "other" || r === "other") return "other";
@@ -1805,6 +1930,8 @@ function staticCommonType(nodes: Array<Node | undefined>, layout: RowLayout): St
     if (common === "unknown") common = t;
     else if (isNumberStaticType(t) && isNumberStaticType(common)) {
       if (NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[common]!) common = t;
+    } else if (isTemporalStaticType(t) && isTemporalStaticType(common)) {
+      if (TEMPORAL_TYPE_RANK[t]! > TEMPORAL_TYPE_RANK[common]!) common = t;
     } else return undefined;
   }
   return common;
@@ -1833,10 +1960,16 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
   }
   const first = arg(0);
   switch (name) {
+    case "lag":
+    case "lead":
+      return args.length >= 3 ? staticCommonType([args[0], args[2]], layout) : first === "unknown" ? undefined : first;
+    case "nullif": {
+      const second = arg(1);
+      return first !== undefined && second !== undefined ? nullifStaticType(first, second) : undefined;
+    }
     case "abs":
     case "min":
     case "max":
-    case "nullif":
       return first === "unknown" ? undefined : first;
     case "round":
     case "trunc":
@@ -1865,7 +1998,21 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
   }
 }
 
+/**
+ * Types of nodes that are not computed where they stand: a grouped expression or an aggregate
+ * is read from the slot grouping put it in, and its operands are no longer in the layout.
+ */
+const declaredStaticTypeNames = new WeakMap<object, string>();
+
+/** Records the type of a node whose value is read from a slot (see `sublinkSlotMap`). */
+export function declareStaticTypeName(node: object, typeName: string | undefined): void {
+  if (typeName) declaredStaticTypeNames.set(node, typeName);
+  else declaredStaticTypeNames.delete(node);
+}
+
 function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
+  const declared = declaredStaticTypeNames.get(node);
+  if (declared !== undefined) return staticTypeOfName(declared);
   const cached = staticTypeCache.get(node);
   if (cached && cached.layout === layout) return cached.result;
   let result: StaticType | undefined;
@@ -1874,7 +2021,7 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
     if (c.isnull || c.sval !== undefined) result = "unknown";
     else if (c.fval !== undefined) {
       const raw = c.fval?.fval ?? "";
-      result = /^\d+$/.test(raw) && BigInt(raw) <= 9223372036854775807n ? "int8" : "numeric";
+      result = integerConstType(raw) ?? "numeric";
     } else if (c.boolval !== undefined) result = "other";
     else if (c.ival !== undefined) result = "int4";
   } else if ("TypeCast" in node && node.TypeCast?.typeName) {
@@ -1905,7 +2052,8 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
       }
     } else if (expr.kind === "AEXPR_NULLIF") {
       const l = expr.lexpr ? staticTypeOf(expr.lexpr, layout) : undefined;
-      result = l === "unknown" ? undefined : l;
+      const r = expr.rexpr ? staticTypeOf(expr.rexpr, layout) : undefined;
+      result = l !== undefined && r !== undefined ? nullifStaticType(l, r) : undefined;
     } else {
       // IN, BETWEEN, LIKE, IS DISTINCT FROM ... are conditions.
       result = "other";
@@ -1931,32 +2079,184 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
 }
 
 /**
+ * The type name of a computed output column, when the engine can tell it is a number or a
+ * date: a derived table (`FROM (SELECT i + 0 AS x ...) q`) then hands its columns on with
+ * the types Postgres gives them, as a table does.
+ */
+export function staticNumberTypeName(node: Node, layout: RowLayout): string | undefined {
+  const type = staticTypeOf(node, layout);
+  return isNumberStaticType(type) || type === "date" ? type : undefined;
+}
+
+/**
  * Converts the value a COALESCE, CASE, GREATEST or LEAST picked to the number type its
  * branches have in common: `coalesce(i, 0.5)` is a numeric on every row, so `/ 2` after it
  * divides as numerics also where `i` was taken.
  */
 function toBranchType(val: unknown, node: Node, layout: RowLayout): unknown {
+  return widenToStaticType(val, staticTypeOf(node, layout));
+}
+
+/** The number type a value has at run time ("unknown" for a string, which may be untyped). */
+function runtimeStaticType(val: unknown): StaticType {
+  if (typeof val === "string") return "unknown";
+  if (typeof val === "number") return Number.isInteger(val) ? "int4" : "float8";
+  if (typeof val === "bigint") return "int8";
+  if (val instanceof PgNumeric) return "numeric";
+  if (val instanceof SqlFloat) return val.single ? "float4" : "float8";
+  return "other";
+}
+
+/**
+ * Converts a number (or an untyped literal) to a number type that is wider than its own, and
+ * likewise a date to a timestamp, or a date or timestamp to a timestamp with time zone.
+ */
+function widenToStaticType(val: unknown, type: StaticType | undefined): unknown {
   if (val === null || val === undefined) return val;
-  const type = staticTypeOf(node, layout);
+  if (isTemporalStaticType(type)) {
+    if (typeof val === "string") return castSqlScalar(val, type as string);
+    if (!(val instanceof SqlTimestamp)) return val;
+    return TEMPORAL_TYPE_RANK[val.kind]! < TEMPORAL_TYPE_RANK[type as string]! ? castSqlScalar(val, type as string) : val;
+  }
   if (!isNumberStaticType(type)) return val;
   // An untyped literal is read as the common type.
   if (typeof val === "string") return castSqlScalar(val, type as string);
   if (!isSqlNumber(val)) return val;
-  const have =
-    typeof val === "number"
-      ? Number.isInteger(val)
-        ? NUMBER_TYPE_RANK.int4!
-        : NUMBER_TYPE_RANK.float8!
-      : typeof val === "bigint"
-        ? NUMBER_TYPE_RANK.int8!
-        : val instanceof PgNumeric
-          ? NUMBER_TYPE_RANK.numeric!
-          : val.single
-            ? NUMBER_TYPE_RANK.float4!
-            : NUMBER_TYPE_RANK.float8!;
   // Only ever widen: a value that is already of the common type, or wider than the engine
   // worked out, is left as it is.
+  const have = NUMBER_TYPE_RANK[runtimeStaticType(val)]!;
   return have < NUMBER_TYPE_RANK[type as string]! ? castSqlScalar(val, type as string) : val;
+}
+
+/**
+ * The type a column of a UNION, INTERSECT or EXCEPT has, from the types of the two branches:
+ * the wider of two number types (`SELECT 5 UNION ALL SELECT 0.5` is a numeric column on every
+ * row) or of two date/timestamp types, and the type of the other branch for an untyped
+ * constant (`SELECT i ... UNION ALL SELECT '5'`). Undefined when the engine cannot tell both
+ * types, or when they are not of one such family (Postgres rejects most of those).
+ */
+export function setOperationColumnType(
+  left: string | undefined,
+  leftUntyped: boolean,
+  right: string | undefined,
+  rightUntyped: boolean
+): string | undefined {
+  const l: StaticType | undefined = leftUntyped ? "unknown" : staticTypeOfName(left);
+  const r: StaticType | undefined = rightUntyped ? "unknown" : staticTypeOfName(right);
+  if (l === undefined || r === undefined) return undefined;
+  const family = (t: StaticType) => isNumberStaticType(t) || isTemporalStaticType(t);
+  if (l === "unknown") return r !== "unknown" && family(r) ? r : undefined;
+  if (r === "unknown") return family(l) ? l : undefined;
+  if (isNumberStaticType(l) && isNumberStaticType(r)) {
+    return NUMBER_TYPE_RANK[l]! >= NUMBER_TYPE_RANK[r]! ? l : r;
+  }
+  if (isTemporalStaticType(l) && isTemporalStaticType(r)) {
+    return TEMPORAL_TYPE_RANK[l]! >= TEMPORAL_TYPE_RANK[r]! ? l : r;
+  }
+  return undefined;
+}
+
+/**
+ * The common number or date/time type of the expressions in one column of a VALUES list
+ * (`VALUES (5), (0.5)` is a numeric column), by name; undefined when there is none to apply.
+ */
+export function staticCommonTypeName(nodes: Array<Node | undefined>, layout: RowLayout): string | undefined {
+  const type = staticCommonType(nodes, layout);
+  return isNumberStaticType(type) || isTemporalStaticType(type) ? type : undefined;
+}
+
+/** True when a column of type `typeName` holds other values than one of type `common`. */
+export function differsFromColumnType(typeName: string | undefined, common: string): boolean {
+  return staticTypeOfName(typeName) !== staticTypeOfName(common);
+}
+
+/** Converts a value to a wider number or date/time type by its name (see `widenToStaticType`). */
+export function widenToTypeName(val: unknown, typeName: string): unknown {
+  return widenToStaticType(val, staticTypeOfName(typeName));
+}
+
+/**
+ * The type of `NULLIF(a, b)`: that of `a` as the `=` Postgres picks for the two takes it.
+ * Integers compare with integers and floats with floats as they are, but an integer next to
+ * a numeric is compared (and returned) as a numeric, and an integer or numeric next to a
+ * float as a double precision. An untyped `a` takes the type of `b`.
+ */
+function nullifStaticType(l: StaticType, r: StaticType): StaticType {
+  if (l === "unknown") return r === "unknown" ? "other" : r;
+  if (!isNumberStaticType(l) || !isNumberStaticType(r)) return l;
+  const isFloat = (t: StaticType) => t === "float4" || t === "float8";
+  if (isFloat(l)) return l;
+  if (isFloat(r)) return "float8";
+  return r === "numeric" ? "numeric" : l;
+}
+
+/** What `NULLIF(a, b)` returns when the two are not equal: `a`, in the type it was compared as. */
+function nullifResult(
+  a: unknown,
+  b: unknown,
+  lNode: Node | undefined,
+  rNode: Node | undefined,
+  layout: RowLayout
+): unknown {
+  if (a === null || a === undefined) return a;
+  let ls = lNode ? staticTypeOf(lNode, layout) : undefined;
+  let rs = rNode ? staticTypeOf(rNode, layout) : undefined;
+  // Without a known type, the values say what they are (a NULL says nothing).
+  if (ls === undefined) ls = runtimeStaticType(a);
+  if (rs === undefined) {
+    if (b === null || b === undefined) return a;
+    rs = runtimeStaticType(b);
+  }
+  const type = nullifStaticType(ls, rs);
+  if (isNumberStaticType(type)) return widenToStaticType(a, type);
+  // An untyped literal compared with a date, a timestamp, an interval or a boolean is one.
+  if (typeof a === "string" && ls === "unknown" && b !== null && b !== undefined) return coerceTextLike(a, b);
+  return a;
+}
+
+const columnRefCache = new WeakMap<object, boolean>();
+
+/** Whether an expression reads a column (as opposed to constants and parameters only). */
+function readsColumn(node: unknown): boolean {
+  if (node === null || typeof node !== "object") return false;
+  const cached = columnRefCache.get(node);
+  if (cached !== undefined) return cached;
+  let result = false;
+  if (Array.isArray(node)) result = node.some(readsColumn);
+  else if ("ColumnRef" in node) result = true;
+  else result = Object.values(node).some(readsColumn);
+  columnRefCache.set(node, result);
+  return result;
+}
+
+const inListTypeCache = new WeakMap<
+  object,
+  { layout: RowLayout; result: { type: StaticType; constant: boolean[] } | null }
+>();
+
+/**
+ * The type the constant entries of `x IN (...)` are compared as. Postgres compares the
+ * entries that read a column one by one, but gives all the others one common type together
+ * with `x` when there are two or more of them: `0.10000000000000001 IN (0.1, 0::float8)` is
+ * true, because 0.1 is a double precision there, and so is `r IN (0.1, 2.5)` for a real `r`
+ * of 0.1, although `r = 0.1` is not. Null when the entries are compared as they are.
+ */
+function inListConstantType(
+  expr: A_Expr,
+  items: readonly Node[],
+  layout: RowLayout
+): { type: StaticType; constant: boolean[] } | null {
+  const cached = inListTypeCache.get(expr);
+  if (cached && cached.layout === layout) return cached.result;
+  let result: { type: StaticType; constant: boolean[] } | null = null;
+  const constant = items.map((item) => !readsColumn(item));
+  const constants = items.filter((_, i) => constant[i]);
+  if (constants.length > 1 && expr.lexpr && !("RowExpr" in expr.lexpr)) {
+    const type = staticCommonType([expr.lexpr, ...constants], layout);
+    if (isNumberStaticType(type)) result = { type: type!, constant };
+  }
+  inListTypeCache.set(expr, { layout, result });
+  return result;
 }
 
 function evalAExpr(
@@ -1977,7 +2277,7 @@ function evalAExpr(
   if (kind === "AEXPR_NULLIF") {
     const l = evalSqlExpr(expr.lexpr, tuple, ctx);
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
-    return sqlCompareTriBool("=", l, r) === true ? null : l;
+    return sqlCompareTriBool("=", l, r) === true ? null : nullifResult(l, r, expr.lexpr, expr.rexpr, ctx.layout);
   }
 
   if (kind === "AEXPR_IN") {
@@ -1987,9 +2287,11 @@ function evalAExpr(
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
     if (items.length === 0) return isNotIn;
 
+    const constantType = inListConstantType(expr, items, ctx.layout);
     let sawNull = false;
-    for (const item of items) {
-      const rhs = evalSqlExpr(item, tuple, ctx);
+    for (let i = 0; i < items.length; i++) {
+      let rhs = evalSqlExpr(items[i]!, tuple, ctx);
+      if (constantType !== null && constantType.constant[i]) rhs = widenToStaticType(rhs, constantType.type);
       const eq = sqlCompareTriBool("=", lhs, rhs);
       if (eq === true) return !isNotIn;
       if (eq === null) sawNull = true;
@@ -2177,7 +2479,7 @@ function evalBinaryOperator(
     case "->": {
       if (l === JSON_NULL) return null;
       const obj = typeof l === "string" ? safeJsonParse(l) : l;
-      if (obj === null || typeof obj !== "object") return null;
+      if (!isJsonContainer(obj)) return null;
       if (Array.isArray(obj)) {
         const idx = toPlainNumber(r);
         if (!Number.isInteger(idx)) return null;
@@ -2200,9 +2502,7 @@ function evalBinaryOperator(
       ) {
         return null;
       }
-      return typeof extracted === "object"
-        ? JSON.stringify(extracted)
-        : String(extracted);
+      return jsonElementText(extracted);
     }
     case "#>":
     case "#>>": {
@@ -2217,12 +2517,7 @@ function evalBinaryOperator(
         cur = JSON_NULL;
       }
       for (const seg of pathArr) {
-        if (
-          cur === null ||
-          cur === undefined ||
-          cur === JSON_NULL ||
-          typeof cur !== "object"
-        ) {
+        if (!isJsonContainer(cur)) {
           return null;
         }
         if (Array.isArray(cur)) {
@@ -2241,7 +2536,7 @@ function evalBinaryOperator(
       if (cur === null || cur === undefined) return null;
       if (op === "#>>") {
         if (cur === JSON_NULL) return null;
-        return typeof cur === "object" ? JSON.stringify(cur) : String(cur);
+        return jsonElementText(cur);
       }
       return cur;
     }
@@ -2267,7 +2562,7 @@ function evalBinaryOperator(
     case "?": {
       const obj = typeof l === "string" ? safeJsonParse(l) : l;
       if (Array.isArray(obj)) return obj.includes(String(r));
-      if (obj && typeof obj === "object") {
+      if (isJsonContainer(obj)) {
         return Object.prototype.hasOwnProperty.call(obj, String(r));
       }
       return false;
@@ -2279,14 +2574,14 @@ function evalBinaryOperator(
 
 function safeJsonParse(raw: string): unknown {
   try {
-    return JSON.parse(raw);
+    return parseJsonDocument(raw);
   } catch {
     return null;
   }
 }
 
 function jsonContains(container: unknown, needle: unknown): boolean {
-  if (needle === null || typeof needle !== "object") {
+  if (!isJsonContainer(needle)) {
     return canonicalValueKey(container) === canonicalValueKey(needle);
   }
   if (Array.isArray(needle)) {
@@ -2295,7 +2590,7 @@ function jsonContains(container: unknown, needle: unknown): boolean {
       container.some((cElem) => jsonContains(cElem, nElem))
     );
   }
-  if (!container || typeof container !== "object" || Array.isArray(container)) {
+  if (!isJsonContainer(container) || Array.isArray(container)) {
     return false;
   }
   const cRec = container as Record<string, unknown>;
@@ -2305,6 +2600,47 @@ function jsonContains(container: unknown, needle: unknown): boolean {
     if (!jsonContains(cRec[k], v)) return false;
   }
   return true;
+}
+
+const UNTYPED_ARGUMENT_MATH_FUNCTIONS = new Set([
+  "abs", "ceil", "ceiling", "floor", "sign", "round", "trunc", "sqrt", "cbrt", "ln", "exp", "log", "log10",
+  "power", "pow",
+]);
+
+/** An untyped string literal or a parameter: Postgres picks its type from where it is used. */
+function isUntypedArgument(node: Node | undefined): boolean {
+  if (!node) return false;
+  if ("ParamRef" in node && node.ParamRef) return true;
+  return "A_Const" in node && !!node.A_Const && (node.A_Const as { sval?: unknown }).sval !== undefined;
+}
+
+/**
+ * Gives untyped arguments of a math function the type Postgres resolves them to. Where a
+ * function exists for both double precision and numeric, Postgres takes an untyped argument
+ * as double precision, its preferred number type: `sqrt('4')`, `abs('-3')` and `round('2.5')`
+ * (which is 2, rounding half to even) are float8. `round(v, n)` exists for numeric only, and
+ * `trunc('2.5')` is ambiguous in Postgres too.
+ */
+function resolveUntypedMathArguments(fnName: string, rawArgs: readonly Node[], args: unknown[]): void {
+  const untyped = (i: number) => typeof args[i] === "string" && isUntypedArgument(rawArgs[i]);
+  if (fnName === "power" || fnName === "pow") {
+    // Next to a typed argument, an untyped one is a numeric beside a numeric and a double
+    // precision beside anything else (`sqlArith` does that for `^`).
+    if (untyped(0) && untyped(1)) {
+      args[0] = castSqlScalar(args[0], "float8");
+      args[1] = castSqlScalar(args[1], "float8");
+    }
+    return;
+  }
+  if (!untyped(0)) return;
+  if (args.length >= 2) {
+    if (fnName === "round" || fnName === "trunc") args[0] = castSqlScalar(args[0], "numeric");
+    return;
+  }
+  if (fnName === "trunc") {
+    throw new LiveSqlValidationError("function trunc(unknown) is not unique; cast the argument to a type");
+  }
+  args[0] = castSqlScalar(args[0], "float8");
 }
 
 function evalScalarFuncCall(
@@ -2325,10 +2661,11 @@ function evalScalarFuncCall(
   if (fnName === "nullif") {
     const a = evalSqlExpr(rawArgs[0], tuple, ctx);
     const b = evalSqlExpr(rawArgs[1], tuple, ctx);
-    return sqlCompareTriBool("=", a, b) === true ? null : a;
+    return sqlCompareTriBool("=", a, b) === true ? null : nullifResult(a, b, rawArgs[0], rawArgs[1], ctx.layout);
   }
 
   const args = rawArgs.map((a) => evalSqlExpr(a, tuple, ctx));
+  if (UNTYPED_ARGUMENT_MATH_FUNCTIONS.has(fnName)) resolveUntypedMathArguments(fnName, rawArgs, args);
 
   // Non-strict functions (handle NULL args themselves)
   switch (fnName) {
@@ -2351,17 +2688,47 @@ function evalScalarFuncCall(
         if (k === null || k === undefined) {
           throw new LiveSqlValidationError("null value not allowed for object key");
         }
-        out[sqlValueToText(k)] = args[i + 1] ?? null;
+        out[sqlValueToText(k)] = sqlValueToJsonDocument(args[i + 1]);
       }
       return out;
     }
     case "json_build_array":
     case "jsonb_build_array":
-      return args.map((a) => (a === undefined ? null : a));
+      return args.map(sqlValueToJsonDocument);
     case "num_nonnulls":
       return args.filter((a) => a !== null && a !== undefined).length;
     case "num_nulls":
       return args.filter((a) => a === null || a === undefined).length;
+    case "array_position": {
+      if (!Array.isArray(args[0])) return null;
+      const elements = args[0] as unknown[];
+      if (elements.some((el) => Array.isArray(el))) {
+        throw new LiveSqlValidationError("searching for elements in multidimensional arrays is not supported");
+      }
+      let from = 0;
+      if (args.length >= 3) {
+        if (args[2] === null || args[2] === undefined) {
+          throw new LiveSqlValidationError("initial position must not be null");
+        }
+        from = Math.max(0, Math.trunc(toPlainNumber(args[2])) - 1);
+      }
+      // Not strict: a NULL searched for finds a NULL element.
+      // The array and the value searched for are "anycompatible": Postgres converts both to
+      // their common type before it compares, so a numeric array searched for a float8 is
+      // compared as float8 (and 0.10000000000000001 is found by 0.1::float8).
+      let common: StaticType | undefined;
+      for (const v of [...elements, args[1]]) {
+        if (!isSqlNumber(v)) continue;
+        const t = runtimeStaticType(v);
+        if (common === undefined || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[common]!) common = t;
+      }
+      const keyOf = (v: unknown) => canonicalValueKey(common === undefined ? v : widenToStaticType(v, common));
+      const key = keyOf(args[1]);
+      for (let i = from; i < elements.length; i++) {
+        if (keyOf(elements[i]) === key) return i + 1;
+      }
+      return null;
+    }
   }
 
   // Strict functions: if any argument is NULL, return NULL
@@ -2542,15 +2909,9 @@ function evalScalarFuncCall(
       if (dim !== 1) return null;
       return args[0].length === 0 ? null : args[0].length;
     }
-    case "array_position": {
-      if (!Array.isArray(args[0])) return null;
-      const key = canonicalValueKey(args[1]);
-      const idx = args[0].findIndex((el) => canonicalValueKey(el) === key);
-      return idx === -1 ? null : idx + 1;
-    }
     case "to_json":
     case "to_jsonb":
-      return args[0];
+      return sqlValueToJsonDocument(args[0]);
 
     // Date/time
     case "date_part":
@@ -2757,11 +3118,13 @@ export function evaluateAggregateCall(
     case "jsonb_agg": {
       // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
       if (matchingTuples.length === 0) return null;
+      // A JSON aggregate holds each value as it sits in a JSON document.
+      const element = fnName === "array_agg" ? (v: unknown) => v ?? null : sqlValueToJsonDocument;
       if (isDistinct) {
-        return values.map((v) => v.val ?? null);
+        return values.map((v) => element(v.val));
       }
       return matchingTuples.map((t) =>
-        firstArg ? (evalSqlExpr(firstArg, t, ctx) ?? null) : null
+        firstArg ? element(evalSqlExpr(firstArg, t, ctx)) : null
       );
     }
     case "string_agg": {
@@ -2941,6 +3304,21 @@ export function evaluateWindowCallForPartition(
               ? evalSqlExpr(args[2], orderedTuples[i]!, ctx)
               : null;
         }
+      }
+      // The value and the default have one type: `lag(i, 1, 0.5)` is a numeric on every row.
+      if (args.length >= 3) {
+        let type = staticCommonType([args[0], args[2]], ctx.layout);
+        if (type === undefined) {
+          // Not known before the rows are read: the widest number among the results.
+          type = "unknown";
+          for (const v of out) {
+            if (v === null || v === undefined) continue;
+            if (!isSqlNumber(v)) return out;
+            const t = runtimeStaticType(v);
+            if (type === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[type]!) type = t;
+          }
+        }
+        if (isNumberStaticType(type) || isTemporalStaticType(type)) return out.map((v) => widenToStaticType(v, type));
       }
       return out;
     }

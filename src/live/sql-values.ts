@@ -86,9 +86,13 @@ export type SqlTemporalKind = "date" | "timestamp" | "timestamptz";
 const MICROS_PER_SECOND = 1_000_000;
 const MICROS_PER_DAY_N = 86_400_000_000;
 const MICROS_PER_DAY = 86_400_000_000n;
-/** Stand-ins for `infinity` / `-infinity`, outside the range of every finite value. */
-export const TEMPORAL_POS_INFINITY = (1n << 62n) - 1n;
-export const TEMPORAL_NEG_INFINITY = -(1n << 62n);
+/**
+ * Stand-ins for `infinity` / `-infinity`, outside the range of every finite value: the last
+ * date Postgres takes (year 5874897) is about 1.9e20 microseconds from 1970, the last
+ * timestamp (year 294276) about 9.2e18. They still fit the 72-bit sort key of the store.
+ */
+export const TEMPORAL_POS_INFINITY = 1n << 70n;
+export const TEMPORAL_NEG_INFINITY = -(1n << 70n);
 
 /**
  * A `date`, `timestamp` or `timestamptz` value: microseconds since 1970-01-01 00:00 UTC (a date
@@ -355,6 +359,8 @@ function floatPower(a: number, b: number): number {
   return result;
 }
 
+const isInfinity = (v: number): boolean => v === Infinity || v === -Infinity;
+
 function floatArith(op: string, a: number, b: number, single: boolean): SqlFloat {
   let result: number;
   switch (op) {
@@ -362,24 +368,21 @@ function floatArith(op: string, a: number, b: number, single: boolean): SqlFloat
     case "-":
       result = op === "+" ? a + b : a - b;
       if (single) result = Math.fround(result);
-      if (!Number.isFinite(result) && Number.isFinite(a) && Number.isFinite(b)) {
-        fail("value out of range: overflow");
-      }
+      if (isInfinity(result) && !isInfinity(a) && !isInfinity(b)) fail("value out of range: overflow");
       break;
     case "*":
       result = a * b;
       if (single) result = Math.fround(result);
-      if (!Number.isFinite(result) && Number.isFinite(a) && Number.isFinite(b)) {
-        fail("value out of range: overflow");
-      }
+      if (isInfinity(result) && !isInfinity(a) && !isInfinity(b)) fail("value out of range: overflow");
       if (result === 0 && a !== 0 && b !== 0) fail("value out of range: underflow");
       break;
     case "/":
-      if (b === 0) fail("division by zero");
+      // NaN divided by zero is NaN, and anything divided by NaN is NaN: neither is an error.
+      if (b === 0 && !Number.isNaN(a)) fail("division by zero");
       result = a / b;
       if (single) result = Math.fround(result);
-      if (!Number.isFinite(result) && Number.isFinite(a)) fail("value out of range: overflow");
-      if (result === 0 && a !== 0 && Number.isFinite(b)) fail("value out of range: underflow");
+      if (isInfinity(result) && !isInfinity(a)) fail("value out of range: overflow");
+      if (result === 0 && a !== 0 && !isInfinity(b)) fail("value out of range: underflow");
       break;
     case "^":
       return new SqlFloat(floatPower(a, b));
@@ -437,17 +440,24 @@ function parseNumericText(text: string): PgNumeric {
 }
 
 function parseFloatText(text: string, single: boolean): SqlFloat {
+  const typeName = single ? "real" : "double precision";
   const v = parsePgFloat(text);
+  const parts = () => floatTextParts(text.trim().replace(/^[+-]/, ""));
+  const outOfRange = (): never => fail(`"${clip(text.trim())}" is out of range for type ${typeName}`);
   if (v === null) {
-    fail(
-      `invalid input syntax for type ${single ? "real" : "double precision"}: "${clip(text)}"`
-    );
+    // A number too large for a double is out of range, anything else is not a number.
+    if (parts() !== null) outOfRange();
+    fail(`invalid input syntax for type ${typeName}: "${clip(text)}"`);
   }
-  if (!single) return new SqlFloat(v);
-  const f = roundToFloat4(v, () => floatTextParts(text.trim().replace(/^[+-]/, "")));
-  if (!Number.isFinite(f) && Number.isFinite(v)) {
-    fail(`"${clip(text)}" is out of range for type real`);
+  // A number other than zero that is too small for the type is out of range too, as a number
+  // that is too large is: Postgres does not read '1e-400' as 0.
+  const underflows = (result: number) => result === 0 && (parts()?.coef ?? 0n) !== 0n;
+  if (!single) {
+    if (underflows(v)) outOfRange();
+    return new SqlFloat(v);
   }
+  const f = roundToFloat4(v, parts);
+  if ((!Number.isFinite(f) && Number.isFinite(v)) || underflows(f)) outOfRange();
   return new SqlFloat(f, true);
 }
 
@@ -487,8 +497,14 @@ export function sqlArith(op: string, l: unknown, r: unknown, int2 = false): unkn
   if (typeof l === "string" && typeof r === "string") {
     return fail(`operator is not unique: unknown ${op} unknown; cast an operand to a type`);
   }
-  if (typeof l === "string") l = coerceTextLike(l, r);
-  else if (typeof r === "string") r = coerceTextLike(r, l);
+  // `^` exists for double precision and for numeric only, so an untyped operand next to an
+  // integer or a float is a double precision, not an integer: `'2.5' ^ 2` is 6.25.
+  const asOperand = (text: string, other: unknown) =>
+    op === "^" && isSqlNumber(other) && !(other instanceof PgNumeric)
+      ? parseFloatText(text, false)
+      : coerceTextLike(text, other);
+  if (typeof l === "string") l = asOperand(l, r);
+  else if (typeof r === "string") r = asOperand(r, l);
   if (!isSqlNumber(l) || !isSqlNumber(r)) {
     return fail(`operator does not exist: ${sqlTypeNameOf(l)} ${op} ${sqlTypeNameOf(r)}`);
   }
@@ -550,12 +566,29 @@ export function sqlUnary(op: string, v: unknown): unknown {
   }
 }
 
+function isDocumentDecimal(v: SqlNumber): v is number {
+  return typeof v === "number" && !Number.isSafeInteger(v) && Number.isFinite(v);
+}
+
+/** The decimal a finite double prints as (its shortest digits), as an exact numeric. */
+function documentDecimal(v: number): PgNumeric {
+  return PgNumeric.parse(doubleToPlainDecimal(v)) ?? PgNumeric.fromFloat8(v);
+}
+
 /**
  * Orders two numbers as Postgres does: exactly, except that a comparison with a float is made
  * in float8 (so `0.1::float8 = 0.1::numeric`), where NaN equals NaN and sorts last.
  */
 export function compareSqlNumbers(x: SqlNumber, y: SqlNumber): number {
   if (typeof x === "number" && typeof y === "number") return compareFloat(x, y);
+  // A plain JS number that is no integer is a number of a JSON document (or a JSON parameter):
+  // SQL floats are always `SqlFloat`. Such a number is a numeric in Postgres, the decimal its
+  // digits spell, so next to an exact value it is compared exactly and not as a float8.
+  if (isDocumentDecimal(x)) {
+    if (typeof y === "bigint" || y instanceof PgNumeric) return documentDecimal(x).compare(toPgNumeric(y));
+  } else if (isDocumentDecimal(y)) {
+    if (typeof x === "bigint" || x instanceof PgNumeric) return toPgNumeric(x).compare(documentDecimal(y));
+  }
   const a = normNumber(x);
   const b = normNumber(y);
   const rank = Math.max(numberRank(a), numberRank(b));
@@ -704,13 +737,41 @@ function quoteRowField(text: string): string {
   return text;
 }
 
+/**
+ * A number inside a jsonb document: every digit and no exponent, as jsonb (which holds numbers
+ * as numerics) prints it. Null for NaN and the infinities, which a document holds as strings.
+ */
+function jsonNumberText(v: SqlNumber): string | null {
+  if (typeof v === "bigint") return v.toString(10);
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
+    return Number.isSafeInteger(v) ? String(v) : doubleToPlainDecimal(v);
+  }
+  if (v instanceof PgNumeric) return v.isFinite ? v.toString() : null;
+  if (!Number.isFinite(v.v)) return null;
+  // The digits Postgres prints for the float, read as a numeric: 1e+300 is a 1 and 300 zeros.
+  const text = v.toString();
+  return /[eE]/.test(text) ? (PgNumeric.parse(text)?.toString() ?? text) : text;
+}
+
+/**
+ * A date or timestamp inside a JSON document: ISO 8601, with a `T` and a full zone offset
+ * (`2024-03-10T06:30:00+00:00`).
+ */
+function jsonTemporalText(v: SqlTimestamp): string {
+  if (v.kind === "date" || v.isInfinite) return v.raw;
+  const text = v.raw.replace(" ", "T");
+  return v.kind === "timestamptz" ? text.replace(/([+-]\d{2})( BC)?$/, "$1:00$2") : text;
+}
+
 /** jsonb text output: `{"a": 1, "b": [1, 2]}`. */
 function jsonbText(v: unknown): string {
   if (v === null || v === undefined || v === JSON_NULL) return "null";
   if (Array.isArray(v)) return `[${v.map(jsonbText).join(", ")}]`;
-  if (isSqlNumber(v) || v instanceof SqlTimestamp || v instanceof SqlInterval) {
-    return JSON.stringify(sqlValueToJson(v));
-  }
+  if (isSqlNumber(v)) return jsonNumberText(v) ?? JSON.stringify(sqlValueToText(v));
+  if (v instanceof SqlTimestamp) return JSON.stringify(jsonTemporalText(v));
+  if (v instanceof SqlInterval) return JSON.stringify(v.toString());
+  if (v instanceof SqlRowTuple) return jsonbText(sqlValueToJsonDocument(v));
   if (typeof v === "object") {
     const rec = v as Record<string, unknown>;
     return `{${Object.keys(rec)
@@ -718,6 +779,92 @@ function jsonbText(v: unknown): string {
       .join(", ")}}`;
   }
   return JSON.stringify(v);
+}
+
+/** A JSON text that may hold a number a double cannot keep: 16 digits in a row, or a large exponent. */
+const JSON_WIDE_NUMBER_RE = /[\d.]{16}|\d[eE][+-]?\d{3}/;
+
+/**
+ * Parses the text of a json/jsonb value. A jsonb number is a numeric in Postgres, so
+ * `'9007199254740993'::jsonb` and `'9007199254740992'::jsonb` are different values. A number
+ * of at most 15 significant digits stays a JS number (the double gives its digits back); a
+ * longer one, or one outside the range of a double, is kept as an exact `PgNumeric`.
+ * Throws a `SyntaxError` for text that is not JSON.
+ */
+export function parseJsonDocument(text: string): unknown {
+  if (!JSON_WIDE_NUMBER_RE.test(text)) return JSON.parse(text);
+  return JSON.parse(text, function (this: unknown, _key: string, value: unknown, context?: { source?: string }) {
+    if (typeof value !== "number") return value;
+    const source = context?.source;
+    if (typeof source !== "string") return value;
+    const e = source.search(/[eE]/);
+    const mantissa = e < 0 ? source : source.slice(0, e);
+    const digits = mantissa.replace("-", "").replace(".", "").replace(/^0+/, "").replace(/0+$/, "");
+    if (digits.length <= 15 && Number.isFinite(value)) {
+      // Not below the smallest normal double either: a subnormal has fewer digits.
+      if (value === 0 ? digits.length === 0 : Math.abs(value) >= 2.2250738585072014e-308) return value;
+    }
+    const exact = PgNumeric.parse(source);
+    if (exact === null) throw new SyntaxError(`number out of range in JSON: ${clip(source)}`);
+    return exact;
+  } as (this: unknown, key: string, value: unknown) => unknown);
+}
+
+/**
+ * A SQL value as it sits inside a JSON document (`to_jsonb`, `jsonb_build_object`, `jsonb_agg`
+ * ...): numbers stay numbers with every digit, NaN and the infinities become strings, dates
+ * and timestamps become ISO 8601 strings, intervals strings, arrays JSON arrays and a row an
+ * object with keys f1, f2 ... A SQL NULL becomes a JSON null.
+ */
+export function sqlValueToJsonDocument(v: unknown): unknown {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string" || typeof v === "boolean" || typeof v === "bigint" || v === JSON_NULL) return v;
+  if (isSqlNumber(v)) {
+    if (jsonNumberText(v) === null) return sqlValueToText(v);
+    // A jsonb number is a numeric: a float goes in as the decimal its text spells (0.1 for
+    // 0.1::real), which is what a plain number stands for inside a document.
+    return v instanceof SqlFloat ? v.toJSON() : v;
+  }
+  if (v instanceof SqlTimestamp) return jsonTemporalText(v);
+  if (v instanceof SqlInterval) return v.toString();
+  if (v instanceof Date) return jsonTemporalText(temporalFromDate(v, "timestamptz"));
+  if (Array.isArray(v)) return v.map(sqlValueToJsonDocument);
+  if (v instanceof SqlRowTuple) {
+    const out: Record<string, unknown> = {};
+    v.elements.forEach((el, i) => {
+      out[`f${i + 1}`] = sqlValueToJsonDocument(el);
+    });
+    return out;
+  }
+  return v;
+}
+
+/**
+ * True for a JSON object or array. A number, a date or an interval is a scalar although the
+ * engine holds it in an object of its own: its fields are not keys of a document.
+ */
+export function isJsonContainer(v: unknown): v is Record<string, unknown> | unknown[] {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    v !== JSON_NULL &&
+    !(v instanceof PgNumeric) &&
+    !(v instanceof SqlFloat) &&
+    !(v instanceof SqlTimestamp) &&
+    !(v instanceof SqlInterval) &&
+    !(v instanceof SqlRowTuple) &&
+    !(v instanceof Date) &&
+    !(v instanceof Set)
+  );
+}
+
+/** What `->>` and `#>>` return for a JSON value: a string as it is, anything else as JSON text. */
+export function jsonElementText(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (v instanceof SqlTimestamp) return jsonTemporalText(v);
+  if (v instanceof SqlInterval) return v.toString();
+  return jsonbText(v);
 }
 
 /**
@@ -860,7 +1007,9 @@ function parseTemporalMicros(
   const day = Number(m[3]);
   if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) return null;
   let micros = BigInt(daysFromCivil(year, month, day)) * MICROS_PER_DAY;
-  if (kind === "date" || m[4] === undefined) return micros;
+  if (m[4] === undefined) return micros;
+  // The time of day and the zone offset are checked for a date as well: Postgres reads the
+  // whole constant before it drops them, so `'2024-01-01 25:00:00'::date` is an error.
   const hour = Number(m[4]);
   const minute = Number(m[5]);
   const second = m[6] === undefined ? 0 : Number(m[6]);
@@ -869,10 +1018,13 @@ function parseTemporalMicros(
     frac = Number(m[7].slice(0, 6).padEnd(6, "0"));
     if (m[7].length > 6 && m[7].charCodeAt(6) >= 53) frac += 1;
   }
-  if (minute > 59 || second > 59) return null;
-  if (hour > 23 && !(hour === 24 && minute === 0 && second === 0 && frac === 0)) return null;
+  // Postgres' time_overflows(): second 60 is read as the next minute, and the whole time may
+  // be 24:00:00 but nothing past it.
+  if (hour > 24 || minute > 59 || second > 60) return null;
   let seconds = hour * 3600 + minute * 60 + second;
-  if (kind === "timestamptz" && m[8] !== undefined && m[8] !== "Z" && m[8] !== "z") {
+  if (BigInt(seconds) * 1_000_000n + BigInt(frac) > MICROS_PER_DAY) return null;
+  let offsetSeconds = 0;
+  if (m[8] !== undefined && m[8] !== "Z" && m[8] !== "z") {
     const sign = m[8][0] === "-" ? -1 : 1;
     const digits = m[8].slice(1).replace(/:/g, "");
     const hours = digits.length <= 2 ? Number(digits) : Number(digits.slice(0, digits.length % 2 === 0 ? 2 : 1));
@@ -880,8 +1032,10 @@ function parseTemporalMicros(
     const mins = Number(digits.slice(restStart, restStart + 2) || "0");
     const secs = Number(digits.slice(restStart + 2, restStart + 4) || "0");
     if (hours > 15 || mins > 59 || secs > 59) return null;
-    seconds -= sign * (hours * 3600 + mins * 60 + secs);
+    offsetSeconds = sign * (hours * 3600 + mins * 60 + secs);
   }
+  if (kind === "date") return micros;
+  if (kind === "timestamptz") seconds -= offsetSeconds;
   micros += BigInt(seconds) * 1_000_000n + BigInt(frac);
   return micros;
 }
@@ -1585,11 +1739,16 @@ function castToNumeric(val: unknown, typmods: readonly number[]): PgNumeric {
   const precision = typmods[0]!;
   const scale = typmods[1] ?? 0;
   if (precision < 1 || precision > 1000) fail("NUMERIC precision must be between 1 and 1000");
+  // Postgres' limits. Rounding works on 10^scale as a whole number, so the scale a query gives
+  // must be checked before it is used.
+  if (scale < -1000 || scale > 1000) fail(`NUMERIC scale ${scale} must be between -1000 and 1000`);
   if (n.isNaN) return n;
   if (!n.isFinite) fail("numeric field overflow");
   const rounded = n.round(scale);
   const digits = rounded.abs().toString().replace(".", "").replace(/^0+/, "");
-  const integerDigits = Math.max(0, digits.length - Math.max(rounded.scale, 0));
+  // Digits before the decimal point; negative for a value below 0.1 (0.012 has -1), so that
+  // numeric(2,3), whose values stay below 10^-1, takes 0.012.
+  const integerDigits = digits.length - Math.max(rounded.scale, 0);
   if (rounded.sign !== 0 && integerDigits > precision - scale) {
     fail(
       `numeric field overflow: a field with precision ${precision}, scale ${scale} must round to an absolute value less than 10^${precision - scale}`
@@ -1615,11 +1774,16 @@ function castToFloat(val: unknown, single: boolean): SqlFloat {
   if (!Number.isFinite(d) && !(val instanceof PgNumeric && !val.isFinite)) {
     fail(`"${clip(sqlValueToText(val))}" is out of range for type double precision`);
   }
+  // A numeric too small for any double is refused too, not read as zero.
+  if (d === 0 && val instanceof PgNumeric && val.sign !== 0) {
+    fail(`"${clip(sqlValueToText(val))}" is out of range for type double precision`);
+  }
   if (!single) return new SqlFloat(d);
   const f = roundToFloat4(d, () =>
     typeof val === "number" ? null : floatTextParts(sqlValueToText(val).replace(/^-/, ""))
   );
   if (!Number.isFinite(f) && Number.isFinite(d)) fail("value out of range: overflow");
+  if (f === 0 && d !== 0) fail(`"${clip(sqlValueToText(val))}" is out of range for type real`);
   return new SqlFloat(f, true);
 }
 
@@ -1635,6 +1799,12 @@ function castToTemporal(val: unknown, kind: SqlTemporalKind): SqlTimestamp {
   if (val instanceof Date) return temporalFromDate(val, kind);
   if (typeof val === "string") return parseTemporalInput(val, kind);
   return fail(`cannot cast type ${sqlTypeNameOf(val)} to ${kind}`);
+}
+
+/** Postgres' limits on the length in `char(n)` and `varchar(n)`; `char(n)` pads to it. */
+function checkCharLength(type: string, limit: number): void {
+  if (limit < 1) fail(`length for type ${type} must be at least 1`);
+  if (limit > 10485760) fail(`length for type ${type} cannot exceed 10485760`);
 }
 
 function truncateChars(text: string, limit: number): string {
@@ -1682,12 +1852,14 @@ export function castSqlScalar(val: unknown, baseType: string, typmods: readonly 
       return sqlValueToText(val, true);
     case "varchar":
     case "character varying": {
+      if (typmods.length > 0) checkCharLength("varchar", typmods[0]!);
       const text = sqlValueToText(val, true);
       return typmods.length > 0 ? truncateChars(text, typmods[0]!) : text;
     }
     case "bpchar":
     case "char":
     case "character": {
+      if (typmods.length > 0) checkCharLength("char", typmods[0]!);
       const text = sqlValueToText(val, true);
       if (typmods.length === 0) return text;
       const limit = typmods[0]!;
@@ -1716,7 +1888,7 @@ export function castSqlScalar(val: unknown, baseType: string, typmods: readonly 
       if (typeof val === "string") {
         let parsed: unknown;
         try {
-          parsed = JSON.parse(val);
+          parsed = parseJsonDocument(val);
         } catch {
           return fail(`invalid input syntax for type json: "${clip(val)}"`);
         }
@@ -1888,7 +2060,7 @@ function coerceLiveScalar(raw: unknown, typeName: string): unknown {
     case "jsonb": {
       if (typeof raw === "string") {
         try {
-          const parsed: unknown = JSON.parse(raw);
+          const parsed: unknown = parseJsonDocument(raw);
           return parsed === null ? JSON_NULL : parsed;
         } catch {
           return raw;

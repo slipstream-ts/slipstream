@@ -72,7 +72,13 @@ import {
   type TableSchemaCatalog,
 } from "./sql-compiler.ts";
 import { canonicalValueKey } from "./sql-evaluator.ts";
-import { coerceLiveValue } from "./sql-values.ts";
+import {
+  coerceLiveValue,
+  PgNumeric,
+  SqlFloat,
+  SqlInterval,
+  SqlTimestamp,
+} from "./sql-values.ts";
 import {
   SqliteIvmStateStore,
   type PersistedLiveQueryIvmMeta,
@@ -172,6 +178,16 @@ export function rowMayContainToastedValues(coercedRow: RowData): boolean {
       if ((val as string).length >= 96) return true;
       continue;
     }
+    // float4/float8, date/timestamp and interval values have a fixed width in Postgres: they
+    // are never TOASTed, whatever class holds them here.
+    if (val instanceof SqlFloat || val instanceof SqlTimestamp || val instanceof SqlInterval) {
+      continue;
+    }
+    // numeric is a varlena: only a short one is certain to arrive in every change.
+    if (val instanceof PgNumeric) {
+      if (val.exactDouble() !== undefined || val.toString().length < 96) continue;
+      return true;
+    }
     return true;
   }
   return false;
@@ -187,11 +203,6 @@ const statelessJsonWireDecoder = new MessageParser({
   bool: (v) => v,
 });
 const STREAM_FLUSH_BATCH_SIZE = 2000;
-/**
- * Stored with a stateless query's state. Bump it when evaluation changes which rows a query
- * keeps (as the circuit's `v<N>:` plan signature is bumped): state from before is rebuilt.
- */
-const STATELESS_PLAN_SIGNATURE = "stateless-v2";
 export const REWRITE_STAGING_PREFIX = "__lq_rewrite__:";
 export const REWRITE_COMMIT_PREFIX = "__lq_commit__:";
 
@@ -1295,8 +1306,6 @@ export class LiveQueryInstance {
     const parsed = this.ensureParsedSelect();
 
     if (persisted.executionMode === "stateless") {
-      // Rows kept by an older evaluator may no longer match: rebuild them from a snapshot.
-      if (persisted.planSignature !== STATELESS_PLAN_SIGNATURE) return false;
       const linearPlan = tryCompileStatelessLinearQuery({
         parsed,
         params: this.params,
@@ -1304,6 +1313,9 @@ export class LiveQueryInstance {
         defaultSchema: this.defaultSchema,
       });
       if (!linearPlan) return false;
+      // Rows stored under another version of the row keys cannot be matched by the keys this
+      // build computes (a later DELETE would miss them): reconcile against a snapshot instead.
+      if (persisted.planSignature !== linearPlan.planSignature) return false;
       this.executionMode = "stateless";
       this.statelessPlan = linearPlan;
       this.circuit = null;
@@ -2170,8 +2182,8 @@ export class LiveQueryInstance {
       fences,
       ...(this.circuit
         ? { planSignature: this.circuit.planSignature }
-        : this.executionMode === "stateless"
-          ? { planSignature: STATELESS_PLAN_SIGNATURE }
+        : this.statelessPlan
+          ? { planSignature: this.statelessPlan.planSignature }
           : {}),
     });
   }

@@ -88,7 +88,19 @@ export interface StatelessLinearOutputRow {
   readonly tupleKey: string;
 }
 
+/**
+ * Version of what a stateless query stores: its row keys and the JSON of its rows. Stored with
+ * the query; state written under another version (or none) is reconciled against a fresh
+ * snapshot on restart instead of being trusted. v2: numeric, float and bigint key values are
+ * keyed by their exact decimal text (`0.1` was the key text of a double before). v3: lower(),
+ * upper(), initcap() and ILIKE follow the collation's case rules, so a filter may keep other
+ * rows than before.
+ */
+export const STATELESS_PLAN_SIGNATURE = "stateless:v3";
+
 export interface StatelessLinearPlan {
+  /** `STATELESS_PLAN_SIGNATURE` of the build that compiled the plan. */
+  readonly planSignature: string;
   readonly schema: string;
   readonly table: string;
   readonly tableKey: string;
@@ -458,6 +470,7 @@ export function tryCompileStatelessLinearQuery(options: {
   }
 
   return {
+    planSignature: STATELESS_PLAN_SIGNATURE,
     schema,
     table: relname,
     tableKey,
@@ -1588,8 +1601,10 @@ function deparsePushableSqlExpr(
   if ("A_Const" in node && node.A_Const) {
     // A decimal constant goes to Postgres as written: a double would lose its digits.
     const rawDecimal = (node.A_Const as { fval?: { fval?: string } }).fval?.fval;
-    if (typeof rawDecimal === "string" && /^[0-9.]+(?:[eE][+-]?[0-9]+)?$/.test(rawDecimal)) {
-      return rawDecimal;
+    if (typeof rawDecimal === "string" && /^-?[0-9.]+(?:[eE][+-]?[0-9]+)?$/.test(rawDecimal)) {
+      // In brackets when negative, so that a cast or operator written after it applies to the
+      // negative constant, as it did in the query.
+      return rawDecimal.startsWith("-") ? `(${rawDecimal})` : rawDecimal;
     }
     const val = decodeAConst(node.A_Const);
     if (val === null || val === undefined) return "NULL";
@@ -1675,8 +1690,17 @@ function deparsePushableSqlExpr(
     if (!tName || !SAFE_PUSHABLE_CAST_TYPES.has(tName)) return null;
     const inner = deparsePushableSqlExpr(tc.arg, queryParams, outParams);
     if (inner === null) return null;
-    const pgType = tName === "int4" ? "integer" : tName === "int8" ? "bigint" : tName === "int2" ? "smallint" : tName === "bpchar" ? "char" : tName;
-    return `(${inner})::${pgType}`;
+    // `numeric(8,0)` rounds and `varchar(3)` cuts: without its modifiers the cast is another
+    // cast, and Postgres would keep other rows than the engine does. The parser has already
+    // written `char` as `bpchar(1)`, so `bpchar` goes out under its own name.
+    const typmods: number[] = [];
+    for (const mod of tc.typeName?.typmods ?? []) {
+      const ival = "A_Const" in mod ? (mod.A_Const as { ival?: { ival?: number } } | undefined)?.ival : undefined;
+      if (!ival) return null;
+      typmods.push(ival.ival ?? 0);
+    }
+    const pgType = tName === "int4" ? "integer" : tName === "int8" ? "bigint" : tName === "int2" ? "smallint" : tName;
+    return `(${inner})::${pgType}${typmods.length > 0 ? `(${typmods.join(",")})` : ""}`;
   }
 
   if ("CoalesceExpr" in node && node.CoalesceExpr) {

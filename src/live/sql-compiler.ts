@@ -64,6 +64,15 @@ import {
 import {
   buildTupleSortComparator,
   canonicalValueKey,
+  equalityKey,
+  isFloatExpr,
+  staticNumberTypeName,
+  declareStaticTypeName,
+  differsFromColumnType,
+  isFloatTypeName,
+  setOperationColumnType,
+  staticCommonTypeName,
+  widenToTypeName,
   checkTextOrderForNodes,
   containsAnyNull,
   EMPTY_ARRAY_SUBLINK,
@@ -1325,6 +1334,7 @@ function compileSelectStmt(
       precomputedAggMap,
       precomputedWindowMap,
       combinedPrecomputedSlots,
+      current.layout,
       preGroupLayout
     );
   }
@@ -1756,8 +1766,11 @@ function inferProjectedColumnType(
         }
       }
     }
+    return undefined;
   }
-  return undefined;
+  // A computed column (`i + 0 AS x`, `sum(v) AS s`) keeps its number type, so that what reads
+  // it from a derived table or CTE types it as Postgres does.
+  return staticNumberTypeName(expr, layout);
 }
 
 // ============================================================================
@@ -2121,10 +2134,27 @@ function collectReferencedBaseTablesInStmt(
 // ============================================================================
 
 /**
- * The layout of a set operation's result: the left branch's, with each output column's
- * collation resolved across both branches as Postgres does (a column of another collation wins
- * over the database default, so `SELECT ''::text UNION ALL SELECT s` has s's collation).
+ * True when output column `index` of a plain SELECT is an untyped constant (`'5'`, `NULL`):
+ * in a set operation it takes the type of the other branch's column.
  */
+function isUntypedConstantTarget(stmt: SelectStmt | undefined, index: number): boolean {
+  if (!stmt || (stmt.op && stmt.op !== "SETOP_NONE") || stmt.valuesLists) return false;
+  const targets = stmt.targetList ?? [];
+  if (index >= targets.length) return false;
+  for (let k = 0; k <= index; k++) {
+    const t = targets[k]!;
+    const val = "ResTarget" in t ? t.ResTarget?.val : undefined;
+    if (!val) return false;
+    // A `*` stands for several columns: positions after it are not those of the list.
+    if ("ColumnRef" in val && (val.ColumnRef?.fields ?? []).some((f) => "A_Star" in f)) return false;
+    if (k < index) continue;
+    if (!("A_Const" in val) || !val.A_Const) return false;
+    const c = val.A_Const as { sval?: unknown; isnull?: boolean };
+    return c.sval !== undefined || c.isnull === true;
+  }
+  return false;
+}
+
 /** The collation Postgres resolves for two implicit inputs to one output column. */
 function commonSlotCollation(
   a: ColumnSlot["collation"],
@@ -2140,6 +2170,11 @@ function commonSlotCollation(
   return a;
 }
 
+/**
+ * The layout of a set operation's result: the left branch's, with each output column's
+ * collation resolved across both branches as Postgres does (a column of another collation wins
+ * over the database default, so `SELECT ''::text UNION ALL SELECT s` has s's collation).
+ */
 function setOperationLayout(left: RowLayout, right: RowLayout, colCount: number): RowLayout {
   let changed = false;
   const slots = left.slots.map((slot, i) => {
@@ -2183,13 +2218,58 @@ function compileSetOperation(
   const op = stmt.op;
   const isAll = Boolean(stmt.all);
 
+  // Each output column has one type in Postgres, the common type of the two branches:
+  // `SELECT 5 AS x UNION ALL SELECT 0.5` is a numeric column, so `x / 2` over it divides as
+  // numerics on the row that came from the integer branch too. Both branches are converted
+  // before they are combined (and before rows are compared for UNION/INTERSECT/EXCEPT).
+  const columnTypes: Array<string | undefined> = [];
+  const leftConvert: number[] = [];
+  const rightConvert: number[] = [];
+  for (let i = 0; i < colCount; i++) {
+    const leftType = left.layout.slots[i]?.typeName;
+    const rightType = right.layout.slots[i]?.typeName;
+    const leftUntyped = isUntypedConstantTarget(stmt.larg, i);
+    const rightUntyped = isUntypedConstantTarget(stmt.rarg, i);
+    const common = setOperationColumnType(leftType, leftUntyped, rightType, rightUntyped);
+    columnTypes.push(common);
+    if (common === undefined) continue;
+    if (leftUntyped || differsFromColumnType(leftType, common)) leftConvert.push(i);
+    if (rightUntyped || differsFromColumnType(rightType, common)) rightConvert.push(i);
+  }
+  const convertBranch = (stream: ScopedStream, indices: readonly number[]): ScopedStream => {
+    if (indices.length === 0) return stream;
+    return stream.pipe(
+      map(([corrKey, tuple]) => {
+        const out = tuple.slice();
+        for (const i of indices) out[i] = widenToTypeName(out[i], columnTypes[i]!);
+        return [corrKey, out] as KeyValue<string, TupleValues>;
+      })
+    );
+  };
+  const leftStream = convertBranch(left.stream, leftConvert);
+  const rightStream = convertBranch(right.stream, rightConvert);
+  const typedSlots: ColumnSlot[] = left.layout.slots.map((s, idx) =>
+    idx < colCount && columnTypes[idx] !== undefined && s.typeName !== columnTypes[idx]
+      ? { ...s, typeName: columnTypes[idx] }
+      : s
+  );
+  const typedLayout =
+    leftConvert.length === 0 && typedSlots.every((s, idx) => s === left.layout.slots[idx])
+      ? left.layout
+      : new RowLayout(typedSlots, { parent: left.layout.parent });
+  const typedOutputColumns: readonly CompiledColumnMeta[] = left.outputColumns.map((c, idx) =>
+    columnTypes[idx] !== undefined && c.typeName !== columnTypes[idx]
+      ? { ...c, typeName: columnTypes[idx]! }
+      : c
+  );
+
   // Fast path for `UNION ALL`: direct Z-set sum (`concat`)!
   let combinedStream: ScopedStream;
   if (op === "SETOP_UNION" && isAll) {
-    combinedStream = left.stream.pipe(concat(right.stream));
+    combinedStream = leftStream.pipe(concat(rightStream));
   } else {
     const interner = new TupleInterner<KeyValue<string, TupleValues>>();
-    const leftTagged = left.stream.pipe(
+    const leftTagged = leftStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
         const rowKey = canonicalTupleKey(proj);
@@ -2199,7 +2279,7 @@ function compileSetOperation(
         ] as KeyValue<string, [number, string, TupleValues]>;
       })
     );
-    const rightTagged = right.stream.pipe(
+    const rightTagged = rightStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
         const rowKey = canonicalTupleKey(proj);
@@ -2260,9 +2340,9 @@ function compileSetOperation(
 
   let resultRel: CompiledRelation = {
     stream: combinedStream,
-    layout: setOperationLayout(left.layout, right.layout, colCount),
+    layout: setOperationLayout(typedLayout, right.layout, colCount),
     outerSlotMap: left.outerSlotMap,
-    outputColumns: left.outputColumns,
+    outputColumns: typedOutputColumns,
   };
 
   // Top-level `ORDER BY` / `LIMIT` / `OFFSET` attached to the set operation (`(SELECT ...) UNION (SELECT ...) ORDER BY 1 LIMIT 5`)
@@ -2330,14 +2410,31 @@ function compileValuesStmt(
     outerSlotMap.set(corrKeys[c]!, colCount + c);
   }
 
+  // Evaluate each VALUES row against the domain stream `[corrKey, corrTuple]`
+  const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
+
+  // A column of a VALUES list has one type, the common type of its rows: `VALUES (5), (0.5)`
+  // is a numeric column, and `x / 2` over it divides the 5 as a numeric.
+  const columnTypes: Array<string | undefined> = colNames.map((_name, idx) =>
+    rowsNodes.every((r) => r.length === colCount)
+      ? staticCommonTypeName(rowsNodes.map((r) => r[idx]), domainEvalLayout)
+      : undefined
+  );
+
+
   // A VALUES column has the collation its rows' expressions resolve to together.
-  const valuesEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
   const slots: ColumnSlot[] = colNames.map((name, idx) => {
     const collation = projectedColumnCollation(
       rowsNodes.map((row) => row[idx]).filter((n): n is Node => n !== undefined),
-      valuesEvalLayout
+      domainEvalLayout
     );
-    return { tableAlias: `__select_${idx}__`, name, index: idx, ...(collation ? { collation } : {}) };
+    return {
+      tableAlias: `__select_${idx}__`,
+      name,
+      index: idx,
+      ...(columnTypes[idx] !== undefined ? { typeName: columnTypes[idx] } : {}),
+      ...(collation ? { collation } : {}),
+    };
   });
   for (let c = 0; c < corrKeys.length; c++) {
     slots.push({
@@ -2350,8 +2447,6 @@ function compileValuesStmt(
   }
   const layout = new RowLayout(slots, { parent: env.domain.outerLayout });
 
-  // Evaluate each VALUES row against the domain stream `[corrKey, corrTuple]`
-  const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
   const domainSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
     domainSlotMap.set(corrKeys[c]!, c);
@@ -2369,7 +2464,8 @@ function compileValuesStmt(
       map(([corrKey, corrTuple]) => {
         const out = new Array<unknown>(colCount + corrKeys.length);
         for (let i = 0; i < colCount; i++) {
-          out[i] = evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
+          const v = evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
+          out[i] = columnTypes[i] !== undefined ? widenToTypeName(v, columnTypes[i]!) : v;
         }
         for (let c = 0; c < corrKeys.length; c++) {
           out[colCount + c] = corrTuple[c];
@@ -2384,7 +2480,7 @@ function compileValuesStmt(
     stream: combined ?? env.domain.stream,
     layout,
     outerSlotMap,
-    outputColumns: colNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: colNames.map((name, idx) => ({ name, typeName: columnTypes[idx] ?? "text" })),
   };
 
   if (
@@ -3091,6 +3187,15 @@ interface EquiJoinPair {
   readonly leftExpr: Node;
   readonly rightExpr: Node;
   readonly nullMatchesNull: boolean; // true for `IS NOT DISTINCT FROM`, false for `=`
+  /** One side is a real or a double precision: Postgres compares the pair as double precision. */
+  readonly asFloat8: boolean;
+}
+
+/** True when the expression (or the slot of a USING column) is a real or a double precision. */
+function isFloatJoinSide(expr: Node, layout: RowLayout): boolean {
+  return isDirectSlotAst(expr)
+    ? isFloatTypeName(layout.slots[expr.__directSlotIdx]?.typeName)
+    : isFloatExpr(expr, layout);
 }
 
 function combineStreamsWithJoin(
@@ -3328,6 +3433,9 @@ function combineStreamsWithJoin(
       leftExpr: makeSlotDirectAst(u.leftIdx),
       rightExpr: makeSlotDirectAst(u.rightIdx),
       nullMatchesNull: false,
+      asFloat8:
+        isFloatTypeName(left.layout.slots[u.leftIdx]?.typeName) ||
+        isFloatTypeName(right.layout.slots[u.rightIdx]?.typeName),
     }));
     residualQual = effectiveQuals ?? null;
   } else if (effectiveQuals) {
@@ -3383,7 +3491,7 @@ function combineStreamsWithJoin(
         // SQL `NULL = NULL` is UNKNOWN (never matches!) — give left and right disjoint null namespaces!
         return `${corrKey}|__NULL_${side}__`;
       }
-      key += `|${canonicalValueKey(val)}`;
+      key += `|${equalityKey(val, pair.asFloat8)}`;
     }
     return key;
   }
@@ -3450,6 +3558,9 @@ function combineStreamsWithJoin(
           eq: equiPairs.map((p) =>
             normalizeLocalAstForSharedSig(p.rightExpr, right.layout)
           ),
+          // Keys differ when the pair is compared as double precision: such a join shares
+          // its right side only with joins that key it the same way.
+          ...(equiPairs.some((p) => p.asFloat8) ? { f8: equiPairs.map((p) => p.asFloat8) } : {}),
         });
         const sigHash = createHash("sha256")
           .update(sigPayload)
@@ -3488,7 +3599,7 @@ function combineStreamsWithJoin(
                 // In `inner` / `left` joins, a `NULL` equijoin key on the right side never matches any left row!
                 return null;
               }
-              joinKey += `|${canonicalValueKey(val)}`;
+              joinKey += `|${equalityKey(val, pair.asFloat8)}`;
             }
             return [joinKey, ["0", tuple]];
           },
@@ -3709,6 +3820,8 @@ function extractEquiJoinPairs(
             leftExpr: conj.A_Expr.lexpr,
             rightExpr: conj.A_Expr.rexpr,
             nullMatchesNull: isNotDist,
+            asFloat8:
+              isFloatJoinSide(conj.A_Expr.lexpr, leftLayout) || isFloatJoinSide(conj.A_Expr.rexpr, rightLayout),
           });
           continue;
         }
@@ -3717,6 +3830,8 @@ function extractEquiJoinPairs(
             leftExpr: conj.A_Expr.rexpr,
             rightExpr: conj.A_Expr.lexpr,
             nullMatchesNull: isNotDist,
+            asFloat8:
+              isFloatJoinSide(conj.A_Expr.rexpr, leftLayout) || isFloatJoinSide(conj.A_Expr.lexpr, rightLayout),
           });
           continue;
         }
@@ -4203,7 +4318,7 @@ function compileCorrelatedSelectOptimized(
 
         // Look for `inner.col = outer.col` equijoin pairs in top-level `WHERE` conjuncts
         const conjuncts = flattenAndConjuncts(stmt.whereClause);
-        const eqPairs: Array<{ innerIdx: number; corrPos: number }> = [];
+        const eqPairs: Array<{ innerIdx: number; corrPos: number; asFloat8: boolean }> = [];
         const remainingConjuncts: Node[] = [];
 
         for (const conj of conjuncts) {
@@ -4232,7 +4347,7 @@ function compileCorrelatedSelectOptimized(
                     [corrKey, corrTuple] as [string, TupleValues],
                   ] as KeyValue<string, [string, TupleValues]>;
                 }
-                jk += `|${canonicalValueKey(v)}`;
+                jk += `|${equalityKey(v, p.asFloat8)}`;
               }
               return [
                 jk,
@@ -4249,7 +4364,7 @@ function compileCorrelatedSelectOptimized(
                 if (v === null || v === undefined) {
                   return ["__NULL_TBL__", t] as KeyValue<string, TupleValues>;
                 }
-                jk += `|${canonicalValueKey(v)}`;
+                jk += `|${equalityKey(v, p.asFloat8)}`;
               }
               return [jk, t] as KeyValue<string, TupleValues>;
             })
@@ -4474,6 +4589,7 @@ function finishPostWhereSelectPipeline(
       precomputedAggMap,
       precomputedWindowMap,
       combinedPrecomputedSlots,
+      current.layout,
       preGroupLayout
     );
   }
@@ -4664,7 +4780,7 @@ function matchSimpleInnerOuterEquality(
   conj: Node,
   candLayout: RowLayout,
   corrKeys: readonly string[]
-): { innerIdx: number; corrPos: number } | null {
+): { innerIdx: number; corrPos: number; asFloat8: boolean } | null {
   if (
     !("A_Expr" in conj) ||
     !conj.A_Expr ||
@@ -4680,13 +4796,18 @@ function matchSimpleInnerOuterEquality(
   const rCol = resolveSingleColumnRef(conj.A_Expr.rexpr, candLayout);
   if (!lCol || !rCol) return null;
 
+  // One side a real or a double precision: Postgres compares the pair as double precision.
+  const asFloat8 =
+    (lCol.kind === "local" || lCol.kind === "outer") &&
+    (rCol.kind === "local" || rCol.kind === "outer") &&
+    (isFloatTypeName(lCol.typeName) || isFloatTypeName(rCol.typeName));
   if (lCol.kind === "local" && rCol.kind === "outer") {
     const corrPos = corrKeys.indexOf(rCol.key);
-    if (corrPos !== -1) return { innerIdx: lCol.index, corrPos };
+    if (corrPos !== -1) return { innerIdx: lCol.index, corrPos, asFloat8 };
   }
   if (rCol.kind === "local" && lCol.kind === "outer") {
     const corrPos = corrKeys.indexOf(lCol.key);
-    if (corrPos !== -1) return { innerIdx: rCol.index, corrPos };
+    if (corrPos !== -1) return { innerIdx: rCol.index, corrPos, asFloat8 };
   }
   return null;
 }
@@ -5344,12 +5465,14 @@ function compileGroupByAndAggregates(
     aggKeyToSlot.set(astStructuralKey(ge), g);
     // If `ge` is a `ColumnRef`, preserve its `(tableAlias, colName)` so `SELECT a.i` and `SELECT i` both work!
     const colInfo = extractColumnSlotIdentity(ge, preGroupRel.layout);
+    // A grouped value keeps the type and collation it had before grouping.
+    const groupTarget = { name: colInfo.name ?? "", expr: ge };
     postSlots.push({
       tableAlias: colInfo.tableAlias,
       name: colInfo.name ?? `__group_${g}`,
       index: g,
-      // A grouped column keeps its type and collation (text ordering and case mapping).
-      ...groupedColumnTypeInfo(ge, preGroupRel.layout),
+      typeName: inferProjectedColumnType(groupTarget, preGroupRel.layout),
+      collation: inferProjectedColumnCollation(groupTarget, preGroupRel.layout),
     });
   }
 
@@ -5360,6 +5483,7 @@ function compileGroupByAndAggregates(
       tableAlias: "",
       name: `__agg_${a}`,
       index: slotIdx,
+      typeName: staticNumberTypeName({ FuncCall: aggCalls[a]! } as Node, preGroupRel.layout),
       hiddenFromStar: true,
       internal: true,
     });
@@ -5513,6 +5637,7 @@ function compileGroupByAndAggregates(
       aggKeyToSlot,
       new Map(),
       havingMap,
+      withHavingSub.rel.layout,
       preGroupRel.layout
     );
     const havingCtx: EvalContext = {
@@ -5624,6 +5749,7 @@ function compileWindowFunctions(
       precomputedAggMap,
       winKeyToSlot,
       boundNodes,
+      curRel.layout,
       preGroupLayout
     );
 
@@ -5812,14 +5938,29 @@ function bindAstKeysToNodeRefs(
   aggMap: ReadonlyMap<string, number>,
   winMap: ReadonlyMap<string, number>,
   targetMap: Map<object, number>,
+  layout: RowLayout,
   /** The layout the grouping expressions and aggregates were computed in. */
   preGroupLayout?: RowLayout
 ): void {
-  const bindGrouped = (rec: object, slot: number): void => {
-    targetMap.set(rec, slot);
-    // A grouped value keeps the collation of the expression it was computed from.
-    if (preGroupLayout) deriveCollationFrom(rec, preGroupLayout);
+  // The kinds of expression that are grouped by (`{"FuncCall":...}` for `GROUP BY upper(s)`):
+  // only a node of one of these kinds can be a grouped expression.
+  const groupedKinds = new Set<string>();
+  for (const key of aggMap.keys()) {
+    const kind = /^\{"([A-Za-z_]+)":/.exec(key)?.[1];
+    if (kind && /^[A-Z]/.test(kind)) groupedKinds.add(kind);
+  }
+  // A bound node is read from its slot, so it has the type the slot was given before grouping.
+  const bind = (node: object, slotIdx: number): void => {
+    targetMap.set(node, slotIdx);
+    const slot = layout.slots[slotIdx];
+    declareStaticTypeName(node, slot?.index === slotIdx ? slot.typeName : undefined);
   };
+  // A grouped value or an aggregate also keeps the collation of the expression it was computed from.
+  const bindGrouped = (node: object, slotIdx: number): void => {
+    bind(node, slotIdx);
+    if (preGroupLayout) deriveCollationFrom(node, preGroupLayout);
+  };
+
   function walk(n: unknown): void {
     if (!n || typeof n !== "object") return;
     if (Array.isArray(n)) {
@@ -5832,13 +5973,13 @@ function bindAstKeysToNodeRefs(
       if (sl.testexpr) walk(sl.testexpr);
       return;
     }
-    // Check if this exact AST node matches a `GROUP BY` expression, Aggregate `FuncCall`, or Window `FuncCall`!
+    // Check if this exact AST node matches an Aggregate `FuncCall` or Window `FuncCall`!
     if ("FuncCall" in rec && rec.FuncCall) {
       const fc = rec.FuncCall as FuncCall;
       const k = astStructuralKey(fc);
       const winSlot = winMap.get(k);
       if (winSlot !== undefined) {
-        targetMap.set(rec, winSlot);
+        bind(rec, winSlot);
         return;
       }
       const aggSlot = aggMap.get(k);
@@ -5848,20 +5989,16 @@ function bindAstKeysToNodeRefs(
       }
     }
 
-    // Check non-FuncCall GROUP BY expression match (e.g. `GROUP BY a.i + 1` -> `SELECT (a.i + 1) * 2`)
-    if (
-      aggMap.size > 0 &&
-      ("A_Expr" in rec ||
-        "ColumnRef" in rec ||
-        "TypeCast" in rec ||
-        "CaseExpr" in rec ||
-        "CoalesceExpr" in rec)
-    ) {
-      const exprKey = astStructuralKey(rec);
-      const grpSlot = aggMap.get(exprKey);
-      if (grpSlot !== undefined) {
-        bindGrouped(rec, grpSlot);
-        return;
+    // Check `GROUP BY` expression match (e.g. `GROUP BY a.i + 1` -> `SELECT (a.i + 1) * 2`,
+    // `GROUP BY upper(s)` -> `SELECT upper(s)`)
+    if (groupedKinds.size > 0) {
+      const kinds = Object.keys(rec);
+      if (kinds.length === 1 && groupedKinds.has(kinds[0]!)) {
+        const grpSlot = aggMap.get(astStructuralKey(rec));
+        if (grpSlot !== undefined) {
+          bindGrouped(rec, grpSlot);
+          return;
+        }
       }
     }
 
@@ -5871,25 +6008,6 @@ function bindAstKeysToNodeRefs(
   }
 
   for (const r of roots) walk(r);
-}
-
-function groupedColumnTypeInfo(
-  node: Node,
-  preLayout: RowLayout
-): Pick<ColumnSlot, "typeName" | "collation"> {
-  if (!("ColumnRef" in node && node.ColumnRef)) return {};
-  const fields = node.ColumnRef.fields ?? [];
-  const cname = extractPgString(fields[fields.length - 1]);
-  if (!cname) return {};
-  const qualifier =
-    fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
-  const res = preLayout.resolve(qualifier, cname);
-  if (res.kind !== "local") return {};
-  const slot = preLayout.slots[res.index]!;
-  return {
-    ...(slot.typeName !== undefined ? { typeName: slot.typeName } : {}),
-    ...(slot.collation !== undefined ? { collation: slot.collation } : {}),
-  };
 }
 
 function extractColumnSlotIdentity(

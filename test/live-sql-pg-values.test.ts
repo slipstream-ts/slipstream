@@ -10,12 +10,22 @@
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
+  LiveQueryManager,
   PostgresWireClient,
+  SqliteShapeLogStore,
   startElectricServer,
+  type RelationInfo,
+  type RowData,
   type RunningElectricServer,
+  type SnapshotProvider,
 } from "../src/index.ts";
+import { rowMayContainToastedValues } from "../src/live/live-query-instance.ts";
+import { hashLiveRowKeyShort, STATELESS_PLAN_SIGNATURE } from "../src/live/predicate-pushdown.ts";
 import * as V from "../src/live/sql-values.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
@@ -55,6 +65,11 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     ["10::real / 3", () => V.sqlArith("/", F4("10"), 3), "3.3333333333333335:double precision"],
     ["0.1::real + 0.2::real", () => V.sqlArith("+", F4("0.1"), F4("0.2")), "0.3:real"],
     ["mod(7.5, 2)", () => V.sqlArith("%", N("7.5"), 2), "1.5:numeric"],
+    ["1::float8 / NaN", () => V.sqlArith("/", new V.SqlFloat(1), new V.SqlFloat(NaN)), "NaN:double precision"],
+    ["NaN / 0::float8", () => V.sqlArith("/", new V.SqlFloat(NaN), new V.SqlFloat(0)), "NaN:double precision"],
+    ["1::float8 / 0", () => V.sqlArith("/", new V.SqlFloat(1), new V.SqlFloat(0)), "ERR division by zero"],
+    ["1e308::float8 * 10", () => V.sqlArith("*", new V.SqlFloat(1e308), new V.SqlFloat(10)), "ERR value out of range: overflow"],
+    ["Infinity - Infinity", () => V.sqlArith("-", new V.SqlFloat(Infinity), new V.SqlFloat(Infinity)), "NaN:double precision"],
     // Casts round the way Postgres does.
     ["0.1::real::float8", () => V.castSqlScalar(F4("0.1"), "float8"), "0.10000000149011612:double precision"],
     ["0.1::real::numeric", () => V.castSqlScalar(F4("0.1"), "numeric"), "0.1:numeric"],
@@ -66,6 +81,14 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     ["12.7::numeric(10,0)", () => V.castSqlScalar(N("12.7"), "numeric", [10, 0]), "13:numeric"],
     ["123.456::numeric(5,2)", () => V.castSqlScalar(N("123.456"), "numeric", [5, 2]), "123.46:numeric"],
     ["1.005::numeric(10,2)", () => V.castSqlScalar(N("1.005"), "numeric", [10, 2]), "1.01:numeric"],
+    ["1e-400::numeric::float8", () => V.castSqlScalar(N("1e-400"), "float8"), `ERR "0.${"0".repeat(75)}..." is out of range for type double precision`],
+    ["1e-320::numeric::float8", () => V.castSqlScalar(N("1e-320"), "float8"), "1e-320:double precision"],
+    ["0.012::numeric(2,3)", () => V.castSqlScalar(N("0.012"), "numeric", [2, 3]), "0.012:numeric"],
+    [
+      "0.0995::numeric(2,3)",
+      () => V.castSqlScalar(N("0.0995"), "numeric", [2, 3]),
+      "ERR numeric field overflow: a field with precision 2, scale 3 must round to an absolute value less than 10^-1",
+    ],
     ["true::text", () => V.castSqlScalar(true, "text"), "true:text"],
     ["'abc'::varchar(2)", () => V.castSqlScalar("abc", "varchar", [2]), "ab:text"],
     // Rounding functions.
@@ -175,6 +198,183 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
       [1.5, "12345678901234567890.123", 0.1, 5, "4611686018427387904", "NaN"]
     );
   });
+
+  it("a value inside a JSON document is written as jsonb writes it", () => {
+    const doc = {
+      n: N("1.50"),
+      big: 2n ** 62n,
+      f: new V.SqlFloat(1e21),
+      nan: new V.SqlFloat(NaN),
+      ts: TS("2024-03-10 14:30:00.5"),
+      tz: TZ("2024-03-10 01:30:00-05"),
+      d: D("2024-01-31"),
+      iv: IV("1 day 2 hours"),
+      list: [N("0.10"), null, true, "x"],
+    };
+    const inDocument = V.sqlValueToJsonDocument(Object.values(doc)) as unknown[];
+    assert.equal(
+      V.jsonElementText(Object.fromEntries(Object.keys(doc).map((k, i) => [k, inDocument[i]]))),
+      '{"n": 1.50, "big": 4611686018427387904, "f": 1000000000000000000000, "nan": "NaN", ' +
+        '"ts": "2024-03-10T14:30:00.5", "tz": "2024-03-10T06:30:00+00:00", "d": "2024-01-31", "iv": "P1DT2H", ' +
+        '"list": [0.10, null, true, "x"]}'
+    );
+    // What ->> gives for one element: the digits, not a quoted or internal form.
+    assert.deepEqual(
+      [N("1.50"), 2n ** 62n, new V.SqlFloat(1e21), true, "x"].map((v) => V.jsonElementText(V.sqlValueToJsonDocument(v))),
+      ["1.50", "4611686018427387904", "1000000000000000000000", "true", "x"]
+    );
+  });
+
+  it("a date keeps the checks of the time and zone written after it", () => {
+    for (const ok of ["2024-01-01 24:00:00", "2024-01-01 12:00:60", "2024-01-01 12:00:00+15:59", "2024-01-01T12:00:00Z"]) {
+      assert.equal(show(() => D(ok)), "2024-01-01:date", ok);
+    }
+    for (const bad of [
+      "2024-01-01 25:00:00", "2024-01-01 12:61:00", "2024-01-01 24:00:01", "2024-01-01 12:00:61",
+      "2024-01-01 24:00:00.1", "2024-01-01 12:00:00+25", "2024-01-01 12:00:00+16", "2024-01-01 12:00:00+15:60",
+    ]) {
+      assert.match(show(() => D(bad)), /^ERR /, bad);
+    }
+    // Second 60 is the next minute, and nothing goes past 24:00:00.
+    assert.equal(show(() => TS("2024-01-01 12:00:60")), "2024-01-01 12:01:00:timestamp without time zone");
+    assert.equal(show(() => TS("2024-01-01 23:59:60")), "2024-01-02 00:00:00:timestamp without time zone");
+    assert.match(show(() => TS("2024-01-01 23:59:60.5")), /^ERR /);
+    assert.match(show(() => TS("2024-01-01 12:00:00+16")), /^ERR /);
+    assert.equal(show(() => TS("2024-01-01 12:00:00+05")), "2024-01-01 12:00:00:timestamp without time zone");
+  });
+
+  it("a number in a JSON document keeps every digit and compares as a numeric", () => {
+    const wide = V.parseJsonDocument('{"a": 9007199254740993, "b": [0.1000000000000000055, 1e400], "c": 1.5, "d": "9007199254740993"}') as {
+      a: unknown; b: unknown[]; c: unknown; d: unknown;
+    };
+    assert.equal(show(() => wide.a), "9007199254740993:numeric");
+    assert.equal(show(() => wide.b[0]), "0.1000000000000000055:numeric");
+    assert.equal(V.jsonElementText(wide.b[1]).length, 401);
+    assert.equal(wide.c, 1.5);
+    assert.equal(wide.d, "9007199254740993");
+    // Short numbers stay plain numbers, whatever their notation.
+    assert.deepEqual(V.parseJsonDocument("[1, -2.50, 1e2, 123456789012345, 0.000001]"), [1, -2.5, 100, 123456789012345, 0.000001]);
+    assert.throws(() => V.parseJsonDocument("{oops"), SyntaxError);
+    // 2^53 + 1 is not 2^53, also next to the double of a shorter number.
+    assert.notEqual(V.compareSqlNumbers(9007199254740993n, wide.a as never), 1);
+    assert.equal(V.compareSqlNumbers(9007199254740993n, V.parseJsonDocument("9007199254740992") as never), 1);
+    assert.equal(V.compareSqlNumbers(N("0.1000000000000000055"), 0.1), 1);
+    assert.equal(V.compareSqlNumbers(0.1, N("0.10")), 0);
+    assert.equal(V.compareSqlNumbers(1e20, 10n ** 20n + 1n), -1);
+    // A float goes into a document as the decimal its text spells.
+    assert.equal(V.sqlValueToJsonDocument(new V.SqlFloat(0.1, true)), 0.1);
+    assert.equal(V.compareSqlNumbers(V.sqlValueToJsonDocument(new V.SqlFloat(0.1)) as never, N("0.1000000000000000055")), -1);
+  });
+
+  it("typed values of fixed width do not make a row count as possibly TOASTed", () => {
+    const compact = {
+      id: 1, f: new V.SqlFloat(0.5), r: F4("0.1"), d: D("2024-01-31"), ts: TS("2024-03-10 14:30:00"),
+      tz: TZ("2024-03-10 01:30:00-05"), iv: IV("1 day"), a: N("12345678901.12345678"), big: 2n ** 62n, flag: true, n: null,
+    };
+    assert.equal(rowMayContainToastedValues(compact), false);
+    // A numeric is a varlena: a long one can be stored out of line, like a long text.
+    assert.equal(rowMayContainToastedValues({ ...compact, a: N("1".repeat(120)) }), true);
+    assert.equal(rowMayContainToastedValues({ ...compact, s: "x".repeat(96) }), true);
+    assert.equal(rowMayContainToastedValues({ ...compact, j: { k: 1 } }), true);
+  });
+});
+
+describe("rows a simple live query stored before typed row keys", () => {
+  const itemsRel: RelationInfo = {
+    oid: 9701,
+    schema: "public",
+    table: "items",
+    replicaIdentity: "d",
+    columns: [
+      { name: "id", typeOid: 1700, typeName: "numeric", typeMod: -1, isKey: true },
+      { name: "label", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    ],
+  };
+
+  it("are matched again after an upgrade, so that a later DELETE removes them", async () => {
+    const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-stateless-keys-")), "shapes.db");
+    const rows: RowData[] = [
+      { id: "1000000000000000000000", label: "big" },
+      { id: "0.5", label: "half" },
+    ];
+    let snaps = 0;
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "items" ? itemsRel : null;
+      },
+      async queryTableSnapshot() {
+        snaps++;
+        return { relation: itemsRel, lsn: 20n, rows };
+      },
+    };
+    const sql = "SELECT id, label FROM items";
+
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+    let handle = "";
+    // The key the previous build gave the first row: its primary key was a double there.
+    const oldKey = `live/g/${hashLiveRowKeyShort("D:1e+21")}`;
+    try {
+      const { instance } = await manager1.getOrCreateQuery({ sql });
+      handle = instance.handle;
+      assert.equal(instance.getExecutionMode(), "stateless");
+      const stored = manager1.getIvmStore().getQueryState(handle)!;
+      assert.equal(stored.planSignature, STATELESS_PLAN_SIGNATURE);
+
+      const keys = [...store1.getAllRowStates(handle).keys()];
+      assert.equal(keys.length, 2);
+      assert.ok(!keys.includes(oldKey));
+      const bigKey = keys.find((k) => store1.getRowState(handle, k)!.label === "big")!;
+      // Put the store in the state the previous build left: the row under its old key, and
+      // query state without a version.
+      store1.appendBatch(
+        handle,
+        [],
+        [
+          { kind: "delete", key: bigKey },
+          { kind: "upsert", key: oldKey, row: store1.getRowState(handle, bigKey)! },
+        ],
+        store1.getShapeMeta(handle)!.latestOffset
+      );
+      manager1.getIvmStore().saveQueryState({
+        handle: stored.handle,
+        queryKey: stored.queryKey,
+        executionMode: stored.executionMode,
+        lastAppliedLsn: stored.lastAppliedLsn,
+        fences: stored.fences,
+      });
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    const snapsBeforeBoot = snaps;
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
+    try {
+      await manager2.ensureRehydrated();
+      // State of another version is compared with a fresh snapshot instead of being trusted.
+      assert.equal(snaps, snapsBeforeBoot + 1);
+      assert.equal(manager2.getIvmStore().getQueryState(handle)?.planSignature, STATELESS_PLAN_SIGNATURE);
+      const keys = [...store2.getAllRowStates(handle).keys()];
+      assert.equal(keys.length, 2);
+      assert.ok(!keys.includes(oldKey));
+
+      await manager2.applyTransaction({
+        xid: 25,
+        lsn: 25n,
+        commitTimestampUs: 1000n,
+        changes: [{ kind: "delete", relation: itemsRel, oldRow: null, keyRow: { id: "1000000000000000000000" } }],
+      });
+      assert.deepEqual(
+        [...store2.getAllRowStates(handle).values()].map((r) => r.label),
+        ["half"]
+      );
+    } finally {
+      manager2.close();
+      store2.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -275,21 +475,22 @@ const CREATE_TABLE = `
   CREATE TABLE t (
     id int PRIMARY KEY,
     a numeric, p numeric, i int, j int, big bigint, f float8, r real,
-    s text, c text COLLATE "C", d date, ts timestamp, tz timestamptz, iv interval, flag bool, n int
+    s text, c text COLLATE "C", d date, ts timestamp, tz timestamptz, iv interval, flag bool, n int,
+    g float8
   )`;
 const INITIAL_ROWS = `
   INSERT INTO t VALUES
-    (1, 0.1,   12345678901.12345678,    7,     2, 9007199254740993,     0.5,   0.1,  'apple',      'apple',      '2024-01-31', '2024-03-10 14:30:00',      '2024-03-10 01:30:00-05',        '1 day 02:00:00',   true,  NULL),
-    (2, 1.005, 99999999999999999999.99, -7,    2, 4611686018427387903,  2.5,   2.5,  'Banana',     'Banana',     '2024-02-29', '2024-02-29 23:59:59.5',    '2024-11-03 01:30:00-04',        '1 mon',            false, 5),
-    (3, 2.675, 0.000000000000000001,    30000, 1, -4611686018427387904, -2.5,  -1.5, 'cherry pie', 'cherry pie', '2023-12-31', '1999-12-31 23:59:59.999999', '1999-12-31 23:59:59.999999+00', '-3 days',          NULL,  0),
-    (4, -2.5,  123456789012345678,      0,     3, 1,                    0.25,  3.25, '',           '',           '2024-03-31', '2024-03-31 10:00:00',      '2024-06-15 12:00:00+00',        '36:00:00',         true,  -3),
-    (5, 3.50,  -0.00000001,             1,     3, 2,                    1e300, 1e10, '日本 go',     '日本 go',     '0001-01-01', '2024-01-01 00:00:00',      '2038-01-19 03:14:08+00',        '1 year 2 mons',    false, 10),
-    (6, NULL,  NULL,                    NULL,  1, NULL,                 NULL,  NULL, NULL,         NULL,         NULL,         NULL,                       NULL,                            NULL,               NULL,  NULL)`;
+    (1, 0.1,   12345678901.12345678,    7,     2, 9007199254740993,     0.5,   0.1,  'apple',      'apple',      '2024-01-31', '2024-03-10 14:30:00',      '2024-03-10 01:30:00-05',        '1 day 02:00:00',   true,  NULL, NULL),
+    (2, 1.005, 99999999999999999999.99, -7,    2, 4611686018427387903,  2.5,   2.5,  'Banana',     'Banana',     '2024-02-29', '2024-02-29 23:59:59.5',    '2024-11-03 01:30:00-04',        '1 mon',            false, 5, 0.1),
+    (3, 2.675, 0.000000000000000001,    30000, 1, -4611686018427387904, -2.5,  -1.5, 'cherry pie', 'cherry pie', '2023-12-31', '1999-12-31 23:59:59.999999', '1999-12-31 23:59:59.999999+00', '-3 days',          NULL,  0, 9007199254740992),
+    (4, -2.5,  123456789012345678,      0,     3, 1,                    0.25,  3.25, '',           '',           '2024-03-31', '2024-03-31 10:00:00',      '2024-06-15 12:00:00+00',        '36:00:00',         true,  -3, NULL),
+    (5, 3.50,  -0.00000001,             1,     3, 2,                    1e300, 1e10, '日本 go',     '日本 go',     '0001-01-01', '2024-01-01 00:00:00',      '2038-01-19 03:14:08+00',        '1 year 2 mons',    false, 10, -2.5),
+    (6, NULL,  NULL,                    NULL,  1, NULL,                 NULL,  NULL, NULL,         NULL,         NULL,         NULL,                       NULL,                            NULL,               NULL,  NULL, NULL)`;
 const CHANGES = `
   BEGIN;
   INSERT INTO t VALUES
-    (7, 0.005, 12345678901.12345679, 100, 2, 3, 123456.75, 0.75, 'apple ', 'apple ', '2024-12-25', '2024-12-25 08:00:00', '2024-01-01 00:00:00+00', '00:00:00.5', true, 1),
-    (8, 1e-20, 1e25,                 -1,  7, -9007199254740993, -0.125, 16777216, 'Zebra', 'Zebra', '2025-01-01', '2025-01-01 00:00:00.000001', '2025-01-01 00:00:00+09', '-1 mon +1 day', false, 2);
+    (7, 0.005, 12345678901.12345679, 100, 2, 3, 123456.75, 0.75, 'apple ', 'apple ', '2024-12-25', '2024-12-25 08:00:00', '2024-01-01 00:00:00+00', '00:00:00.5', true, 1, 0.2),
+    (8, 1e-20, 1e25,                 -1,  7, -9007199254740993, -0.125, 16777216, 'Zebra', 'Zebra', '2025-01-01', '2025-01-01 00:00:00.000001', '2025-01-01 00:00:00+09', '-1 mon +1 day', false, 2, 1e300);
   UPDATE t SET a = 0.2, i = 8, f = 0.75, d = '2024-02-28', iv = '2 days', c = 'apricot' WHERE id = 1;
   UPDATE t SET p = -1.50, big = 9007199254740992, ts = '2024-03-01 00:00:00', n = NULL WHERE id = 2;
   DELETE FROM t WHERE id = 4;
@@ -299,6 +500,20 @@ const value = (expr: string) => `SELECT id, ${expr} AS v FROM t`;
 const filter = (cond: string) => `SELECT id FROM t WHERE ${cond}`;
 const grouped = (expr: string) => `SELECT j, ${expr} AS v FROM t GROUP BY j`;
 const top = (order: string) => `SELECT id FROM t ORDER BY ${order}`;
+
+const DERIVED_COLUMN_CASES: string[] = [
+  "SELECT q.id, coalesce(q.x, 0.0) / 2 AS v FROM (SELECT id, i + 0 AS x FROM t) q",
+  "SELECT q.id, CASE WHEN q.x > 5 THEN 0.5 ELSE q.x END / 2 AS v FROM (SELECT id, i * 1 AS x FROM t) q",
+  "WITH q AS (SELECT id, big + 1 AS x, f * 2 AS y FROM t WHERE big < 100) SELECT id, coalesce(x, 0.5) / 2 AS v, coalesce(y, 1) / 3 AS w FROM q",
+  "SELECT q.j, coalesce(q.s, 0.5) / 2 AS v, coalesce(q.c, 0.5) / 2 AS w, greatest(q.m, 0.5) AS g FROM (SELECT j, sum(i) AS s, count(*) AS c, max(i) AS m FROM t GROUP BY j) q",
+  "SELECT q.id, coalesce(q.x, 0.5) / 2 AS v FROM (SELECT id, x + 1 AS x FROM (SELECT id, -i AS x FROM t) p) q",
+  // The type also says how `=` compares: a float against a computed integer is compared as floats.
+  "SELECT x.id, y.id AS yid FROM (SELECT id, big + 0 AS b FROM t) x JOIN t y ON x.b = y.g",
+  "SELECT x.id, y.id AS yid FROM (SELECT id, g * 1 AS gg FROM t) x JOIN t y ON x.gg = y.big",
+  // And that ordering it is not a text ordering.
+  "SELECT q.id FROM (SELECT id, i + 0 AS x FROM t) q ORDER BY q.x NULLS LAST, q.id LIMIT 3",
+  "SELECT q.j, max(q.x) AS v, min(q.y) AS w FROM (SELECT j, i + 0 AS x, f * 2 AS y FROM t) q GROUP BY q.j",
+];
 
 const ANSWERED: string[] = [
   // Exact numbers: no rounding to doubles.
@@ -370,6 +585,165 @@ const ANSWERED: string[] = [
   "SELECT a::int AS k, count(*) AS v FROM t GROUP BY a::int",
   "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.a = y.r::numeric",
   "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.i = y.big",
+  // A number met by a float is compared as double precision: 9007199254740993 equals the
+  // double 9007199254740992, and 0.50000000000000000001 equals 0.5.
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.big = y.g",
+  "SELECT x.id, y.id AS other FROM t x LEFT JOIN t y ON y.g = x.big",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y USING (g)",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.a * 5 + 1e-20 = y.f * 2 - 0.5",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.r = y.g",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.a = y.r",
+  filter("a * 5 + 1e-20 IN (SELECT f * 2 - 0.5 FROM t)"),
+  filter("f * 2 - 0.5 IN (SELECT a * 5 + 1e-20 FROM t)"),
+  filter("big IN (SELECT g FROM t)"),
+  filter("g IN (SELECT big FROM t)"),
+  filter("a IN (SELECT g FROM t)"),
+  filter("EXISTS (SELECT 1 FROM t y WHERE y.g = t.big)"),
+  filter("EXISTS (SELECT 1 FROM t y WHERE y.big = t.g)"),
+  // A negated integer constant is an integer (int4, or int8 beyond it), not a numeric.
+  ...[
+    "-2147483649 / 2", "-2147483648 / 2", "-9223372036854775808 / 3", "-99999999999999999999 / 2",
+    "i + -2147483649", "-2147483649 & 255", "-0.10000000000000000001 + a",
+    // A scale larger than the precision: values below 0.1.
+    "0.012::numeric(2,3)", "(a / 1000)::numeric(2,3)", "(a / 1000)::numeric(3,5)",
+    // Values inside JSON keep their digits and are written as JSON writes them.
+    "jsonb_build_object('n', 1.5)->>'n'", "jsonb_build_object('n', a)->>'n'", "json_build_object('n', p)->>'n'",
+    "jsonb_build_object('b', big, 'i', i, 'n', p)::text", "jsonb_build_object('a', p, 'b', f, 'c', big, 'd', r)::text",
+    "jsonb_build_object('a', d, 'b', ts, 'c', tz, 'd', iv, 'e', flag, 'f', s)::text", "jsonb_build_array(a, f) ->> 1", "jsonb_build_array(d, ts, tz) ->> 2",
+    "to_jsonb(p) #>> '{}'", "to_jsonb(a)::text", "jsonb_build_object('n', a) @> jsonb_build_object('n', 3.5)",
+    "jsonb_build_object('o', jsonb_build_array(a, big)) ->> 'o'",
+  ].map(value),
+  // A number in a JSON document is a scalar: it has no keys.
+  ...[
+    "to_jsonb(a)->>'scale'", "to_jsonb(f)->'v'", "to_jsonb(a) #>> '{digits}'", "to_jsonb(a) ? 'scale'",
+    `to_jsonb(a) @> '{"scale": 1}'::jsonb`, `jsonb_build_object('n', a) @> '{"n": {"scale": 2}}'::jsonb`,
+    "to_jsonb(a) @> to_jsonb(3.5)", "jsonb_build_object('n', a)->'n'->>'scale'",
+    // NaN is a value, not an overflow: it passes through arithmetic.
+    "f / 'NaN'::float8", "r / 'NaN'::real", "'NaN'::float8 / (i - 7)", "f * 'NaN'::float8", "'NaN'::float8 - f",
+    "f / 'Infinity'::float8", "'Infinity'::float8 / f",
+    // infinity is later than every date and timestamp Postgres can hold.
+    "ts < 'infinity'", "d > '-infinity'", "timestamp '200000-01-01' < 'infinity'::timestamp",
+    "date '5874897-12-31' < 'infinity'::date", "timestamptz '294276-12-31 00:00:00+00' < 'infinity'::timestamptz",
+    "greatest(ts, timestamp '200000-01-01') < 'infinity'", "least('infinity'::date, d + 100000000)",
+    "greatest(ts, 'infinity')", "date '4713-01-01 BC' > '-infinity'::date",
+  ].map(value),
+  grouped("max(coalesce(ts, timestamp '250000-06-01'))"),
+  grouped("max(coalesce(ts, 'infinity'))"),
+  top("coalesce(ts, 'infinity') DESC, greatest(ts, timestamp '200000-01-01') DESC, id LIMIT 4"),
+  grouped("jsonb_build_object('v', jsonb_agg(a ORDER BY id))::text"),
+  grouped("jsonb_agg(f ORDER BY id) ->> 0"),
+  // An untyped argument of a math function is double precision, as Postgres resolves it:
+  // round('2.5') is 2 (half to even) and abs('-3.0') prints as 3.
+  ...[
+    "sqrt('4')", "ln('1') + i", "exp('0')", "abs('-3.0')", "round('2.5')", "round('3.5') / 2", "ceil('2.5') / 2",
+    "floor('-2.5')", "sign('-2')", "power('2', '3')", "power('2', j)", "log('100')", "log10('1000')",
+    "round('2.567', 2)", "trunc('2.567', 1)", "abs('-0.1') + a",
+    // `^` and power() exist for double precision and numeric only: beside an integer or a
+    // float, an untyped operand is a double precision.
+    "power('2.5', 2)", "power(2, '0.5')", "power('2.5', j)", "power(abs(j)::bigint, '0.5')", "power('2', sign(r)::real)", "power(sign(f), '3')",
+    "'2.5' ^ 2", "2 ^ '0.5'", "'1.5' ^ j", "abs(i) ^ '0.5'", "'2' ^ 3::smallint",
+    // The smallest floats are read; zero is zero whatever its exponent.
+    "'1.4e-45'::real", "'2.5e-324'::float8", "'0e-500'::real", "'-0.0e-400'::float8::text", "'-0'::real::text",
+  ].map(value),
+  // NULLIF returns its first value in the type it was compared as, and the elements of an
+  // array have one type.
+  ...[
+    "nullif(i, 0.5) / 2", "nullif(i, f) / 2", "nullif(j, big) / 2", "nullif(a, r)", "nullif(big, 0.5) + 1",
+    "nullif(2147483647, 0.5) + i", "nullif('5', j)", "nullif('7', i) + 1", "nullif(i, NULL::numeric) / 2",
+    "nullif('2024-01-31', d)", "nullif(r, 0.5) / 3", "nullif(i, r) / 2",
+    "(ARRAY[i, a])[1] / 2", "(ARRAY[2147483647, 0.5])[1] + i", "(ARRAY[j, f, a])[3]", "ARRAY[big, f]::text",
+    "(ARRAY[i, NULL::numeric])[1] / 2", "(ARRAY[i, big])[1] / 2", "(ARRAY[j, 2.50])[1]::text", "i = ANY(ARRAY[7, 0.5])",
+  ].map(value),
+  // The entries of an IN list that read no column have one type, together with the left side.
+  ...[
+    "0.10000000000000001 IN (0.1, 0::float8)", "0.10000000000000001 IN (0.1, 0)", "0.1::real IN (0.1, 2.5)",
+    "0.1::real IN (0.1)", "16777216 IN (0.5::real, 16777217)", "9007199254740993 IN (9007199254740992, 1.5::float8)",
+    "i IN ('7', 2.5)", "0.10000000000000001 IN ('0.1', 0::float8)", "r IN (0.1, 2.5)", "r IN (0.1, a)",
+    "big IN (9007199254740992, 1.5::float8)", "a IN (0.1::float8, 3)", "a NOT IN (0.1::float8, 3.5)",
+    "i IN (j, 7.0, 0.5::float8)", "i IN (NULL, 0.5, 7)", "f IN (0.1, i, 2.5)", "s IN ('apple', 'b')",
+    "(i, j) IN ((7, 1), (2, 2.0))",
+  ].map(value),
+  ...["r IN (0.1, 2.5)", "a IN (0.1::float8, 3.5)", "big NOT IN (9007199254740992, 1.5::float8)"].map(filter),
+  // lag and lead give the value and the default one type.
+  "SELECT id, lag(i, 1, 0.5) OVER (ORDER BY id) + 1 AS v, lead(i, 1, 0.5) OVER (ORDER BY id) / 2 AS w FROM t",
+  "SELECT id, lead(big, 1, 2.5::float8) OVER (ORDER BY id) AS v, lag(a, 1, 2) OVER (ORDER BY id) AS w FROM t",
+  "SELECT id, lag(i, 1, '3') OVER (ORDER BY id) / 2 AS v, lag(r, 2, 2.5) OVER (ORDER BY id) AS w FROM t",
+  "SELECT id, lag(2147483647, 1, 0.5) OVER (ORDER BY id) + i AS v, lag(i) OVER (ORDER BY id) / 2 AS w FROM t",
+  "SELECT id, coalesce(lag(i, 1, 0.5) OVER (ORDER BY id), 0) / 2 AS v, lead(s, 1, 'none') OVER (ORDER BY id) AS w FROM t",
+  // Dates and timestamps in the branches of COALESCE, CASE, GREATEST and LEAST have one
+  // type: a date beside a timestamp is a timestamp, also on the rows where the date is taken.
+  ...[
+    "coalesce(d, ts)", "coalesce(d, tz)", "coalesce(ts, tz)", "coalesce(d, ts) - d", "coalesce(d, ts) - date '2023-12-31'",
+    "CASE WHEN i > 0 THEN d ELSE ts END", "CASE WHEN n IS NULL THEN d WHEN i > 0 THEN ts ELSE tz END",
+    "greatest(d, ts)", "least(d, ts)::text", "least(d, ts, tz)", "(ARRAY[d, ts])[1]", "ARRAY[d, ts]::text",
+    "coalesce(NULL::timestamp, '2024-01-02')", "coalesce(NULL::date, '2024-01-02') + 1", "coalesce(d, '2024-01-02')",
+    "coalesce(d + iv, d)", "coalesce(d, ts - iv)", "coalesce(tz + iv, d)", "coalesce(d - 1, ts)::text",
+    "nullif(d, ts)", "coalesce(d, ts)::date = d", "coalesce(coalesce(d, ts), tz)",
+  ].map(value),
+  "SELECT id, lag(d, 1, ts) OVER (ORDER BY id) AS v, lead(ts, 1, tz) OVER (ORDER BY id) AS w FROM t",
+  "SELECT id FROM t WHERE coalesce(d, ts) - d = interval '0'",
+  // A cast keeps its modifiers where the filter is also given to Postgres.
+  ...[
+    "a::numeric(8,0) = 3", "a::numeric(8,0) >= 1", "(a * j)::numeric(6,1) = 0.2", "s::varchar(3) = 'app'",
+    "c::char(3) = 'che'", "a::varchar(1) = '0'", "p::numeric(30,2) = -1.50",
+  ].map(filter),
+  // A column of a UNION, INTERSECT, EXCEPT or VALUES has one type on every row: the common
+  // type of its branches. An untyped constant in one branch takes the type of the other.
+  "SELECT x + 1 AS v FROM (SELECT 2147483647 AS x UNION ALL SELECT 0.5) q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT id, i AS x FROM t UNION ALL SELECT id + 100, a FROM t) q",
+  "SELECT q.id, q.x / 2 AS v, q.y::text AS w FROM (SELECT id, j AS x, d AS y FROM t UNION ALL SELECT id + 100, f, ts FROM t) q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT id, big AS x FROM t WHERE big BETWEEN 0 AND 100 UNION ALL SELECT id + 100, i FROM t) q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT id, i AS x FROM t UNION ALL SELECT 0, '7') q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT 0 AS id, '7' AS x UNION ALL SELECT id, a FROM t UNION ALL SELECT -1, NULL) q",
+  "SELECT x / 2 AS v FROM (SELECT i AS x FROM t UNION SELECT a FROM t) q",
+  "SELECT x AS v FROM (SELECT r AS x FROM t INTERSECT SELECT a FROM t) q",
+  "SELECT x / 2 AS v FROM (SELECT j AS x FROM t EXCEPT SELECT 2.0) q",
+  "SELECT x::text AS v FROM (SELECT d AS x FROM t UNION SELECT ts FROM t UNION SELECT '2024-01-31') q",
+  "SELECT id, i / 2 AS v FROM t UNION ALL SELECT id + 100, a FROM t",
+  "SELECT t.id, q.x / 2 AS v FROM t, (VALUES (5), (0.5)) q(x)",
+  "SELECT t.id, q.x / t.j AS v, q.y::text AS w FROM t, (VALUES (5, date '2024-01-01'), ('7', timestamp '2024-01-02 03:00:00'), (0.5, NULL)) q(x, y)",
+  // A number inside a jsonb value is a numeric, with every digit.
+  ...[
+    "to_jsonb(big) = '9007199254740992'::jsonb", "to_jsonb(big) = '9007199254740993'::jsonb",
+    "'9007199254740993'::jsonb = '9007199254740992'::jsonb", "'9007199254740993'::jsonb = to_jsonb(big)",
+    `'{"a":9007199254740993}'::jsonb @> '{"a":9007199254740992}'::jsonb`, `jsonb_build_object('a', big) @> '{"a":9007199254740993}'::jsonb`,
+    `'{"a":12345678901234567890.5}'::jsonb ->> 'a'`, `('{"a":12345678901234567890.5}'::jsonb -> 'a')::numeric + a`,
+    "to_jsonb(p) = '12345678901.12345678'::jsonb", "to_jsonb(p) = to_jsonb(p::float8)", "to_jsonb(a) = to_jsonb(a::float8)",
+    "to_jsonb(a) = '0.1'::jsonb", "to_jsonb(a) = '0.1000000000000000055'::jsonb", "to_jsonb(f) = to_jsonb(f::numeric)",
+    "to_jsonb(r) = '0.1'::jsonb", "to_jsonb(r) = to_jsonb(r::float8)", `jsonb_build_object('a', r) @> '{"a":0.1}'::jsonb`,
+    "'[1e400]'::jsonb -> 0 = '1e400'::jsonb", "'1e-400'::jsonb = '0'::jsonb", "to_jsonb(g) = '9007199254740992'::jsonb",
+  ].map(value),
+  // array_position compares in the common type of the array and the value searched for.
+  ...[
+    "array_position(ARRAY[0.10000000000000001], 0.1::float8)", "array_position(ARRAY[0.1::float8], 0.10000000000000001)",
+    "array_position(ARRAY[a, 0.5], f)", "array_position(ARRAY[f, r], a)", "array_position(ARRAY[r], a)", "array_position(ARRAY[a, p], r)",
+    "array_position(ARRAY[r], r::float8)", "array_position(ARRAY[big, id], g)", "array_position(ARRAY[i, j], 2.0)",
+    "array_position(ARRAY[a, 2.5], '2.5')", "array_position(ARRAY[n, i, j], NULL)", "array_position(ARRAY[j, i, j], j, 2)",
+    "array_position(ARRAY[d], ts)", "array_position(ARRAY[s, c], c)",
+  ].map(value),
+  // A date written with a time: the time and zone are read, then dropped.
+  ...["'2024-01-01 24:00:00'::date", "'2024-01-01 12:00:60'::date - d", "'2024-01-01 12:00:00+15:59'::date", "'2024-01-01 12:00:60'::timestamp"].map(value),
+  // A computed column of a derived table or CTE keeps its number type.
+  ...DERIVED_COLUMN_CASES,
+  // So does a value after GROUP BY, and an aggregate.
+  ...[
+    "coalesce(j, 0.5) / 2", "coalesce(sum(i), 0.5) / 2", "coalesce(max(i), 0.5) / 2", "coalesce(count(n), 0.5) / 2",
+    "CASE WHEN sum(i) > 5 THEN 1.5 ELSE min(i) END / 2", "coalesce(max(big), 0.5) / 2", "greatest(min(i), 0.5) / 2",
+    "coalesce(sum(i) + j, 0.5) / 2",
+  ].map(grouped),
+  "SELECT i % 2 AS k, coalesce(i % 2, 0.5) / 2 AS v, count(*) AS c FROM t GROUP BY i % 2",
+  "SELECT j, coalesce(max(i), 0.5) / 2 AS v FROM t GROUP BY j HAVING coalesce(max(i), 0.5) / 2 > 3.7",
+  "SELECT id, coalesce(sum(i) OVER (PARTITION BY j), 0.5) / 2 AS v, coalesce(row_number() OVER (ORDER BY id), 0.5) / 2 AS w FROM t",
+  // GROUP BY any expression, not only a column or an operator.
+  "SELECT upper(c) AS k, count(*) AS n FROM t GROUP BY upper(c)",
+  "SELECT upper(c) || '!' AS k, count(*) AS n FROM t GROUP BY upper(c)",
+  "SELECT length(c) AS k, sum(i) AS n FROM t GROUP BY length(c) HAVING length(c) > 0",
+  "SELECT greatest(i, 5) AS k, count(*) AS n FROM t GROUP BY greatest(i, 5)",
+  "SELECT (a IS NULL) AS k, count(*) AS n FROM t GROUP BY (a IS NULL)",
+  "SELECT (i > 0 AND flag) AS k, count(*) AS n FROM t GROUP BY (i > 0 AND flag)",
+  "SELECT abs(i) AS k, count(*) AS n FROM t GROUP BY 1",
+  "SELECT coalesce(abs(i), 0.5) / 2 AS k, count(*) AS n FROM t GROUP BY abs(i)",
+  "SELECT upper(c) AS k FROM t GROUP BY upper(c) ORDER BY upper(c) NULLS LAST LIMIT 3",
 ];
 
 const REFUSED: Array<[string, RegExp]> = [
@@ -379,11 +753,35 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("10 / (i - 7)"), /division by zero/],
   [value("s::int"), /invalid input syntax/],
   [value("p::numeric(5,2)"), /numeric field overflow/],
+  [value("a::numeric(2,3)"), /numeric field overflow/],
   [value("f::real"), /out of range/],
   [value("r::int"), /out of range/],
   [value(`s COLLATE "de-DE-x-icu"`), /collat/i],
   [value("d + ts"), /./],
   [value("to_char(d, 'YYYY')"), /to_char/],
+  [value("trunc('2.5')"), /not unique/],
+  [value("'1e-46'::real"), /1e-46.+ is out of range for type real/],
+  [value("'-7e-46'::real"), /out of range for type real/],
+  [value("'1e-400'::float8"), /1e-400.+ is out of range for type double precision/],
+  [value("'2.4e-324'::float8"), /out of range for type double precision/],
+  [value("'1e400'::float8"), /1e400.+ is out of range for type double precision/],
+  [value("f + '1e-400'"), /out of range for type double precision/],
+  [value("'2.5' * j"), /invalid input syntax for type integer/],
+  [value("a::numeric(5,-1001)"), /NUMERIC scale -1001 must be between -1000 and 1000/],
+  [value("a::numeric(5,-100000000)"), /NUMERIC scale/],
+  [value("a::numeric(5,1001)"), /NUMERIC scale/],
+  [value("a::numeric(1001,2)"), /NUMERIC precision/],
+  [value("s::char(10485761)"), /length for type char cannot exceed 10485760/],
+  [value("s::varchar(0)"), /length for type varchar must be at least 1/],
+  [value("abs('x')"), /invalid input syntax for type double precision/],
+  [value("array_position(ARRAY[i, j], 1, NULL)"), /initial position must not be null/],
+  [value("array_position(ARRAY[[i, j], [j, i]], 1)"), /multidimensional arrays/],
+  [value("'2024-01-01 25:00:00'::date"), /invalid input syntax for type date/],
+  [value("'2024-01-01 12:61:00'::date"), /invalid input syntax for type date/],
+  [value("'2024-01-01 24:00:01'::date"), /invalid input syntax for type date/],
+  [value("'2024-01-01 12:00:00+16'::date"), /invalid input syntax for type date/],
+  [value("d = '2024-01-31 12:00:00+25'"), /invalid input syntax for type date/],
+  [value("'2024-01-01 12:00:00+16'::timestamp"), /invalid input syntax for type timestamp/],
 ];
 
 const SUITES: Record<string, Suite> = {
@@ -399,6 +797,11 @@ const SUITES: Record<string, Suite> = {
       grouped("min(s)"),
       grouped("max(s)"),
       "SELECT id, s FROM t ORDER BY s",
+      // COLLATE "default" is the database's collation, which orders by code point here.
+      value(`s COLLATE "default" < 'b'`),
+      value(`c COLLATE "default" < 'b'`),
+      top(`s COLLATE "default" NULLS LAST, id LIMIT 3`),
+      grouped(`min(s COLLATE "default")`),
     ],
     refused: REFUSED,
   },
@@ -422,6 +825,12 @@ const SUITES: Record<string, Suite> = {
       grouped("min(c)"),
       grouped(`max(s COLLATE "C")`),
       "SELECT id, c FROM t ORDER BY c",
+      ...DERIVED_COLUMN_CASES,
+      "SELECT upper(c) AS k, count(*) AS n FROM t GROUP BY upper(c)",
+      "SELECT j FROM t GROUP BY j ORDER BY j LIMIT 2",
+      // COLLATE "default" does not change equality, and an outer COLLATE "C" replaces it.
+      value(`s COLLATE "default" = 'apple'`),
+      value(`(s COLLATE "default") COLLATE "C" < 'b'`),
     ],
     refused: [
       // Text order under en-US is not code point order ('Banana' sorts between 'apple' and
@@ -434,6 +843,14 @@ const SUITES: Record<string, Suite> = {
       [grouped("max(s)"), /collation/],
       [value("greatest(s, 'b')"), /collation/],
       ["SELECT id, s FROM t ORDER BY s", /collation/],
+      // COLLATE "default" names the database's collation, also on a column declared "C".
+      [value(`s COLLATE "default" < 'b'`), /collation/],
+      [value(`c COLLATE "default" < 'b'`), /collation/],
+      [filter(`s COLLATE "default" > 'B'`), /collation/],
+      [top(`s COLLATE "default" NULLS LAST, id LIMIT 3`), /collation/],
+      [top(`c COLLATE "default" DESC NULLS LAST LIMIT 3`), /collation/],
+      [grouped(`min(c COLLATE "default")`), /collation/],
+      [`SELECT id, s FROM t ORDER BY s COLLATE "default"`, /collation/],
     ],
   },
 };
