@@ -55,6 +55,7 @@ import {
 } from "./live-query-instance.ts";
 import {
   ensurePgParserLoaded,
+  LiveSqlValidationError,
   normalizeSqlForQueryKey,
   parseLiveSelect,
   type ParsedLiveSelect,
@@ -69,9 +70,19 @@ import type { SharedRightTableDescriptor } from "./sql-compiler.ts";
 import { canonicalValueKey, type TupleValues } from "./sql-evaluator.ts";
 import {
   buildDeltaMapFromItems,
+  decodeIvmValue,
+  encodeIvmValue,
   SqliteIvmStateStore,
   type DeltaBucket,
 } from "./sqlite-ivm-store.ts";
+
+export class SnapshotWalBufferOverflowError extends Error {
+  public readonly statusCode = 503;
+  constructor(message: string) {
+    super(message);
+    this.name = "SnapshotWalBufferOverflowError";
+  }
+}
 
 function normalizeQueryParamForKey(value: unknown): unknown {
   if (typeof value === "bigint") return { __bigint__: value.toString(10) };
@@ -170,6 +181,27 @@ export interface LiveQueryManagerOptions {
   /** Number of recent tail log entries preserved intact during automatic compaction (default: `1000`). */
   autoCompactKeepTail?: number;
   /**
+   * Maximum pending WAL bytes buffered per in-flight snapshot initialization before aborting the
+   * stalled snapshot with `SnapshotWalBufferOverflowError` (503) to protect process memory
+   * (default: `32 MiB` on disk IVM store, `8 MiB` on `:memory:` IVM store).
+   */
+  maxSnapshotWalBufferBytes?: number;
+  /**
+   * Maximum aggregate pending WAL bytes buffered across all concurrent in-flight snapshots combined
+   * (default: `128 MiB` on disk IVM store, `32 MiB` on `:memory:` IVM store).
+   */
+  maxTotalSnapshotWalBufferBytes?: number;
+  /**
+   * Per-buffer V8 heap threshold before spilling pending snapshot WAL transactions into
+   * `SqliteIvmStateStore` (`ivm_inflight_wal`) (default: `64 KiB` on disk IVM store).
+   */
+  snapshotWalSpillThresholdBytes?: number;
+  /**
+   * Maximum number of concurrent in-flight snapshot initializations/wakes before rejecting bursts
+   * with `SnapshotWalBufferOverflowError` (HTTP 503 `Retry-After: 1`) (default: `64`).
+   */
+  maxConcurrentSnapshots?: number;
+  /**
    * Hard global cap on total persisted live query handles in memory and SQLite (`byHandle` + `ShapeLogStore` + `SqliteIvmStateStore`).
    * Oldest idle queries are automatically deleted before creating new handles; if all slots have active live consumers, returns HTTP 503 (default: `4096`; `0` disables).
    */
@@ -201,6 +233,14 @@ const LIVE_HANDLE_PREFIX = "lq-";
 const DEFAULT_SNAPSHOT_BATCH_SIZE = 2000;
 const DEFAULT_LIVE_AUTO_COMPACT_THRESHOLD = 5000;
 const DEFAULT_LIVE_AUTO_COMPACT_KEEP_TAIL = 1000;
+const DEFAULT_SNAPSHOT_WAL_SPILL_BYTES = 64 * 1024;
+const GLOBAL_IN_MEMORY_WAL_SPILL_CAP_BYTES = 2 * 1024 * 1024;
+const DEFAULT_DISK_MAX_SNAPSHOT_WAL_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MEM_MAX_SNAPSHOT_WAL_BYTES = 8 * 1024 * 1024;
+const DEFAULT_DISK_MAX_TOTAL_SNAPSHOT_WAL_BYTES = 128 * 1024 * 1024;
+const DEFAULT_MEM_MAX_TOTAL_SNAPSHOT_WAL_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_CONCURRENT_SNAPSHOTS = 64;
+const INFLIGHT_WAL_REPLAY_PAGE_SIZE = 128;
 const DEFAULT_MAX_PERSISTED_QUERIES = 4096;
 const DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL = 512;
 
@@ -237,6 +277,682 @@ interface SharedRightJoinEntry {
   readonly rowGate: CompiledRowGate | null;
   readonly descriptor: SharedRightTableDescriptor;
   readonly refHandles: Set<string>;
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof setImmediate === "function") {
+      setImmediate(resolve);
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
+function estimateValueBytes(val: unknown, depth = 0): number {
+  if (val === null || val === undefined) return 8;
+  const t = typeof val;
+  if (t === "string") return 32 + (val as string).length * 2;
+  if (t === "number" || t === "boolean" || t === "bigint") return 24;
+  if (val instanceof Uint8Array) return 48 + val.byteLength;
+  if (val instanceof Date) return 32;
+  if (depth > 3) return 64;
+  if (Array.isArray(val)) {
+    const sampleLen = Math.min(val.length, 32);
+    let sum = 0;
+    for (let i = 0; i < sampleLen; i++) {
+      sum += estimateValueBytes(val[i], depth + 1);
+    }
+    if (sampleLen > 0 && val.length > sampleLen) {
+      sum = Math.ceil(sum * (val.length / sampleLen));
+    }
+    return 48 + sum;
+  }
+  if (t === "object") {
+    const rec = val as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    let sum = 64;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      sum += 16 + k.length * 2 + estimateValueBytes(rec[k], depth + 1);
+    }
+    return sum;
+  }
+  return 32;
+}
+
+function estimateRowDataBytes(row: RowData | null): number {
+  if (!row) return 8;
+  return estimateValueBytes(row, 0);
+}
+
+function estimateWalChangeBytes(change: WalChange): number {
+  if (change.kind === "insert") {
+    return 96 + estimateRowDataBytes(change.newRow);
+  }
+  if (change.kind === "delete") {
+    return (
+      96 +
+      estimateRowDataBytes(change.oldRow) +
+      estimateRowDataBytes(change.keyRow)
+    );
+  }
+  if (change.kind === "update") {
+    return (
+      128 +
+      estimateRowDataBytes(change.oldRow) +
+      estimateRowDataBytes(change.keyRow) +
+      estimateRowDataBytes(change.newRow) +
+      change.unchangedToastColumns.size * 24
+    );
+  }
+  return 64 + change.relations.length * 48;
+}
+
+function estimateFilteredTxBytes(tx: CommittedTransaction): number {
+  let bytes = 96;
+  for (let i = 0; i < tx.changes.length; i++) {
+    bytes += estimateWalChangeBytes(tx.changes[i]!);
+  }
+  return bytes;
+}
+
+function getOrCreateCoercedCacheEntry(
+  coercedCache: WeakMap<WalChange, PreCoercedChangeCache> | undefined,
+  change: WalChange
+): PreCoercedChangeCache | undefined {
+  if (!coercedCache) return undefined;
+  let entry = coercedCache.get(change);
+  if (!entry) {
+    entry = {};
+    coercedCache.set(change, entry);
+  }
+  return entry;
+}
+
+interface WalBufferCoordinator {
+  readonly ivmStore: SqliteIvmStateStore;
+  readonly activeBuffers: Map<number, BoundedSnapshotWalBuffer>;
+  readonly maxBufferBytes: number;
+  readonly maxTotalBytes: number;
+  readonly spillThresholdBytes: number;
+  readonly canSpill: boolean;
+  totalInMemoryBytes: number;
+  totalBufferedBytes: number;
+}
+
+type SerializedSpillChange =
+  | ["i", number, RowData]
+  | ["d", number, RowData | null, RowData | null]
+  | ["u", number, RowData | null, RowData | null, RowData, string[]]
+  | ["t", number[], boolean, boolean];
+
+interface SerializedSpillTx {
+  x: number;
+  l: string;
+  t: string;
+  c: SerializedSpillChange[];
+}
+
+/**
+ * Table- & predicate-filtered, memory-bounded WAL buffer for an in-flight snapshot initialization:
+ * - Drops all WAL changes to unrelated tables in `O(1)` (`0` bytes allocated).
+ * - Soundly drops `insert` / `delete(oldRow)` / `update(oldRow, 0 toast)` changes rejected by
+ *   pushed-down base-table `WHERE` predicates (`0` bytes buffered for other tenants on the same table).
+ * - Keeps a tiny hot window in V8 memory and spills larger streams into `SqliteIvmStateStore`
+ *   (`ivm_inflight_wal`), replaying in `128`-tx pages so V8 heap stays `O(1)`.
+ * - Enforces per-buffer and manager-wide hard caps (`SnapshotWalBufferOverflowError` -> HTTP 503),
+ *   immediately freeing buffered storage if a stalled snapshot falls too far behind replication.
+ */
+class BoundedSnapshotWalBuffer {
+  public readonly bufId: number;
+  private readonly coordinator: WalBufferCoordinator;
+  private readonly relevantTables: Set<string>;
+  private readonly pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
+  private readonly params: readonly unknown[];
+  private readonly onExcludeTable?: (
+    buf: BoundedSnapshotWalBuffer,
+    tableKey: string
+  ) => void;
+  private readonly onUnregister?: (buf: BoundedSnapshotWalBuffer) => void;
+  private readonly gateCacheByRelRef = new WeakMap<
+    RelationInfo,
+    CompiledRowGate | null
+  >();
+
+  private inMemory: Array<{ tx: CommittedTransaction; bytes: number }> = [];
+  private inMemoryBytes = 0;
+  public totalBufferedBytes = 0;
+  private bufferedTxCount = 0;
+  private maxSeenLsn = 0n;
+  private spilled = false;
+  private nextSeq = 0;
+  private overflowError: SnapshotWalBufferOverflowError | null = null;
+  private disposed = false;
+
+  private readonly relTable: RelationInfo[] = [];
+  private readonly relIndexByRef = new WeakMap<RelationInfo, number>();
+  private readonly relIndexBySig = new Map<string, number>();
+
+  constructor(options: {
+    bufId: number;
+    coordinator: WalBufferCoordinator;
+    relevantTables: Iterable<string>;
+    pushdowns?: ReadonlyMap<string, TablePushdownPredicate>;
+    params?: readonly unknown[];
+    onExcludeTable?: (buf: BoundedSnapshotWalBuffer, tableKey: string) => void;
+    onUnregister?: (buf: BoundedSnapshotWalBuffer) => void;
+  }) {
+    this.bufId = options.bufId;
+    this.coordinator = options.coordinator;
+    this.relevantTables = new Set(options.relevantTables);
+    this.pushdowns = options.pushdowns;
+    this.params = options.params ?? [];
+    this.onExcludeTable = options.onExcludeTable;
+    this.onUnregister = options.onUnregister;
+  }
+
+  public getRelevantTables(): ReadonlySet<string> {
+    return this.relevantTables;
+  }
+
+  public getMaxSeenLsn(): bigint {
+    return this.maxSeenLsn;
+  }
+
+  public noteSeenLsn(lsn: bigint): void {
+    if (lsn > this.maxSeenLsn) {
+      this.maxSeenLsn = lsn;
+    }
+  }
+
+  public isOverflowed(): boolean {
+    return this.overflowError !== null;
+  }
+
+  public getInMemoryBytes(): number {
+    return this.inMemoryBytes;
+  }
+
+  public hasEntries(): boolean {
+    return this.bufferedTxCount > 0;
+  }
+
+  public excludeTables(tables: Iterable<string>): void {
+    for (const t of tables) {
+      if (this.relevantTables.delete(t)) {
+        this.onExcludeTable?.(this, t);
+      }
+    }
+  }
+
+  public throwIfOverflowed(): void {
+    if (this.overflowError) {
+      throw this.overflowError;
+    }
+  }
+
+  public seedFrom(source: BoundedSnapshotWalBuffer): void {
+    source.throwIfOverflowed();
+    if (source.maxSeenLsn > this.maxSeenLsn) {
+      this.maxSeenLsn = source.maxSeenLsn;
+    }
+    source.forEachTransaction((tx) => {
+      this.push(tx);
+    });
+    this.throwIfOverflowed();
+  }
+
+  public push(
+    tx: CommittedTransaction,
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>
+  ): void {
+    if (tx.lsn > this.maxSeenLsn) {
+      this.maxSeenLsn = tx.lsn;
+    }
+    if (
+      this.overflowError !== null ||
+      this.disposed ||
+      this.relevantTables.size === 0 ||
+      tx.changes.length === 0
+    ) {
+      return;
+    }
+
+    const filteredTx = this.filterTransaction(tx, coercedCache);
+    if (!filteredTx) return;
+
+    const estBytes = estimateFilteredTxBytes(filteredTx);
+    const maxBufferBytes = this.coordinator.maxBufferBytes;
+    const maxTotalBytes = this.coordinator.maxTotalBytes;
+
+    if (this.totalBufferedBytes + estBytes > maxBufferBytes) {
+      this.triggerOverflow(
+        `Live query snapshot pending WAL buffer exceeded maxSnapshotWalBufferBytes (${maxBufferBytes} bytes)`
+      );
+      return;
+    }
+
+    while (this.coordinator.totalBufferedBytes + estBytes > maxTotalBytes) {
+      let largestVictim: BoundedSnapshotWalBuffer | null = null;
+      for (const cand of this.coordinator.activeBuffers.values()) {
+        if (cand === this || cand.overflowError !== null || cand.disposed) {
+          continue;
+        }
+        if (
+          cand.totalBufferedBytes > this.totalBufferedBytes + estBytes &&
+          (!largestVictim ||
+            cand.totalBufferedBytes > largestVictim.totalBufferedBytes)
+        ) {
+          largestVictim = cand;
+        }
+      }
+      if (!largestVictim) break;
+      largestVictim.triggerOverflow(
+        `Live query snapshot pending WAL buffer evicted to stay within maxTotalSnapshotWalBufferBytes (${maxTotalBytes} bytes)`
+      );
+    }
+
+    if (this.coordinator.totalBufferedBytes + estBytes > maxTotalBytes) {
+      this.triggerOverflow(
+        `Live query snapshot pending WAL buffer exceeded maxTotalSnapshotWalBufferBytes (${maxTotalBytes} bytes)`
+      );
+      return;
+    }
+
+    const shouldSpill =
+      this.coordinator.canSpill &&
+      (this.spilled ||
+        this.inMemoryBytes + estBytes > this.coordinator.spillThresholdBytes ||
+        (this.coordinator.ivmStore.isPersistentDisk() &&
+          this.coordinator.totalInMemoryBytes + estBytes >
+            GLOBAL_IN_MEMORY_WAL_SPILL_CAP_BYTES));
+
+    if (shouldSpill) {
+      if (!this.spilled && !this.flushInMemoryToStore()) {
+        return;
+      }
+      const payload = this.encodeTxForSpill(filteredTx);
+      const payloadBytes = Buffer.byteLength(payload, "utf8");
+      if (
+        this.totalBufferedBytes + payloadBytes > maxBufferBytes ||
+        this.coordinator.totalBufferedBytes + payloadBytes > maxTotalBytes
+      ) {
+        this.triggerOverflow(
+          `Live query snapshot pending WAL buffer exceeded maxSnapshotWalBufferBytes (${maxBufferBytes} bytes)`
+        );
+        return;
+      }
+      try {
+        this.coordinator.ivmStore.appendInflightWal(
+          this.bufId,
+          ++this.nextSeq,
+          payload
+        );
+      } catch (err) {
+        this.triggerOverflow(
+          `Failed to spill snapshot pending WAL to SQLite: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return;
+      }
+      this.totalBufferedBytes += payloadBytes;
+      this.coordinator.totalBufferedBytes += payloadBytes;
+      this.bufferedTxCount++;
+      return;
+    }
+
+    this.inMemory.push({ tx: filteredTx, bytes: estBytes });
+    this.inMemoryBytes += estBytes;
+    this.totalBufferedBytes += estBytes;
+    this.coordinator.totalInMemoryBytes += estBytes;
+    this.coordinator.totalBufferedBytes += estBytes;
+    this.bufferedTxCount++;
+  }
+
+  public forEachTransaction(fn: (tx: CommittedTransaction) => void): void {
+    this.throwIfOverflowed();
+    if (this.bufferedTxCount === 0) return;
+
+    if (!this.spilled) {
+      for (let i = 0; i < this.inMemory.length; i++) {
+        fn(this.inMemory[i]!.tx);
+      }
+      return;
+    }
+
+    let cursorSeq = 0;
+    while (true) {
+      const page = this.coordinator.ivmStore.readInflightWalPage(
+        this.bufId,
+        cursorSeq,
+        INFLIGHT_WAL_REPLAY_PAGE_SIZE
+      );
+      if (page.length === 0) break;
+      for (let i = 0; i < page.length; i++) {
+        const row = page[i]!;
+        cursorSeq = row.seq;
+        fn(this.decodeTxFromSpill(row.payload));
+      }
+      if (page.length < INFLIGHT_WAL_REPLAY_PAGE_SIZE) break;
+    }
+  }
+
+  public triggerOverflow(message: string): void {
+    if (!this.overflowError) {
+      this.overflowError = new SnapshotWalBufferOverflowError(message);
+    }
+    this.onUnregister?.(this);
+    this.releaseStorage();
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.onUnregister?.(this);
+    this.coordinator.activeBuffers.delete(this.bufId);
+    this.releaseStorage();
+  }
+
+  private releaseStorage(): void {
+    if (this.inMemoryBytes > 0) {
+      this.coordinator.totalInMemoryBytes = Math.max(
+        0,
+        this.coordinator.totalInMemoryBytes - this.inMemoryBytes
+      );
+      this.inMemoryBytes = 0;
+    }
+    if (this.totalBufferedBytes > 0) {
+      this.coordinator.totalBufferedBytes = Math.max(
+        0,
+        this.coordinator.totalBufferedBytes - this.totalBufferedBytes
+      );
+      this.totalBufferedBytes = 0;
+    }
+    this.inMemory.length = 0;
+    this.bufferedTxCount = 0;
+    this.relTable.length = 0;
+    this.relIndexBySig.clear();
+    if (this.spilled) {
+      this.spilled = false;
+      try {
+        this.coordinator.ivmStore.clearInflightWal(this.bufId);
+      } catch {
+        // Ignore secondary cleanup error if store is already closed
+      }
+    }
+  }
+
+  private flushInMemoryToStore(): boolean {
+    const entries: Array<{ seq: number; payload: string }> = [];
+    let diskBytes = 0;
+    for (let i = 0; i < this.inMemory.length; i++) {
+      const payload = this.encodeTxForSpill(this.inMemory[i]!.tx);
+      diskBytes += Buffer.byteLength(payload, "utf8");
+      entries.push({ seq: ++this.nextSeq, payload });
+    }
+    const deltaTotal = diskBytes - this.inMemoryBytes;
+    if (
+      this.totalBufferedBytes + deltaTotal > this.coordinator.maxBufferBytes ||
+      this.coordinator.totalBufferedBytes + deltaTotal >
+        this.coordinator.maxTotalBytes
+    ) {
+      this.triggerOverflow(
+        `Live query snapshot pending WAL buffer exceeded maxSnapshotWalBufferBytes (${this.coordinator.maxBufferBytes} bytes)`
+      );
+      return false;
+    }
+    try {
+      if (entries.length > 0) {
+        this.coordinator.ivmStore.appendInflightWalBatch(this.bufId, entries);
+      }
+    } catch (err) {
+      this.triggerOverflow(
+        `Failed to spill snapshot pending WAL to SQLite: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return false;
+    }
+    this.coordinator.totalInMemoryBytes = Math.max(
+      0,
+      this.coordinator.totalInMemoryBytes - this.inMemoryBytes
+    );
+    this.coordinator.totalBufferedBytes = Math.max(
+      0,
+      this.coordinator.totalBufferedBytes + deltaTotal
+    );
+    this.totalBufferedBytes = Math.max(0, this.totalBufferedBytes + deltaTotal);
+    this.inMemoryBytes = 0;
+    this.inMemory.length = 0;
+    this.spilled = true;
+    return true;
+  }
+
+  private getRowGate(
+    tableKey: string,
+    relation: RelationInfo
+  ): CompiledRowGate | null {
+    if (!this.pushdowns) return null;
+    if (this.gateCacheByRelRef.has(relation)) {
+      return this.gateCacheByRelRef.get(relation) ?? null;
+    }
+    const pushdown = this.pushdowns.get(tableKey);
+    let gate: CompiledRowGate | null = null;
+    if (pushdown && pushdown.astConjuncts.length > 0) {
+      try {
+        gate = compileTableRowGate(pushdown, relation, this.params);
+      } catch {
+        gate = null;
+      }
+    }
+    this.gateCacheByRelRef.set(relation, gate);
+    return gate;
+  }
+
+  private safeEvalGate(gate: CompiledRowGate, row: RowData): boolean {
+    try {
+      return gate(row);
+    } catch {
+      return true;
+    }
+  }
+
+  private filterTransaction(
+    tx: CommittedTransaction,
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>
+  ): CommittedTransaction | null {
+    let hasTableMatch = false;
+    for (let i = 0; i < tx.changes.length; i++) {
+      const c = tx.changes[i]!;
+      if (c.kind === "truncate") {
+        for (let j = 0; j < c.relations.length; j++) {
+          const r = c.relations[j]!;
+          if (this.relevantTables.has(`${r.schema}.${r.table}`)) {
+            hasTableMatch = true;
+            break;
+          }
+        }
+      } else if (
+        this.relevantTables.has(`${c.relation.schema}.${c.relation.table}`)
+      ) {
+        hasTableMatch = true;
+      }
+      if (hasTableMatch) break;
+    }
+    if (!hasTableMatch) return null;
+
+    const filteredChanges: WalChange[] = [];
+    let sawAcceptedOnTable: Set<string> | null = null;
+
+    for (let i = 0; i < tx.changes.length; i++) {
+      const c = tx.changes[i]!;
+      if (c.kind === "truncate") {
+        const matchingRels = c.relations.filter((r) =>
+          this.relevantTables.has(`${r.schema}.${r.table}`)
+        );
+        if (matchingRels.length === 0) continue;
+        if (!sawAcceptedOnTable) sawAcceptedOnTable = new Set();
+        for (const r of matchingRels) {
+          sawAcceptedOnTable.add(`${r.schema}.${r.table}`);
+        }
+        filteredChanges.push(
+          matchingRels.length === c.relations.length
+            ? c
+            : { ...c, relations: matchingRels }
+        );
+        continue;
+      }
+
+      const tKey = `${c.relation.schema}.${c.relation.table}`;
+      if (!this.relevantTables.has(tKey)) continue;
+
+      const gate = this.getRowGate(tKey, c.relation);
+      if (gate !== null) {
+        if (c.kind === "insert") {
+          const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
+          const coercedNew = getCoercedNewRow(c, c.relation, cache);
+          if (!this.safeEvalGate(gate, coercedNew)) continue;
+        } else if (!sawAcceptedOnTable?.has(tKey)) {
+          if (c.kind === "delete" && c.oldRow) {
+            const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
+            const coercedOld = getCoercedOldRow(c, c.relation, cache)!;
+            if (!this.safeEvalGate(gate, coercedOld)) continue;
+          } else if (
+            c.kind === "update" &&
+            c.oldRow &&
+            c.unchangedToastColumns.size === 0
+          ) {
+            const cache = getOrCreateCoercedCacheEntry(coercedCache, c);
+            const coercedOld = getCoercedOldRow(c, c.relation, cache)!;
+            const coercedNew = getCoercedNewRow(c, c.relation, cache);
+            if (
+              !this.safeEvalGate(gate, coercedOld) &&
+              !this.safeEvalGate(gate, coercedNew)
+            ) {
+              continue;
+            }
+          }
+        }
+      }
+
+      if (!sawAcceptedOnTable) sawAcceptedOnTable = new Set();
+      sawAcceptedOnTable.add(tKey);
+      filteredChanges.push(c);
+    }
+
+    if (filteredChanges.length === 0) return null;
+    if (filteredChanges.length === tx.changes.length) return tx;
+    return {
+      xid: tx.xid,
+      lsn: tx.lsn,
+      commitTimestampUs: tx.commitTimestampUs,
+      changes: filteredChanges,
+    };
+  }
+
+  private internRelation(rel: RelationInfo): number {
+    const byRef = this.relIndexByRef.get(rel);
+    if (byRef !== undefined) return byRef;
+    let sig = `${rel.oid}:${rel.schema}.${rel.table}:${rel.replicaIdentity}:`;
+    for (let i = 0; i < rel.columns.length; i++) {
+      const col = rel.columns[i]!;
+      sig += `${col.name}:${col.typeOid}:${col.isKey ? 1 : 0};`;
+    }
+    const bySig = this.relIndexBySig.get(sig);
+    if (bySig !== undefined) {
+      this.relIndexByRef.set(rel, bySig);
+      return bySig;
+    }
+    const idx = this.relTable.length;
+    this.relTable.push(rel);
+    this.relIndexByRef.set(rel, idx);
+    this.relIndexBySig.set(sig, idx);
+    return idx;
+  }
+
+  private encodeTxForSpill(tx: CommittedTransaction): string {
+    const encodedChanges: SerializedSpillChange[] = new Array(
+      tx.changes.length
+    );
+    for (let i = 0; i < tx.changes.length; i++) {
+      const c = tx.changes[i]!;
+      if (c.kind === "insert") {
+        encodedChanges[i] = ["i", this.internRelation(c.relation), c.newRow];
+      } else if (c.kind === "delete") {
+        encodedChanges[i] = [
+          "d",
+          this.internRelation(c.relation),
+          c.oldRow,
+          c.keyRow,
+        ];
+      } else if (c.kind === "update") {
+        encodedChanges[i] = [
+          "u",
+          this.internRelation(c.relation),
+          c.oldRow,
+          c.keyRow,
+          c.newRow,
+          [...c.unchangedToastColumns],
+        ];
+      } else {
+        encodedChanges[i] = [
+          "t",
+          c.relations.map((r) => this.internRelation(r)),
+          c.cascade,
+          c.restartIdentity,
+        ];
+      }
+    }
+    const payload: SerializedSpillTx = {
+      x: tx.xid,
+      l: tx.lsn.toString(10),
+      t: tx.commitTimestampUs.toString(10),
+      c: encodedChanges,
+    };
+    return encodeIvmValue(payload);
+  }
+
+  private decodeTxFromSpill(json: string): CommittedTransaction {
+    const parsed = decodeIvmValue<SerializedSpillTx>(json);
+    const changes: WalChange[] = new Array(parsed.c.length);
+    for (let i = 0; i < parsed.c.length; i++) {
+      const item = parsed.c[i]!;
+      if (item[0] === "i") {
+        changes[i] = {
+          kind: "insert",
+          relation: this.relTable[item[1]]!,
+          newRow: item[2],
+        };
+      } else if (item[0] === "d") {
+        changes[i] = {
+          kind: "delete",
+          relation: this.relTable[item[1]]!,
+          oldRow: item[2],
+          keyRow: item[3],
+        };
+      } else if (item[0] === "u") {
+        changes[i] = {
+          kind: "update",
+          relation: this.relTable[item[1]]!,
+          oldRow: item[2],
+          keyRow: item[3],
+          newRow: item[4],
+          unchangedToastColumns: new Set(item[5]),
+        };
+      } else {
+        changes[i] = {
+          kind: "truncate",
+          relations: item[1].map((idx) => this.relTable[idx]!),
+          cascade: item[2],
+          restartIdentity: item[3],
+        };
+      }
+    }
+    return {
+      xid: parsed.x,
+      lsn: BigInt(parsed.l),
+      commitTimestampUs: BigInt(parsed.t),
+      changes,
+    };
+  }
 }
 
 function detectCompanionIvmSqlitePath(store: ShapeLogStore): string {
@@ -276,6 +992,7 @@ export class LiveQueryManager {
   private readonly maxActiveQueries?: number;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
+  private readonly maxConcurrentSnapshots: number;
   private readonly maxPersistedQueries: number;
   private readonly maxPersistedQueriesPerPrincipal: number;
   private readonly maxQueryWorkBudget?: number;
@@ -313,6 +1030,25 @@ export class LiveQueryManager {
     Promise<SharedRightJoinEntry>
   >();
   private readonly instanceSharedHandles = new Map<string, Set<string>>();
+  private nextWalBufferId = 1;
+  private readonly inFlightWalBuffers = new Map<
+    number,
+    BoundedSnapshotWalBuffer
+  >();
+  private readonly inFlightWalBuffersByTable = new Map<
+    string,
+    Set<BoundedSnapshotWalBuffer>
+  >();
+  private readonly walBufferCoordinator: WalBufferCoordinator;
+  /**
+   * Queries currently streaming Phase-2 private-table snapshot batches against an already-populated
+   * `SharedRightJoinEntry`. Concurrent WAL commits on the shared right-hand table push `A_partial ⋈ ΔB`
+   * directly into these circuits in `O(1)` without blocking WAL ingestion on snapshot network I/O!
+   */
+  private readonly inFlightPhase2ByHandle = new Map<
+    string,
+    { inst: LiveQueryInstance; error: Error | null }
+  >();
   private readonly ownerByHandle = new Map<string, string>();
   private readonly handlesByPrincipal = new Map<string, Set<string>>();
   private readonly inflightCreatesByPrincipal = new Map<string, number>();
@@ -360,6 +1096,8 @@ export class LiveQueryManager {
             Math.max(1, Math.floor(this.autoCompactThreshold / 5))
           )
         : 0);
+    this.maxConcurrentSnapshots =
+      options.maxConcurrentSnapshots ?? DEFAULT_MAX_CONCURRENT_SNAPSHOTS;
     this.maxPersistedQueries =
       options.maxPersistedQueries ?? DEFAULT_MAX_PERSISTED_QUERIES;
     this.maxPersistedQueriesPerPrincipal =
@@ -371,6 +1109,33 @@ export class LiveQueryManager {
     this.defaultSchema = options.defaultSchema ?? "public";
     this.chunkBytesThreshold = options.chunkBytesThreshold;
     this.onQueryError = options.onQueryError;
+    const isDiskIvm = this.ivmStore.isPersistentDisk();
+    const maxBufferBytes =
+      options.maxSnapshotWalBufferBytes ??
+      (isDiskIvm
+        ? DEFAULT_DISK_MAX_SNAPSHOT_WAL_BYTES
+        : DEFAULT_MEM_MAX_SNAPSHOT_WAL_BYTES);
+    const maxTotalBytes =
+      options.maxTotalSnapshotWalBufferBytes ??
+      Math.max(
+        maxBufferBytes,
+        isDiskIvm
+          ? DEFAULT_DISK_MAX_TOTAL_SNAPSHOT_WAL_BYTES
+          : DEFAULT_MEM_MAX_TOTAL_SNAPSHOT_WAL_BYTES
+      );
+    this.walBufferCoordinator = {
+      ivmStore: this.ivmStore,
+      activeBuffers: this.inFlightWalBuffers,
+      maxBufferBytes,
+      maxTotalBytes,
+      spillThresholdBytes:
+        options.snapshotWalSpillThresholdBytes ??
+        DEFAULT_SNAPSHOT_WAL_SPILL_BYTES,
+      canSpill:
+        isDiskIvm || options.snapshotWalSpillThresholdBytes !== undefined,
+      totalInMemoryBytes: 0,
+      totalBufferedBytes: 0,
+    };
     recoverInterruptedSnapshotRewrites(this.store);
     this.globalLastSeenLsn = this.store.getLastAppliedLsn();
 
@@ -402,6 +1167,76 @@ export class LiveQueryManager {
     return this.pushdownsByHandle.get(handle);
   }
 
+  public getInFlightWalBufferStats(): {
+    activeBuffers: number;
+    totalInMemoryBytes: number;
+    totalBufferedBytes: number;
+  } {
+    return {
+      activeBuffers: this.inFlightWalBuffers.size,
+      totalInMemoryBytes: this.walBufferCoordinator.totalInMemoryBytes,
+      totalBufferedBytes: this.walBufferCoordinator.totalBufferedBytes,
+    };
+  }
+
+  private registerInFlightWalBuffer(buf: BoundedSnapshotWalBuffer): void {
+    this.inFlightWalBuffers.set(buf.bufId, buf);
+    for (const tKey of buf.getRelevantTables()) {
+      let bucket = this.inFlightWalBuffersByTable.get(tKey);
+      if (!bucket) {
+        bucket = new Set();
+        this.inFlightWalBuffersByTable.set(tKey, bucket);
+      }
+      bucket.add(buf);
+    }
+  }
+
+  private detachWalBufferFromTable(
+    buf: BoundedSnapshotWalBuffer,
+    tKey: string
+  ): void {
+    const bucket = this.inFlightWalBuffersByTable.get(tKey);
+    if (bucket) {
+      bucket.delete(buf);
+      if (bucket.size === 0) {
+        this.inFlightWalBuffersByTable.delete(tKey);
+      }
+    }
+  }
+
+  private unregisterInFlightWalBuffer(buf: BoundedSnapshotWalBuffer): void {
+    if (!this.inFlightWalBuffers.has(buf.bufId)) return;
+    if (!buf.isOverflowed()) {
+      buf.noteSeenLsn(this.globalLastSeenLsn);
+    }
+    this.inFlightWalBuffers.delete(buf.bufId);
+    for (const tKey of buf.getRelevantTables()) {
+      this.detachWalBufferFromTable(buf, tKey);
+    }
+  }
+
+  private createInFlightWalBuffer(
+    relevantTables: Iterable<string>,
+    pushdowns?: ReadonlyMap<string, TablePushdownPredicate>,
+    params?: readonly unknown[],
+    register = true
+  ): BoundedSnapshotWalBuffer {
+    const bufId = this.nextWalBufferId++;
+    const buf = new BoundedSnapshotWalBuffer({
+      bufId,
+      coordinator: this.walBufferCoordinator,
+      relevantTables,
+      pushdowns,
+      params,
+      onExcludeTable: (b, tKey) => this.detachWalBufferFromTable(b, tKey),
+      onUnregister: (b) => this.unregisterInFlightWalBuffer(b),
+    });
+    if (register) {
+      this.registerInFlightWalBuffer(buf);
+    }
+    return buf;
+  }
+
   public get isDraining(): boolean {
     return this.draining;
   }
@@ -422,6 +1257,9 @@ export class LiveQueryManager {
     if (this.idleSweepTimer) {
       clearInterval(this.idleSweepTimer);
       this.idleSweepTimer = null;
+    }
+    for (const buf of [...this.inFlightWalBuffers.values()]) {
+      buf.dispose();
     }
     if (this.ownsIvmStore) {
       this.ivmStore.close();
@@ -711,9 +1549,39 @@ export class LiveQueryManager {
 
     const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
+    const affectedInFlightPhase2 = new Set<{
+      inst: LiveQueryInstance;
+      error: Error | null;
+    }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
 
     this.ivmStore.runInLazyBatch(() => {
+      if (this.inFlightWalBuffersByTable.size > 0 && tx.changes.length > 0) {
+        const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
+        for (const change of tx.changes) {
+          if (change.kind === "truncate") {
+            for (const rel of change.relations) {
+              const bucket = this.inFlightWalBuffersByTable.get(
+                `${rel.schema}.${rel.table}`
+              );
+              if (bucket) {
+                for (const buf of bucket) matchingWalBuffers.add(buf);
+              }
+            }
+          } else {
+            const bucket = this.inFlightWalBuffersByTable.get(
+              `${change.relation.schema}.${change.relation.table}`
+            );
+            if (bucket) {
+              for (const buf of bucket) matchingWalBuffers.add(buf);
+            }
+          }
+        }
+        for (const buf of matchingWalBuffers) {
+          buf.push(tx, coercedCache);
+        }
+      }
+
       // 1. Cross-Query Shared Right Join Pass:
       // Build `deltaB` ONCE per shared right join (updating `(sharedHandle)` base rows),
       // look up ONLY the tenant handles whose private `indexA` currently holds a matching join key,
@@ -764,6 +1632,15 @@ export class LiveQueryManager {
           );
           for (const qh of subHandles) {
             if (!entry.refHandles.has(qh)) continue;
+            const inFlightState = this.inFlightPhase2ByHandle.get(qh);
+            if (
+              inFlightState &&
+              inFlightState.error === null &&
+              !inFlightState.inst.isInvalidated()
+            ) {
+              affectedInFlightPhase2.add(inFlightState);
+              continue;
+            }
             const subInst = this.byHandle.get(qh);
             if (
               subInst &&
@@ -840,6 +1717,20 @@ export class LiveQueryManager {
               inst,
               err: err instanceof Error ? err : new Error(String(err)),
             });
+          }
+        }
+        if (sharedDeltasArg && affectedInFlightPhase2.size > 0) {
+          for (const state of affectedInFlightPhase2) {
+            if (state.error !== null || state.inst.isInvalidated()) continue;
+            try {
+              state.inst.applyInFlightSharedJoinDeltas(
+                tx.lsn,
+                sharedDeltasArg
+              );
+            } catch (err) {
+              state.error =
+                err instanceof Error ? err : new Error(String(err));
+            }
           }
         }
       } finally {
@@ -993,6 +1884,15 @@ export class LiveQueryManager {
       this.unregisterInstance(inst);
       inst.invalidate();
     }
+    for (const state of this.inFlightPhase2ByHandle.values()) {
+      state.error = new LiveQuerySnapshotSupersededError();
+    }
+    this.inFlightPhase2ByHandle.clear();
+    for (const buf of [...this.inFlightWalBuffers.values()]) {
+      buf.dispose();
+    }
+    this.inFlightWalBuffers.clear();
+    this.inFlightWalBuffersByTable.clear();
     this.byHandle.clear();
     this.byQueryKey.clear();
     this.pushdownsByHandle.clear();
@@ -1109,6 +2009,16 @@ export class LiveQueryManager {
       return;
     }
 
+    if (
+      this.maxConcurrentSnapshots > 0 &&
+      this.inflightCreates.size + this.inflightWakes.size >=
+        this.maxConcurrentSnapshots
+    ) {
+      throw new SnapshotWalBufferOverflowError(
+        `Too many concurrent live query snapshots in flight (maxConcurrentSnapshots=${this.maxConcurrentSnapshots})`
+      );
+    }
+
     const wakePromise = (async () => {
       const parsed = await parseLiveSelect(inst.sql, inst.defaultSchema);
       const pushdowns =
@@ -1121,8 +2031,36 @@ export class LiveQueryManager {
         });
       this.pushdownsByHandle.set(inst.handle, pushdowns);
 
-      await this.streamSnapshotsIntoInstance(inst, parsed, pushdowns, true);
-      this.attachSharedJoinsForInstance(inst);
+      const walBuf = this.createInFlightWalBuffer(
+        parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
+        pushdowns,
+        inst.params
+      );
+      try {
+        try {
+          await this.streamSnapshotsIntoInstance(
+            inst,
+            parsed,
+            pushdowns,
+            true,
+            walBuf
+          );
+          this.attachSharedJoinsForInstance(inst);
+        } catch (err) {
+          if (err instanceof LiveSqlValidationError) {
+            this.isolateQueryError(inst, err);
+          } else {
+            this.detachSharedJoinsForHandle(inst.handle);
+            this.ivmStore.deleteQueryAll(inst.handle);
+          }
+          throw err;
+        } finally {
+          this.unregisterInFlightWalBuffer(walBuf);
+        }
+        this.replayBufferedWalOnInstance(inst, walBuf);
+      } finally {
+        walBuf.dispose();
+      }
     })().finally(() => {
       this.inflightWakes.delete(inst.handle);
     });
@@ -1284,6 +2222,16 @@ export class LiveQueryManager {
     const inflight = this.inflightCreates.get(queryKey);
     if (inflight) return inflight;
 
+    if (
+      this.maxConcurrentSnapshots > 0 &&
+      this.inflightCreates.size + this.inflightWakes.size >=
+        this.maxConcurrentSnapshots
+    ) {
+      throw new SnapshotWalBufferOverflowError(
+        `Too many concurrent live query snapshots in flight (maxConcurrentSnapshots=${this.maxConcurrentSnapshots})`
+      );
+    }
+
     this.enforcePersistentQueryQuotasBeforeCreate(principalId);
 
     if (principalId) {
@@ -1392,46 +2340,89 @@ export class LiveQueryManager {
       maxQueryWorkBudget: this.maxQueryWorkBudget,
     });
 
-    try {
-      const metas = await this.streamSnapshotsIntoInstance(
-        inst,
-        parsed,
-        pushdowns,
-        false
-      );
+    const walBuf = this.createInFlightWalBuffer(
+      parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
+      pushdowns,
+      params
+    );
 
-      if (
-        this.publicationManager &&
-        parsed.baseTables.length > 0 &&
-        !publishedPreSnapshot
-      ) {
-        const snapRels: PublishedRelation[] = [...metas.values()].map((m) => ({
-          oid: m.relation.oid,
-          schema: m.relation.schema,
-          table: m.relation.table,
-        }));
-        await this.publicationManager.addShape(handle, snapRels);
+    try {
+      try {
+        await this.streamSnapshotsIntoInstance(
+          inst,
+          parsed,
+          pushdowns,
+          false,
+          walBuf,
+          async (metas) => {
+            if (
+              this.publicationManager &&
+              parsed.baseTables.length > 0 &&
+              !publishedPreSnapshot
+            ) {
+              const snapRels: PublishedRelation[] = [...metas.values()].map(
+                (m) => ({
+                  oid: m.relation.oid,
+                  schema: m.relation.schema,
+                  table: m.relation.table,
+                })
+              );
+              await this.publicationManager.addShape(handle, snapRels);
+            }
+          }
+        );
+      } catch (err) {
+        this.unregisterInFlightWalBuffer(walBuf);
+        this.detachSharedJoinsForHandle(handle);
+        this.pushdownsByHandle.delete(handle);
+        this.ivmStore.deleteQueryAll(handle);
+        try {
+          this.store.deleteShape(handle);
+        } catch {
+          // Best-effort cleanup
+        }
+        if (this.publicationManager && parsed.baseTables.length > 0) {
+          await this.publicationManager.removeShape(handle).catch(() => {});
+        }
+        throw err;
+      }
+
+      this.unregisterInFlightWalBuffer(walBuf);
+      try {
+        this.replayBufferedWalOnInstance(inst, walBuf);
+      } catch (err) {
+        this.detachSharedJoinsForHandle(handle);
+        this.pushdownsByHandle.delete(handle);
+        this.ivmStore.deleteQueryAll(handle);
+        try {
+          this.store.deleteShape(handle);
+        } catch {
+          // Best-effort cleanup
+        }
+        if (this.publicationManager && parsed.baseTables.length > 0) {
+          await this.publicationManager.removeShape(handle).catch(() => {});
+        }
+        throw err;
       }
       if (expectedEpoch !== this.resetEpoch) {
+        this.detachSharedJoinsForHandle(handle);
+        this.pushdownsByHandle.delete(handle);
+        this.ivmStore.deleteQueryAll(handle);
+        try {
+          this.store.deleteShape(handle);
+        } catch {
+          // Best-effort cleanup
+        }
+        if (this.publicationManager && parsed.baseTables.length > 0) {
+          await this.publicationManager.removeShape(handle).catch(() => {});
+        }
         throw new LiveQuerySnapshotSupersededError();
       }
-    } catch (err) {
-      this.detachSharedJoinsForHandle(handle);
-      this.pushdownsByHandle.delete(handle);
-      this.ivmStore.deleteQueryAll(handle);
-      try {
-        this.store.deleteShape(handle);
-      } catch {
-        // Best-effort cleanup
-      }
-      if (this.publicationManager && parsed.baseTables.length > 0) {
-        await this.publicationManager.removeShape(handle).catch(() => {});
-      }
-      throw err;
+      this.registerInstance(inst);
+      return inst;
+    } finally {
+      walBuf.dispose();
     }
-
-    this.registerInstance(inst);
-    return inst;
   }
 
   /**
@@ -1442,12 +2433,18 @@ export class LiveQueryManager {
     inst: LiveQueryInstance,
     parsed: ParsedLiveSelect,
     pushdowns: ReadonlyMap<string, TablePushdownPredicate>,
-    isRehydrate: boolean
+    isRehydrate: boolean,
+    preSnapshotWalBuf?: BoundedSnapshotWalBuffer,
+    beforeComplete?: (
+      metas: ReadonlyMap<string, TableSnapshotMeta>
+    ) => Promise<void>
   ): Promise<Map<string, TableSnapshotMeta>> {
     const metas = new Map<string, TableSnapshotMeta>();
 
     if (parsed.baseTables.length === 0) {
       inst.beginStreamingInit(metas, { isRehydrate });
+      await beforeComplete?.(metas);
+      preSnapshotWalBuf?.throwIfOverflowed();
       if (isRehydrate) {
         inst.completeStreamingRehydrate([], new Set());
       } else {
@@ -1499,9 +2496,14 @@ export class LiveQueryManager {
       };
 
       let began = false;
+      let batchCount = 0;
       const finalMeta = await this.snapshotProvider.queryTableSnapshotStream(
         def,
-        (batchRows, batchMeta) => {
+        async (batchRows, batchMeta) => {
+          if (batchCount++ > 0) {
+            await yieldToEventLoop();
+          }
+          preSnapshotWalBuf?.throwIfOverflowed();
           this.recordKnownRelation(batchMeta.relation);
           if (batchMeta.lsn > this.globalLastSeenLsn) {
             this.globalLastSeenLsn = batchMeta.lsn;
@@ -1522,6 +2524,7 @@ export class LiveQueryManager {
         this.knownRelationsByName.get(tKey)
       );
 
+      preSnapshotWalBuf?.throwIfOverflowed();
       this.recordKnownRelation(finalMeta.relation);
       if (finalMeta.lsn > this.globalLastSeenLsn) {
         this.globalLastSeenLsn = finalMeta.lsn;
@@ -1531,6 +2534,8 @@ export class LiveQueryManager {
         inst.beginStreamingInit(metas, { isRehydrate });
       }
 
+      await beforeComplete?.(metas);
+      preSnapshotWalBuf?.throwIfOverflowed();
       if (isRehydrate) {
         inst.completeStreamingRehydrate(statelessRehydrateOps, seenStatelessKeys);
       } else {
@@ -1556,6 +2561,9 @@ export class LiveQueryManager {
       }
       inst.beginStreamingInit(metas, { isRehydrate });
       const sharedDescs = inst.getSharedRightTables();
+      if (sharedDescs.size > 0) {
+        preSnapshotWalBuf?.excludeTables(sharedDescs.keys());
+      }
 
       // Phase 1: Ensure any shared right-hand equijoin tables are populated FIRST!
       for (const [tKey, desc] of sharedDescs) {
@@ -1574,59 +2582,126 @@ export class LiveQueryManager {
         });
       }
 
-      // Phase 2: Stream ONLY `inst`'s private/partitioned tables (`!sharedDescs.has(tKey)`)!
-      for (const qt of parsed.baseTables) {
-        const tKey = `${qt.schema}.${qt.table}`;
-        if (sharedDescs.has(tKey)) continue;
-        const push = pushdowns.get(tKey);
-        const def: ShapeDefinition = {
-          schema: qt.schema,
-          table: qt.table,
-          ...(push?.whereSql ? { where: push.whereSql } : {}),
-          ...(push?.whereParams ? { params: push.whereParams } : {}),
-          replica: "full",
-        };
+      const phase2State =
+        sharedDescs.size > 0
+          ? { inst, error: null as Error | null }
+          : null;
 
-        if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
-          const tableMeta = await this.snapshotProvider.queryTableSnapshotStream(
-            def,
-            (batchRows, batchMeta) => {
-              metas.set(tKey, batchMeta);
+      // Phase 2: Stream ONLY `inst`'s private/partitioned tables (`!sharedDescs.has(tKey)`)!
+      const runPhase2 = async (): Promise<void> => {
+        for (const qt of parsed.baseTables) {
+          if (phase2State?.error) throw phase2State.error;
+          const tKey = `${qt.schema}.${qt.table}`;
+          if (sharedDescs.has(tKey)) continue;
+          const push = pushdowns.get(tKey);
+          const def: ShapeDefinition = {
+            schema: qt.schema,
+            table: qt.table,
+            ...(push?.whereSql ? { where: push.whereSql } : {}),
+            ...(push?.whereParams ? { params: push.whereParams } : {}),
+            replica: "full",
+          };
+
+          if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
+            let batchCount = 0;
+            const tableMeta = await this.snapshotProvider.queryTableSnapshotStream(
+              def,
+              async (batchRows, batchMeta) => {
+                if (batchCount++ > 0) {
+                  await yieldToEventLoop();
+                }
+                if (phase2State?.error) throw phase2State.error;
+                preSnapshotWalBuf?.throwIfOverflowed();
+                metas.set(tKey, batchMeta);
+                const ops = inst.ingestSnapshotRowsBatch(
+                  tKey,
+                  batchRows,
+                  seenStatelessKeys
+                );
+                for (const op of ops) statelessRehydrateOps.push(op);
+              },
+              this.snapshotBatchSize,
+              this.knownRelationsByName.get(tKey)
+            );
+            if (phase2State?.error) throw phase2State.error;
+            preSnapshotWalBuf?.throwIfOverflowed();
+            metas.set(tKey, tableMeta);
+            this.recordKnownRelation(tableMeta.relation);
+            if (tableMeta.lsn > this.globalLastSeenLsn) {
+              this.globalLastSeenLsn = tableMeta.lsn;
+            }
+          } else {
+            const snap = await this.snapshotProvider.queryTableSnapshot(def);
+            if (phase2State?.error) throw phase2State.error;
+            preSnapshotWalBuf?.throwIfOverflowed();
+            this.recordKnownRelation(snap.relation);
+            if (snap.lsn > this.globalLastSeenLsn) {
+              this.globalLastSeenLsn = snap.lsn;
+            }
+            metas.set(tKey, {
+              relation: snap.relation,
+              lsn: snap.lsn,
+              pgSnapshot: snap.pgSnapshot,
+            });
+            for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
+              if (i > 0) {
+                await yieldToEventLoop();
+              }
+              if (phase2State?.error) throw phase2State.error;
+              preSnapshotWalBuf?.throwIfOverflowed();
               const ops = inst.ingestSnapshotRowsBatch(
                 tKey,
-                batchRows,
+                snap.rows.slice(i, i + this.snapshotBatchSize),
                 seenStatelessKeys
               );
               for (const op of ops) statelessRehydrateOps.push(op);
-            },
-            this.snapshotBatchSize,
-            this.knownRelationsByName.get(tKey)
-          );
-          metas.set(tKey, tableMeta);
-          this.recordKnownRelation(tableMeta.relation);
-          if (tableMeta.lsn > this.globalLastSeenLsn) {
-            this.globalLastSeenLsn = tableMeta.lsn;
-          }
-        } else {
-          const snap = await this.snapshotProvider.queryTableSnapshot(def);
-          this.recordKnownRelation(snap.relation);
-          if (snap.lsn > this.globalLastSeenLsn) {
-            this.globalLastSeenLsn = snap.lsn;
-          }
-          metas.set(tKey, {
-            relation: snap.relation,
-            lsn: snap.lsn,
-            pgSnapshot: snap.pgSnapshot,
-          });
-          for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-            const ops = inst.ingestSnapshotRowsBatch(
-              tKey,
-              snap.rows.slice(i, i + this.snapshotBatchSize),
-              seenStatelessKeys
-            );
-            for (const op of ops) statelessRehydrateOps.push(op);
+            }
           }
         }
+      };
+
+      if (phase2State) {
+        this.inFlightPhase2ByHandle.set(inst.handle, phase2State);
+        let phase2Completed = false;
+        try {
+          await runPhase2();
+          if (phase2State.error) throw phase2State.error;
+          preSnapshotWalBuf?.throwIfOverflowed();
+          await beforeComplete?.(metas);
+          if (phase2State.error) throw phase2State.error;
+          preSnapshotWalBuf?.throwIfOverflowed();
+          phase2Completed = true;
+        } finally {
+          this.inFlightPhase2ByHandle.delete(inst.handle);
+          if (!phase2Completed) {
+            this.detachSharedJoinsForHandle(inst.handle);
+            this.ivmStore.deleteQueryAll(inst.handle);
+            if (
+              phase2State.error &&
+              this.byHandle.get(inst.handle) === inst
+            ) {
+              this.isolateQueryError(inst, phase2State.error);
+            }
+          }
+        }
+        for (const [tKey, desc] of sharedDescs) {
+          const entry = this.activeSharedJoins.get(desc.sharedHandle);
+          if (entry) {
+            metas.set(tKey, {
+              relation: entry.relation,
+              lsn:
+                entry.lastAppliedLsn > entry.snapshotLsn
+                  ? entry.lastAppliedLsn
+                  : entry.snapshotLsn,
+              pgSnapshot: entry.pgSnapshot,
+            });
+          }
+        }
+      } else {
+        await runPhase2();
+        preSnapshotWalBuf?.throwIfOverflowed();
+        await beforeComplete?.(metas);
+        preSnapshotWalBuf?.throwIfOverflowed();
       }
 
       // Refresh exact per-table snapshot fences (`snapshotLsn` & `pgSnapshot`) captured from each stream
@@ -1666,6 +2741,7 @@ export class LiveQueryManager {
       })
     );
 
+    preSnapshotWalBuf?.throwIfOverflowed();
     inst.beginStreamingInit(metas, { isRehydrate });
     const sharedDescs = inst.getSharedRightTables();
 
@@ -1673,10 +2749,11 @@ export class LiveQueryManager {
     for (const [tKey, snap] of snapshots) {
       const desc = sharedDescs.get(tKey);
       if (!desc) continue;
-      const sharedEntry = this.populateSharedRightJoinFromLoadedSnapshot(
+      const sharedEntry = await this.populateSharedRightJoinFromLoadedSnapshot(
         desc,
         pushdowns.get(tKey),
-        snap
+        snap,
+        preSnapshotWalBuf
       );
       this.bindHandleToSharedJoin(inst.handle, sharedEntry);
       metas.set(tKey, {
@@ -1688,18 +2765,78 @@ export class LiveQueryManager {
         pgSnapshot: sharedEntry.pgSnapshot,
       });
     }
+    if (sharedDescs.size > 0) {
+      preSnapshotWalBuf?.excludeTables(sharedDescs.keys());
+    }
+
+    const fallbackPhase2State =
+      sharedDescs.size > 0
+        ? { inst, error: null as Error | null }
+        : null;
 
     // Phase 2: Ingest private tables (`!sharedDescs.has(tKey)`)
-    for (const [tKey, snap] of snapshots) {
-      if (sharedDescs.has(tKey)) continue;
-      for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-        const ops = inst.ingestSnapshotRowsBatch(
-          tKey,
-          snap.rows.slice(i, i + this.snapshotBatchSize),
-          seenStatelessKeys
-        );
-        for (const op of ops) statelessRehydrateOps.push(op);
+    const runFallbackPhase2 = async (): Promise<void> => {
+      for (const [tKey, snap] of snapshots) {
+        if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
+        if (sharedDescs.has(tKey)) continue;
+        for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
+          if (i > 0) {
+            await yieldToEventLoop();
+          }
+          if (fallbackPhase2State?.error) throw fallbackPhase2State.error;
+          preSnapshotWalBuf?.throwIfOverflowed();
+          const ops = inst.ingestSnapshotRowsBatch(
+            tKey,
+            snap.rows.slice(i, i + this.snapshotBatchSize),
+            seenStatelessKeys
+          );
+          for (const op of ops) statelessRehydrateOps.push(op);
+        }
       }
+    };
+
+    if (fallbackPhase2State) {
+      this.inFlightPhase2ByHandle.set(inst.handle, fallbackPhase2State);
+      let phase2Completed = false;
+      try {
+        await runFallbackPhase2();
+        if (fallbackPhase2State.error) throw fallbackPhase2State.error;
+        preSnapshotWalBuf?.throwIfOverflowed();
+        await beforeComplete?.(metas);
+        if (fallbackPhase2State.error) throw fallbackPhase2State.error;
+        preSnapshotWalBuf?.throwIfOverflowed();
+        phase2Completed = true;
+      } finally {
+        this.inFlightPhase2ByHandle.delete(inst.handle);
+        if (!phase2Completed) {
+          this.detachSharedJoinsForHandle(inst.handle);
+          this.ivmStore.deleteQueryAll(inst.handle);
+          if (
+            fallbackPhase2State.error &&
+            this.byHandle.get(inst.handle) === inst
+          ) {
+            this.isolateQueryError(inst, fallbackPhase2State.error);
+          }
+        }
+      }
+      for (const [tKey, desc] of sharedDescs) {
+        const entry = this.activeSharedJoins.get(desc.sharedHandle);
+        if (entry) {
+          metas.set(tKey, {
+            relation: entry.relation,
+            lsn:
+              entry.lastAppliedLsn > entry.snapshotLsn
+                ? entry.lastAppliedLsn
+                : entry.snapshotLsn,
+            pgSnapshot: entry.pgSnapshot,
+          });
+        }
+      }
+    } else {
+      await runFallbackPhase2();
+      preSnapshotWalBuf?.throwIfOverflowed();
+      await beforeComplete?.(metas);
+      preSnapshotWalBuf?.throwIfOverflowed();
     }
 
     inst.refreshTableFencesMeta(metas);
@@ -1825,38 +2962,75 @@ export class LiveQueryManager {
         refHandles: new Set(),
       };
 
-      if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
-        const finalMeta = await this.snapshotProvider.queryTableSnapshotStream(
-          def,
-          (batchRows, batchMeta) => {
-            entry.relation = batchMeta.relation;
-            entry.snapshotLsn = batchMeta.lsn;
-            entry.pgSnapshot = batchMeta.pgSnapshot;
-            this.ingestSharedJoinSnapshotBatch(entry, batchRows);
-          },
-          this.snapshotBatchSize,
-          this.knownRelationsByName.get(desc.tableKey) ?? desc.relation
-        );
-        entry.relation = finalMeta.relation;
-        entry.snapshotLsn = finalMeta.lsn;
-        entry.pgSnapshot = finalMeta.pgSnapshot;
-      } else {
-        const snap = await this.snapshotProvider.queryTableSnapshot(def);
-        entry.relation = snap.relation;
-        entry.snapshotLsn = snap.lsn;
-        entry.pgSnapshot = snap.pgSnapshot;
-        for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-          this.ingestSharedJoinSnapshotBatch(
-            entry,
-            snap.rows.slice(i, i + this.snapshotBatchSize)
-          );
-        }
-      }
+      const pushdownMap = pushdown
+        ? new Map([[desc.tableKey, pushdown]])
+        : undefined;
+      const walBuf = this.createInFlightWalBuffer(
+        [desc.tableKey],
+        pushdownMap,
+        []
+      );
 
-      entry.lastAppliedLsn = entry.snapshotLsn;
+      try {
+        try {
+          if (typeof this.snapshotProvider.queryTableSnapshotStream === "function") {
+            let batchCount = 0;
+            const finalMeta = await this.snapshotProvider.queryTableSnapshotStream(
+              def,
+              async (batchRows, batchMeta) => {
+                if (batchCount++ > 0) {
+                  await yieldToEventLoop();
+                }
+                walBuf.throwIfOverflowed();
+                entry.relation = batchMeta.relation;
+                entry.snapshotLsn = batchMeta.lsn;
+                entry.pgSnapshot = batchMeta.pgSnapshot;
+                this.ingestSharedJoinSnapshotBatch(entry, batchRows);
+              },
+              this.snapshotBatchSize,
+              this.knownRelationsByName.get(desc.tableKey) ?? desc.relation
+            );
+            walBuf.throwIfOverflowed();
+            entry.relation = finalMeta.relation;
+            entry.snapshotLsn = finalMeta.lsn;
+            entry.pgSnapshot = finalMeta.pgSnapshot;
+          } else {
+            const snap = await this.snapshotProvider.queryTableSnapshot(def);
+            walBuf.throwIfOverflowed();
+            entry.relation = snap.relation;
+            entry.snapshotLsn = snap.lsn;
+            entry.pgSnapshot = snap.pgSnapshot;
+            for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
+              if (i > 0) {
+                await yieldToEventLoop();
+              }
+              walBuf.throwIfOverflowed();
+              this.ingestSharedJoinSnapshotBatch(
+                entry,
+                snap.rows.slice(i, i + this.snapshotBatchSize)
+              );
+            }
+          }
+        } catch (err) {
+          this.ivmStore.clearSharedIndex(desc.sharedHandle);
+          throw err;
+        } finally {
+          this.unregisterInFlightWalBuffer(walBuf);
+        }
+
+        entry.lastAppliedLsn = entry.snapshotLsn;
+        try {
+          this.replayBufferedWalOnSharedEntry(entry, walBuf);
+        } catch (err) {
+          this.ivmStore.clearSharedIndex(desc.sharedHandle);
+          throw err;
+        }
+      } finally {
+        walBuf.dispose();
+      }
       this.recordKnownRelation(entry.relation);
-      if (entry.snapshotLsn > this.globalLastSeenLsn) {
-        this.globalLastSeenLsn = entry.snapshotLsn;
+      if (entry.lastAppliedLsn > this.globalLastSeenLsn) {
+        this.globalLastSeenLsn = entry.lastAppliedLsn;
       }
       this.persistSharedJoinMeta(entry);
       this.registerSharedJoinEntry(entry);
@@ -1869,39 +3043,168 @@ export class LiveQueryManager {
     return initPromise;
   }
 
-  private populateSharedRightJoinFromLoadedSnapshot(
+  private async populateSharedRightJoinFromLoadedSnapshot(
     desc: SharedRightTableDescriptor,
     pushdown: TablePushdownPredicate | undefined,
-    snap: TableSnapshot
-  ): SharedRightJoinEntry {
+    snap: TableSnapshot,
+    preSnapshotWalBuf?: BoundedSnapshotWalBuffer
+  ): Promise<SharedRightJoinEntry> {
     const existing = this.activeSharedJoins.get(desc.sharedHandle);
     if (existing) return existing;
 
-    this.ivmStore.clearSharedIndex(desc.sharedHandle);
-    const entry: SharedRightJoinEntry = {
-      sharedHandle: desc.sharedHandle,
-      tableKey: desc.tableKey,
-      relation: snap.relation,
-      snapshotLsn: snap.lsn,
-      pgSnapshot: snap.pgSnapshot,
-      lastAppliedLsn: snap.lsn,
-      pkColumns: snap.relation.columns
-        .filter((c) => c.isKey)
-        .map((c) => c.name),
-      rowGate: compileTableRowGate(pushdown, snap.relation, []),
-      descriptor: desc,
-      refHandles: new Set(),
-    };
+    const inflight = this.inflightSharedJoinInits.get(desc.sharedHandle);
+    if (inflight) return inflight;
 
-    for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
-      this.ingestSharedJoinSnapshotBatch(
-        entry,
-        snap.rows.slice(i, i + this.snapshotBatchSize)
+    const initPromise = (async (): Promise<SharedRightJoinEntry> => {
+      const again = this.activeSharedJoins.get(desc.sharedHandle);
+      if (again) return again;
+
+      const pushdownMap = pushdown
+        ? new Map([[desc.tableKey, pushdown]])
+        : undefined;
+      const walBuf = this.createInFlightWalBuffer(
+        [desc.tableKey],
+        pushdownMap,
+        [],
+        false
       );
+
+      try {
+        if (preSnapshotWalBuf) {
+          walBuf.seedFrom(preSnapshotWalBuf);
+        }
+        this.registerInFlightWalBuffer(walBuf);
+
+        this.ivmStore.clearSharedIndex(desc.sharedHandle);
+        const entry: SharedRightJoinEntry = {
+          sharedHandle: desc.sharedHandle,
+          tableKey: desc.tableKey,
+          relation: snap.relation,
+          snapshotLsn: snap.lsn,
+          pgSnapshot: snap.pgSnapshot,
+          lastAppliedLsn: snap.lsn,
+          pkColumns: snap.relation.columns
+            .filter((c) => c.isKey)
+            .map((c) => c.name),
+          rowGate: compileTableRowGate(pushdown, snap.relation, []),
+          descriptor: desc,
+          refHandles: new Set(),
+        };
+
+        try {
+          for (let i = 0; i < snap.rows.length; i += this.snapshotBatchSize) {
+            if (i > 0) {
+              await yieldToEventLoop();
+            }
+            walBuf.throwIfOverflowed();
+            this.ingestSharedJoinSnapshotBatch(
+              entry,
+              snap.rows.slice(i, i + this.snapshotBatchSize)
+            );
+          }
+        } catch (err) {
+          this.ivmStore.clearSharedIndex(desc.sharedHandle);
+          throw err;
+        } finally {
+          this.unregisterInFlightWalBuffer(walBuf);
+        }
+
+        try {
+          this.replayBufferedWalOnSharedEntry(entry, walBuf);
+        } catch (err) {
+          this.ivmStore.clearSharedIndex(desc.sharedHandle);
+          throw err;
+        }
+        this.persistSharedJoinMeta(entry);
+        this.registerSharedJoinEntry(entry);
+        return entry;
+      } finally {
+        walBuf.dispose();
+      }
+    })().finally(() => {
+      this.inflightSharedJoinInits.delete(desc.sharedHandle);
+    });
+
+    this.inflightSharedJoinInits.set(desc.sharedHandle, initPromise);
+    return initPromise;
+  }
+
+  private replayBufferedWalOnSharedEntry(
+    entry: SharedRightJoinEntry,
+    walBuf: BoundedSnapshotWalBuffer
+  ): void {
+    walBuf.throwIfOverflowed();
+    if (walBuf.hasEntries()) {
+      this.ivmStore.runInLazyBatch(() => {
+        walBuf.forEachTransaction((tx) => {
+          if (!this.shouldApplyTxToSharedEntry(tx, entry)) return;
+          const deltaB = this.buildSharedJoinDeltaForTx(
+            entry,
+            tx,
+            new WeakMap()
+          );
+          if (deltaB.size > 0) {
+            this.ivmStore.commitSharedDeltaMap(entry.sharedHandle, deltaB);
+          }
+          if (tx.lsn > entry.lastAppliedLsn) {
+            entry.lastAppliedLsn = tx.lsn;
+          }
+        });
+      });
     }
-    this.persistSharedJoinMeta(entry);
-    this.registerSharedJoinEntry(entry);
-    return entry;
+    if (walBuf.getMaxSeenLsn() > entry.lastAppliedLsn) {
+      entry.lastAppliedLsn = walBuf.getMaxSeenLsn();
+    }
+  }
+
+  private replayBufferedWalOnInstance(
+    inst: LiveQueryInstance,
+    walBuf: BoundedSnapshotWalBuffer
+  ): void {
+    walBuf.throwIfOverflowed();
+    if (!walBuf.hasEntries()) {
+      inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
+      return;
+    }
+    const sharedDescs = inst.getSharedRightTables();
+    try {
+      this.ivmStore.runInLazyBatch(() => {
+        walBuf.forEachTransaction((tx) => {
+          if (sharedDescs.size > 0) {
+            const privateChanges = tx.changes.filter((c) => {
+              if (c.kind === "truncate") {
+                return c.relations.some(
+                  (r) => !sharedDescs.has(`${r.schema}.${r.table}`)
+                );
+              }
+              return !sharedDescs.has(
+                `${c.relation.schema}.${c.relation.table}`
+              );
+            });
+            if (privateChanges.length === 0) return;
+            inst.applyTransaction({ ...tx, changes: privateChanges });
+          } else {
+            inst.applyTransaction(tx);
+          }
+        });
+      });
+      inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (this.byHandle.get(inst.handle) === inst) {
+        this.isolateQueryError(inst, error);
+      } else {
+        this.detachSharedJoinsForHandle(inst.handle);
+        this.pushdownsByHandle.delete(inst.handle);
+        inst.invalidate();
+        try {
+          this.store.deleteShape(inst.handle);
+        } catch {
+          // Ignore secondary storage cleanup errors
+        }
+      }
+      throw error;
+    }
   }
 
   private ingestSharedJoinSnapshotBatch(
@@ -2551,26 +3854,61 @@ export class LiveQueryManager {
           maxQueryWorkBudget: this.maxQueryWorkBudget,
         });
 
-        const metas = await this.streamSnapshotsIntoInstance(
-          inst,
-          parsed,
+        const walBuf = this.createInFlightWalBuffer(
+          parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
           pushdowns,
-          true
+          params
         );
-
-        this.registerInstance(inst);
-        if (this.publicationManager && parsed.baseTables.length > 0) {
-          const snapRels: PublishedRelation[] = [...metas.values()].map(
-            (m) => ({
-              oid: m.relation.oid,
-              schema: m.relation.schema,
-              table: m.relation.table,
-            })
-          );
-          this.pendingPublicationRels.set(handle, {
-            rels: snapRels,
-            fromPersistedIvm: false,
-          });
+        try {
+          let metas: Map<string, TableSnapshotMeta>;
+          try {
+            metas = await this.streamSnapshotsIntoInstance(
+              inst,
+              parsed,
+              pushdowns,
+              true,
+              walBuf,
+              async (streamedMetas) => {
+                if (
+                  !this.deferPublicationRestore &&
+                  this.publicationManager &&
+                  parsed.baseTables.length > 0
+                ) {
+                  const snapRels: PublishedRelation[] = [
+                    ...streamedMetas.values(),
+                  ].map((m) => ({
+                    oid: m.relation.oid,
+                    schema: m.relation.schema,
+                    table: m.relation.table,
+                  }));
+                  await this.publicationManager.addShape(handle, snapRels);
+                }
+              }
+            );
+          } finally {
+            this.unregisterInFlightWalBuffer(walBuf);
+          }
+          this.replayBufferedWalOnInstance(inst, walBuf);
+          this.registerInstance(inst);
+          if (
+            this.deferPublicationRestore &&
+            this.publicationManager &&
+            parsed.baseTables.length > 0
+          ) {
+            const snapRels: PublishedRelation[] = [...metas.values()].map(
+              (m) => ({
+                oid: m.relation.oid,
+                schema: m.relation.schema,
+                table: m.relation.table,
+              })
+            );
+            this.pendingPublicationRels.set(handle, {
+              rels: snapRels,
+              fromPersistedIvm: false,
+            });
+          }
+        } finally {
+          walBuf.dispose();
         }
       } catch (err) {
         this.pendingPublicationRels.delete(handle);

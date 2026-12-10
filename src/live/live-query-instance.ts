@@ -370,6 +370,8 @@ const EMPTY_SHARED_RIGHT_TABLES: ReadonlyMap<
   string,
   SharedRightTableDescriptor
 > = new Map();
+const EMPTY_TABLE_DELTAS: ReadonlyMap<string, Array<[RowData, number]>> =
+  new Map();
 
 export class LiveQueryInstance {
   public readonly handle: string;
@@ -514,6 +516,22 @@ export class LiveQueryInstance {
     if (maxLsn > this.streamingMaxSnapLsn) {
       this.streamingMaxSnapLsn = maxLsn;
     }
+  }
+
+  /**
+   * Advances an in-flight Phase-2 streaming snapshot circuit by `A_ingested_so_far ⋈ ΔB`
+   * synchronously during `LiveQueryManager.applyTransaction` (while `(sharedHandle, 0)` still
+   * holds `B_old`), so WAL ingestion NEVER waits on private-table PostgreSQL snapshot I/O!
+   */
+  public applyInFlightSharedJoinDeltas(
+    lsn: bigint,
+    externalSharedDeltas: ExternalSharedDeltaMap
+  ): void {
+    if (this.invalidated || !this.circuit) return;
+    if (lsn > this.streamingMaxSnapLsn) {
+      this.streamingMaxSnapLsn = lsn;
+    }
+    this.circuit.pushTableDeltas(EMPTY_TABLE_DELTAS, externalSharedDeltas);
   }
 
   private activeStreamCount = 0;
@@ -824,6 +842,12 @@ export class LiveQueryInstance {
 
   public getGlobalLastSeenLsn(): bigint {
     return this.globalLastSeenLsn;
+  }
+
+  public advanceGlobalLastSeenLsn(lsn: bigint): void {
+    if (lsn > this.globalLastSeenLsn) {
+      this.globalLastSeenLsn = lsn;
+    }
   }
 
   public getColumns(): readonly CompiledColumnMeta[] {
@@ -1274,7 +1298,7 @@ export class LiveQueryInstance {
     } else {
       this.executionMode = "dbsp";
       this.statelessPlan = null;
-      this.circuit = compileLiveSql({
+      const compiledCircuit = compileLiveSql({
         sql: this.sql,
         params: this.params,
         catalog,
@@ -1288,12 +1312,24 @@ export class LiveQueryInstance {
           pushdowns: this.pushdownByTable,
         },
       });
+      const planCompatible =
+        persisted.planSignature !== undefined
+          ? persisted.planSignature === compiledCircuit.planSignature
+          : !compiledCircuit.usesAlgebraicExtrema && !compiledCircuit.usesTopK;
+      if (!planCompatible) {
+        this.circuit = null;
+        return false;
+      }
+      this.circuit = compiledCircuit;
       this.columns = this.circuit.columns;
       if (this.circuit.hasOrderBy) {
         this.currentOutputRanks = computeRankMap(
           this.circuit.getKeyedRowMap(),
           true
         );
+      }
+      if (persisted.planSignature === undefined) {
+        this.persistQueryMetaToIvmStore(persisted.lastAppliedLsn);
       }
     }
 
@@ -2115,6 +2151,7 @@ export class LiveQueryInstance {
       executionMode: this.executionMode,
       lastAppliedLsn: lsn,
       fences,
+      ...(this.circuit ? { planSignature: this.circuit.planSignature } : {}),
     });
   }
 

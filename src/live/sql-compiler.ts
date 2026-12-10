@@ -171,6 +171,12 @@ export interface CompiledLiveSqlCircuit {
   readonly graph: D2;
   readonly columns: readonly CompiledColumnMeta[];
   readonly hasOrderBy: boolean;
+  /** Deterministic stateful operator signature for zero-resnapshot restart compatibility checks. */
+  readonly planSignature: string;
+  /** `true` when any `GROUP BY` / global aggregate uses `O(log U)` B-tree `min` or `max`. */
+  readonly usesAlgebraicExtrema: boolean;
+  /** `true` when any `ORDER BY ... LIMIT/OFFSET` operator uses `ivm_topk_entries` sort keys. */
+  readonly usesTopK: boolean;
   /** Parameter-free right-hand equijoin tables managed via cross-query shared SQLite B-trees. */
   readonly sharedRightTables: ReadonlyMap<string, SharedRightTableDescriptor>;
   /** Push base-table row deltas (`+1` for insert, `-1` for delete) and step the IVM graph. */
@@ -430,68 +436,101 @@ function createInMemoryOperatorBackend(
 function createSqliteOperatorBackend(
   binding: SqliteCircuitStateBinding,
   getActiveExternalSharedDeltas: () => ExternalSharedDeltaMap | null,
-  chargeWork?: (units: number) => void
+  planRecorder: {
+    tokens: string[];
+    usesAlgebraicExtrema: boolean;
+    usesTopK: boolean;
+  },
+  chargeWork?: (units: number) => void,
+  chargeMaterializedState?: (deltaUnits: number) => void
 ): OperatorBackend {
   let opCounter = 0;
   return {
     opJoin(other, mode) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`J${id}:${mode}`);
       return createSqliteJoinOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
+        id,
         other,
         mode,
         chargeWork
       );
     },
     opReduce(fn) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`R${id}`);
       return createSqliteReduceOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
-        fn
+        id,
+        fn,
+        chargeWork
       );
     },
     opDistinct(by) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`D${id}`);
       return createSqliteDistinctOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
-        by
+        id,
+        by,
+        chargeWork
       );
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`TK${id}:sk5`);
+      planRecorder.usesTopK = true;
       return createSqliteTopKOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
+        id,
         sortNodes,
         limitNode,
         offsetNode,
         evalCtx,
-        canonicalTupleKey
+        canonicalTupleKey,
+        chargeWork,
+        chargeMaterializedState
       );
     },
     opExistsSummary() {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`EX${id}`);
       return createSqliteExistsSummaryOperator(
         binding.store,
         binding.handle,
-        ++opCounter
+        id
       );
     },
     opAlgebraicGroupBy(opts) {
+      const id = ++opCounter;
+      const specSig = opts.specs
+        .map((s) => `${s.kind}${s.temporalStrings ? "@t4" : ""}`)
+        .join(",");
+      planRecorder.tokens.push(`AG${id}[${specSig}]`);
+      if (opts.specs.some((s) => s.kind === "min" || s.kind === "max")) {
+        planRecorder.usesAlgebraicExtrema = true;
+      }
       return createSqliteAlgebraicGroupByOperator({
         store: binding.store,
         handle: binding.handle,
-        opId: ++opCounter,
+        opId: id,
         ...opts,
+        chargeWork,
+        chargeMaterializedState,
       });
     },
     opSharedRightJoin(sharedRightHandle, other, mode) {
+      const id = ++opCounter;
+      planRecorder.tokens.push(`SJ${id}:${mode}:${sharedRightHandle}`);
       return createSqliteSharedRightJoinOperator(
         binding.store,
         binding.handle,
-        ++opCounter,
+        id,
         sharedRightHandle,
         other,
         mode,
@@ -537,6 +576,7 @@ export function compileLiveSqlCircuit(options: {
     options.maxQueryWorkBudget ?? DEFAULT_MAX_QUERY_WORK_UNITS;
   let stepWorkUnits = 0;
   let totalMaterializedOutputRows = 0;
+  let totalMaterializedStateUnits = 0;
 
   const chargeWork = (units: number): void => {
     if (units <= 0 || maxWorkBudget <= 0) return;
@@ -544,6 +584,19 @@ export function compileLiveSqlCircuit(options: {
     if (stepWorkUnits > maxWorkBudget) {
       throw new LiveSqlValidationError(
         `Query exceeded maximum evaluation work budget (${maxWorkBudget} tuple operations); add join predicates or tighten filters`
+      );
+    }
+  };
+
+  const chargeMaterializedState = (deltaUnits: number): void => {
+    if (deltaUnits === 0 || maxWorkBudget <= 0) return;
+    totalMaterializedStateUnits = Math.max(
+      0,
+      totalMaterializedStateUnits + deltaUnits
+    );
+    if (deltaUnits > 0 && totalMaterializedStateUnits > maxWorkBudget) {
+      throw new LiveSqlValidationError(
+        `Query exceeded maximum materialized evaluation state budget (${maxWorkBudget} work units); simplify aggregates or tighten filters`
       );
     }
   };
@@ -578,11 +631,18 @@ export function compileLiveSqlCircuit(options: {
   };
 
   let activeExternalSharedDeltas: ExternalSharedDeltaMap | null = null;
+  const planRecorder = {
+    tokens: [] as string[],
+    usesAlgebraicExtrema: false,
+    usesTopK: false,
+  };
   const opBackend = ivmState
     ? createSqliteOperatorBackend(
         ivmState,
         () => activeExternalSharedDeltas,
-        chargeWork
+        planRecorder,
+        chargeWork,
+        chargeMaterializedState
       )
     : createInMemoryOperatorBackend(chargeWork);
   const physicalTableOccurrences = countRangeVarOccurrences(
@@ -763,11 +823,16 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
+    planSignature: `v5:${planRecorder.tokens.join(";")}`,
+    usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
+    usesTopK: planRecorder.usesTopK,
     sharedRightTables,
 
     pushTableDeltas(deltasByTableKey, externalSharedDeltas) {
       stepWorkUnits = 0;
       lastTickTouched.clear();
+      const prevMaterializedOutputRows = totalMaterializedOutputRows;
+      const prevMaterializedStateUnits = totalMaterializedStateUnits;
       const exec = () => {
         let pushed = false;
         for (const [tableKey, deltas] of deltasByTableKey) {
@@ -812,10 +877,17 @@ export function compileLiveSqlCircuit(options: {
         }
       };
 
-      if (ivmState) {
-        ivmState.store.runInTransaction(exec);
-      } else {
-        exec();
+      try {
+        if (ivmState) {
+          ivmState.store.runInTransaction(exec);
+        } else {
+          exec();
+        }
+      } catch (err) {
+        totalMaterializedOutputRows = prevMaterializedOutputRows;
+        totalMaterializedStateUnits = prevMaterializedStateUnits;
+        lastTickTouched.clear();
+        throw err;
       }
     },
 
@@ -1576,9 +1648,9 @@ function compileSelectStmt(
 function inferProjectedColumnType(
   target: { name: string; expr: Node; fromStarSlotIndex?: number },
   layout: RowLayout
-): string {
+): string | undefined {
   if (target.fromStarSlotIndex !== undefined) {
-    return layout.slots[target.fromStarSlotIndex]?.typeName ?? "text";
+    return layout.slots[target.fromStarSlotIndex]?.typeName;
   }
   const expr = target.expr;
   if ("TypeCast" in expr && expr.TypeCast?.typeName?.names) {
@@ -1599,7 +1671,7 @@ function inferProjectedColumnType(
       if (name) {
         const res = layout.resolve(undefined, name);
         if (res.kind === "local") {
-          return layout.slots[res.index]?.typeName ?? "text";
+          return layout.slots[res.index]?.typeName;
         }
       }
     } else if (fields.length >= 2) {
@@ -1608,12 +1680,12 @@ function inferProjectedColumnType(
       if (name) {
         const res = layout.resolve(qualifier, name);
         if (res.kind === "local") {
-          return layout.slots[res.index]?.typeName ?? "text";
+          return layout.slots[res.index]?.typeName;
         }
       }
     }
   }
-  return "text";
+  return undefined;
 }
 
 // ============================================================================
@@ -5104,7 +5176,7 @@ function compileGroupByAndAggregates(
   const interner = new TupleInterner<KeyValue<string, TupleValues>>();
   let groupedStream: ScopedStream;
   const algebraicSpecs = env.opAlgebraicGroupBy
-    ? tryBuildAlgebraicAggSpecs(aggCalls)
+    ? tryBuildAlgebraicAggSpecs(aggCalls, preGroupRel.layout)
     : null;
 
   if (algebraicSpecs !== null && env.opAlgebraicGroupBy) {

@@ -24,6 +24,7 @@ import type { ControlMessage } from "../types.ts";
 import {
   LiveQueryManager,
   LiveQueryQuotaExceededError,
+  SnapshotWalBufferOverflowError,
 } from "./live-query-manager.ts";
 import {
   ensurePgParserLoaded,
@@ -1386,11 +1387,16 @@ export function createLiveQueryHttpHandler(
           request.signal
         );
         if (waitRes === "invalidated" || instance.isInvalidated()) {
-          const fresh = await liveQueryManager.getOrCreateQuery({
-            sql,
-            params,
-            principalId,
-          });
+          let fresh;
+          try {
+            fresh = await liveQueryManager.getOrCreateQuery({
+              sql,
+              params,
+              principalId,
+            });
+          } catch (err) {
+            return mapQueryErrorToResponse(err, effectiveSendCache);
+          }
           return attachExtraHeaders(
             mustRefetchResponse(fresh.instance.handle, effectiveSendCache),
             extraAuthHeaders,
@@ -1890,6 +1896,15 @@ function mapQueryErrorToResponse(
   err: unknown,
   sendCacheHeaders: boolean
 ): Response {
+  if (err instanceof SnapshotWalBufferOverflowError) {
+    const res = jsonResponse(
+      { message: err.message },
+      err.statusCode,
+      sendCacheHeaders
+    );
+    res.headers.set("retry-after", "1");
+    return res;
+  }
   if (
     err instanceof LiveSqlSyntaxError ||
     err instanceof LiveSqlValidationError

@@ -109,6 +109,10 @@ export interface ElectricServerConfig {
   sseHeartbeatIntervalMs?: number;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  maxSnapshotWalBufferBytes?: number;
+  maxTotalSnapshotWalBufferBytes?: number;
+  snapshotWalSpillThresholdBytes?: number;
+  maxConcurrentSnapshots?: number;
   auth?: ElectricAuthConfig;
   authFile?: string;
   corsOrigin?: string | readonly string[];
@@ -273,6 +277,10 @@ export async function startElectricServer(
     maxActiveQueries: config.maxActiveQueries,
     autoCompactThreshold: config.autoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
+    maxSnapshotWalBufferBytes: config.maxSnapshotWalBufferBytes,
+    maxTotalSnapshotWalBufferBytes: config.maxTotalSnapshotWalBufferBytes,
+    snapshotWalSpillThresholdBytes: config.snapshotWalSpillThresholdBytes,
+    maxConcurrentSnapshots: config.maxConcurrentSnapshots,
     maxPersistedQueries: config.maxPersistedQueries,
     maxPersistedQueriesPerPrincipal: config.maxPersistedQueriesPerPrincipal,
     maxQueryWorkBudget: config.maxQueryWorkBudget,
