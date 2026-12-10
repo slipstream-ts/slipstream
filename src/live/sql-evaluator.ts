@@ -1377,6 +1377,10 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
     // A scalar or ARRAY subquery takes its output column's collation (recorded when compiled).
     const collation = subLinkCollations.get(node);
     result = collation ? { kind: "implicit", collation } : { kind: "default" };
+  } else if (hasNonCollatableResult(node, layout)) {
+    // A number, boolean or JSON result has no collation, whatever its arguments have:
+    // concat(length(c), s) takes s's collation, not c's.
+    result = { kind: "bytes" };
   } else {
     let children = childExpressionNodes(node);
     if ("CaseExpr" in node && node.CaseExpr) {
@@ -1393,6 +1397,44 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
   }
   collationDerivationCache.set(node, { layout, result });
   return result;
+}
+
+/** Operators whose result is never text (comparisons, arithmetic, pattern and containment tests). */
+const NON_COLLATABLE_RESULT_OPERATORS = new Set([
+  "=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "^", "~", "~*", "!~", "!~*",
+  "~~", "~~*", "!~~", "!~~*", "@>", "<@", "&&", "^@", "?", "?|", "?&", "@?", "@@",
+]);
+/** Supported functions whose result is a number, a boolean or JSON: never collatable. */
+const NON_COLLATABLE_RESULT_FUNCTIONS = new Set([
+  "abs", "round", "trunc", "ceil", "ceiling", "floor", "sign", "mod", "sum", "avg", "power", "pow",
+  "sqrt", "cbrt", "ln", "exp", "log10", "log", "length", "char_length", "character_length",
+  "octet_length", "bit_length", "strpos", "position", "ascii", "starts_with", "num_nonnulls",
+  "num_nulls", "cardinality", "array_length", "array_position", "json_build_object",
+  "jsonb_build_object", "json_build_array", "jsonb_build_array", "to_json", "to_jsonb", "json_agg",
+  "jsonb_agg", "date_part", "extract", "date_trunc", "age", "count", "bool_and", "every", "bool_or",
+  "bit_and", "bit_or", "bit_xor", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist",
+  "ntile",
+]);
+
+/**
+ * Whether `node`'s result is of a type without a collation. Postgres derives no collation for
+ * such a result, so its arguments' collations don't reach the expression around it.
+ */
+function hasNonCollatableResult(node: Node, layout: RowLayout): boolean {
+  if ("BoolExpr" in node || "NullTest" in node || "BooleanTest" in node) return true;
+  if ("A_Expr" in node && node.A_Expr) {
+    const kind = node.A_Expr.kind;
+    if (kind === "AEXPR_NULLIF") return false;
+    // IN, BETWEEN, LIKE, IS DISTINCT FROM, ANY/ALL ... are conditions.
+    if (kind !== "AEXPR_OP") return true;
+    if (NON_COLLATABLE_RESULT_OPERATORS.has(extractQualifiedNameLast(node.A_Expr.name ?? []))) return true;
+  }
+  if ("FuncCall" in node && node.FuncCall) {
+    const name = extractQualifiedNameLast(node.FuncCall.funcname ?? []).toLowerCase();
+    if (NON_COLLATABLE_RESULT_FUNCTIONS.has(name)) return true;
+  }
+  const t = staticTypeOf(node, layout);
+  return t !== undefined && t !== "other" && t !== "unknown";
 }
 
 /** What a COLLATE "C" / "POSIX" / "ucs_basic" maps case by: ASCII letters only. */

@@ -149,6 +149,8 @@ function simpleLower(s: string, lang: string | undefined): string {
  */
 const LIBC_ALNUM = /[\p{Alphabetic}\p{Nd}]/u;
 const ASCII_ALNUM = /[A-Za-z0-9]/;
+/** pg_u_isalnum(c, posix = true), as the builtin provider's initcap() uses it. */
+const BUILTIN_ALNUM = /[\p{Alphabetic}0-9]/u;
 
 /**
  * initcap() the way Postgres runs it under "ascii" and "simple" rules: each character is
@@ -162,6 +164,19 @@ const ASCII_ALNUM = /[A-Za-z0-9]/;
 export function pgInitcap(s: string, collation: PgCollationInfo | undefined): string | undefined {
   const rules = caseRulesOf(collation);
   if (rules === "full") return undefined;
+  if (rules === "simple" && collation?.builtinProvider) {
+    // Postgres' builtin provider (formatting.c initcap_wbnext + unicode_strtitle): a word
+    // boundary falls wherever pg_u_isalnum() of the original characters changes; a character
+    // at a boundary is uppercased, every other one lowercased.
+    let out = "";
+    let prev: boolean | undefined;
+    for (const ch of s) {
+      const cur = BUILTIN_ALNUM.test(ch);
+      out += prev === undefined || cur !== prev ? pgUpper(ch, collation) : pgLower(ch, collation);
+      prev = cur;
+    }
+    return out;
+  }
   const alnum = (ch: string) =>
     rules === "ascii" ? ASCII_ALNUM.test(ch) : LIBC_ALNUM.test(ch);
   let out = "";

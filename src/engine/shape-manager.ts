@@ -874,8 +874,11 @@ export class ShapeManager {
     ];
     if (problems.length > 0) return problems[0];
     const params = def.params;
-    const check = caseUpgradeCheck(compiled.ast, fresh, (index) =>
-      params ? (params[String(index)] ?? params[`$${index}`] ?? null) : null
+    const check = caseUpgradeCheck(
+      compiled.ast,
+      fresh,
+      (index) => (params ? (params[String(index)] ?? params[`$${index}`] ?? null) : null),
+      stored
     );
     if (check.kind === "same") return undefined;
     if (check.kind === "differs") return check.reason;

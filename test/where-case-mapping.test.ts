@@ -127,6 +127,16 @@ describe("case mapping rules", () => {
     assert.equal(pgInitcap("word", ICU), undefined);
   });
 
+  it("capitalizes words the way the builtin provider does (Postgres 17 formatting.c)", () => {
+    const BUILTIN: PgCollationInfo = { ...LIBC, name: "C.UTF-8", builtinProvider: true };
+    // Only ASCII digits continue a word: '١' (Arabic-Indic one) ends it, so 'a' starts one.
+    assert.equal(pgInitcap("x١a", BUILTIN), "X١A");
+    assert.equal(pgInitcap("x١a", LIBC), "X١a");
+    assert.equal(pgInitcap("x1a éa ça_va", BUILTIN), "X1a Éa Ça_Va");
+    // A word starts with an uppercase letter (not titlecase): 'ǆ' becomes 'Ǆ'.
+    assert.equal(pgInitcap("ǆa x²y", BUILTIN), "Ǆa X²Y");
+  });
+
   it("reads the rules from the catalog", () => {
     const db = (fields: Record<string, string>) => databaseCollationFromCatalog(JSON.stringify(fields))!;
     assert.deepEqual(
@@ -229,6 +239,9 @@ describe("shape filters with lower(), upper() and ILIKE", () => {
     }
     const c: PgCollationInfo = { name: "C", byteOrder: true, asciiCase: true, deterministic: true };
     assert.deepEqual(restored("upper(s) = 'A'", relation(c, c, 2)), []);
+    // Text without a collation of its own was mapped by JavaScript's full rules even in a "C"
+    // database; it now follows the database's ASCII rules.
+    assert.equal(restored(`upper(j::text) = '"É"'`, relation(c, c, 2)).length, 1);
     assert.deepEqual(restored("s LIKE 'a' AND s = 'b'", relation(legacy, legacy, 2)), []);
   });
 
@@ -314,6 +327,21 @@ describe("shapes stored before the case rules were recorded", () => {
     assert.equal(check("upper(s) ILIKE 'x'", libc).kind, "differs");
     assert.equal(check("upper(s) = 'X' AND lower(s) = 'x'", libc).kind, "check");
     assert.equal(charClassRegex(new Set(["İ", "]", "-"])), "[\\-\\]İ]");
+    // A cast to text in a "C" database: the old evaluator gave it JavaScript's rules, the new
+    // one ASCII rules, so any row holding a non-ASCII letter may have changed.
+    const cStored: PgCollationInfo = { name: "C", byteOrder: true, asciiCase: true, deterministic: true };
+    const castCheck = caseUpgradeCheck(
+      compileWhereClause(`upper(j::text) = '"É"'`).ast,
+      relation(ASCII, ASCII),
+      () => null,
+      relation(cStored, cStored, 2)
+    );
+    assert.equal(castCheck.kind, "check");
+    assert.ok(castCheck.kind === "check" && castCheck.chars.has("é") && castCheck.columns.has("j"));
+    assert.deepEqual(
+      caseUpgradeCheck(compileWhereClause("upper(s) = 'A'").ast, relation(ASCII, ASCII), () => null, relation(cStored, cStored, 2)),
+      { kind: "same" }
+    );
   });
 
   const snapshotOf = (rel: RelationInfo, rows: RowData[] = []): SnapshotProvider => ({
@@ -322,8 +350,8 @@ describe("shapes stored before the case rules were recorded", () => {
     },
   });
 
-  async function storedShape(where: string, store: ShapeLogStore = new MemoryShapeLogStore()) {
-    const manager = new ShapeManager({ store, snapshotProvider: snapshotOf(legacyRel, [{ id: "1", s: "abc", j: null }]) });
+  async function storedShape(where: string, store: ShapeLogStore = new MemoryShapeLogStore(), rel: RelationInfo = legacyRel) {
+    const manager = new ShapeManager({ store, snapshotProvider: snapshotOf(rel, [{ id: "1", s: "abc", j: null }]) });
     const shape = await manager.getOrCreateShape({ schema: "public", table: "items", where, replica: "default" });
     return { store, handle: shape.handle };
   }
@@ -458,6 +486,22 @@ describe("shapes stored before the case rules were recorded", () => {
     });
     const ops = shape.readAfter("-1", 10)!.entries.map((e) => `${e.headers.operation}:${e.key}`);
     assert.deepEqual(ops.slice(-1), [`delete:"public"."items"/"9"`]);
+  });
+
+  it("checks a cast to text in a \"C\" database, which used JavaScript's rules before", async () => {
+    const cLegacy: PgCollationInfo = { name: "C", byteOrder: true, asciiCase: true, deterministic: true };
+    const where = `upper(j::text) = '"ABC"'`;
+    const kept = await storedShape(where, undefined, relation(cLegacy, cLegacy, 2));
+    const first = restart(kept.store, relation(ASCII, ASCII, 3), []);
+    await first.manager.restorePublication();
+    assert.equal(first.queries.length, 1);
+    assert.match(first.queries[0]!.where!, /^\("j"::text ~ \$1\) LIMIT 1$/);
+    assert.ok(!first.manager.getShapeByHandle(kept.handle)!.isInvalidated, "kept under its handle");
+
+    const dropped = await storedShape(where, undefined, relation(cLegacy, cLegacy, 2));
+    const second = restart(dropped.store, relation(ASCII, ASCII, 3), [{ id: "9", s: null, j: '"é"' }]);
+    await second.manager.restorePublication();
+    assert.ok(second.manager.getShapeByHandle(dropped.handle)?.isInvalidated, "clients get 409 must-refetch");
   });
 
   it("drops the shape when a row holds such a character", async () => {

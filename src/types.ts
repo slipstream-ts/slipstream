@@ -156,6 +156,11 @@ export interface PgCollationInfo {
    * builtin "PG_UNICODE_FAST". Absent in metadata stored before catalog version 3.
    */
   caseRules?: "ascii" | "simple" | "full";
+  /**
+   * Postgres' builtin provider ("C.UTF-8"): initcap() starts a word wherever Unicode letters
+   * and ASCII digits start or stop, where libc follows the previous character.
+   */
+  builtinProvider?: true;
   /** Language whose own case rules apply ("tr", "az", "lt"), if any. */
   caseLanguage?: string;
   /** False for nondeterministic ICU collations (e.g. case-insensitive equality). */

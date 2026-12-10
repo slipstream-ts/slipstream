@@ -489,6 +489,8 @@ function nodeInfoSlow(node: WhereAst, key: object, colMap: ColumnMap | undefined
 function commonCollation(infos: readonly NodeInfo[]): PgCollationInfo | undefined {
   let found: PgCollationInfo | undefined;
   for (const info of infos) {
+    // A condition's collation is the one it compared in; its boolean result has none.
+    if (info.type === "bool") continue;
     const c = info.collation;
     if (!c) continue;
     if (!c.databaseDefault) return c;
@@ -2151,8 +2153,11 @@ function staleCaseMapping(
   colMap: ColumnMap
 ): string | undefined {
   const unknownRules = (node: WhereAst) => {
-    const coll = nodeInfo(node, colMap).collation ?? relation.defaultCollation;
-    return !coll || (coll.caseRules === undefined && !coll.asciiCase);
+    const own = nodeInfo(node, colMap).collation;
+    // The old evaluator mapped text without a collation of its own (a cast, a literal) by
+    // JavaScript's full rules; it now follows the database default, whatever that is.
+    if (!own) return true;
+    return own.caseRules === undefined && !own.asciiCase;
   };
   let found: string | undefined;
   const visit = (node: WhereAst): void => {

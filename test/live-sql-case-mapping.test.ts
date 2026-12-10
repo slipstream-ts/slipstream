@@ -29,7 +29,7 @@ const pgAvailable = await probeLivePostgres();
 const TEXTS = [
   "straße", "STRASSE", "😀 emoji", "İstanbul", "istanbul", "ISTANBUL", "ıstanbul", "ﬁ", "FI", "école", "école",
   "ÉCOLE", "ΣΊΣΥΦΟΣ", "σίσυφος", "ǆ", "ǅ", "ŉ", "A😀B", "日本語", "ｆｕｌｌ", "ǰ", "ß", "o'neil mc-donald", "éa ça_va",
-  "K", "ᾳ", "x²y",
+  "K", "ᾳ", "x²y", "x١a",
 ];
 
 const quoted = (text: string): string => `'${text.replaceAll("'", "''")}'`;
@@ -97,6 +97,9 @@ const CASE_MAPPING = [
   // A window over an aggregate keeps the aggregate's collation.
   "SELECT upper(first_value(string_agg(c, ',' ORDER BY id)) OVER ()) AS v FROM t",
   "SELECT id, upper(first_value(max(c)) OVER (ORDER BY id)) AS v FROM t GROUP BY id",
+  // A number has no collation: length(c) does not give concat() c's "C".
+  value("upper(concat(length(c), s))"),
+  value("lower(concat(c = 'x', s, octet_length(c)))"),
   // No table: the database default still decides.
   "SELECT upper('straße') AS v, lower('ΣΑΣ') AS w, upper('ﬁ') AS x",
 ];
@@ -116,6 +119,11 @@ const SUITES: Record<string, Suite> = {
   },
   "a C database (ASCII only)": {
     databaseOptions: `ENCODING 'UTF8' LOCALE 'C'`,
+    answered: [...CASE_MAPPING, ...INITCAP],
+    refused: [],
+  },
+  "a builtin C.UTF-8 database (Postgres 17 and later)": {
+    databaseOptions: `ENCODING 'UTF8' LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8' LOCALE 'C'`,
     answered: [...CASE_MAPPING, ...INITCAP],
     refused: [],
   },

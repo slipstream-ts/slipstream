@@ -65,20 +65,30 @@ const divergentCache = new Map<string, ReadonlySet<string> | null>();
  * in the set (the non-ASCII one, so plain ASCII text never matches). Null when the set can't be
  * worked out (language rules, rules not recorded) or is too large to be a useful check.
  */
-export function divergentChars(op: CaseOp, collation: PgCollationInfo | undefined): ReadonlySet<string> | null {
+export function divergentChars(
+  op: CaseOp,
+  collation: PgCollationInfo | undefined,
+  /**
+   * Whether the old evaluator mapped ASCII letters only. It looked at the expression's own
+   * collation (a column's), never the database default: text without one (a cast, a literal)
+   * got JavaScript's full rules even in a "C" database.
+   */
+  legacyAscii: boolean = collation?.asciiCase === true
+): ReadonlySet<string> | null {
   if (!collation || collation.caseLanguage) return null;
   if (collation.caseRules === undefined && !collation.asciiCase) return null;
-  const key = `${op}:${collation.caseRules ?? ""}:${collation.asciiCase ? 1 : 0}`;
+  const key = `${op}:${collation.caseRules ?? ""}:${collation.asciiCase ? 1 : 0}:${legacyAscii ? 1 : 0}`;
   if (divergentCache.has(key)) return divergentCache.get(key)!;
-  const set = op === "ilike" ? ilikeDivergent(collation) : mappingDivergent(op, collation);
+  const set =
+    op === "ilike" ? ilikeDivergent(collation, legacyAscii) : mappingDivergent(op, collation, legacyAscii);
   const result = set.size > 4096 ? null : set;
   divergentCache.set(key, result);
   return result;
 }
 
-function mappingDivergent(op: "lower" | "upper", collation: PgCollationInfo): Set<string> {
+function mappingDivergent(op: "lower" | "upper", collation: PgCollationInfo, legacyAscii: boolean): Set<string> {
   // Before: ASCII only under a "C" ctype, JavaScript's full rules otherwise.
-  const legacy = collation.asciiCase
+  const legacy = legacyAscii
     ? op === "lower"
       ? asciiLower
       : asciiUpper
@@ -95,11 +105,11 @@ function mappingDivergent(op: "lower" | "upper", collation: PgCollationInfo): Se
   return out;
 }
 
-function ilikeDivergent(collation: PgCollationInfo): Set<string> {
+function ilikeDivergent(collation: PgCollationInfo, legacyAscii: boolean): Set<string> {
   const out = new Set<string>();
   const oldKey = new Map<string, string>();
   const newKey = new Map<string, string>();
-  const legacyKey = (c: string) => (collation.asciiCase ? asciiUpperChar(c) : legacyFoldLikeChar(c));
+  const legacyKey = (c: string) => (legacyAscii ? asciiUpperChar(c) : legacyFoldLikeChar(c));
   const add = (c: string) => {
     if (oldKey.has(c) || out.has(c)) return;
     const n = pgLower(c, collation);
@@ -168,9 +178,13 @@ export type CaseUpgradeCheck =
 export function caseUpgradeCheck(
   ast: WhereAst,
   relation: RelationInfo,
-  resolveParam: (index: number) => unknown
+  resolveParam: (index: number) => unknown,
+  /** The metadata the shape was stored with: the collations the old evaluator saw. */
+  stored: RelationInfo = relation
 ): CaseUpgradeCheck {
   const colMap = new Map<string, RelationColumn>(relation.columns.map((c) => [c.name, c]));
+  const storedColMap =
+    stored === relation ? colMap : new Map<string, RelationColumn>(stored.columns.map((c) => [c.name, c]));
   const chars = new Set<string>();
   const columns = new Set<string>();
   let differs: string | undefined;
@@ -221,7 +235,8 @@ export function caseUpgradeCheck(
   };
 
   const caseNode = (node: WhereAst, op: CaseOp, operands: WhereAst[]) => {
-    const set = divergentChars(op, collationOf(node));
+    const legacyAscii = nodeInfo(node, storedColMap).collation?.asciiCase === true;
+    const set = divergentChars(op, collationOf(node), legacyAscii);
     if (!set) {
       differs = `its where clause uses ${op === "ilike" ? "ILIKE" : op} under a collation with language case rules`;
       return;

@@ -2374,7 +2374,14 @@ function describeCollation(
     // Builtin provider: "C" (byte order, ASCII case), "C.UTF-8" (PG17+, code point order,
     // simple Unicode case mapping) or "PG_UNICODE_FAST" (PG18+, full case mapping).
     const caseRules = isCLocale(locale) ? "ascii" : locale === "PG_UNICODE_FAST" ? "full" : "simple";
-    return { name, byteOrder: true, asciiCase: caseRules === "ascii", caseRules, deterministic };
+    return {
+      name,
+      byteOrder: true,
+      asciiCase: caseRules === "ascii",
+      caseRules,
+      deterministic,
+      ...(caseRules === "simple" ? { builtinProvider: true as const } : {}),
+    };
   }
   if (provider === "i") {
     const caseLanguage = caseLanguageOf(locale, "icu");
