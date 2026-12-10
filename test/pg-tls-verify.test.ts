@@ -52,7 +52,7 @@ function issue(name: string, san: string): { key: string; cert: string } {
 /** Accepts SSLRequest, upgrades to TLS, answers the startup with AuthOk + ReadyForQuery. */
 async function mockTlsPostgres(
   creds: { key: string; cert: string },
-  opts: { requestCert?: boolean } = {}
+  opts: { requestCert?: boolean; maxVersion?: tls.SecureVersion } = {}
 ): Promise<{ port: number; close: () => Promise<void>; clientCertSubjects: string[] }> {
   const clientCertSubjects: string[] = [];
   const server = net.createServer((sock) => {
@@ -63,6 +63,7 @@ async function mockTlsPostgres(
           isServer: true,
           ...creds,
           requestCert: opts.requestCert ?? false,
+          ...(opts.maxVersion ? { maxVersion: opts.maxVersion } : {}),
           rejectUnauthorized: false,
         });
         t.on("error", () => {});
@@ -235,6 +236,17 @@ describe("Postgres TLS verification modes", () => {
         connect(`postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-full&sslrootcert=/nope/ca.pem`),
         /Cannot read Postgres TLS file/
       );
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("enforces ssl_min_protocol_version", async () => {
+    const pg = await mockTlsPostgres(ipCert, { maxVersion: "TLSv1.2" });
+    try {
+      const url = `postgresql://u:p@127.0.0.1:${pg.port}/db?sslmode=verify-full&sslrootcert=${encodeURIComponent(caPath)}`;
+      await connect(url);
+      await assert.rejects(connect(`${url}&ssl_min_protocol_version=TLSv1.3`));
     } finally {
       await pg.close();
     }

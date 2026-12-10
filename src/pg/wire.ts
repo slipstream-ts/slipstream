@@ -95,6 +95,11 @@ export interface PgConnectionConfig {
   /** libpq-style client certificate and key files (`sslcert` / `sslkey`). */
   sslCert?: string;
   sslKey?: string;
+  /** libpq `ssl_min_protocol_version` / `ssl_max_protocol_version` (TLSv1 ... TLSv1.3). */
+  sslMinProtocolVersion?: tls.SecureVersion;
+  sslMaxProtocolVersion?: tls.SecureVersion;
+  /** libpq `require_auth`: authentication methods the server may ask for. */
+  requireAuth?: { methods: Set<string>; negated: boolean };
   tlsOptions?: tls.ConnectionOptions;
   streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
 }
@@ -118,18 +123,21 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
   const rawSslMode = param("sslmode", "PGSSLMODE")?.toLowerCase();
   const rawSsl = url.searchParams.get("ssl")?.toLowerCase();
   let sslMode: PgSslMode = "disable";
-  if (
-    rawSslMode === "disable" ||
-    rawSslMode === "allow" ||
-    rawSslMode === "prefer" ||
-    rawSslMode === "require" ||
-    rawSslMode === "no-verify" ||
-    rawSslMode === "verify-ca" ||
-    rawSslMode === "verify-full"
-  ) {
-    sslMode = rawSslMode;
-  } else if (rawSsl === "true" || rawSsl === "1" || rawSsl === "require") {
-    sslMode = "require";
+  if (rawSslMode) {
+    // A typo here used to fall through to "disable" and connect in plaintext. libpq
+    // refuses unknown values, and so do we.
+    if (!SSL_MODES.has(rawSslMode)) {
+      throw new Error(
+        `Invalid sslmode "${rawSslMode}" in DATABASE_URL (or PGSSLMODE); use one of ${[...SSL_MODES].join(", ")}`
+      );
+    }
+    sslMode = rawSslMode as PgSslMode;
+  } else if (rawSsl) {
+    if (rawSsl === "true" || rawSsl === "1" || rawSsl === "require") {
+      sslMode = "require";
+    } else if (rawSsl !== "false" && rawSsl !== "0" && rawSsl !== "disable") {
+      throw new Error(`Invalid ssl value "${rawSsl}" in DATABASE_URL; use true or false, or sslmode=...`);
+    }
   }
   const sslRootCert = param("sslrootcert", "PGSSLROOTCERT");
   // libpq: with a root CA file, sslmode=require also verifies the server's chain.
@@ -148,7 +156,95 @@ export function parsePostgresUrl(urlStr: string): PgConnectionConfig {
     sslRootCert,
     sslCert: param("sslcert", "PGSSLCERT"),
     sslKey: param("sslkey", "PGSSLKEY"),
+    sslMinProtocolVersion: tlsVersionParam(param("ssl_min_protocol_version", "PGSSLMINPROTOCOLVERSION"), "ssl_min_protocol_version"),
+    sslMaxProtocolVersion: tlsVersionParam(param("ssl_max_protocol_version", "PGSSLMAXPROTOCOLVERSION"), "ssl_max_protocol_version"),
+    requireAuth: requireAuthParam(param("require_auth", "PGREQUIREAUTH")),
+    ...rejectUnsupportedSecurityOptions(param),
   };
+}
+
+const SSL_MODES = new Set([
+  "disable",
+  "allow",
+  "prefer",
+  "require",
+  "no-verify",
+  "verify-ca",
+  "verify-full",
+]);
+
+function tlsVersionParam(
+  raw: string | undefined,
+  name: string
+): tls.SecureVersion | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const versions = ["TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
+  const match = versions.find((v) => v.toLowerCase() === raw.toLowerCase());
+  if (!match) {
+    throw new Error(`Invalid ${name} "${raw}" in DATABASE_URL; use one of ${versions.join(", ")}`);
+  }
+  return match as tls.SecureVersion;
+}
+
+const AUTH_METHODS = new Set(["password", "md5", "scram-sha-256", "none"]);
+
+function requireAuthParam(
+  raw: string | undefined
+): PgConnectionConfig["requireAuth"] {
+  if (raw === undefined || raw === "") return undefined;
+  const items = raw.split(",").map((m) => m.trim().toLowerCase());
+  const negated = items[0]!.startsWith("!");
+  const methods = new Set<string>();
+  for (const item of items) {
+    if (item.startsWith("!") !== negated) {
+      throw new Error(`require_auth "${raw}" mixes negated and non-negated methods`);
+    }
+    const method = negated ? item.slice(1) : item;
+    if (!AUTH_METHODS.has(method)) {
+      throw new Error(
+        `Unsupported require_auth method "${method}" in DATABASE_URL; supported: ${[...AUTH_METHODS].join(", ")}`
+      );
+    }
+    methods.add(method);
+  }
+  return { methods, negated };
+}
+
+/**
+ * libpq options that ask for more protection than this client provides. Starting
+ * anyway would silently drop that protection, so refuse with a clear message.
+ */
+function rejectUnsupportedSecurityOptions(
+  param: (name: string, envName: string) => string | undefined
+): Record<string, never> {
+  const refuse = (name: string, value: string, why: string): never => {
+    throw new Error(`DATABASE_URL option ${name}=${value} is not supported (${why}); remove it or use a supported setting`);
+  };
+  const channelBinding = param("channel_binding", "PGCHANNELBINDING")?.toLowerCase();
+  if (channelBinding && channelBinding !== "disable" && channelBinding !== "prefer") {
+    refuse("channel_binding", channelBinding, "SCRAM channel binding is not implemented");
+  }
+  const gss = param("gssencmode", "PGGSSENCMODE")?.toLowerCase();
+  if (gss === "require") refuse("gssencmode", gss, "GSSAPI encryption is not implemented");
+  const crl = param("sslcrl", "PGSSLCRL") ?? param("sslcrldir", "PGSSLCRLDIR");
+  if (crl) refuse("sslcrl", crl, "certificate revocation lists are not checked");
+  const negotiation = param("sslnegotiation", "PGSSLNEGOTIATION")?.toLowerCase();
+  if (negotiation && negotiation !== "postgres") {
+    refuse("sslnegotiation", negotiation, "only the standard SSLRequest negotiation is implemented");
+  }
+  return {};
+}
+
+/** libpq `require_auth` check for the method the server asked for ("none" = no request). */
+function checkRequireAuth(config: PgConnectionConfig, method: string): void {
+  const rule = config.requireAuth;
+  if (!rule) return;
+  const allowed = rule.negated ? !rule.methods.has(method) : rule.methods.has(method);
+  if (!allowed) {
+    throw new Error(
+      `Postgres server asked for authentication method "${method}", which require_auth does not allow`
+    );
+  }
 }
 
 export interface PgFieldDesc {
@@ -623,6 +719,8 @@ async function negotiatePostgresTls(
         : (_host: string, cert: tls.PeerCertificate) =>
             tls.checkServerIdentity(config.host, cert));
     const fileOptions: tls.ConnectionOptions = {};
+    if (config.sslMinProtocolVersion) fileOptions.minVersion = config.sslMinProtocolVersion;
+    if (config.sslMaxProtocolVersion) fileOptions.maxVersion = config.sslMaxProtocolVersion;
     try {
       if (config.sslRootCert && config.sslRootCert !== "system") {
         fileOptions.ca = readFileSync(config.sslRootCert);
@@ -741,6 +839,7 @@ export class PostgresWireClient {
   }
 
   private async authenticateAndWaitReady(): Promise<void> {
+    let authMethod: string | undefined;
     let scramState: {
       clientNonce: string;
       clientFirstBare: string;
@@ -759,8 +858,15 @@ export class PostgresWireClient {
             frame.payload.byteLength
           );
           const authCode = view.getInt32(0, false);
+          const method =
+            authCode === 3 ? "password" : authCode === 5 ? "md5" : authCode === 10 ? "scram-sha-256" : undefined;
+          if (method) {
+            checkRequireAuth(this.config, method);
+            authMethod = method;
+          }
 
           if (authCode === 0) {
+            checkRequireAuth(this.config, authMethod ?? "none");
             break;
           } else if (authCode === 3) {
             const pw = textEncoder.encode(`${this.config.password ?? ""}\0`);

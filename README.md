@@ -198,7 +198,7 @@ export default defineAuth({
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | *(required)* | Direct PostgreSQL URL. TLS follows libpq: `sslmode=require` (encrypt only), `verify-ca`, `verify-full`, plus `sslrootcert=/path/ca.pem` for a provider CA bundle (RDS, Supabase) and `sslcert`/`sslkey` for client certificates. `PGSSLMODE`/`PGSSLROOTCERT` work as fallbacks. The role needs the `REPLICATION` attribute. Check a new database with `node scripts/cloud-smoke.ts` (see the script header) |
+| `DATABASE_URL` | *(required)* | Direct PostgreSQL URL. TLS follows libpq: `sslmode=require` (encrypt only), `verify-ca`, `verify-full`, plus `sslrootcert=/path/ca.pem` for a provider CA bundle (RDS, Supabase) and `sslcert`/`sslkey` for client certificates. `PGSSLMODE`/`PGSSLROOTCERT` work as fallbacks. `ssl_min_protocol_version`, `ssl_max_protocol_version` and `require_auth` (`password`, `md5`, `scram-sha-256`, `none`, or `!method`) are enforced. An unknown `sslmode`, or an option the client can't honour (`channel_binding=require`, `gssencmode=require`, `sslcrl`, `sslnegotiation=direct`), stops startup with an error instead of being ignored. The role needs the `REPLICATION` attribute. Check a new database with `node scripts/cloud-smoke.ts` (see the script header) |
 | `ELECTRIC_AUTH` | `electric.auth.ts` | Optional path to in-process auth/scoping module |
 | `ELECTRIC_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
 | `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
