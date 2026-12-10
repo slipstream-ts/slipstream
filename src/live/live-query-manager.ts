@@ -968,6 +968,27 @@ class LiveQuerySnapshotSupersededError extends Error {
   }
 }
 
+/**
+ * Whether a table joined (`grown`) or left (`shrunk`) the tree below a tracked table
+ * between two catalog reads of it.
+ */
+function hierarchyChange(
+  before: RelationInfo,
+  after: RelationInfo
+): "grown" | "shrunk" | null {
+  const was = new Set((before.children ?? []).map((c) => `${c.schema}.${c.table}`));
+  const now = new Set((after.children ?? []).map((c) => `${c.schema}.${c.table}`));
+  for (const k of now) if (!was.has(k)) return "grown";
+  for (const k of was) if (!now.has(k)) return "shrunk";
+  return null;
+}
+
+function hierarchyChangeReason(key: string, change: "grown" | "shrunk"): string {
+  return change === "grown"
+    ? `A table joined referenced table "${key}" (a new partition or child)`
+    : `A table left referenced table "${key}" (a detached or dropped partition or child)`;
+}
+
 export class LiveQueryManager {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
@@ -1013,6 +1034,16 @@ export class LiveQueryManager {
   private readonly hierarchyRoots = new Map<string, RelationInfo>();
   /** `"schema.table"` of a partition or child table -> the tracked tables above it. */
   private readonly rootsByChild = new Map<string, Set<string>>();
+  /**
+   * Live queries being created that read a tracked table but have no WAL buffer yet (they
+   * are still registering with the publication): they keep it tracked meanwhile.
+   */
+  private readonly hierarchyPendingUsers = new Map<string, number>();
+  /**
+   * Counts the times live queries on a table were dropped because the table changed under
+   * them; a query being created starts over when it moves before its WAL buffer exists.
+   */
+  private readonly tableDropGeneration = new Map<string, number>();
   private readonly instanceTableEqBinding = new Map<
     string,
     Map<string, { col: string; valKey: string }>
@@ -1962,13 +1993,18 @@ export class LiveQueryManager {
   private trackHierarchy(rel: RelationInfo): void {
     if (rel.relkind === undefined) return;
     const key = `${rel.schema}.${rel.table}`;
+    const previous = this.hierarchyRoots.get(key);
     const hasChildren = (rel.children?.length ?? 0) > 0;
     if (!hasChildren && rel.relkind !== "p") {
       if (this.hierarchyRoots.delete(key)) this.rebuildHierarchyIndex();
-      return;
+    } else {
+      this.hierarchyRoots.set(key, rel);
+      this.rebuildHierarchyIndex();
     }
-    this.hierarchyRoots.set(key, rel);
-    this.rebuildHierarchyIndex();
+    // The live queries already on this table were built on `previous`: when a table joined
+    // or left the tree since, they are stale (see `refreshHierarchiesOnRelation`).
+    const change = previous ? hierarchyChange(previous, rel) : null;
+    if (change) this.dropQueriesOnTable(key, hierarchyChangeReason(key, change));
   }
 
   private rebuildHierarchyIndex(): void {
@@ -1995,7 +2031,8 @@ export class LiveQueryManager {
     return (
       (this.tableRouters.get(key)?.all.size ?? 0) > 0 ||
       (this.inFlightWalBuffersByTable.get(key)?.size ?? 0) > 0 ||
-      (this.sharedJoinsByTable.get(key)?.size ?? 0) > 0
+      (this.sharedJoinsByTable.get(key)?.size ?? 0) > 0 ||
+      (this.hierarchyPendingUsers.get(key) ?? 0) > 0
     );
   }
 
@@ -2046,34 +2083,20 @@ export class LiveQueryManager {
       ) {
         continue;
       }
-      const before = new Set(
-        (root.children ?? []).map((c) => `${c.schema}.${c.table}`)
-      );
-      const after = new Set(
-        (fresh.children ?? []).map((c) => `${c.schema}.${c.table}`)
-      );
-      if ([...after].some((c) => !before.has(c))) {
-        grown.push(key);
-      } else if ([...before].some((c) => !after.has(c))) {
-        shrunk.push(key);
-      }
+      const change = hierarchyChange(root, fresh);
+      if (change === "grown") grown.push(key);
+      else if (change === "shrunk") shrunk.push(key);
       this.hierarchyRoots.set(key, fresh);
       changed = true;
     }
     if (changed) this.rebuildHierarchyIndex();
     for (const key of grown) {
-      this.dropQueriesOnTable(
-        key,
-        `A table joined referenced table "${key}" (a new partition or child)`
-      );
+      this.dropQueriesOnTable(key, hierarchyChangeReason(key, "grown"));
     }
     // A detached or dropped child takes its rows out of the parent, and later writes to
     // it no longer belong to the parent: live queries built on its rows are stale.
     for (const key of shrunk) {
-      this.dropQueriesOnTable(
-        key,
-        `A table left referenced table "${key}" (a detached or dropped partition or child)`
-      );
+      this.dropQueriesOnTable(key, hierarchyChangeReason(key, "shrunk"));
     }
   }
 
@@ -2138,6 +2161,7 @@ export class LiveQueryManager {
 
   /** Drops the live queries reading `key` (409) and makes loading ones retry (503). */
   private dropQueriesOnTable(key: string, reason: string): void {
+    this.tableDropGeneration.set(key, (this.tableDropGeneration.get(key) ?? 0) + 1);
     const router = this.tableRouters.get(key);
     if (router) {
       for (const inst of [...router.all]) {
@@ -2546,6 +2570,35 @@ export class LiveQueryManager {
     params: readonly unknown[],
     expectedEpoch = this.resetEpoch
   ): Promise<LiveQueryInstance> {
+    const pending: string[] = [];
+    try {
+      return await this.createInstanceTracked(
+        queryKey,
+        sql,
+        params,
+        expectedEpoch,
+        pending
+      );
+    } finally {
+      for (const key of pending) {
+        const n = (this.hierarchyPendingUsers.get(key) ?? 1) - 1;
+        if (n <= 0) this.hierarchyPendingUsers.delete(key);
+        else this.hierarchyPendingUsers.set(key, n);
+      }
+    }
+  }
+
+  /**
+   * `createInstanceInternal`'s work. Each table it starts tracking is pushed on `pending`
+   * (and counted in `hierarchyPendingUsers`) until the caller is done.
+   */
+  private async createInstanceTracked(
+    queryKey: string,
+    sql: string,
+    params: readonly unknown[],
+    expectedEpoch: number,
+    pending: string[]
+  ): Promise<LiveQueryInstance> {
     const parsed = await parseLiveSelect(sql, this.defaultSchema);
     const handle = `${LIVE_HANDLE_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`;
 
@@ -2553,6 +2606,7 @@ export class LiveQueryManager {
     // 1. Tables register on `PublicationManager` (`REPLICA IDENTITY FULL`) BEFORE snapshots run, AND
     // 2. Unqualified columns in multi-table joins can resolve unambiguously for `WHERE` pushdown!
     let publishedPreSnapshot = false;
+    const dropGenerationAtStart = new Map<string, number>();
     if (parsed.baseTables.length > 0 && this.snapshotProvider.getRelationInfo) {
       const preRels: RelationInfo[] = [];
       for (const qt of parsed.baseTables) {
@@ -2567,6 +2621,15 @@ export class LiveQueryManager {
           this.recordKnownRelation(rel);
           // Before the snapshot starts, so changes written meanwhile reach it (#118).
           this.trackHierarchy(rel);
+          const key = `${rel.schema}.${rel.table}`;
+          if (!dropGenerationAtStart.has(key)) {
+            dropGenerationAtStart.set(key, this.tableDropGeneration.get(key) ?? 0);
+            this.hierarchyPendingUsers.set(
+              key,
+              (this.hierarchyPendingUsers.get(key) ?? 0) + 1
+            );
+            pending.push(key);
+          }
           preRels.push(rel);
         }
       }
@@ -2616,6 +2679,13 @@ export class LiveQueryManager {
 
     try {
       try {
+        // A table this query read changed (a partition joined or left) before its WAL
+        // buffer could see the drop: what it read and registered may be out of date.
+        for (const [key, gen] of dropGenerationAtStart) {
+          if ((this.tableDropGeneration.get(key) ?? 0) !== gen) {
+            throw new LiveQuerySnapshotSupersededError();
+          }
+        }
         await this.streamSnapshotsIntoInstance(
           inst,
           parsed,

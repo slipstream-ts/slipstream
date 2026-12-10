@@ -126,7 +126,9 @@ export class RowLayout {
    */
   private readonly byQualifiedExact = new Map<string, number[]>();
   private readonly byUnqualifiedExact = new Map<string, number[]>();
+  /** USING columns by exact name, and by lower-cased name as a fallback. */
   private readonly mergedUsingByCol = new Map<string, number>();
+  private readonly mergedUsingByColLower = new Map<string, number>();
 
   constructor(
     slots: readonly ColumnSlot[],
@@ -139,7 +141,8 @@ export class RowLayout {
     this.parent = options?.parent;
     if (options?.mergedUsingColumns) {
       for (const [k, idx] of options.mergedUsingColumns) {
-        this.mergedUsingByCol.set(k.toLowerCase(), idx);
+        this.mergedUsingByCol.set(k, idx);
+        this.mergedUsingByColLower.set(k.toLowerCase(), idx);
       }
     }
 
@@ -162,7 +165,7 @@ export class RowLayout {
       }
       if (
         !slot.qualifiedOnly &&
-        (!slot.hiddenFromStar || !this.mergedUsingByCol.has(colLower))
+        (!slot.hiddenFromStar || !this.mergedUsingByCol.has(slot.name))
       ) {
         let uList = this.byUnqualified.get(colLower);
         if (!uList) {
@@ -217,7 +220,10 @@ export class RowLayout {
         };
       }
     } else {
-      const mergedIdx = this.mergedUsingByCol.get(colLower);
+      const exactHits = this.byUnqualifiedExact.get(colName);
+      const mergedIdx =
+        this.mergedUsingByCol.get(colName) ??
+        (exactHits ? undefined : this.mergedUsingByColLower.get(colLower));
       if (mergedIdx !== undefined) {
         const typeName = this.slots[mergedIdx]?.typeName;
         return depth === 0
@@ -230,9 +236,7 @@ export class RowLayout {
               typeName,
             };
       }
-      const hits =
-        this.byUnqualifiedExact.get(colName) ??
-        this.byUnqualified.get(colLower);
+      const hits = exactHits ?? this.byUnqualified.get(colLower);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;

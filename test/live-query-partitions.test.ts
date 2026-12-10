@@ -71,6 +71,8 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
 
       CREATE TABLE ${t("cased")} ("Id" text, id text PRIMARY KEY);
       INSERT INTO ${t("cased")} VALUES ('UPPER-1', 'lower'), ('UPPER-2', 'other');
+      CREATE TABLE ${t("cased_b")} (id text PRIMARY KEY, note text);
+      INSERT INTO ${t("cased_b")} VALUES ('lower', 'n1'), ('other', 'n2'), ('UPPER-1', 'not a match');
     `);
     electric = await startElectricServer({
       port: 0,
@@ -197,6 +199,23 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     assert.ok(!stream.rows.some((r) => String(r.id) === "80"), "the detached table's old row must go");
   });
 
+  it("refetches older queries when a newer one is the first to see a new partition", async () => {
+    const older = `SELECT id, region, val FROM ${t("events")}`;
+    const stream = await follow(older);
+    // Attached with rows and never written to since: no Relation frame announces it.
+    await admin.query(`
+      CREATE TABLE ${t("events_kr")} (id int, region text, val text, PRIMARY KEY (id, region));
+      INSERT INTO ${t("events_kr")} VALUES (95, 'kr', 'was there before');
+      ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_kr")} FOR VALUES IN ('kr');
+    `);
+    // A different query on the parent reads the catalog and learns of the partition.
+    const newer = `SELECT id FROM ${t("events")} WHERE region = 'kr'`;
+    await follow(newer);
+    await admin.query(`INSERT INTO ${t("events_kr")} VALUES (96, 'kr', 'written after')`);
+    await settles(stream, older, "the older query after the newer one saw the partition");
+    assert.ok(stream.rows.some((r) => String(r.id) === "95"), "the partition's earlier row must appear");
+  });
+
   it("follows deletes in a table attached later that has no full replica identity", async () => {
     const sql = `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`;
     const stream = await follow(sql);
@@ -243,6 +262,9 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
       `SELECT "Id", id FROM ${t("cased")} WHERE id = 'lower'`,
       `SELECT "Id" FROM ${t("cased")} WHERE "Id" = 'UPPER-2'`,
       `SELECT c."Id", c.id FROM ${t("cased")} c`,
+      `SELECT "Id", id, note FROM ${t("cased")} JOIN ${t("cased_b")} USING (id)`,
+      `SELECT * FROM ${t("cased")} JOIN ${t("cased_b")} USING (id)`,
+      `SELECT * FROM ${t("cased")} NATURAL JOIN ${t("cased_b")}`,
     ];
     const followed = await Promise.all(queries.map((q) => follow(q)));
     for (let i = 0; i < queries.length; i++) await settles(followed[i]!, queries[i]!, `first answer (${queries[i]})`);
