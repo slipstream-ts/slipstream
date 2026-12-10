@@ -498,6 +498,8 @@ export class ShapeInstance {
 
     const entries: StoredLogEntry[] = [];
     const rowMutations: RowStateMutation[] = [];
+    const countsCopies = this.countsCopies();
+    const seen = new Map<string, RowData>();
 
     for (const fullRow of rows) {
       if (
@@ -507,6 +509,20 @@ export class ShapeInstance {
         continue;
       }
       const key = buildRowKey(this.relation, fullRow);
+      if (countsCopies) {
+        // A second copy of a row in a table without a key: the client already has it.
+        // Count it, so deleting one copy does not remove the row while another exists.
+        const prior = seen.has(key)
+          ? seen.get(key)!
+          : this.store.getRowState(this.handle, key);
+        if (prior) {
+          const counted = withCopies(prior, copiesOf(prior) + 1);
+          seen.set(key, counted);
+          rowMutations.push({ kind: "upsert", key, row: counted });
+          continue;
+        }
+        seen.set(key, fullRow);
+      }
       const opIdx = this.snapshotOpIdx++;
       const offset = formatOffset(0n, opIdx);
       const projectedValue = this.projectRow(fullRow);
@@ -545,6 +561,9 @@ export class ShapeInstance {
         batchLatest
       );
       this.applyRowMutationsToSubscribers(rowMutations);
+    } else if (rowMutations.length > 0) {
+      // Only more copies of rows an earlier batch delivered: no entry, just their count.
+      this.store.appendBatch(this.handle, [], rowMutations, this.latestOffset);
     }
   }
 
@@ -716,6 +735,8 @@ export class ShapeInstance {
     const relTuple = this.relationTuple;
     const txIds = tx.xid ? [tx.xid] : [];
     const txLsnStr = txOffset.toString(10);
+    const countsCopies = this.countsCopies();
+    const replayedKeys = new Set<string>();
 
     for (const change of changes) {
       if (change.kind === "truncate") {
@@ -726,6 +747,24 @@ export class ShapeInstance {
         change.relation.schema !== this.definition.schema ||
         change.relation.table !== this.definition.table
       ) {
+        continue;
+      }
+
+      if (countsCopies) {
+        opIdx = this.applyKeylessChange(change, {
+          lsn: tx.lsn,
+          replayedKeys,
+          rel,
+          relTuple,
+          txIds,
+          txLsnStr,
+          txOffset,
+          opIdx,
+          entries,
+          rowMutations,
+          batchRowOverlay,
+          getEffectiveRow,
+        });
         continue;
       }
 
@@ -1701,7 +1740,7 @@ export class ShapeInstance {
 
   private projectRow(row: RowData): RowData {
     if (!this.projectedColumns) {
-      return { ...row };
+      return plainRow(row);
     }
     const out: RowData = {};
     for (const col of this.projectedColumns) {
@@ -1710,6 +1749,161 @@ export class ShapeInstance {
       }
     }
     return out;
+  }
+
+  /**
+   * Whether this shape counts copies of equal rows. A table without a key identifies a row
+   * by its values, so two equal rows are one row to a client; the shape must keep it until
+   * Postgres has none left (#112). Subquery shapes keep the older behaviour: their move-in
+   * and move-out paths do not count copies.
+   */
+  private countsCopies(): boolean {
+    return (
+      !this.subqueryPlan &&
+      this.relation !== undefined &&
+      this.relation.columns.length > 0 &&
+      !this.relation.columns.some((c) => c.isKey)
+    );
+  }
+
+  /**
+   * Applies one change to a shape on a table without a key. The row state of a key keeps
+   * how many equal rows Postgres has (in the `COPIES` field, absent for one). Only the first
+   * copy reaches clients as an insert, and only the last as a delete.
+   */
+  private applyKeylessChange(
+    change: Exclude<WalChange, { kind: "truncate" }>,
+    ctx: {
+      lsn: bigint;
+      /** Keys this commit already changed before a restart (see `alreadyApplied`). */
+      replayedKeys: Set<string>;
+      rel: RelationInfo;
+      relTuple: [string, string];
+      txIds: number[];
+      txLsnStr: string;
+      txOffset: bigint;
+      opIdx: number;
+      entries: StoredLogEntry[];
+      rowMutations: RowStateMutation[];
+      batchRowOverlay: Map<string, RowData | null>;
+      getEffectiveRow: (key: string) => RowData | null;
+    }
+  ): number {
+    const { rel } = ctx;
+    let opIdx = ctx.opIdx;
+    const matches = (row: RowData) =>
+      this.whereFilter
+        ? this.whereFilter.evaluate(row, rel, this.subqueryValues)
+        : true;
+    /**
+     * A commit that only changes copy counts writes no log entry, so the shape's offset
+     * does not show it was applied, and a restart can deliver it again. Each counted row
+     * keeps the position of the last commit that changed it; a commit at or before that
+     * position has been applied to this key already.
+     */
+    const alreadyApplied = (key: string): boolean => {
+      if (ctx.lsn <= 0n) return false;
+      if (ctx.replayedKeys.has(key)) return true;
+      if (ctx.batchRowOverlay.has(key)) return false;
+      const stored = this.store.getRowState(this.handle, key);
+      const at = stored?.[APPLIED_AT];
+      if (typeof at === "string" && BigInt(at) >= ctx.lsn) {
+        ctx.replayedKeys.add(key);
+        return true;
+      }
+      return false;
+    };
+    const put = (key: string, row: RowData | null) => {
+      if (row && ctx.lsn > 0n) row = { ...row, [APPLIED_AT]: ctx.lsn.toString(10) };
+      ctx.batchRowOverlay.set(key, row);
+      ctx.rowMutations.push(
+        row ? { kind: "upsert", key, row } : { kind: "delete", key }
+      );
+    };
+    const emit = (
+      key: string,
+      operation: "insert" | "delete",
+      value: RowData
+    ) => {
+      const pos = opIdx++;
+      const offset = formatOffset(ctx.txOffset, pos);
+      const msg: ChangeMessage = {
+        key,
+        value,
+        headers: {
+          operation,
+          relation: ctx.relTuple,
+          txids: ctx.txIds,
+          lsn: ctx.txLsnStr,
+          op_position: pos,
+        },
+        offset,
+      };
+      ctx.entries.push({
+        txOffset: ctx.txOffset,
+        opOffset: pos,
+        offset,
+        key,
+        operation,
+        message: msg,
+      });
+    };
+    /** One more copy of `row` under `key`; a client hears of the first only. */
+    const addCopy = (key: string, row: RowData) => {
+      if (alreadyApplied(key)) return;
+      const prior = ctx.getEffectiveRow(key);
+      if (prior) {
+        put(key, withCopies(prior, copiesOf(prior) + 1));
+        return;
+      }
+      emit(key, "insert", this.projectRow(row));
+      put(key, plainRow(row));
+      this.onRowMembershipChange?.(key, true, this);
+    };
+    /** One copy fewer under `key`; a client hears of the last only. */
+    const removeCopy = (key: string, prior: RowData) => {
+      if (alreadyApplied(key)) return;
+      const copies = copiesOf(prior);
+      if (copies > 1) {
+        put(key, withCopies(prior, copies - 1));
+        return;
+      }
+      emit(
+        key,
+        "delete",
+        this.definition.replica === "full"
+          ? this.projectRow(prior)
+          : this.extractKeyValues(rel, prior)
+      );
+      put(key, null);
+      this.onRowMembershipChange?.(key, false, this);
+    };
+
+    if (change.kind === "insert") {
+      if (matches(change.newRow)) {
+        addCopy(buildRowKey(rel, change.newRow), change.newRow);
+      }
+      return opIdx;
+    }
+
+    const oldIdentity = change.oldRow ?? change.keyRow;
+    const oldKey = oldIdentity ? buildRowKey(rel, oldIdentity) : null;
+    const priorOld = oldKey ? ctx.getEffectiveRow(oldKey) : null;
+
+    if (change.kind === "delete") {
+      if (oldKey && priorOld) removeCopy(oldKey, priorOld);
+      return opIdx;
+    }
+
+    // An update: one copy leaves its old values and one arrives at the new ones. Columns
+    // Postgres did not resend (unchanged TOAST values) keep their old values.
+    const base = plainRow(priorOld ?? change.oldRow ?? {});
+    const fullNew: RowData = { ...base, ...change.newRow };
+    const newKey = buildRowKey(rel, fullNew);
+    if (oldKey === newKey) return opIdx;
+    if (oldKey && priorOld) removeCopy(oldKey, priorOld);
+    if (matches(fullNew)) addCopy(newKey, fullNew);
+    return opIdx;
   }
 
   private extractKeyValues(rel: RelationInfo, row: RowData): RowData {
@@ -1776,4 +1970,33 @@ export class ShapeInstance {
       hasProjectedChange: true,
     };
   }
+}
+
+/**
+ * Row-state field holding how many equal rows a table without a key has under one key,
+ * when more than one. Postgres identifiers cannot contain NUL, so no column has this name.
+ */
+const COPIES = "\u0000copies";
+
+function copiesOf(row: RowData): number {
+  const n = row[COPIES];
+  return typeof n === "number" && n > 1 ? n : 1;
+}
+
+/** Row-state field: the commit position that last changed a counted row (decimal LSN). */
+const APPLIED_AT = "\u0000applied_at";
+
+/** `row` without the bookkeeping fields above. */
+function plainRow(row: RowData): RowData {
+  const out: RowData = { ...row };
+  delete out[COPIES];
+  delete out[APPLIED_AT];
+  return out;
+}
+
+function withCopies(row: RowData, copies: number): RowData {
+  const out: RowData = { ...row };
+  if (copies > 1) out[COPIES] = copies;
+  else delete out[COPIES];
+  return out;
 }

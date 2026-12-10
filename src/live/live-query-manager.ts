@@ -16,6 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
+import { notSyncableMessage } from "../engine/key.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
@@ -2294,6 +2295,9 @@ export class LiveQueryManager {
           qt.table
         );
         if (rel) {
+          // Postgres refuses to publish these, and a 500 would blame the server (#112).
+          const notSyncable = notSyncableMessage(rel);
+          if (notSyncable) throw new LiveSqlValidationError(notSyncable);
           this.recordKnownRelation(rel);
           preRels.push({ oid: rel.oid, schema: rel.schema, table: rel.table });
         }
@@ -2354,11 +2358,15 @@ export class LiveQueryManager {
               !publishedPreSnapshot
             ) {
               const snapRels: PublishedRelation[] = [...metas.values()].map(
-                (m) => ({
-                  oid: m.relation.oid,
-                  schema: m.relation.schema,
-                  table: m.relation.table,
-                })
+                (m) => {
+                  const notSyncable = notSyncableMessage(m.relation);
+                  if (notSyncable) throw new LiveSqlValidationError(notSyncable);
+                  return {
+                    oid: m.relation.oid,
+                    schema: m.relation.schema,
+                    table: m.relation.table,
+                  };
+                }
               );
               await this.publicationManager.addShape(handle, snapRels);
             }

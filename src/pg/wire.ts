@@ -2027,6 +2027,21 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     );
   }
 
+  async publicationPublishesGeneratedColumns(publicationName: string): Promise<boolean> {
+    return this.withClient(async (client) => {
+      const res = await client.query(`
+        SELECT CASE WHEN current_setting('server_version_num')::int >= 180000
+          THEN COALESCE((SELECT (to_jsonb(p) ->> 'pubgencols') = 's'
+                           FROM pg_publication p
+                          WHERE p.pubname = ${quoteLiteral(publicationName)}), false)
+          ELSE false
+        END AS publishes
+      `);
+      const v = res[0]?.rows[0]?.publishes;
+      return v === "t" || v === "true";
+    });
+  }
+
   async getRelationInfoByOid(oid: number): Promise<RelationInfo | null> {
     return this.withClient(async (client) => {
       const relSql = `
@@ -2084,7 +2099,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     table: string
   ): Promise<RelationInfo | null> {
     const relSql = `
-      SELECT c.oid, c.relreplident, c.relkind
+      SELECT c.oid, c.relreplident, c.relkind, c.relpersistence
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = ${quoteLiteral(schema)}
@@ -2104,6 +2119,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     const relkindChar = relRow.relkind;
     const relkind =
       relkindChar === "p" || relkindChar === "r" ? relkindChar : undefined;
+    const notSyncable = notSyncableReason(oid, relRow.relpersistence);
 
     const colSql = `
       SELECT
@@ -2112,6 +2128,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         a.atttypmod AS type_mod,
         a.attnotnull AS not_null,
         a.attndims AS dims,
+        a.attgenerated AS generated,
         COALESCE(i.indisprimary, false) AS is_pk,
         array_position(i.indkey, a.attnum) AS pk_pos,
         t.typname AS type_name,
@@ -2186,6 +2203,11 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         isBuiltinType,
         ...(dims === 0 && r.typtype === "e" ? { isEnum: true } : {}),
       };
+      // pg_attribute.attgenerated: 's' stored, 'v' virtual (Postgres 18), '' otherwise.
+      if (r.generated === "s" || r.generated === "v") {
+        col.isGenerated = true;
+        if (r.generated === "v") col.isVirtual = true;
+      }
       const collation = r.coll_json
         ? collationFromCatalog(r.coll_json, defaultCollation)
         : undefined;
@@ -2245,7 +2267,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         };
       }
 
-      if (relkind === "p") {
+      // Partitions, and tables that inherit from this one: `SELECT * FROM` this table reads
+      // their rows too (through this table's columns), so a shape on it must see their changes.
+      if (relkind === "p" || relkind === "r") {
         const childSql = `
           WITH RECURSIVE
           descendants AS (
@@ -2265,13 +2289,15 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         `;
         const childRes = await client.query(childSql);
         const cRows = childRes[0]?.rows ?? [];
-        children = cRows
+        const found = cRows
           .filter((cr) => cr.schema_name && cr.rel_name)
           .map((cr) => ({
             schema: cr.schema_name!,
             table: cr.rel_name!,
             oid: cr.oid ? Number(cr.oid) : undefined,
           }));
+        // A plain table with no children keeps `children` unset, as before.
+        if (relkind === "p" || found.length > 0) children = found;
       }
     } catch {
       // Ignore if pg_inherits is unsupported on mock server
@@ -2286,6 +2312,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       parent,
       children,
       columns,
+      ...(notSyncable ? { notSyncable } : {}),
       ...(defaultCollation ? { defaultCollation } : {}),
       catalogVersion: RELATION_CATALOG_VERSION,
     };
@@ -2425,4 +2452,20 @@ export function collationFromCatalog(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Why Postgres would refuse to publish this table, if it would (`is_publishable_class`):
+ * its changes never reach logical replication, so no shape or live query can follow it.
+ * Objects created by initdb (system catalogs, information_schema) have OIDs below
+ * FirstNormalObjectId (16384).
+ */
+export function notSyncableReason(
+  oid: number,
+  relpersistence: string | null | undefined
+): "system" | "unlogged" | "temporary" | undefined {
+  if (oid > 0 && oid < 16384) return "system";
+  if (relpersistence === "u") return "unlogged";
+  if (relpersistence === "t") return "temporary";
+  return undefined;
 }

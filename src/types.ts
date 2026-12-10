@@ -121,7 +121,10 @@ export interface RelationColumn {
   isBuiltinType?: boolean;
   /** The column's type is an enum (pg_type.typtype 'e'), from the catalog. */
   isEnum?: boolean;
+  /** A generated column (`GENERATED ALWAYS AS (...)`), stored or virtual. */
   isGenerated?: boolean;
+  /** A virtual generated column (Postgres 18): never sent by logical replication. */
+  isVirtual?: boolean;
   /** Schema of a user-defined type (enum, domain, ...), for building casts to it. */
   typeSchema?: string;
   /**
@@ -169,6 +172,11 @@ export interface RelationInfo {
   parent?: QualifiedTable;
   children?: QualifiedTable[];
   columns: RelationColumn[];
+  /**
+   * Set when Postgres cannot publish this table (a system catalog, an unlogged or a
+   * temporary table): its changes never reach logical replication.
+   */
+  notSyncable?: "system" | "unlogged" | "temporary";
   /** The database's default collation (used for text literals compared to each other). */
   defaultCollation?: PgCollationInfo;
   /**
@@ -369,6 +377,11 @@ export interface SnapshotProvider {
   ): Promise<SubsetSnapshotResult>;
   getRelationInfo?(schema: string, table: string): Promise<RelationInfo | null>;
   getRelationInfoByOid?(oid: number): Promise<RelationInfo | null>;
+  /**
+   * Whether the named publication sends stored generated columns in logical replication
+   * (Postgres 18+, `publish_generated_columns = stored`). False before 18.
+   */
+  publicationPublishesGeneratedColumns?(publicationName: string): Promise<boolean>;
   /**
    * Converts each value to the text Postgres prints for it in the given type
    * (`$1::type::text`), with the session settings snapshots and replication use. A value

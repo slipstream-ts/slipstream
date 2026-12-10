@@ -41,7 +41,14 @@ import {
   evaluateSubsetInMemory,
   normalizeAndValidateSubset,
 } from "../where/subset.ts";
-import { ShapeValidationError, buildRowKey, computeShapeKey } from "./key.ts";
+import {
+  ShapeValidationError,
+  buildRowKey,
+  computeShapeKey,
+  generatedColumnsMessage,
+  generatedColumnsRead,
+  notSyncableMessage,
+} from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
 import { ShapeInstance } from "./shape-instance.ts";
 import { compileSubqueryPlan } from "./subquery-tags.ts";
@@ -754,6 +761,65 @@ export class ShapeManager {
     return unsubs;
   }
 
+  /**
+   * Refuses (400) a shape that reads a generated column Postgres will not send in logical
+   * replication: the shape would keep the snapshot's value forever, and a where clause on
+   * it would be decided by that stale value (#112). Postgres 18 sends stored generated
+   * columns when the publication sets `publish_generated_columns = stored`, which is how
+   * this server creates its publication on 18; then they are served.
+   */
+  private async checkGeneratedColumns(
+    relation: RelationInfo,
+    requestedColumns: readonly string[] | undefined,
+    whereColumns: Iterable<string>
+  ): Promise<void> {
+    const read = generatedColumnsRead(relation, requestedColumns, whereColumns);
+    const field = read.inWhere ? "where" : "columns";
+    if (read.virtual.length > 0) {
+      throw new ShapeValidationError(
+        field,
+        generatedColumnsMessage(relation, read.virtual, true)
+      );
+    }
+    if (read.stored.length === 0) return;
+    const provider = this.snapshotProvider;
+    const pm = this.publicationManager;
+    const published =
+      pm && provider.publicationPublishesGeneratedColumns
+        ? await provider.publicationPublishesGeneratedColumns(pm.publicationName)
+        : false;
+    if (!published) {
+      throw new ShapeValidationError(
+        field,
+        generatedColumnsMessage(relation, read.stored, false)
+      );
+    }
+  }
+
+  /**
+   * A subquery's dependency shape reads only the columns the subquery selects and its own
+   * where clause. When its table has generated columns, list the other columns explicitly
+   * so the dependency shape does not hold (stale) generated values nobody asked for, and
+   * is not refused for them.
+   */
+  private async dependencyColumnsAvoidingGenerated(
+    depDef: ShapeDefinition,
+    selected: readonly string[]
+  ): Promise<string[] | undefined> {
+    if (!this.snapshotProvider.getRelationInfo) return undefined;
+    const rel = await this.snapshotProvider.getRelationInfo(depDef.schema, depDef.table);
+    if (!rel || !rel.columns.some((c) => c.isGenerated)) return undefined;
+    const keep = new Set(selected);
+    if (depDef.where) {
+      for (const col of compileWhereClause(depDef.where, depDef.params).referencedColumns) {
+        keep.add(col);
+      }
+    }
+    return rel.columns
+      .filter((c) => !c.isGenerated || keep.has(c.name) || c.isKey)
+      .map((c) => c.name);
+  }
+
   private restoreWhereFilter(
     def: ShapeDefinition,
     relation: RelationInfo
@@ -1001,6 +1067,15 @@ export class ShapeManager {
           `Relation "${def.schema}"."${def.table}" does not exist`
         );
       }
+      const notSyncable = notSyncableMessage(preFetchedRel);
+      if (notSyncable) {
+        throw new ShapeValidationError("table", notSyncable);
+      }
+      await this.checkGeneratedColumns(
+        preFetchedRel,
+        def.columns,
+        parsedFilter?.referencedColumns ?? []
+      );
       if (parsedFilter) {
         const prepared = await this.prepareWhereFilter(parsedFilter, preFetchedRel);
         whereFilter = prepared.filter;
@@ -1044,6 +1119,11 @@ export class ShapeManager {
           ...(depParams ? { params: depParams } : {}),
           replica: "full",
         };
+        const depColumns = await this.dependencyColumnsAvoidingGenerated(
+          depDef,
+          sub.columns
+        );
+        if (depColumns) depDef.columns = depColumns;
         const depShape = await this.getOrCreateShape(depDef);
         const validDepCols = new Set(
           depShape.currentRelation.columns.map((c) => c.name)

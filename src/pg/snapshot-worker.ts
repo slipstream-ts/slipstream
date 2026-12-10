@@ -421,6 +421,11 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     });
   }
 
+  /** One tiny query per shape creation: not worth a worker round trip. */
+  publicationPublishesGeneratedColumns(publicationName: string): Promise<boolean> {
+    return this.fallback.publicationPublishesGeneratedColumns(publicationName);
+  }
+
   /** A few tiny queries per shape creation: not worth a worker round trip. */
   canonicalizeValues(
     requests: readonly PgCanonicalizeRequest[]

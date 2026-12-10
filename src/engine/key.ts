@@ -271,8 +271,17 @@ function getRelationKeyMeta(relation: RelationInfo): CachedRelationKeyMeta {
   let meta = relationKeyMetaCache.get(relation);
   if (!meta) {
     const keyCols = relation.columns.filter((c) => c.isKey);
+    // Without a key, a row is identified by its values. Generated columns are left out:
+    // they follow from the others, and logical replication does not carry them (#112),
+    // so a key that included them would differ between the snapshot and the stream.
+    const valueCols = relation.columns.filter((c) => !c.isGenerated);
     meta = {
-      keyCols: keyCols.length > 0 ? keyCols : relation.columns,
+      keyCols:
+        keyCols.length > 0
+          ? keyCols
+          : valueCols.length > 0
+            ? valueCols
+            : relation.columns,
       escapedPrefix: `${escapeKeySegment(relation.schema)}.${escapeKeySegment(relation.table)}`,
     };
     relationKeyMetaCache.set(relation, meta);
@@ -385,4 +394,76 @@ export function buildShapeSchema(
     schema[col.name] = entry;
   }
   return schema;
+}
+
+/**
+ * Why no shape can follow `relation`, as a sentence for a 400 response, or undefined when
+ * Postgres can publish it. Postgres writes no logical replication for system catalogs,
+ * unlogged tables or temporary tables, so a snapshot of them could never be kept current.
+ */
+export function notSyncableMessage(relation: RelationInfo): string | undefined {
+  const name = `"${relation.schema}"."${relation.table}"`;
+  switch (relation.notSyncable) {
+    case "system":
+      return `Table ${name} is a system table. Postgres does not publish changes to system tables, so it cannot be synced.`;
+    case "unlogged":
+      return `Table ${name} is unlogged. Postgres does not publish changes to unlogged tables, so it cannot be synced.`;
+    case "temporary":
+      return `Table ${name} is a temporary table. Postgres does not publish changes to temporary tables, so it cannot be synced.`;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * The generated columns a shape reads: the ones it returns (every column when `columns`
+ * is not given) and the ones its where clause looks at. Postgres before 18 never sends
+ * generated columns in logical replication, and 18 sends stored ones only when the
+ * publication asks for them, so a shape holding one would keep the snapshot's value.
+ */
+export function generatedColumnsRead(
+  relation: RelationInfo,
+  requestedColumns: readonly string[] | undefined,
+  whereColumns: Iterable<string>
+): { stored: string[]; virtual: string[]; inWhere: boolean } {
+  const stored: string[] = [];
+  const virtual: string[] = [];
+  let inWhere = false;
+  if (!relation.columns.some((c) => c.isGenerated)) {
+    return { stored, virtual, inWhere };
+  }
+  const where = new Set(whereColumns);
+  const projected =
+    requestedColumns && requestedColumns.length > 0
+      ? new Set(requestedColumns)
+      : null;
+  for (const col of relation.columns) {
+    if (!col.isGenerated) continue;
+    const read = !projected || projected.has(col.name) || where.has(col.name);
+    if (!read) continue;
+    if (where.has(col.name)) inWhere = true;
+    (col.isVirtual ? virtual : stored).push(col.name);
+  }
+  return { stored, virtual, inWhere };
+}
+
+/** The 400 message for a shape that reads generated columns Postgres will not replicate. */
+export function generatedColumnsMessage(
+  relation: RelationInfo,
+  columns: readonly string[],
+  virtual: boolean
+): string {
+  const list = columns.map((c) => `"${c}"`).join(", ");
+  const plural = columns.length > 1;
+  const others = relation.columns
+    .filter((c) => !c.isGenerated)
+    .map((c) => (/^[a-z_][a-z0-9_]*$/.test(c.name) ? c.name : `"${c.name.replace(/"/g, '""')}"`));
+  const why = virtual
+    ? "Postgres never sends virtual generated columns in logical replication"
+    : "Postgres sends generated columns in logical replication only from version 18, and only when the publication sets publish_generated_columns = stored";
+  const hint =
+    others.length > 0
+      ? ` Leave ${plural ? "them" : "it"} out with the columns parameter (for example columns=${others.join(",")}) and out of the where clause.`
+      : "";
+  return `Column${plural ? "s" : ""} ${list} ${plural ? "are" : "is"} generated. ${why}, so a shape could not keep ${plural ? "them" : "it"} up to date.${hint}`;
 }
