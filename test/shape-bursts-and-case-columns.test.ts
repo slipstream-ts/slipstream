@@ -12,7 +12,7 @@ import { describe, it } from "node:test";
 import { createElectricHttpHandler } from "../src/http/handler.ts";
 import { createLiveQueryHttpHandler } from "../src/live/http-handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   CommittedTransaction,
   RelationInfo,
@@ -91,7 +91,7 @@ describe("a burst of new shapes (#163)", () => {
     for (let i = 0; i < 12; i++) tables.set(`t${i}`, tableRel(`t${i}`, 5000 + i));
     const gate = gatedProvider(tables);
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: gate.provider,
       maxConcurrentSnapshots: 3,
     });
@@ -121,7 +121,7 @@ describe("a burst of new shapes (#163)", () => {
     for (let i = 0; i < 6; i++) tables.set(`t${i}`, tableRel(`t${i}`, 6000 + i));
     const gate = gatedProvider(tables);
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: gate.provider,
       maxConcurrentSnapshots: 1,
       maxQueuedSnapshots: 1,
@@ -156,7 +156,7 @@ describe("a burst of new shapes (#163)", () => {
     const tables = new Map<string, RelationInfo>([["t0", tableRel("t0", 7000)], ["t1", tableRel("t1", 7001)]]);
     const gate = gatedProvider(tables);
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: gate.provider,
       maxConcurrentSnapshots: 1,
     });
@@ -182,7 +182,7 @@ describe("a burst of new shapes (#163)", () => {
     for (const t of ["a", "b", "c"]) tables.set(t, tableRel(t, 7100 + t.charCodeAt(0)));
     const gate = gatedProvider(tables);
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: gate.provider,
       maxConcurrentSnapshots: 1,
       maxQueuedSnapshots: 2,
@@ -210,7 +210,7 @@ describe("a burst of new shapes (#163)", () => {
     const tables = new Map<string, RelationInfo>([["t0", tableRel("t0", 8000)], ["t1", tableRel("t1", 8001)]]);
     const gate = gatedProvider(tables);
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: gate.provider,
       maxConcurrentSnapshots: 1,
     });
@@ -260,7 +260,7 @@ describe("columns whose names differ only by case (#165)", () => {
   type Message = { key?: string; value?: RowData; headers: Record<string, unknown> };
 
   it("a shape filter on id and \"Id\" selects what Postgres selects, and follows changes", async () => {
-    const manager = new LiveQueryManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
+    const manager = new LiveQueryManager({ store: new SqliteShapeLogStore(":memory:"), snapshotProvider: provider });
     const handler = createElectricHttpHandler({ liveQueryManager: manager });
     try {
       // Postgres: id = 'lower' picks row 1, "Id" > 2 picks row 3.
@@ -311,7 +311,7 @@ describe("columns whose names differ only by case (#165)", () => {
   });
 
   it("a shape filter on only one of the two names", async () => {
-    const manager = new LiveQueryManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
+    const manager = new LiveQueryManager({ store: new SqliteShapeLogStore(":memory:"), snapshotProvider: provider });
     const handler = createElectricHttpHandler({ liveQueryManager: manager });
     try {
       const byLower = await handler(new Request(shapeUrl("t_case", `id = 'other'`)));
@@ -329,7 +329,7 @@ describe("columns whose names differ only by case (#165)", () => {
   });
 
   it("a live query reads both columns", async () => {
-    const manager = new LiveQueryManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
+    const manager = new LiveQueryManager({ store: new SqliteShapeLogStore(":memory:"), snapshotProvider: provider });
     const handler = createLiveQueryHttpHandler({ liveQueryManager: manager });
     try {
       const sql = `SELECT "Id", id FROM t_case WHERE id <> 'other' ORDER BY "Id"`;
@@ -384,7 +384,7 @@ describe("USING joins and names that differ by case (#165 review)", () => {
   };
 
   async function rowsOf(sql: string): Promise<string> {
-    const manager = new LiveQueryManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
+    const manager = new LiveQueryManager({ store: new SqliteShapeLogStore(":memory:"), snapshotProvider: provider });
     const handler = createLiveQueryHttpHandler({ liveQueryManager: manager });
     try {
       const res = await handler(

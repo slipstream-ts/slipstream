@@ -224,6 +224,15 @@ export function createElectricCoreHandler(
       req.getHeader("authorization"),
       options.secret
     );
+    // True when only the `Authorization` header proved the secret. The URL then
+    // carries no credential, so a shared cache keyed on the URL would replay the
+    // response to callers without the secret (#73): such responses stay `private`.
+    const secretOnlyInHeader = Boolean(
+      options.secret &&
+        hasValidSecret &&
+        !checkSecretAuth(url, null, options.secret)
+    );
+    if (secretOnlyInHeader) sendCacheHeaders = false;
     if (options.secret) {
       const canDelegateToAuth =
         Boolean(normalizedAuth?.shape) ||
@@ -423,7 +432,7 @@ export function createElectricCoreHandler(
           parsedReq.definition,
           authResult
         );
-        if (authResult.cache !== undefined) {
+        if (authResult.cache !== undefined && !secretOnlyInHeader) {
           sendCacheHeaders = authResult.cache === "public";
         }
         extraAuthHeaders = authResult.headers;
@@ -513,7 +522,7 @@ export function createElectricCoreHandler(
             }
             throw err;
           }
-          if (authResult.cache !== undefined) {
+          if (authResult.cache !== undefined && !secretOnlyInHeader) {
             sendCacheHeaders = authResult.cache === "public";
           }
           extraAuthHeaders = authResult.headers;
