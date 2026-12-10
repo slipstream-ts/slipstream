@@ -39,14 +39,14 @@ interface ServerTypeCost {
 }
 
 const KNOWN_TYPES: Record<string, ServerTypeCost> = {
-  cx22: { name: "cx22", vcpu: 2, ramGb: 4, approxEurPerHour: 0.006, approxEurPerMonth: 3.79 },
-  cx32: { name: "cx32", vcpu: 4, ramGb: 8, approxEurPerHour: 0.011, approxEurPerMonth: 6.80 },
-  cx42: { name: "cx42", vcpu: 8, ramGb: 16, approxEurPerHour: 0.026, approxEurPerMonth: 16.40 },
-  cax11: { name: "cax11", vcpu: 2, ramGb: 4, approxEurPerHour: 0.006, approxEurPerMonth: 3.79 },
-  cax31: { name: "cax31", vcpu: 8, ramGb: 16, approxEurPerHour: 0.021, approxEurPerMonth: 13.49 },
-  cpx11: { name: "cpx11", vcpu: 2, ramGb: 2, approxEurPerHour: 0.029, approxEurPerMonth: 17.99 },
-  cpx31: { name: "cpx31", vcpu: 4, ramGb: 8, approxEurPerHour: 0.101, approxEurPerMonth: 62.99 },
-  cpx41: { name: "cpx41", vcpu: 8, ramGb: 16, approxEurPerHour: 0.193, approxEurPerMonth: 120.0 },
+  cx23: { name: "cx23", vcpu: 2, ramGb: 4, approxEurPerHour: 0.0104, approxEurPerMonth: 6.49 },
+  cx33: { name: "cx33", vcpu: 4, ramGb: 8, approxEurPerHour: 0.0160, approxEurPerMonth: 9.99 },
+  cx43: { name: "cx43", vcpu: 8, ramGb: 16, approxEurPerHour: 0.0296, approxEurPerMonth: 18.49 },
+  cax11: { name: "cax11", vcpu: 2, ramGb: 4, approxEurPerHour: 0.0112, approxEurPerMonth: 6.99 },
+  cax31: { name: "cax31", vcpu: 8, ramGb: 16, approxEurPerHour: 0.0400, approxEurPerMonth: 24.99 },
+  cpx11: { name: "cpx11", vcpu: 2, ramGb: 2, approxEurPerHour: 0.0096, approxEurPerMonth: 5.99 },
+  cpx31: { name: "cpx31", vcpu: 4, ramGb: 8, approxEurPerHour: 0.0328, approxEurPerMonth: 20.49 },
+  cpx41: { name: "cpx41", vcpu: 8, ramGb: 16, approxEurPerHour: 0.0609, approxEurPerMonth: 37.99 },
 };
 
 export interface HetznerLabPlan {
@@ -76,10 +76,10 @@ export function buildLabPlan(opts: {
       ? "us-east"
       : "us-west"
     : "eu-central";
-  // Default to x86 `cx22` + `cx42` in EU (supports official x86 Elixir Electric & Node/Bun images cleanly)
+  // Default to x86 `cx23` + `cx43` in EU (supports official x86 Elixir Electric & Node/Bun images cleanly)
   // and `cpx11` + `cpx31` in US where CX/CAX are unavailable.
-  const sutType = opts.sutType ?? (isUs ? "cpx11" : "cx22");
-  const loadgenType = opts.loadgenType ?? (isUs ? "cpx31" : "cx42");
+  const sutType = opts.sutType ?? (isUs ? "cpx11" : "cx23");
+  const loadgenType = opts.loadgenType ?? (isUs ? "cpx31" : "cx43");
   const sutCost = KNOWN_TYPES[sutType]?.approxEurPerHour ?? 0.01;
   const lgCost = KNOWN_TYPES[loadgenType]?.approxEurPerHour ?? 0.03;
 

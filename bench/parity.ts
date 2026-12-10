@@ -55,7 +55,7 @@ async function main(): Promise<void> {
       "ts-url": { type: "string", default: "http://127.0.0.1:3001" },
       "ts-slot": { type: "string", default: "electric_ts_slot_parity" },
       "elixir-url": { type: "string", default: "http://127.0.0.1:3002" },
-      "elixir-slot": { type: "string", default: "electric_elixir_slot_parity" },
+      "elixir-slot": { type: "string", default: "electric_slot_parity" },
       "bun-url": { type: "string" },
       "bun-slot": { type: "string", default: "electric_bun_slot_parity" },
       shapes: { type: "string", default: "200" },

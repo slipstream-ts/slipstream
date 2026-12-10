@@ -388,19 +388,17 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
   const syncSummary = syncLat.summarize();
   const e2eSummary = e2eLat.summarize();
   const achievedTxPerSec = committed / writeSeconds;
-  const walLagPeakMb = timeline.reduce(
-    (m, p) => (Number.isFinite(p.walLagMb) ? Math.max(m, p.walLagMb) : m),
-    NaN
-  );
-  const retainedPeakMb = timeline.reduce(
-    (m, p) => (Number.isFinite(p.retainedWalMb) ? Math.max(m, p.retainedWalMb) : m),
-    NaN
-  );
+  const maxFinite = (vals: number[]): number => {
+    let best = -Infinity;
+    for (const v of vals) {
+      if (Number.isFinite(v) && v > best) best = v;
+    }
+    return best === -Infinity ? NaN : best;
+  };
+  const walLagPeakMb = maxFinite(timeline.map((p) => p.walLagMb));
+  const retainedPeakMb = maxFinite(timeline.map((p) => p.retainedWalMb));
   const walLagGrowthMbPerMin = walAvailable ? slopePerMin(walSecondHalf) : NaN;
-  const rssPeakMb = timeline.reduce(
-    (m, p) => (Number.isFinite(p.rssMb) ? Math.max(m, p.rssMb) : m),
-    NaN
-  );
+  const rssPeakMb = maxFinite(timeline.map((p) => p.rssMb));
   const rssGrowthMbPerMin = slopePerMin(rssSecondHalf);
   const anonGrowthMbPerMin = anonAvailable ? slopePerMin(anonSecondHalf) : NaN;
 
