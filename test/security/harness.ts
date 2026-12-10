@@ -280,6 +280,13 @@ export interface TargetOptions {
    * directory, same replication slot. This is a restart or a deploy, as clients see it.
    */
   resume?: TargetServer;
+  /**
+   * Start as a second instance of this server while it is still running: the same
+   * storage directory and replication names, another port. What a rolling deploy does on
+   * a shared volume when the new instance starts before the old one has stopped. The
+   * storage belongs to the first server: this instance never removes it.
+   */
+  beside?: TargetServer;
 }
 
 /** The server process ended before it answered a health check. */
@@ -321,6 +328,8 @@ export class TargetServer {
   /** True when the server listens with TLS. */
   readonly https: boolean;
   private readonly proc: ChildProcess;
+  /** The storage directory is another server's (`TargetOptions.beside`). */
+  private readonly sharedStorage: boolean;
   private output = "";
 
   private constructor(
@@ -328,8 +337,10 @@ export class TargetServer {
     storageDir: string,
     streamId: string,
     proc: ChildProcess,
-    https: boolean
+    https: boolean,
+    sharedStorage = false
   ) {
+    this.sharedStorage = sharedStorage;
     this.https = https;
     this.port = port;
     this.storageDir = storageDir;
@@ -348,10 +359,13 @@ export class TargetServer {
   static async start(opts: TargetOptions): Promise<TargetServer> {
     const port = opts.resume?.port ?? (await freePort());
     const storageDir =
-      opts.resume?.storageDir ?? opts.storageDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
+      opts.resume?.storageDir ??
+      opts.beside?.storageDir ??
+      opts.storageDir ??
+      fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
     if (opts.storageDir && !opts.resume) fs.mkdirSync(storageDir, { recursive: true, mode: 0o700 });
     if (opts.storageDirMode !== undefined && !opts.resume) fs.chmodSync(storageDir, opts.storageDirMode);
-    const streamId = opts.resume?.streamId ?? opts.streamId ?? `sec_${uniqueTag()}`;
+    const streamId = opts.resume?.streamId ?? opts.beside?.streamId ?? opts.streamId ?? `sec_${uniqueTag()}`;
     // Start from a clean environment so that the developer's own ELECTRIC_* settings
     // (a secret, an auth file) cannot change what is being tested.
     const inherited: Record<string, string> = {};
@@ -375,12 +389,12 @@ export class TargetServer {
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const server = new TargetServer(port, storageDir, streamId, proc, opts.https ?? opts.resume?.https ?? false);
+    const server = new TargetServer(port, storageDir, streamId, proc, opts.https ?? opts.resume?.https ?? false, Boolean(opts.beside));
     const startedAt = Date.now();
     const deadline = startedAt + (opts.startTimeoutMs ?? 30_000);
     for (;;) {
       if (!server.alive()) {
-        if (!opts.resume) fs.rmSync(storageDir, { recursive: true, force: true });
+        if (!opts.resume && !opts.beside) fs.rmSync(storageDir, { recursive: true, force: true });
         throw new StartupFailure(server.logs(), proc.exitCode, Date.now() - startedAt);
       }
       const health = await server.health(1_000);
@@ -487,7 +501,7 @@ export class TargetServer {
         await exited;
       }
     }
-    if (!keepStorage) fs.rmSync(this.storageDir, { recursive: true, force: true });
+    if (!keepStorage && !this.sharedStorage) fs.rmSync(this.storageDir, { recursive: true, force: true });
   }
 
   /** Drops the replication slot and publication the server created. Call after it has exited. */

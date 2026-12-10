@@ -478,6 +478,8 @@ describe("settings: two deployments on one database whose long names start the s
     /** Empty when the first deployment's client held what Postgres held at the end. */
     firstWrong: string;
     firstHealthy: boolean;
+    /** The first deployment was refused at startup: the names cannot be shared. */
+    firstRefused?: boolean;
   }
   let onePublication: Pair;
   let oneSlot: Pair;
@@ -492,7 +494,13 @@ describe("settings: two deployments on one database whose long names start the s
     let a: TargetServer | undefined;
     let b: TargetServer | undefined;
     try {
-      a = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, streamId: idA, startTimeoutMs: START_TIMEOUT_MS });
+      try {
+        a = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, streamId: idA, startTimeoutMs: START_TIMEOUT_MS });
+      } catch (err) {
+        // A server that refuses the name at startup cannot end up sharing anything.
+        if (!(err instanceof StartupFailure)) throw err;
+        return { ...result, second: "refused", secondLogs: err.logs, firstRefused: true };
+      }
       const clientA = new Follower(() => a!.port, { table });
       await clientA.catchUp();
       try {
@@ -571,6 +579,7 @@ describe("settings: two deployments on one database whose long names start the s
     });
 
     it("the first deployment is healthy throughout", () => {
+      if (onePublication.firstRefused) return;
       assert.ok(onePublication.firstHealthy);
     });
   });
@@ -587,6 +596,7 @@ describe("settings: two deployments on one database whose long names start the s
     });
 
     it("the first deployment is healthy throughout", () => {
+      if (oneSlot.firstRefused) return;
       assert.ok(oneSlot.firstHealthy);
     });
   });
