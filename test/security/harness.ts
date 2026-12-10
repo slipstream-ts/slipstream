@@ -1,0 +1,436 @@
+/**
+ * Black-box harness for the security suite.
+ *
+ * The suite attacks the real server: `src/cli.ts` in a child process, configured only
+ * through environment variables, reached only over TCP. Nothing here imports the
+ * server's internals, so the suite keeps its meaning when those are rewritten. (The one
+ * import from `src/` is the Postgres client the tests use to seed and inspect the
+ * database from the outside.)
+ *
+ * A child process is also the only way to test denial of service: a request that blocks
+ * the server's event loop cannot be observed, timed out or cleaned up from inside it.
+ */
+
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { PostgresWireClient } from "../../src/pg/wire.ts";
+import { LIVE_PG_URL } from "../live-pg.ts";
+
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+/**
+ * `SECURITY_STRICT=1` turns tracked gaps (`knownGap`) into hard failures. Without it a
+ * known gap still runs and is reported as `todo`, so the report shows it and CI stays green.
+ */
+export const STRICT = process.env.SECURITY_STRICT === "1";
+
+/** Test options for a weakness that is known and tracked. Remove the call when it is fixed. */
+export function knownGap(reason: string): { todo?: string } {
+  return STRICT ? {} : { todo: reason };
+}
+
+/** `SECURITY_SERVER_RUNTIME=bun` runs the server under Bun. The tests always run on Node. */
+export const SERVER_RUNTIME = process.env.SECURITY_SERVER_RUNTIME ?? "node";
+
+function serverCommand(): string {
+  return SERVER_RUNTIME === "node" ? process.execPath : SERVER_RUNTIME;
+}
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let tagCounter = 0;
+/** Short lowercase tag, unique per call, safe inside identifiers and slot names. */
+export function uniqueTag(): string {
+  return `${Date.now().toString(36)}${process.pid.toString(36)}${(tagCounter++).toString(36)}`;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP: a raw client, because much of the suite sends requests no HTTP library would.
+// ---------------------------------------------------------------------------
+
+export interface HttpResult {
+  /** 0 when no status line came back (connection refused, reset, or timed out). */
+  status: number;
+  headers: Record<string, string>;
+  /** Response body with chunked transfer encoding removed. */
+  body: string;
+  /** Every byte the server sent, as latin1. Leak checks run on this. */
+  raw: string;
+  ms: number;
+  /** True when the server closed the connection, false when the client timed out. */
+  closed: boolean;
+}
+
+function decodeChunked(body: string): string {
+  let out = "";
+  let pos = 0;
+  while (pos < body.length) {
+    const lineEnd = body.indexOf("\r\n", pos);
+    if (lineEnd < 0) break;
+    const size = Number.parseInt(body.slice(pos, lineEnd), 16);
+    if (!Number.isFinite(size) || size <= 0) break;
+    out += body.slice(lineEnd + 2, lineEnd + 2 + size);
+    pos = lineEnd + 2 + size + 2;
+  }
+  return out;
+}
+
+/** Writes `payload` to a new connection and collects the reply until close or timeout. */
+export function rawRequest(
+  port: number,
+  payload: string | Buffer,
+  timeoutMs = 10_000,
+  stopWhen?: RegExp
+): Promise<HttpResult> {
+  return new Promise((resolve) => {
+    const startedAt = performance.now();
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = (closed: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      const raw = Buffer.concat(chunks).toString("latin1");
+      const split = raw.indexOf("\r\n\r\n");
+      const head = split >= 0 ? raw.slice(0, split) : raw;
+      const status = /^HTTP\/1\.[01] (\d{3})/.exec(head);
+      const headers: Record<string, string> = {};
+      for (const line of head.split("\r\n").slice(1)) {
+        const colon = line.indexOf(":");
+        if (colon > 0) {
+          const name = line.slice(0, colon).trim().toLowerCase();
+          const value = line.slice(colon + 1).trim();
+          headers[name] = name in headers ? `${headers[name]}, ${value}` : value;
+        }
+      }
+      let body = split >= 0 ? raw.slice(split + 4) : "";
+      if (/chunked/i.test(headers["transfer-encoding"] ?? "")) body = decodeChunked(body);
+      resolve({
+        status: status ? Number(status[1]) : 0,
+        headers,
+        // The wire is bytes; the body is UTF-8 JSON.
+        body: Buffer.from(body, "latin1").toString("utf8"),
+        raw,
+        ms: performance.now() - startedAt,
+        closed,
+      });
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    sock.on("connect", () => sock.write(payload));
+    sock.on("data", (d) => {
+      chunks.push(d);
+      // For streams that never end on their own (SSE): stop once the awaited text arrived.
+      if (stopWhen && stopWhen.test(Buffer.concat(chunks).toString("latin1"))) finish(false);
+    });
+    sock.on("close", () => finish(true));
+    sock.on("error", () => finish(true));
+  });
+}
+
+export interface RequestOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  /** Stop reading as soon as the bytes received so far match. */
+  stopWhen?: RegExp;
+}
+
+/** One well-framed HTTP/1.1 request with `Connection: close`. `target` is sent verbatim. */
+export function request(
+  port: number,
+  target: string,
+  opts: RequestOptions = {}
+): Promise<HttpResult> {
+  let head = `${opts.method ?? "GET"} ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n`;
+  for (const [name, value] of Object.entries(opts.headers ?? {})) head += `${name}: ${value}\r\n`;
+  if (opts.body !== undefined) head += `Content-Length: ${Buffer.byteLength(opts.body)}\r\n`;
+  return rawRequest(port, `${head}\r\n${opts.body ?? ""}`, opts.timeoutMs, opts.stopWhen);
+}
+
+/** Query string with every key and value percent-encoded. */
+export function qs(params: Record<string, string>): string {
+  return Object.entries(params)
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join("&");
+}
+
+export interface ShapeMessage {
+  key?: string;
+  value?: Record<string, unknown>;
+  headers: Record<string, unknown>;
+}
+
+/** Parses a shape or query response body. Returns `[]` when it is not a JSON array. */
+export function messagesOf(res: HttpResult): ShapeMessage[] {
+  try {
+    const parsed: unknown = JSON.parse(res.body);
+    return Array.isArray(parsed) ? (parsed as ShapeMessage[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The server under test
+// ---------------------------------------------------------------------------
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address() as net.AddressInfo;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function directorySizeBytes(dir: string): number {
+  let total = 0;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) total += directorySizeBytes(full);
+    else {
+      try {
+        total += fs.statSync(full).size;
+      } catch {
+        // deleted between readdir and stat
+      }
+    }
+  }
+  return total;
+}
+
+export interface TargetOptions {
+  /** Server configuration, exactly as an operator would set it. */
+  env: Record<string, string>;
+  databaseUrl?: string;
+  /** Extra flags for the Node binary (ignored when the server runs under Bun). */
+  nodeArgs?: string[];
+}
+
+export class TargetServer {
+  readonly port: number;
+  readonly storageDir: string;
+  readonly slotName: string;
+  readonly publicationName: string;
+  private readonly proc: ChildProcess;
+  private output = "";
+
+  private constructor(
+    port: number,
+    storageDir: string,
+    streamId: string,
+    proc: ChildProcess
+  ) {
+    this.port = port;
+    this.storageDir = storageDir;
+    this.slotName = `electric_ts_slot_${streamId}`;
+    this.publicationName = `electric_ts_publication_${streamId}`;
+    this.proc = proc;
+    const capture = (d: Buffer) => {
+      this.output += d.toString();
+      if (process.env.SECURITY_CHILD_LOG) fs.appendFileSync(process.env.SECURITY_CHILD_LOG, d);
+    };
+    proc.stdout?.on("data", capture);
+    proc.stderr?.on("data", capture);
+  }
+
+  static async start(opts: TargetOptions): Promise<TargetServer> {
+    const port = await freePort();
+    const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-"));
+    const streamId = `sec_${uniqueTag()}`;
+    // Start from a clean environment so that the developer's own ELECTRIC_* settings
+    // (a secret, an auth file) cannot change what is being tested.
+    const inherited: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value === undefined) continue;
+      if (/^(ELECTRIC_|DATABASE_URL$|SQLITE_PATH$|PORT$|HOST$)/.test(key)) continue;
+      inherited[key] = value;
+    }
+    const runtimeArgs = SERVER_RUNTIME === "node" ? (opts.nodeArgs ?? []) : [];
+    const proc = spawn(serverCommand(), [...runtimeArgs, path.join(REPO_ROOT, "src/cli.ts")], {
+      // Not the repo root: the CLI auto-discovers `electric.auth.ts` and `.env` in its cwd.
+      cwd: storageDir,
+      env: {
+        ...inherited,
+        DATABASE_URL: opts.databaseUrl ?? LIVE_PG_URL,
+        PORT: String(port),
+        HOST: "127.0.0.1",
+        ELECTRIC_STORAGE_DIR: storageDir,
+        ELECTRIC_REPLICATION_STREAM_ID: streamId,
+        ...opts.env,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const server = new TargetServer(port, storageDir, streamId, proc);
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      if (!server.alive()) {
+        fs.rmSync(storageDir, { recursive: true, force: true });
+        throw new Error(`the server exited during startup:\n${server.logs()}`);
+      }
+      const health = await request(port, "/v1/health", { timeoutMs: 1_000 });
+      if (health.status === 200) return server;
+      if (Date.now() > deadline) {
+        await server.kill();
+        throw new Error(`the server did not become healthy in 30 s:\n${server.logs()}`);
+      }
+      await sleep(40);
+    }
+  }
+
+  /** Everything the server wrote to stdout and stderr. */
+  logs(): string {
+    return this.output;
+  }
+
+  alive(): boolean {
+    return this.proc.exitCode === null && this.proc.signalCode === null;
+  }
+
+  /** Resident memory of the server process in MiB (0 when it cannot be read). */
+  rssMb(): number {
+    const pid = this.proc.pid;
+    if (!pid || !this.alive()) return 0;
+    try {
+      const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+      const kb = /VmRSS:\s+(\d+)/.exec(status);
+      if (kb) return Number(kb[1]) / 1024;
+    } catch {
+      // not Linux
+    }
+    const ps = spawnSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" });
+    const kb = Number.parseInt(ps.stdout ?? "", 10);
+    return Number.isFinite(kb) ? kb / 1024 : 0;
+  }
+
+  /** Bytes the server holds on disk, in MiB. */
+  diskMb(): number {
+    return directorySizeBytes(this.storageDir) / (1024 * 1024);
+  }
+
+  /** One `/v1/health` round trip. `ok` is false on a timeout or a non-200 answer. */
+  async health(timeoutMs = 2_000): Promise<{ ok: boolean; ms: number }> {
+    const res = await request(this.port, "/v1/health", { timeoutMs });
+    return { ok: res.status === 200, ms: res.ms };
+  }
+
+  /** SIGTERM, then SIGKILL after 10 s. */
+  async stop(): Promise<void> {
+    await this.signalAndWait("SIGTERM", 10_000);
+  }
+
+  /** SIGKILL. For servers an attack may have left hung. */
+  async kill(): Promise<void> {
+    await this.signalAndWait("SIGKILL", 5_000);
+  }
+
+  private async signalAndWait(signal: NodeJS.Signals, graceMs: number): Promise<void> {
+    if (this.alive()) {
+      const exited = once(this.proc, "exit");
+      this.proc.kill(signal);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), graceMs);
+      });
+      const outcome = await Promise.race([exited, timedOut]);
+      clearTimeout(timer);
+      if (outcome === "timeout" && this.alive()) {
+        this.proc.kill("SIGKILL");
+        await exited;
+      }
+    }
+    fs.rmSync(this.storageDir, { recursive: true, force: true });
+  }
+
+  /** Drops the replication slot and publication the server created. Call after it has exited. */
+  async dropReplicationObjects(admin: PostgresWireClient): Promise<void> {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      try {
+        await admin.query(
+          `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots
+            WHERE slot_name = '${this.slotName}' AND active_pid IS NOT NULL`
+        );
+        await admin.query(
+          `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+            WHERE slot_name = '${this.slotName}'`
+        );
+        break;
+      } catch {
+        await sleep(100);
+      }
+    }
+    await admin.query(`DROP PUBLICATION IF EXISTS "${this.publicationName}"`).catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Postgres, seen from outside the server
+// ---------------------------------------------------------------------------
+
+export async function openAdmin(): Promise<PostgresWireClient> {
+  const admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+  await admin.connect();
+  return admin;
+}
+
+/** Runs one statement and returns the rows of its first result. */
+export async function rowsOf(
+  admin: PostgresWireClient,
+  sql: string
+): Promise<Array<Record<string, string | null>>> {
+  const results = await admin.query(sql);
+  return results[0]?.rows ?? [];
+}
+
+/** The password in `DATABASE_URL`, for checks that it never reaches a client or a log. */
+export function databasePassword(): string {
+  return decodeURIComponent(new URL(LIVE_PG_URL).password);
+}
+
+// ---------------------------------------------------------------------------
+// Collecting findings: one assertion per corpus, listing every payload that got through
+// ---------------------------------------------------------------------------
+
+export class Findings {
+  private readonly items: string[] = [];
+
+  add(finding: string): void {
+    this.items.push(finding);
+  }
+
+  get count(): number {
+    return this.items.length;
+  }
+
+  /** Throws listing the findings (the first 20 in full) when there are any. */
+  assertNone(summary: string): void {
+    if (this.items.length === 0) return;
+    const shown = this.items.slice(0, 20).map((item, i) => `  ${i + 1}. ${item}`);
+    const more = this.items.length > 20 ? `\n  ... and ${this.items.length - 20} more` : "";
+    throw new Error(`${this.items.length} ${summary}:\n${shown.join("\n")}${more}`);
+  }
+}
+
+/** Shortens a payload or a response body for a failure message. */
+export function brief(text: string, max = 200): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}...` : flat;
+}
