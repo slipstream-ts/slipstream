@@ -437,7 +437,7 @@ export class ShapeManager {
           ...(depParams ? { params: depParams } : {}),
           replica: "full",
         };
-        const depShape = this.activeByShapeKey.get(computeShapeKey(depDef));
+        const depShape = this.findRehydratedDependency(depDef, sub.columns);
         if (
           !depShape ||
           interruptedDependencyHandles.has(depShape.handle) ||
@@ -808,16 +808,29 @@ export class ShapeManager {
   ): Promise<string[] | undefined> {
     if (!this.snapshotProvider.getRelationInfo) return undefined;
     const rel = await this.snapshotProvider.getRelationInfo(depDef.schema, depDef.table);
-    if (!rel || !rel.columns.some((c) => c.isGenerated)) return undefined;
-    const keep = new Set(selected);
-    if (depDef.where) {
-      for (const col of compileWhereClause(depDef.where, depDef.params).referencedColumns) {
-        keep.add(col);
-      }
+    return rel ? dependencyColumnsFor(rel, depDef, selected) : undefined;
+  }
+
+  /**
+   * The persisted dependency shape for `depDef` at restart: the definition as written, or,
+   * when its table has generated columns, with the column list `dependencyColumnsFor`
+   * gave it at creation (computed from the relation that shape stored).
+   */
+  private findRehydratedDependency(
+    depDef: ShapeDefinition,
+    selected: readonly string[]
+  ): ShapeInstance | undefined {
+    const plain = this.activeByShapeKey.get(computeShapeKey(depDef));
+    if (plain) return plain;
+    for (const candidate of this.activeByShapeKey.values()) {
+      const def = candidate.definition;
+      if (def.schema !== depDef.schema || def.table !== depDef.table || !def.columns) continue;
+      const columns = dependencyColumnsFor(candidate.currentRelation, depDef, selected);
+      if (!columns) continue;
+      const found = this.activeByShapeKey.get(computeShapeKey({ ...depDef, columns }));
+      if (found) return found;
     }
-    return rel.columns
-      .filter((c) => !c.isGenerated || keep.has(c.name) || c.isKey)
-      .map((c) => c.name);
+    return undefined;
   }
 
   private restoreWhereFilter(
@@ -2235,6 +2248,28 @@ export function remapSubqueryWhereAndParams(
     where: indexMap.size > 0 ? out : sqlToRemap,
     ...(indexMap.size > 0 ? { params: remappedParams } : {}),
   };
+}
+
+/**
+ * The column list a subquery's dependency shape gets when its table has generated columns:
+ * every other column, plus the key and whatever the subquery selects or filters on.
+ * Undefined (all columns, the definition as written) when the table has none.
+ */
+function dependencyColumnsFor(
+  rel: RelationInfo,
+  depDef: ShapeDefinition,
+  selected: readonly string[]
+): string[] | undefined {
+  if (!rel.columns.some((c) => c.isGenerated)) return undefined;
+  const keep = new Set(selected);
+  if (depDef.where) {
+    for (const col of compileWhereClause(depDef.where, depDef.params).referencedColumns) {
+      keep.add(col);
+    }
+  }
+  return rel.columns
+    .filter((c) => !c.isGenerated || keep.has(c.name) || c.isKey)
+    .map((c) => c.name);
 }
 
 function hasTruePrimaryKey(rel: RelationInfo): boolean {

@@ -8,11 +8,15 @@
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { ShapeValidationError } from "../src/engine/key.ts";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { PostgresSnapshotProvider, PostgresWireClient } from "../src/pg/wire.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   isChangeMessage,
   type ChangeMessage,
@@ -290,6 +294,67 @@ describe("generated columns (#112)", () => {
       where: "a > 0",
     });
     assert.deepEqual([...clientRows(changesOf(shape)).values()], [{ id: "1", a: "10" }]);
+  });
+});
+
+describe("a subquery over a table with generated columns (#112)", () => {
+  const teams: RelationInfo = {
+    oid: 64000,
+    schema: "public",
+    table: "teams",
+    replicaIdentity: "f",
+    relkind: "r",
+    columns: [int4("id", { isKey: true, pkIndex: 0, notNull: true }), int4("size"), int4("double_size", { isGenerated: true })],
+  };
+  const members: RelationInfo = {
+    oid: 64001,
+    schema: "public",
+    table: "members",
+    replicaIdentity: "f",
+    relkind: "r",
+    columns: [int4("id", { isKey: true, pkIndex: 0, notNull: true }), int4("team_id")],
+  };
+  const provider = () =>
+    providerFor(
+      { teams, members },
+      { teams: [{ id: "1", size: "3", double_size: "6" }], members: [{ id: "10", team_id: "1" }, { id: "11", team_id: "2" }] }
+    );
+  const def = { schema: "public", table: "members", where: "team_id IN (SELECT id FROM teams WHERE size > 0)", replica: "default" as const };
+
+  it("is served, and its dependency shape leaves the unused generated column out", async () => {
+    const manager = new ShapeManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider() });
+    const shape = await manager.getOrCreateShape(def);
+    assert.deepEqual([...clientRows(changesOf(shape)).values()], [{ id: "10", team_id: "1" }]);
+    const dep = manager.getActiveShapeByDefinition({
+      schema: "public",
+      table: "teams",
+      where: "size > 0",
+      replica: "full",
+      columns: ["id", "size"],
+    });
+    assert.ok(dep, "the dependency shape lists its columns");
+  });
+
+  it("keeps the shape across a restart", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-table-kinds-"));
+    const file = path.join(dir, "shapes.sqlite");
+    try {
+      const store1 = new SqliteShapeLogStore(file);
+      const manager1 = new ShapeManager({ store: store1, snapshotProvider: provider(), stackId: "tk" });
+      const before = await manager1.getOrCreateShape(def);
+      store1.setLastAppliedLsn(100n);
+      store1.close();
+
+      const store2 = new SqliteShapeLogStore(file);
+      try {
+        const manager2 = new ShapeManager({ store: store2, snapshotProvider: provider(), stackId: "tk" });
+        assert.ok(manager2.getShapeByHandle(before.handle), "the outer shape was rehydrated, not dropped");
+      } finally {
+        store2.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
