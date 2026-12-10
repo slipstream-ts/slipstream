@@ -66,6 +66,8 @@ import {
   canonicalValueKey,
   equalityKey,
   isFloatExpr,
+  staticNumberTypeName,
+  declareStaticTypeName,
   isFloatTypeName,
   checkTextOrderForNodes,
   containsAnyNull,
@@ -1314,7 +1316,8 @@ function compileSelectStmt(
       postFilterExprs,
       precomputedAggMap,
       precomputedWindowMap,
-      combinedPrecomputedSlots
+      combinedPrecomputedSlots,
+      current.layout
     );
   }
 
@@ -1751,8 +1754,11 @@ function inferProjectedColumnType(
         }
       }
     }
+    return undefined;
   }
-  return undefined;
+  // A computed column (`i + 0 AS x`, `sum(v) AS s`) keeps its number type, so that what reads
+  // it from a derived table or CTE types it as Postgres does.
+  return staticNumberTypeName(expr, layout);
 }
 
 // ============================================================================
@@ -4407,7 +4413,8 @@ function finishPostWhereSelectPipeline(
       postFilterExprs,
       precomputedAggMap,
       precomputedWindowMap,
-      combinedPrecomputedSlots
+      combinedPrecomputedSlots,
+      current.layout
     );
   }
 
@@ -5257,10 +5264,14 @@ function compileGroupByAndAggregates(
     aggKeyToSlot.set(astStructuralKey(ge), g);
     // If `ge` is a `ColumnRef`, preserve its `(tableAlias, colName)` so `SELECT a.i` and `SELECT i` both work!
     const colInfo = extractColumnSlotIdentity(ge, preGroupRel.layout);
+    // A grouped value keeps the type and collation it had before grouping.
+    const groupTarget = { name: colInfo.name ?? "", expr: ge };
     postSlots.push({
       tableAlias: colInfo.tableAlias,
       name: colInfo.name ?? `__group_${g}`,
       index: g,
+      typeName: inferProjectedColumnType(groupTarget, preGroupRel.layout),
+      collation: inferProjectedColumnCollation(groupTarget, preGroupRel.layout),
     });
   }
 
@@ -5271,6 +5282,7 @@ function compileGroupByAndAggregates(
       tableAlias: "",
       name: `__agg_${a}`,
       index: slotIdx,
+      typeName: staticNumberTypeName({ FuncCall: aggCalls[a]! } as Node, preGroupRel.layout),
       hiddenFromStar: true,
       internal: true,
     });
@@ -5419,7 +5431,13 @@ function compileGroupByAndAggregates(
   if (havingClause) {
     const withHavingSub = attachExpressionSublinks(postRel, [havingClause], env);
     const havingMap = new Map<object, number>(withHavingSub.sublinkSlotMap);
-    bindAstKeysToNodeRefs([havingClause], aggKeyToSlot, new Map(), havingMap);
+    bindAstKeysToNodeRefs(
+      [havingClause],
+      aggKeyToSlot,
+      new Map(),
+      havingMap,
+      withHavingSub.rel.layout
+    );
     const havingCtx: EvalContext = {
       layout: withHavingSub.rel.layout,
       params: env.params,
@@ -5522,7 +5540,7 @@ function compileWindowFunctions(
       ...(winDef.startOffset ? [winDef.startOffset] : []),
       ...(winDef.endOffset ? [winDef.endOffset] : []),
     ];
-    bindAstKeysToNodeRefs(allWinExprs, precomputedAggMap, winKeyToSlot, boundNodes);
+    bindAstKeysToNodeRefs(allWinExprs, precomputedAggMap, winKeyToSlot, boundNodes, curRel.layout);
 
     const winCtx: EvalContext = {
       layout: curRel.layout,
@@ -5708,8 +5726,23 @@ function bindAstKeysToNodeRefs(
   roots: readonly Node[],
   aggMap: ReadonlyMap<string, number>,
   winMap: ReadonlyMap<string, number>,
-  targetMap: Map<object, number>
+  targetMap: Map<object, number>,
+  layout: RowLayout
 ): void {
+  // The kinds of expression that are grouped by (`{"FuncCall":...}` for `GROUP BY upper(s)`):
+  // only a node of one of these kinds can be a grouped expression.
+  const groupedKinds = new Set<string>();
+  for (const key of aggMap.keys()) {
+    const kind = /^\{"([A-Za-z_]+)":/.exec(key)?.[1];
+    if (kind && /^[A-Z]/.test(kind)) groupedKinds.add(kind);
+  }
+  // A bound node is read from its slot, so it has the type the slot was given before grouping.
+  const bind = (node: object, slotIdx: number): void => {
+    targetMap.set(node, slotIdx);
+    const slot = layout.slots[slotIdx];
+    declareStaticTypeName(node, slot?.index === slotIdx ? slot.typeName : undefined);
+  };
+
   function walk(n: unknown): void {
     if (!n || typeof n !== "object") return;
     if (Array.isArray(n)) {
@@ -5722,36 +5755,32 @@ function bindAstKeysToNodeRefs(
       if (sl.testexpr) walk(sl.testexpr);
       return;
     }
-    // Check if this exact AST node matches a `GROUP BY` expression, Aggregate `FuncCall`, or Window `FuncCall`!
+    // Check if this exact AST node matches an Aggregate `FuncCall` or Window `FuncCall`!
     if ("FuncCall" in rec && rec.FuncCall) {
       const fc = rec.FuncCall as FuncCall;
       const k = astStructuralKey(fc);
       const winSlot = winMap.get(k);
       if (winSlot !== undefined) {
-        targetMap.set(rec, winSlot);
+        bind(rec, winSlot);
         return;
       }
       const aggSlot = aggMap.get(k);
       if (aggSlot !== undefined) {
-        targetMap.set(rec, aggSlot);
+        bind(rec, aggSlot);
         return;
       }
     }
 
-    // Check non-FuncCall GROUP BY expression match (e.g. `GROUP BY a.i + 1` -> `SELECT (a.i + 1) * 2`)
-    if (
-      aggMap.size > 0 &&
-      ("A_Expr" in rec ||
-        "ColumnRef" in rec ||
-        "TypeCast" in rec ||
-        "CaseExpr" in rec ||
-        "CoalesceExpr" in rec)
-    ) {
-      const exprKey = astStructuralKey(rec);
-      const grpSlot = aggMap.get(exprKey);
-      if (grpSlot !== undefined) {
-        targetMap.set(rec, grpSlot);
-        return;
+    // Check `GROUP BY` expression match (e.g. `GROUP BY a.i + 1` -> `SELECT (a.i + 1) * 2`,
+    // `GROUP BY upper(s)` -> `SELECT upper(s)`)
+    if (groupedKinds.size > 0) {
+      const kinds = Object.keys(rec);
+      if (kinds.length === 1 && groupedKinds.has(kinds[0]!)) {
+        const grpSlot = aggMap.get(astStructuralKey(rec));
+        if (grpSlot !== undefined) {
+          bind(rec, grpSlot);
+          return;
+        }
       }
     }
 

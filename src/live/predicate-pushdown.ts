@@ -1677,8 +1677,17 @@ function deparsePushableSqlExpr(
     if (!tName || !SAFE_PUSHABLE_CAST_TYPES.has(tName)) return null;
     const inner = deparsePushableSqlExpr(tc.arg, queryParams, outParams);
     if (inner === null) return null;
-    const pgType = tName === "int4" ? "integer" : tName === "int8" ? "bigint" : tName === "int2" ? "smallint" : tName === "bpchar" ? "char" : tName;
-    return `(${inner})::${pgType}`;
+    // `numeric(8,0)` rounds and `varchar(3)` cuts: without its modifiers the cast is another
+    // cast, and Postgres would keep other rows than the engine does. The parser has already
+    // written `char` as `bpchar(1)`, so `bpchar` goes out under its own name.
+    const typmods: number[] = [];
+    for (const mod of tc.typeName?.typmods ?? []) {
+      const ival = "A_Const" in mod ? (mod.A_Const as { ival?: { ival?: number } } | undefined)?.ival : undefined;
+      if (!ival) return null;
+      typmods.push(ival.ival ?? 0);
+    }
+    const pgType = tName === "int4" ? "integer" : tName === "int8" ? "bigint" : tName === "int2" ? "smallint" : tName;
+    return `(${inner})::${pgType}${typmods.length > 0 ? `(${typmods.join(",")})` : ""}`;
   }
 
   if ("CoalesceExpr" in node && node.CoalesceExpr) {

@@ -1806,7 +1806,21 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
   }
 }
 
+/**
+ * Types of nodes that are not computed where they stand: a grouped expression or an aggregate
+ * is read from the slot grouping put it in, and its operands are no longer in the layout.
+ */
+const declaredStaticTypeNames = new WeakMap<object, string>();
+
+/** Records the type of a node whose value is read from a slot (see `sublinkSlotMap`). */
+export function declareStaticTypeName(node: object, typeName: string | undefined): void {
+  if (typeName) declaredStaticTypeNames.set(node, typeName);
+  else declaredStaticTypeNames.delete(node);
+}
+
 function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
+  const declared = declaredStaticTypeNames.get(node);
+  if (declared !== undefined) return staticTypeOfName(declared);
   const cached = staticTypeCache.get(node);
   if (cached && cached.layout === layout) return cached.result;
   let result: StaticType | undefined;
@@ -1869,6 +1883,16 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
   }
   staticTypeCache.set(node, { layout, result });
   return result;
+}
+
+/**
+ * The type name of a computed output column, when the engine can tell it is a number or a
+ * date: a derived table (`FROM (SELECT i + 0 AS x ...) q`) then hands its columns on with
+ * the types Postgres gives them, as a table does.
+ */
+export function staticNumberTypeName(node: Node, layout: RowLayout): string | undefined {
+  const type = staticTypeOf(node, layout);
+  return isNumberStaticType(type) || type === "date" ? type : undefined;
 }
 
 /**
@@ -2247,6 +2271,46 @@ function jsonContains(container: unknown, needle: unknown): boolean {
   return true;
 }
 
+const UNTYPED_ARGUMENT_MATH_FUNCTIONS = new Set([
+  "abs", "ceil", "ceiling", "floor", "sign", "round", "trunc", "sqrt", "cbrt", "ln", "exp", "log", "log10",
+  "power", "pow",
+]);
+
+/** An untyped string literal or a parameter: Postgres picks its type from where it is used. */
+function isUntypedArgument(node: Node | undefined): boolean {
+  if (!node) return false;
+  if ("ParamRef" in node && node.ParamRef) return true;
+  return "A_Const" in node && !!node.A_Const && (node.A_Const as { sval?: unknown }).sval !== undefined;
+}
+
+/**
+ * Gives untyped arguments of a math function the type Postgres resolves them to. Where a
+ * function exists for both double precision and numeric, Postgres takes an untyped argument
+ * as double precision, its preferred number type: `sqrt('4')`, `abs('-3')` and `round('2.5')`
+ * (which is 2, rounding half to even) are float8. `round(v, n)` exists for numeric only, and
+ * `trunc('2.5')` is ambiguous in Postgres too.
+ */
+function resolveUntypedMathArguments(fnName: string, rawArgs: readonly Node[], args: unknown[]): void {
+  const untyped = (i: number) => typeof args[i] === "string" && isUntypedArgument(rawArgs[i]);
+  if (fnName === "power" || fnName === "pow") {
+    // Next to a typed argument, an untyped one takes that argument's type (`sqlArith` does that).
+    if (untyped(0) && untyped(1)) {
+      args[0] = castSqlScalar(args[0], "float8");
+      args[1] = castSqlScalar(args[1], "float8");
+    }
+    return;
+  }
+  if (!untyped(0)) return;
+  if (args.length >= 2) {
+    if (fnName === "round" || fnName === "trunc") args[0] = castSqlScalar(args[0], "numeric");
+    return;
+  }
+  if (fnName === "trunc") {
+    throw new LiveSqlValidationError("function trunc(unknown) is not unique; cast the argument to a type");
+  }
+  args[0] = castSqlScalar(args[0], "float8");
+}
+
 function evalScalarFuncCall(
   fc: FuncCall,
   tuple: TupleValues,
@@ -2269,6 +2333,7 @@ function evalScalarFuncCall(
   }
 
   const args = rawArgs.map((a) => evalSqlExpr(a, tuple, ctx));
+  if (UNTYPED_ARGUMENT_MATH_FUNCTIONS.has(fnName)) resolveUntypedMathArguments(fnName, rawArgs, args);
 
   // Non-strict functions (handle NULL args themselves)
   switch (fnName) {

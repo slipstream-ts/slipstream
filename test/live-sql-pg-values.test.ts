@@ -340,6 +340,20 @@ const filter = (cond: string) => `SELECT id FROM t WHERE ${cond}`;
 const grouped = (expr: string) => `SELECT j, ${expr} AS v FROM t GROUP BY j`;
 const top = (order: string) => `SELECT id FROM t ORDER BY ${order}`;
 
+const DERIVED_COLUMN_CASES: string[] = [
+  "SELECT q.id, coalesce(q.x, 0.0) / 2 AS v FROM (SELECT id, i + 0 AS x FROM t) q",
+  "SELECT q.id, CASE WHEN q.x > 5 THEN 0.5 ELSE q.x END / 2 AS v FROM (SELECT id, i * 1 AS x FROM t) q",
+  "WITH q AS (SELECT id, big + 1 AS x, f * 2 AS y FROM t WHERE big < 100) SELECT id, coalesce(x, 0.5) / 2 AS v, coalesce(y, 1) / 3 AS w FROM q",
+  "SELECT q.j, coalesce(q.s, 0.5) / 2 AS v, coalesce(q.c, 0.5) / 2 AS w, greatest(q.m, 0.5) AS g FROM (SELECT j, sum(i) AS s, count(*) AS c, max(i) AS m FROM t GROUP BY j) q",
+  "SELECT q.id, coalesce(q.x, 0.5) / 2 AS v FROM (SELECT id, x + 1 AS x FROM (SELECT id, -i AS x FROM t) p) q",
+  // The type also says how `=` compares: a float against a computed integer is compared as floats.
+  "SELECT x.id, y.id AS yid FROM (SELECT id, big + 0 AS b FROM t) x JOIN t y ON x.b = y.g",
+  "SELECT x.id, y.id AS yid FROM (SELECT id, g * 1 AS gg FROM t) x JOIN t y ON x.gg = y.big",
+  // And that ordering it is not a text ordering.
+  "SELECT q.id FROM (SELECT id, i + 0 AS x FROM t) q ORDER BY q.x NULLS LAST, q.id LIMIT 3",
+  "SELECT q.j, max(q.x) AS v, min(q.y) AS w FROM (SELECT j, i + 0 AS x, f * 2 AS y FROM t) q GROUP BY q.j",
+];
+
 const ANSWERED: string[] = [
   // Exact numbers: no rounding to doubles.
   ...[
@@ -457,6 +471,39 @@ const ANSWERED: string[] = [
   top("coalesce(ts, 'infinity') DESC, greatest(ts, timestamp '200000-01-01') DESC, id LIMIT 4"),
   grouped("jsonb_build_object('v', jsonb_agg(a ORDER BY id))::text"),
   grouped("jsonb_agg(f ORDER BY id) ->> 0"),
+  // An untyped argument of a math function is double precision, as Postgres resolves it:
+  // round('2.5') is 2 (half to even) and abs('-3.0') prints as 3.
+  ...[
+    "sqrt('4')", "ln('1') + i", "exp('0')", "abs('-3.0')", "round('2.5')", "round('3.5') / 2", "ceil('2.5') / 2",
+    "floor('-2.5')", "sign('-2')", "power('2', '3')", "power('2', j)", "log('100')", "log10('1000')",
+    "round('2.567', 2)", "trunc('2.567', 1)", "abs('-0.1') + a",
+  ].map(value),
+  // A cast keeps its modifiers where the filter is also given to Postgres.
+  ...[
+    "a::numeric(8,0) = 3", "a::numeric(8,0) >= 1", "(a * j)::numeric(6,1) = 0.2", "s::varchar(3) = 'app'",
+    "c::char(3) = 'che'", "a::varchar(1) = '0'", "p::numeric(30,2) = -1.50",
+  ].map(filter),
+  // A computed column of a derived table or CTE keeps its number type.
+  ...DERIVED_COLUMN_CASES,
+  // So does a value after GROUP BY, and an aggregate.
+  ...[
+    "coalesce(j, 0.5) / 2", "coalesce(sum(i), 0.5) / 2", "coalesce(max(i), 0.5) / 2", "coalesce(count(n), 0.5) / 2",
+    "CASE WHEN sum(i) > 5 THEN 1.5 ELSE min(i) END / 2", "coalesce(max(big), 0.5) / 2", "greatest(min(i), 0.5) / 2",
+    "coalesce(sum(i) + j, 0.5) / 2",
+  ].map(grouped),
+  "SELECT i % 2 AS k, coalesce(i % 2, 0.5) / 2 AS v, count(*) AS c FROM t GROUP BY i % 2",
+  "SELECT j, coalesce(max(i), 0.5) / 2 AS v FROM t GROUP BY j HAVING coalesce(max(i), 0.5) / 2 > 3.7",
+  "SELECT id, coalesce(sum(i) OVER (PARTITION BY j), 0.5) / 2 AS v, coalesce(row_number() OVER (ORDER BY id), 0.5) / 2 AS w FROM t",
+  // GROUP BY any expression, not only a column or an operator.
+  "SELECT upper(c) AS k, count(*) AS n FROM t GROUP BY upper(c)",
+  "SELECT upper(c) || '!' AS k, count(*) AS n FROM t GROUP BY upper(c)",
+  "SELECT length(c) AS k, sum(i) AS n FROM t GROUP BY length(c) HAVING length(c) > 0",
+  "SELECT greatest(i, 5) AS k, count(*) AS n FROM t GROUP BY greatest(i, 5)",
+  "SELECT (a IS NULL) AS k, count(*) AS n FROM t GROUP BY (a IS NULL)",
+  "SELECT (i > 0 AND flag) AS k, count(*) AS n FROM t GROUP BY (i > 0 AND flag)",
+  "SELECT abs(i) AS k, count(*) AS n FROM t GROUP BY 1",
+  "SELECT coalesce(abs(i), 0.5) / 2 AS k, count(*) AS n FROM t GROUP BY abs(i)",
+  "SELECT upper(c) AS k FROM t GROUP BY upper(c) ORDER BY upper(c) NULLS LAST LIMIT 3",
 ];
 
 const REFUSED: Array<[string, RegExp]> = [
@@ -472,6 +519,8 @@ const REFUSED: Array<[string, RegExp]> = [
   [value(`s COLLATE "de-DE-x-icu"`), /collat/i],
   [value("d + ts"), /./],
   [value("to_char(d, 'YYYY')"), /to_char/],
+  [value("trunc('2.5')"), /not unique/],
+  [value("abs('x')"), /invalid input syntax for type double precision/],
 ];
 
 const SUITES: Record<string, Suite> = {
@@ -510,6 +559,9 @@ const SUITES: Record<string, Suite> = {
       grouped("min(c)"),
       grouped(`max(s COLLATE "C")`),
       "SELECT id, c FROM t ORDER BY c",
+      ...DERIVED_COLUMN_CASES,
+      "SELECT upper(c) AS k, count(*) AS n FROM t GROUP BY upper(c)",
+      "SELECT j FROM t GROUP BY j ORDER BY j LIMIT 2",
     ],
     refused: [
       // Text order under en-US is not code point order ('Banana' sorts between 'apple' and
