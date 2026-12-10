@@ -1,0 +1,1872 @@
+/**
+ * `LiveQueryInstance`: Low-RAM Arbitrary SQL Live Query Runtime.
+ *
+ * Execution Modes:
+ * 1. **Stateless Linear Mode (`"stateless"`)**:
+ *    Single-table PK-preserving `SELECT ... FROM tbl WHERE ...` queries execute in `O(1)` V8 RAM
+ *    with **0 base-table rows, 0 DBSP operator indexes, and 0 cached output maps in V8 heap**.
+ * 2. **SQLite-Backed DBSP Mode (`"dbsp"`)**:
+ *    Arbitrary multi-table joins, correlated subqueries, CTEs, aggregations, windows, `DISTINCT`,
+ *    set operations, and `ORDER BY ... LIMIT ... OFFSET` maintain all stateful operator indexes in
+ *    `SqliteIvmStateStore` (`node:sqlite` `WITHOUT ROWID` C++ B-trees), filter snapshots & WAL at
+ *    the gate via `TablePushdownPredicate`, and diff outputs in `O(|Δout|)` via `ShapeLogStore`.
+ *
+ * Lifecycle & Persistence:
+ * - Streaming batch snapshot ingestion (`2,000`-row portal batches -> `O(batchSize)` peak V8 RAM)
+ * - **Zero-resnapshot instant server restarts** via persisted `SqliteIvmStateStore` B-trees & fences
+ * - **Idle query hibernation** (`hibernate()` releases compiled V8 closures & SQLite scratch tables,
+ *   tracking WAL dirtiness with a 1-bit flag and waking seamlessly without `409 must-refetch` storms)
+ */
+
+import {
+  compareOffsets,
+  formatOffset,
+  LAST_SNAPSHOT_OFFSET,
+  parseConcreteOffset,
+  type ShapeLogOffset,
+} from "../offset.ts";
+import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
+import { isVisibleInSnapshot } from "../pg/xid.ts";
+import type {
+  ReadLogResult,
+  ReadRawChunkResult,
+  RowStateMutation,
+  ShapeLogStore,
+  StoredLogEntry,
+} from "../storage/interface.ts";
+import type {
+  ChangeMessage,
+  CommittedTransaction,
+  ControlMessage,
+  PgSnapshot,
+  QualifiedTable,
+  RelationInfo,
+  RowData,
+  ShapeDefinition,
+  ShapeLogMessage,
+  ShapeSchema,
+  TableSnapshot,
+  WalChange,
+} from "../types.ts";
+import type { WaitResult } from "../engine/shape-instance.ts";
+import { parseLiveSelectSync, type ParsedLiveSelect } from "./pg-ast.ts";
+import {
+  compileTableRowGate,
+  tryCompileStatelessLinearQuery,
+  type CompiledRowGate,
+  type StatelessLinearPlan,
+  type TablePushdownPredicate,
+} from "./predicate-pushdown.ts";
+import {
+  compileLiveSql,
+  type CompiledColumnMeta,
+  type CompiledLiveSqlCircuit,
+  type ExternalSharedDeltaMap,
+  type IncrementalChangeOp,
+  type SharedRightTableDescriptor,
+  type TableSchemaCatalog,
+} from "./sql-compiler.ts";
+import { canonicalValueKey } from "./sql-evaluator.ts";
+import {
+  SqliteIvmStateStore,
+  type PersistedLiveQueryIvmMeta,
+  type PersistedTableFenceMeta,
+} from "./sqlite-ivm-store.ts";
+
+interface LiveWaiter {
+  afterOffset: string;
+  resolve: (res: WaitResult) => void;
+}
+
+export interface TableSnapshotMeta {
+  readonly relation: RelationInfo;
+  readonly lsn: bigint;
+  readonly pgSnapshot?: PgSnapshot;
+}
+
+/**
+ * Per-transaction lazily coerced view of a `WalChange` shared across all subscribed
+ * `LiveQueryInstance`s so `coerceBaseRow` runs at most **once** per WAL row instead of `O(Q)` times!
+ */
+export interface PreCoercedChangeCache {
+  coercedNew?: RowData;
+  coercedOld?: RowData;
+  coercedKey?: RowData;
+}
+
+export function getCoercedNewRow(
+  change: Extract<WalChange, { kind: "insert" | "update" }>,
+  relation: RelationInfo,
+  cache?: PreCoercedChangeCache
+): RowData {
+  if (cache) {
+    if (!cache.coercedNew) {
+      cache.coercedNew = coerceBaseRow(change.newRow, relation);
+    }
+    return cache.coercedNew;
+  }
+  return coerceBaseRow(change.newRow, relation);
+}
+
+export function getCoercedOldRow(
+  change: Extract<WalChange, { kind: "update" | "delete" }>,
+  relation: RelationInfo,
+  cache?: PreCoercedChangeCache
+): RowData | null {
+  if (!change.oldRow) return null;
+  if (cache) {
+    if (!cache.coercedOld) {
+      cache.coercedOld = coerceBaseRow(change.oldRow, relation);
+    }
+    return cache.coercedOld;
+  }
+  return coerceBaseRow(change.oldRow, relation);
+}
+
+export function getCoercedKeyRow(
+  change: Extract<WalChange, { kind: "update" | "delete" }>,
+  relation: RelationInfo,
+  cache?: PreCoercedChangeCache
+): RowData | null {
+  if (!change.keyRow) return null;
+  if (cache) {
+    if (!cache.coercedKey) {
+      cache.coercedKey = coerceBaseRow(change.keyRow, relation);
+    }
+    return cache.coercedKey;
+  }
+  return coerceBaseRow(change.keyRow, relation);
+}
+
+interface TableFence {
+  readonly tableKey: string;
+  readonly relation: RelationInfo;
+  readonly snapshotLsn: bigint;
+  readonly pgSnapshot?: PgSnapshot;
+  readonly pkColumns: readonly string[];
+  readonly rowGate: CompiledRowGate | null;
+}
+
+const statelessJsonWireDecoder = new MessageParser({
+  // Only decode JSON string scalars stored in wire form; keep safe integers/strings untouched
+  int2: (v) => v,
+  int4: (v) => v,
+  int8: (v) => v,
+  float4: (v) => v,
+  float8: (v) => v,
+  bool: (v) => v,
+});
+const STREAM_FLUSH_BATCH_SIZE = 2000;
+const EMPTY_SHARED_RIGHT_TABLES: ReadonlyMap<
+  string,
+  SharedRightTableDescriptor
+> = new Map();
+
+export class LiveQueryInstance {
+  public readonly handle: string;
+  public readonly queryKey: string;
+  public readonly sql: string;
+  public readonly params: readonly unknown[];
+  public readonly defaultSchema: string;
+  public readonly baseTables: readonly QualifiedTable[];
+  public readonly chunkBytesThreshold?: number;
+  public readonly maxQueryWorkBudget?: number;
+
+  private readonly store: ShapeLogStore;
+  private readonly ivmStore: SqliteIvmStateStore;
+  private readonly ownsDefaultIvmStore: boolean;
+  private readonly enableSharedRightJoin: boolean;
+  private readonly pushdownByTable: ReadonlyMap<string, TablePushdownPredicate>;
+  private parsedSelect: ParsedLiveSelect | null = null;
+
+  private executionMode: "stateless" | "dbsp" = "dbsp";
+  private statelessPlan: StatelessLinearPlan | null = null;
+  private circuit: CompiledLiveSqlCircuit | null = null;
+  private columns: readonly CompiledColumnMeta[] = [];
+  private schema: ShapeSchema = {};
+  private schemaJson = "{}";
+
+  private readonly tableFences = new Map<string, TableFence>();
+  /** Populated ONLY when `hasOrderBy === true` to detect `op_position` rank shifts. */
+  private currentOutputRanks = new Map<string, number>();
+
+  // Streaming init scratch counters (cleared once `completeStreamingInit` finishes)
+  private streamingOpIdx = 0;
+  private streamingMaxSnapLsn = 0n;
+  private streamingIsRehydrate = false;
+
+  private snapshotEndOffset: ShapeLogOffset = "0_0";
+  private latestOffset: ShapeLogOffset = "0_0";
+  private minValidOffset = "-1";
+  private globalLastSeenLsn = 0n;
+  private syntheticTxCounter = 1n;
+  private initialized = false;
+  private invalidated = false;
+  private hibernated = false;
+  private dirtyWhileHibernated = false;
+  private lastAccessedAtMs = Date.now();
+  private replacementHandle: string | null = null;
+  private readonly waiters = new Set<LiveWaiter>();
+
+  constructor(options: {
+    handle: string;
+    queryKey: string;
+    sql: string;
+    params: readonly unknown[];
+    defaultSchema?: string;
+    baseTables: readonly QualifiedTable[];
+    store: ShapeLogStore;
+    ivmStore?: SqliteIvmStateStore;
+    enableSharedRightJoin?: boolean;
+    parsedSelect?: ParsedLiveSelect;
+    pushdownByTable?: ReadonlyMap<string, TablePushdownPredicate>;
+    chunkBytesThreshold?: number;
+    maxQueryWorkBudget?: number;
+  }) {
+    this.handle = options.handle;
+    this.queryKey = options.queryKey;
+    this.sql = options.sql;
+    this.params = options.params;
+    this.defaultSchema = options.defaultSchema ?? "public";
+    this.baseTables = options.baseTables;
+    this.store = options.store;
+    if (options.ivmStore) {
+      this.ivmStore = options.ivmStore;
+      this.ownsDefaultIvmStore = false;
+    } else {
+      this.ivmStore = new SqliteIvmStateStore(":memory:");
+      this.ownsDefaultIvmStore = true;
+    }
+    this.enableSharedRightJoin = Boolean(options.enableSharedRightJoin);
+    this.parsedSelect = options.parsedSelect ?? null;
+    this.pushdownByTable = options.pushdownByTable ?? new Map();
+    this.chunkBytesThreshold = options.chunkBytesThreshold;
+    this.maxQueryWorkBudget = options.maxQueryWorkBudget;
+  }
+
+  public isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  public isInvalidated(): boolean {
+    return this.invalidated;
+  }
+
+  public isHibernated(): boolean {
+    return this.hibernated;
+  }
+
+  public isDirtyWhileHibernated(): boolean {
+    return this.dirtyWhileHibernated;
+  }
+
+  public getExecutionMode(): "stateless" | "dbsp" {
+    return this.executionMode;
+  }
+
+  public getSharedRightTables(): ReadonlyMap<
+    string,
+    SharedRightTableDescriptor
+  > {
+    if (!this.enableSharedRightJoin || !this.circuit) {
+      return EMPTY_SHARED_RIGHT_TABLES;
+    }
+    return this.circuit.sharedRightTables;
+  }
+
+  public refreshTableFencesMeta(
+    metas: ReadonlyMap<string, TableSnapshotMeta>
+  ): void {
+    let maxLsn = 0n;
+    for (const [tKey, m] of metas) {
+      if (m.lsn > maxLsn) maxLsn = m.lsn;
+      const existing = this.tableFences.get(tKey);
+      if (existing) {
+        this.tableFences.set(tKey, {
+          ...existing,
+          relation: m.relation,
+          snapshotLsn: m.lsn,
+          pgSnapshot: m.pgSnapshot,
+        });
+      }
+    }
+    if (maxLsn > this.streamingMaxSnapLsn) {
+      this.streamingMaxSnapLsn = maxLsn;
+    }
+  }
+
+  public hasActiveWaiters(): boolean {
+    return this.waiters.size > 0;
+  }
+
+  public getActiveWaiterCount(): number {
+    return this.waiters.size;
+  }
+
+  public getLastAccessedAtMs(): number {
+    return this.lastAccessedAtMs;
+  }
+
+  public touch(nowMs = Date.now()): void {
+    this.lastAccessedAtMs = nowMs;
+  }
+
+  public getReplacementHandle(): string | null {
+    return this.replacementHandle;
+  }
+
+  public getSchema(): ShapeSchema {
+    return this.schema;
+  }
+
+  public getSchemaJson(): string {
+    return this.schemaJson;
+  }
+
+  public getLatestOffset(): ShapeLogOffset {
+    return this.latestOffset;
+  }
+
+  public getSnapshotEndOffset(): ShapeLogOffset {
+    return this.snapshotEndOffset;
+  }
+
+  public getMinValidOffset(): string {
+    return this.minValidOffset;
+  }
+
+  public getGlobalLastSeenLsn(): bigint {
+    return this.globalLastSeenLsn;
+  }
+
+  public getColumns(): readonly CompiledColumnMeta[] {
+    return this.columns;
+  }
+
+  public getCurrentOrderedRows(): RowData[] {
+    this.touch();
+    if (this.executionMode === "stateless" && this.statelessPlan) {
+      const plan = this.statelessPlan;
+      const hasJsonCol = this.columns.some(
+        (c) => c.typeName === "json" || c.typeName === "jsonb"
+      );
+      const allRows = this.store.getAllRowStates(this.handle);
+      const decorated = [...allRows.values()].map((rawRow) => {
+        const row = hasJsonCol
+          ? (statelessJsonWireDecoder.transformRow(rawRow, this.schema) as RowData)
+          : rawRow;
+        return {
+          tKey: plan.computeOutputTupleKey(row),
+          row,
+        };
+      });
+      decorated.sort((a, b) =>
+        a.tKey < b.tKey ? -1 : a.tKey > b.tKey ? 1 : 0
+      );
+      return decorated.map((d) => d.row);
+    }
+    return this.circuit ? this.circuit.getOrderedRows() : [];
+  }
+
+  // ==========================================================================
+  // Streaming & Batch Initialization / Rehydration
+  // ==========================================================================
+
+  /**
+   * Begins a low-RAM streaming snapshot initialization (or rehydration) across
+   * base tables so rows can arrive in bounded `2,000`-row portal batches without
+   * materializing entire tables in V8 RAM.
+   */
+  public beginStreamingInit(
+    tableMetas: ReadonlyMap<string, TableSnapshotMeta>,
+    options?: { isRehydrate?: boolean }
+  ): void {
+    const isRehydrate = Boolean(options?.isRehydrate);
+    this.streamingIsRehydrate = isRehydrate;
+    this.streamingOpIdx = 0;
+    this.streamingMaxSnapLsn = 0n;
+    this.ivmStore.clearQueryOperatorScratch(this.handle);
+
+    const catalog = this.buildCatalogAndFences(tableMetas);
+    for (const fence of this.tableFences.values()) {
+      if (fence.snapshotLsn > this.streamingMaxSnapLsn) {
+        this.streamingMaxSnapLsn = fence.snapshotLsn;
+      }
+    }
+
+    const parsed = this.ensureParsedSelect();
+    const linearPlan = tryCompileStatelessLinearQuery({
+      parsed,
+      params: this.params,
+      catalog,
+      defaultSchema: this.defaultSchema,
+    });
+
+    if (linearPlan) {
+      this.executionMode = "stateless";
+      this.statelessPlan = linearPlan;
+      this.circuit = null;
+      this.columns = linearPlan.columns;
+    } else {
+      this.executionMode = "dbsp";
+      this.statelessPlan = null;
+      this.circuit = compileLiveSql({
+        sql: this.sql,
+        params: this.params,
+        catalog,
+        defaultSchema: this.defaultSchema,
+        maxQueryWorkBudget: this.maxQueryWorkBudget,
+        ivmState: {
+          store: this.ivmStore,
+          handle: this.handle,
+          rehydrateExistingState: false,
+          enableSharedRightJoin: this.enableSharedRightJoin,
+          pushdowns: this.pushdownByTable,
+        },
+      });
+      this.columns = this.circuit.columns;
+    }
+
+    this.buildOutputSchema();
+
+    if (!isRehydrate && this.executionMode === "stateless") {
+      // Initialize `ShapeLogStore` metadata immediately so snapshot batches stream directly to disk!
+      this.snapshotEndOffset = LAST_SNAPSHOT_OFFSET;
+      this.latestOffset = LAST_SNAPSHOT_OFFSET;
+      this.store.initShape({
+        handle: this.handle,
+        shapeKey: this.queryKey,
+        definition: this.buildSyntheticShapeDefinition(),
+        schema: this.schema,
+        snapshotLsn: this.streamingMaxSnapLsn,
+        snapshotEndOffset: this.snapshotEndOffset,
+        chunkBytesThreshold: this.chunkBytesThreshold,
+        latestOffset: this.latestOffset,
+        minValidOffset: "-1",
+        createdAtMs: Date.now(),
+      });
+    }
+  }
+
+  /**
+   * Processes a single bounded batch of snapshot rows for `tableKey`.
+   * Peak V8 RAM is strictly `O(rawRows.length)`.
+   */
+  public ingestSnapshotRowsBatch(
+    tableKey: string,
+    rawRows: readonly RowData[],
+    seenRehydrateStatelessKeys?: Set<string>
+  ): Array<{
+    operation: "insert" | "update";
+    key: string;
+    value: RowData;
+    oldValue?: RowData;
+  }> {
+    if (rawRows.length === 0) return [];
+    const fence = this.tableFences.get(tableKey);
+    if (!fence) return [];
+
+    if (this.executionMode === "stateless" && this.statelessPlan) {
+      const plan = this.statelessPlan;
+      if (!this.streamingIsRehydrate) {
+        const entries: StoredLogEntry[] = [];
+        const mutations: RowStateMutation[] = [];
+
+        for (const rawRow of rawRows) {
+          const coerced = coerceBaseRow(rawRow, fence.relation);
+          if (fence.rowGate && !fence.rowGate(coerced)) continue;
+          const evaluated = plan.evaluateBaseRow(coerced);
+          if (!evaluated) continue;
+
+          const offset = formatOffset(0n, this.streamingOpIdx);
+          const msg: ChangeMessage = {
+            key: evaluated.key,
+            value: evaluated.row,
+            headers: {
+              operation: "insert",
+              relation: [this.defaultSchema, "__live_sql__"],
+            },
+            offset,
+          };
+          const rawJson = JSON.stringify(msg);
+          entries.push({
+            txOffset: 0n,
+            opOffset: this.streamingOpIdx,
+            offset,
+            key: evaluated.key,
+            operation: "insert",
+            message: msg,
+            rawJson,
+            byteSize: Buffer.byteLength(rawJson, "utf8"),
+          });
+          mutations.push({
+            kind: "upsert",
+            key: evaluated.key,
+            row: evaluated.row,
+          });
+          this.streamingOpIdx++;
+        }
+
+        if (entries.length > 0) {
+          this.store.appendBatch(
+            this.handle,
+            entries,
+            mutations,
+            LAST_SNAPSHOT_OFFSET
+          );
+        }
+        return [];
+      }
+
+      // Stateless streaming rehydration diff against `this.store.getRowState(handle, key)`
+      const rehydrateOps: Array<{
+        operation: "insert" | "update";
+        key: string;
+        value: RowData;
+        oldValue?: RowData;
+      }> = [];
+      for (const rawRow of rawRows) {
+        const coerced = coerceBaseRow(rawRow, fence.relation);
+        if (fence.rowGate && !fence.rowGate(coerced)) continue;
+        const evaluated = plan.evaluateBaseRow(coerced);
+        if (!evaluated) continue;
+        seenRehydrateStatelessKeys?.add(evaluated.key);
+        const prev = this.store.getRowState(this.handle, evaluated.key);
+        if (!prev) {
+          rehydrateOps.push({
+            operation: "insert",
+            key: evaluated.key,
+            value: evaluated.row,
+          });
+        } else if (!shallowEqualRowObjects(prev, evaluated.row)) {
+          rehydrateOps.push({
+            operation: "update",
+            key: evaluated.key,
+            value: evaluated.row,
+            oldValue: prev,
+          });
+        }
+      }
+      return rehydrateOps;
+    }
+
+    // Stateful SQLite-backed DBSP batch ingestion
+    const circuit = this.circuit;
+    if (!circuit) return [];
+    if (this.enableSharedRightJoin && circuit.sharedRightTables.has(tableKey)) {
+      // Shared right join tables are populated directly under `sharedHandle` by `LiveQueryManager`!
+      return [];
+    }
+
+    this.ivmStore.runInTransaction(() => {
+      const gatedBatch: Array<[RowData, number]> = [];
+      for (const rawRow of rawRows) {
+        const coerced = coerceBaseRow(rawRow, fence.relation);
+        if (fence.rowGate && !fence.rowGate(coerced)) continue;
+        this.putOrAddBaseRow(fence, coerced, 1);
+        gatedBatch.push([coerced, 1]);
+      }
+      if (gatedBatch.length > 0) {
+        circuit.pushTableDeltas(new Map([[tableKey, gatedBatch]]));
+      }
+    });
+    return [];
+  }
+
+  /**
+   * Finalizes streaming snapshot initialization, writing `snapshot-end` and persisting
+   * IVM table fences into `SqliteIvmStateStore` for zero-resnapshot restarts.
+   */
+  public completeStreamingInit(): void {
+    const maxSnapLsn = this.streamingMaxSnapLsn;
+    this.globalLastSeenLsn = maxSnapLsn;
+
+    if (this.executionMode === "stateless") {
+      const snapEndOp = Math.max(0, this.streamingOpIdx - 1);
+      const snapEndOffset = formatOffset(0n, snapEndOp);
+      const snapEndControl: ControlMessage = {
+        headers: {
+          control: "snapshot-end",
+          database_lsn: String(maxSnapLsn),
+        },
+        offset: snapEndOffset,
+      };
+      const snapEndJson = JSON.stringify(snapEndControl);
+      this.store.appendBatch(
+        this.handle,
+        [
+          {
+            txOffset: 0n,
+            opOffset: this.streamingOpIdx,
+            offset: LAST_SNAPSHOT_OFFSET,
+            key: "__control:snapshot-end",
+            operation: "control",
+            message: snapEndControl,
+            rawJson: snapEndJson,
+            byteSize: Buffer.byteLength(snapEndJson, "utf8"),
+          },
+        ],
+        [],
+        LAST_SNAPSHOT_OFFSET,
+        {
+          forceChunkCheckpoint: true,
+          snapshotEndOffset: LAST_SNAPSHOT_OFFSET,
+        }
+      );
+    } else if (this.circuit) {
+      const keyedMap = this.circuit.getKeyedRowMap();
+      this.currentOutputRanks = computeRankMap(
+        keyedMap,
+        this.circuit.hasOrderBy
+      );
+
+      this.snapshotEndOffset = LAST_SNAPSHOT_OFFSET;
+      this.latestOffset = LAST_SNAPSHOT_OFFSET;
+
+      this.store.initShape({
+        handle: this.handle,
+        shapeKey: this.queryKey,
+        definition: this.buildSyntheticShapeDefinition(),
+        schema: this.schema,
+        snapshotLsn: maxSnapLsn,
+        snapshotEndOffset: this.snapshotEndOffset,
+        chunkBytesThreshold: this.chunkBytesThreshold,
+        latestOffset: this.latestOffset,
+        minValidOffset: "-1",
+        createdAtMs: Date.now(),
+      });
+
+      let entries: StoredLogEntry[] = [];
+      let mutations: RowStateMutation[] = [];
+      let opIdx = 0;
+
+      for (const [rowKey, rowVal] of keyedMap) {
+        const rank = this.circuit.hasOrderBy
+          ? this.currentOutputRanks.get(rowKey)
+          : undefined;
+        const offset = formatOffset(0n, opIdx);
+        const msg: ChangeMessage = {
+          key: rowKey,
+          value: rowVal,
+          headers: {
+            operation: "insert",
+            relation: [this.defaultSchema, "__live_sql__"],
+            ...(rank !== undefined ? { op_position: rank } : {}),
+          },
+          offset,
+        };
+        const rawJson = JSON.stringify(msg);
+        entries.push({
+          txOffset: 0n,
+          opOffset: opIdx,
+          offset,
+          key: rowKey,
+          operation: "insert",
+          message: msg,
+          rawJson,
+          byteSize: Buffer.byteLength(rawJson, "utf8"),
+        });
+        mutations.push({ kind: "upsert", key: rowKey, row: rowVal });
+        opIdx++;
+
+        if (entries.length >= STREAM_FLUSH_BATCH_SIZE) {
+          this.store.appendBatch(
+            this.handle,
+            entries,
+            mutations,
+            LAST_SNAPSHOT_OFFSET
+          );
+          entries = [];
+          mutations = [];
+        }
+      }
+
+      const snapEndOp = Math.max(0, opIdx - 1);
+      const snapEndOffset = formatOffset(0n, snapEndOp);
+      const snapEndControl: ControlMessage = {
+        headers: {
+          control: "snapshot-end",
+          database_lsn: String(maxSnapLsn),
+        },
+        offset: snapEndOffset,
+      };
+      const snapEndJson = JSON.stringify(snapEndControl);
+      entries.push({
+        txOffset: 0n,
+        opOffset: opIdx,
+        offset: LAST_SNAPSHOT_OFFSET,
+        key: "__control:snapshot-end",
+        operation: "control",
+        message: snapEndControl,
+        rawJson: snapEndJson,
+        byteSize: Buffer.byteLength(snapEndJson, "utf8"),
+      });
+
+      this.store.appendBatch(
+        this.handle,
+        entries,
+        mutations,
+        LAST_SNAPSHOT_OFFSET,
+        {
+          forceChunkCheckpoint: true,
+          snapshotEndOffset: LAST_SNAPSHOT_OFFSET,
+        }
+      );
+    }
+
+    this.persistQueryMetaToIvmStore(maxSnapLsn);
+    this.hibernated = false;
+    this.dirtyWhileHibernated = false;
+    this.initialized = true;
+    this.touch();
+  }
+
+  /**
+   * Initializes a brand-new Live Query from pre-collected `TableSnapshot`s, chunked in
+   * bounded `2,000`-row streaming batches.
+   */
+  public initializeFromSnapshots(
+    snapshots: ReadonlyMap<string, TableSnapshot>
+  ): void {
+    const metas = new Map<string, TableSnapshotMeta>();
+    for (const [tKey, snap] of snapshots) {
+      metas.set(tKey, {
+        relation: snap.relation,
+        lsn: snap.lsn,
+        pgSnapshot: snap.pgSnapshot,
+      });
+    }
+    this.beginStreamingInit(metas, { isRehydrate: false });
+    for (const [tKey, snap] of snapshots) {
+      for (let i = 0; i < snap.rows.length; i += STREAM_FLUSH_BATCH_SIZE) {
+        this.ingestSnapshotRowsBatch(
+          tKey,
+          snap.rows.slice(i, i + STREAM_FLUSH_BATCH_SIZE)
+        );
+      }
+    }
+    this.completeStreamingInit();
+  }
+
+  /**
+   * **Zero-Resnapshot Instant Restart**:
+   * Reattaches directly to persisted SQLite operator B-trees (`SqliteIvmStateStore`)
+   * and `SqliteShapeLogStore` without querying PostgreSQL snapshots at all!
+   */
+  public rehydrateFromPersistedIvmState(
+    persisted: PersistedLiveQueryIvmMeta
+  ): boolean {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta) return false;
+
+    const tableMetas = new Map<string, TableSnapshotMeta>();
+    for (const f of persisted.fences) {
+      tableMetas.set(f.tableKey, {
+        relation: f.relation,
+        lsn: f.snapshotLsn,
+        pgSnapshot: f.pgSnapshot,
+      });
+    }
+
+    const catalog = this.buildCatalogAndFences(tableMetas);
+    const parsed = this.ensureParsedSelect();
+
+    if (persisted.executionMode === "stateless") {
+      const linearPlan = tryCompileStatelessLinearQuery({
+        parsed,
+        params: this.params,
+        catalog,
+        defaultSchema: this.defaultSchema,
+      });
+      if (!linearPlan) return false;
+      this.executionMode = "stateless";
+      this.statelessPlan = linearPlan;
+      this.circuit = null;
+      this.columns = linearPlan.columns;
+    } else {
+      this.executionMode = "dbsp";
+      this.statelessPlan = null;
+      this.circuit = compileLiveSql({
+        sql: this.sql,
+        params: this.params,
+        catalog,
+        defaultSchema: this.defaultSchema,
+        maxQueryWorkBudget: this.maxQueryWorkBudget,
+        ivmState: {
+          store: this.ivmStore,
+          handle: this.handle,
+          rehydrateExistingState: true,
+          enableSharedRightJoin: this.enableSharedRightJoin,
+          pushdowns: this.pushdownByTable,
+        },
+      });
+      this.columns = this.circuit.columns;
+      if (this.circuit.hasOrderBy) {
+        this.currentOutputRanks = computeRankMap(
+          this.circuit.getKeyedRowMap(),
+          true
+        );
+      }
+    }
+
+    this.buildOutputSchema();
+    this.snapshotEndOffset = meta.snapshotEndOffset ?? LAST_SNAPSHOT_OFFSET;
+    this.latestOffset = meta.latestOffset;
+    this.minValidOffset = meta.minValidOffset;
+    this.globalLastSeenLsn =
+      persisted.lastAppliedLsn > meta.snapshotLsn
+        ? persisted.lastAppliedLsn
+        : meta.snapshotLsn;
+    this.hibernated = false;
+    this.dirtyWhileHibernated = false;
+    this.initialized = true;
+    this.touch();
+    return true;
+  }
+
+  /**
+   * Rehydrates an existing persisted `LiveQueryInstance` (e.g. after hibernation wake
+   * or snapshot-only restart without a WAL slot) by streaming fresh base-table snapshots
+   * and diffing against `ShapeLogStore`'s persisted `shape_rows` without changing `handle`!
+   */
+  public completeStreamingRehydrate(
+    statelessUpsertOps: ReadonlyArray<{
+      operation: "insert" | "update";
+      key: string;
+      value: RowData;
+      oldValue?: RowData;
+    }>,
+    seenStatelessKeys: ReadonlySet<string>
+  ): void {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta) {
+      this.completeStreamingInit();
+      return;
+    }
+
+    const maxSnapLsn =
+      this.streamingMaxSnapLsn > meta.snapshotLsn
+        ? this.streamingMaxSnapLsn
+        : meta.snapshotLsn;
+
+    this.snapshotEndOffset = meta.snapshotEndOffset ?? LAST_SNAPSHOT_OFFSET;
+    this.latestOffset = meta.latestOffset;
+    this.minValidOffset = meta.minValidOffset;
+    this.globalLastSeenLsn = maxSnapLsn;
+
+    const parsedLatest = parseConcreteOffset(this.latestOffset);
+    const catchupTxOffset =
+      parsedLatest && parsedLatest.txOffset >= maxSnapLsn
+        ? parsedLatest.txOffset + 1n
+        : maxSnapLsn > 0n
+          ? maxSnapLsn
+          : 1n;
+
+    this.hibernated = false;
+    this.dirtyWhileHibernated = false;
+    this.initialized = true;
+
+    if (this.executionMode === "stateless") {
+      const pendingOps: Array<{
+        operation: "insert" | "update" | "delete";
+        key: string;
+        value: RowData;
+        oldValue?: RowData;
+      }> = [];
+
+      const existingKeys = this.store.getRowKeys
+        ? this.store.getRowKeys(this.handle)
+        : this.store.getAllRowStates(this.handle).keys();
+      for (const oldKey of existingKeys) {
+        if (!seenStatelessKeys.has(oldKey)) {
+          const oldVal = this.store.getRowState(this.handle, oldKey);
+          if (oldVal) {
+            pendingOps.push({
+              operation: "delete",
+              key: oldKey,
+              value: oldVal,
+            });
+          }
+        }
+      }
+      for (const op of statelessUpsertOps) {
+        pendingOps.push(op);
+      }
+
+      this.appendPendingChangeOps(pendingOps, catchupTxOffset);
+    } else {
+      // Full reconciliation against `store.getAllRowStates(handle)`
+      this.currentOutputRanks = new Map();
+      this.emitFullReconciledDiffBatch(catchupTxOffset);
+    }
+
+    this.persistQueryMetaToIvmStore(this.globalLastSeenLsn);
+    this.touch();
+  }
+
+  public rehydrateFromStoreAndSnapshots(
+    snapshots: ReadonlyMap<string, TableSnapshot>
+  ): void {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta) {
+      this.initializeFromSnapshots(snapshots);
+      return;
+    }
+
+    const metas = new Map<string, TableSnapshotMeta>();
+    for (const [tKey, snap] of snapshots) {
+      metas.set(tKey, {
+        relation: snap.relation,
+        lsn: snap.lsn,
+        pgSnapshot: snap.pgSnapshot,
+      });
+    }
+
+    this.beginStreamingInit(metas, { isRehydrate: true });
+    const seenKeys = new Set<string>();
+    const statelessOps: Array<{
+      operation: "insert" | "update";
+      key: string;
+      value: RowData;
+      oldValue?: RowData;
+    }> = [];
+
+    for (const [tKey, snap] of snapshots) {
+      for (let i = 0; i < snap.rows.length; i += STREAM_FLUSH_BATCH_SIZE) {
+        const ops = this.ingestSnapshotRowsBatch(
+          tKey,
+          snap.rows.slice(i, i + STREAM_FLUSH_BATCH_SIZE),
+          seenKeys
+        );
+        for (const op of ops) statelessOps.push(op);
+      }
+    }
+
+    this.completeStreamingRehydrate(statelessOps, seenKeys);
+  }
+
+  // ==========================================================================
+  // Idle Query Hibernation & Zero-`409` Wake
+  // ==========================================================================
+
+  /**
+   * Hibernates an idle query (when `waiters.size === 0`), releasing its compiled V8
+   * closures/circuits AND freeing its `SqliteIvmStateStore` scratch operator B-trees
+   * while preserving its `ShapeLogStore` handle, offsets, and `shape_rows`.
+   */
+  public hibernate(): boolean {
+    if (
+      !this.initialized ||
+      this.invalidated ||
+      this.hibernated ||
+      this.waiters.size > 0
+    ) {
+      return false;
+    }
+    this.circuit = null;
+    this.statelessPlan = null;
+    this.currentOutputRanks.clear();
+    this.ivmStore.deleteQueryAll(this.handle);
+    this.hibernated = true;
+    this.dirtyWhileHibernated = false;
+    return true;
+  }
+
+  /**
+   * Fast-path wake for a hibernated `"stateless"` query whose base table received
+   * zero WAL mutations while hibernated (`0` Postgres queries needed!).
+   */
+  public tryWakeCleanStatelessHibernation(): boolean {
+    if (!this.hibernated || this.invalidated) return false;
+    if (this.executionMode !== "stateless" || this.dirtyWhileHibernated) {
+      return false;
+    }
+    if (this.tableFences.size === 0) return false;
+
+    const relMap = new Map<string, RelationInfo>();
+    for (const [tKey, fence] of this.tableFences) {
+      relMap.set(tKey, fence.relation);
+    }
+    const catalog: TableSchemaCatalog = {
+      getRelation(schema, table) {
+        return relMap.get(`${schema}.${table}`);
+      },
+    };
+    const linearPlan = tryCompileStatelessLinearQuery({
+      parsed: this.ensureParsedSelect(),
+      params: this.params,
+      catalog,
+      defaultSchema: this.defaultSchema,
+    });
+    if (!linearPlan) return false;
+
+    this.statelessPlan = linearPlan;
+    this.hibernated = false;
+    this.dirtyWhileHibernated = false;
+    this.persistQueryMetaToIvmStore(this.globalLastSeenLsn);
+    this.touch();
+    return true;
+  }
+
+  // ==========================================================================
+  // Real-Time PostgreSQL WAL Ingestion
+  // ==========================================================================
+
+  public applyTransaction(
+    tx: CommittedTransaction,
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>,
+    externalSharedDeltas?: ExternalSharedDeltaMap
+  ): void {
+    if (!this.initialized || this.invalidated) return;
+
+    if (tx.lsn > this.globalLastSeenLsn) {
+      this.globalLastSeenLsn = tx.lsn;
+    }
+
+    // Hibernated queries skip WAL CPU & disk I/O completely, marking a 1-bit dirty flag!
+    if (this.hibernated) {
+      for (const change of tx.changes) {
+        if (change.kind === "truncate") {
+          for (const rel of change.relations) {
+            const fence = this.tableFences.get(`${rel.schema}.${rel.table}`);
+            if (fence && this.shouldApplyTxToFence(tx, fence)) {
+              this.dirtyWhileHibernated = true;
+              return;
+            }
+          }
+        } else {
+          const rel = change.relation;
+          const fence = this.tableFences.get(`${rel.schema}.${rel.table}`);
+          if (fence && this.shouldApplyTxToFence(tx, fence)) {
+            this.dirtyWhileHibernated = true;
+            return;
+          }
+        }
+      }
+      return;
+    }
+
+    if (this.executionMode === "stateless" && this.statelessPlan) {
+      this.applyStatelessLinearTransaction(tx, this.statelessPlan, coercedCache);
+      return;
+    }
+
+    if (!this.circuit) return;
+    const circuit = this.circuit;
+    const sharedRightTables = this.enableSharedRightJoin
+      ? circuit.sharedRightTables
+      : EMPTY_SHARED_RIGHT_TABLES;
+
+    let hasRelevantSharedDelta = false;
+    if (externalSharedDeltas && sharedRightTables.size > 0) {
+      for (const desc of sharedRightTables.values()) {
+        const extMap = externalSharedDeltas.get(desc.sharedHandle);
+        if (extMap && extMap.size > 0) {
+          hasRelevantSharedDelta = true;
+          break;
+        }
+      }
+    }
+
+    // Pre-gate pure JS fast check (reusing shared `coercedCache` so rows coerce once across all queries!)
+    const relevantChanges: WalChange[] = [];
+    for (const change of tx.changes) {
+      if (change.kind === "truncate") {
+        if (
+          change.relations.some((rel) => {
+            const tKey = `${rel.schema}.${rel.table}`;
+            if (sharedRightTables.has(tKey)) return false;
+            const fence = this.tableFences.get(tKey);
+            return Boolean(fence && this.shouldApplyTxToFence(tx, fence));
+          })
+        ) {
+          relevantChanges.push(change);
+        }
+        continue;
+      }
+
+      const rel = change.relation;
+      const tKey = `${rel.schema}.${rel.table}`;
+      if (sharedRightTables.has(tKey)) continue;
+      const fence = this.tableFences.get(tKey);
+      if (!fence || !this.shouldApplyTxToFence(tx, fence)) continue;
+
+      const cCache = coercedCache?.get(change);
+      if (fence.rowGate) {
+        if (change.kind === "insert") {
+          const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
+          if (!fence.rowGate(coercedNew)) continue;
+        } else if (change.kind === "delete" && change.oldRow) {
+          const coercedOld = getCoercedOldRow(change, fence.relation, cCache)!;
+          if (!fence.rowGate(coercedOld)) continue;
+        } else if (
+          change.kind === "update" &&
+          change.oldRow &&
+          change.unchangedToastColumns.size === 0
+        ) {
+          const coercedOld = getCoercedOldRow(change, fence.relation, cCache)!;
+          const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
+          if (!fence.rowGate(coercedOld) && !fence.rowGate(coercedNew)) {
+            continue;
+          }
+        }
+      }
+
+      relevantChanges.push(change);
+    }
+
+    if (relevantChanges.length === 0 && !hasRelevantSharedDelta) return;
+
+    this.ivmStore.runInTransaction(() => {
+      const deltasByTable = new Map<string, Array<[RowData, number]>>();
+
+      for (const change of relevantChanges) {
+        if (change.kind === "truncate") {
+          for (const rel of change.relations) {
+            const tKey = `${rel.schema}.${rel.table}`;
+            if (sharedRightTables.has(tKey)) continue;
+            const fence = this.tableFences.get(tKey);
+            if (!fence || !this.shouldApplyTxToFence(tx, fence)) continue;
+            const retractions = this.ivmStore.drainTableBaseRowsForTruncate(
+              this.handle,
+              tKey
+            );
+            if (retractions.length > 0) {
+              const list = getOrCreateDeltaList(deltasByTable, tKey);
+              for (const r of retractions) list.push(r);
+            }
+          }
+          continue;
+        }
+
+        const rel = change.relation;
+        const tKey = `${rel.schema}.${rel.table}`;
+        const fence = this.tableFences.get(tKey);
+        if (!fence || !this.shouldApplyTxToFence(tx, fence)) continue;
+        const cCache = coercedCache?.get(change);
+
+        if (change.kind === "insert") {
+          const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
+          if (fence.rowGate && !fence.rowGate(coercedNew)) continue;
+          this.putOrAddBaseRow(fence, coercedNew, 1);
+          getOrCreateDeltaList(deltasByTable, tKey).push([coercedNew, 1]);
+        } else if (change.kind === "delete") {
+          const rawOld = change.oldRow ?? change.keyRow;
+          if (!rawOld) continue;
+          const { row: resolvedOld, wasStored } = change.oldRow
+            ? {
+                row: getCoercedOldRow(change, fence.relation, cCache)!,
+                wasStored: false,
+              }
+            : this.resolveStoredOldRow(fence, rawOld, cCache);
+          if (!wasStored && fence.rowGate && !fence.rowGate(resolvedOld)) {
+            continue;
+          }
+          this.removeOrSubtractBaseRow(fence, resolvedOld);
+          getOrCreateDeltaList(deltasByTable, tKey).push([resolvedOld, -1]);
+        } else if (change.kind === "update") {
+          const rawOld = change.oldRow ?? change.keyRow;
+          let resolvedOld: RowData | null = null;
+          let oldPassedGate = false;
+
+          if (rawOld) {
+            if (change.oldRow && change.unchangedToastColumns.size === 0) {
+              resolvedOld = getCoercedOldRow(change, fence.relation, cCache)!;
+              oldPassedGate = !fence.rowGate || fence.rowGate(resolvedOld);
+            } else {
+              const res = this.resolveStoredOldRow(fence, rawOld, cCache);
+              resolvedOld = res.row;
+              oldPassedGate =
+                res.wasStored || !fence.rowGate || fence.rowGate(resolvedOld);
+            }
+          }
+
+          let coercedNew: RowData;
+          if (change.unchangedToastColumns.size > 0 && resolvedOld) {
+            const mergedRawNew: RowData = { ...change.newRow };
+            for (const toastCol of change.unchangedToastColumns) {
+              if (mergedRawNew[toastCol] === undefined) {
+                mergedRawNew[toastCol] = resolvedOld[toastCol];
+              }
+            }
+            coercedNew = coerceBaseRow(mergedRawNew, fence.relation);
+          } else {
+            coercedNew = getCoercedNewRow(change, fence.relation, cCache);
+          }
+
+          const newPassedGate = !fence.rowGate || fence.rowGate(coercedNew);
+
+          if (!oldPassedGate && !newPassedGate) {
+            continue;
+          }
+
+          const list = getOrCreateDeltaList(deltasByTable, tKey);
+          if (fence.pkColumns.length > 0 && oldPassedGate && newPassedGate && resolvedOld) {
+            // Fast 1-query PK overwrite when PK did not change!
+            const oldId = this.computeBaseRowIdentity(fence, resolvedOld);
+            const newId = this.computeBaseRowIdentity(fence, coercedNew);
+            if (oldId === newId) {
+              this.ivmStore.putPkBaseRow(
+                this.handle,
+                fence.tableKey,
+                newId,
+                coercedNew
+              );
+            } else {
+              this.ivmStore.deletePkBaseRow(this.handle, fence.tableKey, oldId);
+              this.ivmStore.putPkBaseRow(
+                this.handle,
+                fence.tableKey,
+                newId,
+                coercedNew
+              );
+            }
+            list.push([resolvedOld, -1]);
+            list.push([coercedNew, 1]);
+          } else {
+            if (oldPassedGate && resolvedOld) {
+              this.removeOrSubtractBaseRow(fence, resolvedOld);
+              list.push([resolvedOld, -1]);
+            }
+            if (newPassedGate) {
+              this.putOrAddBaseRow(fence, coercedNew, 1);
+              list.push([coercedNew, 1]);
+            }
+          }
+        }
+      }
+
+      if (deltasByTable.size === 0 && !hasRelevantSharedDelta) {
+        return;
+      }
+
+      circuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
+      if (tx.lsn > 0n) {
+        this.ivmStore.updateQueryLastAppliedLsn(
+          this.handle,
+          this.globalLastSeenLsn
+        );
+      }
+
+      const txOffset = this.nextMonotonicTxOffset(tx.lsn);
+
+      // Fast `O(|Δout|)` incremental output diff via point lookups on `ShapeLogStore`!
+      const incrementalOps = circuit.tryConsumeIncrementalOps(
+        (key) => this.store.getRowState(this.handle, key) ?? undefined
+      );
+      if (incrementalOps !== null) {
+        this.appendPendingChangeOps(incrementalOps, txOffset, tx.xid, tx.lsn);
+      } else {
+        this.emitFullReconciledDiffBatch(txOffset, tx.xid, tx.lsn);
+      }
+    });
+  }
+
+  private applyStatelessLinearTransaction(
+    tx: CommittedTransaction,
+    plan: StatelessLinearPlan,
+    coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>
+  ): void {
+    const fence = this.tableFences.get(plan.tableKey);
+    if (!fence || !this.shouldApplyTxToFence(tx, fence)) return;
+
+    const beforeTxByKey = new Map<string, RowData | undefined>();
+    const txOverlay = new Map<string, RowData | null>();
+
+    const getEffectiveRow = (key: string): RowData | undefined => {
+      if (txOverlay.has(key)) {
+        return txOverlay.get(key) ?? undefined;
+      }
+      return this.store.getRowState(this.handle, key) ?? undefined;
+    };
+
+    const setEffectiveRow = (key: string, nextVal: RowData | null): void => {
+      if (!beforeTxByKey.has(key)) {
+        beforeTxByKey.set(
+          key,
+          this.store.getRowState(this.handle, key) ?? undefined
+        );
+      }
+      txOverlay.set(key, nextVal);
+    };
+
+    let touchedTable = false;
+
+    for (const change of tx.changes) {
+      if (change.kind === "truncate") {
+        const matchesTable = change.relations.some(
+          (r) => `${r.schema}.${r.table}` === plan.tableKey
+        );
+        if (!matchesTable) continue;
+        touchedTable = true;
+        const currentKeys = this.store.getRowKeys
+          ? this.store.getRowKeys(this.handle)
+          : this.store.getAllRowStates(this.handle).keys();
+        for (const existingKey of currentKeys) {
+          setEffectiveRow(existingKey, null);
+        }
+        for (const [k, v] of txOverlay) {
+          if (v !== null) setEffectiveRow(k, null);
+        }
+        continue;
+      }
+
+      const rel = change.relation;
+      if (`${rel.schema}.${rel.table}` !== plan.tableKey) continue;
+      touchedTable = true;
+      const cCache = coercedCache?.get(change);
+
+      if (change.kind === "insert") {
+        const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
+        const evaluated = plan.evaluateBaseRow(coercedNew);
+        if (evaluated) {
+          setEffectiveRow(evaluated.key, evaluated.row);
+        }
+      } else if (change.kind === "delete") {
+        const coercedOld = change.oldRow
+          ? getCoercedOldRow(change, fence.relation, cCache)
+          : getCoercedKeyRow(change, fence.relation, cCache);
+        if (!coercedOld) continue;
+        const oldKey = plan.computeKeyFromPartialBaseRow(coercedOld);
+        if (!oldKey) continue;
+        if (change.oldRow && !txOverlay.has(oldKey)) {
+          if (!plan.evaluateBaseRow(coercedOld)) continue;
+        }
+        if (getEffectiveRow(oldKey) !== undefined) {
+          setEffectiveRow(oldKey, null);
+        }
+      } else if (change.kind === "update") {
+        if (change.oldRow && change.unchangedToastColumns.size === 0) {
+          const coercedOld = getCoercedOldRow(change, fence.relation, cCache)!;
+          const oldKey = plan.computeKeyFromPartialBaseRow(coercedOld);
+          if (!oldKey || !txOverlay.has(oldKey)) {
+            const oldEvaluated = plan.evaluateBaseRow(coercedOld);
+            const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
+            const newEvaluated = plan.evaluateBaseRow(coercedNew);
+            if (!oldEvaluated && !newEvaluated) continue;
+          }
+        }
+
+        const coercedOld = change.oldRow
+          ? getCoercedOldRow(change, fence.relation, cCache)
+          : getCoercedKeyRow(change, fence.relation, cCache);
+        const oldKey = coercedOld
+          ? plan.computeKeyFromPartialBaseRow(coercedOld)
+          : null;
+        const prevEffective = oldKey ? getEffectiveRow(oldKey) : undefined;
+
+        let coercedNew: RowData;
+        if (change.unchangedToastColumns.size > 0) {
+          const mergedRawNew: RowData = { ...change.newRow };
+          for (const toastCol of change.unchangedToastColumns) {
+            if (mergedRawNew[toastCol] === undefined) {
+              if (change.oldRow && change.oldRow[toastCol] !== undefined) {
+                mergedRawNew[toastCol] = change.oldRow[toastCol];
+              } else if (prevEffective && prevEffective[toastCol] !== undefined) {
+                mergedRawNew[toastCol] = prevEffective[toastCol];
+              }
+            }
+          }
+          coercedNew = coerceBaseRow(mergedRawNew, fence.relation);
+        } else {
+          coercedNew = getCoercedNewRow(change, fence.relation, cCache);
+        }
+
+        const newEvaluated = plan.evaluateBaseRow(coercedNew);
+
+        if (oldKey && prevEffective !== undefined) {
+          if (!newEvaluated || newEvaluated.key !== oldKey) {
+            setEffectiveRow(oldKey, null);
+          }
+        }
+        if (newEvaluated) {
+          setEffectiveRow(newEvaluated.key, newEvaluated.row);
+        }
+      }
+    }
+
+    if (!touchedTable || txOverlay.size === 0) return;
+
+    const ops: IncrementalChangeOp[] = [];
+    for (const [key, finalVal] of txOverlay) {
+      const beforeVal = beforeTxByKey.get(key);
+      if (beforeVal === undefined && finalVal !== null) {
+        ops.push({ operation: "insert", key, value: finalVal });
+      } else if (beforeVal !== undefined && finalVal === null) {
+        ops.push({ operation: "delete", key, value: beforeVal });
+      } else if (
+        beforeVal !== undefined &&
+        finalVal !== null &&
+        !shallowEqualRowObjects(beforeVal, finalVal)
+      ) {
+        ops.push({
+          operation: "update",
+          key,
+          value: finalVal,
+          oldValue: beforeVal,
+        });
+      }
+    }
+
+    if (ops.length === 0) return;
+    if (tx.lsn > 0n) {
+      this.ivmStore.updateQueryLastAppliedLsn(
+        this.handle,
+        this.globalLastSeenLsn
+      );
+    }
+    const txOffset = this.nextMonotonicTxOffset(tx.lsn);
+    this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn);
+  }
+
+  public invalidate(replacementHandle?: string): void {
+    if (this.invalidated) return;
+    this.invalidated = true;
+    this.replacementHandle = replacementHandle ?? null;
+    this.circuit = null;
+    this.statelessPlan = null;
+    this.currentOutputRanks.clear();
+    try {
+      this.ivmStore.deleteQueryAll(this.handle);
+      if (this.ownsDefaultIvmStore) {
+        this.ivmStore.close();
+      }
+    } catch {
+      // Ignore secondary cleanup error
+    }
+    for (const w of this.waiters) {
+      w.resolve("invalidated");
+    }
+    this.waiters.clear();
+  }
+
+  /**
+   * Resolves every pending long-poll / SSE waiter as `"timeout"` without invalidating
+   * the query, so in-flight live requests end cleanly at their current offset during
+   * graceful shutdown (`drainLiveRequests()`).
+   */
+  public releaseWaiters(): void {
+    for (const w of [...this.waiters]) {
+      w.resolve("timeout");
+    }
+  }
+
+  public readChunk(
+    afterOffset: string,
+    limit: number
+  ): ReadLogResult<ShapeLogMessage> {
+    this.touch();
+    return this.store.readChunk(this.handle, afterOffset, limit);
+  }
+
+  public readChunkRaw(afterOffset: string, limit: number): ReadRawChunkResult {
+    this.touch();
+    return this.store.readChunkRaw(this.handle, afterOffset, limit);
+  }
+
+  public waitForChanges(
+    afterOffset: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<WaitResult> {
+    this.touch();
+    if (this.invalidated) return Promise.resolve("invalidated");
+    if (signal?.aborted) return Promise.resolve("aborted");
+    if (
+      afterOffset !== "now" &&
+      compareOffsets(afterOffset, this.latestOffset) < 0
+    ) {
+      return Promise.resolve("changes");
+    }
+
+    return new Promise<WaitResult>((resolve) => {
+      let settled = false;
+      const finish = (res: WaitResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.waiters.delete(waiter);
+        this.touch();
+        resolve(res);
+      };
+
+      const waiter: LiveWaiter = {
+        afterOffset: afterOffset === "now" ? this.latestOffset : afterOffset,
+        resolve: finish,
+      };
+
+      const onAbort = () => finish("aborted");
+      const timer = setTimeout(() => finish("timeout"), timeoutMs);
+      timer.unref?.();
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.waiters.add(waiter);
+    });
+  }
+
+  // ==========================================================================
+  // Internal Helpers
+  // ==========================================================================
+
+  private ensureParsedSelect(): ParsedLiveSelect {
+    if (!this.parsedSelect) {
+      this.parsedSelect = parseLiveSelectSync(this.sql, this.defaultSchema);
+    }
+    return this.parsedSelect;
+  }
+
+  private buildSyntheticShapeDefinition(): ShapeDefinition {
+    return {
+      schema: this.defaultSchema,
+      table: "__live_sql__",
+      where: this.sql,
+      params: this.encodeParamsRecord(),
+      replica: "full",
+    };
+  }
+
+  private buildCatalogAndFences(
+    tableMetas: ReadonlyMap<string, TableSnapshotMeta>
+  ): TableSchemaCatalog {
+    this.tableFences.clear();
+    const relMap = new Map<string, RelationInfo>();
+
+    for (const qt of this.baseTables) {
+      const tKey = `${qt.schema}.${qt.table}`;
+      const meta = tableMetas.get(tKey);
+      if (!meta) {
+        throw new Error(`Missing initial snapshot metadata for table "${tKey}"`);
+      }
+      relMap.set(tKey, meta.relation);
+      const pkColumns = meta.relation.columns
+        .filter((c) => c.isKey)
+        .map((c) => c.name);
+      const pushdown = this.pushdownByTable.get(tKey);
+      const rowGate = compileTableRowGate(pushdown, meta.relation, this.params);
+      this.tableFences.set(tKey, {
+        tableKey: tKey,
+        relation: meta.relation,
+        snapshotLsn: meta.lsn,
+        pgSnapshot: meta.pgSnapshot,
+        pkColumns,
+        rowGate,
+      });
+    }
+
+    return {
+      getRelation(schema: string, table: string): RelationInfo | undefined {
+        return relMap.get(`${schema}.${table}`);
+      },
+    };
+  }
+
+  private persistQueryMetaToIvmStore(lsn: bigint): void {
+    const fences: PersistedTableFenceMeta[] = [];
+    for (const fence of this.tableFences.values()) {
+      fences.push({
+        tableKey: fence.tableKey,
+        relation: fence.relation,
+        snapshotLsn: fence.snapshotLsn,
+        pgSnapshot: fence.pgSnapshot,
+      });
+    }
+    this.ivmStore.saveQueryState({
+      handle: this.handle,
+      queryKey: this.queryKey,
+      executionMode: this.executionMode,
+      lastAppliedLsn: lsn,
+      fences,
+    });
+  }
+
+  private computeBaseRowIdentity(fence: TableFence, row: RowData): string {
+    if (fence.pkColumns.length > 0) {
+      let k = "PK";
+      for (const pk of fence.pkColumns) {
+        k += `|${canonicalValueKey(row[pk])}`;
+      }
+      return k;
+    }
+    let k = "FULL";
+    for (const col of fence.relation.columns) {
+      k += `|${canonicalValueKey(row[col.name])}`;
+    }
+    return k;
+  }
+
+  private putOrAddBaseRow(
+    fence: TableFence,
+    coercedRow: RowData,
+    delta: number
+  ): void {
+    const id = this.computeBaseRowIdentity(fence, coercedRow);
+    if (fence.pkColumns.length > 0 && delta === 1) {
+      this.ivmStore.putPkBaseRow(this.handle, fence.tableKey, id, coercedRow);
+      return;
+    }
+    this.ivmStore.addBaseRowDelta(
+      this.handle,
+      fence.tableKey,
+      id,
+      coercedRow,
+      delta
+    );
+  }
+
+  private removeOrSubtractBaseRow(
+    fence: TableFence,
+    coercedRow: RowData
+  ): void {
+    const id = this.computeBaseRowIdentity(fence, coercedRow);
+    if (fence.pkColumns.length > 0) {
+      this.ivmStore.deletePkBaseRow(this.handle, fence.tableKey, id);
+      return;
+    }
+    this.ivmStore.addBaseRowDelta(
+      this.handle,
+      fence.tableKey,
+      id,
+      coercedRow,
+      -1
+    );
+  }
+
+  private resolveStoredOldRow(
+    fence: TableFence,
+    rawOld: RowData,
+    cache?: PreCoercedChangeCache
+  ): { row: RowData; wasStored: boolean } {
+    const coercedPartial =
+      cache?.coercedOld ??
+      cache?.coercedKey ??
+      coerceBaseRow(rawOld, fence.relation);
+    if (fence.pkColumns.length > 0) {
+      const id = this.computeBaseRowIdentity(fence, coercedPartial);
+      const stored = this.ivmStore.getBaseRow(this.handle, fence.tableKey, id);
+      if (stored) {
+        return { row: stored, wasStored: true };
+      }
+    }
+    return { row: coercedPartial, wasStored: false };
+  }
+
+  private shouldApplyTxToFence(
+    tx: CommittedTransaction,
+    fence: TableFence
+  ): boolean {
+    if (fence.pgSnapshot && tx.xid > 0) {
+      return !isVisibleInSnapshot(tx.xid, fence.pgSnapshot);
+    }
+    if (fence.snapshotLsn > 0n && tx.lsn > 0n) {
+      return tx.lsn > fence.snapshotLsn;
+    }
+    return true;
+  }
+
+  private buildOutputSchema(): void {
+    const schema: ShapeSchema = {};
+    for (const col of this.columns) {
+      const rawType = col.typeName || "text";
+      if (rawType.endsWith("[]")) {
+        schema[col.name] = { type: rawType.slice(0, -2) || "text", dims: 1 };
+      } else {
+        schema[col.name] = { type: rawType };
+      }
+    }
+    this.schema = schema;
+    this.schemaJson = JSON.stringify(schema);
+  }
+
+  private encodeParamsRecord(): Record<string, unknown> | undefined {
+    if (!this.params || this.params.length === 0) return undefined;
+    const out: Record<string, unknown> = {};
+    this.params.forEach((v, idx) => {
+      out[String(idx + 1)] = typeof v === "bigint" ? v.toString(10) : v;
+    });
+    return out;
+  }
+
+  private nextMonotonicTxOffset(lsn: bigint): bigint {
+    const parsedLatest = parseConcreteOffset(this.latestOffset);
+    let txOffset = lsn > 0n ? lsn : this.syntheticTxCounter++;
+    if (parsedLatest && txOffset <= parsedLatest.txOffset) {
+      txOffset = parsedLatest.txOffset + 1n;
+    }
+    return txOffset;
+  }
+
+  private emitFullReconciledDiffBatch(
+    txOffset: bigint,
+    xid?: number,
+    lsn?: bigint
+  ): void {
+    if (!this.circuit) return;
+    const hasOrderBy = this.circuit.hasOrderBy;
+    const nextRows = this.circuit.getKeyedRowMap();
+    const nextRanks = computeRankMap(nextRows, hasOrderBy);
+    const prevRows = this.store.getAllRowStates(this.handle);
+    const prevRanks = this.currentOutputRanks;
+
+    const pendingOps: Array<{
+      operation: "insert" | "update" | "delete";
+      key: string;
+      value: RowData;
+      oldValue?: RowData;
+      rank?: number;
+    }> = [];
+
+    for (const [oldKey, oldVal] of prevRows) {
+      if (!nextRows.has(oldKey)) {
+        pendingOps.push({
+          operation: "delete",
+          key: oldKey,
+          value: oldVal,
+        });
+      }
+    }
+
+    for (const [newKey, newVal] of nextRows) {
+      const rank = hasOrderBy ? nextRanks.get(newKey) : undefined;
+      const oldVal = prevRows.get(newKey);
+      if (oldVal === undefined) {
+        pendingOps.push({
+          operation: "insert",
+          key: newKey,
+          value: newVal,
+          rank,
+        });
+      } else {
+        const oldRank = hasOrderBy ? prevRanks.get(newKey) : undefined;
+        if (!shallowEqualRowObjects(oldVal, newVal) || oldRank !== rank) {
+          pendingOps.push({
+            operation: "update",
+            key: newKey,
+            value: newVal,
+            oldValue: oldVal,
+            rank,
+          });
+        }
+      }
+    }
+
+    if (hasOrderBy) {
+      this.currentOutputRanks = nextRanks;
+    }
+
+    this.appendPendingChangeOps(pendingOps, txOffset, xid, lsn);
+  }
+
+  private appendPendingChangeOps(
+    pendingOps: ReadonlyArray<{
+      operation: "insert" | "update" | "delete";
+      key: string;
+      value: RowData;
+      oldValue?: RowData;
+      rank?: number;
+    }>,
+    txOffset: bigint,
+    xid?: number,
+    lsn?: bigint
+  ): void {
+    if (pendingOps.length === 0) return;
+
+    const entries: StoredLogEntry[] = [];
+    const mutations: RowStateMutation[] = [];
+    let lastOffset = this.latestOffset;
+
+    for (let i = 0; i < pendingOps.length; i++) {
+      const op = pendingOps[i]!;
+      const isLast = i === pendingOps.length - 1;
+      const offset = formatOffset(txOffset, i);
+      lastOffset = offset;
+
+      const msg: ChangeMessage = {
+        key: op.key,
+        value: op.value,
+        ...(op.oldValue ? { old_value: op.oldValue } : {}),
+        headers: {
+          operation: op.operation,
+          relation: [this.defaultSchema, "__live_sql__"],
+          ...(xid !== undefined ? { txids: [xid] } : {}),
+          ...(lsn !== undefined && lsn > 0n ? { lsn: String(lsn) } : {}),
+          ...(op.rank !== undefined ? { op_position: op.rank } : {}),
+          ...(isLast ? { last: true } : {}),
+        },
+        offset,
+      };
+      const rawJson = JSON.stringify(msg);
+      entries.push({
+        txOffset,
+        opOffset: i,
+        offset,
+        key: op.key,
+        operation: op.operation,
+        message: msg,
+        rawJson,
+        byteSize: Buffer.byteLength(rawJson, "utf8"),
+      });
+
+      if (op.operation === "delete") {
+        mutations.push({ kind: "delete", key: op.key });
+      } else {
+        mutations.push({ kind: "upsert", key: op.key, row: op.value });
+      }
+    }
+
+    this.latestOffset = lastOffset;
+    this.store.appendBatch(this.handle, entries, mutations, this.latestOffset);
+
+    for (const waiter of this.waiters) {
+      if (compareOffsets(waiter.afterOffset, this.latestOffset) < 0) {
+        waiter.resolve("changes");
+      }
+    }
+  }
+}
+
+export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
+  const out: RowData = {};
+  for (const col of relation.columns) {
+    const val = raw[col.name];
+    out[col.name] = coerceTypedValue(val, col.typeName, col.dimensions ?? 0);
+  }
+  return out;
+}
+
+function computeRankMap(
+  keyedMap: ReadonlyMap<string, RowData>,
+  hasOrderBy: boolean
+): Map<string, number> {
+  const ranks = new Map<string, number>();
+  if (!hasOrderBy) return ranks;
+  let r = 0;
+  for (const key of keyedMap.keys()) {
+    ranks.set(key, r++);
+  }
+  return ranks;
+}
+
+function shallowEqualRowObjects(a: RowData, b: RowData): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (canonicalValueKey(a[k]) !== canonicalValueKey(b[k])) return false;
+  }
+  return true;
+}
+
+function getOrCreateDeltaList(
+  map: Map<string, Array<[RowData, number]>>,
+  key: string
+): Array<[RowData, number]> {
+  let list = map.get(key);
+  if (!list) {
+    list = [];
+    map.set(key, list);
+  }
+  return list;
+}

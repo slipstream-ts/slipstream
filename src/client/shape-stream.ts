@@ -11,7 +11,6 @@
  * - Automatic `409 Conflict` / `must-refetch` reset & clean re-sync
  */
 
-import { doesTagMatchPattern } from "../engine/subquery-tags.ts";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   CHUNK_UP_TO_DATE_HEADER,
@@ -25,6 +24,8 @@ import {
   isControlMessage,
   isEventMessage,
   type ChangeMessage,
+  type MovePattern,
+  type MoveTag,
   type ReplicaMode,
   type RowData,
   type ShapeLogMessage,
@@ -33,6 +34,15 @@ import {
   type SnapshotMetadata,
   type SubsetParams,
 } from "../types.ts";
+
+function doesTagMatchPattern(tag: MoveTag, pattern: MovePattern): boolean {
+  const parts = tag.split("|");
+  return parts[pattern.pos] === pattern.value;
+}
+
+export type ShapeHeaderValueProvider =
+  | string
+  | (() => string | Promise<string>);
 
 export interface ShapeStreamParams {
   table: string;
@@ -53,7 +63,7 @@ export interface ShapeStreamOptions {
   liveSse?: boolean;
   subsetMethod?: "GET" | "POST";
   secret?: string;
-  headers?: Record<string, string>;
+  headers?: Record<string, ShapeHeaderValueProvider>;
   parser?: Record<string, ScalarParserFn>;
   signal?: AbortSignal;
   fetchClient?: typeof fetch;
@@ -201,9 +211,7 @@ export class ShapeStream {
       url.searchParams.set("secret", this.options.secret);
     }
 
-    const headers: Record<string, string> = {
-      ...(this.options.headers ?? {}),
-    };
+    const headers = await this.resolveHeaders();
 
     let init: RequestInit;
     if (method === "POST") {
@@ -326,7 +334,7 @@ export class ShapeStream {
           continue;
         }
 
-        const { requestUrl, init } = this.buildFetchRequest(isLive, false);
+        const { requestUrl, init } = await this.buildFetchRequest(isLive, false);
         const res = await fetchFn(requestUrl, init);
 
         if (res.status === 409) {
@@ -410,7 +418,7 @@ export class ShapeStream {
   }
 
   private async consumeSseStream(fetchFn: typeof fetch): Promise<void> {
-    const { requestUrl, init } = this.buildFetchRequest(true, true);
+    const { requestUrl, init } = await this.buildFetchRequest(true, true);
     const res = await fetchFn(requestUrl, init);
 
     if (res.status === 409) {
@@ -477,10 +485,20 @@ export class ShapeStream {
     }
   }
 
-  private buildFetchRequest(
+  private async resolveHeaders(): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    if (this.options.headers) {
+      for (const [k, provider] of Object.entries(this.options.headers)) {
+        out[k] = typeof provider === "function" ? await provider() : provider;
+      }
+    }
+    return out;
+  }
+
+  private async buildFetchRequest(
     isLive: boolean,
     isSse: boolean
-  ): { requestUrl: string; init: RequestInit } {
+  ): Promise<{ requestUrl: string; init: RequestInit }> {
     const url = new URL(this.options.url);
     const p = this.options.params;
 
@@ -526,9 +544,7 @@ export class ShapeStream {
       }
     }
 
-    const headers: Record<string, string> = {
-      ...(this.options.headers ?? {}),
-    };
+    const headers = await this.resolveHeaders();
 
     return {
       requestUrl: url.toString(),

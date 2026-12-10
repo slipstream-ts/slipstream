@@ -166,7 +166,7 @@ async function main(): Promise<void> {
       })
     );
   }
-  if (!secret && !insecure && !loadedAuth?.shape) {
+  if (!secret && !insecure && !loadedAuth?.shape && !loadedAuth?.query) {
     console.error(
       "Error: Provide an `electric.auth.ts` file (`ELECTRIC_AUTH`), set `ELECTRIC_SECRET`, or set `ELECTRIC_INSECURE=true` for local development."
     );

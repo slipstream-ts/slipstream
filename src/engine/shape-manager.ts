@@ -237,7 +237,13 @@ export class ShapeManager {
    * missed changes (pgoutput skips rows for tables outside the publication at decode
    * time), so it is invalidated: clients get `409 must-refetch` and resync.
    */
-  async restorePublication(): Promise<void> {
+  async restorePublication(
+    preloadedTables?: ReadonlyArray<{
+      oid: number;
+      schema: string;
+      table: string;
+    }>
+  ): Promise<void> {
     const pm = this.publicationManager;
     if (!pm) return;
     const shapes = Array.from(this.byHandle.values()).filter(
@@ -245,8 +251,9 @@ export class ShapeManager {
     );
     if (shapes.length === 0) return;
 
+    const rawTables = preloadedTables ?? (await pm.getPublicationTables());
     const publishedByName = new Map(
-      (await pm.getPublicationTables()).map((t) => [`${t.schema}.${t.table}`, t])
+      rawTables.map((t) => [`${t.schema}.${t.table}`, t])
     );
     const entries: Array<{
       handle: string;
@@ -293,6 +300,7 @@ export class ShapeManager {
     const restoredInstances: ShapeInstance[] = [];
 
     for (const handle of this.store.listHandles()) {
+      if (handle.startsWith("lq-")) continue;
       const meta = this.store.getShapeMeta(handle);
       if (!meta || !meta.relation) continue;
 
@@ -1681,6 +1689,7 @@ export class ShapeManager {
     }
     // Includes shapes that failed to rehydrate and were never loaded.
     for (const handle of this.store.listHandles()) {
+      if (handle.startsWith("lq-")) continue;
       this.store.deleteShape(handle);
     }
     return activeShapes.length;

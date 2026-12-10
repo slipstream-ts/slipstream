@@ -29,3 +29,6 @@ export * from "./http/auth.ts";
 export * from "./http/handler.ts";
 export * from "./http/server.ts";
 export * from "./client/shape-stream.ts";
+export * from "./client/live-query-stream.ts";
+export * from "./client/hooks-factory.ts";
+export * from "./live/index.ts";

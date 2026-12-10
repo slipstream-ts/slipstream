@@ -44,6 +44,12 @@ import {
   type ElectricAuthConfig,
   type NormalizedElectricAuth,
 } from "./auth.ts";
+import {
+  createLiveQueryHttpHandler,
+  type ElectricLiveQueryAuthFn,
+  type LiveQueryHttpHandlerOptions,
+} from "../live/http-handler.ts";
+import { LiveQueryManager } from "../live/live-query-manager.ts";
 
 export interface ElectricTlsConfig {
   cert: string | Buffer;
@@ -75,12 +81,20 @@ export interface ElectricServerConfig {
   sqlitePath?: string;
   /** How long to wait for another process to release `sqlitePath` at startup (default 60000 ms). */
   sqliteLockTimeoutMs?: number;
+  ivmSqlitePath?: string;
+  liveQueryRehydrateMode?: "persisted" | "resnapshot";
+  idleQueryTtlMs?: number;
+  maxActiveQueries?: number;
+  maxPersistedQueries?: number;
+  maxPersistedQueriesPerPrincipal?: number;
+  maxQueryWorkBudget?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
   snapshotWorkerPoolSize?: number;
   snapshotBatchSize?: number;
   onShapeError?: (handle: string, error: Error) => void;
+  onQueryError?: (handle: string, error: Error) => void;
   secret?: string;
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
@@ -98,6 +112,8 @@ export interface ElectricServerConfig {
   authFile?: string;
   corsOrigin?: string | readonly string[];
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
+  authorizeQuery?: ElectricLiveQueryAuthFn;
+  authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"];
   /**
    * How long `stop()` waits for in-flight HTTP requests to finish after waking live
    * requests, before closing the remaining sockets (default 5000 ms).
@@ -110,6 +126,7 @@ export interface RunningElectricServer {
   readonly url: string;
   readonly handler: (request: Request) => Promise<Response>;
   readonly shapeManager: ShapeManager;
+  readonly liveQueryManager: LiveQueryManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
   /**
@@ -169,9 +186,10 @@ export async function startElectricServer(
     config.managePublications ?? Boolean(config.databaseUrl && !config.pgStreamFactory);
 
   const publicationName = config.publicationName ?? "electric_publication";
-  // The ShapeManager is built after the PublicationManager it depends on, so the
-  // removal hook reaches it through this late-bound reference.
+  // The ShapeManager and LiveQueryManager are built after the PublicationManager they
+  // depend on, so the removal hook reaches them through these late-bound references.
   let shapeManagerForRemovals: ShapeManager | undefined;
+  let liveQueryManagerForRemovals: LiveQueryManager | undefined;
   const publicationManager =
     config.publicationManager ??
     (config.databaseUrl && shouldManagePublications
@@ -182,6 +200,7 @@ export async function startElectricServer(
           updateDebounceTimeoutMs: config.publicationRefreshDebounceMs ?? 0,
           onRemoveShapesForRelations: (relations) => {
             shapeManagerForRemovals?.invalidateShapesForRelations(relations);
+            liveQueryManagerForRemovals?.invalidateQueriesForRelations(relations);
           },
         })
       : undefined);
@@ -189,6 +208,7 @@ export async function startElectricServer(
   const cleanupStartupResources = async () => {
     await publicationManager?.close().catch(() => {});
     await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+    liveQueryManagerForRemovals?.close();
     store.close?.();
   };
 
@@ -233,15 +253,52 @@ export async function startElectricServer(
   });
   shapeManagerForRemovals = shapeManager;
 
-  // Re-register rehydrated shapes before replication starts, so the publication keeps
-  // their tables (and shapes whose table went missing get a clean 409 resync).
+  const liveQueryManager = new LiveQueryManager({
+    store,
+    snapshotProvider,
+    publicationManager,
+    deferPublicationRestore: true,
+    ivmSqlitePath:
+      config.ivmSqlitePath ??
+      (config.sqlitePath && config.sqlitePath !== ":memory:"
+        ? `${config.sqlitePath}.ivm`
+        : undefined),
+    rehydrateMode:
+      config.liveQueryRehydrateMode ??
+      (config.databaseUrl ? "persisted" : "resnapshot"),
+    snapshotBatchSize: config.snapshotBatchSize,
+    idleQueryTtlMs: config.idleQueryTtlMs,
+    maxActiveQueries: config.maxActiveQueries,
+    maxPersistedQueries: config.maxPersistedQueries,
+    maxPersistedQueriesPerPrincipal: config.maxPersistedQueriesPerPrincipal,
+    maxQueryWorkBudget: config.maxQueryWorkBudget,
+    chunkBytesThreshold,
+    onQueryError: config.onQueryError ?? config.onShapeError,
+  });
+  liveQueryManagerForRemovals = liveQueryManager;
+
+  // Re-register rehydrated shapes & live queries before replication starts, so the
+  // publication keeps all their tables in a single coordinated update (and persisted
+  // handles whose table went missing get a clean 409 resync).
   // This must succeed before serving: with persisted shapes valid but unregistered, the
   // next publication update would drop their tables and those shapes would silently
   // stop receiving writes. Retry transient failures, then fail startup.
   const restoreBackoffMs = [250, 500, 1000, 2000];
   for (let attempt = 0; ; attempt++) {
     try {
-      await shapeManager.restorePublication();
+      await liveQueryManager.ensureRehydrated();
+      if (publicationManager) {
+        const publishedTables =
+          typeof publicationManager.getPublicationTables === "function"
+            ? await publicationManager.getPublicationTables()
+            : undefined;
+        await Promise.all([
+          shapeManager.restorePublication(publishedTables),
+          liveQueryManager.restorePublication(publishedTables),
+        ]);
+      } else {
+        await shapeManager.restorePublication();
+      }
       break;
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
@@ -290,6 +347,7 @@ export async function startElectricServer(
       createSlotIfMissing: config.createSlotIfMissing ?? true,
       store,
       shapeManager,
+      liveQueryManager,
       signal: abortController.signal,
       onConnected: () => {
         replicationConnected = true;
@@ -300,6 +358,23 @@ export async function startElectricServer(
       },
     });
   }
+
+  const hasShapeAuthPolicy = Boolean(
+    resolvedAuth?.shape || config.authorizeRequest
+  );
+  const hasQueryAuthPolicy = Boolean(
+    config.authorizeQuery || resolvedAuth?.query
+  );
+
+  // Fail closed across endpoints so neither `/v1/shape` nor `/v1/query` acts as an
+  // unauthenticated bypass when only the other endpoint's policy was configured.
+  const effectiveShapeAuth: NormalizedElectricAuth | undefined =
+    !hasShapeAuthPolicy && hasQueryAuthPolicy
+      ? {
+          ...resolvedAuth,
+          shape: () => false,
+        }
+      : resolvedAuth;
 
   const handlerOptions: ElectricHttpHandlerOptions = {
     shapeManager,
@@ -313,13 +388,42 @@ export async function startElectricServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isHealthy: () => replicationConnected,
-    auth: resolvedAuth,
+    auth: effectiveShapeAuth,
     corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
   };
 
-  const handler = createElectricHttpHandler(handlerOptions);
+  const shapeHandler = createElectricHttpHandler(handlerOptions);
   const coreHandler = createElectricCoreHandler(handlerOptions);
+
+  const liveQueryHandler = createLiveQueryHttpHandler({
+    liveQueryManager,
+    defaultPageSize: config.defaultPageSize,
+    livePollTimeoutMs: config.livePollTimeoutMs,
+    sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
+    sseTimeoutMs: config.sseTimeoutMs,
+    cacheMaxAge,
+    cacheStaleAge,
+    allowQueryDeletion: config.allowShapeDeletion,
+    sendCacheHeaders: config.sendCacheHeaders,
+    secret: config.secret,
+    corsOrigin: config.corsOrigin,
+    onRequest: resolvedAuth?.onRequest,
+    authorizeQuery:
+      config.authorizeQuery ??
+      resolvedAuth?.query ??
+      (hasShapeAuthPolicy ? () => false : undefined),
+    authorizeDeleteQuery:
+      config.authorizeDeleteQuery ?? resolvedAuth?.onDeleteQuery,
+  });
+
+  const handler = async (request: Request): Promise<Response> => {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === "/v1/query") {
+      return liveQueryHandler(request);
+    }
+    return shapeHandler(request);
+  };
 
   const hostname = config.hostname ?? "127.0.0.1";
   const requestedPort = config.port ?? 3000;
@@ -339,16 +443,19 @@ export async function startElectricServer(
       url: `${scheme}://${hostname}:3000`,
       handler,
       shapeManager,
+      liveQueryManager,
       publicationManager,
       store,
       async stop() {
         shapeManager.drainLiveRequests();
+        liveQueryManager.drainLiveRequests();
         abortController.abort();
         if (replicationLoopPromise) {
           await replicationLoopPromise.catch(() => {});
         }
         await publicationManager?.close().catch(() => {});
         await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+        liveQueryManager.close();
         store.close?.();
       },
     };
@@ -578,16 +685,6 @@ export async function startElectricServer(
         return cachedBodyBuf;
       };
 
-      // Pre-read POST body before invoking auth / `authorizeRequest` hooks so `toWebRequest()` stays synchronous
-      if (
-        (config.authorizeRequest || resolvedAuth) &&
-        method !== "GET" &&
-        method !== "HEAD" &&
-        method !== "DELETE"
-      ) {
-        await readBodyBuffer();
-      }
-
       let lazyWebReq: Request | null = null;
       const buildWebRequest = (): Request => {
         const headersInit = new Headers();
@@ -613,6 +710,33 @@ export async function startElectricServer(
           signal: getSignal(),
         });
       };
+
+      if (parsedUrl.pathname === "/v1/query") {
+        if (method !== "GET" && method !== "HEAD" && method !== "DELETE") {
+          await readBodyBuffer();
+        }
+        const liveRes = await liveQueryHandler(buildWebRequest());
+        await sendCustomWebResponse(
+          req,
+          res,
+          isH2,
+          liveRes,
+          getSignal,
+          gzipAsync
+        );
+        return;
+      }
+
+      // Pre-read POST body before invoking auth / `authorizeRequest` hooks so `toWebRequest()` stays synchronous
+      if (
+        (config.authorizeRequest || effectiveShapeAuth) &&
+        method !== "GET" &&
+        method !== "HEAD" &&
+        method !== "DELETE"
+      ) {
+        await readBodyBuffer();
+      }
+
       const plan = await coreHandler({
         method,
         url: parsedUrl,
@@ -648,7 +772,14 @@ export async function startElectricServer(
 
       switch (plan.body.kind) {
         case "web-response": {
-          await sendCustomWebResponse(res, isH2, plan.body.response, getSignal);
+          await sendCustomWebResponse(
+            req,
+            res,
+            isH2,
+            plan.body.response,
+            getSignal,
+            gzipAsync
+          );
           return;
         }
         case "empty": {
@@ -774,7 +905,7 @@ export async function startElectricServer(
           message: err instanceof Error ? err.message : "Internal Server Error",
         });
         res.writeHead(500, {
-          ...BASE_CORS_HEADERS,
+          ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(Buffer.byteLength(msg)),
         });
@@ -899,6 +1030,7 @@ export async function startElectricServer(
     url: defaultOrigin,
     handler,
     shapeManager,
+    liveQueryManager,
     publicationManager,
     store,
     async stop() {
@@ -925,6 +1057,7 @@ export async function startElectricServer(
 
         // 2. Answer pending long-polls and end SSE streams at each client's current offset.
         shapeManager.drainLiveRequests();
+        liveQueryManager.drainLiveRequests();
 
         // 3. Wait for those responses to finish.
         const drainDeadline = Date.now() + drainTimeoutMs;
@@ -988,6 +1121,7 @@ export async function startElectricServer(
         // 6. Release Postgres connections, then checkpoint and close SQLite.
         await publicationManager?.close().catch(() => {});
         await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+        liveQueryManager.close();
         store.close?.();
       })();
       return stopPromise;
@@ -1536,6 +1670,21 @@ function parseRequestTarget(
   }
 }
 
+function mergeVaryValue(
+  existing: string | number | string[] | undefined,
+  token: string
+): string {
+  if (existing === undefined || existing === "") return token;
+  const prevStr = Array.isArray(existing)
+    ? existing.join(", ")
+    : String(existing);
+  const lowerToken = token.toLowerCase();
+  const hasToken = prevStr
+    .split(",")
+    .some((p) => p.trim().toLowerCase() === lowerToken);
+  return hasToken ? prevStr : `${prevStr}, ${token}`;
+}
+
 async function pumpSseStream(
   res: CompatServerResponse,
   stream: ReadableStream<Uint8Array>,
@@ -1574,10 +1723,15 @@ async function pumpSseStream(
 }
 
 async function sendCustomWebResponse(
+  req: HttpNodeRequest,
   res: CompatServerResponse,
   isH2: boolean,
   webRes: Response,
-  getSignal: () => AbortSignal
+  getSignal: () => AbortSignal,
+  gzipAsyncFn: (
+    buf: zlib.InputType,
+    options?: zlib.ZlibOptions
+  ) => Promise<Buffer>
 ): Promise<void> {
   res.statusCode = webRes.status;
   // `Headers.forEach` yields each `Set-Cookie` separately and `setHeader` replaces,
@@ -1603,10 +1757,25 @@ async function sendCustomWebResponse(
     await pumpSseStream(res, webRes.body, sig);
     return;
   }
-  const buf = Buffer.from(await webRes.arrayBuffer());
+  const rawBuf = Buffer.from(await webRes.arrayBuffer());
   if (isResponseDestroyed(res) || res.writableEnded) return;
-  res.setHeader("content-length", String(buf.byteLength));
-  res.end(buf);
+  if (webRes.status === 200 && contentType.includes("application/json")) {
+    res.setHeader(
+      "vary",
+      mergeVaryValue(webRes.headers.get("vary") ?? undefined, "Accept-Encoding")
+    );
+    const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
+    if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
+      const compressed = await gzipAsyncFn(rawBuf, { level: 4 });
+      if (isResponseDestroyed(res) || res.writableEnded) return;
+      res.setHeader("content-encoding", "gzip");
+      res.setHeader("content-length", String(compressed.byteLength));
+      res.end(compressed);
+      return;
+    }
+  }
+  res.setHeader("content-length", String(rawBuf.byteLength));
+  res.end(rawBuf);
 }
 
 function addVaryAcceptEncoding(headers: Record<string, string>): void {
@@ -1786,6 +1955,7 @@ async function runReplicationWithReconnect(opts: {
   createSlotIfMissing: boolean;
   store: ShapeLogStore;
   shapeManager: ShapeManager;
+  liveQueryManager: LiveQueryManager;
   signal: AbortSignal;
   onConnected: () => void;
   onDisconnected: () => void;
@@ -1810,18 +1980,25 @@ async function runReplicationWithReconnect(opts: {
         startLsn: resumeLsn,
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
-        seedRelations: opts.shapeManager.getKnownRelations(),
+        seedRelations: [
+          ...opts.shapeManager.getKnownRelations(),
+          ...opts.liveQueryManager.getKnownRelations(),
+        ],
         onAssemblerReady: (assembler) => {
           opts.shapeManager.attachAssembler(assembler);
+          opts.liveQueryManager.attachAssembler(assembler);
         },
         onRelation: async (rel) => {
           await opts.shapeManager.handleObservedRelation(rel);
+          opts.liveQueryManager.handleObservedRelation(rel);
         },
         onTransaction: async (tx) => {
           await opts.shapeManager.applyTransaction(tx);
+          await opts.liveQueryManager.applyTransaction(tx);
         },
         onSchemaChange: (evt) => {
           opts.shapeManager.handleSchemaChange(evt);
+          opts.liveQueryManager.handleSchemaChange(evt);
         },
       });
     } catch (err) {
@@ -1863,6 +2040,7 @@ async function ensureSlotCanResume(
     createSlotIfMissing: boolean;
     store: ShapeLogStore;
     shapeManager: ShapeManager;
+    liveQueryManager: LiveQueryManager;
   }
 ): Promise<void> {
   const storedLsn = opts.store.getLastAppliedLsn();
@@ -1880,7 +2058,9 @@ async function ensureSlotCanResume(
     }
     // Shapes were stored before any position was recorded (snapshots only, or a
     // store from an older version). Continuity can't be proven, so start over.
-    const dropped = opts.shapeManager.resetAllShapes(baseline);
+    const dropped =
+      opts.shapeManager.resetAllShapes(baseline) +
+      opts.liveQueryManager.resetAllQueries(baseline);
     opts.store.setLastAppliedLsn(baseline);
     logSlotReset(
       `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
@@ -1907,7 +2087,9 @@ async function ensureSlotCanResume(
     check.kind === "gap"
       ? check.confirmedFlushLsn
       : await recreateReplicationSlot(client, opts.slotName);
-  const dropped = opts.shapeManager.resetAllShapes(consistentPoint);
+  const dropped =
+    opts.shapeManager.resetAllShapes(consistentPoint) +
+    opts.liveQueryManager.resetAllQueries(consistentPoint);
   opts.store.setLastAppliedLsn(consistentPoint);
   logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
 }
