@@ -43,6 +43,7 @@ import {
   resolvePgTypeOid,
 } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
+import { qualifySubqueryTables } from "../where/parser.ts";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
@@ -72,11 +73,13 @@ export const PG_DISPLAY_SETTINGS = [
   // application's own statements.
   "SET statement_timeout = 0",
   "SET idle_in_transaction_session_timeout = 0",
-  // A name without a schema means `public` everywhere (`table=t`, live SQL, the
-  // tables a `where` subquery follows for later changes), so the first read must
-  // resolve it the same way rather than on the role's search_path (#133). Listing
-  // pg_catalog first also keeps a schema on the role's path from shadowing the
-  // built-in functions, operators and types that the in-memory evaluator implements.
+  // A name without a schema must not depend on the role's search_path (#133):
+  // `table=t` and live SQL mean `public`, and a type in a cast is looked up here
+  // (src/where/typing.ts). Tables named in a `where` subquery are qualified before
+  // the text is sent (`qualifySubqueryTables`), since the server follows them in
+  // the enclosing table's schema. Listing pg_catalog first also keeps a schema on
+  // the role's path from shadowing the built-in functions, operators and types that
+  // the in-memory evaluator implements.
   "SET search_path = pg_catalog, public",
 ];
 
@@ -1887,7 +1890,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
         let bindParams: unknown[] = [];
         if (def.where) {
-          selectSql += ` WHERE ${def.where}`;
+          selectSql += ` WHERE ${qualifySubqueryTables(def.where, def.schema)}`;
           bindParams = buildOrderedParamList(def.params, def.where);
         }
 
@@ -1949,7 +1952,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       let selectSql = `SELECT * FROM ${quoteIdent(def.schema)}.${quoteIdent(def.table)}`;
       let bindParams: unknown[] = [];
       if (def.where) {
-        selectSql += ` WHERE ${def.where}`;
+        selectSql += ` WHERE ${qualifySubqueryTables(def.where, def.schema)}`;
         bindParams = buildOrderedParamList(def.params, def.where);
       }
 
@@ -1997,10 +2000,13 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       // (the closing parenthesis, or LIMIT / OFFSET).
       const whereParts: string[] = [];
       if (def.where) {
-        whereParts.push(`(${def.where}\n)`);
+        whereParts.push(`(${qualifySubqueryTables(def.where, def.schema)}\n)`);
       }
       if (subset.where) {
-        const shifted = shiftSqlPlaceholders(subset.where, baseParams.length);
+        const shifted = shiftSqlPlaceholders(
+          qualifySubqueryTables(subset.where, def.schema),
+          baseParams.length
+        );
         whereParts.push(`(${shifted}\n)`);
       }
 
@@ -2054,7 +2060,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
       let sql = `SELECT * FROM ${quoteIdent(schema)}.${quoteIdent(table)}`;
       if (whereClause) {
-        sql += ` WHERE ${whereClause}`;
+        sql += ` WHERE ${qualifySubqueryTables(whereClause, schema)}`;
       }
       const dataRes = await client.queryParams(sql, params ?? []);
       await client.query("COMMIT");
