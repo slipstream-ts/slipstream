@@ -564,7 +564,7 @@ export class PublicationManager {
         const failedRelations: PublishedRelation[] = [];
 
         for (const [k, rel] of toInvalidate.entries()) {
-          const sqlName = quoteIdent(formatSqlRelation(rel.schema, rel.table));
+          const sqlName = formatSqlRelation(rel.schema, rel.table);
           perRelationErrors.set(
             k,
             new DbConfigurationError(
@@ -581,7 +581,7 @@ export class PublicationManager {
 
         if (!canUpdate) {
           for (const [k, rel] of toAdd.entries()) {
-            const sqlName = quoteIdent(formatSqlRelation(rel.schema, rel.table));
+            const sqlName = formatSqlRelation(rel.schema, rel.table);
             const tail = this.manualTablePublishing
               ? "the ELECTRIC_MANUAL_TABLE_PUBLISHING setting prevents Electric from adding it"
               : "Electric lacks privileges to add it";
@@ -599,7 +599,7 @@ export class PublicationManager {
           }
           for (const [k, rel] of toConfigureReplica.entries()) {
             if (toAdd.has(k)) continue;
-            const sqlName = quoteIdent(formatSqlRelation(rel.schema, rel.table));
+            const sqlName = formatSqlRelation(rel.schema, rel.table);
             perRelationErrors.set(
               k,
               new DbConfigurationError(

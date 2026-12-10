@@ -20,6 +20,7 @@ import {
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
 import { compareOffsets, isValidShapeOffset } from "../offset.ts";
+import { DbConfigurationError } from "../pg/publication-manager.ts";
 import {
   isInsufficientPrivilegeError,
   rowSecurityRefusalMessage,
@@ -1943,6 +1944,13 @@ function mapQueryErrorToResponse(
     const res = jsonResponse({ message: err.message }, err.statusCode, false);
     res.headers.set("retry-after", "1");
     return res;
+  }
+  // A table the server cannot follow as Postgres is configured (not in the operator's
+  // publication, replica identity not FULL, dropped meanwhile): the operator has to change
+  // something, and a 5xx would make clients retry forever (#121). A lock timeout is "not
+  // now", not a configuration problem, so it is left to the cases below.
+  if (err instanceof DbConfigurationError && err.type !== "table_lock_timeout") {
+    return jsonResponse({ message: err.message }, 400, sendCacheHeaders);
   }
   // The role may not read a table or column the query touches, or row-level security
   // applies to it (#114): what was asked for is not available, which is no server fault.

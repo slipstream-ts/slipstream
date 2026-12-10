@@ -195,7 +195,13 @@ describe("a server whose database role is subject to row-level security (#114)",
     await q(`ALTER TABLE owned OWNER TO ${role}`);
     await q(`CREATE POLICY one_tenant ON owned FOR SELECT USING (tenant = 'a')`);
     await q(`ALTER TABLE owned ENABLE ROW LEVEL SECURITY`);
-    await q(`CREATE PUBLICATION "${pubName}" FOR TABLE ${tables.join(", ")}`);
+    // Issue 121: a table left out of the operator's publication, and one published
+    // without REPLICA IDENTITY FULL. The role can fix neither.
+    await q(`CREATE TABLE unpub (id int PRIMARY KEY, tenant text, body text)`);
+    await q(`CREATE TABLE noident (id int PRIMARY KEY, tenant text, body text)`);
+    await q(`INSERT INTO unpub VALUES (1, 'a', 'a1'); INSERT INTO noident VALUES (1, 'a', 'a1')`);
+    await q(`GRANT SELECT ON unpub, noident TO ${role}`);
+    await q(`CREATE PUBLICATION "${pubName}" FOR TABLE ${[...tables, "noident"].join(", ")}`);
   });
 
   after(async () => {
@@ -229,6 +235,21 @@ describe("a server whose database role is subject to row-level security (#114)",
     // Asked again: still refused, nothing was kept from the first attempt.
     const again = await get(base, `${shape("policy")}&offset=-1`);
     assert.equal(again.status, 400);
+  });
+
+  it("refuses with a 400 on both routes a table the operator did not publish, or published without REPLICA IDENTITY FULL (#121)", async () => {
+    const base = server!.url;
+    const cases: Array<[string, RegExp]> = [
+      ["unpub", /Database table "[^"]+"\."unpub" is missing from the publication/],
+      ["noident", /Database table "[^"]+"\."noident" does not have its replica identity set to FULL/],
+    ];
+    for (const [t, message] of cases) {
+      for (const p of [shape(t), live(t)]) {
+        const res = await get(base, `${p}&offset=-1`);
+        assert.equal(res.status, 400, `${p}: ${res.status} ${res.text}`);
+        assert.match((res.body as { message?: string }).message ?? "", message, `${p}: ${res.text}`);
+      }
+    }
   });
 
   it("serves in full a table the role owns without FORCE, and a table without row-level security", async () => {
