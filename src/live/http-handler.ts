@@ -19,7 +19,7 @@ import {
   parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
-import { isValidShapeOffset } from "../offset.ts";
+import { compareOffsets, isValidShapeOffset } from "../offset.ts";
 import type { ControlMessage } from "../types.ts";
 import {
   LiveQueryManager,
@@ -1310,6 +1310,16 @@ export function createLiveQueryHttpHandler(
       );
     }
 
+    // If log compaction with `purgeTombstones: true` advanced `minValidOffset` past the client's
+    // requested `rawOffset`, instruct the client to re-sync from `offset=-1` via `409 must-refetch`.
+    if (instance.isOffsetBelowPurgedWatermark(rawOffset)) {
+      return attachExtraHeaders(
+        mustRefetchResponse(instance.handle, effectiveSendCache),
+        extraAuthHeaders,
+        forcePrivateCache
+      );
+    }
+
     const prevCursor = url.searchParams.get("cursor");
 
     // `"now"` jumps immediately to the current tip with an `up-to-date` control message
@@ -1383,6 +1393,13 @@ export function createLiveQueryHttpHandler(
           });
           return attachExtraHeaders(
             mustRefetchResponse(fresh.instance.handle, effectiveSendCache),
+            extraAuthHeaders,
+            forcePrivateCache
+          );
+        }
+        if (instance.isOffsetBelowPurgedWatermark(rawOffset)) {
+          return attachExtraHeaders(
+            mustRefetchResponse(instance.handle, effectiveSendCache),
             extraAuthHeaders,
             forcePrivateCache
           );
@@ -1509,6 +1526,19 @@ function serveLiveQuerySse(opts: {
 
   let cursorOffset = opts.afterOffset;
   let closed = false;
+  let streamHeld = false;
+  const acquireStreamHold = () => {
+    if (!streamHeld) {
+      streamHeld = true;
+      instance.beginActiveStream();
+    }
+  };
+  const releaseStreamHold = () => {
+    if (streamHeld) {
+      streamHeld = false;
+      instance.endActiveStream();
+    }
+  };
   let pullResolve: (() => void) | null = null;
   const wakePull = () => {
     const r = pullResolve;
@@ -1525,6 +1555,7 @@ function serveLiveQuerySse(opts: {
   const stream = new ReadableStream<Uint8Array>(
     {
       start(controller) {
+        acquireStreamHold();
         if (request.signal.aborted) {
           onReqAbort();
         } else {
@@ -1533,6 +1564,17 @@ function serveLiveQuerySse(opts: {
 
         const deadline = Date.now() + sseTimeoutMs;
         let sentUpToDate = false;
+        let sentMustRefetch = false;
+
+        const emitMustRefetch = () => {
+          if (closed || sentMustRefetch) return;
+          sentMustRefetch = true;
+          const refetchMsg = JSON.stringify({
+            headers: { control: "must-refetch" },
+          });
+          controller.enqueue(textEncoder.encode(`data: ${refetchMsg}\n\n`));
+          closed = true;
+        };
 
         const waitForConsumerDemand = async () => {
           while (
@@ -1574,8 +1616,16 @@ function serveLiveQuerySse(opts: {
           }
         };
 
-        const drainPending = async () => {
+        const drainPending = async (): Promise<boolean> => {
           const readStep = Math.max(1, Math.min(pageSize, 1024));
+          if (
+            instance.isInvalidated() ||
+            instance.isOffsetBelowPurgedWatermark(cursorOffset)
+          ) {
+            emitMustRefetch();
+            return false;
+          }
+          instance.touch();
           let batch = instance.readChunkRaw(cursorOffset, readStep);
           while (batch.rawJsonItems.length > 0 && !closed) {
             cursorOffset = batch.nextOffset;
@@ -1587,21 +1637,31 @@ function serveLiveQuerySse(opts: {
               await new Promise<void>((r) => setImmediate(r));
             }
             if (closed) break;
+            if (
+              instance.isInvalidated() ||
+              instance.isOffsetBelowPurgedWatermark(cursorOffset)
+            ) {
+              emitMustRefetch();
+              return false;
+            }
+            instance.touch();
             batch = instance.readChunkRaw(cursorOffset, readStep);
           }
+          return true;
         };
 
         void (async () => {
           try {
             // Drain any already-queued entries; if already caught up, emit `up-to-date` (NEVER eager `: keep-alive`!)
-            await drainPending();
+            const initialOk = await drainPending();
+            if (!initialOk) return;
 
             while (!closed && !request.signal.aborted) {
               const remainingMs = deadline - Date.now();
               if (remainingMs <= 0 || liveQueryManager.isDraining) {
                 sentUpToDate = false;
-                await drainPending();
-                if (!closed && !sentUpToDate) {
+                const finalOk = await drainPending();
+                if (finalOk && !closed && !sentUpToDate) {
                   await emitItems([], true);
                 }
                 break;
@@ -1615,11 +1675,12 @@ function serveLiveQuerySse(opts: {
               );
               if (closed || request.signal.aborted) break;
 
-              if (waitRes === "invalidated" || instance.isInvalidated()) {
-                const refetchMsg = JSON.stringify({
-                  headers: { control: "must-refetch" },
-                });
-                controller.enqueue(textEncoder.encode(`data: ${refetchMsg}\n\n`));
+              if (
+                waitRes === "invalidated" ||
+                instance.isInvalidated() ||
+                instance.isOffsetBelowPurgedWatermark(cursorOffset)
+              ) {
+                emitMustRefetch();
                 break;
               }
 
@@ -1636,13 +1697,15 @@ function serveLiveQuerySse(opts: {
               }
 
               if (waitRes === "changes") {
-                await drainPending();
+                const ok = await drainPending();
+                if (!ok) break;
               }
             }
           } catch {
             // Client disconnected
           } finally {
             closed = true;
+            releaseStreamHold();
             wakePull();
             request.signal.removeEventListener("abort", onReqAbort);
             try {
@@ -1658,6 +1721,7 @@ function serveLiveQuerySse(opts: {
       },
       cancel() {
         closed = true;
+        releaseStreamHold();
         abortController.abort();
         wakePull();
         request.signal.removeEventListener("abort", onReqAbort);

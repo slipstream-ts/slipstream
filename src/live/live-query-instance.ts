@@ -28,25 +28,29 @@ import {
 import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
+  CompactionOptions,
+  CompactionStats,
   ReadLogResult,
   ReadRawChunkResult,
   RowStateMutation,
   ShapeLogStore,
   StoredLogEntry,
+  StoredShapeMeta,
 } from "../storage/interface.ts";
-import type {
-  ChangeMessage,
-  CommittedTransaction,
-  ControlMessage,
-  PgSnapshot,
-  QualifiedTable,
-  RelationInfo,
-  RowData,
-  ShapeDefinition,
-  ShapeLogMessage,
-  ShapeSchema,
-  TableSnapshot,
-  WalChange,
+import {
+  isChangeMessage,
+  type ChangeMessage,
+  type CommittedTransaction,
+  type ControlMessage,
+  type PgSnapshot,
+  type QualifiedTable,
+  type RelationInfo,
+  type RowData,
+  type ShapeDefinition,
+  type ShapeLogMessage,
+  type ShapeSchema,
+  type TableSnapshot,
+  type WalChange,
 } from "../types.ts";
 import type { WaitResult } from "../engine/shape-instance.ts";
 import { parseLiveSelectSync, type ParsedLiveSelect } from "./pg-ast.ts";
@@ -145,6 +149,30 @@ interface TableFence {
   readonly pgSnapshot?: PgSnapshot;
   readonly pkColumns: readonly string[];
   readonly rowGate: CompiledRowGate | null;
+  /**
+   * When `true` (single-table DBSP query over a `REPLICA IDENTITY FULL` table), compact rows
+   * with no TOAST-eligible varlena values skip `ivm_base_rows` disk storage completely!
+   */
+  readonly elideCompactBaseRows: boolean;
+}
+
+/**
+ * PostgreSQL's minimum configurable `toast_tuple_target` is `128` bytes (`reloptions.c`).
+ * Any row whose string / JSON / array values are all `< 96` characters is guaranteed never
+ * to contain an externally TOASTed attribute (`unchangedToastColumns`) in `pgoutput`.
+ */
+export function rowMayContainToastedValues(coercedRow: RowData): boolean {
+  for (const val of Object.values(coercedRow)) {
+    if (val === null || val === undefined) continue;
+    const t = typeof val;
+    if (t === "number" || t === "boolean" || t === "bigint") continue;
+    if (t === "string") {
+      if ((val as string).length >= 96) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 const statelessJsonWireDecoder = new MessageParser({
@@ -157,6 +185,187 @@ const statelessJsonWireDecoder = new MessageParser({
   bool: (v) => v,
 });
 const STREAM_FLUSH_BATCH_SIZE = 2000;
+export const REWRITE_STAGING_PREFIX = "__lq_rewrite__:";
+export const REWRITE_COMMIT_PREFIX = "__lq_commit__:";
+
+function writeRebasedShapeToHandle(
+  store: ShapeLogStore,
+  handle: string,
+  baseMeta: StoredShapeMeta,
+  snapshotDataEntries: readonly StoredLogEntry[],
+  snapEndEntry: StoredLogEntry,
+  tailEntries: readonly StoredLogEntry[],
+  currentRows: readonly RowStateMutation[]
+): void {
+  const newSnapshotEndOffset = snapEndEntry.offset;
+  store.deleteShape(handle);
+  store.initShape({
+    ...baseMeta,
+    handle,
+    snapshotEndOffset: newSnapshotEndOffset,
+    latestOffset: newSnapshotEndOffset,
+  });
+
+  let idx = 0;
+  while (idx + STREAM_FLUSH_BATCH_SIZE <= snapshotDataEntries.length) {
+    const slice = snapshotDataEntries.slice(
+      idx,
+      idx + STREAM_FLUSH_BATCH_SIZE
+    );
+    store.appendBatch(handle, slice, [], newSnapshotEndOffset);
+    idx += STREAM_FLUSH_BATCH_SIZE;
+  }
+
+  const finalSnapBatch = snapshotDataEntries.slice(idx);
+  finalSnapBatch.push(snapEndEntry);
+  store.appendBatch(
+    handle,
+    finalSnapBatch,
+    [...currentRows],
+    newSnapshotEndOffset,
+    {
+      forceChunkCheckpoint: true,
+      snapshotEndOffset: newSnapshotEndOffset,
+    }
+  );
+
+  if (tailEntries.length > 0) {
+    const newLatestOffset = tailEntries[tailEntries.length - 1]!.offset;
+    store.appendBatch(handle, [...tailEntries], [], newLatestOffset);
+  }
+}
+
+/**
+ * Recovers any interrupted `rebaseSnapshotAfterPurge` 2-phase rewrites on startup:
+ * - If `__lq_commit__:<handle>` is present, `__lq_rewrite__:<handle>` holds the complete, verified
+ *   rebased snapshot + row states + tail deltas; replay it atomically into `<handle>` before cleanup.
+ * - Any remaining `__lq_rewrite__:<handle>` without `__lq_commit__:<handle>` crashed before the
+ *   target `<handle>` was modified (or after commit cleanup), so discard the staging handle safely.
+ */
+export function recoverInterruptedSnapshotRewrites(store: ShapeLogStore): void {
+  const initialHandles = store.listHandles();
+  for (const commitHandle of initialHandles) {
+    if (!commitHandle.startsWith(REWRITE_COMMIT_PREFIX)) continue;
+    const targetHandle = commitHandle.slice(REWRITE_COMMIT_PREFIX.length);
+    const stagingHandle = REWRITE_STAGING_PREFIX + targetHandle;
+    const stagingMeta = store.getShapeMeta(stagingHandle);
+    if (!stagingMeta) {
+      store.deleteShape(commitHandle);
+      continue;
+    }
+
+    const snapEnd = stagingMeta.snapshotEndOffset ?? LAST_SNAPSHOT_OFFSET;
+    const parsedSnapEnd = parseConcreteOffset(snapEnd);
+    const rebaseTx = parsedSnapEnd ? parsedSnapEnd.txOffset : 0n;
+
+    const allMsgs: ShapeLogMessage[] = [];
+    let cursor = "-1";
+    while (true) {
+      const res = store.readChunk(stagingHandle, cursor, 100_000);
+      for (const m of res.entries) allMsgs.push(m);
+      if (!res.hasMore && !res.hitChunkBoundary) break;
+      if (res.nextOffset === cursor) break;
+      cursor = res.nextOffset;
+    }
+
+    const snapshotDataEntries: StoredLogEntry[] = [];
+    const tailEntries: StoredLogEntry[] = [];
+    let snapEndEntry: StoredLogEntry | null = null;
+    let lastSnapOpIdx = -1;
+
+    for (const m of allMsgs) {
+      if (isChangeMessage(m)) {
+        const parsed = parseConcreteOffset(m.offset);
+        if (!parsed) continue;
+        const rawJson = JSON.stringify(m);
+        const entry: StoredLogEntry = {
+          txOffset: parsed.txOffset,
+          opOffset: parsed.opOffset,
+          offset: m.offset,
+          key: m.key,
+          operation: m.headers.operation,
+          message: m,
+          rawJson,
+          byteSize: Buffer.byteLength(rawJson, "utf8"),
+        };
+        if (parsed.txOffset <= rebaseTx) {
+          snapshotDataEntries.push(entry);
+          if (
+            Number.isFinite(parsed.opOffset) &&
+            parsed.opOffset > lastSnapOpIdx
+          ) {
+            lastSnapOpIdx = parsed.opOffset;
+          }
+        } else {
+          tailEntries.push(entry);
+        }
+      } else {
+        const parsedCtrl = m.offset ? parseConcreteOffset(m.offset) : null;
+        const ctrlOpIdx =
+          lastSnapOpIdx >= 0
+            ? lastSnapOpIdx + 1
+            : parsedCtrl && Number.isFinite(parsedCtrl.opOffset)
+              ? parsedCtrl.opOffset
+              : 0;
+        const rawJson = JSON.stringify(m);
+        snapEndEntry = {
+          txOffset: rebaseTx,
+          opOffset: ctrlOpIdx,
+          offset: snapEnd,
+          key: "__control:snapshot-end",
+          operation: "control",
+          message: m,
+          rawJson,
+          byteSize: Buffer.byteLength(rawJson, "utf8"),
+        };
+      }
+    }
+
+    if (!snapEndEntry) {
+      const fallbackCtrl: ControlMessage = {
+        headers: {
+          control: "snapshot-end",
+          database_lsn: String(stagingMeta.snapshotLsn),
+        },
+        offset: formatOffset(rebaseTx, Math.max(0, lastSnapOpIdx)),
+      };
+      const rawJson = JSON.stringify(fallbackCtrl);
+      snapEndEntry = {
+        txOffset: rebaseTx,
+        opOffset: Math.max(0, lastSnapOpIdx + 1),
+        offset: snapEnd,
+        key: "__control:snapshot-end",
+        operation: "control",
+        message: fallbackCtrl,
+        rawJson,
+        byteSize: Buffer.byteLength(rawJson, "utf8"),
+      };
+    }
+
+    const currentRows: RowStateMutation[] = [
+      ...store.getAllRowStates(stagingHandle).entries(),
+    ].map(([key, row]) => ({ kind: "upsert" as const, key, row }));
+
+    writeRebasedShapeToHandle(
+      store,
+      targetHandle,
+      stagingMeta,
+      snapshotDataEntries,
+      snapEndEntry,
+      tailEntries,
+      currentRows
+    );
+
+    store.deleteShape(commitHandle);
+    store.deleteShape(stagingHandle);
+  }
+
+  for (const h of store.listHandles()) {
+    if (h.startsWith(REWRITE_STAGING_PREFIX)) {
+      store.deleteShape(h);
+    }
+  }
+}
 const EMPTY_SHARED_RIGHT_TABLES: ReadonlyMap<
   string,
   SharedRightTableDescriptor
@@ -171,6 +380,9 @@ export class LiveQueryInstance {
   public readonly baseTables: readonly QualifiedTable[];
   public readonly chunkBytesThreshold?: number;
   public readonly maxQueryWorkBudget?: number;
+  private readonly autoCompactThreshold: number;
+  private readonly autoCompactKeepTail: number;
+  private nextAutoCompactAt = 0;
 
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
@@ -221,6 +433,8 @@ export class LiveQueryInstance {
     parsedSelect?: ParsedLiveSelect;
     pushdownByTable?: ReadonlyMap<string, TablePushdownPredicate>;
     chunkBytesThreshold?: number;
+    autoCompactThreshold?: number;
+    autoCompactKeepTail?: number;
     maxQueryWorkBudget?: number;
   }) {
     this.handle = options.handle;
@@ -241,6 +455,13 @@ export class LiveQueryInstance {
     this.parsedSelect = options.parsedSelect ?? null;
     this.pushdownByTable = options.pushdownByTable ?? new Map();
     this.chunkBytesThreshold = options.chunkBytesThreshold;
+    this.autoCompactThreshold = Math.max(0, options.autoCompactThreshold ?? 0);
+    this.autoCompactKeepTail = Math.max(
+      0,
+      options.autoCompactKeepTail ??
+        Math.max(1, Math.floor(this.autoCompactThreshold / 5))
+    );
+    this.nextAutoCompactAt = this.autoCompactThreshold;
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
   }
 
@@ -295,8 +516,33 @@ export class LiveQueryInstance {
     }
   }
 
+  private activeStreamCount = 0;
+
   public hasActiveWaiters(): boolean {
     return this.waiters.size > 0;
+  }
+
+  public hasActiveConsumers(): boolean {
+    return this.waiters.size > 0 || this.activeStreamCount > 0;
+  }
+
+  public beginActiveStream(): void {
+    this.activeStreamCount++;
+    this.touch();
+  }
+
+  public endActiveStream(): void {
+    this.activeStreamCount = Math.max(0, this.activeStreamCount - 1);
+    this.touch();
+  }
+
+  public isOffsetBelowPurgedWatermark(offset: string): boolean {
+    return (
+      offset !== "-1" &&
+      offset !== "now" &&
+      this.minValidOffset !== "-1" &&
+      compareOffsets(offset, this.minValidOffset) < 0
+    );
   }
 
   public getActiveWaiterCount(): number {
@@ -333,6 +579,247 @@ export class LiveQueryInstance {
 
   public getMinValidOffset(): string {
     return this.minValidOffset;
+  }
+
+  public getLogEntryCount(): number {
+    return this.store.getEntryCount(this.handle);
+  }
+
+  /**
+   * Compacts historical `ShapeLogStore` entries for this query handle, preserving `keepTailCount`
+   * recent deltas so active polling clients continue without `409` resets.
+   */
+  public compact(options?: CompactionOptions): CompactionStats {
+    const prevTotal = this.store.getEntryCount(this.handle);
+    const keepTailCount = options?.keepTailCount ?? this.autoCompactKeepTail;
+    let stats = this.store.compact(this.handle, {
+      keepTailCount,
+      purgeTombstones: options?.purgeTombstones,
+    });
+    if (options?.purgeTombstones) {
+      stats = this.rebaseSnapshotAfterPurge(prevTotal, stats);
+    }
+    if (this.autoCompactThreshold > 0) {
+      this.nextAutoCompactAt = this.computeNextAutoCompactAt(
+        stats.remainingEntries,
+        keepTailCount
+      );
+    }
+    return stats;
+  }
+
+  /**
+   * When `compact(..., { purgeTombstones: true })` advances `minValidOffset` past the original
+   * `0_inf` snapshot boundary, rebases the compacted head snapshot onto `(rebaseTx, maxOp+1 .. inf)`
+   * and sets `minValidOffset` to the first rebased snapshot offset (`rebaseTx_(maxOp+1)` or `rebaseTx_inf`).
+   *
+   * That guarantees:
+   * 1. Every historical pre-compaction offset `<= rebaseTx_maxOp` is `< minValidOffset` -> `409 must-refetch`.
+   * 2. Every retained tail offset (`txOffset > rebaseTx`) is `> minValidOffset` -> uninterrupted incremental polling.
+   * 3. Every fresh / refetching `offset=-1` initial sync paginates across chunk boundaries `>= minValidOffset`
+   *    with zero `409` refetch loops (even under small `chunkBytesThreshold` / `defaultPageSize`).
+   */
+  private rebaseSnapshotAfterPurge(
+    prevTotal: number,
+    baseStats: CompactionStats
+  ): CompactionStats {
+    const meta = this.store.getShapeMeta(this.handle);
+    if (!meta || meta.minValidOffset === "-1") {
+      return baseStats;
+    }
+
+    const parsedMin = parseConcreteOffset(meta.minValidOffset);
+    if (!parsedMin) {
+      this.minValidOffset = meta.minValidOffset;
+      return baseStats;
+    }
+
+    if (parsedMin.txOffset === 0n) {
+      // Only initial snapshot entries (`0_0 .. 0_inf`) were in the compacted head — zero post-snapshot
+      // WAL tombstones could have been purged, so keep `minValidOffset` aligned with `this.minValidOffset`.
+      return baseStats;
+    }
+
+    if (!Number.isFinite(parsedMin.opOffset)) {
+      // Already rebased at `<rebaseTx>_inf` with zero intervening WAL transactions in the head
+      this.minValidOffset = meta.minValidOffset;
+      return baseStats;
+    }
+
+    const rebaseTx = parsedMin.txOffset;
+    const allMsgs: ShapeLogMessage[] = [];
+    let cursor = "-1";
+    while (true) {
+      const res = this.store.readChunk(this.handle, cursor, 100_000);
+      for (const m of res.entries) allMsgs.push(m);
+      if (!res.hasMore && !res.hitChunkBoundary) break;
+      if (res.nextOffset === cursor) break;
+      cursor = res.nextOffset;
+    }
+
+    const headAcc = new Map<string, { value: RowData; rank?: number }>();
+    const tailEntries: StoredLogEntry[] = [];
+    let maxOpInRebaseTx = parsedMin.opOffset;
+
+    for (const m of allMsgs) {
+      if (!isChangeMessage(m)) continue;
+      const parsed = m.offset ? parseConcreteOffset(m.offset) : null;
+      if (!parsed || parsed.txOffset <= rebaseTx) {
+        if (
+          parsed &&
+          parsed.txOffset === rebaseTx &&
+          Number.isFinite(parsed.opOffset) &&
+          parsed.opOffset > maxOpInRebaseTx
+        ) {
+          maxOpInRebaseTx = parsed.opOffset;
+        }
+        const op = m.headers.operation;
+        if (op === "insert") {
+          headAcc.set(m.key, {
+            value: { ...m.value },
+            rank: m.headers.op_position,
+          });
+        } else if (op === "update") {
+          const prev = headAcc.get(m.key);
+          headAcc.set(m.key, {
+            value: prev ? { ...prev.value, ...m.value } : { ...m.value },
+            rank: m.headers.op_position ?? prev?.rank,
+          });
+        } else if (op === "delete") {
+          headAcc.delete(m.key);
+        }
+      } else {
+        const rawJson = JSON.stringify(m);
+        tailEntries.push({
+          txOffset: parsed.txOffset,
+          opOffset: parsed.opOffset,
+          offset: m.offset,
+          key: m.key,
+          operation: m.headers.operation,
+          message: m,
+          rawJson,
+          byteSize: Buffer.byteLength(rawJson, "utf8"),
+        });
+      }
+    }
+
+    const baseOpStart = maxOpInRebaseTx + 1;
+    const newSnapshotEndOffset = `${rebaseTx}_inf` as ShapeLogOffset;
+    const newMinValidOffset: ShapeLogOffset =
+      headAcc.size > 0
+        ? formatOffset(rebaseTx, baseOpStart)
+        : newSnapshotEndOffset;
+
+    const currentRows: RowStateMutation[] = [
+      ...this.store.getAllRowStates(this.handle).entries(),
+    ].map(([key, row]) => ({ kind: "upsert" as const, key, row }));
+
+    const snapshotDataEntries: StoredLogEntry[] = [];
+    let opIdx = baseOpStart;
+    for (const [rowKey, item] of headAcc) {
+      const offset = formatOffset(rebaseTx, opIdx);
+      const msg: ChangeMessage = {
+        key: rowKey,
+        value: item.value,
+        headers: {
+          operation: "insert",
+          relation: [this.defaultSchema, "__live_sql__"],
+          ...(item.rank !== undefined ? { op_position: item.rank } : {}),
+        },
+        offset,
+      };
+      const rawJson = JSON.stringify(msg);
+      snapshotDataEntries.push({
+        txOffset: rebaseTx,
+        opOffset: opIdx,
+        offset,
+        key: rowKey,
+        operation: "insert",
+        message: msg,
+        rawJson,
+        byteSize: Buffer.byteLength(rawJson, "utf8"),
+      });
+      opIdx++;
+    }
+
+    const snapEndControlOffset = formatOffset(
+      rebaseTx,
+      headAcc.size > 0 ? opIdx - 1 : baseOpStart
+    );
+    const snapEndControl: ControlMessage = {
+      headers: {
+        control: "snapshot-end",
+        database_lsn: String(this.globalLastSeenLsn),
+      },
+      offset: snapEndControlOffset,
+    };
+    const snapEndJson = JSON.stringify(snapEndControl);
+    const snapEndEntry: StoredLogEntry = {
+      txOffset: rebaseTx,
+      opOffset: opIdx,
+      offset: newSnapshotEndOffset,
+      key: "__control:snapshot-end",
+      operation: "control",
+      message: snapEndControl,
+      rawJson: snapEndJson,
+      byteSize: Buffer.byteLength(snapEndJson, "utf8"),
+    };
+
+    const newLatestOffset =
+      tailEntries.length > 0
+        ? tailEntries[tailEntries.length - 1]!.offset
+        : newSnapshotEndOffset;
+
+    const targetMeta: StoredShapeMeta = {
+      ...meta,
+      snapshotEndOffset: newSnapshotEndOffset,
+      latestOffset: newSnapshotEndOffset,
+      minValidOffset: newMinValidOffset,
+    };
+
+    // Crash-safe 2-phase write-ahead staging:
+    // 1. Write the complete rebased snapshot + row states + tail deltas into `stagingHandle` first
+    //    (leaving `this.handle` 100% untouched if a crash occurs during staging).
+    // 2. Write `commitHandle` marker proving `stagingHandle` is 100% durable.
+    // 3. Replace `this.handle` and remove `commitHandle` -> `stagingHandle`.
+    const stagingHandle = REWRITE_STAGING_PREFIX + this.handle;
+    const commitHandle = REWRITE_COMMIT_PREFIX + this.handle;
+
+    writeRebasedShapeToHandle(
+      this.store,
+      stagingHandle,
+      targetMeta,
+      snapshotDataEntries,
+      snapEndEntry,
+      tailEntries,
+      currentRows
+    );
+    this.store.initShape({
+      ...targetMeta,
+      handle: commitHandle,
+      latestOffset: newLatestOffset,
+    });
+    writeRebasedShapeToHandle(
+      this.store,
+      this.handle,
+      targetMeta,
+      snapshotDataEntries,
+      snapEndEntry,
+      tailEntries,
+      currentRows
+    );
+    this.store.deleteShape(commitHandle);
+    this.store.deleteShape(stagingHandle);
+
+    this.snapshotEndOffset = newSnapshotEndOffset;
+    this.latestOffset = newLatestOffset;
+    this.minValidOffset = newMinValidOffset;
+
+    const remainingEntries = this.store.getEntryCount(this.handle);
+    return {
+      removedEntries: Math.max(0, prevTotal - remainingEntries),
+      remainingEntries,
+    };
   }
 
   public getGlobalLastSeenLsn(): bigint {
@@ -715,6 +1202,7 @@ export class LiveQueryInstance {
     }
 
     this.persistQueryMetaToIvmStore(maxSnapLsn);
+    this.refreshAutoCompactBaseline();
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.initialized = true;
@@ -820,6 +1308,8 @@ export class LiveQueryInstance {
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.initialized = true;
+    this.completePendingPurgeRebaseIfNeeded();
+    this.refreshAutoCompactBaseline();
     this.touch();
     return true;
   }
@@ -901,6 +1391,8 @@ export class LiveQueryInstance {
     }
 
     this.persistQueryMetaToIvmStore(this.globalLastSeenLsn);
+    this.completePendingPurgeRebaseIfNeeded();
+    this.refreshAutoCompactBaseline();
     this.touch();
   }
 
@@ -1119,6 +1611,8 @@ export class LiveQueryInstance {
 
     this.ivmStore.runInTransaction(() => {
       const deltasByTable = new Map<string, Array<[RowData, number]>>();
+      let activeCircuit = circuit;
+      let sawFullCircuitTruncateReset = false;
 
       for (const change of relevantChanges) {
         if (change.kind === "truncate") {
@@ -1127,6 +1621,12 @@ export class LiveQueryInstance {
             if (sharedRightTables.has(tKey)) continue;
             const fence = this.tableFences.get(tKey);
             if (!fence || !this.shouldApplyTxToFence(tx, fence)) continue;
+            if (fence.elideCompactBaseRows && this.baseTables.length === 1) {
+              deltasByTable.delete(tKey);
+              activeCircuit = this.resetSingleTableCircuitOnTruncate(fence);
+              sawFullCircuitTruncateReset = true;
+              continue;
+            }
             const retractions = this.ivmStore.drainTableBaseRowsForTruncate(
               this.handle,
               tKey
@@ -1202,24 +1702,46 @@ export class LiveQueryInstance {
 
           const list = getOrCreateDeltaList(deltasByTable, tKey);
           if (fence.pkColumns.length > 0 && oldPassedGate && newPassedGate && resolvedOld) {
-            // Fast 1-query PK overwrite when PK did not change!
-            const oldId = this.computeBaseRowIdentity(fence, resolvedOld);
-            const newId = this.computeBaseRowIdentity(fence, coercedNew);
-            if (oldId === newId) {
-              this.ivmStore.putPkBaseRow(
-                this.handle,
-                fence.tableKey,
-                newId,
-                coercedNew
-              );
-            } else {
-              this.ivmStore.deletePkBaseRow(this.handle, fence.tableKey, oldId);
-              this.ivmStore.putPkBaseRow(
-                this.handle,
-                fence.tableKey,
-                newId,
-                coercedNew
-              );
+            const oldStored =
+              !fence.elideCompactBaseRows || rowMayContainToastedValues(resolvedOld);
+            const newNeedsStore =
+              !fence.elideCompactBaseRows || rowMayContainToastedValues(coercedNew);
+
+            if (oldStored || newNeedsStore) {
+              const oldId = this.computeBaseRowIdentity(fence, resolvedOld);
+              const newId = this.computeBaseRowIdentity(fence, coercedNew);
+              if (oldId === newId) {
+                if (newNeedsStore) {
+                  this.ivmStore.putPkBaseRow(
+                    this.handle,
+                    fence.tableKey,
+                    newId,
+                    coercedNew
+                  );
+                } else if (oldStored) {
+                  this.ivmStore.deletePkBaseRow(
+                    this.handle,
+                    fence.tableKey,
+                    oldId
+                  );
+                }
+              } else {
+                if (oldStored) {
+                  this.ivmStore.deletePkBaseRow(
+                    this.handle,
+                    fence.tableKey,
+                    oldId
+                  );
+                }
+                if (newNeedsStore) {
+                  this.ivmStore.putPkBaseRow(
+                    this.handle,
+                    fence.tableKey,
+                    newId,
+                    coercedNew
+                  );
+                }
+              }
             }
             list.push([resolvedOld, -1]);
             list.push([coercedNew, 1]);
@@ -1236,11 +1758,17 @@ export class LiveQueryInstance {
         }
       }
 
-      if (deltasByTable.size === 0 && !hasRelevantSharedDelta) {
+      if (
+        deltasByTable.size === 0 &&
+        !hasRelevantSharedDelta &&
+        !sawFullCircuitTruncateReset
+      ) {
         return;
       }
 
-      circuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
+      if (deltasByTable.size > 0 || hasRelevantSharedDelta) {
+        activeCircuit.pushTableDeltas(deltasByTable, externalSharedDeltas);
+      }
       if (tx.lsn > 0n) {
         this.ivmStore.updateQueryLastAppliedLsn(
           this.handle,
@@ -1250,8 +1778,13 @@ export class LiveQueryInstance {
 
       const txOffset = this.nextMonotonicTxOffset(tx.lsn);
 
+      if (sawFullCircuitTruncateReset) {
+        this.emitFullReconciledDiffBatch(txOffset, tx.xid, tx.lsn);
+        return;
+      }
+
       // Fast `O(|Δout|)` incremental output diff via point lookups on `ShapeLogStore`!
-      const incrementalOps = circuit.tryConsumeIncrementalOps(
+      const incrementalOps = activeCircuit.tryConsumeIncrementalOps(
         (key) => this.store.getRowState(this.handle, key) ?? undefined
       );
       if (incrementalOps !== null) {
@@ -1553,6 +2086,9 @@ export class LiveQueryInstance {
         pgSnapshot: meta.pgSnapshot,
         pkColumns,
         rowGate,
+        elideCompactBaseRows:
+          this.baseTables.length === 1 &&
+          meta.relation.replicaIdentity === "f",
       });
     }
 
@@ -1597,11 +2133,84 @@ export class LiveQueryInstance {
     return k;
   }
 
+  private resetSingleTableCircuitOnTruncate(
+    fence: TableFence
+  ): CompiledLiveSqlCircuit {
+    const rel = fence.relation;
+    const catalog: TableSchemaCatalog = {
+      getRelation(schema, table) {
+        return `${schema}.${table}` === fence.tableKey ? rel : undefined;
+      },
+    };
+    this.ivmStore.clearQueryOperatorScratch(this.handle);
+    const freshCircuit = compileLiveSql({
+      sql: this.sql,
+      params: this.params,
+      catalog,
+      defaultSchema: this.defaultSchema,
+      maxQueryWorkBudget: this.maxQueryWorkBudget,
+      ivmState: {
+        store: this.ivmStore,
+        handle: this.handle,
+        rehydrateExistingState: false,
+        enableSharedRightJoin: this.enableSharedRightJoin,
+        pushdowns: this.pushdownByTable,
+      },
+    });
+    this.circuit = freshCircuit;
+    return freshCircuit;
+  }
+
+  private computeNextAutoCompactAt(
+    retainedEntries: number,
+    keepTailCount = this.autoCompactKeepTail
+  ): number {
+    // Geometric (2x) hysteresis relative to `retainedEntries` guarantees `O(1)` amortized
+    // compaction cost per write even on high-cardinality snapshots/queries (never re-scanning
+    // a 100k-row retained head after only 2.5k new deltas).
+    const step = Math.max(
+      keepTailCount,
+      Math.floor(this.autoCompactThreshold / 2),
+      retainedEntries,
+      1
+    );
+    return Math.max(this.autoCompactThreshold, retainedEntries + step);
+  }
+
+  private completePendingPurgeRebaseIfNeeded(): void {
+    if (this.minValidOffset === "-1") return;
+    const parsedMin = parseConcreteOffset(this.minValidOffset);
+    if (
+      parsedMin &&
+      parsedMin.txOffset > 0n &&
+      Number.isFinite(parsedMin.opOffset) &&
+      compareOffsets(this.snapshotEndOffset, this.minValidOffset) < 0
+    ) {
+      const count = this.store.getEntryCount(this.handle);
+      this.rebaseSnapshotAfterPurge(count, {
+        removedEntries: 0,
+        remainingEntries: count,
+      });
+    }
+  }
+
+  private refreshAutoCompactBaseline(): void {
+    if (this.autoCompactThreshold <= 0) return;
+    const count = this.store.getEntryCount(this.handle);
+    this.nextAutoCompactAt = this.computeNextAutoCompactAt(count);
+  }
+
   private putOrAddBaseRow(
     fence: TableFence,
     coercedRow: RowData,
     delta: number
   ): void {
+    if (
+      fence.elideCompactBaseRows &&
+      !rowMayContainToastedValues(coercedRow)
+    ) {
+      return;
+    }
     const id = this.computeBaseRowIdentity(fence, coercedRow);
     if (fence.pkColumns.length > 0 && delta === 1) {
       this.ivmStore.putPkBaseRow(this.handle, fence.tableKey, id, coercedRow);
@@ -1620,6 +2229,12 @@ export class LiveQueryInstance {
     fence: TableFence,
     coercedRow: RowData
   ): void {
+    if (
+      fence.elideCompactBaseRows &&
+      !rowMayContainToastedValues(coercedRow)
+    ) {
+      return;
+    }
     const id = this.computeBaseRowIdentity(fence, coercedRow);
     if (fence.pkColumns.length > 0) {
       this.ivmStore.deletePkBaseRow(this.handle, fence.tableKey, id);
@@ -1818,6 +2433,13 @@ export class LiveQueryInstance {
 
     this.latestOffset = lastOffset;
     this.store.appendBatch(this.handle, entries, mutations, this.latestOffset);
+
+    if (
+      this.autoCompactThreshold > 0 &&
+      this.store.getEntryCount(this.handle) >= this.nextAutoCompactAt
+    ) {
+      this.compact({ keepTailCount: this.autoCompactKeepTail });
+    }
 
     for (const waiter of this.waiters) {
       if (compareOffsets(waiter.afterOffset, this.latestOffset) < 0) {
