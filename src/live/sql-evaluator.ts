@@ -16,6 +16,8 @@ import { pgArrayParser } from "../pg/oids.ts";
 import { JSON_NULL } from "../pg/oids.ts";
 import type { PgCollationInfo } from "../types.ts";
 import { compareCodePoints } from "../where/numeric.ts";
+import { pgInitcap, pgLower, pgUpper } from "../where/case-mapping.ts";
+import { matchSqlLike } from "../where/evaluator.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -85,6 +87,11 @@ export interface ColumnSlot {
   readonly internal?: boolean;
   /** Collation of a text column, when the catalog gave one. */
   readonly collation?: PgCollationInfo;
+  /**
+   * The collation comes from an explicit COLLATE in this SELECT's output expression. Only a
+   * set operation looks at it: there an explicit collation in one branch wins over the others.
+   */
+  readonly collationExplicit?: true;
 }
 
 export type ColumnResolution =
@@ -1265,10 +1272,11 @@ function describeNodeKind(node: Node): string {
 
 type CollationDerivation =
   /**
-   * An explicit COLLATE: a code-point collation, or `COLLATE "default"`, which names the
-   * database's collation whatever the collation of the column it is put on.
+   * An explicit COLLATE, by its lowercase name: a code-point collation, or `COLLATE "default"`
+   * (`databaseDefault`), which names the database's collation whatever the collation of the
+   * column it is put on.
    */
-  | { kind: "explicit"; databaseDefault?: boolean }
+  | { kind: "explicit"; name?: string; databaseDefault?: boolean }
   /** A type whose text form does not order like its values (an enum, inet, ...). */
   | { kind: "refused"; typeName: string }
   /** A text column with this collation. */
@@ -1296,14 +1304,12 @@ function combineDerivations(parts: readonly CollationDerivation[]): CollationDer
     else if (part.kind === "explicit" && best.kind === "explicit" && part.databaseDefault) {
       // Two different explicit collations are an error in Postgres; keep the one that may refuse.
       best = part;
-    } else if (
-      part.kind === "implicit" &&
-      best.kind === "implicit" &&
-      best.collation.byteOrder &&
-      !part.collation.byteOrder
-    ) {
+    } else if (part.kind === "implicit" && best.kind === "implicit") {
+      // A column of another collation wins over one of the database default, as in Postgres.
+      if (best.collation.databaseDefault && !part.collation.databaseDefault) best = part;
+      else if (part.collation.databaseDefault && !best.collation.databaseDefault) continue;
       // Two different column collations are an error in Postgres; keep the one that refuses.
-      best = part;
+      else if (best.collation.byteOrder && !part.collation.byteOrder) best = part;
     }
   }
   return best;
@@ -1320,6 +1326,8 @@ function childExpressionNodes(node: Node): Node[] {
   if (body === null || typeof body !== "object") return out;
   for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
     if (key === "typeName" || key === "over" || key === "funcname" || key === "name") continue;
+    // An aggregate's FILTER and ORDER BY don't give its result a collation: only its arguments do.
+    if (key === "agg_filter" || key === "agg_order") continue;
     if (Array.isArray(value)) {
       for (const item of value) if (isNode(item)) out.push(item);
     } else if (isNode(value)) out.push(value);
@@ -1364,16 +1372,50 @@ function lastTypeName(typeName: TypeName | undefined): string | undefined {
 }
 
 /** The collation Postgres would derive for the text value of an expression. */
+const subLinkCollations = new WeakMap<object, PgCollationInfo | null>();
+
+/** Records the collation of a scalar or ARRAY subquery's result (`undefined`: the default). */
+export function recordSubLinkCollation(node: object, collation: PgCollationInfo | undefined): void {
+  subLinkCollations.set(node, collation ?? null);
+}
+
+const subLinkOutputNodes = new WeakMap<SubLink, Node>();
+
+/**
+ * A stand-in node for the values an ANY or ALL subquery yields, so the collation of its output
+ * column can be recorded (`recordSubLinkCollation`) and combined with the left operand's.
+ */
+export function subLinkOutputNode(subLink: SubLink): Node {
+  let node = subLinkOutputNodes.get(subLink);
+  if (!node) {
+    node = { SubLink: subLink } as Node;
+    subLinkOutputNodes.set(subLink, node);
+  }
+  return node;
+}
+
+/**
+ * Expressions computed before a GROUP BY and read afterwards from a slot of the grouped row
+ * (grouping expressions and aggregate calls), mapped to the layout their inputs come from.
+ * Their collation is the one Postgres derived at parse time, from those inputs.
+ */
+const collationSourceLayouts = new WeakMap<object, RowLayout>();
+
+/** Derive `node`'s collation from `layout` wherever it is evaluated (see above). */
+export function deriveCollationFrom(node: object, layout: RowLayout): void {
+  collationSourceLayouts.set(node, layout);
+}
+
 function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDerivation {
   if (!node) return { kind: "none" };
+  const source = collationSourceLayouts.get(node);
+  if (source && source !== layout) return deriveCollation(node, source);
   const cached = collationDerivationCache.get(node);
   if (cached && cached.layout === layout) return cached.result;
   let result: CollationDerivation;
   if ("CollateClause" in node && node.CollateClause) {
-    result =
-      collationName(node.CollateClause).toLowerCase() === "default"
-        ? { kind: "explicit", databaseDefault: true }
-        : { kind: "explicit" };
+    const name = collationName(node.CollateClause).toLowerCase();
+    result = name === "default" ? { kind: "explicit", name, databaseDefault: true } : { kind: "explicit", name };
   } else if (("A_Const" in node && node.A_Const) || ("ParamRef" in node && node.ParamRef)) {
     result = { kind: "none" };
   } else if ("ColumnRef" in node && node.ColumnRef) {
@@ -1407,7 +1449,13 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
       result = target && BYTEWISE_TYPE_NAMES.has(target) ? { kind: "bytes" } : { kind: "default" };
     }
   } else if ("SubLink" in node) {
-    result = { kind: "default" };
+    // A scalar or ARRAY subquery takes its output column's collation (recorded when compiled).
+    const collation = subLinkCollations.get(node);
+    result = collation ? { kind: "implicit", collation } : { kind: "default" };
+  } else if (hasNonCollatableResult(node, layout)) {
+    // A number, boolean or JSON result has no collation, whatever its arguments have:
+    // concat(length(c), s) takes s's collation, not c's.
+    result = { kind: "bytes" };
   } else {
     let children = childExpressionNodes(node);
     if ("CaseExpr" in node && node.CaseExpr) {
@@ -1424,6 +1472,92 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
   }
   collationDerivationCache.set(node, { layout, result });
   return result;
+}
+
+/** Operators whose result is never text (comparisons, arithmetic, pattern and containment tests). */
+const NON_COLLATABLE_RESULT_OPERATORS = new Set([
+  "=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "^", "~", "~*", "!~", "!~*",
+  "~~", "~~*", "!~~", "!~~*", "@>", "<@", "&&", "^@", "?", "?|", "?&", "@?", "@@",
+]);
+/** Supported functions whose result is a number, a boolean or JSON: never collatable. */
+const NON_COLLATABLE_RESULT_FUNCTIONS = new Set([
+  "abs", "round", "trunc", "ceil", "ceiling", "floor", "sign", "mod", "sum", "avg", "power", "pow",
+  "sqrt", "cbrt", "ln", "exp", "log10", "log", "length", "char_length", "character_length",
+  "octet_length", "bit_length", "strpos", "position", "ascii", "starts_with", "num_nonnulls",
+  "num_nulls", "cardinality", "array_length", "array_position", "json_build_object",
+  "jsonb_build_object", "json_build_array", "jsonb_build_array", "to_json", "to_jsonb", "json_agg",
+  "jsonb_agg", "date_part", "extract", "date_trunc", "age", "count", "bool_and", "every", "bool_or",
+  "bit_and", "bit_or", "bit_xor", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist",
+  "ntile",
+]);
+
+/**
+ * Whether `node`'s result is of a type without a collation. Postgres derives no collation for
+ * such a result, so its arguments' collations don't reach the expression around it.
+ */
+function hasNonCollatableResult(node: Node, layout: RowLayout): boolean {
+  if ("BoolExpr" in node || "NullTest" in node || "BooleanTest" in node) return true;
+  if ("A_Expr" in node && node.A_Expr) {
+    const kind = node.A_Expr.kind;
+    if (kind === "AEXPR_NULLIF") return false;
+    // IN, BETWEEN, LIKE, IS DISTINCT FROM, ANY/ALL ... are conditions.
+    if (kind !== "AEXPR_OP") return true;
+    if (NON_COLLATABLE_RESULT_OPERATORS.has(extractQualifiedNameLast(node.A_Expr.name ?? []))) return true;
+  }
+  if ("FuncCall" in node && node.FuncCall) {
+    const name = extractQualifiedNameLast(node.FuncCall.funcname ?? []).toLowerCase();
+    if (NON_COLLATABLE_RESULT_FUNCTIONS.has(name)) return true;
+  }
+  const t = staticTypeOf(node, layout);
+  return t !== undefined && t !== "other" && t !== "unknown";
+}
+
+/** What a COLLATE "C" / "POSIX" / "ucs_basic" maps case by: ASCII letters only. */
+const ASCII_CASE_COLLATION: PgCollationInfo = {
+  name: "C",
+  byteOrder: true,
+  asciiCase: true,
+  caseRules: "ascii",
+  deterministic: true,
+};
+
+/**
+ * The collation of an output column computed by `node` (a derived table's or the query's), as
+ * Postgres derives it: the input column's for an expression over a column, "C" for an explicit
+ * COLLATE "C", and none (the database default) for anything else.
+ */
+export function projectedColumnCollation(
+  node: Node | readonly Node[],
+  layout: RowLayout
+): PgCollationInfo | undefined {
+  // Several expressions (a VALUES column, a function's arguments) share one collation.
+  const nodes: readonly Node[] = Array.isArray(node) ? node : [node as Node];
+  const derived = combineDerivations(nodes.map((n) => deriveCollation(n, layout)));
+  if (derived.kind === "implicit") return derived.collation;
+  if (derived.kind === "explicit" && derived.name && ["c", "posix", "ucs_basic"].includes(derived.name)) {
+    return ASCII_CASE_COLLATION;
+  }
+  return undefined;
+}
+
+/** Whether `node`'s collation comes from an explicit COLLATE (as Postgres derives it). */
+export function hasExplicitCollation(node: Node, layout: RowLayout): boolean {
+  return deriveCollation(node, layout).kind === "explicit";
+}
+
+/**
+ * The collation whose case rules lower(), upper(), initcap() and ILIKE of `nodes` follow: a
+ * text column's, an explicit COLLATE, else the database default (computed text, constants).
+ * Undefined when nothing is known (a constant query or a test double): libc rules then.
+ */
+function caseCollationFor(
+  ctx: EvalContext,
+  nodes: readonly (Node | undefined)[]
+): PgCollationInfo | undefined {
+  const derived = combineDerivations(nodes.map((n) => deriveCollation(n, ctx.layout)));
+  if (derived.kind === "implicit") return derived.collation;
+  if (derived.kind === "explicit" && derived.name !== "default") return ASCII_CASE_COLLATION;
+  return ctx.textOrder?.databaseDefault;
 }
 
 function refuseTextOrder(collation: PgCollationInfo, what: string): never {
@@ -1561,13 +1695,16 @@ export function evalSubLinkResult(
   }
 
   let sawNull = false;
+  // The comparison runs under the collation of both sides: the left operand and the
+  // subquery's output column.
+  const operandNodes = [subLink.testexpr, subLinkOutputNode(subLink)];
   for (const rhs of setVal.distinctValues) {
     if (op && isOrderingOp(op)) {
-      checkOrderedOperands(lhs, rhs, ctx, [subLink.testexpr], `"${rawOp}"`);
+      checkOrderedOperands(lhs, rhs, ctx, operandNodes, `"${rawOp}"`);
     }
     const cmp = op
       ? sqlCompareTriBool(op, lhs, rhs)
-      : evalBinaryOperator(rawOp, lhs, rhs);
+      : evalBinaryOperator(rawOp, lhs, rhs, false, likeCollation(rawOp, ctx, operandNodes));
     const tri = cmp === null || cmp === undefined ? null : coerceToBool(cmp);
     if (!isAll) {
       if (tri === true) return true;
@@ -2209,7 +2346,12 @@ function evalAExpr(
     }
     const caseInsensitive = kind === "AEXPR_ILIKE" || opName.endsWith("*");
     const negated = opName.startsWith("!");
-    const matched = evalSqlLike(sqlValueToText(l), sqlValueToText(r), caseInsensitive);
+    const matched = matchSqlLike(
+      sqlValueToText(l),
+      sqlValueToText(r),
+      caseInsensitive,
+      caseInsensitive ? caseCollationFor(ctx, [expr.lexpr, expr.rexpr]) : undefined
+    );
     return negated ? !matched : matched;
   }
 
@@ -2232,7 +2374,7 @@ function evalAExpr(
       }
       const res = cmpOp
         ? sqlCompareTriBool(cmpOp, lhs, elem)
-        : evalBinaryOperator(opName, lhs, elem);
+        : evalBinaryOperator(opName, lhs, elem, false, likeCollation(opName, ctx, [expr.lexpr, expr.rexpr]));
       const tri = res === null || res === undefined ? null : coerceToBool(res);
       if (!isAll) {
         if (tri === true) return true;
@@ -2264,11 +2406,27 @@ function evalAExpr(
     typeof l === "number" &&
       typeof r === "number" &&
       isStaticInt2(expr.lexpr, ctx.layout) &&
-      isStaticInt2(expr.rexpr, ctx.layout)
+      isStaticInt2(expr.rexpr, ctx.layout),
+    likeCollation(opName, ctx, [expr.lexpr, expr.rexpr])
   );
 }
 
-function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): unknown {
+/** For `~~*` / `!~~*` (ILIKE), the collation whose case rules apply. */
+function likeCollation(
+  op: string,
+  ctx: EvalContext,
+  nodes: readonly (Node | undefined)[]
+): PgCollationInfo | undefined {
+  return op === "~~*" || op === "!~~*" ? caseCollationFor(ctx, nodes) : undefined;
+}
+
+function evalBinaryOperator(
+  op: string,
+  l: unknown,
+  r: unknown,
+  int2 = false,
+  collation?: PgCollationInfo
+): unknown {
   const cmpOp = normalizeComparisonOp(op);
   if (cmpOp) {
     return sqlCompareTriBool(cmpOp, l, r);
@@ -2298,14 +2456,15 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
     case ">>":
       return sqlArith(op, l, r, int2);
 
+    // LIKE matches code points (`_` is one emoji); ILIKE matches lower() of both sides.
     case "~~":
-      return evalSqlLike(sqlValueToText(l), sqlValueToText(r), false);
+      return matchSqlLike(sqlValueToText(l), sqlValueToText(r), false);
     case "!~~":
-      return !evalSqlLike(sqlValueToText(l), sqlValueToText(r), false);
+      return !matchSqlLike(sqlValueToText(l), sqlValueToText(r), false);
     case "~~*":
-      return evalSqlLike(sqlValueToText(l), sqlValueToText(r), true);
+      return matchSqlLike(sqlValueToText(l), sqlValueToText(r), true, collation);
     case "!~~*":
-      return !evalSqlLike(sqlValueToText(l), sqlValueToText(r), true);
+      return !matchSqlLike(sqlValueToText(l), sqlValueToText(r), true, collation);
 
     case "~":
       return new RegExp(String(r)).test(String(l));
@@ -2411,34 +2570,6 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
     default:
       throw new LiveSqlValidationError(`Unsupported SQL operator "${op}"`);
   }
-}
-
-function evalSqlLike(
-  str: string,
-  pattern: string,
-  caseInsensitive: boolean,
-  escapeChar = "\\"
-): boolean {
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (escapeChar && ch === escapeChar && i + 1 < pattern.length) {
-      i++;
-      regexStr += escapeRegExpChar(pattern[i]!);
-    } else if (ch === "%") {
-      regexStr += "[\\s\\S]*";
-    } else if (ch === "_") {
-      regexStr += "[\\s\\S]";
-    } else {
-      regexStr += escapeRegExpChar(ch);
-    }
-  }
-  regexStr += "$";
-  return new RegExp(regexStr, caseInsensitive ? "i" : "").test(str);
-}
-
-function escapeRegExpChar(ch: string): string {
-  return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
 }
 
 function safeJsonParse(raw: string): unknown {
@@ -2607,14 +2738,22 @@ function evalScalarFuncCall(
 
   switch (fnName) {
     // String functions
+    // Case mapping follows the collation's provider: one character to one under libc, full
+    // Unicode rules under ICU, ASCII only under "C" (src/where/case-mapping.ts).
     case "lower":
-      return sqlValueToText(args[0]).toLowerCase();
+      return pgLower(sqlValueToText(args[0]), caseCollationFor(ctx, [rawArgs[0]]));
     case "upper":
-      return sqlValueToText(args[0]).toUpperCase();
-    case "initcap":
-      return sqlValueToText(args[0])
-        .toLowerCase()
-        .replace(/(?:^|[^a-z0-9])[a-z]/g, (m) => m.toUpperCase());
+      return pgUpper(sqlValueToText(args[0]), caseCollationFor(ctx, [rawArgs[0]]));
+    case "initcap": {
+      const collation = caseCollationFor(ctx, [rawArgs[0]]);
+      const result = pgInitcap(sqlValueToText(args[0]), collation);
+      if (result === undefined) {
+        throw new LiveSqlValidationError(
+          `initcap() under collation "${collation?.name}" is not supported in live queries: Postgres finds words with ICU's word boundaries there, which electric-ts can't reproduce`
+        );
+      }
+      return result;
+    }
     case "length":
     case "char_length":
     case "character_length":

@@ -19,6 +19,7 @@
  *      the gate in `O(1)` before touching SQLite or DBSP operator state.
  */
 
+import { checkUnmodelledColumnUses } from "./column-types.ts";
 import type {
   A_Expr,
   BooleanTest,
@@ -92,9 +93,11 @@ export interface StatelessLinearOutputRow {
  * Version of what a stateless query stores: its row keys and the JSON of its rows. Stored with
  * the query; state written under another version (or none) is reconciled against a fresh
  * snapshot on restart instead of being trusted. v2: numeric, float and bigint key values are
- * keyed by their exact decimal text (`0.1` was the key text of a double before).
+ * keyed by their exact decimal text (`0.1` was the key text of a double before). v3: lower(),
+ * upper(), initcap() and ILIKE follow the collation's case rules, so a filter may keep other
+ * rows than before.
  */
-export const STATELESS_PLAN_SIGNATURE = "stateless:v2";
+export const STATELESS_PLAN_SIGNATURE = "stateless:v3";
 
 export interface StatelessLinearPlan {
   /** `STATELESS_PLAN_SIGNATURE` of the build that compiled the plan. */
@@ -235,6 +238,8 @@ export function tryCompileStatelessLinearQuery(options: {
   const tableKey = `${schema}.${relname}`;
   const relation = options.catalog.getRelation(schema, relname);
   if (!relation) return null;
+  // The same refusal the general compiler applies (compileLiveSqlCircuit).
+  checkUnmodelledColumnUses(stmt, [relation]);
 
   // Require primary key columns so output multiplicity is guaranteed 0 or 1
   const pkColInfos = relation.columns.filter(

@@ -137,6 +137,17 @@ export interface RelationColumn {
   enumLabels?: string[];
   /** Effective collation of a collatable (text-like) column, from the catalog. */
   collation?: PgCollationInfo;
+  /**
+   * For a domain (or an array of one) whose base type the where evaluator models: that base
+   * type's name (`numeric`, `text`, `citext`, ...). Filters evaluate the column as the base
+   * type. Absent for other types and for metadata from before catalog version 4.
+   */
+  baseTypeName?: string;
+  /**
+   * The column holds a composite (row) value. `IS NULL` on a row is true when every field is
+   * null, so the evaluator can't treat it as a scalar. From catalog version 4.
+   */
+  isComposite?: true;
 }
 
 /**
@@ -150,8 +161,26 @@ export interface PgCollationInfo {
   byteOrder: boolean;
   /** lower()/upper()/ILIKE only fold ASCII letters ("C"/"POSIX" ctype). */
   asciiCase: boolean;
+  /**
+   * How lower()/upper()/ILIKE map case (see `src/where/case-mapping.ts`): "ascii" for a "C"
+   * ctype, "simple" (one character to one) for libc and builtin "C.UTF-8", "full" for ICU and
+   * builtin "PG_UNICODE_FAST". Absent in metadata stored before catalog version 3.
+   */
+  caseRules?: "ascii" | "simple" | "full";
+  /**
+   * Postgres' builtin provider ("C.UTF-8"): initcap() starts a word wherever Unicode letters
+   * and ASCII digits start or stop, where libc follows the previous character.
+   */
+  builtinProvider?: true;
+  /** Language whose own case rules apply ("tr", "az", "lt"), if any. */
+  caseLanguage?: string;
   /** False for nondeterministic ICU collations (e.g. case-insensitive equality). */
   deterministic: boolean;
+  /**
+   * The column uses the database's default collation. When an expression mixes it with a
+   * column of another collation, Postgres uses the other one (`c || s` has c's collation).
+   */
+  databaseDefault?: true;
 }
 
 export interface QualifiedTable {
@@ -345,6 +374,11 @@ export interface PgCanonicalizeRequest {
   from?: string;
   /** The target (and `from`) is an array of the type. */
   isArray: boolean;
+  /**
+   * Answer with the value as Postgres prints it in a row (its output function) instead of its
+   * cast to text, which differs for inet (`10.0.0.1/32` vs `10.0.0.1`).
+   */
+  output?: boolean;
 }
 
 export type PgCanonicalizeResult =
@@ -369,6 +403,8 @@ export interface SnapshotProvider {
   ): Promise<SubsetSnapshotResult>;
   getRelationInfo?(schema: string, table: string): Promise<RelationInfo | null>;
   getRelationInfoByOid?(oid: number): Promise<RelationInfo | null>;
+  /** The database's default collation, for queries that read no table. */
+  getDatabaseDefaultCollation?(): Promise<PgCollationInfo | undefined>;
   /**
    * Converts each value to the text Postgres prints for it in the given type
    * (`$1::type::text`), with the session settings snapshots and replication use. A value

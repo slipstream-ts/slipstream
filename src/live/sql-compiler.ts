@@ -85,6 +85,8 @@ import {
   evaluateWindowCallForPartition,
   isAggregateFuncCall,
   isWindowFuncCall,
+  recordSubLinkCollation,
+  subLinkOutputNode,
   RowLayout,
   sqlCompareTotalOrder,
   SqlRowTuple,
@@ -95,6 +97,9 @@ import {
   type TupleValues,
   type TextOrderPolicy,
   type WeightedRowEntry,
+  deriveCollationFrom,
+  projectedColumnCollation,
+  hasExplicitCollation,
 } from "./sql-evaluator.ts";
 import { PgNumeric, SqlFloat, SqlInterval, sqlNumberToJs, sqlValueToJson } from "./sql-values.ts";
 import {
@@ -113,6 +118,7 @@ import {
   type SqliteIvmStateStore,
 } from "./sqlite-ivm-store.ts";
 import type { TablePushdownPredicate } from "./predicate-pushdown.ts";
+import { checkUnmodelledColumnUses } from "./column-types.ts";
 
 function unwrapSelectStmt(node: Node | undefined): SelectStmt | undefined {
   if (node && "SelectStmt" in node && node.SelectStmt) {
@@ -123,6 +129,8 @@ function unwrapSelectStmt(node: Node | undefined): SelectStmt | undefined {
 
 export interface TableSchemaCatalog {
   getRelation(schema: string, table: string): RelationInfo | undefined;
+  /** The database's default collation when no table carries it (a query that reads no table). */
+  readonly databaseDefaultCollation?: PgCollationInfo;
 }
 
 export interface CompiledColumnMeta {
@@ -635,6 +643,11 @@ export function compileLiveSqlCircuit(options: {
     });
   }
 
+  checkUnmodelledColumnUses(
+    parsed.stmt,
+    [...baseTableStreams.values()].map((b) => b.relation)
+  );
+
   // Known once a table is read: every table's catalog entry carries the database default.
   let textOrder: TextOrderPolicy | undefined;
   for (const { relation } of baseTableStreams.values()) {
@@ -643,6 +656,9 @@ export function compileLiveSqlCircuit(options: {
       textOrder = { databaseDefault: relation.defaultCollation };
       break;
     }
+  }
+  if (!textOrder?.databaseDefault && options.catalog.databaseDefaultCollation) {
+    textOrder = { databaseDefault: options.catalog.databaseDefaultCollation };
   }
 
   const unitInput = graph.newInput<KeyValue<string, TupleValues>>();
@@ -848,7 +864,7 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
-    planSignature: `v6:${planRecorder.tokens.join(";")}`,
+    planSignature: `v7:${planRecorder.tokens.join(";")}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
@@ -1262,6 +1278,7 @@ function compileSelectStmt(
   }
 
   let precomputedAggMap = new Map<string, number>();
+  let preGroupLayout: RowLayout | undefined;
   let semanticKeyIndices: number[] | undefined;
 
   if (hasGroupBy || hasAggregates || stmt.havingClause) {
@@ -1275,6 +1292,7 @@ function compileSelectStmt(
     );
     current = grouped.rel;
     precomputedAggMap = grouped.aggKeyToSlot;
+    preGroupLayout = grouped.preGroupLayout;
     semanticKeyIndices = grouped.groupOutputKeyIndices;
   }
 
@@ -1290,7 +1308,8 @@ function compileSelectStmt(
       windowCalls,
       stmt.windowClause ?? [],
       precomputedAggMap,
-      env
+      env,
+      preGroupLayout
     );
     current = windowed.rel;
     precomputedWindowMap = windowed.winKeyToSlot;
@@ -1321,7 +1340,8 @@ function compileSelectStmt(
       precomputedAggMap,
       precomputedWindowMap,
       combinedPrecomputedSlots,
-      current.layout
+      current.layout,
+      preGroupLayout
     );
   }
 
@@ -1353,7 +1373,7 @@ function compileSelectStmt(
       name: t.name,
       index: preWidth + i,
       typeName: inferProjectedColumnType(t, current.layout),
-      collation: inferProjectedColumnCollation(t, current.layout),
+      ...projectedCollationFields(t, current.layout),
     }))
   );
 
@@ -1607,7 +1627,7 @@ function compileSelectStmt(
       name: t.name,
       index: idx,
       typeName: inferProjectedColumnType(t, current.layout),
-      collation: inferProjectedColumnCollation(t, current.layout),
+      ...projectedCollationFields(t, current.layout),
     }));
     for (let s = 0; s < extraHiddenSortCount; s++) {
       outSlots.push({
@@ -1663,7 +1683,7 @@ function compileSelectStmt(
     name: t.name,
     index: idx,
     typeName: inferProjectedColumnType(t, current.layout),
-    collation: inferProjectedColumnCollation(t, current.layout),
+    ...projectedCollationFields(t, current.layout),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1697,26 +1717,21 @@ function inferProjectedColumnCollation(
   if (target.fromStarSlotIndex !== undefined) {
     return layout.slots[target.fromStarSlotIndex]?.collation;
   }
-  const expr = target.expr;
-  if ("CollateClause" in expr && expr.CollateClause) {
-    const names = extractStringList(expr.CollateClause.collname ?? []);
-    const name = names[names.length - 1] ?? "";
-    if (["c", "posix", "ucs_basic"].includes(name.toLowerCase())) {
-      return { name, byteOrder: true, asciiCase: true, deterministic: true };
-    }
-    return undefined;
-  }
-  if ("ColumnRef" in expr && expr.ColumnRef) {
-    const fields = expr.ColumnRef.fields ?? [];
-    const name = extractPgString(fields[fields.length - 1]);
-    const qualifier =
-      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
-    if (name) {
-      const res = layout.resolve(qualifier, name);
-      if (res.kind === "local") return layout.slots[res.index]?.collation;
-    }
-  }
-  return undefined;
+  // A computed column keeps the collation Postgres derives for its expression (`s || ''` keeps s's).
+  return projectedColumnCollation(target.expr, layout);
+}
+
+/** A projected slot's collation, marked when an explicit COLLATE gave it. */
+function projectedCollationFields(
+  target: { name: string; expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout
+): { collation?: PgCollationInfo; collationExplicit?: true } {
+  const collation = inferProjectedColumnCollation(target, layout);
+  const explicit = target.fromStarSlotIndex === undefined && hasExplicitCollation(target.expr, layout);
+  // `s COLLATE "default"` has no collation of its own to keep (the slot then follows the
+  // database default), but it is still explicit: it decides a set operation's column.
+  if (!collation) return explicit ? { collationExplicit: true } : {};
+  return explicit ? { collation, collationExplicit: true } : { collation };
 }
 
 function inferProjectedColumnType(
@@ -1833,6 +1848,11 @@ function compileRecursiveCte(
   const outColNames = anchorRel.outputColumns.map(
     (c, idx) => colAliases?.[idx] ?? c.name
   );
+  // Postgres takes the CTE's column collations from the non-recursive term.
+  const outCollations = outColNames.map((_, idx) => {
+    const slot = anchorRel.layout.slots[idx];
+    return slot?.index === idx ? slot.collation : undefined;
+  });
 
   // Collect all physical base tables referenced in `recursiveStmt` (excluding `cteName`)
   const recTables = new Set<string>();
@@ -1919,6 +1939,7 @@ function compileRecursiveCte(
           const stepOut = evaluateOneRecursiveStep(
             cteName,
             outColNames,
+            outCollations,
             workingTable,
             recursiveStmt,
             baseSnapshot,
@@ -1965,6 +1986,7 @@ function compileRecursiveCte(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(outCollations[idx] ? { collation: outCollations[idx] } : {}),
   }));
 
   return {
@@ -1978,6 +2000,7 @@ function compileRecursiveCte(
 function evaluateOneRecursiveStep(
   cteName: string,
   cteColNames: readonly string[],
+  cteCollations: readonly (PgCollationInfo | undefined)[],
   workingTuples: readonly TupleValues[],
   recursiveStmt: SelectStmt,
   baseSnapshot: ReadonlyMap<string, TupleValues[]>,
@@ -2003,6 +2026,7 @@ function evaluateOneRecursiveStep(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(cteCollations[idx] ? { collation: cteCollations[idx] } : {}),
   }));
   const workingRel: CompiledRelation = {
     stream: workingInput,
@@ -2136,6 +2160,48 @@ function isUntypedConstantTarget(stmt: SelectStmt | undefined, index: number): b
     return c.sval !== undefined || c.isnull === true;
   }
   return false;
+}
+
+/** The collation Postgres resolves for two implicit inputs to one output column. */
+function commonSlotCollation(
+  a: ColumnSlot["collation"],
+  b: ColumnSlot["collation"]
+): ColumnSlot["collation"] {
+  const aDefault = !a || a.databaseDefault;
+  const bDefault = !b || b.databaseDefault;
+  if (aDefault && !bDefault) return b;
+  // Two different non-default collations are an error in Postgres; keep the one that
+  // refuses ordering, as expressions do.
+  if (!aDefault && !bDefault && a!.byteOrder && !b!.byteOrder) return b;
+  if (!a && b) return b;
+  return a;
+}
+
+/**
+ * The layout of a set operation's result: the left branch's, with each output column's
+ * collation resolved across both branches as Postgres does (a column of another collation wins
+ * over the database default, so `SELECT ''::text UNION ALL SELECT s` has s's collation).
+ */
+function setOperationLayout(left: RowLayout, right: RowLayout, colCount: number): RowLayout {
+  let changed = false;
+  const slots = left.slots.map((slot, i) => {
+    if (i >= colCount) return slot;
+    const other = right.slots[i];
+    const a = slot.collation;
+    // An explicit COLLATE in one branch decides the column (Postgres errors on two different
+    // explicit ones); otherwise implicit collations combine as in expressions.
+    const pick = slot.collationExplicit
+      ? a
+      : other?.collationExplicit
+        ? other.collation
+        : commonSlotCollation(a, other?.collation);
+    // The set operation's own output column is implicit to whatever uses it.
+    if (pick === a && !slot.collationExplicit) return slot;
+    changed = true;
+    const { collationExplicit: _explicit, collation: _collation, ...rest } = slot;
+    return pick ? { ...rest, collation: pick } : rest;
+  });
+  return changed ? new RowLayout(slots, { parent: left.parent }) : left;
 }
 
 function compileSetOperation(
@@ -2281,7 +2347,7 @@ function compileSetOperation(
 
   let resultRel: CompiledRelation = {
     stream: combinedStream,
-    layout: typedLayout,
+    layout: setOperationLayout(typedLayout, right.layout, colCount),
     outerSlotMap: left.outerSlotMap,
     outputColumns: typedOutputColumns,
   };
@@ -2362,12 +2428,21 @@ function compileValuesStmt(
       : undefined
   );
 
-  const slots: ColumnSlot[] = colNames.map((name, idx) => ({
-    tableAlias: `__select_${idx}__`,
-    name,
-    index: idx,
-    ...(columnTypes[idx] !== undefined ? { typeName: columnTypes[idx] } : {}),
-  }));
+
+  // A VALUES column has the collation its rows' expressions resolve to together.
+  const slots: ColumnSlot[] = colNames.map((name, idx) => {
+    const collation = projectedColumnCollation(
+      rowsNodes.map((row) => row[idx]).filter((n): n is Node => n !== undefined),
+      domainEvalLayout
+    );
+    return {
+      tableAlias: `__select_${idx}__`,
+      name,
+      index: idx,
+      ...(columnTypes[idx] !== undefined ? { typeName: columnTypes[idx] } : {}),
+      ...(collation ? { collation } : {}),
+    };
+  });
   for (let c = 0; c < corrKeys.length; c++) {
     slots.push({
       tableAlias: "",
@@ -2786,8 +2861,15 @@ function compileRangeFunction(
     })
   );
 
+  // A set-returning function's text result has its arguments' collation (unnest(c), string_to_table(c, ',')).
+  const resultCollation = projectedColumnCollation(fc.args ?? [], domainEvalLayout);
   const slots: ColumnSlot[] = [
-    { tableAlias: aliasName || fnName, name: outColName, index: 0 },
+    {
+      tableAlias: aliasName || fnName,
+      name: outColName,
+      index: 0,
+      ...(resultCollation ? { collation: resultCollation } : {}),
+    },
   ];
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -3192,10 +3274,23 @@ function combineStreamsWithJoin(
 
   const mergedSlots: ColumnSlot[] = [];
   for (let u = 0; u < usingCount; u++) {
+    // Postgres merges a USING column as the left input (INNER/LEFT), the right input
+    // (RIGHT) or COALESCE of both (FULL); it keeps that expression's collation.
+    const lIdx = usingResolved[u]!.leftIdx;
+    const rIdx = usingResolved[u]!.rightIdx;
+    const lCollation = left.layout.slots.find((s) => s.index === lIdx)?.collation;
+    const rCollation = right.layout.slots.find((s) => s.index === rIdx)?.collation;
+    const collation =
+      joinType === "JOIN_RIGHT"
+        ? rCollation
+        : joinType === "JOIN_FULL"
+          ? commonSlotCollation(lCollation, rCollation)
+          : lCollation;
     mergedSlots.push({
       tableAlias: "",
       name: usingResolved[u]!.name,
       index: u,
+      ...(collation ? { collation } : {}),
     });
     mergedUsingMap.set(usingResolved[u]!.name.toLowerCase(), u);
   }
@@ -4029,6 +4124,7 @@ function attachExpressionSublinks(
         },
       };
       const subCompiled = compileSelectStmt(subStmt, uncorrEnv, false);
+      noteSubLinkCollation(wrapperNode, sl, subCompiled);
       const summaryStream = summarizeSubqueryStream(
         subCompiled,
         sl.subLinkType ?? "EXPR_SUBLINK",
@@ -4117,6 +4213,7 @@ function attachExpressionSublinks(
     };
 
     const subCompiled = compileCorrelatedSelectOptimized(subStmt, subEnv);
+    noteSubLinkCollation(wrapperNode, sl, subCompiled);
     const summaryByDomainKey = summarizeSubqueryStream(
       subCompiled,
       sl.subLinkType ?? "EXPR_SUBLINK",
@@ -4445,6 +4542,7 @@ function finishPostWhereSelectPipeline(
   const hasAggregates = aggCalls.length > 0;
 
   let precomputedAggMap = new Map<string, number>();
+  let preGroupLayout: RowLayout | undefined;
   if (hasGroupBy || hasAggregates || stmt.havingClause) {
     const grouped = compileGroupByAndAggregates(
       current,
@@ -4456,6 +4554,7 @@ function finishPostWhereSelectPipeline(
     );
     current = grouped.rel;
     precomputedAggMap = grouped.aggKeyToSlot;
+    preGroupLayout = grouped.preGroupLayout;
   }
 
   const windowCalls = collectTopLevelWindowCalls([
@@ -4469,7 +4568,8 @@ function finishPostWhereSelectPipeline(
       windowCalls,
       stmt.windowClause ?? [],
       precomputedAggMap,
-      env
+      env,
+      preGroupLayout
     );
     current = windowed.rel;
     precomputedWindowMap = windowed.winKeyToSlot;
@@ -4496,7 +4596,8 @@ function finishPostWhereSelectPipeline(
       precomputedAggMap,
       precomputedWindowMap,
       combinedPrecomputedSlots,
-      current.layout
+      current.layout,
+      preGroupLayout
     );
   }
 
@@ -4516,7 +4617,7 @@ function finishPostWhereSelectPipeline(
       name: t.name,
       index: preWidth + i,
       typeName: inferProjectedColumnType(t, current.layout),
-      collation: inferProjectedColumnCollation(t, current.layout),
+      ...projectedCollationFields(t, current.layout),
     }))
   );
 
@@ -4656,6 +4757,8 @@ function finishPostWhereSelectPipeline(
     tableAlias: "",
     name: t.name,
     index: idx,
+    typeName: inferProjectedColumnType(t, current.layout),
+    ...projectedCollationFields(t, current.layout),
   }));
   if (keepCorr) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -4774,6 +4877,28 @@ function defaultEmptySublinkValue(subLinkType: string): SublinkRuntimeValue {
     default:
       return EMPTY_SCALAR_SUBLINK;
   }
+}
+
+/**
+ * A subquery's values have the collation of its output column (a plain column keeps the
+ * table's). Recorded so case mapping and text order follow it, as Postgres does: for a scalar
+ * or ARRAY subquery on the expression itself, for ANY and ALL on the stand-in for the values
+ * the left operand is compared with.
+ */
+function noteSubLinkCollation(wrapperNode: object, sl: SubLink, subRel: CompiledRelation): void {
+  const type = sl.subLinkType ?? "EXPR_SUBLINK";
+  let key: object;
+  if (type === "EXPR_SUBLINK" || type === "ARRAY_SUBLINK") key = wrapperNode;
+  else if (type === "ANY_SUBLINK" || type === "ALL_SUBLINK") key = subLinkOutputNode(sl);
+  else return;
+  // A projected relation's layout holds its output columns (plus internal correlation keys);
+  // otherwise the projection is tagged after the input columns.
+  const visible = subRel.layout.slots.filter((s) => !s.internal);
+  const output =
+    visible.length === subRel.outputColumns.length
+      ? visible[0]
+      : subRel.layout.slots.find((s) => s.tableAlias === "__select_0__");
+  if (output) recordSubLinkCollation(key, output.collation);
 }
 
 function summarizeSubqueryStream(
@@ -5287,6 +5412,7 @@ function compileGroupByAndAggregates(
   rel: CompiledRelation;
   aggKeyToSlot: Map<string, number>;
   groupOutputKeyIndices: number[];
+  preGroupLayout: RowLayout;
 } {
   // Resolve `GROUP BY` ordinals (`GROUP BY 1`) and output aliases (`GROUP BY alias`)
   const groupExprs: Node[] = rawGroupNodes.map((gn) => {
@@ -5518,7 +5644,8 @@ function compileGroupByAndAggregates(
       aggKeyToSlot,
       new Map(),
       havingMap,
-      withHavingSub.rel.layout
+      withHavingSub.rel.layout,
+      preGroupRel.layout
     );
     const havingCtx: EvalContext = {
       layout: withHavingSub.rel.layout,
@@ -5538,6 +5665,7 @@ function compileGroupByAndAggregates(
   return {
     rel: postRel,
     aggKeyToSlot,
+    preGroupLayout: preGroupRel.layout,
     groupOutputKeyIndices:
       groupCount > 0
         ? Array.from({ length: groupCount }, (_, i) => i)
@@ -5592,7 +5720,8 @@ function compileWindowFunctions(
   windowCalls: ReadonlyArray<{ fc: FuncCall; key: string }>,
   windowClauseDefs: readonly Node[],
   precomputedAggMap: ReadonlyMap<string, number>,
-  env: CompilerEnv
+  env: CompilerEnv,
+  preGroupLayout?: RowLayout
 ): {
   rel: CompiledRelation;
   winKeyToSlot: Map<string, number>;
@@ -5622,7 +5751,14 @@ function compileWindowFunctions(
       ...(winDef.startOffset ? [winDef.startOffset] : []),
       ...(winDef.endOffset ? [winDef.endOffset] : []),
     ];
-    bindAstKeysToNodeRefs(allWinExprs, precomputedAggMap, winKeyToSlot, boundNodes, curRel.layout);
+    bindAstKeysToNodeRefs(
+      allWinExprs,
+      precomputedAggMap,
+      winKeyToSlot,
+      boundNodes,
+      curRel.layout,
+      preGroupLayout
+    );
 
     const winCtx: EvalContext = {
       layout: curRel.layout,
@@ -5809,7 +5945,9 @@ function bindAstKeysToNodeRefs(
   aggMap: ReadonlyMap<string, number>,
   winMap: ReadonlyMap<string, number>,
   targetMap: Map<object, number>,
-  layout: RowLayout
+  layout: RowLayout,
+  /** The layout the grouping expressions and aggregates were computed in. */
+  preGroupLayout?: RowLayout
 ): void {
   // The kinds of expression that are grouped by (`{"FuncCall":...}` for `GROUP BY upper(s)`):
   // only a node of one of these kinds can be a grouped expression.
@@ -5823,6 +5961,11 @@ function bindAstKeysToNodeRefs(
     targetMap.set(node, slotIdx);
     const slot = layout.slots[slotIdx];
     declareStaticTypeName(node, slot?.index === slotIdx ? slot.typeName : undefined);
+  };
+  // A grouped value or an aggregate also keeps the collation of the expression it was computed from.
+  const bindGrouped = (node: object, slotIdx: number): void => {
+    bind(node, slotIdx);
+    if (preGroupLayout) deriveCollationFrom(node, preGroupLayout);
   };
 
   function walk(n: unknown): void {
@@ -5848,7 +5991,7 @@ function bindAstKeysToNodeRefs(
       }
       const aggSlot = aggMap.get(k);
       if (aggSlot !== undefined) {
-        bind(rec, aggSlot);
+        bindGrouped(rec, aggSlot);
         return;
       }
     }
@@ -5860,7 +6003,7 @@ function bindAstKeysToNodeRefs(
       if (kinds.length === 1 && groupedKinds.has(kinds[0]!)) {
         const grpSlot = aggMap.get(astStructuralKey(rec));
         if (grpSlot !== undefined) {
-          bind(rec, grpSlot);
+          bindGrouped(rec, grpSlot);
           return;
         }
       }

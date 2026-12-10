@@ -18,6 +18,8 @@ import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
 import { coerceTypedValue } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
+import { RELATION_CATALOG_VERSION } from "../pg/wire.ts";
+import { isTransientDatabaseError } from "../pg/transient-errors.ts";
 import type {
   PgOutputTransactionAssembler,
   SchemaChangeEvent,
@@ -34,6 +36,7 @@ import type {
 } from "../storage/interface.ts";
 import type {
   CommittedTransaction,
+  PgCollationInfo,
   PgSnapshot,
   QualifiedTable,
   RelationInfo,
@@ -1937,6 +1940,19 @@ export class LiveQueryManager {
     }
   }
 
+  /**
+   * The database's default collation, which case mapping and text order follow in a query that
+   * reads no table. Taken from any table already seen, else asked of Postgres. A failed lookup
+   * throws: a query built without the database's rules would keep wrong results, because no
+   * table change ever recomputes it.
+   */
+  private async databaseDefaultCollation(): Promise<PgCollationInfo | undefined> {
+    for (const rel of this.knownRelations.values()) {
+      if (rel.defaultCollation) return rel.defaultCollation;
+    }
+    return await this.snapshotProvider.getDatabaseDefaultCollation?.();
+  }
+
   private recordKnownRelation(rel: RelationInfo): void {
     this.knownRelations.set(rel.oid, rel);
     this.knownRelationsByName.set(`${rel.schema}.${rel.table}`, rel);
@@ -2281,6 +2297,10 @@ export class LiveQueryManager {
   ): Promise<LiveQueryInstance> {
     const parsed = await parseLiveSelect(sql, this.defaultSchema);
     const handle = `${LIVE_HANDLE_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`;
+    // Asked before anything is registered: if the lookup fails, the request fails and can be
+    // retried, rather than the query being built with case rules that may not be the database's.
+    const databaseDefaultCollation =
+      parsed.baseTables.length === 0 ? await this.databaseDefaultCollation() : undefined;
 
     // Pre-fetch relation metadata when `getRelationInfo` is available so:
     // 1. Tables register on `PublicationManager` (`REPLICA IDENTITY FULL`) BEFORE snapshots run, AND
@@ -2331,6 +2351,7 @@ export class LiveQueryManager {
       autoCompactThreshold: this.autoCompactThreshold,
       autoCompactKeepTail: this.autoCompactKeepTail,
       maxQueryWorkBudget: this.maxQueryWorkBudget,
+      databaseDefaultCollation,
     });
 
     const walBuf = this.createInFlightWalBuffer(
@@ -3745,7 +3766,32 @@ export class LiveQueryManager {
 
     await ensurePgParserLoaded();
 
+    // A query that reads no table follows the database's default collation. Ask for it once,
+    // before any query is restored: a failed lookup then fails the whole restore (startup
+    // retries it) instead of reaching the per-query handler below, which deletes the query.
+    let tablelessCollation: PgCollationInfo | undefined;
     for (const handle of liveHandles) {
+      const meta = this.store.getShapeMeta(handle);
+      if (meta?.definition.table !== "__live_sql__" || !meta.definition.where) continue;
+      let tableless = false;
+      try {
+        const parsed = await parseLiveSelect(
+          meta.definition.where,
+          meta.definition.schema || this.defaultSchema
+        );
+        tableless = parsed.baseTables.length === 0;
+      } catch {
+        // Handled (and the query dropped) when it is restored below.
+      }
+      if (tableless) {
+        tablelessCollation = await this.databaseDefaultCollation();
+        break;
+      }
+    }
+
+    for (const handle of liveHandles) {
+      // Restored by an earlier attempt that a database outage cut short.
+      if (this.byHandle.has(handle)) continue;
       const meta = this.store.getShapeMeta(handle);
       if (
         !meta ||
@@ -3766,7 +3812,31 @@ export class LiveQueryManager {
             ? this.ivmStore.getQueryState(handle)
             : null;
 
-        if (persistedIvm && persistedIvm.queryKey === meta.shapeKey) {
+        // Table metadata saved by an older release lacks what evaluation now relies on (such as
+        // a collation's case rules): fetch it again and rebuild the rows from a snapshot.
+        const staleFences =
+          persistedIvm?.fences.filter(
+            (f) =>
+              f.relation.catalogVersion !== undefined &&
+              f.relation.catalogVersion < RELATION_CATALOG_VERSION
+          ) ?? [];
+        for (const f of staleFences) {
+          this.knownRelationsByName.delete(`${f.relation.schema}.${f.relation.table}`);
+          const fresh = await this.snapshotProvider
+            .getRelationInfo?.(f.relation.schema, f.relation.table)
+            .catch((err: unknown) => {
+              // Postgres unreachable: fail the restore (startup retries it) rather than the query.
+              if (isTransientDatabaseError(err)) throw err;
+              return null;
+            });
+          if (fresh) this.recordKnownRelation(fresh);
+        }
+
+        if (
+          persistedIvm &&
+          persistedIvm.queryKey === meta.shapeKey &&
+          staleFences.length === 0
+        ) {
           for (const f of persistedIvm.fences) {
             this.recordKnownRelation(f.relation);
           }
@@ -3795,6 +3865,8 @@ export class LiveQueryManager {
             autoCompactThreshold: this.autoCompactThreshold,
             autoCompactKeepTail: this.autoCompactKeepTail,
             maxQueryWorkBudget: this.maxQueryWorkBudget,
+            databaseDefaultCollation:
+              parsed.baseTables.length === 0 ? tablelessCollation : undefined,
           });
 
           if (
@@ -3845,6 +3917,8 @@ export class LiveQueryManager {
           autoCompactThreshold: this.autoCompactThreshold,
           autoCompactKeepTail: this.autoCompactKeepTail,
           maxQueryWorkBudget: this.maxQueryWorkBudget,
+          databaseDefaultCollation:
+            parsed.baseTables.length === 0 ? tablelessCollation : undefined,
         });
 
         const walBuf = this.createInFlightWalBuffer(
@@ -3906,6 +3980,9 @@ export class LiveQueryManager {
       } catch (err) {
         this.pendingPublicationRels.delete(handle);
         this.pushdownsByHandle.delete(handle);
+        // Postgres was unreachable, which says nothing about the query: keep what is stored and
+        // fail the restore, which startup retries (queries restored so far are kept).
+        if (isTransientDatabaseError(err)) throw err;
         this.ivmStore.deleteQueryAll(handle);
         this.store.deleteShape(handle);
         this.onQueryError?.(

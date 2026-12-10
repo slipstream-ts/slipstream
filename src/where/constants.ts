@@ -29,6 +29,8 @@ import type {
 import { evaluateConstant, withWhereAst, type CompiledWhereFilter } from "./evaluator.ts";
 import type { WhereAst } from "./parser.ts";
 import { canonicalizeUuid, isCanonicalPgText } from "./pgtypes.ts";
+import { settleColumnTypes } from "./column-types.ts";
+import { PgNumeric } from "./numeric.ts";
 import {
   arrayElementInfo,
   isArrayNode,
@@ -69,6 +71,8 @@ interface FoldRequest extends PgCanonicalizeRequest {
 interface TargetType {
   type: SqlType;
   enumType?: PgEnumType;
+  /** For a type the evaluator compares by printed text only (inet, ranges, ...): its SQL name. */
+  sqlName?: string;
 }
 
 function requestKey(req: PgCanonicalizeRequest): string {
@@ -91,6 +95,9 @@ function sqlNameOf(type: SqlType, enumType: PgEnumType | undefined): string | nu
 }
 
 function toTarget(info: NodeInfo): TargetType | null {
+  if (info.type === "other" && info.opaqueType) {
+    return { type: "other", sqlName: info.opaqueType.sqlName };
+  }
   if (!isCanonicalTextType(info.type)) return null;
   if (info.type === "enum" && !info.enumType) return null;
   return { type: info.type, enumType: info.enumType };
@@ -139,7 +146,8 @@ function foldConstants(
   const sharedTarget = (nodes: WhereAst[]): TargetType | null => {
     const targets = nodes.map((n) => toTarget(info(n)));
     const first = targets[0] ?? null;
-    return first !== null && targets.every((t) => t !== null && t.type === first.type)
+    return first !== null &&
+      targets.every((t) => t !== null && t.type === first.type && t.sqlName === first.sqlName)
       ? first
       : null;
   };
@@ -159,7 +167,7 @@ function foldConstants(
     isArray: boolean,
     from: string | undefined
   ): WhereAst => {
-    const type = sqlNameOf(target.type, target.enumType);
+    const type = target.sqlName ?? sqlNameOf(target.type, target.enumType);
     if (type === null) return node;
     let value: unknown;
     try {
@@ -168,9 +176,16 @@ function foldConstants(
       return node;
     }
     if (value === null || value === undefined) return node; // NULL stays NULL
-    const text = serializeParamForPg(value);
+    const text = serializeParamForPg(numericsAsText(value));
     if (text === null) return node;
-    const base: PgCanonicalizeRequest = { value: text, type, isArray, ...(from ? { from } : {}) };
+    const base: PgCanonicalizeRequest = {
+      value: text,
+      type,
+      isArray,
+      ...(from ? { from } : {}),
+      // Printed as a row holds it: inet's cast to text would add the netmask.
+      ...(target.sqlName ? { output: true } : {}),
+    };
     const req: FoldRequest = {
       ...base,
       key: requestKey(base),
@@ -327,6 +342,12 @@ function foldConstants(
           list = list.map((item) => adopt(item, arrayOf, true));
           return expr === node.expr && same(list, node.list) ? node : { ...node, expr, list };
         }
+        // `addr IN ('10.0.0.1', ...)` on a type compared by its printed text.
+        const printed = toTarget(info(expr));
+        if (printed?.sqlName) {
+          list = list.map((item) => adopt(item, printed));
+          return expr === node.expr && same(list, node.list) ? node : { ...node, expr, list };
+        }
         // `'2026-1-1' IN (d1, d2)`: each item is its own comparison with the constant.
         expr = adopt(expr, sharedTarget(list.filter((item) => !isUntyped(item))));
         const inInfo = info({ ...node, expr, list });
@@ -429,6 +450,7 @@ export async function resolveWhereConstants(
   known?: WhereConstants
 ): Promise<{ filter: CompiledWhereFilter; constants: WhereConstants; unresolved: number }> {
   const colMap = columnMap(relation);
+  const astIn = settleColumnTypes(filter.ast, relation).ast;
   const answers = new Map<string, string | null>(Object.entries(known ?? {}));
   const used = new Map<string, string | null>();
   const lookup = (req: FoldRequest): string | null | undefined => {
@@ -444,7 +466,7 @@ export async function resolveWhereConstants(
   for (let round = 0; ; round++) {
     used.clear();
     const { ast, missing, unsupported } = foldConstants(
-      filter.ast,
+      astIn,
       colMap,
       relation,
       filter.params,
@@ -472,11 +494,12 @@ export async function resolveWhereConstants(
     }
     const unique = [...new Map(missing.map((req) => [req.key, req])).values()];
     const results = await canonicalize(
-      unique.map(({ value, type, from, isArray }) => ({
+      unique.map(({ value, type, from, isArray, output }) => ({
         value,
         type,
         isArray,
         ...(from ? { from } : {}),
+        ...(output ? { output } : {}),
       }))
     );
     const errors: string[] = [];
@@ -506,7 +529,7 @@ export function restoreWhereConstants(
 ): { filter: CompiledWhereFilter; unresolved: number } {
   const answers = known ?? {};
   const { ast, missing, unsupported } = foldConstants(
-    filter.ast,
+    settleColumnTypes(filter.ast, relation).ast,
     columnMap(relation),
     relation,
     filter.params,
@@ -529,4 +552,10 @@ function dependsOnCurrentTime(req: FoldRequest): boolean {
 
 function quoteForMessage(value: string): string {
   return `"${value.length > 60 ? `${value.slice(0, 60)}...` : value}"`;
+}
+
+/** A constant's value with every numeric in Postgres's text form (`1.50::money`), not as JSON. */
+function numericsAsText(value: unknown): unknown {
+  if (value instanceof PgNumeric) return value.toString();
+  return Array.isArray(value) ? value.map(numericsAsText) : value;
 }

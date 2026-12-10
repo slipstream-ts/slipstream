@@ -4,16 +4,19 @@
  */
 
 import { JSON_NULL, coerceTypedValue, parsePgArrayLiteral } from "../pg/oids.ts";
-import type { RelationColumn, RelationInfo, RowData } from "../types.ts";
+import type { PgCollationInfo, RelationColumn, RelationInfo, RowData } from "../types.ts";
+import { pgLower, pgUpper } from "./case-mapping.ts";
 import { SqlSyntaxError } from "./lexer.ts";
+import { settleColumnTypes, staleTypeModel } from "./column-types.ts";
 import { pgJsonbContains } from "./jsonb.ts";
-import { PgNumeric, asciiLower, compareCodePoints, compareFloat } from "./numeric.ts";
+import { PgNumeric, compareCodePoints, compareFloat } from "./numeric.ts";
 import {
   parseWhereClauseWithSubqueries,
   type SubquerySpec,
   type WhereAst,
 } from "./parser.ts";
 import {
+  CITEXT_FOLD,
   arithmeticDynamic,
   arithmeticTyped,
   arrayElementInfo,
@@ -38,14 +41,12 @@ import {
   dynamicNumberDomain,
   findCollationProblems,
   findTypeProblems,
-  lowerFor,
   nodeInfo,
   pgText,
   referencesColumn,
   sqlTypeOfPgType,
   readTypedColumn,
   toFloatValue,
-  upperFor,
   type PgEnumType,
   type SqlType,
 } from "./typing.ts";
@@ -168,6 +169,13 @@ function subqueryTypedPlans(
     ? subqueryKeyPlans(exprTypes, subquery?.columnTypes, subquery?.columnCasts, PG_CAST_ALIASES)
     : undefined;
   return { exprTypes, plans };
+}
+
+/** citext comparisons: a text, or each text of an array, lower-cased with `collation`'s rules. */
+function foldCitext(v: unknown, collation: PgCollationInfo | undefined): unknown {
+  if (typeof v === "string") return pgLower(v, collation);
+  if (Array.isArray(v)) return v.map((el) => foldCitext(el, collation));
+  return v;
 }
 
 /** Whether `plans` change any key: without a number domain the raw texts are compared. */
@@ -546,7 +554,15 @@ function buildWhereFilter(
       return findCollationProblems(ast, relation, (index) => resolveParam(params, index));
     },
     typeProblems(relation: RelationInfo, options?: { restored?: boolean }): string[] {
-      return findTypeProblems(ast, relation, options);
+      const problems = findTypeProblems(ast, relation, options);
+      for (const p of settleColumnTypes(ast, relation).problems) {
+        if (!problems.includes(p)) problems.push(p);
+      }
+      if (options?.restored === true && (relation.catalogVersion ?? 1) < 4) {
+        const stale = staleTypeModel(ast, relation);
+        if (stale) problems.push(stale);
+      }
+      return problems;
     },
   };
 }
@@ -575,8 +591,25 @@ function buildColumnMap(rel: RelationInfo): Map<string, RelationColumn> {
       map.set(col.name, col);
     }
     relationColumnMapCache.set(rel, map);
+    if (rel.defaultCollation) defaultCollationByColumnMap.set(map, rel.defaultCollation);
   }
   return map;
+}
+
+/** The database's default collation, for the column map of each relation that has one. */
+const defaultCollationByColumnMap = new WeakMap<Map<string, RelationColumn>, PgCollationInfo>();
+
+/**
+ * The collation lower(), upper() and ILIKE of `ast` run under: the one of its text operands
+ * (a column's), else the database default, which is what a literal or a cast to text has.
+ */
+function caseCollation(
+  ast: WhereAst,
+  colMap: Map<string, RelationColumn> | undefined
+): PgCollationInfo | undefined {
+  return (
+    nodeInfo(ast, colMap).collation ?? (colMap ? defaultCollationByColumnMap.get(colMap) : undefined)
+  );
 }
 
 function collectColumns(ast: WhereAst, out: Set<string>): void {
@@ -749,8 +782,54 @@ interface PrecompiledInList {
   allNumbersSet: Set<number> | null;
 }
 
+/**
+ * A LIKE / ILIKE pattern known before any row is seen. ILIKE compares the lower() of both
+ * sides, which depends on the collation, so its matchers are kept per collation.
+ */
+interface PrecompiledLike {
+  readonly pattern: string;
+  readonly caseInsensitive: boolean;
+  readonly matchers: Map<PgCollationInfo | undefined, LikeMatcher>;
+}
+
+function precompiledLikeMatcher(
+  like: PrecompiledLike,
+  collation: PgCollationInfo | undefined
+): LikeMatcher {
+  const key = like.caseInsensitive ? collation : undefined;
+  let matcher = like.matchers.get(key);
+  if (!matcher) {
+    matcher = likeMatcherFor(like.pattern, like.caseInsensitive, collation);
+    like.matchers.set(key, matcher);
+  }
+  return matcher;
+}
+
+/** The matcher for `pattern`; with `caseInsensitive` it matches the lower() of a text. */
+function likeMatcherFor(
+  pattern: string,
+  caseInsensitive: boolean,
+  collation: PgCollationInfo | undefined
+): LikeMatcher {
+  return compileLikeRegex(caseInsensitive ? pgLower(pattern, collation) : pattern);
+}
+
+/**
+ * LIKE, or ILIKE as Postgres runs it for every multibyte database encoding: LIKE on lower() of
+ * the text and of the pattern, under the collation's case rules.
+ */
+function likeTest(
+  matcher: LikeMatcher,
+  target: unknown,
+  caseInsensitive: boolean,
+  collation: PgCollationInfo | undefined
+): boolean {
+  const text = String(target);
+  return matcher.test(caseInsensitive ? pgLower(text, collation) : text);
+}
+
 interface PrecompiledWhereContext {
-  likeRegexByNode?: Map<WhereAst, LikeMatcher | "NULL">;
+  likeRegexByNode?: Map<WhereAst, PrecompiledLike | "NULL">;
   inListByNode?: Map<WhereAst, PrecompiledInList>;
 }
 
@@ -778,7 +857,7 @@ function precompileWhereAst(
   root: WhereAst,
   params: Record<string, unknown> | undefined
 ): PrecompiledWhereContext | null {
-  let likeRegexByNode: Map<WhereAst, LikeMatcher | "NULL"> | undefined;
+  let likeRegexByNode: Map<WhereAst, PrecompiledLike | "NULL"> | undefined;
   let inListByNode: Map<WhereAst, PrecompiledInList> | undefined;
 
   const visit = (ast: WhereAst): void => {
@@ -867,7 +946,7 @@ function precompileWhereAst(
               ast,
               pat === null || pat === undefined
                 ? "NULL"
-                : compileLikeRegex(String(pat), ast.caseInsensitive)
+                : { pattern: String(pat), caseInsensitive: ast.caseInsensitive, matchers: new Map() }
             );
           } catch {
             // Defer runtime error handling
@@ -893,7 +972,7 @@ function precompileWhereAst(
               ast,
               pat === null || pat === undefined
                 ? "NULL"
-                : compileLikeRegex(String(pat), ast.fnName === "ILIKE")
+                : { pattern: String(pat), caseInsensitive: ast.fnName === "ILIKE", matchers: new Map() }
             );
           } catch {
             // Defer runtime error handling
@@ -1344,15 +1423,16 @@ function evalExpr(
       if (target === null || target === undefined) {
         return null;
       }
-      // Under a "C" ctype, ILIKE only folds ASCII letters (lower() semantics).
-      const asciiFold =
-        ast.caseInsensitive && nodeInfo(ast, colMap).collation?.asciiCase === true;
-      const preRegex = asciiFold
-        ? undefined
-        : precompiled?.likeRegexByNode?.get(ast);
+      const collation = ast.caseInsensitive ? caseCollation(ast, colMap) : undefined;
+      const preRegex = precompiled?.likeRegexByNode?.get(ast);
       if (preRegex !== undefined) {
         if (preRegex === "NULL") return null;
-        const matched = preRegex.test(String(target));
+        const matched = likeTest(
+          precompiledLikeMatcher(preRegex, collation),
+          target,
+          ast.caseInsensitive,
+          collation
+        );
         return ast.not ? !matched : matched;
       }
       const pat = evalExpr(
@@ -1366,9 +1446,12 @@ function evalExpr(
       if (pat === null || pat === undefined) {
         return null;
       }
-      const matched = asciiFold
-        ? compileLikeRegex(asciiLower(String(pat)), false).test(asciiLower(String(target)))
-        : compileLikeRegex(String(pat), ast.caseInsensitive).test(String(target));
+      const matched = likeTest(
+        likeMatcherFor(String(pat), ast.caseInsensitive, collation),
+        target,
+        ast.caseInsensitive,
+        collation
+      );
       return ast.not ? !matched : matched;
     }
 
@@ -1413,6 +1496,10 @@ function evalExpr(
     }
 
     case "call": {
+      if (ast.fnName === CITEXT_FOLD) {
+        const v = evalExpr(ast.args[0]!, row, params, colMap, subqueryValues, precompiled);
+        return foldCitext(v, ast.caseFold);
+      }
       if (ast.fnName === "COALESCE") {
         const resultType = nodeInfo(ast, colMap).type;
         const arrayValued = isArrayNode(ast, colMap);
@@ -1431,11 +1518,7 @@ function evalExpr(
 
       if (ast.fnName === "LIKE" || ast.fnName === "ILIKE") {
         if (ast.args.length < 2) return null;
-        const preRegex =
-          ast.fnName === "ILIKE" &&
-          nodeInfo(ast, colMap).collation?.asciiCase === true
-            ? undefined
-            : precompiled?.likeRegexByNode?.get(ast);
+        const preRegex = precompiled?.likeRegexByNode?.get(ast);
         if (preRegex !== undefined) {
           const target = evalExpr(
             ast.args[0]!,
@@ -1448,7 +1531,9 @@ function evalExpr(
           if (target === null || target === undefined || preRegex === "NULL") {
             return null;
           }
-          return preRegex.test(String(target));
+          const ilike = ast.fnName === "ILIKE";
+          const collation = ilike ? caseCollation(ast, colMap) : undefined;
+          return likeTest(precompiledLikeMatcher(preRegex, collation), target, ilike, collation);
         }
       }
 
@@ -1522,19 +1607,14 @@ function evalExpr(
           ) {
             return null;
           }
-          if (
-            ast.fnName === "ILIKE" &&
-            nodeInfo(ast, colMap).collation?.asciiCase === true
-          ) {
-            return compileLikeRegex(asciiLower(String(args[1])), false).test(
-              asciiLower(String(args[0]))
-            );
-          }
-          const regex = compileLikeRegex(
-            String(args[1]),
-            ast.fnName === "ILIKE"
+          const ilike = ast.fnName === "ILIKE";
+          const collation = ilike ? caseCollation(ast, colMap) : undefined;
+          return likeTest(
+            likeMatcherFor(String(args[1]), ilike, collation),
+            args[0],
+            ilike,
+            collation
           );
-          return regex.test(String(args[0]));
         }
         case "NULLIF": {
           if (args.length < 2) return null;
@@ -1560,11 +1640,11 @@ function evalExpr(
         case "LOWER":
           return args[0] === null || args[0] === undefined
             ? null
-            : lowerFor(String(args[0]), nodeInfo(ast, colMap).collation);
+            : pgLower(String(args[0]), caseCollation(ast, colMap));
         case "UPPER":
           return args[0] === null || args[0] === undefined
             ? null
-            : upperFor(String(args[0]), nodeInfo(ast, colMap).collation);
+            : pgUpper(String(args[0]), caseCollation(ast, colMap));
         case "LENGTH":
         case "CHAR_LENGTH":
         case "CHARACTER_LENGTH":
@@ -2191,19 +2271,6 @@ let likeMatcherCacheChars = 0;
 /** Total pattern length the cache may hold; a few huge patterns must not pin memory. */
 const LIKE_CACHE_MAX_CHARS = 262_144;
 
-/**
- * Case-folds one code point the way Postgres ILIKE does for the cases the tests
- * pin down: simple one-to-one case mapping only. Full Unicode case folding
- * (ſ ~ s, K (Kelvin) ~ k) is not applied, and astral code points compare as-is.
- */
-function foldLikeChar(ch: string): string {
-  if (ch.length !== 1) return ch;
-  const upper = ch.toUpperCase();
-  if (upper.length !== 1) return ch;
-  if (ch.charCodeAt(0) >= 128 && upper.charCodeAt(0) < 128) return ch;
-  return upper;
-}
-
 function buildLikeSegment(tokens: LikeToken[]): LikeSegment {
   const m = tokens.length;
   if (!tokens.includes(LIKE_ANY_ONE)) {
@@ -2248,7 +2315,7 @@ function buildLikeSegment(tokens: LikeToken[]): LikeSegment {
 }
 
 /** Splits a LIKE pattern on its unescaped `%` into segments of literals and `_`. */
-function compileLikeSegments(pattern: string, caseInsensitive: boolean): LikeSegment[] {
+function compileLikeSegments(pattern: string): LikeSegment[] {
   // `Array.from` splits by code point, so a surrogate pair (e.g. an emoji) is one
   // character, as it is to Postgres. A lone surrogate stays a character of its own.
   const chars = Array.from(pattern);
@@ -2266,11 +2333,11 @@ function compileLikeSegments(pattern: string, caseInsensitive: boolean): LikeSeg
     const current = segments[segments.length - 1]!;
     if (ch === "\\" && i + 1 < chars.length) {
       i++;
-      current.push(caseInsensitive ? foldLikeChar(chars[i]!) : chars[i]!);
+      current.push(chars[i]!);
     } else if (ch === "_") {
       current.push(LIKE_ANY_ONE);
     } else {
-      current.push(caseInsensitive ? foldLikeChar(ch) : ch);
+      current.push(ch);
     }
   }
   return segments.map(buildLikeSegment);
@@ -2341,15 +2408,8 @@ function findLikeSegment(s: string[], seg: LikeSegment, from: number, limit: num
   return -1;
 }
 
-function matchLikeSegments(
-  input: string,
-  segments: LikeSegment[],
-  caseInsensitive: boolean
-): boolean {
+function matchLikeSegments(input: string, segments: LikeSegment[]): boolean {
   const s = Array.from(input);
-  if (caseInsensitive) {
-    for (let i = 0; i < s.length; i++) s[i] = foldLikeChar(s[i]!);
-  }
   const first = segments[0]!.tokens;
   if (segments.length === 1) {
     // No `%`: the whole input has to match element by element.
@@ -2377,25 +2437,26 @@ function matchLikeSegments(
  * SQL LIKE / ILIKE matcher without regular expressions and without backtracking.
  * Time is linear in the input for patterns whose segments have no `_`, and
  * O(input x segment / 32) for segments that do; memory is linear in the pattern.
- * Matches by code point (`_` is one emoji, not half of one) and ILIKE uses simple case
- * mapping only, like Postgres.
+ * Matches by code point (`_` is one emoji, not half of one). ILIKE matches the lower() of
+ * both sides, as Postgres does; `collation` decides the case rules (default: a libc locale,
+ * one character to one, see `src/where/case-mapping.ts`).
  */
 export function matchSqlLike(
   input: string,
   pattern: string,
-  caseInsensitive: boolean
+  caseInsensitive: boolean,
+  collation?: PgCollationInfo
 ): boolean {
-  return compileLikeRegex(pattern, caseInsensitive).test(input);
+  return likeTest(likeMatcherFor(pattern, caseInsensitive, collation), input, caseInsensitive, collation);
 }
 
-function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatcher {
-  const cacheKey = `${caseInsensitive ? "i" : "s"}:${pattern}`;
-  const cached = likeMatcherCache.get(cacheKey);
+function compileLikeRegex(pattern: string): LikeMatcher {
+  const cached = likeMatcherCache.get(pattern);
   if (cached) return cached;
 
-  const segments = compileLikeSegments(pattern, caseInsensitive);
+  const segments = compileLikeSegments(pattern);
   const matcher: LikeMatcher = {
-    test: (input: string) => matchLikeSegments(input, segments, caseInsensitive),
+    test: (input: string) => matchLikeSegments(input, segments),
   };
   if (
     likeMatcherCache.size >= 1024 ||
@@ -2405,7 +2466,7 @@ function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatche
     likeMatcherCacheChars = 0;
   }
   if (pattern.length <= LIKE_CACHE_MAX_CHARS) {
-    likeMatcherCache.set(cacheKey, matcher);
+    likeMatcherCache.set(pattern, matcher);
     likeMatcherCacheChars += pattern.length;
   }
   return matcher;

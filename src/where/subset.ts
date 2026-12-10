@@ -19,6 +19,7 @@ import {
   sqlCompareValues,
 } from "./evaluator.ts";
 import { SqlSyntaxError, tokenizeWhereClause } from "./lexer.ts";
+import { evalTypeName } from "./typing.ts";
 
 function quoteIdent(ident: string): string {
   return `"${ident.replace(/"/g, '""')}"`;
@@ -433,7 +434,7 @@ export function evaluateSubsetInMemory(
         if (raw === null || raw === undefined) return undefined;
         const meta = colMap.get(item.column);
         return meta
-          ? coerceTypedValue(raw, meta.typeName, meta.dimensions ?? 0)
+          ? coerceTypedValue(raw, evalTypeName(meta), meta.dimensions ?? 0)
           : raw;
       });
       return { row, keys, origIdx };

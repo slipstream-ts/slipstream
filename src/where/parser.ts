@@ -155,6 +155,8 @@ export type WhereAst =
       kind: "call";
       fnName: string;
       args: WhereAst[];
+      /** Never produced by the parser: the case rules of a `CITEXT_FOLD` (column-types.ts). */
+      caseFold?: import("../types.ts").PgCollationInfo;
     };
 
 const MAX_PARSE_DEPTH = 64;

@@ -19,8 +19,6 @@ import {
   NUMERIC_MAX_INPUT_EXPONENT,
   NUMERIC_MAX_TOTAL_INPUT_EXPONENT,
   PgNumeric,
-  asciiLower,
-  asciiUpper,
   compareCodePoints,
   compareFloat,
   floatTextParts,
@@ -94,6 +92,12 @@ export interface NodeInfo {
    * parameter next to it is read as (`rs = '{0.1}'` compares two real[] values).
    */
   readonly arrayElem?: SqlType;
+  /**
+   * A value of a type the evaluator has no model for, but whose values are equal exactly when
+   * Postgres prints them the same way (inet, macaddr, ranges, ...): its SQL name, so that a
+   * constant compared with it can be put in that printed form.
+   */
+  readonly opaqueType?: { readonly name: string; readonly sqlName: string };
   /** The enum type of those array operands' elements, when `arrayElem` is `enum`. */
   readonly arrayElemEnum?: PgEnumType;
 }
@@ -101,7 +105,16 @@ export interface NodeInfo {
 export type ColumnMap = Map<string, RelationColumn>;
 
 const INT_TYPES = new Set(["int2", "int4", "int8", "oid", "integer", "int", "smallint", "bigint"]);
-const TEXT_TYPES = new Set(["text", "varchar", "bpchar", "name", "char", "character varying"]);
+// citext values are text; comparing two of them ignores case (see citextSemantics).
+const TEXT_TYPES = new Set(["text", "varchar", "bpchar", "name", "char", "character varying", "citext"]);
+
+/**
+ * The type name a column is evaluated as: a domain's base type when the catalog resolved it
+ * (`RelationColumn.baseTypeName`), else the column's own type.
+ */
+export function evalTypeName(meta: RelationColumn): string {
+  return meta.baseTypeName ?? meta.typeName;
+}
 
 /** Maps a Postgres type name (column type or cast target) to its evaluation family. */
 export function sqlTypeOfPgType(typeName: string, dims = 0): SqlType {
@@ -170,12 +183,67 @@ export function enumTypeOfColumn(meta: RelationColumn): PgEnumType | undefined {
   return t;
 }
 
+/**
+ * Types the evaluator has no model for, where two values are equal exactly when Postgres
+ * prints them the same way (on connections with the same settings). A filter may compare such
+ * a column with a constant for (in)equality once Postgres has put the constant in that form.
+ * Not numrange (1.0 and 1.00 are equal bounds) or cube (`(1,2)` equals `(1,2,0)`).
+ */
+export const PRINTED_EQUALITY_TYPES: ReadonlySet<string> = new Set([
+  "inet",
+  "cidr",
+  "macaddr",
+  "macaddr8",
+  "pg_lsn",
+  "money",
+  "bit",
+  "varbit",
+  "ltree",
+  "hstore",
+  "int4range",
+  "int8range",
+  "daterange",
+  "tsrange",
+  "tstzrange",
+  "int4multirange",
+  "int8multirange",
+  "datemultirange",
+  "tsmultirange",
+  "tstzmultirange",
+]);
+
+/**
+ * Types whose casts truncate to a length (`'1010'::bit(2)`): the parser does not keep the
+ * length, so a cast to them is left unmodelled (refused) rather than read at the wrong length.
+ */
+const LENGTH_TYPES = new Set(["bit", "varbit"]);
+
+/** Internal function name of the citext comparison rewrite (`CITEXT_FOLD(x)` = lower(x)). */
+export const CITEXT_FOLD = "\u0000CITEXT_FOLD";
+
 /** Type of a scalar value of a column's (element) type. */
 function columnValueInfo(meta: RelationColumn): NodeInfo {
   const enumType = enumTypeOfColumn(meta);
   if (enumType) return { type: "enum", enumType };
-  const type = sqlTypeOfPgType(meta.typeName);
+  const typeName = evalTypeName(meta);
+  const type = sqlTypeOfPgType(typeName);
+  if (type === "other" && PRINTED_EQUALITY_TYPES.has(typeName) && !meta.baseTypeName) {
+    const sqlName =
+      meta.isBuiltinType === false && meta.typeSchema
+        ? `${quoteSqlIdent(meta.typeSchema)}.${quoteSqlIdent(typeName)}`
+        : // `'1010'::bit` is bit(1), but a constant next to a bit(4) column keeps all its bits.
+          typeName === "bit"
+          ? "varbit"
+          : typeName;
+    return { type, opaqueType: { name: typeName, sqlName } };
+  }
   return type === "text" ? { type, collation: meta.collation } : { type };
+}
+
+/** The unqualified, unquoted type name of a cast target as written (`public.hstore` -> hstore). */
+export function castTypeBaseName(targetType: string): string {
+  const last = targetType.split(".").pop() ?? targetType;
+  return last.replace(/^"|"$/g, "").toLowerCase();
 }
 
 /**
@@ -214,6 +282,15 @@ function resolveEnumCast(
 /** Type a `::name` cast produces. An enum is recognized by a column of the relation having it. */
 function castTargetInfo(targetType: string, colMap: ColumnMap | undefined): NodeInfo {
   const type = sqlTypeOfPgType(targetType);
+  if (
+    type === "other" &&
+    PRINTED_EQUALITY_TYPES.has(castTypeBaseName(targetType)) &&
+    !LENGTH_TYPES.has(castTypeBaseName(targetType))
+  ) {
+    // The name is one of the list's, so it is safe to put in SQL as it is.
+    const name = castTypeBaseName(targetType);
+    return { type, opaqueType: { name, sqlName: name } };
+  }
   if (type !== "other" || !colMap) return { type };
   const column = resolveEnumCast(targetType, colMap)?.column;
   return column ? { type: "enum", enumType: enumTypeOfColumn(column) } : { type };
@@ -484,10 +561,27 @@ function nodeInfoSlow(node: WhereAst, key: object, colMap: ColumnMap | undefined
   return info;
 }
 
+/**
+ * The collation an expression over operands of these infos has: a column's, where a column of
+ * another collation wins over one of the database default (as in Postgres, `c || s` has c's).
+ */
+function commonCollation(infos: readonly NodeInfo[]): PgCollationInfo | undefined {
+  let found: PgCollationInfo | undefined;
+  for (const info of infos) {
+    // A condition's collation is the one it compared in; its boolean result has none.
+    if (info.type === "bool") continue;
+    const c = info.collation;
+    if (!c) continue;
+    if (!c.databaseDefault) return c;
+    found ??= c;
+  }
+  return found;
+}
+
 /** Info of a node that compares its operands (of infos `a`, `b`, ...) in `type`. */
 function comparisonInfo(type: SqlType, ...operands: NodeInfo[]): NodeInfo {
   const domain = comparisonDomain(type);
-  const collation = operands.find((o) => o.collation)?.collation;
+  const collation = commonCollation(operands);
   const enumType = domain === "enum" ? operands.find((o) => o.enumType)?.enumType : undefined;
   return { type: "bool", domain, collation, ...(enumType ? { enumType } : {}) };
 }
@@ -549,7 +643,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           return comparisonInfo(commonType(l.type, r.type), l, r);
         case "||": {
           if (isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap)) return OTHER;
-          return { type: "text", collation: l.collation ?? r.collation };
+          return { type: "text", collation: commonCollation([l, r]) };
         }
         default:
           return { type: arithmeticType(node.op, l.type, r.type) };
@@ -565,15 +659,14 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "in": {
       const e = nodeInfo(node.expr, colMap);
       let t = e.type;
-      let collation = e.collation;
       const items = node.list.map((item) => nodeInfo(item, colMap));
+      const collation = commonCollation([e, ...items]);
       // Postgres compares column-free items as one `= ANY(array)` in their common type, but
       // only when there are at least two of them; otherwise every item gets its own `=`.
       const constant = node.list.map((item) => !referencesColumn(item));
       const grouped = constant.filter(Boolean).length > 1;
       node.list.forEach((_item, idx) => {
         if (constant[idx]) t = grouped ? unionType(t, items[idx]!.type) : commonType(t, items[idx]!.type);
-        collation ??= items[idx]!.collation;
       });
       const constDomain = comparisonDomain(t);
       const itemDomains = node.list.map((_item, idx) =>
@@ -601,7 +694,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "like": {
       const e = nodeInfo(node.expr, colMap);
       const p = nodeInfo(node.pattern, colMap);
-      return { type: "bool", domain: "text", collation: e.collation ?? p.collation };
+      return { type: "bool", domain: "text", collation: commonCollation([e, p]) };
     }
     case "in_subquery":
       return BOOL;
@@ -610,8 +703,13 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       return OTHER;
     case "call": {
       const args = node.args.map((a) => nodeInfo(a, colMap));
-      const firstCollation = args.find((a) => a.collation)?.collation;
+      const firstCollation = commonCollation(args);
       switch (node.fnName) {
+        case CITEXT_FOLD: {
+          // Lower-cased citext: the same type and collation as its argument.
+          const a = args[0] ?? UNKNOWN;
+          return a.collation ? { type: a.type, collation: a.collation } : { type: a.type };
+        }
         case "COALESCE":
         case "GREATEST":
         case "LEAST": {
@@ -781,7 +879,7 @@ export function referencesColumn(node: WhereAst): boolean {
   }
 }
 
-const ARRAY_PASSTHROUGH_FNS = new Set(["COALESCE", "NULLIF", "GREATEST", "LEAST"]);
+const ARRAY_PASSTHROUGH_FNS = new Set(["COALESCE", "NULLIF", "GREATEST", "LEAST", CITEXT_FOLD]);
 
 export function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
   if (node.kind === "array") return true;
@@ -808,7 +906,10 @@ const JSON_TYPE_NAMES = new Set(["json", "jsonb"]);
 export function isJsonNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
   switch (node.kind) {
     case "column":
-      return JSON_TYPE_NAMES.has(colMap?.get(node.name)?.typeName ?? "");
+      {
+        const meta = colMap?.get(node.name);
+        return JSON_TYPE_NAMES.has(meta ? evalTypeName(meta) : "");
+      }
     case "cast":
       return JSON_TYPE_NAMES.has(node.targetType);
     case "array":
@@ -930,21 +1031,22 @@ export function readTypedColumn(
   coerce: (raw: unknown, typeName: string, dims: number) => unknown
 ): unknown {
   const dims = meta.dimensions ?? 0;
-  if (meta.typeName === "numeric") {
+  const typeName = evalTypeName(meta);
+  if (typeName === "numeric") {
     if (dims > 0) return mapArray(coerce(raw, "text", dims), toNumericLoose);
     return toNumericLoose(raw);
   }
-  if (meta.typeName === "float4") {
+  if (typeName === "float4") {
     if (dims > 0) return mapArray(coerce(raw, "text", dims), (el) => readReal(el, coerce));
     return readReal(raw, coerce);
   }
-  if (meta.typeName === "json" || meta.typeName === "jsonb") {
+  if (typeName === "json" || typeName === "jsonb") {
     // Kept as the text Postgres printed: `j::text` must give exactly that. jsonb equality and
     // containment decode it (jsonb.ts).
     if (dims > 0) return coerce(raw, "text", dims);
     return typeof raw === "string" ? raw : JSON.stringify(raw);
   }
-  return coerce(raw, meta.typeName, dims);
+  return coerce(raw, typeName, dims);
 }
 
 /**
@@ -1453,17 +1555,6 @@ export function dynamicNumberDomain(a: unknown, b: unknown): SqlType | undefined
 }
 
 // ---------------------------------------------------------------------------------------------
-// Text case mapping
-
-export function lowerFor(s: string, collation: PgCollationInfo | undefined): string {
-  return collation?.asciiCase ? asciiLower(s) : s.toLowerCase();
-}
-
-export function upperFor(s: string, collation: PgCollationInfo | undefined): string {
-  return collation?.asciiCase ? asciiUpper(s) : s.toUpperCase();
-}
-
-// ---------------------------------------------------------------------------------------------
 // Collation checks
 
 /**
@@ -1504,6 +1595,24 @@ export function findCollationProblems(
         nodeInfo(left.elements[i]!, colMap).collation ?? nodeInfo(right.elements[i]!, colMap).collation;
       checkCollation(collation, what, ordering);
     });
+  };
+
+  /**
+   * Text arrays compare element by element in the comparison's collation (`arr > ARRAY['u2']`,
+   * `arr @> ARRAY['U2']`), the same as text does: ordering needs a code-point collation and any
+   * comparison a deterministic one.
+   */
+  const checkArrays = (parts: readonly WhereAst[], what: string, ordering: boolean) => {
+    let text = false;
+    let collation: PgCollationInfo | undefined;
+    for (const p of parts) {
+      if (!isArrayNode(p, colMap)) continue;
+      const elem = arrayElementInfo(p, colMap);
+      if (elem.type !== "text") continue;
+      text = true;
+      collation ??= elem.collation;
+    }
+    if (text) checkCollation(collation, what, ordering);
   };
 
   const checkCollation = (collation: PgCollationInfo | undefined, what: string, ordering: boolean) => {
@@ -1669,12 +1778,16 @@ export function findCollationProblems(
         }
         if (node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") {
           check(node, `"${node.op}"`, true);
+          checkArrays([node.left, node.right], `"${node.op}"`, true);
           checkRows(node.left, node.right, `"${node.op}"`, true);
           checkJsonOrdering(`"${node.op}"`, node.left, node.right);
           checkRowJsonOrdering(`"${node.op}"`, node.left, node.right);
         } else if (node.op === "=" || node.op === "!=") {
           check(node, `"${node.op}"`, false);
+          checkArrays([node.left, node.right], `"${node.op}"`, false);
           checkRows(node.left, node.right, `"${node.op}"`, false);
+        } else if (node.op === "@>" || node.op === "<@" || node.op === "&&") {
+          checkArrays([node.left, node.right], `"${node.op}"`, false);
         }
         visit(node.left);
         visit(node.right);
@@ -1687,6 +1800,10 @@ export function findCollationProblems(
         checkRowNumbers(node.expr, node.high);
         check(node, "BETWEEN", true);
         check(node, "BETWEEN", true, nodeInfo(node, colMap).domainHigh);
+        checkArrays([node.expr, node.low, node.high], "BETWEEN", true);
+        // (t, i) BETWEEN (u, 1) AND (v, 2) orders each text field pair.
+        checkRows(node.expr, node.low, "BETWEEN", true);
+        checkRows(node.expr, node.high, "BETWEEN", true);
         checkJsonOrdering("BETWEEN", node.expr, node.low, node.high);
         checkRowJsonOrdering("BETWEEN", node.expr, node.low);
         checkRowJsonOrdering("BETWEEN", node.expr, node.high);
@@ -1711,6 +1828,7 @@ export function findCollationProblems(
           checkNumber(d, node.expr, node.list[i]!);
         });
         for (const d of new Set(nodeInfo(node, colMap).itemDomains ?? [])) check(node, "IN", false, d);
+        checkArrays([node.expr, ...node.list], "IN", false);
         checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.expr, ...node.list);
         for (const item of node.list) {
           checkRows(node.expr, item, "IN", false);
@@ -1724,6 +1842,7 @@ export function findCollationProblems(
         checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.left, node.right);
         checkRowNumbers(node.left, node.right);
         check(node, "IS DISTINCT FROM", false);
+        checkArrays([node.left, node.right], "IS DISTINCT FROM", false);
         checkRows(node.left, node.right, "IS DISTINCT FROM", false);
         visit(node.left);
         visit(node.right);
@@ -1736,6 +1855,7 @@ export function findCollationProblems(
       case "call":
         if (node.fnName === "GREATEST" || node.fnName === "LEAST") {
           check(node, `${node.fnName.toLowerCase()}()`, true);
+          checkArrays(node.args, `${node.fnName.toLowerCase()}()`, true);
           checkJsonOrdering(`${node.fnName.toLowerCase()}()`, ...node.args);
         } else if (node.fnName === "NULLIF" || node.fnName === "LIKE" || node.fnName === "ILIKE") {
           check(node, `${node.fnName.toLowerCase()}()`, false);
@@ -1772,10 +1892,19 @@ export function findCollationProblems(
       case "is":
         visit(node.expr);
         return;
-      case "in_subquery":
+      case "in_subquery": {
         // The tested side is a column or a tuple of columns (the shape refuses anything else).
+        // Each is compared with the subquery's column for equality: a case-insensitive
+        // collation would match rows the evaluator's exact comparison doesn't.
+        const tested = node.expr.kind === "row_tuple" ? node.expr.elements : [node.expr];
+        for (const el of tested) {
+          const info = nodeInfo(el, colMap);
+          if (info.type === "text") checkCollation(info.collation, "IN (SELECT ...)", false);
+          else if (isArrayNode(el, colMap)) checkArrays([el], "IN (SELECT ...)", false);
+        }
         visit(node.expr);
         return;
+      }
       case "row_tuple":
       case "array":
         for (const el of node.elements) visit(el);
@@ -2126,7 +2255,101 @@ export function findTypeProblems(
   };
   visit(ast);
   for (const conflict of findParamTypeConflicts(ast, colMap)) report(conflict);
+  if (options.restored === true && (relation.catalogVersion ?? 1) < 3) {
+    const stale = staleCaseMapping(ast, relation, colMap);
+    if (stale) report(stale);
+  }
   return problems;
+}
+
+/**
+ * Relation metadata stored before catalog version 3 does not say whether a non-"C" collation
+ * maps case one character to one (libc) or with full Unicode rules (ICU), so a restored shape
+ * whose clause uses lower(), upper() or ILIKE under such a collation can't be evaluated from
+ * it. At server startup the shape manager reads the table's metadata again and keeps the shape
+ * when its results can't have changed (see case-upgrade.ts); otherwise it is dropped (clients
+ * fetch it again, and the new shape records the rules).
+ */
+function staleCaseMapping(
+  ast: WhereAst,
+  relation: RelationInfo,
+  colMap: ColumnMap
+): string | undefined {
+  const holdsCondition = (node: WhereAst): boolean => {
+    if (nodeInfo(node, colMap).type === "bool") return true;
+    for (const value of Object.values(node)) {
+      for (const item of Array.isArray(value) ? value : [value]) {
+        if (item && typeof item === "object" && "kind" in item && holdsCondition(item as WhereAst)) return true;
+      }
+    }
+    return false;
+  };
+  const unknownRules = (node: WhereAst, operands: WhereAst[]) => {
+    // The old evaluator also let a condition's collation reach the text around it
+    // (concat(c = 'x', s) took c's), so which rules it used can't be read from the new
+    // propagation: let the startup check decide (case-upgrade.ts considers both).
+    if (operands.some(holdsCondition)) return true;
+    const own = nodeInfo(node, colMap).collation;
+    // The old evaluator mapped text without a collation of its own (a cast, a literal) by
+    // JavaScript's full rules; it now follows the database default, whatever that is.
+    if (!own) return true;
+    return own.caseRules === undefined && !own.asciiCase;
+  };
+  let found: string | undefined;
+  const visit = (node: WhereAst): void => {
+    if (found) return;
+    switch (node.kind) {
+      case "call":
+        if (
+          (node.fnName === "LOWER" || node.fnName === "UPPER" || node.fnName === "ILIKE") &&
+          unknownRules(node, node.args)
+        ) {
+          found = node.fnName.toLowerCase();
+          return;
+        }
+        for (const arg of node.args) visit(arg);
+        return;
+      case "like":
+        if (node.caseInsensitive && unknownRules(node, [node.expr, node.pattern])) {
+          found = "ILIKE";
+          return;
+        }
+        visit(node.expr);
+        visit(node.pattern);
+        return;
+      case "row_tuple":
+      case "array":
+        for (const el of node.elements) visit(el);
+        return;
+      case "unary":
+      case "is":
+      case "cast":
+      case "in_subquery":
+        visit(node.expr);
+        return;
+      case "binary":
+      case "is_distinct":
+      case "quantified":
+        visit(node.left);
+        visit(node.right);
+        return;
+      case "between":
+        visit(node.expr);
+        visit(node.low);
+        visit(node.high);
+        return;
+      case "in":
+        visit(node.expr);
+        for (const item of node.list) visit(item);
+        return;
+      default:
+        return;
+    }
+  };
+  visit(ast);
+  return found
+    ? `its where clause uses ${found} and was stored before the collation's case rules were recorded`
+    : undefined;
 }
 
 const TEXT_ARGUMENT_FNS = new Set([

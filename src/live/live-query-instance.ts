@@ -42,6 +42,7 @@ import {
   type ChangeMessage,
   type CommittedTransaction,
   type ControlMessage,
+  type PgCollationInfo,
   type PgSnapshot,
   type QualifiedTable,
   type RelationInfo,
@@ -399,6 +400,8 @@ export class LiveQueryInstance {
   public readonly baseTables: readonly QualifiedTable[];
   public readonly chunkBytesThreshold?: number;
   public readonly maxQueryWorkBudget?: number;
+  /** The database's default collation, for a query that reads no table. */
+  private readonly databaseDefaultCollation?: PgCollationInfo;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private nextAutoCompactAt = 0;
@@ -455,6 +458,7 @@ export class LiveQueryInstance {
     autoCompactThreshold?: number;
     autoCompactKeepTail?: number;
     maxQueryWorkBudget?: number;
+    databaseDefaultCollation?: PgCollationInfo;
   }) {
     this.handle = options.handle;
     this.queryKey = options.queryKey;
@@ -482,6 +486,7 @@ export class LiveQueryInstance {
     );
     this.nextAutoCompactAt = this.autoCompactThreshold;
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
+    this.databaseDefaultCollation = options.databaseDefaultCollation;
   }
 
   public isInitialized(): boolean {
@@ -2153,6 +2158,9 @@ export class LiveQueryInstance {
       getRelation(schema: string, table: string): RelationInfo | undefined {
         return relMap.get(`${schema}.${table}`);
       },
+      ...(this.databaseDefaultCollation
+        ? { databaseDefaultCollation: this.databaseDefaultCollation }
+        : {}),
     };
   }
 

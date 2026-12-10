@@ -12,6 +12,7 @@ import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import type {
   PgCanonicalizeRequest,
   PgCanonicalizeResult,
+  PgCollationInfo,
   PgSnapshot,
   RelationInfo,
   RowData,
@@ -419,6 +420,11 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
       schema,
       table,
     });
+  }
+
+  /** One tiny cached query: not worth a worker round trip. */
+  getDatabaseDefaultCollation(): Promise<PgCollationInfo | undefined> {
+    return this.fallback.getDatabaseDefaultCollation();
   }
 
   /** A few tiny queries per shape creation: not worth a worker round trip. */

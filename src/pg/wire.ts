@@ -43,12 +43,33 @@ import {
   resolvePgTypeOid,
 } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
+import { caseLanguageOf } from "../where/case-mapping.ts";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
 /** Bumped when `fetchRelationMetadata` starts returning something restored shapes rely on. */
-export const RELATION_CATALOG_VERSION = 2;
+export const RELATION_CATALOG_VERSION = 4;
+
+/** The base type of a domain column, from the catalog query's `domain_base` JSON. */
+function parseDomainBase(
+  json: string
+): { name: string; typtype: string; category: string; namespace: number } | undefined {
+  try {
+    const v: unknown = JSON.parse(json);
+    if (!v || typeof v !== "object") return undefined;
+    const o = v as Record<string, unknown>;
+    if (typeof o.name !== "string" || typeof o.typtype !== "string") return undefined;
+    return {
+      name: o.name,
+      typtype: o.typtype,
+      category: typeof o.category === "string" ? o.category : "",
+      namespace: Number(o.namespace ?? 0),
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 export const PG_DISPLAY_SETTINGS = [
   // Not a display setting, but it must hold on every connection that receives
@@ -2126,7 +2147,22 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
           WHERE tn.oid = COALESCE(et.typnamespace, t.typnamespace)) AS type_schema,
         pg_catalog.pg_type_is_visible(COALESCE(et.oid, t.oid)) AS type_visible,
         (SELECT to_jsonb(array_agg(e.enumlabel ORDER BY e.enumsortorder)) FROM pg_enum e
-          WHERE e.enumtypid = COALESCE(et.oid, t.oid)) AS enum_labels
+          WHERE e.enumtypid = COALESCE(et.oid, t.oid)) AS enum_labels,
+        CASE WHEN COALESCE(et.typtype, t.typtype) = 'd' THEN (
+          SELECT to_jsonb(b) FROM (
+            WITH RECURSIVE d(oid, typtype, base, depth) AS (
+              SELECT dt.oid, dt.typtype, dt.typbasetype, 0 FROM pg_type dt
+                WHERE dt.oid = COALESCE(et.oid, t.oid)
+              UNION ALL
+              SELECT p.oid, p.typtype, p.typbasetype, d.depth + 1 FROM d
+                JOIN pg_type p ON p.oid = d.base
+                WHERE d.typtype = 'd' AND d.depth < 64
+            )
+            SELECT p.typname AS name, p.typtype AS typtype, p.typcategory AS category,
+              p.typnamespace::int8 AS namespace
+            FROM d JOIN pg_type p ON p.oid = d.oid WHERE d.typtype <> 'd' LIMIT 1
+          ) b
+        ) END AS domain_base
       FROM pg_attribute a
       JOIN pg_type t ON t.oid = a.atttypid
       LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
@@ -2142,9 +2178,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     `;
     const colRes = await client.query(colSql);
     const colRows = colRes[0]?.rows ?? [];
-    const defaultCollation = colRows.some((r) => r.coll_json)
-      ? await this.fetchDefaultCollation(client)
-      : undefined;
+    // Also for a table without text columns: a cast to text, or a literal, has the database's
+    // default collation, and lower()/upper()/ILIKE on it follow its case rules. Cached.
+    const defaultCollation = await this.fetchDefaultCollation(client);
 
     let fallbackPkIndex = 0;
     const columns: RelationColumn[] = colRows.map((r) => {
@@ -2194,6 +2230,18 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       if (!isBuiltinType && (r.type_visible === "f" || r.type_visible === "false")) {
         col.typeVisible = false;
       }
+      // A domain is evaluated as its base type when that is one the evaluator models
+      // (a built-in scalar type, or citext). Other domains stay opaque.
+      const domainBase = r.domain_base ? parseDomainBase(r.domain_base) : undefined;
+      if (domainBase) {
+        const modelled =
+          domainBase.typtype === "b" &&
+          domainBase.category !== "A" &&
+          (domainBase.namespace === 11 || domainBase.name === "citext");
+        if (modelled) col.baseTypeName = domainBase.name;
+        if (dims === 0 && domainBase.typtype === "c") col.isComposite = true;
+      }
+      if (dims === 0 && r.typtype === "c") col.isComposite = true;
       if (r.enum_labels) {
         try {
           const labels: unknown = JSON.parse(r.enum_labels);
@@ -2306,7 +2354,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       for (const req of requests) {
         const dims = req.isArray ? "[]" : "";
         const source = req.from ? `($1::${req.from}${dims})` : "$1";
-        const sql = `SELECT ${source}::${req.type}${dims}::text AS canonical`;
+        const sql = req.output
+          ? `SELECT ${source}::${req.type}${dims} AS canonical`
+          : `SELECT ${source}::${req.type}${dims}::text AS canonical`;
         try {
           const res = await client.queryParams(sql, [req.value]);
           const row = res[0]?.rows[0];
@@ -2332,6 +2382,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
   private defaultCollationCache?: Promise<PgCollationInfo | undefined>;
 
+  async getDatabaseDefaultCollation(): Promise<PgCollationInfo | undefined> {
+    return this.defaultCollationCache ?? this.withClient((client) => this.fetchDefaultCollation(client));
+  }
+
   /** The database's default collation (what `COLLATE "default"` and text literals use). */
   private fetchDefaultCollation(
     client: PostgresWireClient
@@ -2344,9 +2398,11 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         const json = res[0]?.rows[0]?.db_json;
         return json ? databaseCollationFromCatalog(json) : undefined;
       })
-      .catch(() => {
+      .catch((err: unknown) => {
+        // Not cached, and not guessed: shapes and live queries built without the database's
+        // case rules would keep selecting the wrong rows.
         this.defaultCollationCache = undefined;
-        return undefined;
+        throw err;
       });
     return this.defaultCollationCache;
   }
@@ -2366,17 +2422,37 @@ function describeCollation(
 ): PgCollationInfo {
   const isCLocale = (l: string | undefined) => l === "C" || l === "POSIX";
   if (provider === "b") {
-    // PG17+ builtin provider: "C" (byte order, ASCII case) or "C.UTF-8" / "PG_UNICODE_FAST"
-    // (code point order, Unicode case mapping).
-    return { name, byteOrder: true, asciiCase: isCLocale(locale), deterministic };
+    // Builtin provider: "C" (byte order, ASCII case), "C.UTF-8" (PG17+, code point order,
+    // simple Unicode case mapping) or "PG_UNICODE_FAST" (PG18+, full case mapping).
+    const caseRules = isCLocale(locale) ? "ascii" : locale === "PG_UNICODE_FAST" ? "full" : "simple";
+    return {
+      name,
+      byteOrder: true,
+      asciiCase: caseRules === "ascii",
+      caseRules,
+      deterministic,
+      ...(caseRules === "simple" ? { builtinProvider: true as const } : {}),
+    };
   }
   if (provider === "i") {
-    return { name, byteOrder: false, asciiCase: false, deterministic };
+    const caseLanguage = caseLanguageOf(locale, "icu");
+    return {
+      name,
+      byteOrder: false,
+      asciiCase: false,
+      caseRules: "full",
+      ...(caseLanguage ? { caseLanguage } : {}),
+      deterministic,
+    };
   }
+  const asciiCase = isCLocale(ctype);
+  const caseLanguage = asciiCase ? undefined : caseLanguageOf(ctype, "libc");
   return {
     name,
     byteOrder: isCLocale(collate),
-    asciiCase: isCLocale(ctype),
+    asciiCase,
+    caseRules: asciiCase ? "ascii" : "simple",
+    ...(caseLanguage ? { caseLanguage } : {}),
     deterministic,
   };
 }
@@ -2410,9 +2486,11 @@ export function collationFromCatalog(
     const str = (k: string) => (typeof c[k] === "string" ? (c[k] as string) : undefined);
     const name = str("collname") ?? "default";
     const provider = str("collprovider");
-    if (name === "default" || provider === "d") return databaseDefault;
+    if (name === "default" || provider === "d") {
+      return databaseDefault && { ...databaseDefault, databaseDefault: true };
+    }
     if (name === "C" || name === "POSIX") {
-      return { name, byteOrder: true, asciiCase: true, deterministic: true };
+      return { name, byteOrder: true, asciiCase: true, caseRules: "ascii", deterministic: true };
     }
     return describeCollation(
       provider,
