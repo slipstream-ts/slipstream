@@ -124,6 +124,38 @@ describe("live SQL regular expressions never backtrack", () => {
     );
   });
 
+  it("records at most nine groups, so many groups cannot exhaust memory", () => {
+    const started = performance.now();
+    const rssBefore = process.memoryUsage().rss;
+    const out = runWithEvalLimits(DEFAULT_LIVE_EVAL_LIMITS, () =>
+      regexReplace("a", "(a?)".repeat(3000), "<\\1>", "")
+    );
+    assert.equal(out, "<a>");
+    // Every thread used to copy all 3,000 groups' slots: about 250 MB here.
+    const grewMb = (process.memoryUsage().rss - rssBefore) / 1e6;
+    assert.ok(grewMb < 100, `RSS grew ${grewMb.toFixed(0)} MB`);
+    assert.equal(regexReplace("abcdefghijk", "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)", "\\9\\1", ""), "ia");
+    assert.ok(performance.now() - started < 1_000);
+  });
+
+  it("compiles repetitions of empty expressions without expanding them", () => {
+    const started = performance.now();
+    const bomb = "(?:(?:(?:(?:a{0}){255}){255}){255}){255}";
+    assert.equal(runWithEvalLimits(DEFAULT_LIVE_EVAL_LIMITS, () => regexTest("", bomb, false)), true);
+    assert.equal(regexReplace("xy", `x${bomb}y`, "z", ""), "z");
+    assert.ok(performance.now() - started < 1_000);
+  });
+
+  it("checks the size of an expanded replacement before building it", () => {
+    assert.throws(
+      () =>
+        runWithEvalLimits(DEFAULT_LIVE_EVAL_LIMITS, () =>
+          regexReplace("a".repeat(100_000), "a+", "\\&".repeat(10_000), "")
+        ),
+      (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxValueBytes"
+    );
+  });
+
   it("keeps the cached DFA bounded across many different inputs", () => {
     // Needs about 2^13 DFA states, more than the cache holds.
     const pattern = "[ab]*a[ab]{12}$";
@@ -270,6 +302,12 @@ describe("one /v1/query request cannot take the server down", () => {
         { id: 2, tag: "[B]ob" },
       ]
     );
+  });
+
+  it("charges concat_ws only for the separators it inserts", async () => {
+    const res = await query("select concat_ws(repeat('x', 1048576), 'a') as v");
+    assert.equal(res.status, 200, res.body);
+    assert.ok(res.body.includes('"v":"a"'), res.body);
   });
 
   const a40b = `${"a".repeat(40)}b`;

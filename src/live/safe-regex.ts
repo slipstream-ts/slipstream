@@ -28,6 +28,10 @@ import { chargeEvalSteps, chargeBuiltValue, checkValueSize } from "./eval-limits
 
 /** Most instructions one compiled pattern may have (bounded repeats are expanded). */
 const MAX_PROGRAM_SIZE = 50_000;
+/** Most AST nodes compiled for one pattern (repetitions compile their body once per copy). */
+const MAX_COMPILE_VISITS = 200_000;
+/** Highest group whose span is recorded: a replacement can only name `\1`..`\9`. */
+const MAX_RECORDED_GROUP = 9;
 /** Largest `{m,n}` bound, PostgreSQL's `RE_DUP_MAX`. */
 const MAX_REPEAT_BOUND = 255;
 /** Deepest group nesting the parser accepts. */
@@ -593,6 +597,7 @@ class Compiler {
   readonly classes: CharClass[] = [];
 
   private readonly flags: RegexFlags;
+  private visits = 0;
 
   constructor(flags: RegexFlags) {
     this.flags = flags;
@@ -610,6 +615,12 @@ class Compiler {
   }
 
   compile(ast: Ast): void {
+    // Repetitions that emit nothing (`(?:a{0}){255}`) do not grow the program, so count
+    // visits too: nested ones would otherwise multiply into billions of them.
+    if (++this.visits > MAX_COMPILE_VISITS) {
+      throw new LiveSqlValidationError("regular expression is too complex");
+    }
+    if ((this.visits & 1023) === 0) chargeEvalSteps(1024);
     switch (ast.t) {
       case "empty":
         return;
@@ -638,6 +649,12 @@ class Compiler {
         this.emit(OP_ASSERT, ast.kind);
         return;
       case "group":
+        // Only groups a replacement can name (\1..\9) are recorded, so a thread's
+        // capture vector stays small however many groups the pattern has.
+        if (ast.index > MAX_RECORDED_GROUP) {
+          this.compile(ast.body);
+          return;
+        }
         this.emit(OP_SAVE, ast.index * 2);
         this.compile(ast.body);
         this.emit(OP_SAVE, ast.index * 2 + 1);
@@ -673,6 +690,9 @@ class Compiler {
   }
 
   private compileRepeat(body: Ast, min: number, max: number, greedy: boolean): void {
+    // A body that emits no instructions matches only the empty string, and so does any
+    // repetition of it.
+    if (max === 0 || emitsNothing(body)) return;
     for (let i = 0; i < min; i++) this.compile(body);
     if (max === Infinity) {
       // L: split(body, out); body; jmp L
@@ -691,6 +711,22 @@ class Compiler {
     }
     const out = this.op.length;
     for (const s of splits) this.split(s, s + 1, out, greedy);
+  }
+}
+
+/** Whether compiling `ast` emits no instructions (it then matches only the empty string). */
+function emitsNothing(ast: Ast): boolean {
+  switch (ast.t) {
+    case "empty":
+      return true;
+    case "group":
+      return ast.index > MAX_RECORDED_GROUP && emitsNothing(ast.body);
+    case "cat":
+      return ast.items.every(emitsNothing);
+    case "repeat":
+      return ast.max === 0 || emitsNothing(ast.body);
+    default:
+      return false;
   }
 }
 
@@ -724,7 +760,7 @@ function compileProgram(pattern: string, flags: RegexFlags): Program {
     a: c.a,
     b: c.b,
     classes: c.classes,
-    slots: (groups + 1) * 2,
+    slots: (Math.min(groups, MAX_RECORDED_GROUP) + 1) * 2,
     flags,
     shortest: greediness(ast) === false,
     dfa: null,
@@ -835,7 +871,10 @@ function pikeSearch(prog: Program, s: string, from: number, wantCaps: boolean): 
       let caps = stackCaps.pop()!;
       if (mark[pc] === generation) continue;
       mark[pc] = generation;
-      steps++;
+      if (++steps >= 1024) {
+        chargeEvalSteps(steps);
+        steps = 0;
+      }
       switch (prog.op[pc]) {
         case OP_JMP:
           stackPc.push(prog.a[pc]!);
@@ -1186,6 +1225,7 @@ export function regexReplace(s: string, pattern: string, replacement: string, fl
   const prog = compileProgram(pattern, flags);
   // Most rows usually do not match; the DFA answers that much faster than the VM.
   if (!dfaTest(prog, s)) return s;
+  const parts = parseReplacement(replacement);
   const out: string[] = [];
   let outLen = 0;
   let copiedTo = 0;
@@ -1195,12 +1235,13 @@ export function regexReplace(s: string, pattern: string, replacement: string, fl
     if (caps === null) break;
     const start = caps[0]!;
     const end = caps[1]!;
-    const piece = s.slice(copiedTo, start) + expandReplacement(replacement, s, caps);
+    // The result so far plus the untouched rest must fit in one value (checked before
+    // anything is built); only the new piece counts as newly built.
+    const pieceLen = start - copiedTo + expandedLength(parts, caps);
+    checkValueSize(outLen + pieceLen + (s.length - end), "regexp_replace()");
+    chargeBuiltValue(pieceLen, "regexp_replace()");
+    const piece = s.slice(copiedTo, start) + expandReplacement(parts, s, caps);
     outLen += piece.length;
-    // The result so far plus the untouched rest must fit in one value; only the new
-    // piece counts as newly built.
-    checkValueSize(outLen + (s.length - end), "regexp_replace()");
-    chargeBuiltValue(piece.length, "regexp_replace()");
     out.push(piece);
     copiedTo = end;
     if (!flags.global) break;
@@ -1219,31 +1260,63 @@ export function regexReplace(s: string, pattern: string, replacement: string, fl
   return out.join("");
 }
 
-/** Expands `\1`..`\9`, `\&` and `\\` in a replacement string, as PostgreSQL does. */
-function expandReplacement(replacement: string, s: string, caps: Int32Array): string {
-  if (!replacement.includes("\\")) return replacement;
-  let out = "";
+/**
+ * Splits a replacement string into literal text and group references (`\1`..`\9`, with
+ * `\&` as group 0), as PostgreSQL reads it. `\\` is a literal backslash.
+ */
+function parseReplacement(replacement: string): (string | number)[] {
+  if (!replacement.includes("\\")) return [replacement];
+  const parts: (string | number)[] = [];
+  let lit = "";
   for (let i = 0; i < replacement.length; i++) {
     const ch = replacement[i]!;
     if (ch !== "\\" || i + 1 >= replacement.length) {
-      out += ch;
+      lit += ch;
       continue;
     }
     const nx = replacement[i + 1]!;
-    if (nx >= "1" && nx <= "9") {
-      const g = nx.charCodeAt(0) - 0x30;
-      const so = caps[g * 2];
-      const eo = caps[g * 2 + 1];
-      if (so !== undefined && eo !== undefined && so >= 0 && eo >= 0) out += s.slice(so, eo);
-      i++;
-    } else if (nx === "&") {
-      out += s.slice(caps[0]!, caps[1]!);
+    if ((nx >= "1" && nx <= "9") || nx === "&") {
+      if (lit) parts.push(lit);
+      lit = "";
+      parts.push(nx === "&" ? 0 : nx.charCodeAt(0) - 0x30);
       i++;
     } else if (nx === "\\") {
-      out += "\\";
+      lit += "\\";
       i++;
     } else {
-      out += "\\";
+      lit += "\\";
+    }
+  }
+  if (lit) parts.push(lit);
+  return parts;
+}
+
+function groupSpan(caps: Int32Array, g: number): [number, number] | null {
+  const so = caps[g * 2];
+  const eo = caps[g * 2 + 1];
+  return so !== undefined && eo !== undefined && so >= 0 && eo >= 0 ? [so, eo] : null;
+}
+
+/** Length of the expanded replacement, computed without building it. */
+function expandedLength(parts: (string | number)[], caps: Int32Array): number {
+  let n = 0;
+  for (const part of parts) {
+    if (typeof part === "string") n += part.length;
+    else {
+      const span = groupSpan(caps, part);
+      if (span) n += span[1] - span[0];
+    }
+  }
+  return n;
+}
+
+function expandReplacement(parts: (string | number)[], s: string, caps: Int32Array): string {
+  let out = "";
+  for (const part of parts) {
+    if (typeof part === "string") out += part;
+    else {
+      const span = groupSpan(caps, part);
+      if (span) out += s.slice(span[0], span[1]);
     }
   }
   return out;

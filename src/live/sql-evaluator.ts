@@ -1770,7 +1770,10 @@ function evalScalarFuncCall(
         .slice(1)
         .filter((a) => a !== null && a !== undefined)
         .map(String);
-      chargeBuiltValue(totalLength(parts) + String(sep).length * parts.length, "concat_ws()");
+      chargeBuiltValue(
+        totalLength(parts) + String(sep).length * Math.max(0, parts.length - 1),
+        "concat_ws()"
+      );
       return parts.join(String(sep));
     }
     case "json_build_object":
