@@ -102,7 +102,10 @@ describe("shape path costs", { skip: !pgAvailable }, () => {
     });
     gate(t, "shape.filtered.statements_per_shape", cost.statements / TENANTS, { unit: "statements", kind: "exact", note: "a second shape on a known table must not repeat publication setup" });
     gate(t, "shape.filtered.cpu_ms_per_shape", cost.cpuMs / TENANTS, { unit: "ms", kind: "budget", tolerance: 1, machine: true });
-    gate(t, "shape.filtered.rss_kb_per_shape", (cost.rssMb * 1024) / TENANTS, { unit: "kB", kind: "budget", tolerance: 1 });
+    // Resident memory after 50 small shapes moves by several megabytes with garbage-collection
+    // timing alone (172 kB a shape on one machine, 414 kB on another, same code), so this is a
+    // fixed ceiling that catches a shape costing megabytes, not a baseline.
+    limit(t, "shape.filtered.rss_kb_per_shape", (cost.rssMb * 1024) / TENANTS, 1000, "kB");
   });
 
   it(`2,000 transactions of 5 rows flow to ${TENANTS + 1} shapes without touching Postgres`, async (t) => {

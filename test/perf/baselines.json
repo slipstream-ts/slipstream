@@ -127,12 +127,6 @@
     "kind": "budget",
     "tolerance": 1
   },
-  "shape.filtered.rss_kb_per_shape": {
-    "value": 172,
-    "unit": "kB",
-    "kind": "budget",
-    "tolerance": 1
-  },
   "shape.filtered.statements_per_shape": {
     "value": 7,
     "unit": "statements",
