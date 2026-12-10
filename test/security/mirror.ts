@@ -9,7 +9,7 @@
  * removes the tags that match its patterns, and a row whose last tag is gone is dropped.
  */
 
-import { messagesOf, qs, request } from "./harness.ts";
+import { messagesOf, qs, request, type ShapeMessage } from "./harness.ts";
 
 export type Row = Record<string, unknown>;
 
@@ -38,7 +38,8 @@ export class ShapeMirror {
     this.route = route;
   }
 
-  private startOver(handle?: string): void {
+  /** Forget everything held, as after a 409. */
+  startOver(handle?: string): void {
     this.rows.clear();
     this.tags.clear();
     this.refetches++;
@@ -59,6 +60,45 @@ export class ShapeMirror {
     }
   }
 
+  /**
+   * Applies one batch of messages, whatever transport brought it. Returns true when the
+   * server said to start over (the rows are dropped; the caller asks again from the start).
+   */
+  apply(messages: ShapeMessage[]): boolean {
+    if (messages.some((m) => m.headers.control === "must-refetch")) {
+      this.startOver();
+      return true;
+    }
+    for (const m of messages) {
+      if (m.headers.event === "move-out") {
+        this.moveOut((m.headers.patterns ?? []) as Array<{ pos: number; value: string }>);
+        continue;
+      }
+      if (!m.key || typeof m.headers.operation !== "string") continue;
+      const op = m.headers.operation;
+      const added = (m.headers.tags ?? []) as string[];
+      const removed = (m.headers.removed_tags ?? []) as string[];
+      if (op === "insert") {
+        if (this.rows.has(m.key)) this.repeatedInserts.push(m.key);
+        this.rows.set(m.key, { ...(m.value ?? {}) });
+        if (added.length) this.tags.set(m.key, new Set([...(this.tags.get(m.key) ?? []), ...added]));
+      } else if (op === "update") {
+        this.rows.set(m.key, { ...(this.rows.get(m.key) ?? {}), ...(m.value ?? {}) });
+        if (added.length || removed.length) {
+          const set = this.tags.get(m.key) ?? new Set<string>();
+          for (const tag of removed) set.delete(tag);
+          for (const tag of added) set.add(tag);
+          if (set.size) this.tags.set(m.key, set);
+          else this.tags.delete(m.key);
+        }
+      } else if (op === "delete") {
+        this.rows.delete(m.key);
+        this.tags.delete(m.key);
+      }
+    }
+    return false;
+  }
+
   /** Reads until the server says there is no more for now, or refuses. */
   async catchUp(): Promise<void> {
     this.refused = undefined;
@@ -75,38 +115,7 @@ export class ShapeMirror {
       }
       this.handle = res.headers["electric-handle"] ?? this.handle;
       this.offset = res.headers["electric-offset"] ?? this.offset;
-      const messages = messagesOf(res);
-      if (messages.some((m) => m.headers.control === "must-refetch")) {
-        this.startOver();
-        continue;
-      }
-      for (const m of messages) {
-        if (m.headers.event === "move-out") {
-          this.moveOut((m.headers.patterns ?? []) as Array<{ pos: number; value: string }>);
-          continue;
-        }
-        if (!m.key || typeof m.headers.operation !== "string") continue;
-        const op = m.headers.operation;
-        const added = (m.headers.tags ?? []) as string[];
-        const removed = (m.headers.removed_tags ?? []) as string[];
-        if (op === "insert") {
-          if (this.rows.has(m.key)) this.repeatedInserts.push(m.key);
-          this.rows.set(m.key, { ...(m.value ?? {}) });
-          if (added.length) this.tags.set(m.key, new Set([...(this.tags.get(m.key) ?? []), ...added]));
-        } else if (op === "update") {
-          this.rows.set(m.key, { ...(this.rows.get(m.key) ?? {}), ...(m.value ?? {}) });
-          if (added.length || removed.length) {
-            const set = this.tags.get(m.key) ?? new Set<string>();
-            for (const tag of removed) set.delete(tag);
-            for (const tag of added) set.add(tag);
-            if (set.size) this.tags.set(m.key, set);
-            else this.tags.delete(m.key);
-          }
-        } else if (op === "delete") {
-          this.rows.delete(m.key);
-          this.tags.delete(m.key);
-        }
-      }
+      if (this.apply(messagesOf(res))) continue;
       if ("electric-up-to-date" in res.headers) return;
     }
     throw new Error("the server never said the client was up to date");
