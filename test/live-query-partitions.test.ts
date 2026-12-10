@@ -182,6 +182,21 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     assert.ok(stream.rows.some((r) => String(r.id) === "72"), "the reattached table's row must appear");
   });
 
+  it("takes a detached partition's rows out of the parent", async () => {
+    const sql = `SELECT id, region, val FROM ${t("events")}`;
+    await admin.query(`CREATE TABLE ${t("events_yy")} PARTITION OF ${t("events")} FOR VALUES IN ('yy')`);
+    const stream = await follow(sql);
+    await admin.query(`INSERT INTO ${t("events_yy")} VALUES (80, 'yy', 'leaves with its table')`);
+    await settles(stream, sql, "a write to the partition");
+    assert.ok(stream.rows.some((r) => String(r.id) === "80"), "the partition's row must appear");
+
+    await admin.query(`ALTER TABLE ${t("events")} DETACH PARTITION ${t("events_yy")}`);
+    // Any write to the detached table sends its new definition; nothing else is needed.
+    await admin.query(`INSERT INTO ${t("events_yy")} VALUES (81, 'yy', 'on its own')`);
+    await settles(stream, sql, "a write to the detached table");
+    assert.ok(!stream.rows.some((r) => String(r.id) === "80"), "the detached table's old row must go");
+  });
+
   it("follows deletes in a table attached later that has no full replica identity", async () => {
     const sql = `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`;
     const stream = await follow(sql);

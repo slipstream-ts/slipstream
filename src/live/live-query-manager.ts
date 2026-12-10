@@ -2012,12 +2012,15 @@ export class LiveQueryManager {
    * registered with them on `PublicationManager`, so it lacks `REPLICA IDENTITY FULL` and
    * its deletes and updates can arrive without the old row. Those live queries are
    * dropped (409, clients refetch and the new query registers it); loading ones retry.
+   * The same happens when a table left a tracked tree: the rows it gave the parent's
+   * live queries are no longer the parent's, and nothing else would take them out.
    */
   private async refreshHierarchiesOnRelation(_rel: RelationInfo): Promise<void> {
     if (this.hierarchyRoots.size === 0) return;
     const provider = this.snapshotProvider;
     let changed = false;
     const grown: string[] = [];
+    const shrunk: string[] = [];
     for (const [key, root] of [...this.hierarchyRoots]) {
       if (!this.isTableInUse(key)) {
         this.hierarchyRoots.delete(key);
@@ -2046,12 +2049,13 @@ export class LiveQueryManager {
       const before = new Set(
         (root.children ?? []).map((c) => `${c.schema}.${c.table}`)
       );
-      if (
-        (fresh.children ?? []).some(
-          (c) => !before.has(`${c.schema}.${c.table}`)
-        )
-      ) {
+      const after = new Set(
+        (fresh.children ?? []).map((c) => `${c.schema}.${c.table}`)
+      );
+      if ([...after].some((c) => !before.has(c))) {
         grown.push(key);
+      } else if ([...before].some((c) => !after.has(c))) {
+        shrunk.push(key);
       }
       this.hierarchyRoots.set(key, fresh);
       changed = true;
@@ -2061,6 +2065,14 @@ export class LiveQueryManager {
       this.dropQueriesOnTable(
         key,
         `A table joined referenced table "${key}" (a new partition or child)`
+      );
+    }
+    // A detached or dropped child takes its rows out of the parent, and later writes to
+    // it no longer belong to the parent: live queries built on its rows are stale.
+    for (const key of shrunk) {
+      this.dropQueriesOnTable(
+        key,
+        `A table left referenced table "${key}" (a detached or dropped partition or child)`
       );
     }
   }
