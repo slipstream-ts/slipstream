@@ -1,0 +1,31 @@
+# Copy to `.github/workflows/deploy-electric.yml` in your app repository
+# (or generate via: `npx electric-ts init --target render`)
+name: Deploy Electric Sync (Render)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "electric.auth.*"
+      - "package.json"
+      - "package-lock.json"
+      - "render.yaml"
+      - ".github/workflows/deploy-electric.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: electric-ts-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Trigger Single-Replica electric-ts Deploy on Render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy electric-ts
+        uses: WattsBros/electric-ts@main
+        with:
+          target: render
+          render-deploy-hook: ${{ secrets.RENDER_DEPLOY_HOOK }}

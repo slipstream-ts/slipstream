@@ -1,0 +1,32 @@
+# Copy to `.github/workflows/deploy-electric.yml` in your app repository
+# (or generate via: `npx electric-ts init --target railway`)
+name: Deploy Electric Sync (Railway)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "electric.auth.*"
+      - "package.json"
+      - "package-lock.json"
+      - "railway.json"
+      - ".github/workflows/deploy-electric.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: electric-ts-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Single-Replica electric-ts to Railway
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy electric-ts
+        uses: WattsBros/electric-ts@main
+        with:
+          target: railway
+          token: ${{ secrets.RAILWAY_TOKEN }}
+          railway-service: electric-ts

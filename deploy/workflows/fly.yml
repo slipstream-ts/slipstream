@@ -1,0 +1,34 @@
+# Copy to `.github/workflows/deploy-electric.yml` in your app repository
+# (or generate via: `npx electric-ts init --target fly`)
+name: Deploy Electric Sync (Fly.io)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "electric.auth.*"
+      - "package.json"
+      - "package-lock.json"
+      - "fly.toml"
+      - ".github/workflows/deploy-electric.yml"
+  workflow_dispatch:
+
+# Serialize deploys so two concurrent pushes never contend for the single Postgres replication slot
+concurrency:
+  group: electric-ts-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Single-Replica electric-ts to Fly.io
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy electric-ts
+        uses: WattsBros/electric-ts@main
+        with:
+          target: fly
+          token: ${{ secrets.FLY_API_TOKEN }}
+          fly-app: electric-ts # Change to your unique Fly.io app name
+          fly-region: iad      # Match your PostgreSQL database region

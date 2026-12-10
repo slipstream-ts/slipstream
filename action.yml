@@ -1,0 +1,206 @@
+name: "Deploy electric-ts Sync Engine"
+description: "Deploy a single-replica electric-ts sync service (and optional electric.auth.ts) to Fly.io, Railway, Render, or a Linux VPS."
+author: "WattsBros"
+
+branding:
+  icon: "zap"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Deployment platform: 'fly', 'railway', 'render', or 'vps'."
+    required: true
+  token:
+    description: "Unified credential alias (FLY_API_TOKEN for fly, RAILWAY_TOKEN for railway, RENDER_API_KEY for render, or SSH private key for vps)."
+    required: false
+    default: ""
+  runtime:
+    description: "JavaScript runtime on target: 'node' (Node.js 24, default) or 'bun' (Bun 1.4+)."
+    required: false
+    default: "node"
+  working-directory:
+    description: "Project directory containing package.json and/or electric.auth.ts."
+    required: false
+    default: "."
+  auth-file:
+    description: "Optional path to electric.auth.ts (auto-discovers electric.auth.{ts,mts,js,mjs} when omitted)."
+    required: false
+    default: ""
+  bundle-mode:
+    description: "Consumer staging mode: 'minimal' (only electric-ts + packages imported by electric.auth.ts) or 'full' (all runtime dependencies)."
+    required: false
+    default: "minimal"
+  electric-version:
+    description: "Fallback npm version/tag of electric-ts when not listed in package.json."
+    required: false
+    default: "latest"
+  database-url:
+    description: "Optional DATABASE_URL secret to set/update on the target platform."
+    required: false
+    default: ""
+  electric-secret:
+    description: "Optional ELECTRIC_SECRET to set/update on the target platform."
+    required: false
+    default: ""
+  healthcheck-url:
+    description: "Public service URL (or /v1/health endpoint) to verify after deploy."
+    required: false
+    default: ""
+  healthcheck-retries:
+    description: "Number of /v1/health check attempts before failing."
+    required: false
+    default: "12"
+  healthcheck-interval:
+    description: "Seconds between /v1/health retry attempts."
+    required: false
+    default: "5"
+  skip-healthcheck:
+    description: "Set to 'true' to skip post-deploy /v1/health polling."
+    required: false
+    default: "false"
+  dry-run:
+    description: "Set to 'true' to stage configs and validate inputs without deploying."
+    required: false
+    default: "false"
+
+  # Fly.io target inputs
+  fly-api-token:
+    description: "Fly.io API token (defaults to 'token' input if omitted)."
+    required: false
+    default: ""
+  fly-app:
+    description: "Fly.io application name."
+    required: false
+    default: "electric-ts"
+  fly-region:
+    description: "Fly.io 3-letter primary region code (match your Postgres region)."
+    required: false
+    default: "iad"
+  fly-vm-memory:
+    description: "Fly.io Machine memory size (e.g. '512mb', '1gb')."
+    required: false
+    default: "512mb"
+  fly-volume-size:
+    description: "Fly.io persistent /data NVMe volume size in GB."
+    required: false
+    default: "3"
+  fly-config:
+    description: "Optional path to an explicit fly.toml file."
+    required: false
+    default: ""
+
+  # Railway target inputs
+  railway-token:
+    description: "Railway Project/API token (defaults to 'token' input if omitted)."
+    required: false
+    default: ""
+  railway-service:
+    description: "Railway service name or ID."
+    required: false
+    default: ""
+  railway-environment:
+    description: "Railway environment name or ID."
+    required: false
+    default: ""
+
+  # Render target inputs
+  render-deploy-hook:
+    description: "Render Deploy Hook URL."
+    required: false
+    default: ""
+  render-api-key:
+    description: "Render API key (defaults to 'token' input if omitted)."
+    required: false
+    default: ""
+  render-service-id:
+    description: "Render Service ID (srv-...) when deploying via Render API."
+    required: false
+    default: ""
+
+  # Linux VPS (SSH + systemd) inputs
+  vps-host:
+    description: "Linux VPS hostname or IP address."
+    required: false
+    default: ""
+  vps-user:
+    description: "SSH user on the VPS."
+    required: false
+    default: "root"
+  vps-port:
+    description: "SSH port on the VPS."
+    required: false
+    default: "22"
+  vps-ssh-key:
+    description: "SSH private key for the VPS (defaults to 'token' input if omitted)."
+    required: false
+    default: ""
+  vps-known-hosts:
+    description: "Optional ssh-keyscan known_hosts line for strict host key verification."
+    required: false
+    default: ""
+  vps-dir:
+    description: "Remote directory on the VPS where electric-ts is installed."
+    required: false
+    default: "/opt/electric-ts"
+  vps-service-name:
+    description: "systemd service unit name on the VPS."
+    required: false
+    default: "electric-ts"
+
+outputs:
+  deployed-target:
+    description: "Target platform deployed ('fly', 'railway', 'render', or 'vps')."
+    value: ${{ steps.deploy.outputs.deployed-target }}
+  service-url:
+    description: "Resolved public service URL when derivable (e.g. Fly.io)."
+    value: ${{ steps.deploy.outputs.service-url }}
+  healthcheck-status:
+    description: "Post-deploy healthcheck result ('passed' or 'skipped')."
+    value: ${{ steps.deploy.outputs.healthcheck-status }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Ensure Node.js 24
+      uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+
+    - name: Deploy electric-ts single-replica service
+      id: deploy
+      shell: bash
+      run: '"${GITHUB_ACTION_PATH}/deploy/github-action.sh"'
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_RUNTIME: ${{ inputs.runtime }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_AUTH_FILE: ${{ inputs.auth-file }}
+        INPUT_BUNDLE_MODE: ${{ inputs.bundle-mode }}
+        INPUT_ELECTRIC_VERSION: ${{ inputs.electric-version }}
+        INPUT_DATABASE_URL: ${{ inputs.database-url }}
+        INPUT_ELECTRIC_SECRET: ${{ inputs.electric-secret }}
+        INPUT_HEALTHCHECK_URL: ${{ inputs.healthcheck-url }}
+        INPUT_HEALTHCHECK_RETRIES: ${{ inputs.healthcheck-retries }}
+        INPUT_HEALTHCHECK_INTERVAL: ${{ inputs.healthcheck-interval }}
+        INPUT_SKIP_HEALTHCHECK: ${{ inputs.skip-healthcheck }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_FLY_API_TOKEN: ${{ inputs.fly-api-token }}
+        INPUT_FLY_APP: ${{ inputs.fly-app }}
+        INPUT_FLY_REGION: ${{ inputs.fly-region }}
+        INPUT_FLY_VM_MEMORY: ${{ inputs.fly-vm-memory }}
+        INPUT_FLY_VOLUME_SIZE: ${{ inputs.fly-volume-size }}
+        INPUT_FLY_CONFIG: ${{ inputs.fly-config }}
+        INPUT_RAILWAY_TOKEN: ${{ inputs.railway-token }}
+        INPUT_RAILWAY_SERVICE: ${{ inputs.railway-service }}
+        INPUT_RAILWAY_ENVIRONMENT: ${{ inputs.railway-environment }}
+        INPUT_RENDER_DEPLOY_HOOK: ${{ inputs.render-deploy-hook }}
+        INPUT_RENDER_API_KEY: ${{ inputs.render-api-key }}
+        INPUT_RENDER_SERVICE_ID: ${{ inputs.render-service-id }}
+        INPUT_VPS_HOST: ${{ inputs.vps-host }}
+        INPUT_VPS_USER: ${{ inputs.vps-user }}
+        INPUT_VPS_PORT: ${{ inputs.vps-port }}
+        INPUT_VPS_SSH_KEY: ${{ inputs.vps-ssh-key }}
+        INPUT_VPS_KNOWN_HOSTS: ${{ inputs.vps-known-hosts }}
+        INPUT_VPS_DIR: ${{ inputs.vps-dir }}
+        INPUT_VPS_SERVICE_NAME: ${{ inputs.vps-service-name }}

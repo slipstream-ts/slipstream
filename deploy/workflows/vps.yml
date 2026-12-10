@@ -1,0 +1,32 @@
+# Copy to `.github/workflows/deploy-electric.yml` in your app repository
+# (or generate via: `npx electric-ts init --target vps`)
+name: Deploy Electric Sync (Linux VPS)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "electric.auth.*"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/deploy-electric.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: electric-ts-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Single-Replica electric-ts via SSH + systemd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy electric-ts
+        uses: WattsBros/electric-ts@main
+        with:
+          target: vps
+          vps-host: ${{ secrets.VPS_HOST }}
+          vps-user: root
+          token: ${{ secrets.VPS_SSH_KEY }}

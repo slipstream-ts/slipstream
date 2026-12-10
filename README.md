@@ -55,6 +55,19 @@ sudo cp /opt/electric-ts/deploy/electric-ts.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 ```
 
+### 5. Official GitHub Action (Deploy from Your Own App Repo — No Clone Required)
+Keep `electric-ts` in `dependencies` (and any optional `electric.auth.ts` in your app repo) and scaffold `.github/workflows/deploy-electric.yml`:
+```bash
+npx electric-ts init --target fly   # or: railway | render | vps
+```
+Or add `WattsBros/electric-ts` directly to a workflow — see [docs/github-actions.md](docs/github-actions.md) for all inputs and monorepo staging options:
+```yaml
+- uses: WattsBros/electric-ts@main
+  with:
+    target: fly # fly | railway | render | vps
+    token: ${{ secrets.FLY_API_TOKEN }}
+```
+
 ---
 
 ## Environment Variables

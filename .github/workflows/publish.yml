@@ -1,0 +1,97 @@
+name: Publish Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run build & consumer node_modules smoke test without publishing to npm"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Build, Smoke-Test npx Consumer Install & Publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install devDependencies
+        run: npm install
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Pack npm tarball (runs prepack -> dist/)
+        run: |
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          echo "TARBALL=${TARBALL}" >> "$GITHUB_ENV"
+
+      - name: Smoke-test consumer install inside node_modules (Node 24)
+        run: |
+          SMOKE_DIR="$(mktemp -d)"
+          TARBALL_ABS="${GITHUB_WORKSPACE}/${TARBALL}"
+          cd "$SMOKE_DIR"
+          npm init -y >/dev/null
+          node -e '
+            const fs = require("node:fs");
+            const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            p.type = "module";
+            fs.writeFileSync("package.json", JSON.stringify(p, null, 2));
+          '
+          npm install "$TARBALL_ABS" --no-audit --no-fund
+
+          # 1. Verify CLI runs from node_modules without ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING
+          ./node_modules/.bin/electric-ts --help | grep -q "Usage: electric-ts"
+
+          # 2. Verify CLI workflow scaffolder generates GitHub Actions workflow
+          ./node_modules/.bin/electric-ts init --target fly
+          test -f .github/workflows/deploy-electric.yml
+
+          # 3. Verify ESM library import resolves cleanly from node_modules
+          node -e '
+            import("electric-ts").then((m) => {
+              if (typeof m.startElectricServer !== "function") {
+                throw new Error("Missing startElectricServer export");
+              }
+            });
+          '
+
+      - name: Verify composite GitHub Action dry-run across targets
+        run: |
+          SMOKE_APP="$(mktemp -d)"
+          cat > "${SMOKE_APP}/package.json" <<'EOF'
+          {
+            "name": "sample-consumer",
+            "type": "module",
+            "dependencies": {
+              "electric-ts": "^0.1.0"
+            }
+          }
+          EOF
+          for t in fly railway vps; do
+            INPUT_TARGET="$t" \
+            INPUT_DRY_RUN="true" \
+            INPUT_VPS_HOST="203.0.113.10" \
+            INPUT_WORKING_DIRECTORY="$SMOKE_APP" \
+            ./deploy/github-action.sh
+          done
+
+      - name: Publish to npm with provenance
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish "$TARBALL" --provenance --access public

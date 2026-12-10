@@ -30,9 +30,15 @@ function resolveSqlitePath(): string {
 }
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "init") {
+    const { runInitCommand } = await import("./deploy/init.ts");
+    runInitCommand(process.argv.slice(3));
+    return;
+  }
+
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
-      `Usage: electric-ts\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_INSECURE=true)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP port (default: 3000)`
+      `Usage:\n  electric-ts                            Start the PostgreSQL-to-Shape sync server\n  electric-ts init [--target <platform>] Scaffold .github/workflows/deploy-electric.yml\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_INSECURE=true)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP port (default: 3000)`
     );
     process.exit(0);
   }
@@ -124,7 +130,7 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => void shutdown());
 }
 
-const runMain = () => {
+export const runMain = (): void => {
   main().catch((err) => {
     console.error(
       JSON.stringify({

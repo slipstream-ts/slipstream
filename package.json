@@ -3,16 +3,31 @@
   "version": "0.1.0",
   "description": "Zero-dependency Node.js TypeScript re-implementation of the ElectricSQL v1 Postgres-to-Shape sync engine",
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
-  "bin": {
-    "electric-ts": "./src/cli.ts"
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
   },
+  "bin": {
+    "electric-ts": "./bin/electric-ts.mjs"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "deploy",
+    "README.md"
+  ],
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
     "start": "node src/cli.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "deploy": "node scripts/deploy.ts",
     "deploy:railway": "node scripts/deploy.ts railway",
     "deploy:fly": "node scripts/deploy.ts fly",
