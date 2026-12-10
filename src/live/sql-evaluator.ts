@@ -13,7 +13,12 @@ import type {
   WindowDef,
 } from "libpg-query";
 import { JSON_NULL, pgArrayParser } from "../pg/oids.ts";
-import { matchSqlLike } from "../where/evaluator.ts";
+import {
+  codePointLength,
+  matchSqlLike,
+  trimChars,
+  trimSpaces,
+} from "../where/evaluator.ts";
 import { pgJsonbContains } from "../where/jsonb.ts";
 import {
   decodeAConst,
@@ -1776,27 +1781,25 @@ function evalScalarFuncCall(
     case "length":
     case "char_length":
     case "character_length":
-      return [...String(args[0])].length;
+      return codePointLength(String(args[0]));
     case "octet_length":
       return Buffer.byteLength(String(args[0]), "utf8");
     case "btrim":
     case "trim": {
       const s = String(args[0]);
-      if (args.length < 2) return s.trim();
-      const chars = escapeCharClass(String(args[1]));
-      return s.replace(new RegExp(`^[${chars}]+|[${chars}]+$`, "gu"), "");
+      return args.length < 2 ? trimSpaces(s) : trimChars(s, String(args[1]));
     }
     case "ltrim": {
       const s = String(args[0]);
-      if (args.length < 2) return s.replace(/^\s+/, "");
-      const chars = escapeCharClass(String(args[1]));
-      return s.replace(new RegExp(`^[${chars}]+`, "gu"), "");
+      return args.length < 2
+        ? trimSpaces(s, "left")
+        : trimChars(s, String(args[1]), "left");
     }
     case "rtrim": {
       const s = String(args[0]);
-      if (args.length < 2) return s.replace(/\s+$/, "");
-      const chars = escapeCharClass(String(args[1]));
-      return s.replace(new RegExp(`[${chars}]+$`, "gu"), "");
+      return args.length < 2
+        ? trimSpaces(s, "right")
+        : trimChars(s, String(args[1]), "right");
     }
     case "substr":
     case "substring": {
@@ -2008,10 +2011,6 @@ function evalScalarFuncCall(
         `Unsupported scalar SQL function "${fnName}()"`
       );
   }
-}
-
-function escapeCharClass(chars: string): string {
-  return chars.replace(/[\\\]^-]/g, "\\$&");
 }
 
 // ============================================================================
