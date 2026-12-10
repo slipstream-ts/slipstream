@@ -9,6 +9,10 @@ import https from "node:https";
 import net from "node:net";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+import {
+  ResourceGuard,
+  type ResourceGuardOptions,
+} from "../engine/resource-guard.ts";
 import { ShapeManager } from "../engine/shape-manager.ts";
 import {
   BASE_CORS_HEADERS,
@@ -135,6 +139,22 @@ export interface ElectricServerConfig {
    * handshake (`ensureSlotCanResume`) before returning (default 5000 ms).
    */
   initialConnectTimeoutMs?: number;
+  /** Optional explicit SQLite disk budget in MiB (`ELECTRIC_MAX_DISK_MB`). */
+  maxDiskMb?: number;
+  /** Optional static max active shapes cap (`ELECTRIC_MAX_SHAPES`). */
+  maxShapes?: number;
+  /** Optional static idle shape TTL in seconds (`ELECTRIC_SHAPE_TTL_SECONDS`). */
+  shapeTtlSeconds?: number;
+  /** Periodic disk & resource check interval in ms (default 10000; 0 disables timer). */
+  diskCheckIntervalMs?: number;
+  /** Optional webhook URL (`ELECTRIC_ALERT_WEBHOOK_URL`) for disk pressure & eviction alerts. */
+  alertWebhookUrl?: string;
+  /** Optional HMAC-SHA256 signing secret (`ELECTRIC_ALERT_WEBHOOK_SECRET`) for alert webhooks. */
+  alertWebhookSecret?: string;
+  /** Optional in-process alert listener for disk pressure & eviction events. */
+  onResourceEvent?: ResourceGuardOptions["onResourceEvent"];
+  /** Optional custom disk stats provider (primarily for testing). */
+  diskStatsProvider?: ResourceGuardOptions["diskStatsProvider"];
 }
 
 export interface RunningElectricServer {
@@ -143,6 +163,7 @@ export interface RunningElectricServer {
   readonly handler: (request: Request) => Promise<Response>;
   readonly shapeManager: ShapeManager;
   readonly liveQueryManager: LiveQueryManager;
+  readonly resourceGuard: ResourceGuard;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
   /**
@@ -405,6 +426,44 @@ export async function startElectricServer(
         }
       : resolvedAuth;
 
+  const maxDiskMb = config.maxDiskMb ?? envNumber("ELECTRIC_MAX_DISK_MB");
+  const maxShapes = config.maxShapes ?? envNumber("ELECTRIC_MAX_SHAPES");
+  const shapeTtlSeconds =
+    config.shapeTtlSeconds ?? envNumber("ELECTRIC_SHAPE_TTL_SECONDS");
+  const alertWebhookUrl =
+    config.alertWebhookUrl ??
+    process.env.ELECTRIC_ALERT_WEBHOOK_URL?.trim() ??
+    undefined;
+  const alertWebhookSecret =
+    config.alertWebhookSecret ??
+    process.env.ELECTRIC_ALERT_WEBHOOK_SECRET?.trim() ??
+    undefined;
+
+  const ivmStore = liveQueryManager.getIvmStore();
+  const hasSeparateIvmDb = !ivmStore.isSharedDatabase();
+  const resourceGuard = new ResourceGuard({
+    sqlitePath: config.sqlitePath,
+    extraSqlitePaths: hasSeparateIvmDb ? [ivmStore.filename] : undefined,
+    maxDiskBytes:
+      maxDiskMb !== undefined && maxDiskMb > 0
+        ? Math.round(maxDiskMb * 1024 * 1024)
+        : undefined,
+    maxShapes: maxShapes !== undefined ? Math.floor(maxShapes) : undefined,
+    shapeTtlMs:
+      shapeTtlSeconds !== undefined
+        ? Math.round(shapeTtlSeconds * 1000)
+        : undefined,
+    checkIntervalMs: config.diskCheckIntervalMs,
+    alertWebhookUrl: alertWebhookUrl || undefined,
+    alertWebhookSecret: alertWebhookSecret || undefined,
+    onResourceEvent: config.onResourceEvent,
+    diskStatsProvider: config.diskStatsProvider,
+    shapeTarget: shapeManager,
+    queryTarget: liveQueryManager,
+    storageTargets: hasSeparateIvmDb ? [store, ivmStore] : [store],
+  });
+  resourceGuard.start();
+
   const handlerOptions: ElectricHttpHandlerOptions = {
     shapeManager,
     defaultPageSize: config.defaultPageSize,
@@ -419,6 +478,7 @@ export async function startElectricServer(
     isHealthy: () => replicationConnected,
     isDraining: () => healthDraining,
     isReady: () => initialSlotReady,
+    isRejectingNewResources: () => resourceGuard.isRejectingNewResources,
     auth: effectiveShapeAuth,
     corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
@@ -439,6 +499,7 @@ export async function startElectricServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isReady: () => initialSlotReady,
+    isRejectingNewResources: () => resourceGuard.isRejectingNewResources,
     corsOrigin: config.corsOrigin,
     onRequest: resolvedAuth?.onRequest,
     authorizeQuery:
@@ -493,6 +554,7 @@ export async function startElectricServer(
       handler,
       shapeManager,
       liveQueryManager,
+      resourceGuard,
       publicationManager,
       store,
       async stop() {
@@ -518,6 +580,7 @@ export async function startElectricServer(
           if (replicationLoopPromise) {
             await replicationLoopPromise.catch(() => {});
           }
+          await resourceGuard.stop().catch(() => {});
           await publicationManager?.close().catch(() => {});
           await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
           liveQueryManager.close();
@@ -1101,6 +1164,7 @@ export async function startElectricServer(
     handler,
     shapeManager,
     liveQueryManager,
+    resourceGuard,
     publicationManager,
     store,
     async stop() {
@@ -1212,7 +1276,8 @@ export async function startElectricServer(
           await replicationLoopPromise.catch(() => {});
         }
 
-        // 6. Release Postgres connections, then checkpoint and close SQLite.
+        // 6. Stop resource guard, release Postgres connections, then checkpoint and close SQLite.
+        await resourceGuard.stop().catch(() => {});
         await publicationManager?.close().catch(() => {});
         await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
         liveQueryManager.close();
