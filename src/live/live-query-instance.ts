@@ -25,7 +25,7 @@ import {
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
-import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
+import { MessageParser } from "../pg/oids.ts";
 import { isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
   CompactionOptions,
@@ -71,6 +71,7 @@ import {
   type TableSchemaCatalog,
 } from "./sql-compiler.ts";
 import { canonicalValueKey } from "./sql-evaluator.ts";
+import { coerceLiveValue } from "./sql-values.ts";
 import {
   SqliteIvmStateStore,
   type PersistedLiveQueryIvmMeta,
@@ -1315,7 +1316,8 @@ export class LiveQueryInstance {
       const planCompatible =
         persisted.planSignature !== undefined
           ? persisted.planSignature === compiledCircuit.planSignature
-          : !compiledCircuit.usesAlgebraicExtrema && !compiledCircuit.usesTopK;
+          : // State stored before plan signatures holds untyped values: rebuild it.
+            false;
       if (!planCompatible) {
         this.circuit = null;
         return false;
@@ -2486,11 +2488,15 @@ export class LiveQueryInstance {
   }
 }
 
+/**
+ * A base table row as the evaluator's typed values: exact numerics, real floats, dates and
+ * intervals, so that every expression over them computes what Postgres computes.
+ */
 export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
   const out: RowData = {};
   for (const col of relation.columns) {
     const val = raw[col.name];
-    out[col.name] = coerceTypedValue(val, col.typeName, col.dimensions ?? 0);
+    out[col.name] = coerceLiveValue(val, col.typeName, col.dimensions ?? 0);
   }
   return out;
 }
