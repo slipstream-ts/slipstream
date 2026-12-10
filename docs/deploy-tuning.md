@@ -98,6 +98,22 @@ the numbers.
 | `MALLOC_ARENA_MAX` | glibc default | `2` | Fewer malloc arenas for SQLite and worker threads; about 50 MB less RSS in the profile. |
 | `NODE_OPTIONS` | – | `--max-old-space-size=160` on 256 MB, `--max-old-space-size=256` on 512 MB | Makes V8 collect garbage before the container limit is hit instead of growing the heap. |
 
+### The SQL parser and `--liftoff-only`
+
+`/v1/query` and auth policies parse SQL with `libpg-query`, a WebAssembly build of Postgres's
+parser. After a few parses, V8 re-compiles it with its optimising compiler, and optimising the
+grammar function alone takes about 550 MB for a few hundred milliseconds: without a fix, the first
+live query after every start peaks at about 600 MB of anonymous RSS. `node --liftoff-only` keeps
+WebAssembly on V8's baseline compiler, which removes the spike (about 60 MB at peak instead) and
+costs about 10 µs per parsed query. JavaScript is not affected.
+
+The CLI (`node src/cli.ts`, `npm start`, the `electric-ts` bin and every deploy template here)
+adds the flag itself: when Node was started without it, the CLI re-executes itself with it
+(`process.execve`, same PID, about 100 ms more startup). Pass `--liftoff-only` on the command line
+to skip that step. The flag is not accepted in `NODE_OPTIONS`. Set `ELECTRIC_LIFTOFF_ONLY=false`
+to keep V8's default tiering on machines with memory to spare. If you embed `startElectricServer`
+in your own process, start Node with `--liftoff-only` yourself. Bun does not have the spike.
+
 To profile your own workload:
 
 ```bash
