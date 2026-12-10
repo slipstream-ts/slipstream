@@ -92,6 +92,12 @@ export interface NodeInfo {
    * parameter next to it is read as (`rs = '{0.1}'` compares two real[] values).
    */
   readonly arrayElem?: SqlType;
+  /**
+   * A value of a type the evaluator has no model for, but whose values are equal exactly when
+   * Postgres prints them the same way (inet, macaddr, ranges, ...): its SQL name, so that a
+   * constant compared with it can be put in that printed form.
+   */
+  readonly opaqueType?: { readonly name: string; readonly sqlName: string };
   /** The enum type of those array operands' elements, when `arrayElem` is `enum`. */
   readonly arrayElemEnum?: PgEnumType;
 }
@@ -99,7 +105,16 @@ export interface NodeInfo {
 export type ColumnMap = Map<string, RelationColumn>;
 
 const INT_TYPES = new Set(["int2", "int4", "int8", "oid", "integer", "int", "smallint", "bigint"]);
-const TEXT_TYPES = new Set(["text", "varchar", "bpchar", "name", "char", "character varying"]);
+// citext values are text; comparing two of them ignores case (see citextSemantics).
+const TEXT_TYPES = new Set(["text", "varchar", "bpchar", "name", "char", "character varying", "citext"]);
+
+/**
+ * The type name a column is evaluated as: a domain's base type when the catalog resolved it
+ * (`RelationColumn.baseTypeName`), else the column's own type.
+ */
+export function evalTypeName(meta: RelationColumn): string {
+  return meta.baseTypeName ?? meta.typeName;
+}
 
 /** Maps a Postgres type name (column type or cast target) to its evaluation family. */
 export function sqlTypeOfPgType(typeName: string, dims = 0): SqlType {
@@ -168,12 +183,58 @@ export function enumTypeOfColumn(meta: RelationColumn): PgEnumType | undefined {
   return t;
 }
 
+/**
+ * Types the evaluator has no model for, where two values are equal exactly when Postgres
+ * prints them the same way (on connections with the same settings). A filter may compare such
+ * a column with a constant for (in)equality once Postgres has put the constant in that form.
+ * Not numrange (1.0 and 1.00 are equal bounds) or cube (`(1,2)` equals `(1,2,0)`).
+ */
+export const PRINTED_EQUALITY_TYPES: ReadonlySet<string> = new Set([
+  "inet",
+  "cidr",
+  "macaddr",
+  "macaddr8",
+  "pg_lsn",
+  "money",
+  "bit",
+  "varbit",
+  "ltree",
+  "hstore",
+  "int4range",
+  "int8range",
+  "daterange",
+  "tsrange",
+  "tstzrange",
+  "int4multirange",
+  "int8multirange",
+  "datemultirange",
+  "tsmultirange",
+  "tstzmultirange",
+]);
+
+/** Internal function name of the citext comparison rewrite (`CITEXT_FOLD(x)` = lower(x)). */
+export const CITEXT_FOLD = "\u0000CITEXT_FOLD";
+
 /** Type of a scalar value of a column's (element) type. */
 function columnValueInfo(meta: RelationColumn): NodeInfo {
   const enumType = enumTypeOfColumn(meta);
   if (enumType) return { type: "enum", enumType };
-  const type = sqlTypeOfPgType(meta.typeName);
+  const typeName = evalTypeName(meta);
+  const type = sqlTypeOfPgType(typeName);
+  if (type === "other" && PRINTED_EQUALITY_TYPES.has(typeName) && !meta.baseTypeName) {
+    const sqlName =
+      meta.isBuiltinType === false && meta.typeSchema
+        ? `${quoteSqlIdent(meta.typeSchema)}.${quoteSqlIdent(typeName)}`
+        : typeName;
+    return { type, opaqueType: { name: typeName, sqlName } };
+  }
   return type === "text" ? { type, collation: meta.collation } : { type };
+}
+
+/** The unqualified, unquoted type name of a cast target as written (`public.hstore` -> hstore). */
+export function castTypeBaseName(targetType: string): string {
+  const last = targetType.split(".").pop() ?? targetType;
+  return last.replace(/^"|"$/g, "").toLowerCase();
 }
 
 /**
@@ -212,6 +273,11 @@ function resolveEnumCast(
 /** Type a `::name` cast produces. An enum is recognized by a column of the relation having it. */
 function castTargetInfo(targetType: string, colMap: ColumnMap | undefined): NodeInfo {
   const type = sqlTypeOfPgType(targetType);
+  if (type === "other" && PRINTED_EQUALITY_TYPES.has(castTypeBaseName(targetType))) {
+    // The name is one of the list's, so it is safe to put in SQL as it is.
+    const name = castTypeBaseName(targetType);
+    return { type, opaqueType: { name, sqlName: name } };
+  }
   if (type !== "other" || !colMap) return { type };
   const column = resolveEnumCast(targetType, colMap)?.column;
   return column ? { type: "enum", enumType: enumTypeOfColumn(column) } : { type };
@@ -626,6 +692,11 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       const args = node.args.map((a) => nodeInfo(a, colMap));
       const firstCollation = commonCollation(args);
       switch (node.fnName) {
+        case CITEXT_FOLD: {
+          // Lower-cased citext: the same type and collation as its argument.
+          const a = args[0] ?? UNKNOWN;
+          return a.collation ? { type: a.type, collation: a.collation } : { type: a.type };
+        }
         case "COALESCE":
         case "GREATEST":
         case "LEAST": {
@@ -795,7 +866,7 @@ export function referencesColumn(node: WhereAst): boolean {
   }
 }
 
-const ARRAY_PASSTHROUGH_FNS = new Set(["COALESCE", "NULLIF", "GREATEST", "LEAST"]);
+const ARRAY_PASSTHROUGH_FNS = new Set(["COALESCE", "NULLIF", "GREATEST", "LEAST", CITEXT_FOLD]);
 
 export function isArrayNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
   if (node.kind === "array") return true;
@@ -822,7 +893,10 @@ const JSON_TYPE_NAMES = new Set(["json", "jsonb"]);
 export function isJsonNode(node: WhereAst, colMap: ColumnMap | undefined): boolean {
   switch (node.kind) {
     case "column":
-      return JSON_TYPE_NAMES.has(colMap?.get(node.name)?.typeName ?? "");
+      {
+        const meta = colMap?.get(node.name);
+        return JSON_TYPE_NAMES.has(meta ? evalTypeName(meta) : "");
+      }
     case "cast":
       return JSON_TYPE_NAMES.has(node.targetType);
     case "array":
@@ -944,21 +1018,22 @@ export function readTypedColumn(
   coerce: (raw: unknown, typeName: string, dims: number) => unknown
 ): unknown {
   const dims = meta.dimensions ?? 0;
-  if (meta.typeName === "numeric") {
+  const typeName = evalTypeName(meta);
+  if (typeName === "numeric") {
     if (dims > 0) return mapArray(coerce(raw, "text", dims), toNumericLoose);
     return toNumericLoose(raw);
   }
-  if (meta.typeName === "float4") {
+  if (typeName === "float4") {
     if (dims > 0) return mapArray(coerce(raw, "text", dims), (el) => readReal(el, coerce));
     return readReal(raw, coerce);
   }
-  if (meta.typeName === "json" || meta.typeName === "jsonb") {
+  if (typeName === "json" || typeName === "jsonb") {
     // Kept as the text Postgres printed: `j::text` must give exactly that. jsonb equality and
     // containment decode it (jsonb.ts).
     if (dims > 0) return coerce(raw, "text", dims);
     return typeof raw === "string" ? raw : JSON.stringify(raw);
   }
-  return coerce(raw, meta.typeName, dims);
+  return coerce(raw, typeName, dims);
 }
 
 /**

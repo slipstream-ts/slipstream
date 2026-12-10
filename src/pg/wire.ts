@@ -49,7 +49,27 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
 /** Bumped when `fetchRelationMetadata` starts returning something restored shapes rely on. */
-export const RELATION_CATALOG_VERSION = 3;
+export const RELATION_CATALOG_VERSION = 4;
+
+/** The base type of a domain column, from the catalog query's `domain_base` JSON. */
+function parseDomainBase(
+  json: string
+): { name: string; typtype: string; category: string; namespace: number } | undefined {
+  try {
+    const v: unknown = JSON.parse(json);
+    if (!v || typeof v !== "object") return undefined;
+    const o = v as Record<string, unknown>;
+    if (typeof o.name !== "string" || typeof o.typtype !== "string") return undefined;
+    return {
+      name: o.name,
+      typtype: o.typtype,
+      category: typeof o.category === "string" ? o.category : "",
+      namespace: Number(o.namespace ?? 0),
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 export const PG_DISPLAY_SETTINGS = [
   // Not a display setting, but it must hold on every connection that receives
@@ -2127,7 +2147,22 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
           WHERE tn.oid = COALESCE(et.typnamespace, t.typnamespace)) AS type_schema,
         pg_catalog.pg_type_is_visible(COALESCE(et.oid, t.oid)) AS type_visible,
         (SELECT to_jsonb(array_agg(e.enumlabel ORDER BY e.enumsortorder)) FROM pg_enum e
-          WHERE e.enumtypid = COALESCE(et.oid, t.oid)) AS enum_labels
+          WHERE e.enumtypid = COALESCE(et.oid, t.oid)) AS enum_labels,
+        CASE WHEN COALESCE(et.typtype, t.typtype) = 'd' THEN (
+          SELECT to_jsonb(b) FROM (
+            WITH RECURSIVE d(oid, typtype, base, depth) AS (
+              SELECT dt.oid, dt.typtype, dt.typbasetype, 0 FROM pg_type dt
+                WHERE dt.oid = COALESCE(et.oid, t.oid)
+              UNION ALL
+              SELECT p.oid, p.typtype, p.typbasetype, d.depth + 1 FROM d
+                JOIN pg_type p ON p.oid = d.base
+                WHERE d.typtype = 'd' AND d.depth < 64
+            )
+            SELECT p.typname AS name, p.typtype AS typtype, p.typcategory AS category,
+              p.typnamespace::int8 AS namespace
+            FROM d JOIN pg_type p ON p.oid = d.oid WHERE d.typtype <> 'd' LIMIT 1
+          ) b
+        ) END AS domain_base
       FROM pg_attribute a
       JOIN pg_type t ON t.oid = a.atttypid
       LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
@@ -2195,6 +2230,18 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       if (!isBuiltinType && (r.type_visible === "f" || r.type_visible === "false")) {
         col.typeVisible = false;
       }
+      // A domain is evaluated as its base type when that is one the evaluator models
+      // (a built-in scalar type, or citext). Other domains stay opaque.
+      const domainBase = r.domain_base ? parseDomainBase(r.domain_base) : undefined;
+      if (domainBase) {
+        const modelled =
+          domainBase.typtype === "b" &&
+          domainBase.category !== "A" &&
+          (domainBase.namespace === 11 || domainBase.name === "citext");
+        if (modelled) col.baseTypeName = domainBase.name;
+        if (dims === 0 && domainBase.typtype === "c") col.isComposite = true;
+      }
+      if (dims === 0 && r.typtype === "c") col.isComposite = true;
       if (r.enum_labels) {
         try {
           const labels: unknown = JSON.parse(r.enum_labels);
@@ -2307,7 +2354,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       for (const req of requests) {
         const dims = req.isArray ? "[]" : "";
         const source = req.from ? `($1::${req.from}${dims})` : "$1";
-        const sql = `SELECT ${source}::${req.type}${dims}::text AS canonical`;
+        const sql = req.output
+          ? `SELECT ${source}::${req.type}${dims} AS canonical`
+          : `SELECT ${source}::${req.type}${dims}::text AS canonical`;
         try {
           const res = await client.queryParams(sql, [req.value]);
           const row = res[0]?.rows[0];

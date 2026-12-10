@@ -7,6 +7,7 @@ import { JSON_NULL, coerceTypedValue, parsePgArrayLiteral } from "../pg/oids.ts"
 import type { PgCollationInfo, RelationColumn, RelationInfo, RowData } from "../types.ts";
 import { pgLower, pgUpper } from "./case-mapping.ts";
 import { SqlSyntaxError } from "./lexer.ts";
+import { settleColumnTypes, staleTypeModel } from "./column-types.ts";
 import { pgJsonbContains } from "./jsonb.ts";
 import { PgNumeric, compareCodePoints, compareFloat } from "./numeric.ts";
 import {
@@ -15,6 +16,7 @@ import {
   type WhereAst,
 } from "./parser.ts";
 import {
+  CITEXT_FOLD,
   arithmeticDynamic,
   arithmeticTyped,
   arrayElementInfo,
@@ -167,6 +169,13 @@ function subqueryTypedPlans(
     ? subqueryKeyPlans(exprTypes, subquery?.columnTypes, subquery?.columnCasts, PG_CAST_ALIASES)
     : undefined;
   return { exprTypes, plans };
+}
+
+/** citext comparisons: a text, or each text of an array, lower-cased with `collation`'s rules. */
+function foldCitext(v: unknown, collation: PgCollationInfo | undefined): unknown {
+  if (typeof v === "string") return pgLower(v, collation);
+  if (Array.isArray(v)) return v.map((el) => foldCitext(el, collation));
+  return v;
 }
 
 /** Whether `plans` change any key: without a number domain the raw texts are compared. */
@@ -545,7 +554,15 @@ function buildWhereFilter(
       return findCollationProblems(ast, relation, (index) => resolveParam(params, index));
     },
     typeProblems(relation: RelationInfo, options?: { restored?: boolean }): string[] {
-      return findTypeProblems(ast, relation, options);
+      const problems = findTypeProblems(ast, relation, options);
+      for (const p of settleColumnTypes(ast, relation).problems) {
+        if (!problems.includes(p)) problems.push(p);
+      }
+      if (options?.restored === true && (relation.catalogVersion ?? 1) < 4) {
+        const stale = staleTypeModel(ast, relation);
+        if (stale) problems.push(stale);
+      }
+      return problems;
     },
   };
 }
@@ -1479,6 +1496,10 @@ function evalExpr(
     }
 
     case "call": {
+      if (ast.fnName === CITEXT_FOLD) {
+        const v = evalExpr(ast.args[0]!, row, params, colMap, subqueryValues, precompiled);
+        return foldCitext(v, ast.caseFold);
+      }
       if (ast.fnName === "COALESCE") {
         const resultType = nodeInfo(ast, colMap).type;
         const arrayValued = isArrayNode(ast, colMap);

@@ -137,6 +137,17 @@ export interface RelationColumn {
   enumLabels?: string[];
   /** Effective collation of a collatable (text-like) column, from the catalog. */
   collation?: PgCollationInfo;
+  /**
+   * For a domain (or an array of one) whose base type the where evaluator models: that base
+   * type's name (`numeric`, `text`, `citext`, ...). Filters evaluate the column as the base
+   * type. Absent for other types and for metadata from before catalog version 4.
+   */
+  baseTypeName?: string;
+  /**
+   * The column holds a composite (row) value. `IS NULL` on a row is true when every field is
+   * null, so the evaluator can't treat it as a scalar. From catalog version 4.
+   */
+  isComposite?: true;
 }
 
 /**
@@ -363,6 +374,11 @@ export interface PgCanonicalizeRequest {
   from?: string;
   /** The target (and `from`) is an array of the type. */
   isArray: boolean;
+  /**
+   * Answer with the value as Postgres prints it in a row (its output function) instead of its
+   * cast to text, which differs for inet (`10.0.0.1/32` vs `10.0.0.1`).
+   */
+  output?: boolean;
 }
 
 export type PgCanonicalizeResult =

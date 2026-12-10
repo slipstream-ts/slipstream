@@ -118,6 +118,7 @@ import {
   type SqliteIvmStateStore,
 } from "./sqlite-ivm-store.ts";
 import type { TablePushdownPredicate } from "./predicate-pushdown.ts";
+import { checkUnmodelledColumnUses } from "./column-types.ts";
 
 function unwrapSelectStmt(node: Node | undefined): SelectStmt | undefined {
   if (node && "SelectStmt" in node && node.SelectStmt) {
@@ -641,6 +642,11 @@ export function compileLiveSqlCircuit(options: {
       input: graph.newInput<TupleValues>(),
     });
   }
+
+  checkUnmodelledColumnUses(
+    parsed.stmt,
+    [...baseTableStreams.values()].map((b) => b.relation)
+  );
 
   // Known once a table is read: every table's catalog entry carries the database default.
   let textOrder: TextOrderPolicy | undefined;

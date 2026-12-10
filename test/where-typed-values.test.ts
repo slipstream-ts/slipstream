@@ -489,8 +489,9 @@ describe("WHERE on date/time, interval, uuid and enum columns", () => {
   });
 
   it("refuses a constant cast through a type it can't hand to Postgres", async () => {
+    // (citext is a string type now: `'ok'::citext::mood` is read as `'ok'::mood`, as Postgres does.)
     await assert.rejects(
-      resolveWhereConstants(compileWhereClause("m < 'ok'::citext::mood"), rel, fakeCanonicalize),
+      resolveWhereConstants(compileWhereClause("m < '(1,2)'::point::mood"), rel, fakeCanonicalize),
       /Casting a value of an unsupported type to enum is not supported/
     );
   });

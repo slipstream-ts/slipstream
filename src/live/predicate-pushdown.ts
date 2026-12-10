@@ -19,6 +19,7 @@
  *      the gate in `O(1)` before touching SQLite or DBSP operator state.
  */
 
+import { checkUnmodelledColumnUses } from "./column-types.ts";
 import type {
   A_Expr,
   BooleanTest,
@@ -237,6 +238,8 @@ export function tryCompileStatelessLinearQuery(options: {
   const tableKey = `${schema}.${relname}`;
   const relation = options.catalog.getRelation(schema, relname);
   if (!relation) return null;
+  // The same refusal the general compiler applies (compileLiveSqlCircuit).
+  checkUnmodelledColumnUses(stmt, [relation]);
 
   // Require primary key columns so output multiplicity is guaranteed 0 or 1
   const pkColInfos = relation.columns.filter(

@@ -38,6 +38,7 @@ import {
   type CompiledWhereFilter,
 } from "../where/evaluator.ts";
 import { caseUpgradeCheck, charClassRegex } from "../where/case-upgrade.ts";
+import { staleTypeModel } from "../where/column-types.ts";
 import { tokenizeWhereClause } from "../where/lexer.ts";
 import {
   evaluateSubsetInMemory,
@@ -868,6 +869,11 @@ export class ShapeManager {
       return "its table's columns changed";
     }
     const compiled = compileWhereClause(def.where!, def.params);
+    // The stored rows were selected under the stored metadata: a column type whose filtering
+    // has changed since (citext, domains, ...) means they may not be what the clause selects.
+    const staleType =
+      (stored.catalogVersion ?? 1) < 4 ? staleTypeModel(compiled.ast, stored) : undefined;
+    if (staleType) return staleType;
     const problems = [
       ...compiled.collationProblems(fresh),
       ...compiled.typeProblems(fresh, { restored: true }),
