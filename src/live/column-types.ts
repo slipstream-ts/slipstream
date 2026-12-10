@@ -7,6 +7,9 @@
  * with it compares that text instead of the value (`'Alice'` and `'alice'` are the same citext,
  * `[3,7]` and `[3,8)` the same range), so a query that does is refused with a 400.
  *
+ * Text columns with a nondeterministic (for example case-insensitive) collation are handled the
+ * same way (issue 143): the evaluator compares text exactly.
+ *
  * Columns are matched by name in the whole statement, whatever table they come from: a
  * column of another table with the same name is refused too, which errs on the safe side.
  */
@@ -63,8 +66,14 @@ function columnRefName(ref: { fields?: unknown[] }): string | undefined {
  */
 export function checkUnmodelledColumnUses(stmt: object, relations: readonly RelationInfo[]): void {
   const unmodelled = new Map<string, string>();
+  /** Columns whose collation is nondeterministic (issue 143): `'U2' = 'u2'` under it. */
+  const caseInsensitive = new Map<string, string>();
   for (const rel of relations) {
     for (const col of rel.columns) {
+      if (col.collation && !col.collation.deterministic) {
+        caseInsensitive.set(col.name, col.collation.name);
+        continue;
+      }
       if (col.enumLabels || col.isEnum) continue;
       const name = col.baseTypeName ?? col.typeName;
       // A domain over citext is citext.
@@ -72,9 +81,15 @@ export function checkUnmodelledColumnUses(stmt: object, relations: readonly Rela
       unmodelled.set(col.name, col.typeName);
     }
   }
-  if (unmodelled.size === 0) return;
+  if (unmodelled.size === 0 && caseInsensitive.size === 0) return;
 
   const refuse = (column: string): never => {
+    const collation = caseInsensitive.get(column);
+    if (collation !== undefined) {
+      throw new LiveSqlValidationError(
+        `This use of column "${column}" is not supported in live queries: it has the nondeterministic collation "${collation}", and electric-ts can't compare, group or deduplicate text the way Postgres does under it. Select the column or test it with IS [NOT] NULL.`
+      );
+    }
     const type = unmodelled.get(column)!;
     throw new LiveSqlValidationError(
       `This use of column "${column}" of type ${type} is not supported in live queries: electric-ts can't compare, group or compute ${type} values the way Postgres does. Select the column, test it with IS [NOT] NULL, or cast it to text.`
@@ -90,7 +105,7 @@ export function checkUnmodelledColumnUses(stmt: object, relations: readonly Rela
     const rec = node as Record<string, unknown>;
     if ("ColumnRef" in rec && rec.ColumnRef) {
       const name = columnRefName(rec.ColumnRef as { fields?: unknown[] });
-      if (name !== undefined && unmodelled.has(name) && !allowed) refuse(name);
+      if (name !== undefined && (unmodelled.has(name) || caseInsensitive.has(name)) && !allowed) refuse(name);
       return;
     }
     if ("NullTest" in rec && rec.NullTest) {
@@ -104,11 +119,12 @@ export function checkUnmodelledColumnUses(stmt: object, relations: readonly Rela
       const argName =
         arg && "ColumnRef" in arg ? columnRefName(arg.ColumnRef as { fields?: unknown[] }) : undefined;
       // inet's cast to text adds the netmask; every other type prints as it does in a row.
+      // A cast to text keeps a text column's collation, so it doesn't help a case-insensitive one.
       const toText =
         target !== undefined &&
         TEXT_CASTS.has(target) &&
         !(cast.typeName?.arrayBounds?.length ?? 0) &&
-        !(argName !== undefined && unmodelled.get(argName) === "inet");
+        !(argName !== undefined && (unmodelled.get(argName) === "inet" || caseInsensitive.has(argName)));
       walk(cast.arg, toText);
       return;
     }

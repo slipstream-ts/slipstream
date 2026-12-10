@@ -1584,6 +1584,24 @@ export function findCollationProblems(
     });
   };
 
+  /**
+   * Text arrays compare element by element in the comparison's collation (`arr > ARRAY['u2']`,
+   * `arr @> ARRAY['U2']`), the same as text does: ordering needs a code-point collation and any
+   * comparison a deterministic one.
+   */
+  const checkArrays = (parts: readonly WhereAst[], what: string, ordering: boolean) => {
+    let text = false;
+    let collation: PgCollationInfo | undefined;
+    for (const p of parts) {
+      if (!isArrayNode(p, colMap)) continue;
+      const elem = arrayElementInfo(p, colMap);
+      if (elem.type !== "text") continue;
+      text = true;
+      collation ??= elem.collation;
+    }
+    if (text) checkCollation(collation, what, ordering);
+  };
+
   const checkCollation = (collation: PgCollationInfo | undefined, what: string, ordering: boolean) => {
     const coll = collation ?? fallback;
     if (!coll) return;
@@ -1747,12 +1765,16 @@ export function findCollationProblems(
         }
         if (node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") {
           check(node, `"${node.op}"`, true);
+          checkArrays([node.left, node.right], `"${node.op}"`, true);
           checkRows(node.left, node.right, `"${node.op}"`, true);
           checkJsonOrdering(`"${node.op}"`, node.left, node.right);
           checkRowJsonOrdering(`"${node.op}"`, node.left, node.right);
         } else if (node.op === "=" || node.op === "!=") {
           check(node, `"${node.op}"`, false);
+          checkArrays([node.left, node.right], `"${node.op}"`, false);
           checkRows(node.left, node.right, `"${node.op}"`, false);
+        } else if (node.op === "@>" || node.op === "<@" || node.op === "&&") {
+          checkArrays([node.left, node.right], `"${node.op}"`, false);
         }
         visit(node.left);
         visit(node.right);
@@ -1765,6 +1787,7 @@ export function findCollationProblems(
         checkRowNumbers(node.expr, node.high);
         check(node, "BETWEEN", true);
         check(node, "BETWEEN", true, nodeInfo(node, colMap).domainHigh);
+        checkArrays([node.expr, node.low, node.high], "BETWEEN", true);
         // (t, i) BETWEEN (u, 1) AND (v, 2) orders each text field pair.
         checkRows(node.expr, node.low, "BETWEEN", true);
         checkRows(node.expr, node.high, "BETWEEN", true);
@@ -1792,6 +1815,7 @@ export function findCollationProblems(
           checkNumber(d, node.expr, node.list[i]!);
         });
         for (const d of new Set(nodeInfo(node, colMap).itemDomains ?? [])) check(node, "IN", false, d);
+        checkArrays([node.expr, ...node.list], "IN", false);
         checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.expr, ...node.list);
         for (const item of node.list) {
           checkRows(node.expr, item, "IN", false);
@@ -1805,6 +1829,7 @@ export function findCollationProblems(
         checkArrayNumbers(nodeInfo(node, colMap).arrayElem, node.left, node.right);
         checkRowNumbers(node.left, node.right);
         check(node, "IS DISTINCT FROM", false);
+        checkArrays([node.left, node.right], "IS DISTINCT FROM", false);
         checkRows(node.left, node.right, "IS DISTINCT FROM", false);
         visit(node.left);
         visit(node.right);
@@ -1817,6 +1842,7 @@ export function findCollationProblems(
       case "call":
         if (node.fnName === "GREATEST" || node.fnName === "LEAST") {
           check(node, `${node.fnName.toLowerCase()}()`, true);
+          checkArrays(node.args, `${node.fnName.toLowerCase()}()`, true);
           checkJsonOrdering(`${node.fnName.toLowerCase()}()`, ...node.args);
         } else if (node.fnName === "NULLIF" || node.fnName === "LIKE" || node.fnName === "ILIKE") {
           check(node, `${node.fnName.toLowerCase()}()`, false);
@@ -1853,10 +1879,19 @@ export function findCollationProblems(
       case "is":
         visit(node.expr);
         return;
-      case "in_subquery":
+      case "in_subquery": {
         // The tested side is a column or a tuple of columns (the shape refuses anything else).
+        // Each is compared with the subquery's column for equality: a case-insensitive
+        // collation would match rows the evaluator's exact comparison doesn't.
+        const tested = node.expr.kind === "row_tuple" ? node.expr.elements : [node.expr];
+        for (const el of tested) {
+          const info = nodeInfo(el, colMap);
+          if (info.type === "text") checkCollation(info.collation, "IN (SELECT ...)", false);
+          else if (isArrayNode(el, colMap)) checkArrays([el], "IN (SELECT ...)", false);
+        }
         visit(node.expr);
         return;
+      }
       case "row_tuple":
       case "array":
         for (const el of node.elements) visit(el);
