@@ -713,6 +713,14 @@ const ANSWERED: string[] = [
     "to_jsonb(r) = '0.1'::jsonb", "to_jsonb(r) = to_jsonb(r::float8)", `jsonb_build_object('a', r) @> '{"a":0.1}'::jsonb`,
     "'[1e400]'::jsonb -> 0 = '1e400'::jsonb", "'1e-400'::jsonb = '0'::jsonb", "to_jsonb(g) = '9007199254740992'::jsonb",
   ].map(value),
+  // array_position compares in the common type of the array and the value searched for.
+  ...[
+    "array_position(ARRAY[0.10000000000000001], 0.1::float8)", "array_position(ARRAY[0.1::float8], 0.10000000000000001)",
+    "array_position(ARRAY[a, 0.5], f)", "array_position(ARRAY[f, r], a)", "array_position(ARRAY[r], a)", "array_position(ARRAY[a, p], r)",
+    "array_position(ARRAY[r], r::float8)", "array_position(ARRAY[big, id], g)", "array_position(ARRAY[i, j], 2.0)",
+    "array_position(ARRAY[a, 2.5], '2.5')", "array_position(ARRAY[n, i, j], NULL)", "array_position(ARRAY[j, i, j], j, 2)",
+    "array_position(ARRAY[d], ts)", "array_position(ARRAY[s, c], c)",
+  ].map(value),
   // A date written with a time: the time and zone are read, then dropped.
   ...["'2024-01-01 24:00:00'::date", "'2024-01-01 12:00:60'::date - d", "'2024-01-01 12:00:00+15:59'::date", "'2024-01-01 12:00:60'::timestamp"].map(value),
   // A computed column of a derived table or CTE keeps its number type.
@@ -766,6 +774,8 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("s::char(10485761)"), /length for type char cannot exceed 10485760/],
   [value("s::varchar(0)"), /length for type varchar must be at least 1/],
   [value("abs('x')"), /invalid input syntax for type double precision/],
+  [value("array_position(ARRAY[i, j], 1, NULL)"), /initial position must not be null/],
+  [value("array_position(ARRAY[[i, j], [j, i]], 1)"), /multidimensional arrays/],
   [value("'2024-01-01 25:00:00'::date"), /invalid input syntax for type date/],
   [value("'2024-01-01 12:61:00'::date"), /invalid input syntax for type date/],
   [value("'2024-01-01 24:00:01'::date"), /invalid input syntax for type date/],

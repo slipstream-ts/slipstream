@@ -2568,6 +2568,36 @@ function evalScalarFuncCall(
       return args.filter((a) => a !== null && a !== undefined).length;
     case "num_nulls":
       return args.filter((a) => a === null || a === undefined).length;
+    case "array_position": {
+      if (!Array.isArray(args[0])) return null;
+      const elements = args[0] as unknown[];
+      if (elements.some((el) => Array.isArray(el))) {
+        throw new LiveSqlValidationError("searching for elements in multidimensional arrays is not supported");
+      }
+      let from = 0;
+      if (args.length >= 3) {
+        if (args[2] === null || args[2] === undefined) {
+          throw new LiveSqlValidationError("initial position must not be null");
+        }
+        from = Math.max(0, Math.trunc(toPlainNumber(args[2])) - 1);
+      }
+      // Not strict: a NULL searched for finds a NULL element.
+      // The array and the value searched for are "anycompatible": Postgres converts both to
+      // their common type before it compares, so a numeric array searched for a float8 is
+      // compared as float8 (and 0.10000000000000001 is found by 0.1::float8).
+      let common: StaticType | undefined;
+      for (const v of [...elements, args[1]]) {
+        if (!isSqlNumber(v)) continue;
+        const t = runtimeStaticType(v);
+        if (common === undefined || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[common]!) common = t;
+      }
+      const keyOf = (v: unknown) => canonicalValueKey(common === undefined ? v : widenToStaticType(v, common));
+      const key = keyOf(args[1]);
+      for (let i = from; i < elements.length; i++) {
+        if (keyOf(elements[i]) === key) return i + 1;
+      }
+      return null;
+    }
   }
 
   // Strict functions: if any argument is NULL, return NULL
@@ -2739,12 +2769,6 @@ function evalScalarFuncCall(
       const dim = toPlainNumber(args[1]);
       if (dim !== 1) return null;
       return args[0].length === 0 ? null : args[0].length;
-    }
-    case "array_position": {
-      if (!Array.isArray(args[0])) return null;
-      const key = canonicalValueKey(args[1]);
-      const idx = args[0].findIndex((el) => canonicalValueKey(el) === key);
-      return idx === -1 ? null : idx + 1;
     }
     case "to_json":
     case "to_jsonb":
