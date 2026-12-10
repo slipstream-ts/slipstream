@@ -159,7 +159,7 @@ describe("config file region updaters", () => {
         multiRegionConfig: Record<string, { numReplicas: number }>;
       };
     };
-    assert.equal(parsed.deploy.startCommand, "node src/cli.ts");
+    assert.equal(parsed.deploy.startCommand, "exec node src/cli.ts");
     assert.equal(parsed.deploy.numReplicas, 1);
     assert.deepEqual(parsed.deploy.multiRegionConfig, {
       "europe-west4-drams3a": { numReplicas: 1 },
@@ -178,6 +178,11 @@ describe("config file region updaters", () => {
 });
 
 describe("deploy.ts interactive region flow", () => {
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.DATABASE_URL;
+  delete cleanEnv.ELECTRIC_DB_REGION;
+  delete cleanEnv.ELECTRIC_REGION;
+
   it("auto-detects Neon Frankfurt DB and recommends Render frankfurt", () => {
     const res = spawnSync(
       process.execPath,
@@ -186,6 +191,7 @@ describe("deploy.ts interactive region flow", () => {
         input:
           "postgres://u:p@ep-test-123.eu-central-1.aws.neon.tech/neondb\n\n\n",
         encoding: "utf8",
+        env: cleanEnv,
       }
     );
     assert.equal(res.status, 0, res.stderr);
@@ -201,6 +207,7 @@ describe("deploy.ts interactive region flow", () => {
       {
         input: "\n",
         encoding: "utf8",
+        env: cleanEnv,
       }
     );
     assert.equal(res.status, 0, res.stderr);

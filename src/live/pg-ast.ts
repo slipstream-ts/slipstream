@@ -1,0 +1,611 @@
+/**
+ * PostgreSQL Official C Parser (`libpg-query` WASM) Wrapper, Read-Only Deterministic
+ * Query Validator, Protobuf3 AST Helpers, and Base-Table Dependency Extractor.
+ */
+
+import {
+  loadModule,
+  parseSync,
+  scanSync,
+  type A_Const,
+  type CommonTableExpr,
+  type Node,
+  type ParseResult,
+  type RangeVar,
+  type ResTarget,
+  type SelectStmt,
+} from "libpg-query";
+import type { QualifiedTable } from "../types.ts";
+
+export class LiveSqlSyntaxError extends Error {
+  public readonly statusCode = 400;
+  public readonly cursorPosition?: number;
+
+  constructor(message: string, cursorPosition?: number) {
+    super(message);
+    this.name = "LiveSqlSyntaxError";
+    this.cursorPosition = cursorPosition;
+  }
+}
+
+export class LiveSqlValidationError extends Error {
+  public readonly statusCode = 400;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "LiveSqlValidationError";
+  }
+}
+
+let wasmLoaded = false;
+let wasmLoadPromise: Promise<void> | null = null;
+
+/**
+ * Initializes the `libpg-query` WebAssembly module once per process.
+ */
+export async function ensurePgParserLoaded(): Promise<void> {
+  if (wasmLoaded) return;
+  if (!wasmLoadPromise) {
+    wasmLoadPromise = loadModule().then(() => {
+      wasmLoaded = true;
+    });
+  }
+  await wasmLoadPromise;
+}
+
+export function isPgParserLoaded(): boolean {
+  return wasmLoaded;
+}
+
+/**
+ * Normalizes a SQL string into a comment- & whitespace-invariant canonical token representation
+ * using PostgreSQL's C lexer (`scanSync`) when loaded, so inert comment/whitespace variants
+ * (e.g. `SELECT 1 /* nonce *\/`) coalesce onto the exact same deduplicated `queryKey`.
+ */
+export function normalizeSqlForQueryKey(sql: string): string {
+  const trimmed = sql.trim();
+  if (!wasmLoaded || !trimmed) return trimmed;
+  try {
+    const scanned = scanSync(trimmed);
+    const tokens = scanned.tokens;
+    if (!tokens || tokens.length === 0) return trimmed;
+    const buf = Buffer.from(trimmed, "utf8");
+    const parts: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.tokenName === "C_COMMENT" || tok.tokenName === "SQL_COMMENT") {
+        continue;
+      }
+      parts.push(
+        `${tok.tokenName ?? ""}:${buf.subarray(tok.start, tok.end).toString("utf8")}`
+      );
+    }
+    return parts.join("\0");
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Non-deterministic / volatile functions rejected in Live SQL subscriptions
+ * (matching Neon Realtime & `pg_ivm` deterministic query rules: live queries
+ * react to WAL table mutations, not wall-clock ticks or random generators).
+ */
+const VOLATILE_FUNCTIONS = new Set([
+  "random",
+  "setseed",
+  "gen_random_uuid",
+  "uuid_generate_v4",
+  "clock_timestamp",
+  "timeofday",
+  "statement_timestamp",
+  "transaction_timestamp",
+  "now",
+  "txid_current",
+  "pg_current_xact_id",
+  "pg_sleep",
+  "nextval",
+  "setval",
+  "currval",
+  "lastval",
+]);
+
+const SYSTEM_COLUMNS = new Set([
+  "xmin",
+  "xmax",
+  "cmin",
+  "cmax",
+  "ctid",
+  "tableoid",
+]);
+
+export interface ParsedLiveSelect {
+  readonly sql: string;
+  readonly stmt: SelectStmt;
+  readonly baseTables: QualifiedTable[];
+  readonly physicalRangeVars: readonly RangeVar[];
+}
+
+/**
+ * Parses and validates a read-only deterministic PostgreSQL `SELECT` statement.
+ * `ensurePgParserLoaded()` must have resolved prior to calling `parseLiveSelectSync`.
+ */
+export function parseLiveSelectSync(
+  sql: string,
+  defaultSchema = "public"
+): ParsedLiveSelect {
+  if (!wasmLoaded) {
+    throw new Error(
+      "libpg-query WASM module is not initialized; await ensurePgParserLoaded() first"
+    );
+  }
+  const trimmed = sql.trim();
+  if (!trimmed) {
+    throw new LiveSqlSyntaxError("SQL query must not be empty");
+  }
+
+  let parsed: ParseResult;
+  try {
+    parsed = parseSync(trimmed);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const pos =
+      err &&
+      typeof err === "object" &&
+      "sqlDetails" in err &&
+      typeof (err as { sqlDetails?: { cursorPosition?: number } }).sqlDetails
+        ?.cursorPosition === "number"
+        ? (err as { sqlDetails: { cursorPosition: number } }).sqlDetails
+            .cursorPosition
+        : undefined;
+    throw new LiveSqlSyntaxError(msg, pos);
+  }
+
+  const stmts = parsed.stmts ?? [];
+  if (stmts.length === 0) {
+    throw new LiveSqlSyntaxError("SQL query contained no statements");
+  }
+  if (stmts.length > 1) {
+    throw new LiveSqlValidationError(
+      "Live SQL queries must contain exactly one SELECT statement"
+    );
+  }
+
+  const rootNode = stmts[0]?.stmt;
+  if (!rootNode || !("SelectStmt" in rootNode) || !rootNode.SelectStmt) {
+    throw new LiveSqlValidationError(
+      "Live SQL queries must be read-only SELECT statements"
+    );
+  }
+
+  const selectStmt = rootNode.SelectStmt;
+  const tableMap = new Map<string, QualifiedTable>();
+  const physicalRangeVars: RangeVar[] = [];
+  validateAndCollectSelect(
+    selectStmt,
+    new Set<string>(),
+    defaultSchema,
+    tableMap,
+    physicalRangeVars
+  );
+
+  return {
+    sql: trimmed,
+    stmt: selectStmt,
+    baseTables: [...tableMap.values()],
+    physicalRangeVars,
+  };
+}
+
+export async function parseLiveSelect(
+  sql: string,
+  defaultSchema = "public"
+): Promise<ParsedLiveSelect> {
+  await ensurePgParserLoaded();
+  return parseLiveSelectSync(sql, defaultSchema);
+}
+
+function validateAndCollectSelect(
+  stmt: SelectStmt,
+  visibleCtes: ReadonlySet<string>,
+  defaultSchema: string,
+  tableMap: Map<string, QualifiedTable>,
+  physicalRangeVars: RangeVar[]
+): void {
+  if (stmt.intoClause) {
+    throw new LiveSqlValidationError("SELECT INTO is not allowed in live queries");
+  }
+  if (stmt.lockingClause && stmt.lockingClause.length > 0) {
+    throw new LiveSqlValidationError(
+      "FOR UPDATE / FOR SHARE locking clauses are not allowed in live queries"
+    );
+  }
+
+  const nextCtes = new Set(visibleCtes);
+  if (stmt.withClause?.ctes) {
+    const isRecursive = Boolean(stmt.withClause.recursive);
+    for (const cteNode of stmt.withClause.ctes) {
+      if (!("CommonTableExpr" in cteNode) || !cteNode.CommonTableExpr) continue;
+      const cte: CommonTableExpr = cteNode.CommonTableExpr;
+      const cteName = cte.ctename ?? "";
+      if (isRecursive && cteName) {
+        nextCtes.add(cteName.toLowerCase());
+      }
+      if (
+        !cte.ctequery ||
+        !("SelectStmt" in cte.ctequery) ||
+        !cte.ctequery.SelectStmt
+      ) {
+        throw new LiveSqlValidationError(
+          `CTE "${cteName}" must be a read-only SELECT query (data-modifying CTEs are not allowed)`
+        );
+      }
+      validateAndCollectSelect(
+        cte.ctequery.SelectStmt,
+        nextCtes,
+        defaultSchema,
+        tableMap,
+        physicalRangeVars
+      );
+      if (cteName) {
+        nextCtes.add(cteName.toLowerCase());
+      }
+    }
+  }
+
+  if (stmt.op && stmt.op !== "SETOP_NONE") {
+    if (stmt.larg) {
+      validateAndCollectSelect(stmt.larg, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+    if (stmt.rarg) {
+      validateAndCollectSelect(stmt.rarg, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+    if (stmt.sortClause) {
+      for (const s of stmt.sortClause) {
+        walkExprNode(s, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+      }
+    }
+    if (stmt.limitCount) {
+      walkExprNode(stmt.limitCount, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+    if (stmt.limitOffset) {
+      walkExprNode(stmt.limitOffset, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+    return;
+  }
+
+  if (
+    (!stmt.targetList || stmt.targetList.length === 0) &&
+    (!stmt.valuesLists || stmt.valuesLists.length === 0)
+  ) {
+    throw new LiveSqlValidationError("SELECT target list cannot be empty");
+  }
+
+  if (stmt.fromClause) {
+    for (const fromItem of stmt.fromClause) {
+      collectFromItem(fromItem, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+  }
+
+  if (stmt.valuesLists) {
+    for (const row of stmt.valuesLists) {
+      if (Array.isArray(row)) {
+        for (const cell of row) walkExprNode(cell, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+      } else {
+        walkExprNode(row as Node, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+      }
+    }
+  }
+
+  if (stmt.targetList) {
+    for (const t of stmt.targetList) {
+      walkExprNode(t, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+  }
+  if (stmt.distinctClause) {
+    for (const d of stmt.distinctClause) {
+      walkExprNode(d, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+  }
+  if (stmt.whereClause) {
+    walkExprNode(stmt.whereClause, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+  }
+  if (stmt.groupClause) {
+    for (const g of stmt.groupClause) {
+      walkExprNode(g, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+  }
+  if (stmt.havingClause) {
+    walkExprNode(stmt.havingClause, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+  }
+  if (stmt.windowClause) {
+    for (const w of stmt.windowClause) {
+      walkExprNode(w, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+  }
+  if (stmt.sortClause) {
+    for (const s of stmt.sortClause) {
+      walkExprNode(s, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+  }
+  if (stmt.limitCount) {
+    walkExprNode(stmt.limitCount, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+  }
+  if (stmt.limitOffset) {
+    walkExprNode(stmt.limitOffset, nextCtes, defaultSchema, tableMap, physicalRangeVars);
+  }
+}
+
+function collectFromItem(
+  node: Node,
+  visibleCtes: ReadonlySet<string>,
+  defaultSchema: string,
+  tableMap: Map<string, QualifiedTable>,
+  physicalRangeVars: RangeVar[]
+): void {
+  if ("RangeVar" in node && node.RangeVar) {
+    const rv = node.RangeVar;
+    const relname = rv.relname ?? "";
+    if (!rv.schemaname && visibleCtes.has(relname.toLowerCase())) {
+      return;
+    }
+    physicalRangeVars.push(rv);
+    const schema = rv.schemaname || defaultSchema;
+    const key = `${schema}.${relname}`;
+    if (!tableMap.has(key)) {
+      tableMap.set(key, { schema, table: relname });
+    }
+    return;
+  }
+
+  if ("JoinExpr" in node && node.JoinExpr) {
+    const j = node.JoinExpr;
+    if (j.larg) collectFromItem(j.larg, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+    if (j.rarg) collectFromItem(j.rarg, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+    if (j.quals) walkExprNode(j.quals, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+    return;
+  }
+
+  if ("RangeSubselect" in node && node.RangeSubselect) {
+    const sub = node.RangeSubselect.subquery;
+    if (sub && "SelectStmt" in sub && sub.SelectStmt) {
+      validateAndCollectSelect(
+        sub.SelectStmt,
+        visibleCtes,
+        defaultSchema,
+        tableMap,
+        physicalRangeVars
+      );
+    }
+    return;
+  }
+
+  if ("RangeFunction" in node && node.RangeFunction) {
+    const rf = node.RangeFunction;
+    if (rf.functions) {
+      for (const fnItem of rf.functions) {
+        walkExprNode(fnItem, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+      }
+    }
+    return;
+  }
+
+  if ("RangeTableSample" in node) {
+    throw new LiveSqlValidationError(
+      "TABLESAMPLE is non-deterministic and not supported in live queries"
+    );
+  }
+}
+
+function walkExprNode(
+  node: unknown,
+  visibleCtes: ReadonlySet<string>,
+  defaultSchema: string,
+  tableMap: Map<string, QualifiedTable>,
+  physicalRangeVars: RangeVar[]
+): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      walkExprNode(item, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+    return;
+  }
+
+  const rec = node as Record<string, unknown>;
+
+  if ("SQLValueFunction" in rec && rec.SQLValueFunction) {
+    const svf = rec.SQLValueFunction as { op?: string };
+    const op = svf.op ?? "";
+    if (
+      op === "SVFOP_CURRENT_TIMESTAMP" ||
+      op === "SVFOP_CURRENT_TIMESTAMP_N" ||
+      op === "SVFOP_CURRENT_DATE" ||
+      op === "SVFOP_CURRENT_TIME" ||
+      op === "SVFOP_CURRENT_TIME_N" ||
+      op === "SVFOP_LOCALTIME" ||
+      op === "SVFOP_LOCALTIME_N" ||
+      op === "SVFOP_LOCALTIMESTAMP" ||
+      op === "SVFOP_LOCALTIMESTAMP_N"
+    ) {
+      throw new LiveSqlValidationError(
+        `Time-dependent SQL value function (${op.replace("SVFOP_", "")}) is non-deterministic in live queries; pass timestamps as $1 parameters instead`
+      );
+    }
+  }
+
+  if ("FuncCall" in rec && rec.FuncCall) {
+    const fc = rec.FuncCall as { funcname?: Node[] };
+    const fnName = extractQualifiedNameLast(fc.funcname).toLowerCase();
+    if (VOLATILE_FUNCTIONS.has(fnName)) {
+      throw new LiveSqlValidationError(
+        `Volatile/non-deterministic function "${fnName}()" is not allowed in live queries`
+      );
+    }
+  }
+
+  if ("ColumnRef" in rec && rec.ColumnRef) {
+    const cr = rec.ColumnRef as { fields?: Node[] };
+    const parts = extractStringList(cr.fields);
+    const colName = parts[parts.length - 1]?.toLowerCase();
+    if (colName && SYSTEM_COLUMNS.has(colName)) {
+      throw new LiveSqlValidationError(
+        `System column "${colName}" cannot be referenced in live queries`
+      );
+    }
+  }
+
+  if ("SubLink" in rec && rec.SubLink) {
+    const sl = rec.SubLink as { testexpr?: Node; subselect?: Node };
+    if (sl.testexpr) {
+      walkExprNode(sl.testexpr, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+    if (sl.subselect && "SelectStmt" in sl.subselect && sl.subselect.SelectStmt) {
+      validateAndCollectSelect(
+        sl.subselect.SelectStmt,
+        visibleCtes,
+        defaultSchema,
+        tableMap,
+        physicalRangeVars
+      );
+    }
+    return;
+  }
+
+  for (const val of Object.values(rec)) {
+    if (val && typeof val === "object") {
+      walkExprNode(val, visibleCtes, defaultSchema, tableMap, physicalRangeVars);
+    }
+  }
+}
+
+/**
+ * Decodes a `libpg-query` protobuf3 `String` node (`{ String: { sval?: string } }`),
+ * accounting for protobuf3 omitting empty strings (`{ String: {} }`).
+ */
+export function extractPgString(node: Node | undefined): string | null {
+  if (!node || typeof node !== "object") return null;
+  if ("String" in node && node.String !== undefined) {
+    return node.String.sval ?? "";
+  }
+  return null;
+}
+
+export function extractStringList(nodes: Node[] | undefined): string[] {
+  if (!nodes) return [];
+  const out: string[] = [];
+  for (const n of nodes) {
+    const s = extractPgString(n);
+    if (s !== null) out.push(s);
+  }
+  return out;
+}
+
+export function extractQualifiedNameLast(nodes: Node[] | undefined): string {
+  const list = extractStringList(nodes);
+  return list[list.length - 1] ?? "";
+}
+
+/**
+ * Decodes a `libpg-query` `A_Const` literal node, properly handling protobuf3's
+ * zero-value omission (`{ ival: {} }` === `0`, `{ boolval: {} }` === `false`,
+ * `{ sval: {} }` === `""`, `{ isnull: true }` === `null`).
+ */
+export function decodeAConst(ac: A_Const): unknown {
+  if (ac.isnull) return null;
+  if ("ival" in ac && ac.ival !== undefined) {
+    return ac.ival.ival ?? 0;
+  }
+  if ("fval" in ac && ac.fval !== undefined) {
+    const raw = ac.fval.fval ?? "0";
+    if (/^-?\d+$/.test(raw)) {
+      const asNum = Number(raw);
+      return Number.isSafeInteger(asNum) ? asNum : BigInt(raw);
+    }
+    return Number(raw);
+  }
+  if ("boolval" in ac && ac.boolval !== undefined) {
+    return ac.boolval.boolval ?? false;
+  }
+  if ("sval" in ac && ac.sval !== undefined) {
+    return ac.sval.sval ?? "";
+  }
+  if ("bsval" in ac && ac.bsval !== undefined) {
+    return ac.bsval.bsval ?? "";
+  }
+  return null;
+}
+
+/**
+ * Infers PostgreSQL's default output column name (`FigureColname` in `parse_target.c`)
+ * when a `SELECT` target lacks an explicit `AS alias`.
+ */
+export function inferTargetColumnName(target: ResTarget): string {
+  if (target.name) return target.name;
+  const val = target.val;
+  if (!val) return "?column?";
+  return inferExprColname(val) ?? "?column?";
+}
+
+function inferExprColname(node: Node): string | null {
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const last = fields[fields.length - 1];
+    return extractPgString(last);
+  }
+  if ("FuncCall" in node && node.FuncCall) {
+    return extractQualifiedNameLast(node.FuncCall.funcname).toLowerCase() || null;
+  }
+  if ("TypeCast" in node && node.TypeCast) {
+    const inner = node.TypeCast.arg ? inferExprColname(node.TypeCast.arg) : null;
+    if (inner) return inner;
+    const names = extractStringList(node.TypeCast.typeName?.names).map((n) =>
+      n.toLowerCase()
+    );
+    const lastType = names[names.length - 1];
+    if (!lastType) return null;
+    const pgTypeAliasMap: Record<string, string> = {
+      int2: "int2",
+      int4: "int4",
+      int8: "int8",
+      float4: "float4",
+      float8: "float8",
+      bool: "bool",
+      bpchar: "bpchar",
+      varchar: "varchar",
+      numeric: "numeric",
+      timestamptz: "timestamptz",
+      timestamp: "timestamp",
+    };
+    return pgTypeAliasMap[lastType] ?? lastType;
+  }
+  if ("CaseExpr" in node && node.CaseExpr) {
+    if (node.CaseExpr.defresult) {
+      const d = inferExprColname(node.CaseExpr.defresult);
+      if (d) return d;
+    }
+    return "case";
+  }
+  if ("CoalesceExpr" in node) return "coalesce";
+  if ("NullIf" in node) return "nullif";
+  if ("MinMaxExpr" in node && node.MinMaxExpr) {
+    return node.MinMaxExpr.op === "IS_LEAST" ? "least" : "greatest";
+  }
+  if ("SubLink" in node && node.SubLink) {
+    if (node.SubLink.subLinkType === "EXISTS_SUBLINK") return "exists";
+    if (node.SubLink.subLinkType === "ARRAY_SUBLINK") return "array";
+    const sub = node.SubLink.subselect;
+    if (sub && "SelectStmt" in sub && sub.SelectStmt?.targetList?.[0]) {
+      const rt = sub.SelectStmt.targetList[0];
+      if ("ResTarget" in rt && rt.ResTarget) {
+        return inferTargetColumnName(rt.ResTarget);
+      }
+    }
+  }
+  if ("A_ArrayExpr" in node) return "array";
+  if ("RowExpr" in node) return "row";
+  if ("A_Indirection" in node && node.A_Indirection?.arg) {
+    return inferExprColname(node.A_Indirection.arg);
+  }
+  return null;
+}

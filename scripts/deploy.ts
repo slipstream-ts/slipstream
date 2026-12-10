@@ -348,6 +348,7 @@ async function main(): Promise<void> {
         "HOST=0.0.0.0",
         "PORT=3000",
         "RAILWAY_RUN_UID=0",
+        "RAILWAY_DEPLOYMENT_DRAINING_SECONDS=25",
       ];
       if (databaseUrl && databaseUrl !== existingVars.DATABASE_URL) {
         varArgs.push(`DATABASE_URL=${databaseUrl}`);

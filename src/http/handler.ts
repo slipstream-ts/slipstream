@@ -78,6 +78,10 @@ export interface ElectricHttpHandlerOptions {
   sendCacheHeaders?: boolean;
   secret?: string;
   isHealthy?: () => boolean;
+  /** True once `/v1/health` should report `{"status":"draining"}` (e.g. during pre-drain LB cutover). */
+  isDraining?: () => boolean;
+  /** False before the initial replication slot check completes on boot, answering `/v1/shape` with 503 Retry-After: 1. */
+  isReady?: () => boolean;
   auth?: ElectricAuthConfig | NormalizedElectricAuth;
   corsOrigin?: string | readonly string[];
   authorizeRequest?: (
@@ -331,6 +335,9 @@ export function createElectricCoreHandler(
     }
 
     if (url.pathname === "/v1/health" && method === "GET") {
+      if (shapeManager.isDraining || options.isDraining?.()) {
+        return jsonPlan({ status: "draining" }, 503);
+      }
       const healthy = options.isHealthy ? options.isHealthy() : true;
       return jsonPlan(
         { status: healthy ? "active" : "starting" },
@@ -340,6 +347,20 @@ export function createElectricCoreHandler(
 
     if (url.pathname !== "/v1/shape") {
       return jsonPlan({ error: "Not found" }, 404);
+    }
+
+    if (shapeManager.isDraining) {
+      return retryableUnavailablePlan(
+        "Server is shutting down, retry shortly",
+        sendCacheHeaders
+      );
+    }
+
+    if (options.isReady && !options.isReady()) {
+      return retryableUnavailablePlan(
+        "Sync service is starting replication, retry shortly",
+        sendCacheHeaders
+      );
     }
 
     let hasValidSecret = false;
@@ -1739,7 +1760,7 @@ function serveLiveSsePlan(
 
   const headers = buildShapeResponseHeadersRecord({
     handle: shape.handle,
-    offset: shape.currentOffset,
+    offset: parsedReq.offset,
     isLive: true,
     isSse: true,
     isUpToDate: true,
@@ -1921,17 +1942,23 @@ export function isTransientDatabaseError(err: unknown): boolean {
   return TRANSIENT_CONNECTION_MESSAGE.test(err.message);
 }
 
-function transientDatabaseErrorPlan(
+function retryableUnavailablePlan(
+  message: string,
   sendCacheHeaders: boolean
 ): ElectricResponsePlan {
-  const plan = jsonErrorPlan(
-    "Database is temporarily unavailable, retry shortly",
-    503,
-    sendCacheHeaders
-  );
+  const plan = jsonErrorPlan(message, 503, sendCacheHeaders);
   plan.headers["retry-after"] = "1";
   plan.headers["cache-control"] = "no-store";
   return plan;
+}
+
+function transientDatabaseErrorPlan(
+  sendCacheHeaders: boolean
+): ElectricResponsePlan {
+  return retryableUnavailablePlan(
+    "Database is temporarily unavailable, retry shortly",
+    sendCacheHeaders
+  );
 }
 
 function jsonErrorPlan(

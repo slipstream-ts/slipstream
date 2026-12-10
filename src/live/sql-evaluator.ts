@@ -1,0 +1,2576 @@
+/**
+ * Scoped Row Layout & PostgreSQL Expression, Cast, 3-Valued Logic, Aggregate,
+ * and Window Function Evaluator over `libpg-query` AST nodes.
+ */
+
+import type {
+  A_Expr,
+  FuncCall,
+  Node,
+  SortBy,
+  SubLink,
+  TypeName,
+  WindowDef,
+} from "libpg-query";
+import { pgArrayParser } from "../pg/oids.ts";
+import { JSON_NULL } from "../pg/oids.ts";
+import {
+  decodeAConst,
+  extractPgString,
+  extractQualifiedNameLast,
+  extractStringList,
+  LiveSqlValidationError,
+} from "./pg-ast.ts";
+
+export type TupleValues = readonly unknown[];
+
+/** Wrapper distinguishing a SQL `ROW(a, b)` composite tuple from a SQL `ARRAY[a, b]`. */
+export class SqlRowTuple {
+  public readonly elements: readonly unknown[];
+  constructor(elements: readonly unknown[]) {
+    this.elements = elements;
+  }
+}
+
+export type SqlTemporalKind = "date" | "timestamp" | "timestamptz";
+
+/**
+ * Type-aware PostgreSQL temporal value (`date`, `timestamp`, `timestamptz`) retaining
+ * both the original display string and 64-bit microsecond instant for exact equality,
+ * ordering, hashing, and window peer detection.
+ */
+export class SqlTimestamp {
+  public readonly raw: string;
+  public readonly micros: bigint;
+  public readonly kind: SqlTemporalKind;
+
+  constructor(raw: string, micros: bigint, kind: SqlTemporalKind = "timestamptz") {
+    this.raw = raw;
+    this.micros = micros;
+    this.kind = kind;
+  }
+
+  public toString(): string {
+    return this.raw;
+  }
+
+  public toJSON(): string {
+    return this.raw;
+  }
+}
+
+export interface ColumnSlot {
+  /** Table or range alias in current FROM scope ("" for anonymous/merged USING columns). */
+  readonly tableAlias: string;
+  /** Column name. */
+  readonly name: string;
+  /** Position inside `TupleValues`. */
+  readonly index: number;
+  /** Optional PostgreSQL column type name (`int4`, `text`, `bool`, etc.). */
+  readonly typeName?: string;
+  /** Hidden from `SELECT *` expansion (e.g. superseded USING/NATURAL raw side or synthetic internal slot). */
+  readonly hiddenFromStar?: boolean;
+  /** Only resolvable via `tableAlias.name`, skipped during unqualified column lookup. */
+  readonly qualifiedOnly?: boolean;
+  /** Synthetic internal slot (correlation / sublink / precomputed agg) hidden from unqualified column resolution. */
+  readonly internal?: boolean;
+}
+
+export type ColumnResolution =
+  | { kind: "local"; index: number; typeName?: string }
+  | {
+      kind: "outer";
+      outerDepth: number;
+      index: number;
+      key: string;
+      typeName?: string;
+    }
+  | { kind: "ambiguous"; description: string }
+  | { kind: "missing"; description: string };
+
+export class RowLayout {
+  public readonly slots: readonly ColumnSlot[];
+  public readonly parent?: RowLayout;
+  private readonly byQualified = new Map<string, number[]>();
+  private readonly byUnqualified = new Map<string, number[]>();
+  private readonly mergedUsingByCol = new Map<string, number>();
+
+  constructor(
+    slots: readonly ColumnSlot[],
+    options?: {
+      parent?: RowLayout;
+      mergedUsingColumns?: ReadonlyMap<string, number>;
+    }
+  ) {
+    this.slots = slots;
+    this.parent = options?.parent;
+    if (options?.mergedUsingColumns) {
+      for (const [k, idx] of options.mergedUsingColumns) {
+        this.mergedUsingByCol.set(k.toLowerCase(), idx);
+      }
+    }
+
+    for (const slot of slots) {
+      if (slot.internal) continue;
+      const colLower = slot.name.toLowerCase();
+      if (slot.tableAlias) {
+        const qKey = `${slot.tableAlias.toLowerCase()}.${colLower}`;
+        let qList = this.byQualified.get(qKey);
+        if (!qList) {
+          qList = [];
+          this.byQualified.set(qKey, qList);
+        }
+        qList.push(slot.index);
+      }
+      if (
+        !slot.qualifiedOnly &&
+        (!slot.hiddenFromStar || !this.mergedUsingByCol.has(colLower))
+      ) {
+        let uList = this.byUnqualified.get(colLower);
+        if (!uList) {
+          uList = [];
+          this.byUnqualified.set(colLower, uList);
+        }
+        uList.push(slot.index);
+      }
+    }
+  }
+
+  public get width(): number {
+    return this.slots.length;
+  }
+
+  public resolve(
+    qualifier: string | undefined,
+    colName: string
+  ): ColumnResolution {
+    return this.resolveInternal(qualifier, colName, 0);
+  }
+
+  private resolveInternal(
+    qualifier: string | undefined,
+    colName: string,
+    depth: number
+  ): ColumnResolution {
+    const colLower = colName.toLowerCase();
+    if (qualifier) {
+      const qKey = `${qualifier.toLowerCase()}.${colLower}`;
+      const hits = this.byQualified.get(qKey);
+      if (hits && hits.length === 1) {
+        const idx = hits[0]!;
+        const typeName = this.slots[idx]?.typeName;
+        return depth === 0
+          ? { kind: "local", index: idx, typeName }
+          : {
+              kind: "outer",
+              outerDepth: depth,
+              index: idx,
+              key: `${depth}:${idx}`,
+              typeName,
+            };
+      }
+      if (hits && hits.length > 1) {
+        return {
+          kind: "ambiguous",
+          description: `column reference "${qualifier}.${colName}" is ambiguous`,
+        };
+      }
+    } else {
+      const mergedIdx = this.mergedUsingByCol.get(colLower);
+      if (mergedIdx !== undefined) {
+        const typeName = this.slots[mergedIdx]?.typeName;
+        return depth === 0
+          ? { kind: "local", index: mergedIdx, typeName }
+          : {
+              kind: "outer",
+              outerDepth: depth,
+              index: mergedIdx,
+              key: `${depth}:${mergedIdx}`,
+              typeName,
+            };
+      }
+      const hits = this.byUnqualified.get(colLower);
+      if (hits && hits.length === 1) {
+        const idx = hits[0]!;
+        const typeName = this.slots[idx]?.typeName;
+        return depth === 0
+          ? { kind: "local", index: idx, typeName }
+          : {
+              kind: "outer",
+              outerDepth: depth,
+              index: idx,
+              key: `${depth}:${idx}`,
+              typeName,
+            };
+      }
+      if (hits && hits.length > 1) {
+        return {
+          kind: "ambiguous",
+          description: `column reference "${colName}" is ambiguous`,
+        };
+      }
+    }
+
+    if (this.parent) {
+      return this.parent.resolveInternal(qualifier, colName, depth + 1);
+    }
+
+    return {
+      kind: "missing",
+      description: qualifier
+        ? `column "${qualifier}.${colName}" does not exist`
+        : `column "${colName}" does not exist`,
+    };
+  }
+
+  public expandStar(
+    qualifier?: string
+  ): Array<{ name: string; index: number; tableAlias: string }> {
+    const out: Array<{ name: string; index: number; tableAlias: string }> = [];
+    if (qualifier) {
+      const qLower = qualifier.toLowerCase();
+      let matchedAlias = false;
+      for (const slot of this.slots) {
+        if (slot.internal) continue;
+        if (slot.tableAlias.toLowerCase() === qLower) {
+          matchedAlias = true;
+          out.push({
+            name: slot.name,
+            index: slot.index,
+            tableAlias: slot.tableAlias,
+          });
+        }
+      }
+      if (!matchedAlias) {
+        throw new LiveSqlValidationError(
+          `missing FROM-clause entry for table "${qualifier}"`
+        );
+      }
+      return out;
+    }
+
+    for (const slot of this.slots) {
+      if (slot.internal || slot.hiddenFromStar) continue;
+      out.push({
+        name: slot.name,
+        index: slot.index,
+        tableAlias: slot.tableAlias,
+      });
+    }
+    return out;
+  }
+}
+
+export type SublinkRuntimeValue =
+  | { kind: "exists"; value: boolean }
+  | { kind: "scalar"; count: number; value: unknown }
+  | { kind: "array"; values: readonly unknown[] }
+  | {
+      kind: "set";
+      totalRows: number;
+      hasNullScalar: boolean;
+      exactKeys: ReadonlySet<string>;
+      distinctValues: readonly unknown[];
+    };
+
+export const EMPTY_EXISTS_SUBLINK: SublinkRuntimeValue = {
+  kind: "exists",
+  value: false,
+};
+export const EMPTY_SCALAR_SUBLINK: SublinkRuntimeValue = {
+  kind: "scalar",
+  count: 0,
+  value: null,
+};
+export const EMPTY_ARRAY_SUBLINK: SublinkRuntimeValue = {
+  kind: "array",
+  values: [],
+};
+export const EMPTY_SET_SUBLINK: Extract<SublinkRuntimeValue, { kind: "set" }> = {
+  kind: "set",
+  totalRows: 0,
+  hasNullScalar: false,
+  exactKeys: new Set<string>(),
+  distinctValues: [],
+};
+
+export interface EvalContext {
+  readonly layout: RowLayout;
+  readonly params: readonly unknown[];
+  /** Maps outer correlation key (`"${outerDepth}:${index}"`) -> local slot index in `tuple` (or direct value map). */
+  readonly outerSlotMap?: ReadonlyMap<string, number>;
+  readonly outerDirectValues?: ReadonlyMap<string, unknown>;
+  /** Maps `AstNode` object identity (SubLink / FuncCall agg / window) -> local slot index or computed value. */
+  readonly sublinkSlotMap?: ReadonlyMap<object, number>;
+  readonly precomputedNodeValues?: ReadonlyMap<object, unknown>;
+}
+
+/**
+ * Produces a canonical, type-tagged string key for SQL equality (`=`) and `IS NOT DISTINCT FROM`
+ * hashing so `1` (`number`) and `1n` (`bigint`) hash identically while `"1"` (`string`), `true`,
+ * and `null` stay distinct.
+ */
+export function canonicalValueKey(val: unknown): string {
+  if (val === null || val === undefined) return "N";
+  if (val === JSON_NULL) return "JN:null";
+  if (typeof val === "boolean") return val ? "B:1" : "B:0";
+  if (typeof val === "number") {
+    if (Number.isNaN(val)) return "F:NaN";
+    if (Object.is(val, -0) || val === 0) return "D:0";
+    return `D:${val}`;
+  }
+  if (typeof val === "bigint") {
+    return `D:${val.toString(10)}`;
+  }
+  if (typeof val === "string") {
+    return `S:${JSON.stringify(val)}`;
+  }
+  if (val instanceof SqlTimestamp) {
+    return `TS:${val.micros.toString(10)}`;
+  }
+  if (val instanceof Date) {
+    return `TS:${(BigInt(val.getTime()) * 1000n).toString(10)}`;
+  }
+  if (val instanceof SqlRowTuple) {
+    return `R:[${val.elements.map(canonicalValueKey).join(",")}]`;
+  }
+  if (val instanceof Set) {
+    return `SET:[${[...val].map(canonicalValueKey).sort().join(",")}]`;
+  }
+  if (Array.isArray(val)) {
+    return `A:[${val.map(canonicalValueKey).join(",")}]`;
+  }
+  if (typeof val === "object") {
+    const rec = val as Record<string, unknown>;
+    const entries = Object.keys(rec)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalValueKey(rec[k])}`);
+    return `O:{${entries.join(",")}}`;
+  }
+  return `U:${String(val)}`;
+}
+
+export function containsAnyNull(val: unknown): boolean {
+  if (val === null || val === undefined) return true;
+  if (val instanceof SqlRowTuple) {
+    return val.elements.some(containsAnyNull);
+  }
+  return false;
+}
+
+function toNumericIfBothNumeric(
+  a: unknown,
+  b: unknown
+): [number | bigint, number | bigint] | null {
+  const na = parseNumericOperand(a);
+  if (na === null) return null;
+  const nb = parseNumericOperand(b);
+  if (nb === null) return null;
+  return [na, nb];
+}
+
+function parseNumericOperand(v: unknown): number | bigint | null {
+  if (typeof v === "number") return v;
+  if (typeof v === "bigint") return v;
+  if (typeof v === "string") {
+    const t = v.trim();
+    if (t.length === 0) return null;
+    if (/^-?\d+$/.test(t)) {
+      const n = Number(t);
+      return Number.isSafeInteger(n) ? n : BigInt(t);
+    }
+    const n = Number(t);
+    if (!Number.isNaN(n)) return n;
+  }
+  return null;
+}
+
+function compareNumbersOrBigInts(
+  a: number | bigint,
+  b: number | bigint
+): number {
+  if (typeof a === "number" && Number.isNaN(a)) {
+    return typeof b === "number" && Number.isNaN(b) ? 0 : 1;
+  }
+  if (typeof b === "number" && Number.isNaN(b)) {
+    return -1;
+  }
+  if (typeof a === typeof b) {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  const fa = Number(a);
+  const fb = Number(b);
+  if (Number.isSafeInteger(fa) && Number.isSafeInteger(fb)) {
+    return fa < fb ? -1 : fa > fb ? 1 : 0;
+  }
+  if (typeof a === "bigint" && typeof b === "number") {
+    if (!Number.isFinite(b)) return b > 0 ? -1 : 1;
+    const truncB = BigInt(Math.trunc(b));
+    if (a < truncB) return -1;
+    if (a > truncB) return 1;
+    const frac = b - Math.trunc(b);
+    return frac === 0 ? 0 : frac > 0 ? -1 : 1;
+  }
+  if (typeof a === "number" && typeof b === "bigint") {
+    return -compareNumbersOrBigInts(b, a);
+  }
+  return fa < fb ? -1 : fa > fb ? 1 : 0;
+}
+
+/**
+ * Compares two non-null SQL scalar/array/json values (`-1 | 0 | 1`).
+ */
+export function sqlCompareNonNull(a: unknown, b: unknown): number {
+  if (a === b) return 0;
+
+  if (
+    (typeof a === "number" || typeof a === "bigint") &&
+    (typeof b === "number" || typeof b === "bigint")
+  ) {
+    return compareNumbersOrBigInts(a, b);
+  }
+
+  if (
+    (typeof a === "number" || typeof a === "bigint" || typeof b === "number" || typeof b === "bigint") &&
+    (typeof a === "string" || typeof b === "string")
+  ) {
+    const pair = toNumericIfBothNumeric(a, b);
+    if (pair) return compareNumbersOrBigInts(pair[0], pair[1]);
+  }
+
+  if (typeof a === "boolean" || typeof b === "boolean") {
+    const ba = coerceToBool(a);
+    const bb = coerceToBool(b);
+    if (ba !== null && bb !== null) {
+      return ba === bb ? 0 : ba ? 1 : -1;
+    }
+  }
+
+  if (
+    a instanceof SqlTimestamp ||
+    b instanceof SqlTimestamp ||
+    a instanceof Date ||
+    b instanceof Date
+  ) {
+    const ma = extractTemporalMicros(a);
+    const mb = extractTemporalMicros(b);
+    if (ma !== null && mb !== null) {
+      return ma < mb ? -1 : ma > mb ? 1 : 0;
+    }
+  }
+
+  if (a instanceof SqlRowTuple && b instanceof SqlRowTuple) {
+    const len = Math.min(a.elements.length, b.elements.length);
+    for (let i = 0; i < len; i++) {
+      const cmp = sqlCompareTotalOrder(
+        a.elements[i],
+        b.elements[i],
+        "asc",
+        "last"
+      );
+      if (cmp !== 0) return cmp;
+    }
+    return a.elements.length - b.elements.length;
+  }
+
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const len = Math.min(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+      const cmp = sqlCompareTotalOrder(a[i], b[i], "asc", "last");
+      if (cmp !== 0) return cmp;
+    }
+    return a.length - b.length;
+  }
+
+  if (
+    typeof a === "object" &&
+    a !== null &&
+    typeof b === "object" &&
+    b !== null
+  ) {
+    const ka = canonicalValueKey(a);
+    const kb = canonicalValueKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  }
+
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+const MIN_PG_TIMESTAMP_MICROS = -(1n << 62n);
+const MAX_PG_TIMESTAMP_MICROS = (1n << 62n) - 1n;
+
+const PG_TIMESTAMP_RE =
+  /^\s*(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:\s*(Z|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?))?)?\s*$/i;
+
+export interface ParsedPgTimestamp {
+  readonly micros: bigint;
+  readonly dateOnlyMicros: bigint;
+  readonly isDateOnly: boolean;
+  readonly hasTz: boolean;
+}
+
+/**
+ * Parses a PostgreSQL ISO `date`, `timestamp`, or `timestamptz` string into 64-bit
+ * epoch microseconds (preserving full 6-digit microsecond precision and `±infinity`).
+ */
+export function parsePgTimestampMicros(raw: string): ParsedPgTimestamp | null {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "infinity" || lower === "+infinity") {
+    return {
+      micros: MAX_PG_TIMESTAMP_MICROS,
+      dateOnlyMicros: MAX_PG_TIMESTAMP_MICROS,
+      isDateOnly: false,
+      hasTz: true,
+    };
+  }
+  if (lower === "-infinity") {
+    return {
+      micros: MIN_PG_TIMESTAMP_MICROS,
+      dateOnlyMicros: MIN_PG_TIMESTAMP_MICROS,
+      isDateOnly: false,
+      hasTz: true,
+    };
+  }
+
+  const m = PG_TIMESTAMP_RE.exec(trimmed);
+  if (!m) return null;
+
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const checkDate = new Date(0);
+  checkDate.setUTCFullYear(year, month - 1, day);
+  checkDate.setUTCHours(0, 0, 0, 0);
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const dateOnlyMs = checkDate.getTime();
+  const dateOnlyMicros = BigInt(dateOnlyMs) * 1000n;
+
+  const isDateOnly = m[4] === undefined;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  let fracMicros = 0;
+
+  if (!isDateOnly) {
+    hour = Number(m[4]);
+    minute = Number(m[5]);
+    second = Number(m[6]);
+    const fracRaw = m[7] ?? "";
+    if (fracRaw.length > 0) {
+      const sixDigits = Number(fracRaw.slice(0, 6).padEnd(6, "0"));
+      const roundUp =
+        fracRaw.length >= 7 && Number(fracRaw[6]) >= 5 ? 1 : 0;
+      fracMicros = sixDigits + roundUp;
+    }
+    const isExact24 =
+      hour === 24 && minute === 0 && second === 0 && fracMicros === 0;
+    if (
+      !isExact24 &&
+      (hour < 0 ||
+        hour > 23 ||
+        minute < 0 ||
+        minute > 59 ||
+        second < 0 ||
+        second > 59)
+    ) {
+      return null;
+    }
+  }
+
+  let tzOffsetSec = 0;
+  const hasTz = m[8] !== undefined;
+  if (hasTz && m[8]!.toUpperCase() !== "Z") {
+    const sign = m[9] === "-" ? -1 : 1;
+    const tzH = Number(m[10]);
+    const tzM = m[11] !== undefined ? Number(m[11]) : 0;
+    const tzS = m[12] !== undefined ? Number(m[12]) : 0;
+    if (tzH > 15 || tzM > 59 || tzS > 59) return null;
+    tzOffsetSec = sign * (tzH * 3600 + tzM * 60 + tzS);
+  }
+
+  const timeOfDaySec = hour * 3600 + minute * 60 + second - tzOffsetSec;
+  const micros =
+    dateOnlyMicros + BigInt(timeOfDaySec) * 1_000_000n + BigInt(fracMicros);
+
+  return {
+    micros,
+    dateOnlyMicros,
+    isDateOnly,
+    hasTz,
+  };
+}
+
+function extractTemporalMicros(val: unknown): bigint | null {
+  if (val instanceof SqlTimestamp) return val.micros;
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    return Number.isNaN(ms) ? null : BigInt(ms) * 1000n;
+  }
+  const parsed = parsePgTimestampMicros(String(val));
+  if (!parsed) {
+    throw new LiveSqlValidationError(
+      `invalid input syntax for type timestamp: "${String(val)}"`
+    );
+  }
+  return parsed.micros;
+}
+
+function wrapTemporalSlotValue(val: unknown, typeName?: string): unknown {
+  if (val === null || val === undefined || val instanceof SqlTimestamp) {
+    return val;
+  }
+  if (!typeName || typeof val !== "string") return val;
+  const lower = typeName.toLowerCase();
+  if (
+    lower === "timestamptz" ||
+    lower === "timestamp" ||
+    lower === "date"
+  ) {
+    const parsed = parsePgTimestampMicros(val);
+    if (parsed) {
+      const micros = lower === "date" ? parsed.dateOnlyMicros : parsed.micros;
+      return new SqlTimestamp(val, micros, lower);
+    }
+  }
+  return val;
+}
+
+export function looksLikeTimestamp(s: string): boolean {
+  return PG_TIMESTAMP_RE.test(s);
+}
+
+export function normalizePgTimestamp(s: string): string {
+  let out = s.trim();
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(out)) {
+    out = out.replace(" ", "T");
+  }
+  if (/[+-]\d{2}$/.test(out)) {
+    out = `${out}:00`;
+  }
+  return out;
+}
+
+/**
+ * Total ordering comparator for `ORDER BY` / `DISTINCT ON` / `MIN` / `MAX` / Window frames.
+ * PostgreSQL defaults: `ASC` -> `NULLS LAST`, `DESC` -> `NULLS FIRST`.
+ */
+export function sqlCompareTotalOrder(
+  a: unknown,
+  b: unknown,
+  direction: "asc" | "desc" = "asc",
+  nulls?: "first" | "last"
+): number {
+  const aNull = a === null || a === undefined;
+  const bNull = b === null || b === undefined;
+  if (aNull && bNull) return 0;
+  const effectiveNulls = nulls ?? (direction === "asc" ? "last" : "first");
+  if (aNull) return effectiveNulls === "first" ? -1 : 1;
+  if (bNull) return effectiveNulls === "first" ? 1 : -1;
+
+  const cmp = sqlCompareNonNull(a, b);
+  return direction === "asc" ? cmp : -cmp;
+}
+
+/**
+ * Evaluates SQL 3-valued comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`), including
+ * multi-column `ROW(a, b)` composite tuples (`(1, NULL) = (2, 2)` -> `false`,
+ * `(1, NULL) = (1, 2)` -> `null`!).
+ */
+export function sqlCompareTriBool(
+  op: "=" | "!=" | "<" | "<=" | ">" | ">=",
+  left: unknown,
+  right: unknown
+): boolean | null {
+  if (left instanceof SqlRowTuple || right instanceof SqlRowTuple) {
+    const lElems =
+      left instanceof SqlRowTuple
+        ? left.elements
+        : Array.isArray(left)
+          ? left
+          : [left];
+    const rElems =
+      right instanceof SqlRowTuple
+        ? right.elements
+        : Array.isArray(right)
+          ? right
+          : [right];
+    if (lElems.length !== rElems.length) {
+      throw new LiveSqlValidationError(
+        `cannot compare record types with different column counts (${lElems.length} vs ${rElems.length})`
+      );
+    }
+
+    if (op === "=" || op === "!=") {
+      let sawNull = false;
+      for (let i = 0; i < lElems.length; i++) {
+        const sub = sqlCompareTriBool("=", lElems[i], rElems[i]);
+        if (sub === false) {
+          return op === "!=";
+        }
+        if (sub === null) {
+          sawNull = true;
+        }
+      }
+      if (sawNull) return null;
+      return op === "=";
+    }
+
+    // Lexicographic row comparison (`<`, `<=`, `>`, `>=`)
+    for (let i = 0; i < lElems.length; i++) {
+      const lv = lElems[i];
+      const rv = rElems[i];
+      if (lv === null || lv === undefined || rv === null || rv === undefined) {
+        return null;
+      }
+      const cmp = sqlCompareNonNull(lv, rv);
+      if (cmp !== 0) {
+        if (op === "<" || op === "<=") return cmp < 0;
+        return cmp > 0;
+      }
+    }
+    return op === "<=" || op === ">=";
+  }
+
+  if (left === null || left === undefined || right === null || right === undefined) {
+    return null;
+  }
+
+  const cmp = sqlCompareNonNull(left, right);
+  switch (op) {
+    case "=":
+      return cmp === 0;
+    case "!=":
+      return cmp !== 0;
+    case "<":
+      return cmp < 0;
+    case "<=":
+      return cmp <= 0;
+    case ">":
+      return cmp > 0;
+    case ">=":
+      return cmp >= 0;
+  }
+}
+
+export function sqlIsNotDistinctFrom(left: unknown, right: unknown): boolean {
+  if (left instanceof SqlRowTuple && right instanceof SqlRowTuple) {
+    if (left.elements.length !== right.elements.length) return false;
+    for (let i = 0; i < left.elements.length; i++) {
+      if (!sqlIsNotDistinctFrom(left.elements[i], right.elements[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const lNull = left === null || left === undefined;
+  const rNull = right === null || right === undefined;
+  if (lNull && rNull) return true;
+  if (lNull || rNull) return false;
+  return sqlCompareNonNull(left, right) === 0;
+}
+
+export function coerceToBool(val: unknown): boolean | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0;
+  if (typeof val === "bigint") return val !== 0n;
+  if (typeof val === "string") {
+    const s = val.trim().toLowerCase();
+    if (s === "t" || s === "true" || s === "y" || s === "yes" || s === "on" || s === "1") {
+      return true;
+    }
+    if (s === "f" || s === "false" || s === "n" || s === "no" || s === "off" || s === "0") {
+      return false;
+    }
+  }
+  throw new LiveSqlValidationError(`invalid input syntax for type boolean: "${String(val)}"`);
+}
+
+export function castSqlValue(val: unknown, typeNameNode?: TypeName): unknown {
+  if (val === null || val === undefined) return null;
+  if (!typeNameNode) return val;
+
+  const names = extractStringList(typeNameNode.names).map((s) => s.toLowerCase());
+  const baseType = names[names.length - 1] ?? "text";
+  const isArray = Boolean(
+    typeNameNode.arrayBounds && typeNameNode.arrayBounds.length > 0
+  );
+
+  if (isArray) {
+    const arr = Array.isArray(val)
+      ? val
+      : typeof val === "string"
+        ? pgArrayParser(val)
+        : [val];
+    return arr.map((item) => castScalarType(item, baseType));
+  }
+
+  return castScalarType(val, baseType);
+}
+
+function castScalarType(val: unknown, baseType: string): unknown {
+  if (val === null || val === undefined) return null;
+
+  switch (baseType) {
+    case "int2":
+    case "int4":
+    case "int":
+    case "integer":
+    case "smallint":
+    case "oid": {
+      if (typeof val === "boolean") return val ? 1 : 0;
+      if (typeof val === "bigint") return Number(val);
+      const n = Number(String(val).trim());
+      if (Number.isNaN(n)) {
+        throw new LiveSqlValidationError(
+          `invalid input syntax for type integer: "${String(val)}"`
+        );
+      }
+      return Math.round(n);
+    }
+    case "int8":
+    case "bigint": {
+      if (typeof val === "bigint") return val;
+      if (typeof val === "boolean") return val ? 1n : 0n;
+      if (typeof val === "number") return BigInt(Math.round(val));
+      const trimmed = String(val).trim();
+      if (/^-?\d+$/.test(trimmed)) {
+        const asNum = Number(trimmed);
+        return Number.isSafeInteger(asNum) ? asNum : BigInt(trimmed);
+      }
+      const n = Number(trimmed);
+      if (Number.isNaN(n)) {
+        throw new LiveSqlValidationError(
+          `invalid input syntax for type bigint: "${String(val)}"`
+        );
+      }
+      return Math.round(n);
+    }
+    case "float4":
+    case "float8":
+    case "real":
+    case "double":
+    case "numeric":
+    case "decimal": {
+      if (typeof val === "number") return val;
+      if (typeof val === "bigint") return Number(val);
+      const n = Number(String(val).trim());
+      if (Number.isNaN(n) && String(val).trim().toLowerCase() !== "nan") {
+        throw new LiveSqlValidationError(
+          `invalid input syntax for type numeric: "${String(val)}"`
+        );
+      }
+      return n;
+    }
+    case "bool":
+    case "boolean":
+      return coerceToBool(val);
+    case "text":
+    case "varchar":
+    case "bpchar":
+    case "char":
+    case "name":
+    case "uuid": {
+      if (val instanceof SqlTimestamp) return val.raw;
+      if (typeof val === "boolean") return val ? "true" : "false";
+      if (typeof val === "object") return JSON.stringify(val);
+      return String(val);
+    }
+    case "date":
+    case "timestamp":
+    case "timestamptz": {
+      if (val instanceof SqlTimestamp) {
+        if (val.kind === baseType) return val;
+        const parsed = parsePgTimestampMicros(val.raw);
+        const micros =
+          baseType === "date" && parsed ? parsed.dateOnlyMicros : val.micros;
+        return new SqlTimestamp(val.raw, micros, baseType);
+      }
+      if (val instanceof Date) {
+        const ms = val.getTime();
+        if (Number.isNaN(ms)) {
+          throw new LiveSqlValidationError(
+            `invalid input syntax for type ${baseType}: "Invalid Date"`
+          );
+        }
+        const iso =
+          baseType === "date" ? val.toISOString().slice(0, 10) : val.toISOString();
+        const parsed = parsePgTimestampMicros(iso)!;
+        return new SqlTimestamp(
+          iso,
+          baseType === "date" ? parsed.dateOnlyMicros : parsed.micros,
+          baseType
+        );
+      }
+      const rawStr = String(val);
+      const parsed = parsePgTimestampMicros(rawStr);
+      if (!parsed) {
+        throw new LiveSqlValidationError(
+          `invalid input syntax for type ${baseType}: "${rawStr}"`
+        );
+      }
+      const micros =
+        baseType === "date" ? parsed.dateOnlyMicros : parsed.micros;
+      return new SqlTimestamp(rawStr, micros, baseType);
+    }
+    case "json":
+    case "jsonb": {
+      if (val === JSON_NULL) return JSON_NULL;
+      if (typeof val === "string") {
+        const parsed: unknown = JSON.parse(val);
+        return parsed === null ? JSON_NULL : parsed;
+      }
+      return val;
+    }
+    default:
+      return val;
+  }
+}
+
+/**
+ * Evaluates a SQL predicate in 3-valued boolean context (`true | false | null`),
+ * returning `true` iff the predicate evaluates to SQL `TRUE`.
+ */
+export function evalSqlPredicate(
+  node: Node | undefined,
+  tuple: TupleValues,
+  ctx: EvalContext
+): boolean {
+  if (!node) return true;
+  const v = evalSqlExpr(node, tuple, ctx);
+  if (v === null || v === undefined) return false;
+  return coerceToBool(v) === true;
+}
+
+/**
+ * Evaluates any PostgreSQL scalar expression AST node against `tuple` and `ctx`.
+ */
+export function evalSqlExpr(
+  node: Node | undefined,
+  tuple: TupleValues,
+  ctx: EvalContext
+): unknown {
+  if (!node) return null;
+
+  if (ctx.precomputedNodeValues?.has(node)) {
+    return ctx.precomputedNodeValues.get(node);
+  }
+  if (ctx.sublinkSlotMap?.has(node)) {
+    const slotIdx = ctx.sublinkSlotMap.get(node)!;
+    if ("SubLink" in node && node.SubLink) {
+      const subVal = tuple[slotIdx] as SublinkRuntimeValue | null | undefined;
+      return evalSubLinkResult(node.SubLink, subVal, tuple, ctx);
+    }
+    return tuple[slotIdx] ?? null;
+  }
+
+  if ("A_Const" in node && node.A_Const) {
+    return decodeAConst(node.A_Const);
+  }
+
+  if ("ParamRef" in node && node.ParamRef) {
+    const idx = (node.ParamRef.number ?? 1) - 1;
+    if (idx < 0 || idx >= ctx.params.length) {
+      throw new LiveSqlValidationError(
+        `there is no parameter $${(node.ParamRef.number ?? 1)}`
+      );
+    }
+    const v = ctx.params[idx];
+    return v === undefined ? null : v;
+  }
+
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    if (fields.length === 1) {
+      if ("A_Star" in fields[0]!) {
+        const obj: Record<string, unknown> = {};
+        for (const col of ctx.layout.expandStar()) {
+          obj[col.name] = tuple[col.index] ?? null;
+        }
+        return obj;
+      }
+      const colName = extractPgString(fields[0]);
+      if (colName === null) return null;
+      return readResolvedColumn(ctx.layout.resolve(undefined, colName), tuple, ctx);
+    }
+    if (fields.length >= 2) {
+      const qualifier = extractPgString(fields[fields.length - 2]) ?? undefined;
+      const last = fields[fields.length - 1]!;
+      if ("A_Star" in last) {
+        const obj: Record<string, unknown> = {};
+        for (const col of ctx.layout.expandStar(qualifier)) {
+          obj[col.name] = tuple[col.index] ?? null;
+        }
+        return obj;
+      }
+      const colName = extractPgString(last) ?? "";
+      return readResolvedColumn(ctx.layout.resolve(qualifier, colName), tuple, ctx);
+    }
+    return null;
+  }
+
+  if ("TypeCast" in node && node.TypeCast) {
+    const inner = evalSqlExpr(node.TypeCast.arg, tuple, ctx);
+    return castSqlValue(inner, node.TypeCast.typeName);
+  }
+
+  if ("BoolExpr" in node && node.BoolExpr) {
+    const op = node.BoolExpr.boolop;
+    const args = node.BoolExpr.args ?? [];
+    if (op === "NOT_EXPR") {
+      const v = coerceToBool(evalSqlExpr(args[0], tuple, ctx));
+      return v === null ? null : !v;
+    }
+    if (op === "AND_EXPR") {
+      let sawNull = false;
+      for (const arg of args) {
+        const v = coerceToBool(evalSqlExpr(arg, tuple, ctx));
+        if (v === false) return false;
+        if (v === null) sawNull = true;
+      }
+      return sawNull ? null : true;
+    }
+    if (op === "OR_EXPR") {
+      let sawNull = false;
+      for (const arg of args) {
+        const v = coerceToBool(evalSqlExpr(arg, tuple, ctx));
+        if (v === true) return true;
+        if (v === null) sawNull = true;
+      }
+      return sawNull ? null : false;
+    }
+  }
+
+  if ("NullTest" in node && node.NullTest) {
+    const val = evalSqlExpr(node.NullTest.arg, tuple, ctx);
+    if (val instanceof SqlRowTuple) {
+      // Postgres SQL spec: ROW(a, b) IS NULL is true iff ALL fields are NULL;
+      // ROW(a, b) IS NOT NULL is true iff ALL fields are NOT NULL!
+      if (node.NullTest.nulltesttype === "IS_NOT_NULL") {
+        return val.elements.every((e) => e !== null && e !== undefined);
+      }
+      return val.elements.every((e) => e === null || e === undefined);
+    }
+    const isNull = val === null || val === undefined;
+    return node.NullTest.nulltesttype === "IS_NOT_NULL" ? !isNull : isNull;
+  }
+
+  if ("BooleanTest" in node && node.BooleanTest) {
+    const raw = evalSqlExpr(node.BooleanTest.arg, tuple, ctx);
+    const b = raw === null || raw === undefined ? null : coerceToBool(raw);
+    switch (node.BooleanTest.booltesttype) {
+      case "IS_TRUE":
+        return b === true;
+      case "IS_NOT_TRUE":
+        return b !== true;
+      case "IS_FALSE":
+        return b === false;
+      case "IS_NOT_FALSE":
+        return b !== false;
+      case "IS_UNKNOWN":
+        return b === null;
+      case "IS_NOT_UNKNOWN":
+        return b !== null;
+      default:
+        return false;
+    }
+  }
+
+  if ("A_Expr" in node && node.A_Expr) {
+    return evalAExpr(node.A_Expr, tuple, ctx);
+  }
+
+  if ("CaseExpr" in node && node.CaseExpr) {
+    const hasSwitchArg = Boolean(node.CaseExpr.arg);
+    const switchVal = hasSwitchArg
+      ? evalSqlExpr(node.CaseExpr.arg, tuple, ctx)
+      : undefined;
+
+    for (const wNode of node.CaseExpr.args ?? []) {
+      if (!("CaseWhen" in wNode) || !wNode.CaseWhen) continue;
+      const cw = wNode.CaseWhen;
+      if (hasSwitchArg) {
+        const candidate = evalSqlExpr(cw.expr, tuple, ctx);
+        if (sqlCompareTriBool("=", switchVal, candidate) === true) {
+          return evalSqlExpr(cw.result, tuple, ctx);
+        }
+      } else {
+        if (evalSqlPredicate(cw.expr, tuple, ctx)) {
+          return evalSqlExpr(cw.result, tuple, ctx);
+        }
+      }
+    }
+    return node.CaseExpr.defresult
+      ? evalSqlExpr(node.CaseExpr.defresult, tuple, ctx)
+      : null;
+  }
+
+  if ("CoalesceExpr" in node && node.CoalesceExpr) {
+    for (const arg of node.CoalesceExpr.args ?? []) {
+      const v = evalSqlExpr(arg, tuple, ctx);
+      if (v !== null && v !== undefined) return v;
+    }
+    return null;
+  }
+
+  if ("MinMaxExpr" in node && node.MinMaxExpr) {
+    const isLeast = node.MinMaxExpr.op === "IS_LEAST";
+    let best: unknown = null;
+    for (const arg of node.MinMaxExpr.args ?? []) {
+      const v = evalSqlExpr(arg, tuple, ctx);
+      if (v === null || v === undefined) continue;
+      if (best === null) {
+        best = v;
+      } else {
+        const cmp = sqlCompareNonNull(v, best);
+        if ((isLeast && cmp < 0) || (!isLeast && cmp > 0)) {
+          best = v;
+        }
+      }
+    }
+    return best;
+  }
+
+  if ("RowExpr" in node && node.RowExpr) {
+    const elems = (node.RowExpr.args ?? []).map((a) => evalSqlExpr(a, tuple, ctx));
+    return new SqlRowTuple(elems);
+  }
+
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
+    return (node.A_ArrayExpr.elements ?? []).map((e) => evalSqlExpr(e, tuple, ctx));
+  }
+
+  if ("A_Indirection" in node && node.A_Indirection) {
+    let cur = evalSqlExpr(node.A_Indirection.arg, tuple, ctx);
+    for (const ind of node.A_Indirection.indirection ?? []) {
+      if (cur === null || cur === undefined) return null;
+      if ("A_Indices" in ind && ind.A_Indices) {
+        if (!Array.isArray(cur)) return null;
+        if (ind.A_Indices.is_slice) {
+          const lo = ind.A_Indices.lidx
+            ? Number(evalSqlExpr(ind.A_Indices.lidx, tuple, ctx))
+            : 1;
+          const hi = ind.A_Indices.uidx
+            ? Number(evalSqlExpr(ind.A_Indices.uidx, tuple, ctx))
+            : cur.length;
+          if (Number.isNaN(lo) || Number.isNaN(hi)) return null;
+          // Postgres 1-based inclusive slice [lo..hi]
+          cur = cur.slice(Math.max(0, lo - 1), Math.max(0, hi));
+        } else {
+          const idx1 = Number(evalSqlExpr(ind.A_Indices.uidx, tuple, ctx));
+          if (Number.isNaN(idx1) || idx1 < 1 || idx1 > cur.length) {
+            cur = null;
+          } else {
+            cur = cur[idx1 - 1] ?? null;
+          }
+        }
+      } else if ("String" in ind) {
+        const field = extractPgString(ind);
+        if (field !== null && typeof cur === "object" && cur !== null) {
+          cur = (cur as Record<string, unknown>)[field] ?? null;
+        } else {
+          cur = null;
+        }
+      }
+    }
+    return cur;
+  }
+
+  if ("FuncCall" in node && node.FuncCall) {
+    return evalScalarFuncCall(node.FuncCall, tuple, ctx);
+  }
+
+  if ("NullIf" in node && node.NullIf) {
+    const args = (node.NullIf as { args?: Node[] }).args ?? [];
+    const a = evalSqlExpr(args[0], tuple, ctx);
+    const b = evalSqlExpr(args[1], tuple, ctx);
+    return sqlCompareTriBool("=", a, b) === true ? null : a;
+  }
+
+  if ("SubLink" in node && node.SubLink) {
+    throw new LiveSqlValidationError(
+      "Internal planner error: unlowered SubLink reached scalar evaluator"
+    );
+  }
+
+  return null;
+}
+
+function readResolvedColumn(
+  res: ColumnResolution,
+  tuple: TupleValues,
+  ctx: EvalContext
+): unknown {
+  if (res.kind === "local") {
+    return wrapTemporalSlotValue(tuple[res.index] ?? null, res.typeName);
+  }
+  if (res.kind === "outer") {
+    const mappedIdx = ctx.outerSlotMap?.get(res.key);
+    if (mappedIdx !== undefined) {
+      return wrapTemporalSlotValue(tuple[mappedIdx] ?? null, res.typeName);
+    }
+    if (ctx.outerDirectValues?.has(res.key)) {
+      return wrapTemporalSlotValue(
+        ctx.outerDirectValues.get(res.key) ?? null,
+        res.typeName
+      );
+    }
+    throw new LiveSqlValidationError(
+      `Internal planner error: unbound outer correlation key "${res.key}"`
+    );
+  }
+  throw new LiveSqlValidationError(res.description);
+}
+
+export function evalSubLinkResult(
+  subLink: SubLink,
+  runtimeVal: SublinkRuntimeValue | null | undefined,
+  tuple: TupleValues,
+  ctx: EvalContext
+): unknown {
+  const type = subLink.subLinkType;
+  if (type === "EXISTS_SUBLINK") {
+    if (!runtimeVal || runtimeVal.kind !== "exists") return false;
+    return runtimeVal.value;
+  }
+
+  if (type === "EXPR_SUBLINK") {
+    if (!runtimeVal || runtimeVal.kind !== "scalar" || runtimeVal.count === 0) {
+      return null;
+    }
+    if (runtimeVal.count > 1) {
+      throw new LiveSqlValidationError(
+        "more than one row returned by a subquery used as an expression"
+      );
+    }
+    return runtimeVal.value;
+  }
+
+  if (type === "ARRAY_SUBLINK") {
+    if (!runtimeVal || runtimeVal.kind !== "array") return [];
+    return [...runtimeVal.values];
+  }
+
+  // ANY_SUBLINK (`IN` / `op ANY`) or ALL_SUBLINK (`op ALL`)
+  const setVal =
+    runtimeVal && runtimeVal.kind === "set" ? runtimeVal : EMPTY_SET_SUBLINK;
+  const isAll = type === "ALL_SUBLINK";
+  if (setVal.totalRows === 0) {
+    // Empty set: `x = ANY(empty)` is FALSE; `x > ALL(empty)` is TRUE!
+    return isAll;
+  }
+
+  const lhs = evalSqlExpr(subLink.testexpr, tuple, ctx);
+  const rawOp = extractQualifiedNameLast(subLink.operName) || "=";
+  const op = normalizeComparisonOp(rawOp);
+
+  // Fast O(1) path for non-tuple scalar `IN` / `= ANY`
+  if (
+    !isAll &&
+    op === "=" &&
+    !(lhs instanceof SqlRowTuple)
+  ) {
+    if (lhs === null || lhs === undefined) {
+      return null;
+    }
+    if (setVal.exactKeys.has(canonicalValueKey(lhs))) {
+      return true;
+    }
+    return setVal.hasNullScalar ? null : false;
+  }
+
+  let sawNull = false;
+  for (const rhs of setVal.distinctValues) {
+    const cmp = op
+      ? sqlCompareTriBool(op, lhs, rhs)
+      : evalBinaryOperator(rawOp, lhs, rhs);
+    const tri = cmp === null || cmp === undefined ? null : coerceToBool(cmp);
+    if (!isAll) {
+      if (tri === true) return true;
+      if (tri === null) sawNull = true;
+    } else {
+      if (tri === false) return false;
+      if (tri === null) sawNull = true;
+    }
+  }
+
+  if (sawNull) return null;
+  return isAll;
+}
+
+function normalizeComparisonOp(
+  op: string
+): "=" | "!=" | "<" | "<=" | ">" | ">=" | null {
+  switch (op) {
+    case "=":
+      return "=";
+    case "!=":
+    case "<>":
+      return "!=";
+    case "<":
+      return "<";
+    case "<=":
+      return "<=";
+    case ">":
+      return ">";
+    case ">=":
+      return ">=";
+    default:
+      return null;
+  }
+}
+
+function evalAExpr(
+  expr: A_Expr,
+  tuple: TupleValues,
+  ctx: EvalContext
+): unknown {
+  const kind = expr.kind;
+  const opName = extractQualifiedNameLast(expr.name);
+
+  if (kind === "AEXPR_DISTINCT" || kind === "AEXPR_NOT_DISTINCT") {
+    const l = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+    const same = sqlIsNotDistinctFrom(l, r);
+    return kind === "AEXPR_NOT_DISTINCT" ? same : !same;
+  }
+
+  if (kind === "AEXPR_NULLIF") {
+    const l = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+    return sqlCompareTriBool("=", l, r) === true ? null : l;
+  }
+
+  if (kind === "AEXPR_IN") {
+    const isNotIn = opName === "<>";
+    const lhs = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const items =
+      expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
+    if (items.length === 0) return isNotIn;
+
+    let sawNull = false;
+    for (const item of items) {
+      const rhs = evalSqlExpr(item, tuple, ctx);
+      const eq = sqlCompareTriBool("=", lhs, rhs);
+      if (eq === true) return !isNotIn;
+      if (eq === null) sawNull = true;
+    }
+    if (sawNull) return null;
+    return isNotIn;
+  }
+
+  if (
+    kind === "AEXPR_BETWEEN" ||
+    kind === "AEXPR_NOT_BETWEEN" ||
+    kind === "AEXPR_BETWEEN_SYM" ||
+    kind === "AEXPR_NOT_BETWEEN_SYM"
+  ) {
+    const val = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const items =
+      expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
+    let lo = evalSqlExpr(items[0], tuple, ctx);
+    let hi = evalSqlExpr(items[1], tuple, ctx);
+    const isSym =
+      kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
+    if (
+      isSym &&
+      lo !== null &&
+      lo !== undefined &&
+      hi !== null &&
+      hi !== undefined &&
+      sqlCompareNonNull(lo, hi) > 0
+    ) {
+      [lo, hi] = [hi, lo];
+    }
+    const ge = sqlCompareTriBool(">=", val, lo);
+    const le = sqlCompareTriBool("<=", val, hi);
+    let between: boolean | null;
+    if (ge === false || le === false) between = false;
+    else if (ge === null || le === null) between = null;
+    else between = true;
+
+    const negated =
+      kind === "AEXPR_NOT_BETWEEN" || kind === "AEXPR_NOT_BETWEEN_SYM";
+    return between === null ? null : negated ? !between : between;
+  }
+
+  if (kind === "AEXPR_LIKE" || kind === "AEXPR_ILIKE") {
+    const l = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+    if (l === null || l === undefined || r === null || r === undefined) {
+      return null;
+    }
+    const caseInsensitive = kind === "AEXPR_ILIKE" || opName.endsWith("*");
+    const negated = opName.startsWith("!");
+    const matched = evalSqlLike(String(l), String(r), caseInsensitive);
+    return negated ? !matched : matched;
+  }
+
+  if (kind === "AEXPR_OP_ANY" || kind === "AEXPR_OP_ALL") {
+    const isAll = kind === "AEXPR_OP_ALL";
+    const lhs = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const rhsArr = evalSqlExpr(expr.rexpr, tuple, ctx);
+    if (rhsArr === null || rhsArr === undefined) return null;
+    const arr = Array.isArray(rhsArr)
+      ? rhsArr
+      : typeof rhsArr === "string"
+        ? pgArrayParser(rhsArr)
+        : [rhsArr];
+    if (arr.length === 0) return isAll;
+    let sawNull = false;
+    const cmpOp = normalizeComparisonOp(opName);
+    for (const elem of arr) {
+      const res = cmpOp
+        ? sqlCompareTriBool(cmpOp, lhs, elem)
+        : evalBinaryOperator(opName, lhs, elem);
+      const tri = res === null || res === undefined ? null : coerceToBool(res);
+      if (!isAll) {
+        if (tri === true) return true;
+        if (tri === null) sawNull = true;
+      } else {
+        if (tri === false) return false;
+        if (tri === null) sawNull = true;
+      }
+    }
+    return sawNull ? null : isAll;
+  }
+
+  // Unary prefix operator (`expr.lexpr` absent)
+  if (!expr.lexpr) {
+    const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+    if (r === null || r === undefined) return null;
+    switch (opName) {
+      case "-":
+        return typeof r === "bigint" ? -r : -Number(r);
+      case "+":
+        return typeof r === "bigint" ? r : Number(r);
+      case "@":
+        return typeof r === "bigint" ? (r < 0n ? -r : r) : Math.abs(Number(r));
+      case "~":
+        return typeof r === "bigint" ? ~r : ~Number(r);
+      default:
+        throw new LiveSqlValidationError(`Unsupported unary operator "${opName}"`);
+    }
+  }
+
+  const l = evalSqlExpr(expr.lexpr, tuple, ctx);
+  const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+  return evalBinaryOperator(opName, l, r);
+}
+
+function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
+  const cmpOp = normalizeComparisonOp(op);
+  if (cmpOp) {
+    return sqlCompareTriBool(cmpOp, l, r);
+  }
+
+  if (l === null || l === undefined || r === null || r === undefined) {
+    return null;
+  }
+
+  switch (op) {
+    case "||": {
+      if (Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
+      if (Array.isArray(l)) return [...l, r];
+      if (Array.isArray(r)) return [l, ...r];
+      return `${String(l)}${String(r)}`;
+    }
+    case "+":
+    case "-":
+    case "*":
+    case "/":
+    case "%":
+    case "^":
+    case "&":
+    case "|":
+    case "#":
+    case "<<":
+    case ">>":
+      return evalNumericOp(op, l, r);
+
+    case "~~":
+      return evalSqlLike(String(l), String(r), false);
+    case "!~~":
+      return !evalSqlLike(String(l), String(r), false);
+    case "~~*":
+      return evalSqlLike(String(l), String(r), true);
+    case "!~~*":
+      return !evalSqlLike(String(l), String(r), true);
+
+    case "~":
+      return new RegExp(String(r)).test(String(l));
+    case "!~":
+      return !new RegExp(String(r)).test(String(l));
+    case "~*":
+      return new RegExp(String(r), "i").test(String(l));
+    case "!~*":
+      return !new RegExp(String(r), "i").test(String(l));
+
+    // JSON / JSONB extraction & containment operators
+    case "->": {
+      if (l === JSON_NULL) return null;
+      const obj = typeof l === "string" ? safeJsonParse(l) : l;
+      if (obj === null || typeof obj !== "object") return null;
+      if (Array.isArray(obj)) {
+        const idx = Number(r);
+        if (!Number.isInteger(idx)) return null;
+        const resolved = idx < 0 ? obj.length + idx : idx;
+        if (resolved < 0 || resolved >= obj.length) return null;
+        const elem = obj[resolved];
+        return elem === null || elem === JSON_NULL ? JSON_NULL : (elem ?? null);
+      }
+      const key = String(r);
+      if (!Object.prototype.hasOwnProperty.call(obj, key)) return null;
+      const prop = (obj as Record<string, unknown>)[key];
+      return prop === null || prop === JSON_NULL ? JSON_NULL : (prop ?? null);
+    }
+    case "->>": {
+      const extracted = evalBinaryOperator("->", l, r);
+      if (
+        extracted === null ||
+        extracted === undefined ||
+        extracted === JSON_NULL
+      ) {
+        return null;
+      }
+      return typeof extracted === "object"
+        ? JSON.stringify(extracted)
+        : String(extracted);
+    }
+    case "#>":
+    case "#>>": {
+      const pathArr = Array.isArray(r)
+        ? r.map(String)
+        : typeof r === "string"
+          ? pgArrayParser(r).map(String)
+          : [String(r)];
+      let cur: unknown =
+        l === JSON_NULL ? JSON_NULL : typeof l === "string" ? safeJsonParse(l) : l;
+      if (cur === null && typeof l === "string" && l.trim() === "null") {
+        cur = JSON_NULL;
+      }
+      for (const seg of pathArr) {
+        if (
+          cur === null ||
+          cur === undefined ||
+          cur === JSON_NULL ||
+          typeof cur !== "object"
+        ) {
+          return null;
+        }
+        if (Array.isArray(cur)) {
+          const idx = Number(seg);
+          if (!Number.isInteger(idx)) return null;
+          const resolved = idx < 0 ? cur.length + idx : idx;
+          if (resolved < 0 || resolved >= cur.length) return null;
+          const elem = cur[resolved];
+          cur = elem === null || elem === JSON_NULL ? JSON_NULL : elem;
+        } else {
+          if (!Object.prototype.hasOwnProperty.call(cur, seg)) return null;
+          const prop = (cur as Record<string, unknown>)[seg];
+          cur = prop === null || prop === JSON_NULL ? JSON_NULL : prop;
+        }
+      }
+      if (cur === null || cur === undefined) return null;
+      if (op === "#>>") {
+        if (cur === JSON_NULL) return null;
+        return typeof cur === "object" ? JSON.stringify(cur) : String(cur);
+      }
+      return cur;
+    }
+    case "@>": {
+      if (Array.isArray(l) && Array.isArray(r)) {
+        const lSet = new Set(l.map(canonicalValueKey));
+        return r.every((item) => lSet.has(canonicalValueKey(item)));
+      }
+      const jl = typeof l === "string" ? safeJsonParse(l) : l;
+      const jr = typeof r === "string" ? safeJsonParse(r) : r;
+      return jsonContains(jl, jr);
+    }
+    case "<@": {
+      return evalBinaryOperator("@>", r, l);
+    }
+    case "&&": {
+      if (Array.isArray(l) && Array.isArray(r)) {
+        const lSet = new Set(l.map(canonicalValueKey));
+        return r.some((item) => lSet.has(canonicalValueKey(item)));
+      }
+      return false;
+    }
+    case "?": {
+      const obj = typeof l === "string" ? safeJsonParse(l) : l;
+      if (Array.isArray(obj)) return obj.includes(String(r));
+      if (obj && typeof obj === "object") {
+        return Object.prototype.hasOwnProperty.call(obj, String(r));
+      }
+      return false;
+    }
+    default:
+      throw new LiveSqlValidationError(`Unsupported SQL operator "${op}"`);
+  }
+}
+
+function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
+  if (typeof l === "bigint" && typeof r === "bigint") {
+    switch (op) {
+      case "+":
+        return l + r;
+      case "-":
+        return l - r;
+      case "*":
+        return l * r;
+      case "/":
+        if (r === 0n) throw new LiveSqlValidationError("division by zero");
+        return l / r;
+      case "%":
+        if (r === 0n) throw new LiveSqlValidationError("division by zero");
+        return l % r;
+      case "&":
+        return l & r;
+      case "|":
+        return l | r;
+      case "#":
+        return l ^ r;
+      case "<<":
+        return l << r;
+      case ">>":
+        return l >> r;
+    }
+  }
+
+  const nl = Number(l);
+  const nr = Number(r);
+  const bothInts =
+    Number.isInteger(nl) &&
+    Number.isInteger(nr) &&
+    typeof l !== "string" &&
+    typeof r !== "string" &&
+    !/\./.test(String(l)) &&
+    !/\./.test(String(r));
+
+  switch (op) {
+    case "+":
+      return nl + nr;
+    case "-":
+      return nl - nr;
+    case "*":
+      return nl * nr;
+    case "/": {
+      if (nr === 0) throw new LiveSqlValidationError("division by zero");
+      // PostgreSQL integer division truncates toward zero: `5 / 2 === 2`
+      return bothInts ? Math.trunc(nl / nr) : nl / nr;
+    }
+    case "%": {
+      if (nr === 0) throw new LiveSqlValidationError("division by zero");
+      return nl % nr;
+    }
+    case "^":
+      return Math.pow(nl, nr);
+    case "&":
+      return nl & nr;
+    case "|":
+      return nl | nr;
+    case "#":
+      return nl ^ nr;
+    case "<<":
+      return nl << nr;
+    case ">>":
+      return nl >> nr;
+    default:
+      return Number.NaN;
+  }
+}
+
+function evalSqlLike(
+  str: string,
+  pattern: string,
+  caseInsensitive: boolean,
+  escapeChar = "\\"
+): boolean {
+  let regexStr = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (escapeChar && ch === escapeChar && i + 1 < pattern.length) {
+      i++;
+      regexStr += escapeRegExpChar(pattern[i]!);
+    } else if (ch === "%") {
+      regexStr += "[\\s\\S]*";
+    } else if (ch === "_") {
+      regexStr += "[\\s\\S]";
+    } else {
+      regexStr += escapeRegExpChar(ch);
+    }
+  }
+  regexStr += "$";
+  return new RegExp(regexStr, caseInsensitive ? "i" : "").test(str);
+}
+
+function escapeRegExpChar(ch: string): string {
+  return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function safeJsonParse(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function jsonContains(container: unknown, needle: unknown): boolean {
+  if (needle === null || typeof needle !== "object") {
+    return canonicalValueKey(container) === canonicalValueKey(needle);
+  }
+  if (Array.isArray(needle)) {
+    if (!Array.isArray(container)) return false;
+    return needle.every((nElem) =>
+      container.some((cElem) => jsonContains(cElem, nElem))
+    );
+  }
+  if (!container || typeof container !== "object" || Array.isArray(container)) {
+    return false;
+  }
+  const cRec = container as Record<string, unknown>;
+  const nRec = needle as Record<string, unknown>;
+  for (const [k, v] of Object.entries(nRec)) {
+    if (!Object.prototype.hasOwnProperty.call(cRec, k)) return false;
+    if (!jsonContains(cRec[k], v)) return false;
+  }
+  return true;
+}
+
+function evalScalarFuncCall(
+  fc: FuncCall,
+  tuple: TupleValues,
+  ctx: EvalContext
+): unknown {
+  const fnName = extractQualifiedNameLast(fc.funcname).toLowerCase();
+  const rawArgs = fc.args ?? [];
+
+  if (fnName === "coalesce") {
+    for (const a of rawArgs) {
+      const v = evalSqlExpr(a, tuple, ctx);
+      if (v !== null && v !== undefined) return v;
+    }
+    return null;
+  }
+  if (fnName === "nullif") {
+    const a = evalSqlExpr(rawArgs[0], tuple, ctx);
+    const b = evalSqlExpr(rawArgs[1], tuple, ctx);
+    return sqlCompareTriBool("=", a, b) === true ? null : a;
+  }
+
+  const args = rawArgs.map((a) => evalSqlExpr(a, tuple, ctx));
+
+  // Non-strict functions (handle NULL args themselves)
+  switch (fnName) {
+    case "concat":
+      return args.map((a) => (a === null || a === undefined ? "" : String(a))).join("");
+    case "concat_ws": {
+      const sep = args[0];
+      if (sep === null || sep === undefined) return null;
+      return args
+        .slice(1)
+        .filter((a) => a !== null && a !== undefined)
+        .map(String)
+        .join(String(sep));
+    }
+    case "json_build_object":
+    case "jsonb_build_object": {
+      const out: Record<string, unknown> = {};
+      for (let i = 0; i + 1 < args.length; i += 2) {
+        const k = args[i];
+        if (k === null || k === undefined) {
+          throw new LiveSqlValidationError("null value not allowed for object key");
+        }
+        out[String(k)] = args[i + 1] ?? null;
+      }
+      return out;
+    }
+    case "json_build_array":
+    case "jsonb_build_array":
+      return args.map((a) => (a === undefined ? null : a));
+    case "num_nonnulls":
+      return args.filter((a) => a !== null && a !== undefined).length;
+    case "num_nulls":
+      return args.filter((a) => a === null || a === undefined).length;
+  }
+
+  // Strict functions: if any argument is NULL, return NULL
+  if (args.some((a) => a === null || a === undefined)) {
+    return null;
+  }
+
+  switch (fnName) {
+    // String functions
+    case "lower":
+      return String(args[0]).toLowerCase();
+    case "upper":
+      return String(args[0]).toUpperCase();
+    case "initcap":
+      return String(args[0])
+        .toLowerCase()
+        .replace(/(?:^|[^a-z0-9])[a-z]/g, (m) => m.toUpperCase());
+    case "length":
+    case "char_length":
+    case "character_length":
+      return [...String(args[0])].length;
+    case "octet_length":
+      return Buffer.byteLength(String(args[0]), "utf8");
+    case "btrim":
+    case "trim": {
+      const s = String(args[0]);
+      if (args.length < 2) return s.trim();
+      const chars = escapeCharClass(String(args[1]));
+      return s.replace(new RegExp(`^[${chars}]+|[${chars}]+$`, "gu"), "");
+    }
+    case "ltrim": {
+      const s = String(args[0]);
+      if (args.length < 2) return s.replace(/^\s+/, "");
+      const chars = escapeCharClass(String(args[1]));
+      return s.replace(new RegExp(`^[${chars}]+`, "gu"), "");
+    }
+    case "rtrim": {
+      const s = String(args[0]);
+      if (args.length < 2) return s.replace(/\s+$/, "");
+      const chars = escapeCharClass(String(args[1]));
+      return s.replace(new RegExp(`[${chars}]+$`, "gu"), "");
+    }
+    case "substr":
+    case "substring": {
+      const chars = [...String(args[0])];
+      const start1 = Number(args[1]);
+      const startIdx = Math.max(0, start1 - 1);
+      if (args.length >= 3) {
+        const len = Math.max(0, Number(args[2]) + Math.min(0, start1 - 1));
+        return chars.slice(startIdx, startIdx + len).join("");
+      }
+      return chars.slice(startIdx).join("");
+    }
+    case "left": {
+      const chars = [...String(args[0])];
+      const n = Number(args[1]);
+      return (n >= 0 ? chars.slice(0, n) : chars.slice(0, Math.max(0, chars.length + n))).join("");
+    }
+    case "right": {
+      const chars = [...String(args[0])];
+      const n = Number(args[1]);
+      if (n === 0) return "";
+      if (n > 0) return chars.slice(-n).join("");
+      return chars.slice(Math.min(chars.length, -n)).join("");
+    }
+    case "replace":
+      return String(args[0]).split(String(args[1])).join(String(args[2]));
+    case "split_part": {
+      const parts = String(args[0]).split(String(args[1]));
+      const idx = Number(args[2]);
+      if (idx === 0) {
+        throw new LiveSqlValidationError("field position must not be zero");
+      }
+      const resolved = idx > 0 ? idx - 1 : parts.length + idx;
+      return parts[resolved] ?? "";
+    }
+    case "strpos":
+    case "position": {
+      // Note: Postgres `POSITION(sub IN str)` parses as `position(str, sub)`!
+      const hay = String(args[0]);
+      const needle = String(args[1]);
+      if (needle.length === 0) return 1;
+      const idx = hay.indexOf(needle);
+      return idx === -1 ? 0 : [...hay.slice(0, idx)].length + 1;
+    }
+    case "starts_with":
+      return String(args[0]).startsWith(String(args[1]));
+    case "reverse":
+      return [...String(args[0])].reverse().join("");
+    case "repeat":
+      return String(args[0]).repeat(Math.max(0, Number(args[1])));
+    case "lpad": {
+      const chars = [...String(args[0])];
+      const len = Math.max(0, Number(args[1]));
+      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
+      if (chars.length >= len) return chars.slice(0, len).join("");
+      if (fillChars.length === 0) return chars.join("");
+      const needed = len - chars.length;
+      const prefix: string[] = [];
+      for (let i = 0; i < needed; i++) {
+        prefix.push(fillChars[i % fillChars.length]!);
+      }
+      return prefix.join("") + chars.join("");
+    }
+    case "rpad": {
+      const chars = [...String(args[0])];
+      const len = Math.max(0, Number(args[1]));
+      const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
+      if (chars.length >= len) return chars.slice(0, len).join("");
+      if (fillChars.length === 0) return chars.join("");
+      const needed = len - chars.length;
+      const suffix: string[] = [];
+      for (let i = 0; i < needed; i++) {
+        suffix.push(fillChars[i % fillChars.length]!);
+      }
+      return chars.join("") + suffix.join("");
+    }
+    case "regexp_replace": {
+      const s = String(args[0]);
+      const pat = String(args[1]);
+      const rep = String(args[2]);
+      const flagsRaw = args.length >= 4 ? String(args[3]) : "";
+      let jsFlags = "";
+      if (flagsRaw.includes("g")) jsFlags += "g";
+      if (flagsRaw.includes("i")) jsFlags += "i";
+      if (flagsRaw.includes("m") || flagsRaw.includes("n")) jsFlags += "m";
+      return s.replace(new RegExp(pat, jsFlags), rep);
+    }
+
+    // Math functions
+    case "abs":
+      return typeof args[0] === "bigint"
+        ? args[0] < 0n
+          ? -args[0]
+          : args[0]
+        : Math.abs(Number(args[0]));
+    case "ceil":
+    case "ceiling":
+      return Math.ceil(Number(args[0]));
+    case "floor":
+      return Math.floor(Number(args[0]));
+    case "round": {
+      const v = Number(args[0]);
+      if (args.length < 2) return Math.round(v);
+      const places = Number(args[1]);
+      const factor = Math.pow(10, places);
+      return Math.round((v + Number.EPSILON) * factor) / factor;
+    }
+    case "trunc": {
+      const v = Number(args[0]);
+      if (args.length < 2) return Math.trunc(v);
+      const places = Number(args[1]);
+      const factor = Math.pow(10, places);
+      return Math.trunc(v * factor) / factor;
+    }
+    case "mod": {
+      const b = Number(args[1]);
+      if (b === 0) throw new LiveSqlValidationError("division by zero");
+      return Number(args[0]) % b;
+    }
+    case "power":
+    case "pow":
+      return Math.pow(Number(args[0]), Number(args[1]));
+    case "sqrt":
+      return Math.sqrt(Number(args[0]));
+    case "sign":
+      return Math.sign(Number(args[0]));
+    case "ln":
+      return Math.log(Number(args[0]));
+    case "log":
+    case "log10":
+      return args.length >= 2
+        ? Math.log(Number(args[1])) / Math.log(Number(args[0]))
+        : Math.log10(Number(args[0]));
+    case "exp":
+      return Math.exp(Number(args[0]));
+
+    // Array & JSON helpers
+    case "cardinality":
+      return Array.isArray(args[0]) ? args[0].length : 0;
+    case "array_length": {
+      if (!Array.isArray(args[0])) return null;
+      const dim = Number(args[1]);
+      if (dim !== 1) return null;
+      return args[0].length === 0 ? null : args[0].length;
+    }
+    case "array_position": {
+      if (!Array.isArray(args[0])) return null;
+      const key = canonicalValueKey(args[1]);
+      const idx = args[0].findIndex((el) => canonicalValueKey(el) === key);
+      return idx === -1 ? null : idx + 1;
+    }
+    case "to_json":
+    case "to_jsonb":
+      return args[0];
+
+    // Date/time extraction
+    case "date_part":
+    case "extract": {
+      const field = String(args[0]).toLowerCase();
+      const d =
+        args[1] instanceof Date
+          ? args[1]
+          : new Date(normalizePgTimestamp(String(args[1])));
+      if (Number.isNaN(d.getTime())) return null;
+      switch (field) {
+        case "year":
+          return d.getUTCFullYear();
+        case "month":
+          return d.getUTCMonth() + 1;
+        case "day":
+          return d.getUTCDate();
+        case "dow":
+          return d.getUTCDay();
+        case "hour":
+          return d.getUTCHours();
+        case "minute":
+          return d.getUTCMinutes();
+        case "second":
+          return d.getUTCSeconds() + d.getUTCMilliseconds() / 1000;
+        case "epoch":
+          return d.getTime() / 1000;
+        default:
+          return null;
+      }
+    }
+    case "date_trunc": {
+      const field = String(args[0]).toLowerCase();
+      const d =
+        args[1] instanceof Date
+          ? new Date(args[1].getTime())
+          : new Date(normalizePgTimestamp(String(args[1])));
+      if (Number.isNaN(d.getTime())) return null;
+      if (field === "year") d.setUTCMonth(0, 1);
+      if (field === "year" || field === "month") d.setUTCDate(1);
+      if (field === "year" || field === "month" || field === "day") {
+        d.setUTCHours(0, 0, 0, 0);
+      } else if (field === "hour") {
+        d.setUTCMinutes(0, 0, 0);
+      } else if (field === "minute") {
+        d.setUTCSeconds(0, 0);
+      } else if (field === "second") {
+        d.setUTCMilliseconds(0);
+      }
+      return d.toISOString();
+    }
+
+    default:
+      throw new LiveSqlValidationError(
+        `Unsupported scalar SQL function "${fnName}()"`
+      );
+  }
+}
+
+function escapeCharClass(chars: string): string {
+  return chars.replace(/[\\\]^-]/g, "\\$&");
+}
+
+// ============================================================================
+// PostgreSQL Aggregate & Window Function Evaluators
+// ============================================================================
+
+export const AGGREGATE_FUNCTION_NAMES = new Set([
+  "count",
+  "sum",
+  "avg",
+  "min",
+  "max",
+  "bool_and",
+  "every",
+  "bool_or",
+  "array_agg",
+  "string_agg",
+  "json_agg",
+  "jsonb_agg",
+  "bit_and",
+  "bit_or",
+  "bit_xor",
+]);
+
+export const WINDOW_ONLY_FUNCTION_NAMES = new Set([
+  "row_number",
+  "rank",
+  "dense_rank",
+  "percent_rank",
+  "cume_dist",
+  "ntile",
+  "lag",
+  "lead",
+  "first_value",
+  "last_value",
+  "nth_value",
+]);
+
+export function isAggregateFuncCall(fc: FuncCall): boolean {
+  if (fc.over) return false;
+  const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
+  return AGGREGATE_FUNCTION_NAMES.has(name);
+}
+
+export function isWindowFuncCall(fc: FuncCall): boolean {
+  return Boolean(fc.over);
+}
+
+export interface WeightedRowEntry {
+  readonly tuple: TupleValues;
+  readonly multiplicity: number;
+}
+
+/**
+ * Evaluates a PostgreSQL aggregate `FuncCall` (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
+ * `BOOL_AND`, `BOOL_OR`, `ARRAY_AGG`, `STRING_AGG`, `JSON_AGG`, `BIT_AND`/`OR`/`XOR`)
+ * over a group's positive-multiplicity multiset entries, honoring `FILTER (WHERE ...)`,
+ * `DISTINCT`, `ORDER BY` inside aggregates, and exact PostgreSQL NULL semantics.
+ */
+export function evaluateAggregateCall(
+  fc: FuncCall,
+  entries: readonly WeightedRowEntry[],
+  ctx: EvalContext
+): unknown {
+  const fnName = extractQualifiedNameLast(fc.funcname).toLowerCase();
+  const isStar = Boolean(fc.agg_star);
+  const isDistinct = Boolean(fc.agg_distinct);
+  const filterNode = fc.agg_filter;
+  const orderNodes = fc.agg_order ?? [];
+
+  // Expand positive-multiplicity instances passing `FILTER (WHERE ...)`
+  let matchingTuples: TupleValues[] = [];
+  for (const entry of entries) {
+    if (entry.multiplicity <= 0) continue;
+    if (filterNode && !evalSqlPredicate(filterNode, entry.tuple, ctx)) {
+      continue;
+    }
+    for (let c = 0; c < entry.multiplicity; c++) {
+      matchingTuples.push(entry.tuple);
+    }
+  }
+
+  if (orderNodes.length > 0 && matchingTuples.length > 1) {
+    const comparator = buildTupleSortComparator(orderNodes, ctx);
+    matchingTuples = [...matchingTuples].sort(comparator);
+  }
+
+  if (fnName === "count" && isStar) {
+    return matchingTuples.length;
+  }
+
+  const argExprs = fc.args ?? [];
+  const firstArg = argExprs[0];
+  let values: Array<{ val: unknown; tuple: TupleValues }> = [];
+  for (const t of matchingTuples) {
+    const v = firstArg ? evalSqlExpr(firstArg, t, ctx) : null;
+    values.push({ val: v, tuple: t });
+  }
+
+  if (isDistinct) {
+    const seen = new Set<string>();
+    const deduped: Array<{ val: unknown; tuple: TupleValues }> = [];
+    for (const item of values) {
+      if (item.val === null || item.val === undefined) continue;
+      const k = canonicalValueKey(item.val);
+      if (!seen.has(k)) {
+        seen.add(k);
+        deduped.push(item);
+      }
+    }
+    values = deduped;
+  }
+
+  switch (fnName) {
+    case "count": {
+      let c = 0;
+      for (const item of values) {
+        if (item.val !== null && item.val !== undefined) c++;
+      }
+      return c;
+    }
+    case "sum": {
+      let hasAny = false;
+      let bigSum = 0n;
+      let useFloat = false;
+      let floatSum = 0;
+
+      for (const { val } of values) {
+        if (val === null || val === undefined) continue;
+        hasAny = true;
+        if (!useFloat && typeof val === "bigint") {
+          bigSum += val;
+        } else if (
+          !useFloat &&
+          typeof val === "number" &&
+          Number.isInteger(val) &&
+          Number.isSafeInteger(val)
+        ) {
+          bigSum += BigInt(val);
+        } else {
+          if (!useFloat) {
+            useFloat = true;
+            floatSum = Number(bigSum);
+          }
+          floatSum += Number(val);
+        }
+      }
+      if (!hasAny) return null;
+      if (useFloat) return floatSum;
+      const asNum = Number(bigSum);
+      return Number.isSafeInteger(asNum) ? asNum : bigSum;
+    }
+    case "avg": {
+      let count = 0;
+      let total = 0;
+      for (const { val } of values) {
+        if (val === null || val === undefined) continue;
+        count++;
+        total += Number(val);
+      }
+      return count === 0 ? null : total / count;
+    }
+    case "min":
+    case "max": {
+      const wantMin = fnName === "min";
+      let best: unknown = null;
+      for (const { val } of values) {
+        if (val === null || val === undefined) continue;
+        if (best === null) {
+          best = val;
+        } else {
+          const cmp = sqlCompareNonNull(val, best);
+          if ((wantMin && cmp < 0) || (!wantMin && cmp > 0)) {
+            best = val;
+          }
+        }
+      }
+      return best;
+    }
+    case "bool_and":
+    case "every": {
+      let hasAny = false;
+      for (const { val } of values) {
+        if (val === null || val === undefined) continue;
+        hasAny = true;
+        if (coerceToBool(val) === false) return false;
+      }
+      return hasAny ? true : null;
+    }
+    case "bool_or": {
+      let hasAny = false;
+      for (const { val } of values) {
+        if (val === null || val === undefined) continue;
+        hasAny = true;
+        if (coerceToBool(val) === true) return true;
+      }
+      return hasAny ? false : null;
+    }
+    case "array_agg":
+    case "json_agg":
+    case "jsonb_agg": {
+      // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
+      if (matchingTuples.length === 0) return null;
+      if (isDistinct) {
+        return values.map((v) => v.val ?? null);
+      }
+      return matchingTuples.map((t) =>
+        firstArg ? (evalSqlExpr(firstArg, t, ctx) ?? null) : null
+      );
+    }
+    case "string_agg": {
+      const secondArg = argExprs[1];
+      const pieces: string[] = [];
+      for (const item of values) {
+        if (item.val === null || item.val === undefined) continue;
+        const sep = secondArg ? evalSqlExpr(secondArg, item.tuple, ctx) : ",";
+        if (sep === null || sep === undefined) continue;
+        if (pieces.length > 0) pieces.push(String(sep));
+        pieces.push(String(item.val));
+      }
+      return pieces.length === 0 && values.every((v) => v.val === null || v.val === undefined)
+        ? null
+        : pieces.join("");
+    }
+    case "bit_and": {
+      let acc: number | null = null;
+      for (const { val } of values) {
+        if (val === null || val === undefined) continue;
+        acc = acc === null ? Number(val) : acc & Number(val);
+      }
+      return acc;
+    }
+    case "bit_or": {
+      let acc: number | null = null;
+      for (const { val } of values) {
+        if (val === null || val === undefined) continue;
+        acc = acc === null ? Number(val) : acc | Number(val);
+      }
+      return acc;
+    }
+    case "bit_xor": {
+      let acc: number | null = null;
+      for (const { val } of values) {
+        if (val === null || val === undefined) continue;
+        acc = acc === null ? Number(val) : acc ^ Number(val);
+      }
+      return acc;
+    }
+    default:
+      throw new LiveSqlValidationError(
+        `Unsupported aggregate function "${fnName}()"`
+      );
+  }
+}
+
+export function buildTupleSortComparator(
+  sortClause: readonly Node[],
+  ctx: EvalContext
+): (a: TupleValues, b: TupleValues) => number {
+  const specs = sortClause
+    .map((n) => ("SortBy" in n && n.SortBy ? n.SortBy : null))
+    .filter((s): s is SortBy => s !== null);
+
+  return (a, b) => {
+    for (const s of specs) {
+      const dir: "asc" | "desc" =
+        s.sortby_dir === "SORTBY_DESC" ? "desc" : "asc";
+      const nulls: "first" | "last" | undefined =
+        s.sortby_nulls === "SORTBY_NULLS_FIRST"
+          ? "first"
+          : s.sortby_nulls === "SORTBY_NULLS_LAST"
+            ? "last"
+            : undefined;
+      const av = evalSqlExpr(s.node, a, ctx);
+      const bv = evalSqlExpr(s.node, b, ctx);
+      const cmp = sqlCompareTotalOrder(av, bv, dir, nulls);
+      if (cmp !== 0) return cmp;
+    }
+    return 0;
+  };
+}
+
+// PostgreSQL `parsenodes.h` frameOptions bitflags
+const FRAMEOPTION_NONDEFAULT = 0x00001;
+const FRAMEOPTION_ROWS = 0x00004;
+const FRAMEOPTION_BETWEEN = 0x00010;
+const FRAMEOPTION_START_UNBOUNDED_PRECEDING = 0x00020;
+const FRAMEOPTION_END_UNBOUNDED_PRECEDING = 0x00040;
+const FRAMEOPTION_START_UNBOUNDED_FOLLOWING = 0x00080;
+const FRAMEOPTION_END_UNBOUNDED_FOLLOWING = 0x00100;
+const FRAMEOPTION_START_CURRENT_ROW = 0x00200;
+const FRAMEOPTION_END_CURRENT_ROW = 0x00400;
+const FRAMEOPTION_START_OFFSET_PRECEDING = 0x00800;
+const FRAMEOPTION_END_OFFSET_PRECEDING = 0x01000;
+const FRAMEOPTION_START_OFFSET_FOLLOWING = 0x02000;
+const FRAMEOPTION_END_OFFSET_FOLLOWING = 0x04000;
+const FRAMEOPTION_EXCLUDE_CURRENT_ROW = 0x08000;
+const FRAMEOPTION_EXCLUDE_GROUP = 0x10000;
+const FRAMEOPTION_EXCLUDE_TIES = 0x20000;
+
+/**
+ * Evaluates a PostgreSQL window function (`fc` with `WindowDef`) across an ordered
+ * partition of tuples `orderedTuples`, returning one computed value per row index `0..N-1`.
+ */
+export function evaluateWindowCallForPartition(
+  fc: FuncCall,
+  winDef: WindowDef,
+  orderedTuples: readonly TupleValues[],
+  ctx: EvalContext
+): unknown[] {
+  const n = orderedTuples.length;
+  if (n === 0) return [];
+
+  const fnName = extractQualifiedNameLast(fc.funcname).toLowerCase();
+  const orderNodes = winDef.orderClause ?? [];
+  const peerCmp =
+    orderNodes.length > 0 ? buildTupleSortComparator(orderNodes, ctx) : null;
+
+  // Compute peer group bounds `[peerStart[i], peerEnd[i]]` (inclusive) for each index `i`
+  const peerStart = new Int32Array(n);
+  const peerEnd = new Int32Array(n);
+  if (!peerCmp) {
+    for (let i = 0; i < n; i++) {
+      peerStart[i] = 0;
+      peerEnd[i] = n - 1;
+    }
+  } else {
+    let start = 0;
+    for (let i = 0; i < n; i++) {
+      if (i > start && peerCmp(orderedTuples[start]!, orderedTuples[i]!) !== 0) {
+        for (let k = start; k < i; k++) peerEnd[k] = i - 1;
+        start = i;
+      }
+      peerStart[i] = start;
+    }
+    for (let k = start; k < n; k++) peerEnd[k] = n - 1;
+  }
+
+  const args = fc.args ?? [];
+
+  // Ranking & Offset Window Functions
+  switch (fnName) {
+    case "row_number":
+      return Array.from({ length: n }, (_, i) => i + 1);
+    case "rank":
+      return Array.from({ length: n }, (_, i) => peerStart[i]! + 1);
+    case "dense_rank": {
+      const out = new Array<number>(n);
+      let dRank = 1;
+      for (let i = 0; i < n; i++) {
+        if (i > 0 && peerStart[i] !== peerStart[i - 1]) dRank++;
+        out[i] = dRank;
+      }
+      return out;
+    }
+    case "percent_rank": {
+      if (n <= 1) return new Array<number>(n).fill(0);
+      return Array.from({ length: n }, (_, i) => peerStart[i]! / (n - 1));
+    }
+    case "cume_dist":
+      return Array.from({ length: n }, (_, i) => (peerEnd[i]! + 1) / n);
+    case "ntile": {
+      const bucketsRaw = evalSqlExpr(args[0], orderedTuples[0]!, ctx);
+      const buckets = Math.max(1, Number(bucketsRaw ?? 1));
+      const base = Math.floor(n / buckets);
+      const rem = n % buckets;
+      const out = new Array<number>(n);
+      let idx = 0;
+      for (let b = 1; b <= buckets; b++) {
+        const count = base + (b <= rem ? 1 : 0);
+        for (let c = 0; c < count && idx < n; c++) {
+          out[idx++] = b;
+        }
+      }
+      return out;
+    }
+    case "lag":
+    case "lead": {
+      const isLead = fnName === "lead";
+      const out = new Array<unknown>(n);
+      for (let i = 0; i < n; i++) {
+        const offset =
+          args.length >= 2
+            ? Number(evalSqlExpr(args[1], orderedTuples[i]!, ctx) ?? 1)
+            : 1;
+        const targetIdx = isLead ? i + offset : i - offset;
+        if (targetIdx >= 0 && targetIdx < n) {
+          out[i] = evalSqlExpr(args[0], orderedTuples[targetIdx]!, ctx);
+        } else {
+          out[i] =
+            args.length >= 3
+              ? evalSqlExpr(args[2], orderedTuples[i]!, ctx)
+              : null;
+        }
+      }
+      return out;
+    }
+  }
+
+  // Frame-based window functions (`FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and all Aggregates)
+  const frameOpts = winDef.frameOptions ?? 0;
+  const isRowsMode = (frameOpts & FRAMEOPTION_ROWS) !== 0;
+  const isNonDefault = (frameOpts & FRAMEOPTION_NONDEFAULT) !== 0;
+  const hasOrder = orderNodes.length > 0;
+
+  const out = new Array<unknown>(n);
+  for (let i = 0; i < n; i++) {
+    let fStart = 0;
+    let fEnd = n - 1;
+
+    if (!isNonDefault) {
+      // Postgres default frame: if ORDER BY present -> RANGE UNBOUNDED PRECEDING TO CURRENT ROW (peerEnd);
+      // if no ORDER BY -> entire partition [0, n - 1].
+      fStart = 0;
+      fEnd = hasOrder ? peerEnd[i]! : n - 1;
+    } else {
+      // Start bound
+      if (frameOpts & FRAMEOPTION_START_UNBOUNDED_PRECEDING) {
+        fStart = 0;
+      } else if (frameOpts & FRAMEOPTION_START_UNBOUNDED_FOLLOWING) {
+        fStart = n;
+      } else if (frameOpts & FRAMEOPTION_START_CURRENT_ROW) {
+        fStart = isRowsMode ? i : peerStart[i]!;
+      } else if (frameOpts & FRAMEOPTION_START_OFFSET_PRECEDING) {
+        const off = Number(evalSqlExpr(winDef.startOffset, orderedTuples[i]!, ctx) ?? 0);
+        fStart = i - off;
+      } else if (frameOpts & FRAMEOPTION_START_OFFSET_FOLLOWING) {
+        const off = Number(evalSqlExpr(winDef.startOffset, orderedTuples[i]!, ctx) ?? 0);
+        fStart = i + off;
+      }
+
+      // End bound
+      if (!(frameOpts & FRAMEOPTION_BETWEEN)) {
+        fEnd = isRowsMode ? i : peerEnd[i]!;
+      } else if (frameOpts & FRAMEOPTION_END_UNBOUNDED_PRECEDING) {
+        fEnd = -1;
+      } else if (frameOpts & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) {
+        fEnd = n - 1;
+      } else if (frameOpts & FRAMEOPTION_END_CURRENT_ROW) {
+        fEnd = isRowsMode ? i : peerEnd[i]!;
+      } else if (frameOpts & FRAMEOPTION_END_OFFSET_PRECEDING) {
+        const off = Number(evalSqlExpr(winDef.endOffset, orderedTuples[i]!, ctx) ?? 0);
+        fEnd = i - off;
+      } else if (frameOpts & FRAMEOPTION_END_OFFSET_FOLLOWING) {
+        const off = Number(evalSqlExpr(winDef.endOffset, orderedTuples[i]!, ctx) ?? 0);
+        fEnd = i + off;
+      }
+    }
+
+    const clampedStart = Math.max(0, fStart);
+    const clampedEnd = Math.min(n - 1, fEnd);
+
+    const excludeCurrent = (frameOpts & FRAMEOPTION_EXCLUDE_CURRENT_ROW) !== 0;
+    const excludeGroup = (frameOpts & FRAMEOPTION_EXCLUDE_GROUP) !== 0;
+    const excludeTies = (frameOpts & FRAMEOPTION_EXCLUDE_TIES) !== 0;
+
+    const includedIndices: number[] = [];
+    if (clampedStart <= clampedEnd) {
+      const pStart = peerStart[i]!;
+      const pEnd = peerEnd[i]!;
+      for (let k = clampedStart; k <= clampedEnd; k++) {
+        if (excludeCurrent && k === i) continue;
+        if (excludeGroup && k >= pStart && k <= pEnd) continue;
+        if (excludeTies && k >= pStart && k <= pEnd && k !== i) continue;
+        includedIndices.push(k);
+      }
+    }
+
+    const strippedFc: FuncCall = { ...fc, over: undefined };
+
+    if (includedIndices.length === 0) {
+      if (fnName === "first_value" || fnName === "last_value" || fnName === "nth_value") {
+        out[i] = null;
+      } else {
+        out[i] = evaluateAggregateCall(strippedFc, [], ctx);
+      }
+      continue;
+    }
+
+    if (fnName === "first_value") {
+      out[i] = evalSqlExpr(args[0], orderedTuples[includedIndices[0]!]!, ctx);
+      continue;
+    }
+    if (fnName === "last_value") {
+      out[i] = evalSqlExpr(
+        args[0],
+        orderedTuples[includedIndices[includedIndices.length - 1]!]!,
+        ctx
+      );
+      continue;
+    }
+    if (fnName === "nth_value") {
+      const nth = Number(evalSqlExpr(args[1], orderedTuples[i]!, ctx) ?? 1);
+      if (nth < 1) {
+        throw new LiveSqlValidationError("argument of nth_value must be greater than zero");
+      }
+      out[i] =
+        nth <= includedIndices.length
+          ? evalSqlExpr(args[0], orderedTuples[includedIndices[nth - 1]!]!, ctx)
+          : null;
+      continue;
+    }
+
+    // Windowed Aggregate (`SUM(...) OVER (...)`, `COUNT(...) OVER (...)`, etc.)
+    const frameEntries: WeightedRowEntry[] = includedIndices.map((idx) => ({
+      tuple: orderedTuples[idx]!,
+      multiplicity: 1,
+    }));
+    out[i] = evaluateAggregateCall(strippedFc, frameEntries, ctx);
+  }
+
+  return out;
+}

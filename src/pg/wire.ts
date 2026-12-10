@@ -1292,12 +1292,20 @@ export class PostgresWireClient {
     let copyDoneSent = false;
     let applying = false;
     let forceCloseTimer: ReturnType<typeof setTimeout> | null = null;
+    const stopMs = options.stopTimeoutMs ?? 3_000;
+    const armForceClose = (delayMs: number) => {
+      if (forceCloseTimer) clearTimeout(forceCloseTimer);
+      forceCloseTimer = setTimeout(() => {
+        void this.close();
+      }, delayMs);
+      if (typeof forceCloseTimer === "object" && "unref" in forceCloseTimer) {
+        forceCloseTimer.unref();
+      }
+    };
     const beginStop = async () => {
       if (copyDoneSent) return;
       copyDoneSent = true;
-      forceCloseTimer = setTimeout(() => {
-        void this.close();
-      }, options.stopTimeoutMs ?? 3_000);
+      armForceClose(stopMs);
       try {
         await sendStandbyStatusUpdate(false);
         await this.writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
@@ -1306,7 +1314,13 @@ export class PostgresWireClient {
       }
     };
     const onAbort = () => {
-      if (!applying) void beginStop();
+      if (!applying) {
+        void beginStop();
+      } else {
+        // Give the in-flight WAL transaction apply (including subquery move-ins) time to
+        // complete, while ensuring a wedged TCP socket cannot stall shutdown indefinitely.
+        armForceClose(stopMs * 2);
+      }
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
 

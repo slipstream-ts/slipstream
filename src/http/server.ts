@@ -44,6 +44,12 @@ import {
   type ElectricAuthConfig,
   type NormalizedElectricAuth,
 } from "./auth.ts";
+import {
+  createLiveQueryHttpHandler,
+  type ElectricLiveQueryAuthFn,
+  type LiveQueryHttpHandlerOptions,
+} from "../live/http-handler.ts";
+import { LiveQueryManager } from "../live/live-query-manager.ts";
 
 export interface ElectricTlsConfig {
   cert: string | Buffer;
@@ -75,12 +81,21 @@ export interface ElectricServerConfig {
   sqlitePath?: string;
   /** How long to wait for another process to release `sqlitePath` at startup (default 60000 ms). */
   sqliteLockTimeoutMs?: number;
+  ivmSqlitePath?: string;
+  liveQueryRehydrateMode?: "persisted" | "resnapshot";
+  idleQueryTtlMs?: number;
+  abandonedQueryTtlMs?: number;
+  maxActiveQueries?: number;
+  maxPersistedQueries?: number;
+  maxPersistedQueriesPerPrincipal?: number;
+  maxQueryWorkBudget?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
   snapshotWorkerPoolSize?: number;
   snapshotBatchSize?: number;
   onShapeError?: (handle: string, error: Error) => void;
+  onQueryError?: (handle: string, error: Error) => void;
   secret?: string;
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
@@ -94,15 +109,32 @@ export interface ElectricServerConfig {
   sseHeartbeatIntervalMs?: number;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  maxSnapshotWalBufferBytes?: number;
+  maxTotalSnapshotWalBufferBytes?: number;
+  snapshotWalSpillThresholdBytes?: number;
+  maxConcurrentSnapshots?: number;
   auth?: ElectricAuthConfig;
   authFile?: string;
   corsOrigin?: string | readonly string[];
   authorizeRequest?: ElectricHttpHandlerOptions["authorizeRequest"];
+  authorizeQuery?: ElectricLiveQueryAuthFn;
+  authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"];
   /**
    * How long `stop()` waits for in-flight HTTP requests to finish after waking live
    * requests, before closing the remaining sockets (default 5000 ms).
    */
   drainTimeoutMs?: number;
+  /**
+   * Optional delay (ms) between flipping `/v1/health` to `503 {"status":"draining"}`
+   * and draining active `/v1/shape` connections (default 0 ms). Useful behind load
+   * balancers that poll `/v1/health` every few seconds so traffic cuts over cleanly first.
+   */
+  preDrainDelayMs?: number;
+  /**
+   * Maximum time (ms) `startElectricServer` waits for the initial replication slot
+   * handshake (`ensureSlotCanResume`) before returning (default 5000 ms).
+   */
+  initialConnectTimeoutMs?: number;
 }
 
 export interface RunningElectricServer {
@@ -110,6 +142,7 @@ export interface RunningElectricServer {
   readonly url: string;
   readonly handler: (request: Request) => Promise<Response>;
   readonly shapeManager: ShapeManager;
+  readonly liveQueryManager: LiveQueryManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
   /**
@@ -143,10 +176,17 @@ export async function startElectricServer(
     config.store ??
     new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
       lockTimeoutMs: config.sqliteLockTimeoutMs,
+      cacheSizeMb: envNumber("ELECTRIC_SQLITE_CACHE_MB"),
+      mmapSizeMb: envNumber("ELECTRIC_SQLITE_MMAP_MB"),
     });
+  // ELECTRIC_SNAPSHOT_WORKERS=0 runs snapshots on the main thread, which saves a
+  // V8 isolate per worker on small machines.
+  const workerPoolSize =
+    config.snapshotWorkerPoolSize ?? envNumber("ELECTRIC_SNAPSHOT_WORKERS");
   const useWorkerPool =
     config.useSnapshotWorkerPool ??
-    Boolean(config.databaseUrl && !config.pgStreamFactory);
+    (Boolean(config.databaseUrl && !config.pgStreamFactory) &&
+      workerPoolSize !== 0);
 
   const snapshotProvider: SnapshotProvider | null =
     config.snapshotProvider ??
@@ -154,7 +194,7 @@ export async function startElectricServer(
       ? useWorkerPool
         ? new WorkerSnapshotProvider({
             databaseUrl: config.databaseUrl,
-            poolSize: config.snapshotWorkerPoolSize,
+            poolSize: workerPoolSize,
           })
         : new PostgresSnapshotProvider(config.databaseUrl, config.pgStreamFactory)
       : null);
@@ -169,9 +209,10 @@ export async function startElectricServer(
     config.managePublications ?? Boolean(config.databaseUrl && !config.pgStreamFactory);
 
   const publicationName = config.publicationName ?? "electric_publication";
-  // The ShapeManager is built after the PublicationManager it depends on, so the
-  // removal hook reaches it through this late-bound reference.
+  // The ShapeManager and LiveQueryManager are built after the PublicationManager they
+  // depend on, so the removal hook reaches them through these late-bound references.
   let shapeManagerForRemovals: ShapeManager | undefined;
+  let liveQueryManagerForRemovals: LiveQueryManager | undefined;
   const publicationManager =
     config.publicationManager ??
     (config.databaseUrl && shouldManagePublications
@@ -182,6 +223,7 @@ export async function startElectricServer(
           updateDebounceTimeoutMs: config.publicationRefreshDebounceMs ?? 0,
           onRemoveShapesForRelations: (relations) => {
             shapeManagerForRemovals?.invalidateShapesForRelations(relations);
+            liveQueryManagerForRemovals?.invalidateQueriesForRelations(relations);
           },
         })
       : undefined);
@@ -189,6 +231,7 @@ export async function startElectricServer(
   const cleanupStartupResources = async () => {
     await publicationManager?.close().catch(() => {});
     await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+    liveQueryManagerForRemovals?.close();
     store.close?.();
   };
 
@@ -233,15 +276,55 @@ export async function startElectricServer(
   });
   shapeManagerForRemovals = shapeManager;
 
-  // Re-register rehydrated shapes before replication starts, so the publication keeps
-  // their tables (and shapes whose table went missing get a clean 409 resync).
+  const liveQueryManager = new LiveQueryManager({
+    store,
+    snapshotProvider,
+    publicationManager,
+    deferPublicationRestore: true,
+    ivmSqlitePath: config.ivmSqlitePath,
+    rehydrateMode:
+      config.liveQueryRehydrateMode ??
+      (config.databaseUrl ? "persisted" : "resnapshot"),
+    snapshotBatchSize: config.snapshotBatchSize,
+    idleQueryTtlMs: config.idleQueryTtlMs,
+    abandonedQueryTtlMs: config.abandonedQueryTtlMs,
+    maxActiveQueries: config.maxActiveQueries,
+    autoCompactThreshold: config.autoCompactThreshold,
+    autoCompactKeepTail: config.autoCompactKeepTail,
+    maxSnapshotWalBufferBytes: config.maxSnapshotWalBufferBytes,
+    maxTotalSnapshotWalBufferBytes: config.maxTotalSnapshotWalBufferBytes,
+    snapshotWalSpillThresholdBytes: config.snapshotWalSpillThresholdBytes,
+    maxConcurrentSnapshots: config.maxConcurrentSnapshots,
+    maxPersistedQueries: config.maxPersistedQueries,
+    maxPersistedQueriesPerPrincipal: config.maxPersistedQueriesPerPrincipal,
+    maxQueryWorkBudget: config.maxQueryWorkBudget,
+    chunkBytesThreshold,
+    onQueryError: config.onQueryError ?? config.onShapeError,
+  });
+  liveQueryManagerForRemovals = liveQueryManager;
+
+  // Re-register rehydrated shapes & live queries before replication starts, so the
+  // publication keeps all their tables in a single coordinated update (and persisted
+  // handles whose table went missing get a clean 409 resync).
   // This must succeed before serving: with persisted shapes valid but unregistered, the
   // next publication update would drop their tables and those shapes would silently
   // stop receiving writes. Retry transient failures, then fail startup.
   const restoreBackoffMs = [250, 500, 1000, 2000];
   for (let attempt = 0; ; attempt++) {
     try {
-      await shapeManager.restorePublication();
+      await liveQueryManager.ensureRehydrated();
+      if (publicationManager) {
+        const publishedTables =
+          typeof publicationManager.getPublicationTables === "function"
+            ? await publicationManager.getPublicationTables()
+            : undefined;
+        await Promise.all([
+          shapeManager.restorePublication(publishedTables),
+          liveQueryManager.restorePublication(publishedTables),
+        ]);
+      } else {
+        await shapeManager.restorePublication();
+      }
       break;
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
@@ -266,6 +349,8 @@ export async function startElectricServer(
   }
 
   let replicationConnected = !config.databaseUrl;
+  let initialSlotReady = !config.databaseUrl;
+  let healthDraining = false;
   const abortController = new AbortController();
   let replicationLoopPromise: Promise<void> | null = null;
   let initialConnectPromise: Promise<void> | null = null;
@@ -290,9 +375,11 @@ export async function startElectricServer(
       createSlotIfMissing: config.createSlotIfMissing ?? true,
       store,
       shapeManager,
+      liveQueryManager,
       signal: abortController.signal,
       onConnected: () => {
         replicationConnected = true;
+        initialSlotReady = true;
         resolveInitial();
       },
       onDisconnected: () => {
@@ -300,6 +387,23 @@ export async function startElectricServer(
       },
     });
   }
+
+  const hasShapeAuthPolicy = Boolean(
+    resolvedAuth?.shape || config.authorizeRequest
+  );
+  const hasQueryAuthPolicy = Boolean(
+    config.authorizeQuery || resolvedAuth?.query
+  );
+
+  // Fail closed across endpoints so neither `/v1/shape` nor `/v1/query` acts as an
+  // unauthenticated bypass when only the other endpoint's policy was configured.
+  const effectiveShapeAuth: NormalizedElectricAuth | undefined =
+    !hasShapeAuthPolicy && hasQueryAuthPolicy
+      ? {
+          ...resolvedAuth,
+          shape: () => false,
+        }
+      : resolvedAuth;
 
   const handlerOptions: ElectricHttpHandlerOptions = {
     shapeManager,
@@ -313,16 +417,65 @@ export async function startElectricServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isHealthy: () => replicationConnected,
-    auth: resolvedAuth,
+    isDraining: () => healthDraining,
+    isReady: () => initialSlotReady,
+    auth: effectiveShapeAuth,
     corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
   };
 
-  const handler = createElectricHttpHandler(handlerOptions);
+  const shapeHandler = createElectricHttpHandler(handlerOptions);
   const coreHandler = createElectricCoreHandler(handlerOptions);
+
+  const liveQueryHandler = createLiveQueryHttpHandler({
+    liveQueryManager,
+    defaultPageSize: config.defaultPageSize,
+    livePollTimeoutMs: config.livePollTimeoutMs,
+    sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
+    sseTimeoutMs: config.sseTimeoutMs,
+    cacheMaxAge,
+    cacheStaleAge,
+    allowQueryDeletion: config.allowShapeDeletion,
+    sendCacheHeaders: config.sendCacheHeaders,
+    secret: config.secret,
+    isReady: () => initialSlotReady,
+    corsOrigin: config.corsOrigin,
+    onRequest: resolvedAuth?.onRequest,
+    authorizeQuery:
+      config.authorizeQuery ??
+      resolvedAuth?.query ??
+      (hasShapeAuthPolicy ? () => false : undefined),
+    authorizeDeleteQuery:
+      config.authorizeDeleteQuery ?? resolvedAuth?.onDeleteQuery,
+  });
+
+  let inFlightHandlerCalls = 0;
+  let onHandlerCallDone: (() => void) | null = null;
+  const handler = async (request: Request): Promise<Response> => {
+    inFlightHandlerCalls++;
+    try {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/v1/query") {
+        return await liveQueryHandler(request);
+      }
+      return await shapeHandler(request);
+    } finally {
+      inFlightHandlerCalls--;
+      if (inFlightHandlerCalls === 0) {
+        onHandlerCallDone?.();
+      }
+    }
+  };
 
   const hostname = config.hostname ?? "127.0.0.1";
   const requestedPort = config.port ?? 3000;
+  const drainTimeoutMs = config.drainTimeoutMs ?? 5_000;
+  const preDrainDelayMs = Math.max(0, config.preDrainDelayMs ?? 0);
+  const initialConnectTimeoutMs = Math.max(
+    0,
+    config.initialConnectTimeoutMs ?? 5_000
+  );
+  let stopPromise: Promise<void> | null = null;
   const isTls = Boolean(config.tls);
   const scheme = isTls ? "https" : "http";
   const enableHttp2 = config.http2 ?? true;
@@ -331,7 +484,7 @@ export async function startElectricServer(
     if (initialConnectPromise) {
       await Promise.race([
         initialConnectPromise,
-        new Promise<void>((r) => setTimeout(r, 2000)),
+        sleepWithAbort(initialConnectTimeoutMs, abortController.signal),
       ]);
     }
     return {
@@ -339,17 +492,38 @@ export async function startElectricServer(
       url: `${scheme}://${hostname}:3000`,
       handler,
       shapeManager,
+      liveQueryManager,
       publicationManager,
       store,
       async stop() {
-        shapeManager.drainLiveRequests();
-        abortController.abort();
-        if (replicationLoopPromise) {
-          await replicationLoopPromise.catch(() => {});
-        }
-        await publicationManager?.close().catch(() => {});
-        await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
-        store.close?.();
+        if (stopPromise) return stopPromise;
+        stopPromise = (async () => {
+          healthDraining = true;
+          if (preDrainDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, preDrainDelayMs));
+          }
+          shapeManager.drainLiveRequests();
+          liveQueryManager.drainLiveRequests();
+          const deadline = Date.now() + drainTimeoutMs;
+          while (inFlightHandlerCalls > 0 && Date.now() < deadline) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await new Promise<void>((resolve) => {
+              onHandlerCallDone = resolve;
+              timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+            });
+            clearTimeout(timer);
+            onHandlerCallDone = null;
+          }
+          abortController.abort();
+          if (replicationLoopPromise) {
+            await replicationLoopPromise.catch(() => {});
+          }
+          await publicationManager?.close().catch(() => {});
+          await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+          liveQueryManager.close();
+          store.close?.();
+        })();
+        return stopPromise;
       },
     };
   }
@@ -375,6 +549,7 @@ export async function startElectricServer(
   const activeSockets = new Set<net.Socket>();
   const activeH2Sessions = new Set<http2.ServerHttp2Session>();
   const inFlight = new Set<InFlightEntry>();
+  let servedAnyRequest = false;
   let draining = false;
   let onRequestDone: (() => void) | null = null;
 
@@ -419,6 +594,7 @@ export async function startElectricServer(
     req: HttpNodeRequest,
     rawRes: HttpNodeResponse
   ): Promise<void> => {
+    servedAnyRequest = true;
     const res = rawRes as CompatServerResponse;
     const isH2 = req.httpVersionMajor >= 2;
     const entry: InFlightEntry = { res, isH2 };
@@ -439,7 +615,7 @@ export async function startElectricServer(
         method === "GET" &&
         (rawUrl === "/v1/health" || rawUrl.startsWith("/v1/health?"));
 
-      if (draining && !isHealthProbe) {
+      if (draining && !isHealthProbe && method !== "OPTIONS") {
         // Requests that arrive while draining get a quick 503 the Electric client retries
         // with backoff; HTTP/1.1 closes the connection while HTTP/2 omits forbidden headers.
         const body = '{"message":"Server is shutting down, retry shortly"}';
@@ -459,7 +635,7 @@ export async function startElectricServer(
         return;
       }
 
-      if (draining && !isH2) {
+      if ((draining || healthDraining) && !isH2) {
         res.shouldKeepAlive = false;
         res.setHeader("connection", "close");
       }
@@ -471,7 +647,8 @@ export async function startElectricServer(
         return;
       }
       if (!resolvedAuth?.onRequest && isHealthProbe) {
-        const body = draining
+        const isDrainingHealth = draining || healthDraining;
+        const body = isDrainingHealth
           ? '{"status":"draining"}'
           : replicationConnected
             ? '{"status":"active"}'
@@ -481,10 +658,13 @@ export async function startElectricServer(
           "content-type": "application/json; charset=utf-8",
           "content-length": String(body.length),
         };
-        if (draining && !isH2) {
+        if (isDrainingHealth && !isH2) {
           headers["connection"] = "close";
         }
-        res.writeHead(replicationConnected && !draining ? 200 : 503, headers);
+        res.writeHead(
+          replicationConnected && !isDrainingHealth ? 200 : 503,
+          headers
+        );
         res.end(body);
         return;
       }
@@ -578,16 +758,6 @@ export async function startElectricServer(
         return cachedBodyBuf;
       };
 
-      // Pre-read POST body before invoking auth / `authorizeRequest` hooks so `toWebRequest()` stays synchronous
-      if (
-        (config.authorizeRequest || resolvedAuth) &&
-        method !== "GET" &&
-        method !== "HEAD" &&
-        method !== "DELETE"
-      ) {
-        await readBodyBuffer();
-      }
-
       let lazyWebReq: Request | null = null;
       const buildWebRequest = (): Request => {
         const headersInit = new Headers();
@@ -613,6 +783,33 @@ export async function startElectricServer(
           signal: getSignal(),
         });
       };
+
+      if (parsedUrl.pathname === "/v1/query") {
+        if (method !== "GET" && method !== "HEAD" && method !== "DELETE") {
+          await readBodyBuffer();
+        }
+        const liveRes = await liveQueryHandler(buildWebRequest());
+        await sendCustomWebResponse(
+          req,
+          res,
+          isH2,
+          liveRes,
+          getSignal,
+          gzipAsync
+        );
+        return;
+      }
+
+      // Pre-read POST body before invoking auth / `authorizeRequest` hooks so `toWebRequest()` stays synchronous
+      if (
+        (config.authorizeRequest || effectiveShapeAuth) &&
+        method !== "GET" &&
+        method !== "HEAD" &&
+        method !== "DELETE"
+      ) {
+        await readBodyBuffer();
+      }
+
       const plan = await coreHandler({
         method,
         url: parsedUrl,
@@ -648,7 +845,14 @@ export async function startElectricServer(
 
       switch (plan.body.kind) {
         case "web-response": {
-          await sendCustomWebResponse(res, isH2, plan.body.response, getSignal);
+          await sendCustomWebResponse(
+            req,
+            res,
+            isH2,
+            plan.body.response,
+            getSignal,
+            gzipAsync
+          );
           return;
         }
         case "empty": {
@@ -774,7 +978,7 @@ export async function startElectricServer(
           message: err instanceof Error ? err.message : "Internal Server Error",
         });
         res.writeHead(500, {
-          ...BASE_CORS_HEADERS,
+          ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(Buffer.byteLength(msg)),
         });
@@ -861,6 +1065,13 @@ export async function startElectricServer(
     listenerServer = h1Server;
   }
 
+  if (initialConnectPromise) {
+    await Promise.race([
+      initialConnectPromise,
+      sleepWithAbort(initialConnectTimeoutMs, abortController.signal),
+    ]);
+  }
+
   try {
     await new Promise<void>((resolve, reject) => {
       const onListenError = (err: Error) => reject(err);
@@ -879,16 +1090,6 @@ export async function startElectricServer(
     throw err;
   }
 
-  if (initialConnectPromise) {
-    await Promise.race([
-      initialConnectPromise,
-      new Promise<void>((r) => setTimeout(r, 2000)),
-    ]);
-  }
-
-  const drainTimeoutMs = config.drainTimeoutMs ?? 5_000;
-  let stopPromise: Promise<void> | null = null;
-
   const addr = listenerServer.address();
   const actualPort =
     typeof addr === "object" && addr ? addr.port : requestedPort;
@@ -899,14 +1100,24 @@ export async function startElectricServer(
     url: defaultOrigin,
     handler,
     shapeManager,
+    liveQueryManager,
     publicationManager,
     store,
     async stop() {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
+        // 0. Flip `/v1/health` to `503 {"status":"draining"}` immediately. If a pre-drain
+        //    LB grace window is configured, keep serving `/v1/shape` & `/v1/query` (with `Connection: close`)
+        //    while proxies cut over; do not close idle keep-alive sockets yet so clients
+        //    pipelining their next request never hit a TCP RST (`ECONNRESET`).
+        healthDraining = true;
+        if (preDrainDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, preDrainDelayMs));
+        }
+
         // 1. Fail health checks so load balancers move on. New HTTP/1.1 requests get 503 +
-        //    `Connection: close`, in-flight HTTP/1.1 responses close when done, and active
-        //    HTTP/2 sessions receive graceful `GOAWAY` (NO_ERROR) so clients open no new streams.
+        //    `Retry-After: 1` + `Connection: close`, in-flight HTTP/1.1 responses close when done,
+        //    and active HTTP/2 sessions receive graceful `GOAWAY` (NO_ERROR) so clients open no new streams.
         draining = true;
         const toDrain = new Set(inFlight);
         for (const entry of toDrain) {
@@ -925,37 +1136,53 @@ export async function startElectricServer(
 
         // 2. Answer pending long-polls and end SSE streams at each client's current offset.
         shapeManager.drainLiveRequests();
+        liveQueryManager.drainLiveRequests();
 
-        // 3. Wait for those responses to finish.
+        // 3. Wait for in-flight responses and handler calls to finish.
         const drainDeadline = Date.now() + drainTimeoutMs;
         const waitUntil = async (done: () => boolean, deadline: number) => {
           while (!done() && Date.now() < deadline) {
             let timer: ReturnType<typeof setTimeout> | undefined;
             await new Promise<void>((resolve) => {
               onRequestDone = resolve;
+              onHandlerCallDone = resolve;
               timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
             });
             clearTimeout(timer);
             onRequestDone = null;
+            onHandlerCallDone = null;
           }
         };
         await waitUntil(
-          () => [...toDrain].every((r) => !inFlight.has(r)),
+          () =>
+            [...toDrain].every((r) => !inFlight.has(r)) &&
+            inFlightHandlerCalls === 0,
           drainDeadline
         );
-        // Short grace so keep-alive clients that just got a response send their next
-        // request now (and get the 503) instead of racing the socket close below.
-        if (activeSockets.size > 0 || activeH2Sessions.size > 0) {
+        if (
+          servedAnyRequest ||
+          activeSockets.size > 0 ||
+          activeH2Sessions.size > 0
+        ) {
+          // 3b. Short grace so pooled keep-alive / HTTP/2 clients (on both Node and Bun) that just
+          //     finished a 200 response send their next request now and receive
+          //     `503 Retry-After: 1` + `Connection: close` instead of racing `listenerServer.close()`.
           await new Promise((r) =>
             setTimeout(r, Math.max(0, Math.min(200, drainDeadline - Date.now())))
           );
         }
 
-        // 4. Stop listening, close idle keep-alive sockets and gracefully close HTTP/2 sessions,
-        //    let newly accepted connections receive 503 + close cleanly, then destroy stragglers.
+        // 4. Stop accepting new TCP connections, let any newly accepted socket deliver its
+        //    request and receive 503, then close idle sockets & HTTP/2 sessions cleanly.
         const closed = listenerServer.listening
           ? new Promise<void>((resolve) => listenerServer.close(() => resolve()))
           : Promise.resolve();
+        if (!("Bun" in globalThis) && activeSockets.size > 0) {
+          await waitUntil(
+            () => activeSockets.size === 0 && inFlight.size === 0,
+            Math.min(drainDeadline, Date.now() + 50)
+          );
+        }
         closeIdleSockets?.();
         for (const session of activeH2Sessions) {
           if (!session.closed && !session.destroyed) {
@@ -967,7 +1194,7 @@ export async function startElectricServer(
             inFlight.size === 0 &&
             activeH2Sessions.size === 0 &&
             activeSockets.size === 0,
-          Math.min(drainDeadline, Date.now() + 250)
+          Math.min(drainDeadline, Date.now() + 500)
         );
         for (const session of activeH2Sessions) {
           if (!session.destroyed) session.destroy();
@@ -988,6 +1215,7 @@ export async function startElectricServer(
         // 6. Release Postgres connections, then checkpoint and close SQLite.
         await publicationManager?.close().catch(() => {});
         await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+        liveQueryManager.close();
         store.close?.();
       })();
       return stopPromise;
@@ -1536,6 +1764,21 @@ function parseRequestTarget(
   }
 }
 
+function mergeVaryValue(
+  existing: string | number | string[] | undefined,
+  token: string
+): string {
+  if (existing === undefined || existing === "") return token;
+  const prevStr = Array.isArray(existing)
+    ? existing.join(", ")
+    : String(existing);
+  const lowerToken = token.toLowerCase();
+  const hasToken = prevStr
+    .split(",")
+    .some((p) => p.trim().toLowerCase() === lowerToken);
+  return hasToken ? prevStr : `${prevStr}, ${token}`;
+}
+
 async function pumpSseStream(
   res: CompatServerResponse,
   stream: ReadableStream<Uint8Array>,
@@ -1574,10 +1817,15 @@ async function pumpSseStream(
 }
 
 async function sendCustomWebResponse(
+  req: HttpNodeRequest,
   res: CompatServerResponse,
   isH2: boolean,
   webRes: Response,
-  getSignal: () => AbortSignal
+  getSignal: () => AbortSignal,
+  gzipAsyncFn: (
+    buf: zlib.InputType,
+    options?: zlib.ZlibOptions
+  ) => Promise<Buffer>
 ): Promise<void> {
   res.statusCode = webRes.status;
   // `Headers.forEach` yields each `Set-Cookie` separately and `setHeader` replaces,
@@ -1603,10 +1851,25 @@ async function sendCustomWebResponse(
     await pumpSseStream(res, webRes.body, sig);
     return;
   }
-  const buf = Buffer.from(await webRes.arrayBuffer());
+  const rawBuf = Buffer.from(await webRes.arrayBuffer());
   if (isResponseDestroyed(res) || res.writableEnded) return;
-  res.setHeader("content-length", String(buf.byteLength));
-  res.end(buf);
+  if (webRes.status === 200 && contentType.includes("application/json")) {
+    res.setHeader(
+      "vary",
+      mergeVaryValue(webRes.headers.get("vary") ?? undefined, "Accept-Encoding")
+    );
+    const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
+    if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
+      const compressed = await gzipAsyncFn(rawBuf, { level: 4 });
+      if (isResponseDestroyed(res) || res.writableEnded) return;
+      res.setHeader("content-encoding", "gzip");
+      res.setHeader("content-length", String(compressed.byteLength));
+      res.end(compressed);
+      return;
+    }
+  }
+  res.setHeader("content-length", String(rawBuf.byteLength));
+  res.end(rawBuf);
 }
 
 function addVaryAcceptEncoding(headers: Record<string, string>): void {
@@ -1786,6 +2049,7 @@ async function runReplicationWithReconnect(opts: {
   createSlotIfMissing: boolean;
   store: ShapeLogStore;
   shapeManager: ShapeManager;
+  liveQueryManager: LiveQueryManager;
   signal: AbortSignal;
   onConnected: () => void;
   onDisconnected: () => void;
@@ -1801,8 +2065,6 @@ async function runReplicationWithReconnect(opts: {
     try {
       await client.connect();
       await ensureSlotCanResume(client, opts);
-      backoffMs = 200;
-      opts.onConnected();
       const resumeLsn = opts.store.getLastAppliedLsn();
       await client.startLogicalReplication({
         slotName: opts.slotName,
@@ -1810,18 +2072,29 @@ async function runReplicationWithReconnect(opts: {
         startLsn: resumeLsn,
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
-        seedRelations: opts.shapeManager.getKnownRelations(),
+        seedRelations: [
+          ...opts.shapeManager.getKnownRelations(),
+          ...opts.liveQueryManager.getKnownRelations(),
+        ],
         onAssemblerReady: (assembler) => {
           opts.shapeManager.attachAssembler(assembler);
+          opts.liveQueryManager.attachAssembler(assembler);
+          // Mark `/v1/health` active and `initialSlotReady` ONLY after `START_REPLICATION`
+          // receives `CopyBothResponse ('W')`, never before a `55006 slot is active` rejection!
+          backoffMs = 200;
+          opts.onConnected();
         },
         onRelation: async (rel) => {
           await opts.shapeManager.handleObservedRelation(rel);
+          opts.liveQueryManager.handleObservedRelation(rel);
         },
         onTransaction: async (tx) => {
           await opts.shapeManager.applyTransaction(tx);
+          await opts.liveQueryManager.applyTransaction(tx);
         },
         onSchemaChange: (evt) => {
           opts.shapeManager.handleSchemaChange(evt);
+          opts.liveQueryManager.handleSchemaChange(evt);
         },
       });
     } catch (err) {
@@ -1850,6 +2123,16 @@ async function runReplicationWithReconnect(opts: {
   }
 }
 
+function envNumber(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`${name} must be a non-negative number, got "${raw}"`);
+  }
+  return n;
+}
+
 /**
  * Makes sure the slot still holds every change after the store's last applied LSN.
  * If it doesn't (lost, dropped or recreated slot), every shape is dropped so clients
@@ -1863,6 +2146,7 @@ async function ensureSlotCanResume(
     createSlotIfMissing: boolean;
     store: ShapeLogStore;
     shapeManager: ShapeManager;
+    liveQueryManager: LiveQueryManager;
   }
 ): Promise<void> {
   const storedLsn = opts.store.getLastAppliedLsn();
@@ -1880,7 +2164,9 @@ async function ensureSlotCanResume(
     }
     // Shapes were stored before any position was recorded (snapshots only, or a
     // store from an older version). Continuity can't be proven, so start over.
-    const dropped = opts.shapeManager.resetAllShapes(baseline);
+    const dropped =
+      opts.shapeManager.resetAllShapes(baseline) +
+      opts.liveQueryManager.resetAllQueries(baseline);
     opts.store.setLastAppliedLsn(baseline);
     logSlotReset(
       `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
@@ -1907,7 +2193,9 @@ async function ensureSlotCanResume(
     check.kind === "gap"
       ? check.confirmedFlushLsn
       : await recreateReplicationSlot(client, opts.slotName);
-  const dropped = opts.shapeManager.resetAllShapes(consistentPoint);
+  const dropped =
+    opts.shapeManager.resetAllShapes(consistentPoint) +
+    opts.liveQueryManager.resetAllQueries(consistentPoint);
   opts.store.setLastAppliedLsn(consistentPoint);
   logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
 }
@@ -1934,6 +2222,9 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
+    if (typeof timer === "object" && "unref" in timer) {
+      timer.unref();
+    }
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }

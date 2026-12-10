@@ -39,6 +39,7 @@ export interface MockPgServerOptions {
   expectedUser?: string;
   expectedPassword?: string;
   initialLsn?: bigint;
+  enforceSingleActiveSlot?: boolean;
 }
 
 function backendFrame(typeChar: string, payload: Uint8Array): Uint8Array {
@@ -131,6 +132,7 @@ export class MockPostgresTcpServer {
   private readonly authMode: MockPgAuthMode;
   private readonly expectedUser: string;
   private readonly expectedPassword: string;
+  private readonly enforceSingleActiveSlot: boolean;
   private readonly tables = new Map<
     string,
     { relation: RelationInfo; rows: RowData[] }
@@ -144,6 +146,7 @@ export class MockPostgresTcpServer {
     this.expectedUser = options.expectedUser ?? "postgres";
     this.expectedPassword = options.expectedPassword ?? "secret_pw";
     this.currentLsn = options.initialLsn ?? 0x1000n;
+    this.enforceSingleActiveSlot = options.enforceSingleActiveSlot ?? false;
   }
 
   get connectionUrl(): string {
@@ -412,6 +415,12 @@ export class MockPostgresTcpServer {
             clientTimeUs: v.getBigInt64(25, false),
             replyRequested: frame.payload[33] === 1,
           });
+        } else if (frame.type === "c") {
+          inReplicationMode = false;
+          this.replicationSockets.delete(socket);
+          socket.write(backendFrame("c", new Uint8Array(0)));
+          socket.write(encodeCommandComplete("COPY 0"));
+          socket.write(encodeReadyForQuery("I"));
         }
         continue;
       }
@@ -459,6 +468,16 @@ export class MockPostgresTcpServer {
           .trim();
 
         if (/^START_REPLICATION/i.test(sql)) {
+          if (this.enforceSingleActiveSlot && this.replicationSockets.size > 0) {
+            socket.write(
+              encodeErrorResponse(
+                "55006",
+                "replication slot is active for another PID"
+              )
+            );
+            socket.write(encodeReadyForQuery("I"));
+            continue;
+          }
           const m = /LOGICAL\s+([0-9A-Fa-f/]+)/i.exec(sql);
           if (m?.[1]) {
             this.startReplicationLsnHistory.push(m[1]);

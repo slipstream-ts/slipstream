@@ -69,6 +69,21 @@ type WorkerRpcRequest =
       oid: number;
     };
 
+type WorkerControlMessage =
+  | { id: number; action: "streamAck" }
+  | { id: number; action: "streamAbort" };
+
+type WorkerInboundMessage = WorkerRpcRequest | WorkerControlMessage;
+
+const MAX_INFLIGHT_STREAM_BATCHES = 2;
+
+class StreamAbortedByMainError extends Error {
+  constructor() {
+    super("Snapshot stream aborted by main thread");
+    this.name = "StreamAbortedByMainError";
+  }
+}
+
 type SnapshotMetaPayload = {
   relation: RelationInfo;
   lsn: bigint;
@@ -94,6 +109,13 @@ if (!isMainThread && parentPort) {
   const providersByUrl = new Map<string, PostgresSnapshotProvider>();
   const port = parentPort;
 
+  interface StreamCreditState {
+    credits: number;
+    aborted: boolean;
+    wake: (() => void) | null;
+  }
+  const streamCredits = new Map<number, StreamCreditState>();
+
   const getProvider = (url: string): PostgresSnapshotProvider => {
     let p = providersByUrl.get(url);
     if (!p) {
@@ -104,7 +126,29 @@ if (!isMainThread && parentPort) {
     return p;
   };
 
-  port.on("message", async (req: WorkerRpcRequest) => {
+  port.on("message", async (msg: WorkerInboundMessage) => {
+    if (msg.action === "streamAck") {
+      const st = streamCredits.get(msg.id);
+      if (st) {
+        st.credits++;
+        const w = st.wake;
+        st.wake = null;
+        w?.();
+      }
+      return;
+    }
+    if (msg.action === "streamAbort") {
+      const st = streamCredits.get(msg.id);
+      if (st) {
+        st.aborted = true;
+        const w = st.wake;
+        st.wake = null;
+        w?.();
+      }
+      return;
+    }
+
+    const req = msg;
     try {
       const provider = getProvider(req.databaseUrl);
       switch (req.action) {
@@ -119,31 +163,50 @@ if (!isMainThread && parentPort) {
         }
         case "queryTableSnapshotStream": {
           let sentMeta = false;
-          const meta = await provider.queryTableSnapshotStream(
-            req.def,
-            (rows, batchMeta) => {
-              if (!sentMeta) {
-                sentMeta = true;
+          const creditState: StreamCreditState = {
+            credits: MAX_INFLIGHT_STREAM_BATCHES,
+            aborted: false,
+            wake: null,
+          };
+          streamCredits.set(req.id, creditState);
+          try {
+            const meta = await provider.queryTableSnapshotStream(
+              req.def,
+              async (rows, batchMeta) => {
+                while (creditState.credits <= 0 && !creditState.aborted) {
+                  await new Promise<void>((resolve) => {
+                    creditState.wake = resolve;
+                  });
+                }
+                if (creditState.aborted) {
+                  throw new StreamAbortedByMainError();
+                }
+                creditState.credits--;
+                if (!sentMeta) {
+                  sentMeta = true;
+                  port.postMessage({
+                    id: req.id,
+                    type: "meta",
+                    meta: batchMeta,
+                  } satisfies WorkerRpcResponse);
+                }
                 port.postMessage({
                   id: req.id,
-                  type: "meta",
-                  meta: batchMeta,
+                  type: "batch",
+                  rows,
                 } satisfies WorkerRpcResponse);
-              }
-              port.postMessage({
-                id: req.id,
-                type: "batch",
-                rows,
-              } satisfies WorkerRpcResponse);
-            },
-            req.batchSize,
-            req.knownRelation
-          );
-          port.postMessage({
-            id: req.id,
-            type: "done",
-            result: meta,
-          } satisfies WorkerRpcResponse);
+              },
+              req.batchSize,
+              req.knownRelation
+            );
+            port.postMessage({
+              id: req.id,
+              type: "done",
+              result: meta,
+            } satisfies WorkerRpcResponse);
+          } finally {
+            streamCredits.delete(req.id);
+          }
           break;
         }
         case "querySubsetSnapshot": {
@@ -213,6 +276,8 @@ interface PendingCall {
   meta?: SnapshotMetaPayload;
   onBatch?: (rows: RowData[], meta: SnapshotMetaPayload) => void | Promise<void>;
   batchChain: Promise<void>;
+  aborted?: boolean;
+  batchError?: Error;
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
 }
@@ -220,16 +285,29 @@ interface PendingCall {
 interface PoolSlot {
   worker: Worker;
   inflight: Map<number, PendingCall>;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+/** Default worker count: one per core, at most 4. */
+export function defaultSnapshotWorkerCount(): number {
+  return Math.min(4, Math.max(1, os.availableParallelism?.() ?? 2));
 }
 
 export interface WorkerSnapshotProviderOptions {
   databaseUrl: string;
   poolSize?: number;
+  /**
+   * Stop a worker after it has been idle this long (default 30 s; 0 keeps workers
+   * forever). Each worker is a separate V8 isolate holding tens of MB, which matters
+   * on small machines; a new one starts in a few ms when the next snapshot arrives.
+   */
+  idleTimeoutMs?: number;
 }
 
 export class WorkerSnapshotProvider implements SnapshotProvider {
   private readonly databaseUrl: string;
   private readonly maxWorkers: number;
+  private readonly idleTimeoutMs: number;
   private readonly slots: PoolSlot[] = [];
   private readonly fallback: PostgresSnapshotProvider;
   private nextReqId = 1;
@@ -238,11 +316,8 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
 
   constructor(options: WorkerSnapshotProviderOptions) {
     this.databaseUrl = options.databaseUrl;
-    const defaultSize = Math.min(
-      4,
-      Math.max(1, os.availableParallelism?.() ?? 2)
-    );
-    this.maxWorkers = options.poolSize ?? defaultSize;
+    this.maxWorkers = options.poolSize ?? defaultSnapshotWorkerCount();
+    this.idleTimeoutMs = options.idleTimeoutMs ?? 30_000;
     this.fallback = new PostgresSnapshotProvider(options.databaseUrl);
   }
 
@@ -367,12 +442,28 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
 
   async close(): Promise<void> {
     this.closed = true;
+    for (const s of this.slots) {
+      if (s.idleTimer) clearTimeout(s.idleTimer);
+    }
     const terminations = this.slots.map((s) => s.worker.terminate());
     this.slots.length = 0;
     await Promise.allSettled([
       ...terminations,
       this.fallback.close(),
     ]);
+  }
+
+  private scheduleIdleStop(slot: PoolSlot): void {
+    if (this.idleTimeoutMs <= 0 || this.closed) return;
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    slot.idleTimer = setTimeout(() => {
+      slot.idleTimer = undefined;
+      if (slot.inflight.size > 0) return;
+      const idx = this.slots.indexOf(slot);
+      if (idx !== -1) this.slots.splice(idx, 1);
+      void slot.worker.terminate();
+    }, this.idleTimeoutMs);
+    slot.idleTimer.unref();
   }
 
   private acquireSlot(): PoolSlot | null {
@@ -402,15 +493,45 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           }
 
           if (msg.type === "batch") {
+            if (pending.aborted) return;
             if (pending.onBatch && pending.meta) {
               const fn = pending.onBatch;
               const batchMeta = pending.meta;
-              pending.batchChain = pending.batchChain.then(() =>
-                fn(msg.rows, batchMeta)
-              );
+              pending.batchChain = pending.batchChain.then(async () => {
+                if (pending.aborted) return;
+                try {
+                  await fn(msg.rows, batchMeta);
+                  if (
+                    !this.closed &&
+                    slot.inflight.has(msg.id) &&
+                    !pending.aborted
+                  ) {
+                    worker.postMessage({
+                      id: msg.id,
+                      action: "streamAck",
+                    } satisfies WorkerControlMessage);
+                  }
+                } catch (err) {
+                  pending.aborted = true;
+                  pending.batchError =
+                    err instanceof Error ? err : new Error(String(err));
+                  if (!this.closed && slot.inflight.has(msg.id)) {
+                    worker.postMessage({
+                      id: msg.id,
+                      action: "streamAbort",
+                    } satisfies WorkerControlMessage);
+                  }
+                  throw pending.batchError;
+                }
+              });
               // The rejection is reported when the worker finishes; until then
               // keep a failed batch from surfacing as an unhandled rejection.
               pending.batchChain.catch(() => {});
+            } else if (!this.closed && slot.inflight.has(msg.id)) {
+              worker.postMessage({
+                id: msg.id,
+                action: "streamAck",
+              } satisfies WorkerControlMessage);
             }
             return;
           }
@@ -418,21 +539,33 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
           slot.inflight.delete(msg.id);
           if (slot.inflight.size === 0) {
             worker.unref();
+            this.scheduleIdleStop(slot);
           }
 
           if (msg.type === "error") {
             const err = new Error(msg.message);
             err.name = msg.name;
             pending.batchChain.then(
-              () => pending.reject(err),
-              () => pending.reject(err)
+              () => pending.reject(pending.batchError ?? err),
+              (chainErr) =>
+                pending.reject(
+                  pending.batchError ??
+                    (chainErr instanceof Error ? chainErr : err)
+                )
             );
           } else {
             pending.batchChain
-              .then(() => pending.resolve(msg.result))
+              .then(() => {
+                if (pending.batchError) {
+                  pending.reject(pending.batchError);
+                } else {
+                  pending.resolve(msg.result);
+                }
+              })
               .catch((err) =>
                 pending.reject(
-                  err instanceof Error ? err : new Error(String(err))
+                  pending.batchError ??
+                    (err instanceof Error ? err : new Error(String(err)))
                 )
               );
           }
@@ -518,6 +651,10 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
     }
 
     return new Promise<T>((resolve, reject) => {
+      if (slot.idleTimer) {
+        clearTimeout(slot.idleTimer);
+        slot.idleTimer = undefined;
+      }
       slot.worker.ref();
       slot.inflight.set(req.id, {
         onBatch,

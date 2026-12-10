@@ -1,14 +1,19 @@
 "use client";
 
+import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useState } from "react";
 
 const NAV_ITEMS = [
-  { label: "HOW IT WORKS", href: "#sync-flow" },
-  { label: "1-2-3 SETUP", href: "#setup" },
-  { label: "CAPABILITIES", href: "#capabilities" },
+  { label: "HOW IT WORKS", href: "/#sync-flow" },
+  { label: "1-2-3 SETUP", href: "/#setup" },
+  { label: "CAPABILITIES", href: "/#capabilities" },
+  { label: "DOCS", href: "/docs" },
 ];
 
 export function TopNav() {
+  const pathname = usePathname();
+  const isDocs = pathname.startsWith("/docs");
   const [copied, setCopied] = useState(false);
 
   const copyInstall = () => {
@@ -22,10 +27,10 @@ export function TopNav() {
   return (
     <header className="sticky top-0 z-50 w-full border-b border-white/15 bg-[#040507]/95 text-white backdrop-blur-md">
       <div className="mx-auto flex h-14 max-w-[1440px] items-stretch justify-between">
-        <div className="flex items-stretch">
-          <a
-            href="#sync-flow"
-            className="flex w-14 shrink-0 items-center justify-center bg-[#1f69eb] text-white transition-colors hover:bg-[#1554c7]"
+        <div className="flex min-w-0 items-stretch">
+          <Link
+            href="/"
+            className="flex w-11 shrink-0 items-center justify-center bg-[#1f69eb] text-white transition-colors hover:bg-[#1554c7] sm:w-14"
             aria-label="electric-ts home"
           >
             <svg
@@ -40,32 +45,50 @@ export function TopNav() {
                 fill="currentColor"
               />
             </svg>
-          </a>
+          </Link>
 
-          <a
-            href="#sync-flow"
-            className="flex shrink-0 items-center gap-2.5 px-3 text-sm font-semibold whitespace-nowrap tracking-[-0.02em] text-white hover:bg-white/[0.04] sm:px-4 md:border-r md:border-white/15"
+          <Link
+            href="/"
+            className="flex shrink-0 items-center gap-2.5 px-2.5 text-[13px] font-semibold whitespace-nowrap tracking-[-0.02em] text-white hover:bg-white/[0.04] sm:px-4 sm:text-sm md:border-r md:border-white/15"
           >
             <span>electric-ts</span>
             <span className="hidden border border-white/20 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-normal tracking-wider text-zinc-300 sm:inline-block">
               v0.1.0
             </span>
-          </a>
+          </Link>
 
           <nav className="hidden items-stretch md:flex" aria-label="Primary">
-            {NAV_ITEMS.map((item) => (
-              <a
-                key={item.href}
-                href={item.href}
-                className="flex items-center border-r border-white/15 px-4 font-mono text-[11px] whitespace-nowrap tracking-[0.1em] text-zinc-300 transition-colors hover:bg-white/[0.06] hover:text-white"
-              >
-                {item.label}
-              </a>
-            ))}
+            {NAV_ITEMS.map((item) => {
+              const active = item.href === "/docs" && isDocs;
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={`flex items-center border-r border-white/15 bg-clip-padding px-4 font-mono text-[11px] whitespace-nowrap tracking-[0.1em] transition-colors ${
+                    active
+                      ? "bg-white/[0.08] text-white"
+                      : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+                  }`}
+                >
+                  {item.label}
+                </Link>
+              );
+            })}
           </nav>
         </div>
 
         <div className="flex shrink-0 items-stretch">
+          <Link
+            href="/docs"
+            className={`flex items-center border-l border-white/15 bg-clip-padding px-2.5 font-mono text-[10px] whitespace-nowrap tracking-[0.08em] transition-colors sm:px-3 sm:text-[11px] sm:tracking-[0.1em] md:hidden ${
+              isDocs
+                ? "bg-white/[0.08] text-white"
+                : "text-zinc-300 hover:bg-white/[0.06] hover:text-white"
+            }`}
+          >
+            DOCS
+          </Link>
+
           <button
             type="button"
             onClick={copyInstall}
@@ -79,9 +102,10 @@ export function TopNav() {
             href="https://electric-ts-demo.vercel.app"
             target="_blank"
             rel="noreferrer"
-            className="flex items-center gap-1.5 border-l border-white/15 px-3 font-mono text-[11px] whitespace-nowrap tracking-[0.1em] text-[#c4f86b] transition-colors hover:bg-white/[0.08] sm:px-4"
+            className="flex items-center gap-1 border-l border-white/15 px-2.5 font-mono text-[10px] whitespace-nowrap tracking-[0.08em] text-[#c4f86b] transition-colors hover:bg-white/[0.08] sm:gap-1.5 sm:px-4 sm:text-[11px] sm:tracking-[0.1em]"
           >
-            <span>LIVE DEMO</span>
+            <span className="sm:hidden">DEMO</span>
+            <span className="hidden sm:inline">LIVE DEMO</span>
             <span aria-hidden="true">↗</span>
           </a>
 
@@ -89,7 +113,7 @@ export function TopNav() {
             href="https://github.com/WattsBros/electric-ts"
             target="_blank"
             rel="noreferrer"
-            className="flex items-center gap-1.5 border-l border-white bg-white px-3.5 font-mono text-[11px] font-semibold whitespace-nowrap tracking-[0.1em] text-[#040507] transition-colors hover:border-[#1f69eb] hover:bg-[#1f69eb] hover:text-white sm:px-5"
+            className="flex items-center gap-1 border-l border-white bg-white px-2.5 font-mono text-[10px] font-semibold whitespace-nowrap tracking-[0.08em] text-[#040507] transition-colors hover:border-[#1f69eb] hover:bg-[#1f69eb] hover:text-white sm:gap-1.5 sm:px-5 sm:text-[11px] sm:tracking-[0.1em]"
           >
             <span>GITHUB</span>
             <span aria-hidden="true">↗</span>

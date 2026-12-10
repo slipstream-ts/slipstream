@@ -3,6 +3,8 @@
 
 app = "electric-ts"
 primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = "25s"
 
 [build]
   dockerfile = "deploy/fly.Dockerfile"
@@ -27,9 +29,9 @@ primary_region = "iad"
   min_machines_running = 1
 
   [[http_service.checks]]
-    interval = "15s"
-    timeout = "5s"
-    grace_period = "10s"
+    interval = "5s"
+    timeout = "3s"
+    grace_period = "15s"
     method = "GET"
     path = "/v1/health"
 
