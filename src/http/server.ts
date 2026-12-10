@@ -124,6 +124,17 @@ export interface ElectricServerConfig {
    * requests, before closing the remaining sockets (default 5000 ms).
    */
   drainTimeoutMs?: number;
+  /**
+   * Optional delay (ms) between flipping `/v1/health` to `503 {"status":"draining"}`
+   * and draining active `/v1/shape` connections (default 0 ms). Useful behind load
+   * balancers that poll `/v1/health` every few seconds so traffic cuts over cleanly first.
+   */
+  preDrainDelayMs?: number;
+  /**
+   * Maximum time (ms) `startElectricServer` waits for the initial replication slot
+   * handshake (`ensureSlotCanResume`) before returning (default 5000 ms).
+   */
+  initialConnectTimeoutMs?: number;
 }
 
 export interface RunningElectricServer {
@@ -335,6 +346,8 @@ export async function startElectricServer(
   }
 
   let replicationConnected = !config.databaseUrl;
+  let initialSlotReady = !config.databaseUrl;
+  let healthDraining = false;
   const abortController = new AbortController();
   let replicationLoopPromise: Promise<void> | null = null;
   let initialConnectPromise: Promise<void> | null = null;
@@ -363,6 +376,7 @@ export async function startElectricServer(
       signal: abortController.signal,
       onConnected: () => {
         replicationConnected = true;
+        initialSlotReady = true;
         resolveInitial();
       },
       onDisconnected: () => {
@@ -400,6 +414,8 @@ export async function startElectricServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isHealthy: () => replicationConnected,
+    isDraining: () => healthDraining,
+    isReady: () => initialSlotReady,
     auth: effectiveShapeAuth,
     corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
@@ -419,6 +435,7 @@ export async function startElectricServer(
     allowQueryDeletion: config.allowShapeDeletion,
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
+    isReady: () => initialSlotReady,
     corsOrigin: config.corsOrigin,
     onRequest: resolvedAuth?.onRequest,
     authorizeQuery:
@@ -429,16 +446,33 @@ export async function startElectricServer(
       config.authorizeDeleteQuery ?? resolvedAuth?.onDeleteQuery,
   });
 
+  let inFlightHandlerCalls = 0;
+  let onHandlerCallDone: (() => void) | null = null;
   const handler = async (request: Request): Promise<Response> => {
-    const pathname = new URL(request.url).pathname;
-    if (pathname === "/v1/query") {
-      return liveQueryHandler(request);
+    inFlightHandlerCalls++;
+    try {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/v1/query") {
+        return await liveQueryHandler(request);
+      }
+      return await shapeHandler(request);
+    } finally {
+      inFlightHandlerCalls--;
+      if (inFlightHandlerCalls === 0) {
+        onHandlerCallDone?.();
+      }
     }
-    return shapeHandler(request);
   };
 
   const hostname = config.hostname ?? "127.0.0.1";
   const requestedPort = config.port ?? 3000;
+  const drainTimeoutMs = config.drainTimeoutMs ?? 5_000;
+  const preDrainDelayMs = Math.max(0, config.preDrainDelayMs ?? 0);
+  const initialConnectTimeoutMs = Math.max(
+    0,
+    config.initialConnectTimeoutMs ?? 5_000
+  );
+  let stopPromise: Promise<void> | null = null;
   const isTls = Boolean(config.tls);
   const scheme = isTls ? "https" : "http";
   const enableHttp2 = config.http2 ?? true;
@@ -447,7 +481,7 @@ export async function startElectricServer(
     if (initialConnectPromise) {
       await Promise.race([
         initialConnectPromise,
-        new Promise<void>((r) => setTimeout(r, 2000)),
+        sleepWithAbort(initialConnectTimeoutMs, abortController.signal),
       ]);
     }
     return {
@@ -459,16 +493,34 @@ export async function startElectricServer(
       publicationManager,
       store,
       async stop() {
-        shapeManager.drainLiveRequests();
-        liveQueryManager.drainLiveRequests();
-        abortController.abort();
-        if (replicationLoopPromise) {
-          await replicationLoopPromise.catch(() => {});
-        }
-        await publicationManager?.close().catch(() => {});
-        await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
-        liveQueryManager.close();
-        store.close?.();
+        if (stopPromise) return stopPromise;
+        stopPromise = (async () => {
+          healthDraining = true;
+          if (preDrainDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, preDrainDelayMs));
+          }
+          shapeManager.drainLiveRequests();
+          liveQueryManager.drainLiveRequests();
+          const deadline = Date.now() + drainTimeoutMs;
+          while (inFlightHandlerCalls > 0 && Date.now() < deadline) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await new Promise<void>((resolve) => {
+              onHandlerCallDone = resolve;
+              timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+            });
+            clearTimeout(timer);
+            onHandlerCallDone = null;
+          }
+          abortController.abort();
+          if (replicationLoopPromise) {
+            await replicationLoopPromise.catch(() => {});
+          }
+          await publicationManager?.close().catch(() => {});
+          await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+          liveQueryManager.close();
+          store.close?.();
+        })();
+        return stopPromise;
       },
     };
   }
@@ -494,6 +546,7 @@ export async function startElectricServer(
   const activeSockets = new Set<net.Socket>();
   const activeH2Sessions = new Set<http2.ServerHttp2Session>();
   const inFlight = new Set<InFlightEntry>();
+  let servedAnyRequest = false;
   let draining = false;
   let onRequestDone: (() => void) | null = null;
 
@@ -538,6 +591,7 @@ export async function startElectricServer(
     req: HttpNodeRequest,
     rawRes: HttpNodeResponse
   ): Promise<void> => {
+    servedAnyRequest = true;
     const res = rawRes as CompatServerResponse;
     const isH2 = req.httpVersionMajor >= 2;
     const entry: InFlightEntry = { res, isH2 };
@@ -558,7 +612,7 @@ export async function startElectricServer(
         method === "GET" &&
         (rawUrl === "/v1/health" || rawUrl.startsWith("/v1/health?"));
 
-      if (draining && !isHealthProbe) {
+      if (draining && !isHealthProbe && method !== "OPTIONS") {
         // Requests that arrive while draining get a quick 503 the Electric client retries
         // with backoff; HTTP/1.1 closes the connection while HTTP/2 omits forbidden headers.
         const body = '{"message":"Server is shutting down, retry shortly"}';
@@ -578,7 +632,7 @@ export async function startElectricServer(
         return;
       }
 
-      if (draining && !isH2) {
+      if ((draining || healthDraining) && !isH2) {
         res.shouldKeepAlive = false;
         res.setHeader("connection", "close");
       }
@@ -590,7 +644,8 @@ export async function startElectricServer(
         return;
       }
       if (!resolvedAuth?.onRequest && isHealthProbe) {
-        const body = draining
+        const isDrainingHealth = draining || healthDraining;
+        const body = isDrainingHealth
           ? '{"status":"draining"}'
           : replicationConnected
             ? '{"status":"active"}'
@@ -600,10 +655,13 @@ export async function startElectricServer(
           "content-type": "application/json; charset=utf-8",
           "content-length": String(body.length),
         };
-        if (draining && !isH2) {
+        if (isDrainingHealth && !isH2) {
           headers["connection"] = "close";
         }
-        res.writeHead(replicationConnected && !draining ? 200 : 503, headers);
+        res.writeHead(
+          replicationConnected && !isDrainingHealth ? 200 : 503,
+          headers
+        );
         res.end(body);
         return;
       }
@@ -1004,6 +1062,13 @@ export async function startElectricServer(
     listenerServer = h1Server;
   }
 
+  if (initialConnectPromise) {
+    await Promise.race([
+      initialConnectPromise,
+      sleepWithAbort(initialConnectTimeoutMs, abortController.signal),
+    ]);
+  }
+
   try {
     await new Promise<void>((resolve, reject) => {
       const onListenError = (err: Error) => reject(err);
@@ -1022,16 +1087,6 @@ export async function startElectricServer(
     throw err;
   }
 
-  if (initialConnectPromise) {
-    await Promise.race([
-      initialConnectPromise,
-      new Promise<void>((r) => setTimeout(r, 2000)),
-    ]);
-  }
-
-  const drainTimeoutMs = config.drainTimeoutMs ?? 5_000;
-  let stopPromise: Promise<void> | null = null;
-
   const addr = listenerServer.address();
   const actualPort =
     typeof addr === "object" && addr ? addr.port : requestedPort;
@@ -1048,9 +1103,18 @@ export async function startElectricServer(
     async stop() {
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
+        // 0. Flip `/v1/health` to `503 {"status":"draining"}` immediately. If a pre-drain
+        //    LB grace window is configured, keep serving `/v1/shape` & `/v1/query` (with `Connection: close`)
+        //    while proxies cut over; do not close idle keep-alive sockets yet so clients
+        //    pipelining their next request never hit a TCP RST (`ECONNRESET`).
+        healthDraining = true;
+        if (preDrainDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, preDrainDelayMs));
+        }
+
         // 1. Fail health checks so load balancers move on. New HTTP/1.1 requests get 503 +
-        //    `Connection: close`, in-flight HTTP/1.1 responses close when done, and active
-        //    HTTP/2 sessions receive graceful `GOAWAY` (NO_ERROR) so clients open no new streams.
+        //    `Retry-After: 1` + `Connection: close`, in-flight HTTP/1.1 responses close when done,
+        //    and active HTTP/2 sessions receive graceful `GOAWAY` (NO_ERROR) so clients open no new streams.
         draining = true;
         const toDrain = new Set(inFlight);
         for (const entry of toDrain) {
@@ -1071,36 +1135,51 @@ export async function startElectricServer(
         shapeManager.drainLiveRequests();
         liveQueryManager.drainLiveRequests();
 
-        // 3. Wait for those responses to finish.
+        // 3. Wait for in-flight responses and handler calls to finish.
         const drainDeadline = Date.now() + drainTimeoutMs;
         const waitUntil = async (done: () => boolean, deadline: number) => {
           while (!done() && Date.now() < deadline) {
             let timer: ReturnType<typeof setTimeout> | undefined;
             await new Promise<void>((resolve) => {
               onRequestDone = resolve;
+              onHandlerCallDone = resolve;
               timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
             });
             clearTimeout(timer);
             onRequestDone = null;
+            onHandlerCallDone = null;
           }
         };
         await waitUntil(
-          () => [...toDrain].every((r) => !inFlight.has(r)),
+          () =>
+            [...toDrain].every((r) => !inFlight.has(r)) &&
+            inFlightHandlerCalls === 0,
           drainDeadline
         );
-        // Short grace so keep-alive clients that just got a response send their next
-        // request now (and get the 503) instead of racing the socket close below.
-        if (activeSockets.size > 0 || activeH2Sessions.size > 0) {
+        if (
+          servedAnyRequest ||
+          activeSockets.size > 0 ||
+          activeH2Sessions.size > 0
+        ) {
+          // 3b. Short grace so pooled keep-alive / HTTP/2 clients (on both Node and Bun) that just
+          //     finished a 200 response send their next request now and receive
+          //     `503 Retry-After: 1` + `Connection: close` instead of racing `listenerServer.close()`.
           await new Promise((r) =>
             setTimeout(r, Math.max(0, Math.min(200, drainDeadline - Date.now())))
           );
         }
 
-        // 4. Stop listening, close idle keep-alive sockets and gracefully close HTTP/2 sessions,
-        //    let newly accepted connections receive 503 + close cleanly, then destroy stragglers.
+        // 4. Stop accepting new TCP connections, let any newly accepted socket deliver its
+        //    request and receive 503, then close idle sockets & HTTP/2 sessions cleanly.
         const closed = listenerServer.listening
           ? new Promise<void>((resolve) => listenerServer.close(() => resolve()))
           : Promise.resolve();
+        if (!("Bun" in globalThis) && activeSockets.size > 0) {
+          await waitUntil(
+            () => activeSockets.size === 0 && inFlight.size === 0,
+            Math.min(drainDeadline, Date.now() + 50)
+          );
+        }
         closeIdleSockets?.();
         for (const session of activeH2Sessions) {
           if (!session.closed && !session.destroyed) {
@@ -1112,7 +1191,7 @@ export async function startElectricServer(
             inFlight.size === 0 &&
             activeH2Sessions.size === 0 &&
             activeSockets.size === 0,
-          Math.min(drainDeadline, Date.now() + 250)
+          Math.min(drainDeadline, Date.now() + 500)
         );
         for (const session of activeH2Sessions) {
           if (!session.destroyed) session.destroy();
@@ -1983,8 +2062,6 @@ async function runReplicationWithReconnect(opts: {
     try {
       await client.connect();
       await ensureSlotCanResume(client, opts);
-      backoffMs = 200;
-      opts.onConnected();
       const resumeLsn = opts.store.getLastAppliedLsn();
       await client.startLogicalReplication({
         slotName: opts.slotName,
@@ -1999,6 +2076,10 @@ async function runReplicationWithReconnect(opts: {
         onAssemblerReady: (assembler) => {
           opts.shapeManager.attachAssembler(assembler);
           opts.liveQueryManager.attachAssembler(assembler);
+          // Mark `/v1/health` active and `initialSlotReady` ONLY after `START_REPLICATION`
+          // receives `CopyBothResponse ('W')`, never before a `55006 slot is active` rejection!
+          backoffMs = 200;
+          opts.onConnected();
         },
         onRelation: async (rel) => {
           await opts.shapeManager.handleObservedRelation(rel);
@@ -2128,6 +2209,9 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
+    if (typeof timer === "object" && "unref" in timer) {
+      timer.unref();
+    }
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }

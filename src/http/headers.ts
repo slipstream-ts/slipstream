@@ -21,6 +21,7 @@ export const EXPOSED_ELECTRIC_HEADERS = [
   LIVE_CACHE_BUSTER_HEADER,
   SNAPSHOT_HEADER,
   ELECTRIC_HAS_DATA_HEADER,
+  "retry-after",
 ].join(", ");
 
 export const BASE_CORS_HEADERS: Readonly<Record<string, string>> = Object.freeze(

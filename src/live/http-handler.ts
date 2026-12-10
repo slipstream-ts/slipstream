@@ -136,6 +136,8 @@ export interface LiveQueryHttpHandlerOptions {
   allowQueryDeletion?: boolean;
   sendCacheHeaders?: boolean;
   secret?: string;
+  /** False before the initial replication slot handshake completes on boot, answering `/v1/query` with 503 Retry-After: 1. */
+  isReady?: () => boolean;
   corsOrigin?: string | readonly string[];
   onRequest?: ElectricAuthConfigObject["onRequest"];
   /**
@@ -973,6 +975,28 @@ export function createLiveQueryHttpHandler(
 
     if (url.pathname !== "/v1/query") {
       return jsonResponse({ error: "Not found" }, 404, sendCacheHeaders);
+    }
+
+    if (liveQueryManager.isDraining) {
+      const res = jsonResponse(
+        { message: "Server is shutting down, retry shortly" },
+        503,
+        sendCacheHeaders
+      );
+      res.headers.set("retry-after", "1");
+      res.headers.set("cache-control", "no-store");
+      return res;
+    }
+
+    if (options.isReady && !options.isReady()) {
+      const res = jsonResponse(
+        { message: "Sync service is starting replication, retry shortly" },
+        503,
+        sendCacheHeaders
+      );
+      res.headers.set("retry-after", "1");
+      res.headers.set("cache-control", "no-store");
+      return res;
     }
 
     const hasValidSecret = checkSecretMatch(request, url, options.secret);

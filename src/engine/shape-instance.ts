@@ -12,7 +12,7 @@ import {
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
-import { formatPgSnapshotWire, isVisibleInSnapshot } from "../pg/xid.ts";
+import { formatPgSnapshotWire, isVisibleInSnapshot, toXid8 } from "../pg/xid.ts";
 import type {
   CompactionOptions,
   CompactionStats,
@@ -129,6 +129,10 @@ export class ShapeInstance {
   private readonly subqueryValues = new Map<number, Set<string>>();
   private readonly subqueryHandles = new Map<number, string>();
   private readonly projectionSubscribers = new Set<SubqueryProjectionSubscriber>();
+  private readonly activeMoveInSnapshots: Array<{
+    pgSnapshot: PgSnapshot;
+    keys: Set<string>;
+  }> = [];
 
   public onRowMembershipChange?: (
     rowKey: string,
@@ -732,6 +736,9 @@ export class ShapeInstance {
         if (!matches) continue;
 
         const key = buildRowKey(rel, change.newRow);
+        if (this.isCoveredByMoveInSnapshot(key, tx.xid)) {
+          continue;
+        }
         const pos = opIdx++;
         const offset = formatOffset(txOffset, pos);
         const msg: ChangeMessage = {
@@ -764,10 +771,14 @@ export class ShapeInstance {
         if (!identitySource) continue;
 
         const key = buildRowKey(rel, identitySource);
+        if (this.isCoveredByMoveInSnapshot(key, tx.xid)) {
+          continue;
+        }
         const priorRow = getEffectiveRow(key);
         const wasInShape =
           priorRow !== null ||
-          (change.oldRow !== null &&
+          (!this.subqueryPlan &&
+            change.oldRow !== null &&
             (this.whereFilter
               ? this.whereFilter.evaluate(
                   change.oldRow,
@@ -777,6 +788,7 @@ export class ShapeInstance {
               : true));
 
         if (!wasInShape) continue;
+        this.evictMoveInTrackedKey(key);
 
         const pos = opIdx++;
         const offset = formatOffset(txOffset, pos);
@@ -905,6 +917,9 @@ export class ShapeInstance {
         }
 
         // Standard same-PK UPDATE
+        if (this.isCoveredByMoveInSnapshot(newKey, tx.xid)) {
+          continue;
+        }
         const priorRow = getEffectiveRow(newKey);
         const baselineOld: RowData | null = priorRow ?? change.oldRow;
         const fullNewRow: RowData = {
@@ -914,7 +929,8 @@ export class ShapeInstance {
 
         const wasInShape =
           priorRow !== null ||
-          (priorRow === null &&
+          (!this.subqueryPlan &&
+            priorRow === null &&
             change.oldRow !== null &&
             (this.whereFilter
               ? this.whereFilter.evaluate(
@@ -1216,6 +1232,7 @@ export class ShapeInstance {
           : true;
         if (!stillMatches) {
           rowMutations.push({ kind: "delete", key });
+          this.evictMoveInTrackedKey(key);
           this.onRowMembershipChange?.(key, false, this);
         } else if (this.subqueryPlan.disjuncts.length > 1) {
           const meta = computeRowSubqueryMetadata({
@@ -1293,6 +1310,7 @@ export class ShapeInstance {
             message: delMsg,
           });
           rowMutations.push({ kind: "delete", key });
+          this.evictMoveInTrackedKey(key);
           this.onRowMembershipChange?.(key, false, this);
         }
       }
@@ -1347,6 +1365,7 @@ export class ShapeInstance {
     const txOffset = this.nextMonotonicTxOffset(txContext.lsn);
     const entries: StoredLogEntry[] = [];
     const rowMutations: RowStateMutation[] = [];
+    const movedKeys = new Set<string>();
     const snapshotMark = pgSnapshot ? randomInt(1, 0x7fffffff) : undefined;
     let opIdx = 0;
 
@@ -1359,6 +1378,7 @@ export class ShapeInstance {
       }
 
       const key = buildRowKey(this.relation, fullRow);
+      movedKeys.add(key);
       const existing = this.store.getRowState(this.handle, key);
 
       if (existing !== null) {
@@ -1444,6 +1464,13 @@ export class ShapeInstance {
       });
       rowMutations.push({ kind: "upsert", key, row: fullRow });
       this.onRowMembershipChange?.(key, true, this);
+    }
+
+    if (pgSnapshot && movedKeys.size > 0) {
+      this.activeMoveInSnapshots.push({ pgSnapshot, keys: movedKeys });
+      if (this.activeMoveInSnapshots.length > 32) {
+        this.activeMoveInSnapshots.shift();
+      }
     }
 
     if (pgSnapshot && entries.length > 0) {
@@ -1615,9 +1642,34 @@ export class ShapeInstance {
     }
   }
 
+  private isCoveredByMoveInSnapshot(key: string, xid: number): boolean {
+    if (xid <= 0 || this.activeMoveInSnapshots.length === 0) return false;
+    for (const entry of this.activeMoveInSnapshots) {
+      if (
+        entry.keys.has(key) &&
+        isVisibleInSnapshot(toXid8(xid, entry.pgSnapshot.xmax), entry.pgSnapshot)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private evictMoveInTrackedKey(key: string): void {
+    if (this.activeMoveInSnapshots.length === 0) return;
+    for (let i = this.activeMoveInSnapshots.length - 1; i >= 0; i--) {
+      const entry = this.activeMoveInSnapshots[i]!;
+      entry.keys.delete(key);
+      if (entry.keys.size === 0) {
+        this.activeMoveInSnapshots.splice(i, 1);
+      }
+    }
+  }
+
   invalidate(replacementHandle: string | null = null): void {
     this.invalidated = true;
     this.replacementHandle = replacementHandle;
+    this.activeMoveInSnapshots.length = 0;
     this.clearSubscriberPendingDeltas();
     for (const w of Array.from(this.waiters)) {
       w.resolve("invalidated");
