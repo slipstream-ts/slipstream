@@ -166,10 +166,20 @@ describe("shape path costs", { skip: !pgAvailable }, () => {
       );
       await sleep(500);
     });
-    const { cost: parked } = await target.measure(() => sleep(2_000), { watchHealth: false, settle: false });
+    // Five one-second windows, and the median of them: work left over from accepting 1,000
+    // connections (garbage collection, a SQLite checkpoint) lands in one or two windows, while
+    // a cost per parked client, such as a timer each, shows in every one.
+    const windows: number[] = [];
+    let parkedStatements = 0;
+    for (let i = 0; i < 5; i++) {
+      const { cost: parked } = await target.measure(() => sleep(1_000), { watchHealth: false, settle: false });
+      windows.push(parked.cpuMs);
+      parkedStatements += parked.statements;
+    }
+    windows.sort((a, b) => a - b);
     for (const sock of sockets) sock.destroy();
     limit(t, "live.parked.rss_kb_per_client", (cost.rssMb * 1024) / clients, 50, "kB");
-    gate(t, "live.parked.statements", cost.statements + parked.statements, { unit: "statements", kind: "exact" });
-    limit(t, "live.parked.cpu_ms_per_second_idle", parked.cpuMs / 2, 50, "ms", { machine: true });
+    gate(t, "live.parked.statements", cost.statements + parkedStatements, { unit: "statements", kind: "exact" });
+    limit(t, "live.parked.cpu_ms_per_second_idle", windows[2]!, 50, "ms", { machine: true });
   });
 });

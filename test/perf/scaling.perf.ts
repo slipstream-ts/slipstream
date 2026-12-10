@@ -79,6 +79,44 @@ describe("how costs grow", { skip: !pgAvailable }, () => {
     limit(t, "scaling.catch_up.cpu_ratio_4x_log", cpu[1]! / cpu[0]!, 1.6, "x");
   });
 
+  it("updating the same rows over and over does not grow the disk or a new client's first sync", async (t) => {
+    // 200 rows, each updated 300 times: 60,000 changes to a data set that never gets bigger.
+    // Log compaction has to keep up with that while the server is busy, or a small disk fills
+    // and every new client downloads the whole history.
+    const rows = 200;
+    const rounds = 75;
+    const table = tableName("churn");
+    tables.push(table);
+    await target.admin.query(`
+      CREATE TABLE "${table}" (id int PRIMARY KEY, n int NOT NULL, payload text NOT NULL);
+      INSERT INTO "${table}" SELECT g, 0, md5(g::text) || md5((g + 1)::text) FROM generate_series(1, ${rows}) g;
+    `);
+    const follower = await syncShape(target, { table });
+    const disk: number[] = [];
+    const cpu: number[] = [];
+    let n = 0;
+    for (let phase = 0; phase < 4; phase++) {
+      const { cost } = await target.measure(
+        async () => {
+          for (let round = 0; round < rounds; round++) await target.admin.query(`UPDATE "${table}" SET n = ${++n}`);
+          await followUntil(target, { table }, follower, (message) => Number(message?.value?.n) === n);
+        },
+        { watchHealth: false }
+      );
+      disk.push(cost.diskBytes);
+      cpu.push(cost.cpuMs);
+    }
+    const fresh = await syncShape(target, { table });
+    const changes = rows * rounds * 4;
+    t.diagnostic(
+      `disk growth per 15,000 changes: ${disk.map((bytes) => `${(bytes / 1e6).toFixed(1)} MB`).join(", ")}; ` +
+        `a new client reads ${fresh.rows} messages (${Math.round(fresh.bytes / 1000)} kB) after ${changes} changes`
+    );
+    limit(t, "scaling.churn.disk_growth_later_vs_first", (disk[1]! + disk[2]! + disk[3]!) / disk[0]!, 1, "x");
+    limit(t, "scaling.churn.cpu_ratio_last_vs_first", cpu[3]! / cpu[0]!, 2, "x");
+    limit(t, "scaling.churn.first_sync_messages_per_change", fresh.rows / changes, 0.25, "x");
+  });
+
   it("WAL ingest: 16x the shapes that do not match a change costs at most 2x the CPU", async (t) => {
     const table = await itemsTable(1_000, 200);
     let nextId = 100_000;

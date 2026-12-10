@@ -22,7 +22,7 @@ client used for setup, so the gate survives internal rewrites.
 | --- | --- | --- |
 | Statements sent to Postgres | A counting proxy (`pg-proxy.ts`) sits between the server and Postgres. | Exact. The same on every machine; any increase fails. |
 | CPU time of the server | `/proc/<pid>/stat`, all threads. Does not grow while the server waits. | Budget, after machine calibration. |
-| Memory | Resident set: peak during the workload and growth once it has gone quiet. | Budget. |
+| Memory | Resident set: peak during the workload and growth once it has gone quiet. | Budget; a fixed ceiling for memory per shape, which moves too much with garbage-collection timing for a baseline. |
 | Disk | Growth of the storage directory. | Budget. |
 | Stall | Slowest `/v1/health` answer while the workload runs: how long everyone else waited. | Fixed limit. |
 
@@ -31,7 +31,7 @@ client used for setup, so the gate survives internal rewrites.
 | `shapes.perf.ts` | First sync of 20,000 rows, repeat sync, 50 filtered shapes, 2,000 transactions through the WAL, 200 live clients, 1,000 parked long-polls. |
 | `live-query.perf.ts` | `/v1/query`: first answer for a filter, a join and an aggregate, repeats, and keeping all three current through 1,000 changes. |
 | `sustained.perf.ts` | The chaos soak's workload, measured: 43 shapes on one table, 120 long-polling clients, a writer that inserts, moves and updates rows. CPU per transaction at 100 writes a second (1000 divided by it is what one core carries), delivery lag, a throughput floor for a burst (500 transactions a second end to end), and what a crash and a deploy cost under load: statements, time to healthy, time until every client is current, and no client told to refetch. |
-| `scaling.perf.ts` | Ratios between two sizes of the same workload: rows in a first sync, length of the log behind a catch-up read, shapes that do not match a change, table size under a live query. No baseline needed. |
+| `scaling.perf.ts` | Ratios between two sizes of the same workload: rows in a first sync, length of the log behind a catch-up read, shapes that do not match a change, table size under a live query. No baseline needed. Also churn: 60,000 updates to the same 200 rows must not keep growing the disk or what a new client downloads (log compaction under load). |
 
 ## Baselines
 
