@@ -64,6 +64,10 @@ const CASE_MAPPING = [
   // A subquery's result keeps its column's collation ("C" here).
   value("upper((SELECT c FROM t t2 WHERE t2.id = t.id))"),
   "SELECT upper((SELECT c FROM t WHERE id = 9)) AS v",
+  // ANY and ALL compare under the subquery column's collation when the left side has none.
+  "SELECT 'ÉCOLE' ILIKE ANY (SELECT c FROM t WHERE c <> 'ÉCOLE') AS v",
+  value("'école' ILIKE ANY (SELECT c FROM t t2 WHERE t2.id = t.id)"),
+  "SELECT 'é' < ALL (SELECT c FROM t) AS v",
   // No table: the database default still decides.
   "SELECT upper('straße') AS v, lower('ΣΑΣ') AS w, upper('ﬁ') AS x",
 ];

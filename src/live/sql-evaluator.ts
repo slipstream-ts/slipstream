@@ -1305,6 +1305,21 @@ export function recordSubLinkCollation(node: object, collation: PgCollationInfo 
   subLinkCollations.set(node, collation ?? null);
 }
 
+const subLinkOutputNodes = new WeakMap<SubLink, Node>();
+
+/**
+ * A stand-in node for the values an ANY or ALL subquery yields, so the collation of its output
+ * column can be recorded (`recordSubLinkCollation`) and combined with the left operand's.
+ */
+export function subLinkOutputNode(subLink: SubLink): Node {
+  let node = subLinkOutputNodes.get(subLink);
+  if (!node) {
+    node = { SubLink: subLink } as Node;
+    subLinkOutputNodes.set(subLink, node);
+  }
+  return node;
+}
+
 function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDerivation {
   if (!node) return { kind: "none" };
   const cached = collationDerivationCache.get(node);
@@ -1525,13 +1540,16 @@ export function evalSubLinkResult(
   }
 
   let sawNull = false;
+  // The comparison runs under the collation of both sides: the left operand and the
+  // subquery's output column.
+  const operandNodes = [subLink.testexpr, subLinkOutputNode(subLink)];
   for (const rhs of setVal.distinctValues) {
     if (op && isOrderingOp(op)) {
-      checkOrderedOperands(lhs, rhs, ctx, [subLink.testexpr], `"${rawOp}"`);
+      checkOrderedOperands(lhs, rhs, ctx, operandNodes, `"${rawOp}"`);
     }
     const cmp = op
       ? sqlCompareTriBool(op, lhs, rhs)
-      : evalBinaryOperator(rawOp, lhs, rhs, false, likeCollation(rawOp, ctx, [subLink.testexpr]));
+      : evalBinaryOperator(rawOp, lhs, rhs, false, likeCollation(rawOp, ctx, operandNodes));
     const tri = cmp === null || cmp === undefined ? null : coerceToBool(cmp);
     if (!isAll) {
       if (tri === true) return true;

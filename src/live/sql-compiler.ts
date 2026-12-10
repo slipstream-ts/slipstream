@@ -77,6 +77,7 @@ import {
   isAggregateFuncCall,
   isWindowFuncCall,
   recordSubLinkCollation,
+  subLinkOutputNode,
   RowLayout,
   sqlCompareTotalOrder,
   SqlRowTuple,
@@ -4671,12 +4672,17 @@ function defaultEmptySublinkValue(subLinkType: string): SublinkRuntimeValue {
 }
 
 /**
- * A scalar or ARRAY subquery's result has the collation of its output column (a plain column
- * keeps the table's). Recorded so case mapping and text order follow it, as Postgres does.
+ * A subquery's values have the collation of its output column (a plain column keeps the
+ * table's). Recorded so case mapping and text order follow it, as Postgres does: for a scalar
+ * or ARRAY subquery on the expression itself, for ANY and ALL on the stand-in for the values
+ * the left operand is compared with.
  */
 function noteSubLinkCollation(wrapperNode: object, sl: SubLink, subRel: CompiledRelation): void {
   const type = sl.subLinkType ?? "EXPR_SUBLINK";
-  if (type !== "EXPR_SUBLINK" && type !== "ARRAY_SUBLINK") return;
+  let key: object;
+  if (type === "EXPR_SUBLINK" || type === "ARRAY_SUBLINK") key = wrapperNode;
+  else if (type === "ANY_SUBLINK" || type === "ALL_SUBLINK") key = subLinkOutputNode(sl);
+  else return;
   // A projected relation's layout holds its output columns (plus internal correlation keys);
   // otherwise the projection is tagged after the input columns.
   const visible = subRel.layout.slots.filter((s) => !s.internal);
@@ -4684,7 +4690,7 @@ function noteSubLinkCollation(wrapperNode: object, sl: SubLink, subRel: Compiled
     visible.length === subRel.outputColumns.length
       ? visible[0]
       : subRel.layout.slots.find((s) => s.tableAlias === "__select_0__");
-  if (output) recordSubLinkCollation(wrapperNode, output.collation);
+  if (output) recordSubLinkCollation(key, output.collation);
 }
 
 function summarizeSubqueryStream(
