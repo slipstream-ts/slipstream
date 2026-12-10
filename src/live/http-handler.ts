@@ -27,6 +27,7 @@ import {
   SnapshotWalBufferOverflowError,
 } from "./live-query-manager.ts";
 import {
+  assertLiveSqlLength,
   ensurePgParserLoaded,
   extractStringList,
   LiveSqlSyntaxError,
@@ -1075,6 +1076,16 @@ export function createLiveQueryHttpHandler(
       url.searchParams.get("query") ??
       ""
     ).trim();
+    // Refuse an oversized statement before anything scans or parses it (#70).
+    try {
+      assertLiveSqlLength(sql);
+    } catch (err) {
+      return jsonResponse(
+        { message: (err as Error).message },
+        400,
+        sendCacheHeaders
+      );
+    }
 
     const queryName =
       (typeof postBody?.name === "string" ? postBody.name : undefined) ??

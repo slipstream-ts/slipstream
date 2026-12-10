@@ -14,6 +14,9 @@ import type {
 } from "libpg-query";
 import { pgArrayParser } from "../pg/oids.ts";
 import { JSON_NULL } from "../pg/oids.ts";
+import { matchSqlLike } from "../where/evaluator.ts";
+import { approxValueBytes, chargeBuiltValue, chargeEvalSteps } from "./eval-limits.ts";
+import { regexReplace, regexTest } from "./safe-regex.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -962,6 +965,7 @@ export function evalSqlExpr(
   ctx: EvalContext
 ): unknown {
   if (!node) return null;
+  chargeEvalSteps();
 
   if (ctx.precomputedNodeValues?.has(node)) {
     return ctx.precomputedNodeValues.get(node);
@@ -1413,7 +1417,7 @@ function evalAExpr(
     }
     const caseInsensitive = kind === "AEXPR_ILIKE" || opName.endsWith("*");
     const negated = opName.startsWith("!");
-    const matched = evalSqlLike(String(l), String(r), caseInsensitive);
+    const matched = matchSqlLike(String(l), String(r), caseInsensitive);
     return negated ? !matched : matched;
   }
 
@@ -1481,10 +1485,16 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
 
   switch (op) {
     case "||": {
-      if (Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
-      if (Array.isArray(l)) return [...l, r];
-      if (Array.isArray(r)) return [l, ...r];
-      return `${String(l)}${String(r)}`;
+      if (Array.isArray(l) || Array.isArray(r)) {
+        chargeBuiltValue(approxValueBytes(l) + approxValueBytes(r), "the || operator");
+        if (Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
+        if (Array.isArray(l)) return [...l, r];
+        return [l, ...(r as unknown[])];
+      }
+      const ls = String(l);
+      const rs = String(r);
+      chargeBuiltValue(ls.length + rs.length, "the || operator");
+      return `${ls}${rs}`;
     }
     case "+":
     case "-":
@@ -1500,22 +1510,23 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       return evalNumericOp(op, l, r);
 
     case "~~":
-      return evalSqlLike(String(l), String(r), false);
+      return matchSqlLike(String(l), String(r), false);
     case "!~~":
-      return !evalSqlLike(String(l), String(r), false);
+      return !matchSqlLike(String(l), String(r), false);
     case "~~*":
-      return evalSqlLike(String(l), String(r), true);
+      return matchSqlLike(String(l), String(r), true);
     case "!~~*":
-      return !evalSqlLike(String(l), String(r), true);
+      return !matchSqlLike(String(l), String(r), true);
 
+    // Client patterns never reach `RegExp`: it backtracks without limit (#70).
     case "~":
-      return new RegExp(String(r)).test(String(l));
+      return regexTest(String(l), String(r), false);
     case "!~":
-      return !new RegExp(String(r)).test(String(l));
+      return !regexTest(String(l), String(r), false);
     case "~*":
-      return new RegExp(String(r), "i").test(String(l));
+      return regexTest(String(l), String(r), true);
     case "!~*":
-      return !new RegExp(String(r), "i").test(String(l));
+      return !regexTest(String(l), String(r), true);
 
     // JSON / JSONB extraction & containment operators
     case "->": {
@@ -1692,34 +1703,6 @@ function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
   }
 }
 
-function evalSqlLike(
-  str: string,
-  pattern: string,
-  caseInsensitive: boolean,
-  escapeChar = "\\"
-): boolean {
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (escapeChar && ch === escapeChar && i + 1 < pattern.length) {
-      i++;
-      regexStr += escapeRegExpChar(pattern[i]!);
-    } else if (ch === "%") {
-      regexStr += "[\\s\\S]*";
-    } else if (ch === "_") {
-      regexStr += "[\\s\\S]";
-    } else {
-      regexStr += escapeRegExpChar(ch);
-    }
-  }
-  regexStr += "$";
-  return new RegExp(regexStr, caseInsensitive ? "i" : "").test(str);
-}
-
-function escapeRegExpChar(ch: string): string {
-  return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
-}
-
 function safeJsonParse(raw: string): unknown {
   try {
     return JSON.parse(raw);
@@ -1775,16 +1758,20 @@ function evalScalarFuncCall(
 
   // Non-strict functions (handle NULL args themselves)
   switch (fnName) {
-    case "concat":
-      return args.map((a) => (a === null || a === undefined ? "" : String(a))).join("");
+    case "concat": {
+      const parts = args.map((a) => (a === null || a === undefined ? "" : String(a)));
+      chargeBuiltValue(totalLength(parts), "concat()");
+      return parts.join("");
+    }
     case "concat_ws": {
       const sep = args[0];
       if (sep === null || sep === undefined) return null;
-      return args
+      const parts = args
         .slice(1)
         .filter((a) => a !== null && a !== undefined)
-        .map(String)
-        .join(String(sep));
+        .map(String);
+      chargeBuiltValue(totalLength(parts) + String(sep).length * parts.length, "concat_ws()");
+      return parts.join(String(sep));
     }
     case "json_build_object":
     case "jsonb_build_object": {
@@ -1870,8 +1857,15 @@ function evalScalarFuncCall(
       if (n > 0) return chars.slice(-n).join("");
       return chars.slice(Math.min(chars.length, -n)).join("");
     }
-    case "replace":
-      return String(args[0]).split(String(args[1])).join(String(args[2]));
+    case "replace": {
+      const parts = String(args[0]).split(String(args[1]));
+      const replacement = String(args[2]);
+      chargeBuiltValue(
+        totalLength(parts) + replacement.length * (parts.length - 1),
+        "replace()"
+      );
+      return parts.join(replacement);
+    }
     case "split_part": {
       const parts = String(args[0]).split(String(args[1]));
       const idx = Number(args[2]);
@@ -1894,11 +1888,16 @@ function evalScalarFuncCall(
       return String(args[0]).startsWith(String(args[1]));
     case "reverse":
       return [...String(args[0])].reverse().join("");
-    case "repeat":
-      return String(args[0]).repeat(Math.max(0, Number(args[1])));
+    case "repeat": {
+      const unit = String(args[0]);
+      const times = Math.max(0, Math.floor(Number(args[1])) || 0);
+      chargeBuiltValue(unit.length * times, "repeat()");
+      return unit.repeat(times);
+    }
     case "lpad": {
+      const len = Math.max(0, Math.floor(Number(args[1])) || 0);
+      chargeBuiltValue(len, "lpad()");
       const chars = [...String(args[0])];
-      const len = Math.max(0, Number(args[1]));
       const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
       if (chars.length >= len) return chars.slice(0, len).join("");
       if (fillChars.length === 0) return chars.join("");
@@ -1910,8 +1909,9 @@ function evalScalarFuncCall(
       return prefix.join("") + chars.join("");
     }
     case "rpad": {
+      const len = Math.max(0, Math.floor(Number(args[1])) || 0);
+      chargeBuiltValue(len, "rpad()");
       const chars = [...String(args[0])];
-      const len = Math.max(0, Number(args[1]));
       const fillChars = [...(args.length >= 3 ? String(args[2]) : " ")];
       if (chars.length >= len) return chars.slice(0, len).join("");
       if (fillChars.length === 0) return chars.join("");
@@ -1923,15 +1923,9 @@ function evalScalarFuncCall(
       return chars.join("") + suffix.join("");
     }
     case "regexp_replace": {
-      const s = String(args[0]);
-      const pat = String(args[1]);
-      const rep = String(args[2]);
+      // PostgreSQL semantics: `\1`..`\9` and `\&` in the replacement, flags g i c n m s p w q.
       const flagsRaw = args.length >= 4 ? String(args[3]) : "";
-      let jsFlags = "";
-      if (flagsRaw.includes("g")) jsFlags += "g";
-      if (flagsRaw.includes("i")) jsFlags += "i";
-      if (flagsRaw.includes("m") || flagsRaw.includes("n")) jsFlags += "m";
-      return s.replace(new RegExp(pat, jsFlags), rep);
+      return regexReplace(String(args[0]), String(args[1]), String(args[2]), flagsRaw);
     }
 
     // Math functions
@@ -2057,6 +2051,12 @@ function evalScalarFuncCall(
         `Unsupported scalar SQL function "${fnName}()"`
       );
   }
+}
+
+function totalLength(parts: readonly string[]): number {
+  let n = 0;
+  for (const p of parts) n += p.length;
+  return n;
 }
 
 function escapeCharClass(chars: string): string {
@@ -2264,12 +2264,12 @@ export function evaluateAggregateCall(
     case "jsonb_agg": {
       // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
       if (matchingTuples.length === 0) return null;
-      if (isDistinct) {
-        return values.map((v) => v.val ?? null);
-      }
-      return matchingTuples.map((t) =>
-        firstArg ? (evalSqlExpr(firstArg, t, ctx) ?? null) : null
-      );
+      // `values` holds each matching row's argument (deduplicated under DISTINCT).
+      const items = values.map((v) => v.val ?? null);
+      let bytes = 8;
+      for (const item of items) bytes += approxValueBytes(item);
+      chargeBuiltValue(bytes, `${fnName}()`);
+      return items;
     }
     case "string_agg": {
       const secondArg = argExprs[1];
@@ -2281,6 +2281,7 @@ export function evaluateAggregateCall(
         if (pieces.length > 0) pieces.push(String(sep));
         pieces.push(String(item.val));
       }
+      chargeBuiltValue(totalLength(pieces), "string_agg()");
       return pieces.length === 0 && values.every((v) => v.val === null || v.val === undefined)
         ? null
         : pieces.join("");

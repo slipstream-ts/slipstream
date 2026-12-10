@@ -55,6 +55,11 @@ import {
   type TableSnapshotMeta,
 } from "./live-query-instance.ts";
 import {
+  resolveLiveEvalLimits,
+  setAmbientLiveEvalLimits,
+  type LiveEvalLimits,
+} from "./eval-limits.ts";
+import {
   ensurePgParserLoaded,
   LiveSqlValidationError,
   normalizeSqlForQueryKey,
@@ -213,6 +218,12 @@ export interface LiveQueryManagerOptions {
   maxPersistedQueriesPerPrincipal?: number;
   /** Per-step and materialized output tuple work budget for stateful DBSP queries (default: `500_000`). */
   maxQueryWorkBudget?: number;
+  /**
+   * Time and size limits for evaluating one query (#70). Fields left out come from
+   * `ELECTRIC_LIVE_MAX_EVAL_MS`, `ELECTRIC_LIVE_MAX_VALUE_BYTES` and
+   * `ELECTRIC_LIVE_MAX_BUILT_BYTES` (defaults 500 ms, 1 MiB, 64 MiB).
+   */
+  evalLimits?: Partial<LiveEvalLimits>;
   defaultSchema?: string;
   chunkBytesThreshold?: number;
   onQueryError?: (handle: string, error: Error) => void;
@@ -978,6 +989,7 @@ export class LiveQueryManager {
   private readonly maxPersistedQueries: number;
   private readonly maxPersistedQueriesPerPrincipal: number;
   private readonly maxQueryWorkBudget?: number;
+  private readonly evalLimits: LiveEvalLimits;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
   private readonly defaultSchema: string;
@@ -1097,6 +1109,8 @@ export class LiveQueryManager {
       options.maxPersistedQueriesPerPrincipal ??
       DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL;
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
+    this.evalLimits = resolveLiveEvalLimits(options.evalLimits);
+    setAmbientLiveEvalLimits(this.evalLimits);
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
     this.defaultSchema = options.defaultSchema ?? "public";
@@ -2331,6 +2345,7 @@ export class LiveQueryManager {
       autoCompactThreshold: this.autoCompactThreshold,
       autoCompactKeepTail: this.autoCompactKeepTail,
       maxQueryWorkBudget: this.maxQueryWorkBudget,
+      evalLimits: this.evalLimits,
     });
 
     const walBuf = this.createInFlightWalBuffer(
@@ -3795,6 +3810,7 @@ export class LiveQueryManager {
             autoCompactThreshold: this.autoCompactThreshold,
             autoCompactKeepTail: this.autoCompactKeepTail,
             maxQueryWorkBudget: this.maxQueryWorkBudget,
+            evalLimits: this.evalLimits,
           });
 
           if (
@@ -3845,6 +3861,7 @@ export class LiveQueryManager {
           autoCompactThreshold: this.autoCompactThreshold,
           autoCompactKeepTail: this.autoCompactKeepTail,
           maxQueryWorkBudget: this.maxQueryWorkBudget,
+          evalLimits: this.evalLimits,
         });
 
         const walBuf = this.createInFlightWalBuffer(

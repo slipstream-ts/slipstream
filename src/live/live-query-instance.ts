@@ -53,6 +53,12 @@ import {
   type WalChange,
 } from "../types.ts";
 import type { WaitResult } from "../engine/shape-instance.ts";
+import {
+  chargeEvalSteps,
+  DEFAULT_LIVE_EVAL_LIMITS,
+  runWithEvalLimits,
+  type LiveEvalLimits,
+} from "./eval-limits.ts";
 import { parseLiveSelectSync, type ParsedLiveSelect } from "./pg-ast.ts";
 import {
   compileTableRowGate,
@@ -382,6 +388,8 @@ export class LiveQueryInstance {
   public readonly baseTables: readonly QualifiedTable[];
   public readonly chunkBytesThreshold?: number;
   public readonly maxQueryWorkBudget?: number;
+  /** Time and size limits for each synchronous evaluation slice (#70). */
+  public readonly evalLimits: LiveEvalLimits;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private nextAutoCompactAt = 0;
@@ -438,6 +446,7 @@ export class LiveQueryInstance {
     autoCompactThreshold?: number;
     autoCompactKeepTail?: number;
     maxQueryWorkBudget?: number;
+    evalLimits?: LiveEvalLimits;
   }) {
     this.handle = options.handle;
     this.queryKey = options.queryKey;
@@ -465,6 +474,7 @@ export class LiveQueryInstance {
     );
     this.nextAutoCompactAt = this.autoCompactThreshold;
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
+    this.evalLimits = options.evalLimits ?? DEFAULT_LIVE_EVAL_LIMITS;
   }
 
   public isInitialized(): boolean {
@@ -892,6 +902,15 @@ export class LiveQueryInstance {
     tableMetas: ReadonlyMap<string, TableSnapshotMeta>,
     options?: { isRehydrate?: boolean }
   ): void {
+    runWithEvalLimits(this.evalLimits, () =>
+      this.beginStreamingInitGuarded(tableMetas, options)
+    );
+  }
+
+  private beginStreamingInitGuarded(
+    tableMetas: ReadonlyMap<string, TableSnapshotMeta>,
+    options?: { isRehydrate?: boolean }
+  ): void {
     const isRehydrate = Boolean(options?.isRehydrate);
     this.streamingIsRehydrate = isRehydrate;
     this.streamingOpIdx = 0;
@@ -964,6 +983,21 @@ export class LiveQueryInstance {
    * Peak V8 RAM is strictly `O(rawRows.length)`.
    */
   public ingestSnapshotRowsBatch(
+    tableKey: string,
+    rawRows: readonly RowData[],
+    seenRehydrateStatelessKeys?: Set<string>
+  ): Array<{
+    operation: "insert" | "update";
+    key: string;
+    value: RowData;
+    oldValue?: RowData;
+  }> {
+    return runWithEvalLimits(this.evalLimits, () =>
+      this.ingestSnapshotRowsBatchGuarded(tableKey, rawRows, seenRehydrateStatelessKeys)
+    );
+  }
+
+  private ingestSnapshotRowsBatchGuarded(
     tableKey: string,
     rawRows: readonly RowData[],
     seenRehydrateStatelessKeys?: Set<string>
@@ -1089,6 +1123,10 @@ export class LiveQueryInstance {
    * IVM table fences into `SqliteIvmStateStore` for zero-resnapshot restarts.
    */
   public completeStreamingInit(): void {
+    runWithEvalLimits(this.evalLimits, () => this.completeStreamingInitGuarded());
+  }
+
+  private completeStreamingInitGuarded(): void {
     const maxSnapLsn = this.streamingMaxSnapLsn;
     this.globalLastSeenLsn = maxSnapLsn;
 
@@ -1167,6 +1205,8 @@ export class LiveQueryInstance {
           offset,
         };
         const rawJson = JSON.stringify(msg);
+        // Serialising and storing the result runs in this same synchronous slice.
+        chargeEvalSteps(32 + (rawJson.length >>> 3));
         entries.push({
           txOffset: 0n,
           opOffset: opIdx,
@@ -1238,6 +1278,12 @@ export class LiveQueryInstance {
    * bounded `2,000`-row streaming batches.
    */
   public initializeFromSnapshots(
+    snapshots: ReadonlyMap<string, TableSnapshot>
+  ): void {
+    runWithEvalLimits(this.evalLimits, () => this.initializeFromSnapshotsGuarded(snapshots));
+  }
+
+  private initializeFromSnapshotsGuarded(
     snapshots: ReadonlyMap<string, TableSnapshot>
   ): void {
     const metas = new Map<string, TableSnapshotMeta>();

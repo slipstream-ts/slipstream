@@ -1,0 +1,258 @@
+/**
+ * One `/v1/query` request cannot hang the server or exhaust its memory (#70).
+ *
+ * Live SQL is evaluated synchronously on the event loop every client shares. These tests
+ * send requests that used to hold that loop for good (backtracking regular expressions),
+ * allocate gigabytes (`repeat`, `lpad`, `string_agg`) or take seconds to plan, and check that each is refused with a 400 quickly while `/v1/health` keeps answering.
+ *
+ * The regular-expression engine replacing `RegExp` is also checked against answers
+ * PostgreSQL 16 gives for the same inputs.
+ */
+
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import {
+  startElectricServer,
+  type RelationInfo,
+  type RowData,
+  type RunningElectricServer,
+  type SnapshotProvider,
+} from "../src/index.ts";
+import { LiveSqlValidationError } from "../src/live/pg-ast.ts";
+import { regexReplace, regexTest } from "../src/live/safe-regex.ts";
+import {
+  chargeBuiltValue,
+  chargeEvalSteps,
+  LiveQueryLimitError,
+  runWithEvalLimits,
+} from "../src/live/eval-limits.ts";
+
+describe("live SQL regular expressions never backtrack", () => {
+  const a40b = `${"a".repeat(40)}b`;
+
+  it("answers patterns that hang a backtracking engine in linear time", () => {
+    const started = performance.now();
+    assert.equal(regexTest(a40b, "^(a+)+$", false), false);
+    assert.equal(regexTest(a40b, "^(a|aa)+$", true), false);
+    assert.equal(regexTest(`${"a".repeat(20_000)}!`, "^([a-zA-Z0-9]+)*$", false), false);
+    assert.equal(regexTest("a".repeat(5_000), ".*.*.*.*.*.*.*.*x", false), false);
+    assert.equal(regexReplace(a40b, "(a+)+$", "x", ""), a40b);
+    assert.equal(regexReplace(`${"a".repeat(2_000)}b`, "(a|a)*c", "x", "g"), `${"a".repeat(2_000)}b`);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 1_000, `took ${Math.round(elapsed)} ms`);
+  });
+
+  it("matches what PostgreSQL answers", () => {
+    // [subject, pattern, ~, ~*] as PostgreSQL 16 evaluates them.
+    const cases: Array<[string, string, boolean, boolean]> = [
+      ["abc", "b", true, true],
+      ["abc", "^b", false, false],
+      ["ABC", "abc", false, true],
+      ["hello world", "\\yworld", true, true],
+      ["helloworld", "\\yworld", false, false],
+      ["foo bar", "\\mbar\\M", true, true],
+      ["a\nb", "^b", false, false],
+      ["a\nb", "a.b", true, true],
+      ["x1", "[[:digit:]]$", true, true],
+      ["X", "[[:lower:]]", false, true],
+      ["aaa", "^a{2,3}$", true, true],
+      ["aaaa", "^a{2,3}$", false, false],
+      ["a{b", "a{b", true, true],
+      ["😀", "^.$", true, true],
+      ["", "^$", true, true],
+    ];
+    for (const [s, p, cs, ci] of cases) {
+      assert.equal(regexTest(s, p, false), cs, `${JSON.stringify(s)} ~ '${p}'`);
+      assert.equal(regexTest(s, p, true), ci, `${JSON.stringify(s)} ~* '${p}'`);
+    }
+  });
+
+  it("replaces the leftmost-longest match and expands \\1 and \\& like PostgreSQL", () => {
+    // Expected values are PostgreSQL 16's.
+    assert.equal(regexReplace("ab", "a|ab", "<\\&>", ""), "<ab>");
+    assert.equal(regexReplace("aaa", "a*?", "X", "g"), "XaXaXaX");
+    assert.equal(regexReplace("aaa", "^|a", "<\\&>", ""), "<a>aa");
+    assert.equal(regexReplace("hello world", "(\\w+) (\\w+)", "\\2 \\1", ""), "world hello");
+    assert.equal(regexReplace("Hello", "h", "j", "i"), "jello");
+    assert.equal(regexReplace("a.b.c", ".", "-", "gq"), "a-b-c");
+    assert.equal(regexReplace("one\ntwo", "^t", "T", "n"), "one\nTwo");
+    assert.equal(regexReplace("one\ntwo", "^t", "T", ""), "one\ntwo");
+    assert.equal(regexReplace("abc", "b", "\\\\", ""), "a\\c");
+    assert.equal(regexReplace("abc", "b", "$1", ""), "a$1c");
+  });
+
+  it("refuses what cannot run in linear time with a 400 error", () => {
+    for (const [pattern, message] of [
+      ["(a)\\1", /back-references/],
+      ["a(?=b)", /lookahead/],
+      ["(?<=a)b", /lookahead/],
+      ["a{256}", /repetition/],
+      ["((((a{200}){200}){200}){200})", /too complex/],
+      ["(a", /parentheses/],
+      ["[a", /brackets/],
+      ["a**", /quantifier/],
+    ] as const) {
+      assert.throws(() => regexTest("a", pattern, false), (err: unknown) => {
+        assert.ok(err instanceof LiveSqlValidationError, String(err));
+        assert.match(err.message, message);
+        return true;
+      });
+    }
+    assert.throws(() => regexReplace("a", "a", "b", "x"), LiveSqlValidationError);
+    assert.throws(() => regexReplace("a", "a", "b", "z"), /invalid regular expression option/);
+  });
+});
+
+describe("live SQL evaluation limits", () => {
+  it("stops a synchronous slice at its deadline", () => {
+    const started = performance.now();
+    assert.throws(
+      () =>
+        runWithEvalLimits({ maxEvalMs: 50, maxValueBytes: 0, maxBuiltBytes: 0 }, () => {
+          for (;;) chargeEvalSteps(64);
+        }),
+      (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxEvalMs"
+    );
+    assert.ok(performance.now() - started < 500);
+  });
+
+  it("refuses an oversized value before building it, and caps what one slice builds", () => {
+    const limits = { maxEvalMs: 0, maxValueBytes: 1024, maxBuiltBytes: 4096 };
+    runWithEvalLimits(limits, () => chargeBuiltValue(1024, "repeat()"));
+    assert.throws(
+      () => runWithEvalLimits(limits, () => chargeBuiltValue(1025, "repeat()")),
+      /repeat\(\) would build a value of 1025 bytes; the limit is 1 KiB/
+    );
+    assert.throws(
+      () =>
+        runWithEvalLimits(limits, () => {
+          for (let i = 0; i < 5; i++) chargeBuiltValue(1000, "repeat()");
+        }),
+      (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxBuiltBytes"
+    );
+  });
+});
+
+function inMemoryUsers(): SnapshotProvider {
+  const users: RelationInfo = {
+    oid: 7001,
+    schema: "public",
+    table: "users",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    ],
+  };
+  const rows: RowData[] = [
+    { id: 1, name: "Alice" },
+    { id: 2, name: "Bob" },
+    { id: 3, name: "Cara" },
+  ];
+  return {
+    getRelationInfo: async (_schema, table) => (table === "users" ? users : null),
+    queryTableSnapshot: async (def) => {
+      if (def.table === "users") return { relation: users, lsn: 10n, rows: [...rows] };
+      throw new Error(`Relation "${def.schema}.${def.table}" does not exist`);
+    },
+  };
+}
+
+describe("one /v1/query request cannot take the server down", () => {
+  let server: RunningElectricServer;
+
+  before(async () => {
+    server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider: inMemoryUsers(),
+    });
+  });
+
+  after(async () => {
+    await server?.stop();
+  });
+
+  async function query(sql: string): Promise<{ status: number; body: string }> {
+    const res = await fetch(`${server.url}/v1/query?offset=-1`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sql }),
+    });
+    return { status: res.status, body: await res.text() };
+  }
+
+  /** Sends `sql` while polling `/v1/health`; returns the answer and the slowest health check. */
+  async function underWatch(sql: string) {
+    let worstHealthMs = 0;
+    let watching = true;
+    const watcher = (async () => {
+      while (watching) {
+        const t = performance.now();
+        await fetch(`${server.url}/v1/health`).then((r) => r.text());
+        worstHealthMs = Math.max(worstHealthMs, performance.now() - t);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    })();
+    const started = performance.now();
+    const res = await query(sql);
+    const answerMs = performance.now() - started;
+    watching = false;
+    await watcher;
+    return { ...res, answerMs, worstHealthMs };
+  }
+
+  it("still answers ordinary queries, regular expressions included", async () => {
+    const res = await query("select id, regexp_replace(name, '^(.)', '[\\1]') as tag from users where name ~* '^[ab]' order by id");
+    assert.equal(res.status, 200, res.body);
+    const rows = JSON.parse(res.body)
+      .filter((m: { value?: unknown }) => m.value)
+      .map((m: { value: { id: number; tag: string } }) => m.value);
+    assert.deepEqual(
+      rows.sort((x: { id: number }, y: { id: number }) => x.id - y.id),
+      [
+        { id: 1, tag: "[A]lice" },
+        { id: 2, tag: "[B]ob" },
+      ]
+    );
+  });
+
+  const a40b = `${"a".repeat(40)}b`;
+  /** A RegExp: refused with a 400 whose message matches. "answered": a 200, in time. */
+  const bombs: Array<[name: string, sql: string, expect: RegExp | "answered"]> = [
+    ["regex with nested quantifiers", `select 1 as x where '${a40b}' ~ '^(a+)+$'`, "answered"],
+    ["regexp_replace with nested quantifiers", `select regexp_replace('${a40b}', '(a+)+$', 'x') as x`, "answered"],
+    ["regex back-reference", `select 1 as x where 'aa' ~ '(a)\\1'`, /back-references/],
+    ["repeat() to 100 MB", "select length(repeat(repeat('a', 10000), 10000)) as n", /repeat\(\) would build/],
+    ["lpad() to 200 million characters", "select length(lpad('', 200000000, 'a')) as n", /lpad\(\) would build/],
+    ["string_agg over 100,000 rows", "select string_agg(repeat('x', 1000), ',') as s from generate_series(1, 100000) g", /ELECTRIC_LIVE_MAX_/],
+    ["array_agg over 100,000 rows", "select array_agg(repeat('x', 1000)) as s from generate_series(1, 100000) g", /ELECTRIC_LIVE_MAX_/],
+    ["recursive CTE doubling a string", "with recursive t(s) as (select 'a' union all select s || s from t) select length(s) as n from t", /would build|ELECTRIC_LIVE_MAX_|budget/],
+    ["LIKE with many wildcards over 100,000 rows", `select count(*) as n from generate_series(1, 100000) g where repeat('a', 2000) like '${"%a".repeat(12)}%b'`, /ELECTRIC_LIVE_MAX_/],
+    ["window over 100,000 rows", "select g, sum(g) over (order by g) as s from generate_series(1, 100000) g", /ELECTRIC_LIVE_MAX_EVAL_MS/],
+    ["a 100,000-item IN list", `select id from users where id in (${Array.from({ length: 100000 }, (_, i) => i).join(",")})`, /ELECTRIC_LIVE_MAX_SQL_BYTES/],
+    ["20,000 output columns", `select ${Array.from({ length: 20000 }, (_, i) => `1 as c${i}`).join(", ")}`, /at most 1664 entries|parse nodes/],
+  ];
+
+  for (const [name, sql, expect] of bombs) {
+    it(`survives ${name} and keeps serving`, async () => {
+      const res = await underWatch(sql);
+      if (expect === "answered") {
+        // A pattern bomb is simply answered (no match), in linear time.
+        assert.equal(res.status, 200, res.body);
+      } else {
+        assert.equal(res.status, 400, res.body);
+        assert.match(JSON.parse(res.body).message, expect);
+      }
+      assert.ok(res.answerMs < 3_000, `answered after ${Math.round(res.answerMs)} ms`);
+      assert.ok(res.worstHealthMs < 1_500, `health checks waited ${Math.round(res.worstHealthMs)} ms`);
+    });
+  }
+
+  it("is still healthy afterwards", async () => {
+    const res = await fetch(`${server.url}/v1/health`);
+    assert.equal(res.status, 200);
+    const again = await query("select count(*) as n from users");
+    assert.equal(again.status, 200, again.body);
+  });
+});

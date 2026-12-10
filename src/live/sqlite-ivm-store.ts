@@ -29,6 +29,7 @@ import {
 import type { FuncCall, Node, SortBy } from "libpg-query";
 import { JSON_NULL } from "../pg/oids.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
+import { chargeEvalSteps } from "./eval-limits.ts";
 import type {
   PgSnapshot,
   PostgresSnapshotWire,
@@ -1590,6 +1591,7 @@ export class SqliteIvmStateStore {
     trackPresence: boolean
   ): void {
     if (delta === 0) return;
+    chargeEvalSteps(16);
     const row = this.stmts.addIndexEntryDelta.get(
       handle,
       indexId,
@@ -2847,6 +2849,8 @@ function buildDeltaMap<K, V>(
   for (const msg of messages) {
     for (const [item, mult] of msg.getInner()) {
       if (mult === 0) continue;
+      // Join and reduce state is built here, inside the query's evaluation slice (#70).
+      chargeEvalSteps(8);
       const [rawKey, value] = item;
       const idxKey = encodeIndexKey(rawKey);
       let bucket = map.get(idxKey);

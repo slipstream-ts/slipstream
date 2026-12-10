@@ -214,6 +214,10 @@ export default defineAuth({
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
+| `ELECTRIC_LIVE_MAX_EVAL_MS` | `500` | Longest one `/v1/query` evaluation step may hold the event loop before the request is refused with a 400 (`0` disables) |
+| `ELECTRIC_LIVE_MAX_VALUE_BYTES` | `1048576` | Largest text, array or JSON value a live SQL expression may build (`repeat`, `lpad`, `\|\|`, `string_agg`, ...) |
+| `ELECTRIC_LIVE_MAX_BUILT_BYTES` | `67108864` | Most bytes of values one live SQL evaluation step may build in total |
+| `ELECTRIC_LIVE_MAX_SQL_BYTES` | `262144` | Longest live SQL statement accepted |
 
 Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
 
