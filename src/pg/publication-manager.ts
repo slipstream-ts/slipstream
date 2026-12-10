@@ -124,6 +124,15 @@ function relKey(rel: PublishedRelation): string {
   return `${rel.oid}:${rel.schema}.${rel.table}`;
 }
 
+/**
+ * The shape a registration belongs to: ShapeManager registers a parent table's children
+ * as `<handle>:part:<schema>.<table>`.
+ */
+function baseHandle(handle: string): string {
+  const i = handle.indexOf(":part:");
+  return i === -1 ? handle : handle.slice(0, i);
+}
+
 /** Parses the `inherited_by` column: a JSON array of `[oid, schema, table]`. */
 function parseInheritedBy(raw: string | null | undefined): PublishedRelation[] {
   if (!raw) return [];
@@ -173,6 +182,8 @@ export class PublicationManager {
   >();
   // Set of relKeys confirmed configured in PG
   private readonly committedRelKeys = new Set<string>();
+  // Tables that others inherit from (not partitions), as of the last pass, by relKey.
+  private readonly inheritedByCache = new Map<string, PublishedRelation[]>();
 
   private pendingWaiters: PendingWaiter[] = [];
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -350,6 +361,10 @@ export class PublicationManager {
       entry.handles.add(shapeHandle);
 
       if (!this.committedRelKeys.has(k)) {
+        allAlreadyCommitted = false;
+      }
+      if (this.inheritedByCache.has(k)) {
+        // Whether this registration brings the table's children is decided in a pass.
         allAlreadyCommitted = false;
       }
     }
@@ -541,6 +556,9 @@ export class PublicationManager {
     for (const [k, v] of this.relationRefs.entries()) {
       desiredMap.set(k, v.rel);
     }
+    for (const k of this.inheritedByCache.keys()) {
+      if (!desiredMap.has(k)) this.inheritedByCache.delete(k);
+    }
 
     this.options.onConfigureCast?.(Array.from(desiredMap.values()));
 
@@ -589,6 +607,16 @@ export class PublicationManager {
           string,
           { rel: PublishedRelation; error: DbConfigurationError }
         >();
+        // Registrations refused on their own, while the table stays for the others.
+        const perHandleErrors = new Map<string, Error>();
+        // Tables each shape registered, its `:part:` registrations included.
+        const coverage = new Map<string, Set<string>>();
+        for (const [h, rels] of this.handleRelations.entries()) {
+          const base = baseHandle(h);
+          let set = coverage.get(base);
+          if (!set) coverage.set(base, (set = new Set()));
+          for (const k of rels.keys()) set.add(k);
+        }
         if (desiredMap.size > 0) {
           const uniqueOids = new Set<number>();
           for (const r of desiredMap.values()) {
@@ -647,13 +675,43 @@ export class PublicationManager {
               replIdentByKey.set(k, found.replident);
               if (found.inheritedBy.length > 0) {
                 inheritedByKey.set(k, found.inheritedBy);
+                this.inheritedByCache.set(k, found.inheritedBy);
+              } else {
+                this.inheritedByCache.delete(k);
               }
-              const refusal = this.unsupportedTableError(
-                rel,
-                found.relkind,
-                found.hasPk,
-                found.inheritedBy.filter((child) => !desiredMap.has(relKey(child)))
-              );
+              let refusal = this.unsupportedTableError(rel, found.relkind, found.hasPk, []);
+              if (!refusal && found.inheritedBy.length > 0) {
+                // Each registration of the parent must bring its children itself (as
+                // ShapeManager does with `<handle>:part:` registrations). A child that
+                // another shape registered does not make this one right: its rows would
+                // not reach it (a live query on the parent, say).
+                const handles = Array.from(this.relationRefs.get(k)?.handles ?? []);
+                const uncoveredBy = new Map<string, PublishedRelation[]>();
+                for (const h of handles) {
+                  const covered = coverage.get(baseHandle(h));
+                  const missing = found.inheritedBy.filter(
+                    (child) => !covered?.has(relKey(child))
+                  );
+                  if (missing.length > 0) uncoveredBy.set(h, missing);
+                }
+                if (uncoveredBy.size > 0) {
+                  const missing = uncoveredBy.values().next().value!;
+                  const error = this.unsupportedTableError(rel, found.relkind, true, missing)!;
+                  const onlyNewHandles = Array.from(uncoveredBy.keys()).every((h) =>
+                    activeWaiters.some((w) => w.handle === h)
+                  );
+                  if (uncoveredBy.size < handles.length && onlyNewHandles) {
+                    // Only the registrations that asked in this pass are wrong: refuse
+                    // them, and keep serving the shapes that brought the children.
+                    for (const h of uncoveredBy.keys()) {
+                      perHandleErrors.set(h, error);
+                      this.evictHandle(h);
+                    }
+                  } else {
+                    refusal = error;
+                  }
+                }
+              }
               if (refusal) toRefuse.set(k, { rel, error: refusal });
             }
           }
@@ -856,8 +914,8 @@ export class PublicationManager {
 
         // Settle waiters per-relation so healthy tables succeed even when another table failed
         for (const w of activeWaiters) {
-          let firstErr: Error | null = null;
-          for (const k of w.relKeys) {
+          let firstErr: Error | null = perHandleErrors.get(w.handle) ?? null;
+          for (const k of firstErr ? [] : w.relKeys) {
             const err = perRelationErrors.get(k);
             if (err) {
               firstErr = err;
@@ -967,6 +1025,21 @@ export class PublicationManager {
         }
       }
       this.pendingWaiters = remaining;
+    }
+  }
+
+  /** Forgets one registration; a table no other registration needs leaves on a later pass. */
+  private evictHandle(handle: string): void {
+    const rels = this.handleRelations.get(handle);
+    this.handleRelations.delete(handle);
+    for (const k of rels?.keys() ?? []) {
+      const ref = this.relationRefs.get(k);
+      if (!ref) continue;
+      ref.handles.delete(handle);
+      if (ref.handles.size === 0) {
+        this.relationRefs.delete(k);
+        if (this.committedRelKeys.has(k)) this.needsAnotherPass = true;
+      }
     }
   }
 

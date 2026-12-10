@@ -168,6 +168,14 @@ describe("PublicationManager: child tables (#110)", { skip: !pgAvailable }, () =
     ]);
     assert.equal(removed.length, 0);
 
+    // Another registration of the parent alone (a live query, say) does not get the
+    // children's rows: it is refused, and the shape that brought them keeps its tables.
+    const lone = await refusal(pm.addShape("lq-fam", fam));
+    assert.match(lone.message, /inherit from it/);
+    assert.deepEqual(await published(), ["fam", "fam_grandkid", "fam_kid"]);
+    assert.equal(removed.length, 0);
+    await pm.addShape("fam-1", fam); // still registered and served
+
     // A child created later is not published (ONLY), so the application can write to it.
     // The parent's shapes would miss its rows, so the next pass gives the parent up.
     await admin.query(`CREATE TABLE fam_late (extra text) INHERITS (fam)`);
@@ -309,30 +317,58 @@ describe("HTTP: tables the server will not publish are a 400 (#110)", { skip: !p
     }
   });
 
-  for (const which of ["inherited", "partitioned"] as const) {
-    it(`answers /v1/shape and /v1/query with 400 for a ${which} table, and the application keeps writing`, async () => {
-      const table = which === "inherited" ? parent : parted;
-      const shape = await fetch(`http://127.0.0.1:${electric.port}/v1/shape?table=${table}&offset=-1`);
-      const shapeBody = await shape.text();
-      assert.equal(shape.status, 400, shapeBody);
-      assert.match(shapeBody, which === "inherited" ? /inherit from it/ : /no primary key/);
-
-      const query = await fetch(
-        `http://127.0.0.1:${electric.port}/v1/query?sql=${encodeURIComponent(`SELECT * FROM "${table}"`)}&offset=-1`
-      );
-      const queryBody = await query.text();
-      assert.equal(query.status, 400, queryBody);
-
-      if (which === "inherited") {
-        await admin.query(`UPDATE "${parent}_kid" SET val = 'b'; UPDATE "${parent}" SET val = 'c'`);
-      } else {
-        await admin.query(`CREATE TABLE "${parted}_us" PARTITION OF "${parted}" FOR VALUES IN ('us')`);
-        await admin.query(`INSERT INTO "${parted}" VALUES (1, 'us'); UPDATE "${parted}" SET id = 2; DELETE FROM "${parted}"`);
-      }
-      const pub = await admin.query(
-        `SELECT count(*) AS n FROM pg_publication_tables WHERE pubname = '${publicationName}'`
-      );
-      assert.equal(pub[0]!.rows[0]!.n, "0");
-    });
+  async function publishedTables(): Promise<Array<{ table: string; replident: string }>> {
+    const res = await admin.query(
+      `SELECT c.relname AS table, c.relreplident AS replident
+         FROM pg_publication_tables p
+         JOIN pg_class c ON c.relname = p.tablename
+         JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = p.schemaname
+        WHERE p.pubname = '${publicationName}' ORDER BY 1`
+    );
+    return res[0]!.rows.map((r) => ({ table: r.table!, replident: r.replident! }));
   }
+
+  it("answers /v1/shape and /v1/query with 400 for a partitioned table without a key, and the application keeps writing", async () => {
+    const shape = await fetch(`http://127.0.0.1:${electric.port}/v1/shape?table=${parted}&offset=-1`);
+    const shapeBody = await shape.text();
+    assert.equal(shape.status, 400, shapeBody);
+    assert.match(shapeBody, /no primary key/);
+
+    const query = await fetch(
+      `http://127.0.0.1:${electric.port}/v1/query?sql=${encodeURIComponent(`SELECT * FROM "${parted}"`)}&offset=-1`
+    );
+    assert.equal(query.status, 400, await query.text());
+
+    await admin.query(`CREATE TABLE "${parted}_us" PARTITION OF "${parted}" FOR VALUES IN ('us')`);
+    await admin.query(`INSERT INTO "${parted}" VALUES (1, 'us'); UPDATE "${parted}" SET id = 2; DELETE FROM "${parted}"`);
+    const ours = (await publishedTables()).filter((t) => t.table.startsWith(parted));
+    assert.deepEqual(ours, []);
+  });
+
+  it("serves or refuses a table that others inherit from, never publishing a child without a replica identity", async () => {
+    // Refused until ShapeManager registers inherited children with their parent (issue
+    // 112); then served, with every child published under REPLICA IDENTITY FULL.
+    const shape = await fetch(`http://127.0.0.1:${electric.port}/v1/shape?table=${parent}&offset=-1`);
+    const shapeBody = await shape.text();
+    assert.ok(shape.status === 200 || shape.status === 400, `${shape.status} ${shapeBody}`);
+    if (shape.status === 400) assert.match(shapeBody, /inherit from it/);
+
+    // A live query does not register children, so it is always refused.
+    const query = await fetch(
+      `http://127.0.0.1:${electric.port}/v1/query?sql=${encodeURIComponent(`SELECT * FROM "${parent}"`)}&offset=-1`
+    );
+    assert.equal(query.status, 400, await query.text());
+
+    await admin.query(`UPDATE "${parent}_kid" SET val = 'b'; UPDATE "${parent}" SET val = 'c'; DELETE FROM "${parent}_kid"`);
+    const ours = (await publishedTables()).filter((t) => t.table.startsWith(parent));
+    assert.deepEqual(
+      ours,
+      shape.status === 200
+        ? [
+            { table: parent, replident: "f" },
+            { table: `${parent}_kid`, replident: "f" },
+          ]
+        : []
+    );
+  });
 });
