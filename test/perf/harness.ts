@@ -79,13 +79,16 @@ export class PerfTarget {
    * port, storage and replication slot. Returns how long it took to exit and how long the
    * new process took to answer `/v1/health` with 200.
    */
-  async restart(signal: "SIGTERM" | "SIGKILL"): Promise<{ exitMs: number; startMs: number }> {
+  async restart(signal: "SIGTERM" | "SIGKILL", whileDown?: () => Promise<void>): Promise<{ exitMs: number; startMs: number }> {
     const previous = this.server;
     const t0 = performance.now();
     await previous.end(signal);
     const t1 = performance.now();
+    // What the database does while no server is running: the new process finds it waiting.
+    await whileDown?.();
+    const t2 = performance.now();
     this.server = await TargetServer.start({ env: this.env, databaseUrl: this.proxy.url, resume: previous });
-    return { exitMs: t1 - t0, startMs: performance.now() - t1 };
+    return { exitMs: t1 - t0, startMs: performance.now() - t2 };
   }
 
   /** GET against the server; `params` become the query string. */
