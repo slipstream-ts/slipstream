@@ -43,6 +43,7 @@ import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
 /** Row-level security on the server's role is applied to the first sync and not to later changes. */
 const ISSUE_RLS = "(#114)";
+const ISSUE_QUERY_500 = "(#121)";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -288,9 +289,15 @@ describe("the database role of the server", { skip: !pgAvailable }, () => {
       await admin.query(`ALTER TABLE ${S}.people REPLICA IDENTITY FULL`);
       await admin.query(`GRANT SELECT (id, name) ON ${S}.people TO ${role}`);
 
+      // Published and readable, but the operator forgot the replica identity: updates and deletes would arrive without
+      // the old row, so filters, large values and live queries could not follow them.
+      await admin.query(`CREATE TABLE ${S}.noident (id int PRIMARY KEY, tenant text, body text)`);
+      await admin.query(`INSERT INTO ${S}.noident VALUES (1, 'a', 'a1'), (2, 'b', 'b1')`);
+      await admin.query(`GRANT SELECT ON ${S}.noident TO ${role}`);
+
       const streamId = newStreamId();
       streamIds.push(streamId);
-      const published = ["clock", "open", "policy", "deny", "forced", "later", "nosel", "people"].map((t) => `${S}.${t}`).join(", ");
+      const published = ["clock", "open", "policy", "deny", "forced", "later", "nosel", "people", "noident"].map((t) => `${S}.${t}`).join(", ");
       await admin.query(`CREATE PUBLICATION electric_ts_publication_${streamId} FOR TABLE ${published}`);
 
       asRole = PostgresWireClient.fromUrl(urlFor(role), false);
@@ -415,6 +422,35 @@ describe("the database role of the server", { skip: !pgAvailable }, () => {
       assert.match(res.body, /nopub/);
       assert.match(res.body, /publication/i);
     });
+
+    it(
+      "/v1/query: a table the operator did not publish is refused with a 4xx that names it",
+      knownGap(`/v1/query answers 500 for a table the server cannot follow, where /v1/shape answers 400 ${ISSUE_QUERY_500}`),
+      async () => {
+        const mirror = mirrorOf(() => server, "/v1/query", "nopub");
+        await mirror.catchUp();
+        said.push(mirror.refused ?? "");
+        assert.ok(mirror.refused, `served ${mirror.rows.size} rows`);
+        assert.match(mirror.refused, /nopub/);
+        assert.ok(refusedProperly(mirror.refused), `refused with ${mirror.refused}`);
+      }
+    );
+
+    for (const route of ROUTES) {
+      it(
+        `${route}: a published table whose replica identity the operator did not set to FULL is refused with a 4xx that says so`,
+        route === "/v1/query" ? knownGap(`/v1/query answers 500 for a table the server cannot follow, where /v1/shape answers 400 ${ISSUE_QUERY_500}`) : {},
+        async () => {
+          const mirror = mirrorOf(() => server, route, "noident");
+          await mirror.catchUp();
+          said.push(mirror.refused ?? "");
+          // Serving it would be wrong, not just incomplete: the server cannot set the identity itself under this role.
+          assert.ok(mirror.refused, `served ${mirror.rows.size} rows`);
+          assert.match(mirror.refused, /replica identity/i);
+          assert.ok(refusedProperly(mirror.refused), `refused with ${mirror.refused}`);
+        }
+      );
+    }
 
     /** Asks that touch something the role has no SELECT on: a whole table, or one column of a table. */
     const FORBIDDEN: Array<[Route, Record<string, string>]> = [
