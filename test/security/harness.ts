@@ -250,6 +250,12 @@ export interface TargetOptions {
   /** How long to wait for the first healthy answer. Default 30 s. */
   startTimeoutMs?: number;
   /**
+   * Hand the server back when it is still running but not healthy after the start
+   * timeout, instead of stopping it and throwing. For scenarios in which the database
+   * is not ready for the server and the question is what the server does then.
+   */
+  keepUnhealthy?: boolean;
+  /**
    * Permissions of the storage directory before the server first starts, for example
    * 0o755 for a directory an operator or a container volume created. Default: private.
    */
@@ -380,6 +386,7 @@ export class TargetServer {
       const health = await server.health(1_000);
       if (health.ok) return server;
       if (Date.now() > deadline) {
+        if (opts.keepUnhealthy) return server;
         await server.kill();
         throw new StartupTimeout(server.logs(), Date.now() - startedAt);
       }

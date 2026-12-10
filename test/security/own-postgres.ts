@@ -191,9 +191,10 @@ export class OwnPostgres {
     throw new Error(`the test's own Postgres does not accept connections: ${String(last)}`);
   }
 
-  startPg(): void {
+  /** `extra` settings apply to this start only, after the instance's own (the last one wins). */
+  startPg(extra: string[] = []): void {
     const [port, addresses] = this.listen.split(" ");
-    const options = [`-p ${port}`, `-c listen_addresses='${addresses}'`, "-c wal_level=logical", `-c unix_socket_directories=${this.root}`, "-c fsync=off", ...this.settings.map((s) => `-c ${s}`)];
+    const options = [`-p ${port}`, `-c listen_addresses='${addresses}'`, "-c wal_level=logical", `-c unix_socket_directories=${this.root}`, "-c fsync=off", ...[...this.settings, ...extra].map((s) => `-c ${s}`)];
     this.sh(`${this.bin}pg_ctl -D ${this.root}/data -o "${options.join(" ")}" -l ${this.root}/log -w -t 60 start >/dev/null`);
   }
 
