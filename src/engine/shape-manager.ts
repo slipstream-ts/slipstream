@@ -1727,6 +1727,41 @@ export class ShapeManager {
     }
   }
 
+  /**
+   * Partitions that joined a partitioned table empty since its shapes were built
+   * (`SchemaWatcher`): nothing was missed, so they become part of the relation those
+   * shapes were built on, in memory and in the store. A later restart then compares the
+   * table with them included, and does not take their replicated rows for rows that were
+   * never replicated.
+   */
+  adoptEmptyPartitions(
+    relation: RelationInfo,
+    added: Array<{ oid: number; schema: string; table: string }>
+  ): void {
+    const handles: string[] = [];
+    for (const shape of this.byHandle.values()) {
+      if (!shape.isInvalidated && shape.currentRelation === relation) {
+        handles.push(shape.handle);
+      }
+    }
+    if (handles.length === 0) return;
+    const children = [...(relation.children ?? [])];
+    for (const p of added) {
+      if (!children.some((c) => c.oid === p.oid)) {
+        children.push({ oid: p.oid, schema: p.schema, table: p.table });
+      }
+    }
+    // The same object every shape on it holds, so it is changed in place.
+    relation.children = children;
+    for (const handle of handles) {
+      try {
+        this.store.setShapeRelation?.(handle, relation);
+      } catch {
+        // Not saved: the next start may drop these shapes (409) for nothing, never keep bad rows.
+      }
+    }
+  }
+
   deleteShape(target: { handle?: string; definition?: ShapeDefinition }): boolean {
     let instance: ShapeInstance | undefined;
     if (target.handle) {

@@ -168,6 +168,7 @@ describe("partitions in the catalog check (#111)", () => {
     let empty = new Set([2]);
     let sizeReads = 0;
     const reported: string[] = [];
+    const adopted: Array<[RelationInfo, number[]]> = [];
     const watcher = new SchemaWatcher({
       readCatalog: async () => new Map([[4242, catalog]]),
       readEmptyPartitions: async (oids) => {
@@ -176,10 +177,12 @@ describe("partitions in the catalog check (#111)", () => {
       },
       relationsInUse: () => [r],
       onStale: (stale) => reported.push(...stale.map((s) => s.kind)),
+      onPartitionsAccepted: (relation, added) => adopted.push([relation, added.map((x) => x.oid)]),
       intervalMs: 0,
     });
     assert.deepEqual((await watcher.check()).stale, []);
     assert.equal(sizeReads, 1);
+    assert.deepEqual(adopted, [[r, [2]]]);
     // Once accepted, its later rows are replicated: it is not asked about again.
     empty = new Set();
     assert.deepEqual((await watcher.check()).stale, []);
@@ -620,6 +623,12 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
     await sleep(CHECK_MS * 5);
     assert.equal(await statusOf(base, r), 200, "the accepted partition was reported once it had rows");
     assert.deepEqual(await idsOf(base, root), [1, 2, 3, 4]);
+    // The stored shape records the partition: after a restart its replicated rows are not
+    // taken for rows that were never replicated.
+    await server!.stop();
+    const again = await start();
+    assert.equal(await statusOf(again, r), 200, "the accepted partition was reported after a restart");
+    eu = await follow(again, shape("grid_eu"));
   });
 
   it("drops shapes on the parent when a table with rows is attached, at any level", async () => {
