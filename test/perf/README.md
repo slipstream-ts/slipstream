@@ -99,7 +99,9 @@ server again after every restart. `wal-retention.perf.ts` adds two for #100: the
 confirmed only at commits that touch a synced table, so while those tables are idle
 Postgres keeps every byte of WAL the rest of the database writes. `subquery.perf.ts` adds one for
 #138: every read for a parent that starts to match looks the table up in the catalog
-again, three of its seven statements.
+again, three of its seven statements. It also has one for #153: the history of a shape
+with a subquery filter is never compacted, so after 40,000 updates to 500 rows a new
+client reads 40,500 row messages where a plain shape's client reads 10,500.
 
 ## Adding a metric
 

@@ -187,3 +187,67 @@ describe("shapes that filter by a subquery", { skip: !pgAvailable }, () => {
     }
   });
 });
+
+/**
+ * A shape's stored history has to stay in proportion to its rows: a client that arrives
+ * new reads all of it, and it is what fills the disk. Plain shapes are compacted. This
+ * checks the same for a shape with a subquery filter, with a plain shape on the same
+ * rows as the control.
+ */
+describe("the history of a busy shape", { skip: !pgAvailable }, () => {
+  const ROWS = 500;
+  const ROUNDS = 80;
+  /** A new client may read at most this many messages after ROWS * ROUNDS updates. */
+  const MOST_MESSAGES = (ROWS * ROUNDS) / 2;
+  let target: PerfTarget;
+  const parents = tableName("hpar");
+  const children = tableName("hchi");
+  const plain = (): Record<string, string> => ({ table: children, where: "parent > 0" });
+  const subquery = (): Record<string, string> => ({ table: children, where: `parent IN (SELECT id FROM "${parents}" WHERE active)` });
+  let setupError: string | undefined;
+
+  before(async () => {
+    try {
+      target = await PerfTarget.start();
+      await target.admin.query(`
+        CREATE TABLE "${parents}" (id int PRIMARY KEY, active boolean NOT NULL);
+        CREATE TABLE "${children}" (id int PRIMARY KEY, parent int NOT NULL, n int NOT NULL, payload text NOT NULL);
+        INSERT INTO "${parents}" SELECT g, true FROM generate_series(1, 10) g;
+        INSERT INTO "${children}" SELECT g, 1 + g % 10, 0, repeat('x', 100) FROM generate_series(1, ${ROWS}) g;
+      `);
+      const followers = [new ShapeMirror(() => target.server.port, plain()), new ShapeMirror(() => target.server.port, subquery())];
+      for (const f of followers) await f.catchUp();
+      for (let i = 0; i < ROUNDS; i++) await target.admin.query(`UPDATE "${children}" SET n = n + 1`);
+      // Both shapes have every update once their followers hold the last value of every row.
+      for (const deadline = Date.now() + 30_000; ; await sleep(100)) {
+        for (const f of followers) await f.catchUp();
+        if (followers.every((f) => f.rows.size === ROWS && [...f.rows.values()].every((row) => Number(row.n) === ROUNDS))) break;
+        if (Date.now() > deadline) throw new Error("the followers did not reach the last update in 30 s");
+      }
+    } catch (err) {
+      setupError = String((err as Error).stack ?? err);
+    }
+  });
+
+  after(async () => {
+    flush();
+    await target?.admin.query(`DROP TABLE IF EXISTS "${children}", "${parents}" CASCADE`).catch(() => {});
+    await target?.stop();
+  });
+
+  it(`a plain shape: after ${(ROWS * ROUNDS).toLocaleString("en-US")} updates to ${ROWS} rows a new client reads a bounded history`, async (t) => {
+    assert.equal(setupError, undefined);
+    const cursor = await syncShape(target, plain());
+    limit(t, "history.plain.new_client_messages", cursor.rows, MOST_MESSAGES, "messages");
+  });
+
+  it(
+    `a shape with a subquery filter: after ${(ROWS * ROUNDS).toLocaleString("en-US")} updates to ${ROWS} rows a new client reads a bounded history`,
+    knownGap("the history of a shape with a subquery filter is never compacted: a new client reads every change ever made (#153)"),
+    async (t) => {
+      assert.equal(setupError, undefined);
+      const cursor = await syncShape(target, subquery());
+      limit(t, "history.subquery.new_client_messages", cursor.rows, MOST_MESSAGES, "messages");
+    }
+  );
+});
