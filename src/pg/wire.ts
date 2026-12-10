@@ -1,34 +1,24 @@
 /**
- * Zero-dependency PostgreSQL v3 TCP Wire Client & Logical Replication Streamer.
+ * PostgreSQL Client, Snapshot Pool & Logical Replication Streamer.
  *
- * Supports:
- * - StartupMessage (regular SQL & `replication=database` connections)
- * - Authentication: Trust (0), Cleartext (3), MD5 (5), SCRAM-SHA-256 (10/11/12)
- * - Simple Query (`'Q'`) and Extended Query (`'P'`/`'B'`/`'D'`/`'E'`/`'S'`) protocols
- * - CopyBoth (`'W'`) streaming replication (`XLogData` `'w'`, `PrimaryKeepaliveMessage` `'k'`,
- *   and `StandbyStatusUpdate` `'r'` LSN acknowledgements)
- * - `PostgresSnapshotProvider` for consistent `REPEATABLE READ` initial & subset snapshots
- *   with `pg_current_snapshot()` (`xmin`/`xmax`/`xip_list`), custom types, and partition hierarchies
+ * Uses `pg` (`Client` / `Pool`) + `pg-cursor` for battle-tested TCP/TLS negotiation,
+ * Trust/Cleartext/MD5/SCRAM-SHA-256 authentication, Simple & Extended queries,
+ * portal-suspended batch streaming, and connection pooling — while preserving a thin
+ * CopyBoth (`'W'`) logical replication loop for `START_REPLICATION` (`pgoutput`).
  */
 
-import {
-  createHash,
-  createHmac,
-  pbkdf2Sync,
-  randomBytes,
-  timingSafeEqual,
-} from "node:crypto";
-import net from "node:net";
 import type { Duplex } from "node:stream";
-import tls from "node:tls";
+import type tls from "node:tls";
+import pg from "pg";
+import Cursor from "pg-cursor";
 import { formatLsn, parseLsn, unixMsToPgTimestampUs } from "../offset.ts";
 import type {
   CommittedTransaction,
-  PgSnapshot,
-  RelationColumn,
   PgCanonicalizeRequest,
   PgCanonicalizeResult,
   PgCollationInfo,
+  PgSnapshot,
+  RelationColumn,
   RelationInfo,
   RowData,
   ShapeDefinition,
@@ -38,10 +28,7 @@ import type {
   TableSnapshot,
 } from "../types.ts";
 import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
-import {
-  normalizeWireValue,
-  resolvePgTypeOid,
-} from "./oids.ts";
+import { normalizeWireValue, resolvePgTypeOid } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
 
 const textEncoder = new TextEncoder();
@@ -51,11 +38,8 @@ const textDecoder = new TextDecoder("utf-8");
 export const RELATION_CATALOG_VERSION = 2;
 
 export const PG_DISPLAY_SETTINGS = [
-  // Not a display setting, but it must hold on every connection that receives
-  // client-written text: our lexer and `quoteLiteral` treat a backslash inside
-  // '...' as an ordinary character. With `off` (possible per server, database or
-  // role) \' is an escaped quote, so a string literal ends somewhere else for
-  // PostgreSQL than it does for us.
+  // Must hold on every connection that receives client-written text: our lexer and
+  // `quoteLiteral` treat a backslash inside '...' as an ordinary character.
   "SET standard_conforming_strings = on",
   "SET bytea_output = 'hex'",
   "SET DateStyle = 'ISO, DMY'",
@@ -63,6 +47,14 @@ export const PG_DISPLAY_SETTINGS = [
   "SET extra_float_digits = 1",
   "SET IntervalStyle = 'iso_8601'",
 ];
+
+/**
+ * Identity text type parser so `pg` returns raw PostgreSQL wire text strings
+ * (Electric's protocol normalizes raw PG text values itself via `normalizeWireValue`).
+ */
+const RAW_TEXT_TYPES = {
+  getTypeParser: () => (val: string) => val,
+};
 
 export type PgTransportStream = Duplex & {
   destroyed: boolean;
@@ -146,11 +138,6 @@ export interface PgQueryResult {
   commandTag: string;
 }
 
-interface RawBackendFrame {
-  type: string;
-  payload: Uint8Array;
-}
-
 export class PostgresQueryError extends Error {
   public readonly code: string;
   public readonly position?: number;
@@ -169,10 +156,100 @@ export class PostgresQueryError extends Error {
   }
 }
 
+function wrapPgError(err: unknown): Error {
+  if (err instanceof PostgresQueryError) return err;
+  if (err && typeof err === "object" && "code" in err && typeof (err as { code: unknown }).code === "string") {
+    const dbErr = err as {
+      code: string;
+      message?: string;
+      position?: string;
+      detail?: string;
+      hint?: string;
+      severity?: string;
+    };
+    // Only wrap PostgreSQL server SQLSTATE errors (5-char alphanumeric codes like 42P01, 22P02),
+    // leaving Node.js errno codes (ECONNREFUSED, ECONNRESET, ETIMEDOUT, etc.) untouched.
+    if (/^[0-9A-Z]{5}$/.test(dbErr.code)) {
+      const fields: Record<string, string> = {
+        C: dbErr.code,
+        M: dbErr.message ?? "Unknown error",
+      };
+      if (dbErr.position) fields.P = String(dbErr.position);
+      if (dbErr.detail) fields.D = dbErr.detail;
+      if (dbErr.hint) fields.H = dbErr.hint;
+      return new PostgresQueryError(fields);
+    }
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+function toPgFieldDesc(f: pg.FieldDef): PgFieldDesc {
+  return {
+    name: f.name,
+    tableOid: f.tableID,
+    columnAttrNumber: f.columnID,
+    typeOid: f.dataTypeID,
+    typeSize: f.dataTypeSize,
+    typeMod: f.dataTypeModifier,
+    formatCode: f.format === "binary" ? 1 : 0,
+  };
+}
+
+function toPgQueryResult(res: pg.QueryResult<Record<string, string | null>>): PgQueryResult {
+  const tag =
+    res.command && res.rowCount !== null && res.rowCount !== undefined
+      ? `${res.command} ${res.rowCount}`
+      : (res.command ?? "");
+  return {
+    fields: (res.fields ?? []).map(toPgFieldDesc),
+    rows: res.rows ?? [],
+    commandTag: tag,
+  };
+}
+
+function buildPgSslOption(config: PgConnectionConfig): boolean | tls.ConnectionOptions {
+  const mode = config.sslMode ?? "disable";
+  if (mode === "disable") return false;
+  const rejectUnauthorized =
+    config.tlsOptions?.rejectUnauthorized ??
+    (mode === "verify-ca" || mode === "verify-full");
+  return {
+    ...config.tlsOptions,
+    rejectUnauthorized,
+  };
+}
+
+function adaptMockStreamForPg(stream: PgTransportStream): PgTransportStream {
+  const s = stream as PgTransportStream & {
+    setNoDelay?: (noDelay?: boolean) => unknown;
+    setKeepAlive?: (enable?: boolean, initialDelay?: number) => unknown;
+    connect?: (...args: unknown[]) => unknown;
+  };
+  if (typeof s.setNoDelay !== "function") {
+    s.setNoDelay = () => s;
+  }
+  if (typeof s.setKeepAlive !== "function") {
+    s.setKeepAlive = () => s;
+  }
+  if (typeof s.connect !== "function") {
+    s.connect = () => {
+      queueMicrotask(() => s.emit("connect"));
+      return s;
+    };
+  }
+  return s;
+}
+
 /**
- * Buffered frame reader over a Node/Bun TCP `net.Socket`.
+ * Minimal PG v3 backend frame queue used ONLY after entering CopyBoth (`START_REPLICATION`)
+ * mode, because `pg-protocol` does not parse `CopyBothResponse` (`0x57` / `'W'`).
  */
-class SocketFrameQueue {
+interface RawBackendFrame {
+  type: string;
+  payload: Uint8Array;
+}
+
+class CopyBothFrameQueue {
   private pendingChunks: Uint8Array[] = [];
   private pendingBytes = 0;
   private frameQueue: RawBackendFrame[] = [];
@@ -184,37 +261,27 @@ class SocketFrameQueue {
   private waiterHead = 0;
   private closedError: Error | null = null;
 
-  private readonly socket: PgTransportStream;
-
   constructor(socket: PgTransportStream) {
-    this.socket = socket;
     socket.on("data", (chunk: Buffer | Uint8Array) => {
       const view =
         chunk instanceof Uint8Array
           ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
           : new Uint8Array(chunk);
-      if (view.byteLength > 0) {
-        this.onChunk(view);
-      }
+      if (view.byteLength > 0) this.onChunk(view);
     });
-
     socket.on("error", (err) => {
       this.failAll(err instanceof Error ? err : new Error(String(err)));
     });
-
     socket.on("end", () => {
       this.failAll(new Error("PostgreSQL stream ended by server"));
     });
-
     socket.on("close", () => {
       this.failAll(new Error("PostgreSQL TCP socket closed"));
     });
-
     socket.resume();
   }
 
   private onChunk(chunk: Uint8Array): void {
-    // Fast path: no leftover partial frame — parse frames directly out of `chunk` without copying
     if (this.pendingBytes === 0) {
       let offset = 0;
       while (chunk.byteLength - offset >= 5) {
@@ -230,9 +297,7 @@ class SocketFrameQueue {
           return;
         }
         const totalFrameBytes = 1 + len;
-        if (chunk.byteLength - offset < totalFrameBytes) {
-          break;
-        }
+        if (chunk.byteLength - offset < totalFrameBytes) break;
         const payload = chunk.subarray(offset + 5, offset + totalFrameBytes);
         offset += totalFrameBytes;
         this.emitFrame({ type: typeChar, payload });
@@ -245,51 +310,43 @@ class SocketFrameQueue {
       return;
     }
 
-    // Slow path: accumulate multi-packet frame in `pendingChunks` and merge once in O(N) when complete
     this.pendingChunks.push(new Uint8Array(chunk));
     this.pendingBytes += chunk.byteLength;
-
     if (this.pendingBytes < 5) return;
 
-    // Peek 5-byte header across `pendingChunks` without merging prematurely
-    let headerBytes: Uint8Array;
-    if (this.pendingChunks[0]!.byteLength >= 5) {
-      headerBytes = this.pendingChunks[0]!;
-    } else {
-      headerBytes = new Uint8Array(5);
-      let copied = 0;
-      for (const part of this.pendingChunks) {
-        const take = Math.min(5 - copied, part.byteLength);
-        headerBytes.set(part.subarray(0, take), copied);
-        copied += take;
-        if (copied === 5) break;
-      }
-    }
-
-    const firstLen =
-      ((headerBytes[1]! << 24) |
-        (headerBytes[2]! << 16) |
-        (headerBytes[3]! << 8) |
-        headerBytes[4]!) >>>
-      0;
-    if (firstLen < 4) {
-      this.failAll(new Error(`Invalid PostgreSQL frame length ${firstLen}`));
-      return;
-    }
-    if (this.pendingBytes < 1 + firstLen) {
-      // Frame still incomplete across TCP/TLS packets — wait without copying yet!
-      return;
-    }
-
     const merged = new Uint8Array(this.pendingBytes);
-    let pos = 0;
-    for (const part of this.pendingChunks) {
-      merged.set(part, pos);
-      pos += part.byteLength;
+    let writeOff = 0;
+    for (const c of this.pendingChunks) {
+      merged.set(c, writeOff);
+      writeOff += c.byteLength;
     }
-    this.pendingChunks.length = 0;
+    this.pendingChunks = [];
     this.pendingBytes = 0;
-    this.onChunk(merged);
+
+    let offset = 0;
+    while (merged.byteLength - offset >= 5) {
+      const typeChar = String.fromCharCode(merged[offset]!);
+      const len =
+        ((merged[offset + 1]! << 24) |
+          (merged[offset + 2]! << 16) |
+          (merged[offset + 3]! << 8) |
+          merged[offset + 4]!) >>>
+        0;
+      if (len < 4) {
+        this.failAll(new Error(`Invalid PostgreSQL frame length ${len}`));
+        return;
+      }
+      const totalFrameBytes = 1 + len;
+      if (merged.byteLength - offset < totalFrameBytes) break;
+      const payload = merged.subarray(offset + 5, offset + totalFrameBytes);
+      offset += totalFrameBytes;
+      this.emitFrame({ type: typeChar, payload });
+    }
+    if (offset < merged.byteLength) {
+      const tail = merged.subarray(offset);
+      this.pendingChunks.push(tail);
+      this.pendingBytes = tail.byteLength;
+    }
   }
 
   private emitFrame(frame: RawBackendFrame): void {
@@ -306,38 +363,31 @@ class SocketFrameQueue {
   }
 
   private failAll(err: Error): void {
-    if (!this.closedError) {
-      this.closedError = err;
-    }
+    if (this.closedError) return;
+    this.closedError = err;
     while (this.waiterHead < this.waiters.length) {
-      const w = this.waiters[this.waiterHead++]!;
-      w.reject(this.closedError);
+      this.waiters[this.waiterHead++]!.reject(err);
     }
     this.waiters.length = 0;
     this.waiterHead = 0;
   }
 
-  tryNextFrame(): RawBackendFrame | null {
+  nextFrame(): Promise<RawBackendFrame> {
     if (this.frameHead < this.frameQueue.length) {
       const frame = this.frameQueue[this.frameHead++]!;
       if (this.frameHead === this.frameQueue.length) {
         this.frameQueue.length = 0;
         this.frameHead = 0;
+      } else if (this.frameHead > 256 && this.frameHead * 2 >= this.frameQueue.length) {
+        this.frameQueue = this.frameQueue.slice(this.frameHead);
+        this.frameHead = 0;
       }
-      return frame;
-    }
-    return null;
-  }
-
-  nextFrame(): Promise<RawBackendFrame> {
-    const sync = this.tryNextFrame();
-    if (sync) {
-      return Promise.resolve(sync);
+      return Promise.resolve(frame);
     }
     if (this.closedError) {
       return Promise.reject(this.closedError);
     }
-    return new Promise<RawBackendFrame>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       this.waiters.push({ resolve, reject });
     });
   }
@@ -351,75 +401,20 @@ function buildFrontendMessage(typeChar: string, body: Uint8Array): Uint8Array {
   return out;
 }
 
-function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const c of chunks) total += c.byteLength;
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (const c of chunks) {
-    out.set(c, pos);
-    pos += c.byteLength;
-  }
-  return out;
-}
-
-function buildStartupMessage(params: Record<string, string>): Uint8Array {
-  const parts: Uint8Array[] = [];
-  let payloadLen = 4 + 4 + 1; // length + protocol(3.0) + trailing \0
-  for (const [k, v] of Object.entries(params)) {
-    const kb = textEncoder.encode(k);
-    const vb = textEncoder.encode(v);
-    parts.push(kb, vb);
-    payloadLen += kb.byteLength + 1 + vb.byteLength + 1;
-  }
-
-  const out = new Uint8Array(payloadLen);
-  const view = new DataView(out.buffer);
-  view.setInt32(0, payloadLen, false);
-  view.setInt32(4, 196608, false); // Protocol 3.0 (0x00030000)
-  let offset = 8;
-  for (let i = 0; i < parts.length; i += 2) {
-    const kb = parts[i]!;
-    const vb = parts[i + 1]!;
-    out.set(kb, offset);
-    offset += kb.byteLength;
-    out[offset++] = 0;
-    out.set(vb, offset);
-    offset += vb.byteLength;
-    out[offset++] = 0;
-  }
-  out[offset] = 0;
-  return out;
-}
-
 function parseErrorFields(payload: Uint8Array): Record<string, string> {
   const fields: Record<string, string> = {};
-  let idx = 0;
-  while (idx < payload.byteLength && payload[idx] !== 0) {
-    const code = String.fromCharCode(payload[idx++]!);
-    let end = idx;
+  let offset = 0;
+  while (offset < payload.byteLength) {
+    const codeByte = payload[offset++]!;
+    if (codeByte === 0) break;
+    let end = offset;
     while (end < payload.byteLength && payload[end] !== 0) end++;
-    fields[code] = textDecoder.decode(payload.subarray(idx, end));
-    idx = end + 1;
+    fields[String.fromCharCode(codeByte)] = textDecoder.decode(payload.subarray(offset, end));
+    offset = end + 1;
   }
   return fields;
 }
 
-function md5Hex(input: Uint8Array | string): string {
-  return createHash("md5").update(input).digest("hex");
-}
-
-function xorBuffers(a: Buffer, b: Buffer): Buffer {
-  const out = Buffer.alloc(a.length);
-  for (let i = 0; i < a.length; i++) {
-    out[i] = a[i]! ^ b[i]!;
-  }
-  return out;
-}
-
-/**
- * Serializes a JavaScript value into PostgreSQL v3 text-format Bind parameter string.
- */
 export function serializeParamForPg(val: unknown): string | null {
   if (val === null || val === undefined) return null;
   if (typeof val === "string") return val;
@@ -430,11 +425,7 @@ export function serializeParamForPg(val: unknown): string | null {
       if (elem === null || elem === undefined) return "NULL";
       if (Array.isArray(elem)) return serializeParamForPg(elem) ?? "NULL";
       const s = serializeParamForPg(elem) ?? "";
-      if (
-        s.length === 0 ||
-        s.toUpperCase() === "NULL" ||
-        /[{},"\\\s]/.test(s)
-      ) {
+      if (s.length === 0 || s.toUpperCase() === "NULL" || /[{},"\\\s]/.test(s)) {
         return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
       }
       return s;
@@ -447,455 +438,222 @@ export function serializeParamForPg(val: unknown): string | null {
   return String(val);
 }
 
-function buildParseMessage(sql: string, statementName = ""): Uint8Array {
-  const stmtBytes = textEncoder.encode(`${statementName}\0`);
-  const sqlBytes = textEncoder.encode(`${sql}\0`);
-  const body = new Uint8Array(stmtBytes.byteLength + sqlBytes.byteLength + 2);
-  body.set(stmtBytes, 0);
-  body.set(sqlBytes, stmtBytes.byteLength);
-  new DataView(body.buffer).setInt16(
-    stmtBytes.byteLength + sqlBytes.byteLength,
-    0,
-    false
-  );
-  return buildFrontendMessage("P", body);
-}
-
-function buildBindMessage(
-  params: unknown[],
-  portalName = "",
-  statementName = ""
-): Uint8Array {
-  const portalBytes = textEncoder.encode(`${portalName}\0`);
-  const stmtBytes = textEncoder.encode(`${statementName}\0`);
-  const encodedParams = params.map((p) => {
-    const str = serializeParamForPg(p);
-    return str === null ? null : textEncoder.encode(str);
-  });
-
-  let paramsByteLen = 0;
-  for (const ep of encodedParams) {
-    paramsByteLen += 4 + (ep ? ep.byteLength : 0);
-  }
-
-  // portal\0 + stmt\0 + Int16(0 param format codes = all text) + Int16(numParams) + params + Int16(0 result format codes = all text)
-  const bodyLen =
-    portalBytes.byteLength + stmtBytes.byteLength + 2 + 2 + paramsByteLen + 2;
-  const body = new Uint8Array(bodyLen);
-  const view = new DataView(body.buffer);
-  let pos = 0;
-
-  body.set(portalBytes, pos);
-  pos += portalBytes.byteLength;
-  body.set(stmtBytes, pos);
-  pos += stmtBytes.byteLength;
-
-  view.setInt16(pos, 0, false); // 0 parameter format codes -> default text (0) for all
-  pos += 2;
-  view.setInt16(pos, encodedParams.length, false);
-  pos += 2;
-
-  for (const ep of encodedParams) {
-    if (ep === null) {
-      view.setInt32(pos, -1, false);
-      pos += 4;
-    } else {
-      view.setInt32(pos, ep.byteLength, false);
-      pos += 4;
-      body.set(ep, pos);
-      pos += ep.byteLength;
-    }
-  }
-
-  view.setInt16(pos, 0, false); // 0 result format codes -> default text (0) for all
-  return buildFrontendMessage("B", body);
-}
-
-function buildDescribePortalMessage(portalName = ""): Uint8Array {
-  const nameBytes = textEncoder.encode(`${portalName}\0`);
-  const body = new Uint8Array(1 + nameBytes.byteLength);
-  body[0] = "P".charCodeAt(0);
-  body.set(nameBytes, 1);
-  return buildFrontendMessage("D", body);
-}
-
-function buildExecuteMessage(portalName = "", maxRows = 0): Uint8Array {
-  const nameBytes = textEncoder.encode(`${portalName}\0`);
-  const body = new Uint8Array(nameBytes.byteLength + 4);
-  body.set(nameBytes, 0);
-  new DataView(body.buffer).setInt32(nameBytes.byteLength, maxRows, false);
-  return buildFrontendMessage("E", body);
-}
-
-function buildSyncMessage(): Uint8Array {
-  return buildFrontendMessage("S", new Uint8Array(0));
-}
-
-function buildFlushMessage(): Uint8Array {
-  return buildFrontendMessage("H", new Uint8Array(0));
-}
-
-const PG_SSL_REQUEST_PACKET = new Uint8Array([
-  0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f,
-]);
-
-async function negotiatePostgresTls(
-  rawSocket: PgTransportStream,
-  config: PgConnectionConfig
-): Promise<PgTransportStream> {
-  const mode = config.sslMode ?? "disable";
-  if (mode === "disable") {
-    return rawSocket;
-  }
-
-  const responseByte = await new Promise<number>((resolve, reject) => {
-    const onData = (chunk: Buffer | Uint8Array) => {
-      if (chunk.length > 0) {
-        cleanup();
-        // Push back any trailing bytes if >1 arrived (unexpected before StartupMessage)
-        if (chunk.length > 1) {
-          rawSocket.unshift(chunk.subarray(1));
-        }
-        resolve(chunk[0]!);
-      }
-    };
-    const onErr = (err: Error) => {
-      cleanup();
-      reject(err);
-    };
-    const onEnd = () => {
-      cleanup();
-      reject(new Error("PostgreSQL closed connection during SSLRequest"));
-    };
-    const cleanup = () => {
-      rawSocket.off("data", onData);
-      rawSocket.off("error", onErr);
-      rawSocket.off("end", onEnd);
-    };
-
-    rawSocket.on("data", onData);
-    rawSocket.once("error", onErr);
-    rawSocket.once("end", onEnd);
-    rawSocket.write(PG_SSL_REQUEST_PACKET, (err) => {
-      if (err) {
-        cleanup();
-        reject(err);
-      }
-    });
-  });
-
-  if (responseByte === 0x53 /* 'S' */) {
-    const rejectUnauthorized =
-      config.tlsOptions?.rejectUnauthorized ??
-      (mode === "verify-ca" || mode === "verify-full");
-    const servername =
-      config.tlsOptions?.servername ??
-      (net.isIP(config.host) === 0 ? config.host : undefined);
-
-    return await new Promise<tls.TLSSocket>((resolve, reject) => {
-      const tlsSock = tls.connect(
-        {
-          ...config.tlsOptions,
-          socket: rawSocket as net.Socket,
-          servername,
-          rejectUnauthorized,
-        },
-        () => resolve(tlsSock)
-      );
-      tlsSock.once("error", reject);
-      rawSocket.resume();
-    });
-  }
-
-  if (responseByte === 0x4e /* 'N' */) {
-    if (mode === "prefer" || mode === "allow") {
-      return rawSocket;
-    }
-    rawSocket.destroy();
-    throw new Error(
-      `PostgreSQL server refused SSL connection (sslmode=${mode})`
-    );
-  }
-
-  rawSocket.destroy();
-  throw new Error(
-    `Unexpected byte 0x${responseByte.toString(16)} in response to PostgreSQL SSLRequest`
-  );
+interface PgClientInternals {
+  connection: {
+    stream: PgTransportStream;
+    on(event: string, listener: (...args: unknown[]) => void): void;
+  };
+  _txStatus?: "I" | "T" | "E" | null;
+  _ending?: boolean;
+  _ended?: boolean;
+  processID?: number | null;
+  secretKey?: number | null;
+  ssl?: boolean | tls.ConnectionOptions;
 }
 
 export class PostgresWireClient {
   private readonly config: PgConnectionConfig;
-  private socket: PgTransportStream | null = null;
-  private frames: SocketFrameQueue | null = null;
+  private pgClient: pg.ClientBase | null = null;
+  private ownedClient = true;
+  private copyBothSocket: PgTransportStream | null = null;
   public serverParameters: Record<string, string> = {};
   public backendProcessId = 0;
   public backendSecretKey = 0;
-
   public isTls = false;
-  public txStatus: "I" | "T" | "E" = "I";
 
   constructor(config: PgConnectionConfig) {
     this.config = config;
   }
 
-  get isConnected(): boolean {
-    return this.socket !== null && !this.socket.destroyed;
-  }
-
-  ref(): void {
-    const s = this.socket as { ref?: () => void } | null;
-    s?.ref?.();
-  }
-
-  unref(): void {
-    const s = this.socket as { unref?: () => void } | null;
-    s?.unref?.();
+  /** Internal helper for wrapping a checked-out `pg.PoolClient`. */
+  static fromPoolClient(poolClient: pg.PoolClient): PostgresWireClient {
+    const wrapper = new PostgresWireClient({
+      host: "",
+      port: 0,
+      user: "",
+      database: "",
+    });
+    wrapper.pgClient = poolClient;
+    wrapper.ownedClient = false;
+    return wrapper;
   }
 
   static fromUrl(
-    url: string,
+    urlStr: string,
     replication = false,
     streamFactory?: () => PgTransportStream | Promise<PgTransportStream>
   ): PostgresWireClient {
-    const cfg = parsePostgresUrl(url);
+    const cfg = parsePostgresUrl(urlStr);
     if (replication) cfg.replication = true;
     if (streamFactory) cfg.streamFactory = streamFactory;
     return new PostgresWireClient(cfg);
   }
 
-  async connect(): Promise<void> {
-    const rawSocket: PgTransportStream = this.config.streamFactory
-      ? await this.config.streamFactory()
-      : await new Promise<net.Socket>((resolve, reject) => {
-          const s = net.createConnection(
-            { host: this.config.host, port: this.config.port },
-            () => resolve(s)
-          );
-          s.setNoDelay(true);
-          s.once("error", reject);
-        });
-
-    const socket = await negotiatePostgresTls(rawSocket, this.config);
-    this.isTls = socket instanceof tls.TLSSocket;
-    this.socket = socket;
-    this.frames = new SocketFrameQueue(socket);
-
-    const startupParams: Record<string, string> = {
-      user: this.config.user,
-      database: this.config.database,
-      client_encoding: "UTF8",
-      application_name: "electric-ts",
-    };
-    if (this.config.replication) {
-      startupParams.replication = "database";
-    }
-
-    await this.writeRaw(buildStartupMessage(startupParams));
-    await this.authenticateAndWaitReady();
+  get txStatus(): "I" | "T" | "E" {
+    const raw = (this.pgClient as unknown as PgClientInternals | null)?._txStatus;
+    return raw === "T" || raw === "E" ? raw : "I";
   }
 
-  private async authenticateAndWaitReady(): Promise<void> {
-    let scramState: {
-      clientNonce: string;
-      clientFirstBare: string;
-      expectedServerSignature?: string;
-    } | null = null;
+  get isConnected(): boolean {
+    if (this.copyBothSocket) return !this.copyBothSocket.destroyed;
+    if (!this.pgClient) return false;
+    const internals = this.pgClient as unknown as PgClientInternals;
+    if (internals._ending || internals._ended) return false;
+    const sock = internals.connection?.stream;
+    return Boolean(sock && !sock.destroyed);
+  }
 
-    while (true) {
-      const fq = this.requireFrames();
-      const frame = fq.tryNextFrame() ?? (await fq.nextFrame());
+  ref(): void {
+    const sock = this.getUnderlyingStream() as { ref?: () => void } | null;
+    sock?.ref?.();
+  }
 
-      switch (frame.type) {
-        case "R": {
-          const view = new DataView(
-            frame.payload.buffer,
-            frame.payload.byteOffset,
-            frame.payload.byteLength
-          );
-          const authCode = view.getInt32(0, false);
+  unref(): void {
+    const sock = this.getUnderlyingStream() as { unref?: () => void } | null;
+    sock?.unref?.();
+  }
 
-          if (authCode === 0) {
-            break;
-          } else if (authCode === 3) {
-            const pw = textEncoder.encode(`${this.config.password ?? ""}\0`);
-            await this.writeRaw(buildFrontendMessage("p", pw));
-          } else if (authCode === 5) {
-            const salt = frame.payload.subarray(4, 8);
-            const inner = md5Hex(`${this.config.password ?? ""}${this.config.user}`);
-            const innerBytes = textEncoder.encode(inner);
-            const combined = new Uint8Array(innerBytes.byteLength + 4);
-            combined.set(innerBytes, 0);
-            combined.set(salt, innerBytes.byteLength);
-            const digest = `md5${md5Hex(combined)}\0`;
-            await this.writeRaw(
-              buildFrontendMessage("p", textEncoder.encode(digest))
-            );
-          } else if (authCode === 10) {
-            const clientNonce = randomBytes(18).toString("base64");
-            const clientFirstBare = `n=,r=${clientNonce}`;
-            const clientFirstMsg = `n,,${clientFirstBare}`;
-            scramState = { clientNonce, clientFirstBare };
+  private getUnderlyingStream(): PgTransportStream | null {
+    if (this.copyBothSocket) return this.copyBothSocket;
+    return (this.pgClient as unknown as PgClientInternals | null)?.connection?.stream ?? null;
+  }
 
-            const mech = textEncoder.encode("SCRAM-SHA-256\0");
-            const msgBytes = textEncoder.encode(clientFirstMsg);
-            const body = new Uint8Array(mech.byteLength + 4 + msgBytes.byteLength);
-            body.set(mech, 0);
-            new DataView(body.buffer).setInt32(
-              mech.byteLength,
-              msgBytes.byteLength,
-              false
-            );
-            body.set(msgBytes, mech.byteLength + 4);
-            await this.writeRaw(buildFrontendMessage("p", body));
-          } else if (authCode === 11) {
-            if (!scramState) {
-              throw new Error("Unexpected SASLContinue without SASL state");
-            }
-            const serverFirst = textDecoder.decode(frame.payload.subarray(4));
-            const attrs = Object.fromEntries(
-              serverFirst.split(",").map((kv) => {
-                const eq = kv.indexOf("=");
-                return [kv.slice(0, eq), kv.slice(eq + 1)];
-              })
-            );
-            const serverNonce = attrs.r ?? "";
-            const saltB64 = attrs.s ?? "";
-            const iterations = Number(attrs.i ?? "4096");
-            if (
-              !Number.isInteger(iterations) ||
-              iterations < 1 ||
-              iterations > 1_000_000
-            ) {
-              throw new Error(`Invalid SCRAM iteration count: ${attrs.i}`);
-            }
-            if (!serverNonce.startsWith(scramState.clientNonce)) {
-              throw new Error("SCRAM server nonce does not match client nonce");
-            }
+  async connect(): Promise<void> {
+    const mode = this.config.sslMode ?? "disable";
+    const tryConnect = async (
+      ssl: boolean | tls.ConnectionOptions,
+      prebuiltStream?: PgTransportStream
+    ): Promise<pg.Client> => {
+      const stream = prebuiltStream
+        ? adaptMockStreamForPg(prebuiltStream)
+        : this.config.streamFactory
+          ? adaptMockStreamForPg(await this.config.streamFactory())
+          : undefined;
 
-            const salt = Buffer.from(saltB64, "base64");
-            const saltedPassword = pbkdf2Sync(
-              this.config.password ?? "",
-              salt,
-              iterations,
-              32,
-              "sha256"
-            );
-            const clientKey = createHmac("sha256", saltedPassword)
-              .update("Client Key")
-              .digest();
-            const storedKey = createHash("sha256").update(clientKey).digest();
-            const clientFinalWithoutProof = `c=biws,r=${serverNonce}`;
-            const authMessage = `${scramState.clientFirstBare},${serverFirst},${clientFinalWithoutProof}`;
-            const clientSignature = createHmac("sha256", storedKey)
-              .update(authMessage)
-              .digest();
-            const clientProof = xorBuffers(clientKey, clientSignature).toString(
-              "base64"
-            );
-            const serverKey = createHmac("sha256", saltedPassword)
-              .update("Server Key")
-              .digest();
-            scramState.expectedServerSignature = createHmac("sha256", serverKey)
-              .update(authMessage)
-              .digest("base64");
+      const clientConfig: pg.ClientConfig & { replication?: string } = {
+        host: this.config.host,
+        port: this.config.port,
+        user: this.config.user,
+        password: this.config.password ?? "",
+        database: this.config.database,
+        ssl,
+        types: RAW_TEXT_TYPES,
+        ...(stream ? { stream: () => stream as unknown as Duplex } : {}),
+        ...(this.config.replication ? { replication: "database" } : {}),
+      };
 
-            const clientFinal = `${clientFinalWithoutProof},p=${clientProof}`;
-            await this.writeRaw(
-              buildFrontendMessage("p", textEncoder.encode(clientFinal))
-            );
-          } else if (authCode === 12) {
-            const serverFinal = textDecoder.decode(frame.payload.subarray(4));
-            if (scramState?.expectedServerSignature) {
-              const expected = Buffer.from(
-                `v=${scramState.expectedServerSignature}`,
-                "utf8"
-              );
-              const actual = Buffer.from(serverFinal, "utf8");
-              if (
-                expected.length !== actual.length ||
-                !timingSafeEqual(expected, actual)
-              ) {
-                throw new Error("SCRAM server signature verification failed");
-              }
-            }
+      const client = new pg.Client(clientConfig);
+      // Prevent unhandled EventEmitter errors on async server disconnects
+      client.on("error", () => {});
+      const internals = client as unknown as PgClientInternals;
+      internals.connection.on("parameterStatus", (msg: unknown) => {
+        const m = msg as { parameterName?: string; parameterValue?: string };
+        if (m.parameterName && m.parameterValue !== undefined) {
+          this.serverParameters[m.parameterName] = m.parameterValue;
+        }
+      });
+
+      await client.connect();
+      return client;
+    };
+
+    const sslOpt = buildPgSslOption(this.config);
+    let client: pg.Client;
+    if ((mode === "prefer" || mode === "allow") && this.config.streamFactory) {
+      // Probe SSLRequest on the provided stream so `'N'` falls back to plaintext
+      // on the same socket without closing it (pg.Connection closes on `'N'`).
+      const rawStream = await this.config.streamFactory();
+      const sslReply = await new Promise<number>((resolve, reject) => {
+        const onData = (chunk: Buffer | Uint8Array) => {
+          cleanup();
+          if (chunk.byteLength > 1) rawStream.unshift(chunk.subarray(1));
+          resolve(chunk[0]!);
+        };
+        const onErr = (e: Error) => {
+          cleanup();
+          reject(e);
+        };
+        const onEnd = () => {
+          cleanup();
+          reject(new Error("PostgreSQL closed connection during SSLRequest"));
+        };
+        const cleanup = () => {
+          rawStream.off("data", onData);
+          rawStream.off("error", onErr);
+          rawStream.off("end", onEnd);
+        };
+        rawStream.on("data", onData);
+        rawStream.once("error", onErr);
+        rawStream.once("end", onEnd);
+        rawStream.write(new Uint8Array([0, 0, 0, 8, 4, 210, 22, 47]), (err) => {
+          if (err) {
+            cleanup();
+            reject(err);
+          }
+        });
+      });
+      if (sslReply === 0x4e /* 'N' */) {
+        client = await tryConnect(false, rawStream);
+      } else {
+        rawStream.unshift(new Uint8Array([sslReply]));
+        client = await tryConnect(sslOpt, rawStream);
+      }
+    } else {
+      try {
+        client = await tryConnect(sslOpt);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("does not support SSL")) {
+          if ((mode === "prefer" || mode === "allow") && sslOpt !== false) {
+            client = await tryConnect(false);
           } else {
-            throw new Error(`Unsupported Postgres authentication code: ${authCode}`);
+            throw new Error(`PostgreSQL server refused SSL connection (sslmode=${mode})`);
           }
-          break;
-        }
-
-        case "S": {
-          let sep = 0;
-          while (sep < frame.payload.byteLength && frame.payload[sep] !== 0) sep++;
-          const k = textDecoder.decode(frame.payload.subarray(0, sep));
-          const v = textDecoder.decode(
-            frame.payload.subarray(sep + 1, frame.payload.byteLength - 1)
-          );
-          this.serverParameters[k] = v;
-          break;
-        }
-
-        case "K": {
-          const view = new DataView(
-            frame.payload.buffer,
-            frame.payload.byteOffset,
-            frame.payload.byteLength
-          );
-          this.backendProcessId = view.getInt32(0, false);
-          this.backendSecretKey = view.getInt32(4, false);
-          break;
-        }
-
-        case "Z": {
-          if (frame.payload.byteLength > 0) {
-            const ch = String.fromCharCode(frame.payload[0]!);
-            if (ch === "I" || ch === "T" || ch === "E") this.txStatus = ch;
-          }
-          return;
-        }
-
-        case "E": {
-          const errFields = parseErrorFields(frame.payload);
-          throw new Error(
-            `Postgres connection error (${errFields.C ?? "UNKNOWN"}): ${errFields.M ?? "Unknown error"}`
-          );
-        }
-
-        case "N": {
-          break;
+        } else {
+          throw wrapPgError(err);
         }
       }
     }
+
+    this.pgClient = client;
+    this.ownedClient = true;
+    const internals = client as unknown as PgClientInternals;
+    this.backendProcessId = internals.processID ?? 0;
+    this.backendSecretKey = internals.secretKey ?? 0;
+    this.isTls = Boolean(
+      internals.connection?.stream &&
+        "encrypted" in internals.connection.stream &&
+        (internals.connection.stream as unknown as { encrypted?: boolean }).encrypted
+    );
   }
 
-  /**
-   * Executes a SQL statement using the Simple Query (`'Q'`) protocol.
-   */
   async query(sql: string): Promise<PgQueryResult[]> {
-    const queryBytes = textEncoder.encode(`${sql}\0`);
-    await this.writeRaw(buildFrontendMessage("Q", queryBytes));
-    return this.collectQueryResults();
+    if (!this.pgClient) throw new Error("PostgresWireClient is not connected");
+    try {
+      const res = await this.pgClient.query<Record<string, string | null>>(sql);
+      return Array.isArray(res) ? res.map(toPgQueryResult) : [toPgQueryResult(res)];
+    } catch (err) {
+      throw wrapPgError(err);
+    }
+  }
+
+  async queryParams(sql: string, params: unknown[] = []): Promise<PgQueryResult[]> {
+    if (!this.pgClient) throw new Error("PostgresWireClient is not connected");
+    if (params.length === 0) {
+      return this.query(sql);
+    }
+    try {
+      const serialized = params.map(serializeParamForPg);
+      const res = await this.pgClient.query<Record<string, string | null>>(sql, serialized);
+      return Array.isArray(res) ? res.map(toPgQueryResult) : [toPgQueryResult(res)];
+    } catch (err) {
+      throw wrapPgError(err);
+    }
   }
 
   /**
-   * Executes a parameterized SQL statement (`$1`, `$2`, ...) using PostgreSQL v3 Extended Query protocol.
-   */
-  async queryParams(sql: string, params: unknown[]): Promise<PgQueryResult[]> {
-    const pipeline = concatUint8Arrays([
-      buildParseMessage(sql),
-      buildBindMessage(params),
-      buildDescribePortalMessage(),
-      buildExecuteMessage(),
-      buildSyncMessage(),
-    ]);
-    await this.writeRaw(pipeline);
-    return this.collectQueryResults();
-  }
-
-  /**
-   * Streams a large query in bounded `batchSize`-row chunks using PostgreSQL Extended Query
-   * Portal suspension (`Execute(maxRows)` -> `PortalSuspended ('s')`), keeping peak V8 heap
-   * constant regardless of table size.
+   * Streams rows in bounded batches using `pg-cursor` (Postgres Extended Query
+   * portal suspension: `Execute(maxRows)` -> `PortalSuspended`).
    */
   async queryPortalBatches(
     sql: string,
@@ -906,270 +664,31 @@ export class PostgresWireClient {
       fields: PgFieldDesc[]
     ) => void | Promise<void>
   ): Promise<void> {
+    if (!this.pgClient) throw new Error("PostgresWireClient is not connected");
     const effectiveBatch = Math.max(1, Math.floor(batchSize));
-    const initialPipeline = concatUint8Arrays([
-      buildParseMessage(sql),
-      buildBindMessage(params),
-      buildDescribePortalMessage(),
-      buildExecuteMessage("", effectiveBatch),
-      buildFlushMessage(),
-    ]);
-    await this.writeRaw(initialPipeline);
+    const serialized = params.map(serializeParamForPg);
+    const cursor = this.pgClient.query(
+      new Cursor<Record<string, string | null>>(sql, serialized, {
+        types: RAW_TEXT_TYPES,
+      })
+    );
 
-    let currentFields: PgFieldDesc[] = [];
-    let batchRows: Array<Record<string, string | null>> = [];
-    let finishedPortal = false;
-    let pendingError: Error | null = null;
-
-    while (!finishedPortal) {
-      const frame = await this.requireFrames().nextFrame();
-
-      switch (frame.type) {
-        case "1": // ParseComplete
-        case "2": // BindComplete
-        case "3": // CloseComplete
-        case "n": // NoData
-        case "N": // NoticeResponse
-        case "S": // ParameterStatus
-          break;
-
-        case "T": {
-          const view = new DataView(
-            frame.payload.buffer,
-            frame.payload.byteOffset,
-            frame.payload.byteLength
-          );
-          const numFields = view.getInt16(0, false);
-          let pos = 2;
-          currentFields = [];
-          for (let i = 0; i < numFields; i++) {
-            let nameEnd = pos;
-            while (
-              nameEnd < frame.payload.byteLength &&
-              frame.payload[nameEnd] !== 0
-            ) {
-              nameEnd++;
-            }
-            const name = textDecoder.decode(
-              frame.payload.subarray(pos, nameEnd)
-            );
-            pos = nameEnd + 1;
-            currentFields.push({
-              name,
-              tableOid: view.getInt32(pos, false),
-              columnAttrNumber: view.getInt16(pos + 4, false),
-              typeOid: view.getInt32(pos + 6, false),
-              typeSize: view.getInt16(pos + 10, false),
-              typeMod: view.getInt32(pos + 12, false),
-              formatCode: view.getInt16(pos + 16, false),
-            });
-            pos += 18;
-          }
-          break;
+    try {
+      while (true) {
+        let rows: Array<Record<string, string | null>>;
+        try {
+          rows = await cursor.read(effectiveBatch);
+        } catch (err) {
+          throw wrapPgError(err);
         }
-
-        case "D": {
-          const view = new DataView(
-            frame.payload.buffer,
-            frame.payload.byteOffset,
-            frame.payload.byteLength
-          );
-          const numCols = view.getInt16(0, false);
-          let pos = 2;
-          const row: Record<string, string | null> = {};
-          for (let i = 0; i < numCols; i++) {
-            const len = view.getInt32(pos, false);
-            pos += 4;
-            const fieldName = currentFields[i]?.name ?? `col_${i}`;
-            if (len === -1) {
-              row[fieldName] = null;
-            } else {
-              row[fieldName] = textDecoder.decode(
-                frame.payload.subarray(pos, pos + len)
-              );
-              pos += len;
-            }
-          }
-          batchRows.push(row);
-          break;
-        }
-
-        case "s": {
-          // PortalSuspended: yield batch to caller, release array, and request next batch
-          if (batchRows.length > 0) {
-            const toDeliver = batchRows;
-            batchRows = [];
-            await onBatch(toDeliver, currentFields);
-          }
-          await this.writeRaw(
-            concatUint8Arrays([
-              buildExecuteMessage("", effectiveBatch),
-              buildFlushMessage(),
-            ])
-          );
-          break;
-        }
-
-        case "C": {
-          if (batchRows.length > 0) {
-            const toDeliver = batchRows;
-            batchRows = [];
-            await onBatch(toDeliver, currentFields);
-          }
-          finishedPortal = true;
-          break;
-        }
-
-        case "E": {
-          pendingError = new PostgresQueryError(
-            parseErrorFields(frame.payload)
-          );
-          finishedPortal = true;
-          break;
-        }
+        if (rows.length === 0) break;
+        const fields = (
+          (cursor as unknown as { _result?: { fields?: pg.FieldDef[] } })._result?.fields ?? []
+        ).map(toPgFieldDesc);
+        await onBatch(rows, fields);
       }
-    }
-
-    // Send Sync ('S') to close Extended Query cycle and await ReadyForQuery ('Z')
-    await this.writeRaw(buildSyncMessage());
-    while (true) {
-      const fq = this.requireFrames();
-      const frame = fq.tryNextFrame() ?? (await fq.nextFrame());
-      if (frame.type === "E" && !pendingError) {
-        pendingError = new PostgresQueryError(parseErrorFields(frame.payload));
-      }
-      if (frame.type === "Z") {
-        if (frame.payload.byteLength > 0) {
-          const ch = String.fromCharCode(frame.payload[0]!);
-          if (ch === "I" || ch === "T" || ch === "E") this.txStatus = ch;
-        }
-        break;
-      }
-    }
-    if (pendingError) {
-      throw pendingError;
-    }
-  }
-
-  private async collectQueryResults(): Promise<PgQueryResult[]> {
-    const results: PgQueryResult[] = [];
-    let currentFields: PgFieldDesc[] = [];
-    let currentRows: Array<Record<string, string | null>> = [];
-    let pendingError: Error | null = null;
-
-    while (true) {
-      const fq = this.requireFrames();
-      const frame = fq.tryNextFrame() ?? (await fq.nextFrame());
-
-      switch (frame.type) {
-        case "1": // ParseComplete
-        case "2": // BindComplete
-        case "3": // CloseComplete
-        case "n": // NoData
-        case "N": // NoticeResponse
-        case "S": // ParameterStatus
-          break;
-
-        case "T": {
-          const view = new DataView(
-            frame.payload.buffer,
-            frame.payload.byteOffset,
-            frame.payload.byteLength
-          );
-          const numFields = view.getInt16(0, false);
-          let pos = 2;
-          currentFields = [];
-          currentRows = [];
-          for (let i = 0; i < numFields; i++) {
-            let nameEnd = pos;
-            while (
-              nameEnd < frame.payload.byteLength &&
-              frame.payload[nameEnd] !== 0
-            ) {
-              nameEnd++;
-            }
-            const name = textDecoder.decode(frame.payload.subarray(pos, nameEnd));
-            pos = nameEnd + 1;
-            const tableOid = view.getInt32(pos, false);
-            const columnAttrNumber = view.getInt16(pos + 4, false);
-            const typeOid = view.getInt32(pos + 6, false);
-            const typeSize = view.getInt16(pos + 10, false);
-            const typeMod = view.getInt32(pos + 12, false);
-            const formatCode = view.getInt16(pos + 16, false);
-            pos += 18;
-            currentFields.push({
-              name,
-              tableOid,
-              columnAttrNumber,
-              typeOid,
-              typeSize,
-              typeMod,
-              formatCode,
-            });
-          }
-          break;
-        }
-
-        case "D": {
-          const view = new DataView(
-            frame.payload.buffer,
-            frame.payload.byteOffset,
-            frame.payload.byteLength
-          );
-          const numCols = view.getInt16(0, false);
-          let pos = 2;
-          const row: Record<string, string | null> = {};
-          for (let i = 0; i < numCols; i++) {
-            const len = view.getInt32(pos, false);
-            pos += 4;
-            const fieldName = currentFields[i]?.name ?? `col_${i}`;
-            if (len === -1) {
-              row[fieldName] = null;
-            } else {
-              row[fieldName] = textDecoder.decode(
-                frame.payload.subarray(pos, pos + len)
-              );
-              pos += len;
-            }
-          }
-          currentRows.push(row);
-          break;
-        }
-
-        case "C": {
-          const tag = textDecoder.decode(
-            frame.payload.subarray(0, frame.payload.byteLength - 1)
-          );
-          results.push({
-            fields: currentFields,
-            rows: currentRows,
-            commandTag: tag,
-          });
-          currentFields = [];
-          currentRows = [];
-          break;
-        }
-
-        case "I": {
-          results.push({ fields: [], rows: [], commandTag: "" });
-          break;
-        }
-
-        case "E": {
-          const errFields = parseErrorFields(frame.payload);
-          pendingError = new PostgresQueryError(errFields);
-          break;
-        }
-
-        case "Z": {
-          if (frame.payload.byteLength > 0) {
-            const ch = String.fromCharCode(frame.payload[0]!);
-            if (ch === "I" || ch === "T" || ch === "E") this.txStatus = ch;
-          }
-          if (pendingError) throw pendingError;
-          return results;
-        }
-      }
+    } finally {
+      await cursor.close().catch(() => {});
     }
   }
 
@@ -1198,7 +717,6 @@ export class PostgresWireClient {
     startLsn?: bigint;
     createSlotIfMissing?: boolean;
     statusIntervalMs?: number;
-    /** After `signal` aborts, how long to wait for Postgres to end the stream before closing the socket. */
     stopTimeoutMs?: number;
     signal?: AbortSignal;
     seedRelations?: RelationInfo[];
@@ -1210,9 +728,6 @@ export class PostgresWireClient {
     await this.applyDisplaySettings();
 
     const quotedSlot = `"${options.slotName.replace(/"/g, '""')}"`;
-    // pgoutput parses `publication_names` as a comma-separated list of SQL identifiers
-    // (folding unquoted names to lower case and splitting on commas), so quote as an
-    // identifier first, then as a string literal.
     const quotedPub = quoteLiteral(quoteIdent(options.publicationName));
 
     if (options.createSlotIfMissing) {
@@ -1233,15 +748,35 @@ export class PostgresWireClient {
       }
     }
 
+    // Take over the authenticated socket for CopyBoth (`'W'`/`'d'`/`'c'`), since
+    // `pg-protocol` does not handle `CopyBothResponse` (0x57).
+    const socket = this.getUnderlyingStream();
+    if (!socket || socket.destroyed) {
+      throw new Error("PostgreSQL socket is not open");
+    }
+    socket.removeAllListeners("data");
+    this.copyBothSocket = socket;
+    const frames = new CopyBothFrameQueue(socket);
+
+    const writeRaw = (bytes: Uint8Array): Promise<void> => {
+      if (!this.copyBothSocket || this.copyBothSocket.destroyed) {
+        return Promise.reject(new Error("PostgreSQL socket is not open"));
+      }
+      return new Promise((resolve, reject) => {
+        this.copyBothSocket!.write(bytes, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    };
+
     const startLsnStr = formatLsn(options.startLsn ?? 0n);
     const startSql = `START_REPLICATION SLOT ${quotedSlot} LOGICAL ${startLsnStr} (proto_version '1', publication_names ${quotedPub})\0`;
-    await this.writeRaw(buildFrontendMessage("Q", textEncoder.encode(startSql)));
+    await writeRaw(buildFrontendMessage("Q", textEncoder.encode(startSql)));
 
     while (true) {
-      const frame = await this.requireFrames().nextFrame();
-      if (frame.type === "W") {
-        break;
-      }
+      const frame = await frames.nextFrame();
+      if (frame.type === "W") break;
       if (frame.type === "E") {
         const errFields = parseErrorFields(frame.payload);
         throw new Error(
@@ -1266,8 +801,8 @@ export class PostgresWireClient {
     let lastAppliedLsn = options.startLsn ?? 0n;
 
     const sendStandbyStatusUpdate = async (replyRequested = false) => {
-      if (!this.socket || this.socket.destroyed) return;
-      const statusBuf = new Uint8Array(1 + 8 + 8 + 8 + 8 + 1);
+      if (!this.copyBothSocket || this.copyBothSocket.destroyed) return;
+      const statusBuf = new Uint8Array(34);
       const view = new DataView(statusBuf.buffer);
       statusBuf[0] = "r".charCodeAt(0);
       view.setBigUint64(1, lastReceivedLsn, false);
@@ -1275,7 +810,7 @@ export class PostgresWireClient {
       view.setBigUint64(17, lastAppliedLsn, false);
       view.setBigInt64(25, unixMsToPgTimestampUs(), false);
       statusBuf[33] = replyRequested ? 1 : 0;
-      await this.writeRaw(buildFrontendMessage("d", statusBuf));
+      await writeRaw(buildFrontendMessage("d", statusBuf));
     };
 
     const intervalMs = options.statusIntervalMs ?? 10_000;
@@ -1286,9 +821,6 @@ export class PostgresWireClient {
       statusTimer.unref();
     }
 
-    // Graceful stop: when `signal` aborts, finish the transaction being applied, report
-    // the final applied LSN to Postgres, then send CopyDone so the walsender ends the
-    // stream and releases the replication slot right away for the next instance.
     let copyDoneSent = false;
     let applying = false;
     let forceCloseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1308,7 +840,7 @@ export class PostgresWireClient {
       armForceClose(stopMs);
       try {
         await sendStandbyStatusUpdate(false);
-        await this.writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
+        await writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
       } catch {
         void this.close();
       }
@@ -1317,8 +849,6 @@ export class PostgresWireClient {
       if (!applying) {
         void beginStop();
       } else {
-        // Give the in-flight WAL transaction apply (including subquery move-ins) time to
-        // complete, while ensuring a wedged TCP socket cannot stall shutdown indefinitely.
         armForceClose(stopMs * 2);
       }
     };
@@ -1329,7 +859,7 @@ export class PostgresWireClient {
         await beginStop();
       }
       while (true) {
-        const frame = await this.requireFrames().nextFrame();
+        const frame = await frames.nextFrame();
 
         if (frame.type === "d") {
           const subType = String.fromCharCode(frame.payload[0]!);
@@ -1381,10 +911,9 @@ export class PostgresWireClient {
           }
         } else if (frame.type === "c") {
           if (copyDoneSent) {
-            // Postgres confirmed our CopyDone. Report anything applied after it was sent.
             await sendStandbyStatusUpdate(false).catch(() => {});
           } else {
-            await this.writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
+            await writeRaw(buildFrontendMessage("c", new Uint8Array(0)));
           }
           break;
         } else if (frame.type === "E") {
@@ -1402,35 +931,41 @@ export class PostgresWireClient {
   }
 
   async close(): Promise<void> {
-    const sock = this.socket;
-    this.socket = null;
-    if (!sock || sock.destroyed) return;
+    if (this.copyBothSocket) {
+      const sock = this.copyBothSocket;
+      this.copyBothSocket = null;
+      this.pgClient = null;
+      if (!sock.destroyed) {
+        try {
+          sock.write(buildFrontendMessage("X", new Uint8Array(0)));
+        } catch {
+          // Ignore write error during teardown
+        }
+        sock.destroy();
+      }
+      return;
+    }
+
+    const client = this.pgClient;
+    this.pgClient = null;
+    if (!client || !this.ownedClient) return;
     try {
-      sock.write(buildFrontendMessage("X", new Uint8Array(0)));
+      if (this.config.streamFactory) {
+        const sock = (client as unknown as PgClientInternals).connection?.stream;
+        if (sock && !sock.destroyed) {
+          try {
+            sock.write(buildFrontendMessage("X", new Uint8Array(0)));
+          } catch {
+            // Ignore write error during teardown
+          }
+          sock.destroy();
+        }
+        return;
+      }
+      await (client as pg.Client).end();
     } catch {
-      // Ignore write error during teardown
+      // Ignore errors during teardown
     }
-    sock.destroy();
-  }
-
-  private requireFrames(): SocketFrameQueue {
-    if (!this.frames) {
-      throw new Error("PostgresWireClient is not connected");
-    }
-    return this.frames;
-  }
-
-  private writeRaw(bytes: Uint8Array): Promise<void> {
-    const sock = this.socket;
-    if (!sock || sock.destroyed) {
-      return Promise.reject(new Error("PostgreSQL socket is not open"));
-    }
-    return new Promise((resolve, reject) => {
-      sock.write(bytes, (err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
   }
 }
 
@@ -1454,11 +989,7 @@ function isSqlIdentStart(ch: string): boolean {
 
 function isSqlIdentCont(ch: string): boolean {
   const code = ch.charCodeAt(0);
-  return (
-    isSqlIdentStart(ch) ||
-    (code >= 48 && code <= 57) ||
-    code === 36 // $
-  );
+  return isSqlIdentStart(ch) || (code >= 48 && code <= 57) || code === 36;
 }
 
 /**
@@ -1478,7 +1009,6 @@ export function rewriteSqlPlaceholders(
   while (i < len) {
     const ch = sql[i]!;
 
-    // Escape-string literal (`E'...'` or `e'...'` with `\` and `''` escapes)
     if (
       (ch === "e" || ch === "E") &&
       sql[i + 1] === "'" &&
@@ -1511,7 +1041,6 @@ export function rewriteSqlPlaceholders(
       continue;
     }
 
-    // Standard single-quoted string literal (`'...'` with `''` escape)
     if (ch === "'") {
       out += ch;
       i++;
@@ -1531,7 +1060,6 @@ export function rewriteSqlPlaceholders(
       continue;
     }
 
-    // Double-quoted identifier (`"..."` with `""` escape)
     if (ch === '"') {
       out += ch;
       i++;
@@ -1551,7 +1079,6 @@ export function rewriteSqlPlaceholders(
       continue;
     }
 
-    // Single-line comment (`-- ...` terminated by `\n` or `\r`, matching PostgreSQL `scan.l`)
     if (ch === "-" && sql[i + 1] === "-") {
       const start = i;
       i += 2;
@@ -1560,7 +1087,6 @@ export function rewriteSqlPlaceholders(
       continue;
     }
 
-    // Block comment (`/* ... */`, supporting PostgreSQL nested block comments)
     if (ch === "/" && sql[i + 1] === "*") {
       const start = i;
       i += 2;
@@ -1580,18 +1106,13 @@ export function rewriteSqlPlaceholders(
       continue;
     }
 
-    // Dollar-quoted string (`$$...$$` or `$tag$...$tag$`; tag cannot start with a digit)
     if (ch === "$") {
       const next = sql[i + 1];
       if (next === "$" || (next !== undefined && isSqlIdentStart(next))) {
         let tagEnd = i + 1;
         if (next !== "$") {
           tagEnd++;
-          while (
-            tagEnd < len &&
-            sql[tagEnd] !== "$" &&
-            isSqlIdentCont(sql[tagEnd]!)
-          ) {
+          while (tagEnd < len && sql[tagEnd] !== "$" && isSqlIdentCont(sql[tagEnd]!)) {
             tagEnd++;
           }
         }
@@ -1608,7 +1129,6 @@ export function rewriteSqlPlaceholders(
         }
       }
 
-      // Positional parameter `$1`, `$2`, ...
       if (next !== undefined && next >= "0" && next <= "9") {
         let j = i + 1;
         while (j < len && sql[j]! >= "0" && sql[j]! <= "9") j++;
@@ -1620,7 +1140,6 @@ export function rewriteSqlPlaceholders(
       }
     }
 
-    // Unquoted identifier (may contain `$` in continuation characters, e.g. `col$2` or `date'...'`)
     if (isSqlIdentStart(ch)) {
       const start = i;
       i++;
@@ -1685,19 +1204,16 @@ export function shiftSqlPlaceholders(sql: string, offset: number): string {
 }
 
 /**
- * SnapshotProvider backed by a PostgreSQL TCP wire connection.
- * Runs consistent `REPEATABLE READ` queries and introspects catalog metadata.
+ * SnapshotProvider backed by `pg.Pool` (or per-call `PostgresWireClient` when a mock
+ * `streamFactory` is provided). Runs consistent `REPEATABLE READ` queries and introspects
+ * catalog metadata.
  */
 export class PostgresSnapshotProvider implements SnapshotProvider {
   private readonly databaseUrl: string;
   private readonly streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   private readonly maxConnections: number;
-  private readonly idleClients: PostgresWireClient[] = [];
-  private readonly poolWaiters: Array<{
-    resolve: (c: PostgresWireClient) => void;
-    reject: (err: Error) => void;
-  }> = [];
-  private activeConnections = 0;
+  private pool: pg.Pool | null = null;
+  private readonly configuredClients = new WeakSet<pg.PoolClient>();
   private closed = false;
 
   constructor(
@@ -1708,6 +1224,25 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     this.databaseUrl = databaseUrl;
     this.streamFactory = streamFactory;
     this.maxConnections = Math.max(1, maxConnections);
+  }
+
+  private getOrCreatePool(): pg.Pool {
+    if (this.pool) return this.pool;
+    const cfg = parsePostgresUrl(this.databaseUrl);
+    const pool = new pg.Pool({
+      host: cfg.host,
+      port: cfg.port,
+      user: cfg.user,
+      password: cfg.password ?? "",
+      database: cfg.database,
+      ssl: buildPgSslOption(cfg),
+      max: this.maxConnections,
+      allowExitOnIdle: true,
+      types: RAW_TEXT_TYPES,
+    });
+    pool.on("error", () => {});
+    this.pool = pool;
+    return pool;
   }
 
   private async withClient<T>(
@@ -1728,106 +1263,52 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
     }
 
-    const client = await this.acquirePooledClient();
+    const pool = this.getOrCreatePool();
+    const poolClient = await pool.connect();
+    const wrapped = PostgresWireClient.fromPoolClient(poolClient);
+    let releaseErr: Error | undefined;
     try {
-      return await fn(client);
+      if (!this.configuredClients.has(poolClient)) {
+        await wrapped.applyDisplaySettings();
+        this.configuredClients.add(poolClient);
+      }
+      return await fn(wrapped);
+    } catch (err) {
+      if (wrapped.txStatus !== "I") {
+        try {
+          await wrapped.query("ROLLBACK");
+        } catch (rbErr) {
+          releaseErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+        }
+      }
+      throw err;
     } finally {
-      await this.releasePooledClient(client);
-    }
-  }
-
-  private async acquirePooledClient(): Promise<PostgresWireClient> {
-    while (this.idleClients.length > 0) {
-      const idle = this.idleClients.pop()!;
-      if (idle.isConnected) {
-        idle.ref();
-        this.activeConnections++;
-        return idle;
+      if (!releaseErr && wrapped.txStatus !== "I") {
+        try {
+          await wrapped.query("ROLLBACK");
+        } catch (rbErr) {
+          releaseErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+        }
       }
+      poolClient.release(releaseErr);
     }
-
-    if (this.activeConnections < this.maxConnections) {
-      this.activeConnections++;
-      try {
-        const client = PostgresWireClient.fromUrl(this.databaseUrl, false);
-        await client.connect();
-        await client.applyDisplaySettings();
-        return client;
-      } catch (err) {
-        this.activeConnections--;
-        this.pumpWaiters();
-        throw err;
-      }
-    }
-
-    return new Promise<PostgresWireClient>((resolve, reject) => {
-      this.poolWaiters.push({ resolve, reject });
-    });
-  }
-
-  private async releasePooledClient(client: PostgresWireClient): Promise<void> {
-    if (this.closed || !client.isConnected) {
-      this.activeConnections = Math.max(0, this.activeConnections - 1);
-      await client.close().catch(() => {});
-      this.pumpWaiters();
-      return;
-    }
-
-    if (client.txStatus !== "I") {
-      try {
-        await client.query("ROLLBACK");
-      } catch {
-        this.activeConnections = Math.max(0, this.activeConnections - 1);
-        await client.close().catch(() => {});
-        this.pumpWaiters();
-        return;
-      }
-    }
-
-    if (this.poolWaiters.length > 0) {
-      const next = this.poolWaiters.shift()!;
-      next.resolve(client);
-      return;
-    }
-
-    this.activeConnections = Math.max(0, this.activeConnections - 1);
-    client.unref();
-    this.idleClients.push(client);
-  }
-
-  private pumpWaiters(): void {
-    if (
-      this.poolWaiters.length === 0 ||
-      this.activeConnections >= this.maxConnections ||
-      this.closed
-    ) {
-      return;
-    }
-    const waiter = this.poolWaiters.shift()!;
-    this.acquirePooledClient().then(waiter.resolve, waiter.reject);
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    const toClose = this.idleClients.splice(0);
-    for (const w of this.poolWaiters.splice(0)) {
-      w.reject(new Error("PostgresSnapshotProvider closed"));
+    const pool = this.pool;
+    this.pool = null;
+    if (pool) {
+      await pool.end().catch(() => {});
     }
-    await Promise.allSettled(toClose.map((c) => c.close()));
   }
 
   async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
     if (this.streamFactory) {
       return this.withClient(async (client) => {
-        const relation = await this.fetchRelationMetadata(
-          client,
-          def.schema,
-          def.table
-        );
+        const relation = await this.fetchRelationMetadata(client, def.schema, def.table);
         if (!relation) {
-          throw new Error(
-            `Relation "${def.schema}"."${def.table}" does not exist`
-          );
+          throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
         }
 
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
@@ -1885,13 +1366,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         knownRelation ??
         (await this.fetchRelationMetadata(client, def.schema, def.table));
       if (!relation) {
-        throw new Error(
-          `Relation "${def.schema}"."${def.table}" does not exist`
-        );
+        throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
 
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-
       const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
       const meta = { relation, lsn, pgSnapshot };
 
@@ -1931,7 +1409,6 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
 
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-
       const { lsn, pgSnapshot } = await this.captureSnapshotContext(client);
 
       const baseParams = def.where
@@ -1941,9 +1418,6 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         ? buildOrderedParamList(subset.params, subset.where)
         : [];
 
-      // Each client-written fragment is followed by a newline: a fragment may end
-      // with a `--` comment, which would otherwise comment out what comes next
-      // (the closing parenthesis, or LIMIT / OFFSET).
       const whereParts: string[] = [];
       if (def.where) {
         whereParts.push(`(${def.where}\n)`);
@@ -2163,8 +1637,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         const baseNamespace = Number(
           (isArray ? r.elem_typnamespace : r.typnamespace) ?? "11"
         );
-        const baseTyptype =
-          (isArray ? r.elem_typtype : r.typtype) ?? "b";
+        const baseTyptype = (isArray ? r.elem_typtype : r.typtype) ?? "b";
         isBuiltinType = baseNamespace === 11 && baseTyptype === "b";
         const attDims = Number(r.dims ?? "0");
         dims = isArray ? Math.max(1, attDims) : 0;
@@ -2201,7 +1674,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
             col.enumLabels = labels as string[];
           }
         } catch {
-          // Not an enum as far as the evaluator is concerned.
+          // Not an enum
         }
       }
       if (isKey) {
@@ -2213,7 +1686,6 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       return col;
     });
 
-    // Introspect partition parent / children if any
     let parent: { schema: string; table: string; oid?: number } | undefined;
     let children: Array<{ schema: string; table: string; oid?: number }> | undefined;
 
@@ -2291,12 +1763,6 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     };
   }
 
-  /**
-   * `$1::type::text` for each request, on a pooled connection (which has the same display
-   * settings as the replication connection). The parameter is sent untyped, so Postgres reads
-   * it with the target type's input function, exactly as it reads a quoted literal or a shape
-   * parameter compared with a column of that type.
-   */
   async canonicalizeValues(
     requests: readonly PgCanonicalizeRequest[]
   ): Promise<PgCanonicalizeResult[]> {
@@ -2316,8 +1782,6 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
           results.push({ ok: true, text: row.canonical ?? null });
         } catch (err) {
           const code = (err as { code?: string }).code;
-          // Class 22 is a data exception (bad date, bad uuid, out of range); 42 covers a cast
-          // that doesn't exist. Anything else is a failure of the connection, not the value.
           if (typeof code === "string" && (code.startsWith("22") || code.startsWith("42"))) {
             const message = (err as Error).message.replace(/^Postgres query error \([^)]*\): /, "");
             results.push({ ok: false, error: message });
@@ -2332,7 +1796,6 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
   private defaultCollationCache?: Promise<PgCollationInfo | undefined>;
 
-  /** The database's default collation (what `COLLATE "default"` and text literals use). */
   private fetchDefaultCollation(
     client: PostgresWireClient
   ): Promise<PgCollationInfo | undefined> {
@@ -2352,10 +1815,6 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   }
 }
 
-/**
- * Builds the evaluator's view of a collation from a `pg_database` / `pg_collation` row
- * (as JSON, so the columns that differ between Postgres versions are all optional).
- */
 function describeCollation(
   provider: string | undefined,
   collate: string | undefined,
@@ -2366,8 +1825,6 @@ function describeCollation(
 ): PgCollationInfo {
   const isCLocale = (l: string | undefined) => l === "C" || l === "POSIX";
   if (provider === "b") {
-    // PG17+ builtin provider: "C" (byte order, ASCII case) or "C.UTF-8" / "PG_UNICODE_FAST"
-    // (code point order, Unicode case mapping).
     return { name, byteOrder: true, asciiCase: isCLocale(locale), deterministic };
   }
   if (provider === "i") {
