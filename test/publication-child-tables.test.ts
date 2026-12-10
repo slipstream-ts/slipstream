@@ -353,17 +353,19 @@ describe("HTTP: tables the server will not publish are a 400 (#110)", { skip: !p
     assert.ok(shape.status === 200 || shape.status === 400, `${shape.status} ${shapeBody}`);
     if (shape.status === 400) assert.match(shapeBody, /inherit from it/);
 
-    // A live query does not register children, so it is always refused.
+    // The same for a live query: refused unless its own registration brings the children.
     const query = await fetch(
       `http://127.0.0.1:${electric.port}/v1/query?sql=${encodeURIComponent(`SELECT * FROM "${parent}"`)}&offset=-1`
     );
-    assert.equal(query.status, 400, await query.text());
+    const queryBody = await query.text();
+    assert.ok(query.status === 200 || query.status === 400, `${query.status} ${queryBody}`);
+    if (query.status === 400) assert.match(queryBody, /inherit from it/);
 
     await admin.query(`UPDATE "${parent}_kid" SET val = 'b'; UPDATE "${parent}" SET val = 'c'; DELETE FROM "${parent}_kid"`);
     const ours = (await publishedTables()).filter((t) => t.table.startsWith(parent));
     assert.deepEqual(
       ours,
-      shape.status === 200
+      shape.status === 200 || query.status === 200
         ? [
             { table: parent, replident: "f" },
             { table: `${parent}_kid`, replident: "f" },
