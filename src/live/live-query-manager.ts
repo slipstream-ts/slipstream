@@ -30,6 +30,7 @@ import type {
   EvictionCandidate,
   ResourceGuardQueryTarget,
 } from "../engine/resource-guard.ts";
+import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import type {
   CompactionOptions,
   CompactionStats,
@@ -1081,11 +1082,23 @@ export class LiveQueryManager implements ResourceGuardQueryTarget {
     if (options.ivmStore) {
       this.ivmStore = options.ivmStore;
       this.ownsIvmStore = false;
-    } else {
-      const resolvedPath =
-        options.ivmSqlitePath ?? detectCompanionIvmSqlitePath(options.store);
-      this.ivmStore = new SqliteIvmStateStore(resolvedPath);
+    } else if (options.ivmSqlitePath) {
+      this.ivmStore = new SqliteIvmStateStore(options.ivmSqlitePath);
       this.ownsIvmStore = true;
+    } else {
+      const maybeShared = (
+        options.store as unknown as {
+          getSharedSqliteHandle?: () => SharedSqliteDatabase;
+        }
+      ).getSharedSqliteHandle?.();
+      if (maybeShared) {
+        this.ivmStore = new SqliteIvmStateStore(maybeShared);
+        this.ownsIvmStore = true;
+      } else {
+        const resolvedPath = detectCompanionIvmSqlitePath(options.store);
+        this.ivmStore = new SqliteIvmStateStore(resolvedPath);
+        this.ownsIvmStore = true;
+      }
     }
     this.rehydrateMode =
       options.rehydrateMode ??

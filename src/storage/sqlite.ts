@@ -151,7 +151,15 @@ export interface SqliteStoreOptions {
   lockTimeoutMs?: number;
 }
 
+export interface SharedSqliteDatabase {
+  readonly db: DatabaseSync;
+  readonly filename: string;
+  withWriteTx<T>(fn: () => T): T;
+  isInWriteTx(): boolean;
+}
+
 export class SqliteShapeLogStore implements ShapeLogStore {
+  public readonly filename: string;
   private readonly db: DatabaseSync;
   private readonly stmts: PreparedStmts;
   private readonly metaCache = new Map<string, StoredShapeMeta>();
@@ -162,6 +170,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private writeTxDepth = 0;
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
+    this.filename = filename;
     this.db = new DatabaseSync(filename);
     const adaptiveLimits =
       options.cacheSizeMb === undefined || options.mmapSizeMb === undefined
@@ -1359,6 +1368,20 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.checkpointsCache.delete(handle);
     this.entryCounts.delete(handle);
     this.currentChunkBytes.delete(handle);
+  }
+
+  /**
+   * Exposes this store's underlying `DatabaseSync` and re-entrant transaction runner so
+   * `SqliteIvmStateStore` can store `ivm_*` tables in the exact same SQLite file & WAL
+   * (1 page cache, 1 mmap window, 1 exclusive lock, and atomic cross-table commits).
+   */
+  getSharedSqliteHandle(): SharedSqliteDatabase {
+    return {
+      db: this.db,
+      filename: this.filename,
+      withWriteTx: <T>(fn: () => T) => this.transaction(fn),
+      isInWriteTx: () => this.writeTxDepth > 0,
+    };
   }
 
   /**
