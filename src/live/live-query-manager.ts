@@ -34,6 +34,7 @@ import type {
 } from "../storage/interface.ts";
 import type {
   CommittedTransaction,
+  PgCollationInfo,
   PgSnapshot,
   QualifiedTable,
   RelationInfo,
@@ -1937,6 +1938,22 @@ export class LiveQueryManager {
     }
   }
 
+  /**
+   * The database's default collation, which case mapping and text order follow in a query that
+   * reads no table. Taken from any table already seen, else asked of Postgres (not cached on
+   * failure).
+   */
+  private async databaseDefaultCollation(): Promise<PgCollationInfo | undefined> {
+    for (const rel of this.knownRelations.values()) {
+      if (rel.defaultCollation) return rel.defaultCollation;
+    }
+    try {
+      return await this.snapshotProvider.getDatabaseDefaultCollation?.();
+    } catch {
+      return undefined;
+    }
+  }
+
   private recordKnownRelation(rel: RelationInfo): void {
     this.knownRelations.set(rel.oid, rel);
     this.knownRelationsByName.set(`${rel.schema}.${rel.table}`, rel);
@@ -2331,6 +2348,8 @@ export class LiveQueryManager {
       autoCompactThreshold: this.autoCompactThreshold,
       autoCompactKeepTail: this.autoCompactKeepTail,
       maxQueryWorkBudget: this.maxQueryWorkBudget,
+      databaseDefaultCollation:
+        parsed.baseTables.length === 0 ? await this.databaseDefaultCollation() : undefined,
     });
 
     const walBuf = this.createInFlightWalBuffer(
@@ -3795,6 +3814,8 @@ export class LiveQueryManager {
             autoCompactThreshold: this.autoCompactThreshold,
             autoCompactKeepTail: this.autoCompactKeepTail,
             maxQueryWorkBudget: this.maxQueryWorkBudget,
+            databaseDefaultCollation:
+              parsed.baseTables.length === 0 ? await this.databaseDefaultCollation() : undefined,
           });
 
           if (
@@ -3845,6 +3866,8 @@ export class LiveQueryManager {
           autoCompactThreshold: this.autoCompactThreshold,
           autoCompactKeepTail: this.autoCompactKeepTail,
           maxQueryWorkBudget: this.maxQueryWorkBudget,
+          databaseDefaultCollation:
+            parsed.baseTables.length === 0 ? await this.databaseDefaultCollation() : undefined,
         });
 
         const walBuf = this.createInFlightWalBuffer(

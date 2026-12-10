@@ -114,6 +114,8 @@ function unwrapSelectStmt(node: Node | undefined): SelectStmt | undefined {
 
 export interface TableSchemaCatalog {
   getRelation(schema: string, table: string): RelationInfo | undefined;
+  /** The database's default collation when no table carries it (a query that reads no table). */
+  readonly databaseDefaultCollation?: PgCollationInfo;
 }
 
 export interface CompiledColumnMeta {
@@ -635,6 +637,9 @@ export function compileLiveSqlCircuit(options: {
       break;
     }
   }
+  if (!textOrder?.databaseDefault && options.catalog.databaseDefaultCollation) {
+    textOrder = { databaseDefault: options.catalog.databaseDefaultCollation };
+  }
 
   const unitInput = graph.newInput<KeyValue<string, TupleValues>>();
   let saltCounter = 0;
@@ -839,7 +844,7 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
-    planSignature: `v6:${planRecorder.tokens.join(";")}`,
+    planSignature: `v7:${planRecorder.tokens.join(";")}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,

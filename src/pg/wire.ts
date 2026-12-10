@@ -2333,6 +2333,10 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
 
   private defaultCollationCache?: Promise<PgCollationInfo | undefined>;
 
+  async getDatabaseDefaultCollation(): Promise<PgCollationInfo | undefined> {
+    return this.defaultCollationCache ?? this.withClient((client) => this.fetchDefaultCollation(client));
+  }
+
   /** The database's default collation (what `COLLATE "default"` and text literals use). */
   private fetchDefaultCollation(
     client: PostgresWireClient

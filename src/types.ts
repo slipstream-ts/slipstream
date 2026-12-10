@@ -377,6 +377,8 @@ export interface SnapshotProvider {
   ): Promise<SubsetSnapshotResult>;
   getRelationInfo?(schema: string, table: string): Promise<RelationInfo | null>;
   getRelationInfoByOid?(oid: number): Promise<RelationInfo | null>;
+  /** The database's default collation, for queries that read no table. */
+  getDatabaseDefaultCollation?(): Promise<PgCollationInfo | undefined>;
   /**
    * Converts each value to the text Postgres prints for it in the given type
    * (`$1::type::text`), with the session settings snapshots and replication use. A value

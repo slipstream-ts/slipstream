@@ -8,8 +8,20 @@
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { PostgresWireClient, startElectricServer, type RunningElectricServer } from "../src/index.ts";
+import {
+  LiveQueryManager,
+  PostgresWireClient,
+  SqliteShapeLogStore,
+  startElectricServer,
+  type RelationInfo,
+  type RowData,
+  type RunningElectricServer,
+  type SnapshotProvider,
+} from "../src/index.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -49,6 +61,8 @@ const CASE_MAPPING = [
   filter("lower(s) = 'σίσυφοσ'"),
   filter("s ILIKE 'İSTANBUL'"),
   filter("s LIKE '_ emoji'"),
+  // No table: the database default still decides.
+  "SELECT upper('straße') AS v, lower('ΣΑΣ') AS w, upper('ﬁ') AS x",
 ];
 const INITCAP = [value("initcap(s)"), value("initcap(c)"), value(`initcap(s COLLATE "C")`)];
 
@@ -233,3 +247,80 @@ for (const [title, suite] of Object.entries(SUITES)) {
     });
   });
 }
+
+describe("live queries kept on disk from before the case-mapping change", () => {
+  const rel: RelationInfo = {
+    oid: 9701,
+    schema: "public",
+    table: "words",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "s", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    ],
+    defaultCollation: { name: "C.UTF-8", byteOrder: true, asciiCase: false, caseRules: "simple", deterministic: true },
+  };
+  const rows: RowData[] = [
+    { id: 1, s: "straße" },
+    { id: 2, s: "STRASSE" },
+  ];
+
+  for (const [mode, sql] of [
+    ["stateless", "SELECT id, s FROM words WHERE upper(s) = 'STRASSE'"],
+    ["dbsp", "SELECT count(*) AS n FROM words WHERE upper(s) = 'STRASSE'"],
+  ] as const) {
+    it(`rebuilds a ${mode} query's rows from a snapshot once, keeping its handle`, async () => {
+      const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-case-upgrade-")), "shapes.db");
+      let snapshots = 0;
+      const snapshotProvider: SnapshotProvider = {
+        async getRelationInfo(_schema, table) {
+          return table === "words" ? rel : null;
+        },
+        async queryTableSnapshot() {
+          snapshots++;
+          return { relation: rel, lsn: 20n, rows };
+        },
+      };
+
+      let handle = "";
+      const store1 = new SqliteShapeLogStore(dbPath);
+      const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+      try {
+        const { instance } = await manager1.getOrCreateQuery({ sql });
+        handle = instance.handle;
+        const ivm = manager1.getIvmStore();
+        const persisted = ivm.getQueryState(handle)!;
+        assert.equal(persisted.executionMode, mode);
+        // State as the previous release stored it: a stateless query had no plan signature, a
+        // circuit had the v6 one.
+        ivm.saveQueryState({
+          handle: persisted.handle,
+          queryKey: persisted.queryKey,
+          executionMode: persisted.executionMode,
+          lastAppliedLsn: persisted.lastAppliedLsn,
+          fences: persisted.fences,
+          ...(mode === "dbsp" ? { planSignature: persisted.planSignature!.replace(/^v\d+:/, "v6:") } : {}),
+        });
+      } finally {
+        manager1.close();
+        store1.close();
+      }
+
+      const restart = async (): Promise<number> => {
+        const before = snapshots;
+        const store = new SqliteShapeLogStore(dbPath);
+        const manager = new LiveQueryManager({ store, snapshotProvider });
+        try {
+          await manager.ensureRehydrated();
+          assert.ok(manager.getByHandle(handle), "the query keeps its handle");
+        } finally {
+          manager.close();
+          store.close();
+        }
+        return snapshots - before;
+      };
+      assert.equal(await restart(), 1, "state from before the change is rebuilt from a snapshot");
+      assert.equal(await restart(), 0, "current state is reattached without a snapshot");
+    });
+  }
+});

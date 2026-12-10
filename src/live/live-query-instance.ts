@@ -42,6 +42,7 @@ import {
   type ChangeMessage,
   type CommittedTransaction,
   type ControlMessage,
+  type PgCollationInfo,
   type PgSnapshot,
   type QualifiedTable,
   type RelationInfo,
@@ -186,6 +187,11 @@ const statelessJsonWireDecoder = new MessageParser({
   bool: (v) => v,
 });
 const STREAM_FLUSH_BATCH_SIZE = 2000;
+/**
+ * Stored with a stateless query's state. Bump it when evaluation changes which rows a query
+ * keeps (as the circuit's `v<N>:` plan signature is bumped): state from before is rebuilt.
+ */
+const STATELESS_PLAN_SIGNATURE = "stateless-v2";
 export const REWRITE_STAGING_PREFIX = "__lq_rewrite__:";
 export const REWRITE_COMMIT_PREFIX = "__lq_commit__:";
 
@@ -383,6 +389,8 @@ export class LiveQueryInstance {
   public readonly baseTables: readonly QualifiedTable[];
   public readonly chunkBytesThreshold?: number;
   public readonly maxQueryWorkBudget?: number;
+  /** The database's default collation, for a query that reads no table. */
+  private readonly databaseDefaultCollation?: PgCollationInfo;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private nextAutoCompactAt = 0;
@@ -439,6 +447,7 @@ export class LiveQueryInstance {
     autoCompactThreshold?: number;
     autoCompactKeepTail?: number;
     maxQueryWorkBudget?: number;
+    databaseDefaultCollation?: PgCollationInfo;
   }) {
     this.handle = options.handle;
     this.queryKey = options.queryKey;
@@ -466,6 +475,7 @@ export class LiveQueryInstance {
     );
     this.nextAutoCompactAt = this.autoCompactThreshold;
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
+    this.databaseDefaultCollation = options.databaseDefaultCollation;
   }
 
   public isInitialized(): boolean {
@@ -1285,6 +1295,8 @@ export class LiveQueryInstance {
     const parsed = this.ensureParsedSelect();
 
     if (persisted.executionMode === "stateless") {
+      // Rows kept by an older evaluator may no longer match: rebuild them from a snapshot.
+      if (persisted.planSignature !== STATELESS_PLAN_SIGNATURE) return false;
       const linearPlan = tryCompileStatelessLinearQuery({
         parsed,
         params: this.params,
@@ -2134,6 +2146,9 @@ export class LiveQueryInstance {
       getRelation(schema: string, table: string): RelationInfo | undefined {
         return relMap.get(`${schema}.${table}`);
       },
+      ...(this.databaseDefaultCollation
+        ? { databaseDefaultCollation: this.databaseDefaultCollation }
+        : {}),
     };
   }
 
@@ -2153,7 +2168,11 @@ export class LiveQueryInstance {
       executionMode: this.executionMode,
       lastAppliedLsn: lsn,
       fences,
-      ...(this.circuit ? { planSignature: this.circuit.planSignature } : {}),
+      ...(this.circuit
+        ? { planSignature: this.circuit.planSignature }
+        : this.executionMode === "stateless"
+          ? { planSignature: STATELESS_PLAN_SIGNATURE }
+          : {}),
     });
   }
 
