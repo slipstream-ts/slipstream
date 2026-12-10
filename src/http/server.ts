@@ -50,6 +50,14 @@ import {
   type LiveQueryHttpHandlerOptions,
 } from "../live/http-handler.ts";
 import { LiveQueryManager } from "../live/live-query-manager.ts";
+import {
+  CACHE_SECONDS_RULE,
+  CHUNK_BYTES_RULE,
+  checkNumber,
+  checkPublicationName,
+  checkSlotName,
+  readEnvNumber,
+} from "../settings.ts";
 
 export interface ElectricTlsConfig {
   cert: string | Buffer;
@@ -166,6 +174,27 @@ class RequestTimeoutError extends Error {
 export async function startElectricServer(
   config: ElectricServerConfig
 ): Promise<RunningElectricServer> {
+  // Checked before anything is opened, so a bad setting leaves nothing behind (issue #145).
+  const chunkBytesThreshold =
+    config.chunkBytesThreshold !== undefined
+      ? checkNumber("chunkBytesThreshold", config.chunkBytesThreshold, CHUNK_BYTES_RULE)
+      : readEnvNumber("ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD", CHUNK_BYTES_RULE);
+  const cacheMaxAge =
+    config.cacheMaxAge !== undefined
+      ? checkNumber("cacheMaxAge", config.cacheMaxAge, CACHE_SECONDS_RULE)
+      : readEnvNumber("ELECTRIC_CACHE_MAX_AGE", CACHE_SECONDS_RULE);
+  const cacheStaleAge =
+    config.cacheStaleAge !== undefined
+      ? checkNumber("cacheStaleAge", config.cacheStaleAge, CACHE_SECONDS_RULE)
+      : readEnvNumber("ELECTRIC_CACHE_STALE_AGE", CACHE_SECONDS_RULE);
+  if (config.slotName !== undefined) checkSlotName(config.slotName);
+  if (config.publicationName !== undefined) {
+    checkPublicationName(config.publicationName);
+  }
+  const sqliteCacheMb = readEnvNumber("ELECTRIC_SQLITE_CACHE_MB");
+  const sqliteMmapMb = readEnvNumber("ELECTRIC_SQLITE_MMAP_MB");
+  const envWorkerPoolSize = readEnvNumber("ELECTRIC_SNAPSHOT_WORKERS");
+
   const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
     ? normalizeElectricAuth(config.auth)
     : config.authFile
@@ -176,13 +205,13 @@ export async function startElectricServer(
     config.store ??
     new SqliteShapeLogStore(config.sqlitePath ?? ":memory:", {
       lockTimeoutMs: config.sqliteLockTimeoutMs,
-      cacheSizeMb: envNumber("ELECTRIC_SQLITE_CACHE_MB"),
-      mmapSizeMb: envNumber("ELECTRIC_SQLITE_MMAP_MB"),
+      cacheSizeMb: sqliteCacheMb,
+      mmapSizeMb: sqliteMmapMb,
     });
   // ELECTRIC_SNAPSHOT_WORKERS=0 runs snapshots on the main thread, which saves a
   // V8 isolate per worker on small machines.
   const workerPoolSize =
-    config.snapshotWorkerPoolSize ?? envNumber("ELECTRIC_SNAPSHOT_WORKERS");
+    config.snapshotWorkerPoolSize ?? envWorkerPoolSize;
   const useWorkerPool =
     config.useSnapshotWorkerPool ??
     (Boolean(config.databaseUrl && !config.pgStreamFactory) &&
@@ -243,24 +272,6 @@ export async function startElectricServer(
       throw err;
     }
   }
-
-  const chunkBytesThreshold =
-    config.chunkBytesThreshold ??
-    (process.env.ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD
-      ? Number(process.env.ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD)
-      : undefined);
-
-  const cacheMaxAge =
-    config.cacheMaxAge ??
-    (process.env.ELECTRIC_CACHE_MAX_AGE
-      ? Number(process.env.ELECTRIC_CACHE_MAX_AGE)
-      : undefined);
-
-  const cacheStaleAge =
-    config.cacheStaleAge ??
-    (process.env.ELECTRIC_CACHE_STALE_AGE
-      ? Number(process.env.ELECTRIC_CACHE_STALE_AGE)
-      : undefined);
 
   const shapeManager = new ShapeManager({
     store,
@@ -2121,16 +2132,6 @@ async function runReplicationWithReconnect(opts: {
       await client.close().catch(() => {});
     }
   }
-}
-
-function envNumber(name: string): number | undefined {
-  const raw = process.env[name];
-  if (raw === undefined || raw.trim() === "") return undefined;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) {
-    throw new Error(`${name} must be a non-negative number, got "${raw}"`);
-  }
-  return n;
 }
 
 /**

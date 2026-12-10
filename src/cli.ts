@@ -21,6 +21,12 @@ import {
   startElectricServer,
   type ElectricTlsConfig,
 } from "./http/server.ts";
+import {
+  CACHE_SECONDS_RULE,
+  CHUNK_BYTES_RULE,
+  readEnvNumber,
+  resolveReplicationNames,
+} from "./settings.ts";
 
 function isWritableDir(dir: string): boolean {
   try {
@@ -195,30 +201,46 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const streamId = process.env.ELECTRIC_REPLICATION_STREAM_ID ?? "default";
-  const slotName =
-    process.env.ELECTRIC_REPLICATION_SLOT ?? `electric_ts_slot_${streamId}`;
-  const publicationName =
-    process.env.ELECTRIC_PUBLICATION_NAME ??
-    `electric_ts_publication_${streamId}`;
-
-  const shutdownTimeoutMs = Math.max(
-    1_000,
-    Number(process.env.ELECTRIC_SHUTDOWN_TIMEOUT_MS ?? "20000") || 20_000
-  );
-  const configuredDrainMs = process.env.ELECTRIC_DRAIN_TIMEOUT_MS
-    ? Number(process.env.ELECTRIC_DRAIN_TIMEOUT_MS)
-    : 5_000;
+  // Settings the server cannot work with stop startup here, before Postgres is touched,
+  // with a line that names the setting (issue #145).
+  let slotName: string;
+  let publicationName: string;
+  let shutdownTimeoutMs: number;
+  let configuredDrainMs: number;
+  let preDrainDelayMs: number | undefined;
+  let sqliteLockTimeoutMs: number | undefined;
+  try {
+    ({ slotName, publicationName } = resolveReplicationNames());
+    shutdownTimeoutMs = Math.max(
+      1_000,
+      readEnvNumber("ELECTRIC_SHUTDOWN_TIMEOUT_MS") ?? 20_000
+    );
+    configuredDrainMs = readEnvNumber("ELECTRIC_DRAIN_TIMEOUT_MS") ?? 5_000;
+    preDrainDelayMs = readEnvNumber("ELECTRIC_PRE_DRAIN_DELAY_MS");
+    sqliteLockTimeoutMs = readEnvNumber("ELECTRIC_SQLITE_LOCK_TIMEOUT_MS");
+    for (const name of [
+      "ELECTRIC_CACHE_MAX_AGE",
+      "ELECTRIC_CACHE_STALE_AGE",
+    ]) {
+      readEnvNumber(name, CACHE_SECONDS_RULE);
+    }
+    readEnvNumber("ELECTRIC_SHAPE_CHUNK_BYTES_THRESHOLD", CHUNK_BYTES_RULE);
+    for (const name of [
+      "ELECTRIC_SNAPSHOT_WORKERS",
+      "ELECTRIC_SQLITE_CACHE_MB",
+      "ELECTRIC_SQLITE_MMAP_MB",
+    ]) {
+      readEnvNumber(name);
+    }
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
   // Always reserve budget after HTTP drain for replication CopyDone + SQLite WAL checkpoint.
   const drainTimeoutMs = Math.min(
-    Number.isFinite(configuredDrainMs) && configuredDrainMs >= 0
-      ? configuredDrainMs
-      : 5_000,
+    configuredDrainMs,
     Math.max(500, shutdownTimeoutMs - 3_000)
   );
-  const preDrainDelayMs = process.env.ELECTRIC_PRE_DRAIN_DELAY_MS
-    ? Math.max(0, Number(process.env.ELECTRIC_PRE_DRAIN_DELAY_MS) || 0)
-    : undefined;
 
   const server = await startElectricServer({
     port,
@@ -227,9 +249,7 @@ async function main(): Promise<void> {
     http2: http2Enabled,
     databaseUrl,
     sqlitePath,
-    sqliteLockTimeoutMs: process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS
-      ? Number(process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS)
-      : undefined,
+    sqliteLockTimeoutMs,
     drainTimeoutMs,
     preDrainDelayMs,
     secret,
