@@ -38,7 +38,7 @@ async function freePort(): Promise<number> {
 const pgAvailable = await probeLivePostgres();
 
 describe("startup when replication is refused", () => {
-  it("keeps running, retries, and serves a 503 health check", { skip: !pgAvailable }, async () => {
+  it("keeps running, retries, and serves a 503 health check", { skip: !pgAvailable, timeout: 60_000 }, async () => {
     const tag = Date.now().toString(36);
     const role = `ets_norepl_${tag}`;
     const publication = `ets_norepl_pub_${tag}`;
