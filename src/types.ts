@@ -150,6 +150,14 @@ export interface PgCollationInfo {
   byteOrder: boolean;
   /** lower()/upper()/ILIKE only fold ASCII letters ("C"/"POSIX" ctype). */
   asciiCase: boolean;
+  /**
+   * How lower()/upper()/ILIKE map case (see `src/where/case-mapping.ts`): "ascii" for a "C"
+   * ctype, "simple" (one character to one) for libc and builtin "C.UTF-8", "full" for ICU and
+   * builtin "PG_UNICODE_FAST". Absent in metadata stored before catalog version 3.
+   */
+  caseRules?: "ascii" | "simple" | "full";
+  /** Language whose own case rules apply ("tr", "az", "lt"), if any. */
+  caseLanguage?: string;
   /** False for nondeterministic ICU collations (e.g. case-insensitive equality). */
   deterministic: boolean;
 }

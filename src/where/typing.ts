@@ -19,8 +19,6 @@ import {
   NUMERIC_MAX_INPUT_EXPONENT,
   NUMERIC_MAX_TOTAL_INPUT_EXPONENT,
   PgNumeric,
-  asciiLower,
-  asciiUpper,
   compareCodePoints,
   compareFloat,
   floatTextParts,
@@ -1453,17 +1451,6 @@ export function dynamicNumberDomain(a: unknown, b: unknown): SqlType | undefined
 }
 
 // ---------------------------------------------------------------------------------------------
-// Text case mapping
-
-export function lowerFor(s: string, collation: PgCollationInfo | undefined): string {
-  return collation?.asciiCase ? asciiLower(s) : s.toLowerCase();
-}
-
-export function upperFor(s: string, collation: PgCollationInfo | undefined): string {
-  return collation?.asciiCase ? asciiUpper(s) : s.toUpperCase();
-}
-
-// ---------------------------------------------------------------------------------------------
 // Collation checks
 
 /**
@@ -1687,6 +1674,9 @@ export function findCollationProblems(
         checkRowNumbers(node.expr, node.high);
         check(node, "BETWEEN", true);
         check(node, "BETWEEN", true, nodeInfo(node, colMap).domainHigh);
+        // (t, i) BETWEEN (u, 1) AND (v, 2) orders each text field pair.
+        checkRows(node.expr, node.low, "BETWEEN", true);
+        checkRows(node.expr, node.high, "BETWEEN", true);
         checkJsonOrdering("BETWEEN", node.expr, node.low, node.high);
         checkRowJsonOrdering("BETWEEN", node.expr, node.low);
         checkRowJsonOrdering("BETWEEN", node.expr, node.high);
@@ -2126,7 +2116,80 @@ export function findTypeProblems(
   };
   visit(ast);
   for (const conflict of findParamTypeConflicts(ast, colMap)) report(conflict);
+  if (options.restored === true && (relation.catalogVersion ?? 1) < 3) {
+    const stale = staleCaseMapping(ast, relation, colMap);
+    if (stale) report(stale);
+  }
   return problems;
+}
+
+/**
+ * Relation metadata stored before catalog version 3 does not say whether a non-"C" collation
+ * maps case one character to one (libc) or with full Unicode rules (ICU), so a restored shape
+ * whose clause uses lower(), upper() or ILIKE under such a collation is dropped (clients fetch
+ * it again, and the new shape records the rules).
+ */
+function staleCaseMapping(
+  ast: WhereAst,
+  relation: RelationInfo,
+  colMap: ColumnMap
+): string | undefined {
+  const unknownRules = (node: WhereAst) => {
+    const coll = nodeInfo(node, colMap).collation ?? relation.defaultCollation;
+    return !coll || (coll.caseRules === undefined && !coll.asciiCase);
+  };
+  let found: string | undefined;
+  const visit = (node: WhereAst): void => {
+    if (found) return;
+    switch (node.kind) {
+      case "call":
+        if ((node.fnName === "LOWER" || node.fnName === "UPPER" || node.fnName === "ILIKE") && unknownRules(node)) {
+          found = node.fnName.toLowerCase();
+          return;
+        }
+        for (const arg of node.args) visit(arg);
+        return;
+      case "like":
+        if (node.caseInsensitive && unknownRules(node)) {
+          found = "ILIKE";
+          return;
+        }
+        visit(node.expr);
+        visit(node.pattern);
+        return;
+      case "row_tuple":
+      case "array":
+        for (const el of node.elements) visit(el);
+        return;
+      case "unary":
+      case "is":
+      case "cast":
+      case "in_subquery":
+        visit(node.expr);
+        return;
+      case "binary":
+      case "is_distinct":
+      case "quantified":
+        visit(node.left);
+        visit(node.right);
+        return;
+      case "between":
+        visit(node.expr);
+        visit(node.low);
+        visit(node.high);
+        return;
+      case "in":
+        visit(node.expr);
+        for (const item of node.list) visit(item);
+        return;
+      default:
+        return;
+    }
+  };
+  visit(ast);
+  return found
+    ? `its where clause uses ${found} and was stored before the collation's case rules were recorded`
+    : undefined;
 }
 
 const TEXT_ARGUMENT_FNS = new Set([

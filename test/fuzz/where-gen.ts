@@ -116,11 +116,19 @@ export function fuzzTableDdl(schema: string, table: string): string[] {
 }
 
 /** What the catalog reports for the fuzz database (C) and the configured column collation. */
-const C_COLLATION: PgCollationInfo = { name: "C", byteOrder: true, asciiCase: true, deterministic: true };
+const C_COLLATION: PgCollationInfo = { name: "C", byteOrder: true, asciiCase: true, caseRules: "ascii", deterministic: true };
 const columnCollation: PgCollationInfo =
   TEXT_COLLATION === "C" || TEXT_COLLATION === "POSIX"
     ? C_COLLATION
-    : { name: TEXT_COLLATION, byteOrder: false, asciiCase: false, deterministic: true };
+    : {
+        name: TEXT_COLLATION,
+        byteOrder: false,
+        asciiCase: false,
+        // "en-US-x-icu" and the like are ICU collations; anything else is taken as libc.
+        caseRules: /-x-icu$/.test(TEXT_COLLATION) ? "full" : "simple",
+        ...(/^(tr|az)[-_]/i.test(TEXT_COLLATION) ? { caseLanguage: TEXT_COLLATION.slice(0, 2).toLowerCase() } : {}),
+        deterministic: true,
+      };
 
 export function fuzzRelation(schema: string, table: string, oid = 424242): RelationInfo {
   return {
@@ -129,7 +137,7 @@ export function fuzzRelation(schema: string, table: string, oid = 424242): Relat
     schema,
     table,
     replicaIdentity: "f",
-    catalogVersion: 2,
+    catalogVersion: 3,
     columns: FUZZ_TABLE_COLUMNS.map((c, idx) => ({
       name: c.name,
       typeOid: c.typeOid,
@@ -156,8 +164,12 @@ const TEXT_ALPHABET = "aAbBzZ09 _%-";
 // Accented letters only fold under a Unicode ctype ("C" folds ASCII only); the evaluator reads
 // the column collation from the relation. "ｱ" (U+FF71) sorts after emoji by code point but
 // before them by UTF-16 code unit.
+// "ß", "İ", "ı" and a final "Σ" map case differently under libc (one to one) and ICU (full
+// rules), see src/where/case-mapping.ts.
 const UNICODE_TEXT_ALPHABET =
-  TEXT_COLLATION === "C" || TEXT_COLLATION === "POSIX" ? "aAbBzZ09 _%-\t🙂éÉｱ" : "aAbBzZ09 _%-\t🙂";
+  TEXT_COLLATION === "C" || TEXT_COLLATION === "POSIX"
+    ? "aAbBzZ09 _%-\t🙂éÉｱßİıΣς"
+    : "aAbBzZ09 _%-\t🙂ßİıΣς";
 const TAG_WORDS = ["red", "green", "blue", "x", "Y", ""];
 
 // Values of the typed columns, as they are inserted. Postgres prints each in one canonical form
@@ -190,7 +202,7 @@ const UUID_VALUES = [
 ];
 const BYTEA_VALUES = ["\\x", "\\x00", "\\x61", "\\x6162", "\\x4142", "\\xff00"];
 const JSON_NUMBERS = ["1", "1.0", "2", "1e0", "100", "1e2", "0", "-0", "1.50", "9007199254740993", "9007199254740992"];
-const JSON_STRINGS = ["s", "1", "", "k", "é", 'q"\\'];
+const JSON_STRINGS = ["s", "1", "", "k", "é", 'q"\\', "ß"];
 const JSON_KEYS = ["k", "a", "b"];
 
 /**

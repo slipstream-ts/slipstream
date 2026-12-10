@@ -43,12 +43,13 @@ import {
   resolvePgTypeOid,
 } from "./oids.ts";
 import { parsePgSnapshot } from "./xid.ts";
+import { caseLanguageOf } from "../where/case-mapping.ts";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
 /** Bumped when `fetchRelationMetadata` starts returning something restored shapes rely on. */
-export const RELATION_CATALOG_VERSION = 2;
+export const RELATION_CATALOG_VERSION = 3;
 
 export const PG_DISPLAY_SETTINGS = [
   // Not a display setting, but it must hold on every connection that receives
@@ -2142,9 +2143,9 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     `;
     const colRes = await client.query(colSql);
     const colRows = colRes[0]?.rows ?? [];
-    const defaultCollation = colRows.some((r) => r.coll_json)
-      ? await this.fetchDefaultCollation(client)
-      : undefined;
+    // Also for a table without text columns: a cast to text, or a literal, has the database's
+    // default collation, and lower()/upper()/ILIKE on it follow its case rules. Cached.
+    const defaultCollation = await this.fetchDefaultCollation(client);
 
     let fallbackPkIndex = 0;
     const columns: RelationColumn[] = colRows.map((r) => {
@@ -2366,17 +2367,30 @@ function describeCollation(
 ): PgCollationInfo {
   const isCLocale = (l: string | undefined) => l === "C" || l === "POSIX";
   if (provider === "b") {
-    // PG17+ builtin provider: "C" (byte order, ASCII case) or "C.UTF-8" / "PG_UNICODE_FAST"
-    // (code point order, Unicode case mapping).
-    return { name, byteOrder: true, asciiCase: isCLocale(locale), deterministic };
+    // Builtin provider: "C" (byte order, ASCII case), "C.UTF-8" (PG17+, code point order,
+    // simple Unicode case mapping) or "PG_UNICODE_FAST" (PG18+, full case mapping).
+    const caseRules = isCLocale(locale) ? "ascii" : locale === "PG_UNICODE_FAST" ? "full" : "simple";
+    return { name, byteOrder: true, asciiCase: caseRules === "ascii", caseRules, deterministic };
   }
   if (provider === "i") {
-    return { name, byteOrder: false, asciiCase: false, deterministic };
+    const caseLanguage = caseLanguageOf(locale, "icu");
+    return {
+      name,
+      byteOrder: false,
+      asciiCase: false,
+      caseRules: "full",
+      ...(caseLanguage ? { caseLanguage } : {}),
+      deterministic,
+    };
   }
+  const asciiCase = isCLocale(ctype);
+  const caseLanguage = asciiCase ? undefined : caseLanguageOf(ctype, "libc");
   return {
     name,
     byteOrder: isCLocale(collate),
-    asciiCase: isCLocale(ctype),
+    asciiCase,
+    caseRules: asciiCase ? "ascii" : "simple",
+    ...(caseLanguage ? { caseLanguage } : {}),
     deterministic,
   };
 }
@@ -2412,7 +2426,7 @@ export function collationFromCatalog(
     const provider = str("collprovider");
     if (name === "default" || provider === "d") return databaseDefault;
     if (name === "C" || name === "POSIX") {
-      return { name, byteOrder: true, asciiCase: true, deterministic: true };
+      return { name, byteOrder: true, asciiCase: true, caseRules: "ascii", deterministic: true };
     }
     return describeCollation(
       provider,

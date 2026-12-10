@@ -76,7 +76,9 @@ describe("WHERE regressions found by fuzzing", () => {
 
   it("ILIKE does not apply full Unicode case folding (Postgres treats ſ and s as different)", () => {
     assert.equal(compileWhereClause("t ILIKE 's'").evaluate({ id: "1", t: "ſ" }, rel), false);
-    assert.equal(compileWhereClause("t ILIKE 'k'").evaluate({ id: "1", t: "\u212A" }, rel), false);
+    // ILIKE compares lower() of both sides, and the Kelvin sign lowercases to k (checked against
+    // Postgres 16 under libc and ICU; only a "C" ctype leaves it alone).
+    assert.equal(compileWhereClause("t ILIKE 'k'").evaluate({ id: "1", t: "\u212A" }, rel), true);
     assert.equal(compileWhereClause("t ILIKE 'S'").evaluate({ id: "1", t: "s" }, rel), true);
   });
 
