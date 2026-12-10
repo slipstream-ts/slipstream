@@ -68,6 +68,12 @@ const CASE_MAPPING = [
   "SELECT 'ÉCOLE' ILIKE ANY (SELECT c FROM t WHERE c <> 'ÉCOLE') AS v",
   value("'école' ILIKE ANY (SELECT c FROM t t2 WHERE t2.id = t.id)"),
   "SELECT 'é' < ALL (SELECT c FROM t) AS v",
+  // A grouped column or an aggregate keeps the collation of its input ("C" here).
+  "SELECT c, upper(c) AS v FROM t GROUP BY c",
+  "SELECT id, upper(c) AS v, lower(c) AS w FROM t GROUP BY id, c",
+  "SELECT id, upper(max(c)) AS v FROM t GROUP BY id",
+  "SELECT c, count(*) AS n FROM t GROUP BY c HAVING upper(c) = c",
+  "SELECT c, count(*) AS n FROM t GROUP BY c HAVING max(c) ILIKE 'ÉCOLE'",
   // No table: the database default still decides.
   "SELECT upper('straße') AS v, lower('ΣΑΣ') AS w, upper('ﬁ') AS x",
 ];

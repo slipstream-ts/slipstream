@@ -1320,8 +1320,22 @@ export function subLinkOutputNode(subLink: SubLink): Node {
   return node;
 }
 
+/**
+ * Expressions computed before a GROUP BY and read afterwards from a slot of the grouped row
+ * (grouping expressions and aggregate calls), mapped to the layout their inputs come from.
+ * Their collation is the one Postgres derived at parse time, from those inputs.
+ */
+const collationSourceLayouts = new WeakMap<object, RowLayout>();
+
+/** Derive `node`'s collation from `layout` wherever it is evaluated (see above). */
+export function deriveCollationFrom(node: object, layout: RowLayout): void {
+  collationSourceLayouts.set(node, layout);
+}
+
 function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDerivation {
   if (!node) return { kind: "none" };
+  const source = collationSourceLayouts.get(node);
+  if (source && source !== layout) return deriveCollation(node, source);
   const cached = collationDerivationCache.get(node);
   if (cached && cached.layout === layout) return cached.result;
   let result: CollationDerivation;

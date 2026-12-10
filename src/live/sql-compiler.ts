@@ -88,6 +88,7 @@ import {
   type TupleValues,
   type TextOrderPolicy,
   type WeightedRowEntry,
+  deriveCollationFrom,
 } from "./sql-evaluator.ts";
 import { PgNumeric, SqlFloat, SqlInterval, sqlNumberToJs, sqlValueToJson } from "./sql-values.ts";
 import {
@@ -1260,6 +1261,7 @@ function compileSelectStmt(
   }
 
   let precomputedAggMap = new Map<string, number>();
+  let preGroupLayout: RowLayout | undefined;
   let semanticKeyIndices: number[] | undefined;
 
   if (hasGroupBy || hasAggregates || stmt.havingClause) {
@@ -1273,6 +1275,7 @@ function compileSelectStmt(
     );
     current = grouped.rel;
     precomputedAggMap = grouped.aggKeyToSlot;
+    preGroupLayout = grouped.preGroupLayout;
     semanticKeyIndices = grouped.groupOutputKeyIndices;
   }
 
@@ -1318,7 +1321,8 @@ function compileSelectStmt(
       postFilterExprs,
       precomputedAggMap,
       precomputedWindowMap,
-      combinedPrecomputedSlots
+      combinedPrecomputedSlots,
+      preGroupLayout
     );
   }
 
@@ -4344,6 +4348,7 @@ function finishPostWhereSelectPipeline(
   const hasAggregates = aggCalls.length > 0;
 
   let precomputedAggMap = new Map<string, number>();
+  let preGroupLayout: RowLayout | undefined;
   if (hasGroupBy || hasAggregates || stmt.havingClause) {
     const grouped = compileGroupByAndAggregates(
       current,
@@ -4355,6 +4360,7 @@ function finishPostWhereSelectPipeline(
     );
     current = grouped.rel;
     precomputedAggMap = grouped.aggKeyToSlot;
+    preGroupLayout = grouped.preGroupLayout;
   }
 
   const windowCalls = collectTopLevelWindowCalls([
@@ -4394,7 +4400,8 @@ function finishPostWhereSelectPipeline(
       postFilterExprs,
       precomputedAggMap,
       precomputedWindowMap,
-      combinedPrecomputedSlots
+      combinedPrecomputedSlots,
+      preGroupLayout
     );
   }
 
@@ -5204,6 +5211,7 @@ function compileGroupByAndAggregates(
   rel: CompiledRelation;
   aggKeyToSlot: Map<string, number>;
   groupOutputKeyIndices: number[];
+  preGroupLayout: RowLayout;
 } {
   // Resolve `GROUP BY` ordinals (`GROUP BY 1`) and output aliases (`GROUP BY alias`)
   const groupExprs: Node[] = rawGroupNodes.map((gn) => {
@@ -5267,6 +5275,8 @@ function compileGroupByAndAggregates(
       tableAlias: colInfo.tableAlias,
       name: colInfo.name ?? `__group_${g}`,
       index: g,
+      // A grouped column keeps its type and collation (text ordering and case mapping).
+      ...groupedColumnTypeInfo(ge, preGroupRel.layout),
     });
   }
 
@@ -5425,7 +5435,13 @@ function compileGroupByAndAggregates(
   if (havingClause) {
     const withHavingSub = attachExpressionSublinks(postRel, [havingClause], env);
     const havingMap = new Map<object, number>(withHavingSub.sublinkSlotMap);
-    bindAstKeysToNodeRefs([havingClause], aggKeyToSlot, new Map(), havingMap);
+    bindAstKeysToNodeRefs(
+      [havingClause],
+      aggKeyToSlot,
+      new Map(),
+      havingMap,
+      preGroupRel.layout
+    );
     const havingCtx: EvalContext = {
       layout: withHavingSub.rel.layout,
       params: env.params,
@@ -5444,6 +5460,7 @@ function compileGroupByAndAggregates(
   return {
     rel: postRel,
     aggKeyToSlot,
+    preGroupLayout: preGroupRel.layout,
     groupOutputKeyIndices:
       groupCount > 0
         ? Array.from({ length: groupCount }, (_, i) => i)
@@ -5714,8 +5731,15 @@ function bindAstKeysToNodeRefs(
   roots: readonly Node[],
   aggMap: ReadonlyMap<string, number>,
   winMap: ReadonlyMap<string, number>,
-  targetMap: Map<object, number>
+  targetMap: Map<object, number>,
+  /** The layout the grouping expressions and aggregates were computed in. */
+  preGroupLayout?: RowLayout
 ): void {
+  const bindGrouped = (rec: object, slot: number): void => {
+    targetMap.set(rec, slot);
+    // A grouped value keeps the collation of the expression it was computed from.
+    if (preGroupLayout) deriveCollationFrom(rec, preGroupLayout);
+  };
   function walk(n: unknown): void {
     if (!n || typeof n !== "object") return;
     if (Array.isArray(n)) {
@@ -5739,7 +5763,7 @@ function bindAstKeysToNodeRefs(
       }
       const aggSlot = aggMap.get(k);
       if (aggSlot !== undefined) {
-        targetMap.set(rec, aggSlot);
+        bindGrouped(rec, aggSlot);
         return;
       }
     }
@@ -5756,7 +5780,7 @@ function bindAstKeysToNodeRefs(
       const exprKey = astStructuralKey(rec);
       const grpSlot = aggMap.get(exprKey);
       if (grpSlot !== undefined) {
-        targetMap.set(rec, grpSlot);
+        bindGrouped(rec, grpSlot);
         return;
       }
     }
@@ -5767,6 +5791,25 @@ function bindAstKeysToNodeRefs(
   }
 
   for (const r of roots) walk(r);
+}
+
+function groupedColumnTypeInfo(
+  node: Node,
+  preLayout: RowLayout
+): Pick<ColumnSlot, "typeName" | "collation"> {
+  if (!("ColumnRef" in node && node.ColumnRef)) return {};
+  const fields = node.ColumnRef.fields ?? [];
+  const cname = extractPgString(fields[fields.length - 1]);
+  if (!cname) return {};
+  const qualifier =
+    fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+  const res = preLayout.resolve(qualifier, cname);
+  if (res.kind !== "local") return {};
+  const slot = preLayout.slots[res.index]!;
+  return {
+    ...(slot.typeName !== undefined ? { typeName: slot.typeName } : {}),
+    ...(slot.collation !== undefined ? { collation: slot.collation } : {}),
+  };
 }
 
 function extractColumnSlotIdentity(
