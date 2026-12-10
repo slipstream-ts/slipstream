@@ -1788,6 +1788,9 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
   }
   const first = arg(0);
   switch (name) {
+    case "lag":
+    case "lead":
+      return args.length >= 3 ? staticCommonType([args[0], args[2]], layout) : first === "unknown" ? undefined : first;
     case "nullif": {
       const second = arg(1);
       return first !== undefined && second !== undefined ? nullifStaticType(first, second) : undefined;
@@ -1984,6 +1987,51 @@ function nullifResult(
   return a;
 }
 
+const columnRefCache = new WeakMap<object, boolean>();
+
+/** Whether an expression reads a column (as opposed to constants and parameters only). */
+function readsColumn(node: unknown): boolean {
+  if (node === null || typeof node !== "object") return false;
+  const cached = columnRefCache.get(node);
+  if (cached !== undefined) return cached;
+  let result = false;
+  if (Array.isArray(node)) result = node.some(readsColumn);
+  else if ("ColumnRef" in node) result = true;
+  else result = Object.values(node).some(readsColumn);
+  columnRefCache.set(node, result);
+  return result;
+}
+
+const inListTypeCache = new WeakMap<
+  object,
+  { layout: RowLayout; result: { type: StaticType; constant: boolean[] } | null }
+>();
+
+/**
+ * The type the constant entries of `x IN (...)` are compared as. Postgres compares the
+ * entries that read a column one by one, but gives all the others one common type together
+ * with `x` when there are two or more of them: `0.10000000000000001 IN (0.1, 0::float8)` is
+ * true, because 0.1 is a double precision there, and so is `r IN (0.1, 2.5)` for a real `r`
+ * of 0.1, although `r = 0.1` is not. Null when the entries are compared as they are.
+ */
+function inListConstantType(
+  expr: A_Expr,
+  items: readonly Node[],
+  layout: RowLayout
+): { type: StaticType; constant: boolean[] } | null {
+  const cached = inListTypeCache.get(expr);
+  if (cached && cached.layout === layout) return cached.result;
+  let result: { type: StaticType; constant: boolean[] } | null = null;
+  const constant = items.map((item) => !readsColumn(item));
+  const constants = items.filter((_, i) => constant[i]);
+  if (constants.length > 1 && expr.lexpr && !("RowExpr" in expr.lexpr)) {
+    const type = staticCommonType([expr.lexpr, ...constants], layout);
+    if (isNumberStaticType(type)) result = { type: type!, constant };
+  }
+  inListTypeCache.set(expr, { layout, result });
+  return result;
+}
+
 function evalAExpr(
   expr: A_Expr,
   tuple: TupleValues,
@@ -2012,9 +2060,11 @@ function evalAExpr(
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
     if (items.length === 0) return isNotIn;
 
+    const constantType = inListConstantType(expr, items, ctx.layout);
     let sawNull = false;
-    for (const item of items) {
-      const rhs = evalSqlExpr(item, tuple, ctx);
+    for (let i = 0; i < items.length; i++) {
+      let rhs = evalSqlExpr(items[i]!, tuple, ctx);
+      if (constantType !== null && constantType.constant[i]) rhs = widenToStaticType(rhs, constantType.type);
       const eq = sqlCompareTriBool("=", lhs, rhs);
       if (eq === true) return !isNotIn;
       if (eq === null) sawNull = true;
@@ -3000,6 +3050,21 @@ export function evaluateWindowCallForPartition(
               ? evalSqlExpr(args[2], orderedTuples[i]!, ctx)
               : null;
         }
+      }
+      // The value and the default have one type: `lag(i, 1, 0.5)` is a numeric on every row.
+      if (args.length >= 3) {
+        let type = staticCommonType([args[0], args[2]], ctx.layout);
+        if (type === undefined) {
+          // Not known before the rows are read: the widest number among the results.
+          type = "unknown";
+          for (const v of out) {
+            if (v === null || v === undefined) continue;
+            if (!isSqlNumber(v)) return out;
+            const t = runtimeStaticType(v);
+            if (type === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[type]!) type = t;
+          }
+        }
+        if (isNumberStaticType(type)) return out.map((v) => widenToStaticType(v, type));
       }
       return out;
     }

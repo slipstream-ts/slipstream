@@ -1668,6 +1668,9 @@ function castToNumeric(val: unknown, typmods: readonly number[]): PgNumeric {
   const precision = typmods[0]!;
   const scale = typmods[1] ?? 0;
   if (precision < 1 || precision > 1000) fail("NUMERIC precision must be between 1 and 1000");
+  // Postgres' limits. Rounding works on 10^scale as a whole number, so the scale a query gives
+  // must be checked before it is used.
+  if (scale < -1000 || scale > 1000) fail(`NUMERIC scale ${scale} must be between -1000 and 1000`);
   if (n.isNaN) return n;
   if (!n.isFinite) fail("numeric field overflow");
   const rounded = n.round(scale);
@@ -1727,6 +1730,12 @@ function castToTemporal(val: unknown, kind: SqlTemporalKind): SqlTimestamp {
   return fail(`cannot cast type ${sqlTypeNameOf(val)} to ${kind}`);
 }
 
+/** Postgres' limits on the length in `char(n)` and `varchar(n)`; `char(n)` pads to it. */
+function checkCharLength(type: string, limit: number): void {
+  if (limit < 1) fail(`length for type ${type} must be at least 1`);
+  if (limit > 10485760) fail(`length for type ${type} cannot exceed 10485760`);
+}
+
 function truncateChars(text: string, limit: number): string {
   if (text.length <= limit) return text;
   const chars = [...text];
@@ -1772,12 +1781,14 @@ export function castSqlScalar(val: unknown, baseType: string, typmods: readonly 
       return sqlValueToText(val, true);
     case "varchar":
     case "character varying": {
+      if (typmods.length > 0) checkCharLength("varchar", typmods[0]!);
       const text = sqlValueToText(val, true);
       return typmods.length > 0 ? truncateChars(text, typmods[0]!) : text;
     }
     case "bpchar":
     case "char":
     case "character": {
+      if (typmods.length > 0) checkCharLength("char", typmods[0]!);
       const text = sqlValueToText(val, true);
       if (typmods.length === 0) return text;
       const limit = typmods[0]!;

@@ -487,6 +487,22 @@ const ANSWERED: string[] = [
     "(ARRAY[i, a])[1] / 2", "(ARRAY[2147483647, 0.5])[1] + i", "(ARRAY[j, f, a])[3]", "ARRAY[big, f]::text",
     "(ARRAY[i, NULL::numeric])[1] / 2", "(ARRAY[i, big])[1] / 2", "(ARRAY[j, 2.50])[1]::text", "i = ANY(ARRAY[7, 0.5])",
   ].map(value),
+  // The entries of an IN list that read no column have one type, together with the left side.
+  ...[
+    "0.10000000000000001 IN (0.1, 0::float8)", "0.10000000000000001 IN (0.1, 0)", "0.1::real IN (0.1, 2.5)",
+    "0.1::real IN (0.1)", "16777216 IN (0.5::real, 16777217)", "9007199254740993 IN (9007199254740992, 1.5::float8)",
+    "i IN ('7', 2.5)", "0.10000000000000001 IN ('0.1', 0::float8)", "r IN (0.1, 2.5)", "r IN (0.1, a)",
+    "big IN (9007199254740992, 1.5::float8)", "a IN (0.1::float8, 3)", "a NOT IN (0.1::float8, 3.5)",
+    "i IN (j, 7.0, 0.5::float8)", "i IN (NULL, 0.5, 7)", "f IN (0.1, i, 2.5)", "s IN ('apple', 'b')",
+    "(i, j) IN ((7, 1), (2, 2.0))",
+  ].map(value),
+  ...["r IN (0.1, 2.5)", "a IN (0.1::float8, 3.5)", "big NOT IN (9007199254740992, 1.5::float8)"].map(filter),
+  // lag and lead give the value and the default one type.
+  "SELECT id, lag(i, 1, 0.5) OVER (ORDER BY id) + 1 AS v, lead(i, 1, 0.5) OVER (ORDER BY id) / 2 AS w FROM t",
+  "SELECT id, lead(big, 1, 2.5::float8) OVER (ORDER BY id) AS v, lag(a, 1, 2) OVER (ORDER BY id) AS w FROM t",
+  "SELECT id, lag(i, 1, '3') OVER (ORDER BY id) / 2 AS v, lag(r, 2, 2.5) OVER (ORDER BY id) AS w FROM t",
+  "SELECT id, lag(2147483647, 1, 0.5) OVER (ORDER BY id) + i AS v, lag(i) OVER (ORDER BY id) / 2 AS w FROM t",
+  "SELECT id, coalesce(lag(i, 1, 0.5) OVER (ORDER BY id), 0) / 2 AS v, lead(s, 1, 'none') OVER (ORDER BY id) AS w FROM t",
   // A cast keeps its modifiers where the filter is also given to Postgres.
   ...[
     "a::numeric(8,0) = 3", "a::numeric(8,0) >= 1", "(a * j)::numeric(6,1) = 0.2", "s::varchar(3) = 'app'",
@@ -529,6 +545,12 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("d + ts"), /./],
   [value("to_char(d, 'YYYY')"), /to_char/],
   [value("trunc('2.5')"), /not unique/],
+  [value("a::numeric(5,-1001)"), /NUMERIC scale -1001 must be between -1000 and 1000/],
+  [value("a::numeric(5,-100000000)"), /NUMERIC scale/],
+  [value("a::numeric(5,1001)"), /NUMERIC scale/],
+  [value("a::numeric(1001,2)"), /NUMERIC precision/],
+  [value("s::char(10485761)"), /length for type char cannot exceed 10485760/],
+  [value("s::varchar(0)"), /length for type varchar must be at least 1/],
   [value("abs('x')"), /invalid input syntax for type double precision/],
 ];
 
