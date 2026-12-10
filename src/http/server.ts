@@ -2053,6 +2053,13 @@ async function runReplicationWithReconnect(opts: {
         onRelation: (rel) => opts.liveQueryManager.handleObservedRelation(rel),
         onTransaction: (tx) => opts.liveQueryManager.applyTransaction(tx),
         onSchemaChange: (evt) => opts.liveQueryManager.handleSchemaChange(evt),
+        // While the synced tables are idle, store the position the stream has caught
+        // up to, so it can be confirmed and Postgres can remove the WAL behind it. The
+        // stored position must never be behind the slot's confirmed one, or a restart
+        // takes the slot for a recreated one and drops every shape.
+        onIdlePosition: (lsn) => {
+          opts.store.setLastAppliedLsn(lsn);
+        },
       });
     } catch (err) {
       opts.onDisconnected();

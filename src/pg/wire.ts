@@ -798,6 +798,22 @@ export class PostgresWireClient {
     onTransaction: (tx: CommittedTransaction) => void | Promise<void>;
     onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
     onRelation?: (relation: RelationInfo) => void | Promise<void>;
+    /**
+     * Saves a position that the stream has fully dealt with although no commit ends
+     * there: the position of a keepalive that arrives while no transaction is open.
+     * Every transaction that committed before it has been sent and applied, and the
+     * rest of the WAL before it changed no published table. Called before that position
+     * is reported to Postgres as flushed, and it must store it durably: once it is
+     * reported, Postgres may remove the WAL before it, and a restart that resumes from
+     * an older stored position would find the slot ahead of it (see
+     * `checkReplicationSlot`). A throw keeps the old position.
+     *
+     * Without it, only commit positions are reported as flushed, so while the published
+     * tables are idle Postgres keeps all the WAL the rest of the database writes.
+     */
+    onIdlePosition?: (lsn: bigint) => void | Promise<void>;
+    /** Least time between two `onIdlePosition` saves. Default 1000 ms. */
+    idlePositionIntervalMs?: number;
   }): Promise<void> {
     await this.applyDisplaySettings();
 
@@ -887,9 +903,54 @@ export class PostgresWireClient {
       await writeRaw(buildFrontendMessage("d", statusBuf));
     };
 
+    // A position is only safe to report as flushed once it is stored (see
+    // `onIdlePosition`). Keepalives can come many times a second while the rest of the
+    // database is busy, so the position is saved at most once per interval; one that
+    // comes sooner is picked up by the next keepalive. The periodic status update asks
+    // Postgres for a keepalive, so the position also moves while the walsender is too
+    // busy to send any of its own.
+    const idlePositionIntervalMs = options.idlePositionIntervalMs ?? 1_000;
+    let lastIdlePositionSavedAt = Number.NEGATIVE_INFINITY;
+    let idlePositionFailures = 0;
+    const advanceIdlePosition = async (
+      walEnd: bigint,
+      force: boolean
+    ): Promise<boolean> => {
+      if (!options.onIdlePosition || copyDoneSent) return false;
+      if (walEnd <= lastAppliedLsn || assembler.hasOpenTransaction()) {
+        return false;
+      }
+      const now = performance.now();
+      if (!force && now - lastIdlePositionSavedAt < idlePositionIntervalMs) {
+        return false;
+      }
+      lastIdlePositionSavedAt = now;
+      try {
+        await options.onIdlePosition(walEnd);
+      } catch (err) {
+        if (idlePositionFailures++ === 0) {
+          console.error(
+            JSON.stringify({
+              level: "warn",
+              msg: "could not save the replication position; Postgres keeps the WAL after the last saved one",
+              lsn: formatLsn(walEnd),
+              error: err instanceof Error ? err.message : String(err),
+            })
+          );
+        }
+        return false;
+      }
+      idlePositionFailures = 0;
+      if (walEnd > lastAppliedLsn) lastAppliedLsn = walEnd;
+      if (lastAppliedLsn > lastReceivedLsn) lastReceivedLsn = lastAppliedLsn;
+      return true;
+    };
+
     const intervalMs = options.statusIntervalMs ?? 10_000;
     const statusTimer = setInterval(() => {
-      void sendStandbyStatusUpdate(false).catch(() => {});
+      void sendStandbyStatusUpdate(
+        options.onIdlePosition !== undefined && !copyDoneSent
+      ).catch(() => {});
     }, intervalMs);
     if (typeof statusTimer === "object" && "unref" in statusTimer) {
       statusTimer.unref();
@@ -979,7 +1040,11 @@ export class PostgresWireClient {
             if (walEnd > lastReceivedLsn) {
               lastReceivedLsn = walEnd;
             }
-            if (replyRequested) {
+            // Frames are handled one at a time, so every transaction sent before this
+            // keepalive has been applied by now. With none open, the keepalive's
+            // position is fully dealt with.
+            const advanced = await advanceIdlePosition(walEnd, replyRequested);
+            if (replyRequested || advanced) {
               await sendStandbyStatusUpdate(false);
             }
           }
