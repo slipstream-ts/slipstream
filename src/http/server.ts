@@ -7,9 +7,18 @@ import http from "node:http";
 import http2 from "node:http2";
 import https from "node:https";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
+import { getHeapStatistics } from "node:v8";
 import zlib from "node:zlib";
 import { ShapeManager } from "../engine/shape-manager.ts";
+import {
+  WalIntake,
+  defaultTxMemoryBytes,
+  removeStaleSpillFiles,
+  type WalIntakeEvent,
+} from "../engine/wal-intake.ts";
 import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
@@ -109,6 +118,25 @@ export interface ElectricServerConfig {
   sseHeartbeatIntervalMs?: number;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  /**
+   * How much of one Postgres transaction is kept in memory while it arrives, in
+   * MiB (estimated; counted once for shapes and once for live queries). Changes
+   * nothing reads are never kept. Past this, changes for shapes go to a spill file
+   * and live queries that want more are dropped (`409 must-refetch`). Default: a
+   * sixteenth of the heap limit, between 8 and 64. Env `ELECTRIC_MAX_TX_MEMORY_MB`.
+   */
+  maxTxMemoryMb?: number;
+  /**
+   * Largest spill file for one transaction, in MiB (default 4096). 0 turns
+   * spilling off: shapes that want more than fits in memory are dropped instead.
+   * Env `ELECTRIC_MAX_TX_SPILL_MB`.
+   */
+  maxTxSpillMb?: number;
+  /**
+   * Where the spill file goes. Default: the directory of `sqlitePath`, or the
+   * system's temporary directory when the store is in memory.
+   */
+  txSpillDirectory?: string;
   maxSnapshotWalBufferBytes?: number;
   maxTotalSnapshotWalBufferBytes?: number;
   snapshotWalSpillThresholdBytes?: number;
@@ -367,7 +395,37 @@ export async function startElectricServer(
       };
     });
 
+    const storeDirectory =
+      config.sqlitePath && config.sqlitePath !== ":memory:"
+        ? dirname(resolvePath(config.sqlitePath))
+        : null;
+    const spillDirectory =
+      config.txSpillDirectory ?? storeDirectory ?? tmpdir();
+    if (config.txSpillDirectory || storeDirectory) {
+      // One process owns the store at a time (this one holds its lock by now), so
+      // spill files found next to it were left by a process that is gone. The
+      // shared temporary directory is not swept: another server may be using it.
+      removeStaleSpillFiles(spillDirectory);
+    }
+    const maxTxMemoryMb =
+      config.maxTxMemoryMb ?? envNumber("ELECTRIC_MAX_TX_MEMORY_MB");
+    const maxTxSpillMb =
+      config.maxTxSpillMb ?? envNumber("ELECTRIC_MAX_TX_SPILL_MB");
+    const walIntake = new WalIntake({
+      shapes: shapeManager,
+      liveQueries: liveQueryManager,
+      maxMemoryBytes:
+        maxTxMemoryMb !== undefined && maxTxMemoryMb > 0
+          ? maxTxMemoryMb * 1024 * 1024
+          : defaultTxMemoryBytes(getHeapStatistics().heap_size_limit),
+      maxSpillBytes:
+        maxTxSpillMb !== undefined ? maxTxSpillMb * 1024 * 1024 : undefined,
+      spillDirectory,
+      onEvent: logWalIntakeEvent,
+    });
+
     replicationLoopPromise = runReplicationWithReconnect({
+      walIntake,
       databaseUrl: config.databaseUrl,
       pgStreamFactory: config.pgStreamFactory,
       slotName: config.slotName ?? "electric_ts_slot",
@@ -2050,6 +2108,7 @@ async function runReplicationWithReconnect(opts: {
   store: ShapeLogStore;
   shapeManager: ShapeManager;
   liveQueryManager: LiveQueryManager;
+  walIntake: WalIntake;
   signal: AbortSignal;
   onConnected: () => void;
   onDisconnected: () => void;
@@ -2088,10 +2147,11 @@ async function runReplicationWithReconnect(opts: {
           await opts.shapeManager.handleObservedRelation(rel);
           opts.liveQueryManager.handleObservedRelation(rel);
         },
-        onTransaction: async (tx) => {
-          await opts.shapeManager.applyTransaction(tx);
-          await opts.liveQueryManager.applyTransaction(tx);
-        },
+        // Changes are handed to the intake as they arrive: it keeps what shapes
+        // and live queries need, within a memory budget, and applies that at the
+        // commit (shapes, then live queries). See src/engine/wal-intake.ts.
+        onBegin: (xid) => opts.walIntake.begin(xid),
+        onTransaction: (tx) => opts.walIntake.commit(tx),
         onSchemaChange: (evt) => {
           opts.shapeManager.handleSchemaChange(evt);
           opts.liveQueryManager.handleSchemaChange(evt);
@@ -2118,8 +2178,56 @@ async function runReplicationWithReconnect(opts: {
       await sleepWithAbort(retryInMs, opts.signal);
       if (!slotBusy) backoffMs = Math.min(backoffMs * 2, 10_000);
     } finally {
+      // Whatever was kept of a transaction whose commit did not arrive is dropped:
+      // Postgres sends it again from the start on the next connection.
+      opts.walIntake.discard();
       await client.close().catch(() => {});
     }
+  }
+}
+
+function logWalIntakeEvent(event: WalIntakeEvent): void {
+  const base = { level: "warn", xid: event.xid };
+  switch (event.kind) {
+    case "spill-started":
+      console.error(
+        JSON.stringify({
+          ...base,
+          level: "info",
+          msg: "large transaction: changes for shapes no longer fit in memory, spilling to disk",
+          keptInMemory: event.keptInMemory,
+          memoryBytes: event.memoryBytes,
+        })
+      );
+      break;
+    case "shapes-lost":
+      console.error(
+        JSON.stringify({
+          ...base,
+          msg: "large transaction: changes for shapes could not be kept, the shapes that want them will be dropped (409 must-refetch)",
+          reason: event.reason,
+        })
+      );
+      break;
+    case "live-queries-lost":
+      console.error(
+        JSON.stringify({
+          ...base,
+          msg: "large transaction: changes for live queries no longer fit in memory, the queries that want them will be dropped (409 must-refetch); see ELECTRIC_MAX_TX_MEMORY_MB",
+          memoryBytes: event.memoryBytes,
+        })
+      );
+      break;
+    case "applied":
+      console.error(
+        JSON.stringify({
+          ...base,
+          level: "info",
+          msg: "large transaction applied",
+          ...event.stats,
+        })
+      );
+      break;
   }
 }
 

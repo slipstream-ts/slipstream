@@ -193,6 +193,11 @@ export class PartitionRegistry {
     );
   }
 
+  /** `"schema.table"` of the partitioned table that `tableKey` is a partition of, if any. */
+  rootKeyOf(tableKey: string): string | undefined {
+    return this.partitionToRoot.get(tableKey);
+  }
+
   /**
    * Expands a DML change on a child partition into an additional synthetic change
    * targeting the parent root table (if a root is registered).

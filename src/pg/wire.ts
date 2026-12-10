@@ -37,7 +37,11 @@ import type {
   SubsetSnapshotResult,
   TableSnapshot,
 } from "../types.ts";
-import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "./ingestor.ts";
+import {
+  PgOutputTransactionAssembler,
+  type AssemblerCallbacks,
+  type SchemaChangeEvent,
+} from "./ingestor.ts";
 import {
   normalizeWireValue,
   resolvePgTypeOid,
@@ -172,6 +176,13 @@ export class PostgresQueryError extends Error {
 /**
  * Buffered frame reader over a Node/Bun TCP `net.Socket`.
  */
+/**
+ * Above this many queued payload bytes the socket is paused, and resumed once the
+ * reader has brought the queue under the low mark.
+ */
+const FRAME_QUEUE_HIGH_BYTES = 8 * 1024 * 1024;
+const FRAME_QUEUE_LOW_BYTES = 1024 * 1024;
+
 class SocketFrameQueue {
   private pendingChunks: Uint8Array[] = [];
   private pendingBytes = 0;
@@ -183,6 +194,9 @@ class SocketFrameQueue {
   }> = [];
   private waiterHead = 0;
   private closedError: Error | null = null;
+  /** Payload bytes of the frames in `frameQueue` that have not been taken yet. */
+  private queuedBytes = 0;
+  private pausedForBacklog = false;
 
   private readonly socket: PgTransportStream;
 
@@ -302,6 +316,15 @@ class SocketFrameQueue {
       waiter.resolve(frame);
     } else {
       this.frameQueue.push(frame);
+      this.queuedBytes += frame.payload.byteLength;
+      // Postgres sends faster than a busy reader takes frames (a long apply
+      // followed by a large transaction, a big query result). Without a limit
+      // the queue holds whatever arrives in the meantime; with it the socket
+      // stops reading and TCP makes Postgres wait.
+      if (!this.pausedForBacklog && this.queuedBytes > FRAME_QUEUE_HIGH_BYTES) {
+        this.pausedForBacklog = true;
+        this.socket.pause();
+      }
     }
   }
 
@@ -323,6 +346,11 @@ class SocketFrameQueue {
       if (this.frameHead === this.frameQueue.length) {
         this.frameQueue.length = 0;
         this.frameHead = 0;
+      }
+      this.queuedBytes -= frame.payload.byteLength;
+      if (this.pausedForBacklog && this.queuedBytes <= FRAME_QUEUE_LOW_BYTES) {
+        this.pausedForBacklog = false;
+        if (!this.closedError) this.socket.resume();
       }
       return frame;
     }
@@ -1203,6 +1231,8 @@ export class PostgresWireClient {
     signal?: AbortSignal;
     seedRelations?: RelationInfo[];
     onAssemblerReady?: (assembler: PgOutputTransactionAssembler) => void;
+    /** See `AssemblerCallbacks.onBegin`: takes each transaction's changes as they arrive. */
+    onBegin?: AssemblerCallbacks["onBegin"];
     onTransaction: (tx: CommittedTransaction) => void | Promise<void>;
     onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
     onRelation?: (relation: RelationInfo) => void | Promise<void>;
@@ -1251,6 +1281,7 @@ export class PostgresWireClient {
     }
 
     const assembler = new PgOutputTransactionAssembler({
+      onBegin: options.onBegin,
       onTransaction: options.onTransaction,
       onSchemaChange: options.onSchemaChange,
       onRelation: options.onRelation,

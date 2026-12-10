@@ -393,8 +393,9 @@ describe("3. Per-Shape Fault Isolation in ShapeManager", () => {
       replica: "default",
     });
 
-    // Inject an unexpected runtime fault into `brokenShape.applyChanges`
-    brokenShape.applyChanges = () => {
+    // Inject an unexpected runtime fault into the shape's apply step
+    // (`applyChangesInRun` is what `ShapeManager.applyTransaction` calls).
+    brokenShape.applyChangesInRun = () => {
       throw new Error("Simulated corrupt shape state");
     };
 

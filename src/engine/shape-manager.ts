@@ -25,6 +25,7 @@ import type {
   SubsetParams,
   SubsetSnapshotResult,
   WalChange,
+  WalChangeSource,
 } from "../types.ts";
 import {
   WhereConstantError,
@@ -43,7 +44,10 @@ import {
 } from "../where/subset.ts";
 import { ShapeValidationError, buildRowKey, computeShapeKey } from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
-import { ShapeInstance } from "./shape-instance.ts";
+import {
+  ShapeInstance,
+  type ShapeTransactionRun,
+} from "./shape-instance.ts";
 import { compileSubqueryPlan } from "./subquery-tags.ts";
 
 interface ShapeRoutingMeta {
@@ -64,6 +68,44 @@ interface TableRoutingBucket {
   rowMembership: Map<string, RowMembers>;
 }
 
+/**
+ * WAL commits that arrive while a new shape's snapshot is being taken. They are
+ * replayed onto the shape once the snapshot is in, unless the snapshot already
+ * contains them.
+ */
+interface InFlightWalBuffer {
+  txs: CommittedTransaction[];
+  /**
+   * Commits whose changes could not be kept here (too large for memory, see
+   * `ApplyTransactionOptions`). If the snapshot does not contain one of them, the
+   * shape would miss it, so the snapshot is taken again.
+   */
+  unbuffered: Array<{ xid: number; lsn: bigint }>;
+}
+
+/** A shape being created: the buffer for its WAL commits and the tables it reads. */
+interface InFlightCreation {
+  buffer: InFlightWalBuffer;
+  /** `null` when the tables are not known in advance (no catalog lookup available). */
+  tables: string[] | null;
+  registered: boolean;
+}
+
+export interface ApplyTransactionOptions {
+  /**
+   * The transaction's changes in bounded pieces, in WAL order, when they are not
+   * in `tx.changes` (a transaction too large to hold in memory, #98). The pieces
+   * are applied inside the same single store transaction as `tx.changes` would be.
+   */
+  source?: WalChangeSource;
+  /**
+   * Shapes that wanted changes of this transaction which could not be kept at all
+   * (no room in memory and none on disk). They are invalidated (`409 must-refetch`)
+   * in the same store transaction that saves the replication position.
+   */
+  invalidateShapes?: Iterable<ShapeInstance>;
+}
+
 export interface ShapeManagerOptions {
   store: ShapeLogStore;
   snapshotProvider: SnapshotProvider;
@@ -75,6 +117,12 @@ export interface ShapeManagerOptions {
   stackId?: string;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  /**
+   * How many changes of one transaction are routed and applied per piece (default
+   * 1000). Memory used while applying a transaction grows with the piece, not with
+   * the transaction.
+   */
+  applyChunkChanges?: number;
   onShapeError?: (handle: string, error: Error) => void;
 }
 
@@ -87,6 +135,7 @@ export class ShapeManager {
   private readonly stackId: string;
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
+  private readonly applyChunkChanges: number;
   private readonly onShapeError?: (handle: string, error: Error) => void;
 
   public readonly partitions = new PartitionRegistry();
@@ -117,7 +166,21 @@ export class ShapeManager {
   private activeAssembler: PgOutputTransactionAssembler | null = null;
   private globalLastProcessedLsn = 0n;
 
-  private readonly inFlightWalBuffers = new Set<CommittedTransaction[]>();
+  private readonly inFlightWalBuffers = new Set<InFlightWalBuffer>();
+  /** Tables of shapes being created -> how many creations read each. */
+  private readonly inFlightCreationTables = new Map<string, number>();
+  private inFlightCreationsOnUnknownTables = 0;
+  /**
+   * Set while a transaction is being received through the WAL intake (#98):
+   * the tables on which it has already let a change go because nothing wanted it,
+   * and what to run once the transaction has been applied or abandoned.
+   */
+  private intake: {
+    droppedTables: Set<string>;
+    settled: Array<() => void>;
+    /** Shapes whose creation finished while the transaction was arriving. */
+    created: ShapeInstance[];
+  } | null = null;
   /** Entry count of each shape right after its last auto-compaction. */
   private readonly compactedEntryCounts = new WeakMap<ShapeInstance, number>();
 
@@ -130,6 +193,10 @@ export class ShapeManager {
     this.stackId = options.stackId ?? "electric-ts";
     this.autoCompactThreshold = options.autoCompactThreshold ?? 10_000;
     this.autoCompactKeepTail = options.autoCompactKeepTail ?? 500;
+    this.applyChunkChanges = Math.max(
+      1,
+      Math.floor(options.applyChunkChanges ?? 1000)
+    );
     this.onShapeError = options.onShapeError;
     this.globalLastProcessedLsn = this.store.getLastAppliedLsn();
     this.rehydratePersistedShapes(Boolean(options.deferPublicationRestore));
@@ -1075,8 +1142,20 @@ export class ShapeManager {
     }
 
     const addedPubHandles: string[] = [];
-    const walBuffer: CommittedTransaction[] = [];
+    const walBuffer: InFlightWalBuffer = { txs: [], unbuffered: [] };
     const tableKey = `${def.schema}.${def.table}`;
+    const creation: InFlightCreation = {
+      buffer: walBuffer,
+      tables: preFetchedRel
+        ? [
+            tableKey,
+            ...(preFetchedRel.children ?? []).map(
+              (child) => `${child.schema}.${child.table}`
+            ),
+          ]
+        : null,
+      registered: false,
+    };
     let bucket: TableRoutingBucket | null = null;
     const unsubs: Array<() => void> = [];
 
@@ -1104,7 +1183,12 @@ export class ShapeManager {
         }
       }
 
-      this.inFlightWalBuffers.add(walBuffer);
+      // From here on every WAL commit reaches this shape, through the buffer until
+      // the snapshot is in and through routing afterwards. If a transaction is
+      // being received right now and has already let changes on this table go,
+      // this waits until that transaction is done (see `registerInFlightCreation`).
+      const registering = this.registerInFlightCreation(creation);
+      if (registering) await registering;
 
       // Seed subquery dependency sets prior to snapshot initialization
       const seededSets = new Map<number, Set<string>>();
@@ -1201,7 +1285,12 @@ export class ShapeManager {
       // Replay any WAL commits that arrived while the snapshot query was executing.
       // Nothing awaits between the snapshot and the routing registration below, so the
       // buffer is complete and the shape receives every later commit live, in order.
-      for (const bufferedTx of walBuffer) {
+      for (const missed of walBuffer.unbuffered) {
+        if (!instance.coversTransaction(missed)) {
+          throw new SnapshotSupersededError();
+        }
+      }
+      for (const bufferedTx of walBuffer.txs) {
         const expandedChanges: WalChange[] = [];
         for (const ch of bufferedTx.changes) {
           if (ch.kind === "truncate") {
@@ -1219,7 +1308,8 @@ export class ShapeManager {
 
       bucket = bucket ?? this.ensureTableBucket(tableKey);
       this.registerShapeRouting(bucket, instance);
-      this.inFlightWalBuffers.delete(walBuffer);
+      this.unregisterInFlightCreation(creation);
+      this.intake?.created.push(instance);
 
       if (depShapes.length > 0) {
         for (const dep of depShapes) {
@@ -1263,8 +1353,195 @@ export class ShapeManager {
       }
       throw err;
     } finally {
-      this.inFlightWalBuffers.delete(walBuffer);
+      this.unregisterInFlightCreation(creation);
     }
+  }
+
+  /**
+   * Makes a shape that is being created visible to the WAL path: commits are kept
+   * in its buffer, and the intake keeps every change on its tables.
+   *
+   * The intake lets a change go as soon as nothing wants it, before the commit
+   * arrives. A shape that starts to exist in the middle of a transaction could
+   * therefore be handed the rest of that transaction without its beginning. So
+   * when the transaction being received has already let changes on one of this
+   * shape's tables go, registration waits until that transaction has been applied
+   * (or abandoned). It then happens inside the intake's own completion step,
+   * before the next transaction can begin, and the returned promise resolves.
+   * Otherwise it happens at once and nothing is returned.
+   */
+  private registerInFlightCreation(
+    creation: InFlightCreation
+  ): Promise<void> | undefined {
+    const register = (): void => {
+      creation.registered = true;
+      this.inFlightWalBuffers.add(creation.buffer);
+      if (creation.tables) {
+        for (const key of creation.tables) {
+          this.inFlightCreationTables.set(
+            key,
+            (this.inFlightCreationTables.get(key) ?? 0) + 1
+          );
+        }
+      } else {
+        this.inFlightCreationsOnUnknownTables++;
+      }
+    };
+    const intake = this.intake;
+    const mustWait =
+      intake !== null &&
+      intake.droppedTables.size > 0 &&
+      (creation.tables === null ||
+        creation.tables.some((key) => {
+          if (intake.droppedTables.has(key)) return true;
+          const root = this.partitions.rootKeyOf(key);
+          return root !== undefined && intake.droppedTables.has(root);
+        }));
+    if (!mustWait) {
+      register();
+      return undefined;
+    }
+    return new Promise<void>((resolve) => {
+      intake.settled.push(() => {
+        register();
+        resolve();
+      });
+    });
+  }
+
+  private unregisterInFlightCreation(creation: InFlightCreation): void {
+    if (!creation.registered) return;
+    creation.registered = false;
+    this.inFlightWalBuffers.delete(creation.buffer);
+    if (creation.tables) {
+      for (const key of creation.tables) {
+        const left = (this.inFlightCreationTables.get(key) ?? 1) - 1;
+        if (left <= 0) {
+          this.inFlightCreationTables.delete(key);
+        } else {
+          this.inFlightCreationTables.set(key, left);
+        }
+      }
+    } else {
+      this.inFlightCreationsOnUnknownTables = Math.max(
+        0,
+        this.inFlightCreationsOnUnknownTables - 1
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // WAL intake: deciding, while a transaction is still arriving, which of its
+  // changes any shape will need (#98).
+  // ---------------------------------------------------------------------------
+
+  /** A transaction starts to arrive. Ends the previous one if it never committed. */
+  beginTransactionIntake(): void {
+    this.endTransactionIntake();
+    this.intake = { droppedTables: new Set(), settled: [], created: [] };
+  }
+
+  /**
+   * The transaction that was arriving has been applied, or its stream ended before
+   * the commit (Postgres then sends all of it again). Shape creations that waited
+   * for it register now, before the next transaction can begin.
+   */
+  endTransactionIntake(): void {
+    const intake = this.intake;
+    if (!intake) return;
+    this.intake = null;
+    for (const settle of intake.settled) {
+      settle();
+    }
+  }
+
+  /**
+   * False when no shape reads this table (or the partitioned table it belongs to)
+   * and none is being created on it: its changes need not even be decoded.
+   */
+  wantsRelation(rel: { schema: string; table: string }): boolean {
+    if (this.inFlightCreationsOnUnknownTables > 0) return true;
+    const key = `${rel.schema}.${rel.table}`;
+    if (this.tableRouters.has(key) || this.inFlightCreationTables.has(key)) {
+      return true;
+    }
+    const root = this.partitions.rootKeyOf(key);
+    if (
+      root !== undefined &&
+      (this.tableRouters.has(root) || this.inFlightCreationTables.has(root))
+    ) {
+      return true;
+    }
+    if (this.intake) {
+      this.intake.droppedTables.add(key);
+      if (root !== undefined) this.intake.droppedTables.add(root);
+    }
+    return false;
+  }
+
+  /**
+   * False only when applying this change would do nothing for every shape, and no
+   * shape that is being created could need it. The answer comes from the same
+   * routing (`collectCandidateShapes`) that `applyTransaction` uses, narrowed by
+   * `ShapeInstance.wantsChange` for shapes whose filter the routing cannot index.
+   *
+   * With `wanting`, every shape that wants the change is added to it (used when a
+   * transaction's changes cannot be kept and those shapes have to be dropped).
+   */
+  wantsChange(change: WalChange, wanting?: Set<ShapeInstance>): boolean {
+    if (change.kind === "truncate") {
+      return true;
+    }
+    let wanted = this.inFlightCreationsOnUnknownTables > 0;
+    if (wanted && !wanting) return true;
+
+    const expanded = this.partitions.hasAnyPartitions()
+      ? this.partitions.expandDmlChange(change)
+      : [change];
+    for (const piece of expanded) {
+      const tableKey = `${piece.relation.schema}.${piece.relation.table}`;
+      if (this.inFlightCreationTables.has(tableKey)) {
+        if (!wanting) return true;
+        wanted = true;
+      }
+      const bucket = this.tableRouters.get(tableKey);
+      if (!bucket) continue;
+
+      for (const shape of this.collectCandidateShapes(bucket, piece)) {
+        if (shape.isInvalidated) continue;
+        if (bucket.complexFiltered.has(shape) && !shape.wantsChange(piece)) {
+          continue;
+        }
+        if (!wanting) return true;
+        wanted = true;
+        wanting.add(shape);
+      }
+
+      // Without the full old row (replica identity not FULL) an update or delete
+      // cannot be matched against the equality index, and the row may have entered
+      // a shape earlier in this same transaction. Keep it for every indexed shape.
+      if (piece.kind !== "insert" && piece.oldRow === null) {
+        for (const valMap of bucket.equalityIndex.values()) {
+          for (const set of valMap.values()) {
+            for (const shape of set) {
+              if (shape.isInvalidated) continue;
+              if (!wanting) return true;
+              wanted = true;
+              wanting.add(shape);
+            }
+          }
+        }
+      }
+    }
+
+    if (!wanted && this.intake) {
+      for (const piece of expanded) {
+        this.intake.droppedTables.add(
+          `${piece.relation.schema}.${piece.relation.table}`
+        );
+      }
+    }
+    return wanted;
   }
 
   /**
@@ -1359,22 +1636,43 @@ export class ShapeManager {
    * Routes a committed WAL transaction across all matching Shapes in O(1) per equality key.
    * Synchronous WAL mutations execute immediately before returning a Promise if subquery
    * move-in snapshots require async Postgres queries.
+   *
+   * The changes are routed and applied in pieces of `applyChunkChanges` (or the
+   * pieces `options.source` hands out), all inside one store transaction, so what
+   * is held in memory while applying does not grow with the transaction (#98).
    */
-  applyTransaction(tx: CommittedTransaction): void | Promise<void> {
-    for (const buf of this.inFlightWalBuffers) {
-      buf.push(tx);
+  applyTransaction(
+    tx: CommittedTransaction,
+    options?: ApplyTransactionOptions
+  ): void | Promise<void> {
+    const source = options?.source;
+    const invalidateShapes = options?.invalidateShapes;
+    if (source || invalidateShapes) {
+      // The changes are not (all) in `tx.changes`, so they cannot be kept for the
+      // shapes being created: those take their snapshot again unless it has them.
+      for (const buf of this.inFlightWalBuffers) {
+        buf.unbuffered.push({ xid: tx.xid, lsn: tx.lsn });
+      }
+    } else {
+      for (const buf of this.inFlightWalBuffers) {
+        buf.txs.push(tx);
+      }
     }
 
     if (tx.lsn > this.globalLastProcessedLsn) {
       this.globalLastProcessedLsn = tx.lsn;
     }
 
-    if (tx.changes.length === 0) {
+    if (tx.changes.length === 0 && !source && !invalidateShapes) {
       if (tx.lsn > 0n) {
         this.store.setLastAppliedLsn(tx.lsn);
       }
       return;
     }
+
+    const pieces: Iterable<WalChange[]> = source
+      ? source.chunks()
+      : sliceChanges(tx.changes, this.applyChunkChanges);
 
     // Every shape write for this WAL commit and the saved replication position go
     // into one store transaction, so a crash can never persist one without the other.
@@ -1385,7 +1683,7 @@ export class ShapeManager {
       this.invalidatedInStoreTx = invalidatedInTx;
       try {
         mutatedDependencyShapes = this.store.transaction(() =>
-          this.applyTransactionWrites(tx, touched)
+          this.applyTransactionWrites(tx, pieces, touched, invalidateShapes)
         );
         this.invalidatedInStoreTx = null;
       } catch (err) {
@@ -1413,7 +1711,12 @@ export class ShapeManager {
         throw err;
       }
     } else {
-      mutatedDependencyShapes = this.applyTransactionWrites(tx, touched);
+      mutatedDependencyShapes = this.applyTransactionWrites(
+        tx,
+        pieces,
+        touched,
+        invalidateShapes
+      );
     }
 
     const markedFlushes = this.takeMarkedDependencyFlushes();
@@ -1428,64 +1731,142 @@ export class ShapeManager {
 
   private applyTransactionWrites(
     tx: CommittedTransaction,
-    touched: ShapeInstance[]
+    pieces: Iterable<WalChange[]>,
+    touched: ShapeInstance[],
+    invalidateShapes?: Iterable<ShapeInstance>
   ): ShapeInstance[] {
-    const perShapeChanges = new Map<ShapeInstance, WalChange[]>();
+    // One run per shape for the whole transaction. `null`: the transaction is not
+    // for that shape (its snapshot has it already), or the shape failed part-way.
+    const runs = new Map<ShapeInstance, ShapeTransactionRun | null>();
     const rawTruncatedTables = new Set<string>();
-    const hasPartitions = this.partitions.hasAnyPartitions();
+    const mutatedDependencyShapes: ShapeInstance[] = [];
 
-    for (const rawChange of tx.changes) {
-      if (rawChange.kind === "truncate") {
-        for (const rel of rawChange.relations) {
-          rawTruncatedTables.add(`${rel.schema}.${rel.table}`);
+    const afterShapeApplied = (
+      shape: ShapeInstance,
+      run: ShapeTransactionRun
+    ): void => {
+      if (run.didMutateRows && shape.hasProjectionSubscribers) {
+        mutatedDependencyShapes.push(shape);
+      }
+      this.maybeAutoCompact(shape);
+    };
+
+    // Shapes that cannot be given all of their changes are dropped before anything
+    // is applied, so none of them is written a part of the transaction first.
+    if (invalidateShapes) {
+      const lost = new Set(invalidateShapes);
+      // A shape whose creation finished while the transaction was arriving was not
+      // a shape yet when its changes were let go. Its snapshot normally contains
+      // the transaction; when it does not, it is dropped as well.
+      for (const shape of this.intake?.created ?? []) {
+        if (!shape.coversTransaction(tx)) lost.add(shape);
+      }
+      for (const shape of lost) {
+        if (shape.isInvalidated) continue;
+        this.invalidateShapeInstance(
+          shape,
+          `${Date.now()}-${randomUUID().slice(0, 12)}`
+        );
+      }
+    }
+
+    const iterator = pieces[Symbol.iterator]();
+    let next = iterator.next();
+    while (!next.done) {
+      const piece = next.value;
+      // Looking one piece ahead tells the shapes in this piece whether it is the
+      // transaction's last, so a transaction that fits one piece is written with
+      // one store call per shape.
+      next = iterator.next();
+      const isLastPiece = next.done === true;
+
+      const hasPartitions = this.partitions.hasAnyPartitions();
+      const perShapeChanges = new Map<ShapeInstance, WalChange[]>();
+      for (const rawChange of piece) {
+        if (rawChange.kind === "truncate") {
+          for (const rel of rawChange.relations) {
+            rawTruncatedTables.add(`${rel.schema}.${rel.table}`);
+          }
+          continue;
         }
-        continue;
+
+        const expandedChanges = hasPartitions
+          ? this.partitions.expandDmlChange(rawChange)
+          : [rawChange];
+        for (const change of expandedChanges) {
+          const tableKey = `${change.relation.schema}.${change.relation.table}`;
+          const bucket = this.tableRouters.get(tableKey);
+          if (!bucket) continue;
+
+          const candidates = this.collectCandidateShapes(bucket, change);
+          for (const shape of candidates) {
+            if (shape.isInvalidated) continue;
+            let list = perShapeChanges.get(shape);
+            if (!list) {
+              list = [];
+              perShapeChanges.set(shape, list);
+            }
+            list.push(change);
+          }
+        }
       }
 
-      const expandedChanges = hasPartitions
-        ? this.partitions.expandDmlChange(rawChange)
-        : [rawChange];
-      for (const change of expandedChanges) {
-        const tableKey = `${change.relation.schema}.${change.relation.table}`;
-        const bucket = this.tableRouters.get(tableKey);
-        if (!bucket) continue;
-
-        const candidates = this.collectCandidateShapes(bucket, change);
-        for (const shape of candidates) {
-          if (shape.isInvalidated) continue;
-          let list = perShapeChanges.get(shape);
-          if (!list) {
-            list = [];
-            perShapeChanges.set(shape, list);
+      for (const [shape, changes] of perShapeChanges) {
+        if (shape.isInvalidated) continue;
+        let run = runs.get(shape);
+        if (run === undefined) {
+          touched.push(shape);
+          try {
+            run = shape.beginTransaction(tx);
+          } catch (err) {
+            this.isolateShapeError(shape, err);
+            run = null;
           }
-          list.push(change);
+          runs.set(shape, run);
+        }
+        if (!run) continue;
+        const activeRun = run;
+        try {
+          // Nested store transaction (a savepoint): if this shape fails part-way, only
+          // its own writes are undone and sibling shapes still commit.
+          if (this.store.transaction) {
+            this.store.transaction(() =>
+              shape.applyChangesInRun(activeRun, changes, isLastPiece)
+            );
+          } else {
+            shape.applyChangesInRun(activeRun, changes, isLastPiece);
+          }
+          if (isLastPiece) {
+            afterShapeApplied(shape, activeRun);
+          }
+        } catch (err) {
+          // Per-shape fault isolation: isolate a failing shape via `409 must-refetch`
+          // without crashing the WAL replication loop or affecting sibling shapes.
+          // What earlier pieces wrote for it is deleted with the shape.
+          runs.set(shape, null);
+          this.isolateShapeError(shape, err);
         }
       }
     }
 
-    const mutatedDependencyShapes: ShapeInstance[] = [];
-
-    for (const [shape, changes] of perShapeChanges) {
-      touched.push(shape);
+    // Shapes whose last changes were in an earlier piece still hold back their
+    // final log entry.
+    for (const [shape, run] of runs) {
+      if (!run || run.finished || shape.isInvalidated) continue;
       try {
-        // Nested store transaction (a savepoint): if this shape fails part-way, only
-        // its own writes are undone and sibling shapes still commit.
-        const { didMutateRows } = this.store.transaction
-          ? this.store.transaction(() => shape.applyChanges(tx, changes))
-          : shape.applyChanges(tx, changes);
-        if (didMutateRows && shape.hasProjectionSubscribers) {
-          mutatedDependencyShapes.push(shape);
+        if (this.store.transaction) {
+          this.store.transaction(() => shape.finishTransaction(run));
+        } else {
+          shape.finishTransaction(run);
         }
-        this.maybeAutoCompact(shape);
+        afterShapeApplied(shape, run);
       } catch (err) {
-        // Per-shape fault isolation: isolate a failing shape via `409 must-refetch`
-        // without crashing the WAL replication loop or affecting sibling shapes.
         this.isolateShapeError(shape, err);
       }
     }
 
     if (rawTruncatedTables.size > 0) {
-      const expandedTruncates = hasPartitions
+      const expandedTruncates = this.partitions.hasAnyPartitions()
         ? this.partitions.expandTruncatedTables(rawTruncatedTables)
         : rawTruncatedTables;
       for (const tableKey of expandedTruncates) {
@@ -2004,6 +2385,23 @@ export class ShapeManager {
     }
 
     return out;
+  }
+}
+
+/**
+ * Cuts a transaction's changes into pieces of at most `size`. A transaction that
+ * fits one piece is handed out as it is, without a copy.
+ */
+function* sliceChanges(
+  changes: WalChange[],
+  size: number
+): Generator<WalChange[]> {
+  if (changes.length <= size) {
+    if (changes.length > 0) yield changes;
+    return;
+  }
+  for (let start = 0; start < changes.length; start += size) {
+    yield changes.slice(start, start + size);
   }
 }
 

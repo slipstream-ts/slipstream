@@ -5,6 +5,10 @@
  * `Begin` and `Commit`, detects relation schema changes (`ALTER TABLE`),
  * handles unchanged TOAST column markers (`'u'`), and emits atomic
  * `CommittedTransaction` batches.
+ *
+ * With `AssemblerCallbacks.onBegin` the changes are not buffered here: they go to a
+ * `TransactionChangeSink` one by one, which keeps only what is needed and can move
+ * a large transaction to disk (`src/engine/wal-intake.ts`).
  */
 
 import { Buffer } from "node:buffer";
@@ -50,7 +54,31 @@ export interface SchemaChangeEvent {
   current: RelationInfo;
 }
 
+/**
+ * Takes the changes of one transaction as they are decoded, instead of the
+ * assembler keeping them all until the commit (#98). Whoever hands out the sink
+ * decides what to keep; `CommittedTransaction.changes` is then empty at the commit.
+ */
+export interface TransactionChangeSink {
+  /**
+   * False when nobody reads this table: the change is skipped without decoding
+   * its row. Optional; without it every change is decoded and pushed.
+   */
+  wantsRelation?(relation: RelationInfo): boolean;
+  /**
+   * One decoded change, in WAL order. `wireBytes` is the size of its pgoutput
+   * message (0 when the change did not come from a binary frame).
+   */
+  push(change: WalChange, wireBytes: number): void;
+}
+
 export interface AssemblerCallbacks {
+  /**
+   * Called at `Begin`. Returning a sink makes the assembler hand every change of
+   * the transaction to it as it arrives; returning nothing keeps them in
+   * `CommittedTransaction.changes` as before.
+   */
+  onBegin?: (xid: number) => TransactionChangeSink | null | undefined | void;
   onTransaction?: (tx: CommittedTransaction) => void | Promise<void>;
   onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
   onRelation?: (relation: RelationInfo) => void | Promise<void>;
@@ -61,7 +89,12 @@ interface InFlightTx {
   finalLsn: bigint;
   commitTimestampUs: bigint;
   changes: WalChange[];
+  sink: TransactionChangeSink | null;
 }
+
+const TAG_INSERT = 0x49; // 'I'
+const TAG_UPDATE = 0x55; // 'U'
+const TAG_DELETE = 0x44; // 'D'
 
 export class PgOutputTransactionAssembler {
   private readonly relations = new Map<number, RelationInfo>();
@@ -101,6 +134,23 @@ export class PgOutputTransactionAssembler {
   pushBinaryFrame(
     payload: Uint8Array
   ): CommittedTransaction | null | Promise<CommittedTransaction | null> {
+    // A row change on a table nobody reads is dropped before its row is decoded.
+    const sink = this.currentTx?.sink;
+    if (sink?.wantsRelation && payload.byteLength >= 5) {
+      const tag = payload[0];
+      if (tag === TAG_INSERT || tag === TAG_UPDATE || tag === TAG_DELETE) {
+        const oid =
+          ((payload[1]! << 24) |
+            (payload[2]! << 16) |
+            (payload[3]! << 8) |
+            payload[4]!) >>>
+          0;
+        const rel = this.relations.get(oid);
+        if (rel && !sink.wantsRelation(rel)) {
+          return null;
+        }
+      }
+    }
     const msg = decodePgOutputMessage(payload);
     if (
       msg.tag === "insert" ||
@@ -113,14 +163,15 @@ export class PgOutputTransactionAssembler {
       msg.tag === "message" ||
       msg.tag === "unsupported"
     ) {
-      this.applySyncMessage(msg);
+      this.applySyncMessage(msg, payload.byteLength);
       return null;
     }
     return this.pushMessage(msg);
   }
 
   private applySyncMessage(
-    msg: Exclude<PgOutputMessage, { tag: "relation" } | { tag: "commit" }>
+    msg: Exclude<PgOutputMessage, { tag: "relation" } | { tag: "commit" }>,
+    wireBytes = 0
   ): void {
     switch (msg.tag) {
       case "type": {
@@ -137,6 +188,7 @@ export class PgOutputTransactionAssembler {
           finalLsn: msg.finalLsn,
           commitTimestampUs: msg.commitTimestampUs,
           changes: [],
+          sink: this.callbacks.onBegin?.(msg.xid) ?? null,
         };
         return;
       }
@@ -147,11 +199,15 @@ export class PgOutputTransactionAssembler {
       case "insert": {
         const tx = this.ensureTx();
         const rel = this.requireRelation(msg.relationOid);
-        tx.changes.push({
-          kind: "insert",
-          relation: rel,
-          newRow: decodeTupleRowOnly(rel, msg.newTuple),
-        });
+        this.keepChange(
+          tx,
+          {
+            kind: "insert",
+            relation: rel,
+            newRow: decodeTupleRowOnly(rel, msg.newTuple),
+          },
+          wireBytes
+        );
         return;
       }
       case "update": {
@@ -179,14 +235,18 @@ export class PgOutputTransactionAssembler {
           }
         }
 
-        tx.changes.push({
-          kind: "update",
-          relation: rel,
-          oldRow,
-          keyRow,
-          newRow,
-          unchangedToastColumns: unchangedColumns,
-        });
+        this.keepChange(
+          tx,
+          {
+            kind: "update",
+            relation: rel,
+            oldRow,
+            keyRow,
+            newRow,
+            unchangedToastColumns: unchangedColumns,
+          },
+          wireBytes
+        );
         return;
       }
       case "delete": {
@@ -201,12 +261,16 @@ export class PgOutputTransactionAssembler {
           keyRow = decodeTupleRowOnly(rel, msg.oldTuple, true);
         }
 
-        tx.changes.push({
-          kind: "delete",
-          relation: rel,
-          oldRow,
-          keyRow,
-        });
+        this.keepChange(
+          tx,
+          {
+            kind: "delete",
+            relation: rel,
+            oldRow,
+            keyRow,
+          },
+          wireBytes
+        );
         return;
       }
       case "truncate": {
@@ -214,12 +278,16 @@ export class PgOutputTransactionAssembler {
         const relations = msg.relationOids.map((oid) =>
           this.requireRelation(oid)
         );
-        tx.changes.push({
-          kind: "truncate",
-          relations,
-          cascade: msg.cascade,
-          restartIdentity: msg.restartIdentity,
-        });
+        this.keepChange(
+          tx,
+          {
+            kind: "truncate",
+            relations,
+            cascade: msg.cascade,
+            restartIdentity: msg.restartIdentity,
+          },
+          wireBytes
+        );
         return;
       }
     }
@@ -348,9 +416,18 @@ export class PgOutputTransactionAssembler {
         finalLsn: 0n,
         commitTimestampUs: 0n,
         changes: [],
+        sink: this.callbacks.onBegin?.(0) ?? null,
       };
     }
     return this.currentTx;
+  }
+
+  private keepChange(tx: InFlightTx, change: WalChange, wireBytes: number): void {
+    if (tx.sink) {
+      tx.sink.push(change, wireBytes);
+    } else {
+      tx.changes.push(change);
+    }
   }
 
   private requireRelation(oid: number): RelationInfo {

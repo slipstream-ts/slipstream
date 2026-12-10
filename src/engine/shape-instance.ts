@@ -86,6 +86,22 @@ export interface SubqueryProjectionSubscriber {
   ) => void | Promise<void>;
 }
 
+/**
+ * One committed transaction being applied to one shape, possibly in several pieces
+ * (see `ShapeInstance.applyChangesInRun`).
+ */
+export interface ShapeTransactionRun {
+  readonly tx: CommittedTransaction;
+  /** The transaction part of every offset this transaction gets in the shape's log. */
+  readonly txOffset: bigint;
+  /** Position of the next log entry inside the transaction. */
+  opIdx: number;
+  /** Last entry of the previous piece, not stored yet (it may be the transaction's last). */
+  heldBack: StoredLogEntry | null;
+  didMutateRows: boolean;
+  finished: boolean;
+}
+
 function shallowArrayEquals<T>(
   a: readonly T[] | undefined,
   b: readonly T[] | undefined
@@ -659,24 +675,85 @@ export class ShapeInstance {
   }
 
   /**
-   * Applies relevant changes from a committed Postgres WAL transaction.
-   * Uses `pgSnapshot` (`xmin`/`xmax`/`xip_list`) when available, falling back to `lsn <= snapshotLsn`.
+   * True when this shape's initial snapshot already contains the transaction, so it
+   * must not be applied again. Uses `pgSnapshot` (`xmin`/`xmax`/`xip_list`) when
+   * available, falling back to `lsn <= snapshotLsn`.
    */
-  applyChanges(
+  coversTransaction(tx: { xid: number; lsn: bigint }): boolean {
+    if (this.pgSnapshot && tx.xid > 0) {
+      return isVisibleInSnapshot(tx.xid, this.pgSnapshot);
+    }
+    return tx.lsn > 0n && tx.lsn <= this.snapshotLsn;
+  }
+
+  /**
+   * False only when `applyChangesInRun` would do nothing with this change, whatever
+   * else its transaction holds: no log entry, no row written, no row removed. The
+   * WAL intake asks before it keeps a change of a large transaction (#98), so this
+   * has to stay in step with the per-change decisions in `applyChangesInRun`:
+   *
+   * - insert: applied when the new row passes the filter;
+   * - update and delete: applied when the row is stored for this shape, or the old
+   *   row passes the filter, or (update) the new row does.
+   *
+   * A row can only get into the shape earlier in the same transaction through a
+   * change whose new image passes the filter, and that image is the old image of
+   * the next change to the row, so looking at the images and at the stored row is
+   * enough. Whenever that reasoning does not hold (no full old image, a subquery
+   * filter, an evaluation error) the answer is `true`.
+   */
+  wantsChange(change: Exclude<WalChange, { kind: "truncate" }>): boolean {
+    if (this.invalidated) return false;
+    if (!this.initialized || this.subqueryPlan || !this.whereFilter) return true;
+    if (
+      change.relation.schema !== this.definition.schema ||
+      change.relation.table !== this.definition.table
+    ) {
+      return false;
+    }
+    const rel = this.relation;
+    const filter = this.whereFilter;
+    try {
+      if (change.kind === "insert") {
+        return filter.evaluate(change.newRow, rel, this.subqueryValues);
+      }
+      const oldRow = change.oldRow;
+      if (!oldRow) return true;
+      if (change.kind === "update") {
+        if (
+          filter.evaluate(
+            { ...oldRow, ...change.newRow },
+            rel,
+            this.subqueryValues
+          )
+        ) {
+          return true;
+        }
+      }
+      if (filter.evaluate(oldRow, rel, this.subqueryValues)) return true;
+      return this.store.getRowState(this.handle, buildRowKey(rel, oldRow)) !== null;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Starts applying a committed transaction to this shape. Returns `null` when the
+   * transaction is not for this shape at all: the shape is not live, its snapshot
+   * already contains the transaction, or its log already holds it (a resend after a
+   * restart). The decision is made once per transaction, before any of its changes
+   * is applied, however many pieces the changes then arrive in.
+   */
+  beginTransaction(
     tx: CommittedTransaction,
-    changes: WalChange[],
     startingOpIndex = 0
-  ): { nextOpIndex: number; didMutateRows: boolean } {
+  ): ShapeTransactionRun | null {
     if (this.invalidated || !this.initialized) {
-      return { nextOpIndex: startingOpIndex, didMutateRows: false };
+      return null;
     }
 
-    if (this.pgSnapshot && tx.xid > 0) {
-      if (isVisibleInSnapshot(tx.xid, this.pgSnapshot)) {
-        return { nextOpIndex: startingOpIndex, didMutateRows: false };
-      }
-    } else if (tx.lsn > 0n && tx.lsn <= this.snapshotLsn) {
-      return { nextOpIndex: startingOpIndex, didMutateRows: false };
+    if (this.coversTransaction(tx)) {
+      return null;
     }
 
     // Guard against duplicate WAL replay on crash/restart recovery: if this shape
@@ -690,7 +767,7 @@ export class ShapeInstance {
         parsedLatest.txOffset < 1_000_000_000_000_000n &&
         tx.lsn <= parsedLatest.txOffset
       ) {
-        return { nextOpIndex: startingOpIndex, didMutateRows: false };
+        return null;
       }
     }
 
@@ -698,11 +775,62 @@ export class ShapeInstance {
       this.globalLastSeenLsn = tx.lsn;
     }
 
-    const txOffset = this.nextMonotonicTxOffset(tx.lsn);
+    return {
+      tx,
+      txOffset: this.nextMonotonicTxOffset(tx.lsn),
+      opIdx: startingOpIndex,
+      heldBack: null,
+      didMutateRows: false,
+      finished: false,
+    };
+  }
+
+  /**
+   * Applies relevant changes from a committed Postgres WAL transaction.
+   * Uses `pgSnapshot` (`xmin`/`xmax`/`xip_list`) when available, falling back to `lsn <= snapshotLsn`.
+   */
+  applyChanges(
+    tx: CommittedTransaction,
+    changes: WalChange[],
+    startingOpIndex = 0
+  ): { nextOpIndex: number; didMutateRows: boolean } {
+    const run = this.beginTransaction(tx, startingOpIndex);
+    if (!run) {
+      return { nextOpIndex: startingOpIndex, didMutateRows: false };
+    }
+    return this.applyChangesInRun(run, changes, true);
+  }
+
+  /**
+   * Applies one piece of a transaction's changes. A large transaction is applied in
+   * several pieces so that its log entries never have to be in memory all at once
+   * (#98); the caller keeps every piece inside one store transaction, so the shape's
+   * log still changes atomically.
+   *
+   * Until the final piece (`isFinal`, or `finishTransaction`) the shape does not
+   * announce anything: its latest offset stays where it was and no waiting request
+   * is woken. The last log entry of each piece is held back, because the last entry
+   * of the whole transaction carries `last: true` and only the final piece knows
+   * which one that is.
+   */
+  applyChangesInRun(
+    run: ShapeTransactionRun,
+    changes: WalChange[],
+    isFinal: boolean
+  ): { nextOpIndex: number; didMutateRows: boolean } {
+    if (this.invalidated || run.finished) {
+      return { nextOpIndex: run.opIdx, didMutateRows: run.didMutateRows };
+    }
+    const tx = run.tx;
+    const txOffset = run.txOffset;
     const entries: StoredLogEntry[] = [];
+    if (run.heldBack) {
+      entries.push(run.heldBack);
+      run.heldBack = null;
+    }
     const rowMutations: RowStateMutation[] = [];
     const batchRowOverlay = new Map<string, RowData | null>();
-    let opIdx = startingOpIndex;
+    let opIdx = run.opIdx;
 
     const getEffectiveRow = (key: string): RowData | null => {
       if (batchRowOverlay.has(key)) {
@@ -1115,9 +1243,54 @@ export class ShapeInstance {
       }
     }
 
-    const didMutateRows = rowMutations.length > 0;
+    run.opIdx = opIdx;
+    if (rowMutations.length > 0) {
+      run.didMutateRows = true;
+    }
+    if (!isFinal && entries.length > 0) {
+      run.heldBack = entries.pop()!;
+    }
+    this.storeRunPiece(run, entries, rowMutations, isFinal);
+    return { nextOpIndex: opIdx, didMutateRows: run.didMutateRows };
+  }
+
+  /**
+   * Ends a transaction whose last piece was applied with `isFinal` false: stores the
+   * entry that was held back, marked as the transaction's last, and announces the
+   * new offset. Does nothing if the run already finished.
+   */
+  finishTransaction(run: ShapeTransactionRun): {
+    nextOpIndex: number;
+    didMutateRows: boolean;
+  } {
+    if (!run.finished && !this.invalidated) {
+      const entries: StoredLogEntry[] = [];
+      if (run.heldBack) {
+        entries.push(run.heldBack);
+        run.heldBack = null;
+      }
+      this.storeRunPiece(run, entries, [], true);
+    }
+    return { nextOpIndex: run.opIdx, didMutateRows: run.didMutateRows };
+  }
+
+  /**
+   * Writes one piece of a transaction to the store. Only the final piece moves the
+   * shape's latest offset and wakes waiting requests. Because the last entry of
+   * every earlier piece was held back, the final piece has entries exactly when the
+   * transaction produced any.
+   */
+  private storeRunPiece(
+    run: ShapeTransactionRun,
+    entries: StoredLogEntry[],
+    rowMutations: RowStateMutation[],
+    isFinal: boolean
+  ): void {
+    if (isFinal) {
+      run.finished = true;
+    }
     if (entries.length > 0 || rowMutations.length > 0) {
-      if (entries.length > 0) {
+      if (isFinal && entries.length > 0) {
         const lastEntry = entries[entries.length - 1]!;
         const lastMsg = lastEntry.message;
         if ("key" in lastMsg) {
@@ -1137,12 +1310,10 @@ export class ShapeInstance {
       if (rowMutations.length > 0) {
         this.applyRowMutationsToSubscribers(rowMutations);
       }
-      if (entries.length > 0) {
+      if (isFinal && entries.length > 0) {
         this.notifyChanges();
       }
     }
-
-    return { nextOpIndex: opIdx, didMutateRows };
   }
 
   /**

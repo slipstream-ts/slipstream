@@ -214,6 +214,8 @@ export default defineAuth({
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
+| `ELECTRIC_MAX_TX_MEMORY_MB` | heap limit / 16, between `8` and `64` | Memory for the changes of one Postgres transaction that shapes or live queries read. Past it, changes for shapes go to a spill file |
+| `ELECTRIC_MAX_TX_SPILL_MB` | `4096` | Largest spill file for one transaction (`0` = never spill; shapes that want more than fits in memory get `409`) |
 
 Recommended Postgres settings (including `max_slot_wal_keep_size`) and tuning for 256–512 MB machines are in [docs/deploy-tuning.md](docs/deploy-tuning.md).
 

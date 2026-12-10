@@ -98,6 +98,54 @@ the numbers.
 | `MALLOC_ARENA_MAX` | glibc default | `2` | Fewer malloc arenas for SQLite and worker threads; about 50 MB less RSS in the profile. |
 | `NODE_OPTIONS` | – | `--max-old-space-size=160` on 256 MB, `--max-old-space-size=256` on 512 MB | Makes V8 collect garbage before the container limit is hit instead of growing the heap. |
 
+## Large transactions (backfills, migrations, bulk deletes)
+
+Postgres sends a transaction to electric-ts only after it has committed, all of it at once, and
+sends it again after a restart until electric-ts confirms it. What electric-ts does with it:
+
+1. **Rows nothing reads are dropped as they arrive.** A row counts as read when a shape or a live
+   query would do something with it: the same routing that applies a commit decides. A bulk write
+   to a table nobody syncs, or to the part of a table outside every shape's filter, costs CPU to
+   skip (about 3 ms per 1,000 rows) and no memory.
+2. **Rows shapes read are kept in memory up to `ELECTRIC_MAX_TX_MEMORY_MB`**, then written to a
+   spill file next to `shapes.sqlite` (the system's temporary directory when the store is in
+   memory). At the commit they are read back and applied in pieces of 1,000 inside one SQLite
+   transaction, so clients see the commit whole or not at all, as before, and a crash in the middle
+   leaves nothing of it behind.
+3. **When the spill file cannot take them** (disk full, `ELECTRIC_MAX_TX_SPILL_MB` reached or set
+   to `0`), the shapes that wanted the rows are dropped: their clients get `409 must-refetch` and
+   load the shape again from Postgres. Other shapes are not affected.
+4. **Live queries (`/v1/query`) are not spilled.** A live query is maintained from the complete
+   change set of a transaction. When a transaction has more rows for live queries than
+   `ELECTRIC_MAX_TX_MEMORY_MB`, the queries that read those rows are dropped the same way (`409`,
+   the client gets a fresh answer) and the rest carry on.
+
+In every case the process keeps running and the replication position moves past the transaction,
+so Postgres does not send it again. The server logs one line when it starts to spill and one with
+the counts when the transaction is applied.
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `ELECTRIC_MAX_TX_MEMORY_MB` | heap limit / 16, between `8` and `64` | Estimated memory for one transaction's kept changes, counted once for shapes and once for live queries. Lower it on very small machines; raise it if live queries are dropped on bulk writes and you have the memory. |
+| `ELECTRIC_MAX_TX_SPILL_MB` | `4096` | Largest spill file. The file holds the rows as JSON (211 bytes for a row of 190 bytes on the wire), exists only while the transaction is being received and applied, and is removed afterwards (also after a crash). `0` turns spilling off. |
+
+Measured with a 256 MiB heap (`--max-old-space-size=256`), rows of about 200 bytes:
+
+| One transaction of | Before | Now |
+| :--- | :--- | :--- |
+| 300,000 rows no shape reads | 251 MiB more memory while it arrives | 5 MiB |
+| 1,500,000 rows no shape reads | the process ends with a heap out-of-memory error, again after every restart | applied, nothing ends |
+| 1,000,000 rows one shape reads | the process ends the same way | delivered in 28 to 34 s; peak 414 MiB of anonymous memory with the defaults, 371 MiB with the small-machine settings above; 203 MB spill file |
+
+What is left: while a large transaction that shapes read is applied to SQLite, the server answers
+nothing else (about 17 ms per 1,000 rows, so 17 s for a million). Keep health-check timeouts
+above that if you run bulk writes on synced rows, or a supervisor may restart the server in the
+middle; the transaction is then sent again from the start.
+
+A shape or live query that is created while a transaction is arriving waits for that transaction
+(shapes) or answers `503` so the client retries (live queries) when the transaction has already
+dropped rows on its table. This lasts as long as the transaction takes to arrive.
+
 To profile your own workload:
 
 ```bash

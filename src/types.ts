@@ -316,6 +316,14 @@ export interface CommittedTransaction {
 }
 
 /**
+ * The changes of one transaction, readable in bounded pieces in WAL order. Used
+ * for a transaction that is too large to hold in memory as one array (#98).
+ */
+export interface WalChangeSource {
+  chunks(): Iterable<WalChange[]>;
+}
+
+/**
  * Snapshot query result returned when initializing a new Shape from Postgres.
  */
 export interface TableSnapshot {
