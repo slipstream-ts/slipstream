@@ -1008,6 +1008,11 @@ export class LiveQueryManager implements ResourceGuardQueryTarget {
 
   private readonly byHandle = new Map<string, LiveQueryInstance>();
   private readonly byQueryKey = new Map<string, LiveQueryInstance>();
+  /** Tracks last compacted offset per query so repeated pressure ticks skip unchanged logs. */
+  private readonly lastPressureCompactedOffset = new WeakMap<
+    LiveQueryInstance,
+    string
+  >();
   private readonly pushdownsByHandle = new Map<
     string,
     ReadonlyMap<string, TablePushdownPredicate>
@@ -1480,12 +1485,23 @@ export class LiveQueryManager implements ResourceGuardQueryTarget {
     return totalRemoved;
   }
 
-  public compactAllQueries(options?: CompactionOptions): number {
+  public compactAllQueries(
+    options?: CompactionOptions & { maxCount?: number }
+  ): number {
+    const maxCount = options?.maxCount ?? 8;
+    let processed = 0;
     let compacted = 0;
     for (const inst of this.byHandle.values()) {
+      if (processed >= maxCount) break;
       if (inst.isInvalidated()) continue;
+      const curOff = inst.getLatestOffset();
+      if (this.lastPressureCompactedOffset.get(inst) === curOff) {
+        continue;
+      }
+      processed++;
       try {
         const stats = inst.compact(options);
+        this.lastPressureCompactedOffset.set(inst, inst.getLatestOffset());
         if (stats.removedEntries > 0) compacted++;
       } catch (err) {
         this.isolateQueryError(

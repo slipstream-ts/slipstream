@@ -65,13 +65,19 @@ export interface ResourceGuardShapeTarget {
   evictStaleShapes(options: { ttlMs?: number; maxShapes?: number }): number;
   listEvictionCandidates(options?: { idleOnly?: boolean }): EvictionCandidate[];
   evictShapeByHandle(handle: string): boolean;
-  compactAllShapes(options?: { purgeTombstones?: boolean }): number;
+  compactAllShapes(options?: {
+    purgeTombstones?: boolean;
+    maxCount?: number;
+  }): number;
 }
 
 export interface ResourceGuardQueryTarget {
   listEvictionCandidates(options?: { idleOnly?: boolean }): EvictionCandidate[];
   evictQueryByHandle(handle: string): boolean;
-  compactAllQueries(options?: { purgeTombstones?: boolean }): number;
+  compactAllQueries(options?: {
+    purgeTombstones?: boolean;
+    maxCount?: number;
+  }): number;
 }
 
 export interface ResourceGuardStorageTarget {

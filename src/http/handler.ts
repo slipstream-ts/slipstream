@@ -729,6 +729,20 @@ export function createElectricCoreHandler(
             }
           }
 
+          if (
+            options.isRejectingNewResources?.() &&
+            !shapeManager.getActiveShapeByDefinition(parsedReq.definition)
+          ) {
+            const plan = jsonErrorPlan(
+              "Server disk space is critically low, retry shortly",
+              503,
+              sendCacheHeaders
+            );
+            plan.headers["retry-after"] = "5";
+            plan.headers["cache-control"] = "no-store";
+            return plan;
+          }
+
           let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
           try {
             const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);

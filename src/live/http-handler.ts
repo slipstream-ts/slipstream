@@ -1331,7 +1331,6 @@ export function createLiveQueryHttpHandler(
     let handleStale: boolean;
     if (
       options.isRejectingNewResources?.() &&
-      (!requestedHandle || !liveQueryManager.getQueryByHandle(requestedHandle)) &&
       !liveQueryManager.hasActiveQuery(sql, params)
     ) {
       const res = jsonResponse(

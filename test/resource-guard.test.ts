@@ -257,6 +257,15 @@ describe("Adaptive Disk & Memory Resource Guard + Alert Webhooks", () => {
       assert.equal(newShapeUnderCrit.status, 503);
       assert.equal(newShapeUnderCrit.headers.get("retry-after"), "5");
 
+      // Reconnecting with a stale/evicted handle under critical pressure must ALSO get 503 (not recreate)
+      const staleShapeUnderCrit = await server.handler(
+        new Request(
+          `http://localhost/v1/shape?table=todos&where=org_id=1&handle=${s1Handle}&offset=0_0`
+        )
+      );
+      assert.equal(staleShapeUnderCrit.status, 503);
+      assert.equal(staleShapeUnderCrit.headers.get("retry-after"), "5");
+
       const newQueryUnderCrit = await server.handler(
         new Request(
           `http://localhost/v1/query?sql=${encodeURIComponent("SELECT id FROM todos WHERE org_id = 3")}&offset=-1`
@@ -264,6 +273,15 @@ describe("Adaptive Disk & Memory Resource Guard + Alert Webhooks", () => {
       );
       assert.equal(newQueryUnderCrit.status, 503);
       assert.equal(newQueryUnderCrit.headers.get("retry-after"), "5");
+
+      // Passing an unrelated handle for a different SQL query under critical pressure must ALSO get 503
+      const mismatchedQueryUnderCrit = await server.handler(
+        new Request(
+          `http://localhost/v1/query?sql=${encodeURIComponent("SELECT id FROM todos WHERE org_id = 3")}&handle=${q1Handle}&offset=0_0`
+        )
+      );
+      assert.equal(mismatchedQueryUnderCrit.status, 503);
+      assert.equal(mismatchedQueryUnderCrit.headers.get("retry-after"), "5");
 
       // Disk recovers -> admission opens again and fires recovered alert
       diskSample = {

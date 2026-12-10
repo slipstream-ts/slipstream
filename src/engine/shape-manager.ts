@@ -123,6 +123,11 @@ export class ShapeManager implements ResourceGuardShapeTarget {
   private readonly compactedEntryCounts = new WeakMap<ShapeInstance, number>();
   /** O(1) LRU access tracker (oldest handle first via Map insertion order). */
   private readonly lastAccessByHandle = new Map<string, number>();
+  /** Tracks last compacted offset per shape so repeated pressure ticks skip unchanged logs. */
+  private readonly lastPressureCompactedOffset = new WeakMap<
+    ShapeInstance,
+    string
+  >();
 
   constructor(options: ShapeManagerOptions) {
     this.store = options.store;
@@ -1785,12 +1790,23 @@ export class ShapeManager implements ResourceGuardShapeTarget {
     return evicted;
   }
 
-  compactAllShapes(options?: CompactionOptions): number {
+  compactAllShapes(
+    options?: CompactionOptions & { maxCount?: number }
+  ): number {
+    const maxCount = options?.maxCount ?? 8;
+    let processed = 0;
     let compacted = 0;
     for (const shape of Array.from(this.activeByShapeKey.values())) {
+      if (processed >= maxCount) break;
       if (!shape.isInvalidated && !shape.subqueryPlan) {
+        const curOff = shape.currentOffset;
+        if (this.lastPressureCompactedOffset.get(shape) === curOff) {
+          continue;
+        }
+        processed++;
         try {
           const stats = shape.compact(options);
+          this.lastPressureCompactedOffset.set(shape, shape.currentOffset);
           if (stats.removedEntries > 0) compacted++;
         } catch (err) {
           this.isolateShapeError(shape, err);
