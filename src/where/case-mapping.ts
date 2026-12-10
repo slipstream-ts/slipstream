@@ -141,11 +141,13 @@ function simpleLower(s: string, lang: string | undefined): string {
 // initcap()
 
 /**
- * What glibc's iswalnum() accepts in a UTF-8 locale: Unicode's Alphabetic and decimal digits,
- * except the combining Latin small letters (checked against Postgres 16 for every code point).
+ * What glibc's iswalnum() accepts in a UTF-8 locale: Unicode's Alphabetic and decimal digits.
+ * This uses Node's Unicode tables, so it matches glibc 2.41 and later (Unicode 16). Older glibc
+ * differs only for characters that became Alphabetic in Unicode 16, such as the combining Latin
+ * small letters U+0363-U+036F (glibc 2.39 does not count them; checked against Postgres 16 and
+ * 17 for every code point).
  */
 const LIBC_ALNUM = /[\p{Alphabetic}\p{Nd}]/u;
-const LIBC_NOT_ALNUM = /[ͣ-ͯᷓ-ᷦ]/;
 const ASCII_ALNUM = /[A-Za-z0-9]/;
 
 /**
@@ -161,7 +163,7 @@ export function pgInitcap(s: string, collation: PgCollationInfo | undefined): st
   const rules = caseRulesOf(collation);
   if (rules === "full") return undefined;
   const alnum = (ch: string) =>
-    rules === "ascii" ? ASCII_ALNUM.test(ch) : LIBC_ALNUM.test(ch) && !LIBC_NOT_ALNUM.test(ch);
+    rules === "ascii" ? ASCII_ALNUM.test(ch) : LIBC_ALNUM.test(ch);
   let out = "";
   let wasAlnum = false;
   for (const ch of s) {

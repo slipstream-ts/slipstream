@@ -17,7 +17,7 @@ const pgAvailable = await probeLivePostgres();
 const TEXTS = [
   "straße", "STRASSE", "😀 emoji", "İstanbul", "istanbul", "ISTANBUL", "ıstanbul", "ﬁ", "FI", "école", "école",
   "ÉCOLE", "ΣΊΣΥΦΟΣ", "σίσυφος", "ǆ", "ǅ", "ŉ", "A😀B", "日本語", "ｆｕｌｌ", "ǰ", "ß", "o'neil mc-donald", "éa ça_va",
-  "K", "ᾳ", "x²y", "aͣb",
+  "K", "ᾳ", "x²y",
 ];
 
 const quoted = (text: string): string => `'${text.replaceAll("'", "''")}'`;

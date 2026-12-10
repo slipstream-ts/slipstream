@@ -105,10 +105,11 @@ describe("case mapping rules", () => {
   });
 
   it("capitalizes words the way Postgres' initcap() does under libc and C, and declines ICU", () => {
-    // Accented letters and digits continue a word; ² and combining Latin letters do not.
+    // Accented letters and digits continue a word; ² does not. Combining Latin letters do from
+    // glibc 2.41 on (Unicode 16), which is what Node's tables give.
     assert.equal(pgInitcap("éa ça_va o'neil", LIBC), "Éa Ça_Va O'Neil");
     assert.equal(pgInitcap("x²y straße ǆ", LIBC), "X²Y Straße Ǆ");
-    assert.equal(pgInitcap("a\u0363b", LIBC), "A\u0363B");
+    assert.equal(pgInitcap("a\u0363b", LIBC), "A\u0363b");
     assert.equal(pgInitcap("istanbul", LIBC_TR), "İstanbul");
     // Under a "C" ctype only ASCII letters and digits continue a word.
     assert.equal(pgInitcap("éa ça_va", ASCII), "éA çA_Va");
