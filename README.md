@@ -2,7 +2,7 @@
 
 Zero-dependency **TypeScript + Node.js 24** implementation of the **ElectricSQL v1** Postgres-to-Shape sync engine (`100%` passing against all 699 `@electric-sql/client` tests).
 
-Connects directly to PostgreSQL logical replication (`wal_level = logical`) over TCP/TLS and streams real-time `/v1/shape` logs backed by built-in `node:sqlite` — no Elixir, no Docker, and no Nginx required.
+Connects directly to PostgreSQL logical replication (`wal_level = logical`) over TCP/TLS and streams real-time `/v1/shape` logs over **native HTTP/2 (`h2` + `h2c`) and HTTP/1.1** backed by built-in `node:sqlite` — no Elixir, no Docker, and no Nginx required.
 
 ---
 
@@ -16,15 +16,40 @@ ELECTRIC_INSECURE="true" \
 npm start
 ```
 
+### Local Development & HTTP/2 (Avoiding the Browser 6-Shape Limit)
+
+Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per origin** across all open tabs. Because every live shape holds open a long-poll or SSE connection, subscribing to 7+ shapes (or opening 2–3 tabs) stalls requests.
+
+`electric-ts` runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), which multiplexes hundreds of shape streams onto a single TCP connection—but **browsers only enable HTTP/2 over `https://`**:
+
+1. **Connecting directly to `electric-ts` (e.g. with `electric.auth.ts` in-process auth — no Caddy needed):**
+   Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start `electric-ts` with `--https` (`ELECTRIC_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
+   ```bash
+   mkcert -install && mkcert localhost
+   DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
+   ELECTRIC_HTTPS="true" \
+   npm start
+   ```
+
+2. **Proxying shapes through Next.js or another HTTP/1.1 dev server (without `electric.auth.ts`):**
+   If you proxy `/api/shape` through a framework dev server that only speaks HTTP/1.1 in local dev—such as **`next dev`** (even `next dev --experimental-https` still uses HTTP/1.1)—6 open shapes on `localhost:3000` will freeze page loads, Server Actions, and hot reload. Run [**Caddy**](https://caddyserver.com/) in front of your dev server so the browser talks HTTP/2 (`https://`) to Caddy while Caddy forwards HTTP/1.1 + HMR WebSockets to your app:
+   ```bash
+   caddy reverse-proxy --from https://localhost:3001 --to http://localhost:3000
+   ```
+   *(Only needed for local HTTP/1.1 dev servers—in production, Railway, Fly.io, Render, Vercel, and Cloudflare terminate TLS + HTTP/2 automatically at the edge.)*
+
 ---
 
 ## Deploy (Always-On Single Replica)
 
-PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`):
+PostgreSQL replication slots allow one active listener at a time, so deploy as **1 always-on instance** with a small persistent disk (`/data`) — ideally **colocated in the same region as your Postgres database** for lowest WAL replication latency.
 
 ```bash
 npm run deploy          # Interactive deployer (Railway, Fly.io, Render, or VPS)
+                        # Auto-detects DB region from DATABASE_URL and recommends the closest provider region
 ```
+
+You can also pass `--db-region <region>` (e.g. `us-east-1`, `eu-central-1`) or `--region <code>` (e.g. `iad`, `fra`, `frankfurt`, `us-east4-eqdc4a`) non-interactively.
 
 ### 1. Railway (~$1.50–$3/mo usage, covered by $5 Hobby credit)
 Runs `node src/cli.ts` natively via `railway.json` (zero Docker):
@@ -57,15 +82,133 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 
 ---
 
+## In-Process Auth & Row Scoping (`electric.auth.ts`)
+
+Normally with ElectricSQL, you have to deploy a separate backend API proxy to verify user tokens and inject row-level `where` filters before forwarding requests to Electric.
+
+With `electric-ts`, you can skip the extra server and drop an optional **`electric.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
+- **Auto-discovered on boot** (or specify a path via `ELECTRIC_AUTH=./path/to/auth.ts` or `electric-ts --auth ./path/to/auth.ts`; set `ELECTRIC_AUTH=false` to disable).
+- **`ELECTRIC_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
+- **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `ELECTRIC_SECRET` or `onDelete` allows them.
+
+### 1. Server: Declarative Table Policies in `electric.auth.ts`
+
+Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-auth`, etc.) and declare fail-closed per-table policies with `defineAuth({ authenticate, tables })`:
+
+```ts
+// electric.auth.ts
+import { verifyToken } from "@clerk/backend";
+import { defineAuth } from "./src/index.ts";
+
+export default defineAuth({
+  // 1. Verify identity once per request (returning null/false -> 401 Unauthorized)
+  async authenticate(request) {
+    const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+    if (!token) return null;
+
+    const s = await verifyToken(token, {
+      secretKey: process.env.CLERK_SECRET_KEY!,
+    }).catch(() => null);
+    return s?.sub ? { userId: s.sub, orgIds: s.orgs ?? [] } : null;
+  },
+
+  // 2. Fail-closed table map ("todos" -> "public"."todos", or "schema.table").
+  //    Any table not listed here is automatically 403 Forbidden (both directly and in subqueries).
+  tables: {
+    todos: {
+      // Object shorthand: scalars/1-item arrays -> `= $N` (O(1) WAL hash routing),
+      // multi-item arrays -> `= ANY($N)`, null -> `IS NULL`
+      where: (user) => ({ user_id: user.userId, deleted_at: null }),
+
+      // Optional column ceiling: intersects narrower client `columns` AND blocks client
+      // `where`, subqueries, or `subset__*` from probing or sorting on unexposed columns
+      columns: ["id", "project_id", "title", "done"],
+    },
+
+    projects: {
+      // Or pass full SQL `{ sql, params }` (or a static SQL string) when you need `OR`, `>`, etc.
+      where: (user) => ({
+        sql: "org_id = ANY($1) OR is_public = true",
+        params: [user.orgIds],
+      }),
+      columns: ["id", "org_id", "name"],
+    },
+
+    announcements: {
+      public: true, // Skips `authenticate` and defaults `Cache-Control: public`
+    },
+  },
+});
+```
+
+### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
+
+Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
+
+```ts
+import { ShapeStream } from "@electric-sql/client";
+
+const stream = new ShapeStream({
+  url: "https://your-electric-ts.up.railway.app/v1/shape",
+  params: {
+    table: "todos",
+    // `todos` policy scopes `todos`, and `projects` policy automatically scopes `SELECT id FROM projects`!
+    where: "done = $1 AND project_id IN (SELECT id FROM projects WHERE name = $2)",
+    params: { "1": "false", "2": "Core" },
+  },
+  headers: {
+    Authorization: async () => `Bearer ${await window.Clerk.session.getToken()}`,
+  },
+});
+```
+
+> **Performance tip — avoid shape proliferation:** Every distinct `(table, where, params)` tuple creates its own server-side shape (with its own initial Postgres snapshot and SQLite log). Scope shapes at coarse, stable boundaries (e.g. per user, org, workspace, or project) and do ephemeral UI filtering like live search-box typing in memory on the client (or via one-off `subset__*` queries) rather than creating a new shape on every keystroke.
+
+### 3. Table Policy Options & Low-Level Hook Escape Hatch
+
+Each entry in `tables` supports:
+- **`public: true`** — allows unauthenticated reads (defaults `Cache-Control: public` when static; automatically downgrades to `private` if filtered via a subquery on a private table).
+- **`allow: boolean | (user, ctx) => boolean | Response`** — extra role/entitlement gate (e.g. `allow: (u) => u.isAdmin`).
+- **`where: record | sql | { sql, params } | (user, ctx) => ...`** — row-level policy `AND`ed onto every direct request or `IN (SELECT ...)` subquery touching that table (`undefined` values fail closed with `403`).
+- **`columns: string[]`** — column allowlist ceiling for projection, `where`, subquery `SELECT`/`WHERE`, `subset__where`, and `subset__order_by`.
+- **`cache: "private" | "public"`**, **`replica: "default" | "full"`**, **`headers: record | (user, ctx) => record`**.
+
+Need custom HTTP routes (e.g. webhooks), `DELETE /v1/shape` authorization, or a dynamic low-level `shape(ctx)` hook?
+
+```ts
+export default defineAuth({
+  async onRequest(request) {
+    if (new URL(request.url).pathname === "/v1/whoami") {
+      return Response.json({ ok: true });
+    }
+  },
+  async onDelete({ hasValidSecret }) {
+    return hasValidSecret; // Return true to allow DELETE /v1/shape, false for 403
+  },
+  // You can combine `onRequest` / `onDelete` with `authenticate` + `tables`,
+  // or pass a low-level `shape({ request, shape, subset })` transform hook instead.
+  authenticate: async (request) => /* ... */,
+  tables: { /* ... */ },
+});
+```
+
+---
+
 ## Environment Variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | *(required)* | Direct PostgreSQL URL (`?sslmode=require` supported for Neon/Supabase/RDS) |
-| `ELECTRIC_SECRET` | *(required in prod)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
+| `ELECTRIC_AUTH` | `electric.auth.ts` | Optional path to in-process auth/scoping module |
+| `ELECTRIC_CORS_ORIGIN` | `*` | Allowed browser origin(s), comma-separated (enables `Access-Control-Allow-Credentials: true` for cookie auth) |
+| `ELECTRIC_SECRET` | *(required if no auth file)* | Auth secret (`?secret=` or `Authorization: Bearer`) |
 | `ELECTRIC_INSECURE` | `false` | Set `true` to allow unauthenticated local dev |
 | `ELECTRIC_STORAGE_DIR` | `/data` or `./data` | Directory for persistent `shapes.sqlite` |
-| `PORT` | `3000` | HTTP listen port |
+| `PORT` | `3000` | HTTP/HTTPS listen port |
+| `ELECTRIC_HTTPS` | `false` | Set `true` (or pass `--https`) to serve HTTPS + ALPN HTTP/2 (`h2`), auto-discovering local `mkcert` certs |
+| `ELECTRIC_TLS_CERT` | *(unset)* | Explicit path to TLS certificate PEM file (enables HTTPS + HTTP/2) |
+| `ELECTRIC_TLS_KEY` | *(unset)* | Explicit path to TLS private key PEM file |
+| `ELECTRIC_HTTP2` | `true` | Enable native HTTP/2 (`h2` over TLS and `h2c` cleartext alongside HTTP/1.1); set `false` for HTTP/1.1-only |
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
@@ -88,7 +231,7 @@ npm run typecheck     # Strict tsc --noEmit
 # role the permission tests use, and checks wal_level. Safe to re-run.
 npm run test:setup
 
-npm test              # Node 24 test suite (59 tests)
+npm test              # Node 24 test suite
 npm run test:bun      # Bun test suite
 ```
 

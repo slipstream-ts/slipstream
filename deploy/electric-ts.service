@@ -19,6 +19,9 @@ Environment=PORT=3000
 Environment=ELECTRIC_STORAGE_DIR=/var/lib/electric-ts
 EnvironmentFile=/etc/electric-ts.env
 ExecStart=/usr/bin/env node src/cli.ts
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=25
 Restart=always
 RestartSec=2
 LimitNOFILE=65535

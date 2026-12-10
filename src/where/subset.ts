@@ -422,36 +422,44 @@ export function evaluateSubsetInMemory(
     result = result.filter((r) => filter.evaluate(r, relation));
   }
 
-  if (subset.orderBy) {
+  if (subset.orderBy && result.length > 1) {
     const orderItems = parseOrderBySql(subset.orderBy);
     const colMap = new Map(relation.columns.map((c) => [c.name, c]));
 
-    result.sort((a, b) => {
-      for (const item of orderItems) {
+    // O(N) Schwartzian key pre-coercion so `coerceTypedValue` runs once per row instead of O(N log N)
+    const decorated = result.map((row, origIdx) => {
+      const keys = orderItems.map((item) => {
+        const raw = row[item.column];
+        if (raw === null || raw === undefined) return undefined;
         const meta = colMap.get(item.column);
-        const rawA = a[item.column];
-        const rawB = b[item.column];
-        const aNull = rawA === null || rawA === undefined;
-        const bNull = rawB === null || rawB === undefined;
+        return meta
+          ? coerceTypedValue(raw, meta.typeName, meta.dimensions ?? 0)
+          : raw;
+      });
+      return { row, keys, origIdx };
+    });
+
+    decorated.sort((a, b) => {
+      for (let i = 0; i < orderItems.length; i++) {
+        const item = orderItems[i]!;
+        const valA = a.keys[i];
+        const valB = b.keys[i];
+        const aNull = valA === undefined;
+        const bNull = valB === undefined;
 
         if (aNull && bNull) continue;
         if (aNull) return item.nulls === "first" ? -1 : 1;
         if (bNull) return item.nulls === "first" ? 1 : -1;
-
-        const valA = meta
-          ? coerceTypedValue(rawA, meta.typeName, meta.dimensions ?? 0)
-          : rawA;
-        const valB = meta
-          ? coerceTypedValue(rawB, meta.typeName, meta.dimensions ?? 0)
-          : rawB;
 
         const cmp = sqlCompareValues(valA, valB);
         if (cmp !== 0) {
           return item.direction === "desc" ? -cmp : cmp;
         }
       }
-      return 0;
+      return a.origIdx - b.origIdx;
     });
+
+    result = decorated.map((d) => d.row);
   }
 
   if (subset.offset !== undefined && subset.offset > 0) {

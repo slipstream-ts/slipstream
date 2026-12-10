@@ -75,25 +75,44 @@ function rssKbOf(pid: number): number {
 
 export interface BenchServer {
   url: string;
+  port: number;
   proc: ChildProcess;
+  slotName: string;
+  publicationName: string;
+  sqlitePath: string;
   rssKb(): Promise<number>;
   /** RssAnon on Linux (NaN elsewhere): excludes SQLite's file mmap. */
   anonRssKb(): Promise<number>;
+  /** Kill with SIGTERM/SIGKILL without dropping slot/publication or deleting sqlitePath (for restart evals). */
+  terminate(signal?: NodeJS.Signals): Promise<void>;
   stop(): Promise<void>;
 }
 
-/** Starts `<srcDir>/cli.ts` with a private SQLite dir, slot and publication. */
-export async function spawnServer(srcDir: string, env: Record<string, string> = {}): Promise<BenchServer> {
-  const port = await freePort();
-  const dir = mkdtempSync(path.join(tmpdir(), "electric-bench-srv-"));
+export interface SpawnServerOptions {
+  port?: number;
+  sqlitePath?: string;
+  slotName?: string;
+  publicationName?: string;
+  keepStateOnStop?: boolean;
+}
+
+/** Starts `<srcDir>/cli.ts` with a private (or reused) SQLite dir, slot and publication. */
+export async function spawnServer(
+  srcDir: string,
+  env: Record<string, string> = {},
+  opts: SpawnServerOptions = {}
+): Promise<BenchServer> {
+  const port = opts.port ?? (await freePort());
+  const ownedDir = opts.sqlitePath ? null : mkdtempSync(path.join(tmpdir(), "electric-bench-srv-"));
+  const sqlitePath = opts.sqlitePath ?? path.join(ownedDir!, "shapes.sqlite");
   const tag = `${process.pid}_${port}`;
-  const slot = `bench_slot_${tag}`;
-  const pub = `bench_pub_${tag}`;
+  const slot = opts.slotName ?? `bench_slot_${tag}`;
+  const pub = opts.publicationName ?? `bench_pub_${tag}`;
   const proc = spawn(process.execPath, [path.join(srcDir, "cli.ts")], {
     env: {
       ...process.env,
       DATABASE_URL: pgUrl,
-      SQLITE_PATH: path.join(dir, "shapes.sqlite"),
+      SQLITE_PATH: sqlitePath,
       PORT: String(port),
       HOST: "127.0.0.1",
       ELECTRIC_INSECURE: "true",
@@ -118,30 +137,40 @@ export async function spawnServer(srcDir: string, env: Record<string, string> = 
     if (Date.now() > deadline) throw new Error(`electric-ts did not become healthy:\n${output}`);
     await new Promise((r) => setTimeout(r, 50));
   }
+  const terminate = async (signal: NodeJS.Signals = "SIGTERM") => {
+    if (proc.exitCode === null) {
+      const exited = once(proc, "exit");
+      proc.kill(signal);
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
+      if (proc.exitCode === null) proc.kill("SIGKILL");
+    }
+  };
   return {
     url,
+    port,
     proc,
+    slotName: slot,
+    publicationName: pub,
+    sqlitePath,
     rssKb: async () => rssKbOf(proc.pid!),
     anonRssKb: async () => anonRssKbOf(proc.pid!),
+    terminate,
     async stop() {
-      if (proc.exitCode === null) {
-        const exited = once(proc, "exit");
-        proc.kill("SIGTERM");
-        await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
-        if (proc.exitCode === null) proc.kill("SIGKILL");
-      }
-      for (let i = 0; i < 20; i++) {
-        try {
-          await pgQuery(`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${slot}' AND NOT active`);
-          const [left] = await pgQuery(`SELECT 1 FROM pg_replication_slots WHERE slot_name = '${slot}'`);
-          if (left!.rows.length === 0) break;
-        } catch {
-          // slot still in use; retry
+      await terminate("SIGTERM");
+      if (!opts.keepStateOnStop) {
+        for (let i = 0; i < 20; i++) {
+          try {
+            await pgQuery(`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${slot}' AND NOT active`);
+            const [left] = await pgQuery(`SELECT 1 FROM pg_replication_slots WHERE slot_name = '${slot}'`);
+            if (left!.rows.length === 0) break;
+          } catch {
+            // slot still in use; retry
+          }
+          await new Promise((r) => setTimeout(r, 100));
         }
-        await new Promise((r) => setTimeout(r, 100));
+        await pgQuery(`DROP PUBLICATION IF EXISTS "${pub}"`).catch(() => {});
+        if (ownedDir) rmSync(ownedDir, { recursive: true, force: true });
       }
-      await pgQuery(`DROP PUBLICATION IF EXISTS "${pub}"`).catch(() => {});
-      rmSync(dir, { recursive: true, force: true });
     },
   };
 }

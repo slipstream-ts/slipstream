@@ -1,0 +1,473 @@
+/**
+ * `LiveQueryStream` & `LiveQuery` Client SDK for Arbitrary Live SQL (`/v1/query`).
+ *
+ * Delegates HTTP/SSE transport, silence watchdogs, `Retry-After` jitter, `409` CDN cache-busting,
+ * `onError` recovery, and `pause()` / `resume()` to `ElectricSyncEngine` (`./transport.ts`).
+ */
+
+import type { ScalarParserFn } from "../pg/oids.ts";
+import {
+  isChangeMessage,
+  type RowData,
+  type ShapeLogMessage,
+  type ShapeOffset,
+  type ShapeSchema,
+} from "../types.ts";
+import {
+  applyExpiredHandleAndCacheBuster,
+  computeCanonicalShapeCacheKey,
+  ElectricSyncEngine,
+  resolveClientUrl,
+  serializeBigIntSafe,
+  type ClientErrorHandler,
+  type ClientHeaderValueProvider,
+  type DocumentVisibilityTarget,
+  type SyncEngineBuildRequestArgs,
+} from "./transport.ts";
+
+export type HeaderValueProvider = ClientHeaderValueProvider;
+
+export interface LiveQueryStreamOptions {
+  /** URL of the `/v1/query` endpoint (supports full URLs and browser-relative paths like `"/v1/query"`). */
+  url: string;
+  /** SQL `SELECT` query (optional if `name` is resolved by server `authorizeQuery` / `electric.auth.ts`). */
+  sql?: string;
+  /** Optional named query resolved by server `authorizeQuery` / `electric.auth.ts`. */
+  name?: string;
+  /** Positional `$1..$N` parameters (`[v1, v2]` or `{ "1": v1 }`). */
+  params?: readonly unknown[] | Record<string, unknown>;
+  offset?: ShapeOffset;
+  handle?: string;
+  subscribe?: boolean;
+  liveSse?: boolean;
+  /** HTTP request method (`"GET"` default for CDN/browser HTTP caching; `"POST"` for large SQL queries). */
+  method?: "GET" | "POST";
+  secret?: string;
+  headers?: Record<string, HeaderValueProvider>;
+  /** Optional custom column parsers keyed by Postgres type name (e.g. `{ timestamptz: (v) => new Date(v) }`). */
+  parser?: Record<string, ScalarParserFn>;
+  /** Silence watchdog timeout (ms) for live long-poll & SSE requests (`default: 45_000`; `false` disables). */
+  liveRequestTimeoutMs?: number | false;
+  /** Optional delay (ms) before automatically pausing live sync when the browser tab becomes hidden (`default: false`). */
+  backgroundPauseDelayMs?: number | false;
+  /** Optional custom visibility event target (defaults to `globalThis.document` in browsers). */
+  visibilityTarget?: DocumentVisibilityTarget;
+  /** Start syncing immediately on construction (`default: true`). */
+  autoStart?: boolean;
+  signal?: AbortSignal;
+  fetchClient?: typeof fetch;
+  onError?: ClientErrorHandler;
+}
+
+export type LiveQuerySubscriber<T extends RowData = RowData> = (
+  rows: T[],
+  messages: ShapeLogMessage[]
+) => void | Promise<void>;
+
+export class LiveQueryStream<T extends RowData = RowData> {
+  private readonly options: LiveQueryStreamOptions;
+  private activeParams: readonly unknown[] | Record<string, unknown> | undefined;
+  private readonly engine: ElectricSyncEngine;
+  private readonly subscribers = new Set<LiveQuerySubscriber<T>>();
+  private readonly stateListeners = new Set<() => void>();
+  private readonly rowsByKey = new Map<string, { row: T; rank?: number }>();
+  private upToDateWaiters: Array<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+  }> = [];
+
+  constructor(options: LiveQueryStreamOptions) {
+    this.options = options;
+    this.activeParams = options.params;
+    this.engine = new ElectricSyncEngine({
+      errorPrefix: "LiveQuery",
+      initialOffset: options.offset,
+      initialHandle: options.handle,
+      subscribe: options.subscribe,
+      liveSse: options.liveSse,
+      liveRequestTimeoutMs: options.liveRequestTimeoutMs,
+      backgroundPauseDelayMs: options.backgroundPauseDelayMs,
+      visibilityTarget: options.visibilityTarget,
+      autoStart: options.autoStart,
+      signal: options.signal,
+      headers: options.headers,
+      bearerSecret: options.secret,
+      parser: options.parser,
+      fetchClient: options.fetchClient,
+      onError: options.onError,
+      computeCacheKey: () => this.computeCacheKey(),
+      buildRequest: (args) => this.buildRequest(args),
+      onValidatedBatch: (messages, sawUpToDate) =>
+        this.applyValidatedBatch(messages, sawUpToDate),
+      onReset: () => {
+        this.rowsByKey.clear();
+        this.notifyStateListeners();
+      },
+      onErrorStateChange: (err, isFatal) => {
+        if (isFatal && err) {
+          for (const w of this.upToDateWaiters.splice(0)) {
+            w.reject(err);
+          }
+        }
+        this.notifyStateListeners();
+      },
+      onParamsRecovery: (params) => {
+        this.activeParams = params;
+      },
+      onClose: () => {
+        const closeErr = new Error(
+          "LiveQuery closed before reaching up-to-date"
+        );
+        for (const w of this.upToDateWaiters.splice(0)) {
+          if (this.engine.upToDate) {
+            w.resolve();
+          } else {
+            w.reject(closeErr);
+          }
+        }
+      },
+    });
+    this.engine.ensureStarted();
+  }
+
+  public get handle(): string | undefined {
+    return this.engine.currentHandle;
+  }
+
+  public get offset(): string {
+    return this.engine.currentOffset;
+  }
+
+  public get isUpToDate(): boolean {
+    return this.engine.upToDate;
+  }
+
+  public get schema(): ShapeSchema | undefined {
+    return this.engine.currentSchema;
+  }
+
+  public get error(): Error | null {
+    return this.engine.lastError;
+  }
+
+  public get isError(): boolean {
+    return this.engine.lastError !== null;
+  }
+
+  public get lastSyncedAt(): number | undefined {
+    return this.engine.lastSyncedAtMs;
+  }
+
+  public get isPaused(): boolean {
+    return this.engine.isEffectivePaused;
+  }
+
+  public onStateChange(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  public get rows(): T[] {
+    const entries = [...this.rowsByKey.entries()];
+    const hasRanks = entries.some(([, v]) => v.rank !== undefined);
+    if (hasRanks) {
+      entries.sort((a, b) => {
+        const ra = a[1].rank ?? Number.MAX_SAFE_INTEGER;
+        const rb = b[1].rank ?? Number.MAX_SAFE_INTEGER;
+        if (ra !== rb) return ra - rb;
+        return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+      });
+    }
+    return entries.map(([, v]) => v.row);
+  }
+
+  public subscribe(cb: LiveQuerySubscriber<T>): () => void {
+    this.subscribers.add(cb);
+    this.engine.ensureStarted();
+    return () => {
+      this.subscribers.delete(cb);
+    };
+  }
+
+  public async waitForUpToDate(): Promise<T[]> {
+    if (this.engine.upToDate) return this.rows;
+    if (this.engine.stoppedOnFatalError && this.engine.lastError) {
+      throw this.engine.lastError;
+    }
+    if (this.engine.closed) {
+      throw new Error("LiveQuery closed before reaching up-to-date");
+    }
+    await new Promise<void>((resolve, reject) => {
+      this.upToDateWaiters.push({ resolve, reject });
+    });
+    return this.rows;
+  }
+
+  public pause(): void {
+    this.engine.pause();
+  }
+
+  public resume(): void {
+    this.engine.resume();
+  }
+
+  public close(): void {
+    this.engine.close();
+  }
+
+  private computeCacheKey(): string {
+    const u = resolveClientUrl(this.options.url);
+    const identity = serializeBigIntSafe({
+      sql: this.options.sql ?? null,
+      name: this.options.name ?? null,
+      params: this.activeParams ?? null,
+    });
+    return computeCanonicalShapeCacheKey(u, identity);
+  }
+
+  private buildRequest(args: SyncEngineBuildRequestArgs): {
+    url: string;
+    init: RequestInit;
+  } {
+    const method = (this.options.method ?? "GET").toUpperCase();
+    const u = resolveClientUrl(this.options.url);
+    applyExpiredHandleAndCacheBuster(u, args);
+    const hasConcreteHandle =
+      Boolean(args.handle) && args.offset !== "-1" && args.offset !== "now";
+
+    if (method === "POST" && !args.isSse) {
+      u.searchParams.set("offset", args.offset);
+      if (hasConcreteHandle && args.handle) {
+        u.searchParams.set("handle", args.handle);
+      }
+      if (args.isLive) {
+        u.searchParams.set("live", "true");
+        if (args.cursor) u.searchParams.set("cursor", args.cursor);
+      }
+      return {
+        url: u.toString(),
+        init: {
+          method: "POST",
+          headers: { "content-type": "application/json", ...args.headers },
+          body: serializeBigIntSafe({
+            offset: args.offset,
+            ...(this.options.sql ? { sql: this.options.sql } : {}),
+            ...(this.options.name ? { name: this.options.name } : {}),
+            ...(this.activeParams !== undefined
+              ? { params: this.activeParams }
+              : {}),
+            ...(hasConcreteHandle && args.handle
+              ? { handle: args.handle }
+              : {}),
+            ...(args.isLive ? { live: true } : {}),
+          }),
+          signal: args.signal,
+        },
+      };
+    }
+
+    if (this.options.sql) u.searchParams.set("sql", this.options.sql);
+    if (this.options.name) u.searchParams.set("name", this.options.name);
+    if (this.activeParams !== undefined) {
+      u.searchParams.set("params", serializeBigIntSafe(this.activeParams));
+    }
+    u.searchParams.set("offset", args.offset);
+    if (hasConcreteHandle && args.handle) {
+      u.searchParams.set("handle", args.handle);
+    }
+    if (args.isLive) {
+      u.searchParams.set("live", "true");
+      if (args.cursor) u.searchParams.set("cursor", args.cursor);
+      if (args.isSse) u.searchParams.set("live_sse", "true");
+    }
+    return {
+      url: u.toString(),
+      init: {
+        method: "GET",
+        headers: args.headers,
+        signal: args.signal,
+      },
+    };
+  }
+
+  private notifyStateListeners(): void {
+    for (const l of this.stateListeners) {
+      l();
+    }
+  }
+
+  private applyValidatedBatch(
+    messages: ShapeLogMessage[],
+    sawUpToDate: boolean
+  ): void {
+    for (const msg of messages) {
+      if (!isChangeMessage(msg)) continue;
+      const op = msg.headers.operation;
+      const rank = msg.headers.op_position;
+      if (op === "delete") {
+        this.rowsByKey.delete(msg.key);
+      } else if (op === "insert") {
+        this.rowsByKey.set(msg.key, { row: msg.value as T, rank });
+      } else if (op === "update") {
+        const prev = this.rowsByKey.get(msg.key);
+        const merged = prev
+          ? ({ ...prev.row, ...msg.value } as T)
+          : (msg.value as T);
+        this.rowsByKey.set(msg.key, {
+          row: merged,
+          rank: rank ?? prev?.rank,
+        });
+      }
+    }
+
+    if (sawUpToDate) {
+      for (const w of this.upToDateWaiters.splice(0)) {
+        w.resolve();
+      }
+    }
+
+    if (messages.length > 0) {
+      const snap = this.rows;
+      for (const sub of this.subscribers) {
+        void sub(snap, messages);
+      }
+    }
+    this.notifyStateListeners();
+  }
+}
+
+export interface LiveQuerySnapshot<T extends RowData = RowData> {
+  readonly rows: T[];
+  readonly isLoading: boolean;
+  readonly isUpToDate: boolean;
+  readonly isError: boolean;
+  readonly error: Error | null;
+  readonly lastSyncedAt: number | undefined;
+  readonly handle: string | undefined;
+  readonly offset: string;
+  readonly schema: ShapeSchema | undefined;
+}
+
+/**
+ * High-level reactive `LiveQuery<T>` store wrapping `LiveQueryStream<T>`.
+ * Compatible directly with React 18/19 `useSyncExternalStore(query.subscribeStore, query.getSnapshot)`,
+ * Svelte readable stores, Vue/Solid effects, and vanilla JS apps.
+ */
+export class LiveQuery<T extends RowData = RowData> {
+  public readonly stream: LiveQueryStream<T>;
+  private cachedSnapshot: LiveQuerySnapshot<T>;
+  private readonly storeListeners = new Set<() => void>();
+  private readonly unsubState: () => void;
+
+  constructor(streamOrOptions: LiveQueryStream<T> | LiveQueryStreamOptions) {
+    this.stream =
+      streamOrOptions instanceof LiveQueryStream
+        ? streamOrOptions
+        : new LiveQueryStream<T>(streamOrOptions);
+    this.cachedSnapshot = this.computeSnapshot();
+    this.unsubState = this.stream.onStateChange(() => {
+      this.cachedSnapshot = this.computeSnapshot();
+      for (const listener of this.storeListeners) {
+        listener();
+      }
+    });
+  }
+
+  public get rows(): T[] {
+    return this.cachedSnapshot.rows;
+  }
+
+  public get isLoading(): boolean {
+    return this.cachedSnapshot.isLoading;
+  }
+
+  public get isUpToDate(): boolean {
+    return this.cachedSnapshot.isUpToDate;
+  }
+
+  public get isError(): boolean {
+    return this.cachedSnapshot.isError;
+  }
+
+  public get error(): Error | null {
+    return this.cachedSnapshot.error;
+  }
+
+  public get lastSyncedAt(): number | undefined {
+    return this.cachedSnapshot.lastSyncedAt;
+  }
+
+  public get handle(): string | undefined {
+    return this.cachedSnapshot.handle;
+  }
+
+  public get offset(): string {
+    return this.cachedSnapshot.offset;
+  }
+
+  public get schema(): ShapeSchema | undefined {
+    return this.cachedSnapshot.schema;
+  }
+
+  public readonly getSnapshot = (): LiveQuerySnapshot<T> => {
+    return this.cachedSnapshot;
+  };
+
+  public readonly subscribeStore = (onStoreChange: () => void): (() => void) => {
+    this.storeListeners.add(onStoreChange);
+    return () => {
+      this.storeListeners.delete(onStoreChange);
+    };
+  };
+
+  public subscribe(
+    callback: (snapshot: LiveQuerySnapshot<T>) => void
+  ): () => void {
+    callback(this.cachedSnapshot);
+    return this.subscribeStore(() => {
+      callback(this.cachedSnapshot);
+    });
+  }
+
+  public waitForUpToDate(): Promise<T[]> {
+    return this.stream.waitForUpToDate();
+  }
+
+  public pause(): void {
+    this.stream.pause();
+  }
+
+  public resume(): void {
+    this.stream.resume();
+  }
+
+  public close(): void {
+    this.unsubState();
+    this.storeListeners.clear();
+    this.stream.close();
+  }
+
+  private computeSnapshot(): LiveQuerySnapshot<T> {
+    const isUpToDate = this.stream.isUpToDate;
+    const error = this.stream.error;
+    return {
+      rows: this.stream.rows,
+      isLoading: !isUpToDate && error === null,
+      isUpToDate,
+      isError: error !== null,
+      error,
+      lastSyncedAt: this.stream.lastSyncedAt,
+      handle: this.stream.handle,
+      offset: this.stream.offset,
+      schema: this.stream.schema,
+    };
+  }
+}
+
+export function createLiveQuery<T extends RowData = RowData>(
+  options: LiveQueryStreamOptions
+): LiveQuery<T> {
+  return new LiveQuery<T>(options);
+}
