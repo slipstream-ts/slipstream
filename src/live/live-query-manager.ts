@@ -30,6 +30,7 @@ import type {
   EvictionCandidate,
   ResourceGuardQueryTarget,
 } from "../engine/resource-guard.ts";
+import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import type {
   CompactionOptions,
   CompactionStats,
@@ -959,25 +960,6 @@ class BoundedSnapshotWalBuffer {
   }
 }
 
-function detectCompanionIvmSqlitePath(store: ShapeLogStore): string {
-  const maybeDb = (store as unknown as { db?: DatabaseSync }).db;
-  if (maybeDb && typeof maybeDb.prepare === "function") {
-    try {
-      const list = maybeDb.prepare("PRAGMA database_list").all() as Array<{
-        name?: string;
-        file?: string;
-      }>;
-      const mainFile = list.find((entry) => entry.name === "main")?.file;
-      if (mainFile && mainFile.length > 0 && mainFile !== ":memory:") {
-        return `${mainFile}.ivm`;
-      }
-    } catch {
-      // Fallback to `:memory:`
-    }
-  }
-  return ":memory:";
-}
-
 class LiveQuerySnapshotSupersededError extends Error {
   constructor() {
     super("Live query snapshot superseded by replication slot reset");
@@ -1081,11 +1063,22 @@ export class LiveQueryManager implements ResourceGuardQueryTarget {
     if (options.ivmStore) {
       this.ivmStore = options.ivmStore;
       this.ownsIvmStore = false;
-    } else {
-      const resolvedPath =
-        options.ivmSqlitePath ?? detectCompanionIvmSqlitePath(options.store);
-      this.ivmStore = new SqliteIvmStateStore(resolvedPath);
+    } else if (options.ivmSqlitePath) {
+      this.ivmStore = new SqliteIvmStateStore(options.ivmSqlitePath);
       this.ownsIvmStore = true;
+    } else {
+      const maybeShared = (
+        options.store as unknown as {
+          getSharedSqliteHandle?: () => SharedSqliteDatabase;
+        }
+      ).getSharedSqliteHandle?.();
+      if (maybeShared) {
+        this.ivmStore = new SqliteIvmStateStore(maybeShared);
+        this.ownsIvmStore = true;
+      } else {
+        this.ivmStore = new SqliteIvmStateStore(":memory:");
+        this.ownsIvmStore = true;
+      }
     }
     this.rehydrateMode =
       options.rehydrateMode ??

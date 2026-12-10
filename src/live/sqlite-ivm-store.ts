@@ -20,6 +20,7 @@
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { computeAdaptiveSqliteLimits } from "../engine/resource-guard.ts";
+import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import {
   MultiSet,
   type IStreamBuilder,
@@ -765,6 +766,8 @@ interface IvmPreparedStmts {
 export class SqliteIvmStateStore {
   public readonly filename: string;
   private readonly db: DatabaseSync;
+  private readonly ownsDatabase: boolean;
+  private readonly sharedTx: SharedSqliteDatabase | null;
   private readonly stmts: IvmPreparedStmts;
   private txDepth = 0;
   private lazyBatchDepth = 0;
@@ -772,50 +775,62 @@ export class SqliteIvmStateStore {
   private closed = false;
 
   constructor(
-    filename = ":memory:",
+    filenameOrShared: string | SharedSqliteDatabase = ":memory:",
     options: { cacheSizeMb?: number; mmapSizeMb?: number } = {}
   ) {
-    this.filename = filename;
-    this.db = new DatabaseSync(filename);
-    const adaptiveLimits =
-      options.cacheSizeMb === undefined || options.mmapSizeMb === undefined
-        ? computeAdaptiveSqliteLimits()
-        : null;
-    const cacheKib = Math.max(
-      0,
-      Math.round((options.cacheSizeMb ?? adaptiveLimits!.cacheSizeMb) * 1024)
-    );
-    const mmapBytes = Math.max(
-      0,
-      Math.round(
-        (options.mmapSizeMb ?? adaptiveLimits!.mmapSizeMb) * 1024 * 1024
-      )
-    );
-    const onDisk = filename !== ":memory:" && filename !== "";
-    if (onDisk) {
-      this.db.exec(`
-        PRAGMA auto_vacuum = INCREMENTAL;
-        PRAGMA journal_size_limit = 67108864;
-      `);
-      const avRow = this.db.prepare("PRAGMA auto_vacuum").get() as
-        | { auto_vacuum?: number }
-        | undefined;
-      if (avRow && Number(avRow.auto_vacuum) !== 2) {
-        try {
-          this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`);
-        } catch {
-          // Best-effort one-time migration for pre-existing IVM DBs
+    if (typeof filenameOrShared === "string") {
+      this.filename = filenameOrShared;
+      this.db = new DatabaseSync(filenameOrShared);
+      this.ownsDatabase = true;
+      this.sharedTx = null;
+      const adaptiveLimits =
+        options.cacheSizeMb === undefined || options.mmapSizeMb === undefined
+          ? computeAdaptiveSqliteLimits()
+          : null;
+      const cacheKib = Math.max(
+        0,
+        Math.round((options.cacheSizeMb ?? adaptiveLimits!.cacheSizeMb) * 1024)
+      );
+      const mmapBytes = Math.max(
+        0,
+        Math.round(
+          (options.mmapSizeMb ?? adaptiveLimits!.mmapSizeMb) * 1024 * 1024
+        )
+      );
+      const onDisk = filenameOrShared !== ":memory:" && filenameOrShared !== "";
+      if (onDisk) {
+        this.db.exec(`
+          PRAGMA auto_vacuum = INCREMENTAL;
+          PRAGMA journal_size_limit = 67108864;
+        `);
+        const avRow = this.db.prepare("PRAGMA auto_vacuum").get() as
+          | { auto_vacuum?: number }
+          | undefined;
+        if (avRow && Number(avRow.auto_vacuum) !== 2) {
+          try {
+            this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`);
+          } catch {
+            // Best-effort one-time migration for pre-existing IVM DBs
+          }
         }
       }
+      this.db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -${cacheKib};
+        PRAGMA mmap_size = ${mmapBytes};
+        PRAGMA wal_autocheckpoint = 4000;
+      `);
+    } else {
+      this.filename = filenameOrShared.filename;
+      this.db = filenameOrShared.db;
+      this.ownsDatabase = false;
+      this.sharedTx = filenameOrShared;
     }
+
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -${cacheKib};
-      PRAGMA mmap_size = ${mmapBytes};
-      PRAGMA wal_autocheckpoint = 4000;
 
       CREATE TABLE IF NOT EXISTS ivm_query_state (
         handle TEXT PRIMARY KEY,
@@ -1142,7 +1157,7 @@ export class SqliteIvmStateStore {
       checkpointMode?: "PASSIVE" | "TRUNCATE";
     } = {}
   ): void {
-    if (this.closed || !this.isPersistentDisk()) return;
+    if (this.closed || !this.ownsDatabase || !this.isPersistentDisk()) return;
     const maxPages =
       options.maxPages !== undefined
         ? Math.max(0, Math.floor(options.maxPages))
@@ -1160,9 +1175,20 @@ export class SqliteIvmStateStore {
     }
   }
 
+  public isSharedDatabase(): boolean {
+    return !this.ownsDatabase;
+  }
+
   public close(): void {
     if (this.closed) return;
     this.closed = true;
+    const stmtsRecord = this.stmts as unknown as Record<string, unknown>;
+    for (const key of Object.keys(stmtsRecord)) {
+      delete stmtsRecord[key];
+    }
+    if (!this.ownsDatabase) {
+      return;
+    }
     if (this.isPersistentDisk()) {
       try {
         this.db.exec(
@@ -1176,6 +1202,9 @@ export class SqliteIvmStateStore {
   }
 
   public runInTransaction<T>(fn: () => T): T {
+    if (this.sharedTx) {
+      return this.sharedTx.withWriteTx(fn);
+    }
     if (this.txDepth > 0) {
       return fn();
     }
@@ -1205,6 +1234,9 @@ export class SqliteIvmStateStore {
   }
 
   public runInLazyBatch<T>(fn: () => T): T {
+    if (this.sharedTx) {
+      return this.sharedTx.runInLazyWriteBatch(fn);
+    }
     if (this.txDepth > 0 || this.lazyBatchDepth > 0) {
       return fn();
     }

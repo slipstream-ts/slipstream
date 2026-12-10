@@ -151,7 +151,16 @@ export interface SqliteStoreOptions {
   lockTimeoutMs?: number;
 }
 
+export interface SharedSqliteDatabase {
+  readonly db: DatabaseSync;
+  readonly filename: string;
+  withWriteTx<T>(fn: () => T): T;
+  runInLazyWriteBatch<T>(fn: () => T): T;
+  isInWriteTx(): boolean;
+}
+
 export class SqliteShapeLogStore implements ShapeLogStore {
+  public readonly filename: string;
   private readonly db: DatabaseSync;
   private readonly stmts: PreparedStmts;
   private readonly metaCache = new Map<string, StoredShapeMeta>();
@@ -160,8 +169,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly currentChunkBytes = new Map<string, number>();
   private cachedLastAppliedLsn: bigint | null = null;
   private writeTxDepth = 0;
+  private lazyBatchDepth = 0;
+  private lazyBatchBegun = false;
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
+    this.filename = filename;
     this.db = new DatabaseSync(filename);
     const adaptiveLimits =
       options.cacheSizeMb === undefined || options.mmapSizeMb === undefined
@@ -498,7 +510,46 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     }
   }
 
+  /**
+   * Runs `fn` inside a lazy write batch: only starts `BEGIN IMMEDIATE` on the first
+   * actual write inside `fn`, so no-op / filtered-out WAL transactions execute 0 SQLite tx ops.
+   */
+  runInLazyWriteBatch<T>(fn: () => T): T {
+    if (this.writeTxDepth > 0 || this.lazyBatchDepth > 0) {
+      return fn();
+    }
+    this.lazyBatchDepth = 1;
+    this.lazyBatchBegun = false;
+    try {
+      const res = fn();
+      if (this.lazyBatchBegun) {
+        this.stmts.commit.run();
+        this.writeTxDepth--;
+      }
+      return res;
+    } catch (err) {
+      if (this.lazyBatchBegun) {
+        this.writeTxDepth--;
+        try {
+          this.stmts.rollback.run();
+        } catch {
+          // Ignore secondary rollback error
+        }
+        this.dropCaches();
+      }
+      throw err;
+    } finally {
+      this.lazyBatchDepth = 0;
+      this.lazyBatchBegun = false;
+    }
+  }
+
   private withWriteTx<T>(fn: () => T): T {
+    if (this.lazyBatchDepth > 0 && !this.lazyBatchBegun && this.writeTxDepth === 0) {
+      this.stmts.beginImmediate.run();
+      this.lazyBatchBegun = true;
+      this.writeTxDepth++;
+    }
     const nested = this.writeTxDepth > 0;
     if (nested) {
       this.stmts.savepoint.run();
@@ -586,29 +637,31 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   initShape(meta: StoredShapeMeta): void {
-    this.stmts.upsertShape.run(
-      meta.handle,
-      meta.shapeKey,
-      JSON.stringify(meta.definition),
-      meta.relation ? JSON.stringify(meta.relation) : null,
-      JSON.stringify(meta.schema),
-      meta.snapshotLsn.toString(10),
-      serializePgSnapshotJson(meta.pgSnapshot),
-      meta.snapshotEndOffset ?? null,
-      meta.chunkBytesThreshold ?? null,
-      meta.latestOffset,
-      meta.minValidOffset,
-      meta.createdAtMs
-    );
+    const cps: ShapeLogOffset[] = [];
+    this.withWriteTx(() => {
+      this.stmts.upsertShape.run(
+        meta.handle,
+        meta.shapeKey,
+        JSON.stringify(meta.definition),
+        meta.relation ? JSON.stringify(meta.relation) : null,
+        JSON.stringify(meta.schema),
+        meta.snapshotLsn.toString(10),
+        serializePgSnapshotJson(meta.pgSnapshot),
+        meta.snapshotEndOffset ?? null,
+        meta.chunkBytesThreshold ?? null,
+        meta.latestOffset,
+        meta.minValidOffset,
+        meta.createdAtMs
+      );
+      if (meta.snapshotEndOffset) {
+        this.insertCheckpointDb(meta.handle, meta.snapshotEndOffset);
+        cps.push(meta.snapshotEndOffset);
+      }
+    });
     const cachedMeta: StoredShapeMeta = { ...meta };
     this.metaCache.set(meta.handle, cachedMeta);
     this.currentChunkBytes.set(meta.handle, 0);
     this.entryCounts.set(meta.handle, 0);
-    const cps: ShapeLogOffset[] = [];
-    if (meta.snapshotEndOffset) {
-      this.insertCheckpointDb(meta.handle, meta.snapshotEndOffset);
-      cps.push(meta.snapshotEndOffset);
-    }
     this.checkpointsCache.set(meta.handle, cps);
   }
 
@@ -1359,6 +1412,21 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.checkpointsCache.delete(handle);
     this.entryCounts.delete(handle);
     this.currentChunkBytes.delete(handle);
+  }
+
+  /**
+   * Exposes this store's underlying `DatabaseSync` and re-entrant transaction runner so
+   * `SqliteIvmStateStore` can store `ivm_*` tables in the exact same SQLite file & WAL
+   * (1 page cache, 1 mmap window, 1 exclusive lock, and atomic cross-table commits).
+   */
+  getSharedSqliteHandle(): SharedSqliteDatabase {
+    return {
+      db: this.db,
+      filename: this.filename,
+      withWriteTx: <T>(fn: () => T) => this.transaction(fn),
+      runInLazyWriteBatch: <T>(fn: () => T) => this.runInLazyWriteBatch(fn),
+      isInWriteTx: () => this.writeTxDepth > 0,
+    };
   }
 
   /**

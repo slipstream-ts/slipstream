@@ -302,11 +302,7 @@ export async function startElectricServer(
     snapshotProvider,
     publicationManager,
     deferPublicationRestore: true,
-    ivmSqlitePath:
-      config.ivmSqlitePath ??
-      (config.sqlitePath && config.sqlitePath !== ":memory:"
-        ? `${config.sqlitePath}.ivm`
-        : undefined),
+    ivmSqlitePath: config.ivmSqlitePath,
     rehydrateMode:
       config.liveQueryRehydrateMode ??
       (config.databaseUrl ? "persisted" : "resnapshot"),
@@ -443,9 +439,11 @@ export async function startElectricServer(
     process.env.ELECTRIC_ALERT_WEBHOOK_SECRET?.trim() ??
     undefined;
 
+  const ivmStore = liveQueryManager.getIvmStore();
+  const hasSeparateIvmDb = !ivmStore.isSharedDatabase();
   const resourceGuard = new ResourceGuard({
     sqlitePath: config.sqlitePath,
-    extraSqlitePaths: [liveQueryManager.getIvmStore().filename],
+    extraSqlitePaths: hasSeparateIvmDb ? [ivmStore.filename] : undefined,
     maxDiskBytes:
       maxDiskMb !== undefined && maxDiskMb > 0
         ? Math.round(maxDiskMb * 1024 * 1024)
@@ -462,7 +460,7 @@ export async function startElectricServer(
     diskStatsProvider: config.diskStatsProvider,
     shapeTarget: shapeManager,
     queryTarget: liveQueryManager,
-    storageTargets: [store, liveQueryManager.getIvmStore()],
+    storageTargets: hasSeparateIvmDb ? [store, ivmStore] : [store],
   });
   resourceGuard.start();
 
