@@ -141,7 +141,7 @@ class HetznerClient {
   }
 }
 
-function sshRun(host: string, keyPath: string, script: string): string {
+function sshRun(host: string, keyPath: string, script: string, timeoutMs = 15 * 60_000): string {
   const res = spawnSync(
     "ssh",
     [
@@ -153,11 +153,18 @@ function sshRun(host: string, keyPath: string, script: string): string {
       "UserKnownHostsFile=/dev/null",
       "-o",
       "ConnectTimeout=10",
+      "-o",
+      "ServerAliveInterval=15",
+      "-o",
+      "ServerAliveCountMax=4",
       `root@${host}`,
       "bash -s",
     ],
-    { input: script, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }
+    { input: script, encoding: "utf8", maxBuffer: 20 * 1024 * 1024, timeout: timeoutMs }
   );
+  if (res.error) {
+    throw new Error(`SSH command on ${host} errored: ${res.error.message}`);
+  }
   if (res.status !== 0) {
     throw new Error(`SSH command on ${host} failed (exit ${res.status}):\n${res.stderr}\n${res.stdout}`);
   }
@@ -298,12 +305,7 @@ case "\$cmd" in
     cname="\$([ "\$target" = "ts" ] && echo electric-ts || echo electric-elixir)"
     logfile="\${3:-/tmp/sut-stats.log}"
     rm -f "\$logfile" /tmp/sut-stats.pid
-    (
-      while true; do
-        docker stats --no-stream --format '{{.MemUsage}}\\t{{.CPUPerc}}\\t{{.MemPerc}}' "\$cname" >>"\$logfile" 2>/dev/null || true
-        sleep 2
-      done
-    ) &
+    nohup bash -c 'while true; do docker stats --no-stream --format "{{.MemUsage}}\\t{{.CPUPerc}}\\t{{.MemPerc}}" "\$1" >>"\$2" 2>/dev/null || true; sleep 2; done' _ "\$cname" "\$logfile" </dev/null >/dev/null 2>&1 &
     echo \$! >/tmp/sut-stats.pid
     ;;
   stats-stop)
@@ -656,16 +658,17 @@ async function main(): Promise<void> {
         const slot = phase.target === "ts" ? "electric_ts_slot_parity" : "electric_slot_parity";
         console.error(`\n[hetzner] === Phase ${phase.id} (isolated ${cname}) ===`);
         // Stop idle container, drop old PG replication slot, start fresh clean target container
-        sshRun(sutPubIp, privKey, "docker rm -f electric-ts electric-elixir 2>/dev/null || true");
+        sshRun(sutPubIp, privKey, "docker rm -f electric-ts electric-elixir 2>/dev/null || true", 60_000);
         sshRun(
           lgPubIp,
           privKey,
-          `docker exec pg-bench psql -U postgres -d electric -c "SELECT pg_drop_replication_slot('${slot}') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '${slot}');" >/dev/null || true`
+          `docker exec pg-bench psql -U postgres -d electric -c "SELECT pg_drop_replication_slot('${slot}') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '${slot}');" >/dev/null || true`,
+          60_000
         );
-        sshRun(sutPubIp, privKey, `/usr/local/bin/sut-ctl.sh start ${phase.target} --clean`);
-        sshRun(sutPubIp, privKey, `/usr/local/bin/sut-ctl.sh stats-start ${phase.target} /tmp/stats-${phase.id}.log`);
+        sshRun(sutPubIp, privKey, `/usr/local/bin/sut-ctl.sh start ${phase.target} --clean`, 120_000);
+        sshRun(sutPubIp, privKey, `/usr/local/bin/sut-ctl.sh stats-start ${phase.target} /tmp/stats-${phase.id}.log`, 30_000);
         try {
-          const phaseOut = sshRun(lgPubIp, privKey, `set -euo pipefail; ${baseEnv}; ${phase.cmd}`);
+          const phaseOut = sshRun(lgPubIp, privKey, `set -euo pipefail; ${baseEnv}; ${phase.cmd}`, 10 * 60_000);
           console.log(`[${phase.id}]\n${phaseOut.trim()}`);
         } catch (err) {
           console.error(`[${phase.id}] FAILED: ${err instanceof Error ? err.message : String(err)}`);
@@ -673,7 +676,8 @@ async function main(): Promise<void> {
         const statsLine = sshRun(
           sutPubIp,
           privKey,
-          `/usr/local/bin/sut-ctl.sh stats-stop /tmp/stats-${phase.id}.log ${cname}`
+          `/usr/local/bin/sut-ctl.sh stats-stop /tmp/stats-${phase.id}.log ${cname}`,
+          30_000
         ).trim();
         sutStatsSummary[phase.id] = statsLine;
         console.log(`[${phase.id}] SUT stats: ${statsLine}`);
