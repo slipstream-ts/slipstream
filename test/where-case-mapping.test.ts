@@ -328,7 +328,7 @@ describe("shapes stored before the case rules were recorded", () => {
     return { store, handle: shape.handle };
   }
 
-  function restart(store: ShapeLogStore, fresh: RelationInfo, rowsWithChars: RowData[]) {
+  function restart(store: ShapeLogStore, fresh: RelationInfo, rowsWithChars: RowData[], probeFailures: Error[] = []) {
     const queries: Array<{ where?: string; params?: unknown[] }> = [];
     const errors: string[] = [];
     const manager = new ShapeManager({
@@ -344,6 +344,8 @@ describe("shapes stored before the case rules were recorded", () => {
         },
         async queryRows(_schema, _table, where, params) {
           queries.push({ where, params });
+          const failure = probeFailures.shift();
+          if (failure) throw failure;
           return { relation: fresh, lsn: 10n, pgSnapshot: { xmin: 1n, xmax: 1n, xipList: [] }, rows: rowsWithChars };
         },
       },
@@ -380,6 +382,26 @@ describe("shapes stored before the case rules were recorded", () => {
     await again.manager.restorePublication();
     assert.equal(again.queries.length, 0);
     assert.ok(again.manager.getShapeByHandle(handle) && !again.manager.getShapeByHandle(handle)!.isInvalidated);
+  });
+
+  it("leaves the check to startup's retry when Postgres can't be reached, and drops on a refused query", async () => {
+    const { store, handle } = await storedShape("lower(s) = 'abc'");
+    const reset = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    const { manager, queries, errors } = restart(store, relation(LIBC, LIBC, 3), [], [reset]);
+    await assert.rejects(manager.restorePublication(), /ECONNRESET/);
+    assert.ok(!manager.getShapeByHandle(handle)!.isInvalidated, "nothing dropped yet");
+    assert.ok(store.getShapeMeta(handle), "its log is kept");
+    await manager.restorePublication();
+    assert.equal(queries.length, 2, "checked again on the retry");
+    assert.ok(!manager.getShapeByHandle(handle)!.isInvalidated);
+    assert.deepEqual(errors, []);
+
+    const other = await storedShape("upper(s) = 'ABC'");
+    const refused = new Error("Postgres query error (42501): permission denied for table items");
+    const again = restart(other.store, relation(LIBC, LIBC, 3), [], [refused]);
+    await again.manager.restorePublication();
+    assert.ok(again.manager.getShapeByHandle(other.handle)?.isInvalidated);
+    assert.match(again.errors[0]!, /checking its rows failed: .*permission denied/);
   });
 
   it("keeps the handle without asking Postgres when the rules are the same", async () => {

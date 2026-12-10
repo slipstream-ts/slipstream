@@ -1252,6 +1252,8 @@ function childExpressionNodes(node: Node): Node[] {
   if (body === null || typeof body !== "object") return out;
   for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
     if (key === "typeName" || key === "over" || key === "funcname" || key === "name") continue;
+    // An aggregate's FILTER and ORDER BY don't give its result a collation: only its arguments do.
+    if (key === "agg_filter" || key === "agg_order") continue;
     if (Array.isArray(value)) {
       for (const item of value) if (isNode(item)) out.push(item);
     } else if (isNode(value)) out.push(value);

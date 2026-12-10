@@ -2097,6 +2097,32 @@ function collectReferencedBaseTablesInStmt(
 // Set Operations (`UNION`, `INTERSECT`, `EXCEPT` `[ALL]`) & `VALUES`
 // ============================================================================
 
+/**
+ * The layout of a set operation's result: the left branch's, with each output column's
+ * collation resolved across both branches as Postgres does (a column of another collation wins
+ * over the database default, so `SELECT ''::text UNION ALL SELECT s` has s's collation).
+ */
+function setOperationLayout(left: RowLayout, right: RowLayout, colCount: number): RowLayout {
+  let changed = false;
+  const slots = left.slots.map((slot, i) => {
+    if (i >= colCount) return slot;
+    const a = slot.collation;
+    const b = right.slots[i]?.collation;
+    const aDefault = !a || a.databaseDefault;
+    const bDefault = !b || b.databaseDefault;
+    let pick = a;
+    if (aDefault && !bDefault) pick = b;
+    // Two different non-default collations are an error in Postgres; keep the one that
+    // refuses ordering, as expressions do.
+    else if (!aDefault && !bDefault && a!.byteOrder && !b!.byteOrder) pick = b;
+    else if (!a && b) pick = b;
+    if (pick === a) return slot;
+    changed = true;
+    return { ...slot, collation: pick };
+  });
+  return changed ? new RowLayout(slots, { parent: left.parent }) : left;
+}
+
 function compileSetOperation(
   stmt: SelectStmt,
   env: CompilerEnv,
@@ -2195,7 +2221,7 @@ function compileSetOperation(
 
   let resultRel: CompiledRelation = {
     stream: combinedStream,
-    layout: left.layout,
+    layout: setOperationLayout(left.layout, right.layout, colCount),
     outerSlotMap: left.outerSlotMap,
     outputColumns: left.outputColumns,
   };

@@ -12,6 +12,7 @@ import {
   type SchemaChangeEvent,
 } from "../pg/ingestor.ts";
 import type { PublicationManager } from "../pg/publication-manager.ts";
+import { isTransientDatabaseError } from "../pg/transient-errors.ts";
 import { buildOrderedParamList, rewriteSqlPlaceholders } from "../pg/wire.ts";
 import type { CompactionOptions, ShapeLogStore } from "../storage/interface.ts";
 import type {
@@ -825,6 +826,10 @@ export class ShapeManager {
       try {
         reason = await this.caseUpgradeProblem(shape, fresh);
       } catch (err) {
+        // Postgres unreachable, restarting or timing out: keep the shape pending and let
+        // startup retry, as for the metadata lookup above. Only a query Postgres rejects for
+        // good drops the shape.
+        if (isTransientDatabaseError(err)) throw err;
         reason = `checking its rows failed: ${err instanceof Error ? err.message : String(err)}`;
       }
       this.caseUpgradePending.delete(handle);

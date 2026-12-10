@@ -79,6 +79,11 @@ const CASE_MAPPING = [
   "WITH d AS (SELECT id, lower(c) AS x FROM t) SELECT id, upper(x) AS v, x ILIKE 'ÉCOLE' AS w FROM d",
   "SELECT id, upper(x) AS v FROM (SELECT id, c || s AS x FROM t) d",
   "SELECT id, upper(x) AS v FROM (SELECT id, s || '' AS x FROM t) d",
+  // An aggregate's FILTER does not give its result a collation.
+  "SELECT id, upper(string_agg(s, '') FILTER (WHERE c <> '')) AS v FROM t GROUP BY id",
+  // A set operation's column takes the collation of the branch that has one ("C" here).
+  "SELECT upper(x) AS v FROM (SELECT 'x'::text AS x UNION SELECT c FROM t) d",
+  "SELECT upper(x) AS v FROM (SELECT c AS x FROM t UNION SELECT s FROM t) d",
   // No table: the database default still decides.
   "SELECT upper('straße') AS v, lower('ΣΑΣ') AS w, upper('ﬁ') AS x",
 ];
