@@ -545,7 +545,7 @@ describe("live queries under sustained load: 43 queries, 120 clients, one writer
     // The floor: 5 ms a transaction end to end is 200 transactions a second. The measured
     // rate is about 500 on main and about 320 with the event-loop fix of #84, which answers
     // clients during the burst; shapes on the same table drain at about 1,900.
-    limit(t, "query.sustained.burst.ms_per_tx_end_to_end", endToEndMs / txs, 5, "ms", { machine: true });
+    limit(t, "query.sustained.burst.ms_per_tx_end_to_end", endToEndMs / txs, 5, "ms", { machine: true, recheck: true });
     burst = cost;
   });
 
@@ -608,10 +608,10 @@ describe("live queries under sustained load: 43 queries, 120 clients, one writer
     });
     // A fixed ceiling, not a baseline: from one run to the next this reads anything from
     // 0.7 to 1.6 s, too wide for a budget of twice a stored value.
-    limit(t, `query.restart.${key}.cpu_ms_to_healthy`, cpuToHealthy, 4_000, "ms", { machine: true });
-    if (signal === "SIGTERM") limit(t, "query.restart.deploy.exit_ms", exitMs, 2_000, "ms", { machine: true });
-    limit(t, `query.restart.${key}.start_ms`, startMs, 2_000, "ms", { machine: true });
-    limit(t, `query.restart.${key}.clients_current_ms`, caughtUpMs, 4_000, "ms", { machine: true });
+    limit(t, `query.restart.${key}.cpu_ms_to_healthy`, cpuToHealthy, 4_000, "ms", { machine: true, recheck: true });
+    if (signal === "SIGTERM") limit(t, "query.restart.deploy.exit_ms", exitMs, 2_000, "ms", { machine: true, recheck: true });
+    limit(t, `query.restart.${key}.start_ms`, startMs, 2_000, "ms", { machine: true, recheck: true });
+    limit(t, `query.restart.${key}.clients_current_ms`, caughtUpMs, 4_000, "ms", { machine: true, recheck: true });
     return lost;
   }
 

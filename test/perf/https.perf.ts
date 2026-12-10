@@ -361,7 +361,7 @@ describe("the HTTPS port: handshakes, large responses, HTTP/2 under load", { ski
     });
     t.diagnostic(`one connection and one request: ${unencrypted.toFixed(2)} ms of server CPU unencrypted, ${full.toFixed(2)} ms with a full handshake, ${resumed.toFixed(2)} ms resumed`);
     // A handshake is public-key work; it must stay within a millisecond or two of a plain connection.
-    limit(t, "https.handshake.cpu_ms_over_plain", full - unencrypted, 3, "ms", { machine: true });
+    limit(t, "https.handshake.cpu_ms_over_plain", full - unencrypted, 3, "ms", { machine: true, recheck: true });
   });
 
   it("a 20,000-row first sync costs about the same encrypted and over HTTP/2", async (t) => {
@@ -438,9 +438,9 @@ describe("the HTTPS port: handshakes, large responses, HTTP/2 under load", { ski
       await fleet.waitCaughtUp(seq, 20_000);
 
       assert.equal(fleet.refetches - refetchesBefore, 0, "clients lost their place: the restart answered 409");
-      if (signal === "SIGTERM") limit(t, "https.h2.deploy.exit_ms", exitMs, 2_000, "ms", { machine: true });
-      limit(t, `https.h2.${key}.start_ms`, startMs, 2_000, "ms", { machine: true });
-      limit(t, `https.h2.${key}.clients_current_ms`, caughtUpMs, 4_000, "ms", { machine: true });
+      if (signal === "SIGTERM") limit(t, "https.h2.deploy.exit_ms", exitMs, 2_000, "ms", { machine: true, recheck: true });
+      limit(t, `https.h2.${key}.start_ms`, startMs, 2_000, "ms", { machine: true, recheck: true });
+      limit(t, `https.h2.${key}.clients_current_ms`, caughtUpMs, 4_000, "ms", { machine: true, recheck: true });
     });
   }
 

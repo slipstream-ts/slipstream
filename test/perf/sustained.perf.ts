@@ -340,18 +340,14 @@ describe(`sustained load: 43 shapes, 120 ${how} clients, one writer`, { skip: !p
       await fleet.waitCaughtUp(seq, 30_000);
       endToEndMs = performance.now() - started;
     });
-    // Three times the baseline, not twice: how often waiting clients are answered while the
-    // burst is still arriving depends on timing, so this moves more between runs and
-    // machines than the steady cost does (0.48 to 0.66 ms here, 1.02 ms once on the CI runner).
-    gate(t, `sustained${tag}.burst.cpu_ms_per_tx`, cost.cpuMs / txs, {
-      unit: "ms",
-      kind: "budget",
-      tolerance: 2,
-      machine: true,
-      note: "server CPU per transaction when writes arrive as fast as Postgres commits them",
-    });
+    // A fixed ceiling, not a stored baseline: how often waiting clients are answered while
+    // the burst is still arriving depends on timing, so this cost moves a lot between runs
+    // and machines with the same code (0.43 to 0.66 ms here; 0.60, 0.97 and 1.58 ms in three
+    // CI runs of one commit). The steady cost above is the one held to a baseline. A burst
+    // that costs more per transaction than steady load is a regression on any machine.
+    limit(t, `sustained${tag}.burst.cpu_ms_per_tx`, cost.cpuMs / txs, 3, "ms", { machine: true, recheck: true });
     // The floor: 2 ms a transaction end to end is 500 transactions a second.
-    limit(t, `sustained${tag}.burst.ms_per_tx_end_to_end`, endToEndMs / txs, 2, "ms", { machine: true });
+    limit(t, `sustained${tag}.burst.ms_per_tx_end_to_end`, endToEndMs / txs, 2, "ms", { machine: true, recheck: true });
     burst = cost;
   });
 
@@ -406,10 +402,13 @@ describe(`sustained load: 43 shapes, 120 ${how} clients, one writer`, { skip: !p
         kind: "exact",
         note: "Postgres statements to come back with 43 shapes",
       });
-      gate(t, `restart${tag}.${key}.cpu_ms_to_healthy`, cpuToHealthy, { unit: "ms", kind: "budget", tolerance: 1, machine: true });
-      if (signal === "SIGTERM") limit(t, `restart${tag}.deploy.exit_ms`, exitMs, 2_000, "ms", { machine: true });
-      limit(t, `restart${tag}.${key}.start_ms`, startMs, 2_000, "ms", { machine: true });
-      limit(t, `restart${tag}.${key}.clients_current_ms`, caughtUpMs, 4_000, "ms", { machine: true });
+      // Three times the baseline, not twice: the writer keeps going while the server is
+      // away, so a restart that takes longer by the clock (a busy CI runner) has more to
+      // replay and uses more CPU for it. Same code: 415 to 877 ms in three CI runs.
+      gate(t, `restart${tag}.${key}.cpu_ms_to_healthy`, cpuToHealthy, { unit: "ms", kind: "budget", tolerance: 2, machine: true });
+      if (signal === "SIGTERM") limit(t, `restart${tag}.deploy.exit_ms`, exitMs, 2_000, "ms", { machine: true, recheck: true });
+      limit(t, `restart${tag}.${key}.start_ms`, startMs, 2_000, "ms", { machine: true, recheck: true });
+      limit(t, `restart${tag}.${key}.clients_current_ms`, caughtUpMs, 4_000, "ms", { machine: true, recheck: true });
     });
   }
 });

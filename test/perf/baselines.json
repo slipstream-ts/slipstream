@@ -193,7 +193,7 @@
     "value": 539,
     "unit": "ms",
     "kind": "budget",
-    "tolerance": 1
+    "tolerance": 2
   },
   "restart.crash.statements": {
     "value": 10,
@@ -205,7 +205,7 @@
     "value": 590,
     "unit": "ms",
     "kind": "budget",
-    "tolerance": 1
+    "tolerance": 2
   },
   "restart.deploy.statements": {
     "value": 10,
@@ -217,7 +217,7 @@
     "value": 461,
     "unit": "ms",
     "kind": "budget",
-    "tolerance": 1
+    "tolerance": 2
   },
   "restart.stream.crash.statements": {
     "value": 10,
@@ -229,7 +229,7 @@
     "value": 424,
     "unit": "ms",
     "kind": "budget",
-    "tolerance": 1
+    "tolerance": 2
   },
   "restart.stream.deploy.statements": {
     "value": 10,
@@ -290,13 +290,6 @@
     "unit": "statements",
     "kind": "exact"
   },
-  "sustained.burst.cpu_ms_per_tx": {
-    "value": 0.482,
-    "unit": "ms",
-    "kind": "budget",
-    "tolerance": 2,
-    "note": "server CPU per transaction when writes arrive as fast as Postgres commits them"
-  },
   "sustained.cpu_ms_per_tx": {
     "value": 2.58,
     "unit": "ms",
@@ -309,13 +302,6 @@
     "unit": "statements",
     "kind": "exact",
     "note": "Postgres statements while replicating 800 transactions to 120 clients"
-  },
-  "sustained.stream.burst.cpu_ms_per_tx": {
-    "value": 0.772,
-    "unit": "ms",
-    "kind": "budget",
-    "tolerance": 2,
-    "note": "server CPU per transaction when writes arrive as fast as Postgres commits them"
   },
   "sustained.stream.cpu_ms_per_tx": {
     "value": 1.51,

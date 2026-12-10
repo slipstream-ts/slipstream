@@ -66,6 +66,18 @@ machine.
 This removes most of the difference between machines, not all of it, which is why time
 budgets are wide and the hard gates are the counts and the scaling ratios.
 
+A shared runner can also slow down in the middle of a run, when other jobs land on the
+same host. A CPU time or a duration that is over its limit is therefore looked at once
+more: the calibration workload runs again, this time by the clock, and if the machine is
+slower now than when the file started, the value is judged at the current speed, down to
+half the speed it started with. The test output says when that happened. The workload
+does not depend on the server, so a real regression fails either way. The longest wait
+of a single request (the stall limits) is not looked at again.
+
+Costs that depend on timing even with the same code (CPU per transaction during a burst,
+CPU of a restart while a writer keeps going) have a fixed ceiling or a budget of three
+times the baseline instead of two.
+
 ## Known gaps
 
 A cost that is known to be too high is wrapped in `knownGap("reason")`, as in the

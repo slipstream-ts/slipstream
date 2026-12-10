@@ -181,6 +181,6 @@ describe("shape path costs", { skip: !pgAvailable }, () => {
     for (const sock of sockets) sock.destroy();
     limit(t, "live.parked.rss_kb_per_client", (cost.rssMb * 1024) / clients, 50, "kB");
     gate(t, "live.parked.statements", cost.statements + parkedStatements, { unit: "statements", kind: "exact" });
-    limit(t, "live.parked.cpu_ms_per_second_idle", windows[2]!, 50, "ms", { machine: true });
+    limit(t, "live.parked.cpu_ms_per_second_idle", windows[2]!, 50, "ms", { machine: true, recheck: true });
   });
 });

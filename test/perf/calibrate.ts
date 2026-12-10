@@ -2,11 +2,14 @@
  * A fixed piece of work of the kind the server does (JSON, strings, maps, SQLite).
  * The CPU time it takes on this machine is the yardstick for every time-based metric:
  * see `calibrate()` in baseline.ts. Run as a child process; prints one JSON line.
+ * `wallMs` is the same work by the clock: far above `cpuMs` when the machine has more
+ * to run than it has cores.
  */
 
 import { DatabaseSync } from "node:sqlite";
 
 const start = process.cpuUsage();
+const startedAt = performance.now();
 let sink = 0;
 
 const rows = Array.from({ length: 2_000 }, (_, i) => ({ id: i, tenant: i % 50, payload: "x".repeat(96), nested: { a: i, b: [i, i + 1] } }));
@@ -31,4 +34,4 @@ db.exec("COMMIT");
 db.close();
 
 const used = process.cpuUsage(start);
-console.log(JSON.stringify({ cpuMs: (used.user + used.system) / 1000, sink }));
+console.log(JSON.stringify({ cpuMs: (used.user + used.system) / 1000, wallMs: performance.now() - startedAt, sink }));

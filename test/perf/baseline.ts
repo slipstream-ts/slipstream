@@ -69,6 +69,18 @@ const rows: string[] = [];
 let machineFactor = 1;
 let calibrationMs: number | undefined;
 
+/** Best of three runs of calibrate.ts: its CPU time, or its time by the clock. */
+function calibrationRun(by: "cpu" | "clock" = "cpu"): number {
+  let best = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "calibrate.ts")], { encoding: "utf8" });
+    if (run.status !== 0) throw new Error(`calibration failed: ${run.stderr}`);
+    const { cpuMs, wallMs } = JSON.parse(run.stdout) as { cpuMs: number; wallMs: number };
+    best = Math.min(best, by === "cpu" ? cpuMs : Math.max(cpuMs, wallMs));
+  }
+  return best;
+}
+
 /**
  * Times the fixed workload in calibrate.ts on this machine (best of three) and sets the
  * factor that converts local milliseconds into reference-machine milliseconds.
@@ -76,15 +88,34 @@ let calibrationMs: number | undefined;
  */
 export function calibrate(): void {
   if (calibrationMs !== undefined) return;
-  let best = Infinity;
-  for (let i = 0; i < 3; i++) {
-    const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "calibrate.ts")], { encoding: "utf8" });
-    if (run.status !== 0) throw new Error(`calibration failed: ${run.stderr}`);
-    best = Math.min(best, (JSON.parse(run.stdout) as { cpuMs: number }).cpuMs);
-  }
-  calibrationMs = best;
+  calibrationMs = calibrationRun();
   const reference = load()[REFERENCE]?.value;
-  machineFactor = reference ? reference / best : 1;
+  machineFactor = reference ? reference / calibrationMs : 1;
+}
+
+/**
+ * A time that is over its limit is judged once more at the speed the machine has right
+ * now. A shared CI runner can be far slower for the length of one test file than it was
+ * when the file started (other jobs on the same host). Then the server not only takes
+ * longer for the same work, it also does more work: a starved test harness reads later,
+ * so the server batches less, and a restart has a longer backlog to replay. So the
+ * second look goes by the clock: how long the calibration workload takes now, waiting
+ * for a core included. The workload does not depend on the server, so a real regression
+ * is over the limit at either speed.
+ */
+function atCurrentSpeed(t: TestContext, name: string, raw: number, value: number, max: number): number {
+  if (value <= max || calibrationMs === undefined) return value;
+  const reference = load()[REFERENCE]?.value;
+  if (!reference) return value;
+  // At most twice as slow as at the start: the server and the harness may still be busy
+  // themselves when this runs, and a runner slower than that deserves a failed run.
+  const now = Math.min(calibrationRun("clock"), calibrationMs * 2);
+  if (now <= calibrationMs) return value;
+  const rescaled = roundTo3(raw * (reference / now));
+  t.diagnostic(
+    `${name}: ${value} is over the limit of ${roundTo3(max)}, but the machine now takes ${roundTo3(now)} ms for the calibration workload (${roundTo3(calibrationMs)} ms of CPU when this file started); at that speed the value is ${rescaled}`
+  );
+  return rescaled;
 }
 
 export interface GateOptions {
@@ -99,7 +130,7 @@ export interface GateOptions {
 /** Compares a measurement with its stored baseline; fails the test when it got worse. */
 export function gate(t: TestContext, name: string, raw: number, opts: GateOptions): void {
   if (opts.machine) assert.ok(calibrationMs !== undefined, "call calibrate() before gating a time");
-  const value = opts.kind === "exact" ? raw : roundTo3(opts.machine ? raw * machineFactor : raw);
+  let value = opts.kind === "exact" ? raw : roundTo3(opts.machine ? raw * machineFactor : raw);
   const baseline = load()[name];
   const keep = UPDATE === "min" && baseline && opts.kind === "budget" && baseline.value <= value;
   measured.set(name, {
@@ -110,6 +141,7 @@ export function gate(t: TestContext, name: string, raw: number, opts: GateOption
     ...(opts.note ? { note: opts.note } : {}),
   });
   const max = baseline ? (opts.kind === "exact" ? baseline.value : baseline.value * (1 + (opts.tolerance ?? 0.5))) : undefined;
+  if (opts.machine && opts.kind === "budget" && max !== undefined && !UPDATE) value = atCurrentSpeed(t, name, raw, value, max);
   const verdict = !baseline ? "new" : value > max! ? "worse" : opts.kind === "exact" && value < baseline.value ? "better" : "ok";
   rows.push(`| \`${name}\` | ${value} ${opts.unit} | ${baseline ? baseline.value : "none"} | ${max === undefined ? "" : roundTo3(max)} | ${verdict} |`);
   t.diagnostic(`${name} = ${value} ${opts.unit}${baseline ? ` (baseline ${baseline.value}, limit ${roundTo3(max!)})` : " (no baseline)"}`);
@@ -127,9 +159,22 @@ export function gate(t: TestContext, name: string, raw: number, opts: GateOption
 }
 
 /** Fails when a value exceeds a fixed limit that does not depend on a stored baseline. */
-export function limit(t: TestContext, name: string, raw: number, max: number, unit: string, opts: { machine?: boolean } = {}): void {
+export function limit(
+  t: TestContext,
+  name: string,
+  raw: number,
+  max: number,
+  unit: string,
+  /**
+   * `recheck`: when over the limit, look again at the speed the machine has now (see
+   * `atCurrentSpeed`). For CPU times and for how long a whole piece of work takes; not
+   * for the longest wait of a single request, which is what a stall limit is about.
+   */
+  opts: { machine?: boolean; recheck?: boolean } = {}
+): void {
   if (opts.machine) assert.ok(calibrationMs !== undefined, "call calibrate() before limiting a time");
-  const value = roundTo3(opts.machine ? raw * machineFactor : raw);
+  let value = roundTo3(opts.machine ? raw * machineFactor : raw);
+  if (opts.machine && opts.recheck) value = atCurrentSpeed(t, name, raw, value, max);
   rows.push(`| \`${name}\` | ${value} ${unit} | | ${max} | ${value <= max ? "ok" : "worse"} |`);
   t.diagnostic(`${name} = ${value} ${unit} (limit ${max})`);
   assert.ok(value <= max, `${name} is ${value} ${unit}, over the limit of ${max}`);
