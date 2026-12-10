@@ -78,6 +78,11 @@ export interface ShapeLogStore {
   initShape(meta: StoredShapeMeta): void;
   getShapeMeta(handle: string): StoredShapeMeta | null;
   listHandles(): string[];
+  /**
+   * Replaces the relation stored with a shape, for a change that does not touch its rows
+   * (a partition that joined its table empty). A store without it keeps the old relation.
+   */
+  setShapeRelation?(handle: string, relation: RelationInfo): void;
 
   /**
    * Runs `fn` as one atomic write unit. Stores that support it (SQLite) group every

@@ -97,6 +97,11 @@ export interface SchemaWatcherOptions {
   relationsInUse: () => Iterable<RelationInfo>;
   /** Drops what was built on stale relations. Called only when there are some. */
   onStale: (stale: StaleRelation[]) => void;
+  /**
+   * Partitions that joined `relation`'s table empty and were accepted, so that what was
+   * built on it can record them (and a restart does not report them).
+   */
+  onPartitionsAccepted?: (relation: RelationInfo, added: PartitionRef[]) => void;
   /** Time between checks. 0 or less: only explicit `check()` calls. */
   intervalMs: number;
   /** A check that takes longer is abandoned (and its connection closed). Default 30 s. */
@@ -375,6 +380,7 @@ export class SchemaWatcher {
           this.acceptedPartitions.set(relation, accepted);
         }
         for (const p of added) accepted.set(p.oid, p);
+        this.options.onPartitionsAccepted?.(relation, added);
         continue;
       }
       const names = withRows.map((p) => `"${p.schema}"."${p.table}"`).join(", ");
@@ -532,6 +538,7 @@ export interface ShapeSchemaTarget {
   invalidateShapesForChangedPartitions(
     changes: Iterable<{ relation: RelationInfo; removed: Array<{ oid: number; schema: string; table: string }> }>
   ): void;
+  adoptEmptyPartitions(relation: RelationInfo, added: PartitionRef[]): void;
 }
 
 /** What `startSchemaWatcher` needs from `LiveQueryManager`. */
@@ -590,6 +597,7 @@ export async function startSchemaWatcher(options: {
         }
       }
     },
+    onPartitionsAccepted: (relation, added) => options.shapes.adoptEmptyPartitions(relation, added),
     intervalMs: options.intervalMs,
     onTimeout: () => reader.reset(),
     log,
