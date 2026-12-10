@@ -65,6 +65,13 @@ export interface StaleRelation {
   removedPartitions?: Array<{ oid: number; schema: string; table: string }>;
 }
 
+/** A partition of a partitioned table, as the catalog names it. */
+export interface PartitionRef {
+  oid: number;
+  schema: string;
+  table: string;
+}
+
 /** Partitions that joined a partitioned table since its relation was read. */
 export interface AddedPartitions {
   relation: RelationInfo;
@@ -102,7 +109,8 @@ export interface SchemaWatcherOptions {
 /** Why `rel` no longer describes the table it was read from, or null when it still does. */
 export function compareWithCatalog(
   rel: RelationInfo,
-  catalog: CatalogRelation | undefined
+  catalog: CatalogRelation | undefined,
+  acceptedPartitions?: ReadonlyMap<number, PartitionRef>
 ): StaleRelation | null {
   const name = `"${rel.schema}"."${rel.table}"`;
   if (!catalog) {
@@ -131,14 +139,19 @@ export function compareWithCatalog(
       reason: `the columns of ${name} changed from (${was}) to (${now})`,
     };
   }
-  return removedPartitions(rel, catalog);
+  return removedPartitions(rel, catalog, acceptedPartitions);
 }
 
-/** The partitions `rel` was built on, by OID; null when they are not to be compared. */
+/**
+ * The partitions `rel` was built on, by OID, plus those accepted since (they joined empty,
+ * and their rows have been replicated into the shapes since); null when they are not to
+ * be compared.
+ */
 function partitionsBuiltOn(
   rel: RelationInfo,
-  catalog: CatalogRelation
-): Map<number, { oid: number; schema: string; table: string }> | null {
+  catalog: CatalogRelation,
+  accepted: ReadonlyMap<number, PartitionRef> | undefined
+): Map<number, PartitionRef> | null {
   // Only a relation read as a partitioned table whose partitions all carry an OID.
   if (rel.relkind !== "p" || !rel.children || !catalog.partitions) return null;
   const out = new Map<number, { oid: number; schema: string; table: string }>();
@@ -146,12 +159,17 @@ function partitionsBuiltOn(
     if (child.oid === undefined) return null;
     out.set(child.oid, { oid: child.oid, schema: child.schema, table: child.table });
   }
+  for (const [oid, p] of accepted ?? []) out.set(oid, p);
   return out;
 }
 
 /** A partition detached from `rel`'s table, or dropped, since `rel` was read. */
-function removedPartitions(rel: RelationInfo, catalog: CatalogRelation): StaleRelation | null {
-  const before = partitionsBuiltOn(rel, catalog);
+function removedPartitions(
+  rel: RelationInfo,
+  catalog: CatalogRelation,
+  accepted: ReadonlyMap<number, PartitionRef> | undefined
+): StaleRelation | null {
+  const before = partitionsBuiltOn(rel, catalog, accepted);
   if (!before) return null;
   const now = new Set(catalog.partitions!.map((p) => p.oid));
   const removed = [...before.values()].filter((p) => !now.has(p.oid));
@@ -173,13 +191,15 @@ function removedPartitions(rel: RelationInfo, catalog: CatalogRelation): StaleRe
 export function addedPartitions(
   rel: RelationInfo,
   catalog: CatalogRelation | undefined,
-  accepted?: ReadonlySet<number>
-): Array<{ oid: number; schema: string; table: string }> {
+  accepted?: ReadonlyMap<number, PartitionRef>
+): PartitionRef[] {
   if (!catalog) return [];
-  const before = partitionsBuiltOn(rel, catalog);
+  const before = partitionsBuiltOn(rel, catalog, accepted);
   if (!before) return [];
-  return catalog.partitions!.filter((p) => !before.has(p.oid) && !accepted?.has(p.oid));
+  return catalog.partitions!.filter((p) => !before.has(p.oid));
 }
+
+class CheckTimeoutError extends Error {}
 
 export class SchemaWatcher {
   private readonly options: SchemaWatcherOptions;
@@ -191,7 +211,7 @@ export class SchemaWatcher {
    * Partitions found empty when they joined a partitioned table after its relation was
    * read: nothing was missed, so they are not reported again once they get rows.
    */
-  private readonly acceptedPartitions = new WeakMap<RelationInfo, Set<number>>();
+  private readonly acceptedPartitions = new WeakMap<RelationInfo, Map<number, PartitionRef>>();
 
   constructor(options: SchemaWatcherOptions) {
     this.options = options;
@@ -259,17 +279,23 @@ export class SchemaWatcher {
     const oids = [...checked];
     if (oids.length === 0) return { checkedTables: 0, stale: [] };
 
+    // One deadline for every read of the check: a connection that stops answering must not
+    // hold the check (and, at startup, the server) forever.
     const timeoutMs = this.options.timeoutMs ?? 30_000;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const catalog = await Promise.race([
-      this.options.readCatalog(oids),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          this.options.onTimeout?.();
-          reject(new Error(`schema check timed out after ${timeoutMs} ms`));
-        }, timeoutMs);
-      }),
-    ]).finally(() => clearTimeout(timer));
+    const deadline = Date.now() + timeoutMs;
+    const bounded = <T>(read: Promise<T>): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([
+        read,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            this.options.onTimeout?.();
+            reject(new CheckTimeoutError(`schema check timed out after ${timeoutMs} ms`));
+          }, Math.max(0, deadline - Date.now()));
+        }),
+      ]).finally(() => clearTimeout(timer));
+    };
+    const catalog = await bounded(this.options.readCatalog(oids));
 
     // Only relations still in use once the catalog is read: a replication `Relation` message
     // may have dropped the old instances meanwhile, and their replacements (built on the new
@@ -284,16 +310,17 @@ export class SchemaWatcher {
       if (seen.has(rel)) continue;
       seen.add(rel);
       if (!checked.has(rel.oid)) continue;
-      const problem = compareWithCatalog(rel, catalog.get(rel.oid));
+      const accepted = this.acceptedPartitions.get(rel);
+      const problem = compareWithCatalog(rel, catalog.get(rel.oid), accepted);
       if (problem) {
         stale.push(problem);
         continue;
       }
-      const added = addedPartitions(rel, catalog.get(rel.oid), this.acceptedPartitions.get(rel));
+      const added = addedPartitions(rel, catalog.get(rel.oid), accepted);
       if (added.length > 0) grown.push({ relation: rel, added });
     }
     if (grown.length > 0) {
-      const late = await this.sortAddedPartitions(grown, catalog);
+      const late = await this.sortAddedPartitions(grown, catalog, bounded);
       // The sizes were read after the in-use check: look again, for the same reason.
       const inUseNow = new Set(this.options.relationsInUse());
       stale.push(...late.filter((s) => inUseNow.has(s.relation)));
@@ -323,14 +350,18 @@ export class SchemaWatcher {
    */
   private async sortAddedPartitions(
     grown: AddedPartitions[],
-    catalog: Map<number, CatalogRelation>
+    catalog: Map<number, CatalogRelation>,
+    bounded: <T>(read: Promise<T>) => Promise<T>
   ): Promise<StaleRelation[]> {
     const oids = [...new Set(grown.flatMap((g) => g.added.map((p) => p.oid)))];
     let empty = new Set<number>();
     if (this.options.readEmptyPartitions) {
       try {
-        empty = await this.options.readEmptyPartitions(oids);
-      } catch {
+        empty = await bounded(this.options.readEmptyPartitions(oids));
+      } catch (err) {
+        // A stuck connection fails the whole check (it is retried on a fresh one). Any
+        // other failure, such as a lock timeout, counts every new partition as holding rows.
+        if (err instanceof CheckTimeoutError) throw err;
         empty = new Set();
       }
     }
@@ -340,10 +371,10 @@ export class SchemaWatcher {
       if (withRows.length === 0) {
         let accepted = this.acceptedPartitions.get(relation);
         if (!accepted) {
-          accepted = new Set();
+          accepted = new Map();
           this.acceptedPartitions.set(relation, accepted);
         }
-        for (const p of added) accepted.add(p.oid);
+        for (const p of added) accepted.set(p.oid, p);
         continue;
       }
       const names = withRows.map((p) => `"${p.schema}"."${p.table}"`).join(", ");

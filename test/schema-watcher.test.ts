@@ -125,7 +125,11 @@ describe("partitions in the catalog check (#111)", () => {
     const catalog = cat(cols, { partitions: [p(1), p(2), p(3)] });
     assert.equal(compareWithCatalog(root([1]), catalog), null);
     assert.deepEqual(addedPartitions(root([1]), catalog), [p(2), p(3)]);
-    assert.deepEqual(addedPartitions(root([1]), catalog, new Set([2])), [p(3)]);
+    assert.deepEqual(addedPartitions(root([1]), catalog, new Map([[2, p(2)]])), [p(3)]);
+    // An accepted partition that leaves again is reported like one the relation was read with.
+    const stale = compareWithCatalog(root([1]), cat(cols, { partitions: [p(1)] }), new Map([[2, p(2)]]));
+    assert.equal(stale?.kind, "partitions");
+    assert.deepEqual(stale?.removedPartitions, [p(2)]);
   });
 
   it("compares partitions only for a relation read as a partitioned table with partition OIDs", () => {
@@ -187,6 +191,51 @@ describe("partitions in the catalog check (#111)", () => {
     assert.equal(result.stale[0]!.kind, "partitions");
     assert.match(result.stale[0]!.reason, /t_3.*never replicated/);
     assert.deepEqual(reported, ["partitions"]);
+  });
+
+  it("reports an accepted partition that is detached or dropped later", async () => {
+    const r = root([1]);
+    let catalog = cat(cols, { partitions: [p(1), p(2)] });
+    const watcher = new SchemaWatcher({
+      readCatalog: async () => new Map([[4242, catalog]]),
+      readEmptyPartitions: async (oids) => new Set(oids),
+      relationsInUse: () => [r],
+      onStale: () => {},
+      intervalMs: 0,
+    });
+    assert.deepEqual((await watcher.check()).stale, []);
+    catalog = cat(cols, { partitions: [p(1)] });
+    const result = await watcher.check();
+    assert.equal(result.stale[0]?.kind, "partitions");
+    assert.deepEqual(result.stale[0]?.removedPartitions, [p(2)]);
+  });
+
+  it("gives up on a stuck size read within the check's deadline", async () => {
+    const r = root([1]);
+    let timeouts = 0;
+    let stuck = true;
+    const watcher = new SchemaWatcher({
+      readCatalog: async () => {
+        await sleep(30);
+        return new Map([[4242, cat(cols, { partitions: [p(1), p(2)] })]]);
+      },
+      readEmptyPartitions: async (oids) => {
+        if (stuck) await new Promise(() => {});
+        return new Set(oids);
+      },
+      relationsInUse: () => [r],
+      onStale: () => assert.fail("nothing is stale"),
+      intervalMs: 0,
+      timeoutMs: 80,
+      onTimeout: () => timeouts++,
+    });
+    const started = Date.now();
+    await assert.rejects(watcher.check(), /timed out/);
+    assert.ok(Date.now() - started < 300, "the deadline was not shared with the size read");
+    assert.equal(timeouts, 1);
+    // The next check runs (the stuck one did not hold it) and accepts the empty partition.
+    stuck = false;
+    assert.deepEqual((await watcher.check()).stale, []);
   });
 
   it("counts every new partition as holding rows when the sizes cannot be read", async () => {
