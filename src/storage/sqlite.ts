@@ -198,6 +198,18 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           PRAGMA journal_mode = WAL;
           PRAGMA journal_size_limit = 67108864;
         `);
+        // Existing DBs created with `auto_vacuum = NONE` (0) require a one-time `VACUUM`
+        // to switch page 1 to `INCREMENTAL` (2); subsequent restarts skip this immediately.
+        const avRow = this.db.prepare("PRAGMA auto_vacuum").get() as
+          | { auto_vacuum?: number }
+          | undefined;
+        if (avRow && Number(avRow.auto_vacuum) !== 2) {
+          try {
+            this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`);
+          } catch {
+            // Best-effort migration (e.g. if volume is already near full on boot)
+          }
+        }
       } catch (err) {
         this.db.close();
         const msg = err instanceof Error ? err.message : String(err);

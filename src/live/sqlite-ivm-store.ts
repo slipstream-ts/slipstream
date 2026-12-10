@@ -797,6 +797,16 @@ export class SqliteIvmStateStore {
         PRAGMA auto_vacuum = INCREMENTAL;
         PRAGMA journal_size_limit = 67108864;
       `);
+      const avRow = this.db.prepare("PRAGMA auto_vacuum").get() as
+        | { auto_vacuum?: number }
+        | undefined;
+      if (avRow && Number(avRow.auto_vacuum) !== 2) {
+        try {
+          this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`);
+        } catch {
+          // Best-effort one-time migration for pre-existing IVM DBs
+        }
+      }
     }
     this.db.exec(`
       PRAGMA journal_mode = WAL;

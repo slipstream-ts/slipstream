@@ -599,7 +599,9 @@ export class ResourceGuard {
       const previousLevel = this.currentLevel;
 
       if (initialLevel !== "healthy") {
-        // Tier 1 (soft+): compact logs with tombstone purging & reclaim freed pages
+        // Tier 1 (soft+): compact logs with tombstone purging & reclaim freed pages.
+        // Start with non-blocking `PASSIVE` checkpoint; if pressure remains high/critical
+        // (e.g. a large stale `-wal` file), escalate to `TRUNCATE` before evicting handles!
         compactedShapes =
           this.shapeTarget?.compactAllShapes({ purgeTombstones: true }) ?? 0;
         compactedQueries =
@@ -608,6 +610,12 @@ export class ResourceGuard {
 
         snap = this.sampleDiskUsage() ?? snap;
         this.lastSnapshot = snap;
+        const postPassive = this.classifyPressure(snap);
+        if (postPassive === "high" || postPassive === "critical") {
+          this.reclaimAll("TRUNCATE");
+          snap = this.sampleDiskUsage() ?? snap;
+          this.lastSnapshot = snap;
+        }
       }
 
       let afterCompactionLevel = this.classifyPressure(snap);
@@ -724,7 +732,7 @@ export class ResourceGuard {
       }
       if (!evictedAny) break;
 
-      this.reclaimAll("PASSIVE");
+      this.reclaimAll("TRUNCATE");
       const snap = this.sampleDiskUsage();
       if (!snap) break;
       this.lastSnapshot = snap;

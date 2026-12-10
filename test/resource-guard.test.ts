@@ -8,6 +8,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+// @ts-ignore - built-in node:sqlite
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import {
   AlertWebhookDispatcher,
@@ -396,6 +398,154 @@ describe("Adaptive Disk & Memory Resource Guard + Alert Webhooks", () => {
       assert.ok(server.shapeManager.getShapeByHandle(h3));
     } finally {
       await server.stop();
+    }
+  });
+
+  it("migrates legacy auto_vacuum=NONE SQLite databases to INCREMENTAL on open", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "ets-legacy-av-"));
+    const dbPath = path.join(dir, "legacy.sqlite");
+    try {
+      // Simulate a pre-existing DB created with auto_vacuum = NONE (0)
+      {
+        const legacy = new DatabaseSync(dbPath);
+        legacy.exec(`
+          PRAGMA auto_vacuum = NONE;
+          PRAGMA journal_mode = WAL;
+          CREATE TABLE dummy (id INTEGER PRIMARY KEY);
+        `);
+        const before = legacy.prepare("PRAGMA auto_vacuum").get() as {
+          auto_vacuum: number;
+        };
+        assert.equal(Number(before.auto_vacuum), 0);
+        legacy.close();
+      }
+      (globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }).Bun?.gc?.(true);
+
+      // Reopen via SqliteShapeLogStore -> should auto-migrate to INCREMENTAL (2)
+      const store = new SqliteShapeLogStore(dbPath, { lockTimeoutMs: 2000 });
+      store.close();
+
+      const verify = new DatabaseSync(dbPath);
+      const after = verify.prepare("PRAGMA auto_vacuum").get() as {
+        auto_vacuum: number;
+      };
+      assert.equal(Number(after.auto_vacuum), 2);
+      verify.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("truncates stale WAL files to relieve disk pressure before evicting active handles", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "ets-wal-trunc-"));
+    const dbPath = path.join(dir, "shapes.sqlite");
+    const { snapshotProvider } = makeInMemoryProvider();
+    const server = await startElectricServer({
+      listenHttp: false,
+      sqlitePath: dbPath,
+      snapshotProvider,
+      maxDiskMb: 1, // 1 MiB budget
+      diskCheckIntervalMs: 0,
+    });
+    try {
+      const r1 = await server.handler(
+        new Request("http://localhost/v1/shape?table=todos&where=org_id=1&offset=-1")
+      );
+      assert.equal(r1.status, 200);
+      const h1 = r1.headers.get("electric-handle")!;
+
+      // Write a large batch into a throwaway handle, then delete it WITHOUT truncating WAL
+      // so the physical `-wal` file alone pushes SQLite footprint past 1 MiB.
+      const tempHandle = "temp-wal-bloat";
+      server.store.initShape({
+        handle: tempHandle,
+        shapeKey: "public.bloat",
+        definition: { schema: "public", table: "todos", replica: "default" },
+        schema: { id: { type: "int4" }, payload: { type: "text" } },
+        snapshotLsn: 10n,
+        latestOffset: "0_0",
+        minValidOffset: "-1",
+        createdAtMs: Date.now(),
+      });
+      const big = "y".repeat(4000);
+      const entries = Array.from({ length: 300 }, (_, idx) => {
+        const i = idx + 1;
+        const off = `10_${i}` as const;
+        return {
+          txOffset: 10n,
+          opOffset: i,
+          offset: off,
+          key: `"public"."todos"/"${i}"`,
+          operation: "insert" as const,
+          message: {
+            key: `"public"."todos"/"${i}"`,
+            value: { id: String(i), payload: big },
+            headers: {
+              operation: "insert" as const,
+              relation: ["public", "todos"] as [string, string],
+            },
+            offset: off,
+          },
+        };
+      });
+      server.store.appendBatch(tempHandle, entries, [], "10_300");
+      server.store.deleteShape(tempHandle);
+
+      const beforeSnap = server.resourceGuard.sampleDiskUsage()!;
+      assert.ok(
+        beforeSnap.sqliteBytes > 1 * MIB,
+        `Expected >1 MiB WAL bloat, got ${beforeSnap.sqliteBytes}`
+      );
+
+      // Guard should truncate WAL & reclaim freed pages BEFORE evicting `h1`!
+      const res = server.resourceGuard.checkNow();
+      assert.equal(res.evictedShapes, 0);
+      assert.equal(res.level, "healthy");
+      assert.ok(server.shapeManager.getShapeByHandle(h1));
+    } finally {
+      await server.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves rehydrated shapes across restarts when shapeTtlSeconds is configured", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "ets-ttl-restart-"));
+    const dbPath = path.join(dir, "shapes.sqlite");
+    const { snapshotProvider } = makeInMemoryProvider();
+
+    const s1 = await startElectricServer({
+      listenHttp: false,
+      sqlitePath: dbPath,
+      snapshotProvider,
+      shapeTtlSeconds: 86_400, // 1 day
+      diskCheckIntervalMs: 0,
+    });
+    let handle: string;
+    try {
+      const r1 = await s1.handler(
+        new Request("http://localhost/v1/shape?table=todos&where=org_id=1&offset=-1")
+      );
+      assert.equal(r1.status, 200);
+      handle = r1.headers.get("electric-handle")!;
+    } finally {
+      await s1.stop();
+    }
+
+    const s2 = await startElectricServer({
+      listenHttp: false,
+      sqlitePath: dbPath,
+      snapshotProvider,
+      shapeTtlSeconds: 86_400, // 1 day
+      diskCheckIntervalMs: 0,
+    });
+    try {
+      // Immediate maintenance sweep after restart must NOT evict rehydrated shapes
+      const res = s2.resourceGuard.checkNow();
+      assert.equal(res.evictedShapes, 0);
+      assert.ok(s2.shapeManager.getShapeByHandle(handle));
+    } finally {
+      await s2.stop();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

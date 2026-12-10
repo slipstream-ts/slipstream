@@ -357,6 +357,7 @@ export class ShapeManager implements ResourceGuardShapeTarget {
         }
         this.registerShapeRouting(bucket, instance);
         this.byHandle.set(handle, instance);
+        this.touchShapeAccess(handle);
         this.activeByShapeKey.set(meta.shapeKey, instance);
         restoredInstances.push(instance);
       } else {
@@ -1715,10 +1716,12 @@ export class ShapeManager implements ResourceGuardShapeTarget {
   listEvictionCandidates(options?: { idleOnly?: boolean }): EvictionCandidate[] {
     const idleOnly = options?.idleOnly ?? false;
     const out: EvictionCandidate[] = [];
-    // Ensure every active shape has an LRU timestamp (including rehydrated shapes)
+    // Ensure every active shape has an LRU timestamp (including rehydrated shapes,
+    // which start their idle grace period at boot/rehydration rather than epoch 0).
+    const nowMs = Date.now();
     for (const [handle, inst] of this.byHandle) {
       if (!inst.isInvalidated && !this.lastAccessByHandle.has(handle)) {
-        this.lastAccessByHandle.set(handle, 0);
+        this.lastAccessByHandle.set(handle, nowMs);
       }
     }
     for (const [handle, lastAccessedAtMs] of this.lastAccessByHandle) {
