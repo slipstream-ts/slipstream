@@ -33,6 +33,10 @@ export interface PgProxy {
   /** Connection string for the server under test. */
   url: string;
   counts(): PgCounts;
+  /** Connections the server holds open right now. */
+  open(): number;
+  /** Most connections open at once since the last call. Resets to the current number. */
+  takePeakOpen(): number;
   /** Text of every statement seen since the last call, for explaining a changed count. */
   drainStatements(): string[];
   close(): Promise<void>;
@@ -48,9 +52,14 @@ export async function startPgProxy(upstreamUrl: string): Promise<PgProxy> {
   const totals: PgCounts = { connections: 0, statements: 0, parses: 0, bytesToPg: 0, bytesFromPg: 0 };
   let statements: string[] = [];
   const sockets = new Set<net.Socket>();
+  let open = 0;
+  let peakOpen = 0;
 
   const server = net.createServer((client) => {
     totals.connections++;
+    open++;
+    peakOpen = Math.max(peakOpen, open);
+    let counted = true;
     const backend = net.createConnection({ host: upstream.hostname, port: upstreamPort });
     sockets.add(client);
     sockets.add(backend);
@@ -106,6 +115,10 @@ export async function startPgProxy(upstreamUrl: string): Promise<PgProxy> {
     });
     client.on("drain", () => backend.resume());
     const closeBoth = (): void => {
+      if (counted) {
+        counted = false;
+        open--;
+      }
       client.destroy();
       backend.destroy();
       sockets.delete(client);
@@ -131,6 +144,12 @@ export async function startPgProxy(upstreamUrl: string): Promise<PgProxy> {
     port,
     url: url.toString(),
     counts: () => ({ ...totals }),
+    open: () => open,
+    takePeakOpen: () => {
+      const peak = peakOpen;
+      peakOpen = open;
+      return peak;
+    },
     drainStatements: () => {
       const seen = statements;
       statements = [];
