@@ -520,7 +520,7 @@ describe("live queries under sustained load: 43 queries, 120 clients, one writer
 
   let burst: Cost | undefined;
 
-  it("drains a burst at 250 transactions a second or better, and the answers are still right", async (t) => {
+  it("drains a burst at 200 transactions a second or better, and the answers are still right", async (t) => {
     const txs = 1_500;
     // End to end: from the first write to the moment the last client has the last change.
     let endToEndMs = 0;
@@ -539,9 +539,10 @@ describe("live queries under sustained load: 43 queries, 120 clients, one writer
       machine: true,
       note: "server CPU per transaction when writes arrive as fast as Postgres commits them",
     });
-    // The floor: 4 ms a transaction end to end is 250 transactions a second. The measured
-    // rate is about 550; shapes on the same table drain at about 1,900.
-    limit(t, "query.sustained.burst.ms_per_tx_end_to_end", endToEndMs / txs, 4, "ms", { machine: true });
+    // The floor: 5 ms a transaction end to end is 200 transactions a second. The measured
+    // rate is about 500 on main and about 320 with the event-loop fix of #84, which answers
+    // clients during the burst; shapes on the same table drain at about 1,900.
+    limit(t, "query.sustained.burst.ms_per_tx_end_to_end", endToEndMs / txs, 5, "ms", { machine: true });
     burst = cost;
   });
 
