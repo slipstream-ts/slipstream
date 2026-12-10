@@ -509,6 +509,18 @@ const ANSWERED: string[] = [
   "SELECT id, lag(i, 1, '3') OVER (ORDER BY id) / 2 AS v, lag(r, 2, 2.5) OVER (ORDER BY id) AS w FROM t",
   "SELECT id, lag(2147483647, 1, 0.5) OVER (ORDER BY id) + i AS v, lag(i) OVER (ORDER BY id) / 2 AS w FROM t",
   "SELECT id, coalesce(lag(i, 1, 0.5) OVER (ORDER BY id), 0) / 2 AS v, lead(s, 1, 'none') OVER (ORDER BY id) AS w FROM t",
+  // Dates and timestamps in the branches of COALESCE, CASE, GREATEST and LEAST have one
+  // type: a date beside a timestamp is a timestamp, also on the rows where the date is taken.
+  ...[
+    "coalesce(d, ts)", "coalesce(d, tz)", "coalesce(ts, tz)", "coalesce(d, ts) - d", "coalesce(d, ts) - date '2023-12-31'",
+    "CASE WHEN i > 0 THEN d ELSE ts END", "CASE WHEN n IS NULL THEN d WHEN i > 0 THEN ts ELSE tz END",
+    "greatest(d, ts)", "least(d, ts)::text", "least(d, ts, tz)", "(ARRAY[d, ts])[1]", "ARRAY[d, ts]::text",
+    "coalesce(NULL::timestamp, '2024-01-02')", "coalesce(NULL::date, '2024-01-02') + 1", "coalesce(d, '2024-01-02')",
+    "coalesce(d + iv, d)", "coalesce(d, ts - iv)", "coalesce(tz + iv, d)", "coalesce(d - 1, ts)::text",
+    "nullif(d, ts)", "coalesce(d, ts)::date = d", "coalesce(coalesce(d, ts), tz)",
+  ].map(value),
+  "SELECT id, lag(d, 1, ts) OVER (ORDER BY id) AS v, lead(ts, 1, tz) OVER (ORDER BY id) AS w FROM t",
+  "SELECT id FROM t WHERE coalesce(d, ts) - d = interval '0'",
   // A cast keeps its modifiers where the filter is also given to Postgres.
   ...[
     "a::numeric(8,0) = 3", "a::numeric(8,0) >= 1", "(a * j)::numeric(6,1) = 0.2", "s::varchar(3) = 'app'",
@@ -580,6 +592,11 @@ const SUITES: Record<string, Suite> = {
       grouped("min(s)"),
       grouped("max(s)"),
       "SELECT id, s FROM t ORDER BY s",
+      // COLLATE "default" is the database's collation, which orders by code point here.
+      value(`s COLLATE "default" < 'b'`),
+      value(`c COLLATE "default" < 'b'`),
+      top(`s COLLATE "default" NULLS LAST, id LIMIT 3`),
+      grouped(`min(s COLLATE "default")`),
     ],
     refused: REFUSED,
   },
@@ -606,6 +623,9 @@ const SUITES: Record<string, Suite> = {
       ...DERIVED_COLUMN_CASES,
       "SELECT upper(c) AS k, count(*) AS n FROM t GROUP BY upper(c)",
       "SELECT j FROM t GROUP BY j ORDER BY j LIMIT 2",
+      // COLLATE "default" does not change equality, and an outer COLLATE "C" replaces it.
+      value(`s COLLATE "default" = 'apple'`),
+      value(`(s COLLATE "default") COLLATE "C" < 'b'`),
     ],
     refused: [
       // Text order under en-US is not code point order ('Banana' sorts between 'apple' and
@@ -618,6 +638,14 @@ const SUITES: Record<string, Suite> = {
       [grouped("max(s)"), /collation/],
       [value("greatest(s, 'b')"), /collation/],
       ["SELECT id, s FROM t ORDER BY s", /collation/],
+      // COLLATE "default" names the database's collation, also on a column declared "C".
+      [value(`s COLLATE "default" < 'b'`), /collation/],
+      [value(`c COLLATE "default" < 'b'`), /collation/],
+      [filter(`s COLLATE "default" > 'B'`), /collation/],
+      [top(`s COLLATE "default" NULLS LAST, id LIMIT 3`), /collation/],
+      [top(`c COLLATE "default" DESC NULLS LAST LIMIT 3`), /collation/],
+      [grouped(`min(c COLLATE "default")`), /collation/],
+      [`SELECT id, s FROM t ORDER BY s COLLATE "default"`, /collation/],
     ],
   },
 };

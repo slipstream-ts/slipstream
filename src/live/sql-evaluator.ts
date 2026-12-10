@@ -1181,7 +1181,9 @@ export function evalSqlExpr(
         if (type === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[type]!) type = t;
       }
     }
-    return isNumberStaticType(type) ? elements.map((el) => widenToStaticType(el, type)) : elements;
+    return isNumberStaticType(type) || isTemporalStaticType(type)
+      ? elements.map((el) => widenToStaticType(el, type))
+      : elements;
   }
 
   if ("A_Indirection" in node && node.A_Indirection) {
@@ -1261,8 +1263,11 @@ function describeNodeKind(node: Node): string {
 // collation that Postgres would use is known and is not one of those, the query is refused.
 
 type CollationDerivation =
-  /** An explicit COLLATE with a code-point collation. */
-  | { kind: "explicit" }
+  /**
+   * An explicit COLLATE: a code-point collation, or `COLLATE "default"`, which names the
+   * database's collation whatever the collation of the column it is put on.
+   */
+  | { kind: "explicit"; databaseDefault?: boolean }
   /** A type whose text form does not order like its values (an enum, inet, ...). */
   | { kind: "refused"; typeName: string }
   /** A text column with this collation. */
@@ -1287,7 +1292,10 @@ function combineDerivations(parts: readonly CollationDerivation[]): CollationDer
     const rank = DERIVATION_PRIORITY.indexOf(part.kind);
     const bestRank = DERIVATION_PRIORITY.indexOf(best.kind);
     if (rank < bestRank) best = part;
-    else if (
+    else if (part.kind === "explicit" && best.kind === "explicit" && part.databaseDefault) {
+      // Two different explicit collations are an error in Postgres; keep the one that may refuse.
+      best = part;
+    } else if (
       part.kind === "implicit" &&
       best.kind === "implicit" &&
       best.collation.byteOrder &&
@@ -1361,7 +1369,10 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
   if (cached && cached.layout === layout) return cached.result;
   let result: CollationDerivation;
   if ("CollateClause" in node && node.CollateClause) {
-    result = { kind: "explicit" };
+    result =
+      collationName(node.CollateClause).toLowerCase() === "default"
+        ? { kind: "explicit", databaseDefault: true }
+        : { kind: "explicit" };
   } else if (("A_Const" in node && node.A_Const) || ("ParamRef" in node && node.ParamRef)) {
     result = { kind: "none" };
   } else if ("ColumnRef" in node && node.ColumnRef) {
@@ -1434,7 +1445,7 @@ export function checkTextOrderForNodes(
   const policy = ctx.textOrder;
   if (!policy) return;
   const combined = combineDerivations(nodes.map((n) => deriveCollation(n, ctx.layout)));
-  if (combined.kind === "explicit" || combined.kind === "bytes") return;
+  if ((combined.kind === "explicit" && !combined.databaseDefault) || combined.kind === "bytes") return;
   if (combined.kind === "refused") {
     throw new LiveSqlValidationError(
       `${what} on values of type "${combined.typeName}" is not supported in live queries: electric-ts would order them as text, and Postgres does not`
@@ -1694,17 +1705,23 @@ function isStaticInt2(node: Node | undefined, layout: RowLayout): boolean {
  * rows on which another branch would have been taken.
  *
  *  - a number type name;
- *  - "date" (so that `date - date` is known to be an integer);
- *  - "other": known, and not a number (text, boolean, timestamp, interval, array ...);
+ *  - "date" (so that `date - date` is known to be an integer), "timestamp" or "timestamptz":
+ *    branches of these three have the last one present in common;
+ *  - "other": known, and none of the above (text, boolean, interval, array ...);
  *  - "unknown": an untyped literal or NULL, which takes the type of what it is used with;
  *  - undefined: the engine cannot tell (parameters, derived columns, most functions).
  */
-type StaticType = "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "date" | "other" | "unknown";
+type StaticType =
+  | "int2" | "int4" | "int8" | "numeric" | "float4" | "float8"
+  | "date" | "timestamp" | "timestamptz"
+  | "other" | "unknown";
 
 const staticTypeCache = new WeakMap<object, { layout: RowLayout; result: StaticType | undefined }>();
 
 /** Order in which Postgres' implicit casts go: a common type is the last one present. */
 const NUMBER_TYPE_RANK: Record<string, number> = { int2: 1, int4: 2, int8: 3, numeric: 4, float4: 5, float8: 6 };
+/** The same for dates and timestamps: a date beside a timestamp is a timestamp. */
+const TEMPORAL_TYPE_RANK: Record<string, number> = { date: 1, timestamp: 2, timestamptz: 3 };
 
 const STATIC_TYPE_NAMES: Record<string, StaticType> = {
   int2: "int2",
@@ -1721,9 +1738,14 @@ const STATIC_TYPE_NAMES: Record<string, StaticType> = {
   float8: "float8",
   "double precision": "float8",
   date: "date",
+  timestamp: "timestamp",
+  "timestamp without time zone": "timestamp",
+  timestamptz: "timestamptz",
+  "timestamp with time zone": "timestamptz",
 };
 
 const isNumberStaticType = (t: StaticType | undefined): boolean => t !== undefined && t in NUMBER_TYPE_RANK;
+const isTemporalStaticType = (t: StaticType | undefined): boolean => t !== undefined && t in TEMPORAL_TYPE_RANK;
 
 function staticTypeOfName(name: string | undefined): StaticType | undefined {
   if (!name) return undefined;
@@ -1735,10 +1757,20 @@ function staticTypeOfName(name: string | undefined): StaticType | undefined {
 /** The type of an arithmetic operator's result, from the types of its operands. */
 function staticArithmeticType(op: string, l: StaticType, r: StaticType): StaticType | undefined {
   if (l === "unknown" && r === "unknown") return undefined;
+  const isStamp = (t: StaticType) => t === "timestamp" || t === "timestamptz";
+  if (isStamp(l) || isStamp(r)) {
+    // An interval (which is "other" here) added to or taken from a timestamp gives a
+    // timestamp of the same kind; the difference of two timestamps is an interval.
+    if (op === "+" && (l === "other" || r === "other")) return isStamp(l) ? l : r;
+    if (op === "-" && isStamp(l) && r === "other") return l;
+    return "other";
+  }
   if (l === "date" || r === "date") {
     if (op === "-" && l === "date" && r === "date") return "int4";
     const other = l === "date" ? r : l;
     if ((op === "+" || (op === "-" && l === "date")) && (other === "int2" || other === "int4")) return "date";
+    // A date and an interval or a time give a timestamp.
+    if ((op === "+" || (op === "-" && l === "date")) && other === "other") return "timestamp";
     return "other";
   }
   if (l === "other" || r === "other") return "other";
@@ -1760,6 +1792,8 @@ function staticCommonType(nodes: Array<Node | undefined>, layout: RowLayout): St
     if (common === "unknown") common = t;
     else if (isNumberStaticType(t) && isNumberStaticType(common)) {
       if (NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[common]!) common = t;
+    } else if (isTemporalStaticType(t) && isTemporalStaticType(common)) {
+      if (TEMPORAL_TYPE_RANK[t]! > TEMPORAL_TYPE_RANK[common]!) common = t;
     } else return undefined;
   }
   return common;
@@ -1935,9 +1969,17 @@ function runtimeStaticType(val: unknown): StaticType {
   return "other";
 }
 
-/** Converts a number (or an untyped literal) to a number type that is wider than its own. */
+/**
+ * Converts a number (or an untyped literal) to a number type that is wider than its own, and
+ * likewise a date to a timestamp, or a date or timestamp to a timestamp with time zone.
+ */
 function widenToStaticType(val: unknown, type: StaticType | undefined): unknown {
   if (val === null || val === undefined) return val;
+  if (isTemporalStaticType(type)) {
+    if (typeof val === "string") return castSqlScalar(val, type as string);
+    if (!(val instanceof SqlTimestamp)) return val;
+    return TEMPORAL_TYPE_RANK[val.kind]! < TEMPORAL_TYPE_RANK[type as string]! ? castSqlScalar(val, type as string) : val;
+  }
   if (!isNumberStaticType(type)) return val;
   // An untyped literal is read as the common type.
   if (typeof val === "string") return castSqlScalar(val, type as string);
@@ -3065,7 +3107,7 @@ export function evaluateWindowCallForPartition(
             if (type === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[type]!) type = t;
           }
         }
-        if (isNumberStaticType(type)) return out.map((v) => widenToStaticType(v, type));
+        if (isNumberStaticType(type) || isTemporalStaticType(type)) return out.map((v) => widenToStaticType(v, type));
       }
       return out;
     }
