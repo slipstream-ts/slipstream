@@ -16,6 +16,7 @@ import {
 import {
   isChangeMessage,
   type ChangeMessage,
+  type RelationInfo,
   type RowData,
   type ShapeLogMessage,
 } from "../types.ts";
@@ -113,6 +114,11 @@ export class MemoryShapeLogStore implements ShapeLogStore {
       chunkCheckpoints: initialCheckpoints,
       currentChunkBytes: 0,
     });
+  }
+
+  setShapeRelation(handle: string, relation: RelationInfo): void {
+    const b = this.buckets.get(handle);
+    if (b) b.meta = { ...b.meta, relation };
   }
 
   getShapeMeta(handle: string): StoredShapeMeta | null {

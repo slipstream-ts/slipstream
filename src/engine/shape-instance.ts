@@ -214,6 +214,16 @@ export class ShapeInstance {
   }
 
   /**
+   * Swaps in fresh catalog metadata for the same table (same columns), such as collation case
+   * rules recorded after the shape was stored. The schema clients were sent is unchanged.
+   */
+  replaceRelationMetadata(relation: RelationInfo): void {
+    this.relation = relation;
+    this.relationTuple = [relation.schema, relation.table];
+    this.projectedColumns = resolveProjectedColumns(relation, this.definition.columns);
+  }
+
+  /**
    * True when a subscriber's projected value set differs from what it was last told,
    * i.e. the next `flushProjectionNotifications` will send a move-in or move-out.
    */

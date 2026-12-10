@@ -43,8 +43,8 @@ export function caseLanguageOf(locale: string | undefined, provider: "libc" | "i
 /**
  * Which rules apply. Collation info recorded before the rules were (catalog version 2 and
  * earlier) has only `asciiCase`; it is read as libc, the default provider of nearly every
- * database. Restored shapes whose case mapping depends on it are dropped instead, see
- * `findTypeProblems`.
+ * database. Restored shapes whose case mapping depends on it are checked against fresh metadata
+ * instead, see case-upgrade.ts.
  */
 export function caseRulesOf(collation: PgCollationInfo | undefined): CaseRules {
   if (!collation) return "simple";

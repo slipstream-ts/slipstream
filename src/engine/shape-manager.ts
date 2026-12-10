@@ -36,6 +36,7 @@ import {
   compileWhereClause,
   type CompiledWhereFilter,
 } from "../where/evaluator.ts";
+import { caseUpgradeCheck, charClassRegex } from "../where/case-upgrade.ts";
 import { tokenizeWhereClause } from "../where/lexer.ts";
 import {
   evaluateSubsetInMemory,
@@ -107,6 +108,8 @@ export class ShapeManager {
   private readonly knownRelations = new Map<string, RelationInfo>();
   private readonly dependencyUnsubscribers = new Map<string, Array<() => void>>();
   private readonly dependentChildren = new Map<string, Set<ShapeInstance>>();
+  /** Restored shapes `verifyUpgradedCaseRules` still has to keep or drop. */
+  private readonly caseUpgradePending = new Set<string>();
   /** Dependency shape handle -> number of commits whose move-ins/outs are still being applied. */
   private readonly pendingDependencyFlushes = new Map<string, number>();
   private markedDependencyFlushes: string[] = [];
@@ -251,6 +254,7 @@ export class ShapeManager {
       table: string;
     }>
   ): Promise<void> {
+    await this.verifyUpgradedCaseRules();
     const pm = this.publicationManager;
     if (!pm) return;
     const shapes = Array.from(this.byHandle.values()).filter(
@@ -318,7 +322,11 @@ export class ShapeManager {
       // re-create it against the database.
       let whereFilter: CompiledWhereFilter | null = null;
       if (meta.definition.where) {
-        const restored = this.restoreWhereFilter(meta.definition, meta.relation);
+        const restored = this.restoreWhereFilter(
+          meta.definition,
+          meta.relation,
+          deferPublicationRestore
+        );
         if ("reason" in restored) {
           this.onShapeError?.(
             handle,
@@ -328,6 +336,7 @@ export class ShapeManager {
           continue;
         }
         whereFilter = restored.filter;
+        if (restored.caseUpgrade) this.caseUpgradePending.add(handle);
       }
 
       this.recordKnownRelation(meta.relation, false);
@@ -754,14 +763,26 @@ export class ShapeManager {
     return unsubs;
   }
 
+  /**
+   * With `allowCaseUpgrade`, a clause whose only problem is that its table's metadata predates
+   * the recorded case rules is restored with `caseUpgrade` set: `verifyUpgradedCaseRules` then
+   * keeps or drops it before replication starts.
+   */
   private restoreWhereFilter(
     def: ShapeDefinition,
-    relation: RelationInfo
-  ): { filter: CompiledWhereFilter } | { reason: string } {
+    relation: RelationInfo,
+    allowCaseUpgrade = false
+  ): { filter: CompiledWhereFilter; caseUpgrade?: boolean } | { reason: string } {
     try {
       const compiled = compileWhereClause(def.where!, def.params);
       const problems = compiled.typeProblems(relation, { restored: true });
-      if (problems.length > 0) return { reason: problems[0]! };
+      let caseUpgrade = false;
+      if (problems.length > 0) {
+        if (!allowCaseUpgrade || compiled.typeProblems(relation).length > 0) {
+          return { reason: problems[0]! };
+        }
+        caseUpgrade = true;
+      }
       const { filter, unresolved } = restoreWhereConstants(
         compiled,
         relation,
@@ -773,10 +794,96 @@ export class ShapeManager {
             "its where clause has a date/time, interval or similar constant whose Postgres form was not stored",
         };
       }
-      return { filter };
+      return caseUpgrade ? { filter, caseUpgrade } : { filter };
     } catch (err) {
       return { reason: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  /**
+   * Shapes stored before relation catalog version 3 ran lower(), upper() and ILIKE with
+   * JavaScript's case rules; they now follow the collation. Each such shape restored with
+   * `caseUpgrade` keeps its handle when the table's fresh metadata shows its results can't have
+   * changed: the rules are the same, or no row holds one of the few characters on which they
+   * differ (asked of Postgres, once). Otherwise it is dropped, and its clients refetch.
+   * Runs before replication starts (from `restorePublication`), so no change is evaluated
+   * under the old metadata.
+   */
+  private async verifyUpgradedCaseRules(): Promise<void> {
+    for (const handle of [...this.caseUpgradePending]) {
+      const shape = this.byHandle.get(handle);
+      if (!shape || shape.isInvalidated) {
+        this.caseUpgradePending.delete(handle);
+        continue;
+      }
+      const def = shape.definition;
+      // A failed lookup is thrown: startup retries it.
+      const fresh = this.snapshotProvider.getRelationInfo
+        ? await this.snapshotProvider.getRelationInfo(def.schema, def.table)
+        : null;
+      let reason: string | undefined;
+      try {
+        reason = await this.caseUpgradeProblem(shape, fresh);
+      } catch (err) {
+        reason = `checking its rows failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      this.caseUpgradePending.delete(handle);
+      if (reason !== undefined || !fresh) {
+        this.onShapeError?.(
+          handle,
+          new Error(
+            `Dropping persisted shape ${handle}: its where clause uses lower(), upper() or ILIKE, ` +
+              `stored before the collation's case rules were recorded, and ${reason ?? "its table is gone"}`
+          )
+        );
+        this.invalidateShapeInstance(shape, `${Date.now()}-${randomUUID().slice(0, 12)}`);
+        continue;
+      }
+      shape.replaceRelationMetadata(fresh);
+      this.recordKnownRelation(fresh, false);
+      this.store.setShapeRelation?.(handle, fresh);
+    }
+  }
+
+  private async caseUpgradeProblem(
+    shape: ShapeInstance,
+    fresh: RelationInfo | null | undefined
+  ): Promise<string | undefined> {
+    const def = shape.definition;
+    if (!fresh) return "its table's metadata could not be read again";
+    const stored = shape.currentRelation;
+    if (stored.oid > 0 && fresh.oid > 0 && stored.oid !== fresh.oid) {
+      return "its table was recreated";
+    }
+    const compiled = compileWhereClause(def.where!, def.params);
+    const problems = [
+      ...compiled.collationProblems(fresh),
+      ...compiled.typeProblems(fresh, { restored: true }),
+    ];
+    if (problems.length > 0) return problems[0];
+    const params = def.params;
+    const check = caseUpgradeCheck(compiled.ast, fresh, (index) =>
+      params ? (params[String(index)] ?? params[`$${index}`] ?? null) : null
+    );
+    if (check.kind === "same") return undefined;
+    if (check.kind === "differs") return check.reason;
+    if (!this.snapshotProvider.queryRows) return "its rows can't be checked";
+    const known = new Set(fresh.columns.map((c) => c.name));
+    for (const col of check.columns) {
+      if (!known.has(col)) return `column "${col}" no longer exists`;
+    }
+    const test = [...check.columns]
+      .map((col) => `${quoteIdent(col)}::text ~ $1`)
+      .join(" OR ");
+    const { rows } = await this.snapshotProvider.queryRows(
+      def.schema,
+      def.table,
+      `(${test}) LIMIT 1`,
+      [charClassRegex(check.chars)]
+    );
+    return rows.length > 0
+      ? "a row holds text whose result the new rules change"
+      : undefined;
   }
 
   /**

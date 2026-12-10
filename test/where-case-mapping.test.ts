@@ -18,14 +18,25 @@ import {
   pgUpper,
 } from "../src/where/case-mapping.ts";
 import { compileWhereClause, matchSqlLike } from "../src/where/evaluator.ts";
+import { caseUpgradeCheck, charClassRegex, divergentChars } from "../src/where/case-upgrade.ts";
+import { ShapeManager } from "../src/engine/shape-manager.ts";
+import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+import type { ShapeLogStore } from "../src/storage/interface.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   PostgresSnapshotProvider,
   PostgresWireClient,
   collationFromCatalog,
   databaseCollationFromCatalog,
 } from "../src/pg/wire.ts";
-import type { PgCollationInfo, RelationInfo } from "../src/types.ts";
+import type { PgCollationInfo, RelationInfo, RowData, SnapshotProvider } from "../src/types.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
+
+// Probed before the CPU-heavy tests below run, which would hold up its connection check.
+const pgOk = await probeLivePostgres();
 
 const coll = (caseRules: PgCollationInfo["caseRules"], caseLanguage?: string): PgCollationInfo => ({
   name: `${caseRules}${caseLanguage ? `-${caseLanguage}` : ""}`,
@@ -230,7 +241,202 @@ describe("shape filters with lower(), upper() and ILIKE", () => {
   });
 });
 
-const pgOk = await probeLivePostgres();
+describe("shapes stored before the case rules were recorded", () => {
+  const legacy: PgCollationInfo = { name: "en_US.UTF-8", byteOrder: false, asciiCase: false, deterministic: true };
+  const legacyRel = relation(legacy, legacy, 2);
+
+  /** How the evaluator folded a character for ILIKE before catalog version 3. */
+  const legacyFold = (ch: string) => {
+    if (ch.length !== 1) return ch;
+    const up = ch.toUpperCase();
+    if (up.length !== 1 || (ch.charCodeAt(0) >= 128 && up.charCodeAt(0) < 128)) return ch;
+    return up;
+  };
+  const TRICKY = [..."aAkKsSiIzZéÉßẞİıΣσςſKÅÅΩωǅǄǆﬀŉΐ\u0345ΙΘϑ"].concat(["𐐀", "𐐨"]);
+  const strings: string[] = [];
+  for (const a of TRICKY) {
+    strings.push(a);
+    for (const b of TRICKY) strings.push(a + b);
+  }
+  const clean = (s: string, d: ReadonlySet<string>) => ![...s].some((c) => d.has(c));
+
+  it("lists the characters on which the old and new rules can differ", () => {
+    assert.deepEqual([...divergentChars("lower", LIBC)!].sort(), ["Σ", "İ"].sort());
+    assert.equal(divergentChars("lower", ICU)!.size, 0);
+    assert.equal(divergentChars("upper", ICU)!.size, 0);
+    assert.ok(divergentChars("upper", LIBC)!.has("ß"));
+    assert.ok(divergentChars("ilike", LIBC)!.has("\u212a"), "Kelvin sign");
+    for (const op of ["lower", "upper", "ilike"] as const) {
+      for (const c of [LIBC, ICU, ASCII]) {
+        assert.ok(![...divergentChars(op, c)!].some((ch) => ch.charCodeAt(0) < 128), `${op} ${c.name}: no ASCII`);
+      }
+      assert.equal(divergentChars(op, LIBC_TR), null, "language rules are not worked out");
+      assert.equal(divergentChars(op, legacy), null, "rules not recorded");
+    }
+  });
+
+  it("gives the same results as before on text without those characters", () => {
+    for (const c of [LIBC, ICU]) {
+      const dl = divergentChars("lower", c)!;
+      const du = divergentChars("upper", c)!;
+      const di = divergentChars("ilike", c)!;
+      for (const s of strings) {
+        if (clean(s, dl)) assert.equal(pgLower(s, c), s.toLowerCase(), `lower ${c.name} ${s}`);
+        if (clean(s, du)) assert.equal(pgUpper(s, c), s.toUpperCase(), `upper ${c.name} ${s}`);
+      }
+      // ILIKE without wildcards is equality of the folded texts.
+      const before = (a: string, b: string) => [...a].map(legacyFold).join() === [...b].map(legacyFold).join();
+      const now = (a: string, b: string) => pgLower(a, c) === pgLower(b, c);
+      for (const a of strings) {
+        if (!clean(a, di)) continue;
+        for (const b of strings) {
+          if (clean(b, di)) assert.equal(now(a, b), before(a, b), `ILIKE ${c.name} ${a} ${b}`);
+        }
+      }
+    }
+  });
+
+  it("says which columns to check, or that a clause can't be kept", () => {
+    const check = (where: string, rel: RelationInfo, params?: Record<string, string>) =>
+      caseUpgradeCheck(compileWhereClause(where, params).ast, rel, (i) => params?.[String(i)] ?? null);
+    const libc = relation(LIBC, LIBC);
+    const lower = check("lower(s) = 'abc' AND id > 1", libc);
+    assert.equal(lower.kind, "check");
+    assert.deepEqual(lower.kind === "check" && [...lower.columns], ["s"]);
+    assert.deepEqual(check("lower(s) = $1", relation(ICU, ICU), { "1": "abc" }), { kind: "same" });
+    assert.equal(check("upper(j::text) = 'A'", libc).kind, "check");
+    assert.equal(check("s ILIKE $1", libc, { "1": "\u212a%" }).kind, "differs");
+    assert.equal(check("lower(s) = lower('ΣΑΣ')", libc).kind, "differs");
+    assert.equal(check("lower(s) = 'abc'", relation(LIBC_TR, LIBC_TR)).kind, "differs");
+    assert.deepEqual(check("s LIKE 'a%'", libc), { kind: "same" });
+    assert.equal(charClassRegex(new Set(["İ", "]", "-"])), "[\\-\\]İ]");
+  });
+
+  const snapshotOf = (rel: RelationInfo, rows: RowData[] = []): SnapshotProvider => ({
+    async queryTableSnapshot() {
+      return { relation: rel, lsn: 10n, rows };
+    },
+  });
+
+  async function storedShape(where: string, store: ShapeLogStore = new MemoryShapeLogStore()) {
+    const manager = new ShapeManager({ store, snapshotProvider: snapshotOf(legacyRel, [{ id: "1", s: "abc", j: null }]) });
+    const shape = await manager.getOrCreateShape({ schema: "public", table: "items", where, replica: "default" });
+    return { store, handle: shape.handle };
+  }
+
+  function restart(store: ShapeLogStore, fresh: RelationInfo, rowsWithChars: RowData[]) {
+    const queries: Array<{ where?: string; params?: unknown[] }> = [];
+    const errors: string[] = [];
+    const manager = new ShapeManager({
+      store,
+      deferPublicationRestore: true,
+      onShapeError: (_h, err) => errors.push(err.message),
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          throw new Error("a kept shape is not snapshotted again");
+        },
+        async getRelationInfo() {
+          return fresh;
+        },
+        async queryRows(_schema, _table, where, params) {
+          queries.push({ where, params });
+          return { relation: fresh, lsn: 10n, pgSnapshot: { xmin: 1n, xmax: 1n, xipList: [] }, rows: rowsWithChars };
+        },
+      },
+    });
+    return { manager, queries, errors };
+  }
+
+  it("keeps the handle when no row holds a character whose rules changed", async () => {
+    const { store, handle } = await storedShape("lower(s) = 'abc'");
+    const { manager, queries, errors } = restart(store, relation(LIBC, LIBC, 3), []);
+    await manager.restorePublication();
+    const shape = manager.getShapeByHandle(handle);
+    assert.ok(shape && !shape.isInvalidated, "kept under its handle");
+    assert.deepEqual(errors, []);
+    assert.equal(queries.length, 1);
+    assert.equal(queries[0]!.where, `("s"::text ~ $1) LIMIT 1`);
+    assert.deepEqual(queries[0]!.params, [charClassRegex(new Set(["İ", "Σ"]))]);
+    assert.equal(shape.currentRelation.catalogVersion, 3);
+    assert.equal(store.getShapeMeta(handle)!.relation!.catalogVersion, 3, "the fresh metadata is stored");
+    manager.applyTransaction({
+      xid: 20,
+      lsn: 20n,
+      commitTimestampUs: 20n,
+      changes: [
+        { kind: "insert", relation: shape.currentRelation, newRow: { id: "2", s: "ABC", j: null } },
+        // libc: lower('İBC') is 'ibc'.
+        { kind: "insert", relation: shape.currentRelation, newRow: { id: "3", s: "\u0130BC", j: null } },
+      ],
+    });
+    assert.deepEqual(shape.readAfter("-1", 10)!.entries.map((e) => e.value.id), ["1", "2"]);
+
+    // The next restart has nothing left to check.
+    const again = restart(store, relation(LIBC, LIBC, 3), []);
+    await again.manager.restorePublication();
+    assert.equal(again.queries.length, 0);
+    assert.ok(again.manager.getShapeByHandle(handle) && !again.manager.getShapeByHandle(handle)!.isInvalidated);
+  });
+
+  it("keeps the handle without asking Postgres when the rules are the same", async () => {
+    const { store, handle } = await storedShape("upper(s) = 'ABC' OR s ILIKE 'x%'");
+    const icu = relation(ICU, ICU, 3);
+    const { manager, queries } = restart(store, icu, []);
+    await manager.restorePublication();
+    // upper() is the same under ICU; ILIKE is not (the Kelvin sign), so Postgres is asked.
+    assert.equal(queries.length, 1);
+    assert.ok(manager.getShapeByHandle(handle) && !manager.getShapeByHandle(handle)!.isInvalidated);
+
+    const second = await storedShape("upper(s) = 'ABC'");
+    const r = restart(second.store, icu, []);
+    await r.manager.restorePublication();
+    assert.equal(r.queries.length, 0);
+    assert.ok(r.manager.getShapeByHandle(second.handle) && !r.manager.getShapeByHandle(second.handle)!.isInvalidated);
+  });
+
+  it("drops the shape when a row holds such a character", async () => {
+    const { store, handle } = await storedShape("upper(s) = 'STRASSE'");
+    const { manager, errors } = restart(store, relation(LIBC, LIBC, 3), [{ id: "9", s: "straße", j: null }]);
+    await manager.restorePublication();
+    assert.ok(manager.getShapeByHandle(handle)?.isInvalidated, "clients get 409 must-refetch");
+    assert.equal(store.getShapeMeta(handle), null);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!, /Dropping persisted shape .*a row holds text/);
+  });
+
+  it("stores the fresh metadata in SQLite for the next start", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "case-upgrade-"));
+    try {
+      const file = path.join(dir, "shapes.db");
+      const store1 = new SqliteShapeLogStore(file);
+      const { handle } = await storedShape("lower(s) = 'abc'", store1);
+      const { manager } = restart(store1, relation(LIBC, LIBC, 3), []);
+      await manager.restorePublication();
+      store1.close();
+      const store2 = new SqliteShapeLogStore(file);
+      assert.equal(store2.getShapeMeta(handle)!.relation!.catalogVersion, 3);
+      const again = restart(store2, relation(LIBC, LIBC, 3), []);
+      await again.manager.restorePublication();
+      assert.equal(again.queries.length, 0);
+      assert.ok(again.manager.getShapeByHandle(handle) && !again.manager.getShapeByHandle(handle)!.isInvalidated);
+      store2.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("drops the shape at once outside coordinated startup", async () => {
+    const { store, handle } = await storedShape("lower(s) = 'abc'");
+    const errors: string[] = [];
+    const manager = new ShapeManager({
+      store,
+      snapshotProvider: snapshotOf(relation(LIBC, LIBC, 3)),
+      onShapeError: (_h, err) => errors.push(err.message),
+    });
+    assert.equal(manager.getShapeByHandle(handle), undefined);
+    assert.match(errors[0]!, /before the collation's case rules were recorded/);
+  });
+});
 
 describe("case mapping against live Postgres", { skip: !pgOk }, () => {
   const table = `case_map_${Date.now().toString(36)}`;
@@ -290,6 +496,27 @@ describe("case mapping against live Postgres", { skip: !pgOk }, () => {
         }
       }
     }
+    assert.deepEqual(mismatches, []);
+  });
+
+  it("finds the rows that hold a character whose rules changed, as the restart check asks", async () => {
+    const rel = (await provider.getRelationInfo("public", table))!;
+    const mismatches: string[] = [];
+    let checked = 0;
+    for (const [col, name] of columns) {
+      for (const where of [`lower(${col}) = 'x'`, `upper(${col}) = 'X'`, `${col} ILIKE 'x'`]) {
+        const check = caseUpgradeCheck(compileWhereClause(where).ast, rel, () => null);
+        if (check.kind !== "check") continue;
+        checked++;
+        const { rows } = await provider.queryRows("public", table, `(${col}::text ~ $1)`, [charClassRegex(check.chars)]);
+        const got = rows.map((r) => TEXTS[Number(r.id)]).sort();
+        const want = TEXTS.filter((t) => [...t].some((c) => check.chars.has(c))).sort();
+        if (JSON.stringify(got) !== JSON.stringify(want)) {
+          mismatches.push(`${where} (${name}): Postgres ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
+        }
+      }
+    }
+    assert.ok(checked > 0);
     assert.deepEqual(mismatches, []);
   });
 });

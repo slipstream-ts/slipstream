@@ -2126,8 +2126,10 @@ export function findTypeProblems(
 /**
  * Relation metadata stored before catalog version 3 does not say whether a non-"C" collation
  * maps case one character to one (libc) or with full Unicode rules (ICU), so a restored shape
- * whose clause uses lower(), upper() or ILIKE under such a collation is dropped (clients fetch
- * it again, and the new shape records the rules).
+ * whose clause uses lower(), upper() or ILIKE under such a collation can't be evaluated from
+ * it. At server startup the shape manager reads the table's metadata again and keeps the shape
+ * when its results can't have changed (see case-upgrade.ts); otherwise it is dropped (clients
+ * fetch it again, and the new shape records the rules).
  */
 function staleCaseMapping(
   ast: WhereAst,

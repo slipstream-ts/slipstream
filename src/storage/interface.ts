@@ -77,6 +77,8 @@ export interface CompactionStats {
 export interface ShapeLogStore {
   initShape(meta: StoredShapeMeta): void;
   getShapeMeta(handle: string): StoredShapeMeta | null;
+  /** Replaces the relation metadata stored with a shape (rarely: an upgrade of old metadata). */
+  setShapeRelation?(handle: string, relation: RelationInfo): void;
   listHandles(): string[];
 
   /**
