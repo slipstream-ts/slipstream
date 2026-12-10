@@ -2349,9 +2349,11 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         const json = res[0]?.rows[0]?.db_json;
         return json ? databaseCollationFromCatalog(json) : undefined;
       })
-      .catch(() => {
+      .catch((err: unknown) => {
+        // Not cached, and not guessed: shapes and live queries built without the database's
+        // case rules would keep selecting the wrong rows.
         this.defaultCollationCache = undefined;
-        return undefined;
+        throw err;
       });
     return this.defaultCollationCache;
   }

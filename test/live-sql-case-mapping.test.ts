@@ -430,3 +430,31 @@ describe("live queries kept on disk from before the case-mapping change", () => 
     }
   });
 });
+
+describe("a query that reads no table", () => {
+  it("fails, rather than guessing case rules, while the database's collation can't be read", async () => {
+    const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-case-tableless-")), "shapes.db");
+    let reachable = false;
+    const snapshotProvider: SnapshotProvider = {
+      async queryTableSnapshot() {
+        throw new Error("no table is read");
+      },
+      async getDatabaseDefaultCollation() {
+        if (!reachable) throw new Error("connection reset");
+        return { name: "en-US-x-icu", byteOrder: false, asciiCase: false, caseRules: "full", deterministic: true };
+      },
+    };
+    const store = new SqliteShapeLogStore(dbPath);
+    const manager = new LiveQueryManager({ store, snapshotProvider });
+    try {
+      const sql = "SELECT upper('straße') AS v";
+      await assert.rejects(manager.getOrCreateQuery({ sql }), /connection reset/);
+      reachable = true;
+      const { instance } = await manager.getOrCreateQuery({ sql });
+      assert.deepEqual(instance.getCurrentOrderedRows().map((r) => r.v), ["STRASSE"]);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+});

@@ -1941,18 +1941,15 @@ export class LiveQueryManager {
 
   /**
    * The database's default collation, which case mapping and text order follow in a query that
-   * reads no table. Taken from any table already seen, else asked of Postgres (not cached on
-   * failure).
+   * reads no table. Taken from any table already seen, else asked of Postgres. A failed lookup
+   * throws: a query built without the database's rules would keep wrong results, because no
+   * table change ever recomputes it.
    */
   private async databaseDefaultCollation(): Promise<PgCollationInfo | undefined> {
     for (const rel of this.knownRelations.values()) {
       if (rel.defaultCollation) return rel.defaultCollation;
     }
-    try {
-      return await this.snapshotProvider.getDatabaseDefaultCollation?.();
-    } catch {
-      return undefined;
-    }
+    return await this.snapshotProvider.getDatabaseDefaultCollation?.();
   }
 
   private recordKnownRelation(rel: RelationInfo): void {
@@ -2299,6 +2296,10 @@ export class LiveQueryManager {
   ): Promise<LiveQueryInstance> {
     const parsed = await parseLiveSelect(sql, this.defaultSchema);
     const handle = `${LIVE_HANDLE_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`;
+    // Asked before anything is registered: if the lookup fails, the request fails and can be
+    // retried, rather than the query being built with case rules that may not be the database's.
+    const databaseDefaultCollation =
+      parsed.baseTables.length === 0 ? await this.databaseDefaultCollation() : undefined;
 
     // Pre-fetch relation metadata when `getRelationInfo` is available so:
     // 1. Tables register on `PublicationManager` (`REPLICA IDENTITY FULL`) BEFORE snapshots run, AND
@@ -2349,8 +2350,7 @@ export class LiveQueryManager {
       autoCompactThreshold: this.autoCompactThreshold,
       autoCompactKeepTail: this.autoCompactKeepTail,
       maxQueryWorkBudget: this.maxQueryWorkBudget,
-      databaseDefaultCollation:
-        parsed.baseTables.length === 0 ? await this.databaseDefaultCollation() : undefined,
+      databaseDefaultCollation,
     });
 
     const walBuf = this.createInFlightWalBuffer(
