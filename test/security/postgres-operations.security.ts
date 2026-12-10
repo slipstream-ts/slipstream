@@ -11,7 +11,9 @@
  *   confirms keeps the customer's database from going down (and coming back up).
  * - Whatever happened to the database, clients end up with what it holds now, or are
  *   told to start over. After a crash Postgres sends transactions a second time; after
- *   a restore, the rows the server stored belong to a history that no longer exists.
+ *   a restore, the rows the server stored belong to a history that no longer exists;
+ *   after a failover, the new primary is on another timeline, has no replication slot,
+ *   and lacks the commits the replica had not received.
  *
  * None of this can be done to the shared test database, so the suite runs against a
  * Postgres it starts itself (`own-postgres.ts`) and is skipped where it cannot.
@@ -30,6 +32,8 @@ const ENV = { ELECTRIC_INSECURE: "true" };
 
 const SHUTDOWN_GAP = "Postgres cannot shut down while the server is attached: it waits for a confirmation the server never sends (#100)";
 const RESTORE_GAP = "a database put back to an earlier state is not noticed: clients keep rows that no longer exist (#139)";
+
+const FAILOVER_GAP = "after a failover to a replica that was behind, the server keeps its old log position and skips every change below it (#139)";
 
 /** A fast shutdown that takes longer than this was held up. Alone, Postgres needs a fraction of a second. */
 const SHUTDOWN_LIMIT_S = 10;
@@ -445,6 +449,122 @@ describe("the customer's Postgres is operated on while the server is attached", 
       }
 
       it("the server's log says that the database went back", knownGap(RESTORE_GAP), (t) => {
+        if (!usable(t, setupError)) return;
+        assert.ok(logSaysSo, `nothing in the log: ${scenario.server.logs().slice(-300)}`);
+      });
+
+      it("the server is still running", (t) => {
+        if (!usable(t, setupError)) return;
+        assert.ok(scenario.server.alive(), `the server ended: ${scenario.server.logs().slice(-300)}`);
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------------------------
+  const FAILOVERS = [
+    { label: "that had every commit", behind: false, serverRuns: true },
+    { label: "that was behind", behind: true, serverRuns: true },
+    { label: "that was behind, while the server is stopped", behind: true, serverRuns: false },
+  ] as const;
+  const FAILOVER_PHASES = ["right after the failover", "changes made on the new primary"] as const;
+
+  for (const mode of FAILOVERS) {
+    describe(`the primary is lost and a replica ${mode.label} takes over its address`, () => {
+      const scenario = new Scenario();
+      let setupError: string | undefined;
+      let beforeFailover: Map<string, string | undefined> | undefined;
+      const phases = new Map<string, Map<string, string | undefined>>();
+      let slot: { ahead?: string; active?: string } | undefined;
+      let logSaysSo = false;
+      /** Only what a replica did not have can be skipped afterwards. */
+      const gapWhenBehind = mode.behind ? knownGap(FAILOVER_GAP) : {};
+
+      before(async () => {
+        if (!own) return;
+        try {
+          await scenario.open();
+          const { children, parents } = scenario;
+
+          // The replica follows the primary and has everything up to here.
+          own.standbyStart();
+          await scenario.admin.query(`INSERT INTO "${children}" SELECT g, 1 + g % 10, g % 100 FROM generate_series(3000, 3019) g`);
+          const replicated = (await rowsOf(scenario.admin, `SELECT pg_current_wal_lsn()::text AS lsn`))[0]!.lsn!;
+          for (const deadline = Date.now() + 15_000; !own.standbyHas(replicated); await sleep(100)) {
+            if (Date.now() > deadline) throw new Error("the standby did not catch up within 15 s");
+          }
+
+          if (mode.behind) {
+            // Commits the replica never receives. They are lost in the failover, and they
+            // put the server's position well past where the replica's log ends.
+            own.standbyStop();
+            await scenario.admin.query(`INSERT INTO "${children}" SELECT g, 1 + g % 10, g % 100 FROM generate_series(20000, 24999) g`);
+            await scenario.admin.query(`UPDATE "${children}" SET n = 77 WHERE id <= 10; DELETE FROM "${children}" WHERE id BETWEEN 50 AND 60; UPDATE "${parents}" SET active = NOT active WHERE id = 5`);
+          }
+          beforeFailover = await scenario.settle(15_000);
+
+          await scenario.admin.close().catch(() => {});
+          if (!mode.serverRuns) await scenario.server.end("SIGTERM");
+          await own.stopPg("immediate", 30);
+          own.failover();
+          await scenario.reconnect();
+          if (!mode.serverRuns) await scenario.restartServer();
+          await sleep(2500);
+          phases.set(FAILOVER_PHASES[0], await scenario.settle(10_000));
+
+          for (let i = 0; i < 10; i++) await scenario.admin.query(`INSERT INTO "${children}" VALUES (${7000 + i}, ${1 + (i % 10)}, ${90 + (i % 10)})`);
+          await scenario.admin.query(`UPDATE "${children}" SET n = 55 WHERE id BETWEEN 20 AND 25; UPDATE "${parents}" SET active = NOT active WHERE id = 3`);
+          phases.set(FAILOVER_PHASES[1], await scenario.settle(6_000));
+          const row = (
+            await rowsOf(
+              scenario.admin,
+              `SELECT (confirmed_flush_lsn > pg_current_wal_lsn())::text AS ahead, active::text AS active FROM pg_replication_slots WHERE slot_name = '${scenario.server.slotName}'`
+            )
+          )[0];
+          slot = { ahead: row?.ahead ?? undefined, active: row?.active ?? undefined };
+          logSaysSo = /does not exist|restor|earlier state|timeline|history|promot/i.test(scenario.server.logs());
+        } catch (err) {
+          setupError = `${String((err as Error)?.stack ?? err).slice(0, 500)}\n${own.log(8)}`;
+        }
+      });
+
+      after(async () => {
+        if (own && !own.running()) own.startPg();
+        await scenario.close();
+      });
+
+      it("before the failover every client holds what the primary holds", (t) => {
+        if (!usable(t, setupError)) return;
+        assert.deepEqual(
+          [...(beforeFailover ?? [])].filter(([, d]) => d !== undefined),
+          []
+        );
+        assert.equal(beforeFailover?.size, CLIENTS.length * WHO.length);
+      });
+
+      for (const phase of FAILOVER_PHASES) {
+        describe(phase, () => {
+          // Right after the failover the server finds its slot gone and makes every client start over.
+          const gap = phase === FAILOVER_PHASES[1] ? gapWhenBehind : {};
+          for (const who of WHO) {
+            for (const c of CLIENTS) {
+              it(`${who}: ${c.label} holds what the new primary holds`, gap, (t) => {
+                if (!usable(t, setupError)) return;
+                const key = `${who} | ${c.label}`;
+                assert.ok(phases.get(phase)?.has(key), "the client was not checked");
+                assert.equal(phases.get(phase)!.get(key), undefined);
+              });
+            }
+          }
+        });
+      }
+
+      it("the server has not confirmed a log position the new primary has not reached", gapWhenBehind, (t) => {
+        if (!usable(t, setupError)) return;
+        assert.equal(slot?.active, "true", "the server's slot is not in use");
+        assert.equal(slot?.ahead, "false");
+      });
+
+      it("the server's log says why clients had to start over", (t) => {
         if (!usable(t, setupError)) return;
         assert.ok(logSaysSo, `nothing in the log: ${scenario.server.logs().slice(-300)}`);
       });

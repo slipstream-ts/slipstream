@@ -47,6 +47,9 @@ function localBinDir(): string | undefined {
   return versions.length ? path.join(base, versions[0]!, "bin") : undefined;
 }
 
+/** The standby's port. Only its socket in the instance's own directory uses it. */
+const STANDBY_PORT = 6001;
+
 export class OwnPostgres {
   /** How the instance runs, for the test output. */
   readonly kind: "local binaries" | "container";
@@ -239,6 +242,48 @@ export class OwnPostgres {
     this.sh(`rm -rf ${this.root}/data && cp -a ${this.root}/backup ${this.root}/data`);
   }
 
+  /**
+   * Starts a streaming standby of this instance, from a new base backup when there is
+   * none yet. It listens on a socket only; nothing but `failover()` makes it reachable.
+   */
+  standbyStart(): void {
+    const dir = `${this.root}/standby`;
+    const port = this.listen.split(" ")[0];
+    this.sh(`[ -d ${dir} ] || ${this.bin}pg_basebackup -h ${this.root} -p ${port} -U postgres -D ${dir} -R -X stream >/dev/null`);
+    const options = [`-p ${STANDBY_PORT}`, "-c listen_addresses=''", "-c wal_level=logical", `-c unix_socket_directories=${this.root}`, "-c fsync=off", ...this.settings.map((s) => `-c ${s}`)];
+    this.sh(`${this.bin}pg_ctl -D ${dir} -o "${options.join(" ")}" -l ${this.root}/standby.log -w -t 60 start >/dev/null`);
+  }
+
+  /** Stops the standby. What the primary writes from now on never reaches it. */
+  standbyStop(): void {
+    this.sh(`${this.bin}pg_ctl -D ${this.root}/standby -m fast -w -t 30 stop >/dev/null`);
+  }
+
+  /** True once the standby has replayed the primary's log up to `lsn`. */
+  standbyHas(lsn: string): boolean {
+    const sql = `SELECT pg_last_wal_replay_lsn() >= '${lsn}'`;
+    return this.sh(`${this.bin}psql -h ${this.root} -p ${STANDBY_PORT} -U postgres -d postgres -qAt -c "${sql}"`).trim() === "t";
+  }
+
+  /**
+   * The primary is lost for good and the standby takes over its address, as a managed
+   * database or a virtual IP does it. The primary must be stopped. The promoted standby
+   * is on a new timeline, has no replication slots, and lacks every commit it had not
+   * received.
+   */
+  failover(): void {
+    const standby = `${this.root}/standby`;
+    try {
+      this.sh(`${this.bin}pg_ctl -D ${standby} status >/dev/null`);
+    } catch {
+      this.standbyStart();
+    }
+    this.sh(`${this.bin}pg_ctl -D ${standby} -w -t 60 promote >/dev/null`);
+    this.sh(`${this.bin}pg_ctl -D ${standby} -m fast -w -t 30 stop >/dev/null`);
+    this.sh(`rm -rf ${this.root}/data && mv ${standby} ${this.root}/data`);
+    this.startPg();
+  }
+
   /** The last lines of the instance's own log. */
   log(lines = 30): string {
     try {
@@ -249,6 +294,11 @@ export class OwnPostgres {
   }
 
   async destroy(): Promise<void> {
+    try {
+      this.sh(`[ ! -d ${this.root}/standby ] || ${this.bin}pg_ctl -D ${this.root}/standby -m immediate -w -t 20 stop >/dev/null 2>&1 || true`);
+    } catch {
+      // The instance is going away with its directory or container.
+    }
     if (this.running()) await this.stopPg("immediate", 20);
     this.cleanup();
   }
