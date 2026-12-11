@@ -20,6 +20,7 @@ import {
 } from "../engine/key.ts";
 import type { WaitResult } from "../engine/waiters.ts";
 import type { ShapeLogOffset } from "../offset.ts";
+import { JSON_NULL } from "../pg/oids.ts";
 import { buildOrderedParamList } from "../pg/wire.ts";
 import type {
   CompactionOptions,
@@ -29,6 +30,7 @@ import type {
 import type {
   CommittedTransaction,
   PgSnapshot,
+  RelationColumn,
   RelationInfo,
   ReplicaMode,
   RowData,
@@ -160,18 +162,36 @@ export function projectWireRow(
 }
 
 /**
- * Formats a JS-coerced DBSP output value back to ElectricSQL's string-based wire format.
+ * Formats a JS-coerced DBSP output value back to ElectricSQL's string-based wire format,
+ * using `col` metadata to distinguish scalar `json`/`jsonb` arrays from PostgreSQL array columns.
  */
-export function formatElectricWireValue(val: unknown): string | null {
+export function formatElectricWireValue(
+  val: unknown,
+  col?: RelationColumn
+): string | null {
   if (val === null || val === undefined) return null;
+  if (val === JSON_NULL) return "null";
+
+  const isScalarJson =
+    col !== undefined &&
+    (col.typeName === "json" || col.typeName === "jsonb") &&
+    (col.dimensions ?? 0) === 0;
+  if (isScalarJson) {
+    return typeof val === "string" ? val : JSON.stringify(val);
+  }
+
   if (typeof val === "string") return val;
   if (typeof val === "boolean") return val ? "true" : "false";
   if (typeof val === "number" || typeof val === "bigint") return String(val);
   if (val instanceof Date) return val.toISOString();
   if (Array.isArray(val)) {
+    const elemCol: RelationColumn | undefined =
+      col && (col.dimensions ?? 0) > 0
+        ? { ...col, dimensions: (col.dimensions ?? 1) - 1 }
+        : undefined;
     const items = val.map((el) => {
       if (el === null || el === undefined) return "NULL";
-      const s = formatElectricWireValue(el) ?? "";
+      const s = formatElectricWireValue(el, elemCol) ?? "";
       if (s.length === 0 || s.toUpperCase() === "NULL" || /[{},"\\\s]/.test(s)) {
         return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
       }
@@ -188,15 +208,25 @@ export function formatElectricWireValue(val: unknown): string | null {
 export function formatRowForElectricWire(
   row: RowData,
   relation: RelationInfo,
-  projectedColumns?: readonly string[]
+  projectedColumns?: readonly string[],
+  rawWireOverride?: RowData | null
 ): RowData {
   const cols =
     (projectedColumns
       ? resolveProjectedColumns(relation, [...projectedColumns])
       : null) ?? Object.keys(row);
+  const colByName = new Map<string, RelationColumn>();
+  for (const c of relation.columns) {
+    colByName.set(c.name, c);
+  }
   const out: RowData = {};
   for (const col of cols) {
-    out[col] = formatElectricWireValue(row[col]);
+    const colMeta = colByName.get(col);
+    const val =
+      rawWireOverride && rawWireOverride[col] !== undefined
+        ? rawWireOverride[col]
+        : row[col];
+    out[col] = formatElectricWireValue(val, colMeta);
   }
   return out;
 }

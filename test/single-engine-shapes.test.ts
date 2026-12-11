@@ -10,6 +10,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { createElectricHttpHandler } from "../src/http/handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
@@ -333,5 +334,199 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
     } finally {
       liveQueryManager.close();
     }
+  });
+
+  it("preserves exact numeric strings and JSONB arrays vs PG arrays in DBSP-backed subquery shapes", async () => {
+    const ledgerRel: RelationInfo = {
+      oid: 5001,
+      schema: "public",
+      table: "ledger",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0 },
+        { name: "project_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+        { name: "amount", typeOid: 1700, typeName: "numeric", typeMod: -1, isKey: false },
+        { name: "meta", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+        { name: "tags", typeOid: 1007, typeName: "int4", typeMod: -1, isKey: false, dimensions: 1 },
+      ],
+    };
+    const store = new MemoryShapeLogStore();
+    const snapshotProvider = createMockSnapshotProvider({
+      "public.ledger": {
+        relation: ledgerRel,
+        rows: [
+          {
+            id: "1",
+            project_id: "100",
+            amount: "9007199254740993.01",
+            meta: "[1,2]",
+            tags: "{1,2}",
+          },
+          {
+            id: "2",
+            project_id: "200",
+            amount: "12345678901234567890.500",
+            meta: '["a","b"]',
+            tags: "{3,4}",
+          },
+        ],
+      },
+      "public.projects": {
+        relation: projectsRel,
+        rows: [
+          { id: "100", active: "true" },
+          { id: "200", active: "false" },
+        ],
+      },
+    });
+    const liveQueryManager = new LiveQueryManager({ store, snapshotProvider });
+    const handler = createElectricHttpHandler({ liveQueryManager });
+
+    try {
+      const url =
+        "http://localhost/v1/shape?table=ledger&where=project_id+IN+(SELECT+id+FROM+projects+WHERE+active+%3D+true)";
+      const res1 = await handler(new Request(`${url}&offset=-1`));
+      assert.equal(res1.status, 200);
+      const handle = res1.headers.get("electric-handle")!;
+      const offset1 = res1.headers.get("electric-offset")!;
+      const msgs1 = (await res1.json()) as Array<{
+        key?: string;
+        value?: RowData;
+        headers: Record<string, unknown>;
+      }>;
+      const row1 = msgs1.find((m) => m.headers.operation === "insert")!;
+      assert.equal(row1.value!.amount, "9007199254740993.01");
+      assert.equal(row1.value!.meta, "[1,2]");
+      assert.equal(row1.value!.tags, "{1,2}");
+
+      // Activate project 200 -> row 2 moves in with exact numeric & JSONB array preserved
+      liveQueryManager.applyTransaction({
+        xid: 30,
+        lsn: 500n,
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "update",
+            relation: projectsRel,
+            oldRow: { id: "200", active: "false" },
+            keyRow: { id: "200" },
+            newRow: { id: "200", active: "true" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+
+      const res2 = await handler(
+        new Request(
+          `${url}&offset=${encodeURIComponent(offset1)}&handle=${encodeURIComponent(handle)}`
+        )
+      );
+      assert.equal(res2.status, 200);
+      const msgs2 = (await res2.json()) as Array<{
+        key?: string;
+        value?: RowData;
+        headers: Record<string, unknown>;
+      }>;
+      const row2 = msgs2.find((m) => m.headers.operation === "insert")!;
+      assert.equal(row2.value!.amount, "12345678901234567890.500");
+      assert.equal(row2.value!.meta, '["a","b"]');
+      assert.equal(row2.value!.tags, "{3,4}");
+    } finally {
+      liveQueryManager.close();
+    }
+  });
+
+  it("retains unprojected TOAST columns for REPLICA IDENTITY DEFAULT updates and rehydrates unfiltered ShapeManager shapes for WAL", async () => {
+    const docsRel: RelationInfo = {
+      oid: 5002,
+      schema: "public",
+      table: "docs",
+      replicaIdentity: "d",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0 },
+        { name: "title", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+        { name: "body", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      ],
+    };
+    const store = new MemoryShapeLogStore();
+    const snapshotProvider = createMockSnapshotProvider({
+      "public.docs": {
+        relation: docsRel,
+        rows: [{ id: "1", title: "v1", body: "large-toasted-body" }],
+      },
+    });
+    const manager1 = new ShapeManager({ store, snapshotProvider });
+
+    // 1. Projected shape whose WHERE references omitted TOAST-able column `body`
+    const projected = await manager1.getOrCreateShape({
+      schema: "public",
+      table: "docs",
+      columns: ["id", "title"],
+      where: "body LIKE 'large%'",
+      replica: "default",
+    });
+    const off1 = projected.currentOffset;
+
+    // REPLICA IDENTITY DEFAULT update changing only `title`, with `body` omitted as unchanged TOAST
+    manager1.applyTransaction({
+      xid: 40,
+      lsn: 600n,
+      commitTimestampUs: 0n,
+      changes: [
+        {
+          kind: "update",
+          relation: docsRel,
+          oldRow: null,
+          keyRow: null,
+          newRow: { id: "1", title: "v2" },
+          unchangedToastColumns: new Set(["body"]),
+        },
+      ],
+    });
+    const afterToast = projected.readAfter(off1, 10)!.entries;
+    assert.equal(afterToast.length, 1);
+    assert.equal(afterToast[0]!.headers.operation, "update");
+    assert.deepEqual(afterToast[0]!.value, { id: "1", title: "v2" });
+
+    // 2. Unfiltered shape restored synchronously via new ShapeManager(store) must handle WAL inserts
+    const unfiltered = await manager1.getOrCreateShape({
+      schema: "public",
+      table: "docs",
+      replica: "default",
+    });
+    const savedHandle = unfiltered.handle;
+    const savedOffset = unfiltered.currentOffset;
+
+    const manager2 = new ShapeManager({
+      store,
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          throw new Error("should not re-snapshot");
+        },
+      },
+    });
+    const restored = manager2.getShapeByHandle(savedHandle)!;
+    assert.ok(restored);
+    manager2.applyTransaction({
+      xid: 41,
+      lsn: 700n,
+      commitTimestampUs: 0n,
+      changes: [
+        {
+          kind: "insert",
+          relation: docsRel,
+          newRow: { id: "2", title: "after-restart", body: "small" },
+        },
+      ],
+    });
+    assert.equal(restored.isInvalidated, false);
+    const afterRestart = restored.readAfter(savedOffset, 10)!.entries;
+    assert.equal(afterRestart.length, 1);
+    assert.equal(afterRestart[0]!.headers.operation, "insert");
+    assert.deepEqual(afterRestart[0]!.value, {
+      id: "2",
+      title: "after-restart",
+      body: "small",
+    });
   });
 });
