@@ -394,7 +394,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         latest_offset TEXT NOT NULL,
         min_valid_offset TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL,
-        row_count INTEGER DEFAULT 0
+        row_count INTEGER DEFAULT 0,
+        log_count INTEGER DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS shape_log (
@@ -444,6 +445,20 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         UPDATE shapes SET row_count = MAX(0, row_count - 1)
         WHERE handle = OLD.handle AND row_count IS NOT NULL;
       END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_shape_log_insert
+      AFTER INSERT ON shape_log
+      BEGIN
+        UPDATE shapes SET log_count = log_count + 1
+        WHERE handle = NEW.handle AND log_count IS NOT NULL;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_shape_log_delete
+      AFTER DELETE ON shape_log
+      BEGIN
+        UPDATE shapes SET log_count = MAX(0, log_count - 1)
+        WHERE handle = OLD.handle AND log_count IS NOT NULL;
+      END;
     `);
 
     this.stmts = {
@@ -472,8 +487,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         INSERT OR REPLACE INTO shapes (
           handle, shape_key, definition_json, relation_json, schema_json,
           snapshot_lsn, pg_snapshot_json, snapshot_end_offset, chunk_bytes_threshold,
-          latest_offset, min_valid_offset, created_at_ms, row_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+          latest_offset, min_valid_offset, created_at_ms, row_count, log_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
       `),
       getShape: this.db.prepare(`SELECT * FROM shapes WHERE handle = ?`),
       listHandles: this.db.prepare(
@@ -523,7 +538,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         `SELECT COUNT(*) AS cnt FROM shape_log WHERE handle = ?`
       ),
       getRowCount: this.db.prepare(
-        `SELECT row_count FROM shapes WHERE handle = ?`
+        `SELECT row_count, log_count FROM shapes WHERE handle = ?`
       ),
       scanInitialChanges: this.db.prepare(`
         SELECT row_key, operation, offset_str, message_json
@@ -622,6 +637,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       // Leave pre-existing rows NULL instead of running an expensive COUNT(*) migration on boot;
       // newly created shapes default to 0 and stay updated in O(1) via triggers.
       this.db.exec(`ALTER TABLE shapes ADD COLUMN row_count INTEGER`);
+    }
+    if (!names.has("log_count")) {
+      this.db.exec(`ALTER TABLE shapes ADD COLUMN log_count INTEGER`);
     }
     if (!names.has("snapshot_end_offset")) {
       // Shapes stored before this column existed were all complete. Give them the
@@ -1291,10 +1309,23 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return count;
   }
 
-  getShapeStats(handle: string): { rowCount: number | null; chunkCount: number } {
-    const row = this.stmts.getRowCount.get(handle) as { row_count: number | null } | undefined;
+  getShapeStats(handle: string): {
+    rowCount: number | null;
+    logEntries: number | null;
+    chunkCount: number;
+  } {
+    const row = this.stmts.getRowCount.get(handle) as
+      | { row_count: number | null; log_count: number | null }
+      | undefined;
+    const cachedLog = this.entryCounts.get(handle);
     return {
       rowCount: row && row.row_count !== null ? Number(row.row_count) : null,
+      logEntries:
+        cachedLog !== undefined
+          ? cachedLog
+          : row && row.log_count !== null
+            ? Number(row.log_count)
+            : null,
       chunkCount: this.getCheckpoints(handle).length,
     };
   }

@@ -173,11 +173,13 @@ export function ShapesTable({ stats, onCompact, onDelete }: ShapesTableProps) {
                       <span className={`pill${stCls ? ` ${stCls}` : ""}`}>{r.status}</span>
                     </td>
                     <td className="num-col mono">
-                      {r.rowCount === null ? "…" : r.rowCount.toLocaleString()}
+                      {r.rowCount === null ? "—" : r.rowCount.toLocaleString()}
                     </td>
-                    <td className="num-col mono">{r.logEntries.toLocaleString()}</td>
                     <td className="num-col mono">
-                      {r.chunkCount === null ? "…" : r.chunkCount.toLocaleString()}
+                      {r.logEntries === null ? "—" : r.logEntries.toLocaleString()}
+                    </td>
+                    <td className="num-col mono">
+                      {r.chunkCount === null ? "—" : r.chunkCount.toLocaleString()}
                     </td>
                     <td className="mono">{r.latestOffset}</td>
                     <td>

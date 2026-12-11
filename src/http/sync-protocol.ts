@@ -13,6 +13,13 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { WaitResult } from "../engine/waiters.ts";
 import { parseConcreteOffset, type ShapeLogOffset } from "../offset.ts";
+
+let activeLiveSseClients = 0;
+let activeLiveLongPollClients = 0;
+
+export function getLiveClientCounts(): { longPoll: number; sse: number } {
+  return { longPoll: activeLiveLongPollClients, sse: activeLiveSseClients };
+}
 import type { ReadRawChunkResult } from "../storage/interface.ts";
 import { PostgresQueryError } from "../pg/wire.ts";
 import type { ControlMessage, ShapeLogMessage } from "../types.ts";
@@ -656,12 +663,14 @@ export function serveLiveSsePlan(opts: {
   const acquireStreamHold = () => {
     if (!streamHeld) {
       streamHeld = true;
+      activeLiveSseClients++;
       source.beginActiveStream?.();
     }
   };
   const releaseStreamHold = () => {
     if (streamHeld) {
       streamHeld = false;
+      activeLiveSseClients = Math.max(0, activeLiveSseClients - 1);
       source.endActiveStream?.();
     }
   };
@@ -1021,20 +1030,25 @@ export async function serveSyncStreamPlan(opts: {
     });
   }
   if (opts.live) {
-    return serveLiveLongPollPlan({
-      source: opts.source,
-      method: opts.method,
-      signal: opts.signal,
-      afterOffset: opts.offset,
-      limit: opts.limit,
-      cursor: opts.cursor,
-      timeoutMs: opts.livePollTimeoutMs,
-      isDraining: opts.isDraining(),
-      sendCacheHeaders: opts.sendCacheHeaders,
-      cacheMaxAge: opts.cacheMaxAge,
-      cacheStaleAge: opts.cacheStaleAge,
-      includeEtag: opts.includeEtagOnLongPoll,
-    });
+    activeLiveLongPollClients++;
+    try {
+      return await serveLiveLongPollPlan({
+        source: opts.source,
+        method: opts.method,
+        signal: opts.signal,
+        afterOffset: opts.offset,
+        limit: opts.limit,
+        cursor: opts.cursor,
+        timeoutMs: opts.livePollTimeoutMs,
+        isDraining: opts.isDraining(),
+        sendCacheHeaders: opts.sendCacheHeaders,
+        cacheMaxAge: opts.cacheMaxAge,
+        cacheStaleAge: opts.cacheStaleAge,
+        includeEtag: opts.includeEtagOnLongPoll,
+      });
+    } finally {
+      activeLiveLongPollClients = Math.max(0, activeLiveLongPollClients - 1);
+    }
   }
   return serveNonLiveChunkPlan({
     source: opts.source,

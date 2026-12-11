@@ -28,6 +28,7 @@ import {
 import type { ShapeLogStore } from "../storage/interface.ts";
 import { DASHBOARD_CSS, DASHBOARD_JS } from "./dashboard-assets.generated.ts";
 import { renderDashboardHtml } from "./dashboard-page.ts";
+import { getLiveClientCounts } from "./sync-protocol.ts";
 
 export type DashboardNodeRequest = http.IncomingMessage | http2.Http2ServerRequest;
 export type DashboardNodeResponse = http.ServerResponse | http2.Http2ServerResponse;
@@ -91,7 +92,7 @@ export interface DashboardShapeRow {
   status: "active" | "hibernated" | "invalidated" | "unloaded";
   /** Materialized rows; may lag behind the log (see `countsAsOfMs`). Null until first counted. */
   rowCount: number | null;
-  logEntries: number;
+  logEntries: number | null;
   chunkCount: number | null;
   /** When `rowCount`/`chunkCount` were last counted. Counting is throttled to protect the event loop. */
   countsAsOfMs: number | null;
@@ -153,9 +154,6 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
       ? "memory"
       : "custom";
 
-  let liveLongPoll = 0;
-  let liveSse = 0;
-
   let loopHist: IntervalHistogram | null = null;
   try {
     loopHist = monitorEventLoopDelay({ resolution: 20 });
@@ -199,13 +197,14 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
     }
 
     const mem = process.memoryUsage();
+    const liveClients = getLiveClientCounts();
     history.push({
       t,
       lsnBytesPerSec: lsnRate,
       rssBytes: mem.rss,
       heapUsedBytes: mem.heapUsed,
       eventLoopP99Ms: lastLoop.p99Ms,
-      liveClients: liveLongPoll + liveSse,
+      liveClients: liveClients.longPoll + liveClients.sse,
     });
     if (history.length > HISTORY_SIZE) history.shift();
   }
@@ -217,7 +216,14 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
   const COUNT_BUDGET_MS = 10;
   const statsCache = new Map<
     string,
-    { offset: string; rowCount: number | null; chunkCount: number; countedAt: number; cooldownMs: number }
+    {
+      offset: string;
+      rowCount: number | null;
+      logEntries: number | null;
+      chunkCount: number;
+      countedAt: number;
+      cooldownMs: number;
+    }
   >();
 
   function fillCounts(rows: DashboardShapeRow[]): void {
@@ -230,6 +236,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
     for (const { row, cached } of order) {
       if (cached) {
         row.rowCount = cached.rowCount;
+        row.logEntries = cached.logEntries;
         row.chunkCount = cached.chunkCount;
         row.countsAsOfMs = cached.countedAt;
         const fresh =
@@ -249,6 +256,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
           cooldownMs,
         });
         row.rowCount = st.rowCount;
+        row.logEntries = st.logEntries;
         row.chunkCount = st.chunkCount;
         row.countsAsOfMs = now;
       } catch {
@@ -294,7 +302,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
         columns: isLiveQuery ? null : (shapeDef.columns ? [...shapeDef.columns] : null),
         status,
         rowCount: null,
-        logEntries: safe(() => store.getEntryCount(handle), 0),
+        logEntries: null,
         chunkCount: null,
         countsAsOfMs: null,
         latestOffset: inst ? inst.getLatestOffset() : meta.latestOffset,
@@ -335,7 +343,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
         cpuPercent,
         eventLoop: lastLoop,
         openConnections: options.getOpenConnections ? options.getOpenConnections() : null,
-        liveClients: { longPoll: liveLongPoll, sse: liveSse },
+        liveClients: getLiveClientCounts(),
       },
       storage: {
         kind: storageKind,
@@ -492,17 +500,6 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
   ): boolean | Promise<boolean> {
     const rawUrl = req.url ?? "/";
     if (!rawUrl.startsWith(basePath)) {
-      if (rawUrl.includes("live_sse=true") || rawUrl.includes("experimental_live_sse=true")) {
-        liveSse++;
-        res.once("close", () => {
-          liveSse = Math.max(0, liveSse - 1);
-        });
-      } else if (rawUrl.includes("live=true")) {
-        liveLongPoll++;
-        res.once("close", () => {
-          liveLongPoll = Math.max(0, liveLongPoll - 1);
-        });
-      }
       return false;
     }
     const q = rawUrl.indexOf("?");

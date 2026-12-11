@@ -28,6 +28,7 @@
   "scripts": {
     "start": "node src/cli.ts",
     "build:dashboard": "node scripts/build-dashboard.ts",
+    "prepublishOnly": "npm run build:dashboard",
     "deploy": "node scripts/deploy.ts",
     "deploy:railway": "node scripts/deploy.ts railway",
     "deploy:fly": "node scripts/deploy.ts fly",

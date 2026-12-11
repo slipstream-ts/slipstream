@@ -17,7 +17,7 @@ export interface DashboardShapeRow {
   columns: string[] | null;
   status: "active" | "hibernated" | "invalidated" | "unloaded";
   rowCount: number | null;
-  logEntries: number;
+  logEntries: number | null;
   chunkCount: number | null;
   countsAsOfMs: number | null;
   latestOffset: string;
