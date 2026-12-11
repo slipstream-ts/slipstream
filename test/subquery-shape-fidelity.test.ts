@@ -97,6 +97,13 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `pid IN (SELECT id FROM p WHERE least(ci, ci) IS NOT NULL)`,
     `pid IN (SELECT id FROM p WHERE ci IN ('X', 'y'::citext))`,
     `pid IN (SELECT id FROM p WHERE ci IN ('X', 'y'::bpchar))`,
+    `ci NOT IN ('alice', name) AND pid IN (SELECT id FROM p)`,
+    `pid IN (SELECT id FROM p WHERE ci IN ('X', code))`,
+    `ci::citext NOT IN (SELECT ci FROM p WHERE id = 2)`,
+    `ci NOT IN (SELECT ci::citext FROM p WHERE id = 2)`,
+    `name::citext IN (SELECT ci FROM p)`,
+    `coalesce(ci, '') IN (SELECT ci FROM p)`,
+    `'x' IN (SELECT ci FROM p)`,
   ]) {
     it(`refuses ${where}`, async () => {
       assert.notDeepEqual(await problems(where), []);
@@ -127,9 +134,12 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `ci IS NULL AND pid IN (SELECT id FROM p)`,
     `name = ci AND pid IN (SELECT id FROM p)`,
     `pid IN (SELECT id FROM p WHERE ci IN ('X', 'y'::text))`,
-    `pid IN (SELECT id FROM p WHERE ci IN ('X', code))`,
     `pid IN (SELECT id FROM p WHERE code IN (ci, 'X'))`,
     `nullif(ci, name) IS NULL AND pid IN (SELECT id FROM p)`,
+    `pid IN (SELECT id FROM p WHERE ci IN (code, 'x'::text))`,
+    `ci::text IN (SELECT ci FROM p)`,
+    `pid IN (SELECT id FROM p WHERE ci IN ('X', 'y'::text, code))`,
+    `'x'::text IN (SELECT ci FROM p)`,
   ]) {
     it(`serves ${where}`, async () => {
       assert.deepEqual(await problems(where), []);
@@ -291,7 +301,8 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
         // first snapshot (the subquery reads the shape's own table).
         `ci <> 'alice' AND id IN (SELECT id FROM "${S}".cc)`,
         `ci = 'alice' AND id IN (SELECT id FROM "${S}".cp)`,
-        `nullif(ci, 'alice') IS NULL AND id IN (SELECT id FROM "${S}".cc)`
+        `nullif(ci, 'alice') IS NULL AND id IN (SELECT id FROM "${S}".cc)`,
+        `ci::citext NOT IN (SELECT ci FROM "${S}".cc WHERE id = 1)`
       );
     }
     for (const w of refused) {

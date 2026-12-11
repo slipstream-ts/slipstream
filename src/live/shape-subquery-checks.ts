@@ -160,16 +160,23 @@ function citextComparisons(ast: WhereAst, colMap: ColumnMap): string[] {
         if (pair(node.left, node.right)) describe(node.left, node.right);
         break;
       case "in": {
-        // Postgres compares `x IN (a, b)` under the common type of x and every item when they
-        // have one (`ci IN ('X', 'y'::text)` is text), and item by item otherwise.
-        const all = [node.expr, ...node.list];
-        const typedOther = all.filter((n) => !cv(n) && !isUntyped(n));
-        const common = typedOther.every((n) => isTextTyped(n, colMap));
-        if (
-          common
-            ? resolvesToCitext(all, colMap)
-            : node.list.some((item) => pair(node.expr, item))
-        ) {
+        // Postgres (transformAExprIn) compares the items that read no column together, under
+        // the common type of x and those items, when there are two or more of them and they
+        // have one (`ci IN ('X', 'y'::text)` is text). Every other item is compared on its
+        // own (`ci IN ('alice', code)` is `ci = 'alice'`, citext, OR `ci = code`, text).
+        const constants = node.list.filter((item) => !readsColumn(item));
+        let grouped = false;
+        let refuse = false;
+        if (constants.length > 1) {
+          const all = [node.expr, ...constants];
+          const typedOther = all.filter((n) => !cv(n) && !isUntyped(n));
+          if (typedOther.every((n) => isTextTyped(n, colMap))) {
+            grouped = true;
+            refuse = resolvesToCitext(all, colMap);
+          }
+        }
+        const single = grouped ? node.list.filter(readsColumn) : node.list;
+        if (refuse || single.some((item) => pair(node.expr, item))) {
           describe(node.expr, ...node.list);
         }
         break;
@@ -233,6 +240,11 @@ function isCollatableDomain(c: RelationColumn): boolean {
     !c.isEnum &&
     !isCitext(c)
   );
+}
+
+/** `node` reads a column (a Var, to Postgres). */
+function readsColumn(node: WhereAst): boolean {
+  return node.kind === "column" || childrenOf(node).some(readsColumn);
 }
 
 /** Every direct sub-expression of `node` (subquery bodies excluded). */
@@ -309,10 +321,20 @@ export async function findShapeSubqueryProblems(
       const selectedCast = sub.columnCasts?.[i];
       const keyInfo = nodeInfo(key, outerColMap);
       const keyMeta = key.kind === "column" ? outerColMap.get(key.name) : undefined;
-      if (
-        isCitext(keyMeta) &&
-        isCitext(selected) &&
+      // `key = selected` resolves to citext when the selected value is citext and the key is
+      // citext too or untyped (`'x' IN (SELECT ci ...)`); next to text it is text.
+      const selectedNode: WhereAst =
         selectedCast === undefined
+          ? { kind: "column", name: colName }
+          : {
+              kind: "cast",
+              expr: { kind: "column", name: colName },
+              targetType: selectedCast.replace(/\[\]$/, ""),
+              isArray: selectedCast.endsWith("[]"),
+            };
+      if (
+        isCitextValued(selectedNode, subColMap) &&
+        (isCitextValued(key, outerColMap) || isUntyped(key))
       ) {
         report(`IN (SELECT ${colName} ...) compares two citext values: ${CITEXT_HINT}`);
       }
