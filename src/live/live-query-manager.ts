@@ -1514,8 +1514,12 @@ export class LiveQueryManager {
 
     if (req.handle) {
       const existingByHandle = this.byHandle.get(req.handle);
+      const endpointMatches =
+        existingByHandle !== undefined &&
+        Boolean(existingByHandle.getShapeDefinition()) === Boolean(req.shapeConfig);
       if (
         existingByHandle &&
+        endpointMatches &&
         !existingByHandle.isInvalidated() &&
         (existingByHandle.queryKey === queryKey ||
           existingByHandle.queryKey ===
@@ -1743,7 +1747,7 @@ export class LiveQueryManager {
   }): boolean {
     if (opts.handle) {
       const inst = this.byHandle.get(opts.handle);
-      if (inst) {
+      if (inst && inst.getShapeDefinition() !== undefined) {
         this.hardEvictInstance(inst);
         return true;
       }
@@ -1751,7 +1755,7 @@ export class LiveQueryManager {
     if (opts.definition) {
       const key = computeShapeKey(opts.definition);
       const inst = this.byQueryKey.get(key);
-      if (inst) {
+      if (inst && inst.getShapeDefinition() !== undefined) {
         this.hardEvictInstance(inst);
         return true;
       }
@@ -1761,7 +1765,7 @@ export class LiveQueryManager {
 
   public async deleteQuery(handle: string): Promise<boolean> {
     const inst = this.byHandle.get(handle);
-    if (!inst) return false;
+    if (!inst || inst.getShapeDefinition() !== undefined) return false;
     this.hardEvictInstance(inst);
     return true;
   }
