@@ -362,15 +362,10 @@ export interface LiveQueryShapeFacade extends ShapeBackend {
 export function createLiveQueryShapeBackend(
   liveQueryManager: LiveQueryManager
 ): LiveQueryShapeFacade {
-  const defByHandle = new Map<string, ShapeDefinition>();
-  const instByHandle = new Map<string, LiveQueryInstance>();
-
   const wrap = (
     inst: LiveQueryInstance,
     def: ShapeDefinition
   ): ShapeHandleView => {
-    defByHandle.set(inst.handle, def);
-    instByHandle.set(inst.handle, inst);
     return {
       handle: inst.handle,
       shapeKey: inst.queryKey,
@@ -451,7 +446,7 @@ export function createLiveQueryShapeBackend(
     getShapeByHandle(handle: string) {
       const inst = liveQueryManager.getByHandle(handle);
       if (!inst) return undefined;
-      const def = defByHandle.get(handle) ?? inst.getShapeDefinition();
+      const def = inst.getShapeDefinition();
       if (!def) return undefined;
       return wrap(inst, def);
     },
@@ -460,39 +455,30 @@ export function createLiveQueryShapeBackend(
       for (const h of liveQueryManager.listAllHandles()) {
         const inst = liveQueryManager.getByHandle(h);
         if (inst && !inst.isInvalidated() && inst.queryKey === key) {
-          return wrap(inst, defByHandle.get(h) ?? def);
+          return wrap(inst, inst.getShapeDefinition() ?? def);
         }
       }
       return undefined;
     },
     async getOrCreateShape(def: ShapeDefinition) {
       const { instance } = await liveQueryManager.getOrCreateShape(def);
-      return wrap(instance, def);
+      return wrap(instance, instance.getShapeDefinition() ?? def);
     },
     async ensureShapeAwake(shape: ShapeHandleView) {
-      const inst =
-        instByHandle.get(shape.handle) ??
-        liveQueryManager.getByHandle(shape.handle);
+      const inst = liveQueryManager.getByHandle(shape.handle);
       if (inst && !inst.isInvalidated()) {
         await liveQueryManager.wakeIfHibernated(inst);
       }
     },
     async querySubsetSnapshot(shape, rawSubset) {
-      const inst =
-        instByHandle.get(shape.handle) ??
-        liveQueryManager.getByHandle(shape.handle);
+      const inst = liveQueryManager.getByHandle(shape.handle);
       if (!inst) {
         throw new Error(`Shape handle "${shape.handle}" not found`);
       }
       return liveQueryManager.querySubsetSnapshot(inst, shape.definition, rawSubset);
     },
     deleteShape(opts) {
-      const deleted = liveQueryManager.deleteShape(opts);
-      if (opts.handle) {
-        defByHandle.delete(opts.handle);
-        instByHandle.delete(opts.handle);
-      }
-      return deleted;
+      return liveQueryManager.deleteShape(opts);
     },
     getGlobalLastSeenLsnString(minLsn?: bigint) {
       const g = liveQueryManager.getGlobalLastSeenLsn();
