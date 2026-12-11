@@ -1,7 +1,7 @@
 import { runLoad } from "./load.ts";
 import { writeFileSync } from "node:fs";
 const target = Number(process.env.TARGET);
-const steps = process.env.PROFILE === "history" ? [100,250,500,1000,2500,target] : [target];
+const steps = process.env.PROFILE?.startsWith("history") ? [100,250,500,1000,2500,target] : [target];
 for (const clients of steps) {
   const report = await runLoad({
     clients, shapes:100, seedRows:10000, rate:50, rowsPerTx:3, transport:"sse",

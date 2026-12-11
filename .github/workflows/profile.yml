@@ -11,12 +11,12 @@ jobs:
       fail-fast: false
       matrix:
         memory: [512]
-        axis: [fast, slow, history, control]
+        axis: [fast, history-slow, slow]
     runs-on: jog-max
     timeout-minutes: 20
     env:
       PROFILE: ${{ matrix.axis }}
-      TARGET: ${{ matrix.axis == 'control' && '2500' || '5000' }}
+      TARGET: ${{ matrix.axis == 'slow' && '7000' || '5000' }}
       CAPACITY_MIB: ${{ matrix.memory }}
       HEAP_MIB: ${{ matrix.memory == 512 && '256' || '160' }}
       COMPOSE_FILE: bench/docker-compose.parity.yml:bench/docker-compose.capacity.yml

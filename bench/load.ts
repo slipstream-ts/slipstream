@@ -281,7 +281,7 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
     // For large client fan-out steps (> 400 clients), stagger startup in waves of 200
     // so LoadGen doesn't trigger a synthetic TCP SYN storm before steady-state measurement.
     phase = "ramp";
-    const slow = process.env.PROFILE === "slow" && CLIENTS === 5000;
+    const slow = process.env.PROFILE?.endsWith("slow") && CLIENTS === Number(process.env.TARGET);
     const waveSize = slow ? 100 : CLIENTS > 400 ? 200 : CLIENTS;
     for (let c = 0; c < CLIENTS; c++) {
       const tenant = c % SHAPES;
