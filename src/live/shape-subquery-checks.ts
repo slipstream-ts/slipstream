@@ -86,6 +86,28 @@ function resolvesToCitext(values: WhereAst[], colMap: ColumnMap): boolean {
   return citext;
 }
 
+const TEXT_TYPES = new Set(["text", "varchar", "character varying"]);
+
+/**
+ * The expression is of type text or varchar, which citext converts to implicitly: next to
+ * one, a citext value is compared as text (the preferred string type).
+ */
+function isTextTyped(node: WhereAst, colMap: ColumnMap): boolean {
+  switch (node.kind) {
+    case "column": {
+      const meta = colMap.get(node.name);
+      return meta !== undefined && TEXT_TYPES.has(meta.typeName.toLowerCase());
+    }
+    case "cast":
+      return !node.isArray && TEXT_TYPES.has(node.targetType.toLowerCase());
+    case "literal":
+    case "param":
+      return false;
+    default:
+      return !isCitextValued(node, colMap) && nodeInfo(node, colMap).type === "text";
+  }
+}
+
 /** An untyped constant or a parameter: Postgres reads it as the other operand's type. */
 function isUntyped(node: WhereAst): boolean {
   return (
@@ -137,9 +159,21 @@ function citextComparisons(ast: WhereAst, colMap: ColumnMap): string[] {
       case "is_distinct":
         if (pair(node.left, node.right)) describe(node.left, node.right);
         break;
-      case "in":
-        if (node.list.some((item) => pair(node.expr, item))) describe(node.expr, ...node.list);
+      case "in": {
+        // Postgres compares `x IN (a, b)` under the common type of x and every item when they
+        // have one (`ci IN ('X', 'y'::text)` is text), and item by item otherwise.
+        const all = [node.expr, ...node.list];
+        const typedOther = all.filter((n) => !cv(n) && !isUntyped(n));
+        const common = typedOther.every((n) => isTextTyped(n, colMap));
+        if (
+          common
+            ? resolvesToCitext(all, colMap)
+            : node.list.some((item) => pair(node.expr, item))
+        ) {
+          describe(node.expr, ...node.list);
+        }
         break;
+      }
       case "between":
         if (pair(node.expr, node.low) || pair(node.expr, node.high)) {
           describe(node.expr, node.low, node.high);
@@ -153,7 +187,14 @@ function citextComparisons(ast: WhereAst, colMap: ColumnMap): string[] {
         if (pair(node.left, node.right)) describe(node.left, node.right);
         break;
       case "call":
+        // nullif compares its arguments for equality, greatest and least order them, under
+        // their common type: citext when every typed argument is citext.
         if (
+          ["nullif", "greatest", "least"].includes(node.fnName.toLowerCase()) &&
+          resolvesToCitext(node.args, colMap)
+        ) {
+          describe(...node.args);
+        } else if (
           CITEXT_FUNCTIONS.has(node.fnName.toLowerCase()) &&
           node.args[0] !== undefined &&
           cv(node.args[0])

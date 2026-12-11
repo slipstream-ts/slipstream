@@ -92,6 +92,11 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `ci = $1 OR pid IN (SELECT id FROM p)`,
     `coalesce(ci, '') = 'x' AND pid IN (SELECT id FROM p)`,
     `pid IN (SELECT id FROM p) AND ci LIKE 'a%'`,
+    `nullif(ci, 'alice') IS NULL AND pid IN (SELECT id FROM p)`,
+    `pid IN (SELECT id FROM p WHERE greatest(ci, 'b') IS NOT NULL)`,
+    `pid IN (SELECT id FROM p WHERE least(ci, ci) IS NOT NULL)`,
+    `pid IN (SELECT id FROM p WHERE ci IN ('X', 'y'::citext))`,
+    `pid IN (SELECT id FROM p WHERE ci IN ('X', 'y'::bpchar))`,
   ]) {
     it(`refuses ${where}`, async () => {
       assert.notDeepEqual(await problems(where), []);
@@ -121,6 +126,10 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `ci::text <> 'x' AND pid IN (SELECT id FROM p)`,
     `ci IS NULL AND pid IN (SELECT id FROM p)`,
     `name = ci AND pid IN (SELECT id FROM p)`,
+    `pid IN (SELECT id FROM p WHERE ci IN ('X', 'y'::text))`,
+    `pid IN (SELECT id FROM p WHERE ci IN ('X', code))`,
+    `pid IN (SELECT id FROM p WHERE code IN (ci, 'X'))`,
+    `nullif(ci, name) IS NULL AND pid IN (SELECT id FROM p)`,
   ]) {
     it(`serves ${where}`, async () => {
       assert.deepEqual(await problems(where), []);
@@ -281,7 +290,8 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
         // The condition next to the subquery is evaluated by the server, here also for the
         // first snapshot (the subquery reads the shape's own table).
         `ci <> 'alice' AND id IN (SELECT id FROM "${S}".cc)`,
-        `ci = 'alice' AND id IN (SELECT id FROM "${S}".cp)`
+        `ci = 'alice' AND id IN (SELECT id FROM "${S}".cp)`,
+        `nullif(ci, 'alice') IS NULL AND id IN (SELECT id FROM "${S}".cc)`
       );
     }
     for (const w of refused) {
@@ -301,6 +311,8 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
       served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE ci = 'alice'::text)`]);
       served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE coalesce(ci, ''::text) = 'Alice')`]);
       served.push(["cc", `ci::text = 'alice' AND id IN (SELECT id FROM "${S}".cc)`]);
+      served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE ci IN ('alice', 'x'::text))`]);
+      served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE ci IN ('Alice', 'x'::text))`]);
     }
     for (const [table, w] of served) {
       const c = new Client(table, w);
