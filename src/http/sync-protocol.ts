@@ -460,16 +460,15 @@ export function syncPlanToWebResponse(plan: SyncResponsePlan): Response {
   }
   const { rawItems, trailingJson } = body;
   if (rawJsonArrayExceedsChars(rawItems, trailingJson)) {
+    const slices = yieldRawJsonArraySlices(rawItems, trailingJson);
     const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        try {
-          for (const slice of yieldRawJsonArraySlices(rawItems, trailingJson)) {
-            controller.enqueue(textEncoder.encode(slice));
-          }
-          controller.close();
-        } catch (err) {
-          controller.error(err);
-        }
+      pull(controller) {
+        const slice = slices.next();
+        if (slice.done) controller.close();
+        else controller.enqueue(textEncoder.encode(slice.value));
+      },
+      cancel() {
+        slices.return();
       },
     });
     return new Response(stream, { status: plan.status, headers: plan.headers });
