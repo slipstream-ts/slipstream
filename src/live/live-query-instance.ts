@@ -1029,6 +1029,18 @@ export class LiveQueryInstance {
     return this.globalLastSeenLsn;
   }
 
+  /**
+   * The store transaction that held this query's last WAL apply rolled back (#130), and
+   * Postgres will send that commit again. SQLite put back the rows and the operator
+   * state; put back what lives only in memory, so the resent commit is applied as new.
+   */
+  public discardRolledBackApply(prevGlobalLastSeenLsn: bigint): void {
+    this.globalLastSeenLsn = prevGlobalLastSeenLsn;
+    if (this.circuit?.hasOrderBy) {
+      this.currentOutputRanks = computeRankMap(this.circuit.getKeyedRowMap(), true);
+    }
+  }
+
   public advanceGlobalLastSeenLsn(lsn: bigint): void {
     if (lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = lsn;

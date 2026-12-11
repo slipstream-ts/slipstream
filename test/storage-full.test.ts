@@ -297,6 +297,145 @@ describe("a commit that could not be stored is sent again", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  const itemsRel: RelationInfo = {
+    oid: 8323,
+    schema: "public",
+    table: "items",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "score", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+    ],
+  };
+  const insertItem = (lsn: bigint, id: number, score: number): CommittedTransaction => ({
+    xid: Number(lsn),
+    lsn,
+    commitTimestampUs: lsn,
+    changes: [{ kind: "insert", relation: itemsRel, newRow: { id, score } }],
+  });
+  /** Applies `tx` once with the store unable to write its position, then as Postgres resends it. */
+  async function failThenResend(server: RunningElectricServer, store: SqliteShapeLogStore, tx: CommittedTransaction) {
+    const realSetLsn = store.setLastAppliedLsn.bind(store);
+    store.setLastAppliedLsn = () => {
+      throw sqliteError(13, "database or disk is full");
+    };
+    try {
+      assert.throws(() => server.liveQueryManager.applyTransaction(tx), isStorageWriteError);
+    } finally {
+      store.setLastAppliedLsn = realSetLsn;
+    }
+    await server.liveQueryManager.applyTransaction(tx);
+  }
+  /** Reads a live query to up-to-date, folding its messages into key -> row and position. */
+  async function readQuery(
+    server: RunningElectricServer,
+    url: string,
+    rows = new Map<string, { value: RowData; position?: number }>(),
+    from: { handle?: string; offset: string } = { offset: "-1" }
+  ) {
+    let { handle, offset } = from;
+    for (let page = 0; page < 20; page++) {
+      const res = await server.handler(new Request(`${url}&offset=${offset}${handle ? `&handle=${handle}` : ""}`));
+      const text = await res.text();
+      assert.equal(res.status, 200, text);
+      handle = res.headers.get("electric-handle")!;
+      offset = res.headers.get("electric-offset")!;
+      let upToDate = false;
+      for (const m of JSON.parse(text) as Array<{ key?: string; value?: RowData; headers: Record<string, any> }>) {
+        if (m.headers.control === "up-to-date") upToDate = true;
+        if (!m.key) continue;
+        if (m.headers.operation === "delete") {
+          rows.delete(m.key);
+          continue;
+        }
+        const prev = rows.get(m.key);
+        rows.set(m.key, {
+          value: { ...prev?.value, ...m.value },
+          position: m.headers.op_position ?? prev?.position,
+        });
+      }
+      if (upToDate) break;
+    }
+    return { rows, handle, offset };
+  }
+  const byRow = (rows: Map<string, { value: RowData; position?: number }>) =>
+    [...rows.values()].map((r) => `${r.value.id}@${r.position}`).sort();
+
+  it("an ordered query's followers get the positions it moved", async () => {
+    const rows: RowData[] = [{ id: 1, score: 10 }, { id: 2, score: 20 }, { id: 3, score: 30 }];
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-order-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    const server = await startElectricServer({
+      listenHttp: false,
+      store,
+      snapshotProvider: {
+        getRelationInfo: async () => itemsRel,
+        queryTableSnapshot: async () => ({ relation: itemsRel, lsn: 10n, rows: rows.map((r) => ({ ...r })) }),
+      },
+    });
+    try {
+      for (const sql of ["SELECT id, score FROM items ORDER BY score", "SELECT id, score FROM items ORDER BY score LIMIT 2"]) {
+        const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
+        await readQuery(server, url);
+      }
+      // A row ahead of the others: each of them moves down one place.
+      rows.push({ id: 4, score: 5 });
+      await failThenResend(server, store, insertItem(20n, 4, 5));
+      for (const [sql, expected] of [
+        ["SELECT id, score FROM items ORDER BY score", ["1@1", "2@2", "3@3", "4@0"]],
+        ["SELECT id, score FROM items ORDER BY score LIMIT 2", ["1@1", "4@0"]],
+      ] as const) {
+        const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
+        assert.deepEqual(byRow((await readQuery(server, url)).rows), expected, sql);
+      }
+    } finally {
+      await server.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a snapshot still loading gets it once", async () => {
+    const rows: RowData[] = [{ id: 1, score: 10 }];
+    let hold: Promise<void> | undefined;
+    let snapshotStarted: () => void = () => {};
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-inflight-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    const server = await startElectricServer({
+      listenHttp: false,
+      store,
+      snapshotProvider: {
+        getRelationInfo: async () => itemsRel,
+        async queryTableSnapshot() {
+          const snapshotRows = rows.map((r) => ({ ...r }));
+          if (hold) {
+            snapshotStarted();
+            await hold;
+          }
+          return { relation: itemsRel, lsn: 10n, rows: snapshotRows };
+        },
+      },
+    });
+    try {
+      let release: () => void = () => {};
+      hold = new Promise<void>((resolve) => (release = resolve));
+      const started = new Promise<void>((resolve) => (snapshotStarted = resolve));
+      const url = `http://localhost/v1/query?sql=${encodeURIComponent("SELECT COUNT(*) AS n FROM items")}`;
+      const loading = readQuery(server, url);
+      await started;
+      // The commit arrives while the snapshot runs, fails to store, and is sent again.
+      rows.push({ id: 2, score: 20 });
+      await failThenResend(server, store, insertItem(20n, 2, 20));
+      release();
+      const { rows: result } = await loading;
+      assert.deepEqual([...result.values()].map((r) => Number(r.value.n)), [2]);
+    } finally {
+      await server.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 const pgAvailable = await probeLivePostgres();

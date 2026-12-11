@@ -1921,12 +1921,20 @@ export class LiveQueryManager {
       ? { ...rawTx, changes: expandedChanges }
       : rawTx;
 
+    // Kept to put back if the store transaction rolls back: Postgres then sends this
+    // commit again, and nothing may claim it was seen or applied before that.
+    const prevGlobalLastSeenLsn = this.globalLastSeenLsn;
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
     }
 
     const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
+    /** Each query this commit reached, with its last seen LSN from before. */
+    const appliedInstances = new Map<LiveQueryInstance, bigint>();
+    // Snapshots in flight get this commit only once it is stored: one that rolls back
+    // is sent again, and buffering it twice would replay it twice (#130).
+    const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
     const prevSharedEntryLsns = new Map<{ lastAppliedLsn: bigint }, bigint>();
     const affectedInFlightPhase2 = new Set<{
       inst: LiveQueryInstance;
@@ -1938,7 +1946,6 @@ export class LiveQueryManager {
     const runBody = () => {
       this.ivmStore.runInLazyBatch(() => {
       if (this.inFlightWalBuffersByTable.size > 0 && tx.changes.length > 0) {
-        const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
         for (const change of tx.changes) {
           if (change.kind === "truncate") {
             for (const rel of change.relations) {
@@ -1957,9 +1964,6 @@ export class LiveQueryManager {
               for (const buf of bucket) matchingWalBuffers.add(buf);
             }
           }
-        }
-        for (const buf of matchingWalBuffers) {
-          buf.push(tx, coercedCache);
         }
       }
 
@@ -2099,6 +2103,9 @@ export class LiveQueryManager {
             this.hardEvictInstance(inst);
             continue;
           }
+          if (!appliedInstances.has(inst)) {
+            appliedInstances.set(inst, inst.getGlobalLastSeenLsn());
+          }
           try {
             inst.applyTransaction(tx, coercedCache, sharedDeltasArg);
           } catch (err) {
@@ -2174,6 +2181,7 @@ export class LiveQueryManager {
       for (const [entry, prevLsn] of prevSharedEntryLsns) {
         entry.lastAppliedLsn = prevLsn;
       }
+      this.globalLastSeenLsn = prevGlobalLastSeenLsn;
       // Clean up shapes that were already evicted in memory for TRUNCATE so a
       // rolled-back SQLite transaction cannot rehydrate them as live on restart.
       for (const inst of truncatedInstances) {
@@ -2186,7 +2194,27 @@ export class LiveQueryManager {
       // The store failing to write (volume full, I/O error) is not the queries' fault,
       // and SQLite rolled back the whole transaction. Fail the WAL commit instead:
       // nothing of it is stored, the LSN is not acknowledged, and Postgres resends it (#130).
-      if (isStorageWriteError(err)) throw err;
+      if (isStorageWriteError(err)) {
+        // SQLite put back the rows and operator state; put back what it does not hold.
+        for (const [inst, prevLsn] of appliedInstances) {
+          if (inst.isInvalidated()) continue;
+          try {
+            inst.discardRolledBackApply(prevLsn);
+          } catch (resyncErr) {
+            this.isolateQueryError(
+              inst,
+              resyncErr instanceof Error ? resyncErr : new Error(String(resyncErr))
+            );
+          }
+        }
+        // A query whose snapshot is still loading took this commit's shared-join changes
+        // in memory. Fail that snapshot (503, the client retries) rather than keep them.
+        const storageErr = err instanceof Error ? err : new Error(String(err));
+        for (const state of affectedInFlightPhase2) {
+          if (state.error === null) state.error = storageErr;
+        }
+        throw err;
+      }
       const error = err instanceof Error ? err : new Error(String(err));
       // If the outer SQLite transaction rolled back, invalidate all affected shapes so
       // in-memory state never diverges from SQLite.
@@ -2196,6 +2224,10 @@ export class LiveQueryManager {
         }
       }
       throw err;
+    }
+
+    for (const buf of matchingWalBuffers) {
+      buf.push(tx, coercedCache);
     }
   }
 
