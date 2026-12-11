@@ -1108,9 +1108,16 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         }
 
         let rowDelta = 0;
-        for (const mut of rowMutations) {
+        for (let i = 0; i < rowMutations.length; i++) {
+          const mut = rowMutations[i]!;
           if (mut.kind === "upsert") {
             const rowJson = JSON.stringify(mut.row);
+            // Live updates usually replace an existing row. Log entries and mutations
+            // can differ, so use this only as a hint and still insert on a miss.
+            if (
+              entries[i]?.operation === "update" &&
+              Number(updateRow.run(rowJson, handle, mut.key).changes) > 0
+            ) continue;
             const inserted = insertRowIgnore.run(handle, mut.key, rowJson);
             if (Number(inserted.changes) > 0) {
               rowDelta += 1;
