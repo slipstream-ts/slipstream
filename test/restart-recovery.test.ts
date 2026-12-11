@@ -321,6 +321,11 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
 
       try {
         await sleep(500);
+        // The stop must land while the writer is under way. Wait for that instead of
+        // assuming a speed: on a busy runner 20 inserts can take longer than half a second.
+        for (const deadline = Date.now() + 10_000; nextId <= 40 && Date.now() < deadline; ) {
+          await sleep(25);
+        }
         assert.ok(nextId > 40, "writer should be running before the stop");
         const stoppedAt = Date.now();
         service.proc.kill(signal);
