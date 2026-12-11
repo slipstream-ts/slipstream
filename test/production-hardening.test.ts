@@ -25,7 +25,6 @@ import {
   PostgresSnapshotProvider,
   PostgresWireClient,
 } from "../src/pg/wire.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   CommittedTransaction,
@@ -234,8 +233,8 @@ describe("1. Cloud Postgres TLS Negotiation (SSLRequest + node:tls)", () => {
 });
 
 describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () => {
-  it("returns byte-for-byte identical JSON across MemoryShapeLogStore and SqliteShapeLogStore including post-compaction", async () => {
-    const memStore = new MemoryShapeLogStore();
+  it("returns byte-for-byte identical JSON from readChunk and readChunkRaw including post-compaction", async () => {
+    const memStore = new SqliteShapeLogStore(":memory:");
     const sqlStore = new SqliteShapeLogStore(":memory:");
 
     const def: ShapeDefinition = {
@@ -345,7 +344,7 @@ describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () =
 
 describe("3. Per-Shape Fault Isolation in ShapeManager", () => {
   it("isolates a throwing shape to 409 must-refetch while sibling shapes keep replicating cleanly", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const isolatedErrors: Array<{ handle: string; message: string }> = [];
 
     const snapshotProvider: SnapshotProvider = {

@@ -18,7 +18,7 @@ import { after, before, describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
 import { PostgresWireClient, buildOrderedParamList } from "../src/pg/wire.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   PgCanonicalizeRequest,
   PgCanonicalizeResult,
@@ -887,7 +887,7 @@ describe("Shapes keep their canonical constants across a restart", () => {
   });
 
   it("stores what Postgres answered and reuses it without asking again", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager1 = new ShapeManager({
       store,
       snapshotProvider: eventsProvider([
@@ -925,7 +925,7 @@ describe("Shapes keep their canonical constants across a restart", () => {
   });
 
   it("keeps a shape from before this change when its constants need no conversion", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     // No canonicalizeValues: the constants are stored as written, like an older version did.
     const legacy: SnapshotProvider = {
       async queryTableSnapshot() {

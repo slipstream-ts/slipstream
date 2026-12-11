@@ -16,7 +16,6 @@ import type {
   ShapeLogStore,
   StoredLogEntry,
 } from "../src/storage/interface.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   isChangeMessage,
@@ -97,7 +96,7 @@ function makeScenario(seed: number): Scenario {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr24-compact-"));
   const sqlitePath = path.join(dir, "log.sqlite");
   const stores: Scenario["stores"] = [
-    { name: "memory", store: new MemoryShapeLogStore() },
+    { name: "memory", store: new SqliteShapeLogStore(":memory:") },
     { name: "sqlite", store: new SqliteShapeLogStore(sqlitePath) },
   ];
   for (const { store } of stores) {

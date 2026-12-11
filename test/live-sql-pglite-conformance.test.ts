@@ -28,7 +28,7 @@ import {
   isChangeMessage,
   LiveQueryInstance,
   LiveQueryManager,
-  MemoryShapeLogStore,
+  SqliteShapeLogStore,
   MessageParser,
   type CommittedTransaction,
   type RelationColumn,
@@ -52,7 +52,7 @@ interface TrackedSubscription {
 
 class PgliteIvmOracleHarness {
   public readonly db: PGlite;
-  public readonly store: MemoryShapeLogStore;
+  public readonly store: SqliteShapeLogStore;
   public readonly manager: LiveQueryManager;
   private readonly relations = new Map<string, RelationInfo>();
   private readonly subs: TrackedSubscription[] = [];
@@ -61,7 +61,7 @@ class PgliteIvmOracleHarness {
 
   private constructor(db: PGlite) {
     this.db = db;
-    this.store = new MemoryShapeLogStore();
+    this.store = new SqliteShapeLogStore(":memory:");
 
     const snapshotProvider: SnapshotProvider = {
       getRelationInfo: async (schema, table) => {

@@ -18,7 +18,6 @@ import { describe, it } from "node:test";
 import {
   createLiveQueryHttpHandler,
   LiveQueryManager,
-  MemoryShapeLogStore,
   PostgresWireClient,
   SnapshotWalBufferOverflowError,
   SqliteShapeLogStore,
@@ -450,7 +449,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
     };
 
     manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
       snapshotBatchSize: BATCH_SIZE,
     });
@@ -500,7 +499,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
     };
 
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: {
         async getRelationInfo(_s, t) {
           return t === "events" ? eventsRel : null;
@@ -887,7 +886,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
     };
 
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
     });
 
@@ -942,7 +941,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       });
 
       const streamingManager = new LiveQueryManager({
-        store: new MemoryShapeLogStore(),
+        store: new SqliteShapeLogStore(":memory:"),
         snapshotBatchSize: 1,
         snapshotProvider: {
           async getRelationInfo(_s, t) {
@@ -1070,7 +1069,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
         });
 
         const faultManager = new LiveQueryManager({
-          store: new MemoryShapeLogStore(),
+          store: new SqliteShapeLogStore(":memory:"),
           snapshotBatchSize: 1,
           snapshotProvider: {
             async getRelationInfo(_s, t) {
@@ -1149,7 +1148,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
           let wakeEntered!: Promise<void>;
 
           const wakeManager = new LiveQueryManager({
-            store: new MemoryShapeLogStore(),
+            store: new SqliteShapeLogStore(":memory:"),
             snapshotBatchSize: 1,
             snapshotProvider: {
               async getRelationInfo(_s, t) {
@@ -1389,7 +1388,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
 
   it("orders arbitrary-precision BigInt extrema beyond the signed int64 range exactly", async () => {
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: {
         async getRelationInfo(_s, t) {
           return t === "readings" ? readingsRel : null;
@@ -1494,7 +1493,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       notifySnapshotStarted = res;
     });
 
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new LiveQueryManager({
       store,
       snapshotBatchSize: 2,
@@ -1780,7 +1779,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       notifyStalledStarted = res;
     });
 
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new LiveQueryManager({
       store,
       snapshotBatchSize: 1,
@@ -2028,7 +2027,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
     };
 
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
       maxConcurrentSnapshots: 2,
       maxSnapshotWalBufferBytes: 1500,
@@ -2170,7 +2169,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
     // Even with tiny 5-row batches (testing cumulative materialized extrema budget) and a 1-row summary output,
     // 250 MIN(...) expressions over 1 KiB values must trip `maxQueryWorkBudget` with HTTP 400 and leave 0 persisted handles!
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
       snapshotBatchSize: 5,
       maxQueryWorkBudget: 50_000,

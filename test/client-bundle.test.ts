@@ -30,7 +30,7 @@ import {
   type MinimalReactRuntime,
 } from "../src/client/index.ts";
 import {
-  MemoryShapeLogStore,
+  SqliteShapeLogStore,
   startElectricServer,
   type CommittedTransaction,
   type RelationInfo,
@@ -287,7 +287,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       },
     };
 
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     let tokenCalls = 0;
     const server = await startElectricServer({
       port: 0,
@@ -400,7 +400,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       },
     };
 
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const server = await startElectricServer({
       port: 0,
       store,
@@ -1095,7 +1095,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       { id: 2, org_id: 10, label: "Beta", cents: "200" },
     ];
     let snapshotCalls = 0;
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const server = await startElectricServer({
       port: 0,
       store,
@@ -1233,7 +1233,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       { id: "2", org_id: "20", label: "Bob-Row", cents: "9223372036854775200" },
     ];
     let queryRequests = 0;
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const server = await startElectricServer({
       port: 0,
       store,
