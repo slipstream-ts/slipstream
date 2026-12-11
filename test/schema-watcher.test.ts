@@ -399,7 +399,7 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
   let admin: PostgresWireClient;
   let server: RunningElectricServer | undefined;
 
-  const start = async () => {
+  const start = async (schemaCheckIntervalMs = CHECK_MS) => {
     server = await startElectricServer({
       port: 0,
       hostname: "127.0.0.1",
@@ -409,7 +409,7 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
       sqlitePath: path.join(dir, "shapes.sqlite"),
       ivmSqlitePath: path.join(dir, "ivm.sqlite"),
       livePollTimeoutMs: 300,
-      schemaCheckIntervalMs: CHECK_MS,
+      schemaCheckIntervalMs,
     });
     return server.url;
   };
@@ -520,6 +520,26 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     const after = await follow(base, shape("quiet"));
     await sleep(CHECK_MS * 5);
     assert.equal(await statusOf(base, after), 200);
+  });
+
+  it("keeps what was built on the new columns when it drops what was built on the old ones", { timeout: 30_000 }, async () => {
+    await q(`CREATE TABLE forms (id int PRIMARY KEY, val text)`);
+    await q(`INSERT INTO forms VALUES (1, 'a'), (2, 'b')`);
+    // Only the startup check runs: both shapes exist when the change is first seen.
+    await server?.stop();
+    let base = await start(600_000);
+    const old = await follow(base, shape("forms"));
+    const oldLive = await follow(base, live(`SELECT id, val FROM "${schema}".forms`));
+    await q(`ALTER TABLE forms ADD COLUMN extra int`);
+    const later = await follow(base, shape("forms", `&where=${encodeURIComponent("id > 0")}`));
+    const laterLive = await follow(base, live(`SELECT id, val, extra FROM "${schema}".forms`));
+    await server!.stop();
+    base = await start();
+    assert.equal(await statusOf(base, old), 409);
+    assert.ok([400, 409].includes(await statusOf(base, oldLive)));
+    await sleep(CHECK_MS * 5);
+    assert.equal(await statusOf(base, later), 200, "the shape made on the new columns was dropped");
+    assert.equal(await statusOf(base, laterLive), 200, "the live query made on the new columns was dropped");
   });
 
   it("drops a stored shape at startup when its table changed while the server was down", async () => {

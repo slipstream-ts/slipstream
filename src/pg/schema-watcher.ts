@@ -566,6 +566,8 @@ export interface LiveQuerySchemaTarget {
   relationsInUse(): Iterable<RelationInfo>;
   invalidateQueriesForRelations(relations: Iterable<{ oid?: number; schema: string; table: string }>): void;
   handleSchemaChange(evt: { previous: RelationInfo; current: RelationInfo }): void;
+  /** Drops only the queries built on these relation objects; `handleSchemaChange` otherwise. */
+  invalidateQueriesBuiltOn?(relations: Iterable<RelationInfo>): void;
   adoptEmptyPartitions?(relation: RelationInfo, added: PartitionRef[]): void;
 }
 
@@ -607,19 +609,26 @@ export async function startSchemaWatcher(options: {
         options.shapes?.invalidateShapesForRelations(gone);
         options.liveQueries.invalidateQueriesForRelations(gone);
       }
+      // Only what was built on the old form: a query made on the same table after the
+      // change holds the new form and stays.
+      const dropBuiltOn = (relations: RelationInfo[]) => {
+        if (options.liveQueries.invalidateQueriesBuiltOn) {
+          options.liveQueries.invalidateQueriesBuiltOn(relations);
+        } else {
+          for (const rel of relations) {
+            options.liveQueries.handleSchemaChange({ previous: rel, current: rel });
+          }
+        }
+      };
       if (changed.length > 0) {
         options.shapes?.invalidateShapesForChangedColumns(changed);
-        for (const rel of changed) {
-          options.liveQueries.handleSchemaChange({ previous: rel, current: rel });
-        }
+        dropBuiltOn(changed);
       }
       if (regrouped.length > 0) {
         options.shapes?.invalidateShapesForChangedPartitions(
           regrouped.map((s) => ({ relation: s.relation, removed: s.removedPartitions ?? [] }))
         );
-        for (const s of regrouped) {
-          options.liveQueries.handleSchemaChange({ previous: s.relation, current: s.relation });
-        }
+        dropBuiltOn(regrouped.map((s) => s.relation));
       }
     },
     onPartitionsAccepted: (relation, added) => {

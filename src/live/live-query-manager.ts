@@ -2381,6 +2381,26 @@ export class LiveQueryManager {
   }
 
   /**
+   * Invalidates the live queries built on one of `relations` (the objects `relationsInUse`
+   * gave out, compared by identity) because the table no longer looks like that
+   * (`SchemaWatcher`). Queries on the same table built after the change hold another
+   * relation, already in its new form, and are kept.
+   */
+  public invalidateQueriesBuiltOn(relations: Iterable<RelationInfo>): void {
+    const stale = new Set(relations);
+    if (stale.size === 0) return;
+    for (const inst of [...this.byHandle.values()]) {
+      if (inst.isInvalidated()) continue;
+      const rel = inst.getTableRelations().find((r) => stale.has(r));
+      if (!rel) continue;
+      this.isolateQueryError(
+        inst,
+        new Error(`Schema changed on referenced table "${rel.schema}.${rel.table}"`)
+      );
+    }
+  }
+
+  /**
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
