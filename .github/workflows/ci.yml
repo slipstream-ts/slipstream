@@ -13,8 +13,6 @@ concurrency:
 env:
   # Live-Postgres suites fail instead of skipping when Postgres is unreachable.
   ELECTRIC_TEST_REQUIRE_PG: "1"
-  # The CI database is disposable, so the ALTER SYSTEM tests run too (no skipped tests).
-  ELECTRIC_TEST_ALTER_SYSTEM: "1"
 
 jobs:
   test:
@@ -68,12 +66,7 @@ jobs:
         run: |
           set -o pipefail
           npm test 2>&1 | tee node-test.log
-          # A skipped test is a test that did not run. Fail rather than pass quietly.
-          if ! grep -qE '^ℹ skipped 0$' node-test.log; then
-            echo "::error::Node test run skipped tests. Remove the skip or make it run in CI:"
-            grep -E '# SKIP' node-test.log || true
-            exit 1
-          fi
+          scripts/check-skips.sh node node-test.log
 
       - name: Run Bun test suite (with live Postgres 17)
         env:
@@ -81,11 +74,18 @@ jobs:
         run: |
           set -o pipefail
           npm run test:bun 2>&1 | tee bun-test.log
-          skipped=$(grep -E '^ *[0-9]+ skip$' bun-test.log | awk '{print $1}' | tail -1)
-          if [ -n "$skipped" ] && [ "$skipped" != "0" ]; then
-            echo "::error::Bun test run skipped $skipped test(s). Remove the skip or make it run in CI."
-            exit 1
-          fi
+          scripts/check-skips.sh bun bun-test.log node-test.log
+
+      # Tests that change server-wide Postgres settings (ALTER SYSTEM) run alone, after the
+      # concurrent suites, so they cannot invalidate another suite's replication slot.
+      - name: Run ALTER SYSTEM tests alone (live Postgres 17)
+        env:
+          DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
+          ELECTRIC_TEST_ALTER_SYSTEM: "1"
+        run: |
+          set -o pipefail
+          node --test --test-concurrency=1 test/replication-slot-loss.test.ts 2>&1 | tee alter-system-test.log
+          grep -qE '^ℹ skipped 0$' alter-system-test.log
 
       - name: Stop PostgreSQL 17
         if: always()

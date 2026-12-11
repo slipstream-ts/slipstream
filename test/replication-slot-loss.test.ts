@@ -222,7 +222,12 @@ describe("replication slot that can't resume stored shapes", { skip: !pgAvailabl
 
   it(
     "drops shapes when max_slot_wal_keep_size invalidated the slot",
-    { skip: process.env.ELECTRIC_TEST_ALTER_SYSTEM !== "1" },
+    {
+      skip:
+        process.env.ELECTRIC_TEST_ALTER_SYSTEM !== "1"
+          ? "needs ELECTRIC_TEST_ALTER_SYSTEM=1 (changes server-wide settings, so CI runs it alone)"
+          : false,
+    },
     async () => {
       const prev = (await admin.query(`SHOW max_slot_wal_keep_size`))[0]!.rows[0]!
         .max_slot_wal_keep_size!;
