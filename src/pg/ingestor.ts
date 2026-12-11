@@ -388,6 +388,7 @@ export class PgOutputTransactionAssembler {
         const committed: CommittedTransaction = {
           xid: tx?.xid ?? 0,
           lsn: msg.endLsn > 0n ? msg.endLsn : msg.commitLsn,
+          commitRecordLsn: msg.commitLsn,
           commitTimestampUs: msg.commitTimestampUs,
           changes: tx?.changes ?? [],
         };

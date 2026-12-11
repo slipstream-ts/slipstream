@@ -15,6 +15,16 @@ import {
   parseCorsOrigins,
 } from "./headers.ts";
 import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken } from "./sync-protocol.ts";
+import {
+  checkDatabaseHistory,
+  HistoryDivergedError,
+  identifySystem,
+  planReplayCheck,
+  readTimelineSwitchPoint,
+  ReplayRelationGuard,
+  type ReplayVerifier,
+} from "../pg/database-history.ts";
+import type { SchemaChangeEvent } from "../pg/ingestor.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
@@ -2087,6 +2097,9 @@ async function runReplicationWithReconnect(opts: {
   onDisconnected: () => void;
 }): Promise<void> {
   let backoffMs = 200;
+  // Set when the stream showed that the database has another history than the store;
+  // the next connect drops everything and starts from a fresh slot.
+  let divergedReason: string | null = null;
 
   while (!opts.signal.aborted) {
     const client = PostgresWireClient.fromUrl(
@@ -2096,36 +2109,77 @@ async function runReplicationWithReconnect(opts: {
     );
     try {
       await client.connect();
-      await ensureSlotCanResume(client, opts);
-      const resumeLsn = opts.store.getLastAppliedLsn();
+      const plan = await ensureSlotCanResume(client, opts, divergedReason);
+      const verifier = plan.verifier;
+      // Relation messages of a replayed commit describe the table as it was then.
+      const relationGuard = verifier && !verifier.isVerified
+        ? new ReplayRelationGuard(() => !verifier.isVerified)
+        : null;
+      const applySchemaChange = (evt: SchemaChangeEvent) => {
+        opts.liveQueryManager.handleSchemaChange(evt);
+      };
       await client.startLogicalReplication({
         slotName: opts.slotName,
         publicationName: opts.publicationName,
-        startLsn: resumeLsn,
+        startLsn: plan.startLsn,
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
         seedRelations: opts.liveQueryManager.getKnownRelations(),
         onAssemblerReady: (assembler) => {
+          // The slot is ours now (START_REPLICATION succeeded), so the stored shapes
+          // and the publication can be changed without starving another instance.
+          if (plan.reset) {
+            plan.reset();
+            divergedReason = null;
+          }
           opts.liveQueryManager.attachAssembler(assembler);
           // Mark `/v1/health` active and `initialSlotReady` ONLY after `START_REPLICATION`
           // receives `CopyBothResponse ('W')`, never before a `55006 slot is active` rejection!
           backoffMs = 200;
           opts.onConnected();
         },
-        onRelation: (rel) => opts.liveQueryManager.handleObservedRelation(rel),
-        onTransaction: (tx) => opts.liveQueryManager.applyTransaction(tx),
-        onSchemaChange: (evt) => opts.liveQueryManager.handleSchemaChange(evt),
+        onRelation: async (rel) => {
+          if (relationGuard) {
+            const { observe, schemaChange } = relationGuard.onRelation(rel);
+            if (schemaChange) applySchemaChange(schemaChange);
+            if (!observe) return;
+          }
+          await opts.liveQueryManager.handleObservedRelation(rel);
+        },
+        onTransaction: async (tx) => {
+          if (verifier && verifier.onCommit(tx) === "skip") return;
+          opts.liveQueryManager.applyTransaction(tx);
+        },
+        onStreamPosition: verifier
+          ? (walEnd) => verifier.onStreamPosition(walEnd)
+          : undefined,
+        onSchemaChange: (evt) => {
+          const report = relationGuard ? relationGuard.onSchemaChange(evt) : evt;
+          if (report) applySchemaChange(report);
+        },
         // While the synced tables are idle, store the position the stream has caught
-        // up to, so it can be confirmed and Postgres can remove the WAL behind it. The
-        // stored position must never be behind the slot's confirmed one, or a restart
-        // takes the slot for a recreated one and drops every shape.
+        // up to, so it can be confirmed and Postgres can remove the WAL behind it.
+        // Never advance past the stored position while replay verification is still pending.
         onIdlePosition: (lsn) => {
+          if (verifier && !verifier.isVerified) return;
           opts.store.setLastAppliedLsn(lsn);
         },
       });
     } catch (err) {
       opts.onDisconnected();
       if (opts.signal.aborted) break;
+      if (err instanceof HistoryDivergedError) {
+        // Nothing of the other history was applied. Reconnect at once and start over.
+        divergedReason = err.message;
+        console.error(
+          JSON.stringify({
+            level: "warn",
+            msg: "replication stream is not the history the server applied; resetting",
+            error: err.message,
+          })
+        );
+        continue;
+      }
       // During a rolling deploy the previous instance may still hold the replication
       // slot ("replication slot ... is active", SQLSTATE 55006). It releases the slot
       // as soon as it stops, so retry at a short fixed interval to take over quickly.
@@ -2159,11 +2213,32 @@ function envNumber(name: string): number | undefined {
   return n;
 }
 
+/** Where to start streaming, and what to do once the slot is ours. */
+interface ResumePlan {
+  startLsn: bigint;
+  verifier: ReplayVerifier | null;
+  /**
+   * Drops every shape and live query and moves the saved position to `startLsn`.
+   * Run only once START_REPLICATION has succeeded, i.e. while this instance holds the
+   * slot: dropping shapes changes the publication, and while another instance of the
+   * same deployment streams from the slot, that publication is the one it reads (#147).
+   */
+  reset: (() => void) | null;
+}
+
 /**
- * Makes sure the slot still holds every change after the store's last applied LSN.
- * If it doesn't (lost, dropped or recreated slot), every shape is dropped so clients
- * refetch, and replication continues from a fresh slot instead of going silently
- * stale or retrying a dead slot forever.
+ * Makes sure the database still has the history the store was built from and the slot
+ * still holds every change after the store's last applied LSN. If not (restored or
+ * replaced database, lost, dropped or recreated slot), every shape and live query is
+ * dropped so clients refetch, and replication continues from a fresh slot instead of
+ * going silently stale or retrying a dead slot forever. Returns where to start
+ * streaming, a verifier when the stream must first resend the last applied commit
+ * (see `database-history.ts`), and the reset to run once the slot is held.
+ *
+ * Nothing here changes the publication or the stored shapes: an instance that does
+ * not hold the slot must leave both alone. Recreating a slot that another instance is
+ * streaming from fails ("replication slot ... is active"), so a waiting instance only
+ * retries.
  */
 async function ensureSlotCanResume(
   client: PostgresWireClient,
@@ -2172,30 +2247,89 @@ async function ensureSlotCanResume(
     createSlotIfMissing: boolean;
     store: ShapeLogStore;
     liveQueryManager: LiveQueryManager;
-  }
-): Promise<void> {
+  },
+  divergedReason: string | null
+): Promise<ResumePlan> {
   const storedLsn = opts.store.getLastAppliedLsn();
+  const identity = await identifySystem(client);
+  const rememberIdentity = () => {
+    if (identity) {
+      opts.store.setDatabaseIdentity?.({
+        systemId: identity.systemId,
+        timeline: identity.timeline,
+      });
+    }
+  };
+  const resetAt = (
+    startLsn: bigint,
+    log: (dropped: number) => void
+  ): ResumePlan => ({
+    startLsn,
+    verifier: null,
+    reset: () => {
+      const dropped = opts.liveQueryManager.resetAllQueries(startLsn);
+      // The new start can be below the old position (a slot recreated after the
+      // database was restored), so the position is set, not only moved forward.
+      rewindStoredLsn(opts.store, startLsn);
+      rememberIdentity();
+      log(dropped);
+    },
+  });
+  // Fix the new stream position first, then reset (once the slot is held). Snapshots
+  // that start after the reset are taken after the new slot exists; ones already in
+  // flight are retaken.
+  const resetFromFreshSlot = async (reason: string): Promise<ResumePlan> =>
+    resetAt(await recreateReplicationSlot(client, opts.slotName), (dropped) =>
+      logHistoryReset(reason, dropped)
+    );
+
+  if (divergedReason !== null) {
+    return resetFromFreshSlot(divergedReason);
+  }
+  if (identity) {
+    const history = await checkDatabaseHistory({
+      current: identity,
+      stored: opts.store.getDatabaseIdentity?.() ?? null,
+      storedLsn,
+      readSwitchPoint: (fromTimeline) =>
+        readTimelineSwitchPoint(client, identity.timeline, fromTimeline),
+    });
+    if (history.kind === "changed") {
+      return resetFromFreshSlot(history.reason);
+    }
+  }
+
   const check = await checkReplicationSlot(client, opts.slotName, storedLsn);
   const hasShapes = opts.store.listHandles().length > 0;
 
   if (check.kind === "ok") {
-    if (storedLsn > 0n) return;
+    if (storedLsn > 0n) {
+      rememberIdentity();
+      return {
+        ...planReplayCheck({
+          storedLsn,
+          lastCommit: opts.store.getLastAppliedCommit?.() ?? null,
+          slotConfirmedLsn: check.confirmedFlushLsn,
+        }),
+        reset: null,
+      };
+    }
     // Nothing applied yet, so record where the slot starts. Later checks compare
     // against it and can spot a slot that was recreated while we were down.
     const baseline = check.confirmedFlushLsn ?? 0n;
     if (!hasShapes) {
       if (baseline > 0n) opts.store.setLastAppliedLsn(baseline);
-      return;
+      rememberIdentity();
+      return { startLsn: opts.store.getLastAppliedLsn(), verifier: null, reset: null };
     }
     // Shapes were stored before any position was recorded (snapshots only, or a
     // store from an older version). Continuity can't be proven, so start over.
-    const dropped = opts.liveQueryManager.resetAllQueries(baseline);
-    opts.store.setLastAppliedLsn(baseline);
-    logSlotReset(
-      `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
-      dropped
+    return resetAt(baseline, (dropped) =>
+      logSlotReset(
+        `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
+        dropped
+      )
     );
-    return;
   }
 
   if (check.kind === "missing" && !opts.createSlotIfMissing) {
@@ -2204,21 +2338,38 @@ async function ensureSlotCanResume(
   // A missing slot with no stored shapes is a normal first start. Create the slot
   // here so its starting point is recorded before any snapshot is persisted.
   if (check.kind === "missing" && !hasShapes && storedLsn === 0n) {
-    opts.store.setLastAppliedLsn(
-      await recreateReplicationSlot(client, opts.slotName)
-    );
-    return;
+    const start = await recreateReplicationSlot(client, opts.slotName);
+    opts.store.setLastAppliedLsn(start);
+    rememberIdentity();
+    return { startLsn: start, verifier: null, reset: null };
   }
 
-  // Fix the new stream position first, then reset. Snapshots that start after the
-  // reset are taken after the new slot exists; ones already in flight are retaken.
   const consistentPoint =
     check.kind === "gap"
       ? check.confirmedFlushLsn
       : await recreateReplicationSlot(client, opts.slotName);
-  const dropped = opts.liveQueryManager.resetAllQueries(consistentPoint);
-  opts.store.setLastAppliedLsn(consistentPoint);
-  logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
+  return resetAt(consistentPoint, (dropped) =>
+    logSlotReset(describeSlotCheck(check, opts.slotName), dropped)
+  );
+}
+
+function rewindStoredLsn(store: ShapeLogStore, lsn: bigint): void {
+  if (store.rewindLastAppliedLsn) {
+    store.rewindLastAppliedLsn(lsn);
+  } else {
+    store.setLastAppliedLsn(lsn);
+  }
+}
+
+function logHistoryReset(reason: string, droppedShapes: number): void {
+  console.error(
+    JSON.stringify({
+      level: "warn",
+      msg: "database no longer has the history the server applied (restored, rolled back or replaced); dropped shapes and live queries so clients refetch",
+      reason,
+      droppedShapes,
+    })
+  );
 }
 
 function logSlotReset(reason: string, droppedShapes: number): void {

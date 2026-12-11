@@ -74,6 +74,28 @@ while clients refetch, and fix whatever let the slot fall behind (a long outage,
 If you start the server from code with `createSlotIfMissing: false`, a missing slot is an error and
 electric-ts keeps retrying until you create it. The CLI always creates the slot.
 
+### Restoring the database, failover, point-in-time recovery
+
+electric-ts also notices when the database no longer has the history it applied, whether it was
+running at the time or was started afterwards:
+
+- the database was restored from a backup or a volume snapshot (its log ends before the position
+  electric-ts reached, or the last commit electric-ts applied is not in it any more, also when
+  the restored database has already written past the old position),
+- point-in-time recovery or a promoted replica moved it to a new timeline that left the old one
+  before that position (a replica that had every commit keeps the stored shapes),
+- `DATABASE_URL` now points at another Postgres cluster.
+
+It then does the same as for a lost slot: drops every shape and live query, starts from a fresh
+slot, and clients refetch. The log shows `database no longer has the history the server applied
+(restored, rolled back or replaced); dropped shapes and live queries so clients refetch` with the
+reason. A plain Postgres crash and restart is not a restore: electric-ts checks that Postgres
+resends its last commit unchanged and carries on without a refetch.
+
+You don't need to delete `shapes.sqlite` after a restore. If you restore to a different cluster
+on purpose and want a clean start anyway, stopping the server and deleting the storage directory
+still works.
+
 ### Removing a deployment
 
 When you retire an instance, drop its slot and publication so they stop pinning WAL:

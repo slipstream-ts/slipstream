@@ -814,6 +814,11 @@ export class PostgresWireClient {
     onIdlePosition?: (lsn: bigint) => void | Promise<void>;
     /** Least time between two `onIdlePosition` saves. Default 1000 ms. */
     idlePositionIntervalMs?: number;
+    /**
+     * Called with a keepalive's WAL position when no transaction is open: Postgres has
+     * read and sent everything before it. Throwing ends the stream with that error.
+     */
+    onStreamPosition?: (walEnd: bigint) => void | Promise<void>;
   }): Promise<void> {
     await this.applyDisplaySettings();
 
@@ -1039,6 +1044,9 @@ export class PostgresWireClient {
             const replyRequested = frame.payload[17] === 1;
             if (walEnd > lastReceivedLsn) {
               lastReceivedLsn = walEnd;
+            }
+            if (options.onStreamPosition && !assembler.hasOpenTransaction()) {
+              await options.onStreamPosition(walEnd);
             }
             // Frames are handled one at a time, so every transaction sent before this
             // keepalive has been applied by now. With none open, the keepalive's

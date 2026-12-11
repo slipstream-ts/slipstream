@@ -310,7 +310,14 @@ export type WalChange =
  */
 export interface CommittedTransaction {
   xid: number;
+  /** End of the commit record (pgoutput `end_lsn`): the position saved once it is applied. */
   lsn: bigint;
+  /**
+   * Start of the commit record (pgoutput `commit_lsn`). Asking Postgres to stream from
+   * here makes it send this commit again, which is how a restart checks that the
+   * database still has the history the server applied (see `database-history.ts`).
+   */
+  commitRecordLsn?: bigint;
   commitTimestampUs: bigint;
   changes: WalChange[];
 }
