@@ -97,11 +97,16 @@ export function* yieldRawJsonArraySlices(
   }
 }
 
+type SendEvents = (
+  write: (frame: string) => Promise<boolean>,
+  signal: AbortSignal
+) => Promise<void>;
+
 export type SyncResponseBody =
   | { kind: "empty" }
   | { kind: "text"; text: string }
   | { kind: "raw-json-array"; rawItems: string[]; trailingJson: string | null }
-  | { kind: "sse"; stream: ReadableStream<Uint8Array> }
+  | { kind: "sse"; signal: AbortSignal; send: SendEvents }
   | { kind: "web-response"; response: Response };
 
 export interface SyncResponsePlan {
@@ -456,7 +461,41 @@ export function syncPlanToWebResponse(plan: SyncResponsePlan): Response {
     return new Response(body.text, { status: plan.status, headers: plan.headers });
   }
   if (body.kind === "sse") {
-    return new Response(body.stream, { status: plan.status, headers: plan.headers });
+    // Only Web consumers need a queue and a cancellation signal separate
+    // from the request. Native shape responses write straight to the socket.
+    const abort = new AbortController();
+    let resume: (() => void) | undefined;
+    let cancelled = false;
+    const cancel = () => {
+      abort.abort();
+      resume?.();
+    };
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (body.signal.aborted) cancel();
+        else body.signal.addEventListener("abort", cancel, { once: true });
+        void body.send(async (frame) => {
+          if (abort.signal.aborted) return false;
+          controller.enqueue(textEncoder.encode(frame));
+          while (!abort.signal.aborted && (controller.desiredSize ?? 1) <= 0) {
+            await new Promise<void>((resolve) => { resume = resolve; });
+          }
+          return !abort.signal.aborted;
+        }, abort.signal).finally(() => {
+          body.signal.removeEventListener("abort", cancel);
+          if (!cancelled) controller.close();
+        });
+      },
+      pull() {
+        resume?.();
+        resume = undefined;
+      },
+      cancel() {
+        cancelled = true;
+        cancel();
+      },
+    }, { highWaterMark: 4 });
+    return new Response(stream, { status: plan.status, headers: plan.headers });
   }
   const { rawItems, trailingJson } = body;
   if (rawJsonArrayExceedsChars(rawItems, trailingJson)) {
@@ -699,37 +738,6 @@ export function serveLiveSsePlan(opts: {
     accelBufferingNo = false,
   } = opts;
 
-  let cursorOffset = afterOffset;
-  let closed = false;
-  let streamHeld = false;
-  const acquireStreamHold = () => {
-    if (!streamHeld) {
-      streamHeld = true;
-      activeLiveSseClients++;
-      source.beginActiveStream?.();
-    }
-  };
-  const releaseStreamHold = () => {
-    if (streamHeld) {
-      streamHeld = false;
-      activeLiveSseClients = Math.max(0, activeLiveSseClients - 1);
-      source.endActiveStream?.();
-    }
-  };
-
-  let pullResolve: (() => void) | null = null;
-  const wakePull = () => {
-    const r = pullResolve;
-    pullResolve = null;
-    r?.();
-  };
-  const abortController = new AbortController();
-  const onReqAbort = () => {
-    closed = true;
-    abortController.abort();
-    wakePull();
-  };
-
   const computeSseUpToDateLsn = (offsetStr: string): string => {
     const rawGlobalStr = source.getGlobalLastSeenLsnString();
     if (!bumpOpOffsetLsn) return rawGlobalStr;
@@ -745,195 +753,87 @@ export function serveLiveSsePlan(opts: {
     return effective.toString(10);
   };
 
-  const stream = new ReadableStream<Uint8Array>(
-    {
-      start(controller) {
-        acquireStreamHold();
-        if (signal.aborted) {
-          onReqAbort();
-        } else {
-          signal.addEventListener("abort", onReqAbort, { once: true });
+  const send: SendEvents = async (write, connection) => {
+    const deadline = Date.now() + sseTimeoutMs;
+    const readStep = Math.max(1, Math.min(limit, 1024));
+    let cursorOffset = afterOffset;
+    const mustRefetch = () => write('data: {"headers":{"control":"must-refetch"}}\n\n');
+    const upToDate = () => {
+      const msg: ShapeLogMessage = {
+        headers: {
+          control: "up-to-date",
+          global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
+        },
+        ...(includeOffsetInUpToDate ? { offset: cursorOffset as ShapeLogOffset } : {}),
+      };
+      return write(`data: ${JSON.stringify(msg)}\n\n`);
+    };
+
+    // The transport waits for socket drain or Web consumer demand before
+    // acknowledging a frame. Never fetch another chunk while a write stalls.
+    const flushPending = async (final: boolean): Promise<boolean> => {
+      while (!connection.aborted) {
+        if (source.isInvalidated || source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
+          await mustRefetch();
+          return false;
         }
+        source.touch?.();
+        const batch = source.readChunkRaw(cursorOffset, readStep);
+        if (!batch) {
+          await mustRefetch();
+          return false;
+        }
+        if (!batch.rawJsonItems.length) return final ? upToDate() : true;
+        cursorOffset = batch.nextOffset;
+        for (let i = 0; i < batch.rawJsonItems.length; i += 256) {
+          const items = batch.rawJsonItems.slice(i, i + 256);
+          if (connection.aborted || !(await write(`data: ${items.join("\n\ndata: ")}\n\n`))) return false;
+        }
+        if (connection.aborted) return false;
+        if (!batch.hasMore) return upToDate();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      return false;
+    };
 
-        const deadline = Date.now() + sseTimeoutMs;
-        let sentUpToDate = false;
-        let sentMustRefetch = false;
-
-        const emitMustRefetch = () => {
-          if (closed || sentMustRefetch) return;
-          sentMustRefetch = true;
-          controller.enqueue(
-            textEncoder.encode(`data: {"headers":{"control":"must-refetch"}}\n\n`)
-          );
-          closed = true;
-        };
-
-        const waitForConsumerDemand = async () => {
-          while (
-            !closed &&
-            !signal.aborted &&
-            controller.desiredSize !== null &&
-            controller.desiredSize <= 0
-          ) {
-            await new Promise<void>((resolve) => {
-              pullResolve = resolve;
-            });
-          }
-        };
-
-        const emitUpToDate = () => {
-          sentUpToDate = true;
-          const msg: ShapeLogMessage = includeOffsetInUpToDate
-            ? {
-                headers: {
-                  control: "up-to-date",
-                  global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
-                },
-                offset: cursorOffset as ShapeLogOffset,
-              }
-            : {
-                headers: {
-                  control: "up-to-date",
-                  global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
-                },
-              };
-          controller.enqueue(textEncoder.encode(`data: ${JSON.stringify(msg)}\n\n`));
-        };
-
-        const emitItems = async (rawItems: string[], withUpToDate: boolean) => {
-          const BATCH = 256;
-          for (let i = 0; i < rawItems.length && !closed; i += BATCH) {
-            const slice = rawItems.slice(i, i + BATCH);
-            controller.enqueue(
-              textEncoder.encode(`data: ${slice.join("\n\ndata: ")}\n\n`)
-            );
-            if ((controller.desiredSize ?? 1) <= 0) {
-              await waitForConsumerDemand();
-            }
-          }
-          if (withUpToDate && !closed) {
-            emitUpToDate();
-          }
-        };
-
-        const flushPending = async (): Promise<boolean> => {
-          const readStep = Math.max(1, Math.min(limit, 1024));
-          while (!closed) {
-            if (
-              source.isInvalidated ||
-              source.isOffsetBelowPurgedWatermark?.(cursorOffset)
-            ) {
-              emitMustRefetch();
-              return false;
-            }
-            source.touch?.();
-            const batch = source.readChunkRaw(cursorOffset, readStep);
-            if (!batch) {
-              emitMustRefetch();
-              return false;
-            }
-            if (batch.rawJsonItems.length === 0) {
-              return true;
-            }
-            cursorOffset = batch.nextOffset;
-            await emitItems(batch.rawJsonItems, !batch.hasMore);
-            if (!batch.hasMore || closed) return true;
-            if ((controller.desiredSize ?? 1) <= 0) {
-              await waitForConsumerDemand();
-            } else {
-              await new Promise<void>((r) => setImmediate(r));
-            }
-          }
-          return true;
-        };
-
-        void (async () => {
-          try {
-            if (!(await flushPending())) return;
-
-            while (!closed && !abortController.signal.aborted) {
-              const remainingMs = deadline - Date.now();
-              if (remainingMs <= 0 || isDraining()) {
-                sentUpToDate = false;
-                const finalOk = await flushPending();
-                if (finalOk && !closed && !sentUpToDate) {
-                  emitUpToDate();
-                }
-                break;
-              }
-
-              const waitMs = Math.min(heartbeatIntervalMs, remainingMs);
-              const waitRes = await source.waitForChanges(
-                cursorOffset,
-                waitMs,
-                abortController.signal
-              );
-              if (closed || abortController.signal.aborted) break;
-
-              if (
-                waitRes === "invalidated" ||
-                source.isInvalidated ||
-                source.isOffsetBelowPurgedWatermark?.(cursorOffset)
-              ) {
-                void source.recreateOnInvalidation?.().catch(() => {});
-                emitMustRefetch();
-                break;
-              }
-
-              if (waitRes === "timeout") {
-                if (isDraining() || Date.now() >= deadline) continue;
-                // Protocol invariant: send `: keep-alive` ONLY on idle heartbeat intervals!
-                controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
-                if ((controller.desiredSize ?? 1) <= 0) {
-                  await waitForConsumerDemand();
-                }
-                continue;
-              }
-
-              const held = source.holdForBacklog?.();
-              if (held) {
-                await held;
-                if (closed || abortController.signal.aborted) break;
-                if (
-                  source.isInvalidated ||
-                  source.isOffsetBelowPurgedWatermark?.(cursorOffset)
-                ) {
-                  void source.recreateOnInvalidation?.().catch(() => {});
-                  emitMustRefetch();
-                  break;
-                }
-              }
-
-              if (!(await flushPending())) break;
-            }
-          } catch {
-            // Client disconnected
-          } finally {
-            closed = true;
-            releaseStreamHold();
-            wakePull();
-            signal.removeEventListener("abort", onReqAbort);
-            try {
-              controller.close();
-            } catch {
-              // Already closed
-            }
-          }
-        })();
-      },
-      pull() {
-        wakePull();
-      },
-      cancel() {
-        closed = true;
-        releaseStreamHold();
-        abortController.abort();
-        wakePull();
-        signal.removeEventListener("abort", onReqAbort);
-      },
-    },
-    { highWaterMark: 4 }
-  );
+    activeLiveSseClients++;
+    source.beginActiveStream?.();
+    try {
+      if (!(await flushPending(false))) return;
+      while (!connection.aborted) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0 || isDraining()) {
+          await flushPending(true);
+          return;
+        }
+        const result = await source.waitForChanges(
+          cursorOffset,
+          Math.min(heartbeatIntervalMs, remaining),
+          connection
+        );
+        if (connection.aborted || result === "aborted") return;
+        if (result === "changes") {
+          const held = source.holdForBacklog?.();
+          if (held) await held;
+          if (connection.aborted) return;
+        }
+        if (result === "invalidated" || source.isInvalidated ||
+            source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
+          void source.recreateOnInvalidation?.().catch(() => {});
+          await mustRefetch();
+          return;
+        }
+        if (result === "timeout") {
+          if (!isDraining() && Date.now() < deadline && !(await write(": keep-alive\n\n"))) return;
+        } else if (!(await flushPending(false))) return;
+      }
+    } catch {
+      // Client disconnected.
+    } finally {
+      activeLiveSseClients--;
+      source.endActiveStream?.();
+    }
+  };
 
   const headers = buildShapeResponseHeadersRecord({
     handle: source.handle,
@@ -951,7 +851,7 @@ export function serveLiveSsePlan(opts: {
     headers["x-accel-buffering"] = "no";
   }
 
-  return { status: 200, headers, body: { kind: "sse", stream } };
+  return { status: 200, headers, body: { kind: "sse", signal, send } };
 }
 
 export function serveNonLiveChunkPlan(opts: {
