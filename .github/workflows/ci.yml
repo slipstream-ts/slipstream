@@ -52,6 +52,11 @@ jobs:
           docker exec electric-pg psql -U postgres -d electric -c \
             "CREATE ROLE unprivileged WITH LOGIN PASSWORD 'password'; GRANT CONNECT ON DATABASE electric TO unprivileged;"
 
+      - name: Verify dashboard bundle is up to date
+        run: |
+          npm run build:dashboard
+          git diff --exit-code src/http/dashboard-assets.generated.ts
+
       - name: Typecheck
         run: npm run typecheck
 

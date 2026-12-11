@@ -54,6 +54,10 @@ import {
   createLiveQueryShapeBackend,
   type LiveQueryShapeFacade,
 } from "../live/shape-adapter.ts";
+import {
+  createDashboard,
+  type ElectricDashboard,
+} from "./dashboard.ts";
 
 export interface ElectricTlsConfig {
   cert: string | Buffer;
@@ -107,6 +111,11 @@ export interface ElectricServerConfig {
   onShapeError?: (handle: string, error: Error) => void;
   onQueryError?: (handle: string, error: Error) => void;
   secret?: string;
+  /**
+   * Built-in observability status dashboard at `/dashboard` (or custom `{ path }`).
+   * Defaults to enabled when `secret` is configured, and disabled otherwise unless explicitly `true`.
+   */
+  dashboard?: boolean | { path?: string };
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
   chunkBytesThreshold?: number;
@@ -444,9 +453,35 @@ export async function startElectricServer(
 
   let inFlightHandlerCalls = 0;
   let onHandlerCallDone: (() => void) | null = null;
+  let getOpenConnections: (() => number) | undefined;
+  const dashboardEnabled =
+    config.dashboard !== undefined
+      ? Boolean(config.dashboard)
+      : Boolean(config.secret);
+  const dashboard: ElectricDashboard | null = dashboardEnabled
+    ? createDashboard({
+        liveQueryManager,
+        store,
+        secret: config.secret,
+        basePath:
+          typeof config.dashboard === "object" ? config.dashboard.path : undefined,
+        sqlitePath: config.store ? config.sqlitePath : (config.sqlitePath ?? ":memory:"),
+        databaseUrl: config.databaseUrl,
+        pgStreamFactory: config.pgStreamFactory,
+        slotName: config.slotName ?? "electric_ts_slot",
+        publicationName,
+        isReplicationConnected: () => replicationConnected,
+        getOpenConnections: () => (getOpenConnections ? getOpenConnections() : 0),
+      })
+    : null;
+
   const handler = async (request: Request): Promise<Response> => {
     inFlightHandlerCalls++;
     try {
+      if (dashboard) {
+        const dashResponse = await dashboard.handle(request);
+        if (dashResponse) return dashResponse;
+      }
       const pathname = new URL(request.url).pathname;
       if (pathname === "/v1/query") {
         return await liveQueryHandler(request);
@@ -512,6 +547,7 @@ export async function startElectricServer(
           }
           await publicationManager?.close().catch(() => {});
           await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+          dashboard?.close();
           liveQueryManager.close();
           store.close?.();
         })();
@@ -540,6 +576,7 @@ export async function startElectricServer(
 
   const activeSockets = new Set<net.Socket>();
   const activeH2Sessions = new Set<http2.ServerHttp2Session>();
+  getOpenConnections = () => activeSockets.size + activeH2Sessions.size;
   const inFlight = new Set<InFlightEntry>();
   let servedAnyRequest = false;
   let draining = false;
@@ -658,6 +695,10 @@ export async function startElectricServer(
           headers
         );
         res.end(body);
+        return;
+      }
+
+      if (dashboard && (await dashboard.handleNode(req, rawRes))) {
         return;
       }
 
@@ -1206,6 +1247,7 @@ export async function startElectricServer(
         // 6. Release Postgres connections, then checkpoint and close SQLite.
         await publicationManager?.close().catch(() => {});
         await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+        dashboard?.close();
         liveQueryManager.close();
         store.close?.();
       })();
