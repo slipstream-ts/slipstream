@@ -330,6 +330,7 @@ export interface ShapeBackend {
   getActiveShapeByDefinition(def: ShapeDefinition): ShapeHandleView | undefined;
   getOrCreateShape(def: ShapeDefinition): Promise<ShapeHandleView>;
   ensureShapeAwake?(shape: ShapeHandleView): Promise<void>;
+  holdForBacklog?(): Promise<void> | null;
   querySubsetSnapshot(
     shape: ShapeHandleView,
     rawSubset: SubsetParams
@@ -469,6 +470,9 @@ export function createLiveQueryShapeBackend(
       if (inst && !inst.isInvalidated()) {
         await liveQueryManager.wakeIfHibernated(inst);
       }
+    },
+    holdForBacklog() {
+      return liveQueryManager.holdForBacklog();
     },
     async querySubsetSnapshot(shape, rawSubset) {
       const inst = liveQueryManager.getByHandle(shape.handle);

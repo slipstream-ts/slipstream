@@ -1287,6 +1287,7 @@ export function createLiveQueryHttpHandler(
       readChunkRaw: (afterOffset, limit) => instance.readChunkRaw(afterOffset, limit),
       waitForChanges: (afterOffset, timeoutMs, signal) =>
         instance.waitForChanges(afterOffset, timeoutMs, signal),
+      holdForBacklog: () => liveQueryManager.holdForBacklog(),
       isOffsetBelowPurgedWatermark: (offset) =>
         instance.isOffsetBelowPurgedWatermark(offset),
       recreateOnInvalidation: async () => {

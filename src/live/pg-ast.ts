@@ -65,6 +65,33 @@ export function isPgParserLoaded(): boolean {
 export function normalizeSqlForQueryKey(sql: string): string {
   const trimmed = sql.trim();
   if (!wasmLoaded || !trimmed) return trimmed;
+  // Every request to a live query (each long-poll, each reconnect) computes its key,
+  // and lexing through WebAssembly costs about a millisecond. The result depends only
+  // on the text, so remember it for the queries clients keep asking for.
+  const cached = normalizedSqlCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  const normalized = scanNormalizedSql(trimmed);
+  if (trimmed.length <= NORMALIZED_SQL_CACHE_MAX_SQL_LENGTH) {
+    if (normalizedSqlCache.size >= NORMALIZED_SQL_CACHE_MAX_ENTRIES) {
+      // Oldest first: a Map iterates in insertion order.
+      const oldest = normalizedSqlCache.keys().next().value;
+      if (oldest !== undefined) normalizedSqlCache.delete(oldest);
+    }
+    normalizedSqlCache.set(trimmed, normalized);
+  }
+  return normalized;
+}
+
+/**
+ * Bounds for `normalizeSqlForQueryKey`'s cache. Clients choose the text, so the cache
+ * must stay small however many distinct queries arrive: 256 texts of up to 4 KiB, with
+ * their token lists, is a few MB at most. Longer texts are lexed every time.
+ */
+const NORMALIZED_SQL_CACHE_MAX_ENTRIES = 256;
+const NORMALIZED_SQL_CACHE_MAX_SQL_LENGTH = 4 * 1024;
+const normalizedSqlCache = new Map<string, string>();
+
+function scanNormalizedSql(trimmed: string): string {
   try {
     const scanned = scanSync(trimmed);
     const tokens = scanned.tokens;
