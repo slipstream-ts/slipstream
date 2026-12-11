@@ -2354,15 +2354,18 @@ async function streamLargeRawJsonArray(
     let completed = true;
     try {
       for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
-        if (isResponseDestroyed(res) || gzip.destroyed) {
-          completed = false;
-          break;
+        for (const piece of splitForSending(sliceStr)) {
+          if (isResponseDestroyed(res) || gzip.destroyed) {
+            completed = false;
+            break;
+          }
+          const ok = await writeBackpressured(gzip, piece);
+          if (!ok) {
+            completed = false;
+            break;
+          }
         }
-        const ok = await writeBackpressured(gzip, sliceStr);
-        if (!ok) {
-          completed = false;
-          break;
-        }
+        if (!completed) break;
       }
       if (!completed) {
         abortResponseStream(res, new Error("Gzip stream aborted"));

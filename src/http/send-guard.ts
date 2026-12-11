@@ -74,25 +74,47 @@ export interface BufferLease {
 }
 
 /**
- * Cuts `text` into pieces of at most `maxChars` for writing one at a time. Each piece
- * is encoded on its own, so a cut never falls between the two halves of a surrogate
- * pair. One row can be many times the slice size, and the send timeout only sees
- * progress between writes.
+ * Cuts `text` into pieces whose UTF-8 encoding is at most `maxBytes` (unless a single
+ * code point exceeds `maxBytes`), for writing one at a time. Each piece is encoded on
+ * its own, so a cut never falls between the two halves of a surrogate pair. One row can
+ * be many times the slice size, and the send timeout only sees progress between writes.
  */
 export function* splitForSending(
   text: string,
-  maxChars: number = SEND_SLICE_BYTES
+  maxBytes: number = SEND_SLICE_BYTES
 ): Generator<string, void, undefined> {
-  if (text.length <= maxChars) {
+  if (text.length * 3 <= maxBytes || Buffer.byteLength(text, "utf8") <= maxBytes) {
     yield text;
     return;
   }
+  const limit = Math.max(4, maxBytes);
   let at = 0;
   while (at < text.length) {
-    let end = Math.min(text.length, at + maxChars);
-    if (end < text.length && end - at > 1) {
-      const last = text.charCodeAt(end - 1);
-      if (last >= 0xd800 && last <= 0xdbff) end--;
+    let end = at;
+    let bytes = 0;
+    while (end < text.length) {
+      const code = text.charCodeAt(end);
+      let charBytes: number;
+      let step = 1;
+      if (code < 0x80) {
+        charBytes = 1;
+      } else if (code < 0x800) {
+        charBytes = 2;
+      } else if (
+        code >= 0xd800 &&
+        code <= 0xdbff &&
+        end + 1 < text.length &&
+        text.charCodeAt(end + 1) >= 0xdc00 &&
+        text.charCodeAt(end + 1) <= 0xdfff
+      ) {
+        charBytes = 4;
+        step = 2;
+      } else {
+        charBytes = 3;
+      }
+      if (bytes + charBytes > limit && end > at) break;
+      bytes += charBytes;
+      end += step;
     }
     yield text.slice(at, end);
     at = end;
