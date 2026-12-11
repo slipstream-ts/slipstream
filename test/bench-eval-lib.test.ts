@@ -7,6 +7,8 @@ import {
   runOpenLoop,
   slopePerMin,
 } from "../bench/eval-lib.ts";
+import { evidenceFailures } from "../bench/capacity.ts";
+import type { LoadReport } from "../bench/load.ts";
 import { runCdnCollapseEval } from "../bench/edge-evals.ts";
 import { startElectricServer } from "../src/http/server.ts";
 import type { RelationInfo } from "../src/types.ts";
@@ -90,6 +92,30 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
     assert.ok(failures.some((f) => f.includes("peak RSS")));
   });
 
+  it("requires sampled SSE connections, active WAL coverage and clean transport for capacity", () => {
+    const load = {
+      config: { clients: 100, durationS: 30 },
+      timeline: Array.from({ length: 29 }, (_, i) => ({
+        t: (i + 1) * 1000, activeSse: 100, slotActive: true, walLagMb: 0,
+      })),
+      results: {
+        anomalies: { networkErrors: 0, httpErrors: {} },
+        notConvergedClients: 0,
+        walLagMb: { growthMbPerMinSecondHalf: 0 },
+      },
+    } as LoadReport;
+    assert.deepEqual(evidenceFailures(load), []);
+    load.timeline[5]!.activeSse--;
+    load.timeline[7]!.slotActive = false;
+    load.results.anomalies.httpErrors[503] = 1;
+    assert.deepEqual(evidenceFailures(load), [
+      "network or HTTP errors", "incomplete WAL sampling", "missing SSE streams",
+    ]);
+    load.timeline = [];
+    load.results.anomalies.httpErrors = {};
+    assert.deepEqual(evidenceFailures(load), ["incomplete WAL sampling"]);
+  });
+
   it("BenchFollower syncs live mutations across h1 long-poll and sse and forwards electric-cursor", async () => {
     const server = await startElectricServer({
       port: 0,
@@ -115,7 +141,7 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
 
     try {
       const deadline = Date.now() + 5000;
-      while (fH1.firstUpToDateAt === 0 || fSse.firstUpToDateAt === 0) {
+      while (fH1.firstUpToDateAt === 0 || !fSse.sseConnected) {
         if (Date.now() > deadline) throw new Error("initial sync timeout");
         await new Promise((r) => setTimeout(r, 20));
       }
@@ -158,6 +184,7 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
       await fH1.stop();
       await fSse.stop();
       await server.stop();
+      assert.equal(fSse.sseConnected, false);
     }
   });
 
