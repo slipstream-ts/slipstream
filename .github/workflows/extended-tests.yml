@@ -5,9 +5,11 @@ name: Extended tests & benchmarks
 # fork PRs are additionally excluded via job-level `if` guards below).
 # The fast suites (typecheck, npm test, bun test) live in ci.yml.
 #
-# - pull_request: quick fuzz + fault suites, and an A/B benchmark of the PR against its base
-#   (posted to the job summary; informational, never blocks).
-# - nightly (schedule): 20x fuzz, 12-round fault injection, full benchmark, 30-minute soak.
+# - pull_request: quick fuzz + fault suites, 512 MiB / 1 vCPU Docker container reliability gate
+#   (restart-sigterm, restart-sigkill, pg-bounce, toast-jsonb, ddl-and-livesql), upstream
+#   @electric-sql/client 699-test suite, and an A/B benchmark of the PR against its base.
+# - nightly (schedule): 20x fuzz, 12-round fault injection, 512 MiB reliability, upstream client,
+#   full benchmark, 30-minute soak.
 # - workflow_dispatch: run any of the above by hand, e.g. a 2-hour soak.
 
 on:
@@ -130,6 +132,188 @@ jobs:
           name: bench-results-${{ github.run_id }}
           path: bench-results/
           if-no-files-found: ignore
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
+
+  reliability-512m:
+    name: 512 MiB Docker reliability
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: jog
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci
+
+      - name: Start Postgres 17 + 512 MiB / 1 vCPU electric-ts container
+        id: containers
+        run: |
+          net="electric-rel-net-${{ github.run_id }}"
+          pg="electric-rel-pg-${{ github.run_id }}"
+          sut="electric-rel-sut-${{ github.run_id }}"
+          data_dir="$(mktemp -d)"
+          chmod 700 "$data_dir"
+
+          docker network create "$net"
+          docker run -d --name "$pg" --network "$net" \
+            -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1:5439:5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+
+          for i in $(seq 1 60); do
+            docker exec "$pg" pg_isready -U postgres -d electric >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          docker build -f deploy/fly.Dockerfile -t "electric-ts-rel:${{ github.run_id }}" .
+
+          docker run -d --name "$sut" --network "$net" \
+            --memory=512m --memory-swap=512m --cpus=1 \
+            -v "$data_dir:/data" \
+            -p 127.0.0.1:3001:3000 \
+            -e "DATABASE_URL=postgresql://postgres:password@${pg}:5432/electric" \
+            -e "ELECTRIC_INSECURE=true" \
+            -e "ELECTRIC_REPLICATION_SLOT=electric_ts_slot_rel" \
+            -e "ELECTRIC_STORAGE_DIR=/data" \
+            "electric-ts-rel:${{ github.run_id }}"
+
+          ok=0
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:3001/v1/health >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::512 MiB electric-ts container failed healthcheck"
+            docker inspect -f 'status={{.State.Status}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' "$sut" || true
+            docker logs "$sut" || true
+            exit 1
+          fi
+
+          {
+            echo "net=$net"
+            echo "pg=$pg"
+            echo "sut=$sut"
+            echo "data_dir=$data_dir"
+          } >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:5439/electric" >> "$GITHUB_ENV"
+
+      - name: Run 512 MiB reliability suite (SIGTERM, SIGKILL, PG bounce, TOAST, DDL + Live SQL)
+        run: |
+          sut="${{ steps.containers.outputs.sut }}"
+          pg="${{ steps.containers.outputs.pg }}"
+          peak_file="/tmp/reliability-peak-mem.txt"
+          echo "0" > "$peak_file"
+
+          # Sample cgroup memory every 1s to capture peak MiB inside the 512 MiB ceiling
+          (
+            while true; do
+              raw="$(docker stats --no-stream --format '{{.MemUsage}}' "$sut" 2>/dev/null | awk '{print $1}' || true)"
+              if [ -n "$raw" ]; then
+                mib="$(node -e '
+                  const s = process.argv[1] || "";
+                  const m = /^([\d.]+)(GiB|MiB|KiB|B|GB|MB|KB)$/i.exec(s);
+                  if (!m) process.exit(0);
+                  const n = Number(m[1]), u = m[2].toLowerCase();
+                  const v = u === "gib" ? n * 1024 : u === "gb" ? n * 953.67 : u === "mib" ? n : u === "mb" ? n * 0.9537 : u === "kib" ? n / 1024 : n / 1048576;
+                  console.log(v.toFixed(1));
+                ' "$raw")"
+                if [ -n "$mib" ]; then
+                  prev="$(cat "$peak_file" 2>/dev/null || echo 0)"
+                  awk -v a="$mib" -v b="$prev" 'BEGIN { print (a > b ? a : b) }' > "$peak_file"
+                fi
+              fi
+              sleep 1
+            done
+          ) </dev/null >/dev/null 2>&1 &
+          sampler_pid=$!
+
+          set +e
+          node bench/reliability.ts \
+            --eval all \
+            --target-url http://127.0.0.1:3001 \
+            --slot electric_ts_slot_rel \
+            --sut-restart-cmd "docker restart $sut" \
+            --sut-kill-cmd "docker kill --signal=SIGKILL $sut && docker start $sut" \
+            --pg-restart-cmd "docker restart $pg" \
+            --out bench-results/reliability-512m.json | tee /tmp/reliability-512m.md
+          rel_status=${PIPESTATUS[0]}
+          set -e
+
+          kill "$sampler_pid" 2>/dev/null || true
+          wait "$sampler_pid" 2>/dev/null || true
+
+          oom="$(docker inspect -f '{{.State.OOMKilled}}' "$sut" 2>/dev/null || echo unknown)"
+          running="$(docker inspect -f '{{.State.Running}}' "$sut" 2>/dev/null || echo false)"
+          peak_mib="$(cat "$peak_file" 2>/dev/null || echo unknown)"
+
+          {
+            cat /tmp/reliability-512m.md
+            echo ""
+            echo "**512 MiB Container Telemetry:** peak RAM **${peak_mib} MiB / 512 MiB** · \`OOMKilled=${oom}\` · \`Running=${running}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$oom" = "true" ] || [ "$running" != "true" ] || [ "$rel_status" != "0" ]; then
+            echo "::error::512 MiB reliability gate failed (exit=$rel_status, OOMKilled=$oom, Running=$running, peak=${peak_mib}MiB)"
+            docker logs --tail 200 "$sut" || true
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reliability-512m-${{ github.run_id }}
+          path: bench-results/reliability-512m.json
+          if-no-files-found: ignore
+
+      - name: Cleanup 512 MiB containers & network
+        if: always()
+        run: |
+          docker rm -f "${{ steps.containers.outputs.sut }}" "${{ steps.containers.outputs.pg }}" 2>/dev/null || true
+          docker network rm "${{ steps.containers.outputs.net }}" 2>/dev/null || true
+          docker rmi -f "electric-ts-rel:${{ github.run_id }}" 2>/dev/null || true
+          rm -rf "${{ steps.containers.outputs.data_dir }}" 2>/dev/null || true
+
+  upstream-client:
+    name: Upstream @electric-sql/client (699 tests)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: jog
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci
+
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/electric-upstream
+          key: upstream-client-${{ hashFiles('scripts/upstream-config.ts') }}
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+
+      - name: Setup database & upstream @electric-sql/client suite
+        run: npm run test:setup -- --upstream
+
+      - name: Run upstream @electric-sql/client Vitest suite
+        run: npm run test:upstream
 
       - name: Stop Postgres
         if: always()
