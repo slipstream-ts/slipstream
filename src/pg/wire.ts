@@ -281,6 +281,27 @@ class CopyBothFrameQueue {
     socket.resume();
   }
 
+  private peekPendingFrameLength(): number | null {
+    if (this.pendingBytes < 5) return null;
+    let b1 = 0;
+    let b2 = 0;
+    let b3 = 0;
+    let b4 = 0;
+    let seen = 0;
+    for (let i = 0; i < this.pendingChunks.length && seen < 5; i++) {
+      const c = this.pendingChunks[i]!;
+      for (let j = 0; j < c.byteLength && seen < 5; j++) {
+        const v = c[j]!;
+        if (seen === 1) b1 = v;
+        else if (seen === 2) b2 = v;
+        else if (seen === 3) b3 = v;
+        else if (seen === 4) b4 = v;
+        seen++;
+      }
+    }
+    return ((b1 << 24) | (b2 << 16) | (b3 << 8) | b4) >>> 0;
+  }
+
   private onChunk(chunk: Uint8Array): void {
     if (this.pendingBytes === 0) {
       let offset = 0;
@@ -312,7 +333,15 @@ class CopyBothFrameQueue {
 
     this.pendingChunks.push(new Uint8Array(chunk));
     this.pendingBytes += chunk.byteLength;
-    if (this.pendingBytes < 5) return;
+    const expectedLen = this.peekPendingFrameLength();
+    if (expectedLen === null) return;
+    if (expectedLen < 4) {
+      this.pendingChunks = [];
+      this.pendingBytes = 0;
+      this.failAll(new Error(`Invalid PostgreSQL frame length ${expectedLen}`));
+      return;
+    }
+    if (this.pendingBytes < 1 + expectedLen) return;
 
     const merged = new Uint8Array(this.pendingBytes);
     let writeOff = 0;
@@ -1213,6 +1242,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   private readonly streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   private readonly maxConnections: number;
   private pool: pg.Pool | null = null;
+  private sslFallbackPlain = false;
   private readonly configuredClients = new WeakSet<pg.PoolClient>();
   private closed = false;
 
@@ -1226,7 +1256,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     this.maxConnections = Math.max(1, maxConnections);
   }
 
-  private getOrCreatePool(): pg.Pool {
+  private getOrCreatePool(forcePlain = this.sslFallbackPlain): pg.Pool {
     if (this.pool) return this.pool;
     const cfg = parsePostgresUrl(this.databaseUrl);
     const pool = new pg.Pool({
@@ -1235,7 +1265,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       user: cfg.user,
       password: cfg.password ?? "",
       database: cfg.database,
-      ssl: buildPgSslOption(cfg),
+      ssl: forcePlain ? false : buildPgSslOption(cfg),
       max: this.maxConnections,
       allowExitOnIdle: true,
       types: RAW_TEXT_TYPES,
@@ -1263,8 +1293,29 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
     }
 
-    const pool = this.getOrCreatePool();
-    const poolClient = await pool.connect();
+    const attemptedPool = this.getOrCreatePool();
+    let poolClient: pg.PoolClient;
+    try {
+      poolClient = await attemptedPool.connect();
+    } catch (err) {
+      const cfg = parsePostgresUrl(this.databaseUrl);
+      const mode = cfg.sslMode ?? "disable";
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        (mode === "prefer" || mode === "allow") &&
+        msg.includes("does not support SSL")
+      ) {
+        this.sslFallbackPlain = true;
+        if (this.pool === attemptedPool) {
+          this.pool = null;
+          void attemptedPool.end().catch(() => {});
+        }
+        const plainPool = this.getOrCreatePool(true);
+        poolClient = await plainPool.connect();
+      } else {
+        throw err;
+      }
+    }
     const wrapped = PostgresWireClient.fromPoolClient(poolClient);
     let releaseErr: Error | undefined;
     try {
