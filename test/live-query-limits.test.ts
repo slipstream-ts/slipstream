@@ -2,11 +2,21 @@
  * Live query limits (#90): a query that a client follows is never deleted to make room for
  * another, a full server refuses the newcomer with 503 instead, a shared secret is one identity
  * that only the total limit applies to, and both limits can be set from the environment.
+ * Shape limits (#148): the default is sized to memory, and a restart loads only the newest
+ * stored queries up to the limit.
  *
  * Runs without Postgres (in-memory snapshot provider).
  */
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, mock } from "node:test";
+import {
+  defaultMaxPersistedQueries,
+  LiveQueryManager,
+} from "../src/live/live-query-manager.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   defineAuth,
@@ -376,6 +386,144 @@ describe("live query limits (#90)", () => {
       }
     } finally {
       restore();
+    }
+  });
+});
+
+describe("shape limits (#148)", () => {
+  const MiB = 1024 * 1024;
+
+  it("sizes the default limit to the memory the process may use, and never below 4096", () => {
+    // Small heap: the floor.
+    assert.equal(defaultMaxPersistedQueries({ heapLimitBytes: 128 * MiB, machineBytes: 16_384 * MiB }), 4096);
+    // The heap bounds it on a big machine: 4 GB / 64 KiB.
+    assert.equal(defaultMaxPersistedQueries({ heapLimitBytes: 4096 * MiB, machineBytes: 16_384 * MiB }), 65_536);
+    // A small container bounds it even with a big heap limit: 2 GB / 128 KiB.
+    assert.equal(defaultMaxPersistedQueries({ heapLimitBytes: 4096 * MiB, machineBytes: 2048 * MiB }), 16_384);
+    // Bun reports no usable heap limit: the machine alone.
+    assert.equal(defaultMaxPersistedQueries({ machineBytes: 8192 * MiB }), 65_536);
+    assert.equal(defaultMaxPersistedQueries({}), 4096);
+    // This process: a whole number, at least the floor.
+    const here = defaultMaxPersistedQueries();
+    assert.ok(Number.isSafeInteger(here) && here >= 4096, String(here));
+  });
+
+  it("the default applies when nothing sets the limit", async () => {
+    const saved = [process.env.ELECTRIC_LIVE_MAX_QUERIES, process.env.ELECTRIC_MAX_SHAPES];
+    delete process.env.ELECTRIC_LIVE_MAX_QUERIES;
+    delete process.env.ELECTRIC_MAX_SHAPES;
+    const manager = new LiveQueryManager({
+      store: new SqliteShapeLogStore(":memory:"),
+      snapshotProvider,
+    });
+    try {
+      assert.equal(
+        (manager as unknown as { maxPersistedQueries: number }).maxPersistedQueries,
+        defaultMaxPersistedQueries()
+      );
+    } finally {
+      manager.close();
+      if (saved[0] !== undefined) process.env.ELECTRIC_LIVE_MAX_QUERIES = saved[0];
+      if (saved[1] !== undefined) process.env.ELECTRIC_MAX_SHAPES = saved[1];
+    }
+  });
+
+  it("reads upstream's ELECTRIC_MAX_SHAPES; ELECTRIC_LIVE_MAX_QUERIES wins when both are set", async () => {
+    const saved = [process.env.ELECTRIC_LIVE_MAX_QUERIES, process.env.ELECTRIC_MAX_SHAPES];
+    const restore = () => {
+      for (const [name, value] of [
+        ["ELECTRIC_LIVE_MAX_QUERIES", saved[0]],
+        ["ELECTRIC_MAX_SHAPES", saved[1]],
+      ] as const) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    };
+    try {
+      delete process.env.ELECTRIC_LIVE_MAX_QUERIES;
+      process.env.ELECTRIC_MAX_SHAPES = "2";
+      const server = await startElectricServer({ port: 0, hostname: "127.0.0.1", snapshotProvider });
+      try {
+        await subscribe(server, "SELECT id, 1 AS n FROM users");
+        await subscribe(server, "SELECT id, 2 AS n FROM users");
+        const res = await fetch(queryUrl(server, "SELECT id, 3 AS n FROM users", "&offset=-1"));
+        assert.equal(res.status, 503);
+        await res.arrayBuffer();
+      } finally {
+        await server.stop();
+      }
+
+      process.env.ELECTRIC_LIVE_MAX_QUERIES = "3";
+      const both = await startElectricServer({ port: 0, hostname: "127.0.0.1", snapshotProvider });
+      try {
+        for (let i = 1; i <= 3; i++) await subscribe(both, `SELECT id, ${i} AS n FROM users`);
+      } finally {
+        await both.stop();
+      }
+
+      delete process.env.ELECTRIC_LIVE_MAX_QUERIES;
+      process.env.ELECTRIC_MAX_SHAPES = "many";
+      await assert.rejects(
+        startElectricServer({ port: 0, hostname: "127.0.0.1", snapshotProvider }),
+        /ELECTRIC_MAX_SHAPES/
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  it("a restart loads only the newest stored queries up to the limit and deletes the rest", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shape-limit-restart-"));
+    const dbPath = join(dir, "shapes.sqlite");
+    const warn = mock.method(console, "warn", () => {});
+    try {
+      const created: string[] = [];
+      const store1 = new SqliteShapeLogStore(dbPath);
+      const first = new LiveQueryManager({
+        store: store1,
+        snapshotProvider,
+        maxPersistedQueries: 0,
+      });
+      try {
+        for (let i = 1; i <= 5; i++) {
+          const { instance } = await first.getOrCreateQuery({ sql: `SELECT id, ${i} AS n FROM users` });
+          created.push(instance.handle);
+          await sleep(5); // distinct creation times
+        }
+      } finally {
+        first.close();
+        store1.close();
+      }
+
+      const store2 = new SqliteShapeLogStore(dbPath);
+      const second = new LiveQueryManager({
+        store: store2,
+        snapshotProvider,
+        rehydrateMode: "resnapshot",
+        maxPersistedQueries: 3,
+      });
+      try {
+        await second.ensureRehydrated();
+        const newest = created.slice(2);
+        assert.deepEqual([...second.listAllHandles()].sort(), [...newest].sort());
+        assert.deepEqual([...store2.listHandles()].sort(), [...newest].sort());
+        for (const old of created.slice(0, 2)) assert.equal(second.getByHandle(old), undefined);
+
+        const line = warn.mock.calls
+          .map((c) => String(c.arguments[0]))
+          .find((l) => l.includes("more stored shapes and live queries than the limit"));
+        assert.ok(line, "the pruning is logged");
+        const parsed = JSON.parse(line!);
+        assert.equal(parsed.stored, 5);
+        assert.equal(parsed.deleted, 2);
+        assert.equal(parsed.maxPersistedQueries, 3);
+      } finally {
+        second.close();
+        store2.close();
+      }
+    } finally {
+      warn.mock.restore();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

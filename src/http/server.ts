@@ -110,7 +110,7 @@ export interface ElectricServerConfig {
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
   maxActiveQueries?: number;
-  /** Total live queries kept (default `ELECTRIC_LIVE_MAX_QUERIES`, else 4096; `0` = no limit). */
+  /** Total shapes and live queries kept (default `ELECTRIC_LIVE_MAX_QUERIES` or `ELECTRIC_MAX_SHAPES`, else sized to memory, at least 4096; `0` = no limit). */
   maxPersistedQueries?: number;
   /** Live queries kept per caller identity (default `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY`, else 512; `0` = no limit). */
   maxPersistedQueriesPerPrincipal?: number;
@@ -204,8 +204,11 @@ export async function startElectricServer(
 ): Promise<RunningElectricServer> {
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
+    // `ELECTRIC_MAX_SHAPES` is upstream Electric's name for the same limit.
     maxPersistedQueries:
-      config.maxPersistedQueries ?? envInteger("ELECTRIC_LIVE_MAX_QUERIES"),
+      config.maxPersistedQueries ??
+      envInteger("ELECTRIC_LIVE_MAX_QUERIES") ??
+      envInteger("ELECTRIC_MAX_SHAPES"),
     maxPersistedQueriesPerPrincipal:
       config.maxPersistedQueriesPerPrincipal ??
       envInteger("ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY"),

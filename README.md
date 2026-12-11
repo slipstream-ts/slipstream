@@ -215,7 +215,7 @@ export default defineAuth({
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
 | `ELECTRIC_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | Most shapes and `/v1/query` live queries kept at once (`0` = no limit). See [live query limits](docs/deploy-tuning.md#live-query-limits) |
+| `ELECTRIC_LIVE_MAX_QUERIES` | sized to memory, at least `4096` | Most shapes and `/v1/query` live queries kept at once, and loaded at startup (`0` = no limit). Upstream's `ELECTRIC_MAX_SHAPES` also sets it. See [live query limits](docs/deploy-tuning.md#live-query-limits) |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `ELECTRIC_SECRET` or `ELECTRIC_INSECURE` callers |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
 

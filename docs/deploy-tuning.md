@@ -135,7 +135,7 @@ the numbers.
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | `1` | Each snapshot worker is a separate V8 isolate (tens of MB). Idle workers stop after 30 s either way. `0` runs snapshot queries on the main thread and saves the most memory, but a large initial snapshot then stalls WAL apply and live requests while it streams, so keep it for the tightest boxes. |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | `8`–`16` | SQLite page cache. Shape reads are mostly sequential, so a small cache costs little. |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | leave, or `0` | Mapped file pages show up in RSS but the kernel can drop them. Set `0` if your platform counts page cache against the memory limit and kills the process. |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | lower, for example `1000`, if the default does not fit | Bounds how many shapes and live queries are kept and loaded at startup; see [Live query limits](#live-query-limits). |
+| `ELECTRIC_LIVE_MAX_QUERIES` | sized to memory, at least `4096` | lower, for example `1000`, if your shapes are large | Bounds how many shapes and live queries are kept and loaded at startup; see [Live query limits](#live-query-limits). |
 | `MALLOC_ARENA_MAX` | glibc default | `2` | Fewer malloc arenas for SQLite and worker threads; about 50 MB less RSS in the profile. |
 | `NODE_OPTIONS` | – | `--max-old-space-size=160` on 256 MB, `--max-old-space-size=256` on 512 MB | Makes V8 collect garbage before the container limit is hit instead of growing the heap. |
 
@@ -173,7 +173,7 @@ bound how many are kept:
 
 | Variable | Default | Applies to |
 | :--- | :--- | :--- |
-| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | All shapes and live queries on the server. |
+| `ELECTRIC_LIVE_MAX_QUERIES` | Sized to memory: the smaller of the V8 heap limit / 64 KiB and the machine's or container's memory / 128 KiB, at least `4096`. That is 4,096 at `--max-old-space-size=128` and about 65,000 with a 4 GB heap. `ELECTRIC_MAX_SHAPES`, upstream Electric's name, also sets it. | All shapes and live queries on the server, and how many are loaded at startup. |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | The queries of one caller identity: the `principalId` your auth hook returns, or a fingerprint of its policies, cookie or `Authorization` header. Callers of the shared `ELECTRIC_SECRET` are one identity that speaks for all of your users, and so is everyone on an `ELECTRIC_INSECURE` server, so only the total applies to them. |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | How long after a client's last request its shape or query still counts as in use. |
 
@@ -187,7 +187,14 @@ query keeps it between two long-polls. A client that comes back to a deleted que
 Both events are logged (at most once per 10 seconds each) with the limit that was hit, for example
 `{"level":"warn","msg":"live query limit reached: every query is in use, so a new one was refused with 503","limit":"ELECTRIC_LIVE_MAX_QUERIES",...}`.
 If you see the warning in normal traffic, raise the limit. Each kept query costs memory and disk
-in proportion to its result and its operator state.
+in proportion to its result and its operator state: a small shape (a few rows) takes about 25 kB
+of V8 heap and 60 kB of process memory, so the default leaves room for shapes about twice that.
+Lower the limit if your shapes hold many rows each.
+
+At startup the server loads at most `ELECTRIC_LIVE_MAX_QUERIES` stored shapes and queries, the
+newest first, and deletes the older ones (their clients get `409` and start over), so a store
+that filled up under a higher limit, or before there was one, cannot run every start out of memory.
+It logs `{"level":"warn","msg":"more stored shapes and live queries than the limit: loaded the newest and deleted the oldest",...}` when it does.
 Lower `ELECTRIC_LIVE_QUERY_GRACE_MS` if clients often run many one-off queries (`format=rows`)
 and are refused while those still count as in use.
 

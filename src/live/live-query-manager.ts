@@ -13,6 +13,8 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { totalmem } from "node:os";
+import { getHeapStatistics } from "node:v8";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
@@ -132,6 +134,48 @@ function normalizeQueryParamForKey(value: unknown): unknown {
   return value;
 }
 
+/**
+ * Default for `maxPersistedQueries`: as many shapes and live queries as fit in the memory this
+ * process may use, so that one client creating them without end cannot run the server out of
+ * memory, and a restart can load them all again (#148). The smaller of the V8 heap limit / 64 KiB
+ * (Node only: Bun's heap grows on demand) and the machine's or container's memory / 128 KiB,
+ * and never below 4,096: 4,096 at `--max-old-space-size=128`, about 65,000 with a 4 GB heap.
+ */
+export function defaultMaxPersistedQueries(
+  memory: { heapLimitBytes?: number; machineBytes?: number } = processMemoryLimits()
+): number {
+  const bounds: number[] = [];
+  if (memory.heapLimitBytes !== undefined && memory.heapLimitBytes > 0) {
+    bounds.push(memory.heapLimitBytes / HEAP_BYTES_PER_PERSISTED_QUERY);
+  }
+  if (memory.machineBytes !== undefined && memory.machineBytes > 0) {
+    bounds.push(memory.machineBytes / MEMORY_BYTES_PER_PERSISTED_QUERY);
+  }
+  if (bounds.length === 0) return MIN_DEFAULT_MAX_PERSISTED_QUERIES;
+  return Math.max(
+    MIN_DEFAULT_MAX_PERSISTED_QUERIES,
+    Math.floor(Math.min(...bounds))
+  );
+}
+
+function processMemoryLimits(): { heapLimitBytes?: number; machineBytes?: number } {
+  const isBun = typeof (process.versions as { bun?: string }).bun === "string";
+  let heapLimitBytes: number | undefined;
+  if (!isBun) {
+    try {
+      heapLimitBytes = getHeapStatistics().heap_size_limit;
+    } catch {
+      heapLimitBytes = undefined;
+    }
+  }
+  const total = totalmem();
+  // `constrainedMemory()` is the cgroup limit when there is one (0 or a huge number when not).
+  const constrained = process.constrainedMemory?.() ?? 0;
+  const machineBytes =
+    constrained > 0 && constrained < total ? constrained : total;
+  return { heapLimitBytes, machineBytes };
+}
+
 export class LiveQueryQuotaExceededError extends Error {
   public readonly statusCode = 503;
 
@@ -249,7 +293,9 @@ export interface LiveQueryManagerOptions {
   /**
    * Hard global cap on total persisted live query handles in memory and SQLite (`byHandle` + `ShapeLogStore` + `SqliteIvmStateStore`).
    * When full, the least recently used query that is not in use (see `queryInUseGraceMs`) is deleted to make room;
-   * if every query is in use, the new one is refused with HTTP 503 (default: `4096`; `0` disables).
+   * if every query is in use, the new one is refused with HTTP 503 (default: `defaultMaxPersistedQueries()`,
+   * sized to the memory this process may use and at least `4096`; `0` disables). At startup only the newest
+   * this many stored queries are loaded; older ones are deleted.
    */
   maxPersistedQueries?: number;
   /**
@@ -304,7 +350,12 @@ const DEFAULT_MAX_CONCURRENT_SNAPSHOTS = 64;
 const DEFAULT_SNAPSHOT_QUEUE_WAIT_MS = 10_000;
 const DEFAULT_QUEUED_SNAPSHOTS_PER_SLOT = 16;
 const INFLIGHT_WAL_REPLAY_PAGE_SIZE = 128;
-const DEFAULT_MAX_PERSISTED_QUERIES = 4096;
+/** The smallest default for `maxPersistedQueries`; 4,096 small shapes fit in a 128 MB V8 heap. */
+const MIN_DEFAULT_MAX_PERSISTED_QUERIES = 4096;
+/** V8 heap a kept query may use: measured at about 25 kB for a small shape, so this leaves room for its rows. */
+const HEAP_BYTES_PER_PERSISTED_QUERY = 64 * 1024;
+/** Process memory (RSS) a kept query may use: measured at about 60 kB for a small shape. */
+const MEMORY_BYTES_PER_PERSISTED_QUERY = 128 * 1024;
 const DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL = 512;
 const DEFAULT_QUERY_IN_USE_GRACE_MS = 60_000;
 /** At most one log line per kind of limit event in this window. */
@@ -1184,7 +1235,7 @@ export class LiveQueryManager {
         this.maxConcurrentSnapshots * DEFAULT_QUEUED_SNAPSHOTS_PER_SLOT
     );
     this.maxPersistedQueries =
-      options.maxPersistedQueries ?? DEFAULT_MAX_PERSISTED_QUERIES;
+      options.maxPersistedQueries ?? defaultMaxPersistedQueries();
     this.maxPersistedQueriesPerPrincipal =
       options.maxPersistedQueriesPerPrincipal ??
       DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL;
@@ -4666,7 +4717,9 @@ export class LiveQueryManager {
       this.maxPersistedQueries > 0 &&
       liveHandles.length > this.maxPersistedQueries
     ) {
-      // Keep the newest `maxPersistedQueries` handles and purge older excess handles from disk
+      // Keep the newest `maxPersistedQueries` handles (`listHandles` is oldest first) and purge
+      // older excess handles from disk, so a store filled past the limit cannot run every start
+      // out of memory (#148). Their clients get 409 and start over.
       const excessCount = liveHandles.length - this.maxPersistedQueries;
       const toPurge = liveHandles.slice(0, excessCount);
       liveHandles = liveHandles.slice(excessCount);
@@ -4674,6 +4727,16 @@ export class LiveQueryManager {
         this.ivmStore.deleteQueryAll(h);
         this.store.deleteShape(h);
       }
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          msg: "more stored shapes and live queries than the limit: loaded the newest and deleted the oldest",
+          limit: "ELECTRIC_LIVE_MAX_QUERIES",
+          maxPersistedQueries: this.maxPersistedQueries,
+          stored: liveHandles.length + toPurge.length,
+          deleted: toPurge.length,
+        })
+      );
     }
 
     await ensurePgParserLoaded();
