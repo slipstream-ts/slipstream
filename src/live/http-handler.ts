@@ -16,6 +16,9 @@ import {
   checkSecretAuth,
   invalidPlainObjectReason,
   mustRefetchPlan,
+  MAX_REQUEST_BODY_BYTES,
+  PayloadTooLargeError,
+  readWebRequestTextBounded,
   retryableUnavailablePlan,
   runOnRequestHook,
   serveSyncStreamPlan,
@@ -173,7 +176,6 @@ export interface LiveQueryHttpHandlerOptions {
     | Promise<Response | boolean | void | null | undefined>;
 }
 
-const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 /** Maximum positional parameters accepted on `/v1/query` (prevents sparse-array OOM DoS). */
 const MAX_LIVE_QUERY_PARAMS = 10_000;
 const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -724,9 +726,11 @@ export function applyLiveQueryAuthTransform(
       const tKey = `${schema}.${table}`;
       if (resolvedByTableKey.has(tKey)) continue;
 
-      const tp =
-        policiesRecord[tKey] ??
-        (schema === defaultSchema ? policiesRecord[table] : undefined);
+      const tp = Object.hasOwn(policiesRecord, tKey)
+        ? policiesRecord[tKey]
+        : schema === defaultSchema && Object.hasOwn(policiesRecord, table)
+          ? policiesRecord[table]
+          : undefined;
       if (!tp) {
         throw new LiveSqlValidationError(
           `Table "${tKey}" is not permitted by tablePolicies`
@@ -931,6 +935,14 @@ export function createLiveQueryHttpHandler(
       request.headers.get("authorization"),
       options.secret
     );
+    // When only the `Authorization` header proved `options.secret` (no valid `?secret=`
+    // in the URL), keep responses `private` even if an auth hook requests `cache: "public"`,
+    // preventing shared CDN caches keyed on URL from replaying secret-gated responses (#73).
+    const secretOnlyInHeader = Boolean(
+      options.secret &&
+        hasValidSecret &&
+        !checkSecretAuth(url, null, options.secret)
+    );
 
     // When no query auth hook can handle this method, enforce `options.secret` if set
     const canDelegateToAuth =
@@ -973,9 +985,14 @@ export function createLiveQueryHttpHandler(
     let postBody: Record<string, unknown> | null = null;
     let postBodyText: string | undefined;
     if (request.method === "POST") {
-      const text = await request.text();
-      if (Buffer.byteLength(text, "utf8") > MAX_REQUEST_BODY_BYTES) {
-        return jsonResponse({ error: "Payload too large" }, 413, false);
+      let text: string;
+      try {
+        text = await readWebRequestTextBounded(request, MAX_REQUEST_BODY_BYTES);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          return jsonResponse({ error: "Payload too large" }, 413, false);
+        }
+        throw err;
       }
       postBodyText = text;
       try {
@@ -1136,7 +1153,7 @@ export function createLiveQueryHttpHandler(
         } else if (authRes.andWhere !== undefined) {
           principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
         }
-        if (authRes.cache === "public") {
+        if (authRes.cache === "public" && !secretOnlyInHeader) {
           forcePrivateCache = false;
         }
         extraAuthHeaders = authRes.headers;

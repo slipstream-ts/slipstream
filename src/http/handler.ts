@@ -18,6 +18,7 @@ import {
   mustRefetchPlan,
   PayloadTooLargeError,
   rawJsonArrayExceedsChars,
+  readWebRequestTextBounded,
   retryableUnavailablePlan,
   runOnRequestHook,
   serveSyncStreamPlan,
@@ -347,7 +348,15 @@ export function createElectricCoreHandler(
 
     let postBody: Record<string, unknown> | null = null;
     if (method === "POST") {
-      const text = await req.readBodyText();
+      let text: string;
+      try {
+        text = await req.readBodyText();
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          return jsonPlan({ error: "Payload too large" }, 413);
+        }
+        throw err;
+      }
       if (Buffer.byteLength(text, "utf8") > MAX_REQUEST_BODY_BYTES) {
         return jsonPlan({ error: "Payload too large" }, 413);
       }
@@ -886,7 +895,9 @@ export function createElectricHttpHandler(
         return request.headers.get(lowerName);
       },
       async readBodyText() {
-        if (bodyText === undefined) bodyText = await request.text();
+        if (bodyText === undefined) {
+          bodyText = await readWebRequestTextBounded(request, MAX_REQUEST_BODY_BYTES);
+        }
         return bodyText;
       },
       getSignal() {
@@ -1176,6 +1187,37 @@ function parseShapeRequest(
   };
 }
 
+const FORBIDDEN_SHAPE_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_SHAPE_PARAM_INDEX = 10_000;
+
+function assignValidatedShapeParam(
+  target: Record<string, unknown>,
+  field: string,
+  key: string,
+  value: unknown
+): void {
+  if (FORBIDDEN_SHAPE_PARAM_KEYS.has(key)) {
+    throw new ShapeValidationError(field, `invalid parameter key "${key}"`);
+  }
+  const normalized = key.startsWith("$") ? key.slice(1) : key;
+  if (/^\d+$/.test(normalized)) {
+    const n = Number(normalized);
+    if (!Number.isSafeInteger(n) || n > MAX_SHAPE_PARAM_INDEX) {
+      throw new ShapeValidationError(
+        field,
+        `parameter index "${key}" exceeds maximum allowed (${MAX_SHAPE_PARAM_INDEX})`
+      );
+    }
+  }
+  if (Object.keys(target).length >= MAX_SHAPE_PARAM_INDEX && !(key in target)) {
+    throw new ShapeValidationError(
+      field,
+      `too many parameters (maximum ${MAX_SHAPE_PARAM_INDEX})`
+    );
+  }
+  target[key] = value;
+}
+
 function extractBaseShapeParams(
   sp: URLSearchParams,
   rawSearch: string
@@ -1188,7 +1230,6 @@ function extractBaseShapeParams(
     if (!out) out = Object.create(null) as Record<string, unknown>;
     return out;
   };
-  const forbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
   const rawJsonParams = sp.get("params");
   if (rawJsonParams) {
     try {
@@ -1196,10 +1237,7 @@ function extractBaseShapeParams(
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const target = ensureOut();
         for (const [k, v] of Object.entries(parsed)) {
-          if (forbiddenKeys.has(k)) {
-            throw new ShapeValidationError("params", `invalid parameter key "${k}"`);
-          }
-          target[k] = v;
+          assignValidatedShapeParam(target, "params", k, v);
         }
       }
     } catch (err) {
@@ -1212,16 +1250,12 @@ function extractBaseShapeParams(
     if (!key.startsWith("params")) continue;
     const bracketMatch = /^params\[([^\]]+)\]$/.exec(key);
     if (bracketMatch) {
-      const paramKey = bracketMatch[1]!;
-      if (forbiddenKeys.has(paramKey)) {
-        throw new ShapeValidationError("params", `invalid parameter key "${paramKey}"`);
-      }
-      ensureOut()[paramKey] = value;
+      assignValidatedShapeParam(ensureOut(), "params", bracketMatch[1]!, value);
       continue;
     }
     const dotMatch = /^params\.(.+)$/.exec(key);
     if (dotMatch) {
-      (out ??= {})[dotMatch[1]!] = value;
+      assignValidatedShapeParam(ensureOut(), "params", dotMatch[1]!, value);
     }
   }
   return out && Object.keys(out).length > 0 ? out : undefined;
@@ -1267,7 +1301,7 @@ function extractSubsetParams(
 
   let hasAnySubsetParam = method === "POST" || hasQuerySubsetParam;
   const subset: SubsetParams = {};
-  const subsetParamsObj: Record<string, unknown> = {};
+  const subsetParamsObj: Record<string, unknown> = Object.create(null);
 
   if (hasQuerySubsetParam) {
     if (sp.has("subset__where")) {
@@ -1326,7 +1360,9 @@ function extractSubsetParams(
             "must be a JSON map of parameter indices"
           );
         }
-        Object.assign(subsetParamsObj, parsed);
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          assignValidatedShapeParam(subsetParamsObj, "subset.params", k, v);
+        }
       } catch (err) {
         if (err instanceof ShapeValidationError) throw err;
         throw new ShapeValidationError("subset.params", "must be valid JSON");
@@ -1337,7 +1373,7 @@ function extractSubsetParams(
       const m = /^subset__params(?:\[([^\]]+)\]|\.(.+))$/.exec(key);
       if (m) {
         const paramKey = (m[1] ?? m[2])!;
-        subsetParamsObj[paramKey] = value;
+        assignValidatedShapeParam(subsetParamsObj, "subset.params", paramKey, value);
       }
     }
   }
@@ -1367,13 +1403,13 @@ function extractSubsetParams(
     }
 
     if (bodySource.limit !== undefined) {
-      if (typeof bodySource.limit !== "number") {
+      if (typeof bodySource.limit !== "number" || !Number.isFinite(bodySource.limit)) {
         throw new ShapeValidationError("subset.limit", "must be an integer");
       }
       subset.limit = bodySource.limit;
     }
     if (bodySource.offset !== undefined) {
-      if (typeof bodySource.offset !== "number") {
+      if (typeof bodySource.offset !== "number" || !Number.isFinite(bodySource.offset)) {
         throw new ShapeValidationError("subset.offset", "must be an integer");
       }
       subset.offset = bodySource.offset;
@@ -1400,10 +1436,11 @@ function extractSubsetParams(
           "must be an object mapping parameter numbers to values"
         );
       }
-      Object.assign(
-        subsetParamsObj,
+      for (const [k, v] of Object.entries(
         bodySource.params as Record<string, unknown>
-      );
+      )) {
+        assignValidatedShapeParam(subsetParamsObj, "subset.params", k, v);
+      }
     }
   }
 

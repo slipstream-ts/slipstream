@@ -1206,6 +1206,12 @@ export async function startElectricServer(
           key: config.tls.key,
           cert: config.tls.cert,
           allowHTTP1: true,
+          maxSessionMemory: 16,
+          maxHeaderListPairs: 128,
+          settings: {
+            maxConcurrentStreams: 256,
+            maxHeaderListSize: 65536,
+          },
         },
         handleNodeRequest
       );
@@ -1842,7 +1848,17 @@ function createCleartextHttp1And2Server(opts: {
   };
 
   const h2cBudgets = new WeakMap<net.Socket, number>();
-  const h2cServer = http2.createServer(opts.onRequest);
+  const h2cServer = http2.createServer(
+    {
+      maxSessionMemory: 16,
+      maxHeaderListPairs: 128,
+      settings: {
+        maxConcurrentStreams: 256,
+        maxHeaderListSize: 65536,
+      },
+    },
+    opts.onRequest
+  );
   h2cServer.on("sessionError", () => {});
   h2cServer.on("session", (session) => {
     const budget = session.socket
