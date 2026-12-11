@@ -20,7 +20,7 @@ import { after, before, describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
-import { isStorageWriteError } from "../src/storage/errors.ts";
+import { isStorageWriteError, SqliteTransactionLostError } from "../src/storage/errors.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { CommittedTransaction, RelationInfo, RowData, SnapshotProvider } from "../src/types.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -222,6 +222,36 @@ describe("a live query that cannot be stored answers 503", () => {
   });
 });
 
+describe("a transaction SQLite rolled back on its own", () => {
+  it("takes no more writes, so none is stored outside it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-lost-tx-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    try {
+      const shared = store.getSharedSqliteHandle();
+      shared.db.exec("CREATE TABLE probe (v INTEGER)");
+      assert.throws(
+        () =>
+          shared.withWriteTx(() => {
+            shared.db.exec("INSERT INTO probe VALUES (1)");
+            // What SQLite does itself after SQLITE_FULL or an I/O error.
+            shared.db.exec("ROLLBACK");
+            shared.withWriteTx(() => shared.db.exec("INSERT INTO probe VALUES (2)"));
+          }),
+        SqliteTransactionLostError
+      );
+      assert.equal(shared.isInWriteTx(), false);
+      const { n } = shared.db.prepare("SELECT count(*) AS n FROM probe").get() as { n: number };
+      assert.equal(n, 0, "a write after the rollback was stored on its own");
+      // The store still works.
+      store.setLastAppliedLsn(5n);
+      assert.equal(store.getLastAppliedLsn(), 5n);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("a commit that could not be stored is sent again", () => {
   const postsRel: RelationInfo = {
     oid: 8321,
@@ -389,6 +419,100 @@ describe("a commit that could not be stored is sent again", () => {
         const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
         assert.deepEqual(byRow((await readQuery(server, url)).rows), expected, sql);
       }
+    } finally {
+      await server.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a query close to its work budget is charged for it once", async () => {
+    const rows: RowData[] = [{ id: 1, score: 10 }, { id: 2, score: 20 }];
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-budget-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    const server = await startElectricServer({
+      listenHttp: false,
+      store,
+      maxQueryWorkBudget: 4,
+      snapshotProvider: {
+        getRelationInfo: async () => itemsRel,
+        queryTableSnapshot: async () => ({ relation: itemsRel, lsn: 10n, rows: rows.map((r) => ({ ...r })) }),
+      },
+    });
+    try {
+      const url = `http://localhost/v1/query?sql=${encodeURIComponent("SELECT score, COUNT(*) AS n FROM items GROUP BY score")}`;
+      const { handle } = await readQuery(server, url);
+      // Each try of a commit that is not stored must not count toward the budget.
+      const tx = insertItem(20n, 3, 30);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const realSetLsn = store.setLastAppliedLsn.bind(store);
+        store.setLastAppliedLsn = () => {
+          throw sqliteError(13, "database or disk is full");
+        };
+        try {
+          assert.throws(() => server.liveQueryManager.applyTransaction(tx), isStorageWriteError);
+        } finally {
+          store.setLastAppliedLsn = realSetLsn;
+        }
+      }
+      rows.push({ id: 3, score: 30 });
+      await server.liveQueryManager.applyTransaction(tx);
+      assert.equal(server.liveQueryManager.getByHandle(handle!)?.isInvalidated(), false, "dropped for a budget it never used");
+      const result = await readQuery(server, url);
+      assert.deepEqual([...result.rows.values()].map((r) => Number(r.value.score)).sort(), [10, 20, 30]);
+    } finally {
+      await server.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a join's shared rows are not written after SQLite rolled the commit back on its own", async () => {
+    const rows: Record<string, RowData[]> = { posts: [{ id: 1 }], comments: [{ id: 1, post_id: 1 }] };
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-lost-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    const server = await startElectricServer({
+      listenHttp: false,
+      store,
+      snapshotProvider: {
+        getRelationInfo: async (_schema: string, table: string) => (table === "posts" ? postsRel : commentsRel),
+        queryTableSnapshot: async (def) => ({
+          relation: def.table === "posts" ? postsRel : commentsRel,
+          lsn: 10n,
+          rows: rows[def.table]!.map((r) => ({ ...r })),
+        }),
+      },
+    });
+    try {
+      const sql =
+        "SELECT p.id, COUNT(c.id) AS cnt FROM posts p LEFT JOIN comments c ON c.post_id = p.id GROUP BY p.id";
+      const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
+      const first = await readQuery(server, url);
+      const inst = server.liveQueryManager.getByHandle(first.handle!)!;
+      const tx: CommittedTransaction = {
+        xid: 20,
+        lsn: 20n,
+        commitTimestampUs: 20n,
+        changes: [{ kind: "insert", relation: commentsRel, newRow: { id: 2, post_id: 1 } }],
+      };
+      // SQLite rolls back the whole transaction itself after SQLITE_FULL or an I/O error.
+      const realApply = inst.applyTransaction.bind(inst);
+      inst.applyTransaction = (() => {
+        store.getSharedSqliteHandle().db.exec("ROLLBACK");
+        throw sqliteError(13, "database or disk is full");
+      }) as typeof inst.applyTransaction;
+      assert.throws(() => server.liveQueryManager.applyTransaction(tx), isStorageWriteError);
+      inst.applyTransaction = realApply;
+      rows.comments!.push({ id: 2, post_id: 1 });
+      await server.liveQueryManager.applyTransaction(tx);
+      // The query was kept (a storage failure is not its fault) and its followers carry on.
+      const followed = await readQuery(server, url, first.rows, first);
+      assert.equal(followed.handle, first.handle);
+      assert.deepEqual([...followed.rows.values()].map((r) => Number(r.value.cnt)), [2]);
+      // A new query joins against the same shared comment rows.
+      const other = `http://localhost/v1/query?sql=${encodeURIComponent(`${sql.replace("GROUP BY", "WHERE p.id > 0 GROUP BY")}`)}`;
+      const second = await readQuery(server, other);
+      assert.deepEqual([...second.rows.values()].map((r) => Number(r.value.cnt)), [2], "comment 2 is in the shared rows twice");
     } finally {
       await server.stop();
       store.close();

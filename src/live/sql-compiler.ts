@@ -166,6 +166,12 @@ export interface IncrementalChangeOp {
   readonly oldValue?: RowData;
 }
 
+/** Running work-budget totals of a compiled circuit. */
+export interface LiveCircuitAccounting {
+  outputRows: number;
+  stateUnits: number;
+}
+
 export interface CompiledLiveSqlCircuit {
   readonly sql: string;
   readonly graph: D2;
@@ -179,6 +185,10 @@ export interface CompiledLiveSqlCircuit {
   readonly usesTopK: boolean;
   /** Parameter-free right-hand equijoin tables managed via cross-query shared SQLite B-trees. */
   readonly sharedRightTables: ReadonlyMap<string, SharedRightTableDescriptor>;
+  /** Work-budget totals that SQLite does not hold, saved before a WAL apply. */
+  saveAccounting(): LiveCircuitAccounting;
+  /** Puts saved totals back after the store transaction of an apply rolled back (#130). */
+  restoreAccounting(saved: LiveCircuitAccounting): void;
   /** Push base-table row deltas (`+1` for insert, `-1` for delete) and step the IVM graph. */
   pushTableDeltas(
     deltasByTableKey: ReadonlyMap<string, Array<[RowData, number]>>,
@@ -889,6 +899,18 @@ export function compileLiveSqlCircuit(options: {
         lastTickTouched.clear();
         throw err;
       }
+    },
+
+    saveAccounting() {
+      return {
+        outputRows: totalMaterializedOutputRows,
+        stateUnits: totalMaterializedStateUnits,
+      };
+    },
+
+    restoreAccounting(saved) {
+      totalMaterializedOutputRows = saved.outputRows;
+      totalMaterializedStateUnits = saved.stateUnits;
     },
 
     tryConsumeIncrementalOps(getPrevRow) {

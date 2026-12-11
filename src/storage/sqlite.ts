@@ -744,6 +744,10 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.writeTxDepth++;
     }
     const nested = this.writeTxDepth > 0;
+    // The enclosing transaction is gone (SQLite rolled it back after SQLITE_FULL or an I/O
+    // error). A SAVEPOINT now would open a new transaction, and its RELEASE would commit
+    // this write on its own, outside the unit it belongs to (#130).
+    if (nested && !this.db.isTransaction) throw new SqliteTransactionLostError();
     if (nested) {
       this.stmts.savepoint.run();
     } else {

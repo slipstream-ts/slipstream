@@ -75,6 +75,7 @@ import {
   LiveQueryInstance,
   recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
+  type LiveQueryRollbackPoint,
   type PreCoercedChangeCache,
   type TableSnapshotMeta,
 } from "./live-query-instance.ts";
@@ -1930,8 +1931,8 @@ export class LiveQueryManager {
 
     const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
-    /** Each query this commit reached, with its last seen LSN from before. */
-    const appliedInstances = new Map<LiveQueryInstance, bigint>();
+    /** Each query this commit reached, with its in-memory state from before. */
+    const appliedInstances = new Map<LiveQueryInstance, LiveQueryRollbackPoint>();
     // Snapshots in flight get this commit only once it is stored: one that rolls back
     // is sent again, and buffering it twice would replay it twice (#130).
     const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
@@ -2092,8 +2093,11 @@ export class LiveQueryManager {
       }
 
       // 3. Execute ONLY the `affected` query circuits while `(sharedHandle, 0)` still holds `B_old`,
-      //    then commit `externalSharedDeltas` ONCE in `finally`!
-      try {
+      //    then commit `externalSharedDeltas` ONCE after them.
+      // Only an error that fails the whole commit gets out of this loop (a storage error).
+      // Nothing more is written then: SQLite may already have rolled the transaction back,
+      // and a write now would run, and stay, outside it (#130).
+      {
         const sharedDeltasArg =
           externalSharedDeltas.size > 0 ? externalSharedDeltas : undefined;
         for (const inst of affected) {
@@ -2104,7 +2108,7 @@ export class LiveQueryManager {
             continue;
           }
           if (!appliedInstances.has(inst)) {
-            appliedInstances.set(inst, inst.getGlobalLastSeenLsn());
+            appliedInstances.set(inst, inst.captureRollbackPoint());
           }
           try {
             inst.applyTransaction(tx, coercedCache, sharedDeltasArg);
@@ -2130,7 +2134,8 @@ export class LiveQueryManager {
             }
           }
         }
-      } finally {
+      }
+      {
         for (const [sharedHandle, deltaB] of externalSharedDeltas) {
           this.ivmStore.commitSharedDeltaMap(sharedHandle, deltaB);
         }
@@ -2196,10 +2201,10 @@ export class LiveQueryManager {
       // nothing of it is stored, the LSN is not acknowledged, and Postgres resends it (#130).
       if (isStorageWriteError(err)) {
         // SQLite put back the rows and operator state; put back what it does not hold.
-        for (const [inst, prevLsn] of appliedInstances) {
+        for (const [inst, point] of appliedInstances) {
           if (inst.isInvalidated()) continue;
           try {
-            inst.discardRolledBackApply(prevLsn);
+            inst.discardRolledBackApply(point);
           } catch (resyncErr) {
             this.isolateQueryError(
               inst,
