@@ -5,6 +5,11 @@ on:
   schedule:
     - cron: '23 6 * * 1'
   workflow_dispatch:
+    inputs:
+      explore:
+        description: Extend ramps beyond weekly steps (may trigger OOM or timeout)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +24,7 @@ jobs:
     runs-on: jog-max
     timeout-minutes: 20
     env:
+      EXPLORE: ${{ inputs.explore && 'true' || 'false' }}
       CAPACITY_MIB: ${{ matrix.memory }}
       HEAP_MIB: ${{ matrix.memory == 512 && '256' || '160' }}
       COMPOSE_FILE: bench/docker-compose.parity.yml:bench/docker-compose.capacity.yml

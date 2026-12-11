@@ -16,12 +16,21 @@ export function evidenceFailures({ config, results, timeline }: LoadReport): str
   return errors;
 }
 
+export function capacitySteps(axis: "clients" | "write", memory: 256 | 512, explore: boolean) {
+  if (axis === "write") {
+    return explore ? [50, 100, 200, 400, 800, 1600, 2400, 3200] : [50, 100, 200, 400, 800, 1600];
+  }
+  if (explore) return [100, 250, 500, 1000, 2500, 5000];
+  return memory === 512 ? [100, 250, 500, 1000, 2500] : [100, 250, 500];
+}
+
 async function main() {
   const axis = process.argv[2];
   if (axis !== "clients" && axis !== "write") throw new Error("Expected clients or write");
   const memory = Number(process.env.CAPACITY_MIB);
   if (memory !== 512 && memory !== 256) throw new Error("Expected CAPACITY_MIB=512 or 256");
-  const steps = axis === "clients" ? [100, 250, 500, 1000, 2500, 5000] : [50, 100, 200, 400, 800, 1600, 2400, 3200];
+  const explore = process.env.EXPLORE === "true";
+  const steps = capacitySteps(axis, memory, explore);
   const reports: LoadReport[] = [];
   mkdirSync("bench-results", { recursive: true });
   const save = (name: string, data: unknown) =>
@@ -40,7 +49,7 @@ async function main() {
   });
   const unit = axis === "clients" ? "SSE subscriptions" : "target tx/s";
   save("capacity", {
-    ...report, unit, plannedSteps: steps, memoryMiB: memory, cpus: 1,
+    ...report, unit, explore, plannedSteps: steps, memoryMiB: memory, cpus: 1,
     sha: process.env.GITHUB_SHA, run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT,
   });
   const lines = [
@@ -66,7 +75,8 @@ async function main() {
   console.log(summary);
   writeFileSync("bench-results/summary.md", summary);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
-  if (!report.maxPassingStep || reports.length !== report.steps.length) process.exitCode = 1;
+  if (!report.maxPassingStep || reports.length !== report.steps.length ||
+      (!explore && report.firstFailingStep !== null)) process.exitCode = 1;
 }
 
 if (import.meta.main) await main();
