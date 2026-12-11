@@ -2,7 +2,8 @@
 FROM node:24-slim
 
 WORKDIR /app
-COPY package.json tsconfig.json ./
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci --omit=dev
 COPY src ./src
 
 RUN mkdir -p /data && chmod 700 /data

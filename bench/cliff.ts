@@ -34,6 +34,7 @@ export interface CliffOptions {
   rowsPerTx: number;
   seedRows: number;
   transport: TransportMode;
+  whereMode?: "eq" | "range";
   srcDir?: string;
   targetUrl?: string;
   slotName?: string;
@@ -123,6 +124,7 @@ export async function runCliff(opts: CliffOptions): Promise<CliffReport> {
           seedRows,
           durationS: opts.stepDurationS,
           transport: opts.transport,
+          whereMode: opts.whereMode,
           srcDir: opts.srcDir,
           targetUrl: opts.targetUrl,
           slotName: opts.slotName,
@@ -252,6 +254,7 @@ async function main(): Promise<void> {
       "rows-per-tx": { type: "string", default: "3" },
       "seed-rows": { type: "string", default: "10000" },
       transport: { type: "string", default: "h1" },
+      "where-mode": { type: "string", default: "eq" },
       src: { type: "string" },
       "target-url": { type: "string" },
       slot: { type: "string" },
@@ -292,6 +295,7 @@ async function main(): Promise<void> {
     rowsPerTx: Number(a["rows-per-tx"]),
     seedRows: Number(a["seed-rows"]),
     transport,
+    whereMode: a["where-mode"] === "range" ? "range" : "eq",
     srcDir: a.src,
     targetUrl: a["target-url"],
     slotName: a.slot,
