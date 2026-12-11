@@ -248,13 +248,23 @@ export interface LiveQueryManagerOptions {
   maxQueuedSnapshots?: number;
   /**
    * Hard global cap on total persisted live query handles in memory and SQLite (`byHandle` + `ShapeLogStore` + `SqliteIvmStateStore`).
-   * Oldest idle queries are automatically deleted before creating new handles; if all slots have active live consumers, returns HTTP 503 (default: `4096`; `0` disables).
+   * When full, the least recently used query that is not in use (see `queryInUseGraceMs`) is deleted to make room;
+   * if every query is in use, the new one is refused with HTTP 503 (default: `4096`; `0` disables).
    */
   maxPersistedQueries?: number;
   /**
    * Hard per-tenant/principal cap on persisted live query handles (`principalId`), preventing one tenant from filling shared memory/disk or evicting other tenants (default: `512`; `0` disables).
+   * Requests without a `principalId` (the HTTP handler leaves it out for a shared `ELECTRIC_SECRET` and for servers without auth) only count towards `maxPersistedQueries`.
    */
   maxPersistedQueriesPerPrincipal?: number;
+  /**
+   * How long after a client's last request a query still counts as in use (default: `60_000`).
+   * A query with a parked long-poll or open SSE stream is always in use. Queries in use are never
+   * deleted to make room under `maxPersistedQueries` / `maxPersistedQueriesPerPrincipal`, so a client
+   * that follows a query is not sent `409 must-refetch` in the moment between two long-polls (#90).
+   * `0` restores the old rule (only a parked request protects a query).
+   */
+  queryInUseGraceMs?: number;
   /** Per-step and materialized output tuple work budget for stateful DBSP queries (default: `500_000`). */
   maxQueryWorkBudget?: number;
   defaultSchema?: string;
@@ -296,6 +306,9 @@ const DEFAULT_QUEUED_SNAPSHOTS_PER_SLOT = 16;
 const INFLIGHT_WAL_REPLAY_PAGE_SIZE = 128;
 const DEFAULT_MAX_PERSISTED_QUERIES = 4096;
 const DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL = 512;
+const DEFAULT_QUERY_IN_USE_GRACE_MS = 60_000;
+/** At most one log line per kind of limit event in this window. */
+const QUERY_LIMIT_LOG_INTERVAL_MS = 10_000;
 
 /** PostgreSQL types where SQL `=` matches `canonicalValueKey(coerceTypedValue(v))` 1:1 (no trailing-space/scale quirks). */
 const EXACT_EQUALITY_PARTITION_TYPES = new Set([
@@ -1041,6 +1054,11 @@ export class LiveQueryManager {
   private readonly queuedWakes = new Map<string, Promise<void>>();
   private readonly maxPersistedQueries: number;
   private readonly maxPersistedQueriesPerPrincipal: number;
+  private readonly queryInUseGraceMs: number;
+  private readonly queryLimitLog = new Map<
+    string,
+    { lastLoggedAtMs: number; suppressed: number }
+  >();
   private readonly maxQueryWorkBudget?: number;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
@@ -1170,6 +1188,10 @@ export class LiveQueryManager {
     this.maxPersistedQueriesPerPrincipal =
       options.maxPersistedQueriesPerPrincipal ??
       DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL;
+    this.queryInUseGraceMs = Math.max(
+      0,
+      options.queryInUseGraceMs ?? DEFAULT_QUERY_IN_USE_GRACE_MS
+    );
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
@@ -2603,8 +2625,21 @@ export class LiveQueryManager {
     this.onQueryError?.(inst.handle, error);
   }
 
-  private isInstanceIdleForEviction(inst: LiveQueryInstance): boolean {
+  /**
+   * Whether `inst` may be deleted to make room for a new query. A query is in use, and kept, while
+   * a request is parked on it, while it is waking, and for `queryInUseGraceMs` after a client last
+   * asked for it. Without the grace window a query that a client follows counts as idle in the
+   * moment between two long-polls, and deleting it then costs that client a 409 and a refetch, and
+   * Postgres a snapshot, only to make room for another client (#90).
+   */
+  private isInstanceIdleForEviction(
+    inst: LiveQueryInstance,
+    nowMs: number
+  ): boolean {
     if (this.inflightWakes.has(inst.handle)) return false;
+    if (nowMs - inst.getLastAccessedAtMs() < this.queryInUseGraceMs) {
+      return false;
+    }
     const maybeConsumers = (
       inst as unknown as { hasActiveConsumers?: () => boolean }
     ).hasActiveConsumers;
@@ -2612,6 +2647,42 @@ export class LiveQueryManager {
       return !maybeConsumers.call(inst);
     }
     return !inst.hasActiveWaiters();
+  }
+
+  /** Logs a limit event at most once per `QUERY_LIMIT_LOG_INTERVAL_MS` per kind, counting the rest. */
+  private logQueryLimitEvent(
+    kind: "refused" | "evicted",
+    fields: Record<string, unknown>
+  ): void {
+    const nowMs = Date.now();
+    let entry = this.queryLimitLog.get(kind);
+    if (!entry) {
+      entry = { lastLoggedAtMs: -Infinity, suppressed: 0 };
+      this.queryLimitLog.set(kind, entry);
+    }
+    if (nowMs - entry.lastLoggedAtMs < QUERY_LIMIT_LOG_INTERVAL_MS) {
+      entry.suppressed++;
+      return;
+    }
+    const line = {
+      level: kind === "refused" ? "warn" : "info",
+      msg:
+        kind === "refused"
+          ? "live query limit reached: every query is in use, so a new one was refused with 503"
+          : "live query limit reached: deleted the least recently used query that no client is following",
+      ...fields,
+      ...(entry.suppressed > 0
+        ? { sinceLastLog: entry.suppressed + 1 }
+        : {}),
+      queryInUseGraceMs: this.queryInUseGraceMs,
+    };
+    entry.lastLoggedAtMs = nowMs;
+    entry.suppressed = 0;
+    if (kind === "refused") {
+      console.warn(JSON.stringify(line));
+    } else {
+      console.log(JSON.stringify(line));
+    }
   }
 
   private hardEvictInstance(inst: LiveQueryInstance): void {
@@ -2652,6 +2723,7 @@ export class LiveQueryManager {
   }
 
   private enforcePersistentQueryQuotasBeforeCreate(principalId?: string): void {
+    const nowMs = Date.now();
     // 1. Per-principal persistent-query quota (`maxPersistedQueriesPerPrincipal`)
     if (principalId && this.maxPersistedQueriesPerPrincipal > 0) {
       const inflightForPrincipal =
@@ -2669,7 +2741,7 @@ export class LiveQueryManager {
             if (
               cand &&
               !cand.isInvalidated() &&
-              this.isInstanceIdleForEviction(cand) &&
+              this.isInstanceIdleForEviction(cand, nowMs) &&
               (!oldestVictim ||
                 cand.getLastAccessedAtMs() < oldestVictim.getLastAccessedAtMs())
             ) {
@@ -2678,10 +2750,19 @@ export class LiveQueryManager {
           }
         }
         if (!oldestVictim) {
+          this.logQueryLimitEvent("refused", {
+            limit: "ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY",
+            maxPersistedQueriesPerPrincipal: this.maxPersistedQueriesPerPrincipal,
+          });
           throw new LiveQueryQuotaExceededError(
-            `Per-tenant live query quota exceeded (maxPersistedQueriesPerPrincipal=${this.maxPersistedQueriesPerPrincipal})`
+            `Live query limit reached: this caller already has ${this.maxPersistedQueriesPerPrincipal} live queries in use (maxPersistedQueriesPerPrincipal, ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY). Retry later.`
           );
         }
+        this.logQueryLimitEvent("evicted", {
+          limit: "ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY",
+          maxPersistedQueriesPerPrincipal: this.maxPersistedQueriesPerPrincipal,
+          idleForMs: nowMs - oldestVictim.getLastAccessedAtMs(),
+        });
         this.hardEvictInstance(oldestVictim);
       }
     }
@@ -2695,7 +2776,10 @@ export class LiveQueryManager {
         let oldestSelfVictim: LiveQueryInstance | null = null;
         let oldestGlobalVictim: LiveQueryInstance | null = null;
         for (const cand of this.byHandle.values()) {
-          if (cand.isInvalidated() || !this.isInstanceIdleForEviction(cand)) {
+          if (
+            cand.isInvalidated() ||
+            !this.isInstanceIdleForEviction(cand, nowMs)
+          ) {
             continue;
           }
           if (
@@ -2717,10 +2801,19 @@ export class LiveQueryManager {
         }
         const victim = oldestSelfVictim ?? oldestGlobalVictim;
         if (!victim) {
+          this.logQueryLimitEvent("refused", {
+            limit: "ELECTRIC_LIVE_MAX_QUERIES",
+            maxPersistedQueries: this.maxPersistedQueries,
+          });
           throw new LiveQueryQuotaExceededError(
-            `Global live query quota exceeded (maxPersistedQueries=${this.maxPersistedQueries})`
+            `Live query limit reached: all ${this.maxPersistedQueries} live queries are in use (maxPersistedQueries, ELECTRIC_LIVE_MAX_QUERIES). Retry later.`
           );
         }
+        this.logQueryLimitEvent("evicted", {
+          limit: "ELECTRIC_LIVE_MAX_QUERIES",
+          maxPersistedQueries: this.maxPersistedQueries,
+          idleForMs: nowMs - victim.getLastAccessedAtMs(),
+        });
         this.hardEvictInstance(victim);
       }
     }
