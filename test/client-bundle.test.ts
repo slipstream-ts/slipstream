@@ -312,6 +312,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     }> | null = null;
 
     try {
+      const requests: Array<{ url: URL; init?: RequestInit }> = [];
       liveQuery = createLiveQuery<{
         id: number;
         label: string;
@@ -321,7 +322,10 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
         sql: `SELECT id, label, cents FROM items WHERE org_id = $1 ORDER BY id DESC`,
         params: [10],
         method: "POST",
-        liveSse: true,
+        fetchClient: (input, init) => {
+          requests.push({ url: new URL(String(input)), init });
+          return fetch(input, init);
+        },
         headers: {
           Authorization: async () => {
             tokenCalls++;
@@ -371,6 +375,18 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       };
       await server.liveQueryManager.applyTransaction(tx);
       await updatedPromise;
+
+      assert.equal(requests[0]?.url.searchParams.has("live_sse"), false);
+      const live = requests.find(({ url }) => url.searchParams.has("live"));
+      assert.equal(live?.url.searchParams.get("live_sse"), "true");
+      for (const { url, init } of requests) {
+        assert.equal(init?.method, "POST");
+        assert.equal(url.searchParams.has("sql"), false);
+        assert.equal(url.searchParams.has("params"), false);
+        const body = JSON.parse(String(init?.body));
+        assert.match(body.sql, /SELECT id, label, cents/);
+        assert.deepEqual(body.params, [10]);
+      }
 
       assert.deepEqual(liveQuery.rows, [
         { id: 3, label: "Ultra", cents: 9223372036854775200n },
