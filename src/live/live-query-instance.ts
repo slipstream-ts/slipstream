@@ -71,7 +71,7 @@ import {
   type SharedRightTableDescriptor,
   type TableSchemaCatalog,
 } from "./sql-compiler.ts";
-import { canonicalValueKey } from "./sql-evaluator.ts";
+import { canonicalValueKey, shallowEqualRows } from "./sql-evaluator.ts";
 import {
   SqliteIvmStateStore,
   type PersistedLiveQueryIvmMeta,
@@ -1313,7 +1313,7 @@ export class LiveQueryInstance {
             key: evaluated.key,
             value: evaluated.row,
           });
-        } else if (!shallowEqualRowObjects(prevProj, evaluated.row)) {
+        } else if (!shallowEqualRows(prevProj, evaluated.row)) {
           rehydrateOps.push({
             operation: "update",
             key: evaluated.key,
@@ -2496,7 +2496,7 @@ export class LiveQueryInstance {
       } else if (beforeVal !== undefined && finalVal !== null) {
         const beforeProj = projectIfShape(beforeVal);
         const finalProj = projectIfShape(finalVal);
-        if (!shallowEqualRowObjects(beforeProj, finalProj)) {
+        if (!shallowEqualRows(beforeProj, finalProj)) {
           ops.push({
             operation: "update",
             key,
@@ -2504,7 +2504,7 @@ export class LiveQueryInstance {
             oldValue: beforeProj,
             storedRow: finalVal,
           });
-        } else if (!shallowEqualRowObjects(beforeVal, finalVal)) {
+        } else if (!shallowEqualRows(beforeVal, finalVal)) {
           // Only unprojected columns changed (e.g. a TOAST-able filter column);
           // keep `shape_rows` fresh without emitting a redundant wire update.
           silentFullRowMutations.push({ kind: "upsert", key, row: finalVal });
@@ -2963,7 +2963,7 @@ export class LiveQueryInstance {
         });
       } else {
         const oldRank = hasOrderBy ? prevRanks.get(newKey) : undefined;
-        if (!shallowEqualRowObjects(oldVal, newVal) || oldRank !== rank) {
+        if (!shallowEqualRows(oldVal, newVal) || oldRank !== rank) {
           pendingOps.push({
             operation: "update",
             key: newKey,
@@ -3193,16 +3193,6 @@ function computeRankMap(
     ranks.set(key, r++);
   }
   return ranks;
-}
-
-function shallowEqualRowObjects(a: RowData, b: RowData): boolean {
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) return false;
-  for (const k of aKeys) {
-    if (canonicalValueKey(a[k]) !== canonicalValueKey(b[k])) return false;
-  }
-  return true;
 }
 
 function getOrCreateDeltaList(
