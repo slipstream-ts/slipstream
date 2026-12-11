@@ -920,7 +920,7 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     const moved = (await poll((m) => m.headers.event === "move-out")).find((m) => m.headers.event === "move-out");
     assert.ok(moved, "a move-out is delivered");
     assert.ok(
-      moved.headers.patterns!.some((p) => tags[0]!.split("|")[p.pos] === p.value),
+      moved.headers.patterns!.some((p) => tags[0]!.split("/")[p.pos] === p.value),
       `no pattern ${JSON.stringify(moved.headers.patterns)} matches the row's tag ${tags[0]}`
     );
     const [left] = await admin.query(

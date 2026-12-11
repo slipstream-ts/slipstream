@@ -44,7 +44,7 @@ import {
 import { ShapeValidationError, buildRowKey, computeShapeKey } from "./key.ts";
 import { PartitionRegistry } from "./partitions.ts";
 import { ShapeInstance } from "./shape-instance.ts";
-import { compileSubqueryPlan } from "./subquery-tags.ts";
+import { SUBQUERY_TAG_FORMAT, compileSubqueryPlan } from "./subquery-tags.ts";
 
 interface ShapeRoutingMeta {
   eq?: { col: string; val: string };
@@ -305,6 +305,13 @@ export class ShapeManager {
 
   private rehydratePersistedShapes(deferPublicationRestore = false): void {
     const restoredInstances: ShapeInstance[] = [];
+    // Subquery shapes whose logs were written with another tag format are dropped: a client
+    // resuming one would get tags in two formats and keep or lose the wrong rows. Its next
+    // request gets a 409 with a new handle and it syncs again in the current format.
+    const storedTagFormat = this.store.getSubqueryTagFormat?.();
+    const dropOldTagFormat =
+      this.store.setSubqueryTagFormat !== undefined &&
+      storedTagFormat !== SUBQUERY_TAG_FORMAT;
 
     for (const handle of this.store.listHandles()) {
       if (handle.startsWith("lq-")) continue;
@@ -328,6 +335,16 @@ export class ShapeManager {
           continue;
         }
         whereFilter = restored.filter;
+      }
+      if (dropOldTagFormat && whereFilter && whereFilter.subqueries.length > 0) {
+        this.onShapeError?.(
+          handle,
+          new Error(
+            `Dropping persisted shape ${handle}: its row tags were written in subquery tag format ${storedTagFormat ?? 1}, this server writes format ${SUBQUERY_TAG_FORMAT}`
+          )
+        );
+        this.store.deleteShape(handle);
+        continue;
       }
 
       this.recordKnownRelation(meta.relation, false);
@@ -467,6 +484,9 @@ export class ShapeManager {
       if (!failedHandles.has(inst.handle)) {
         ensureRehydratedDependencies(inst, new Set());
       }
+    }
+    if (dropOldTagFormat) {
+      this.store.setSubqueryTagFormat!(SUBQUERY_TAG_FORMAT);
     }
     if (interruptedDependencyHandles.size > 0) {
       this.store.setPendingDependencyFlush?.([]);

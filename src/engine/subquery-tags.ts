@@ -306,14 +306,43 @@ export function encodeRowSubqueryKey(
 }
 
 /**
- * Computes `tags` and `active_conditions` for a row matching a subquery-backed Shape.
+ * Separator between the slots of a tag. Upstream joins slots with `/`
+ * (`Electric.Shapes.Querying.tags_sql/3`), and the TanStack client splits on it
+ * (`parseTag` in `@tanstack/electric-db-collection`'s `tag-index.ts`). Slots are md5 hex
+ * digests, `1` or empty, so they never contain the separator.
+ */
+export const TAG_SLOT_SEPARATOR = "/";
+
+/** The slot of a plain (non-subquery) condition that is part of a tag's OR branch. */
+export const PLAIN_CONDITION_SLOT = "1";
+
+/**
+ * The wire format of `tags`, `active_conditions` and move patterns this server writes.
+ * Stored shape logs written with an older format are dropped at startup (their clients get
+ * a 409 and a new handle), so a client never sees two formats in one shape.
  *
- * Tag format:
- * - Each positive subquery position has a slot `0 .. numPositivePositions - 1` (or by DNF position).
- * - For each active disjunct containing positive subquery positions, builds a pipe-delimited tag
- *   with hashed values in matching positions and `""` in unconstrained slots.
- * - `active_conditions`: boolean per position in `plan.positions` when `plan.positions.length > 1`
- *   and `disjuncts.length > 1` (e.g. `OR` predicates).
+ * - 1: slots joined with `|`, one slot per positive subquery, tags only for the OR
+ *   branches that held, `active_conditions` only for filters with more than one branch.
+ * - 2: the upstream format (see `computeRowSubqueryMetadata`).
+ */
+export const SUBQUERY_TAG_FORMAT = 2;
+
+/**
+ * Computes `tags` and `active_conditions` for a row of a subquery-backed Shape, in the
+ * format the current upstream server writes (`Electric.Shapes.Querying.tags_sql/3` and
+ * `active_conditions_sql/1`) and the TanStack client reads:
+ *
+ * - one tag for every OR branch (disjunct) of the filter, in plan order, whether or not the
+ *   branch holds for the row;
+ * - each tag has one slot per condition (plan position), joined with `/`: the value hash for
+ *   a subquery condition of that branch (`IN` and `NOT IN`; a NULL value hashes the `NULL`
+ *   sentinel), `1` for a plain condition of that branch, empty for a condition the branch
+ *   does not have;
+ * - `active_conditions` has one entry per condition, saying whether it holds for the row now.
+ *
+ * Clients learn the branches from the empty slots of the first tags they see, and keep a
+ * row while some branch has all its conditions active. A move-out `{pos, value}` makes the
+ * condition at `pos` inactive for the rows with `value` in that slot.
  */
 export function computeRowSubqueryMetadata(options: {
   plan: CompiledSubqueryPlan;
@@ -324,7 +353,7 @@ export function computeRowSubqueryMetadata(options: {
   depHandles: ReadonlyMap<number, string>;
 }): {
   tags: MoveTag[];
-  activeConditions?: boolean[];
+  activeConditions: boolean[];
 } {
   const { plan, row, relation, params, subqueryValues, depHandles } = options;
 
@@ -345,44 +374,39 @@ export function computeRowSubqueryMetadata(options: {
     );
   });
 
-  const positiveSubPositions = plan.positiveSubqueryPositions;
+  const slots: string[] = plan.positions.map((posInfo) =>
+    posInfo.isSubquery
+      ? subqueryTagSlot(plan, posInfo, row, params, relation, depHandles)
+      : PLAIN_CONDITION_SLOT
+  );
 
-  const tags: MoveTag[] = [];
-  const seenTags = new Set<string>();
+  const tags: MoveTag[] = plan.disjuncts.map((disj) =>
+    plan.positions
+      .map((posInfo) => (disj.posSet.has(posInfo.position) ? slots[posInfo.position]! : ""))
+      .join(TAG_SLOT_SEPARATOR)
+  );
 
-  if (positiveSubPositions.length > 0) {
-    for (const disj of plan.disjuncts) {
-      if (!disj.hasAnyPositiveSub) continue;
-      const disjActive = disj.positions.every((p) => posTruth[p] === true);
-      if (!disjActive) continue;
+  return { tags, activeConditions: posTruth };
+}
 
-      const segments = positiveSubPositions.map((sp) => {
-        if (!disj.posSet.has(sp.position)) {
-          return "";
-        }
-        // The same key the membership test compares (numeric 1.5 for a row holding 1.50),
-        // so that the move-out for a dependency value finds this tag.
-        const typedKey = subqueryRowTagKey(sp.ast, row, params, relation);
-        const namespacedKey =
-          typedKey === undefined ? encodeRowSubqueryKey(sp, row) : typedKey;
-        if (!namespacedKey) return "";
-        const depHandle =
-          depHandles.get(sp.dependencyIndex) ?? `dep-${sp.dependencyIndex}`;
-        return makeSubqueryValueHash(plan.stackId, depHandle, namespacedKey);
-      });
-
-      const tag = segments.join("|");
-      if (!seenTags.has(tag)) {
-        seenTags.add(tag);
-        tags.push(tag);
-      }
-    }
-  }
-
-  const activeConditions =
-    plan.disjuncts.length > 1 ? posTruth : undefined;
-
-  return { tags, activeConditions };
+/** The hash a row carries in the slot of a subquery condition. */
+function subqueryTagSlot(
+  plan: CompiledSubqueryPlan,
+  sp: DnfSubqueryPosition,
+  row: RowData,
+  params: Record<string, unknown> | undefined,
+  relation: RelationInfo,
+  depHandles: ReadonlyMap<number, string>
+): string {
+  // The same key the membership test compares (numeric 1.5 for a row holding 1.50),
+  // so that the move-out for a dependency value finds this tag.
+  const typedKey = subqueryRowTagKey(sp.ast, row, params, relation);
+  const namespacedKey =
+    (typedKey === undefined ? encodeRowSubqueryKey(sp, row) : typedKey) ??
+    namespaceSubqueryScalar(null);
+  const depHandle =
+    depHandles.get(sp.dependencyIndex) ?? `dep-${sp.dependencyIndex}`;
+  return makeSubqueryValueHash(plan.stackId, depHandle, namespacedKey);
 }
 
 /**
@@ -405,7 +429,8 @@ export function buildMoveOutPatterns(options: {
   const positiveSubPositions = plan.positiveSubqueryPositions;
 
   const patterns: MovePattern[] = [];
-  positiveSubPositions.forEach((sp, slotIdx) => {
+  // `pos` is the condition's slot in every tag: its plan position.
+  positiveSubPositions.forEach((sp) => {
     if (sp.dependencyIndex !== dependencyIndex) return;
     const keys = subqueryMoveOutKeys(
       sp.ast,
@@ -415,7 +440,7 @@ export function buildMoveOutPatterns(options: {
     );
     for (const nsVal of keys) {
       patterns.push({
-        pos: slotIdx,
+        pos: sp.position,
         value: makeSubqueryValueHash(plan.stackId, depHandle, nsVal),
       });
     }
@@ -424,12 +449,12 @@ export function buildMoveOutPatterns(options: {
 }
 
 /**
- * Checks if a pipe-delimited `MoveTag` matches a `MovePattern` (`{ pos, value }`).
+ * Checks if a `/`-delimited `MoveTag` matches a `MovePattern` (`{ pos, value }`).
  */
 export function doesTagMatchPattern(
   tag: MoveTag,
   pattern: MovePattern
 ): boolean {
-  const parts = tag.split("|");
+  const parts = tag.split(TAG_SLOT_SEPARATOR);
   return parts[pattern.pos] === pattern.value;
 }

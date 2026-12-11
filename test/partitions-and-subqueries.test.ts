@@ -253,7 +253,12 @@ describe("Partitioned Tables & Multi-Level Subquery Shapes", () => {
         (m) => isChangeMessage(m) && m.value.id === "t-1"
       );
       assert.ok(t1Insert && isChangeMessage(t1Insert));
-      assert.equal(t1Insert.headers.tags?.length, 1);
+      // One tag per OR branch, one `/`-separated slot per condition (the upstream format):
+      // the subquery's value hash in branch 0, `1` for `pinned = true` in branch 1.
+      const t1Tags = t1Insert.headers.tags ?? [];
+      assert.equal(t1Tags.length, 2);
+      assert.match(t1Tags[0]!, /^[0-9a-f]{32}\/$/);
+      assert.equal(t1Tags[1], "/1");
       assert.deepEqual(t1Insert.headers.active_conditions, [true, false]);
 
       // Upgrade `org-2` from 'free' -> 'pro' at the root of the 3-level hierarchy!

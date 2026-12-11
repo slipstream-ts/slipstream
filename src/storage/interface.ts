@@ -99,6 +99,13 @@ export interface ShapeLogStore {
   getPendingDependencyFlush?(): string[];
   setPendingDependencyFlush?(handles: string[]): void;
 
+  /**
+   * The format of subquery row tags the stored shape logs were written in (see
+   * `SUBQUERY_TAG_FORMAT`); `undefined` for a store written before it was recorded.
+   */
+  getSubqueryTagFormat?(): number | undefined;
+  setSubqueryTagFormat?(format: number): void;
+
   appendBatch(
     handle: string,
     entries: StoredLogEntry[],

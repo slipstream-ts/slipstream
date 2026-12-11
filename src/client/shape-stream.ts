@@ -17,8 +17,6 @@ import {
   isControlMessage,
   isEventMessage,
   type ChangeMessage,
-  type MovePattern,
-  type MoveTag,
   type ReplicaMode,
   type RowData,
   type ShapeLogMessage,
@@ -45,12 +43,9 @@ import {
   type SyncEngineBuildRequestArgs,
 } from "./transport.ts";
 
-export { FetchBackoffError, parseRetryAfterMs };
+import { MoveTagTracker } from "./move-tags.ts";
 
-function doesTagMatchPattern(tag: MoveTag, pattern: MovePattern): boolean {
-  const parts = tag.split("|");
-  return parts[pattern.pos] === pattern.value;
-}
+export { FetchBackoffError, parseRetryAfterMs };
 
 export type ShapeHeaderValueProvider = ClientHeaderValueProvider;
 
@@ -500,7 +495,7 @@ export type ShapeSubscriber<T extends RowData = RowData> = (data: {
 export class Shape<T extends RowData = RowData> {
   public readonly stream: ShapeStream;
   private readonly data = new Map<string, T>();
-  private readonly rowTags = new Map<string, Set<string>>();
+  private readonly rowTags = new MoveTagTracker();
   private readonly subscribers = new Set<ShapeSubscriber<T>>();
   private readonly stateListeners = new Set<() => void>();
   private unsubscribeStream: (() => void) | null = null;
@@ -521,7 +516,7 @@ export class Shape<T extends RowData = RowData> {
 
     this.stream.onReset(() => {
       this.data.clear();
-      this.rowTags.clear();
+      this.rowTags.reset();
       this.notifyStateListeners();
     });
 
@@ -539,7 +534,7 @@ export class Shape<T extends RowData = RowData> {
         if (isControlMessage(msg)) {
           if (msg.headers.control === "must-refetch") {
             this.data.clear();
-            this.rowTags.clear();
+            this.rowTags.reset();
           } else if (msg.headers.control === "up-to-date") {
             sawUpToDate = true;
           }
@@ -548,21 +543,11 @@ export class Shape<T extends RowData = RowData> {
 
         if (isEventMessage(msg)) {
           if (msg.headers.event === "move-out") {
-            for (const [key, tagSet] of Array.from(this.rowTags.entries())) {
-              for (const tag of Array.from(tagSet)) {
-                if (
-                  msg.headers.patterns.some((pat) =>
-                    doesTagMatchPattern(tag, pat)
-                  )
-                ) {
-                  tagSet.delete(tag);
-                }
-              }
-              if (tagSet.size === 0) {
-                this.rowTags.delete(key);
-                this.data.delete(key);
-              }
+            for (const key of this.rowTags.moveOut(msg.headers.patterns)) {
+              this.data.delete(key);
             }
+          } else if (msg.headers.event === "move-in") {
+            this.rowTags.moveIn(msg.headers.patterns);
           }
           continue;
         }
@@ -570,31 +555,24 @@ export class Shape<T extends RowData = RowData> {
         const op = msg.headers.operation;
         if (op === "insert") {
           this.data.set(msg.key, { ...(msg.value as T) });
-          if (msg.headers.tags && msg.headers.tags.length > 0) {
-            const existingTags = this.rowTags.get(msg.key) ?? new Set<string>();
-            for (const t of msg.headers.tags) existingTags.add(t);
-            this.rowTags.set(msg.key, existingTags);
-          }
+          this.rowTags.apply(
+            msg.key,
+            msg.headers.tags,
+            msg.headers.removed_tags,
+            msg.headers.active_conditions
+          );
         } else if (op === "update") {
           const prev = this.data.get(msg.key);
           this.data.set(msg.key, {
             ...(prev ?? ({} as T)),
             ...(msg.value as T),
           });
-          if (msg.headers.removed_tags || msg.headers.tags) {
-            const tagSet = this.rowTags.get(msg.key) ?? new Set<string>();
-            if (msg.headers.removed_tags) {
-              for (const rt of msg.headers.removed_tags) tagSet.delete(rt);
-            }
-            if (msg.headers.tags) {
-              for (const nt of msg.headers.tags) tagSet.add(nt);
-            }
-            if (tagSet.size > 0) {
-              this.rowTags.set(msg.key, tagSet);
-            } else {
-              this.rowTags.delete(msg.key);
-            }
-          }
+          this.rowTags.apply(
+            msg.key,
+            msg.headers.tags,
+            msg.headers.removed_tags,
+            msg.headers.active_conditions
+          );
         } else if (op === "delete") {
           this.data.delete(msg.key);
           this.rowTags.delete(msg.key);

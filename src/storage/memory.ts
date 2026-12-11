@@ -101,6 +101,16 @@ export class MemoryShapeLogStore implements ShapeLogStore {
     this.pendingDependencyFlush = [...handles];
   }
 
+  private subqueryTagFormat: number | undefined;
+
+  getSubqueryTagFormat(): number | undefined {
+    return this.subqueryTagFormat;
+  }
+
+  setSubqueryTagFormat(format: number): void {
+    this.subqueryTagFormat = format;
+  }
+
   initShape(meta: StoredShapeMeta): void {
     const initialCheckpoints: ShapeLogOffset[] = [];
     if (meta.snapshotEndOffset) {

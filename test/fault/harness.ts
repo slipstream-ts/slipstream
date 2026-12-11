@@ -11,6 +11,7 @@ import net from "node:net";
 import path from "node:path";
 import { after } from "node:test";
 import { fileURLToPath } from "node:url";
+import { MoveTagTracker } from "../../src/client/move-tags.ts";
 import { parsePostgresUrl, PostgresWireClient } from "../../src/pg/wire.ts";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -255,11 +256,12 @@ export interface Msg {
   headers: {
     operation?: string;
     control?: string;
-    /** subquery shapes: "move-out" removes `tags` matching `patterns` from every row */
+    /** subquery shapes: "move-out" makes the condition at `pos` inactive for rows with `value` there */
     event?: string;
     patterns?: { pos: number; value: string }[];
     tags?: string[];
     removed_tags?: string[];
+    active_conditions?: boolean[];
   };
 }
 
@@ -284,8 +286,8 @@ export interface FollowerStats {
  */
 export class ShapeFollower {
   readonly rows = new Map<string, Row>();
-  /** subquery shapes: the reasons (tags) each row is in the shape; a row with none left is gone */
-  private readonly rowTags = new Map<string, Set<string>>();
+  /** subquery shapes: row tags and active conditions, by the rules of the TanStack client */
+  private readonly rowTags = new MoveTagTracker();
   readonly stats: FollowerStats = {
     requests: 0,
     networkErrors: 0,
@@ -333,7 +335,7 @@ export class ShapeFollower {
 
   private reset(): void {
     this.rows.clear();
-    this.rowTags.clear();
+    this.rowTags.reset();
     this.handle = null;
     this.offset = "-1";
   }
@@ -403,19 +405,11 @@ export class ShapeFollower {
           continue;
         }
         if (m.headers.event === "move-out") {
-          // Same rule as the Electric client: drop every tag a pattern matches, and drop the
-          // row when its last tag goes.
-          const patterns = m.headers.patterns ?? [];
-          for (const [key, tags] of [...this.rowTags]) {
-            for (const tag of [...tags]) {
-              const parts = tag.split("|");
-              if (patterns.some((p) => parts[p.pos] === p.value)) tags.delete(tag);
-            }
-            if (tags.size === 0) {
-              this.rowTags.delete(key);
-              this.rows.delete(key);
-            }
-          }
+          for (const key of this.rowTags.moveOut(m.headers.patterns ?? [])) this.rows.delete(key);
+          continue;
+        }
+        if (m.headers.event === "move-in") {
+          this.rowTags.moveIn(m.headers.patterns ?? []);
           continue;
         }
         if (!m.key || !m.headers.operation) continue;
@@ -443,12 +437,8 @@ export class ShapeFollower {
   }
 
   private applyTags(m: Msg): void {
-    if (!m.key || (!m.headers.tags && !m.headers.removed_tags)) return;
-    const tags = this.rowTags.get(m.key) ?? new Set<string>();
-    for (const t of m.headers.removed_tags ?? []) tags.delete(t);
-    for (const t of m.headers.tags ?? []) tags.add(t);
-    if (tags.size > 0) this.rowTags.set(m.key, tags);
-    else this.rowTags.delete(m.key);
+    if (!m.key) return;
+    this.rowTags.apply(m.key, m.headers.tags, m.headers.removed_tags, m.headers.active_conditions);
   }
 
   /** Rows keyed by primary key column value, for comparison with Postgres. */

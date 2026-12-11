@@ -605,6 +605,23 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     }
   }
 
+  getSubqueryTagFormat(): number | undefined {
+    const row = this.db
+      .prepare(`SELECT value FROM replication_meta WHERE key = 'subquery_tag_format'`)
+      .get() as { value: string } | undefined;
+    if (!row) return undefined;
+    const n = Number(row.value);
+    return Number.isInteger(n) ? n : undefined;
+  }
+
+  setSubqueryTagFormat(format: number): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO replication_meta (key, value) VALUES ('subquery_tag_format', ?)`
+      )
+      .run(String(format));
+  }
+
   initShape(meta: StoredShapeMeta): void {
     const cps: ShapeLogOffset[] = [];
     this.withWriteTx(() => {
