@@ -1927,6 +1927,7 @@ export class LiveQueryManager {
 
     const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
+    const prevSharedEntryLsns = new Map<{ lastAppliedLsn: bigint }, bigint>();
     const affectedInFlightPhase2 = new Set<{
       inst: LiveQueryInstance;
       error: Error | null;
@@ -2129,6 +2130,9 @@ export class LiveQueryManager {
         if (tx.lsn > 0n) {
           for (const entry of activeSharedEntriesForTx) {
             if (tx.lsn > entry.lastAppliedLsn) {
+              if (!prevSharedEntryLsns.has(entry)) {
+                prevSharedEntryLsns.set(entry, entry.lastAppliedLsn);
+              }
               entry.lastAppliedLsn = tx.lsn;
             }
             this.ivmStore.updateQueryLastAppliedLsn(
@@ -2165,23 +2169,30 @@ export class LiveQueryManager {
         runBody();
       }
     } catch (err) {
+      // Restore in-memory shared-join replay fences so a rolled-back transaction is
+      // never skipped when Postgres resends it after recovery.
+      for (const [entry, prevLsn] of prevSharedEntryLsns) {
+        entry.lastAppliedLsn = prevLsn;
+      }
+      // Clean up shapes that were already evicted in memory for TRUNCATE so a
+      // rolled-back SQLite transaction cannot rehydrate them as live on restart.
+      for (const inst of truncatedInstances) {
+        try {
+          this.store.deleteShape(inst.handle);
+        } catch {
+          // Best-effort cleanup
+        }
+      }
       // The store failing to write (volume full, I/O error) is not the queries' fault,
       // and SQLite rolled back the whole transaction. Fail the WAL commit instead:
       // nothing of it is stored, the LSN is not acknowledged, and Postgres resends it (#130).
       if (isStorageWriteError(err)) throw err;
       const error = err instanceof Error ? err : new Error(String(err));
       // If the outer SQLite transaction rolled back, invalidate all affected shapes so
-      // in-memory state never diverges from SQLite, and clean up truncated shapes.
+      // in-memory state never diverges from SQLite.
       for (const inst of affected) {
         if (!inst.isInvalidated()) {
           this.isolateQueryError(inst, error);
-        }
-      }
-      for (const inst of truncatedInstances) {
-        try {
-          this.store.deleteShape(inst.handle);
-        } catch {
-          // Best-effort cleanup
         }
       }
       throw err;
