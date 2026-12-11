@@ -216,6 +216,37 @@ describe("Shape Log compaction and SQLite crash/restart recovery", () => {
     }
   });
 
+  it("updates existing rows without insert probes and still inserts missing rows", () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    try {
+      const handle = "items";
+      store.initShape({
+        handle, shapeKey: handle, definition: { schema: "public", table: "items", replica: "default" },
+        schema: {}, snapshotLsn: 1n, latestOffset: "0_0", minValidOffset: "-1", createdAtMs: 0,
+      });
+      const db = store.getSharedSqliteHandle().db;
+      db.exec(`
+        CREATE TEMP TABLE probes (key TEXT);
+        CREATE TEMP TRIGGER track_inserts BEFORE INSERT ON shape_rows
+        BEGIN INSERT INTO probes VALUES (NEW.row_key); END;
+      `);
+      for (const n of [1, 2]) {
+        const row = { id: "1", counter: String(n) };
+        // First update has no stored row, second one does.
+        const offset = `${n}_0` as const;
+        store.appendBatch(handle, [{
+          txOffset: BigInt(n), opOffset: 0, offset, key: "1", operation: "update",
+          message: { key: "1", value: row, headers: { operation: "update" }, offset },
+        }], [{ kind: "upsert", key: "1", row }], offset);
+        assert.equal(store.getShapeStats(handle).rowCount, 1);
+        assert.deepEqual(store.getRowState(handle, "1"), row);
+      }
+      assert.equal(db.prepare("SELECT * FROM probes").all().length, 1);
+    } finally {
+      store.close();
+    }
+  });
+
   it("maintains exact rowCount/logEntries without triggers and enables incremental auto_vacuum on disk", async () => {
     const tmpDir = mkdtempSync(path.join(tmpdir(), "electric-ts-vacuum-"));
     const dbFile = path.join(tmpDir, "shapes.sqlite");
