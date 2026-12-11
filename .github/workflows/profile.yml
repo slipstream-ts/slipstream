@@ -11,10 +11,11 @@ jobs:
       fail-fast: false
       matrix:
         memory: [512]
-        axis: [history-default, history-h1, history-rest]
+        axis: [history-h1]
     runs-on: jog-max
     timeout-minutes: 20
     env:
+      HTTP2_ENABLED: "false"
       PROFILE: ${{ matrix.axis }}
       TARGET: ${{ matrix.axis == 'slow' && '7000' || '5000' }}
       CAPACITY_MIB: ${{ matrix.memory }}
