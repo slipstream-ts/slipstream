@@ -171,17 +171,18 @@ export class LiveQueryStream<T extends RowData = RowData> {
   }
 
   public get rows(): T[] {
-    const entries = [...this.rowsByKey.entries()];
-    const hasRanks = entries.some(([, v]) => v.rank !== undefined);
-    if (hasRanks) {
+    for (const entry of this.rowsByKey.values()) {
+      if (entry.rank === undefined) continue;
+      const entries = [...this.rowsByKey.entries()];
       entries.sort((a, b) => {
         const ra = a[1].rank ?? Number.MAX_SAFE_INTEGER;
         const rb = b[1].rank ?? Number.MAX_SAFE_INTEGER;
         if (ra !== rb) return ra - rb;
         return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
       });
+      return entries.map(([, v]) => v.row);
     }
-    return entries.map(([, v]) => v.row);
+    return Array.from(this.rowsByKey.values(), (entry) => entry.row);
   }
 
   public subscribe(cb: LiveQuerySubscriber<T>): () => void {
@@ -322,7 +323,7 @@ export class LiveQueryStream<T extends RowData = RowData> {
       }
     }
 
-    if (messages.length > 0) {
+    if (messages.length > 0 && this.subscribers.size > 0) {
       const snap = this.rows;
       for (const sub of this.subscribers) {
         void sub(snap, messages);

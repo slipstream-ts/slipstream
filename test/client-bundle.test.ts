@@ -272,6 +272,33 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     assert.equal(visited.size >= 6, true);
   });
 
+  it("preserves insertion order and mixed ranks for stores and direct stream subscribers", async () => {
+    const makeQuery = (ranked = false) => new LiveQueryStream<{ id: number }>({
+      url: "http://electric.local/v1/query",
+      sql: "SELECT id FROM items",
+      subscribe: false,
+      fetchClient: async () => Response.json([
+        ...[3, 1, 2].map((id) => ({
+          key: String(id),
+          value: { id },
+          headers: { operation: "insert", op_position: ranked && id === 2 ? 0 : undefined },
+        })),
+        { headers: { control: "up-to-date" } },
+      ]),
+    });
+    const store = new LiveQuery(makeQuery());
+    await store.waitForUpToDate();
+    assert.deepEqual(store.rows.map((r) => r.id), [3, 1, 2]);
+    store.close();
+
+    const stream = makeQuery(true);
+    const seen: number[][] = [];
+    stream.subscribe((rows) => { seen.push(rows.map((r) => r.id)); });
+    await stream.waitForUpToDate();
+    assert.deepEqual(seen, [[2, 1, 3]]);
+    stream.close();
+  });
+
   it("streams LiveQuery store updates over POST & SSE with custom column parsers, async auth headers, and ORDER BY ranks", async () => {
     const rows: RowData[] = [
       { id: 1, org_id: 10, label: "Starter", cents: "9223372036854775000" },
