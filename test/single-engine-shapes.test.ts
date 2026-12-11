@@ -807,3 +807,76 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
     assert.equal(delta[0]!.key, '"tenant"."items"/"2"');
   });
 });
+
+it("routes ordered changes to both sides of tenant moves and falls back for incomplete rows", async () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new LiveQueryManager({
+    store,
+    snapshotProvider: createMockSnapshotProvider({ "public.items": { relation: itemsRel, rows: [] } }),
+  });
+  try {
+    const subscribe = async (where: string) => {
+      const { instance } = await manager.getOrCreateShape({
+        schema: "public", table: "items", where, replica: "default",
+      });
+      const received: CommittedTransaction[] = [];
+      const apply = instance.applyTransaction.bind(instance);
+      instance.applyTransaction = (tx, ...rest) => {
+        received.push(tx);
+        apply(tx, ...rest);
+      };
+      return { handle: instance.handle, received, rows: () => [...store.getAllRowStates(instance.handle).values()] };
+    };
+    const a = await subscribe("org_id = 10");
+    const b = await subscribe("org_id = 20");
+    const all = await subscribe("org_id > 0");
+    const first = { id: "1", org_id: "10", project_id: "1", title: "a", status: "open" };
+    const second = { ...first, id: "2", org_id: "20" };
+    const edited = { ...first, title: "b" };
+    const moved = { ...edited, org_id: "20" };
+    const insert = (newRow: RowData) => ({ kind: "insert" as const, relation: itemsRel, newRow });
+    const update = (oldRow: RowData | null, newRow: RowData) => ({
+      kind: "update" as const, relation: itemsRel, oldRow, newRow,
+      keyRow: null, unchangedToastColumns: new Set<string>(),
+    });
+    const tx = {
+      xid: 101, lsn: 101n, commitTimestampUs: 1n,
+      changes: [insert(first), insert(second), update(first, edited), update(edited, moved)],
+    };
+    manager.applyTransaction(tx);
+    const [one, two, edit, move] = tx.changes;
+    assert.deepEqual(a.received, [{ ...tx, changes: [one, edit, move] }]);
+    assert.deepEqual(b.received, [{ ...tx, changes: [two, move] }]);
+    assert.deepEqual(all.received, [tx]);
+    assert.deepEqual(a.rows(), []);
+    assert.deepEqual(b.rows(), [moved, second]);
+
+    const fallback = {
+      ...tx, xid: 102, lsn: 102n,
+      changes: [update(second, { ...second, title: "c" }), update(null, first)],
+    };
+    manager.applyTransaction(fallback);
+    assert.equal(a.received[1], fallback);
+    assert.equal(b.received[1], fallback);
+    assert.deepEqual(a.rows(), [first]);
+    assert.deepEqual(b.rows(), [{ ...second, title: "c" }]);
+
+    const toast = update(first, { ...first, status: "closed" });
+    delete toast.newRow.title;
+    toast.unchangedToastColumns.add("title");
+    const partial = { ...tx, xid: 103, lsn: 103n, changes: [insert({ ...second, id: "3" }), toast] };
+    manager.applyTransaction(partial);
+    assert.equal(b.received[2], partial);
+    assert.deepEqual(a.rows(), [{ ...first, status: "closed" }]);
+
+    manager.applyTransaction({
+      ...tx, xid: 104, lsn: 104n,
+      changes: [insert(first), { kind: "truncate", relations: [itemsRel], cascade: false, restartIdentity: false }],
+    });
+    assert.equal(manager.getByHandle(a.handle), undefined);
+    assert.equal(manager.getByHandle(b.handle), undefined);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
