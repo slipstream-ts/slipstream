@@ -78,6 +78,12 @@ export interface ColumnSlot {
   readonly hiddenFromStar?: boolean;
   /** Only resolvable via `tableAlias.name`, skipped during unqualified column lookup. */
   readonly qualifiedOnly?: boolean;
+  /**
+   * An input column that a `USING`/`NATURAL` join merged: an unqualified name means the merged
+   * column, so this one is reachable only qualified. Marked by slot, not by name, so it holds
+   * when the `USING` name differs from the column's by case (#165) and through later joins.
+   */
+  readonly usingMerged?: boolean;
   /** Synthetic internal slot (correlation / sublink / precomputed agg) hidden from unqualified column resolution. */
   readonly internal?: boolean;
 }
@@ -169,10 +175,7 @@ export class RowLayout {
           slot.index
         );
       }
-      if (
-        !slot.qualifiedOnly &&
-        (!slot.hiddenFromStar || !this.mergedUsingByCol.has(slot.name))
-      ) {
+      if (!slot.qualifiedOnly && !slot.usingMerged) {
         let uList = this.byUnqualified.get(colLower);
         if (!uList) {
           uList = [];

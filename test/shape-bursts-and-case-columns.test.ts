@@ -177,6 +177,35 @@ describe("a burst of new shapes (#163)", () => {
     }
   });
 
+  it("requests for a query already waiting in line share its turn: no extra place, no later turn", async () => {
+    const tables = new Map<string, RelationInfo>();
+    for (const t of ["a", "b", "c"]) tables.set(t, tableRel(t, 7100 + t.charCodeAt(0)));
+    const gate = gatedProvider(tables);
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: gate.provider,
+      maxConcurrentSnapshots: 1,
+      maxQueuedSnapshots: 2,
+    });
+    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    try {
+      const a = handler(new Request(shapeUrl("a")));
+      await until(() => gate.waitingSnapshots() === 1, "the first snapshot");
+      const b1 = handler(new Request(shapeUrl("b")));
+      const c = handler(new Request(shapeUrl("c")));
+      await new Promise((r) => setTimeout(r, 10));
+      // The line is full (b, c), but b is in it already: the second b joins its turn.
+      const b2 = handler(new Request(shapeUrl("b")));
+      await new Promise((r) => setTimeout(r, 10));
+      gate.openAll();
+      const answers = await Promise.all([a, b1, c, b2]);
+      assert.deepEqual(answers.map((r) => r.status), [200, 200, 200, 200]);
+      assert.equal(answers[1]!.headers.get("electric-handle"), answers[3]!.headers.get("electric-handle"));
+    } finally {
+      manager.close();
+    }
+  });
+
   it("closing the manager refuses requests still in line", async () => {
     const tables = new Map<string, RelationInfo>([["t0", tableRel("t0", 8000)], ["t1", tableRel("t1", 8001)]]);
     const gate = gatedProvider(tables);
@@ -315,5 +344,67 @@ describe("columns whose names differ only by case (#165)", () => {
     } finally {
       manager.close();
     }
+  });
+});
+
+describe("USING joins and names that differ by case (#165 review)", () => {
+  const rel = (table: string, oid: number, cols: string[]): RelationInfo => ({
+    oid,
+    schema: "public",
+    table,
+    replicaIdentity: "f",
+    columns: cols.map((name, i) => ({
+      name,
+      typeOid: 23,
+      typeName: "int4",
+      typeMod: -1,
+      isKey: i === 0,
+      ...(i === 0 ? { pkIndex: 0 } : {}),
+      notNull: true,
+    })),
+  });
+  const rels = new Map<string, { relation: RelationInfo; rows: RowData[] }>([
+    ["ja", { relation: rel("ja", 9201, ["id", "x"]), rows: [{ id: "1", x: "10" }, { id: "2", x: "20" }] }],
+    ["jb", { relation: rel("jb", 9202, ["id", "y"]), rows: [{ id: "1", y: "100" }, { id: "3", y: "300" }] }],
+    ["jc", { relation: rel("jc", 9203, ["cid", "z"]), rows: [{ cid: "1", z: "7" }] }],
+  ]);
+  const provider: SnapshotProvider = {
+    async getRelationInfo(_s, t) {
+      return rels.get(t)?.relation ?? null;
+    },
+    async queryTableSnapshot(def): Promise<TableSnapshot> {
+      const entry = rels.get(def.table)!;
+      return {
+        relation: entry.relation,
+        lsn: 100n,
+        pgSnapshot: { xmin: 10n, xmax: 10n, xipList: [] },
+        rows: entry.rows.map((r) => ({ ...r })),
+      };
+    },
+  };
+
+  async function rowsOf(sql: string): Promise<string> {
+    const manager = new LiveQueryManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
+    const handler = createLiveQueryHttpHandler({ liveQueryManager: manager });
+    try {
+      const res = await handler(
+        new Request(`http://localhost/v1/query?sql=${encodeURIComponent(sql)}&format=rows`)
+      );
+      const body = await res.text();
+      assert.equal(res.status, 200, body);
+      return body;
+    } finally {
+      manager.close();
+    }
+  }
+
+  it("an unqualified name means the merged column, also when USING spells it in another case", async () => {
+    assert.match(await rowsOf(`SELECT id, x, y FROM ja JOIN jb USING (id)`), /100/);
+    assert.match(await rowsOf(`SELECT id, x, y FROM ja JOIN jb USING ("ID")`), /100/);
+  });
+
+  it("the merged column stays the only unqualified one through a later join", async () => {
+    const body = await rowsOf(`SELECT id, z FROM ja JOIN jb USING (id) JOIN jc ON jc.cid = id`);
+    assert.match(body, /7/);
   });
 });

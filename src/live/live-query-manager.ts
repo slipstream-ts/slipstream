@@ -1034,6 +1034,9 @@ export class LiveQueryManager {
   private readonly snapshotSlotWaiters: SnapshotSlotWaiter[] = [];
   /** Slots handed to a waiter that has not resumed yet; they count as taken. */
   private snapshotSlotsHanded = 0;
+  /** Creations and wakes waiting in line, shared by every request for the same query. */
+  private readonly queuedCreates = new Map<string, Promise<LiveQueryInstance>>();
+  private readonly queuedWakes = new Map<string, Promise<void>>();
   private readonly maxPersistedQueries: number;
   private readonly maxPersistedQueriesPerPrincipal: number;
   private readonly maxQueryWorkBudget?: number;
@@ -2459,21 +2462,44 @@ export class LiveQueryManager {
       return;
     }
 
-    let handed = false;
-    for (;;) {
-      const existingWake = this.inflightWakes.get(inst.handle);
-      if (existingWake) {
-        if (handed) this.returnSnapshotSlot();
-        await existingWake;
-        return;
+    await this.wakeWithSnapshotSlot(inst, false);
+  }
+
+  /**
+   * Wakes `inst`, sharing a wake already running or waiting in line. `handed` is true when a
+   * snapshot slot has just been handed to this call by `handOutSnapshotSlots` (#163).
+   */
+  private async wakeWithSnapshotSlot(
+    inst: LiveQueryInstance,
+    handed: boolean
+  ): Promise<void> {
+    const existingWake = this.inflightWakes.get(inst.handle);
+    if (existingWake) {
+      if (handed) this.returnSnapshotSlot();
+      await existingWake;
+      return;
+    }
+    if (!inst.isHibernated() || inst.isInvalidated()) {
+      if (handed) this.returnSnapshotSlot();
+      return;
+    }
+    if (!handed) {
+      const queued = this.queuedWakes.get(inst.handle);
+      if (queued) return queued;
+      if (!this.hasFreeSnapshotSlot()) {
+        // Every slot is taken: wait in line, once for every request waking this query.
+        const shared = this.waitForSnapshotSlot().then(() =>
+          this.wakeWithSnapshotSlot(inst, true)
+        );
+        this.queuedWakes.set(inst.handle, shared);
+        const forget = () => {
+          if (this.queuedWakes.get(inst.handle) === shared) {
+            this.queuedWakes.delete(inst.handle);
+          }
+        };
+        shared.then(forget, forget);
+        return shared;
       }
-      if (!inst.isHibernated() || inst.isInvalidated()) {
-        if (handed) this.returnSnapshotSlot();
-        return;
-      }
-      if (handed || this.hasFreeSnapshotSlot()) break;
-      await this.waitForSnapshotSlot();
-      handed = true;
     }
     // From here to `inflightWakes.set` nothing awaits, so the slot handed over is taken at once.
     if (handed) this.snapshotSlotsHanded--;
@@ -2752,30 +2778,73 @@ export class LiveQueryManager {
     shapeConfig?: ShapeWireConfig,
     defaultSchema?: string
   ): Promise<LiveQueryInstance> {
-    let handed = false;
-    for (;;) {
-      const existing = this.byQueryKey.get(queryKey);
-      if (existing && !existing.isInvalidated()) {
-        if (handed) this.returnSnapshotSlot();
+    return this.ensureInstanceWithSnapshotSlot(
+      queryKey,
+      sql,
+      params,
+      false,
+      principalId,
+      shapeConfig,
+      defaultSchema
+    );
+  }
+
+  /**
+   * `ensureInstanceForKey`, where `handed` is true when a snapshot slot has just been handed
+   * to this call by `handOutSnapshotSlots` (#163).
+   */
+  private async ensureInstanceWithSnapshotSlot(
+    queryKey: string,
+    sql: string,
+    params: readonly unknown[],
+    handed: boolean,
+    principalId?: string,
+    shapeConfig?: ShapeWireConfig,
+    defaultSchema?: string
+  ): Promise<LiveQueryInstance> {
+    const existing = this.byQueryKey.get(queryKey);
+    if (existing && !existing.isInvalidated()) {
+      if (handed) this.returnSnapshotSlot();
+      existing.touch();
+      if (existing.isHibernated()) {
+        await this.wakeHibernatedInstance(existing);
         existing.touch();
-        if (existing.isHibernated()) {
-          await this.wakeHibernatedInstance(existing);
-          existing.touch();
-        }
-        return existing;
       }
+      return existing;
+    }
 
-      const inflight = this.inflightCreates.get(queryKey);
-      if (inflight) {
-        if (handed) this.returnSnapshotSlot();
-        return inflight;
+    const inflight = this.inflightCreates.get(queryKey);
+    if (inflight) {
+      if (handed) this.returnSnapshotSlot();
+      return inflight;
+    }
+
+    if (!handed) {
+      // Requests for a query already waiting in line share its turn and its creation.
+      const queued = this.queuedCreates.get(queryKey);
+      if (queued) return queued;
+      if (!this.hasFreeSnapshotSlot()) {
+        // Every slot is taken: wait in line (#163).
+        const shared = this.waitForSnapshotSlot().then(() =>
+          this.ensureInstanceWithSnapshotSlot(
+            queryKey,
+            sql,
+            params,
+            true,
+            principalId,
+            shapeConfig,
+            defaultSchema
+          )
+        );
+        this.queuedCreates.set(queryKey, shared);
+        const forget = () => {
+          if (this.queuedCreates.get(queryKey) === shared) {
+            this.queuedCreates.delete(queryKey);
+          }
+        };
+        shared.then(forget, forget);
+        return shared;
       }
-
-      if (handed || this.hasFreeSnapshotSlot()) break;
-      // Every slot is taken: wait in line (#163). Requests for the same query that arrive
-      // meanwhile share the creation of whichever of them gets a slot first.
-      await this.waitForSnapshotSlot();
-      handed = true;
     }
     // From here to `inflightCreates.set` nothing awaits, so the slot handed over is taken at once.
     if (handed) this.snapshotSlotsHanded--;

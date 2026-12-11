@@ -3039,6 +3039,7 @@ function combineStreamsWithJoin(
       index: usingCount + i,
       typeName: s.typeName,
       hiddenFromStar: s.hiddenFromStar || usingHiddenLeft.has(s.index),
+      usingMerged: s.usingMerged || usingHiddenLeft.has(s.index),
     });
   }
 
@@ -3050,6 +3051,7 @@ function combineStreamsWithJoin(
       index: usingCount + leftVisibleCount + i,
       typeName: s.typeName,
       hiddenFromStar: s.hiddenFromStar || usingHiddenRight.has(s.index),
+      usingMerged: s.usingMerged || usingHiddenRight.has(s.index),
     });
   }
 
