@@ -52,11 +52,15 @@
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.2",
     "@types/node": "^22.13.0",
+    "@types/pg": "^8.23.1",
+    "@types/pg-cursor": "^2.7.2",
     "typescript": "^5.8.0"
   },
   "license": "Apache-2.0",
   "dependencies": {
     "@tanstack/db-ivm": "^1.0.0-rc.1.5",
-    "libpg-query": "^18.3.0"
+    "libpg-query": "^18.3.0",
+    "pg": "^8.23.1",
+    "pg-cursor": "^2.22.1"
   }
 }
