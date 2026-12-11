@@ -609,14 +609,9 @@ export class PublicationManager {
         >();
         // Registrations refused on their own, while the table stays for the others.
         const perHandleErrors = new Map<string, Error>();
-        // Tables each shape registered, its `:part:` registrations included.
-        const coverage = new Map<string, Set<string>>();
-        for (const [h, rels] of this.handleRelations.entries()) {
-          const base = baseHandle(h);
-          let set = coverage.get(base);
-          if (!set) coverage.set(base, (set = new Set()));
-          for (const k of rels.keys()) set.add(k);
-        }
+        // Inheritance parents left for the next pass: every registration still on them
+        // arrived after this pass began, and is judged with its own waiter.
+        const toDefer = new Set<string>();
         if (desiredMap.size > 0) {
           const uniqueOids = new Set<number>();
           for (const r of desiredMap.values()) {
@@ -646,6 +641,20 @@ export class PublicationManager {
              JOIN pg_namespace pn ON pn.oid = pc.relnamespace
              WHERE pc.oid IN (${oidList})`
           );
+          // Read after the query: registrations can arrive while it runs.
+          // Tables each shape registered, its `:part:` registrations included.
+          const coverage = new Map<string, Set<string>>();
+          for (const [h, rels] of this.handleRelations.entries()) {
+            const base = baseHandle(h);
+            let set = coverage.get(base);
+            if (!set) coverage.set(base, (set = new Set()));
+            for (const k of rels.keys()) set.add(k);
+          }
+          // Registrations made after this pass began wait for the next one, where their
+          // own waiter is active. Judging them here would make them look like existing
+          // consumers and refuse the table for the shapes that brought its children.
+          const nextPassHandles = new Set(this.pendingWaiters.map((w) => w.handle));
+          for (const w of activeWaiters) nextPassHandles.delete(w.handle);
           const byOid = new Map<
             number,
             {
@@ -685,7 +694,14 @@ export class PublicationManager {
                 // ShapeManager does with `<handle>:part:` registrations). A child that
                 // another shape registered does not make this one right: its rows would
                 // not reach it (a live query on the parent, say).
-                const handles = Array.from(this.relationRefs.get(k)?.handles ?? []);
+                const handles = Array.from(this.relationRefs.get(k)?.handles ?? []).filter(
+                  (h) => !nextPassHandles.has(h)
+                );
+                if (handles.length === 0) {
+                  // Only next-pass registrations are left: leave the table as it is.
+                  toDefer.add(k);
+                  inheritedByKey.delete(k);
+                }
                 const uncoveredBy = new Map<string, PublishedRelation[]>();
                 for (const h of handles) {
                   const covered = coverage.get(baseHandle(h));
@@ -734,6 +750,7 @@ export class PublicationManager {
 
         for (const [k, rel] of desiredMap.entries()) {
           if (toInvalidate.has(k) || toRefuse.has(k)) continue;
+          if (toDefer.has(k) && !pubByKey.has(k)) continue;
           const inPub = pubByKey.get(k);
           if (!inPub) {
             toAdd.set(k, rel);

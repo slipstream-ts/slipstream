@@ -189,6 +189,48 @@ describe("PublicationManager: child tables (#110)", { skip: !pgAvailable }, () =
     await pm.close();
   });
 
+  it("keeps a healthy parent when a registration without its children arrives mid-pass", async () => {
+    await admin.query(`CREATE TABLE mid (id int PRIMARY KEY, val text)`);
+    await admin.query(`CREATE TABLE mid_kid (extra text) INHERITS (mid)`);
+    await admin.query(`CREATE TABLE mid_other (id int PRIMARY KEY)`);
+    const removed: PublishedRelation[][] = [];
+    const pm = manager((rels) => removed.push(rels));
+    const [mid, kid, other] = [await rel("mid"), await rel("mid_kid"), await rel("mid_other")];
+    await Promise.all([pm.addShape("mid-1", mid), pm.addShape("mid-1:part:kid", kid)]);
+    assert.deepEqual(await published(), ["mid", "mid_kid"]);
+
+    // Hold the next pass at its catalog query, as a slow database would.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let reached!: () => void;
+    const atQuery = new Promise<void>((r) => (reached = r));
+    const pmAny = pm as unknown as { execSql: (c: unknown, sql: string) => Promise<unknown> };
+    const execSql = pmAny.execSql.bind(pm);
+    let pausedOnce = false;
+    pmAny.execSql = async (c, sql) => {
+      if (!pausedOnce && sql.includes("inherited_by")) {
+        pausedOnce = true;
+        reached();
+        await held;
+      }
+      return execSql(c, sql);
+    };
+
+    const unrelated = pm.addShape("mid-other-1", other);
+    await atQuery;
+    // A live query on the parent alone arrives while that pass waits.
+    const lone = refusal(pm.addShape("lq-mid", mid));
+    release();
+    await unrelated;
+    const err = await lone;
+    assert.match(err.message, /inherit from it/);
+    // The shape that brought the child keeps its tables.
+    assert.equal(removed.length, 0);
+    assert.deepEqual(await published(), ["mid", "mid_kid", "mid_other"]);
+    await pm.addShape("mid-1", mid);
+    await pm.close();
+  });
+
   it("gives up a parent when one of its children cannot be published", async () => {
     await admin.query(`CREATE TABLE pair (id int PRIMARY KEY, val text)`);
     await admin.query(`CREATE TABLE pair_kid (extra text) INHERITS (pair)`);
