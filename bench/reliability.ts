@@ -538,12 +538,7 @@ export async function runRestartScenario(
         shapesConverged,
         notConvergedShapes: shapeDiffs.length,
         convergeMs,
-        reconnectGapMs: {
-          samples: agg.reconnectGapsMs.length,
-          p50: percentile(agg.reconnectGapsMs, 50),
-          p99: percentile(agg.reconnectGapsMs, 99),
-          max: agg.reconnectGapsMs.length ? Math.max(...agg.reconnectGapsMs) : 0,
-        },
+        reconnectGapMs: agg.reconnectGapsMs,
         shapeAnomalies: agg.anomalies,
         liveSql: lqSummary,
         walLagEndMb: wal.walLagMb,
@@ -1144,10 +1139,9 @@ export async function runDdlAndLiveSqlScenario(
     writerPool = undefined;
 
     // Check convergence on isolated table, DDL table, and multi-table JOIN Live SQL
-    const [[ddlTruth], [isoTruth]] = await Promise.all([
-      pgQuery(`SELECT * FROM ${tDdl}`),
-      pgQuery(`SELECT * FROM ${tIso}`),
-    ]);
+    // Note: `pgQuery` shares one wire connection, so run truth queries sequentially.
+    const [ddlTruth] = await pgQuery(`SELECT * FROM ${tDdl}`);
+    const [isoTruth] = await pgQuery(`SELECT * FROM ${tIso}`);
     const groupByTenant = (rows: Row[]) => {
       const m = new Map<string, Map<string, Row>>();
       for (const r of rows) {
