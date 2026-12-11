@@ -8,6 +8,9 @@
  * Postgres selects, so it is refused with a 400 instead, the same rule the outer filter
  * already follows (`findCollationProblems`).
  *
+ * The conditions outside the subqueries are evaluated by the circuit as well, so a shape with a
+ * subquery also has its citext comparisons there refused.
+ *
  * What is checked, for every subquery, nested ones included:
  * - its WHERE clause, against the subquery's own table: the collation rules of the outer
  *   filter, and every comparison Postgres resolves to a citext operator (case-insensitive);
@@ -27,7 +30,7 @@ export type RelationLookup = (
 ) => Promise<RelationInfo | null | undefined>;
 
 const CITEXT_HINT =
-  "citext compares without regard to case, which the server can't do inside a subquery; cast the column to text (col::text) and compare with lower(...), or compare a column of type text.";
+  "citext compares without regard to case, which the server can't do in a shape with a subquery; cast the column to text (col::text) and compare with lower(...), or compare a column of type text.";
 
 function isCitext(meta: RelationColumn | undefined): boolean {
   return meta !== undefined && meta.typeName.toLowerCase() === "citext";
@@ -57,14 +60,30 @@ function isCitextValued(node: WhereAst, colMap: ColumnMap): boolean {
       const fn = node.fnName.toLowerCase();
       return (
         (fn === "coalesce" || fn === "nullif" || fn === "greatest" || fn === "least") &&
-        node.args.some((a) => isCitextValued(a, colMap))
+        resolvesToCitext(node.args, colMap)
       );
     }
     case "array":
-      return node.elements.some((el) => isCitextValued(el, colMap));
+      return resolvesToCitext(node.elements, colMap);
     default:
       return false;
   }
+}
+
+/**
+ * The common type Postgres picks for `values` (coalesce, nullif, greatest, least, ARRAY[...])
+ * is citext. Text is the preferred string type: one typed value of another type next to a
+ * citext one makes the common type that other type (`coalesce(ci, code)` is text,
+ * `coalesce(ci, v::varchar)` varchar), or is an error. Untyped constants take the type of
+ * the others.
+ */
+function resolvesToCitext(values: WhereAst[], colMap: ColumnMap): boolean {
+  let citext = false;
+  for (const v of values) {
+    if (isCitextValued(v, colMap)) citext = true;
+    else if (!isUntyped(v)) return false;
+  }
+  return citext;
 }
 
 /** An untyped constant or a parameter: Postgres reads it as the other operand's type. */
@@ -222,6 +241,15 @@ export async function findShapeSubqueryProblems(
     if (!problems.includes(msg)) problems.push(msg);
   };
   const outerColMap: ColumnMap = new Map(relation.columns.map((c) => [c.name, c]));
+
+  // The conditions next to the subqueries are evaluated by the circuit too, for every change
+  // and, when the shape's own table is read in a subquery, for the first snapshot as well.
+  // Their collation rules are checked with the rest of the shape filter; citext is not.
+  if (depth === 0) {
+    for (const what of citextComparisons(ast, outerColMap)) {
+      report(`${what} is compared as citext: ${CITEXT_HINT}`);
+    }
+  }
 
   for (const node of membershipNodes(ast)) {
     const sub: SubquerySpec = node.subquery;

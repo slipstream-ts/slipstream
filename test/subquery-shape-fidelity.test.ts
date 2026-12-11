@@ -85,6 +85,13 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `name IN (SELECT nd FROM p)`,
     `pid IN (SELECT id FROM p WHERE id IN (SELECT pid FROM c WHERE ci = 'x'))`,
     `pid IN (SELECT id FROM p WHERE active AND (code = 'a' OR en >= 'b'))`,
+    `pid IN (SELECT id FROM p WHERE coalesce(ci, ci) = 'X')`,
+    `pid IN (SELECT id FROM p WHERE ARRAY[ci, 'y'] @> '{x}')`,
+    // Conditions next to the subquery are evaluated by the server too.
+    `ci <> 'x' AND pid IN (SELECT id FROM p)`,
+    `ci = $1 OR pid IN (SELECT id FROM p)`,
+    `coalesce(ci, '') = 'x' AND pid IN (SELECT id FROM p)`,
+    `pid IN (SELECT id FROM p) AND ci LIKE 'a%'`,
   ]) {
     it(`refuses ${where}`, async () => {
       assert.notDeepEqual(await problems(where), []);
@@ -106,6 +113,14 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `ci IN (SELECT ci::text FROM p)`,
     `name IN (SELECT en FROM p WHERE active)`,
     `pid IN (SELECT id FROM p WHERE id IN (SELECT pid FROM c WHERE name > 'x'))`,
+    // Postgres resolves these to text (the preferred string type), compared case-sensitively.
+    `pid IN (SELECT id FROM p WHERE coalesce(ci, code) = 'X')`,
+    `pid IN (SELECT id FROM p WHERE nullif(ci, code) = 'X')`,
+    `pid IN (SELECT id FROM p WHERE greatest(code, ci) = 'X')`,
+    `pid IN (SELECT id FROM p WHERE ARRAY[ci, code] @> '{x}')`,
+    `ci::text <> 'x' AND pid IN (SELECT id FROM p)`,
+    `ci IS NULL AND pid IN (SELECT id FROM p)`,
+    `name = ci AND pid IN (SELECT id FROM p)`,
   ]) {
     it(`serves ${where}`, async () => {
       assert.deepEqual(await problems(where), []);
@@ -260,7 +275,14 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
       `name IN (SELECT nd FROM "${S}".p)`,
     ];
     if (hasCitext) {
-      refused.push(`ci IN (SELECT ci FROM "${S}".cp WHERE active)`, `ci NOT IN (SELECT ci FROM "${S}".cp WHERE active)`);
+      refused.push(
+        `ci IN (SELECT ci FROM "${S}".cp WHERE active)`,
+        `ci NOT IN (SELECT ci FROM "${S}".cp WHERE active)`,
+        // The condition next to the subquery is evaluated by the server, here also for the
+        // first snapshot (the subquery reads the shape's own table).
+        `ci <> 'alice' AND id IN (SELECT id FROM "${S}".cc)`,
+        `ci = 'alice' AND id IN (SELECT id FROM "${S}".cp)`
+      );
     }
     for (const w of refused) {
       const table = w.startsWith("ci") ? "cc" : w.startsWith("name") ? "c" : "p";
@@ -277,6 +299,8 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
       served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE ci IS NOT NULL)`]);
       served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE ci = 'Alice'::text)`]);
       served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE ci = 'alice'::text)`]);
+      served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE coalesce(ci, ''::text) = 'Alice')`]);
+      served.push(["cc", `ci::text = 'alice' AND id IN (SELECT id FROM "${S}".cc)`]);
     }
     for (const [table, w] of served) {
       const c = new Client(table, w);
