@@ -1,3 +1,4 @@
+import { PERFORMANCE_PAGE } from "./performance";
 import type { DocGroup } from "./types";
 
 export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
@@ -139,57 +140,6 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
       ],
     },
-    {
-      slug: "performance",
-      groupId: "design-philosophy",
-      title: "Performance & Scaling",
-      shortTitle: "Performance & Scaling",
-      description:
-        "How electric-ts stays fast on small machines — IVM optimizations, O(1) WAL routing, worker snapshots, and avoiding query proliferation.",
-      blocks: [
-        {
-          type: "heading",
-          id: "avoid-proliferation",
-          level: 2,
-          text: "Avoid query & shape proliferation",
-        },
-        {
-          type: "paragraph",
-          text: "Every distinct `(sql, params)` query or `(table, where, params)` shape creates its own server-side instance with its own initial Postgres snapshot and SQLite log. Scope subscriptions at coarse, stable boundaries so memory, disk, and snapshot load stay tiny.",
-        },
-        {
-          type: "list",
-          items: [
-            "**Good boundaries**: per `user_id`, `org_id`, `workspace_id`, or `project_id`.",
-            "**Avoid ephemeral subscriptions**: do not create a new query or shape on every search-box keystroke. Sync the workspace collection into TanStack DB once and filter/sort ephemeral UI state in memory with `useLiveQuery`.",
-          ],
-        },
-        {
-          type: "heading",
-          id: "live-query-ivm-optimizations",
-          level: 2,
-          text: "How the Live SQL IVM engine stays fast on 512 MB RAM",
-        },
-        {
-          type: "list",
-          items: [
-            "**Stateless fast-path**: Single-table `SELECT` queries without joins or aggregates bypass heavy IVM state completely and route WAL changes directly.",
-            "**SQLite-backed DBSP state & hibernation**: Stateful `JOIN` and `GROUP BY` operator tables live in SQLite rather than V8 heap, and idle queries hibernate and evict automatically when clients disconnect.",
-            "**O(1) algebraic aggregates & B-tree MIN/MAX**: `COUNT`, `SUM`, and `AVG` update in O(1); `MIN` and `MAX` maintain an O(log U) B-tree index.",
-            "**Predicate pushdown & equality routing**: `WHERE` filters (including RLS policies from `electric.auth.ts`) push down to base-table scans and index equality predicates for O(1) WAL routing.",
-          ],
-        },
-        {
-          type: "heading",
-          id: "worker-snapshots",
-          level: 2,
-          text: "Non-blocking worker snapshots & compaction",
-        },
-        {
-          type: "paragraph",
-          text: "Initial Postgres snapshot queries stream in bounded batches (2,000 rows by default) with cooperative yielding and worker threads (`WorkerSnapshotProvider`) so heavy first-time loads never stall live WAL updates or SSE heartbeats. Older duplicate row operations in `shapes.sqlite` are compacted automatically so disk usage stays bounded.",
-        },
-      ],
-    },
+    PERFORMANCE_PAGE,
   ],
 };

@@ -52,6 +52,30 @@ export type DocBlock =
       }[];
     }
   | {
+      type: "metrics";
+      items: {
+        label: string;
+        value: string;
+        detail: string;
+        highlight?: boolean;
+      }[];
+    }
+  | {
+      type: "bars";
+      title: string;
+      subtitle?: string;
+      items: {
+        label: string;
+        metricNote: string;
+        tsValueLabel: string;
+        tsPct: number;
+        otherLabel: string;
+        otherValueLabel: string;
+        otherPct: number;
+        ratioBadge: string;
+      }[];
+    }
+  | {
       type: "roadmap";
       steps: {
         step: string;
