@@ -106,24 +106,17 @@ export function App() {
     [apiFetch]
   );
 
-  // Initial load + polling while unlocked
+  // Initial load + polling while unlocked (keeps retrying on transient network/5xx errors)
   useEffect(() => {
-    let active = true;
-    let statsTimer: number | undefined;
-    let pgTimer: number | undefined;
-
-    (async () => {
-      const ok = await fetchStats();
-      if (!active || !ok) return;
-      void fetchPg(false);
-      statsTimer = window.setInterval(() => void fetchStats(), 2000);
-      pgTimer = window.setInterval(() => void fetchPg(false), 10000);
-    })();
+    if (locked) return;
+    void fetchStats();
+    void fetchPg(false);
+    const statsTimer = window.setInterval(() => void fetchStats(), 2000);
+    const pgTimer = window.setInterval(() => void fetchPg(false), 10000);
 
     return () => {
-      active = false;
-      if (statsTimer !== undefined) window.clearInterval(statsTimer);
-      if (pgTimer !== undefined) window.clearInterval(pgTimer);
+      window.clearInterval(statsTimer);
+      window.clearInterval(pgTimer);
     };
   }, [fetchStats, fetchPg, locked]);
 

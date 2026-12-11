@@ -282,8 +282,7 @@ interface PreparedStmts {
   getAllRows: StatementSync;
   getRowKeys: StatementSync;
   countEntries: StatementSync;
-  countRows: StatementSync;
-  countChunks: StatementSync;
+  getRowCount: StatementSync;
   scanInitialChanges: StatementSync;
   scanAfterChanges: StatementSync;
   scanInitialRawChunk: StatementSync;
@@ -394,7 +393,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         chunk_bytes_threshold INTEGER,
         latest_offset TEXT NOT NULL,
         min_valid_offset TEXT NOT NULL,
-        created_at_ms INTEGER NOT NULL
+        created_at_ms INTEGER NOT NULL,
+        row_count INTEGER DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS shape_log (
@@ -430,6 +430,21 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ) WITHOUT ROWID;
     `);
     this.ensureSchemaMigrations();
+    this.db.exec(`
+      CREATE TRIGGER IF NOT EXISTS trg_shape_rows_insert
+      AFTER INSERT ON shape_rows
+      BEGIN
+        UPDATE shapes SET row_count = row_count + 1
+        WHERE handle = NEW.handle AND row_count IS NOT NULL;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_shape_rows_delete
+      AFTER DELETE ON shape_rows
+      BEGIN
+        UPDATE shapes SET row_count = MAX(0, row_count - 1)
+        WHERE handle = OLD.handle AND row_count IS NOT NULL;
+      END;
+    `);
 
     this.stmts = {
       beginImmediate: this.db.prepare(`BEGIN IMMEDIATE`),
@@ -457,8 +472,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         INSERT OR REPLACE INTO shapes (
           handle, shape_key, definition_json, relation_json, schema_json,
           snapshot_lsn, pg_snapshot_json, snapshot_end_offset, chunk_bytes_threshold,
-          latest_offset, min_valid_offset, created_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          latest_offset, min_valid_offset, created_at_ms, row_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
       `),
       getShape: this.db.prepare(`SELECT * FROM shapes WHERE handle = ?`),
       listHandles: this.db.prepare(
@@ -488,8 +503,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         ORDER BY tx_sort ASC, op_offset ASC
       `),
       upsertRow: this.db.prepare(`
-        INSERT OR REPLACE INTO shape_rows (handle, row_key, row_json)
+        INSERT INTO shape_rows (handle, row_key, row_json)
         VALUES (?, ?, ?)
+        ON CONFLICT(handle, row_key) DO UPDATE SET row_json = excluded.row_json
       `),
       deleteRow: this.db.prepare(
         `DELETE FROM shape_rows WHERE handle = ? AND row_key = ?`
@@ -506,11 +522,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       countEntries: this.db.prepare(
         `SELECT COUNT(*) AS cnt FROM shape_log WHERE handle = ?`
       ),
-      countRows: this.db.prepare(
-        `SELECT COUNT(*) AS cnt FROM shape_rows WHERE handle = ?`
-      ),
-      countChunks: this.db.prepare(
-        `SELECT COUNT(*) AS cnt FROM shape_chunks WHERE handle = ?`
+      getRowCount: this.db.prepare(
+        `SELECT row_count FROM shapes WHERE handle = ?`
       ),
       scanInitialChanges: this.db.prepare(`
         SELECT row_key, operation, offset_str, message_json
@@ -604,6 +617,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const names = new Set(cols.map((c) => c.name));
     if (!names.has("pg_snapshot_json")) {
       this.db.exec(`ALTER TABLE shapes ADD COLUMN pg_snapshot_json TEXT`);
+    }
+    if (!names.has("row_count")) {
+      // Leave pre-existing rows NULL instead of running an expensive COUNT(*) migration on boot;
+      // newly created shapes default to 0 and stay updated in O(1) via triggers.
+      this.db.exec(`ALTER TABLE shapes ADD COLUMN row_count INTEGER`);
     }
     if (!names.has("snapshot_end_offset")) {
       // Shapes stored before this column existed were all complete. Give them the
@@ -1273,12 +1291,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return count;
   }
 
-  getShapeStats(handle: string): { rowCount: number; chunkCount: number } {
-    const rows = this.stmts.countRows.get(handle) as { cnt: number } | undefined;
-    const chunks = this.stmts.countChunks.get(handle) as { cnt: number } | undefined;
+  getShapeStats(handle: string): { rowCount: number | null; chunkCount: number } {
+    const row = this.stmts.getRowCount.get(handle) as { row_count: number | null } | undefined;
     return {
-      rowCount: Number(rows?.cnt ?? 0),
-      chunkCount: Number(chunks?.cnt ?? 0),
+      rowCount: row && row.row_count !== null ? Number(row.row_count) : null,
+      chunkCount: this.getCheckpoints(handle).length,
     };
   }
 

@@ -145,8 +145,8 @@ export interface ShapeLogStore {
 
   getEntryCount(handle: string): number;
 
-  /** Optional lightweight per-handle row and chunk counts for observability dashboards. */
-  getShapeStats?(handle: string): { rowCount: number; chunkCount: number };
+  /** Optional O(1) per-handle row and chunk counts for observability dashboards. */
+  getShapeStats?(handle: string): { rowCount: number | null; chunkCount: number };
 
   compact(handle: string, options?: CompactionOptions): CompactionStats;
 

@@ -217,7 +217,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
   const COUNT_BUDGET_MS = 10;
   const statsCache = new Map<
     string,
-    { offset: string; rowCount: number; chunkCount: number; countedAt: number; cooldownMs: number }
+    { offset: string; rowCount: number | null; chunkCount: number; countedAt: number; cooldownMs: number }
   >();
 
   function fillCounts(rows: DashboardShapeRow[]): void {
@@ -471,7 +471,12 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
         if (inst.isInvalidated() && !store.getShapeMeta(handleId)) {
           return json({ error: "Handle not found" }, 404);
         }
-        await liveQueryManager.deleteQuery(handleId);
+        const deleted = inst.getShapeDefinition()
+          ? liveQueryManager.deleteShape({ handle: handleId })
+          : await liveQueryManager.deleteQuery(handleId);
+        if (!deleted) {
+          return json({ error: "Handle not found" }, 404);
+        }
         statsCache.delete(handleId);
         return json({ ok: true });
       }
@@ -579,7 +584,7 @@ async function queryPostgresHealth(options: DashboardOptions): Promise<unknown> 
   const client = PostgresWireClient.fromUrl(
     options.databaseUrl!,
     false,
-    options.pgStreamFactory ? streamFactory : undefined
+    streamFactory
   );
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
