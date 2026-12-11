@@ -30,7 +30,9 @@ import {
   type ShapeLogMessage,
 } from "../types.ts";
 import type {
+  AppliedCommit,
   CompactionOptions,
+  DatabaseIdentity,
   CompactionStats,
   ReadLogResult,
   ReadRawChunkResult,
@@ -264,6 +266,9 @@ interface PreparedStmts {
   rollbackToSavepoint: StatementSync;
   getLsn: StatementSync;
   setLsn: StatementSync;
+  getMetaValue: StatementSync;
+  setMetaValue: StatementSync;
+  deleteMetaValue: StatementSync;
   getPendingDependencyFlush: StatementSync;
   setPendingDependencyFlush: StatementSync;
   clearPendingDependencyFlush: StatementSync;
@@ -461,6 +466,15 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ),
       setLsn: this.db.prepare(
         `INSERT OR REPLACE INTO replication_meta (key, value) VALUES ('last_applied_lsn', ?)`
+      ),
+      getMetaValue: this.db.prepare(
+        `SELECT value FROM replication_meta WHERE key = ?`
+      ),
+      setMetaValue: this.db.prepare(
+        `INSERT OR REPLACE INTO replication_meta (key, value) VALUES (?, ?)`
+      ),
+      deleteMetaValue: this.db.prepare(
+        `DELETE FROM replication_meta WHERE key = ?`
       ),
       getPendingDependencyFlush: this.db.prepare(
         `SELECT value FROM replication_meta WHERE key = 'pending_dependency_flush'`
@@ -780,12 +794,75 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return val;
   }
 
-  setLastAppliedLsn(lsn: bigint): void {
+  setLastAppliedLsn(lsn: bigint, commit?: AppliedCommit): void {
     const prev = this.getLastAppliedLsn();
-    if (lsn > prev) {
+    if (lsn <= prev) return;
+    if (!commit) {
       this.stmts.setLsn.run(lsn.toString(10));
       this.cachedLastAppliedLsn = lsn;
+      return;
     }
+    // Position and commit identity in one write, so they always describe each other.
+    this.transaction(() => {
+      this.stmts.setLsn.run(lsn.toString(10));
+      this.stmts.setMetaValue.run(
+        "last_applied_commit",
+        JSON.stringify({
+          lsn: commit.lsn.toString(10),
+          commitRecordLsn: commit.commitRecordLsn.toString(10),
+          xid: commit.xid,
+          commitTimestampUs: commit.commitTimestampUs.toString(10),
+        })
+      );
+    });
+    this.cachedLastAppliedLsn = lsn;
+  }
+
+  getLastAppliedCommit(): AppliedCommit | null {
+    const row = this.stmts.getMetaValue.get("last_applied_commit") as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as Record<string, unknown>;
+      return {
+        lsn: BigInt(parsed.lsn as string),
+        commitRecordLsn: BigInt(parsed.commitRecordLsn as string),
+        xid: Number(parsed.xid),
+        commitTimestampUs: BigInt(parsed.commitTimestampUs as string),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  rewindLastAppliedLsn(lsn: bigint): void {
+    this.transaction(() => {
+      this.stmts.setLsn.run(lsn.toString(10));
+      this.stmts.deleteMetaValue.run("last_applied_commit");
+    });
+    this.cachedLastAppliedLsn = lsn;
+  }
+
+  getDatabaseIdentity(): DatabaseIdentity | null {
+    const row = this.stmts.getMetaValue.get("database_identity") as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as Record<string, unknown>;
+      if (typeof parsed.systemId !== "string") return null;
+      return { systemId: parsed.systemId, timeline: Number(parsed.timeline) };
+    } catch {
+      return null;
+    }
+  }
+
+  setDatabaseIdentity(identity: DatabaseIdentity): void {
+    this.stmts.setMetaValue.run(
+      "database_identity",
+      JSON.stringify({ systemId: identity.systemId, timeline: identity.timeline })
+    );
   }
 
   getPendingDependencyFlush(): string[] {
@@ -894,6 +971,14 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     };
     this.metaCache.set(handle, meta);
     return meta;
+  }
+
+  setShapeRelation(handle: string, relation: RelationInfo): void {
+    this.db
+      .prepare(`UPDATE shapes SET relation_json = ? WHERE handle = ?`)
+      .run(JSON.stringify(relation), handle);
+    const cached = this.metaCache.get(handle);
+    if (cached) this.metaCache.set(handle, { ...cached, relation });
   }
 
   listHandles(): string[] {

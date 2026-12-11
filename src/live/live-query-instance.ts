@@ -487,6 +487,34 @@ export class LiveQueryInstance {
     return this.invalidated;
   }
 
+  /** The relation each base table was read with when its snapshot was taken. */
+  public getTableRelations(): RelationInfo[] {
+    return Array.from(this.tableFences.values(), (fence) => fence.relation);
+  }
+
+  /**
+   * `relation` (one of this query's fences, changed in place) now lists partitions that
+   * joined it empty (`SchemaWatcher`): save the fences again, at the position already
+   * saved, so a restart compares the table with them included. Returns whether this query
+   * reads `relation`.
+   */
+  public saveAdoptedPartitions(relation: RelationInfo): boolean {
+    const keys = new Set<string>();
+    for (const fence of this.tableFences.values()) {
+      if (fence.relation === relation) keys.add(fence.tableKey);
+    }
+    if (keys.size === 0) return false;
+    // Nothing saved yet: the first save writes the fences, partitions included.
+    const saved = this.ivmStore.getQueryState(this.handle);
+    if (saved) {
+      this.ivmStore.saveQueryState({
+        ...saved,
+        fences: saved.fences.map((f) => (keys.has(f.tableKey) ? { ...f, relation } : f)),
+      });
+    }
+    return true;
+  }
+
   public isHibernated(): boolean {
     return this.hibernated;
   }
@@ -1156,8 +1184,11 @@ export class LiveQueryInstance {
         const entries: StoredLogEntry[] = [];
         const mutations: RowStateMutation[] = [];
 
+        const skipCoerce = this.shapeConfig !== undefined && !fence.rowGate;
         for (const rawRow of rawRows) {
-          const coerced = coerceBaseRow(rawRow, fence.relation);
+          const coerced = skipCoerce
+            ? rawRow
+            : coerceBaseRow(rawRow, fence.relation);
           if (fence.rowGate && !fence.rowGate(coerced)) continue;
           const evaluated = this.evaluateStatelessRow(rawRow, coerced, fence, plan);
           if (!evaluated) continue;
@@ -2259,8 +2290,11 @@ export class LiveQueryInstance {
       touchedTable = true;
       const cCache = coercedCache?.get(change);
 
+      const skipCoerce = this.shapeConfig !== undefined;
       if (change.kind === "insert") {
-        const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
+        const coercedNew = skipCoerce
+          ? change.newRow
+          : getCoercedNewRow(change, fence.relation, cCache);
         const evaluated = this.evaluateStatelessRow(
           change.newRow,
           coercedNew,
@@ -2272,10 +2306,13 @@ export class LiveQueryInstance {
         }
       } else if (change.kind === "delete") {
         const rawOld = change.oldRow ?? change.keyRow;
-        const coercedOld = change.oldRow
-          ? getCoercedOldRow(change, fence.relation, cCache)
-          : getCoercedKeyRow(change, fence.relation, cCache);
-        if (!coercedOld || !rawOld) continue;
+        if (!rawOld) continue;
+        const coercedOld = skipCoerce
+          ? rawOld
+          : change.oldRow
+            ? getCoercedOldRow(change, fence.relation, cCache)
+            : getCoercedKeyRow(change, fence.relation, cCache);
+        if (!coercedOld) continue;
         const oldKey = this.computeStatelessKeyFromPartialRow(
           rawOld,
           coercedOld,
@@ -2292,14 +2329,24 @@ export class LiveQueryInstance {
           setEffectiveRow(oldKey, null);
         }
       } else if (change.kind === "update") {
+        let oldKey: string | null = null;
+        let hasOldKey = false;
+        let precomputedNewEvaluated:
+          | { key: string; row: RowData; fullRow: RowData }
+          | null
+          | undefined;
+
         if (change.oldRow && change.unchangedToastColumns.size === 0) {
-          const coercedOld = getCoercedOldRow(change, fence.relation, cCache)!;
-          const oldKey = this.computeStatelessKeyFromPartialRow(
+          const coercedOld = skipCoerce
+            ? change.oldRow
+            : getCoercedOldRow(change, fence.relation, cCache)!;
+          oldKey = this.computeStatelessKeyFromPartialRow(
             change.oldRow,
             coercedOld,
             fence,
             plan
           );
+          hasOldKey = true;
           if (!oldKey || !txOverlay.has(oldKey)) {
             const oldEvaluated = this.evaluateStatelessRow(
               change.oldRow,
@@ -2307,61 +2354,73 @@ export class LiveQueryInstance {
               fence,
               plan
             );
-            const coercedNew = getCoercedNewRow(change, fence.relation, cCache);
-            const newEvaluated = this.evaluateStatelessRow(
+            const coercedNew = skipCoerce
+              ? change.newRow
+              : getCoercedNewRow(change, fence.relation, cCache);
+            precomputedNewEvaluated = this.evaluateStatelessRow(
               change.newRow,
               coercedNew,
               fence,
               plan
             );
-            if (!oldEvaluated && !newEvaluated) continue;
+            if (!oldEvaluated && !precomputedNewEvaluated) continue;
           }
         }
 
-        const rawOld = change.oldRow ?? change.keyRow;
-        const coercedOld = change.oldRow
-          ? getCoercedOldRow(change, fence.relation, cCache)
-          : change.keyRow
-            ? getCoercedKeyRow(change, fence.relation, cCache)
-            : null;
-        // Under REPLICA IDENTITY DEFAULT when the PK did not change, PG omits both
-        // `oldRow` and `keyRow`, so the previous row's key is the same PK as `newRow`.
-        const keySourceRaw = rawOld ?? change.newRow;
-        const keySourceCoerced =
-          coercedOld ?? getCoercedNewRow(change, fence.relation, cCache);
-        const oldKey = this.computeStatelessKeyFromPartialRow(
-          keySourceRaw,
-          keySourceCoerced,
-          fence,
-          plan
-        );
+        if (!hasOldKey) {
+          const rawOld = change.oldRow ?? change.keyRow;
+          // Under REPLICA IDENTITY DEFAULT when the PK did not change, PG omits both
+          // `oldRow` and `keyRow`, so the previous row's key is the same PK as `newRow`.
+          const keySourceRaw = rawOld ?? change.newRow;
+          const keySourceCoerced = skipCoerce
+            ? keySourceRaw
+            : change.oldRow
+              ? getCoercedOldRow(change, fence.relation, cCache)!
+              : change.keyRow
+                ? getCoercedKeyRow(change, fence.relation, cCache)!
+                : getCoercedNewRow(change, fence.relation, cCache);
+          oldKey = this.computeStatelessKeyFromPartialRow(
+            keySourceRaw,
+            keySourceCoerced,
+            fence,
+            plan
+          );
+        }
         const prevEffective = oldKey ? getEffectiveRow(oldKey) : undefined;
 
-        let effectiveRawNew = change.newRow;
-        let coercedNew: RowData;
-        if (change.unchangedToastColumns.size > 0) {
-          const mergedRawNew: RowData = { ...change.newRow };
-          for (const toastCol of change.unchangedToastColumns) {
-            if (mergedRawNew[toastCol] === undefined) {
-              if (change.oldRow && change.oldRow[toastCol] !== undefined) {
-                mergedRawNew[toastCol] = change.oldRow[toastCol];
-              } else if (prevEffective && prevEffective[toastCol] !== undefined) {
-                mergedRawNew[toastCol] = prevEffective[toastCol];
+        let newEvaluated: { key: string; row: RowData; fullRow: RowData } | null;
+        if (precomputedNewEvaluated !== undefined) {
+          newEvaluated = precomputedNewEvaluated;
+        } else {
+          let effectiveRawNew = change.newRow;
+          let coercedNew: RowData;
+          if (change.unchangedToastColumns.size > 0) {
+            const mergedRawNew: RowData = { ...change.newRow };
+            for (const toastCol of change.unchangedToastColumns) {
+              if (mergedRawNew[toastCol] === undefined) {
+                if (change.oldRow && change.oldRow[toastCol] !== undefined) {
+                  mergedRawNew[toastCol] = change.oldRow[toastCol];
+                } else if (prevEffective && prevEffective[toastCol] !== undefined) {
+                  mergedRawNew[toastCol] = prevEffective[toastCol];
+                }
               }
             }
+            effectiveRawNew = mergedRawNew;
+            coercedNew = skipCoerce
+              ? mergedRawNew
+              : coerceBaseRow(mergedRawNew, fence.relation);
+          } else {
+            coercedNew = skipCoerce
+              ? change.newRow
+              : getCoercedNewRow(change, fence.relation, cCache);
           }
-          effectiveRawNew = mergedRawNew;
-          coercedNew = coerceBaseRow(mergedRawNew, fence.relation);
-        } else {
-          coercedNew = getCoercedNewRow(change, fence.relation, cCache);
+          newEvaluated = this.evaluateStatelessRow(
+            effectiveRawNew,
+            coercedNew,
+            fence,
+            plan
+          );
         }
-
-        const newEvaluated = this.evaluateStatelessRow(
-          effectiveRawNew,
-          coercedNew,
-          fence,
-          plan
-        );
 
         if (oldKey && prevEffective !== undefined) {
           if (!newEvaluated || newEvaluated.key !== oldKey) {

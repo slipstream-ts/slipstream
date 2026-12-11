@@ -173,6 +173,11 @@ const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 /** Maximum positional parameters accepted on `/v1/query` (prevents sparse-array OOM DoS). */
 const MAX_LIVE_QUERY_PARAMS = 10_000;
 const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+/**
+ * Identity of every caller that presents the shared `ELECTRIC_SECRET`. Its prefix is one an auth
+ * hook's `principalId` (always `principal:...`) cannot produce.
+ */
+const SHARED_SECRET_PRINCIPAL_ID = "secret:shared";
 const textEncoder = new TextEncoder();
 
 function jsonStringifyBigIntSafe(value: unknown): string {
@@ -1017,7 +1022,7 @@ export function createLiveQueryHttpHandler(
     let forcePrivateCache = Boolean(options.secret);
     let extraAuthHeaders: Record<string, string> | undefined;
     let principalId: string | undefined = hasValidSecret
-      ? "principal:__secret__"
+      ? SHARED_SECRET_PRINCIPAL_ID
       : undefined;
 
     if (options.authorizeQuery) {
@@ -1146,6 +1151,15 @@ export function createLiveQueryHttpHandler(
     } else if (!principalId) {
       principalId = "anon";
     }
+    // Callers of a shared `ELECTRIC_SECRET` (a trusted backend speaking for all of its users), and
+    // every caller of a server without auth, are one identity that stands for the whole deployment.
+    // A per-identity limit on it would silently become the deployment's limit (#90), so only the
+    // total limit (`maxPersistedQueries`) applies to their queries.
+    const quotaPrincipalId =
+      principalId === SHARED_SECRET_PRINCIPAL_ID ||
+      (!options.authorizeQuery && principalId === "anon")
+        ? undefined
+        : principalId;
 
     if (!sql) {
       return jsonResponse(
@@ -1170,7 +1184,7 @@ export function createLiveQueryHttpHandler(
         const { instance } = await liveQueryManager.getOrCreateQuery({
           sql,
           params,
-          principalId,
+          principalId: quotaPrincipalId,
         });
         return attachExtraHeaders(
           jsonResponse(
@@ -1241,7 +1255,7 @@ export function createLiveQueryHttpHandler(
         sql,
         params,
         handle: requestedHandle,
-        principalId,
+        principalId: quotaPrincipalId,
       });
       instance = resolved.instance;
       handleStale = resolved.handleStale;
@@ -1294,7 +1308,7 @@ export function createLiveQueryHttpHandler(
         const fresh = await liveQueryManager.getOrCreateQuery({
           sql,
           params,
-          principalId,
+          principalId: quotaPrincipalId,
         });
         return fresh.instance.handle;
       },

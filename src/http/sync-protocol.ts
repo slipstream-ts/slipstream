@@ -541,14 +541,27 @@ export async function serveLiveLongPollPlan(opts: {
     includeEtag = true,
   } = opts;
 
+  const refetchAfterInvalidationPlan = async (): Promise<SyncResponsePlan> => {
+    let replacement = source.nextHandleAfterInvalidation;
+    try {
+      const fresh = await source.recreateOnInvalidation?.();
+      if (fresh) replacement = fresh;
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        (err as { statusCode?: number }).statusCode === 503
+      ) {
+        return retryableUnavailablePlan(err.message, sendCacheHeaders);
+      }
+    }
+    return mustRefetchPlan(replacement, sendCacheHeaders);
+  };
+
   const held = source.holdForBacklog?.();
   if (held) {
     await held;
     if (source.isInvalidated) {
-      const replacement =
-        (await source.recreateOnInvalidation?.().catch(() => null)) ??
-        source.nextHandleAfterInvalidation;
-      return mustRefetchPlan(replacement, sendCacheHeaders);
+      return await refetchAfterInvalidationPlan();
     }
     if (source.isOffsetBelowPurgedWatermark?.(afterOffset)) {
       return mustRefetchPlan(source.handle, sendCacheHeaders);
@@ -557,10 +570,7 @@ export async function serveLiveLongPollPlan(opts: {
 
   let immediate = source.readChunkRaw(afterOffset, limit);
   if (!immediate) {
-    const replacement =
-      (await source.recreateOnInvalidation?.().catch(() => null)) ??
-      source.nextHandleAfterInvalidation;
-    return mustRefetchPlan(replacement, sendCacheHeaders);
+    return await refetchAfterInvalidationPlan();
   }
 
   if (immediate.rawJsonItems.length === 0) {
@@ -571,14 +581,7 @@ export async function serveLiveLongPollPlan(opts: {
     );
 
     if (waitResult === "invalidated" || source.isInvalidated) {
-      let replacement = source.nextHandleAfterInvalidation;
-      try {
-        const fresh = await source.recreateOnInvalidation?.();
-        if (fresh) replacement = fresh;
-      } catch {
-        // Ignore recreation error
-      }
-      return mustRefetchPlan(replacement, sendCacheHeaders);
+      return await refetchAfterInvalidationPlan();
     }
 
     if (waitResult === "aborted") {
@@ -594,10 +597,7 @@ export async function serveLiveLongPollPlan(opts: {
       if (heldAfterWake) {
         await heldAfterWake;
         if (source.isInvalidated) {
-          const replacement =
-            (await source.recreateOnInvalidation?.().catch(() => null)) ??
-            source.nextHandleAfterInvalidation;
-          return mustRefetchPlan(replacement, sendCacheHeaders);
+          return await refetchAfterInvalidationPlan();
         }
       }
     }
@@ -608,10 +608,7 @@ export async function serveLiveLongPollPlan(opts: {
 
     immediate = source.readChunkRaw(afterOffset, limit);
     if (!immediate) {
-      const replacement =
-        (await source.recreateOnInvalidation?.().catch(() => null)) ??
-        source.nextHandleAfterInvalidation;
-      return mustRefetchPlan(replacement, sendCacheHeaders);
+      return await refetchAfterInvalidationPlan();
     }
   }
 

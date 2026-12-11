@@ -13,6 +13,22 @@ import type {
   ShapeSchema,
 } from "../types.ts";
 
+/** Identifies one applied WAL commit; see `CommittedTransaction`. */
+export interface AppliedCommit {
+  /** End of the commit record: the saved position. */
+  lsn: bigint;
+  /** Start of the commit record. */
+  commitRecordLsn: bigint;
+  xid: number;
+  commitTimestampUs: bigint;
+}
+
+/** `IDENTIFY_SYSTEM`'s cluster identifier and timeline. */
+export interface DatabaseIdentity {
+  systemId: string;
+  timeline: number;
+}
+
 export interface StoredShapeMeta {
   handle: string;
   shapeKey: string;
@@ -78,6 +94,11 @@ export interface ShapeLogStore {
   initShape(meta: StoredShapeMeta): void;
   getShapeMeta(handle: string): StoredShapeMeta | null;
   listHandles(): string[];
+  /**
+   * Replaces the relation stored with a shape, for a change that does not touch its rows
+   * (a partition that joined its table empty). A store without it keeps the old relation.
+   */
+  setShapeRelation?(handle: string, relation: RelationInfo): void;
 
   /**
    * Runs `fn` as one atomic write unit. Stores that support it (SQLite) group every
@@ -87,7 +108,26 @@ export interface ShapeLogStore {
   transaction?<T>(fn: () => T): T;
 
   getLastAppliedLsn(): bigint;
-  setLastAppliedLsn(lsn: bigint): void;
+  /**
+   * Moves the saved replication position forward (never back). `commit` names the WAL
+   * commit that ends at `lsn`; it is saved in the same write, so a restart can check
+   * that the database still has that very commit (`database-history.ts`).
+   */
+  setLastAppliedLsn(lsn: bigint, commit?: AppliedCommit): void;
+
+  /** The commit last passed to `setLastAppliedLsn`, or null if none was recorded. */
+  getLastAppliedCommit?(): AppliedCommit | null;
+
+  /**
+   * Sets the saved position to exactly `lsn`, also backwards, and forgets the last
+   * applied commit. Only for a fresh start after every shape and live query was dropped
+   * (new slot, restored database), when the new slot starts below the old position.
+   */
+  rewindLastAppliedLsn?(lsn: bigint): void;
+
+  /** The Postgres cluster and timeline the saved position belongs to. */
+  getDatabaseIdentity?(): DatabaseIdentity | null;
+  setDatabaseIdentity?(identity: DatabaseIdentity): void;
 
   /**
    * Handles of dependency shapes whose projected values changed in a stored WAL commit

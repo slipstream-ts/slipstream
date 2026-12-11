@@ -50,6 +50,7 @@ import type {
 } from "../pg/publication-manager.ts";
 import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import type {
+  AppliedCommit,
   CompactionOptions,
   CompactionStats,
   ShapeLogStore,
@@ -247,13 +248,23 @@ export interface LiveQueryManagerOptions {
   maxQueuedSnapshots?: number;
   /**
    * Hard global cap on total persisted live query handles in memory and SQLite (`byHandle` + `ShapeLogStore` + `SqliteIvmStateStore`).
-   * Oldest idle queries are automatically deleted before creating new handles; if all slots have active live consumers, returns HTTP 503 (default: `4096`; `0` disables).
+   * When full, the least recently used query that is not in use (see `queryInUseGraceMs`) is deleted to make room;
+   * if every query is in use, the new one is refused with HTTP 503 (default: `4096`; `0` disables).
    */
   maxPersistedQueries?: number;
   /**
    * Hard per-tenant/principal cap on persisted live query handles (`principalId`), preventing one tenant from filling shared memory/disk or evicting other tenants (default: `512`; `0` disables).
+   * Requests without a `principalId` (the HTTP handler leaves it out for a shared `ELECTRIC_SECRET` and for servers without auth) only count towards `maxPersistedQueries`.
    */
   maxPersistedQueriesPerPrincipal?: number;
+  /**
+   * How long after a client's last request a query still counts as in use (default: `60_000`).
+   * A query with a parked long-poll or open SSE stream is always in use. Queries in use are never
+   * deleted to make room under `maxPersistedQueries` / `maxPersistedQueriesPerPrincipal`, so a client
+   * that follows a query is not sent `409 must-refetch` in the moment between two long-polls (#90).
+   * `0` restores the old rule (only a parked request protects a query).
+   */
+  queryInUseGraceMs?: number;
   /** Per-step and materialized output tuple work budget for stateful DBSP queries (default: `500_000`). */
   maxQueryWorkBudget?: number;
   defaultSchema?: string;
@@ -295,6 +306,9 @@ const DEFAULT_QUEUED_SNAPSHOTS_PER_SLOT = 16;
 const INFLIGHT_WAL_REPLAY_PAGE_SIZE = 128;
 const DEFAULT_MAX_PERSISTED_QUERIES = 4096;
 const DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL = 512;
+const DEFAULT_QUERY_IN_USE_GRACE_MS = 60_000;
+/** At most one log line per kind of limit event in this window. */
+const QUERY_LIMIT_LOG_INTERVAL_MS = 10_000;
 
 /** PostgreSQL types where SQL `=` matches `canonicalValueKey(coerceTypedValue(v))` 1:1 (no trailing-space/scale quirks). */
 const EXACT_EQUALITY_PARTITION_TYPES = new Set([
@@ -316,6 +330,8 @@ interface LiveTableRouter {
   readonly equalityIndex: Map<string, Map<string, Set<LiveQueryInstance>>>;
   /** Every query referencing this table (for `TRUNCATE` and `ALTER TABLE`). */
   readonly all: Set<LiveQueryInstance>;
+  /** Hibernated queries on this table not yet marked dirty (O(1) check on WAL changes). */
+  readonly cleanHibernated: Set<LiveQueryInstance>;
 }
 
 interface SharedRightJoinEntry {
@@ -1040,6 +1056,11 @@ export class LiveQueryManager {
   private readonly queuedWakes = new Map<string, Promise<void>>();
   private readonly maxPersistedQueries: number;
   private readonly maxPersistedQueriesPerPrincipal: number;
+  private readonly queryInUseGraceMs: number;
+  private readonly queryLimitLog = new Map<
+    string,
+    { lastLoggedAtMs: number; suppressed: number }
+  >();
   private readonly maxQueryWorkBudget?: number;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly publicationManager?: PublicationManager;
@@ -1169,6 +1190,10 @@ export class LiveQueryManager {
     this.maxPersistedQueriesPerPrincipal =
       options.maxPersistedQueriesPerPrincipal ??
       DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL;
+    this.queryInUseGraceMs = Math.max(
+      0,
+      options.queryInUseGraceMs ?? DEFAULT_QUERY_IN_USE_GRACE_MS
+    );
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
     this.snapshotProvider = options.snapshotProvider;
     this.publicationManager = options.publicationManager;
@@ -2025,10 +2050,13 @@ export class LiveQueryManager {
         const rel = change.relation;
         const router = this.tableRouters.get(`${rel.schema}.${rel.table}`);
         if (!router) continue;
-        for (const inst of router.all) {
-          if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
-            affected.add(inst);
+        if (router.cleanHibernated.size > 0) {
+          for (const inst of router.cleanHibernated) {
+            if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
+              affected.add(inst);
+            }
           }
+          router.cleanHibernated.clear();
         }
         if (router.unpartitioned.size === 0 && router.equalityIndex.size === 0) {
           continue;
@@ -2113,7 +2141,16 @@ export class LiveQueryManager {
       }
 
       if (tx.lsn > 0n) {
-        this.store.setLastAppliedLsn(tx.lsn);
+        const commit: AppliedCommit | undefined =
+          tx.commitRecordLsn !== undefined && tx.commitRecordLsn > 0n
+            ? {
+                lsn: tx.lsn,
+                commitRecordLsn: tx.commitRecordLsn,
+                xid: tx.xid,
+                commitTimestampUs: tx.commitTimestampUs,
+              }
+            : undefined;
+        this.store.setLastAppliedLsn(tx.lsn, commit);
       }
     };
 
@@ -2327,6 +2364,70 @@ export class LiveQueryManager {
   }
 
   /**
+   * The relations the live queries being served were built on, for `SchemaWatcher` to
+   * compare with the catalog now. Queries still taking their snapshot are left out.
+   */
+  public relationsInUse(): RelationInfo[] {
+    const out: RelationInfo[] = [];
+    for (const inst of this.byHandle.values()) {
+      if (inst.isInvalidated() || !inst.isInitialized()) continue;
+      for (const rel of inst.getTableRelations()) out.push(rel);
+    }
+    return out;
+  }
+
+  /**
+   * Partitions that joined a partitioned table empty since the live queries on it were
+   * built (`SchemaWatcher`): nothing was missed, so they become part of the relation those
+   * queries were built on, in memory and in the store, and a restart does not take their
+   * replicated rows for rows that were never replicated.
+   */
+  public adoptEmptyPartitions(
+    relation: RelationInfo,
+    added: Array<{ oid: number; schema: string; table: string }>
+  ): void {
+    const users = [...this.byHandle.values()].filter(
+      (inst) => !inst.isInvalidated() && inst.getTableRelations().includes(relation)
+    );
+    if (users.length === 0) return;
+    const children = [...(relation.children ?? [])];
+    for (const p of added) {
+      if (!children.some((c) => c.oid === p.oid)) {
+        children.push({ oid: p.oid, schema: p.schema, table: p.table });
+      }
+    }
+    // The object every fence on it holds (and maybe shapes too), so it is changed in place.
+    relation.children = children;
+    for (const inst of users) {
+      try {
+        inst.saveAdoptedPartitions(relation);
+      } catch {
+        // Not saved: the next start may drop this query (409) for nothing, never keep bad rows.
+      }
+    }
+  }
+
+  /**
+   * Invalidates the live queries built on one of `relations` (the objects `relationsInUse`
+   * gave out, compared by identity) because the table no longer looks like that
+   * (`SchemaWatcher`). Queries on the same table built after the change hold another
+   * relation, already in its new form, and are kept.
+   */
+  public invalidateQueriesBuiltOn(relations: Iterable<RelationInfo>): void {
+    const stale = new Set(relations);
+    if (stale.size === 0) return;
+    for (const inst of [...this.byHandle.values()]) {
+      if (inst.isInvalidated()) continue;
+      const rel = inst.getTableRelations().find((r) => stale.has(r));
+      if (!rel) continue;
+      this.isolateQueryError(
+        inst,
+        new Error(`Schema changed on referenced table "${rel.schema}.${rel.table}"`)
+      );
+    }
+  }
+
+  /**
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
@@ -2441,7 +2542,11 @@ export class LiveQueryManager {
   // ==========================================================================
 
   private enforceMaxActiveQueries(exemptHandle?: string): void {
-    if (this.maxActiveQueries === undefined || this.maxActiveQueries <= 0) {
+    if (
+      this.maxActiveQueries === undefined ||
+      this.maxActiveQueries <= 0 ||
+      this.byHandle.size <= this.maxActiveQueries
+    ) {
       return;
     }
 
@@ -2472,10 +2577,26 @@ export class LiveQueryManager {
     }
   }
 
+  private addToCleanHibernated(inst: LiveQueryInstance): void {
+    if (!inst.isHibernated() || inst.isDirtyWhileHibernated()) return;
+    for (const qt of inst.baseTables) {
+      const router = this.tableRouters.get(`${qt.schema}.${qt.table}`);
+      router?.cleanHibernated.add(inst);
+    }
+  }
+
+  private removeFromCleanHibernated(inst: LiveQueryInstance): void {
+    for (const qt of inst.baseTables) {
+      const router = this.tableRouters.get(`${qt.schema}.${qt.table}`);
+      router?.cleanHibernated.delete(inst);
+    }
+  }
+
   private hibernateInstanceInternal(inst: LiveQueryInstance): boolean {
     const ok = inst.hibernate();
     if (ok) {
       this.detachSharedJoinsForHandle(inst.handle);
+      this.addToCleanHibernated(inst);
     }
     return ok;
   }
@@ -2486,10 +2607,12 @@ export class LiveQueryManager {
 
     // Instant 0-query wake for clean stateless queries!
     if (inst.tryWakeCleanStatelessHibernation()) {
+      this.removeFromCleanHibernated(inst);
       return;
     }
 
     await this.wakeWithSnapshotSlot(inst, false);
+    this.removeFromCleanHibernated(inst);
   }
 
   /**
@@ -2593,8 +2716,21 @@ export class LiveQueryManager {
     this.onQueryError?.(inst.handle, error);
   }
 
-  private isInstanceIdleForEviction(inst: LiveQueryInstance): boolean {
+  /**
+   * Whether `inst` may be deleted to make room for a new query. A query is in use, and kept, while
+   * a request is parked on it, while it is waking, and for `queryInUseGraceMs` after a client last
+   * asked for it. Without the grace window a query that a client follows counts as idle in the
+   * moment between two long-polls, and deleting it then costs that client a 409 and a refetch, and
+   * Postgres a snapshot, only to make room for another client (#90).
+   */
+  private isInstanceIdleForEviction(
+    inst: LiveQueryInstance,
+    nowMs: number
+  ): boolean {
     if (this.inflightWakes.has(inst.handle)) return false;
+    if (nowMs - inst.getLastAccessedAtMs() < this.queryInUseGraceMs) {
+      return false;
+    }
     const maybeConsumers = (
       inst as unknown as { hasActiveConsumers?: () => boolean }
     ).hasActiveConsumers;
@@ -2602,6 +2738,42 @@ export class LiveQueryManager {
       return !maybeConsumers.call(inst);
     }
     return !inst.hasActiveWaiters();
+  }
+
+  /** Logs a limit event at most once per `QUERY_LIMIT_LOG_INTERVAL_MS` per kind, counting the rest. */
+  private logQueryLimitEvent(
+    kind: "refused" | "evicted",
+    fields: Record<string, unknown>
+  ): void {
+    const nowMs = Date.now();
+    let entry = this.queryLimitLog.get(kind);
+    if (!entry) {
+      entry = { lastLoggedAtMs: -Infinity, suppressed: 0 };
+      this.queryLimitLog.set(kind, entry);
+    }
+    if (nowMs - entry.lastLoggedAtMs < QUERY_LIMIT_LOG_INTERVAL_MS) {
+      entry.suppressed++;
+      return;
+    }
+    const line = {
+      level: kind === "refused" ? "warn" : "info",
+      msg:
+        kind === "refused"
+          ? "live query limit reached: every query is in use, so a new one was refused with 503"
+          : "live query limit reached: deleted the least recently used query that no client is following",
+      ...fields,
+      ...(entry.suppressed > 0
+        ? { sinceLastLog: entry.suppressed + 1 }
+        : {}),
+      queryInUseGraceMs: this.queryInUseGraceMs,
+    };
+    entry.lastLoggedAtMs = nowMs;
+    entry.suppressed = 0;
+    if (kind === "refused") {
+      console.warn(JSON.stringify(line));
+    } else {
+      console.log(JSON.stringify(line));
+    }
   }
 
   private hardEvictInstance(inst: LiveQueryInstance): void {
@@ -2642,6 +2814,7 @@ export class LiveQueryManager {
   }
 
   private enforcePersistentQueryQuotasBeforeCreate(principalId?: string): void {
+    const nowMs = Date.now();
     // 1. Per-principal persistent-query quota (`maxPersistedQueriesPerPrincipal`)
     if (principalId && this.maxPersistedQueriesPerPrincipal > 0) {
       const inflightForPrincipal =
@@ -2659,7 +2832,7 @@ export class LiveQueryManager {
             if (
               cand &&
               !cand.isInvalidated() &&
-              this.isInstanceIdleForEviction(cand) &&
+              this.isInstanceIdleForEviction(cand, nowMs) &&
               (!oldestVictim ||
                 cand.getLastAccessedAtMs() < oldestVictim.getLastAccessedAtMs())
             ) {
@@ -2668,10 +2841,19 @@ export class LiveQueryManager {
           }
         }
         if (!oldestVictim) {
+          this.logQueryLimitEvent("refused", {
+            limit: "ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY",
+            maxPersistedQueriesPerPrincipal: this.maxPersistedQueriesPerPrincipal,
+          });
           throw new LiveQueryQuotaExceededError(
-            `Per-tenant live query quota exceeded (maxPersistedQueriesPerPrincipal=${this.maxPersistedQueriesPerPrincipal})`
+            `Live query limit reached: this caller already has ${this.maxPersistedQueriesPerPrincipal} live queries in use (maxPersistedQueriesPerPrincipal, ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY). Retry later.`
           );
         }
+        this.logQueryLimitEvent("evicted", {
+          limit: "ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY",
+          maxPersistedQueriesPerPrincipal: this.maxPersistedQueriesPerPrincipal,
+          idleForMs: nowMs - oldestVictim.getLastAccessedAtMs(),
+        });
         this.hardEvictInstance(oldestVictim);
       }
     }
@@ -2685,7 +2867,10 @@ export class LiveQueryManager {
         let oldestSelfVictim: LiveQueryInstance | null = null;
         let oldestGlobalVictim: LiveQueryInstance | null = null;
         for (const cand of this.byHandle.values()) {
-          if (cand.isInvalidated() || !this.isInstanceIdleForEviction(cand)) {
+          if (
+            cand.isInvalidated() ||
+            !this.isInstanceIdleForEviction(cand, nowMs)
+          ) {
             continue;
           }
           if (
@@ -2707,10 +2892,19 @@ export class LiveQueryManager {
         }
         const victim = oldestSelfVictim ?? oldestGlobalVictim;
         if (!victim) {
+          this.logQueryLimitEvent("refused", {
+            limit: "ELECTRIC_LIVE_MAX_QUERIES",
+            maxPersistedQueries: this.maxPersistedQueries,
+          });
           throw new LiveQueryQuotaExceededError(
-            `Global live query quota exceeded (maxPersistedQueries=${this.maxPersistedQueries})`
+            `Live query limit reached: all ${this.maxPersistedQueries} live queries are in use (maxPersistedQueries, ELECTRIC_LIVE_MAX_QUERIES). Retry later.`
           );
         }
+        this.logQueryLimitEvent("evicted", {
+          limit: "ELECTRIC_LIVE_MAX_QUERIES",
+          maxPersistedQueries: this.maxPersistedQueries,
+          idleForMs: nowMs - victim.getLastAccessedAtMs(),
+        });
         this.hardEvictInstance(victim);
       }
     }
@@ -4289,10 +4483,14 @@ export class LiveQueryManager {
           unpartitioned: new Set(),
           equalityIndex: new Map(),
           all: new Set(),
+          cleanHibernated: new Set(),
         };
         this.tableRouters.set(tKey, router);
       }
       router.all.add(inst);
+      if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
+        router.cleanHibernated.add(inst);
+      }
 
       // Shared right-hand equijoin tables route WAL mutations in `O(1)` via `ivm_shared_key_subs`!
       if (sharedTables.has(tKey)) {
@@ -4370,6 +4568,7 @@ export class LiveQueryManager {
       if (!router) continue;
       router.all.delete(inst);
       router.unpartitioned.delete(inst);
+      router.cleanHibernated.delete(inst);
 
       const binding = eqBindings?.get(tKey);
       if (binding) {

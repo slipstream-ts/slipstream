@@ -231,7 +231,7 @@ function adaptMockStreamForPg(stream: PgTransportStream): PgTransportStream {
   if (typeof s.setKeepAlive !== "function") {
     s.setKeepAlive = () => s;
   }
-  if (typeof s.connect !== "function") {
+  if (typeof s.connect !== "function" || (s as unknown as { readyState?: string }).readyState === "open") {
     s.connect = () => {
       queueMicrotask(() => s.emit("connect"));
       return s;
@@ -485,6 +485,9 @@ export class PostgresWireClient {
   private pgClient: pg.ClientBase | null = null;
   private ownedClient = true;
   private copyBothSocket: PgTransportStream | null = null;
+  private closedBeforeConnect = false;
+  private pendingConnectClient: pg.Client | null = null;
+  private pendingConnectStream: PgTransportStream | null = null;
   public serverParameters: Record<string, string> = {};
   public backendProcessId = 0;
   public backendSecretKey = 0;
@@ -558,6 +561,11 @@ export class PostgresWireClient {
         : this.config.streamFactory
           ? adaptMockStreamForPg(await this.config.streamFactory())
           : undefined;
+      if (this.closedBeforeConnect) {
+        if (stream && !stream.destroyed) stream.destroy();
+        throw new Error("PostgresWireClient connection abandoned (closed during connect)");
+      }
+      this.pendingConnectStream = stream ?? null;
 
       const clientConfig: pg.ClientConfig & { replication?: string } = {
         host: this.config.host,
@@ -572,6 +580,7 @@ export class PostgresWireClient {
       };
 
       const client = new pg.Client(clientConfig);
+      this.pendingConnectClient = client;
       // Prevent unhandled EventEmitter errors on async server disconnects
       client.on("error", () => {});
       const internals = client as unknown as PgClientInternals;
@@ -582,7 +591,17 @@ export class PostgresWireClient {
         }
       });
 
-      await client.connect();
+      try {
+        await client.connect();
+      } finally {
+        if (this.pendingConnectClient === client) this.pendingConnectClient = null;
+        if (this.pendingConnectStream === stream) this.pendingConnectStream = null;
+      }
+      if (this.closedBeforeConnect) {
+        const sock = internals.connection?.stream;
+        if (sock && !sock.destroyed) sock.destroy();
+        throw new Error("PostgresWireClient connection abandoned (closed during connect)");
+      }
       return client;
     };
 
@@ -814,6 +833,11 @@ export class PostgresWireClient {
     onIdlePosition?: (lsn: bigint) => void | Promise<void>;
     /** Least time between two `onIdlePosition` saves. Default 1000 ms. */
     idlePositionIntervalMs?: number;
+    /**
+     * Called with a keepalive's WAL position when no transaction is open: Postgres has
+     * read and sent everything before it. Throwing ends the stream with that error.
+     */
+    onStreamPosition?: (walEnd: bigint) => void | Promise<void>;
   }): Promise<void> {
     await this.applyDisplaySettings();
 
@@ -1040,6 +1064,9 @@ export class PostgresWireClient {
             if (walEnd > lastReceivedLsn) {
               lastReceivedLsn = walEnd;
             }
+            if (options.onStreamPosition && !assembler.hasOpenTransaction()) {
+              await options.onStreamPosition(walEnd);
+            }
             // Frames are handled one at a time, so every transaction sent before this
             // keepalive has been applied by now. With none open, the keepalive's
             // position is fully dealt with.
@@ -1070,6 +1097,18 @@ export class PostgresWireClient {
   }
 
   async close(): Promise<void> {
+    this.closedBeforeConnect = true;
+    if (this.pendingConnectClient) {
+      const pending = this.pendingConnectClient;
+      this.pendingConnectClient = null;
+      const sock = (pending as unknown as PgClientInternals).connection?.stream;
+      if (sock && !sock.destroyed) sock.destroy();
+    }
+    if (this.pendingConnectStream) {
+      const sock = this.pendingConnectStream;
+      this.pendingConnectStream = null;
+      if (!sock.destroyed) sock.destroy();
+    }
     if (this.copyBothSocket) {
       const sock = this.copyBothSocket;
       this.copyBothSocket = null;
