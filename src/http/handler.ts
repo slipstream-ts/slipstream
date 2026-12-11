@@ -5,14 +5,17 @@
  * long-polling, and Server-Sent Events (`live_sse`).
  */
 
-import { createHash, randomInt, timingSafeEqual } from "node:crypto";
-
-function constantTimeSecretEqual(a: string | null, b: string): boolean {
-  if (a === null) return false;
-  const da = createHash("sha256").update(a, "utf8").digest();
-  const db = createHash("sha256").update(b, "utf8").digest();
-  return timingSafeEqual(da, db);
-}
+import { randomInt } from "node:crypto";
+import {
+  constantTimeSecretEqual,
+  matchIfNoneMatch,
+  mustRefetchPlan,
+  serveLiveLongPollPlan,
+  serveLiveSsePlan,
+  serveNonLiveChunkPlan,
+  serveOffsetNowPlan,
+  type SyncStreamSource,
+} from "./sync-protocol.ts";
 import {
   buildRowKey,
   computeShapeKey,
@@ -21,8 +24,12 @@ import {
   parseTableIdentifier,
   ShapeValidationError,
 } from "../engine/key.ts";
-import type { ShapeInstance } from "../engine/shape-instance.ts";
-import type { ShapeManager } from "../engine/shape-manager.ts";
+import type { LiveQueryManager } from "../live/live-query-manager.ts";
+import {
+  createLiveQueryShapeBackend,
+  type ShapeBackend,
+  type ShapeHandleView,
+} from "../live/shape-adapter.ts";
 import {
   isValidShapeOffset,
   parseConcreteOffset,
@@ -67,7 +74,10 @@ import {
 } from "./auth.ts";
 
 export interface ElectricHttpHandlerOptions {
-  shapeManager: ShapeManager;
+  /** Shape backend (optional when `liveQueryManager` is provided). */
+  shapeManager?: ShapeBackend;
+  /** Unified single-engine backend: runs `/v1/shape` directly on `LiveQueryManager`. */
+  liveQueryManager?: LiveQueryManager;
   defaultPageSize?: number;
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
@@ -199,7 +209,14 @@ export function createElectricCoreHandler(
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
   const defaultSendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
   const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
-  const { shapeManager } = options;
+  const shapeManager: ShapeBackend = options.liveQueryManager
+    ? createLiveQueryShapeBackend(options.liveQueryManager)
+    : options.shapeManager!;
+  if (!shapeManager) {
+    throw new Error(
+      "createElectricCoreHandler requires either `liveQueryManager` or `shapeManager`"
+    );
+  }
 
   function applyCorsToPlan(
     plan: ElectricResponsePlan,
@@ -693,7 +710,7 @@ export function createElectricCoreHandler(
       return plan;
     };
 
-    let shape: ShapeInstance;
+    let shape: ShapeHandleView;
 
     if (parsedReq.handle) {
       const byHandle = shapeManager.getShapeByHandle(parsedReq.handle);
@@ -799,6 +816,37 @@ export function createElectricCoreHandler(
       }
     }
 
+    if (shape.isHibernated && shapeManager.ensureShapeAwake) {
+      try {
+        await shapeManager.ensureShapeAwake(shape);
+      } catch (err) {
+        if (isTransientDatabaseError(err)) {
+          return transientDatabaseErrorPlan(sendCacheHeaders);
+        }
+        if (
+          err instanceof Error &&
+          (err as { statusCode?: number }).statusCode === 503
+        ) {
+          return retryableUnavailablePlan(err.message, sendCacheHeaders);
+        }
+        return jsonErrorPlan(
+          err instanceof Error ? err.message : "Failed to wake shape",
+          500,
+          sendCacheHeaders
+        );
+      }
+      if (shape.isInvalidated) {
+        let replacementHandle = shape.nextHandleAfterInvalidation ?? null;
+        try {
+          const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+          replacementHandle = fresh.handle;
+        } catch {
+          // Best-effort replacement handle
+        }
+        return mustRefetchPlan(replacementHandle, sendCacheHeaders);
+      }
+    }
+
     if (
       hasExcludedEffectiveKeyColumn(
         shape.currentRelation,
@@ -835,35 +883,39 @@ export function createElectricCoreHandler(
       );
     }
 
+    const syncSource: SyncStreamSource = {
+      handle: shape.handle,
+      get isInvalidated() {
+        return shape.isInvalidated;
+      },
+      get nextHandleAfterInvalidation() {
+        return shape.nextHandleAfterInvalidation;
+      },
+      getLatestOffset: () => shape.currentOffset,
+      getSchemaJson: () => shape.currentSchemaJson,
+      getGlobalLastSeenLsnString: () =>
+        shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn),
+      readChunkRaw: (afterOffset, limit) => shape.readChunkRaw(afterOffset, limit),
+      waitForChanges: (afterOffset, timeoutMs, signal) =>
+        shape.waitForChanges(afterOffset, timeoutMs, signal),
+      recreateOnInvalidation: async () => {
+        const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+        return fresh.handle;
+      },
+    };
+
     // `offset=now`: skip history, return immediate `up-to-date` at tip
     if (parsedReq.offset === "now") {
-      const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
-      const upToDateMsg: ControlMessage = {
-        headers: {
-          control: "up-to-date",
-          global_last_seen_lsn: globalLsn,
-        },
-      };
-      const headers = buildShapeResponseHeadersRecord({
-        handle: shape.handle,
-        offset: shape.currentOffset,
-        schemaJson: shape.currentSchemaJson,
-        isLive: false,
-        isUpToDate: true,
-        isInitialOffset: false,
-        hasData: false,
-        method,
-        sendCacheHeaders,
-        cacheMaxAge,
-        cacheStaleAge,
-      });
-      headers["etag"] =
-        `"${shape.handle}:now:${shape.currentOffset}:${monotonicEtagNonce++}"`;
-      return withExtraHeaders({
-        status: 200,
-        headers,
-        body: { kind: "text", text: JSON.stringify([upToDateMsg]) },
-      });
+      return withExtraHeaders(
+        serveOffsetNowPlan({
+          source: syncSource,
+          method,
+          sendCacheHeaders,
+          cacheMaxAge,
+          cacheStaleAge,
+          includeEtag: true,
+        })
+      );
     }
 
     // `offset=-1` with `log=changes_only`: emit initial `snapshot-end` at `initialSnapshotEndOffset`
@@ -907,34 +959,49 @@ export function createElectricCoreHandler(
 
     if (parsedReq.live && parsedReq.liveSse) {
       return withExtraHeaders(
-        serveLiveSsePlan(
-          req.getSignal(),
-          shape,
-          shapeManager,
-          parsedReq,
-          sseHeartbeatIntervalMs,
+        serveLiveSsePlan({
+          source: syncSource,
+          signal: req.getSignal(),
+          afterOffset: parsedReq.offset,
+          limit: parsedReq.limit,
+          cursor: parsedReq.cursor,
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
           sseTimeoutMs,
-          sendCacheHeaders
-        )
+          isDraining: () => shapeManager.isDraining,
+          sendCacheHeaders,
+        })
       );
     }
 
     if (parsedReq.live) {
       return withExtraHeaders(
-        await serveLiveLongPollPlan(
+        await serveLiveLongPollPlan({
+          source: syncSource,
           method,
-          req.getSignal(),
-          shape,
-          shapeManager,
-          parsedReq,
-          livePollTimeoutMs,
-          sendCacheHeaders
-        )
+          signal: req.getSignal(),
+          afterOffset: parsedReq.offset,
+          limit: parsedReq.limit,
+          cursor: parsedReq.cursor,
+          timeoutMs: livePollTimeoutMs,
+          isDraining: shapeManager.isDraining,
+          sendCacheHeaders,
+          cacheMaxAge,
+          cacheStaleAge,
+        })
       );
     }
 
-    const readRes = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
-    if (!readRes) {
+    const chunkPlan = serveNonLiveChunkPlan({
+      source: syncSource,
+      method,
+      afterOffset: parsedReq.offset,
+      limit: parsedReq.limit,
+      ifNoneMatch: req.getHeader("if-none-match"),
+      sendCacheHeaders,
+      cacheMaxAge,
+      cacheStaleAge,
+    });
+    if (!chunkPlan) {
       let replacementHandle: string | null = null;
       try {
         const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
@@ -947,44 +1014,7 @@ export function createElectricCoreHandler(
       return mustRefetchPlan(replacementHandle, sendCacheHeaders);
     }
 
-    // Upstream Electric (`api.ex` line 532): `offset=-1` NEVER sets `up-to-date`!
-    const isUpToDate = !readRes.hasMore && parsedReq.offset !== "-1";
-    let trailingJson: string | null = null;
-    if (isUpToDate) {
-      const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
-      trailingJson = `{"headers":{"control":"up-to-date","global_last_seen_lsn":${JSON.stringify(globalLsn)}}}`;
-    }
-
-    const etag = `"${shape.handle}:${parsedReq.offset}:${readRes.nextOffset}"`;
-
-    const headers = buildShapeResponseHeadersRecord({
-      handle: shape.handle,
-      offset: readRes.nextOffset,
-      schemaJson: shape.currentSchemaJson,
-      isLive: false,
-      isUpToDate,
-      isInitialOffset: parsedReq.offset === "-1",
-      hasData: readRes.rawJsonItems.length > 0 || isUpToDate,
-      method,
-      sendCacheHeaders,
-      cacheMaxAge,
-      cacheStaleAge,
-    });
-    headers["etag"] = etag;
-
-    if (matchIfNoneMatch(req.getHeader("if-none-match"), etag)) {
-      return withExtraHeaders({ status: 304, headers, body: { kind: "empty" } });
-    }
-
-    return withExtraHeaders({
-      status: 200,
-      headers,
-      body: {
-        kind: "raw-json-array",
-        rawItems: readRes.rawJsonItems,
-        trailingJson,
-      },
-    });
+    return withExtraHeaders(chunkPlan);
   };
 }
 
@@ -1069,21 +1099,10 @@ function matchesShapeDefinition(a: ShapeDefinition, b: ShapeDefinition): boolean
   return true;
 }
 
-function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
-  if (!headerVal) return false;
-  const cleanTarget = etag.replace(/^W\//, "").replace(/^"|"$/g, "");
-  return headerVal.split(",").some((part) => {
-    const trimmed = part.trim();
-    if (trimmed === "*") return true;
-    const cleanPart = trimmed.replace(/^W\//, "").replace(/^"|"$/g, "");
-    return cleanPart === cleanTarget;
-  });
-}
-
 async function serveSubsetSnapshotPlan(
   method: string,
-  shape: ShapeInstance,
-  shapeManager: ShapeManager,
+  shape: ShapeHandleView,
+  shapeManager: ShapeBackend,
   rawSubset: SubsetParams,
   sendCacheHeaders: boolean
 ): Promise<ElectricResponsePlan> {
@@ -1504,279 +1523,9 @@ function extractSubsetParams(
   return subset;
 }
 
-async function serveLiveLongPollPlan(
-  method: string,
-  signal: AbortSignal,
-  shape: ShapeInstance,
-  shapeManager: ShapeManager,
-  parsedReq: ParsedShapeRequest,
-  timeoutMs: number,
-  sendCacheHeaders: boolean
-): Promise<ElectricResponsePlan> {
-  let immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
-  if (!immediate) {
-    const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-    return mustRefetchPlan(fresh.handle, sendCacheHeaders);
-  }
-
-  if (immediate.rawJsonItems.length === 0) {
-    const waitResult = await shape.waitForChanges(
-      parsedReq.offset,
-      shapeManager.isDraining ? 0 : timeoutMs,
-      signal
-    );
-
-    if (waitResult === "invalidated" || shape.isInvalidated) {
-      let replacement = shape.nextHandleAfterInvalidation;
-      try {
-        const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-        replacement = fresh.handle;
-      } catch {
-        // Ignore
-      }
-      return mustRefetchPlan(replacement, sendCacheHeaders);
-    }
-
-    if (waitResult === "aborted") {
-      return {
-        status: 204,
-        headers: baseCorsHeaders(),
-        body: { kind: "empty" },
-      };
-    }
-
-    immediate = shape.readChunkRaw(parsedReq.offset, parsedReq.limit);
-    if (!immediate) {
-      const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-      return mustRefetchPlan(fresh.handle, sendCacheHeaders);
-    }
-  }
-
-  const noChanges = immediate.rawJsonItems.length === 0;
-  const isUpToDate = !immediate.hasMore;
-  let trailingJson: string | null = null;
-  if (isUpToDate) {
-    const globalLsn = shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn);
-    trailingJson = `{"headers":{"control":"up-to-date","global_last_seen_lsn":${JSON.stringify(globalLsn)}}}`;
-  }
-
-  const nextCursor = computeNextLiveCursor(parsedReq.cursor, timeoutMs);
-  const etag = noChanges
-    ? `"${shape.handle}:${parsedReq.offset}:${immediate.nextOffset}:${monotonicEtagNonce++}"`
-    : `"${shape.handle}:${parsedReq.offset}:${immediate.nextOffset}"`;
-
-  const headers = buildShapeResponseHeadersRecord({
-    handle: shape.handle,
-    offset: immediate.nextOffset,
-    isLive: true,
-    isUpToDate,
-    isInitialOffset: false,
-    hasData: !noChanges,
-    method,
-    sendCacheHeaders,
-    cursor: nextCursor,
-  });
-  headers["etag"] = etag;
-
-  return {
-    status: 200,
-    headers,
-    body: {
-      kind: "raw-json-array",
-      rawItems: immediate.rawJsonItems,
-      trailingJson,
-    },
-  };
-}
-
-function serveLiveSsePlan(
-  signal: AbortSignal,
-  shape: ShapeInstance,
-  shapeManager: ShapeManager,
-  parsedReq: ParsedShapeRequest,
-  heartbeatIntervalMs: number,
-  sseTimeoutMs: number,
-  sendCacheHeaders: boolean
-): ElectricResponsePlan {
-  let cursorOffset = parsedReq.offset;
-  let closed = false;
-  const abortController = new AbortController();
-
-  const onReqAbort = () => {
-    closed = true;
-    abortController.abort();
-  };
-  if (signal.aborted) {
-    onReqAbort();
-  } else {
-    signal.addEventListener("abort", onReqAbort, { once: true });
-  }
-
-  const computeSseUpToDateLsn = (offsetStr: string): string => {
-    const parsed = parseConcreteOffset(offsetStr);
-    const rawGlobal = BigInt(
-      shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn)
-    );
-    if (!parsed) return rawGlobal.toString(10);
-    // `@electric-sql/client` derives SSE offset from `${global_last_seen_lsn}_0`.
-    // When `opOffset > 0`, bump by 1 byte in LSN space so reconnects at `${lsn}_0`
-    // are strictly past all operations of `parsed.txOffset`.
-    const minNeeded =
-      parsed.opOffset > 0 ? parsed.txOffset + 1n : parsed.txOffset;
-    const effective = rawGlobal > minNeeded ? rawGlobal : minNeeded;
-    return effective.toString(10);
-  };
-
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const enqueueSseMessages = (msgs: ShapeLogMessage[]) => {
-        for (const msg of msgs) {
-          controller.enqueue(
-            textEncoder.encode(`data: ${JSON.stringify(msg)}\n\n`)
-          );
-        }
-      };
-
-      const enqueueSseRawItems = (rawItems: string[]) => {
-        if (rawItems.length === 0) return;
-        const BATCH = 256;
-        for (let i = 0; i < rawItems.length; i += BATCH) {
-          const slice = rawItems.slice(i, i + BATCH);
-          controller.enqueue(
-            textEncoder.encode(`data: ${slice.join("\n\ndata: ")}\n\n`)
-          );
-        }
-      };
-
-      // Set whenever flushPending() ends a batch with its own `up-to-date` message.
-      let sentUpToDate = false;
-      const flushPending = (): boolean => {
-        while (true) {
-          const batch = shape.readChunkRaw(cursorOffset, parsedReq.limit);
-          if (!batch) {
-            enqueueSseMessages([{ headers: { control: "must-refetch" } }]);
-            return false;
-          }
-          if (batch.rawJsonItems.length === 0) {
-            return true;
-          }
-          cursorOffset = batch.nextOffset;
-          enqueueSseRawItems(batch.rawJsonItems);
-          if (!batch.hasMore) {
-            sentUpToDate = true;
-            enqueueSseMessages([
-              {
-                headers: {
-                  control: "up-to-date",
-                  global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
-                },
-                offset: cursorOffset as ShapeLogOffset,
-              },
-            ]);
-            return true;
-          }
-        }
-      };
-
-      try {
-        if (!flushPending()) {
-          controller.close();
-          return;
-        }
-
-        // Send initial up-to-date if no pending entries so fresh SSE streams establish LSN state
-        const startedAt = Date.now();
-        while (!closed && !abortController.signal.aborted) {
-          const remainingSseLifetime = sseTimeoutMs - (Date.now() - startedAt);
-          if (remainingSseLifetime <= 0 || shapeManager.isDraining) {
-            // Close idle SSE connection cleanly after `sseTimeoutMs` matching upstream `sse_timeout`,
-            // or right away while the server drains for shutdown.
-            // A transaction can be applied between the wake-up and this point. The closing
-            // `up-to-date` advertises `global_last_seen_lsn`, which the client resumes from,
-            // so deliver anything pending first or the client would skip it for good.
-            sentUpToDate = false;
-            if (!flushPending() || sentUpToDate) break;
-            enqueueSseMessages([
-              {
-                headers: {
-                  control: "up-to-date",
-                  global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
-                },
-                offset: cursorOffset as `${string}_${number}`,
-              },
-            ]);
-            break;
-          }
-
-          const waitMs = Math.min(heartbeatIntervalMs, remainingSseLifetime);
-          const waitRes = await shape.waitForChanges(
-            cursorOffset,
-            waitMs,
-            abortController.signal
-          );
-
-          if (closed || abortController.signal.aborted) break;
-
-          if (waitRes === "invalidated" || shape.isInvalidated) {
-            void shapeManager
-              .getOrCreateShape(parsedReq.definition)
-              .catch(() => {});
-            enqueueSseMessages([{ headers: { control: "must-refetch" } }]);
-            break;
-          }
-
-          if (waitRes === "timeout") {
-            // A drain wake-up also resolves as "timeout": end the stream with
-            // `up-to-date` (top of the loop) instead of sending an eager keep-alive.
-            if (shapeManager.isDraining || Date.now() - startedAt >= sseTimeoutMs) {
-              continue;
-            }
-            controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
-            continue;
-          }
-
-          if (!flushPending()) {
-            break;
-          }
-        }
-      } catch {
-        // Client disconnected
-      } finally {
-        closed = true;
-        signal.removeEventListener("abort", onReqAbort);
-        try {
-          controller.close();
-        } catch {
-          // Already closed
-        }
-      }
-    },
-    cancel() {
-      closed = true;
-      abortController.abort();
-      signal.removeEventListener("abort", onReqAbort);
-    },
-  });
-
-  const headers = buildShapeResponseHeadersRecord({
-    handle: shape.handle,
-    offset: parsedReq.offset,
-    isLive: true,
-    isSse: true,
-    isUpToDate: true,
-    isInitialOffset: false,
-    sendCacheHeaders,
-    sseTimeoutMs,
-    cursor: computeNextLiveCursor(parsedReq.cursor),
-    contentType: "text/event-stream",
-  });
-
-  return { status: 200, headers, body: { kind: "sse", stream } };
-}
-
 function handleDeleteShapePlan(
   url: URL,
-  shapeManager: ShapeManager,
+  shapeManager: ShapeBackend,
   allowShapeDeletion: boolean,
   sendCacheHeaders: boolean
 ): ElectricResponsePlan {
@@ -1849,31 +1598,6 @@ function handleDeleteShapePlan(
     status: 202,
     headers: baseCorsHeaders(),
     body: { kind: "empty" },
-  };
-}
-
-const MUST_REFETCH_BODY_JSON = JSON.stringify([
-  { headers: { control: "must-refetch" } },
-]);
-
-function mustRefetchPlan(
-  replacementHandle: string | null,
-  sendCacheHeaders = true
-): ElectricResponsePlan {
-  const headers: Record<string, string> = {
-    ...BASE_CORS_HEADERS,
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": sendCacheHeaders
-      ? `public, max-age=${replacementHandle ? 60 : 1}, must-revalidate`
-      : "max-age=0, private, must-revalidate",
-  };
-  if (replacementHandle) {
-    headers[SHAPE_HANDLE_HEADER] = replacementHandle;
-  }
-  return {
-    status: 409,
-    headers,
-    body: { kind: "text", text: MUST_REFETCH_BODY_JSON },
   };
 }
 

@@ -12,8 +12,9 @@ import type {
   TypeName,
   WindowDef,
 } from "libpg-query";
-import { pgArrayParser } from "../pg/oids.ts";
-import { JSON_NULL } from "../pg/oids.ts";
+import { JSON_NULL, pgArrayParser } from "../pg/oids.ts";
+import { matchSqlLike } from "../where/evaluator.ts";
+import { pgJsonbContains } from "../where/jsonb.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -1413,7 +1414,7 @@ function evalAExpr(
     }
     const caseInsensitive = kind === "AEXPR_ILIKE" || opName.endsWith("*");
     const negated = opName.startsWith("!");
-    const matched = evalSqlLike(String(l), String(r), caseInsensitive);
+    const matched = matchSqlLike(String(l), String(r), caseInsensitive);
     return negated ? !matched : matched;
   }
 
@@ -1500,13 +1501,13 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
       return evalNumericOp(op, l, r);
 
     case "~~":
-      return evalSqlLike(String(l), String(r), false);
+      return matchSqlLike(String(l), String(r), false);
     case "!~~":
-      return !evalSqlLike(String(l), String(r), false);
+      return !matchSqlLike(String(l), String(r), false);
     case "~~*":
-      return evalSqlLike(String(l), String(r), true);
+      return matchSqlLike(String(l), String(r), true);
     case "!~~*":
-      return !evalSqlLike(String(l), String(r), true);
+      return !matchSqlLike(String(l), String(r), true);
 
     case "~":
       return new RegExp(String(r)).test(String(l));
@@ -1594,9 +1595,9 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
         const lSet = new Set(l.map(canonicalValueKey));
         return r.every((item) => lSet.has(canonicalValueKey(item)));
       }
-      const jl = typeof l === "string" ? safeJsonParse(l) : l;
-      const jr = typeof r === "string" ? safeJsonParse(r) : r;
-      return jsonContains(jl, jr);
+      const jlText = typeof l === "string" ? l : JSON.stringify(l);
+      const jrText = typeof r === "string" ? r : JSON.stringify(r);
+      return pgJsonbContains(jlText, jrText) === true;
     }
     case "<@": {
       return evalBinaryOperator("@>", r, l);
@@ -1692,62 +1693,12 @@ function evalNumericOp(op: string, l: unknown, r: unknown): number | bigint {
   }
 }
 
-function evalSqlLike(
-  str: string,
-  pattern: string,
-  caseInsensitive: boolean,
-  escapeChar = "\\"
-): boolean {
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (escapeChar && ch === escapeChar && i + 1 < pattern.length) {
-      i++;
-      regexStr += escapeRegExpChar(pattern[i]!);
-    } else if (ch === "%") {
-      regexStr += "[\\s\\S]*";
-    } else if (ch === "_") {
-      regexStr += "[\\s\\S]";
-    } else {
-      regexStr += escapeRegExpChar(ch);
-    }
-  }
-  regexStr += "$";
-  return new RegExp(regexStr, caseInsensitive ? "i" : "").test(str);
-}
-
-function escapeRegExpChar(ch: string): string {
-  return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
-}
-
 function safeJsonParse(raw: string): unknown {
   try {
     return JSON.parse(raw);
   } catch {
     return null;
   }
-}
-
-function jsonContains(container: unknown, needle: unknown): boolean {
-  if (needle === null || typeof needle !== "object") {
-    return canonicalValueKey(container) === canonicalValueKey(needle);
-  }
-  if (Array.isArray(needle)) {
-    if (!Array.isArray(container)) return false;
-    return needle.every((nElem) =>
-      container.some((cElem) => jsonContains(cElem, nElem))
-    );
-  }
-  if (!container || typeof container !== "object" || Array.isArray(container)) {
-    return false;
-  }
-  const cRec = container as Record<string, unknown>;
-  const nRec = needle as Record<string, unknown>;
-  for (const [k, v] of Object.entries(nRec)) {
-    if (!Object.prototype.hasOwnProperty.call(cRec, k)) return false;
-    if (!jsonContains(cRec[k], v)) return false;
-  }
-  return true;
 }
 
 function evalScalarFuncCall(
