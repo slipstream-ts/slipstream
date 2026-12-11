@@ -170,7 +170,16 @@ export interface LiveQueryHttpHandlerOptions {
 }
 
 const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
+/** Maximum positional parameters accepted on `/v1/query` (prevents sparse-array OOM DoS). */
+const MAX_LIVE_QUERY_PARAMS = 10_000;
+const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const textEncoder = new TextEncoder();
+
+function jsonStringifyBigIntSafe(value: unknown): string {
+  return JSON.stringify(value, (_k, v) =>
+    typeof v === "bigint" ? `${v.toString()}n` : v
+  );
+}
 let monotonicEtagNonce = 1;
 
 const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
@@ -191,15 +200,50 @@ export function normalizeLiveAuthParams(
   input: LiveAuthParamsInput | undefined
 ): unknown[] {
   if (!input) return [];
-  if (Array.isArray(input)) return [...input];
+  if (Array.isArray(input)) {
+    if (input.length > MAX_LIVE_QUERY_PARAMS) {
+      throw new LiveSqlValidationError(
+        `Too many query parameters (max ${MAX_LIVE_QUERY_PARAMS})`
+      );
+    }
+    return [...input];
+  }
   const rec = input as Record<string, unknown>;
-  const keys = Object.keys(rec)
-    .map((k) => Number(k))
-    .filter((n) => Number.isInteger(n) && n >= 1);
-  if (keys.length === 0) return [];
-  const maxIdx = Math.max(...keys);
-  const out = new Array<unknown>(maxIdx).fill(null);
-  for (let i = 1; i <= maxIdx; i++) {
+  const rawKeys = Object.keys(rec);
+  if (rawKeys.length === 0) return [];
+  if (rawKeys.length > MAX_LIVE_QUERY_PARAMS) {
+    throw new LiveSqlValidationError(
+      `Too many query parameters (max ${MAX_LIVE_QUERY_PARAMS})`
+    );
+  }
+  const nums: number[] = [];
+  for (const k of rawKeys) {
+    if (FORBIDDEN_PARAM_KEYS.has(k)) {
+      throw new LiveSqlValidationError(`Invalid parameter key "${k}"`);
+    }
+    if (!/^[1-9]\d*$/.test(k)) {
+      throw new LiveSqlValidationError(
+        `Query parameter keys must be positive sequential integers starting at 1 (got "${k}")`
+      );
+    }
+    const n = Number(k);
+    if (!Number.isSafeInteger(n) || n > MAX_LIVE_QUERY_PARAMS) {
+      throw new LiveSqlValidationError(
+        `Query parameter index $${k} exceeds maximum allowed (${MAX_LIVE_QUERY_PARAMS})`
+      );
+    }
+    nums.push(n);
+  }
+  nums.sort((a, b) => a - b);
+  for (let i = 0; i < nums.length; i++) {
+    if (nums[i] !== i + 1) {
+      throw new LiveSqlValidationError(
+        `Query parameters must be contiguous sequential integers 1..${nums.length} (missing $${i + 1})`
+      );
+    }
+  }
+  const out = new Array<unknown>(nums.length);
+  for (let i = 1; i <= nums.length; i++) {
     const v = rec[String(i)];
     out[i - 1] = v === undefined ? null : v;
   }
@@ -1079,9 +1123,9 @@ export function createLiveQueryHttpHandler(
         if (typeof authRes.principalId === "string" && authRes.principalId.length > 0) {
           principalId = `principal:${authRes.principalId}`;
         } else if (authRes.tablePolicies !== undefined) {
-          principalId = `scope:${createHash("sha256").update(JSON.stringify(authRes.tablePolicies), "utf8").digest("hex").slice(0, 24)}`;
+          principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.tablePolicies), "utf8").digest("hex").slice(0, 24)}`;
         } else if (authRes.andWhere !== undefined) {
-          principalId = `scope:${createHash("sha256").update(JSON.stringify(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
+          principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
         }
         if (authRes.cache === "public") {
           forcePrivateCache = false;
@@ -1374,12 +1418,18 @@ function extractQueryParams(
   }
 
   // Support both `?params=[1,"foo"]` / `?params={"1":"foo"}` AND `?params[1]=foo` (matching `/v1/shape`!)
-  const indexedRecord: Record<string, unknown> = {};
+  const indexedRecord: Record<string, unknown> = Object.create(null);
   let hasIndexed = false;
   for (const [k, v] of url.searchParams.entries()) {
-    const m = /^params\[(\d+)\]$/.exec(k);
+    const m = /^params\[([^\]]+)\]$/.exec(k);
     if (m) {
-      indexedRecord[m[1]!] = v;
+      const idxKey = m[1]!;
+      if (FORBIDDEN_PARAM_KEYS.has(idxKey) || !/^[1-9]\d*$/.test(idxKey)) {
+        throw new LiveSqlValidationError(
+          `Query parameter keys must be positive sequential integers starting at 1 (got "${idxKey}")`
+        );
+      }
+      indexedRecord[idxKey] = v;
       hasIndexed = true;
     }
   }

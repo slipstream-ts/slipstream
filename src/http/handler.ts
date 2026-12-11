@@ -579,7 +579,12 @@ export function createElectricCoreHandler(
             }
           }
 
-          let replacementHandle = byHandle?.nextHandleAfterInvalidation ?? null;
+          // Only carry over `nextHandleAfterInvalidation` if the supplied handle actually
+          // belonged to this same shape definition (never leak another tenant's handle).
+          let replacementHandle =
+            byHandle && byHandle.shapeKey === requestedShapeKey
+              ? byHandle.nextHandleAfterInvalidation ?? null
+              : null;
           try {
             const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
             if (
@@ -1137,14 +1142,26 @@ function extractBaseShapeParams(
     return undefined;
   }
   let out: Record<string, unknown> | undefined;
+  const ensureOut = (): Record<string, unknown> => {
+    if (!out) out = Object.create(null) as Record<string, unknown>;
+    return out;
+  };
+  const forbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
   const rawJsonParams = sp.get("params");
   if (rawJsonParams) {
     try {
       const parsed = JSON.parse(rawJsonParams) as Record<string, unknown>;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        out = { ...parsed };
+        const target = ensureOut();
+        for (const [k, v] of Object.entries(parsed)) {
+          if (forbiddenKeys.has(k)) {
+            throw new ShapeValidationError("params", `invalid parameter key "${k}"`);
+          }
+          target[k] = v;
+        }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof ShapeValidationError) throw err;
       throw new ShapeValidationError("params", "must be valid JSON object");
     }
   }
@@ -1153,7 +1170,11 @@ function extractBaseShapeParams(
     if (!key.startsWith("params")) continue;
     const bracketMatch = /^params\[([^\]]+)\]$/.exec(key);
     if (bracketMatch) {
-      (out ??= {})[bracketMatch[1]!] = value;
+      const paramKey = bracketMatch[1]!;
+      if (forbiddenKeys.has(paramKey)) {
+        throw new ShapeValidationError("params", `invalid parameter key "${paramKey}"`);
+      }
+      ensureOut()[paramKey] = value;
       continue;
     }
     const dotMatch = /^params\.(.+)$/.exec(key);
