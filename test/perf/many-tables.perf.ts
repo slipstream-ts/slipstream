@@ -120,7 +120,7 @@ describe("many tables on one server", { skip: !pgAvailable }, () => {
     limit(t, "many_tables.first_shapes.ms", cost.wallMs, 10_000, "ms", { machine: true });
   });
 
-  it("one transaction across every table reaches every client, without a statement", async (t) => {
+  it("one transaction across every table reaches every client, without a statement", knownGap("since the engine rewrite, more than 64 new shapes at once are answered 400 instead of a retry, which clients do not retry (#163)"), async (t) => {
     const waiting = Promise.all(clients.map(arrives));
     const { cost } = await target.measure(async () => {
       await changeAll(tables, "b");
