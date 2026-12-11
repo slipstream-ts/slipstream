@@ -180,6 +180,10 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
   let h2Pool: H2SessionPool | undefined;
   let samplerTimer: ReturnType<typeof setInterval> | undefined;
 
+  let phase = "seed";
+  const progress = setInterval(() => {
+    console.log(Date.now(), CLIENTS, phase, followers.length, followers.filter(f=>f.firstUpToDateAt).length, followers.filter(f=>f.sseConnected).length);
+  }, 500);
   try {
     await pgQuery(
       `DROP TABLE IF EXISTS ${table}; CREATE TABLE ${table} (id int PRIMARY KEY, tenant int NOT NULL, val text, sent_ms float8, n int)`
@@ -276,7 +280,9 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
 
     // For large client fan-out steps (> 400 clients), stagger startup in waves of 200
     // so LoadGen doesn't trigger a synthetic TCP SYN storm before steady-state measurement.
-    const waveSize = CLIENTS > 400 ? 200 : CLIENTS;
+    phase = "ramp";
+    const slow = process.env.PROFILE === "slow" && CLIENTS === 5000;
+    const waveSize = slow ? 100 : CLIENTS > 400 ? 200 : CLIENTS;
     for (let c = 0; c < CLIENTS; c++) {
       const tenant = c % SHAPES;
       followers.push(
@@ -308,15 +314,15 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
         ).start()
       );
       if (waveSize < CLIENTS && (c + 1) % waveSize === 0 && c + 1 < CLIENTS) {
-        await sleep(150);
+        await sleep(slow ? 2000 : 150);
       }
     }
 
-    const deadlineSync = Date.now() + 180_000;
+    const deadlineSync = Date.now() + 45000;
     while (followers.some((f) => f.firstUpToDateAt === 0)) {
       if (Date.now() > deadlineSync) {
         const synced = followers.filter((f) => f.firstUpToDateAt > 0).length;
-        throw new Error(`initial sync timed out after 180s (${synced}/${CLIENTS} synced)`);
+        throw new Error(`initial sync timed out after 45s (${synced}/${CLIENTS} synced)`);
       }
       await sleep(100);
     }
@@ -325,6 +331,11 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
       `${CLIENTS} clients (${transport}) on ${SHAPES} shapes synced in ${initialSyncMs.toFixed(0)}ms; writing ${RATE} tx/s (${writersCount} open-loop writers) for ${DURATION_S}s`
     );
 
+    if (CLIENTS === Number(process.env.TARGET)) {
+      phase = "idle";
+      await sleep(40000);
+    }
+    phase = "writes";
     // --- Open-loop Postgres writer pool + 1Hz resource/WAL sampler ----------------------------
     writerPool = new PgWriterPool({ pgUrl, size: writersCount });
     await writerPool.connect();
@@ -408,6 +419,7 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
       },
     });
 
+    phase = "drain";
     clearInterval(samplerTimer);
     samplerTimer = undefined;
 
@@ -447,6 +459,7 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
     await Promise.all(followers.map((f) => f.stop()));
     if (server) finalRssMb = (await server.rssKb()) / 1024;
   } finally {
+    clearInterval(progress);
     if (samplerTimer) clearInterval(samplerTimer);
     await Promise.all(followers.map((f) => f.stop().catch(() => {})));
     await h2Pool?.close().catch(() => {});
