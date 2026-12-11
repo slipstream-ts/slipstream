@@ -27,7 +27,8 @@ export type DbConfigErrorType =
   | "misconfigured_replica_identity"
   | "schema_changed"
   | "does_not_publish_generated_columns"
-  | "table_lock_timeout";
+  | "table_lock_timeout"
+  | "unsupported_table";
 
 export class DbConfigurationError extends Error {
   public readonly type: DbConfigErrorType;
@@ -123,6 +124,38 @@ function relKey(rel: PublishedRelation): string {
   return `${rel.oid}:${rel.schema}.${rel.table}`;
 }
 
+/**
+ * The shape a registration belongs to: ShapeManager registers a parent table's children
+ * as `<handle>:part:<schema>.<table>`.
+ */
+function baseHandle(handle: string): string {
+  const i = handle.indexOf(":part:");
+  return i === -1 ? handle : handle.slice(0, i);
+}
+
+/** Parses the `inherited_by` column: a JSON array of `[oid, schema, table]`. */
+function parseInheritedBy(raw: string | null | undefined): PublishedRelation[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: PublishedRelation[] = [];
+    for (const item of parsed) {
+      if (
+        Array.isArray(item) &&
+        item.length === 3 &&
+        typeof item[1] === "string" &&
+        typeof item[2] === "string"
+      ) {
+        out.push({ oid: Number(item[0]), schema: item[1], table: item[2] });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function nonNegative(value: number | undefined, fallback: number): number {
   return value !== undefined && Number.isFinite(value) && value >= 0
     ? value
@@ -149,6 +182,8 @@ export class PublicationManager {
   >();
   // Set of relKeys confirmed configured in PG
   private readonly committedRelKeys = new Set<string>();
+  // Tables that others inherit from (not partitions), as of the last pass, by relKey.
+  private readonly inheritedByCache = new Map<string, PublishedRelation[]>();
 
   private pendingWaiters: PendingWaiter[] = [];
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -326,6 +361,10 @@ export class PublicationManager {
       entry.handles.add(shapeHandle);
 
       if (!this.committedRelKeys.has(k)) {
+        allAlreadyCommitted = false;
+      }
+      if (this.inheritedByCache.has(k)) {
+        // Whether this registration brings the table's children is decided in a pass.
         allAlreadyCommitted = false;
       }
     }
@@ -517,6 +556,9 @@ export class PublicationManager {
     for (const [k, v] of this.relationRefs.entries()) {
       desiredMap.set(k, v.rel);
     }
+    for (const k of this.inheritedByCache.keys()) {
+      if (!desiredMap.has(k)) this.inheritedByCache.delete(k);
+    }
 
     this.options.onConfigureCast?.(Array.from(desiredMap.values()));
 
@@ -557,6 +599,19 @@ export class PublicationManager {
         // 1. Batch-check all desired relations (existence, rename, and current relreplident) in 1 query
         const toInvalidate = new Map<string, PublishedRelation>();
         const replIdentByKey = new Map<string, string>();
+        // Tables that inherit from a desired table (not partitions), by the parent's key.
+        const inheritedByKey = new Map<string, PublishedRelation[]>();
+        // Tables the server must not publish: doing so could make the application's own
+        // UPDATE or DELETE fail, or leave shapes missing rows they should have (#110).
+        const toRefuse = new Map<
+          string,
+          { rel: PublishedRelation; error: DbConfigurationError }
+        >();
+        // Registrations refused on their own, while the table stays for the others.
+        const perHandleErrors = new Map<string, Error>();
+        // Inheritance parents left for the next pass: every registration still on them
+        // arrived after this pass began, and is judged with its own waiter.
+        const toDefer = new Set<string>();
         if (desiredMap.size > 0) {
           const uniqueOids = new Set<number>();
           for (const r of desiredMap.values()) {
@@ -566,22 +621,59 @@ export class PublicationManager {
             uniqueOids.add(r.oid);
           }
           const oidList = Array.from(uniqueOids).join(", ");
+          // Besides existence and replica identity, read what decides whether publishing
+          // the table could make the application's own UPDATE and DELETE fail (#110):
+          // its kind, whether it has a primary key, and the tables that inherit from it
+          // (not partitions: a partitioned table publishes its partitions by itself).
           const checkRes = await this.execSql(
             client,
-            `SELECT pc.oid AS oid, pn.nspname AS schema, pc.relname AS table, pc.relreplident AS replident
+            `SELECT pc.oid AS oid, pn.nspname AS schema, pc.relname AS table, pc.relreplident AS replident,
+                    pc.relkind AS relkind,
+                    EXISTS (SELECT 1 FROM pg_index pi WHERE pi.indrelid = pc.oid AND pi.indisprimary) AS has_pk,
+                    COALESCE((
+                      SELECT json_agg(json_build_array(ch.oid, chn.nspname, ch.relname) ORDER BY ch.oid)
+                      FROM pg_inherits inh
+                      JOIN pg_class ch ON ch.oid = inh.inhrelid
+                      JOIN pg_namespace chn ON chn.oid = ch.relnamespace
+                      WHERE inh.inhparent = pc.oid AND NOT ch.relispartition
+                    ), '[]') AS inherited_by
              FROM pg_class pc
              JOIN pg_namespace pn ON pn.oid = pc.relnamespace
              WHERE pc.oid IN (${oidList})`
           );
+          // Read after the query: registrations can arrive while it runs.
+          // Tables each shape registered, its `:part:` registrations included.
+          const coverage = new Map<string, Set<string>>();
+          for (const [h, rels] of this.handleRelations.entries()) {
+            const base = baseHandle(h);
+            let set = coverage.get(base);
+            if (!set) coverage.set(base, (set = new Set()));
+            for (const k of rels.keys()) set.add(k);
+          }
+          // Registrations made after this pass began wait for the next one, where their
+          // own waiter is active. Judging them here would make them look like existing
+          // consumers and refuse the table for the shapes that brought its children.
+          const nextPassHandles = new Set(this.pendingWaiters.map((w) => w.handle));
+          for (const w of activeWaiters) nextPassHandles.delete(w.handle);
           const byOid = new Map<
             number,
-            { schema: string; table: string; replident: string }
+            {
+              schema: string;
+              table: string;
+              replident: string;
+              relkind?: string;
+              hasPk: boolean;
+              inheritedBy: PublishedRelation[];
+            }
           >();
           for (const row of checkRes[0]?.rows ?? []) {
             byOid.set(Number(row.oid ?? "0"), {
               schema: row.schema ?? "",
               table: row.table ?? "",
               replident: row.replident ?? "d",
+              ...(row.relkind ? { relkind: row.relkind } : {}),
+              hasPk: row.has_pk === "t" || row.has_pk === "true",
+              inheritedBy: parseInheritedBy(row.inherited_by),
             });
           }
           for (const [k, rel] of desiredMap.entries()) {
@@ -590,6 +682,53 @@ export class PublicationManager {
               toInvalidate.set(k, rel);
             } else {
               replIdentByKey.set(k, found.replident);
+              if (found.inheritedBy.length > 0) {
+                inheritedByKey.set(k, found.inheritedBy);
+                this.inheritedByCache.set(k, found.inheritedBy);
+              } else {
+                this.inheritedByCache.delete(k);
+              }
+              let refusal = this.unsupportedTableError(rel, found.relkind, found.hasPk, []);
+              if (!refusal && found.inheritedBy.length > 0) {
+                // Each registration of the parent must bring its children itself (as
+                // ShapeManager does with `<handle>:part:` registrations). A child that
+                // another shape registered does not make this one right: its rows would
+                // not reach it (a live query on the parent, say).
+                const handles = Array.from(this.relationRefs.get(k)?.handles ?? []).filter(
+                  (h) => !nextPassHandles.has(h)
+                );
+                if (handles.length === 0) {
+                  // Only next-pass registrations are left: leave the table as it is.
+                  toDefer.add(k);
+                  inheritedByKey.delete(k);
+                }
+                const uncoveredBy = new Map<string, PublishedRelation[]>();
+                for (const h of handles) {
+                  const covered = coverage.get(baseHandle(h));
+                  const missing = found.inheritedBy.filter(
+                    (child) => !covered?.has(relKey(child))
+                  );
+                  if (missing.length > 0) uncoveredBy.set(h, missing);
+                }
+                if (uncoveredBy.size > 0) {
+                  const missing = uncoveredBy.values().next().value!;
+                  const error = this.unsupportedTableError(rel, found.relkind, true, missing)!;
+                  const onlyNewHandles = Array.from(uncoveredBy.keys()).every((h) =>
+                    activeWaiters.some((w) => w.handle === h)
+                  );
+                  if (uncoveredBy.size < handles.length && onlyNewHandles) {
+                    // Only the registrations that asked in this pass are wrong: refuse
+                    // them, and keep serving the shapes that brought the children.
+                    for (const h of uncoveredBy.keys()) {
+                      perHandleErrors.set(h, error);
+                      this.evictHandle(h);
+                    }
+                  } else {
+                    refusal = error;
+                  }
+                }
+              }
+              if (refusal) toRefuse.set(k, { rel, error: refusal });
             }
           }
         }
@@ -610,7 +749,8 @@ export class PublicationManager {
         const toDrop: PublishedRelation[] = [];
 
         for (const [k, rel] of desiredMap.entries()) {
-          if (toInvalidate.has(k)) continue;
+          if (toInvalidate.has(k) || toRefuse.has(k)) continue;
+          if (toDefer.has(k) && !pubByKey.has(k)) continue;
           const inPub = pubByKey.get(k);
           if (!inPub) {
             toAdd.set(k, rel);
@@ -627,7 +767,7 @@ export class PublicationManager {
         }
 
         for (const [k, pt] of pubByKey.entries()) {
-          if (!desiredMap.has(k)) {
+          if (!desiredMap.has(k) || toRefuse.has(k)) {
             toDrop.push({ oid: pt.oid, schema: pt.schema, table: pt.table });
           }
         }
@@ -646,6 +786,12 @@ export class PublicationManager {
           );
           failedRelations.push(rel);
           this.evictFailedRelation(k, perRelationErrors.get(k)!);
+        }
+
+        for (const [k, { rel, error }] of toRefuse.entries()) {
+          perRelationErrors.set(k, error);
+          failedRelations.push(rel);
+          this.evictFailedRelation(k, error);
         }
 
         const canUpdate =
@@ -756,14 +902,37 @@ export class PublicationManager {
           }
         }
 
+        // A table that others inherit from is only right while every one of them is
+        // published with it (each with its replica identity). One that could not be
+        // configured in this pass takes the parent down with it, until nothing changes.
+        for (let changed = true; changed; ) {
+          changed = false;
+          for (const [k, children] of inheritedByKey.entries()) {
+            if (!this.relationRefs.has(k)) continue;
+            const missing = children.find((child) => !this.committedRelKeys.has(relKey(child)));
+            if (!missing) continue;
+            const rel = desiredMap.get(k)!;
+            const error =
+              perRelationErrors.get(relKey(missing)) ??
+              this.unsupportedTableError(rel, undefined, true, [missing])!;
+            const wasPublished = this.committedRelKeys.has(k) || pubByKey.has(k);
+            perRelationErrors.set(k, error);
+            failedRelations.push(rel);
+            this.evictFailedRelation(k, error);
+            // Leave the publication on the next pass, as any other table no shape needs.
+            if (wasPublished) this.needsAnotherPass = true;
+            changed = true;
+          }
+        }
+
         if (failedRelations.length > 0) {
           await this.options.onRemoveShapesForRelations?.(failedRelations);
         }
 
         // Settle waiters per-relation so healthy tables succeed even when another table failed
         for (const w of activeWaiters) {
-          let firstErr: Error | null = null;
-          for (const k of w.relKeys) {
+          let firstErr: Error | null = perHandleErrors.get(w.handle) ?? null;
+          for (const k of firstErr ? [] : w.relKeys) {
             const err = perRelationErrors.get(k);
             if (err) {
               firstErr = err;
@@ -794,6 +963,46 @@ export class PublicationManager {
         w.reject(error);
       }
     }
+  }
+
+  /**
+   * Refuses a table whose publication could make the application's own statements fail
+   * (#110), or null when it can be published. Postgres refuses an UPDATE or DELETE on a
+   * published table that has no replica identity (55000), and these tables would have one:
+   *
+   * - A partitioned table without a primary key. Postgres publishes every partition of a
+   *   published partitioned table, including partitions created later, and a new partition
+   *   gets no replica identity of its own (the server only sets one on the partitions that
+   *   exist when it configures the table). With a primary key, each partition has it.
+   * - A table that other tables inherit from, while those tables are not registered with
+   *   it. The parent's rows include theirs, so serving it without them would be wrong, and
+   *   publishing them unconfigured would break the application's writes to them.
+   */
+  private unsupportedTableError(
+    rel: PublishedRelation,
+    relkind: string | undefined,
+    hasPk: boolean,
+    unregisteredChildren: PublishedRelation[]
+  ): DbConfigurationError | null {
+    const name = formatSqlRelation(rel.schema, rel.table);
+    if (relkind === "p" && !hasPk) {
+      return new DbConfigurationError(
+        "unsupported_table",
+        `Table ${name} is partitioned and has no primary key, so it cannot be synced: Postgres publishes every partition of it, partitions created later would have no replica identity, and Postgres would then refuse UPDATE and DELETE on them. Add a primary key to ${name}, or sync its partitions one by one.`
+      );
+    }
+    if (unregisteredChildren.length > 0) {
+      const names = unregisteredChildren
+        .slice(0, 5)
+        .map((c) => formatSqlRelation(c.schema, c.table))
+        .join(", ");
+      const more = unregisteredChildren.length > 5 ? `, and ${unregisteredChildren.length - 5} more` : "";
+      return new DbConfigurationError(
+        "unsupported_table",
+        `Table ${name} cannot be synced: other tables inherit from it (${names}${more}) and their rows cannot be synced with it. Sync each table on its own.`
+      );
+    }
+    return null;
   }
 
   /**
@@ -833,6 +1042,21 @@ export class PublicationManager {
         }
       }
       this.pendingWaiters = remaining;
+    }
+  }
+
+  /** Forgets one registration; a table no other registration needs leaves on a later pass. */
+  private evictHandle(handle: string): void {
+    const rels = this.handleRelations.get(handle);
+    this.handleRelations.delete(handle);
+    for (const k of rels?.keys() ?? []) {
+      const ref = this.relationRefs.get(k);
+      if (!ref) continue;
+      ref.handles.delete(handle);
+      if (ref.handles.size === 0) {
+        this.relationRefs.delete(k);
+        if (this.committedRelKeys.has(k)) this.needsAnotherPass = true;
+      }
     }
   }
 
@@ -987,7 +1211,10 @@ export class PublicationManager {
     op: "ADD" | "DROP",
     sqlTable: string
   ): Promise<"ok" | "noop"> {
-    const sql = `ALTER PUBLICATION ${quoteIdent(this.publicationName)} ${op} TABLE ${sqlTable}`;
+    // ONLY: without it Postgres also adds (or drops) every table that inherits from this
+    // one, published with whatever replica identity it has (#110). Partitions are not
+    // affected: a published partitioned table publishes them either way.
+    const sql = `ALTER PUBLICATION ${quoteIdent(this.publicationName)} ${op} TABLE ONLY ${sqlTable}`;
     this.options.onAlterPublication?.(sql);
 
     await this.execSql(client, "SAVEPOINT before_publication");
