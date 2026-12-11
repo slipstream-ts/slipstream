@@ -17,12 +17,12 @@
  *   with `value` in that slot, and a row goes when no branch has all of its conditions
  *   active (without `active_conditions`: when its last tag is removed).
  *
- * `TagClient` below applies exactly those rules (a port of `tag-index.ts` and of the
- * tag handling in `electric.ts` of that package) and nothing this server-specific. For
- * eight filters it follows a shape through seven steps and must hold the rows Postgres
- * returns after each. The other suites follow the same filters with `ShapeMirror`,
- * which reads tags the way this server writes them, and pass; this file is about the
- * clients people really use. The same steps were run with the real packages; the
+ * `TagClient` below applies exactly those rules (`tag-rules.ts`, a port of `tag-index.ts`
+ * and of the tag handling in `electric.ts` of that package) and nothing this
+ * server-specific. For eight filters it follows a shape through seven steps and must hold
+ * the rows Postgres returns after each. The other suites follow the same filters with
+ * `ShapeMirror`, which also reads tags the way this server wrote them before it took the
+ * upstream format, and pass; this file is about the clients people really use. The same steps were run with the real packages; the
  * results are in the issue.
  */
 
@@ -31,11 +31,10 @@ import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { TargetServer, knownGap, messagesOf, openAdmin, qs, request, rowsOf, sleep, uniqueTag, type ShapeMessage } from "./harness.ts";
+import { TanStackTags, type Pattern } from "./tag-rules.ts";
 
 const pgAvailable = await probeLivePostgres();
 const GAP = "row tags are not in the format the TanStack client and the current upstream server use (#156)";
-
-type Pattern = { pos: number; value: string };
 
 /** A client that keeps its rows by the TanStack rules for tags and move events. */
 class TagClient {
@@ -45,11 +44,7 @@ class TagClient {
   refetches = 0;
   private handle = "";
   private offset = "-1";
-  private readonly tagSets = new Map<string, Set<string>>();
-  private readonly index: Array<Map<string, Set<string>>> = [];
-  private tagLength: number | undefined;
-  private readonly active = new Map<string, boolean[]>();
-  private branches: number[][] | undefined;
+  private readonly tags = new TanStackTags();
   private readonly port: () => number;
   private readonly params: Record<string, string>;
 
@@ -79,22 +74,17 @@ class TagClient {
     this.refetches++;
     this.offset = "-1";
     this.rows.clear();
-    this.tagSets.clear();
-    this.index.length = 0;
-    this.tagLength = undefined;
-    this.active.clear();
-    this.branches = undefined;
-  }
-
-  private static parse(tag: string): Array<string | null> {
-    return tag.split("/").map((slot) => (slot === "" ? null : slot));
+    this.tags.reset();
   }
 
   private apply(message: ShapeMessage): void {
     const headers = message.headers;
     if (headers.control === "must-refetch") return this.startOver();
-    if (headers.event === "move-out") return this.moveOut(headers.patterns as Pattern[]);
-    if (headers.event === "move-in") return this.moveIn(headers.patterns as Pattern[]);
+    if (headers.event === "move-out") {
+      for (const key of this.tags.moveOut(headers.patterns as Pattern[])) this.rows.delete(key);
+      return;
+    }
+    if (headers.event === "move-in") return this.tags.moveIn(headers.patterns as Pattern[]);
     if (message.key === undefined || typeof headers.operation !== "string") return;
     const key = message.key;
     const tags = headers.tags as string[] | undefined;
@@ -102,96 +92,14 @@ class TagClient {
     const active = headers.active_conditions as boolean[] | undefined;
     if (tags) this.seen.push({ tags, active });
     if (headers.operation === "delete") {
-      this.forget(key);
+      this.tags.forget(key);
       this.rows.delete(key);
       return;
     }
-    if (tags || removed) this.takeTags(key, tags, removed, active);
+    if (tags || removed) this.tags.take(key, tags, removed, active);
     if (headers.operation === "insert") this.rows.set(key, { ...message.value });
     // An update for a row the client does not hold does not bring it back.
     else if (this.rows.has(key)) this.rows.set(key, { ...this.rows.get(key), ...message.value });
-  }
-
-  private takeTags(key: string, tags: string[] | undefined, removed: string[] | undefined, active: boolean[] | undefined): void {
-    let set = this.tagSets.get(key);
-    if (!set) this.tagSets.set(key, (set = new Set()));
-    for (const tag of tags ?? []) {
-      const slots = TagClient.parse(tag);
-      if (this.tagLength === undefined) {
-        this.tagLength = slots.length;
-        for (let i = 0; i < slots.length; i++) this.index[i] = new Map();
-      }
-      if (slots.length !== this.tagLength) continue;
-      set.add(tag);
-      slots.forEach((value, pos) => {
-        if (value === null) return;
-        const byValue = this.index[pos]!;
-        if (!byValue.has(value)) byValue.set(value, new Set());
-        byValue.get(value)!.add(key);
-      });
-    }
-    // The branches of the filter are learned once, from the first tags that arrive.
-    if (tags && this.branches === undefined) {
-      this.branches = tags.map((tag) => TagClient.parse(tag).flatMap((value, pos) => (value === null ? [] : [pos])));
-    }
-    for (const tag of removed ?? []) {
-      if (this.tagLength === undefined) break;
-      set.delete(tag);
-      this.unindex(key, tag);
-    }
-    if (active && active.length > 0) this.active.set(key, [...active]);
-  }
-
-  private unindex(key: string, tag: string): void {
-    TagClient.parse(tag).forEach((value, pos) => {
-      if (value === null) return;
-      const keys = this.index[pos]?.get(value);
-      keys?.delete(key);
-      if (keys?.size === 0) this.index[pos]!.delete(value);
-    });
-  }
-
-  private forget(key: string): void {
-    if (this.tagLength === undefined) return;
-    for (const tag of this.tagSets.get(key) ?? []) if (TagClient.parse(tag).length === this.tagLength) this.unindex(key, tag);
-    this.tagSets.delete(key);
-    this.active.delete(key);
-  }
-
-  private moveOut(patterns: Pattern[]): void {
-    if (this.tagLength === undefined) return;
-    for (const pattern of patterns) {
-      for (const key of [...(this.index[pattern.pos]?.get(pattern.value) ?? [])]) {
-        const set = this.tagSets.get(key);
-        if (!set) continue;
-        const active = this.active.get(key);
-        let gone: boolean;
-        if (active && this.branches) {
-          active[pattern.pos] = false;
-          gone = !this.branches.some((positions) => positions.every((pos) => active[pos]));
-          if (gone) this.forget(key);
-        } else {
-          for (const tag of [...set]) {
-            if (TagClient.parse(tag)[pattern.pos] !== pattern.value) continue;
-            set.delete(tag);
-            this.unindex(key, tag);
-          }
-          gone = set.size === 0;
-          if (gone) this.tagSets.delete(key);
-        }
-        if (gone) this.rows.delete(key);
-      }
-    }
-  }
-
-  private moveIn(patterns: Pattern[]): void {
-    if (this.tagLength === undefined) return;
-    for (const pattern of patterns) {
-      for (const key of this.index[pattern.pos]?.get(pattern.value) ?? []) {
-        const active = this.active.get(key);
-        if (active) active[pattern.pos] = true;
-      }
-    }
   }
 }
 

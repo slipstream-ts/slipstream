@@ -144,6 +144,8 @@ describe("after compaction with purgeTombstones (in process)", () => {
   };
   let server: Awaited<ReturnType<typeof startElectricServer>>;
   let held = { handle: "", offset: "" };
+  /** The table as a query would find it now: a server that starts the shape over reads it again. */
+  const table = new Map<string, string>([["1", "a"], ["2", "b"], ["3", "c"]]);
 
   const get = async (query: Record<string, string>): Promise<{ status: number; handle: string | null; offset: string | null; upToDate: boolean; ids: string[] }> => {
     const res = await server.handler(new Request(`http://in-process/v1/shape?${qs({ table: "purged_items", ...query })}`));
@@ -164,7 +166,7 @@ describe("after compaction with purgeTombstones (in process)", () => {
       livePollTimeoutMs: 300,
       snapshotProvider: {
         async queryTableSnapshot() {
-          return { relation, lsn: 1n, rows: [{ id: "1", v: "a" }, { id: "2", v: "b" }, { id: "3", v: "c" }] };
+          return { relation, lsn: 1n, rows: [...table].map(([id, v]) => ({ id, v })) };
         },
       },
     } as Parameters<typeof startElectricServer>[0]);
@@ -175,8 +177,11 @@ describe("after compaction with purgeTombstones (in process)", () => {
       lsn += 10n;
       server.shapeManager.applyTransaction({ xid: Number(lsn), lsn, commitTimestampUs: lsn * 100n, changes });
     };
+    table.delete("1");
     commit([{ kind: "delete", relation, oldRow: null, keyRow: { id: "1" } }]);
+    table.delete("2");
     commit([{ kind: "delete", relation, oldRow: null, keyRow: { id: "2" } }]);
+    table.set("4", "d");
     commit([{ kind: "insert", relation, newRow: { id: "4", v: "d" } }]);
     server.shapeManager.compactAll({ keepTailCount: 0, purgeTombstones: true });
   });
