@@ -8,7 +8,7 @@
  */
 
 import type { Duplex } from "node:stream";
-import type tls from "node:tls";
+import tls from "node:tls";
 import pg from "pg";
 import Cursor from "pg-cursor";
 import { formatLsn, parseLsn, unixMsToPgTimestampUs } from "../offset.ts";
@@ -623,9 +623,30 @@ export class PostgresWireClient {
       });
       if (sslReply === 0x4e /* 'N' */) {
         client = await tryConnect(false, rawStream);
+      } else if (sslReply === 0x53 /* 'S' */) {
+        const tlsOpts: tls.ConnectionOptions =
+          typeof sslOpt === "object" && sslOpt !== null ? { ...sslOpt } : {};
+        const tlsSocket = await new Promise<tls.TLSSocket>((resolve, reject) => {
+          const sock = tls.connect({
+            ...tlsOpts,
+            socket: rawStream as unknown as Duplex,
+          });
+          const onSecure = () => {
+            sock.off("error", onErr);
+            resolve(sock);
+          };
+          const onErr = (err: Error) => {
+            sock.off("secureConnect", onSecure);
+            reject(err);
+          };
+          sock.once("secureConnect", onSecure);
+          sock.once("error", onErr);
+        });
+        client = await tryConnect(false, tlsSocket);
       } else {
-        rawStream.unshift(new Uint8Array([sslReply]));
-        client = await tryConnect(sslOpt, rawStream);
+        throw new Error(
+          `Unexpected PostgreSQL SSLRequest response byte: 0x${sslReply.toString(16)}`
+        );
       }
     } else {
       try {
