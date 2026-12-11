@@ -277,7 +277,8 @@ interface PreparedStmts {
   insertLog: StatementSync;
   insertChunk: StatementSync;
   getCheckpoints: StatementSync;
-  upsertRow: StatementSync;
+  insertRowIgnore: StatementSync;
+  updateRow: StatementSync;
   deleteRow: StatementSync;
   getRow: StatementSync;
   getAllRows: StatementSync;
@@ -513,10 +514,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         WHERE handle = ?
         ORDER BY tx_sort ASC, op_offset ASC
       `),
-      upsertRow: this.db.prepare(`
-        INSERT INTO shape_rows (handle, row_key, row_json)
+      insertRowIgnore: this.db.prepare(`
+        INSERT OR IGNORE INTO shape_rows (handle, row_key, row_json)
         VALUES (?, ?, ?)
-        ON CONFLICT(handle, row_key) DO UPDATE SET row_json = excluded.row_json
+      `),
+      updateRow: this.db.prepare(`
+        UPDATE shape_rows SET row_json = ? WHERE handle = ? AND row_key = ?
       `),
       deleteRow: this.db.prepare(
         `DELETE FROM shape_rows WHERE handle = ? AND row_key = ?`
@@ -921,7 +924,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const {
       insertLog,
       insertChunk,
-      upsertRow,
+      insertRowIgnore,
+      updateRow,
       deleteRow,
       updateLatestOffset,
       updateSnapEnd,
@@ -931,7 +935,6 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.withWriteTx(() => {
         let lastTxOffset: bigint | null = null;
         let lastTxSort = "";
-        let rowDelta = 0;
 
         for (const entry of entries) {
           const msgJson = serializeStoredEntryJson(entry);
@@ -953,12 +956,6 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             entry.operation,
             msgJson
           );
-
-          if (entry.operation === "insert") {
-            rowDelta++;
-          } else if (entry.operation === "delete") {
-            rowDelta--;
-          }
 
           const byteSize =
             entry.byteSize ?? Buffer.byteLength(msgJson, "utf8") + 1;
@@ -1002,11 +999,19 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           chunkBytes = 0;
         }
 
+        let rowDelta = 0;
         for (const mut of rowMutations) {
           if (mut.kind === "upsert") {
-            upsertRow.run(handle, mut.key, JSON.stringify(mut.row));
+            const rowJson = JSON.stringify(mut.row);
+            const inserted = insertRowIgnore.run(handle, mut.key, rowJson);
+            if (Number(inserted.changes) > 0) {
+              rowDelta += 1;
+            } else {
+              updateRow.run(rowJson, handle, mut.key);
+            }
           } else {
-            deleteRow.run(handle, mut.key);
+            const deleted = deleteRow.run(handle, mut.key);
+            rowDelta -= Number(deleted.changes);
           }
         }
         updateLatestOffset.run(latestOffset, entries.length, rowDelta, handle);

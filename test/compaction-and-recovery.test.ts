@@ -278,6 +278,21 @@ describe("Shape Log compaction and SQLite crash/restart recovery", () => {
       assert.equal(postCompactStats.logEntries, store.getEntryCount(shape.handle));
       assert.ok((postCompactStats.logEntries ?? 99) < 4);
 
+      // Direct appendBatch edge cases: duplicate upserts, absent deletes, and rowMutations without log entries
+      const dupKey = '"public"."items"/"1"';
+      store.appendBatch(
+        shape.handle,
+        [],
+        [
+          { kind: "upsert", key: dupKey, row: { id: "1", counter: "2", label: "keep" } },
+          { kind: "upsert", key: '"public"."items"/"3"', row: { id: "3", counter: "0", label: "new" } },
+          { kind: "delete", key: '"public"."items"/"999"' },
+        ],
+        shape.currentOffset
+      );
+      assert.equal(store.getShapeStats(shape.handle).rowCount, store.getAllRowStates(shape.handle).size);
+      assert.equal(store.getShapeStats(shape.handle).rowCount, 2);
+
       store.deleteShape(shape.handle);
       assert.equal(store.getShapeMeta(shape.handle), null);
     } finally {
