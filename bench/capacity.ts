@@ -21,7 +21,7 @@ async function main() {
   if (axis !== "clients" && axis !== "write") throw new Error("Expected clients or write");
   const memory = Number(process.env.CAPACITY_MIB);
   if (memory !== 512 && memory !== 256) throw new Error("Expected CAPACITY_MIB=512 or 256");
-  const steps = axis === "clients" ? [100, 250, 500, 1000, 2500, 5000] : [50, 100, 200, 400, 800, 1600];
+  const steps = axis === "clients" ? [100, 250, 500, 1000, 2500, 5000] : [50, 100, 200, 400, 800, 1600, 2400, 3200];
   const reports: LoadReport[] = [];
   mkdirSync("bench-results", { recursive: true });
   const save = (name: string, data: unknown) =>
@@ -33,7 +33,7 @@ async function main() {
     label: `${memory} MiB / 1 vCPU`,
     slo: { maxP99Ms: 500, maxWalLagMb: 64, maxWalLagGrowthMbPerMin: 1, minAchievedRateRatio: 0.95 },
     checkStep(load) {
-      save(`step-${steps[reports.length]}`, load);
+      save(`step-${axis === "clients" ? load.config.clients : load.config.rate}`, load);
       reports.push(load);
       return evidenceFailures(load);
     },
@@ -47,7 +47,7 @@ async function main() {
     `## ${report.label} · ${unit}`,
     "100 tenant equality shapes, 10k seed rows, 3 statements/tx, 30 s per step. Postgres and load generator outside the cap.",
     "",
-    `Highest passing step **${report.maxPassingStep || "none"} ${unit}**. First failed step **${report.firstFailingStep ?? "none tested"}**. No hard maximum inferred.`,
+    `Highest passing step **${report.maxPassingStep || "none"} ${unit}**. First failed step **${report.firstFailingStep ?? "none (all passed)"}**. No hard maximum inferred.`,
     "",
     "| SSE subscriptions | target tx/s | committed tx/s | sync p50 / p99 ms | scheduled p99 ms | converged | WAL peak MiB / slope MiB/min | anomalies | result |",
     "|---:|---:|---:|---:|---:|---|---:|---|---|",

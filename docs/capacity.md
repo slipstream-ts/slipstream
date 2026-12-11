@@ -11,7 +11,7 @@ share the runner outside those limits. This measures local HTTP without auth, TL
 | Ramp | Steps | Held constant |
 | --- | --- | --- |
 | SSE subscriptions | 100, 250, 500, 1,000, 2,500, 5,000 | 50 target tx/s |
-| Target tx/s | 50, 100, 200, 400, 800, 1,600 | 200 SSE subscriptions |
+| Target tx/s | 50, 100, 200, 400, 800, 1,600, 2,400, 3,200 | 200 SSE subscriptions |
 
 Each step seeds a new 10,000-row table on the same server and assigns subscriptions
 round-robin to 100 tenant equality filters. After initial sync, open-loop writers run
