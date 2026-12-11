@@ -1105,10 +1105,10 @@ export async function startElectricServer(
           return;
         }
         case "sse": {
-          const sig = getSignal();
           res.writeHead(plan.status, plan.headers);
           flushHeadersCompat(res);
-          await pumpSseStream(res, plan.body.stream, sig);
+          await plan.body.send((frame) => writeBackpressured(res, frame), plan.body.signal);
+          if (!res.writableEnded && !isResponseDestroyed(res)) res.end();
           return;
         }
       }
