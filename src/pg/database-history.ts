@@ -290,20 +290,41 @@ export class ReplayVerifier {
  */
 export class ReplayRelationGuard {
   private readonly isReplaying: () => boolean;
-  private readonly baseline = new Map<number, RelationInfo>();
+  /**
+   * One entry per table touched by the replay: its relation from before the replay,
+   * and every OID and name it went by since. A table dropped and recreated after the
+   * last applied commit comes back under another OID than the one replayed, so the
+   * entry is found by either.
+   */
+  private readonly entries: Array<{ base: RelationInfo; oids: Set<number>; names: Set<string> }> = [];
 
   constructor(isReplaying: () => boolean) {
     this.isReplaying = isReplaying;
   }
 
+  private find(rel: RelationInfo) {
+    const name = relationName(rel);
+    return this.entries.find((e) => e.oids.has(rel.oid) || e.names.has(name));
+  }
+
   /** The schema change to report now, or null to hold it back. */
   onSchemaChange(evt: SchemaChangeEvent): SchemaChangeEvent | null {
     if (this.isReplaying()) {
-      if (!this.baseline.has(evt.current.oid)) this.baseline.set(evt.current.oid, evt.previous);
+      const entry = this.find(evt.current) ?? this.find(evt.previous);
+      if (entry) {
+        entry.oids.add(evt.current.oid);
+        entry.names.add(relationName(evt.current));
+      } else {
+        this.entries.push({
+          base: evt.previous,
+          oids: new Set([evt.previous.oid, evt.current.oid]),
+          names: new Set([relationName(evt.previous), relationName(evt.current)]),
+        });
+      }
       return null;
     }
     // After the replay, onRelation compares with the baseline instead.
-    return this.baseline.has(evt.current.oid) ? null : evt;
+    return this.find(evt.current) ? null : evt;
   }
 
   /**
@@ -311,11 +332,16 @@ export class ReplayRelationGuard {
    * change against the pre-replay baseline, if any.
    */
   onRelation(rel: RelationInfo): { observe: boolean; schemaChange: SchemaChangeEvent | null } {
-    const base = this.baseline.get(rel.oid);
-    if (this.isReplaying()) return { observe: base === undefined, schemaChange: null };
-    if (base === undefined) return { observe: true, schemaChange: null };
-    this.baseline.delete(rel.oid);
+    const entry = this.find(rel);
+    if (this.isReplaying()) return { observe: entry === undefined, schemaChange: null };
+    if (entry === undefined) return { observe: true, schemaChange: null };
+    this.entries.splice(this.entries.indexOf(entry), 1);
+    const base = entry.base;
     const same = base.oid === rel.oid && relationsHaveSameShape(base, rel);
     return { observe: true, schemaChange: same ? null : { previous: base, current: rel } };
   }
+}
+
+function relationName(rel: RelationInfo): string {
+  return JSON.stringify([rel.schema, rel.table]);
 }

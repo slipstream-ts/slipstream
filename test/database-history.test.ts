@@ -19,6 +19,7 @@ import {
   type SystemIdentification,
 } from "../src/pg/database-history.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
+import { PgOutputTransactionAssembler, type SchemaChangeEvent } from "../src/pg/ingestor.ts";
 import type { AppliedCommit } from "../src/storage/interface.ts";
 import type { CommittedTransaction, RelationInfo } from "../src/types.ts";
 
@@ -300,5 +301,58 @@ describe("ReplayRelationGuard", () => {
     replaying = false;
     const evt = { previous: current, current: old };
     assert.equal(g.onSchemaChange(evt), evt);
+  });
+});
+
+describe("ReplayRelationGuard with the assembler", () => {
+  const relMsg = (oid: number, cols: string[]) => ({
+    tag: "relation" as const,
+    relationOid: oid,
+    namespace: "public",
+    relationName: "t",
+    replicaIdentity: "d" as const,
+    columns: cols.map((name) => ({ flags: name === "id" ? 1 : 0, name, typeOid: 23, typeMod: -1 })),
+  });
+
+  async function run(seedOid: number, seedCols: string[], replayed: ReturnType<typeof relMsg>, after: ReturnType<typeof relMsg>) {
+    let replaying = true;
+    const guard = new ReplayRelationGuard(() => replaying);
+    const reported: SchemaChangeEvent[] = [];
+    const asm = new PgOutputTransactionAssembler({
+      onSchemaChange: (evt) => {
+        const r = guard.onSchemaChange(evt);
+        if (r) reported.push(r);
+      },
+      onRelation: (rel) => {
+        const { schemaChange } = guard.onRelation(rel);
+        if (schemaChange) reported.push(schemaChange);
+      },
+    });
+    asm.seedRelation({
+      oid: seedOid,
+      schema: "public",
+      table: "t",
+      replicaIdentity: "d",
+      columns: seedCols.map((name) => ({ name, typeOid: 23, typeName: "int4", typeMod: -1, isKey: name === "id" })),
+    });
+    await asm.pushMessage(replayed);
+    replaying = false;
+    await asm.pushMessage(after);
+    return reported;
+  }
+
+  it("a table recreated after the last applied commit comes back without a schema change", async () => {
+    assert.deepEqual(await run(20, ["id", "n"], relMsg(10, ["id", "n"]), relMsg(20, ["id", "n"])), []);
+  });
+
+  it("an ALTER TABLE after the last applied commit comes back without a schema change", async () => {
+    assert.deepEqual(await run(10, ["id", "n", "x"], relMsg(10, ["id", "n"]), relMsg(10, ["id", "n", "x"])), []);
+  });
+
+  it("a real change after the replay is still reported against the baseline", async () => {
+    const reported = await run(20, ["id", "n"], relMsg(10, ["id", "n"]), relMsg(30, ["id", "n"]));
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0]!.previous.oid, 20);
+    assert.equal(reported[0]!.current.oid, 30);
   });
 });
