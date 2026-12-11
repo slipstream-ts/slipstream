@@ -1075,6 +1075,9 @@ export class LiveQueryManager {
   private readonly chunkBytesThreshold?: number;
   private readonly onQueryError?: (handle: string, error: Error) => void;
 
+  // The validation read can also supply publication and snapshot metadata for
+  // this exact creation attempt. Never reuse it after queueing or a reset.
+  private readonly validatedRelations = new WeakMap<ShapeWireConfig, { epoch: number; relation: RelationInfo }>();
   private readonly byHandle = new Map<string, LiveQueryInstance>();
   private readonly byQueryKey = new Map<string, LiveQueryInstance>();
   private readonly pushdownsByHandle = new Map<
@@ -1707,23 +1710,10 @@ export class LiveQueryManager {
       return { instance: existing, handleStale: false };
     }
 
-    let whereFilter: CompiledWhereFilter | undefined = opts?.whereFilter;
-    let storedDef = def;
-    if (!def.where && this.snapshotProvider.getRelationInfo) {
-      const preFetchedRel = await this.snapshotProvider.getRelationInfo(
-        def.schema,
-        def.table
-      );
-      if (!preFetchedRel) {
-        throw new Error(
-          `Relation "${def.schema}"."${def.table}" does not exist`
-        );
-      }
-    }
-    if (def.where) {
-      let parsedFilter: CompiledWhereFilter;
+    let whereFilter = opts?.whereFilter;
+    if (def.where && !whereFilter) {
       try {
-        parsedFilter = whereFilter ?? compileWhereClause(def.where, def.params);
+        whereFilter = compileWhereClause(def.where, def.params);
       } catch (err) {
         if (err instanceof ShapeValidationError) throw err;
         throw new ShapeValidationError(
@@ -1731,48 +1721,36 @@ export class LiveQueryManager {
           err instanceof Error ? err.message : String(err)
         );
       }
-      if (this.snapshotProvider.getRelationInfo) {
-        const preFetchedRel = await this.snapshotProvider.getRelationInfo(
-          def.schema,
-          def.table
-        );
-        if (!preFetchedRel) {
-          throw new Error(
-            `Relation "${def.schema}"."${def.table}" does not exist`
-          );
-        }
-        const prepared = await prepareShapeWhereFilter(
-          parsedFilter,
-          preFetchedRel,
-          this.snapshotProvider
-        );
-        if (prepared.filter.subqueries.length === 0) {
-          whereFilter = prepared.filter;
-        } else {
-          whereFilter = undefined;
+    }
+    await this.ensureRehydrated();
+    await ensurePgParserLoaded();
+    const epoch = this.resetEpoch;
+    let storedDef = def;
+    let relation: RelationInfo | null = null;
+    if (this.snapshotProvider.getRelationInfo) {
+      relation = await this.snapshotProvider.getRelationInfo(def.schema, def.table);
+      if (!relation) {
+        throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
+      }
+      if (def.where && whereFilter) {
+        const prepared = await prepareShapeWhereFilter(whereFilter, relation, this.snapshotProvider);
+        whereFilter = prepared.filter;
+        if (whereFilter.subqueries.length > 0) {
           // The subqueries are evaluated by the circuit, not by Postgres (issue 162).
-          const getRelationInfo = this.snapshotProvider.getRelationInfo.bind(
-            this.snapshotProvider
-          );
-          const subqueryProblems = await findShapeSubqueryProblems(
-            prepared.filter.ast,
-            preFetchedRel,
+          const problems = await findShapeSubqueryProblems(
+            whereFilter.ast,
+            relation,
             def.schema,
-            (schema, table) => getRelationInfo(schema, table)
+            this.snapshotProvider.getRelationInfo.bind(this.snapshotProvider)
           );
-          if (subqueryProblems.length > 0) {
-            throw new ShapeValidationError("where", subqueryProblems);
-          }
+          if (problems.length > 0) throw new ShapeValidationError("where", problems);
         }
         if (Object.keys(prepared.constants).length > 0) {
           storedDef = { ...def, whereConstants: prepared.constants };
         }
-      } else if (parsedFilter.subqueries.length === 0) {
-        whereFilter = parsedFilter;
-      } else {
-        whereFilter = undefined;
       }
     }
+    if (whereFilter?.subqueries.length) whereFilter = undefined;
 
     const { sql, params } = compileShapeDefinitionToSql(storedDef);
     const shapeConfig: ShapeWireConfig = {
@@ -1783,6 +1761,11 @@ export class LiveQueryManager {
       whereFilter,
       definition: storedDef,
     };
+    // Canonicalization and subquery checks can await further catalog reads.
+    // Only plain shapes that needed no such work use the one-shot handoff.
+    if (relation && (!def.where || whereFilter) && !storedDef.whereConstants) {
+      this.validatedRelations.set(shapeConfig, { epoch, relation });
+    }
     try {
       return await this.getOrCreateQuery({
         sql,
@@ -3110,6 +3093,7 @@ export class LiveQueryManager {
       if (queued) return queued;
       if (!this.hasFreeSnapshotSlot()) {
         // Every slot is taken: wait in line (#163).
+        if (shapeConfig) this.validatedRelations.delete(shapeConfig);
         const shared = this.waitForSnapshotSlot().then(() =>
           this.ensureInstanceWithSnapshotSlot(
             queryKey,
@@ -3221,11 +3205,13 @@ export class LiveQueryManager {
     let publishedPreSnapshot = false;
     if (parsed.baseTables.length > 0 && this.snapshotProvider.getRelationInfo) {
       const preRels: PublishedRelation[] = [];
+      const validated = shapeConfig && this.validatedRelations.get(shapeConfig);
+      if (shapeConfig) this.validatedRelations.delete(shapeConfig);
       for (const qt of parsed.baseTables) {
-        const rel = await this.snapshotProvider.getRelationInfo(
-          qt.schema,
-          qt.table
-        );
+        const rel = validated?.epoch === expectedEpoch &&
+          validated.relation.schema === qt.schema && validated.relation.table === qt.table
+          ? validated.relation
+          : await this.snapshotProvider.getRelationInfo(qt.schema, qt.table);
         if (rel) {
           this.recordKnownRelation(rel);
           preRels.push({ oid: rel.oid, schema: rel.schema, table: rel.table });
