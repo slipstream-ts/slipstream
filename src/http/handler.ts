@@ -58,6 +58,7 @@ import {
 } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
+import { SubsetAnswerOffsets } from "./subset-answer-offsets.ts";
 import type {
   ControlMessage,
   LogMode,
@@ -147,6 +148,7 @@ export function createElectricCoreHandler(
   const allowShapeDeletion = options.allowShapeDeletion ?? true;
   const defaultSendCacheHeaders = options.sendCacheHeaders ?? !normalizedAuth;
   const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
+  const subsetAnswerOffsets = new SubsetAnswerOffsets();
   const shapeManager: ShapeBackend = options.liveQueryManager
     ? createLiveQueryShapeBackend(options.liveQueryManager)
     : options.shapeManager!;
@@ -716,6 +718,8 @@ export function createElectricCoreHandler(
           shape,
           shapeManager,
           parsedReq.subset,
+          parsedReq.offset,
+          subsetAnswerOffsets,
           sendCacheHeaders
         )
       );
@@ -915,9 +919,16 @@ async function serveSubsetSnapshotPlan(
   shape: ShapeHandleView,
   shapeManager: ShapeBackend,
   rawSubset: SubsetParams,
+  requestOffset: string,
+  answerOffsets: SubsetAnswerOffsets,
   sendCacheHeaders: boolean
 ): Promise<ElectricResponsePlan> {
+  // The answer's handle and offset are fixed before the query takes its snapshot (#159);
+  // the rules are in subset-answer-offsets.ts.
+  const handle = shape.handle;
+  const answer = answerOffsets.begin(handle, requestOffset, shape.currentOffset);
   try {
+    const offset = answer.offset;
     const { result } = await shapeManager.querySubsetSnapshot(shape, rawSubset);
     const snapshotMark = randomInt(1, 0x7fffffff);
     const snapWire = formatPgSnapshotWire(result.pgSnapshot);
@@ -944,8 +955,8 @@ async function serveSubsetSnapshotPlan(
     }));
 
     const headers = buildShapeResponseHeadersRecord({
-      handle: shape.handle,
-      offset: shape.currentOffset,
+      handle,
+      offset,
       schemaJson: shape.currentSchemaJson,
       isLive: false,
       isUpToDate: false,
@@ -972,6 +983,8 @@ async function serveSubsetSnapshotPlan(
       400,
       sendCacheHeaders
     );
+  } finally {
+    answer.end();
   }
 }
 
