@@ -1499,6 +1499,24 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     return this.poolReadyPromise;
   }
 
+  /**
+   * Takes a connection from the pool. A failure here is opening a connection (TCP, TLS,
+   * startup), so it is reported like `PostgresWireClient.connect` reports it: a Postgres
+   * error keeps its SQLSTATE, anything else becomes `PostgresConnectionError` (#82).
+   */
+  private async checkoutPoolClient(): Promise<pg.PoolClient> {
+    try {
+      const pool = await this.getOrCreatePool();
+      return await pool.connect();
+    } catch (err) {
+      const wrapped = wrapPgError(err);
+      if (wrapped instanceof PostgresQueryError || wrapped instanceof PostgresConnectionError) {
+        throw wrapped;
+      }
+      throw new PostgresConnectionError(wrapped);
+    }
+  }
+
   private async withClient<T>(
     fn: (client: PostgresWireClient) => Promise<T>
   ): Promise<T> {
@@ -1517,8 +1535,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
     }
 
-    const pool = await this.getOrCreatePool();
-    const poolClient = await pool.connect();
+    const poolClient = await this.checkoutPoolClient();
     let releaseErr: Error | undefined;
     const onClientError = (err: Error) => {
       releaseErr = err instanceof Error ? err : new Error(String(err));

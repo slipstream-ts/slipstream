@@ -92,6 +92,213 @@ describe("a snapshot that cannot be stored answers 503", () => {
   });
 });
 
+describe("a live query that cannot be stored answers 503", () => {
+  const postsRel: RelationInfo = {
+    oid: 8311,
+    schema: "public",
+    table: "posts",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "org_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+    ],
+  };
+  const commentsRel: RelationInfo = {
+    oid: 8312,
+    schema: "public",
+    table: "comments",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "post_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+    ],
+  };
+  const countSql =
+    "SELECT p.id, COUNT(c.id) AS cnt FROM posts p LEFT JOIN comments c ON c.post_id = p.id WHERE p.org_id = $1 GROUP BY p.id";
+  const queryUrl = (extra = "") =>
+    `http://localhost/v1/query?sql=${encodeURIComponent(countSql)}&params=${encodeURIComponent("[10]")}${extra}`;
+
+  it("on /v1/query, with Retry-After and without the SQLite text, and health says so", async () => {
+    const server = await startElectricServer({
+      listenHttp: false,
+      snapshotProvider: {
+        getRelationInfo: async (_schema: string, table: string) => (table === "posts" ? postsRel : commentsRel),
+        queryTableSnapshot: async () => {
+          throw sqliteError(13, "database or disk is full");
+        },
+      },
+    });
+    try {
+      const res = await server.handler(new Request(queryUrl("&offset=-1")));
+      const body = await res.text();
+      assert.equal(res.status, 503, body);
+      assert.equal(res.headers.get("retry-after"), "1");
+      assert.equal(res.headers.get("cache-control"), "no-store");
+      assert.match(body, /Storage is temporarily unavailable/);
+      assert.ok(!/disk/.test(body), body);
+      const health = await server.handler(new Request("http://localhost/v1/health"));
+      assert.equal(health.status, 503);
+      assert.match(await health.text(), /storage_unavailable/);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("drops a waking query whose buffered changes cannot be stored, instead of keeping it without them", async () => {
+    const rows: Record<string, RowData[]> = {
+      posts: [{ id: 1, org_id: 10 }],
+      comments: [{ id: 1, post_id: 1 }],
+    };
+    let hold: Promise<void> | undefined;
+    let snapshotStarted: () => void = () => {};
+    const provider: SnapshotProvider = {
+      async queryTableSnapshot(def) {
+        const relation = def.table === "posts" ? postsRel : commentsRel;
+        const snapshotRows = rows[def.table]!.map((r) => ({ ...r }));
+        if (hold) {
+          snapshotStarted();
+          await hold;
+        }
+        return { relation, lsn: 10n, rows: snapshotRows };
+      },
+    };
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-wake-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    const server = await startElectricServer({ listenHttp: false, store, snapshotProvider: provider });
+    const comment = (id: number, lsn: bigint): CommittedTransaction => ({
+      xid: Number(lsn),
+      lsn,
+      commitTimestampUs: lsn,
+      changes: [{ kind: "insert", relation: commentsRel, newRow: { id, post_id: 1 } }],
+    });
+    try {
+      const mgr = server.liveQueryManager;
+      const first = await server.handler(new Request(queryUrl("&offset=-1")));
+      assert.equal(first.status, 200, await first.text());
+      const handle = first.headers.get("electric-handle")!;
+      const offset = first.headers.get("electric-offset")!;
+      const inst = mgr.getByHandle(handle)!;
+      assert.equal(mgr.hibernateQuery(handle), true);
+      // A change while it sleeps: waking it takes a new snapshot.
+      rows.comments!.push({ id: 2, post_id: 1 });
+      await mgr.applyTransaction(comment(2, 20n));
+      assert.equal(inst.isDirtyWhileHibernated(), true);
+
+      // Wake it, and let a commit arrive while its snapshot runs: that commit is buffered
+      // for this query alone and replayed once the snapshot is in. Storing it fails.
+      let release: () => void = () => {};
+      hold = new Promise<void>((resolve) => (release = resolve));
+      const started = new Promise<void>((resolve) => (snapshotStarted = resolve));
+      const waking = server.handler(new Request(queryUrl(`&handle=${handle}&offset=${offset}`)));
+      await started;
+      await mgr.applyTransaction({
+        xid: 30,
+        lsn: 30n,
+        commitTimestampUs: 30n,
+        changes: [{ kind: "insert", relation: postsRel, newRow: { id: 2, org_id: 10 } }],
+      });
+      const realApply = inst.applyTransaction.bind(inst);
+      inst.applyTransaction = (() => {
+        throw sqliteError(13, "database or disk is full");
+      }) as typeof inst.applyTransaction;
+      release();
+      const res = await waking;
+      const body = await res.text();
+      assert.equal(res.status, 503, body);
+      assert.ok(!/disk/.test(body), body);
+      inst.applyTransaction = realApply;
+
+      // Postgres will not send commit 30 again, so the query must not carry on without it.
+      assert.equal(inst.isInvalidated(), true, "the query kept running without commit 30");
+      assert.equal(mgr.getByHandle(handle), undefined);
+      hold = undefined;
+      const again = await server.handler(new Request(queryUrl(`&handle=${handle}&offset=${offset}`)));
+      assert.notEqual(again.status, 200, "the old handle must not be served as if complete");
+    } finally {
+      await server.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a commit that could not be stored is sent again", () => {
+  const postsRel: RelationInfo = {
+    oid: 8321,
+    schema: "public",
+    table: "posts",
+    replicaIdentity: "f",
+    columns: [{ name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true }],
+  };
+  const commentsRel: RelationInfo = {
+    oid: 8322,
+    schema: "public",
+    table: "comments",
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+      { name: "post_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+    ],
+  };
+
+  it("a join's followers never get a result that misses it", async () => {
+    const rows: Record<string, RowData[]> = { posts: [{ id: 1 }], comments: [{ id: 1, post_id: 1 }] };
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-resend-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    const server = await startElectricServer({
+      listenHttp: false,
+      store,
+      snapshotProvider: {
+        getRelationInfo: async (_schema: string, table: string) => (table === "posts" ? postsRel : commentsRel),
+        queryTableSnapshot: async (def) => ({
+          relation: def.table === "posts" ? postsRel : commentsRel,
+          lsn: 10n,
+          rows: rows[def.table]!.map((r) => ({ ...r })),
+        }),
+      },
+    });
+    try {
+      const sql =
+        "SELECT p.id, COUNT(c.id) AS cnt FROM posts p LEFT JOIN comments c ON c.post_id = p.id GROUP BY p.id";
+      const url = `http://localhost/v1/query?sql=${encodeURIComponent(sql)}`;
+      const first = await server.handler(new Request(`${url}&offset=-1`));
+      assert.equal(first.status, 200, await first.text());
+      const handle = first.headers.get("electric-handle")!;
+      const offset = first.headers.get("electric-offset")!;
+
+      const tx: CommittedTransaction = {
+        xid: 20,
+        lsn: 20n,
+        commitTimestampUs: 20n,
+        changes: [{ kind: "insert", relation: commentsRel, newRow: { id: 2, post_id: 1 } }],
+      };
+      const realSetLsn = store.setLastAppliedLsn.bind(store);
+      store.setLastAppliedLsn = () => {
+        throw sqliteError(13, "database or disk is full");
+      };
+      assert.throws(() => server.liveQueryManager.applyTransaction(tx), isStorageWriteError);
+      store.setLastAppliedLsn = realSetLsn;
+      // Postgres sends the commit again, since its position was not acknowledged.
+      rows.comments!.push({ id: 2, post_id: 1 });
+      await server.liveQueryManager.applyTransaction(tx);
+
+      const follower = await server.handler(new Request(`${url}&handle=${handle}&offset=${offset}`));
+      const body = await follower.text();
+      if (follower.status === 200) {
+        assert.match(body, /"id":1,"cnt":2/, `the follower missed the resent commit: ${body}`);
+      } else {
+        assert.equal(follower.status, 409, body);
+        const fresh = await server.handler(new Request(`${url}&offset=-1`));
+        assert.match(await fresh.text(), /"id":1,"cnt":2/);
+      }
+    } finally {
+      await server.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 const pgAvailable = await probeLivePostgres();
 
 describe("live: the storage fills up while replicating", { skip: !pgAvailable }, () => {

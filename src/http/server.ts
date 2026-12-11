@@ -576,6 +576,9 @@ export async function startElectricServer(
 
   const liveQueryHandler = createLiveQueryHttpHandler({
     liveQueryManager,
+    onStorageWriteError: () => {
+      storageFailedAt = performance.now();
+    },
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,

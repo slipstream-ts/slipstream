@@ -32,6 +32,7 @@ import {
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
 import { isTransientDatabaseError } from "../http/handler.ts";
+import { isStorageWriteError } from "../storage/errors.ts";
 import { compareOffsets, isValidShapeOffset } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import type { ControlMessage } from "../types.ts";
@@ -141,6 +142,8 @@ export type ElectricLiveQueryAuthFn = (
 
 export interface LiveQueryHttpHandlerOptions {
   liveQueryManager: LiveQueryManager;
+  /** Called when a request failed because the store could not write (volume full, I/O error). */
+  onStorageWriteError?: () => void;
   defaultPageSize?: number;
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
@@ -1202,7 +1205,7 @@ export function createLiveQueryHttpHandler(
           forcePrivateCache
         );
       } catch (err) {
-        return mapQueryErrorToResponse(err, effectiveSendCache);
+        return mapQueryErrorToResponse(err, effectiveSendCache, options.onStorageWriteError);
       }
     }
 
@@ -1261,7 +1264,7 @@ export function createLiveQueryHttpHandler(
       instance = resolved.instance;
       handleStale = resolved.handleStale;
     } catch (err) {
-      return mapQueryErrorToResponse(err, effectiveSendCache);
+      return mapQueryErrorToResponse(err, effectiveSendCache, options.onStorageWriteError);
     }
 
     if (handleStale) {
@@ -1467,7 +1470,8 @@ function extractQueryParams(
 
 function mapQueryErrorToResponse(
   err: unknown,
-  sendCacheHeaders: boolean
+  sendCacheHeaders: boolean,
+  onStorageWriteError?: () => void
 ): Response {
   if (err instanceof SnapshotWalBufferOverflowError) {
     const res = jsonResponse(
@@ -1503,6 +1507,25 @@ function mapQueryErrorToResponse(
     // A table the server will not publish (#110): the request asks for it, so it is the
     // request that cannot be served.
     return jsonResponse({ message: err.message }, 400, sendCacheHeaders);
+  }
+  // The server's store could not write (volume full, I/O error, #130): the server's
+  // condition, not the request's. The SQLite text goes to the log, not the client.
+  if (isStorageWriteError(err)) {
+    onStorageWriteError?.();
+    console.error(
+      JSON.stringify({
+        level: "warn",
+        msg: "live query could not be stored",
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    const res = jsonResponse(
+      { message: "Storage is temporarily unavailable, retry shortly" },
+      503,
+      false
+    );
+    res.headers.set("retry-after", "1");
+    return res;
   }
   // Postgres unreachable, refusing TLS, restarting or out of connections. The driver's
   // text names the database host and TLS settings, so it goes to the log, not the client.
