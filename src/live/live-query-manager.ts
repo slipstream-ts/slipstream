@@ -1455,6 +1455,26 @@ export class LiveQueryManager {
   }
 
   /**
+   * Starts a live query over when `offset` lies behind a purge of its log.
+   *
+   * A client there missed deletes that are gone, so it has to start over, and it
+   * cannot under the handle it holds: `@electric-sql/client` takes a 409 that names
+   * the handle it was just told to drop for a stale cached answer and gives up. The
+   * query is dropped, and the caller answers with the handle of a new one. Clients
+   * that were up to date start over once as well.
+   */
+  public startOverIfBehindPurge(
+    inst: LiveQueryInstance,
+    offset: string
+  ): boolean {
+    if (inst.isInvalidated() || !inst.isOffsetBelowPurgedWatermark(offset)) {
+      return false;
+    }
+    this.hardEvictInstance(inst);
+    return true;
+  }
+
+  /**
    * Resolves or creates a shared `LiveQueryInstance` for `(sql, params)`.
    * Transparently wakes hibernated instances without changing `handle` or emitting `409`!
    */
@@ -2089,26 +2109,6 @@ export class LiveQueryManager {
       return !maybeConsumers.call(inst);
     }
     return !inst.hasActiveWaiters();
-  }
-
-  /**
-   * Starts a live query over when `offset` lies behind a purge of its log.
-   *
-   * A client there missed deletes that are gone, so it has to start over, and it
-   * cannot under the handle it holds: `@electric-sql/client` takes a 409 that names
-   * the handle it was just told to drop for a stale cached answer and gives up. The
-   * query is dropped, and the caller answers with the handle of a new one. Clients
-   * that were up to date start over once as well.
-   */
-  public startOverIfBehindPurge(
-    inst: LiveQueryInstance,
-    offset: string
-  ): boolean {
-    if (inst.isInvalidated() || !inst.isOffsetBelowPurgedWatermark(offset)) {
-      return false;
-    }
-    this.hardEvictInstance(inst);
-    return true;
   }
 
   private hardEvictInstance(inst: LiveQueryInstance): void {
