@@ -8,8 +8,7 @@ import {
   resolvePgTypeOid,
 } from "../src/pg/oids.ts";
 import { PublicationManager } from "../src/pg/publication-manager.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
-import { compactEntrySlice } from "../src/storage/memory.ts";
+import { compactEntrySlice } from "../src/storage/sqlite.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import { sqlEquals } from "../src/where/evaluator.ts";
 import type { ChangeMessage } from "../src/types.ts";
@@ -155,7 +154,7 @@ describe("Correctness fixes", () => {
   it("evaluates deeply-nested AND/OR subquery shapes natively via DBSP without DNF explosion or buffer leaks", async () => {
     let addShapeCalls = 0;
     const manager = new ShapeManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       publicationManager: {
         async addShape() {
           addShapeCalls++;
@@ -287,7 +286,7 @@ describe("Correctness fixes", () => {
   it("ShapeManager does not leak empty tableRouters entries on failed or deleted shapes", async () => {
     let failMidStream = false;
     const manager = new ShapeManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       publicationManager: {
         async addShape() {},
         async removeShape() {},

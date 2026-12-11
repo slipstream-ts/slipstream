@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   CommittedTransaction,
   RelationInfo,
@@ -55,7 +55,7 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
       100n,
       40
     );
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
 
     const def: ShapeDefinition = {
@@ -115,7 +115,7 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
       [{ id: "10", project_id: "p1", title: "Task Ten", secret_notes: "n" }],
       50n
     );
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
 
     const shapeP1 = await manager.getOrCreateShape({
@@ -175,7 +175,7 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
       [{ id: "5", project_id: "p1", title: "Original", secret_notes: "top_secret" }],
       10n
     );
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
 
     // Request `id` + `title` (`secret_notes` must never leak!)
@@ -265,7 +265,7 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
       [{ id: "1", project_id: "p1", title: "Row One", secret_notes: "x" }],
       10n
     );
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
     const shape = await manager.getOrCreateShape({
       schema: "public",

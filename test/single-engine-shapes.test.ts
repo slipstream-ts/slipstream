@@ -14,7 +14,7 @@ import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { createElectricHttpHandler } from "../src/http/handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import { createLiveQueryShapeBackend } from "../src/live/shape-adapter.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   CommittedTransaction,
   RelationInfo,
@@ -94,7 +94,7 @@ function createMockSnapshotProvider(
 
 describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
   it("serves single-table shapes with canonical keys, columns, replica=default/full, ETag 304, offset=now, subset, and DELETE 409", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const snapshotProvider = createMockSnapshotProvider({
       "public.items": {
         relation: itemsRel,
@@ -210,7 +210,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
   });
 
   it("maintains IN (SELECT ...) subquery shapes natively via DBSP IVM and routes child partition WAL writes", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const snapshotProvider = createMockSnapshotProvider({
       "public.items": {
         relation: itemsRel,
@@ -351,7 +351,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
         { name: "tags", typeOid: 1007, typeName: "int4", typeMod: -1, isKey: false, dimensions: 1 },
       ],
     };
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const snapshotProvider = createMockSnapshotProvider({
       "public.ledger": {
         relation: ledgerRel,
@@ -449,7 +449,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
         { name: "body", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
       ],
     };
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const snapshotProvider = createMockSnapshotProvider({
       "public.docs": {
         relation: docsRel,
@@ -532,7 +532,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
   });
 
   it("wakes hibernated /v1/shape instances on HTTP handle reconnect and getOrCreateShape", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const rows: RowData[] = [{ id: "1", title: "initial" }];
     let currentLsn = 100n;
     const localItemsRel: RelationInfo = {
@@ -651,7 +651,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
   });
 
   it("JSON-encodes coerced scalar json/jsonb strings in DBSP subquery shapes without numeric columns", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const eventsRel: RelationInfo = {
       oid: 77720,
       schema: "public",
@@ -719,7 +719,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
   });
 
   it("resolves unqualified subquery tables in the shape's own non-public schema", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const tenantItemsRel: RelationInfo = {
       oid: 77730,
       schema: "tenant",

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import type { ShapeLogStore } from "../src/storage/interface.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   CommittedTransaction,
@@ -110,7 +109,7 @@ describe("auto-compaction on shapes larger than the threshold", () => {
 describe("SQLite compaction matches the memory store across repeated rounds", () => {
   it("keeps every row and the latest values after several compactions", async () => {
     const stores = {
-      memory: new MemoryShapeLogStore(),
+      memory: new SqliteShapeLogStore(":memory:"),
       sqlite: new SqliteShapeLogStore(":memory:"),
     };
     const results: Record<string, Map<string, unknown>> = {};
@@ -144,7 +143,7 @@ describe("SQLite compaction matches the memory store across repeated rounds", ()
 
 describe("row membership routing", () => {
   it("does not track rows of unfiltered shapes", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
     const shape = await manager.getOrCreateShape({
       schema: "public",
@@ -155,7 +154,7 @@ describe("row membership routing", () => {
   });
 
   it("still moves a row out of an equality shape when the update has no old row", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
     const shape = await manager.getOrCreateShape({
       schema: "public",
@@ -187,7 +186,7 @@ describe("row membership routing", () => {
   });
 
   it("tracks rows for an equality only the typed extraction recognises", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
     const shape = await manager.getOrCreateShape({
       schema: "public",
@@ -216,7 +215,7 @@ describe("row membership routing", () => {
   });
 
   it("stops tracking rows once a filtered shape turns out to be complex", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
     const shape = await manager.getOrCreateShape({
       schema: "public",
@@ -228,7 +227,7 @@ describe("row membership routing", () => {
   });
 
   it("leaves no row memberships behind when a shape's write fails", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider(20) });
     const shape = await manager.getOrCreateShape({
       schema: "public",

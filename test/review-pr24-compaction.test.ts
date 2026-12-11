@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ShapeLogOffset } from "../src/offset.ts";
 import type { ShapeLogStore, StoredLogEntry } from "../src/storage/interface.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { ShapeLogMessage } from "../src/types.ts";
 
@@ -77,7 +76,7 @@ function readAll(store: ShapeLogStore, offset: string, pageSize: number): string
 }
 
 const stores: Array<[string, () => ShapeLogStore]> = [
-  ["MemoryShapeLogStore", () => new MemoryShapeLogStore()],
+  ["SqliteShapeLogStore (:memory:)", () => new SqliteShapeLogStore(":memory:")],
   ["SqliteShapeLogStore", () => new SqliteShapeLogStore(":memory:")],
 ];
 

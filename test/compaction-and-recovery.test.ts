@@ -5,7 +5,6 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import type { ShapeLogStore } from "../src/storage/interface.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
 
@@ -39,7 +38,7 @@ describe("Shape Log compaction and SQLite crash/restart recovery", () => {
     it(`compacts insert+update chains and tombstones accurately (${backendName})`, async () => {
       const store: ShapeLogStore =
         backendName === "memory"
-          ? new MemoryShapeLogStore()
+          ? new SqliteShapeLogStore(":memory:")
           : new SqliteShapeLogStore(":memory:");
       const manager = new ShapeManager({
         store,

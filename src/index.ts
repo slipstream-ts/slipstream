@@ -16,7 +16,6 @@ export * from "./where/parser.ts";
 export * from "./where/evaluator.ts";
 export * from "./where/subset.ts";
 export * from "./storage/interface.ts";
-export * from "./storage/memory.ts";
 export * from "./storage/sqlite.ts";
 export * from "./engine/key.ts";
 export * from "./engine/log-chunker.ts";

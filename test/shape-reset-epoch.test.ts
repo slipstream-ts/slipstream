@@ -5,7 +5,6 @@ import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { recreateReplicationSlot } from "../src/pg/replication-slot.ts";
 import { WorkerSnapshotProvider } from "../src/pg/snapshot-worker.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
 
@@ -38,7 +37,7 @@ describe("resetAllShapes and in-flight snapshots", () => {
         return { relation: rel, lsn: 20n, rows: [{ id: "1", label: "fresh" }] };
       },
     };
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
 
     const pending = manager.getOrCreateShape({ schema: "public", table: "items", replica: "default" });
@@ -80,7 +79,7 @@ describe("resetAllShapes and in-flight snapshots", () => {
         },
       };
       const store =
-        backend === "memory" ? new MemoryShapeLogStore() : new SqliteShapeLogStore(":memory:");
+        backend === "memory" ? new SqliteShapeLogStore(":memory:") : new SqliteShapeLogStore(":memory:");
       const manager = new ShapeManager({ store, snapshotProvider: provider });
 
       const pending = manager.getOrCreateShape({ schema: "public", table: "items", replica: "default" });
