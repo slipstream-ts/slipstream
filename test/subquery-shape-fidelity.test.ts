@@ -72,6 +72,13 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `pid IN (SELECT id FROM p WHERE ci = 'X')`,
     `pid IN (SELECT id FROM p WHERE ci IN ('X', 'y'))`,
     `pid IN (SELECT id FROM p WHERE coalesce(ci, '') = 'X')`,
+    `pid IN (SELECT id FROM p WHERE 'X' = ci)`,
+    `pid IN (SELECT id FROM p WHERE ci = $1)`,
+    `pid IN (SELECT id FROM p WHERE ci LIKE 'x%')`,
+    `pid IN (SELECT id FROM p WHERE ci = ANY('{x}'))`,
+    `pid IN (SELECT id FROM p WHERE ci BETWEEN 'a' AND 'b')`,
+    `pid IN (SELECT id FROM p WHERE ci IS DISTINCT FROM 'a')`,
+    `pid IN (SELECT id FROM p WHERE ci = ci::citext)`,
     `ci IN (SELECT ci FROM p WHERE active)`,
     `ci NOT IN (SELECT ci FROM p WHERE active)`,
     `nd IN (SELECT code FROM p)`,
@@ -90,6 +97,10 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `pid IN (SELECT id FROM p WHERE ci IS NOT NULL)`,
     `pid IN (SELECT id FROM p WHERE ci::text = 'X')`,
     `pid IN (SELECT id FROM p WHERE lower(ci::text) = 'x')`,
+    `pid IN (SELECT id FROM p WHERE ci = code)`,
+    `pid IN (SELECT id FROM p WHERE code = ci)`,
+    `pid IN (SELECT id FROM p WHERE ci = ANY(ARRAY['x']))`,
+    `pid IN (SELECT id FROM p WHERE ci IN (code))`,
     `name IN (SELECT ci FROM p)`,
     `ci IN (SELECT code FROM p)`,
     `ci IN (SELECT ci::text FROM p)`,
@@ -264,6 +275,8 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
     if (hasCitext) {
       served.push(["cc", `ci::text IN (SELECT ci::text FROM "${S}".cp WHERE active)`]);
       served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE ci IS NOT NULL)`]);
+      served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE ci = 'Alice'::text)`]);
+      served.push(["cc", `id IN (SELECT id FROM "${S}".cp WHERE ci = 'alice'::text)`]);
     }
     for (const [table, w] of served) {
       const c = new Client(table, w);

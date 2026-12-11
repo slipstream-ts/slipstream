@@ -10,7 +10,7 @@
  *
  * What is checked, for every subquery, nested ones included:
  * - its WHERE clause, against the subquery's own table: the collation rules of the outer
- *   filter, and any citext value that is compared (citext compares case-insensitively);
+ *   filter, and every comparison Postgres resolves to a citext operator (case-insensitive);
  * - the membership test itself (`key IN (SELECT col ...)`): the key and the selected column
  *   are compared for equality, which differs from byte equality when either side has a
  *   nondeterministic collation, or when both sides are citext (`citext = text` resolves to
@@ -33,38 +33,121 @@ function isCitext(meta: RelationColumn | undefined): boolean {
   return meta !== undefined && meta.typeName.toLowerCase() === "citext";
 }
 
-/**
- * citext columns that a WHERE clause compares. A column under an explicit cast is a value of
- * the cast's type, and `IS [NOT] NULL` does not compare, so those are left alone.
- */
-function comparedCitextColumns(ast: WhereAst, colMap: ColumnMap): string[] {
-  const found = new Set<string>();
-  const visit = (node: WhereAst, underCast: boolean): void => {
-    switch (node.kind) {
-      case "column": {
-        if (!underCast && isCitext(colMap.get(node.name))) found.add(node.name);
-        return;
-      }
-      case "cast":
-        visit(node.expr, true);
-        return;
-      case "is":
-        // `ci IS NULL` / `ci IS NOT NULL` do not compare text.
-        if (node.expr.kind !== "column") visit(node.expr, false);
-        return;
-      case "in_subquery":
-        // The key is checked with the subquery's selected column (checkMembership).
-        if (node.expr.kind === "row_tuple") {
-          for (const el of node.expr.elements) if (el.kind !== "column") visit(el, false);
-        } else if (node.expr.kind !== "column") {
-          visit(node.expr, false);
-        }
-        return;
-      default:
-        for (const child of childrenOf(node)) visit(child, false);
+/** Functions citext overloads with case-insensitive versions. */
+const CITEXT_FUNCTIONS = new Set([
+  "regexp_match",
+  "regexp_matches",
+  "regexp_replace",
+  "regexp_split_to_array",
+  "regexp_split_to_table",
+  "strpos",
+  "replace",
+  "split_part",
+  "translate",
+]);
+
+/** The expression's value is citext (or citext[]) to Postgres's operator resolution. */
+function isCitextValued(node: WhereAst, colMap: ColumnMap): boolean {
+  switch (node.kind) {
+    case "column":
+      return isCitext(colMap.get(node.name));
+    case "cast":
+      return node.targetType.toLowerCase() === "citext";
+    case "call": {
+      const fn = node.fnName.toLowerCase();
+      return (
+        (fn === "coalesce" || fn === "nullif" || fn === "greatest" || fn === "least") &&
+        node.args.some((a) => isCitextValued(a, colMap))
+      );
     }
+    case "array":
+      return node.elements.some((el) => isCitextValued(el, colMap));
+    default:
+      return false;
+  }
+}
+
+/** An untyped constant or a parameter: Postgres reads it as the other operand's type. */
+function isUntyped(node: WhereAst): boolean {
+  return (
+    node.kind === "param" ||
+    (node.kind === "literal" &&
+      (node.value === null || (typeof node.value === "string" && node.numericText === undefined)))
+  );
+}
+
+/**
+ * The comparisons in a WHERE clause that Postgres resolves to citext operators, which compare
+ * without regard to case. A citext value next to an untyped constant, a parameter or another
+ * citext value is compared as citext; next to a text value (`ci = code`, `ci::text = 'X'`) the
+ * comparison resolves to text and is case-sensitive, which the circuit evaluates correctly.
+ */
+function citextComparisons(ast: WhereAst, colMap: ColumnMap): string[] {
+  const found = new Set<string>();
+  const cv = (n: WhereAst) => isCitextValued(n, colMap);
+  const pair = (a: WhereAst, b: WhereAst) =>
+    (cv(a) && (cv(b) || isUntyped(b))) || (cv(b) && isUntyped(a));
+  const describe = (...nodes: WhereAst[]) => {
+    const names = new Set<string>();
+    const collect = (n: WhereAst): void => {
+      if (n.kind === "column" && isCitext(colMap.get(n.name))) names.add(n.name);
+      if (n.kind !== "cast" || n.targetType.toLowerCase() === "citext") {
+        for (const child of childrenOf(n)) collect(child);
+      }
+    };
+    nodes.forEach(collect);
+    found.add(names.size > 0 ? [...names].map((c) => `"${c}"`).join(", ") : "a citext value");
   };
-  visit(ast, false);
+  const visit = (node: WhereAst): void => {
+    switch (node.kind) {
+      case "binary":
+        if (
+          node.op !== "AND" &&
+          node.op !== "OR" &&
+          node.op !== "||" &&
+          node.op !== "+" &&
+          node.op !== "-" &&
+          node.op !== "*" &&
+          node.op !== "/" &&
+          node.op !== "%" &&
+          pair(node.left, node.right)
+        ) {
+          describe(node.left, node.right);
+        }
+        break;
+      case "is_distinct":
+        if (pair(node.left, node.right)) describe(node.left, node.right);
+        break;
+      case "in":
+        if (node.list.some((item) => pair(node.expr, item))) describe(node.expr, ...node.list);
+        break;
+      case "between":
+        if (pair(node.expr, node.low) || pair(node.expr, node.high)) {
+          describe(node.expr, node.low, node.high);
+        }
+        break;
+      case "like":
+        // citext defines LIKE / ILIKE for (citext, text) as well, both case-insensitive.
+        if (cv(node.expr)) describe(node.expr);
+        break;
+      case "quantified":
+        if (pair(node.left, node.right)) describe(node.left, node.right);
+        break;
+      case "call":
+        if (
+          CITEXT_FUNCTIONS.has(node.fnName.toLowerCase()) &&
+          node.args[0] !== undefined &&
+          cv(node.args[0])
+        ) {
+          describe(node.args[0]);
+        }
+        break;
+      default:
+        break;
+    }
+    for (const child of childrenOf(node)) visit(child);
+  };
+  visit(ast);
   return [...found];
 }
 
@@ -183,8 +266,8 @@ export async function findShapeSubqueryProblems(
       for (const msg of findCollationProblems(sub.whereAst, asTextDomains(subRel))) {
         report(`In ${label}: ${msg}`);
       }
-      for (const col of comparedCitextColumns(sub.whereAst, subColMap)) {
-        report(`In ${label}: the citext column "${col}" is compared: ${CITEXT_HINT}`);
+      for (const what of citextComparisons(sub.whereAst, subColMap)) {
+        report(`In ${label}: ${what} is compared as citext: ${CITEXT_HINT}`);
       }
       if (depth < 16) {
         for (const msg of await findShapeSubqueryProblems(
