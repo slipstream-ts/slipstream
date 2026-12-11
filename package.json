@@ -37,6 +37,8 @@
     "test:bun": "bun test",
     "test:fuzz": "node --test --test-concurrency=1 'test/fuzz/*.fuzz.ts'",
     "test:fault": "node --test --test-concurrency=1 'test/fault/*.fault.ts'",
+    "test:perf": "node --test --test-concurrency=1 'test/perf/*.perf.ts'",
+    "perf:update": "PERF_UPDATE=1 npm run test:perf && PERF_UPDATE=min npm run test:perf && PERF_UPDATE=min npm run test:perf",
     "bench": "node bench/run.ts",
     "bench:ab": "node bench/ab.ts",
     "bench:compare": "node bench/compare.ts",

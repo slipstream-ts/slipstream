@@ -9,6 +9,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# These jobs are the merge gate: see "Merging" in AGENTS.md.
+env:
+  # Live-Postgres suites fail instead of skipping when Postgres is unreachable.
+  ELECTRIC_TEST_REQUIRE_PG: "1"
+  # The CI database is disposable, so the ALTER SYSTEM tests run too (no skipped tests).
+  ELECTRIC_TEST_ALTER_SYSTEM: "1"
+
 jobs:
   test:
     name: Typecheck & Test (Node 24 + Bun + Postgres 17)
@@ -58,13 +65,68 @@ jobs:
       - name: Run Node 24 test suite (with live Postgres 17)
         env:
           DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
-        run: npm test
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee node-test.log
+          # A skipped test is a test that did not run. Fail rather than pass quietly.
+          if ! grep -qE '^ℹ skipped 0$' node-test.log; then
+            echo "::error::Node test run skipped tests. Remove the skip or make it run in CI:"
+            grep -E '# SKIP' node-test.log || true
+            exit 1
+          fi
 
       - name: Run Bun test suite (with live Postgres 17)
         env:
           DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
-        run: npm run test:bun
+        run: |
+          set -o pipefail
+          npm run test:bun 2>&1 | tee bun-test.log
+          skipped=$(grep -E '^ *[0-9]+ skip$' bun-test.log | awk '{print $1}' | tail -1)
+          if [ -n "$skipped" ] && [ "$skipped" != "0" ]; then
+            echo "::error::Bun test run skipped $skipped test(s). Remove the skip or make it run in CI."
+            exit 1
+          fi
 
       - name: Stop PostgreSQL 17
         if: always()
         run: docker rm -f electric-pg || true
+
+  perf-gate:
+    name: Performance gate (stored baselines)
+    runs-on: jog
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install devDependencies
+        run: npm install
+
+      - name: Start PostgreSQL 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+
+      # Fails when the server got more expensive than test/perf/baselines.json allows:
+      # statements sent to Postgres (exact), CPU, memory and disk (budgets), stalls and
+      # scaling ratios (fixed limits). Known gaps are reported as todo with their issue.
+      # An intended cost increase runs `npm run perf:update` and commits baselines.json.
+      # See test/perf/README.md.
+      - name: Performance gate
+        run: PERF_REPORT="$GITHUB_STEP_SUMMARY" npm run test:perf
+
+      - name: Stop PostgreSQL 17
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
