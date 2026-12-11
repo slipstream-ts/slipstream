@@ -39,6 +39,7 @@ export interface LiveQueryStreamOptions {
   offset?: ShapeOffset;
   handle?: string;
   subscribe?: boolean;
+  /** Use Server-Sent Events for live updates (default). Set false for long polling. */
   liveSse?: boolean;
   /** HTTP request method (`"GET"` default for CDN/browser HTTP caching; `"POST"` for large SQL queries). */
   method?: "GET" | "POST";

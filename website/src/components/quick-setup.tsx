@@ -87,7 +87,6 @@ const todos = createCollection(
         sql: "SELECT id, title, done FROM todos WHERE done = false",
       },
       headers: { Authorization: () => \`Bearer \${getToken()}\` },
-      liveSse: true,
     },
     // Built-in optimistic updates — return { txid } to sync with WAL
     onInsert: (tx) => api.createTodo(tx),
@@ -301,7 +300,7 @@ export function QuickSetup() {
                   <code className="bg-[#eff2f6] px-1 py-0.5 font-mono text-[13px] text-[#0b222c]">
                     /v1/query
                   </code>
-                  . Results hydrate automatically and stay live over HTTP/2 SSE.
+                  . Results load automatically and stay in sync as rows change.
                 </p>
               </div>
 

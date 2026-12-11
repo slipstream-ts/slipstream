@@ -70,6 +70,7 @@ export interface ShapeStreamOptions {
   offset?: ShapeOffset;
   handle?: string;
   subscribe?: boolean;
+  /** Use Server-Sent Events for live updates (default). Set false for long polling. */
   liveSse?: boolean;
   subsetMethod?: "GET" | "POST";
   secret?: string;
