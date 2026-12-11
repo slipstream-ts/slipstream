@@ -2337,6 +2337,50 @@ export class LiveQueryManager {
   }
 
   /**
+   * The relations the live queries being served were built on, for `SchemaWatcher` to
+   * compare with the catalog now. Queries still taking their snapshot are left out.
+   */
+  public relationsInUse(): RelationInfo[] {
+    const out: RelationInfo[] = [];
+    for (const inst of this.byHandle.values()) {
+      if (inst.isInvalidated() || !inst.isInitialized()) continue;
+      for (const rel of inst.getTableRelations()) out.push(rel);
+    }
+    return out;
+  }
+
+  /**
+   * Partitions that joined a partitioned table empty since the live queries on it were
+   * built (`SchemaWatcher`): nothing was missed, so they become part of the relation those
+   * queries were built on, in memory and in the store, and a restart does not take their
+   * replicated rows for rows that were never replicated.
+   */
+  public adoptEmptyPartitions(
+    relation: RelationInfo,
+    added: Array<{ oid: number; schema: string; table: string }>
+  ): void {
+    const users = [...this.byHandle.values()].filter(
+      (inst) => !inst.isInvalidated() && inst.getTableRelations().includes(relation)
+    );
+    if (users.length === 0) return;
+    const children = [...(relation.children ?? [])];
+    for (const p of added) {
+      if (!children.some((c) => c.oid === p.oid)) {
+        children.push({ oid: p.oid, schema: p.schema, table: p.table });
+      }
+    }
+    // The object every fence on it holds (and maybe shapes too), so it is changed in place.
+    relation.children = children;
+    for (const inst of users) {
+      try {
+        inst.saveAdoptedPartitions(relation);
+      } catch {
+        // Not saved: the next start may drop this query (409) for nothing, never keep bad rows.
+      }
+    }
+  }
+
+  /**
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
