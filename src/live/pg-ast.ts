@@ -104,10 +104,116 @@ const VOLATILE_FUNCTIONS = new Set([
   "txid_current",
   "pg_current_xact_id",
   "pg_sleep",
+  "pg_sleep_for",
+  "pg_sleep_until",
   "nextval",
   "setval",
   "currval",
   "lastval",
+]);
+
+/**
+ * Dangerous PostgreSQL system, file-I/O, large-object, dynamic-SQL, replication-control,
+ * backend-control, advisory-lock, and server-fingerprinting functions forbidden in `/v1/query`
+ * (matching `/v1/shape` WHERE hardening so untrusted clients cannot exfiltrate files/tables,
+ * bypass RLS via `query_to_xml`/`dblink`, mutate session state, or DoS the server).
+ */
+const FORBIDDEN_SYSTEM_FUNCTIONS = new Set([
+  // Dynamic SQL / RLS bypass primitives
+  "query_to_xml",
+  "query_to_xml_and_xmlschema",
+  "query_to_xmlschema",
+  "table_to_xml",
+  "table_to_xml_and_xmlschema",
+  "table_to_xmlschema",
+  "schema_to_xml",
+  "schema_to_xml_and_xmlschema",
+  "database_to_xml",
+  "database_to_xml_and_xmlschema",
+  "cursor_to_xml",
+  "cursor_to_xmlschema",
+  "dblink",
+  "dblink_exec",
+  "dblink_connect",
+  "dblink_connect_u",
+  "dblink_disconnect",
+  "dblink_open",
+  "dblink_fetch",
+  "dblink_close",
+  "dblink_send_query",
+  "dblink_get_result",
+  // Filesystem & large-object I/O
+  "pg_read_file",
+  "pg_read_binary_file",
+  "pg_ls_dir",
+  "pg_ls_logdir",
+  "pg_ls_waldir",
+  "pg_ls_tmpdir",
+  "pg_ls_archive_statusdir",
+  "pg_ls_logicalsnapdir",
+  "pg_ls_logicalmapdir",
+  "pg_ls_replslotdir",
+  "pg_stat_file",
+  "lo_import",
+  "lo_export",
+  "lo_get",
+  "lo_put",
+  "lo_from_bytea",
+  "lo_create",
+  "lo_unlink",
+  "lo_open",
+  "lo_close",
+  "lo_lseek",
+  "lo_lseek64",
+  "lo_tell",
+  "lo_tell64",
+  "lo_truncate",
+  "lo_truncate64",
+  "loread",
+  "lowrite",
+  // Config, replication slot, backend, lock & notification side-effects
+  "set_config",
+  "current_setting",
+  "pg_terminate_backend",
+  "pg_cancel_backend",
+  "pg_reload_conf",
+  "pg_rotate_logfile",
+  "pg_switch_wal",
+  "pg_create_logical_replication_slot",
+  "pg_create_physical_replication_slot",
+  "pg_drop_replication_slot",
+  "pg_replication_slot_advance",
+  "pg_logical_slot_get_changes",
+  "pg_logical_slot_peek_changes",
+  "pg_logical_slot_get_binary_changes",
+  "pg_logical_slot_peek_binary_changes",
+  "pg_logical_emit_message",
+  "pg_advisory_lock",
+  "pg_advisory_lock_shared",
+  "pg_advisory_xact_lock",
+  "pg_advisory_xact_lock_shared",
+  "pg_try_advisory_lock",
+  "pg_try_advisory_lock_shared",
+  "pg_try_advisory_xact_lock",
+  "pg_try_advisory_xact_lock_shared",
+  "pg_advisory_unlock",
+  "pg_advisory_unlock_all",
+  "pg_backup_start",
+  "pg_backup_stop",
+  "pg_start_backup",
+  "pg_stop_backup",
+  "pg_promote",
+  "pg_import_system_collations",
+  "pg_notify",
+  // Server / session fingerprinting
+  "version",
+  "inet_server_addr",
+  "inet_server_port",
+  "inet_client_addr",
+  "inet_client_port",
+  "pg_backend_pid",
+  "pg_postmaster_start_time",
+  "pg_conf_load_time",
 ]);
 
 const SYSTEM_COLUMNS = new Set([
@@ -432,6 +538,18 @@ function walkExprNode(
         `Time-dependent SQL value function (${op.replace("SVFOP_", "")}) is non-deterministic in live queries; pass timestamps as $1 parameters instead`
       );
     }
+    if (
+      op === "SVFOP_CURRENT_USER" ||
+      op === "SVFOP_USER" ||
+      op === "SVFOP_SESSION_USER" ||
+      op === "SVFOP_CURRENT_ROLE" ||
+      op === "SVFOP_CURRENT_CATALOG" ||
+      op === "SVFOP_CURRENT_SCHEMA"
+    ) {
+      throw new LiveSqlValidationError(
+        `Session-dependent SQL value function (${op.replace("SVFOP_", "")}) is not allowed in live queries`
+      );
+    }
   }
 
   if ("FuncCall" in rec && rec.FuncCall) {
@@ -440,6 +558,11 @@ function walkExprNode(
     if (VOLATILE_FUNCTIONS.has(fnName)) {
       throw new LiveSqlValidationError(
         `Volatile/non-deterministic function "${fnName}()" is not allowed in live queries`
+      );
+    }
+    if (FORBIDDEN_SYSTEM_FUNCTIONS.has(fnName)) {
+      throw new LiveSqlValidationError(
+        `System/side-effect function "${fnName}()" is not allowed in live queries`
       );
     }
   }

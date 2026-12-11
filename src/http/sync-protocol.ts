@@ -38,6 +38,57 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
+/**
+ * Reads a Web Request body as UTF-8 while enforcing a strict byte ceiling chunk-by-chunk
+ * so oversized payloads throw `PayloadTooLargeError` before buffering the stream in RAM.
+ */
+export async function readWebRequestTextBounded(
+  request: Request,
+  maxBytes = MAX_REQUEST_BODY_BYTES
+): Promise<string> {
+  const contentLengthHeader = request.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await request.body?.cancel().catch(() => {});
+      throw new PayloadTooLargeError(maxBytes);
+    }
+  }
+  if (!request.body) {
+    return "";
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new PayloadTooLargeError(maxBytes);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (chunks.length === 0) return "";
+  if (chunks.length === 1) {
+    return new TextDecoder("utf-8").decode(chunks[0]);
+  }
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(combined);
+}
+
 /** Above 1 MiB of pre-serialized items, stream slices instead of joining one huge JS string. */
 export const DEFAULT_STREAMING_JSON_CHAR_THRESHOLD = 1024 * 1024;
 export const STREAMING_JSON_SLICE_TARGET_CHARS = 256 * 1024;

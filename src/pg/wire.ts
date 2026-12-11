@@ -1229,6 +1229,9 @@ export function rewriteSqlPlaceholders(
   return out;
 }
 
+/** Upper bound on `$1..$N` positional parameter indices (prevents sparse-index OOM DoS). */
+export const MAX_ORDERED_PARAMS = 10_000;
+
 /**
  * Extracts ordered `$1..$n` parameter array from a `{ "1": ..., "2": ... }` record.
  */
@@ -1244,13 +1247,23 @@ export function buildOrderedParamList(
     for (const key of Object.keys(params)) {
       const normalized = key.startsWith("$") ? key.slice(1) : key;
       const n = Number(normalized);
-      if (Number.isInteger(n) && n > maxIdx) {
-        maxIdx = n;
+      if (Number.isInteger(n) && n >= 1) {
+        if (n > MAX_ORDERED_PARAMS) {
+          throw new RangeError(
+            `Parameter index $${n} exceeds maximum allowed (${MAX_ORDERED_PARAMS})`
+          );
+        }
+        if (n > maxIdx) maxIdx = n;
       }
     }
   }
   if (sql) {
     rewriteSqlPlaceholders(sql, (n, raw) => {
+      if (n > MAX_ORDERED_PARAMS) {
+        throw new RangeError(
+          `Parameter index $${n} exceeds maximum allowed (${MAX_ORDERED_PARAMS})`
+        );
+      }
       if (n > maxIdx) maxIdx = n;
       return raw;
     });
