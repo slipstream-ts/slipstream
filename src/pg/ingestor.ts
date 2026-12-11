@@ -19,6 +19,7 @@ import {
   normalizeWireValue,
   resolvePgTypeOid,
 } from "./oids.ts";
+import { TurnBudget } from "../event-loop.ts";
 import {
   decodePgOutputMessage,
   type PgOutputMessage,
@@ -54,7 +55,19 @@ export interface AssemblerCallbacks {
   onTransaction?: (tx: CommittedTransaction) => void | Promise<void>;
   onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
   onRelation?: (relation: RelationInfo) => void | Promise<void>;
+  /**
+   * How long (ms) a run of queued frames may keep the event loop before the assembler
+   * lets other work in (default `DEFAULT_TURN_BUDGET_MS`; `0` never yields). See
+   * `pushBinaryFrame`.
+   */
+  turnBudgetMs?: number;
 }
+
+/**
+ * Inside one large transaction, check the turn budget once per this many changes.
+ * A power of two minus one, used as a mask. Small transactions never yield mid-way.
+ */
+const MID_TX_YIELD_CHECK_MASK = 1023;
 
 interface InFlightTx {
   xid: number;
@@ -72,9 +85,11 @@ export class PgOutputTransactionAssembler {
   private currentTx: InFlightTx | null = null;
 
   private readonly callbacks: AssemblerCallbacks;
+  private readonly turns: TurnBudget;
 
   constructor(callbacks: AssemblerCallbacks = {}) {
     this.callbacks = callbacks;
+    this.turns = new TurnBudget(callbacks.turnBudgetMs);
   }
 
   getRelation(oid: number): RelationInfo | undefined {
@@ -97,10 +112,24 @@ export class PgOutputTransactionAssembler {
   /**
    * Decodes and processes a binary `pgoutput` frame.
    * Synchronous DML frames (`B`, `I`, `U`, `D`, `O`, `M`) resolve without extra async hops.
+   *
+   * Yielding: while Postgres has frames queued, the replication loop never waits for
+   * I/O, so without help a burst of WAL keeps the event loop (and every HTTP request)
+   * until it is all applied. The assembler therefore gives the event loop a turn once
+   * a run of frames has used its turn budget, at two kinds of points only:
+   * - before a commit is applied and after it has been fully applied (`onTransaction`
+   *   settled), and
+   * - between the change frames of a large transaction (every 1,024 changes), before
+   *   anything of it is applied.
+   * Both are frame boundaries, where the loop already gives way whenever the next
+   * frame has not arrived yet, so this changes when other work runs but not what any
+   * of it can observe: a transaction is still applied in one piece, in commit order.
    */
   pushBinaryFrame(
     payload: Uint8Array
   ): CommittedTransaction | null | Promise<CommittedTransaction | null> {
+    // Starts timing a run of frames (or notes that one is still going).
+    this.turns.due();
     const msg = decodePgOutputMessage(payload);
     if (
       msg.tag === "insert" ||
@@ -114,6 +143,15 @@ export class PgOutputTransactionAssembler {
       msg.tag === "unsupported"
     ) {
       this.applySyncMessage(msg);
+      const tx = this.currentTx;
+      if (
+        tx !== null &&
+        (tx.changes.length & MID_TX_YIELD_CHECK_MASK) === 0 &&
+        tx.changes.length > 0 &&
+        this.turns.due()
+      ) {
+        return this.turns.yield().then(() => null);
+      }
       return null;
     }
     return this.pushMessage(msg);
@@ -330,7 +368,9 @@ export class PgOutputTransactionAssembler {
           commitTimestampUs: msg.commitTimestampUs,
           changes: tx?.changes ?? [],
         };
+        await this.turns.yieldIfDue();
         await this.callbacks.onTransaction?.(committed);
+        await this.turns.yieldIfDue();
         return committed;
       }
 
