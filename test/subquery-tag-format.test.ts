@@ -267,3 +267,97 @@ describe("shapes stored with the old tag format", () => {
     }
   });
 });
+
+describe("a NOT IN condition that stops holding for a row kept by another OR branch", () => {
+  it("sends the row's new active_conditions, so a later move-out of the other branch removes it", async () => {
+    const text = (name: string, isKey = false) => ({
+      name,
+      typeOid: 25,
+      typeName: "text",
+      typeMod: -1,
+      isKey,
+      ...(isKey ? { pkIndex: 0, notNull: true } : {}),
+    });
+    const rel = (oid: number, table: string, cols: string[]): RelationInfo => ({
+      oid,
+      schema: "public",
+      table,
+      replicaIdentity: "f",
+      columns: [text("id", true), ...cols.map((c) => text(c))],
+    });
+    const parents = rel(9301, "parents", ["active"]);
+    const owners = rel(9302, "owners", ["blocked"]);
+    const items = rel(9303, "items", ["parent_id", "owner_id"]);
+    const db: Record<string, { rel: RelationInfo; rows: RowData[] }> = {
+      parents: { rel: parents, rows: [{ id: "p1", active: "t" }] },
+      owners: { rel: owners, rows: [{ id: "o1", blocked: "f" }] },
+      items: {
+        rel: items,
+        rows: [
+          { id: "i-1", parent_id: "p1", owner_id: "o1" },
+          { id: "i-2", parent_id: "p1", owner_id: "o2" },
+        ],
+      },
+    };
+    const server = await startElectricServer({
+      listenHttp: false,
+      livePollTimeoutMs: 200,
+      snapshotProvider: {
+        async queryTableSnapshot(def) {
+          const entry = db[def.table]!;
+          return { relation: entry.rel, lsn: 10n, rows: entry.rows.map((r) => ({ ...r })) };
+        },
+      },
+    });
+    const { Shape, ShapeStream } = await import("../src/client/shape-stream.ts");
+    const stream = new ShapeStream({
+      url: "http://localhost:3000/v1/shape",
+      params: {
+        table: "items",
+        where:
+          "parent_id IN (SELECT id FROM parents WHERE active = 't') OR owner_id NOT IN (SELECT id FROM owners WHERE blocked = 't')",
+      },
+      fetchClient: (input, init) => server.handler(new Request(input, init)),
+    });
+    const shape = new Shape(stream);
+    const ids = () => shape.currentRows.map((r) => r.id).sort();
+    const waitUntil = async (what: string, fn: () => boolean) => {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.fail(`timed out waiting for ${what}; client rows: ${JSON.stringify(shape.currentRows)}`);
+    };
+    const update = (lsn: bigint, relation: RelationInfo, oldRow: RowData, newRow: RowData) =>
+      server.shapeManager.applyTransaction({
+        xid: Number(lsn),
+        lsn,
+        commitTimestampUs: lsn * 1000n,
+        changes: [
+          { kind: "update", relation, oldRow, keyRow: null, newRow, unchangedToastColumns: new Set() },
+        ],
+      });
+
+    try {
+      await shape.rows;
+      assert.deepEqual(ids(), ["i-1", "i-2"]);
+
+      // o1 is blocked: i-1 now holds only by its parent.
+      db.owners!.rows[0]!.blocked = "t";
+      await update(20n, owners, { id: "o1", blocked: "f" }, { id: "o1", blocked: "t" });
+      await new Promise((r) => setTimeout(r, 100));
+      assert.deepEqual(ids(), ["i-1", "i-2"]);
+
+      // p1 switches off: i-1 matches neither branch and must go; i-2 (owner o2) stays.
+      db.parents!.rows[0]!.active = "f";
+      await update(30n, parents, { id: "p1", active: "t" }, { id: "p1", active: "f" });
+      await waitUntil("i-1 to leave", () => !ids().includes("i-1"));
+      assert.deepEqual(ids(), ["i-2"]);
+    } finally {
+      shape.unsubscribe();
+      stream.stop();
+      await server.stop();
+    }
+  });
+});

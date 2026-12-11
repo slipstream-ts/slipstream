@@ -1190,6 +1190,7 @@ export class ShapeInstance {
       txContext,
     } = options;
 
+    const previousSubqueryValues = new Map(this.subqueryValues);
     this.subqueryValues.set(dependencyIndex, new Set(updatedDependencySet));
     if (txContext.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = txContext.lsn;
@@ -1324,6 +1325,58 @@ export class ShapeInstance {
           rowMutations.push({ kind: "delete", key });
           this.evictMoveInTrackedKey(key);
           this.onRowMembershipChange?.(key, false, this);
+        } else if (this.subqueryPlan.disjuncts.length > 1) {
+          // The row stays by another OR branch, but its NOT IN condition may have just
+          // stopped holding. Clients keep each condition's state from the last
+          // `active_conditions` they got, so send the new ones, or a later move-out of
+          // the other branch leaves the row behind on the client.
+          const meta = computeRowSubqueryMetadata({
+            plan: this.subqueryPlan,
+            row: fullRow,
+            relation: this.relation,
+            params: this.definition.params,
+            subqueryValues: this.subqueryValues,
+            depHandles: this.subqueryHandles,
+          });
+          const before = computeRowSubqueryMetadata({
+            plan: this.subqueryPlan,
+            row: fullRow,
+            relation: this.relation,
+            params: this.definition.params,
+            subqueryValues: previousSubqueryValues,
+            depHandles: this.subqueryHandles,
+          });
+          if (
+            meta.activeConditions.every(
+              (active, i) => before.activeConditions[i] === active
+            )
+          ) {
+            continue;
+          }
+          const pos = opIdx++;
+          const offset = formatOffset(txOffset, pos);
+          const updMsg: ChangeMessage = {
+            key,
+            value: this.projectRow(fullRow),
+            headers: {
+              operation: "update",
+              relation: [this.relation.schema, this.relation.table],
+              tags: meta.tags,
+              active_conditions: meta.activeConditions,
+              ...(txContext.xid ? { txids: [txContext.xid] } : {}),
+              lsn: txOffset.toString(10),
+              op_position: pos,
+            },
+            offset,
+          };
+          entries.push({
+            txOffset,
+            opOffset: pos,
+            offset,
+            key,
+            operation: "update",
+            message: updMsg,
+          });
         }
       }
     }
