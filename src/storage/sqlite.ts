@@ -282,6 +282,8 @@ interface PreparedStmts {
   getAllRows: StatementSync;
   getRowKeys: StatementSync;
   countEntries: StatementSync;
+  countRows: StatementSync;
+  countChunks: StatementSync;
   scanInitialChanges: StatementSync;
   scanAfterChanges: StatementSync;
   scanInitialRawChunk: StatementSync;
@@ -503,6 +505,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ),
       countEntries: this.db.prepare(
         `SELECT COUNT(*) AS cnt FROM shape_log WHERE handle = ?`
+      ),
+      countRows: this.db.prepare(
+        `SELECT COUNT(*) AS cnt FROM shape_rows WHERE handle = ?`
+      ),
+      countChunks: this.db.prepare(
+        `SELECT COUNT(*) AS cnt FROM shape_chunks WHERE handle = ?`
       ),
       scanInitialChanges: this.db.prepare(`
         SELECT row_key, operation, offset_str, message_json
@@ -1263,6 +1271,15 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const count = Number(row?.cnt ?? 0);
     this.entryCounts.set(handle, count);
     return count;
+  }
+
+  getShapeStats(handle: string): { rowCount: number; chunkCount: number } {
+    const rows = this.stmts.countRows.get(handle) as { cnt: number } | undefined;
+    const chunks = this.stmts.countChunks.get(handle) as { cnt: number } | undefined;
+    return {
+      rowCount: Number(rows?.cnt ?? 0),
+      chunkCount: Number(chunks?.cnt ?? 0),
+    };
   }
 
   /**
