@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         memory: [512]
-        axis: [fast, history-slow, slow]
+        axis: [history-default, history-h1, history-rest]
     runs-on: jog-max
     timeout-minutes: 20
     env:
@@ -47,6 +47,7 @@ jobs:
           docker compose logs --tail 80 electric-ts
           id=$(docker compose ps -aq electric-ts)
           docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$id" | tee bench-results/state.txt
+          docker cp "$id:/tmp/profile.txt" bench-results/node.txt
           tail -5 bench-results/resources.txt
       - uses: actions/upload-artifact@v6
         if: always()
