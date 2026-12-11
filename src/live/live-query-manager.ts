@@ -317,6 +317,8 @@ interface LiveTableRouter {
   readonly equalityIndex: Map<string, Map<string, Set<LiveQueryInstance>>>;
   /** Every query referencing this table (for `TRUNCATE` and `ALTER TABLE`). */
   readonly all: Set<LiveQueryInstance>;
+  /** Hibernated queries on this table not yet marked dirty (O(1) check on WAL changes). */
+  readonly cleanHibernated: Set<LiveQueryInstance>;
 }
 
 interface SharedRightJoinEntry {
@@ -2026,10 +2028,13 @@ export class LiveQueryManager {
         const rel = change.relation;
         const router = this.tableRouters.get(`${rel.schema}.${rel.table}`);
         if (!router) continue;
-        for (const inst of router.all) {
-          if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
-            affected.add(inst);
+        if (router.cleanHibernated.size > 0) {
+          for (const inst of router.cleanHibernated) {
+            if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
+              affected.add(inst);
+            }
           }
+          router.cleanHibernated.clear();
         }
         if (router.unpartitioned.size === 0 && router.equalityIndex.size === 0) {
           continue;
@@ -2451,7 +2456,11 @@ export class LiveQueryManager {
   // ==========================================================================
 
   private enforceMaxActiveQueries(exemptHandle?: string): void {
-    if (this.maxActiveQueries === undefined || this.maxActiveQueries <= 0) {
+    if (
+      this.maxActiveQueries === undefined ||
+      this.maxActiveQueries <= 0 ||
+      this.byHandle.size <= this.maxActiveQueries
+    ) {
       return;
     }
 
@@ -2482,10 +2491,26 @@ export class LiveQueryManager {
     }
   }
 
+  private addToCleanHibernated(inst: LiveQueryInstance): void {
+    if (!inst.isHibernated() || inst.isDirtyWhileHibernated()) return;
+    for (const qt of inst.baseTables) {
+      const router = this.tableRouters.get(`${qt.schema}.${qt.table}`);
+      router?.cleanHibernated.add(inst);
+    }
+  }
+
+  private removeFromCleanHibernated(inst: LiveQueryInstance): void {
+    for (const qt of inst.baseTables) {
+      const router = this.tableRouters.get(`${qt.schema}.${qt.table}`);
+      router?.cleanHibernated.delete(inst);
+    }
+  }
+
   private hibernateInstanceInternal(inst: LiveQueryInstance): boolean {
     const ok = inst.hibernate();
     if (ok) {
       this.detachSharedJoinsForHandle(inst.handle);
+      this.addToCleanHibernated(inst);
     }
     return ok;
   }
@@ -2496,10 +2521,12 @@ export class LiveQueryManager {
 
     // Instant 0-query wake for clean stateless queries!
     if (inst.tryWakeCleanStatelessHibernation()) {
+      this.removeFromCleanHibernated(inst);
       return;
     }
 
     await this.wakeWithSnapshotSlot(inst, false);
+    this.removeFromCleanHibernated(inst);
   }
 
   /**
@@ -4299,10 +4326,14 @@ export class LiveQueryManager {
           unpartitioned: new Set(),
           equalityIndex: new Map(),
           all: new Set(),
+          cleanHibernated: new Set(),
         };
         this.tableRouters.set(tKey, router);
       }
       router.all.add(inst);
+      if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
+        router.cleanHibernated.add(inst);
+      }
 
       // Shared right-hand equijoin tables route WAL mutations in `O(1)` via `ivm_shared_key_subs`!
       if (sharedTables.has(tKey)) {
@@ -4380,6 +4411,7 @@ export class LiveQueryManager {
       if (!router) continue;
       router.all.delete(inst);
       router.unpartitioned.delete(inst);
+      router.cleanHibernated.delete(inst);
 
       const binding = eqBindings?.get(tKey);
       if (binding) {
