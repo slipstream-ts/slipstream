@@ -80,7 +80,7 @@ function updateChange(relation: RelationInfo, id: number, tenant: string): WalCh
  */
 async function walIngest(
   ctx: ScenarioContext,
-  opts: { shapes: number; txs: number; fanout: number; rowsPerShape: number; broadcast: boolean }
+  opts: { shapes: number; txs: number; fanout: number; rowsPerShape: number; broadcast: boolean; full?: boolean }
 ): Promise<SampleMetrics> {
   const { ShapeManager, SqliteShapeLogStore } = ctx.electric;
   const items = rel(9001, "items");
@@ -88,6 +88,7 @@ async function walIngest(
   const store = new SqliteShapeLogStore(file);
   const manager = new ShapeManager({ store, snapshotProvider: staticProvider([items]), autoCompactThreshold: 0 });
   let lsn = 1000n;
+  const previous = new Map<number, RowData>();
   const makeTx = (i: number): CommittedTransaction => {
     const changes: WalChange[] = [];
     if (opts.broadcast) {
@@ -95,7 +96,17 @@ async function walIngest(
     } else {
       for (let f = 0; f < opts.fanout; f++) {
         const tenant = (Math.abs(i) * opts.fanout + f) % opts.shapes;
-        for (let r = 0; r < opts.rowsPerShape; r++) changes.push(updateChange(items, tenant * 1000 + r, `t${tenant}`));
+        for (let r = 0; r < opts.rowsPerShape; r++) {
+          const id = tenant * 1000 + r;
+          const change = updateChange(items, id, `t${tenant}`);
+          if (opts.full && change.kind === "update") {
+            const oldRow = previous.get(id);
+            previous.set(id, change.newRow);
+            changes.push(oldRow ? { ...change, oldRow } : { kind: "insert", relation: items, newRow: change.newRow });
+          } else {
+            changes.push(change);
+          }
+        }
       }
     }
     lsn += 10n;
@@ -119,7 +130,7 @@ async function walIngest(
     const writesPerTx = opts.broadcast ? opts.shapes : opts.fanout * opts.rowsPerShape;
     // Guard against measuring no-op updates: every routed change must append a log entry.
     const appended = entries() - entriesBefore;
-    if (appended < opts.txs * writesPerTx) {
+    if (appended !== opts.txs * writesPerTx) {
       throw new Error(`only ${appended} log entries appended for ${opts.txs * writesPerTx} expected writes`);
     }
     return {
@@ -214,6 +225,12 @@ export const SCENARIOS: Scenario[] = [
     description: "1000 tenant shapes on disk; each tx updates 1 row in 20 tenants (issue #5 workload)",
     needsPg: false,
     run: (ctx) => walIngest(ctx, { shapes: 1000, txs: ctx.quick ? 400 : 2000, fanout: 20, rowsPerShape: 1, broadcast: false }),
+  },
+  {
+    name: "wal.tenant_batch_sqlite",
+    description: "1000 tenant shapes on disk, one FULL update per tenant in each commit",
+    needsPg: false,
+    run: (ctx) => walIngest(ctx, { shapes: 1000, txs: ctx.quick ? 5 : 20, fanout: 1000, rowsPerShape: 1, broadcast: false, full: true }),
   },
   {
     name: "wal.broadcast_sqlite",

@@ -2065,8 +2065,26 @@ export class LiveQueryManager {
       }
 
       // 2. Private / Partitioned Base-Table Router Pass:
+      // Keep ordered slices only for exact single-table routes. If a commit needs
+      // a broadcast or fans out too widely, discard ALL slices and use the original tx.
+      let slices = tx.changes.length > 1
+        ? new Map<LiveQueryInstance, WalChange[]>()
+        : undefined;
+      let remaining = 65_536;
+      const route = (inst: LiveQueryInstance, change: WalChange) => {
+        affected.add(inst);
+        if (!slices || inst.getExecutionMode() !== "stateless" || inst.isHibernated()) return;
+        if (--remaining < 0) {
+          slices = undefined;
+          return;
+        }
+        const changes = slices.get(inst);
+        if (changes) changes.push(change);
+        else slices.set(inst, [change]);
+      };
       for (const change of tx.changes) {
         if (change.kind === "truncate") {
+          slices = undefined;
           for (const rel of change.relations) {
             const tKey = `${rel.schema}.${rel.table}`;
             const router = this.tableRouters.get(tKey);
@@ -2107,13 +2125,11 @@ export class LiveQueryManager {
         }
 
         if (router.equalityIndex.size > 0) {
-          this.collectPartitionedCandidates(
-            router,
-            change,
-            rel,
-            cacheEntry,
-            affected
-          );
+          if ((change.kind !== "insert" && !change.oldRow) ||
+              (change.kind === "update" && change.unchangedToastColumns.size > 0)) {
+            slices = undefined;
+          }
+          this.collectPartitionedCandidates(router, change, rel, cacheEntry, route);
         }
       }
 
@@ -2127,7 +2143,9 @@ export class LiveQueryManager {
           externalSharedDeltas.size > 0 ? externalSharedDeltas : undefined;
         for (const inst of affected) {
           if (inst.isInvalidated()) continue;
-          if (inst.shouldInvalidateOnTruncate(tx)) {
+          const changes = slices?.get(inst);
+          const routedTx = changes ? { ...tx, changes } : tx;
+          if (inst.shouldInvalidateOnTruncate(routedTx)) {
             truncatedInstances.push(inst);
             this.hardEvictInstance(inst);
             continue;
@@ -2136,7 +2154,7 @@ export class LiveQueryManager {
             appliedInstances.set(inst, inst.captureRollbackPoint());
           }
           try {
-            inst.applyTransaction(tx, coercedCache, sharedDeltasArg);
+            inst.applyTransaction(routedTx, coercedCache, sharedDeltasArg);
           } catch (err) {
             if (isStorageWriteError(err)) throw err;
             failing.push({
@@ -2289,89 +2307,31 @@ export class LiveQueryManager {
     change: Exclude<WalChange, { kind: "truncate" }>,
     rel: RelationInfo,
     cacheEntry: PreCoercedChangeCache,
-    out: Set<LiveQueryInstance>
+    route: (inst: LiveQueryInstance, change: WalChange) => void
   ): void {
-    const addMatchesFromRow = (row: RowData | null): void => {
-      if (!row) return;
-      for (const [col, valMap] of router.equalityIndex) {
-        const v = row[col];
-        if (v === null || v === undefined) continue;
-        const set = valMap.get(canonicalValueKey(v));
-        if (set) {
-          for (const inst of set) out.add(inst);
-        }
-      }
-    };
+    const next = change.kind === "delete" ? null : getCoercedNewRow(change, rel, cacheEntry);
+    const prev = change.kind === "insert" ? null : change.oldRow
+      ? getCoercedOldRow(change, rel, cacheEntry)
+      : getCoercedKeyRow(change, rel, cacheEntry);
 
-    if (change.kind === "insert") {
-      addMatchesFromRow(getCoercedNewRow(change, rel, cacheEntry));
-      return;
-    }
-
-    if (change.kind === "update") {
-      addMatchesFromRow(getCoercedNewRow(change, rel, cacheEntry));
-      if (change.oldRow) {
-        const coercedOld = getCoercedOldRow(change, rel, cacheEntry)!;
-        for (const [col, valMap] of router.equalityIndex) {
-          if (change.unchangedToastColumns.has(col)) {
-            // Unchanged TOAST column already matched via `coercedNew` or broadcast
-            for (const set of valMap.values()) {
-              for (const inst of set) out.add(inst);
-            }
-            continue;
-          }
-          const v = coercedOld[col];
-          if (v === null || v === undefined) continue;
-          const set = valMap.get(canonicalValueKey(v));
-          if (set) {
-            for (const inst of set) out.add(inst);
-          }
+    // Each instance registers in exactly one bucket per table. Visit both
+    // sides of a move, but visit an unchanged bucket only once per WAL op.
+    for (const [col, buckets] of router.equalityIndex) {
+      // Coercion turns absent keys into null, so test the raw key here.
+      if (change.kind !== "insert" && (change.oldRow
+        ? change.kind === "update" && change.unchangedToastColumns.has(col)
+        : change.keyRow?.[col] === undefined)) {
+        for (const bucket of buckets.values()) {
+          for (const inst of bucket) route(inst, change);
         }
-      } else {
-        // `REPLICA IDENTITY DEFAULT` fallback when `oldRow` wasn't sent:
-        // Note: `coerceBaseRow` normalizes missing columns to `null`, so check `change.keyRow[col] !== undefined`!
-        const rawKey = change.keyRow;
-        const coercedKey = getCoercedKeyRow(change, rel, cacheEntry);
-        for (const [col, valMap] of router.equalityIndex) {
-          if (rawKey && rawKey[col] !== undefined && coercedKey) {
-            const v = coercedKey[col];
-            if (v !== null && v !== undefined) {
-              const set = valMap.get(canonicalValueKey(v));
-              if (set) {
-                for (const inst of set) out.add(inst);
-              }
-            }
-          } else {
-            for (const set of valMap.values()) {
-              for (const inst of set) out.add(inst);
-            }
-          }
-        }
+        continue;
       }
-      return;
-    }
-
-    // `delete`
-    if (change.oldRow) {
-      addMatchesFromRow(getCoercedOldRow(change, rel, cacheEntry));
-    } else {
-      const rawKey = change.keyRow;
-      const coercedKey = getCoercedKeyRow(change, rel, cacheEntry);
-      for (const [col, valMap] of router.equalityIndex) {
-        if (rawKey && rawKey[col] !== undefined && coercedKey) {
-          const v = coercedKey[col];
-          if (v !== null && v !== undefined) {
-            const set = valMap.get(canonicalValueKey(v));
-            if (set) {
-              for (const inst of set) out.add(inst);
-            }
-          }
-        } else {
-          for (const set of valMap.values()) {
-            for (const inst of set) out.add(inst);
-          }
-        }
-      }
+      const after = next?.[col];
+      const before = prev?.[col];
+      const to = after == null ? undefined : buckets.get(canonicalValueKey(after));
+      const from = before == null ? undefined : buckets.get(canonicalValueKey(before));
+      if (to) for (const inst of to) route(inst, change);
+      if (from && from !== to) for (const inst of from) route(inst, change);
     }
   }
 
