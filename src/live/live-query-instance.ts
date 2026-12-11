@@ -429,6 +429,7 @@ export class LiveQueryInstance {
   private hibernated = false;
   private dirtyWhileHibernated = false;
   private lastAccessedAtMs = Date.now();
+  private accessCount = 0;
   private replacementHandle: string | null = null;
   private readonly waiters = new WaiterRegistry();
 
@@ -730,6 +731,12 @@ export class LiveQueryInstance {
 
   public touch(nowMs = Date.now()): void {
     this.lastAccessedAtMs = nowMs;
+    this.accessCount++;
+  }
+
+  /** How many times `touch()` has run: tells whether the query was used since a given moment. */
+  public getAccessCount(): number {
+    return this.accessCount;
   }
 
   public getReplacementHandle(): string | null {

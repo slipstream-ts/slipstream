@@ -526,4 +526,67 @@ describe("shape limits (#148)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("after a restart, a restored query nobody asks for again makes room once the short reconnect window ends", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shape-limit-reconnect-"));
+    const dbPath = join(dir, "shapes.sqlite");
+    try {
+      const created: string[] = [];
+      const store1 = new SqliteShapeLogStore(dbPath);
+      const first = new LiveQueryManager({ store: store1, snapshotProvider, maxPersistedQueries: 0 });
+      try {
+        for (let i = 1; i <= 3; i++) {
+          const { instance } = await first.getOrCreateQuery({ sql: `SELECT id, ${i} AS n FROM users` });
+          created.push(instance.handle);
+          await sleep(5);
+        }
+      } finally {
+        first.close();
+        store1.close();
+      }
+
+      const store2 = new SqliteShapeLogStore(dbPath);
+      const second = new LiveQueryManager({
+        store: store2,
+        snapshotProvider,
+        rehydrateMode: "resnapshot",
+        maxPersistedQueries: 3,
+        queryInUseGraceMs: 60_000,
+        restoredQueryReconnectMs: 300,
+      });
+      try {
+        await second.ensureRehydrated();
+        assert.equal(second.listAllHandles().length, 3);
+
+        // Within the reconnect window every restored query is held: a newcomer gets 503.
+        await assert.rejects(
+          second.getOrCreateQuery({ sql: "SELECT id, 10 AS n FROM users" }),
+          (err: Error & { statusCode?: number }) => err.statusCode === 503
+        );
+
+        // A client comes back to the newest one; from then on it has the whole grace window.
+        const followed = second.getByHandle(created[2]!)!;
+        followed.readChunk("-1", 10);
+
+        await sleep(400);
+        // The two nobody came back for are now free; the oldest goes first.
+        const { instance: n1 } = await second.getOrCreateQuery({ sql: "SELECT id, 11 AS n FROM users" });
+        assert.equal(second.getByHandle(created[0]!), undefined);
+        const { instance: n2 } = await second.getOrCreateQuery({ sql: "SELECT id, 12 AS n FROM users" });
+        assert.equal(second.getByHandle(created[1]!), undefined);
+        assert.ok(second.getByHandle(created[2]!), "the query a client came back to is kept");
+        // Now everything is in use again (two new ones, one followed): the next is refused.
+        await assert.rejects(
+          second.getOrCreateQuery({ sql: "SELECT id, 13 AS n FROM users" }),
+          (err: Error & { statusCode?: number }) => err.statusCode === 503
+        );
+        assert.ok(n1.handle && n2.handle);
+      } finally {
+        second.close();
+        store2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -194,6 +194,10 @@ Lower the limit if your shapes hold many rows each.
 At startup the server loads at most `ELECTRIC_LIVE_MAX_QUERIES` stored shapes and queries, the
 newest first, and deletes the older ones (their clients get `409` and start over), so a store
 that filled up under a higher limit, or before there was one, cannot run every start out of memory.
+A restored shape or query counts as in use for 10 seconds (or `ELECTRIC_LIVE_QUERY_GRACE_MS`, if
+shorter) unless a client asks for it again, which gives it the full window. So after a restart with
+a full store, the clients that come back keep their shapes, and new clients are refused only for
+those first seconds, not for a whole grace window.
 It logs `{"level":"warn","msg":"more stored shapes and live queries than the limit: loaded the newest and deleted the oldest",...}` when it does.
 Lower `ELECTRIC_LIVE_QUERY_GRACE_MS` if clients often run many one-off queries (`format=rows`)
 and are refused while those still count as in use.

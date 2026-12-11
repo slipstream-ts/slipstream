@@ -311,6 +311,12 @@ export interface LiveQueryManagerOptions {
    * `0` restores the old rule (only a parked request protects a query).
    */
   queryInUseGraceMs?: number;
+  /**
+   * How long a query restored at startup counts as in use before a client asks for it again
+   * (default: `10_000`, capped at `queryInUseGraceMs`). Shorter than the grace window so that a
+   * restart with a full store does not refuse new clients for the whole window (#148).
+   */
+  restoredQueryReconnectMs?: number;
   /** Per-step and materialized output tuple work budget for stateful DBSP queries (default: `500_000`). */
   maxQueryWorkBudget?: number;
   defaultSchema?: string;
@@ -358,6 +364,7 @@ const HEAP_BYTES_PER_PERSISTED_QUERY = 64 * 1024;
 const MEMORY_BYTES_PER_PERSISTED_QUERY = 128 * 1024;
 const DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL = 512;
 const DEFAULT_QUERY_IN_USE_GRACE_MS = 60_000;
+const DEFAULT_RESTORED_QUERY_RECONNECT_MS = 10_000;
 /** At most one log line per kind of limit event in this window. */
 const QUERY_LIMIT_LOG_INTERVAL_MS = 10_000;
 
@@ -1106,6 +1113,12 @@ export class LiveQueryManager {
   private readonly maxPersistedQueries: number;
   private readonly maxPersistedQueriesPerPrincipal: number;
   private readonly queryInUseGraceMs: number;
+  private readonly restoredQueryReconnectMs: number;
+  /** Queries restored at startup, with the time they were restored (see `rehydratePersistedQueries`). */
+  private readonly restoredUntilFirstRequest = new WeakMap<
+    LiveQueryInstance,
+    { atMs: number; accessCount: number }
+  >();
   private readonly queryLimitLog = new Map<
     string,
     { lastLoggedAtMs: number; suppressed: number }
@@ -1242,6 +1255,10 @@ export class LiveQueryManager {
     this.queryInUseGraceMs = Math.max(
       0,
       options.queryInUseGraceMs ?? DEFAULT_QUERY_IN_USE_GRACE_MS
+    );
+    this.restoredQueryReconnectMs = Math.max(
+      0,
+      options.restoredQueryReconnectMs ?? DEFAULT_RESTORED_QUERY_RECONNECT_MS
     );
     this.maxQueryWorkBudget = options.maxQueryWorkBudget;
     this.snapshotProvider = options.snapshotProvider;
@@ -2688,7 +2705,15 @@ export class LiveQueryManager {
     nowMs: number
   ): boolean {
     if (this.inflightWakes.has(inst.handle)) return false;
-    if (nowMs - inst.getLastAccessedAtMs() < this.queryInUseGraceMs) {
+    const restored = this.restoredUntilFirstRequest.get(inst);
+    if (restored && inst.getAccessCount() === restored.accessCount) {
+      // Restored at startup and not asked for since: in use only for the reconnect window.
+      const windowMs = Math.min(
+        this.queryInUseGraceMs,
+        this.restoredQueryReconnectMs
+      );
+      if (nowMs - restored.atMs < windowMs) return false;
+    } else if (nowMs - inst.getLastAccessedAtMs() < this.queryInUseGraceMs) {
       return false;
     }
     const maybeConsumers = (
@@ -5002,6 +5027,21 @@ export class LiveQueryManager {
           handle,
           err instanceof Error ? err : new Error(String(err))
         );
+      }
+    }
+
+    // A restored query has had no request yet in this process. Count it as in use only for a
+    // short reconnect window, not a whole grace window: after a restart with a full store, new
+    // clients would otherwise be refused with 503 for `queryInUseGraceMs` while the slots are held
+    // by queries nobody may follow any more (#148). A client that comes back marks its query used.
+    const restoredAtMs = Date.now();
+    for (const handle of liveHandles) {
+      const inst = this.byHandle.get(handle);
+      if (inst) {
+        this.restoredUntilFirstRequest.set(inst, {
+          atMs: restoredAtMs,
+          accessCount: inst.getAccessCount(),
+        });
       }
     }
 
