@@ -1269,7 +1269,7 @@ export class ElectricSyncEngine {
       if (isLive && !shouldSubscribe) return;
 
       const useSse =
-        isLive && Boolean(this.cfg.liveSse) && !forceLongPollUntilUpToDate;
+        isLive && (this.cfg.liveSse ?? true) && !forceLongPollUntilUpToDate;
       const cacheKey = this.cfg.computeCacheKey();
 
       const watchdog = createLiveRequestWatchdog(
@@ -1308,6 +1308,7 @@ export class ElectricSyncEngine {
         });
         if (watchdog.isAborted()) continue;
 
+        const startedAt = useSse ? Date.now() : 0;
         const res = await raceWithWatchdog(fetchFn(reqUrl, init), watchdog);
         if (watchdog.isAborted()) {
           await res.body?.cancel().catch(() => {});
@@ -1334,6 +1335,7 @@ export class ElectricSyncEngine {
         }
 
         if (res.status === 204) {
+          if (useSse) forceLongPollUntilUpToDate = true;
           this.setError(null);
           backoffMs = 100;
           continue;
@@ -1363,7 +1365,13 @@ export class ElectricSyncEngine {
           continue;
         }
 
-        if (useSse && res.body) {
+        // A server that ignores live_sse may return a normal JSON batch.
+        const contentType = res.headers.get("content-type");
+        if (
+          useSse &&
+          res.body &&
+          (!contentType || /^text\/event-stream\b/i.test(contentType))
+        ) {
           const proposedSchema = respSchemaRaw
             ? (JSON.parse(respSchemaRaw) as ShapeSchema)
             : this.currentSchema;
@@ -1373,6 +1381,7 @@ export class ElectricSyncEngine {
           if (respCursor) this.currentCursor = respCursor;
           if (proposedSchema) this.currentSchema = proposedSchema;
 
+          let receivedBatch = false;
           const sseRes = await consumeSseStreamAtomic({
             body: res.body,
             watchdog,
@@ -1388,6 +1397,7 @@ export class ElectricSyncEngine {
               forceLongPollUntilUpToDate = false;
             },
             onUpToDateBatch: async (rawBatch, committedOffset) => {
+              receivedBatch = true;
               const deserialized = this.deserializeMessages(
                 rawBatch,
                 this.currentSchema
@@ -1407,7 +1417,12 @@ export class ElectricSyncEngine {
             },
           });
 
-          if (sseRes.hadUnflushedMessages) {
+          // Avoid tight reconnect loops if a proxy immediately closes idle streams.
+          const closedEarly =
+            sseRes.outcome === "closed" &&
+            !receivedBatch &&
+            Date.now() - startedAt < 1_000;
+          if (sseRes.hadUnflushedMessages || closedEarly) {
             forceLongPollUntilUpToDate = true;
           }
           continue;

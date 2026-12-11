@@ -61,7 +61,6 @@ export const todosCollection = createCollection(
       headers: {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
-      liveSse: true,
     },
   })
 );
@@ -107,7 +106,6 @@ export function Todos() {
       headers: {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
-      liveSse: true,
     },
     onInsert: ({ transaction }) => post("/api/todos", transaction.mutations),
     onUpdate: ({ transaction }) => patch("/api/todos", transaction.mutations),
@@ -194,7 +192,7 @@ export function Todos() {
           type: "callout",
           variant: "note",
           title: "Need a lightweight hook without TanStack DB?",
-          text: "If you just want a read-only React hook with zero extra packages, `electric-ts` also ships `electric-ts/react` (`useLiveQuery`) and `electric-ts/client` (`LiveQueryStream`).",
+          text: "Use `useLiveQuery` from `electric-ts/react` for a read-only query. The built-in React hooks and `electric-ts/client` streams fetch a JSON snapshot, then use Server-Sent Events (SSE) by default for both queries and shapes. Set `liveSse: false` for long polling. TanStack DB uses its own Electric client and transport defaults.",
         },
       ],
     },
@@ -246,7 +244,6 @@ export const todosCollection = createCollection(
       headers: {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
-      liveSse: true,
     },
   })
 );
@@ -294,7 +291,6 @@ export function Todos() {
       headers: {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
-      liveSse: true,
     },
     onInsert: ({ transaction }) => post("/api/todos", transaction.mutations),
     onUpdate: ({ transaction }) => patch("/api/todos", transaction.mutations),

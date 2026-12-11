@@ -9,7 +9,6 @@
  *   url: "/api/electric/v1/query",
  *   sql: "SELECT u.id, COALESCE(SUM(o.amount), 0) AS total FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.org_id = $1 GROUP BY u.id",
  *   params: [orgId],
- *   liveSse: true,
  * });
  * ```
  */

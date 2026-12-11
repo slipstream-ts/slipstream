@@ -39,6 +39,7 @@ export interface LiveQueryStreamOptions {
   offset?: ShapeOffset;
   handle?: string;
   subscribe?: boolean;
+  /** Use Server-Sent Events for live updates (default). Set false for long polling. */
   liveSse?: boolean;
   /** HTTP request method (`"GET"` default for CDN/browser HTTP caching; `"POST"` for large SQL queries). */
   method?: "GET" | "POST";
@@ -237,15 +238,17 @@ export class LiveQueryStream<T extends RowData = RowData> {
     const hasConcreteHandle =
       Boolean(args.handle) && args.offset !== "-1" && args.offset !== "now";
 
-    if (method === "POST" && !args.isSse) {
-      u.searchParams.set("offset", args.offset);
-      if (hasConcreteHandle && args.handle) {
-        u.searchParams.set("handle", args.handle);
-      }
-      if (args.isLive) {
-        u.searchParams.set("live", "true");
-        if (args.cursor) u.searchParams.set("cursor", args.cursor);
-      }
+    u.searchParams.set("offset", args.offset);
+    if (hasConcreteHandle && args.handle) {
+      u.searchParams.set("handle", args.handle);
+    }
+    if (args.isLive) {
+      u.searchParams.set("live", "true");
+      if (args.cursor) u.searchParams.set("cursor", args.cursor);
+      if (args.isSse) u.searchParams.set("live_sse", "true");
+    }
+
+    if (method === "POST") {
       return {
         url: u.toString(),
         init: {
@@ -272,15 +275,6 @@ export class LiveQueryStream<T extends RowData = RowData> {
     if (this.options.name) u.searchParams.set("name", this.options.name);
     if (this.activeParams !== undefined) {
       u.searchParams.set("params", serializeBigIntSafe(this.activeParams));
-    }
-    u.searchParams.set("offset", args.offset);
-    if (hasConcreteHandle && args.handle) {
-      u.searchParams.set("handle", args.handle);
-    }
-    if (args.isLive) {
-      u.searchParams.set("live", "true");
-      if (args.cursor) u.searchParams.set("cursor", args.cursor);
-      if (args.isSse) u.searchParams.set("live_sse", "true");
     }
     return {
       url: u.toString(),

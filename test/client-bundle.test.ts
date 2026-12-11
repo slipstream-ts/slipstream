@@ -312,6 +312,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     }> | null = null;
 
     try {
+      const requests: Array<{ url: URL; init?: RequestInit }> = [];
       liveQuery = createLiveQuery<{
         id: number;
         label: string;
@@ -321,7 +322,10 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
         sql: `SELECT id, label, cents FROM items WHERE org_id = $1 ORDER BY id DESC`,
         params: [10],
         method: "POST",
-        liveSse: true,
+        fetchClient: (input, init) => {
+          requests.push({ url: new URL(String(input)), init });
+          return fetch(input, init);
+        },
         headers: {
           Authorization: async () => {
             tokenCalls++;
@@ -371,6 +375,18 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       };
       await server.liveQueryManager.applyTransaction(tx);
       await updatedPromise;
+
+      assert.equal(requests[0]?.url.searchParams.has("live_sse"), false);
+      const live = requests.find(({ url }) => url.searchParams.has("live"));
+      assert.equal(live?.url.searchParams.get("live_sse"), "true");
+      for (const { url, init } of requests) {
+        assert.equal(init?.method, "POST");
+        assert.equal(url.searchParams.has("sql"), false);
+        assert.equal(url.searchParams.has("params"), false);
+        const body = JSON.parse(String(init?.body));
+        assert.match(body.sql, /SELECT id, label, cents/);
+        assert.deepEqual(body.params, [10]);
+      }
 
       assert.deepEqual(liveQuery.rows, [
         { id: 3, label: "Ultra", cents: 9223372036854775200n },
@@ -658,6 +674,61 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     recoveredQuery.close();
   });
 
+  it("falls back after an empty SSE stream and accepts JSON on the next SSE request", async () => {
+    const requests: Array<[string | null, boolean]> = [];
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    const stream = new ShapeStream({
+      url: "http://electric.local/v1/shape",
+      params: { table: "items" },
+      fetchClient: async (input) => {
+        const params = new URL(String(input)).searchParams;
+        requests.push([params.get("offset"), params.has("live_sse")]);
+        if (requests.length === 2) {
+          return new Response("", { headers: { "content-type": "text/event-stream" } });
+        }
+        if (requests.length > 4) {
+          stream.stop();
+          finish();
+        }
+        return Response.json([{ headers: { control: "up-to-date" } }], {
+          headers: {
+            [SHAPE_HANDLE_HEADER]: "shape-fallback",
+            [CHUNK_LAST_OFFSET_HEADER]: requests.length + "_0",
+          },
+        });
+      },
+    });
+    stream.subscribe(() => {
+      if (stream.lastOffset === "4_0") {
+        stream.stop();
+        finish();
+      }
+    });
+    await done;
+    assert.deepEqual(requests, [
+      ["-1", false],
+      ["1_0", true],
+      ["1_0", false],
+      ["3_0", true],
+    ]);
+  });
+
+  it("shares hook keys for implicit and explicit SSE and separates long polling", async () => {
+    const { computeShapeHookKey, computeLiveQueryHookKey } = await import(
+      "../src/client/hooks-factory.ts"
+    );
+    const shape = { url: "/v1/shape", params: { table: "items" } };
+    const query = { url: "/v1/query", sql: "SELECT id FROM items" };
+    for (const key of [
+      (liveSse?: boolean) => computeShapeHookKey({ ...shape, liveSse }),
+      (liveSse?: boolean) => computeLiveQueryHookKey({ ...query, liveSse }),
+    ]) {
+      assert.equal(key(), key(true));
+      assert.notEqual(key(), key(false));
+    }
+  });
+
   it("commits SSE batches atomically on up-to-date (#4836), preserves monotonic multi-op offsets (#4807), and recovers silent SSE streams via watchdog (#4840)", async () => {
     clearShapeCaches();
     assert.equal(advanceOffsetMonotonic("100_2", "100_0"), "100_2");
@@ -679,7 +750,6 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     const lq = createLiveQuery<{ id: number }>({
       url: "http://electric.local/v1/query",
       sql: "SELECT id FROM items",
-      liveSse: true,
       liveRequestTimeoutMs: 90,
       fetchClient: async (input) => {
         const u = new URL(String(input));
@@ -812,6 +882,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     });
 
     await thirdSseReady;
+    assert.deepEqual(requestLog.slice(0, 4).map((r) => r.sse), [false, true, false, true]);
     // Keep SSE #2 alive past 90ms using `: keep-alive` comments (#4840), then emit a 2-op tx with `\r\n` endings
     await new Promise((r) => setTimeout(r, 50));
     pushThirdSse(": keep-alive\r\n\r\n");
@@ -1067,6 +1138,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(shapeStream.isPaused, true);
       assert.equal(idleQueryStream.isPaused, true);
+      assert.match(requestedUrls[1]!, /live_sse=true/);
       assert.equal(idleStreamCalls, 0);
       idleQueryStream.close();
 
@@ -1589,6 +1661,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
         let livePollAttempts = 0;
         const fetcher: typeof fetch = async (input, init) => {
           const u = new URL(String(input));
+          assert.equal(u.searchParams.has("live_sse"), false);
           const offset = u.searchParams.get("offset") ?? "-1";
           if (offset === "-1") {
             return new Response(
