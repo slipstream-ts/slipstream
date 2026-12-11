@@ -340,6 +340,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private readonly checkpointsCache = new Map<string, ShapeLogOffset[]>();
   private readonly entryCounts = new Map<string, number>();
   private readonly currentChunkBytes = new Map<string, number>();
+  // One small incremental page per store, shared by followers of the same change.
+  private lastRead?: {
+    handle: string;
+    afterOffset: string;
+    limit: number;
+    result: ReadRawChunkResult;
+  };
   private cachedLastAppliedLsn: bigint | null = null;
   private writeTxDepth = 0;
   private lazyBatchDepth = 0;
@@ -733,6 +740,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   private withWriteTx<T>(fn: () => T): T {
+    // This covers append, compaction, handle replacement and nested writes.
+    this.lastRead = undefined;
     if (this.lazyBatchDepth > 0 && !this.lazyBatchBegun && this.writeTxDepth === 0) {
       this.stmts.beginImmediate.run();
       this.lazyBatchBegun = true;
@@ -1230,6 +1239,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       throw new Error(`Unknown shape handle "${handle}"`);
     }
 
+    const prev = this.lastRead;
+    if (prev && prev.handle === handle && prev.afterOffset === afterOffset && prev.limit === limit) {
+      return { ...prev.result, rawJsonItems: prev.result.rawJsonItems.slice() };
+    }
+
     const checkpoints = this.getCheckpoints(handle);
     const ceilingCheckpoint = findNextCheckpoint(checkpoints, afterOffset);
     const parsedCeiling = ceilingCheckpoint
@@ -1390,7 +1404,20 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         ? ceilingCheckpoint
         : (afterOffset as ShapeLogOffset));
 
-    return { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
+    const result = { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
+    // Never retain speculative reads across rollback. Bound retained JSON to
+    // 64K code units and keep the caller's mutable array out of the cache.
+    if (
+      rawJsonItems.length > 0 && rawJsonItems.length <= 16 &&
+      afterOffset.length <= 64 && rawJsonItems.every(item => item.length <= 4096) &&
+      !this.db.isTransaction
+    ) {
+      this.lastRead = {
+        handle, afterOffset, limit,
+        result: { ...result, rawJsonItems: rawJsonItems.slice() },
+      };
+    }
+    return result;
   }
 
   getRowState(handle: string, rowKey: string): RowData | null {
