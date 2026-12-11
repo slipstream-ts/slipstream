@@ -131,6 +131,8 @@ export interface SqliteCircuitStateBinding {
   readonly handle: string;
   /** When `true`, reattaches to persisted SQLite operator state without re-seeding `unitInput`. */
   readonly rehydrateExistingState?: boolean;
+  /** Restore the same membership operator layout even for pre-indexed queries. */
+  readonly persistedPlanSignature?: string;
   /**
    * When `true` (managed by `LiveQueryManager`), parameter-free single-table equijoin right-hand
    * sides share one physical SQLite B-tree (`sharedHandle`) and reverse active-key subscriber map
@@ -1181,7 +1183,12 @@ function compileSelectStmt(
   let current = compileFromClause(stmt.fromClause, env);
 
   // 5. Compile `WHERE` clause (lowering any `SubLink`s inside `whereClause` first!)
-  if (stmt.whereClause) {
+  const indexed = isRootQuery && stmt.whereClause
+    ? tryIndexedMembership(current, stmt.whereClause, env)
+    : null;
+  if (indexed) {
+    current = { ...current, stream: indexed };
+  } else if (stmt.whereClause) {
     const withWhereSublinks = attachExpressionSublinks(
       current,
       [stmt.whereClause],
@@ -2978,7 +2985,8 @@ function combineStreamsWithJoin(
   quals: Node | undefined,
   usingColsInput: readonly string[] | undefined,
   isNatural: boolean,
-  env: CompilerEnv
+  env: CompilerEnv,
+  resolvedPairs: EquiJoinPair[] = []
 ): CompiledRelation {
   let usingCols = usingColsInput;
   if (isNatural) {
@@ -3184,7 +3192,7 @@ function combineStreamsWithJoin(
   }
 
   // Extract equijoin key pairs + any residual non-equi predicate
-  let equiPairs: EquiJoinPair[] = [];
+  let equiPairs: EquiJoinPair[] = resolvedPairs;
   let residualQual: Node | null = null;
 
   if (usingResolved.length > 0) {
@@ -3778,6 +3786,69 @@ function collectColumnRefsInSingleLevelExpr(
 // ============================================================================
 // Arbitrary Subquery Decorrelation (`SubLink`: `EXISTS`, `IN`, `ANY`, `ALL`, Scalar, `ARRAY`)
 // ============================================================================
+
+/**
+ * A positive IN used as the entire WHERE only needs matches. Index by the
+ * compared value instead of joining every outer row to one changing set.
+ * In expression contexts (including NOT and OR), NULL must stay distinct
+ * from false, so leave those to the general sublink evaluator.
+ */
+function tryIndexedMembership(
+  left: CompiledRelation,
+  where: Node,
+  env: CompilerEnv
+): ScopedStream | null {
+  if (!("SubLink" in where) || !where.SubLink || !left.directBaseTable ||
+      !env.ivmBinding?.enableSharedRightJoin || env.ctes.size ||
+      env.physicalTableOccurrences.get(left.directBaseTable.tableKey) !== 1) return null;
+  // Shared indexes skip per-shape capture of exact numeric wire values.
+  const outer = left.directBaseTable.relation;
+  if (outer.columns.some(c => c.typeName === "numeric") ||
+      outer.schema.includes(".") || outer.table.includes(".")) return null;
+
+  // Older handles keep using their persisted set summary until the next
+  // natural rebuild. Do not force a fresh Postgres snapshot during rollout.
+  if (env.ivmBinding.rehydrateExistingState &&
+      !env.ivmBinding.persistedPlanSignature?.startsWith("v5:D1;")) return null;
+
+  const sl = where.SubLink;
+  if (sl.subLinkType !== "ANY_SUBLINK" || sl.operName?.length || !sl.testexpr) return null;
+  const lhs = resolveSingleColumnRef(sl.testexpr, left.layout);
+  const sub = unwrapSelectStmt(sl.subselect);
+  if (lhs?.kind !== "local" || !sub || sub.withClause || sub.fromClause?.length !== 1 ||
+      sub.targetList?.length !== 1 || sub.groupClause?.length || sub.havingClause ||
+      sub.distinctClause?.length || sub.limitCount || sub.limitOffset || sub.sortClause?.length ||
+      sub.windowClause?.length || containsSubLink(sub.whereClause)) return null;
+  const from = sub.fromClause[0]!;
+  const target = sub.targetList[0]!;
+  if (!("RangeVar" in from) || !from.RangeVar || from.RangeVar.alias?.colnames ||
+      !("ResTarget" in target) || !target.ResTarget?.val) return null;
+  const val = target.ResTarget.val;
+  if (!("ColumnRef" in val) || !val.ColumnRef?.fields) return null;
+  const rv = from.RangeVar;
+  const right = env.catalog.getRelation(rv.schemaname || env.defaultSchema, rv.relname ?? "");
+  const keys = right?.columns.filter((c) => c.isKey);
+  const col = outer.columns[lhs.index]!;
+  if (!keys || keys.length !== 1 || keys[0]!.name !== extractPgString(val.ColumnRef.fields.at(-1)) ||
+      keys[0]!.typeOid !== col.typeOid || ![20, 21, 23, 26, 2950].includes(col.typeOid) ||
+      findOuterCorrelationRefs(sub, left.layout, env.ctes).length) return null;
+
+  const rightRows = compileSelectStmt(sub, env);
+  // Put the unfiltered outer table on the shared side. Many users can
+  // subscribe to different parent sets while maintaining one child index.
+  const members = rightRows.stream.pipe(
+    filter(([, tuple]) => tuple[0] != null),
+    env.opDistinct(([, tuple]) => canonicalValueKey(tuple[0])),
+    map(([, tuple]) => ["0", tuple] as KeyValue<string, TupleValues>)
+  );
+  const joined = combineStreamsWithJoin(
+    { ...rightRows, stream: members }, left, "JOIN_INNER", undefined, undefined, false, env,
+    [{ leftExpr: makeSlotDirectAst(0), rightExpr: makeSlotDirectAst(lhs.index), nullMatchesNull: false }]
+  );
+  return joined.stream.pipe(
+    map(([key, tuple]) => [key, tuple.slice(1)] as KeyValue<string, TupleValues>)
+  );
+}
 
 function containsSubLink(node: unknown): boolean {
   if (!node || typeof node !== "object") return false;

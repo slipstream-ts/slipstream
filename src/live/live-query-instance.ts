@@ -92,6 +92,14 @@ import {
   type ShapeWireConfig,
 } from "./shape-adapter.ts";
 
+// Plain shapes already have a typed filter and wire key/projection rules.
+// They need no SQL evaluator or retained SELECT tree after plan selection.
+type LinearPlan = StatelessLinearPlan | {
+  readonly shape: ShapeWireConfig;
+  readonly tableKey: string;
+  readonly columns: readonly CompiledColumnMeta[];
+};
+
 export interface TableSnapshotMeta {
   readonly relation: RelationInfo;
   readonly lsn: bigint;
@@ -417,7 +425,7 @@ export class LiveQueryInstance {
   private parsedSelect: ParsedLiveSelect | null = null;
 
   private executionMode: "stateless" | "dbsp" = "dbsp";
-  private statelessPlan: StatelessLinearPlan | null = null;
+  private statelessPlan: LinearPlan | null = null;
   private circuit: CompiledLiveSqlCircuit | null = null;
   private columns: readonly CompiledColumnMeta[] = [];
   private schema: ShapeSchema = {};
@@ -646,11 +654,11 @@ export class LiveQueryInstance {
     rawRow: RowData,
     coercedRow: RowData,
     fence: TableFence,
-    plan: StatelessLinearPlan
+    plan: LinearPlan
   ): { key: string; row: RowData; fullRow: RowData } | null {
-    if (this.shapeConfig) {
-      if (this.shapeConfig.whereFilter) {
-        if (!this.shapeConfig.whereFilter.evaluate(rawRow, fence.relation)) {
+    if ("shape" in plan) {
+      if (plan.shape.whereFilter) {
+        if (!plan.shape.whereFilter.evaluate(rawRow, fence.relation)) {
           return null;
         }
       }
@@ -662,7 +670,7 @@ export class LiveQueryInstance {
         row: projectWireRow(
           fullRow,
           fence.relation,
-          this.shapeConfig.projectedColumns
+          plan.shape.projectedColumns
         ),
         fullRow,
       };
@@ -677,9 +685,9 @@ export class LiveQueryInstance {
     rawPartial: RowData,
     coercedPartial: RowData,
     fence: TableFence,
-    plan: StatelessLinearPlan
+    plan: LinearPlan
   ): string | null {
-    if (this.shapeConfig) {
+    if ("shape" in plan) {
       return computeElectricShapeRowKey(fence.relation, rawPartial);
     }
     return plan.computeKeyFromPartialBaseRow(coercedPartial);
@@ -1103,7 +1111,9 @@ export class LiveQueryInstance {
           ? (statelessJsonWireDecoder.transformRow(rawRow, this.schema) as RowData)
           : rawRow;
         return {
-          tKey: plan.computeOutputTupleKey(row),
+          tKey: "shape" in plan
+            ? canonicalValueKey(plan.columns.map((c) => row[c.name]))
+            : plan.computeOutputTupleKey(row),
           row,
         };
       });
@@ -1156,14 +1166,7 @@ export class LiveQueryInstance {
       }
     }
 
-    const parsed = this.ensureParsedSelect();
-    const linearPlan = tryCompileStatelessLinearQuery({
-      parsed,
-      params: this.params,
-      catalog,
-      defaultSchema: this.defaultSchema,
-    });
-
+    const linearPlan = this.compileLinearPlan(catalog);
     if (linearPlan) {
       this.executionMode = "stateless";
       this.statelessPlan = linearPlan;
@@ -1654,15 +1657,8 @@ export class LiveQueryInstance {
     }
 
     const catalog = this.buildCatalogAndFences(tableMetas);
-    const parsed = this.ensureParsedSelect();
-
     if (persisted.executionMode === "stateless") {
-      const linearPlan = tryCompileStatelessLinearQuery({
-        parsed,
-        params: this.params,
-        catalog,
-        defaultSchema: this.defaultSchema,
-      });
+      const linearPlan = this.compileLinearPlan(catalog);
       if (!linearPlan) return false;
       this.executionMode = "stateless";
       this.statelessPlan = linearPlan;
@@ -1681,6 +1677,7 @@ export class LiveQueryInstance {
           store: this.ivmStore,
           handle: this.handle,
           rehydrateExistingState: true,
+          persistedPlanSignature: persisted.planSignature,
           enableSharedRightJoin: this.enableSharedRightJoin,
           pushdowns: this.pushdownByTable,
         },
@@ -1753,25 +1750,11 @@ export class LiveQueryInstance {
     });
     this.executionMode = "stateless";
     this.circuit = null;
-    this.statelessPlan = {
-      tableKey: tKey,
-      relation: rel,
-      columns: rel.columns.map((c) => ({
-        name: c.name,
-        typeName: c.typeName,
-      })),
-      evaluateBaseRow: (row: RowData) => ({
-        key: computeElectricShapeRowKey(rel, row),
-        row,
-      }),
-      computeKeyFromPartialBaseRow: (row: RowData) =>
-        computeElectricShapeRowKey(rel, row),
-      computeOutputTupleKey: () => "",
-    } as unknown as StatelessLinearPlan;
     this.columns = rel.columns.map((c) => ({
       name: c.name,
-      typeName: c.typeName,
+      typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
     }));
+    this.statelessPlan = { shape: this.shapeConfig, tableKey: tKey, columns: this.columns };
     this.buildOutputSchema();
     this.snapshotEndOffset = meta.snapshotEndOffset ?? meta.latestOffset;
     this.latestOffset = meta.latestOffset;
@@ -1949,24 +1932,16 @@ export class LiveQueryInstance {
     }
     if (this.tableFences.size === 0) return false;
 
-    const relMap = new Map<string, RelationInfo>();
-    for (const [tKey, fence] of this.tableFences) {
-      relMap.set(tKey, fence.relation);
-    }
-    const catalog: TableSchemaCatalog = {
-      getRelation(schema, table) {
-        return relMap.get(`${schema}.${table}`);
-      },
-    };
-    const linearPlan = tryCompileStatelessLinearQuery({
-      parsed: this.ensureParsedSelect(),
-      params: this.params,
-      catalog,
-      defaultSchema: this.defaultSchema,
-    });
-    if (!linearPlan) return false;
+    // A clean shape already passed the compiler's eligibility checks.
+    const shape = this.shapeConfig;
+    this.statelessPlan = shape
+      ? { shape, tableKey: `${shape.schema}.${shape.table}`, columns: this.columns }
+      : this.compileLinearPlan({
+          getRelation: (schema, table) =>
+            this.tableFences.get(`${schema}.${table}`)?.relation,
+        });
+    if (!this.statelessPlan) return false;
 
-    this.statelessPlan = linearPlan;
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.persistQueryMetaToIvmStore(this.globalLastSeenLsn);
@@ -2286,7 +2261,7 @@ export class LiveQueryInstance {
 
   private applyStatelessLinearTransaction(
     tx: CommittedTransaction,
-    plan: StatelessLinearPlan,
+    plan: LinearPlan,
     coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>
   ): void {
     const fence = this.tableFences.get(plan.tableKey);
@@ -2627,6 +2602,19 @@ export class LiveQueryInstance {
   // ==========================================================================
   // Internal Helpers
   // ==========================================================================
+
+  private compileLinearPlan(catalog: TableSchemaCatalog): LinearPlan | null {
+    // Keep the SQL compiler's eligibility checks, including PK and subquery handling.
+    const plan = tryCompileStatelessLinearQuery({
+      parsed: this.ensureParsedSelect(),
+      params: this.params,
+      catalog,
+      defaultSchema: this.defaultSchema,
+    });
+    if (!plan || !this.shapeConfig) return plan;
+    this.parsedSelect = null;
+    return { shape: this.shapeConfig, tableKey: plan.tableKey, columns: plan.columns };
+  }
 
   private ensureParsedSelect(): ParsedLiveSelect {
     if (!this.parsedSelect) {
@@ -3040,20 +3028,15 @@ export class LiveQueryInstance {
         );
         const wKey = computeElectricShapeRowKey(primaryRel, wVal);
         const prev = byWireKey.get(wKey);
-        if (prev && prev.op.operation === "delete" && op.operation === "insert") {
+        // These are net tuple deltas, not WAL order. A join can emit the
+        // new tuple before the old one when moving a row between buckets.
+        if (prev && (
+          (prev.op.operation === "delete" && op.operation === "insert") ||
+          (prev.op.operation === "insert" && op.operation === "delete")
+        )) {
+          const [removed, added] = op.operation === "insert" ? [prev.op, op] : [op, prev.op];
           merged[prev.index] = null;
-          merged.push({
-            ...op,
-            operation: "update",
-            oldValue: prev.op.value,
-          });
-          byWireKey.delete(wKey);
-        } else if (
-          prev &&
-          prev.op.operation === "insert" &&
-          op.operation === "delete"
-        ) {
-          merged[prev.index] = null;
+          merged.push({ ...added, operation: "update", oldValue: removed.value });
           byWireKey.delete(wKey);
         } else {
           byWireKey.set(wKey, { index: merged.length, op });
