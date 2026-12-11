@@ -8,6 +8,7 @@
  */
 
 import {
+  PostgresQueryError,
   PostgresWireClient,
   type PgQueryResult,
   type PgTransportStream,
@@ -30,12 +31,34 @@ export type DbConfigErrorType =
 
 export class DbConfigurationError extends Error {
   public readonly type: DbConfigErrorType;
+  /**
+   * Set for `table_lock_timeout`: how long to wait before asking again. The table could
+   * not be changed because another session holds a conflicting lock on it; it is a
+   * "retry later", not a problem with the request.
+   */
+  public readonly retryAfterMs?: number;
 
-  constructor(type: DbConfigErrorType, message: string) {
+  constructor(type: DbConfigErrorType, message: string, retryAfterMs?: number) {
     super(message);
     this.name = "DbConfigurationError";
     this.type = type;
+    if (retryAfterMs !== undefined) this.retryAfterMs = retryAfterMs;
   }
+}
+
+/** Default `lock_timeout` for the statements that change a table (publication, replica identity). */
+export const DEFAULT_PUBLICATION_LOCK_TIMEOUT_MS = 1_000;
+/** First wait after a lock timeout before the same table is tried again; doubles per timeout. */
+export const DEFAULT_PUBLICATION_LOCK_BACKOFF_MS = 2_000;
+/** Longest wait between two tries on the same table. */
+export const DEFAULT_PUBLICATION_LOCK_BACKOFF_MAX_MS = 30_000;
+/** A table that has not timed out for this long starts its backoff from the beginning again. */
+const LOCK_BACKOFF_RESET_MS = 5 * 60_000;
+
+/** True when Postgres gave up waiting for a lock (`55P03 lock_not_available`). */
+export function isLockTimeoutError(err: unknown): boolean {
+  if (err instanceof PostgresQueryError) return err.code === "55P03";
+  return err instanceof Error && /^Postgres query error \(55P03\)/.test(err.message);
 }
 
 export interface PublicationStatus {
@@ -51,6 +74,17 @@ export interface PublicationManagerOptions {
   manualTablePublishing?: boolean;
   updateDebounceTimeoutMs?: number;
   role?: string;
+  /**
+   * `lock_timeout` for the transaction that adds a table to the publication or sets its
+   * replica identity (default 1000 ms; 0 waits forever, as Postgres does by default).
+   * Postgres queues every later request for the table behind a waiting lock request, so
+   * while the server waits, the application's own queries on that table wait too.
+   */
+  lockTimeoutMs?: number;
+  /** First wait before a table whose lock timed out is tried again (default 2000 ms, doubling). */
+  lockBackoffMs?: number;
+  /** Longest wait between tries on a table whose lock keeps timing out (default 30000 ms). */
+  lockBackoffMaxMs?: number;
   onAlterPublication?: (sql: string) => void;
   onAlterTable?: (sql: string) => void;
   onConfigureCast?: (relations: PublishedRelation[]) => void;
@@ -89,6 +123,12 @@ function relKey(rel: PublishedRelation): string {
   return `${rel.oid}:${rel.schema}.${rel.table}`;
 }
 
+function nonNegative(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value >= 0
+    ? value
+    : fallback;
+}
+
 export class PublicationManager {
   public readonly publicationName: string;
   private readonly databaseUrl?: string;
@@ -119,6 +159,22 @@ export class PublicationManager {
   private restorePromise: Promise<void> = Promise.resolve();
   private closed = false;
 
+  private readonly lockTimeoutMs: number;
+  private readonly lockBackoffMs: number;
+  private readonly lockBackoffMaxMs: number;
+  /**
+   * Tables whose last change timed out waiting for a lock, by relKey. Until `retryAt`
+   * the table is not asked for its lock again: new shapes on it get `table_lock_timeout`
+   * (503 with Retry-After) at once, without a statement that would queue the
+   * application's queries behind it again.
+   */
+  private readonly lockBackoff = new Map<
+    string,
+    { retryAt: number; failures: number; lastFailureAt: number }
+  >();
+  /** Retries a postponed `DROP TABLE` from the publication once its backoff ends. */
+  private lockRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
   constructor(options: PublicationManagerOptions) {
     this.publicationName = options.publicationName;
     this.databaseUrl = options.databaseUrl;
@@ -126,6 +182,18 @@ export class PublicationManager {
     this.manualTablePublishing = options.manualTablePublishing ?? false;
     this.updateDebounceTimeoutMs = options.updateDebounceTimeoutMs ?? 0;
     this.options = options;
+    this.lockTimeoutMs = nonNegative(
+      options.lockTimeoutMs,
+      DEFAULT_PUBLICATION_LOCK_TIMEOUT_MS
+    );
+    this.lockBackoffMs = nonNegative(
+      options.lockBackoffMs,
+      DEFAULT_PUBLICATION_LOCK_BACKOFF_MS
+    );
+    this.lockBackoffMaxMs = Math.max(
+      this.lockBackoffMs,
+      nonNegative(options.lockBackoffMaxMs, DEFAULT_PUBLICATION_LOCK_BACKOFF_MAX_MS)
+    );
   }
 
   /**
@@ -378,6 +446,10 @@ export class PublicationManager {
   async close(): Promise<void> {
     this.closed = true;
     this.flushScheduled = false;
+    if (this.lockRetryTimer) {
+      clearTimeout(this.lockRetryTimer);
+      this.lockRetryTimer = null;
+    }
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -573,7 +645,7 @@ export class PublicationManager {
             )
           );
           failedRelations.push(rel);
-          this.evictFailedRelation(k);
+          this.evictFailedRelation(k, perRelationErrors.get(k)!);
         }
 
         const canUpdate =
@@ -595,7 +667,7 @@ export class PublicationManager {
               )
             );
             failedRelations.push(rel);
-            this.evictFailedRelation(k);
+            this.evictFailedRelation(k, perRelationErrors.get(k)!);
           }
           for (const [k, rel] of toConfigureReplica.entries()) {
             if (toAdd.has(k)) continue;
@@ -608,7 +680,7 @@ export class PublicationManager {
               )
             );
             failedRelations.push(rel);
-            this.evictFailedRelation(k);
+            this.evictFailedRelation(k, perRelationErrors.get(k)!);
           }
         } else {
           // Sort all relation actions deterministically by oid/name to prevent lock-order deadlocks
@@ -638,19 +710,47 @@ export class PublicationManager {
           actions.sort((a, b) => a.key.localeCompare(b.key));
 
           for (const action of actions) {
+            if (action.kind !== "drop" && !this.relationRefs.has(action.key)) {
+              // Every shape that wanted this table was given up earlier in this pass
+              // (one of its other tables failed): nothing to configure it for.
+              continue;
+            }
+            // A table whose lock timed out a moment ago is not asked again until its
+            // backoff ends: the request alone would queue the application's queries.
+            const backoffError = this.lockBackoffError(action.key, action.rel);
+            if (backoffError) {
+              if (action.kind === "drop") {
+                // Still published and still committed: a new shape on it is served as is.
+                this.scheduleLockRetry(action.key);
+              } else {
+                perRelationErrors.set(action.key, backoffError);
+                failedRelations.push(action.rel);
+                this.evictFailedRelation(action.key, backoffError);
+              }
+              continue;
+            }
             try {
               await this.executeRelationAction(client, action.kind, action.rel);
+              this.lockBackoff.delete(action.key);
               if (action.kind === "drop") {
                 this.committedRelKeys.delete(action.key);
               } else {
                 this.committedRelKeys.add(action.key);
               }
             } catch (err) {
-              const error = err instanceof Error ? err : new Error(String(err));
+              let error = err instanceof Error ? err : new Error(String(err));
+              if (isLockTimeoutError(err)) {
+                // The transaction was rolled back: Postgres is exactly as before it.
+                error = this.recordLockTimeout(action.key, action.rel, action.kind);
+                if (action.kind === "drop") {
+                  this.scheduleLockRetry(action.key);
+                  continue;
+                }
+              }
               perRelationErrors.set(action.key, error);
               if (action.kind !== "drop") {
                 failedRelations.push(action.rel);
-                this.evictFailedRelation(action.key);
+                this.evictFailedRelation(action.key, error);
               }
             }
           }
@@ -670,6 +770,16 @@ export class PublicationManager {
               break;
             }
           }
+          if (!firstErr) {
+            // Only a table that is in the publication (and FULL) by now is ready. One
+            // given up during this pass, or never configured, must not report success.
+            const missing = w.relKeys.find((k) => !this.committedRelKeys.has(k));
+            if (missing !== undefined) {
+              firstErr =
+                this.lockBackoffError(missing) ??
+                new Error("Shape removed before updating publication");
+            }
+          }
           if (firstErr) {
             w.reject(firstErr);
           } else {
@@ -686,15 +796,126 @@ export class PublicationManager {
     }
   }
 
-  private evictFailedRelation(key: string): void {
+  /**
+   * Forgets a table that could not be configured, with every shape handle that needed it.
+   * Those handles also release their other tables (so a table only they used leaves the
+   * publication on the next pass), and waiters queued for the next pass on this table
+   * are rejected now: by then nothing would be left to configure it for, and they must
+   * not resolve as if it were published.
+   */
+  private evictFailedRelation(key: string, error: Error): void {
     this.committedRelKeys.delete(key);
     const ref = this.relationRefs.get(key);
+    this.relationRefs.delete(key);
     if (ref) {
       for (const h of ref.handles) {
+        const rels = this.handleRelations.get(h);
         this.handleRelations.delete(h);
+        for (const other of rels?.keys() ?? []) {
+          if (other === key) continue;
+          const otherRef = this.relationRefs.get(other);
+          if (!otherRef) continue;
+          otherRef.handles.delete(h);
+          if (otherRef.handles.size === 0) {
+            this.relationRefs.delete(other);
+            if (this.committedRelKeys.has(other)) this.needsAnotherPass = true;
+          }
+        }
       }
-      this.relationRefs.delete(key);
     }
+    if (this.pendingWaiters.some((w) => w.relKeys.includes(key))) {
+      const remaining: PendingWaiter[] = [];
+      for (const w of this.pendingWaiters) {
+        if (w.relKeys.includes(key)) {
+          w.reject(error);
+        } else {
+          remaining.push(w);
+        }
+      }
+      this.pendingWaiters = remaining;
+    }
+  }
+
+  /** The error for a table still in its lock backoff, or null when it may be tried now. */
+  private lockBackoffError(
+    key: string,
+    rel?: PublishedRelation
+  ): DbConfigurationError | null {
+    const entry = this.lockBackoff.get(key);
+    if (!entry) return null;
+    const now = Date.now();
+    if (entry.retryAt <= now) {
+      if (now - entry.lastFailureAt > LOCK_BACKOFF_RESET_MS) {
+        this.lockBackoff.delete(key);
+      }
+      return null;
+    }
+    return this.lockTimeoutError(key, rel, entry.retryAt - now);
+  }
+
+  private recordLockTimeout(
+    key: string,
+    rel: PublishedRelation,
+    kind: "add_and_configure" | "add" | "configure" | "drop"
+  ): DbConfigurationError {
+    const now = Date.now();
+    const prev = this.lockBackoff.get(key);
+    const failures =
+      prev && now - prev.lastFailureAt <= LOCK_BACKOFF_RESET_MS
+        ? Math.min(prev.failures + 1, 32)
+        : 1;
+    const waitMs = Math.min(
+      this.lockBackoffMaxMs,
+      this.lockBackoffMs * 2 ** (failures - 1)
+    );
+    this.lockBackoff.set(key, {
+      retryAt: now + waitMs,
+      failures,
+      lastFailureAt: now,
+    });
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        msg:
+          kind === "drop"
+            ? "table is locked by another session; removing it from the publication is postponed"
+            : "table is locked by another session; adding it to the publication is postponed",
+        table: `${rel.schema}.${rel.table}`,
+        lockTimeoutMs: this.lockTimeoutMs,
+        retryInMs: waitMs,
+        consecutiveTimeouts: failures,
+      })
+    );
+    return this.lockTimeoutError(key, rel, waitMs);
+  }
+
+  private lockTimeoutError(
+    key: string,
+    rel: PublishedRelation | undefined,
+    retryAfterMs: number
+  ): DbConfigurationError {
+    const name = rel
+      ? formatSqlRelation(rel.schema, rel.table)
+      : key.slice(key.indexOf(":") + 1);
+    const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+    return new DbConfigurationError(
+      "table_lock_timeout",
+      `Table ${name} is in use by another database session that holds a conflicting lock, so it cannot be prepared for sync yet; retry in ${seconds} s`,
+      retryAfterMs
+    );
+  }
+
+  /** Runs another pass once `key`'s backoff ends (for a postponed drop, which no request retries). */
+  private scheduleLockRetry(key: string): void {
+    if (this.closed) return;
+    const entry = this.lockBackoff.get(key);
+    const delayMs = Math.max(50, (entry?.retryAt ?? Date.now()) - Date.now() + 10);
+    if (this.lockRetryTimer) return;
+    this.lockRetryTimer = setTimeout(() => {
+      this.lockRetryTimer = null;
+      this.scheduleFlush();
+    }, delayMs);
+    this.lockRetryTimer.unref?.();
   }
 
   private async executeRelationAction(
@@ -717,6 +938,23 @@ export class PublicationManager {
 
     await this.execSql(client, "BEGIN");
     try {
+      if (this.lockTimeoutMs > 0) {
+        // Postgres queues every later lock request on the table behind a waiting one, so
+        // while this transaction waits the application's own queries on the table wait
+        // too. Give up quickly instead; the caller backs off and the client retries.
+        await this.execSql(
+          client,
+          `SET LOCAL lock_timeout = '${Math.ceil(this.lockTimeoutMs)}ms'`
+        );
+      }
+      if (kind !== "drop") {
+        // Take the strongest lock this transaction needs on the table up front, so it
+        // waits (and can time out) once, not once per statement. SHARE ROW EXCLUSIVE
+        // covers ALTER PUBLICATION (SHARE UPDATE EXCLUSIVE) and the SHARE lock below;
+        // REPLICA IDENTITY needs ACCESS EXCLUSIVE. Writers already running finish first.
+        const mode = kind === "add" ? "SHARE ROW EXCLUSIVE" : "ACCESS EXCLUSIVE";
+        await this.execSql(client, `LOCK TABLE ONLY ${sqlTable} IN ${mode} MODE`);
+      }
       if (kind === "add" || kind === "add_and_configure") {
         const added = await this.execAlterPublicationTable(
           client,

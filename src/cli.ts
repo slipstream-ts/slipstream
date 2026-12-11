@@ -231,6 +231,9 @@ async function main(): Promise<void> {
     sqliteLockTimeoutMs: process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS
       ? Number(process.env.ELECTRIC_SQLITE_LOCK_TIMEOUT_MS)
       : undefined,
+    publicationLockTimeoutMs: process.env.ELECTRIC_PUBLICATION_LOCK_TIMEOUT_MS
+      ? Number(process.env.ELECTRIC_PUBLICATION_LOCK_TIMEOUT_MS)
+      : undefined,
     drainTimeoutMs,
     preDrainDelayMs,
     secret,

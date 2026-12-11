@@ -81,6 +81,12 @@ export interface ElectricServerConfig {
   createSlotIfMissing?: boolean;
   managePublications?: boolean;
   publicationRefreshDebounceMs?: number;
+  /**
+   * `lock_timeout` in ms for adding a table to the publication and setting its replica
+   * identity (default 1000; 0 waits forever). While the server waits for a table lock,
+   * Postgres makes the application's own queries on that table wait behind it.
+   */
+  publicationLockTimeoutMs?: number;
   publicationManager?: PublicationManager;
   sqlitePath?: string;
   /** How long to wait for another process to release `sqlitePath` at startup (default 60000 ms). */
@@ -225,6 +231,7 @@ export async function startElectricServer(
           publicationName,
           pgStreamFactory: config.pgStreamFactory,
           updateDebounceTimeoutMs: config.publicationRefreshDebounceMs ?? 0,
+          lockTimeoutMs: config.publicationLockTimeoutMs,
           onRemoveShapesForRelations: (relations) => {
             liveQueryManagerForRemovals?.invalidateQueriesForRelations(relations);
           },
