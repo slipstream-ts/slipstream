@@ -467,6 +467,50 @@ describe("a commit that could not be stored is sent again", () => {
     }
   });
 
+  it("a follower at the last stored offset waits for the resent commit instead of spinning", async () => {
+    const rows: RowData[] = [{ id: 1, score: 10 }];
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-offset-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    const server = await startElectricServer({
+      listenHttp: false,
+      store,
+      snapshotProvider: {
+        getRelationInfo: async () => itemsRel,
+        queryTableSnapshot: async () => ({ relation: itemsRel, lsn: 10n, rows: rows.map((r) => ({ ...r })) }),
+      },
+    });
+    try {
+      const url = `http://localhost/v1/query?sql=${encodeURIComponent("SELECT id, score FROM items")}`;
+      const first = await readQuery(server, url);
+      const inst = server.liveQueryManager.getByHandle(first.handle!)!;
+      const stored = inst.getLatestOffset();
+      const tx = insertItem(20n, 2, 20);
+      const realSetLsn = store.setLastAppliedLsn.bind(store);
+      store.setLastAppliedLsn = () => {
+        throw sqliteError(13, "database or disk is full");
+      };
+      try {
+        assert.throws(() => server.liveQueryManager.applyTransaction(tx), isStorageWriteError);
+      } finally {
+        store.setLastAppliedLsn = realSetLsn;
+      }
+      assert.equal(inst.getLatestOffset(), stored, "the log offset points past entries that were rolled back");
+      // "changes" here would send an SSE follower round its loop with nothing to read.
+      assert.equal(await inst.waitForChanges(stored, 50), "timeout");
+
+      rows.push({ id: 2, score: 20 });
+      await server.liveQueryManager.applyTransaction(tx);
+      assert.equal(await inst.waitForChanges(stored, 50), "changes");
+      const next = await readQuery(server, url, first.rows, { handle: first.handle, offset: first.offset! });
+      assert.equal(next.handle, first.handle);
+      assert.deepEqual([...next.rows.values()].map((r) => Number(r.value.id)).sort(), [1, 2]);
+    } finally {
+      await server.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("a join's shared rows are not written after SQLite rolled the commit back on its own", async () => {
     const rows: Record<string, RowData[]> = { posts: [{ id: 1 }], comments: [{ id: 1, post_id: 1 }] };
     const dir = mkdtempSync(join(tmpdir(), "storage-full-lost-"));

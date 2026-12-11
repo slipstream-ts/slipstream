@@ -103,6 +103,11 @@ export interface LiveQueryRollbackPoint {
   globalLastSeenLsn: bigint;
   circuit: CompiledLiveSqlCircuit | null;
   accounting?: LiveCircuitAccounting;
+  /** Log positions; an apply moves them as it writes entries or compacts. */
+  latestOffset: ShapeLogOffset;
+  snapshotEndOffset: ShapeLogOffset;
+  minValidOffset: string;
+  nextAutoCompactAt: number;
 }
 
 /**
@@ -1044,6 +1049,12 @@ export class LiveQueryInstance {
    */
   public discardRolledBackApply(point: LiveQueryRollbackPoint): void {
     this.globalLastSeenLsn = point.globalLastSeenLsn;
+    // The log entries are gone: a waiter at the last stored offset must wait again, not
+    // be told of changes that it can never read.
+    this.latestOffset = point.latestOffset;
+    this.snapshotEndOffset = point.snapshotEndOffset;
+    this.minValidOffset = point.minValidOffset;
+    this.nextAutoCompactAt = point.nextAutoCompactAt;
     if (this.circuit !== point.circuit) {
       // Rebuilt during the apply: no state from before to go back to.
       throw new Error("live query circuit changed in a rolled-back WAL apply");
@@ -1062,6 +1073,10 @@ export class LiveQueryInstance {
       globalLastSeenLsn: this.globalLastSeenLsn,
       circuit: this.circuit,
       accounting: this.circuit?.saveAccounting(),
+      latestOffset: this.latestOffset,
+      snapshotEndOffset: this.snapshotEndOffset,
+      minValidOffset: this.minValidOffset,
+      nextAutoCompactAt: this.nextAutoCompactAt,
     };
   }
 
