@@ -816,6 +816,37 @@ export function createElectricCoreHandler(
       }
     }
 
+    if (shape.isHibernated && shapeManager.ensureShapeAwake) {
+      try {
+        await shapeManager.ensureShapeAwake(shape);
+      } catch (err) {
+        if (isTransientDatabaseError(err)) {
+          return transientDatabaseErrorPlan(sendCacheHeaders);
+        }
+        if (
+          err instanceof Error &&
+          (err as { statusCode?: number }).statusCode === 503
+        ) {
+          return retryableUnavailablePlan(err.message, sendCacheHeaders);
+        }
+        return jsonErrorPlan(
+          err instanceof Error ? err.message : "Failed to wake shape",
+          500,
+          sendCacheHeaders
+        );
+      }
+      if (shape.isInvalidated) {
+        let replacementHandle = shape.nextHandleAfterInvalidation ?? null;
+        try {
+          const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
+          replacementHandle = fresh.handle;
+        } catch {
+          // Best-effort replacement handle
+        }
+        return mustRefetchPlan(replacementHandle, sendCacheHeaders);
+      }
+    }
+
     if (
       hasExcludedEffectiveKeyColumn(
         shape.currentRelation,

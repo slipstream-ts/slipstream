@@ -13,6 +13,7 @@ import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { createElectricHttpHandler } from "../src/http/handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
+import { createLiveQueryShapeBackend } from "../src/live/shape-adapter.ts";
 import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import type {
   CommittedTransaction,
@@ -528,5 +529,281 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       title: "after-restart",
       body: "small",
     });
+  });
+
+  it("wakes hibernated /v1/shape instances on HTTP handle reconnect and getOrCreateShape", async () => {
+    const store = new MemoryShapeLogStore();
+    const rows: RowData[] = [{ id: "1", title: "initial" }];
+    let currentLsn = 100n;
+    const localItemsRel: RelationInfo = {
+      oid: 77710,
+      schema: "public",
+      table: "items",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, notNull: true },
+        { name: "title", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: false },
+      ],
+    };
+    const lqm = new LiveQueryManager({
+      store,
+      snapshotProvider: {
+        async queryTableSnapshot() {
+          return {
+            relation: localItemsRel,
+            rows: rows.map((r) => ({ ...r })),
+            lsn: currentLsn,
+          };
+        },
+        async getRelationInfo(schema, table) {
+          return schema === "public" && table === "items" ? localItemsRel : null;
+        },
+      },
+    });
+    const shapeBackend = createLiveQueryShapeBackend(lqm);
+    const handler = createElectricHttpHandler({ liveQueryManager: lqm });
+
+    // 1. Subscribe via HTTP /v1/shape
+    const res1 = await handler(
+      new Request("http://localhost/v1/shape?table=items&offset=-1")
+    );
+    assert.equal(res1.status, 200);
+    const handle = res1.headers.get("electric-handle")!;
+    const off1 = res1.headers.get("electric-offset")!;
+    assert.ok(handle);
+
+    // 2. Hibernate the idle shape and mutate data while hibernated
+    assert.equal(lqm.hibernateQuery(handle), true);
+    assert.equal(lqm.getByHandle(handle)!.isHibernated(), true);
+
+    rows.push({ id: "2", title: "missed-while-hibernated" });
+    currentLsn = 200n;
+    lqm.applyTransaction({
+      xid: 50,
+      lsn: 200n,
+      commitTimestampUs: 0n,
+      changes: [
+        {
+          kind: "insert",
+          relation: localItemsRel,
+          newRow: { id: "2", title: "missed-while-hibernated" },
+        },
+      ],
+    });
+
+    // 3. Reconnect via HTTP with existing handle -> must wake and emit missed row
+    const res2 = await handler(
+      new Request(
+        `http://localhost/v1/shape?table=items&handle=${encodeURIComponent(handle)}&offset=${encodeURIComponent(off1)}`
+      )
+    );
+    assert.equal(res2.status, 200);
+    assert.equal(lqm.getByHandle(handle)!.isHibernated(), false);
+    const body2 = (await res2.json()) as Array<{
+      headers: Record<string, unknown>;
+      value?: RowData;
+    }>;
+    const inserts2 = body2.filter((m) => m.headers.operation === "insert");
+    assert.equal(inserts2.length, 1);
+    assert.deepEqual(inserts2[0]!.value, {
+      id: "2",
+      title: "missed-while-hibernated",
+    });
+    const off2 = res2.headers.get("electric-offset")!;
+
+    // 4. Subsequent WAL writes now apply live to the woken shape
+    lqm.applyTransaction({
+      xid: 51,
+      lsn: 300n,
+      commitTimestampUs: 0n,
+      changes: [
+        {
+          kind: "insert",
+          relation: localItemsRel,
+          newRow: { id: "3", title: "after-wake" },
+        },
+      ],
+    });
+    const res3 = await handler(
+      new Request(
+        `http://localhost/v1/shape?table=items&handle=${encodeURIComponent(handle)}&offset=${encodeURIComponent(off2)}`
+      )
+    );
+    assert.equal(res3.status, 200);
+    const body3 = (await res3.json()) as Array<{
+      headers: Record<string, unknown>;
+      value?: RowData;
+    }>;
+    const inserts3 = body3.filter((m) => m.headers.operation === "insert");
+    assert.equal(inserts3.length, 1);
+    assert.deepEqual(inserts3[0]!.value, { id: "3", title: "after-wake" });
+
+    // 5. Hibernate again and verify getOrCreateShape also wakes it
+    assert.equal(lqm.hibernateQuery(handle), true);
+    assert.equal(lqm.getByHandle(handle)!.isHibernated(), true);
+    const woken = await shapeBackend.getOrCreateShape({
+      schema: "public",
+      table: "items",
+      replica: "default",
+    });
+    assert.equal(woken.handle, handle);
+    assert.equal(lqm.getByHandle(handle)!.isHibernated(), false);
+  });
+
+  it("JSON-encodes coerced scalar json/jsonb strings in DBSP subquery shapes without numeric columns", async () => {
+    const store = new MemoryShapeLogStore();
+    const eventsRel: RelationInfo = {
+      oid: 77720,
+      schema: "public",
+      table: "events",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, notNull: true },
+        { name: "project_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false, notNull: true },
+        { name: "payload", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false, notNull: false },
+      ],
+    };
+    const localProjectsRel: RelationInfo = {
+      oid: 77721,
+      schema: "public",
+      table: "projects",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, notNull: true },
+        { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false, notNull: true },
+      ],
+    };
+    const lqm = new LiveQueryManager({
+      store,
+      snapshotProvider: createMockSnapshotProvider({
+        "public.events": {
+          relation: eventsRel,
+          rows: [
+            { id: "1", project_id: "10", payload: '"hello"' },
+            { id: "2", project_id: "10", payload: '"123"' },
+            { id: "3", project_id: "10", payload: "null" },
+            { id: "4", project_id: "10", payload: "[1,2]" },
+          ],
+        },
+        "public.projects": {
+          relation: localProjectsRel,
+          rows: [{ id: "10", active: "t" }],
+        },
+      }),
+    });
+    const shapeBackend = createLiveQueryShapeBackend(lqm);
+    const shape = await shapeBackend.getOrCreateShape({
+      schema: "public",
+      table: "events",
+      where: "project_id IN (SELECT id FROM projects WHERE active = true)",
+      replica: "default",
+    });
+
+    const entries = shape.readAfter("-1", 20)!.entries;
+    const byId = new Map<string, string | null>(
+      entries.map((e) => [
+        String(e.value.id),
+        e.value.payload === null || e.value.payload === undefined
+          ? null
+          : String(e.value.payload),
+      ])
+    );
+    assert.equal(byId.get("1"), '"hello"');
+    assert.equal(JSON.parse(byId.get("1")!), "hello");
+    assert.equal(byId.get("2"), '"123"');
+    assert.equal(JSON.parse(byId.get("2")!), "123");
+    assert.equal(byId.get("3"), "null");
+    assert.equal(JSON.parse(byId.get("3")!), null);
+    assert.equal(byId.get("4"), "[1,2]");
+    assert.deepEqual(JSON.parse(byId.get("4")!), [1, 2]);
+  });
+
+  it("resolves unqualified subquery tables in the shape's own non-public schema", async () => {
+    const store = new MemoryShapeLogStore();
+    const tenantItemsRel: RelationInfo = {
+      oid: 77730,
+      schema: "tenant",
+      table: "items",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, notNull: true },
+        { name: "project_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false, notNull: true },
+        { name: "name", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: false },
+      ],
+    };
+    const tenantProjectsRel: RelationInfo = {
+      oid: 77731,
+      schema: "tenant",
+      table: "projects",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, notNull: true },
+        { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false, notNull: true },
+      ],
+    };
+    const publicProjectsRel: RelationInfo = {
+      oid: 77732,
+      schema: "public",
+      table: "projects",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, notNull: true },
+        { name: "active", typeOid: 16, typeName: "bool", typeMod: -1, isKey: false, notNull: true },
+      ],
+    };
+    const lqm = new LiveQueryManager({
+      store,
+      snapshotProvider: createMockSnapshotProvider({
+        "tenant.items": {
+          relation: tenantItemsRel,
+          rows: [
+            { id: "1", project_id: "10", name: "in-tenant-project" },
+            { id: "2", project_id: "99", name: "only-in-public-project" },
+          ],
+        },
+        "tenant.projects": {
+          relation: tenantProjectsRel,
+          rows: [{ id: "10", active: "t" }],
+        },
+        "public.projects": {
+          relation: publicProjectsRel,
+          rows: [{ id: "99", active: "t" }],
+        },
+      }),
+    });
+    const shapeBackend = createLiveQueryShapeBackend(lqm);
+    const shape = await shapeBackend.getOrCreateShape({
+      schema: "tenant",
+      table: "items",
+      where: "project_id IN (SELECT id FROM projects WHERE active = true)",
+      replica: "default",
+    });
+
+    const initial = shape.readAfter("-1", 20)!.entries;
+    assert.equal(initial.length, 1);
+    assert.equal(initial[0]!.key, '"tenant"."items"/"1"');
+    assert.deepEqual(initial[0]!.value, {
+      id: "1",
+      project_id: "10",
+      name: "in-tenant-project",
+    });
+
+    // Live WAL insert into `tenant.projects` activates item 2; `public.projects` does not!
+    const off1 = shape.currentOffset;
+    lqm.applyTransaction({
+      xid: 60,
+      lsn: 200n,
+      commitTimestampUs: 0n,
+      changes: [
+        {
+          kind: "insert",
+          relation: tenantProjectsRel,
+          newRow: { id: "99", active: "t" },
+        },
+      ],
+    });
+    const delta = shape.readAfter(off1, 20)!.entries;
+    assert.equal(delta.length, 1);
+    assert.equal(delta[0]!.key, '"tenant"."items"/"2"');
   });
 });

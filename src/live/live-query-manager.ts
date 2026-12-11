@@ -244,6 +244,8 @@ export interface SubscribeLiveQueryRequest {
   params?: readonly unknown[];
   handle?: string;
   principalId?: string;
+  /** Optional default schema for unqualified table references (e.g. a shape's own schema). */
+  defaultSchema?: string;
   /** Optional Electric `/v1/shape` wire compatibility mode (`"schema"."table"/"pk"` keys, `replica=default|full`). */
   shapeConfig?: ShapeWireConfig;
   /** Optional explicit dedup key (e.g. `computeShapeKey(def)` for `/v1/shape`). */
@@ -1505,9 +1507,10 @@ export class LiveQueryManager {
     await ensurePgParserLoaded();
 
     const params = req.params ?? [];
+    const effectiveSchema = req.defaultSchema ?? this.defaultSchema;
     const queryKey =
       req.customQueryKey ??
-      computeLiveQueryKey(req.sql, params, this.defaultSchema);
+      computeLiveQueryKey(req.sql, params, effectiveSchema);
 
     if (req.handle) {
       const existingByHandle = this.byHandle.get(req.handle);
@@ -1516,7 +1519,7 @@ export class LiveQueryManager {
         !existingByHandle.isInvalidated() &&
         (existingByHandle.queryKey === queryKey ||
           existingByHandle.queryKey ===
-            computeLegacyRawLiveQueryKey(req.sql, params, this.defaultSchema))
+            computeLegacyRawLiveQueryKey(req.sql, params, effectiveSchema))
       ) {
         existingByHandle.touch();
         if (existingByHandle.isHibernated()) {
@@ -1533,7 +1536,8 @@ export class LiveQueryManager {
         req.sql,
         params,
         req.principalId,
-        req.shapeConfig
+        req.shapeConfig,
+        effectiveSchema
       );
       fresh.touch();
       this.bindPrincipalToHandle(fresh.handle, req.principalId);
@@ -1558,12 +1562,27 @@ export class LiveQueryManager {
       req.sql,
       params,
       req.principalId,
-      req.shapeConfig
+      req.shapeConfig,
+      effectiveSchema
     );
     created.touch();
     this.bindPrincipalToHandle(created.handle, req.principalId);
     this.enforceMaxActiveQueries(created.handle);
     return { instance: created, handleStale: false };
+  }
+
+  /**
+   * Ensures `inst` is awake (rehydrating its IVM state and replaying any missed WAL
+   * if hibernated) and updates its last-accessed timestamp.
+   */
+  public async wakeIfHibernated(inst: LiveQueryInstance): Promise<void> {
+    if (inst.isInvalidated()) return;
+    inst.touch();
+    if (inst.isHibernated()) {
+      await this.wakeHibernatedInstance(inst);
+      inst.touch();
+    }
+    this.enforceMaxActiveQueries(inst.handle);
   }
 
   /**
@@ -1582,7 +1601,7 @@ export class LiveQueryManager {
     const shapeKey = computeShapeKey(def);
     const existing = this.byQueryKey.get(shapeKey);
     if (existing && !existing.isInvalidated()) {
-      existing.touch();
+      await this.wakeIfHibernated(existing);
       return { instance: existing, handleStale: false };
     }
 
@@ -1655,6 +1674,7 @@ export class LiveQueryManager {
         params,
         handle: opts?.handle,
         principalId: opts?.principalId,
+        defaultSchema: storedDef.schema,
         shapeConfig,
         customQueryKey: shapeKey,
       });
@@ -2600,7 +2620,8 @@ export class LiveQueryManager {
     sql: string,
     params: readonly unknown[],
     principalId?: string,
-    shapeConfig?: ShapeWireConfig
+    shapeConfig?: ShapeWireConfig,
+    defaultSchema?: string
   ): Promise<LiveQueryInstance> {
     const existing = this.byQueryKey.get(queryKey);
     if (existing && !existing.isInvalidated()) {
@@ -2638,7 +2659,8 @@ export class LiveQueryManager {
       queryKey,
       sql,
       params,
-      shapeConfig
+      shapeConfig,
+      defaultSchema
     )
       .then((inst) => {
         this.bindPrincipalToHandle(inst.handle, principalId);
@@ -2664,7 +2686,8 @@ export class LiveQueryManager {
     queryKey: string,
     sql: string,
     params: readonly unknown[],
-    shapeConfig?: ShapeWireConfig
+    shapeConfig?: ShapeWireConfig,
+    defaultSchema?: string
   ): Promise<LiveQueryInstance> {
     for (let attempt = 0; ; attempt++) {
       const epoch = this.resetEpoch;
@@ -2674,7 +2697,8 @@ export class LiveQueryManager {
           sql,
           params,
           epoch,
-          shapeConfig
+          shapeConfig,
+          defaultSchema
         );
       } catch (err) {
         const superseded =
@@ -2690,9 +2714,11 @@ export class LiveQueryManager {
     sql: string,
     params: readonly unknown[],
     expectedEpoch = this.resetEpoch,
-    shapeConfig?: ShapeWireConfig
+    shapeConfig?: ShapeWireConfig,
+    defaultSchema?: string
   ): Promise<LiveQueryInstance> {
-    const parsed = await parseLiveSelect(sql, this.defaultSchema);
+    const effectiveSchema = defaultSchema ?? this.defaultSchema;
+    const parsed = await parseLiveSelect(sql, effectiveSchema);
     const handle = `${LIVE_HANDLE_PREFIX}${Date.now()}-${randomUUID().slice(0, 8)}`;
 
     // Pre-fetch relation metadata when `getRelationInfo` is available so:
@@ -2723,7 +2749,7 @@ export class LiveQueryManager {
     const pushdowns = extractTablePushdownPredicates({
       parsed,
       params,
-      defaultSchema: this.defaultSchema,
+      defaultSchema: effectiveSchema,
       knownRelations: this.knownRelationsByName,
     });
     this.pushdownsByHandle.set(handle, pushdowns);
@@ -2733,7 +2759,7 @@ export class LiveQueryManager {
       queryKey,
       sql: parsed.sql,
       params,
-      defaultSchema: this.defaultSchema,
+      defaultSchema: effectiveSchema,
       baseTables: parsed.baseTables,
       store: this.store,
       ivmStore: this.ivmStore,

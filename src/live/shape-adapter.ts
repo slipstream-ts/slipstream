@@ -167,7 +167,8 @@ export function projectWireRow(
  */
 export function formatElectricWireValue(
   val: unknown,
-  col?: RelationColumn
+  col?: RelationColumn,
+  normalizedJsonStrings = false
 ): string | null {
   if (val === null || val === undefined) return null;
   if (val === JSON_NULL) return "null";
@@ -177,7 +178,9 @@ export function formatElectricWireValue(
     (col.typeName === "json" || col.typeName === "jsonb") &&
     (col.dimensions ?? 0) === 0;
   if (isScalarJson) {
-    return typeof val === "string" ? val : JSON.stringify(val);
+    return normalizedJsonStrings && typeof val === "string"
+      ? val
+      : JSON.stringify(val);
   }
 
   if (typeof val === "string") return val;
@@ -191,7 +194,7 @@ export function formatElectricWireValue(
         : undefined;
     const items = val.map((el) => {
       if (el === null || el === undefined) return "NULL";
-      const s = formatElectricWireValue(el, elemCol) ?? "";
+      const s = formatElectricWireValue(el, elemCol, false) ?? "";
       if (s.length === 0 || s.toUpperCase() === "NULL" || /[{},"\\\s]/.test(s)) {
         return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
       }
@@ -209,7 +212,8 @@ export function formatRowForElectricWire(
   row: RowData,
   relation: RelationInfo,
   projectedColumns?: readonly string[],
-  rawWireOverride?: RowData | null
+  rawWireOverride?: RowData | null,
+  normalizedJsonStrings = false
 ): RowData {
   const cols =
     (projectedColumns
@@ -221,12 +225,17 @@ export function formatRowForElectricWire(
   }
   const out: RowData = {};
   for (const col of cols) {
+    if (
+      rawWireOverride &&
+      Object.prototype.hasOwnProperty.call(rawWireOverride, col) &&
+      rawWireOverride[col] !== undefined
+    ) {
+      const rawVal = rawWireOverride[col];
+      out[col] = rawVal === null ? null : String(rawVal);
+      continue;
+    }
     const colMeta = colByName.get(col);
-    const val =
-      rawWireOverride && rawWireOverride[col] !== undefined
-        ? rawWireOverride[col]
-        : row[col];
-    out[col] = formatElectricWireValue(val, colMeta);
+    out[col] = formatElectricWireValue(row[col], colMeta, normalizedJsonStrings);
   }
   return out;
 }
@@ -296,6 +305,7 @@ export interface ShapeHandleView {
   readonly shapeKey: string;
   readonly definition: ShapeDefinition;
   readonly isInvalidated: boolean;
+  readonly isHibernated?: boolean;
   readonly nextHandleAfterInvalidation: string | null;
   readonly currentOffset: ShapeLogOffset;
   readonly currentSchemaJson: string;
@@ -323,6 +333,7 @@ export interface ShapeBackend {
   getShapeByHandle(handle: string): ShapeHandleView | undefined;
   getActiveShapeByDefinition(def: ShapeDefinition): ShapeHandleView | undefined;
   getOrCreateShape(def: ShapeDefinition): Promise<ShapeHandleView>;
+  ensureShapeAwake?(shape: ShapeHandleView): Promise<void>;
   querySubsetSnapshot(
     shape: ShapeHandleView,
     rawSubset: SubsetParams
@@ -370,6 +381,9 @@ export function createLiveQueryShapeBackend(
       definition: def,
       get isInvalidated() {
         return inst.isInvalidated();
+      },
+      get isHibernated() {
+        return inst.isHibernated();
       },
       get nextHandleAfterInvalidation() {
         return null;
@@ -458,6 +472,14 @@ export function createLiveQueryShapeBackend(
     async getOrCreateShape(def: ShapeDefinition) {
       const { instance } = await liveQueryManager.getOrCreateShape(def);
       return wrap(instance, def);
+    },
+    async ensureShapeAwake(shape: ShapeHandleView) {
+      const inst =
+        instByHandle.get(shape.handle) ??
+        liveQueryManager.getByHandle(shape.handle);
+      if (inst && !inst.isInvalidated()) {
+        await liveQueryManager.wakeIfHibernated(inst);
+      }
     },
     async querySubsetSnapshot(shape, rawSubset) {
       const inst =

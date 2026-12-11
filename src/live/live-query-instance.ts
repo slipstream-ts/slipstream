@@ -1381,7 +1381,9 @@ export class LiveQueryInstance {
           const tentativeWire = formatRowForElectricWire(
             rawRowVal,
             primaryRel,
-            this.shapeConfig.projectedColumns
+            this.shapeConfig.projectedColumns,
+            null,
+            true
           );
           const lookupKey = computeElectricShapeRowKey(primaryRel, tentativeWire);
           const rawOverride = this.lookupPrimaryRawWireRow(primaryRel, lookupKey);
@@ -1390,7 +1392,8 @@ export class LiveQueryInstance {
                 rawRowVal,
                 primaryRel,
                 this.shapeConfig.projectedColumns,
-                rawOverride
+                rawOverride,
+                true
               )
             : tentativeWire;
           rowKey = computeElectricShapeRowKey(primaryRel, rowVal);
@@ -2949,7 +2952,9 @@ export class LiveQueryInstance {
           const tentativeWire = formatRowForElectricWire(
             op.value,
             primaryRel,
-            this.shapeConfig.projectedColumns
+            this.shapeConfig.projectedColumns,
+            null,
+            true
           );
           const lookupKey = computeElectricShapeRowKey(primaryRel, tentativeWire);
           const rawOverride =
@@ -2961,7 +2966,8 @@ export class LiveQueryInstance {
                 op.value,
                 primaryRel,
                 this.shapeConfig.projectedColumns,
-                rawOverride
+                rawOverride,
+                true
               )
             : tentativeWire;
           wireKey = computeElectricShapeRowKey(primaryRel, wireValue);
@@ -2972,7 +2978,8 @@ export class LiveQueryInstance {
               op.oldValue,
               primaryRel,
               this.shapeConfig.projectedColumns,
-              prevStored
+              prevStored,
+              true
             );
           }
         }
