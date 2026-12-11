@@ -669,7 +669,7 @@ export function extractTablePushdownPredicates(options: {
 
   const perTableConjuncts = new Map<
     string,
-    { binding: AliasBinding; conjuncts: Node[] }
+    { binding: Pick<AliasBinding, "schema" | "table">; conjuncts: Node[] }
   >();
 
   const addCandidateConjunct = (
@@ -801,6 +801,33 @@ export function extractTablePushdownPredicates(options: {
     const onlySet = new Set([cand.binding.aliasLower]);
     for (const conj of splitAndConjuncts(cand.onNode)) {
       addCandidateConjunct(conj, onlySet, null);
+    }
+  }
+
+  // For WHERE fk IN (SELECT id FROM parent WHERE owner = 7 AND ...),
+  // partition parent snapshots and WAL by owner too. Require a known local
+  // int4 column, since unqualified names in a subquery can refer to outer rows.
+  const link = stmt.whereClause && "SubLink" in stmt.whereClause && stmt.whereClause.SubLink;
+  const sub = link && link.subLinkType === "ANY_SUBLINK" && !link.operName?.length && link.subselect;
+  const inner = sub && "SelectStmt" in sub && sub.SelectStmt;
+  const from = inner && inner.fromClause?.length === 1 && inner.fromClause[0];
+  const rv = from && "RangeVar" in from && from.RangeVar;
+  if (inner && inner.whereClause && rv && !rv.alias?.colnames && !stmt.withClause && !inner.withClause) {
+    const tableKey = `${rv.schemaname || defaultSchema}.${rv.relname}`;
+    const rel = options.knownRelations?.get(tableKey);
+    // A move into the partition must be reconstructible even when the old
+    // row was never stored. Stay on the general path for TOAST-capable tables.
+    if (rel && occurrenceCounts.get(tableKey) === 1 &&
+        rel.columns.every(c => !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid))) {
+      const conjuncts = splitAndConjuncts(inner.whereClause).filter((conj) => {
+        const eq = extractSingleColumnEqualityCandidate(conj, options.params);
+        if (!eq || typeof eq.rawValue !== "number" || !Number.isInteger(eq.rawValue) ||
+            eq.rawValue < -2147483648 || eq.rawValue > 2147483647) return false;
+        const refs = collectColumnRefsInExpr(conj);
+        if (refs.length !== 1 || refs[0]!.qualifier) return false;
+        return rel.columns.some(c => c.name === eq.column && c.typeOid === 23 && !c.dimensions);
+      });
+      if (conjuncts.length) perTableConjuncts.set(tableKey, { binding: rel, conjuncts });
     }
   }
 

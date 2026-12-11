@@ -212,3 +212,98 @@ for (const version of ["indexed", "legacy", "unsigned"]) {
     }
   });
 }
+
+it("partitions membership by parent owner across moves, restart and key-only deletes", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "membership-owner-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "state.db");
+  const def = { schema: "public", table: "children", replica: "default", where } as const;
+  const store = new SqliteShapeLogStore(file);
+  const manager = new LiveQueryManager({
+    store,
+    snapshotProvider: {
+      async getRelationInfo(_schema, table) { return table === "parents" ? parents : children; },
+      async queryTableSnapshot(snapshot) {
+        if (snapshot.table === "parents") assert.match(snapshot.where!, /"owner"/);
+        return provider.queryTableSnapshot(snapshot);
+      },
+    },
+  });
+  let handle: string;
+  try {
+    handle = (await manager.getOrCreateShape(def)).instance.handle;
+    const ivm = manager.getIvmStore();
+    assert.ok(ivm.getBaseRow(handle, "public.parents", "PK|D:10"));
+    assert.equal(ivm.getBaseRow(handle, "public.parents", "PK|D:20"), null);
+    manager.applyTransaction({
+      xid: 11, lsn: 11n, commitTimestampUs: 11n,
+      changes: [
+        { kind: "update", relation: parents, oldRow: { id: "10", owner: "1" },
+          newRow: { id: "10", owner: "2" }, keyRow: null, unchangedToastColumns: new Set() },
+        { kind: "update", relation: parents, oldRow: { id: "20", owner: "2" },
+          newRow: { id: "20", owner: "1" }, keyRow: null, unchangedToastColumns: new Set() },
+      ],
+    });
+    assert.equal(ivm.getBaseRow(handle, "public.parents", "PK|D:10"), null);
+    assert.ok(ivm.getBaseRow(handle, "public.parents", "PK|D:20"));
+    assert.deepEqual([...store.getAllRowStates(handle).values()].map(r => r.id), ["3"]);
+  } finally {
+    manager.close();
+    store.close();
+  }
+  const reopened = new SqliteShapeLogStore(file);
+  const next = new LiveQueryManager({
+    store: reopened,
+    snapshotProvider: { async queryTableSnapshot() { throw new Error("unexpected snapshot"); } },
+  });
+  try {
+    await next.ensureRehydrated();
+    assert.equal((await next.getOrCreateShape(def)).instance.handle, handle);
+    next.applyTransaction({
+      xid: 12, lsn: 12n, commitTimestampUs: 12n,
+      changes: [
+        { kind: "delete", relation: parents, keyRow: { id: "10" }, oldRow: null },
+        { kind: "delete", relation: parents, keyRow: { id: "20" }, oldRow: null },
+      ],
+    });
+    assert.ok(next.getByHandle(handle));
+    assert.equal(reopened.getAllRowStates(handle).size, 0);
+  } finally {
+    next.close();
+    reopened.close();
+  }
+});
+
+it("keeps parent rows when a move could need an unchanged TOAST column", async () => {
+  const withNote = { ...parents, columns: [...parents.columns,
+    { name: "note", typeName: "text", typeOid: 25, typeMod: -1, isKey: false }] };
+  const store = new SqliteShapeLogStore(":memory:");
+  const note = "x".repeat(3000);
+  const manager = new LiveQueryManager({
+    store,
+    snapshotProvider: {
+      async getRelationInfo(_schema, table) { return table === "parents" ? withNote : children; },
+      async queryTableSnapshot(snapshot) {
+        if (snapshot.table !== "parents") return provider.queryTableSnapshot(snapshot);
+        assert.equal(snapshot.where, undefined);
+        return { relation: withNote, lsn: 10n, rows: [{ id: "10", owner: "2", note }] };
+      },
+    },
+  });
+  try {
+    const { instance } = await manager.getOrCreateShape({
+      schema: "public", table: "children", replica: "default",
+      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND note IS NOT NULL)",
+    });
+    assert.equal(store.getAllRowStates(instance.handle).size, 0);
+    manager.applyTransaction({
+      xid: 11, lsn: 11n, commitTimestampUs: 11n,
+      changes: [{ kind: "update", relation: withNote, oldRow: { id: "10", owner: "2" },
+        newRow: { id: "10", owner: "1" }, keyRow: null, unchangedToastColumns: new Set(["note"]) }],
+    });
+    assert.equal(store.getAllRowStates(instance.handle).size, 2);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
