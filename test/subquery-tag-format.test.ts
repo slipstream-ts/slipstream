@@ -152,6 +152,24 @@ describe("subquery row tags in the upstream format (#156)", () => {
   });
 });
 
+describe("MoveTagTracker", () => {
+  const active = [true, true];
+  it("keeps a slot value the new tag shares with the removed one", () => {
+    const tracker = new MoveTagTracker();
+    tracker.apply("r", ["p1/o1"], undefined, active);
+    tracker.apply("r", ["p1/o2"], ["p1/o1"], active);
+    assert.deepEqual(tracker.moveOut([{ pos: 0, value: "p1" }]), ["r"]);
+  });
+
+  it("keeps a slot value another tag of the row still has", () => {
+    const tracker = new MoveTagTracker();
+    // (a AND b) OR (a AND c)
+    tracker.apply("r", ["a/b/", "a//c"], undefined, [true, true, true]);
+    tracker.apply("r", undefined, ["a/b/"], undefined);
+    assert.deepEqual(tracker.moveOut([{ pos: 0, value: "a" }]), ["r"]);
+  });
+});
+
 describe("shapes stored with the old tag format", () => {
   const children: RowData[] = [
     { id: "1", parent_id: "1", owner_id: "1", n: "5" },

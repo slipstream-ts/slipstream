@@ -48,6 +48,20 @@ export class MoveTagTracker {
     if (!tags && !removedTags && !activeConditions) return;
     let set = this.rowTags.get(key);
     if (!set) this.rowTags.set(key, (set = new Set()));
+    // Removed tags go first: removing a tag unindexes every slot value it has, and the
+    // new tags may share some of them (the owner of `parent/owner` when only the parent
+    // changed). The TanStack client adds first; the server sends `removed_tags` in their
+    // own message before the new `tags` so that it does not matter there.
+    for (const tag of removedTags ?? []) {
+      if (this.tagLength === undefined) break;
+      if (!set.delete(tag)) continue;
+      // Keep the slot values another tag of the row still has.
+      const kept = [...set].map(parseTag);
+      const slots = parseTag(tag).map((value, pos) =>
+        value !== null && kept.some((other) => other[pos] === value) ? null : value
+      );
+      this.unindexTag(key, slots);
+    }
     for (const tag of tags ?? []) {
       const slots = parseTag(tag);
       if (this.tagLength === undefined) {
@@ -62,11 +76,6 @@ export class MoveTagTracker {
       this.branches = tags.map((tag) =>
         parseTag(tag).flatMap((slot, pos) => (slot === null ? [] : [pos]))
       );
-    }
-    for (const tag of removedTags ?? []) {
-      if (this.tagLength === undefined) break;
-      set.delete(tag);
-      this.unindexTag(key, parseTag(tag));
     }
     if (activeConditions && activeConditions.length > 0) {
       this.active.set(key, [...activeConditions]);

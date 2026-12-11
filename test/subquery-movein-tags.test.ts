@@ -120,7 +120,13 @@ describe("subquery move-in of a row the shape already holds", () => {
       assert.ok(moveIn && isChangeMessage(moveIn));
       assert.equal(moveIn.headers.tags?.length, 1);
       assert.notEqual(moveIn.headers.tags![0], oldTag, "i-1 is now tagged for tenant b");
-      assert.deepEqual(moveIn.headers.removed_tags, [oldTag], "and the message drops its tenant a tag");
+      // The tags it lost come in their own message just before (the TanStack client adds a
+      // message's tags before it removes its removed_tags).
+      const removal = log[log.indexOf(moveIn) - 1];
+      assert.ok(removal && isChangeMessage(removal) && removal.key === moveIn.key);
+      assert.deepEqual(removal.headers.removed_tags, [oldTag], "and the message before drops its tenant a tag");
+      assert.equal(removal.headers.tags, undefined);
+      assert.equal(moveIn.headers.removed_tags, undefined);
       assert.deepEqual(ids(), ["i-1", "i-2"]);
 
       // Tenant b switches off again: i-1 belongs to no active tenant and must go.

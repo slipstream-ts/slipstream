@@ -1068,6 +1068,21 @@ export class ShapeInstance {
           continue;
         }
 
+        if (removedTags && removedTags.length > 0) {
+          const rmPos = opIdx++;
+          entries.push(
+            this.removedTagsEntry({
+              key: newKey,
+              keyValues: this.extractKeyValues(rel, fullNewRow),
+              relation: relTuple,
+              removedTags,
+              txOffset,
+              opOffset: rmPos,
+              extraHeaders: { txids: txIds, lsn: txLsnStr },
+            })
+          );
+        }
+
         const pos = opIdx++;
         const offset = formatOffset(txOffset, pos);
         const effectivePayload =
@@ -1089,9 +1104,6 @@ export class ShapeInstance {
         };
         if (newTags) {
           msg.headers.tags = newTags;
-        }
-        if (removedTags && removedTags.length > 0) {
-          msg.headers.removed_tags = removedTags;
         }
         if (activeConditions) {
           msg.headers.active_conditions = activeConditions;
@@ -1403,6 +1415,24 @@ export class ShapeInstance {
           subqueryValues: this.subqueryValues,
           depHandles: this.subqueryHandles,
         }).tags.filter((t) => !meta.tags.includes(t));
+        if (removedTags.length > 0) {
+          const rmPos = opIdx++;
+          entries.push(
+            this.removedTagsEntry({
+              key,
+              keyValues: this.extractKeyValues(this.relation, fullRow),
+              relation: [this.relation.schema, this.relation.table],
+              removedTags,
+              txOffset,
+              opOffset: rmPos,
+              extraHeaders: {
+                ...(snapshotMark !== undefined ? { snapshot_mark: snapshotMark } : {}),
+                is_move_in: true,
+                lsn: txOffset.toString(10),
+              },
+            })
+          );
+        }
         const pos = opIdx++;
         const offset = formatOffset(txOffset, pos);
         const updMsg: ChangeMessage = {
@@ -1412,7 +1442,6 @@ export class ShapeInstance {
             operation: "update",
             relation: [this.relation.schema, this.relation.table],
             tags: meta.tags,
-            ...(removedTags.length > 0 ? { removed_tags: removedTags } : {}),
             ...(meta.activeConditions
               ? { active_conditions: meta.activeConditions }
               : {}),
@@ -1513,6 +1542,46 @@ export class ShapeInstance {
         await this.notifyProjectionSubscribers(txContext);
       }
     }
+  }
+
+  /**
+   * A key-only `update` that carries only `removed_tags`, sent just before the update with
+   * the row's new `tags`. The TanStack client adds a message's `tags` before it removes its
+   * `removed_tags`, and removing a tag drops the row from the index of every slot value the
+   * tag has: with both in one message, a slot value the old and new tags share (the owner of
+   * `parent/owner` when only the parent changed) is lost, and a later move-out for it does
+   * not find the row. Removing first keeps the shared values indexed.
+   */
+  private removedTagsEntry(options: {
+    key: string;
+    keyValues: RowData;
+    relation: [string, string];
+    removedTags: string[];
+    txOffset: bigint;
+    opOffset: number;
+    extraHeaders: Partial<ChangeMessage["headers"]>;
+  }): StoredLogEntry {
+    const { key, keyValues, relation, removedTags, txOffset, opOffset, extraHeaders } = options;
+    const offset = formatOffset(txOffset, opOffset);
+    return {
+      txOffset,
+      opOffset,
+      offset,
+      key,
+      operation: "update",
+      message: {
+        key,
+        value: keyValues,
+        headers: {
+          operation: "update",
+          relation,
+          ...extraHeaders,
+          op_position: opOffset,
+          removed_tags: removedTags,
+        },
+        offset,
+      },
+    };
   }
 
   private attachSubqueryInsertHeaders(msg: ChangeMessage, fullRow: RowData): void {
