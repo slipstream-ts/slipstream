@@ -304,6 +304,12 @@ describe("idle position on a real Postgres", { skip: !pgAvailable }, () => {
     return parseLsn(row.cur) - parseLsn(row.conf ?? "0/0");
   }
 
+  async function currentWal(): Promise<bigint> {
+    const rows = (await admin.query(`SELECT pg_current_wal_lsn()::text AS cur`))[0]!
+      .rows as Array<{ cur: string }>;
+    return parseLsn(rows[0]!.cur);
+  }
+
   async function confirmedFlush(): Promise<bigint> {
     const rows = (
       await admin.query(
@@ -345,13 +351,16 @@ describe("idle position on a real Postgres", { skip: !pgAvailable }, () => {
           if (res.headers.get("electric-up-to-date") !== null) break;
         }
 
-        // About 40 MB of WAL on a table nobody syncs.
+        // About 40 MB of WAL on a table nobody syncs. Measured from Postgres' own
+        // position, not the slot's lag: the server may confirm part of it while the
+        // writes are still going on.
+        const walBefore = await currentWal();
         for (let i = 0; i < 20; i++) {
           await admin.query(
             `INSERT INTO ${other} (pad) SELECT repeat('x', 900) FROM generate_series(1, 10000)`
           );
         }
-        const written = await slotLagBytes();
+        const written = (await currentWal()) - walBefore;
         assert.ok(written > 20n * 1024n * 1024n, `only ${written} bytes of WAL written`);
 
         // The status update asks for a keepalive every 10 s, so this settles within one.
