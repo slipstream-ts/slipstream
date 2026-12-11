@@ -1378,25 +1378,30 @@ export class LiveQueryInstance {
         let rowKey = rawRowKey;
         let rowVal = rawRowVal;
         if (this.shapeConfig && primaryRel) {
-          const tentativeWire = formatRowForElectricWire(
+          const tentativeFullWire = formatRowForElectricWire(
             rawRowVal,
             primaryRel,
-            this.shapeConfig.projectedColumns,
+            undefined,
             null,
             true
           );
-          const lookupKey = computeElectricShapeRowKey(primaryRel, tentativeWire);
+          const lookupKey = computeElectricShapeRowKey(primaryRel, tentativeFullWire);
           const rawOverride = this.lookupPrimaryRawWireRow(primaryRel, lookupKey);
-          rowVal = rawOverride
+          const fullWire = rawOverride
             ? formatRowForElectricWire(
                 rawRowVal,
                 primaryRel,
-                this.shapeConfig.projectedColumns,
+                undefined,
                 rawOverride,
                 true
               )
-            : tentativeWire;
-          rowKey = computeElectricShapeRowKey(primaryRel, rowVal);
+            : tentativeFullWire;
+          rowKey = computeElectricShapeRowKey(primaryRel, fullWire);
+          rowVal = projectWireRow(
+            fullWire,
+            primaryRel,
+            this.shapeConfig.projectedColumns
+          );
         }
         const rank = this.circuit.hasOrderBy
           ? this.currentOutputRanks.get(rawRowKey)
@@ -2949,28 +2954,33 @@ export class LiveQueryInstance {
 
       if (this.shapeConfig && primaryRel) {
         if (this.executionMode === "dbsp") {
-          const tentativeWire = formatRowForElectricWire(
+          const tentativeFullWire = formatRowForElectricWire(
             op.value,
             primaryRel,
-            this.shapeConfig.projectedColumns,
+            undefined,
             null,
             true
           );
-          const lookupKey = computeElectricShapeRowKey(primaryRel, tentativeWire);
+          const lookupKey = computeElectricShapeRowKey(primaryRel, tentativeFullWire);
           const rawOverride =
             op.operation === "delete"
               ? this.store.getRowState(this.handle, lookupKey)
               : this.lookupPrimaryRawWireRow(primaryRel, lookupKey);
-          wireValue = rawOverride
+          const fullWire = rawOverride
             ? formatRowForElectricWire(
                 op.value,
                 primaryRel,
-                this.shapeConfig.projectedColumns,
+                undefined,
                 rawOverride,
                 true
               )
-            : tentativeWire;
-          wireKey = computeElectricShapeRowKey(primaryRel, wireValue);
+            : tentativeFullWire;
+          wireKey = computeElectricShapeRowKey(primaryRel, fullWire);
+          wireValue = projectWireRow(
+            fullWire,
+            primaryRel,
+            this.shapeConfig.projectedColumns
+          );
           storedRowValue = wireValue;
           if (op.oldValue) {
             const prevStored = this.store.getRowState(this.handle, wireKey);

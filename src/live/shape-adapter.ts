@@ -125,12 +125,8 @@ export function compileShapeDefinitionToSql(def: ShapeDefinition): {
   sql: string;
   params: unknown[];
 } {
-  const selectList =
-    def.columns && def.columns.length > 0
-      ? def.columns.map(quotePgIdent).join(", ")
-      : "*";
   const fromTarget = `${quotePgIdent(def.schema)}.${quotePgIdent(def.table)}`;
-  let sql = `SELECT ${selectList} FROM ${fromTarget}`;
+  let sql = `SELECT * FROM ${fromTarget}`;
   let params: unknown[] = [];
   if (def.where) {
     sql += ` WHERE ${def.where}`;

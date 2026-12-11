@@ -4318,6 +4318,33 @@ export class LiveQueryManager {
               whereFilter = cw;
             }
           }
+          if (whereFilter && meta.definition.whereConstants) {
+            const primaryRel =
+              meta.relation ??
+              this.knownRelationsByName.get(
+                `${meta.definition.schema}.${meta.definition.table}`
+              ) ??
+              (this.snapshotProvider.getRelationInfo
+                ? await this.snapshotProvider.getRelationInfo(
+                    meta.definition.schema,
+                    meta.definition.table
+                  )
+                : null);
+            if (primaryRel) {
+              this.recordKnownRelation(primaryRel);
+              const restored = restoreWhereConstants(
+                whereFilter,
+                primaryRel,
+                meta.definition.whereConstants
+              );
+              if (restored.unresolved > 0) {
+                this.ivmStore.deleteQueryAll(handle);
+                this.store.deleteShape(handle);
+                continue;
+              }
+              whereFilter = restored.filter;
+            }
+          }
           shapeConfig = {
             schema: meta.definition.schema,
             table: meta.definition.table,
