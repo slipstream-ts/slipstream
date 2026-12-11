@@ -2365,6 +2365,15 @@ async function ensureSlotCanResume(
     return { startLsn: start, verifier: null, reset: null };
   }
 
+  // Nothing stored to drop: the slot only moved on while this instance was away (for
+  // example another instance of the same deployment used it). Follow it, and don't
+  // log a reset that dropped nothing.
+  if (check.kind === "gap" && !hasShapes) {
+    rewindStoredLsn(opts.store, check.confirmedFlushLsn);
+    rememberIdentity();
+    return { startLsn: check.confirmedFlushLsn, verifier: null, reset: null };
+  }
+
   const consistentPoint =
     check.kind === "gap"
       ? check.confirmedFlushLsn
