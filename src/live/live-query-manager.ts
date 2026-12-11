@@ -50,6 +50,7 @@ import type {
 } from "../pg/publication-manager.ts";
 import type { SharedSqliteDatabase } from "../storage/sqlite.ts";
 import type {
+  AppliedCommit,
   CompactionOptions,
   CompactionStats,
   ShapeLogStore,
@@ -2113,7 +2114,16 @@ export class LiveQueryManager {
       }
 
       if (tx.lsn > 0n) {
-        this.store.setLastAppliedLsn(tx.lsn);
+        const commit: AppliedCommit | undefined =
+          tx.commitRecordLsn !== undefined && tx.commitRecordLsn > 0n
+            ? {
+                lsn: tx.lsn,
+                commitRecordLsn: tx.commitRecordLsn,
+                xid: tx.xid,
+                commitTimestampUs: tx.commitTimestampUs,
+              }
+            : undefined;
+        this.store.setLastAppliedLsn(tx.lsn, commit);
       }
     };
 
