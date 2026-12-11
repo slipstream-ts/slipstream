@@ -2,16 +2,18 @@
 
 Run [SSE capacity](../.github/workflows/capacity.yml) from GitHub Actions or use
 `gh workflow run capacity.yml --ref main` after merge. It runs Mondays at 06:23 UTC.
+Use the **explore** checkbox or add `-f explore=true` to extend both ramps until a check fails or the final step passes. This can exhaust the test container.
 Each Jog Max job starts a fresh Docker Compose project. The production Node image uses
 SQLite on a Docker volume, one CPU, no extra swap, and either 512 or 256 MiB.
 [The overlay](../bench/docker-compose.capacity.yml) uses [small-machine tuning](deploy-tuning.md)
 with 256 or 160 MiB of V8 old space respectively. Postgres 17 and the Node load generator
 share the runner outside those limits. This measures local HTTP without auth, TLS or a CDN.
 
-| Ramp | Steps | Held constant |
-| --- | --- | --- |
-| SSE subscriptions | 100, 250, 500, 1,000, 2,500, 5,000 | 50 target tx/s |
-| Target tx/s | 50, 100, 200, 400, 800, 1,600, 2,400, 3,200 | 200 SSE subscriptions |
+| Ramp | Weekly steps | Extra exploration steps | Held constant |
+| --- | --- | --- | --- |
+| SSE subscriptions (512 MiB) | 100, 250, 500, 1,000, 2,500 | 5,000 | 50 target tx/s |
+| SSE subscriptions (256 MiB) | 100, 250, 500 | 1,000, 2,500, 5,000 | 50 target tx/s |
+| Target tx/s | 50, 100, 200, 400, 800, 1,600 | 2,400, 3,200 | 200 SSE subscriptions |
 
 Each step seeds a new 10,000-row table on the same server and assigns subscriptions
 round-robin to 100 tenant equality filters. After initial sync, open-loop writers run
@@ -33,7 +35,7 @@ A passing step requires all of the following.
   second-half slope at most 1 MiB/min. Inspect the timeline for sustained growth
   before citing a result. Sampling cannot detect every brief disconnect.
 
-The first failed step stops that ramp. A job fails if no step passes, a step crashes,
+The first failed step stops that ramp and fails the weekly check. In exploration mode a later SLO miss is an expected result. Either mode fails if no step passes, a step crashes,
 or Docker reports incorrect limits, a stopped server, OOM or restart. Download the
 per-job artifact for the resolved stack, limits, server version, state, summary,
 `capacity.json` (decision and thresholds) and `step-*.json` (raw load reports).
@@ -42,7 +44,7 @@ describes the runner. Remote RSS is unavailable.
 
 ## Landing page review
 
-Use successful jobs from repeated runs on the same revision and configuration.
+Use successful jobs from repeated runs with the same server revision and configuration.
 Check the first failing step for runner saturation and the passing timelines for
 backlog. Choose a step reproduced across runs. Keep each axis separate and cite
 the actual tx/s, p99 and subscription count from the same step. A highest passing

@@ -7,7 +7,7 @@ import {
   runOpenLoop,
   slopePerMin,
 } from "../bench/eval-lib.ts";
-import { evidenceFailures } from "../bench/capacity.ts";
+import { capacitySteps, evidenceFailures } from "../bench/capacity.ts";
 import type { LoadReport } from "../bench/load.ts";
 import { runCdnCollapseEval } from "../bench/edge-evals.ts";
 import { startElectricServer } from "../src/http/server.ts";
@@ -90,6 +90,17 @@ describe("Performance Edge Eval Library (eval-lib & edge-evals)", () => {
     assert.ok(failures.some((f) => f.includes("WAL lag peak")));
     assert.ok(failures.some((f) => f.includes("WAL lag growing")));
     assert.ok(failures.some((f) => f.includes("peak RSS")));
+  });
+
+  it("keeps each weekly ramp as the prefix of the corresponding manual probe", () => {
+    for (const memory of [256, 512] as const) {
+      for (const axis of ["clients", "write"] as const) {
+        const weekly = capacitySteps(axis, memory, false);
+        const probe = capacitySteps(axis, memory, true);
+        assert.ok(probe.length > weekly.length);
+        assert.deepEqual(probe.slice(0, weekly.length), weekly);
+      }
+    }
   });
 
   it("requires sampled SSE connections, active WAL coverage and clean transport for capacity", () => {
