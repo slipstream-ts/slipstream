@@ -64,6 +64,7 @@ import {
 import {
   buildTupleSortComparator,
   canonicalValueKey,
+  shallowEqualRows,
   containsAnyNull,
   EMPTY_ARRAY_SUBLINK,
   EMPTY_EXISTS_SUBLINK,
@@ -790,16 +791,6 @@ export function compileLiveSqlCircuit(options: {
           : normalizeOutputJsonValue(v, colIsScalarJson[i]!, forWire);
     }
     return obj;
-  }
-
-  function shallowEqualRows(a: RowData, b: RowData): boolean {
-    const aKeys = Object.keys(a);
-    const bKeys = Object.keys(b);
-    if (aKeys.length !== bKeys.length) return false;
-    for (const k of aKeys) {
-      if (canonicalValueKey(a[k]) !== canonicalValueKey(b[k])) return false;
-    }
-    return true;
   }
 
   function getSortedEntries(): Array<{
