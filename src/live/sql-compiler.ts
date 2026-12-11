@@ -2961,15 +2961,15 @@ function combineStreamsWithJoin(
   let usingCols = usingColsInput;
   if (isNatural) {
     const leftVisible = left.layout.expandStar();
+    // Names are compared as Postgres does, exactly: `"Id"` and `id` differ (#118).
     const rightVisibleNames = new Set(
-      right.layout.expandStar().map((c) => c.name.toLowerCase())
+      right.layout.expandStar().map((c) => c.name)
     );
     const common: string[] = [];
     const seen = new Set<string>();
     for (const lc of leftVisible) {
-      const lower = lc.name.toLowerCase();
-      if (rightVisibleNames.has(lower) && !seen.has(lower)) {
-        seen.add(lower);
+      if (rightVisibleNames.has(lc.name) && !seen.has(lc.name)) {
+        seen.add(lc.name);
         common.push(lc.name);
       }
     }
@@ -3013,7 +3013,10 @@ function combineStreamsWithJoin(
   }
 
   const usingCount = usingResolved.length;
-  const usingNamesLower = new Set(usingResolved.map((u) => u.name.toLowerCase()));
+  // Each USING column hides the left and right columns it merged, which are the ones
+  // `resolve` picked (an exact name match first, so `"Id"` stays visible next to `id`).
+  const usingHiddenLeft = new Set(usingResolved.map((u) => u.leftIdx));
+  const usingHiddenRight = new Set(usingResolved.map((u) => u.rightIdx));
   const mergedUsingMap = new Map<string, number>();
 
   const mergedSlots: ColumnSlot[] = [];
@@ -3023,7 +3026,7 @@ function combineStreamsWithJoin(
       name: usingResolved[u]!.name,
       index: u,
     });
-    mergedUsingMap.set(usingResolved[u]!.name.toLowerCase(), u);
+    mergedUsingMap.set(usingResolved[u]!.name, u);
   }
 
   // Add left non-internal slots at `usingCount .. usingCount + leftFullWidth` (only non-internal first, then internal corr slots at end)
@@ -3035,8 +3038,8 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + i,
       typeName: s.typeName,
-      hiddenFromStar:
-        s.hiddenFromStar || usingNamesLower.has(s.name.toLowerCase()),
+      hiddenFromStar: s.hiddenFromStar || usingHiddenLeft.has(s.index),
+      usingMerged: s.usingMerged || usingHiddenLeft.has(s.index),
     });
   }
 
@@ -3047,8 +3050,8 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + leftVisibleCount + i,
       typeName: s.typeName,
-      hiddenFromStar:
-        s.hiddenFromStar || usingNamesLower.has(s.name.toLowerCase()),
+      hiddenFromStar: s.hiddenFromStar || usingHiddenRight.has(s.index),
+      usingMerged: s.usingMerged || usingHiddenRight.has(s.index),
     });
   }
 

@@ -593,6 +593,9 @@ export function createElectricCoreHandler(
             if (err instanceof ShapeValidationError) {
               return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
             }
+            if (isComeBackLaterError(err)) {
+              return retryableUnavailablePlan(err.message, sendCacheHeaders);
+            }
           }
           return mustRefetchPlan(replacementHandle, sendCacheHeaders);
         }
@@ -628,6 +631,11 @@ export function createElectricCoreHandler(
           if (err instanceof DbConfigurationError) {
             return jsonErrorPlan(err.message, 400, sendCacheHeaders);
           }
+          // Too many new shapes at once (#163), or another "come back later": 503 with
+          // Retry-After, which clients retry, never a 400, which they give up on.
+          if (isComeBackLaterError(err)) {
+            return retryableUnavailablePlan(err.message, sendCacheHeaders);
+          }
           const message =
             err instanceof Error ? err.message : "Failed to initialize shape";
           // Only a missing table: Postgres words a missing column, type or function the same
@@ -656,10 +664,7 @@ export function createElectricCoreHandler(
         if (isTransientDatabaseError(err)) {
           return transientDatabaseErrorPlan(sendCacheHeaders);
         }
-        if (
-          err instanceof Error &&
-          (err as { statusCode?: number }).statusCode === 503
-        ) {
+        if (isComeBackLaterError(err)) {
           return retryableUnavailablePlan(err.message, sendCacheHeaders);
         }
         return jsonErrorPlan(
@@ -803,6 +808,9 @@ export function createElectricCoreHandler(
         if (err instanceof ShapeValidationError) {
           return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
         }
+        if (isComeBackLaterError(err)) {
+          return retryableUnavailablePlan(err.message, sendCacheHeaders);
+        }
       }
       return mustRefetchPlan(replacementHandle, sendCacheHeaders);
     }
@@ -847,6 +855,16 @@ export function createElectricHttpHandler(
     });
     return syncPlanToWebResponse(plan);
   };
+}
+
+/**
+ * An error that means "come back later" (`statusCode` 503), such as too many new shapes being
+ * built at once (#163). Answered with 503 and Retry-After, which clients retry.
+ */
+function isComeBackLaterError(err: unknown): err is Error {
+  return (
+    err instanceof Error && (err as { statusCode?: number }).statusCode === 503
+  );
 }
 
 function hasExcludedEffectiveKeyColumn(
