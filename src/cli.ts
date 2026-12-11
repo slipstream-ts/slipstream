@@ -13,14 +13,8 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-  discoverAuthFilePath,
-  loadElectricAuthFile,
-} from "./http/auth.ts";
-import {
-  startElectricServer,
-  type ElectricTlsConfig,
-} from "./http/server.ts";
+import { ensureLiftoffOnly } from "./liftoff.ts";
+import type { ElectricTlsConfig } from "./http/server.ts";
 
 function isWritableDir(dir: string): boolean {
   try {
@@ -131,6 +125,13 @@ async function main(): Promise<void> {
   } catch {
     // No .env file present
   }
+
+  // Re-executes this process with `--liftoff-only` unless it already has it (issue #71).
+  ensureLiftoffOnly();
+
+  // Loaded only after the re-exec above, so that the server's module graph loads once.
+  const { discoverAuthFilePath, loadElectricAuthFile } = await import("./http/auth.ts");
+  const { startElectricServer } = await import("./http/server.ts");
 
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
