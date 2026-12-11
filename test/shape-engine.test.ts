@@ -298,3 +298,37 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
     assert.equal(delta.entries[1]!.value.id, "99");
   });
 });
+
+it("loads one before-image across edits, a delete and key reuse in one commit", async () => {
+  const original = { id: "1", project_id: "p", title: "original", secret_notes: "x" };
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new ShapeManager({ store, snapshotProvider: makeSnapshotProvider([original]).provider });
+  try {
+    const shape = await manager.getOrCreateShape({ schema: "public", table: "tasks", replica: "full" });
+    const offset = shape.currentOffset;
+    const read = store.getRowState.bind(store);
+    let reads = 0;
+    store.getRowState = (handle, key) => {
+      reads++;
+      return read(handle, key);
+    };
+    const edited = { ...original, title: "edited" };
+    const final = { ...original, title: "replacement" };
+    manager.applyTransaction({
+      xid: 110, lsn: 110n, commitTimestampUs: 110n,
+      changes: [
+        { kind: "update", relation: tasksRel, oldRow: original, keyRow: null, newRow: edited, unchangedToastColumns: new Set() },
+        { kind: "delete", relation: tasksRel, oldRow: edited, keyRow: null },
+        { kind: "insert", relation: tasksRel, newRow: final },
+      ],
+    });
+    assert.equal(reads, 1);
+    const { entries } = shape.readAfter(offset, 10)!;
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0]!.old_value, { title: "original" });
+    assert.deepEqual(entries[0]!.value, final);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
