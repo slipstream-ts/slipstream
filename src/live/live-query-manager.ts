@@ -2359,6 +2359,70 @@ export class LiveQueryManager {
   }
 
   /**
+   * The relations the live queries being served were built on, for `SchemaWatcher` to
+   * compare with the catalog now. Queries still taking their snapshot are left out.
+   */
+  public relationsInUse(): RelationInfo[] {
+    const out: RelationInfo[] = [];
+    for (const inst of this.byHandle.values()) {
+      if (inst.isInvalidated() || !inst.isInitialized()) continue;
+      for (const rel of inst.getTableRelations()) out.push(rel);
+    }
+    return out;
+  }
+
+  /**
+   * Partitions that joined a partitioned table empty since the live queries on it were
+   * built (`SchemaWatcher`): nothing was missed, so they become part of the relation those
+   * queries were built on, in memory and in the store, and a restart does not take their
+   * replicated rows for rows that were never replicated.
+   */
+  public adoptEmptyPartitions(
+    relation: RelationInfo,
+    added: Array<{ oid: number; schema: string; table: string }>
+  ): void {
+    const users = [...this.byHandle.values()].filter(
+      (inst) => !inst.isInvalidated() && inst.getTableRelations().includes(relation)
+    );
+    if (users.length === 0) return;
+    const children = [...(relation.children ?? [])];
+    for (const p of added) {
+      if (!children.some((c) => c.oid === p.oid)) {
+        children.push({ oid: p.oid, schema: p.schema, table: p.table });
+      }
+    }
+    // The object every fence on it holds (and maybe shapes too), so it is changed in place.
+    relation.children = children;
+    for (const inst of users) {
+      try {
+        inst.saveAdoptedPartitions(relation);
+      } catch {
+        // Not saved: the next start may drop this query (409) for nothing, never keep bad rows.
+      }
+    }
+  }
+
+  /**
+   * Invalidates the live queries built on one of `relations` (the objects `relationsInUse`
+   * gave out, compared by identity) because the table no longer looks like that
+   * (`SchemaWatcher`). Queries on the same table built after the change hold another
+   * relation, already in its new form, and are kept.
+   */
+  public invalidateQueriesBuiltOn(relations: Iterable<RelationInfo>): void {
+    const stale = new Set(relations);
+    if (stale.size === 0) return;
+    for (const inst of [...this.byHandle.values()]) {
+      if (inst.isInvalidated()) continue;
+      const rel = inst.getTableRelations().find((r) => stale.has(r));
+      if (!rel) continue;
+      this.isolateQueryError(
+        inst,
+        new Error(`Schema changed on referenced table "${rel.schema}.${rel.table}"`)
+      );
+    }
+  }
+
+  /**
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {

@@ -974,6 +974,14 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return meta;
   }
 
+  setShapeRelation(handle: string, relation: RelationInfo): void {
+    this.db
+      .prepare(`UPDATE shapes SET relation_json = ? WHERE handle = ?`)
+      .run(JSON.stringify(relation), handle);
+    const cached = this.metaCache.get(handle);
+    if (cached) this.metaCache.set(handle, { ...cached, relation });
+  }
+
   listHandles(): string[] {
     const rows = this.stmts.listHandles.all() as Array<{ handle: string }>;
     return rows.map((r) => String(r.handle));

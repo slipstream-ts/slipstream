@@ -487,6 +487,34 @@ export class LiveQueryInstance {
     return this.invalidated;
   }
 
+  /** The relation each base table was read with when its snapshot was taken. */
+  public getTableRelations(): RelationInfo[] {
+    return Array.from(this.tableFences.values(), (fence) => fence.relation);
+  }
+
+  /**
+   * `relation` (one of this query's fences, changed in place) now lists partitions that
+   * joined it empty (`SchemaWatcher`): save the fences again, at the position already
+   * saved, so a restart compares the table with them included. Returns whether this query
+   * reads `relation`.
+   */
+  public saveAdoptedPartitions(relation: RelationInfo): boolean {
+    const keys = new Set<string>();
+    for (const fence of this.tableFences.values()) {
+      if (fence.relation === relation) keys.add(fence.tableKey);
+    }
+    if (keys.size === 0) return false;
+    // Nothing saved yet: the first save writes the fences, partitions included.
+    const saved = this.ivmStore.getQueryState(this.handle);
+    if (saved) {
+      this.ivmStore.saveQueryState({
+        ...saved,
+        fences: saved.fences.map((f) => (keys.has(f.tableKey) ? { ...f, relation } : f)),
+      });
+    }
+    return true;
+  }
+
   public isHibernated(): boolean {
     return this.hibernated;
   }
