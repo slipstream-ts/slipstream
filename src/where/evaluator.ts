@@ -215,57 +215,6 @@ function inSubqueryNodes(ast: InSubqueryAst): WhereAst[] {
 }
 
 /**
- * The key a row's move tag is made from for `expr IN (SELECT ...)`. A row is in the shape when
- * its value equals a dependency value in the type Postgres compares them in (numeric 1.5
- * equals 1.50, a real is widened next to a float8), so the tag has to be made from that
- * common form too: the move-out for the dependency value must find the row's tag
- * (see `subqueryMoveOutKeys`). Null when a value is NULL (no tag); undefined when the two
- * sides are compared by their raw text, where the tag is made from the row's own text.
- */
-export function subqueryRowTagKey(
-  ast: InSubqueryAst,
-  row: RowData,
-  params: Record<string, unknown> | undefined,
-  relation: RelationInfo | undefined
-): string | null | undefined {
-  const colMap = relation ? buildColumnMap(relation) : undefined;
-  const nodes = inSubqueryNodes(ast);
-  const { exprTypes, plans } = subqueryTypedPlans(nodes, colMap, ast.subquery);
-  if (!plansNormalize(plans)) return undefined;
-  const vals = nodes.map((node) => evalExpr(node, row, params, colMap));
-  if (vals.some((v) => v === null || v === undefined)) return null;
-  return typedSubqueryRowKey(vals, exprTypes, plans);
-}
-
-/**
- * The keys to send move-out patterns for when the dependency values `removed` (raw keys) are
- * gone and `remaining` is what the dependency holds now. With typed matching a key is the
- * common form of `subqueryRowTagKey`, and it is only moved out when no remaining dependency
- * value has the same form: with 1.5 and 1.50 in the dependency, removing 1.50 moves nothing
- * out. The raw key is kept as well when it differs, for rows tagged before tags had this
- * form.
- */
-export function subqueryMoveOutKeys(
-  ast: InSubqueryAst,
-  relation: RelationInfo | undefined,
-  removed: Iterable<string>,
-  remaining: ReadonlySet<string> | undefined
-): string[] {
-  const colMap = relation ? buildColumnMap(relation) : undefined;
-  const { plans } = subqueryTypedPlans(inSubqueryNodes(ast), colMap, ast.subquery);
-  if (!plansNormalize(plans)) return [...removed];
-  const remainingKeys = remaining && remaining.size > 0 ? normalizedKeySet(remaining, plans) : undefined;
-  const out = new Set<string>();
-  for (const raw of removed) {
-    const key = normalizeDependencyKey(raw, plans);
-    if (remainingKeys?.has(key)) continue;
-    out.add(key);
-    out.add(raw);
-  }
-  return [...out];
-}
-
-/**
  * Membership with the dependency column types known: both sides are brought to the type
  * Postgres compares them in. A real 1e-05 is not the float8 1e-05 although both print the
  * same, and numeric 1.5 is 1.50. A cast on the SELECT target is applied to the dependency
@@ -2134,14 +2083,22 @@ function sqlCompare(a: unknown, b: unknown, sqlArrays = true): number {
   return compareCodePoints(String(a), String(b));
 }
 
-/** Strips the code points of `chars` from both ends of `s`, as btrim(s, chars) does. */
-function trimChars(s: string, chars: string): string {
+/** Strips the code points of `chars` from left, right, or both ends of `s`. */
+export function trimChars(
+  s: string,
+  chars: string,
+  side: "both" | "left" | "right" = "both"
+): string {
   const set = new Set(chars);
   const points = Array.from(s);
   let start = 0;
   let end = points.length;
-  while (start < end && set.has(points[start]!)) start++;
-  while (end > start && set.has(points[end - 1]!)) end--;
+  if (side !== "right") {
+    while (start < end && set.has(points[start]!)) start++;
+  }
+  if (side !== "left") {
+    while (end > start && set.has(points[end - 1]!)) end--;
+  }
   return start === 0 && end === points.length ? s : points.slice(start, end).join("");
 }
 
@@ -2149,11 +2106,18 @@ function trimChars(s: string, chars: string): string {
  * Strips leading and trailing spaces (U+0020 only) in linear time. A regex such as
  * `/ +$/` retries every run of inner spaces and goes quadratic on long ones.
  */
-function trimSpaces(s: string): string {
+export function trimSpaces(
+  s: string,
+  side: "both" | "left" | "right" = "both"
+): string {
   let start = 0;
   let end = s.length;
-  while (start < end && s.charCodeAt(start) === 32) start++;
-  while (end > start && s.charCodeAt(end - 1) === 32) end--;
+  if (side !== "right") {
+    while (start < end && s.charCodeAt(start) === 32) start++;
+  }
+  if (side !== "left") {
+    while (end > start && s.charCodeAt(end - 1) === 32) end--;
+  }
   return start === 0 && end === s.length ? s : s.slice(start, end);
 }
 
@@ -2411,7 +2375,7 @@ function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatche
   return matcher;
 }
 
-function codePointLength(s: string): number {
+export function codePointLength(s: string): number {
   let n = 0;
   for (const _ of s) n++;
   return n;
