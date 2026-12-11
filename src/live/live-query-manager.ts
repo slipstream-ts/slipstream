@@ -1035,6 +1035,11 @@ export class LiveQueryManager {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
   private readonly ownsIvmStore: boolean;
+  /**
+   * Whether the operator state rolls back with the shape log's store transaction. Only
+   * then can a WAL commit that failed to store keep the queries it reached (#130).
+   */
+  private readonly ivmRollsBackWithStore: boolean;
   private readonly deferPublicationRestore: boolean;
   private readonly rehydrateMode: "persisted" | "resnapshot";
   private readonly snapshotBatchSize: number;
@@ -1158,6 +1163,13 @@ export class LiveQueryManager {
         this.ownsIvmStore = true;
       }
     }
+    this.ivmRollsBackWithStore = this.ivmStore.sharesTransactionsWith(
+      (
+        options.store as unknown as {
+          getSharedSqliteHandle?: () => SharedSqliteDatabase;
+        }
+      ).getSharedSqliteHandle?.()
+    );
     this.rehydrateMode =
       options.rehydrateMode ??
       (this.ivmStore.isPersistentDisk() ? "persisted" : "resnapshot");
@@ -1560,8 +1572,19 @@ export class LiveQueryManager {
         const stats = inst.compact(options);
         totalRemoved += stats.removedEntries;
       } catch (err) {
-        // No room to compact: leave every query as it is and try again next time.
-        if (isStorageWriteError(err)) return totalRemoved;
+        if (isStorageWriteError(err)) {
+          // No room to compact. A plain compaction is one store transaction, so the
+          // query is as it was. A purge then rewrites the query's log in several
+          // commits, and one may have failed part way: rebuild that query.
+          if (options?.purgeTombstones) {
+            this.isolateQueryError(
+              inst,
+              err instanceof Error ? err : new Error(String(err))
+            );
+          }
+          // Stop here and try the rest again next time.
+          return totalRemoved;
+        }
         this.isolateQueryError(
           inst,
           err instanceof Error ? err : new Error(String(err))
@@ -1942,6 +1965,8 @@ export class LiveQueryManager {
       error: Error | null;
     }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
+    /** Shared joins this commit wrote to, to rebuild if their state cannot roll back. */
+    const sharedEntriesWritten = new Set<SharedRightJoinEntry>();
 
     const truncatedInstances: LiveQueryInstance[] = [];
     const runBody = () => {
@@ -2136,6 +2161,9 @@ export class LiveQueryManager {
         }
       }
       {
+        for (const entry of activeSharedEntriesForTx) {
+          sharedEntriesWritten.add(entry);
+        }
         for (const [sharedHandle, deltaB] of externalSharedDeltas) {
           this.ivmStore.commitSharedDeltaMap(sharedHandle, deltaB);
         }
@@ -2199,6 +2227,26 @@ export class LiveQueryManager {
       // The store failing to write (volume full, I/O error) is not the queries' fault,
       // and SQLite rolled back the whole transaction. Fail the WAL commit instead:
       // nothing of it is stored, the LSN is not acknowledged, and Postgres resends it (#130).
+      if (isStorageWriteError(err) && !this.ivmRollsBackWithStore) {
+        // The operator state is in its own database, which committed on its own: the
+        // queries this commit reached would count it again when it is resent. Rebuild
+        // them, and the shared joins it wrote to, from a fresh snapshot instead.
+        const error = err instanceof Error ? err : new Error(String(err));
+        const toDrop = new Set<LiveQueryInstance>(affected);
+        for (const entry of sharedEntriesWritten) {
+          for (const qh of entry.refHandles) {
+            const sub = this.byHandle.get(qh);
+            if (sub) toDrop.add(sub);
+          }
+        }
+        for (const inst of toDrop) {
+          if (!inst.isInvalidated()) this.isolateQueryError(inst, error);
+        }
+        for (const state of affectedInFlightPhase2) {
+          if (state.error === null) state.error = error;
+        }
+        throw err;
+      }
       if (isStorageWriteError(err)) {
         // SQLite put back the rows and operator state; put back what it does not hold.
         for (const [inst, point] of appliedInstances) {

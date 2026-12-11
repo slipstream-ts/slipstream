@@ -511,6 +511,96 @@ describe("a commit that could not be stored is sent again", () => {
     }
   });
 
+  it("with the operator state in its own SQLite file, a query is rebuilt instead of counting the commit twice", async () => {
+    const rows: RowData[] = [{ id: 1, score: 10 }];
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-ivmfile-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    const server = await startElectricServer({
+      listenHttp: false,
+      store,
+      ivmSqlitePath: join(dir, "ivm.db"),
+      snapshotProvider: {
+        getRelationInfo: async () => itemsRel,
+        queryTableSnapshot: async () => ({ relation: itemsRel, lsn: 10n, rows: rows.map((r) => ({ ...r })) }),
+      },
+    });
+    try {
+      const url = `http://localhost/v1/query?sql=${encodeURIComponent("SELECT COUNT(*) AS n FROM items")}`;
+      await readQuery(server, url);
+      rows.push({ id: 2, score: 20 });
+      // That file commits on its own, so a rollback of the log cannot take the commit back out of it.
+      await failThenResend(server, store, insertItem(20n, 2, 20));
+      const counts = [...(await readQuery(server, url)).rows.values()].map((r) => Number(r.value.n));
+      assert.deepEqual(counts, [2]);
+    } finally {
+      await server.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a compaction that runs out of room while rewriting a query's log rebuilds that query", async () => {
+    const rows: RowData[] = [{ id: 1, score: 10 }, { id: 2, score: 20 }, { id: 3, score: 30 }];
+    const dir = mkdtempSync(join(tmpdir(), "storage-full-compact-"));
+    const store = new SqliteShapeLogStore(join(dir, "shapes.db"));
+    const server = await startElectricServer({
+      listenHttp: false,
+      store,
+      snapshotProvider: {
+        getRelationInfo: async () => itemsRel,
+        queryTableSnapshot: async () => ({ relation: itemsRel, lsn: 10n, rows: rows.map((r) => ({ ...r })) }),
+      },
+    });
+    try {
+      const url = `http://localhost/v1/query?sql=${encodeURIComponent("SELECT id, score FROM items")}`;
+      const { handle } = await readQuery(server, url);
+      let lsn = 20n;
+      for (let i = 1; i <= 20; i++, lsn += 10n) {
+        rows[0] = { id: 1, score: 10 + i };
+        await server.liveQueryManager.applyTransaction({
+          xid: Number(lsn),
+          lsn,
+          commitTimestampUs: lsn,
+          changes: [{ kind: "update", relation: itemsRel, newRow: { ...rows[0] }, oldRow: null, keyRow: null, unchangedToastColumns: new Set() }],
+        });
+      }
+      await server.liveQueryManager.applyTransaction({
+        xid: Number(lsn),
+        lsn,
+        commitTimestampUs: lsn,
+        changes: [{ kind: "delete", relation: itemsRel, oldRow: { id: 2, score: 20 }, keyRow: null }],
+      });
+      rows.splice(1, 1);
+
+      // The log is rewritten in several commits; the volume fills up part way through.
+      const realAppend = store.appendBatch.bind(store);
+      let rewrote = false;
+      store.appendBatch = (...args: Parameters<typeof store.appendBatch>) => {
+        // The staged copy is written; the query's own log is not.
+        if (args[0] !== handle) return realAppend(...args);
+        rewrote = true;
+        throw sqliteError(13, "database or disk is full");
+      };
+      try {
+        server.liveQueryManager.compactAll({ purgeTombstones: true, keepTailCount: 2 });
+      } finally {
+        store.appendBatch = realAppend;
+      }
+      assert.ok(rewrote, "the compaction never rewrote the log");
+      const inst = server.liveQueryManager.getByHandle(handle!);
+      if (inst && !inst.isInvalidated()) {
+        const res = await server.handler(new Request(`${url}&offset=-1`));
+        assert.equal(res.status, 200, await res.clone().text());
+      }
+      const result = await readQuery(server, url);
+      assert.deepEqual(byRow(result.rows).map((r) => r.split("@")[0]).sort(), ["1", "3"]);
+    } finally {
+      await server.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("a join's shared rows are not written after SQLite rolled the commit back on its own", async () => {
     const rows: Record<string, RowData[]> = { posts: [{ id: 1 }], comments: [{ id: 1, post_id: 1 }] };
     const dir = mkdtempSync(join(tmpdir(), "storage-full-lost-"));
