@@ -104,6 +104,12 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `name::citext IN (SELECT ci FROM p)`,
     `coalesce(ci, '') IN (SELECT ci FROM p)`,
     `'x' IN (SELECT ci FROM p)`,
+    `'u2' NOT IN (SELECT nd::text FROM p WHERE id = 2)`,
+    `name IN (SELECT nd::varchar FROM p)`,
+    `nd::text IN (SELECT code FROM p)`,
+    `(ci, id) <> ('alice', 1) AND pid IN (SELECT id FROM p)`,
+    `(ci, id) IN (('alice', 1), ('bob', 2)) AND pid IN (SELECT id FROM p)`,
+    `pid IN (SELECT id FROM p WHERE (id, ci) IS DISTINCT FROM (1, 'x'))`,
   ]) {
     it(`refuses ${where}`, async () => {
       assert.notDeepEqual(await problems(where), []);
@@ -140,6 +146,9 @@ describe("subquery conditions the server can't compare the way Postgres does (is
     `ci::text IN (SELECT ci FROM p)`,
     `pid IN (SELECT id FROM p WHERE ci IN ('X', 'y'::text, code))`,
     `'x'::text IN (SELECT ci FROM p)`,
+    `name IN (SELECT nd::int4 FROM p)`,
+    `(ci::text, id) <> ('alice', 1) AND pid IN (SELECT id FROM p)`,
+    `(name, id) IN (('a', 1), ('b', 2)) AND pid IN (SELECT id FROM p)`,
   ]) {
     it(`serves ${where}`, async () => {
       assert.deepEqual(await problems(where), []);
@@ -292,6 +301,7 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
       `id IN (SELECT id FROM "${S}".p WHERE en > 'b')`,
       `id IN (SELECT id FROM "${S}".p WHERE nd = 'u2')`,
       `name IN (SELECT nd FROM "${S}".p)`,
+      `'u2' NOT IN (SELECT nd::text FROM "${S}".p WHERE id = 2)`,
     ];
     if (hasCitext) {
       refused.push(
@@ -302,11 +312,12 @@ describe("subquery shapes against Postgres (issues 161 and 162)", { skip: !pgAva
         `ci <> 'alice' AND id IN (SELECT id FROM "${S}".cc)`,
         `ci = 'alice' AND id IN (SELECT id FROM "${S}".cp)`,
         `nullif(ci, 'alice') IS NULL AND id IN (SELECT id FROM "${S}".cc)`,
-        `ci::citext NOT IN (SELECT ci FROM "${S}".cc WHERE id = 1)`
+        `ci::citext NOT IN (SELECT ci FROM "${S}".cc WHERE id = 1)`,
+        `(ci, id) <> ('alice', 2) AND id IN (SELECT id FROM "${S}".cc)`
       );
     }
     for (const w of refused) {
-      const table = w.startsWith("ci") ? "cc" : w.startsWith("name") ? "c" : "p";
+      const table = w.startsWith("ci") || w.startsWith("(ci") ? "cc" : w.startsWith("name") ? "c" : "p";
       const res = await fetch(shapeUrl(table, w, "&offset=-1"));
       assert.equal(res.status, 400, `${w}: ${await res.text()}`);
     }

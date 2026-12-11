@@ -88,6 +88,16 @@ function resolvesToCitext(values: WhereAst[], colMap: ColumnMap): boolean {
 
 const TEXT_TYPES = new Set(["text", "varchar", "character varying"]);
 
+/** String types: a cast to one keeps the operand's collation. */
+const COLLATABLE_TYPES = new Set([
+  ...TEXT_TYPES,
+  "bpchar",
+  "char",
+  "character",
+  "name",
+  "citext",
+]);
+
 /**
  * The expression is of type text or varchar, which citext converts to implicitly: next to
  * one, a citext value is compared as text (the preferred string type).
@@ -126,8 +136,11 @@ function isUntyped(node: WhereAst): boolean {
 function citextComparisons(ast: WhereAst, colMap: ColumnMap): string[] {
   const found = new Set<string>();
   const cv = (n: WhereAst) => isCitextValued(n, colMap);
-  const pair = (a: WhereAst, b: WhereAst) =>
-    (cv(a) && (cv(b) || isUntyped(b))) || (cv(b) && isUntyped(a));
+  // Row operands (`(ci, id) <> ('alice', 1)`) are compared field by field.
+  const pair = (a: WhereAst, b: WhereAst): boolean =>
+    a.kind === "row_tuple" && b.kind === "row_tuple"
+      ? a.elements.some((el, i) => b.elements[i] !== undefined && pair(el, b.elements[i]!))
+      : (cv(a) && (cv(b) || isUntyped(b))) || (cv(b) && isUntyped(a));
   const describe = (...nodes: WhereAst[]) => {
     const names = new Set<string>();
     const collect = (n: WhereAst): void => {
@@ -167,7 +180,9 @@ function citextComparisons(ast: WhereAst, colMap: ColumnMap): string[] {
         const constants = node.list.filter((item) => !readsColumn(item));
         let grouped = false;
         let refuse = false;
-        if (constants.length > 1) {
+        const rows =
+          node.expr.kind === "row_tuple" || node.list.some((item) => item.kind === "row_tuple");
+        if (constants.length > 1 && !rows) {
           const all = [node.expr, ...constants];
           const typedOther = all.filter((n) => !cv(n) && !isUntyped(n));
           if (typedOther.every((n) => isTextTyped(n, colMap))) {
@@ -341,7 +356,11 @@ export async function findShapeSubqueryProblems(
       const collations = [
         keyMeta?.collation ??
           (keyInfo.type === "text" ? keyInfo.collation ?? relation.defaultCollation : undefined),
-        selectedCast === undefined ? selected?.collation : undefined,
+        // A cast to another string type keeps the column's collation (`nd::text`).
+        selectedCast === undefined ||
+        COLLATABLE_TYPES.has(selectedCast.replace(/\[\]$/, "").toLowerCase())
+          ? selected?.collation
+          : undefined,
       ];
       for (const coll of collations) {
         if (coll && !coll.deterministic) {
