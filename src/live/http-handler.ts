@@ -9,7 +9,19 @@
  * and `LiveQueryStream` work directly against `/v1/query` with zero extra proxy server.
  */
 
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
+import {
+  appendHeaderToken,
+  constantTimeSecretEqual,
+  invalidPlainObjectReason,
+  mustRefetchPlan,
+  serveLiveLongPollPlan,
+  serveLiveSsePlan,
+  serveNonLiveChunkPlan,
+  serveOffsetNowPlan,
+  syncPlanToWebResponse,
+  type SyncStreamSource,
+} from "../http/sync-protocol.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { ElectricAuthConfigObject } from "../http/auth.ts";
 import {
@@ -170,30 +182,8 @@ const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
   "headers",
 ]);
 
-function constantTimeSecretEqual(a: string | null, b: string): boolean {
-  if (a === null) return false;
-  const da = createHash("sha256").update(a, "utf8").digest();
-  const db = createHash("sha256").update(b, "utf8").digest();
-  return timingSafeEqual(da, db);
-}
-
 export function invalidLiveQueryAuthTransformReason(value: unknown): string | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return `a ${value === null ? "null" : Array.isArray(value) ? "Array" : typeof value}`;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    const ctorName =
-      (proto as { constructor?: { name?: string } }).constructor?.name ||
-      "unknown class";
-    return `a ${ctorName} instance instead of a plain object (to send a response, return the global Response)`;
-  }
-  for (const key of Object.keys(value)) {
-    if (!LIVE_QUERY_AUTH_TRANSFORM_KEYS.has(key)) {
-      return `an object with the unknown key "${key}"`;
-    }
-  }
-  return null;
+  return invalidPlainObjectReason(value, LIVE_QUERY_AUTH_TRANSFORM_KEYS);
 }
 
 function applyLiveCorsHeaders(
@@ -227,35 +217,6 @@ function applyLiveCorsHeaders(
     statusText: res.statusText,
     headers,
   });
-}
-
-function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
-  if (!headerVal) return false;
-  const cleanTarget = etag.replace(/^W\//, "").replace(/^"|"$/g, "");
-  return headerVal.split(",").some((part) => {
-    const trimmed = part.trim();
-    if (trimmed === "*") return true;
-    const cleanPart = trimmed.replace(/^W\//, "").replace(/^"|"$/g, "");
-    return cleanPart === cleanTarget;
-  });
-}
-
-function appendHeaderToken(
-  headers: Headers,
-  headerName: string,
-  token: string
-): void {
-  const existing = headers.get(headerName);
-  if (!existing) {
-    headers.set(headerName, token);
-    return;
-  }
-  const hasToken = existing
-    .split(",")
-    .some((p) => p.trim().toLowerCase() === token.toLowerCase());
-  if (!hasToken) {
-    headers.set(headerName, `${existing}, ${token}`);
-  }
 }
 
 export function normalizeLiveAuthParams(
@@ -1347,434 +1308,126 @@ export function createLiveQueryHttpHandler(
 
     const prevCursor = url.searchParams.get("cursor");
 
+    const syncSource: SyncStreamSource = {
+      handle: instance.handle,
+      get isInvalidated() {
+        return instance.isInvalidated();
+      },
+      get nextHandleAfterInvalidation() {
+        return null;
+      },
+      getLatestOffset: () => instance.getLatestOffset(),
+      getSchemaJson: () => instance.getSchemaJson(),
+      getGlobalLastSeenLsnString: () =>
+        String(
+          liveQueryManager.getGlobalLastSeenLsn() ||
+            instance.getGlobalLastSeenLsn()
+        ),
+      readChunkRaw: (afterOffset, limit) => instance.readChunkRaw(afterOffset, limit),
+      waitForChanges: (afterOffset, timeoutMs, signal) =>
+        instance.waitForChanges(afterOffset, timeoutMs, signal),
+      isOffsetBelowPurgedWatermark: (offset) =>
+        instance.isOffsetBelowPurgedWatermark(offset),
+      recreateOnInvalidation: async () => {
+        const fresh = await liveQueryManager.getOrCreateQuery({
+          sql,
+          params,
+          principalId,
+        });
+        return fresh.instance.handle;
+      },
+      beginActiveStream: () => instance.beginActiveStream(),
+      endActiveStream: () => instance.endActiveStream(),
+      touch: () => instance.touch(),
+    };
+
     // `"now"` jumps immediately to the current tip with an `up-to-date` control message
     if (rawOffset === "now") {
-      const latest = instance.getLatestOffset();
-      const lsnStr = String(
-        liveQueryManager.getGlobalLastSeenLsn() ||
-          instance.getGlobalLastSeenLsn()
-      );
-      const upToDate: ControlMessage = {
-        headers: {
-          control: "up-to-date",
-          global_last_seen_lsn: lsnStr,
-        },
-      };
-      const headers = buildShapeResponseHeaders({
-        handle: instance.handle,
-        offset: latest,
-        schemaJson: instance.getSchemaJson(),
-        isLive: false,
-        isUpToDate: true,
-        isInitialOffset: false,
-        hasData: false,
+      const plan = serveOffsetNowPlan({
+        source: syncSource,
         method: request.method,
         sendCacheHeaders: effectiveSendCache,
         cacheMaxAge,
         cacheStaleAge,
+        includeEtag: true,
       });
-      if (request.method === "GET") {
-        headers.set(
-          "etag",
-          `"${instance.handle}:now:${latest}:${monotonicEtagNonce++}"`
-        );
-        appendHeaderToken(headers, "access-control-expose-headers", "etag");
-      }
       return attachExtraHeaders(
-        new Response(`[${JSON.stringify(upToDate)}]`, { status: 200, headers }),
+        syncPlanToWebResponse(plan),
         extraAuthHeaders,
         forcePrivateCache
       );
     }
 
     if (isLive && isSse) {
-      const sseRes = serveLiveQuerySse({
-        request,
-        instance,
-        liveQueryManager,
+      const plan = serveLiveSsePlan({
+        source: syncSource,
+        signal: request.signal,
         afterOffset: rawOffset,
-        pageSize: defaultPageSize,
+        limit: defaultPageSize,
+        cursor: prevCursor,
         heartbeatIntervalMs: sseHeartbeatIntervalMs,
         sseTimeoutMs,
-        prevCursor,
+        isDraining: () => liveQueryManager.isDraining,
         sendCacheHeaders: effectiveSendCache,
+        includeOffsetInUpToDate: false,
+        bumpOpOffsetLsn: false,
+        contentType: "text/event-stream; charset=utf-8",
+        accelBufferingNo: true,
       });
-      return attachExtraHeaders(sseRes, extraAuthHeaders, forcePrivateCache);
+      return attachExtraHeaders(
+        syncPlanToWebResponse(plan),
+        extraAuthHeaders,
+        forcePrivateCache
+      );
     }
 
     if (isLive) {
-      let chunk = instance.readChunkRaw(rawOffset, defaultPageSize);
-      if (chunk.rawJsonItems.length === 0) {
-        const waitRes = await instance.waitForChanges(
-          rawOffset,
-          liveQueryManager.isDraining ? 0 : livePollTimeoutMs,
-          request.signal
-        );
-        if (waitRes === "invalidated" || instance.isInvalidated()) {
-          let fresh;
-          try {
-            fresh = await liveQueryManager.getOrCreateQuery({
-              sql,
-              params,
-              principalId,
-            });
-          } catch (err) {
-            return mapQueryErrorToResponse(err, effectiveSendCache);
-          }
-          return attachExtraHeaders(
-            mustRefetchResponse(fresh.instance.handle, effectiveSendCache),
-            extraAuthHeaders,
-            forcePrivateCache
-          );
-        }
-        if (instance.isOffsetBelowPurgedWatermark(rawOffset)) {
-          return attachExtraHeaders(
-            mustRefetchResponse(instance.handle, effectiveSendCache),
-            extraAuthHeaders,
-            forcePrivateCache
-          );
-        }
-        chunk = instance.readChunkRaw(rawOffset, defaultPageSize);
-      }
-
-      const isUpToDate = !chunk.hasMore;
-      const items = [...chunk.rawJsonItems];
-      if (isUpToDate) {
-        const lsnStr = String(
-          liveQueryManager.getGlobalLastSeenLsn() ||
-            instance.getGlobalLastSeenLsn()
-        );
-        items.push(
-          JSON.stringify({
-            headers: {
-              control: "up-to-date",
-              global_last_seen_lsn: lsnStr,
-            },
-          } satisfies ControlMessage)
-        );
-      }
-
-      const headers = buildShapeResponseHeaders({
-        handle: instance.handle,
-        offset: chunk.nextOffset,
-        isLive: true,
-        isUpToDate,
-        isInitialOffset: false,
-        hasData: chunk.rawJsonItems.length > 0,
+      const plan = await serveLiveLongPollPlan({
+        source: syncSource,
         method: request.method,
+        signal: request.signal,
+        afterOffset: rawOffset,
+        limit: defaultPageSize,
+        cursor: prevCursor,
+        timeoutMs: livePollTimeoutMs,
+        isDraining: liveQueryManager.isDraining,
         sendCacheHeaders: effectiveSendCache,
         cacheMaxAge,
         cacheStaleAge,
-        cursor: computeNextLiveCursor(prevCursor),
+        includeEtag: false,
       });
       return attachExtraHeaders(
-        new Response(`[${items.join(",")}]`, { status: 200, headers }),
+        syncPlanToWebResponse(plan),
         extraAuthHeaders,
         forcePrivateCache
       );
     }
 
     // Non-live initial / catch-up chunk read (`offset=-1` or concrete offset)
-    const isInitialOffset = rawOffset === "-1";
-    const chunk = instance.readChunkRaw(rawOffset, defaultPageSize);
-
-    // Protocol invariant (AGENTS.md): `offset=-1` responses must NEVER include `electric-up-to-date`!
-    const isUpToDate = !isInitialOffset && !chunk.hasMore;
-
-    const headers = buildShapeResponseHeaders({
-      handle: instance.handle,
-      offset: chunk.nextOffset,
-      schemaJson: instance.getSchemaJson(),
-      isLive: false,
-      isUpToDate,
-      isInitialOffset,
-      hasData: chunk.rawJsonItems.length > 0,
+    const plan = serveNonLiveChunkPlan({
+      source: syncSource,
       method: request.method,
+      afterOffset: rawOffset,
+      limit: defaultPageSize,
+      ifNoneMatch: request.headers.get("if-none-match"),
       sendCacheHeaders: effectiveSendCache,
       cacheMaxAge,
       cacheStaleAge,
+      exposeEtagInCors: true,
     });
-
-    if (request.method === "GET") {
-      const etag = `"${instance.handle}:${rawOffset}:${chunk.nextOffset}"`;
-      headers.set("etag", etag);
-      appendHeaderToken(headers, "access-control-expose-headers", "etag");
-      if (matchIfNoneMatch(request.headers.get("if-none-match"), etag)) {
-        return attachExtraHeaders(
-          new Response(null, { status: 304, headers }),
-          extraAuthHeaders,
-          forcePrivateCache
-        );
-      }
-    }
-
-    const items = [...chunk.rawJsonItems];
-    if (isUpToDate) {
-      const lsnStr = String(
-        liveQueryManager.getGlobalLastSeenLsn() ||
-          instance.getGlobalLastSeenLsn()
-      );
-      items.push(
-        JSON.stringify({
-          headers: {
-            control: "up-to-date",
-            global_last_seen_lsn: lsnStr,
-          },
-        } satisfies ControlMessage)
+    if (!plan) {
+      return attachExtraHeaders(
+        syncPlanToWebResponse(mustRefetchPlan(instance.handle, effectiveSendCache)),
+        extraAuthHeaders,
+        forcePrivateCache
       );
     }
-
     return attachExtraHeaders(
-      new Response(`[${items.join(",")}]`, { status: 200, headers }),
+      syncPlanToWebResponse(plan),
       extraAuthHeaders,
       forcePrivateCache
     );
   };
-}
-
-function serveLiveQuerySse(opts: {
-  request: Request;
-  instance: import("./live-query-instance.ts").LiveQueryInstance;
-  liveQueryManager: LiveQueryManager;
-  afterOffset: string;
-  pageSize: number;
-  heartbeatIntervalMs: number;
-  sseTimeoutMs: number;
-  prevCursor: string | null;
-  sendCacheHeaders: boolean;
-}): Response {
-  const {
-    request,
-    instance,
-    liveQueryManager,
-    pageSize,
-    heartbeatIntervalMs,
-    sseTimeoutMs,
-    prevCursor,
-    sendCacheHeaders,
-  } = opts;
-
-  let cursorOffset = opts.afterOffset;
-  let closed = false;
-  let streamHeld = false;
-  const acquireStreamHold = () => {
-    if (!streamHeld) {
-      streamHeld = true;
-      instance.beginActiveStream();
-    }
-  };
-  const releaseStreamHold = () => {
-    if (streamHeld) {
-      streamHeld = false;
-      instance.endActiveStream();
-    }
-  };
-  let pullResolve: (() => void) | null = null;
-  const wakePull = () => {
-    const r = pullResolve;
-    pullResolve = null;
-    r?.();
-  };
-  const abortController = new AbortController();
-  const onReqAbort = () => {
-    closed = true;
-    abortController.abort();
-    wakePull();
-  };
-
-  const stream = new ReadableStream<Uint8Array>(
-    {
-      start(controller) {
-        acquireStreamHold();
-        if (request.signal.aborted) {
-          onReqAbort();
-        } else {
-          request.signal.addEventListener("abort", onReqAbort, { once: true });
-        }
-
-        const deadline = Date.now() + sseTimeoutMs;
-        let sentUpToDate = false;
-        let sentMustRefetch = false;
-
-        const emitMustRefetch = () => {
-          if (closed || sentMustRefetch) return;
-          sentMustRefetch = true;
-          const refetchMsg = JSON.stringify({
-            headers: { control: "must-refetch" },
-          });
-          controller.enqueue(textEncoder.encode(`data: ${refetchMsg}\n\n`));
-          closed = true;
-        };
-
-        const waitForConsumerDemand = async () => {
-          while (
-            !closed &&
-            !request.signal.aborted &&
-            controller.desiredSize !== null &&
-            controller.desiredSize <= 0
-          ) {
-            await new Promise<void>((resolve) => {
-              pullResolve = resolve;
-            });
-          }
-        };
-
-        const emitItems = async (rawItems: string[], emitUpToDate: boolean) => {
-          const BATCH = 256;
-          for (let i = 0; i < rawItems.length && !closed; i += BATCH) {
-            const slice = rawItems.slice(i, i + BATCH);
-            controller.enqueue(
-              textEncoder.encode(`data: ${slice.join("\n\ndata: ")}\n\n`)
-            );
-            if ((controller.desiredSize ?? 1) <= 0) {
-              await waitForConsumerDemand();
-            }
-          }
-          if (emitUpToDate && !closed) {
-            sentUpToDate = true;
-            const lsnStr = String(
-              liveQueryManager.getGlobalLastSeenLsn() ||
-                instance.getGlobalLastSeenLsn()
-            );
-            const upMsg = JSON.stringify({
-              headers: {
-                control: "up-to-date",
-                global_last_seen_lsn: lsnStr,
-              },
-            });
-            controller.enqueue(textEncoder.encode(`data: ${upMsg}\n\n`));
-          }
-        };
-
-        const drainPending = async (): Promise<boolean> => {
-          const readStep = Math.max(1, Math.min(pageSize, 1024));
-          if (
-            instance.isInvalidated() ||
-            instance.isOffsetBelowPurgedWatermark(cursorOffset)
-          ) {
-            emitMustRefetch();
-            return false;
-          }
-          instance.touch();
-          let batch = instance.readChunkRaw(cursorOffset, readStep);
-          while (batch.rawJsonItems.length > 0 && !closed) {
-            cursorOffset = batch.nextOffset;
-            await emitItems(batch.rawJsonItems, !batch.hasMore);
-            if (!batch.hasMore || closed) break;
-            if ((controller.desiredSize ?? 1) <= 0) {
-              await waitForConsumerDemand();
-            } else {
-              await new Promise<void>((r) => setImmediate(r));
-            }
-            if (closed) break;
-            if (
-              instance.isInvalidated() ||
-              instance.isOffsetBelowPurgedWatermark(cursorOffset)
-            ) {
-              emitMustRefetch();
-              return false;
-            }
-            instance.touch();
-            batch = instance.readChunkRaw(cursorOffset, readStep);
-          }
-          return true;
-        };
-
-        void (async () => {
-          try {
-            // Drain any already-queued entries; if already caught up, emit `up-to-date` (NEVER eager `: keep-alive`!)
-            const initialOk = await drainPending();
-            if (!initialOk) return;
-
-            while (!closed && !request.signal.aborted) {
-              const remainingMs = deadline - Date.now();
-              if (remainingMs <= 0 || liveQueryManager.isDraining) {
-                sentUpToDate = false;
-                const finalOk = await drainPending();
-                if (finalOk && !closed && !sentUpToDate) {
-                  await emitItems([], true);
-                }
-                break;
-              }
-
-              const waitDuration = Math.min(heartbeatIntervalMs, remainingMs);
-              const waitRes = await instance.waitForChanges(
-                cursorOffset,
-                waitDuration,
-                abortController.signal
-              );
-              if (closed || request.signal.aborted) break;
-
-              if (
-                waitRes === "invalidated" ||
-                instance.isInvalidated() ||
-                instance.isOffsetBelowPurgedWatermark(cursorOffset)
-              ) {
-                emitMustRefetch();
-                break;
-              }
-
-              if (waitRes === "timeout") {
-                if (liveQueryManager.isDraining || Date.now() >= deadline) {
-                  continue;
-                }
-                // Protocol invariant (AGENTS.md): send `: keep-alive` ONLY on idle heartbeat intervals!
-                controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
-                if ((controller.desiredSize ?? 1) <= 0) {
-                  await waitForConsumerDemand();
-                }
-                continue;
-              }
-
-              if (waitRes === "changes") {
-                const ok = await drainPending();
-                if (!ok) break;
-              }
-            }
-          } catch {
-            // Client disconnected
-          } finally {
-            closed = true;
-            releaseStreamHold();
-            wakePull();
-            request.signal.removeEventListener("abort", onReqAbort);
-            try {
-              controller.close();
-            } catch {
-              // Already closed
-            }
-          }
-        })();
-      },
-      pull() {
-        wakePull();
-      },
-      cancel() {
-        closed = true;
-        releaseStreamHold();
-        abortController.abort();
-        wakePull();
-        request.signal.removeEventListener("abort", onReqAbort);
-      },
-    },
-    { highWaterMark: 4 }
-  );
-
-  const headers = buildShapeResponseHeaders({
-    handle: instance.handle,
-    offset: cursorOffset,
-    isLive: true,
-    isSse: true,
-    isUpToDate: true,
-    isInitialOffset: false,
-    sendCacheHeaders,
-    sseTimeoutMs,
-    cursor: computeNextLiveCursor(prevCursor),
-    contentType: "text/event-stream; charset=utf-8",
-  });
-  headers.set("x-accel-buffering", "no");
-
-  return new Response(stream, { status: 200, headers });
 }
 
 async function handleDeleteLiveQuery(
