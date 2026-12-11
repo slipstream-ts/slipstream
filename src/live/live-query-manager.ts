@@ -89,7 +89,11 @@ import {
   type TablePushdownPredicate,
 } from "./predicate-pushdown.ts";
 import type { SharedRightTableDescriptor } from "./sql-compiler.ts";
-import { canonicalValueKey, type TupleValues } from "./sql-evaluator.ts";
+import {
+  canonicalValueKey,
+  findColumnIndex,
+  type TupleValues,
+} from "./sql-evaluator.ts";
 import {
   buildDeltaMapFromItems,
   decodeIvmValue,
@@ -104,6 +108,12 @@ export class SnapshotWalBufferOverflowError extends Error {
     super(message);
     this.name = "SnapshotWalBufferOverflowError";
   }
+}
+
+/** A request waiting in line for a snapshot slot (#163). */
+interface SnapshotSlotWaiter {
+  grant(): void;
+  refuse(err: Error): void;
 }
 
 function normalizeQueryParamForKey(value: unknown): unknown {
@@ -219,10 +229,21 @@ export interface LiveQueryManagerOptions {
    */
   snapshotWalSpillThresholdBytes?: number;
   /**
-   * Maximum number of concurrent in-flight snapshot initializations/wakes before rejecting bursts
-   * with `SnapshotWalBufferOverflowError` (HTTP 503 `Retry-After: 1`) (default: `64`).
+   * Maximum number of concurrent in-flight snapshot initializations/wakes (default: `64`; `0`
+   * disables). Further ones wait in line for a free slot (see `snapshotQueueWaitMs`).
    */
   maxConcurrentSnapshots?: number;
+  /**
+   * How long a new query or wake waits in line for a snapshot slot before it is refused with
+   * `SnapshotWalBufferOverflowError` (HTTP 503 `Retry-After: 1`) (default: `10000` ms; `0`
+   * refuses at once, as before #163).
+   */
+  snapshotQueueWaitMs?: number;
+  /**
+   * Most requests that may wait in line for a snapshot slot at once; more are refused with
+   * HTTP 503 `Retry-After: 1` (default: `16 * maxConcurrentSnapshots`).
+   */
+  maxQueuedSnapshots?: number;
   /**
    * Hard global cap on total persisted live query handles in memory and SQLite (`byHandle` + `ShapeLogStore` + `SqliteIvmStateStore`).
    * Oldest idle queries are automatically deleted before creating new handles; if all slots have active live consumers, returns HTTP 503 (default: `4096`; `0` disables).
@@ -268,6 +289,8 @@ const DEFAULT_MEM_MAX_SNAPSHOT_WAL_BYTES = 8 * 1024 * 1024;
 const DEFAULT_DISK_MAX_TOTAL_SNAPSHOT_WAL_BYTES = 128 * 1024 * 1024;
 const DEFAULT_MEM_MAX_TOTAL_SNAPSHOT_WAL_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_SNAPSHOTS = 64;
+const DEFAULT_SNAPSHOT_QUEUE_WAIT_MS = 10_000;
+const DEFAULT_QUEUED_SNAPSHOTS_PER_SLOT = 16;
 const INFLIGHT_WAL_REPLAY_PAGE_SIZE = 128;
 const DEFAULT_MAX_PERSISTED_QUERIES = 4096;
 const DEFAULT_MAX_PERSISTED_QUERIES_PER_PRINCIPAL = 512;
@@ -1002,6 +1025,15 @@ export class LiveQueryManager {
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private readonly maxConcurrentSnapshots: number;
+  private readonly snapshotQueueWaitMs: number;
+  private readonly maxQueuedSnapshots: number;
+  /**
+   * Requests waiting for a snapshot slot, first come first served (#163). A burst larger than
+   * `maxConcurrentSnapshots` (a deploy, a reconnect storm) waits here instead of being refused.
+   */
+  private readonly snapshotSlotWaiters: SnapshotSlotWaiter[] = [];
+  /** Slots handed to a waiter that has not resumed yet; they count as taken. */
+  private snapshotSlotsHanded = 0;
   private readonly maxPersistedQueries: number;
   private readonly maxPersistedQueriesPerPrincipal: number;
   private readonly maxQueryWorkBudget?: number;
@@ -1119,6 +1151,15 @@ export class LiveQueryManager {
         : 0);
     this.maxConcurrentSnapshots =
       options.maxConcurrentSnapshots ?? DEFAULT_MAX_CONCURRENT_SNAPSHOTS;
+    this.snapshotQueueWaitMs = Math.max(
+      0,
+      options.snapshotQueueWaitMs ?? DEFAULT_SNAPSHOT_QUEUE_WAIT_MS
+    );
+    this.maxQueuedSnapshots = Math.max(
+      0,
+      options.maxQueuedSnapshots ??
+        this.maxConcurrentSnapshots * DEFAULT_QUEUED_SNAPSHOTS_PER_SLOT
+    );
     this.maxPersistedQueries =
       options.maxPersistedQueries ?? DEFAULT_MAX_PERSISTED_QUERIES;
     this.maxPersistedQueriesPerPrincipal =
@@ -1275,6 +1316,7 @@ export class LiveQueryManager {
 
   public close(): void {
     this.closed = true;
+    this.rejectSnapshotSlotWaiters();
     if (this.idleSweepTimer) {
       clearInterval(this.idleSweepTimer);
       this.idleSweepTimer = null;
@@ -1682,6 +1724,8 @@ export class LiveQueryManager {
       if (
         !(err instanceof ShapeValidationError) &&
         err instanceof Error &&
+        // "Come back later" refusals (503) are never a problem with the request (#163).
+        (err as { statusCode?: number }).statusCode !== 503 &&
         /column|unknown|correlated|subquery|does not exist/i.test(err.message) &&
         !/relation .* does not exist/i.test(err.message)
       ) {
@@ -2415,21 +2459,24 @@ export class LiveQueryManager {
       return;
     }
 
-    const existingWake = this.inflightWakes.get(inst.handle);
-    if (existingWake) {
-      await existingWake;
-      return;
+    let handed = false;
+    for (;;) {
+      const existingWake = this.inflightWakes.get(inst.handle);
+      if (existingWake) {
+        if (handed) this.returnSnapshotSlot();
+        await existingWake;
+        return;
+      }
+      if (!inst.isHibernated() || inst.isInvalidated()) {
+        if (handed) this.returnSnapshotSlot();
+        return;
+      }
+      if (handed || this.hasFreeSnapshotSlot()) break;
+      await this.waitForSnapshotSlot();
+      handed = true;
     }
-
-    if (
-      this.maxConcurrentSnapshots > 0 &&
-      this.inflightCreates.size + this.inflightWakes.size >=
-        this.maxConcurrentSnapshots
-    ) {
-      throw new SnapshotWalBufferOverflowError(
-        `Too many concurrent live query snapshots in flight (maxConcurrentSnapshots=${this.maxConcurrentSnapshots})`
-      );
-    }
+    // From here to `inflightWakes.set` nothing awaits, so the slot handed over is taken at once.
+    if (handed) this.snapshotSlotsHanded--;
 
     const wakePromise = (async () => {
       const parsed = await parseLiveSelect(inst.sql, inst.defaultSchema);
@@ -2475,6 +2522,7 @@ export class LiveQueryManager {
       }
     })().finally(() => {
       this.inflightWakes.delete(inst.handle);
+      this.handOutSnapshotSlots();
     });
 
     this.inflightWakes.set(inst.handle, wakePromise);
@@ -2615,6 +2663,87 @@ export class LiveQueryManager {
     }
   }
 
+  private snapshotSlotsInUse(): number {
+    return (
+      this.inflightCreates.size +
+      this.inflightWakes.size +
+      this.snapshotSlotsHanded
+    );
+  }
+
+  /** True when a new snapshot may start now without jumping the line. */
+  private hasFreeSnapshotSlot(): boolean {
+    if (this.maxConcurrentSnapshots <= 0) return true;
+    return (
+      this.snapshotSlotWaiters.length === 0 &&
+      this.snapshotSlotsInUse() < this.maxConcurrentSnapshots
+    );
+  }
+
+  /**
+   * Waits until a snapshot slot is handed to this caller (counted in `snapshotSlotsHanded`
+   * until the caller takes it or gives it back). Refuses with `SnapshotWalBufferOverflowError`
+   * (HTTP 503 `Retry-After: 1`) when the line is full or the wait runs out (#163).
+   */
+  private waitForSnapshotSlot(): Promise<void> {
+    const refusal = () =>
+      new SnapshotWalBufferOverflowError(
+        `Too many concurrent live query snapshots in flight (maxConcurrentSnapshots=${this.maxConcurrentSnapshots})`
+      );
+    if (
+      this.closed ||
+      this.snapshotQueueWaitMs <= 0 ||
+      this.snapshotSlotWaiters.length >= this.maxQueuedSnapshots
+    ) {
+      return Promise.reject(refusal());
+    }
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const at = this.snapshotSlotWaiters.indexOf(waiter);
+        if (at >= 0) this.snapshotSlotWaiters.splice(at, 1);
+        reject(refusal());
+      }, this.snapshotQueueWaitMs);
+      timer.unref?.();
+      const waiter: SnapshotSlotWaiter = {
+        grant: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        refuse: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      this.snapshotSlotWaiters.push(waiter);
+    });
+  }
+
+  /** Gives back a slot that was handed over but not used, and passes it on. */
+  private returnSnapshotSlot(): void {
+    this.snapshotSlotsHanded--;
+    this.handOutSnapshotSlots();
+  }
+
+  /** Hands free snapshot slots to waiting requests, oldest first. */
+  private handOutSnapshotSlots(): void {
+    while (
+      this.snapshotSlotWaiters.length > 0 &&
+      (this.maxConcurrentSnapshots <= 0 ||
+        this.snapshotSlotsInUse() < this.maxConcurrentSnapshots)
+    ) {
+      const waiter = this.snapshotSlotWaiters.shift()!;
+      this.snapshotSlotsHanded++;
+      waiter.grant();
+    }
+  }
+
+  private rejectSnapshotSlotWaiters(): void {
+    const waiters = this.snapshotSlotWaiters.splice(0);
+    for (const waiter of waiters) {
+      waiter.refuse(new SnapshotWalBufferOverflowError("Live query manager closed"));
+    }
+  }
+
   private async ensureInstanceForKey(
     queryKey: string,
     sql: string,
@@ -2623,30 +2752,40 @@ export class LiveQueryManager {
     shapeConfig?: ShapeWireConfig,
     defaultSchema?: string
   ): Promise<LiveQueryInstance> {
-    const existing = this.byQueryKey.get(queryKey);
-    if (existing && !existing.isInvalidated()) {
-      existing.touch();
-      if (existing.isHibernated()) {
-        await this.wakeHibernatedInstance(existing);
+    let handed = false;
+    for (;;) {
+      const existing = this.byQueryKey.get(queryKey);
+      if (existing && !existing.isInvalidated()) {
+        if (handed) this.returnSnapshotSlot();
         existing.touch();
+        if (existing.isHibernated()) {
+          await this.wakeHibernatedInstance(existing);
+          existing.touch();
+        }
+        return existing;
       }
-      return existing;
+
+      const inflight = this.inflightCreates.get(queryKey);
+      if (inflight) {
+        if (handed) this.returnSnapshotSlot();
+        return inflight;
+      }
+
+      if (handed || this.hasFreeSnapshotSlot()) break;
+      // Every slot is taken: wait in line (#163). Requests for the same query that arrive
+      // meanwhile share the creation of whichever of them gets a slot first.
+      await this.waitForSnapshotSlot();
+      handed = true;
     }
+    // From here to `inflightCreates.set` nothing awaits, so the slot handed over is taken at once.
+    if (handed) this.snapshotSlotsHanded--;
 
-    const inflight = this.inflightCreates.get(queryKey);
-    if (inflight) return inflight;
-
-    if (
-      this.maxConcurrentSnapshots > 0 &&
-      this.inflightCreates.size + this.inflightWakes.size >=
-        this.maxConcurrentSnapshots
-    ) {
-      throw new SnapshotWalBufferOverflowError(
-        `Too many concurrent live query snapshots in flight (maxConcurrentSnapshots=${this.maxConcurrentSnapshots})`
-      );
+    try {
+      this.enforcePersistentQueryQuotasBeforeCreate(principalId);
+    } catch (err) {
+      this.handOutSnapshotSlots();
+      throw err;
     }
-
-    this.enforcePersistentQueryQuotasBeforeCreate(principalId);
 
     if (principalId) {
       this.inflightCreatesByPrincipal.set(
@@ -2668,6 +2807,7 @@ export class LiveQueryManager {
       })
       .finally(() => {
         this.inflightCreates.delete(queryKey);
+        this.handOutSnapshotSlots();
         if (principalId) {
           const next =
             (this.inflightCreatesByPrincipal.get(principalId) ?? 1) - 1;
@@ -4070,9 +4210,7 @@ export class LiveQueryManager {
         push.equalityCandidates.length > 0
       ) {
         for (const cand of push.equalityCandidates) {
-          const colInfo = rel.columns.find(
-            (c) => c.name.toLowerCase() === cand.column.toLowerCase()
-          );
+          const colInfo = rel.columns[findColumnIndex(rel.columns, cand.column)];
           if (!colInfo || (colInfo.dimensions ?? 0) > 0) continue;
           const tName = colInfo.typeName.toLowerCase();
           if (!EXACT_EQUALITY_PARTITION_TYPES.has(tName)) continue;

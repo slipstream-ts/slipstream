@@ -2031,6 +2031,8 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
       store: new MemoryShapeLogStore(),
       snapshotProvider,
       maxConcurrentSnapshots: 2,
+      // No waiting in line (#163): a 3rd snapshot is refused at once, which this test checks.
+      snapshotQueueWaitMs: 0,
       maxSnapshotWalBufferBytes: 1500,
     });
     const handler = createLiveQueryHttpHandler({ liveQueryManager: manager });

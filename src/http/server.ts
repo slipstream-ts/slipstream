@@ -117,6 +117,10 @@ export interface ElectricServerConfig {
   maxTotalSnapshotWalBufferBytes?: number;
   snapshotWalSpillThresholdBytes?: number;
   maxConcurrentSnapshots?: number;
+  /** How long a new shape or live query waits for a snapshot slot before a 503 (default 10 s). */
+  snapshotQueueWaitMs?: number;
+  /** Most new shapes and live queries waiting for a snapshot slot at once (default 16 per slot). */
+  maxQueuedSnapshots?: number;
   auth?: ElectricAuthConfig;
   authFile?: string;
   corsOrigin?: string | readonly string[];
@@ -280,6 +284,8 @@ export async function startElectricServer(
     maxTotalSnapshotWalBufferBytes: config.maxTotalSnapshotWalBufferBytes,
     snapshotWalSpillThresholdBytes: config.snapshotWalSpillThresholdBytes,
     maxConcurrentSnapshots: config.maxConcurrentSnapshots,
+    snapshotQueueWaitMs: config.snapshotQueueWaitMs,
+    maxQueuedSnapshots: config.maxQueuedSnapshots,
     maxPersistedQueries: config.maxPersistedQueries,
     maxPersistedQueriesPerPrincipal: config.maxPersistedQueriesPerPrincipal,
     maxQueryWorkBudget: config.maxQueryWorkBudget,

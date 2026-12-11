@@ -50,6 +50,7 @@ import {
   canonicalValueKey,
   evalSqlExpr,
   evalSqlPredicate,
+  findColumnIndex,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
@@ -260,9 +261,7 @@ export function tryCompileStatelessLinearQuery(options: {
   if (innerProjectedCols) {
     const projectedRelIndices: number[] = [];
     for (const projCol of innerProjectedCols) {
-      const relIdx = relation.columns.findIndex(
-        (c) => c.name.toLowerCase() === projCol.toLowerCase()
-      );
+      const relIdx = findColumnIndex(relation.columns, projCol);
       if (relIdx < 0) return null;
       projectedRelIndices.push(relIdx);
     }
@@ -593,7 +592,8 @@ interface AliasBinding {
   readonly table: string;
   readonly tableKey: string;
   readonly hasColumnAliases: boolean;
-  readonly allowedColumnsLower?: ReadonlySet<string>;
+  /** Columns a `(SELECT a, b FROM t) AS x` wrapper keeps, matched as `findColumnIndex` does. */
+  readonly allowedColumns?: ReadonlyArray<{ name: string }>;
 }
 
 /**
@@ -705,11 +705,9 @@ export function extractTablePushdownPredicates(options: {
           const rel = options.knownRelations.get(b.tableKey);
           if (!rel) return;
           if (
-            (!b.allowedColumnsLower ||
-              b.allowedColumnsLower.has(ref.column.toLowerCase())) &&
-            rel.columns.some(
-              (c) => c.name.toLowerCase() === ref.column.toLowerCase()
-            )
+            (!b.allowedColumns ||
+              findColumnIndex(b.allowedColumns, ref.column) >= 0) &&
+            findColumnIndex(rel.columns, ref.column) >= 0
           ) {
             if (matched) return; // Ambiguous across multiple tables
             matched = b;
@@ -730,9 +728,9 @@ export function extractTablePushdownPredicates(options: {
     if (!targetBinding) return;
     if (targetBinding.hasColumnAliases) return;
     if ((occurrenceCounts.get(targetBinding.tableKey) ?? 0) !== 1) return;
-    if (targetBinding.allowedColumnsLower) {
+    if (targetBinding.allowedColumns) {
       for (const ref of refs) {
-        if (!targetBinding.allowedColumnsLower.has(ref.column.toLowerCase())) {
+        if (findColumnIndex(targetBinding.allowedColumns, ref.column) < 0) {
           return;
         }
       }
@@ -742,11 +740,7 @@ export function extractTablePushdownPredicates(options: {
     const knownRel = options.knownRelations?.get(targetBinding.tableKey);
     if (knownRel) {
       for (const ref of refs) {
-        if (
-          !knownRel.columns.some(
-            (c) => c.name.toLowerCase() === ref.column.toLowerCase()
-          )
-        ) {
+        if (findColumnIndex(knownRel.columns, ref.column) < 0) {
           return;
         }
       }
@@ -779,12 +773,7 @@ export function extractTablePushdownPredicates(options: {
           valid = false;
           break;
         }
-        if (
-          knownRel &&
-          !knownRel.columns.some(
-            (c) => c.name.toLowerCase() === ref.column.toLowerCase()
-          )
-        ) {
+        if (knownRel && findColumnIndex(knownRel.columns, ref.column) < 0) {
           valid = false;
           break;
         }
@@ -1132,8 +1121,8 @@ function analyzeFromTreeForPushdown(
       hasColumnAliases: Boolean(
         unwrapped.outerColNames && unwrapped.outerColNames.length > 0
       ),
-      allowedColumnsLower: unwrapped.projectedColumns
-        ? new Set(unwrapped.projectedColumns.map((c) => c.toLowerCase()))
+      allowedColumns: unwrapped.projectedColumns
+        ? unwrapped.projectedColumns.map((name) => ({ name }))
         : undefined,
     };
     const innerAliasOriginal = rv.alias?.aliasname ?? relname;

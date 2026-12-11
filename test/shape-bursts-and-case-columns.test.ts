@@ -1,0 +1,319 @@
+/**
+ * Issue #163: more new shapes at once than `maxConcurrentSnapshots` wait in line for a
+ * snapshot slot instead of being refused with 400; when the line is full or the wait runs
+ * out, `/v1/shape` answers 503 with Retry-After (as `/v1/query` does), which clients retry.
+ *
+ * Issue #165: a table whose column names differ only by case (`"Id"` beside `id`) can be
+ * synced; names are matched exactly, as Postgres does.
+ */
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { createElectricHttpHandler } from "../src/http/handler.ts";
+import { createLiveQueryHttpHandler } from "../src/live/http-handler.ts";
+import { LiveQueryManager } from "../src/live/live-query-manager.ts";
+import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import type {
+  CommittedTransaction,
+  RelationInfo,
+  RowData,
+  ShapeDefinition,
+  SnapshotProvider,
+  TableSnapshot,
+} from "../src/types.ts";
+
+function tableRel(table: string, oid: number): RelationInfo {
+  return {
+    oid,
+    schema: "public",
+    table,
+    replicaIdentity: "f",
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+      { name: "tenant", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false, notNull: true },
+    ],
+  };
+}
+
+/** Snapshots that stay open until released, so a test controls how many are in flight. */
+function gatedProvider(tables: Map<string, RelationInfo>) {
+  const gates: Array<() => void> = [];
+  let open = false;
+  let inFlight = 0;
+  let peak = 0;
+  const provider: SnapshotProvider = {
+    async getRelationInfo(_schema, table) {
+      return tables.get(table) ?? null;
+    },
+    async queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot> {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      try {
+        if (!open) await new Promise<void>((resolve) => gates.push(resolve));
+        const relation = tables.get(def.table)!;
+        return {
+          relation,
+          lsn: 100n,
+          pgSnapshot: { xmin: 10n, xmax: 10n, xipList: [] },
+          rows: [{ id: "1", tenant: "1" }],
+        };
+      } finally {
+        inFlight--;
+      }
+    },
+  };
+  return {
+    provider,
+    waitingSnapshots: () => gates.length,
+    peak: () => peak,
+    openAll() {
+      open = true;
+      for (const release of gates.splice(0)) release();
+    },
+  };
+}
+
+async function until(check: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 2));
+  }
+}
+
+const shapeUrl = (table: string, where?: string) =>
+  `http://localhost/v1/shape?table=${table}&offset=-1` +
+  (where ? `&where=${encodeURIComponent(where)}` : "");
+
+describe("a burst of new shapes (#163)", () => {
+  it("waits in line for a snapshot slot: every client is served, never more snapshots than the limit at once", async () => {
+    const tables = new Map<string, RelationInfo>();
+    for (let i = 0; i < 12; i++) tables.set(`t${i}`, tableRel(`t${i}`, 5000 + i));
+    const gate = gatedProvider(tables);
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: gate.provider,
+      maxConcurrentSnapshots: 3,
+    });
+    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    try {
+      // 12 tables, and a second client for each of the first 4 (shares the creation).
+      const requests = [...tables.keys(), "t0", "t1", "t2", "t3"].map((t) =>
+        handler(new Request(shapeUrl(t)))
+      );
+      await until(() => gate.waitingSnapshots() === 3, "3 snapshots in flight");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(gate.waitingSnapshots(), 3, "the 4th snapshot waits for a slot");
+      gate.openAll();
+      const answers = await Promise.all(requests);
+      assert.deepEqual([...new Set(answers.map((r) => r.status))], [200]);
+      assert.ok(gate.peak() <= 3, `at most 3 snapshots at once, saw ${gate.peak()}`);
+      const handles = answers.map((r) => r.headers.get("electric-handle"));
+      assert.equal(handles[0], handles[12], "two clients of one shape share it");
+      assert.equal(new Set(handles).size, 12);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("answers 503 with Retry-After, never 400, when the wait runs out or the line is full", async () => {
+    const tables = new Map<string, RelationInfo>();
+    for (let i = 0; i < 6; i++) tables.set(`t${i}`, tableRel(`t${i}`, 6000 + i));
+    const gate = gatedProvider(tables);
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: gate.provider,
+      maxConcurrentSnapshots: 1,
+      maxQueuedSnapshots: 1,
+      snapshotQueueWaitMs: 100,
+    });
+    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    try {
+      const first = handler(new Request(shapeUrl("t0")));
+      await until(() => gate.waitingSnapshots() === 1, "the first snapshot");
+      const queued = handler(new Request(shapeUrl("t1")));
+      await new Promise((r) => setTimeout(r, 10));
+      // The line (1 place) is full: refused at once.
+      const full = await handler(new Request(shapeUrl("t2")));
+      assert.equal(full.status, 503);
+      assert.equal(full.headers.get("retry-after"), "1");
+      assert.equal(full.headers.get("cache-control"), "no-store");
+      // The queued one runs out of time.
+      const timedOut = await queued;
+      assert.equal(timedOut.status, 503);
+      assert.equal(timedOut.headers.get("retry-after"), "1");
+      gate.openAll();
+      assert.equal((await first).status, 200);
+      // Once there is room again the same shapes are served.
+      assert.equal((await handler(new Request(shapeUrl("t1")))).status, 200);
+      assert.equal((await handler(new Request(shapeUrl("t2")))).status, 200);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("a slot handed to a request whose query was created meanwhile passes on to the next in line", async () => {
+    const tables = new Map<string, RelationInfo>([["t0", tableRel("t0", 7000)], ["t1", tableRel("t1", 7001)]]);
+    const gate = gatedProvider(tables);
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: gate.provider,
+      maxConcurrentSnapshots: 1,
+    });
+    const handler = createLiveQueryHttpHandler({ liveQueryManager: manager });
+    const query = (sql: string) =>
+      handler(new Request(`http://localhost/v1/query?sql=${encodeURIComponent(sql)}&format=rows`));
+    try {
+      const a = query("SELECT id FROM t0 WHERE tenant = 1");
+      await until(() => gate.waitingSnapshots() === 1, "the first snapshot");
+      const b = query("SELECT id FROM t0 WHERE tenant = 2");
+      const c = query("SELECT id FROM t1");
+      await new Promise((r) => setTimeout(r, 10));
+      gate.openAll();
+      const answers = await Promise.all([a, b, c]);
+      assert.deepEqual(answers.map((r) => r.status), [200, 200, 200]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("closing the manager refuses requests still in line", async () => {
+    const tables = new Map<string, RelationInfo>([["t0", tableRel("t0", 8000)], ["t1", tableRel("t1", 8001)]]);
+    const gate = gatedProvider(tables);
+    const manager = new LiveQueryManager({
+      store: new MemoryShapeLogStore(),
+      snapshotProvider: gate.provider,
+      maxConcurrentSnapshots: 1,
+    });
+    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    const first = handler(new Request(shapeUrl("t0")));
+    await until(() => gate.waitingSnapshots() === 1, "the first snapshot");
+    const queued = handler(new Request(shapeUrl("t1")));
+    await new Promise((r) => setTimeout(r, 10));
+    manager.close();
+    const res = await queued;
+    assert.equal(res.status, 503);
+    gate.openAll();
+    await first.catch(() => {});
+  });
+});
+
+describe("columns whose names differ only by case (#165)", () => {
+  const caseRel: RelationInfo = {
+    oid: 9100,
+    schema: "public",
+    table: "t_case",
+    replicaIdentity: "f",
+    columns: [
+      { name: "Id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+      { name: "id", typeOid: 25, typeName: "text", typeMod: -1, isKey: false, notNull: false },
+    ],
+  };
+  const rows: RowData[] = [
+    { Id: "1", id: "lower" },
+    { Id: "2", id: "other" },
+    { Id: "3", id: "upper" },
+  ];
+  const provider: SnapshotProvider = {
+    async getRelationInfo(_s, t) {
+      return t === "t_case" ? caseRel : null;
+    },
+    async queryTableSnapshot(): Promise<TableSnapshot> {
+      return {
+        relation: caseRel,
+        lsn: 100n,
+        pgSnapshot: { xmin: 10n, xmax: 10n, xipList: [] },
+        rows: rows.map((r) => ({ ...r })),
+      };
+    },
+  };
+
+  type Message = { key?: string; value?: RowData; headers: Record<string, unknown> };
+
+  it("a shape filter on id and \"Id\" selects what Postgres selects, and follows changes", async () => {
+    const manager = new LiveQueryManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
+    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    try {
+      // Postgres: id = 'lower' picks row 1, "Id" > 2 picks row 3.
+      const res = await handler(new Request(shapeUrl("t_case", `id = 'lower' OR "Id" > 2`)));
+      assert.equal(res.status, 200, await res.clone().text());
+      const handle = res.headers.get("electric-handle")!;
+      let offset = res.headers.get("electric-offset")!;
+      const values = ((await res.json()) as Message[])
+        .filter((m) => m.value)
+        .map((m) => m.value!);
+      assert.deepEqual(
+        values.map((v) => [v.Id, v.id]).sort(),
+        [["1", "lower"], ["3", "upper"]]
+      );
+
+      const tx: CommittedTransaction = {
+        xid: 501,
+        lsn: 200n,
+        commitTimestampUs: 1000n,
+        changes: [
+          { kind: "insert", relation: caseRel, newRow: { Id: "4", id: "lower" } },
+          { kind: "insert", relation: caseRel, newRow: { Id: "0", id: "x" } },
+          {
+            kind: "update",
+            relation: caseRel,
+            oldRow: { Id: "2", id: "other" },
+            keyRow: { Id: "2" },
+            newRow: { Id: "2", id: "lower" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      };
+      await manager.applyTransaction(tx);
+
+      const seen: RowData[] = [];
+      for (let i = 0; i < 5 && seen.length < 2; i++) {
+        const next = await handler(
+          new Request(`http://localhost/v1/shape?table=t_case&where=${encodeURIComponent(`id = 'lower' OR "Id" > 2`)}&handle=${encodeURIComponent(handle)}&offset=${encodeURIComponent(offset)}`)
+        );
+        assert.equal(next.status, 200, await next.clone().text());
+        offset = next.headers.get("electric-offset")!;
+        for (const m of (await next.json()) as Message[]) if (m.value) seen.push(m.value);
+      }
+      assert.deepEqual(seen.map((v) => v.Id).sort(), ["2", "4"]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("a shape filter on only one of the two names", async () => {
+    const manager = new LiveQueryManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
+    const handler = createElectricHttpHandler({ liveQueryManager: manager });
+    try {
+      const byLower = await handler(new Request(shapeUrl("t_case", `id = 'other'`)));
+      assert.equal(byLower.status, 200);
+      const lowerRows = ((await byLower.json()) as Message[]).filter((m) => m.value);
+      assert.deepEqual(lowerRows.map((m) => m.value!.Id), ["2"]);
+
+      const byUpper = await handler(new Request(shapeUrl("t_case", `"Id" = 3`)));
+      assert.equal(byUpper.status, 200);
+      const upperRows = ((await byUpper.json()) as Message[]).filter((m) => m.value);
+      assert.deepEqual(upperRows.map((m) => m.value!.id), ["upper"]);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it("a live query reads both columns", async () => {
+    const manager = new LiveQueryManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
+    const handler = createLiveQueryHttpHandler({ liveQueryManager: manager });
+    try {
+      const sql = `SELECT "Id", id FROM t_case WHERE id <> 'other' ORDER BY "Id"`;
+      const res = await handler(
+        new Request(`http://localhost/v1/query?sql=${encodeURIComponent(sql)}&format=rows`)
+      );
+      assert.equal(res.status, 200, await res.clone().text());
+      const body = await res.text();
+      assert.match(body, /lower/);
+      assert.match(body, /upper/);
+      assert.doesNotMatch(body, /other/);
+    } finally {
+      manager.close();
+    }
+  });
+});
