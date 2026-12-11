@@ -38,6 +38,7 @@ import {
   type PgTransportStream,
 } from "../pg/wire.ts";
 import type { ShapeLogStore } from "../storage/interface.ts";
+import { isStorageWriteError } from "../storage/errors.ts";
 import { SqliteShapeLogStore } from "../storage/sqlite.ts";
 import type { SnapshotProvider } from "../types.ts";
 import { startSchemaWatcher } from "../pg/schema-watcher.ts";
@@ -469,6 +470,15 @@ export async function startElectricServer(
 
   let replicationConnected = !config.databaseUrl;
   let initialSlotReady = !config.databaseUrl;
+  // `/v1/health` answers 503 while the store cannot write (volume full, I/O error, #130):
+  // for 10 s after a write failed, in replication or in a request. Replication retries at
+  // most 5 s apart while it fails, which keeps it 503 for as long; a stored transaction
+  // ends it at once. With no traffic it lapses, so a load balancer that took the server
+  // out of rotation lets clients try again.
+  let storageFailedAt = -Infinity;
+  const STORAGE_FAILURE_HEALTH_MS = 10_000;
+  const isStorageFailing = (): boolean =>
+    performance.now() - storageFailedAt < STORAGE_FAILURE_HEALTH_MS;
   let healthDraining = false;
   const abortController = new AbortController();
   abortController.signal.addEventListener(
@@ -515,6 +525,9 @@ export async function startElectricServer(
       onDisconnected: () => {
         replicationConnected = false;
       },
+      onStorageState: (failing) => {
+        storageFailedAt = failing ? performance.now() : -Infinity;
+      },
     });
   }
 
@@ -547,6 +560,10 @@ export async function startElectricServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isHealthy: () => replicationConnected,
+    isStorageFailing,
+    onStorageWriteError: () => {
+      storageFailedAt = performance.now();
+    },
     isDraining: () => healthDraining,
     isReady: () => initialSlotReady,
     auth: effectiveShapeAuth,
@@ -805,11 +822,15 @@ export async function startElectricServer(
       }
       if (!resolvedAuth?.onRequest && isHealthProbe) {
         const isDrainingHealth = draining || healthDraining;
+        const storageFailing = isStorageFailing();
+        const healthy = replicationConnected && !storageFailing && !isDrainingHealth;
         const body = isDrainingHealth
           ? '{"status":"draining"}'
-          : replicationConnected
-            ? '{"status":"active"}'
-            : '{"status":"starting"}';
+          : storageFailing
+            ? '{"status":"storage_unavailable"}'
+            : replicationConnected
+              ? '{"status":"active"}'
+              : '{"status":"starting"}';
         const headers: Record<string, string> = {
           ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
@@ -818,10 +839,7 @@ export async function startElectricServer(
         if (isDrainingHealth && !isH2) {
           headers["connection"] = "close";
         }
-        res.writeHead(
-          replicationConnected && !isDrainingHealth ? 200 : 503,
-          headers
-        );
+        res.writeHead(healthy ? 200 : 503, headers);
         res.end(body);
         return;
       }
@@ -853,6 +871,22 @@ export async function startElectricServer(
           ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(body.length),
+        });
+        res.end(body);
+        return;
+      }
+
+      // The Fetch `Request` constructor throws on these methods, and both `/v1/query` and the
+      // shape auth hooks build one, so answer here before any of that runs. No endpoint
+      // supports them; refusing one reveals nothing, so it does not wait for authentication.
+      if (FETCH_FORBIDDEN_METHODS.has(method.toUpperCase())) {
+        const body = JSON.stringify({ message: `Method ${method} not allowed` });
+        res.writeHead(405, {
+          ...corsHeadersFor(req),
+          allow: "GET, POST, DELETE, OPTIONS",
+          "cache-control": "no-store",
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(Buffer.byteLength(body)),
         });
         res.end(body);
         return;
@@ -1917,6 +1951,9 @@ function createCleartextHttp1And2Server(opts: {
  */
 const HOST_HEADER_FORBIDDEN = /[\x00-\x20\x7f/\\?#@]/;
 
+/** Methods the Fetch `Request` constructor refuses ("forbidden methods" in the Fetch spec). */
+const FETCH_FORBIDDEN_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
+
 /**
  * Builds the request URL from the request target and the `Host` / `:authority` header,
  * or returns `null` when either is malformed (answered with 400).
@@ -2219,6 +2256,8 @@ async function runReplicationWithReconnect(opts: {
    * resolves to whether it exists now.
    */
   onPublicationMissing?: () => Promise<boolean>;
+  /** Called with true each time a transaction could not be stored, false once one is again. */
+  onStorageState?: (failing: boolean) => void;
 }): Promise<void> {
   const control: ReplicationControl = opts.control ?? newReplicationControl();
   let backoffMs = MIN_REPLICATION_BACKOFF_MS;
@@ -2226,6 +2265,7 @@ async function runReplicationWithReconnect(opts: {
   // Set when the stream showed that the database has another history than the store;
   // the next connect drops everything and starts from a fresh slot.
   let divergedReason: string | null = null;
+  let storageFailing = false;
 
   while (!opts.signal.aborted) {
     const client = PostgresWireClient.fromUrl(
@@ -2273,8 +2313,8 @@ async function runReplicationWithReconnect(opts: {
           // Mark `/v1/health` active and `initialSlotReady` ONLY after `START_REPLICATION`
           // receives `CopyBothResponse ('W')`, never before a `55006 slot is active` rejection!
           // The backoff is not reset here: a stream that fails right after it starts (a
-          // change Postgres cannot decode) would otherwise be retried 5 times a second.
-          connectedAt = Date.now();
+          // change Postgres cannot decode, or storage full) would otherwise be retried 5 times a second.
+          if (!storageFailing) connectedAt = Date.now();
           opts.onConnected();
         },
         onRelation: async (rel) => {
@@ -2288,6 +2328,14 @@ async function runReplicationWithReconnect(opts: {
         onTransaction: async (tx) => {
           if (verifier && verifier.onCommit(tx) === "skip") return;
           opts.liveQueryManager.applyTransaction(tx);
+          if (storageFailing) {
+            storageFailing = false;
+            backoffMs = 200;
+            opts.onStorageState?.(false);
+            console.error(
+              JSON.stringify({ level: "info", msg: "storage writable again, replication resumed" })
+            );
+          }
         },
         onStreamPosition: verifier
           ? (walEnd) => verifier.onStreamPosition(walEnd)
@@ -2324,6 +2372,11 @@ async function runReplicationWithReconnect(opts: {
       // slot ("replication slot ... is active", SQLSTATE 55006). It releases the slot
       // as soon as it stops, so retry at a short fixed interval to take over quickly.
       const slotBusy = message.includes("55006") || /slot .* is active/i.test(message);
+      const storageFailure = isStorageWriteError(err);
+      if (storageFailure) {
+        storageFailing = true;
+        opts.onStorageState?.(true);
+      }
       // Postgres could not decode a change because our publication did not exist when it
       // was written. That change stays in the slot and fails every attempt (even after a
       // restart, even once the publication is back), so start over from a fresh slot.
@@ -2343,7 +2396,7 @@ async function runReplicationWithReconnect(opts: {
       // Retry at once only to carry out a reset asked for during this attempt.
       const resetNow = control.woken && resetRequested;
       // Only a stream that stayed up for a while earns a fast first retry.
-      if (connectedAt > 0 && Date.now() - connectedAt >= STABLE_REPLICATION_MS) {
+      if (!storageFailure && connectedAt > 0 && Date.now() - connectedAt >= STABLE_REPLICATION_MS) {
         backoffMs = MIN_REPLICATION_BACKOFF_MS;
       }
       connectedAt = 0;
@@ -2353,15 +2406,21 @@ async function runReplicationWithReconnect(opts: {
           level: "warn",
           msg: resetNow
             ? "replication stream restarting from a fresh slot"
-            : "replication stream failed, reconnecting",
+            : storageFailure
+              ? "replication stream failed: could not store a transaction, reconnecting"
+              : "replication stream failed, reconnecting",
           error: message,
           ...(resetRequested ? { reason: control.forceReset } : {}),
           retryInMs,
         })
       );
       await sleepOrWake(retryInMs, opts.signal, control);
+      // Storage failures cap lower so the server notices room again within a few seconds.
       if (!slotBusy && !resetNow) {
-        backoffMs = Math.min(backoffMs * 2, MAX_REPLICATION_BACKOFF_MS);
+        backoffMs = Math.min(
+          backoffMs * 2,
+          storageFailure ? 5_000 : MAX_REPLICATION_BACKOFF_MS
+        );
       }
     } finally {
       if (control.client === client) control.client = null;

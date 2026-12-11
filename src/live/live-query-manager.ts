@@ -18,6 +18,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
 import { computeShapeKey } from "../engine/key.ts";
 import { PartitionRegistry } from "../engine/partitions.ts";
+import { isStorageWriteError } from "../storage/errors.ts";
 import {
   registerEqualityRoute,
   unregisterEqualityRoute,
@@ -1558,6 +1559,8 @@ export class LiveQueryManager {
         const stats = inst.compact(options);
         totalRemoved += stats.removedEntries;
       } catch (err) {
+        // No room to compact: leave every query as it is and try again next time.
+        if (isStorageWriteError(err)) return totalRemoved;
         this.isolateQueryError(
           inst,
           err instanceof Error ? err : new Error(String(err))
@@ -2098,6 +2101,7 @@ export class LiveQueryManager {
           try {
             inst.applyTransaction(tx, coercedCache, sharedDeltasArg);
           } catch (err) {
+            if (isStorageWriteError(err)) throw err;
             failing.push({
               inst,
               err: err instanceof Error ? err : new Error(String(err)),
@@ -2161,6 +2165,10 @@ export class LiveQueryManager {
         runBody();
       }
     } catch (err) {
+      // The store failing to write (volume full, I/O error) is not the queries' fault,
+      // and SQLite rolled back the whole transaction. Fail the WAL commit instead:
+      // nothing of it is stored, the LSN is not acknowledged, and Postgres resends it (#130).
+      if (isStorageWriteError(err)) throw err;
       const error = err instanceof Error ? err : new Error(String(err));
       // If the outer SQLite transaction rolled back, invalidate all affected shapes so
       // in-memory state never diverges from SQLite, and clean up truncated shapes.
@@ -4064,6 +4072,10 @@ export class LiveQueryManager {
       });
       inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
     } catch (err) {
+      // The store failing to write (volume full, I/O error) is not the queries' fault,
+      // and SQLite rolled back the whole transaction. Fail the WAL commit instead:
+      // nothing of it is stored, the LSN is not acknowledged, and Postgres resends it (#130).
+      if (isStorageWriteError(err)) throw err;
       const error = err instanceof Error ? err : new Error(String(err));
       if (this.byHandle.get(inst.handle) === inst) {
         this.isolateQueryError(inst, error);

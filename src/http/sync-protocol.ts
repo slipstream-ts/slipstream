@@ -21,7 +21,11 @@ export function getLiveClientCounts(): { longPoll: number; sse: number } {
   return { longPoll: activeLiveLongPollClients, sse: activeLiveSseClients };
 }
 import type { ReadRawChunkResult } from "../storage/interface.ts";
-import { PostgresQueryError } from "../pg/wire.ts";
+import {
+  POSTGRES_CONNECTION_ERROR_PREFIX,
+  PostgresConnectionError,
+  PostgresQueryError,
+} from "../pg/wire.ts";
 import type { ControlMessage, ShapeLogMessage } from "../types.ts";
 import {
   baseCorsHeaders,
@@ -322,9 +326,21 @@ export function retryableUnavailablePlan(
   return plan;
 }
 
-/** SQLSTATE classes and codes that mean "try again", not "your request is wrong". */
+/**
+ * SQLSTATE classes and codes that mean "try again", not "your request is wrong".
+ * `08P01` (protocol violation) is in the connection class but is not an outage: Postgres
+ * raises it for a message it cannot accept, such as a NUL byte inside a string or a bind
+ * with the wrong number of parameters, and sending the same request again fails the same way.
+ * Class `28` (invalid authorization) and `3D000` (database does not exist) only happen while
+ * connecting, so they mean the server's own database settings are broken, not the request.
+ */
 const TRANSIENT_SQLSTATE =
-  /^(?:08...|53...|57...|40001|40P01|55P03|55006)$/;
+  /^(?:08(?!P01)...|28...|3D000|53...|57...|40001|40P01|55P03|55006)$/;
+
+/** `PostgresConnectionError`, also after crossing the snapshot worker as a plain `Error`. */
+const CONNECTION_ERROR_MESSAGE = new RegExp(
+  `(?:^|: )${POSTGRES_CONNECTION_ERROR_PREFIX}`
+);
 
 /** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
 const TRANSIENT_CONNECTION_MESSAGE =
@@ -332,11 +348,13 @@ const TRANSIENT_CONNECTION_MESSAGE =
 
 export function isTransientDatabaseError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
+  if (err instanceof PostgresConnectionError) return true;
   const sqlState =
     err instanceof PostgresQueryError
       ? err.code
       : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
   if (sqlState) return TRANSIENT_SQLSTATE.test(sqlState);
+  if (CONNECTION_ERROR_MESSAGE.test(err.message)) return true;
   const errno = (err as NodeJS.ErrnoException).code;
   if (typeof errno === "string" && TRANSIENT_CONNECTION_MESSAGE.test(errno)) {
     return true;

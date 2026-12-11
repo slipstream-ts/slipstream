@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { isTransientDatabaseError } from "../src/http/handler.ts";
 import { startElectricServer } from "../src/http/server.ts";
-import { PostgresQueryError } from "../src/pg/wire.ts";
+import { PostgresConnectionError, PostgresQueryError } from "../src/pg/wire.ts";
 import type { RelationInfo } from "../src/types.ts";
 
 const itemsRel: RelationInfo = {
@@ -116,6 +116,13 @@ describe("isTransientDatabaseError", () => {
       pg("57P01"),
       pg("57P03"),
       pg("40001"),
+      // Connection-only failures (#82): wrong password, missing database, TLS, DNS.
+      pg("28P01"),
+      pg("3D000"),
+      new PostgresConnectionError(new Error("self-signed certificate")),
+      new PostgresConnectionError(new Error("PostgreSQL server refused SSL connection")),
+      new Error("PostgreSQL connection failed: getaddrinfo ENOTFOUND db.internal"),
+      new Error("Snapshot worker failed: PostgreSQL connection failed: certificate has expired"),
       new Error(
         "Postgres query error (57P02): terminating connection because of crash of another server process"
       ),
@@ -130,8 +137,15 @@ describe("isTransientDatabaseError", () => {
       pg("42P01"),
       pg("42703"),
       pg("22P02"),
+      // Protocol violation: a NUL byte in a string or a bind with too many parameters.
+      pg("08P01"),
+      new Error(
+        "Postgres query error (08P01): bind message supplies 2 parameters, but prepared statement \"\" requires 1"
+      ),
       new Error('Postgres query error (42601): syntax error at or near "FROM"'),
       new Error('Relation "public"."nope" does not exist'),
+      // A query error that merely quotes the connection prefix is still the query's fault.
+      new Error("Postgres query error (22P02): invalid input: PostgreSQL connection failed: y"),
       new Error("something else entirely"),
       "not an error",
       null,

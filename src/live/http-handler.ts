@@ -31,6 +31,7 @@ import {
   parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
+import { isTransientDatabaseError } from "../http/handler.ts";
 import { compareOffsets, isValidShapeOffset } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import type { ControlMessage } from "../types.ts";
@@ -1502,6 +1503,33 @@ function mapQueryErrorToResponse(
     // A table the server will not publish (#110): the request asks for it, so it is the
     // request that cannot be served.
     return jsonResponse({ message: err.message }, 400, sendCacheHeaders);
+  }
+  // Postgres unreachable, refusing TLS, restarting or out of connections. The driver's
+  // text names the database host and TLS settings, so it goes to the log, not the client.
+  if (isTransientDatabaseError(err)) {
+    console.error(
+      JSON.stringify({
+        level: "warn",
+        msg: "live query could not reach the database",
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    const res = jsonResponse(
+      { message: "Database is temporarily unavailable, retry shortly" },
+      503,
+      false
+    );
+    res.headers.set("retry-after", "1");
+    return res;
+  }
+  // Backstop for the nesting limit in `parseLiveSelectSync`: a statement that still
+  // overflows the stack in some walk is too complex, which is the request's fault.
+  if (err instanceof RangeError && /call stack/i.test(err.message)) {
+    return jsonResponse(
+      { message: "Live SQL query is too deeply nested" },
+      400,
+      sendCacheHeaders
+    );
   }
   const message = err instanceof Error ? err.message : String(err);
   if (/does not exist/i.test(message)) {

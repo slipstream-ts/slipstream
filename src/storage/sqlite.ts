@@ -9,6 +9,7 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { SqliteTransactionLostError } from "./errors.ts";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
   fitIntoChunk,
@@ -713,6 +714,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     try {
       const res = fn();
       if (this.lazyBatchBegun) {
+        // See withWriteTx: a caught write failure can leave no transaction to commit.
+        if (!this.db.isTransaction) throw new SqliteTransactionLostError();
         this.stmts.commit.run();
         this.writeTxDepth--;
       }
@@ -752,15 +755,26 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       result = fn();
     } catch (err) {
       this.writeTxDepth--;
-      if (nested) {
-        this.stmts.rollbackToSavepoint.run();
-        this.stmts.releaseSavepoint.run();
-      } else {
-        this.stmts.rollback.run();
+      try {
+        if (nested) {
+          this.stmts.rollbackToSavepoint.run();
+          this.stmts.releaseSavepoint.run();
+        } else {
+          this.stmts.rollback.run();
+        }
+      } catch (rollbackErr) {
+        // After SQLITE_FULL, SQLITE_IOERR and a few others SQLite may already have rolled
+        // back the whole transaction, savepoints included, so there is nothing left to
+        // undo. Report the error that caused it, not "no such savepoint" (#130).
+        if (this.db.isTransaction) throw rollbackErr;
       }
       throw err;
     }
     this.writeTxDepth--;
+    // A write inside `fn` failed and SQLite undid the whole transaction, but the error was
+    // caught (a per-query isolation, say). Everything after it ran outside the transaction;
+    // fail the unit so the caller does not take it as stored (#130).
+    if (!this.db.isTransaction) throw new SqliteTransactionLostError();
     if (nested) {
       this.stmts.releaseSavepoint.run();
     } else {
