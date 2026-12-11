@@ -2292,24 +2292,20 @@ export class LiveQueryInstance {
     const fence = this.tableFences.get(plan.tableKey);
     if (!fence || !this.shouldApplyTxToFence(tx, fence)) return;
 
-    const beforeTxByKey = new Map<string, RowData | undefined>();
-    const txOverlay = new Map<string, RowData | null>();
+    const txOverlay = new Map<string, { before: RowData | undefined; current: RowData | null }>();
 
     const getEffectiveRow = (key: string): RowData | undefined => {
-      if (txOverlay.has(key)) {
-        return txOverlay.get(key) ?? undefined;
-      }
-      return this.store.getRowState(this.handle, key) ?? undefined;
+      const entry = txOverlay.get(key);
+      if (entry) return entry.current ?? undefined;
+      const row = this.store.getRowState(this.handle, key);
+      if (row) txOverlay.set(key, { before: row, current: row });
+      return row ?? undefined;
     };
 
-    const setEffectiveRow = (key: string, nextVal: RowData | null): void => {
-      if (!beforeTxByKey.has(key)) {
-        beforeTxByKey.set(
-          key,
-          this.store.getRowState(this.handle, key) ?? undefined
-        );
-      }
-      txOverlay.set(key, nextVal);
+    const setEffectiveRow = (key: string, current: RowData | null): void => {
+      const entry = txOverlay.get(key);
+      if (entry) entry.current = current;
+      else txOverlay.set(key, { before: this.store.getRowState(this.handle, key) ?? undefined, current });
     };
 
     let touchedTable = false;
@@ -2330,9 +2326,7 @@ export class LiveQueryInstance {
         for (const existingKey of currentKeys) {
           setEffectiveRow(existingKey, null);
         }
-        for (const [k, v] of txOverlay) {
-          if (v !== null) setEffectiveRow(k, null);
-        }
+        for (const entry of txOverlay.values()) entry.current = null;
         continue;
       }
 
@@ -2504,8 +2498,7 @@ export class LiveQueryInstance {
     > = [];
     const silentFullRowMutations: RowStateMutation[] = [];
 
-    for (const [key, finalVal] of txOverlay) {
-      const beforeVal = beforeTxByKey.get(key);
+    for (const [key, { before: beforeVal, current: finalVal }] of txOverlay) {
       if (beforeVal === undefined && finalVal !== null) {
         ops.push({
           operation: "insert",
