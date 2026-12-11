@@ -18,6 +18,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
 import { computeShapeKey } from "../engine/key.ts";
 import { PartitionRegistry } from "../engine/partitions.ts";
+import { isStorageWriteError } from "../storage/errors.ts";
 import {
   registerEqualityRoute,
   unregisterEqualityRoute,
@@ -74,6 +75,7 @@ import {
   LiveQueryInstance,
   recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
+  type LiveQueryRollbackPoint,
   type PreCoercedChangeCache,
   type TableSnapshotMeta,
 } from "./live-query-instance.ts";
@@ -1033,6 +1035,11 @@ export class LiveQueryManager {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
   private readonly ownsIvmStore: boolean;
+  /**
+   * Whether the operator state rolls back with the shape log's store transaction. Only
+   * then can a WAL commit that failed to store keep the queries it reached (#130).
+   */
+  private readonly ivmRollsBackWithStore: boolean;
   private readonly deferPublicationRestore: boolean;
   private readonly rehydrateMode: "persisted" | "resnapshot";
   private readonly snapshotBatchSize: number;
@@ -1156,6 +1163,13 @@ export class LiveQueryManager {
         this.ownsIvmStore = true;
       }
     }
+    this.ivmRollsBackWithStore = this.ivmStore.sharesTransactionsWith(
+      (
+        options.store as unknown as {
+          getSharedSqliteHandle?: () => SharedSqliteDatabase;
+        }
+      ).getSharedSqliteHandle?.()
+    );
     this.rehydrateMode =
       options.rehydrateMode ??
       (this.ivmStore.isPersistentDisk() ? "persisted" : "resnapshot");
@@ -1558,6 +1572,19 @@ export class LiveQueryManager {
         const stats = inst.compact(options);
         totalRemoved += stats.removedEntries;
       } catch (err) {
+        if (isStorageWriteError(err)) {
+          // No room to compact. A plain compaction is one store transaction, so the
+          // query is as it was. A purge then rewrites the query's log in several
+          // commits, and one may have failed part way: rebuild that query.
+          if (options?.purgeTombstones) {
+            this.isolateQueryError(
+              inst,
+              err instanceof Error ? err : new Error(String(err))
+            );
+          }
+          // Stop here and try the rest again next time.
+          return totalRemoved;
+        }
         this.isolateQueryError(
           inst,
           err instanceof Error ? err : new Error(String(err))
@@ -1918,23 +1945,33 @@ export class LiveQueryManager {
       ? { ...rawTx, changes: expandedChanges }
       : rawTx;
 
+    // Kept to put back if the store transaction rolls back: Postgres then sends this
+    // commit again, and nothing may claim it was seen or applied before that.
+    const prevGlobalLastSeenLsn = this.globalLastSeenLsn;
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
     }
 
     const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
+    /** Each query this commit reached, with its in-memory state from before. */
+    const appliedInstances = new Map<LiveQueryInstance, LiveQueryRollbackPoint>();
+    // Snapshots in flight get this commit only once it is stored: one that rolls back
+    // is sent again, and buffering it twice would replay it twice (#130).
+    const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
+    const prevSharedEntryLsns = new Map<{ lastAppliedLsn: bigint }, bigint>();
     const affectedInFlightPhase2 = new Set<{
       inst: LiveQueryInstance;
       error: Error | null;
     }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
+    /** Shared joins this commit wrote to, to rebuild if their state cannot roll back. */
+    const sharedEntriesWritten = new Set<SharedRightJoinEntry>();
 
     const truncatedInstances: LiveQueryInstance[] = [];
     const runBody = () => {
       this.ivmStore.runInLazyBatch(() => {
       if (this.inFlightWalBuffersByTable.size > 0 && tx.changes.length > 0) {
-        const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
         for (const change of tx.changes) {
           if (change.kind === "truncate") {
             for (const rel of change.relations) {
@@ -1953,9 +1990,6 @@ export class LiveQueryManager {
               for (const buf of bucket) matchingWalBuffers.add(buf);
             }
           }
-        }
-        for (const buf of matchingWalBuffers) {
-          buf.push(tx, coercedCache);
         }
       }
 
@@ -2084,8 +2118,11 @@ export class LiveQueryManager {
       }
 
       // 3. Execute ONLY the `affected` query circuits while `(sharedHandle, 0)` still holds `B_old`,
-      //    then commit `externalSharedDeltas` ONCE in `finally`!
-      try {
+      //    then commit `externalSharedDeltas` ONCE after them.
+      // Only an error that fails the whole commit gets out of this loop (a storage error).
+      // Nothing more is written then: SQLite may already have rolled the transaction back,
+      // and a write now would run, and stay, outside it (#130).
+      {
         const sharedDeltasArg =
           externalSharedDeltas.size > 0 ? externalSharedDeltas : undefined;
         for (const inst of affected) {
@@ -2095,9 +2132,13 @@ export class LiveQueryManager {
             this.hardEvictInstance(inst);
             continue;
           }
+          if (!appliedInstances.has(inst)) {
+            appliedInstances.set(inst, inst.captureRollbackPoint());
+          }
           try {
             inst.applyTransaction(tx, coercedCache, sharedDeltasArg);
           } catch (err) {
+            if (isStorageWriteError(err)) throw err;
             failing.push({
               inst,
               err: err instanceof Error ? err : new Error(String(err)),
@@ -2118,13 +2159,20 @@ export class LiveQueryManager {
             }
           }
         }
-      } finally {
+      }
+      {
+        for (const entry of activeSharedEntriesForTx) {
+          sharedEntriesWritten.add(entry);
+        }
         for (const [sharedHandle, deltaB] of externalSharedDeltas) {
           this.ivmStore.commitSharedDeltaMap(sharedHandle, deltaB);
         }
         if (tx.lsn > 0n) {
           for (const entry of activeSharedEntriesForTx) {
             if (tx.lsn > entry.lastAppliedLsn) {
+              if (!prevSharedEntryLsns.has(entry)) {
+                prevSharedEntryLsns.set(entry, entry.lastAppliedLsn);
+              }
               entry.lastAppliedLsn = tx.lsn;
             }
             this.ivmStore.updateQueryLastAppliedLsn(
@@ -2161,14 +2209,14 @@ export class LiveQueryManager {
         runBody();
       }
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      // If the outer SQLite transaction rolled back, invalidate all affected shapes so
-      // in-memory state never diverges from SQLite, and clean up truncated shapes.
-      for (const inst of affected) {
-        if (!inst.isInvalidated()) {
-          this.isolateQueryError(inst, error);
-        }
+      // Restore in-memory shared-join replay fences so a rolled-back transaction is
+      // never skipped when Postgres resends it after recovery.
+      for (const [entry, prevLsn] of prevSharedEntryLsns) {
+        entry.lastAppliedLsn = prevLsn;
       }
+      this.globalLastSeenLsn = prevGlobalLastSeenLsn;
+      // Clean up shapes that were already evicted in memory for TRUNCATE so a
+      // rolled-back SQLite transaction cannot rehydrate them as live on restart.
       for (const inst of truncatedInstances) {
         try {
           this.store.deleteShape(inst.handle);
@@ -2176,7 +2224,63 @@ export class LiveQueryManager {
           // Best-effort cleanup
         }
       }
+      // The store failing to write (volume full, I/O error) is not the queries' fault,
+      // and SQLite rolled back the whole transaction. Fail the WAL commit instead:
+      // nothing of it is stored, the LSN is not acknowledged, and Postgres resends it (#130).
+      if (isStorageWriteError(err) && !this.ivmRollsBackWithStore) {
+        // The operator state is in its own database, which committed on its own: the
+        // queries this commit reached would count it again when it is resent. Rebuild
+        // them, and the shared joins it wrote to, from a fresh snapshot instead.
+        const error = err instanceof Error ? err : new Error(String(err));
+        const toDrop = new Set<LiveQueryInstance>(affected);
+        for (const entry of sharedEntriesWritten) {
+          for (const qh of entry.refHandles) {
+            const sub = this.byHandle.get(qh);
+            if (sub) toDrop.add(sub);
+          }
+        }
+        for (const inst of toDrop) {
+          if (!inst.isInvalidated()) this.isolateQueryError(inst, error);
+        }
+        for (const state of affectedInFlightPhase2) {
+          if (state.error === null) state.error = error;
+        }
+        throw err;
+      }
+      if (isStorageWriteError(err)) {
+        // SQLite put back the rows and operator state; put back what it does not hold.
+        for (const [inst, point] of appliedInstances) {
+          if (inst.isInvalidated()) continue;
+          try {
+            inst.discardRolledBackApply(point);
+          } catch (resyncErr) {
+            this.isolateQueryError(
+              inst,
+              resyncErr instanceof Error ? resyncErr : new Error(String(resyncErr))
+            );
+          }
+        }
+        // A query whose snapshot is still loading took this commit's shared-join changes
+        // in memory. Fail that snapshot (503, the client retries) rather than keep them.
+        const storageErr = err instanceof Error ? err : new Error(String(err));
+        for (const state of affectedInFlightPhase2) {
+          if (state.error === null) state.error = storageErr;
+        }
+        throw err;
+      }
+      const error = err instanceof Error ? err : new Error(String(err));
+      // If the outer SQLite transaction rolled back, invalidate all affected shapes so
+      // in-memory state never diverges from SQLite.
+      for (const inst of affected) {
+        if (!inst.isInvalidated()) {
+          this.isolateQueryError(inst, error);
+        }
+      }
       throw err;
+    }
+
+    for (const buf of matchingWalBuffers) {
+      buf.push(tx, coercedCache);
     }
   }
 
@@ -4064,6 +4168,10 @@ export class LiveQueryManager {
       });
       inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
     } catch (err) {
+      // Also for a storage failure (#130): these transactions were buffered while the
+      // snapshot ran and Postgres will not send them again, so a query that keeps running
+      // without them is missing changes for good. Drop it (409 for its followers); the
+      // error still reaches the caller, which answers a storage failure with 503.
       const error = err instanceof Error ? err : new Error(String(err));
       if (this.byHandle.get(inst.handle) === inst) {
         this.isolateQueryError(inst, error);

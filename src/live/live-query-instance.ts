@@ -66,6 +66,7 @@ import {
   type CompiledColumnMeta,
   type CompiledLiveSqlCircuit,
   type ExternalSharedDeltaMap,
+  type LiveCircuitAccounting,
   type IncrementalChangeOp,
   type SharedRightTableDescriptor,
   type TableSchemaCatalog,
@@ -95,6 +96,18 @@ export interface TableSnapshotMeta {
   readonly relation: RelationInfo;
   readonly lsn: bigint;
   readonly pgSnapshot?: PgSnapshot;
+}
+
+/** In-memory state of a query from before a WAL apply, to put back if its store transaction rolls back. */
+export interface LiveQueryRollbackPoint {
+  globalLastSeenLsn: bigint;
+  circuit: CompiledLiveSqlCircuit | null;
+  accounting?: LiveCircuitAccounting;
+  /** Log positions; an apply moves them as it writes entries or compacts. */
+  latestOffset: ShapeLogOffset;
+  snapshotEndOffset: ShapeLogOffset;
+  minValidOffset: string;
+  nextAutoCompactAt: number;
 }
 
 /**
@@ -1027,6 +1040,44 @@ export class LiveQueryInstance {
 
   public getGlobalLastSeenLsn(): bigint {
     return this.globalLastSeenLsn;
+  }
+
+  /**
+   * The store transaction that held this query's last WAL apply rolled back (#130), and
+   * Postgres will send that commit again. SQLite put back the rows and the operator
+   * state; put back what lives only in memory, so the resent commit is applied as new.
+   */
+  public discardRolledBackApply(point: LiveQueryRollbackPoint): void {
+    this.globalLastSeenLsn = point.globalLastSeenLsn;
+    // The log entries are gone: a waiter at the last stored offset must wait again, not
+    // be told of changes that it can never read.
+    this.latestOffset = point.latestOffset;
+    this.snapshotEndOffset = point.snapshotEndOffset;
+    this.minValidOffset = point.minValidOffset;
+    this.nextAutoCompactAt = point.nextAutoCompactAt;
+    if (this.circuit !== point.circuit) {
+      // Rebuilt during the apply: no state from before to go back to.
+      throw new Error("live query circuit changed in a rolled-back WAL apply");
+    }
+    if (this.circuit && point.accounting) {
+      this.circuit.restoreAccounting(point.accounting);
+    }
+    if (this.circuit?.hasOrderBy) {
+      this.currentOutputRanks = computeRankMap(this.circuit.getKeyedRowMap(), true);
+    }
+  }
+
+  /** What `discardRolledBackApply` puts back; taken before a WAL apply. */
+  public captureRollbackPoint(): LiveQueryRollbackPoint {
+    return {
+      globalLastSeenLsn: this.globalLastSeenLsn,
+      circuit: this.circuit,
+      accounting: this.circuit?.saveAccounting(),
+      latestOffset: this.latestOffset,
+      snapshotEndOffset: this.snapshotEndOffset,
+      minValidOffset: this.minValidOffset,
+      nextAutoCompactAt: this.nextAutoCompactAt,
+    };
   }
 
   public advanceGlobalLastSeenLsn(lsn: bigint): void {

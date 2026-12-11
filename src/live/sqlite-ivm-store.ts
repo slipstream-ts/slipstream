@@ -1133,6 +1133,14 @@ export class SqliteIvmStateStore {
     };
   }
 
+  /**
+   * Whether this store writes inside `shared`'s transactions, so that a rollback of the
+   * shape log also rolls back the operator state.
+   */
+  public sharesTransactionsWith(shared: SharedSqliteDatabase | undefined): boolean {
+    return this.sharedTx !== null && shared !== undefined && shared.db === this.db;
+  }
+
   public isPersistentDisk(): boolean {
     return this.filename !== ":memory:" && this.filename !== "";
   }
