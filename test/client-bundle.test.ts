@@ -729,6 +729,42 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     }
   });
 
+  it("decodes single and multiline SSE events together across chunk boundaries", async () => {
+    const { consumeSseStreamAtomic, createLiveRequestWatchdog } = await import(
+      "../src/client/transport.ts"
+    );
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of [
+          'data:{"key":"a","value":{},"headers":{"operation":"insert"}}\r',
+          '\n\r\n: comment\nid: 1\ndata: {"key":"b",\ndata:"value":{},',
+          '\ndata: "headers":{"operation":"insert"}}\n\n',
+          'data: {"headers":{"control":"up-to-date"}}\r\r',
+          'data: {"headers":{"control":"up-to-date"}}\n\n',
+        ]) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    });
+    const watchdog = createLiveRequestWatchdog(new AbortController().signal, false);
+    const batches: string[][] = [];
+    try {
+      await consumeSseStreamAtomic({
+        body,
+        watchdog,
+        initialOffset: "0_0",
+        responseHeaderOffset: null,
+        onMustRefetch: () => assert.fail("unexpected reset"),
+        onUpToDateBatch(messages) {
+          batches.push(messages.map((msg) => "key" in msg ? msg.key : "control"));
+        },
+      });
+      assert.deepEqual(batches, [["a", "b", "control"], ["control"]]);
+    } finally {
+      watchdog.stop();
+    }
+  });
+
   it("commits SSE batches atomically on up-to-date (#4836), preserves monotonic multi-op offsets (#4807), and recovers silent SSE streams via watchdog (#4840)", async () => {
     clearShapeCaches();
     assert.equal(advanceOffsetMonotonic("100_2", "100_0"), "100_2");

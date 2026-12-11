@@ -758,10 +758,8 @@ export async function consumeSseStreamAtomic(
         text = text.slice(1);
       }
     }
-    if (text.endsWith("\r")) {
-      trailingCr = true;
-      text = text.slice(0, -1) + "\n";
-    }
+    // Normalize once so two trailing CRs remain two line breaks.
+    trailingCr = text.endsWith("\r");
     buffer += text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   };
 
@@ -810,21 +808,21 @@ export async function consumeSseStreamAtomic(
         buffer = buffer.slice(boundary + 2);
         boundary = buffer.indexOf("\n\n");
 
-        const dataLines: string[] = [];
-        const lines = eventBlock.split("\n");
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i]!;
-          if (line.length === 0 || line.startsWith(":")) continue;
-          if (line.startsWith("data:")) {
-            const after = line.slice(5);
-            dataLines.push(after.startsWith(" ") ? after.slice(1) : after);
+        let data: string | undefined;
+        if (eventBlock.startsWith("data:") && !eventBlock.includes("\n")) {
+          data = eventBlock.slice(5);
+        } else {
+          for (const line of eventBlock.split("\n")) {
+            if (!line.startsWith("data:")) continue;
+            const value = line.slice(line.startsWith("data: ") ? 6 : 5);
+            data = data === undefined ? value : data + "\n" + value;
           }
         }
-        if (dataLines.length === 0) continue;
+        if (data === undefined) continue;
 
         let parsed: ShapeLogMessage | ShapeLogMessage[];
         try {
-          parsed = JSON.parse(dataLines.join("\n")) as
+          parsed = JSON.parse(data) as
             | ShapeLogMessage
             | ShapeLogMessage[];
         } catch (parseErr) {
