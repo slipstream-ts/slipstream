@@ -52,20 +52,34 @@ describe("Built-in /dashboard status page", () => {
     });
 
     try {
-      // Static HTML shell is accessible without auth and carries strict CSP + website branding
+      // Static HTML shell + React JS/CSS assets are accessible without auth under strict CSP
       const htmlRes = await fetch(`${server.url}/dashboard`);
       assert.equal(htmlRes.status, 200);
       assert.match(htmlRes.headers.get("content-type") ?? "", /text\/html/);
       assert.equal(htmlRes.headers.get("x-frame-options"), "DENY");
       assert.match(
         htmlRes.headers.get("content-security-policy") ?? "",
-        /default-src 'none'/
+        /default-src 'none'; script-src 'self'; style-src 'self'/
       );
       const html = await htmlRes.text();
       assert.match(html, /electric-ts/);
-      assert.match(html, /#1f69eb/);
-      assert.match(html, /#040507/);
+      assert.match(html, /\/dashboard\/app\.js/);
+      assert.match(html, /\/dashboard\/app\.css/);
       assert.doesNotMatch(html, /top-secret-token/);
+
+      const cssRes = await fetch(`${server.url}/dashboard/app.css`);
+      assert.equal(cssRes.status, 200);
+      assert.match(cssRes.headers.get("content-type") ?? "", /text\/css/);
+      const css = await cssRes.text();
+      assert.match(css, /#1f69eb/);
+      assert.match(css, /#040507/);
+
+      const jsRes = await fetch(`${server.url}/dashboard/app.js`);
+      assert.equal(jsRes.status, 200);
+      assert.match(jsRes.headers.get("content-type") ?? "", /application\/javascript/);
+      const js = await jsRes.text();
+      assert.ok(js.length > 10_000);
+      assert.doesNotMatch(js, /top-secret-token/);
 
       // API rejects missing or wrong secret
       const unauth = await fetch(`${server.url}/dashboard/api/stats`);

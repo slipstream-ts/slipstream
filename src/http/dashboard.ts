@@ -26,7 +26,8 @@ import {
   type PgTransportStream,
 } from "../pg/wire.ts";
 import type { ShapeLogStore } from "../storage/interface.ts";
-import { DASHBOARD_HTML } from "./dashboard-page.ts";
+import { DASHBOARD_CSS, DASHBOARD_JS } from "./dashboard-assets.generated.ts";
+import { renderDashboardHtml } from "./dashboard-page.ts";
 
 export type DashboardNodeRequest = http.IncomingMessage | http2.Http2ServerRequest;
 export type DashboardNodeResponse = http.ServerResponse | http2.Http2ServerResponse;
@@ -137,6 +138,9 @@ const PG_CACHE_MS = 10_000;
 export function createDashboard(options: DashboardOptions): ElectricDashboard {
   const basePath = (options.basePath ?? "/dashboard").replace(/\/+$/, "");
   const apiPrefix = `${basePath}/api/`;
+  const appJsPath = `${basePath}/app.js`;
+  const appCssPath = `${basePath}/app.css`;
+  const dashboardHtml = renderDashboardHtml(basePath);
   const maxShapes = options.maxShapes ?? 500;
   const { liveQueryManager, store } = options;
   const secretBuf = options.secret ? Buffer.from(options.secret) : null;
@@ -377,7 +381,13 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
   }
 
   function isDashboardPath(pathname: string): boolean {
-    return pathname === basePath || pathname === `${basePath}/` || pathname.startsWith(apiPrefix);
+    return (
+      pathname === basePath ||
+      pathname === `${basePath}/` ||
+      pathname === appJsPath ||
+      pathname === appCssPath ||
+      pathname.startsWith(apiPrefix)
+    );
   }
 
   async function handle(request: Request): Promise<Response | null> {
@@ -385,11 +395,28 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
     const { pathname } = url;
     if (!isDashboardPath(pathname)) return null;
 
+    if (pathname === appJsPath || pathname === appCssPath) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return json({ error: "Method not allowed" }, 405);
+      }
+      const isJs = pathname === appJsPath;
+      return new Response(request.method === "HEAD" ? null : isJs ? DASHBOARD_JS : DASHBOARD_CSS, {
+        status: 200,
+        headers: {
+          "content-type": isJs
+            ? "application/javascript; charset=utf-8"
+            : "text/css; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        },
+      });
+    }
+
     if (!pathname.startsWith(apiPrefix)) {
       if (request.method !== "GET" && request.method !== "HEAD") {
         return json({ error: "Method not allowed" }, 405);
       }
-      return new Response(request.method === "HEAD" ? null : DASHBOARD_HTML, {
+      return new Response(request.method === "HEAD" ? null : dashboardHtml, {
         status: 200,
         headers: {
           "content-type": "text/html; charset=utf-8",
@@ -398,7 +425,7 @@ export function createDashboard(options: DashboardOptions): ElectricDashboard {
           "x-frame-options": "DENY",
           "referrer-policy": "no-referrer",
           "content-security-policy":
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         },
       });
     }

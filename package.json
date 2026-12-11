@@ -27,6 +27,7 @@
   },
   "scripts": {
     "start": "node src/cli.ts",
+    "build:dashboard": "node scripts/build-dashboard.ts",
     "deploy": "node scripts/deploy.ts",
     "deploy:railway": "node scripts/deploy.ts railway",
     "deploy:fly": "node scripts/deploy.ts fly",
@@ -54,6 +55,11 @@
     "@types/node": "^22.13.0",
     "@types/pg": "^8.23.1",
     "@types/pg-cursor": "^2.7.2",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^5.8.0"
   },
   "license": "Apache-2.0",
