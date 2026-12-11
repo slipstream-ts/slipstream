@@ -642,6 +642,10 @@ export class PostgresWireClient {
           sock.once("secureConnect", onSecure);
           sock.once("error", onErr);
         });
+        (tlsSocket as unknown as { connect: () => tls.TLSSocket }).connect = () => {
+          queueMicrotask(() => tlsSocket.emit("connect"));
+          return tlsSocket;
+        };
         client = await tryConnect(false, tlsSocket);
       } else {
         throw new Error(
