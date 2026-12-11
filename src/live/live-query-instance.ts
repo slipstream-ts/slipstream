@@ -52,6 +52,8 @@ import {
   type TableSnapshot,
   type WalChange,
 } from "../types.ts";
+import { RawChunkCache } from "../engine/raw-chunk-cache.ts";
+import { ReadRefusedError, readGateFor } from "../engine/read-gate.ts";
 import type { WaitResult } from "../engine/waiters.ts";
 import { parseLiveSelectSync, type ParsedLiveSelect } from "./pg-ast.ts";
 import {
@@ -383,6 +385,7 @@ const EMPTY_TABLE_DELTAS: ReadonlyMap<string, Array<[RowData, number]>> =
   new Map();
 
 export class LiveQueryInstance {
+  private readonly rawChunkCache = new RawChunkCache();
   public readonly handle: string;
   public readonly queryKey: string;
   public readonly sql: string;
@@ -793,6 +796,7 @@ export class LiveQueryInstance {
    * recent deltas so active polling clients continue without `409` resets.
    */
   public compact(options?: CompactionOptions): CompactionStats {
+    this.rawChunkCache.clear();
     const prevTotal = this.store.getEntryCount(this.handle);
     const keepTailCount = options?.keepTailCount ?? this.autoCompactKeepTail;
     let stats = this.store.compact(this.handle, {
@@ -1223,6 +1227,7 @@ export class LiveQueryInstance {
         }
 
         if (entries.length > 0) {
+          this.rawChunkCache.clear();
           this.store.appendBatch(
             this.handle,
             entries,
@@ -1335,6 +1340,7 @@ export class LiveQueryInstance {
             : "0_0";
         this.snapshotEndOffset = initialLatestOffset;
         this.latestOffset = initialLatestOffset;
+        this.rawChunkCache.clear();
         this.store.appendBatch(
           this.handle,
           finalEntries,
@@ -1354,6 +1360,7 @@ export class LiveQueryInstance {
           offset: snapEndOffset,
         };
         const snapEndJson = JSON.stringify(snapEndControl);
+        this.rawChunkCache.clear();
         this.store.appendBatch(
           this.handle,
           [
@@ -1463,6 +1470,7 @@ export class LiveQueryInstance {
         opIdx++;
 
         if (entries.length >= STREAM_FLUSH_BATCH_SIZE) {
+          this.rawChunkCache.clear();
           this.store.appendBatch(
             this.handle,
             entries,
@@ -1504,6 +1512,7 @@ export class LiveQueryInstance {
           opIdx > 0 || entries.length > 0 ? snapEndOffset : "0_0";
         this.snapshotEndOffset = initialLatestOffset;
         this.latestOffset = initialLatestOffset;
+        this.rawChunkCache.clear();
         this.store.appendBatch(
           this.handle,
           entries,
@@ -1534,6 +1543,7 @@ export class LiveQueryInstance {
           byteSize: Buffer.byteLength(snapEndJson, "utf8"),
         });
 
+        this.rawChunkCache.clear();
         this.store.appendBatch(
           this.handle,
           entries,
@@ -2516,6 +2526,7 @@ export class LiveQueryInstance {
     if (this.invalidated) return;
     this.invalidated = true;
     this.replacementHandle = replacementHandle ?? null;
+    this.rawChunkCache.clear();
     this.circuit = null;
     this.statelessPlan = null;
     this.currentOutputRanks.clear();
@@ -2551,7 +2562,17 @@ export class LiveQueryInstance {
     if (!this.initialized || this.invalidated) return null;
     if (this.isOffsetBelowPurgedWatermark(afterOffset)) return null;
     this.touch();
-    return this.store.readChunkRaw(this.handle, afterOffset, limit);
+    return this.rawChunkCache.read(afterOffset, limit, () => {
+      if (
+        this.rawChunkCache.sawLargeRead &&
+        (afterOffset === "-1" ||
+          compareOffsets(afterOffset, this.latestOffset) < 0) &&
+        readGateFor(this.store)?.refusingLargeReads
+      ) {
+        throw new ReadRefusedError();
+      }
+      return this.store.readChunkRaw(this.handle, afterOffset, limit);
+    });
   }
 
   public readAfter(
@@ -3133,6 +3154,7 @@ export class LiveQueryInstance {
     }
 
     this.latestOffset = lastOffset;
+    this.rawChunkCache.clear();
     this.store.appendBatch(this.handle, entries, mutations, this.latestOffset);
 
     if (

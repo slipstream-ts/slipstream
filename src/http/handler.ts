@@ -52,6 +52,12 @@ import {
   type ShapeHandleView,
 } from "../live/shape-adapter.ts";
 import {
+  SEND_SLICE_BYTES,
+  splitForSending,
+  type BufferLease,
+  type SendGuard,
+} from "./send-guard.ts";
+import {
   isValidShapeOffset,
   parseConcreteOffset,
   type ShapeLogOffset,
@@ -103,6 +109,12 @@ export interface ElectricHttpHandlerOptions {
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
   sseTimeoutMs?: number;
+  /**
+   * Budget for response data held for clients that have not taken it yet. The
+   * built-in server passes its own; an event stream uses it to hold a large chunk
+   * only while there is room, and ends early (the client reconnects) when not.
+   */
+  sendGuard?: SendGuard;
   cacheMaxAge?: number;
   cacheStaleAge?: number;
   allowShapeDeletion?: boolean;
@@ -821,6 +833,7 @@ export function createElectricCoreHandler(
       livePollTimeoutMs,
       sseHeartbeatIntervalMs,
       sseTimeoutMs,
+      sendGuard: options.sendGuard,
       isDraining: () => shapeManager.isDraining,
       sendCacheHeaders,
       cacheMaxAge,

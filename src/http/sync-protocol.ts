@@ -21,6 +21,12 @@ export function getLiveClientCounts(): { longPoll: number; sse: number } {
   return { longPoll: activeLiveLongPollClients, sse: activeLiveSseClients };
 }
 import type { ReadRawChunkResult } from "../storage/interface.ts";
+import {
+  SEND_SLICE_BYTES,
+  splitForSending,
+  type BufferLease,
+  type SendGuard,
+} from "./send-guard.ts";
 import { PostgresQueryError } from "../pg/wire.ts";
 import type { ControlMessage, ShapeLogMessage } from "../types.ts";
 import {
@@ -659,6 +665,7 @@ export function serveLiveSsePlan(opts: {
   cursor?: string | null;
   heartbeatIntervalMs: number;
   sseTimeoutMs: number;
+  sendGuard?: SendGuard;
   isDraining: () => boolean;
   sendCacheHeaders: boolean;
   includeOffsetInUpToDate?: boolean;
@@ -674,6 +681,7 @@ export function serveLiveSsePlan(opts: {
     cursor,
     heartbeatIntervalMs,
     sseTimeoutMs,
+    sendGuard,
     isDraining,
     sendCacheHeaders,
     includeOffsetInUpToDate = true,
@@ -764,9 +772,8 @@ export function serveLiveSsePlan(opts: {
           }
         };
 
-        const emitUpToDate = () => {
-          sentUpToDate = true;
-          const msg: ShapeLogMessage = includeOffsetInUpToDate
+        const buildUpToDateMessage = (): ShapeLogMessage =>
+          includeOffsetInUpToDate
             ? {
                 headers: {
                   control: "up-to-date",
@@ -780,28 +787,46 @@ export function serveLiveSsePlan(opts: {
                   global_last_seen_lsn: computeSseUpToDateLsn(cursorOffset),
                 },
               };
+
+        const emitUpToDate = (msg = buildUpToDateMessage()) => {
+          sentUpToDate = true;
           controller.enqueue(textEncoder.encode(`data: ${JSON.stringify(msg)}\n\n`));
         };
 
-        const emitItems = async (rawItems: string[], withUpToDate: boolean) => {
-          const BATCH = 256;
-          for (let i = 0; i < rawItems.length && !closed; i += BATCH) {
-            const slice = rawItems.slice(i, i + BATCH);
-            controller.enqueue(
-              textEncoder.encode(`data: ${slice.join("\n\ndata: ")}\n\n`)
-            );
-            if ((controller.desiredSize ?? 1) <= 0) {
-              await waitForConsumerDemand();
+        const emitItems = async (rawItems: string[]) => {
+          const MAX_ROWS = 256;
+          let first = true;
+          let from = 0;
+          while (from < rawItems.length && !closed) {
+            let to = from + 1;
+            let chars = rawItems[from]!.length;
+            while (
+              to < rawItems.length &&
+              to - from < MAX_ROWS &&
+              chars + rawItems[to]!.length <= SEND_SLICE_BYTES
+            ) {
+              chars += rawItems[to]!.length;
+              to++;
             }
-          }
-          if (withUpToDate && !closed) {
-            emitUpToDate();
+            const events =
+              to === from + 1
+                ? `data: ${rawItems[from]}\n\n`
+                : `data: ${rawItems.slice(from, to).join("\n\ndata: ")}\n\n`;
+            for (const piece of splitForSending(events)) {
+              if (!first) await waitForConsumerDemand();
+              first = false;
+              if (closed) return;
+              controller.enqueue(textEncoder.encode(piece));
+            }
+            from = to;
           }
         };
 
         const flushPending = async (): Promise<boolean> => {
           const readStep = Math.max(1, Math.min(limit, 1024));
           while (!closed) {
+            await waitForConsumerDemand();
+            if (closed) return false;
             if (
               source.isInvalidated ||
               source.isOffsetBelowPurgedWatermark?.(cursorOffset)
@@ -818,14 +843,31 @@ export function serveLiveSsePlan(opts: {
             if (batch.rawJsonItems.length === 0) {
               return true;
             }
-            cursorOffset = batch.nextOffset;
-            await emitItems(batch.rawJsonItems, !batch.hasMore);
-            if (!batch.hasMore || closed) return true;
-            if ((controller.desiredSize ?? 1) <= 0) {
-              await waitForConsumerDemand();
-            } else {
-              await new Promise<void>((r) => setImmediate(r));
+            // A large chunk, and this stream's buffers for it, are reserved until the
+            // consumer has taken all of it. Without room for it the stream ends here,
+            // and the client reconnects from the last offset it received.
+            let lease: BufferLease | null = null;
+            if (sendGuard) {
+              lease = sendGuard.admitStreamed(batch.rawJsonItems);
+              if (!lease) return false;
             }
+            cursorOffset = batch.nextOffset;
+            // Build `up-to-date` in the same turn as the read it belongs to so a slow
+            // client never advertises a newer LSN and skips intervening transactions.
+            const upToDate = batch.hasMore ? null : buildUpToDateMessage();
+            try {
+              await emitItems(batch.rawJsonItems);
+              if (!closed && upToDate) {
+                emitUpToDate(upToDate);
+              }
+              if (lease && lease.bytes > 0) {
+                await waitForConsumerDemand();
+              }
+            } finally {
+              lease?.release();
+            }
+            if (closed) return false;
+            if (upToDate) return true;
           }
           return true;
         };
@@ -865,10 +907,10 @@ export function serveLiveSsePlan(opts: {
 
               if (waitRes === "timeout") {
                 if (isDraining() || Date.now() >= deadline) continue;
-                // Protocol invariant: send `: keep-alive` ONLY on idle heartbeat intervals!
-                controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
-                if ((controller.desiredSize ?? 1) <= 0) {
-                  await waitForConsumerDemand();
+                // Protocol invariant: send `: keep-alive` ONLY on idle heartbeat intervals,
+                // and skip if the consumer has not taken what is already queued.
+                if ((controller.desiredSize ?? 1) > 0) {
+                  controller.enqueue(textEncoder.encode(`: keep-alive\n\n`));
                 }
                 continue;
               }
@@ -1030,6 +1072,7 @@ export async function serveSyncStreamPlan(opts: {
   livePollTimeoutMs: number;
   sseHeartbeatIntervalMs: number;
   sseTimeoutMs: number;
+  sendGuard?: SendGuard;
   isDraining: () => boolean;
   sendCacheHeaders: boolean;
   cacheMaxAge: number;
@@ -1060,6 +1103,7 @@ export async function serveSyncStreamPlan(opts: {
       cursor: opts.cursor,
       heartbeatIntervalMs: opts.sseHeartbeatIntervalMs,
       sseTimeoutMs: opts.sseTimeoutMs,
+      sendGuard: opts.sendGuard,
       isDraining: opts.isDraining,
       sendCacheHeaders: opts.sendCacheHeaders,
       includeOffsetInUpToDate: opts.includeOffsetInSseUpToDate,
