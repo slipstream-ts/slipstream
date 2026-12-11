@@ -45,6 +45,7 @@
     "bench:sqlite": "node scripts/bench.ts",
     "bench:cliff": "node bench/cliff.ts",
     "bench:edge": "node bench/edge-evals.ts",
+    "bench:reliability": "node bench/reliability.ts",
     "bench:parity": "node bench/parity.ts",
     "bench:hetzner": "node bench/hetzner-lab.ts",
     "load": "node bench/load.ts",
