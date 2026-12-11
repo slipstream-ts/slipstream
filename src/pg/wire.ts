@@ -717,7 +717,27 @@ export class PostgresWireClient {
         await onBatch(rows, fields);
       }
     } finally {
-      await cursor.close().catch(() => {});
+      if (this.isConnected) {
+        const sock = this.getUnderlyingStream();
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            sock?.off("close", finish);
+            sock?.off("end", finish);
+            sock?.off("error", finish);
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(finish, 2_000);
+          timer.unref?.();
+          sock?.once("close", finish);
+          sock?.once("end", finish);
+          sock?.once("error", finish);
+          cursor.close().then(finish, finish);
+        });
+      }
     }
   }
 
@@ -1242,7 +1262,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
   private readonly streamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   private readonly maxConnections: number;
   private pool: pg.Pool | null = null;
-  private sslFallbackPlain = false;
+  private poolReadyPromise: Promise<pg.Pool> | null = null;
   private readonly configuredClients = new WeakSet<pg.PoolClient>();
   private closed = false;
 
@@ -1256,8 +1276,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     this.maxConnections = Math.max(1, maxConnections);
   }
 
-  private getOrCreatePool(forcePlain = this.sslFallbackPlain): pg.Pool {
-    if (this.pool) return this.pool;
+  private createPool(forcePlain: boolean): pg.Pool {
     const cfg = parsePostgresUrl(this.databaseUrl);
     const pool = new pg.Pool({
       host: cfg.host,
@@ -1271,8 +1290,49 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       types: RAW_TEXT_TYPES,
     });
     pool.on("error", () => {});
-    this.pool = pool;
     return pool;
+  }
+
+  private async getOrCreatePool(): Promise<pg.Pool> {
+    if (this.pool) return this.pool;
+    const cfg = parsePostgresUrl(this.databaseUrl);
+    const mode = cfg.sslMode ?? "disable";
+    if (mode !== "prefer" && mode !== "allow") {
+      this.pool = this.createPool(false);
+      return this.pool;
+    }
+
+    if (!this.poolReadyPromise) {
+      this.poolReadyPromise = (async () => {
+        const sslPool = this.createPool(false);
+        try {
+          const probe = await sslPool.connect();
+          probe.release();
+          if (this.closed) {
+            void sslPool.end().catch(() => {});
+            return sslPool;
+          }
+          this.pool = sslPool;
+          return sslPool;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          void sslPool.end().catch(() => {});
+          if (msg.includes("does not support SSL")) {
+            const plainPool = this.createPool(true);
+            if (this.closed) {
+              void plainPool.end().catch(() => {});
+              return plainPool;
+            }
+            this.pool = plainPool;
+            return plainPool;
+          }
+          throw err;
+        } finally {
+          this.poolReadyPromise = null;
+        }
+      })();
+    }
+    return this.poolReadyPromise;
   }
 
   private async withClient<T>(
@@ -1293,31 +1353,14 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
     }
 
-    const attemptedPool = this.getOrCreatePool();
-    let poolClient: pg.PoolClient;
-    try {
-      poolClient = await attemptedPool.connect();
-    } catch (err) {
-      const cfg = parsePostgresUrl(this.databaseUrl);
-      const mode = cfg.sslMode ?? "disable";
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        (mode === "prefer" || mode === "allow") &&
-        msg.includes("does not support SSL")
-      ) {
-        this.sslFallbackPlain = true;
-        if (this.pool === attemptedPool) {
-          this.pool = null;
-          void attemptedPool.end().catch(() => {});
-        }
-        const plainPool = this.getOrCreatePool(true);
-        poolClient = await plainPool.connect();
-      } else {
-        throw err;
-      }
-    }
-    const wrapped = PostgresWireClient.fromPoolClient(poolClient);
+    const pool = await this.getOrCreatePool();
+    const poolClient = await pool.connect();
     let releaseErr: Error | undefined;
+    const onClientError = (err: Error) => {
+      releaseErr = err instanceof Error ? err : new Error(String(err));
+    };
+    poolClient.on("error", onClientError);
+    const wrapped = PostgresWireClient.fromPoolClient(poolClient);
     try {
       if (!this.configuredClients.has(poolClient)) {
         await wrapped.applyDisplaySettings();
@@ -1325,7 +1368,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
       return await fn(wrapped);
     } catch (err) {
-      if (wrapped.txStatus !== "I") {
+      if (!releaseErr && wrapped.isConnected && wrapped.txStatus !== "I") {
         try {
           await wrapped.query("ROLLBACK");
         } catch (rbErr) {
@@ -1334,12 +1377,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
       throw err;
     } finally {
-      if (!releaseErr && wrapped.txStatus !== "I") {
+      if (!releaseErr && wrapped.isConnected && wrapped.txStatus !== "I") {
         try {
           await wrapped.query("ROLLBACK");
         } catch (rbErr) {
           releaseErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
         }
+      }
+      poolClient.off("error", onClientError);
+      if (!releaseErr && !wrapped.isConnected) {
+        releaseErr = new Error("PostgreSQL connection closed during checkout");
       }
       poolClient.release(releaseErr);
     }
