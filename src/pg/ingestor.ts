@@ -110,6 +110,15 @@ export class PgOutputTransactionAssembler {
   }
 
   /**
+   * True between a transaction's `Begin` (or its first change) and its `Commit`.
+   * While one is open, part of a transaction has arrived but nothing of it is
+   * stored yet, so no position past its start may be reported as flushed.
+   */
+  hasOpenTransaction(): boolean {
+    return this.currentTx !== null;
+  }
+
+  /**
    * Decodes and processes a binary `pgoutput` frame.
    * Synchronous DML frames (`B`, `I`, `U`, `D`, `O`, `M`) resolve without extra async hops.
    *
