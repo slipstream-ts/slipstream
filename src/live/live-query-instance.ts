@@ -1681,6 +1681,7 @@ export class LiveQueryInstance {
           store: this.ivmStore,
           handle: this.handle,
           rehydrateExistingState: true,
+          persistedPlanSignature: persisted.planSignature,
           enableSharedRightJoin: this.enableSharedRightJoin,
           pushdowns: this.pushdownByTable,
         },
@@ -3047,20 +3048,15 @@ export class LiveQueryInstance {
         );
         const wKey = computeElectricShapeRowKey(primaryRel, wVal);
         const prev = byWireKey.get(wKey);
-        if (prev && prev.op.operation === "delete" && op.operation === "insert") {
+        // These are net tuple deltas, not WAL order. A join can emit the
+        // new tuple before the old one when moving a row between buckets.
+        if (prev && (
+          (prev.op.operation === "delete" && op.operation === "insert") ||
+          (prev.op.operation === "insert" && op.operation === "delete")
+        )) {
+          const [removed, added] = op.operation === "insert" ? [prev.op, op] : [op, prev.op];
           merged[prev.index] = null;
-          merged.push({
-            ...op,
-            operation: "update",
-            oldValue: prev.op.value,
-          });
-          byWireKey.delete(wKey);
-        } else if (
-          prev &&
-          prev.op.operation === "insert" &&
-          op.operation === "delete"
-        ) {
-          merged[prev.index] = null;
+          merged.push({ ...added, operation: "update", oldValue: removed.value });
           byWireKey.delete(wKey);
         } else {
           byWireKey.set(wKey, { index: merged.length, op });
