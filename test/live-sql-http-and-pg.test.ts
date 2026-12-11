@@ -1161,6 +1161,10 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       snapshotProvider,
       maxPersistedQueriesPerPrincipal: 2,
       maxPersistedQueries: 4,
+      // This test covers LRU order and tenant isolation, so a query is idle as soon as no request
+      // is parked on it. The grace window that keeps followed queries is covered in
+      // test/live-query-limits.test.ts.
+      queryInUseGraceMs: 0,
       livePollTimeoutMs: 2_000,
       auth: defineAuth({
         shape: () => false,
@@ -1270,18 +1274,20 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await quotaServer.stop();
     }
 
-    // 4. Unauthenticated / open endpoints pin callers to `"anon"` so rotating unverified
-    // `Authorization` headers cannot mint fake principal buckets beyond `maxPersistedQueriesPerPrincipal`!
+    // 4. A server without auth pins every caller to `"anon"`, so rotating unverified
+    // `Authorization` headers cannot mint principal buckets. That one identity is the whole
+    // deployment, so only the total limit applies to it, not the per-identity one (#90).
     const openQuotaServer = await startElectricServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
       maxPersistedQueriesPerPrincipal: 2,
-      maxPersistedQueries: 10,
+      maxPersistedQueries: 4,
+      queryInUseGraceMs: 0,
       livePollTimeoutMs: 5_000,
     });
     try {
-      for (let i = 1; i <= 5; i++) {
+      for (let i = 1; i <= 6; i++) {
         const r = await fetch(
           `${openQuotaServer.url}/v1/query?sql=${encodeURIComponent(`SELECT id, ${i} AS seq FROM users`)}&format=rows`,
           { headers: { Authorization: `Bearer forged-${i}` } }
@@ -1290,8 +1296,8 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       }
       assert.equal(
         openQuotaServer.liveQueryManager.listAllHandles().length,
-        2,
-        "Unauthenticated requests rotating forged Authorization headers must stay capped at maxPersistedQueriesPerPrincipal"
+        4,
+        "Callers of a server without auth are limited by maxPersistedQueries only, whatever Authorization header they send"
       );
     } finally {
       await openQuotaServer.stop();

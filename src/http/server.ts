@@ -110,8 +110,12 @@ export interface ElectricServerConfig {
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
   maxActiveQueries?: number;
+  /** Total live queries kept (default `ELECTRIC_LIVE_MAX_QUERIES`, else 4096; `0` = no limit). */
   maxPersistedQueries?: number;
+  /** Live queries kept per caller identity (default `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY`, else 512; `0` = no limit). */
   maxPersistedQueriesPerPrincipal?: number;
+  /** How long after a client's last request its live query is kept in use (default `ELECTRIC_LIVE_QUERY_GRACE_MS`, else 60000). */
+  queryInUseGraceMs?: number;
   maxQueryWorkBudget?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
@@ -198,6 +202,16 @@ class RequestTimeoutError extends Error {
 export async function startElectricServer(
   config: ElectricServerConfig
 ): Promise<RunningElectricServer> {
+  // Read before anything is opened, so a bad value fails the start without leaving a store open.
+  const liveQueryLimits = {
+    maxPersistedQueries:
+      config.maxPersistedQueries ?? envInteger("ELECTRIC_LIVE_MAX_QUERIES"),
+    maxPersistedQueriesPerPrincipal:
+      config.maxPersistedQueriesPerPrincipal ??
+      envInteger("ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY"),
+    queryInUseGraceMs:
+      config.queryInUseGraceMs ?? envInteger("ELECTRIC_LIVE_QUERY_GRACE_MS"),
+  };
   const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
     ? normalizeElectricAuth(config.auth)
     : config.authFile
@@ -312,8 +326,7 @@ export async function startElectricServer(
     maxConcurrentSnapshots: config.maxConcurrentSnapshots,
     snapshotQueueWaitMs: config.snapshotQueueWaitMs,
     maxQueuedSnapshots: config.maxQueuedSnapshots,
-    maxPersistedQueries: config.maxPersistedQueries,
-    maxPersistedQueriesPerPrincipal: config.maxPersistedQueriesPerPrincipal,
+    ...liveQueryLimits,
     maxQueryWorkBudget: config.maxQueryWorkBudget,
     chunkBytesThreshold,
     onQueryError: config.onQueryError ?? config.onShapeError,
@@ -2209,6 +2222,14 @@ function envNumber(name: string): number | undefined {
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) {
     throw new Error(`${name} must be a non-negative number, got "${raw}"`);
+  }
+  return n;
+}
+
+function envInteger(name: string): number | undefined {
+  const n = envNumber(name);
+  if (n !== undefined && !Number.isSafeInteger(n)) {
+    throw new Error(`${name} must be a whole number, got "${process.env[name]}"`);
   }
   return n;
 }
