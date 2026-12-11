@@ -923,6 +923,46 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     lq.close();
   });
 
+  it("releases reset listeners and serves fresh rows after the initial shape snapshot", async () => {
+    const stream = new ShapeStream({
+      url: "http://electric.local/v1/shape",
+      params: { table: "items" },
+      autoStart: false,
+    });
+    let emit!: Parameters<ShapeStream["subscribe"]>[0];
+    stream.subscribe = (callback) => {
+      emit = callback;
+      return () => {};
+    };
+    const resets = new Set<() => void>();
+    stream.onReset = (callback) => {
+      resets.add(callback);
+      return () => resets.delete(callback);
+    };
+    const shape = new Shape(stream);
+    const initial = shape.rows;
+    assert.equal(resets.size, 1);
+    await emit([
+      { key: "k", offset: "1_0", value: { id: 1 }, headers: { operation: "insert" } },
+      { headers: { control: "up-to-date" } },
+    ]);
+    await emit([
+      { key: "k", offset: "1_0", value: { id: 1 }, headers: { operation: "delete" } },
+      { headers: { control: "up-to-date" } },
+    ]);
+    assert.deepEqual(await initial, [{ id: 1 }]);
+    assert.deepEqual(await shape.rows, []);
+    shape.unsubscribe();
+    assert.equal(resets.size, 0);
+
+    const pending = new Shape(stream);
+    const waiting = pending.rows;
+    pending.unsubscribe();
+    await assert.rejects(waiting, /unsubscribed/);
+    assert.equal(resets.size, 0);
+    stream.stop();
+  });
+
   it("busts stale CDN 409 caches with expired_handle + cache-buster (#4799/#4827/#4869) and supports relative URLs, subset offset preservation (#4867), & visibility pause/resume (#3762/#4871)", async () => {
     clearShapeCaches();
 
