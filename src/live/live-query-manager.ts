@@ -29,6 +29,7 @@ import {
   type ShapeWireConfig,
 } from "./shape-adapter.ts";
 import { ShapeValidationError } from "../engine/key.ts";
+import { findShapeSubqueryProblems } from "./shape-subquery-checks.ts";
 import { restoreWhereConstants } from "../where/constants.ts";
 import {
   compileWhereClause,
@@ -1648,6 +1649,19 @@ export class LiveQueryManager {
           whereFilter = prepared.filter;
         } else {
           whereFilter = undefined;
+          // The subqueries are evaluated by the circuit, not by Postgres (issue 162).
+          const getRelationInfo = this.snapshotProvider.getRelationInfo.bind(
+            this.snapshotProvider
+          );
+          const subqueryProblems = await findShapeSubqueryProblems(
+            prepared.filter.ast,
+            preFetchedRel,
+            def.schema,
+            (schema, table) => getRelationInfo(schema, table)
+          );
+          if (subqueryProblems.length > 0) {
+            throw new ShapeValidationError("where", subqueryProblems);
+          }
         }
         if (Object.keys(prepared.constants).length > 0) {
           storedDef = { ...def, whereConstants: prepared.constants };
@@ -2918,7 +2932,15 @@ export class LiveQueryManager {
 
     const shapeDef = inst.getShapeDefinition();
     const snapshotDefForTable = (qt: { schema: string; table: string }): ShapeDefinition => {
-      if (shapeDef && parsed.baseTables.length === 1) {
+      // The shape's whole WHERE may filter the snapshot only when the table is read once.
+      // A subquery on the shape's own table (`id IN (SELECT parent_id FROM t ...)`) reads the
+      // same table again, and the subquery's scan must see every row, not only the rows the
+      // outer filter keeps (issue 161).
+      if (
+        shapeDef &&
+        parsed.baseTables.length === 1 &&
+        parsed.physicalRangeVars.length === 1
+      ) {
         return {
           schema: qt.schema,
           table: qt.table,
@@ -4267,6 +4289,50 @@ export class LiveQueryManager {
     }
   }
 
+  /**
+   * `findShapeSubqueryProblems` for a restored shape. Relations come from the saved fences
+   * first, then from Postgres; a subquery whose relation can't be read now is not checked
+   * (a restart during a database outage must not drop shapes).
+   */
+  private async restoredShapeSubqueryProblems(
+    def: ShapeDefinition,
+    savedRelation: RelationInfo | undefined,
+    fenceRelations: readonly RelationInfo[]
+  ): Promise<string[]> {
+    if (!def.where) return [];
+    let filter: CompiledWhereFilter;
+    try {
+      filter = compileWhereClause(def.where, def.params);
+    } catch {
+      return [];
+    }
+    if (filter.subqueries.length === 0) return [];
+    const lookup = async (schema: string, table: string) => {
+      const saved = fenceRelations.find(
+        (r) => r.schema === schema && r.table === table
+      );
+      if (saved) return saved;
+      if (
+        savedRelation &&
+        savedRelation.schema === schema &&
+        savedRelation.table === table
+      ) {
+        return savedRelation;
+      }
+      const known = this.knownRelationsByName.get(`${schema}.${table}`);
+      if (known) return known;
+      if (!this.snapshotProvider.getRelationInfo) return undefined;
+      try {
+        return await this.snapshotProvider.getRelationInfo(schema, table);
+      } catch {
+        return undefined;
+      }
+    };
+    const primary = await lookup(def.schema, def.table);
+    if (!primary) return [];
+    return findShapeSubqueryProblems(filter.ast, primary, def.schema, lookup);
+  }
+
   private async rehydratePersistedQueries(): Promise<void> {
     recoverInterruptedSnapshotRewrites(this.store);
     const handles = this.store.listHandles();
@@ -4361,6 +4427,23 @@ export class LiveQueryManager {
           this.rehydrateMode === "persisted"
             ? this.ivmStore.getQueryState(handle)
             : null;
+
+        // Shapes saved before issue 162 was fixed may have subquery conditions the circuit
+        // can't evaluate the way Postgres does: drop them so their clients refetch (and get
+        // the 400 a new request gets).
+        if (!isLiveSql && meta.definition.where) {
+          const problems = await this.restoredShapeSubqueryProblems(
+            meta.definition,
+            meta.relation,
+            persistedIvm?.fences.map((f) => f.relation) ?? []
+          );
+          if (problems.length > 0) {
+            this.ivmStore.deleteQueryAll(handle);
+            this.store.deleteShape(handle);
+            this.onQueryError?.(handle, new ShapeValidationError("where", problems));
+            continue;
+          }
+        }
 
         if (persistedIvm && persistedIvm.queryKey === meta.shapeKey) {
           for (const f of persistedIvm.fences) {

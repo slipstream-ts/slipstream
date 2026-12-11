@@ -1605,8 +1605,12 @@ export class LiveQueryInstance {
       });
       const planCompatible =
         persisted.planSignature !== undefined
-          ? persisted.planSignature === compiledCircuit.planSignature
-          : !compiledCircuit.usesAlgebraicExtrema && !compiledCircuit.usesTopK;
+          ? persisted.planSignature ===
+            this.persistedPlanSignature(compiledCircuit.planSignature)
+          : !compiledCircuit.usesAlgebraicExtrema &&
+            !compiledCircuit.usesTopK &&
+            this.persistedPlanSignature(compiledCircuit.planSignature) ===
+              compiledCircuit.planSignature;
       if (!planCompatible) {
         this.circuit = null;
         return false;
@@ -2597,8 +2601,25 @@ export class LiveQueryInstance {
       executionMode: this.executionMode,
       lastAppliedLsn: lsn,
       fences,
-      ...(this.circuit ? { planSignature: this.circuit.planSignature } : {}),
+      ...(this.circuit
+        ? { planSignature: this.persistedPlanSignature(this.circuit.planSignature) }
+        : {}),
     });
+  }
+
+  /**
+   * The plan signature saved with the operator state. A shape whose subquery reads the
+   * shape's own table gets a suffix: before issue 161 was fixed its snapshot was filtered by
+   * the shape's whole WHERE, so the saved state of such a shape holds too few rows. The new
+   * suffix makes a restart rebuild it from a fresh snapshot (and send the corrections) instead
+   * of keeping that state.
+   */
+  private persistedPlanSignature(planSignature: string): string {
+    if (!this.shapeConfig || this.baseTables.length !== 1) return planSignature;
+    const parsed = this.ensureParsedSelect();
+    return parsed.physicalRangeVars.length > 1
+      ? `${planSignature};shape-self-subquery-snapshot:2`
+      : planSignature;
   }
 
   private computeBaseRowIdentity(fence: TableFence, row: RowData): string {

@@ -1,0 +1,203 @@
+/**
+ * Checks on the subqueries of a `/v1/shape` WHERE clause (issue 162).
+ *
+ * Since the single-engine rewrite the conditions inside `IN (SELECT ... WHERE ...)` are
+ * evaluated by the server (the DBSP circuit), not by Postgres. Those comparisons follow code
+ * point order and exact case. Where Postgres would compare differently (a non-"C" collation
+ * for ordering, a nondeterministic collation, citext), the shape would serve other rows than
+ * Postgres selects, so it is refused with a 400 instead, the same rule the outer filter
+ * already follows (`findCollationProblems`).
+ *
+ * What is checked, for every subquery, nested ones included:
+ * - its WHERE clause, against the subquery's own table: the collation rules of the outer
+ *   filter, and any citext value that is compared (citext compares case-insensitively);
+ * - the membership test itself (`key IN (SELECT col ...)`): the key and the selected column
+ *   are compared for equality, which differs from byte equality when either side has a
+ *   nondeterministic collation, or when both sides are citext (`citext = text` resolves to
+ *   `text = text` in Postgres and is case-sensitive, so it is evaluated correctly).
+ */
+
+import type { RelationColumn, RelationInfo } from "../types.ts";
+import type { SubquerySpec, WhereAst } from "../where/parser.ts";
+import { findCollationProblems, nodeInfo, type ColumnMap } from "../where/typing.ts";
+
+export type RelationLookup = (
+  schema: string,
+  table: string
+) => Promise<RelationInfo | null | undefined>;
+
+const CITEXT_HINT =
+  "citext compares without regard to case, which the server can't do inside a subquery; cast the column to text (col::text) and compare with lower(...), or compare a column of type text.";
+
+function isCitext(meta: RelationColumn | undefined): boolean {
+  return meta !== undefined && meta.typeName.toLowerCase() === "citext";
+}
+
+/**
+ * citext columns that a WHERE clause compares. A column under an explicit cast is a value of
+ * the cast's type, and `IS [NOT] NULL` does not compare, so those are left alone.
+ */
+function comparedCitextColumns(ast: WhereAst, colMap: ColumnMap): string[] {
+  const found = new Set<string>();
+  const visit = (node: WhereAst, underCast: boolean): void => {
+    switch (node.kind) {
+      case "column": {
+        if (!underCast && isCitext(colMap.get(node.name))) found.add(node.name);
+        return;
+      }
+      case "cast":
+        visit(node.expr, true);
+        return;
+      case "is":
+        // `ci IS NULL` / `ci IS NOT NULL` do not compare text.
+        if (node.expr.kind !== "column") visit(node.expr, false);
+        return;
+      case "in_subquery":
+        // The key is checked with the subquery's selected column (checkMembership).
+        if (node.expr.kind === "row_tuple") {
+          for (const el of node.expr.elements) if (el.kind !== "column") visit(el, false);
+        } else if (node.expr.kind !== "column") {
+          visit(node.expr, false);
+        }
+        return;
+      default:
+        for (const child of childrenOf(node)) visit(child, false);
+    }
+  };
+  visit(ast, false);
+  return [...found];
+}
+
+/**
+ * `relation` with its collatable domain columns read as text. A domain over text keeps the
+ * collation rules of text, but the collation checks only know built-in type names (issue
+ * 143), so a domain column would otherwise slip through them.
+ */
+function asTextDomains(relation: RelationInfo): RelationInfo {
+  if (!relation.columns.some(isCollatableDomain)) return relation;
+  return {
+    ...relation,
+    columns: relation.columns.map((c) =>
+      isCollatableDomain(c) ? { ...c, typeName: "text", isBuiltinType: true } : c
+    ),
+  };
+}
+
+function isCollatableDomain(c: RelationColumn): boolean {
+  return (
+    c.collation !== undefined &&
+    c.isBuiltinType === false &&
+    !c.isEnum &&
+    !isCitext(c)
+  );
+}
+
+/** Every direct sub-expression of `node` (subquery bodies excluded). */
+function childrenOf(node: WhereAst): WhereAst[] {
+  const out: WhereAst[] = [];
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "subquery") continue;
+    if (Array.isArray(value)) {
+      for (const v of value) if (isAst(v)) out.push(v);
+    } else if (isAst(value)) {
+      out.push(value);
+    }
+  }
+  return out;
+}
+
+function isAst(v: unknown): v is WhereAst {
+  return typeof v === "object" && v !== null && typeof (v as { kind?: unknown }).kind === "string";
+}
+
+/** Every `IN (SELECT ...)` node directly in `ast` (not inside another subquery's body). */
+function membershipNodes(
+  ast: WhereAst
+): Array<Extract<WhereAst, { kind: "in_subquery" }>> {
+  const out: Array<Extract<WhereAst, { kind: "in_subquery" }>> = [];
+  const visit = (node: WhereAst): void => {
+    if (node.kind === "in_subquery") out.push(node);
+    for (const child of childrenOf(node)) visit(child);
+  };
+  visit(ast);
+  return out;
+}
+
+/**
+ * Lists why the subqueries in `ast` (evaluated against `relation`, the table the clause is
+ * on) can't be evaluated the way Postgres does. Empty when they can.
+ */
+export async function findShapeSubqueryProblems(
+  ast: WhereAst,
+  relation: RelationInfo,
+  defaultSchema: string,
+  lookup: RelationLookup,
+  depth = 0
+): Promise<string[]> {
+  const problems: string[] = [];
+  const report = (msg: string) => {
+    if (!problems.includes(msg)) problems.push(msg);
+  };
+  const outerColMap: ColumnMap = new Map(relation.columns.map((c) => [c.name, c]));
+
+  for (const node of membershipNodes(ast)) {
+    const sub: SubquerySpec = node.subquery;
+    const schema = sub.schema ?? defaultSchema;
+    const subRel = await lookup(schema, sub.table);
+    if (!subRel) continue; // The circuit reports the missing table itself.
+    const label = `the subquery on "${schema}"."${sub.table}"`;
+    const subColMap: ColumnMap = new Map(subRel.columns.map((c) => [c.name, c]));
+
+    // 1. The membership test: key = selected column.
+    const keys = node.expr.kind === "row_tuple" ? node.expr.elements : [node.expr];
+    keys.forEach((key, i) => {
+      const colName = sub.columns[i];
+      if (colName === undefined) return;
+      const selected = subColMap.get(colName);
+      const selectedCast = sub.columnCasts?.[i];
+      const keyInfo = nodeInfo(key, outerColMap);
+      const keyMeta = key.kind === "column" ? outerColMap.get(key.name) : undefined;
+      if (
+        isCitext(keyMeta) &&
+        isCitext(selected) &&
+        selectedCast === undefined
+      ) {
+        report(`IN (SELECT ${colName} ...) compares two citext values: ${CITEXT_HINT}`);
+      }
+      const collations = [
+        keyMeta?.collation ??
+          (keyInfo.type === "text" ? keyInfo.collation ?? relation.defaultCollation : undefined),
+        selectedCast === undefined ? selected?.collation : undefined,
+      ];
+      for (const coll of collations) {
+        if (coll && !coll.deterministic) {
+          report(
+            `IN (SELECT ${colName} ...) compares text under the nondeterministic collation "${coll.name}", which the server can't evaluate the way Postgres does.`
+          );
+        }
+      }
+    });
+
+    // 2. The subquery's own WHERE clause, against its own table.
+    if (sub.whereAst) {
+      for (const msg of findCollationProblems(sub.whereAst, asTextDomains(subRel))) {
+        report(`In ${label}: ${msg}`);
+      }
+      for (const col of comparedCitextColumns(sub.whereAst, subColMap)) {
+        report(`In ${label}: the citext column "${col}" is compared: ${CITEXT_HINT}`);
+      }
+      if (depth < 16) {
+        for (const msg of await findShapeSubqueryProblems(
+          sub.whereAst,
+          subRel,
+          defaultSchema,
+          lookup,
+          depth + 1
+        )) {
+          report(msg);
+        }
+      }
+    }
+  }
+  return problems;
+}
