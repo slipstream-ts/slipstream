@@ -2259,9 +2259,9 @@ interface ResumePlan {
  * Nothing here changes the publication or the stored shapes: an instance that does
  * not hold the slot must leave both alone. Recreating a slot that another instance is
  * streaming from fails ("replication slot ... is active"), so a waiting instance only
- * retries.
+ * retries. Exported for tests.
  */
-async function ensureSlotCanResume(
+export async function ensureSlotCanResume(
   client: PostgresWireClient,
   opts: {
     slotName: string;
@@ -2366,12 +2366,14 @@ async function ensureSlotCanResume(
   }
 
   // Nothing stored to drop: the slot only moved on while this instance was away (for
-  // example another instance of the same deployment used it). Follow it, and don't
-  // log a reset that dropped nothing.
+  // example another instance of the same deployment used it). Still reset once the
+  // slot is held: a first snapshot can be in flight with no stored handle yet, and it
+  // must be retaken because the WAL it needs was skipped. Log only when the reset
+  // dropped something, so a plain handover does not look like data loss.
   if (check.kind === "gap" && !hasShapes) {
-    rewindStoredLsn(opts.store, check.confirmedFlushLsn);
-    rememberIdentity();
-    return { startLsn: check.confirmedFlushLsn, verifier: null, reset: null };
+    return resetAt(check.confirmedFlushLsn, (dropped) => {
+      if (dropped > 0) logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
+    });
   }
 
   const consistentPoint =
