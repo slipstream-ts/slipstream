@@ -14,6 +14,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { WaitResult } from "../engine/waiters.ts";
 import { parseConcreteOffset, type ShapeLogOffset } from "../offset.ts";
 import type { ReadRawChunkResult } from "../storage/interface.ts";
+import { PostgresQueryError } from "../pg/wire.ts";
 import type { ControlMessage, ShapeLogMessage } from "../types.ts";
 import {
   baseCorsHeaders,
@@ -27,6 +28,63 @@ let monotonicEtagNonce = 1;
 
 /** Maximum accepted HTTP request body size (1 MiB) for POST `/v1/shape` and `/v1/query`. */
 export const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
+
+export class PayloadTooLargeError extends Error {
+  public readonly maxBytes: number;
+  constructor(maxBytes = MAX_REQUEST_BODY_BYTES) {
+    super(`Request body exceeds maximum size of ${maxBytes} bytes`);
+    this.name = "PayloadTooLargeError";
+    this.maxBytes = maxBytes;
+  }
+}
+
+/** Above 1 MiB of pre-serialized items, stream slices instead of joining one huge JS string. */
+export const DEFAULT_STREAMING_JSON_CHAR_THRESHOLD = 1024 * 1024;
+export const STREAMING_JSON_SLICE_TARGET_CHARS = 256 * 1024;
+
+export function rawJsonArrayExceedsChars(
+  rawItems: readonly string[],
+  trailingJson: string | null,
+  threshold = DEFAULT_STREAMING_JSON_CHAR_THRESHOLD
+): boolean {
+  let chars = 2 + (trailingJson ? trailingJson.length + 1 : 0);
+  if (chars > threshold) return true;
+  for (let i = 0; i < rawItems.length; i++) {
+    chars += rawItems[i]!.length + (i > 0 ? 1 : 0);
+    if (chars > threshold) return true;
+  }
+  return false;
+}
+
+export function* yieldRawJsonArraySlices(
+  rawItems: readonly string[],
+  trailingJson: string | null,
+  targetSliceChars = STREAMING_JSON_SLICE_TARGET_CHARS
+): Generator<string, void, undefined> {
+  const len = rawItems.length;
+  if (len === 0) {
+    yield trailingJson ? `[${trailingJson}]` : "[]";
+    return;
+  }
+  let offset = 0;
+  while (offset < len) {
+    let sliceChars = rawItems[offset]!.length;
+    let end = offset + 1;
+    while (end < len && sliceChars < targetSliceChars) {
+      sliceChars += 1 + rawItems[end]!.length;
+      end++;
+    }
+    const prefix = offset === 0 ? "[" : ",";
+    const isLast = end >= len;
+    const suffix = isLast ? (trailingJson ? `,${trailingJson}]` : "]") : "";
+    const body =
+      end === offset + 1
+        ? rawItems[offset]!
+        : rawItems.slice(offset, end).join(",");
+    yield prefix + body + suffix;
+    offset = end;
+  }
+}
 
 export type SyncResponseBody =
   | { kind: "empty" }
@@ -70,6 +128,221 @@ export function constantTimeSecretEqual(a: string | null, b: string): boolean {
   const da = createHash("sha256").update(a, "utf8").digest();
   const db = createHash("sha256").update(b, "utf8").digest();
   return timingSafeEqual(da, db);
+}
+
+export function checkSecretAuth(
+  url: URL,
+  authHeader: string | null,
+  secret?: string
+): boolean {
+  if (!secret) return false;
+  const qSecret = url.searchParams.get("secret");
+  const bearer = authHeader?.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : null;
+  return (
+    constantTimeSecretEqual(qSecret, secret) ||
+    constantTimeSecretEqual(bearer, secret)
+  );
+}
+
+export function applyCorsToResponse(
+  response: Response,
+  requestOrigin: string | null,
+  allowedCorsOrigins: readonly string[] | undefined,
+  varyAuth = false
+): Response {
+  const headers = new Headers();
+  const cors = allowedCorsOrigins
+    ? baseCorsHeaders(requestOrigin, allowedCorsOrigins)
+    : !response.headers.has("access-control-allow-origin")
+      ? baseCorsHeaders()
+      : null;
+
+  response.headers.forEach((value, key) => {
+    if (key.toLowerCase() === "set-cookie") return;
+    headers.set(key, value);
+  });
+  for (const cookie of response.headers.getSetCookie()) {
+    headers.append("set-cookie", cookie);
+  }
+  if (cors) {
+    if (allowedCorsOrigins) {
+      headers.delete("access-control-allow-origin");
+      headers.delete("access-control-allow-credentials");
+    }
+    for (const [k, v] of Object.entries(cors)) {
+      if (k === "vary") {
+        appendHeaderToken(headers, "vary", v);
+      } else {
+        headers.set(k, v);
+      }
+    }
+  }
+  if (varyAuth) {
+    appendHeaderToken(headers, "vary", "Authorization");
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export function applyCorsToPlan(
+  plan: SyncResponsePlan,
+  requestOrigin: string | null,
+  allowedCorsOrigins: readonly string[] | undefined
+): SyncResponsePlan {
+  if (plan.body.kind === "web-response") {
+    return {
+      status: plan.body.response.status,
+      headers: {},
+      body: {
+        kind: "web-response",
+        response: applyCorsToResponse(
+          plan.body.response,
+          requestOrigin,
+          allowedCorsOrigins
+        ),
+      },
+    };
+  }
+  if (!allowedCorsOrigins) return plan;
+  const cors = baseCorsHeaders(requestOrigin, allowedCorsOrigins);
+  delete plan.headers["access-control-allow-origin"];
+  delete plan.headers["access-control-allow-credentials"];
+  for (const [k, v] of Object.entries(cors)) {
+    if (k === "vary") {
+      plan.headers["vary"] = mergeHeaderToken(plan.headers["vary"], v);
+    } else {
+      plan.headers[k] = v;
+    }
+  }
+  return plan;
+}
+
+export async function runOnRequestHook(
+  onRequest: (req: Request) => unknown | Promise<unknown>,
+  getWebRequest: () => Request,
+  sendCacheHeaders: boolean
+): Promise<SyncResponsePlan | null> {
+  let intercepted: unknown;
+  try {
+    intercepted = await onRequest(getWebRequest());
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        level: "error",
+        msg: "auth onRequest hook threw an exception",
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    return jsonErrorPlan("Internal authentication error", 500, sendCacheHeaders);
+  }
+  if (intercepted instanceof Response) {
+    return {
+      status: intercepted.status,
+      headers: {},
+      body: { kind: "web-response", response: intercepted },
+    };
+  }
+  if (intercepted !== undefined && intercepted !== null) {
+    console.error(
+      JSON.stringify({
+        level: "error",
+        msg: "auth onRequest hook returned a non-Response value, request denied",
+      })
+    );
+    return jsonErrorPlan(
+      "Auth hook returned an unsupported value",
+      500,
+      sendCacheHeaders
+    );
+  }
+  return null;
+}
+
+export function jsonPlan(
+  data: unknown,
+  status: number,
+  sendCacheHeaders?: boolean
+): SyncResponsePlan {
+  const headers: Record<string, string> = {
+    ...baseCorsHeaders(),
+    "content-type": "application/json; charset=utf-8",
+  };
+  if (sendCacheHeaders !== undefined) {
+    headers["cache-control"] = sendCacheHeaders
+      ? "public, max-age=1, must-revalidate"
+      : "no-store";
+  }
+  return {
+    status,
+    headers,
+    body: { kind: "text", text: JSON.stringify(data) },
+  };
+}
+
+export function jsonErrorPlan(
+  message: string,
+  status: number,
+  sendCacheHeaders = true
+): SyncResponsePlan {
+  const headers: Record<string, string> = {
+    ...baseCorsHeaders(),
+    "content-type": "application/json; charset=utf-8",
+  };
+  if (sendCacheHeaders) {
+    headers["cache-control"] = "no-store";
+    headers["surrogate-control"] = "no-store";
+  }
+  return {
+    status,
+    headers,
+    body: { kind: "text", text: JSON.stringify({ message }) },
+  };
+}
+
+export function retryableUnavailablePlan(
+  message: string,
+  sendCacheHeaders: boolean
+): SyncResponsePlan {
+  const plan = jsonErrorPlan(message, 503, sendCacheHeaders);
+  plan.headers["retry-after"] = "1";
+  plan.headers["cache-control"] = "no-store";
+  return plan;
+}
+
+/** SQLSTATE classes and codes that mean "try again", not "your request is wrong". */
+const TRANSIENT_SQLSTATE =
+  /^(?:08...|53...|57...|40001|40P01|55P03|55006)$/;
+
+/** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
+const TRANSIENT_CONNECTION_MESSAGE =
+  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
+
+export function isTransientDatabaseError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const sqlState =
+    err instanceof PostgresQueryError
+      ? err.code
+      : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
+  if (sqlState) return TRANSIENT_SQLSTATE.test(sqlState);
+  const errno = (err as NodeJS.ErrnoException).code;
+  if (typeof errno === "string" && TRANSIENT_CONNECTION_MESSAGE.test(errno)) {
+    return true;
+  }
+  return TRANSIENT_CONNECTION_MESSAGE.test(err.message);
+}
+
+export function transientDatabaseErrorPlan(
+  sendCacheHeaders: boolean
+): SyncResponsePlan {
+  return retryableUnavailablePlan(
+    "Database is temporarily unavailable, retry shortly",
+    sendCacheHeaders
+  );
 }
 
 export function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
@@ -159,14 +432,29 @@ export function syncPlanToWebResponse(plan: SyncResponsePlan): Response {
   if (body.kind === "sse") {
     return new Response(body.stream, { status: plan.status, headers: plan.headers });
   }
-  const parts = body.rawItems;
+  const { rawItems, trailingJson } = body;
+  if (rawJsonArrayExceedsChars(rawItems, trailingJson)) {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        try {
+          for (const slice of yieldRawJsonArraySlices(rawItems, trailingJson)) {
+            controller.enqueue(textEncoder.encode(slice));
+          }
+          controller.close();
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+    });
+    return new Response(stream, { status: plan.status, headers: plan.headers });
+  }
   let json: string;
-  if (parts.length === 0) {
-    json = body.trailingJson ? `[${body.trailingJson}]` : "[]";
-  } else if (body.trailingJson) {
-    json = `[${parts.join(",")},${body.trailingJson}]`;
+  if (rawItems.length === 0) {
+    json = trailingJson ? `[${trailingJson}]` : "[]";
+  } else if (trailingJson) {
+    json = `[${rawItems.join(",")},${trailingJson}]`;
   } else {
-    json = `[${parts.join(",")}]`;
+    json = `[${rawItems.join(",")}]`;
   }
   return new Response(json, { status: plan.status, headers: plan.headers });
 }
@@ -674,4 +962,89 @@ export function serveNonLiveChunkPlan(opts: {
       trailingJson,
     },
   };
+}
+
+/**
+ * Unified stream dispatcher for `offset=now`, `live_sse=true`, `live=true`, and
+ * non-live catch-up chunks. Returns `null` only when a non-live chunk offset fell
+ * below the purged watermark (caller returns `409 must-refetch`).
+ */
+export async function serveSyncStreamPlan(opts: {
+  source: SyncStreamSource;
+  method: string;
+  signal: AbortSignal;
+  offset: string;
+  live: boolean;
+  liveSse: boolean;
+  limit: number;
+  cursor: string | null;
+  ifNoneMatch: string | null;
+  livePollTimeoutMs: number;
+  sseHeartbeatIntervalMs: number;
+  sseTimeoutMs: number;
+  isDraining: () => boolean;
+  sendCacheHeaders: boolean;
+  cacheMaxAge: number;
+  cacheStaleAge: number;
+  includeEtagOnLongPoll?: boolean;
+  exposeEtagInCors?: boolean;
+  includeOffsetInSseUpToDate?: boolean;
+  bumpSseOpOffsetLsn?: boolean;
+  sseContentType?: string;
+  sseAccelBufferingNo?: boolean;
+}): Promise<SyncResponsePlan | null> {
+  if (opts.offset === "now") {
+    return serveOffsetNowPlan({
+      source: opts.source,
+      method: opts.method,
+      sendCacheHeaders: opts.sendCacheHeaders,
+      cacheMaxAge: opts.cacheMaxAge,
+      cacheStaleAge: opts.cacheStaleAge,
+      includeEtag: true,
+    });
+  }
+  if (opts.live && opts.liveSse) {
+    return serveLiveSsePlan({
+      source: opts.source,
+      signal: opts.signal,
+      afterOffset: opts.offset,
+      limit: opts.limit,
+      cursor: opts.cursor,
+      heartbeatIntervalMs: opts.sseHeartbeatIntervalMs,
+      sseTimeoutMs: opts.sseTimeoutMs,
+      isDraining: opts.isDraining,
+      sendCacheHeaders: opts.sendCacheHeaders,
+      includeOffsetInUpToDate: opts.includeOffsetInSseUpToDate,
+      bumpOpOffsetLsn: opts.bumpSseOpOffsetLsn,
+      contentType: opts.sseContentType,
+      accelBufferingNo: opts.sseAccelBufferingNo,
+    });
+  }
+  if (opts.live) {
+    return serveLiveLongPollPlan({
+      source: opts.source,
+      method: opts.method,
+      signal: opts.signal,
+      afterOffset: opts.offset,
+      limit: opts.limit,
+      cursor: opts.cursor,
+      timeoutMs: opts.livePollTimeoutMs,
+      isDraining: opts.isDraining(),
+      sendCacheHeaders: opts.sendCacheHeaders,
+      cacheMaxAge: opts.cacheMaxAge,
+      cacheStaleAge: opts.cacheStaleAge,
+      includeEtag: opts.includeEtagOnLongPoll,
+    });
+  }
+  return serveNonLiveChunkPlan({
+    source: opts.source,
+    method: opts.method,
+    afterOffset: opts.offset,
+    limit: opts.limit,
+    ifNoneMatch: opts.ifNoneMatch,
+    sendCacheHeaders: opts.sendCacheHeaders,
+    cacheMaxAge: opts.cacheMaxAge,
+    cacheStaleAge: opts.cacheStaleAge,
+    exposeEtagInCors: opts.exposeEtagInCors,
+  });
 }

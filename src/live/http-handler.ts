@@ -12,13 +12,13 @@
 import { createHash } from "node:crypto";
 import {
   appendHeaderToken,
-  constantTimeSecretEqual,
+  applyCorsToResponse,
+  checkSecretAuth,
   invalidPlainObjectReason,
   mustRefetchPlan,
-  serveLiveLongPollPlan,
-  serveLiveSsePlan,
-  serveNonLiveChunkPlan,
-  serveOffsetNowPlan,
+  retryableUnavailablePlan,
+  runOnRequestHook,
+  serveSyncStreamPlan,
   syncPlanToWebResponse,
   type SyncStreamSource,
 } from "../http/sync-protocol.ts";
@@ -184,39 +184,6 @@ const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
 
 export function invalidLiveQueryAuthTransformReason(value: unknown): string | null {
   return invalidPlainObjectReason(value, LIVE_QUERY_AUTH_TRANSFORM_KEYS);
-}
-
-function applyLiveCorsHeaders(
-  res: Response,
-  requestOrigin: string | null,
-  allowedOrigins: readonly string[] | undefined
-): Response {
-  if (!allowedOrigins) {
-    return ensureCorsHeaders(res);
-  }
-  const cors = baseCorsHeaders(requestOrigin, allowedOrigins);
-  const headers = new Headers();
-  res.headers.forEach((value, key) => {
-    if (key.toLowerCase() === "set-cookie") return;
-    headers.set(key, value);
-  });
-  for (const cookie of res.headers.getSetCookie()) {
-    headers.append("set-cookie", cookie);
-  }
-  headers.delete("access-control-allow-origin");
-  headers.delete("access-control-allow-credentials");
-  for (const [k, v] of Object.entries(cors)) {
-    if (k === "vary") {
-      appendHeaderToken(headers, "vary", v);
-    } else {
-      headers.set(k, v);
-    }
-  }
-  return new Response(res.body, {
-    status: res.status,
-    statusText: res.statusText,
-    headers,
-  });
 }
 
 export function normalizeLiveAuthParams(
@@ -837,30 +804,6 @@ export function applyLiveQueryAuthTransform(
   return { sql, params };
 }
 
-function ensureCorsHeaders(res: Response, varyAuth = false): Response {
-  const headers = new Headers();
-  if (!res.headers.has("access-control-allow-origin")) {
-    for (const [k, v] of Object.entries(baseCorsHeaders())) {
-      headers.set(k, v);
-    }
-  }
-  res.headers.forEach((value, key) => {
-    if (key.toLowerCase() === "set-cookie") return;
-    headers.set(key, value);
-  });
-  for (const cookie of res.headers.getSetCookie()) {
-    headers.append("set-cookie", cookie);
-  }
-  if (varyAuth) {
-    appendHeaderToken(headers, "vary", "Authorization");
-  }
-  return new Response(res.body, {
-    status: res.status,
-    statusText: res.statusText,
-    headers,
-  });
-}
-
 export function createLiveQueryHttpHandler(
   options: LiveQueryHttpHandlerOptions
 ): (request: Request) => Promise<Response> {
@@ -880,7 +823,7 @@ export function createLiveQueryHttpHandler(
   ): Promise<Response> {
     const requestOrigin = request.headers.get("origin");
     const response = await handleLiveQueryRequestInner(request, requestOrigin);
-    return applyLiveCorsHeaders(response, requestOrigin, allowedCorsOrigins);
+    return applyCorsToResponse(response, requestOrigin, allowedCorsOrigins);
   };
 
   async function handleLiveQueryRequestInner(
@@ -897,40 +840,13 @@ export function createLiveQueryHttpHandler(
     }
 
     if (options.onRequest) {
-      let intercepted: unknown;
-      try {
-        intercepted = await options.onRequest(
-          request.body !== null ? request.clone() : request
-        );
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth onRequest hook threw an exception",
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
-        return jsonResponse(
-          { message: "Internal authentication error" },
-          500,
-          false
-        );
-      }
-      if (intercepted instanceof Response) {
-        return ensureCorsHeaders(intercepted);
-      }
-      if (intercepted !== undefined && intercepted !== null) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth onRequest hook returned a non-Response value, request denied",
-          })
-        );
-        return jsonResponse(
-          { message: "Auth hook returned an unsupported value" },
-          500,
-          false
-        );
+      const intercepted = await runOnRequestHook(
+        options.onRequest,
+        () => (request.body !== null ? request.clone() : request),
+        false
+      );
+      if (intercepted) {
+        return syncPlanToWebResponse(intercepted);
       }
     }
 
@@ -939,28 +855,28 @@ export function createLiveQueryHttpHandler(
     }
 
     if (liveQueryManager.isDraining) {
-      const res = jsonResponse(
-        { message: "Server is shutting down, retry shortly" },
-        503,
-        sendCacheHeaders
+      return syncPlanToWebResponse(
+        retryableUnavailablePlan(
+          "Server is shutting down, retry shortly",
+          sendCacheHeaders
+        )
       );
-      res.headers.set("retry-after", "1");
-      res.headers.set("cache-control", "no-store");
-      return res;
     }
 
     if (options.isReady && !options.isReady()) {
-      const res = jsonResponse(
-        { message: "Sync service is starting replication, retry shortly" },
-        503,
-        sendCacheHeaders
+      return syncPlanToWebResponse(
+        retryableUnavailablePlan(
+          "Sync service is starting replication, retry shortly",
+          sendCacheHeaders
+        )
       );
-      res.headers.set("retry-after", "1");
-      res.headers.set("cache-control", "no-store");
-      return res;
     }
 
-    const hasValidSecret = checkSecretMatch(request, url, options.secret);
+    const hasValidSecret = checkSecretAuth(
+      url,
+      request.headers.get("authorization"),
+      options.secret
+    );
 
     // When no query auth hook can handle this method, enforce `options.secret` if set
     const canDelegateToAuth =
@@ -1103,7 +1019,7 @@ export function createLiveQueryHttpHandler(
       }
 
       if (authRes instanceof Response) {
-        return ensureCorsHeaders(authRes, true);
+        return applyCorsToResponse(authRes, null, undefined, true);
       }
       if (authRes === false) {
         return attachExtraHeaders(
@@ -1290,7 +1206,7 @@ export function createLiveQueryHttpHandler(
 
     if (handleStale) {
       return attachExtraHeaders(
-        mustRefetchResponse(instance.handle, effectiveSendCache),
+        syncPlanToWebResponse(mustRefetchPlan(instance.handle, effectiveSendCache)),
         extraAuthHeaders,
         forcePrivateCache
       );
@@ -1300,7 +1216,7 @@ export function createLiveQueryHttpHandler(
     // requested `rawOffset`, instruct the client to re-sync from `offset=-1` via `409 must-refetch`.
     if (instance.isOffsetBelowPurgedWatermark(rawOffset)) {
       return attachExtraHeaders(
-        mustRefetchResponse(instance.handle, effectiveSendCache),
+        syncPlanToWebResponse(mustRefetchPlan(instance.handle, effectiveSendCache)),
         extraAuthHeaders,
         forcePrivateCache
       );
@@ -1341,89 +1257,34 @@ export function createLiveQueryHttpHandler(
       touch: () => instance.touch(),
     };
 
-    // `"now"` jumps immediately to the current tip with an `up-to-date` control message
-    if (rawOffset === "now") {
-      const plan = serveOffsetNowPlan({
-        source: syncSource,
-        method: request.method,
-        sendCacheHeaders: effectiveSendCache,
-        cacheMaxAge,
-        cacheStaleAge,
-        includeEtag: true,
-      });
-      return attachExtraHeaders(
-        syncPlanToWebResponse(plan),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
-    }
-
-    if (isLive && isSse) {
-      const plan = serveLiveSsePlan({
-        source: syncSource,
-        signal: request.signal,
-        afterOffset: rawOffset,
-        limit: defaultPageSize,
-        cursor: prevCursor,
-        heartbeatIntervalMs: sseHeartbeatIntervalMs,
-        sseTimeoutMs,
-        isDraining: () => liveQueryManager.isDraining,
-        sendCacheHeaders: effectiveSendCache,
-        includeOffsetInUpToDate: false,
-        bumpOpOffsetLsn: false,
-        contentType: "text/event-stream; charset=utf-8",
-        accelBufferingNo: true,
-      });
-      return attachExtraHeaders(
-        syncPlanToWebResponse(plan),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
-    }
-
-    if (isLive) {
-      const plan = await serveLiveLongPollPlan({
-        source: syncSource,
-        method: request.method,
-        signal: request.signal,
-        afterOffset: rawOffset,
-        limit: defaultPageSize,
-        cursor: prevCursor,
-        timeoutMs: livePollTimeoutMs,
-        isDraining: liveQueryManager.isDraining,
-        sendCacheHeaders: effectiveSendCache,
-        cacheMaxAge,
-        cacheStaleAge,
-        includeEtag: false,
-      });
-      return attachExtraHeaders(
-        syncPlanToWebResponse(plan),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
-    }
-
-    // Non-live initial / catch-up chunk read (`offset=-1` or concrete offset)
-    const plan = serveNonLiveChunkPlan({
+    const plan = await serveSyncStreamPlan({
       source: syncSource,
       method: request.method,
-      afterOffset: rawOffset,
+      signal: request.signal,
+      offset: rawOffset,
+      live: isLive,
+      liveSse: isSse,
       limit: defaultPageSize,
+      cursor: prevCursor,
       ifNoneMatch: request.headers.get("if-none-match"),
+      livePollTimeoutMs,
+      sseHeartbeatIntervalMs,
+      sseTimeoutMs,
+      isDraining: () => liveQueryManager.isDraining,
       sendCacheHeaders: effectiveSendCache,
       cacheMaxAge,
       cacheStaleAge,
+      includeEtagOnLongPoll: false,
       exposeEtagInCors: true,
+      includeOffsetInSseUpToDate: false,
+      bumpSseOpOffsetLsn: false,
+      sseContentType: "text/event-stream; charset=utf-8",
+      sseAccelBufferingNo: true,
     });
-    if (!plan) {
-      return attachExtraHeaders(
-        syncPlanToWebResponse(mustRefetchPlan(instance.handle, effectiveSendCache)),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
-    }
     return attachExtraHeaders(
-      syncPlanToWebResponse(plan),
+      syncPlanToWebResponse(
+        plan ?? mustRefetchPlan(instance.handle, effectiveSendCache)
+      ),
       extraAuthHeaders,
       forcePrivateCache
     );
@@ -1474,7 +1335,7 @@ async function handleDeleteLiveQuery(
         false
       );
     }
-    if (res instanceof Response) return ensureCorsHeaders(res);
+    if (res instanceof Response) return applyCorsToResponse(res, null, undefined);
     if (res !== true) {
       return jsonResponse({ message: "Forbidden" }, 403, false);
     }
@@ -1495,23 +1356,6 @@ async function handleDeleteLiveQuery(
 
   await manager.deleteQuery(handle);
   return new Response(null, { status: 202, headers: baseCorsHeaders() });
-}
-
-function checkSecretMatch(
-  request: Request,
-  url: URL,
-  secret?: string
-): boolean {
-  if (!secret) return false;
-  const qSecret = url.searchParams.get("secret");
-  const authHeader = request.headers.get("authorization");
-  const bearer = authHeader?.startsWith("Bearer ")
-    ? authHeader.slice(7).trim()
-    : null;
-  return (
-    constantTimeSecretEqual(qSecret, secret) ||
-    constantTimeSecretEqual(bearer, secret)
-  );
 }
 
 function extractQueryParams(
@@ -1552,21 +1396,6 @@ function extractQueryParams(
     return normalizeLiveAuthParams(parsed as LiveAuthParamsInput);
   }
   throw new Error("`params` query parameter must be a JSON array or object");
-}
-
-function mustRefetchResponse(
-  newHandle: string,
-  sendCacheHeaders: boolean
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
-  headers.set(SHAPE_HANDLE_HEADER, newHandle);
-  headers.set(
-    "cache-control",
-    sendCacheHeaders ? "no-store" : "max-age=0, private, must-revalidate"
-  );
-  const body = JSON.stringify([{ headers: { control: "must-refetch" } }]);
-  return new Response(body, { status: 409, headers });
 }
 
 function mapQueryErrorToResponse(

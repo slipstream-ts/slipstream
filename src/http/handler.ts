@@ -7,15 +7,36 @@
 
 import { randomInt } from "node:crypto";
 import {
-  constantTimeSecretEqual,
+  applyCorsToPlan,
+  checkSecretAuth,
+  DEFAULT_STREAMING_JSON_CHAR_THRESHOLD,
+  isTransientDatabaseError,
+  jsonErrorPlan,
+  jsonPlan,
   matchIfNoneMatch,
+  MAX_REQUEST_BODY_BYTES,
   mustRefetchPlan,
-  serveLiveLongPollPlan,
-  serveLiveSsePlan,
-  serveNonLiveChunkPlan,
-  serveOffsetNowPlan,
+  PayloadTooLargeError,
+  rawJsonArrayExceedsChars,
+  retryableUnavailablePlan,
+  runOnRequestHook,
+  serveSyncStreamPlan,
+  STREAMING_JSON_SLICE_TARGET_CHARS,
+  syncPlanToWebResponse,
+  transientDatabaseErrorPlan,
+  yieldRawJsonArraySlices,
+  type SyncResponseBody,
+  type SyncResponsePlan,
   type SyncStreamSource,
 } from "./sync-protocol.ts";
+export {
+  DEFAULT_STREAMING_JSON_CHAR_THRESHOLD,
+  isTransientDatabaseError,
+  PayloadTooLargeError,
+  rawJsonArrayExceedsChars,
+  STREAMING_JSON_SLICE_TARGET_CHARS,
+  yieldRawJsonArraySlices,
+};
 import {
   buildRowKey,
   computeShapeKey,
@@ -36,7 +57,6 @@ import {
   type ShapeLogOffset,
 } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
-import { PostgresQueryError } from "../pg/wire.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
 import type {
   ControlMessage,
@@ -109,90 +129,8 @@ export interface ElectricRequestView {
   toWebRequest(): Request;
 }
 
-export type ElectricResponseBodyPlan =
-  | { kind: "empty" }
-  | { kind: "text"; text: string }
-  | {
-      kind: "raw-json-array";
-      rawItems: string[];
-      trailingJson: string | null;
-    }
-  | { kind: "sse"; stream: ReadableStream<Uint8Array> }
-  | { kind: "web-response"; response: Response };
-
-export interface ElectricResponsePlan {
-  status: number;
-  headers: Record<string, string>;
-  body: ElectricResponseBodyPlan;
-}
-
-export class PayloadTooLargeError extends Error {
-  constructor() {
-    super("Payload too large");
-  }
-}
-
-const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
-
-/**
- * Responses whose serialized JSON array stays at or below ~1 MiB (in UTF-16 code units)
- * are joined once and compressed with one-shot async `zlib.gzip` on the libuv threadpool
- * (preserving `Content-Length` and avoiding stream transform overhead on small/medium chunks).
- * Larger payloads stream in ~128 KiB byte-budgeted slices so peak heap/RSS stays flat.
- */
-export const DEFAULT_STREAMING_JSON_CHAR_THRESHOLD = 1024 * 1024;
-export const STREAMING_JSON_SLICE_TARGET_CHARS = 256 * 1024;
-
-export function rawJsonArrayExceedsChars(
-  rawItems: readonly string[],
-  trailingJson: string | null,
-  maxChars = DEFAULT_STREAMING_JSON_CHAR_THRESHOLD
-): boolean {
-  const len = rawItems.length;
-  if (len === 0) {
-    return (trailingJson ? trailingJson.length + 2 : 2) > maxChars;
-  }
-  let total = 2 + (len - 1) + (trailingJson ? 1 + trailingJson.length : 0);
-  if (total > maxChars) return true;
-  for (let i = 0; i < len; i++) {
-    total += rawItems[i]!.length;
-    if (total > maxChars) return true;
-  }
-  return false;
-}
-
-export function* yieldRawJsonArraySlices(
-  rawItems: readonly string[],
-  trailingJson: string | null,
-  targetSliceChars = STREAMING_JSON_SLICE_TARGET_CHARS
-): Generator<string, void, undefined> {
-  const len = rawItems.length;
-  if (len === 0) {
-    yield trailingJson ? `[${trailingJson}]` : "[]";
-    return;
-  }
-  let offset = 0;
-  while (offset < len) {
-    let sliceChars = rawItems[offset]!.length;
-    let end = offset + 1;
-    while (end < len && sliceChars < targetSliceChars) {
-      sliceChars += 1 + rawItems[end]!.length;
-      end++;
-    }
-    const prefix = offset === 0 ? "[" : ",";
-    const isLast = end >= len;
-    const suffix = isLast ? (trailingJson ? `,${trailingJson}]` : "]") : "";
-    const body =
-      end === offset + 1
-        ? rawItems[offset]!
-        : rawItems.slice(offset, end).join(",");
-    yield prefix + body + suffix;
-    offset = end;
-  }
-}
-
-const textEncoder = new TextEncoder();
-let monotonicEtagNonce = 1;
+export type ElectricResponseBodyPlan = SyncResponseBody;
+export type ElectricResponsePlan = SyncResponsePlan;
 
 export function createElectricCoreHandler(
   options: ElectricHttpHandlerOptions
@@ -218,86 +156,12 @@ export function createElectricCoreHandler(
     );
   }
 
-  function applyCorsToPlan(
-    plan: ElectricResponsePlan,
-    requestOrigin: string | null
-  ): ElectricResponsePlan {
-    if (!allowedCorsOrigins) {
-      if (plan.body.kind === "web-response") {
-        return {
-          status: plan.body.response.status,
-          headers: {},
-          body: {
-            kind: "web-response",
-            response: ensureAuthResponseCors(plan.body.response),
-          },
-        };
-      }
-      return plan;
-    }
-
-    const cors = baseCorsHeaders(requestOrigin, allowedCorsOrigins);
-    if (plan.body.kind === "web-response") {
-      const response = plan.body.response;
-      const headers = new Headers();
-      response.headers.forEach((value, key) => {
-        if (key.toLowerCase() === "set-cookie") return;
-        headers.set(key, value);
-      });
-      for (const cookie of response.headers.getSetCookie()) {
-        headers.append("set-cookie", cookie);
-      }
-      headers.delete("access-control-allow-origin");
-      headers.delete("access-control-allow-credentials");
-      for (const [k, v] of Object.entries(cors)) {
-        if (k === "vary") {
-          const existing = headers.get("vary");
-          if (!existing) {
-            headers.set("vary", v);
-          } else if (!/\borigin\b/i.test(existing)) {
-            headers.set("vary", `${existing}, ${v}`);
-          }
-        } else {
-          headers.set(k, v);
-        }
-      }
-      return {
-        status: response.status,
-        headers: {},
-        body: {
-          kind: "web-response",
-          response: new Response(response.body, {
-            status: response.status,
-            statusText: response.statusText,
-            headers,
-          }),
-        },
-      };
-    }
-
-    delete plan.headers["access-control-allow-origin"];
-    delete plan.headers["access-control-allow-credentials"];
-    for (const [k, v] of Object.entries(cors)) {
-      if (k === "vary") {
-        const existing = plan.headers["vary"];
-        if (!existing) {
-          plan.headers["vary"] = v;
-        } else if (!/\borigin\b/i.test(existing)) {
-          plan.headers["vary"] = `${existing}, ${v}`;
-        }
-      } else {
-        plan.headers[k] = v;
-      }
-    }
-    return plan;
-  }
-
   return async function handleCoreRequest(
     req: ElectricRequestView
   ): Promise<ElectricResponsePlan> {
     const requestOrigin = req.getHeader("origin");
     const plan = await handleCoreRequestInner(req, requestOrigin);
-    return applyCorsToPlan(plan, requestOrigin);
+    return applyCorsToPlan(plan, requestOrigin, allowedCorsOrigins);
   };
 
   async function handleCoreRequestInner(
@@ -316,39 +180,12 @@ export function createElectricCoreHandler(
     }
 
     if (normalizedAuth?.onRequest) {
-      let intercepted: unknown;
-      try {
-        intercepted = await normalizedAuth.onRequest(req.toWebRequest());
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth onRequest hook threw an exception",
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
-        return jsonErrorPlan("Internal authentication error", 500, sendCacheHeaders);
-      }
-      if (intercepted instanceof Response) {
-        return {
-          status: intercepted.status,
-          headers: {},
-          body: { kind: "web-response", response: intercepted },
-        };
-      }
-      if (intercepted !== undefined && intercepted !== null) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth onRequest hook returned a non-Response value, request denied",
-          })
-        );
-        return jsonErrorPlan(
-          "Auth hook returned an unsupported value",
-          500,
-          sendCacheHeaders
-        );
-      }
+      const intercepted = await runOnRequestHook(
+        normalizedAuth.onRequest,
+        () => req.toWebRequest(),
+        sendCacheHeaders
+      );
+      if (intercepted) return intercepted;
     }
 
     if (url.pathname === "/v1/health" && method === "GET") {
@@ -380,16 +217,12 @@ export function createElectricCoreHandler(
       );
     }
 
-    let hasValidSecret = false;
+    const hasValidSecret = checkSecretAuth(
+      url,
+      req.getHeader("authorization"),
+      options.secret
+    );
     if (options.secret) {
-      const querySecret = url.searchParams.get("secret");
-      const authHeader = req.getHeader("authorization");
-      const bearer = authHeader?.startsWith("Bearer ")
-        ? authHeader.slice(7).trim()
-        : null;
-      hasValidSecret =
-        constantTimeSecretEqual(querySecret, options.secret) ||
-        constantTimeSecretEqual(bearer, options.secret);
       const canDelegateToAuth =
         Boolean(normalizedAuth?.shape) ||
         (method === "DELETE" && Boolean(normalizedAuth?.onDelete));
@@ -904,20 +737,6 @@ export function createElectricCoreHandler(
       },
     };
 
-    // `offset=now`: skip history, return immediate `up-to-date` at tip
-    if (parsedReq.offset === "now") {
-      return withExtraHeaders(
-        serveOffsetNowPlan({
-          source: syncSource,
-          method,
-          sendCacheHeaders,
-          cacheMaxAge,
-          cacheStaleAge,
-          includeEtag: true,
-        })
-      );
-    }
-
     // `offset=-1` with `log=changes_only`: emit initial `snapshot-end` at `initialSnapshotEndOffset`
     if (parsedReq.offset === "-1" && parsedReq.logMode === "changes_only") {
       const pgSnap = shape.currentPgSnapshot ?? {
@@ -957,51 +776,25 @@ export function createElectricCoreHandler(
       });
     }
 
-    if (parsedReq.live && parsedReq.liveSse) {
-      return withExtraHeaders(
-        serveLiveSsePlan({
-          source: syncSource,
-          signal: req.getSignal(),
-          afterOffset: parsedReq.offset,
-          limit: parsedReq.limit,
-          cursor: parsedReq.cursor,
-          heartbeatIntervalMs: sseHeartbeatIntervalMs,
-          sseTimeoutMs,
-          isDraining: () => shapeManager.isDraining,
-          sendCacheHeaders,
-        })
-      );
-    }
-
-    if (parsedReq.live) {
-      return withExtraHeaders(
-        await serveLiveLongPollPlan({
-          source: syncSource,
-          method,
-          signal: req.getSignal(),
-          afterOffset: parsedReq.offset,
-          limit: parsedReq.limit,
-          cursor: parsedReq.cursor,
-          timeoutMs: livePollTimeoutMs,
-          isDraining: shapeManager.isDraining,
-          sendCacheHeaders,
-          cacheMaxAge,
-          cacheStaleAge,
-        })
-      );
-    }
-
-    const chunkPlan = serveNonLiveChunkPlan({
+    const streamPlan = await serveSyncStreamPlan({
       source: syncSource,
       method,
-      afterOffset: parsedReq.offset,
+      signal: req.getSignal(),
+      offset: parsedReq.offset,
+      live: parsedReq.live,
+      liveSse: parsedReq.liveSse,
       limit: parsedReq.limit,
+      cursor: parsedReq.cursor ?? null,
       ifNoneMatch: req.getHeader("if-none-match"),
+      livePollTimeoutMs,
+      sseHeartbeatIntervalMs,
+      sseTimeoutMs,
+      isDraining: () => shapeManager.isDraining,
       sendCacheHeaders,
       cacheMaxAge,
       cacheStaleAge,
     });
-    if (!chunkPlan) {
+    if (!streamPlan) {
       let replacementHandle: string | null = null;
       try {
         const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
@@ -1014,7 +807,7 @@ export function createElectricCoreHandler(
       return mustRefetchPlan(replacementHandle, sendCacheHeaders);
     }
 
-    return withExtraHeaders(chunkPlan);
+    return withExtraHeaders(streamPlan);
   };
 }
 
@@ -1052,7 +845,7 @@ export function createElectricHttpHandler(
             });
       },
     });
-    return planToWebResponse(plan);
+    return syncPlanToWebResponse(plan);
   };
 }
 
@@ -1625,136 +1418,4 @@ function validationErrorPlan(
       }),
     },
   };
-}
-
-function jsonPlan(data: unknown, status: number): ElectricResponsePlan {
-  return {
-    status,
-    headers: {
-      ...BASE_CORS_HEADERS,
-      "content-type": "application/json; charset=utf-8",
-    },
-    body: { kind: "text", text: JSON.stringify(data) },
-  };
-}
-
-/** SQLSTATE classes and codes that mean "try again", not "your request is wrong". */
-const TRANSIENT_SQLSTATE =
-  /^(?:08...|53...|57...|40001|40P01|55P03|55006)$/;
-
-/** Connection-level failures, as thrown by `src/pg/wire.ts`, node:net and the snapshot worker. */
-const TRANSIENT_CONNECTION_MESSAGE =
-  /stream ended by server|socket closed|socket is not open|is not connected|closed connection|Snapshot worker exited|PostgresSnapshotProvider closed|PublicationManager closed|\bE(?:CONNRESET|CONNREFUSED|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|NETUNREACH|NOTFOUND|AI_AGAIN)\b/i;
-
-/**
- * True when creating a shape failed because Postgres could not be reached or was shutting
- * down, restarting or out of connections, rather than because of the shape definition.
- * Errors that cross the snapshot worker boundary arrive as plain `Error`s, so the SQLSTATE
- * is also read from the `Postgres query error (XXXXX): ...` message.
- */
-export function isTransientDatabaseError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const sqlState =
-    err instanceof PostgresQueryError
-      ? err.code
-      : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
-  if (sqlState) return TRANSIENT_SQLSTATE.test(sqlState);
-  const errno = (err as NodeJS.ErrnoException).code;
-  if (typeof errno === "string" && TRANSIENT_CONNECTION_MESSAGE.test(errno)) {
-    return true;
-  }
-  return TRANSIENT_CONNECTION_MESSAGE.test(err.message);
-}
-
-function retryableUnavailablePlan(
-  message: string,
-  sendCacheHeaders: boolean
-): ElectricResponsePlan {
-  const plan = jsonErrorPlan(message, 503, sendCacheHeaders);
-  plan.headers["retry-after"] = "1";
-  plan.headers["cache-control"] = "no-store";
-  return plan;
-}
-
-function transientDatabaseErrorPlan(
-  sendCacheHeaders: boolean
-): ElectricResponsePlan {
-  return retryableUnavailablePlan(
-    "Database is temporarily unavailable, retry shortly",
-    sendCacheHeaders
-  );
-}
-
-function jsonErrorPlan(
-  message: string,
-  status: number,
-  sendCacheHeaders = true
-): ElectricResponsePlan {
-  const headers: Record<string, string> = {
-    ...BASE_CORS_HEADERS,
-    "content-type": "application/json; charset=utf-8",
-  };
-  if (sendCacheHeaders) {
-    headers["cache-control"] = "no-store";
-    headers["surrogate-control"] = "no-store";
-  }
-  return {
-    status,
-    headers,
-    body: { kind: "text", text: JSON.stringify({ message }) },
-  };
-}
-
-function planToWebResponse(plan: ElectricResponsePlan): Response {
-  switch (plan.body.kind) {
-    case "web-response":
-      return plan.body.response;
-    case "empty":
-      return new Response(null, { status: plan.status, headers: plan.headers });
-    case "text":
-      return new Response(plan.body.text, {
-        status: plan.status,
-        headers: plan.headers,
-      });
-    case "sse":
-      return new Response(plan.body.stream, {
-        status: plan.status,
-        headers: plan.headers,
-      });
-    case "raw-json-array": {
-      const { rawItems, trailingJson } = plan.body;
-      if (rawItems.length === 0) {
-        const body = trailingJson ? `[${trailingJson}]` : "[]";
-        return new Response(body, {
-          status: plan.status,
-          headers: plan.headers,
-        });
-      }
-      if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
-        const joined = rawItems.join(",");
-        const body = trailingJson
-          ? `[${joined},${trailingJson}]`
-          : `[${joined}]`;
-        return new Response(body, {
-          status: plan.status,
-          headers: plan.headers,
-        });
-      }
-      const iter = yieldRawJsonArraySlices(rawItems, trailingJson);
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          const next = iter.next();
-          if (next.done) {
-            controller.close();
-            return;
-          }
-          controller.enqueue(textEncoder.encode(next.value));
-        },
-      });
-      return new Response(stream, {
-        status: plan.status,
-        headers: plan.headers,
-      });
-    }
-  }
 }
