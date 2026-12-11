@@ -271,6 +271,7 @@ interface PreparedStmts {
   getShape: StatementSync;
   listHandles: StatementSync;
   updateLatestOffset: StatementSync;
+  updateLogCount: StatementSync;
   updateSnapEnd: StatementSync;
   updateMinValidOffset: StatementSync;
   insertLog: StatementSync;
@@ -320,10 +321,12 @@ export interface SharedSqliteDatabase {
   withWriteTx<T>(fn: () => T): T;
   runInLazyWriteBatch<T>(fn: () => T): T;
   isInWriteTx(): boolean;
+  onClose?(fn: () => void): void;
 }
 
 export class SqliteShapeLogStore implements ShapeLogStore {
   public readonly filename: string;
+  private readonly onDisk: boolean;
   private readonly db: DatabaseSync;
   private readonly stmts: PreparedStmts;
   private readonly metaCache = new Map<string, StoredShapeMeta>();
@@ -334,6 +337,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private writeTxDepth = 0;
   private lazyBatchDepth = 0;
   private lazyBatchBegun = false;
+  private readonly closeCallbacks: Array<() => void> = [];
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.filename = filename;
@@ -341,6 +345,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const cacheKib = Math.round((options.cacheSizeMb ?? 64) * 1024);
     const mmapBytes = Math.round((options.mmapSizeMb ?? 256) * 1024 * 1024);
     const onDisk = filename !== ":memory:" && filename !== "";
+    this.onDisk = onDisk;
     if (onDisk) {
       // One process owns the file at a time. In exclusive locking mode with WAL, the
       // first read takes an exclusive lock that is held until `close()` (or until the
@@ -354,6 +359,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         PRAGMA busy_timeout = ${Math.max(0, Math.floor(lockTimeoutMs))};
       `);
       try {
+        // Must precede `journal_mode = WAL`, which initializes page 1 on a brand-new DB.
+        // Harmless no-op on existing DBs created with `auto_vacuum = NONE`.
+        this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL;`);
         this.db.exec(`PRAGMA journal_mode = WAL;`);
       } catch (err) {
         this.db.close();
@@ -431,34 +439,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ) WITHOUT ROWID;
     `);
     this.ensureSchemaMigrations();
+    // Drop legacy per-row count triggers (row_count and log_count are updated in O(1)
+    // once per batch/compaction instead of executing 2 UPDATE statements per inserted row).
     this.db.exec(`
-      CREATE TRIGGER IF NOT EXISTS trg_shape_rows_insert
-      AFTER INSERT ON shape_rows
-      BEGIN
-        UPDATE shapes SET row_count = row_count + 1
-        WHERE handle = NEW.handle AND row_count IS NOT NULL;
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_shape_rows_delete
-      AFTER DELETE ON shape_rows
-      BEGIN
-        UPDATE shapes SET row_count = MAX(0, row_count - 1)
-        WHERE handle = OLD.handle AND row_count IS NOT NULL;
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_shape_log_insert
-      AFTER INSERT ON shape_log
-      BEGIN
-        UPDATE shapes SET log_count = log_count + 1
-        WHERE handle = NEW.handle AND log_count IS NOT NULL;
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_shape_log_delete
-      AFTER DELETE ON shape_log
-      BEGIN
-        UPDATE shapes SET log_count = MAX(0, log_count - 1)
-        WHERE handle = OLD.handle AND log_count IS NOT NULL;
-      END;
+      DROP TRIGGER IF EXISTS trg_shape_rows_insert;
+      DROP TRIGGER IF EXISTS trg_shape_rows_delete;
+      DROP TRIGGER IF EXISTS trg_shape_log_insert;
+      DROP TRIGGER IF EXISTS trg_shape_log_delete;
     `);
 
     this.stmts = {
@@ -494,9 +481,18 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       listHandles: this.db.prepare(
         `SELECT handle FROM shapes ORDER BY created_at_ms ASC`
       ),
-      updateLatestOffset: this.db.prepare(
-        `UPDATE shapes SET latest_offset = ? WHERE handle = ?`
-      ),
+      updateLatestOffset: this.db.prepare(`
+        UPDATE shapes
+        SET latest_offset = ?,
+            log_count = CASE WHEN log_count IS NOT NULL THEN MAX(0, log_count + ?) ELSE NULL END,
+            row_count = CASE WHEN row_count IS NOT NULL THEN MAX(0, row_count + ?) ELSE NULL END
+        WHERE handle = ?
+      `),
+      updateLogCount: this.db.prepare(`
+        UPDATE shapes
+        SET log_count = CASE WHEN log_count IS NOT NULL THEN ? ELSE NULL END
+        WHERE handle = ?
+      `),
       updateSnapEnd: this.db.prepare(
         `UPDATE shapes SET snapshot_end_offset = ? WHERE handle = ?`
       ),
@@ -933,9 +929,20 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     try {
       this.withWriteTx(() => {
+        let lastTxOffset: bigint | null = null;
+        let lastTxSort = "";
+        let rowDelta = 0;
+
         for (const entry of entries) {
           const msgJson = serializeStoredEntryJson(entry);
-          const txSort = encodeSortableTx(entry.txOffset);
+          let txSort: string;
+          if (lastTxOffset === entry.txOffset) {
+            txSort = lastTxSort;
+          } else {
+            txSort = encodeSortableTx(entry.txOffset);
+            lastTxOffset = entry.txOffset;
+            lastTxSort = txSort;
+          }
           const opCol = encodeSqliteOp(entry.opOffset);
           insertLog.run(
             handle,
@@ -946,6 +953,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             entry.operation,
             msgJson
           );
+
+          if (entry.operation === "insert") {
+            rowDelta++;
+          } else if (entry.operation === "delete") {
+            rowDelta--;
+          }
 
           const byteSize =
             entry.byteSize ?? Buffer.byteLength(msgJson, "utf8") + 1;
@@ -996,7 +1009,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             deleteRow.run(handle, mut.key);
           }
         }
-        updateLatestOffset.run(latestOffset, handle);
+        updateLatestOffset.run(latestOffset, entries.length, rowDelta, handle);
       });
 
       meta.latestOffset = latestOffset;
@@ -1346,12 +1359,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const threshold =
       meta?.chunkBytesThreshold ?? DEFAULT_CHUNK_BYTES_THRESHOLD;
 
-    const total = Number(
-      (this.stmts.countEntries.get(handle) as { cnt: number }).cnt
-    );
+    const total = this.getEntryCount(handle);
     const compactCount = total - keepTail;
     if (compactCount <= 1) {
-      this.entryCounts.set(handle, total);
       return { removedEntries: 0, remainingEntries: total };
     }
 
@@ -1579,6 +1589,10 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             updatedMinValid = minValid;
           }
         }
+        this.stmts.updateLogCount.run(
+          total - candidateSeqs.length + compacted.length,
+          handle
+        );
       });
       if (meta && updatedMinValid) {
         meta.minValidOffset = updatedMinValid;
@@ -1591,9 +1605,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     }
 
     const remainingEntries = total - candidateSeqs.length + compacted.length;
+    const removedEntries = total - remainingEntries;
     this.entryCounts.set(handle, remainingEntries);
+    if (removedEntries > 0) {
+      this.tryIncrementalVacuum();
+    }
     return {
-      removedEntries: total - remainingEntries,
+      removedEntries,
       remainingEntries,
     };
   }
@@ -1609,6 +1627,16 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.checkpointsCache.delete(handle);
     this.entryCounts.delete(handle);
     this.currentChunkBytes.delete(handle);
+    this.tryIncrementalVacuum();
+  }
+
+  private tryIncrementalVacuum(pages = 256): void {
+    if (!this.onDisk || this.writeTxDepth > 0 || this.lazyBatchBegun) return;
+    try {
+      this.db.exec(`PRAGMA incremental_vacuum(${pages});`);
+    } catch {
+      // Ignore if DB uses auto_vacuum=NONE or another statement is active.
+    }
   }
 
   /**
@@ -1623,6 +1651,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       withWriteTx: <T>(fn: () => T) => this.transaction(fn),
       runInLazyWriteBatch: <T>(fn: () => T) => this.runInLazyWriteBatch(fn),
       isInWriteTx: () => this.writeTxDepth > 0,
+      onClose: (fn: () => void) => {
+        this.closeCallbacks.push(fn);
+      },
     };
   }
 
@@ -1639,6 +1670,14 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     } catch {
       // Another connection may hold a read lock; SQLite checkpoints on next open.
     }
+    for (const cb of this.closeCallbacks) {
+      try {
+        cb();
+      } catch {
+        // Best-effort cleanup of shared statement holders (e.g. SqliteIvmStateStore on Bun).
+      }
+    }
+    this.closeCallbacks.length = 0;
     // Bun's `node:sqlite` (`StatementSync`) has no `.finalize()` method and only
     // calls `sqlite3_finalize` when GC collects each statement while `db.close()`
     // uses `sqlite3_close_v2`. Clearing `this.stmts` references and running a sync

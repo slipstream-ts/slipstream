@@ -215,4 +215,74 @@ describe("Shape Log compaction and SQLite crash/restart recovery", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("maintains exact rowCount/logEntries without triggers and enables incremental auto_vacuum on disk", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "electric-ts-vacuum-"));
+    const dbFile = path.join(tmpDir, "shapes.sqlite");
+    const store = new SqliteShapeLogStore(dbFile);
+    try {
+      const db = store.getSharedSqliteHandle().db;
+      const autoVac = db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number };
+      assert.equal(autoVac.auto_vacuum, 2, "Expected PRAGMA auto_vacuum = INCREMENTAL (2)");
+
+      const triggers = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_shape_%'")
+        .all();
+      assert.equal(triggers.length, 0, "Expected legacy per-row count triggers to be absent");
+
+      const manager = new ShapeManager({
+        store,
+        snapshotProvider: baseProvider,
+        autoCompactThreshold: 0,
+      });
+      const shape = await manager.getOrCreateShape({
+        schema: "public",
+        table: "items",
+        replica: "default",
+      });
+
+      assert.deepEqual(store.getShapeStats(shape.handle), {
+        rowCount: 2,
+        logEntries: 2,
+        chunkCount: 1,
+      });
+
+      manager.applyTransaction({
+        xid: 301,
+        lsn: 301n,
+        commitTimestampUs: 1000n,
+        changes: [
+          {
+            kind: "update",
+            relation: itemsRel,
+            oldRow: null,
+            keyRow: null,
+            newRow: { id: "1", counter: "1", label: "keep" },
+            unchangedToastColumns: new Set(),
+          },
+          {
+            kind: "delete",
+            relation: itemsRel,
+            oldRow: null,
+            keyRow: { id: "2" },
+          },
+        ],
+      });
+
+      assert.equal(store.getShapeStats(shape.handle).rowCount, 1);
+      assert.equal(store.getShapeStats(shape.handle).logEntries, 4);
+
+      shape.compact({ keepTailCount: 0, purgeTombstones: true });
+      const postCompactStats = store.getShapeStats(shape.handle);
+      assert.equal(postCompactStats.rowCount, 1);
+      assert.equal(postCompactStats.logEntries, store.getEntryCount(shape.handle));
+      assert.ok((postCompactStats.logEntries ?? 99) < 4);
+
+      store.deleteShape(shape.handle);
+      assert.equal(store.getShapeMeta(shape.handle), null);
+    } finally {
+      store.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

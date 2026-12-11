@@ -66,7 +66,7 @@ import {
  * Checks without allocating whether `val` can be serialized directly by native C++
  * `JSON.stringify(val)` with 100% canonical determinism and type fidelity.
  */
-function needsTaggedEncoding(val: unknown): boolean {
+function needsTaggedEncoding(val: unknown, canonicalKeys = true): boolean {
   if (val === null) return false;
   const t = typeof val;
   if (t === "boolean" || t === "string") return false;
@@ -75,7 +75,7 @@ function needsTaggedEncoding(val: unknown): boolean {
 
   if (Array.isArray(val)) {
     for (let i = 0; i < val.length; i++) {
-      if (needsTaggedEncoding(val[i])) return true;
+      if (needsTaggedEncoding(val[i], canonicalKeys)) return true;
     }
     return false;
   }
@@ -89,8 +89,8 @@ function needsTaggedEncoding(val: unknown): boolean {
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
     if (k === "$ivm") return true;
-    if (i > 0 && keys[i - 1]! > k) return true; // Unsorted keys need canonical sorting
-    if (needsTaggedEncoding(rec[k])) return true;
+    if (canonicalKeys && i > 0 && keys[i - 1]! > k) return true; // Unsorted keys need canonical sorting
+    if (needsTaggedEncoding(rec[k], canonicalKeys)) return true;
   }
   return false;
 }
@@ -216,8 +216,8 @@ function fromTaggedJsonValue(raw: unknown): unknown {
   return out;
 }
 
-export function encodeIvmValue(val: unknown): string {
-  if (!needsTaggedEncoding(val)) {
+export function encodeIvmValue(val: unknown, canonicalKeys = true): string {
+  if (!needsTaggedEncoding(val, canonicalKeys)) {
     return JSON.stringify(val);
   }
   return JSON.stringify(toTaggedJsonValue(val));
@@ -762,6 +762,13 @@ interface IvmPreparedStmts {
   deleteInflightWalByBuf: StatementSync;
 }
 
+export interface SqliteIvmStoreOptions {
+  /** SQLite page cache in MB for standalone IVM databases (default 16). */
+  cacheSizeMb?: number;
+  /** SQLite mmap window in MB for standalone on-disk IVM databases (default 64; 0 for :memory:). */
+  mmapSizeMb?: number;
+}
+
 export class SqliteIvmStateStore {
   public readonly filename: string;
   private readonly db: DatabaseSync;
@@ -773,19 +780,30 @@ export class SqliteIvmStateStore {
   private lazyBatchBegun = false;
   private closed = false;
 
-  constructor(filenameOrShared: string | SharedSqliteDatabase = ":memory:") {
+  constructor(
+    filenameOrShared: string | SharedSqliteDatabase = ":memory:",
+    options: SqliteIvmStoreOptions = {}
+  ) {
     if (typeof filenameOrShared === "string") {
       this.filename = filenameOrShared;
       this.db = new DatabaseSync(filenameOrShared);
       this.ownsDatabase = true;
       this.sharedTx = null;
+      const onDisk = filenameOrShared !== ":memory:" && filenameOrShared !== "";
+      const cacheKib = Math.round((options.cacheSizeMb ?? 16) * 1024);
+      const mmapBytes = onDisk
+        ? Math.round((options.mmapSizeMb ?? 64) * 1024 * 1024)
+        : 0;
+      if (onDisk) {
+        this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL;`);
+      }
       this.db.exec(`
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA busy_timeout = 5000;
         PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -65536;
-        PRAGMA mmap_size = 268435456;
+        PRAGMA cache_size = -${cacheKib};
+        PRAGMA mmap_size = ${mmapBytes};
         PRAGMA wal_autocheckpoint = 4000;
       `);
     } else {
@@ -793,6 +811,13 @@ export class SqliteIvmStateStore {
       this.db = filenameOrShared.db;
       this.ownsDatabase = false;
       this.sharedTx = filenameOrShared;
+      filenameOrShared.onClose?.(() => {
+        const stmtsRecord = this.stmts as unknown as Record<string, unknown>;
+        for (const key of Object.keys(stmtsRecord)) {
+          delete stmtsRecord[key];
+        }
+        this.closed = true;
+      });
     }
 
     this.db.exec(`
@@ -1480,7 +1505,7 @@ export class SqliteIvmStateStore {
       handle,
       tableKey,
       pkRowId,
-      encodeIvmValue(coercedRow)
+      encodeIvmValue(coercedRow, false)
     );
   }
 
@@ -1505,7 +1530,7 @@ export class SqliteIvmStateStore {
       handle,
       tableKey,
       rowId,
-      encodeIvmValue(coercedRow),
+      encodeIvmValue(coercedRow, false),
       delta
     ) as { mult: number } | undefined;
     if (row && row.mult <= 0) {
