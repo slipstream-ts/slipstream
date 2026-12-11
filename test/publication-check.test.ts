@@ -302,7 +302,13 @@ describe("PublicationManager.verifyPublication", { skip: !pgAvailable }, () => {
 
   it("still names a table it repaired when the check then timed out", { timeout: SERVER_TEST_TIMEOUT_MS }, async () => {
     const pub = `${pubName}_t`;
-    const m = new PublicationManager({ databaseUrl: LIVE_PG_URL, publicationName: pub, verifyTimeoutMs: 1_000 });
+    // lockTimeoutMs above the check's own deadline, so the deadline is what ends the wait.
+    const m = new PublicationManager({
+      databaseUrl: LIVE_PG_URL,
+      publicationName: pub,
+      verifyTimeoutMs: 1_000,
+      lockTimeoutMs: 10_000,
+    });
     const locker = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
     const members = async () =>
       (await q(
@@ -341,6 +347,48 @@ describe("PublicationManager.verifyPublication", { skip: !pgAvailable }, () => {
     } finally {
       await locker.query("ROLLBACK").catch(() => {});
       await locker.close().catch(() => {});
+      await m.close().catch(() => {});
+      await q(`DROP PUBLICATION IF EXISTS "${pub}"`).catch(() => {});
+    }
+  });
+
+  it("gives up on a filtered table after lockTimeoutMs, not 10 s, while the application writes to it", { timeout: SERVER_TEST_TIMEOUT_MS }, async () => {
+    const pub = `${pubName}_f`;
+    const m = new PublicationManager({ databaseUrl: LIVE_PG_URL, publicationName: pub, lockTimeoutMs: 300 });
+    const writer = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    const filtered = async () =>
+      (await q(
+        `SELECT c.relname FROM pg_publication_rel r JOIN pg_class c ON c.oid = r.prrelid
+         JOIN pg_publication p ON p.oid = r.prpubid
+         WHERE p.pubname = '${pub}' AND (to_jsonb(r) ->> 'prqual') IS NOT NULL ORDER BY 1`
+      ))[0]!.rows.map((r) => r.relname);
+    try {
+      await m.ensurePublicationExists();
+      await m.addShape("f-a", rels.a);
+      await q(`ALTER PUBLICATION "${pub}" SET TABLE "${schema}".a WHERE (g = 'in')`);
+      // An open application transaction that wrote to a: the repair's SHARE lock waits on it,
+      // and every later write to a would queue behind that wait.
+      await writer.connect();
+      await writer.query("BEGIN");
+      await writer.query(`INSERT INTO "${schema}".a VALUES (900, 'x')`);
+      const started = Date.now();
+      const repair = await m.verifyPublication();
+      const took = Date.now() - started;
+      assert.ok(took < 3_000, `the repair waited ${took} ms for the lock`);
+      assert.deepEqual(repair.stale.map((r) => r.table), ["a"]);
+      assert.equal(repair.unrepaired.length, 1, repair.unrepaired.join("; "));
+      assert.match(repair.unrepaired[0]!, /lock timeout/);
+      assert.deepEqual(await filtered(), ["a"], "rolled back: still filtered");
+      await writer.query("ROLLBACK");
+      // The next shape on a brings it back under watch; the check after it finishes the job.
+      await m.addShape("f-a2", rels.a);
+      const again = await m.verifyPublication();
+      assert.deepEqual(again.stale.map((r) => r.table), ["a"]);
+      assert.deepEqual(again.unrepaired, []);
+      assert.deepEqual(await filtered(), []);
+    } finally {
+      await writer.query("ROLLBACK").catch(() => {});
+      await writer.close().catch(() => {});
       await m.close().catch(() => {});
       await q(`DROP PUBLICATION IF EXISTS "${pub}"`).catch(() => {});
     }

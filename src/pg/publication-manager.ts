@@ -1501,6 +1501,14 @@ export class PublicationManager {
             } else if (relProblems.includes("filtered")) {
               await this.execSql(client, "BEGIN");
               try {
+                // Same short wait as every other table change: the SHARE lock below
+                // queues the application's writes behind it while it waits.
+                if (this.lockTimeoutMs > 0) {
+                  await this.execSql(
+                    client,
+                    `SET LOCAL lock_timeout = '${Math.ceil(this.lockTimeoutMs)}ms'`
+                  );
+                }
                 await this.execAlterPublicationTable(client, "DROP", sqlTable);
                 await this.execAlterPublicationTable(client, "ADD", sqlTable);
                 await this.execSql(client, `LOCK TABLE ${sqlTable} IN SHARE MODE`);
