@@ -50,6 +50,9 @@ import {
 
 const SQLITE_INF_OP = Number.MAX_SAFE_INTEGER;
 
+/** Entries of one row key held as parsed objects before they are folded into one. */
+const COMPACT_FOLD_BATCH = 64;
+
 function encodeSortableTx(txOffset: bigint): string {
   return txOffset.toString(10).padStart(20, "0");
 }
@@ -125,8 +128,16 @@ interface PreparedStmts {
   scanInitialRawChunk: StatementSync;
   scanAfterRawChunk: StatementSync;
   selectCompactBoundary: StatementSync;
-  selectCompactCandidateKeys: StatementSync;
-  scanHeadForCompact: StatementSync;
+  scanHeadByKeyForCompact: StatementSync;
+  selectLogBySeq: StatementSync;
+  insertCompactOut: StatementSync;
+  insertCompactDrop: StatementSync;
+  countCompactOut: StatementSync;
+  countCompactDrop: StatementSync;
+  scanCompactOut: StatementSync;
+  deleteLogInCompactDrop: StatementSync;
+  clearCompactOut: StatementSync;
+  clearCompactDrop: StatementSync;
   scanLogSizesForChunks: StatementSync;
   selectLaterRowsAtOffset: StatementSync;
   deleteLogBySeq: StatementSync;
@@ -264,6 +275,23 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         row_json TEXT NOT NULL,
         PRIMARY KEY (handle, row_key)
       ) WITHOUT ROWID;
+
+      -- Scratch space of one compaction, empty outside of it: the folded entries
+      -- and the entries they replace are held here, not in process memory.
+      CREATE TABLE IF NOT EXISTS shape_compact_out (
+        tx_sort TEXT NOT NULL,
+        op_offset INTEGER NOT NULL,
+        source_seq INTEGER NOT NULL,
+        offset_str TEXT NOT NULL,
+        row_key TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        message_json TEXT NOT NULL,
+        PRIMARY KEY (tx_sort, op_offset, source_seq)
+      ) WITHOUT ROWID;
+
+      CREATE TABLE IF NOT EXISTS shape_compact_drop (
+        seq INTEGER PRIMARY KEY
+      );
     `);
     this.ensureSchemaMigrations();
 
@@ -381,25 +409,45 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
         LIMIT 1 OFFSET ?
       `),
-      // Keys whose head entries can change when compacted: more than one change, or a
-      // lone update/delete. A lone insert is already in its compacted form.
-      selectCompactCandidateKeys: this.db.prepare(`
-        SELECT row_key, COUNT(*) AS cnt
+      // The head's changes grouped by row key, each key's in log order. Only what
+      // tells the keys apart is read; an entry's JSON is fetched when it is folded.
+      scanHeadByKeyForCompact: this.db.prepare(`
+        SELECT seq, row_key, operation
         FROM shape_log
         WHERE handle = ?
           AND operation IN ('insert', 'update', 'delete')
           AND (tx_sort, op_offset, seq) <= (?, ?, ?)
-        GROUP BY row_key
-        HAVING COUNT(*) > 1 OR SUM(operation <> 'insert') > 0
+        ORDER BY row_key ASC, tx_sort ASC, op_offset ASC, seq ASC
       `),
-      scanHeadForCompact: this.db.prepare(`
+      selectLogBySeq: this.db.prepare(`
         SELECT seq, tx_sort, op_offset, offset_str, row_key, operation, message_json
         FROM shape_log
-        WHERE handle = ?
-          AND operation IN ('insert', 'update', 'delete')
-          AND (tx_sort, op_offset, seq) <= (?, ?, ?)
-        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
+        WHERE seq = ?
       `),
+      insertCompactOut: this.db.prepare(`
+        INSERT INTO shape_compact_out (
+          tx_sort, op_offset, source_seq, offset_str, row_key, operation, message_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `),
+      insertCompactDrop: this.db.prepare(
+        `INSERT INTO shape_compact_drop (seq) VALUES (?)`
+      ),
+      countCompactOut: this.db.prepare(
+        `SELECT COUNT(*) AS cnt FROM shape_compact_out`
+      ),
+      countCompactDrop: this.db.prepare(
+        `SELECT COUNT(*) AS cnt FROM shape_compact_drop`
+      ),
+      scanCompactOut: this.db.prepare(`
+        SELECT tx_sort, op_offset, source_seq, offset_str, row_key, operation, message_json
+        FROM shape_compact_out
+        ORDER BY tx_sort ASC, op_offset ASC, source_seq ASC
+      `),
+      deleteLogInCompactDrop: this.db.prepare(
+        `DELETE FROM shape_log WHERE seq IN (SELECT seq FROM shape_compact_drop)`
+      ),
+      clearCompactOut: this.db.prepare(`DELETE FROM shape_compact_out`),
+      clearCompactDrop: this.db.prepare(`DELETE FROM shape_compact_drop`),
       scanLogSizesForChunks: this.db.prepare(`
         SELECT tx_sort, op_offset, offset_str,
           length(CAST(message_json AS BLOB)) AS bytes
@@ -1114,11 +1162,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   /**
    * Folds every head entry (all but the newest `keepTailCount`) into one entry per row key.
    *
-   * Memory stays proportional to the rows that changed since the last compaction, not
-   * to the size of the shape: SQL picks the keys whose entries can change, one
-   * streaming pass loads only those, and chunk boundaries are recomputed from stored
-   * byte lengths without parsing any JSON. A lone insert is already compacted and is
-   * left where it is.
+   * Memory does not grow with the log or with the number of rows that changed: the
+   * head is read one row key at a time, each key is folded as its entries are read,
+   * and what is folded is kept in two scratch tables until the log is rewritten.
+   * Chunk boundaries are recomputed from stored byte lengths without parsing any
+   * JSON. A lone insert is already compacted and is left where it is, and so is a
+   * lone delete that is kept.
    */
   compact(handle: string, options: CompactionOptions = {}): CompactionStats {
     const keepTail = Math.max(0, options.keepTailCount ?? 0);
@@ -1146,87 +1195,16 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const boundOp = Number(boundary.op_offset);
     const boundSeq = Number(boundary.seq);
 
-    // Head entry count per key whose entries can change.
-    const pendingCounts = new Map<string, number>();
-    for (const r of this.stmts.selectCompactCandidateKeys.iterate(
-      handle,
-      boundTx,
-      boundOp,
-      boundSeq
-    ) as Iterable<{ row_key: string; cnt: number }>) {
-      pendingCounts.set(r.row_key, Number(r.cnt));
-    }
-
-    // One pass over the head in log order. A key is folded as soon as its last head
-    // entry is read, so only keys still in progress are held as parsed objects.
-    const candidateSeqs: number[] = [];
-    const compacted: Array<{
-      /** `seq` of the entry this one replaces: its place among same-offset rows. */
-      sourceSeq: number;
-      txSort: string;
-      opCol: number;
-      offset: ShapeLogOffset;
-      key: string;
+    type LogRow = {
+      seq: number;
+      tx_sort: string;
+      op_offset: number;
+      offset_str: string;
+      row_key: string;
       operation: StoredEntryOperation;
-      json: string;
-    }> = [];
-    if (pendingCounts.size > 0) {
-      type HeadEntry = StoredLogEntry & { seq: number };
-      const open = new Map<string, HeadEntry[]>();
-      for (const r of this.stmts.scanHeadForCompact.iterate(
-        handle,
-        boundTx,
-        boundOp,
-        boundSeq
-      ) as Iterable<{
-        seq: number;
-        tx_sort: string;
-        op_offset: number;
-        offset_str: string;
-        row_key: string;
-        operation: StoredEntryOperation;
-        message_json: string;
-      }>) {
-        const expected = pendingCounts.get(r.row_key);
-        if (expected === undefined) continue;
-        candidateSeqs.push(Number(r.seq));
-        let entries = open.get(r.row_key);
-        if (!entries) {
-          entries = [];
-          open.set(r.row_key, entries);
-        }
-        entries.push({
-          seq: Number(r.seq),
-          txOffset: BigInt(r.tx_sort),
-          opOffset: decodeSqliteOp(Number(r.op_offset), r.offset_str),
-          offset: r.offset_str as ShapeLogOffset,
-          key: r.row_key,
-          operation: r.operation,
-          message: JSON.parse(r.message_json) as ShapeLogMessage,
-        });
-        if (entries.length < expected) continue;
-        open.delete(r.row_key);
-        pendingCounts.delete(r.row_key);
-        // The survivor is a copy of the key's latest entry, so it carries its `seq`.
-        for (const survivor of compactEntrySlice(
-          entries,
-          purgeTombstones
-        ) as HeadEntry[]) {
-          compacted.push({
-            sourceSeq: survivor.seq,
-            txSort: encodeSortableTx(survivor.txOffset),
-            opCol: encodeSqliteOp(survivor.opOffset),
-            offset: survivor.offset,
-            key: survivor.key,
-            operation: survivor.operation,
-            json: serializeStoredEntryJson(survivor),
-          });
-        }
-      }
-    }
-    pendingCounts.clear();
-    // Keys finish in the order of their last head entry, which is log order.
-    compacted.sort((a, b) => a.sourceSeq - b.sourceSeq);
+      message_json: string;
+    };
+    type HeadEntry = StoredLogEntry & { seq: number };
 
     const snapEnd = meta?.snapshotEndOffset;
     const parsedSnapEnd = snapEnd ? parseConcreteOffset(snapEnd) : null;
@@ -1235,85 +1213,164 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     const nextCheckpoints: ShapeLogOffset[] = [];
     let currentBytes = 0;
-    const newHeadCount = compactCount - candidateSeqs.length + compacted.length;
-
+    let remainingEntries = total;
     let updatedMinValid: ShapeLogOffset | undefined;
     try {
       this.withWriteTx(() => {
-        for (const seq of candidateSeqs) {
-          this.stmts.deleteLogBySeq.run(seq);
+        this.stmts.clearCompactOut.run();
+        this.stmts.clearCompactDrop.run();
+
+        // 1. Fold. The log is only read here: the entries a key's fold replaces are
+        //    listed in `shape_compact_drop`, and what is left of the key (one entry,
+        //    or none for a purged delete) is written to `shape_compact_out`.
+        let key: string | undefined;
+        let firstSeq = 0;
+        let firstOp: StoredEntryOperation = "insert";
+        let count = 0;
+        let pending: HeadEntry[] = [];
+        const take = (seq: number): void => {
+          const r = this.stmts.selectLogBySeq.get(seq) as LogRow;
+          pending.push({
+            seq: Number(r.seq),
+            txOffset: BigInt(r.tx_sort),
+            opOffset: decodeSqliteOp(Number(r.op_offset), r.offset_str),
+            offset: r.offset_str as ShapeLogOffset,
+            key: r.row_key,
+            operation: r.operation,
+            message: JSON.parse(r.message_json) as ShapeLogMessage,
+          });
+          this.stmts.insertCompactDrop.run(seq);
+          // A row changed many times is folded as it is read, never held whole.
+          if (pending.length >= COMPACT_FOLD_BATCH) {
+            pending = compactEntrySlice(pending, false) as HeadEntry[];
+          }
+        };
+        const finishKey = (): void => {
+          if (key === undefined) return;
+          if (count === 1) {
+            // Already in its compacted form.
+            if (firstOp === "insert") return;
+            if (firstOp === "delete" && !purgeTombstones) return;
+            take(firstSeq);
+          }
+          // The survivor is a copy of the key's latest entry, so it carries its `seq`.
+          for (const survivor of compactEntrySlice(
+            pending,
+            purgeTombstones
+          ) as HeadEntry[]) {
+            this.stmts.insertCompactOut.run(
+              encodeSortableTx(survivor.txOffset),
+              encodeSqliteOp(survivor.opOffset),
+              survivor.seq,
+              survivor.offset,
+              survivor.key,
+              survivor.operation,
+              serializeStoredEntryJson(survivor)
+            );
+          }
+        };
+        for (const r of this.stmts.scanHeadByKeyForCompact.iterate(
+          handle,
+          boundTx,
+          boundOp,
+          boundSeq
+        ) as Iterable<{
+          seq: number;
+          row_key: string;
+          operation: StoredEntryOperation;
+        }>) {
+          if (r.row_key !== key) {
+            finishKey();
+            key = r.row_key;
+            firstSeq = Number(r.seq);
+            firstOp = r.operation;
+            count = 0;
+            pending = [];
+          }
+          count++;
+          if (count === 1) continue;
+          if (count === 2) take(firstSeq);
+          take(Number(r.seq));
         }
+        finishKey();
+        pending = [];
+
+        const dropped = Number(
+          (this.stmts.countCompactDrop.get() as { cnt: number }).cnt
+        );
+        const written = Number(
+          (this.stmts.countCompactOut.get() as { cnt: number }).cnt
+        );
+        const newHeadCount = compactCount - dropped + written;
+        remainingEntries = total - dropped + written;
+
+        // 2. Rewrite the log.
+        this.stmts.deleteLogInCompactDrop.run();
         this.stmts.deleteChunksByHandle.run(handle);
 
         // A compacted entry gets a new, highest `seq`. Rows that share its offset
         // and came after it (the `snapshot-end` control, tail entries of the same
         // operation) are written again behind it so the log order is unchanged.
-        type LaterRow = {
-          seq: number;
+        type OutRow = {
           tx_sort: string;
           op_offset: number;
+          source_seq: number;
           offset_str: string;
           row_key: string;
           operation: StoredEntryOperation;
           message_json: string;
         };
-        let i = 0;
-        while (i < compacted.length) {
-          const first = compacted[i]!;
-          let j = i + 1;
-          while (
-            j < compacted.length &&
-            compacted[j]!.txSort === first.txSort &&
-            compacted[j]!.opCol === first.opCol
-          ) {
-            j++;
-          }
+        const insertRow = (r: OutRow | LogRow): void => {
+          this.stmts.insertLog.run(
+            handle,
+            r.tx_sort,
+            r.op_offset,
+            r.offset_str,
+            r.row_key,
+            r.operation,
+            r.message_json
+          );
+        };
+        // Compacted entries that share one offset, in the order of the entries they
+        // replace.
+        let sameOffset: OutRow[] = [];
+        const writeSameOffset = (): void => {
+          const first = sameOffset[0];
+          if (!first) return;
           const later = this.stmts.selectLaterRowsAtOffset.all(
             handle,
-            first.txSort,
-            first.opCol,
-            first.sourceSeq
-          ) as LaterRow[];
+            first.tx_sort,
+            first.op_offset,
+            Number(first.source_seq)
+          ) as LogRow[];
           for (const r of later) this.stmts.deleteLogBySeq.run(r.seq);
           let l = 0;
-          for (let k = i; k < j; k++) {
-            const entry = compacted[k]!;
-            while (l < later.length && Number(later[l]!.seq) < entry.sourceSeq) {
-              const r = later[l++]!;
-              this.stmts.insertLog.run(
-                handle,
-                r.tx_sort,
-                r.op_offset,
-                r.offset_str,
-                r.row_key,
-                r.operation,
-                r.message_json
-              );
+          for (const entry of sameOffset) {
+            while (
+              l < later.length &&
+              Number(later[l]!.seq) < Number(entry.source_seq)
+            ) {
+              insertRow(later[l++]!);
             }
-            this.stmts.insertLog.run(
-              handle,
-              entry.txSort,
-              entry.opCol,
-              entry.offset,
-              entry.key,
-              entry.operation,
-              entry.json
-            );
+            insertRow(entry);
           }
-          for (; l < later.length; l++) {
-            const r = later[l]!;
-            this.stmts.insertLog.run(
-              handle,
-              r.tx_sort,
-              r.op_offset,
-              r.offset_str,
-              r.row_key,
-              r.operation,
-              r.message_json
-            );
+          for (; l < later.length; l++) insertRow(later[l]!);
+          sameOffset = [];
+        };
+        for (const r of this.stmts.scanCompactOut.iterate() as Iterable<OutRow>) {
+          const first = sameOffset[0];
+          if (
+            first &&
+            (first.tx_sort !== r.tx_sort ||
+              Number(first.op_offset) !== Number(r.op_offset))
+          ) {
+            writeSameOffset();
           }
-          i = j;
+          sameOffset.push(r);
         }
+        writeSameOffset();
+        this.stmts.clearCompactOut.run();
+        this.stmts.clearCompactDrop.run();
 
         // Recompute chunk boundaries over the new log from stored byte lengths.
         let position = 0;
@@ -1371,7 +1428,6 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       throw err;
     }
 
-    const remainingEntries = total - candidateSeqs.length + compacted.length;
     this.entryCounts.set(handle, remainingEntries);
     return {
       removedEntries: total - remainingEntries,

@@ -1336,10 +1336,21 @@ export function createLiveQueryHttpHandler(
     }
 
     // If log compaction with `purgeTombstones: true` advanced `minValidOffset` past the client's
-    // requested `rawOffset`, instruct the client to re-sync from `offset=-1` via `409 must-refetch`.
-    if (instance.isOffsetBelowPurgedWatermark(rawOffset)) {
+    // requested `rawOffset`, instruct the client to re-sync from `offset=-1` via `409 must-refetch`,
+    // under the handle of a new query: a 409 must never name the handle the client holds.
+    if (liveQueryManager.startOverIfBehindPurge(instance, rawOffset)) {
+      let fresh;
+      try {
+        fresh = await liveQueryManager.getOrCreateQuery({
+          sql,
+          params,
+          principalId,
+        });
+      } catch (err) {
+        return mapQueryErrorToResponse(err, effectiveSendCache);
+      }
       return attachExtraHeaders(
-        mustRefetchResponse(instance.handle, effectiveSendCache),
+        mustRefetchResponse(fresh.instance.handle, effectiveSendCache),
         extraAuthHeaders,
         forcePrivateCache
       );
@@ -1427,9 +1438,19 @@ export function createLiveQueryHttpHandler(
             forcePrivateCache
           );
         }
-        if (instance.isOffsetBelowPurgedWatermark(rawOffset)) {
+        if (liveQueryManager.startOverIfBehindPurge(instance, rawOffset)) {
+          let fresh;
+          try {
+            fresh = await liveQueryManager.getOrCreateQuery({
+              sql,
+              params,
+              principalId,
+            });
+          } catch (err) {
+            return mapQueryErrorToResponse(err, effectiveSendCache);
+          }
           return attachExtraHeaders(
-            mustRefetchResponse(instance.handle, effectiveSendCache),
+            mustRefetchResponse(fresh.instance.handle, effectiveSendCache),
             extraAuthHeaders,
             forcePrivateCache
           );

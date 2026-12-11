@@ -177,6 +177,11 @@ export class ShapeInstance {
     return this.invalidated;
   }
 
+  /** True once a compaction dropped deletes that a client behind it has not read. */
+  get hasPurgedHistory(): boolean {
+    return this.minValidOffset !== "-1";
+  }
+
   get nextHandleAfterInvalidation(): string | null {
     return this.replacementHandle;
   }

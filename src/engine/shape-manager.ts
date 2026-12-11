@@ -332,6 +332,15 @@ export class ShapeManager {
         whereFilter = restored.filter;
       }
 
+      // A log purged by an earlier version answers a client behind the purge with a
+      // 409 that keeps the handle, and a new client's first page ends behind the purge
+      // as well. No client can read such a shape (see `compactAll`), so it is dropped
+      // and the next request creates it again.
+      if (meta.minValidOffset !== "-1") {
+        this.store.deleteShape(handle);
+        continue;
+      }
+
       this.recordKnownRelation(meta.relation, false);
 
       const instance = new ShapeInstance({
@@ -612,7 +621,7 @@ export class ShapeManager {
                     txContext,
                   });
                 }
-                this.rotateOutgrownSubqueryShape(instance);
+                this.rotateOutgrownSubqueryShape(instance, true);
               } catch (err) {
                 this.isolateShapeError(instance, err);
               }
@@ -1480,11 +1489,15 @@ export class ShapeManager {
           : shape.applyChanges(tx, changes);
         // A shape that was started over has no one left to tell about its rows: the
         // shapes that depend on it were started over with it.
-        if (this.rotateOutgrownSubqueryShape(shape)) continue;
+        if (
+          this.rotateOutgrownSubqueryShape(shape) ||
+          this.maybeAutoCompact(shape)
+        ) {
+          continue;
+        }
         if (didMutateRows && shape.hasProjectionSubscribers) {
           mutatedDependencyShapes.push(shape);
         }
-        this.maybeAutoCompact(shape);
       } catch (err) {
         // Per-shape fault isolation: isolate a failing shape via `409 must-refetch`
         // without crashing the WAL replication loop or affecting sibling shapes.
@@ -1577,64 +1590,52 @@ export class ShapeManager {
    * with more live rows than the threshold can never compact below it, so it
    * would rewrite its whole log on every transaction. Doubling keeps the
    * amortised cost per appended entry constant.
+   *
+   * Compaction keeps the `delete` of every row that has left the shape, because a
+   * client that still holds the row needs it. On a table whose rows come and go
+   * those are soon most of the log. Once the compacted log holds more entries
+   * beyond the shape's rows than max(autoCompactThreshold, rows), the shape is
+   * started over (see `startShapeOver`). Returns true if it was.
    */
-  private maybeAutoCompact(shape: ShapeInstance): void {
+  private maybeAutoCompact(shape: ShapeInstance): boolean {
     // Shapes with a subquery filter are bounded by `rotateOutgrownSubqueryShape`.
-    if (this.autoCompactThreshold <= 0 || shape.subqueryPlan) return;
+    if (this.autoCompactThreshold <= 0 || shape.subqueryPlan) return false;
     const total = shape.totalEntryCount;
-    if (total <= this.autoCompactThreshold) return;
+    if (total <= this.autoCompactThreshold) return false;
     const baseline = this.compactedEntryCounts.get(shape) ?? 0;
-    if (total - baseline <= Math.max(this.autoCompactThreshold, baseline)) return;
+    if (total - baseline <= Math.max(this.autoCompactThreshold, baseline)) {
+      return false;
+    }
     const stats = shape.compact({ keepTailCount: this.autoCompactKeepTail });
     this.compactedEntryCounts.set(shape, stats.remainingEntries);
+
+    // The newest entries are kept as written and say nothing about what is kept
+    // for good.
+    const compacted = stats.remainingEntries - this.autoCompactKeepTail;
+    const rows = this.storedRowCount(shape);
+    if (compacted - rows <= Math.max(this.autoCompactThreshold, rows)) {
+      return false;
+    }
+    this.startShapeOver(shape);
+    return true;
+  }
+
+  private storedRowCount(shape: ShapeInstance): number {
+    return (
+      this.store.getRowCount?.(shape.handle) ??
+      this.store.getAllRowStates(shape.handle).size
+    );
   }
 
   /**
-   * Bounds the log of a shape with a subquery filter, which is never compacted.
+   * Drops a shape whose log has outgrown its rows, with the shapes that filter by
+   * it. Clients that follow them get `409 must-refetch`, and the next request
+   * builds a fresh snapshot under a new handle.
    *
-   * Compaction folds a row's history into one entry. For these shapes the history also
-   * says which subquery value a row belongs to at each point (`tags`, `removed_tags`,
-   * `move-out` events), and a client that reads a folded entry while it still holds the
-   * row under an older value can keep a row that has left the shape. So the log is
-   * left as written, and once it holds more entries beyond the shape's rows than
-   * max(autoCompactThreshold, rows), the shape is started over instead: its log is
-   * dropped, clients that follow it get `409 must-refetch`, and the next request
-   * builds a fresh snapshot under a new handle. A client then reads at most about
-   * twice the shape's rows (or rows + autoCompactThreshold for a small shape), and
-   * a follower refetches no more than it has already been sent since the last time.
-   *
-   * Counting the rows reads the store, so it is done only when the log may have
-   * grown enough since the last count. Returns true if the shape was started over.
+   * A new handle, not a shorter log under the same one: what a handle has served
+   * at an offset must stay true for every client and cache that holds it.
    */
-  private rotateOutgrownSubqueryShape(shape: ShapeInstance): boolean {
-    if (
-      this.autoCompactThreshold <= 0 ||
-      !shape.subqueryPlan ||
-      shape.isInvalidated
-    ) {
-      return false;
-    }
-    const total = shape.totalEntryCount;
-    if (total <= this.autoCompactThreshold) return false;
-    const checkAt = this.rotationCheckAt.get(shape);
-    if (checkAt !== undefined && total < checkAt) return false;
-
-    const rows =
-      this.store.getRowCount?.(shape.handle) ??
-      this.store.getAllRowStates(shape.handle).size;
-    const allowance = Math.max(this.autoCompactThreshold, rows);
-    const surplus = total - rows;
-    if (surplus <= allowance) {
-      // Updates use the allowance up one entry at a time. Inserts raise it instead, so
-      // a shape that only grows is counted again after an eighth of it, not every time.
-      this.rotationCheckAt.set(
-        shape,
-        total + Math.max(allowance - surplus + 1, Math.ceil(allowance / 8))
-      );
-      return false;
-    }
-
-    // Shapes that filter by this one are invalidated with it.
+  private startShapeOver(shape: ShapeInstance): void {
     const dropped = new Set<ShapeInstance>([shape]);
     for (const s of dropped) {
       for (const outer of this.dependentChildren.get(s.handle) ?? []) {
@@ -1652,6 +1653,65 @@ export class ShapeManager {
         this.byHandle.delete(s.handle);
       }
     }
+  }
+
+  /**
+   * Bounds the log of a shape with a subquery filter, which is never compacted.
+   *
+   * Compaction folds a row's history into one entry. For these shapes the history also
+   * says which subquery value a row belongs to at each point (`tags`, `removed_tags`,
+   * `move-out` events), and a client that reads a folded entry while it still holds the
+   * row under an older value can keep a row that has left the shape. So the log is
+   * left as written, and once it holds more entries beyond the shape's rows than
+   * max(autoCompactThreshold, rows), the shape is started over instead: its log is
+   * dropped, clients that follow it get `409 must-refetch`, and the next request
+   * builds a fresh snapshot under a new handle. A client then reads at most about
+   * twice the shape's rows (or rows + autoCompactThreshold for a small shape), and
+   * a follower refetches no more than it has already been sent since the last time.
+   *
+   * Counting the rows reads the store, so it is done only when the log may have
+   * grown enough since the last count, or when `rowsLeft` says that rows left the
+   * shape without an entry each (a move-out is one entry for all of them). Returns
+   * true if the shape was started over.
+   */
+  private rotateOutgrownSubqueryShape(
+    shape: ShapeInstance,
+    rowsLeft = false
+  ): boolean {
+    if (
+      this.autoCompactThreshold <= 0 ||
+      !shape.subqueryPlan ||
+      shape.isInvalidated
+    ) {
+      return false;
+    }
+    const total = shape.totalEntryCount;
+    if (total <= this.autoCompactThreshold) return false;
+    const checkAt = this.rotationCheckAt.get(shape);
+    if (!rowsLeft && checkAt !== undefined && total < checkAt) return false;
+
+    const rows = this.storedRowCount(shape);
+    const allowance = Math.max(this.autoCompactThreshold, rows);
+    const surplus = total - rows;
+    if (surplus <= allowance) {
+      // An update uses the allowance up by one. A delete uses it up by three at most:
+      // the log gains an entry, the shape loses a row, and the allowance may shrink by
+      // that row. So the rows are counted again after a third of what is left. Inserts
+      // raise the allowance instead: a shape that only grows is counted again after an
+      // eighth of it, but never later than updates alone would use it up.
+      const left = allowance - surplus + 1;
+      this.rotationCheckAt.set(
+        shape,
+        total +
+          Math.max(
+            Math.ceil(left / 3),
+            Math.min(left, Math.ceil(allowance / 8))
+          )
+      );
+      return false;
+    }
+
+    this.startShapeOver(shape);
     return true;
   }
 
@@ -1795,11 +1855,23 @@ export class ShapeManager {
     return activeShapes.length;
   }
 
+  /**
+   * Compacts the log of every shape without a subquery filter.
+   *
+   * With `purgeTombstones` a client behind the compacted part no longer gets the
+   * deletes it missed, so it has to start over. It cannot do that under the handle it
+   * holds: `@electric-sql/client` takes a 409 that names the handle it was just told
+   * to drop for a stale cached answer and gives up, and a new client could not tell
+   * the offsets of the compacted log from the old ones. So a shape whose log was
+   * purged is started over under a new handle, whether or not a delete was dropped:
+   * the store moves the point no client may be behind either way.
+   */
   compactAll(options?: CompactionOptions): void {
     for (const shape of Array.from(this.activeByShapeKey.values())) {
       if (!shape.isInvalidated && !shape.subqueryPlan) {
         try {
           shape.compact(options);
+          if (shape.hasPurgedHistory) this.startShapeOver(shape);
         } catch (err) {
           this.isolateShapeError(shape, err);
         }

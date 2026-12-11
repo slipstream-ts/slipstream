@@ -85,29 +85,46 @@ DROP PUBLICATION IF EXISTS electric_ts_publication_default;
 
 ## Shape history
 
-Every shape keeps a history of the changes to its rows. A client that follows the shape reads
-the new entries, a client that arrives new reads all of it, and it is what the storage
-directory holds. The server keeps it in proportion to the shape's rows in one of two ways.
+Every shape and every live query (`/v1/query`) keeps a history of the changes to its rows. A
+client that follows it reads the new entries, a client that arrives new reads all of it, and
+it is what the storage directory holds. The server keeps it in proportion to the rows in two
+ways.
 
-- **A plain shape is compacted.** Once its history has gained `ELECTRIC_AUTO_COMPACT_THRESHOLD`
-  entries (default `10000`) and has doubled since the last time, the entries of each row are
-  folded into one. Clients keep their handle and their place.
-- **A shape whose `where` has a subquery is started over.** Its history also records which
-  subquery value each row belonged to at each point, and folding it could leave a client that
-  is catching up with a row that has left the shape. So it is left as written. Once it holds
-  more entries beyond the shape's rows than the larger of `ELECTRIC_AUTO_COMPACT_THRESHOLD`
-  and the number of rows, the server drops it. Clients that follow the shape get
-  `409 must-refetch` and read a fresh snapshot under a new handle, which the official clients
-  do on their own. A shape nobody asks for again is simply gone.
+- **It is compacted.** Once a history has gained `ELECTRIC_AUTO_COMPACT_THRESHOLD` entries
+  (default `10000` for shapes, `5000` for live queries) and has doubled since the last time,
+  the entries of each row are folded into one. Clients keep their handle and their place.
+  Compaction reads the history one row at a time from disk, so it needs little memory however
+  long the history is.
+- **It is started over.** Compaction keeps the `delete` of every row that has left, because a
+  client that still holds the row needs it. On a table whose rows come and go (a job queue,
+  sessions, anything a retention job cleans), those deletes are soon most of the history. Once
+  a compacted history holds more entries beyond its rows than the larger of
+  `ELECTRIC_AUTO_COMPACT_THRESHOLD` and the number of rows, the server drops it. Clients that
+  follow it get `409 must-refetch` and read a fresh snapshot under a new handle, which the
+  official clients do on their own. A shape or live query nobody asks for again is simply
+  gone.
 
-What this means for a shape with a subquery filter:
+Two kinds of history reach that point sooner:
 
-- A new client reads at most about twice the shape's rows (rows + 10,000 for a small shape).
-- A client that follows a busy shape refetches now and then: at most once per 10,000 changes
-  it was sent, and never more rows than it was sent changes since the last time. A shape with
-  500 rows that takes 60 writes a second is started over about every three minutes; one that
-  takes a write a minute, once a week.
-- A shape that only gains rows is never started over.
+- **A shape whose `where` has a subquery** is not compacted at all. Its history also records
+  which subquery value each row belonged to at each point, and folding it could leave a client
+  that is catching up with a row that has left the shape. So every change counts toward the
+  limit, not only deletes.
+- **A live query whose rows have no key of their own** (a join, `DISTINCT`, the first N rows)
+  records an update as a delete and an insert, so every update leaves a delete.
+
+What this means:
+
+- A new client reads a few times the rows at most: a compacted history holds up to twice the
+  rows (rows + 10,000 for a small shape) plus the newest entries, and it can double before the
+  next compaction. For a shape with a subquery filter it is at most about twice the rows.
+- A shape or live query on one table that is only updated, or only gains rows, is never
+  started over.
+- A client that follows one that is started over refetches now and then: at most once per
+  10,000 changes it was sent, and never more rows than it was sent changes since the last
+  time. A queue table that 100 rows pass through every minute starts its shapes over about
+  every three hours. A subquery shape with 500 rows that takes 60 writes a second is started
+  over about every three minutes; one that takes a write a minute, once a week.
 
 `ELECTRIC_AUTO_COMPACT_THRESHOLD=0` turns both off: histories then grow with every write.
 A larger value means fewer refetches and more disk.

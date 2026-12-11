@@ -340,6 +340,34 @@ describe("the log of a shape with a subquery filter is bounded by starting the s
     }
   });
 
+  it("rows that leave by a move-out or by deletes are noticed, whenever the rows were last counted", async () => {
+    for (const leave of ["a move-out", "deletes"] as const) {
+      const world = await World.start({ autoCompactThreshold: 10 });
+      try {
+        for (let i = 11; i <= 210; i++) await world.insert("items", { id: `i${i}`, tenant: "b", n: "0" });
+        const client = world.follow(BY_TENANT);
+        await client.shape.rows;
+        // The rows are counted here, and the allowance is as large as the shape.
+        await world.update("items", "i11", { n: "1" });
+        await world.converges(client, BY_TENANT, "after one update");
+        assert.equal(client.handles.size, 1);
+        if (leave === "a move-out") {
+          // One entry for the 205 items of tenant b.
+          await world.update("tenants", "b", { active: "f" });
+        } else {
+          for (let i = 11; i <= 160; i++) await world.delete("items", `i${i}`);
+        }
+        await world.converges(client, BY_TENANT, `after ${leave}`);
+        assert.ok(client.handles.size >= 2, `${leave}: the shape was not started over`);
+        const rows = world.expected(BY_TENANT).size;
+        const fresh = await world.download(BY_TENANT);
+        assert.ok(fresh.messages.length <= 2 * Math.max(rows, 10) + 10, `${leave}: a new client read ${fresh.messages.length} messages for ${rows} rows`);
+      } finally {
+        await world.stop();
+      }
+    }
+  });
+
   it("moves count too: a shape whose own table is never written is started over", async () => {
     const world = await World.start({ autoCompactThreshold: 40 });
     try {

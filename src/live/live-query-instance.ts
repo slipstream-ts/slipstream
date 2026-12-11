@@ -385,6 +385,7 @@ export class LiveQueryInstance {
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private nextAutoCompactAt = 0;
+  private historyOutgrown = false;
 
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
@@ -601,6 +602,18 @@ export class LiveQueryInstance {
 
   public getLogEntryCount(): number {
     return this.store.getEntryCount(this.handle);
+  }
+
+  /**
+   * True once the compacted log holds more entries beyond the query's rows than
+   * max(autoCompactThreshold, rows). Compaction keeps the `delete` of every row that
+   * has left the result, and for a query whose rows come and go, or whose rows have
+   * no key of their own (a join, DISTINCT, the first N rows: every update is a
+   * delete and an insert), those are soon most of the log. The manager then drops
+   * the query, and the next request starts it over under a new handle.
+   */
+  public hasOutgrownHistory(): boolean {
+    return this.historyOutgrown;
   }
 
   /**
@@ -1226,7 +1239,7 @@ export class LiveQueryInstance {
     }
 
     this.persistQueryMetaToIvmStore(maxSnapLsn);
-    this.refreshAutoCompactBaseline();
+    this.refreshAutoCompactBaseline(true);
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.initialized = true;
@@ -2231,9 +2244,24 @@ export class LiveQueryInstance {
     }
   }
 
-  private refreshAutoCompactBaseline(): void {
+  private storedRowCount(): number {
+    return (
+      this.store.getRowCount?.(this.handle) ??
+      this.store.getAllRowStates(this.handle).size
+    );
+  }
+
+  private refreshAutoCompactBaseline(freshSnapshot = false): void {
     if (this.autoCompactThreshold <= 0) return;
-    const count = this.store.getEntryCount(this.handle);
+    const entries = this.store.getEntryCount(this.handle);
+    // A log restored from storage or woken does not say what it held after its last
+    // compaction. Its rows are the least that can have been. Taking the log as it is
+    // now instead would put the next compaction off by its whole length at every
+    // restart and every wake, and a query restarted or woken often enough would
+    // never be compacted.
+    const count = freshSnapshot
+      ? entries
+      : Math.min(entries, this.storedRowCount());
     this.nextAutoCompactAt = this.computeNextAutoCompactAt(count);
   }
 
@@ -2475,7 +2503,14 @@ export class LiveQueryInstance {
       this.autoCompactThreshold > 0 &&
       this.store.getEntryCount(this.handle) >= this.nextAutoCompactAt
     ) {
-      this.compact({ keepTailCount: this.autoCompactKeepTail });
+      const stats = this.compact({ keepTailCount: this.autoCompactKeepTail });
+      // The newest entries are kept as written and say nothing about what is kept
+      // for good.
+      const compacted = stats.remainingEntries - this.autoCompactKeepTail;
+      const rows = this.storedRowCount();
+      if (compacted - rows > Math.max(this.autoCompactThreshold, rows)) {
+        this.historyOutgrown = true;
+      }
     }
 
     for (const waiter of this.waiters) {
