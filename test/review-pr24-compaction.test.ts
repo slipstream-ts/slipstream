@@ -199,3 +199,29 @@ describe("Tombstone purge never moves minValidOffset backwards", () => {
     });
   }
 });
+
+it("updates a survivor in place without rewriting equal-offset peers or the tail", () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  try {
+    initStore(store);
+    store.appendBatch(HANDLE, [
+      change(0n, 0, "1", "insert", { id: "1", v: "old" }),
+      change(0n, 1, "1", "update", { v: "new" }),
+      change(0n, 1, "2", "insert", { id: "2" }),
+      snapshotEnd(1),
+    ], [], "0_1", { snapshotEndOffset: "0_1" });
+    const { db } = store.getSharedSqliteHandle();
+    const positions = db.prepare("SELECT seq, row_key FROM shape_log ORDER BY seq");
+    const before = positions.all();
+    for (const keepTailCount of [1, 0]) {
+      store.compact(HANDLE, { keepTailCount });
+      assert.deepEqual(positions.all(), before.slice(1));
+      const [first] = store.readChunk(HANDLE, "-1", 100).entries;
+      assert.ok(first && "value" in first);
+      assert.deepEqual(first.value, { id: "1", v: "new" });
+      assert.equal(first.headers.operation, "insert");
+    }
+  } finally {
+    store.close();
+  }
+});
