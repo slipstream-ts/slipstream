@@ -358,7 +358,8 @@ export function isTransientDatabaseError(err: unknown): boolean {
     err instanceof PostgresQueryError
       ? err.code
       : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
-  if (sqlState) return TRANSIENT_SQLSTATE.test(sqlState);
+  // The wire wrapper can mistake the five-letter socket errno EPIPE for a SQLSTATE.
+  if (sqlState) return sqlState === "EPIPE" || TRANSIENT_SQLSTATE.test(sqlState);
   if (CONNECTION_ERROR_MESSAGE.test(err.message)) return true;
   const errno = (err as NodeJS.ErrnoException).code;
   if (typeof errno === "string" && TRANSIENT_CONNECTION_MESSAGE.test(errno)) {
