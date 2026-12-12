@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        axis: [history-directbase9, history-directbaseb9, history-directbasec9, history-directnew9, history-directnewb9, history-directnewc9, history-directbase10, history-directnew10]
+        axis: [history-directbase9, history-directnew9, history-directbase10, history-directbaseb10, history-directnew10, history-directnewb10, history-directnew8]
         cpus: [1]
         memory: [512]
         heap: [256]
