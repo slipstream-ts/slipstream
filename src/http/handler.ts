@@ -873,8 +873,12 @@ export function createElectricCoreHandler(
 export function createElectricHttpHandler(
   options: ElectricHttpHandlerOptions
 ): (request: Request) => Promise<Response> {
-  const coreHandler = createElectricCoreHandler(options);
+  return webHandlerFromCore(createElectricCoreHandler(options));
+}
 
+export function webHandlerFromCore(
+  coreHandler: ReturnType<typeof createElectricCoreHandler>
+): (request: Request) => Promise<Response> {
   return async function handleRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const hasBody = request.body !== null;
