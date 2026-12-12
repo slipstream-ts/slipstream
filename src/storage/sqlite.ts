@@ -1718,9 +1718,17 @@ export class SqliteShapeLogStore implements ShapeLogStore {
    */
   close(): void {
     if (!this.db.isOpen) return;
+    const bunGlobal = (
+      globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }
+    ).Bun;
     try {
+      // Bun defers SQLite close while a shared caller retains a prepared statement.
+      // A database opened EXCLUSIVE before entering WAL ignores locking_mode=NORMAL
+      // until it leaves WAL. Checkpoint first, then re-enter WAL in NORMAL mode.
       this.db.exec(
-        `PRAGMA locking_mode = NORMAL; SELECT 1 FROM sqlite_schema LIMIT 1; PRAGMA wal_checkpoint(TRUNCATE);`
+        bunGlobal && this.onDisk
+          ? `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE; PRAGMA locking_mode=NORMAL; PRAGMA journal_mode=WAL;`
+          : `PRAGMA locking_mode = NORMAL; SELECT 1 FROM sqlite_schema LIMIT 1; PRAGMA wal_checkpoint(TRUNCATE);`
       );
     } catch {
       // Another connection may hold a read lock; SQLite checkpoints on next open.
@@ -1733,18 +1741,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       }
     }
     this.closeCallbacks.length = 0;
-    // Bun's `node:sqlite` (`StatementSync`) has no `.finalize()` method and only
-    // calls `sqlite3_finalize` when GC collects each statement while `db.close()`
-    // uses `sqlite3_close_v2`. Clearing `this.stmts` references and running a sync
-    // GC on Bun ensures `EXCLUSIVE` file locks release immediately on `close()`.
+    // Bun has no StatementSync.finalize(). Drop our references before collection.
     const stmtsRecord = this.stmts as unknown as Record<string, unknown>;
     for (const key of Object.keys(stmtsRecord)) {
       delete stmtsRecord[key];
     }
     this.db.close();
-    const bunGlobal = (
-      globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }
-    ).Bun;
     bunGlobal?.gc?.(true);
   }
 }
