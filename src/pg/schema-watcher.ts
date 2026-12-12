@@ -34,7 +34,7 @@
  * same type with a `USING` expression, or reordering the same primary-key columns.
  */
 
-import { relationsHaveSameShape } from "./ingestor.ts";
+import { sameWireColumn } from "./ingestor.ts";
 import { PostgresWireClient, type PgTransportStream } from "./wire.ts";
 import type { RelationInfo } from "../types.ts";
 
@@ -140,25 +140,24 @@ export function compareWithCatalog(
       reason: `table ${name} (oid ${rel.oid}) is now "${catalog.schema}"."${catalog.table}"`,
     };
   }
-  const current: RelationInfo = {
-    oid: catalog.oid,
-    schema: catalog.schema,
-    table: catalog.table,
-    replicaIdentity: rel.replicaIdentity,
-    columns: catalog.columns.map((c) => ({ ...c, typeName: "", isKey: false })),
-  };
-  if (!relationsHaveSameShape(rel, current)) {
-    const was = rel.columns.map((c) => `${c.name}:${c.typeOid}/${c.typeMod}`).join(",");
-    const now = catalog.columns.map((c) => `${c.name}:${c.typeOid}/${c.typeMod}`).join(",");
+  if (rel.columns.length !== catalog.columns.length) {
     return {
       relation: rel,
       kind: "columns",
-      reason: `the columns of ${name} changed from (${was}) to (${now})`,
+      reason: `column count of ${name} changed from ${rel.columns.length} to ${catalog.columns.length}`,
     };
   }
-  // Only compare fields that were available when the snapshot was taken.
-  for (const [i, col] of rel.columns.entries()) {
+  for (let i = 0; i < rel.columns.length; i++) {
+    const col = rel.columns[i]!;
     const now = catalog.columns[i]!;
+    if (!sameWireColumn(col, now)) {
+      return {
+        relation: rel,
+        kind: "columns",
+        reason: `column ${i + 1} of ${name} changed from ${col.name}:${col.typeOid}/${col.typeMod} to ${now.name}:${now.typeOid}/${now.typeMod}`,
+      };
+    }
+    // Only compare fields that were available when the snapshot was taken.
     const labels = now.enumLabels;
     if (
       (col.notNull !== undefined && now.notNull !== undefined && col.notNull !== now.notNull) ||
