@@ -704,6 +704,7 @@ export async function startElectricServer(
     };
   }
 
+  const initialPages = new InitialPageQueue();
   const gzipAsync = promisify(zlib.gzip);
   const utf8BodyDecoder = new TextDecoder();
   const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
@@ -784,6 +785,7 @@ export async function startElectricServer(
     res.once("close", markDone);
     res.once("finish", markDone);
 
+    let hasSnapshotSlot = false;
     let cleanupAbortListeners: (() => void) | null = null;
     try {
       const method = req.method ?? "GET";
@@ -1072,6 +1074,10 @@ export async function startElectricServer(
         case "raw-json-array": {
           const { rawItems, trailingJson } = plan.body;
           if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
+            if (parsedUrl.searchParams.get("offset") === "-1") {
+              hasSnapshotSlot = await initialPages.acquire(getSignal());
+              if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
+            }
             const text =
               rawItems.length === 0
                 ? trailingJson
@@ -1188,6 +1194,7 @@ export async function startElectricServer(
         );
       }
     } finally {
+      if (hasSnapshotSlot) initialPages.release();
       if (cleanupAbortListeners) {
         (cleanupAbortListeners as () => void)();
       }
@@ -2076,6 +2083,43 @@ async function sendCustomWebResponse(
   }
   res.setHeader("content-length", String(rawBuf.byteLength));
   res.end(rawBuf);
+}
+
+// A pending gzip owns native buffers even while waiting for a worker. Bound
+// the initial pages being encoded per server and drop disconnected waiters.
+class InitialPageQueue {
+  private available = 32;
+  private readonly waiting = new Set<() => void>();
+
+  async acquire(signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false;
+    if (this.available > 0) {
+      this.available--;
+      return true;
+    }
+    return new Promise<boolean>((resolve) => {
+      const admit = () => {
+        signal.removeEventListener("abort", cancel);
+        resolve(true);
+      };
+      const cancel = () => {
+        this.waiting.delete(admit);
+        resolve(false);
+      };
+      this.waiting.add(admit);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+  }
+
+  release(): void {
+    const next = this.waiting.values().next().value;
+    if (next) {
+      this.waiting.delete(next);
+      next();
+    } else {
+      this.available++;
+    }
+  }
 }
 
 function addVaryAcceptEncoding(headers: Record<string, string>): void {
