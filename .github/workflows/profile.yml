@@ -1,0 +1,60 @@
+name: Diagnose SSE memory
+on:
+  push:
+    branches: [alec/burst-ab]
+permissions:
+  contents: read
+
+jobs:
+  capacity:
+    strategy:
+      fail-fast: false
+      matrix:
+        memory: [512]
+        axis: [history-base, history-limit, history-small, history-gzip]
+    runs-on: jog-max
+    timeout-minutes: 20
+    env:
+      HTTP2_ENABLED: "true"
+      PROFILE: ${{ matrix.axis }}
+      TARGET: ${{ matrix.axis == 'slow' && '7000' || '5000' }}
+      CAPACITY_MIB: ${{ matrix.memory }}
+      HEAP_MIB: ${{ matrix.memory == 512 && '256' || '160' }}
+      COMPOSE_FILE: bench/docker-compose.parity.yml:bench/docker-compose.capacity.yml
+      COMPOSE_PROJECT_NAME: capacity-${{ github.run_id }}-${{ matrix.memory }}-${{ matrix.axis }}
+      DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: python3 bench/variant.py "$PROFILE"
+      - name: Start capped server and Postgres 17
+        run: |
+          mkdir -p bench-results
+          docker compose up -d --build electric-ts
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:3001/v1/health
+          id=$(docker compose ps -q electric-ts)
+          docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.NanoCpus}}' "$id" | tee bench-results/limits.txt
+          bytes=$((CAPACITY_MIB * 1024 * 1024))
+          grep -Fx "$bytes $bytes 1000000000" bench-results/limits.txt
+          docker compose config > bench-results/stack.yml
+          docker exec "$id" node -v > bench-results/server-node.txt
+      - name: Profile startup, idle and writes
+        run: bash bench/profile.sh
+      - name: Check server state
+        if: always()
+        run: |
+          docker compose logs --tail 80 electric-ts
+          id=$(docker compose ps -aq electric-ts)
+          docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$id" | tee bench-results/state.txt
+          docker cp "$id:/tmp/profile.txt" bench-results/node.txt
+          tail -5 bench-results/resources.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: capacity-${{ matrix.memory }}-${{ matrix.axis }}-${{ github.run_attempt }}
+          path: bench-results/
+      - if: always()
+        run: docker compose down -v

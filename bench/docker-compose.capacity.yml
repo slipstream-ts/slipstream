@@ -1,0 +1,15 @@
+# Overlay for docker-compose.parity.yml. Only start electric-ts and its Postgres dependency.
+services:
+  electric-ts:
+    volumes:
+      - ./memory.mjs:/app/memory.mjs:ro
+    command: ["node","--liftoff-only","--import","./memory.mjs","src/cli.ts"]
+    mem_limit: ${CAPACITY_MIB:?}m
+    memswap_limit: ${CAPACITY_MIB:?}m
+    environment:
+      ELECTRIC_HTTP2: "${HTTP2_ENABLED}"
+      NODE_OPTIONS: --max-old-space-size=${HEAP_MIB:?}
+      ELECTRIC_SNAPSHOT_WORKERS: "1"
+      ELECTRIC_SQLITE_CACHE_MB: "8"
+      ELECTRIC_SQLITE_MMAP_MB: "0"
+      MALLOC_ARENA_MAX: "2"
