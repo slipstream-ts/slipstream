@@ -194,6 +194,16 @@ export default defineAuth({
 
 ---
 
+## PostgreSQL schema migrations
+
+Run migrations in Postgres. With a normal database connection, the server checks subscribed tables at startup and every five seconds by default. Replication can also reveal a change on the next write. A failed catalog check is retried, so detection can take longer than one interval.
+
+A dropped, renamed or recreated table, a change to column names, types, primary-key membership or nullability, or a change to enum labels causes affected shapes and live queries to refetch. An open SSE stream receives `must-refetch`. A request using a stale handle gets HTTP 409. The bundled client starts a fresh snapshot. Update queries and projections that reference removed or renamed columns before dropping the old columns.
+
+A rewrite that leaves the watched metadata unchanged can go unnoticed. Examples include replacing the last column with an identical definition, reordering the same primary-key columns and using `ALTER COLUMN ... TYPE ... USING` to rewrite values without changing the type. Plan an explicit refresh of affected subscriptions for these migrations.
+
+Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables the catalog watcher, including the startup check. When embedding with a custom `pgStreamFactory`, set a positive `schemaCheckIntervalMs` to enable it.
+
 ## Environment Variables
 
 | Variable | Default | Description |
