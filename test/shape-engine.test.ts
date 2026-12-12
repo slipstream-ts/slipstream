@@ -73,7 +73,10 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
     // While snapshot (at LSN 100) is in flight, inject:
     // 1) An already-included commit at LSN 90 (MUST be skipped!)
     // 2) A brand-new commit at LSN 110 (MUST be replayed onto the shape!)
-    await new Promise((r) => setTimeout(r, 10));
+    // Wait for the snapshot query itself to start: a commit applied before it would be
+    // visible to a real snapshot, which the mock's fixed LSN 100 does not model. A fixed
+    // 10 ms sleep lost that race on a busy machine.
+    while (getCallCount() === 0) await new Promise((r) => setImmediate(r));
     manager.applyTransaction({
       xid: 1,
       lsn: 90n,
