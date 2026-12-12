@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         memory: [512]
-        axis: [history-mem7, history-mem27, history-mixed7, history-mixed27, history-mem, history-mixed]
+        axis: [history-stagger7, history-fixed7, history-fixed27, history-stagger27, history-stagger37, history-fixed37]
     runs-on: jog-max
     timeout-minutes: 20
     env:
@@ -33,7 +33,9 @@ jobs:
       - name: Start capped server and Postgres 17
         run: |
           mkdir -p bench-results
-          docker compose up -d --build electric-ts
+          docker compose build electric-ts
+          docker compose run --rm --no-deps --entrypoint node electric-ts -e "require('fs').readFileSync(process.execPath)"
+          docker compose up -d electric-ts
           curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:3001/v1/health
           id=$(docker compose ps -q electric-ts)
           docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.NanoCpus}}' "$id" | tee bench-results/limits.txt
