@@ -93,6 +93,33 @@ function createMockSnapshotProvider(
 }
 
 describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
+  it("shares a read-only view until the shape is evicted", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({
+      store,
+      snapshotProvider: createMockSnapshotProvider({
+        "public.items": { relation: itemsRel, rows: [] },
+      }),
+    });
+    const backend = createLiveQueryShapeBackend(manager);
+    const definition: ShapeDefinition = { schema: "public", table: "items", replica: "default" };
+    try {
+      const first = await backend.getOrCreateShape(definition);
+      assert.equal(backend.getShapeByHandle(first.handle), first);
+      assert.equal(backend.getActiveShapeByDefinition(definition), first);
+      assert.ok(Object.isFrozen(first));
+      assert.ok(backend.deleteShape({ handle: first.handle }));
+      assert.equal(backend.getShapeByHandle(first.handle), undefined);
+      const fresh = await backend.getOrCreateShape(definition);
+      assert.notEqual(fresh, first);
+      assert.notEqual(fresh.handle, first.handle);
+      assert.equal(backend.getShapeByHandle(fresh.handle), fresh);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+
   it("serves single-table shapes with canonical keys, columns, replica=default/full, ETag 304, offset=now, subset, and DELETE 409", async () => {
     const store = new SqliteShapeLogStore(":memory:");
     const snapshotProvider = createMockSnapshotProvider({
