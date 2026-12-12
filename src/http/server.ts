@@ -1433,12 +1433,14 @@ export async function startElectricServer(
 /**
  * Resolves only after the event loop has polled for I/O, so pending connections have been
  * accepted and pending socket data read. A promise continuation that runs from a timer
- * callback has not seen I/O that arrived since the previous poll. Node polls before the
- * first `setImmediate` callback; Bun only between two, so wait for two.
+ * callback has not seen I/O that arrived since the previous poll. Bun can run chained
+ * immediates without polling under load, so cross a timer tick there before closing.
  */
 async function afterPendingIo(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) =>
+    "Bun" in globalThis ? setTimeout(resolve, 1) : setImmediate(resolve)
+  );
 }
 
 type HttpNodeRequest = http.IncomingMessage | http2.Http2ServerRequest;
