@@ -11,11 +11,11 @@ jobs:
       fail-fast: false
       matrix:
         memory: [512]
-        axis: [history-final8, history-final9, history-final10]
+        axis: [history-port10, history-port9, history-direct8, history-direct9, history-direct10, history-directplain10]
     runs-on: jog-max
     timeout-minutes: 20
     env:
-      HTTP2_ENABLED: "true"
+      HTTP2_ENABLED: ${{ contains(matrix.axis, 'plain') && 'false' || 'true' }}
       PROFILE: ${{ matrix.axis }}
       TARGET: ${{ endsWith(matrix.axis, '10') && '10000' || endsWith(matrix.axis, '9') && '9000' || '8000' }}
       CAPACITY_MIB: ${{ matrix.memory }}
@@ -29,13 +29,6 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci
-      - if: startsWith(matrix.axis, 'history-base')
-        uses: actions/checkout@v6
-        with:
-          ref: 18073663a0a47707c593bd0d89e8ad8f524cb0d5
-          path: control
-      - if: startsWith(matrix.axis, 'history-base')
-        run: cp -R control/src/. src/
       - name: Start capped server and Postgres 17
         run: |
           mkdir -p bench-results
