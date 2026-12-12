@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        axis: [history-directbase9, history-directnew9, history-directbase10, history-directbaseb10, history-directnew10, history-directnewb10, history-directnew8]
+        axis: [history-directbase9, history-directnew9, history-directbase10, history-directbaseb10, history-directnew10, history-directnewb10, history-directbaseb9, history-directnewb9]
         cpus: [1]
         memory: [512]
         heap: [256]
@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           path: candidate
-          ref: d9c12ffc20ad63598fc91d752cb85a622f2c42fb
+          ref: b261a046dd74cec4545a5a2747bbbcf4e2e0644c
       - if: contains(matrix.axis, 'new')
         run: cp candidate/src/http/server.ts src/http/server.ts
       - run: npm ci
