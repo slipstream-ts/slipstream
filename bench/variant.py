@@ -3,7 +3,9 @@ import sys
 p=Path("src/http/server.ts")
 s=p.read_text()
 variant=sys.argv[1].split('-')[1]
-if variant=='limit':
+if variant=='short':
+ s=s.replace('config.headersTimeoutMs ?? 66_000','config.headersTimeoutMs ?? 5_000').replace('config.keepAliveTimeoutMs ?? 65_000','config.keepAliveTimeoutMs ?? 4_000')
+elif variant.startswith('limit') or variant.startswith('late'):
  s=s.replace('  const handleNodeRequest = async (','''  let initial = 0;
   const queue: Array<() => void> = [];
   const handleNodeRequest = async (''')
@@ -21,6 +23,12 @@ if variant=='limit':
         else initial--;
       }
       if (cleanupAbortListeners) {''')
+ if variant.startswith('late'):
+  a=s.index('      if (method === "GET" && parsedUrl.searchParams.get("offset")')
+  b=s.index('      const plan = await coreHandler',a)
+  guard=s[a:b]
+  s=s[:a]+s[b:]
+  s=s.replace('          const { rawItems, trailingJson } = plan.body;',guard+'          const { rawItems, trailingJson } = plan.body;')
 elif variant=='small':
  s=s.replace('gzipAsyncFn(rawBuf, { level: 4 })','gzipAsyncFn(rawBuf, { level: 4, memLevel: 5, windowBits: 13 })')
 elif variant=='gzip':

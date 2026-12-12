@@ -21,3 +21,4 @@ sleep 10
 for file in bench-results/load-*.json; do
   node -e 'const r=require("./"+process.argv[1]); const v=r.results;console.log("RESULT",r.config.clients,v.initialSyncMs,v.latencyMs.p99,v.achievedTxPerSec,v.converged,v.sloFailures,v.anomalies)' "$file"
 done
+node -e 'const r=require("./bench-results/load-"+process.env.TARGET+".json");if (!r.results.converged || r.results.sloFailures.length || r.results.writeErrors || r.results.droppedOverload)process.exit(1)'
