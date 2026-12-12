@@ -11,13 +11,13 @@ jobs:
       fail-fast: false
       matrix:
         memory: [512]
-        axis: [history-first7, history-fixed7, history-fixed27, history-first27]
+        axis: [history-base5, history-final5, history-base7, history-final7, history-final27, history-base10, history-final10]
     runs-on: jog-max
-    timeout-minutes: 25
+    timeout-minutes: 20
     env:
       HTTP2_ENABLED: "true"
       PROFILE: ${{ matrix.axis }}
-      TARGET: ${{ endsWith(matrix.axis, '7') && '7000' || '5000' }}
+      TARGET: ${{ endsWith(matrix.axis, '10') && '10000' || endsWith(matrix.axis, '7') && '7000' || '5000' }}
       CAPACITY_MIB: ${{ matrix.memory }}
       HEAP_MIB: ${{ matrix.memory == 512 && '256' || '160' }}
       COMPOSE_FILE: bench/docker-compose.parity.yml:bench/docker-compose.capacity.yml
@@ -29,9 +29,13 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci
-      - run: |
-          git restore src
-          python3 bench/variant.py
+      - if: startsWith(matrix.axis, 'history-base')
+        uses: actions/checkout@v6
+        with:
+          ref: 18073663a0a47707c593bd0d89e8ad8f524cb0d5
+          path: control
+      - if: startsWith(matrix.axis, 'history-base')
+        run: cp -R control/src/. src/
       - name: Start capped server and Postgres 17
         run: |
           mkdir -p bench-results
@@ -46,7 +50,6 @@ jobs:
           docker compose config > bench-results/stack.yml
           docker exec "$id" node -v > bench-results/server-node.txt
       - name: Profile startup, idle and writes
-        continue-on-error: true
         run: bash bench/profile.sh
       - name: Check server state
         if: always()
@@ -60,48 +63,6 @@ jobs:
         if: always()
         with:
           name: capacity-${{ matrix.memory }}-${{ matrix.axis }}-${{ github.run_attempt }}
-          path: bench-results/
-      - if: always()
-        run: docker compose down -v
-      - name: Switch variant on the same machine
-        run: |
-          mv bench-results previous-results
-          if [[ "$PROFILE" == *fixed* ]]; then
-            echo "PROFILE=history-first7" >> "$GITHUB_ENV"
-          else
-            echo "PROFILE=history-fixed7" >> "$GITHUB_ENV"
-          fi
-      - run: |
-          git restore src
-          python3 bench/variant.py
-      - name: Start capped server and Postgres 17
-        run: |
-          mkdir -p bench-results
-          docker compose build electric-ts
-          docker compose run --rm --no-deps --entrypoint node electric-ts -e "require('fs').readFileSync(process.execPath)"
-          docker compose up -d electric-ts
-          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:3001/v1/health
-          id=$(docker compose ps -q electric-ts)
-          docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.NanoCpus}}' "$id" | tee bench-results/limits.txt
-          bytes=$((CAPACITY_MIB * 1024 * 1024))
-          grep -Fx "$bytes $bytes 1000000000" bench-results/limits.txt
-          docker compose config > bench-results/stack.yml
-          docker exec "$id" node -v > bench-results/server-node.txt
-      - name: Profile startup, idle and writes
-        continue-on-error: true
-        run: bash bench/profile.sh
-      - name: Check server state
-        if: always()
-        run: |
-          docker compose logs --tail 80 electric-ts
-          id=$(docker compose ps -aq electric-ts)
-          docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$id" | tee bench-results/state.txt
-          docker cp "$id:/tmp/profile.txt" bench-results/node.txt
-          tail -5 bench-results/resources.txt
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: capacity-reverse-${{ matrix.memory }}-${{ matrix.axis }}-${{ github.run_attempt }}
           path: bench-results/
       - if: always()
         run: docker compose down -v

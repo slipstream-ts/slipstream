@@ -55,7 +55,7 @@ import {
 } from "../pg/replication-control.ts";
 import {
   createElectricCoreHandler,
-  createElectricHttpHandler,
+  webHandlerFromCore,
   PayloadTooLargeError,
   rawJsonArrayExceedsChars,
   yieldRawJsonArraySlices,
@@ -68,7 +68,7 @@ import {
   type NormalizedElectricAuth,
 } from "./auth.ts";
 import {
-  createLiveQueryHttpHandler,
+  createLiveQueryCoreHandler,
   type ElectricLiveQueryAuthFn,
   type LiveQueryHttpHandlerOptions,
 } from "../live/http-handler.ts";
@@ -548,8 +548,8 @@ export async function startElectricServer(
         }
       : resolvedAuth;
 
-  const handlerOptions: ElectricHttpHandlerOptions = {
-    liveQueryManager,
+  const coreHandler = createElectricCoreHandler({
+    shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
@@ -569,12 +569,10 @@ export async function startElectricServer(
     auth: effectiveShapeAuth,
     corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
-  };
+  });
+  const shapeHandler = webHandlerFromCore(coreHandler);
 
-  const shapeHandler = createElectricHttpHandler(handlerOptions);
-  const coreHandler = createElectricCoreHandler(handlerOptions);
-
-  const liveQueryHandler = createLiveQueryHttpHandler({
+  const queryCore = createLiveQueryCoreHandler({
     liveQueryManager,
     onStorageWriteError: () => {
       storageFailedAt = performance.now();
@@ -599,6 +597,7 @@ export async function startElectricServer(
       config.authorizeDeleteQuery ?? resolvedAuth?.onDeleteQuery,
   });
 
+  const liveQueryHandler = webHandlerFromCore(queryCore);
   let inFlightHandlerCalls = 0;
   let onHandlerCallDone: (() => void) | null = null;
   let getOpenConnections: (() => number) | undefined;
@@ -984,25 +983,10 @@ export async function startElectricServer(
         });
       };
 
-      if (parsedUrl.pathname === "/v1/query") {
-        if (method !== "GET" && method !== "HEAD" && method !== "DELETE") {
-          await readBodyBuffer();
-        }
-        const liveRes = await liveQueryHandler(buildWebRequest());
-        await sendCustomWebResponse(
-          req,
-          res,
-          isH2,
-          liveRes,
-          getSignal,
-          gzipAsync
-        );
-        return;
-      }
-
+      const isQuery = parsedUrl.pathname === "/v1/query";
       // Pre-read POST body before invoking auth / `authorizeRequest` hooks so `toWebRequest()` stays synchronous
       if (
-        (config.authorizeRequest || effectiveShapeAuth) &&
+        (isQuery || config.authorizeRequest || effectiveShapeAuth) &&
         method !== "GET" &&
         method !== "HEAD" &&
         method !== "DELETE"
@@ -1010,7 +994,8 @@ export async function startElectricServer(
         await readBodyBuffer();
       }
 
-      const plan = await coreHandler({
+      const handle = isQuery ? queryCore : coreHandler;
+      const plan = await handle({
         method,
         url: parsedUrl,
         getHeader(lowerName) {
