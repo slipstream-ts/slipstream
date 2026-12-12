@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        axis: [history-directbase8, history-directnew8, history-directbase9, history-directnew9, history-directbaseb9, history-directnewb9, history-directbasec9, history-directnewc9]
+        axis: [history-directbase9, history-directbase10, history-directall8, history-directall9, history-directallb9, history-directallc9, history-directall10, history-directallb10, history-directallc10]
         cpus: [1]
         memory: [512]
         heap: [256]
@@ -31,12 +31,12 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-      - if: contains(matrix.axis, 'new')
+      - if: contains(matrix.axis, 'base')
         uses: actions/checkout@v6
         with:
           path: candidate
-          ref: d9c12ffc20ad63598fc91d752cb85a622f2c42fb
-      - if: contains(matrix.axis, 'new')
+          ref: e09815d16e66677a430168dc10febecb440a575b
+      - if: contains(matrix.axis, 'base')
         run: cp -R candidate/src/. src/
       - run: npm ci
       - name: Start capped server and Postgres 17
