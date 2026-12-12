@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           path: candidate
-          ref: 79f9c5c881699d8ca77c3c9b4dca06452b7ccdc4
+          ref: d9c12ffc20ad63598fc91d752cb85a622f2c42fb
       - if: contains(matrix.axis, 'new')
         run: cp -R candidate/src/. src/
       - run: npm ci
