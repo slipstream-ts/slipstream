@@ -1111,6 +1111,8 @@ export async function startElectricServer(
           return;
         }
         case "sse": {
+          // The auth hook has finished. Don't retain its Request for the stream lifetime.
+          lazyWebReq = null;
           res.writeHead(plan.status, plan.headers);
           flushHeadersCompat(res);
           await plan.body.send((frame) => writeBackpressured(res, frame), plan.body.signal);

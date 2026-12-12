@@ -410,11 +410,16 @@ export interface LiveQueryShapeFacade extends ShapeBackend {
 export function createLiveQueryShapeBackend(
   liveQueryManager: LiveQueryManager
 ): LiveQueryShapeFacade {
+  // Subscribers to one instance can share its live getters and methods.
+  // Weak keys let the view disappear with the instance on eviction.
+  const views = new WeakMap<LiveQueryInstance, ShapeHandleView>();
   const wrap = (
     inst: LiveQueryInstance,
     def: ShapeDefinition
   ): ShapeHandleView => {
-    return {
+    const cached = views.get(inst);
+    if (cached?.definition === def) return cached;
+    const view: ShapeHandleView = {
       handle: inst.handle,
       shapeKey: inst.queryKey,
       definition: def,
@@ -485,6 +490,9 @@ export function createLiveQueryShapeBackend(
           def.columns
         ),
     };
+    Object.freeze(view);
+    views.set(inst, view);
+    return view;
   };
 
   return {

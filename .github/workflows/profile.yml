@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         memory: [512]
-        axis: [history-base7, history-base27, history-spread7, history-spread27, history-wide7]
+        axis: [history-mem7, history-mem27, history-mixed7, history-mixed27, history-mem, history-mixed]
     runs-on: jog-max
     timeout-minutes: 20
     env:
