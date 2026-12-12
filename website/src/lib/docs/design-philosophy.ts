@@ -11,7 +11,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
       title: "Zero-Downtime Deploys & Persistence",
       shortTitle: "Zero-Downtime Deploys",
       description:
-        "How electric-ts preserves SQLite shape state, drains live connections on SIGTERM, and isolates shape errors.",
+        "How electric-ts preserves sync state across restarts, handles Postgres schema changes, and drains live connections during deploys.",
       blocks: [
         {
           type: "heading",
@@ -35,7 +35,31 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "Because shape handles and offsets survive restarts, connected clients simply resume from their last known offset instead of receiving `409 must-refetch` and re-downloading entire tables.",
+          text: "When the schema is unchanged and the saved state is valid, clients reconnect with the same shape handle and resume from their last offset.",
+        },
+        {
+          type: "heading",
+          id: "schema-changes",
+          level: 2,
+          text: "Postgres schema changes during a deploy",
+        },
+        {
+          type: "paragraph",
+          text: "You can run migrations while `electric-ts` is serving clients. For example, if you add a `status` column with a default to `orders`, the bundled client automatically fetches a fresh snapshot for shapes and live SQL queries that depend on `orders`. Subscriptions to unrelated tables keep their handles and continue syncing.",
+        },
+        {
+          type: "paragraph",
+          text: "By default, the server checks the Postgres catalog at startup and every five seconds. This catches changes made while the server was offline or while a table had no writes, including added or removed columns, type changes, changes to primary-key membership or nullability, and renamed enum labels. Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to adjust the interval. Setting it to `0` disables both checks.",
+        },
+        {
+          type: "paragraph",
+          text: "If you use a custom client, watch for a `must-refetch` message on an open SSE stream or HTTP `409` when resuming with a stale handle. Discard the affected subscription’s local state and request a fresh snapshot with `offset=-1`.",
+        },
+        {
+          type: "callout",
+          variant: "tip",
+          title: "Roll out breaking changes in stages",
+          text: "To rename a column, add the new column first, keep both columns in sync, and migrate readers and writers before dropping the old one. A refetch cannot repair a query that still names a removed column. If a migration rewrites values without changing the watched schema, plan an explicit refresh of affected subscriptions.",
         },
         {
           type: "heading",
@@ -72,7 +96,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "If an individual shape fails during WAL `applyTransaction` (for example after an incompatible DDL change on one table), `electric-ts` isolates the failure to that single shape and rotates its handle. Clients subscribed to that shape receive a standard `409 must-refetch` and resync cleanly, while the replication loop and all other shapes remain uninterrupted.",
+          text: "If a single shape fails while applying a replicated transaction, `electric-ts` invalidates that shape and asks its clients to refetch. The replication loop continues processing changes for other shapes.",
         },
       ],
     },
