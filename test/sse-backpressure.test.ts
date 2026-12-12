@@ -6,7 +6,7 @@ import {
   syncPlanToWebResponse,
 } from "../src/http/sync-protocol.ts";
 
-function queuedChanges(signal: AbortSignal) {
+function queuedChanges(signal: AbortSignal, finalRows?: string[]) {
   let reads = 0;
   let holds = 0;
   const plan = serveLiveSsePlan({
@@ -23,8 +23,8 @@ function queuedChanges(signal: AbortSignal) {
       readChunkRaw() {
         reads++;
         return {
-          rawJsonItems: ['{"text":"é"}'],
-          hasMore: true,
+          rawJsonItems: finalRows ?? ['{"text":"é"}'],
+          hasMore: !finalRows,
           nextOffset: `${reads}_0`,
           hitChunkBoundary: false,
         };
@@ -32,7 +32,7 @@ function queuedChanges(signal: AbortSignal) {
       async waitForChanges() { throw new Error("still draining"); },
     },
     afterOffset: "0_0",
-    limit: 1,
+    limit: finalRows?.length ?? 1,
     heartbeatIntervalMs: 10000,
     sseTimeoutMs: 30000,
     isDraining: () => false,
@@ -40,6 +40,27 @@ function queuedChanges(signal: AbortSignal) {
   });
   return { plan, reads: () => reads, holds: () => holds };
 }
+
+it("writes the final row group and its up-to-date event together without merging events", async () => {
+  for (const size of [1, 256, 257]) {
+    const rows = Array.from({ length: size }, (_, i) => JSON.stringify({ i, text: "é" }));
+    const { plan, holds } = queuedChanges(new AbortController().signal, rows);
+    const { body } = plan;
+    assert.ok(body.kind === "sse");
+    const writes: string[] = [];
+    await body.send(async (data) => {
+      writes.push(data);
+      return writes.length < Math.ceil(size / 256);
+    }, body.signal);
+    assert.equal(writes.length, Math.ceil(size / 256));
+    assert.equal(
+      writes.join(""),
+      rows.map((row) => `data: ${row}\n\n`).join("") +
+        'data: {"headers":{"control":"up-to-date","global_last_seen_lsn":"999"},"offset":"1_0"}\n\n'
+    );
+    assert.equal(holds(), 0);
+  }
+});
 
 it("pauses before reading another chunk and stops on a failed socket write", async () => {
   const before = getLiveClientCounts().sse;
