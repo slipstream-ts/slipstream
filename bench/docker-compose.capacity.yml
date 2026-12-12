@@ -4,6 +4,7 @@ services:
     volumes:
       - ./memory.mjs:/app/memory.mjs:ro
     command: ["node","--liftoff-only","--import","./memory.mjs","src/cli.ts"]
+    cpus: ${BENCH_CPUS:?}
     mem_limit: ${CAPACITY_MIB:?}m
     memswap_limit: ${CAPACITY_MIB:?}m
     environment:

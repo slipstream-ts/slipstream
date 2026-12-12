@@ -10,8 +10,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        memory: [512]
-        axis: [history-port10, history-port9, history-direct8, history-direct9, history-direct10, history-directplain10]
+        include:
+          - {axis: history-direct8, memory: 512, cpus: 1, heap: 256}
+          - {axis: history-direct9, memory: 512, cpus: 1, heap: 256}
+          - {axis: history-directb9, memory: 512, cpus: 1, heap: 256}
+          - {axis: history-direct10, memory: 512, cpus: 1, heap: 256}
+          - {axis: history-directb10, memory: 512, cpus: 1, heap: 256}
+          - {axis: history-directcpu10, memory: 512, cpus: 2, heap: 256}
+          - {axis: history-directram10, memory: 768, cpus: 1, heap: 256}
+          - {axis: history-directheap10, memory: 768, cpus: 1, heap: 384}
     runs-on: jog-max
     timeout-minutes: 20
     env:
@@ -19,7 +26,8 @@ jobs:
       PROFILE: ${{ matrix.axis }}
       TARGET: ${{ endsWith(matrix.axis, '10') && '10000' || endsWith(matrix.axis, '9') && '9000' || '8000' }}
       CAPACITY_MIB: ${{ matrix.memory }}
-      HEAP_MIB: ${{ matrix.memory == 512 && '256' || '160' }}
+      HEAP_MIB: ${{ matrix.heap }}
+      BENCH_CPUS: ${{ matrix.cpus }}
       COMPOSE_FILE: bench/docker-compose.parity.yml:bench/docker-compose.capacity.yml
       COMPOSE_PROJECT_NAME: capacity-${{ github.run_id }}-${{ matrix.memory }}-${{ matrix.axis }}
       DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
@@ -39,7 +47,7 @@ jobs:
           id=$(docker compose ps -q electric-ts)
           docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.NanoCpus}}' "$id" | tee bench-results/limits.txt
           bytes=$((CAPACITY_MIB * 1024 * 1024))
-          grep -Fx "$bytes $bytes 1000000000" bench-results/limits.txt
+          grep -Fx "$bytes $bytes $((BENCH_CPUS * 1000000000))" bench-results/limits.txt
           docker compose config > bench-results/stack.yml
           docker exec "$id" node -v > bench-results/server-node.txt
       - name: Profile startup, idle and writes
