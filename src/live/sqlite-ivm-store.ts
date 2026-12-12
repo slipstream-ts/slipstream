@@ -604,12 +604,11 @@ function bytesToHex(bytes: readonly number[]): string {
   return s;
 }
 
-export function encodeSortKeyHex(
+function sortKeyPrefix(
   sortSpecs: readonly SortBy[],
   tuple: TupleValues,
-  ctx: EvalContext,
-  canonicalTieBreakKey: string
-): string {
+  ctx: EvalContext
+): number[] {
   const out: number[] = [];
 
   for (const s of sortSpecs) {
@@ -644,8 +643,42 @@ export function encodeSortKeyHex(
     }
   }
 
+  return out;
+}
+
+export function encodeSortKeyHex(
+  sortSpecs: readonly SortBy[],
+  tuple: TupleValues,
+  ctx: EvalContext,
+  canonicalTieBreakKey: string
+): string {
+  const out = sortKeyPrefix(sortSpecs, tuple, ctx);
   pushOrderPreservingUtf16(out, canonicalTieBreakKey);
   return bytesToHex(out);
+}
+
+/** SQLite compares BLOBs bytewise. The final field needs no terminator:
+ * a strict prefix already sorts first. Encode UTF-16 units individually so
+ * supplementary characters retain JS ordering relative to high BMP values.
+ */
+export function encodeTopKKey(
+  sortSpecs: readonly SortBy[],
+  tuple: TupleValues,
+  ctx: EvalContext,
+  tie: string
+): { key: Uint8Array; logicalLength: number } {
+  const out = sortKeyPrefix(sortSpecs, tuple, ctx);
+  // Keep work and state budgets identical to the original hex representation,
+  // including its three-byte terminator and extra escape byte for each NUL.
+  let logicalLength = (out.length + 3) * 2;
+  for (let i = 0; i < tie.length; i++) {
+    const u = tie.charCodeAt(i);
+    logicalLength += u === 0 ? 6 : 4;
+    if (u < 0x80) out.push(u);
+    else if (u < 0x800) out.push(0xc0 | (u >> 6), 0x80 | (u & 63));
+    else out.push(0xe0 | (u >> 12), 0x80 | ((u >> 6) & 63), 0x80 | (u & 63));
+  }
+  return { key: Uint8Array.from(out), logicalLength };
 }
 
 /**
@@ -882,7 +915,7 @@ export class SqliteIvmStateStore {
         handle TEXT NOT NULL,
         op_id INTEGER NOT NULL,
         corr_key TEXT NOT NULL,
-        sort_key TEXT NOT NULL,
+        sort_key BLOB NOT NULL,
         val_hash TEXT NOT NULL,
         val_json TEXT NOT NULL,
         mult INTEGER NOT NULL,
@@ -1793,7 +1826,7 @@ export class SqliteIvmStateStore {
     handle: string,
     opId: number,
     corrKey: string,
-    sortKeyHex: string,
+    sortKey: string | Uint8Array,
     valHash: string,
     valJson: string,
     delta: number
@@ -1805,7 +1838,7 @@ export class SqliteIvmStateStore {
       handle,
       opId,
       corrKey,
-      sortKeyHex,
+      sortKey,
       valHash,
       valJson,
       delta
@@ -1816,7 +1849,7 @@ export class SqliteIvmStateStore {
         handle,
         opId,
         corrKey,
-        sortKeyHex,
+        sortKey,
         valHash
       );
     }
@@ -1840,11 +1873,13 @@ export class SqliteIvmStateStore {
     corrKey: string
   ): { sortKey: string; valHash: string; valJson: string } | null {
     const row = this.stmts.getFirstTopKEntry.get(handle, opId, corrKey) as
-      | { sort_key: string; val_hash: string; val_json: string }
+      | { sort_key: string | Uint8Array; val_hash: string; val_json: string }
       | undefined;
     if (!row) return null;
     return {
-      sortKey: row.sort_key,
+      sortKey: typeof row.sort_key === "string"
+        ? row.sort_key
+        : Buffer.from(row.sort_key).toString("hex"),
       valHash: row.val_hash,
       valJson: row.val_json,
     };
@@ -3799,7 +3834,7 @@ export function createSqliteTopKOperator(
           for (const [[corrKey, tuple], diff] of msg.getInner()) {
             if (diff === 0) continue;
             const tieKey = canonicalTieBreakFn(tuple);
-            const sortKeyHex = encodeSortKeyHex(
+            const { key, logicalLength } = encodeTopKKey(
               sortSpecs,
               tuple,
               evalCtx,
@@ -3808,7 +3843,7 @@ export function createSqliteTopKOperator(
             const valJson = encodeIvmValue(tuple);
             const entryUnits = Math.max(
               1,
-              Math.ceil((sortKeyHex.length + valJson.length) / 256)
+              Math.ceil((logicalLength + valJson.length) / 256)
             );
             chargeWork?.(entryUnits);
             const valHash = computeCompactValHash(valJson);
@@ -3816,7 +3851,7 @@ export function createSqliteTopKOperator(
               handle,
               opId,
               corrKey,
-              sortKeyHex,
+              key,
               valHash,
               valJson,
               diff
