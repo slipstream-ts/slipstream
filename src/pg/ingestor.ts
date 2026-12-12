@@ -507,6 +507,13 @@ function decodeTupleToRow(
   };
 }
 
+export function sameWireColumn(
+  a: RelationColumn,
+  b: Pick<RelationColumn, "name" | "typeOid" | "typeMod">
+): boolean {
+  return a.name === b.name && a.typeOid === b.typeOid && a.typeMod === b.typeMod;
+}
+
 export function relationsHaveSameShape(a: RelationInfo, b: RelationInfo): boolean {
   if (
     a.schema !== b.schema ||
@@ -516,15 +523,7 @@ export function relationsHaveSameShape(a: RelationInfo, b: RelationInfo): boolea
     return false;
   }
   for (let i = 0; i < a.columns.length; i++) {
-    const ca = a.columns[i]!;
-    const cb = b.columns[i]!;
-    if (
-      ca.name !== cb.name ||
-      ca.typeOid !== cb.typeOid ||
-      ca.typeMod !== cb.typeMod
-    ) {
-      return false;
-    }
+    if (!sameWireColumn(a.columns[i]!, b.columns[i]!)) return false;
   }
   return true;
 }
