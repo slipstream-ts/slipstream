@@ -145,7 +145,7 @@ export function createElectricCoreHandler(
   const defaultPageSize = options.defaultPageSize ?? 100_000;
   const livePollTimeoutMs = options.livePollTimeoutMs ?? 20_000;
   const sseHeartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? 15_000;
-  const sseTimeoutMs = options.sseTimeoutMs ?? 60_000;
+  const sseTimeoutMs = options.sseTimeoutMs;
   const cacheMaxAge = options.cacheMaxAge ?? 60;
   const cacheStaleAge = options.cacheStaleAge ?? 300;
   const normalizedAuth: NormalizedElectricAuth | undefined = options.auth

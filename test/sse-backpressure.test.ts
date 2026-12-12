@@ -41,6 +41,52 @@ function queuedChanges(signal: AbortSignal) {
   return { plan, reads: () => reads, holds: () => holds };
 }
 
+it("uses the same staggered SSE lifetime for the deadline and cache header", async () => {
+  const signal = new AbortController().signal;
+  for (const [random, configured, expected] of [
+    [0, undefined, 60_000],
+    [0.999, undefined, 45_000],
+    [0.999, 60_000, 60_000],
+    [0.999, 7_000, 7_000],
+  ] as const) {
+    let remaining = 0;
+    const original = Math.random;
+    let plan;
+    try {
+      Math.random = () => random;
+      plan = serveLiveSsePlan({
+        signal,
+        source: {
+          handle: "handle",
+          isInvalidated: false,
+          nextHandleAfterInvalidation: null,
+          getLatestOffset: () => "0_0",
+          getSchemaJson: () => "{}",
+          getGlobalLastSeenLsnString: () => "0",
+          readChunkRaw: () => ({ rawJsonItems: [], nextOffset: "0_0", hasMore: false, hitChunkBoundary: false }),
+          async waitForChanges(_, ms) {
+            remaining = ms;
+            return "aborted";
+          },
+        },
+        afterOffset: "0_0",
+        limit: 1,
+        heartbeatIntervalMs: 90_000,
+        sseTimeoutMs: configured,
+        isDraining: () => false,
+        sendCacheHeaders: true,
+      });
+    } finally {
+      Math.random = original;
+    }
+    assert.equal(plan.headers["cache-control"], `public, max-age=${expected / 1000 - 1}`);
+    assert.ok(plan.body.kind === "sse");
+    const started = Date.now();
+    await plan.body.send(async () => true, signal);
+    assert.ok(remaining <= expected && remaining >= expected - (Date.now() - started));
+  }
+});
+
 it("pauses before reading another chunk and stops on a failed socket write", async () => {
   const before = getLiveClientCounts().sse;
   const { plan, reads, holds } = queuedChanges(new AbortController().signal);

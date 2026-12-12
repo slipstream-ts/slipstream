@@ -714,7 +714,7 @@ export function serveLiveSsePlan(opts: {
   limit: number;
   cursor?: string | null;
   heartbeatIntervalMs: number;
-  sseTimeoutMs: number;
+  sseTimeoutMs?: number;
   isDraining: () => boolean;
   sendCacheHeaders: boolean;
   includeOffsetInUpToDate?: boolean;
@@ -729,7 +729,9 @@ export function serveLiveSsePlan(opts: {
     limit,
     cursor,
     heartbeatIntervalMs,
-    sseTimeoutMs,
+    // Stagger default renewals after a connection burst. Pick once so cache
+    // freshness and the stream deadline use the same lifetime.
+    sseTimeoutMs = 60_000 - Math.floor(Math.random() * 16) * 1000,
     isDraining,
     sendCacheHeaders,
     includeOffsetInUpToDate = true,
@@ -946,7 +948,7 @@ export async function serveSyncStreamPlan(opts: {
   ifNoneMatch: string | null;
   livePollTimeoutMs: number;
   sseHeartbeatIntervalMs: number;
-  sseTimeoutMs: number;
+  sseTimeoutMs?: number;
   isDraining: () => boolean;
   sendCacheHeaders: boolean;
   cacheMaxAge: number;
