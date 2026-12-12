@@ -55,7 +55,7 @@ import {
 } from "../pg/replication-control.ts";
 import {
   createElectricCoreHandler,
-  createElectricHttpHandler,
+  webHandlerFromCore,
   PayloadTooLargeError,
   rawJsonArrayExceedsChars,
   yieldRawJsonArraySlices,
@@ -548,8 +548,8 @@ export async function startElectricServer(
         }
       : resolvedAuth;
 
-  const handlerOptions: ElectricHttpHandlerOptions = {
-    liveQueryManager,
+  const coreHandler = createElectricCoreHandler({
+    shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
@@ -569,10 +569,8 @@ export async function startElectricServer(
     auth: effectiveShapeAuth,
     corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
-  };
-
-  const shapeHandler = createElectricHttpHandler(handlerOptions);
-  const coreHandler = createElectricCoreHandler(handlerOptions);
+  });
+  const shapeHandler = webHandlerFromCore(coreHandler);
 
   const liveQueryHandler = createLiveQueryHttpHandler({
     liveQueryManager,
