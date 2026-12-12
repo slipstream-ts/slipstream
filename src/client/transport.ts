@@ -18,7 +18,7 @@ import {
   SHAPE_HANDLE_HEADER,
   SHAPE_SCHEMA_HEADER,
 } from "../http/headers.ts";
-import { compareOffsets, parseConcreteOffset } from "../offset.ts";
+import { compareNumericOffsets, parseConcreteOffset } from "../offset.ts";
 import { MessageParser, type ScalarParserFn } from "../pg/oids.ts";
 import {
   isChangeMessage,
@@ -325,23 +325,12 @@ export function advanceOffsetMonotonic(
   currentOffset: string,
   candidateOffset: string | null | undefined
 ): string {
-  if (
-    !candidateOffset ||
-    candidateOffset === "-1" ||
-    candidateOffset === "now"
-  ) {
-    return currentOffset;
-  }
-  if (parseConcreteOffset(candidateOffset) === null) {
-    return currentOffset;
-  }
-  if (currentOffset === "-1" || currentOffset === "now") {
-    return candidateOffset;
-  }
-  if (parseConcreteOffset(currentOffset) === null) {
-    return candidateOffset;
-  }
-  return compareOffsets(candidateOffset, currentOffset) > 0
+  if (!candidateOffset || candidateOffset === currentOffset) return currentOffset;
+  const next = parseConcreteOffset(candidateOffset);
+  if (!next) return currentOffset;
+  const current = parseConcreteOffset(currentOffset);
+  if (!current) return candidateOffset;
+  return compareNumericOffsets(next.txOffset, next.opOffset, current.txOffset, current.opOffset) > 0
     ? candidateOffset
     : currentOffset;
 }
@@ -748,7 +737,7 @@ export async function consumeSseStreamAtomic(
     committedOffset,
     options.responseHeaderOffset
   );
-  const pendingMessages: ShapeLogMessage[] = [];
+  let pendingMessages: ShapeLogMessage[] = [];
 
   const appendDecodedChunk = (chunk: string) => {
     let text = chunk;
@@ -871,7 +860,8 @@ export async function consumeSseStreamAtomic(
           pendingMessages.push(msg);
 
           if (isControlMessage(msg) && msg.headers.control === "up-to-date") {
-            const batch = pendingMessages.splice(0);
+            const batch = pendingMessages;
+            pendingMessages = [];
             committedOffset = stagedOffset;
             const shouldStop = await options.onUpToDateBatch(
               batch,
