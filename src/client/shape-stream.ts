@@ -17,8 +17,6 @@ import {
   isControlMessage,
   isEventMessage,
   type ChangeMessage,
-  type MovePattern,
-  type MoveTag,
   type ReplicaMode,
   type RowData,
   type ShapeLogMessage,
@@ -46,11 +44,6 @@ import {
 } from "./transport.ts";
 
 export { FetchBackoffError, parseRetryAfterMs };
-
-function doesTagMatchPattern(tag: MoveTag, pattern: MovePattern): boolean {
-  const parts = tag.split("|");
-  return parts[pattern.pos] === pattern.value;
-}
 
 export type ShapeHeaderValueProvider = ClientHeaderValueProvider;
 
@@ -548,13 +541,11 @@ export class Shape<T extends RowData = RowData> {
 
         if (isEventMessage(msg)) {
           if (msg.headers.event === "move-out") {
-            for (const [key, tagSet] of Array.from(this.rowTags.entries())) {
-              for (const tag of Array.from(tagSet)) {
-                if (
-                  msg.headers.patterns.some((pat) =>
-                    doesTagMatchPattern(tag, pat)
-                  )
-                ) {
+            const { patterns } = msg.headers;
+            for (const [key, tagSet] of this.rowTags) {
+              for (const tag of tagSet) {
+                const parts = tag.split("|");
+                if (patterns.some(({ pos, value }) => parts[pos] === value)) {
                   tagSet.delete(tag);
                 }
               }
