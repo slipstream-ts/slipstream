@@ -729,9 +729,9 @@ export function serveLiveSsePlan(opts: {
     limit,
     cursor,
     heartbeatIntervalMs,
-    // Stagger default renewals after a connection burst. Pick once so cache
-    // freshness and the stream deadline use the same lifetime.
-    sseTimeoutMs = 60_000 - Math.floor(Math.random() * 16) * 1000,
+    // Spread the first renewal. Clients returning a cursor keep their phase
+    // at the normal interval. Cache freshness uses the same lifetime.
+    sseTimeoutMs = cursor ? 60_000 : 60_000 - Math.floor(Math.random() * 16) * 1000,
     isDraining,
     sendCacheHeaders,
     includeOffsetInUpToDate = true,

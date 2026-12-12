@@ -155,7 +155,7 @@ export interface ElectricServerConfig {
   chunkBytesThreshold?: number;
   cacheMaxAge?: number;
   cacheStaleAge?: number;
-  /** Fixed stream lifetime in ms. By default streams renew after 45–60 seconds. */
+  /** Fixed stream lifetime in ms. Defaults to 45–60 s without a cursor, 60 s with one. */
   sseTimeoutMs?: number;
   stackId?: string;
   defaultPageSize?: number;

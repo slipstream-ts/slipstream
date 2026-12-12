@@ -43,11 +43,13 @@ function queuedChanges(signal: AbortSignal) {
 
 it("uses the same staggered SSE lifetime for the deadline and cache header", async () => {
   const signal = new AbortController().signal;
-  for (const [random, configured, expected] of [
+  for (const [random, configured, expected, cursor] of [
     [0, undefined, 60_000],
     [0.999, undefined, 45_000],
     [0.999, 60_000, 60_000],
     [0.999, 7_000, 7_000],
+    [0.999, undefined, 60_000, "123"],
+    [0.999, 7_000, 7_000, "123"],
   ] as const) {
     let remaining = 0;
     const original = Math.random;
@@ -71,6 +73,7 @@ it("uses the same staggered SSE lifetime for the deadline and cache header", asy
         },
         afterOffset: "0_0",
         limit: 1,
+        cursor,
         heartbeatIntervalMs: 90_000,
         sseTimeoutMs: configured,
         isDraining: () => false,
