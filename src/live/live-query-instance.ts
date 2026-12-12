@@ -2570,6 +2570,10 @@ export class LiveQueryInstance {
     if (!this.initialized || this.invalidated) return null;
     if (this.isOffsetBelowPurgedWatermark(afterOffset)) return null;
     this.touch();
+    // A follower reconnecting at the log tip cannot have a later row to read.
+    if (afterOffset === this.latestOffset) {
+      return { rawJsonItems: [], hasMore: false, nextOffset: this.latestOffset, hitChunkBoundary: false };
+    }
     return this.store.readChunkRaw(this.handle, afterOffset, limit);
   }
 

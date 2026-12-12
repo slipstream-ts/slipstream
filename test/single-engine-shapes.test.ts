@@ -93,6 +93,45 @@ function createMockSnapshotProvider(
 }
 
 describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
+  it("skips storage only at the current tip and observes new writes and eviction", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({
+      store,
+      snapshotProvider: createMockSnapshotProvider({
+        "public.items": { relation: itemsRel, rows: [] },
+      }),
+    });
+    const backend = createLiveQueryShapeBackend(manager);
+    try {
+      const shape = await backend.getOrCreateShape({
+        schema: "public", table: "items", replica: "default",
+      });
+      const start = shape.currentOffset;
+      const read = store.readChunkRaw.bind(store);
+      let reads = 0;
+      store.readChunkRaw = (...args) => { reads++; return read(...args); };
+      assert.deepEqual(shape.readChunkRaw(start, 10), read(shape.handle, start, 10));
+      assert.equal(reads, 0);
+      await manager.applyTransaction({
+        xid: 11, lsn: 200n, commitTimestampUs: 0n,
+        changes: [{
+          kind: "insert", relation: itemsRel,
+          newRow: { id: 1, org_id: 1, project_id: 1, title: "new", status: "open" },
+        }],
+      });
+      const page = shape.readChunkRaw(start, 10)!;
+      assert.equal(page.rawJsonItems.length, 1);
+      assert.equal(page.nextOffset, shape.currentOffset);
+      assert.deepEqual(shape.readChunkRaw(page.nextOffset, 10)!.rawJsonItems, []);
+      assert.equal(reads, 1);
+      backend.deleteShape({ handle: shape.handle });
+      assert.equal(shape.readChunkRaw(page.nextOffset, 10), null);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+
   it("shares a read-only view until the shape is evicted", async () => {
     const store = new SqliteShapeLogStore(":memory:");
     const manager = new LiveQueryManager({
