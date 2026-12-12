@@ -11,13 +11,13 @@ jobs:
       fail-fast: false
       matrix:
         memory: [512]
-        axis: [history-base5, history-final5, history-base7, history-final7, history-final27, history-base10, history-final10]
+        axis: [history-final8, history-final9, history-final10]
     runs-on: jog-max
     timeout-minutes: 20
     env:
       HTTP2_ENABLED: "true"
       PROFILE: ${{ matrix.axis }}
-      TARGET: ${{ endsWith(matrix.axis, '10') && '10000' || endsWith(matrix.axis, '7') && '7000' || '5000' }}
+      TARGET: ${{ endsWith(matrix.axis, '10') && '10000' || endsWith(matrix.axis, '9') && '9000' || '8000' }}
       CAPACITY_MIB: ${{ matrix.memory }}
       HEAP_MIB: ${{ matrix.memory == 512 && '256' || '160' }}
       COMPOSE_FILE: bench/docker-compose.parity.yml:bench/docker-compose.capacity.yml

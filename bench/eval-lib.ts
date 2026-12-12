@@ -1,3 +1,4 @@
+const counts = new Map<string,number>();
 /**
  * Shared primitives for performance-edge, cliff-finding, and parity evals:
  * - Open-loop arrival-rate scheduler & multi-connection Postgres writer pool
@@ -730,10 +731,15 @@ export class BenchFollower {
           respHeaders = res.headers;
           text = await res.text();
         }
-      } catch {
+      } catch (error) {
         clearTimeout(timer);
         if (this.stopped) return;
-        this.stats.networkErrors++;
+        this.stats.networkErrors++; 
+        const e=error as any;
+        const key=[736,e.name,e.code,e.cause?.code,String(e.message).slice(0,90)].join('/');
+        const count = (counts.get(key) ?? 0)+1;
+        counts.set(key,count);
+        if (count<=2 || count%50000===0) console.error(Date.now(),key,count,e.cause?.message?.slice(0,120));
         this.noteDisconnect();
         await sleep(backoff);
         backoff = Math.min(backoff * 2, 1000);
@@ -762,9 +768,14 @@ export class BenchFollower {
       let body: Msg[] = [];
       try {
         body = text ? (JSON.parse(text) as Msg[]) : [];
-      } catch {
+      } catch (error) {
         if (this.stopped) return;
-        this.stats.networkErrors++;
+        this.stats.networkErrors++; 
+        const e=error as any;
+        const key=[767,e.name,e.code,e.cause?.code,String(e.message).slice(0,90)].join('/');
+        const count = (counts.get(key) ?? 0)+1;
+        counts.set(key,count);
+        if (count<=2 || count%50000===0) console.error(Date.now(),key,count,e.cause?.message?.slice(0,120));
         this.noteDisconnect();
         await sleep(backoff);
         continue;
@@ -799,9 +810,14 @@ export class BenchFollower {
           headers: live ? { ...this.headers, accept: "text/event-stream" } : this.headers,
           signal: this.abort.signal,
         });
-      } catch {
+      } catch (error) {
         if (this.stopped) return;
-        this.stats.networkErrors++;
+        this.stats.networkErrors++; 
+        const e=error as any;
+        const key=[804,e.name,e.code,e.cause?.code,String(e.message).slice(0,90)].join('/');
+        const count = (counts.get(key) ?? 0)+1;
+        counts.set(key,count);
+        if (count<=2 || count%50000===0) console.error(Date.now(),key,count,e.cause?.message?.slice(0,120));
         this.noteDisconnect();
         await sleep(backoff);
         backoff = Math.min(backoff * 2, 1000);
@@ -843,9 +859,14 @@ export class BenchFollower {
           const body = text ? (JSON.parse(text) as Msg[]) : [];
           this.noteRecovery();
           this.applyMessages(body, Date.now());
-        } catch {
+        } catch (error) {
           if (this.stopped) return;
-          this.stats.networkErrors++;
+          this.stats.networkErrors++; 
+        const e=error as any;
+        const key=[848,e.name,e.code,e.cause?.code,String(e.message).slice(0,90)].join('/');
+        const count = (counts.get(key) ?? 0)+1;
+        counts.set(key,count);
+        if (count<=2 || count%50000===0) console.error(Date.now(),key,count,e.cause?.message?.slice(0,120));
           this.noteDisconnect();
         }
         continue;
@@ -885,9 +906,14 @@ export class BenchFollower {
             this.applyMessages([msg], Date.now());
           }
         }
-      } catch {
+      } catch (error) {
         if (!this.stopped) {
-          this.stats.networkErrors++;
+          this.stats.networkErrors++; 
+        const e=error as any;
+        const key=[890,e.name,e.code,e.cause?.code,String(e.message).slice(0,90)].join('/');
+        const count = (counts.get(key) ?? 0)+1;
+        counts.set(key,count);
+        if (count<=2 || count%50000===0) console.error(Date.now(),key,count,e.cause?.message?.slice(0,120));
           this.noteDisconnect();
         }
       } finally {

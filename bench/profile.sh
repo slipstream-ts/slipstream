@@ -7,7 +7,7 @@ while true; do
   sleep .5
 done' >bench-results/resources.txt &
 sleep 3
-node bench/profile.ts >bench-results/progress.txt &
+ulimit -n; cat /proc/sys/net/ipv4/ip_local_port_range; node bench/profile.ts >bench-results/progress.txt 2>bench-results/client-errors.txt &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
   if [ "$(docker inspect -f '{{.State.Running}}' "$id")" = false ]; then
