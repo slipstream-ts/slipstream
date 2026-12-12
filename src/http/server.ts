@@ -60,7 +60,6 @@ import {
   rawJsonArrayExceedsChars,
   yieldRawJsonArraySlices,
   type ElectricHttpHandlerOptions,
-  type ElectricResponsePlan,
 } from "./handler.ts";
 import {
   loadElectricAuthFile,
@@ -866,7 +865,7 @@ export async function startElectricServer(
           (authorityHeader !== undefined &&
             authorityHeader.toLowerCase() !== hostHeader.toLowerCase()));
 
-      let parsedUrl = hostMismatchOrInvalid
+      const parsedUrl = hostMismatchOrInvalid
         ? null
         : parseRequestTarget(rawUrl, effectiveHost, defaultOrigin, scheme);
 
@@ -973,7 +972,7 @@ export async function startElectricServer(
         if (authorityHeader && !headersInit.has("host")) {
           headersInit.set("host", authorityHeader);
         }
-        return new Request(parsedUrl!.href, {
+        return new Request(parsedUrl.href, {
           method,
           headers: headersInit,
           body:
@@ -996,7 +995,7 @@ export async function startElectricServer(
       }
 
       const handle = isQuery ? queryCore : coreHandler;
-      let plan: ElectricResponsePlan | null = await handle({
+      const plan = await handle({
         method,
         url: parsedUrl,
         getHeader(lowerName) {
@@ -1097,16 +1096,11 @@ export async function startElectricServer(
           return;
         }
         case "sse": {
-          // Hooks are done. Release request parsing state and response headers before
-          // suspending this handler for the lifetime of the event stream.
+          // The auth hook has finished. Don't retain its Request for the stream lifetime.
           lazyWebReq = null;
-          parsedUrl = null;
-          cachedBodyBuf = null;
           res.writeHead(plan.status, plan.headers);
           flushHeadersCompat(res);
-          const { send, signal } = plan.body;
-          plan = null;
-          await send((frame) => writeBackpressured(res, frame), signal);
+          await plan.body.send((frame) => writeBackpressured(res, frame), plan.body.signal);
           if (!res.writableEnded && !isResponseDestroyed(res)) res.end();
           return;
         }
