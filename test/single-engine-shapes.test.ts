@@ -110,10 +110,12 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
       assert.ok(Object.isFrozen(first));
       assert.ok(backend.deleteShape({ handle: first.handle }));
       assert.equal(backend.getShapeByHandle(first.handle), undefined);
+      assert.equal(backend.getActiveShapeByDefinition(definition), undefined);
       const fresh = await backend.getOrCreateShape(definition);
       assert.notEqual(fresh, first);
       assert.notEqual(fresh.handle, first.handle);
       assert.equal(backend.getShapeByHandle(fresh.handle), fresh);
+      assert.equal(backend.getActiveShapeByDefinition({ ...definition }), fresh);
     } finally {
       manager.close();
       store.close();

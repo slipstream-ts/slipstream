@@ -507,14 +507,9 @@ export function createLiveQueryShapeBackend(
       return wrap(inst, def);
     },
     getActiveShapeByDefinition(def: ShapeDefinition) {
-      const key = computeShapeKey(def);
-      for (const h of liveQueryManager.listAllHandles()) {
-        const inst = liveQueryManager.getByHandle(h);
-        if (inst && !inst.isInvalidated() && inst.queryKey === key) {
-          return wrap(inst, inst.getShapeDefinition() ?? def);
-        }
-      }
-      return undefined;
+      const inst = liveQueryManager.getByQueryKey(computeShapeKey(def));
+      if (!inst || inst.isInvalidated()) return undefined;
+      return wrap(inst, inst.getShapeDefinition() ?? def);
     },
     async getOrCreateShape(def: ShapeDefinition) {
       const { instance } = await liveQueryManager.getOrCreateShape(def);

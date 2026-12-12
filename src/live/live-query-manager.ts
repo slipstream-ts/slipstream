@@ -1470,6 +1470,10 @@ export class LiveQueryManager {
     return this.byHandle.get(handle);
   }
 
+  public getByQueryKey(key: string): LiveQueryInstance | undefined {
+    return this.byQueryKey.get(key);
+  }
+
   public listActiveHandles(): string[] {
     return [...this.byHandle.values()]
       .filter((inst) => !inst.isHibernated() && !inst.isInvalidated())
