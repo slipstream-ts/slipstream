@@ -93,6 +93,46 @@ function createInMemoryTables() {
 }
 
 describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () => {
+  it("preserves POST bodies for both auth hooks and response headers on native and Web requests", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+    const bodies: string[] = [];
+    const sql = "SELECT id, name FROM users ORDER BY id ASC";
+    const origin = "https://example.test";
+    const server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      corsOrigin: origin,
+      auth: {
+        onRequest: async (request) => {
+          bodies.push(await request.text());
+        },
+      },
+      authorizeQuery: async ({ request }) => {
+        bodies.push(await request.text());
+        return { sql, headers: { "X-Query": "users", Vary: "Origin" } };
+      },
+    });
+    try {
+      const url = server.url + "/v1/query?offset=-1";
+      const body = JSON.stringify({ sql });
+      const init = { method: "POST", headers: { origin, "content-type": "application/json" }, body };
+      const native = await fetch(url, init);
+      const web = await server.handler(new Request(url, init));
+      for (const response of [native, web]) {
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("x-query"), "users");
+        assert.equal(response.headers.get("access-control-allow-origin"), origin);
+        assert.match(response.headers.get("vary") ?? "", /Origin/i);
+        assert.match(response.headers.get("vary") ?? "", /Authorization/i);
+      }
+      assert.deepEqual(await native.json(), await web.json());
+      assert.deepEqual(bodies, [body, body, body, body]);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("enforces Electric HTTP offset=-1 / up-to-date invariants, rejects volatile/DDL SQL, and streams live long-poll & SSE updates", async () => {
     const { tasksRel, state, snapshotProvider } = createInMemoryTables();
     const server = await startElectricServer({
