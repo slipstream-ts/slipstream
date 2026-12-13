@@ -237,6 +237,8 @@ export interface LiveQueryManagerOptions {
    * disables). Further ones wait in line for a free slot (see `snapshotQueueWaitMs`).
    */
   maxConcurrentSnapshots?: number;
+  /** Above this process RSS in MiB, serialize new snapshots and wakes. Zero disables. */
+  snapshotPressureMb?: number;
   /**
    * How long a new query or wake waits in line for a snapshot slot before it is refused with
    * `SnapshotWalBufferOverflowError` (HTTP 503 `Retry-After: 1`) (default: `10000` ms; `0`
@@ -1049,6 +1051,7 @@ export class LiveQueryManager {
   private readonly autoCompactThreshold: number;
   private readonly autoCompactKeepTail: number;
   private readonly maxConcurrentSnapshots: number;
+  private readonly snapshotPressureBytes: number;
   private readonly snapshotQueueWaitMs: number;
   private readonly maxQueuedSnapshots: number;
   /**
@@ -1193,6 +1196,7 @@ export class LiveQueryManager {
         : 0);
     this.maxConcurrentSnapshots =
       options.maxConcurrentSnapshots ?? DEFAULT_MAX_CONCURRENT_SNAPSHOTS;
+    this.snapshotPressureBytes = (options.snapshotPressureMb ?? 0) * 1024 * 1024;
     this.snapshotQueueWaitMs = Math.max(
       0,
       options.snapshotQueueWaitMs ?? DEFAULT_SNAPSHOT_QUEUE_WAIT_MS
@@ -2969,13 +2973,18 @@ export class LiveQueryManager {
     );
   }
 
-  /** True when a new snapshot may start now without jumping the line. */
-  private hasFreeSnapshotSlot(): boolean {
+  // Always allow one snapshot to progress. RSS includes reclaimable SQLite
+  // pages and can stay high long after a burst, even with a small live heap.
+  private canStartSnapshot(): boolean {
     if (this.maxConcurrentSnapshots <= 0) return true;
-    return (
-      this.snapshotSlotWaiters.length === 0 &&
-      this.snapshotSlotsInUse() < this.maxConcurrentSnapshots
-    );
+    const used = this.snapshotSlotsInUse();
+    if (used === 0) return true;
+    if (used >= this.maxConcurrentSnapshots) return false;
+    return !(this.snapshotPressureBytes > 0 && process.memoryUsage.rss() >= this.snapshotPressureBytes);
+  }
+
+  private hasFreeSnapshotSlot(): boolean {
+    return this.snapshotSlotWaiters.length === 0 && this.canStartSnapshot();
   }
 
   /**
@@ -3026,8 +3035,7 @@ export class LiveQueryManager {
   private handOutSnapshotSlots(): void {
     while (
       this.snapshotSlotWaiters.length > 0 &&
-      (this.maxConcurrentSnapshots <= 0 ||
-        this.snapshotSlotsInUse() < this.maxConcurrentSnapshots)
+      this.canStartSnapshot()
     ) {
       const waiter = this.snapshotSlotWaiters.shift()!;
       this.snapshotSlotsHanded++;

@@ -167,6 +167,7 @@ export interface ElectricServerConfig {
   maxTotalSnapshotWalBufferBytes?: number;
   snapshotWalSpillThresholdBytes?: number;
   maxConcurrentSnapshots?: number;
+  snapshotPressureMb?: number;
   /** How long a new shape or live query waits for a snapshot slot before a 503 (default 10 s). */
   snapshotQueueWaitMs?: number;
   /** Most new shapes and live queries waiting for a snapshot slot at once (default 16 per slot). */
@@ -225,6 +226,8 @@ export async function startElectricServer(
 ): Promise<RunningElectricServer> {
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
+    maxConcurrentSnapshots: config.maxConcurrentSnapshots ?? envInteger("ELECTRIC_MAX_CONCURRENT_SNAPSHOTS"),
+    snapshotPressureMb: config.snapshotPressureMb ?? envNumber("ELECTRIC_SNAPSHOT_PRESSURE_MB"),
     maxPersistedQueries:
       config.maxPersistedQueries ?? envInteger("ELECTRIC_LIVE_MAX_QUERIES"),
     maxPersistedQueriesPerPrincipal:
@@ -345,7 +348,6 @@ export async function startElectricServer(
     maxSnapshotWalBufferBytes: config.maxSnapshotWalBufferBytes,
     maxTotalSnapshotWalBufferBytes: config.maxTotalSnapshotWalBufferBytes,
     snapshotWalSpillThresholdBytes: config.snapshotWalSpillThresholdBytes,
-    maxConcurrentSnapshots: config.maxConcurrentSnapshots,
     snapshotQueueWaitMs: config.snapshotQueueWaitMs,
     maxQueuedSnapshots: config.maxQueuedSnapshots,
     ...liveQueryLimits,

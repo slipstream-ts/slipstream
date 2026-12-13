@@ -86,6 +86,32 @@ const shapeUrl = (table: string, where?: string) =>
   (where ? `&where=${encodeURIComponent(where)}` : "");
 
 describe("a burst of new shapes (#163)", () => {
+  it("serializes snapshots above the RSS threshold and still shares matching requests", async () => {
+    const tables = new Map(["a", "b", "c"].map((name, i) => [name, tableRel(name, 7000 + i)]));
+    const gate = gatedProvider(tables);
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({
+      store, snapshotProvider: gate.provider, maxConcurrentSnapshots: 3, snapshotPressureMb: 1,
+    });
+    try {
+      const handler = createElectricHttpHandler({ liveQueryManager: manager });
+      const requests = ["a", "b", "b", "c"].map(t => handler(new Request(shapeUrl(t))));
+      await until(() => gate.waitingSnapshots() > 0, "first snapshot");
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(gate.waitingSnapshots(), 1);
+      gate.openAll();
+      const answers = await Promise.all(requests);
+      assert.deepEqual(answers.map(r => r.status), [200, 200, 200, 200]);
+      assert.equal(gate.peak(), 1);
+      assert.equal(store.listHandles().length, 3);
+      assert.equal(answers[1]!.headers.get("electric-handle"), answers[2]!.headers.get("electric-handle"));
+    } finally {
+      gate.openAll();
+      manager.close();
+      store.close();
+    }
+  });
+
   it("waits in line for a snapshot slot: every client is served, never more snapshots than the limit at once", async () => {
     const tables = new Map<string, RelationInfo>();
     for (let i = 0; i < 12; i++) tables.set(`t${i}`, tableRel(`t${i}`, 5000 + i));
