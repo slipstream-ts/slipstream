@@ -100,6 +100,12 @@ type LinearPlan = StatelessLinearPlan | {
   readonly columns: readonly CompiledColumnMeta[];
 };
 
+// Carry the full row through the entire wake. The wire projection alone
+// cannot supply omitted columns for a later partial update.
+export type StatelessRehydrateOp =
+  | { operation: "insert" | "update"; key: string; value: RowData; oldValue?: RowData; storedRow: RowData }
+  | { operation: "state"; key: string; storedRow: RowData };
+
 export interface TableSnapshotMeta {
   readonly relation: RelationInfo;
   readonly lsn: bigint;
@@ -1229,12 +1235,7 @@ export class LiveQueryInstance {
     tableKey: string,
     rawRows: readonly RowData[],
     seenRehydrateStatelessKeys?: Set<string>
-  ): Array<{
-    operation: "insert" | "update";
-    key: string;
-    value: RowData;
-    oldValue?: RowData;
-  }> {
+  ): Array<StatelessRehydrateOp> {
     if (rawRows.length === 0) return [];
     const fence = this.tableFences.get(tableKey);
     if (!fence) return [];
@@ -1297,12 +1298,7 @@ export class LiveQueryInstance {
       }
 
       // Stateless streaming rehydration diff against `this.store.getRowState(handle, key)`
-      const rehydrateOps: Array<{
-        operation: "insert" | "update";
-        key: string;
-        value: RowData;
-        oldValue?: RowData;
-      }> = [];
+      const rehydrateOps: Array<StatelessRehydrateOp> = [];
       for (const rawRow of rawRows) {
         const coerced = coerceBaseRow(rawRow, fence.relation);
         if (fence.rowGate && !fence.rowGate(coerced)) continue;
@@ -1312,19 +1308,14 @@ export class LiveQueryInstance {
         const prev = this.store.getRowState(this.handle, evaluated.key);
         const prevProj = prev && this.projectStatelessRow(prev, fence);
         const value = this.projectStatelessRow(evaluated.fullRow, fence);
+        const key = evaluated.key;
+        const storedRow = this.shapeConfig?.projectedColumns ? evaluated.fullRow : value;
         if (!prevProj) {
-          rehydrateOps.push({
-            operation: "insert",
-            key: evaluated.key,
-            value,
-          });
+          rehydrateOps.push({ operation: "insert", key, value, storedRow });
         } else if (!shallowEqualRows(prevProj, value)) {
-          rehydrateOps.push({
-            operation: "update",
-            key: evaluated.key,
-            value,
-            oldValue: prevProj,
-          });
+          rehydrateOps.push({ operation: "update", key, value, oldValue: prevProj, storedRow });
+        } else if (this.shapeConfig?.projectedColumns && prev && !shallowEqualRows(prev, storedRow)) {
+          rehydrateOps.push({ operation: "state", key, storedRow });
         }
       }
       return rehydrateOps;
@@ -1782,12 +1773,7 @@ export class LiveQueryInstance {
    * and diffing against `ShapeLogStore`'s persisted `shape_rows` without changing `handle`!
    */
   public completeStreamingRehydrate(
-    statelessUpsertOps: ReadonlyArray<{
-      operation: "insert" | "update";
-      key: string;
-      value: RowData;
-      oldValue?: RowData;
-    }>,
+    statelessUpsertOps: ReadonlyArray<StatelessRehydrateOp>,
     seenStatelessKeys: ReadonlySet<string>
   ): void {
     const meta = this.store.getShapeMeta(this.handle);
@@ -1819,13 +1805,12 @@ export class LiveQueryInstance {
     this.initialized = true;
 
     if (this.executionMode === "stateless") {
-      const pendingOps: Array<{
-        operation: "insert" | "update" | "delete";
-        key: string;
-        value: RowData;
-        oldValue?: RowData;
-      }> = [];
-
+      const pendingOps: Array<IncrementalChangeOp & { storedRow?: RowData }> = [];
+      const silent: RowStateMutation[] = [];
+      const relation = this.getPrimaryRelation();
+      if (this.shapeConfig?.projectedColumns && !relation) {
+        throw new Error("Cannot project snapshot changes without a primary relation");
+      }
       const existingKeys = this.store.getRowKeys
         ? this.store.getRowKeys(this.handle)
         : this.store.getAllRowStates(this.handle).keys();
@@ -1836,16 +1821,22 @@ export class LiveQueryInstance {
             pendingOps.push({
               operation: "delete",
               key: oldKey,
-              value: oldVal,
+              value: this.shapeConfig && relation
+                ? projectWireRow(oldVal, relation, this.shapeConfig.projectedColumns)
+                : oldVal,
             });
           }
         }
       }
       for (const op of statelessUpsertOps) {
-        pendingOps.push(op);
+        if (op.operation === "state") {
+          silent.push({ kind: "upsert", key: op.key, row: op.storedRow });
+        } else {
+          pendingOps.push(op);
+        }
       }
 
-      this.appendPendingChangeOps(pendingOps, catchupTxOffset);
+      this.appendPendingChangeOps(pendingOps, catchupTxOffset, undefined, undefined, silent);
     } else {
       // Full reconciliation against `store.getAllRowStates(handle)`
       this.currentOutputRanks = new Map();
@@ -1878,12 +1869,7 @@ export class LiveQueryInstance {
 
     this.beginStreamingInit(metas, { isRehydrate: true });
     const seenKeys = new Set<string>();
-    const statelessOps: Array<{
-      operation: "insert" | "update";
-      key: string;
-      value: RowData;
-      oldValue?: RowData;
-    }> = [];
+    const statelessOps: Array<StatelessRehydrateOp> = [];
 
     for (const [tKey, snap] of snapshots) {
       for (let i = 0; i < snap.rows.length; i += STREAM_FLUSH_BATCH_SIZE) {
@@ -2512,15 +2498,12 @@ export class LiveQueryInstance {
       }
     }
 
-    if (silentFullRowMutations.length > 0) {
-      this.store.appendBatch(
-        this.handle,
-        [],
-        silentFullRowMutations,
-        this.latestOffset
-      );
+    if (ops.length === 0) {
+      if (silentFullRowMutations.length > 0) {
+        this.store.appendBatch(this.handle, [], silentFullRowMutations, this.latestOffset);
+      }
+      return;
     }
-    if (ops.length === 0) return;
     if (tx.lsn > 0n) {
       this.ivmStore.updateQueryLastAppliedLsn(
         this.handle,
@@ -2528,7 +2511,7 @@ export class LiveQueryInstance {
       );
     }
     const txOffset = this.nextMonotonicTxOffset(tx.lsn);
-    this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn);
+    this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn, silentFullRowMutations);
   }
 
   public invalidate(replacementHandle?: string): void {
@@ -2999,9 +2982,13 @@ export class LiveQueryInstance {
     }>,
     txOffset: bigint,
     xid?: number,
-    lsn?: bigint
+    lsn?: bigint,
+    silent?: RowStateMutation[]
   ): void {
-    if (pendingOps.length === 0) return;
+    if (pendingOps.length === 0) {
+      if (silent?.length) this.store.appendBatch(this.handle, [], silent, this.latestOffset);
+      return;
+    }
 
     const entries: StoredLogEntry[] = [];
     const mutations: RowStateMutation[] = [];
@@ -3163,6 +3150,9 @@ export class LiveQueryInstance {
       }
     }
 
+    if (silent) {
+      for (const mutation of silent) mutations.push(mutation);
+    }
     this.latestOffset = lastOffset;
     this.store.appendBatch(this.handle, entries, mutations, this.latestOffset);
 

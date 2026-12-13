@@ -76,6 +76,7 @@ import {
   recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
   type LiveQueryRollbackPoint,
+  type StatelessRehydrateOp,
   type PreCoercedChangeCache,
   type TableSnapshotMeta,
 } from "./live-query-instance.ts";
@@ -3384,12 +3385,7 @@ export class LiveQueryManager {
       );
 
     const seenStatelessKeys = new Set<string>();
-    const statelessRehydrateOps: Array<{
-      operation: "insert" | "update";
-      key: string;
-      value: RowData;
-      oldValue?: RowData;
-    }> = [];
+    const statelessRehydrateOps: Array<StatelessRehydrateOp> = [];
 
     if (canStreamDirect && this.snapshotProvider.queryTableSnapshotStream) {
       // Seed provisional relation metadata; exact LSN / pgSnapshot per table updates as streams run!

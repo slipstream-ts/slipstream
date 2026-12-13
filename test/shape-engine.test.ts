@@ -365,3 +365,52 @@ it("projects the final change after a filtered row leaves and returns in one com
     store.close();
   }
 });
+
+it("keeps full rows private when a projected shape catches up after hibernation", async () => {
+  const row = (id: string, title: string, secret_notes: string) =>
+    ({ id, project_id: "p", title, secret_notes });
+  const rows = [row("1", "first", "a"), row("2", "same", "b"), row("3", "leaving", "c")];
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new ShapeManager({ store, snapshotProvider: makeSnapshotProvider(rows).provider });
+  try {
+    const def: ShapeDefinition = {
+      schema: "public", table: "tasks", replica: "full", columns: ["id", "title"],
+    };
+    const shape = await manager.getOrCreateShape(def);
+    const offset = shape.currentOffset;
+    assert(manager.liveQueryManager.hibernateQuery(shape.handle));
+    const before = rows[0]!;
+    rows.splice(0, rows.length, row("1", "last", "d"), row("2", "same", "e"), row("4", "new", "f"));
+    manager.applyTransaction({
+      xid: 123, lsn: 123n, commitTimestampUs: 123n,
+      changes: [{ kind: "update", relation: tasksRel, oldRow: before, newRow: rows[0]!, keyRow: null, unchangedToastColumns: new Set() }],
+    });
+    const resumed = await manager.getOrCreateShape(def);
+    assert.equal(resumed.handle, shape.handle);
+    const { entries } = resumed.readAfter(offset, 10)!;
+    assert.deepEqual(entries.map(e => e.value.id).sort(), ["1", "3", "4"]);
+    for (const entry of entries) {
+      for (const value of [entry.value, entry.old_value]) {
+        if (value) assert(Object.keys(value).every(k => k === "id" || k === "title"));
+      }
+    }
+    assert.deepEqual([...store.getAllRowStates(shape.handle).values()].sort((a, b) =>
+      Number(a.id) - Number(b.id)), rows);
+
+    const caughtUp = resumed.currentOffset;
+    assert(manager.liveQueryManager.hibernateQuery(resumed.handle));
+    const previous = rows[0]!;
+    rows[0] = { ...previous, secret_notes: "only hidden changed" };
+    manager.applyTransaction({
+      xid: 124, lsn: 124n, commitTimestampUs: 124n,
+      changes: [{ kind: "update", relation: tasksRel, oldRow: previous, newRow: rows[0]!, keyRow: null, unchangedToastColumns: new Set() }],
+    });
+    const again = await manager.getOrCreateShape(def);
+    assert.equal(again.currentOffset, caughtUp);
+    assert.deepEqual([...store.getAllRowStates(again.handle).values()].sort((a, b) =>
+      Number(a.id) - Number(b.id)), rows);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
