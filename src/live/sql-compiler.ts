@@ -495,7 +495,7 @@ function createSqliteOperatorBackend(
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
       const id = ++opCounter;
-      planRecorder.tokens.push(`TK${id}:sk5`);
+      planRecorder.tokens.push(`TK${id}:sk6`);
       planRecorder.usesTopK = true;
       return createSqliteTopKOperator(
         binding.store,
