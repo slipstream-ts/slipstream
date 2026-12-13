@@ -445,12 +445,14 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       CREATE INDEX IF NOT EXISTS idx_shape_chunks_order
         ON shape_chunks (handle, tx_sort, op_offset);
 
+      -- Keep row_json out of the primary key index. With WITHOUT ROWID, a
+      -- roughly 1 KiB row can already spill onto its own overflow page.
       CREATE TABLE IF NOT EXISTS shape_rows (
         handle TEXT NOT NULL,
         row_key TEXT NOT NULL,
         row_json TEXT NOT NULL,
         PRIMARY KEY (handle, row_key)
-      ) WITHOUT ROWID;
+      );
     `);
     this.ensureSchemaMigrations();
     // Drop legacy per-row count triggers (row_count and log_count are updated in O(1)
