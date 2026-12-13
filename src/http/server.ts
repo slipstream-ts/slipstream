@@ -226,8 +226,6 @@ export async function startElectricServer(
 ): Promise<RunningElectricServer> {
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
-    maxConcurrentSnapshots: config.maxConcurrentSnapshots ?? envInteger("ELECTRIC_MAX_CONCURRENT_SNAPSHOTS"),
-    snapshotPressureMb: config.snapshotPressureMb ?? envNumber("ELECTRIC_SNAPSHOT_PRESSURE_MB"),
     maxPersistedQueries:
       config.maxPersistedQueries ?? envInteger("ELECTRIC_LIVE_MAX_QUERIES"),
     maxPersistedQueriesPerPrincipal:
@@ -235,6 +233,8 @@ export async function startElectricServer(
       envInteger("ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY"),
     queryInUseGraceMs:
       config.queryInUseGraceMs ?? envInteger("ELECTRIC_LIVE_QUERY_GRACE_MS"),
+    maxConcurrentSnapshots: config.maxConcurrentSnapshots ?? envInteger("ELECTRIC_MAX_CONCURRENT_SNAPSHOTS"),
+    snapshotPressureMb: config.snapshotPressureMb ?? envNumber("ELECTRIC_SNAPSHOT_PRESSURE_MB"),
   };
   const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
     ? normalizeElectricAuth(config.auth)
