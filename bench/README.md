@@ -103,3 +103,18 @@ npm run bench:edge -- --eval restart --clients 100          # SIGTERM & SIGKILL 
 npm run bench:edge -- --eval cdn --clients 200              # request collapsing + auth-bypass audit
 npm run bench:edge -- --eval cdn --target-url https://your-cf-domain.example --clients 200
 ```
+
+### Long-running SSE churn
+
+Use a disposable Postgres database with logical replication and the same DATABASE_URL as the other live benchmarks. Run from the repository root. The CLI runs in a separate process with its own on-disk SQLite, slot and publication. The generator shares the host. Use a dedicated machine for a soak and apply resource limits to the server separately when drawing capacity conclusions.
+
+```sh
+npm run --silent bench:churn -- --seconds 86400 > churn.jsonl
+npm run --silent bench:churn -- --seconds 259200 --restart 21600 > churn-72h.jsonl
+# Quick local smoke, with a shorter grace window and deliberately small quota
+ELECTRIC_LIVE_QUERY_GRACE_MS=0 npm run --silent bench:churn -- --seconds 60 --restart 25 --interval 500 --wave 4 --cap 20
+```
+
+One persistent SSE follower and eight new filtered shapes every five seconds by default. One committed update per wave changes both fixture rows. The generator waits for all followers to converge before disconnecting the new clients. The default cap is 512 queries with a five-second grace period. Every six hours the server restarts on the same port and database. Use `--src /path/to/checkout/src` to exercise a different build. Stop with SIGINT or SIGTERM to finish the current wave and clean up.
+
+Each JSON line records a wave. Check for a plateau in Linux anonymous RSS (null on macOS), SQLite plus WAL and SHM bytes, Postgres slot lag, new-client admission time and delivery after the write acknowledgement. Compare within each restart interval. Admission includes reboot time on restart waves. Persistent retries are cumulative, fresh errors apply to that wave. The 10 ms polling interval limits timing precision. A 30-second admission or delivery timeout, invalid active slot, unexpected handle replacement, refetch or row anomaly fails the run. Review resource trends and retry counts separately. This closed-loop fixture measures retention and recovery. Use bench:load for open-loop throughput.
