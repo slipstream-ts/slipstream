@@ -225,6 +225,8 @@ export async function startElectricServer(
 ): Promise<RunningElectricServer> {
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
+    idleQueryTtlMs: config.idleQueryTtlMs ?? envInteger("ELECTRIC_LIVE_IDLE_MS"),
+    abandonedQueryTtlMs: config.abandonedQueryTtlMs ?? envInteger("ELECTRIC_LIVE_EXPIRE_MS"),
     maxPersistedQueries:
       config.maxPersistedQueries ?? envInteger("ELECTRIC_LIVE_MAX_QUERIES"),
     maxPersistedQueriesPerPrincipal:
@@ -337,8 +339,6 @@ export async function startElectricServer(
       config.liveQueryRehydrateMode ??
       (config.databaseUrl ? "persisted" : "resnapshot"),
     snapshotBatchSize: config.snapshotBatchSize,
-    idleQueryTtlMs: config.idleQueryTtlMs,
-    abandonedQueryTtlMs: config.abandonedQueryTtlMs,
     maxActiveQueries: config.maxActiveQueries,
     autoCompactThreshold: config.autoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
