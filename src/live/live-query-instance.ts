@@ -650,34 +650,41 @@ export class LiveQueryInstance {
     return this.ivmStore.getBaseRow(this.handle, "__shape_raw__", wireKey);
   }
 
+  // A transaction can touch a key repeatedly. Keep full rows in the overlay
+  // and project only the initial and final values that reach the wire diff.
+  private projectStatelessRow(row: RowData, fence: TableFence): RowData {
+    return this.shapeConfig
+      ? projectWireRow(row, fence.relation, this.shapeConfig.projectedColumns)
+      : row;
+  }
+
+  // The old key is already known. A membership check needs neither a
+  // second copy of the full row nor another encoding of its primary key.
+  private matchesStatelessRow(
+    raw: RowData, coerced: RowData, fence: TableFence, plan: LinearPlan
+  ): boolean {
+    return "shape" in plan
+      ? (plan.shape.whereFilter?.evaluate(raw, fence.relation) ?? true)
+      : !!plan.evaluateBaseRow(coerced);
+  }
+
   private evaluateStatelessRow(
     rawRow: RowData,
     coercedRow: RowData,
     fence: TableFence,
     plan: LinearPlan
-  ): { key: string; row: RowData; fullRow: RowData } | null {
+  ): { key: string; fullRow: RowData } | null {
     if ("shape" in plan) {
-      if (plan.shape.whereFilter) {
-        if (!plan.shape.whereFilter.evaluate(rawRow, fence.relation)) {
-          return null;
-        }
-      }
-      // Unfiltered `/v1/shape` queries match every row unconditionally (no need to
-      // invoke `plan.evaluateBaseRow`, which also keeps synchronous ShapeMeta restarts safe).
+      if (!this.matchesStatelessRow(rawRow, coercedRow, fence, plan)) return null;
       const fullRow: RowData = { ...rawRow };
       return {
         key: computeElectricShapeRowKey(fence.relation, fullRow),
-        row: projectWireRow(
-          fullRow,
-          fence.relation,
-          plan.shape.projectedColumns
-        ),
         fullRow,
       };
     }
     const evaluated = plan.evaluateBaseRow(coercedRow);
     return evaluated
-      ? { key: evaluated.key, row: evaluated.row, fullRow: evaluated.row }
+      ? { key: evaluated.key, fullRow: evaluated.row }
       : null;
   }
 
@@ -1250,7 +1257,7 @@ export class LiveQueryInstance {
           const offset = formatOffset(0n, this.streamingOpIdx);
           const msg: ChangeMessage = {
             key: evaluated.key,
-            value: evaluated.row,
+            value: this.projectStatelessRow(evaluated.fullRow, fence),
             headers: {
               operation: "insert",
               relation: this.getHeaderRelation(),
@@ -1303,21 +1310,19 @@ export class LiveQueryInstance {
         if (!evaluated) continue;
         seenRehydrateStatelessKeys?.add(evaluated.key);
         const prev = this.store.getRowState(this.handle, evaluated.key);
-        const prevProj =
-          prev && this.shapeConfig
-            ? projectWireRow(prev, fence.relation, this.shapeConfig.projectedColumns)
-            : prev;
+        const prevProj = prev && this.projectStatelessRow(prev, fence);
+        const value = this.projectStatelessRow(evaluated.fullRow, fence);
         if (!prevProj) {
           rehydrateOps.push({
             operation: "insert",
             key: evaluated.key,
-            value: evaluated.row,
+            value,
           });
-        } else if (!shallowEqualRows(prevProj, evaluated.row)) {
+        } else if (!shallowEqualRows(prevProj, value)) {
           rehydrateOps.push({
             operation: "update",
             key: evaluated.key,
-            value: evaluated.row,
+            value,
             oldValue: prevProj,
           });
         }
@@ -2341,7 +2346,7 @@ export class LiveQueryInstance {
         );
         if (!oldKey) continue;
         if (change.oldRow && !txOverlay.has(oldKey)) {
-          if (!this.evaluateStatelessRow(change.oldRow, coercedOld, fence, plan)) {
+          if (!this.matchesStatelessRow(change.oldRow, coercedOld, fence, plan)) {
             continue;
           }
         }
@@ -2352,7 +2357,7 @@ export class LiveQueryInstance {
         let oldKey: string | null = null;
         let hasOldKey = false;
         let precomputedNewEvaluated:
-          | { key: string; row: RowData; fullRow: RowData }
+          | { key: string; fullRow: RowData }
           | null
           | undefined;
 
@@ -2368,7 +2373,7 @@ export class LiveQueryInstance {
           );
           hasOldKey = true;
           if (!oldKey || !txOverlay.has(oldKey)) {
-            const oldEvaluated = this.evaluateStatelessRow(
+            const oldMatched = this.matchesStatelessRow(
               change.oldRow,
               coercedOld,
               fence,
@@ -2383,7 +2388,7 @@ export class LiveQueryInstance {
               fence,
               plan
             );
-            if (!oldEvaluated && !precomputedNewEvaluated) continue;
+            if (!oldMatched && !precomputedNewEvaluated) continue;
           }
         }
 
@@ -2408,7 +2413,7 @@ export class LiveQueryInstance {
         }
         const prevEffective = oldKey ? getEffectiveRow(oldKey) : undefined;
 
-        let newEvaluated: { key: string; row: RowData; fullRow: RowData } | null;
+        let newEvaluated: { key: string; fullRow: RowData } | null;
         if (precomputedNewEvaluated !== undefined) {
           newEvaluated = precomputedNewEvaluated;
         } else {
@@ -2459,11 +2464,6 @@ export class LiveQueryInstance {
 
     if (!touchedTable || txOverlay.size === 0) return;
 
-    const projectIfShape = (row: RowData): RowData =>
-      this.shapeConfig
-        ? projectWireRow(row, fence.relation, this.shapeConfig.projectedColumns)
-        : row;
-
     const ops: Array<
       IncrementalChangeOp & {
         keyChangeTo?: string;
@@ -2478,7 +2478,7 @@ export class LiveQueryInstance {
         ops.push({
           operation: "insert",
           key,
-          value: projectIfShape(finalVal),
+          value: this.projectStatelessRow(finalVal, fence),
           storedRow: finalVal,
           ...(keyChangeFromByKey.has(key)
             ? { keyChangeFrom: keyChangeFromByKey.get(key) }
@@ -2488,14 +2488,14 @@ export class LiveQueryInstance {
         ops.push({
           operation: "delete",
           key,
-          value: projectIfShape(beforeVal),
+          value: this.projectStatelessRow(beforeVal, fence),
           ...(keyChangeToByKey.has(key)
             ? { keyChangeTo: keyChangeToByKey.get(key) }
             : {}),
         });
       } else if (beforeVal !== undefined && finalVal !== null) {
-        const beforeProj = projectIfShape(beforeVal);
-        const finalProj = projectIfShape(finalVal);
+        const beforeProj = this.projectStatelessRow(beforeVal, fence);
+        const finalProj = this.projectStatelessRow(finalVal, fence);
         if (!shallowEqualRows(beforeProj, finalProj)) {
           ops.push({
             operation: "update",

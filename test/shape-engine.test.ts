@@ -335,3 +335,33 @@ it("loads one before-image across edits, a delete and key reuse in one commit", 
     store.close();
   }
 });
+
+it("projects the final change after a filtered row leaves and returns in one commit", async () => {
+  const original = { id: "7", project_id: "p", title: "first", secret_notes: "hidden" };
+  const outside = { ...original, project_id: "q", title: "temporary" };
+  const final = { ...original, title: "last", secret_notes: "changed" };
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new ShapeManager({ store, snapshotProvider: makeSnapshotProvider([original]).provider });
+  try {
+    const shape = await manager.getOrCreateShape({
+      schema: "public", table: "tasks", replica: "full",
+      columns: ["id", "title"], where: "project_id = 'p'",
+    });
+    const offset = shape.currentOffset;
+    manager.applyTransaction({
+      xid: 123, lsn: 123n, commitTimestampUs: 123n,
+      changes: [
+        { kind: "update", relation: tasksRel, oldRow: original, newRow: outside, keyRow: null, unchangedToastColumns: new Set() },
+        { kind: "update", relation: tasksRel, oldRow: outside, newRow: final, keyRow: null, unchangedToastColumns: new Set() },
+      ],
+    });
+    const { entries } = shape.readAfter(offset, 10)!;
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0]!.value, { id: "7", title: "last" });
+    assert.deepEqual(entries[0]!.old_value, { title: "first" });
+    assert.deepEqual([...store.getAllRowStates(shape.handle).values()], [final]);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
