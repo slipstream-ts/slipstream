@@ -196,7 +196,7 @@ async function waitForSsh(host: string, keyPath: string, timeoutMs = 180_000): P
   throw new Error(`Timed out waiting for SSH on ${host}`);
 }
 
-function sutSetupScript(pgPrivateIp: string): string {
+function sutSetupScript(pgPrivateIp: string, skipElixir = false): string {
   return `set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -209,7 +209,7 @@ tar -xzf /tmp/electric-ts.tar.gz -C /opt/electric-ts
 cd /opt/electric-ts
 
 docker build -q -f deploy/fly.Dockerfile -t electric-ts:bench .
-docker pull -q electricsql/electric:latest
+${skipElixir ? "# skipping elixir image pull for reliability mode" : "docker pull -q electricsql/electric:latest"}
 
 mkdir -p /var/lib/electric-ts-data /var/lib/electric-elixir-data
 docker rm -f electric-ts electric-elixir 2>/dev/null || true
@@ -300,6 +300,21 @@ case "\$cmd" in
       wait_health 3001
       wait_health 3002
     fi
+    ;;
+  restart)
+    cname="\$([ "\$target" = "ts" ] && echo electric-ts || echo electric-elixir)"
+    port="\$([ "\$target" = "ts" ] && echo 3001 || echo 3002)"
+    docker stop -t 10 "\$cname" >/dev/null
+    docker start "\$cname" >/dev/null
+    wait_health "\$port"
+    ;;
+  kill-restart)
+    cname="\$([ "\$target" = "ts" ] && echo electric-ts || echo electric-elixir)"
+    port="\$([ "\$target" = "ts" ] && echo 3001 || echo 3002)"
+    docker kill -s KILL "\$cname" >/dev/null 2>&1 || true
+    sleep 1
+    docker start "\$cname" >/dev/null 2>&1 || true
+    wait_health "\$port"
     ;;
   stats-start)
     cname="\$([ "\$target" = "ts" ] && echo electric-ts || echo electric-elixir)"
@@ -576,8 +591,8 @@ async function main(): Promise<void> {
     console.error(`[hetzner] bootstrapping Postgres 17 + Node 24 on LoadGen...`);
     sshRun(lgPubIp, privKey, loadgenSetupScript());
 
-    console.error(`[hetzner] bootstrapping 512MB electric-ts + Elixir Electric containers on SUT...`);
-    sshRun(sutPubIp, privKey, sutSetupScript(lgPrivIp));
+    console.error(`[hetzner] bootstrapping 512MB ${plan.mode === "reliability" ? "electric-ts" : "electric-ts + Elixir Electric"} container(s) on SUT...`);
+    sshRun(sutPubIp, privKey, sutSetupScript(lgPrivIp, plan.mode === "reliability"));
 
     const outDir = path.resolve(a["out-dir"]);
     mkdirSync(outDir, { recursive: true });
@@ -683,6 +698,83 @@ async function main(): Promise<void> {
         console.log(`[${phase.id}] SUT stats: ${statsLine}`);
       }
       console.log("\n## Isolated SUT Resource Telemetry (512 MiB / 1 vCPU)\n```json\n" + JSON.stringify(sutStatsSummary, null, 2) + "\n```");
+      writeFileSync(path.join(outDir, "sut-stats.json"), JSON.stringify(sutStatsSummary, null, 2));
+    } else if (plan.mode === "reliability") {
+      // Upload ephemeral SSH key to LoadGen so bench/reliability.ts can execute real Docker SIGTERM/SIGKILL restarts on SUT over private VPC
+      const keyScp = spawnSync(
+        "scp",
+        [
+          "-i",
+          privKey,
+          "-o",
+          "StrictHostKeyChecking=no",
+          "-o",
+          "UserKnownHostsFile=/dev/null",
+          privKey,
+          `root@${lgPubIp}:/tmp/sut_id_ed25519`,
+        ],
+        { encoding: "utf8" }
+      );
+      if (keyScp.status !== 0) {
+        throw new Error(`Failed to upload ephemeral key to LoadGen: ${keyScp.stderr}`);
+      }
+      sshRun(lgPubIp, privKey, "chmod 600 /tmp/sut_id_ed25519", 30_000);
+
+      const baseEnv = 'ulimit -n 65536 2>/dev/null || true; cd /opt/electric-ts && export DATABASE_URL="postgresql://postgres:password@127.0.0.1:5432/electric"';
+      const tsUrl = `http://${sutPrivIp}:3001`;
+      const sutSsh = `ssh -i /tmp/sut_id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 root@${sutPrivIp}`;
+      const sutRestartCmd = `${sutSsh} '/usr/local/bin/sut-ctl.sh restart ts'`;
+      const sutKillCmd = `${sutSsh} '/usr/local/bin/sut-ctl.sh kill-restart ts'`;
+      const pgRestartCmd = `docker restart pg-bench && for i in $(seq 1 40); do docker exec pg-bench pg_isready -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done`;
+
+      const scenarios = [
+        "restart-sigterm",
+        "restart-sigkill",
+        "pg-bounce",
+        "toast-jsonb",
+        "ddl-and-livesql",
+      ];
+      sutStatsSummary = {};
+      for (const sc of scenarios) {
+        console.error(`\n[hetzner] === Reliability Scenario: ${sc} (512 MiB / 1 vCPU electric-ts) ===`);
+        sshRun(sutPubIp, privKey, "docker rm -f electric-ts electric-elixir 2>/dev/null || true", 60_000);
+        sshRun(
+          lgPubIp,
+          privKey,
+          `docker exec pg-bench psql -U postgres -d electric -c "SELECT pg_drop_replication_slot('electric_ts_slot_parity') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'electric_ts_slot_parity');" >/dev/null || true`,
+          60_000
+        );
+        sshRun(sutPubIp, privKey, "/usr/local/bin/sut-ctl.sh start ts --clean", 120_000);
+        sshRun(sutPubIp, privKey, `/usr/local/bin/sut-ctl.sh stats-start ts /tmp/stats-rel-${sc}.log`, 30_000);
+        const shellQuote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+        const cmd = [
+          "npm run bench:reliability --",
+          `--eval ${sc}`,
+          `--target-url ${tsUrl}`,
+          "--slot electric_ts_slot_parity",
+          `--sut-restart-cmd ${shellQuote(sutRestartCmd)}`,
+          `--sut-kill-cmd ${shellQuote(sutKillCmd)}`,
+          `--pg-restart-cmd ${shellQuote(pgRestartCmd)}`,
+          `--out bench-results/rel-${sc}.json`,
+        ].join(" ");
+        try {
+          const out = sshRun(lgPubIp, privKey, `set -euo pipefail; ${baseEnv}; ${cmd}`, 10 * 60_000);
+          console.log(`[rel:${sc}]\n${out.trim()}`);
+        } catch (err) {
+          console.error(`[rel:${sc}] FAILED: ${err instanceof Error ? err.message : String(err)}`);
+          const logs = sshRun(sutPubIp, privKey, "docker logs --tail 60 electric-ts 2>&1 || true", 30_000);
+          console.error(`[rel:${sc}] SUT tail logs:\n${logs.trim()}`);
+        }
+        const statsLine = sshRun(
+          sutPubIp,
+          privKey,
+          `/usr/local/bin/sut-ctl.sh stats-stop /tmp/stats-rel-${sc}.log electric-ts`,
+          30_000
+        ).trim();
+        sutStatsSummary[`rel-${sc}`] = statsLine;
+        console.log(`[rel:${sc}] SUT stats: ${statsLine}`);
+      }
+      console.log("\n## Reliability SUT Telemetry (512 MiB / 1 vCPU)\n```json\n" + JSON.stringify(sutStatsSummary, null, 2) + "\n```");
       writeFileSync(path.join(outDir, "sut-stats.json"), JSON.stringify(sutStatsSummary, null, 2));
     } else {
       sshRun(sutPubIp, privKey, "/usr/local/bin/sut-ctl.sh start both");

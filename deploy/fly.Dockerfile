@@ -13,4 +13,5 @@ ENV NODE_ENV=production \
     ELECTRIC_STORAGE_DIR=/data
 
 EXPOSE 3000
-CMD ["node", "src/cli.ts"]
+# Prevent V8 Turboshaft WASM tier-up of libpg-query from spiking ~550 MiB and OOM-killing 512 MiB containers (#71 / #77 / #149)
+CMD ["node", "--liftoff-only", "src/cli.ts"]
