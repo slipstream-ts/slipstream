@@ -49,6 +49,10 @@ function follow(where: string) {
   followers.add(f);
   return f;
 }
+function atVersion(follower: BenchFollower, id: number, version: number): boolean {
+  const row = follower.rows.values().next().value;
+  return follower.rows.size === 1 && row?.id === String(id) && row.version === String(version);
+}
 async function until(ok: () => boolean, stage: string) {
   const deadline = Date.now() + 30000;
   while (!ok()) {
@@ -68,6 +72,7 @@ try {
   server = await spawnServer(values.src, env, opts);
   const persistent = follow("id = 1");
   await until(() => persistent.firstUpToDateAt > 0, "initial sync");
+  assert(atVersion(persistent, 1, 0), "wrong initial row on persistent follower");
   const handle = persistent.handle;
   assert(handle);
   const start = Date.now();
@@ -85,12 +90,13 @@ try {
     const fresh = Array.from({ length: wave }, (_, i) =>
       follow(`id = 2 AND id < ${3 + seq * wave + i}`));
     await until(() => fresh.every(f => f.firstUpToDateAt > 0), "admission");
+    assert(fresh.every(f => atVersion(f, 2, seq)), "wrong initial row on fresh follower");
     const write = Date.now();
     seq++;
     await pgQuery(`UPDATE ${table} SET version = ${seq}`);
     const commit = Date.now();
-    await until(() => [...followers].every(f =>
-      f.rows.size === 1 && Number(f.rows.values().next().value?.version) === seq), "delivery");
+    await until(() => atVersion(persistent, 1, seq) &&
+      fresh.every(f => atVersion(f, 2, seq)), "delivery");
     const delivered = Date.now();
     assert.equal(persistent.handle, handle, "unexpected handle replacement");
     for (const f of followers) {

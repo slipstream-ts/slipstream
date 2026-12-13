@@ -112,7 +112,7 @@ Use a disposable Postgres database with logical replication and the same DATABAS
 npm run --silent bench:churn -- --seconds 86400 > churn.jsonl
 npm run --silent bench:churn -- --seconds 259200 --restart 21600 > churn-72h.jsonl
 # Quick local smoke, with a shorter grace window and deliberately small quota
-ELECTRIC_LIVE_QUERY_GRACE_MS=0 npm run --silent bench:churn -- --seconds 60 --restart 25 --interval 500 --wave 4 --cap 20
+ELECTRIC_LIVE_QUERY_GRACE_MS=2000 npm run --silent bench:churn -- --seconds 60 --restart 25 --interval 500 --wave 4 --cap 40
 ```
 
 One persistent SSE follower and eight new filtered shapes every five seconds by default. One committed update per wave changes both fixture rows. The generator waits for all followers to converge before disconnecting the new clients. The default cap is 512 queries with a five-second grace period. Every six hours the server restarts on the same port and database. Use `--src /path/to/checkout/src` to exercise a different build. Stop with SIGINT or SIGTERM to finish the current wave and clean up.
