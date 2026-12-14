@@ -103,3 +103,20 @@ npm run bench:edge -- --eval restart --clients 100          # SIGTERM & SIGKILL 
 npm run bench:edge -- --eval cdn --clients 200              # request collapsing + auth-bypass audit
 npm run bench:edge -- --eval cdn --target-url https://your-cf-domain.example --clients 200
 ```
+
+## Current-row sharing experiment
+
+`node --liftoff-only bench/overlap.ts 50 1024 1000 6` (or `bun bench/overlap.ts 50 1024 1000 6`)
+creates a disposable SQLite store. Arguments are the percentage of each result common to
+all shapes, ASCII body bytes, rows per shape, and number of distinct shape filters.
+The rest of each result is private. A mock snapshot and one update per row populate the
+real engine. Use 0 and 100 for disjoint and fully overlapping results.
+
+After shutdown, the benchmark replaces only current rows with exact shared payloads
+and per-handle memberships in the disposable file. It verifies every reconstructed row.
+`baseline` and `shared` are whole database bytes after vacuum and WAL truncation.
+Positive `savedPercent` means less disk space. The two read timings cover one shuffled
+pass over all memberships returning serialized JSON, median of five warm passes.
+The baseline runs first. This experiment excludes the cost of keeping the alternative
+layout current under writes, reference cleanup, and changes in WAL size. It does not
+modify a running server or accept an existing database path.
