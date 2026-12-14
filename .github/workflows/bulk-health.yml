@@ -1,0 +1,36 @@
+name: Large commit recovery trial
+on:
+  push:
+    branches: [codex/overflow-rehearsal]
+permissions:
+  contents: read
+jobs:
+  recover:
+    strategy:
+      fail-fast: false
+      matrix:
+        memory: [512, 256]
+    runs-on: jog-max
+    timeout-minutes: 12
+    env:
+      COMPOSE_FILE: bench/docker-compose.parity.yml:bench/docker-compose.capacity.yml
+      COMPOSE_PROJECT_NAME: bulk-${{ github.run_id }}-${{ matrix.memory }}
+      CAPACITY_MIB: ${{ matrix.memory }}
+      HEAP_MIB: ${{ matrix.memory == 512 && '256' || '160' }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Start disposable database and build server
+        run: |
+          docker compose up --wait -d postgres
+          docker compose build electric-ts
+      - name: Run the million row check on 1 CPU and ${{ matrix.memory }} MiB
+        run: |
+          docker compose run --no-deps -T --name overflow-${{ matrix.memory }}-${{ github.run_id }} electric-ts node --liftoff-only bulk-health.mjs
+      - name: Verify enforced limits and exit
+        if: always()
+        run: |
+          docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.NanoCpus}} {{.State.OOMKilled}} {{.RestartCount}} {{.State.ExitCode}}' overflow-${{ matrix.memory }}-${{ github.run_id }} | tee state.txt
+          bytes=$((CAPACITY_MIB * 1024 * 1024))
+          grep -Fx "$bytes $bytes 1000000000 false 0 0" state.txt
+      - if: always()
+        run: docker compose down -v
