@@ -1858,7 +1858,9 @@ function staticArithmeticType(op: string, l: StaticType, r: StaticType): StaticT
 function staticCommonType(nodes: Array<Node | undefined>, layout: RowLayout): StaticType | undefined {
   let common: StaticType = "unknown";
   for (const node of nodes) {
+    // An untyped bind parameter takes its type from the other branches.
     const t = node ? staticTypeOf(node, layout) : "unknown";
+    if (t === undefined && node && "ParamRef" in node) continue;
     if (t === undefined) return undefined;
     if (t === "unknown" || t === common) continue;
     if (common === "unknown") common = t;
