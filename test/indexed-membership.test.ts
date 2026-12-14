@@ -145,6 +145,8 @@ it("leaves negation, correlation, non-key projections and other operators on the
   try {
     for (const predicate of [
       "NOT (" + where + ")",
+      "id > 0 AND (" + where + " OR id = 4)",
+      where + " AND id IN (SELECT id FROM parents)",
       "parent_id IN (SELECT owner FROM parents)",
       "parent_id > ANY (SELECT id FROM parents)",
       "parent_id IN (SELECT id FROM parents WHERE parents.owner = children.id)",
@@ -159,20 +161,23 @@ it("leaves negation, correlation, non-key projections and other operators on the
   }
 });
 
-for (const version of ["indexed", "legacy", "unsigned"]) {
-  it(`restores ${version} membership without a snapshot or handle change`, async (t) => {
+const restoreCases = [where, `${where} AND id > 0`].flatMap(predicate =>
+  ["indexed", "legacy", "unsigned"].map(version => ({ predicate, version }))
+);
+for (const { predicate, version } of restoreCases) {
+  it(`restores ${version} ${predicate} without a snapshot or handle change`, async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "indexed-membership-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const file = join(dir, "state.db");
-    const def = { schema: "public", table: "children", where, replica: "default" } as const;
+    const def = { schema: "public", table: "children", where: predicate, replica: "default" } as const;
     const store = new SqliteShapeLogStore(file);
     const manager = new LiveQueryManager({ store, snapshotProvider: provider });
     let handle: string;
     try {
       // OR false produces the old summary and left join. Store the equivalent
-      // plain IN predicate over those B-trees to simulate the previous release.
+      // IN predicate over those B-trees to simulate the previous release.
       const { instance } = await manager.getOrCreateShape(
-        version === "indexed" ? def : { ...def, where: where + " OR false" }
+        version === "indexed" ? def : { ...def, where: predicate + " OR false" }
       );
       handle = instance.handle;
       const ivm = manager.getIvmStore();
@@ -302,6 +307,37 @@ it("keeps parent rows when a move could need an unchanged TOAST column", async (
         newRow: { id: "10", owner: "1" }, keyRow: null, unchangedToastColumns: new Set(["note"]) }],
     });
     assert.equal(store.getAllRowStates(instance.handle).size, 2);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
+
+it("filters indexed matches after parent moves and child edits in the same commit", async () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new LiveQueryManager({ store, snapshotProvider: provider });
+  try {
+    const query = `SELECT id FROM children WHERE id > 1 AND (${where} AND id < 5)`;
+    const { instance } = await manager.getOrCreateQuery({ sql: query });
+    const { instance: reference } = await manager.getOrCreateQuery({ sql: query + " OR false" });
+    assert.match(manager.getIvmStore().getQueryState(instance.handle)!.planSignature!, /D1;SJ2:inner/);
+    const check = (ids: number[]) => {
+      assert.deepEqual(instance.getCurrentOrderedRows(), ids.map(id => ({ id })));
+      assert.deepEqual(instance.getCurrentOrderedRows(), reference.getCurrentOrderedRows());
+    };
+    check([2]);
+    const update = (relation: RelationInfo, oldRow: RowData, newRow: RowData): WalChange => ({
+      kind: "update", relation, oldRow, newRow, keyRow: null, unchangedToastColumns: new Set(),
+    });
+    manager.applyTransaction({
+      xid: 11, lsn: 11n, commitTimestampUs: 1n,
+      changes: [
+        update(parents, { id: "20", owner: "2" }, { id: "20", owner: "1" }),
+        update(children, { id: "4", parent_id: null }, { id: "4", parent_id: "20" }),
+        update(children, { id: "2", parent_id: "10" }, { id: "5", parent_id: "10" }),
+      ],
+    });
+    check([3, 4]);
   } finally {
     manager.close();
     store.close();

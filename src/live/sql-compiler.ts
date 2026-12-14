@@ -3779,7 +3779,7 @@ function collectColumnRefsInSingleLevelExpr(
 // ============================================================================
 
 /**
- * A positive IN used as the entire WHERE only needs matches. Index by the
+ * A positive IN at the top level of WHERE or AND only needs matches. Index by the
  * compared value instead of joining every outer row to one changing set.
  * In expression contexts (including NOT and OR), NULL must stay distinct
  * from false, so leave those to the general sublink evaluator.
@@ -3789,6 +3789,23 @@ function tryIndexedMembership(
   where: Node,
   env: CompilerEnv
 ): ScopedStream | null {
+  if ("BoolExpr" in where && where.BoolExpr?.boolop === "AND_EXPR") {
+    // Only one conjunct may depend on a subquery. Keep the other predicates
+    // on the original outer layout, even when snapshot pushdown is unavailable.
+    const terms = flattenAndConjuncts(where);
+    const subqueries = terms.filter(containsSubLink);
+    if (subqueries.length !== 1 || !("SubLink" in subqueries[0]!)) return null;
+    const residual = buildAndNode(terms.filter(term => term !== subqueries[0]));
+    if (!residual) return null;
+    const matches = tryIndexedMembership(left, subqueries[0]!, env);
+    if (!matches) return null;
+    const ctx: EvalContext = {
+      layout: left.layout,
+      params: env.params,
+      outerSlotMap: left.outerSlotMap,
+    };
+    return matches.pipe(filter(([, tuple]) => evalSqlPredicate(residual, tuple, ctx)));
+  }
   if (!("SubLink" in where) || !where.SubLink || !left.directBaseTable ||
       !env.ivmBinding?.enableSharedRightJoin || env.ctes.size ||
       env.physicalTableOccurrences.get(left.directBaseTable.tableKey) !== 1) return null;
