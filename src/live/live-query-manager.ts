@@ -1076,6 +1076,7 @@ export class LiveQueryManager {
   private readonly chunkBytesThreshold?: number;
   private readonly onQueryError?: (handle: string, error: Error) => void;
 
+  private readonly pendingRelations = new Map<string, Promise<RelationInfo | null>>();
   // The validation read can also supply publication and snapshot metadata for
   // this exact creation attempt. Never reuse it after queueing or a reset.
   private readonly validatedRelations = new WeakMap<ShapeWireConfig, { epoch: number; relation: RelationInfo }>();
@@ -1720,6 +1721,19 @@ export class LiveQueryManager {
     this.enforceMaxActiveQueries(inst.handle);
   }
 
+  // Share only the catalog read. Filters, authorization and admission stay per
+  // request. A post-queue check must never join a pre-queue validation read.
+  private readRelation(schema: string, table: string, stage: "validate" | "publish") {
+    const key = JSON.stringify([stage, schema, table]);
+    const pending = this.pendingRelations.get(key);
+    if (pending) return pending;
+    const read = this.snapshotProvider.getRelationInfo!(schema, table).finally(() => {
+      if (this.pendingRelations.get(key) === read) this.pendingRelations.delete(key);
+    });
+    this.pendingRelations.set(key, read);
+    return read;
+  }
+
   /**
    * Resolves or creates a `/v1/shape` subscription directly on the unified `LiveQueryManager`
    * engine by compiling `def` into `SELECT <cols> FROM "schema"."table" [WHERE <where>]`
@@ -1758,7 +1772,7 @@ export class LiveQueryManager {
     let storedDef = def;
     let relation: RelationInfo | null = null;
     if (this.snapshotProvider.getRelationInfo) {
-      relation = await this.snapshotProvider.getRelationInfo(def.schema, def.table);
+      relation = await this.readRelation(def.schema, def.table, "validate");
       if (!relation) {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
@@ -2355,6 +2369,7 @@ export class LiveQueryManager {
   public invalidateQueriesForRelations(
     relations: Iterable<{ oid?: number; schema: string; table: string }>
   ): void {
+    this.pendingRelations.clear();
     const keysToInvalidate = new Set<string>();
     for (const rel of relations) {
       keysToInvalidate.add(`${rel.schema}.${rel.table}`);
@@ -2382,6 +2397,7 @@ export class LiveQueryManager {
    */
   public resetAllShapes(newBaselineLsn?: bigint): number {
     this.resetEpoch++;
+    this.pendingRelations.clear();
     if (newBaselineLsn !== undefined && newBaselineLsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = newBaselineLsn;
     }
@@ -2400,6 +2416,7 @@ export class LiveQueryManager {
 
   public resetAllQueries(newBaselineLsn?: bigint): number {
     this.resetEpoch++;
+    this.pendingRelations.clear();
     if (newBaselineLsn !== undefined) {
       this.globalLastSeenLsn = newBaselineLsn;
     }
@@ -2493,6 +2510,7 @@ export class LiveQueryManager {
   public invalidateQueriesBuiltOn(relations: Iterable<RelationInfo>): void {
     const stale = new Set(relations);
     if (stale.size === 0) return;
+    this.pendingRelations.clear();
     for (const inst of [...this.byHandle.values()]) {
       if (inst.isInvalidated()) continue;
       const rel = inst.getTableRelations().find((r) => stale.has(r));
@@ -2508,6 +2526,7 @@ export class LiveQueryManager {
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
+    this.pendingRelations.clear();
     const keys = new Set<string>([
       `${evt.current.schema}.${evt.current.table}`,
     ]);
@@ -3241,7 +3260,7 @@ export class LiveQueryManager {
         const rel = validated?.epoch === expectedEpoch &&
           validated.relation.schema === qt.schema && validated.relation.table === qt.table
           ? validated.relation
-          : await this.snapshotProvider.getRelationInfo(qt.schema, qt.table);
+          : await this.readRelation(qt.schema, qt.table, "publish");
         if (rel) {
           this.recordKnownRelation(rel);
           preRels.push({ oid: rel.oid, schema: rel.schema, table: rel.table });
