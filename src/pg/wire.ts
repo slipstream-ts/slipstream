@@ -282,7 +282,15 @@ class CopyBothFrameQueue {
   private waiterHead = 0;
   private closedError: Error | null = null;
 
+  // Charge for frame objects too, so tiny messages also apply backpressure.
+  // Finish the current socket chunk before pausing. An incomplete frame
+  // must keep reading until it can be delivered.
+  private backlogBytes = 0;
+  private paused = false;
+  private readonly socket: PgTransportStream;
+
   constructor(socket: PgTransportStream) {
+    this.socket = socket;
     socket.on("data", (chunk: Buffer | Uint8Array) => {
       const view =
         chunk instanceof Uint8Array
@@ -409,6 +417,11 @@ class CopyBothFrameQueue {
       waiter.resolve(frame);
     } else {
       this.frameQueue.push(frame);
+      this.backlogBytes += frame.payload.byteLength + 128;
+      if (!this.paused && this.backlogBytes >= 4 * 1024 * 1024) {
+        this.paused = true;
+        this.socket.pause();
+      }
     }
   }
 
@@ -431,6 +444,11 @@ class CopyBothFrameQueue {
       } else if (this.frameHead > 256 && this.frameHead * 2 >= this.frameQueue.length) {
         this.frameQueue = this.frameQueue.slice(this.frameHead);
         this.frameHead = 0;
+      }
+      this.backlogBytes -= frame.payload.byteLength + 128;
+      if (this.paused && this.backlogBytes <= 1024 * 1024) {
+        this.paused = false;
+        if (!this.closedError && !this.socket.destroyed) this.socket.resume();
       }
       return Promise.resolve(frame);
     }
