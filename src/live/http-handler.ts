@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 import {
   applyCorsToPlan,
+  isTransientDatabaseError,
   jsonPlan,
   MAX_REQUEST_BODY_BYTES,
   mergeHeaderToken,
@@ -27,14 +28,8 @@ import {
 } from "../http/sync-protocol.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { ElectricAuthConfigObject } from "../http/auth.ts";
-import {
-  baseCorsHeaders,
-  buildShapeResponseHeaders,
-  computeNextLiveCursor,
-  parseCorsOrigins,
-  SHAPE_HANDLE_HEADER,
-} from "../http/headers.ts";
-import { isTransientDatabaseError, webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
+import { baseCorsHeaders, parseCorsOrigins } from "../http/headers.ts";
+import { webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
 import { isValidShapeOffset } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
@@ -183,14 +178,12 @@ const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
  * hook's `principalId` (always `principal:...`) cannot produce.
  */
 const SHARED_SECRET_PRINCIPAL_ID = "secret:shared";
-const textEncoder = new TextEncoder();
 
 function jsonStringifyBigIntSafe(value: unknown): string {
   return JSON.stringify(value, (_k, v) =>
     typeof v === "bigint" ? `${v.toString()}n` : v
   );
 }
-let monotonicEtagNonce = 1;
 
 const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
   "sql",
