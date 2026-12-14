@@ -118,3 +118,20 @@ ELECTRIC_LIVE_QUERY_GRACE_MS=2000 npm run --silent bench:churn -- --seconds 60 -
 One persistent SSE follower and eight new filtered shapes every five seconds by default. One committed update per wave changes both fixture rows. The generator waits for all followers to converge before disconnecting the new clients. The default cap is 512 queries with a five-second grace period. Every six hours the server restarts on the same port and database. Use `--src /path/to/checkout/src` to exercise a different build. Stop with SIGINT or SIGTERM to finish the current wave and clean up.
 
 Each JSON line records a wave. Check for a plateau in Linux anonymous RSS (null on macOS), SQLite plus WAL and SHM bytes, Postgres slot lag, new-client admission time and delivery after the write acknowledgement. Compare within each restart interval. Admission includes reboot time on restart waves. Persistent retries are cumulative, fresh errors apply to that wave. The 10 ms polling interval limits timing precision. A 30-second admission or delivery timeout, invalid active slot, unexpected handle replacement, refetch or row anomaly fails the run. Review resource trends and retry counts separately. This closed-loop fixture measures retention and recovery. Use bench:load for open-loop throughput.
+
+## Current-row sharing experiment
+
+`node --liftoff-only bench/overlap.ts 50 1024 1000 6` (or `bun bench/overlap.ts 50 1024 1000 6`)
+creates a disposable SQLite store. Arguments are the percentage of each result common to
+all shapes, ASCII body bytes, rows per shape, and number of distinct shape filters.
+The rest of each result is private. A mock snapshot and one update per row populate the
+real engine. Use 0 and 100 for disjoint and fully overlapping results.
+
+After shutdown, the benchmark replaces only current rows with exact shared payloads
+and per-handle memberships in the disposable file. It verifies every reconstructed row.
+`baseline` and `shared` are whole database bytes after vacuum and WAL truncation.
+Positive `savedPercent` means less disk space. The two read timings cover one shuffled
+pass over all memberships returning serialized JSON, median of five warm passes.
+The baseline runs first. This experiment excludes the cost of keeping the alternative
+layout current under writes, reference cleanup, and changes in WAL size. It does not
+modify a running server or accept an existing database path.
