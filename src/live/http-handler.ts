@@ -20,6 +20,7 @@ import {
   checkSecretAuth,
   invalidPlainObjectReason,
   mustRefetchPlan,
+  PayloadTooLargeError,
   retryableUnavailablePlan,
   runOnRequestHook,
   serveSyncStreamPlan,
@@ -725,9 +726,11 @@ export function applyLiveQueryAuthTransform(
       const tKey = `${schema}.${table}`;
       if (resolvedByTableKey.has(tKey)) continue;
 
-      const tp =
-        policiesRecord[tKey] ??
-        (schema === defaultSchema ? policiesRecord[table] : undefined);
+      const tp = Object.hasOwn(policiesRecord, tKey)
+        ? policiesRecord[tKey]
+        : schema === defaultSchema && Object.hasOwn(policiesRecord, table)
+          ? policiesRecord[table]
+          : undefined;
       if (!tp) {
         throw new LiveSqlValidationError(
           `Table "${tKey}" is not permitted by tablePolicies`
@@ -929,6 +932,14 @@ export function createLiveQueryCoreHandler(
       request.getHeader("authorization"),
       options.secret
     );
+    // When only the `Authorization` header proved `options.secret` (no valid `?secret=`
+    // in the URL), keep responses `private` even if an auth hook requests `cache: "public"`,
+    // preventing shared CDN caches keyed on URL from replaying secret-gated responses (#73).
+    const secretOnlyInHeader = Boolean(
+      options.secret &&
+        hasValidSecret &&
+        !checkSecretAuth(url, null, options.secret)
+    );
 
     // When no query auth hook can handle this method, enforce `options.secret` if set
     const canDelegateToAuth =
@@ -970,9 +981,17 @@ export function createLiveQueryCoreHandler(
 
     let postBody: Record<string, unknown> | null = null;
     if (request.method === "POST") {
-      const text = await request.readBodyText();
-      if (Buffer.byteLength(text, "utf8") > MAX_REQUEST_BODY_BYTES) {
-        return jsonResponse({ error: "Payload too large" }, 413, false);
+      let text: string;
+      try {
+        text = await request.readBodyText();
+        if (Buffer.byteLength(text, "utf8") > MAX_REQUEST_BODY_BYTES) {
+          return jsonResponse({ error: "Payload too large" }, 413, false);
+        }
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          return jsonResponse({ error: "Payload too large" }, 413, false);
+        }
+        throw err;
       }
       try {
         if (text.trim().length > 0) {
@@ -1122,7 +1141,7 @@ export function createLiveQueryCoreHandler(
         } else if (authRes.andWhere !== undefined) {
           principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
         }
-        if (authRes.cache === "public") {
+        if (authRes.cache === "public" && !secretOnlyInHeader) {
           forcePrivateCache = false;
         }
         extraAuthHeaders = authRes.headers;
