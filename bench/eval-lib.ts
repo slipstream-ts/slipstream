@@ -567,6 +567,7 @@ export class BenchFollower {
   cursor: string | null = null;
   lastUpToDateAt = 0;
   firstUpToDateAt = 0;
+  sseConnected = false;
 
   private stopped = false;
   private loop: Promise<void> | null = null;
@@ -854,6 +855,7 @@ export class BenchFollower {
       this.noteRecovery();
       const reader = res.body?.getReader();
       if (!reader) continue;
+      this.sseConnected = true;
       const decoder = new TextDecoder();
       let buf = "";
       try {
@@ -889,6 +891,7 @@ export class BenchFollower {
           this.noteDisconnect();
         }
       } finally {
+        this.sseConnected = false;
         reader.releaseLock();
       }
     }
