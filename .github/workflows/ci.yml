@@ -13,6 +13,8 @@ jobs:
   test:
     name: Typecheck & Test (Node 24 + Bun + Postgres 17)
     runs-on: jog
+    env:
+      ELECTRIC_TEST_REQUIRE_PG: "1"
 
     steps:
       - name: Checkout
@@ -69,6 +71,14 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
         run: npm run test:bun
+
+      # This test changes a cluster-wide setting. Run alone after the regular
+      # suites have finished on this job's disposable Postgres container.
+      - name: Verify recovery after WAL retention invalidates a slot
+        env:
+          DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
+          ELECTRIC_TEST_ALTER_SYSTEM: "1"
+        run: node --test --test-name-pattern='max_slot_wal_keep_size' test/replication-slot-loss.test.ts
 
       - name: Stop PostgreSQL 17
         if: always()
