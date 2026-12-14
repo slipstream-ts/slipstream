@@ -413,6 +413,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         pg_snapshot_json TEXT,
         snapshot_end_offset TEXT,
         chunk_bytes_threshold INTEGER,
+        current_chunk_bytes INTEGER NOT NULL DEFAULT 0,
         latest_offset TEXT NOT NULL,
         min_valid_offset TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL,
@@ -508,14 +509,14 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       ),
       updateLatestOffset: this.db.prepare(`
         UPDATE shapes
-        SET latest_offset = ?,
+        SET latest_offset = ?, current_chunk_bytes = ?,
             log_count = CASE WHEN log_count IS NOT NULL THEN MAX(0, log_count + ?) ELSE NULL END,
             row_count = CASE WHEN row_count IS NOT NULL THEN MAX(0, row_count + ?) ELSE NULL END
         WHERE handle = ?
       `),
       updateLogCount: this.db.prepare(`
         UPDATE shapes
-        SET log_count = CASE WHEN log_count IS NOT NULL THEN ? ELSE NULL END
+        SET current_chunk_bytes = ?, log_count = CASE WHEN log_count IS NOT NULL THEN ? ELSE NULL END
         WHERE handle = ?
       `),
       updateSnapEnd: this.db.prepare(
@@ -677,6 +678,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         throw err;
       }
     }
+    // Older stores started a fresh byte budget on every restart. Preserve
+    // that once on upgrade, then persist the budget with each log change.
+    if (!names.has("current_chunk_bytes")) {
+      this.db.exec(`ALTER TABLE shapes ADD COLUMN current_chunk_bytes INTEGER NOT NULL DEFAULT 0`);
+    }
     if (!names.has("chunk_bytes_threshold")) {
       this.db.exec(
         `ALTER TABLE shapes ADD COLUMN chunk_bytes_threshold INTEGER`
@@ -806,6 +812,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.metaCache.clear();
     this.checkpointsCache.clear();
     this.entryCounts.clear();
+    this.currentChunkBytes.clear();
     this.cachedLastAppliedLsn = null;
   }
 
@@ -991,9 +998,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           ? Number(row.chunk_bytes_threshold)
           : undefined,
       latestOffset: String(row.latest_offset) as ShapeLogOffset,
-      minValidOffset: String(row.min_valid_offset),
+      // Older purges could advance the floor within the initial snapshot.
+      // Transaction zero contains no WAL deletes to invalidate a cursor.
+      minValidOffset: String(row.min_valid_offset).startsWith("0_") ? "-1" : String(row.min_valid_offset),
       createdAtMs: Number(row.created_at_ms),
     };
+    this.currentChunkBytes.set(handle, Number(row.current_chunk_bytes));
     this.metaCache.set(handle, meta);
     return meta;
   }
@@ -1131,7 +1141,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             rowDelta -= Number(deleted.changes);
           }
         }
-        updateLatestOffset.run(latestOffset, entries.length, rowDelta, handle);
+        updateLatestOffset.run(latestOffset, chunkBytes, entries.length, rowDelta, handle);
       });
 
       meta.latestOffset = latestOffset;
@@ -1635,7 +1645,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           this.insertCheckpointDb(handle, cp);
         }
 
-        if (purgeTombstones) {
+        if (purgeTombstones && !boundary.offset_str.startsWith("0_")) {
           // Never move backwards: an earlier purge may have reached further into
           // the log, and clients behind that point still miss the deletes it
           // removed.
@@ -1647,6 +1657,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           }
         }
         this.stmts.updateLogCount.run(
+          currentBytes,
           total - candidateSeqs.length + compacted.size,
           handle
         );
