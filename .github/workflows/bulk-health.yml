@@ -21,7 +21,7 @@ jobs:
           docker compose build electric-ts
       - name: Run the million row check on 1 CPU and 512 MiB
         run: |
-          docker compose run --no-deps -T --name bulk-check electric-ts node --liftoff-only --input-type=module < bench/bulk-health.mjs
+          docker compose run --no-deps -T --name bulk-check electric-ts node --liftoff-only bulk-health.mjs
       - name: Verify enforced limits and exit
         if: always()
         run: |
