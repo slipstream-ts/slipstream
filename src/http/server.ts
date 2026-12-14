@@ -164,6 +164,8 @@ export interface ElectricServerConfig {
   sseHeartbeatIntervalMs?: number;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
+  /** Opt in to refetching affected subscriptions on oversized WAL commits. */
+  maxTransactionBytes?: number;
   maxSnapshotWalBufferBytes?: number;
   maxTotalSnapshotWalBufferBytes?: number;
   snapshotWalSpillThresholdBytes?: number;
@@ -236,6 +238,11 @@ export async function startElectricServer(
     queryInUseGraceMs:
       config.queryInUseGraceMs ?? envInteger("ELECTRIC_LIVE_QUERY_GRACE_MS"),
   };
+  const maxTransactionBytes = config.maxTransactionBytes ?? envInteger("ELECTRIC_MAX_TRANSACTION_BYTES");
+  if (maxTransactionBytes !== undefined &&
+      (!Number.isSafeInteger(maxTransactionBytes) || maxTransactionBytes < 1)) {
+    throw new Error("maxTransactionBytes (ELECTRIC_MAX_TRANSACTION_BYTES) must be a positive safe integer");
+  }
   const snapshotBatchSize = config.snapshotBatchSize ?? envInteger("ELECTRIC_SNAPSHOT_BATCH_SIZE");
   // A portal Execute uses a signed 32-bit row count. Zero also prevents
   // array-backed snapshot providers from advancing to the next batch.
@@ -511,6 +518,7 @@ export async function startElectricServer(
     });
 
     replicationLoopPromise = runReplicationWithReconnect({
+      maxTransactionBytes,
       databaseUrl: config.databaseUrl,
       pgStreamFactory: config.pgStreamFactory,
       slotName: config.slotName ?? "electric_ts_slot",
@@ -2290,6 +2298,7 @@ function acceptsGzipEncoding(acceptEncoding: string): boolean {
 }
 
 async function runReplicationWithReconnect(opts: {
+  maxTransactionBytes?: number;
   databaseUrl: string;
   pgStreamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   slotName: string;
@@ -2348,6 +2357,7 @@ async function runReplicationWithReconnect(opts: {
         startLsn: plan.startLsn,
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
+        maxTransactionBytes: opts.maxTransactionBytes,
         seedRelations: opts.liveQueryManager.getKnownRelations(),
         onAssemblerReady: (assembler) => {
           // The slot is ours now (START_REPLICATION succeeded), so the stored shapes

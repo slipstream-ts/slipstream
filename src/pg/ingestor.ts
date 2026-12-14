@@ -52,6 +52,8 @@ export interface SchemaChangeEvent {
 }
 
 export interface AssemblerCallbacks {
+  /** Optional binary replication budget. Consumers must honor refetchTables at commit. */
+  maxTransactionBytes?: number;
   onTransaction?: (tx: CommittedTransaction) => void | Promise<void>;
   onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
   onRelation?: (relation: RelationInfo) => void | Promise<void>;
@@ -79,6 +81,9 @@ interface InFlightTx {
   finalLsn: bigint;
   commitTimestampUs: bigint;
   changes: WalChange[];
+  estimatedBytes?: number;
+  refetchTables?: Set<string>;
+  skippedFrames?: number;
 }
 
 export class PgOutputTransactionAssembler {
@@ -165,12 +170,16 @@ export class PgOutputTransactionAssembler {
       msg.tag === "message" ||
       msg.tag === "unsupported"
     ) {
-      this.applySyncMessage(msg);
+      if (this.callbacks.maxTransactionBytes && (msg.tag === "insert" ||
+          msg.tag === "update" || msg.tag === "delete" || msg.tag === "truncate")) {
+        this.applyBudgetedChange(msg, payload.byteLength, this.callbacks.maxTransactionBytes);
+      } else {
+        this.applySyncMessage(msg);
+      }
       const tx = this.currentTx;
+      const count = tx?.skippedFrames ?? tx?.changes.length ?? 0;
       if (
-        tx !== null &&
-        (tx.changes.length & MID_TX_YIELD_CHECK_MASK) === 0 &&
-        tx.changes.length > 0 &&
+        count > 0 && (count & MID_TX_YIELD_CHECK_MASK) === 0 &&
         this.turns.due()
       ) {
         return this.turns.yield().then(() => null);
@@ -178,6 +187,45 @@ export class PgOutputTransactionAssembler {
       return null;
     }
     return this.pushMessage(msg);
+  }
+
+  private applyBudgetedChange(
+    msg: Extract<PgOutputMessage, { tag: "insert" | "update" | "delete" | "truncate" }>,
+    bytes: number,
+    limit: number
+  ): void {
+    const tx = this.ensureTx();
+    // Estimate decoded strings, column slots and per-change objects. Do not
+    // keep even the first batch when the transaction crosses the limit.
+    if (!tx.refetchTables) {
+      const columns = msg.tag === "truncate"
+        ? msg.relationOids.length : this.requireRelation(msg.relationOid).columns.length;
+      tx.estimatedBytes = (tx.estimatedBytes ?? 0) + bytes * 2 + 256 + columns * 64;
+      if (tx.estimatedBytes <= limit) {
+        this.applySyncMessage(msg);
+        return;
+      }
+      tx.refetchTables = new Set();
+      for (const change of tx.changes) {
+        if (change.kind === "truncate") {
+          for (const r of change.relations) tx.refetchTables.add(`${r.schema}.${r.table}`);
+        } else {
+          tx.refetchTables.add(`${change.relation.schema}.${change.relation.table}`);
+        }
+      }
+      tx.skippedFrames = tx.changes.length;
+      tx.changes = [];
+    }
+    tx.skippedFrames = (tx.skippedFrames ?? 0) + 1;
+    if (msg.tag === "truncate") {
+      for (const oid of msg.relationOids) {
+        const rel = this.requireRelation(oid);
+        tx.refetchTables.add(`${rel.schema}.${rel.table}`);
+      }
+    } else {
+      const rel = this.requireRelation(msg.relationOid);
+      tx.refetchTables.add(`${rel.schema}.${rel.table}`);
+    }
   }
 
   private applySyncMessage(
@@ -391,6 +439,7 @@ export class PgOutputTransactionAssembler {
           commitRecordLsn: msg.commitLsn,
           commitTimestampUs: msg.commitTimestampUs,
           changes: tx?.changes ?? [],
+          ...(tx?.refetchTables ? { refetchTables: tx.refetchTables } : {}),
         };
         await this.turns.yieldIfDue();
         await this.callbacks.onTransaction?.(committed);

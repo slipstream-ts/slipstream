@@ -319,6 +319,8 @@ export interface CommittedTransaction {
    */
   commitRecordLsn?: bigint;
   commitTimestampUs: bigint;
+  /** Oversized replication commit. Its row changes were discarded as a unit. */
+  refetchTables?: ReadonlySet<string>;
   changes: WalChange[];
 }
 

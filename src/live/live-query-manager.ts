@@ -1910,6 +1910,76 @@ export class LiveQueryManager {
     return true;
   }
 
+  private saveCommitPosition(tx: CommittedTransaction): void {
+    if (tx.lsn > 0n) {
+      const commit: AppliedCommit | undefined =
+        tx.commitRecordLsn !== undefined && tx.commitRecordLsn > 0n
+          ? {
+              lsn: tx.lsn,
+              commitRecordLsn: tx.commitRecordLsn,
+              xid: tx.xid,
+              commitTimestampUs: tx.commitTimestampUs,
+            }
+          : undefined;
+      this.store.setLastAppliedLsn(tx.lsn, commit);
+    }
+  }
+
+  /** The assembler kept only table names. Never publish a partial prefix. */
+  private refetchOversizedCommit(tx: CommittedTransaction, tables: ReadonlySet<string>): void {
+    const keys = this.partitions.expandTruncatedTables(tables);
+    const affected = new Set<LiveQueryInstance>();
+    const buffers = new Set<BoundedSnapshotWalBuffer>();
+    for (const key of keys) {
+      for (const inst of this.tableRouters.get(key)?.all ?? []) affected.add(inst);
+      for (const buf of this.inFlightWalBuffersByTable.get(key) ?? []) buffers.add(buf);
+    }
+
+    const shared = new Set<SharedRightJoinEntry>();
+    for (const key of keys) {
+      for (const entry of this.sharedJoinsByTable.get(key) ?? []) shared.add(entry);
+    }
+
+    // The durable handles and replay identity must change together. Do not
+    // unregister readers or wake waiters if SQLite rolls back the position.
+    const save = () => {
+      for (const inst of affected) {
+        this.store.deleteShape(inst.handle);
+        if (this.ivmRollsBackWithStore) this.ivmStore.deleteQueryAll(inst.handle);
+      }
+      if (this.ivmRollsBackWithStore) {
+        for (const entry of shared) this.ivmStore.clearSharedIndex(entry.sharedHandle);
+      }
+      this.saveCommitPosition(tx);
+    };
+    if (this.store.transaction) this.store.transaction(save);
+    else save();
+    if (tx.lsn > this.globalLastSeenLsn) this.globalLastSeenLsn = tx.lsn;
+
+    // A shared join can already be bound while its private snapshot is
+    // still loading. Prevent a new subscriber from reusing that old index.
+    if (shared.size > 0) {
+      this.resetEpoch++;
+      for (const entry of shared) {
+        this.activeSharedJoins.delete(entry.sharedHandle);
+        this.sharedJoinsByTable.delete(entry.tableKey);
+      }
+    }
+    for (const buf of buffers) buf.triggerOverflow("Transaction exceeded maxTransactionBytes");
+    for (const state of this.inFlightPhase2ByHandle.values()) {
+      if (state.inst.baseTables.some(t => keys.has(`${t.schema}.${t.table}`))) {
+        state.error = new LiveQuerySnapshotSupersededError();
+      }
+    }
+    for (const inst of affected) {
+      this.pendingPublicationRels.delete(inst.handle);
+      this.unregisterInstance(inst);
+      inst.invalidate();
+    }
+    console.warn(JSON.stringify({ level: "warn", msg: "Transaction exceeded maxTransactionBytes",
+      xid: tx.xid, tables: keys.size, invalidated: affected.size, snapshots: buffers.size }));
+  }
+
   /**
    * Applies an atomic committed WAL transaction across only the `LiveQueryInstance`s
    * matching `O(1)` equality partition buckets, `O(1)` reverse shared-join key subscribers,
@@ -1917,6 +1987,10 @@ export class LiveQueryManager {
    * and isolating per-query errors.
    */
   public applyTransaction(rawTx: CommittedTransaction): void {
+    if (rawTx.refetchTables) {
+      this.refetchOversizedCommit(rawTx, rawTx.refetchTables);
+      return;
+    }
     // Expand child partition DML to subscribed parent partitioned tables so both
     // `/v1/shape` and `/v1/query` receive writes from partitioned tables seamlessly.
     let expandedChanges: WalChange[] | null = null;
@@ -2233,18 +2307,7 @@ export class LiveQueryManager {
         this.isolateQueryError(inst, err);
       }
 
-      if (tx.lsn > 0n) {
-        const commit: AppliedCommit | undefined =
-          tx.commitRecordLsn !== undefined && tx.commitRecordLsn > 0n
-            ? {
-                lsn: tx.lsn,
-                commitRecordLsn: tx.commitRecordLsn,
-                xid: tx.xid,
-                commitTimestampUs: tx.commitTimestampUs,
-              }
-            : undefined;
-        this.store.setLastAppliedLsn(tx.lsn, commit);
-      }
+      this.saveCommitPosition(tx);
     };
 
     try {
@@ -3825,6 +3888,9 @@ export class LiveQueryManager {
     queryHandle: string,
     entry: SharedRightJoinEntry
   ): void {
+    if (this.activeSharedJoins.get(entry.sharedHandle) !== entry) {
+      throw new LiveQuerySnapshotSupersededError();
+    }
     entry.refHandles.add(queryHandle);
     let set = this.instanceSharedHandles.get(queryHandle);
     if (!set) {
