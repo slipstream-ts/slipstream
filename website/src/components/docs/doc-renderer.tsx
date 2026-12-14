@@ -288,6 +288,107 @@ export function DocRenderer({ blocks }: { blocks: DocBlock[] }) {
               </div>
             );
 
+          case "metrics":
+            return (
+              <div
+                key={idx}
+                className="my-6 grid grid-cols-1 gap-px border border-[#0b222c]/15 bg-[#0b222c]/15 sm:grid-cols-2 lg:grid-cols-3"
+              >
+                {block.items.map((item, mIdx) => (
+                  <div
+                    key={mIdx}
+                    className={`flex flex-col justify-between p-5 ${
+                      item.highlight ? "bg-[#f3f7ff]" : "bg-white"
+                    }`}
+                  >
+                    <div className="font-mono text-[10.5px] font-semibold tracking-[0.12em] text-[#4b616b] uppercase">
+                      {item.label}
+                    </div>
+                    <div
+                      className={`mt-2 font-mono text-[26px] leading-[1.1] font-semibold tracking-[-0.03em] tabular-nums ${
+                        item.highlight ? "text-[#1f69eb]" : "text-[#0b222c]"
+                      }`}
+                    >
+                      {item.value}
+                    </div>
+                    <p className="mt-2 text-[12.5px] leading-[1.5] text-[#5a707b]">
+                      {renderInline(item.detail)}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            );
+
+          case "bars":
+            return (
+              <div
+                key={idx}
+                className="my-6 border border-[#0b222c]/15 bg-white"
+              >
+                <div className="border-b border-[#0b222c]/12 bg-[#f4f6f9] px-5 py-3.5">
+                  <div className="font-mono text-[11px] font-semibold tracking-[0.1em] text-[#0b222c] uppercase">
+                    {block.title}
+                  </div>
+                  {block.subtitle && (
+                    <p className="mt-1 text-[12.5px] text-[#5a707b]">
+                      {block.subtitle}
+                    </p>
+                  )}
+                </div>
+                <div className="divide-y divide-[#0b222c]/10">
+                  {block.items.map((row, bIdx) => (
+                    <div key={bIdx} className="px-5 py-4">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div>
+                          <span className="text-[14px] font-medium text-[#0b222c]">
+                            {row.label}
+                          </span>
+                          <span className="ml-2 font-mono text-[11.5px] text-[#5a707b]">
+                            {row.metricNote}
+                          </span>
+                        </div>
+                        <span className="bg-[#082919] px-2 py-0.5 font-mono text-[10.5px] font-semibold tracking-[0.06em] text-[#c4f86b]">
+                          {row.ratioBadge}
+                        </span>
+                      </div>
+
+                      <div className="mt-3 space-y-2">
+                        <div className="flex items-center gap-3">
+                          <span className="w-[108px] shrink-0 font-mono text-[11.5px] font-semibold text-[#1f69eb]">
+                            electric-ts
+                          </span>
+                          <div className="h-2.5 flex-1 bg-[#eef2f7]">
+                            <div
+                              className="h-full bg-[#1f69eb]"
+                              style={{ width: `${Math.max(3, Math.min(100, row.tsPct))}%` }}
+                            />
+                          </div>
+                          <span className="w-[128px] shrink-0 text-right font-mono text-[12px] font-semibold text-[#0b222c] tabular-nums">
+                            {row.tsValueLabel}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-3">
+                          <span className="w-[108px] shrink-0 font-mono text-[11.5px] text-[#5a707b]">
+                            {row.otherLabel}
+                          </span>
+                          <div className="h-2.5 flex-1 bg-[#eef2f7]">
+                            <div
+                              className="h-full bg-[#94a3b8]"
+                              style={{ width: `${Math.max(3, Math.min(100, row.otherPct))}%` }}
+                            />
+                          </div>
+                          <span className="w-[128px] shrink-0 text-right font-mono text-[12px] text-[#5a707b] tabular-nums">
+                            {row.otherValueLabel}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+
           case "roadmap":
             return (
               <div
