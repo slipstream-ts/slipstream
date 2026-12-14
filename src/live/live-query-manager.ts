@@ -208,6 +208,8 @@ export interface LiveQueryManagerOptions {
    * deletes both IVM state AND `ShapeLogStore` disk log/rows to prevent unbounded disk accumulation.
    */
   abandonedQueryTtlMs?: number;
+  /** Require at least this many log entries beyond current rows for TTL expiry (0 = expire all). */
+  expireMinExcessEntries?: number;
   /** Maximum number of concurrently awake queries in memory; least-recently-accessed idle queries hibernate when exceeded. */
   maxActiveQueries?: number;
   /**
@@ -1045,6 +1047,7 @@ export class LiveQueryManager {
   private readonly rehydrateMode: "persisted" | "resnapshot";
   private readonly snapshotBatchSize: number;
   private readonly idleQueryTtlMs?: number;
+  private readonly expireMinExcessEntries: number;
   private readonly abandonedQueryTtlMs?: number;
   private readonly maxActiveQueries?: number;
   private readonly autoCompactThreshold: number;
@@ -1181,6 +1184,7 @@ export class LiveQueryManager {
     this.snapshotBatchSize =
       options.snapshotBatchSize ?? DEFAULT_SNAPSHOT_BATCH_SIZE;
     this.idleQueryTtlMs = options.idleQueryTtlMs;
+    this.expireMinExcessEntries = options.expireMinExcessEntries ?? 0;
     this.abandonedQueryTtlMs = options.abandonedQueryTtlMs;
     this.maxActiveQueries = options.maxActiveQueries;
     this.autoCompactThreshold =
@@ -1516,9 +1520,8 @@ export class LiveQueryManager {
         const inst = next.value;
         try {
           const age = now - inst.getLastAccessedAtMs();
-          if (age >= expire) {
-            this.retireIdleInstance(inst, true);
-          } else if (age >= idle) {
+          const expired = age >= expire && this.retireIdleInstance(inst, true);
+          if (!expired && age >= idle) {
             this.retireIdleInstance(inst, false);
           }
         } catch (err) {
@@ -1539,6 +1542,12 @@ export class LiveQueryManager {
       return false;
     }
     if (!evict) return !inst.isHibernated() && this.hibernateInstanceInternal(inst);
+    if (this.expireMinExcessEntries > 0) {
+      // Avoid scanning any rows. A store with unknown counts keeps its handle.
+      const stats = this.store.getShapeStats?.(inst.handle);
+      if (stats?.rowCount == null || stats.logEntries == null ||
+          stats.logEntries - stats.rowCount < this.expireMinExcessEntries) return false;
+    }
     this.unregisterInstance(inst);
     inst.invalidate();
     this.store.deleteShape(inst.handle);

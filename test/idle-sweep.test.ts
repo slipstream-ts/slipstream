@@ -51,3 +51,47 @@ it("yields during expiry and protects a stream opened between slices", async () 
     await server.stop();
   }
 });
+
+it("expires surplus history but keeps a larger live snapshot and protects active clients", async () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  const rows = Array.from({ length: 20 }, (_, i) => ({ id: String(i) }));
+  const server = await startElectricServer({
+    listenHttp: false, store, abandonedQueryTtlMs: 60_000, expireMinExcessEntries: 10,
+    snapshotProvider: {
+      async getRelationInfo() { return relation; },
+      async queryTableSnapshot() { return { relation, lsn: 10n, rows }; },
+    },
+  });
+  try {
+    const manager = server.liveQueryManager;
+    const definition = { schema: "public", table: "items", replica: "default" } as const;
+    const stable = await server.shapeManager.getOrCreateShape({ ...definition, where: "id <> '0'" });
+    const busy = await server.shapeManager.getOrCreateShape({ ...definition, where: "id = '0'" });
+    const inst = manager.getByHandle(busy.handle)!;
+    const future = Date.now() + 90_000;
+    assert.ok(store.getEntryCount(stable.handle) > 10);
+    assert.equal(manager.evictAbandonedQueries(future), 0);
+    inst.beginActiveStream();
+    for (let xid = 11; xid <= 20; xid++) {
+      const row = { id: "0" };
+      await server.shapeManager.applyTransaction({
+        xid, lsn: BigInt(xid), commitTimestampUs: 1n,
+        changes: [xid % 2 ? { kind: "delete", relation, oldRow: row, keyRow: null }
+          : { kind: "insert", relation, newRow: row }],
+      });
+    }
+    assert.equal(manager.evictAbandonedQueries(future), 0);
+    inst.endActiveStream();
+    assert.equal(manager.evictAbandonedQueries(), 0);
+    const stats = store.getShapeStats.bind(store);
+    store.getShapeStats = (handle) => ({ ...stats(handle), rowCount: null });
+    assert.equal(manager.evictAbandonedQueries(future), 0);
+    store.getShapeStats = stats;
+    assert.equal(manager.evictAbandonedQueries(future), 1);
+    assert.deepEqual(store.listHandles(), [stable.handle]);
+    const replacement = await server.shapeManager.getOrCreateShape({ ...definition, where: "id = '0'" });
+    assert.notEqual(replacement.handle, busy.handle);
+  } finally {
+    await server.stop();
+  }
+});

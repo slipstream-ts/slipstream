@@ -228,6 +228,7 @@ Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables th
 | `ELECTRIC_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
 | `ELECTRIC_LIVE_IDLE_MS` | off | Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot. |
 | `ELECTRIC_LIVE_EXPIRE_MS` | off | Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap. |
+| `ELECTRIC_LIVE_EXPIRE_MIN_EXCESS_ENTRIES` | `0` | With expiry enabled, require at least this many log entries beyond the current row count before deleting an idle handle. For example, `10000` keeps a large snapshot with little history. Counts include control messages. Unknown counts keep the handle when positive. Does not limit active history or change quota eviction. |
 | `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | Most shapes and `/v1/query` live queries kept at once (`0` = no limit). See [live query limits](docs/deploy-tuning.md#live-query-limits) |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `ELECTRIC_SECRET` or `ELECTRIC_INSECURE` callers |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |

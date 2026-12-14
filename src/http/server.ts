@@ -123,6 +123,8 @@ export interface ElectricServerConfig {
   liveQueryRehydrateMode?: "persisted" | "resnapshot";
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
+  /** Require at least this many log entries beyond current rows for TTL expiry (0 = expire all). */
+  expireMinExcessEntries?: number;
   maxActiveQueries?: number;
   /** Total live queries kept (default `ELECTRIC_LIVE_MAX_QUERIES`, else 4096; `0` = no limit). */
   maxPersistedQueries?: number;
@@ -226,6 +228,8 @@ export async function startElectricServer(
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
     idleQueryTtlMs: config.idleQueryTtlMs ?? envInteger("ELECTRIC_LIVE_IDLE_MS"),
+    expireMinExcessEntries:
+      config.expireMinExcessEntries ?? envInteger("ELECTRIC_LIVE_EXPIRE_MIN_EXCESS_ENTRIES"),
     abandonedQueryTtlMs: config.abandonedQueryTtlMs ?? envInteger("ELECTRIC_LIVE_EXPIRE_MS"),
     maxPersistedQueries:
       config.maxPersistedQueries ?? envInteger("ELECTRIC_LIVE_MAX_QUERIES"),
