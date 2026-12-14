@@ -3,6 +3,7 @@
  * (`node:http2`, `node:http`, `node:https`).
  */
 
+import { createPageEncoder, type BufferedPage } from "./buffered-page.ts";
 import http from "node:http";
 import http2 from "node:http2";
 import https from "node:https";
@@ -712,6 +713,7 @@ export async function startElectricServer(
     };
   }
 
+  const encodePage = createPageEncoder();
   const initialPages = new InitialPageQueue();
   const gzipAsync = promisify(zlib.gzip);
   const utf8BodyDecoder = new TextDecoder();
@@ -1060,7 +1062,7 @@ export async function startElectricServer(
             res,
             plan.status,
             plan.headers,
-            plan.body.text,
+            { raw: Buffer.from(plan.body.text) },
             gzipAsync
           );
           return;
@@ -1072,20 +1074,13 @@ export async function startElectricServer(
               hasSnapshotSlot = await initialPages.acquire(getSignal());
               if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
             }
-            const text =
-              rawItems.length === 0
-                ? trailingJson
-                  ? `[${trailingJson}]`
-                  : "[]"
-                : trailingJson
-                  ? `[${rawItems.join(",")},${trailingJson}]`
-                  : `[${rawItems.join(",")}]`;
+            const share = parsedUrl.searchParams.get("live") === "true" && rawItems.length <= 256;
             await sendBufferedText(
               req,
               res,
               plan.status,
               plan.headers,
-              text,
+              encodePage(rawItems, trailingJson, share),
               gzipAsync
             );
             return;
@@ -2134,19 +2129,20 @@ async function sendBufferedText(
   res: CompatServerResponse,
   status: number,
   headers: Record<string, string>,
-  text: string,
+  page: BufferedPage,
   gzipAsyncFn: (
     buf: zlib.InputType,
     options?: zlib.ZlibOptions
   ) => Promise<Buffer>
 ): Promise<void> {
-  const rawBuf = Buffer.from(text, "utf8");
+  const rawBuf = page.raw;
   const contentType = headers["content-type"] ?? "";
   if (status === 200 && contentType.includes("application/json")) {
     addVaryAcceptEncoding(headers);
     const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
     if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
-      const compressed = await gzipAsyncFn(rawBuf, { level: 4 });
+      page.gzip ??= gzipAsyncFn(rawBuf, { level: 4 });
+      const compressed = await page.gzip;
       if (isResponseDestroyed(res) || res.writableEnded) return;
       headers["content-encoding"] = "gzip";
       headers["content-length"] = String(compressed.byteLength);

@@ -1345,8 +1345,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     // Never retain speculative reads across rollback. Bound retained JSON to
     // 64K code units and keep the caller's mutable array out of the cache.
     if (
-      rawJsonItems.length > 0 && rawJsonItems.length <= 16 &&
-      afterOffset.length <= 64 && rawJsonItems.every(item => item.length <= 4096) &&
+      rawJsonItems.length > 0 && rawJsonItems.length <= 256 &&
+      afterOffset.length <= 64 &&
+      rawJsonItems.reduce((size, item) => size + item.length, 0) <= 65536 &&
       !this.db.isTransaction
     ) {
       this.lastRead = {
