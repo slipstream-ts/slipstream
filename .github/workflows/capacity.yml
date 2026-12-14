@@ -1,7 +1,5 @@
 name: SSE capacity
 on:
-  push:
-    branches: [alec/capacity-evidence]
   schedule:
     - cron: '23 6 * * 1'
   workflow_dispatch:
