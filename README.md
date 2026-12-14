@@ -262,9 +262,11 @@ If Postgres is not reachable, the live suites are **skipped** and a warning is p
 `npm run test:upstream` runs the unmodified upstream `@electric-sql/client` v1.5.28 Vitest suite (699 tests) against a live `electric-ts` server:
 
 ```bash
-npm run test:setup -- --upstream   # clones electric-sql/electric at the matching tag and installs it (needs git; uses corepack pnpm)
+npm run test:setup -- --upstream   # clones electric-sql/electric at the matching tag and installs it (needs git and npm)
 npm run test:upstream
 ```
+
+Setup uses upstream’s pinned pnpm through Corepack or `npm exec`. The runner checks that upstream’s SSE cancellation patch was applied. If an earlier installation skipped it, set `UPSTREAM_REPO_DIR` to a fresh directory for both commands.
 
 The checkout goes to `/tmp/electric-upstream` (set `UPSTREAM_REPO_DIR` to change it). Upstream's test helpers always connect to Postgres at `localhost:54321` as `postgres` / `password`, database `electric`. The runner forwards port 54321 to the host and port in `DATABASE_URL`, so any port works, but the database name must be `electric`.
 
