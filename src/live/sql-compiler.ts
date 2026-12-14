@@ -50,7 +50,7 @@ import type {
   SubLink,
   WindowDef,
 } from "libpg-query";
-import { JSON_NULL } from "../pg/oids.ts";
+import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
 import {
   decodeAConst,
@@ -79,7 +79,6 @@ import {
   RowLayout,
   sqlCompareTotalOrder,
   SqlRowTuple,
-  SqlTimestamp,
   type ColumnSlot,
   type EvalContext,
   type SublinkRuntimeValue,
@@ -238,16 +237,6 @@ class TupleInterner<T> {
       }
     }
   }
-}
-
-function canonicalTupleKey(tuple: TupleValues): string {
-  let out = "[";
-  for (let i = 0; i < tuple.length; i++) {
-    if (i > 0) out += ",";
-    out += canonicalValueKey(tuple[i]);
-  }
-  out += "]";
-  return out;
 }
 
 /** Stream keyed by `corrKey` (`"0"` at root scope, or canonical correlation tuple key inside correlated scopes). */
@@ -788,7 +777,7 @@ export function compileLiveSqlCircuit(options: {
       obj[colNames[i]!] =
         v === undefined
           ? null
-          : normalizeOutputJsonValue(v, colIsScalarJson[i]!, forWire);
+          : normalizeOutputValue(v, colIsScalarJson[i]!, forWire);
     }
     return obj;
   }
@@ -921,7 +910,7 @@ export function compileLiveSqlCircuit(options: {
           const oldC = Math.max(0, info.startMult);
           const newC = Math.max(0, info.endMult);
           if (oldC === newC) continue;
-          const baseHash = hashShort(tKey);
+          const baseHash = hashLiveRowKeyShort(tKey);
           if (newC < oldC) {
             const fallbackRow = tupleToRowObject(info.tuple);
             for (let c = newC; c < oldC; c++) {
@@ -964,7 +953,7 @@ export function compileLiveSqlCircuit(options: {
         const sk = semanticIndices
           .map((idx) => canonicalValueKey(info.tuple[idx]))
           .join("|");
-        const semRowKey = `live/g/${hashShort(sk)}`;
+        const semRowKey = `live/g/${hashLiveRowKeyShort(sk)}`;
         let group = bySemKey.get(semRowKey);
         if (!group) {
           group = { removed: [], added: [] };
@@ -1069,9 +1058,9 @@ export function compileLiveSqlCircuit(options: {
           const sk = semanticIndices
             .map((idx) => canonicalValueKey(entry.tuple[idx]))
             .join("|");
-          mapOut.set(`live/g/${hashShort(sk)}`, rowObj);
+          mapOut.set(`live/g/${hashLiveRowKeyShort(sk)}`, rowObj);
         } else {
-          const baseHash = hashShort(entry.tKey);
+          const baseHash = hashLiveRowKeyShort(entry.tKey);
           for (let c = 0; c < entry.count; c++) {
             mapOut.set(
               `live/r/${baseHash}#${c}`,
@@ -1083,62 +1072,6 @@ export function compileLiveSqlCircuit(options: {
       return mapOut;
     },
   };
-}
-
-function normalizeOutputJsonValue(
-  val: unknown,
-  isScalarJsonCol = false,
-  forWire = false
-): unknown {
-  if (val === null || val === undefined) return null;
-  if (val === JSON_NULL) {
-    return forWire && isScalarJsonCol ? "null" : null;
-  }
-  if (val instanceof SqlTimestamp) {
-    return forWire && isScalarJsonCol ? JSON.stringify(val.raw) : val.raw;
-  }
-  if (forWire && isScalarJsonCol && typeof val === "string") {
-    return JSON.stringify(val);
-  }
-  if (val instanceof SqlRowTuple) {
-    return val.elements.map((el) => normalizeOutputJsonValue(el, false, false));
-  }
-  if (typeof val === "bigint") {
-    const asNum = Number(val);
-    return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
-  }
-  if (Array.isArray(val)) {
-    return val.map((el) => normalizeOutputJsonValue(el, false, false));
-  }
-  if (typeof val === "object" && !(val instanceof Date)) {
-    const rec = val as Record<string, unknown>;
-    let mutated = false;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rec)) {
-      const norm = normalizeOutputJsonValue(v, false, false);
-      if (norm !== v) mutated = true;
-      out[k] = norm;
-    }
-    return mutated ? out : val;
-  }
-  return val;
-}
-
-function hashShort(s: string): string {
-  // Fast deterministic 64-bit FNV-1a hex for stable row keys without crypto allocation overhead per row
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    h1 ^= c;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= c + (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return (
-    (h1 >>> 0).toString(16).padStart(8, "0") +
-    (h2 >>> 0).toString(16).padStart(8, "0")
-  );
 }
 
 // ============================================================================

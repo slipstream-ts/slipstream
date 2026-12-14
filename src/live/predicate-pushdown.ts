@@ -35,7 +35,8 @@ import type {
   SelectStmt,
   TypeCast,
 } from "libpg-query";
-import { JSON_NULL } from "../pg/oids.ts";
+import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
+export { hashLiveRowKeyShort } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
 import {
   decodeAConst,
@@ -54,8 +55,6 @@ import {
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
-  SqlRowTuple,
-  SqlTimestamp,
   type ColumnSlot,
   type EvalContext,
   type TupleValues,
@@ -101,72 +100,6 @@ export interface StatelessLinearPlan {
   computeKeyFromPartialBaseRow(partialCoercedRow: RowData): string | null;
   /** Computes the canonical tuple sort key for an already-projected `RowData` (for deterministic `?format=rows` ordering). */
   computeOutputTupleKey(outputRow: RowData): string;
-}
-
-/** Deterministic 64-bit FNV-1a hex matching `sql-compiler.ts` `hashShort` 1:1. */
-export function hashLiveRowKeyShort(s: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    h1 ^= c;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= c + (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return (
-    (h1 >>> 0).toString(16).padStart(8, "0") +
-    (h2 >>> 0).toString(16).padStart(8, "0")
-  );
-}
-
-function normalizeOutputValue(
-  val: unknown,
-  isScalarJsonCol = false,
-  forWire = false
-): unknown {
-  if (val === null || val === undefined) return null;
-  if (val === JSON_NULL) {
-    return forWire && isScalarJsonCol ? "null" : null;
-  }
-  if (val instanceof SqlTimestamp) {
-    return forWire && isScalarJsonCol ? JSON.stringify(val.raw) : val.raw;
-  }
-  if (forWire && isScalarJsonCol && typeof val === "string") {
-    return JSON.stringify(val);
-  }
-  if (val instanceof SqlRowTuple) {
-    return val.elements.map((el) => normalizeOutputValue(el, false, false));
-  }
-  if (typeof val === "bigint") {
-    const asNum = Number(val);
-    return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
-  }
-  if (Array.isArray(val)) {
-    return val.map((el) => normalizeOutputValue(el, false, false));
-  }
-  if (typeof val === "object" && !(val instanceof Date)) {
-    const rec = val as Record<string, unknown>;
-    let mutated = false;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rec)) {
-      const norm = normalizeOutputValue(v, false, false);
-      if (norm !== v) mutated = true;
-      out[k] = norm;
-    }
-    return mutated ? out : val;
-  }
-  return val;
-}
-
-function canonicalTupleKey(tuple: TupleValues): string {
-  let out = "[";
-  for (let i = 0; i < tuple.length; i++) {
-    if (i > 0) out += ",";
-    out += canonicalValueKey(tuple[i]);
-  }
-  out += "]";
-  return out;
 }
 
 // ============================================================================
