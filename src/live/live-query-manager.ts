@@ -1961,6 +1961,15 @@ export class LiveQueryManager {
     if (shared.size > 0) {
       this.resetEpoch++;
       for (const entry of shared) {
+        if (!this.ivmRollsBackWithStore) {
+          try {
+            this.ivmStore.clearSharedIndex(entry.sharedHandle);
+          } catch (err) {
+            // The new position is already durable. Finish detaching every
+            // subscriber even if the separate scratch database failed.
+            console.warn(JSON.stringify({ level: "warn", msg: "Failed to clear retired shared index", error: String(err) }));
+          }
+        }
         this.activeSharedJoins.delete(entry.sharedHandle);
         this.sharedJoinsByTable.delete(entry.tableKey);
       }

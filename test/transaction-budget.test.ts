@@ -102,35 +102,46 @@ it("does not publish an in-flight snapshot that missed a commit", async () => {
   }
 });
 
-it("rebuilds a shared join after its right table overflows", async () => {
-  const left = relation("orders", 2);
-  const right = relation("items");
-  left.columns.push({ ...left.columns[0]!, name: "tenant", isKey: false });
-  right.columns.push({ ...right.columns[0]!, name: "order_id", isKey: false });
-  let snapshots = 0;
-  const s = await startElectricServer({ listenHttp: false, snapshotProvider: {
-    async getRelationInfo(schema, table) { return table === "orders" ? left : right; },
-    async queryTableSnapshot(def) {
-      if (def.table === "orders") return { relation: left, lsn: 10n, rows: [{ id: 1, tenant: 1 }] };
-      snapshots++;
-      return { relation: right, lsn: 10n, rows: snapshots === 1 ? [] : [{ id: 2, order_id: 1 }] };
-    },
-  } });
-  try {
-    const query = (tenant: number) => s.liveQueryManager.getOrCreateQuery({
-      sql: "SELECT o.id, COUNT(i.id) AS n FROM orders o LEFT JOIN items i ON i.order_id = o.id WHERE o.tenant = $1 GROUP BY o.id",
-      params: [tenant],
-    });
-    const a = await query(1);
-    const b = await query(2);
-    assert.ok(a.instance.getSharedRightTables().has("public.items"));
-    assert.equal(snapshots, 1);
-    s.liveQueryManager.applyTransaction(oversized);
-    assert.ok(a.instance.isInvalidated() && b.instance.isInvalidated());
-    const c = await query(1);
-    assert.equal(snapshots, 2);
-    assert.equal(Number(c.instance.getCurrentOrderedRows()[0]?.n), 1);
-  } finally {
-    await s.stop();
-  }
-});
+for (const separate of [false, true]) {
+  it(`rebuilds a shared join after overflow (separate IVM store: ${separate})`, async () => {
+    const left = relation("orders", 2);
+    const right = relation("items");
+    left.columns.push({ ...left.columns[0]!, name: "tenant", isKey: false });
+    right.columns.push({ ...right.columns[0]!, name: "order_id", isKey: false });
+    let snapshots = 0;
+    const s = await startElectricServer({ listenHttp: false, ivmSqlitePath: separate ? ":memory:" : undefined, snapshotProvider: {
+      async getRelationInfo(schema, table) { return table === "orders" ? left : right; },
+      async queryTableSnapshot(def) {
+        if (def.table === "orders") return { relation: left, lsn: 10n, rows: [{ id: 1, tenant: 1 }] };
+        snapshots++;
+        return { relation: right, lsn: 10n, rows: snapshots === 1 ? [] : [{ id: 2, order_id: 1 }] };
+      },
+    } });
+    try {
+      const query = (tenant: number) => s.liveQueryManager.getOrCreateQuery({
+        sql: "SELECT o.id, COUNT(i.id) AS n FROM orders o LEFT JOIN items i ON i.order_id = o.id WHERE o.tenant = $1 GROUP BY o.id",
+        params: [tenant],
+      });
+      const a = await query(1);
+      const b = await query(2);
+      assert.ok(a.instance.getSharedRightTables().has("public.items"));
+      assert.equal(snapshots, 1);
+      const shared = a.instance.getSharedRightTables().get("public.items")!.sharedHandle;
+      const ivm = s.liveQueryManager.getIvmStore();
+      assert.ok(ivm.getQueryState(shared));
+      const save = s.store.setLastAppliedLsn.bind(s.store);
+      s.store.setLastAppliedLsn = () => { throw new Error("position write failed"); };
+      assert.throws(() => s.liveQueryManager.applyTransaction(oversized), /position write failed/);
+      assert.ok(ivm.getQueryState(shared));
+      s.store.setLastAppliedLsn = save;
+      s.liveQueryManager.applyTransaction(oversized);
+      assert.equal(ivm.getQueryState(shared), null);
+      assert.ok(a.instance.isInvalidated() && b.instance.isInvalidated());
+      const c = await query(1);
+      assert.equal(snapshots, 2);
+      assert.equal(Number(c.instance.getCurrentOrderedRows()[0]?.n), 1);
+    } finally {
+      await s.stop();
+    }
+  });
+}
