@@ -1205,8 +1205,12 @@ function parseShapeRequest(
 const FORBIDDEN_SHAPE_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_SHAPE_PARAM_INDEX = 10_000;
 
+function shapeParamMap() {
+  return { values: Object.create(null) as Record<string, unknown>, count: 0 };
+}
+
 function assignValidatedShapeParam(
-  target: Record<string, unknown>,
+  target: ReturnType<typeof shapeParamMap>,
   field: string,
   key: string,
   value: unknown
@@ -1224,13 +1228,15 @@ function assignValidatedShapeParam(
       );
     }
   }
-  if (Object.keys(target).length >= MAX_SHAPE_PARAM_INDEX && !(key in target)) {
+  const isNew = !(key in target.values);
+  if (isNew && target.count >= MAX_SHAPE_PARAM_INDEX) {
     throw new ShapeValidationError(
       field,
       `too many parameters (maximum ${MAX_SHAPE_PARAM_INDEX})`
     );
   }
-  target[key] = value;
+  if (isNew) target.count++;
+  target.values[key] = value;
 }
 
 function extractBaseShapeParams(
@@ -1240,19 +1246,14 @@ function extractBaseShapeParams(
   if (!rawSearch.includes("params") && !rawSearch.includes("%")) {
     return undefined;
   }
-  let out: Record<string, unknown> | undefined;
-  const ensureOut = (): Record<string, unknown> => {
-    if (!out) out = Object.create(null) as Record<string, unknown>;
-    return out;
-  };
+  const out = shapeParamMap();
   const rawJsonParams = sp.get("params");
   if (rawJsonParams) {
     try {
       const parsed = JSON.parse(rawJsonParams) as Record<string, unknown>;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const target = ensureOut();
         for (const [k, v] of Object.entries(parsed)) {
-          assignValidatedShapeParam(target, "params", k, v);
+          assignValidatedShapeParam(out, "params", k, v);
         }
       }
     } catch (err) {
@@ -1265,15 +1266,15 @@ function extractBaseShapeParams(
     if (!key.startsWith("params")) continue;
     const bracketMatch = /^params\[([^\]]+)\]$/.exec(key);
     if (bracketMatch) {
-      assignValidatedShapeParam(ensureOut(), "params", bracketMatch[1]!, value);
+      assignValidatedShapeParam(out, "params", bracketMatch[1]!, value);
       continue;
     }
     const dotMatch = /^params\.(.+)$/.exec(key);
     if (dotMatch) {
-      assignValidatedShapeParam(ensureOut(), "params", dotMatch[1]!, value);
+      assignValidatedShapeParam(out, "params", dotMatch[1]!, value);
     }
   }
-  return out && Object.keys(out).length > 0 ? out : undefined;
+  return out.count > 0 ? out.values : undefined;
 }
 
 const SUBSET_BODY_KEYS = new Set([
@@ -1316,7 +1317,7 @@ function extractSubsetParams(
 
   let hasAnySubsetParam = method === "POST" || hasQuerySubsetParam;
   const subset: SubsetParams = {};
-  const subsetParamsObj: Record<string, unknown> = Object.create(null);
+  const subsetParamsObj = shapeParamMap();
 
   if (hasQuerySubsetParam) {
     if (sp.has("subset__where")) {
@@ -1463,8 +1464,8 @@ function extractSubsetParams(
     return undefined;
   }
 
-  if (Object.keys(subsetParamsObj).length > 0) {
-    subset.params = subsetParamsObj;
+  if (subsetParamsObj.count > 0) {
+    subset.params = subsetParamsObj.values;
   }
 
   return subset;
