@@ -1804,12 +1804,16 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     client: PostgresWireClient
   ): Promise<{ lsn: bigint; pgSnapshot?: PgSnapshot }> {
     const res = await client.query(
-      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot"
+      // REPEATABLE READ takes its snapshot before evaluating this SELECT.
+      // Asynchronous commits can already be visible ahead of the WAL write
+      // position, so use the insert position as the visibility upper bound.
+      "SELECT pg_current_wal_lsn() AS lsn, pg_current_snapshot()::text AS snapshot, pg_current_wal_insert_lsn() AS insert_lsn"
     );
     const row = res[0]?.rows[0];
     const lsn = parseLsn(row?.lsn ?? "0/0");
     const snapStr = row?.snapshot ?? null;
     const pgSnapshot = snapStr ? parsePgSnapshot(snapStr) : undefined;
+    if (pgSnapshot && row?.insert_lsn) pgSnapshot.walInsertLsn = parseLsn(row.insert_lsn);
     return { lsn, pgSnapshot };
   }
 

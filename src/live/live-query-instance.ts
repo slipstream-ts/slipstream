@@ -2855,7 +2855,7 @@ export class LiveQueryInstance {
     fence: TableFence
   ): boolean {
     if (fence.pgSnapshot && tx.xid > 0) {
-      return !isVisibleInSnapshot(tx.xid, fence.pgSnapshot);
+      return !isVisibleInSnapshot(tx.xid, fence.pgSnapshot, tx.lsn);
     }
     if (fence.snapshotLsn > 0n && tx.lsn > 0n) {
       return tx.lsn > fence.snapshotLsn;

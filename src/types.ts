@@ -42,6 +42,8 @@ export interface PgSnapshot {
   xmin: bigint;
   xmax: bigint;
   xipList: bigint[];
+  /** Upper bound for the end LSN of every commit visible in this snapshot. */
+  walInsertLsn?: bigint;
 }
 
 export interface SnapshotMetadata extends PostgresSnapshotWire {

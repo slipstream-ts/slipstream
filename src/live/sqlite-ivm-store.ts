@@ -1315,6 +1315,8 @@ export class SqliteIvmStateStore {
       relation: f.relation,
       snapshotLsn: f.snapshotLsn.toString(10),
       pgSnapshot: f.pgSnapshot ? formatPgSnapshotWire(f.pgSnapshot) : null,
+      // Explicit null distinguishes custom providers without a bound from legacy files.
+      walInsertLsn: f.pgSnapshot?.walInsertLsn?.toString(10) ?? null,
     }));
     const payload =
       meta.planSignature !== undefined
@@ -1350,6 +1352,7 @@ export class SqliteIvmStateStore {
       relation: RelationInfo;
       snapshotLsn: string;
       pgSnapshot: PostgresSnapshotWire | null;
+      walInsertLsn?: string | null;
     };
 
     const parsedJson = JSON.parse(row.fences_json) as
@@ -1363,6 +1366,9 @@ export class SqliteIvmStateStore {
         ? parsedJson.planSignature
         : undefined;
 
+    // Old persisted snapshots only recorded the WAL write position. It
+    // cannot prove visibility, so use normal snapshot reconciliation once.
+    if (rawFences.some(f => f.pgSnapshot && f.walInsertLsn === undefined)) return null;
     const fences: PersistedTableFenceMeta[] = rawFences.map((f) => ({
       tableKey: f.tableKey,
       relation: f.relation,
@@ -1372,6 +1378,7 @@ export class SqliteIvmStateStore {
             xmin: BigInt(f.pgSnapshot.xmin),
             xmax: BigInt(f.pgSnapshot.xmax),
             xipList: f.pgSnapshot.xip_list.map((x) => BigInt(x)),
+            ...(f.walInsertLsn ? { walInsertLsn: BigInt(f.walInsertLsn) } : {}),
           }
         : undefined,
     }));

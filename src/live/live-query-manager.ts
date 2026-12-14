@@ -4255,7 +4255,7 @@ export class LiveQueryManager {
     entry: SharedRightJoinEntry
   ): boolean {
     if (entry.pgSnapshot && tx.xid > 0) {
-      return !isVisibleInSnapshot(tx.xid, entry.pgSnapshot);
+      return !isVisibleInSnapshot(tx.xid, entry.pgSnapshot, tx.lsn);
     }
     const fenceLsn =
       entry.lastAppliedLsn > entry.snapshotLsn
