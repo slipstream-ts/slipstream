@@ -9,6 +9,7 @@ import {
 function queuedChanges(signal: AbortSignal, finalRows?: string[]) {
   let reads = 0;
   let holds = 0;
+  let loaded = 0;
   const plan = serveLiveSsePlan({
     signal,
     source: {
@@ -20,11 +21,13 @@ function queuedChanges(signal: AbortSignal, finalRows?: string[]) {
       getGlobalLastSeenLsnString: () => "999",
       beginActiveStream() { holds++; },
       endActiveStream() { holds--; },
-      readChunkRaw() {
+      readChunkRaw(_cursor, limit) {
         reads++;
+        const rawJsonItems = finalRows?.slice(loaded, loaded + limit) ?? ['{"text":"é"}'];
+        loaded += rawJsonItems.length;
         return {
-          rawJsonItems: finalRows ?? ['{"text":"é"}'],
-          hasMore: !finalRows,
+          rawJsonItems,
+          hasMore: !finalRows || loaded < finalRows.length,
           nextOffset: `${reads}_0`,
           hitChunkBoundary: false,
         };
@@ -38,25 +41,26 @@ function queuedChanges(signal: AbortSignal, finalRows?: string[]) {
     isDraining: () => false,
     sendCacheHeaders: false,
   });
-  return { plan, reads: () => reads, holds: () => holds };
+  return { plan, loaded: () => loaded, reads: () => reads, holds: () => holds };
 }
 
 it("writes the final row group and its up-to-date event together without merging events", async () => {
-  for (const size of [1, 256, 257]) {
+  for (const size of [1, 256, 257, 1025]) {
     const rows = Array.from({ length: size }, (_, i) => JSON.stringify({ i, text: "é" }));
-    const { plan, holds } = queuedChanges(new AbortController().signal, rows);
+    const { plan, holds, loaded } = queuedChanges(new AbortController().signal, rows);
     const { body } = plan;
     assert.ok(body.kind === "sse");
     const writes: string[] = [];
     await body.send(async (data) => {
       writes.push(data);
+      assert.equal(loaded(), Math.min(size, writes.length * 256));
       return writes.length < Math.ceil(size / 256);
     }, body.signal);
     assert.equal(writes.length, Math.ceil(size / 256));
     assert.equal(
       writes.join(""),
       rows.map((row) => `data: ${row}\n\n`).join("") +
-        'data: {"headers":{"control":"up-to-date","global_last_seen_lsn":"999"},"offset":"1_0"}\n\n'
+        `data: {"headers":{"control":"up-to-date","global_last_seen_lsn":"999"},"offset":"${writes.length}_0"}\n\n`
     );
     assert.equal(holds(), 0);
   }

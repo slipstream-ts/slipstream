@@ -756,7 +756,8 @@ export function serveLiveSsePlan(opts: {
 
   const send: SendEvents = async (write, connection) => {
     const deadline = Date.now() + sseTimeoutMs;
-    const readStep = Math.max(1, Math.min(limit, 1024));
+    // Materialize only the next write. A stalled reader can hold this page until drain.
+    const readStep = Math.max(1, Math.min(limit, 256));
     let cursorOffset = afterOffset;
     const mustRefetch = () => write('data: {"headers":{"control":"must-refetch"}}\n\n');
     const upToDateFrame = () => {
@@ -787,14 +788,10 @@ export function serveLiveSsePlan(opts: {
         const items = batch.rawJsonItems;
         if (!items.length) return final ? write(upToDateFrame()) : true;
         cursorOffset = batch.nextOffset;
-        for (let i = 0; i < items.length; i += 256) {
-          if (connection.aborted) return false;
-          const group = items.length <= 256 ? items : items.slice(i, i + 256);
-          const data = `data: ${group.join("\n\ndata: ")}\n\n`;
-          // Keep distinct SSE events, but send the final rows and their marker in one write.
-          if (!batch.hasMore && i + 256 >= items.length) return write(data + upToDateFrame());
-          if (!(await write(data))) return false;
-        }
+        const data = `data: ${items.join("\n\ndata: ")}\n\n`;
+        // Keep separate SSE events and send the final marker with the last page.
+        if (!batch.hasMore) return write(data + upToDateFrame());
+        if (!(await write(data))) return false;
         if (connection.aborted) return false;
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
