@@ -286,3 +286,24 @@ it("keeps concurrent initial pages separate by handle and limit", () => {
     store.close();
   }
 });
+
+it("keeps larger shared incremental pages independent across clients and writes", () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  try {
+    initStore(store);
+    const rows = Array.from({ length: 128 }, (_, i) =>
+      change(1n, i, String(i), "insert", { id: String(i), v: "é".repeat(128) })
+    );
+    store.appendBatch(HANDLE, rows, [], "1_127");
+    const read = () => store.readChunkRaw(HANDLE, "0_0", 256);
+    const expected = rows.map(row => JSON.stringify(row.message));
+    read().rawJsonItems.pop();
+    read().rawJsonItems.reverse();
+    assert.deepEqual(read().rawJsonItems, expected);
+    const next = change(2n, 0, "1", "update", { v: "after" });
+    store.appendBatch(HANDLE, [next], [], "2_0");
+    assert.deepEqual(read().rawJsonItems, [...expected, JSON.stringify(next.message)]);
+  } finally {
+    store.close();
+  }
+});
