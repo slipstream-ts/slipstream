@@ -191,6 +191,13 @@ export class ShapeStream {
     };
   }
 
+  onClose(listener: () => void): () => void {
+    const { signal } = this.engine.lifecycleAbort;
+    if (signal.aborted) listener();
+    else signal.addEventListener("abort", listener, { once: true });
+    return () => signal.removeEventListener("abort", listener);
+  }
+
   onReset(listener: () => void): () => void {
     this.resetListeners.add(listener);
     return () => {
@@ -476,9 +483,17 @@ export class ShapeStream {
   }
 
   private async emit(messages: ShapeLogMessage[]): Promise<void> {
+    // The cursor has already advanced. Deliver the batch to every observer
+    // before reporting the first failure through the existing error handler.
+    let failure: { error: unknown } | undefined;
     for (const sub of Array.from(this.subscribers)) {
-      await sub(messages);
+      try {
+        await sub(messages);
+      } catch (error) {
+        failure ??= { error };
+      }
     }
+    if (failure) throw failure.error;
   }
 }
 
@@ -511,10 +526,17 @@ export class Shape<T extends RowData = RowData> {
   private unsubscribeStream: (() => void) | null = null;
   private unsubscribeError: (() => void) | null = null;
   private readonly unsubscribeReset: () => void;
+  private readonly unsubscribeClose: () => void;
+  private closed = false;
   private ready: ReturnType<typeof createReadyPromise<T>> | undefined = createReadyPromise<T>();
 
   constructor(stream: ShapeStream) {
     this.stream = stream;
+    this.unsubscribeClose = this.stream.onClose(() => {
+      this.closed = true;
+      this.ready?.reject(new Error("Shape stream closed before initial sync completed"));
+      this.notifyStateListeners();
+    });
     this.unsubscribeReset = this.stream.onReset(() => {
       this.data.clear();
       this.rowTags.clear();
@@ -624,7 +646,7 @@ export class Shape<T extends RowData = RowData> {
   }
 
   get isLoading(): boolean {
-    return !this.stream.isUpToDate && this.stream.error === null;
+    return !this.closed && !this.stream.isUpToDate && this.stream.error === null;
   }
 
   get lastSyncedAt(): number | undefined {
@@ -660,6 +682,8 @@ export class Shape<T extends RowData = RowData> {
 
   unsubscribe(): void {
     this.ready?.reject(new Error("Shape unsubscribed before initial sync completed"));
+    this.closed = true;
+    this.unsubscribeClose();
     this.unsubscribeReset();
     this.unsubscribeError?.();
     this.unsubscribeError = null;

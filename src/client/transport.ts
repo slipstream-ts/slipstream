@@ -880,6 +880,11 @@ export async function consumeSseStreamAtomic(
       outcome: "closed",
       hadUnflushedMessages: pendingMessages.length > 0,
     };
+  } catch (err) {
+    // A parse or delivery failure can leave a live response open during retry.
+    // Don't let a pending cancel operation delay reporting the original error.
+    void reader.cancel().catch(() => {});
+    throw err;
   } finally {
     try {
       reader.releaseLock();
@@ -1078,6 +1083,7 @@ export class ElectricSyncEngine {
   private resumeGateResolve: (() => void) | null = null;
   private loopRunning = false;
   private readonly disposeVisibility: () => void;
+  private readonly onExternalAbort = () => this.close();
 
   constructor(cfg: ElectricSyncEngineConfig) {
     this.cfg = cfg;
@@ -1091,11 +1097,10 @@ export class ElectricSyncEngine {
       if (cfg.signal.aborted) {
         this.closed = true;
         this.lifecycleAbort.abort(cfg.signal.reason);
-      } else {
-        cfg.signal.addEventListener("abort", () => this.close(), {
-          once: true,
-        });
+        this.disposeVisibility = () => {};
+        return;
       }
+      cfg.signal.addEventListener("abort", this.onExternalAbort, { once: true });
     }
 
     this.disposeVisibility = attachVisibilityPauseController({
@@ -1174,6 +1179,7 @@ export class ElectricSyncEngine {
     this.closed = true;
     this.paused = false;
     this.visibilityPaused = false;
+    this.cfg.signal?.removeEventListener("abort", this.onExternalAbort);
     this.disposeVisibility();
     this.activeWatchdog?.abort();
     this.lifecycleAbort.abort();
