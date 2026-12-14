@@ -6,26 +6,31 @@ permissions:
   contents: read
 jobs:
   recover:
+    strategy:
+      fail-fast: false
+      matrix:
+        memory: [512, 256]
     runs-on: jog-max
     timeout-minutes: 12
     env:
       COMPOSE_FILE: bench/docker-compose.parity.yml:bench/docker-compose.capacity.yml
-      COMPOSE_PROJECT_NAME: bulk-${{ github.run_id }}
-      CAPACITY_MIB: "512"
-      HEAP_MIB: "256"
+      COMPOSE_PROJECT_NAME: bulk-${{ github.run_id }}-${{ matrix.memory }}
+      CAPACITY_MIB: ${{ matrix.memory }}
+      HEAP_MIB: ${{ matrix.memory == 512 && '256' || '160' }}
     steps:
       - uses: actions/checkout@v6
       - name: Start disposable database and build server
         run: |
           docker compose up --wait -d postgres
           docker compose build electric-ts
-      - name: Run the million row check on 1 CPU and 512 MiB
+      - name: Run the million row check on 1 CPU and ${{ matrix.memory }} MiB
         run: |
           docker compose run --no-deps -T --name bulk-check electric-ts node --liftoff-only bulk-health.mjs
       - name: Verify enforced limits and exit
         if: always()
         run: |
           docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.NanoCpus}} {{.State.OOMKilled}} {{.RestartCount}} {{.State.ExitCode}}' bulk-check | tee state.txt
-          grep -Fx '536870912 536870912 1000000000 false 0 0' state.txt
+          bytes=$((CAPACITY_MIB * 1024 * 1024))
+          grep -Fx "$bytes $bytes 1000000000 false 0 0" state.txt
       - if: always()
         run: docker compose down -v
