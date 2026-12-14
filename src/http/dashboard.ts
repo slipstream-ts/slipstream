@@ -18,6 +18,7 @@ import type http from "node:http";
 import type http2 from "node:http2";
 import net from "node:net";
 import { monitorEventLoopDelay, performance, type IntervalHistogram } from "node:perf_hooks";
+import type { DashboardSample, DashboardShapeRow, DashboardStats } from "../dashboard/types.ts";
 import type { LiveQueryManager } from "../live/live-query-manager.ts";
 import { formatLsn } from "../offset.ts";
 import {
@@ -30,6 +31,7 @@ import { DASHBOARD_CSS, DASHBOARD_JS } from "./dashboard-assets.generated.ts";
 import { renderDashboardHtml } from "./dashboard-page.ts";
 import { getLiveClientCounts } from "./sync-protocol.ts";
 
+export type { DashboardSample, DashboardShapeRow, DashboardStats } from "../dashboard/types.ts";
 export type DashboardNodeRequest = http.IncomingMessage | http2.Http2ServerRequest;
 export type DashboardNodeResponse = http.ServerResponse | http2.Http2ServerResponse;
 
@@ -70,67 +72,6 @@ export interface ElectricDashboard {
   /** Snapshot used by `/dashboard/api/stats` (exposed for tests and embedding). */
   collectStats(): DashboardStats;
   close(): void;
-}
-
-export interface DashboardSample {
-  t: number;
-  lsnBytesPerSec: number;
-  rssBytes: number;
-  heapUsedBytes: number;
-  eventLoopP99Ms: number;
-  liveClients: number;
-}
-
-export interface DashboardShapeRow {
-  handle: string;
-  kind: "shape" | "query";
-  executionMode: "stateless" | "dbsp" | null;
-  table: string;
-  sql: string | null;
-  where: string | null;
-  columns: string[] | null;
-  status: "active" | "hibernated" | "invalidated" | "unloaded";
-  /** Materialized rows; may lag behind the log (see `countsAsOfMs`). Null until first counted. */
-  rowCount: number | null;
-  logEntries: number | null;
-  chunkCount: number | null;
-  /** When `rowCount`/`chunkCount` were last counted. Counting is throttled to protect the event loop. */
-  countsAsOfMs: number | null;
-  latestOffset: string;
-  createdAtMs: number;
-}
-
-export interface DashboardStats {
-  now: number;
-  replication: {
-    enabled: boolean;
-    connected: boolean;
-    slotName: string | null;
-    publicationName: string | null;
-    lastAppliedLsn: string;
-    lsnBytesPerSec: number;
-  };
-  runtime: {
-    runtime: string;
-    pid: number;
-    uptimeSec: number;
-    rssBytes: number;
-    heapUsedBytes: number;
-    heapTotalBytes: number;
-    externalBytes: number;
-    cpuPercent: number;
-    eventLoop: { meanMs: number; p99Ms: number; maxMs: number };
-    openConnections: number | null;
-    liveClients: { longPoll: number; sse: number };
-  };
-  storage: {
-    kind: "sqlite" | "memory" | "custom";
-    path: string | null;
-    fileBytes: number | null;
-    walBytes: number | null;
-  };
-  shapes: { total: number; truncated: boolean; rows: DashboardShapeRow[] };
-  history: DashboardSample[];
 }
 
 const HISTORY_SIZE = 150;
@@ -666,14 +607,6 @@ function safeLastAppliedLsn(store: ShapeLogStore): bigint {
     return store.getLastAppliedLsn();
   } catch {
     return 0n;
-  }
-}
-
-function safe<T>(fn: () => T, fallback: T): T {
-  try {
-    return fn();
-  } catch {
-    return fallback;
   }
 }
 
