@@ -226,33 +226,62 @@ it("updates a survivor in place without rewriting equal-offset peers or the tail
   }
 });
 
-it("keeps repeated incremental reads independent across mutation, rollback and compaction", () => {
-  const store = new SqliteShapeLogStore(":memory:");
-  try {
-    initStore(store);
-    const read = (limit = 8) => store.readChunkRaw(HANDLE, "0_0", limit);
-    store.appendBatch(HANDLE, [change(1n, 0, "1", "insert", { id: "1", v: "a" })], [], "1_0");
-    const original = read();
-    const expected = structuredClone(original);
-    original.rawJsonItems.length = 0;
-    read().rawJsonItems.push("mutated");
-    assert.deepEqual(read(), expected);
-    const update = change(2n, 0, "1", "update", { v: "b" });
-    assert.throws(() => store.transaction(() => {
+for (const offset of ["-1", "0_0"]) {
+  it(`keeps reads from ${offset} independent across mutation, rollback and compaction`, () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    try {
+      initStore(store);
+      const read = (limit = 8) => store.readChunkRaw(HANDLE, offset, limit);
+      store.appendBatch(HANDLE, [change(1n, 0, "1", "insert", { id: "1", v: "a" })], [], "1_0");
+      const original = read();
+      const expected = structuredClone(original);
+      original.rawJsonItems.length = 0;
+      read().rawJsonItems.push("mutated");
+      assert.deepEqual(read(), expected);
+      const update = change(2n, 0, "1", "update", { v: "b" });
+      assert.throws(() => store.transaction(() => {
+        store.appendBatch(HANDLE, [update], [], "2_0");
+        assert.equal(read().rawJsonItems.length, 2);
+        throw new Error("undo");
+      }), /undo/);
+      assert.deepEqual(read(), expected);
       store.appendBatch(HANDLE, [update], [], "2_0");
       assert.equal(read().rawJsonItems.length, 2);
-      throw new Error("undo");
-    }), /undo/);
-    assert.deepEqual(read(), expected);
-    store.appendBatch(HANDLE, [update], [], "2_0");
-    assert.equal(read().rawJsonItems.length, 2);
-    assert.equal(read(1).hasMore, true);
-    assert.equal(read().rawJsonItems.length, 2);
-    store.compact(HANDLE, { keepTailCount: 0 });
-    assert.equal(read().rawJsonItems.length, 1);
-    store.deleteShape(HANDLE);
-    initStore(store);
-    assert.deepEqual(read().rawJsonItems, []);
+      assert.equal(read(1).hasMore, true);
+      assert.equal(read().rawJsonItems.length, 2);
+      store.compact(HANDLE, { keepTailCount: 0 });
+      assert.equal(read().rawJsonItems.length, 1);
+      store.deleteShape(HANDLE);
+      initStore(store);
+      assert.deepEqual(read().rawJsonItems, []);
+    } finally {
+      store.close();
+    }
+  });
+}
+
+it("keeps concurrent initial pages separate by handle and limit", () => {
+  const store = new SqliteShapeLogStore();
+  try {
+    for (const handle of ["first", "second"]) {
+      store.initShape({
+        handle, shapeKey: handle, definition: { schema: "public", table: "items", replica: "default" },
+        schema: {}, snapshotLsn: 10n, latestOffset: "0_0", minValidOffset: "-1", createdAtMs: 1,
+      });
+      store.appendBatch(handle, [1, 2].map(i =>
+        change(1n, i, String(i), "insert", { id: String(i), v: handle })
+      ), [], "1_2");
+    }
+    for (const handle of ["first", "second", "first"]) {
+      for (const limit of [1, 1, 2, 2]) {
+        const page = store.readChunkRaw(handle, "-1", limit);
+        assert.equal(page.rawJsonItems.length, limit);
+        assert.equal(page.hasMore, limit === 1);
+        for (const raw of page.rawJsonItems) assert.equal(JSON.parse(raw).value.v, handle);
+        page.rawJsonItems[0] = "mutated";
+        page.hasMore = !page.hasMore;
+      }
+    }
   } finally {
     store.close();
   }

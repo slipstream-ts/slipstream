@@ -347,6 +347,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     limit: number;
     result: ReadRawChunkResult;
   };
+  // Concurrent initial reads often share a large page. Keep only a weak
+  // reference, so it can be reclaimed even when there are no further writes.
+  private lastSnapshot?: WeakRef<{
+    handle: string;
+    limit: number;
+    result: ReadRawChunkResult;
+  }>;
   private cachedLastAppliedLsn: bigint | null = null;
   private writeTxDepth = 0;
   private lazyBatchDepth = 0;
@@ -744,6 +751,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private withWriteTx<T>(fn: () => T): T {
     // This covers append, compaction, handle replacement and nested writes.
     this.lastRead = undefined;
+    this.lastSnapshot = undefined;
     if (this.lazyBatchDepth > 0 && !this.lazyBatchBegun && this.writeTxDepth === 0) {
       this.stmts.beginImmediate.run();
       this.lazyBatchBegun = true;
@@ -1266,6 +1274,10 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       : 0;
 
     if (afterOffset === "-1") {
+      const page = this.lastSnapshot?.deref();
+      if (page && page.handle === handle && page.limit === limit) {
+        return { ...page.result, rawJsonItems: page.result.rawJsonItems.slice() };
+      }
       const rawJsonItems: string[] = [];
       const seenInserted = new Set<string>();
       let lastReadOffset: ShapeLogOffset | null = null;
@@ -1339,12 +1351,20 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           ? ceilingCheckpoint
           : (meta.snapshotEndOffset ?? meta.latestOffset));
 
-      return {
-        rawJsonItems,
-        hasMore,
-        nextOffset,
-        hitChunkBoundary,
-      };
+      const result = { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
+      if (rawJsonItems.length && !this.db.isTransaction) {
+        // WeakRef keeps its target alive through this JS job. Reuse that
+        // slot on misses so a synchronous scan cannot pin many large pages.
+        const saved = { ...result, rawJsonItems: rawJsonItems.slice() };
+        if (page) {
+          page.handle = handle;
+          page.limit = limit;
+          page.result = saved;
+        } else {
+          this.lastSnapshot = new WeakRef({ handle, limit, result: saved });
+        }
+      }
+      return result;
     }
 
     const parsed = parseConcreteOffset(afterOffset);
