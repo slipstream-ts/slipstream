@@ -447,6 +447,53 @@ export class PgNumeric {
     return overflowsNumeric(quotient, rscale) ? null : new PgNumeric(0, quotient, rscale);
   }
 
+  /**
+   * Rounds to `scale` digits after the decimal point, half away from zero (Postgres'
+   * `round(numeric, int)` and the rounding of a cast to `numeric(p, s)`). A negative scale
+   * rounds to the left of the point; the result then has scale 0. A larger scale pads zeros.
+   */
+  round(scale: number): PgNumeric {
+    if (this.special !== 0) return this;
+    return this.rescale(scale, divRoundHalfAway);
+  }
+
+  /** Like `round` but drops the extra digits (Postgres' `trunc(numeric, int)`). */
+  trunc(scale: number): PgNumeric {
+    if (this.special !== 0) return this;
+    return this.rescale(scale, (n, d) => n / d);
+  }
+
+  /** The nearest integer at or below the value (scale 0). */
+  floor(): PgNumeric {
+    if (this.special !== 0) return this;
+    return this.rescale(0, (n, d) => {
+      const q = n / d;
+      return n % d < 0n ? q - 1n : q;
+    });
+  }
+
+  /** The nearest integer at or above the value (scale 0). */
+  ceil(): PgNumeric {
+    if (this.special !== 0) return this;
+    return this.rescale(0, (n, d) => {
+      const q = n / d;
+      return n % d > 0n ? q + 1n : q;
+    });
+  }
+
+  private rescale(scale: number, divide: (n: bigint, d: bigint) => bigint): PgNumeric {
+    const target = Math.min(scale, NUMERIC_MAX_SCALE);
+    if (target >= this.scale) {
+      if (target === this.scale) return this;
+      return new PgNumeric(0, this.coef * pow10(target - this.scale), target);
+    }
+    // More digits to drop than the value has: the result is zero (or one unit, when rounding).
+    const drop = this.scale - target;
+    const quotient = divide(this.coef, pow10(drop));
+    if (target >= 0) return new PgNumeric(0, quotient, target);
+    return new PgNumeric(0, quotient * pow10(-target), 0);
+  }
+
   /** Remainder of truncating division (`%`). Null for modulo by zero. */
   mod(other: PgNumeric): PgNumeric | null {
     if (this.special === NAN || other.special === NAN) return PgNumeric.NaN;

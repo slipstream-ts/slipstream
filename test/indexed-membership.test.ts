@@ -160,7 +160,7 @@ it("leaves negation, correlation, non-key projections and other operators on the
 });
 
 for (const version of ["indexed", "legacy", "unsigned"]) {
-  it(`restores ${version} membership without a snapshot or handle change`, async (t) => {
+  it(`restores ${version} membership and only resnapshots unsigned state`, async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "indexed-membership-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const file = join(dir, "state.db");
@@ -178,7 +178,7 @@ for (const version of ["indexed", "legacy", "unsigned"]) {
       const ivm = manager.getIvmStore();
       const state = ivm.getQueryState(handle)!;
       if (version !== "indexed") {
-        assert.equal(state.planSignature, "v5:R1;J2:left");
+        assert.equal(state.planSignature, "v6:R1;J2:left");
         const queryKey = computeShapeKey(def);
         store.getSharedSqliteHandle().db.prepare(
           "UPDATE shapes SET definition_json = ?, shape_key = ? WHERE handle = ?"
@@ -192,13 +192,13 @@ for (const version of ["indexed", "legacy", "unsigned"]) {
     const reopened = new SqliteShapeLogStore(file);
     const next = new LiveQueryManager({
       store: reopened,
-      snapshotProvider: { async queryTableSnapshot() { throw new Error("unexpected snapshot"); } },
+      snapshotProvider: version === "unsigned" ? provider : { async queryTableSnapshot() { throw new Error("unexpected snapshot"); } },
     });
     try {
       await next.ensureRehydrated();
       assert.equal((await next.getOrCreateShape(def)).instance.handle, handle);
       assert.equal(next.getIvmStore().getQueryState(handle)?.planSignature?.split("__sjoin__")[0],
-        version === "indexed" ? "v5:D1;SJ2:inner:" : "v5:R1;J2:left");
+        version !== "legacy" ? "v6:D1;SJ2:inner:" : "v6:R1;J2:left");
       assert.equal(reopened.getAllRowStates(handle).size, 2);
       next.applyTransaction({
         xid: 12, lsn: 12n, commitTimestampUs: 12n,

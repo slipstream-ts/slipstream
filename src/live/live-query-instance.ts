@@ -25,7 +25,7 @@ import {
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
-import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
+import { MessageParser } from "../pg/oids.ts";
 import { formatPgSnapshotWire, isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
   CompactionOptions,
@@ -73,6 +73,13 @@ import {
 } from "./sql-compiler.ts";
 import { canonicalValueKey, shallowEqualRows } from "./sql-evaluator.ts";
 import {
+  coerceLiveValue,
+  PgNumeric,
+  SqlFloat,
+  SqlInterval,
+  SqlTimestamp,
+} from "./sql-values.ts";
+import {
   SqliteIvmStateStore,
   type PersistedLiveQueryIvmMeta,
   type PersistedTableFenceMeta,
@@ -96,6 +103,7 @@ import {
 // They need no SQL evaluator or retained SELECT tree after plan selection.
 type LinearPlan = StatelessLinearPlan | {
   readonly shape: ShapeWireConfig;
+  readonly planSignature?: undefined;
   readonly tableKey: string;
   readonly columns: readonly CompiledColumnMeta[];
 };
@@ -205,6 +213,16 @@ export function rowMayContainToastedValues(coercedRow: RowData): boolean {
     if (t === "string") {
       if ((val as string).length >= 96) return true;
       continue;
+    }
+    // float4/float8, date/timestamp and interval values have a fixed width in Postgres: they
+    // are never TOASTed, whatever class holds them here.
+    if (val instanceof SqlFloat || val instanceof SqlTimestamp || val instanceof SqlInterval) {
+      continue;
+    }
+    // numeric is a varlena: only a short one is certain to arrive in every change.
+    if (val instanceof PgNumeric) {
+      if (val.exactDouble() !== undefined || val.toString().length < 96) continue;
+      return true;
     }
     return true;
   }
@@ -1656,6 +1674,9 @@ export class LiveQueryInstance {
     if (persisted.executionMode === "stateless") {
       const linearPlan = this.compileLinearPlan(catalog);
       if (!linearPlan) return false;
+      // Rows stored under another version of the row keys cannot be matched by the keys this
+      // build computes (a later DELETE would miss them): reconcile against a snapshot instead.
+      if (persisted.planSignature !== linearPlan.planSignature) return false;
       this.executionMode = "stateless";
       this.statelessPlan = linearPlan;
       this.circuit = null;
@@ -1678,14 +1699,9 @@ export class LiveQueryInstance {
           pushdowns: this.pushdownByTable,
         },
       });
-      const planCompatible =
-        persisted.planSignature !== undefined
-          ? persisted.planSignature ===
-            this.persistedPlanSignature(compiledCircuit.planSignature)
-          : !compiledCircuit.usesAlgebraicExtrema &&
-            !compiledCircuit.usesTopK &&
-            this.persistedPlanSignature(compiledCircuit.planSignature) ===
-              compiledCircuit.planSignature;
+      // Unsigned operator state predates typed keys and must be reconciled.
+      const planCompatible = persisted.planSignature ===
+        this.persistedPlanSignature(compiledCircuit.planSignature);
       if (!planCompatible) {
         this.circuit = null;
         return false;
@@ -1697,9 +1713,6 @@ export class LiveQueryInstance {
           this.circuit.getKeyedRowMap(),
           true
         );
-      }
-      if (persisted.planSignature === undefined) {
-        this.persistQueryMetaToIvmStore(persisted.lastAppliedLsn);
       }
     }
 
@@ -2681,7 +2694,9 @@ export class LiveQueryInstance {
       fences,
       ...(this.circuit
         ? { planSignature: this.persistedPlanSignature(this.circuit.planSignature) }
-        : {}),
+        : this.statelessPlan
+          ? { planSignature: this.statelessPlan.planSignature }
+          : {}),
     });
   }
 
@@ -3167,11 +3182,15 @@ export class LiveQueryInstance {
   }
 }
 
+/**
+ * A base table row as the evaluator's typed values: exact numerics, real floats, dates and
+ * intervals, so that every expression over them computes what Postgres computes.
+ */
 export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
   const out: RowData = {};
   for (const col of relation.columns) {
     const val = raw[col.name];
-    out[col.name] = coerceTypedValue(val, col.typeName, col.dimensions ?? 0);
+    out[col.name] = coerceLiveValue(val, col.typeName, col.dimensions ?? 0);
   }
   return out;
 }

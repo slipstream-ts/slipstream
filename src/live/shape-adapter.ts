@@ -20,6 +20,7 @@ import {
 } from "../engine/key.ts";
 import type { WaitResult } from "../engine/waiters.ts";
 import type { ShapeLogOffset } from "../offset.ts";
+import { sqlValueToText } from "./sql-values.ts";
 import { JSON_NULL } from "../pg/oids.ts";
 import { buildOrderedParamList } from "../pg/wire.ts";
 import type {
@@ -239,7 +240,7 @@ export function formatElectricWireValue(
     return `{${items.join(",")}}`;
   }
   if (typeof val === "object") {
-    return JSON.stringify(val);
+    return sqlValueToText(val);
   }
   return String(val);
 }

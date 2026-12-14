@@ -1528,6 +1528,18 @@ function mapQueryErrorToResponse(
   if (/does not exist/i.test(message)) {
     return jsonResponse({ message }, 400, sendCacheHeaders);
   }
+  // Postgres refused the query's own data (SQLSTATE class 22: out of range, division by zero,
+  // invalid input for a type) while filtering rows for it. That is the query's mistake.
+  // The error can cross the snapshot worker boundary as a plain Error, so the SQLSTATE is
+  // also read from the `Postgres query error (XXXXX): ...` message.
+  const codeField = (err as { code?: unknown } | null)?.code;
+  const sqlState =
+    typeof codeField === "string" && /^[0-9A-Z]{5}$/.test(codeField)
+      ? codeField
+      : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(message)?.[1];
+  if (sqlState !== undefined && sqlState.startsWith("22")) {
+    return jsonResponse({ message }, 400, sendCacheHeaders);
+  }
   return jsonResponse({ message }, 500, sendCacheHeaders);
 }
 

@@ -1,0 +1,977 @@
+/**
+ * Live SQL (`/v1/query`) answers are the values Postgres answers (issue #108).
+ *
+ * Two parts:
+ *  - unit checks of the typed value module against answers taken from Postgres 16;
+ *  - a comparison with a real Postgres: every case is answered by the live query and by
+ *    Postgres itself, first from the initial rows and again after changes that arrive
+ *    through replication. A case the engine cannot compute the way Postgres does must be
+ *    refused with a 400, never answered differently.
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import {
+  LiveQueryManager,
+  PostgresWireClient,
+  SqliteShapeLogStore,
+  startElectricServer,
+  type RelationInfo,
+  type RowData,
+  type RunningElectricServer,
+  type SnapshotProvider,
+} from "../src/index.ts";
+import { rowMayContainToastedValues } from "../src/live/live-query-instance.ts";
+import { hashLiveRowKeyShort, STATELESS_PLAN_SIGNATURE } from "../src/live/predicate-pushdown.ts";
+import * as V from "../src/live/sql-values.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
+
+// ---------------------------------------------------------------------------
+// Typed values, without a database
+// ---------------------------------------------------------------------------
+
+const N = (s: string) => V.PgNumeric.parse(s)!;
+const D = (s: string) => V.castSqlScalar(s, "date");
+const TS = (s: string) => V.castSqlScalar(s, "timestamp");
+const TZ = (s: string) => V.castSqlScalar(s, "timestamptz");
+const IV = (s: string) => V.castSqlScalar(s, "interval");
+const F4 = (s: string) => V.castSqlScalar(s, "float4");
+
+/** `<text>:<type>` of a value, or `ERR <message>`. */
+function show(f: () => unknown): string {
+  try {
+    const v = f();
+    return v === null ? "NULL" : `${V.sqlValueToText(v, true)}:${V.sqlTypeNameOf(v)}`;
+  } catch (err) {
+    return `ERR ${(err as Error).message}`;
+  }
+}
+
+describe("live SQL typed values (answers from Postgres 16)", () => {
+  const cases: Array<[string, () => unknown, string]> = [
+    // Arithmetic keeps the type Postgres gives the result.
+    ["5.0 / 2", () => V.sqlArith("/", N("5.0"), 2), "2.5000000000000000:numeric"],
+    ["7 / 2", () => V.sqlArith("/", 7, 2), "3:integer"],
+    ["-7 / 2", () => V.sqlArith("/", -7, 2), "-3:integer"],
+    ["-7 % 3", () => V.sqlArith("%", -7, 3), "-1:integer"],
+    ["2 ^ 10", () => V.sqlArith("^", 2, 10), "1024:double precision"],
+    ["2147483647 + 1", () => V.sqlArith("+", 2147483647, 1), "ERR integer out of range"],
+    ["int8 * 2", () => V.sqlArith("*", 4611686018427387904n, 2), "ERR bigint out of range"],
+    ["7::numeric / 3", () => V.sqlArith("/", N("7"), 3), "2.3333333333333333:numeric"],
+    ["0.1 + 0.2", () => V.sqlArith("+", N("0.1"), N("0.2")), "0.3:numeric"],
+    ["10::real / 3", () => V.sqlArith("/", F4("10"), 3), "3.3333333333333335:double precision"],
+    ["0.1::real + 0.2::real", () => V.sqlArith("+", F4("0.1"), F4("0.2")), "0.3:real"],
+    ["mod(7.5, 2)", () => V.sqlArith("%", N("7.5"), 2), "1.5:numeric"],
+    ["1::float8 / NaN", () => V.sqlArith("/", new V.SqlFloat(1), new V.SqlFloat(NaN)), "NaN:double precision"],
+    ["NaN / 0::float8", () => V.sqlArith("/", new V.SqlFloat(NaN), new V.SqlFloat(0)), "NaN:double precision"],
+    ["1::float8 / 0", () => V.sqlArith("/", new V.SqlFloat(1), new V.SqlFloat(0)), "ERR division by zero"],
+    ["1e308::float8 * 10", () => V.sqlArith("*", new V.SqlFloat(1e308), new V.SqlFloat(10)), "ERR value out of range: overflow"],
+    ["Infinity - Infinity", () => V.sqlArith("-", new V.SqlFloat(Infinity), new V.SqlFloat(Infinity)), "NaN:double precision"],
+    // Casts round the way Postgres does.
+    ["0.1::real::float8", () => V.castSqlScalar(F4("0.1"), "float8"), "0.10000000149011612:double precision"],
+    ["0.1::real::numeric", () => V.castSqlScalar(F4("0.1"), "numeric"), "0.1:numeric"],
+    ["16777217::real", () => V.castSqlScalar(16777217, "float4"), "1.6777216e+07:real"],
+    ["1.5::int", () => V.castSqlScalar(N("1.5"), "int4"), "2:integer"],
+    ["2.5::int", () => V.castSqlScalar(N("2.5"), "int4"), "3:integer"],
+    ["-2.5::int", () => V.castSqlScalar(N("-2.5"), "int4"), "-3:integer"],
+    ["2.5::float8::int8", () => V.castSqlScalar(new V.SqlFloat(2.5), "int8"), "2:bigint"],
+    ["12.7::numeric(10,0)", () => V.castSqlScalar(N("12.7"), "numeric", [10, 0]), "13:numeric"],
+    ["123.456::numeric(5,2)", () => V.castSqlScalar(N("123.456"), "numeric", [5, 2]), "123.46:numeric"],
+    ["1.005::numeric(10,2)", () => V.castSqlScalar(N("1.005"), "numeric", [10, 2]), "1.01:numeric"],
+    ["1e-400::numeric::float8", () => V.castSqlScalar(N("1e-400"), "float8"), `ERR "0.${"0".repeat(75)}..." is out of range for type double precision`],
+    ["1e-320::numeric::float8", () => V.castSqlScalar(N("1e-320"), "float8"), "1e-320:double precision"],
+    ["0.012::numeric(2,3)", () => V.castSqlScalar(N("0.012"), "numeric", [2, 3]), "0.012:numeric"],
+    [
+      "0.0995::numeric(2,3)",
+      () => V.castSqlScalar(N("0.0995"), "numeric", [2, 3]),
+      "ERR numeric field overflow: a field with precision 2, scale 3 must round to an absolute value less than 10^-1",
+    ],
+    ["true::text", () => V.castSqlScalar(true, "text"), "true:text"],
+    ["'abc'::varchar(2)", () => V.castSqlScalar("abc", "varchar", [2]), "ab:text"],
+    // Rounding functions.
+    ["round(2.567, 1)", () => V.sqlRoundTo("round", N("2.567"), 1), "2.6:numeric"],
+    ["round(1234.5678, -2)", () => V.sqlRoundTo("round", N("1234.5678"), -2), "1200:numeric"],
+    ["trunc(-2.567, 2)", () => V.sqlRoundTo("trunc", N("-2.567"), 2), "-2.56:numeric"],
+    ["round(-2.5)", () => V.sqlRoundingFunction("round", N("-2.5")), "-3:numeric"],
+    ["round(2.5::float8)", () => V.sqlRoundingFunction("round", new V.SqlFloat(2.5)), "2:double precision"],
+    ["ceil(-2.5)", () => V.sqlRoundingFunction("ceil", N("-2.5")), "-2:numeric"],
+    ["floor(-2.5)", () => V.sqlRoundingFunction("floor", N("-2.5")), "-3:numeric"],
+    ["abs(-2.50)", () => V.sqlAbs(N("-2.50")), "2.50:numeric"],
+    ["sqrt(-1)", () => V.sqlFloatFunction("sqrt", -1), "ERR cannot take square root of a negative number"],
+    // Dates, timestamps and intervals.
+    ["date + 1", () => V.sqlArith("+", D("2024-01-31"), 1), "2024-02-01:date"],
+    ["date - date", () => V.sqlArith("-", D("2024-03-01"), D("2024-01-01")), "60:integer"],
+    ["date + 1 month", () => V.sqlArith("+", D("2024-01-31"), IV("1 month")), "2024-02-29 00:00:00:timestamp without time zone"],
+    ["timestamp - 1 month", () => V.sqlArith("-", TS("2024-03-31 10:00"), IV("1 month")), "2024-02-29 10:00:00:timestamp without time zone"],
+    ["date - timestamp", () => V.sqlArith("-", D("2024-01-02"), TS("2024-01-01 12:00")), "PT12H:interval"],
+    ["timestamp - date", () => V.sqlArith("-", TS("2024-01-01"), D("2023-01-01")), "P365D:interval"],
+    ["timestamptz - timestamptz", () => V.sqlArith("-", TZ("2024-01-01 01:00:00+00"), TZ("2024-01-01 00:00:00.5+00")), "PT59M59.5S:interval"],
+    ["timestamptz with an offset", () => TZ("2024-03-10 14:30:00.5+02"), "2024-03-10 12:30:00.5+00:timestamp with time zone"],
+    ["timestamp::date", () => V.castSqlScalar(TS("2024-03-10 14:30:00"), "date"), "2024-03-10:date"],
+    ["a BC timestamptz", () => TZ("0044-03-15 10:00:00+00 BC"), "0044-03-15 10:00:00+00 BC:timestamp with time zone"],
+    ["interval * 1.5", () => V.sqlArith("*", IV("1 day"), N("1.5")), "P1DT12H:interval"],
+    ["interval / 2", () => V.sqlArith("/", IV("1 month"), 2), "P15D:interval"],
+    ["interval + interval", () => V.sqlArith("+", IV("1 day"), IV("36 hours")), "P1DT36H:interval"],
+    ["extract(second)", () => V.sqlExtract("second", TS("2024-03-10 14:30:30.5"), false), "30.500000:numeric"],
+    ["extract(epoch from date)", () => V.sqlExtract("epoch", D("2024-01-01"), false), "1704067200:numeric"],
+    ["extract(epoch from timestamptz)", () => V.sqlExtract("epoch", TZ("1999-12-31 23:59:59.999999+00"), false), "946684799.999999:numeric"],
+    ["extract(week)", () => V.sqlExtract("week", D("2024-01-01"), false), "1:numeric"],
+    ["extract(isoyear)", () => V.sqlExtract("isoyear", D("2021-01-01"), false), "2020:numeric"],
+    ["extract(isodow)", () => V.sqlExtract("isodow", D("2024-03-10"), false), "7:numeric"],
+    ["extract(doy)", () => V.sqlExtract("doy", D("2024-03-01"), false), "61:numeric"],
+    ["extract(century)", () => V.sqlExtract("century", D("2000-12-31"), false), "20:numeric"],
+    ["extract(epoch from interval)", () => V.sqlExtract("epoch", IV("1 day 1.5 s"), false), "86401.500000:numeric"],
+    ["extract(hour from interval)", () => V.sqlExtract("hour", IV("25 hours"), false), "25:numeric"],
+    ["date_part('hour')", () => V.sqlExtract("hour", TS("2024-03-10 14:30:30.5"), true), "14:double precision"],
+    ["date_trunc('week')", () => V.sqlDateTrunc("week", TS("2024-01-03 10:00")), "2024-01-01 00:00:00:timestamp without time zone"],
+    ["date_trunc('quarter')", () => V.sqlDateTrunc("quarter", TS("2024-05-03")), "2024-04-01 00:00:00:timestamp without time zone"],
+    ["date_trunc('month', date)", () => V.sqlDateTrunc("month", D("2024-05-03")), "2024-05-01 00:00:00+00:timestamp with time zone"],
+    ["age()", () => V.sqlAge(TS("2024-03-10"), TS("2000-01-01")), "P24Y2M9D:interval"],
+  ];
+  for (const [label, f, want] of cases) {
+    it(label, () => assert.equal(show(f), want));
+  }
+
+  it("reads interval input the way Postgres does", () => {
+    const inputs: Array<[string, string]> = [
+      ["1 year 2 mons 3 days 04:05:06.5", "P1Y2M3DT4H5M6.5S"],
+      ["-1 year -2 mons +3 days -04:05:06.5", "P-1Y-2M3DT-4H-5M-6.5S"],
+      ["0", "PT0S"],
+      ["1.5 hours", "PT1H30M"],
+      ["1.5 days", "P1DT12H"],
+      ["1.5 months", "P1M15D"],
+      ["1.5 years", "P1Y6M"],
+      ["-00:00:00.5", "PT-0.5S"],
+      ["1 week", "P7D"],
+      ["25 hours", "PT25H"],
+      ["P1Y2M3DT4H5M6.5S", "P1Y2M3DT4H5M6.5S"],
+      ["3 days ago", "P-3D"],
+    ];
+    for (const [input, output] of inputs) assert.equal(show(() => IV(input)), `${output}:interval`, input);
+  });
+
+  it("sum and avg stay exact, also after a row is taken out again", () => {
+    const ints = V.newSumState();
+    for (const v of [1, 2, 3]) V.sumStateAdd(ints, "sum", v, 1);
+    assert.equal(show(() => V.sumStateSum(ints)), "6:bigint");
+    assert.equal(show(() => V.sumStateAvg(ints)), "2.0000000000000000:numeric");
+
+    const decimals = V.newSumState();
+    for (const v of ["0.1", "0.2", "2.25"]) V.sumStateAdd(decimals, "sum", N(v), 1);
+    assert.equal(show(() => V.sumStateSum(decimals)), "2.55:numeric");
+    V.sumStateAdd(decimals, "sum", N("2.25"), -1);
+    assert.equal(show(() => V.sumStateSum(decimals)), "0.3:numeric");
+
+    // avg(real) adds its inputs as double precision; sum(real) stays real.
+    const reals = V.newSumState();
+    for (const v of ["0.1", "2.5"]) V.sumStateAdd(reals, "avg", F4(v), 1);
+    assert.equal(show(() => V.sumStateAvg(reals)), "1.300000000745058:double precision");
+    assert.equal(show(() => V.sumStateSum(reals)), "2.6:real");
+
+    // A float sum keeps no rounding error behind when a large value is taken out again.
+    const floats = V.newSumState();
+    for (const v of [0.1, 2.3e19, 3]) V.sumStateAdd(floats, "sum", new V.SqlFloat(v), 1);
+    V.sumStateAdd(floats, "sum", new V.SqlFloat(2.3e19), -1);
+    assert.equal(show(() => V.sumStateSum(floats)), "3.1:double precision");
+    assert.equal(show(() => V.sumStateAvg(floats)), "1.55:double precision");
+
+    const intervals = V.newSumState();
+    for (const v of ["1 day 02:00:00", "1 mon", "-3 days"]) V.sumStateAdd(intervals, "sum", IV(v), 1);
+    assert.equal(show(() => V.sumStateSum(intervals)), "P1M-2DT2H:interval");
+    assert.equal(show(() => V.sumStateAvg(intervals)), "P10DT-15H-20M:interval");
+  });
+
+  it("equal numbers of different types share one key, as they do in GROUP BY and joins", () => {
+    const one = [N("1.0"), 1, 1n, new V.SqlFloat(1)].map((v) => V.numberKeyText(v));
+    assert.deepEqual(new Set(one).size, 1);
+    assert.notEqual(V.numberKeyText(N("1.0000000000000000001")), one[0]);
+  });
+
+  it("JSON output never loses digits", () => {
+    assert.deepEqual(
+      [N("1.50"), N("12345678901234567890.123"), new V.SqlFloat(0.1, true), 5n, 2n ** 62n, new V.SqlFloat(NaN)].map(
+        (v) => V.sqlValueToJson(v)
+      ),
+      [1.5, "12345678901234567890.123", 0.1, 5, "4611686018427387904", "NaN"]
+    );
+  });
+
+  it("a value inside a JSON document is written as jsonb writes it", () => {
+    const doc = {
+      n: N("1.50"),
+      big: 2n ** 62n,
+      f: new V.SqlFloat(1e21),
+      nan: new V.SqlFloat(NaN),
+      ts: TS("2024-03-10 14:30:00.5"),
+      tz: TZ("2024-03-10 01:30:00-05"),
+      d: D("2024-01-31"),
+      iv: IV("1 day 2 hours"),
+      list: [N("0.10"), null, true, "x"],
+    };
+    const inDocument = V.sqlValueToJsonDocument(Object.values(doc)) as unknown[];
+    assert.equal(
+      V.jsonElementText(Object.fromEntries(Object.keys(doc).map((k, i) => [k, inDocument[i]]))),
+      '{"n": 1.50, "big": 4611686018427387904, "f": 1000000000000000000000, "nan": "NaN", ' +
+        '"ts": "2024-03-10T14:30:00.5", "tz": "2024-03-10T06:30:00+00:00", "d": "2024-01-31", "iv": "P1DT2H", ' +
+        '"list": [0.10, null, true, "x"]}'
+    );
+    // What ->> gives for one element: the digits, not a quoted or internal form.
+    assert.deepEqual(
+      [N("1.50"), 2n ** 62n, new V.SqlFloat(1e21), true, "x"].map((v) => V.jsonElementText(V.sqlValueToJsonDocument(v))),
+      ["1.50", "4611686018427387904", "1000000000000000000000", "true", "x"]
+    );
+  });
+
+  it("a date keeps the checks of the time and zone written after it", () => {
+    for (const ok of ["2024-01-01 24:00:00", "2024-01-01 12:00:60", "2024-01-01 12:00:00+15:59", "2024-01-01T12:00:00Z"]) {
+      assert.equal(show(() => D(ok)), "2024-01-01:date", ok);
+    }
+    for (const bad of [
+      "2024-01-01 25:00:00", "2024-01-01 12:61:00", "2024-01-01 24:00:01", "2024-01-01 12:00:61",
+      "2024-01-01 24:00:00.1", "2024-01-01 12:00:00+25", "2024-01-01 12:00:00+16", "2024-01-01 12:00:00+15:60",
+    ]) {
+      assert.match(show(() => D(bad)), /^ERR /, bad);
+    }
+    // Second 60 is the next minute, and nothing goes past 24:00:00.
+    assert.equal(show(() => TS("2024-01-01 12:00:60")), "2024-01-01 12:01:00:timestamp without time zone");
+    assert.equal(show(() => TS("2024-01-01 23:59:60")), "2024-01-02 00:00:00:timestamp without time zone");
+    assert.match(show(() => TS("2024-01-01 23:59:60.5")), /^ERR /);
+    assert.match(show(() => TS("2024-01-01 12:00:00+16")), /^ERR /);
+    assert.equal(show(() => TS("2024-01-01 12:00:00+05")), "2024-01-01 12:00:00:timestamp without time zone");
+  });
+
+  it("a number in a JSON document keeps every digit and compares as a numeric", () => {
+    const wide = V.parseJsonDocument('{"a": 9007199254740993, "b": [0.1000000000000000055, 1e400], "c": 1.5, "d": "9007199254740993"}') as {
+      a: unknown; b: unknown[]; c: unknown; d: unknown;
+    };
+    assert.equal(show(() => wide.a), "9007199254740993:numeric");
+    assert.equal(show(() => wide.b[0]), "0.1000000000000000055:numeric");
+    assert.equal(V.jsonElementText(wide.b[1]).length, 401);
+    assert.equal(wide.c, 1.5);
+    assert.equal(wide.d, "9007199254740993");
+    // Short numbers stay plain numbers, whatever their notation.
+    assert.deepEqual(V.parseJsonDocument("[1, -2.50, 1e2, 123456789012345, 0.000001]"), [1, -2.5, 100, 123456789012345, 0.000001]);
+    assert.throws(() => V.parseJsonDocument("{oops"), SyntaxError);
+    // 2^53 + 1 is not 2^53, also next to the double of a shorter number.
+    assert.notEqual(V.compareSqlNumbers(9007199254740993n, wide.a as never), 1);
+    assert.equal(V.compareSqlNumbers(9007199254740993n, V.parseJsonDocument("9007199254740992") as never), 1);
+    assert.equal(V.compareSqlNumbers(N("0.1000000000000000055"), 0.1), 1);
+    assert.equal(V.compareSqlNumbers(0.1, N("0.10")), 0);
+    assert.equal(V.compareSqlNumbers(1e20, 10n ** 20n + 1n), -1);
+    // A float goes into a document as the decimal its text spells.
+    assert.equal(V.sqlValueToJsonDocument(new V.SqlFloat(0.1, true)), 0.1);
+    assert.equal(V.compareSqlNumbers(V.sqlValueToJsonDocument(new V.SqlFloat(0.1)) as never, N("0.1000000000000000055")), -1);
+  });
+
+  it("typed values of fixed width do not make a row count as possibly TOASTed", () => {
+    const compact = {
+      id: 1, f: new V.SqlFloat(0.5), r: F4("0.1"), d: D("2024-01-31"), ts: TS("2024-03-10 14:30:00"),
+      tz: TZ("2024-03-10 01:30:00-05"), iv: IV("1 day"), a: N("12345678901.12345678"), big: 2n ** 62n, flag: true, n: null,
+    };
+    assert.equal(rowMayContainToastedValues(compact), false);
+    // A numeric is a varlena: a long one can be stored out of line, like a long text.
+    assert.equal(rowMayContainToastedValues({ ...compact, a: N("1".repeat(120)) }), true);
+    assert.equal(rowMayContainToastedValues({ ...compact, s: "x".repeat(96) }), true);
+    assert.equal(rowMayContainToastedValues({ ...compact, j: { k: 1 } }), true);
+  });
+});
+
+describe("rows a simple live query stored before typed row keys", () => {
+  const itemsRel: RelationInfo = {
+    oid: 9701,
+    schema: "public",
+    table: "items",
+    replicaIdentity: "d",
+    columns: [
+      { name: "id", typeOid: 1700, typeName: "numeric", typeMod: -1, isKey: true },
+      { name: "label", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    ],
+  };
+
+  it("are matched again after an upgrade, so that a later DELETE removes them", async () => {
+    const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "electric-ts-stateless-keys-")), "shapes.db");
+    const rows: RowData[] = [
+      { id: "1000000000000000000000", label: "big" },
+      { id: "0.5", label: "half" },
+    ];
+    let snaps = 0;
+    const snapshotProvider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        return t === "items" ? itemsRel : null;
+      },
+      async queryTableSnapshot() {
+        snaps++;
+        return { relation: itemsRel, lsn: 20n, rows };
+      },
+    };
+    const sql = "SELECT id, label FROM items";
+
+    const store1 = new SqliteShapeLogStore(dbPath);
+    const manager1 = new LiveQueryManager({ store: store1, snapshotProvider });
+    let handle = "";
+    // The key the previous build gave the first row: its primary key was a double there.
+    const oldKey = `live/g/${hashLiveRowKeyShort("D:1e+21")}`;
+    try {
+      const { instance } = await manager1.getOrCreateQuery({ sql });
+      handle = instance.handle;
+      assert.equal(instance.getExecutionMode(), "stateless");
+      const stored = manager1.getIvmStore().getQueryState(handle)!;
+      assert.equal(stored.planSignature, STATELESS_PLAN_SIGNATURE);
+
+      const keys = [...store1.getAllRowStates(handle).keys()];
+      assert.equal(keys.length, 2);
+      assert.ok(!keys.includes(oldKey));
+      const bigKey = keys.find((k) => store1.getRowState(handle, k)!.label === "big")!;
+      // Put the store in the state the previous build left: the row under its old key, and
+      // query state without a version.
+      store1.appendBatch(
+        handle,
+        [],
+        [
+          { kind: "delete", key: bigKey },
+          { kind: "upsert", key: oldKey, row: store1.getRowState(handle, bigKey)! },
+        ],
+        store1.getShapeMeta(handle)!.latestOffset
+      );
+      manager1.getIvmStore().saveQueryState({
+        handle: stored.handle,
+        queryKey: stored.queryKey,
+        executionMode: stored.executionMode,
+        lastAppliedLsn: stored.lastAppliedLsn,
+        fences: stored.fences,
+      });
+    } finally {
+      manager1.close();
+      store1.close();
+    }
+
+    const snapsBeforeBoot = snaps;
+    const store2 = new SqliteShapeLogStore(dbPath);
+    const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
+    try {
+      await manager2.ensureRehydrated();
+      // State of another version is compared with a fresh snapshot instead of being trusted.
+      assert.equal(snaps, snapsBeforeBoot + 1);
+      assert.equal(manager2.getIvmStore().getQueryState(handle)?.planSignature, STATELESS_PLAN_SIGNATURE);
+      const keys = [...store2.getAllRowStates(handle).keys()];
+      assert.equal(keys.length, 2);
+      assert.ok(!keys.includes(oldKey));
+
+      await manager2.applyTransaction({
+        xid: 25,
+        lsn: 25n,
+        commitTimestampUs: 1000n,
+        changes: [{ kind: "delete", relation: itemsRel, oldRow: null, keyRow: { id: "1000000000000000000000" } }],
+      });
+      assert.deepEqual(
+        [...store2.getAllRowStates(handle).values()].map((r) => r.label),
+        ["half"]
+      );
+    } finally {
+      manager2.close();
+      store2.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The same questions asked of a live query and of Postgres
+// ---------------------------------------------------------------------------
+
+const pgAvailable = await probeLivePostgres();
+
+/** The exact value of a number written as text (plain or with an exponent), or null. */
+function decimal(text: string): string | null {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text.trim());
+  if (!m) return null;
+  let int = m[2]!;
+  let frac = m[3] ?? "";
+  const exp = Number(m[4] ?? 0);
+  if (exp > 0) {
+    frac = frac.padEnd(exp, "0");
+    int += frac.slice(0, exp);
+    frac = frac.slice(exp);
+  } else if (exp < 0) {
+    int = int.padStart(-exp + 1, "0");
+    frac = int.slice(int.length + exp) + frac;
+    int = int.slice(0, int.length + exp);
+  }
+  int = int.replace(/^0+(?=\d)/, "");
+  frac = frac.replace(/0+$/, "");
+  const zero = /^0*$/.test(int) && frac === "";
+  return (zero ? "" : m[1]) + int + (frac ? `.${frac}` : "");
+}
+
+/**
+ * One form for a value from either side. A number may arrive as a JSON number or, when a
+ * double could not hold its digits, as text: both are compared by their exact decimal value.
+ */
+function canonical(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean") return value ? "t" : "f";
+  if (typeof value === "object") return JSON.stringify(value);
+  const text = String(value);
+  // Postgres writes a boolean as t or f.
+  if (text === "true" || text === "t") return "t";
+  if (text === "false" || text === "f") return "f";
+  const exact = decimal(text);
+  return exact === null ? `s:${text}` : `n:${exact}`;
+}
+
+function canonicalRow(row: Record<string, unknown>): string {
+  return Object.keys(row)
+    .sort()
+    .map((k) => `${k}=${canonical(row[k])}`)
+    .join("|");
+}
+
+interface LiveAnswer {
+  status: number;
+  body: string;
+  handle: string;
+  offset: string;
+  rows: Map<string, Record<string, unknown>>;
+}
+
+async function pull(baseUrl: string, sql: string, answer: LiveAnswer): Promise<void> {
+  for (let i = 0; i < 50; i++) {
+    const params = new URLSearchParams({ sql, offset: answer.offset });
+    if (answer.handle) params.set("handle", answer.handle);
+    const res = await fetch(`${baseUrl}/v1/query?${params}`);
+    answer.status = res.status;
+    answer.body = await res.text();
+    if (res.status !== 200) return;
+    answer.handle = res.headers.get("electric-handle") ?? answer.handle;
+    answer.offset = res.headers.get("electric-offset") ?? answer.offset;
+    for (const message of JSON.parse(answer.body) as Array<{
+      key?: string;
+      value?: Record<string, unknown>;
+      headers?: { operation?: string };
+    }>) {
+      const operation = message.headers?.operation;
+      if (!operation || message.key === undefined) continue;
+      if (operation === "delete") answer.rows.delete(message.key);
+      else answer.rows.set(message.key, { ...(answer.rows.get(message.key) ?? {}), ...message.value });
+    }
+    if (res.headers.has("electric-up-to-date")) return;
+  }
+}
+
+const sorted = (rows: string[]) => [...rows].sort();
+
+interface Suite {
+  /** `CREATE DATABASE` options after `TEMPLATE template0`. */
+  databaseOptions: string;
+  /** Every case must be answered exactly as Postgres answers it. */
+  answered: string[];
+  /** Every case must get a 400 whose message matches. */
+  refused: Array<[sql: string, message: RegExp]>;
+}
+
+const CREATE_TABLE = `
+  CREATE TABLE t (
+    id int PRIMARY KEY,
+    a numeric, p numeric, i int, j int, big bigint, f float8, r real,
+    s text, c text COLLATE "C", d date, ts timestamp, tz timestamptz, iv interval, flag bool, n int,
+    g float8
+  )`;
+const INITIAL_ROWS = `
+  INSERT INTO t VALUES
+    (1, 0.1,   12345678901.12345678,    7,     2, 9007199254740993,     0.5,   0.1,  'apple',      'apple',      '2024-01-31', '2024-03-10 14:30:00',      '2024-03-10 01:30:00-05',        '1 day 02:00:00',   true,  NULL, NULL),
+    (2, 1.005, 99999999999999999999.99, -7,    2, 4611686018427387903,  2.5,   2.5,  'Banana',     'Banana',     '2024-02-29', '2024-02-29 23:59:59.5',    '2024-11-03 01:30:00-04',        '1 mon',            false, 5, 0.1),
+    (3, 2.675, 0.000000000000000001,    30000, 1, -4611686018427387904, -2.5,  -1.5, 'cherry pie', 'cherry pie', '2023-12-31', '1999-12-31 23:59:59.999999', '1999-12-31 23:59:59.999999+00', '-3 days',          NULL,  0, 9007199254740992),
+    (4, -2.5,  123456789012345678,      0,     3, 1,                    0.25,  3.25, '',           '',           '2024-03-31', '2024-03-31 10:00:00',      '2024-06-15 12:00:00+00',        '36:00:00',         true,  -3, NULL),
+    (5, 3.50,  -0.00000001,             1,     3, 2,                    1e300, 1e10, '日本 go',     '日本 go',     '0001-01-01', '2024-01-01 00:00:00',      '2038-01-19 03:14:08+00',        '1 year 2 mons',    false, 10, -2.5),
+    (6, NULL,  NULL,                    NULL,  1, NULL,                 NULL,  NULL, NULL,         NULL,         NULL,         NULL,                       NULL,                            NULL,               NULL,  NULL, NULL)`;
+const CHANGES = `
+  BEGIN;
+  INSERT INTO t VALUES
+    (7, 0.005, 12345678901.12345679, 100, 2, 3, 123456.75, 0.75, 'apple ', 'apple ', '2024-12-25', '2024-12-25 08:00:00', '2024-01-01 00:00:00+00', '00:00:00.5', true, 1, 0.2),
+    (8, 1e-20, 1e25,                 -1,  7, -9007199254740993, -0.125, 16777216, 'Zebra', 'Zebra', '2025-01-01', '2025-01-01 00:00:00.000001', '2025-01-01 00:00:00+09', '-1 mon +1 day', false, 2, 1e300);
+  UPDATE t SET a = 0.2, i = 8, f = 0.75, d = '2024-02-28', iv = '2 days', c = 'apricot' WHERE id = 1;
+  UPDATE t SET p = -1.50, big = 9007199254740992, ts = '2024-03-01 00:00:00', n = NULL WHERE id = 2;
+  DELETE FROM t WHERE id = 4;
+  COMMIT;`;
+
+const value = (expr: string) => `SELECT id, ${expr} AS v FROM t`;
+const filter = (cond: string) => `SELECT id FROM t WHERE ${cond}`;
+const grouped = (expr: string) => `SELECT j, ${expr} AS v FROM t GROUP BY j`;
+const top = (order: string) => `SELECT id FROM t ORDER BY ${order}`;
+
+const DERIVED_COLUMN_CASES: string[] = [
+  "SELECT q.id, coalesce(q.x, 0.0) / 2 AS v FROM (SELECT id, i + 0 AS x FROM t) q",
+  "SELECT q.id, CASE WHEN q.x > 5 THEN 0.5 ELSE q.x END / 2 AS v FROM (SELECT id, i * 1 AS x FROM t) q",
+  "WITH q AS (SELECT id, big + 1 AS x, f * 2 AS y FROM t WHERE big < 100) SELECT id, coalesce(x, 0.5) / 2 AS v, coalesce(y, 1) / 3 AS w FROM q",
+  "SELECT q.j, coalesce(q.s, 0.5) / 2 AS v, coalesce(q.c, 0.5) / 2 AS w, greatest(q.m, 0.5) AS g FROM (SELECT j, sum(i) AS s, count(*) AS c, max(i) AS m FROM t GROUP BY j) q",
+  "SELECT q.id, coalesce(q.x, 0.5) / 2 AS v FROM (SELECT id, x + 1 AS x FROM (SELECT id, -i AS x FROM t) p) q",
+  // The type also says how `=` compares: a float against a computed integer is compared as floats.
+  "SELECT x.id, y.id AS yid FROM (SELECT id, big + 0 AS b FROM t) x JOIN t y ON x.b = y.g",
+  "SELECT x.id, y.id AS yid FROM (SELECT id, g * 1 AS gg FROM t) x JOIN t y ON x.gg = y.big",
+  // And that ordering it is not a text ordering.
+  "SELECT q.id FROM (SELECT id, i + 0 AS x FROM t) q ORDER BY q.x NULLS LAST, q.id LIMIT 3",
+  "SELECT q.j, max(q.x) AS v, min(q.y) AS w FROM (SELECT j, i + 0 AS x, f * 2 AS y FROM t) q GROUP BY q.j",
+];
+
+const ANSWERED: string[] = [
+  // Exact numbers: no rounding to doubles.
+  ...[
+    "a", "p", "big", "a + 0.1", "a + 0.2", "a * a", "p * 3", "p + 0.00000001", "a - p", "big + 1", "big - 1",
+    "-a", "a / 3", "5.0 / 2", "i / 2", "i % 3", "i / 2.0", "i * 1.5", "i::numeric / 3", "j / 2", "1 / 3.0",
+    "coalesce(n, 0) + a", "a * j", "n * a",
+    // COALESCE, CASE, GREATEST and LEAST have one type on every row: the common type of their branches.
+    "coalesce(n, 0.5) / 2", "coalesce(i, 0.0) / 2", "coalesce(n, f) / 2", "coalesce(big, r)", "coalesce(a, r)",
+    "(CASE WHEN flag THEN i ELSE 0.5 END) / 2", "(CASE WHEN i > 0 THEN j ELSE f END) / 2",
+    "greatest(i, 0.5) / 2", "least(j, big) / 2", "coalesce(n, j) / 2", "(CASE WHEN flag THEN j END) / 2",
+  ].map(value),
+  // Floats stay floats, and real is not double precision.
+  ...["f", "r", "f / 3", "f * 2", "r + 1", "r::float8", "r * r", "i::float8 / 3", "f + i", "r::numeric", "least(f, 1e30)::real"].map(value),
+  // Rounding and casts.
+  ...[
+    "round((-1.5)::numeric, 0)", "(-1.5)::numeric::integer", "9007199254740993::numeric + 1",
+    "round(a, 1)", "round(a, 2)", "round(a)", "trunc(a, 1)", "ceil(a)", "floor(a)", "abs(a)", "sign(a)",
+    "a::int", "a::bigint", "(r / 1000)::int", "a::numeric(10,1)", "a::numeric(10,2)", "a::text", "f::text", "r::text",
+    "i::text", "big::text", "flag::text", "i::bigint * 3000000000", "i::smallint", "round(f)", "floor(f / 7)",
+    "mod(i, 4)", "abs(i)", "power(j, 2)", "sqrt(j)", "a::float8", "i::numeric", "(a * 100)::int",
+  ].map(value),
+  // Dates, timestamps, intervals.
+  ...[
+    "d", "ts", "tz", "iv", "d + 1", "d - 7", "d + interval '1 month'", "d - interval '1 day'",
+    "d - date '2024-01-01'", "ts + interval '1 day 2 hours'", "ts - interval '1 month'",
+    "tz - interval '90 minutes'", "tz + interval '1 year'", "ts::date", "tz::date", "d::timestamp",
+    "d::timestamptz", "ts - timestamp '2024-01-01 00:00:00'", "tz - timestamptz '2024-01-01 00:00:00+00'",
+    "iv * 2", "iv / 2", "iv + interval '1 hour'", "-iv", "d + iv", "ts + iv",
+    "extract(epoch from tz)", "extract(epoch from ts)", "extract(year from d)", "extract(month from ts)",
+    "extract(dow from d)", "extract(doy from d)", "extract(week from d)", "extract(second from ts)",
+    "extract(epoch from iv)", "extract(day from iv)", "date_part('hour', ts)", "date_part('year', d)",
+    "date_trunc('month', ts)", "date_trunc('hour', tz)", "date_trunc('day', ts)", "date_trunc('year', d)",
+    "age(ts, timestamp '2000-01-01 00:00:00')", "d < date '2024-02-01'", "ts > '2024-03-01'",
+    "tz >= '2024-03-10 06:30:00+00'", "iv > interval '1 day'", "d::text", "ts::text", "tz::text", "iv::text",
+    "d = '2024-02-29'", "ts::date = d",
+  ].map(value),
+  // Text: COLLATE "C" is computed, and so is a column that has it.
+  ...[
+    `s COLLATE "C"`, `s COLLATE "C" < 'b'`, `c < 'b'`, `c >= 'B'`, `c || '!'`, `a::text || 'x'`, `s = 'apple'`,
+    `s || c`, `length(s)`, `upper(c)`, `greatest(c, 'b')`, `least(c, 'b')`, `c BETWEEN 'A' AND 'b'`,
+  ].map(value),
+  // Filters, also the ones Postgres evaluates for the first answer.
+  ...[
+    "a = 0.1", "a + 0.2 = 0.3", "a + 0.1 = 0.3", "p = 12345678901.12345678", "p > 12345678901.12345677",
+    "p >= 99999999999999999999.99", "big > 9007199254740992", "big = 9007199254740993", "i / 2 = 3",
+    "i / 2.0 = 3.5", "f > 0.1", "r = 0.1::real", "r < 0.75", "d + 1 > date '2024-02-29'",
+    "ts::date = date '2024-03-10'", "d - date '2024-01-01' > 30", "tz < '2024-03-10 06:30:00+00'",
+    "iv > interval '1 day'", "iv = interval '24 hours' + interval '2 hours'", "c > 'B'", `s COLLATE "C" > 'B'`,
+    "s = 'apple'", "a::int = 1", "round(a, 2) = 1.01", "a IN (0.1, 0.2, 2.675)", "a BETWEEN 0.1 AND 1.005",
+    "n IS NULL", "flag", "d IN ('2024-01-31', '2024-02-28')",
+  ].map(filter),
+  // Aggregates.
+  ...[
+    "sum(a)", "avg(a)", "sum(i)", "avg(i)", "sum(big)", "avg(big)", "sum(p)", "min(a)", "max(p)", "min(big)",
+    "max(f)", "sum(r)", "avg(r)", "min(d)", "max(ts)", "min(tz)", "max(iv)", "sum(iv)", "avg(iv)", "count(*)", "count(a)",
+    "min(c)", "max(c)", `max(s COLLATE "C")`, "sum(a * 2)", "sum(i) / count(*)", "avg(a)::numeric(20,4)",
+    "bool_and(flag)", "max(d) - min(d)", "sum(n)", "count(DISTINCT a::int)",
+  ].map(grouped),
+  // Which rows are first: the stored sort keys must order as Postgres does.
+  ...[
+    "p DESC NULLS LAST, id LIMIT 3", "p, id LIMIT 3", "a, id LIMIT 4", "a DESC NULLS LAST LIMIT 2",
+    "big DESC NULLS LAST LIMIT 2", "big NULLS FIRST, id LIMIT 3", "f DESC NULLS LAST LIMIT 3", "r, id LIMIT 3",
+    "d NULLS LAST LIMIT 2", "ts DESC NULLS LAST LIMIT 2", "tz NULLS LAST LIMIT 3", "iv DESC NULLS LAST, id LIMIT 2",
+    "iv NULLS LAST, id LIMIT 3", "c NULLS LAST, id LIMIT 3", "c DESC NULLS LAST LIMIT 2",
+    `s COLLATE "C" NULLS LAST, id LIMIT 3`, "a * j DESC NULLS LAST, id LIMIT 3", "abs(a) NULLS LAST, id LIMIT 3",
+    "i / 2 NULLS LAST, id LIMIT 4", "(d + iv) NULLS LAST, id LIMIT 3",
+  ].map(top),
+  "SELECT DISTINCT a::int AS v FROM t",
+  "SELECT a::int AS k, count(*) AS v FROM t GROUP BY a::int",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.a = y.r::numeric",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.i = y.big",
+  // A number met by a float is compared as double precision: 9007199254740993 equals the
+  // double 9007199254740992, and 0.50000000000000000001 equals 0.5.
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.big = y.g",
+  "SELECT x.id, y.id AS other FROM t x LEFT JOIN t y ON y.g = x.big",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y USING (g)",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.a * 5 + 1e-20 = y.f * 2 - 0.5",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.r = y.g",
+  "SELECT x.id, y.id AS other FROM t x JOIN t y ON x.a = y.r",
+  filter("a * 5 + 1e-20 IN (SELECT f * 2 - 0.5 FROM t)"),
+  filter("f * 2 - 0.5 IN (SELECT a * 5 + 1e-20 FROM t)"),
+  filter("big IN (SELECT g FROM t)"),
+  filter("g IN (SELECT big FROM t)"),
+  filter("a IN (SELECT g FROM t)"),
+  filter("EXISTS (SELECT 1 FROM t y WHERE y.g = t.big)"),
+  filter("EXISTS (SELECT 1 FROM t y WHERE y.big = t.g)"),
+  // A negated integer constant is an integer (int4, or int8 beyond it), not a numeric.
+  ...[
+    "-2147483649 / 2", "-2147483648 / 2", "-9223372036854775808 / 3", "-99999999999999999999 / 2",
+    "i + -2147483649", "-2147483649 & 255", "-0.10000000000000000001 + a",
+    // A scale larger than the precision: values below 0.1.
+    "0.012::numeric(2,3)", "(a / 1000)::numeric(2,3)", "(a / 1000)::numeric(3,5)",
+    // Values inside JSON keep their digits and are written as JSON writes them.
+    "jsonb_build_object('n', 1.5)->>'n'", "jsonb_build_object('n', a)->>'n'", "json_build_object('n', p)->>'n'",
+    "jsonb_build_object('b', big, 'i', i, 'n', p)::text", "jsonb_build_object('a', p, 'b', f, 'c', big, 'd', r)::text",
+    "jsonb_build_object('a', d, 'b', ts, 'c', tz, 'd', iv, 'e', flag, 'f', s)::text", "jsonb_build_array(a, f) ->> 1", "jsonb_build_array(d, ts, tz) ->> 2",
+    "to_jsonb(p) #>> '{}'", "to_jsonb(a)::text", "jsonb_build_object('n', a) @> jsonb_build_object('n', 3.5)",
+    "jsonb_build_object('o', jsonb_build_array(a, big)) ->> 'o'",
+  ].map(value),
+  // A number in a JSON document is a scalar: it has no keys.
+  ...[
+    "to_jsonb(a)->>'scale'", "to_jsonb(f)->'v'", "to_jsonb(a) #>> '{digits}'", "to_jsonb(a) ? 'scale'",
+    `to_jsonb(a) @> '{"scale": 1}'::jsonb`, `jsonb_build_object('n', a) @> '{"n": {"scale": 2}}'::jsonb`,
+    "to_jsonb(a) @> to_jsonb(3.5)", "jsonb_build_object('n', a)->'n'->>'scale'",
+    // NaN is a value, not an overflow: it passes through arithmetic.
+    "f / 'NaN'::float8", "r / 'NaN'::real", "'NaN'::float8 / (i - 7)", "f * 'NaN'::float8", "'NaN'::float8 - f",
+    "f / 'Infinity'::float8", "'Infinity'::float8 / f",
+    // infinity is later than every date and timestamp Postgres can hold.
+    "ts < 'infinity'", "d > '-infinity'", "timestamp '200000-01-01' < 'infinity'::timestamp",
+    "date '5874897-12-31' < 'infinity'::date", "timestamptz '294276-12-31 00:00:00+00' < 'infinity'::timestamptz",
+    "greatest(ts, timestamp '200000-01-01') < 'infinity'", "least('infinity'::date, d + 100000000)",
+    "greatest(ts, 'infinity')", "date '4713-01-01 BC' > '-infinity'::date",
+  ].map(value),
+  grouped("max(coalesce(ts, timestamp '250000-06-01'))"),
+  grouped("max(coalesce(ts, 'infinity'))"),
+  top("coalesce(ts, 'infinity') DESC, greatest(ts, timestamp '200000-01-01') DESC, id LIMIT 4"),
+  grouped("jsonb_build_object('v', jsonb_agg(a ORDER BY id))::text"),
+  grouped("jsonb_agg(f ORDER BY id) ->> 0"),
+  // An untyped argument of a math function is double precision, as Postgres resolves it:
+  // round('2.5') is 2 (half to even) and abs('-3.0') prints as 3.
+  ...[
+    "sqrt('4')", "ln('1') + i", "exp('0')", "abs('-3.0')", "round('2.5')", "round('3.5') / 2", "ceil('2.5') / 2",
+    "floor('-2.5')", "sign('-2')", "power('2', '3')", "power('2', j)", "log('100')", "log10('1000')",
+    "round('2.567', 2)", "trunc('2.567', 1)", "abs('-0.1') + a",
+    // `^` and power() exist for double precision and numeric only: beside an integer or a
+    // float, an untyped operand is a double precision.
+    "power('2.5', 2)", "power(2, '0.5')", "power('2.5', j)", "power(abs(j)::bigint, '0.5')", "power('2', sign(r)::real)", "power(sign(f), '3')",
+    "'2.5' ^ 2", "2 ^ '0.5'", "'1.5' ^ j", "abs(i) ^ '0.5'", "'2' ^ 3::smallint",
+    // The smallest floats are read; zero is zero whatever its exponent.
+    "'1.4e-45'::real", "'2.5e-324'::float8", "'0e-500'::real", "'-0.0e-400'::float8::text", "'-0'::real::text",
+  ].map(value),
+  // NULLIF returns its first value in the type it was compared as, and the elements of an
+  // array have one type.
+  ...[
+    "nullif(i, 0.5) / 2", "nullif(i, f) / 2", "nullif(j, big) / 2", "nullif(a, r)", "nullif(big, 0.5) + 1",
+    "nullif(2147483647, 0.5) + i", "nullif('5', j)", "nullif('7', i) + 1", "nullif(i, NULL::numeric) / 2",
+    "nullif('2024-01-31', d)", "nullif(r, 0.5) / 3", "nullif(i, r) / 2",
+    "(ARRAY[i, a])[1] / 2", "(ARRAY[2147483647, 0.5])[1] + i", "(ARRAY[j, f, a])[3]", "ARRAY[big, f]::text",
+    "(ARRAY[i, NULL::numeric])[1] / 2", "(ARRAY[i, big])[1] / 2", "(ARRAY[j, 2.50])[1]::text", "i = ANY(ARRAY[7, 0.5])",
+  ].map(value),
+  // The entries of an IN list that read no column have one type, together with the left side.
+  ...[
+    "0.10000000000000001 IN (0.1, 0::float8)", "0.10000000000000001 IN (0.1, 0)", "0.1::real IN (0.1, 2.5)",
+    "0.1::real IN (0.1)", "16777216 IN (0.5::real, 16777217)", "9007199254740993 IN (9007199254740992, 1.5::float8)",
+    "i IN ('7', 2.5)", "0.10000000000000001 IN ('0.1', 0::float8)", "r IN (0.1, 2.5)", "r IN (0.1, a)",
+    "big IN (9007199254740992, 1.5::float8)", "a IN (0.1::float8, 3)", "a NOT IN (0.1::float8, 3.5)",
+    "i IN (j, 7.0, 0.5::float8)", "i IN (NULL, 0.5, 7)", "f IN (0.1, i, 2.5)", "s IN ('apple', 'b')",
+    "(i, j) IN ((7, 1), (2, 2.0))",
+  ].map(value),
+  ...["r IN (0.1, 2.5)", "a IN (0.1::float8, 3.5)", "big NOT IN (9007199254740992, 1.5::float8)"].map(filter),
+  // lag and lead give the value and the default one type.
+  "SELECT id, lag(i, 1, 0.5) OVER (ORDER BY id) + 1 AS v, lead(i, 1, 0.5) OVER (ORDER BY id) / 2 AS w FROM t",
+  "SELECT id, lead(big, 1, 2.5::float8) OVER (ORDER BY id) AS v, lag(a, 1, 2) OVER (ORDER BY id) AS w FROM t",
+  "SELECT id, lag(i, 1, '3') OVER (ORDER BY id) / 2 AS v, lag(r, 2, 2.5) OVER (ORDER BY id) AS w FROM t",
+  "SELECT id, lag(2147483647, 1, 0.5) OVER (ORDER BY id) + i AS v, lag(i) OVER (ORDER BY id) / 2 AS w FROM t",
+  "SELECT id, coalesce(lag(i, 1, 0.5) OVER (ORDER BY id), 0) / 2 AS v, lead(s, 1, 'none') OVER (ORDER BY id) AS w FROM t",
+  // Dates and timestamps in the branches of COALESCE, CASE, GREATEST and LEAST have one
+  // type: a date beside a timestamp is a timestamp, also on the rows where the date is taken.
+  ...[
+    "coalesce(d, ts)", "coalesce(d, tz)", "coalesce(ts, tz)", "coalesce(d, ts) - d", "coalesce(d, ts) - date '2023-12-31'",
+    "CASE WHEN i > 0 THEN d ELSE ts END", "CASE WHEN n IS NULL THEN d WHEN i > 0 THEN ts ELSE tz END",
+    "greatest(d, ts)", "least(d, ts)::text", "least(d, ts, tz)", "(ARRAY[d, ts])[1]", "ARRAY[d, ts]::text",
+    "coalesce(NULL::timestamp, '2024-01-02')", "coalesce(NULL::date, '2024-01-02') + 1", "coalesce(d, '2024-01-02')",
+    "coalesce(d + iv, d)", "coalesce(d, ts - iv)", "coalesce(tz + iv, d)", "coalesce(d - 1, ts)::text",
+    "nullif(d, ts)", "coalesce(d, ts)::date = d", "coalesce(coalesce(d, ts), tz)",
+  ].map(value),
+  "SELECT id, lag(d, 1, ts) OVER (ORDER BY id) AS v, lead(ts, 1, tz) OVER (ORDER BY id) AS w FROM t",
+  "SELECT id FROM t WHERE coalesce(d, ts) - d = interval '0'",
+  // A cast keeps its modifiers where the filter is also given to Postgres.
+  ...[
+    "a::numeric(8,0) = 3", "a::numeric(8,0) >= 1", "(a * j)::numeric(6,1) = 0.2", "s::varchar(3) = 'app'",
+    "c::char(3) = 'che'", "a::varchar(1) = '0'", "p::numeric(30,2) = -1.50",
+  ].map(filter),
+  // A column of a UNION, INTERSECT, EXCEPT or VALUES has one type on every row: the common
+  // type of its branches. An untyped constant in one branch takes the type of the other.
+  "SELECT x + 1 AS v FROM (SELECT 2147483647 AS x UNION ALL SELECT 0.5) q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT id, i AS x FROM t UNION ALL SELECT id + 100, a FROM t) q",
+  "SELECT q.id, q.x / 2 AS v, q.y::text AS w FROM (SELECT id, j AS x, d AS y FROM t UNION ALL SELECT id + 100, f, ts FROM t) q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT id, big AS x FROM t WHERE big BETWEEN 0 AND 100 UNION ALL SELECT id + 100, i FROM t) q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT id, i AS x FROM t UNION ALL SELECT 0, '7') q",
+  "SELECT q.id, q.x / 2 AS v FROM (SELECT 0 AS id, '7' AS x UNION ALL SELECT id, a FROM t UNION ALL SELECT -1, NULL) q",
+  "SELECT x / 2 AS v FROM (SELECT i AS x FROM t UNION SELECT a FROM t) q",
+  "SELECT x AS v FROM (SELECT r AS x FROM t INTERSECT SELECT a FROM t) q",
+  "SELECT x / 2 AS v FROM (SELECT j AS x FROM t EXCEPT SELECT 2.0) q",
+  "SELECT x::text AS v FROM (SELECT d AS x FROM t UNION SELECT ts FROM t UNION SELECT '2024-01-31') q",
+  "SELECT id, i / 2 AS v FROM t UNION ALL SELECT id + 100, a FROM t",
+  "SELECT t.id, q.x / 2 AS v FROM t, (VALUES (5), (0.5)) q(x)",
+  "SELECT t.id, q.x / t.j AS v, q.y::text AS w FROM t, (VALUES (5, date '2024-01-01'), ('7', timestamp '2024-01-02 03:00:00'), (0.5, NULL)) q(x, y)",
+  // A number inside a jsonb value is a numeric, with every digit.
+  ...[
+    "to_jsonb(big) = '9007199254740992'::jsonb", "to_jsonb(big) = '9007199254740993'::jsonb",
+    "'9007199254740993'::jsonb = '9007199254740992'::jsonb", "'9007199254740993'::jsonb = to_jsonb(big)",
+    `'{"a":9007199254740993}'::jsonb @> '{"a":9007199254740992}'::jsonb`, `jsonb_build_object('a', big) @> '{"a":9007199254740993}'::jsonb`,
+    `'{"a":12345678901234567890.5}'::jsonb ->> 'a'`, `('{"a":12345678901234567890.5}'::jsonb -> 'a')::numeric + a`,
+    "to_jsonb(p) = '12345678901.12345678'::jsonb", "to_jsonb(p) = to_jsonb(p::float8)", "to_jsonb(a) = to_jsonb(a::float8)",
+    "to_jsonb(a) = '0.1'::jsonb", "to_jsonb(a) = '0.1000000000000000055'::jsonb", "to_jsonb(f) = to_jsonb(f::numeric)",
+    "to_jsonb(r) = '0.1'::jsonb", "to_jsonb(r) = to_jsonb(r::float8)", `jsonb_build_object('a', r) @> '{"a":0.1}'::jsonb`,
+    "'[1e400]'::jsonb -> 0 = '1e400'::jsonb", "'1e-400'::jsonb = '0'::jsonb", "to_jsonb(g) = '9007199254740992'::jsonb",
+  ].map(value),
+  // array_position compares in the common type of the array and the value searched for.
+  ...[
+    "array_position(ARRAY[0.10000000000000001], 0.1::float8)", "array_position(ARRAY[0.1::float8], 0.10000000000000001)",
+    "array_position(ARRAY[a, 0.5], f)", "array_position(ARRAY[f, r], a)", "array_position(ARRAY[r], a)", "array_position(ARRAY[a, p], r)",
+    "array_position(ARRAY[r], r::float8)", "array_position(ARRAY[big, id], g)", "array_position(ARRAY[i, j], 2.0)",
+    "array_position(ARRAY[a, 2.5], '2.5')", "array_position(ARRAY[n, i, j], NULL)", "array_position(ARRAY[j, i, j], j, 2)",
+    "array_position(ARRAY[d], ts)", "array_position(ARRAY[s, c], c)",
+  ].map(value),
+  // A date written with a time: the time and zone are read, then dropped.
+  ...["'2024-01-01 24:00:00'::date", "'2024-01-01 12:00:60'::date - d", "'2024-01-01 12:00:00+15:59'::date", "'2024-01-01 12:00:60'::timestamp"].map(value),
+  // A computed column of a derived table or CTE keeps its number type.
+  ...DERIVED_COLUMN_CASES,
+  // So does a value after GROUP BY, and an aggregate.
+  ...[
+    "coalesce(j, 0.5) / 2", "coalesce(sum(i), 0.5) / 2", "coalesce(max(i), 0.5) / 2", "coalesce(count(n), 0.5) / 2",
+    "CASE WHEN sum(i) > 5 THEN 1.5 ELSE min(i) END / 2", "coalesce(max(big), 0.5) / 2", "greatest(min(i), 0.5) / 2",
+    "coalesce(sum(i) + j, 0.5) / 2",
+  ].map(grouped),
+  "SELECT i % 2 AS k, coalesce(i % 2, 0.5) / 2 AS v, count(*) AS c FROM t GROUP BY i % 2",
+  "SELECT j, coalesce(max(i), 0.5) / 2 AS v FROM t GROUP BY j HAVING coalesce(max(i), 0.5) / 2 > 3.7",
+  "SELECT id, coalesce(sum(i) OVER (PARTITION BY j), 0.5) / 2 AS v, coalesce(row_number() OVER (ORDER BY id), 0.5) / 2 AS w FROM t",
+  // GROUP BY any expression, not only a column or an operator.
+  "SELECT upper(c) AS k, count(*) AS n FROM t GROUP BY upper(c)",
+  "SELECT upper(c) || '!' AS k, count(*) AS n FROM t GROUP BY upper(c)",
+  "SELECT length(c) AS k, sum(i) AS n FROM t GROUP BY length(c) HAVING length(c) > 0",
+  "SELECT greatest(i, 5) AS k, count(*) AS n FROM t GROUP BY greatest(i, 5)",
+  "SELECT (a IS NULL) AS k, count(*) AS n FROM t GROUP BY (a IS NULL)",
+  "SELECT (i > 0 AND flag) AS k, count(*) AS n FROM t GROUP BY (i > 0 AND flag)",
+  "SELECT abs(i) AS k, count(*) AS n FROM t GROUP BY 1",
+  "SELECT coalesce(abs(i), 0.5) / 2 AS k, count(*) AS n FROM t GROUP BY abs(i)",
+  "SELECT upper(c) AS k FROM t GROUP BY upper(c) ORDER BY upper(c) NULLS LAST LIMIT 3",
+];
+
+const REFUSED: Array<[string, RegExp]> = [
+  [value("i + 2147483647"), /out of range/],
+  [filter("i + 2147483647 > 0"), /out of range/],
+  [value("big * 4"), /out of range/],
+  [value("10 / (i - 7)"), /division by zero/],
+  [value("s::int"), /invalid input syntax/],
+  [value("p::numeric(5,2)"), /numeric field overflow/],
+  [value("a::numeric(2,3)"), /numeric field overflow/],
+  [value("f::real"), /out of range/],
+  [value("r::int"), /out of range/],
+  [value(`s COLLATE "de-DE-x-icu"`), /collat/i],
+  [value("d + ts"), /./],
+  [value("to_char(d, 'YYYY')"), /to_char/],
+  [value("trunc('2.5')"), /not unique/],
+  [value("'1e-46'::real"), /1e-46.+ is out of range for type real/],
+  [value("'-7e-46'::real"), /out of range for type real/],
+  [value("'1e-400'::float8"), /1e-400.+ is out of range for type double precision/],
+  [value("'2.4e-324'::float8"), /out of range for type double precision/],
+  [value("'1e400'::float8"), /1e400.+ is out of range for type double precision/],
+  [value("f + '1e-400'"), /out of range for type double precision/],
+  [value("'2.5' * j"), /invalid input syntax for type integer/],
+  [value("a::numeric(5,-1001)"), /NUMERIC scale -1001 must be between -1000 and 1000/],
+  [value("a::numeric(5,-100000000)"), /NUMERIC scale/],
+  [value("a::numeric(5,1001)"), /NUMERIC scale/],
+  [value("a::numeric(1001,2)"), /NUMERIC precision/],
+  [value("s::char(10485761)"), /length for type char cannot exceed 10485760/],
+  [value("s::varchar(0)"), /length for type varchar must be at least 1/],
+  [value("abs('x')"), /invalid input syntax for type double precision/],
+  [value("array_position(ARRAY[i, j], 1, NULL)"), /initial position must not be null/],
+  [value("array_position(ARRAY[[i, j], [j, i]], 1)"), /multidimensional arrays/],
+  [value("'2024-01-01 25:00:00'::date"), /invalid input syntax for type date/],
+  [value("'2024-01-01 12:61:00'::date"), /invalid input syntax for type date/],
+  [value("'2024-01-01 24:00:01'::date"), /invalid input syntax for type date/],
+  [value("'2024-01-01 12:00:00+16'::date"), /invalid input syntax for type date/],
+  [value("d = '2024-01-31 12:00:00+25'"), /invalid input syntax for type date/],
+  [value("'2024-01-01 12:00:00+16'::timestamp"), /invalid input syntax for type timestamp/],
+];
+
+const SUITES: Record<string, Suite> = {
+  'a database with the "C" collation': {
+    databaseOptions: `LOCALE 'C'`,
+    answered: [
+      ...ANSWERED,
+      // The database default orders text by code point, so the engine computes it.
+      value("s < 'b'"),
+      filter("s > 'B'"),
+      top("s NULLS LAST, id LIMIT 3"),
+      top("s DESC NULLS LAST LIMIT 3"),
+      grouped("min(s)"),
+      grouped("max(s)"),
+      "SELECT id, s FROM t ORDER BY s",
+      // COLLATE "default" is the database's collation, which orders by code point here.
+      value(`s COLLATE "default" < 'b'`),
+      value(`c COLLATE "default" < 'b'`),
+      top(`s COLLATE "default" NULLS LAST, id LIMIT 3`),
+      grouped(`min(s COLLATE "default")`),
+    ],
+    refused: REFUSED,
+  },
+  "a database with a language collation": {
+    databaseOptions: `LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'`,
+    answered: [
+      // What does not depend on text order is answered as before.
+      value("a + 0.2"),
+      value("s = 'apple'"),
+      value("s || '!'"),
+      filter("s = 'apple'"),
+      grouped("count(s)"),
+      top("a, id LIMIT 3"),
+      // COLLATE "C", written in the query or on the column, is computed.
+      value(`s COLLATE "C" < 'b'`),
+      value("c < 'b'"),
+      filter("c > 'B'"),
+      filter(`s COLLATE "C" > 'B'`),
+      top("c NULLS LAST, id LIMIT 3"),
+      top(`s COLLATE "C" DESC NULLS LAST LIMIT 3`),
+      grouped("min(c)"),
+      grouped(`max(s COLLATE "C")`),
+      "SELECT id, c FROM t ORDER BY c",
+      ...DERIVED_COLUMN_CASES,
+      "SELECT upper(c) AS k, count(*) AS n FROM t GROUP BY upper(c)",
+      "SELECT j FROM t GROUP BY j ORDER BY j LIMIT 2",
+      // COLLATE "default" does not change equality, and an outer COLLATE "C" replaces it.
+      value(`s COLLATE "default" = 'apple'`),
+      value(`(s COLLATE "default") COLLATE "C" < 'b'`),
+    ],
+    refused: [
+      // Text order under en-US is not code point order ('Banana' sorts between 'apple' and
+      // 'cherry'), and the engine cannot compute it: refused, not answered in another order.
+      [value("s < 'b'"), /collation/],
+      [filter("s > 'B'"), /collation/],
+      [top("s NULLS LAST, id LIMIT 3"), /collation/],
+      [top("s DESC NULLS LAST LIMIT 3"), /collation/],
+      [grouped("min(s)"), /collation/],
+      [grouped("max(s)"), /collation/],
+      [value("greatest(s, 'b')"), /collation/],
+      ["SELECT id, s FROM t ORDER BY s", /collation/],
+      // COLLATE "default" names the database's collation, also on a column declared "C".
+      [value(`s COLLATE "default" < 'b'`), /collation/],
+      [value(`c COLLATE "default" < 'b'`), /collation/],
+      [filter(`s COLLATE "default" > 'B'`), /collation/],
+      [top(`s COLLATE "default" NULLS LAST, id LIMIT 3`), /collation/],
+      [top(`c COLLATE "default" DESC NULLS LAST LIMIT 3`), /collation/],
+      [grouped(`min(c COLLATE "default")`), /collation/],
+      [`SELECT id, s FROM t ORDER BY s COLLATE "default"`, /collation/],
+    ],
+  },
+};
+
+for (const [title, suite] of Object.entries(SUITES)) {
+  describe(`live SQL answers are Postgres' answers in ${title}`, { skip: !pgAvailable }, () => {
+    const tag = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+    const database = `ets_lsv_${tag}`;
+    let owner: PostgresWireClient | undefined;
+    let admin: PostgresWireClient | undefined;
+    let electric: RunningElectricServer | undefined;
+    let unavailable: string | undefined;
+    const answers = new Map<string, LiveAnswer>();
+    const problems = new Map<string, string[]>();
+
+    async function truth(sql: string): Promise<string[]> {
+      const rows = (await admin!.query(sql))[0]?.rows ?? [];
+      return sorted(rows.map((r) => canonicalRow(r as Record<string, unknown>)));
+    }
+
+    const live = (sql: string) => sorted([...answers.get(sql)!.rows.values()].map(canonicalRow));
+
+    async function pullAll(sqls: string[]): Promise<void> {
+      for (let i = 0; i < sqls.length; i += 12) {
+        await Promise.all(sqls.slice(i, i + 12).map((sql) => pull(electric!.url, sql, answers.get(sql)!)));
+      }
+    }
+
+    function note(sql: string, problem: string): void {
+      problems.set(sql, [...(problems.get(sql) ?? []), problem]);
+    }
+
+    async function compare(phase: string, sqls: string[]): Promise<string[]> {
+      const differing: string[] = [];
+      for (const sql of sqls) {
+        const answer = answers.get(sql)!;
+        if (answer.status !== 200) continue;
+        const want = await truth(sql);
+        const got = live(sql);
+        if (JSON.stringify(want) !== JSON.stringify(got)) {
+          differing.push(sql);
+          problems.set(`${phase}\n${sql}`, [`live:     ${got.join("  ")}`, `Postgres: ${want.join("  ")}`]);
+        } else {
+          problems.delete(`${phase}\n${sql}`);
+        }
+      }
+      return differing;
+    }
+
+    before(async () => {
+      owner = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await owner.connect();
+      try {
+        await owner.query(`CREATE DATABASE "${database}" TEMPLATE template0 ${suite.databaseOptions}`);
+      } catch (err) {
+        if (!/icu/i.test(suite.databaseOptions)) throw err;
+        // A Postgres built without ICU has no such database to compare with.
+        unavailable = `no database with a language collation: ${String(err).slice(0, 200)}`;
+        return;
+      }
+      const url = new URL(LIVE_PG_URL);
+      url.pathname = `/${database}`;
+      admin = PostgresWireClient.fromUrl(url.toString(), false);
+      await admin.connect();
+      await admin.applyDisplaySettings();
+      await admin.query(CREATE_TABLE);
+      await admin.query(INITIAL_ROWS);
+
+      electric = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: url.toString(),
+        slotName: `ets_lsv_slot_${tag}`,
+        publicationName: `ets_lsv_pub_${tag}`,
+        livePollTimeoutMs: 300,
+      });
+
+      const all = [...suite.answered, ...suite.refused.map(([sql]) => sql)];
+      for (const sql of all) answers.set(sql, { status: 0, body: "", handle: "", offset: "-1", rows: new Map() });
+      await pullAll(all);
+      for (const sql of suite.answered) {
+        const answer = answers.get(sql)!;
+        if (answer.status !== 200) note(sql, `first answer: ${answer.status} ${answer.body.slice(0, 200)}`);
+      }
+      await compare("first answer", suite.answered);
+
+      // New rows, changed rows and a deleted row: everything now arrives through replication.
+      await admin.query(CHANGES);
+      const open = suite.answered.filter((sql) => answers.get(sql)!.status === 200);
+      let differing = open;
+      for (const deadline = Date.now() + 20_000; differing.length > 0 && Date.now() < deadline; ) {
+        await new Promise((r) => setTimeout(r, 150));
+        await pullAll(differing);
+        differing = await compare("after changes", differing);
+      }
+    });
+
+    after(async () => {
+      await electric?.stop().catch(() => {});
+      await admin?.close().catch(() => {});
+      await owner?.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`).catch(() => {});
+      await owner?.close().catch(() => {});
+    });
+
+    it(`answers ${suite.answered.length} queries exactly as Postgres does, before and after changes`, (t) => {
+      if (unavailable) return t.skip(unavailable);
+      const report = [...problems].map(([sql, lines]) => `${sql}\n    ${lines.join("\n    ")}`);
+      assert.deepEqual(report, [], `${report.length} of ${suite.answered.length} queries differ from Postgres`);
+    });
+
+    it(`refuses ${suite.refused.length} queries it cannot answer as Postgres would with a 400`, (t) => {
+      if (unavailable) return t.skip(unavailable);
+      const wrong: string[] = [];
+      for (const [sql, message] of suite.refused) {
+        const answer = answers.get(sql)!;
+        if (answer.status !== 400 || !message.test(answer.body)) {
+          wrong.push(`${sql}\n    ${answer.status} ${answer.body.slice(0, 200)}`);
+        }
+      }
+      assert.deepEqual(wrong, []);
+    });
+  });
+}
