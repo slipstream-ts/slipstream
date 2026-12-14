@@ -867,8 +867,9 @@ export class PostgresWireClient {
     signal?: AbortSignal;
     seedRelations?: RelationInfo[];
     maxTransactionBytes?: number;
+    spillTransactions?: boolean;
     onAssemblerReady?: (assembler: PgOutputTransactionAssembler) => void;
-    onTransaction: (tx: CommittedTransaction) => void | Promise<void>;
+    onTransaction: (tx: CommittedTransaction, spill?: import("./spill.ts").TransactionSpill) => void | Promise<void>;
     onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
     onRelation?: (relation: RelationInfo) => void | Promise<void>;
     /**
@@ -955,6 +956,7 @@ export class PostgresWireClient {
 
     const assembler = new PgOutputTransactionAssembler({
       maxTransactionBytes: options.maxTransactionBytes,
+      spillTransactions: options.spillTransactions,
       onTransaction: options.onTransaction,
       onSchemaChange: options.onSchemaChange,
       onRelation: options.onRelation,
@@ -1145,6 +1147,7 @@ export class PostgresWireClient {
         }
       }
     } finally {
+      assembler.discardSpill();
       clearInterval(statusTimer);
       if (forceCloseTimer) clearTimeout(forceCloseTimer);
       options.signal?.removeEventListener("abort", onAbort);

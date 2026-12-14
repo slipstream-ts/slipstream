@@ -7,6 +7,7 @@
  * `CommittedTransaction` batches.
  */
 
+import { TransactionSpill } from "./spill.ts";
 import { Buffer } from "node:buffer";
 import type {
   CommittedTransaction,
@@ -54,7 +55,9 @@ export interface SchemaChangeEvent {
 export interface AssemblerCallbacks {
   /** Optional binary replication budget. Consumers must honor refetchTables at commit. */
   maxTransactionBytes?: number;
-  onTransaction?: (tx: CommittedTransaction) => void | Promise<void>;
+  /** Pass a temporary spool to onTransaction. It is closed when the callback settles. */
+  spillTransactions?: boolean;
+  onTransaction?: (tx: CommittedTransaction, spill?: TransactionSpill) => void | Promise<void>;
   onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
   onRelation?: (relation: RelationInfo) => void | Promise<void>;
   /**
@@ -84,6 +87,7 @@ interface InFlightTx {
   estimatedBytes?: number;
   refetchTables?: Set<string>;
   skippedFrames?: number;
+  spill?: TransactionSpill;
 }
 
 export class PgOutputTransactionAssembler {
@@ -172,7 +176,8 @@ export class PgOutputTransactionAssembler {
     ) {
       if (this.callbacks.maxTransactionBytes && (msg.tag === "insert" ||
           msg.tag === "update" || msg.tag === "delete" || msg.tag === "truncate")) {
-        this.applyBudgetedChange(msg, payload.byteLength, this.callbacks.maxTransactionBytes);
+        const draining = this.applyBudgetedChange(msg, payload.byteLength, this.callbacks.maxTransactionBytes);
+        if (draining) return draining;
       } else {
         this.applySyncMessage(msg);
       }
@@ -193,38 +198,69 @@ export class PgOutputTransactionAssembler {
     msg: Extract<PgOutputMessage, { tag: "insert" | "update" | "delete" | "truncate" }>,
     bytes: number,
     limit: number
-  ): void {
+  ): void | Promise<null> {
     const tx = this.ensureTx();
-    // Estimate decoded strings, column slots and per-change objects. Do not
-    // keep even the first batch when the transaction crosses the limit.
+    // Estimate decoded strings, column slots and per-change objects.
     if (!tx.refetchTables) {
-      const columns = msg.tag === "truncate"
-        ? msg.relationOids.length : this.requireRelation(msg.relationOid).columns.length;
+      const columns =
+        msg.tag === "truncate"
+          ? msg.relationOids.length
+          : this.requireRelation(msg.relationOid).columns.length;
       tx.estimatedBytes = (tx.estimatedBytes ?? 0) + bytes * 2 + 256 + columns * 64;
       if (tx.estimatedBytes <= limit) {
         this.applySyncMessage(msg);
         return;
       }
       tx.refetchTables = new Set();
-      for (const change of tx.changes) {
-        if (change.kind === "truncate") {
-          for (const r of change.relations) tx.refetchTables.add(`${r.schema}.${r.table}`);
-        } else {
-          tx.refetchTables.add(`${change.relation.schema}.${change.relation.table}`);
-        }
-      }
-      tx.skippedFrames = tx.changes.length;
-      tx.changes = [];
+      if (this.callbacks.spillTransactions) tx.spill = new TransactionSpill();
+      return this.spillPrefix(tx, msg);
+    }
+    this.recordOverflow(tx, msg);
+  }
+
+  private recordOverflow(
+    tx: InFlightTx,
+    msg: Extract<PgOutputMessage, { tag: "insert" | "update" | "delete" | "truncate" }>
+  ): void {
+    if (tx.spill) {
+      this.applySyncMessage(msg);
+      if (!tx.spill.append(tx.changes.pop()!)) this.discardSpill();
     }
     tx.skippedFrames = (tx.skippedFrames ?? 0) + 1;
     if (msg.tag === "truncate") {
       for (const oid of msg.relationOids) {
         const rel = this.requireRelation(oid);
-        tx.refetchTables.add(`${rel.schema}.${rel.table}`);
+        tx.refetchTables!.add(`${rel.schema}.${rel.table}`);
       }
     } else {
       const rel = this.requireRelation(msg.relationOid);
-      tx.refetchTables.add(`${rel.schema}.${rel.table}`);
+      tx.refetchTables!.add(`${rel.schema}.${rel.table}`);
+    }
+  }
+
+  private async spillPrefix(
+    tx: InFlightTx,
+    msg: Extract<PgOutputMessage, { tag: "insert" | "update" | "delete" | "truncate" }>
+  ): Promise<null> {
+    tx.skippedFrames = tx.changes.length;
+    for (let i = 0; i < tx.changes.length; i++) {
+      const change = tx.changes[i]!;
+      const relations = change.kind === "truncate" ? change.relations : [change.relation];
+      for (const rel of relations) tx.refetchTables!.add(rel.schema + "." + rel.table);
+      if (tx.spill && !tx.spill.append(change)) this.discardSpill();
+      if ((i & 255) === 255) await this.turns.yieldIfDue();
+    }
+    tx.changes = [];
+    // The frame that crossed the threshold is not part of the prefix.
+    this.recordOverflow(tx, msg);
+    return null;
+  }
+
+  discardSpill(): void {
+    const tx = this.currentTx;
+    if (tx?.spill) {
+      tx.spill.close();
+      tx.spill = undefined;
     }
   }
 
@@ -241,6 +277,7 @@ export class PgOutputTransactionAssembler {
         return;
       }
       case "begin": {
+        this.discardSpill();
         this.currentTx = {
           xid: msg.xid,
           finalLsn: msg.finalLsn,
@@ -441,8 +478,12 @@ export class PgOutputTransactionAssembler {
           changes: tx?.changes ?? [],
           ...(tx?.refetchTables ? { refetchTables: tx.refetchTables } : {}),
         };
-        await this.turns.yieldIfDue();
-        await this.callbacks.onTransaction?.(committed);
+        try {
+          await this.turns.yieldIfDue();
+          await this.callbacks.onTransaction?.(committed, tx?.spill);
+        } finally {
+          tx?.spill?.close();
+        }
         await this.turns.yieldIfDue();
         return committed;
       }

@@ -319,7 +319,7 @@ export interface CommittedTransaction {
    */
   commitRecordLsn?: bigint;
   commitTimestampUs: bigint;
-  /** Oversized replication commit. Its row changes were discarded as a unit. */
+  /** Tables affected by overflow. The changes array is empty. Without a spill, refetch them as a unit. */
   refetchTables?: ReadonlySet<string>;
   changes: WalChange[];
 }

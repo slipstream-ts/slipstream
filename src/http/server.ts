@@ -164,7 +164,7 @@ export interface ElectricServerConfig {
   sseHeartbeatIntervalMs?: number;
   autoCompactThreshold?: number;
   autoCompactKeepTail?: number;
-  /** Opt in to refetching affected subscriptions on oversized WAL commits. */
+  /** Spill oversized WAL transactions. Unsupported shapes may need a refetch. */
   maxTransactionBytes?: number;
   maxSnapshotWalBufferBytes?: number;
   maxTotalSnapshotWalBufferBytes?: number;
@@ -2358,6 +2358,7 @@ async function runReplicationWithReconnect(opts: {
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
         maxTransactionBytes: opts.maxTransactionBytes,
+        spillTransactions: !!opts.maxTransactionBytes && opts.store instanceof SqliteShapeLogStore,
         seedRelations: opts.liveQueryManager.getKnownRelations(),
         onAssemblerReady: (assembler) => {
           // The slot is ours now (START_REPLICATION succeeded), so the stored shapes
@@ -2385,9 +2386,10 @@ async function runReplicationWithReconnect(opts: {
           }
           await opts.liveQueryManager.handleObservedRelation(rel);
         },
-        onTransaction: async (tx) => {
+        onTransaction: async (tx, spill) => {
           if (verifier && verifier.onCommit(tx) === "skip") return;
-          opts.liveQueryManager.applyTransaction(tx);
+          if (spill) await opts.liveQueryManager.applySpilledTransaction(tx, spill, opts.signal);
+          else opts.liveQueryManager.applyTransaction(tx);
           if (storageFailing) {
             storageFailing = false;
             backoffMs = 200;

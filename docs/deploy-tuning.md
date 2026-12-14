@@ -148,16 +148,31 @@ This optional setting defaults to disabled. The estimate charges twice the pgout
 payload plus 256 bytes per change and 64 bytes per column or truncated relation. It excludes
 socket buffers, individual frame decoding, query execution, SQLite and snapshot memory.
 
-When a transaction crosses that estimate, the server releases its buffered changes and tracks
-only the affected table names through commit. At commit it retires every subscription on those
-tables and related partitions, even filters that would have excluded all the changes.
-The SQLite store removes the handles and saves the replication position together. Old handles
-receive `409 must-refetch`. Snapshots in progress may retry. Watch for
-`Transaction exceeded maxTransactionBytes` in the logs.
+For the built-in SQLite store, the server moves the buffered changes into a private
+temporary SQLite file and appends the rest of the transaction there. Keep space
+available on the system temporary volume as well as on the shape database volume.
+An in-memory shape database still stores the final rows in memory.
 
-This can shift work to PostgreSQL and to clients. Check that a new snapshot fits the machine
-and consider smaller snapshot batches. If large transactions are routine, splitting writes
-upstream where atomicity permits can avoid repeated refetches.
+After PostgreSQL commits, eligible subscriptions apply changes in batches of up
+to 512 operations. Existing readers see their previous offsets and rows until the
+new offsets and replication position commit together. New snapshots can wait
+during this step. Subsequent PostgreSQL transactions still apply in order.
+On restart the server rolls back unpublished batches before serving the stored
+handles. Recovery time grows with the amount of staged data. Use the same or
+a newer staging-aware binary when recovering an interrupted import.
+
+This path covers active, primary-key backed, stateless table shapes. It costs
+extra disk writes, especially for updates and deletes. Keep the limit high enough
+that routine transactions stay on the normal path. The budget is an estimate of
+buffered changes, not an RSS limit.
+
+When staging cannot safely represent the whole transaction, the server retires
+all subscriptions on the affected tables and related partitions together. This
+includes truncation, partition expansion, stateful queries, keyless or hibernated
+shapes, conflicting snapshots and stores without shared SQLite transactions.
+Old handles receive `409 must-refetch`. Snapshots in progress may retry. Watch
+for `Transaction exceeded maxTransactionBytes` in the logs. Allow enough
+PostgreSQL capacity for the replacement snapshots.
 
 ### The SQL parser and `--liftoff-only`
 

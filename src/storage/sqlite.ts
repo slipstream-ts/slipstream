@@ -9,6 +9,7 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { StagingJournal, type PendingShape } from "./staging.ts";
 import { SqliteTransactionLostError } from "./errors.ts";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
@@ -231,6 +232,7 @@ export interface SharedSqliteDatabase {
 
 export class SqliteShapeLogStore implements ShapeLogStore {
   public readonly filename: string;
+  private readonly journal: StagingJournal;
   private readonly onDisk: boolean;
   private readonly db: DatabaseSync;
   private readonly stmts: PreparedStmts;
@@ -361,6 +363,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       );
     `);
     this.ensureSchemaMigrations();
+    this.journal = new StagingJournal(this.db);
+    for (const _ of this.journal.recover()) { /* before rehydration */ }
     // Drop legacy per-row count triggers (row_count and log_count are updated in O(1)
     // once per batch/compaction instead of executing 2 UPDATE statements per inserted row).
     this.db.exec(`
@@ -441,7 +445,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       `),
       getCheckpoints: this.db.prepare(`
         SELECT offset_str FROM shape_chunks
-        WHERE handle = ?
+        WHERE handle = ? AND tx_sort < ?
         ORDER BY tx_sort ASC, op_offset ASC
       `),
       insertRowIgnore: this.db.prepare(`
@@ -464,7 +468,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         `SELECT row_key FROM shape_rows WHERE handle = ?`
       ),
       countEntries: this.db.prepare(
-        `SELECT COUNT(*) AS cnt FROM shape_log WHERE handle = ?`
+        `SELECT COUNT(*) AS cnt FROM shape_log WHERE handle = ? AND tx_sort < ?`
       ),
       getRowCount: this.db.prepare(
         `SELECT row_count, log_count FROM shapes WHERE handle = ?`
@@ -472,13 +476,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       scanInitialChanges: this.db.prepare(`
         SELECT row_key, operation, offset_str, message_json
         FROM shape_log
-        WHERE handle = ?
+        WHERE handle = ? AND tx_sort < ?
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
       scanAfterChanges: this.db.prepare(`
         SELECT offset_str, message_json
         FROM shape_log
-        WHERE handle = ?
+        WHERE handle = ? AND tx_sort < ?
           AND operation NOT IN ('control', 'event')
           AND (tx_sort, op_offset) > (?, ?)
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
@@ -487,13 +491,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       scanInitialRawChunk: this.db.prepare(`
         SELECT tx_sort, op_offset, row_key, operation, offset_str, message_json
         FROM shape_log
-        WHERE handle = ?
+        WHERE handle = ? AND tx_sort < ?
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
       scanAfterRawChunk: this.db.prepare(`
         SELECT tx_sort, op_offset, offset_str, message_json
         FROM shape_log
-        WHERE handle = ?
+        WHERE handle = ? AND tx_sort < ?
           AND (tx_sort, op_offset) > (?, ?)
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
@@ -715,6 +719,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   private dropCaches(): void {
+    this.lastRead = undefined;
+    this.lastSnapshot = undefined;
     this.metaCache.clear();
     this.checkpointsCache.clear();
     this.entryCounts.clear();
@@ -869,7 +875,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   private getCheckpoints(handle: string): ShapeLogOffset[] {
     const cached = this.checkpointsCache.get(handle);
     if (cached) return cached;
-    const rows = this.stmts.getCheckpoints.all(handle) as Array<{
+    const rows = this.stmts.getCheckpoints.all(handle, this.visibleBefore(handle)) as Array<{
       offset_str: string;
     }>;
     const list = rows.map((r) => r.offset_str as ShapeLogOffset);
@@ -927,12 +933,77 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return rows.map((r) => String(r.handle));
   }
 
+  private visibleBefore(handle: string): string {
+    // Positive decimal tx_sort values sort before ':'.
+    return this.journal.pending.get(handle)?.floor ?? ":";
+  }
+
+  beginPending(handle: string, txOffset: bigint, insertsOnly: boolean): PendingShape {
+    const meta = this.getShapeMeta(handle);
+    if (!meta) throw new Error("Missing shape during staging");
+    // On an empty shape, every staged row is new and the published view is
+    // empty. Otherwise use an indexed undo record even for insert streams.
+    const empty = insertsOnly && this.getShapeStats(handle).rowCount === 0;
+    const pending = {
+      handle,
+      floor: encodeSortableTx(txOffset),
+      latest: meta.latestOffset,
+      chunkBytes: this.currentChunkBytes.get(handle) ?? 0,
+      rows: 0,
+      entries: 0,
+      emptyBase: empty,
+    };
+    this.journal.start(pending);
+    return pending;
+  }
+
+  private staging = false;
+
+  private async drainJournal(): Promise<void> {
+    for (const _ of this.journal.recover()) await new Promise<void>(r => setImmediate(r));
+    this.journal.pending.clear();
+  }
+
+  async stageTransaction(
+    work: () => Promise<void>,
+    save: () => void,
+    published: () => void
+  ): Promise<void> {
+    if (this.staging) throw new Error("Overlapping staged transactions");
+    const previous = Number(this.db.prepare("PRAGMA wal_autocheckpoint").get()?.wal_autocheckpoint);
+    this.staging = true;
+    try {
+      // Bound checkpoint work on the event loop without changing the normal
+      // write policy, or overriding a caller that disabled automatic checkpoints.
+      if (previous > 1024) this.db.exec("PRAGMA wal_autocheckpoint=1024");
+      // A disk error can interrupt cleanup. Finish it before reusing undo keys.
+      await this.drainJournal();
+      try {
+        await work();
+        this.transaction(() => {
+          this.journal.publish();
+          save();
+        });
+        this.journal.pending.clear();
+        this.dropCaches();
+        published();
+      } finally {
+        this.dropCaches();
+        await this.drainJournal();
+      }
+    } finally {
+      this.staging = false;
+      if (previous > 1024) this.db.exec("PRAGMA wal_autocheckpoint=" + previous);
+    }
+  }
+
   appendBatch(
     handle: string,
     entries: StoredLogEntry[],
     rowMutations: RowStateMutation[],
     latestOffset: ShapeLogOffset,
     options?: {
+      pending?: PendingShape;
       forceChunkCheckpoint?: boolean;
       snapshotEndOffset?: ShapeLogOffset;
     }
@@ -941,11 +1012,13 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     if (!meta) {
       throw new Error(`Unknown shape handle "${handle}"`);
     }
+    const pending = options?.pending;
+    if (pending !== this.journal.pending.get(handle)) throw new Error("Shape changed during staging");
     const threshold =
       meta.chunkBytesThreshold ?? DEFAULT_CHUNK_BYTES_THRESHOLD;
-    let chunkBytes = this.currentChunkBytes.get(handle) ?? 0;
-    const checkpoints = this.getCheckpoints(handle);
-    const prevCount = this.getEntryCount(handle);
+    let chunkBytes = pending?.chunkBytes ?? this.currentChunkBytes.get(handle) ?? 0;
+    const checkpoints = pending ? [] : this.getCheckpoints(handle);
+    const prevCount = pending ? 0 : this.getEntryCount(handle);
 
     const {
       insertLog,
@@ -1028,6 +1101,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         let rowDelta = 0;
         for (let i = 0; i < rowMutations.length; i++) {
           const mut = rowMutations[i]!;
+          if (pending && !pending.emptyBase) this.journal.remember.run(handle,mut.key,handle,mut.key);
           if (mut.kind === "upsert") {
             const rowJson = JSON.stringify(mut.row);
             // Live updates usually replace an existing row. Log entries and mutations
@@ -1040,6 +1114,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             if (Number(inserted.changes) > 0) {
               rowDelta += 1;
             } else {
+              if (pending?.emptyBase) throw new Error("Unexpected duplicate inserted key");
               updateRow.run(rowJson, handle, mut.key);
             }
           } else {
@@ -1047,9 +1122,15 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             rowDelta -= Number(deleted.changes);
           }
         }
-        updateLatestOffset.run(latestOffset, chunkBytes, entries.length, rowDelta, handle);
+        if (pending) {
+          pending.rows += rowDelta;
+          pending.entries += entries.length;
+          pending.chunkBytes = chunkBytes;
+          pending.latest = latestOffset;
+        } else updateLatestOffset.run(latestOffset, chunkBytes, entries.length, rowDelta, handle);
       });
 
+      if (pending) return;
       meta.latestOffset = latestOffset;
       this.currentChunkBytes.set(handle, chunkBytes);
       this.entryCounts.set(handle, prevCount + entries.length);
@@ -1075,7 +1156,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       let lastReadOffset: ShapeLogOffset | null = null;
       let hasMore = false;
 
-      const iter = this.stmts.scanInitialChanges.iterate(handle) as Iterable<{
+      const iter = this.stmts.scanInitialChanges.iterate(handle, this.visibleBefore(handle)) as Iterable<{
         row_key: string;
         operation: string;
         offset_str: string;
@@ -1121,6 +1202,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     const rows = this.stmts.scanAfterChanges.all(
       handle,
+      this.visibleBefore(handle),
       txSort,
       opCol,
       limit + 1
@@ -1193,7 +1275,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       let sawCeilingRow = false;
       let hasMore = false;
 
-      const iter = this.stmts.scanInitialRawChunk.iterate(handle) as Iterable<{
+      const iter = this.stmts.scanInitialRawChunk.iterate(handle, this.visibleBefore(handle)) as Iterable<{
         tx_sort: string;
         op_offset: number;
         row_key: string;
@@ -1290,6 +1372,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     const iter = this.stmts.scanAfterRawChunk.iterate(
       handle,
+      this.visibleBefore(handle),
       txSort,
       opCol
     ) as Iterable<{
@@ -1358,6 +1441,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   getRowState(handle: string, rowKey: string): RowData | null {
+    const pending = this.journal.pending.get(handle);
+    if (pending?.emptyBase) return null;
+    if (pending) {
+      const old = this.journal.previous.get(handle,rowKey);
+      if (old) return old.row_json === null ? null : JSON.parse(old.row_json as string);
+    }
     const row = this.stmts.getRow.get(handle, rowKey) as
       | { row_json: string }
       | undefined;
@@ -1365,6 +1454,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   getAllRowStates(handle: string): ReadonlyMap<string, RowData> {
+    if (this.journal.pending.get(handle)?.emptyBase) return new Map();
     const rows = this.stmts.getAllRows.all(handle) as Array<{
       row_key: string;
       row_json: string;
@@ -1373,10 +1463,19 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     for (const r of rows) {
       map.set(r.row_key, JSON.parse(r.row_json) as RowData);
     }
+    const pending = this.journal.pending.get(handle);
+    if (pending) {
+      const rows = this.db.prepare("SELECT row_key,row_json FROM pending_rows WHERE handle=?").iterate(handle);
+      for (const r of rows) {
+        if (r.row_json === null) map.delete(r.row_key as string);
+        else map.set(r.row_key as string, JSON.parse(r.row_json as string));
+      }
+    }
     return map;
   }
 
   getRowKeys(handle: string): Iterable<string> {
+    if (this.journal.pending.has(handle)) return this.getAllRowStates(handle).keys();
     const rows = this.stmts.getRowKeys.all(handle) as Array<{ row_key: string }>;
     return rows.map((r) => r.row_key);
   }
@@ -1384,8 +1483,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   getEntryCount(handle: string): number {
     const cached = this.entryCounts.get(handle);
     if (cached !== undefined) return cached;
-    const row = this.stmts.countEntries.get(handle) as { cnt: number };
-    const count = Number(row?.cnt ?? 0);
+    const persisted = this.stmts.getRowCount.get(handle)?.log_count;
+    const count = Number(persisted ?? this.stmts.countEntries.get(handle, this.visibleBefore(handle))?.cnt ?? 0);
     this.entryCounts.set(handle, count);
     return count;
   }
@@ -1429,7 +1528,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     const total = this.getEntryCount(handle);
     const compactCount = total - keepTail;
-    if (compactCount <= 1) {
+    if (this.journal.pending.has(handle) || compactCount <= 1) {
       return { removedEntries: 0, remainingEntries: total };
     }
 
@@ -1589,6 +1688,10 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       this.stmts.deleteChunksByHandle.run(handle);
       this.stmts.deleteRowsByHandle.run(handle);
       this.stmts.deleteShapeByHandle.run(handle);
+      if (this.journal.pending.has(handle)) {
+        // An explicit deletion must not let rollback resurrect the old rows.
+        this.db.prepare("DELETE FROM pending_shapes WHERE handle=?").run(handle);
+      }
     });
     this.metaCache.delete(handle);
     this.checkpointsCache.delete(handle);

@@ -12,6 +12,9 @@
  * - Per-query fault isolation (`isolateQueryError` -> `409 must-refetch`)
  */
 
+import { SqliteShapeLogStore } from "../storage/sqlite.ts";
+import type { PendingShape } from "../storage/staging.ts";
+import type { TransactionSpill } from "../pg/spill.ts";
 import { createHash, randomUUID } from "node:crypto";
 // @ts-ignore - `node:sqlite` is built into Node.js 24+ and Bun 1.4+
 import type { DatabaseSync } from "node:sqlite";
@@ -73,6 +76,7 @@ import {
   getCoercedNewRow,
   getCoercedOldRow,
   LiveQueryInstance,
+  StagedEvaluationError,
   recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
   type LiveQueryRollbackPoint,
@@ -1536,7 +1540,7 @@ export class LiveQueryManager {
   }
 
   private retireIdleInstance(inst: LiveQueryInstance, evict: boolean): boolean {
-    if (inst.isInvalidated() || inst.hasActiveConsumers() || this.inflightWakes.has(inst.handle)) {
+    if (this.staging?.handles.has(inst) || inst.isInvalidated() || inst.hasActiveConsumers() || this.inflightWakes.has(inst.handle)) {
       return false;
     }
     if (!evict) return !inst.isHibernated() && this.hibernateInstanceInternal(inst);
@@ -1922,6 +1926,119 @@ export class LiveQueryManager {
             }
           : undefined;
       this.store.setLastAppliedLsn(tx.lsn, commit);
+    }
+  }
+
+  private staging?: { handles: Set<LiveQueryInstance>; done: Promise<void> };
+
+  /** Only the replication loop calls this, in commit order. Never acknowledge
+   * an oversized transaction until all affected shapes have published. */
+  async applySpilledTransaction(
+    tx: CommittedTransaction,
+    spill: TransactionSpill,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const store = this.store;
+    const tables = tx.refetchTables;
+    if (!tables || !(store instanceof SqliteShapeLogStore) || !this.ivmRollsBackWithStore) {
+      this.applyTransaction(tx);
+      return;
+    }
+    if (this.staging) throw new Error("Overlapping replication transactions");
+    const saved = store.getLastAppliedCommit();
+    if (
+      saved &&
+      saved.lsn === tx.lsn &&
+      saved.xid === tx.xid &&
+      saved.commitRecordLsn === tx.commitRecordLsn &&
+      saved.commitTimestampUs === tx.commitTimestampUs
+    )
+      return;
+
+    const keys = this.partitions.expandTruncatedTables(tables);
+    const handles = new Set<LiveQueryInstance>();
+    for (const key of keys) {
+      for (const inst of this.tableRouters.get(key)?.all ?? []) handles.add(inst);
+    }
+    // A stateful circuit or an unfinished snapshot needs the complete original
+    // transaction. Retire the affected set atomically rather than applying a prefix.
+    if (
+      keys.size !== tables.size ||
+      [...keys].some((k) => this.partitions.getRootForPartition(k)) ||
+      this.inflightCreates.size ||
+      this.inFlightWalBuffers.size ||
+      this.inFlightPhase2ByHandle.size ||
+      [...keys].some((k) => this.sharedJoinsByTable.get(k)?.size) ||
+      [...handles].some((inst) => !inst.canStage() || this.inflightWakes.has(inst.handle))
+    ) {
+      this.refetchOversizedCommit(tx, tables);
+      return;
+    }
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.staging = { handles, done };
+    const epoch = this.resetEpoch;
+    const staged = new Map<LiveQueryInstance, PendingShape | undefined>();
+    const failed = new Map<LiveQueryInstance, Error>();
+    const check = (inst: LiveQueryInstance) => {
+      signal?.throwIfAborted();
+      if (
+        this.resetEpoch !== epoch ||
+        this.byHandle.get(inst.handle) !== inst ||
+        !inst.canStage()
+      ) {
+        throw new Error("Subscription changed during staged replication");
+      }
+    };
+    try {
+      await store.stageTransaction(
+        async () => {
+          for (const inst of handles) {
+            check(inst);
+            try {
+              staged.set(inst, await inst.stageChanges(tx, spill, store, () => check(inst)));
+            } catch (err) {
+              check(inst);
+              if (!(err instanceof StagedEvaluationError) || isStorageWriteError(err)) throw err;
+              failed.set(inst, err);
+            }
+          }
+        },
+        () => {
+          signal?.throwIfAborted();
+          for (const [inst, pending] of staged) {
+            check(inst);
+            if (pending?.entries) this.ivmStore.updateQueryLastAppliedLsn(inst.handle, tx.lsn);
+          }
+          for (const inst of failed.keys()) {
+            check(inst);
+            store.deleteShape(inst.handle);
+            this.ivmStore.deleteQueryAll(inst.handle);
+          }
+          this.saveCommitPosition(tx);
+        },
+        () => {
+          if (tx.lsn > this.globalLastSeenLsn) this.globalLastSeenLsn = tx.lsn;
+          for (const [inst, pending] of staged) inst.publishChanges(tx.lsn, pending);
+          for (const [inst, pending] of staged) if (pending?.entries) inst.notifyPublished();
+          for (const [inst, err] of failed) this.isolateQueryError(inst, err);
+        }
+      );
+      // Compaction is maintenance. A failure here must not replay a durable commit.
+      for (const [inst, pending] of staged) {
+        if (!pending) continue;
+        try {
+          inst.compactPublished(pending);
+        } catch (err) {
+          if (isStorageWriteError(err)) break;
+          this.isolateQueryError(inst, err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    } finally {
+      this.staging = undefined;
+      release();
     }
   }
 
@@ -2761,6 +2878,7 @@ export class LiveQueryManager {
   }
 
   private hibernateInstanceInternal(inst: LiveQueryInstance): boolean {
+    if (this.staging?.handles.has(inst)) return false;
     const ok = inst.hibernate();
     if (ok) {
       this.detachSharedJoinsForHandle(inst.handle);
@@ -2895,7 +3013,7 @@ export class LiveQueryManager {
     inst: LiveQueryInstance,
     nowMs: number
   ): boolean {
-    if (this.inflightWakes.has(inst.handle)) return false;
+    if (this.staging?.handles.has(inst) || this.inflightWakes.has(inst.handle)) return false;
     if (nowMs - inst.getLastAccessedAtMs() < this.queryInUseGraceMs) {
       return false;
     }
@@ -3202,6 +3320,12 @@ export class LiveQueryManager {
       return existing;
     }
 
+    // A fresh snapshot can already see the commit being staged. Keep existing
+    // readers live, but defer new snapshots until publication or rollback.
+    if (this.staging) {
+      await this.staging.done;
+      return this.ensureInstanceWithSnapshotSlot(queryKey, sql, params, handed, principalId, shapeConfig, defaultSchema);
+    }
     const inflight = this.inflightCreates.get(queryKey);
     if (inflight) {
       if (handed) this.returnSnapshotSlot();
