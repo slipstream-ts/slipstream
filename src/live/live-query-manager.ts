@@ -4962,7 +4962,8 @@ export class LiveQueryManager {
           }
         }
 
-        if (persistedIvm && persistedIvm.queryKey === meta.shapeKey) {
+        const canRestore = persistedIvm && persistedIvm.queryKey === meta.shapeKey;
+        if (canRestore) {
           for (const f of persistedIvm.fences) {
             this.recordKnownRelation(f.relation);
           }
@@ -4981,34 +4982,38 @@ export class LiveQueryManager {
               shapeConfig = { ...shapeConfig, whereFilter: restored.filter };
             }
           }
-          const pushdowns = extractTablePushdownPredicates({
-            parsed,
-            params,
-            defaultSchema: schema,
-            knownRelations: this.knownRelationsByName,
-          });
-          this.pushdownsByHandle.set(handle, pushdowns);
+        }
 
-          const inst = new LiveQueryInstance({
-            handle,
-            queryKey: meta.shapeKey,
-            sql: parsed.sql,
-            params,
-            defaultSchema: schema,
-            baseTables: parsed.baseTables,
-            store: this.store,
-            ivmStore: this.ivmStore,
-            enableSharedRightJoin: true,
-            parsedSelect: parsed,
-            pushdownByTable: pushdowns,
-            chunkBytesThreshold:
-              meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
-            autoCompactThreshold: this.autoCompactThreshold,
-            autoCompactKeepTail: this.autoCompactKeepTail,
-            maxQueryWorkBudget: this.maxQueryWorkBudget,
-            shapeConfig,
-          });
+        const pushdowns = extractTablePushdownPredicates({
+          parsed,
+          params,
+          defaultSchema: schema,
+          knownRelations: this.knownRelationsByName,
+        });
+        this.pushdownsByHandle.set(handle, pushdowns);
 
+        const createInstance = () => new LiveQueryInstance({
+          handle,
+          queryKey: meta.shapeKey,
+          sql: parsed.sql,
+          params,
+          defaultSchema: schema,
+          baseTables: parsed.baseTables,
+          store: this.store,
+          ivmStore: this.ivmStore,
+          enableSharedRightJoin: true,
+          parsedSelect: parsed,
+          pushdownByTable: pushdowns,
+          chunkBytesThreshold:
+            meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
+          autoCompactThreshold: this.autoCompactThreshold,
+          autoCompactKeepTail: this.autoCompactKeepTail,
+          maxQueryWorkBudget: this.maxQueryWorkBudget,
+          shapeConfig,
+        });
+
+        if (canRestore) {
+          const inst = createInstance();
           if (
             inst.rehydrateFromPersistedIvmState(persistedIvm) &&
             this.tryRestoreSharedJoinsFromDisk(inst, pushdowns)
@@ -5035,35 +5040,9 @@ export class LiveQueryManager {
           }
         }
 
-        // Fallback: Streaming pushed-down snapshot reconciliation against `ShapeLogStore`
-        const pushdowns = extractTablePushdownPredicates({
-          parsed,
-          params,
-          defaultSchema: schema,
-          knownRelations: this.knownRelationsByName,
-        });
-        this.pushdownsByHandle.set(handle, pushdowns);
-
-        const inst = new LiveQueryInstance({
-          handle,
-          queryKey: meta.shapeKey,
-          sql: parsed.sql,
-          params,
-          defaultSchema: schema,
-          baseTables: parsed.baseTables,
-          store: this.store,
-          ivmStore: this.ivmStore,
-          enableSharedRightJoin: true,
-          parsedSelect: parsed,
-          pushdownByTable: pushdowns,
-          chunkBytesThreshold:
-            meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
-          autoCompactThreshold: this.autoCompactThreshold,
-          autoCompactKeepTail: this.autoCompactKeepTail,
-          maxQueryWorkBudget: this.maxQueryWorkBudget,
-          shapeConfig,
-        });
-
+        // A failed restore may have populated part of the circuit. Reconcile
+        // the fallback snapshot with a fresh instance and the same predicates.
+        const inst = createInstance();
         const walBuf = this.createInFlightWalBuffer(
           parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
           pushdowns,
