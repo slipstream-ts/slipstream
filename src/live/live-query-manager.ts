@@ -76,6 +76,7 @@ import {
   recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
   type LiveQueryRollbackPoint,
+  type StatelessRehydrateOp,
   type PreCoercedChangeCache,
   type TableSnapshotMeta,
 } from "./live-query-instance.ts";
@@ -1075,6 +1076,7 @@ export class LiveQueryManager {
   private readonly chunkBytesThreshold?: number;
   private readonly onQueryError?: (handle: string, error: Error) => void;
 
+  private readonly pendingRelations = new Map<string, Promise<RelationInfo | null>>();
   // The validation read can also supply publication and snapshot metadata for
   // this exact creation attempt. Never reuse it after queueing or a reset.
   private readonly validatedRelations = new WeakMap<ShapeWireConfig, { epoch: number; relation: RelationInfo }>();
@@ -1140,6 +1142,7 @@ export class LiveQueryManager {
   private resetEpoch = 0;
   private draining = false;
   private rehydratedPromise: Promise<void> | null = null;
+  private idleSweepPending = false;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
@@ -1253,14 +1256,7 @@ export class LiveQueryManager {
     if (activeTtls.length > 0) {
       const minTtl = Math.min(...activeTtls);
       const intervalMs = Math.max(50, Math.min(30_000, Math.floor(minTtl / 2)));
-      this.idleSweepTimer = setInterval(() => {
-        if (this.abandonedQueryTtlMs !== undefined && this.abandonedQueryTtlMs > 0) {
-          this.evictAbandonedQueries();
-        }
-        if (this.idleQueryTtlMs !== undefined && this.idleQueryTtlMs > 0) {
-          this.hibernateIdleQueries();
-        }
-      }, intervalMs);
+      this.idleSweepTimer = setInterval(() => this.scheduleIdleSweep(), intervalMs);
       this.idleSweepTimer.unref?.();
     }
   }
@@ -1470,6 +1466,10 @@ export class LiveQueryManager {
     return this.byHandle.get(handle);
   }
 
+  public getByQueryKey(key: string): LiveQueryInstance | undefined {
+    return this.byQueryKey.get(key);
+  }
+
   public listActiveHandles(): string[] {
     return [...this.byHandle.values()]
       .filter((inst) => !inst.isHibernated() && !inst.isInvalidated())
@@ -1495,6 +1495,57 @@ export class LiveQueryManager {
     return this.hibernateInstanceInternal(inst);
   }
 
+  // Walk the map in place. Cap the pass at its original size so a steady
+  // stream of new handles cannot extend it forever. Each SQLite operation
+  // is synchronous, so the time budget is checked between handles.
+  private scheduleIdleSweep(): void {
+    if (this.idleSweepPending || this.closed || this.draining) return;
+    this.idleSweepPending = true;
+    const now = Date.now();
+    const expire = (this.abandonedQueryTtlMs ?? 0) > 0 ? this.abandonedQueryTtlMs! : Infinity;
+    const idle = (this.idleQueryTtlMs ?? 0) > 0 ? this.idleQueryTtlMs! : Infinity;
+    const instances = this.byHandle.values();
+    let remaining = this.byHandle.size;
+    const run = () => {
+      if (this.closed || this.draining) return;
+      const deadline = performance.now() + 4;
+      let budget = 32;
+      while (remaining > 0) {
+        const next = instances.next();
+        if (next.done) break;
+        remaining--;
+        const inst = next.value;
+        try {
+          const age = now - inst.getLastAccessedAtMs();
+          if (age >= expire) {
+            this.retireIdleInstance(inst, true);
+          } else if (age >= idle) {
+            this.retireIdleInstance(inst, false);
+          }
+        } catch (err) {
+          console.warn("Idle query cleanup failed", err);
+        }
+        if (remaining > 0 && (--budget === 0 || performance.now() >= deadline)) {
+          setImmediate(run).unref();
+          return;
+        }
+      }
+      this.idleSweepPending = false;
+    };
+    run();
+  }
+
+  private retireIdleInstance(inst: LiveQueryInstance, evict: boolean): boolean {
+    if (inst.isInvalidated() || inst.hasActiveConsumers() || this.inflightWakes.has(inst.handle)) {
+      return false;
+    }
+    if (!evict) return !inst.isHibernated() && this.hibernateInstanceInternal(inst);
+    this.unregisterInstance(inst);
+    inst.invalidate();
+    this.store.deleteShape(inst.handle);
+    return true;
+  }
+
   /**
    * Hibernates all queries with `0` active waiters that haven't been accessed within `idleQueryTtlMs`
    * (or immediately if `idleQueryTtlMs` is omitted / `0` when invoked manually with `nowMs`).
@@ -1504,18 +1555,8 @@ export class LiveQueryManager {
     const ttl = this.idleQueryTtlMs ?? 0;
     let count = 0;
     for (const inst of this.byHandle.values()) {
-      if (
-        inst.isHibernated() ||
-        inst.isInvalidated() ||
-        inst.hasActiveConsumers() ||
-        this.inflightWakes.has(inst.handle)
-      ) {
-        continue;
-      }
-      if (nowMs - inst.getLastAccessedAtMs() >= ttl) {
-        if (this.hibernateInstanceInternal(inst)) {
-          count++;
-        }
+      if (nowMs - inst.getLastAccessedAtMs() >= ttl && this.retireIdleInstance(inst, false)) {
+        count++;
       }
     }
     return count;
@@ -1534,18 +1575,8 @@ export class LiveQueryManager {
     const ttl = ttlOverrideMs ?? this.abandonedQueryTtlMs;
     if (ttl === undefined || ttl < 0) return 0;
     let evicted = 0;
-    for (const inst of [...this.byHandle.values()]) {
-      if (
-        inst.isInvalidated() ||
-        inst.hasActiveConsumers() ||
-        this.inflightWakes.has(inst.handle)
-      ) {
-        continue;
-      }
-      if (nowMs - inst.getLastAccessedAtMs() >= ttl) {
-        this.unregisterInstance(inst);
-        inst.invalidate();
-        this.store.deleteShape(inst.handle);
+    for (const inst of this.byHandle.values()) {
+      if (nowMs - inst.getLastAccessedAtMs() >= ttl && this.retireIdleInstance(inst, true)) {
         evicted++;
       }
     }
@@ -1690,6 +1721,19 @@ export class LiveQueryManager {
     this.enforceMaxActiveQueries(inst.handle);
   }
 
+  // Share only the catalog read. Filters, authorization and admission stay per
+  // request. A post-queue check must never join a pre-queue validation read.
+  private readRelation(schema: string, table: string, stage: "validate" | "publish") {
+    const key = JSON.stringify([stage, schema, table]);
+    const pending = this.pendingRelations.get(key);
+    if (pending) return pending;
+    const read = this.snapshotProvider.getRelationInfo!(schema, table).finally(() => {
+      if (this.pendingRelations.get(key) === read) this.pendingRelations.delete(key);
+    });
+    this.pendingRelations.set(key, read);
+    return read;
+  }
+
   /**
    * Resolves or creates a `/v1/shape` subscription directly on the unified `LiveQueryManager`
    * engine by compiling `def` into `SELECT <cols> FROM "schema"."table" [WHERE <where>]`
@@ -1728,7 +1772,7 @@ export class LiveQueryManager {
     let storedDef = def;
     let relation: RelationInfo | null = null;
     if (this.snapshotProvider.getRelationInfo) {
-      relation = await this.snapshotProvider.getRelationInfo(def.schema, def.table);
+      relation = await this.readRelation(def.schema, def.table, "validate");
       if (!relation) {
         throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
       }
@@ -2325,6 +2369,7 @@ export class LiveQueryManager {
   public invalidateQueriesForRelations(
     relations: Iterable<{ oid?: number; schema: string; table: string }>
   ): void {
+    this.pendingRelations.clear();
     const keysToInvalidate = new Set<string>();
     for (const rel of relations) {
       keysToInvalidate.add(`${rel.schema}.${rel.table}`);
@@ -2352,6 +2397,7 @@ export class LiveQueryManager {
    */
   public resetAllShapes(newBaselineLsn?: bigint): number {
     this.resetEpoch++;
+    this.pendingRelations.clear();
     if (newBaselineLsn !== undefined && newBaselineLsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = newBaselineLsn;
     }
@@ -2370,6 +2416,7 @@ export class LiveQueryManager {
 
   public resetAllQueries(newBaselineLsn?: bigint): number {
     this.resetEpoch++;
+    this.pendingRelations.clear();
     if (newBaselineLsn !== undefined) {
       this.globalLastSeenLsn = newBaselineLsn;
     }
@@ -2463,6 +2510,7 @@ export class LiveQueryManager {
   public invalidateQueriesBuiltOn(relations: Iterable<RelationInfo>): void {
     const stale = new Set(relations);
     if (stale.size === 0) return;
+    this.pendingRelations.clear();
     for (const inst of [...this.byHandle.values()]) {
       if (inst.isInvalidated()) continue;
       const rel = inst.getTableRelations().find((r) => stale.has(r));
@@ -2478,6 +2526,7 @@ export class LiveQueryManager {
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
+    this.pendingRelations.clear();
     const keys = new Set<string>([
       `${evt.current.schema}.${evt.current.table}`,
     ]);
@@ -3211,7 +3260,7 @@ export class LiveQueryManager {
         const rel = validated?.epoch === expectedEpoch &&
           validated.relation.schema === qt.schema && validated.relation.table === qt.table
           ? validated.relation
-          : await this.snapshotProvider.getRelationInfo(qt.schema, qt.table);
+          : await this.readRelation(qt.schema, qt.table, "publish");
         if (rel) {
           this.recordKnownRelation(rel);
           preRels.push({ oid: rel.oid, schema: rel.schema, table: rel.table });
@@ -3380,12 +3429,7 @@ export class LiveQueryManager {
       );
 
     const seenStatelessKeys = new Set<string>();
-    const statelessRehydrateOps: Array<{
-      operation: "insert" | "update";
-      key: string;
-      value: RowData;
-      oldValue?: RowData;
-    }> = [];
+    const statelessRehydrateOps: Array<StatelessRehydrateOp> = [];
 
     if (canStreamDirect && this.snapshotProvider.queryTableSnapshotStream) {
       // Seed provisional relation metadata; exact LSN / pgSnapshot per table updates as streams run!

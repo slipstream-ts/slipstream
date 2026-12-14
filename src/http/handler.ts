@@ -164,6 +164,39 @@ export function createElectricCoreHandler(
     );
   }
 
+  const isDraining = () => shapeManager.isDraining;
+
+  // Share the methods across subscribers without retaining a request closure
+  // or caching extra state for idle shapes.
+  class ShapeSource implements SyncStreamSource {
+    readonly shape: ShapeHandleView;
+    readonly definition: ShapeDefinition;
+
+    constructor(shape: ShapeHandleView, definition: ShapeDefinition) {
+      this.shape = shape;
+      this.definition = definition;
+    }
+
+    get handle() { return this.shape.handle; }
+    get isInvalidated() { return this.shape.isInvalidated; }
+    get nextHandleAfterInvalidation() { return this.shape.nextHandleAfterInvalidation; }
+    getLatestOffset() { return this.shape.currentOffset; }
+    getSchemaJson() { return this.shape.currentSchemaJson; }
+    getGlobalLastSeenLsnString() {
+      return shapeManager.getGlobalLastSeenLsnString(this.shape.lastSeenLsn);
+    }
+    readChunkRaw(afterOffset: string, limit: number) {
+      return this.shape.readChunkRaw(afterOffset, limit);
+    }
+    waitForChanges(afterOffset: string, timeoutMs: number, signal?: AbortSignal) {
+      return this.shape.waitForChanges(afterOffset, timeoutMs, signal);
+    }
+    async recreateOnInvalidation() {
+      return (await shapeManager.getOrCreateShape(this.definition)).handle;
+    }
+    holdForBacklog() { return shapeManager.holdForBacklog?.() ?? null; }
+  }
+
   return async function handleCoreRequest(
     req: ElectricRequestView
   ): Promise<ElectricResponsePlan> {
@@ -765,28 +798,6 @@ export function createElectricCoreHandler(
       );
     }
 
-    const syncSource: SyncStreamSource = {
-      handle: shape.handle,
-      get isInvalidated() {
-        return shape.isInvalidated;
-      },
-      get nextHandleAfterInvalidation() {
-        return shape.nextHandleAfterInvalidation;
-      },
-      getLatestOffset: () => shape.currentOffset,
-      getSchemaJson: () => shape.currentSchemaJson,
-      getGlobalLastSeenLsnString: () =>
-        shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn),
-      readChunkRaw: (afterOffset, limit) => shape.readChunkRaw(afterOffset, limit),
-      waitForChanges: (afterOffset, timeoutMs, signal) =>
-        shape.waitForChanges(afterOffset, timeoutMs, signal),
-      recreateOnInvalidation: async () => {
-        const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-        return fresh.handle;
-      },
-      holdForBacklog: () => shapeManager.holdForBacklog?.() ?? null,
-    };
-
     // `offset=-1` with `log=changes_only`: emit initial `snapshot-end` at `initialSnapshotEndOffset`
     if (parsedReq.offset === "-1" && parsedReq.logMode === "changes_only") {
       const pgSnap = shape.currentPgSnapshot ?? {
@@ -827,7 +838,7 @@ export function createElectricCoreHandler(
     }
 
     const streamPlan = await serveSyncStreamPlan({
-      source: syncSource,
+      source: new ShapeSource(shape, parsedReq.definition),
       method,
       signal: req.getSignal(),
       offset: parsedReq.offset,
@@ -839,7 +850,7 @@ export function createElectricCoreHandler(
       livePollTimeoutMs,
       sseHeartbeatIntervalMs,
       sseTimeoutMs,
-      isDraining: () => shapeManager.isDraining,
+      isDraining,
       sendCacheHeaders,
       cacheMaxAge,
       cacheStaleAge,
@@ -873,8 +884,12 @@ export function createElectricCoreHandler(
 export function createElectricHttpHandler(
   options: ElectricHttpHandlerOptions
 ): (request: Request) => Promise<Response> {
-  const coreHandler = createElectricCoreHandler(options);
+  return webHandlerFromCore(createElectricCoreHandler(options));
+}
 
+export function webHandlerFromCore(
+  coreHandler: ReturnType<typeof createElectricCoreHandler>
+): (request: Request) => Promise<Response> {
   return async function handleRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const hasBody = request.body !== null;

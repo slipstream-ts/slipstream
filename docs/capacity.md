@@ -40,7 +40,10 @@ or Docker reports incorrect limits, a stopped server, OOM or restart. Download t
 per-job artifact for the resolved stack, limits, server version, state, summary,
 `capacity.json` (decision and thresholds) and `step-*.json` (raw load reports).
 Raw load SLOs omit the additional capacity checks. The load report environment
-describes the runner. Remote RSS is unavailable.
+describes the runner. Remote RSS is unavailable. When the runner exposes the kernel high-water
+mark, the summary and `peak-bytes.txt` report peak memory charged to the server
+container across the entire ramp. This includes file cache and startup. It cannot
+identify which step peaked or how much anonymous memory was retained.
 
 ## Landing page review
 

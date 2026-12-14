@@ -28,6 +28,7 @@ import {
   preloadShape,
   type DocumentVisibilityTarget,
   type MinimalReactRuntime,
+  type ShapeLogMessage,
 } from "../src/client/index.ts";
 import {
   SqliteShapeLogStore,
@@ -270,6 +271,35 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     }
 
     assert.equal(visited.size >= 6, true);
+  });
+
+  it("removes consecutive matching tags and rows while retaining partial matches", async () => {
+    const stream = new ShapeStream({
+      url: "http://electric.local/v1/shape",
+      params: { table: "items" },
+      autoStart: false,
+    });
+    let emit!: Parameters<ShapeStream["subscribe"]>[0];
+    stream.subscribe = (callback) => {
+      emit = callback;
+      return () => {};
+    };
+    const shape = new Shape(stream);
+    try {
+      await emit([
+        { key: "a", offset: "1_0", value: { id: 1 }, headers: { operation: "insert", tags: ["x|1", "y|2"] } },
+        { key: "b", offset: "1_1", value: { id: 2 }, headers: { operation: "insert", tags: ["x|3"] } },
+        { key: "c", offset: "1_2", value: { id: 3 }, headers: { operation: "insert", tags: ["x|4", "z|1"] } },
+        { key: "d", offset: "1_3", value: { id: 4 }, headers: { operation: "insert" } },
+        { headers: { event: "move-out", patterns: [{ pos: 0, value: "x" }, { pos: 1, value: "2" }] } },
+        { headers: { control: "up-to-date" } },
+      ]);
+      assert.deepEqual(shape.currentRows, [{ id: 3 }, { id: 4 }]);
+      await emit([{ headers: { event: "move-out", patterns: [{ pos: 1, value: "1" }] } }]);
+      assert.deepEqual(shape.currentRows, [{ id: 4 }]);
+    } finally {
+      shape.unsubscribe();
+    }
   });
 
   it("preserves insertion order and mixed ranks for stores and direct stream subscribers", async () => {
@@ -774,7 +804,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       },
     });
     const watchdog = createLiveRequestWatchdog(new AbortController().signal, false);
-    const batches: string[][] = [];
+    const batches: ShapeLogMessage[][] = [];
     try {
       await consumeSseStreamAtomic({
         body,
@@ -783,13 +813,25 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
         responseHeaderOffset: null,
         onMustRefetch: () => assert.fail("unexpected reset"),
         onUpToDateBatch(messages) {
-          batches.push(messages.map((msg) => "key" in msg ? msg.key : "control"));
+          batches.push(messages);
         },
       });
-      assert.deepEqual(batches, [["a", "b", "control"], ["control"]]);
+      assert.deepEqual(
+        batches.map((batch) => batch.map((msg) => "key" in msg ? msg.key : "control")),
+        [["a", "b", "control"], ["control"]]
+      );
     } finally {
       watchdog.stop();
     }
+  });
+
+  it("advances concrete offsets past sentinels while preserving equal or invalid candidates", () => {
+    assert.equal(advanceOffsetMonotonic("now", "0_0"), "0_0");
+    assert.equal(advanceOffsetMonotonic("-1", "now"), "-1");
+    assert.equal(advanceOffsetMonotonic("001_02", "1_2"), "001_02");
+    assert.equal(advanceOffsetMonotonic("1_2", "1_inf"), "1_inf");
+    assert.equal(advanceOffsetMonotonic("1_inf", "1_9007199254740992"), "1_inf");
+    assert.equal(advanceOffsetMonotonic("9007199254740992_inf", "9007199254740993_0"), "9007199254740993_0");
   });
 
   it("commits SSE batches atomically on up-to-date (#4836), preserves monotonic multi-op offsets (#4807), and recovers silent SSE streams via watchdog (#4840)", async () => {

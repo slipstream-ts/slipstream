@@ -17,8 +17,6 @@ import {
   isControlMessage,
   isEventMessage,
   type ChangeMessage,
-  type MovePattern,
-  type MoveTag,
   type ReplicaMode,
   type RowData,
   type ShapeLogMessage,
@@ -46,11 +44,6 @@ import {
 } from "./transport.ts";
 
 export { FetchBackoffError, parseRetryAfterMs };
-
-function doesTagMatchPattern(tag: MoveTag, pattern: MovePattern): boolean {
-  const parts = tag.split("|");
-  return parts[pattern.pos] === pattern.value;
-}
 
 export type ShapeHeaderValueProvider = ClientHeaderValueProvider;
 
@@ -196,6 +189,13 @@ export class ShapeStream {
         this.stop();
       }
     };
+  }
+
+  onClose(listener: () => void): () => void {
+    const { signal } = this.engine.lifecycleAbort;
+    if (signal.aborted) listener();
+    else signal.addEventListener("abort", listener, { once: true });
+    return () => signal.removeEventListener("abort", listener);
   }
 
   onReset(listener: () => void): () => void {
@@ -483,9 +483,17 @@ export class ShapeStream {
   }
 
   private async emit(messages: ShapeLogMessage[]): Promise<void> {
+    // The cursor has already advanced. Deliver the batch to every observer
+    // before reporting the first failure through the existing error handler.
+    let failure: { error: unknown } | undefined;
     for (const sub of Array.from(this.subscribers)) {
-      await sub(messages);
+      try {
+        await sub(messages);
+      } catch (error) {
+        failure ??= { error };
+      }
     }
+    if (failure) throw failure.error;
   }
 }
 
@@ -518,10 +526,17 @@ export class Shape<T extends RowData = RowData> {
   private unsubscribeStream: (() => void) | null = null;
   private unsubscribeError: (() => void) | null = null;
   private readonly unsubscribeReset: () => void;
+  private readonly unsubscribeClose: () => void;
+  private closed = false;
   private ready: ReturnType<typeof createReadyPromise<T>> | undefined = createReadyPromise<T>();
 
   constructor(stream: ShapeStream) {
     this.stream = stream;
+    this.unsubscribeClose = this.stream.onClose(() => {
+      this.closed = true;
+      this.ready?.reject(new Error("Shape stream closed before initial sync completed"));
+      this.notifyStateListeners();
+    });
     this.unsubscribeReset = this.stream.onReset(() => {
       this.data.clear();
       this.rowTags.clear();
@@ -548,13 +563,11 @@ export class Shape<T extends RowData = RowData> {
 
         if (isEventMessage(msg)) {
           if (msg.headers.event === "move-out") {
-            for (const [key, tagSet] of Array.from(this.rowTags.entries())) {
-              for (const tag of Array.from(tagSet)) {
-                if (
-                  msg.headers.patterns.some((pat) =>
-                    doesTagMatchPattern(tag, pat)
-                  )
-                ) {
+            const { patterns } = msg.headers;
+            for (const [key, tagSet] of this.rowTags) {
+              for (const tag of tagSet) {
+                const parts = tag.split("|");
+                if (patterns.some(({ pos, value }) => parts[pos] === value)) {
                   tagSet.delete(tag);
                 }
               }
@@ -633,7 +646,7 @@ export class Shape<T extends RowData = RowData> {
   }
 
   get isLoading(): boolean {
-    return !this.stream.isUpToDate && this.stream.error === null;
+    return !this.closed && !this.stream.isUpToDate && this.stream.error === null;
   }
 
   get lastSyncedAt(): number | undefined {
@@ -669,6 +682,8 @@ export class Shape<T extends RowData = RowData> {
 
   unsubscribe(): void {
     this.ready?.reject(new Error("Shape unsubscribed before initial sync completed"));
+    this.closed = true;
+    this.unsubscribeClose();
     this.unsubscribeReset();
     this.unsubscribeError?.();
     this.unsubscribeError = null;

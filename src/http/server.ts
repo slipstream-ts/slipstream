@@ -55,11 +55,12 @@ import {
 } from "../pg/replication-control.ts";
 import {
   createElectricCoreHandler,
-  createElectricHttpHandler,
+  webHandlerFromCore,
   PayloadTooLargeError,
   rawJsonArrayExceedsChars,
   yieldRawJsonArraySlices,
   type ElectricHttpHandlerOptions,
+  type ElectricResponsePlan,
 } from "./handler.ts";
 import {
   loadElectricAuthFile,
@@ -68,7 +69,7 @@ import {
   type NormalizedElectricAuth,
 } from "./auth.ts";
 import {
-  createLiveQueryHttpHandler,
+  createLiveQueryCoreHandler,
   type ElectricLiveQueryAuthFn,
   type LiveQueryHttpHandlerOptions,
 } from "../live/http-handler.ts";
@@ -141,6 +142,7 @@ export interface ElectricServerConfig {
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
   snapshotWorkerPoolSize?: number;
+  /** Rows per snapshot cursor fetch. Defaults to ELECTRIC_SNAPSHOT_BATCH_SIZE or 2000. */
   snapshotBatchSize?: number;
   onShapeError?: (handle: string, error: Error) => void;
   onQueryError?: (handle: string, error: Error) => void;
@@ -224,6 +226,8 @@ export async function startElectricServer(
 ): Promise<RunningElectricServer> {
   // Read before anything is opened, so a bad value fails the start without leaving a store open.
   const liveQueryLimits = {
+    idleQueryTtlMs: config.idleQueryTtlMs ?? envInteger("ELECTRIC_LIVE_IDLE_MS"),
+    abandonedQueryTtlMs: config.abandonedQueryTtlMs ?? envInteger("ELECTRIC_LIVE_EXPIRE_MS"),
     maxPersistedQueries:
       config.maxPersistedQueries ?? envInteger("ELECTRIC_LIVE_MAX_QUERIES"),
     maxPersistedQueriesPerPrincipal:
@@ -232,6 +236,13 @@ export async function startElectricServer(
     queryInUseGraceMs:
       config.queryInUseGraceMs ?? envInteger("ELECTRIC_LIVE_QUERY_GRACE_MS"),
   };
+  const snapshotBatchSize = config.snapshotBatchSize ?? envInteger("ELECTRIC_SNAPSHOT_BATCH_SIZE");
+  // A portal Execute uses a signed 32-bit row count. Zero also prevents
+  // array-backed snapshot providers from advancing to the next batch.
+  if (snapshotBatchSize !== undefined &&
+      (!Number.isInteger(snapshotBatchSize) || snapshotBatchSize < 1 || snapshotBatchSize > 0x7fffffff)) {
+    throw new Error("snapshotBatchSize (ELECTRIC_SNAPSHOT_BATCH_SIZE) must be an integer from 1 to 2147483647");
+  }
   const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
     ? normalizeElectricAuth(config.auth)
     : config.authFile
@@ -335,9 +346,7 @@ export async function startElectricServer(
     rehydrateMode:
       config.liveQueryRehydrateMode ??
       (config.databaseUrl ? "persisted" : "resnapshot"),
-    snapshotBatchSize: config.snapshotBatchSize,
-    idleQueryTtlMs: config.idleQueryTtlMs,
-    abandonedQueryTtlMs: config.abandonedQueryTtlMs,
+    snapshotBatchSize,
     maxActiveQueries: config.maxActiveQueries,
     autoCompactThreshold: config.autoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
@@ -548,8 +557,8 @@ export async function startElectricServer(
         }
       : resolvedAuth;
 
-  const handlerOptions: ElectricHttpHandlerOptions = {
-    liveQueryManager,
+  const coreHandler = createElectricCoreHandler({
+    shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
@@ -569,12 +578,10 @@ export async function startElectricServer(
     auth: effectiveShapeAuth,
     corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
-  };
+  });
+  const shapeHandler = webHandlerFromCore(coreHandler);
 
-  const shapeHandler = createElectricHttpHandler(handlerOptions);
-  const coreHandler = createElectricCoreHandler(handlerOptions);
-
-  const liveQueryHandler = createLiveQueryHttpHandler({
+  const queryCore = createLiveQueryCoreHandler({
     liveQueryManager,
     onStorageWriteError: () => {
       storageFailedAt = performance.now();
@@ -599,6 +606,7 @@ export async function startElectricServer(
       config.authorizeDeleteQuery ?? resolvedAuth?.onDeleteQuery,
   });
 
+  const liveQueryHandler = webHandlerFromCore(queryCore);
   let inFlightHandlerCalls = 0;
   let onHandlerCallDone: (() => void) | null = null;
   let getOpenConnections: (() => number) | undefined;
@@ -704,6 +712,7 @@ export async function startElectricServer(
     };
   }
 
+  const initialPages = new InitialPageQueue();
   const gzipAsync = promisify(zlib.gzip);
   const utf8BodyDecoder = new TextDecoder();
   const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
@@ -784,6 +793,7 @@ export async function startElectricServer(
     res.once("close", markDone);
     res.once("finish", markDone);
 
+    let hasSnapshotSlot = false;
     let cleanupAbortListeners: (() => void) | null = null;
     try {
       const method = req.method ?? "GET";
@@ -864,7 +874,7 @@ export async function startElectricServer(
           (authorityHeader !== undefined &&
             authorityHeader.toLowerCase() !== hostHeader.toLowerCase()));
 
-      const parsedUrl = hostMismatchOrInvalid
+      let parsedUrl = hostMismatchOrInvalid
         ? null
         : parseRequestTarget(rawUrl, effectiveHost, defaultOrigin, scheme);
 
@@ -971,7 +981,7 @@ export async function startElectricServer(
         if (authorityHeader && !headersInit.has("host")) {
           headersInit.set("host", authorityHeader);
         }
-        return new Request(parsedUrl.href, {
+        return new Request(parsedUrl!.href, {
           method,
           headers: headersInit,
           body:
@@ -982,25 +992,10 @@ export async function startElectricServer(
         });
       };
 
-      if (parsedUrl.pathname === "/v1/query") {
-        if (method !== "GET" && method !== "HEAD" && method !== "DELETE") {
-          await readBodyBuffer();
-        }
-        const liveRes = await liveQueryHandler(buildWebRequest());
-        await sendCustomWebResponse(
-          req,
-          res,
-          isH2,
-          liveRes,
-          getSignal,
-          gzipAsync
-        );
-        return;
-      }
-
+      const isQuery = parsedUrl.pathname === "/v1/query";
       // Pre-read POST body before invoking auth / `authorizeRequest` hooks so `toWebRequest()` stays synchronous
       if (
-        (config.authorizeRequest || effectiveShapeAuth) &&
+        (isQuery || config.authorizeRequest || effectiveShapeAuth) &&
         method !== "GET" &&
         method !== "HEAD" &&
         method !== "DELETE"
@@ -1008,7 +1003,8 @@ export async function startElectricServer(
         await readBodyBuffer();
       }
 
-      const plan = await coreHandler({
+      const handle = isQuery ? queryCore : coreHandler;
+      let plan: ElectricResponsePlan | null = await handle({
         method,
         url: parsedUrl,
         getHeader(lowerName) {
@@ -1072,6 +1068,10 @@ export async function startElectricServer(
         case "raw-json-array": {
           const { rawItems, trailingJson } = plan.body;
           if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
+            if (parsedUrl.searchParams.get("offset") === "-1") {
+              hasSnapshotSlot = await initialPages.acquire(getSignal());
+              if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
+            }
             const text =
               rawItems.length === 0
                 ? trailingJson
@@ -1105,9 +1105,16 @@ export async function startElectricServer(
           return;
         }
         case "sse": {
+          // Hooks are done. Release request parsing state and response headers before
+          // suspending this handler for the lifetime of the event stream.
+          lazyWebReq = null;
+          parsedUrl = null;
+          cachedBodyBuf = null;
           res.writeHead(plan.status, plan.headers);
           flushHeadersCompat(res);
-          await plan.body.send((frame) => writeBackpressured(res, frame), plan.body.signal);
+          const { send, signal } = plan.body;
+          plan = null;
+          await send((frame) => writeBackpressured(res, frame), signal);
           if (!res.writableEnded && !isResponseDestroyed(res)) res.end();
           return;
         }
@@ -1188,6 +1195,7 @@ export async function startElectricServer(
         );
       }
     } finally {
+      if (hasSnapshotSlot) initialPages.release();
       if (cleanupAbortListeners) {
         (cleanupAbortListeners as () => void)();
       }
@@ -1433,12 +1441,14 @@ export async function startElectricServer(
 /**
  * Resolves only after the event loop has polled for I/O, so pending connections have been
  * accepted and pending socket data read. A promise continuation that runs from a timer
- * callback has not seen I/O that arrived since the previous poll. Node polls before the
- * first `setImmediate` callback; Bun only between two, so wait for two.
+ * callback has not seen I/O that arrived since the previous poll. Bun can run chained
+ * immediates without polling under load, so cross a timer tick there before closing.
  */
 async function afterPendingIo(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) =>
+    "Bun" in globalThis ? setTimeout(resolve, 1) : setImmediate(resolve)
+  );
 }
 
 type HttpNodeRequest = http.IncomingMessage | http2.Http2ServerRequest;
@@ -2078,6 +2088,43 @@ async function sendCustomWebResponse(
   res.end(rawBuf);
 }
 
+// A pending gzip owns native buffers even while waiting for a worker. Bound
+// the initial pages being encoded per server and drop disconnected waiters.
+class InitialPageQueue {
+  private available = 32;
+  private readonly waiting = new Set<() => void>();
+
+  async acquire(signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false;
+    if (this.available > 0) {
+      this.available--;
+      return true;
+    }
+    return new Promise<boolean>((resolve) => {
+      const admit = () => {
+        signal.removeEventListener("abort", cancel);
+        resolve(true);
+      };
+      const cancel = () => {
+        this.waiting.delete(admit);
+        resolve(false);
+      };
+      this.waiting.add(admit);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+  }
+
+  release(): void {
+    const next = this.waiting.values().next().value;
+    if (next) {
+      this.waiting.delete(next);
+      next();
+    } else {
+      this.available++;
+    }
+  }
+}
+
 function addVaryAcceptEncoding(headers: Record<string, string>): void {
   headers["vary"] = mergeHeaderToken(headers["vary"], "Accept-Encoding");
 }
@@ -2475,9 +2522,9 @@ interface ResumePlan {
  * Nothing here changes the publication or the stored shapes: an instance that does
  * not hold the slot must leave both alone. Recreating a slot that another instance is
  * streaming from fails ("replication slot ... is active"), so a waiting instance only
- * retries.
+ * retries. Exported for tests.
  */
-async function ensureSlotCanResume(
+export async function ensureSlotCanResume(
   client: PostgresWireClient,
   opts: {
     slotName: string;
@@ -2590,6 +2637,17 @@ async function ensureSlotCanResume(
     opts.store.setLastAppliedLsn(start);
     rememberIdentity();
     return { startLsn: start, verifier: null, reset: null };
+  }
+
+  // Nothing stored to drop: the slot only moved on while this instance was away (for
+  // example another instance of the same deployment used it). Still reset once the
+  // slot is held: a first snapshot can be in flight with no stored handle yet, and it
+  // must be retaken because the WAL it needs was skipped. Log only when the reset
+  // dropped something, so a plain handover does not look like data loss.
+  if (check.kind === "gap" && !hasShapes) {
+    return resetAt(check.confirmedFlushLsn, (dropped) => {
+      if (dropped > 0) logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
+    });
   }
 
   const consistentPoint =

@@ -358,7 +358,8 @@ export function isTransientDatabaseError(err: unknown): boolean {
     err instanceof PostgresQueryError
       ? err.code
       : /^Postgres query error \(([0-9A-Z]{5})\)/.exec(err.message)?.[1];
-  if (sqlState) return TRANSIENT_SQLSTATE.test(sqlState);
+  // The wire wrapper can mistake the five-letter socket errno EPIPE for a SQLSTATE.
+  if (sqlState) return sqlState === "EPIPE" || TRANSIENT_SQLSTATE.test(sqlState);
   if (CONNECTION_ERROR_MESSAGE.test(err.message)) return true;
   const errno = (err as NodeJS.ErrnoException).code;
   if (typeof errno === "string" && TRANSIENT_CONNECTION_MESSAGE.test(errno)) {
@@ -758,7 +759,7 @@ export function serveLiveSsePlan(opts: {
     const readStep = Math.max(1, Math.min(limit, 1024));
     let cursorOffset = afterOffset;
     const mustRefetch = () => write('data: {"headers":{"control":"must-refetch"}}\n\n');
-    const upToDate = () => {
+    const upToDateFrame = () => {
       const msg: ShapeLogMessage = {
         headers: {
           control: "up-to-date",
@@ -766,7 +767,7 @@ export function serveLiveSsePlan(opts: {
         },
         ...(includeOffsetInUpToDate ? { offset: cursorOffset as ShapeLogOffset } : {}),
       };
-      return write(`data: ${JSON.stringify(msg)}\n\n`);
+      return `data: ${JSON.stringify(msg)}\n\n`;
     };
 
     // The transport waits for socket drain or Web consumer demand before
@@ -783,14 +784,18 @@ export function serveLiveSsePlan(opts: {
           await mustRefetch();
           return false;
         }
-        if (!batch.rawJsonItems.length) return final ? upToDate() : true;
+        const items = batch.rawJsonItems;
+        if (!items.length) return final ? write(upToDateFrame()) : true;
         cursorOffset = batch.nextOffset;
-        for (let i = 0; i < batch.rawJsonItems.length; i += 256) {
-          const items = batch.rawJsonItems.slice(i, i + 256);
-          if (connection.aborted || !(await write(`data: ${items.join("\n\ndata: ")}\n\n`))) return false;
+        for (let i = 0; i < items.length; i += 256) {
+          if (connection.aborted) return false;
+          const group = items.length <= 256 ? items : items.slice(i, i + 256);
+          const data = `data: ${group.join("\n\ndata: ")}\n\n`;
+          // Keep distinct SSE events, but send the final rows and their marker in one write.
+          if (!batch.hasMore && i + 256 >= items.length) return write(data + upToDateFrame());
+          if (!(await write(data))) return false;
         }
         if (connection.aborted) return false;
-        if (!batch.hasMore) return upToDate();
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
       return false;

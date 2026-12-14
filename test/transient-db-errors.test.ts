@@ -111,6 +111,9 @@ describe("isTransientDatabaseError", () => {
       new Error("connect ECONNREFUSED 127.0.0.1:5432"),
       errno("ECONNRESET"),
       errno("ETIMEDOUT"),
+      errno("EPIPE"),
+      pg("EPIPE"),
+      new Error("Postgres query error (EPIPE): write EPIPE"),
       pg("08006"),
       pg("53300"),
       pg("57P01"),
@@ -139,6 +142,7 @@ describe("isTransientDatabaseError", () => {
       pg("22P02"),
       // Protocol violation: a NUL byte in a string or a bind with too many parameters.
       pg("08P01"),
+      new Error("Postgres query error (42601): syntax error near EPIPE"),
       new Error(
         "Postgres query error (08P01): bind message supplies 2 parameters, but prepared statement \"\" requires 1"
       ),

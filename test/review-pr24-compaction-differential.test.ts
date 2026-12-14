@@ -343,6 +343,8 @@ describe("Compaction differential (memory vs SQLite vs uncompacted replay)", () 
             if (
               purgeTombstones &&
               lastHeadOffset !== null &&
+              // A snapshot-only head has no WAL deletes. Its earlier pages must still resume.
+              !lastHeadOffset.startsWith("0_") &&
               (minValid === "-1" || compareOffsets(lastHeadOffset, minValid) > 0)
             ) {
               minValid = lastHeadOffset;

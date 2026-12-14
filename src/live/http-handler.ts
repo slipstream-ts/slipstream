@@ -11,7 +11,11 @@
 
 import { createHash } from "node:crypto";
 import {
-  appendHeaderToken,
+  applyCorsToPlan,
+  jsonPlan,
+  MAX_REQUEST_BODY_BYTES,
+  mergeHeaderToken,
+  type SyncResponsePlan,
   applyCorsToResponse,
   checkSecretAuth,
   invalidPlainObjectReason,
@@ -19,7 +23,6 @@ import {
   retryableUnavailablePlan,
   runOnRequestHook,
   serveSyncStreamPlan,
-  syncPlanToWebResponse,
   type SyncStreamSource,
 } from "../http/sync-protocol.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
@@ -31,11 +34,10 @@ import {
   parseCorsOrigins,
   SHAPE_HANDLE_HEADER,
 } from "../http/headers.ts";
-import { isTransientDatabaseError } from "../http/handler.ts";
+import { isTransientDatabaseError, webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
-import { compareOffsets, isValidShapeOffset } from "../offset.ts";
+import { isValidShapeOffset } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
-import type { ControlMessage } from "../types.ts";
 import {
   LiveQueryManager,
   LiveQueryQuotaExceededError,
@@ -173,7 +175,6 @@ export interface LiveQueryHttpHandlerOptions {
     | Promise<Response | boolean | void | null | undefined>;
 }
 
-const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 /** Maximum positional parameters accepted on `/v1/query` (prevents sparse-array OOM DoS). */
 const MAX_LIVE_QUERY_PARAMS = 10_000;
 const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -861,6 +862,12 @@ export function applyLiveQueryAuthTransform(
 export function createLiveQueryHttpHandler(
   options: LiveQueryHttpHandlerOptions
 ): (request: Request) => Promise<Response> {
+  return webHandlerFromCore(createLiveQueryCoreHandler(options));
+}
+
+export function createLiveQueryCoreHandler(
+  options: LiveQueryHttpHandlerOptions
+): (request: ElectricRequestView) => Promise<SyncResponsePlan> {
   const defaultPageSize = options.defaultPageSize ?? 100_000;
   const livePollTimeoutMs = options.livePollTimeoutMs ?? 20_000;
   const sseHeartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? 15_000;
@@ -873,34 +880,35 @@ export function createLiveQueryHttpHandler(
   const { liveQueryManager } = options;
 
   return async function handleLiveQueryRequest(
-    request: Request
-  ): Promise<Response> {
-    const requestOrigin = request.headers.get("origin");
+    request: ElectricRequestView
+  ): Promise<SyncResponsePlan> {
+    const requestOrigin = request.getHeader("origin");
     const response = await handleLiveQueryRequestInner(request, requestOrigin);
-    return applyCorsToResponse(response, requestOrigin, allowedCorsOrigins);
+    return applyCorsToPlan(response, requestOrigin, allowedCorsOrigins);
   };
 
   async function handleLiveQueryRequestInner(
-    request: Request,
+    request: ElectricRequestView,
     requestOrigin: string | null
-  ): Promise<Response> {
-    const url = new URL(request.url);
+  ): Promise<SyncResponsePlan> {
+    const url = request.url;
 
     if (request.method === "OPTIONS") {
-      return new Response(null, {
+      return {
         status: 204,
+        body: { kind: "empty" },
         headers: baseCorsHeaders(requestOrigin, allowedCorsOrigins),
-      });
+      };
     }
 
     if (options.onRequest) {
       const intercepted = await runOnRequestHook(
         options.onRequest,
-        () => (request.body !== null ? request.clone() : request),
+        () => request.toWebRequest(),
         false
       );
       if (intercepted) {
-        return syncPlanToWebResponse(intercepted);
+        return intercepted;
       }
     }
 
@@ -909,26 +917,16 @@ export function createLiveQueryHttpHandler(
     }
 
     if (liveQueryManager.isDraining) {
-      return syncPlanToWebResponse(
-        retryableUnavailablePlan(
-          "Server is shutting down, retry shortly",
-          sendCacheHeaders
-        )
-      );
+      return retryableUnavailablePlan("Server is shutting down, retry shortly", sendCacheHeaders);
     }
 
     if (options.isReady && !options.isReady()) {
-      return syncPlanToWebResponse(
-        retryableUnavailablePlan(
-          "Sync service is starting replication, retry shortly",
-          sendCacheHeaders
-        )
-      );
+      return retryableUnavailablePlan("Sync service is starting replication, retry shortly", sendCacheHeaders);
     }
 
     const hasValidSecret = checkSecretAuth(
       url,
-      request.headers.get("authorization"),
+      request.getHeader("authorization"),
       options.secret
     );
 
@@ -950,7 +948,7 @@ export function createLiveQueryHttpHandler(
 
     if (request.method === "DELETE") {
       return handleDeleteLiveQuery(
-        request,
+        request.toWebRequest(),
         url,
         hasValidSecret,
         liveQueryManager,
@@ -971,13 +969,11 @@ export function createLiveQueryHttpHandler(
     }
 
     let postBody: Record<string, unknown> | null = null;
-    let postBodyText: string | undefined;
     if (request.method === "POST") {
-      const text = await request.text();
+      const text = await request.readBodyText();
       if (Buffer.byteLength(text, "utf8") > MAX_REQUEST_BODY_BYTES) {
         return jsonResponse({ error: "Payload too large" }, 413, false);
       }
-      postBodyText = text;
       try {
         if (text.trim().length > 0) {
           const parsed = JSON.parse(text);
@@ -1032,20 +1028,10 @@ export function createLiveQueryHttpHandler(
     if (options.authorizeQuery) {
       await ensurePgParserLoaded();
       forcePrivateCache = true;
-      const hookRequest =
-        postBodyText !== undefined
-          ? new Request(request.url, {
-              method: request.method,
-              headers: request.headers,
-              body: postBodyText,
-              signal: request.signal,
-            })
-          : request;
-
       let authRes: ElectricLiveQueryAuthResult;
       try {
         authRes = await options.authorizeQuery({
-          request: hookRequest,
+          request: request.toWebRequest(),
           url,
           method: request.method,
           sql,
@@ -1073,7 +1059,7 @@ export function createLiveQueryHttpHandler(
       }
 
       if (authRes instanceof Response) {
-        return applyCorsToResponse(authRes, null, undefined, true);
+        return customResponse(applyCorsToResponse(authRes, null, undefined, true));
       }
       if (authRes === false) {
         return attachExtraHeaders(
@@ -1142,8 +1128,8 @@ export function createLiveQueryHttpHandler(
         extraAuthHeaders = authRes.headers;
       }
       if (!principalId) {
-        const rawCookieHeader = request.headers.get("cookie");
-        const rawAuthHeader = request.headers.get("authorization");
+        const rawCookieHeader = request.getHeader("cookie");
+        const rawAuthHeader = request.getHeader("authorization");
         if (rawCookieHeader) {
           principalId = `cookie:${createHash("sha256").update(rawCookieHeader, "utf8").digest("hex").slice(0, 24)}`;
         } else if (rawAuthHeader) {
@@ -1267,19 +1253,9 @@ export function createLiveQueryHttpHandler(
       return mapQueryErrorToResponse(err, effectiveSendCache, options.onStorageWriteError);
     }
 
-    if (handleStale) {
+    if (handleStale || instance.isOffsetBelowPurgedWatermark(rawOffset)) {
       return attachExtraHeaders(
-        syncPlanToWebResponse(mustRefetchPlan(instance.handle, effectiveSendCache)),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
-    }
-
-    // If log compaction with `purgeTombstones: true` advanced `minValidOffset` past the client's
-    // requested `rawOffset`, instruct the client to re-sync from `offset=-1` via `409 must-refetch`.
-    if (instance.isOffsetBelowPurgedWatermark(rawOffset)) {
-      return attachExtraHeaders(
-        syncPlanToWebResponse(mustRefetchPlan(instance.handle, effectiveSendCache)),
+        mustRefetchPlan(instance.handle, effectiveSendCache),
         extraAuthHeaders,
         forcePrivateCache
       );
@@ -1324,13 +1300,13 @@ export function createLiveQueryHttpHandler(
     const plan = await serveSyncStreamPlan({
       source: syncSource,
       method: request.method,
-      signal: request.signal,
+      signal: request.getSignal(),
       offset: rawOffset,
       live: isLive,
       liveSse: isSse,
       limit: defaultPageSize,
       cursor: prevCursor,
-      ifNoneMatch: request.headers.get("if-none-match"),
+      ifNoneMatch: request.getHeader("if-none-match"),
       livePollTimeoutMs,
       sseHeartbeatIntervalMs,
       sseTimeoutMs,
@@ -1346,9 +1322,7 @@ export function createLiveQueryHttpHandler(
       sseAccelBufferingNo: true,
     });
     return attachExtraHeaders(
-      syncPlanToWebResponse(
-        plan ?? mustRefetchPlan(instance.handle, effectiveSendCache)
-      ),
+      plan ?? mustRefetchPlan(instance.handle, effectiveSendCache),
       extraAuthHeaders,
       forcePrivateCache
     );
@@ -1365,7 +1339,7 @@ async function handleDeleteLiveQuery(
   secret?: string,
   authorizeQuery?: ElectricLiveQueryAuthFn,
   authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"]
-): Promise<Response> {
+): Promise<SyncResponsePlan> {
   if (!allowQueryDeletion) {
     return jsonResponse(
       { message: "Query deletion is disabled" },
@@ -1399,7 +1373,7 @@ async function handleDeleteLiveQuery(
         false
       );
     }
-    if (res instanceof Response) return applyCorsToResponse(res, null, undefined);
+    if (res instanceof Response) return customResponse(res);
     if (res !== true) {
       return jsonResponse({ message: "Forbidden" }, 403, false);
     }
@@ -1419,7 +1393,7 @@ async function handleDeleteLiveQuery(
   }
 
   await manager.deleteQuery(handle);
-  return new Response(null, { status: 202, headers: baseCorsHeaders() });
+  return { status: 202, headers: baseCorsHeaders(), body: { kind: "empty" } };
 }
 
 function extractQueryParams(
@@ -1472,14 +1446,14 @@ function mapQueryErrorToResponse(
   err: unknown,
   sendCacheHeaders: boolean,
   onStorageWriteError?: () => void
-): Response {
+): SyncResponsePlan {
   if (err instanceof SnapshotWalBufferOverflowError) {
     const res = jsonResponse(
       { message: err.message },
       err.statusCode,
       sendCacheHeaders
     );
-    res.headers.set("retry-after", "1");
+    res.headers["retry-after"] = "1";
     return res;
   }
   if (
@@ -1490,17 +1464,13 @@ function mapQueryErrorToResponse(
   }
   if (err instanceof LiveQueryQuotaExceededError) {
     const res = jsonResponse({ message: err.message }, err.statusCode, false);
-    res.headers.set("retry-after", "1");
+    res.headers["retry-after"] = "1";
     return res;
   }
   if (err instanceof DbConfigurationError && err.type === "table_lock_timeout") {
     // Another session holds one of the query's tables; nothing is wrong with the request.
     const res = jsonResponse({ message: err.message }, 503, sendCacheHeaders);
-    res.headers.set(
-      "retry-after",
-      String(Math.max(1, Math.ceil((err.retryAfterMs ?? 1000) / 1000)))
-    );
-    res.headers.set("cache-control", "no-store");
+    res.headers["retry-after"] = String(Math.max(1, Math.ceil((err.retryAfterMs ?? 1000) / 1000)));
     return res;
   }
   if (err instanceof DbConfigurationError && err.type === "unsupported_table") {
@@ -1524,7 +1494,7 @@ function mapQueryErrorToResponse(
       503,
       false
     );
-    res.headers.set("retry-after", "1");
+    res.headers["retry-after"] = "1";
     return res;
   }
   // Postgres unreachable, refusing TLS, restarting or out of connections. The driver's
@@ -1542,7 +1512,7 @@ function mapQueryErrorToResponse(
       503,
       false
     );
-    res.headers.set("retry-after", "1");
+    res.headers["retry-after"] = "1";
     return res;
   }
   // Backstop for the nesting limit in `parseLiveSelectSync`: a statement that still
@@ -1565,36 +1535,32 @@ function jsonResponse(
   payload: unknown,
   status: number,
   sendCacheHeaders = true
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
-  if (!sendCacheHeaders || status >= 400) {
-    headers.set("cache-control", "no-store");
-  }
-  return new Response(JSON.stringify(payload), { status, headers });
+): SyncResponsePlan {
+  return jsonPlan(payload, status, !sendCacheHeaders || status >= 400 ? false : undefined);
+}
+
+function customResponse(response: Response): SyncResponsePlan {
+  return { status: response.status, headers: {}, body: { kind: "web-response", response } };
 }
 
 function attachExtraHeaders(
-  response: Response,
+  plan: SyncResponsePlan,
   extra?: Record<string, string>,
   varyAuthorization = false
-): Response {
-  if (!extra && !varyAuthorization) return response;
-  const headers = new Headers(response.headers);
+): SyncResponsePlan {
+  if (!extra && !varyAuthorization) return plan;
+  const { headers } = plan;
   if (extra) {
-    for (const [k, v] of Object.entries(extra)) {
-      headers.set(k, v);
-    }
+    const overrides = new Headers();
+    for (const [key, value] of Object.entries(extra)) overrides.set(key, value);
+    for (const [key, value] of overrides) headers[key] = value;
   }
   if (varyAuthorization) {
-    appendHeaderToken(headers, "vary", "Authorization");
+    headers.vary = mergeHeaderToken(headers.vary, "Authorization");
   }
-  if (headers.has("etag")) {
-    appendHeaderToken(headers, "access-control-expose-headers", "etag");
+  if (headers.etag) {
+    const expose = "access-control-expose-headers";
+    headers[expose] = mergeHeaderToken(headers[expose], "etag");
   }
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  return plan;
 }

@@ -194,6 +194,16 @@ export default defineAuth({
 
 ---
 
+## PostgreSQL schema migrations
+
+Run migrations in Postgres. With a normal database connection, the server checks subscribed tables at startup and every five seconds by default. Replication can also reveal a change on the next write. A failed catalog check is retried, so detection can take longer than one interval.
+
+A dropped, renamed or recreated table, a change to column names, types, primary-key membership or nullability, or a change to enum labels causes affected shapes and live queries to refetch. An open SSE stream receives `must-refetch`. A request using a stale handle gets HTTP 409. The bundled client starts a fresh snapshot. Update queries and projections that reference removed or renamed columns before dropping the old columns.
+
+A rewrite that leaves the watched metadata unchanged can go unnoticed. Examples include replacing the last column with an identical definition, reordering the same primary-key columns and using `ALTER COLUMN ... TYPE ... USING` to rewrite values without changing the type. Plan an explicit refresh of affected subscriptions for these migrations.
+
+Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables the catalog watcher, including the startup check. When embedding with a custom `pgStreamFactory`, set a positive `schemaCheckIntervalMs` to enable it.
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -212,10 +222,13 @@ export default defineAuth({
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
 | `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
+| `ELECTRIC_SNAPSHOT_BATCH_SIZE` | `2000` | Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips. |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
 | `ELECTRIC_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
+| `ELECTRIC_LIVE_IDLE_MS` | off | Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot. |
+| `ELECTRIC_LIVE_EXPIRE_MS` | off | Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap. |
 | `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | Most shapes and `/v1/query` live queries kept at once (`0` = no limit). See [live query limits](docs/deploy-tuning.md#live-query-limits) |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `ELECTRIC_SECRET` or `ELECTRIC_INSECURE` callers |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
