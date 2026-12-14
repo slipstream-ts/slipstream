@@ -866,6 +866,7 @@ export class PostgresWireClient {
     stopTimeoutMs?: number;
     signal?: AbortSignal;
     seedRelations?: RelationInfo[];
+    maxTransactionBytes?: number;
     onAssemblerReady?: (assembler: PgOutputTransactionAssembler) => void;
     onTransaction: (tx: CommittedTransaction) => void | Promise<void>;
     onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
@@ -953,6 +954,7 @@ export class PostgresWireClient {
     }
 
     const assembler = new PgOutputTransactionAssembler({
+      maxTransactionBytes: options.maxTransactionBytes,
       onTransaction: options.onTransaction,
       onSchemaChange: options.onSchemaChange,
       onRelation: options.onRelation,

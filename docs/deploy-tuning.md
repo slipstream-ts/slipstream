@@ -140,6 +140,25 @@ the numbers.
 | `MALLOC_ARENA_MAX` | glibc default | `2` | Fewer malloc arenas for SQLite and worker threads; about 50 MB less RSS in the profile. |
 | `NODE_OPTIONS` | – | `--max-old-space-size=160` on 256 MB, `--max-old-space-size=256` on 512 MB | Makes V8 collect garbage before the container limit is hit instead of growing the heap. |
 
+### Recovering from very large transactions
+
+If replication runs out of heap and PostgreSQL keeps replaying the same bulk write, you can set
+`ELECTRIC_MAX_TRANSACTION_BYTES=8388608` (8 MiB) or pass `maxTransactionBytes` to the server.
+This optional setting defaults to disabled. The estimate charges twice the pgoutput data frame
+payload plus 256 bytes per change and 64 bytes per column or truncated relation. It excludes
+socket buffers, individual frame decoding, query execution, SQLite and snapshot memory.
+
+When a transaction crosses that estimate, the server releases its buffered changes and tracks
+only the affected table names through commit. At commit it retires every subscription on those
+tables and related partitions, even filters that would have excluded all the changes.
+The SQLite store removes the handles and saves the replication position together. Old handles
+receive `409 must-refetch`. Snapshots in progress may retry. Watch for
+`Transaction exceeded maxTransactionBytes` in the logs.
+
+This can shift work to PostgreSQL and to clients. Check that a new snapshot fits the machine
+and consider smaller snapshot batches. If large transactions are routine, splitting writes
+upstream where atomicity permits can avoid repeated refetches.
+
 ### The SQL parser and `--liftoff-only`
 
 `/v1/query` and auth policies parse SQL with `libpg-query`, a WebAssembly build of Postgres's
