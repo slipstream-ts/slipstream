@@ -442,6 +442,10 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
   }
 
   /** A few tiny queries per shape creation: not worth a worker round trip. */
+  readProgress() {
+    return this.fallback.readProgress();
+  }
+
   canonicalizeValues(
     requests: readonly PgCanonicalizeRequest[]
   ): Promise<PgCanonicalizeResult[]> {

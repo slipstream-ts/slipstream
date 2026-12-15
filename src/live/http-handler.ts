@@ -9,6 +9,7 @@
  * and `LiveQueryStream` work directly against `/v1/query` with zero extra proxy server.
  */
 
+import { confirmWrite, type WriteBarrier } from "../http/write-confirmation.ts";
 import { createHash, randomInt } from "node:crypto";
 import {
   applyCorsToPlan,
@@ -145,6 +146,7 @@ export interface LiveQueryHttpHandlerOptions {
   /** Called when a request failed because the store could not write (volume full, I/O error). */
   onStorageWriteError?: () => void;
   defaultPageSize?: number;
+  writeBarrier?: WriteBarrier;
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
   sseTimeoutMs?: number;
@@ -1276,6 +1278,15 @@ export function createLiveQueryCoreHandler(
       );
     }
 
+    const confirmation = url.searchParams.get("confirm_txid");
+    if (confirmation !== null) {
+      return attachExtraHeaders(await confirmWrite(
+        options.writeBarrier, confirmation, requestedHandle,
+        () => !instance.isInvalidated() && instance.handle === requestedHandle ? instance.getLatestOffset() : undefined,
+        request.getSignal()
+      ), extraAuthHeaders, forcePrivateCache);
+    }
+
     if (subset) {
       if (isSse) return jsonResponse({ message: "Subset snapshots do not support SSE" }, 400, false);
       const answer = subsetOffsets.begin(instance.handle, rawOffset, instance.getLatestOffset());
@@ -1379,7 +1390,9 @@ export function createLiveQueryCoreHandler(
       includeEtagOnLongPoll: false,
       exposeEtagInCors: true,
       includeOffsetInSseUpToDate: false,
-      bumpSseOpOffsetLsn: false,
+      // Electric resumes SSE at LSN_0. Use the shape protocol's boundary
+      // after a multi-row commit so the last operation is covered too.
+      bumpSseOpOffsetLsn: true,
       sseContentType: "text/event-stream; charset=utf-8",
       sseAccelBufferingNo: true,
     });

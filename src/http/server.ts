@@ -3,6 +3,7 @@
  * (`node:http2`, `node:http`, `node:https`).
  */
 
+import { createWriteBarrier } from "./write-confirmation.ts";
 import http from "node:http";
 import http2 from "node:http2";
 import https from "node:https";
@@ -477,6 +478,7 @@ export async function startElectricServer(
         })
       : undefined;
 
+  let replicationGeneration = 0;
   let replicationConnected = !config.databaseUrl;
   let initialSlotReady = !config.databaseUrl;
   // `/v1/health` answers 503 while the store cannot write (volume full, I/O error, #130):
@@ -532,6 +534,7 @@ export async function startElectricServer(
         resolveInitial();
       },
       onDisconnected: () => {
+        replicationGeneration++;
         replicationConnected = false;
       },
       onStorageState: (failing) => {
@@ -557,7 +560,14 @@ export async function startElectricServer(
         }
       : resolvedAuth;
 
+  const writeBarrier = snapshotProvider.readProgress && createWriteBarrier(
+    snapshotProvider.readProgress.bind(snapshotProvider),
+    () => store.getLastAppliedLsn(),
+    () => replicationControl.client?.requestProgress?.(),
+    () => replicationConnected && !healthDraining ? replicationGeneration : undefined
+  );
   const coreHandler = createElectricCoreHandler({
+    writeBarrier,
     shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
@@ -582,6 +592,7 @@ export async function startElectricServer(
   const shapeHandler = webHandlerFromCore(coreHandler);
 
   const queryCore = createLiveQueryCoreHandler({
+    writeBarrier,
     liveQueryManager,
     onStorageWriteError: () => {
       storageFailedAt = performance.now();

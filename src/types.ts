@@ -359,6 +359,8 @@ export type PgCanonicalizeResult =
   | { ok: false; error: string };
 
 export interface SnapshotProvider {
+  /** Snapshot with an upper bound on the WAL needed to make it visible. */
+  readProgress?(): Promise<{ lsn: bigint; pgSnapshot: PgSnapshot }>;
   queryTableSnapshot(def: ShapeDefinition): Promise<TableSnapshot>;
   queryTableSnapshotStream?(
     def: ShapeDefinition,

@@ -51,6 +51,33 @@ A cached edit starts immediately. A cold edit waits for the row, then calls the 
 
 Live SQL subsets filter the projected output of the original query. Direct primary-key lookups on simple projections use a store seek. Other filters can scan the materialized result, so keep those source queries at or below 100,000 rows or use `/v1/shape` for large single tables.
 
+### Confirm writes that leave no visible change
+
+A filtered insert or an update affecting zero rows can commit without delivering a row to your subscription. Install the optional helper once on the collection, using the same shape options.
+
+```ts
+import { createCollection } from "@tanstack/db"
+import { electricCollectionOptions } from "@tanstack/electric-db-collection"
+import { withWriteConfirmation } from "slipstream-ts/tanstack"
+
+const shapeOptions = {
+  url: "https://sync.example.com/v1/shape",
+  params: { table: "todos", where: "done = false" },
+}
+const todos = withWriteConfirmation(createCollection(electricCollectionOptions<Todo>({
+  shapeOptions,
+  getKey: row => row.id,
+  onInsert: async ({ transaction, collection }) => {
+    const { txid } = await api.insertTodos(transaction.mutations)
+    await collection.utils.awaitTxId(txid)
+  },
+})), shapeOptions)
+```
+
+Return a 32-bit transaction ID only after a successful commit. A snapshot alone cannot distinguish a rollback from a committed transaction. The normal stream gets 250 ms to confirm the write. If still waiting, the helper asks the same endpoint to check replication and return the position of this view. It waits for the adapter to reach that position on the same handle. A timeout remains an error.
+
+The helper uses the Electric adapter's version 1 resume metadata. It also works with `/v1/query`. Proxies must forward `confirm_txid`, `handle`, `offset` and the normal shape or query parameters, with caching disabled for confirmation responses. Keep the same authentication and access rules as the original stream.
+
 ## Local Quick Start
 
 Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because the server uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).

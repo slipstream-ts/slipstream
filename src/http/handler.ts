@@ -5,6 +5,7 @@
  * long-polling, and Server-Sent Events (`live_sse`).
  */
 
+import { confirmWrite, type WriteBarrier } from "./write-confirmation.ts";
 import { randomInt } from "node:crypto";
 import {
   applyCorsToPlan,
@@ -101,6 +102,7 @@ export interface ElectricHttpHandlerOptions {
   /** Unified single-engine backend: runs `/v1/shape` directly on `LiveQueryManager`. */
   liveQueryManager?: LiveQueryManager;
   defaultPageSize?: number;
+  writeBarrier?: WriteBarrier;
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
   sseTimeoutMs?: number;
@@ -773,6 +775,15 @@ export function createElectricCoreHandler(
         })
       );
       return jsonErrorPlan("Forbidden", 403, sendCacheHeaders);
+    }
+
+    const confirmation = url.searchParams.get("confirm_txid");
+    if (confirmation !== null) {
+      return withExtraHeaders(await confirmWrite(
+        options.writeBarrier, confirmation, parsedReq.handle,
+        () => !shape.isInvalidated && shape.handle === parsedReq.handle ? shape.currentOffset : undefined,
+        req.getSignal()
+      ));
     }
 
     // Structured subset snapshot (`subset__*` or `POST /v1/shape`)
