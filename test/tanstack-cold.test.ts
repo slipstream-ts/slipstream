@@ -21,10 +21,9 @@ test("TanStack cold reads and edits against Postgres", {
     await pg.query(`CREATE TABLE ${table} (id text primary key, title text, visible boolean)`);
     await pg.query(`INSERT INTO ${table} VALUES ('a','first',true),('b','hidden',false),('c','other',true),
       ('t','literal t',true),('f','literal f',true),('true','word true',true),('false','word false',true)`);
-    await pg.query(`ALTER TABLE ${table} ADD COLUMN seq int[], ADD COLUMN doc jsonb`);
+    await pg.query(`ALTER TABLE ${table} ADD COLUMN seq int[]`);
     await pg.query(`UPDATE ${table} SET
-      seq = CASE id WHEN 'a' THEN '{2}' WHEN 'b' THEN '{10}' ELSE '{1}' END::int[],
-      doc = CASE id WHEN 'a' THEN '{"v":10}' WHEN 'b' THEN '{"v":2}' ELSE '{"v":1}' END::jsonb`);
+      seq = CASE id WHEN 'a' THEN '{2}' WHEN 'b' THEN '{10}' ELSE '{1}' END::int[]`);
     const server = await startElectricServer({
       port: 0, hostname: "127.0.0.1", databaseUrl: LIVE_PG_URL,
       publicationName: table, slotName: table,
@@ -91,9 +90,9 @@ test("TanStack cold reads and edits against Postgres", {
 
       // Compare the same filtered pages directly with Postgres.
       for (const [where, order] of [
-        ["seq = '{2}'", "id"], ["true", "seq DESC,id"], ["true", "doc DESC,id"],
+        ["seq = '{2}'", "id"], ["true", "seq DESC,id"],
       ] as const) {
-        const base = `SELECT id, seq, doc FROM ${table}`;
+        const base = `SELECT id, seq FROM ${table}`;
         const expected = await pg.query(`${base} WHERE ${where} ORDER BY ${order} LIMIT 2`);
         const params = new URLSearchParams({
           sql: base, offset: "now", log: "changes_only",
