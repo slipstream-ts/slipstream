@@ -1,9 +1,9 @@
 /**
- * React 18 / 19 Hooks Entrypoint (`electric-ts/react`).
+ * React 18 / 19 Hooks Entrypoint (`slipstream-ts/react`).
  *
  * Usage:
  * ```tsx
- * import { useLiveQuery } from "electric-ts/react";
+ * import { useLiveQuery } from "slipstream-ts/react";
  *
  * const { rows, isLoading, error } = useLiveQuery<{ id: number; total: number }>({
  *   url: "/api/electric/v1/query",

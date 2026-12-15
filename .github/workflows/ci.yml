@@ -59,6 +59,11 @@ jobs:
           npm run build:dashboard
           git diff --exit-code src/http/dashboard-assets.generated.ts
 
+      - name: Verify Slipstream package entry points
+        run: |
+          npm run build:package
+          node scripts/check-package.mjs
+
       - name: Typecheck
         run: npm run typecheck
 

@@ -29,7 +29,7 @@ export function TopBar({
             </svg>
           </div>
           <div className="brand-title">
-            <span>electric-ts</span>
+            <span>Slipstream</span>
             <span className="brand-pill">STATUS</span>
           </div>
           <div className="nav-meta">{runtimeLabel}</div>

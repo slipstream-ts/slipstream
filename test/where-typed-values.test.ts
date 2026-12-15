@@ -702,7 +702,7 @@ describe("WHERE clauses the evaluator can't reproduce are reported", () => {
     // A cast to a type name the evaluator doesn't know, next to a value it compares by type.
     assert.match(
       problems("j <> ANY(''::intjs)")[0]!,
-      /"!= ANY" between jsonb and a value of a type electric-ts does not know/
+      /"!= ANY" between jsonb and a value of a type Slipstream does not know/
     );
     assert.match(problems("d = ANY('{}'::sometype)")[0]!, /"= ANY" between date and a value of a type/);
     // Non-empty ARRAY[...] over untyped literals resolves to text[] as in Postgres, so jsonb/date

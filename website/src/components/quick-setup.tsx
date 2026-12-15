@@ -9,7 +9,7 @@ const DEPLOY_OPTIONS = [
     name: "INTERACTIVE",
     meta: "guided CLI",
     note: "Walks you through Railway, Fly.io, Render, or a Linux VPS step by step.",
-    code: `npx electric-ts deploy`,
+    code: `npm run deploy`,
   },
   {
     id: "railway",
@@ -17,7 +17,7 @@ const DEPLOY_OPTIONS = [
     meta: "~$1.50/mo",
     note: "Runs natively on Node 24 via railway.json — zero Docker.",
     code: `DATABASE_URL="postgres://user:pass@host/db?sslmode=require" \\
-  npx electric-ts deploy railway`,
+  npm run deploy:railway`,
   },
   {
     id: "fly",
@@ -25,7 +25,7 @@ const DEPLOY_OPTIONS = [
     meta: "~$4.14/mo",
     note: "1 always-on 512 MB Machine + persistent /data NVMe volume.",
     code: `DATABASE_URL="postgres://user:pass@host/db?sslmode=require" \\
-  npx electric-ts deploy fly`,
+  npm run deploy:fly`,
   },
   {
     id: "render",
@@ -33,14 +33,14 @@ const DEPLOY_OPTIONS = [
     meta: "~$7.75/mo",
     note: "Always-on Blueprint + persistent disk & auto-generated secret.",
     code: `DATABASE_URL="postgres://user:pass@host/db?sslmode=require" \\
-  npx electric-ts deploy render`,
+  npm run deploy:render`,
   },
   {
     id: "vps",
     name: "LINUX VPS",
     meta: "~$4/mo",
     note: "Bare-metal Hetzner / DigitalOcean systemd service.",
-    code: `sudo git clone https://github.com/WattsBros/electric-ts.git /opt/electric-ts
+    code: `sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/electric-ts
 sudo cp /opt/electric-ts/deploy/electric-ts.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts`,
   },
@@ -50,11 +50,11 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts`,
     meta: "node 24+",
     note: "Run locally in one command against any Postgres with wal_level=logical.",
     code: `DATABASE_URL="postgres://localhost:5432/app" \\
-  npx electric-ts`,
+  HOST=127.0.0.1 ELECTRIC_INSECURE=true npx slipstream-ts@alpha`,
   },
 ] as const;
 
-const AUTH_CODE = `import { defineAuth } from "electric-ts";
+const AUTH_CODE = `import { defineAuth } from "slipstream-ts/server";
 
 export default defineAuth({
   async authenticate(req) {
@@ -106,7 +106,7 @@ export function Todos() {
 
 export function QuickSetup() {
   const [deployId, setDeployId] =
-    useState<(typeof DEPLOY_OPTIONS)[number]["id"]>("interactive");
+    useState<(typeof DEPLOY_OPTIONS)[number]["id"]>("local");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const activeDeploy =
@@ -170,9 +170,9 @@ export function QuickSetup() {
                   </code>{" "}
                   volume for zero-downtime deploys and restarts. Run{" "}
                   <code className="bg-[#eff2f6] px-1 py-0.5 font-mono text-[13px] text-[#0b222c]">
-                    npx electric-ts deploy
+                    npm run deploy
                   </code>{" "}
-                  for the interactive CLI.
+                  from a source checkout for the interactive CLI.
                 </p>
               </div>
 

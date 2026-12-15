@@ -1,29 +1,53 @@
-# electric-ts
+# Slipstream
 
-Zero-dependency **TypeScript + Node.js 24** implementation of the **ElectricSQL v1** Postgres-to-Shape sync engine (`100%` passing against all 699 `@electric-sql/client` tests).
+**TypeScript + Node.js 24** implementation of the **ElectricSQL v1** Postgres-to-Shape sync engine (`100%` passing against all 699 `@electric-sql/client` tests).
 
 Connects directly to PostgreSQL logical replication (`wal_level = logical`) over TCP/TLS and streams real-time `/v1/shape` logs over **native HTTP/2 (`h2` + `h2c`) and HTTP/1.1** backed by built-in `node:sqlite` — no Elixir, no Docker, and no Nginx required.
 
 ---
 
+## Install
+
+```sh
+npm install slipstream-ts@alpha
+```
+
+Use the browser client in your app. Import React hooks only in React projects and the server only in Node.js or Bun.
+
+```ts
+import { ShapeStream } from "slipstream-ts"
+
+const stream = new ShapeStream({
+  url: "http://localhost:3000/v1/shape",
+  params: { table: "todos" },
+})
+stream.subscribe(messages => console.log(messages))
+```
+
+- React 18+ apps can import `useShape` and `useLiveQuery` from `slipstream-ts/react`.
+- Servers can import `startServer` and `defineAuth` from `slipstream-ts/server`.
+- Run `npx slipstream-ts@alpha --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
+
 ## Local Quick Start
 
-Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because `electric-ts` runs its `.ts` files directly and uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
+Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because the server uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
 
 ```bash
 DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
-ELECTRIC_INSECURE="true" \
-npm start
+HOST=127.0.0.1 ELECTRIC_INSECURE="true" \
+npx slipstream-ts@alpha
 ```
+
+From a source checkout, run `npm ci` and use `npm start` in place of the npx command. Use insecure mode only for local development.
 
 ### Local Development & HTTP/2 (Avoiding the Browser 6-Shape Limit)
 
 Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per origin** across all open tabs. Because every live shape holds open a long-poll or SSE connection, subscribing to 7+ shapes (or opening 2–3 tabs) stalls requests.
 
-`electric-ts` runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), which multiplexes hundreds of shape streams onto a single TCP connection—but **browsers only enable HTTP/2 over `https://`**:
+Slipstream runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), which multiplexes hundreds of shape streams onto a single TCP connection—but **browsers only enable HTTP/2 over `https://`**:
 
-1. **Connecting directly to `electric-ts` (e.g. with `electric.auth.ts` in-process auth — no Caddy needed):**
-   Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start `electric-ts` with `--https` (`ELECTRIC_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
+1. **Connecting directly to Slipstream (e.g. with `electric.auth.ts` in-process auth — no Caddy needed):**
+   Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` (`ELECTRIC_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
    ```bash
    mkcert -install && mkcert localhost
    DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
@@ -70,7 +94,7 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:fly
 
 ### 4. Linux VPS — Hetzner / DigitalOcean (~$4–$6/mo)
 ```bash
-sudo git clone https://github.com/<you>/electric-ts.git /opt/electric-ts
+sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/electric-ts
 sudo mkdir -p /var/lib/electric-ts
 sudo tee /etc/electric-ts.env >/dev/null <<EOF
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require"
@@ -86,8 +110,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 
 Normally with ElectricSQL, you have to deploy a separate backend API proxy to verify user tokens and inject row-level `where` filters before forwarding requests to Electric.
 
-With `electric-ts`, you can skip the extra server and drop an optional **`electric.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
-- **Auto-discovered on boot** (or specify a path via `ELECTRIC_AUTH=./path/to/auth.ts` or `electric-ts --auth ./path/to/auth.ts`; set `ELECTRIC_AUTH=false` to disable).
+With Slipstream, you can skip the extra server and drop an optional **`electric.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
+- **Auto-discovered on boot** (or specify a path via `ELECTRIC_AUTH=./path/to/auth.ts` or `slipstream-ts --auth ./path/to/auth.ts`; set `ELECTRIC_AUTH=false` to disable).
 - **`ELECTRIC_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
 - **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `ELECTRIC_SECRET` or `onDelete` allows them.
 
@@ -98,7 +122,7 @@ Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-aut
 ```ts
 // electric.auth.ts
 import { verifyToken } from "@clerk/backend";
-import { defineAuth } from "./src/index.ts";
+import { defineAuth } from "slipstream-ts/server";
 
 export default defineAuth({
   // 1. Verify identity once per request (returning null/false -> 401 Unauthorized)
@@ -143,13 +167,13 @@ export default defineAuth({
 
 ### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
 
-Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
+Point `ShapeStream` (or `useShape`) straight at your Slipstream URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
 
 ```ts
 import { ShapeStream } from "@electric-sql/client";
 
 const stream = new ShapeStream({
-  url: "https://your-electric-ts.up.railway.app/v1/shape",
+  url: "https://your-slipstream.up.railway.app/v1/shape",
   params: {
     table: "todos",
     // `todos` policy scopes `todos`, and `projects` policy automatically scopes `SELECT id FROM projects`!
@@ -259,7 +283,7 @@ If Postgres is not reachable, the live suites are **skipped** and a warning is p
 
 ### Upstream client suite
 
-`npm run test:upstream` runs the unmodified upstream `@electric-sql/client` v1.5.28 Vitest suite (699 tests) against a live `electric-ts` server:
+`npm run test:upstream` runs the unmodified upstream `@electric-sql/client` v1.5.28 Vitest suite (699 tests) against a live Slipstream server:
 
 ```bash
 npm run test:setup -- --upstream   # clones electric-sql/electric at the matching tag and installs it (needs git and npm)

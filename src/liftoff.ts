@@ -36,7 +36,7 @@ export interface LiftoffPlanInput {
 }
 
 const WARNING =
-  "electric-ts: start Node with --liftoff-only (e.g. `node --liftoff-only src/cli.ts`); " +
+  "slipstream-ts: start Node with --liftoff-only (e.g. `node --liftoff-only src/cli.ts`); " +
   "without it the first live query after a start briefly needs about 600 MB. " +
   "See docs/deploy-tuning.md.";
 

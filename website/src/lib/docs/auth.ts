@@ -12,11 +12,11 @@ export const AUTH_GROUP: DocGroup = {
       shortTitle: "Integrated Auth",
       badge: { text: "Recommended", variant: "recommended" },
       description:
-        "Authenticate requests and enforce multi-tenant row-level policies directly inside electric-ts.",
+        "Authenticate requests and enforce multi-tenant row-level policies directly inside Slipstream.",
       blocks: [
         {
           type: "paragraph",
-          text: "With Integrated Auth, your client makes requests directly to your `electric-ts` server — no separate API proxy needed. You add an `electric.auth.ts` file in your project root, verify who the user is on each request, and declare which tables and rows they're allowed to sync.",
+          text: "With Integrated Auth, your client makes requests directly to your Slipstream server — no separate API proxy needed. You add an `electric.auth.ts` file in your project root, verify who the user is on each request, and declare which tables and rows they're allowed to sync.",
         },
         {
           type: "heading",
@@ -32,7 +32,7 @@ export const AUTH_GROUP: DocGroup = {
           type: "code",
           language: "ts",
           filename: "electric.auth.ts",
-          code: `import { defineAuth } from "electric-ts";
+          code: `import { defineAuth } from "slipstream-ts/server";
 
 export default defineAuth({
   // Verify identity once per request (returning null/false -> 401 Unauthorized)
@@ -151,7 +151,7 @@ export default defineAuth({
           type: "code",
           language: "ts",
           filename: "electric.auth.ts",
-          code: `import { defineAuth } from "electric-ts";
+          code: `import { defineAuth } from "slipstream-ts/server";
 
 export default defineAuth({
   async onRequest(request) {
@@ -199,7 +199,7 @@ export default defineAuth({
           type: "code",
           language: "ts",
           filename: "electric.auth.ts",
-          code: `import { defineAuth } from "electric-ts";
+          code: `import { defineAuth } from "slipstream-ts/server";
 
 export default defineAuth({
   async shape({ request, shape }) {
@@ -232,7 +232,7 @@ export default defineAuth({
       shortTitle: "Proxy Auth",
       badge: { text: "Legacy", variant: "muted" },
       description:
-        "The traditional ElectricSQL proxy pattern: lock electric-ts behind ELECTRIC_SECRET and forward authenticated requests from your own API server.",
+        "The traditional ElectricSQL proxy pattern: lock Slipstream behind ELECTRIC_SECRET and forward authenticated requests from your own API server.",
       blocks: [
         {
           type: "callout",
@@ -244,11 +244,11 @@ export default defineAuth({
           type: "heading",
           id: "configure-secret",
           level: 2,
-          text: "1. Lock electric-ts with ELECTRIC_SECRET",
+          text: "1. Lock Slipstream with ELECTRIC_SECRET",
         },
         {
           type: "paragraph",
-          text: "Run `electric-ts` without an `electric.auth.ts` file (or set `ELECTRIC_AUTH=false`) and provide a strong `ELECTRIC_SECRET`. Every request to `/v1/query` and `/v1/shape` will then require `Authorization: Bearer <secret>` or `?secret=<secret>`:",
+          text: "Run Slipstream without an `electric.auth.ts` file (or set `ELECTRIC_AUTH=false`) and provide a strong `ELECTRIC_SECRET`. Every request to `/v1/query` and `/v1/shape` will then require `Authorization: Bearer <secret>` or `?secret=<secret>`:",
         },
         {
           type: "code",
@@ -257,7 +257,7 @@ export default defineAuth({
           code: `DATABASE_URL="postgres://user:pass@host/db?sslmode=require" \\
 ELECTRIC_SECRET="$(openssl rand -hex 32)" \\
 ELECTRIC_AUTH="false" \\
-npx electric-ts`,
+npx slipstream-ts@alpha`,
         },
         {
           type: "heading",
