@@ -53,30 +53,28 @@ Live SQL subsets filter the projected output of the original query. Direct prima
 
 ### Confirm writes that leave no visible change
 
-A filtered insert or an update affecting zero rows can commit without delivering a row to your subscription. Install the optional helper once on the collection, using the same shape options.
+A filtered insert or an update affecting zero rows can commit without delivering a row to your subscription. Use `slipstreamCollectionOptions` in place of `electricCollectionOptions`. Your shape options and mutation handlers stay the same.
 
 ```ts
 import { createCollection } from "@tanstack/db"
-import { electricCollectionOptions } from "@tanstack/electric-db-collection"
-import { withWriteConfirmation } from "slipstream-ts/tanstack"
+import { slipstreamCollectionOptions } from "slipstream-ts/tanstack"
 
-const shapeOptions = {
-  url: "https://sync.example.com/v1/shape",
-  params: { table: "todos", where: "done = false" },
-}
-const todos = withWriteConfirmation(createCollection(electricCollectionOptions<Todo>({
-  shapeOptions,
+const todos = createCollection(slipstreamCollectionOptions<Todo>({
+  shapeOptions: {
+    url: "https://sync.example.com/v1/shape",
+    params: { table: "todos", where: "done = false" },
+  },
   getKey: row => row.id,
   onInsert: async ({ transaction, collection }) => {
     const { txid } = await api.insertTodos(transaction.mutations)
     await collection.utils.awaitTxId(txid)
   },
-})), shapeOptions)
+}))
 ```
 
-Return a 32-bit transaction ID only after a successful commit. A snapshot alone cannot distinguish a rollback from a committed transaction. The normal stream gets 250 ms to confirm the write. If still waiting, the helper asks the same endpoint to check replication and return the position of this view. It waits for the adapter to reach that position on the same handle. A timeout remains an error.
+Return a 32-bit transaction ID only after a successful commit. A snapshot alone cannot distinguish a rollback from a committed transaction. The normal stream gets 250 ms to confirm the write. If still waiting, the adapter asks the same endpoint to check replication and return the position of this view. It waits for the adapter to reach that position on the same handle. A timeout remains an error.
 
-The helper uses the Electric adapter's version 1 resume metadata. It also works with `/v1/query`. Proxies must forward `confirm_txid`, `handle`, `offset` and the normal shape or query parameters, with caching disabled for confirmation responses. Keep the same authentication and access rules as the original stream.
+Slipstream uses the Electric adapter's version 1 resume metadata. It also works with `/v1/query`. Proxies must forward `confirm_txid`, `handle`, `offset` and the normal shape or query parameters, with caching disabled for confirmation responses. Keep the same authentication and access rules as the original stream.
 
 ## Local Quick Start
 

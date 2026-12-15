@@ -2,10 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { createCollection } from "@tanstack/db";
-import { electricCollectionOptions } from "@tanstack/electric-db-collection";
+import { collectionOptions, createCollection, DbClient } from "@tanstack/db";
 import { Client } from "pg";
-import { withWriteConfirmation } from "../src/client/tanstack.ts";
+import { slipstreamCollectionOptions } from "../src/client/tanstack.ts";
 import { startElectricServer } from "../src/http/server.ts";
 import { createWriteBarrier } from "../src/http/write-confirmation.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -70,15 +69,15 @@ test("only slow waits need a barrier, on both routes and transports", {
             return response;
           },
         };
-        const todos = createCollection(electricCollectionOptions<{ id: number; visible: boolean; v: number }>({
+        const options = slipstreamCollectionOptions<{ id: number; visible: boolean; v: number }>({
           id, gcTime: 0, getKey: row => row.id, shapeOptions,
           onInsert: async ({ transaction, collection }) => {
             const { rows } = await pg.query(`INSERT INTO ${table} VALUES ($1,false,0)
               RETURNING pg_current_xact_id()::xid::text AS xid`, [transaction.mutations[0]!.modified.id]);
             await collection.utils.awaitTxId(Number(rows[0].xid), 6000);
           },
-        }));
-        withWriteConfirmation(todos, shapeOptions);
+        });
+        const todos = createCollection(options);
         try {
           await todos.toArrayWhenReady();
           const result = await pg.query(`UPDATE ${table} SET v = v+1 WHERE visible
@@ -113,6 +112,36 @@ test("only slow waits need a barrier, on both routes and transports", {
             assert.equal(todos.get(1)?.v, 2 * (hidden - 10));
           } finally {
             release();
+          }
+          hold = undefined;
+          async function emptyUpdate() {
+            const result = await pg.query(`WITH edit AS (UPDATE ${table} SET v=0 WHERE false)
+              SELECT pg_current_xact_id()::xid::text AS xid`);
+            return Number(result.rows[0].xid);
+          }
+          if (endpoint === "shape" && !liveSse) {
+            const descriptor = collectionOptions(options);
+            const a = new DbClient().collection(descriptor);
+            const b = new DbClient().collection(descriptor);
+            try {
+              await Promise.all([a.preload(), b.preload()]);
+              assert.notEqual(a.utils.awaitTxId, b.utils.awaitTxId);
+              await a.cleanup();
+              await b.utils.awaitTxId(await emptyUpdate(), 6000);
+              assert.equal(probes, 5);
+            } finally {
+              await Promise.all([a.cleanup(), b.cleanup()]);
+            }
+          }
+          for (const restart of ["reload", "cleanup"]) {
+            if (restart === "reload") await todos.reload();
+            else {
+              await todos.cleanup();
+              await todos.preload();
+            }
+            const before: number = probes;
+            await todos.utils.awaitTxId(await emptyUpdate(), 6000);
+            assert.equal(probes, before + 1, id + " after " + restart);
           }
         } finally {
           await todos.cleanup();

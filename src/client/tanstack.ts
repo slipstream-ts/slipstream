@@ -1,5 +1,6 @@
+import { electricCollectionOptions, type ElectricCollectionConfig, TimeoutWaitingForTxIdError } from "@tanstack/electric-db-collection";
 import { compareOffsets, parseConcreteOffset } from "../offset.ts";
-import { eq, queryOnce, type Collection, type Ref, type WritableDeep } from "@tanstack/db";
+import { eq, queryOnce, withCollectionConfigFactory, type Collection, type Ref, type WritableDeep } from "@tanstack/db";
 
 type Key = string | number;
 type KeyColumn<T> = Extract<keyof T, string>;
@@ -57,16 +58,9 @@ export async function updateWhenReady<T extends object, K extends Key, Input ext
   return collection.update(key, update);
 }
 
-type Dynamic<T> = T | (() => T | Promise<T>);
-interface ConfirmationOptions {
-  url: string;
-  params?: Record<string, Dynamic<string | readonly string[] | Record<string, string>> | undefined>;
-  headers?: Record<string, Dynamic<string> | undefined>;
-  fetchClient?: typeof fetch;
-}
+type ConfirmationOptions = Pick<ElectricCollectionConfig["shapeOptions"], "url" | "params" | "headers" | "fetchClient">;
 interface Confirmable {
   readonly status: string;
-  on(event: "status:ready", listener: () => void): unknown;
   config: { sync: { exportSyncMeta?: () => unknown } };
   utils: { awaitTxId: (id: number, timeout?: number) => Promise<boolean> };
 }
@@ -110,18 +104,9 @@ async function requestConfirmation(
       parseConcreteOffset(proof.offset)) return proof.offset as string;
 }
 
-const installed = new WeakSet<object>();
-
-/**
- * Install once on an Electric collection, using its own shapeOptions. Pass only
- * committed txids. The normal adapter remains authoritative for visible rows,
- * stream failures, cleanup and the overall timeout.
- */
-export function withWriteConfirmation<C extends Confirmable>(collection: C, options: ConfirmationOptions): C {
-  if (installed.has(collection)) return collection;
-  let bound = collection.utils.awaitTxId;
+function bindConfirmation(collection: Confirmable, options: ConfirmationOptions) {
+  const native = collection.utils.awaitTxId;
   const confirm = async (txid: number, timeout = 15_000) => {
-    const native = bound;
     if (timeout <= 250 || !Number.isInteger(txid) || txid <= 0 || txid > 0xffffffff) {
       return native(txid, timeout);
     }
@@ -129,7 +114,7 @@ export function withWriteConfirmation<C extends Confirmable>(collection: C, opti
     try {
       return await native(txid, 250);
     } catch (err) {
-      if (!(err instanceof Error && err.name === "TimeoutWaitingForTxIdError")) throw err;
+      if (!(err instanceof TimeoutWaitingForTxIdError)) throw err;
       const point = resumePoint(collection);
       if (deadline <= Date.now()) throw err;
       if (!point) return native(txid, deadline - Date.now());
@@ -142,18 +127,21 @@ export function withWriteConfirmation<C extends Confirmable>(collection: C, opti
       try {
         // Short native waits avoid leaving a pending adapter waiter when the
         // barrier wins. Only the slow path inspects resume metadata.
+        let interval = 100;
         while (Date.now() < deadline) {
           const remaining = deadline - Date.now();
           if (unavailable) return native(txid, remaining);
           try {
-            return await native(txid, Math.min(100, remaining));
+            return await native(txid, Math.min(interval, remaining));
           } catch (error) {
-            if (!(error instanceof Error && error.name === "TimeoutWaitingForTxIdError")) throw error;
+            if (!(error instanceof TimeoutWaitingForTxIdError)) throw error;
           }
           if (!target) continue;
           const now = resumePoint(collection);
-          if (now?.handle !== point.handle || bound !== native) throw err;
+          if (now?.handle !== point.handle || collection.utils.awaitTxId !== confirm) throw err;
           if (compareOffsets(now.offset, target) >= 0 && Date.now() <= deadline) return true;
+          // Exporting metadata copies the transaction history. Back off while lagging.
+          interval = Math.min(interval * 2, 1000);
         }
         throw err;
       } finally {
@@ -161,14 +149,27 @@ export function withWriteConfirmation<C extends Confirmable>(collection: C, opti
       }
     }
   };
-  // The adapter binds fresh utilities on sync startup.
-  const install = () => {
-    if (collection.utils.awaitTxId === confirm) return;
-    bound = collection.utils.awaitTxId;
-    collection.utils.awaitTxId = confirm;
-  };
-  collection.on("status:ready", install);
-  install();
-  installed.add(collection);
-  return collection;
+  collection.utils.awaitTxId = confirm;
 }
+
+type Options = typeof electricCollectionOptions;
+
+function buildOptions<T extends Record<string, unknown>>(config: ElectricCollectionConfig<T>) {
+  const options = electricCollectionOptions<T>(config);
+  const start = options.sync.sync;
+  // Electric assigns fresh utilities synchronously on every start, including
+  // reload and reuse after cleanup. Bind only to this collection's current run.
+  options.sync.sync = params => {
+    const result = start(params);
+    bindConfirmation(params.collection as unknown as Confirmable, config.shapeOptions);
+    return result;
+  };
+  return withCollectionConfigFactory({
+    ...options,
+    get utils() { return options.utils; },
+  }, (): typeof options => buildOptions(config));
+}
+
+/** Electric collection options with automatic confirmation for committed writes
+ * that leave no visible row. Preserve the adapter's schema and row overloads. */
+export const slipstreamCollectionOptions: Options = buildOptions as Options;

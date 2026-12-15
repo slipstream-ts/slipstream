@@ -206,6 +206,7 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
     }
     assert.equal(pkgJson.peerDependenciesMeta?.react?.optional, true);
     assert.equal(pkgJson.peerDependenciesMeta?.["@tanstack/db"]?.optional, true);
+    assert.equal(pkgJson.peerDependenciesMeta?.["@tanstack/electric-db-collection"]?.optional, true);
 
     const entryFiles = [
       path.join(REPO_ROOT, "src/client/index.ts"),
