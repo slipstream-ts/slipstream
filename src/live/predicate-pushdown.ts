@@ -94,6 +94,8 @@ export interface StatelessLinearPlan {
   readonly relation: RelationInfo;
   readonly columns: readonly CompiledColumnMeta[];
   readonly pkColumns: readonly string[];
+  /** Unshadowed output names in base primary-key order. */
+  readonly outputPkColumns: readonly string[];
   /** Evaluates `WHERE` + `SELECT` on a coerced base row (`O(1)` RAM, zero stored state). */
   evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null;
   /** Computes the exact deterministic output `ChangeMessage.key` from a partial `oldRow` / `keyRow` containing PK columns. */
@@ -322,19 +324,21 @@ export function tryCompileStatelessLinearQuery(options: {
     finalTargetIndexByName.set(item.name, idx);
   });
 
+  const outputPkColumns: string[] = [];
   for (const pkColName of pkColumns) {
     const pkSlotIndex = relation.columns.findIndex((c) => c.name === pkColName);
     if (pkSlotIndex < 0) return null;
-    const hasUnshadowedPk = expanded.some(
+    const projectedPk = expanded.find(
       (item, idx) =>
         item.directSlotIndex === pkSlotIndex &&
         finalTargetIndexByName.get(item.name) === idx
     );
-    if (!hasUnshadowedPk) {
+    if (!projectedPk) {
       // Without all PK columns preserved in output, distinct base rows could project
       // to duplicate identical output rows (requiring stateful multiplicity counting).
       return null;
     }
+    outputPkColumns.push(projectedPk.name);
   }
 
   const innerEvalCtx: EvalContext = {
@@ -379,6 +383,7 @@ export function tryCompileStatelessLinearQuery(options: {
     relation,
     columns: outputColumns,
     pkColumns,
+    outputPkColumns,
 
     evaluateBaseRow(coercedBaseRow: RowData): StatelessLinearOutputRow | null {
       const pkKey = computePkRowKey(coercedBaseRow);

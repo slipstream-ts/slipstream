@@ -25,6 +25,8 @@ import {
   parseConcreteOffset,
   type ShapeLogOffset,
 } from "../offset.ts";
+import { compileWhereClause } from "../where/evaluator.ts";
+import { normalizeAndValidateSubset, evaluateSubsetInMemory } from "../where/subset.ts";
 import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
 import { formatPgSnapshotWire, isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
@@ -45,6 +47,7 @@ import {
   type PgSnapshot,
   type QualifiedTable,
   type RelationInfo,
+  type SubsetParams,
   type RowData,
   type ShapeDefinition,
   type ShapeLogMessage,
@@ -361,6 +364,7 @@ export function recoverInterruptedSnapshotRewrites(store: ShapeLogStore): void {
       const fallbackCtrl: ControlMessage = {
         headers: {
           control: "snapshot-end",
+          xmin: "0", xmax: "0", xip_list: [],
           database_lsn: String(stagingMeta.snapshotLsn),
         },
         offset: formatOffset(rebaseTx, Math.max(0, lastSnapOpIdx)),
@@ -570,6 +574,13 @@ export class LiveQueryInstance {
       )?.pgSnapshot;
     }
     return this.tableFences.values().next().value?.pgSnapshot;
+  }
+
+  // A materialized query can include several table snapshots. Never claim
+  // visibility beyond a known common fence. Older changes can safely replay.
+  public querySnapshotWire() {
+    const snapshot = this.tableFences.size === 1 ? this.getCurrentPgSnapshot() : undefined;
+    return formatPgSnapshotWire(snapshot ?? { xmin: 0n, xmax: 0n, xipList: [] });
   }
 
   public getInitialSnapshotEndOffset(): ShapeLogOffset {
@@ -986,6 +997,7 @@ export class LiveQueryInstance {
     const snapEndControl: ControlMessage = {
       headers: {
         control: "snapshot-end",
+        ...this.querySnapshotWire(),
         database_lsn: String(this.globalLastSeenLsn),
       },
       offset: snapEndControlOffset,
@@ -1109,6 +1121,59 @@ export class LiveQueryInstance {
 
   public getColumns(): readonly CompiledColumnMeta[] {
     return this.columns;
+  }
+
+  /** Use the same keys and projected values as the live log, including for joins. */
+  public getQuerySubset(raw: SubsetParams) {
+    if (this.shapeConfig) throw new Error("Expected a live SQL result");
+    const relation: RelationInfo = {
+      oid: 0, schema: this.defaultSchema, table: "__live_sql__", replicaIdentity: "d",
+      columns: this.columns.map(({ name, typeName }) => ({
+        name, typeName, typeOid: 0, typeMod: -1, isKey: false,
+      })),
+    };
+    const subset = normalizeAndValidateSubset(raw, relation);
+    // A keyed TanStack lookup should cost one store seek even for a large
+    // collection. Only use direct, unshadowed PK projections and recheck the
+    // complete predicate against the stored result (never the base table).
+    const plan = this.statelessPlan;
+    if (subset.where && plan && !("shape" in plan)) {
+      const filter = compileWhereClause(subset.where, subset.params);
+      const equalities = filter.extractStaticEqualities(relation);
+      if (plan.outputPkColumns.every(name => equalities.has(name))) {
+        const rawKey = Object.fromEntries(plan.pkColumns.map((name, i) =>
+          [name, equalities.get(plan.outputPkColumns[i]!)]
+        ));
+        const key = plan.computeKeyFromPartialBaseRow(coerceBaseRow(rawKey, plan.relation));
+        if (key !== null) {
+          const value = this.store.getRowState(this.handle, key);
+          return value && !subset.offset && filter.evaluate(value, relation)
+            ? [{ key, value, rank: undefined }] : [];
+        }
+      }
+    }
+    // Filtering a materialized result is synchronous. Bound the work before
+    // reading SQLite rows, even when the client asks for only one match.
+    const count = this.store.getShapeStats?.(this.handle)?.rowCount;
+    if (count != null && count > 100_000) {
+      throw new ShapeValidationError("subset", "Narrow the source SQL to at most 100000 rows or use /v1/shape");
+    }
+    const stored = this.store.getAllRowStates(this.handle);
+    const keys = new Map<RowData, string>();
+    const rows: RowData[] = [];
+    for (const [key, value] of stored) {
+      // Distinct log keys may have identical projected values.
+      const row = keys.has(value) ? { ...value } : value;
+      keys.set(row, key);
+      rows.push(row);
+    }
+    const rank = (row: RowData) => this.currentOutputRanks.get(keys.get(row)!);
+    if (this.currentOutputRanks.size) {
+      rows.sort((a, b) => (rank(a) ?? Infinity) - (rank(b) ?? Infinity));
+    }
+    return evaluateSubsetInMemory(rows, relation, subset).map(value => ({
+      key: keys.get(value)!, value, rank: rank(value),
+    }));
   }
 
   public getCurrentOrderedRows(): RowData[] {
@@ -1399,6 +1464,7 @@ export class LiveQueryInstance {
         const snapEndControl: ControlMessage = {
           headers: {
             control: "snapshot-end",
+            ...this.querySnapshotWire(),
             database_lsn: String(maxSnapLsn),
           },
           offset: snapEndOffset,
@@ -1568,6 +1634,7 @@ export class LiveQueryInstance {
         const snapEndControl: ControlMessage = {
           headers: {
             control: "snapshot-end",
+            ...this.querySnapshotWire(),
             database_lsn: String(maxSnapLsn),
           },
           offset: snapEndOffset,
@@ -2557,7 +2624,21 @@ export class LiveQueryInstance {
     if (afterOffset === this.latestOffset) {
       return { rawJsonItems: [], hasMore: false, nextOffset: this.latestOffset, hitChunkBoundary: false };
     }
-    return this.store.readChunkRaw(this.handle, afterOffset, limit);
+    const chunk = this.store.readChunkRaw(this.handle, afterOffset, limit);
+    // Existing persisted SQL snapshots predate xid visibility headers. Upgrade
+    // their control on the wire without invalidating handles or rewriting logs.
+    if (chunk && !this.shapeConfig && afterOffset !== "now" &&
+        (afterOffset === "-1" || compareOffsets(afterOffset, this.snapshotEndOffset) < 0)) {
+      const index = chunk.rawJsonItems.findIndex(raw =>
+        raw.startsWith('{"headers":{"control":"snapshot-end","database_lsn":')
+      );
+      if (index >= 0) {
+        const control = JSON.parse(chunk.rawJsonItems[index]!);
+        Object.assign(control.headers, { xmin: "0", xmax: "0", xip_list: [] });
+        return { ...chunk, rawJsonItems: chunk.rawJsonItems.with(index, JSON.stringify(control)) };
+      }
+    }
+    return chunk;
   }
 
   public readAfter(

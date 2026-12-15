@@ -88,10 +88,19 @@ const todos = createCollection(
       },
       headers: { Authorization: () => \`Bearer \${getToken()}\` },
     },
-    // Built-in optimistic updates — return { txid } to sync with WAL
-    onInsert: (tx) => api.createTodo(tx),
-    onUpdate: (tx) => api.updateTodo(tx),
-    onDelete: (tx) => api.deleteTodo(tx),
+    // Keep the edit visible until the sync stream confirms the write.
+    onInsert: async (tx) => {
+      const { txid } = await api.createTodo(tx);
+      await tx.collection.utils.awaitTxId(txid);
+    },
+    onUpdate: async (tx) => {
+      const { txid } = await api.updateTodo(tx);
+      await tx.collection.utils.awaitTxId(txid);
+    },
+    onDelete: async (tx) => {
+      const { txid } = await api.deleteTodo(tx);
+      await tx.collection.utils.awaitTxId(txid);
+    },
   })
 );
 

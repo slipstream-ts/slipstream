@@ -1255,7 +1255,7 @@ const SUBSET_BODY_KEYS = new Set([
   "orderByExpr",
 ]);
 
-function extractSubsetParams(
+export function extractSubsetParams(
   method: string,
   sp: URLSearchParams,
   rawSearch: string,

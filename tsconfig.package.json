@@ -8,5 +8,5 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "include": ["src/index.ts", "src/cli.ts", "src/client/index.ts", "src/client/react.ts"]
+  "include": ["src/index.ts", "src/cli.ts", "src/client/index.ts", "src/client/react.ts", "src/client/tanstack.ts"]
 }

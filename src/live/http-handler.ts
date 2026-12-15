@@ -9,7 +9,7 @@
  * and `LiveQueryStream` work directly against `/v1/query` with zero extra proxy server.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import {
   applyCorsToPlan,
   isTransientDatabaseError,
@@ -28,8 +28,10 @@ import {
 } from "../http/sync-protocol.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { ElectricAuthConfigObject } from "../http/auth.ts";
-import { baseCorsHeaders, parseCorsOrigins } from "../http/headers.ts";
-import { webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
+import { buildShapeResponseHeadersRecord, baseCorsHeaders, parseCorsOrigins } from "../http/headers.ts";
+import { SubsetAnswerOffsets } from "../http/subset-answer-offsets.ts";
+import { ShapeValidationError } from "../engine/key.ts";
+import { extractSubsetParams, webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
 import { isValidShapeOffset } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
@@ -861,6 +863,7 @@ export function createLiveQueryHttpHandler(
 export function createLiveQueryCoreHandler(
   options: LiveQueryHttpHandlerOptions
 ): (request: ElectricRequestView) => Promise<SyncResponsePlan> {
+  const subsetOffsets = new SubsetAnswerOffsets();
   const defaultPageSize = options.defaultPageSize ?? 100_000;
   const livePollTimeoutMs = options.livePollTimeoutMs ?? 20_000;
   const sseHeartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? 15_000;
@@ -1001,9 +1004,22 @@ export function createLiveQueryCoreHandler(
       url.searchParams.get("name") ??
       undefined;
 
+    // Electric POSTs subset predicates in the body and leaves the base query
+    // (including its own params and stream offset) in the URL.
+    const subsetBody = postBody && url.searchParams.has("offset") &&
+      !("sql" in postBody || "query" in postBody || "name" in postBody) &&
+      ("where" in postBody || "where_expr" in postBody || "order_by" in postBody ||
+       "order_by_expr" in postBody || "limit" in postBody || typeof postBody.offset === "number" ||
+       (url.searchParams.get("log") === "changes_only" && Object.keys(postBody).length === 0))
+      ? postBody : null;
+    if (subsetBody) postBody = null;
     let params: unknown[];
+    let subset;
     try {
       params = extractQueryParams(url, postBody);
+      subset = extractSubsetParams(
+        subsetBody ? "POST" : "GET", url.searchParams, url.search, subsetBody
+      );
     } catch (err) {
       return jsonResponse(
         { message: err instanceof Error ? err.message : "Invalid params" },
@@ -1252,6 +1268,41 @@ export function createLiveQueryCoreHandler(
         extraAuthHeaders,
         forcePrivateCache
       );
+    }
+
+    if (subset) {
+      if (isSse) return jsonResponse({ message: "Subset snapshots do not support SSE" }, 400, false);
+      const answer = subsetOffsets.begin(instance.handle, rawOffset, instance.getLatestOffset());
+      try {
+        const rows = instance.getQuerySubset(subset);
+        const mark = randomInt(1, 0x7fffffff);
+        const metadata = {
+          snapshot_mark: mark,
+          ...instance.querySnapshotWire(),
+          database_lsn: instance.getGlobalLastSeenLsn().toString(),
+        };
+        const relation = [instance.defaultSchema, "__live_sql__"];
+        const data = rows.map(({ key, value, rank }) => ({
+          key, value,
+          headers: {
+            operation: "insert", relation, snapshot_mark: mark, op_position: rank,
+          },
+        }));
+        return attachExtraHeaders({
+          status: 200,
+          headers: buildShapeResponseHeadersRecord({
+            handle: instance.handle, offset: answer.offset, schemaJson: instance.getSchemaJson(),
+            isLive: false, isUpToDate: false, isInitialOffset: false, isSubset: true,
+            method: request.method, sendCacheHeaders: effectiveSendCache,
+          }),
+          body: { kind: "text", text: JSON.stringify({ metadata, data }) },
+        }, extraAuthHeaders, forcePrivateCache);
+      } catch (err) {
+        if (err instanceof ShapeValidationError) return jsonResponse({ message: err.message }, 400, false);
+        return mapQueryErrorToResponse(err, false, options.onStorageWriteError);
+      } finally {
+        answer.end();
+      }
     }
 
     const prevCursor = url.searchParams.get("cursor");

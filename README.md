@@ -28,6 +28,29 @@ stream.subscribe(messages => console.log(messages))
 - Servers can import `startServer` and `defineAuth` from `slipstream-ts/server`.
 - Run `npx slipstream-ts@alpha --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
 
+## TanStack DB cold reads and edits
+
+The optional `slipstream-ts/tanstack` entry point uses `@tanstack/db`. Install it alongside `@tanstack/electric-db-collection` and use matching versions (tested with `1.0.0-rc.1.8`). The default Slipstream client and React hooks do not import TanStack.
+
+```ts
+import { getWhenReady, updateWhenReady } from "slipstream-ts/tanstack"
+
+// todos is an Electric collection with getKey: row => row.id.
+const todo = await getWhenReady(todos, id)
+
+// You can call this directly without the read above.
+const tx = await updateWhenReady(todos, id, draft => {
+  draft.done = true
+})
+await tx.when("settled")
+```
+
+For an eager collection, `await todos.toArrayWhenReady()` starts sync and returns its initial rows. An on-demand collection needs a query to load rows. Use `getWhenReady` for a single key or TanStack's `queryOnce` for a filtered list. For a key column other than `id`, pass its name as the last argument to either helper. Computed and composite keys need an explicit query.
+
+A cached edit starts immediately. A cold edit waits for the row, then calls the collection's normal optimistic update. If the row is missing or filtered out, the read returns `undefined` and the edit rejects without calling the write handler. In your mutation handler, await `collection.utils.awaitTxId(txid)` after writing to Postgres so the optimistic edit stays visible until sync confirms it.
+
+Live SQL subsets filter the projected output of the original query. Direct primary-key lookups on simple projections use a store seek. Other filters can scan the materialized result, so keep those source queries at or below 100,000 rows or use `/v1/shape` for large single tables.
+
 ## Local Quick Start
 
 Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because the server uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).

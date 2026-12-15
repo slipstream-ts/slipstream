@@ -93,7 +93,7 @@ export function Todos() {
           type: "code",
           language: "ts",
           filename: "todos.tsx",
-          addedLines: [15, 16, 17, 24, 25, 26, 27, 28, 34, 36],
+          addedLines: [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
           code: `export const todosCollection = createCollection(
   electricCollectionOptions<Todo>({
     id: "todos",
@@ -107,9 +107,18 @@ export function Todos() {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
     },
-    onInsert: ({ transaction }) => post("/api/todos", transaction.mutations),
-    onUpdate: ({ transaction }) => patch("/api/todos", transaction.mutations),
-    onDelete: ({ transaction }) => del("/api/todos", transaction.mutations),
+    onInsert: async ({ transaction, collection }) => {
+      const { txid } = await post("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
+    },
+    onUpdate: async ({ transaction, collection }) => {
+      const { txid } = await patch("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
+    },
+    onDelete: async ({ transaction, collection }) => {
+      const { txid } = await del("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
+    },
   })
 );
 
@@ -137,7 +146,7 @@ export function Todos() {
         },
         {
           type: "paragraph",
-          text: "On your server, write the changes inside a Postgres transaction and return that transaction's `txid`. TanStack DB uses it to know when the real update arrives from Postgres so it can clear the optimistic state:",
+          text: "On your server, write the changes inside a Postgres transaction and return that transaction's `txid`. Await `collection.utils.awaitTxId(txid)` inside each handler so TanStack keeps the optimistic change visible until sync confirms it.",
         },
         {
           type: "code",
@@ -276,7 +285,7 @@ export function Todos() {
           type: "code",
           language: "ts",
           filename: "todos.tsx",
-          addedLines: [17, 18, 19, 26, 27, 28, 29, 30, 36, 38],
+          addedLines: [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
           code: `export const todosCollection = createCollection(
   electricCollectionOptions<Todo>({
     id: "todos",
@@ -292,9 +301,18 @@ export function Todos() {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
     },
-    onInsert: ({ transaction }) => post("/api/todos", transaction.mutations),
-    onUpdate: ({ transaction }) => patch("/api/todos", transaction.mutations),
-    onDelete: ({ transaction }) => del("/api/todos", transaction.mutations),
+    onInsert: async ({ transaction, collection }) => {
+      const { txid } = await post("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
+    },
+    onUpdate: async ({ transaction, collection }) => {
+      const { txid } = await patch("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
+    },
+    onDelete: async ({ transaction, collection }) => {
+      const { txid } = await del("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
+    },
   })
 );
 
@@ -322,7 +340,7 @@ export function Todos() {
         },
         {
           type: "paragraph",
-          text: "On your server, write the changes inside a Postgres transaction and return that transaction's `txid`. TanStack DB uses it to know when the real update arrives from Postgres so it can clear the optimistic state:",
+          text: "On your server, write the changes inside a Postgres transaction and return that transaction's `txid`. Await `collection.utils.awaitTxId(txid)` inside each handler so TanStack keeps the optimistic change visible until sync confirms it.",
         },
         {
           type: "code",
