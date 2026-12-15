@@ -1,6 +1,6 @@
 /**
  * Web-standard HTTP, Long-Polling (`live=true`), and Server-Sent Events (`live_sse=true`)
- * Handler for `/v1/query`, integrated directly with `electric-ts`'s built-in auth
+ * Handler for `/v1/query`, integrated directly with `Slipstream`'s built-in auth
  * architecture (`defineAuth` / `electric.auth.ts` `query` hook + `ELECTRIC_SECRET`).
  *
  * Wire-compatible with ElectricSQL's ShapeLog HTTP protocol (`offset=-1`, `0_0`,
