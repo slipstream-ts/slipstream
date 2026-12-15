@@ -59,3 +59,29 @@ export async function updateWhenReady<T extends object, K extends Key, Input ext
   }
   return collection.update(key, update);
 }
+
+/** A successful, committed API response scoped to the subscribing collection. */
+export interface CollectionWrite {
+  txid: number;
+  /** False only when the server knows the whole transaction leaves this result unchanged. */
+  collectionChanged?: boolean;
+}
+
+/**
+ * Keep optimistic state until the stream confirms a visible change. A server
+ * can explicitly acknowledge a committed no-op or a filtered-out insert.
+ * Never infer a successful commit from a timeout or a missing local row.
+ */
+export async function awaitCollectionWrite(
+  collection: { utils: { awaitTxId(txid: number, timeout?: number): Promise<boolean> } },
+  receipt: CollectionWrite,
+  timeout?: number
+): Promise<void> {
+  if (!Number.isSafeInteger(receipt.txid) || receipt.txid <= 0) {
+    throw new TypeError("Expected a committed Postgres transaction ID");
+  }
+  if (receipt.collectionChanged === false) return;
+  if (!await collection.utils.awaitTxId(receipt.txid, timeout)) {
+    throw new Error("Collection did not confirm the transaction");
+  }
+}

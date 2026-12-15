@@ -108,16 +108,16 @@ export function Todos() {
       },
     },
     onInsert: async ({ transaction, collection }) => {
-      const { txid } = await post("/api/todos", transaction.mutations);
-      await collection.utils.awaitTxId(txid);
+      const { txid, collectionChanged } = await post("/api/todos", transaction.mutations);
+      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
     },
     onUpdate: async ({ transaction, collection }) => {
-      const { txid } = await patch("/api/todos", transaction.mutations);
-      await collection.utils.awaitTxId(txid);
+      const { txid, collectionChanged } = await patch("/api/todos", transaction.mutations);
+      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
     },
     onDelete: async ({ transaction, collection }) => {
-      const { txid } = await del("/api/todos", transaction.mutations);
-      await collection.utils.awaitTxId(txid);
+      const { txid, collectionChanged } = await del("/api/todos", transaction.mutations);
+      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
     },
   })
 );
@@ -146,7 +146,7 @@ export function Todos() {
         },
         {
           type: "paragraph",
-          text: "On your server, write the changes inside a Postgres transaction and return that transaction's `txid`. Await `collection.utils.awaitTxId(txid)` inside each handler so TanStack keeps the optimistic change visible until sync confirms it.",
+          text: "Return the transaction ID after commit. Set `collectionChanged: false` only when the entire transaction leaves this collection unchanged. An insert outside the filter or a normalized edit that changes nothing produces no event. A row leaving the filter produces a delete, so wait for that event. A timeout alone is no reason to repeat a write.",
         },
         {
           type: "code",
@@ -156,20 +156,23 @@ export function Todos() {
   const mutations = await req.json();
 
   // Write all inserted rows and capture the Postgres txid in the same transaction
-  const txid = await db.transaction(async (tx) => {
-    await tx.insert(todos).values(mutations.map((m) => m.modified));
+  const receipt = await db.transaction(async (tx) => {
+    const inserted = await tx.insert(todos)
+      .values(mutations.map((m) => m.modified))
+      .returning({ done: todos.done });
 
     // Query the transaction ID from Postgres
     const [{ txid }] = await tx.execute(
       sql\`SELECT pg_current_xact_id()::xid::text AS txid\`
     );
-    return Number(txid);
+    // This collection contains only rows where done = false.
+    return { txid: Number(txid), collectionChanged: inserted.some(row => row.done === false) };
   });
 
-  return Response.json({ txid });
+  return Response.json(receipt);
 }
 
-// Add similar PATCH and DELETE handlers using the same transaction + { txid } pattern`,
+// For edits, compare the visible result before and after the write inside the transaction.`,
         },
         {
           type: "heading",
@@ -302,16 +305,16 @@ export function Todos() {
       },
     },
     onInsert: async ({ transaction, collection }) => {
-      const { txid } = await post("/api/todos", transaction.mutations);
-      await collection.utils.awaitTxId(txid);
+      const { txid, collectionChanged } = await post("/api/todos", transaction.mutations);
+      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
     },
     onUpdate: async ({ transaction, collection }) => {
-      const { txid } = await patch("/api/todos", transaction.mutations);
-      await collection.utils.awaitTxId(txid);
+      const { txid, collectionChanged } = await patch("/api/todos", transaction.mutations);
+      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
     },
     onDelete: async ({ transaction, collection }) => {
-      const { txid } = await del("/api/todos", transaction.mutations);
-      await collection.utils.awaitTxId(txid);
+      const { txid, collectionChanged } = await del("/api/todos", transaction.mutations);
+      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
     },
   })
 );
@@ -340,7 +343,7 @@ export function Todos() {
         },
         {
           type: "paragraph",
-          text: "On your server, write the changes inside a Postgres transaction and return that transaction's `txid`. Await `collection.utils.awaitTxId(txid)` inside each handler so TanStack keeps the optimistic change visible until sync confirms it.",
+          text: "Return the transaction ID after commit. Set `collectionChanged: false` only when the entire transaction leaves this collection unchanged. An insert outside the filter or a normalized edit that changes nothing produces no event. A row leaving the filter produces a delete, so wait for that event. A timeout alone is no reason to repeat a write.",
         },
         {
           type: "code",
@@ -350,20 +353,23 @@ export function Todos() {
   const mutations = await req.json();
 
   // Write all inserted rows and capture the Postgres txid in the same transaction
-  const txid = await db.transaction(async (tx) => {
-    await tx.insert(todos).values(mutations.map((m) => m.modified));
+  const receipt = await db.transaction(async (tx) => {
+    const inserted = await tx.insert(todos)
+      .values(mutations.map((m) => m.modified))
+      .returning({ done: todos.done });
 
     // Query the transaction ID from Postgres
     const [{ txid }] = await tx.execute(
       sql\`SELECT pg_current_xact_id()::xid::text AS txid\`
     );
-    return Number(txid);
+    // This collection contains only rows where done = false.
+    return { txid: Number(txid), collectionChanged: inserted.some(row => row.done === false) };
   });
 
-  return Response.json({ txid });
+  return Response.json(receipt);
 }
 
-// Add similar PATCH and DELETE handlers using the same transaction + { txid } pattern`,
+// For edits, compare the visible result before and after the write inside the transaction.`,
         },
         {
           type: "heading",

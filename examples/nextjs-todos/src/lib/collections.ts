@@ -73,7 +73,7 @@ export function createTodosCollection(options: {
           )
         );
         await Promise.all(
-          results.map((r) => collection.utils.awaitTxId(r.txid))
+          results.filter(r => r.collectionChanged).map(r => collection.utils.awaitTxId(r.txid))
         );
         const latestTxid = results[results.length - 1]?.txid;
         if (latestTxid !== undefined) {
@@ -83,7 +83,7 @@ export function createTodosCollection(options: {
       onDelete: async ({ transaction, collection }) => {
         const ids = transaction.mutations.map((m) => m.original.id);
         const result = await deleteTodosAction(ids);
-        await collection.utils.awaitTxId(result.txid);
+        if (result.collectionChanged) await collection.utils.awaitTxId(result.txid);
         options.onSyncActivity?.({ status: "live", txid: result.txid });
       },
     })

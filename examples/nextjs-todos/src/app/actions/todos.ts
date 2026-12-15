@@ -49,37 +49,41 @@ export async function updateTodoAction(
     priority?: TodoPriority;
     tag?: TodoTag;
   }
-): Promise<{ txid: number; todo: Todo }> {
+): Promise<{ txid: number; todo: Todo; collectionChanged: boolean }> {
   const prisma = getPrisma();
   return prisma.$transaction(async (tx) => {
     const txid = await getCurrentTxid(tx);
-    const todo = await tx.todo.update({
-      where: { id },
-      data: {
-        ...(changes.title !== undefined ? { title: changes.title.trim() } : {}),
-        ...(changes.completed !== undefined
-          ? { completed: changes.completed }
-          : {}),
-        ...(changes.priority !== undefined
-          ? { priority: changes.priority }
-          : {}),
-        ...(changes.tag !== undefined ? { tag: changes.tag } : {}),
-      },
-    });
-    return { txid, todo };
+    const data = {
+      ...(changes.title !== undefined ? { title: changes.title.trim() } : {}),
+      ...(changes.completed !== undefined ? { completed: changes.completed } : {}),
+      ...(changes.priority !== undefined ? { priority: changes.priority } : {}),
+      ...(changes.tag !== undefined ? { tag: changes.tag } : {}),
+    };
+    // Compare under the same lock as the edit. Trimming can turn a draft
+    // into a no-op that will never produce a sync event.
+    const [before] = await tx.$queryRaw<Todo[]>`
+      SELECT id, title, completed, priority::text, tag::text, created_at
+      FROM todos WHERE id = ${id} LIMIT 1 FOR UPDATE
+    `;
+    if (!before) throw new Error("Todo not found");
+    if (Object.entries(data).every(([key, value]) => before[key as keyof Todo] === value)) {
+      return { txid, todo: before, collectionChanged: false };
+    }
+    const todo = await tx.todo.update({ where: { id }, data });
+    return { txid, todo, collectionChanged: true };
   });
 }
 
 export async function deleteTodosAction(
   ids: string[]
-): Promise<{ txid: number }> {
+): Promise<{ txid: number; collectionChanged: boolean }> {
   const prisma = getPrisma();
   return prisma.$transaction(async (tx) => {
     const txid = await getCurrentTxid(tx);
-    await tx.todo.deleteMany({
+    const { count } = await tx.todo.deleteMany({
       where: { id: { in: ids } },
     });
-    return { txid };
+    return { txid, collectionChanged: count > 0 };
   });
 }
 

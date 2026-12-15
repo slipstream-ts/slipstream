@@ -90,16 +90,16 @@ const todos = createCollection(
     },
     // Keep the edit visible until the sync stream confirms the write.
     onInsert: async (tx) => {
-      const { txid } = await api.createTodo(tx);
-      await tx.collection.utils.awaitTxId(txid);
+      const { txid, collectionChanged } = await api.createTodo(tx);
+      if (collectionChanged !== false) await tx.collection.utils.awaitTxId(txid);
     },
     onUpdate: async (tx) => {
-      const { txid } = await api.updateTodo(tx);
-      await tx.collection.utils.awaitTxId(txid);
+      const { txid, collectionChanged } = await api.updateTodo(tx);
+      if (collectionChanged !== false) await tx.collection.utils.awaitTxId(txid);
     },
     onDelete: async (tx) => {
-      const { txid } = await api.deleteTodo(tx);
-      await tx.collection.utils.awaitTxId(txid);
+      const { txid, collectionChanged } = await api.deleteTodo(tx);
+      if (collectionChanged !== false) await tx.collection.utils.awaitTxId(txid);
     },
   })
 );

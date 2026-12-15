@@ -47,7 +47,16 @@ await tx.when("settled")
 
 For an eager collection, `await todos.toArrayWhenReady()` starts sync and returns its initial rows. An on-demand collection needs a query to load rows. Use `getWhenReady` for a single key or TanStack's `queryOnce` for a filtered list. For a key column other than `id`, pass its name as the last argument to either helper. Computed and composite keys need an explicit query.
 
-A cached edit starts immediately. A cold edit waits for the row, then calls the collection's normal optimistic update. If the row is missing or filtered out, the read returns `undefined` and the edit rejects without calling the write handler. In your mutation handler, await `collection.utils.awaitTxId(txid)` after writing to Postgres so the optimistic edit stays visible until sync confirms it.
+A cached edit starts immediately. A cold edit waits for the row, then calls the collection's normal optimistic update. If the row is missing or filtered out, the read returns `undefined` and the edit rejects without calling the write handler. Use `awaitCollectionWrite` from `slipstream-ts/tanstack` inside your mutation handler.
+
+```ts
+onUpdate: async ({ transaction, collection }) => {
+  const receipt = await api.updateTodos(transaction.mutations)
+  await awaitCollectionWrite(collection, receipt)
+}
+```
+
+Return `{ txid }` after commit to keep the optimistic edit visible until the stream confirms it. Return `{ txid, collectionChanged: false }` **only** when the server knows the entire transaction left this collection unchanged. Examples include an insert outside the filter and an edit normalized back to the stored value. A visible row leaving the filter generates a delete, so still wait for it. A timeout alone does not establish whether the write committed. Check the authoritative state before retrying.
 
 Live SQL subsets filter the projected output of the original query. Direct primary-key lookups on simple projections use a store seek. Other filters can scan the materialized result, so keep those source queries at or below 100,000 rows or use `/v1/shape` for large single tables.
 
