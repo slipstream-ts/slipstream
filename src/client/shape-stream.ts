@@ -633,6 +633,11 @@ export class Shape<T extends RowData = RowData> {
     return Array.from(this.data.values());
   }
 
+  /** Keys in the same insertion order as currentRows. */
+  get currentKeys(): string[] {
+    return Array.from(this.data.keys());
+  }
+
   get currentValue(): Map<string, T> {
     return new Map(this.data);
   }
