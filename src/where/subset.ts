@@ -6,6 +6,7 @@
  */
 
 import { ShapeValidationError } from "../engine/key.ts";
+import { compareJsonb, jsonbSortKey, type PgJson } from "./jsonb.ts";
 import { coerceTypedValue } from "../pg/oids.ts";
 import type {
   RelationInfo,
@@ -454,11 +455,17 @@ export function evaluateSubsetInMemory(
     const orderItems = parseOrderBySql(subset.orderBy);
     const colMap = new Map(relation.columns.map((c) => [c.name, c]));
 
+    const jsonb = orderItems.map(item => {
+      const column = colMap.get(item.column);
+      return column?.typeName === "jsonb" && !column.dimensions;
+    });
+
     // O(N) Schwartzian key pre-coercion so `coerceTypedValue` runs once per row instead of O(N log N)
     const decorated = result.map((row, origIdx) => {
-      const keys = orderItems.map((item) => {
+      const keys = orderItems.map((item, i) => {
         const raw = row[item.column];
         if (raw === null || raw === undefined) return undefined;
+        if (jsonb[i]) return jsonbSortKey(raw);
         const meta = colMap.get(item.column);
         return meta
           ? coerceTypedValue(raw, meta.typeName, meta.dimensions ?? 0)
@@ -479,7 +486,7 @@ export function evaluateSubsetInMemory(
         if (aNull) return item.nulls === "first" ? -1 : 1;
         if (bNull) return item.nulls === "first" ? 1 : -1;
 
-        const cmp = sqlCompareValues(valA, valB);
+        const cmp = jsonb[i] ? compareJsonb(valA as PgJson, valB as PgJson) : sqlCompareValues(valA, valB);
         if (cmp !== 0) {
           return item.direction === "desc" ? -cmp : cmp;
         }

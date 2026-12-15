@@ -1129,7 +1129,9 @@ export class LiveQueryInstance {
     const relation: RelationInfo = {
       oid: 0, schema: this.defaultSchema, table: "__live_sql__", replicaIdentity: "d",
       columns: this.columns.map(({ name, typeName }) => ({
-        name, typeName, typeOid: 0, typeMod: -1, isKey: false,
+        name, typeOid: 0, typeMod: -1, isKey: false,
+        typeName: typeName.replace(/(\[\])+$/, ""),
+        dimensions: typeName.endsWith("[]") ? 1 : 0,
       })),
     };
     const subset = normalizeAndValidateSubset(raw, relation);

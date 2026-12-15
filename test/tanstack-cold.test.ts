@@ -21,6 +21,10 @@ test("TanStack cold reads and edits against Postgres", {
     await pg.query(`CREATE TABLE ${table} (id text primary key, title text, visible boolean)`);
     await pg.query(`INSERT INTO ${table} VALUES ('a','first',true),('b','hidden',false),('c','other',true),
       ('t','literal t',true),('f','literal f',true),('true','word true',true),('false','word false',true)`);
+    await pg.query(`ALTER TABLE ${table} ADD COLUMN seq int[], ADD COLUMN doc jsonb`);
+    await pg.query(`UPDATE ${table} SET
+      seq = CASE id WHEN 'a' THEN '{2}' WHEN 'b' THEN '{10}' ELSE '{1}' END::int[],
+      doc = CASE id WHEN 'a' THEN '{"v":10}' WHEN 'b' THEN '{"v":2}' ELSE '{"v":1}' END::jsonb`);
     const server = await startElectricServer({
       port: 0, hostname: "127.0.0.1", databaseUrl: LIVE_PG_URL,
       publicationName: table, slotName: table,
@@ -85,15 +89,36 @@ test("TanStack cold reads and edits against Postgres", {
         server.store.getAllRowStates = getAll;
       }
 
+      // Compare the same filtered pages directly with Postgres.
+      for (const [where, order] of [
+        ["seq = '{2}'", "id"], ["true", "seq DESC,id"], ["true", "doc DESC,id"],
+      ] as const) {
+        const base = `SELECT id, seq, doc FROM ${table}`;
+        const expected = await pg.query(`${base} WHERE ${where} ORDER BY ${order} LIMIT 2`);
+        const params = new URLSearchParams({
+          sql: base, offset: "now", log: "changes_only",
+          subset__where: where, subset__order_by: order, subset__limit: "2",
+        });
+        const response = await fetch(server.url + "/v1/query?" + params);
+        assert.equal(response.status, 200);
+        const { data } = await response.json();
+        assert.deepEqual(data.map((r: { value: unknown }) => r.value), expected.rows);
+      }
+
       let writes = 0;
       for (const endpoint of ["shape", "query"]) {
         for (const syncMode of ["eager", "on-demand", "progressive"] as const) {
           for (const subsetMethod of ["GET", "POST"] as const) {
             const id = [endpoint, syncMode, subsetMethod].join("-");
+            let reads = 0;
             const todos = createCollection(electricCollectionOptions<Todo>({
               id, syncMode, gcTime: 0, getKey: todo => todo.id,
               shapeOptions: {
                 url: server.url + "/v1/" + endpoint, subsetMethod,
+                fetchClient: async (input, init) => {
+                  if (init?.method === "POST" || String(input).includes("subset__where")) reads++;
+                  return fetch(input, init);
+                },
                 params: endpoint === "query" ? { sql } : { table, where: "visible = true" },
               },
               onUpdate: async ({ transaction, collection }) => {
@@ -112,7 +137,13 @@ test("TanStack cold reads and edits against Postgres", {
               if (syncMode === "eager" && subsetMethod === "POST") {
                 assert.equal((await todos.toArrayWhenReady()).length, 6);
               }
-              const cold = await updateWhenReady(todos, "a", row => { row.title = id; });
+              const edits = updateWhenReady(todos, "a", row => { row.title = id; });
+              if (syncMode === "on-demand") {
+                const concurrent = await Promise.all(Array.from({ length: 11 }, () => getWhenReady(todos, "a")));
+                assert.ok(concurrent.every(row => row?.id === "a"));
+                assert.equal(reads, 1, id);
+              }
+              const cold = await edits;
               await cold.when("settled");
               assert.equal(todos.get("a")?.title, id);
               if (syncMode === "on-demand") assert.equal(todos.has("c"), false);
