@@ -13,7 +13,7 @@ import {
   isTransientDatabaseError,
   jsonErrorPlan,
   jsonPlan,
-  matchIfNoneMatch,
+  initialChangesOnlyPlan,
   MAX_REQUEST_BODY_BYTES,
   mustRefetchPlan,
   PayloadTooLargeError,
@@ -61,7 +61,6 @@ import { formatPgSnapshotWire } from "../pg/xid.ts";
 import { isStorageWriteError } from "../storage/errors.ts";
 import { SubsetAnswerOffsets } from "./subset-answer-offsets.ts";
 import type {
-  ControlMessage,
   LogMode,
   RelationInfo,
   ReplicaMode,
@@ -805,36 +804,14 @@ export function createElectricCoreHandler(
         xmax: 0n,
         xipList: [],
       };
-      const snapEndMsg: ControlMessage = {
-        headers: {
-          control: "snapshot-end",
-          ...formatPgSnapshotWire(pgSnap),
-        },
-      };
-      const endOffset = shape.initialSnapshotEndOffset;
-      const etag = `"${shape.handle}:-1:${endOffset}:changes_only"`;
-      const headers = buildShapeResponseHeadersRecord({
+      return withExtraHeaders(initialChangesOnlyPlan({
         handle: shape.handle,
-        offset: endOffset,
+        offset: shape.initialSnapshotEndOffset,
         schemaJson: shape.currentSchemaJson,
-        isLive: false,
-        isUpToDate: false,
-        isInitialOffset: true,
-        hasData: true,
-        method,
-        sendCacheHeaders,
-        cacheMaxAge,
-        cacheStaleAge,
-      });
-      headers["etag"] = etag;
-      if (matchIfNoneMatch(req.getHeader("if-none-match"), etag)) {
-        return withExtraHeaders({ status: 304, headers, body: { kind: "empty" } });
-      }
-      return withExtraHeaders({
-        status: 200,
-        headers,
-        body: { kind: "text", text: JSON.stringify([snapEndMsg]) },
-      });
+        snapshot: formatPgSnapshotWire(pgSnap),
+        method, sendCacheHeaders,
+        ifNoneMatch: req.getHeader("if-none-match"),
+      }));
     }
 
     const streamPlan = await serveSyncStreamPlan({

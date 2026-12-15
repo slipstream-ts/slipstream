@@ -572,6 +572,13 @@ export class LiveQueryInstance {
     return this.tableFences.values().next().value?.pgSnapshot;
   }
 
+  // A materialized query can include several table snapshots. Never claim
+  // visibility beyond a known common fence. Older changes can safely replay.
+  public querySnapshotWire() {
+    const snapshot = this.tableFences.size === 1 ? this.getCurrentPgSnapshot() : undefined;
+    return formatPgSnapshotWire(snapshot ?? { xmin: 0n, xmax: 0n, xipList: [] });
+  }
+
   public getInitialSnapshotEndOffset(): ShapeLogOffset {
     return this.snapshotEndOffset;
   }

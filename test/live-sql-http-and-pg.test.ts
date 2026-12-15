@@ -93,6 +93,50 @@ function createInMemoryTables() {
 }
 
 describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () => {
+  it("changes_only skips the SQL snapshot without skipping later commits", async () => {
+    const { usersRel, snapshotProvider } = createInMemoryTables();
+    const server = await startElectricServer({ port: 0, snapshotProvider });
+    try {
+      const sql = "SELECT id, name FROM users";
+      const url = new URL(server.url + "/v1/query");
+      url.search = new URLSearchParams({ sql, offset: "-1", log: "changes_only" }).toString();
+      const initial = await fetch(url);
+      const messages = await initial.json();
+      assert.equal(messages.length, 1);
+      assert.equal(messages[0].headers.control, "snapshot-end");
+      assert.ok(Array.isArray(messages[0].headers.xip_list));
+      assert.equal(initial.headers.has(CHUNK_UP_TO_DATE_HEADER), false);
+      const offset = initial.headers.get(CHUNK_LAST_OFFSET_HEADER)!;
+      const handle = initial.headers.get(SHAPE_HANDLE_HEADER)!;
+      const etag = initial.headers.get("etag")!;
+      assert.equal(offset, "0_inf");
+      assert.equal((await fetch(url, { headers: { "If-None-Match": etag } })).status, 304);
+      server.liveQueryManager.applyTransaction({
+        xid: 30, lsn: 75n, commitTimestampUs: 3000n,
+        changes: [{ kind: "insert", relation: usersRel, newRow: { id: 4, org_id: 100, name: "Dan" } }],
+      });
+      const post = await fetch(server.url + "/v1/query", {
+        method: "POST", body: JSON.stringify({ sql, offset: "-1", log: "changes_only" }),
+      });
+      assert.equal(post.headers.get(CHUNK_LAST_OFFSET_HEADER), offset);
+      assert.deepEqual(await post.json(), messages);
+      url.searchParams.set("log", "full");
+      const full = await fetch(url, { headers: { "If-None-Match": etag } });
+      assert.equal(full.status, 200);
+      assert.equal((await full.json()).filter((m: { value?: unknown }) => m.value).length, 3);
+      url.searchParams.set("log", "invalid");
+      assert.equal((await fetch(url)).status, 400);
+      url.searchParams.set("log", "changes_only");
+      url.searchParams.set("handle", handle);
+      url.searchParams.set("offset", offset);
+      const next = await (await fetch(url)).json();
+      assert.equal(next[0].value.name, "Dan");
+      assert.equal(next.at(-1).headers.control, "up-to-date");
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("preserves POST bodies for both auth hooks and response headers on native and Web requests", async () => {
     const { snapshotProvider } = createInMemoryTables();
     const bodies: string[] = [];
