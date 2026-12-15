@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 import {
   applyCorsToPlan,
+  initialChangesOnlyPlan,
   isTransientDatabaseError,
   jsonPlan,
   MAX_REQUEST_BODY_BYTES,
@@ -1203,6 +1204,11 @@ export function createLiveQueryCoreHandler(
       );
     }
 
+    const log = postBody?.log ?? url.searchParams.get("log") ?? "full";
+    if (log !== "full" && log !== "changes_only") {
+      return jsonResponse({ message: "log must be full or changes_only" }, 400, effectiveSendCache);
+    }
+
     const isLive =
       url.searchParams.get("live") === "true" || postBody?.live === true;
     const isSse =
@@ -1252,6 +1258,18 @@ export function createLiveQueryCoreHandler(
         extraAuthHeaders,
         forcePrivateCache
       );
+    }
+
+    if (rawOffset === "-1" && log === "changes_only") {
+      return attachExtraHeaders(initialChangesOnlyPlan({
+        handle: instance.handle,
+        offset: instance.getSnapshotEndOffset(),
+        schemaJson: instance.getSchemaJson(),
+        snapshot: instance.querySnapshotWire(),
+        method: request.method,
+        sendCacheHeaders: effectiveSendCache,
+        ifNoneMatch: request.getHeader("if-none-match"),
+      }), extraAuthHeaders, forcePrivateCache);
     }
 
     const prevCursor = url.searchParams.get("cursor");
