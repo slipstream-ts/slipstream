@@ -5,20 +5,16 @@ type KeyColumn<T> = Extract<keyof T, string>;
 
 // Scope in-flight reads to the collection instance (including its auth context).
 // Only share the read. Every caller still applies its own edit after loading.
-const pendingReads = new WeakMap<object, Map<string, Promise<void>>>();
+const pendingReads = new WeakMap<object, Map<string, Promise<unknown>>>();
 
-async function shareRead(collection: object, id: string, load: () => Promise<unknown>) {
+function shareRead(collection: object, id: string, load: () => Promise<unknown>) {
   let pending = pendingReads.get(collection);
   if (!pending) pendingReads.set(collection, pending = new Map());
   const existing = pending.get(id);
   if (existing) return existing;
-  const request = Promise.resolve().then(load).then(() => {});
+  const request = Promise.resolve().then(load).finally(() => pending.delete(id));
   pending.set(id, request);
-  try {
-    await request;
-  } finally {
-    pending.delete(id);
-  }
+  return request;
 }
 
 /**

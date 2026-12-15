@@ -26,7 +26,7 @@ import {
   PostgresConnectionError,
   PostgresQueryError,
 } from "../pg/wire.ts";
-import type { ControlMessage, ShapeLogMessage } from "../types.ts";
+import type { ControlMessage, ShapeLogMessage, PostgresSnapshotWire } from "../types.ts";
 import {
   baseCorsHeaders,
   buildShapeResponseHeadersRecord,
@@ -375,6 +375,30 @@ export function transientDatabaseErrorPlan(
     "Database is temporarily unavailable, retry shortly",
     sendCacheHeaders
   );
+}
+
+/** Skip the original rows, but leave every subsequent WAL change readable. */
+export function initialChangesOnlyPlan(options: {
+  handle: string;
+  offset: string;
+  schemaJson: string;
+  snapshot: PostgresSnapshotWire;
+  method: string;
+  sendCacheHeaders: boolean;
+  ifNoneMatch: string | null;
+}): SyncResponsePlan {
+  const { handle, offset, schemaJson, method, sendCacheHeaders } = options;
+  const headers = buildShapeResponseHeadersRecord({
+    handle, offset, schemaJson, method, sendCacheHeaders,
+    isLive: false, isUpToDate: false, isInitialOffset: true, hasData: true,
+  });
+  const etag = `"${handle}:-1:${offset}:changes_only"`;
+  headers["etag"] = etag;
+  if (matchIfNoneMatch(options.ifNoneMatch, etag)) {
+    return { status: 304, headers, body: { kind: "empty" } };
+  }
+  const end: ControlMessage = { headers: { control: "snapshot-end", ...options.snapshot } };
+  return { status: 200, headers, body: { kind: "text", text: JSON.stringify([end]) } };
 }
 
 export function matchIfNoneMatch(headerVal: string | null, etag: string): boolean {
