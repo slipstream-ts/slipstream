@@ -18,7 +18,7 @@ export function TopNav() {
 
   const copyInstall = () => {
     navigator.clipboard?.writeText(
-      'DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" HOST=127.0.0.1 ELECTRIC_INSECURE=true npx slipstream-ts@alpha'
+      'DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" HOST=127.0.0.1 ELECTRIC_INSECURE=true npx slipstream-ts'
     );
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
