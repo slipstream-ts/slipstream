@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { compileWhereClause, sqlEquals } from "../src/where/evaluator.ts";
+import { evaluateSubsetInMemory } from "../src/where/subset.ts";
 import type { RelationInfo } from "../src/types.ts";
 
 const relation: RelationInfo = {
@@ -80,4 +81,19 @@ describe("jsonb object equality matches Postgres", () => {
       );
     }
   });
+});
+
+it("orders JSONB subset pages by value and keeps SQL null separate", () => {
+  // SELECT j FROM unnest(...::jsonb[]) j ORDER BY j on PostgreSQL 17.
+  const ordered = [
+    '[]', 'null', '"a"', '2', '10', 'false', 'true', '[2]', '[10]', '[[]]',
+    '[2,3]', '{}', '{"v":2}', '{"v":10}', '{"v":1,"aa":4}', null,
+  ];
+  const rows = ordered.map((j, id) => ({ id, j })).reverse();
+  const sorted = evaluateSubsetInMemory(rows, relation, { orderBy: "j" });
+  assert.deepEqual(sorted.map(row => row.j), ordered);
+  const page = evaluateSubsetInMemory(rows, relation, {
+    orderBy: "j DESC NULLS LAST", offset: 1, limit: 2,
+  });
+  assert.deepEqual(page.map(row => row.j), ['{"v":10}', '{"v":2}']);
 });
