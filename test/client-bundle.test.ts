@@ -583,6 +583,27 @@ describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () 
       assert.equal(shapeSnap.data.length, 1);
       assert.equal(shapeSnap.rows[0]?.label, "Ten-A");
       assert.equal(typeof shapeSnap.lastSyncedAt, "number");
+      assert.equal(shapeSnap.rows, shapeSnap.data);
+      const first = shapeSnap.rows[0];
+      server.shapeManager.applyTransaction({
+        xid: 26,
+        lsn: 26n,
+        commitTimestampUs: 3000n,
+        changes: [{
+          kind: "insert",
+          relation: itemsRel,
+          newRow: { id: 4, org_id: 10, label: "Ten-B", cents: "800" },
+        }],
+      });
+      const next = await shapeRenderer.waitFor((s) => s.rows.length === 2);
+      // First map access after a later update must still reflect the old snapshot.
+      assert.deepEqual([...shapeSnap.value.values()], [first]);
+      assert.equal(shapeSnap.value, shapeSnap.value);
+      next.rows.reverse();
+      assert.equal(next.value.get('"public"."items"/"1"'), first);
+      assert.equal(next.value.get('"public"."items"/"4"')?.label, "Ten-B");
+      shapeSnap.value.clear();
+      assert.equal(next.value.size, 2);
       shapeRenderer.unmount();
       cleanupShape = null;
     } finally {
