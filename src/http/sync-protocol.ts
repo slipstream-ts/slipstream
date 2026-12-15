@@ -10,6 +10,7 @@
  *   `live=true` long-polling with rotating `electric-cursor`, and backpressured `live_sse=true` SSE streaming
  */
 
+import type { ReadProgress } from "./tx-progress.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { WaitResult } from "../engine/waiters.ts";
 import { parseConcreteOffset, type ShapeLogOffset } from "../offset.ts";
@@ -594,6 +595,7 @@ export function serveOffsetNowPlan(opts: {
 }
 
 export async function serveLiveLongPollPlan(opts: {
+  progress?: ReadProgress;
   source: SyncStreamSource;
   method: string;
   signal: AbortSignal;
@@ -655,11 +657,15 @@ export async function serveLiveLongPollPlan(opts: {
   }
 
   if (immediate.rawJsonItems.length === 0) {
-    const waitResult = await source.waitForChanges(
-      afterOffset,
-      isDraining ? 0 : timeoutMs,
-      signal
-    );
+    const deadline = Date.now() + timeoutMs;
+    let waitResult: WaitResult;
+    do {
+      const remaining = opts.progress ? Math.min(2000, Math.max(0, deadline - Date.now())) : timeoutMs;
+      waitResult = await source.waitForChanges(afterOffset, isDraining ? 0 : remaining, signal);
+      if (!opts.progress || isDraining || waitResult !== "timeout" || Date.now() >= deadline) break;
+      const sample = opts.progress();
+      if (sample && !cursor?.endsWith("." + sample.id)) break;
+    } while (true);
 
     if (waitResult === "invalidated" || source.isInvalidated) {
       return await refetchAfterInvalidationPlan();
@@ -693,6 +699,7 @@ export async function serveLiveLongPollPlan(opts: {
     }
   }
 
+  const progress = !immediate.hasMore ? opts.progress?.() : undefined;
   const noChanges = immediate.rawJsonItems.length === 0;
   const isUpToDate = !immediate.hasMore;
   let trailingJson: string | null = null;
@@ -701,7 +708,7 @@ export async function serveLiveLongPollPlan(opts: {
     trailingJson = `{"headers":{"control":"up-to-date","global_last_seen_lsn":${JSON.stringify(globalLsn)}}}`;
   }
 
-  const nextCursor = computeNextLiveCursor(cursor, timeoutMs);
+  const nextCursor = computeNextLiveCursor(progress ? cursor?.split(".")[0] : cursor, timeoutMs);
   const headers = buildShapeResponseHeadersRecord({
     handle: source.handle,
     offset: immediate.nextOffset,
@@ -713,7 +720,7 @@ export async function serveLiveLongPollPlan(opts: {
     sendCacheHeaders,
     cacheMaxAge,
     cacheStaleAge,
-    cursor: nextCursor,
+    cursor: progress ? nextCursor + "." + progress.id : nextCursor,
   });
   if (includeEtag) {
     headers["etag"] = noChanges
@@ -726,13 +733,15 @@ export async function serveLiveLongPollPlan(opts: {
     headers,
     body: {
       kind: "raw-json-array",
-      rawItems: immediate.rawJsonItems,
+      rawItems: progress && !cursor?.endsWith("." + progress.id)
+        ? [...immediate.rawJsonItems, progress.json] : immediate.rawJsonItems,
       trailingJson,
     },
   };
 }
 
 export function serveLiveSsePlan(opts: {
+  progress?: ReadProgress;
   source: SyncStreamSource;
   signal: AbortSignal;
   afterOffset: string;
@@ -784,6 +793,7 @@ export function serveLiveSsePlan(opts: {
     const readStep = Math.max(1, Math.min(limit, 256));
     let cursorOffset = afterOffset;
     const mustRefetch = () => write('data: {"headers":{"control":"must-refetch"}}\n\n');
+    let sentProgress: string | undefined;
     const upToDateFrame = () => {
       const msg: ShapeLogMessage = {
         headers: {
@@ -792,7 +802,10 @@ export function serveLiveSsePlan(opts: {
         },
         ...(includeOffsetInUpToDate ? { offset: cursorOffset as ShapeLogOffset } : {}),
       };
-      return `data: ${JSON.stringify(msg)}\n\n`;
+      const progress = opts.progress?.()?.json;
+      const prefix = progress && progress !== sentProgress ? `data: ${progress}\n\n` : "";
+      sentProgress = progress;
+      return prefix + `data: ${JSON.stringify(msg)}\n\n`;
     };
 
     // The transport waits for socket drain or Web consumer demand before
@@ -849,7 +862,9 @@ export function serveLiveSsePlan(opts: {
           await mustRefetch();
           return;
         }
-        if (result === "timeout") {
+        if (result === "timeout" && opts.progress && opts.progress()?.json !== sentProgress) {
+          if (!(await flushPending(true))) return;
+        } else if (result === "timeout") {
           if (!isDraining() && Date.now() < deadline && !(await write(": keep-alive\n\n"))) return;
         } else if (!(await flushPending(false))) return;
       }
@@ -961,6 +976,7 @@ export function serveNonLiveChunkPlan(opts: {
  * below the purged watermark (caller returns `409 must-refetch`).
  */
 export async function serveSyncStreamPlan(opts: {
+  progress?: ReadProgress;
   source: SyncStreamSource;
   method: string;
   signal: AbortSignal;
@@ -994,6 +1010,7 @@ export async function serveSyncStreamPlan(opts: {
       includeEtag: true,
     });
   }
+  if (opts.live) opts.progress?.();
   if (opts.live && opts.liveSse) {
     return serveLiveSsePlan({
       source: opts.source,
@@ -1001,10 +1018,11 @@ export async function serveSyncStreamPlan(opts: {
       afterOffset: opts.offset,
       limit: opts.limit,
       cursor: opts.cursor,
-      heartbeatIntervalMs: opts.sseHeartbeatIntervalMs,
+      progress: opts.progress,
+      heartbeatIntervalMs: opts.progress ? Math.min(2000, opts.sseHeartbeatIntervalMs) : opts.sseHeartbeatIntervalMs,
       sseTimeoutMs: opts.sseTimeoutMs,
       isDraining: opts.isDraining,
-      sendCacheHeaders: opts.sendCacheHeaders,
+      sendCacheHeaders: opts.progress ? false : opts.sendCacheHeaders,
       includeOffsetInUpToDate: opts.includeOffsetInSseUpToDate,
       bumpOpOffsetLsn: opts.bumpSseOpOffsetLsn,
       contentType: opts.sseContentType,
@@ -1021,9 +1039,10 @@ export async function serveSyncStreamPlan(opts: {
         afterOffset: opts.offset,
         limit: opts.limit,
         cursor: opts.cursor,
+        progress: opts.progress,
         timeoutMs: opts.livePollTimeoutMs,
         isDraining: opts.isDraining(),
-        sendCacheHeaders: opts.sendCacheHeaders,
+        sendCacheHeaders: opts.progress ? false : opts.sendCacheHeaders,
         cacheMaxAge: opts.cacheMaxAge,
         cacheStaleAge: opts.cacheStaleAge,
         includeEtag: opts.includeEtagOnLongPoll,

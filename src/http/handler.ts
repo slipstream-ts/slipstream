@@ -5,6 +5,7 @@
  * long-polling, and Server-Sent Events (`live_sse`).
  */
 
+import type { ReadProgress } from "./tx-progress.ts";
 import { randomInt } from "node:crypto";
 import {
   applyCorsToPlan,
@@ -101,6 +102,7 @@ export interface ElectricHttpHandlerOptions {
   /** Unified single-engine backend: runs `/v1/shape` directly on `LiveQueryManager`. */
   liveQueryManager?: LiveQueryManager;
   defaultPageSize?: number;
+  progress?: ReadProgress;
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
   sseTimeoutMs?: number;
@@ -824,6 +826,7 @@ export function createElectricCoreHandler(
       limit: parsedReq.limit,
       cursor: parsedReq.cursor ?? null,
       ifNoneMatch: req.getHeader("if-none-match"),
+      progress: url.searchParams.get("txid_progress") === "true" ? options.progress : undefined,
       livePollTimeoutMs,
       sseHeartbeatIntervalMs,
       sseTimeoutMs,

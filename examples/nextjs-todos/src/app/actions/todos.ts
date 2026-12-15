@@ -49,39 +49,37 @@ export async function updateTodoAction(
     priority?: TodoPriority;
     tag?: TodoTag;
   }
-): Promise<{ txid: number; todo: Todo; collectionChanged: boolean }> {
+): Promise<{ txid: number; todo: Todo }> {
   const prisma = getPrisma();
   return prisma.$transaction(async (tx) => {
     const txid = await getCurrentTxid(tx);
-    const data = {
-      ...(changes.title !== undefined ? { title: changes.title.trim() } : {}),
-      ...(changes.completed !== undefined ? { completed: changes.completed } : {}),
-      ...(changes.priority !== undefined ? { priority: changes.priority } : {}),
-      ...(changes.tag !== undefined ? { tag: changes.tag } : {}),
-    };
-    const [todo] = Object.keys(data).length ? await tx.todo.updateManyAndReturn({
-      where: { id, NOT: data },
-      data,
-    }) : [];
-    // Only an unchanged edit needs a lookup to distinguish a missing row.
-    return {
-      txid,
-      todo: todo ?? await tx.todo.findUniqueOrThrow({ where: { id } }),
-      collectionChanged: !!todo,
-    };
+    const todo = await tx.todo.update({
+      where: { id },
+      data: {
+        ...(changes.title !== undefined ? { title: changes.title.trim() } : {}),
+        ...(changes.completed !== undefined
+          ? { completed: changes.completed }
+          : {}),
+        ...(changes.priority !== undefined
+          ? { priority: changes.priority }
+          : {}),
+        ...(changes.tag !== undefined ? { tag: changes.tag } : {}),
+      },
+    });
+    return { txid, todo };
   });
 }
 
 export async function deleteTodosAction(
   ids: string[]
-): Promise<{ txid: number; collectionChanged: boolean }> {
+): Promise<{ txid: number }> {
   const prisma = getPrisma();
   return prisma.$transaction(async (tx) => {
     const txid = await getCurrentTxid(tx);
-    const { count } = await tx.todo.deleteMany({
+    await tx.todo.deleteMany({
       where: { id: { in: ids } },
     });
-    return { txid, collectionChanged: count > 0 };
+    return { txid };
   });
 }
 

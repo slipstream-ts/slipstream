@@ -26,6 +26,7 @@ export async function GET(request: Request) {
 
   // Pin the server-authorized shape table here
   originUrl.searchParams.set("table", "todos");
+  originUrl.searchParams.set("txid_progress", "true");
 
   if (process.env.ELECTRIC_SECRET) {
     originUrl.searchParams.set("secret", process.env.ELECTRIC_SECRET);

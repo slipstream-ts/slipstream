@@ -93,7 +93,7 @@ export function Todos() {
           type: "code",
           language: "ts",
           filename: "todos.tsx",
-          addedLines: [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
+          addedLines: [7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
           code: `export const todosCollection = createCollection(
   electricCollectionOptions<Todo>({
     id: "todos",
@@ -101,6 +101,7 @@ export function Todos() {
     shapeOptions: {
       url: "https://sync.myapp.com/v1/query",
       params: {
+        txid_progress: "true",
         sql: "SELECT id, title, done FROM todos WHERE done = false",
       },
       headers: {
@@ -108,16 +109,16 @@ export function Todos() {
       },
     },
     onInsert: async ({ transaction, collection }) => {
-      const { txid, collectionChanged } = await post("/api/todos", transaction.mutations);
-      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
+      const { txid } = await post("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
     },
     onUpdate: async ({ transaction, collection }) => {
-      const { txid, collectionChanged } = await patch("/api/todos", transaction.mutations);
-      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
+      const { txid } = await patch("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
     },
     onDelete: async ({ transaction, collection }) => {
-      const { txid, collectionChanged } = await del("/api/todos", transaction.mutations);
-      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
+      const { txid } = await del("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
     },
   })
 );
@@ -146,7 +147,7 @@ export function Todos() {
         },
         {
           type: "paragraph",
-          text: "Return the transaction ID after commit. Set `collectionChanged: false` only when the entire transaction leaves this collection unchanged. An insert outside the filter or a normalized edit that changes nothing produces no event. A row leaving the filter produces a delete, so wait for that event. A timeout alone is no reason to repeat a write.",
+          text: "Return the transaction ID after commit and await `collection.utils.awaitTxId(txid)`. Set `txid_progress` once on a writable collection if a write can produce no visible change. Slipstream shares a Postgres visibility check across these streams and reports it after replication catches up. Forward this option through your proxy.",
         },
         {
           type: "code",
@@ -156,23 +157,20 @@ export function Todos() {
   const mutations = await req.json();
 
   // Write all inserted rows and capture the Postgres txid in the same transaction
-  const receipt = await db.transaction(async (tx) => {
-    const inserted = await tx.insert(todos)
-      .values(mutations.map((m) => m.modified))
-      .returning({ done: todos.done });
+  const txid = await db.transaction(async (tx) => {
+    await tx.insert(todos).values(mutations.map((m) => m.modified));
 
     // Query the transaction ID from Postgres
     const [{ txid }] = await tx.execute(
       sql\`SELECT pg_current_xact_id()::xid::text AS txid\`
     );
-    // This collection contains only rows where done = false.
-    return { txid: Number(txid), collectionChanged: inserted.some(row => row.done === false) };
+    return Number(txid);
   });
 
-  return Response.json(receipt);
+  return Response.json({ txid });
 }
 
-// For edits, compare the visible result before and after the write inside the transaction.`,
+// Add similar PATCH and DELETE handlers using the same transaction + { txid } pattern`,
         },
         {
           type: "heading",
@@ -288,7 +286,7 @@ export function Todos() {
           type: "code",
           language: "ts",
           filename: "todos.tsx",
-          addedLines: [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+          addedLines: [7, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
           code: `export const todosCollection = createCollection(
   electricCollectionOptions<Todo>({
     id: "todos",
@@ -296,6 +294,7 @@ export function Todos() {
     shapeOptions: {
       url: "https://sync.myapp.com/v1/shape",
       params: {
+        txid_progress: "true",
         table: "todos",
         where: "done = false",
         columns: ["id", "title", "done"],
@@ -305,16 +304,16 @@ export function Todos() {
       },
     },
     onInsert: async ({ transaction, collection }) => {
-      const { txid, collectionChanged } = await post("/api/todos", transaction.mutations);
-      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
+      const { txid } = await post("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
     },
     onUpdate: async ({ transaction, collection }) => {
-      const { txid, collectionChanged } = await patch("/api/todos", transaction.mutations);
-      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
+      const { txid } = await patch("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
     },
     onDelete: async ({ transaction, collection }) => {
-      const { txid, collectionChanged } = await del("/api/todos", transaction.mutations);
-      if (collectionChanged !== false) await collection.utils.awaitTxId(txid);
+      const { txid } = await del("/api/todos", transaction.mutations);
+      await collection.utils.awaitTxId(txid);
     },
   })
 );
@@ -343,7 +342,7 @@ export function Todos() {
         },
         {
           type: "paragraph",
-          text: "Return the transaction ID after commit. Set `collectionChanged: false` only when the entire transaction leaves this collection unchanged. An insert outside the filter or a normalized edit that changes nothing produces no event. A row leaving the filter produces a delete, so wait for that event. A timeout alone is no reason to repeat a write.",
+          text: "Return the transaction ID after commit and await `collection.utils.awaitTxId(txid)`. Set `txid_progress` once on a writable collection if a write can produce no visible change. Slipstream shares a Postgres visibility check across these streams and reports it after replication catches up. Forward this option through your proxy.",
         },
         {
           type: "code",
@@ -353,23 +352,20 @@ export function Todos() {
   const mutations = await req.json();
 
   // Write all inserted rows and capture the Postgres txid in the same transaction
-  const receipt = await db.transaction(async (tx) => {
-    const inserted = await tx.insert(todos)
-      .values(mutations.map((m) => m.modified))
-      .returning({ done: todos.done });
+  const txid = await db.transaction(async (tx) => {
+    await tx.insert(todos).values(mutations.map((m) => m.modified));
 
     // Query the transaction ID from Postgres
     const [{ txid }] = await tx.execute(
       sql\`SELECT pg_current_xact_id()::xid::text AS txid\`
     );
-    // This collection contains only rows where done = false.
-    return { txid: Number(txid), collectionChanged: inserted.some(row => row.done === false) };
+    return Number(txid);
   });
 
-  return Response.json(receipt);
+  return Response.json({ txid });
 }
 
-// For edits, compare the visible result before and after the write inside the transaction.`,
+// Add similar PATCH and DELETE handlers using the same transaction + { txid } pattern`,
         },
         {
           type: "heading",

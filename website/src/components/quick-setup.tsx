@@ -84,22 +84,23 @@ const todos = createCollection(
     shapeOptions: {
       url: "https://sync.myapp.com/v1/query",
       params: {
+        txid_progress: "true",
         sql: "SELECT id, title, done FROM todos WHERE done = false",
       },
       headers: { Authorization: () => \`Bearer \${getToken()}\` },
     },
     // Keep the edit visible until the sync stream confirms the write.
     onInsert: async (tx) => {
-      const { txid, collectionChanged } = await api.createTodo(tx);
-      if (collectionChanged !== false) await tx.collection.utils.awaitTxId(txid);
+      const { txid } = await api.createTodo(tx);
+      await tx.collection.utils.awaitTxId(txid);
     },
     onUpdate: async (tx) => {
-      const { txid, collectionChanged } = await api.updateTodo(tx);
-      if (collectionChanged !== false) await tx.collection.utils.awaitTxId(txid);
+      const { txid } = await api.updateTodo(tx);
+      await tx.collection.utils.awaitTxId(txid);
     },
     onDelete: async (tx) => {
-      const { txid, collectionChanged } = await api.deleteTodo(tx);
-      if (collectionChanged !== false) await tx.collection.utils.awaitTxId(txid);
+      const { txid } = await api.deleteTodo(tx);
+      await tx.collection.utils.awaitTxId(txid);
     },
   })
 );

@@ -523,6 +523,7 @@ export class PostgresWireClient {
   private readonly config: PgConnectionConfig;
   private pgClient: pg.ClientBase | null = null;
   private ownedClient = true;
+  requestProgress?: () => void;
   private copyBothSocket: PgTransportStream | null = null;
   private closedBeforeConnect = false;
   private pendingConnectClient: pg.Client | null = null;
@@ -1023,6 +1024,7 @@ export class PostgresWireClient {
       return true;
     };
 
+    this.requestProgress = () => { void sendStandbyStatusUpdate(true).catch(() => {}); };
     const intervalMs = options.statusIntervalMs ?? 10_000;
     const statusTimer = setInterval(() => {
       void sendStandbyStatusUpdate(
@@ -1143,6 +1145,7 @@ export class PostgresWireClient {
         }
       }
     } finally {
+      this.requestProgress = undefined;
       clearInterval(statusTimer);
       if (forceCloseTimer) clearTimeout(forceCloseTimer);
       options.signal?.removeEventListener("abort", onAbort);
@@ -1815,6 +1818,19 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
         relRow.schema_name,
         relRow.rel_name
       );
+    });
+  }
+
+  async readProgress() {
+    return this.withClient(async client => {
+      // The statement snapshot precedes expression evaluation. Use insert LSN
+      // so even commits with synchronous_commit=off are covered.
+      const result = await client.query(
+        "SELECT pg_current_snapshot()::text AS snapshot, pg_current_wal_insert_lsn() AS lsn"
+      );
+      const row = result[0]?.rows[0];
+      if (!row?.snapshot || !row.lsn) throw new Error("Missing transaction progress");
+      return { pgSnapshot: parsePgSnapshot(row.snapshot), lsn: parseLsn(row.lsn) };
     });
   }
 

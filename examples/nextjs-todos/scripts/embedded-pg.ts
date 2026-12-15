@@ -407,17 +407,6 @@ function filterRowsByWhere(
     return [];
   }
 
-  // Prisma's NOT filter for conditional updates of non-null todo fields.
-  if (/^NOT\s+/i.test(w)) {
-    const matches = new Set(filterRowsByWhere(rows, w.replace(/^NOT\s+/i, ""), params));
-    return rows.filter(row => !matches.has(row));
-  }
-  const field = /^"public"\."todos"\."(title|priority|tag)"\s*=\s*(?:\$(\d+)|CAST\(\$(\d+)::text AS "public"\."Todo(?:Priority|Tag)"\))$/.exec(w);
-  if (field) {
-    const name = field[1] as "title" | "priority" | "tag";
-    return rows.filter(row => row[name] === params[Number(field[2] ?? field[3]) - 1]);
-  }
-
   const idEqMatch =
     /^(?:(?:"?public"?\.)?"?todos"?\.)?"?id"?\s*=\s*\$(\d+)$/i.exec(w);
   if (idEqMatch) {
@@ -562,6 +551,15 @@ export class EmbeddedTodosPgServer {
   }
 
   readonly snapshotProvider: SnapshotProvider = {
+    readProgress: async () => {
+      const release = await this.acquireDbLock();
+      try {
+        const xmax = BigInt(this.currentXid + 1);
+        return { lsn: this.currentLsn, pgSnapshot: { xmin: xmax, xmax, xipList: [] } };
+      } finally {
+        release();
+      }
+    },
     queryTableSnapshot: async (_def: ShapeDefinition): Promise<TableSnapshot> => {
       const release = await this.acquireDbLock();
       try {

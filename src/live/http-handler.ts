@@ -9,6 +9,7 @@
  * and `LiveQueryStream` work directly against `/v1/query` with zero extra proxy server.
  */
 
+import type { ReadProgress } from "../http/tx-progress.ts";
 import { createHash, randomInt } from "node:crypto";
 import {
   applyCorsToPlan,
@@ -145,6 +146,7 @@ export interface LiveQueryHttpHandlerOptions {
   /** Called when a request failed because the store could not write (volume full, I/O error). */
   onStorageWriteError?: () => void;
   defaultPageSize?: number;
+  progress?: ReadProgress;
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
   sseTimeoutMs?: number;
@@ -1369,6 +1371,7 @@ export function createLiveQueryCoreHandler(
       limit: defaultPageSize,
       cursor: prevCursor,
       ifNoneMatch: request.getHeader("if-none-match"),
+      progress: url.searchParams.get("txid_progress") === "true" ? options.progress : undefined,
       livePollTimeoutMs,
       sseHeartbeatIntervalMs,
       sseTimeoutMs,

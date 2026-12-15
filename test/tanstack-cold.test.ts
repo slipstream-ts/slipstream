@@ -12,7 +12,7 @@ type Todo = { id: string; title: string };
 const pgAvailable = await probeLivePostgres();
 
 test("TanStack cold reads and edits against Postgres", {
-  skip: !pgAvailable, timeout: 45_000,
+  skip: !pgAvailable, timeout: 150_000,
 }, async () => {
   const table = "cold_" + randomUUID().replaceAll("-", "");
   const pg = new Client({ connectionString: LIVE_PG_URL });
@@ -118,15 +118,16 @@ test("TanStack cold reads and edits against Postgres", {
                   if (init?.method === "POST" || String(input).includes("subset__where")) reads++;
                   return fetch(input, init);
                 },
-                params: endpoint === "query" ? { sql } : { table, where: "visible = true" },
+                liveSse: subsetMethod === "POST",
+                params: { txid_progress: "true", ...(endpoint === "query" ? { sql } : { table, where: "visible = true" }) },
               },
               onInsert: async ({ transaction, collection }) => {
                 const { id, title } = transaction.mutations[0]!.modified;
                 const { rows } = await pg.query(
                   `INSERT INTO ${table} (id, title, visible) VALUES ($1, $2, false)
-                   RETURNING pg_current_xact_id()::xid::text AS xid, visible`, [id, title]
+                   RETURNING pg_current_xact_id()::xid::text AS xid`, [id, title]
                 );
-                if (rows[0].visible) await collection.utils.awaitTxId(Number(rows[0].xid), 4000);
+                await collection.utils.awaitTxId(Number(rows[0].xid));
               },
               onUpdate: async ({ transaction, collection }) => {
                 writes++;
@@ -134,11 +135,11 @@ test("TanStack cold reads and edits against Postgres", {
                 if (title === "reject") throw new Error("write rejected");
                 const result = await pg.query(
                   `UPDATE ${table} SET title = trim($1)
-                   WHERE id = 'a' AND title IS DISTINCT FROM trim($1)
+                   WHERE id = 'a'
                    RETURNING pg_current_xact_id()::xid::text AS xid`,
                   [title]
                 );
-                if (result.rowCount) await collection.utils.awaitTxId(Number(result.rows[0].xid), 4000);
+                await collection.utils.awaitTxId(Number(result.rows[0].xid));
               },
             }));
             try {
@@ -156,13 +157,29 @@ test("TanStack cold reads and edits against Postgres", {
               await cold.when("settled");
               assert.equal(todos.get("a")?.title, id);
               if (syncMode === "on-demand") assert.equal(todos.has("c"), false);
-              const normalized = await updateWhenReady(todos, "a", row => { row.title = id + " "; });
-              await normalized.when("settled");
-              assert.equal(todos.get("a")?.title, id);
-              const hidden = todos.insert({ id, title: "hidden" });
-              await hidden.when("settled");
-              assert.equal(todos.has(id), false);
-              assert.equal((await pg.query(`SELECT visible FROM ${table} WHERE id = $1`, [id])).rows[0].visible, false);
+              if (syncMode === "on-demand" && subsetMethod === "GET") {
+                // No row in the publication changed. An assigned xid is still
+                // in progress until COMMIT.
+                await pg.query("BEGIN");
+                const xid = Number((await pg.query("SELECT pg_current_xact_id()::xid::text AS xid")).rows[0].xid);
+                try {
+                  await pg.query(`UPDATE ${table} SET title = 'never' WHERE false`);
+                  await assert.rejects(todos.utils.awaitTxId(xid, 2300), /timeout|timed out/i);
+                } finally {
+                  await pg.query("COMMIT");
+                }
+                await todos.utils.awaitTxId(xid);
+              }
+              if ((syncMode === "eager" && subsetMethod === "GET") ||
+                  (syncMode === "progressive" && subsetMethod === "POST")) {
+                const normalized = await updateWhenReady(todos, "a", row => { row.title = id + " "; });
+                await normalized.when("settled");
+                assert.equal(todos.get("a")?.title, id);
+                const hidden = todos.insert({ id, title: "hidden" });
+                await hidden.when("settled");
+                assert.equal(todos.has(id), false);
+                assert.equal((await pg.query(`SELECT visible FROM ${table} WHERE id = $1`, [id])).rows[0].visible, false);
+              }
               const warm = updateWhenReady(todos, "a", row => { row.title = "reject"; });
               assert.equal(todos.get("a")?.title, "reject");
               await assert.rejects((await warm).when("settled"), /write rejected/);

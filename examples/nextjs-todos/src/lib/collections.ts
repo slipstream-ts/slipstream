@@ -27,7 +27,7 @@ export function createTodosCollection(options: {
       getKey: (item) => item.id,
       shapeOptions: {
         url: options.shapeUrl,
-        params: { table: "todos" },
+        params: { table: "todos", txid_progress: "true" },
         liveSse: true,
         parser: {
           timestamptz: (date: string) => new Date(date),
@@ -73,7 +73,7 @@ export function createTodosCollection(options: {
           )
         );
         await Promise.all(
-          results.filter(r => r.collectionChanged).map(r => collection.utils.awaitTxId(r.txid))
+          results.map((r) => collection.utils.awaitTxId(r.txid))
         );
         const latestTxid = results[results.length - 1]?.txid;
         if (latestTxid !== undefined) {
@@ -83,7 +83,7 @@ export function createTodosCollection(options: {
       onDelete: async ({ transaction, collection }) => {
         const ids = transaction.mutations.map((m) => m.original.id);
         const result = await deleteTodosAction(ids);
-        if (result.collectionChanged) await collection.utils.awaitTxId(result.txid);
+        await collection.utils.awaitTxId(result.txid);
         options.onSyncActivity?.({ status: "live", txid: result.txid });
       },
     })

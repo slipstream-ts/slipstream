@@ -53,6 +53,7 @@ import {
   sleepOrWake,
   type ReplicationControl,
 } from "../pg/replication-control.ts";
+import { transactionProgress } from "./tx-progress.ts";
 import {
   createElectricCoreHandler,
   webHandlerFromCore,
@@ -478,6 +479,12 @@ export async function startElectricServer(
       : undefined;
 
   let replicationConnected = !config.databaseUrl;
+  const newProgress = () => transactionProgress(
+    () => snapshotProvider.readProgress!(),
+    () => store.getLastAppliedLsn(),
+    () => replicationControl.client?.requestProgress?.()
+  );
+  let readProgress = newProgress();
   let initialSlotReady = !config.databaseUrl;
   // `/v1/health` answers 503 while the store cannot write (volume full, I/O error, #130):
   // for 10 s after a write failed, in replication or in a request. Replication retries at
@@ -533,6 +540,8 @@ export async function startElectricServer(
       },
       onDisconnected: () => {
         replicationConnected = false;
+        // A replacement slot may follow a different database history.
+        readProgress = newProgress();
       },
       onStorageState: (failing) => {
         storageFailedAt = failing ? performance.now() : -Infinity;
@@ -557,7 +566,11 @@ export async function startElectricServer(
         }
       : resolvedAuth;
 
+  const progress = snapshotProvider.readProgress
+    ? () => replicationConnected && !healthDraining ? readProgress() : undefined
+    : undefined;
   const coreHandler = createElectricCoreHandler({
+    progress,
     shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
@@ -582,6 +595,7 @@ export async function startElectricServer(
   const shapeHandler = webHandlerFromCore(coreHandler);
 
   const queryCore = createLiveQueryCoreHandler({
+    progress,
     liveQueryManager,
     onStorageWriteError: () => {
       storageFailedAt = performance.now();
