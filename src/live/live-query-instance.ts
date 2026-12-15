@@ -1137,14 +1137,29 @@ export class LiveQueryInstance {
     // collection. Only use direct, unshadowed PK projections and recheck the
     // complete predicate against the stored result (never the base table).
     const plan = this.statelessPlan;
-    if (subset.where && plan && !("shape" in plan)) {
+    if (subset.where && plan && !("shape" in plan) && plan.pkColumns.length === 1) {
       const filter = compileWhereClause(subset.where, subset.params);
-      const equalities = filter.extractStaticEqualities(relation);
-      if (plan.outputPkColumns.every(name => equalities.has(name))) {
-        const rawKey = Object.fromEntries(plan.pkColumns.map((name, i) =>
-          [name, equalities.get(plan.outputPkColumns[i]!)]
-        ));
-        const key = plan.computeKeyFromPartialBaseRow(coerceBaseRow(rawKey, plan.relation));
+      const { ast } = filter;
+      const output = plan.outputPkColumns[0]!;
+      const pk = plan.pkColumns[0]!;
+      const column = plan.relation.columns.find(c => c.name === pk)!;
+      let literal: unknown;
+      if (["text", "varchar", "name"].includes(column.typeName)) {
+        // Routing normalizes "t"/"f" to "true"/"false". A store seek needs
+        // the literal key, so only optimize direct text equality here.
+        if (ast.kind === "binary" && ast.op === "=" &&
+            ast.left.kind === "column" && ast.left.name === output) {
+          if (ast.right.kind === "param") literal = subset.params?.[ast.right.index];
+          if (ast.right.kind === "literal") literal = ast.right.value;
+        }
+        if (typeof literal !== "string") literal = undefined;
+      } else if (["int2", "int4", "int8", "uuid"].includes(column.typeName)) {
+        literal = filter.extractStaticEqualities(relation).get(output);
+      }
+      if (literal !== undefined && (column.dimensions ?? 0) === 0) {
+        const key = plan.computeKeyFromPartialBaseRow({
+          [pk]: coerceTypedValue(literal, column.typeName),
+        });
         if (key !== null) {
           const value = this.store.getRowState(this.handle, key);
           return value && !subset.offset && filter.evaluate(value, relation)

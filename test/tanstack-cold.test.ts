@@ -19,7 +19,8 @@ test("TanStack cold reads and edits against Postgres", {
   await pg.connect();
   try {
     await pg.query(`CREATE TABLE ${table} (id text primary key, title text, visible boolean)`);
-    await pg.query(`INSERT INTO ${table} VALUES ('a','first',true),('b','hidden',false),('c','other',true)`);
+    await pg.query(`INSERT INTO ${table} VALUES ('a','first',true),('b','hidden',false),('c','other',true),
+      ('t','literal t',true),('f','literal f',true),('true','word true',true),('false','word false',true)`);
     const server = await startElectricServer({
       port: 0, hostname: "127.0.0.1", databaseUrl: LIVE_PG_URL,
       publicationName: table, slotName: table,
@@ -34,14 +35,14 @@ test("TanStack cold reads and edits against Postgres", {
       url.searchParams.set("offset", "-1");
       const initial = await fetch(url);
       const messages = await initial.json() as Array<{ key: string; value?: { code: string } }>;
-      const expected = messages.find(m => m.value?.code === "c");
+      const expected = messages.find(m => m.value?.code === "true");
       assert.ok(expected);
       const handle = initial.headers.get("electric-handle")!;
       url.searchParams.set("handle", handle);
       url.searchParams.set("offset", initial.headers.get("electric-offset")!);
       const response = await fetch(url, {
         method: "POST",
-        body: JSON.stringify({ where: "code = $1", params: { 1: "c" } }),
+        body: JSON.stringify({ where: "code = $1", params: { 1: "true" } }),
       });
       assert.equal(response.headers.get("electric-snapshot"), "true");
       assert.equal(response.headers.get("electric-handle"), handle);
@@ -74,6 +75,11 @@ test("TanStack cold reads and edits against Postgres", {
         assert.equal(hit.data[0].value.code, "a");
         lookup.searchParams.set("subset__params", JSON.stringify({ 1: "b" }));
         assert.deepEqual((await (await fetch(lookup)).json()).data, []);
+        for (const code of ["t", "f", "true", "false"]) {
+          lookup.searchParams.set("subset__params", JSON.stringify({ 1: code }));
+          const { data } = await (await fetch(lookup)).json();
+          assert.deepEqual(data.map((m: { value: { code: string } }) => m.value.code), [code]);
+        }
         assert.equal(scans, 0);
       } finally {
         server.store.getAllRowStates = getAll;
@@ -104,7 +110,7 @@ test("TanStack cold reads and edits against Postgres", {
             try {
               assert.equal(todos.status, "idle");
               if (syncMode === "eager" && subsetMethod === "POST") {
-                assert.equal((await todos.toArrayWhenReady()).length, 2);
+                assert.equal((await todos.toArrayWhenReady()).length, 6);
               }
               const cold = await updateWhenReady(todos, "a", row => { row.title = id; });
               await cold.when("settled");
