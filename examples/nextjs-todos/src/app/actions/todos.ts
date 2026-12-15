@@ -59,18 +59,16 @@ export async function updateTodoAction(
       ...(changes.priority !== undefined ? { priority: changes.priority } : {}),
       ...(changes.tag !== undefined ? { tag: changes.tag } : {}),
     };
-    // Compare under the same lock as the edit. Trimming can turn a draft
-    // into a no-op that will never produce a sync event.
-    const [before] = await tx.$queryRaw<Todo[]>`
-      SELECT id, title, completed, priority::text, tag::text, created_at
-      FROM todos WHERE id = ${id} LIMIT 1 FOR UPDATE
-    `;
-    if (!before) throw new Error("Todo not found");
-    if (Object.entries(data).every(([key, value]) => before[key as keyof Todo] === value)) {
-      return { txid, todo: before, collectionChanged: false };
-    }
-    const todo = await tx.todo.update({ where: { id }, data });
-    return { txid, todo, collectionChanged: true };
+    const [todo] = Object.keys(data).length ? await tx.todo.updateManyAndReturn({
+      where: { id, NOT: data },
+      data,
+    }) : [];
+    // Only an unchanged edit needs a lookup to distinguish a missing row.
+    return {
+      txid,
+      todo: todo ?? await tx.todo.findUniqueOrThrow({ where: { id } }),
+      collectionChanged: !!todo,
+    };
   });
 }
 

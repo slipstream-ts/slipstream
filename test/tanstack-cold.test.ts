@@ -5,24 +5,11 @@ import { createCollection } from "@tanstack/db";
 import { electricCollectionOptions } from "@tanstack/electric-db-collection";
 import { Client } from "pg";
 import { startElectricServer } from "../src/http/server.ts";
-import { awaitCollectionWrite, getWhenReady, updateWhenReady } from "../src/client/tanstack.ts";
+import { getWhenReady, updateWhenReady } from "../src/client/tanstack.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 type Todo = { id: string; title: string };
 const pgAvailable = await probeLivePostgres();
-
-test("only an explicit no-change receipt bypasses stream confirmation", async () => {
-  const calls: number[] = [];
-  const collection = { utils: { async awaitTxId(txid: number): Promise<boolean> {
-    calls.push(txid);
-    throw new Error("sync timeout");
-  } } };
-  await awaitCollectionWrite(collection, { txid: 12, collectionChanged: false });
-  await assert.rejects(awaitCollectionWrite(collection, { txid: 13 }), /sync timeout/);
-  await assert.rejects(awaitCollectionWrite(collection, { txid: 14, collectionChanged: true }), /sync timeout/);
-  await assert.rejects(awaitCollectionWrite(collection, { txid: NaN, collectionChanged: false }), /transaction ID/);
-  assert.deepEqual(calls, [13, 14]);
-});
 
 test("TanStack cold reads and edits against Postgres", {
   skip: !pgAvailable, timeout: 45_000,
@@ -140,24 +127,19 @@ test("TanStack cold reads and edits against Postgres", {
                   `INSERT INTO ${table} (id, title, visible) VALUES ($1, $2, false)
                    RETURNING pg_current_xact_id()::xid::text AS xid, visible`, [id, title]
                 );
-                await awaitCollectionWrite(collection, {
-                  txid: Number(rows[0].xid), collectionChanged: rows[0].visible,
-                }, 4000);
+                if (rows[0].visible) await collection.utils.awaitTxId(Number(rows[0].xid), 4000);
               },
               onUpdate: async ({ transaction, collection }) => {
                 writes++;
                 const title = transaction.mutations[0]!.modified.title;
                 if (title === "reject") throw new Error("write rejected");
                 const result = await pg.query(
-                  `WITH prior AS (SELECT id, title FROM ${table} WHERE id = 'a' FOR UPDATE)
-                   UPDATE ${table} AS t SET title = trim($1) FROM prior WHERE t.id = prior.id
-                   RETURNING pg_current_xact_id()::xid::text AS xid,
-                     prior.title IS DISTINCT FROM t.title AS changed`,
+                  `UPDATE ${table} SET title = trim($1)
+                   WHERE id = 'a' AND title IS DISTINCT FROM trim($1)
+                   RETURNING pg_current_xact_id()::xid::text AS xid`,
                   [title]
                 );
-                await awaitCollectionWrite(collection, {
-                  txid: Number(result.rows[0].xid), collectionChanged: result.rows[0].changed,
-                }, 4000);
+                if (result.rowCount) await collection.utils.awaitTxId(Number(result.rows[0].xid), 4000);
               },
             }));
             try {

@@ -47,12 +47,12 @@ await tx.when("settled")
 
 For an eager collection, `await todos.toArrayWhenReady()` starts sync and returns its initial rows. An on-demand collection needs a query to load rows. Use `getWhenReady` for a single key or TanStack's `queryOnce` for a filtered list. For a key column other than `id`, pass its name as the last argument to either helper. Computed and composite keys need an explicit query.
 
-A cached edit starts immediately. A cold edit waits for the row, then calls the collection's normal optimistic update. If the row is missing or filtered out, the read returns `undefined` and the edit rejects without calling the write handler. Use `awaitCollectionWrite` from `slipstream-ts/tanstack` inside your mutation handler.
+A cached edit starts immediately. A cold edit waits for the row, then calls the collection's normal optimistic update. If the row is missing or filtered out, the read returns `undefined` and the edit rejects without calling the write handler. Wait for visible changes in the mutation handler.
 
 ```ts
 onUpdate: async ({ transaction, collection }) => {
-  const receipt = await api.updateTodos(transaction.mutations)
-  await awaitCollectionWrite(collection, receipt)
+  const { txid, collectionChanged } = await api.updateTodos(transaction.mutations)
+  if (collectionChanged !== false) await collection.utils.awaitTxId(txid)
 }
 ```
 
