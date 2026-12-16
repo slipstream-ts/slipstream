@@ -271,6 +271,11 @@ interface CompiledRelation {
    * value (those fields without their padding, see bpcharKeyNormalizer).
    */
   readonly rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined>;
+  /**
+   * Output columns that are an untyped literal or NULL (typed "text" in outputColumns): in a set
+   * operation they take the other branch's type, as in Postgres ('x' UNION 'a'::char(3) is char).
+   */
+  readonly untypedOutputs?: readonly boolean[];
   /** Optional indices inside `tuple` that uniquely identify a semantic group/PK row (when multiplicity is 1). */
   readonly semanticKeyIndices?: readonly number[];
   /** Optional comparator over projected `TupleValues` when top-level `ORDER BY` is active. */
@@ -1569,6 +1574,7 @@ function compileSelectFrom(
       })),
       semanticKeyIndices: projectedSemanticIndices,
       ...rowKeyNormalizersOf(expandedTargets, evalCtxForProjection),
+      ...untypedOutputsOf(expandedTargets, evalCtxForProjection),
       outputComparator: rootProjectedComparator,
     };
   }
@@ -1627,6 +1633,7 @@ function compileSelectFrom(
     })),
     ...(correlatedJoin ? {} : { semanticKeyIndices: projectedSemanticIndices }),
     ...rowKeyNormalizersOf(expandedTargets, evalCtxForProjection),
+    ...untypedOutputsOf(expandedTargets, evalCtxForProjection),
   };
 }
 
@@ -2078,15 +2085,26 @@ function compileSetOperation(
   const TEXTLIKE = new Set(["text", "varchar", "character varying", "name"]);
   const TEXTLIKE_ARRAYS = new Set(["text[]", "varchar[]", "_text", "_varchar", "name[]"]);
   const isBpcharOrArray = (t: string | undefined) => isBpcharTypeName(t) || isBpcharArrayTypeName(t);
+  // An untyped literal (or NULL) on the left takes the right branch's type, unless the right
+  // one is untyped too (then both are text).
+  const leftUntyped = left.outputColumns.map(
+    (_c, i) => Boolean(left.untypedOutputs?.[i]) && !right.untypedOutputs?.[i]
+  );
   const rightToText = left.outputColumns.map((c, i) => {
+    if (leftUntyped[i]) return false;
     const lt = c.typeName?.toLowerCase() ?? "";
     const rt = right.outputColumns[i]?.typeName;
     return (TEXTLIKE.has(lt) && isBpcharTypeName(rt)) || (TEXTLIKE_ARRAYS.has(lt) && isBpcharArrayTypeName(rt));
   });
   const bpcharSetCols = left.outputColumns.map(
     (c, i) =>
-      isBpcharOrArray(c.typeName) || (c.typeName === undefined && isBpcharOrArray(right.outputColumns[i]?.typeName))
+      isBpcharOrArray(c.typeName) ||
+      ((c.typeName === undefined || leftUntyped[i]) && isBpcharOrArray(right.outputColumns[i]?.typeName))
   );
+  const setOutputColumns = left.outputColumns.map((c, i) => {
+    const rt = right.outputColumns[i]?.typeName;
+    return leftUntyped[i] && rt !== undefined ? { ...c, typeName: rt } : c;
+  });
   const rightStream: ScopedStream = rightToText.some(Boolean)
     ? right.stream.pipe(
         map(([corrKey, tuple]) => {
@@ -2182,11 +2200,22 @@ function compileSetOperation(
     );
   }
 
+  // The column of an untyped left literal is typed like the right branch's (ORDER BY reads it).
+  const setLayout = leftUntyped.some(Boolean)
+    ? new RowLayout(
+        left.layout.slots.map((slot, i) =>
+          i < colCount && leftUntyped[i] && right.outputColumns[i]?.typeName !== undefined
+            ? { ...slot, typeName: right.outputColumns[i]!.typeName }
+            : slot
+        ),
+        { parent: left.layout.parent }
+      )
+    : left.layout;
   let resultRel: CompiledRelation = {
     stream: combinedStream,
-    layout: left.layout,
+    layout: setLayout,
     outerSlotMap: left.outerSlotMap,
-    outputColumns: left.outputColumns,
+    outputColumns: setOutputColumns,
     ...(left.rowKeyNormalizers ? { rowKeyNormalizers: left.rowKeyNormalizers } : {}),
   };
 
@@ -4510,12 +4539,21 @@ function summarizeSubqueryStream(
       ? [i]
       : []
   );
+  // ROW(...) outputs with char(n) fields: their fields are compared without the padding too.
+  const rowNorms = (subRel.rowKeyNormalizers ?? []).flatMap((norm, i) =>
+    norm && i < colCount ? [[i, norm] as const] : []
+  );
+  const hasPaddedCols = bpcharCols.length > 0 || rowNorms.length > 0;
   const trimmed = (tup: TupleValues): TupleValues => {
-    if (bpcharCols.length === 0) return tup;
+    if (!hasPaddedCols) return tup;
     const out = tup.slice();
     for (const i of bpcharCols) {
       const v = out[i];
       if (typeof v === "string" || Array.isArray(v)) out[i] = trimBpcharValue(v);
+    }
+    for (const [i, norm] of rowNorms) {
+      const v = out[i];
+      if (v !== null && v !== undefined) out[i] = norm(v) as TupleValues[number];
     }
     return out;
   };
@@ -4556,7 +4594,7 @@ function summarizeSubqueryStream(
           }
         }
         const cappedCount = totalRows > 1 ? 2 : 1;
-        const hasPadding = bpcharCols.length > 0 && paddedVal !== undefined && paddedVal !== firstVal;
+        const hasPadding = hasPaddedCols && paddedVal !== undefined && paddedVal !== firstVal;
         internKey = `SCALAR:${cappedCount}:${canonicalValueKey(hasPadding ? paddedVal : firstVal)}`;
         summary = interner.intern(
           internKey,
@@ -5686,6 +5724,15 @@ function rowKeyNormalizersOf(
     t.fromStarSlotIndex === undefined && "RowExpr" in t.expr && t.expr.RowExpr ? bpcharKeyNormalizer(t.expr, ctx) : undefined
   );
   return norms.some(Boolean) ? { rowKeyNormalizers: norms } : {};
+}
+
+/** untypedOutputs of a projection: the targets that are an untyped literal, NULL or parameter. */
+function untypedOutputsOf(
+  targets: ReadonlyArray<{ expr: Node; fromStarSlotIndex?: number }>,
+  ctx: EvalContext
+): { untypedOutputs?: readonly boolean[] } {
+  const flags = targets.map((t) => t.fromStarSlotIndex === undefined && stringKindOf(t.expr, ctx) === "unknown");
+  return flags.some(Boolean) ? { untypedOutputs: flags } : {};
 }
 
 function buildProjectionAwareLayout(

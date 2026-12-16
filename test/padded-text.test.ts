@@ -526,6 +526,29 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT id, (to_json(first_value(ROW(ch)) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(lag(ROW(ch), 0) OVER (ORDER BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery("SELECT id, (first_value(ROW(ch)) OVER (PARTITION BY id) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    {
+      label: "live query of first_value(ROW(ch))",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, first_value(ROW(ch)) OVER (PARTITION BY id) AS v FROM {t}") },
+      truth: "SELECT id::text AS id, concat(ch) AS v FROM {t}",
+      withValue: true,
+    },
+    // A row from a scalar subquery compares its char(n) fields without their padding.
+    {
+      label: "live query of (SELECT ROW(ch))",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, (SELECT ROW(u.ch) FROM {t} u WHERE u.id = t.id) AS v FROM {t} t") },
+      truth: "SELECT id::text AS id, concat(ch) AS v FROM {t}",
+      withValue: true,
+    },
+    valueQuery("SELECT id, ((SELECT ROW(u.ch) FROM {t} u WHERE u.id = t.id) = ROW(t.ch))::text AS v FROM {t} t WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, ((SELECT ROW(u.ch) FROM {t} u WHERE u.id = t.id) = ROW('a'::char(2)))::text AS v FROM {t} t WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, ((SELECT ROW(u.ch) FROM {t} u WHERE u.id = t.id) IS NOT DISTINCT FROM ROW(t.ch))::text AS v FROM {t} t WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, (ROW(t.ch) = (SELECT u.ch FROM {t} u WHERE u.id = t.id))::text AS v FROM {t} t WHERE ch IS NOT NULL"),
+    // An untyped literal in the first branch takes the char(n) type of the other branch.
+    valueQuery("SELECT id, 'left' AS v FROM {t} UNION ALL SELECT id + 100, 'a  '::bpchar FROM {t}", true),
+    valueQuery("SELECT id, 'left' AS v FROM {t} UNION SELECT id + 100, ch FROM {t}", true),
+    valueQuery("SELECT id, NULL AS v FROM {t} UNION ALL SELECT id + 100, ch FROM {t}", true),
     // DISTINCT compares char(n)[] values without their elements' padding.
     query("SELECT DISTINCT 1 AS id, ARRAY[CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END] AS v FROM {t} WHERE id IN (1, 2)"),
     query("SELECT DISTINCT ON (v) 1 AS id, ARRAY[CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END] AS v FROM {t} WHERE id IN (1, 2) ORDER BY v"),

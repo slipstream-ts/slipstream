@@ -1749,6 +1749,14 @@ export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: 
   // char(n)[] values (a column, ARRAY[...], a slice) are sent with padded elements.
   if (node && arrayStringKind(node, ctx) === "bpchar") return evalPaddedText(node, tuple, ctx);
   if (node && "RowExpr" in node && node.RowExpr) return evalPaddedText(node, tuple, ctx);
+  // A row picked by a window value function, or returned by a scalar subquery, keeps the
+  // padding of its char(n) fields.
+  if (node && "FuncCall" in node && node.FuncCall && windowValueRowExpr(node.FuncCall)) {
+    return evalPaddedText(node, tuple, ctx);
+  }
+  if (node && "SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
+    return evalPaddedText(node, tuple, ctx);
+  }
   return evalSqlExpr(node, tuple, ctx);
 }
 
