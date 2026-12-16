@@ -749,9 +749,13 @@ export function extractTablePushdownPredicates(options: {
     const tableKey = `${rv.schemaname || defaultSchema}.${rv.relname}`;
     const rel = options.knownRelations?.get(tableKey);
     // A move into the partition must be reconstructible even when the old
-    // row was never stored. Stay on the general path for TOAST-capable tables.
+    // row was never stored. Under REPLICA IDENTITY FULL the WAL carries the
+    // whole old row, unchanged TOAST values included (Postgres inlines them),
+    // so the new row can always be completed from it. Without it, stay on the
+    // general path for TOAST-capable tables.
     if (rel && occurrenceCounts.get(tableKey) === 1 &&
-        rel.columns.every(c => !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid))) {
+        (rel.replicaIdentity === "f" ||
+          rel.columns.every(c => !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid)))) {
       const conjuncts = splitAndConjuncts(inner.whereClause).filter((conj) => {
         const eq = extractSingleColumnEqualityCandidate(conj, options.params);
         if (!eq || typeof eq.rawValue !== "number" || !Number.isInteger(eq.rawValue) ||

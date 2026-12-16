@@ -2151,6 +2151,20 @@ export class LiveQueryInstance {
             continue;
           }
 
+          // A gated table keeps only the rows that pass its gate, so a row that moves
+          // in is completed from the WAL's old row alone. If that old row is missing
+          // (the table lost REPLICA IDENTITY FULL), an unchanged TOAST value is unknown:
+          // start the query over instead of keeping a row with a hole in it.
+          if (fence.rowGate && newPassedGate && change.unchangedToastColumns.size > 0) {
+            for (const toastCol of change.unchangedToastColumns) {
+              if (effectiveRawNew[toastCol] === undefined) {
+                throw new Error(
+                  `Cannot complete the new row of "${tKey}": column "${toastCol}" is an unchanged TOAST value and the old row is not available (REPLICA IDENTITY FULL is required)`
+                );
+              }
+            }
+          }
+
           if (resolvedOld && oldPassedGate) {
             this.deletePrimaryRawWireRow(fence.relation, resolvedOld);
           }

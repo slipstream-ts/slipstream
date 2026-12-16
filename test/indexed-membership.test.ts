@@ -279,9 +279,12 @@ it("partitions membership by parent owner across moves, restart and key-only del
   }
 });
 
+const noteColumn = { name: "note", typeName: "text", typeOid: 25, typeMod: -1, isKey: false };
+
 it("keeps parent rows when a move could need an unchanged TOAST column", async () => {
-  const withNote = { ...parents, columns: [...parents.columns,
-    { name: "note", typeName: "text", typeOid: 25, typeMod: -1, isKey: false }] };
+  // Without REPLICA IDENTITY FULL the WAL does not carry the whole old row, so an unchanged
+  // TOAST value of a row that moves in can only come from a stored copy: every parent is kept.
+  const withNote: RelationInfo = { ...parents, replicaIdentity: "d", columns: [...parents.columns, noteColumn] };
   const store = new SqliteShapeLogStore(":memory:");
   const note = "x".repeat(3000);
   const manager = new LiveQueryManager({
@@ -307,6 +310,134 @@ it("keeps parent rows when a move could need an unchanged TOAST column", async (
         newRow: { id: "10", owner: "1" }, keyRow: null, unchangedToastColumns: new Set(["note"]) }],
     });
     assert.equal(store.getAllRowStates(instance.handle).size, 2);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
+
+it("partitions TOAST-capable parents by owner under REPLICA IDENTITY FULL", async (t) => {
+  // Postgres logs the whole old row under REPLICA IDENTITY FULL, unchanged TOAST values
+  // included, and the ingestor copies them into the new row. A parent of another owner is
+  // therefore not kept, and still moves in complete.
+  const withNote: RelationInfo = { ...parents, columns: [...parents.columns, noteColumn] };
+  const keep = "keep" + "x".repeat(3000);
+  const drop = "drop" + "x".repeat(3000);
+  const dir = mkdtempSync(join(tmpdir(), "membership-toast-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "state.db");
+  const def = {
+    schema: "public", table: "children", replica: "default",
+    where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND note LIKE 'keep%')",
+  } as const;
+  const ids = (s: SqliteShapeLogStore, handle: string) =>
+    [...s.getAllRowStates(handle).values()].map(r => r.id).sort();
+  // What the ingestor hands over for `UPDATE parents SET owner = .. WHERE id = ..`.
+  const move = (id: string, from: string, to: string, note: string): WalChange => ({
+    kind: "update", relation: withNote, oldRow: { id, owner: from, note },
+    newRow: { id, owner: to, note }, keyRow: null, unchangedToastColumns: new Set(["note"]),
+  });
+  const store = new SqliteShapeLogStore(file);
+  const manager = new LiveQueryManager({
+    store,
+    snapshotProvider: {
+      async getRelationInfo(_schema, table) { return table === "parents" ? withNote : children; },
+      async queryTableSnapshot(snapshot) {
+        if (snapshot.table !== "parents") return provider.queryTableSnapshot(snapshot);
+        assert.match(snapshot.where!, /"owner"/);
+        return { relation: withNote, lsn: 10n, rows: [{ id: "10", owner: "1", note: keep }] };
+      },
+    },
+  });
+  let handle: string;
+  try {
+    handle = (await manager.getOrCreateShape(def)).instance.handle;
+    const ivm = manager.getIvmStore();
+    assert.deepEqual(ids(store, handle), ["1", "2"]);
+    assert.equal(ivm.getBaseRow(handle, "public.parents", "PK|D:20"), null);
+    // Parent 20 moves in with its note untouched, parent 10 moves out.
+    manager.applyTransaction({
+      xid: 11, lsn: 11n, commitTimestampUs: 11n,
+      changes: [move("20", "2", "1", keep), move("10", "1", "2", keep)],
+    });
+    assert.deepEqual(ids(store, handle), ["3"]);
+    assert.equal((ivm.getBaseRow(handle, "public.parents", "PK|D:20") as RowData).note, keep);
+    assert.equal(ivm.getBaseRow(handle, "public.parents", "PK|D:10"), null);
+    // A parent of another owner changes without moving: not kept, nothing sent.
+    manager.applyTransaction({
+      xid: 12, lsn: 12n, commitTimestampUs: 12n,
+      changes: [{ kind: "update", relation: withNote, oldRow: { id: "10", owner: "2", note: keep },
+        newRow: { id: "10", owner: "2", note: drop }, keyRow: null, unchangedToastColumns: new Set() }],
+    });
+    assert.equal(ivm.getBaseRow(handle, "public.parents", "PK|D:10"), null);
+    assert.deepEqual(ids(store, handle), ["3"]);
+    // It moves back in with the note the subquery refuses: its children stay out.
+    manager.applyTransaction({
+      xid: 13, lsn: 13n, commitTimestampUs: 13n, changes: [move("10", "2", "1", drop)],
+    });
+    assert.deepEqual(ids(store, handle), ["3"]);
+    // The note alone changes: now its children come in.
+    manager.applyTransaction({
+      xid: 14, lsn: 14n, commitTimestampUs: 14n,
+      changes: [{ kind: "update", relation: withNote, oldRow: { id: "10", owner: "1", note: drop },
+        newRow: { id: "10", owner: "1", note: keep }, keyRow: null, unchangedToastColumns: new Set() }],
+    });
+    assert.deepEqual(ids(store, handle), ["1", "2", "3"]);
+  } finally {
+    manager.close();
+    store.close();
+  }
+  const reopened = new SqliteShapeLogStore(file);
+  const next = new LiveQueryManager({
+    store: reopened,
+    snapshotProvider: { async queryTableSnapshot() { throw new Error("unexpected snapshot"); } },
+  });
+  try {
+    await next.ensureRehydrated();
+    assert.equal((await next.getOrCreateShape(def)).instance.handle, handle);
+    next.applyTransaction({
+      xid: 15, lsn: 15n, commitTimestampUs: 15n,
+      changes: [move("20", "1", "2", keep), move("10", "1", "3", keep)],
+    });
+    assert.ok(next.getByHandle(handle));
+    assert.deepEqual(ids(reopened, handle), []);
+  } finally {
+    next.close();
+    reopened.close();
+  }
+});
+
+it("starts the shape over when a parent moves in and its unchanged TOAST value is unknown", async () => {
+  // A table that lost REPLICA IDENTITY FULL after the shape was planned: the WAL has no old
+  // row, and the parent was never kept. The value cannot be known, so the shape must not
+  // go on with a row that has a hole in it.
+  const withNote: RelationInfo = { ...parents, columns: [...parents.columns, noteColumn] };
+  const store = new SqliteShapeLogStore(":memory:");
+  const errors: string[] = [];
+  const manager = new LiveQueryManager({
+    store,
+    onQueryError: (_handle, error) => errors.push(error.message),
+    snapshotProvider: {
+      async getRelationInfo(_schema, table) { return table === "parents" ? withNote : children; },
+      async queryTableSnapshot(snapshot) {
+        if (snapshot.table !== "parents") return provider.queryTableSnapshot(snapshot);
+        return { relation: withNote, lsn: 10n, rows: [] };
+      },
+    },
+  });
+  try {
+    const { instance } = await manager.getOrCreateShape({
+      schema: "public", table: "children", replica: "default",
+      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND note IS NOT NULL)",
+    });
+    manager.applyTransaction({
+      xid: 11, lsn: 11n, commitTimestampUs: 11n,
+      changes: [{ kind: "update", relation: withNote, oldRow: null,
+        newRow: { id: "10", owner: "1" }, keyRow: null, unchangedToastColumns: new Set(["note"]) }],
+    });
+    assert.equal(manager.getByHandle(instance.handle), undefined);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!, /unchanged TOAST value/);
   } finally {
     manager.close();
     store.close();
