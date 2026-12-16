@@ -12,8 +12,15 @@ import type {
   TypeName,
   WindowDef,
 } from "libpg-query";
-import { pgArrayParser } from "../pg/oids.ts";
-import { JSON_NULL } from "../pg/oids.ts";
+import type { RowData } from "../types.ts";
+import { JSON_NULL, pgArrayParser } from "../pg/oids.ts";
+import {
+  codePointLength,
+  matchSqlLike,
+  trimChars,
+  trimSpaces,
+} from "../where/evaluator.ts";
+import { pgJsonbContains } from "../where/jsonb.ts";
 import type { PgCollationInfo } from "../types.ts";
 import { compareCodePoints } from "../where/numeric.ts";
 import {
@@ -81,6 +88,12 @@ export interface ColumnSlot {
   readonly hiddenFromStar?: boolean;
   /** Only resolvable via `tableAlias.name`, skipped during unqualified column lookup. */
   readonly qualifiedOnly?: boolean;
+  /**
+   * An input column that a `USING`/`NATURAL` join merged: an unqualified name means the merged
+   * column, so this one is reachable only qualified. Marked by slot, not by name, so it holds
+   * when the `USING` name differs from the column's by case (#165) and through later joins.
+   */
+  readonly usingMerged?: boolean;
   /** Synthetic internal slot (correlation / sublink / precomputed agg) hidden from unqualified column resolution. */
   readonly internal?: boolean;
   /** Collation of a text column, when the catalog gave one. */
@@ -99,12 +112,47 @@ export type ColumnResolution =
   | { kind: "ambiguous"; description: string }
   | { kind: "missing"; description: string };
 
+function pushIndex(map: Map<string, number[]>, key: string, index: number): void {
+  const list = map.get(key);
+  if (list) list.push(index);
+  else map.set(key, [index]);
+}
+
+/**
+ * Index of the column `name` in `columns`: the one spelled exactly so, else the only one
+ * that differs from it by case alone, else -1.
+ */
+export function findColumnIndex(
+  columns: ReadonlyArray<{ name: string }>,
+  name: string
+): number {
+  const exact = columns.findIndex((c) => c.name === name);
+  if (exact >= 0) return exact;
+  const lower = name.toLowerCase();
+  let found = -1;
+  for (let i = 0; i < columns.length; i++) {
+    if (columns[i]!.name.toLowerCase() !== lower) continue;
+    if (found >= 0) return -1;
+    found = i;
+  }
+  return found;
+}
+
 export class RowLayout {
   public readonly slots: readonly ColumnSlot[];
   public readonly parent?: RowLayout;
   private readonly byQualified = new Map<string, number[]>();
   private readonly byUnqualified = new Map<string, number[]>();
+  /**
+   * The same, keyed by the exact column name. Postgres has already folded unquoted names
+   * to lower case, so `"Id"` and `id` are different columns: an exact match wins over one
+   * that only differs by case (#118).
+   */
+  private readonly byQualifiedExact = new Map<string, number[]>();
+  private readonly byUnqualifiedExact = new Map<string, number[]>();
+  /** USING columns by exact name, and by lower-cased name as a fallback. */
   private readonly mergedUsingByCol = new Map<string, number>();
+  private readonly mergedUsingByColLower = new Map<string, number>();
 
   constructor(
     slots: readonly ColumnSlot[],
@@ -117,7 +165,8 @@ export class RowLayout {
     this.parent = options?.parent;
     if (options?.mergedUsingColumns) {
       for (const [k, idx] of options.mergedUsingColumns) {
-        this.mergedUsingByCol.set(k.toLowerCase(), idx);
+        this.mergedUsingByCol.set(k, idx);
+        this.mergedUsingByColLower.set(k.toLowerCase(), idx);
       }
     }
 
@@ -132,17 +181,20 @@ export class RowLayout {
           this.byQualified.set(qKey, qList);
         }
         qList.push(slot.index);
+        pushIndex(
+          this.byQualifiedExact,
+          `${slot.tableAlias.toLowerCase()}.${slot.name}`,
+          slot.index
+        );
       }
-      if (
-        !slot.qualifiedOnly &&
-        (!slot.hiddenFromStar || !this.mergedUsingByCol.has(colLower))
-      ) {
+      if (!slot.qualifiedOnly && !slot.usingMerged) {
         let uList = this.byUnqualified.get(colLower);
         if (!uList) {
           uList = [];
           this.byUnqualified.set(colLower, uList);
         }
         uList.push(slot.index);
+        pushIndex(this.byUnqualifiedExact, slot.name, slot.index);
       }
     }
   }
@@ -166,7 +218,9 @@ export class RowLayout {
     const colLower = colName.toLowerCase();
     if (qualifier) {
       const qKey = `${qualifier.toLowerCase()}.${colLower}`;
-      const hits = this.byQualified.get(qKey);
+      const hits =
+        this.byQualifiedExact.get(`${qualifier.toLowerCase()}.${colName}`) ??
+        this.byQualified.get(qKey);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
@@ -187,7 +241,10 @@ export class RowLayout {
         };
       }
     } else {
-      const mergedIdx = this.mergedUsingByCol.get(colLower);
+      const exactHits = this.byUnqualifiedExact.get(colName);
+      const mergedIdx =
+        this.mergedUsingByCol.get(colName) ??
+        (exactHits ? undefined : this.mergedUsingByColLower.get(colLower));
       if (mergedIdx !== undefined) {
         const typeName = this.slots[mergedIdx]?.typeName;
         return depth === 0
@@ -200,7 +257,7 @@ export class RowLayout {
               typeName,
             };
       }
-      const hits = this.byUnqualified.get(colLower);
+      const hits = exactHits ?? this.byUnqualified.get(colLower);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
@@ -404,6 +461,20 @@ export function canonicalValueKey(val: unknown): string {
     return `O:{${entries.join(",")}}`;
   }
   return `U:${String(val)}`;
+}
+
+/** Compare output rows without serializing unchanged values or wire strings. */
+export function shallowEqualRows(a: RowData, b: RowData): boolean {
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  for (const k of keys) {
+    const x = a[k];
+    const y = b[k];
+    if (x === y) continue;
+    if (typeof x === "string" && typeof y === "string") return false;
+    if (canonicalValueKey(x) !== canonicalValueKey(y)) return false;
+  }
+  return true;
 }
 
 export function containsAnyNull(val: unknown): boolean {
@@ -1787,7 +1858,9 @@ function staticArithmeticType(op: string, l: StaticType, r: StaticType): StaticT
 function staticCommonType(nodes: Array<Node | undefined>, layout: RowLayout): StaticType | undefined {
   let common: StaticType = "unknown";
   for (const node of nodes) {
+    // An untyped bind parameter takes its type from the other branches.
     const t = node ? staticTypeOf(node, layout) : "unknown";
+    if (t === undefined && node && "ParamRef" in node) continue;
     if (t === undefined) return undefined;
     if (t === "unknown" || t === common) continue;
     if (common === "unknown") common = t;
@@ -2209,7 +2282,7 @@ function evalAExpr(
     }
     const caseInsensitive = kind === "AEXPR_ILIKE" || opName.endsWith("*");
     const negated = opName.startsWith("!");
-    const matched = evalSqlLike(sqlValueToText(l), sqlValueToText(r), caseInsensitive);
+    const matched = matchSqlLike(sqlValueToText(l), sqlValueToText(r), caseInsensitive);
     return negated ? !matched : matched;
   }
 
@@ -2299,13 +2372,13 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
       return sqlArith(op, l, r, int2);
 
     case "~~":
-      return evalSqlLike(sqlValueToText(l), sqlValueToText(r), false);
+      return matchSqlLike(sqlValueToText(l), sqlValueToText(r), false);
     case "!~~":
-      return !evalSqlLike(sqlValueToText(l), sqlValueToText(r), false);
+      return !matchSqlLike(sqlValueToText(l), sqlValueToText(r), false);
     case "~~*":
-      return evalSqlLike(sqlValueToText(l), sqlValueToText(r), true);
+      return matchSqlLike(sqlValueToText(l), sqlValueToText(r), true);
     case "!~~*":
-      return !evalSqlLike(sqlValueToText(l), sqlValueToText(r), true);
+      return !matchSqlLike(sqlValueToText(l), sqlValueToText(r), true);
 
     case "~":
       return new RegExp(String(r)).test(String(l));
@@ -2386,9 +2459,9 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
         const lSet = new Set(l.map(canonicalValueKey));
         return r.every((item) => lSet.has(canonicalValueKey(item)));
       }
-      const jl = typeof l === "string" ? safeJsonParse(l) : l;
-      const jr = typeof r === "string" ? safeJsonParse(r) : r;
-      return jsonContains(jl, jr);
+      const jlText = typeof l === "string" ? l : jsonElementText(l);
+      const jrText = typeof r === "string" ? r : jsonElementText(r);
+      return pgJsonbContains(jlText, jrText) === true;
     }
     case "<@": {
       return evalBinaryOperator("@>", r, l);
@@ -2413,62 +2486,12 @@ function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): u
   }
 }
 
-function evalSqlLike(
-  str: string,
-  pattern: string,
-  caseInsensitive: boolean,
-  escapeChar = "\\"
-): boolean {
-  let regexStr = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (escapeChar && ch === escapeChar && i + 1 < pattern.length) {
-      i++;
-      regexStr += escapeRegExpChar(pattern[i]!);
-    } else if (ch === "%") {
-      regexStr += "[\\s\\S]*";
-    } else if (ch === "_") {
-      regexStr += "[\\s\\S]";
-    } else {
-      regexStr += escapeRegExpChar(ch);
-    }
-  }
-  regexStr += "$";
-  return new RegExp(regexStr, caseInsensitive ? "i" : "").test(str);
-}
-
-function escapeRegExpChar(ch: string): string {
-  return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
-}
-
 function safeJsonParse(raw: string): unknown {
   try {
     return parseJsonDocument(raw);
   } catch {
     return null;
   }
-}
-
-function jsonContains(container: unknown, needle: unknown): boolean {
-  if (!isJsonContainer(needle)) {
-    return canonicalValueKey(container) === canonicalValueKey(needle);
-  }
-  if (Array.isArray(needle)) {
-    if (!Array.isArray(container)) return false;
-    return needle.every((nElem) =>
-      container.some((cElem) => jsonContains(cElem, nElem))
-    );
-  }
-  if (!isJsonContainer(container) || Array.isArray(container)) {
-    return false;
-  }
-  const cRec = container as Record<string, unknown>;
-  const nRec = needle as Record<string, unknown>;
-  for (const [k, v] of Object.entries(nRec)) {
-    if (!Object.prototype.hasOwnProperty.call(cRec, k)) return false;
-    if (!jsonContains(cRec[k], v)) return false;
-  }
-  return true;
 }
 
 const UNTYPED_ARGUMENT_MATH_FUNCTIONS = new Set([
@@ -2618,27 +2641,25 @@ function evalScalarFuncCall(
     case "length":
     case "char_length":
     case "character_length":
-      return [...sqlValueToText(args[0])].length;
+      return codePointLength(sqlValueToText(args[0]));
     case "octet_length":
       return Buffer.byteLength(sqlValueToText(args[0]), "utf8");
     case "btrim":
     case "trim": {
       const s = sqlValueToText(args[0]);
-      if (args.length < 2) return s.trim();
-      const chars = escapeCharClass(sqlValueToText(args[1]));
-      return s.replace(new RegExp(`^[${chars}]+|[${chars}]+$`, "gu"), "");
+      return args.length < 2 ? trimSpaces(s) : trimChars(s, sqlValueToText(args[1]));
     }
     case "ltrim": {
       const s = sqlValueToText(args[0]);
-      if (args.length < 2) return s.replace(/^\s+/, "");
-      const chars = escapeCharClass(sqlValueToText(args[1]));
-      return s.replace(new RegExp(`^[${chars}]+`, "gu"), "");
+      return args.length < 2
+        ? trimSpaces(s, "left")
+        : trimChars(s, sqlValueToText(args[1]), "left");
     }
     case "rtrim": {
       const s = sqlValueToText(args[0]);
-      if (args.length < 2) return s.replace(/\s+$/, "");
-      const chars = escapeCharClass(sqlValueToText(args[1]));
-      return s.replace(new RegExp(`[${chars}]+$`, "gu"), "");
+      return args.length < 2
+        ? trimSpaces(s, "right")
+        : trimChars(s, sqlValueToText(args[1]), "right");
     }
     case "substr":
     case "substring": {
@@ -2799,10 +2820,6 @@ function evalScalarFuncCall(
         `Unsupported scalar SQL function "${fnName}()"`
       );
   }
-}
-
-function escapeCharClass(chars: string): string {
-  return chars.replace(/[\\\]^-]/g, "\\$&");
 }
 
 // ============================================================================

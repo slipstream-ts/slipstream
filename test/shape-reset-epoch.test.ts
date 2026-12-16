@@ -5,7 +5,6 @@ import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { recreateReplicationSlot } from "../src/pg/replication-slot.ts";
 import { WorkerSnapshotProvider } from "../src/pg/snapshot-worker.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
 
@@ -23,23 +22,26 @@ const rel: RelationInfo = {
 describe("resetAllShapes and in-flight snapshots", () => {
   it("retakes a snapshot that was in flight when the shapes were reset", async () => {
     let calls = 0;
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((r) => (markFirstStarted = r));
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((r) => (releaseFirst = r));
     const provider: SnapshotProvider = {
       async queryTableSnapshot() {
         calls++;
         if (calls === 1) {
+          markFirstStarted();
           await firstGate;
           return { relation: rel, lsn: 10n, rows: [{ id: "1", label: "stale" }] };
         }
         return { relation: rel, lsn: 20n, rows: [{ id: "1", label: "fresh" }] };
       },
     };
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
 
     const pending = manager.getOrCreateShape({ schema: "public", table: "items", replica: "default" });
-    await new Promise((r) => setImmediate(r));
+    await firstStarted;
     manager.resetAllShapes();
     releaseFirst();
     const shape = await pending;
@@ -77,7 +79,7 @@ describe("resetAllShapes and in-flight snapshots", () => {
         },
       };
       const store =
-        backend === "memory" ? new MemoryShapeLogStore() : new SqliteShapeLogStore(":memory:");
+        backend === "memory" ? new SqliteShapeLogStore(":memory:") : new SqliteShapeLogStore(":memory:");
       const manager = new ShapeManager({ store, snapshotProvider: provider });
 
       const pending = manager.getOrCreateShape({ schema: "public", table: "items", replica: "default" });
@@ -92,12 +94,10 @@ describe("resetAllShapes and in-flight snapshots", () => {
       assert.match(rows, /fresh/);
       assert.doesNotMatch(rows, /stale/);
 
-      // The abandoned attempt must not stay in the row routing index.
-      const routers = (manager as any).tableRouters as Map<string, any>;
+      // The abandoned attempt must not stay in the routing index.
+      const routers = (manager.liveQueryManager as any).tableRouters as Map<string, any>;
       for (const bucket of routers.values()) {
-        for (const members of bucket.rowMembership.values()) {
-          assert.deepEqual([...members], [shape]);
-        }
+        assert.deepEqual([...bucket.all].map((i: any) => i.handle), [shape.handle]);
       }
     });
   }

@@ -1,5 +1,5 @@
 /**
- * Arbitrary Live SQL & Incremental View Maintenance (IVM) Engine for `electric-ts`.
+ * Arbitrary Live SQL & Incremental View Maintenance (IVM) Engine for `Slipstream`.
  */
 
 export * from "./pg-ast.ts";

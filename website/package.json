@@ -1,8 +1,8 @@
 {
-  "name": "electric-ts-website",
+  "name": "slipstream-ts-website",
   "version": "0.1.0",
   "private": true,
-  "description": "Landing page and interactive bidirectional sync architecture explorer for electric-ts",
+  "description": "Landing page and interactive bidirectional sync architecture explorer for Slipstream",
   "scripts": {
     "dev": "next dev --port 3005",
     "build": "next build",

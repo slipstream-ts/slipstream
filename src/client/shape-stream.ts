@@ -17,8 +17,6 @@ import {
   isControlMessage,
   isEventMessage,
   type ChangeMessage,
-  type MovePattern,
-  type MoveTag,
   type ReplicaMode,
   type RowData,
   type ShapeLogMessage,
@@ -47,11 +45,6 @@ import {
 
 export { FetchBackoffError, parseRetryAfterMs };
 
-function doesTagMatchPattern(tag: MoveTag, pattern: MovePattern): boolean {
-  const parts = tag.split("|");
-  return parts[pattern.pos] === pattern.value;
-}
-
 export type ShapeHeaderValueProvider = ClientHeaderValueProvider;
 
 export interface ShapeStreamParams {
@@ -70,6 +63,7 @@ export interface ShapeStreamOptions {
   offset?: ShapeOffset;
   handle?: string;
   subscribe?: boolean;
+  /** Use Server-Sent Events for live updates (default). Set false for long polling. */
   liveSse?: boolean;
   subsetMethod?: "GET" | "POST";
   secret?: string;
@@ -195,6 +189,13 @@ export class ShapeStream {
         this.stop();
       }
     };
+  }
+
+  onClose(listener: () => void): () => void {
+    const { signal } = this.engine.lifecycleAbort;
+    if (signal.aborted) listener();
+    else signal.addEventListener("abort", listener, { once: true });
+    return () => signal.removeEventListener("abort", listener);
   }
 
   onReset(listener: () => void): () => void {
@@ -482,9 +483,17 @@ export class ShapeStream {
   }
 
   private async emit(messages: ShapeLogMessage[]): Promise<void> {
+    // The cursor has already advanced. Deliver the batch to every observer
+    // before reporting the first failure through the existing error handler.
+    let failure: { error: unknown } | undefined;
     for (const sub of Array.from(this.subscribers)) {
-      await sub(messages);
+      try {
+        await sub(messages);
+      } catch (error) {
+        failure ??= { error };
+      }
     }
+    if (failure) throw failure.error;
   }
 }
 
@@ -492,6 +501,17 @@ export type ShapeSubscriber<T extends RowData = RowData> = (data: {
   rows: T[];
   value: Map<string, T>;
 }) => void;
+
+function createReadyPromise<T>() {
+  let resolve!: (rows: T[]) => void;
+  let reject!: (err: Error) => void;
+  const promise = new Promise<T[]>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  promise.catch(() => {});
+  return { promise, resolve, reject };
+}
 
 /**
  * Materializes a `ShapeStream` into a reactive in-memory table (`Map<key, Row>`),
@@ -505,31 +525,26 @@ export class Shape<T extends RowData = RowData> {
   private readonly stateListeners = new Set<() => void>();
   private unsubscribeStream: (() => void) | null = null;
   private unsubscribeError: (() => void) | null = null;
-  private readyResolved = false;
-  private readySettled = false;
-  private readyPromise: Promise<T[]>;
-  private resolveReady!: (rows: T[]) => void;
-  private rejectReady!: (err: Error) => void;
+  private readonly unsubscribeReset: () => void;
+  private readonly unsubscribeClose: () => void;
+  private closed = false;
+  private ready: ReturnType<typeof createReadyPromise<T>> | undefined = createReadyPromise<T>();
 
   constructor(stream: ShapeStream) {
     this.stream = stream;
-    this.readyPromise = new Promise<T[]>((res, rej) => {
-      this.resolveReady = res;
-      this.rejectReady = rej;
+    this.unsubscribeClose = this.stream.onClose(() => {
+      this.closed = true;
+      this.ready?.reject(new Error("Shape stream closed before initial sync completed"));
+      this.notifyStateListeners();
     });
-    this.readyPromise.catch(() => {});
-
-    this.stream.onReset(() => {
+    this.unsubscribeReset = this.stream.onReset(() => {
       this.data.clear();
       this.rowTags.clear();
       this.notifyStateListeners();
     });
 
     this.unsubscribeError = this.stream.onErrorStateChange((err, isFatal) => {
-      if (isFatal && err && !this.readySettled) {
-        this.readySettled = true;
-        this.rejectReady(err);
-      }
+      if (isFatal && err) this.ready?.reject(err);
       this.notifyStateListeners();
     });
 
@@ -548,13 +563,11 @@ export class Shape<T extends RowData = RowData> {
 
         if (isEventMessage(msg)) {
           if (msg.headers.event === "move-out") {
-            for (const [key, tagSet] of Array.from(this.rowTags.entries())) {
-              for (const tag of Array.from(tagSet)) {
-                if (
-                  msg.headers.patterns.some((pat) =>
-                    doesTagMatchPattern(tag, pat)
-                  )
-                ) {
+            const { patterns } = msg.headers;
+            for (const [key, tagSet] of this.rowTags) {
+              for (const tag of tagSet) {
+                const parts = tag.split("|");
+                if (patterns.some(({ pos, value }) => parts[pos] === value)) {
                   tagSet.delete(tag);
                 }
               }
@@ -602,16 +615,14 @@ export class Shape<T extends RowData = RowData> {
       }
 
       if (sawUpToDate || this.stream.isUpToDate) {
-        const snapshotRows = this.currentRows;
-        if (!this.readyResolved) {
-          this.readyResolved = true;
-          if (!this.readySettled) {
-            this.readySettled = true;
-            this.resolveReady(snapshotRows);
+        if (this.ready || this.subscribers.size > 0) {
+          const snapshotRows = this.currentRows;
+          // The settled promise and its resolvers retain the initial rows.
+          this.ready?.resolve(snapshotRows);
+          this.ready = undefined;
+          for (const sub of Array.from(this.subscribers)) {
+            sub({ rows: snapshotRows, value: new Map(this.data) });
           }
-        }
-        for (const sub of Array.from(this.subscribers)) {
-          sub({ rows: snapshotRows, value: new Map(this.data) });
         }
       }
       this.notifyStateListeners();
@@ -620,6 +631,11 @@ export class Shape<T extends RowData = RowData> {
 
   get currentRows(): T[] {
     return Array.from(this.data.values());
+  }
+
+  /** Keys in the same insertion order as currentRows. */
+  get currentKeys(): string[] {
+    return Array.from(this.data.keys());
   }
 
   get currentValue(): Map<string, T> {
@@ -635,7 +651,7 @@ export class Shape<T extends RowData = RowData> {
   }
 
   get isLoading(): boolean {
-    return !this.stream.isUpToDate && this.stream.error === null;
+    return !this.closed && !this.stream.isUpToDate && this.stream.error === null;
   }
 
   get lastSyncedAt(): number | undefined {
@@ -643,10 +659,7 @@ export class Shape<T extends RowData = RowData> {
   }
 
   get rows(): Promise<T[]> {
-    if (this.readyResolved) {
-      return Promise.resolve(this.currentRows);
-    }
-    return this.readyPromise;
+    return this.ready?.promise ?? Promise.resolve(this.currentRows);
   }
 
   onStateChange(listener: () => void): () => void {
@@ -664,7 +677,7 @@ export class Shape<T extends RowData = RowData> {
 
   subscribe(callback: ShapeSubscriber<T>): () => void {
     this.subscribers.add(callback);
-    if (this.readyResolved) {
+    if (!this.ready) {
       callback({ rows: this.currentRows, value: new Map(this.data) });
     }
     return () => {
@@ -673,12 +686,10 @@ export class Shape<T extends RowData = RowData> {
   }
 
   unsubscribe(): void {
-    if (!this.readySettled) {
-      this.readySettled = true;
-      this.rejectReady(
-        new Error("Shape unsubscribed before initial sync completed")
-      );
-    }
+    this.ready?.reject(new Error("Shape unsubscribed before initial sync completed"));
+    this.closed = true;
+    this.unsubscribeClose();
+    this.unsubscribeReset();
     this.unsubscribeError?.();
     this.unsubscribeError = null;
     this.unsubscribeStream?.();

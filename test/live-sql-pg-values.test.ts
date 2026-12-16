@@ -436,9 +436,10 @@ interface LiveAnswer {
   rows: Map<string, Record<string, unknown>>;
 }
 
-async function pull(baseUrl: string, sql: string, answer: LiveAnswer): Promise<void> {
+async function pull(baseUrl: string, sql: string, answer: LiveAnswer, bindings?: string[]): Promise<void> {
   for (let i = 0; i < 50; i++) {
     const params = new URLSearchParams({ sql, offset: answer.offset });
+    if (bindings) params.set("params", JSON.stringify(bindings));
     if (answer.handle) params.set("handle", answer.handle);
     const res = await fetch(`${baseUrl}/v1/query?${params}`);
     answer.status = res.status;
@@ -530,6 +531,7 @@ const ANSWERED: string[] = [
   ...["f", "r", "f / 3", "f * 2", "r + 1", "r::float8", "r * r", "i::float8 / 3", "f + i", "r::numeric", "least(f, 1e30)::real"].map(value),
   // Rounding and casts.
   ...[
+    "round((-1.5)::numeric, 0)", "(-1.5)::numeric::integer", "9007199254740993::numeric + 1",
     "round(a, 1)", "round(a, 2)", "round(a)", "trunc(a, 1)", "ceil(a)", "floor(a)", "abs(a)", "sign(a)",
     "a::int", "a::bigint", "(r / 1000)::int", "a::numeric(10,1)", "a::numeric(10,2)", "a::text", "f::text", "r::text",
     "i::text", "big::text", "flag::text", "i::bigint * 3000000000", "i::smallint", "round(f)", "floor(f / 7)",
@@ -959,6 +961,20 @@ for (const [title, suite] of Object.entries(SUITES)) {
       if (unavailable) return t.skip(unavailable);
       const report = [...problems].map(([sql, lines]) => `${sql}\n    ${lines.join("\n    ")}`);
       assert.deepEqual(report, [], `${report.length} of ${suite.answered.length} queries differ from Postgres`);
+    });
+
+    it("infers numeric types for untyped parameters in common branches", async (t) => {
+      if (unavailable) return t.skip(unavailable);
+      const sql = `SELECT id, coalesce($1, 0.5) / 2 AS v,
+        (CASE WHEN id IS NOT NULL THEN $2 ELSE 0.5 END) / 2 AS w,
+        greatest(0.5, $3) / 2 AS g FROM t`;
+      const bindings = ["5", "7", "9"];
+      const answer: LiveAnswer = { status: 0, body: "", handle: "", offset: "-1", rows: new Map() };
+      await pull(electric!.url, sql, answer, bindings);
+      assert.equal(answer.status, 200, answer.body);
+      const expected = (await admin!.queryParams(sql, bindings))[0]!.rows;
+      assert.ok(expected.length > 0);
+      assert.deepEqual(sorted([...answer.rows.values()].map(canonicalRow)), sorted(expected.map(canonicalRow)));
     });
 
     it(`refuses ${suite.refused.length} queries it cannot answer as Postgres would with a 400`, (t) => {

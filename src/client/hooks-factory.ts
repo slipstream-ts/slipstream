@@ -256,7 +256,7 @@ export function computeLiveQueryHookKey(
     offset: options.offset ?? "-1",
     handle: options.handle ?? null,
     method: options.method ?? "GET",
-    liveSse: Boolean(options.liveSse),
+    liveSse: options.liveSse ?? true,
     subscribe: options.subscribe ?? true,
     liveRequestTimeoutMs: options.liveRequestTimeoutMs ?? null,
     backgroundPauseDelayMs: options.backgroundPauseDelayMs ?? false,
@@ -278,7 +278,7 @@ export function computeShapeHookKey(
     params: options.params,
     offset: options.offset ?? "-1",
     handle: options.handle ?? null,
-    liveSse: Boolean(options.liveSse),
+    liveSse: options.liveSse ?? true,
     subscribe: options.subscribe ?? true,
     subsetMethod: options.subsetMethod ?? "GET",
     liveRequestTimeoutMs: options.liveRequestTimeoutMs ?? null,
@@ -708,6 +708,33 @@ const liveQueryStores = createSharedStoreRegistry<
   },
 });
 
+// Capture both arrays now so a delayed read cannot see a newer stream state.
+// Keep the exposed rows array independent: callers can sort it in place.
+function shapeSnapshot(
+  keys: string[],
+  values: RowData[],
+  state: Omit<ShapeSnapshot<RowData>, "rows" | "data" | "value">
+): ShapeSnapshot<RowData> {
+  let rows: RowData[] | undefined;
+  let index: Map<string, RowData> | undefined;
+  return {
+    ...state,
+    get rows() {
+      return rows ??= values.slice();
+    },
+    get data() {
+      return rows ??= values.slice();
+    },
+    get value() {
+      if (!index) {
+        index = new Map();
+        for (let i = 0; i < keys.length; i++) index.set(keys[i]!, values[i]!);
+      }
+      return index;
+    },
+  };
+}
+
 const shapeStores = createSharedStoreRegistry<
   ShapeSnapshot<RowData>,
   ShapeStreamOptions
@@ -731,11 +758,7 @@ const shapeStores = createSharedStoreRegistry<
       schema: undefined,
     };
     const unsub = shape.onStateChange(() => {
-      const rows = shape.currentRows;
-      cached = {
-        rows,
-        data: rows,
-        value: shape.currentValue,
+      cached = shapeSnapshot(shape.currentKeys, shape.currentRows, {
         isLoading: shape.isLoading,
         isUpToDate: stream.isUpToDate,
         isError: shape.isError,
@@ -744,7 +767,7 @@ const shapeStores = createSharedStoreRegistry<
         handle: stream.shapeHandle,
         offset: stream.lastOffset,
         schema: stream.currentSchema,
-      };
+      });
       notifyChange();
     });
     return {

@@ -781,6 +781,53 @@ function jsonbText(v: unknown): string {
   return JSON.stringify(v);
 }
 
+/** True when a JSON document holds a value `JSON.stringify` cannot write as it stands. */
+function hasTypedJsonLeaf(v: unknown): boolean {
+  if (v === null) return false;
+  const t = typeof v;
+  if (t === "string" || t === "boolean" || t === "number" || t === "undefined") return false;
+  if (t !== "object") return true;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) if (hasTypedJsonLeaf(v[i])) return true;
+    return false;
+  }
+  if (Object.getPrototypeOf(v) !== Object.prototype) return true;
+  const rec = v as Record<string, unknown>;
+  for (const k in rec) if (hasTypedJsonLeaf(rec[k])) return true;
+  return false;
+}
+
+function compactJsonText(v: unknown): string | undefined {
+  if (v === null || v === JSON_NULL) return "null";
+  if (v === undefined || typeof v === "function" || typeof v === "symbol") return undefined;
+  if (Array.isArray(v)) return `[${v.map((el) => compactJsonText(el) ?? "null").join(",")}]`;
+  if (typeof v === "number" && !Number.isFinite(v)) return "null";
+  if (isSqlNumber(v)) return jsonNumberText(v) ?? JSON.stringify(sqlValueToText(v));
+  if (v instanceof SqlTimestamp) return JSON.stringify(jsonTemporalText(v));
+  if (v instanceof SqlInterval) return JSON.stringify(v.toString());
+  if (v instanceof SqlRowTuple) return compactJsonText(sqlValueToJsonDocument(v));
+  if (typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
+    const rec = v as Record<string, unknown>;
+    const parts: string[] = [];
+    for (const k of Object.keys(rec)) {
+      const text = compactJsonText(rec[k]);
+      if (text !== undefined) parts.push(`${JSON.stringify(k)}:${text}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  return JSON.stringify(v);
+}
+
+/**
+ * The JSON text of a json/jsonb value as `JSON.stringify` writes it, except that a number the
+ * document holds exactly (see `parseJsonDocument`) is written with every digit: a shape sends
+ * `{"id":9007199254740993}` as Postgres holds it, not the nearest double.
+ */
+export function jsonDocumentText(v: unknown): string {
+  if (!hasTypedJsonLeaf(v)) return JSON.stringify(v);
+  return compactJsonText(v) ?? "null";
+}
+
 /** A JSON text that may hold a number a double cannot keep: 16 digits in a row, or a large exponent. */
 const JSON_WIDE_NUMBER_RE = /[\d.]{16}|\d[eE][+-]?\d{3}/;
 
