@@ -743,6 +743,24 @@ const ANSWERED: string[] = [
   ].map(value),
   "SELECT id FROM t WHERE to_jsonb(c) = '\"apple\"'",
   "SELECT id FROM t WHERE jsonb_build_object('k', c) -> 'k' IN ('\"apple\"', '\"Zebra\"', '\"apricot\"')",
+  // A scalar or ARRAY subquery whose value is rewritten in another form (`-3 days` as
+  // `-72:00:00`, 2.675 as 2.6750) shows the new form.
+  "SELECT (SELECT iv FROM t WHERE id = 3)::text AS iv, (SELECT a FROM t WHERE id = 3)::text AS a",
+  "SELECT ARRAY(SELECT iv FROM t WHERE id = 3)::text AS ivs, ARRAY(SELECT a FROM t WHERE id IN (1, 3) ORDER BY id)::text AS arr",
+  "SELECT id, (SELECT iv FROM t x WHERE x.id = 3)::text AS iv, (SELECT ROW(a, iv) FROM t x WHERE x.id = 3)::text AS r FROM t",
+  "SELECT id, coalesce((SELECT a FROM t x WHERE x.id = 3), 0)::text AS v FROM t WHERE id < 3",
+  // A row of the recursive term has the column types of the non-recursive term.
+  "WITH RECURSIVE q(x, n) AS (SELECT 5.0, 1 UNION ALL SELECT 5, n + 1 FROM q WHERE n < 2) SELECT n, x / 2 AS v FROM q",
+  "WITH RECURSIVE q(x, n) AS (SELECT 5.0, 1 UNION ALL SELECT 5, n + 1 FROM q WHERE n < 3) SELECT n, x::text AS v FROM q",
+  "WITH RECURSIVE q(x, n) AS (SELECT 1::bigint, 1 UNION ALL SELECT 2147483647, n + 1 FROM q WHERE n < 2) SELECT n, x + 1 AS v FROM q",
+  "WITH RECURSIVE q(x, n) AS (SELECT 5.0, 1 UNION SELECT 5, n + 1 FROM q WHERE n < 4) SELECT count(*) AS c, sum(x)::text AS s FROM q",
+  "WITH RECURSIVE q(x, n) AS (SELECT 0.5::float8, 1 UNION ALL SELECT t.i, q.n + 1 FROM q, t WHERE q.n < 2) SELECT n, x / 2 AS v FROM q",
+  "WITH RECURSIVE q(x, n) AS (SELECT ts, 1 FROM t WHERE id = 2 UNION ALL SELECT date '2024-01-01', n + 1 FROM q WHERE n < 2) SELECT n, x::text AS v FROM q",
+  // The blanks char(n) pads with do not count where the value is compared or converted.
+  ...[
+    "'a'::char(3) = 'a'", "'a'::char(3)::text", "length(c::char(8))", "c::char(8) || '|'", "c::char(2) = left(c, 2)",
+    "'a '::char(3) = 'a'::char(2)", "c::char(8)::varchar = c", "upper(c::char(3)) || '|'", "'abcd'::char(3)::varchar(2)",
+  ].map(value),
   // array_position compares in the common type of the array and the value searched for.
   ...[
     "array_position(ARRAY[0.10000000000000001], 0.1::float8)", "array_position(ARRAY[0.1::float8], 0.10000000000000001)",

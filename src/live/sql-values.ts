@@ -1849,7 +1849,7 @@ function castToTemporal(val: unknown, kind: SqlTemporalKind): SqlTimestamp {
   return fail(`cannot cast type ${sqlTypeNameOf(val)} to ${kind}`);
 }
 
-/** Postgres' limits on the length in `char(n)` and `varchar(n)`; `char(n)` pads to it. */
+/** Postgres' limits on the length in `char(n)` and `varchar(n)`. */
 function checkCharLength(type: string, limit: number): void {
   if (limit < 1) fail(`length for type ${type} must be at least 1`);
   if (limit > 10485760) fail(`length for type ${type} cannot exceed 10485760`);
@@ -1910,10 +1910,11 @@ export function castSqlScalar(val: unknown, baseType: string, typmods: readonly 
       if (typmods.length > 0) checkCharLength("char", typmods[0]!);
       const text = sqlValueToText(val, true);
       if (typmods.length === 0) return text;
-      const limit = typmods[0]!;
-      const cut = truncateChars(text, limit);
-      const length = [...cut].length;
-      return length < limit ? cut + " ".repeat(limit - length) : cut;
+      // The value is held as its conversion to text gives it: cut to the length, without
+      // the blanks char(n) pads with. Those blanks do not count where the value is compared
+      // or converted (`'a'::char(3) = 'a'`, `'a'::char(3)::text` is `a`), and a padded
+      // string would make them count. Only the printed form of the value itself differs.
+      return truncateChars(text, typmods[0]!).replace(/ +$/, "");
     }
     case "uuid": {
       if (typeof val !== "string") return fail(`cannot cast type ${sqlTypeNameOf(val)} to uuid`);

@@ -69,6 +69,7 @@ import {
 import {
   buildTupleSortComparator,
   canonicalValueKey,
+  rowValueKey,
   shallowEqualRows,
   equalityKey,
   isFloatExpr,
@@ -1868,6 +1869,22 @@ function compileRecursiveCte(
 
       if (anchorByCorr.size === 0) return [];
 
+      // A row of the recursive term takes the column types of the non-recursive term, as in
+      // Postgres: `SELECT 5.0 UNION ALL SELECT 5 FROM q` adds the numeric 5, not an integer.
+      const toCteColumnTypes = (row: TupleValues): TupleValues => {
+        let out: unknown[] | null = null;
+        for (let idx = 0; idx < outColTypes.length; idx++) {
+          const type = outColTypes[idx];
+          const v = row[idx];
+          if (type === undefined || v === null || v === undefined) continue;
+          const widened = widenToTypeName(v, type);
+          if (widened === v) continue;
+          out ??= [...row];
+          out[idx] = widened;
+        }
+        return out ?? row;
+      };
+
       const finalResults: Array<[KeyValue<string, TupleValues>, number]> = [];
       const mark = interner.beginPass();
 
@@ -1900,7 +1917,8 @@ function compileRecursiveCte(
           );
           env.chargeWork(stepOut.length);
           const nextWorking: TupleValues[] = [];
-          for (const row of stepOut) {
+          for (const stepRow of stepOut) {
+            const row = toCteColumnTypes(stepRow);
             const tk = canonicalTupleKey(row);
             if (!isUnionAll) {
               if (seenUnionKeys.has(tk)) continue;
@@ -4567,7 +4585,9 @@ function summarizeSubqueryStream(
           }
         }
         const cappedCount = totalRows > 1 ? 2 : 1;
-        internKey = `SCALAR:${cappedCount}:${canonicalValueKey(firstVal)}`;
+        // The value itself is what the outer row shows: `1 day` and `24 hours` are equal
+        // and print differently, so the summary is told apart by its printed form.
+        internKey = `SCALAR:${cappedCount}:${rowValueKey(firstVal)}`;
         summary = interner.intern(
           internKey,
           { kind: "scalar", count: cappedCount, value: firstVal },
@@ -4583,7 +4603,7 @@ function summarizeSubqueryStream(
               : (tup[0] ?? null);
           for (let c = 0; c < mult; c++) vals.push(v);
         }
-        internKey = `ARR:[${vals.map(canonicalValueKey).join(",")}]`;
+        internKey = `ARR:[${vals.map(rowValueKey).join(",")}]`;
         summary = interner.intern(
           internKey,
           { kind: "array", values: vals },
