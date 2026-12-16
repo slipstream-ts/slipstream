@@ -105,7 +105,8 @@ export interface ColumnSlot {
 export type PadShape =
   | "bpchar"
   | { readonly row: readonly (PadShape | undefined)[] }
-  | { readonly items: readonly (PadShape | undefined)[] };
+  | { readonly items: readonly (PadShape | undefined)[] }
+  | { readonly each: PadShape };
 
 export type ColumnResolution =
   | { kind: "local"; index: number; typeName?: string; padShape?: PadShape }
@@ -1100,8 +1101,10 @@ export function evalSqlExpr(
     }
     const mappedVal = tuple[slotIdx] ?? null;
     // A char(n) group key or result is stored padded (for output) and read without padding,
-    // and so are the elements of a char(n)[] one.
+    // and so are the elements of a char(n)[] one, and the char(n) fields of held rows.
     const slotType = ctx.layout.slots[slotIdx]?.typeName;
+    const slotShape = ctx.layout.slots[slotIdx]?.padShape;
+    if (typeof slotShape === "object") return applyPadShape(slotShape, mappedVal);
     if ((mappedVal instanceof SqlRowTuple || Array.isArray(mappedVal)) && "FuncCall" in node && node.FuncCall) {
       // A row (or array of rows) a window function picked is held with its char(n) fields
       // padded; comparisons read those fields without the padding.
@@ -1662,6 +1665,7 @@ const PADDED_ARG_FNS = new Set([
 function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalContext): unknown {
   const mapped = node ? ctx.sublinkSlotMap?.get(node) : undefined;
   if (node && mapped !== undefined) {
+    if (typeof ctx.layout.slots[mapped]?.padShape === "object") return tuple[mapped] ?? null;
     if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
       const sv = tuple[mapped] as SublinkRuntimeValue | null | undefined;
       const v = evalSqlExpr(node, tuple, ctx);
@@ -1696,9 +1700,11 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     "A_Indirection" in node &&
     node.A_Indirection &&
     subscriptKind(node.A_Indirection) !== undefined &&
-    arrayStringKind(node.A_Indirection.arg, ctx) === "bpchar"
+    (arrayStringKind(node.A_Indirection.arg, ctx) === "bpchar" ||
+      typeof padShapeOf(node.A_Indirection.arg, ctx) === "object")
   ) {
-    // chs[1] and chs[1:2] keep the padding of the elements they select.
+    // chs[1] and chs[1:2] keep the padding of the elements they select, and so do the rows
+    // of (array_agg(ROW(ch)))[1].
     return applyIndirection(evalPaddedText(node.A_Indirection.arg, tuple, ctx), node.A_Indirection, tuple, ctx);
   }
   if (node && "A_ArrayExpr" in node && node.A_ArrayExpr) {
@@ -1864,6 +1870,7 @@ export function applyPadShape(shape: PadShape | undefined, v: unknown): unknown 
   if ("row" in shape) {
     return v instanceof SqlRowTuple ? new SqlRowTuple(v.elements.map((e, i) => applyPadShape(shape.row[i], e))) : v;
   }
+  if ("each" in shape) return Array.isArray(v) ? v.map((e) => applyPadShape(shape.each, e)) : v;
   return Array.isArray(v) ? v.map((e, i) => applyPadShape(shape.items[i], e)) : v;
 }
 
@@ -1874,6 +1881,12 @@ export function applyPadShape(shape: PadShape | undefined, v: unknown): unknown 
  */
 export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape | undefined {
   if (!node) return undefined;
+  const mapped = ctx.sublinkSlotMap?.get(node);
+  if (mapped !== undefined) {
+    // An aggregate result slot holding rows with padded char(n) fields (array_agg(ROW(ch))).
+    const slotShape = ctx.layout.slots[mapped]?.padShape;
+    if (typeof slotShape === "object") return slotShape;
+  }
   if ("RowExpr" in node && node.RowExpr) {
     const row = (node.RowExpr.args ?? []).map((a) => padShapeOf(a, ctx));
     return row.some(Boolean) ? { row } : undefined;
@@ -1899,12 +1912,32 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
       if (typeof shape === "object") return shape;
     }
   }
+  if ("A_Indirection" in node && node.A_Indirection) {
+    // (array_agg(ROW(ch)))[1] is one of the rows, [1:2] an array of them.
+    const kind = subscriptKind(node.A_Indirection);
+    const shape = kind ? padShapeOf(node.A_Indirection.arg, ctx) : undefined;
+    if (typeof shape === "object" && "each" in shape) {
+      const depth = node.A_Indirection.indirection?.length ?? 0;
+      if (kind === "slice") return shape;
+      if (depth === 1) return shape.each;
+    }
+  }
+  if ("FuncCall" in node && node.FuncCall?.over) {
+    // A row (or array of rows) a window value function picks keeps its fields' padding.
+    const picked = windowValueRowExpr(node.FuncCall, ctx);
+    if (picked) return padShapeOf(picked, ctx);
+  }
   if (stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar") return "bpchar";
   return undefined;
 }
 
 /** A row-valued CASE, COALESCE or column whose value holds char(n) padding in its fields. */
 function holdsPaddedRow(node: Node, ctx: EvalContext): boolean {
+  const mapped = ctx.sublinkSlotMap?.get(node);
+  if (mapped !== undefined && typeof ctx.layout.slots[mapped]?.padShape === "object") return true;
+  if ("A_Indirection" in node && node.A_Indirection) {
+    return subscriptKind(node.A_Indirection) !== undefined && typeof padShapeOf(node, ctx) === "object";
+  }
   if (!(("CaseExpr" in node && node.CaseExpr) || ("CoalesceExpr" in node && node.CoalesceExpr) || ("ColumnRef" in node && node.ColumnRef))) {
     return false;
   }
@@ -3011,6 +3044,16 @@ export function valueReturningStringType(fc: FuncCall, ctx: EvalContext): string
  * functions (valueReturningStringType), and for array_agg the array of its argument's type
  * (array_agg(ch) is a char(n)[], held padded and compared without the padding).
  */
+/**
+ * The pad shape of an aggregate result holding rows with padded char(n) fields:
+ * array_agg(ROW(ch)) is an array of such rows. Undefined otherwise.
+ */
+export function aggregateResultPadShape(fc: FuncCall, ctx: EvalContext): PadShape | undefined {
+  if (fc.over || extractQualifiedNameLast(fc.funcname).toLowerCase() !== "array_agg") return undefined;
+  const shape = padShapeOf(fc.args?.[0], ctx);
+  return typeof shape === "object" ? { each: shape } : undefined;
+}
+
 export function aggregateResultStringType(fc: FuncCall, ctx: EvalContext): string | undefined {
   const t = valueReturningStringType(fc, ctx);
   if (t !== undefined) return t;

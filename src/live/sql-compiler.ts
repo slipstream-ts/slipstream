@@ -86,6 +86,7 @@ import {
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
+  aggregateResultPadShape,
   aggregateResultStringType,
   isAggregateFuncCall,
   isWindowFuncCall,
@@ -3815,6 +3816,10 @@ function withTypeName(typeName: string | undefined): { typeName?: string } {
   return typeName === undefined ? {} : { typeName };
 }
 
+function withPadShape(padShape: PadShape | undefined): { padShape?: PadShape } {
+  return padShape === undefined ? {} : { padShape };
+}
+
 /** `ROW(a, b) = ROW(c, d)` as `a = c`, `b = d` (recursively); anything else as it is. */
 function splitRowComparison(node: Node): Node[] {
   const e = "A_Expr" in node ? node.A_Expr : undefined;
@@ -5196,6 +5201,7 @@ function compileGroupByAndAggregates(
       // padded and compared without its padding, a varchar one compares with char(n) as
       // char(n) (#309). array_agg is an array of its argument's type.
       ...withTypeName(aggregateResultStringType(aggCalls[a]!, preGroupCtx)),
+      ...withPadShape(aggregateResultPadShape(aggCalls[a]!, preGroupCtx)),
     });
   }
 

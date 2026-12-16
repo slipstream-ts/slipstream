@@ -1061,6 +1061,18 @@ function paddedArray(
         : paddedText(e, row, params, colMap, subqueryValues, precompiled)
     );
   }
+  if (node.kind === "binary" && node.op === "||" && isArrayNode(node, colMap) && arrayElementInfo(node, colMap).bpchar) {
+    // chs || chs, chs || ch, ch || chs: the operands' elements keep their padding.
+    const operand = (a: WhereAst): unknown =>
+      isArrayNode(a, colMap)
+        ? (paddedArray(a, row, params, colMap, subqueryValues, precompiled) ??
+          evalExpr(a, row, params, colMap, subqueryValues, precompiled))
+        : nodeInfo(a, colMap).type === "unknown"
+          ? evalExpr(a, row, params, colMap, subqueryValues, precompiled)
+          : paddedText(a, row, params, colMap, subqueryValues, precompiled);
+    const v = concatArrays(node, operand(node.left), operand(node.right), colMap);
+    return Array.isArray(v) ? v : undefined;
+  }
   if (node.kind !== "column") return undefined;
   const meta = colMap?.get(node.name);
   if (meta?.typeName !== "bpchar" || !meta.dimensions) return undefined;

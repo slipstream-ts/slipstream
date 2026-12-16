@@ -639,6 +639,17 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape("ch = ANY(vcs || vcs)"),
     rowsWhere("ch = ANY(vcs || vcs)"),
     rowsWhere("ch = ANY(greatest(vcs, vcs))"),
+    // A row a window function picks, read from a derived table, compares without field padding.
+    valueQuery("SELECT id, (v = ROW(ch))::text AS v FROM (SELECT id, ch, first_value(ROW(ch)) OVER (PARTITION BY id) AS v FROM {t}) s WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, (v = ROW('a'::char(1)))::text AS v FROM (SELECT id, ch, lag(ROW(ch), 0) OVER (ORDER BY id) AS v FROM {t}) s WHERE ch IS NOT NULL"),
+    valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, first_value(ROW(ch)) OVER (PARTITION BY id) AS v FROM {t}) s`),
+    valueQuery("SELECT id, (a = ARRAY[ROW('a'::char(1))])::text AS v FROM (SELECT id, array_agg(ROW(ch)) AS a FROM {t} WHERE id = 1 GROUP BY id) s"),
+    valueQuery("SELECT id, (array_agg(ROW(ch)) = ARRAY[ROW('a'::char(1))])::text AS v FROM {t} WHERE id = 1 GROUP BY id"),
+    valueQuery("SELECT id, ((array_agg(ROW(ch)))[1] = ROW('a'::char(1)))::text AS v FROM {t} WHERE id = 1 GROUP BY id"),
+    // Shape filters: || of char(n)[] keeps the elements' padding in its text.
+    shape(`(chs || chs)::text = '{"a  ","zz ","a  ","zz "}'`),
+    shape(`(chs || ch)::text = '{"a  ","zz ","a  "}'`),
+    shape(`(ch || chs)::text = '{"a  ","a  ","zz "}'`),
     // DISTINCT ON and ORDER BY an output row read its char(n) fields without padding.
     query("SELECT DISTINCT ON (v) 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2) ORDER BY v"),
     query("SELECT DISTINCT ON (v) 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2) ORDER BY 2"),
