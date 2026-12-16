@@ -78,6 +78,37 @@ const thingsRel: RelationInfo = {
   ],
 };
 
+/** json, jsonb and array columns, whose text the engine does not write as Postgres does. */
+const notesRel: RelationInfo = {
+  oid: 3006,
+  schema: "public",
+  table: "notes",
+  replicaIdentity: "f",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "v", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    { name: "j", typeOid: 114, typeName: "json", typeMod: -1, isKey: false, dimensions: 0 },
+    { name: "jb", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false, dimensions: 0 },
+    { name: "ia", typeOid: 1007, typeName: "int4", typeMod: -1, isKey: false, dimensions: 1 },
+    { name: "ba", typeOid: 1000, typeName: "bool", typeMod: -1, isKey: false, dimensions: 1 },
+    { name: "ja", typeOid: 3807, typeName: "jsonb", typeMod: -1, isKey: false, dimensions: 1 },
+    { name: "k", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+  ],
+};
+
+/** The same columns in a table without a primary key: every column is part of the row's key. */
+const looseRel: RelationInfo = {
+  oid: 3007,
+  schema: "public",
+  table: "loose",
+  replicaIdentity: "f",
+  columns: [
+    { name: "v", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    { name: "j", typeOid: 114, typeName: "json", typeMod: -1, isKey: false, dimensions: 0 },
+    { name: "k", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+  ],
+};
+
 const itemsRel: RelationInfo = {
   oid: 3005,
   schema: "public",
@@ -245,9 +276,9 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
           assert.equal(got[column], want[column], column);
         }
       }
-      // Documents are written without Postgres' spaces, as before; their numbers are whole.
-      assert.equal(one.jb, '{"a":9007199254740993,"b":[1.5,12345678901234567890.123]}');
-      assert.equal(one.ja, '{"{\\"x\\":9007199254740993}",1,"null"}');
+      // Documents arrive as Postgres wrote them, spaces included; their numbers are whole.
+      assert.equal(one.jb, rows[0]!.jb);
+      assert.equal(one.ja, rows[0]!.ja);
       assert.equal(two.jb, `1${"0".repeat(400)}`);
       assert.equal(two.ja, null);
 
@@ -272,7 +303,7 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
       assert.deepEqual(second.changes[0]!.value, {
         id: "1",
         f: "3.3333333333333334e-08",
-        jb: '{"a":9007199254740995}',
+        jb: '{"a": 9007199254740995}',
       });
     } finally {
       liveQueryManager.close();
@@ -318,6 +349,218 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
       assert.equal(second.changes[0]!.key, '"public"."prices"/"1"');
       assert.equal(second.changes[0]!.headers.operation, "update");
       assert.deepEqual(second.changes[0]!.value, { pk: "1", n: "1.5", na: "{1.500}", f: "-0" });
+    } finally {
+      liveQueryManager.close();
+      store.close();
+    }
+  });
+
+  it("sends JSON documents and arrays as Postgres wrote them, with or without a subquery", async () => {
+    // Issue 314: the same rows arrived in another form once the shape had a subquery:
+    // `{"b": 2,  "a": 1}` as `{"a":1,"b":2}`, `{{1,2},{3,4}}` as `{"{1,2}","{3,4}"}`,
+    // `{t,f,NULL}` as `{true,false,NULL}`.
+    const rows: RowData[] = [
+      {
+        id: "1", v: "a", j: '{"b": 2,  "a": 1}', jb: '{"a": 1.50, "b": 2}',
+        ia: "{{1,2},{3,4}}", ba: "{t,f,NULL}", ja: '{"{\\"a\\": 1}"}', k: "0",
+      },
+      { id: "2", v: "b", j: '[1, 2.50, "x"]', jb: '"s"', ia: "[2:3]={1,2}", ba: "{}", ja: "{}", k: "0" },
+      { id: "3", v: "c", j: "9007199254740993", jb: "null", ia: null, ba: null, ja: null, k: "0" },
+      { id: "4", v: "d", j: ' {"dup": 1, "dup": 2} ', jb: '{"big": 12345678901234567890}', ia: "{}", ba: "{t}", ja: null, k: "0" },
+    ];
+    const store = new SqliteShapeLogStore(":memory:");
+    const liveQueryManager = new LiveQueryManager({
+      store,
+      snapshotProvider: provider({
+        "public.notes": { relation: notesRel, rows },
+        "public.tags": { relation: tagsRel, rows: [{ v: "a" }, { v: "b" }, { v: "c" }] },
+      }),
+    });
+    const handler = createElectricHttpHandler({ liveQueryManager });
+    const key = (id: string): string => `"public"."notes"/"${id}"`;
+    try {
+      const first = await read(handler, "notes", where);
+      const initial = byKey(first.changes);
+      assert.deepEqual([...initial.keys()].sort(), [key("1"), key("2"), key("3")]);
+      for (const row of rows.slice(0, 3)) {
+        assert.deepEqual(initial.get(key(row.id as string))!.value, row);
+      }
+
+      await liveQueryManager.applyTransaction({
+        xid: 51,
+        lsn: 300n,
+        commitTimestampUs: 0n,
+        changes: [
+          // Another column changes: the documents are not sent again.
+          {
+            kind: "update", relation: notesRel, oldRow: { ...rows[0]! }, keyRow: { id: "1" },
+            newRow: { ...rows[0]!, k: "1" }, unchangedToastColumns: new Set(),
+          },
+          // A document changes: its new text arrives as written.
+          {
+            kind: "update", relation: notesRel, oldRow: { ...rows[1]! }, keyRow: { id: "2" },
+            newRow: { ...rows[1]!, j: '{"n":   1.0}', jb: '{"x": [1.10, 2]}' }, unchangedToastColumns: new Set(),
+          },
+          // Leaves through the subquery, and row 4 enters through it.
+          { kind: "delete", relation: tagsRel, oldRow: { v: "c" }, keyRow: { v: "c" } },
+          { kind: "insert", relation: tagsRel, newRow: { v: "d" } },
+        ],
+      });
+      const second = await read(handler, "notes", where, first);
+      const changed = byKey(second.changes);
+      assert.deepEqual([...changed.keys()].sort(), [key("1"), key("2"), key("3"), key("4")]);
+      assert.deepEqual(changed.get(key("1"))!.value, { id: "1", k: "1" });
+      assert.deepEqual(changed.get(key("2"))!.value, { id: "2", j: '{"n":   1.0}', jb: '{"x": [1.10, 2]}' });
+      assert.equal(changed.get(key("3"))!.headers.operation, "delete");
+      assert.deepEqual(changed.get(key("3"))!.value, { id: "3" });
+      assert.equal(changed.get(key("4"))!.headers.operation, "insert");
+      assert.deepEqual(changed.get(key("4"))!.value, rows[3]);
+
+      // A client that starts now is given the same text.
+      const held = new Map<string, RowData>();
+      let page = await read(handler, "notes", where);
+      while (page.changes.length > 0) {
+        for (const m of page.changes) {
+          if (m.headers.operation === "delete") held.delete(m.key!);
+          else held.set(m.key!, { ...(held.get(m.key!) ?? {}), ...m.value! });
+        }
+        page = await read(handler, "notes", where, page);
+      }
+      assert.deepEqual(held.get(key("1")), { ...rows[0]!, k: "1" });
+      assert.deepEqual(held.get(key("2")), { ...rows[1]!, j: '{"n":   1.0}', jb: '{"x": [1.10, 2]}' });
+      assert.deepEqual(held.get(key("4")), rows[3]);
+      assert.equal(held.has(key("3")), false);
+    } finally {
+      liveQueryManager.close();
+      store.close();
+    }
+  });
+
+  it("sends an update when a document or an array is only written another way", async () => {
+    // The engine reads `{"a": 1}` and `{"a":1}`, or `{1,2}` and `[2:3]={1,2}`, as one value,
+    // so its own row does not change. The text the client holds does.
+    const rows: RowData[] = [
+      { id: "1", v: "a", j: '{"a": 1}', jb: '{"n": 1.50}', ia: "{1,2}", ba: "{t}", ja: null, k: "0" },
+      { id: "2", v: "b", j: "[1]", jb: "1.0", ia: "{}", ba: null, ja: null, k: "0" },
+      { id: "3", v: "z", j: '{"a": 1}', jb: "1", ia: "{1}", ba: null, ja: null, k: "0" },
+    ];
+    const store = new SqliteShapeLogStore(":memory:");
+    const liveQueryManager = new LiveQueryManager({
+      store,
+      snapshotProvider: provider({
+        "public.notes": { relation: notesRel, rows },
+        "public.tags": { relation: tagsRel, rows: [{ v: "a" }, { v: "b" }] },
+      }),
+    });
+    const handler = createElectricHttpHandler({ liveQueryManager });
+    const update = (old: RowData, next: RowData) => ({
+      kind: "update" as const, relation: notesRel, oldRow: { ...old }, keyRow: { id: old.id },
+      newRow: { ...next }, unchangedToastColumns: new Set<string>(),
+    });
+    try {
+      const first = await read(handler, "notes", where);
+      assert.equal(first.changes.length, 2);
+      const one = { ...rows[0]!, j: '{"a":1}', jb: '{"n": 1.5}', ia: "[2:3]={1,2}" };
+      const twoMid = { ...rows[1]!, jb: "1.00" };
+      const two = { ...rows[1]!, jb: "1.000" };
+      await liveQueryManager.applyTransaction({
+        xid: 61,
+        lsn: 300n,
+        commitTimestampUs: 0n,
+        changes: [
+          update(rows[0]!, one),
+          // Twice in one transaction: one update, with the last text.
+          update(rows[1]!, twoMid),
+          update(twoMid, two),
+          // Not in the shape: nothing is sent for it.
+          update(rows[2]!, { ...rows[2]!, j: '{"a":1}' }),
+        ],
+      });
+      const second = await read(handler, "notes", where, first);
+      assert.deepEqual(
+        second.changes.map((m) => [m.key, m.headers.operation, m.value]).sort(),
+        [
+          ['"public"."notes"/"1"', "update", { id: "1", j: '{"a":1}', jb: '{"n": 1.5}', ia: "[2:3]={1,2}" }],
+          ['"public"."notes"/"2"', "update", { id: "2", jb: "1.000" }],
+        ]
+      );
+
+      // Rewritten and deleted in one transaction: the delete alone.
+      await liveQueryManager.applyTransaction({
+        xid: 62,
+        lsn: 400n,
+        commitTimestampUs: 0n,
+        changes: [
+          update(one, { ...one, ia: "[5:6]={1,2}" }),
+          { kind: "delete", relation: notesRel, oldRow: { ...one, ia: "[5:6]={1,2}" }, keyRow: { id: "1" } },
+        ],
+      });
+      const third = await read(handler, "notes", where, second);
+      assert.deepEqual(
+        third.changes.map((m) => [m.key, m.headers.operation, m.value]),
+        [['"public"."notes"/"1"', "delete", { id: "1" }]]
+      );
+    } finally {
+      liveQueryManager.close();
+      store.close();
+    }
+  });
+
+  it("names a row of a table without a key the same way when it arrives and when it leaves", async () => {
+    // Every column is part of such a row's key. A document was written with its members in
+    // sorted order in the first rows and in the order given in later changes, so the delete
+    // named a key the client did not hold.
+    const rows: RowData[] = [
+      { v: "a", j: '{"b": 2,  "a": {"z": 1, "y": [{"q": 1, "p": 2}]}}', k: "0" },
+      { v: "b", j: "[1, 2.50]", k: "0" },
+    ];
+    const store = new SqliteShapeLogStore(":memory:");
+    const liveQueryManager = new LiveQueryManager({
+      store,
+      snapshotProvider: provider({
+        "public.loose": { relation: looseRel, rows },
+        "public.tags": { relation: tagsRel, rows: [{ v: "a" }, { v: "b" }] },
+      }),
+    });
+    const handler = createElectricHttpHandler({ liveQueryManager });
+    try {
+      const first = await read(handler, "loose", where);
+      assert.equal(first.changes.length, 2);
+      const held = new Set(first.changes.map((m) => m.key!));
+      await liveQueryManager.applyTransaction({
+        xid: 71,
+        lsn: 300n,
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "update", relation: looseRel, oldRow: { ...rows[0]! }, keyRow: { ...rows[0]! },
+            newRow: { ...rows[0]!, k: "1" }, unchangedToastColumns: new Set(),
+          },
+          { kind: "delete", relation: looseRel, oldRow: { ...rows[1]! }, keyRow: { ...rows[1]! } },
+        ],
+      });
+      const second = await read(handler, "loose", where, first);
+      for (const m of second.changes) {
+        if (m.headers.operation === "delete") {
+          assert.ok(held.delete(m.key!), `a delete names a key that was never sent: ${m.key}`);
+        } else {
+          held.add(m.key!);
+        }
+      }
+      assert.equal(held.size, 1);
+      await liveQueryManager.applyTransaction({
+        xid: 72,
+        lsn: 400n,
+        commitTimestampUs: 0n,
+        changes: [
+          { kind: "delete", relation: looseRel, oldRow: { ...rows[0]!, k: "1" }, keyRow: { ...rows[0]!, k: "1" } },
+        ],
+      });
+      const last = await read(handler, "loose", where, second);
+      assert.equal(last.changes.length, 1);
+      assert.equal(last.changes[0]!.headers.operation, "delete");
+      assert.ok(held.delete(last.changes[0]!.key!), `a delete names a key that was never sent: ${last.changes[0]!.key}`);
+      assert.equal(held.size, 0);
     } finally {
       liveQueryManager.close();
       store.close();

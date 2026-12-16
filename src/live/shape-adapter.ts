@@ -20,7 +20,7 @@ import {
 } from "../engine/key.ts";
 import type { WaitResult } from "../engine/waiters.ts";
 import type { ShapeLogOffset } from "../offset.ts";
-import { jsonDocumentText, sqlValueToText } from "./sql-values.ts";
+import { jsonDocumentText, sqlValueToText, withSortedJsonMembers } from "./sql-values.ts";
 import { JSON_NULL } from "../pg/oids.ts";
 import { buildOrderedParamList } from "../pg/wire.ts";
 import type {
@@ -217,7 +217,7 @@ export function formatElectricWireValue(
   if (isScalarJson) {
     return normalizedJsonStrings && typeof val === "string"
       ? val
-      : jsonDocumentText(val);
+      : jsonDocumentText(withSortedJsonMembers(val));
   }
 
   if (typeof val === "string") return val;

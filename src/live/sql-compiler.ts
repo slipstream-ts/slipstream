@@ -117,6 +117,7 @@ import {
   sqlArith,
   sqlNumberToJs,
   sqlValueToJson,
+  relationNeedsWireText,
 } from "./sql-values.ts";
 import {
   createBoundedInMemoryJoinOperator,
@@ -4100,9 +4101,10 @@ function tryIndexedMembership(
   if (!("SubLink" in where) || !where.SubLink || !left.directBaseTable ||
       !env.ivmBinding?.enableSharedRightJoin || env.ctes.size ||
       env.physicalTableOccurrences.get(left.directBaseTable.tableKey) !== 1) return null;
-  // Shared indexes skip per-shape capture of exact numeric wire values.
+  // Shared indexes skip per-shape capture of the text Postgres gave, which a shape sends for
+  // the rows of a table with numeric, JSON or array columns.
   const outer = left.directBaseTable.relation;
-  if (outer.columns.some(c => c.typeName === "numeric") ||
+  if (relationNeedsWireText(outer) ||
       outer.schema.includes(".") || outer.table.includes(".")) return null;
 
   // Older handles keep using their persisted set summary until the next

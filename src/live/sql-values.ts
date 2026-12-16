@@ -2519,6 +2519,78 @@ export function coerceLiveValue(raw: unknown, typeName: string, dimensions = 0):
   return coerceLiveScalar(raw, typeName);
 }
 
+const wireTextNeeded = new WeakMap<object, boolean>();
+
+/**
+ * Whether a row of this table, read into run-time values and written out again, can differ
+ * from the text Postgres gave. A shape sends Postgres' text, so for such a table the shape's
+ * own rows are sent from that text, kept beside the circuit.
+ *
+ * The run-time value of every scalar the engine reads prints as Postgres printed it (checked
+ * against Postgres for integers, floats, numerics, dates, timestamps and intervals), except a
+ * JSON document: `json` is the text as it was written, and `jsonb` has Postgres' spacing and
+ * keeps `1.50`. An array does not: its dimensions and bounds are not kept (`{{1,2},{3,4}}`,
+ * `[2:3]={1,2}`) and its elements print in the engine's form (`{t,f}`, documents).
+ *
+ * The kept text is found by the row's key as the engine prints it, so such a column must not
+ * be part of the key: a table without a primary key, where every column is, keeps sending the
+ * engine's form. `numeric` is on the list as it was before the engine held it exactly.
+ */
+export function relationNeedsWireText(
+  relation: {
+    readonly columns: ReadonlyArray<{
+      readonly typeName: string;
+      readonly dimensions?: number;
+      readonly isKey?: boolean;
+    }>;
+  }
+): boolean {
+  let needed = wireTextNeeded.get(relation);
+  if (needed === undefined) {
+    const printsOtherwise = (c: { typeName: string; dimensions?: number }): boolean =>
+      (c.dimensions ?? 0) > 0 || c.typeName === "json" || c.typeName === "jsonb";
+    const keyed = relation.columns.filter((c) => c.isKey);
+    const keyColumns = keyed.length > 0 ? keyed : relation.columns;
+    needed =
+      relation.columns.some((c) => c.typeName === "numeric" && (c.dimensions ?? 0) === 0) ||
+      (relation.columns.some(printsOtherwise) && !keyColumns.some(printsOtherwise));
+    wireTextNeeded.set(relation, needed);
+  }
+  return needed;
+}
+
+/**
+ * A JSON document with the members of every object in sorted order, which is the order a
+ * document has once it was stored and read back. Written this way a document has one text,
+ * whether its row comes from the first rows or from a later change.
+ */
+export function withSortedJsonMembers(v: unknown): unknown {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) {
+    let changed = false;
+    const out = v.map((el) => {
+      const sorted = withSortedJsonMembers(el);
+      if (sorted !== el) changed = true;
+      return sorted;
+    });
+    return changed ? out : v;
+  }
+  if (Object.getPrototypeOf(v) !== Object.prototype) return v;
+  const rec = v as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  let changed = false;
+  for (let i = 1; i < keys.length && !changed; i++) {
+    if (keys[i - 1]! > keys[i]!) changed = true;
+  }
+  const out: Record<string, unknown> = {};
+  for (const k of changed ? [...keys].sort() : keys) {
+    const sorted = withSortedJsonMembers(rec[k]);
+    if (sorted !== rec[k]) changed = true;
+    Object.defineProperty(out, k, { value: sorted, enumerable: true, writable: true, configurable: true });
+  }
+  return changed ? out : v;
+}
+
 // ---------------------------------------------------------------------------------------------
 // sum() and avg()
 

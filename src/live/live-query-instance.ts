@@ -71,10 +71,11 @@ import {
   type SharedRightTableDescriptor,
   type TableSchemaCatalog,
 } from "./sql-compiler.ts";
-import { canonicalValueKey, shallowEqualRows } from "./sql-evaluator.ts";
+import { canonicalValueKey, rowValueKey, shallowEqualRows } from "./sql-evaluator.ts";
 import {
   coerceLiveValue,
   PgNumeric,
+  relationNeedsWireText,
   SqlFloat,
   SqlInterval,
   SqlTimestamp,
@@ -625,10 +626,12 @@ export class LiveQueryInstance {
       : [this.defaultSchema, "__live_sql__"];
   }
 
-  private hasPrimaryExactNumericColumns(rel: RelationInfo): boolean {
-    return rel.columns.some(
-      (c) => c.typeName === "numeric" && (c.dimensions ?? 0) === 0
-    );
+  /**
+   * Whether the rows of the shape's own table are sent from the text Postgres gave, kept beside
+   * the circuit, and not from the values the circuit holds (see `relationNeedsWireText`).
+   */
+  private keepsPrimaryRawWireRows(rel: RelationInfo): boolean {
+    return relationNeedsWireText(rel);
   }
 
   private recordPrimaryRawWireRow(
@@ -643,7 +646,7 @@ export class LiveQueryInstance {
     ) {
       return;
     }
-    if (!this.hasPrimaryExactNumericColumns(rel)) return;
+    if (!this.keepsPrimaryRawWireRows(rel)) return;
     // Key by the coerced tentative wire key so lookup succeeds even when a `numeric`
     // column is part of the PK or on a PK-less table.
     const lookupKey = computeElectricShapeRowKey(
@@ -664,7 +667,7 @@ export class LiveQueryInstance {
     ) {
       return;
     }
-    if (!this.hasPrimaryExactNumericColumns(rel)) return;
+    if (!this.keepsPrimaryRawWireRows(rel)) return;
     const lookupKey = computeElectricShapeRowKey(
       rel,
       formatRowForElectricWire(coercedRow, rel)
@@ -677,8 +680,96 @@ export class LiveQueryInstance {
     wireKey: string
   ): RowData | null {
     if (!this.shapeConfig || this.executionMode !== "dbsp") return null;
-    if (!this.hasPrimaryExactNumericColumns(primaryRel)) return null;
+    if (!this.keepsPrimaryRawWireRows(primaryRel)) return null;
     return this.ivmStore.getBaseRow(this.handle, "__shape_raw__", wireKey);
+  }
+
+  /**
+   * Whether an update of the shape's own table only wrote a value another way (`{"a": 1}` as
+   * `{"a":1}`, `{1,2}` as `[2:3]={1,2}`). The circuit's row is then the one it had, so the
+   * circuit reports no change, while the text the shape sends for the row is another.
+   */
+  private primaryRowRewrittenAsEqual(
+    rel: RelationInfo,
+    rawOld: RowData | null | undefined,
+    rawNew: RowData,
+    coercedOld: RowData,
+    coercedNew: RowData
+  ): boolean {
+    if (!this.shapeConfig || !rawOld) return false;
+    if (
+      rel.schema !== this.shapeConfig.schema ||
+      rel.table !== this.shapeConfig.table ||
+      !this.keepsPrimaryRawWireRows(rel)
+    ) {
+      return false;
+    }
+    let textChanged = false;
+    for (const col of rel.columns) {
+      const before = rawOld[col.name];
+      const after = rawNew[col.name];
+      if (before === after) continue;
+      if (before == null || after == null || String(before) !== String(after)) {
+        textChanged = true;
+        break;
+      }
+    }
+    if (!textChanged) return false;
+    for (const col of rel.columns) {
+      if (rowValueKey(coercedOld[col.name]) !== rowValueKey(coercedNew[col.name])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Adds an update for each row of the shape whose text was rewritten while the circuit saw no
+   * change (see `primaryRowRewrittenAsEqual`), unless the circuit reports the row for another
+   * reason in the same transaction or the row is not in the shape.
+   */
+  private withRewrittenRowUpdates(
+    ops: IncrementalChangeOp[],
+    rewrittenRows: readonly RowData[]
+  ): IncrementalChangeOp[] {
+    const primaryRel = this.shapeConfig ? this.getPrimaryRelation() : undefined;
+    if (!this.shapeConfig || !primaryRel || rewrittenRows.length === 0) return ops;
+    const keyOf = (row: RowData): string =>
+      computeElectricShapeRowKey(
+        primaryRel,
+        formatRowForElectricWire(row, primaryRel, undefined, null, true)
+      );
+    const reported = new Set<string>();
+    for (const op of ops) {
+      reported.add(keyOf(op.value));
+      if (op.oldValue) reported.add(keyOf(op.oldValue));
+    }
+    let out = ops;
+    for (const coercedRow of rewrittenRows) {
+      const lookupKey = computeElectricShapeRowKey(
+        primaryRel,
+        formatRowForElectricWire(coercedRow, primaryRel)
+      );
+      if (reported.has(lookupKey)) continue;
+      reported.add(lookupKey);
+      const raw = this.lookupPrimaryRawWireRow(primaryRel, lookupKey);
+      if (!raw) continue;
+      const sent = this.store.getRowState(this.handle, computeElectricShapeRowKey(primaryRel, raw));
+      if (!sent) continue;
+      // Only what the shape sends counts: a rewritten column outside its column list is no change.
+      let visible = false;
+      for (const col in sent) {
+        const now = raw[col];
+        if ((sent[col] ?? null) !== (now == null ? null : String(now))) {
+          visible = true;
+          break;
+        }
+      }
+      if (!visible) continue;
+      if (out === ops) out = [...ops];
+      out.push({ operation: "update", key: lookupKey, value: coercedRow, oldValue: coercedRow });
+    }
+    return out;
   }
 
   // A transaction can touch a key repeatedly. Keep full rows in the overlay
@@ -2075,6 +2166,7 @@ export class LiveQueryInstance {
       const deltasByTable = new Map<string, Array<[RowData, number]>>();
       let activeCircuit = circuit;
       let sawFullCircuitTruncateReset = false;
+      const rewrittenRows: RowData[] = [];
 
       for (const change of relevantChanges) {
         if (change.kind === "truncate") {
@@ -2176,6 +2268,20 @@ export class LiveQueryInstance {
               effectiveRawNew
             );
           }
+          if (
+            resolvedOld &&
+            oldPassedGate &&
+            newPassedGate &&
+            this.primaryRowRewrittenAsEqual(
+              fence.relation,
+              change.oldRow,
+              effectiveRawNew,
+              resolvedOld,
+              coercedNew
+            )
+          ) {
+            rewrittenRows.push(coercedNew);
+          }
 
           const list = getOrCreateDeltaList(deltasByTable, tKey);
           if (fence.pkColumns.length > 0 && oldPassedGate && newPassedGate && resolvedOld) {
@@ -2265,7 +2371,12 @@ export class LiveQueryInstance {
         (key) => this.store.getRowState(this.handle, key) ?? undefined
       );
       if (incrementalOps !== null) {
-        this.appendPendingChangeOps(incrementalOps, txOffset, tx.xid, tx.lsn);
+        this.appendPendingChangeOps(
+          this.withRewrittenRowUpdates(incrementalOps, rewrittenRows),
+          txOffset,
+          tx.xid,
+          tx.lsn
+        );
       } else {
         this.emitFullReconciledDiffBatch(txOffset, tx.xid, tx.lsn);
       }
