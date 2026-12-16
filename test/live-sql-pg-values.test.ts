@@ -887,6 +887,21 @@ const ANSWERED: string[] = [
   "SELECT ARRAY(SELECT iv FROM t WHERE id = 3)::text AS ivs, ARRAY(SELECT a FROM t WHERE id IN (1, 3) ORDER BY id)::text AS arr",
   "SELECT id, (SELECT iv FROM t x WHERE x.id = 3)::text AS iv, (SELECT ROW(a, iv) FROM t x WHERE x.id = 3)::text AS r FROM t",
   "SELECT id, coalesce((SELECT a FROM t x WHERE x.id = 3), 0)::text AS v FROM t WHERE id < 3",
+  // The same for the row DISTINCT and DISTINCT ON keep, and for an outer value a correlated
+  // subquery or a LATERAL item shows: the form shown is the one a row holds now.
+  "SELECT DISTINCT ON (id) id, iv, a FROM t ORDER BY id",
+  "SELECT q.id, q.iv::text AS iv, q.a::text AS a FROM (SELECT DISTINCT ON (id) id, iv, a FROM t ORDER BY id) q",
+  "SELECT q.id, q.iv::text AS iv, q.a::text AS a FROM (SELECT DISTINCT ON (id) id, iv, a FROM t) q",
+  "SELECT DISTINCT iv FROM t WHERE id = 3",
+  "SELECT q.id, q.iv::text AS iv, q.a::text AS a FROM (SELECT DISTINCT id, iv, a FROM t) q",
+  "SELECT q.iv::text AS iv, q.a::text AS a FROM (SELECT DISTINCT iv, a FROM t WHERE id = 3) q",
+  "WITH q AS (SELECT DISTINCT iv FROM t WHERE id = 3) SELECT id, (SELECT iv::text FROM q) AS iv FROM t",
+  "SELECT id FROM t WHERE a IN (SELECT DISTINCT a FROM t WHERE id = 3)",
+  "SELECT x.id, (SELECT x.iv)::text AS iv, (SELECT x.a::text) AS a FROM t x",
+  "SELECT x.id, l.iv::text AS iv, l.a FROM t x, LATERAL (SELECT x.iv AS iv, x.a::text AS a) l",
+  "SELECT x.id, l.iv::text AS iv FROM t x, LATERAL (SELECT DISTINCT y.iv FROM t y WHERE y.id = x.id) l",
+  "SELECT x.id, EXISTS (SELECT 1 FROM t y WHERE y.a::text = x.a::text AND y.iv::text = x.iv::text) AS e FROM t x",
+  "SELECT x.id, (SELECT count(*) FROM t y WHERE y.a::text = x.a::text) AS n FROM t x",
   // A row of the recursive term has the column types of the non-recursive term.
   "WITH RECURSIVE q(x, n) AS (SELECT 5.0, 1 UNION ALL SELECT 5, n + 1 FROM q WHERE n < 2) SELECT n, x / 2 AS v FROM q",
   "WITH RECURSIVE q(x, n) AS (SELECT 5.0, 1 UNION ALL SELECT 5, n + 1 FROM q WHERE n < 3) SELECT n, x::text AS v FROM q",

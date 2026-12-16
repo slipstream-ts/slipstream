@@ -1448,13 +1448,19 @@ function compileSelectFrom(
             candidates.sort((a, b) => {
               const ka = canonicalTupleKey(a[1]);
               const kb = canonicalTupleKey(b[1]);
-              return ka < kb ? -1 : ka > kb ? 1 : 0;
+              if (ka !== kb) return ka < kb ? -1 : 1;
+              // Equal values written differently: still one fixed choice.
+              const ia = rowIdentityKey(a[1]);
+              const ib = rowIdentityKey(b[1]);
+              return ia < ib ? -1 : ia > ib ? 1 : 0;
             });
           }
           const winner = candidates[0]!;
           const mark = interner.beginPass();
+          // Keyed by the row as it prints: a winner rewritten as an equal value
+          // (`1 day` to `24 hours`) is a new row for the client.
           const interned = interner.intern(
-            `${winner[0]}|${canonicalTupleKey(winner[1])}`,
+            `${winner[0]}|${rowIdentityKey(winner[1])}`,
             winner,
             mark
           );
@@ -1468,20 +1474,53 @@ function compileSelectFrom(
 
   // If plain `SELECT DISTINCT`, deduplicate projected output values BEFORE `LIMIT`/`OFFSET`!
   if (isPlainDistinct) {
+    // Two steps. Rows that print the same collapse first, which keeps a large group of
+    // equal rows cheap. Then one row stands for each group of equal values, chosen among
+    // the rows present now: when `1 day` is rewritten as `24 hours` the answer shows the
+    // new spelling, as Postgres does, instead of a value no row holds any more.
+    const distinctInterner = new TupleInterner<KeyValue<string, TupleValues>>();
+    const projectedOf = (tuple: TupleValues): TupleValues =>
+      tuple.slice(preWidth, preWidth + projCount);
     extendedStream = extendedStream.pipe(
-      env.opDistinct(([corrKey, tuple]) => {
-        const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
-        return `${corrKey}|${canonicalTupleKey(projectedSlice)}`;
-      }),
-      map(([_hash, tuple]) => {
-        // Recover corrKey from outerSlotMap if correlated, else "0"
-        const corrKey = extractCorrKeyFromTuple(
-          tuple,
-          current.outerSlotMap,
-          env.domain.corrKeys
+      // `opDistinct` outputs `[hash, input[1]]`, so the pair travels as the value.
+      map(([corrKey, tuple]) =>
+        [0, [corrKey, tuple] as KeyValue<string, TupleValues>] as KeyValue<
+          number,
+          KeyValue<string, TupleValues>
+        >
+      ),
+      env.opDistinct(
+        ([_z, [corrKey, tuple]]) =>
+          `${corrKey}|${rowIdentityKey(projectedOf(tuple))}`
+      ),
+      map(([_hash, pair]) =>
+        [
+          `${pair[0]}|${canonicalTupleKey(projectedOf(pair[1]))}`,
+          pair,
+        ] as KeyValue<string, KeyValue<string, TupleValues>>
+      ),
+      env.opReduce((entries) => {
+        let best: KeyValue<string, TupleValues> | undefined;
+        let bestKey = "";
+        for (const [pair, mult] of entries) {
+          if (mult <= 0) continue;
+          const key = rowIdentityKey(projectedOf(pair[1]));
+          if (best === undefined || key < bestKey) {
+            best = pair;
+            bestKey = key;
+          }
+        }
+        if (best === undefined) return [];
+        const mark = distinctInterner.beginPass();
+        const interned = distinctInterner.intern(
+          `${best[0]}|${bestKey}`,
+          best,
+          mark
         );
-        return [corrKey, tuple] as KeyValue<string, TupleValues>;
-      })
+        distinctInterner.sweep(mark);
+        return [[interned, 1]];
+      }),
+      map(([_groupKey, pair]) => pair)
     );
     projectedSemanticIndices = Array.from({ length: projCount }, (_, i) => i);
   }
@@ -2986,7 +3025,7 @@ function compileLateralJoin(
   const cleanDomainStream: ScopedStream = left.stream.pipe(
     map(([corrKey, leftTuple]) => {
       const vals = extractIndices.map((idx) => leftTuple[idx]);
-      const dKey = `${corrKey}|${canonicalTupleKey(vals)}`;
+      const dKey = `${corrKey}|${correlationKey(vals)}`;
       return [0, [dKey, vals] as KeyValue<string, TupleValues>] as KeyValue<
         number,
         KeyValue<string, TupleValues>
@@ -3020,7 +3059,7 @@ function compileLateralJoin(
   const leftKeyed = left.stream.pipe(
     map(([corrKey, leftTuple]) => {
       const vals = extractIndices.map((idx) => leftTuple[idx]);
-      const dKey = `${corrKey}|${canonicalTupleKey(vals)}`;
+      const dKey = `${corrKey}|${correlationKey(vals)}`;
       return [
         dKey,
         [corrKey, leftTuple] as [string, TupleValues],
@@ -4228,7 +4267,7 @@ function attachExpressionSublinks(
     const domainStream: ScopedStream = curRel.stream.pipe(
       map(([_ck, tup]) => {
         const corrVals = extractLocalIndices.map((idx) => tup[idx]);
-        const dKey = canonicalTupleKey(corrVals);
+        const dKey = correlationKey(corrVals);
         return [0, [dKey, corrVals] as KeyValue<string, TupleValues>] as KeyValue<
           number,
           KeyValue<string, TupleValues>
@@ -4259,7 +4298,7 @@ function attachExpressionSublinks(
     const outerByDomainKey = curRel.stream.pipe(
       map(([ck, tup]) => {
         const corrVals = extractLocalIndices.map((idx) => tup[idx]);
-        const dKey = canonicalTupleKey(corrVals);
+        const dKey = correlationKey(corrVals);
         return [dKey, [ck, tup] as [string, TupleValues]] as KeyValue<
           string,
           [string, TupleValues]
@@ -5826,15 +5865,12 @@ function resolveOrdinalExprList(
   });
 }
 
-function extractCorrKeyFromTuple(
-  tuple: TupleValues,
-  outerSlotMap: ReadonlyMap<string, number>,
-  corrKeys: readonly string[]
-): string {
-  if (corrKeys.length === 0) return "0";
-  const vals = corrKeys.map((k) => {
-    const idx = outerSlotMap.get(k);
-    return idx !== undefined ? tuple[idx] : null;
-  });
-  return canonicalTupleKey(vals);
+/**
+ * The key of the outer values a correlated subquery or LATERAL item runs for. It tells
+ * apart equal values that print differently (`1 day` and `24 hours`, `1.50` and `1.5`),
+ * because the inner query can show the outer value or its text: each spelling gets its
+ * own run, and a rewritten outer value is a new run.
+ */
+function correlationKey(vals: TupleValues): string {
+  return rowIdentityKey(vals);
 }
