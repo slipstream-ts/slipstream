@@ -513,6 +513,22 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT id, (first_value(chs) OVER (PARTITION BY id) = chs)::text AS v FROM {t}"),
     valueQuery("SELECT id, (chs = lag(chs, 0) OVER (ORDER BY id))::text AS v FROM {t}"),
     valueQuery("SELECT min(id) AS id, (max(chs) = '{a,zz}')::text AS v FROM {t} WHERE id = 1"),
+    // Join keys of char(n)[] against a cast to char(n)[] compare the trimmed elements.
+    query("SELECT l.id * 100 + r.id AS id FROM {t} l JOIN {t} r ON l.chs = r.vcs::char(3)[]"),
+    query("SELECT l.id * 100 + r.id AS id FROM {t} l JOIN {t} r ON l.vcs::char(3)[] = r.chs"),
+    query("SELECT l.id * 100 + r.id AS id FROM {t} l JOIN {t} r ON l.vcs = r.chs::varchar(3)[]"),
+    // Set operations compare char(n)[] values without their elements' padding.
+    query("SELECT 1 AS id, ARRAY['a'::char(2)] AS v UNION SELECT 1, ARRAY['a'::char(3)]"),
+    query("SELECT 1 AS id, ARRAY['a'::char(2)] AS v INTERSECT SELECT 1, ARRAY['a'::char(3)]"),
+    query("SELECT 1 AS id, ARRAY['a'::char(2)] AS v EXCEPT SELECT 1, ARRAY['a'::char(3)]"),
+    query("SELECT id, chs FROM {t} UNION SELECT id, ARRAY[ch, 'zz']::char(4)[] FROM {t}"),
+    // A row picked by a window value function keeps its char(n) fields' padding.
+    valueQuery(`SELECT id, (to_json(first_value(ROW(ch)) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (to_json(lag(ROW(ch), 0) OVER (ORDER BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery("SELECT id, (first_value(ROW(ch)) OVER (PARTITION BY id) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    // unnest(varchar[]) gives varchar values, which compare with char(n) as char(n).
+    valueQuery("SELECT t.id, (t.ch = u.c)::text AS v FROM {t} t CROSS JOIN LATERAL unnest(t.vcs) AS u(c)"),
+    valueQuery("SELECT t.id, (u.c = t.ch)::text AS v FROM {t} t CROSS JOIN LATERAL unnest(t.vcs) AS u(c)"),
     // A varchar USING column compares with char(n) as char(n).
     valueQuery("SELECT id, (l.ch = vc)::text AS v FROM {t} l JOIN {t} r USING (id, vc)"),
     valueQuery("SELECT id, (vc = l.ch)::text AS v FROM {t} l JOIN {t} r USING (id, vc)"),

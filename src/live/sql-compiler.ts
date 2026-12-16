@@ -2062,21 +2062,26 @@ function compileSetOperation(
   // char(n) value of the right branch is converted and loses its padding ('a'::text UNION
   // 'a'::char(3) is one row, 'a'); under char(n) the values are equal without their padding
   // ('a'::char(2) UNION 'a'::char(3) is one row).
+  // Arrays alike: text[] UNION char(n)[] is text[], char(n)[] UNION char(m)[] compares the
+  // elements without their padding.
   const TEXTLIKE = new Set(["text", "varchar", "character varying", "name"]);
-  const rightToText = left.outputColumns.map(
-    (c, i) =>
-      TEXTLIKE.has(c.typeName?.toLowerCase() ?? "") && isBpcharTypeName(right.outputColumns[i]?.typeName)
-  );
+  const TEXTLIKE_ARRAYS = new Set(["text[]", "varchar[]", "_text", "_varchar", "name[]"]);
+  const isBpcharOrArray = (t: string | undefined) => isBpcharTypeName(t) || isBpcharArrayTypeName(t);
+  const rightToText = left.outputColumns.map((c, i) => {
+    const lt = c.typeName?.toLowerCase() ?? "";
+    const rt = right.outputColumns[i]?.typeName;
+    return (TEXTLIKE.has(lt) && isBpcharTypeName(rt)) || (TEXTLIKE_ARRAYS.has(lt) && isBpcharArrayTypeName(rt));
+  });
   const bpcharSetCols = left.outputColumns.map(
     (c, i) =>
-      isBpcharTypeName(c.typeName) || (c.typeName === undefined && isBpcharTypeName(right.outputColumns[i]?.typeName))
+      isBpcharOrArray(c.typeName) || (c.typeName === undefined && isBpcharOrArray(right.outputColumns[i]?.typeName))
   );
   const rightStream: ScopedStream = rightToText.some(Boolean)
     ? right.stream.pipe(
         map(([corrKey, tuple]) => {
           const next = [...tuple];
           for (let i = 0; i < colCount; i++) {
-            if (rightToText[i] && typeof next[i] === "string") next[i] = trimBpcharText(next[i] as string);
+            if (rightToText[i]) next[i] = trimBpcharValue(next[i]);
           }
           return [corrKey, next] as KeyValue<string, TupleValues>;
         })
@@ -2085,7 +2090,7 @@ function compileSetOperation(
   const setRowKey = (proj: TupleValues): string =>
     canonicalTupleKey(
       bpcharSetCols.some(Boolean)
-        ? proj.map((v, i) => (bpcharSetCols[i] && typeof v === "string" ? trimBpcharText(v) : v))
+        ? proj.map((v, i) => (bpcharSetCols[i] ? trimBpcharValue(v) : v))
         : proj
     );
 
@@ -2212,6 +2217,11 @@ function compileSetOperation(
   }
 
   return resultRel;
+}
+
+function isBpcharArrayTypeName(t: string | undefined): boolean {
+  const n = t?.toLowerCase();
+  return n === "bpchar[]" || n === "_bpchar";
 }
 
 /** The char(n) or varchar (array) type of a VALUES column: its first typed cell's. */
@@ -2657,8 +2667,11 @@ function compileRangeFunction(
   };
 
   // unnest(char(n)[]) gives char(n) values: read with their padding into a bpchar slot (#309).
-  const bpcharElements =
-    fnName === "unnest" && fc.args?.length === 1 && arrayStringKind(fc.args[0], domainCtx) === "bpchar";
+  // unnest(varchar[]) gives varchar values, which compare with char(n) as char(n).
+  const unnestElementKind =
+    fnName === "unnest" && fc.args?.length === 1 ? arrayStringKind(fc.args[0], domainCtx) : "other";
+  const bpcharElements = unnestElementKind === "bpchar";
+  const varcharElements = unnestElementKind === "varchar";
   const stream: ScopedStream = env.domain.stream.pipe(
     flatMapLinearStream(([corrKey, corrTuple]) => {
       const args = (fc.args ?? []).map((a) =>
@@ -2690,6 +2703,7 @@ function compileRangeFunction(
       name: outColName,
       index: 0,
       ...(bpcharElements ? { typeName: "bpchar" } : {}),
+      ...(varcharElements ? { typeName: "varchar" } : {}),
     },
   ];
   const outerSlotMap = new Map<string, number>();
@@ -3302,7 +3316,11 @@ function combineStreamsWithJoin(
     if (!t) {
       const lk = joinKeyStringKind(pair.leftExpr, leftCtx);
       const rk = joinKeyStringKind(pair.rightExpr, rightCtx);
-      t = { left: lk === "varchar" && rk === "bpchar", right: rk === "varchar" && lk === "bpchar" };
+      // char(n)[] keys (a column, a cast to char(n)[]) compare their elements without padding.
+      t = {
+        left: (lk === "varchar" && rk === "bpchar") || joinKeyArrayKind(pair.leftExpr, leftCtx) === "bpchar",
+        right: (rk === "varchar" && lk === "bpchar") || joinKeyArrayKind(pair.rightExpr, rightCtx) === "bpchar",
+      };
       keyTrims.set(pair, t);
     }
     return t[side];
@@ -3630,6 +3648,13 @@ function joinKeyStringKind(expr: Node, ctx: EvalContext): StringKind {
     return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
   }
   return stringKindOf(expr, ctx);
+}
+
+function joinKeyArrayKind(expr: Node, ctx: EvalContext): StringKind {
+  if (isDirectSlotAst(expr)) {
+    return isBpcharArrayTypeName(ctx.layout.slots[expr.__directSlotIdx]?.typeName) ? "bpchar" : "other";
+  }
+  return arrayStringKind(expr, ctx);
 }
 
 /** A join key read straight from a slot: a bpchar value is compared without its padding. */
