@@ -1621,6 +1621,9 @@ function compileSelectFrom(
 
 // A correlated join output keeps only a char(n) type: its values are padded
 // on output and must be compared without the padding by the summary.
+/** Types a correlated join's output slots keep: the string types char(n) comparisons need. */
+const CORRELATED_KEPT_TYPES = new Set(["bpchar", "varchar", "bpchar[]", "varchar[]", "_bpchar", "_varchar"]);
+
 function projectedSlotType(
   correlatedJoin: boolean,
   target: { name: string; expr: Node; fromStarSlotIndex?: number },
@@ -1629,7 +1632,7 @@ function projectedSlotType(
 ): { typeName?: string } {
   const typeName = inferProjectedColumnType(target, layout, sublinkSlotMap);
   if (typeName === undefined) return {};
-  if (correlatedJoin && !isBpcharTypeName(typeName)) return {};
+  if (correlatedJoin && !CORRELATED_KEPT_TYPES.has(typeName.toLowerCase())) return {};
   return { typeName };
 }
 
@@ -1677,7 +1680,13 @@ function inferProjectedColumnType(
   // A computed char(n) value (coalesce(ch, ch), CASE ... THEN ch) is a bpchar column, sent
   // padded and read without its padding.
   // min(ch), lag(ch) and scalar subqueries resolve through the projection's slot map.
-  if (stringKindOf(expr, { layout, params: [], sublinkSlotMap }) === "bpchar") return "bpchar";
+  // A computed varchar keeps its type too: next to char(n) it compares as char(n), so
+  // `ch = v` over `coalesce(vc, vc) AS v` ignores v's trailing spaces. Arrays alike.
+  const kindCtx = { layout, params: [], sublinkSlotMap };
+  const kind = stringKindOf(expr, kindCtx);
+  if (kind === "bpchar" || kind === "varchar") return kind;
+  const arrayKind = arrayStringKind(expr, kindCtx);
+  if (arrayKind === "bpchar" || arrayKind === "varchar") return `${arrayKind}[]`;
   return undefined;
 }
 

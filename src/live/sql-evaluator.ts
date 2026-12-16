@@ -1624,8 +1624,22 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     if (arrayStringKind(node, ctx) !== "bpchar") return evalSqlExpr(node, tuple, ctx);
     return (node.A_ArrayExpr.elements ?? []).map((e) => evalPaddedText(e, tuple, ctx));
   }
-  if (!node || stringKindOf(node, ctx) !== "bpchar") return evalSqlExpr(node, tuple, ctx);
-  if ("TypeCast" in node && node.TypeCast) {
+  if (
+    node &&
+    "A_Expr" in node &&
+    node.A_Expr?.kind === "AEXPR_OP" &&
+    extractQualifiedNameLast(node.A_Expr.name ?? []) === "||" &&
+    arrayStringKind(node, ctx) === "bpchar"
+  ) {
+    // chs || chs keeps the padding of the elements of both sides.
+    const l = evalPaddedText(node.A_Expr.lexpr, tuple, ctx);
+    const r = evalPaddedText(node.A_Expr.rexpr, tuple, ctx);
+    if (l === null || l === undefined || r === null || r === undefined) return evalSqlExpr(node, tuple, ctx);
+    return evalBinaryOperator("||", l, r);
+  }
+  const scalar = node !== undefined && stringKindOf(node, ctx) === "bpchar";
+  if (!node || (!scalar && arrayStringKind(node, ctx) !== "bpchar")) return evalSqlExpr(node, tuple, ctx);
+  if (scalar && "TypeCast" in node && node.TypeCast) {
     // A cast to char(n) is cut and padded to n; to bpchar it keeps the text as it is.
     const inner = evalPaddedText(node.TypeCast.arg, tuple, ctx);
     if (inner === null || inner === undefined) return null;
@@ -2079,6 +2093,47 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
     for (const e of node.A_ArrayExpr.elements ?? []) {
       const k = "A_ArrayExpr" in e && e.A_ArrayExpr ? arrayStringKind(e, ctx) : stringKindOf(e, ctx);
       if (k !== "unknown") return k;
+    }
+    return "other";
+  }
+  // COALESCE, GREATEST/LEAST and CASE (ELSE first) take their first typed branch's type, as
+  // for scalars; NULLIF its first argument's. coalesce(chs, chs) is a bpchar[].
+  const branches: Array<Node | undefined> | undefined =
+    "CoalesceExpr" in node && node.CoalesceExpr
+      ? node.CoalesceExpr.args
+      : "MinMaxExpr" in node && node.MinMaxExpr
+        ? node.MinMaxExpr.args
+        : "CaseExpr" in node && node.CaseExpr
+          ? [
+              node.CaseExpr.defresult,
+              ...(node.CaseExpr.args ?? []).map((w) =>
+                "CaseWhen" in w && w.CaseWhen ? w.CaseWhen.result : undefined
+              ),
+            ]
+          : undefined;
+  if (branches) {
+    for (const b of branches) {
+      if (!b || ("A_Const" in b && b.A_Const?.isnull)) continue;
+      const k = arrayStringKind(b, ctx);
+      if (k !== "unknown") return k;
+    }
+    return "other";
+  }
+  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
+    const k = arrayStringKind(node.A_Expr.lexpr, ctx);
+    return k === "unknown" ? "other" : k;
+  }
+  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_OP" && extractQualifiedNameLast(node.A_Expr.name ?? []) === "||") {
+    // Array concatenation takes the first typed side's type: chs || vcs is bpchar[], vcs || chs
+    // varchar[]. A scalar next to an array is an element of its type.
+    const l = node.A_Expr.lexpr;
+    const r = node.A_Expr.rexpr;
+    const lk = arrayStringKind(l, ctx);
+    const rk = arrayStringKind(r, ctx);
+    if ((lk === "other" || lk === "unknown") && (rk === "other" || rk === "unknown")) return "other";
+    for (const [side, k] of [[l, lk], [r, rk]] as const) {
+      const kind = k === "other" ? stringKindOf(side, ctx) : k;
+      if (kind !== "unknown") return kind;
     }
     return "other";
   }

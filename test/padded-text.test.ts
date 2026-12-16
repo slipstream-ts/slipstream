@@ -330,6 +330,48 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
       truth: "SELECT t.id::text AS id, format('%s', u.c) AS v FROM {t} CROSS JOIN LATERAL unnest(t.chs) AS u(c) WHERE u.c <> 'zz'",
       withValue: true,
     },
+    // Computed char(n)[] values keep their elements' padding; varchar[] first drops it.
+    {
+      label: "live query of coalesce(chs, chs)",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, coalesce(chs, chs) AS v FROM {t}") },
+      truth: "SELECT id::text AS id, array_to_string(coalesce(chs, chs), ',', '') AS v FROM {t}",
+      withValue: true,
+    },
+    {
+      label: "live query of chs || chs",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, chs || chs AS v FROM {t}") },
+      truth: "SELECT id::text AS id, array_to_string(chs || chs, ',', '') AS v FROM {t}",
+      withValue: true,
+    },
+    {
+      label: "live query of chs || vcs",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, chs || vcs AS v FROM {t}") },
+      truth: "SELECT id::text AS id, array_to_string(chs || vcs, ',', '') AS v FROM {t}",
+      withValue: true,
+    },
+    {
+      label: "live query of vcs || chs",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, vcs || chs AS v FROM {t}") },
+      truth: "SELECT id::text AS id, array_to_string(vcs || chs, ',', '') AS v FROM {t}",
+      withValue: true,
+    },
+    {
+      label: "live query of CASE chs",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, CASE WHEN id > 2 THEN chs ELSE NULL END AS v FROM {t}") },
+      truth: "SELECT id::text AS id, array_to_string(CASE WHEN id > 2 THEN chs ELSE NULL END, ',', '') AS v FROM {t}",
+      withValue: true,
+    },
+    // A computed varchar column of a derived table or CTE keeps its type: next to char(n) it
+    // compares as char(n).
+    query("SELECT id FROM (SELECT id, ch, coalesce(vc, vc) AS v FROM {t}) s WHERE ch = v"),
+    query("WITH s AS (SELECT id, ch, coalesce(vc, vc) AS v FROM {t}) SELECT id FROM s WHERE ch = v"),
+    query("SELECT id FROM (SELECT id, ch, coalesce(vc, vc) AS v FROM {t}) s WHERE v = ch"),
+    query("SELECT id FROM (SELECT id, ch, coalesce(t, t) AS v FROM {t}) s WHERE ch = v"),
     // A row constructor keeps the padding of its char(n) fields; comparing rows ignores it.
     // (/v1/query sends a row as a list of its fields, on main too, so the truth joins them.)
     {
