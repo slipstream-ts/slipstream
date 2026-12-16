@@ -1040,6 +1040,8 @@ function paddedArray(
     // A cast to char(n)[] cuts and pads each element to n; to bpchar[] it keeps them as they are.
     let inner: unknown = paddedArray(node.expr, row, params, colMap, subqueryValues, precompiled);
     if (inner === undefined) inner = evalExpr(node.expr, row, params, colMap, subqueryValues, precompiled);
+    // A text input ('{"a  "}'::bpchar[], $1::bpchar[]) is parsed with its elements' spaces.
+    if (typeof inner === "string" && inner.trim().startsWith("{")) inner = parsePgArrayLiteral(inner);
     if (!Array.isArray(inner)) return undefined;
     const n = node.charLength;
     const each = (e: unknown): unknown => {

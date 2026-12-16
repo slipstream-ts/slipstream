@@ -1003,17 +1003,23 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
     if (isEmptyArrayConstructor(node)) return UNKNOWN;
     let t: SqlType = "unknown";
     let collation: PgCollationInfo | undefined;
+    // ARRAY[...] of strings takes its first typed element's string type: ARRAY[ch, 'x'] is a
+    // char(n)[], ARRAY[vc, ch] a varchar[], ARRAY['a'] a text[].
+    let stringFlags: { bpchar?: true; varchar?: true } | undefined;
     for (const el of node.elements) {
       // ARRAY[ARRAY[r]] is a two-dimensional real[]: nested arrays pass their element type up.
       const i = isArrayNode(el, colMap) ? arrayElementInfo(el, colMap) : nodeInfo(el, colMap);
       t = unionType(t, i.type);
       collation ??= i.collation;
+      if (stringFlags === undefined && i.type !== "unknown") {
+        stringFlags = i.bpchar ? { bpchar: true } : i.varchar ? { varchar: true } : {};
+      }
     }
     // Postgres resolves ARRAY['a'] and ARRAY[NULL] to text[] (select_common_type).
     const type = comparisonDomain(t);
     const enumType =
       type === "enum" ? node.elements.map((el) => nodeInfo(el, colMap)).find((i) => i.enumType)?.enumType : undefined;
-    return { type, collation, ...(enumType ? { enumType } : {}) };
+    return { type, collation, ...(enumType ? { enumType } : {}), ...(type === "text" ? stringFlags : {}) };
   }
   if (node.kind === "const" && node.isArray) {
     return node.enumType ? { type: node.type, enumType: node.enumType } : { type: node.type };

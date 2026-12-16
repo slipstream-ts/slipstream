@@ -567,6 +567,17 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT min(id) AS id, (array_agg(ch) = ARRAY[ch])::text AS v FROM {t} WHERE ch IS NOT NULL GROUP BY ch"),
     valueQuery("SELECT min(id) AS id, (vc = ANY(array_agg(ch)))::text AS v FROM {t} WHERE vc IS NOT NULL GROUP BY vc, ch"),
     valueQuery("SELECT min(id) AS id, (ch = ANY(array_agg(vc)))::text AS v FROM {t} WHERE vc IS NOT NULL GROUP BY vc, ch"),
+    // A text array cast to bpchar[] keeps its elements' spaces; to char(n)[] it pads them.
+    shape(`'{"a  "}'::bpchar[]::text = '{"a  "}'`),
+    shape(`'{"a  "}'::char(4)[]::text = '{"a   "}'`),
+    // ARRAY[vc] is a varchar[] and ARRAY[ch] a char(n)[]: next to the other they compare as char(n).
+    shape("ch = ANY(ARRAY[vc])"),
+    shape("vc = ANY(ARRAY[ch])"),
+    shape("ch <> ALL(ARRAY[vc])"),
+    shape("vc = ANY(ARRAY[ch, 'zz'])"),
+    shape("ch = ANY(ARRAY[NULL, vc])"),
+    rowsWhere("ch = ANY(ARRAY[vc])"),
+    rowsWhere("vc = ANY(ARRAY[ch])"),
     // ARRAY(SELECT vc ...) is a varchar[]: its elements compare with char(n) as char(n).
     rowsWhere("ch = ANY(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),
     rowsWhere("ch <> ALL(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),
