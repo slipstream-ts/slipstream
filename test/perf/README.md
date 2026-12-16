@@ -84,7 +84,10 @@ times the baseline instead of two.
 
 A cost that is known to be too high is wrapped in `knownGap("reason")`, as in the
 security suite: it runs on every build, is reported as `todo`, and `PERF_STRICT=1` makes
-it fail. Today these are the four stall checks: a burst of writes (in `shapes.perf.ts`
+it fail. One measure inside a case can be marked on its own with the `gap` option of
+`gate` and `limit` (the case is then reported as `todo` only while that measure is over
+its limit); the CPU costs of subquery shapes since the single-engine rewrite are marked
+that way (#164). Today these are the four stall checks: a burst of writes (in `shapes.perf.ts`
 and `sustained.perf.ts`), a 20,000-row first sync and live-query upkeep each hold the
 event loop long enough that other requests wait several hundred milliseconds (#79; for
 the first sync also #85). A fifth is the

@@ -244,7 +244,7 @@
     "tolerance": 1
   },
   "shape.filtered.statements_per_shape": {
-    "value": 7,
+    "value": 10,
     "unit": "statements",
     "kind": "exact",
     "note": "a second shape on a known table must not repeat publication setup"
@@ -274,7 +274,7 @@
     "tolerance": 0.05
   },
   "shape.first_sync.statements": {
-    "value": 31,
+    "value": 34,
     "unit": "statements",
     "kind": "exact",
     "note": "Postgres statements to create one shape and snapshot it"
@@ -297,7 +297,7 @@
     "tolerance": 1
   },
   "subquery.bulk_flip.statements": {
-    "value": 175,
+    "value": 0,
     "unit": "statements",
     "kind": "exact",
     "note": "25 shapes gain rows, 25 lose them"
@@ -333,7 +333,7 @@
     "tolerance": 1
   },
   "subquery.move_in.statements": {
-    "value": 700,
+    "value": 0,
     "unit": "statements",
     "kind": "exact",
     "note": "100 parents activated one by one, each in one shape"

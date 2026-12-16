@@ -64,6 +64,16 @@ export function knownGap(reason: string): { todo?: string } {
   return process.env.PERF_STRICT === "1" ? {} : { todo: reason };
 }
 
+/**
+ * Fails the test when `ok` is false. With `gap`, a measure that is known to be too high and
+ * has an issue, the test is reported as `todo` with that reason instead (a failure again
+ * under PERF_STRICT=1). The checks after it in the same test do not run either way.
+ */
+function check(t: TestContext, ok: boolean, message: string, gap: string | undefined): void {
+  if (!ok && gap && process.env.PERF_STRICT !== "1") t.todo(gap);
+  assert.ok(ok, message);
+}
+
 const measured = new Map<string, Baseline>();
 const rows: string[] = [];
 let machineFactor = 1;
@@ -125,6 +135,8 @@ export interface GateOptions {
   note?: string;
   /** The value is a time: convert it to reference-machine time before comparing. */
   machine?: boolean;
+  /** This measure is known to be over its limit: the issue that tracks it. See `check`. */
+  gap?: string;
 }
 
 /** Compares a measurement with its stored baseline; fails the test when it got worse. */
@@ -150,11 +162,13 @@ export function gate(t: TestContext, name: string, raw: number, opts: GateOption
   if (verdict === "better") {
     t.diagnostic(`${name} improved from ${baseline.value} to ${value}; lock it in with \`npm run perf:update\``);
   }
-  assert.ok(
+  check(
+    t,
     value <= max!,
     opts.kind === "exact"
       ? `${name} went from ${baseline.value} to ${value} ${opts.unit}. If that is intended, run \`npm run perf:update\` and commit the new baseline.`
-      : `${name} is ${value} ${opts.unit}, more than ${Math.round((opts.tolerance ?? 0.5) * 100)}% over its baseline of ${baseline.value}. If that is intended, run \`npm run perf:update\` and commit the new baseline.`
+      : `${name} is ${value} ${opts.unit}, more than ${Math.round((opts.tolerance ?? 0.5) * 100)}% over its baseline of ${baseline.value}. If that is intended, run \`npm run perf:update\` and commit the new baseline.`,
+    opts.gap
   );
 }
 
@@ -170,14 +184,14 @@ export function limit(
    * `atCurrentSpeed`). For CPU times and for how long a whole piece of work takes; not
    * for the longest wait of a single request, which is what a stall limit is about.
    */
-  opts: { machine?: boolean; recheck?: boolean } = {}
+  opts: { machine?: boolean; recheck?: boolean; gap?: string } = {}
 ): void {
   if (opts.machine) assert.ok(calibrationMs !== undefined, "call calibrate() before limiting a time");
   let value = roundTo3(opts.machine ? raw * machineFactor : raw);
   if (opts.machine && opts.recheck) value = atCurrentSpeed(t, name, raw, value, max);
   rows.push(`| \`${name}\` | ${value} ${unit} | | ${max} | ${value <= max ? "ok" : "worse"} |`);
   t.diagnostic(`${name} = ${value} ${unit} (limit ${max})`);
-  assert.ok(value <= max, `${name} is ${value} ${unit}, over the limit of ${max}`);
+  check(t, value <= max, `${name} is ${value} ${unit}, over the limit of ${max}`, opts.gap);
 }
 
 /** Whether a time would be over a `limit(..., { machine: true })` of `max`, before any re-check. */

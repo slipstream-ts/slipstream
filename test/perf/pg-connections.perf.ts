@@ -16,8 +16,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import { openAdmin, sleep } from "../security/harness.ts";
-import { calibrate, flush, limit } from "./baseline.ts";
-import { PerfTarget, tableName } from "./harness.ts";
+import { calibrate, flush, knownGap, limit } from "./baseline.ts";
+import { BURST_GAP, PerfTarget, tableName, TOO_MANY_AT_ONCE } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -30,6 +30,7 @@ describe("connections to Postgres under a flood of new work", { skip: !pgAvailab
   const table = tableName("conns");
   /** Most connections seen open during any flood. */
   let highest = 0;
+  let shapesRefusedForGood: number | undefined;
 
   function peak(): number {
     const seen = target.proxy.takePeakOpen();
@@ -40,17 +41,29 @@ describe("connections to Postgres under a flood of new work", { skip: !pgAvailab
   /**
    * Sends one request per client at once. A client told to come back (503 with
    * Retry-After) waits that long and asks again. Returns the answers that were neither.
+   *
+   * A 400 that names the limit on snapshots in flight is counted on its own
+   * (`refusedForGood`) and asked again after a second, so that the measures after it are
+   * of the same work: a real client stops on a 400 (#163).
    */
-  async function flood(pathFor: (i: number) => [string, Record<string, string>]): Promise<{ unexpected: string[]; turnedAway: number; ms: number }> {
+  async function flood(pathFor: (i: number) => [string, Record<string, string>]): Promise<{ unexpected: string[]; turnedAway: number; refusedForGood: number; ms: number }> {
     const unexpected: string[] = [];
     let turnedAway = 0;
+    let refusedForGood = 0;
     const started = performance.now();
     await Promise.all(
       Array.from({ length: CLIENTS }, async (_, i) => {
         const [path, params] = pathFor(i);
+        let refused = false;
         for (const deadline = Date.now() + 60_000; ; ) {
           const res = await target.get(path, params, 60_000);
           if (res.status === 200) return;
+          if (res.status === 400 && TOO_MANY_AT_ONCE.test(res.body) && Date.now() < deadline) {
+            if (!refused) refusedForGood++;
+            refused = true;
+            await sleep(1_000);
+            continue;
+          }
           const wait = Number(res.headers["retry-after"]);
           if (res.status !== 503 || !Number.isFinite(wait) || Date.now() > deadline) {
             unexpected.push(`${res.status} ${res.body.slice(0, 160)}`);
@@ -61,7 +74,7 @@ describe("connections to Postgres under a flood of new work", { skip: !pgAvailab
         }
       })
     );
-    return { unexpected, turnedAway, ms: performance.now() - started };
+    return { unexpected, turnedAway, refusedForGood, ms: performance.now() - started };
   }
 
   before(async () => {
@@ -90,6 +103,11 @@ describe("connections to Postgres under a flood of new work", { skip: !pgAvailab
     assert.deepEqual(result.unexpected.slice(0, 3), [], `${result.unexpected.length} of ${CLIENTS} clients got neither their data nor a time to retry`);
     limit(t, "pg_connections.new_shapes.peak_open", peak(), MOST, "connections");
     limit(t, "pg_connections.new_shapes.ms_until_all_served", result.ms, 30_000, "ms", { machine: true });
+    shapesRefusedForGood = result.refusedForGood;
+  });
+
+  it(`none of those ${CLIENTS} clients is answered with an error it will not retry`, knownGap(BURST_GAP), () => {
+    assert.equal(shapesRefusedForGood, 0, `${shapesRefusedForGood} of ${CLIENTS} clients got a 400 for a valid new shape`);
   });
 
   it(`${CLIENTS} new live queries at once are built on a handful of connections`, async (t) => {

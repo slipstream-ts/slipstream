@@ -1,13 +1,16 @@
 /**
- * Row tags, read the way the TanStack client reads them.
+ * Subquery filters, read the way the TanStack client reads them.
  *
- * A shape whose filter has a subquery does not send a delete for every row that leaves
- * when a row of the other table changes. It sends one `move-out` event with a pattern,
- * and the client works out which rows go from the `tags` each row came with. So the
- * client's rows are only right if the server writes tags the way the client reads
- * them. The client that reads them today is `@tanstack/electric-db-collection`
- * (1.0.0-rc.1.8, on `@electric-sql/client` 1.5.28), and it follows the format of the
- * current upstream server:
+ * The client that people use is `@tanstack/electric-db-collection` (1.0.0-rc.1.8, on
+ * `@electric-sql/client` 1.5.28). A server may tell it that rows left a shape in two ways:
+ *
+ * - a `delete` per row (what this server does since the single-engine rewrite: a shape
+ *   with a subquery sends plain inserts, updates and deletes, and no tags at all);
+ * - one `move-out` event with a pattern, from which the client works out which rows go
+ *   by the `tags` each row came with (what the upstream server does, and what this
+ *   server did before, in a format the client could not read: #156).
+ *
+ * If tags are sent they must be in the upstream format:
  *
  * - a tag has one slot per condition of the filter, joined with `/`; an empty slot
  *   means the condition is not part of that OR branch;
@@ -18,23 +21,20 @@
  *   active (without `active_conditions`: when its last tag is removed).
  *
  * `TagClient` below applies exactly those rules (`tag-rules.ts`, a port of `tag-index.ts`
- * and of the tag handling in `electric.ts` of that package) and nothing this
+ * and of the tag handling in `electric.ts` of that package) and nothing
  * server-specific. For eight filters it follows a shape through seven steps and must hold
- * the rows Postgres returns after each. The other suites follow the same filters with
- * `ShapeMirror`, which also reads tags the way this server wrote them before it took the
- * upstream format, and pass; this file is about the clients people really use. The same steps were run with the real packages; the
- * results are in the issue.
+ * the rows Postgres returns after each. The two checks of the format pass when no tag is
+ * sent, and say so.
  */
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
-import { TargetServer, knownGap, messagesOf, openAdmin, qs, request, rowsOf, sleep, uniqueTag, type ShapeMessage } from "./harness.ts";
+import { TargetServer, messagesOf, openAdmin, qs, request, rowsOf, sleep, uniqueTag, type ShapeMessage } from "./harness.ts";
 import { TanStackTags, type Pattern } from "./tag-rules.ts";
 
 const pgAvailable = await probeLivePostgres();
-const GAP = "row tags are not in the format the TanStack client and the current upstream server use (#156)";
 
 /** A client that keeps its rows by the TanStack rules for tags and move events. */
 class TagClient {
@@ -111,15 +111,15 @@ describe("row tags as the TanStack client reads them", { skip: !pgAvailable }, (
   const inParents = `parent_id IN (SELECT id FROM "${p}" WHERE active)`;
   const inOrgs = `owner_id IN (SELECT id FROM "${o}" WHERE plan = 'pro')`;
   /** Whether, on main, a client by the TanStack rules holds the right rows, and whether the tags pass the two checks of their format. */
-  const FILTERS: Array<{ label: string; where: string; rows: boolean; separator: boolean; slots: boolean }> = [
-    { label: "one subquery", where: inParents, rows: true, separator: true, slots: true },
-    { label: "two subqueries joined by AND", where: `${inParents} AND ${inOrgs}`, rows: false, separator: false, slots: true },
-    { label: "two subqueries joined by OR", where: `${inParents} OR ${inOrgs}`, rows: false, separator: false, slots: false },
-    { label: "a subquery AND a plain condition", where: `${inParents} AND n > 10`, rows: true, separator: true, slots: true },
-    { label: "a subquery OR a plain condition", where: `${inParents} OR n > 40`, rows: false, separator: true, slots: false },
-    { label: "NOT IN a subquery", where: `parent_id NOT IN (SELECT id FROM "${p}" WHERE active)`, rows: true, separator: true, slots: true },
-    { label: "IN one subquery AND NOT IN another", where: `${inParents} AND owner_id NOT IN (SELECT id FROM "${o}" WHERE plan = 'pro')`, rows: true, separator: true, slots: true },
-    { label: "two subqueries OR a plain condition", where: `${inParents} OR ${inOrgs} OR n > 44`, rows: false, separator: false, slots: false },
+  const FILTERS: Array<{ label: string; where: string }> = [
+    { label: "one subquery", where: inParents },
+    { label: "two subqueries joined by AND", where: `${inParents} AND ${inOrgs}` },
+    { label: "two subqueries joined by OR", where: `${inParents} OR ${inOrgs}` },
+    { label: "a subquery AND a plain condition", where: `${inParents} AND n > 10` },
+    { label: "a subquery OR a plain condition", where: `${inParents} OR n > 40` },
+    { label: "NOT IN a subquery", where: `parent_id NOT IN (SELECT id FROM "${p}" WHERE active)` },
+    { label: "IN one subquery AND NOT IN another", where: `${inParents} AND owner_id NOT IN (SELECT id FROM "${o}" WHERE plan = 'pro')` },
+    { label: "two subqueries OR a plain condition", where: `${inParents} OR ${inOrgs} OR n > 44` },
   ];
   const STEPS: Array<{ label: string; sql: string }> = [
     { label: "a parent stops matching", sql: `UPDATE "${p}" SET active = false WHERE id = 1` },
@@ -200,23 +200,23 @@ describe("row tags as the TanStack client reads them", { skip: !pgAvailable }, (
   });
 
   for (const filter of FILTERS) {
-    it(`${filter.label}: the client holds the rows Postgres returns at first sync and after each of ${STEPS.length} changes`, filter.rows ? {} : knownGap(GAP), () => {
+    it(`${filter.label}: the client holds the rows Postgres returns at first sync and after each of ${STEPS.length} changes`, () => {
       assert.equal(setupError, undefined);
       assert.deepEqual(wrong.get(filter.label), []);
       assert.equal(clients.get(filter.label)!.refetches, 0, "the client had to start over");
     });
 
-    it(`${filter.label}: the slots of a tag are joined with a slash`, filter.separator ? {} : knownGap(GAP), () => {
+    it(`${filter.label}: if tags are sent, their slots are joined with a slash`, (ctx) => {
       assert.equal(setupError, undefined);
       const seen = clients.get(filter.label)!.seen;
-      assert.ok(seen.length > 0, "no row message came with tags");
+      if (!seen.length) ctx.diagnostic("no tags were sent: rows leave by delete messages");
       assert.deepEqual([...new Set(seen.flatMap((s) => s.tags).filter((t) => t.includes("|")))].slice(0, 3), []);
     });
 
-    it(`${filter.label}: every tag has one slot for each entry of active_conditions`, filter.slots ? {} : knownGap(GAP), () => {
+    it(`${filter.label}: if tags are sent, every tag has one slot for each entry of active_conditions`, (ctx) => {
       assert.equal(setupError, undefined);
       const seen = clients.get(filter.label)!.seen;
-      assert.ok(seen.length > 0, "no row message came with tags");
+      if (!seen.length) ctx.diagnostic("no tags were sent: rows leave by delete messages");
       const odd = seen.filter((s) => s.tags.some((t) => s.active !== undefined && t.split("/").length !== s.active.length));
       assert.deepEqual(odd.slice(0, 3), []);
     });

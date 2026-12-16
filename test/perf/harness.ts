@@ -212,6 +212,10 @@ export type ShapeCursor = LogCursor;
 const SHAPE = "/v1/shape";
 
 /** Reads a shape (or, with `route`, a live query) from the start until the server says it is up to date. */
+/** The body of the 400 a new shape gets while 64 other snapshots are in flight (#163). */
+export const TOO_MANY_AT_ONCE = /Too many concurrent .*snapshots in flight/;
+export const BURST_GAP = "more than 64 new shapes at once are answered with 400, which clients do not retry (#163)";
+
 export async function syncShape(target: PerfTarget, params: Record<string, string>, route = SHAPE): Promise<LogCursor> {
   const cursor: LogCursor = { handle: "", offset: "-1", live: "", rows: 0, bytes: 0 };
   for (let i = 0; i < 10_000; i++) {

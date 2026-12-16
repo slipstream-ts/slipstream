@@ -106,6 +106,8 @@ export interface Def {
   route?: "/v1/query";
   /** What Postgres says the client should hold. */
   truth: (n: Names) => string;
+  /** Why the server is known to answer this one wrongly, for the cases that compare rows. */
+  gap?: string;
 }
 
 export interface Followed {
@@ -120,6 +122,9 @@ export interface Followed {
   repeatedAt: string[];
   refetches: number;
   refetchesAcrossRestart: number;
+  /** Wrong in step after step, also for a client that starts from nothing: no longer waited for. */
+  gaveUp: boolean;
+  wrongInARow?: number;
 }
 
 /** A client that starts from nothing is compared every so many steps. */
@@ -129,6 +134,8 @@ export const BURST_EVERY = 6;
 export const BURST = 6;
 /** How long a following client may take to show a step. */
 export const PATIENCE_MS = 8_000;
+/** Steps in a row a definition may be wrong, also from nothing, before the walk stops waiting for it. */
+export const GIVE_UP_AFTER = 3;
 
 export class Walks {
   readonly walks = new Map<number, Followed[]>();
@@ -205,16 +212,21 @@ export class Walks {
     await admin.query(`INSERT INTO "${n.p}" SELECT g, CASE WHEN g % 5 = 0 THEN NULL ELSE 1 + g % 5 END, g % 3 <> 0, g % 3 FROM generate_series(1, 10) g`);
     await admin.query(`INSERT INTO "${n.c}" SELECT g, CASE WHEN g % 9 = 0 THEN NULL ELSE 1 + g % 14 END, 1 + g % 12, (g * 37) % 101, 'l' || (g % 5) FROM generate_series(1, 60) g`);
 
-    const followed: Followed[] = this.defs.map((def) => ({ def, mirror: this.mirrorOf(def, n), wrong: [], wrongFromNothing: [], repeatedInserts: 0, repeatedAt: [], refetches: 0, refetchesAcrossRestart: 0 }));
+    const followed: Followed[] = this.defs.map((def) => ({ def, mirror: this.mirrorOf(def, n), wrong: [], wrongFromNothing: [], repeatedInserts: 0, repeatedAt: [], refetches: 0, refetchesAcrossRestart: 0, gaveUp: false }));
     this.walks.set(seed, followed);
     const retire = (f: Followed): void => {
       f.repeatedInserts += f.mirror.repeatedInserts.length;
       f.refetches += f.mirror.refetches;
     };
 
-    /** Waits until every following client holds what Postgres holds; the ones that never do are noted and replaced. */
+    /**
+     * Waits until every following client holds what Postgres holds; the ones that never do are
+     * noted and replaced. A definition that is wrong GIVE_UP_AFTER times, each time also for a
+     * client that starts from nothing, is not waited for again: the walk would otherwise spend
+     * PATIENCE_MS on it in every step.
+     */
     const compare = async (where: string, statements: string[]): Promise<void> => {
-      let pending = followed;
+      let pending = followed.filter((f) => !f.gaveUp);
       const last = new Map<Followed, string>();
       const repeatedBefore = new Map(followed.map((f) => [f, f.mirror.repeatedInserts.length]));
       for (const deadline = Date.now() + PATIENCE_MS; ; await sleep(40)) {
@@ -233,6 +245,11 @@ export class Walks {
         if (f.wrong.length < 5) f.wrong.push(`${where}: ${last.get(f)} (a client starting from nothing at that moment: ${fromNothing ?? "right"}). Written in that step: ${statements.join(" ")}`);
         retire(f);
         f.mirror = fresh;
+        f.wrongInARow = fromNothing ? (f.wrongInARow ?? 0) + 1 : 0;
+        if (f.wrongInARow >= GIVE_UP_AFTER) {
+          f.gaveUp = true;
+          if (f.wrong.length < 6) f.wrong.push(`wrong in ${GIVE_UP_AFTER} steps in a row, also for a client that starts from nothing: not followed after ${where}`);
+        }
       }
     };
 

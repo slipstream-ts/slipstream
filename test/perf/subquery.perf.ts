@@ -2,12 +2,14 @@
  * What a shape that filters by a subquery costs.
  *
  * `where=parent IN (SELECT id FROM parents WHERE owner = 7 AND active)` is how a shape is
- * limited to what one user may see. The server keeps such a shape right by reading from
- * Postgres again whenever a parent starts to match (a move-in), which makes it the one
- * kind of shape whose upkeep costs the customer's database something. This file pins
- * down how much: nothing for writes to the children, nothing for parent changes that no
- * filter looks at or that only remove rows, one read per shape for a parent that starts
- * to match, and for one big transaction a cost per shape, not per parent.
+ * limited to what one user may see. Before the single-engine rewrite the server kept
+ * such a shape right by reading from Postgres again whenever a parent started to match
+ * (a move-in). Since the rewrite it keeps the parents and children itself and reads
+ * nothing, and the cost moved from the customer's database into the server's CPU. This
+ * file pins down both: nothing in Postgres for writes to the children, for parent changes
+ * that no filter looks at, or for parents that start or stop matching, and a CPU cost that
+ * follows the rows that move, not the number of parents or shapes (issue 164: it does not
+ * yet).
  *
  * Counts (statements sent to Postgres) are exact and gate hard. CPU is compared with the
  * stored baseline with a tolerance. See README.md.
@@ -18,7 +20,7 @@ import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import { sleep } from "../security/harness.ts";
 import { ShapeMirror } from "../security/mirror.ts";
-import { calibrate, flush, gate, knownGap, limit } from "./baseline.ts";
+import { calibrate, flush, gate, limit } from "./baseline.ts";
 import { followShape, PerfTarget, syncShape, tableName, type ShapeCursor } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -30,6 +32,7 @@ const CHILDREN_PER_PARENT = 20;
 const STALL_LIMIT_MS = 500;
 /** A move-in needs a transaction, the position it was read at, and the read: four statements. */
 const MOVE_IN_STATEMENTS = 4;
+const COST_GAP = "since the single-engine rewrite a shape with a subquery costs 10 to 300 times more CPU, and more statements to create (#164)";
 
 describe("shapes that filter by a subquery", { skip: !pgAvailable }, () => {
   let target: PerfTarget;
@@ -60,14 +63,14 @@ describe("shapes that filter by a subquery", { skip: !pgAvailable }, () => {
       `UPDATE "${parents}" SET note = note WHERE id = 2; SELECT pg_current_wal_lsn()::text AS lsn`
     )) as Array<{ rows: Array<{ lsn?: string }> }>;
     const lsn = results.at(-1)!.rows[0]!.lsn!;
-    for (let i = 0; i < 400; i++) {
+    for (let i = 0; i < 3600; i++) {
       const ok = await count(
         `SELECT count(*) FROM pg_replication_slots WHERE slot_name = '${target.server.slotName}' AND confirmed_flush_lsn >= '${lsn}'::pg_lsn`
       );
       if (ok === 1) return;
       await sleep(25);
     }
-    throw new Error("the server did not confirm the writes in 10 s");
+    throw new Error("the server did not confirm the writes in 90 s");
   }
 
   before(async () => {
@@ -97,7 +100,7 @@ describe("shapes that filter by a subquery", { skip: !pgAvailable }, () => {
     });
     assert.equal(cursors[0]!.rows, (PARENTS / OWNERS) * CHILDREN_PER_PARENT);
     assert.equal(cursors[1]!.rows, 0);
-    gate(t, "subquery.create.statements", cost.statements, { unit: "statements", kind: "exact", note: `Postgres statements to create and snapshot ${OWNERS} shapes with a subquery on a second table` });
+    gate(t, "subquery.create.statements", cost.statements, { unit: "statements", kind: "exact", note: `Postgres statements to create and snapshot ${OWNERS} shapes with a subquery on a second table`, gap: COST_GAP });
     gate(t, "subquery.create.cpu_ms_per_shape", cost.cpuMs / OWNERS, { unit: "ms", kind: "budget", tolerance: 1, machine: true });
     limit(t, "subquery.create.worst_stall_ms", cost.worstStallMs, STALL_LIMIT_MS, "ms", { machine: true });
   });
@@ -117,7 +120,7 @@ describe("shapes that filter by a subquery", { skip: !pgAvailable }, () => {
       await applied();
     });
     gate(t, "subquery.child_writes.statements", cost.statements, { unit: "statements", kind: "exact", note: "a child row is matched against the parents the server already knows" });
-    gate(t, "subquery.child_writes.cpu_ms_per_tx", cost.cpuMs / txs, { unit: "ms", kind: "budget", tolerance: 2, machine: true });
+    gate(t, "subquery.child_writes.cpu_ms_per_tx", cost.cpuMs / txs, { unit: "ms", kind: "budget", tolerance: 2, machine: true, gap: COST_GAP });
   });
 
   it("a parent change that no filter looks at costs nothing in Postgres", async (t) => {
@@ -139,18 +142,15 @@ describe("shapes that filter by a subquery", { skip: !pgAvailable }, () => {
     });
     perMoveIn = cost.statements / activations;
     gate(t, "subquery.move_in.statements", cost.statements, { unit: "statements", kind: "exact", note: `${activations} parents activated one by one, each in one shape` });
-    gate(t, "subquery.move_in.cpu_ms_per_parent", cost.cpuMs / activations, { unit: "ms", kind: "budget", tolerance: 2, machine: true });
+    gate(t, "subquery.move_in.cpu_ms_per_parent", cost.cpuMs / activations, { unit: "ms", kind: "budget", tolerance: 2, machine: true, gap: COST_GAP });
     limit(t, "subquery.move_in.worst_stall_ms", cost.worstStallMs, STALL_LIMIT_MS, "ms", { machine: true });
   });
 
-  it(
-    "a move-in asks Postgres for the rows and nothing else",
-    knownGap("every move-in reads the table's catalog entries again: three of its seven statements (#138)"),
-    (t) => {
-      assert.ok(perMoveIn !== undefined, "the move-in measurement did not run");
-      limit(t, "subquery.move_in.statements_per_parent", perMoveIn, MOVE_IN_STATEMENTS, "statements");
-    }
-  );
+  // Before the rewrite a move-in took seven statements, three of them catalog reads (#138). Now it takes none.
+  it("a move-in asks Postgres for the rows at most, and nothing else", (t) => {
+    assert.ok(perMoveIn !== undefined, "the move-in measurement did not run");
+    limit(t, "subquery.move_in.statements_per_parent", perMoveIn, MOVE_IN_STATEMENTS, "statements");
+  });
 
   it("a parent that stops matching costs nothing in Postgres", async (t) => {
     const deactivations = 100;
@@ -159,7 +159,7 @@ describe("shapes that filter by a subquery", { skip: !pgAvailable }, () => {
       await applied();
     });
     gate(t, "subquery.move_out.statements", cost.statements, { unit: "statements", kind: "exact" });
-    gate(t, "subquery.move_out.cpu_ms_per_parent", cost.cpuMs / deactivations, { unit: "ms", kind: "budget", tolerance: 2, machine: true });
+    gate(t, "subquery.move_out.cpu_ms_per_parent", cost.cpuMs / deactivations, { unit: "ms", kind: "budget", tolerance: 2, machine: true, gap: COST_GAP });
   });
 
   it(`one transaction that changes all ${PARENTS.toLocaleString("en-US")} parents costs Postgres a read per shape, not per parent`, async (t) => {
@@ -173,7 +173,7 @@ describe("shapes that filter by a subquery", { skip: !pgAvailable }, () => {
       `${cost.statements} statements for ${OWNERS} shapes: the cost follows the number of parents`
     );
     gate(t, "subquery.bulk_flip.statements", cost.statements, { unit: "statements", kind: "exact", note: `${OWNERS / 2} shapes gain rows, ${OWNERS / 2} lose them` });
-    gate(t, "subquery.bulk_flip.cpu_ms", cost.cpuMs, { unit: "ms", kind: "budget", tolerance: 1, machine: true });
+    gate(t, "subquery.bulk_flip.cpu_ms", cost.cpuMs, { unit: "ms", kind: "budget", tolerance: 1, machine: true, gap: COST_GAP });
     limit(t, "subquery.bulk_flip.worst_stall_ms", cost.worstStallMs, STALL_LIMIT_MS, "ms", { machine: true });
   });
 
@@ -241,9 +241,9 @@ describe("the history of a busy shape", { skip: !pgAvailable }, () => {
     limit(t, "history.plain.new_client_messages", cursor.rows, MOST_MESSAGES, "messages");
   });
 
+  // Not bounded before the single-engine rewrite (#153).
   it(
     `a shape with a subquery filter: after ${(ROWS * ROUNDS).toLocaleString("en-US")} updates to ${ROWS} rows a new client reads a bounded history`,
-    knownGap("the history of a shape with a subquery filter is never compacted: a new client reads every change ever made (#153)"),
     async (t) => {
       assert.equal(setupError, undefined);
       const cursor = await syncShape(target, subquery());

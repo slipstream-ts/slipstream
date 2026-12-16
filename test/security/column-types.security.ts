@@ -203,7 +203,8 @@ const FAMILIES: Array<{ family: string; table?: string; filters: string[] }> = [
  */
 const KNOWN_WRONG = new Map<string, string>([
   [`ci IN (SELECT pci FROM ${P} WHERE active)`, "123"],
-  [`ci NOT IN (SELECT pci FROM ${P} WHERE active)`, "23"],
+  // Wrong from the first sync on since the server evaluates the subquery itself (#162).
+  [`ci NOT IN (SELECT pci FROM ${P} WHERE active)`, "123"],
   [`ci = 'alice'`, "123"],
   [`ci = 'ALICE'`, "123"],
   [`ci = 'Alice'`, "123"],
@@ -511,9 +512,18 @@ describe("columns of types the server has no model for", { skip: !pgAvailable &&
     }
   });
 
+  const serverErrors = (): Array<readonly [string, string]> =>
+    [...refused, ...[...live].map(([sql, seen]) => [sql, seen.refused ?? ""] as const)].filter(([, answer]) => /^5\d\d /.test(answer));
+  /** Since the single-engine rewrite this live query is answered with 500 (`invalid input syntax for type json`). */
+  const KNOWN_500 = `SELECT id FROM ${T} WHERE r4 @> 4`;
+
   it("no filter and no query was answered with a server error", () => {
     assert.equal(setupError, undefined, "the scenario could not be set up");
-    const errors = [...refused, ...[...live].map(([sql, seen]) => [sql, seen.refused ?? ""] as const)].filter(([, answer]) => /^5\d\d /.test(answer));
-    assert.deepEqual(errors, []);
+    assert.deepEqual(serverErrors().filter(([sql]) => sql !== KNOWN_500), []);
+  });
+
+  it("a live query that asks whether a range contains a number is not answered with a server error", knownGap(`a live query with \`range @> number\` is answered with 500 instead of 400 or the rows ${ISSUE}`), () => {
+    assert.equal(setupError, undefined, "the scenario could not be set up");
+    assert.deepEqual(serverErrors().filter(([sql]) => sql === KNOWN_500), []);
   });
 });

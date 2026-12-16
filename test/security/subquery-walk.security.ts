@@ -39,7 +39,8 @@ const pgAvailable = await probeLivePostgres();
 
 const SEEDS = (process.env.SUBQUERY_WALK_SEEDS ?? "1,2,3").split(",").map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0);
 const STEPS = Math.max(20, Number(process.env.SUBQUERY_WALK_STEPS ?? 100) || 100);
-const TWICE_GAP = knownGap("a row whose primary key changes in the commit after it moved in is sent twice as an insert (#151)");
+const OWN_TABLE_GAP = "a subquery on the shape's own table reads its columns from the outer row: other rows than Postgres from the first sync on (#161)";
+
 
 /** A shape on the children with this filter (`{o}`, `{p}`, `{c}` stand for the tables). */
 function children(label: string, where: string, params: Record<string, string> = {}): Def {
@@ -69,7 +70,7 @@ const DEFS: Def[] = [
   children("a subquery that returns NULLs and repeats", `parent_id IN (SELECT org_id FROM {p} WHERE active)`),
   children("NOT IN a subquery that can return NULL", `parent_id NOT IN (SELECT org_id FROM {p} WHERE team = 2)`),
   children("a pair of columns", `(parent_id, owner_id) IN (SELECT id, org_id FROM {p})`),
-  children("a subquery on the shape's own table", `id IN (SELECT parent_id FROM {c} WHERE n > 60)`),
+  { ...children("a subquery on the shape's own table", `id IN (SELECT parent_id FROM {c} WHERE n > 60)`), gap: OWN_TABLE_GAP },
   children("a subquery with a parameter", `parent_id IN (SELECT id FROM {p} WHERE team = $1)`, { "params[1]": "1" }),
   {
     label: "a shape on the parents, filtered by their organisation",
@@ -115,15 +116,17 @@ describe("filters with subqueries keep to what Postgres returns through random t
         assert.equal(run?.reached.get(seed), STEPS, "the walk did not reach its end");
         return f;
       };
-      it(`seed ${seed}, ${def.label}: a client that follows holds what Postgres returns after each of ${STEPS} steps`, (ctx) => {
+      const rowsGap = def.gap ? knownGap(def.gap) : {};
+      it(`seed ${seed}, ${def.label}: a client that follows holds what Postgres returns after each of ${STEPS} steps`, rowsGap, (ctx) => {
         const f = mine();
         ctx.diagnostic(`${f.refetches} refetches, ${f.repeatedInserts} inserts for rows already held`);
         assert.deepEqual(f.wrong, []);
       });
-      it(`seed ${seed}, ${def.label}: a client that starts from nothing reads what Postgres returns at every checkpoint`, () => {
+      it(`seed ${seed}, ${def.label}: a client that starts from nothing reads what Postgres returns at every checkpoint`, rowsGap, () => {
         assert.deepEqual(mine().wrongFromNothing, []);
       });
-      it(`seed ${seed}, ${def.label}: a client that follows is never sent an insert for a row it already holds`, TWICE_GAP, () => {
+      // Sent twice before the single-engine rewrite when a key changed right after a move-in (#151).
+      it(`seed ${seed}, ${def.label}: a client that follows is never sent an insert for a row it already holds`, () => {
         assert.deepEqual(mine().repeatedAt, []);
       });
       it(`seed ${seed}, ${def.label}: the restart halfway does not make its client start over`, () => {
@@ -186,7 +189,7 @@ describe("a child's primary key changes in the commit after its parent starts to
     assert.equal(difference, undefined);
   });
 
-  it("each child is sent once", TWICE_GAP, () => {
+  it("each child is sent once", () => {
     assert.equal(setupError, undefined);
     assert.deepEqual(twice, []);
   });
