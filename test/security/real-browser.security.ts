@@ -44,14 +44,14 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { LiveQuery, Shape, ShapeStream } from "../../src/client/index.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { findChromium, type Browser, type Context, type Page, type Requested } from "./chromium.ts";
+import { browserSkip, findChromium, launchOrReason, type Browser, type Context, type Page, type Requested } from "./chromium.ts";
 import { knownGap, openAdmin, qs, REPO_ROOT, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { makeCertificates, opensslAvailable } from "./tls-certs.ts";
 
 const pgAvailable = await probeLivePostgres();
 
 const chromium = findChromium();
-const skip = !pgAvailable ? "no Postgres" : !chromium ? "needs Playwright with Chromium" : !opensslAvailable() ? "needs openssl" : false;
+const skip = !pgAvailable ? "no Postgres" : browserSkip(chromium) || (!opensslAvailable() ? "needs openssl" : false);
 
 const SECRET = "real-browser-secret";
 const WAIT_MS = 10_000;
@@ -163,12 +163,12 @@ describe("the packaged client in a real browser", { skip }, () => {
   }
 
   before(async () => {
-    try {
-      browser = await chromium!.launch();
-    } catch (err) {
-      unavailable = `Chromium did not start: ${String((err as Error).message).split("\n")[0]!.slice(0, 160)}`;
+    const started = await launchOrReason(chromium);
+    if (typeof started === "string") {
+      unavailable = started;
       return;
     }
+    browser = started;
     admin = await openAdmin();
     await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, v text)`);
     await admin.query(`INSERT INTO "${t}" SELECT g, 'v' || g FROM generate_series(1, 20) g`);

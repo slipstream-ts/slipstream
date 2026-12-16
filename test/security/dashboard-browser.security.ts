@@ -29,12 +29,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
-import { findChromium, type Browser, type Context, type Page } from "./chromium.ts";
+import { browserSkip, findChromium, launchOrReason, type Browser, type Context, type Page } from "./chromium.ts";
 import { openAdmin, qs, request, sleep, TargetServer, uniqueTag } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
 const chromium = findChromium();
-const skip = !pgAvailable ? "no Postgres" : !chromium ? "needs Playwright with Chromium" : false;
+const skip = !pgAvailable ? "no Postgres" : browserSkip(chromium);
 
 const SECRET = "dashboard-browser-secret-0123456789";
 
@@ -82,12 +82,12 @@ describe("the dashboard in a real browser, shown hostile names", { skip }, () =>
   }
 
   before(async () => {
-    try {
-      browser = await chromium!.launch();
-    } catch (err) {
-      unavailable = `Chromium did not start: ${String((err as Error).message).split("\n")[0]!.slice(0, 160)}`;
+    const started = await launchOrReason(chromium);
+    if (typeof started === "string") {
+      unavailable = started;
       return;
     }
+    browser = started;
     admin = await openAdmin();
     for (const name of names) {
       await admin.query(`CREATE TABLE ${quoted(name)} (id int PRIMARY KEY, v text, ${quoted(column)} text)`);

@@ -3,7 +3,9 @@
  *
  * Playwright is not a dependency of this repository. Where it is on the machine with its
  * Chromium (`require("playwright")` resolves), `findChromium()` returns it; where it is not,
- * the tests that need it are skipped and say so.
+ * the tests that need it are skipped and say so. With `SECURITY_REQUIRE_BROWSER=1` (the CI
+ * job that installs the browser sets it) a missing browser, or one that does not start, is
+ * a failure instead, so that job cannot pass by skipping.
  */
 
 import fs from "node:fs";
@@ -50,6 +52,25 @@ export interface Browser {
 export interface Chromium {
   launch(): Promise<Browser>;
   executablePath(): string;
+}
+
+/** Set where the browser must be there: a missing one fails the tests instead of skipping them. */
+export const REQUIRE_BROWSER = process.env.SECURITY_REQUIRE_BROWSER === "1";
+
+/** The reason to skip a browser suite, or false to run it. */
+export function browserSkip(chromium: Chromium | undefined): string | false {
+  return chromium || REQUIRE_BROWSER ? false : "needs Playwright with Chromium";
+}
+
+/** Starts the browser. Returns the reason when it cannot start and the tests may then be skipped. */
+export async function launchOrReason(chromium: Chromium | undefined): Promise<Browser | string> {
+  if (!chromium) throw new Error("SECURITY_REQUIRE_BROWSER is set, and Playwright with its Chromium is not on this machine");
+  try {
+    return await chromium.launch();
+  } catch (err) {
+    if (REQUIRE_BROWSER) throw err;
+    return `Chromium did not start: ${String((err as Error).message).split("\n")[0]!.slice(0, 160)}`;
+  }
 }
 
 /** Playwright's Chromium when both are on the machine. */

@@ -5,9 +5,9 @@ name: Extended tests & benchmarks
 # fork PRs are additionally excluded via job-level `if` guards below).
 # The fast suites (typecheck, npm test, bun test) live in ci.yml.
 #
-# - pull_request: quick fuzz + fault suites, the black-box security suite, the performance
-#   gate (stored baselines; blocks), and an A/B benchmark of the PR against its base
-#   (posted to the job summary; informational, never blocks).
+# - pull_request: quick fuzz + fault suites, the black-box security suite, the browser tests
+#   (headless Chromium), the performance gate (stored baselines; blocks), and an A/B benchmark
+#   of the PR against its base (posted to the job summary; informational, never blocks).
 # - nightly (schedule): 20x fuzz, 12-round fault injection, security suite with 20x fuzz,
 #   full benchmark, 30-minute soak.
 # - workflow_dispatch: run any of the above by hand, e.g. a 2-hour soak.
@@ -114,6 +114,55 @@ jobs:
       - name: Dependency audit
         if: always()
         run: npm audit --omit=dev --audit-level=high
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
+
+  browser:
+    name: Browser tests (headless Chromium)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: jog
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install
+
+      # Playwright is tooling for this job only: it is not in package.json and never ships.
+      # The browser download is kept in the Actions cache between runs.
+      - name: Restore the browser download
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-1.63.0-chromium-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Playwright and its Chromium
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium || npx playwright install chromium
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+
+      # The packaged client and the dashboard in a real browser. The Security job skips these
+      # two files (no browser there); here a missing browser is a failure, not a skip.
+      - name: Browser tests
+        env:
+          SECURITY_REQUIRE_BROWSER: "1"
+        run: |
+          node --test --test-concurrency=1 \
+            test/security/real-browser.security.ts test/security/dashboard-browser.security.ts
 
       - name: Stop Postgres
         if: always()
