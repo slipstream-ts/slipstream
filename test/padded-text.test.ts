@@ -265,7 +265,9 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     rowsWhere("ch = vc"),
     rowsWhere("ch = bp"),
     rowsWhere("bp = 'ab'"),
-    rowsWhere("ch BETWEEN 'a' AND 'ab'"),
+    // Ordering bounds that are equal once trimmed, so the result does not depend on the
+    // database collation (text ordering follows code points here, see issue 108).
+    rowsWhere("ch BETWEEN 'a  ' AND 'a'"),
     rowsWhere("CASE ch WHEN 'a ' THEN true ELSE false END"),
     rowsWhere("coalesce(ch, 'zz ') = 'zz'"),
     rowsWhere("ch LIKE 'a  '"),
