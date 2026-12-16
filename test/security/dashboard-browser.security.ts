@@ -116,7 +116,13 @@ describe("the dashboard in a real browser, shown hostile names", { skip }, () =>
     page.on("console", (message) => void (/content security policy|refused to/i.test(message.text()) && blocked.push(message.text().slice(0, 200))));
     page.on("pageerror", (err) => void pageErrors.push(String(err.message)));
     await page.goto(`${origin()}/dashboard?secret=${SECRET}`);
-    await page.waitForFunction(`document.body.innerText.toLowerCase().includes(${JSON.stringify(tag.toLowerCase())})`, undefined, { timeout: 15_000 });
+    // Asked from here in a loop: the page's content policy forbids evaluating a string, which is
+    // how a browser-side wait for an expression works.
+    const deadline = Date.now() + 15_000;
+    while (!(await page.evaluate((needle) => document.body.innerText.toLowerCase().includes(needle), tag.toLowerCase()))) {
+      assert.ok(Date.now() < deadline, "the dashboard did not show the tables of this test within 15 s");
+      await sleep(100);
+    }
     await page.evaluate(() => {
       // A violation the console does not print is still an event on the page.
       const w = window as unknown as { violations: string[] };
