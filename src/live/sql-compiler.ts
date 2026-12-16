@@ -2353,13 +2353,22 @@ function compileValuesStmt(
   // column holds its cells padded (read without the padding, sent with it); in a varchar or
   // text column a char(n) cell is converted and loses its padding.
   const colTypes = colNames.map((_, i) => valuesColumnStringType(rowsNodes, i, domainCtx));
-  const paddedCols = colTypes.map((t) => t === "bpchar" || t === "bpchar[]");
+  // ROW(ch) cells keep their char(n) fields' padding too; the slot is read without it.
+  const colShapes = colNames.map((_, i) => {
+    for (const row of rowsNodes) {
+      const shape = padShapeOf(row[i], domainCtx);
+      if (typeof shape === "object") return shape;
+    }
+    return undefined;
+  });
+  const paddedCols = colTypes.map((t, i) => t === "bpchar" || t === "bpchar[]" || colShapes[i] !== undefined);
 
   const slots: ColumnSlot[] = colNames.map((name, idx) => ({
     tableAlias: `__select_${idx}__`,
     name,
     index: idx,
     ...withTypeName(colTypes[idx]),
+    ...withPadShape(colShapes[idx]),
   }));
   for (let c = 0; c < corrKeys.length; c++) {
     slots.push({

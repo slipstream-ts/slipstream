@@ -663,6 +663,13 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // Windowed array_agg of rows compares their fields without padding and sends them padded.
     valueQuery("SELECT id, (array_agg(ROW(ch)) OVER (PARTITION BY id) = ARRAY[ROW(ch)])::text AS v FROM {t} WHERE ch IS NOT NULL"),
     valueQuery(`SELECT id, (to_json(array_agg(ROW(ch)) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    // ARRAY[ch, vc] is a char(n)[]: the varchar element loses its padding when compared.
+    valueQuery("SELECT id, ((ARRAY[ch, vc])[2]::text = ch::text)::text AS v FROM {t}"),
+    valueQuery("SELECT id, ((ARRAY[ch, vc])[2] = 'a'::text)::text AS v FROM {t}"),
+    valueOf("(ARRAY[ch, vc])[2]", true),
+    // A ROW(...) cell of VALUES keeps its fields' padding and compares without it.
+    valueQuery(`SELECT t.id, (to_json(s.v)::text LIKE '%"a  "%')::text AS v FROM {t} t CROSS JOIN LATERAL (VALUES (ROW(t.ch))) AS s(v)`),
+    valueQuery("SELECT t.id, (s.v = ROW('a'::char(1)))::text AS v FROM {t} t CROSS JOIN LATERAL (VALUES (ROW(t.ch))) AS s(v) WHERE t.ch IS NOT NULL"),
     // DISTINCT ON and ORDER BY an output row read its char(n) fields without padding.
     query("SELECT DISTINCT ON (v) 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2) ORDER BY v"),
     query("SELECT DISTINCT ON (v) 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2) ORDER BY 2"),

@@ -1278,7 +1278,9 @@ export function evalSqlExpr(
   }
 
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
-    return (node.A_ArrayExpr.elements ?? []).map((e) => evalSqlExpr(e, tuple, ctx));
+    const arr = (node.A_ArrayExpr.elements ?? []).map((e) => evalSqlExpr(e, tuple, ctx));
+    // ARRAY[ch, vc] is a char(n)[]: its varchar elements compare without their padding too.
+    return arrayStringKind(node, ctx) === "bpchar" ? trimBpcharValue(arr) : arr;
   }
 
   if ("A_Indirection" in node && node.A_Indirection) {
