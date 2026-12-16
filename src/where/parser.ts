@@ -913,11 +913,11 @@ export function parseWhereClause(whereSql: string): WhereAst {
 
 /**
  * Writes the schema in front of every table that a subquery names without one, so Postgres
- * reads the same table the server follows for later changes (#133). The server's rule (see
- * `sub.schema ?? def.schema` in the shape manager) is that a subquery's table without a schema
- * is in the schema of the enclosing query's table: `defaultSchema` for the outermost subqueries,
- * the schema of the enclosing subquery's table for nested ones. Postgres would look the name
- * up on the connection's search path instead. Everything else in the text is left as written.
+ * reads the same table the server follows for later changes (#133). The server resolves such
+ * a table in the shape's own schema (`defaultSchema`), at every nesting level: the live engine
+ * parses the shape with that default (src/live/pg-ast.ts) and the shape checks use it too.
+ * Postgres would look the name up on the connection's search path instead. Everything else
+ * in the text is left as written.
  */
 export function qualifySubqueryTables(whereSql: string, defaultSchema: string): string {
   let tokens: Token[];
@@ -927,7 +927,7 @@ export function qualifySubqueryTables(whereSql: string, defaultSchema: string): 
     // Already parsed once by the shape; text the lexer refuses never reaches Postgres anyway.
     return whereSql;
   }
-  const frames: Array<{ depth: number; schema?: string; fromDone: boolean }> = [];
+  const frames: Array<{ depth: number; fromDone: boolean }> = [];
   const edits: Array<{ at: number; text: string }> = [];
   let depth = 0;
   for (let i = 0; i < tokens.length; i++) {
@@ -966,12 +966,9 @@ export function qualifySubqueryTables(whereSql: string, defaultSchema: string): 
       dot?.type === "DOT" &&
       (qualifiedTable?.type === "IDENT" || qualifiedTable?.type === "QUOTED_IDENT")
     ) {
-      frame.schema = name.value;
       continue;
     }
-    const parent = frames.length > 1 ? frames[frames.length - 2]!.schema : undefined;
-    frame.schema = parent ?? defaultSchema;
-    edits.push({ at: name.position, text: `"${frame.schema.replace(/"/g, '""')}".` });
+    edits.push({ at: name.position, text: `"${defaultSchema.replace(/"/g, '""')}".` });
   }
   if (edits.length === 0) return whereSql;
   let out = whereSql;

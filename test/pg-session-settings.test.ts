@@ -7,7 +7,7 @@
  *   otherwise be cancelled on every retry.
  * - The search path is fixed to `pg_catalog, public`, and a table a `where` subquery names
  *   without a schema is qualified before the text is sent, with the schema the server
- *   follows it in (the enclosing table's), so Postgres reads the same table.
+ *   follows it in (the shape's), so Postgres reads the same table.
  *
  * The black-box version of these checks is test/security/session-settings.security.ts.
  */
@@ -19,6 +19,7 @@ import { after, before, describe, it } from "node:test";
 import { startElectricServer, type RunningElectricServer } from "../src/http/server.ts";
 import {
   PG_DISPLAY_SETTINGS,
+  PostgresSnapshotProvider,
   PostgresWireClient,
   parseServerVersionNum,
   pgSessionSettings,
@@ -161,6 +162,19 @@ describe("session settings: a role that carries timeouts and a search path", { s
     }
   });
 
+  it("pooled snapshot connections get the same settings, transaction_timeout included", async () => {
+    // The pool connects these itself, so the server version is asked for (#132 on Postgres 17).
+    const provider = new PostgresSnapshotProvider(roleUrl());
+    try {
+      const started = Date.now();
+      const { rows } = await provider.queryRows("public", table, "pg_sleep(0.1) IS NOT NULL");
+      assert.equal(rows.length, 3);
+      assert.ok(Date.now() - started >= 300);
+    } finally {
+      await provider.close();
+    }
+  });
+
   it("a replication connection gets the same settings", async () => {
     const client = PostgresWireClient.fromUrl(roleUrl(), true);
     await client.connect();
@@ -202,10 +216,10 @@ describe("session settings: subquery tables are qualified the way the server fol
     );
   });
 
-  it("gives a nested subquery the schema of its enclosing subquery's table", () => {
+  it("gives a nested subquery the shape's schema, as the live engine resolves it", () => {
     assert.equal(
       qualifySubqueryTables("a IN (SELECT id FROM other.p WHERE b IN (SELECT id FROM q)) AND c IN (SELECT id FROM r)", "app"),
-      'a IN (SELECT id FROM other.p WHERE b IN (SELECT id FROM "other".q)) AND c IN (SELECT id FROM "app".r)'
+      'a IN (SELECT id FROM other.p WHERE b IN (SELECT id FROM "app".q)) AND c IN (SELECT id FROM "app".r)'
     );
     assert.equal(
       qualifySubqueryTables("a IN (SELECT id FROM p WHERE b IN (SELECT id FROM q))", 'we"ird'),

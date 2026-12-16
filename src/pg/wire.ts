@@ -61,7 +61,7 @@ export const PG_DISPLAY_SETTINGS = [
   // `table=t` and live SQL mean `public`, and a type in a cast is looked up here
   // (src/where/typing.ts). Tables named in a `where` subquery are qualified before
   // the text is sent (`qualifySubqueryTables`), since the server follows them in
-  // the enclosing table's schema. Listing pg_catalog first also keeps a schema on
+  // the shape's schema. Listing pg_catalog first also keeps a schema on
   // the role's path from shadowing the built-in functions, operators and types that
   // the in-memory evaluator implements.
   "SET search_path = pg_catalog, public",
@@ -576,6 +576,8 @@ export class PostgresWireClient {
   private pendingConnectClient: pg.Client | null = null;
   private pendingConnectStream: PgTransportStream | null = null;
   public serverParameters: Record<string, string> = {};
+  /** Wraps a `pg.Pool` client, whose startup parameters were not recorded. */
+  private pooled = false;
   public backendProcessId = 0;
   public backendSecretKey = 0;
   public isTls = false;
@@ -594,6 +596,7 @@ export class PostgresWireClient {
     });
     wrapper.pgClient = poolClient;
     wrapper.ownedClient = false;
+    wrapper.pooled = true;
     return wrapper;
   }
 
@@ -892,6 +895,19 @@ export class PostgresWireClient {
   }
 
   async applyDisplaySettings(): Promise<void> {
+    if (this.pooled && this.serverVersionNum === undefined) {
+      // The pool connected this client itself, so its startup parameters were not seen.
+      // Ask once (the settings are applied once per pooled connection): without the
+      // version a Postgres 17 role's transaction_timeout would stay in force (#132).
+      try {
+        const results = await this.query("SHOW server_version");
+        const row = results[results.length - 1]?.rows[0];
+        const version = row ? Object.values(row)[0] : undefined;
+        if (typeof version === "string") this.serverParameters.server_version = version;
+      } catch {
+        // Not reported (mock servers): only the settings every version has are sent.
+      }
+    }
     const settings = pgSessionSettings(this.serverVersionNum);
     try {
       await this.query(settings.join("; "));
