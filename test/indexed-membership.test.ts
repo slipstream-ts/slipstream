@@ -444,6 +444,42 @@ it("starts the shape over when a parent moves in and its unchanged TOAST value i
   }
 });
 
+it("starts the shape over when a key change moves a parent in with only its old key known", async () => {
+  // The same lost identity, but the update also changes the primary key, so the WAL carries
+  // the old key and nothing else. The columns the key row lacks must not be read as NULL.
+  const withNote: RelationInfo = { ...parents, columns: [...parents.columns, noteColumn] };
+  const store = new SqliteShapeLogStore(":memory:");
+  const errors: string[] = [];
+  const manager = new LiveQueryManager({
+    store,
+    onQueryError: (_handle, error) => errors.push(error.message),
+    snapshotProvider: {
+      async getRelationInfo(_schema, table) { return table === "parents" ? withNote : children; },
+      async queryTableSnapshot(snapshot) {
+        if (snapshot.table !== "parents") return provider.queryTableSnapshot(snapshot);
+        return { relation: withNote, lsn: 10n, rows: [] };
+      },
+    },
+  });
+  try {
+    const { instance } = await manager.getOrCreateShape({
+      schema: "public", table: "children", replica: "default",
+      where: "parent_id IN (SELECT id FROM parents WHERE owner = 1 AND note IS NULL)",
+    });
+    manager.applyTransaction({
+      xid: 11, lsn: 11n, commitTimestampUs: 11n,
+      changes: [{ kind: "update", relation: withNote, oldRow: null, keyRow: { id: "10" },
+        newRow: { id: "11", owner: "1" }, unchangedToastColumns: new Set(["note"]) }],
+    });
+    assert.equal(manager.getByHandle(instance.handle), undefined);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!, /unchanged TOAST value/);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
+
 it("filters indexed matches after parent moves and child edits in the same commit", async () => {
   const store = new SqliteShapeLogStore(":memory:");
   const manager = new LiveQueryManager({ store, snapshotProvider: provider });

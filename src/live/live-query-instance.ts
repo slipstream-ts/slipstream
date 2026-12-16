@@ -2117,6 +2117,7 @@ export class LiveQueryInstance {
           const rawOld = change.oldRow ?? change.keyRow;
           let resolvedOld: RowData | null = null;
           let oldPassedGate = false;
+          let oldWasStored = false;
 
           if (rawOld) {
             if (change.oldRow && change.unchangedToastColumns.size === 0) {
@@ -2125,6 +2126,7 @@ export class LiveQueryInstance {
             } else {
               const res = this.resolveStoredOldRow(fence, rawOld, cCache);
               resolvedOld = res.row;
+              oldWasStored = res.wasStored;
               oldPassedGate =
                 res.wasStored || !fence.rowGate || fence.rowGate(resolvedOld);
             }
@@ -2154,10 +2156,17 @@ export class LiveQueryInstance {
           // A gated table keeps only the rows that pass its gate, so a row that moves
           // in is completed from the WAL's old row alone. If that old row is missing
           // (the table lost REPLICA IDENTITY FULL), an unchanged TOAST value is unknown:
-          // start the query over instead of keeping a row with a hole in it.
+          // start the query over instead of keeping a row with a hole in it. The check
+          // reads the rows as they came off the WAL: a key-only old row that was not
+          // found in the store has been coerced with NULL for every column it lacks,
+          // and that NULL is not the value.
           if (fence.rowGate && newPassedGate && change.unchangedToastColumns.size > 0) {
             for (const toastCol of change.unchangedToastColumns) {
-              if (effectiveRawNew[toastCol] === undefined) {
+              const known =
+                change.newRow[toastCol] !== undefined ||
+                oldWasStored ||
+                (rawOld != null && rawOld[toastCol] !== undefined);
+              if (!known) {
                 throw new Error(
                   `Cannot complete the new row of "${tKey}": column "${toastCol}" is an unchanged TOAST value and the old row is not available (REPLICA IDENTITY FULL is required)`
                 );
