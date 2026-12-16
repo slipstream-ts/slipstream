@@ -16,9 +16,10 @@
  * can lose: integers past 2^53, decimals past 17 digits, microseconds, arrays whose text
  * forms differ only in quoting, bytea, jsonb.
  *
- * Shapes are compared row by row with Postgres. Live queries are compared by which rows
- * they hold (the columns `n` and `note`, unique per row), because how a live query
- * prints a decimal or a timestamp is the subject of `live-sql-values.security.ts`.
+ * Shapes are compared row by row with Postgres. Live queries and shapes whose filter has
+ * a subquery are compared by which rows they hold (the columns `n` and `note`, unique per
+ * row), because how those print a decimal, a timestamp or an array is the subject of
+ * `live-sql-values.security.ts` and `shape-values.security.ts`.
  *
  * Known gaps are marked with their issue and fail under SECURITY_STRICT=1.
  */
@@ -34,6 +35,13 @@ const pgAvailable = await probeLivePostgres();
 
 /** Live queries hold decimals as doubles, so two keys that are the same double are one row to them. */
 const DECIMAL_KEY_GAP = "a live query drops a row when two decimal keys are the same double (#108)";
+/**
+ * A shape with a subquery holds a decimal key as a double too: two keys that are the same
+ * double are sent as one row, and a delete names the key as JavaScript prints the double
+ * (`1e+30`, `1` for `1.0`), which is a row no client holds.
+ */
+const DECIMAL_SUBQUERY_GAP =
+  "a shape with a subquery sends two decimal keys that are the same double as one row and never removes a deleted row whose key a double prints differently (#108)";
 
 const TAG = uniqueTag().toLowerCase().replace(/[^a-z0-9_]/g, "_");
 const P = `rk_${TAG}`;
@@ -59,6 +67,8 @@ interface KeyTable {
   shapeKey?: string;
   /** Live queries are a known gap for this table. */
   liveGap?: string;
+  /** Shapes with a subquery are a known gap for this table. */
+  subqueryGap?: string;
 }
 
 /** A string as a SQL literal. None of the values here contains `$k$`. */
@@ -123,7 +133,13 @@ async function write(admin: PostgresWireClient, table: KeyTable, phase: Phase): 
 
 interface Follower {
   shape: ShapeMirror;
+  subquery: ShapeMirror;
   live: ShapeMirror;
+}
+
+/** A filter with a subquery that every row passes: `n` stays below 2000 in every phase. */
+function passesAll(ids: string): string {
+  return `n IN (SELECT id FROM ${ids})`;
 }
 
 function liveSql(table: KeyTable): string {
@@ -156,6 +172,11 @@ async function shapeDifference(admin: PostgresWireClient, table: KeyTable, mirro
   return compare(want, [...mirror.rows.values()].map(canonicalRow));
 }
 
+/**
+ * Which rows a reader holds, by the columns `n` and `note`. Used for live queries and for
+ * shapes with a subquery: how those print a key's value is the subject of
+ * `live-sql-values.security.ts` and `shape-values.security.ts`.
+ */
 async function liveDifference(admin: PostgresWireClient, table: KeyTable, mirror: ShapeMirror): Promise<string | undefined> {
   const failed = await read(mirror);
   if (failed) return failed;
@@ -170,7 +191,9 @@ function suite(title: string, tables: KeyTable[]): void {
     let admin: PostgresWireClient;
     let server: TargetServer | undefined;
     let setupError: string | undefined;
+    const ids = `${tables[0]!.name}_ids`;
     const shapes = new Map<string, string | undefined>();
+    const subqueries = new Map<string, string | undefined>();
     const lives = new Map<string, string | undefined>();
     const repeated = new Map<string, number>();
 
@@ -180,12 +203,15 @@ function suite(title: string, tables: KeyTable[]): void {
         await admin.query("SET intervalstyle = iso_8601");
         await admin.query("SET TimeZone = 'UTC'");
         for (const table of tables) await createAndFill(admin, table);
+        await admin.query(`CREATE TABLE ${ids} (id int PRIMARY KEY)`);
+        await admin.query(`INSERT INTO ${ids} SELECT g FROM generate_series(1, 2000) g`);
         server = await TargetServer.start({ env: ENV });
         const port = (): number => server!.port;
         const followers = new Map<string, Follower>();
         for (const table of tables) {
           followers.set(table.name, {
             shape: new ShapeMirror(port, { table: table.name }),
+            subquery: new ShapeMirror(port, { table: table.name, where: passesAll(ids) }),
             live: new ShapeMirror(port, { sql: liveSql(table) }, "/v1/query"),
           });
         }
@@ -200,11 +226,19 @@ function suite(title: string, tables: KeyTable[]): void {
             const id = `${table.name} ${phase}`;
             const follower = followers.get(table.name)!;
             let shape = await shapeDifference(admin, table, follower.shape);
+            let subquery = await liveDifference(admin, table, follower.subquery);
             let live = await liveDifference(admin, table, follower.live);
             if (shape) shape = `a client that followed: ${shape}`;
+            if (subquery) subquery = `a client that followed: ${subquery}`;
             if (live) live = `a client that followed: ${live}`;
             if (phase !== "the first sync") {
               const freshShape = await shapeDifference(admin, table, new ShapeMirror(port, { table: table.name }));
+              const freshSubquery = await liveDifference(
+                admin,
+                table,
+                new ShapeMirror(port, { table: table.name, where: passesAll(ids) })
+              );
+              if (!subquery && freshSubquery) subquery = `a new client: ${freshSubquery}`;
               const freshLive = await liveDifference(
                 admin,
                 table,
@@ -214,6 +248,7 @@ function suite(title: string, tables: KeyTable[]): void {
               if (!live && freshLive) live = `a new client: ${freshLive}`;
             }
             shapes.set(id, shape);
+            subqueries.set(id, subquery);
             lives.set(id, live);
           }
         }
@@ -227,6 +262,7 @@ function suite(title: string, tables: KeyTable[]): void {
       if (server?.alive()) await server.stop();
       await server?.dropReplicationObjects(admin).catch(() => {});
       for (const table of tables) await admin.query(`DROP TABLE IF EXISTS ${table.name}`).catch(() => {});
+      await admin.query(`DROP TABLE IF EXISTS ${ids}`).catch(() => {});
       await admin.close();
     });
 
@@ -240,6 +276,10 @@ function suite(title: string, tables: KeyTable[]): void {
         it(`${table.label}, a shape: ${phase}`, () => {
           assert.ok(shapes.has(id), `not reached: ${setupError}`);
           assert.equal(shapes.get(id), undefined);
+        });
+        it(`${table.label}, a shape with a subquery: ${phase}`, table.subqueryGap ? knownGap(table.subqueryGap) : {}, () => {
+          assert.ok(subqueries.has(id), `not reached: ${setupError}`);
+          assert.equal(subqueries.get(id), undefined);
         });
         it(`${table.label}, a live query: ${phase}`, table.liveGap ? knownGap(table.liveGap) : {}, () => {
           assert.ok(lives.has(id), `not reached: ${setupError}`);
@@ -331,7 +371,7 @@ suite("text keys that look alike once their parts are joined", [
 // Part two: key types with values a JavaScript value can lose
 // ---------------------------------------------------------------------------------------
 
-const TYPED: Array<{ type: string; values: string[]; shapeKey?: string; liveGap?: string }> = [
+const TYPED: Array<{ type: string; values: string[]; shapeKey?: string; liveGap?: string; subqueryGap?: string }> = [
   {
     type: "bigint",
     values: [
@@ -357,8 +397,11 @@ const TYPED: Array<{ type: string; values: string[]; shapeKey?: string; liveGap?
       "123456789012345678901234567891",
       "NaN",
       "0",
+      "1.50",
+      "100.00",
     ],
     liveGap: DECIMAL_KEY_GAP,
+    subqueryGap: DECIMAL_SUBQUERY_GAP,
   },
   {
     type: "float8",
@@ -424,5 +467,6 @@ suite(
     keys: typed.values.map((value) => [lit(value)]),
     shapeKey: typed.shapeKey,
     liveGap: typed.liveGap,
+    subqueryGap: typed.subqueryGap,
   }))
 );
