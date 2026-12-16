@@ -1927,9 +1927,21 @@ export class LiveQueryManager {
     for (let i = 0; i < rawTx.changes.length; i++) {
       const change = rawTx.changes[i]!;
       if (change.kind === "truncate") {
-        const expandedKeys = this.partitions.expandTruncatedTables(
-          change.relations.map((r) => `${r.schema}.${r.table}`)
-        );
+        const truncatedKeys = change.relations.map((r) => `${r.schema}.${r.table}`);
+        const expandedKeys = this.partitions.expandTruncatedTables(truncatedKeys);
+        // A truncated partition empties only its part of the parent. Which of the parent's
+        // rows came from it is not known here, so the parent is not truncated with it: its
+        // queries start over instead (#118).
+        for (const key of truncatedKeys) {
+          const root = this.partitions.getRootForPartition(key);
+          if (root && !truncatedKeys.includes(root)) {
+            expandedKeys.delete(root);
+            this.dropQueriesOnTable(
+              root,
+              `A partition of referenced table "${root}" was truncated`
+            );
+          }
+        }
         if (expandedKeys.size > change.relations.length) {
           const existingKeys = new Set(
             change.relations.map((r) => `${r.schema}.${r.table}`)
@@ -2370,6 +2382,64 @@ export class LiveQueryManager {
    * Invalidates live queries referencing tables removed from the publication
    * (invoked by `PublicationManager` via `onRemoveShapesForRelations`).
    */
+  /**
+   * Drops the live queries and shapes reading `key` (`409`, clients refetch) and makes the
+   * ones still loading it start over (`503`).
+   */
+  private dropQueriesOnTable(key: string, reason: string): void {
+    const router = this.tableRouters.get(key);
+    if (router) {
+      for (const inst of [...router.all]) {
+        this.isolateQueryError(inst, new Error(reason));
+      }
+    }
+    const loading = this.inFlightWalBuffersByTable.get(key);
+    if (loading) {
+      for (const buf of [...loading]) {
+        buf.triggerOverflow(`${reason} while the live query was loading`);
+      }
+    }
+    const shared = this.sharedJoinsByTable.get(key);
+    if (shared) {
+      for (const entry of [...shared]) {
+        for (const handle of [...entry.refHandles]) {
+          const state = this.inFlightPhase2ByHandle.get(handle);
+          if (state && state.error === null) {
+            state.error = new SnapshotWalBufferOverflowError(
+              `${reason} while the live query was loading`
+            );
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * What to register on `PublicationManager` for these tables: each table and every
+   * partition below it. Registering the partitions gives them `REPLICA IDENTITY FULL`, also
+   * one attached after the parent was first published: a row deleted or updated in a
+   * partition must arrive whole for the parent's live queries to take the old row out (#118).
+   */
+  private publicationRelsFor(rels: Iterable<RelationInfo>): PublishedRelation[] {
+    const out: PublishedRelation[] = [];
+    const seen = new Set<string>();
+    const add = (r: PublishedRelation) => {
+      const k = `${r.schema}.${r.table}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(r);
+    };
+    for (const rel of rels) {
+      add({ oid: rel.oid, schema: rel.schema, table: rel.table });
+      if (rel.relkind !== "p") continue;
+      for (const child of rel.children ?? []) {
+        if (child.oid === undefined) continue;
+        add({ oid: child.oid, schema: child.schema, table: child.table });
+      }
+    }
+    return out;
+  }
+
   public invalidateQueriesForRelations(
     relations: Iterable<{ oid?: number; schema: string; table: string }>
   ): void {
@@ -2484,9 +2554,26 @@ export class LiveQueryManager {
     relation: RelationInfo,
     added: Array<{ oid: number; schema: string; table: string }>
   ): void {
-    const users = [...this.byHandle.values()].filter(
+    const allUsers = [...this.byHandle.values()].filter(
       (inst) => !inst.isInvalidated() && inst.getTableRelations().includes(relation)
     );
+    // A `/v1/query` needs a row deleted or updated in the partition whole, and only a
+    // registration on the publication gives the partition `REPLICA IDENTITY FULL`: the
+    // query starts over (409) and its new registration covers the partition (#118).
+    // Shapes keep the partition: a change's key is enough for them.
+    const users: LiveQueryInstance[] = [];
+    for (const inst of allUsers) {
+      if (inst.getShapeDefinition() !== undefined) {
+        users.push(inst);
+      } else {
+        this.isolateQueryError(
+          inst,
+          new Error(
+            `A partition joined referenced table "${relation.schema}.${relation.table}"`
+          )
+        );
+      }
+    }
     if (users.length === 0) return;
     const children = [...(relation.children ?? [])];
     for (const p of added) {
@@ -2579,6 +2666,7 @@ export class LiveQueryManager {
           this.knownRelations.set(merged.oid, merged);
           this.knownRelationsByName.set(`${merged.schema}.${merged.table}`, merged);
           this.assembler?.seedRelation(merged);
+          this.dropLiveQueriesMissingPartition(merged);
           for (const rootKey of detachedRoots) {
             const dot = rootKey.indexOf(".");
             const schema = dot >= 0 ? rootKey.slice(0, dot) : this.defaultSchema;
@@ -2601,6 +2689,34 @@ export class LiveQueryManager {
       } catch {
         // Ignore transient catalog lookup errors during WAL ingestion
       }
+    }
+  }
+
+  /**
+   * A partition's first change in this replication session comes after its `Relation`
+   * frame. Live queries on its partitioned table that were built before the partition
+   * existed never registered it on the publication, so it has no `REPLICA IDENTITY FULL`
+   * for them, and once detached it would not even be replicated any more: its rows would
+   * stay in their results for good. They start over (409); the new query registers it.
+   * Shapes keep it (a change's key is enough for them; the schema check covers the rest).
+   */
+  private dropLiveQueriesMissingPartition(rel: RelationInfo): void {
+    const rootKey = this.partitions.getRootForPartition(`${rel.schema}.${rel.table}`);
+    if (!rootKey) return;
+    const router = this.tableRouters.get(rootKey);
+    if (!router) return;
+    for (const inst of [...router.all]) {
+      if (inst.isInvalidated() || inst.getShapeDefinition() !== undefined) continue;
+      const builtOn = inst
+        .getTableRelations()
+        .find((r) => `${r.schema}.${r.table}` === rootKey);
+      // Only a relation read from the catalog lists its partitions.
+      if (!builtOn || builtOn.relkind !== "p" || !builtOn.children) continue;
+      if (builtOn.children.some((c) => c.oid === rel.oid)) continue;
+      this.isolateQueryError(
+        inst,
+        new Error(`A partition joined referenced table "${rootKey}"`)
+      );
     }
   }
 
@@ -3257,7 +3373,7 @@ export class LiveQueryManager {
     // 2. Unqualified columns in multi-table joins can resolve unambiguously for `WHERE` pushdown!
     let publishedPreSnapshot = false;
     if (parsed.baseTables.length > 0 && this.snapshotProvider.getRelationInfo) {
-      const preRels: PublishedRelation[] = [];
+      const preRels: RelationInfo[] = [];
       const validated = shapeConfig && this.validatedRelations.get(shapeConfig);
       if (shapeConfig) this.validatedRelations.delete(shapeConfig);
       for (const qt of parsed.baseTables) {
@@ -3269,14 +3385,17 @@ export class LiveQueryManager {
         if (notSyncable) throw new LiveSqlValidationError(notSyncable);
         if (rel) {
           this.recordKnownRelation(rel);
-          preRels.push({ oid: rel.oid, schema: rel.schema, table: rel.table });
+          preRels.push(rel);
         }
       }
       if (
         this.publicationManager &&
         preRels.length === parsed.baseTables.length
       ) {
-        await this.publicationManager.addShape(handle, preRels);
+        await this.publicationManager.addShape(
+          handle,
+          this.publicationRelsFor(preRels)
+        );
         publishedPreSnapshot = true;
       }
     }
@@ -3328,12 +3447,8 @@ export class LiveQueryManager {
               parsed.baseTables.length > 0 &&
               !publishedPreSnapshot
             ) {
-              const snapRels: PublishedRelation[] = [...metas.values()].map(
-                (m) => ({
-                  oid: m.relation.oid,
-                  schema: m.relation.schema,
-                  table: m.relation.table,
-                })
+              const snapRels = this.publicationRelsFor(
+                [...metas.values()].map((m) => m.relation)
               );
               await this.publicationManager.addShape(handle, snapRels);
             }
@@ -5069,13 +5184,9 @@ export class LiveQueryManager {
                   this.publicationManager &&
                   parsed.baseTables.length > 0
                 ) {
-                  const snapRels: PublishedRelation[] = [
-                    ...streamedMetas.values(),
-                  ].map((m) => ({
-                    oid: m.relation.oid,
-                    schema: m.relation.schema,
-                    table: m.relation.table,
-                  }));
+                  const snapRels = this.publicationRelsFor(
+                    [...streamedMetas.values()].map((m) => m.relation)
+                  );
                   await this.publicationManager.addShape(handle, snapRels);
                 }
               }

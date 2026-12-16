@@ -706,6 +706,10 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
     await q(`CREATE TABLE grid_as PARTITION OF grid FOR VALUES IN ('as')`);
     await sleep(CHECK_MS * 5);
     assert.equal(await statusOf(base, r), 200, "an empty new partition dropped the shape on the parent");
+    // A live query needs a row deleted or updated in the partition whole, which only its
+    // own registration on the publication gives (#118): it starts over, once.
+    assert.equal(await statusOf(base, l), 409, "a live query kept a partition it never registered");
+    const l2 = await follow(base, l.path);
     await q(`INSERT INTO grid VALUES (4, 'as', 'd')`);
     await sleep(CHECK_MS * 5);
     assert.equal(await statusOf(base, r), 200, "the accepted partition was reported once it had rows");
@@ -715,7 +719,7 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
     await server!.stop();
     const again = await start();
     assert.equal(await statusOf(again, r), 200, "the accepted partition was reported after a restart");
-    assert.equal(await statusOf(again, l), 200, "the accepted partition dropped the live query after a restart");
+    assert.equal(await statusOf(again, l2), 200, "the accepted partition dropped the live query after a restart");
     eu = await follow(again, shape("grid_eu"));
   });
 

@@ -1,0 +1,276 @@
+/**
+ * Live queries (`/v1/query`) on partitioned tables and on tables others inherit from (#118).
+ *
+ * Postgres replicates a row under the table it is stored in: a partition, or the child
+ * table it was inserted into. A live query names the parent, so the server has to copy
+ * each such change onto the parent before it decides which live queries it touches.
+ * Before the fix every live query on a parent kept its first answer forever.
+ *
+ * Tables that inherit from a parent without being partitions are refused (400) on
+ * /v1/query, so only partitions are covered here.
+ *
+ * Also: column names that differ only by case (`"Id"` and `id`) are different columns in
+ * Postgres, and a live query that uses both must be served, not refused as ambiguous.
+ *
+ * Runs the real server against a live Postgres. The black-box version is
+ * test/security/table-kinds.security.ts (in the security suite).
+ */
+
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import {
+  LiveQueryStream,
+  PostgresWireClient,
+  startElectricServer,
+  type RowData,
+  type RunningElectricServer,
+} from "../src/index.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
+
+const pgAvailable = await probeLivePostgres();
+
+function sorted(rows: RowData[]): string {
+  return JSON.stringify(
+    rows
+      .map((r) =>
+        JSON.stringify(
+          Object.keys(r)
+            .sort()
+            .map((k) => [k, r[k] === null || r[k] === undefined ? null : String(r[k])])
+        )
+      )
+      .sort()
+  );
+}
+
+describe("live queries on partitioned and inherited tables (#118)", { skip: !pgAvailable }, () => {
+  const tag = `${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`;
+  const schema = `ets_lqp_${tag}`;
+  const slotName = `ets_lqp_slot_${tag}`;
+  const pubName = `ets_lqp_pub_${tag}`;
+  const t = (name: string) => `"${schema}".${name}`;
+  let admin: PostgresWireClient;
+  let electric: RunningElectricServer;
+  const streams: LiveQueryStream[] = [];
+
+  before(async () => {
+    admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    await admin.connect();
+    await admin.query(`
+      CREATE SCHEMA "${schema}";
+      CREATE TABLE ${t("events")} (id int, region text, val text, PRIMARY KEY (id, region)) PARTITION BY LIST (region);
+      CREATE TABLE ${t("events_eu")} PARTITION OF ${t("events")} FOR VALUES IN ('eu');
+      CREATE TABLE ${t("events_us")} PARTITION OF ${t("events")} FOR VALUES IN ('us');
+      CREATE TABLE ${t("events_rest")} PARTITION OF ${t("events")} DEFAULT;
+      INSERT INTO ${t("events")} VALUES (1, 'eu', 'a'), (2, 'us', 'b');
+
+      CREATE TABLE ${t("regions")} (region text PRIMARY KEY, label text);
+      INSERT INTO ${t("regions")} VALUES ('eu', 'Europe'), ('us', 'America'), ('as', 'Asia');
+
+
+      CREATE TABLE ${t("cased")} ("Id" text, id text PRIMARY KEY);
+      INSERT INTO ${t("cased")} VALUES ('UPPER-1', 'lower'), ('UPPER-2', 'other');
+      CREATE TABLE ${t("cased_b")} (id text PRIMARY KEY, note text);
+      INSERT INTO ${t("cased_b")} VALUES ('lower', 'n1'), ('other', 'n2'), ('UPPER-1', 'not a match');
+    `);
+    electric = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      databaseUrl: LIVE_PG_URL,
+      slotName,
+      publicationName: pubName,
+      livePollTimeoutMs: 500,
+      sseHeartbeatIntervalMs: 300,
+    });
+  });
+
+  after(async () => {
+    for (const s of streams) s.close();
+    await electric?.stop();
+    if (admin) {
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+      await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
+      await admin.query(`DROP PUBLICATION IF EXISTS "${pubName}"`).catch(() => {});
+      await admin.close().catch(() => {});
+    }
+  });
+
+  async function truth(sql: string): Promise<RowData[]> {
+    const res = await admin.query(sql);
+    return (res[0]?.rows ?? []) as RowData[];
+  }
+
+  async function follow(sql: string): Promise<LiveQueryStream> {
+    const stream = new LiveQueryStream({ url: `${electric.url}/v1/query`, sql, liveSse: true });
+    streams.push(stream);
+    await stream.waitForUpToDate();
+    return stream;
+  }
+
+  /** Waits until the client holds what Postgres answers now, and until a new client does. */
+  async function settles(stream: LiveQueryStream, sql: string, what: string): Promise<void> {
+    const want = sorted(await truth(sql));
+    // The schema check runs every 5 s; some of these changes are only seen by it.
+    const deadline = Date.now() + 15000;
+    while (sorted(stream.rows) !== want && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(sorted(stream.rows), want, `${what}: a client that followed`);
+    const fresh = new LiveQueryStream({ url: `${electric.url}/v1/query`, sql });
+    try {
+      assert.equal(sorted(await fresh.waitForUpToDate()), want, `${what}: a new client`);
+    } finally {
+      fresh.close();
+    }
+  }
+
+  it("follows writes through the parent and straight into partitions", async () => {
+    const queries = [
+      `SELECT id, region, val FROM ${t("events")}`,
+      `SELECT id, val FROM ${t("events")} WHERE region = 'eu'`,
+      `SELECT region, count(*) AS n FROM ${t("events")} GROUP BY region`,
+      `SELECT e.id, r.label FROM ${t("events")} e JOIN ${t("regions")} r ON r.region = e.region`,
+      `SELECT id, val FROM ${t("events_eu")}`,
+    ];
+    const followed = await Promise.all(queries.map((q) => follow(q)));
+    const check = async (what: string) => {
+      for (let i = 0; i < queries.length; i++) await settles(followed[i]!, queries[i]!, `${what} (${queries[i]})`);
+    };
+
+    await admin.query(`INSERT INTO ${t("events")} VALUES (3, 'eu', 'c')`);
+    await admin.query(`INSERT INTO ${t("events_us")} VALUES (4, 'us', 'd')`);
+    await check("inserts");
+
+    await admin.query(`UPDATE ${t("events")} SET val = 'a2' WHERE id = 1`);
+    await admin.query(`DELETE FROM ${t("events")} WHERE id = 2`);
+    await check("update and delete");
+
+    await admin.query(`UPDATE ${t("events")} SET region = 'us' WHERE id = 3`);
+    await check("a row moved to another partition");
+
+    await admin.query(`INSERT INTO ${t("events")} VALUES (5, 'zz', 'default partition')`);
+    await check("a row in the default partition");
+
+    await admin.query(`
+      CREATE TABLE ${t("events_as")} (id int, region text, val text, PRIMARY KEY (id, region));
+      ALTER TABLE ${t("events")} DETACH PARTITION ${t("events_rest")};
+      ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_as")} FOR VALUES IN ('as');
+      ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_rest")} DEFAULT;
+    `);
+    await admin.query(`INSERT INTO ${t("events")} VALUES (6, 'as', 'new partition')`);
+    await check("a write to a partition attached empty");
+
+    await admin.query(`UPDATE ${t("regions")} SET label = 'Asia-Pacific' WHERE region = 'as'`);
+    await check("a write to the other side of the join");
+  });
+
+  it("stops following a partition once it is detached", async () => {
+    const sql = `SELECT id, region, val FROM ${t("events")}`;
+    const stream = await follow(sql);
+    await admin.query(`
+      CREATE TABLE ${t("events_xx")} PARTITION OF ${t("events")} FOR VALUES IN ('xx');
+      ALTER TABLE ${t("events")} DETACH PARTITION ${t("events_xx")};
+    `);
+    await admin.query(`INSERT INTO ${t("events_xx")} VALUES (70, 'xx', 'on its own')`);
+    await admin.query(`INSERT INTO ${t("events")} VALUES (71, 'eu', 'kept')`);
+    await settles(stream, sql, "a write to the detached table");
+    assert.ok(!stream.rows.some((r) => String(r.id) === "70"), "the detached table's row must not appear");
+
+    // Attached again: its changes reach the parent again (its own Relation frame was seen
+    // while it stood alone, which must not stop it being looked at once more).
+    await admin.query(`ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_xx")} FOR VALUES IN ('xx')`);
+    await admin.query(`INSERT INTO ${t("events_xx")} VALUES (72, 'xx', 'back again')`);
+    await settles(stream, sql, "a write to the table attached again");
+    assert.ok(stream.rows.some((r) => String(r.id) === "72"), "the reattached table's row must appear");
+  });
+
+  it("takes a detached partition's rows out of the parent", async () => {
+    const sql = `SELECT id, region, val FROM ${t("events")}`;
+    await admin.query(`CREATE TABLE ${t("events_yy")} PARTITION OF ${t("events")} FOR VALUES IN ('yy')`);
+    const stream = await follow(sql);
+    await admin.query(`INSERT INTO ${t("events_yy")} VALUES (80, 'yy', 'leaves with its table')`);
+    await settles(stream, sql, "a write to the partition");
+    assert.ok(stream.rows.some((r) => String(r.id) === "80"), "the partition's row must appear");
+
+    await admin.query(`ALTER TABLE ${t("events")} DETACH PARTITION ${t("events_yy")}`);
+    // Any write to the detached table sends its new definition; nothing else is needed.
+    await admin.query(`INSERT INTO ${t("events_yy")} VALUES (81, 'yy', 'on its own')`);
+    await settles(stream, sql, "a write to the detached table");
+    assert.ok(!stream.rows.some((r) => String(r.id) === "80"), "the detached table's old row must go");
+  });
+
+  it("refetches older queries when a newer one is the first to see a new partition", async () => {
+    const older = `SELECT id, region, val FROM ${t("events")}`;
+    const stream = await follow(older);
+    // Attached with rows and never written to since: no Relation frame announces it.
+    await admin.query(`
+      CREATE TABLE ${t("events_kr")} (id int, region text, val text, PRIMARY KEY (id, region));
+      INSERT INTO ${t("events_kr")} VALUES (95, 'kr', 'was there before');
+      ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_kr")} FOR VALUES IN ('kr');
+    `);
+    // A different query on the parent reads the catalog and learns of the partition.
+    const newer = `SELECT id FROM ${t("events")} WHERE region = 'kr'`;
+    await follow(newer);
+    await admin.query(`INSERT INTO ${t("events_kr")} VALUES (96, 'kr', 'written after')`);
+    await settles(stream, older, "the older query after the newer one saw the partition");
+    assert.ok(stream.rows.some((r) => String(r.id) === "95"), "the partition's earlier row must appear");
+  });
+
+  it("follows deletes in a table attached later that has no full replica identity", async () => {
+    const sql = `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`;
+    const stream = await follow(sql);
+    await admin.query(`
+      CREATE TABLE ${t("events_jp")} (id int, region text, val text, PRIMARY KEY (id, region));
+      INSERT INTO ${t("events_jp")} VALUES (90, 'jp', 'shared'), (91, 'jp', 'shared');
+      ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_jp")} FOR VALUES IN ('jp');
+    `);
+    await admin.query(`INSERT INTO ${t("events_jp")} VALUES (92, 'jp', 'shared')`);
+    await settles(stream, sql, "a write to a table attached with rows");
+    await admin.query(`DELETE FROM ${t("events_jp")} WHERE id = 90`);
+    await admin.query(`UPDATE ${t("events_jp")} SET val = 'moved' WHERE id = 91`);
+    await settles(stream, sql, "a delete and an update in that table");
+  });
+
+  it("follows updates and deletes in a partition attached empty", async () => {
+    const sql = `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`;
+    const stream = await follow(sql);
+    await admin.query(`
+      CREATE TABLE ${t("events_br")} (id int, region text, val text, PRIMARY KEY (id, region));
+      ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_br")} FOR VALUES IN ('br');
+    `);
+    // Let the schema check see it while it is still empty (it keeps the query then).
+    await new Promise((r) => setTimeout(r, 6000));
+    await admin.query(`INSERT INTO ${t("events_br")} VALUES (100, 'br', 'twin'), (101, 'br', 'twin')`);
+    await settles(stream, sql, "inserts into a partition attached empty");
+    await admin.query(`DELETE FROM ${t("events_br")} WHERE id = 100`);
+    await admin.query(`UPDATE ${t("events_br")} SET val = 'single' WHERE id = 101`);
+    await settles(stream, sql, "a delete and an update in that partition");
+  });
+
+  it("starts over when a partition is truncated", async () => {
+    const sql = `SELECT id, region, val FROM ${t("events")}`;
+    const stream = await follow(sql);
+    await admin.query(`TRUNCATE ${t("events_us")}`);
+    await settles(stream, sql, "a truncated partition");
+    await admin.query(`INSERT INTO ${t("events_us")} VALUES (80, 'us', 'after truncate')`);
+    await settles(stream, sql, "a write after the truncate");
+  });
+
+  it("tells columns that differ only by case apart", async () => {
+    const queries = [
+      `SELECT "Id", id FROM ${t("cased")} WHERE id = 'lower'`,
+      `SELECT "Id" FROM ${t("cased")} WHERE "Id" = 'UPPER-2'`,
+      `SELECT c."Id", c.id FROM ${t("cased")} c`,
+      `SELECT "Id", id, note FROM ${t("cased")} JOIN ${t("cased_b")} USING (id)`,
+      `SELECT * FROM ${t("cased")} JOIN ${t("cased_b")} USING (id)`,
+      `SELECT * FROM ${t("cased")} NATURAL JOIN ${t("cased_b")}`,
+    ];
+    const followed = await Promise.all(queries.map((q) => follow(q)));
+    for (let i = 0; i < queries.length; i++) await settles(followed[i]!, queries[i]!, `first answer (${queries[i]})`);
+    await admin.query(`UPDATE ${t("cased")} SET "Id" = 'UPPER-1b' WHERE id = 'lower'`);
+    await admin.query(`UPDATE ${t("cased")} SET "Id" = 'UPPER-2b' WHERE id = 'other'`);
+    await admin.query(`INSERT INTO ${t("cased")} VALUES ('UPPER-2', 'third')`);
+    await admin.query(`DELETE FROM ${t("cased")} WHERE id = 'lower'`);
+    for (let i = 0; i < queries.length; i++) await settles(followed[i]!, queries[i]!, `after updates (${queries[i]})`);
+  });
+});
