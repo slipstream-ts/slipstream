@@ -10,8 +10,8 @@
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { startElectricServer } from "../src/http/server.ts";
+import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import {
   CommitNotVisibleError,
   CommitVisibilityGate,
@@ -21,7 +21,7 @@ import {
 import { WorkerSnapshotProvider } from "../src/pg/snapshot-worker.ts";
 import { PostgresSnapshotProvider, PostgresWireClient } from "../src/pg/wire.ts";
 import { isVisibleInSnapshot, isXidLt, parsePgSnapshot } from "../src/pg/xid.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo, ShapeDefinition, SnapshotProvider } from "../src/types.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
@@ -184,8 +184,8 @@ const itemsRel: RelationInfo = {
   ],
 };
 
-describe("the managers report replicated commits to the snapshot provider", () => {
-  it("ShapeManager notes the commit before it is applied", async () => {
+describe("the engine reports replicated commits to the snapshot provider", () => {
+  it("notes the commit before it is applied", () => {
     const noted: number[] = [];
     const provider: SnapshotProvider = {
       async queryTableSnapshot() {
@@ -193,10 +193,15 @@ describe("the managers report replicated commits to the snapshot provider", () =
       },
       noteReplicatedCommit: (xid) => void noted.push(xid),
     };
-    const manager = new ShapeManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
-    await manager.getOrCreateShape({ schema: "public", table: "items", replica: "default" });
-    await manager.applyTransaction({ xid: 42, lsn: 20n, commitTimestampUs: 0n, changes: [] });
-    assert.deepEqual(noted, [42]);
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({ store, snapshotProvider: provider });
+    try {
+      manager.applyTransaction({ xid: 42, lsn: 20n, commitTimestampUs: 0n, changes: [] });
+      assert.deepEqual(noted, [42]);
+    } finally {
+      manager.close();
+      store.close();
+    }
   });
 
   it("a commit that stays invisible is answered 503 with retry-after, and the retry succeeds", async () => {

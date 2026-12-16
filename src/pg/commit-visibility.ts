@@ -11,7 +11,7 @@
  * A shape or live query that takes its first read in that moment would lose the
  * commit: the read does not contain it, and it arrived before the read began, so it
  * is not among the changes buffered during the read either. The same holds for any
- * other query made in reaction to a delivered commit (subquery move-ins, subsets).
+ * other query made in reaction to a delivered commit (`queryRows`, subsets).
  *
  * The gate remembers the xid of every commit the server has received until some
  * snapshot shows it as finished. A new snapshot must show all of them as finished;
@@ -157,9 +157,10 @@ export class CommitVisibilityGate {
    * buffering replicated commits and before Postgres takes the snapshot: commits noted
    * later are in the caller's buffer, commits noted earlier are covered here.
    *
-   * `alwaysFullWait` is for reads whose failure costs more than a retry: the read of
-   * the rows a subquery newly selects resets the whole shape when it fails, so it never
-   * takes the shortened wait that follows a timeout (see `noteTimeout`).
+   * `alwaysFullWait` is for reads whose failure costs more than a retry (`queryRows`:
+   * a caller that reads rows in reaction to a delivered commit usually has to start a
+   * shape over when the read fails), so they never take the shortened wait that follows
+   * a timeout (see `noteTimeout`).
    */
   requirement(alwaysFullWait = false): SnapshotVisibilityRequirement | undefined {
     if (this.unconfirmed.size === 0 && this.floorXid === undefined) return undefined;
