@@ -11,7 +11,7 @@
  *   - Truncating a root table invalidates shapes on the root AND all descendant child partitions
  */
 
-import type { RelationInfo, RowData, WalChange } from "../types.ts";
+import type { RelationInfo, WalChange } from "../types.ts";
 
 export class PartitionRegistry {
   /** `"childSchema.childTable"` -> `"rootSchema.rootTable"` */
@@ -172,6 +172,20 @@ export class PartitionRegistry {
     return { detachedRoots };
   }
 
+  /**
+   * Stops routing these partitions' changes to `rootKey` (they were detached from it or
+   * dropped). Mappings to another root, and the partitions' own entries, are kept.
+   */
+  removePartitionsFromRoot(rootKey: string, partitionKeys: Iterable<string>): void {
+    const set = this.rootToPartitions.get(rootKey);
+    for (const key of partitionKeys) {
+      set?.delete(key);
+      if (this.partitionToRoot.get(key) === rootKey) {
+        this.partitionToRoot.delete(key);
+      }
+    }
+  }
+
   getRootForPartition(partitionTableKey: string): string | undefined {
     return this.partitionToRoot.get(partitionTableKey);
   }
@@ -214,7 +228,10 @@ export class PartitionRegistry {
         table: rootTable,
       };
 
-    const rootChange = projectChangeOntoRoot(change, rootRel);
+    const rootChange: Exclude<WalChange, { kind: "truncate" }> = {
+      ...change,
+      relation: rootRel,
+    };
     return [change, rootChange];
   }
 
@@ -246,65 +263,4 @@ function splitTableKey(key: string): [string, string] {
   const dot = key.indexOf(".");
   if (dot === -1) return ["public", key];
   return [key.slice(0, dot), key.slice(dot + 1)];
-}
-
-/**
- * Column names of the root that a child's rows must be cut down to, or null when the child
- * has no column the root lacks (every partition: they share the root's columns). A table
- * that inherits from another can add columns of its own, and `SELECT * FROM root` does not
- * show them, so neither may a shape on the root (#112).
- */
-const projectionCache = new WeakMap<RelationInfo, WeakMap<RelationInfo, Set<string> | null>>();
-
-function rootProjection(child: RelationInfo, root: RelationInfo): Set<string> | null {
-  let byRoot = projectionCache.get(child);
-  if (!byRoot) {
-    byRoot = new WeakMap();
-    projectionCache.set(child, byRoot);
-  }
-  let names = byRoot.get(root);
-  if (names === undefined) {
-    const rootNames = new Set(root.columns.map((c) => c.name));
-    names = child.columns.some((c) => !rootNames.has(c.name)) ? rootNames : null;
-    byRoot.set(root, names);
-  }
-  return names;
-}
-
-function pick(row: RowData, names: Set<string>): RowData {
-  const out: RowData = {};
-  for (const name of Object.keys(row)) {
-    if (names.has(name)) out[name] = row[name];
-  }
-  return out;
-}
-
-function projectChangeOntoRoot(
-  change: Exclude<WalChange, { kind: "truncate" }>,
-  rootRel: RelationInfo
-): Exclude<WalChange, { kind: "truncate" }> {
-  const names = rootProjection(change.relation, rootRel);
-  if (!names) return { ...change, relation: rootRel };
-  switch (change.kind) {
-    case "insert":
-      return { kind: "insert", relation: rootRel, newRow: pick(change.newRow, names) };
-    case "update":
-      return {
-        kind: "update",
-        relation: rootRel,
-        newRow: pick(change.newRow, names),
-        oldRow: change.oldRow ? pick(change.oldRow, names) : null,
-        keyRow: change.keyRow ? pick(change.keyRow, names) : null,
-        unchangedToastColumns: new Set(
-          [...change.unchangedToastColumns].filter((c) => names.has(c))
-        ),
-      };
-    case "delete":
-      return {
-        kind: "delete",
-        relation: rootRel,
-        oldRow: change.oldRow ? pick(change.oldRow, names) : null,
-        keyRow: change.keyRow ? pick(change.keyRow, names) : null,
-      };
-  }
 }

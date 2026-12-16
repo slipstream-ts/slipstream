@@ -19,6 +19,7 @@ import {
   normalizeWireValue,
   resolvePgTypeOid,
 } from "./oids.ts";
+import { BacklogPacer, TurnBudget } from "../event-loop.ts";
 import {
   decodePgOutputMessage,
   type PgOutputMessage,
@@ -54,7 +55,24 @@ export interface AssemblerCallbacks {
   onTransaction?: (tx: CommittedTransaction) => void | Promise<void>;
   onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
   onRelation?: (relation: RelationInfo) => void | Promise<void>;
+  /**
+   * How long (ms) a run of queued frames may keep the event loop before the assembler
+   * lets other work in (default `DEFAULT_TURN_BUDGET_MS`; `0` never yields). See
+   * `pushBinaryFrame`.
+   */
+  turnBudgetMs?: number;
+  /**
+   * How long (ms) live readers may be held while this assembler works through a
+   * backlog (default `DEFAULT_BACKLOG_HOLD_MS`; `0` never holds). See `backlog`.
+   */
+  backlogHoldMs?: number;
 }
+
+/**
+ * Inside one large transaction, check the turn budget once per this many changes.
+ * A power of two minus one, used as a mask. Small transactions never yield mid-way.
+ */
+const MID_TX_YIELD_CHECK_MASK = 1023;
 
 interface InFlightTx {
   xid: number;
@@ -72,9 +90,20 @@ export class PgOutputTransactionAssembler {
   private currentTx: InFlightTx | null = null;
 
   private readonly callbacks: AssemblerCallbacks;
+  private readonly turns: TurnBudget;
+  /**
+   * Tells live readers whether this assembler has a backlog of frames, so that they
+   * answer clients once per window instead of once per transaction while it drains.
+   */
+  readonly backlog: BacklogPacer;
 
   constructor(callbacks: AssemblerCallbacks = {}) {
     this.callbacks = callbacks;
+    this.backlog = new BacklogPacer(callbacks.backlogHoldMs);
+    this.turns = new TurnBudget(callbacks.turnBudgetMs, {
+      onYield: () => this.backlog.noteBacklog(),
+      onIdleTurn: () => this.backlog.noteCaughtUp(),
+    });
   }
 
   getRelation(oid: number): RelationInfo | undefined {
@@ -95,12 +124,35 @@ export class PgOutputTransactionAssembler {
   }
 
   /**
+   * True between a transaction's `Begin` (or its first change) and its `Commit`.
+   * While one is open, part of a transaction has arrived but nothing of it is
+   * stored yet, so no position past its start may be reported as flushed.
+   */
+  hasOpenTransaction(): boolean {
+    return this.currentTx !== null;
+  }
+
+  /**
    * Decodes and processes a binary `pgoutput` frame.
    * Synchronous DML frames (`B`, `I`, `U`, `D`, `O`, `M`) resolve without extra async hops.
+   *
+   * Yielding: while Postgres has frames queued, the replication loop never waits for
+   * I/O, so without help a burst of WAL keeps the event loop (and every HTTP request)
+   * until it is all applied. The assembler therefore gives the event loop a turn once
+   * a run of frames has used its turn budget, at two kinds of points only:
+   * - before a commit is applied and after it has been fully applied (`onTransaction`
+   *   settled), and
+   * - between the change frames of a large transaction (every 1,024 changes), before
+   *   anything of it is applied.
+   * Both are frame boundaries, where the loop already gives way whenever the next
+   * frame has not arrived yet, so this changes when other work runs but not what any
+   * of it can observe: a transaction is still applied in one piece, in commit order.
    */
   pushBinaryFrame(
     payload: Uint8Array
   ): CommittedTransaction | null | Promise<CommittedTransaction | null> {
+    // Starts timing a run of frames (or notes that one is still going).
+    this.turns.due();
     const msg = decodePgOutputMessage(payload);
     if (
       msg.tag === "insert" ||
@@ -114,6 +166,15 @@ export class PgOutputTransactionAssembler {
       msg.tag === "unsupported"
     ) {
       this.applySyncMessage(msg);
+      const tx = this.currentTx;
+      if (
+        tx !== null &&
+        (tx.changes.length & MID_TX_YIELD_CHECK_MASK) === 0 &&
+        tx.changes.length > 0 &&
+        this.turns.due()
+      ) {
+        return this.turns.yield().then(() => null);
+      }
       return null;
     }
     return this.pushMessage(msg);
@@ -327,10 +388,13 @@ export class PgOutputTransactionAssembler {
         const committed: CommittedTransaction = {
           xid: tx?.xid ?? 0,
           lsn: msg.endLsn > 0n ? msg.endLsn : msg.commitLsn,
+          commitRecordLsn: msg.commitLsn,
           commitTimestampUs: msg.commitTimestampUs,
           changes: tx?.changes ?? [],
         };
+        await this.turns.yieldIfDue();
         await this.callbacks.onTransaction?.(committed);
+        await this.turns.yieldIfDue();
         return committed;
       }
 
@@ -443,6 +507,13 @@ function decodeTupleToRow(
   };
 }
 
+export function sameWireColumn(
+  a: RelationColumn,
+  b: Pick<RelationColumn, "name" | "typeOid" | "typeMod">
+): boolean {
+  return a.name === b.name && a.typeOid === b.typeOid && a.typeMod === b.typeMod;
+}
+
 export function relationsHaveSameShape(a: RelationInfo, b: RelationInfo): boolean {
   if (
     a.schema !== b.schema ||
@@ -452,15 +523,7 @@ export function relationsHaveSameShape(a: RelationInfo, b: RelationInfo): boolea
     return false;
   }
   for (let i = 0; i < a.columns.length; i++) {
-    const ca = a.columns[i]!;
-    const cb = b.columns[i]!;
-    if (
-      ca.name !== cb.name ||
-      ca.typeOid !== cb.typeOid ||
-      ca.typeMod !== cb.typeMod
-    ) {
-      return false;
-    }
+    if (!sameWireColumn(a.columns[i]!, b.columns[i]!)) return false;
   }
   return true;
 }

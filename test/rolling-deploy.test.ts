@@ -20,6 +20,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -39,6 +40,95 @@ import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 import { MockPostgresTcpServer } from "./mock-pg-server.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface KeepAliveResult {
+  status: number;
+  headers: Record<string, string | undefined>;
+}
+interface KeepAliveError extends Error {
+  code?: string;
+  reusedSocket: boolean;
+  gotResponse: boolean;
+}
+
+/** GET over a keep-alive agent; failures report whether the socket was reused and whether a response had started. */
+function keepAliveGet(agent: http.Agent, url: string): Promise<KeepAliveResult> {
+  return new Promise((resolve, reject) => {
+    let gotResponse = false;
+    let settled = false;
+    const req = http.get(url, { agent });
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(
+        Object.assign(err, { reusedSocket: req.reusedSocket, gotResponse })
+      );
+    };
+    req.on("error", fail);
+    req.on("response", (res) => {
+      gotResponse = true;
+      res.on("error", fail);
+      res.on("close", () => {
+        if (!res.complete) {
+          fail(Object.assign(new Error("response aborted"), { code: "ECONNRESET" }));
+        }
+      });
+      res.on("end", () => {
+        if (settled) return;
+        settled = true;
+        const headers: Record<string, string | undefined> = {};
+        for (const [k, v] of Object.entries(res.headers)) {
+          headers[k] = Array.isArray(v) ? v.join(", ") : v;
+        }
+        resolve({ status: res.statusCode ?? 0, headers });
+      });
+      res.resume();
+    });
+  });
+}
+
+/** Reads one HTTP/1.1 response (headers + Content-Length body) off a raw socket. */
+function readRawResponse(sock: net.Socket): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    const onData = (d: Buffer) => {
+      buf += d.toString("latin1");
+      const headEnd = buf.indexOf("\r\n\r\n");
+      if (headEnd < 0) return;
+      const len = Number(/content-length: *(\d+)/i.exec(buf.slice(0, headEnd))?.[1] ?? 0);
+      if (buf.length >= headEnd + 4 + len) {
+        cleanup();
+        resolve(buf);
+      }
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(Object.assign(new Error(`closed after ${JSON.stringify(buf)}`), { code: "ECLOSED" }));
+    };
+    const cleanup = () => {
+      sock.off("data", onData);
+      sock.off("error", onError);
+      sock.off("close", onClose);
+    };
+    sock.on("data", onData);
+    sock.on("error", onError);
+    sock.on("close", onClose);
+  });
+}
+
+const RAW_HEALTH_REQUEST = "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+
+/** Blocks the event loop so I/O piles up in the kernel without being polled. */
+function busyWait(ms: number) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    // spin
+  }
+}
 
 const todosRel: RelationInfo = {
   oid: 41001,
@@ -723,7 +813,7 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
     }
   });
 
-  it("tight keep-alive fetch loops never hit ECONNRESET across repeated graceful stop() cycles", async () => {
+  it("tight keep-alive loops never lose a request the server accepted across repeated graceful stop() cycles", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "ets-keepalive-drain-"));
     const sqlitePath = path.join(dir, "shapes.db");
     const pg = new MockPostgresTcpServer({
@@ -760,7 +850,11 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
 
     let writing = true;
     let following = true;
-    let unexpectedErrors = 0;
+    let stopInProgress = false;
+    const unexpectedErrors: string[] = [];
+    let idleRaceRetries = 0;
+    // `node:http` (not `fetch`) so each failure says whether it hit a reused pooled socket.
+    const agent = new http.Agent({ keepAlive: true });
 
     try {
       // Prime initial snapshot
@@ -821,27 +915,47 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
           let handle = initHandle;
           let offset = initOffset;
           while (following) {
+            const issuedDuringStop = stopInProgress;
+            let res: KeepAliveResult;
             try {
-              const res = await fetch(
+              res = await keepAliveGet(
+                agent,
                 `${base}&live=true&handle=${handle}&offset=${offset}`
               );
-              if (res.status === 200) {
-                handle = res.headers.get("electric-handle") ?? handle;
-                offset = res.headers.get("electric-offset") ?? offset;
-                await res.arrayBuffer();
-              } else {
-                const retryHeader = Number(res.headers.get("retry-after") ?? "0");
-                await res.arrayBuffer();
-                // Honor the server's Retry-After signal (capped for fast test runtime)
-                await sleep(retryHeader > 0 ? 220 : 25);
-              }
             } catch (err) {
-              const e = err as { code?: string; cause?: { code?: string } };
-              const code = e.cause?.code ?? e.code;
-              if (code !== "ECONNREFUSED" && code !== "ConnectionRefused") {
-                unexpectedErrors++;
+              const e = err as KeepAliveError;
+              if (e.code === "ECONNREFUSED") {
+                await sleep(25);
+                continue;
               }
+              // HTTP/1.1 lets a server close an idle keep-alive connection at any time, so a
+              // client can send its next request on a pooled socket at the same moment the
+              // draining server closes it. RFC 9112 section 9.3.1 has the client retry; Node
+              // documents `reusedSocket` + ECONNRESET for exactly this. Only that case is
+              // allowed: the request went out after stop() began (so it was never in flight
+              // when draining started), on a reused socket, and no response byte came back.
+              if (
+                e.code === "ECONNRESET" &&
+                e.reusedSocket &&
+                !e.gotResponse &&
+                issuedDuringStop
+              ) {
+                idleRaceRetries++;
+                continue;
+              }
+              unexpectedErrors.push(
+                `${e.code ?? e.message} reused=${e.reusedSocket} gotResponse=${e.gotResponse} duringStop=${issuedDuringStop}`
+              );
               await sleep(25);
+              continue;
+            }
+            if (res.status === 200) {
+              handle = res.headers["electric-handle"] ?? handle;
+              offset = res.headers["electric-offset"] ?? offset;
+            } else {
+              const retryHeader = Number(res.headers["retry-after"] ?? "0");
+              // Honor the server's Retry-After signal (capped for fast test runtime)
+              await sleep(retryHeader > 0 ? 220 : 25);
             }
           }
         })()
@@ -849,7 +963,9 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
 
       for (let cycle = 0; cycle < 6; cycle++) {
         await sleep(35);
+        stopInProgress = true;
         await activeServer!.stop();
+        stopInProgress = false;
         activeServer = undefined;
         sentRel = false;
         await sleep(15);
@@ -864,15 +980,102 @@ describe("Graceful rolling deploys & seamless client reconnects (#7)", () => {
       activeServer = undefined;
       await Promise.all(followers);
 
-      assert.equal(
+      assert.deepEqual(
         unexpectedErrors,
-        0,
-        "graceful stop() must never reset pooled keep-alive requests with ECONNRESET"
+        [],
+        "graceful stop() must answer or cleanly refuse every request; only the idle keep-alive close race may reset one"
       );
+      if (idleRaceRetries > 0) {
+        console.log(`keep-alive idle-close races retried: ${idleRaceRetries}`);
+      }
     } finally {
       writing = false;
       following = false;
+      agent.destroy();
       await activeServer?.stop().catch(() => {});
+      await pg.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("answers a request already sent on an idle keep-alive socket with 503 instead of resetting it during stop()", async () => {
+    const pg = new MockPostgresTcpServer({ authMode: "trust", initialLsn: 0x5000n });
+    const dir = mkdtempSync(path.join(tmpdir(), "ets-unread-idle-"));
+    const server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      databaseUrl: pg.connectionUrl,
+      pgStreamFactory: () => pg.connectInMemoryStream(),
+      sqlitePath: path.join(dir, "shapes.db"),
+      slotName: "unread_idle_slot",
+      // No drain grace: stop() goes straight to closing idle sockets.
+      drainTimeoutMs: 0,
+    });
+    const sock = net.connect(server.port, "127.0.0.1");
+    try {
+      await new Promise<void>((r) => sock.once("connect", () => r()));
+      sock.write(RAW_HEALTH_REQUEST);
+      assert.match(await readRawResponse(sock), /keep-alive/i);
+
+      // The socket is now an idle pooled keep-alive connection. From the check phase (so the
+      // next phase is timers, not poll), send the next request and start stop(), then block
+      // the loop: the request sits unread in the kernel when stop() closes idle sockets.
+      const second = readRawResponse(sock);
+      const stopping = await new Promise<Promise<void>>((resolve) => {
+        setImmediate(() => {
+          sock.write(RAW_HEALTH_REQUEST);
+          const p = server.stop();
+          let chain: Promise<unknown> = Promise.resolve();
+          for (let i = 0; i < 30; i++) chain = chain.then(() => {});
+          void chain.then(() => busyWait(5));
+          resolve(p);
+        });
+      });
+      const response = await second;
+      await stopping;
+      assert.match(response, /^HTTP\/1\.1 503 /);
+      assert.match(response, /connection: close/i);
+    } finally {
+      sock.destroy();
+      await server.stop().catch(() => {});
+      await pg.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("answers a connection still in the accept queue when stop() closes the listener with 503 instead of resetting it", async () => {
+    const pg = new MockPostgresTcpServer({ authMode: "trust", initialLsn: 0x5000n });
+    const dir = mkdtempSync(path.join(tmpdir(), "ets-accept-queue-"));
+    const server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      databaseUrl: pg.connectionUrl,
+      pgStreamFactory: () => pg.connectInMemoryStream(),
+      sqlitePath: path.join(dir, "shapes.db"),
+      slotName: "accept_queue_slot",
+    });
+    let sock: net.Socket | undefined;
+    try {
+      // Serve one request so stop() takes its 200 ms keep-alive grace before closing the listener.
+      const warm = await fetch(`http://127.0.0.1:${server.port}/v1/health`);
+      await warm.arrayBuffer();
+
+      // This timer is due at the same time as stop()'s 200 ms grace timer and was scheduled
+      // first, so it runs just before stop() closes the listener, in the same timers phase.
+      // The kernel completes the handshake, but nothing accepts the connection before the close.
+      let response!: Promise<string>;
+      setTimeout(() => {
+        sock = net.connect(server.port, "127.0.0.1", () => sock!.write(RAW_HEALTH_REQUEST));
+        response = readRawResponse(sock);
+        busyWait(5);
+      }, 200);
+      await server.stop();
+      const text = await response;
+      assert.match(text, /^HTTP\/1\.1 503 /);
+      assert.match(text, /connection: close/i);
+    } finally {
+      sock?.destroy();
+      await server.stop().catch(() => {});
       await pg.stop();
       rmSync(dir, { recursive: true, force: true });
     }

@@ -499,7 +499,15 @@ export function coerceTypedValue(
         return raw;
       }
     }
-    case "float4":
+    case "float4": {
+      if (typeof raw === "number") return Math.fround(raw);
+      const s = String(raw).trim();
+      if (s === "NaN") return Number.NaN;
+      if (s === "Infinity") return Number.POSITIVE_INFINITY;
+      if (s === "-Infinity") return Number.NEGATIVE_INFINITY;
+      const n = Number(s);
+      return Number.isNaN(n) ? raw : Math.fround(n);
+    }
     case "float8":
     case "numeric": {
       if (typeof raw === "number") return raw;

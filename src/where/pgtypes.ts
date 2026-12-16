@@ -3,7 +3,7 @@
  * text form Postgres prints them.
  *
  * The evaluator sees these values as the text pgoutput and snapshot queries deliver, under the
- * session settings every electric-ts connection applies (`PG_DISPLAY_SETTINGS`: DateStyle ISO,
+ * session settings every Slipstream connection applies (`PG_DISPLAY_SETTINGS`: DateStyle ISO,
  * TimeZone UTC, IntervalStyle iso_8601). That text is canonical: one value, one spelling. So
  * equality is text equality for every type here except `interval` (`P1D` = `PT24H`), and
  * ordering needs the value decoded (`10000-01-01` > `9999-12-31`, `0044-03-15 BC`, `infinity`).
