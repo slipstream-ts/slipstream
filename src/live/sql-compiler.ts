@@ -1271,14 +1271,14 @@ function compileSelectFrom(
   // temporarily when `DISTINCT ON` or `ORDER BY` references unprojected `FROM` columns!
   const preWidth = current.layout.width;
   const projCount = expandedTargets.length;
-  // A char(n) output keeps its padding, so its slot is typed bpchar: ORDER BY c and DISTINCT ON
-  // read it without the padding, as Postgres compares it.
+  // A char(n) output keeps its padding, so its slot is typed bpchar (bpchar[] for char(n)[]):
+  // ORDER BY c and DISTINCT ON read it without the padding, as Postgres compares it.
   const combinedLayout = buildProjectionAwareLayout(
     current.layout,
     expandedTargets.map((t, i) => ({
       name: t.name,
       index: preWidth + i,
-      bpchar: isBpcharTypeName(inferProjectedColumnType(t, current.layout, combinedPrecomputedSlots)),
+      typeName: projectedPaddedTypeName(t, current.layout, combinedPrecomputedSlots, evalCtxForProjection),
     }))
   );
 
@@ -1422,22 +1422,20 @@ function compileSelectFrom(
   if (isPlainDistinct) {
     // char(n) outputs are distinct without their padding: 'a'::char(2) and 'a'::char(3) are one.
     // char(n)[] outputs alike, element by element.
+    // So are the char(n) fields of a row.
     const bpcharProjCols = expandedTargets.map((t) => {
       if (t.fromStarSlotIndex !== undefined) {
         const st = current.layout.slots[t.fromStarSlotIndex]?.typeName;
-        return isBpcharTypeName(st) || isBpcharArrayTypeName(st);
+        return isBpcharTypeName(st) || isBpcharArrayTypeName(st) ? trimBpcharValue : undefined;
       }
-      return (
-        stringKindOf(t.expr, evalCtxForProjection) === "bpchar" ||
-        arrayStringKind(t.expr, evalCtxForProjection) === "bpchar"
-      );
+      return bpcharKeyNormalizer(t.expr, evalCtxForProjection);
     });
     const anyBpcharProj = bpcharProjCols.some(Boolean);
     extendedStream = extendedStream.pipe(
       env.opDistinct(([corrKey, tuple]) => {
         const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
         const keySlice = anyBpcharProj
-          ? projectedSlice.map((v, i) => (bpcharProjCols[i] ? trimBpcharValue(v) : v))
+          ? projectedSlice.map((v, i) => bpcharProjCols[i]?.(v) ?? v)
           : projectedSlice;
         return `${corrKey}|${canonicalTupleKey(keySlice)}`;
       }),
@@ -5637,9 +5635,41 @@ function extractPositiveIntOrdinal(node: Node): number | null {
  * Builds a `RowLayout` for `ORDER BY` / `DISTINCT ON` where unqualified names match
  * `FROM` columns when unambiguous, or `SELECT` output aliases (`SELECT x + 1 AS alias ORDER BY alias`)!
  */
+/**
+ * The slot type of a projected column whose value keeps its char(n) padding: "bpchar" for
+ * char(n), "bpchar[]" for char(n)[]. The slot is read without the padding.
+ */
+function projectedPaddedTypeName(
+  t: Parameters<typeof inferProjectedColumnType>[0],
+  layout: RowLayout,
+  slots: Parameters<typeof inferProjectedColumnType>[2],
+  ctx: EvalContext
+): string | undefined {
+  const inferred = inferProjectedColumnType(t, layout, slots);
+  if (isBpcharTypeName(inferred)) return "bpchar";
+  if (isBpcharArrayTypeName(inferred)) return "bpchar[]";
+  if (t.fromStarSlotIndex === undefined && arrayStringKind(t.expr, ctx) === "bpchar") return "bpchar[]";
+  return undefined;
+}
+
+/**
+ * How a DISTINCT key reads an output value that keeps its char(n) padding: char(n) and the
+ * elements of char(n)[] without it, rows field by field. Undefined when nothing is padded.
+ */
+function bpcharKeyNormalizer(expr: Node, ctx: EvalContext): ((v: unknown) => unknown) | undefined {
+  if (stringKindOf(expr, ctx) === "bpchar" || arrayStringKind(expr, ctx) === "bpchar") return trimBpcharValue;
+  if ("RowExpr" in expr && expr.RowExpr) {
+    const fields = (expr.RowExpr.args ?? []).map((a) => bpcharKeyNormalizer(a, ctx));
+    if (!fields.some(Boolean)) return undefined;
+    return (v) =>
+      v instanceof SqlRowTuple ? new SqlRowTuple(v.elements.map((e, i) => fields[i]?.(e) ?? e)) : v;
+  }
+  return undefined;
+}
+
 function buildProjectionAwareLayout(
   preLayout: RowLayout,
-  projectedAliases: ReadonlyArray<{ name: string; index: number; bpchar?: boolean }>
+  projectedAliases: ReadonlyArray<{ name: string; index: number; typeName?: string }>
 ): RowLayout {
   const slots: ColumnSlot[] = preLayout.slots.map((s) => ({ ...s }));
   const existingUnqualified = new Set(
@@ -5659,7 +5689,7 @@ function buildProjectionAwareLayout(
         name: p.name,
         index: p.index,
         hiddenFromStar: true,
-        ...(p.bpchar ? { typeName: "bpchar" } : {}),
+        ...(p.typeName ? { typeName: p.typeName } : {}),
       });
     } else {
       slots.push({
@@ -5668,7 +5698,7 @@ function buildProjectionAwareLayout(
         index: p.index,
         hiddenFromStar: true,
         qualifiedOnly: true,
-        ...(p.bpchar ? { typeName: "bpchar" } : {}),
+        ...(p.typeName ? { typeName: p.typeName } : {}),
       });
     }
   });

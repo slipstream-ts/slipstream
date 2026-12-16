@@ -528,6 +528,30 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT id, (first_value(ROW(ch)) OVER (PARTITION BY id) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
     // DISTINCT compares char(n)[] values without their elements' padding.
     query("SELECT DISTINCT 1 AS id, ARRAY[CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END] AS v FROM {t} WHERE id IN (1, 2)"),
+    query("SELECT DISTINCT ON (v) 1 AS id, ARRAY[CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END] AS v FROM {t} WHERE id IN (1, 2) ORDER BY v"),
+    query("SELECT DISTINCT ON (v) 1 AS id, ARRAY[CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END] AS v FROM {t} WHERE id IN (1, 2) ORDER BY 2"),
+    // DISTINCT compares the char(n) fields of a row without their padding.
+    query("SELECT DISTINCT 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2)"),
+    query("SELECT DISTINCT 1 AS id, ROW(ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)) AS v FROM {t} WHERE id IN (1, 2)"),
+    // A cast to char(n)[] pads or cuts each element to n; to bpchar[] it keeps them as they are.
+    ...["bpchar[]", "char(3)[]", "char(4)[]", "char(2)[]", "character[]"].flatMap((ty) => [
+      {
+        label: `live query of chs::${ty}`,
+        path: "/v1/query",
+        params: { sql: q(`SELECT id, chs::${ty} AS v FROM {t} WHERE id = 1`) },
+        truth: `SELECT id::text AS id, array_to_string(chs::${ty}, ',', '') AS v FROM {t} WHERE id = 1`,
+        withValue: true,
+      },
+      {
+        label: `live query of vcs::${ty}`,
+        path: "/v1/query",
+        params: { sql: q(`SELECT id, vcs::${ty} AS v FROM {t} WHERE id = 1`) },
+        truth: `SELECT id::text AS id, array_to_string(vcs::${ty}, ',', '') AS v FROM {t} WHERE id = 1`,
+        withValue: true,
+      },
+    ]),
+    rowsWhere("vcs::char(1)[] = '{a,z}'"),
+    rowsWhere("chs::char(1)[] = ARRAY['a', 'z']::char(1)[]"),
     // ARRAY(SELECT vc ...) is a varchar[]: its elements compare with char(n) as char(n).
     rowsWhere("ch = ANY(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),
     rowsWhere("ch <> ALL(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),

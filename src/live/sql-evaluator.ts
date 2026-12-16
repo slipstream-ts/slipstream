@@ -894,19 +894,34 @@ export function castSqlValue(val: unknown, typeNameNode?: TypeName): unknown {
       : typeof val === "string"
         ? pgArrayParser(val)
         : [val];
+    if (baseType === "bpchar") {
+      // char(n)[] cuts each element to n characters, and holds it without its padding.
+      const n = bpcharTypmod(typeNameNode);
+      const each = (item: unknown): unknown => (Array.isArray(item) ? item.map(each) : castBpcharHeld(item, n));
+      return arr.map(each);
+    }
     return arr.map((item) => castScalarType(item, baseType));
   }
 
-  if (baseType === "bpchar") {
-    // char(n) cuts a longer value to n characters; the value is held without its padding.
-    const text = castScalarType(val, baseType);
-    if (typeof text !== "string") return text;
-    const n = bpcharTypmod(typeNameNode);
-    const cut = n !== undefined && codePointLength(text) > n ? Array.from(text).slice(0, n).join("") : text;
-    return trimBpcharText(cut);
-  }
+  if (baseType === "bpchar") return castBpcharHeld(val, bpcharTypmod(typeNameNode));
 
   return castScalarType(val, baseType);
+}
+
+/** char(n) cuts a longer value to n characters; the value is held without its padding. */
+function castBpcharHeld(val: unknown, n: number | undefined): unknown {
+  if (val === null || val === undefined) return null;
+  const text = castScalarType(val, "bpchar");
+  if (typeof text !== "string") return text;
+  const cut = n !== undefined && codePointLength(text) > n ? Array.from(text).slice(0, n).join("") : text;
+  return trimBpcharText(cut);
+}
+
+/** The text of char(n) as Postgres prints it: cut or padded to n (bpchar without a length keeps it). */
+function padBpcharText(text: string, n: number | undefined): string {
+  if (n === undefined) return text;
+  const chars = Array.from(text);
+  return chars.length > n ? chars.slice(0, n).join("") : text + " ".repeat(n - chars.length);
 }
 
 function castScalarType(val: unknown, baseType: string): unknown {
@@ -1666,9 +1681,24 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     if (inner === null || inner === undefined) return null;
     const text = typeof inner === "string" ? inner : evalSqlExpr(node, tuple, ctx);
     const n = bpcharTypmod(node.TypeCast.typeName);
-    if (typeof text !== "string" || n === undefined) return text;
-    const chars = Array.from(text);
-    return chars.length > n ? chars.slice(0, n).join("") : text + " ".repeat(n - chars.length);
+    if (typeof text !== "string") return text;
+    return padBpcharText(text, n);
+  }
+  if (!scalar && "TypeCast" in node && node.TypeCast && (node.TypeCast.typeName?.arrayBounds?.length ?? 0) > 0) {
+    // A cast to char(n)[] cuts and pads each element to n; to bpchar[] it keeps them as they are.
+    const held = evalSqlExpr(node, tuple, ctx);
+    if (held === null || held === undefined) return held;
+    const n = bpcharTypmod(node.TypeCast.typeName);
+    let inner = evalPaddedText(node.TypeCast.arg, tuple, ctx);
+    if (typeof inner === "string") inner = pgArrayParser(inner);
+    if (!Array.isArray(inner)) return held;
+    const each = (item: unknown): unknown => {
+      if (Array.isArray(item)) return item.map(each);
+      if (item === null || item === undefined) return null;
+      const text = typeof item === "string" ? item : castScalarType(item, "bpchar");
+      return typeof text === "string" ? padBpcharText(text, n) : text;
+    };
+    return inner.map(each);
   }
   // COALESCE, CASE and NULLIF in bpchar give the padded text of the expression they return.
   if ("CoalesceExpr" in node && node.CoalesceExpr) {
