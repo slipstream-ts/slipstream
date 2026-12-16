@@ -72,6 +72,14 @@ import {
   temporalFromPgText,
   toDouble,
   type SqlTemporalKind,
+  bitStringNot,
+  bitStringOperator,
+  bitStringToInteger,
+  concatBytea,
+  sizeOfPrintedValue,
+  timeAsInterval,
+  timeDifference,
+  timePlusInterval,
 } from "./sql-values.ts";
 
 export { PgNumeric, SqlFloat, SqlInterval, SqlRowTuple, SqlTimestamp };
@@ -1174,6 +1182,11 @@ export function evalSqlExpr(
         isJsonTextTypedExpr(node.TypeCast.arg, ctx.layout)
       );
     }
+    const printed = printedScalarTypeOf(node.TypeCast.arg, ctx.layout);
+    if (printed !== undefined && node.TypeCast.typeName) {
+      const converted = castPrintedValue(inner, printed, node.TypeCast.typeName);
+      if (converted !== undefined) return converted.value;
+    }
     return castSqlValue(inner, node.TypeCast.typeName);
   }
 
@@ -1565,8 +1578,17 @@ const BYTEWISE_TYPE_NAMES = new Set([
   "jsonb",
   "bytea",
   "time",
+  "bit",
+  "varbit",
   "macaddr",
 ]);
+
+/** The ordering rule of a type held as the text Postgres prints; undefined for other types. */
+function printedTypeDerivation(typeName: string | undefined): CollationDerivation | undefined {
+  const printed = constantInputTypeName(typeName);
+  if (printed === undefined || printed.endsWith("[]")) return undefined;
+  return BYTEWISE_TYPE_NAMES.has(printed) ? { kind: "bytes" } : { kind: "refused", typeName: printed };
+}
 
 function lastTypeName(typeName: TypeName | undefined): string | undefined {
   if (!typeName) return undefined;
@@ -1615,10 +1637,14 @@ function deriveCollation(node: Node | undefined, layout: RowLayout): CollationDe
       const inner = deriveCollation(node.TypeCast.arg, layout);
       result = inner.kind === "explicit" || inner.kind === "implicit" ? inner : { kind: "default" };
     } else {
-      result = target && BYTEWISE_TYPE_NAMES.has(target) ? { kind: "bytes" } : { kind: "default" };
+      result = target && BYTEWISE_TYPE_NAMES.has(target) ? { kind: "bytes" } : (printedTypeDerivation(target) ?? { kind: "default" });
     }
   } else if ("SubLink" in node) {
     result = { kind: "default" };
+  } else if (printedScalarTypeOf(node, layout) !== undefined) {
+    // A computed time, bytea value or bit string (`tm + interval '1 hour'`, `by || by`)
+    // orders as a column of its type does.
+    result = printedTypeDerivation(printedScalarTypeOf(node, layout))!;
   } else {
     let children = childExpressionNodes(node);
     if ("CaseExpr" in node && node.CaseExpr) {
@@ -2569,7 +2595,16 @@ export function staticAggregateTypeName(node: Node, layout: RowLayout): string |
   if (scalar !== undefined) return scalar;
   const element = staticArrayElementType(node, layout);
   if (isNumberStaticType(element) || isTemporalStaticType(element)) return `${element}[]`;
-  return staticJsonTypeName(node, layout);
+  return staticJsonTypeName(node, layout) ?? staticPrintedTypeName(node, layout);
+}
+
+/**
+ * The type name of a computed column whose values are held as the text Postgres prints
+ * (`tm + interval '1 hour'` is a time, `by || by` a bytea, `min(tm)` a time), so that what
+ * is computed from it further on still knows it is not text.
+ */
+export function staticPrintedTypeName(node: Node, layout: RowLayout): string | undefined {
+  return printedScalarTypeOf(node, layout);
 }
 
 /** A type name, when it names a number, date or timestamp type. */
@@ -2918,6 +2953,10 @@ function evalAExpr(
   }
 
   if (kind === "AEXPR_LIKE" || kind === "AEXPR_ILIKE") {
+    // A pattern is matched against text. A time, uuid or bit string is not text to Postgres,
+    // and a bytea value is matched byte by byte.
+    const printed = printedScalarTypeOf(expr.lexpr, ctx.layout) ?? printedScalarTypeOf(expr.rexpr, ctx.layout);
+    if (printed !== undefined) refusePrintedOperator(kind === "AEXPR_LIKE" ? "LIKE" : "ILIKE", printed);
     const l = evalSqlExpr(expr.lexpr, tuple, ctx);
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
     if (l === null || l === undefined || r === null || r === undefined) {
@@ -2980,6 +3019,14 @@ function evalAExpr(
   // Unary prefix operator (`expr.lexpr` absent)
   if (!expr.lexpr) {
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+    const printed = printedScalarTypeOf(expr.rexpr, ctx.layout);
+    if (printed !== undefined) {
+      // `~ B'1010'` turns each bit; `- time` is the interval since midnight, negated.
+      const isNull = r === null || r === undefined;
+      if (opName === "~" && isBitTypeName(printed)) return isNull ? null : bitStringNot(r as string);
+      if ((opName === "-" || opName === "+") && printed === "time") return isNull ? null : sqlUnary(opName, timeAsInterval(r as string));
+      return refusePrintedOperator(opName, printed);
+    }
     if (r === null || r === undefined) return null;
     return sqlUnary(opName, r);
   }
@@ -2996,6 +3043,10 @@ function evalAExpr(
   if (expr.rexpr) {
     const asJsonb = jsonbComparison(opName, l, r, expr.lexpr, expr.rexpr, ctx);
     if (asJsonb !== undefined) return asJsonb;
+  }
+  if (expr.rexpr) {
+    const printed = evalPrintedOperator(opName, l, r, expr.lexpr, expr.rexpr, ctx.layout);
+    if (printed !== undefined) return printed.value;
   }
   if (opName === "||" && (Array.isArray(l) || Array.isArray(r))) {
     const lNull = l === null || l === undefined;
@@ -3050,13 +3101,23 @@ function inputFormTypeOf(node: Node, layout: RowLayout): string | undefined {
     return undefined;
   };
   let result: string | undefined;
-  if ("TypeCast" in node && node.TypeCast?.typeName) {
+  if ("A_Const" in node && node.A_Const) {
+    // `B'1010'` and `X'1f'` are bit strings.
+    if ((node.A_Const as { bsval?: unknown }).bsval !== undefined) result = "bit";
+  } else if ("TypeCast" in node && node.TypeCast?.typeName) {
     const tn = node.TypeCast.typeName;
     const names = extractStringList(tn.names);
     const last = names[names.length - 1];
     if (last !== undefined) {
       result = constantInputTypeName(tn.arrayBounds && tn.arrayBounds.length > 0 ? `${last}[]` : last);
     }
+  } else if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_OP") {
+    result = printedOperatorResultType(node.A_Expr, layout);
+  } else if ("FuncCall" in node && node.FuncCall) {
+    // The functions that hand a value on as it is.
+    const name = extractQualifiedNameLast(node.FuncCall.funcname ?? []).toLowerCase();
+    const first = node.FuncCall.args?.[0];
+    if (first && PASS_THROUGH_FUNCTIONS.has(name)) result = inputFormTypeOf(first, layout);
   } else if ("ColumnRef" in node && node.ColumnRef) {
     const fields = node.ColumnRef.fields ?? [];
     const colName = extractPgString(fields[fields.length - 1]);
@@ -3094,6 +3155,158 @@ function inputFormTypeOf(node: Node, layout: RowLayout): string | undefined {
   }
   inputFormTypeCache.set(node, { layout, result });
   return result;
+}
+
+const PASS_THROUGH_FUNCTIONS = new Set(["min", "max", "lag", "lead", "first_value", "last_value", "nth_value"]);
+
+/** The type of `node` when it is uuid, time, timetz, bytea, bit or varbit: a value held as text. */
+function printedScalarTypeOf(node: Node | undefined, layout: RowLayout): string | undefined {
+  const typeName = node ? inputFormTypeOf(node, layout) : undefined;
+  return typeName === undefined || typeName.endsWith("[]") ? undefined : typeName;
+}
+
+const isTimeTypeName = (t: string | undefined): boolean => t === "time" || t === "timetz";
+const isBitTypeName = (t: string | undefined): boolean => t === "bit" || t === "varbit";
+
+/**
+ * The type of an operator's result, where it is again a value held as text: a time and an
+ * interval give a time, two bytea values a bytea, two bit strings a bit string.
+ */
+function printedOperatorResultType(expr: A_Expr, layout: RowLayout): string | undefined {
+  const op = extractQualifiedNameLast(expr.name);
+  const rt = printedScalarTypeOf(expr.rexpr, layout);
+  if (!expr.lexpr) return op === "~" && isBitTypeName(rt) ? rt : undefined;
+  if (!expr.rexpr) return undefined;
+  const lt = printedScalarTypeOf(expr.lexpr, layout);
+  if (lt === undefined && rt === undefined) return undefined;
+  const isStamp = (node: Node): boolean => isTemporalStaticType(staticTypeOf(node, layout));
+  if (op === "+" || op === "-") {
+    // `time - time`, and so `time - '01:00'`, is an interval, and a time beside a date or a
+    // timestamp gives a timestamp.
+    if (isTimeTypeName(lt) && !isTimeTypeName(rt) && !isStamp(expr.rexpr)) {
+      return op === "-" && isUntypedOperand(expr.rexpr, layout) ? undefined : lt;
+    }
+    if (op === "+" && isTimeTypeName(rt) && !isTimeTypeName(lt) && !isStamp(expr.lexpr)) return rt;
+    return undefined;
+  }
+  if (op === "||") {
+    const family = (t: string | undefined) => (t === "bytea" ? "bytea" : isBitTypeName(t) ? "varbit" : undefined);
+    const lf = family(lt);
+    const rf = family(rt);
+    if (lf !== undefined && (rf === lf || (rt === undefined && isUntypedOperand(expr.rexpr, layout)))) return lf;
+    if (rf !== undefined && lt === undefined && isUntypedOperand(expr.lexpr, layout)) return rf;
+    return undefined;
+  }
+  if (op === "&" || op === "|" || op === "#") {
+    if (isBitTypeName(lt) && (isBitTypeName(rt) || isUntypedOperand(expr.rexpr, layout))) return lt;
+    if (isBitTypeName(rt) && isUntypedOperand(expr.lexpr, layout)) return rt;
+    return undefined;
+  }
+  if (op === "<<" || op === ">>") return isBitTypeName(lt) ? lt : undefined;
+  return undefined;
+}
+
+function refusePrintedOperator(op: string, typeName: string): never {
+  throw new LiveSqlValidationError(`operator ${op} on a value of type ${typeName} is not supported in live queries`);
+}
+
+/**
+ * An operator on a value that is held as the text Postgres prints (time, timetz, bytea, bit
+ * strings, uuid). The operators that are not comparisons would otherwise take the text for
+ * what it looks like: a time for an interval, a bit string for a number. Returns undefined
+ * where the text is the right thing to work on (`tm || ' h'`), and refuses what is not
+ * computed here.
+ */
+function evalPrintedOperator(
+  op: string,
+  l: unknown,
+  r: unknown,
+  lNode: Node,
+  rNode: Node,
+  layout: RowLayout
+): { value: unknown } | undefined {
+  if (isSameTypeOperator(op)) return undefined;
+  const lt = printedScalarTypeOf(lNode, layout);
+  const rt = printedScalarTypeOf(rNode, layout);
+  if (lt === undefined && rt === undefined) return undefined;
+  const typeName = (lt ?? rt)!;
+  const anyNull = l === null || l === undefined || r === null || r === undefined;
+  const untyped = (node: Node, val: unknown): val is string | null | undefined =>
+    (typeof val === "string" || val === null || val === undefined) && isUntypedOperand(node, layout);
+
+  if (op === "||") {
+    if (lt === "bytea" || rt === "bytea") {
+      const other = lt === "bytea" ? rt : lt;
+      const otherNode = lt === "bytea" ? rNode : lNode;
+      const otherVal = lt === "bytea" ? r : l;
+      // Beside text a bytea value is the text Postgres prints; beside another bytea value,
+      // or a constant, which is then read as one, it is its bytes.
+      if (other !== "bytea" && !(other === undefined && untyped(otherNode, otherVal))) return undefined;
+      if (anyNull) return { value: null };
+      const read = (val: unknown, t: string | undefined) => (t === "bytea" ? (val as string) : (readConstantInput(val as string, "bytea") as string));
+      return { value: concatBytea(read(l, lt), read(r, rt)) };
+    }
+    if (isBitTypeName(lt) || isBitTypeName(rt)) {
+      // Two bit strings joined are their digits joined; a constant is read as a bit string first.
+      if (anyNull) return undefined;
+      if (lt === undefined && untyped(lNode, l)) return { value: (readConstantInput(l as string, "varbit") as string) + (r as string) };
+      if (rt === undefined && untyped(rNode, r)) return { value: (l as string) + (readConstantInput(r as string, "varbit") as string) };
+    }
+    return undefined;
+  }
+
+  if (isTimeTypeName(lt) || isTimeTypeName(rt)) {
+    if (op !== "+" && op !== "-") return refusePrintedOperator(op, typeName);
+    if (isTimeTypeName(lt) && isTimeTypeName(rt)) {
+      // Only `time - time` exists.
+      if (op !== "-" || lt !== "time" || rt !== "time") return refusePrintedOperator(op, typeName);
+      return { value: anyNull ? null : timeDifference(l as string, r as string) };
+    }
+    const timeOnLeft = isTimeTypeName(lt);
+    const timeType = timeOnLeft ? lt! : rt!;
+    const otherNode = timeOnLeft ? rNode : lNode;
+    const time = (timeOnLeft ? l : r) as string;
+    let other = timeOnLeft ? r : l;
+    if (untyped(otherNode, other)) {
+      // An untyped constant is an interval when added and a time when subtracted.
+      if (op === "-" && timeType !== "time") return refusePrintedOperator(op, timeType);
+      if (anyNull) return { value: null };
+      if (op === "-") {
+        const constant = readConstantInput(other as string, "time") as string;
+        return { value: timeOnLeft ? timeDifference(time, constant) : timeDifference(constant, time) };
+      }
+      other = parseIntervalInput(other as string);
+    }
+    if (anyNull) return { value: null };
+    if (other instanceof SqlInterval && (op === "+" || timeOnLeft)) {
+      return { value: timePlusInterval(time, other, op === "+" ? 1 : -1) };
+    }
+    if (timeType === "time" && (other instanceof SqlInterval || other instanceof SqlTimestamp)) {
+      // Beside a date or a timestamp, and taken from an interval, a time is the interval
+      // since midnight.
+      const asInterval = timeAsInterval(time);
+      return { value: timeOnLeft ? evalBinaryOperator(op, asInterval, other) : evalBinaryOperator(op, other, asInterval) };
+    }
+    return refusePrintedOperator(op, timeType);
+  }
+
+  if (isBitTypeName(lt) || isBitTypeName(rt)) {
+    if (op === "<<" || op === ">>") {
+      if (!isBitTypeName(lt)) return refusePrintedOperator(op, typeName);
+      return { value: anyNull ? null : bitStringOperator(op, l, r) };
+    }
+    if (op === "&" || op === "|" || op === "#") {
+      const readSide = (val: unknown, t: string | undefined, node: Node): unknown => {
+        if (isBitTypeName(t)) return val;
+        if (!untyped(node, val)) return refusePrintedOperator(op, typeName);
+        return val === null || val === undefined ? val : readConstantInput(val, "varbit");
+      };
+      const lv = readSide(l, lt, lNode);
+      const rv = readSide(r, rt, rNode);
+      return { value: anyNull ? null : bitStringOperator(op, lv, rv) };
+    }
+  }
+  return refusePrintedOperator(op, typeName);
 }
 
 /**
@@ -3561,6 +3774,40 @@ function resolveUntypedMathArguments(fnName: string, rawArgs: readonly Node[], a
   args[0] = castSqlScalar(args[0], "float8");
 }
 
+const PRINTED_CAST_TEXT_TARGETS = new Set(["text", "varchar", "bpchar", "char", "character", "name"]);
+
+/**
+ * A cast of a value held as the text Postgres prints (time, timetz, bytea, bit strings,
+ * uuid) to another type. To text it is that text, and Postgres has few other casts from
+ * these types: a time to an interval or a timetz, a timetz to a time, a bit string to an
+ * integer or to a bit string of another length. Any other would read the text as if it had been written as a constant, so it is
+ * refused as Postgres refuses it. Undefined where the general cast is right.
+ */
+function castPrintedValue(val: unknown, from: string, typeNameNode: TypeName): { value: unknown } | undefined {
+  const names = extractStringList(typeNameNode.names).map((n) => n.toLowerCase());
+  const target = constantInputTypeName(names[names.length - 1]) ?? names[names.length - 1] ?? "";
+  const isArray = Boolean(typeNameNode.arrayBounds && typeNameNode.arrayBounds.length > 0);
+  if (!isArray) {
+    if (PRINTED_CAST_TEXT_TARGETS.has(target) || target === from) return undefined;
+    if (isBitTypeName(from) && isBitTypeName(target)) return undefined;
+    if (from === "time" && target === "interval") return undefined;
+    if (isTimeTypeName(from) && isTimeTypeName(target)) return undefined;
+    const isNull = val === null || val === undefined;
+    const integer = target === "int4" || target === "int" || target === "integer" ? "int4" : target === "int8" || target === "bigint" ? "int8" : null;
+    if (from === "bit" && integer !== null) {
+      return { value: isNull ? null : bitStringToInteger(val as string, integer) };
+    }
+  }
+  throw new LiveSqlValidationError(`cannot cast type ${from} to ${target}${isArray ? "[]" : ""}`);
+}
+
+const PRINTED_SIZE_FUNCTIONS = new Set(["length", "octet_length", "bit_length"]);
+const TEXT_ARGUMENT_FUNCTIONS = new Set([
+  "lower", "upper", "initcap", "length", "char_length", "character_length", "octet_length", "bit_length",
+  "btrim", "trim", "ltrim", "rtrim", "substr", "substring", "left", "right", "replace", "split_part",
+  "strpos", "position", "starts_with", "reverse", "repeat", "lpad", "rpad", "regexp_replace",
+]);
+
 function evalScalarFuncCall(
   fc: FuncCall,
   tuple: TupleValues,
@@ -3649,6 +3896,20 @@ function evalScalarFuncCall(
     }
   }
 
+  if (TEXT_ARGUMENT_FUNCTIONS.has(fnName)) {
+    // A function of text given a bytea value, a bit string, a time or a uuid: these are held
+    // as the text Postgres prints, which is not what the function is asked about. The size
+    // functions count bytes and bits; the others are refused.
+    for (let i = 0; i < rawArgs.length; i++) {
+      const printed = printedScalarTypeOf(rawArgs[i], ctx.layout);
+      if (printed === undefined) continue;
+      const sized = PRINTED_SIZE_FUNCTIONS.has(fnName) && rawArgs.length === 1 && (printed === "bytea" || isBitTypeName(printed));
+      if (!sized) throw new LiveSqlValidationError(`function ${fnName}(${printed}) is not supported in live queries`);
+      const value = args[0];
+      return value === null || value === undefined ? null : sizeOfPrintedValue(fnName, printed, value as string);
+    }
+  }
+
   // Strict functions: if any argument is NULL, return NULL
   if (args.some((a) => a === null || a === undefined)) {
     return null;
@@ -3670,6 +3931,8 @@ function evalScalarFuncCall(
       return codePointLength(sqlValueToText(args[0]));
     case "octet_length":
       return Buffer.byteLength(sqlValueToText(args[0]), "utf8");
+    case "bit_length":
+      return Buffer.byteLength(sqlValueToText(args[0]), "utf8") * 8;
     case "btrim":
     case "trim": {
       const s = sqlValueToText(args[0]);

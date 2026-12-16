@@ -201,6 +201,16 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
       ["uuid", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", '"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"'],
       ["uuid", "{a0eebc999c0b4ef8bb6d6bb9bd380a11}", '"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"'],
       ["uuid", " a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "ERR"],
+      ["bit", "1010", '"1010"'],
+      ["bit", "b1010", '"1010"'],
+      ["varbit", "B", '""'],
+      ["varbit", "X1f", '"00011111"'],
+      ["varbit", "x", '""'],
+      ["varbit", "", '""'],
+      ["bit", " 1010", "ERR"],
+      ["bit", "12", "ERR"],
+      ["varbit", "xg", "ERR"],
+      ["varbit[]", "{101,b11,X3}", '["101","11","0011"]'],
       ["time", "16:05", '"16:05:00"'],
       ["time", "04:05 PM", '"16:05:00"'],
       ["time", "12:00 am", '"00:00:00"'],
@@ -581,7 +591,8 @@ const CREATE_TABLE = `
   );
   CREATE TABLE k (
     id int PRIMARY KEY,
-    u uuid, tm time, tmz timetz, by bytea, ta text[], ia int[], ua uuid[], na numeric[]
+    u uuid, tm time, tmz timetz, by bytea, ta text[], ia int[], ua uuid[], na numeric[],
+    bt bit(4), vb varbit
   )`;
 const INITIAL_ROWS = `
   INSERT INTO t VALUES
@@ -595,7 +606,10 @@ const INITIAL_ROWS = `
     (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '16:05',      '16:05+00',    'A',      '{a,b}',        '{1,2}', '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}', '{1.50}'),
     (2, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '00:30:00.5', '00:30+02',    '\\x4142', '{c}',          '{3}',   '{}',                                     '{2}'),
     (3, 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '24:00',      '23:59:59-08', '',       '{"a b",NULL}', '{}',    NULL,                                     NULL),
-    (4, NULL,                                   NULL,         NULL,          NULL,     NULL,           NULL,    NULL,                                     NULL)`;
+    (4, NULL,                                   NULL,         NULL,          NULL,     NULL,           NULL,    NULL,                                     NULL);
+  UPDATE k SET bt = B'1010', vb = B'101' WHERE id = 1;
+  UPDATE k SET bt = B'0000', vb = B'' WHERE id = 2;
+  UPDATE k SET bt = B'1111', vb = B'1010' WHERE id = 3`;
 const CHANGES = `
   BEGIN;
   INSERT INTO t VALUES
@@ -608,7 +622,9 @@ const CHANGES = `
   UPDATE t SET iv = '-72:00:00', a = 2.6750 WHERE id = 3;
   UPDATE k SET u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', tm = '4:05 PM', tmz = '18:05+02', by = '\\x41', ta = '{ a, "b" }',
     ia = '{1,2}', ua = '{A0EEBC999C0B4EF8BB6D6BB9BD380A11}', na = '{1.5}' WHERE id = 2;
-  INSERT INTO k VALUES (5, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '00:30', '00:30+02', '\\x4142', '{c,d}', '{3}', '{}', '{2}');
+  INSERT INTO k VALUES (5, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '00:30', '00:30+02', '\\x4142', '{c,d}', '{3}', '{}', '{2}', B'1010', B'11111111101');
+  UPDATE k SET bt = B'0101', vb = B'1010' WHERE id = 1;
+  UPDATE k SET tm = '23:59:59.999999', bt = B'1010', vb = B'101' WHERE id = 4;
   DELETE FROM k WHERE id = 3;
   COMMIT;`;
 
@@ -658,6 +674,50 @@ const CONSTANT_FORM_CASES: string[] = [
   "SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE tm = '04:05 PM' AND by = 'A')",
   "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM k WHERE k.id = t.id AND ta = '{ a , b }')",
   `SELECT a.id FROM k a JOIN k b ON a.u = b.u AND b.tm = '4:05 pm' AND a.u = '${UPPER_UUID}'`,
+];
+
+/**
+ * Times of day, bytea values and bit strings are held as the text Postgres prints. What is
+ * computed from them is computed from the value, not from that text: a time and an interval
+ * give a time, `length` counts bytes or bits, `B'1010'` is the bit string 1010.
+ */
+const PRINTED_VALUE_CASES: string[] = [
+  ...[
+    // A time and an interval: only the interval's hours, minutes and seconds count, and the
+    // result wraps at midnight.
+    "tm + interval '1 hour'", "tm - interval '90 minutes'", "interval '25 hours' + tm", "tm + interval '1 day 2 hours'",
+    "tm + interval '1 month'", "tm - interval '00:00:00.000001'", "tm + '1 hour'", "(tm + interval '1 hour') + interval '1 hour'",
+    "coalesce(tm, '00:00') + interval '1 minute'", "CASE WHEN id = 1 THEN tm ELSE '00:00' END + interval '1 hour'",
+    "tmz + interval '10 hours'", "tmz - interval '20 hours'", "interval '1 hour' + tmz",
+    // The difference of two times is an interval; beside a date or a timestamp a time is the
+    // interval since midnight.
+    "tm - time '00:30'", "tm - tm", "tm - '01:00'", "'01:00' - tm", "date '2024-02-29' + tm", "tm + date '2024-02-29'",
+    "date '2024-03-01' - tm", "timestamp '2024-01-01 10:00' + tm", "timestamp '2024-01-01 10:00' - tm", "-tm", "interval '1 day' - tm",
+    "tm::interval", "tm || ' h'", "tm::text || '!'", "length(tm::text)",
+    // bytea: bytes, not the characters of the hex text.
+    "length(by)", "octet_length(by)", "bit_length(by)", "by || by", "by || 'A'", "'A' || by", "by || '\\x00'::bytea",
+    "length(by || by)", "by || u::text", "by::text || '!'", "length(by::text)", "coalesce(by, '') || 'B'",
+    // Bit strings.
+    "bt", "vb", "B'1010'", "X'1f'", "bt = B'1010'", "vb = B'101'", "bt = X'A'", "bt = 'b1010'", "bt <> '1010'", "bt < B'1011'",
+    "vb > B'10'", "bt IN (B'1010', '0101')", "length(bt)", "length(vb)", "bit_length(vb)", "octet_length(vb)", "octet_length(bt)",
+    "bt || vb", "bt || '11'", "'x1' || vb", "bt & B'1100'", "bt | '0101'", "bt # X'F'", "~ bt", "~ vb", "bt << 1", "bt >> 1",
+    "vb << 2", "bt << -1", "bt >> 9", "bt::int", "bt::bigint", "B'1010'::int", "(bt || bt)::text", "bt::text",
+    "X'FFFFFFFF'::int", "X'80000000'::bigint", "bit_length(u::text)",
+  ].map(kValue),
+  ...[
+    "tm + interval '1 hour' > time '17:00'", "tm + interval '1 hour' = '17:05'", "tm - time '00:30' > interval '1 hour'",
+    "length(by) = 2", "length(by) = 0", "by || 'B' = 'AB'", "bt = B'1010'", "bt <> B'1010'", "vb = B'101'", "vb = B''",
+    "bt & B'1000' = B'1000'", "bt = ANY ('{1010,b0101}')",
+  ].map(kFilter),
+  // Through a derived table, an aggregate and a grouping, the value is still a time or a bytea.
+  "SELECT q.id, q.x + interval '1 hour' AS v, length(q.y) AS n FROM (SELECT id, tm + interval '2 hours' AS x, by || by AS y FROM k) q",
+  "SELECT max(tm) + interval '1 hour' AS v, min(tm) - interval '1 hour' AS w, sum(length(by)) AS n, count(*) FILTER (WHERE bt = X'A') AS c FROM k",
+  "SELECT tm + interval '30 minutes' AS x, count(*) AS n FROM k GROUP BY tm + interval '30 minutes'",
+  "SELECT id, lag(tm) OVER (ORDER BY id) + interval '1 hour' AS v FROM k",
+  "SELECT DISTINCT length(by) AS n FROM k",
+  // Inside a subquery, which is how a shape with a subquery filter runs.
+  "SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE length(by) = 1 AND bt = B'1010')",
+  "SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE tm + interval '1 hour' < time '02:00' OR vb = B'101')",
 ];
 
 const DERIVED_COLUMN_CASES: string[] = [
@@ -1091,6 +1151,7 @@ const ANSWERED: string[] = [
   "SELECT id, iv AS v, row_number() OVER (ORDER BY id) AS rn FROM t",
   "SELECT id, max(iv) AS v, max(a)::text AS w FROM t GROUP BY id",
   ...CONSTANT_FORM_CASES,
+  ...PRINTED_VALUE_CASES,
 ];
 
 const REFUSED: Array<[string, RegExp]> = [
@@ -1173,6 +1234,36 @@ const REFUSED: Array<[string, RegExp]> = [
   [kFilter("by = '\\x4'"), /invalid hexadecimal/],
   [kValue("tm::time(3)"), /with a precision/],
   [`SELECT id, ts::time AS v FROM t`, /to time is not supported/],
+  // What Postgres computes from a time, a bytea value or a bit string and the engine does not
+  // is refused, as is what Postgres itself rejects: nothing is computed from the text the
+  // value is held as.
+  [kValue("tm * 2"), /operator \* on a value of type time/],
+  [kValue("tm + tm"), /operator \+ on a value of type time/],
+  [kValue("tmz - tmz"), /operator - on a value of type timetz/],
+  [kValue("date '2024-01-01' + tmz"), /operator \+ on a value of type timetz/],
+  [kValue("tm + 1"), /operator \+ on a value of type time/],
+  [kValue("substring(by from 1 for 1)"), /function substring\(bytea\) is not supported/],
+  [kValue("position('\\x41'::bytea in by)"), /function position\(bytea\) is not supported/],
+  [kValue("upper(by)"), /function upper\(bytea\) is not supported/],
+  [kValue("length(tm)"), /function length\(time\) is not supported/],
+  [kValue("left(u, 3)"), /function left\(uuid\) is not supported/],
+  [kValue("substr(bt, 1, 2)"), /function substr\(bit\) is not supported/],
+  [kValue("by LIKE 'A%'"), /operator LIKE on a value of type bytea/],
+  [kValue("tm ~ '^16'"), /operator ~ on a value of type time/],
+  [kValue("by + 1"), /operator \+ on a value of type bytea/],
+  [kValue("bt & vb"), /cannot AND bit strings of different sizes/],
+  [kValue("bt | B'1'"), /cannot OR bit strings of different sizes/],
+  [kValue("bt + 1"), /operator \+ on a value of type bit/],
+  [kValue("tm::int"), /cannot cast type time to int4/],
+  [kValue("u::bytea"), /cannot cast type uuid to bytea/],
+  [kValue("vb::int"), /cannot cast type varbit to int4/],
+  [kValue("by::int"), /cannot cast type bytea to int4/],
+  [kValue("X'1FFFFFFFF'::int"), /integer out of range/],
+  // The order of two timetz values is not the order of their text, also when computed.
+  [kFilter("tmz + interval '1 hour' < '17:00+00'"), /timetz/],
+  [kFilter("tm::timetz < '17:00+00'"), /timetz/],
+  [kFilter("bt = '1012'"), /is not a valid binary digit/],
+  [kFilter("bt = 'xg'"), /is not a valid hexadecimal digit/],
   [`SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE tm = '16:05+023')`, /a form live queries do not read/],
 ];
 
@@ -1222,6 +1313,14 @@ const SUITES: Record<string, Suite> = {
       grouped(`max(s COLLATE "C")`),
       "SELECT id, c FROM t ORDER BY c",
       ...DERIVED_COLUMN_CASES,
+      // A computed time, bytea value or bit string is not text: its order needs no collation.
+      kFilter("tm + interval '1 hour' > time '17:00'"),
+      kFilter("tm + interval '1 hour' < '02:00'"),
+      kFilter("by || 'B' > 'AA'"),
+      kFilter("bt & B'1100' < B'1100'"),
+      kValue("vb > B'10'"),
+      "SELECT id FROM k ORDER BY tm + interval '1 hour' NULLS LAST, id LIMIT 2",
+      "SELECT max(tm + interval '1 hour') AS v, min(tm - interval '1 hour') AS w FROM k",
       "SELECT upper(c) AS k, count(*) AS n FROM t GROUP BY upper(c)",
       "SELECT j FROM t GROUP BY j ORDER BY j LIMIT 2",
       // COLLATE "default" does not change equality, and an outer COLLATE "C" replaces it.

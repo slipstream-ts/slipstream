@@ -36,7 +36,7 @@ import {
   roundToFloat4,
 } from "../where/numeric.ts";
 import { canonicalizeUuid } from "../where/pgtypes.ts";
-import { LiveSqlValidationError } from "./pg-ast.ts";
+import { LiveSqlValidationError, readBitStringText } from "./pg-ast.ts";
 
 export { PgNumeric };
 
@@ -2079,10 +2079,7 @@ export function readTimeInput(text: string, withZone: boolean): string {
   if (micros > MICROS_PER_DAY_NUMBER) return outOfRange();
 
   const two = (n: number): string => String(n).padStart(2, "0");
-  const wholeSeconds = Math.floor(micros / 1_000_000);
-  const rest = micros % 1_000_000;
-  let out = `${two(Math.floor(wholeSeconds / 3600))}:${two(Math.floor(wholeSeconds / 60) % 60)}:${two(wholeSeconds % 60)}`;
-  if (rest !== 0) out += `.${String(rest).padStart(6, "0").replace(/0+$/, "")}`;
+  let out = printTimeMicros(micros);
   if (!withZone) return out;
 
   // Postgres prints a zero offset as +00 whatever its sign.
@@ -2091,6 +2088,110 @@ export function readTimeInput(text: string, withZone: boolean): string {
   if (zm !== 0 || zs !== 0) out += `:${two(zm)}`;
   if (zs !== 0) out += `:${two(zs)}`;
   return out;
+}
+
+/** Microseconds since midnight as Postgres prints a time: `16:05:00`, `16:05:00.25`. */
+function printTimeMicros(micros: number): string {
+  const two = (n: number): string => String(n).padStart(2, "0");
+  const wholeSeconds = Math.floor(micros / 1_000_000);
+  const rest = micros % 1_000_000;
+  let out = `${two(Math.floor(wholeSeconds / 3600))}:${two(Math.floor(wholeSeconds / 60) % 60)}:${two(wholeSeconds % 60)}`;
+  if (rest !== 0) out += `.${String(rest).padStart(6, "0").replace(/0+$/, "")}`;
+  return out;
+}
+
+const PRINTED_TIME_RE = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?([+-]\d{2}(?::\d{2}(?::\d{2})?)?)?$/;
+
+/** A time as Postgres prints it, taken apart: microseconds since midnight, and a timetz's zone. */
+function parsePrintedTime(text: string): { micros: number; zone: string } {
+  const m = PRINTED_TIME_RE.exec(text);
+  if (!m) return fail(`invalid input syntax for type time: "${clip(text)}"`);
+  const seconds = (Number(m[1]) * 60 + Number(m[2])) * 60 + Number(m[3]);
+  return { micros: seconds * 1_000_000 + Number((m[4] ?? "").padEnd(6, "0")), zone: m[5] ?? "" };
+}
+
+/**
+ * `time + interval` and `time - interval` (`sign` -1). Only the hours, minutes and seconds of
+ * the interval count, and the result wraps at midnight: `23:00 + 2 hours` is `01:00`, and
+ * `16:05 + 1 day` is `16:05`. A timetz keeps its zone.
+ */
+export function timePlusInterval(time: string, interval: SqlInterval, sign: 1 | -1 = 1): string {
+  const { micros, zone } = parsePrintedTime(time);
+  let result = (BigInt(micros) + BigInt(sign) * interval.micros) % MICROS_PER_DAY;
+  if (result < 0n) result += MICROS_PER_DAY;
+  return printTimeMicros(Number(result)) + zone;
+}
+
+/** A time as the interval since midnight, which Postgres makes of it beside a date or a timestamp. */
+export function timeAsInterval(time: string): SqlInterval {
+  const { micros, zone } = parsePrintedTime(time);
+  if (zone !== "") fail("cannot cast type time with time zone to interval");
+  return new SqlInterval(0, 0, BigInt(micros));
+}
+
+/** `time - time`: the interval from the second to the first. */
+export function timeDifference(a: string, b: string): SqlInterval {
+  return new SqlInterval(0, 0, timeAsInterval(a).micros - timeAsInterval(b).micros);
+}
+
+/** The bytes of a bytea value, which is held as `\x` and two hex digits a byte. */
+function byteaLength(value: string): number {
+  return (value.length - 2) / 2;
+}
+
+/** `bytea || bytea`. */
+export function concatBytea(a: string, b: string): string {
+  return a + b.slice(2);
+}
+
+/**
+ * `length`, `octet_length` and `bit_length` of a bytea value or a bit string. They count
+ * bytes and bits, not the characters of the text the value is held as.
+ */
+export function sizeOfPrintedValue(fn: string, typeName: string, value: string): number {
+  if (typeName === "bytea") return fn === "bit_length" ? byteaLength(value) * 8 : byteaLength(value);
+  if (typeName === "bit" || typeName === "varbit") {
+    return fn === "octet_length" ? Math.ceil(value.length / 8) : value.length;
+  }
+  return fail(`function ${fn}(${typeName}) does not exist`);
+}
+
+/** `&`, `|`, `#` on two bit strings of one length, and `<<`, `>>` by a number of places. */
+export function bitStringOperator(op: string, l: unknown, r: unknown): string {
+  if (typeof l !== "string") return fail(`operator does not exist: ${sqlTypeNameOf(l)} ${op} bit`);
+  if (op === "<<" || op === ">>") {
+    if (typeof r !== "number" || !Number.isInteger(r)) return fail(`operator does not exist: bit ${op} ${sqlTypeNameOf(r)}`);
+    const places = op === "<<" ? r : -r;
+    const by = Math.min(Math.abs(places), l.length);
+    return places >= 0 ? l.slice(by) + "0".repeat(by) : "0".repeat(by) + l.slice(0, l.length - by);
+  }
+  if (typeof r !== "string") return fail(`operator does not exist: bit ${op} ${sqlTypeNameOf(r)}`);
+  if (l.length !== r.length) {
+    const name = op === "&" ? "AND" : op === "|" ? "OR" : "XOR";
+    return fail(`cannot ${name} bit strings of different sizes`);
+  }
+  let out = "";
+  for (let i = 0; i < l.length; i++) {
+    const a = l[i] === "1";
+    const b = r[i] === "1";
+    out += (op === "&" ? a && b : op === "|" ? a || b : a !== b) ? "1" : "0";
+  }
+  return out;
+}
+
+/** `~` on a bit string. */
+export function bitStringNot(value: string): string {
+  let out = "";
+  for (const ch of value) out += ch === "1" ? "0" : "1";
+  return out;
+}
+
+/** `bit::int4` and `bit::int8`: the bits as a two's complement number of that width. */
+export function bitStringToInteger(value: string, type: "int4" | "int8"): number | bigint {
+  const width = type === "int4" ? 32 : 64;
+  if (value.length > width) fail(type === "int4" ? "integer out of range" : "bigint out of range");
+  const signed = BigInt.asIntN(width, value === "" ? 0n : BigInt(`0b${value}`));
+  return type === "int4" ? Number(signed) : signed;
 }
 
 const HEX_DIGITS = "0123456789abcdef";
@@ -2148,14 +2249,14 @@ export function readByteaInput(text: string): string {
 }
 
 /** Types held as the text Postgres prints for which a constant can be written in other forms. */
-const TEXT_FORM_SCALAR_TYPES = new Set(["uuid", "time", "timetz", "bytea"]);
+const TEXT_FORM_SCALAR_TYPES = new Set(["uuid", "time", "timetz", "bytea", "bit", "varbit"]);
 
 /** Element types an array constant is read with; other arrays are left as they are written. */
 const ARRAY_CONSTANT_ELEMENT_TYPES = new Set([
   "int2", "int4", "int8", "numeric", "float4", "float8", "bool",
   "text", "varchar", "name",
   "date", "timestamp", "timestamptz", "interval", "json", "jsonb",
-  "uuid", "time", "timetz", "bytea",
+  "uuid", "time", "timetz", "bytea", "bit", "varbit",
 ]);
 
 /**
@@ -2173,6 +2274,7 @@ export function constantInputTypeName(typeName: string | undefined): string | un
   }
   if (name === "time without time zone") name = "time";
   else if (name === "time with time zone") name = "timetz";
+  else if (name === "bit varying") name = "varbit";
   if (dims === "") return TEXT_FORM_SCALAR_TYPES.has(name) ? name : undefined;
   return ARRAY_CONSTANT_ELEMENT_TYPES.has(name) ? `${name}[]` : undefined;
 }
@@ -2315,6 +2417,9 @@ function readScalarInput(text: string, typeName: string): unknown {
       return readTimeInput(text, true);
     case "bytea":
       return readByteaInput(text);
+    case "bit":
+    case "varbit":
+      return readBitStringText(text);
     case "text":
     case "varchar":
     case "name":

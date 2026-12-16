@@ -1555,6 +1555,11 @@ function deparsePushableSqlExpr(
     }
     const val = decodeAConst(node.A_Const);
     if (val === null || val === undefined) return "NULL";
+    if ((node.A_Const as { bsval?: unknown }).bsval !== undefined && typeof val === "string") {
+      // A bit string constant stays one: as a quoted literal it would be read as whatever
+      // stands beside it.
+      return `B'${val}'`;
+    }
     if (typeof val === "boolean") return val ? "TRUE" : "FALSE";
     if (typeof val === "number") {
       if (!Number.isFinite(val)) return null;
