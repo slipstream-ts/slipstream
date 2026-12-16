@@ -3619,7 +3619,10 @@ function extractEquiJoinPairs(
   leftLayout: RowLayout,
   rightLayout: RowLayout
 ): { equiPairs: EquiJoinPair[]; residual: Node | null } {
-  const conjuncts = flattenAndConjuncts(qual);
+  // `ROW(a, b) = ROW(c, d)` holds exactly when `a = c AND b = d` does (and likewise for IS NOT
+  // DISTINCT FROM), and Postgres resolves each field pair's comparison on its own: char(n)
+  // against varchar compares as char(n) (#309). So row keys are split into their fields.
+  const conjuncts = flattenAndConjuncts(qual).flatMap(splitRowComparison);
   const equiPairs: EquiJoinPair[] = [];
   const leftovers: Node[] = [];
 
@@ -3662,6 +3665,28 @@ function extractEquiJoinPairs(
     equiPairs,
     residual: buildAndNode(leftovers),
   };
+}
+
+/** `ROW(a, b) = ROW(c, d)` as `a = c`, `b = d` (recursively); anything else as it is. */
+function splitRowComparison(node: Node): Node[] {
+  const e = "A_Expr" in node ? node.A_Expr : undefined;
+  if (
+    !e ||
+    !(
+      (e.kind === "AEXPR_OP" && extractQualifiedNameLast(e.name) === "=") ||
+      e.kind === "AEXPR_NOT_DISTINCT"
+    )
+  ) {
+    return [node];
+  }
+  const l = e.lexpr && "RowExpr" in e.lexpr ? e.lexpr.RowExpr?.args : undefined;
+  const r = e.rexpr && "RowExpr" in e.rexpr ? e.rexpr.RowExpr?.args : undefined;
+  if (!l || !r || l.length === 0 || l.length !== r.length) return [node];
+  return l.flatMap((lf, i) =>
+    splitRowComparison({
+      A_Expr: { kind: e.kind, name: e.name, lexpr: lf, rexpr: r[i]! },
+    } as Node)
+  );
 }
 
 function flattenAndConjuncts(node: Node): Node[] {
@@ -4165,10 +4190,9 @@ function compileCorrelatedSelectOptimized(
           tableAlias: aliasName,
           name: colAliases?.[idx] ?? col.name,
           index: idx,
-          // A char(n) column is read without its padding (#309).
-          ...(isBpcharTypeName(col.typeName) && (col.dimensions ?? 0) === 0
-            ? { typeName: col.typeName }
-            : {}),
+          // Typed as in the plain correlated layout: a char(n) column is read without its
+          // padding, and a varchar one keeps char(n) comparisons with it as char(n) (#309).
+          typeName: (col.dimensions ?? 0) > 0 ? `${col.typeName}[]` : col.typeName,
         }));
         const outerSlotMap = new Map<string, number>();
         for (let c = 0; c < corrKeys.length; c++) {

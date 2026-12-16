@@ -404,6 +404,13 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape("chs IS NOT DISTINCT FROM ARRAY[ch, 'zz']"),
     rowsWhere("chs IS NOT DISTINCT FROM ARRAY[ch, 'zz']"),
     shape(`chs = '{"a  ", "zz"}'`),
+    // An array cast to char(n)[] compares as char(n)[] too.
+    shape(`chs = '{"a  ", "zz"}'::char(3)[]`),
+    shape(`chs IS NOT DISTINCT FROM '{"a  ", "zz"}'::char(3)[]`),
+    shape(`chs @> '{"a  "}'::char(3)[]`),
+    shape(`chs = '{"a", "zz"}'::bpchar[]`),
+    shape(`vcs = '{"a ", "zz"}'::varchar[]`),
+    rowsWhere(`chs = '{"a  ", "zz"}'::char(3)[]`),
     rowsWhere(`chs = '{"a  ", "zz"}'`),
     shape(`chs @> '{"a "}'`),
     {
@@ -481,6 +488,13 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     query("SELECT t.id FROM {t} JOIN {u} ON u.k = t.vc"),
     query("SELECT t.id FROM {t} JOIN {u} ON t.vc = u.k"),
     query("SELECT t.id FROM {t} WHERE EXISTS (SELECT 1 FROM {u} WHERE u.k = t.vc AND u.k = 'a ')"),
+    // The optimized correlated subquery keeps the inner varchar column's type too.
+    query("SELECT t.id FROM {t} WHERE EXISTS (SELECT 1 FROM {t} t2 WHERE t2.id = t.id AND t2.ch = t2.vc)"),
+    query("SELECT t.id FROM {t} WHERE EXISTS (SELECT 1 FROM {t} t2 WHERE t2.id = t.id AND t2.vc = t2.ch)"),
+    // Row-valued join keys compare field by field, each field as Postgres resolves it.
+    query("SELECT l.id * 100 + r.id AS id FROM {t} l JOIN {t} r ON ROW(l.ch) = ROW(r.vc)"),
+    query("SELECT l.id * 100 + r.id AS id FROM {t} l JOIN {t} r ON ROW(l.vc, l.id) = ROW(r.ch, r.id)"),
+    query("SELECT l.id * 100 + r.id AS id FROM {t} l JOIN {t} r ON ROW(l.t) = ROW(r.ch)"),
     // JSON keeps the padding (read back as text, since json output differs on main).
     valueOf("json_build_array(to_json(ch)) ->> 0"),
     valueOf("jsonb_build_array(to_jsonb(ch)) ->> 0"),

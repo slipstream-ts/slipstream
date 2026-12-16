@@ -578,7 +578,12 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       return columnValueInfo(meta);
     }
     case "cast": {
-      if (node.isArray) return OTHER;
+      if (node.isArray) {
+        // `'{"a  "}'::char(3)[]` keeps its element's flags, like a char(n)[] column (#309).
+        if (BPCHAR_NAMES.has(node.targetType)) return { type: "other", bpchar: true };
+        if (VARCHAR_NAMES.has(node.targetType)) return { type: "other", varchar: true };
+        return OTHER;
+      }
       const inner = nodeInfo(node.expr, colMap);
       const target = castTargetInfo(node.targetType, colMap);
       if (target.type !== "text") return target;
