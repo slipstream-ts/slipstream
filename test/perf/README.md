@@ -40,6 +40,7 @@ client used for setup, so the gate survives internal rewrites.
 | `subquery.perf.ts` | Shapes that filter by a subquery on a second table (`parent IN (SELECT id FROM parents WHERE owner = 7 AND active)`), the one kind of shape whose upkeep reads from Postgres again. 2,000 parents, 50 owners, 50 shapes: what creating them costs, that writes to the children, parent changes no filter looks at and parents that stop matching cost Postgres nothing, that a parent that starts to match costs one read for the one shape it belongs to, and that one transaction changing every parent costs a read per shape, not per parent. Ends by comparing what a new client receives with Postgres. |
 | `history-growth.perf.ts` | What a new client downloads after a lot has happened to a small table. 20 rows that stay while 40,000 rows come and go (a queue): a shape on the table, a shape with a filter and a live query. 500 rows updated 40,000 times: a live query on one table, one with GROUP BY and one with a join. Counts the row messages a new client reads; the limit is half of the changes written. |
 | `scaling.perf.ts` | Ratios between two sizes of the same workload: rows in a first sync, length of the log behind a catch-up read, shapes that do not match a change, table size under a live query. No baseline needed. Also 1,000 shapes on one table (cost per shape stays flat, a restart costs the same 10 statements and no client starts over) and churn: 60,000 updates to the same 200 rows must not keep growing the disk or what a new client downloads (log compaction under load). |
+| `ordered-query.perf.ts` | Keeping a live query with `ORDER BY` up to date, as an application's lists are. One changed row among 40,000, with and without `ORDER BY` (CPU per change and how long other requests wait), one row added to a newest-first list of 2,000 rows (messages a follower receives for it), and a top-10 query over 40,000 rows, which must stay as cheap as it is. |
 
 ## Baselines
 
@@ -101,6 +102,11 @@ restart. `subquery.perf.ts` has the CPU and statement costs of #164. `history-gr
 has four for #155: the `delete` message of a row that left is kept for good, so a new
 client of a 20-row table that 40,000 rows passed through reads 44,000 messages, and a
 live query with a join, whose rows are keyed by their content, keeps one for every update.
+`ordered-query.perf.ts` has three for #304: a live query with `ORDER BY` and no small
+`LIMIT` is rebuilt and compared in full for every change (about 260 ms of CPU for one
+changed row among 40,000, with nothing else answered meanwhile), and every row whose
+position shifted is sent again, so one row added to a newest-first list of 2,000 rows
+reaches each follower as 2,003 messages.
 
 Fixed since, and their markers removed: #90 (followed live queries deleted past the
 limit), #95 (a crash losing a transaction for live queries), #100 (WAL kept while synced
