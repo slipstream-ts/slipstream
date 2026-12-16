@@ -82,7 +82,7 @@ import {
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
-  returnsPaddedBpchar,
+  valueReturningStringType,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
@@ -3667,6 +3667,10 @@ function extractEquiJoinPairs(
   };
 }
 
+function withTypeName(typeName: string | undefined): { typeName?: string } {
+  return typeName === undefined ? {} : { typeName };
+}
+
 /** `ROW(a, b) = ROW(c, d)` as `a = c`, `b = d` (recursively); anything else as it is. */
 function splitRowComparison(node: Node): Node[] {
   const e = "A_Expr" in node ? node.A_Expr : undefined;
@@ -5034,8 +5038,10 @@ function compileGroupByAndAggregates(
       index: slotIdx,
       hiddenFromStar: true,
       internal: true,
-      // min/max of a char(n) value hold it padded; reads compare it without (#309).
-      ...(returnsPaddedBpchar(aggCalls[a]!, preGroupCtx) ? { typeName: "bpchar" } : {}),
+      // min/max keep their argument's string type: a char(n) value (or array) is held
+      // padded and compared without its padding, a varchar one compares with char(n) as
+      // char(n) (#309).
+      ...withTypeName(valueReturningStringType(aggCalls[a]!, preGroupCtx)),
     });
   }
 
@@ -5382,7 +5388,7 @@ function compileWindowFunctions(
         index: newSlotIdx,
         hiddenFromStar: true,
         internal: true,
-        ...(returnsPaddedBpchar(fc, winCtx) ? { typeName: "bpchar" } : {}),
+        ...withTypeName(valueReturningStringType(fc, winCtx)),
       },
     ];
     curRel = {

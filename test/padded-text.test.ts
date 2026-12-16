@@ -471,6 +471,39 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
       truth: "SELECT min(id)::text AS id, array_to_string(chs, ',', '') AS v FROM {t} WHERE chs IS NOT NULL GROUP BY chs",
       withValue: true,
     },
+    {
+      label: "live query of max(chs)",
+      path: "/v1/query",
+      params: { sql: q("SELECT min(id) AS id, max(chs) AS v FROM {t} WHERE id = 1") },
+      truth: "SELECT 1::text AS id, array_to_string(max(chs), ',', '') AS v FROM {t} WHERE id = 1",
+      withValue: true,
+    },
+    {
+      label: "live query of min(chs)",
+      path: "/v1/query",
+      params: { sql: q("SELECT min(id) AS id, min(chs) AS v FROM {t} WHERE id IN (1, 10)") },
+      truth: "SELECT 1::text AS id, array_to_string(min(chs), ',', '') AS v FROM {t} WHERE id IN (1, 10)",
+      withValue: true,
+    },
+    {
+      label: "live query of first_value(chs)",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, first_value(chs) OVER (ORDER BY id) AS v FROM {t} WHERE id = 1") },
+      truth: "SELECT id::text AS id, array_to_string(chs, ',', '') AS v FROM {t} WHERE id = 1",
+      withValue: true,
+    },
+    {
+      label: "live query of a scalar subquery of chs",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, (SELECT t2.chs FROM {t} t2 WHERE t2.id = 1) AS v FROM {t} WHERE id = 2") },
+      truth: "SELECT 2::text AS id, array_to_string(chs, ',', '') AS v FROM {t} WHERE id = 1",
+      withValue: true,
+    },
+    // A window value function returns its argument's type: first_value(vc) is varchar.
+    valueQuery("SELECT id, (ch = first_value(vc) OVER (PARTITION BY id))::text AS v FROM {t}"),
+    valueQuery("SELECT id, (first_value(vc) OVER (PARTITION BY id) = ch)::text AS v FROM {t}"),
+    valueQuery("SELECT id, (ch = lag(vc) OVER (ORDER BY id))::text AS v FROM {t}"),
+    valueQuery("SELECT id, (ch = first_value(t) OVER (PARTITION BY id))::text AS v FROM {t}"),
     // NULLIF(varchar, 'b') is text (varchar = unknown resolves to texteq), so it compares
     // with char(n) as text.
     rowsWhere("ch = nullif(vc, 'b')"),

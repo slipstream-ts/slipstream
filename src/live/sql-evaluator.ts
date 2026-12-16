@@ -1830,6 +1830,8 @@ export function evalSubLinkResult(
  * subquery, recorded when it is compiled. The subquery's bpchar values arrive trimmed.
  */
 const SUBLINK_OUTPUT_KINDS = new WeakMap<SubLink, readonly StringKind[]>();
+/** The element kinds of a subquery's char(n)[] / varchar[] output columns. */
+const SUBLINK_OUTPUT_ARRAY_KINDS = new WeakMap<SubLink, readonly StringKind[]>();
 
 export function recordSubLinkOutputKinds(subLink: SubLink, typeNames: readonly (string | undefined)[]): void {
   const kinds = typeNames.map((t): StringKind => {
@@ -1837,6 +1839,11 @@ export function recordSubLinkOutputKinds(subLink: SubLink, typeNames: readonly (
     return isBpcharTypeName(n) ? "bpchar" : n === "varchar" ? "varchar" : "other";
   });
   if (kinds.some((k) => k !== "other")) SUBLINK_OUTPUT_KINDS.set(subLink, kinds);
+  const arrayKinds = typeNames.map((t): StringKind => {
+    const n = t?.toLowerCase();
+    return n === "bpchar[]" || n === "_bpchar" ? "bpchar" : n === "varchar[]" || n === "_varchar" ? "varchar" : "other";
+  });
+  if (arrayKinds.some((k) => k !== "other")) SUBLINK_OUTPUT_ARRAY_KINDS.set(subLink, arrayKinds);
 }
 
 /**
@@ -2082,6 +2089,10 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
   }
   if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
     return SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0] === "bpchar" ? "bpchar" : "other";
+  }
+  // A scalar subquery of a char(n)[] column is a char(n)[].
+  if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
+    return SUBLINK_OUTPUT_ARRAY_KINDS.get(node.SubLink)?.[0] ?? "other";
   }
   if ("A_Indirection" in node && node.A_Indirection && subscriptKind(node.A_Indirection) === "slice") {
     const k = arrayStringKind(node.A_Indirection.arg, ctx);
@@ -2760,14 +2771,31 @@ const VALUE_RETURNING_FNS = new Set([
  * keeps its padding (min, max, lag, first_value, ...). Its slot is typed bpchar so later reads
  * compare it without the padding.
  */
-export function returnsPaddedBpchar(fc: FuncCall, ctx: EvalContext): boolean {
+/**
+ * The string type a value-returning function (min/max, lag/lead, first/last/nth_value)
+ * returns: its argument's, "bpchar", "varchar", "bpchar[]" or "varchar[]"; else undefined.
+ */
+export function valueReturningStringType(fc: FuncCall, ctx: EvalContext): string | undefined {
   const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
-  if (!VALUE_RETURNING_FNS.has(name)) return false;
+  if (!VALUE_RETURNING_FNS.has(name)) return undefined;
   const args = fc.args ?? [];
-  const k = stringKindOf(args[0], ctx);
-  if (k === "bpchar") return true;
   // lag/lead(x, n, default) take the first typed of x and default.
-  return k === "unknown" && (name === "lag" || name === "lead") && stringKindOf(args[2], ctx) === "bpchar";
+  const candidates = name === "lag" || name === "lead" ? [args[0], args[2]] : [args[0]];
+  for (const a of candidates) {
+    if (!a) continue;
+    const k = stringKindOf(a, ctx);
+    if (k === "bpchar" || k === "varchar") return k;
+    const ak = arrayStringKind(a, ctx);
+    if (ak === "bpchar" || ak === "varchar") return `${ak}[]`;
+    if (k !== "unknown") return undefined;
+  }
+  return undefined;
+}
+
+/** Whether a value-returning function returns a char(n) value or array, sent padded. */
+export function returnsPaddedBpchar(fc: FuncCall, ctx: EvalContext): boolean {
+  const t = valueReturningStringType(fc, ctx);
+  return t === "bpchar" || t === "bpchar[]";
 }
 
 export function isAggregateFuncCall(fc: FuncCall): boolean {
@@ -2912,8 +2940,13 @@ export function evaluateAggregateCall(
           }
         }
       }
-      // min/max of a char(n) value compare without the padding and return the value as it is.
-      if (bestTuple && firstArg && stringKindOf(firstArg, ctx) === "bpchar") {
+      // min/max of a char(n) value (or array) compare without the padding and return the
+      // value as it is.
+      if (
+        bestTuple &&
+        firstArg &&
+        (stringKindOf(firstArg, ctx) === "bpchar" || arrayStringKind(firstArg, ctx) === "bpchar")
+      ) {
         return evalPaddedText(firstArg, bestTuple, ctx);
       }
       return best;

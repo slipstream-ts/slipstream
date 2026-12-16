@@ -2485,7 +2485,8 @@ function applyRowDeltaToAlgebraicAccs(
       );
       // The sort key of a char(n) value has no padding; the value is kept as it is (#309).
       const valJson = encodeIvmValue(
-        spec.argExpr && stringKindOf(spec.argExpr, ctx) === "bpchar"
+        spec.argExpr &&
+          (stringKindOf(spec.argExpr, ctx) === "bpchar" || arrayStringKind(spec.argExpr, ctx) === "bpchar")
           ? evalOutputExpr(spec.argExpr, tuple, ctx)
           : val
       );
