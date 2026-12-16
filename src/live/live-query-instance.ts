@@ -221,6 +221,24 @@ const statelessJsonWireDecoder = new MessageParser({
   bool: (v) => v,
 });
 const STREAM_FLUSH_BATCH_SIZE = 2000;
+
+/**
+ * Whether `circuitKey` is a second or later copy of an equal row in a shape on a table
+ * without a key (#112).
+ *
+ * Such a table identifies a row by all of its values, so equal rows share one wire key and
+ * a client sees them as one row. Postgres keeps every copy, and deleting one leaves the
+ * others. The circuit counts copies and keys them `live/r/<hash>#<n>` (n from 0), always
+ * removing the highest first, so copy 0 goes only with the last copy. A shape follows copy
+ * 0 alone: the row appears with its first copy and leaves with its last. Tables with a key
+ * are unchanged.
+ */
+function isExtraShapeCopy(relation: RelationInfo, circuitKey: string): boolean {
+  if (!circuitKey.startsWith("live/r/")) return false;
+  if (relation.columns.length === 0 || relation.columns.some((c) => c.isKey)) return false;
+  const hash = circuitKey.lastIndexOf("#");
+  return hash >= 0 && circuitKey.slice(hash + 1) !== "0";
+}
 export const REWRITE_STAGING_PREFIX = "__lq_rewrite__:";
 export const REWRITE_COMMIT_PREFIX = "__lq_commit__:";
 
@@ -1463,6 +1481,7 @@ export class LiveQueryInstance {
 
       for (const [rawRowKey, rawRowVal] of keyedMap) {
         const primaryRel = this.shapeConfig ? this.getPrimaryRelation() : undefined;
+        if (primaryRel && isExtraShapeCopy(primaryRel, rawRowKey)) continue;
         let rowKey = rawRowKey;
         let rowVal = rawRowVal;
         if (this.shapeConfig && primaryRel) {
@@ -3003,6 +3022,14 @@ export class LiveQueryInstance {
 
     const primaryRel = this.shapeConfig ? this.getPrimaryRelation() : undefined;
     const headerRelation = this.getHeaderRelation();
+
+    if (primaryRel && this.executionMode === "dbsp") {
+      pendingOps = pendingOps.filter((op) => !isExtraShapeCopy(primaryRel, op.key));
+      if (pendingOps.length === 0) {
+        if (silent?.length) this.store.appendBatch(this.handle, [], silent, this.latestOffset);
+        return;
+      }
+    }
 
     // In DBSP mode for `/v1/shape`, coalesce same-PK `delete` + `insert` pairs
     // within a single transaction into an in-place `update` (matching Electric v1).

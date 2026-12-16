@@ -1,14 +1,21 @@
 /**
- * Tables Postgres cannot publish (#112): system catalogs, unlogged tables and temporary
- * tables. Their changes never reach logical replication, so the server refuses a shape or
- * a live query on one with a 400 that says why, instead of passing Postgres's own
- * "cannot add relation to publication" error through (which `/v1/query` answered with 500).
+ * Kinds of table from #112 that the unified engine still got wrong.
+ *
+ * - Tables Postgres cannot publish: system catalogs, unlogged tables and temporary tables.
+ *   Their changes never reach logical replication, so the server refuses a shape or a live
+ *   query on one with a 400 that says why, instead of passing Postgres's own "cannot add
+ *   relation to publication" error through (which `/v1/query` answered with 500).
+ * - Tables without a key: equal rows are one row to a client, and that row must stay in a
+ *   shape as long as Postgres still has a copy of it.
  *
  * The black-box version of these checks runs the real server against Postgres
  * (test/security/table-kinds.security.ts).
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { notSyncableMessage } from "../src/engine/key.ts";
 import {
@@ -138,5 +145,135 @@ describe("live Postgres: tables that cannot be published are refused with 400 (#
   it("an ordinary table is still served on both routes", async () => {
     assert.equal((await shape(plain)).status, 200);
     assert.equal((await query(`SELECT * FROM "${plain}"`)).status, 200);
+  });
+});
+
+describe("live Postgres: a table without a key keeps a row while Postgres has a copy (#112)", { skip: !pgAvailable }, () => {
+  const tag = Date.now().toString(36);
+  const table = `tk_nokey_${tag}`;
+  const slotName = `tk_nk_slot_${tag}`;
+  const pubName = `tk_nk_pub_${tag}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "table-kinds-"));
+  let admin: PostgresWireClient;
+  let server: RunningElectricServer | undefined;
+
+  const start = async () => {
+    server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      databaseUrl: LIVE_PG_URL,
+      slotName,
+      publicationName: pubName,
+      sqlitePath: path.join(dir, "shapes.sqlite"),
+    });
+  };
+
+  /** A client of one shape: it follows the log and keeps the rows by key. */
+  const client = { handle: "", offset: "-1", rows: new Map<string, Record<string, unknown>>(), keys: new Set<string>() };
+
+  const poll = async (): Promise<void> => {
+    for (;;) {
+      const url = `${server!.url}/v1/shape?table=${table}&offset=${client.offset}` +
+        (client.handle ? `&handle=${client.handle}` : "");
+      const res = await fetch(url);
+      assert.equal(res.status, 200, await res.clone().text());
+      client.handle = res.headers.get("electric-handle")!;
+      client.offset = res.headers.get("electric-offset")!;
+      const messages = (await res.json()) as Array<{
+        key?: string;
+        value?: Record<string, unknown>;
+        headers: { operation?: string; control?: string };
+      }>;
+      let upToDate = res.headers.has("electric-up-to-date");
+      for (const m of messages) {
+        if (m.headers.control === "up-to-date") upToDate = true;
+        if (!m.key) continue;
+        client.keys.add(m.key);
+        if (m.headers.operation === "delete") client.rows.delete(m.key);
+        else client.rows.set(m.key, { ...client.rows.get(m.key), ...m.value });
+      }
+      if (upToDate) return;
+    }
+  };
+
+  /** Runs `sql`, then a marker insert, and follows the shape until the marker arrives. */
+  let marker = 1000;
+  const write = async (sql: string): Promise<void> => {
+    const m = marker++;
+    await admin.query(`${sql}; INSERT INTO "${table}" VALUES (${m}, 'marker')`);
+    const deadline = Date.now() + 10_000;
+    while (![...client.rows.values()].some((r) => String(r.a) === String(m))) {
+      assert.ok(Date.now() < deadline, `marker ${m} never arrived`);
+      await poll();
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+
+  const rowsShown = () =>
+    [...client.rows.values()]
+      .filter((r) => r.b !== "marker")
+      .map((r) => `${r.a}:${r.b}`)
+      .sort();
+
+  const deleteOneCopy = (a: number) =>
+    `DELETE FROM "${table}" WHERE ctid = (SELECT min(ctid) FROM "${table}" WHERE a = ${a})`;
+
+  before(async () => {
+    admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    await admin.connect();
+    await admin.query(
+      `CREATE TABLE "${table}" (a int, b text);
+       INSERT INTO "${table}" VALUES (1, 'x'), (1, 'x'), (2, 'y')`
+    );
+    await start();
+  });
+
+  after(async () => {
+    await server?.stop();
+    if (admin) {
+      await admin.query(`DROP TABLE IF EXISTS "${table}"`).catch(() => {});
+      await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
+      await admin.query(`DROP PUBLICATION IF EXISTS "${pubName}"`).catch(() => {});
+      await admin.close().catch(() => {});
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("shows equal rows as one row", async () => {
+    await poll();
+    assert.deepEqual(rowsShown(), ["1:x", "2:y"]);
+  });
+
+  it("keeps the row when one of two copies is deleted, and drops it with the last", async () => {
+    await write(deleteOneCopy(1));
+    assert.deepEqual(rowsShown(), ["1:x", "2:y"]);
+    await write(deleteOneCopy(1));
+    assert.deepEqual(rowsShown(), ["2:y"]);
+  });
+
+  it("follows copies through inserts and updates", async () => {
+    await write(`INSERT INTO "${table}" VALUES (2, 'y')`);
+    assert.deepEqual(rowsShown(), ["2:y"]);
+    await write(`UPDATE "${table}" SET b = 'z' WHERE a = 2`);
+    assert.deepEqual(rowsShown(), ["2:z"]);
+    // One copy moves away: the other keeps the row.
+    await write(`UPDATE "${table}" SET b = 'w' WHERE ctid = (SELECT min(ctid) FROM "${table}" WHERE a = 2)`);
+    assert.deepEqual(rowsShown(), ["2:w", "2:z"]);
+    await write(`UPDATE "${table}" SET b = 'z' WHERE b = 'w'`);
+    assert.deepEqual(rowsShown(), ["2:z"]);
+  });
+
+  it("still counts the copies after a restart", async () => {
+    await server!.stop();
+    server = undefined;
+    await start();
+    await write(deleteOneCopy(2));
+    assert.deepEqual(rowsShown(), ["2:z"]);
+    await write(deleteOneCopy(2));
+    assert.deepEqual(rowsShown(), []);
+  });
+
+  it("gives a client no key that is not a row's own", () => {
+    for (const key of client.keys) assert.doesNotMatch(key, /#|live\//);
   });
 });
