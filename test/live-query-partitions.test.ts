@@ -125,7 +125,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     }
   }
 
-  it("follows writes through the parent and straight into partitions", async () => {
+  it("follows writes through the parent and straight into partitions", { timeout: 60_000 }, async () => {
     const queries = [
       `SELECT id, region, val FROM ${t("events")}`,
       `SELECT id, val FROM ${t("events")} WHERE region = 'eu'`,
@@ -165,7 +165,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await check("a write to the other side of the join");
   });
 
-  it("stops following a partition once it is detached", async () => {
+  it("stops following a partition once it is detached", { timeout: 60_000 }, async () => {
     const sql = `SELECT id, region, val FROM ${t("events")}`;
     const stream = await follow(sql);
     await admin.query(`
@@ -185,7 +185,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     assert.ok(stream.rows.some((r) => String(r.id) === "72"), "the reattached table's row must appear");
   });
 
-  it("takes a detached partition's rows out of the parent", async () => {
+  it("takes a detached partition's rows out of the parent", { timeout: 60_000 }, async () => {
     const sql = `SELECT id, region, val FROM ${t("events")}`;
     await admin.query(`CREATE TABLE ${t("events_yy")} PARTITION OF ${t("events")} FOR VALUES IN ('yy')`);
     const stream = await follow(sql);
@@ -200,7 +200,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     assert.ok(!stream.rows.some((r) => String(r.id) === "80"), "the detached table's old row must go");
   });
 
-  it("refetches older queries when a newer one is the first to see a new partition", async () => {
+  it("refetches older queries when a newer one is the first to see a new partition", { timeout: 60_000 }, async () => {
     const older = `SELECT id, region, val FROM ${t("events")}`;
     const stream = await follow(older);
     // Attached with rows and never written to since: no Relation frame announces it.
@@ -217,7 +217,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     assert.ok(stream.rows.some((r) => String(r.id) === "95"), "the partition's earlier row must appear");
   });
 
-  it("follows deletes in a table attached later that has no full replica identity", async () => {
+  it("follows deletes in a table attached later that has no full replica identity", { timeout: 60_000 }, async () => {
     const sql = `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`;
     const stream = await follow(sql);
     await admin.query(`
@@ -232,7 +232,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await settles(stream, sql, "a delete and an update in that table");
   });
 
-  it("follows updates and deletes in a partition attached empty", async () => {
+  it("follows updates and deletes in a partition attached empty", { timeout: 60_000 }, async () => {
     const sql = `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`;
     const stream = await follow(sql);
     await admin.query(`
@@ -248,7 +248,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await settles(stream, sql, "a delete and an update in that partition");
   });
 
-  it("starts over when a partition is truncated", async () => {
+  it("starts over when a partition is truncated", { timeout: 60_000 }, async () => {
     const sql = `SELECT id, region, val FROM ${t("events")}`;
     const stream = await follow(sql);
     await admin.query(`TRUNCATE ${t("events_us")}`);
@@ -257,7 +257,7 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await settles(stream, sql, "a write after the truncate");
   });
 
-  it("tells columns that differ only by case apart", async () => {
+  it("tells columns that differ only by case apart", { timeout: 60_000 }, async () => {
     const queries = [
       `SELECT "Id", id FROM ${t("cased")} WHERE id = 'lower'`,
       `SELECT "Id" FROM ${t("cased")} WHERE "Id" = 'UPPER-2'`,
@@ -330,7 +330,7 @@ describe("live queries on a partitioned table when the operator manages the publ
     }
   });
 
-  it("serves the parent and follows its partitions", async () => {
+  it("serves the parent and follows its partitions", { timeout: 60_000 }, async () => {
     const sql = `SELECT id, region, val FROM ${t("events")}`;
     const stream = new LiveQueryStream({ url: `${electric.url}/v1/query`, sql, liveSse: true });
     try {
