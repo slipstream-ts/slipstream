@@ -153,6 +153,73 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     for (const [input, output] of inputs) assert.equal(show(() => IV(input)), `${output}:interval`, input);
   });
 
+  it("reads time, bytea and array constants the way Postgres does, or refuses them", () => {
+    // Answers measured on Postgres 16 (TimeZone UTC). "ERR" is an input Postgres rejects.
+    const read = (text: string, type: string): string => {
+      try {
+        return JSON.stringify(V.readConstantInput(text, type), (_key, v) =>
+          v !== null && typeof v === "object" && !Array.isArray(v) ? V.sqlValueToText(v, true) : v
+        );
+      } catch {
+        return "ERR";
+      }
+    };
+    const cases: Array<[type: string, text: string, want: string]> = [
+      ["uuid", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", '"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"'],
+      ["uuid", "{a0eebc999c0b4ef8bb6d6bb9bd380a11}", '"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"'],
+      ["uuid", " a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "ERR"],
+      ["time", "16:05", '"16:05:00"'],
+      ["time", "04:05 PM", '"16:05:00"'],
+      ["time", "12:00 am", '"00:00:00"'],
+      ["time", "160500.25", '"16:05:00.25"'],
+      ["time", "T1605", '"16:05:00"'],
+      ["time", "16:05:60", '"16:06:00"'],
+      ["time", "24:00", '"24:00:00"'],
+      ["time", "16:05+02", '"16:05:00"'],
+      ["time", " 16:5 ", '"16:05:00"'],
+      ["time", "24:00:01", "ERR"],
+      ["time", "16:05 PM", "ERR"],
+      ["time", "16", "ERR"],
+      ["time", "16:05+16", "ERR"],
+      ["time", "noon", "ERR"],
+      ["timetz", "16:05", '"16:05:00+00"'],
+      ["timetz", "16:05+0230", '"16:05:00+02:30"'],
+      ["timetz", "16:05 -8", '"16:05:00-08"'],
+      ["timetz", "16:05 z", '"16:05:00+00"'],
+      ["timetz", "16:05-00", '"16:05:00+00"'],
+      ["timetz", "16:05+02:30:15", '"16:05:00+02:30:15"'],
+      ["bytea", "A", '"\\\\x41"'],
+      ["bytea", "\\x 41 4a", '"\\\\x414a"'],
+      ["bytea", "a\\\\\\101", '"\\\\x615c41"'],
+      ["bytea", "é", '"\\\\xc3a9"'],
+      ["bytea", "\\x4", "ERR"],
+      ["bytea", "\\400", "ERR"],
+      ["bytea", "a\\b", "ERR"],
+      ["text[]", '{ a , "b c" , NULL, "NULL", d\\,e }', '["a","b c",null,"NULL","d,e"]'],
+      ["text[]", "{}", "[]"],
+      ["text[]", "{{a,b},{c,d}}", '[["a","b"],["c","d"]]'],
+      ["text[]", "{a,}", "ERR"],
+      ["text[]", "{a}x", "ERR"],
+      ["text[]", "{{a},{b,c}}", "ERR"],
+      ["text[]", "a", "ERR"],
+      ["int4[]", "{ 1, 02 ,-3}", "[1,2,-3]"],
+      ["int4[]", "{1,x}", "ERR"],
+      ["numeric[]", "{1.50, 2}", '["1.50","2"]'],
+      ["uuid[]", "{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}", '["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"]'],
+      ["time[]", '{4:05 pm,"00:30"}', '["16:05:00","00:30:00"]'],
+    ];
+    for (const [type, text, want] of cases) assert.equal(read(text, type), want, `${type} ${JSON.stringify(text)}`);
+    // Forms Postgres reads by rules the engine does not follow are refused, not guessed.
+    for (const text of ["16:05+023", "4:05 PM-8", "1605-03:30", "16:05:00.1234567", "4:05 PMZ"]) {
+      assert.throws(() => V.readConstantInput(text, "time"), /live queries do not read/, text);
+    }
+    assert.throws(() => V.readConstantInput("[0:1]={1,2}", "int4[]"), /explicit bounds/);
+    assert.equal(V.constantInputTypeName("time without time zone"), "time");
+    assert.equal(V.constantInputTypeName("UUID[]"), "uuid[]");
+    assert.equal(V.constantInputTypeName("int4"), undefined);
+    assert.equal(V.constantInputTypeName("inet[]"), undefined);
+  });
+
   it("sum and avg stay exact, also after a row is taken out again", () => {
     const ints = V.newSumState();
     for (const v of [1, 2, 3]) V.sumStateAdd(ints, "sum", v, 1);
@@ -478,6 +545,10 @@ const CREATE_TABLE = `
     a numeric, p numeric, i int, j int, big bigint, f float8, r real,
     s text, c text COLLATE "C", d date, ts timestamp, tz timestamptz, iv interval, flag bool, n int,
     g float8
+  );
+  CREATE TABLE k (
+    id int PRIMARY KEY,
+    u uuid, tm time, tmz timetz, by bytea, ta text[], ia int[], ua uuid[], na numeric[]
   )`;
 const INITIAL_ROWS = `
   INSERT INTO t VALUES
@@ -486,7 +557,12 @@ const INITIAL_ROWS = `
     (3, 2.675, 0.000000000000000001,    30000, 1, -4611686018427387904, -2.5,  -1.5, 'cherry pie', 'cherry pie', '2023-12-31', '1999-12-31 23:59:59.999999', '1999-12-31 23:59:59.999999+00', '-3 days',          NULL,  0, 9007199254740992),
     (4, -2.5,  123456789012345678,      0,     3, 1,                    0.25,  3.25, '',           '',           '2024-03-31', '2024-03-31 10:00:00',      '2024-06-15 12:00:00+00',        '36:00:00',         true,  -3, NULL),
     (5, 3.50,  -0.00000001,             1,     3, 2,                    1e300, 1e10, '日本 go',     '日本 go',     '0001-01-01', '2024-01-01 00:00:00',      '2038-01-19 03:14:08+00',        '1 year 2 mons',    false, 10, -2.5),
-    (6, NULL,  NULL,                    NULL,  1, NULL,                 NULL,  NULL, NULL,         NULL,         NULL,         NULL,                       NULL,                            NULL,               NULL,  NULL, NULL)`;
+    (6, NULL,  NULL,                    NULL,  1, NULL,                 NULL,  NULL, NULL,         NULL,         NULL,         NULL,                       NULL,                            NULL,               NULL,  NULL, NULL);
+  INSERT INTO k VALUES
+    (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '16:05',      '16:05+00',    'A',      '{a,b}',        '{1,2}', '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}', '{1.50}'),
+    (2, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '00:30:00.5', '00:30+02',    '\\x4142', '{c}',          '{3}',   '{}',                                     '{2}'),
+    (3, 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '24:00',      '23:59:59-08', '',       '{"a b",NULL}', '{}',    NULL,                                     NULL),
+    (4, NULL,                                   NULL,         NULL,          NULL,     NULL,           NULL,    NULL,                                     NULL)`;
 const CHANGES = `
   BEGIN;
   INSERT INTO t VALUES
@@ -497,12 +573,59 @@ const CHANGES = `
   DELETE FROM t WHERE id = 4;
   -- The same values written another way: they compare equal and print differently.
   UPDATE t SET iv = '-72:00:00', a = 2.6750 WHERE id = 3;
+  UPDATE k SET u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', tm = '4:05 PM', tmz = '18:05+02', by = '\\x41', ta = '{ a, "b" }',
+    ia = '{1,2}', ua = '{A0EEBC999C0B4EF8BB6D6BB9BD380A11}', na = '{1.5}' WHERE id = 2;
+  INSERT INTO k VALUES (5, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '00:30', '00:30+02', '\\x4142', '{c,d}', '{3}', '{}', '{2}');
+  DELETE FROM k WHERE id = 3;
   COMMIT;`;
 
 const value = (expr: string) => `SELECT id, ${expr} AS v FROM t`;
 const filter = (cond: string) => `SELECT id FROM t WHERE ${cond}`;
 const grouped = (expr: string) => `SELECT j, ${expr} AS v FROM t GROUP BY j`;
 const top = (order: string) => `SELECT id FROM t ORDER BY ${order}`;
+const kFilter = (cond: string) => `SELECT id FROM k WHERE ${cond}`;
+const kValue = (expr: string) => `SELECT id, ${expr} AS v FROM k`;
+
+const UPPER_UUID = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
+
+/**
+ * A quoted constant beside a uuid, time, timetz, bytea or array expression is a value of that
+ * type, however it is written: Postgres reads it with the type's input function, and the
+ * engine holds the text Postgres prints.
+ */
+const CONSTANT_FORM_CASES: string[] = [
+  ...[
+    `u = '${UPPER_UUID}'`, `u <> '{${UPPER_UUID}}'`, "u = 'a0eebc999c0b4ef8bb6d6bb9bd380a11'", `u IN ('${UPPER_UUID}', 'C0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')`,
+    `u = ANY ('{${UPPER_UUID}}')`, `u <> ALL ('{${UPPER_UUID},b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}')`, `'${UPPER_UUID}' = ANY (ua)`,
+    `ua = '{ ${UPPER_UUID} }'`, `ua @> '{${UPPER_UUID}}'`, `ua[1] = '${UPPER_UUID}'`, `u IS NOT DISTINCT FROM '${UPPER_UUID}'`,
+    `u IS DISTINCT FROM '${UPPER_UUID}'`, `u = '${UPPER_UUID}'::uuid`, `u > 'B0000000-0000-0000-0000-000000000000'`,
+    `u BETWEEN '${UPPER_UUID}' AND 'B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'`, `(u, id) IN (('${UPPER_UUID}', 1), ('${UPPER_UUID}', 2))`,
+    `'${UPPER_UUID}' IN (SELECT u FROM k k2 WHERE k2.id = k.id)`, `id > 1 AND u = '${UPPER_UUID}'`,
+    // Times of day.
+    "tm = '16:05'", "tm = '04:05 PM'", "tm = '160500'", "tm = 'T1605'", "tm < '4:05 pm'", "tm BETWEEN '00:00' AND '0100'",
+    "tm = '16:05'::time", "tm = time '24:00'", "tm >= '00:30:00.5'", "tm = '16:05:00+02'", "tm = ' 16:5 '", "tm IN ('16:05:00.000', '0:30')",
+    "tm <> '16:05:60'", "tm = '16:04:60'",
+    "tmz = '16:05'", "tmz = '16:05+00'", "tmz = '18:05+02'", "tmz = '16:05 Z'", "tmz <> '00:30+02'", "tmz IN ('16:05', '00:30:00+02:00')",
+    "tmz = '16:05-0000'", "tmz = '23:59:59 -8'", "tmz = '16:05'::timetz",
+    // Bytes, in the hex and the escape form.
+    "by = 'A'", "by <> 'A'", "by = '\\x41'", "by = '\\101'", "by = '\\x 41 42'", "by > 'A'", "by = ''", "by = 'A'::bytea", "by IN ('A', '\\x4142')",
+    "by BETWEEN 'A' AND 'AB'",
+    // Arrays.
+    `ta = '{"a","b"}'`, "ta = '{ a , b }'", "ta <> '{c}'", "ta @> '{a}'", "ta && '{c,d}'", "ta <@ '{a,b,z}'", `ta = '{"a b",NULL}'`,
+    `ta = '{a b,null}'`, "ta = '{a\\,b}'", "ia = '{ 1, 2 }'", "ia <> '{ 1, 2 }'", "ia = '{}'", "ia @> '{1}'", "ia && '{ 3 , 9 }'", "ia = '{+1,02}'",
+    "na = '{1.5}'", "na = '{ 1.500 }'", "ia = ARRAY['1', '2']::int[]", "ia IS DISTINCT FROM '{3}'",
+  ].map(kFilter),
+  ...[
+    `coalesce(u, '${UPPER_UUID}')`, `CASE u WHEN '${UPPER_UUID}' THEN 1 ELSE 0 END`, `nullif(u, '${UPPER_UUID}')`,
+    "coalesce(tm, '4:05 pm')", "nullif('16:05', tm)", "tmz::time", "tm::timetz", "'4:05 pm'::time", "coalesce(ta, '{ x }') = '{x}'",
+    "u = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' OR tm = '1605'",
+  ].map(kValue),
+  // The same inside a subquery, which is how a shape with a subquery filter runs.
+  `SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE u = '${UPPER_UUID}')`,
+  "SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE tm = '04:05 PM' AND by = 'A')",
+  "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM k WHERE k.id = t.id AND ta = '{ a , b }')",
+  `SELECT a.id FROM k a JOIN k b ON a.u = b.u AND b.tm = '4:05 pm' AND a.u = '${UPPER_UUID}'`,
+];
 
 const DERIVED_COLUMN_CASES: string[] = [
   "SELECT q.id, coalesce(q.x, 0.0) / 2 AS v FROM (SELECT id, i + 0 AS x FROM t) q",
@@ -896,6 +1019,7 @@ const ANSWERED: string[] = [
   "SELECT t.id, t.iv AS v, q.c FROM t LEFT JOIN (SELECT 5 AS c) q ON q.c = t.id",
   "SELECT id, iv AS v, row_number() OVER (ORDER BY id) AS rn FROM t",
   "SELECT id, max(iv) AS v, max(a)::text AS w FROM t GROUP BY id",
+  ...CONSTANT_FORM_CASES,
 ];
 
 const REFUSED: Array<[string, RegExp]> = [
@@ -951,6 +1075,26 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("to_jsonb(i) < jsonb_build_array(j)"), /jsonb arrays and objects/],
   [value("to_jsonb(i) = 'nope'"), /invalid input syntax for type json/],
   [value("coalesce(to_jsonb(n), 'nope')::text"), /invalid input syntax for type json/],
+  // Constants beside a uuid, time, bytea or array column that Postgres rejects, or that it
+  // reads by rules the engine does not follow: refused when the query is created, also where
+  // no row reaches the comparison.
+  [kFilter("u = 'x'"), /invalid input syntax for type uuid/],
+  [kFilter("tm = '25:00'"), /out of range/],
+  [kFilter("tm = '16:05+023'"), /a form live queries do not read/],
+  [kFilter("id = 99 AND tm = '16:05+023'"), /a form live queries do not read/],
+  [kFilter("tm = '4:05 PM-8'"), /a form live queries do not read/],
+  [kFilter("tm = '16:05:00.1234567'"), /a form live queries do not read/],
+  [kFilter("tmz = '16:05+02:3'"), /a form live queries do not read/],
+  [kFilter("tmz < '17:00'"), /timetz/],
+  [kFilter("ia = '[0:1]={1,2}'"), /explicit bounds/],
+  [kFilter("id = 99 AND ia = ANY ('[0:1]={{1,2}}')"), /could not find array type/],
+  [kFilter("ta = '{a,}'"), /malformed array literal/],
+  [kFilter("ia = ANY ('{{1,2},{3,4}}')"), /could not find array type/],
+  [kFilter("ia = '{1,x}'"), /invalid input syntax for type integer/],
+  [kFilter("by = '\\x4'"), /invalid hexadecimal/],
+  [kValue("tm::time(3)"), /with a precision/],
+  [`SELECT id, ts::time AS v FROM t`, /to time is not supported/],
+  [`SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE tm = '16:05+023')`, /a form live queries do not read/],
 ];
 
 const SUITES: Record<string, Suite> = {

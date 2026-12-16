@@ -62,6 +62,33 @@ const docsRel: RelationInfo = {
   ],
 };
 
+/** uuid, time, bytea and array columns, which the engine holds as the text Postgres prints. */
+const thingsRel: RelationInfo = {
+  oid: 3004,
+  schema: "public",
+  table: "things",
+  replicaIdentity: "f",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "u", typeOid: 2950, typeName: "uuid", typeMod: -1, isKey: false },
+    { name: "tm", typeOid: 1083, typeName: "time", typeMod: -1, isKey: false },
+    { name: "by", typeOid: 17, typeName: "bytea", typeMod: -1, isKey: false },
+    { name: "ta", typeOid: 1009, typeName: "text", typeMod: -1, isKey: false, dimensions: 1 },
+    { name: "ia", typeOid: 1007, typeName: "int4", typeMod: -1, isKey: false, dimensions: 1 },
+  ],
+};
+
+const itemsRel: RelationInfo = {
+  oid: 3005,
+  schema: "public",
+  table: "items",
+  replicaIdentity: "f",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+    { name: "ref", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+  ],
+};
+
 function provider(
   data: Record<string, { relation: RelationInfo; rows: RowData[] }>
 ): SnapshotProvider {
@@ -89,10 +116,12 @@ async function read(
   handler: (req: Request) => Promise<Response>,
   table: string,
   where: string,
-  position?: { handle: string; offset: string }
+  position?: { handle: string; offset: string },
+  whereParams: Record<string, string> = {}
 ): Promise<{ changes: Message[]; handle: string; offset: string }> {
   const params = new URLSearchParams({ table, where, offset: position?.offset ?? "-1" });
   if (position) params.set("handle", position.handle);
+  for (const [number, value] of Object.entries(whereParams)) params.set(`params[${number}]`, value);
   const res = await handler(new Request(`http://localhost/v1/shape?${params}`));
   const text = await res.text();
   assert.equal(res.status, 200, text);
@@ -289,6 +318,99 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
       assert.equal(second.changes[0]!.key, '"public"."prices"/"1"');
       assert.equal(second.changes[0]!.headers.operation, "update");
       assert.deepEqual(second.changes[0]!.value, { pk: "1", n: "1.5", na: "{1.500}", f: "-0" });
+    } finally {
+      liveQueryManager.close();
+      store.close();
+    }
+  });
+
+  it("reads a value in a subquery condition as the column's type, however it is written", async () => {
+    // Issue 310: inside a subquery these were compared as text, so a uuid in upper case, a
+    // time written 16:05 or an array written with blanks selected no row.
+    const UUID = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    const things: RowData[] = [
+      { id: "1", u: UUID, tm: "16:05:00", by: "\\x41", ta: "{a,b}", ia: "{1,2}" },
+      { id: "2", u: "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", tm: "00:30:00", by: "\\x4142", ta: "{c}", ia: "{3}" },
+      { id: "3", u: null, tm: null, by: null, ta: null, ia: null },
+    ];
+    const items: RowData[] = [
+      { id: "10", ref: "1" },
+      { id: "20", ref: "2" },
+      { id: "30", ref: "3" },
+    ];
+    const conditions: Array<[condition: string, params?: Record<string, string>]> = [
+      [`u = '${UUID.toUpperCase()}'`],
+      [`u = '{${UUID.replaceAll("-", "")}}'`],
+      ["u = $1", { 1: UUID.toUpperCase() }],
+      [`u IN ('${UUID.toUpperCase()}')`],
+      [`u = ANY ('{${UUID.toUpperCase()}}')`],
+      ["tm = '16:05'"],
+      ["tm = '04:05 PM'"],
+      ["tm = $1", { 1: "160500" }],
+      ["tm <> '0:30' AND tm > '00:30:00'"],
+      ["by = 'A'"],
+      ["by = '\\x41'"],
+      [`ta = '{ a , "b" }'`],
+      ["ta @> '{b}' AND ta && '{a,z}'"],
+      ["ia = '{ 1, 2 }'"],
+      ["ia = $1", { 1: "{1 , 2}" }],
+      ["NOT (ia <> '{ 1, 2 }')"],
+    ];
+    const store = new SqliteShapeLogStore(":memory:");
+    const liveQueryManager = new LiveQueryManager({
+      store,
+      snapshotProvider: provider({
+        "public.things": { relation: thingsRel, rows: things },
+        "public.items": { relation: itemsRel, rows: items },
+      }),
+    });
+    const handler = createElectricHttpHandler({ liveQueryManager });
+    try {
+      const positions = new Map<string, { handle: string; offset: string }>();
+      for (const [condition, params] of conditions) {
+        const where = `ref IN (SELECT id FROM things WHERE ${condition})`;
+        const first = await read(handler, "items", where, undefined, params);
+        assert.deepEqual(first.changes.map((m) => m.key), ['"public"."items"/"10"'], condition);
+        positions.set(condition, first);
+      }
+
+      // Row 2 takes the values of row 1, written another way; row 1 gets other values.
+      await liveQueryManager.applyTransaction({
+        xid: 51,
+        lsn: 300n,
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "update",
+            relation: thingsRel,
+            oldRow: { ...things[1]! },
+            keyRow: { id: "2" },
+            newRow: { id: "2", u: UUID, tm: "16:05:00", by: "\\x41", ta: "{a,b}", ia: "{1,2}" },
+            unchangedToastColumns: new Set(),
+          },
+          {
+            kind: "update",
+            relation: thingsRel,
+            oldRow: { ...things[0]! },
+            keyRow: { id: "1" },
+            newRow: { id: "1", u: "c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", tm: "00:30:00", by: "\\x", ta: "{}", ia: "{2,1}" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+      for (const [condition, params] of conditions) {
+        const where = `ref IN (SELECT id FROM things WHERE ${condition})`;
+        const next = await read(handler, "items", where, positions.get(condition), params);
+        const operations = next.changes.map((m) => `${m.headers.operation} ${m.key}`).sort();
+        assert.deepEqual(operations, ['delete "public"."items"/"10"', 'insert "public"."items"/"20"'], condition);
+      }
+
+      // A value the engine cannot read as the column's type is refused when the shape is made.
+      for (const condition of ["tm = '16:05+023'", "u = 'nope'", "ia = '[0:1]={1,2}'", "ta = '{a,}'", "by = '\\x4'"]) {
+        const params = new URLSearchParams({ table: "items", offset: "-1", where: `ref IN (SELECT id FROM things WHERE ${condition})` });
+        const res = await handler(new Request(`http://localhost/v1/shape?${params}`));
+        assert.equal(res.status, 400, `${condition}: ${await res.text()}`);
+      }
     } finally {
       liveQueryManager.close();
       store.close();

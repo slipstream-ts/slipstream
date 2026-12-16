@@ -31,6 +31,7 @@ import {
 } from "./shape-adapter.ts";
 import { ShapeValidationError } from "../engine/key.ts";
 import { findShapeSubqueryProblems } from "./shape-subquery-checks.ts";
+import { canonicalizeUuid } from "../where/pgtypes.ts";
 import { restoreWhereConstants } from "../where/constants.ts";
 import {
   compileWhereClause,
@@ -4615,8 +4616,14 @@ export class LiveQueryManager {
           const tName = colInfo.typeName.toLowerCase();
           if (!EXACT_EQUALITY_PARTITION_TYPES.has(tName)) continue;
 
-          const coercedVal = coerceTypedValue(cand.rawValue, colInfo.typeName, 0);
+          let coercedVal = coerceTypedValue(cand.rawValue, colInfo.typeName, 0);
           if (coercedVal === null || coercedVal === undefined) continue;
+          if (tName === "uuid") {
+            // Changes are routed by the text Postgres prints for the row's value, so a uuid
+            // written in upper case or without dashes is routed by its canonical text.
+            coercedVal = typeof coercedVal === "string" ? canonicalizeUuid(coercedVal) : null;
+            if (coercedVal === null) continue;
+          }
           if (typeof coercedVal === "number" && !Number.isFinite(coercedVal)) {
             continue;
           }

@@ -35,6 +35,7 @@ import {
   castTemporal,
   coerceTextLike,
   compareSqlNumbers,
+  constantInputTypeName,
   isJsonContainer,
   jsonbText,
   isSqlNumber,
@@ -44,6 +45,7 @@ import {
   parseIntervalInput,
   parseJsonDocument,
   parseTemporalInput,
+  readConstantInput,
   PgNumeric,
   sqlAbs,
   sqlAge,
@@ -1242,12 +1244,13 @@ export function evalSqlExpr(
       if (!("CaseWhen" in wNode) || !wNode.CaseWhen) continue;
       const cw = wNode.CaseWhen;
       if (hasSwitchArg) {
-        const candidate = evalSqlExpr(cw.expr, tuple, ctx);
+        const candidate = readAsOperandOf(evalSqlExpr(cw.expr, tuple, ctx), cw.expr, node.CaseExpr.arg, ctx.layout);
+        const switched = readAsOperandOf(switchVal, node.CaseExpr.arg, cw.expr, ctx.layout);
         const eq =
           node.CaseExpr.arg && cw.expr
-            ? jsonbComparison("=", switchVal, candidate, node.CaseExpr.arg, cw.expr, ctx)
+            ? jsonbComparison("=", switched, candidate, node.CaseExpr.arg, cw.expr, ctx)
             : undefined;
-        if ((eq === undefined ? sqlCompareTriBool("=", switchVal, candidate) : eq) === true) {
+        if ((eq === undefined ? sqlCompareTriBool("=", switched, candidate) : eq) === true) {
           return toBranchType(evalSqlExpr(cw.result, tuple, ctx), node, ctx.layout, cw.result);
         }
       } else {
@@ -1729,7 +1732,12 @@ export function evalSubLinkResult(
     return isAll;
   }
 
-  const lhs = evalSqlExpr(subLink.testexpr, tuple, ctx);
+  let lhs = evalSqlExpr(subLink.testexpr, tuple, ctx);
+  if (typeof lhs === "string" && subLink.testexpr && isUntypedOperand(subLink.testexpr, ctx.layout)) {
+    // `'A0EE...' IN (SELECT u ...)`: the constant is a value of the subquery column's type.
+    const typeName = constantInputTypeName(sublinkColumnTypeNames.get(subLink));
+    if (typeName !== undefined) lhs = readConstantInput(lhs, typeName);
+  }
   const rawOp = extractQualifiedNameLast(subLink.operName) || "=";
   const op = normalizeComparisonOp(rawOp);
 
@@ -2064,6 +2072,14 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
  * is read from the slot grouping put it in, and its operands are no longer in the layout.
  */
 const declaredStaticTypeNames = new WeakMap<object, string>();
+
+const sublinkColumnTypeNames = new WeakMap<object, string>();
+
+/** Records the type of the one column an `x IN (SELECT ...)` or `x op ANY (SELECT ...)` compares `x` with. */
+export function declareSublinkColumnTypeName(subLink: object, typeName: string | undefined): void {
+  if (typeName) sublinkColumnTypeNames.set(subLink, typeName);
+  else sublinkColumnTypeNames.delete(subLink);
+}
 
 /** Records the type of a node whose value is read from a slot (see `sublinkSlotMap`). */
 export function declareStaticTypeName(node: object, typeName: string | undefined): void {
@@ -2488,6 +2504,11 @@ function toBranchType(val: unknown, node: Node, layout: RowLayout, picked?: Node
     // `coalesce(j, '[1, 2]')` is the array, not the string "[1, 2]".
     return castSqlScalar(val, "jsonb", []);
   }
+  if (typeof val === "string" && picked && isUntypedOperand(picked, layout)) {
+    // Among uuid, time or bytea branches an untyped literal is a value of that type.
+    const typeName = inputFormTypeOf(node, layout);
+    if (typeName !== undefined) return readConstantInput(val, typeName);
+  }
   return widenToStaticType(val, branchTypeOf(node, layout));
 }
 
@@ -2692,8 +2713,8 @@ function evalAExpr(
   const opName = extractQualifiedNameLast(expr.name);
 
   if (kind === "AEXPR_DISTINCT" || kind === "AEXPR_NOT_DISTINCT") {
-    const l = evalSqlExpr(expr.lexpr, tuple, ctx);
-    const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+    const l = readAsOperandOf(evalSqlExpr(expr.lexpr, tuple, ctx), expr.lexpr, expr.rexpr, ctx.layout);
+    const r = readAsOperandOf(evalSqlExpr(expr.rexpr, tuple, ctx), expr.rexpr, expr.lexpr, ctx.layout);
     const eq = expr.lexpr && expr.rexpr ? jsonbComparison("=", l, r, expr.lexpr, expr.rexpr, ctx) : undefined;
     // Two jsonb values: equal as jsonb, or both NULL.
     const same =
@@ -2706,8 +2727,8 @@ function evalAExpr(
   }
 
   if (kind === "AEXPR_NULLIF") {
-    const l = evalSqlExpr(expr.lexpr, tuple, ctx);
-    const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+    const l = readAsOperandOf(evalSqlExpr(expr.lexpr, tuple, ctx), expr.lexpr, expr.rexpr, ctx.layout);
+    const r = readAsOperandOf(evalSqlExpr(expr.rexpr, tuple, ctx), expr.rexpr, expr.lexpr, ctx.layout);
     const eq = expr.lexpr && expr.rexpr ? jsonbComparison("=", l, r, expr.lexpr, expr.rexpr, ctx) : undefined;
     if (eq !== undefined) return eq === true ? null : l;
     return sqlCompareTriBool("=", l, r) === true ? null : nullifResult(l, r, expr.lexpr, expr.rexpr, ctx.layout);
@@ -2715,7 +2736,7 @@ function evalAExpr(
 
   if (kind === "AEXPR_IN") {
     const isNotIn = opName === "<>";
-    const lhs = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const rawLhs = evalSqlExpr(expr.lexpr, tuple, ctx);
     const items =
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
     if (items.length === 0) return isNotIn;
@@ -2723,7 +2744,8 @@ function evalAExpr(
     const constantType = inListConstantType(expr, items, ctx.layout);
     let sawNull = false;
     for (let i = 0; i < items.length; i++) {
-      let rhs = evalSqlExpr(items[i]!, tuple, ctx);
+      let rhs = readAsOperandOf(evalSqlExpr(items[i]!, tuple, ctx), items[i], expr.lexpr, ctx.layout);
+      const lhs = readAsOperandOf(rawLhs, expr.lexpr, items[i], ctx.layout);
       if (constantType !== null && constantType.constant[i]) rhs = widenToStaticType(rhs, constantType.type);
       const eq = jsonbComparison("=", lhs, rhs, expr.lexpr!, items[i]!, ctx) ?? sqlCompareTriBool("=", lhs, rhs);
       if (eq === true) return !isNotIn;
@@ -2739,11 +2761,13 @@ function evalAExpr(
     kind === "AEXPR_BETWEEN_SYM" ||
     kind === "AEXPR_NOT_BETWEEN_SYM"
   ) {
-    const val = evalSqlExpr(expr.lexpr, tuple, ctx);
     const items =
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
-    let lo = evalSqlExpr(items[0], tuple, ctx);
-    let hi = evalSqlExpr(items[1], tuple, ctx);
+    let val = evalSqlExpr(expr.lexpr, tuple, ctx);
+    val = readAsOperandOf(val, expr.lexpr, items[0], ctx.layout);
+    val = readAsOperandOf(val, expr.lexpr, items[1], ctx.layout);
+    let lo = readAsOperandOf(evalSqlExpr(items[0], tuple, ctx), items[0], expr.lexpr, ctx.layout);
+    let hi = readAsOperandOf(evalSqlExpr(items[1], tuple, ctx), items[1], expr.lexpr, ctx.layout);
     const isSym =
       kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
     if (typeof val === "string" && (typeof lo === "string" || typeof hi === "string")) {
@@ -2789,9 +2813,20 @@ function evalAExpr(
 
   if (kind === "AEXPR_OP_ANY" || kind === "AEXPR_OP_ALL") {
     const isAll = kind === "AEXPR_OP_ALL";
-    const lhs = evalSqlExpr(expr.lexpr, tuple, ctx);
-    const rhsArr = evalSqlExpr(expr.rexpr, tuple, ctx);
+    let lhs = evalSqlExpr(expr.lexpr, tuple, ctx);
+    let rhsArr = evalSqlExpr(expr.rexpr, tuple, ctx);
     if (rhsArr === null || rhsArr === undefined) return null;
+    if (expr.lexpr && expr.rexpr && (typeof lhs === "string" || typeof rhsArr === "string" || Array.isArray(rhsArr))) {
+      // `u = ANY ('{A0EE...}')`: the array constant is one of values of the left side's type,
+      // and an untyped left side is a value of the array's element type.
+      const lhsType = inputFormTypeOf(expr.lexpr, ctx.layout);
+      if (lhsType !== undefined && !lhsType.endsWith("[]")) {
+        rhsArr = readUntypedAs(rhsArr, expr.rexpr, `${lhsType}[]`, ctx.layout);
+      } else if (typeof lhs === "string" && isUntypedOperand(expr.lexpr, ctx.layout)) {
+        const arrayType = inputFormTypeOf(expr.rexpr, ctx.layout);
+        if (arrayType !== undefined && arrayType.endsWith("[]")) lhs = readConstantInput(lhs, arrayType.slice(0, -2));
+      }
+    }
     const arr = Array.isArray(rhsArr)
       ? rhsArr
       : typeof rhsArr === "string"
@@ -2831,8 +2866,12 @@ function evalAExpr(
     return sqlUnary(opName, r);
   }
 
-  const l = evalSqlExpr(expr.lexpr, tuple, ctx);
-  const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+  let l = evalSqlExpr(expr.lexpr, tuple, ctx);
+  let r = evalSqlExpr(expr.rexpr, tuple, ctx);
+  if (isSameTypeOperator(opName)) {
+    l = readAsOperandOf(l, expr.lexpr, expr.rexpr, ctx.layout);
+    r = readAsOperandOf(r, expr.rexpr, expr.lexpr, ctx.layout);
+  }
   if (isOrderingOp(opName)) {
     checkOrderedOperands(l, r, ctx, [expr.lexpr, expr.rexpr], `"${opName}"`);
   }
@@ -2869,6 +2908,227 @@ function evalAExpr(
 /** Whether `op` is one of the operators two jsonb values are compared with here. */
 function isJsonbComparisonOp(op: string): boolean {
   return normalizeComparisonOp(op) !== null || op === "@>" || op === "<@";
+}
+
+const inputFormTypeCache = new WeakMap<Node, { layout: RowLayout; result: string | undefined }>();
+
+/**
+ * The type of an expression, where it is one whose constants the engine reads itself: uuid,
+ * time, timetz, bytea, and arrays ("int4[]"). Postgres reads an untyped literal or parameter
+ * beside such an expression as a value of that type, so `u = 'A0EE...'` finds the uuid stored
+ * in lower case and `tm = '16:05'` the time 16:05:00. Undefined for every other type and
+ * where the expression does not say.
+ */
+function inputFormTypeOf(node: Node, layout: RowLayout): string | undefined {
+  const declared = declaredStaticTypeNames.get(node);
+  if (declared !== undefined) return constantInputTypeName(declared);
+  const cached = inputFormTypeCache.get(node);
+  if (cached && cached.layout === layout) return cached.result;
+  const firstTyped = (nodes: ReadonlyArray<Node | undefined>): string | undefined => {
+    for (const branch of nodes) {
+      const t = branch ? inputFormTypeOf(branch, layout) : undefined;
+      if (t !== undefined) return t;
+    }
+    return undefined;
+  };
+  let result: string | undefined;
+  if ("TypeCast" in node && node.TypeCast?.typeName) {
+    const tn = node.TypeCast.typeName;
+    const names = extractStringList(tn.names);
+    const last = names[names.length - 1];
+    if (last !== undefined) {
+      result = constantInputTypeName(tn.arrayBounds && tn.arrayBounds.length > 0 ? `${last}[]` : last);
+    }
+  } else if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (colName !== null) {
+      const res = layout.resolve(qualifier, colName);
+      if (res.kind === "local" || res.kind === "outer") result = constantInputTypeName(res.typeName);
+    }
+  } else if ("CoalesceExpr" in node && node.CoalesceExpr) {
+    result = firstTyped(node.CoalesceExpr.args ?? []);
+  } else if ("MinMaxExpr" in node && node.MinMaxExpr) {
+    result = firstTyped(node.MinMaxExpr.args ?? []);
+  } else if ("CaseExpr" in node && node.CaseExpr) {
+    const branches: Array<Node | undefined> = [];
+    for (const when of node.CaseExpr.args ?? []) {
+      if ("CaseWhen" in when && when.CaseWhen) branches.push(when.CaseWhen.result);
+    }
+    branches.push(node.CaseExpr.defresult);
+    result = firstTyped(branches);
+  } else if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF" && node.A_Expr.lexpr) {
+    result = inputFormTypeOf(node.A_Expr.lexpr, layout);
+  } else if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
+    const element = firstTyped(node.A_ArrayExpr.elements ?? []);
+    if (element !== undefined && !element.endsWith("[]")) result = constantInputTypeName(`${element}[]`);
+  } else if ("A_Indirection" in node && node.A_Indirection?.arg) {
+    // One element of an array: `ua[1]`. A slice is still an array.
+    const indirection = node.A_Indirection.indirection ?? [];
+    const base = inputFormTypeOf(node.A_Indirection.arg, layout);
+    const subscripts = indirection.every((step) => "A_Indices" in step && step.A_Indices);
+    if (base !== undefined && base.endsWith("[]") && subscripts && indirection.length > 0) {
+      const slice = indirection.some((step) => "A_Indices" in step && step.A_Indices?.is_slice);
+      result = slice ? base : constantInputTypeName(base.slice(0, -2));
+    }
+  }
+  inputFormTypeCache.set(node, { layout, result });
+  return result;
+}
+
+/**
+ * The value of an untyped literal or parameter (`node`), read as `typeName`. A value that is
+ * not such a constant comes back as it is. `ARRAY['A0EE...', u]` is read element by element.
+ */
+function readUntypedAs(val: unknown, node: Node, typeName: string, layout: RowLayout): unknown {
+  if (typeof val === "string") {
+    return isUntypedOperand(node, layout) ? readConstantInput(val, typeName) : val;
+  }
+  if (Array.isArray(val) && typeName.endsWith("[]") && "A_ArrayExpr" in node && node.A_ArrayExpr) {
+    const elements = node.A_ArrayExpr.elements ?? [];
+    if (elements.length !== val.length) return val;
+    const elementType = typeName.slice(0, -2);
+    let out: unknown[] = val;
+    for (let i = 0; i < val.length; i++) {
+      const element: unknown = val[i];
+      if (typeof element !== "string" || !isUntypedOperand(elements[i]!, layout)) continue;
+      const read = readConstantInput(element, elementType);
+      if (read === element) continue;
+      if (out === val) out = val.slice();
+      out[i] = read;
+    }
+    return out;
+  }
+  return val;
+}
+
+/**
+ * `val` as it is compared with the expression `other`: an untyped literal or parameter
+ * beside a uuid, time, timetz, bytea or array expression is read as a value of that type
+ * (see `inputFormTypeOf`); everything else is returned unchanged. Two row constructors are
+ * taken field by field.
+ */
+function readAsOperandOf(val: unknown, node: Node | undefined, other: Node | undefined, layout: RowLayout): unknown {
+  if (!node || !other) return val;
+  if (typeof val === "string" || Array.isArray(val)) {
+    const typeName = inputFormTypeOf(other, layout);
+    return typeName === undefined ? val : readUntypedAs(val, node, typeName, layout);
+  }
+  if (val instanceof SqlRowTuple && "RowExpr" in node && node.RowExpr && "RowExpr" in other && other.RowExpr) {
+    const fields = node.RowExpr.args ?? [];
+    const otherFields = other.RowExpr.args ?? [];
+    if (fields.length !== otherFields.length || fields.length !== val.elements.length) return val;
+    let out: unknown[] | null = null;
+    for (let i = 0; i < fields.length; i++) {
+      const read = readAsOperandOf(val.elements[i], fields[i], otherFields[i], layout);
+      if (read === val.elements[i]) continue;
+      out ??= val.elements.slice();
+      out[i] = read;
+    }
+    return out === null ? val : new SqlRowTuple(out);
+  }
+  return val;
+}
+
+/** Operators whose two sides have one type, so that an untyped side is read as the other's. */
+function isSameTypeOperator(op: string): boolean {
+  return normalizeComparisonOp(op) !== null || op === "@>" || op === "<@" || op === "&&";
+}
+
+/**
+ * Reads the constants of `node` that stand beside a uuid, time, timetz, bytea or array
+ * expression, as the comparisons will at run time, so that a constant the engine cannot read
+ * is refused when the query is compiled and not on the first row that reaches it.
+ * Subqueries are checked where they are compiled.
+ */
+export function checkConstantOperands(node: Node | undefined, layout: RowLayout, params: readonly unknown[]): void {
+  if (!node) return;
+  const constantText = (operand: Node | undefined): string | undefined => {
+    if (!operand) return undefined;
+    if ("A_Const" in operand && operand.A_Const) {
+      const value = decodeLiveConst(operand.A_Const);
+      return typeof value === "string" ? value : undefined;
+    }
+    if ("ParamRef" in operand && operand.ParamRef) {
+      const idx = (operand.ParamRef.number ?? 1) - 1;
+      if (idx < 0 || idx >= params.length) return undefined;
+      const value = liveParamValue(params[idx]);
+      return typeof value === "string" ? value : undefined;
+    }
+    return undefined;
+  };
+  const checkPair = (a: Node | undefined, b: Node | undefined): void => {
+    if (!a || !b) return;
+    if ("RowExpr" in a && a.RowExpr && "RowExpr" in b && b.RowExpr) {
+      const aFields = a.RowExpr.args ?? [];
+      const bFields = b.RowExpr.args ?? [];
+      if (aFields.length === bFields.length) aFields.forEach((field, i) => checkPair(field, bFields[i]));
+      return;
+    }
+    for (const [constant, typed] of [[a, b], [b, a]] as const) {
+      const typeName = inputFormTypeOf(typed, layout);
+      if (typeName === undefined) continue;
+      const text = constantText(constant);
+      if (text !== undefined) readConstantInput(text, typeName);
+      else if (typeName.endsWith("[]") && "A_ArrayExpr" in constant && constant.A_ArrayExpr) {
+        for (const element of constant.A_ArrayExpr.elements ?? []) {
+          const elementText = constantText(element);
+          if (elementText !== undefined) readConstantInput(elementText, typeName.slice(0, -2));
+        }
+      }
+    }
+  };
+  const visit = (current: Node): void => {
+    if ("SubLink" in current && current.SubLink) {
+      if (current.SubLink.testexpr) visit(current.SubLink.testexpr);
+      return;
+    }
+    if ("A_Expr" in current && current.A_Expr) {
+      const expr = current.A_Expr;
+      const items = expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
+      const kind = expr.kind;
+      if (kind === "AEXPR_IN") for (const item of items) checkPair(expr.lexpr, item);
+      else if (kind?.includes("BETWEEN")) for (const item of items.slice(0, 2)) checkPair(expr.lexpr, item);
+      else if (kind === "AEXPR_OP_ANY" || kind === "AEXPR_OP_ALL") {
+        if (expr.lexpr && expr.rexpr) {
+          const lhsType = inputFormTypeOf(expr.lexpr, layout);
+          const arrayType = inputFormTypeOf(expr.rexpr, layout);
+          const arrayText = constantText(expr.rexpr);
+          const lhsText = constantText(expr.lexpr);
+          if (lhsType !== undefined && lhsType.endsWith("[]")) {
+            // Postgres has no array of arrays to compare an array with.
+            throw new LiveSqlValidationError(`could not find array type for data type ${lhsType}`);
+          }
+          if (lhsType !== undefined) {
+            if (arrayText !== undefined) readConstantInput(arrayText, `${lhsType}[]`);
+            else if ("A_ArrayExpr" in expr.rexpr && expr.rexpr.A_ArrayExpr) {
+              for (const element of expr.rexpr.A_ArrayExpr.elements ?? []) {
+                const elementText = constantText(element);
+                if (elementText !== undefined) readConstantInput(elementText, lhsType);
+              }
+            }
+          } else if (lhsText !== undefined && arrayType !== undefined && arrayType.endsWith("[]")) {
+            readConstantInput(lhsText, arrayType.slice(0, -2));
+          }
+        }
+      } else if (
+        kind === "AEXPR_DISTINCT" ||
+        kind === "AEXPR_NOT_DISTINCT" ||
+        kind === "AEXPR_NULLIF" ||
+        (kind === "AEXPR_OP" && isSameTypeOperator(extractQualifiedNameLast(expr.name)))
+      ) {
+        checkPair(expr.lexpr, expr.rexpr);
+      }
+    } else if ("CaseExpr" in current && current.CaseExpr?.arg) {
+      for (const when of current.CaseExpr.args ?? []) {
+        if ("CaseWhen" in when && when.CaseWhen) checkPair(current.CaseExpr.arg, when.CaseWhen.expr);
+      }
+    }
+    for (const child of childExpressionNodes(current)) visit(child);
+  };
+  visit(node);
 }
 
 /**

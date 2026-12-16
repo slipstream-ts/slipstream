@@ -77,7 +77,9 @@ import {
   staticAggregateTypeName,
   staticJsonTypeName,
   numberOrTimeTypeName,
+  checkConstantOperands,
   declareStaticTypeName,
+  declareSublinkColumnTypeName,
   differsFromColumnType,
   isFloatTypeName,
   setOperationColumnType,
@@ -1168,6 +1170,7 @@ function compileSelectFrom(
   // ties without ORDER BY and exposes no key or inferred type metadata.
   const correlatedJoin = mode === "correlatedJoin";
   // 5. Compile `WHERE` clause (lowering any `SubLink`s inside `whereClause` first!)
+  checkConstantOperands(stmt.whereClause, current.layout, env.params);
   const indexed = isRootQuery && stmt.whereClause
     ? tryIndexedMembership(current, stmt.whereClause, env)
     : null;
@@ -4161,6 +4164,7 @@ function attachExpressionSublinks(
         env
       );
       declareStaticTypeName(wrapperNode, sublinkResultTypeName(sl.subLinkType, subCompiled));
+    declareSublinkColumnTypeName(sl, sublinkColumnTypeName(subCompiled));
 
       const curOnZero = curRel.stream.pipe(
         map(([ck, tup]) => ["0", [ck, tup] as [string, TupleValues]] as KeyValue<
@@ -4250,6 +4254,7 @@ function attachExpressionSublinks(
       env
     );
     declareStaticTypeName(wrapperNode, sublinkResultTypeName(sl.subLinkType, subCompiled));
+    declareSublinkColumnTypeName(sl, sublinkColumnTypeName(subCompiled));
 
     const outerByDomainKey = curRel.stream.pipe(
       map(([ck, tup]) => {
@@ -4547,6 +4552,13 @@ function defaultEmptySublinkValue(subLinkType: string): SublinkRuntimeValue {
  * (`coalesce((SELECT max(i) FROM t), 0.5)` is then a numeric), a boolean for EXISTS, IN, ANY
  * and ALL. Undefined where the engine has no type for the column.
  */
+/** The type of a subquery's column, when it has one column. */
+function sublinkColumnTypeName(subRel: CompiledRelation): string | undefined {
+  if (subRel.outputColumns.length !== 1) return undefined;
+  const slot = subRel.layout.slots[0];
+  return slot?.index === 0 ? slot.typeName : undefined;
+}
+
 function sublinkResultTypeName(subLinkType: string | undefined, subRel: CompiledRelation): string | undefined {
   const kind = subLinkType ?? "EXPR_SUBLINK";
   if (kind === "EXISTS_SUBLINK" || kind === "ANY_SUBLINK" || kind === "ALL_SUBLINK") return "bool";

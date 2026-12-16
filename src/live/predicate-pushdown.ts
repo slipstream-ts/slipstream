@@ -50,6 +50,7 @@ import type { CompiledColumnMeta, TableSchemaCatalog } from "./sql-compiler.ts";
 import { SqlInterval, SqlTimestamp } from "./sql-values.ts";
 import {
   canonicalValueKey,
+  checkConstantOperands,
   evalSqlExpr,
   evalSqlPredicate,
   findColumnIndex,
@@ -352,6 +353,10 @@ export function tryCompileStatelessLinearQuery(options: {
     }
   }
 
+  // A constant the engine cannot read beside a uuid, time, bytea or array column is refused
+  // here, when the query is created, and not on the first row that reaches it.
+  checkConstantOperands(stmt.whereClause, layout, options.params);
+  checkConstantOperands(innerWhereNode, innerLayout, options.params);
   const textOrder = { databaseDefault: relation.defaultCollation };
   const innerEvalCtx: EvalContext = {
     layout: innerLayout,
@@ -865,7 +870,7 @@ export function compileTableRowGate(
     tableAlias: relation.table,
     name: c.name,
     index: idx,
-    typeName: c.typeName,
+    typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
     collation: c.collation,
   }));
   const layout = new RowLayout(slots);

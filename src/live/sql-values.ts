@@ -1918,7 +1918,22 @@ export function castSqlScalar(val: unknown, baseType: string, typmods: readonly 
     }
     case "uuid": {
       if (typeof val !== "string") return fail(`cannot cast type ${sqlTypeNameOf(val)} to uuid`);
-      return canonicalizeUuid(val.trim()) ?? fail(`invalid input syntax for type uuid: "${clip(val)}"`);
+      // Postgres does not accept blanks around a uuid.
+      return canonicalizeUuid(val) ?? fail(`invalid input syntax for type uuid: "${clip(val)}"`);
+    }
+    case "time":
+    case "timetz": {
+      // From text only (a literal, a parameter, a text value, or a time value, which is held
+      // as the text Postgres prints): the time of day of a timestamp is not taken here.
+      if (typmods.length > 0) fail(`${baseType} with a precision is not supported in live queries`);
+      if (typeof val !== "string") {
+        return fail(`cast from ${sqlTypeNameOf(val)} to ${baseType} is not supported in live queries`);
+      }
+      return readTimeInput(val, baseType === "timetz");
+    }
+    case "bytea": {
+      if (typeof val !== "string") return fail(`cannot cast type ${sqlTypeNameOf(val)} to bytea`);
+      return readByteaInput(val);
     }
     case "date":
     case "timestamp":
@@ -1949,6 +1964,318 @@ export function castSqlScalar(val: unknown, baseType: string, typmods: readonly 
       return fail(
         `cast to type "${clip(baseType)}" is not supported in live queries`
       );
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Input forms of the types held as the text Postgres prints (uuid, time, timetz, bytea)
+
+const TIME_INPUT_RE =
+  /^\s*T?(?:(\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d*))?)?|(\d{2})(\d{2})(?:(\d{2})(?:\.(\d*))?)?)(\s*)(am|pm)?(\s*)(z|utc|[+-]\d{1,2}(?::\d{2}(?::\d{2})?)?|[+-]\d{4})?\s*$/i;
+
+const MICROS_PER_DAY_NUMBER = 86_400_000_000;
+
+/**
+ * A `time` or `timetz` value written as a constant, in the form Postgres prints it
+ * (`16:05:00`, `16:05:00+00`). Postgres reads many spellings of a time. The ones read here
+ * are a clock time `H:MM`, `H:MM:SS`, `HHMM` or `HHMMSS`, with up to six digits of a fraction
+ * after the seconds, AM or PM, and for `timetz` a numeric offset or `Z`; a `time` ignores an
+ * offset, and a `timetz` without one is at UTC, the zone of every connection of this
+ * server. Any other spelling is refused, since it cannot be told from one Postgres rejects.
+ */
+export function readTimeInput(text: string, withZone: boolean): string {
+  const typeLabel = withZone ? "time with time zone" : "time";
+  const refuse = (): never =>
+    fail(
+      `invalid input syntax for type ${typeLabel}, or a form live queries do not read: "${clip(text)}" (use HH:MM:SS${withZone ? "+HH" : ""})`
+    );
+  const m = TIME_INPUT_RE.exec(text);
+  if (!m) return refuse();
+  let hour = Number(m[1] ?? m[5]);
+  const minute = Number(m[2] ?? m[6]);
+  const second = Number(m[3] ?? m[7] ?? "0");
+  const fraction = m[4] ?? m[8] ?? "";
+  // Postgres rounds a longer fraction to microseconds, by rules of its own.
+  if (fraction.length > 6) return refuse();
+  const outOfRange = (): never => fail(`date/time field value out of range: "${clip(text)}"`);
+  const meridian = m[10]?.toLowerCase();
+  const zone = m[12];
+  // Letters that touch an offset are a zone name to Postgres (`PM-8` is a zone called PM,
+  // eight hours west), and so are letters that touch the clock time's digits before a zone.
+  if (meridian !== undefined && zone !== undefined && m[11] === "") return refuse();
+  if (zone !== undefined && /^[a-z]/i.test(zone) && meridian !== undefined) return refuse();
+  // Digits without colons followed by a minus sign are not a time to Postgres.
+  if (m[5] !== undefined && zone !== undefined && zone[0] === "-") return refuse();
+  let zh = 0;
+  let zm = 0;
+  let zs = 0;
+  let zoneSign = "+";
+  if (zone !== undefined && !/^(?:z|utc)$/i.test(zone)) {
+    zoneSign = zone[0] === "-" ? "-" : "+";
+    const body = zone.slice(1);
+    if (body.includes(":")) {
+      const parts = body.split(":").map(Number);
+      zh = parts[0]!;
+      zm = parts[1] ?? 0;
+      zs = parts[2] ?? 0;
+    } else if (body.length === 4) {
+      zh = Number(body.slice(0, 2));
+      zm = Number(body.slice(2));
+    } else zh = Number(body);
+    if (zh > 15 || zm > 59 || zs > 59) return fail(`time zone displacement out of range: "${clip(text)}"`);
+  }
+  if (meridian !== undefined) {
+    if (hour > 12) return outOfRange();
+    if (meridian === "am") hour = hour === 12 ? 0 : hour;
+    else if (hour !== 12) hour += 12;
+  }
+  if (hour > 24 || minute > 59 || second > 60) return outOfRange();
+  const micros = ((hour * 60 + minute) * 60 + second) * 1_000_000 + Number(fraction.padEnd(6, "0") || "0");
+  if (micros > MICROS_PER_DAY_NUMBER) return outOfRange();
+
+  const two = (n: number): string => String(n).padStart(2, "0");
+  const wholeSeconds = Math.floor(micros / 1_000_000);
+  const rest = micros % 1_000_000;
+  let out = `${two(Math.floor(wholeSeconds / 3600))}:${two(Math.floor(wholeSeconds / 60) % 60)}:${two(wholeSeconds % 60)}`;
+  if (rest !== 0) out += `.${String(rest).padStart(6, "0").replace(/0+$/, "")}`;
+  if (!withZone) return out;
+
+  // Postgres prints a zero offset as +00 whatever its sign.
+  const zeroOffset = zh === 0 && zm === 0 && zs === 0;
+  out += `${zeroOffset ? "+" : zoneSign}${two(zh)}`;
+  if (zm !== 0 || zs !== 0) out += `:${two(zm)}`;
+  if (zs !== 0) out += `:${two(zs)}`;
+  return out;
+}
+
+const HEX_DIGITS = "0123456789abcdef";
+
+/**
+ * A `bytea` value written as a constant, in the form Postgres prints it (`\x41`). Reads the
+ * hex form (`\x` and pairs of hex digits) and the escape form (the bytes of the text, `\\`
+ * for a backslash, `\ooo` for a byte in octal).
+ */
+export function readByteaInput(text: string): string {
+  if (text.startsWith("\\x")) {
+    let out = "\\x";
+    let i = 2;
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (ch === " " || ch === "\n" || ch === "\t" || ch === "\r" || ch === "\v" || ch === "\f") {
+        i++;
+        continue;
+      }
+      const hi = HEX_DIGITS.indexOf(ch.toLowerCase());
+      if (hi < 0) return fail(`invalid hexadecimal digit: "${clip(ch)}"`);
+      if (i + 1 >= text.length) return fail("invalid hexadecimal data: odd number of digits");
+      const lo = HEX_DIGITS.indexOf(text[i + 1]!.toLowerCase());
+      if (lo < 0) return fail(`invalid hexadecimal digit: "${clip(text[i + 1]!)}"`);
+      out += HEX_DIGITS[hi]! + HEX_DIGITS[lo]!;
+      i += 2;
+    }
+    return out;
+  }
+  const bytes: number[] = [];
+  const invalid = (): never => fail("invalid input syntax for type bytea");
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i]!;
+    if (ch !== "\\") {
+      const codePoint = text.codePointAt(i)!;
+      const char = String.fromCodePoint(codePoint);
+      if (codePoint === 0 || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return invalid();
+      for (const byte of Buffer.from(char, "utf8")) bytes.push(byte);
+      i += char.length;
+      continue;
+    }
+    if (text[i + 1] === "\\") {
+      bytes.push(0x5c);
+      i += 2;
+      continue;
+    }
+    const octal = text.slice(i + 1, i + 4);
+    if (!/^[0-3][0-7][0-7]$/.test(octal)) return invalid();
+    bytes.push(parseInt(octal, 8));
+    i += 4;
+  }
+  let out = "\\x";
+  for (const byte of bytes) out += HEX_DIGITS[byte >> 4]! + HEX_DIGITS[byte & 15]!;
+  return out;
+}
+
+/** Types held as the text Postgres prints for which a constant can be written in other forms. */
+const TEXT_FORM_SCALAR_TYPES = new Set(["uuid", "time", "timetz", "bytea"]);
+
+/** Element types an array constant is read with; other arrays are left as they are written. */
+const ARRAY_CONSTANT_ELEMENT_TYPES = new Set([
+  "int2", "int4", "int8", "numeric", "float4", "float8", "bool",
+  "text", "varchar", "name",
+  "date", "timestamp", "timestamptz", "interval", "json", "jsonb",
+  "uuid", "time", "timetz", "bytea",
+]);
+
+/**
+ * The type name of a column or cast, when a constant next to a value of that type has to be
+ * read as that type before the two are compared: uuid, time, timetz, bytea and the arrays
+ * whose elements the engine knows. Undefined for every other type.
+ */
+export function constantInputTypeName(typeName: string | undefined): string | undefined {
+  if (!typeName) return undefined;
+  let name = typeName.toLowerCase();
+  let dims = "";
+  while (name.endsWith("[]")) {
+    name = name.slice(0, -2);
+    dims = "[]";
+  }
+  if (name === "time without time zone") name = "time";
+  else if (name === "time with time zone") name = "timetz";
+  if (dims === "") return TEXT_FORM_SCALAR_TYPES.has(name) ? name : undefined;
+  return ARRAY_CONSTANT_ELEMENT_TYPES.has(name) ? `${name}[]` : undefined;
+}
+
+const constantInputCache = new Map<string, unknown>();
+
+/**
+ * The run-time value of a constant written as text, read as `typeName` (one of the names
+ * `constantInputTypeName` returns). `u = 'A0EE...'` on a uuid column compares the uuid, in
+ * the one form the column's values have; `a = '{ "x", y }'` compares the array.
+ */
+export function readConstantInput(text: string, typeName: string): unknown {
+  const key = `${typeName}\u0000${text}`;
+  const cached = constantInputCache.get(key);
+  if (cached !== undefined) return copyArrays(cached);
+  let value: unknown;
+  if (typeName.endsWith("[]")) {
+    const element = typeName.slice(0, -2);
+    if (/^\s*\[/.test(text)) {
+      // `[2:3]={1,2}` is another array than `{1,2}` to Postgres: its bounds count.
+      fail("an array constant with explicit bounds is not supported in live queries");
+    }
+    value = parseArrayConstant(text, (item) => readScalarInput(item, element));
+  } else value = readScalarInput(text, typeName);
+  if (constantInputCache.size >= 4096) constantInputCache.clear();
+  constantInputCache.set(key, value);
+  return copyArrays(value);
+}
+
+/** An array read once is handed out as a copy each time, so that no caller shares it. */
+function copyArrays(value: unknown): unknown {
+  return Array.isArray(value) ? value.map(copyArrays) : value;
+}
+
+const isArraySpace = (ch: string | undefined): boolean =>
+  ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\v" || ch === "\f";
+
+/**
+ * Reads an array constant (`{1,2}`, `{ "a b", c }`, `{{1,2},{3,4}}`) the way Postgres'
+ * array_in does, and refuses what it rejects: an empty item, text after the closing brace,
+ * rows of different lengths.
+ */
+function parseArrayConstant(text: string, readElement: (item: string) => unknown): unknown[] {
+  const malformed = (): never => fail(`malformed array literal: "${clip(text)}"`);
+  const n = text.length;
+  let i = 0;
+  const skipSpace = (): void => {
+    while (i < n && isArraySpace(text[i])) i++;
+  };
+  const parseArray = (): unknown[] => {
+    i++; // the opening brace
+    const items: unknown[] = [];
+    skipSpace();
+    if (text[i] === "}") {
+      i++;
+      return items;
+    }
+    for (;;) {
+      skipSpace();
+      if (i >= n) return malformed();
+      if (text[i] === "{") items.push(parseArray());
+      else if (text[i] === '"') {
+        i++;
+        let item = "";
+        for (;;) {
+          if (i >= n) return malformed();
+          const ch = text[i]!;
+          if (ch === "\\") {
+            if (i + 1 >= n) return malformed();
+            item += text[i + 1]!;
+            i += 2;
+          } else if (ch === '"') {
+            i++;
+            break;
+          } else {
+            item += ch;
+            i++;
+          }
+        }
+        items.push(readElement(item));
+      } else {
+        let item = "";
+        // Blanks at the end are dropped, unless a backslash made one part of the item.
+        let keep = 0;
+        let escaped = false;
+        while (i < n && text[i] !== "," && text[i] !== "}") {
+          const ch = text[i]!;
+          if (ch === "{" || ch === '"') return malformed();
+          if (ch === "\\") {
+            if (i + 1 >= n) return malformed();
+            item += text[i + 1]!;
+            i += 2;
+            keep = item.length;
+            escaped = true;
+          } else {
+            item += ch;
+            i++;
+            if (!isArraySpace(ch)) keep = item.length;
+          }
+        }
+        item = item.slice(0, keep);
+        if (item === "" && !escaped) return malformed();
+        items.push(!escaped && item.toUpperCase() === "NULL" ? null : readElement(item));
+      }
+      skipSpace();
+      if (text[i] === ",") {
+        i++;
+        continue;
+      }
+      if (text[i] === "}") {
+        i++;
+        return items;
+      }
+      return malformed();
+    }
+  };
+  skipSpace();
+  if (text[i] !== "{") return malformed();
+  const out = parseArray();
+  skipSpace();
+  if (i !== n) return malformed();
+  // Every row of a nested array has the same shape.
+  const shapeOf = (value: unknown): string => {
+    if (!Array.isArray(value)) return "";
+    const shapes = new Set(value.map(shapeOf));
+    if (shapes.size > 1 || (value.length === 0 && value !== out)) return malformed();
+    return `${value.length}[${[...shapes][0] ?? ""}]`;
+  };
+  shapeOf(out);
+  return out;
+}
+
+function readScalarInput(text: string, typeName: string): unknown {
+  switch (typeName) {
+    case "uuid":
+      return canonicalizeUuid(text) ?? fail(`invalid input syntax for type uuid: "${clip(text)}"`);
+    case "time":
+      return readTimeInput(text, false);
+    case "timetz":
+      return readTimeInput(text, true);
+    case "bytea":
+      return readByteaInput(text);
+    case "text":
+    case "varchar":
+    case "name":
+      return text;
+    default:
+      return castSqlScalar(text, typeName, []);
   }
 }
 
