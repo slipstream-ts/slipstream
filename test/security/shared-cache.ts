@@ -39,6 +39,27 @@ function directives(value: string | null): Map<string, string> {
   return out;
 }
 
+/**
+ * Whether a shared cache may store an answer (RFC 9111, section 3), and for how long it
+ * is fresh. Only explicit freshness counts: an answer without `max-age` or `s-maxage` is
+ * not stored here, though some CDNs keep a few statuses for seconds by default.
+ */
+export function sharedCacheVerdict(
+  header: (name: string) => string | null | undefined,
+  requestHadAuthorization: boolean
+): { storable: boolean; seconds: number; staleSeconds: number; vary: string[] } {
+  const cc = directives(header("cache-control") ?? null);
+  const vary = (header("vary") ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  const seconds = cc.has("s-maxage") ? Number(cc.get("s-maxage")) : cc.has("max-age") ? Number(cc.get("max-age")) : NaN;
+  const storable =
+    !cc.has("no-store") &&
+    !cc.has("private") &&
+    !vary.includes("*") &&
+    Number.isFinite(seconds) &&
+    (!requestHadAuthorization || cc.has("public") || cc.has("s-maxage"));
+  return { storable, seconds, staleSeconds: Number(cc.get("stale-while-revalidate") ?? 0) || 0, vary };
+}
+
 /** An answer that is arriving from the origin. */
 interface Flight {
   status: number;
@@ -69,9 +90,16 @@ export class SharedCache {
   private readonly flights = new Map<string, Flight>();
   private readonly closing = new AbortController();
   private readonly port: () => number;
+  private readonly ignore: string[];
 
-  constructor(port: () => number) {
+  /**
+   * `ignore` names query parameters this cache leaves out of its key, as a CDN does that
+   * is set up with a list of the parameters it knows: two addresses that differ only in
+   * those are one entry.
+   */
+  constructor(port: () => number, options: { ignore?: string[] } = {}) {
     this.port = port;
+    this.ignore = options.ignore ?? [];
   }
 
   /** Stops requests that are waiting at the origin (long polls). */
@@ -87,6 +115,11 @@ export class SharedCache {
   /** Lets time pass for everything stored: every answer is now `ms` older than it was. */
   age(ms: number): void {
     for (const entry of this.entries.values()) entry.storedAt -= ms;
+  }
+
+  /** Addresses of storable answers that are still arriving: the event streams that are open. */
+  get arriving(): string[] {
+    return [...this.flights.keys()];
   }
 
   get size(): number {
@@ -141,14 +174,7 @@ export class SharedCache {
     if (stale?.etag) sent.set("if-none-match", stale.etag);
     const res = await fetch(url, { headers: sent, signal: this.closing.signal });
     const cc = directives(res.headers.get("cache-control"));
-    const vary = (res.headers.get("vary") ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
-    const seconds = cc.has("s-maxage") ? Number(cc.get("s-maxage")) : cc.has("max-age") ? Number(cc.get("max-age")) : NaN;
-    const storable =
-      !cc.has("no-store") &&
-      !cc.has("private") &&
-      !vary.includes("*") &&
-      Number.isFinite(seconds) &&
-      (!headers.has("authorization") || cc.has("public") || cc.has("s-maxage"));
+    const { storable, seconds, vary } = sharedCacheVerdict((name) => res.headers.get(name), headers.has("authorization"));
     if (res.status === 304 && stale) {
       // The stored answer is still good: renew it with the freshness the 304 names.
       const renewed: Entry = { ...stale, storedAt: Date.now(), freshMs: Number.isFinite(seconds) ? seconds * 1000 : stale.freshMs };
@@ -229,7 +255,9 @@ export class SharedCache {
       this.origin.set(url.pathname, (this.origin.get(url.pathname) ?? 0) + 1);
       return fetch(url, init);
     }
-    const address = url.pathname + url.search;
+    const keyed = new URL(url);
+    for (const name of this.ignore) keyed.searchParams.delete(name);
+    const address = this.ignore.length ? keyed.pathname + keyed.search : url.pathname + url.search;
     const key = this.keyOf(address, headers);
     const count = (): void => void this.served.set(url.pathname, (this.served.get(url.pathname) ?? 0) + 1);
     const stored = this.entries.get(key);

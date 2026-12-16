@@ -365,6 +365,8 @@ interface Replaced {
   /** The client under test: one that was following, or one that arrives afterwards and has never seen the shape. */
   who: "following" | "new, minutes later";
   gap?: boolean;
+  /** The cache leaves these parameters out of its key, so the client cannot get past the stored page. */
+  cacheIgnores?: string[];
 }
 
 const REPLACED: Replaced[] = [
@@ -374,6 +376,7 @@ const REPLACED: Replaced[] = [
   { title: "a shape followed by long polls, its table truncated", kind: "shape", liveSse: false, cause: "truncated", who: "following", gap: true },
   { title: "a new client of a deleted shape (server-sent events, the default)", kind: "shape", liveSse: true, cause: "deleted", who: "new, minutes later", gap: true },
   { title: "a new client of a shape whose table was truncated (server-sent events, the default)", kind: "shape", liveSse: true, cause: "truncated", who: "new, minutes later", gap: true },
+  { title: "a deleted shape behind a cache that ignores the parameters a client adds to get past it", kind: "shape", liveSse: true, cause: "deleted", who: "new, minutes later", gap: true, cacheIgnores: ["expired_handle", "cache-buster"] },
   { title: "a live query followed by long polls, its table truncated", kind: "live query", liveSse: false, cause: "truncated", who: "following" },
   { title: "a live query followed by long polls, a column added to its table", kind: "live query", liveSse: false, cause: "column added", who: "following", gap: true },
   { title: "a live query followed by server-sent events, a column added to its table", kind: "live query", liveSse: true, cause: "column added", who: "following" },
@@ -399,23 +402,26 @@ describe("a client behind a shared cache starts over when its shape is replaced 
     await admin?.close().catch(() => {});
   });
 
-  for (const c of REPLACED) it(`${c.title}: the client ${c.who === "following" ? "that was following" : "that arrives minutes later"} ends with Postgres' rows`, c.gap ? knownGap(REFETCH_GAP) : {}, async (t) => {
+  for (const c of REPLACED) it(`${c.title}: the client ${c.who === "following" ? "that was following" : "that arrives minutes later"} ${c.cacheIgnores ? "ends with Postgres' rows or gives up with an error" : "ends with Postgres' rows"}`, c.gap ? knownGap(REFETCH_GAP) : {}, async (t) => {
     const table = `sc_replaced_${uniqueTag()}`;
     tables.push(table);
     await admin.query(`CREATE TABLE "${table}" (id int PRIMARY KEY, v int NOT NULL)`);
     await admin.query(`INSERT INTO "${table}" SELECT g, 0 FROM generate_series(1, 5) g`);
     const truth = `SELECT id, v FROM "${table}"`;
-    const cache = new SharedCache(() => server.port);
+    const cache = new SharedCache(() => server.port, { ignore: c.cacheIgnores });
     const stops: Array<() => void> = [];
+    const errors: Array<() => Error | null> = [];
     const client = (): (() => Row[]) => {
       if (c.kind === "shape") {
         const stream = new ShapeStream({ url: "http://127.0.0.1:1/v1/shape", params: { table }, liveSse: c.liveSse, fetchClient: cache.fetch });
         const shape = new Shape(stream);
         stops.push(() => stream.stop());
+        errors.push(() => shape.error);
         return () => asPostgresText(shape.currentRows);
       }
       const query = new LiveQuery({ url: "http://127.0.0.1:1/v1/query", sql: truth, liveSse: c.liveSse, fetchClient: cache.fetch });
       stops.push(() => query.close());
+      errors.push(() => query.error);
       return () => asPostgresText(query.rows);
     };
     /** Waits until the client holds Postgres' rows, or goes round in a circle. */
@@ -432,6 +438,13 @@ describe("a client behind a shared cache starts over when its shape is replaced 
       clearShapeCaches();
       const first = client();
       assert.equal((await settled(first, new Map(), 15_000)).difference, undefined, "the first client did not sync");
+      if (c.liveSse) {
+        // "Following by server-sent events" means its stream is open. Between two streams
+        // (one ends every minute) a client is told with a 409, as a long-polling one is.
+        for (const deadline = Date.now() + 10_000; !cache.arriving.some((address) => address.includes("live_sse=true")); await sleep(20)) {
+          assert.ok(Date.now() < deadline, "the first client did not open an event stream");
+        }
+      }
 
       if (c.cause === "deleted") {
         const res = await request(server.port, `/v1/shape?${qs({ table })}`, { method: "DELETE" });
@@ -457,6 +470,26 @@ describe("a client behind a shared cache starts over when its shape is replaced 
       }
       const since = new Map(c.who === "following" ? [] : cache.asked);
       const before = cache.originTotal();
+      if (c.cacheIgnores) {
+        // No request gets past this cache. The client may not go round for ever: it holds
+        // the right rows, or it tells the application and stops asking.
+        const gaveUp = errors.at(-1)!;
+        let asked = 0;
+        const total = (): number => [...cache.asked.values()].reduce((a, b) => a + b, 0);
+        const start = total();
+        const right = async (): Promise<boolean> => !differenceOf(watched(), (await rowsOf(admin, truth)) as Row[]);
+        for (const deadline = Date.now() + 15_000; Date.now() < deadline; await sleep(100)) {
+          // Thousands of requests later it is not going to stop by itself.
+          if (gaveUp() || (await right()) || total() - start > 5_000) break;
+        }
+        asked = total();
+        await sleep(1_000);
+        const more = total() - asked;
+        t.diagnostic(gaveUp() ? `the client gave up after ${asked - start} requests: ${brief(gaveUp()!.message, 160)}` : (await right()) ? "the client got past the cache" : `the client is still asking after ${asked - start} requests`);
+        assert.ok(more < CIRCLE, `the client made ${more} more requests in a second${gaveUp() ? ` after it reported "${brief(gaveUp()!.message, 100)}"` : ", holds the old shape and has reported no error"}`);
+        assert.ok(gaveUp() || !differenceOf(watched(), (await rowsOf(admin, truth)) as Row[]), "the client neither holds Postgres' rows nor reported an error");
+        return;
+      }
       const { difference, circle } = await settled(watched, since, 15_000);
       t.diagnostic(`${cache.originTotal() - before} requests reached the server while the client started over`);
       assert.deepEqual(circle, [], "the client asks for the same addresses again and again");
