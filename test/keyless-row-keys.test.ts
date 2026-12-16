@@ -260,6 +260,42 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
     }
   });
 
+  it("keeps a large json string as Postgres wrote it when another column changes", async () => {
+    const t = `${table}_toast`;
+    await admin.query(`CREATE TABLE "${t}" (n int, c numeric(10,2), j json, jb jsonb)`);
+    try {
+      // Stored out of line and not compressed, so an update of c sends j and jb as unchanged TOAST.
+      await admin.query(`ALTER TABLE "${t}" ALTER COLUMN j SET STORAGE EXTERNAL, ALTER COLUMN jb SET STORAGE EXTERNAL`);
+      await admin.query(`INSERT INTO "${t}" SELECT 1, 1.50, to_json(s), to_jsonb(s)
+        FROM (SELECT string_agg(md5(g::text), '') AS s FROM generate_series(1, 300) g) x`);
+      const want = async () => {
+        const res = await admin.query(`SELECT n::text, c::text, j::text, jb::text FROM "${t}"`);
+        return res[0]!.rows
+          .map((r) => {
+            const row = r as Record<string, unknown>;
+            return JSON.stringify(Object.keys(row).sort().map((k) => [k, row[k] ?? null]));
+          })
+          .sort();
+      };
+      const plain = new Follower(base, `table=${t}`);
+      const withSubquery = new Follower(
+        base,
+        `table=${t}&where=${encodeURIComponent(`n IN (SELECT id FROM "${other}")`)}`
+      );
+      await settle(plain, await want());
+      await settle(withSubquery, await want());
+      await admin.query(`UPDATE "${t}" SET c = 2.50`);
+      await admin.query(`UPDATE "${t}" SET c = 3.00`);
+      await settle(plain, await want());
+      await settle(withSubquery, await want());
+      await admin.query(`DELETE FROM "${t}"`);
+      await settle(plain, []);
+      await settle(withSubquery, []);
+    } finally {
+      await admin.query(`DROP TABLE IF EXISTS "${t}"`);
+    }
+  });
+
   it("a subset snapshot names rows with the keys of the shape log", async () => {
     const plain = new Follower(base, `table=${table}`);
     await plain.catchUp();

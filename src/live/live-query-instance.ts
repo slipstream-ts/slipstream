@@ -2171,14 +2171,30 @@ export class LiveQueryInstance {
           let effectiveRawNew = change.newRow;
           let coercedNew: RowData;
           if (change.unchangedToastColumns.size > 0 && resolvedOld) {
+            // The ingestor already fills unchanged TOAST values with Postgres's text from the
+            // old row (full replica identity). A value still missing comes from the engine's
+            // old row: keep it as the engine value (coercing it again would read a json string
+            // like "123" as a number) and print it for the stored text (a decoded json string
+            // is not Postgres's text).
             const mergedRawNew: RowData = { ...change.newRow };
+            const engineFilled: string[] = [];
             for (const toastCol of change.unchangedToastColumns) {
               if (mergedRawNew[toastCol] === undefined) {
                 mergedRawNew[toastCol] = resolvedOld[toastCol];
+                engineFilled.push(toastCol);
               }
             }
-            effectiveRawNew = mergedRawNew;
             coercedNew = coerceBaseRow(mergedRawNew, fence.relation);
+            effectiveRawNew = mergedRawNew;
+            if (engineFilled.length > 0) {
+              const rawForStore: RowData = { ...mergedRawNew };
+              for (const name of engineFilled) {
+                coercedNew[name] = resolvedOld[name];
+                const col = fence.relation.columns.find((c) => c.name === name);
+                rawForStore[name] = formatElectricWireValue(resolvedOld[name], col, false);
+              }
+              effectiveRawNew = rawForStore;
+            }
           } else {
             coercedNew = getCoercedNewRow(change, fence.relation, cCache);
           }
