@@ -20,7 +20,7 @@ import {
   trimChars,
   trimSpaces,
 } from "../where/evaluator.ts";
-import { pgJsonbContains } from "../where/jsonb.ts";
+import { parsePgJsonb, pgJsonbContains, pgJsonbEquals, type PgJson } from "../where/jsonb.ts";
 import type { PgCollationInfo } from "../types.ts";
 import { compareCodePoints } from "../where/numeric.ts";
 import {
@@ -1141,6 +1141,17 @@ export function evalSqlExpr(
       // `{1,2}` of an SQL array, and a string keeps its quotes.
       return castSqlValue(jsonbText(inner), node.TypeCast.typeName);
     }
+    if (
+      inner !== null &&
+      inner !== undefined &&
+      node.TypeCast.arg &&
+      isJsonTypedExpr(node, ctx.layout) &&
+      isJsonTypedExpr(node.TypeCast.arg, ctx.layout)
+    ) {
+      // json to jsonb (or back) is the same document, whatever it holds: an array is not
+      // an SQL array here, and a string is not JSON text to parse again.
+      return inner;
+    }
     return castSqlValue(inner, node.TypeCast.typeName);
   }
 
@@ -1232,7 +1243,11 @@ export function evalSqlExpr(
       const cw = wNode.CaseWhen;
       if (hasSwitchArg) {
         const candidate = evalSqlExpr(cw.expr, tuple, ctx);
-        if (sqlCompareTriBool("=", switchVal, candidate) === true) {
+        const eq =
+          node.CaseExpr.arg && cw.expr
+            ? jsonbComparison("=", switchVal, candidate, node.CaseExpr.arg, cw.expr, ctx)
+            : undefined;
+        if ((eq === undefined ? sqlCompareTriBool("=", switchVal, candidate) : eq) === true) {
           return toBranchType(evalSqlExpr(cw.result, tuple, ctx), node, ctx.layout);
         }
       } else {
@@ -2622,13 +2637,22 @@ function evalAExpr(
   if (kind === "AEXPR_DISTINCT" || kind === "AEXPR_NOT_DISTINCT") {
     const l = evalSqlExpr(expr.lexpr, tuple, ctx);
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
-    const same = sqlIsNotDistinctFrom(l, r);
+    const eq = expr.lexpr && expr.rexpr ? jsonbComparison("=", l, r, expr.lexpr, expr.rexpr, ctx) : undefined;
+    // Two jsonb values: equal as jsonb, or both NULL.
+    const same =
+      eq === undefined
+        ? sqlIsNotDistinctFrom(l, r)
+        : eq === null
+          ? (l === null || l === undefined) && (r === null || r === undefined)
+          : eq;
     return kind === "AEXPR_NOT_DISTINCT" ? same : !same;
   }
 
   if (kind === "AEXPR_NULLIF") {
     const l = evalSqlExpr(expr.lexpr, tuple, ctx);
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+    const eq = expr.lexpr && expr.rexpr ? jsonbComparison("=", l, r, expr.lexpr, expr.rexpr, ctx) : undefined;
+    if (eq !== undefined) return eq === true ? null : l;
     return sqlCompareTriBool("=", l, r) === true ? null : nullifResult(l, r, expr.lexpr, expr.rexpr, ctx.layout);
   }
 
@@ -2644,7 +2668,7 @@ function evalAExpr(
     for (let i = 0; i < items.length; i++) {
       let rhs = evalSqlExpr(items[i]!, tuple, ctx);
       if (constantType !== null && constantType.constant[i]) rhs = widenToStaticType(rhs, constantType.type);
-      const eq = sqlCompareTriBool("=", lhs, rhs);
+      const eq = jsonbComparison("=", lhs, rhs, expr.lexpr!, items[i]!, ctx) ?? sqlCompareTriBool("=", lhs, rhs);
       if (eq === true) return !isNotIn;
       if (eq === null) sawNull = true;
     }
@@ -2678,8 +2702,12 @@ function evalAExpr(
     ) {
       [lo, hi] = [hi, lo];
     }
-    const ge = sqlCompareTriBool(">=", val, lo);
-    const le = sqlCompareTriBool("<=", val, hi);
+    const ge =
+      (expr.lexpr && items[0] ? jsonbComparison(">=", val, lo, expr.lexpr, items[0], ctx) : undefined) ??
+      sqlCompareTriBool(">=", val, lo);
+    const le =
+      (expr.lexpr && items[1] ? jsonbComparison("<=", val, hi, expr.lexpr, items[1], ctx) : undefined) ??
+      sqlCompareTriBool("<=", val, hi);
     let between: boolean | null;
     if (ge === false || le === false) between = false;
     else if (ge === null || le === null) between = null;
@@ -2715,13 +2743,18 @@ function evalAExpr(
     if (arr.length === 0) return isAll;
     let sawNull = false;
     const cmpOp = normalizeComparisonOp(opName);
-    for (const elem of arr) {
+    const jsonElements =
+      expr.lexpr && expr.rexpr ? jsonbArrayElements(opName, expr.lexpr, expr.rexpr, ctx.layout) : null;
+    for (let i = 0; i < arr.length; i++) {
+      const elem = arr[i];
       if (cmpOp && isOrderingOp(cmpOp)) {
         checkOrderedOperands(lhs, elem, ctx, [expr.lexpr, expr.rexpr], `"${opName}"`);
       }
-      const res = cmpOp
-        ? sqlCompareTriBool(cmpOp, lhs, elem)
-        : evalBinaryOperator(opName, lhs, elem);
+      const res = jsonElements
+        ? jsonbCompareValues(opName, lhs, true, elem, jsonElements(i), ctx)
+        : cmpOp
+          ? sqlCompareTriBool(cmpOp, lhs, elem)
+          : evalBinaryOperator(opName, lhs, elem);
       const tri = res === null || res === undefined ? null : coerceToBool(res);
       if (!isAll) {
         if (tri === true) return true;
@@ -2745,6 +2778,10 @@ function evalAExpr(
   const r = evalSqlExpr(expr.rexpr, tuple, ctx);
   if (isOrderingOp(opName)) {
     checkOrderedOperands(l, r, ctx, [expr.lexpr, expr.rexpr], `"${opName}"`);
+  }
+  if (expr.rexpr) {
+    const asJsonb = jsonbComparison(opName, l, r, expr.lexpr, expr.rexpr, ctx);
+    if (asJsonb !== undefined) return asJsonb;
   }
   if (opName === "||" && (Array.isArray(l) || Array.isArray(r))) {
     const lNull = l === null || l === undefined;
@@ -2770,6 +2807,129 @@ function evalAExpr(
       isStaticInt2(expr.lexpr, ctx.layout) &&
       isStaticInt2(expr.rexpr, ctx.layout)
   );
+}
+
+/** Whether `op` is one of the operators two jsonb values are compared with here. */
+function isJsonbComparisonOp(op: string): boolean {
+  return normalizeComparisonOp(op) !== null || op === "@>" || op === "<@";
+}
+
+/**
+ * A comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`) or containment (`@>`, `<@`) where one side is
+ * a jsonb expression and the other is one too, or an untyped literal or parameter (which
+ * Postgres then reads as jsonb): the two are compared as jsonb values. `j = '"a"'` is true
+ * for the document that is the string a, and `j = '{"b": 1, "a": 2}'` whatever the order of
+ * the keys. Undefined when the operator or the operands are not of that kind; the general
+ * comparison then applies.
+ */
+function jsonbComparison(
+  opName: string,
+  l: unknown,
+  r: unknown,
+  lNode: Node,
+  rNode: Node,
+  ctx: EvalContext
+): boolean | null | undefined {
+  if (!isJsonbComparisonOp(opName)) return undefined;
+  const layout = ctx.layout;
+  const lJson = isJsonTypedExpr(lNode, layout);
+  const rJson = isJsonTypedExpr(rNode, layout);
+  if (!lJson && !rJson) return undefined;
+  if (!(lJson || isUntypedOperand(lNode, layout)) || !(rJson || isUntypedOperand(rNode, layout))) return undefined;
+  return jsonbCompareValues(opName, l, lJson, r, rJson, ctx);
+}
+
+function isUntypedOperand(node: Node, layout: RowLayout): boolean {
+  return "ParamRef" in node || staticTypeOf(node, layout) === "unknown";
+}
+
+/**
+ * For `j = ANY (array)` with a jsonb `j`: says, per element of the array's value, whether it
+ * is a jsonb value (true) or the text of one (false, an untyped literal or a parameter).
+ * Null when the array is not one of jsonb values, as far as the expression says.
+ */
+function jsonbArrayElements(
+  opName: string,
+  lNode: Node,
+  arrayNode: Node,
+  layout: RowLayout
+): ((index: number) => boolean) | null {
+  if (!isJsonbComparisonOp(opName) || !isJsonTypedExpr(lNode, layout)) return null;
+  if ("TypeCast" in arrayNode && arrayNode.TypeCast?.typeName) {
+    const tn = arrayNode.TypeCast.typeName;
+    const names = extractStringList(tn.names);
+    const isArray = Boolean(tn.arrayBounds && tn.arrayBounds.length > 0);
+    return isArray && isJsonTypeName(names[names.length - 1]) ? () => true : null;
+  }
+  if ("A_ArrayExpr" in arrayNode && arrayNode.A_ArrayExpr) {
+    const kinds: boolean[] = [];
+    for (const element of arrayNode.A_ArrayExpr.elements ?? []) {
+      if (isJsonTypedExpr(element, layout)) kinds.push(true);
+      else if (isUntypedOperand(element, layout)) kinds.push(false);
+      else return null;
+    }
+    return (index) => kinds[index] ?? false;
+  }
+  return isUntypedOperand(arrayNode, layout) ? () => false : null;
+}
+
+/** Scalar kinds in the order jsonb sorts them: null, string, number, boolean. */
+function jsonbScalarRank(v: PgJson): number | null {
+  if (v === null) return 0;
+  if (typeof v === "string") return 1;
+  if (typeof v === "boolean") return 3;
+  return Array.isArray(v) || v instanceof Map ? null : 2;
+}
+
+/**
+ * `l op r` for two jsonb values; each is a value of a jsonb expression (`isJson`) or the text
+ * of one. Equality and containment are those of `src/where/jsonb.ts`. Ordering is computed
+ * between scalars (null < string < number < boolean, numbers as numerics, strings as text of
+ * the database's collation) and refused for arrays and objects, whose order in Postgres has
+ * historical quirks that are not reproduced here (shape filters refuse them too).
+ */
+function jsonbCompareValues(
+  opName: string,
+  l: unknown,
+  lJson: boolean,
+  r: unknown,
+  rJson: boolean,
+  ctx: EvalContext
+): boolean | null {
+  if (l === null || l === undefined || r === null || r === undefined) return null;
+  // A value of a jsonb expression is printed as jsonb text; an untyped literal is that text.
+  const text = (val: unknown, isJson: boolean) => (isJson || typeof val !== "string" ? jsonbText(val) : val);
+  const a = text(l, lJson);
+  const b = text(r, rJson);
+  const cmp = normalizeComparisonOp(opName);
+  try {
+    if (opName === "@>") return pgJsonbContains(a, b);
+    if (opName === "<@") return pgJsonbContains(b, a);
+    if (cmp === "=" || cmp === "!=") return pgJsonbEquals(a, b) === (cmp === "=");
+    const da = parsePgJsonb(a);
+    const db = parsePgJsonb(b);
+    const ra = jsonbScalarRank(da);
+    const rb = jsonbScalarRank(db);
+    if (ra === null || rb === null) {
+      throw new LiveSqlValidationError(
+        `operator "${opName}" on jsonb arrays and objects is not supported in live queries`
+      );
+    }
+    let order = ra - rb;
+    if (order === 0 && typeof da === "string" && typeof db === "string") {
+      const fallback = ctx.textOrder?.databaseDefault;
+      if (fallback && !fallback.byteOrder) refuseTextOrder(fallback, `"${opName}" on jsonb strings`);
+      order = compareCodePoints(da, db);
+    } else if (order === 0 && typeof da === "boolean") {
+      order = Number(da) - Number(db);
+    } else if (order === 0 && da !== null && db !== null) {
+      order = (da as PgNumeric).compare(db as PgNumeric);
+    }
+    return cmp === "<" ? order < 0 : cmp === "<=" ? order <= 0 : cmp === ">" ? order > 0 : order >= 0;
+  } catch (err) {
+    if (err instanceof LiveSqlValidationError) throw err;
+    throw new LiveSqlValidationError(err instanceof Error ? err.message : String(err));
+  }
 }
 
 function evalBinaryOperator(op: string, l: unknown, r: unknown, int2 = false): unknown {

@@ -717,6 +717,32 @@ const ANSWERED: string[] = [
     "to_jsonb(r) = '0.1'::jsonb", "to_jsonb(r) = to_jsonb(r::float8)", `jsonb_build_object('a', r) @> '{"a":0.1}'::jsonb`,
     "'[1e400]'::jsonb -> 0 = '1e400'::jsonb", "'1e-400'::jsonb = '0'::jsonb", "to_jsonb(g) = '9007199254740992'::jsonb",
   ].map(value),
+  // A jsonb value next to a quoted literal is compared as jsonb, not as text: the document
+  // that is the string apple equals '"apple"', and an object whatever the order of its keys.
+  ...[
+    `to_jsonb(c) = '"apple"'`, `'"apple"' = to_jsonb(c)`, `to_jsonb(c) <> '"apple"'`, `to_jsonb(c) = '""'`,
+    `to_jsonb(c) IN ('"apple"', '""')`, `to_jsonb(c) NOT IN ('"apple"', '"Banana"')`, `to_jsonb(c) IN ('"apple"', NULL)`,
+    "to_jsonb(i) = '7.0'", `to_jsonb(i) = '"7"'`, "to_jsonb(flag) = 'true'", "to_jsonb(flag) <> 'false'", "to_jsonb(i) = NULL",
+    `jsonb_build_object('k', i, 's', c) = '{"s": "apple", "k": 7}'`, `jsonb_build_object('k', jsonb_build_array(i, j)) -> 'k' = '[7, 2]'`,
+    `jsonb_build_object('k', c) -> 'k' = '"apple"'`, `jsonb_build_object('big', big) -> 'big' = '9007199254740992'`,
+    `to_jsonb(c) @> '"apple"'`, `'"apple"' <@ to_jsonb(c)`, `jsonb_build_array(c, i) @> '"apple"'`, "'[2, 7]' <@ jsonb_build_array(i, j)",
+    `jsonb_build_object('k', i, 's', c) @> '{"k": 7.00}'`,
+    `to_jsonb(c) IS NOT DISTINCT FROM '"apple"'`, "to_jsonb(i) IS DISTINCT FROM '7'", "to_jsonb(c) IS NOT DISTINCT FROM NULL",
+    "to_jsonb(i) IS NOT DISTINCT FROM to_jsonb(n)",
+    `to_jsonb(i) = ANY (ARRAY['7', '"x"', '1.0']::jsonb[])`, "to_jsonb(i) <> ALL (ARRAY['7', '0']::jsonb[])",
+    `to_jsonb(c) = ANY (ARRAY['"apple"', to_jsonb(i), 'null'])`, "to_jsonb(i) = ANY ('{7,1.0}')",
+    "nullif(to_jsonb(i), '7.0')::text", `nullif(to_jsonb(c), '"apple"') IS NULL`,
+    `CASE to_jsonb(c) WHEN '"apple"' THEN 1 WHEN '""' THEN 2 ELSE 3 END`, "CASE to_jsonb(i) WHEN '7.00' THEN 'a' WHEN to_jsonb(j - 1) THEN 'b' END",
+    // Ordering between jsonb scalars: null, then strings, then numbers, then booleans.
+    "to_jsonb(i) > '0.5'", "to_jsonb(i) < to_jsonb(a)", "to_jsonb(i) >= to_jsonb(flag)", "to_jsonb(c) < to_jsonb(i)",
+    "'null' < to_jsonb(c)", "to_jsonb(big) <= '9007199254740992'", "to_jsonb(i) BETWEEN '0' AND '7.0'",
+    "to_jsonb(i) NOT BETWEEN '0' AND 'true'", "to_jsonb(i) < ANY (ARRAY['1', '-10']::jsonb[])", "to_jsonb(flag) > 'false'",
+    // json to jsonb is the same document, whatever kind it is.
+    `to_json(c)::jsonb = '"apple"'`, "json_build_array(i, j)::jsonb::text", "to_json(c)::jsonb::text", "to_json(i)::jsonb = to_jsonb(i)",
+    "(json_build_array(i, c)::jsonb)[1]::text", `json_build_object('k', c)::jsonb @> '{"k": "apple"}'`, "to_jsonb(c)::json::text",
+  ].map(value),
+  "SELECT id FROM t WHERE to_jsonb(c) = '\"apple\"'",
+  "SELECT id FROM t WHERE jsonb_build_object('k', c) -> 'k' IN ('\"apple\"', '\"Zebra\"', '\"apricot\"')",
   // array_position compares in the common type of the array and the value searched for.
   ...[
     "array_position(ARRAY[0.10000000000000001], 0.1::float8)", "array_position(ARRAY[0.1::float8], 0.10000000000000001)",
@@ -886,6 +912,11 @@ const REFUSED: Array<[string, RegExp]> = [
   [value(`('{"a": 1}'::jsonb).a`), /not a composite type/],
   ["SELECT id, (ROW(i, a)).* FROM t", /Unsupported expression/],
   ["SELECT x FROM generate_series(1, 3, 0) AS s(x)", /step size cannot equal zero/],
+  // The order of jsonb arrays and objects is not computed (shape filters refuse it too).
+  [value("jsonb_build_array(i) < '[1]'"), /jsonb arrays and objects/],
+  [value("jsonb_build_object('k', i) >= '{}'"), /jsonb arrays and objects/],
+  [value("to_jsonb(i) < jsonb_build_array(j)"), /jsonb arrays and objects/],
+  [value("to_jsonb(i) = 'nope'"), /invalid input syntax for type json/],
 ];
 
 const SUITES: Record<string, Suite> = {
@@ -906,6 +937,10 @@ const SUITES: Record<string, Suite> = {
       value(`c COLLATE "default" < 'b'`),
       top(`s COLLATE "default" NULLS LAST, id LIMIT 3`),
       grouped(`min(s COLLATE "default")`),
+      // Two jsonb strings are ordered as text of the database's collation.
+      value(`to_jsonb(c) < '"b"'`),
+      value("to_jsonb(s) >= to_jsonb(c)"),
+      value(`jsonb_build_object('k', s) -> 'k' BETWEEN '"B"' AND '"c"'`),
     ],
     refused: REFUSED,
   },
@@ -955,6 +990,9 @@ const SUITES: Record<string, Suite> = {
       [top(`c COLLATE "default" DESC NULLS LAST LIMIT 3`), /collation/],
       [grouped(`min(c COLLATE "default")`), /collation/],
       [`SELECT id, s FROM t ORDER BY s COLLATE "default"`, /collation/],
+      // Two jsonb strings are ordered under the database's collation, also from a "C" column.
+      [value(`to_jsonb(c) < '"b"'`), /collation/],
+      [value(`jsonb_build_object('k', c) -> 'k' >= to_jsonb(c)`), /collation/],
     ],
   },
 };
