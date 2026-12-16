@@ -86,7 +86,10 @@ import {
 import { WaiterRegistry } from "../engine/waiters.ts";
 import {
   computeElectricShapeRowKey,
+  isKeylessRelation,
+  keylessShapeRowKey,
   computeReplicaUpdatePayload,
+  formatElectricWireValue,
   formatRowForElectricWire,
   projectWireRow,
   type ShapeWireConfig,
@@ -613,25 +616,53 @@ export class LiveQueryInstance {
     );
   }
 
+  /**
+   * Whether the shape keeps Postgres's text of its own rows (`__shape_raw__`): tables with a
+   * `numeric` column (the engine holds a double), and tables without a primary key, whose
+   * values would otherwise be sent as the engine prints them (issue 318).
+   */
+  private keepsPrimaryRawWireRows(rel: RelationInfo): boolean {
+    return isKeylessRelation(rel) || this.hasPrimaryExactNumericColumns(rel);
+  }
+
+  /** The `__shape_raw__` key of an engine row of the shape's own table. */
+  private primaryRawLookupKey(rel: RelationInfo, coercedRow: RowData): string {
+    return isKeylessRelation(rel)
+      ? keylessShapeRowKey(rel, coercedRow)
+      : computeElectricShapeRowKey(rel, formatRowForElectricWire(coercedRow, rel));
+  }
+
+  private isPrimaryShapeRelation(rel: RelationInfo): boolean {
+    return (
+      !!this.shapeConfig &&
+      this.executionMode === "dbsp" &&
+      rel.schema === this.shapeConfig.schema &&
+      rel.table === this.shapeConfig.table
+    );
+  }
+
   private recordPrimaryRawWireRow(
     rel: RelationInfo,
     coercedRow: RowData,
     rawRow: RowData
   ): void {
-    if (!this.shapeConfig || this.executionMode !== "dbsp") return;
-    if (
-      rel.schema !== this.shapeConfig.schema ||
-      rel.table !== this.shapeConfig.table
-    ) {
-      return;
-    }
-    if (!this.hasPrimaryExactNumericColumns(rel)) return;
+    if (!this.isPrimaryShapeRelation(rel)) return;
+    if (!this.keepsPrimaryRawWireRows(rel)) return;
     // Key by the coerced tentative wire key so lookup succeeds even when a `numeric`
     // column is part of the PK or on a PK-less table.
-    const lookupKey = computeElectricShapeRowKey(
-      rel,
-      formatRowForElectricWire(coercedRow, rel)
-    );
+    const lookupKey = this.primaryRawLookupKey(rel, coercedRow);
+    if (isKeylessRelation(rel)) {
+      // Equal rows of a keyless table share one entry: count the copies, so the text
+      // stays while one of them is left.
+      this.ivmStore.addBaseRowDelta(
+        this.handle,
+        "__shape_raw__",
+        lookupKey,
+        pgTextRow(rawRow, coercedRow, rel),
+        1
+      );
+      return;
+    }
     this.ivmStore.putPkBaseRow(this.handle, "__shape_raw__", lookupKey, rawRow);
   }
 
@@ -639,18 +670,19 @@ export class LiveQueryInstance {
     rel: RelationInfo,
     coercedRow: RowData
   ): void {
-    if (!this.shapeConfig || this.executionMode !== "dbsp") return;
-    if (
-      rel.schema !== this.shapeConfig.schema ||
-      rel.table !== this.shapeConfig.table
-    ) {
+    if (!this.isPrimaryShapeRelation(rel)) return;
+    if (!this.keepsPrimaryRawWireRows(rel)) return;
+    const lookupKey = this.primaryRawLookupKey(rel, coercedRow);
+    if (isKeylessRelation(rel)) {
+      this.ivmStore.addBaseRowDelta(
+        this.handle,
+        "__shape_raw__",
+        lookupKey,
+        coercedRow,
+        -1
+      );
       return;
     }
-    if (!this.hasPrimaryExactNumericColumns(rel)) return;
-    const lookupKey = computeElectricShapeRowKey(
-      rel,
-      formatRowForElectricWire(coercedRow, rel)
-    );
     this.ivmStore.deletePkBaseRow(this.handle, "__shape_raw__", lookupKey);
   }
 
@@ -659,7 +691,7 @@ export class LiveQueryInstance {
     wireKey: string
   ): RowData | null {
     if (!this.shapeConfig || this.executionMode !== "dbsp") return null;
-    if (!this.hasPrimaryExactNumericColumns(primaryRel)) return null;
+    if (!this.keepsPrimaryRawWireRows(primaryRel)) return null;
     return this.ivmStore.getBaseRow(this.handle, "__shape_raw__", wireKey);
   }
 
@@ -1473,7 +1505,10 @@ export class LiveQueryInstance {
             null,
             true
           );
-          const lookupKey = computeElectricShapeRowKey(primaryRel, tentativeFullWire);
+          const keyless = isKeylessRelation(primaryRel);
+          const lookupKey = keyless
+            ? keylessShapeRowKey(primaryRel, rawRowVal)
+            : computeElectricShapeRowKey(primaryRel, tentativeFullWire);
           const rawOverride = this.lookupPrimaryRawWireRow(primaryRel, lookupKey);
           const fullWire = rawOverride
             ? formatRowForElectricWire(
@@ -1484,7 +1519,9 @@ export class LiveQueryInstance {
                 true
               )
             : tentativeFullWire;
-          rowKey = computeElectricShapeRowKey(primaryRel, fullWire);
+          rowKey = keyless
+            ? lookupKey
+            : computeElectricShapeRowKey(primaryRel, fullWire);
           rowVal = projectWireRow(
             fullWire,
             primaryRel,
@@ -2700,11 +2737,22 @@ export class LiveQueryInstance {
    * of keeping that state.
    */
   private persistedPlanSignature(planSignature: string): string {
-    if (!this.shapeConfig || this.baseTables.length !== 1) return planSignature;
-    const parsed = this.ensureParsedSelect();
-    return parsed.physicalRangeVars.length > 1
-      ? `${planSignature};shape-self-subquery-snapshot:2`
-      : planSignature;
+    if (!this.shapeConfig) return planSignature;
+    let signature = planSignature;
+    if (
+      this.baseTables.length === 1 &&
+      this.ensureParsedSelect().physicalRangeVars.length > 1
+    ) {
+      signature += ";shape-self-subquery-snapshot:2";
+    }
+    // Before issue 318 was fixed, a shape on a table without a primary key stored rows under
+    // keys printed from Postgres's text, while deletes named them by the engine's print.
+    // The suffix makes a restart rebuild such a shape and send the corrections.
+    const primary = this.getPrimaryRelation();
+    if (primary && isKeylessRelation(primary)) {
+      signature += ";shape-keyless-keys:2";
+    }
+    return signature;
   }
 
   private computeBaseRowIdentity(fence: TableFence, row: RowData): string {
@@ -2976,6 +3024,23 @@ export class LiveQueryInstance {
     this.appendPendingChangeOps(pendingOps, txOffset, xid, lsn);
   }
 
+  /**
+   * The wire key of a change op of a shape on a table without a primary key, or null for a
+   * keyed table. Ops out of the circuit (`live/...` keys) carry engine values; ops replayed
+   * from stored row state (a reconciliation's deletes) already carry the key the client holds.
+   */
+  private keylessWireKey(
+    primaryRel: RelationInfo,
+    op: { key: string; value: RowData }
+  ): string | null {
+    if (this.executionMode !== "dbsp" || !isKeylessRelation(primaryRel)) {
+      return null;
+    }
+    return op.key.startsWith("live/")
+      ? keylessShapeRowKey(primaryRel, op.value)
+      : op.key;
+  }
+
   private appendPendingChangeOps(
     pendingOps: ReadonlyArray<{
       operation: "insert" | "update" | "delete";
@@ -3019,12 +3084,16 @@ export class LiveQueryInstance {
       >();
       const merged: Array<(typeof pendingOps)[number] | null> = [];
       for (const op of pendingOps) {
-        const wVal = formatRowForElectricWire(
-          op.value,
-          primaryRel,
-          this.shapeConfig.projectedColumns
-        );
-        const wKey = computeElectricShapeRowKey(primaryRel, wVal);
+        const wKey =
+          this.keylessWireKey(primaryRel, op) ??
+          computeElectricShapeRowKey(
+            primaryRel,
+            formatRowForElectricWire(
+              op.value,
+              primaryRel,
+              this.shapeConfig.projectedColumns
+            )
+          );
         const prev = byWireKey.get(wKey);
         // These are net tuple deltas, not WAL order. A join can emit the
         // new tuple before the old one when moving a row between buckets.
@@ -3066,7 +3135,10 @@ export class LiveQueryInstance {
             null,
             true
           );
-          const lookupKey = computeElectricShapeRowKey(primaryRel, tentativeFullWire);
+          const keylessKey = this.keylessWireKey(primaryRel, op);
+          const lookupKey =
+            keylessKey ??
+            computeElectricShapeRowKey(primaryRel, tentativeFullWire);
           const rawOverride =
             op.operation === "delete"
               ? this.store.getRowState(this.handle, lookupKey)
@@ -3080,7 +3152,8 @@ export class LiveQueryInstance {
                 true
               )
             : tentativeFullWire;
-          wireKey = computeElectricShapeRowKey(primaryRel, fullWire);
+          wireKey =
+            keylessKey ?? computeElectricShapeRowKey(primaryRel, fullWire);
           wireValue = projectWireRow(
             fullWire,
             primaryRel,
@@ -3172,6 +3245,39 @@ export class LiveQueryInstance {
 
     this.waiters.notifyChanges(this.latestOffset);
   }
+}
+
+/**
+ * Postgres's text of a row, for `__shape_raw__`. A value that is not text (an unchanged
+ * TOAST value filled in from the engine's old row) is printed from its engine value.
+ */
+function pgTextRow(
+  rawRow: RowData,
+  coercedRow: RowData,
+  relation: RelationInfo
+): RowData {
+  const out: RowData = {};
+  for (const col of relation.columns) {
+    const raw = rawRow[col.name];
+    out[col.name] =
+      raw === null || typeof raw === "string"
+        ? raw
+        : formatElectricWireValue(coercedRow[col.name], col, false);
+  }
+  return out;
+}
+
+/**
+ * Row key of a row as Postgres sent it (text values), for keyed and keyless tables alike.
+ * A keyless table's key is printed from the engine values, as the shape log prints it.
+ */
+export function shapeRowKeyFromPgRow(
+  relation: RelationInfo,
+  pgRow: RowData
+): string {
+  return isKeylessRelation(relation)
+    ? keylessShapeRowKey(relation, coerceBaseRow(pgRow, relation))
+    : computeElectricShapeRowKey(relation, pgRow);
 }
 
 export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {

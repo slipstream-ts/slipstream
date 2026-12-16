@@ -284,6 +284,55 @@ export function computeElectricShapeRowKey(
   return buildRowKey(relation, wireRow);
 }
 
+/** A table without a primary key: a shape row is identified by all of its column values. */
+export function isKeylessRelation(relation: RelationInfo): boolean {
+  return !relation.columns.some((c) => c.isKey);
+}
+
+function sortedJsonMembersDeep(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(sortedJsonMembersDeep);
+  if (
+    val === null ||
+    typeof val !== "object" ||
+    Object.getPrototypeOf(val) !== Object.prototype
+  ) {
+    return val;
+  }
+  const rec = val as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(rec).sort()) out[k] = sortedJsonMembersDeep(rec[k]);
+  return out;
+}
+
+/**
+ * Row key of a row of a table without a primary key, from its engine values (the values
+ * `coerceTypedValue` makes of Postgres's text, as the circuit holds them).
+ *
+ * The key must be the same for the insert of a row and for its delete, but Postgres's text
+ * is not available on every path (a delete coming out of the circuit, a move-out) and the
+ * engine's own printing differs between paths (`19.90` vs `19.9`, json members in written
+ * vs stored order). So the key is printed from the engine value on every path, with json
+ * members sorted, and the values sent stay Postgres's text (issue 318). Two rows the engine
+ * holds as equal (numeric `1.5` and `1.50`) are copies of one row and share a key.
+ */
+export function keylessShapeRowKey(
+  relation: RelationInfo,
+  engineRow: RowData
+): string {
+  const canon: RowData = {};
+  for (const col of relation.columns) {
+    const v = engineRow[col.name];
+    canon[col.name] = formatElectricWireValue(
+      col.typeName === "json" || col.typeName === "jsonb"
+        ? sortedJsonMembersDeep(v)
+        : v,
+      col,
+      false
+    );
+  }
+  return buildRowKey(relation, canon);
+}
+
 /**
  * Computes the wire `value` and optional `old_value` for an `update` ChangeMessage
  * according to `replica` mode (`"default"` vs `"full"`).
