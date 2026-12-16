@@ -55,7 +55,9 @@ interface Created {
   offset: string;
 }
 
-describe("a client cannot create shapes without end", { skip: !pgAvailable || SERVER_RUNTIME !== "node" }, () => {
+const skipShapeCount = !pgAvailable ? "no Postgres" : SERVER_RUNTIME !== "node" ? "the small heap this test gives the server is a Node setting" : false;
+
+describe("a client cannot create shapes without end", { skip: skipShapeCount }, () => {
   const tag = uniqueTag();
   const busy = `shapes_${tag}`;
   const other = `beside_${tag}`;
