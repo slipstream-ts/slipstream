@@ -210,7 +210,8 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     rowsWhere("ch IN ('a '::text, 'z'::text)"),
     shape("ch NOT IN ('a ', 'z'::text)"),
     rowsWhere("ch NOT IN ('a ', 'z'::text)"),
-    rowsWhere("vc BETWEEN 'a '::text AND ch"),
+    // Limited to values whose order is the same in every collation (see the note below).
+    rowsWhere("vc IN ('a', 'a ') AND vc BETWEEN 'a '::text AND ch"),
     shape("(ch, id) = ('a  ', 1)"),
     rowsWhere("(ch, id) = ('a  ', 1)"),
     shape("(ch, id) = ('a ', 1)"),
