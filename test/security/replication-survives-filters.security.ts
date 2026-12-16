@@ -2,8 +2,9 @@
  * One client's filter must not stop replication for everyone.
  *
  * A filter is checked against the rows that exist when it is first asked for. Rows written
- * later can make it fail: `10 / i > 1` meets a zero, `ln(i) > 1` meets a zero, a date
- * constant turns out to be one the server's own reader cannot take. When that happens while
+ * later can make it fail: `10 / i > 1` meets a zero, `tx::int > 1` meets a text that is not
+ * a number, `'abc' ~ tx` meets an invalid pattern, a date constant turns out to be one the
+ * server's own reader cannot take. When that happens while
  * the server applies a transaction, the cost has to stay with the one shape or live query
  * (its clients are told to start over, or it is refused), and every other table keeps
  * syncing.
@@ -49,6 +50,7 @@ interface Case {
 
 const ZERO = `UPDATE {t} SET i = 0, note = 'y' WHERE id = 1`;
 const TOUCH = `UPDATE {t} SET note = 'y' WHERE id = 1`;
+const UNREADABLE = `UPDATE {t} SET tx = '(', j = '{"a":"x"}', note = 'y' WHERE id = 1`;
 const BESIDE = `AND id IN (SELECT id FROM {o})`;
 const JOINED = `SELECT o.id FROM {o} o JOIN {t} t ON o.id = t.id WHERE`;
 
@@ -62,6 +64,13 @@ const CASES: Case[] = [
   { name: "live query, join condition: 10 / t.i > 1", live: `SELECT o.id FROM {o} o LEFT JOIN {t} t ON o.id = t.id AND 10 / t.i > 1`, write: ZERO, stops: true },
   { name: "live query, joined table: ln(t.i) > 1", live: `${JOINED} ln(t.i) > 1`, write: ZERO },
   { name: "live query, joined table: sqrt(t.i - 1) > 1", live: `${JOINED} sqrt(t.i - 1) > 1`, write: ZERO },
+  // A text or JSON value that stops being a number, or becomes an invalid pattern.
+  { name: "shape, beside a subquery: tx::int > 1", shape: `(tx::int > 1) ${BESIDE}`, write: UNREADABLE, stops: true },
+  { name: "live query, joined table: t.tx::int > 1", live: `${JOINED} t.tx::int > 1`, write: UNREADABLE, stops: true },
+  { name: "live query, joined table: (t.j ->> 'a')::int > 0", live: `${JOINED} (t.j ->> 'a')::int > 0`, write: UNREADABLE, stops: true },
+  { name: "live query, joined table: 'abc' ~ t.tx", live: `${JOINED} 'abc' ~ t.tx`, write: UNREADABLE, stops: true },
+  // The failing expression is the join key itself.
+  { name: "live query, join key: o.id = 10 / t.i", live: `SELECT o.id FROM {o} o JOIN {t} t ON o.id = 10 / t.i`, write: ZERO, stops: true },
   // A date or time constant that Postgres reads and the server's own reader may not.
   { name: "shape, beside a subquery: a date before Christ", shape: `(d = '0044-03-15 BC') ${BESIDE}`, write: TOUCH, stops: true, restart: true },
   { name: "shape, beside a subquery: the date 'epoch'", shape: `(d = 'epoch') ${BESIDE}`, write: TOUCH, stops: true },
@@ -128,9 +137,9 @@ describe("replication survives a filter that fails on a later row", { skip: !pgA
       }
 
       before(async () => {
-        await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, i int, d date, ts timestamptz, note text)`);
+        await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, i int, d date, ts timestamptz, tx text, j jsonb, note text)`);
         await admin.query(
-          `INSERT INTO "${t}" VALUES (1, 5, '2024-01-01', '2024-01-01 00:00:00+00', 'x'), (2, 5, '2024-01-02', '2024-01-02 00:00:00+00', 'x')`,
+          `INSERT INTO "${t}" VALUES (1, 5, '2024-01-01', '2024-01-01 00:00:00+00', '5', '{"a":1}', 'x'), (2, 5, '2024-01-02', '2024-01-02 00:00:00+00', '5', '{"a":2}', 'x')`,
         );
         await admin.query(`CREATE TABLE "${o}" (id int PRIMARY KEY)`);
         await admin.query(`INSERT INTO "${o}" VALUES (1), (2), (3)`);
