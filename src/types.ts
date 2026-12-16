@@ -194,6 +194,13 @@ export interface ChangeMessage {
     relation?: [string, string];
     txids?: number[];
     lsn?: string;
+    /**
+     * Live queries (`/v1/query`) with `ORDER BY`: orders the row within the result. Order
+     * rows by comparing these strings (code units, `a < b`), then by `key`. On every
+     * insert and update of such a query.
+     */
+    sort_key?: string;
+    /** Before `sort_key` (#304): the row's absolute position. No longer sent. */
     op_position?: number;
     last?: boolean;
     key_change_to?: string;

@@ -438,8 +438,6 @@ export class LiveQueryInstance {
   private schemaJson = "{}";
 
   private readonly tableFences = new Map<string, TableFence>();
-  /** Populated ONLY when `hasOrderBy === true` to detect `op_position` rank shifts. */
-  private currentOutputRanks = new Map<string, number>();
 
   // Streaming init scratch counters (cleared once `completeStreamingInit` finishes)
   private streamingOpIdx = 0;
@@ -901,7 +899,10 @@ export class LiveQueryInstance {
       cursor = res.nextOffset;
     }
 
-    const headAcc = new Map<string, { value: RowData; rank?: number }>();
+    const headAcc = new Map<
+      string,
+      { value: RowData; sortKey?: string; rank?: number }
+    >();
     const tailEntries: StoredLogEntry[] = [];
     let maxOpInRebaseTx = parsedMin.opOffset;
 
@@ -921,12 +922,14 @@ export class LiveQueryInstance {
         if (op === "insert") {
           headAcc.set(m.key, {
             value: { ...m.value },
+            sortKey: m.headers.sort_key,
             rank: m.headers.op_position,
           });
         } else if (op === "update") {
           const prev = headAcc.get(m.key);
           headAcc.set(m.key, {
             value: prev ? { ...prev.value, ...m.value } : { ...m.value },
+            sortKey: m.headers.sort_key ?? prev?.sortKey,
             rank: m.headers.op_position ?? prev?.rank,
           });
         } else if (op === "delete") {
@@ -968,7 +971,13 @@ export class LiveQueryInstance {
         headers: {
           operation: "insert",
           relation: this.getHeaderRelation(),
-          ...(item.rank !== undefined ? { op_position: item.rank } : {}),
+          // A log written before #304 can still hold positions; once a row has a sort
+          // key, the position it had is stale and is dropped.
+          ...(item.sortKey !== undefined
+            ? { sort_key: item.sortKey }
+            : item.rank !== undefined
+              ? { op_position: item.rank }
+              : {}),
         },
         offset,
       };
@@ -1089,9 +1098,6 @@ export class LiveQueryInstance {
     }
     if (this.circuit && point.accounting) {
       this.circuit.restoreAccounting(point.accounting);
-    }
-    if (this.circuit?.hasOrderBy) {
-      this.currentOutputRanks = computeRankMap(this.circuit.getKeyedRowMap(), true);
     }
   }
 
@@ -1434,11 +1440,7 @@ export class LiveQueryInstance {
         );
       }
     } else if (this.circuit) {
-      const keyedMap = this.circuit.getKeyedRowMap();
-      this.currentOutputRanks = computeRankMap(
-        keyedMap,
-        this.circuit.hasOrderBy
-      );
+      const keyedMap = this.circuit.getKeyedOutput();
 
       this.snapshotEndOffset = this.shapeConfig ? "0_0" : LAST_SNAPSHOT_OFFSET;
       this.latestOffset = this.shapeConfig ? "0_0" : LAST_SNAPSHOT_OFFSET;
@@ -1461,7 +1463,9 @@ export class LiveQueryInstance {
       let mutations: RowStateMutation[] = [];
       let opIdx = 0;
 
-      for (const [rawRowKey, rawRowVal] of keyedMap) {
+      for (const [rawRowKey, rawRowOut] of keyedMap) {
+        const rawRowVal = rawRowOut.row;
+        const sortKey = rawRowOut.sortKey;
         const primaryRel = this.shapeConfig ? this.getPrimaryRelation() : undefined;
         let rowKey = rawRowKey;
         let rowVal = rawRowVal;
@@ -1491,9 +1495,6 @@ export class LiveQueryInstance {
             this.shapeConfig.projectedColumns
           );
         }
-        const rank = this.circuit.hasOrderBy
-          ? this.currentOutputRanks.get(rawRowKey)
-          : undefined;
         const offset = formatOffset(0n, opIdx);
         const msg: ChangeMessage = {
           key: rowKey,
@@ -1501,7 +1502,7 @@ export class LiveQueryInstance {
           headers: {
             operation: "insert",
             relation: this.getHeaderRelation(),
-            ...(rank !== undefined ? { op_position: rank } : {}),
+            ...(sortKey !== undefined ? { sort_key: sortKey } : {}),
           },
           offset,
         };
@@ -1691,6 +1692,7 @@ export class LiveQueryInstance {
             this.persistedPlanSignature(compiledCircuit.planSignature)
           : !compiledCircuit.usesAlgebraicExtrema &&
             !compiledCircuit.usesTopK &&
+            !compiledCircuit.hasOrderBy &&
             this.persistedPlanSignature(compiledCircuit.planSignature) ===
               compiledCircuit.planSignature;
       if (!planCompatible) {
@@ -1699,12 +1701,6 @@ export class LiveQueryInstance {
       }
       this.circuit = compiledCircuit;
       this.columns = this.circuit.columns;
-      if (this.circuit.hasOrderBy) {
-        this.currentOutputRanks = computeRankMap(
-          this.circuit.getKeyedRowMap(),
-          true
-        );
-      }
       if (persisted.planSignature === undefined) {
         this.persistQueryMetaToIvmStore(persisted.lastAppliedLsn);
       }
@@ -1845,9 +1841,10 @@ export class LiveQueryInstance {
 
       this.appendPendingChangeOps(pendingOps, catchupTxOffset, undefined, undefined, silent);
     } else {
-      // Full reconciliation against `store.getAllRowStates(handle)`
-      this.currentOutputRanks = new Map();
-      this.emitFullReconciledDiffBatch(catchupTxOffset);
+      // Full reconciliation against `store.getAllRowStates(handle)`. The circuit was
+      // rebuilt, so nothing says which rows kept their place: an ordered query sends
+      // every kept row its sort key again.
+      this.emitFullReconciledDiffBatch(catchupTxOffset, undefined, undefined, true);
     }
 
     this.persistQueryMetaToIvmStore(this.globalLastSeenLsn);
@@ -1912,7 +1909,6 @@ export class LiveQueryInstance {
     }
     this.circuit = null;
     this.statelessPlan = null;
-    this.currentOutputRanks.clear();
     this.ivmStore.deleteQueryAll(this.handle);
     this.hibernated = true;
     this.dirtyWhileHibernated = false;
@@ -2241,7 +2237,7 @@ export class LiveQueryInstance {
       const txOffset = this.nextMonotonicTxOffset(tx.lsn);
 
       if (sawFullCircuitTruncateReset) {
-        this.emitFullReconciledDiffBatch(txOffset, tx.xid, tx.lsn);
+        this.emitFullReconciledDiffBatch(txOffset, tx.xid, tx.lsn, true);
         return;
       }
 
@@ -2527,7 +2523,6 @@ export class LiveQueryInstance {
     this.replacementHandle = replacementHandle ?? null;
     this.circuit = null;
     this.statelessPlan = null;
-    this.currentOutputRanks.clear();
     try {
       this.ivmStore.deleteQueryAll(this.handle);
       if (this.ownsDefaultIvmStore) {
@@ -2915,24 +2910,31 @@ export class LiveQueryInstance {
     return txOffset;
   }
 
+  /**
+   * Compares the whole result with the stored rows. `O(rows)`: for a rebuilt circuit and
+   * for the steps whose incremental diff the circuit refused, not for every change.
+   *
+   * With a top-level `ORDER BY`, a kept row is sent again when its sort key may have
+   * changed, also when its columns did not: when `resendSortKeys` is set (the circuit
+   * was rebuilt, nothing is known about the rows' earlier places), or when the row's
+   * tuple entered the result in this step (`KeyedOutputRow.entered`).
+   */
   private emitFullReconciledDiffBatch(
     txOffset: bigint,
     xid?: number,
-    lsn?: bigint
+    lsn?: bigint,
+    resendSortKeys = false
   ): void {
     if (!this.circuit) return;
-    const hasOrderBy = this.circuit.hasOrderBy;
-    const nextRows = this.circuit.getKeyedRowMap();
-    const nextRanks = computeRankMap(nextRows, hasOrderBy);
+    const nextRows = this.circuit.getKeyedOutput();
     const prevRows = this.store.getAllRowStates(this.handle);
-    const prevRanks = this.currentOutputRanks;
 
     const pendingOps: Array<{
       operation: "insert" | "update" | "delete";
       key: string;
       value: RowData;
       oldValue?: RowData;
-      rank?: number;
+      sortKey?: string;
     }> = [];
 
     for (const [oldKey, oldVal] of prevRows) {
@@ -2945,32 +2947,30 @@ export class LiveQueryInstance {
       }
     }
 
-    for (const [newKey, newVal] of nextRows) {
-      const rank = hasOrderBy ? nextRanks.get(newKey) : undefined;
+    for (const [newKey, next] of nextRows) {
+      const newVal = next.row;
+      const sortKey = next.sortKey;
       const oldVal = prevRows.get(newKey);
       if (oldVal === undefined) {
         pendingOps.push({
           operation: "insert",
           key: newKey,
           value: newVal,
-          rank,
+          sortKey,
         });
       } else {
-        const oldRank = hasOrderBy ? prevRanks.get(newKey) : undefined;
-        if (!shallowEqualRows(oldVal, newVal) || oldRank !== rank) {
+        const mayHaveMoved =
+          sortKey !== undefined && (resendSortKeys || next.entered === true);
+        if (mayHaveMoved || !shallowEqualRows(oldVal, newVal)) {
           pendingOps.push({
             operation: "update",
             key: newKey,
             value: newVal,
             oldValue: oldVal,
-            rank,
+            sortKey,
           });
         }
       }
-    }
-
-    if (hasOrderBy) {
-      this.currentOutputRanks = nextRanks;
     }
 
     this.appendPendingChangeOps(pendingOps, txOffset, xid, lsn);
@@ -2982,7 +2982,7 @@ export class LiveQueryInstance {
       key: string;
       value: RowData;
       oldValue?: RowData;
-      rank?: number;
+      sortKey?: string;
       keyChangeTo?: string;
       keyChangeFrom?: string;
       storedRow?: RowData;
@@ -3131,7 +3131,7 @@ export class LiveQueryInstance {
           relation: headerRelation,
           ...(xid !== undefined ? { txids: [xid] } : {}),
           ...(lsn !== undefined && lsn > 0n ? { lsn: String(lsn) } : {}),
-          ...(op.rank !== undefined ? { op_position: op.rank } : {}),
+          ...(op.sortKey !== undefined ? { sort_key: op.sortKey } : {}),
           ...(op.keyChangeTo ? { key_change_to: op.keyChangeTo } : {}),
           ...(op.keyChangeFrom ? { key_change_from: op.keyChangeFrom } : {}),
           ...(isLast ? { last: true } : {}),
@@ -3181,19 +3181,6 @@ export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
     out[col.name] = coerceTypedValue(val, col.typeName, col.dimensions ?? 0);
   }
   return out;
-}
-
-function computeRankMap(
-  keyedMap: ReadonlyMap<string, RowData>,
-  hasOrderBy: boolean
-): Map<string, number> {
-  const ranks = new Map<string, number>();
-  if (!hasOrderBy) return ranks;
-  let r = 0;
-  for (const key of keyedMap.keys()) {
-    ranks.set(key, r++);
-  }
-  return ranks;
 }
 
 function getOrCreateDeltaList(

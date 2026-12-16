@@ -185,7 +185,7 @@ export function Todos() {
             "**`JOIN`s**: `INNER JOIN` and `LEFT JOIN` with incremental equijoin maintenance.",
             "**`GROUP BY` & aggregates**: O(1) algebraic `COUNT`, `SUM`, `AVG` and O(log U) B-tree `MIN` / `MAX`.",
             "**`WHERE`, `EXISTS`, `IN`**: pushed down to base-table scans with automatic RLS injection from `electric.auth.ts`.",
-            "**`ORDER BY` & `LIMIT`**: maintained incrementally as rows enter or leave the top-N window.",
+            "**`ORDER BY` & `LIMIT`**: maintained incrementally as rows enter or leave the top-N window. Rows of an ordered query carry `headers.sort_key`; `slipstream-ts` keeps `rows` in order with it (see the [HTTP API](/docs/http-api#live-query-endpoint)).",
           ],
         },
         {

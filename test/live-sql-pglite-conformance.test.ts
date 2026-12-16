@@ -46,7 +46,7 @@ interface TrackedSubscription {
   readonly params: readonly unknown[];
   readonly ordered: boolean;
   readonly instance: LiveQueryInstance;
-  readonly clientMap: Map<string, { row: RowData; rank?: number }>;
+  readonly clientMap: Map<string, { row: RowData; sortKey?: string }>;
   lastReadOffset: string;
 }
 
@@ -339,17 +339,17 @@ class PgliteIvmOracleHarness {
       for (const msg of chunk.entries) {
         if (!isChangeMessage(msg)) continue;
         const op = msg.headers.operation;
-        const rank = msg.headers.op_position;
+        const sortKey = msg.headers.sort_key;
         const decodedVal = parser.transformRow(msg.value, schema) as RowData;
         if (op === "delete") {
           sub.clientMap.delete(msg.key);
         } else if (op === "insert") {
-          sub.clientMap.set(msg.key, { row: decodedVal, rank });
+          sub.clientMap.set(msg.key, { row: decodedVal, sortKey });
         } else if (op === "update") {
           const prev = sub.clientMap.get(msg.key);
           sub.clientMap.set(msg.key, {
             row: prev ? { ...prev.row, ...decodedVal } : decodedVal,
-            rank: rank ?? prev?.rank,
+            sortKey: sortKey ?? prev?.sortKey,
           });
         }
       }
@@ -368,8 +368,26 @@ class PgliteIvmOracleHarness {
       .map(normalizeRowForComparison);
 
     const clientEntries = [...sub.clientMap.entries()];
-    if (clientEntries.some(([, v]) => v.rank !== undefined)) {
-      clientEntries.sort((a, b) => (a[1].rank ?? 0) - (b[1].rank ?? 0));
+    if (sub.ordered) {
+      // What a client does: order by `sort_key` (code units), then by message key.
+      for (const [key, v] of clientEntries) {
+        assert.equal(
+          typeof v.sortKey,
+          "string",
+          `[${sub.label}] row ${key} of an ordered query has no sort_key (${stepDesc})`
+        );
+      }
+      clientEntries.sort(([ka, a], [kb, b]) =>
+        a.sortKey! < b.sortKey!
+          ? -1
+          : a.sortKey! > b.sortKey!
+            ? 1
+            : ka < kb
+              ? -1
+              : ka > kb
+                ? 1
+                : 0
+      );
     }
     const clientRows = clientEntries.map(([, v]) =>
       normalizeRowForComparison(v.row)
