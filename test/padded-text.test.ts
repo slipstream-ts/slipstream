@@ -762,6 +762,9 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT id, (to_json(NULLIF(ROW(ch), ROW('z'::char(3))))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(ARRAY[NULLIF(ROW(ch), ROW('z'::char(3)))])::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery("SELECT id, (NULLIF(ROW(ch), ROW('z'::char(3))) = ROW('a'::char(2)))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    // A derived-table column holding a scalar subquery's row compares without its fields' padding.
+    valueQuery("SELECT id, (v = ROW(ch))::text AS v FROM (SELECT id, ch, (SELECT ROW(ch)) AS v FROM {t}) s WHERE ch IS NOT NULL"),
+    valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (SELECT ROW(ch)) AS v FROM {t}) s`),
     // So do arrays of rows joined with ||.
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ARRAY[ROW(ch)])::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ROW(ch))::text LIKE '%"a  "%')::text AS v FROM {t}`),

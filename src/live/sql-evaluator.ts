@@ -2003,6 +2003,11 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
     const shape = SUBLINK_OUTPUT_SHAPES.get(node.SubLink);
     if (shape !== undefined) return { each: shape };
   }
+  if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
+    // (SELECT ROW(ch) ...) returns its row with its fields' padding.
+    const shape = SUBLINK_OUTPUT_SHAPES.get(node.SubLink);
+    if (typeof shape === "object") return shape;
+  }
   if ("FuncCall" in node && node.FuncCall?.over) {
     // A row (or array of rows) a window value function picks keeps its fields' padding.
     const picked = windowValueRowExpr(node.FuncCall, ctx);
