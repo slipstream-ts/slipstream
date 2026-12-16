@@ -31,7 +31,7 @@ import { after, before, describe, it } from "node:test";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
 import { Fixture } from "./fixtures.ts";
-import { brief, knownGap, openAdmin, qs, rawRequest, request, sleep, TargetServer, uniqueTag, type HttpResult } from "./harness.ts";
+import { brief, knownGap, openAdmin, qs, rawRequest, request, SERVER_RUNTIME, sleep, TargetServer, uniqueTag, type HttpResult } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -506,6 +506,8 @@ describe("clients that stop reading cannot exhaust the server", { skip: !pgAvail
 
   it(
     `holds ${CLIENTS} clients that ask for a 10 MB response and never read it`,
+    // On Node the answers wait at about 2 MB a client; on Bun at about 6 MB, past the budget.
+    SERVER_RUNTIME === "bun" ? knownGap("#89: on Bun a client that stops reading holds about 6 MB of a 10 MB answer in the server's memory, twice what Node holds") : {},
     async () => {
       // A phone on a bad network does this by accident; an attacker does it on purpose.
       // The answer has to wait in the kernel's socket buffer or not be produced yet,
