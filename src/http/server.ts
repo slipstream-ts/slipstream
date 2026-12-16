@@ -149,9 +149,14 @@ export interface ElectricServerConfig {
   secret?: string;
   /**
    * Built-in observability status dashboard at `/dashboard` (or custom `{ path }`).
-   * Defaults to enabled when `secret` is configured, and disabled otherwise unless explicitly `true`.
+   * Defaults to enabled when `secret` (or `dashboard.secret`) is configured, and disabled
+   * otherwise unless explicitly turned on. Its API needs `dashboard.secret`, else `secret`; with
+   * neither, the API answers 401 to everyone unless `allowUnauthenticated` is set (local
+   * development only).
    */
-  dashboard?: boolean | { path?: string };
+  dashboard?:
+    | boolean
+    | { path?: string; secret?: string; allowUnauthenticated?: boolean };
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
   chunkBytesThreshold?: number;
@@ -610,6 +615,9 @@ export async function startElectricServer(
   let inFlightHandlerCalls = 0;
   let onHandlerCallDone: (() => void) | null = null;
   let getOpenConnections: (() => number) | undefined;
+  const dashboardConfig =
+    typeof config.dashboard === "object" ? config.dashboard : undefined;
+  const dashboardSecret = dashboardConfig?.secret || config.secret || undefined;
   const dashboardEnabled =
     config.dashboard !== undefined
       ? Boolean(config.dashboard)
@@ -618,9 +626,9 @@ export async function startElectricServer(
     ? createDashboard({
         liveQueryManager,
         store,
-        secret: config.secret,
-        basePath:
-          typeof config.dashboard === "object" ? config.dashboard.path : undefined,
+        secret: dashboardSecret,
+        allowUnauthenticated: dashboardConfig?.allowUnauthenticated === true,
+        basePath: dashboardConfig?.path,
         sqlitePath: config.store ? config.sqlitePath : (config.sqlitePath ?? ":memory:"),
         databaseUrl: config.databaseUrl,
         pgStreamFactory: config.pgStreamFactory,
@@ -857,10 +865,6 @@ export async function startElectricServer(
         return;
       }
 
-      if (dashboard && (await dashboard.handleNode(req, rawRes))) {
-        return;
-      }
-
       const authorityHeader = headerToSingleString(req.headers[":authority"]);
       const hostHeader = headerToSingleString(req.headers.host);
       const effectiveHost = authorityHeader ?? hostHeader;
@@ -902,6 +906,12 @@ export async function startElectricServer(
           "content-length": String(Buffer.byteLength(body)),
         });
         res.end(body);
+        return;
+      }
+
+      // The dashboard runs after the Host and method checks above, so a malformed Host or a
+      // TRACE on a dashboard path gets the same 400/405 as any other path.
+      if (dashboard && (await dashboard.handleNode(req, rawRes, parsedUrl))) {
         return;
       }
 

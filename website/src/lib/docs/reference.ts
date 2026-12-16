@@ -83,6 +83,16 @@ export const REFERENCE_GROUP: DocGroup = {
               "Set `true` or `1` to disable authentication for local development.",
             ],
             [
+              "`ELECTRIC_DASHBOARD`",
+              "on when a secret is set",
+              "Built-in status page at `/dashboard`: `on`/`off` (also `true`/`false`, `yes`/`no`, `1`/`0`). Any other value stops the server at startup.",
+            ],
+            [
+              "`ELECTRIC_DASHBOARD_SECRET`",
+              "`ELECTRIC_SECRET`",
+              "Secret for the dashboard API (`/dashboard/api/*`). With an auth file and no `ELECTRIC_SECRET`, set this to use the dashboard: without any secret its API answers `401` to everyone (open only with `ELECTRIC_INSECURE`).",
+            ],
+            [
               "`ELECTRIC_CORS_ORIGIN`",
               "`*`",
               "Allowed browser origin(s), comma-separated. Explicit origins enable `Access-Control-Allow-Credentials: true`.",
