@@ -1795,6 +1795,10 @@ export class LiveQueryInstance {
       this.completeStreamingInit();
       return;
     }
+    // As in `completeStreamingInit`: when no private batch arrived (only shared tables, or
+    // empty private tables) the unit row is still unseeded, and reconciling without it would
+    // delete rows such as the one of `count(*)` over no rows.
+    this.circuit?.seedDeferredUnit();
 
     const maxSnapLsn =
       this.streamingMaxSnapLsn > meta.snapshotLsn

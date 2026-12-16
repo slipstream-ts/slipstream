@@ -2453,9 +2453,23 @@ function pgInRange(
     return typeof base === "number" && Number.isNaN(base) ? true : !less;
   }
   if (typeof base === "number" && Number.isNaN(base)) return less;
-  if (typeof val === "bigint" && typeof base === "bigint" && typeof offset === "bigint") {
-    const sum = sub ? base - offset : base + offset;
-    return less ? val <= sum : val >= sum;
+  // A bigint (int8) key past 2^53 must not go through doubles: with an integer offset, compare
+  // exactly. Postgres refuses a non-integer offset for an integer column.
+  if (typeof val === "bigint" || typeof base === "bigint") {
+    const asInt = (x: number | bigint): bigint | null =>
+      typeof x === "bigint" ? x : Number.isInteger(x) ? BigInt(x) : null;
+    const v = asInt(val);
+    const b = asInt(base);
+    const o = asInt(offset);
+    if (o === null) {
+      throw new LiveSqlValidationError(
+        "RANGE with offset PRECEDING/FOLLOWING is not supported for column type bigint and offset type numeric"
+      );
+    }
+    if (v !== null && b !== null) {
+      const sum = sub ? b - o : b + o;
+      return less ? v <= sum : v >= sum;
+    }
   }
   const b = Number(base);
   const o = Number(offset);
@@ -2648,6 +2662,10 @@ export function evaluateWindowCallForPartition(
     return pgInRange(kv, iv, offset, sub, less);
   };
 
+  // RANGE offset bounds only move forward as `i` grows (rows are sorted by the key), so, as
+  // Postgres does, each bound resumes from where it stopped for the previous row: O(n) per partition.
+  let rangeHead = 0;
+  let rangeTail = -1;
   const out = new Array<unknown>(n);
   for (let i = 0; i < n; i++) {
     let fStart = 0;
@@ -2674,9 +2692,9 @@ export function evaluateWindowCallForPartition(
           const g = groupOf[i]! + (preceding ? -1 : 1) * Number(startOffset);
           fStart = g < 0 ? 0 : g >= groupCount ? n : groupFirst[g]!;
         } else {
-          let k = 0;
+          let k = rangeHead;
           while (k < n && !rangeWithin(k, i, startOffset, preceding, false)) k++;
-          fStart = k;
+          fStart = rangeHead = k;
         }
       }
 
@@ -2697,9 +2715,9 @@ export function evaluateWindowCallForPartition(
           const g = groupOf[i]! + (preceding ? -1 : 1) * Number(endOffset);
           fEnd = g < 0 ? -1 : g >= groupCount ? n - 1 : groupLast[g]!;
         } else {
-          let k = n - 1;
-          while (k >= 0 && !rangeWithin(k, i, endOffset, preceding, true)) k--;
-          fEnd = k;
+          let k = rangeTail;
+          while (k + 1 < n && rangeWithin(k + 1, i, endOffset, preceding, true)) k++;
+          fEnd = rangeTail = k;
         }
       }
     }

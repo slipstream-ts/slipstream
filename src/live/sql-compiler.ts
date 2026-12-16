@@ -5081,7 +5081,7 @@ function compileWindowFunctions(
   const namedWindows = new Map<string, WindowDef>();
   for (const wn of windowClauseDefs) {
     if ("WindowDef" in wn && wn.WindowDef?.name) {
-      const key = wn.WindowDef.name.toLowerCase();
+      const key = wn.WindowDef.name;
       if (namedWindows.has(key)) {
         throw new LiveSqlValidationError(
           `window "${wn.WindowDef.name}" is already defined`
@@ -5228,7 +5228,7 @@ function resolveWindowDef(
   namedWindows: ReadonlyMap<string, WindowDef>
 ): WindowDef {
   if (!winDef.refname && winDef.name) {
-    const named = namedWindows.get(winDef.name.toLowerCase());
+    const named = namedWindows.get(winDef.name);
     if (!named) {
       throw new LiveSqlValidationError(`window "${winDef.name}" does not exist`);
     }
@@ -5243,7 +5243,7 @@ function copyReferencedWindow(
   namedWindows: ReadonlyMap<string, WindowDef>
 ): WindowDef {
   if (!winDef.refname) return winDef;
-  const base = namedWindows.get(winDef.refname.toLowerCase());
+  const base = namedWindows.get(winDef.refname);
   if (!base) {
     throw new LiveSqlValidationError(`window "${winDef.refname}" does not exist`);
   }
@@ -5324,7 +5324,33 @@ function checkWindowFrame(winDef: WindowDef, layout: RowLayout): void {
       `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${typeName} in live queries`
     );
   }
+  // An integer column takes integer offsets only: Postgres has no in_range for an integer
+  // column and a numeric offset, and reads a quoted offset as the column's own type.
+  const intType = typeName ? INTEGER_TYPE_PG_NAMES[typeName.toLowerCase()] : undefined;
+  if (!intType) return;
+  for (const off of [winDef.startOffset, winDef.endOffset]) {
+    const c = off && "A_Const" in off ? off.A_Const : undefined;
+    if (!c) continue;
+    // Integers past int32 come as `fval` too.
+    if (c.fval && !/^[+-]?\d+$/.test(c.fval.fval ?? "")) {
+      throw new LiveSqlValidationError(
+        `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${intType} and offset type numeric`
+      );
+    }
+    const text = c.sval?.sval;
+    if (text !== undefined && !/^\s*[+-]?\d+\s*$/.test(text)) {
+      throw new LiveSqlValidationError(
+        `invalid input syntax for type ${intType}: "${text}"`
+      );
+    }
+  }
 }
+
+const INTEGER_TYPE_PG_NAMES: Record<string, string> = {
+  int2: "smallint", smallint: "smallint",
+  int4: "integer", integer: "integer", int: "integer",
+  int8: "bigint", bigint: "bigint",
+};
 
 function usesWindowSemanticsFixedIn316(node: unknown): boolean {
   if (!node || typeof node !== "object") return false;
