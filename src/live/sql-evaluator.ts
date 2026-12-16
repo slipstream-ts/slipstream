@@ -1761,6 +1761,11 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
       }
       return bestArg ? evalOutputExpr(bestArg, tuple, ctx) : null;
     }
+    if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
+      // The first argument when the rows differ (compared without the padding), as it is.
+      const v = evalSqlExpr(node, tuple, ctx);
+      return v === null || v === undefined ? v : evalOutputExpr(node.A_Expr.lexpr, tuple, ctx);
+    }
     if (isArrayConcat(node)) {
       const l = evalOutputExpr(node.A_Expr.lexpr, tuple, ctx);
       const r = evalOutputExpr(node.A_Expr.rexpr, tuple, ctx);
@@ -1967,6 +1972,11 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
       if ("A_Indices" in ind && ind.A_Indices) return constructorSubscriptShape(shape.items, ind.A_Indices);
     }
   }
+  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
+    // NULLIF(ROW(ch), ...) returns its first argument, row padding included.
+    const shape = padShapeOf(node.A_Expr.lexpr, ctx);
+    if (typeof shape === "object") return shape;
+  }
   if ("MinMaxExpr" in node && node.MinMaxExpr) {
     // GREATEST / LEAST of rows return the winning row with its fields' padding.
     for (const a of node.MinMaxExpr.args ?? []) {
@@ -2046,6 +2056,7 @@ function holdsPaddedRow(node: Node, ctx: EvalContext): boolean {
       ("CoalesceExpr" in node && node.CoalesceExpr) ||
       ("ColumnRef" in node && node.ColumnRef) ||
       ("MinMaxExpr" in node && node.MinMaxExpr) ||
+      ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") ||
       isArrayConcat(node) ||
       ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK")
     )

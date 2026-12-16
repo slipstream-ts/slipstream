@@ -1153,12 +1153,17 @@ function evalExpr(
 
     case "array": {
       // ARRAY[...] converts every element to the common element type (ARRAY[r, 0.1] is real[]).
-      const elemType = arrayElementInfo(ast, colMap).type;
+      const arrInfo = arrayElementInfo(ast, colMap);
+      const elemType = arrInfo.type;
       const elements = ast.elements.map((el) => {
         const v = evalExpr(el, row, params, colMap, subqueryValues, precompiled);
-        return isArrayNode(el, colMap)
+        const coerced = isArrayNode(el, colMap)
           ? coerceArrayElements(v, arrayElementInfo(el, colMap).type, elemType)
           : coerceResult(v, nodeInfo(el, colMap).type, elemType);
+        // A char(n)[] constructor converts every element to char(n): a quoted 'a  ' next to a
+        // char(n) column loses its padding like the column's own value (outputs read the padded
+        // elements through paddedArray).
+        return arrInfo.bpchar ? trimBpcharValue(coerced) : coerced;
       });
       // In Postgres, ARRAY[ARRAY[]]::int[] and ARRAY[ARRAY[], ARRAY[]]::int[] collapse to '{}'.
       return elements.length > 0 && elements.every((el) => Array.isArray(el) && el.length === 0)

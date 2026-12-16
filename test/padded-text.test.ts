@@ -51,6 +51,10 @@ describe("char(n) in shape filters, without Postgres", () => {
     assert.equal(holds("ch = vc"), true);
     assert.equal(holds("ch = 'a'::char(3)"), true);
     assert.equal(holds("ch BETWEEN 'a' AND 'a '"), true);
+    // ARRAY[ch, 'a  '] is a char(n)[]: the quoted element compares without its padding.
+    assert.equal(holds("ARRAY[ch, 'a  '] = ARRAY[ch, ch]"), true);
+    assert.equal(holds("ARRAY['a  ', ch] = ARRAY[ch, ch]"), true);
+    assert.equal(holds("ARRAY[t, ch] = ARRAY[t, t]"), false); // text[]: 'a' <> 'a '
   });
 
   it("compares as text next to text: only the char(n) side loses its padding", () => {
@@ -736,6 +740,9 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape("ch = ANY(ARRAY[NULL, vc])"),
     rowsWhere("ch = ANY(ARRAY[vc])"),
     rowsWhere("vc = ANY(ARRAY[ch])"),
+    // ARRAY[ch, 'a  '] is a char(n)[]: the quoted element loses its padding like the column.
+    shape("ARRAY[ch, 'a  '] = ARRAY[ch, ch]"),
+    shape("ARRAY['a  ', ch] = ARRAY[ch, ch]"),
     // An element of ARRAY(SELECT ch ...) compares without its padding, and is sent with it.
     valueQuery("SELECT id, ((ARRAY(SELECT ch FROM {t} t2 WHERE t2.id = t.id))[1]::text = ch::text)::text AS v FROM {t} t WHERE ch IS NOT NULL"),
     valueQuery("SELECT id, ((ARRAY(SELECT k FROM {u} WHERE k = 'a'))[1]::text = 'a')::text AS v FROM {t}"),
@@ -751,6 +758,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT id, (to_json(greatest(ROW(ch), ROW(ch)))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(least(ROW(ch), ROW(ch)))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery("SELECT id, (greatest(ROW(ch), ROW(ch)) = ROW('a'::char(2)))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    // NULLIF of rows sends its first argument with its fields' padding, and compares without it.
+    valueQuery(`SELECT id, (to_json(NULLIF(ROW(ch), ROW('z'::char(3))))::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (to_json(ARRAY[NULLIF(ROW(ch), ROW('z'::char(3)))])::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery("SELECT id, (NULLIF(ROW(ch), ROW('z'::char(3))) = ROW('a'::char(2)))::text AS v FROM {t} WHERE ch IS NOT NULL"),
     // So do arrays of rows joined with ||.
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ARRAY[ROW(ch)])::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ROW(ch))::text LIKE '%"a  "%')::text AS v FROM {t}`),
