@@ -549,6 +549,29 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT id, 'left' AS v FROM {t} UNION ALL SELECT id + 100, 'a  '::bpchar FROM {t}", true),
     valueQuery("SELECT id, 'left' AS v FROM {t} UNION SELECT id + 100, ch FROM {t}", true),
     valueQuery("SELECT id, NULL AS v FROM {t} UNION ALL SELECT id + 100, ch FROM {t}", true),
+    // NULLIF returns its first argument in the type its `=` compares in: text next to text,
+    // bpchar next to bpchar.
+    valueQuery("SELECT id, (NULLIF(ch, 'z'::text) = vc)::text AS v FROM {t}"),
+    valueQuery("SELECT id, (NULLIF(ch, 'z'::text) = 'a'::text)::text AS v FROM {t}"),
+    valueQuery("SELECT id, (NULLIF(vc, ch) = 'a'::char(2))::text AS v FROM {t}"),
+    valueQuery("SELECT id, NULLIF(ch, 'z'::text) AS v FROM {t}", true),
+    valueQuery("SELECT id, NULLIF(vc, ch) AS v FROM {t}", true),
+    shape("NULLIF(ch, 'z'::text) = vc"),
+    shape("NULLIF(ch, 'z'::text) = 'a'::text"),
+    shape("NULLIF(vc, ch) = 'a'"),
+    shape("NULLIF(vc, ch) = 'a'::char(2)"),
+    // min/max of varchar are min/max(text): text, compared with its trailing spaces.
+    valueQuery("SELECT id, ('a'::bpchar = min(vc))::text AS v FROM {t} GROUP BY id"),
+    valueQuery("SELECT id, ('a'::bpchar = max(vc))::text AS v FROM {t} GROUP BY id"),
+    valueQuery("SELECT id, (ch = max(vc) OVER (PARTITION BY id))::text AS v FROM {t}"),
+    // A row inside ARRAY[...] keeps the padding of its char(n) fields.
+    valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)])::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    // A recursive CTE keeps the char(n) type of its anchor's columns.
+    query("WITH RECURSIVE r(id, c) AS (SELECT id, ch FROM {t} UNION ALL SELECT id + 100, c FROM r WHERE id < 100) SELECT id FROM r WHERE c = 'a'"),
+    valueQuery("WITH RECURSIVE r(id, c) AS (SELECT id, ch FROM {t} UNION ALL SELECT id + 100, c FROM r WHERE id < 100) SELECT id, c AS v FROM r", true),
+    // A USING column of char(n)[] keeps that type.
+    valueQuery("SELECT l.id * 100 + r.id AS id, (l.chs = chs)::text AS v FROM {t} l JOIN {t} r USING (chs)"),
+    valueQuery("SELECT l.id * 100 + r.id AS id, (chs = '{a,zz}')::text AS v FROM {t} l JOIN {t} r USING (chs)"),
     // DISTINCT compares char(n)[] values without their elements' padding.
     query("SELECT DISTINCT 1 AS id, ARRAY[CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END] AS v FROM {t} WHERE id IN (1, 2)"),
     query("SELECT DISTINCT ON (v) 1 AS id, ARRAY[CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END] AS v FROM {t} WHERE id IN (1, 2) ORDER BY v"),

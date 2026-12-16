@@ -1797,8 +1797,11 @@ function evalExpr(
           ) {
             return null;
           }
+          // A char(n) first argument converted to text (NULLIF(ch, 'z'::text)) loses its padding.
+          const first =
+            !bpcharArgs && nodeInfo(ast.args[0]!, colMap).bpchar === true ? trimBpcharValue(args[0]) : args[0];
           return coerceResult(
-            args[0],
+            first,
             nodeInfo(ast.args[0]!, colMap).type,
             nodeInfo(ast, colMap).type
           );

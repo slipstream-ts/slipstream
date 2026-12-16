@@ -1276,7 +1276,8 @@ export function evalSqlExpr(
     const a = evalSqlExpr(args[0], tuple, ctx);
     const b = evalSqlExpr(args[1], tuple, ctx);
     const [ac, bc] = bpcharOperands(args[0], args[1], a, b, ctx);
-    return sqlCompareTriBool("=", ac, bc) === true ? null : a;
+    // Converted to the type it compares in (a bpchar value is held without its padding).
+    return sqlCompareTriBool("=", ac, bc) === true ? null : ac;
   }
 
   if ("SubLink" in node && node.SubLink) {
@@ -1470,8 +1471,10 @@ function computeStringKind(node: Node, ctx: EvalContext): StringKind {
     }
     return "other";
   }
+  // NULLIF returns the first argument of its implied `=`, converted to the type that compares
+  // in: NULLIF(ch, 'z'::text) is text, NULLIF(vc, ch) bpchar.
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
-    return stringKindOf(node.A_Expr.lexpr, ctx) === "bpchar" ? "bpchar" : "other";
+    return comparesAsBpchar(node.A_Expr.lexpr, node.A_Expr.rexpr, ctx) ? "bpchar" : "other";
   }
   // chs[1] is an element of a char(n)[]: a bpchar value.
   if ("A_Indirection" in node && node.A_Indirection && subscriptKind(node.A_Indirection) === "element") {
@@ -1655,6 +1658,10 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     return applyIndirection(evalPaddedText(node.A_Indirection.arg, tuple, ctx), node.A_Indirection, tuple, ctx);
   }
   if (node && "A_ArrayExpr" in node && node.A_ArrayExpr) {
+    // ARRAY[ROW(ch)] keeps the padding of its rows' char(n) fields.
+    if (arrayHoldsRowExprs(node)) {
+      return (node.A_ArrayExpr.elements ?? []).map((e) => evalOutputExpr(e, tuple, ctx));
+    }
     // ARRAY[ch] is a bpchar[] and keeps the padding of its elements; in a text[] or varchar[]
     // they are converted and lose it.
     if (arrayStringKind(node, ctx) !== "bpchar") return evalSqlExpr(node, tuple, ctx);
@@ -1742,6 +1749,14 @@ function bpcharTypmod(tn: TypeName | undefined): number | undefined {
  * The value of an output column: a plain bpchar column is sent as Postgres prints it, with
  * its padding (the engine reads it without, see above).
  */
+/** ARRAY[...] (or nested ARRAY[ARRAY[...]]) with a ROW(...) among its elements. */
+function arrayHoldsRowExprs(node: Node): boolean {
+  if (!("A_ArrayExpr" in node) || !node.A_ArrayExpr) return false;
+  return (node.A_ArrayExpr.elements ?? []).some(
+    (e) => ("RowExpr" in e && Boolean(e.RowExpr)) || arrayHoldsRowExprs(e)
+  );
+}
+
 export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: EvalContext): unknown {
   if (node && stringKindOf(node, ctx) === "bpchar") {
     return evalPaddedText(node, tuple, ctx);
@@ -1749,6 +1764,7 @@ export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: 
   // char(n)[] values (a column, ARRAY[...], a slice) are sent with padded elements.
   if (node && arrayStringKind(node, ctx) === "bpchar") return evalPaddedText(node, tuple, ctx);
   if (node && "RowExpr" in node && node.RowExpr) return evalPaddedText(node, tuple, ctx);
+  if (node && arrayHoldsRowExprs(node)) return evalPaddedText(node, tuple, ctx);
   // A row picked by a window value function, or returned by a scalar subquery, keeps the
   // padding of its char(n) fields.
   if (node && "FuncCall" in node && node.FuncCall && windowValueRowExpr(node.FuncCall)) {
@@ -1986,7 +2002,8 @@ function evalAExpr(
     const l = evalSqlExpr(expr.lexpr, tuple, ctx);
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
     const [lc, rc] = bpcharOperands(expr.lexpr, expr.rexpr, l, r, ctx);
-    return sqlCompareTriBool("=", lc, rc) === true ? null : l;
+    // Converted to the type it compares in (a bpchar value is held without its padding).
+    return sqlCompareTriBool("=", lc, rc) === true ? null : lc;
   }
 
   if (kind === "AEXPR_IN") {
@@ -2851,7 +2868,10 @@ export function valueReturningStringType(fc: FuncCall, ctx: EvalContext): string
   for (const a of candidates) {
     if (!a) continue;
     const k = stringKindOf(a, ctx);
-    if (k === "bpchar" || k === "varchar") return k;
+    if (k === "bpchar") return k;
+    // min/max have no varchar version: min(vc) is min(text), a text (window value functions
+    // are polymorphic and keep varchar).
+    if (k === "varchar") return name === "min" || name === "max" ? undefined : k;
     const ak = arrayStringKind(a, ctx);
     if (ak === "bpchar" || ak === "varchar") return `${ak}[]`;
     if (k !== "unknown") return undefined;

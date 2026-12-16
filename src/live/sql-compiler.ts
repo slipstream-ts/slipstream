@@ -1776,6 +1776,11 @@ function compileRecursiveCte(
   const outColNames = anchorRel.outputColumns.map(
     (c, idx) => colAliases?.[idx] ?? c.name
   );
+  // The anchor's char(n) / varchar (and array) column types: a char(n) value is held padded
+  // and read without its padding (#309). Other columns stay untyped as before.
+  const outColTypes = anchorRel.outputColumns.map((c) =>
+    CORRELATED_KEPT_TYPES.has(c.typeName.toLowerCase()) ? c.typeName : undefined
+  );
 
   // Collect all physical base tables referenced in `recursiveStmt` (excluding `cteName`)
   const recTables = new Set<string>();
@@ -1862,6 +1867,7 @@ function compileRecursiveCte(
           const stepOut = evaluateOneRecursiveStep(
             cteName,
             outColNames,
+            outColTypes,
             workingTable,
             recursiveStmt,
             baseSnapshot,
@@ -1908,19 +1914,21 @@ function compileRecursiveCte(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(outColTypes[idx] ? { typeName: outColTypes[idx] } : {}),
   }));
 
   return {
     stream: fixedPointStream,
     layout: new RowLayout(slots, { parent: env.domain.outerLayout }),
     outerSlotMap: new Map(),
-    outputColumns: outColNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: outColNames.map((name, idx) => ({ name, typeName: outColTypes[idx] ?? "text" })),
   };
 }
 
 function evaluateOneRecursiveStep(
   cteName: string,
   cteColNames: readonly string[],
+  cteColTypes: ReadonlyArray<string | undefined>,
   workingTuples: readonly TupleValues[],
   recursiveStmt: SelectStmt,
   baseSnapshot: ReadonlyMap<string, TupleValues[]>,
@@ -1946,12 +1954,13 @@ function evaluateOneRecursiveStep(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(cteColTypes[idx] ? { typeName: cteColTypes[idx] } : {}),
   }));
   const workingRel: CompiledRelation = {
     stream: workingInput,
     layout: new RowLayout(cteSlots),
     outerSlotMap: new Map(),
-    outputColumns: cteColNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: cteColNames.map((name, idx) => ({ name, typeName: cteColTypes[idx] ?? "text" })),
   };
 
   const miniCtes = new Map<string, CompiledCteEntry>(parentEnv.ctes);
@@ -3120,6 +3129,8 @@ function combineStreamsWithJoin(
     trimRight?: boolean;
     /** The merged column is varchar: the left one is and the right is a string type. */
     varchar?: boolean;
+    /** The merged column is a char(n)[] or varchar[] (both sides are, other pairs have no `=`). */
+    arrayType?: string;
   }> = [];
 
   if (usingCols && usingCols.length > 0) {
@@ -3145,6 +3156,12 @@ function combineStreamsWithJoin(
       const trimRight = rt === "bpchar" && lt !== undefined && lt !== "bpchar" && STRINGISH.has(lt);
       // A varchar merged column compares as char(n) next to char(n) (`l.ch = vc`).
       const varchar = (lt === "varchar" || lt === "character varying") && rt !== undefined && STRINGISH.has(rt);
+      const arrayType =
+        isBpcharArrayTypeName(lt) && isBpcharArrayTypeName(rt)
+          ? "bpchar[]"
+          : lt === "varchar[]" && rt === "varchar[]"
+            ? "varchar[]"
+            : undefined;
       usingResolved.push({
         name: colName,
         leftIdx: lRes.index,
@@ -3152,6 +3169,7 @@ function combineStreamsWithJoin(
         ...(bpchar ? { bpchar } : {}),
         ...(varchar ? { varchar } : {}),
         ...(trimRight ? { trimRight } : {}),
+        ...(arrayType ? { arrayType } : {}),
       });
     }
   }
@@ -3171,6 +3189,7 @@ function combineStreamsWithJoin(
       index: u,
       ...(usingResolved[u]!.bpchar ? { typeName: "bpchar" } : {}),
       ...(usingResolved[u]!.varchar ? { typeName: "varchar" } : {}),
+      ...(usingResolved[u]!.arrayType ? { typeName: usingResolved[u]!.arrayType } : {}),
     });
     mergedUsingMap.set(usingResolved[u]!.name, u);
   }
