@@ -19,6 +19,7 @@ import {
   sqlCompareValues,
 } from "./evaluator.ts";
 import { SqlSyntaxError, tokenizeWhereClause } from "./lexer.ts";
+import { referencedParamIndexes, type WhereAst } from "./parser.ts";
 
 function quoteIdent(ident: string): string {
   return `"${ident.replace(/"/g, '""')}"`;
@@ -303,6 +304,32 @@ export function validateSequentialParams(
 }
 
 /**
+ * Rejects parameters the where clause never refers to. Postgres refuses a bind with more
+ * values than the statement uses (and cannot type a skipped `$n`), so an unused parameter
+ * would otherwise fail later as a database error instead of as a mistake in the request.
+ */
+export function validateParamsUsed(
+  where: WhereAst,
+  params: Record<string, unknown> | undefined,
+  fieldName = "params"
+): void {
+  if (!params) return;
+  const keys = Object.keys(params);
+  if (keys.length === 0) return;
+  const used = referencedParamIndexes(where);
+  const unused = keys
+    .map((k) => Number(k.startsWith("$") ? k.slice(1) : k))
+    .filter((n) => !used.has(n))
+    .sort((a, b) => a - b);
+  if (unused.length > 0) {
+    throw new ShapeValidationError(
+      fieldName,
+      `parameter $${unused[0]} is not used by the where clause`
+    );
+  }
+}
+
+/**
  * Validates and normalizes `SubsetParams`, compiling `whereExpr` / `orderByExpr` if needed.
  */
 export function normalizeAndValidateSubset(
@@ -375,6 +402,7 @@ export function normalizeAndValidateSubset(
         "Subqueries are not allowed in subsets"
       );
     }
+    validateParamsUsed(compiled.ast, normalized.params, "subset.params");
     if (relation) {
       const validCols = new Set(relation.columns.map((c) => c.name));
       for (const refCol of compiled.referencedColumns) {

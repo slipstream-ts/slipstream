@@ -50,7 +50,7 @@ import type {
   SubLink,
   WindowDef,
 } from "libpg-query";
-import { JSON_NULL } from "../pg/oids.ts";
+import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
 import {
   decodeAConst,
@@ -64,6 +64,7 @@ import {
 import {
   buildTupleSortComparator,
   canonicalValueKey,
+  shallowEqualRows,
   containsAnyNull,
   EMPTY_ARRAY_SUBLINK,
   EMPTY_EXISTS_SUBLINK,
@@ -78,7 +79,6 @@ import {
   RowLayout,
   sqlCompareTotalOrder,
   SqlRowTuple,
-  SqlTimestamp,
   type ColumnSlot,
   type EvalContext,
   type SublinkRuntimeValue,
@@ -131,6 +131,8 @@ export interface SqliteCircuitStateBinding {
   readonly handle: string;
   /** When `true`, reattaches to persisted SQLite operator state without re-seeding `unitInput`. */
   readonly rehydrateExistingState?: boolean;
+  /** Restore the same membership operator layout even for pre-indexed queries. */
+  readonly persistedPlanSignature?: string;
   /**
    * When `true` (managed by `LiveQueryManager`), parameter-free single-table equijoin right-hand
    * sides share one physical SQLite B-tree (`sharedHandle`) and reverse active-key subscriber map
@@ -166,6 +168,12 @@ export interface IncrementalChangeOp {
   readonly oldValue?: RowData;
 }
 
+/** Running work-budget totals of a compiled circuit. */
+export interface LiveCircuitAccounting {
+  outputRows: number;
+  stateUnits: number;
+}
+
 export interface CompiledLiveSqlCircuit {
   readonly sql: string;
   readonly graph: D2;
@@ -179,6 +187,10 @@ export interface CompiledLiveSqlCircuit {
   readonly usesTopK: boolean;
   /** Parameter-free right-hand equijoin tables managed via cross-query shared SQLite B-trees. */
   readonly sharedRightTables: ReadonlyMap<string, SharedRightTableDescriptor>;
+  /** Work-budget totals that SQLite does not hold, saved before a WAL apply. */
+  saveAccounting(): LiveCircuitAccounting;
+  /** Puts saved totals back after the store transaction of an apply rolled back (#130). */
+  restoreAccounting(saved: LiveCircuitAccounting): void;
   /** Push base-table row deltas (`+1` for insert, `-1` for delete) and step the IVM graph. */
   pushTableDeltas(
     deltasByTableKey: ReadonlyMap<string, Array<[RowData, number]>>,
@@ -225,16 +237,6 @@ class TupleInterner<T> {
       }
     }
   }
-}
-
-function canonicalTupleKey(tuple: TupleValues): string {
-  let out = "[";
-  for (let i = 0; i < tuple.length; i++) {
-    if (i > 0) out += ",";
-    out += canonicalValueKey(tuple[i]);
-  }
-  out += "]";
-  return out;
 }
 
 /** Stream keyed by `corrKey` (`"0"` at root scope, or canonical correlation tuple key inside correlated scopes). */
@@ -482,7 +484,7 @@ function createSqliteOperatorBackend(
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
       const id = ++opCounter;
-      planRecorder.tokens.push(`TK${id}:sk5`);
+      planRecorder.tokens.push(`TK${id}:sk6`);
       planRecorder.usesTopK = true;
       return createSqliteTopKOperator(
         binding.store,
@@ -557,7 +559,6 @@ interface CompilerEnv extends OperatorBackend {
   readonly physicalTableOccurrences: ReadonlyMap<string, number>;
   readonly sharedRightTables: Map<string, SharedRightTableDescriptor>;
   readonly chargeWork: (units: number) => void;
-  nextNullSalt: () => number;
 }
 
 export function compileLiveSqlCircuit(options: {
@@ -622,7 +623,6 @@ export function compileLiveSqlCircuit(options: {
   }
 
   const unitInput = graph.newInput<KeyValue<string, TupleValues>>();
-  let saltCounter = 0;
 
   const rootDomain: DomainContext = {
     stream: unitInput,
@@ -665,7 +665,6 @@ export function compileLiveSqlCircuit(options: {
     physicalTableOccurrences,
     sharedRightTables,
     chargeWork,
-    nextNullSalt: () => ++saltCounter,
   };
 
   const compiled = compileSelectStmt(parsed.stmt, env, true);
@@ -775,19 +774,9 @@ export function compileLiveSqlCircuit(options: {
       obj[colNames[i]!] =
         v === undefined
           ? null
-          : normalizeOutputJsonValue(v, colIsScalarJson[i]!, forWire);
+          : normalizeOutputValue(v, colIsScalarJson[i]!, forWire);
     }
     return obj;
-  }
-
-  function shallowEqualRows(a: RowData, b: RowData): boolean {
-    const aKeys = Object.keys(a);
-    const bKeys = Object.keys(b);
-    if (aKeys.length !== bKeys.length) return false;
-    for (const k of aKeys) {
-      if (canonicalValueKey(a[k]) !== canonicalValueKey(b[k])) return false;
-    }
-    return true;
   }
 
   function getSortedEntries(): Array<{
@@ -891,6 +880,18 @@ export function compileLiveSqlCircuit(options: {
       }
     },
 
+    saveAccounting() {
+      return {
+        outputRows: totalMaterializedOutputRows,
+        stateUnits: totalMaterializedStateUnits,
+      };
+    },
+
+    restoreAccounting(saved) {
+      totalMaterializedOutputRows = saved.outputRows;
+      totalMaterializedStateUnits = saved.stateUnits;
+    },
+
     tryConsumeIncrementalOps(getPrevRow) {
       if (lastTickTouched.size === 0) {
         return [];
@@ -906,7 +907,7 @@ export function compileLiveSqlCircuit(options: {
           const oldC = Math.max(0, info.startMult);
           const newC = Math.max(0, info.endMult);
           if (oldC === newC) continue;
-          const baseHash = hashShort(tKey);
+          const baseHash = hashLiveRowKeyShort(tKey);
           if (newC < oldC) {
             const fallbackRow = tupleToRowObject(info.tuple);
             for (let c = newC; c < oldC; c++) {
@@ -949,7 +950,7 @@ export function compileLiveSqlCircuit(options: {
         const sk = semanticIndices
           .map((idx) => canonicalValueKey(info.tuple[idx]))
           .join("|");
-        const semRowKey = `live/g/${hashShort(sk)}`;
+        const semRowKey = `live/g/${hashLiveRowKeyShort(sk)}`;
         let group = bySemKey.get(semRowKey);
         if (!group) {
           group = { removed: [], added: [] };
@@ -1054,9 +1055,9 @@ export function compileLiveSqlCircuit(options: {
           const sk = semanticIndices
             .map((idx) => canonicalValueKey(entry.tuple[idx]))
             .join("|");
-          mapOut.set(`live/g/${hashShort(sk)}`, rowObj);
+          mapOut.set(`live/g/${hashLiveRowKeyShort(sk)}`, rowObj);
         } else {
-          const baseHash = hashShort(entry.tKey);
+          const baseHash = hashLiveRowKeyShort(entry.tKey);
           for (let c = 0; c < entry.count; c++) {
             mapOut.set(
               `live/r/${baseHash}#${c}`,
@@ -1068,62 +1069,6 @@ export function compileLiveSqlCircuit(options: {
       return mapOut;
     },
   };
-}
-
-function normalizeOutputJsonValue(
-  val: unknown,
-  isScalarJsonCol = false,
-  forWire = false
-): unknown {
-  if (val === null || val === undefined) return null;
-  if (val === JSON_NULL) {
-    return forWire && isScalarJsonCol ? "null" : null;
-  }
-  if (val instanceof SqlTimestamp) {
-    return forWire && isScalarJsonCol ? JSON.stringify(val.raw) : val.raw;
-  }
-  if (forWire && isScalarJsonCol && typeof val === "string") {
-    return JSON.stringify(val);
-  }
-  if (val instanceof SqlRowTuple) {
-    return val.elements.map((el) => normalizeOutputJsonValue(el, false, false));
-  }
-  if (typeof val === "bigint") {
-    const asNum = Number(val);
-    return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
-  }
-  if (Array.isArray(val)) {
-    return val.map((el) => normalizeOutputJsonValue(el, false, false));
-  }
-  if (typeof val === "object" && !(val instanceof Date)) {
-    const rec = val as Record<string, unknown>;
-    let mutated = false;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rec)) {
-      const norm = normalizeOutputJsonValue(v, false, false);
-      if (norm !== v) mutated = true;
-      out[k] = norm;
-    }
-    return mutated ? out : val;
-  }
-  return val;
-}
-
-function hashShort(s: string): string {
-  // Fast deterministic 64-bit FNV-1a hex for stable row keys without crypto allocation overhead per row
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    h1 ^= c;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= c + (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return (
-    (h1 >>> 0).toString(16).padStart(8, "0") +
-    (h2 >>> 0).toString(16).padStart(8, "0")
-  );
 }
 
 // ============================================================================
@@ -1156,10 +1101,28 @@ function compileSelectStmt(
   }
 
   // 4. Compile `FROM` clause
-  let current = compileFromClause(stmt.fromClause, env);
+  return compileSelectFrom(
+    stmt, compileFromClause(stmt.fromClause, env), env, isRootQuery ? "root" : "nested"
+  );
+}
 
+function compileSelectFrom(
+  stmt: SelectStmt,
+  current: CompiledRelation,
+  env: CompilerEnv,
+  mode: "root" | "nested" | "correlatedJoin"
+): CompiledRelation {
+  const isRootQuery = mode === "root";
+  // The indexed correlated join historically uses first-seen DISTINCT ON
+  // ties without ORDER BY and exposes no key or inferred type metadata.
+  const correlatedJoin = mode === "correlatedJoin";
   // 5. Compile `WHERE` clause (lowering any `SubLink`s inside `whereClause` first!)
-  if (stmt.whereClause) {
+  const indexed = isRootQuery && stmt.whereClause
+    ? tryIndexedMembership(current, stmt.whereClause, env)
+    : null;
+  if (indexed) {
+    current = { ...current, stream: indexed };
+  } else if (stmt.whereClause) {
     const withWhereSublinks = attachExpressionSublinks(
       current,
       [stmt.whereClause],
@@ -1224,10 +1187,6 @@ function compileSelectStmt(
   ]);
   const hasGroupBy = groupNodes.length > 0;
   const hasAggregates = aggCalls.length > 0;
-
-  if (!hasGroupBy && stmt.havingClause && !hasAggregates) {
-    // PostgreSQL allows `HAVING` without `GROUP BY` or aggregates — treats the table as one group if non-empty
-  }
 
   let precomputedAggMap = new Map<string, number>();
   let semanticKeyIndices: number[] | undefined;
@@ -1303,16 +1262,6 @@ function compileSelectStmt(
   // temporarily when `DISTINCT ON` or `ORDER BY` references unprojected `FROM` columns!
   const preWidth = current.layout.width;
   const projCount = expandedTargets.length;
-  const combinedSlots: ColumnSlot[] = current.layout.slots.map((s) => ({
-    ...s,
-  }));
-  for (let i = 0; i < projCount; i++) {
-    combinedSlots.push({
-      tableAlias: "__select__",
-      name: expandedTargets[i]!.name,
-      index: preWidth + i,
-    });
-  }
   const combinedLayout = buildProjectionAwareLayout(
     current.layout,
     expandedTargets.map((t, i) => ({ name: t.name, index: preWidth + i }))
@@ -1320,7 +1269,7 @@ function compileSelectStmt(
 
   // Track whether group keys map 1:1 to projected output column indices
   let projectedSemanticIndices: number[] | undefined;
-  if (semanticKeyIndices && semanticKeyIndices.length > 0) {
+  if (!correlatedJoin && semanticKeyIndices && semanticKeyIndices.length > 0) {
     const mapped: number[] = [];
     let allMapped = true;
     for (const gSlot of semanticKeyIndices) {
@@ -1432,7 +1381,7 @@ function compileSelectStmt(
           if (candidates.length === 0) return [];
           if (sortCmp && candidates.length > 1) {
             candidates.sort((a, b) => sortCmp(a[1], b[1]));
-          } else if (candidates.length > 1) {
+          } else if (!correlatedJoin && candidates.length > 1) {
             candidates.sort((a, b) => {
               const ka = canonicalTupleKey(a[1]);
               const kb = canonicalTupleKey(b[1]);
@@ -1619,7 +1568,7 @@ function compileSelectStmt(
     tableAlias: "",
     name: t.name,
     index: idx,
-    typeName: inferProjectedColumnType(t, current.layout),
+    ...(correlatedJoin ? {} : { typeName: inferProjectedColumnType(t, current.layout) }),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1641,7 +1590,7 @@ function compileSelectStmt(
       name: t.name,
       typeName: outSlots[idx]!.typeName ?? "text",
     })),
-    semanticKeyIndices: projectedSemanticIndices,
+    ...(correlatedJoin ? {} : { semanticKeyIndices: projectedSemanticIndices }),
   };
 }
 
@@ -1942,7 +1891,6 @@ function evaluateOneRecursiveStep(
     uncorrelated: workingRel,
   });
 
-  let salt = 0;
   const miniEnv: CompilerEnv = {
     ...createInMemoryOperatorBackend(parentEnv.chargeWork),
     graph: miniGraph,
@@ -1960,7 +1908,6 @@ function evaluateOneRecursiveStep(
     physicalTableOccurrences: parentEnv.physicalTableOccurrences,
     sharedRightTables: new Map(),
     chargeWork: parentEnv.chargeWork,
-    nextNullSalt: () => ++salt,
   };
 
   const compiledStep = compileSelectStmt(recursiveStmt, miniEnv, true);
@@ -2956,7 +2903,8 @@ function combineStreamsWithJoin(
   quals: Node | undefined,
   usingColsInput: readonly string[] | undefined,
   isNatural: boolean,
-  env: CompilerEnv
+  env: CompilerEnv,
+  resolvedPairs: EquiJoinPair[] = []
 ): CompiledRelation {
   let usingCols = usingColsInput;
   if (isNatural) {
@@ -3039,6 +2987,7 @@ function combineStreamsWithJoin(
       index: usingCount + i,
       typeName: s.typeName,
       hiddenFromStar: s.hiddenFromStar || usingHiddenLeft.has(s.index),
+      usingMerged: s.usingMerged || usingHiddenLeft.has(s.index),
     });
   }
 
@@ -3050,6 +2999,7 @@ function combineStreamsWithJoin(
       index: usingCount + leftVisibleCount + i,
       typeName: s.typeName,
       hiddenFromStar: s.hiddenFromStar || usingHiddenRight.has(s.index),
+      usingMerged: s.usingMerged || usingHiddenRight.has(s.index),
     });
   }
 
@@ -3160,7 +3110,7 @@ function combineStreamsWithJoin(
   }
 
   // Extract equijoin key pairs + any residual non-equi predicate
-  let equiPairs: EquiJoinPair[] = [];
+  let equiPairs: EquiJoinPair[] = resolvedPairs;
   let residualQual: Node | null = null;
 
   if (usingResolved.length > 0) {
@@ -3755,43 +3705,92 @@ function collectColumnRefsInSingleLevelExpr(
 // Arbitrary Subquery Decorrelation (`SubLink`: `EXISTS`, `IN`, `ANY`, `ALL`, Scalar, `ARRAY`)
 // ============================================================================
 
+/**
+ * A positive IN at the top level of WHERE or AND only needs matches. Index by the
+ * compared value instead of joining every outer row to one changing set.
+ * In expression contexts (including NOT and OR), NULL must stay distinct
+ * from false, so leave those to the general sublink evaluator.
+ */
+function tryIndexedMembership(
+  left: CompiledRelation,
+  where: Node,
+  env: CompilerEnv
+): ScopedStream | null {
+  if ("BoolExpr" in where && where.BoolExpr?.boolop === "AND_EXPR") {
+    // Only one conjunct may depend on a subquery. Keep the other predicates
+    // on the original outer layout, even when snapshot pushdown is unavailable.
+    const terms = flattenAndConjuncts(where);
+    const subqueries = terms.filter(containsSubLink);
+    if (subqueries.length !== 1 || !("SubLink" in subqueries[0]!)) return null;
+    const residual = buildAndNode(terms.filter(term => term !== subqueries[0]));
+    if (!residual) return null;
+    const matches = tryIndexedMembership(left, subqueries[0]!, env);
+    if (!matches) return null;
+    const ctx: EvalContext = {
+      layout: left.layout,
+      params: env.params,
+      outerSlotMap: left.outerSlotMap,
+    };
+    return matches.pipe(filter(([, tuple]) => evalSqlPredicate(residual, tuple, ctx)));
+  }
+  if (!("SubLink" in where) || !where.SubLink || !left.directBaseTable ||
+      !env.ivmBinding?.enableSharedRightJoin || env.ctes.size ||
+      env.physicalTableOccurrences.get(left.directBaseTable.tableKey) !== 1) return null;
+  // Shared indexes skip per-shape capture of exact numeric wire values.
+  const outer = left.directBaseTable.relation;
+  if (outer.columns.some(c => c.typeName === "numeric") ||
+      outer.schema.includes(".") || outer.table.includes(".")) return null;
+
+  // Older handles keep using their persisted set summary until the next
+  // natural rebuild. Do not force a fresh Postgres snapshot during rollout.
+  if (env.ivmBinding.rehydrateExistingState &&
+      !env.ivmBinding.persistedPlanSignature?.startsWith("v5:D1;")) return null;
+
+  const sl = where.SubLink;
+  if (sl.subLinkType !== "ANY_SUBLINK" || sl.operName?.length || !sl.testexpr) return null;
+  const lhs = resolveSingleColumnRef(sl.testexpr, left.layout);
+  const sub = unwrapSelectStmt(sl.subselect);
+  if (lhs?.kind !== "local" || !sub || sub.withClause || sub.fromClause?.length !== 1 ||
+      sub.targetList?.length !== 1 || sub.groupClause?.length || sub.havingClause ||
+      sub.distinctClause?.length || sub.limitCount || sub.limitOffset || sub.sortClause?.length ||
+      sub.windowClause?.length || containsSubLink(sub.whereClause)) return null;
+  const from = sub.fromClause[0]!;
+  const target = sub.targetList[0]!;
+  if (!("RangeVar" in from) || !from.RangeVar || from.RangeVar.alias?.colnames ||
+      !("ResTarget" in target) || !target.ResTarget?.val) return null;
+  const val = target.ResTarget.val;
+  if (!("ColumnRef" in val) || !val.ColumnRef?.fields) return null;
+  const rv = from.RangeVar;
+  const right = env.catalog.getRelation(rv.schemaname || env.defaultSchema, rv.relname ?? "");
+  const keys = right?.columns.filter((c) => c.isKey);
+  const col = outer.columns[lhs.index]!;
+  if (!keys || keys.length !== 1 || keys[0]!.name !== extractPgString(val.ColumnRef.fields.at(-1)) ||
+      keys[0]!.typeOid !== col.typeOid || ![20, 21, 23, 26, 2950].includes(col.typeOid) ||
+      findOuterCorrelationRefs(sub, left.layout, env.ctes).length) return null;
+
+  const rightRows = compileSelectStmt(sub, env);
+  // Put the unfiltered outer table on the shared side. Many users can
+  // subscribe to different parent sets while maintaining one child index.
+  const members = rightRows.stream.pipe(
+    filter(([, tuple]) => tuple[0] != null),
+    env.opDistinct(([, tuple]) => canonicalValueKey(tuple[0])),
+    map(([, tuple]) => ["0", tuple] as KeyValue<string, TupleValues>)
+  );
+  const joined = combineStreamsWithJoin(
+    { ...rightRows, stream: members }, left, "JOIN_INNER", undefined, undefined, false, env,
+    [{ leftExpr: makeSlotDirectAst(0), rightExpr: makeSlotDirectAst(lhs.index), nullMatchesNull: false }]
+  );
+  return joined.stream.pipe(
+    map(([key, tuple]) => [key, tuple.slice(1)] as KeyValue<string, TupleValues>)
+  );
+}
+
 function containsSubLink(node: unknown): boolean {
   if (!node || typeof node !== "object") return false;
   if (Array.isArray(node)) return node.some(containsSubLink);
   const rec = node as Record<string, unknown>;
   if ("SubLink" in rec && rec.SubLink) return true;
   return Object.values(rec).some(containsSubLink);
-}
-
-function collectTopLevelSubLinks(exprs: readonly Node[]): SubLink[] {
-  const out: SubLink[] = [];
-  const seen = new Set<object>();
-
-  function walk(n: unknown): void {
-    if (!n || typeof n !== "object") return;
-    if (Array.isArray(n)) {
-      for (const item of n) walk(item);
-      return;
-    }
-    const rec = n as Record<string, unknown>;
-    if ("SubLink" in rec && rec.SubLink) {
-      const slNode = rec as unknown as Node;
-      if (!seen.has(slNode)) {
-        seen.add(slNode);
-        // Recurse into `testexpr` first in case LHS of `IN` itself contains a scalar SubLink!
-        const sl = rec.SubLink as SubLink;
-        if (sl.testexpr) walk(sl.testexpr);
-        out.push(sl);
-      }
-      return;
-    }
-    for (const v of Object.values(rec)) {
-      if (v && typeof v === "object") walk(v);
-    }
-  }
-
-  for (const e of exprs) walk(e);
-  return out;
 }
 
 /**
@@ -4102,8 +4101,6 @@ function compileCorrelatedSelectOptimized(
             })
           );
 
-          // Substitute a synthetic CTE for the pre-joined FROM+equijoin and compile the rest of `stmt`!
-          const synthCteName = `__fast_corr_${env.nextNullSalt()}`;
           const fastRel: CompiledRelation = {
             stream: fastFromStream,
             layout: candLayout,
@@ -4113,30 +4110,11 @@ function compileCorrelatedSelectOptimized(
               typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
             })),
           };
-          const rewrittenCtes = new Map(env.ctes);
-          rewrittenCtes.set(synthCteName, {
-            name: synthCteName,
-            stmt,
-            uncorrelated: fastRel,
-          });
-          // Note: keep `fastRel` directly by passing a specialized `SelectStmt` referencing `synthCteName`!
-          const rewrittenStmt: SelectStmt = {
-            ...stmt,
-            fromClause: [
-              {
-                RangeVar: {
-                  relname: synthCteName,
-                  alias: { aliasname: aliasName },
-                },
-              } as Node,
-            ],
-            whereClause: buildAndNode(remainingConjuncts) ?? undefined,
-          };
-          // Ensure `compileRangeVar` uses `fastRel` even when `corrKeys.length > 0`:
-          return compileSelectStmtWithPrebuiltFrom(
-            rewrittenStmt,
-            fastRel,
-            env
+          return compileSelectFrom(
+            { ...stmt, whereClause: buildAndNode(remainingConjuncts) ?? undefined },
+            reAliasRelation(fastRel, aliasName),
+            env,
+            "correlatedJoin"
           );
         }
       }
@@ -4144,338 +4122,6 @@ function compileCorrelatedSelectOptimized(
   }
 
   return compileSelectStmt(stmt, env, false);
-}
-
-function compileSelectStmtWithPrebuiltFrom(
-  stmt: SelectStmt,
-  prebuiltFrom: CompiledRelation,
-  env: CompilerEnv
-): CompiledRelation {
-  const synthName = `__prebuilt_from_${env.nextNullSalt()}`;
-  const nextCtes = new Map(env.ctes);
-  nextCtes.set(synthName, {
-    name: synthName,
-    stmt,
-    uncorrelated: prebuiltFrom,
-  });
-  // Wrap `compileSelectStmt` by temporarily routing `synthName` directly to `prebuiltFrom`
-  const origAlias =
-    stmt.fromClause?.[0] &&
-    "RangeVar" in stmt.fromClause[0] &&
-    stmt.fromClause[0].RangeVar?.alias?.aliasname
-      ? stmt.fromClause[0].RangeVar.alias.aliasname
-      : synthName;
-
-  // Directly inline the post-FROM pipeline by calling `compileSelectStmt` with `corrKeys: []` on `RangeVar` lookup,
-  // while keeping `env.domain` intact for aggregates & nested sublinks!
-  let current = reAliasRelation(prebuiltFrom, origAlias);
-
-  if (stmt.whereClause) {
-    const withWhereSublinks = attachExpressionSublinks(
-      current,
-      [stmt.whereClause],
-      env
-    );
-    const whereCtx: EvalContext = {
-      layout: withWhereSublinks.rel.layout,
-      params: env.params,
-      outerSlotMap: withWhereSublinks.rel.outerSlotMap,
-      sublinkSlotMap: withWhereSublinks.sublinkSlotMap,
-    };
-    const whereNode = stmt.whereClause;
-    current = {
-      ...withWhereSublinks.rel,
-      stream: withWhereSublinks.rel.stream.pipe(
-        filter(([_ck, tup]) => evalSqlPredicate(whereNode, tup, whereCtx))
-      ),
-    };
-  }
-
-  // Delegate remaining clauses (`GROUP BY`, `HAVING`, `WINDOW`, `SELECT`, `DISTINCT`, `ORDER BY`, `LIMIT`)
-  // by feeding `current` as a zero-overhead prefiltered CTE!
-  const passthroughStmt: SelectStmt = {
-    ...stmt,
-    fromClause: undefined,
-    whereClause: undefined,
-  };
-  return finishPostWhereSelectPipeline(passthroughStmt, current, env, false);
-}
-
-function finishPostWhereSelectPipeline(
-  stmt: SelectStmt,
-  postWhereRel: CompiledRelation,
-  env: CompilerEnv,
-  isRootQuery: boolean
-): CompiledRelation {
-  // Reuse `compileSelectStmt` cleanly by exposing `postWhereRel` via a special hook
-  let current = postWhereRel;
-  const targetList = stmt.targetList ?? [];
-  const resTargets = targetList.map((n) => {
-    if (!("ResTarget" in n) || !n.ResTarget) {
-      throw new LiveSqlValidationError("Malformed SELECT target list item");
-    }
-    return n.ResTarget;
-  });
-
-  const expandedTargets: Array<{
-    name: string;
-    expr: Node;
-    fromStarSlotIndex?: number;
-  }> = [];
-  for (const rt of resTargets) {
-    const starInfo = inspectStarTarget(rt.val);
-    if (starInfo) {
-      const cols = current.layout.expandStar(starInfo.qualifier);
-      for (const c of cols) {
-        expandedTargets.push({
-          name: c.name,
-          expr: makeLocalSlotRefNode(c.tableAlias, c.name),
-          fromStarSlotIndex: c.index,
-        });
-      }
-    } else {
-      expandedTargets.push({
-        name: inferTargetColumnName(rt),
-        expr: rt.val!,
-      });
-    }
-  }
-
-  const groupNodes = stmt.groupClause ?? [];
-  const aggCalls = collectTopLevelAggregates([
-    ...expandedTargets.map((t) => t.expr),
-    ...(stmt.havingClause ? [stmt.havingClause] : []),
-    ...(stmt.sortClause ?? []),
-  ]);
-  const hasGroupBy = groupNodes.length > 0;
-  const hasAggregates = aggCalls.length > 0;
-
-  let precomputedAggMap = new Map<string, number>();
-  if (hasGroupBy || hasAggregates || stmt.havingClause) {
-    const grouped = compileGroupByAndAggregates(
-      current,
-      groupNodes,
-      aggCalls,
-      expandedTargets,
-      stmt.havingClause,
-      env
-    );
-    current = grouped.rel;
-    precomputedAggMap = grouped.aggKeyToSlot;
-  }
-
-  const windowCalls = collectTopLevelWindowCalls([
-    ...expandedTargets.map((t) => t.expr),
-    ...(stmt.sortClause ?? []),
-  ]);
-  let precomputedWindowMap = new Map<string, number>();
-  if (windowCalls.length > 0) {
-    const windowed = compileWindowFunctions(
-      current,
-      windowCalls,
-      stmt.windowClause ?? [],
-      precomputedAggMap,
-      env
-    );
-    current = windowed.rel;
-    precomputedWindowMap = windowed.winKeyToSlot;
-  }
-
-  const postFilterExprs: Node[] = [
-    ...expandedTargets.map((t) => t.expr),
-    ...(stmt.distinctClause ?? []),
-    ...(stmt.sortClause ?? []),
-  ];
-  const withSelectSublinks = attachExpressionSublinks(
-    current,
-    postFilterExprs,
-    env
-  );
-  current = withSelectSublinks.rel;
-
-  const combinedPrecomputedSlots = new Map<object, number>(
-    withSelectSublinks.sublinkSlotMap
-  );
-  if (precomputedAggMap.size > 0 || precomputedWindowMap.size > 0) {
-    bindAstKeysToNodeRefs(
-      postFilterExprs,
-      precomputedAggMap,
-      precomputedWindowMap,
-      combinedPrecomputedSlots
-    );
-  }
-
-  const evalCtxForProjection: EvalContext = {
-    layout: current.layout,
-    params: env.params,
-    outerSlotMap: current.outerSlotMap,
-    sublinkSlotMap: combinedPrecomputedSlots,
-  };
-
-  const preWidth = current.layout.width;
-  const projCount = expandedTargets.length;
-  const combinedLayout = buildProjectionAwareLayout(
-    current.layout,
-    expandedTargets.map((t, i) => ({ name: t.name, index: preWidth + i }))
-  );
-
-  let extendedStream: ScopedStream = current.stream.pipe(
-    map(([corrKey, tuple]) => {
-      const next = new Array<unknown>(preWidth + projCount);
-      for (let i = 0; i < preWidth; i++) next[i] = tuple[i];
-      for (let i = 0; i < projCount; i++) {
-        const target = expandedTargets[i]!;
-        next[preWidth + i] =
-          target.fromStarSlotIndex !== undefined
-            ? (tuple[target.fromStarSlotIndex] ?? null)
-            : evalSqlExpr(target.expr, tuple, evalCtxForProjection);
-      }
-      return [corrKey, next] as KeyValue<string, TupleValues>;
-    })
-  );
-
-  const combinedCtx: EvalContext = {
-    layout: combinedLayout,
-    params: env.params,
-    outerSlotMap: current.outerSlotMap,
-    sublinkSlotMap: combinedPrecomputedSlots,
-  };
-
-  const resolvedSortNodes = resolveSortClauseOrdinals(
-    stmt.sortClause ?? [],
-    preWidth,
-    projCount,
-    expandedTargets
-  );
-
-  const hasDistinct = Boolean(
-    stmt.distinctClause && stmt.distinctClause.length > 0
-  );
-  const isPlainDistinct =
-    hasDistinct &&
-    stmt.distinctClause!.length === 1 &&
-    Object.keys(stmt.distinctClause![0]!).length === 0;
-
-  if (hasDistinct && !isPlainDistinct) {
-    const distinctExprs = resolveOrdinalExprList(
-      stmt.distinctClause!,
-      preWidth,
-      projCount,
-      expandedTargets
-    );
-    const sortCmp =
-      resolvedSortNodes.length > 0
-        ? buildTupleSortComparator(resolvedSortNodes, combinedCtx)
-        : null;
-    const interner = new TupleInterner<KeyValue<string, TupleValues>>();
-    extendedStream = extendedStream.pipe(
-      map(([corrKey, tuple]) => {
-        const dKeyParts = distinctExprs.map((e) =>
-          canonicalValueKey(evalSqlExpr(e, tuple, combinedCtx))
-        );
-        return [
-          `${corrKey}|${dKeyParts.join("|")}`,
-          [corrKey, tuple] as KeyValue<string, TupleValues>,
-        ] as KeyValue<string, KeyValue<string, TupleValues>>;
-      }),
-      env.opReduce((entries) => {
-        const candidates: Array<KeyValue<string, TupleValues>> = [];
-        for (const [pair, mult] of entries) {
-          if (mult > 0) candidates.push(pair);
-        }
-        if (candidates.length === 0) return [];
-        if (sortCmp && candidates.length > 1) {
-          candidates.sort((a, b) => sortCmp(a[1], b[1]));
-        }
-        const winner = candidates[0]!;
-        const mark = interner.beginPass();
-        const interned = interner.intern(
-          `${winner[0]}|${canonicalTupleKey(winner[1])}`,
-          winner,
-          mark
-        );
-        interner.sweep(mark);
-        return [[interned, 1]];
-      }),
-      map(([_gk, winner]) => winner)
-    );
-  } else if (isPlainDistinct) {
-    extendedStream = extendedStream.pipe(
-      env.opDistinct(([corrKey, tuple]) => {
-        const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
-        return `${corrKey}|${canonicalTupleKey(projectedSlice)}`;
-      }),
-      map(([_h, tuple]) => {
-        const corrKey = extractCorrKeyFromTuple(
-          tuple,
-          current.outerSlotMap,
-          env.domain.corrKeys
-        );
-        return [corrKey, tuple] as KeyValue<string, TupleValues>;
-      })
-    );
-  }
-
-  if (stmt.limitCount || stmt.limitOffset) {
-    extendedStream = extendedStream.pipe(
-      env.opTopK(
-        resolvedSortNodes,
-        stmt.limitCount,
-        stmt.limitOffset,
-        combinedCtx
-      )
-    );
-  }
-
-  const corrEntries = [...current.outerSlotMap.entries()];
-  const keepCorr = !isRootQuery && corrEntries.length > 0;
-  const finalWidth = projCount + (keepCorr ? corrEntries.length : 0);
-  const nextOuterSlotMap = new Map<string, number>();
-  if (keepCorr) {
-    for (let c = 0; c < corrEntries.length; c++) {
-      nextOuterSlotMap.set(corrEntries[c]![0], projCount + c);
-    }
-  }
-
-  const projectedStream: ScopedStream = extendedStream.pipe(
-    map(([corrKey, tuple]) => {
-      const out = new Array<unknown>(finalWidth);
-      for (let i = 0; i < projCount; i++) out[i] = tuple[preWidth + i];
-      if (keepCorr) {
-        for (let c = 0; c < corrEntries.length; c++) {
-          out[projCount + c] = tuple[corrEntries[c]![1]];
-        }
-      }
-      return [corrKey, out] as KeyValue<string, TupleValues>;
-    })
-  );
-
-  const outSlots: ColumnSlot[] = expandedTargets.map((t, idx) => ({
-    tableAlias: "",
-    name: t.name,
-    index: idx,
-  }));
-  if (keepCorr) {
-    for (let c = 0; c < corrEntries.length; c++) {
-      outSlots.push({
-        tableAlias: "",
-        name: `__corr_${c}`,
-        index: projCount + c,
-        hiddenFromStar: true,
-        internal: true,
-      });
-    }
-  }
-
-  return {
-    stream: projectedStream,
-    layout: new RowLayout(outSlots, { parent: env.domain.outerLayout }),
-    outerSlotMap: nextOuterSlotMap,
-    outputColumns: expandedTargets.map((t) => ({
-      name: t.name,
-      typeName: "text",
-    })),
-  };
 }
 
 function matchSimpleInnerOuterEquality(

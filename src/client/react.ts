@@ -1,15 +1,14 @@
 /**
- * React 18 / 19 Hooks Entrypoint (`electric-ts/react`).
+ * React 18 / 19 Hooks Entrypoint (`slipstream-ts/react`).
  *
  * Usage:
  * ```tsx
- * import { useLiveQuery } from "electric-ts/react";
+ * import { useLiveQuery } from "slipstream-ts/react";
  *
  * const { rows, isLoading, error } = useLiveQuery<{ id: number; total: number }>({
  *   url: "/api/electric/v1/query",
  *   sql: "SELECT u.id, COALESCE(SUM(o.amount), 0) AS total FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.org_id = $1 GROUP BY u.id",
  *   params: [orgId],
- *   liveSse: true,
  * });
  * ```
  */

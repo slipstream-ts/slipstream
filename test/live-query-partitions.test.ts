@@ -6,6 +6,9 @@
  * each such change onto the parent before it decides which live queries it touches.
  * Before the fix every live query on a parent kept its first answer forever.
  *
+ * Tables that inherit from a parent without being partitions are refused (400) on
+ * /v1/query, so only partitions are covered here.
+ *
  * Also: column names that differ only by case (`"Id"` and `id`) are different columns in
  * Postgres, and a live query that uses both must be served, not refused as ambiguous.
  *
@@ -64,10 +67,6 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
       CREATE TABLE ${t("regions")} (region text PRIMARY KEY, label text);
       INSERT INTO ${t("regions")} VALUES ('eu', 'Europe'), ('us', 'America'), ('as', 'Asia');
 
-      CREATE TABLE ${t("items")} (id int PRIMARY KEY, val text);
-      CREATE TABLE ${t("items_extra")} (extra text) INHERITS (${t("items")});
-      INSERT INTO ${t("items")} VALUES (1, 'parent');
-      INSERT INTO ${t("items_extra")} VALUES (2, 'child', 'hidden');
 
       CREATE TABLE ${t("cased")} ("Id" text, id text PRIMARY KEY);
       INSERT INTO ${t("cased")} VALUES ('UPPER-1', 'lower'), ('UPPER-2', 'other');
@@ -111,7 +110,8 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
   /** Waits until the client holds what Postgres answers now, and until a new client does. */
   async function settles(stream: LiveQueryStream, sql: string, what: string): Promise<void> {
     const want = sorted(await truth(sql));
-    const deadline = Date.now() + 8000;
+    // The schema check runs every 5 s; some of these changes are only seen by it.
+    const deadline = Date.now() + 15000;
     while (sorted(stream.rows) !== want && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -231,6 +231,22 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await settles(stream, sql, "a delete and an update in that table");
   });
 
+  it("follows updates and deletes in a partition attached empty", async () => {
+    const sql = `SELECT val, count(*) AS n FROM ${t("events")} GROUP BY val`;
+    const stream = await follow(sql);
+    await admin.query(`
+      CREATE TABLE ${t("events_br")} (id int, region text, val text, PRIMARY KEY (id, region));
+      ALTER TABLE ${t("events")} ATTACH PARTITION ${t("events_br")} FOR VALUES IN ('br');
+    `);
+    // Let the schema check see it while it is still empty (it keeps the query then).
+    await new Promise((r) => setTimeout(r, 6000));
+    await admin.query(`INSERT INTO ${t("events_br")} VALUES (100, 'br', 'twin'), (101, 'br', 'twin')`);
+    await settles(stream, sql, "inserts into a partition attached empty");
+    await admin.query(`DELETE FROM ${t("events_br")} WHERE id = 100`);
+    await admin.query(`UPDATE ${t("events_br")} SET val = 'single' WHERE id = 101`);
+    await settles(stream, sql, "a delete and an update in that partition");
+  });
+
   it("starts over when a partition is truncated", async () => {
     const sql = `SELECT id, region, val FROM ${t("events")}`;
     const stream = await follow(sql);
@@ -238,23 +254,6 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await settles(stream, sql, "a truncated partition");
     await admin.query(`INSERT INTO ${t("events_us")} VALUES (80, 'us', 'after truncate')`);
     await settles(stream, sql, "a write after the truncate");
-  });
-
-  it("follows the tables that inherit from a parent, without their own columns", async () => {
-    const queries = [`SELECT id, val FROM ${t("items")}`, `SELECT * FROM ${t("items")}`, `SELECT count(*) AS n FROM ${t("items")}`];
-    const followed = await Promise.all(queries.map((q) => follow(q)));
-    const check = async (what: string) => {
-      for (let i = 0; i < queries.length; i++) await settles(followed[i]!, queries[i]!, `${what} (${queries[i]})`);
-    };
-    await admin.query(`INSERT INTO ${t("items_extra")} VALUES (3, 'child 2', 'hidden too')`);
-    await admin.query(`INSERT INTO ${t("items")} VALUES (4, 'parent 2')`);
-    await check("inserts");
-    await admin.query(`UPDATE ${t("items")} SET val = val || '!'`);
-    await admin.query(`DELETE FROM ${t("items_extra")} WHERE id = 2`);
-    await check("update and delete");
-    for (const s of followed) {
-      for (const row of s.rows) assert.ok(!("extra" in row), "a child's own column must not reach the parent's query");
-    }
   });
 
   it("tells columns that differ only by case apart", async () => {

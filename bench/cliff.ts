@@ -34,12 +34,15 @@ export interface CliffOptions {
   rowsPerTx: number;
   seedRows: number;
   transport: TransportMode;
+  whereMode?: "eq" | "range";
   srcDir?: string;
   targetUrl?: string;
   slotName?: string;
   headers?: Record<string, string>;
   label?: string;
   slo: SloThresholds;
+  /** Save detailed measurements and apply optional suite-specific checks before advancing. */
+  checkStep?: (report: LoadReport) => string[];
   quiet?: boolean;
   skipCleanupClosePg?: boolean;
 }
@@ -123,6 +126,7 @@ export async function runCliff(opts: CliffOptions): Promise<CliffReport> {
           seedRows,
           durationS: opts.stepDurationS,
           transport: opts.transport,
+          whereMode: opts.whereMode,
           srcDir: opts.srcDir,
           targetUrl: opts.targetUrl,
           slotName: opts.slotName,
@@ -164,7 +168,8 @@ export async function runCliff(opts: CliffOptions): Promise<CliffReport> {
       }
 
       const r = loadReport.results;
-      const passed = r.sloFailures.length === 0;
+      const sloFailures = [...r.sloFailures, ...(opts.checkStep?.(loadReport) ?? [])];
+      const passed = sloFailures.length === 0;
       const memRefMb = Number.isFinite(r.rssMb.anonEnd) ? r.rssMb.anonEnd : r.rssMb.peak;
       const kbPerUnit =
         opts.axis === "shapes" || opts.axis === "clients"
@@ -174,7 +179,7 @@ export async function runCliff(opts: CliffOptions): Promise<CliffReport> {
       results.push({
         stepValue: stepVal,
         passed,
-        sloFailures: r.sloFailures,
+        sloFailures,
         achievedTxPerSec: r.achievedTxPerSec,
         achievedRowsPerSec: r.achievedRowsPerSec,
         initialSyncMs: r.initialSyncMs,
@@ -196,7 +201,7 @@ export async function runCliff(opts: CliffOptions): Promise<CliffReport> {
         );
       } else {
         firstFailingStep = stepVal;
-        log(`CLIFF HIT at ${stepVal} ${AXIS_UNIT[opts.axis]}: ${r.sloFailures.join("; ")}`);
+        log(`CLIFF HIT at ${stepVal} ${AXIS_UNIT[opts.axis]}: ${sloFailures.join("; ")}`);
         break;
       }
     }
@@ -226,7 +231,7 @@ export function formatCliffMarkdown(report: CliffReport): string {
   const lines = [
     `## Cliff Eval (${report.label}) — axis=\`${report.axis}\` (${report.transport})`,
     "",
-    `**Max sustainable ceiling:** \`${report.maxPassingStep} ${report.unit}\`` +
+    `**Highest passing step:** \`${report.maxPassingStep} ${report.unit}\`` +
       (report.firstFailingStep !== null ? ` (cliff hit at \`${report.firstFailingStep} ${report.unit}\`)` : " (passed all configured steps)"),
     "",
     `| step (${report.unit}) | status | tx/s | init sync | sync p50 | sync p99 | WAL peak | RSS peak | failure reason |`,
@@ -252,6 +257,7 @@ async function main(): Promise<void> {
       "rows-per-tx": { type: "string", default: "3" },
       "seed-rows": { type: "string", default: "10000" },
       transport: { type: "string", default: "h1" },
+      "where-mode": { type: "string", default: "eq" },
       src: { type: "string" },
       "target-url": { type: "string" },
       slot: { type: "string" },
@@ -292,6 +298,7 @@ async function main(): Promise<void> {
     rowsPerTx: Number(a["rows-per-tx"]),
     seedRows: Number(a["seed-rows"]),
     transport,
+    whereMode: a["where-mode"] === "range" ? "range" : "eq",
     srcDir: a.src,
     targetUrl: a["target-url"],
     slotName: a.slot,
