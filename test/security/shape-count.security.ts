@@ -17,7 +17,7 @@
  *   - The server is still running at the end and says it is healthy.
  *   - The limit is kept: later requests were refused (4xx or 503), or the oldest shapes
  *     were removed and their clients are told to start over (409).
- *   - A client of another table still gets its changes.
+ *   - A client of another table that keeps following still gets its changes.
  *   - The server starts again on the same storage, and a new client gets what Postgres
  *     holds.
  *
@@ -75,6 +75,7 @@ describe("a client cannot create shapes without end", { skip: !pgAvailable || SE
   let healthAfterStorm = "";
   let oldest: number[] = [];
   let followerAfterStorm: string | undefined;
+  let followerStartedOver = 0;
   let restart = "";
   let newClientAfterRestart: string | undefined;
 
@@ -111,6 +112,18 @@ describe("a client cannot create shapes without end", { skip: !pgAvailable || SE
       const start = await difference(follower, other, 10_000);
       if (start) throw new Error(`the follower's first sync differs: ${start}`);
 
+      // The client of the other table keeps following, as a real client does. A shape nobody
+      // asked for in a minute may be removed to make room, so a follower that went silent for
+      // the length of the storm would lose its shape whenever the storm outlasts that minute:
+      // the outcome would depend on the speed of the machine, not on the server.
+      let storming = true;
+      const following = (async (): Promise<void> => {
+        while (storming) {
+          await follower.catchUp().catch(() => {});
+          await sleep(500);
+        }
+      })();
+
       // The storm: one client, another filter in every request.
       const started = Date.now();
       const worker = async (): Promise<void> => {
@@ -124,6 +137,9 @@ describe("a client cannot create shapes without end", { skip: !pgAvailable || SE
       };
       await Promise.all(Array.from({ length: CONNECTIONS }, worker));
       stormMs = Date.now() - started;
+      storming = false;
+      await following;
+      followerStartedOver = follower.refetches;
 
       aliveAfterStorm = server.alive();
       const health = await server.health(5_000).catch(() => undefined);
@@ -198,9 +214,10 @@ describe("a client cannot create shapes without end", { skip: !pgAvailable || SE
     assert.deepEqual(errors, [], "some requests were answered with a server error");
   });
 
-  it("a client of another table still gets its changes", () => {
+  it("a client of another table that keeps following still gets its changes, and is not made to start over", () => {
     assert.equal(setupError, undefined);
     assert.equal(followerAfterStorm, undefined);
+    assert.equal(followerStartedOver, 0, "the follower's shape was removed while it was following");
   });
 
   it("the server starts again on the same storage", () => {
