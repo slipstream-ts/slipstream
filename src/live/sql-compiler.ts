@@ -82,7 +82,7 @@ import {
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
-  valueReturningStringType,
+  aggregateResultStringType,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
@@ -266,6 +266,11 @@ interface CompiledRelation {
   /** Maps `"${depthFromThisLayout}:${slotIdx}"` -> local slot index inside `tuple`. */
   readonly outerSlotMap: ReadonlyMap<string, number>;
   readonly outputColumns: readonly CompiledColumnMeta[];
+  /**
+   * For output columns that are rows with char(n) fields: how a set-operation key reads the
+   * value (those fields without their padding, see bpcharKeyNormalizer).
+   */
+  readonly rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined>;
   /** Optional indices inside `tuple` that uniquely identify a semantic group/PK row (when multiplicity is 1). */
   readonly semanticKeyIndices?: readonly number[];
   /** Optional comparator over projected `TupleValues` when top-level `ORDER BY` is active. */
@@ -1563,6 +1568,7 @@ function compileSelectFrom(
         typeName: outSlots[idx]!.typeName ?? "text",
       })),
       semanticKeyIndices: projectedSemanticIndices,
+      ...rowKeyNormalizersOf(expandedTargets, evalCtxForProjection),
       outputComparator: rootProjectedComparator,
     };
   }
@@ -1620,6 +1626,7 @@ function compileSelectFrom(
       typeName: outSlots[idx]!.typeName ?? "text",
     })),
     ...(correlatedJoin ? {} : { semanticKeyIndices: projectedSemanticIndices }),
+    ...rowKeyNormalizersOf(expandedTargets, evalCtxForProjection),
   };
 }
 
@@ -2091,10 +2098,12 @@ function compileSetOperation(
         })
       )
     : right.stream;
-  const setRowKey = (proj: TupleValues): string =>
+  // A row's char(n) fields compare without their padding too, read by each branch's own field
+  // types (record equality needs the same field types on both sides).
+  const setRowKey = (proj: TupleValues, rowNorm?: CompiledRelation["rowKeyNormalizers"]): string =>
     canonicalTupleKey(
-      bpcharSetCols.some(Boolean)
-        ? proj.map((v, i) => (bpcharSetCols[i] ? trimBpcharValue(v) : v))
+      bpcharSetCols.some(Boolean) || rowNorm
+        ? proj.map((v, i) => (bpcharSetCols[i] ? trimBpcharValue(v) : rowNorm?.[i] ? rowNorm[i]!(v) : v))
         : proj
     );
 
@@ -2107,7 +2116,7 @@ function compileSetOperation(
     const leftTagged = left.stream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
-        const rowKey = setRowKey(proj);
+        const rowKey = setRowKey(proj, left.rowKeyNormalizers);
         return [
           `${corrKey}|${rowKey}`,
           [0, corrKey, tuple] as [number, string, TupleValues],
@@ -2117,7 +2126,7 @@ function compileSetOperation(
     const rightTagged = rightStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
-        const rowKey = setRowKey(proj);
+        const rowKey = setRowKey(proj, right.rowKeyNormalizers);
         return [
           `${corrKey}|${rowKey}`,
           [1, corrKey, tuple] as [number, string, TupleValues],
@@ -2178,6 +2187,7 @@ function compileSetOperation(
     layout: left.layout,
     outerSlotMap: left.outerSlotMap,
     outputColumns: left.outputColumns,
+    ...(left.rowKeyNormalizers ? { rowKeyNormalizers: left.rowKeyNormalizers } : {}),
   };
 
   // Top-level `ORDER BY` / `LIMIT` / `OFFSET` attached to the set operation (`(SELECT ...) UNION (SELECT ...) ORDER BY 1 LIMIT 5`)
@@ -5103,8 +5113,8 @@ function compileGroupByAndAggregates(
       internal: true,
       // min/max keep their argument's string type: a char(n) value (or array) is held
       // padded and compared without its padding, a varchar one compares with char(n) as
-      // char(n) (#309).
-      ...withTypeName(valueReturningStringType(aggCalls[a]!, preGroupCtx)),
+      // char(n) (#309). array_agg is an array of its argument's type.
+      ...withTypeName(aggregateResultStringType(aggCalls[a]!, preGroupCtx)),
     });
   }
 
@@ -5451,7 +5461,7 @@ function compileWindowFunctions(
         index: newSlotIdx,
         hiddenFromStar: true,
         internal: true,
-        ...withTypeName(valueReturningStringType(fc, winCtx)),
+        ...withTypeName(aggregateResultStringType(fc, winCtx)),
       },
     ];
     curRel = {
@@ -5665,6 +5675,17 @@ function bpcharKeyNormalizer(expr: Node, ctx: EvalContext): ((v: unknown) => unk
       v instanceof SqlRowTuple ? new SqlRowTuple(v.elements.map((e, i) => fields[i]?.(e) ?? e)) : v;
   }
   return undefined;
+}
+
+/** rowKeyNormalizers of a projection: one for each ROW(...) output with char(n) fields. */
+function rowKeyNormalizersOf(
+  targets: ReadonlyArray<{ expr: Node; fromStarSlotIndex?: number }>,
+  ctx: EvalContext
+): { rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined> } {
+  const norms = targets.map((t) =>
+    t.fromStarSlotIndex === undefined && "RowExpr" in t.expr && t.expr.RowExpr ? bpcharKeyNormalizer(t.expr, ctx) : undefined
+  );
+  return norms.some(Boolean) ? { rowKeyNormalizers: norms } : {};
 }
 
 function buildProjectionAwareLayout(

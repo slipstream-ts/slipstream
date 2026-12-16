@@ -1036,6 +1036,20 @@ function paddedArray(
     }
     return undefined;
   }
+  if (node.kind === "cast" && node.isArray && (PG_CAST_ALIASES[node.targetType] ?? node.targetType) === "bpchar") {
+    // A cast to char(n)[] cuts and pads each element to n; to bpchar[] it keeps them as they are.
+    let inner: unknown = paddedArray(node.expr, row, params, colMap, subqueryValues, precompiled);
+    if (inner === undefined) inner = evalExpr(node.expr, row, params, colMap, subqueryValues, precompiled);
+    if (!Array.isArray(inner)) return undefined;
+    const n = node.charLength;
+    const each = (e: unknown): unknown => {
+      if (Array.isArray(e)) return e.map(each);
+      if (typeof e !== "string" || n === undefined) return e;
+      const chars = Array.from(e);
+      return chars.length > n ? chars.slice(0, n).join("") : e + " ".repeat(n - chars.length);
+    };
+    return inner.map(each);
+  }
   if (node.kind !== "column") return undefined;
   const meta = colMap?.get(node.name);
   if (meta?.typeName !== "bpchar" || !meta.dimensions) return undefined;
@@ -1164,15 +1178,21 @@ function evalExpr(
           }
         }
       }
-      return ast.isArray
-        ? castArrayTyped(
-            inner,
-            pgType,
-            arrayElementInfo(ast.expr, colMap).type,
-            coerceTypedValue,
-            isRowText(ast.expr)
-          )
-        : coerceTypedValue(inner, pgType, 0);
+      if (ast.isArray) {
+        const arr = castArrayTyped(
+          inner,
+          pgType,
+          arrayElementInfo(ast.expr, colMap).type,
+          coerceTypedValue,
+          isRowText(ast.expr)
+        );
+        if (pgType !== "bpchar" || !Array.isArray(arr)) return arr;
+        // char(n)[] cuts each element to n and holds it without its padding.
+        const each = (e: unknown): unknown =>
+          Array.isArray(e) ? e.map(each) : typeof e === "string" ? toBpchar(e, ast.charLength) : e;
+        return arr.map(each);
+      }
+      return coerceTypedValue(inner, pgType, 0);
     }
 
     case "unary": {

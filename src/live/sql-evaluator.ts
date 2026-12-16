@@ -2852,6 +2852,23 @@ export function valueReturningStringType(fc: FuncCall, ctx: EvalContext): string
 }
 
 /**
+ * The string type of an aggregate or window result slot: that of min/max and the window value
+ * functions (valueReturningStringType), and for array_agg the array of its argument's type
+ * (array_agg(ch) is a char(n)[], held padded and compared without the padding).
+ */
+export function aggregateResultStringType(fc: FuncCall, ctx: EvalContext): string | undefined {
+  const t = valueReturningStringType(fc, ctx);
+  if (t !== undefined) return t;
+  if (extractQualifiedNameLast(fc.funcname).toLowerCase() !== "array_agg") return undefined;
+  const a = fc.args?.[0];
+  if (!a) return undefined;
+  const k = stringKindOf(a, ctx);
+  if (k === "bpchar" || k === "varchar") return `${k}[]`;
+  const ak = arrayStringKind(a, ctx);
+  return ak === "bpchar" || ak === "varchar" ? `${ak}[]` : undefined;
+}
+
+/**
  * The ROW(...) a window value function (first_value, lag, ...) returns, if it returns one:
  * its value argument, or lag/lead's default. Its char(n) fields are held padded.
  */

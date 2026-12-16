@@ -552,6 +552,21 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     ]),
     rowsWhere("vcs::char(1)[] = '{a,z}'"),
     rowsWhere("chs::char(1)[] = ARRAY['a', 'z']::char(1)[]"),
+    // A cast to char(n)[] keeps (or cuts and pads) the elements it prints.
+    shape(`chs::bpchar[]::text = '{"a  ","zz "}'`),
+    shape(`chs::char(4)[]::text = '{"a   ","zz  "}'`),
+    shape(`vcs::char(1)[]::text = '{a,z}'`),
+    shape("vcs::char(1)[] = '{a,z}'"),
+    // Set operations compare the char(n) fields of rows without their padding.
+    query("SELECT 1 AS id, ROW('a'::char(2)) AS v UNION SELECT 1, ROW('a'::char(3))"),
+    query("SELECT 1 AS id, ROW('a'::char(2)) AS v INTERSECT SELECT 1, ROW('a'::char(3))"),
+    query("SELECT 1 AS id, ROW('a'::char(2)) AS v EXCEPT SELECT 1, ROW('a'::char(3))"),
+    query("SELECT id, ROW(ch) AS v FROM {t} UNION SELECT id, ROW(ch::char(5)) FROM {t}"),
+    // array_agg(ch) is a char(n)[]: its elements compare without their padding.
+    valueQuery("SELECT min(id) AS id, (ch = ANY(array_agg(ch)))::text AS v FROM {t} WHERE ch IS NOT NULL GROUP BY ch"),
+    valueQuery("SELECT min(id) AS id, (array_agg(ch) = ARRAY[ch])::text AS v FROM {t} WHERE ch IS NOT NULL GROUP BY ch"),
+    valueQuery("SELECT min(id) AS id, (vc = ANY(array_agg(ch)))::text AS v FROM {t} WHERE vc IS NOT NULL GROUP BY vc, ch"),
+    valueQuery("SELECT min(id) AS id, (ch = ANY(array_agg(vc)))::text AS v FROM {t} WHERE vc IS NOT NULL GROUP BY vc, ch"),
     // ARRAY(SELECT vc ...) is a varchar[]: its elements compare with char(n) as char(n).
     rowsWhere("ch = ANY(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),
     rowsWhere("ch <> ALL(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),
