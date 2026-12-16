@@ -25,7 +25,7 @@ Both Ian and Alec run background agents on this repo.
   - Any mutation or compaction of stored log entries must invalidate cached `rawJson` in `MemoryShapeLogStore`.
 - **Single-threaded event loop**: `node:sqlite` (`DatabaseSync` in `src/storage/sqlite.ts`) is synchronous. Avoid unbounded full-table scans, unnecessary `JSON.parse`/`JSON.stringify` round-trips, or heavy work on the main thread that stalls WAL ingestion or live SSE/long-poll connections. Heavy Postgres snapshot queries belong in `WorkerSnapshotProvider` (`src/pg/snapshot-worker.ts`).
 - **Per-shape fault isolation**: Shape-level failures during `applyTransaction` must go through `isolateShapeError` (`src/engine/shape-manager.ts`) so one broken shape becomes `409 must-refetch` instead of taking down the WAL replication loop.
-- **Postgres wire & replication**: `src/pg/wire.ts` speaks raw Postgres v3 TCP + wire-level `SSLRequest`/`node:tls` upgrade. `PublicationManager` upgrades subscribed tables to `REPLICA IDENTITY FULL` under `LOCK TABLE ... IN SHARE MODE`.
+- **Postgres wire & replication**: `src/pg/wire.ts` speaks raw Postgres v3 TCP + wire-level `SSLRequest`/`node:tls` upgrade. `PublicationManager` upgrades subscribed tables to `REPLICA IDENTITY FULL` under `LOCK TABLE ... IN SHARE MODE`, always with a short `lock_timeout` (a waiting lock request queues the application's own queries on that table): a timeout rolls back, backs the table off and answers `503 Retry-After` (#103).
 - **Silent test skips**: Live Postgres tests (`test/live-postgres.test.ts` and section 4 of `test/production-hardening.test.ts`) automatically skip when Postgres isn't reachable on `127.0.0.1:5432` — check test output so you know whether live PG actually ran. Note also that `test/stress.test.ts` and `scripts/run-upstream-vitest.ts` default to `:memory:` SQLite, so benchmark disk persistence explicitly when touching `src/storage/sqlite.ts`.
 
 ## Verification
@@ -35,3 +35,4 @@ npm test               # Node 24 native runner (node --test)
 npm run test:bun       # Run when changing runtime/SQLite/socket/TLS code
 npm run test:upstream  # Requires local Postgres 17 + UPSTREAM_CLIENT_DIR
 ```
+For performance benchmarking, 512 MB Elixir Electric parity shootouts on Jog (`perf-parity.yml`), capacity cliffs, edge evals, and soak/CDN testing, load the repo skill `.agents/skills/perf-bench/SKILL.md`.

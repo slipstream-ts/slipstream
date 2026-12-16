@@ -16,7 +16,6 @@ import {
   CHUNK_LAST_OFFSET_HEADER,
   LiveQueryManager,
   LiveQueryStream,
-  MemoryShapeLogStore,
   SHAPE_HANDLE_HEADER,
   SqliteShapeLogStore,
   startElectricServer,
@@ -81,7 +80,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
       },
     };
 
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new LiveQueryManager({
       store,
       snapshotProvider,
@@ -246,7 +245,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
     };
 
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
     });
 
@@ -652,7 +651,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
     };
 
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
     });
 
@@ -794,7 +793,7 @@ describe("Low-RAM Live SQL Architecture (Stateless Fast-Path, Pushdown, SQLite D
     };
 
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
     });
 

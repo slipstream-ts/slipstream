@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   CommittedTransaction,
   RelationInfo,
@@ -55,7 +55,7 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
       100n,
       40
     );
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
 
     const def: ShapeDefinition = {
@@ -73,7 +73,10 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
     // While snapshot (at LSN 100) is in flight, inject:
     // 1) An already-included commit at LSN 90 (MUST be skipped!)
     // 2) A brand-new commit at LSN 110 (MUST be replayed onto the shape!)
-    await new Promise((r) => setTimeout(r, 10));
+    // Wait for the snapshot query itself to start: a commit applied before it would be
+    // visible to a real snapshot, which the mock's fixed LSN 100 does not model. A fixed
+    // 10 ms sleep lost that race on a busy machine.
+    while (getCallCount() === 0) await new Promise((r) => setImmediate(r));
     manager.applyTransaction({
       xid: 1,
       lsn: 90n,
@@ -115,7 +118,7 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
       [{ id: "10", project_id: "p1", title: "Task Ten", secret_notes: "n" }],
       50n
     );
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
 
     const shapeP1 = await manager.getOrCreateShape({
@@ -175,7 +178,7 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
       [{ id: "5", project_id: "p1", title: "Original", secret_notes: "top_secret" }],
       10n
     );
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
 
     // Request `id` + `title` (`secret_notes` must never leak!)
@@ -265,7 +268,7 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
       [{ id: "1", project_id: "p1", title: "Row One", secret_notes: "x" }],
       10n
     );
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({ store, snapshotProvider: provider });
     const shape = await manager.getOrCreateShape({
       schema: "public",
@@ -297,4 +300,117 @@ describe("ShapeEngine: snapshots, move-in/out, replica modes, and projections", 
     assert.equal(delta.entries[1]!.headers.operation, "insert");
     assert.equal(delta.entries[1]!.value.id, "99");
   });
+});
+
+it("loads one before-image across edits, a delete and key reuse in one commit", async () => {
+  const original = { id: "1", project_id: "p", title: "original", secret_notes: "x" };
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new ShapeManager({ store, snapshotProvider: makeSnapshotProvider([original]).provider });
+  try {
+    const shape = await manager.getOrCreateShape({ schema: "public", table: "tasks", replica: "full" });
+    const offset = shape.currentOffset;
+    const read = store.getRowState.bind(store);
+    let reads = 0;
+    store.getRowState = (handle, key) => {
+      reads++;
+      return read(handle, key);
+    };
+    const edited = { ...original, title: "edited" };
+    const final = { ...original, title: "replacement" };
+    manager.applyTransaction({
+      xid: 110, lsn: 110n, commitTimestampUs: 110n,
+      changes: [
+        { kind: "update", relation: tasksRel, oldRow: original, keyRow: null, newRow: edited, unchangedToastColumns: new Set() },
+        { kind: "delete", relation: tasksRel, oldRow: edited, keyRow: null },
+        { kind: "insert", relation: tasksRel, newRow: final },
+      ],
+    });
+    assert.equal(reads, 1);
+    const { entries } = shape.readAfter(offset, 10)!;
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0]!.old_value, { title: "original" });
+    assert.deepEqual(entries[0]!.value, final);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
+
+it("projects the final change after a filtered row leaves and returns in one commit", async () => {
+  const original = { id: "7", project_id: "p", title: "first", secret_notes: "hidden" };
+  const outside = { ...original, project_id: "q", title: "temporary" };
+  const final = { ...original, title: "last", secret_notes: "changed" };
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new ShapeManager({ store, snapshotProvider: makeSnapshotProvider([original]).provider });
+  try {
+    const shape = await manager.getOrCreateShape({
+      schema: "public", table: "tasks", replica: "full",
+      columns: ["id", "title"], where: "project_id = 'p'",
+    });
+    const offset = shape.currentOffset;
+    manager.applyTransaction({
+      xid: 123, lsn: 123n, commitTimestampUs: 123n,
+      changes: [
+        { kind: "update", relation: tasksRel, oldRow: original, newRow: outside, keyRow: null, unchangedToastColumns: new Set() },
+        { kind: "update", relation: tasksRel, oldRow: outside, newRow: final, keyRow: null, unchangedToastColumns: new Set() },
+      ],
+    });
+    const { entries } = shape.readAfter(offset, 10)!;
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0]!.value, { id: "7", title: "last" });
+    assert.deepEqual(entries[0]!.old_value, { title: "first" });
+    assert.deepEqual([...store.getAllRowStates(shape.handle).values()], [final]);
+  } finally {
+    manager.close();
+    store.close();
+  }
+});
+
+it("keeps full rows private when a projected shape catches up after hibernation", async () => {
+  const row = (id: string, title: string, secret_notes: string) =>
+    ({ id, project_id: "p", title, secret_notes });
+  const rows = [row("1", "first", "a"), row("2", "same", "b"), row("3", "leaving", "c")];
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new ShapeManager({ store, snapshotProvider: makeSnapshotProvider(rows).provider });
+  try {
+    const def: ShapeDefinition = {
+      schema: "public", table: "tasks", replica: "full", columns: ["id", "title"],
+    };
+    const shape = await manager.getOrCreateShape(def);
+    const offset = shape.currentOffset;
+    assert(manager.liveQueryManager.hibernateQuery(shape.handle));
+    const before = rows[0]!;
+    rows.splice(0, rows.length, row("1", "last", "d"), row("2", "same", "e"), row("4", "new", "f"));
+    manager.applyTransaction({
+      xid: 123, lsn: 123n, commitTimestampUs: 123n,
+      changes: [{ kind: "update", relation: tasksRel, oldRow: before, newRow: rows[0]!, keyRow: null, unchangedToastColumns: new Set() }],
+    });
+    const resumed = await manager.getOrCreateShape(def);
+    assert.equal(resumed.handle, shape.handle);
+    const { entries } = resumed.readAfter(offset, 10)!;
+    assert.deepEqual(entries.map(e => e.value.id).sort(), ["1", "3", "4"]);
+    for (const entry of entries) {
+      for (const value of [entry.value, entry.old_value]) {
+        if (value) assert(Object.keys(value).every(k => k === "id" || k === "title"));
+      }
+    }
+    assert.deepEqual([...store.getAllRowStates(shape.handle).values()].sort((a, b) =>
+      Number(a.id) - Number(b.id)), rows);
+
+    const caughtUp = resumed.currentOffset;
+    assert(manager.liveQueryManager.hibernateQuery(resumed.handle));
+    const previous = rows[0]!;
+    rows[0] = { ...previous, secret_notes: "only hidden changed" };
+    manager.applyTransaction({
+      xid: 124, lsn: 124n, commitTimestampUs: 124n,
+      changes: [{ kind: "update", relation: tasksRel, oldRow: previous, newRow: rows[0]!, keyRow: null, unchangedToastColumns: new Set() }],
+    });
+    const again = await manager.getOrCreateShape(def);
+    assert.equal(again.currentOffset, caughtUp);
+    assert.deepEqual([...store.getAllRowStates(again.handle).values()].sort((a, b) =>
+      Number(a.id) - Number(b.id)), rows);
+  } finally {
+    manager.close();
+    store.close();
+  }
 });

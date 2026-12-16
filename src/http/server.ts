@@ -9,12 +9,22 @@ import https from "node:https";
 import net from "node:net";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
-import { ShapeManager } from "../engine/shape-manager.ts";
 import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
   parseCorsOrigins,
 } from "./headers.ts";
+import { MAX_REQUEST_BODY_BYTES, mergeHeaderToken } from "./sync-protocol.ts";
+import {
+  checkDatabaseHistory,
+  HistoryDivergedError,
+  identifySystem,
+  planReplayCheck,
+  readTimelineSwitchPoint,
+  ReplayRelationGuard,
+  type ReplayVerifier,
+} from "../pg/database-history.ts";
+import type { SchemaChangeEvent } from "../pg/ingestor.ts";
 import { PublicationManager } from "../pg/publication-manager.ts";
 import {
   checkReplicationSlot,
@@ -28,15 +38,29 @@ import {
   type PgTransportStream,
 } from "../pg/wire.ts";
 import type { ShapeLogStore } from "../storage/interface.ts";
+import { isStorageWriteError } from "../storage/errors.ts";
 import { SqliteShapeLogStore } from "../storage/sqlite.ts";
 import type { SnapshotProvider } from "../types.ts";
+import { startSchemaWatcher } from "../pg/schema-watcher.ts";
+import type { PublicationRepair } from "../pg/publication-manager.ts";
+import {
+  MAX_REPLICATION_BACKOFF_MS,
+  MIN_REPLICATION_BACKOFF_MS,
+  STABLE_REPLICATION_MS,
+  isPublicationMissingError,
+  newReplicationControl,
+  requestReplicationReset,
+  sleepOrWake,
+  type ReplicationControl,
+} from "../pg/replication-control.ts";
 import {
   createElectricCoreHandler,
-  createElectricHttpHandler,
+  webHandlerFromCore,
   PayloadTooLargeError,
   rawJsonArrayExceedsChars,
   yieldRawJsonArraySlices,
   type ElectricHttpHandlerOptions,
+  type ElectricResponsePlan,
 } from "./handler.ts";
 import {
   loadElectricAuthFile,
@@ -45,11 +69,19 @@ import {
   type NormalizedElectricAuth,
 } from "./auth.ts";
 import {
-  createLiveQueryHttpHandler,
+  createLiveQueryCoreHandler,
   type ElectricLiveQueryAuthFn,
   type LiveQueryHttpHandlerOptions,
 } from "../live/http-handler.ts";
 import { LiveQueryManager } from "../live/live-query-manager.ts";
+import {
+  createLiveQueryShapeBackend,
+  type LiveQueryShapeFacade,
+} from "../live/shape-adapter.ts";
+import {
+  createDashboard,
+  type ElectricDashboard,
+} from "./dashboard.ts";
 import {
   CACHE_SECONDS_RULE,
   CHUNK_BYTES_RULE,
@@ -85,6 +117,12 @@ export interface ElectricServerConfig {
   createSlotIfMissing?: boolean;
   managePublications?: boolean;
   publicationRefreshDebounceMs?: number;
+  /**
+   * `lock_timeout` in ms for adding a table to the publication and setting its replica
+   * identity (default 1000; 0 waits forever). While the server waits for a table lock,
+   * Postgres makes the application's own queries on that table wait behind it.
+   */
+  publicationLockTimeoutMs?: number;
   publicationManager?: PublicationManager;
   sqlitePath?: string;
   /** How long to wait for another process to release `sqlitePath` at startup (default 60000 ms). */
@@ -94,17 +132,34 @@ export interface ElectricServerConfig {
   idleQueryTtlMs?: number;
   abandonedQueryTtlMs?: number;
   maxActiveQueries?: number;
+  /** Total live queries kept (default `ELECTRIC_LIVE_MAX_QUERIES`, else 4096; `0` = no limit). */
   maxPersistedQueries?: number;
+  /** Live queries kept per caller identity (default `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY`, else 512; `0` = no limit). */
   maxPersistedQueriesPerPrincipal?: number;
+  /** How long after a client's last request its live query is kept in use (default `ELECTRIC_LIVE_QUERY_GRACE_MS`, else 60000). */
+  queryInUseGraceMs?: number;
   maxQueryWorkBudget?: number;
+  /**
+   * How often to compare the tables that shapes and live queries were built on with the
+   * catalog, to notice a dropped table or a schema change Postgres has not announced on the
+   * replication stream (`ELECTRIC_SCHEMA_CHECK_INTERVAL_MS`, default 5000). The check also
+   * runs once at startup. 0 turns both off. Off by default with `pgStreamFactory`.
+   */
+  schemaCheckIntervalMs?: number;
   store?: ShapeLogStore;
   snapshotProvider?: SnapshotProvider;
   useSnapshotWorkerPool?: boolean;
   snapshotWorkerPoolSize?: number;
+  /** Rows per snapshot cursor fetch. Defaults to ELECTRIC_SNAPSHOT_BATCH_SIZE or 2000. */
   snapshotBatchSize?: number;
   onShapeError?: (handle: string, error: Error) => void;
   onQueryError?: (handle: string, error: Error) => void;
   secret?: string;
+  /**
+   * Built-in observability status dashboard at `/dashboard` (or custom `{ path }`).
+   * Defaults to enabled when `secret` is configured, and disabled otherwise unless explicitly `true`.
+   */
+  dashboard?: boolean | { path?: string };
   allowShapeDeletion?: boolean;
   sendCacheHeaders?: boolean;
   chunkBytesThreshold?: number;
@@ -121,6 +176,10 @@ export interface ElectricServerConfig {
   maxTotalSnapshotWalBufferBytes?: number;
   snapshotWalSpillThresholdBytes?: number;
   maxConcurrentSnapshots?: number;
+  /** How long a new shape or live query waits for a snapshot slot before a 503 (default 10 s). */
+  snapshotQueueWaitMs?: number;
+  /** Most new shapes and live queries waiting for a snapshot slot at once (default 16 per slot). */
+  maxQueuedSnapshots?: number;
   auth?: ElectricAuthConfig;
   authFile?: string;
   corsOrigin?: string | readonly string[];
@@ -149,7 +208,7 @@ export interface RunningElectricServer {
   readonly port: number;
   readonly url: string;
   readonly handler: (request: Request) => Promise<Response>;
-  readonly shapeManager: ShapeManager;
+  readonly shapeManager: LiveQueryShapeFacade;
   readonly liveQueryManager: LiveQueryManager;
   readonly publicationManager?: PublicationManager;
   readonly store: ShapeLogStore;
@@ -162,7 +221,6 @@ export interface RunningElectricServer {
   stop(): Promise<void>;
 }
 
-const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
 const NGHTTP2_NO_ERROR = http2.constants?.NGHTTP2_NO_ERROR ?? 0;
 
 class RequestTimeoutError extends Error {
@@ -195,6 +253,25 @@ export async function startElectricServer(
   const sqliteMmapMb = readEnvNumber("ELECTRIC_SQLITE_MMAP_MB");
   const envWorkerPoolSize = readEnvNumber("ELECTRIC_SNAPSHOT_WORKERS");
 
+  // Read before anything is opened, so a bad value fails the start without leaving a store open.
+  const liveQueryLimits = {
+    idleQueryTtlMs: config.idleQueryTtlMs ?? envInteger("ELECTRIC_LIVE_IDLE_MS"),
+    abandonedQueryTtlMs: config.abandonedQueryTtlMs ?? envInteger("ELECTRIC_LIVE_EXPIRE_MS"),
+    maxPersistedQueries:
+      config.maxPersistedQueries ?? envInteger("ELECTRIC_LIVE_MAX_QUERIES"),
+    maxPersistedQueriesPerPrincipal:
+      config.maxPersistedQueriesPerPrincipal ??
+      envInteger("ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY"),
+    queryInUseGraceMs:
+      config.queryInUseGraceMs ?? envInteger("ELECTRIC_LIVE_QUERY_GRACE_MS"),
+  };
+  const snapshotBatchSize = config.snapshotBatchSize ?? envInteger("ELECTRIC_SNAPSHOT_BATCH_SIZE");
+  // A portal Execute uses a signed 32-bit row count. Zero also prevents
+  // array-backed snapshot providers from advancing to the next batch.
+  if (snapshotBatchSize !== undefined &&
+      (!Number.isInteger(snapshotBatchSize) || snapshotBatchSize < 1 || snapshotBatchSize > 0x7fffffff)) {
+    throw new Error("snapshotBatchSize (ELECTRIC_SNAPSHOT_BATCH_SIZE) must be an integer from 1 to 2147483647");
+  }
   const resolvedAuth: NormalizedElectricAuth | undefined = config.auth
     ? normalizeElectricAuth(config.auth)
     : config.authFile
@@ -238,9 +315,6 @@ export async function startElectricServer(
     config.managePublications ?? Boolean(config.databaseUrl && !config.pgStreamFactory);
 
   const publicationName = config.publicationName ?? "electric_publication";
-  // The ShapeManager and LiveQueryManager are built after the PublicationManager they
-  // depend on, so the removal hook reaches them through these late-bound references.
-  let shapeManagerForRemovals: ShapeManager | undefined;
   let liveQueryManagerForRemovals: LiveQueryManager | undefined;
   const publicationManager =
     config.publicationManager ??
@@ -250,8 +324,8 @@ export async function startElectricServer(
           publicationName,
           pgStreamFactory: config.pgStreamFactory,
           updateDebounceTimeoutMs: config.publicationRefreshDebounceMs ?? 0,
+          lockTimeoutMs: config.publicationLockTimeoutMs,
           onRemoveShapesForRelations: (relations) => {
-            shapeManagerForRemovals?.invalidateShapesForRelations(relations);
             liveQueryManagerForRemovals?.invalidateQueriesForRelations(relations);
           },
         })
@@ -264,28 +338,16 @@ export async function startElectricServer(
     store.close?.();
   };
 
+  let publicationCreatedAtStartup = false;
   if (publicationManager) {
     try {
-      await publicationManager.ensurePublicationExists();
+      publicationCreatedAtStartup = (await publicationManager.ensurePublicationExists()).created;
     } catch (err) {
       await cleanupStartupResources();
       throw err;
     }
   }
 
-  const shapeManager = new ShapeManager({
-    store,
-    snapshotProvider,
-    publicationManager,
-    deferPublicationRestore: true,
-    chunkBytesThreshold,
-    snapshotBatchSize: config.snapshotBatchSize,
-    stackId: config.stackId,
-    autoCompactThreshold: config.autoCompactThreshold,
-    autoCompactKeepTail: config.autoCompactKeepTail,
-    onShapeError: config.onShapeError,
-  });
-  shapeManagerForRemovals = shapeManager;
 
   const liveQueryManager = new LiveQueryManager({
     store,
@@ -296,9 +358,7 @@ export async function startElectricServer(
     rehydrateMode:
       config.liveQueryRehydrateMode ??
       (config.databaseUrl ? "persisted" : "resnapshot"),
-    snapshotBatchSize: config.snapshotBatchSize,
-    idleQueryTtlMs: config.idleQueryTtlMs,
-    abandonedQueryTtlMs: config.abandonedQueryTtlMs,
+    snapshotBatchSize,
     maxActiveQueries: config.maxActiveQueries,
     autoCompactThreshold: config.autoCompactThreshold,
     autoCompactKeepTail: config.autoCompactKeepTail,
@@ -306,13 +366,15 @@ export async function startElectricServer(
     maxTotalSnapshotWalBufferBytes: config.maxTotalSnapshotWalBufferBytes,
     snapshotWalSpillThresholdBytes: config.snapshotWalSpillThresholdBytes,
     maxConcurrentSnapshots: config.maxConcurrentSnapshots,
-    maxPersistedQueries: config.maxPersistedQueries,
-    maxPersistedQueriesPerPrincipal: config.maxPersistedQueriesPerPrincipal,
+    snapshotQueueWaitMs: config.snapshotQueueWaitMs,
+    maxQueuedSnapshots: config.maxQueuedSnapshots,
+    ...liveQueryLimits,
     maxQueryWorkBudget: config.maxQueryWorkBudget,
     chunkBytesThreshold,
     onQueryError: config.onQueryError ?? config.onShapeError,
   });
   liveQueryManagerForRemovals = liveQueryManager;
+  const shapeManager = createLiveQueryShapeBackend(liveQueryManager);
 
   // Re-register rehydrated shapes & live queries before replication starts, so the
   // publication keeps all their tables in a single coordinated update (and persisted
@@ -329,12 +391,7 @@ export async function startElectricServer(
           typeof publicationManager.getPublicationTables === "function"
             ? await publicationManager.getPublicationTables()
             : undefined;
-        await Promise.all([
-          shapeManager.restorePublication(publishedTables),
-          liveQueryManager.restorePublication(publishedTables),
-        ]);
-      } else {
-        await shapeManager.restorePublication();
+        await liveQueryManager.restorePublication(publishedTables);
       }
       break;
     } catch (err) {
@@ -359,10 +416,97 @@ export async function startElectricServer(
     }
   }
 
+  // Before serving: a table dropped or changed while the server was down must not be
+  // served from what was stored before.
+  const schemaCheckIntervalMs =
+    config.schemaCheckIntervalMs ??
+    envNumber("ELECTRIC_SCHEMA_CHECK_INTERVAL_MS") ??
+    (config.pgStreamFactory ? 0 : 5_000);
+  // Someone may drop or alter the publication while the server runs, and Postgres does
+  // not say so on the replication stream: each check verifies it and puts it right.
+  const createSlotIfMissing = config.createSlotIfMissing ?? true;
+  const replicationControl: ReplicationControl = newReplicationControl();
+  if (publicationCreatedAtStartup && store.getLastAppliedLsn() > 0n && createSlotIfMissing) {
+    // An earlier run replicated through a publication that is gone now: whatever was
+    // written while it was missing is lost (Postgres 18 skips it) or can never be decoded
+    // (17 and older), so stored shapes cannot be trusted.
+    replicationControl.forceReset = `publication "${publicationName}" did not exist at startup, after an earlier run replicated through it`;
+  }
+  let lastPublicationReport = "";
+  const handlePublicationRepair = (repair: PublicationRepair): void => {
+    if (repair.problems.length === 0) {
+      lastPublicationReport = "";
+      return;
+    }
+    // A problem that cannot be repaired is found again on every check: log it once.
+    const report = JSON.stringify([repair.problems, repair.unrepaired]);
+    if (report !== lastPublicationReport || repair.unrepaired.length === 0) {
+      console.error(
+        JSON.stringify({
+          level: repair.unrepaired.length > 0 ? "error" : "warn",
+          msg:
+            repair.unrepaired.length > 0
+              ? "the publication was changed under the server and could not be fully repaired; dropping what was built on the tables concerned"
+              : "the publication was changed under the server; repaired it and dropping what was built on the tables concerned",
+          publication: publicationName,
+          problems: repair.problems,
+          ...(repair.unrepaired.length > 0 ? { unrepaired: repair.unrepaired } : {}),
+        })
+      );
+    }
+    lastPublicationReport = report;
+    if (repair.recreated && createSlotIfMissing) {
+      // Postgres 17 and older cannot decode a change written while the publication was
+      // missing (18 skips it): only a fresh slot, and every client starting over, helps.
+      requestReplicationReset(
+        replicationControl,
+        `publication "${publicationName}" was dropped or renamed and has been created again`
+      );
+    } else if (repair.stale.length > 0) {
+      liveQueryManager.invalidateQueriesForRelations(repair.stale);
+    }
+  };
+  const verifyPublication = publicationManager
+    ? async (read?: Parameters<PublicationManager["verifyPublication"]>[0]) => {
+        const repair = await publicationManager.verifyPublication(read);
+        handlePublicationRepair(repair);
+        return repair;
+      }
+    : undefined;
+
+  const schemaWatcher =
+    config.databaseUrl && schemaCheckIntervalMs > 0
+      ? await startSchemaWatcher({
+          databaseUrl: config.databaseUrl,
+          pgStreamFactory: config.pgStreamFactory,
+          intervalMs: schemaCheckIntervalMs,
+          liveQueries: liveQueryManager,
+          checkPublication: verifyPublication
+            ? async (read) => {
+                await verifyPublication(read);
+              }
+            : undefined,
+        })
+      : undefined;
+
   let replicationConnected = !config.databaseUrl;
   let initialSlotReady = !config.databaseUrl;
+  // `/v1/health` answers 503 while the store cannot write (volume full, I/O error, #130):
+  // for 10 s after a write failed, in replication or in a request. Replication retries at
+  // most 5 s apart while it fails, which keeps it 503 for as long; a stored transaction
+  // ends it at once. With no traffic it lapses, so a load balancer that took the server
+  // out of rotation lets clients try again.
+  let storageFailedAt = -Infinity;
+  const STORAGE_FAILURE_HEALTH_MS = 10_000;
+  const isStorageFailing = (): boolean =>
+    performance.now() - storageFailedAt < STORAGE_FAILURE_HEALTH_MS;
   let healthDraining = false;
   const abortController = new AbortController();
+  abortController.signal.addEventListener(
+    "abort",
+    () => void schemaWatcher?.stop().catch(() => {}),
+    { once: true }
+  );
   let replicationLoopPromise: Promise<void> | null = null;
   let initialConnectPromise: Promise<void> | null = null;
 
@@ -383,11 +527,17 @@ export async function startElectricServer(
       pgStreamFactory: config.pgStreamFactory,
       slotName: config.slotName ?? "electric_ts_slot",
       publicationName,
-      createSlotIfMissing: config.createSlotIfMissing ?? true,
+      createSlotIfMissing,
       store,
-      shapeManager,
       liveQueryManager,
       signal: abortController.signal,
+      control: replicationControl,
+      onPublicationMissing: verifyPublication
+        ? async () => {
+            const repair = await verifyPublication();
+            return !repair.missing || repair.recreated;
+          }
+        : undefined,
       onConnected: () => {
         replicationConnected = true;
         initialSlotReady = true;
@@ -395,6 +545,9 @@ export async function startElectricServer(
       },
       onDisconnected: () => {
         replicationConnected = false;
+      },
+      onStorageState: (failing) => {
+        storageFailedAt = failing ? performance.now() : -Infinity;
       },
     });
   }
@@ -416,7 +569,7 @@ export async function startElectricServer(
         }
       : resolvedAuth;
 
-  const handlerOptions: ElectricHttpHandlerOptions = {
+  const coreHandler = createElectricCoreHandler({
     shapeManager,
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
@@ -428,18 +581,23 @@ export async function startElectricServer(
     sendCacheHeaders: config.sendCacheHeaders,
     secret: config.secret,
     isHealthy: () => replicationConnected,
+    isStorageFailing,
+    onStorageWriteError: () => {
+      storageFailedAt = performance.now();
+    },
     isDraining: () => healthDraining,
     isReady: () => initialSlotReady,
     auth: effectiveShapeAuth,
     corsOrigin: config.corsOrigin,
     authorizeRequest: config.authorizeRequest,
-  };
+  });
+  const shapeHandler = webHandlerFromCore(coreHandler);
 
-  const shapeHandler = createElectricHttpHandler(handlerOptions);
-  const coreHandler = createElectricCoreHandler(handlerOptions);
-
-  const liveQueryHandler = createLiveQueryHttpHandler({
+  const queryCore = createLiveQueryCoreHandler({
     liveQueryManager,
+    onStorageWriteError: () => {
+      storageFailedAt = performance.now();
+    },
     defaultPageSize: config.defaultPageSize,
     livePollTimeoutMs: config.livePollTimeoutMs,
     sseHeartbeatIntervalMs: config.sseHeartbeatIntervalMs,
@@ -460,11 +618,38 @@ export async function startElectricServer(
       config.authorizeDeleteQuery ?? resolvedAuth?.onDeleteQuery,
   });
 
+  const liveQueryHandler = webHandlerFromCore(queryCore);
   let inFlightHandlerCalls = 0;
   let onHandlerCallDone: (() => void) | null = null;
+  let getOpenConnections: (() => number) | undefined;
+  const dashboardEnabled =
+    config.dashboard !== undefined
+      ? Boolean(config.dashboard)
+      : Boolean(config.secret);
+  const dashboard: ElectricDashboard | null = dashboardEnabled
+    ? createDashboard({
+        liveQueryManager,
+        store,
+        secret: config.secret,
+        basePath:
+          typeof config.dashboard === "object" ? config.dashboard.path : undefined,
+        sqlitePath: config.store ? config.sqlitePath : (config.sqlitePath ?? ":memory:"),
+        databaseUrl: config.databaseUrl,
+        pgStreamFactory: config.pgStreamFactory,
+        slotName: config.slotName ?? "electric_ts_slot",
+        publicationName,
+        isReplicationConnected: () => replicationConnected,
+        getOpenConnections: () => (getOpenConnections ? getOpenConnections() : 0),
+      })
+    : null;
+
   const handler = async (request: Request): Promise<Response> => {
     inFlightHandlerCalls++;
     try {
+      if (dashboard) {
+        const dashResponse = await dashboard.handle(request);
+        if (dashResponse) return dashResponse;
+      }
       const pathname = new URL(request.url).pathname;
       if (pathname === "/v1/query") {
         return await liveQueryHandler(request);
@@ -513,7 +698,6 @@ export async function startElectricServer(
           if (preDrainDelayMs > 0) {
             await new Promise((r) => setTimeout(r, preDrainDelayMs));
           }
-          shapeManager.drainLiveRequests();
           liveQueryManager.drainLiveRequests();
           const deadline = Date.now() + drainTimeoutMs;
           while (inFlightHandlerCalls > 0 && Date.now() < deadline) {
@@ -531,6 +715,7 @@ export async function startElectricServer(
           }
           await publicationManager?.close().catch(() => {});
           await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+          dashboard?.close();
           liveQueryManager.close();
           store.close?.();
         })();
@@ -539,6 +724,7 @@ export async function startElectricServer(
     };
   }
 
+  const initialPages = new InitialPageQueue();
   const gzipAsync = promisify(zlib.gzip);
   const utf8BodyDecoder = new TextDecoder();
   const allowedCorsOrigins = parseCorsOrigins(config.corsOrigin);
@@ -559,6 +745,7 @@ export async function startElectricServer(
 
   const activeSockets = new Set<net.Socket>();
   const activeH2Sessions = new Set<http2.ServerHttp2Session>();
+  getOpenConnections = () => activeSockets.size + activeH2Sessions.size;
   const inFlight = new Set<InFlightEntry>();
   let servedAnyRequest = false;
   let draining = false;
@@ -618,6 +805,7 @@ export async function startElectricServer(
     res.once("close", markDone);
     res.once("finish", markDone);
 
+    let hasSnapshotSlot = false;
     let cleanupAbortListeners: (() => void) | null = null;
     try {
       const method = req.method ?? "GET";
@@ -659,11 +847,15 @@ export async function startElectricServer(
       }
       if (!resolvedAuth?.onRequest && isHealthProbe) {
         const isDrainingHealth = draining || healthDraining;
+        const storageFailing = isStorageFailing();
+        const healthy = replicationConnected && !storageFailing && !isDrainingHealth;
         const body = isDrainingHealth
           ? '{"status":"draining"}'
-          : replicationConnected
-            ? '{"status":"active"}'
-            : '{"status":"starting"}';
+          : storageFailing
+            ? '{"status":"storage_unavailable"}'
+            : replicationConnected
+              ? '{"status":"active"}'
+              : '{"status":"starting"}';
         const headers: Record<string, string> = {
           ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
@@ -672,11 +864,12 @@ export async function startElectricServer(
         if (isDrainingHealth && !isH2) {
           headers["connection"] = "close";
         }
-        res.writeHead(
-          replicationConnected && !isDrainingHealth ? 200 : 503,
-          headers
-        );
+        res.writeHead(healthy ? 200 : 503, headers);
         res.end(body);
+        return;
+      }
+
+      if (dashboard && (await dashboard.handleNode(req, rawRes))) {
         return;
       }
 
@@ -693,7 +886,7 @@ export async function startElectricServer(
           (authorityHeader !== undefined &&
             authorityHeader.toLowerCase() !== hostHeader.toLowerCase()));
 
-      const parsedUrl = hostMismatchOrInvalid
+      let parsedUrl = hostMismatchOrInvalid
         ? null
         : parseRequestTarget(rawUrl, effectiveHost, defaultOrigin, scheme);
 
@@ -703,6 +896,22 @@ export async function startElectricServer(
           ...corsHeadersFor(req),
           "content-type": "application/json; charset=utf-8",
           "content-length": String(body.length),
+        });
+        res.end(body);
+        return;
+      }
+
+      // The Fetch `Request` constructor throws on these methods, and both `/v1/query` and the
+      // shape auth hooks build one, so answer here before any of that runs. No endpoint
+      // supports them; refusing one reveals nothing, so it does not wait for authentication.
+      if (FETCH_FORBIDDEN_METHODS.has(method.toUpperCase())) {
+        const body = JSON.stringify({ message: `Method ${method} not allowed` });
+        res.writeHead(405, {
+          ...corsHeadersFor(req),
+          allow: "GET, POST, DELETE, OPTIONS",
+          "cache-control": "no-store",
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(Buffer.byteLength(body)),
         });
         res.end(body);
         return;
@@ -784,7 +993,7 @@ export async function startElectricServer(
         if (authorityHeader && !headersInit.has("host")) {
           headersInit.set("host", authorityHeader);
         }
-        return new Request(parsedUrl.href, {
+        return new Request(parsedUrl!.href, {
           method,
           headers: headersInit,
           body:
@@ -795,25 +1004,10 @@ export async function startElectricServer(
         });
       };
 
-      if (parsedUrl.pathname === "/v1/query") {
-        if (method !== "GET" && method !== "HEAD" && method !== "DELETE") {
-          await readBodyBuffer();
-        }
-        const liveRes = await liveQueryHandler(buildWebRequest());
-        await sendCustomWebResponse(
-          req,
-          res,
-          isH2,
-          liveRes,
-          getSignal,
-          gzipAsync
-        );
-        return;
-      }
-
+      const isQuery = parsedUrl.pathname === "/v1/query";
       // Pre-read POST body before invoking auth / `authorizeRequest` hooks so `toWebRequest()` stays synchronous
       if (
-        (config.authorizeRequest || effectiveShapeAuth) &&
+        (isQuery || config.authorizeRequest || effectiveShapeAuth) &&
         method !== "GET" &&
         method !== "HEAD" &&
         method !== "DELETE"
@@ -821,7 +1015,8 @@ export async function startElectricServer(
         await readBodyBuffer();
       }
 
-      const plan = await coreHandler({
+      const handle = isQuery ? queryCore : coreHandler;
+      let plan: ElectricResponsePlan | null = await handle({
         method,
         url: parsedUrl,
         getHeader(lowerName) {
@@ -885,6 +1080,10 @@ export async function startElectricServer(
         case "raw-json-array": {
           const { rawItems, trailingJson } = plan.body;
           if (!rawJsonArrayExceedsChars(rawItems, trailingJson)) {
+            if (parsedUrl.searchParams.get("offset") === "-1") {
+              hasSnapshotSlot = await initialPages.acquire(getSignal());
+              if (!hasSnapshotSlot || isResponseDestroyed(res)) return;
+            }
             const text =
               rawItems.length === 0
                 ? trailingJson
@@ -918,10 +1117,17 @@ export async function startElectricServer(
           return;
         }
         case "sse": {
-          const sig = getSignal();
+          // Hooks are done. Release request parsing state and response headers before
+          // suspending this handler for the lifetime of the event stream.
+          lazyWebReq = null;
+          parsedUrl = null;
+          cachedBodyBuf = null;
           res.writeHead(plan.status, plan.headers);
           flushHeadersCompat(res);
-          await pumpSseStream(res, plan.body.stream, sig);
+          const { send, signal } = plan.body;
+          plan = null;
+          await send((frame) => writeBackpressured(res, frame), signal);
+          if (!res.writableEnded && !isResponseDestroyed(res)) res.end();
           return;
         }
       }
@@ -1001,6 +1207,7 @@ export async function startElectricServer(
         );
       }
     } finally {
+      if (hasSnapshotSlot) initialPages.release();
       if (cleanupAbortListeners) {
         (cleanupAbortListeners as () => void)();
       }
@@ -1146,7 +1353,6 @@ export async function startElectricServer(
         }
 
         // 2. Answer pending long-polls and end SSE streams at each client's current offset.
-        shapeManager.drainLiveRequests();
         liveQueryManager.drainLiveRequests();
 
         // 3. Wait for in-flight responses and handler calls to finish.
@@ -1185,6 +1391,14 @@ export async function startElectricServer(
 
         // 4. Stop accepting new TCP connections, let any newly accepted socket deliver its
         //    request and receive 503, then close idle sockets & HTTP/2 sessions cleanly.
+        //
+        //    Both closes run right after an event-loop poll phase (`afterPendingIo`). Run
+        //    straight from a timer they would miss whatever arrived since the last poll: a
+        //    connection still in the kernel accept queue, or the next request on a pooled
+        //    keep-alive socket that has reached the kernel but not this process. Closing then
+        //    makes the kernel answer with a TCP RST, so the client gets ECONNRESET instead of
+        //    `503 Retry-After: 1` + `Connection: close` (or a clean ECONNREFUSED).
+        await afterPendingIo();
         const closed = listenerServer.listening
           ? new Promise<void>((resolve) => listenerServer.close(() => resolve()))
           : Promise.resolve();
@@ -1194,6 +1408,7 @@ export async function startElectricServer(
             Math.min(drainDeadline, Date.now() + 50)
           );
         }
+        await afterPendingIo();
         closeIdleSockets?.();
         for (const session of activeH2Sessions) {
           if (!session.closed && !session.destroyed) {
@@ -1226,12 +1441,26 @@ export async function startElectricServer(
         // 6. Release Postgres connections, then checkpoint and close SQLite.
         await publicationManager?.close().catch(() => {});
         await Promise.resolve(snapshotProvider.close?.()).catch(() => {});
+        dashboard?.close();
         liveQueryManager.close();
         store.close?.();
       })();
       return stopPromise;
     },
   };
+}
+
+/**
+ * Resolves only after the event loop has polled for I/O, so pending connections have been
+ * accepted and pending socket data read. A promise continuation that runs from a timer
+ * callback has not seen I/O that arrived since the previous poll. Bun can run chained
+ * immediates without polling under load, so cross a timer tick there before closing.
+ */
+async function afterPendingIo(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) =>
+    "Bun" in globalThis ? setTimeout(resolve, 1) : setImmediate(resolve)
+  );
 }
 
 type HttpNodeRequest = http.IncomingMessage | http2.Http2ServerRequest;
@@ -1747,6 +1976,9 @@ function createCleartextHttp1And2Server(opts: {
  */
 const HOST_HEADER_FORBIDDEN = /[\x00-\x20\x7f/\\?#@]/;
 
+/** Methods the Fetch `Request` constructor refuses ("forbidden methods" in the Fetch spec). */
+const FETCH_FORBIDDEN_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
+
 /**
  * Builds the request URL from the request target and the `Host` / `:authority` header,
  * or returns `null` when either is malformed (answered with 400).
@@ -1773,21 +2005,6 @@ function parseRequestTarget(
   } catch {
     return null;
   }
-}
-
-function mergeVaryValue(
-  existing: string | number | string[] | undefined,
-  token: string
-): string {
-  if (existing === undefined || existing === "") return token;
-  const prevStr = Array.isArray(existing)
-    ? existing.join(", ")
-    : String(existing);
-  const lowerToken = token.toLowerCase();
-  const hasToken = prevStr
-    .split(",")
-    .some((p) => p.trim().toLowerCase() === lowerToken);
-  return hasToken ? prevStr : `${prevStr}, ${token}`;
 }
 
 async function pumpSseStream(
@@ -1867,7 +2084,7 @@ async function sendCustomWebResponse(
   if (webRes.status === 200 && contentType.includes("application/json")) {
     res.setHeader(
       "vary",
-      mergeVaryValue(webRes.headers.get("vary") ?? undefined, "Accept-Encoding")
+      mergeHeaderToken(webRes.headers.get("vary"), "Accept-Encoding")
     );
     const acceptEnc = headerToSingleString(req.headers["accept-encoding"]) ?? "";
     if (rawBuf.byteLength >= 1024 && acceptsGzipEncoding(acceptEnc)) {
@@ -1883,13 +2100,45 @@ async function sendCustomWebResponse(
   res.end(rawBuf);
 }
 
-function addVaryAcceptEncoding(headers: Record<string, string>): void {
-  const existing = headers["vary"];
-  if (!existing) {
-    headers["vary"] = "Accept-Encoding";
-  } else if (!/\baccept-encoding\b/i.test(existing)) {
-    headers["vary"] = `${existing}, Accept-Encoding`;
+// A pending gzip owns native buffers even while waiting for a worker. Bound
+// the initial pages being encoded per server and drop disconnected waiters.
+class InitialPageQueue {
+  private available = 32;
+  private readonly waiting = new Set<() => void>();
+
+  async acquire(signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false;
+    if (this.available > 0) {
+      this.available--;
+      return true;
+    }
+    return new Promise<boolean>((resolve) => {
+      const admit = () => {
+        signal.removeEventListener("abort", cancel);
+        resolve(true);
+      };
+      const cancel = () => {
+        this.waiting.delete(admit);
+        resolve(false);
+      };
+      this.waiting.add(admit);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
   }
+
+  release(): void {
+    const next = this.waiting.values().next().value;
+    if (next) {
+      this.waiting.delete(next);
+      next();
+    } else {
+      this.available++;
+    }
+  }
+}
+
+function addVaryAcceptEncoding(headers: Record<string, string>): void {
+  headers["vary"] = mergeHeaderToken(headers["vary"], "Accept-Encoding");
 }
 
 async function sendBufferedText(
@@ -2059,13 +2308,26 @@ async function runReplicationWithReconnect(opts: {
   publicationName: string;
   createSlotIfMissing: boolean;
   store: ShapeLogStore;
-  shapeManager: ShapeManager;
   liveQueryManager: LiveQueryManager;
   signal: AbortSignal;
   onConnected: () => void;
   onDisconnected: () => void;
+  control?: ReplicationControl;
+  /**
+   * Called when Postgres says our publication does not exist. Recreates it if it can, and
+   * resolves to whether it exists now.
+   */
+  onPublicationMissing?: () => Promise<boolean>;
+  /** Called with true each time a transaction could not be stored, false once one is again. */
+  onStorageState?: (failing: boolean) => void;
 }): Promise<void> {
-  let backoffMs = 200;
+  const control: ReplicationControl = opts.control ?? newReplicationControl();
+  let backoffMs = MIN_REPLICATION_BACKOFF_MS;
+  let connectedAt = 0;
+  // Set when the stream showed that the database has another history than the store;
+  // the next connect drops everything and starts from a fresh slot.
+  let divergedReason: string | null = null;
+  let storageFailing = false;
 
   while (!opts.signal.aborted) {
     const client = PostgresWireClient.fromUrl(
@@ -2073,107 +2335,302 @@ async function runReplicationWithReconnect(opts: {
       true,
       opts.pgStreamFactory
     );
+    control.client = client;
+    control.woken = false;
     try {
       await client.connect();
-      await ensureSlotCanResume(client, opts);
-      const resumeLsn = opts.store.getLastAppliedLsn();
+      // A reset pending now is carried out by this attempt: if the attempt fails, the retry
+      // waits like any other (slot still busy, Postgres down). Read only once connected: a
+      // reset asked for while the connection was being made could not interrupt it (there
+      // was no socket to close yet), and this attempt must not resume the old slot.
+      const forceReset = control.forceReset;
+      const requests = control.requests;
+      const plan = await ensureSlotCanResume(client, opts, divergedReason, forceReset);
+      const verifier = plan.verifier;
+      // Relation messages of a replayed commit describe the table as it was then.
+      const relationGuard = verifier && !verifier.isVerified
+        ? new ReplayRelationGuard(() => !verifier.isVerified)
+        : null;
+      const applySchemaChange = (evt: SchemaChangeEvent) => {
+        opts.liveQueryManager.handleSchemaChange(evt);
+      };
       await client.startLogicalReplication({
         slotName: opts.slotName,
         publicationName: opts.publicationName,
-        startLsn: resumeLsn,
+        startLsn: plan.startLsn,
         createSlotIfMissing: opts.createSlotIfMissing,
         signal: opts.signal,
-        seedRelations: [
-          ...opts.shapeManager.getKnownRelations(),
-          ...opts.liveQueryManager.getKnownRelations(),
-        ],
+        seedRelations: opts.liveQueryManager.getKnownRelations(),
         onAssemblerReady: (assembler) => {
-          opts.shapeManager.attachAssembler(assembler);
+          // The slot is ours now (START_REPLICATION succeeded), so the stored shapes
+          // and the publication can be changed without starving another instance.
+          if (plan.reset) {
+            plan.reset();
+            divergedReason = null;
+            if (forceReset !== null && control.requests === requests) {
+              control.forceReset = null;
+            }
+          }
           opts.liveQueryManager.attachAssembler(assembler);
           // Mark `/v1/health` active and `initialSlotReady` ONLY after `START_REPLICATION`
           // receives `CopyBothResponse ('W')`, never before a `55006 slot is active` rejection!
-          backoffMs = 200;
+          // The backoff is not reset here: a stream that fails right after it starts (a
+          // change Postgres cannot decode, or storage full) would otherwise be retried 5 times a second.
+          if (!storageFailing) connectedAt = Date.now();
           opts.onConnected();
         },
         onRelation: async (rel) => {
-          await opts.shapeManager.handleObservedRelation(rel);
-          opts.liveQueryManager.handleObservedRelation(rel);
+          if (relationGuard) {
+            const { observe, schemaChange } = relationGuard.onRelation(rel);
+            if (schemaChange) applySchemaChange(schemaChange);
+            if (!observe) return;
+          }
+          await opts.liveQueryManager.handleObservedRelation(rel);
         },
         onTransaction: async (tx) => {
-          await opts.shapeManager.applyTransaction(tx);
-          await opts.liveQueryManager.applyTransaction(tx);
+          if (verifier && verifier.onCommit(tx) === "skip") return;
+          opts.liveQueryManager.applyTransaction(tx);
+          if (storageFailing) {
+            storageFailing = false;
+            backoffMs = 200;
+            opts.onStorageState?.(false);
+            console.error(
+              JSON.stringify({ level: "info", msg: "storage writable again, replication resumed" })
+            );
+          }
         },
+        onStreamPosition: verifier
+          ? (walEnd) => verifier.onStreamPosition(walEnd)
+          : undefined,
         onSchemaChange: (evt) => {
-          opts.shapeManager.handleSchemaChange(evt);
-          opts.liveQueryManager.handleSchemaChange(evt);
+          const report = relationGuard ? relationGuard.onSchemaChange(evt) : evt;
+          if (report) applySchemaChange(report);
+        },
+        // While the synced tables are idle, store the position the stream has caught
+        // up to, so it can be confirmed and Postgres can remove the WAL behind it.
+        // Never advance past the stored position while replay verification is still pending.
+        onIdlePosition: (lsn) => {
+          if (verifier && !verifier.isVerified) return;
+          opts.store.setLastAppliedLsn(lsn);
         },
       });
     } catch (err) {
       opts.onDisconnected();
       if (opts.signal.aborted) break;
+      if (err instanceof HistoryDivergedError) {
+        // Nothing of the other history was applied. Reconnect at once and start over.
+        divergedReason = err.message;
+        console.error(
+          JSON.stringify({
+            level: "warn",
+            msg: "replication stream is not the history the server applied; resetting",
+            error: err.message,
+          })
+        );
+        continue;
+      }
+      const message = err instanceof Error ? err.message : String(err);
       // During a rolling deploy the previous instance may still hold the replication
       // slot ("replication slot ... is active", SQLSTATE 55006). It releases the slot
       // as soon as it stops, so retry at a short fixed interval to take over quickly.
-      const slotBusy =
-        err instanceof Error &&
-        (err.message.includes("55006") || /slot .* is active/i.test(err.message));
-      const retryInMs = slotBusy ? 250 : backoffMs;
+      const slotBusy = message.includes("55006") || /slot .* is active/i.test(message);
+      const storageFailure = isStorageWriteError(err);
+      if (storageFailure) {
+        storageFailing = true;
+        opts.onStorageState?.(true);
+      }
+      // Postgres could not decode a change because our publication did not exist when it
+      // was written. That change stays in the slot and fails every attempt (even after a
+      // restart, even once the publication is back), so start over from a fresh slot.
+      if (
+        control.forceReset === null &&
+        opts.onPublicationMissing &&
+        isPublicationMissingError(message, opts.publicationName)
+      ) {
+        const exists = await opts.onPublicationMissing().catch(() => false);
+        if (exists && opts.createSlotIfMissing && control.forceReset === null) {
+          control.forceReset = `Postgres cannot decode changes written while publication "${opts.publicationName}" did not exist`;
+          control.woken = true;
+          control.requests++;
+        }
+      }
+      const resetRequested = control.forceReset !== null;
+      // Retry at once only to carry out a reset asked for during this attempt.
+      const resetNow = control.woken && resetRequested;
+      // Only a stream that stayed up for a while earns a fast first retry.
+      if (!storageFailure && connectedAt > 0 && Date.now() - connectedAt >= STABLE_REPLICATION_MS) {
+        backoffMs = MIN_REPLICATION_BACKOFF_MS;
+      }
+      connectedAt = 0;
+      const retryInMs = resetNow ? 0 : slotBusy ? 250 : backoffMs;
       console.error(
         JSON.stringify({
           level: "warn",
-          msg: "replication stream failed, reconnecting",
-          error: err instanceof Error ? err.message : String(err),
+          msg: resetNow
+            ? "replication stream restarting from a fresh slot"
+            : storageFailure
+              ? "replication stream failed: could not store a transaction, reconnecting"
+              : "replication stream failed, reconnecting",
+          error: message,
+          ...(resetRequested ? { reason: control.forceReset } : {}),
           retryInMs,
         })
       );
-      await sleepWithAbort(retryInMs, opts.signal);
-      if (!slotBusy) backoffMs = Math.min(backoffMs * 2, 10_000);
+      await sleepOrWake(retryInMs, opts.signal, control);
+      // Storage failures cap lower so the server notices room again within a few seconds.
+      if (!slotBusy && !resetNow) {
+        backoffMs = Math.min(
+          backoffMs * 2,
+          storageFailure ? 5_000 : MAX_REPLICATION_BACKOFF_MS
+        );
+      }
     } finally {
+      if (control.client === client) control.client = null;
       await client.close().catch(() => {});
     }
   }
 }
 
+function envNumber(name: string): number | undefined {
+  return readEnvNumber(name);
+}
+
+function envInteger(name: string): number | undefined {
+  const n = envNumber(name);
+  if (n !== undefined && !Number.isSafeInteger(n)) {
+    throw new Error(`${name} must be a whole number, got "${process.env[name]}"`);
+  }
+  return n;
+}
+
+/** Where to start streaming, and what to do once the slot is ours. */
+interface ResumePlan {
+  startLsn: bigint;
+  verifier: ReplayVerifier | null;
+  /**
+   * Drops every shape and live query and moves the saved position to `startLsn`.
+   * Run only once START_REPLICATION has succeeded, i.e. while this instance holds the
+   * slot: dropping shapes changes the publication, and while another instance of the
+   * same deployment streams from the slot, that publication is the one it reads (#147).
+   */
+  reset: (() => void) | null;
+}
+
 /**
- * Makes sure the slot still holds every change after the store's last applied LSN.
- * If it doesn't (lost, dropped or recreated slot), every shape is dropped so clients
- * refetch, and replication continues from a fresh slot instead of going silently
- * stale or retrying a dead slot forever.
+ * Makes sure the database still has the history the store was built from and the slot
+ * still holds every change after the store's last applied LSN. If not (restored or
+ * replaced database, lost, dropped or recreated slot), every shape and live query is
+ * dropped so clients refetch, and replication continues from a fresh slot instead of
+ * going silently stale or retrying a dead slot forever. Returns where to start
+ * streaming, a verifier when the stream must first resend the last applied commit
+ * (see `database-history.ts`), and the reset to run once the slot is held.
+ *
+ * Nothing here changes the publication or the stored shapes: an instance that does
+ * not hold the slot must leave both alone. Recreating a slot that another instance is
+ * streaming from fails ("replication slot ... is active"), so a waiting instance only
+ * retries. Exported for tests.
  */
-async function ensureSlotCanResume(
+export async function ensureSlotCanResume(
   client: PostgresWireClient,
   opts: {
     slotName: string;
     createSlotIfMissing: boolean;
     store: ShapeLogStore;
-    shapeManager: ShapeManager;
     liveQueryManager: LiveQueryManager;
-  }
-): Promise<void> {
+  },
+  divergedReason: string | null,
+  forceReason: string | null = null
+): Promise<ResumePlan> {
   const storedLsn = opts.store.getLastAppliedLsn();
+  const identity = await identifySystem(client);
+  const rememberIdentity = () => {
+    if (identity) {
+      opts.store.setDatabaseIdentity?.({
+        systemId: identity.systemId,
+        timeline: identity.timeline,
+      });
+    }
+  };
+  const resetAt = (
+    startLsn: bigint,
+    log: (dropped: number) => void
+  ): ResumePlan => ({
+    startLsn,
+    verifier: null,
+    reset: () => {
+      const dropped = opts.liveQueryManager.resetAllQueries(startLsn);
+      // The new start can be below the old position (a slot recreated after the
+      // database was restored), so the position is set, not only moved forward.
+      rewindStoredLsn(opts.store, startLsn);
+      rememberIdentity();
+      log(dropped);
+    },
+  });
+  if (forceReason !== null) {
+    if (!opts.createSlotIfMissing) {
+      throw new Error(
+        `${forceReason}: replication slot "${opts.slotName}" must be created again, and slot creation is disabled`
+      );
+    }
+    return resetAt(await recreateReplicationSlot(client, opts.slotName), (dropped) =>
+      logSlotReset(forceReason, dropped)
+    );
+  }
+  // Fix the new stream position first, then reset (once the slot is held). Snapshots
+  // that start after the reset are taken after the new slot exists; ones already in
+  // flight are retaken.
+  const resetFromFreshSlot = async (reason: string): Promise<ResumePlan> =>
+    resetAt(await recreateReplicationSlot(client, opts.slotName), (dropped) =>
+      logHistoryReset(reason, dropped)
+    );
+
+  if (divergedReason !== null) {
+    return resetFromFreshSlot(divergedReason);
+  }
+  if (identity) {
+    const history = await checkDatabaseHistory({
+      current: identity,
+      stored: opts.store.getDatabaseIdentity?.() ?? null,
+      storedLsn,
+      readSwitchPoint: (fromTimeline) =>
+        readTimelineSwitchPoint(client, identity.timeline, fromTimeline),
+    });
+    if (history.kind === "changed") {
+      return resetFromFreshSlot(history.reason);
+    }
+  }
+
   const check = await checkReplicationSlot(client, opts.slotName, storedLsn);
   const hasShapes = opts.store.listHandles().length > 0;
 
   if (check.kind === "ok") {
-    if (storedLsn > 0n) return;
+    if (storedLsn > 0n) {
+      rememberIdentity();
+      return {
+        ...planReplayCheck({
+          storedLsn,
+          lastCommit: opts.store.getLastAppliedCommit?.() ?? null,
+          slotConfirmedLsn: check.confirmedFlushLsn,
+        }),
+        reset: null,
+      };
+    }
     // Nothing applied yet, so record where the slot starts. Later checks compare
     // against it and can spot a slot that was recreated while we were down.
     const baseline = check.confirmedFlushLsn ?? 0n;
     if (!hasShapes) {
       if (baseline > 0n) opts.store.setLastAppliedLsn(baseline);
-      return;
+      rememberIdentity();
+      return { startLsn: opts.store.getLastAppliedLsn(), verifier: null, reset: null };
     }
     // Shapes were stored before any position was recorded (snapshots only, or a
     // store from an older version). Continuity can't be proven, so start over.
-    const dropped =
-      opts.shapeManager.resetAllShapes(baseline) +
-      opts.liveQueryManager.resetAllQueries(baseline);
-    opts.store.setLastAppliedLsn(baseline);
-    logSlotReset(
-      `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
-      dropped
+    return resetAt(baseline, (dropped) =>
+      logSlotReset(
+        `replication slot "${opts.slotName}" exists but the store has no recorded position to resume from`,
+        dropped
+      )
     );
-    return;
   }
 
   if (check.kind === "missing" && !opts.createSlotIfMissing) {
@@ -2182,23 +2639,49 @@ async function ensureSlotCanResume(
   // A missing slot with no stored shapes is a normal first start. Create the slot
   // here so its starting point is recorded before any snapshot is persisted.
   if (check.kind === "missing" && !hasShapes && storedLsn === 0n) {
-    opts.store.setLastAppliedLsn(
-      await recreateReplicationSlot(client, opts.slotName)
-    );
-    return;
+    const start = await recreateReplicationSlot(client, opts.slotName);
+    opts.store.setLastAppliedLsn(start);
+    rememberIdentity();
+    return { startLsn: start, verifier: null, reset: null };
   }
 
-  // Fix the new stream position first, then reset. Snapshots that start after the
-  // reset are taken after the new slot exists; ones already in flight are retaken.
+  // Nothing stored to drop: the slot only moved on while this instance was away (for
+  // example another instance of the same deployment used it). Still reset once the
+  // slot is held: a first snapshot can be in flight with no stored handle yet, and it
+  // must be retaken because the WAL it needs was skipped. Log only when the reset
+  // dropped something, so a plain handover does not look like data loss.
+  if (check.kind === "gap" && !hasShapes) {
+    return resetAt(check.confirmedFlushLsn, (dropped) => {
+      if (dropped > 0) logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
+    });
+  }
+
   const consistentPoint =
     check.kind === "gap"
       ? check.confirmedFlushLsn
       : await recreateReplicationSlot(client, opts.slotName);
-  const dropped =
-    opts.shapeManager.resetAllShapes(consistentPoint) +
-    opts.liveQueryManager.resetAllQueries(consistentPoint);
-  opts.store.setLastAppliedLsn(consistentPoint);
-  logSlotReset(describeSlotCheck(check, opts.slotName), dropped);
+  return resetAt(consistentPoint, (dropped) =>
+    logSlotReset(describeSlotCheck(check, opts.slotName), dropped)
+  );
+}
+
+function rewindStoredLsn(store: ShapeLogStore, lsn: bigint): void {
+  if (store.rewindLastAppliedLsn) {
+    store.rewindLastAppliedLsn(lsn);
+  } else {
+    store.setLastAppliedLsn(lsn);
+  }
+}
+
+function logHistoryReset(reason: string, droppedShapes: number): void {
+  console.error(
+    JSON.stringify({
+      level: "warn",
+      msg: "database no longer has the history the server applied (restored, rolled back or replaced); dropped shapes and live queries so clients refetch",
+      reason,
+      droppedShapes,
+    })
+  );
 }
 
 function logSlotReset(reason: string, droppedShapes: number): void {

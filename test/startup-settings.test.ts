@@ -16,7 +16,6 @@ import {
   resolveReplicationNames,
 } from "../src/settings.ts";
 import { startElectricServer } from "../src/http/server.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 
 describe("replication names", () => {
   it("derives both names from the stream id", () => {
@@ -144,7 +143,8 @@ describe("number settings", () => {
 });
 
 describe("startElectricServer checks its settings before opening anything", () => {
-  const base = { store: new MemoryShapeLogStore(), databaseUrl: "postgres://nobody@127.0.0.1:1/none" };
+  // No store: each call must throw before one would be created.
+  const base = { databaseUrl: "postgres://nobody@127.0.0.1:1/none" };
 
   it("refuses config values a client or Postgres cannot use", async () => {
     await assert.rejects(startElectricServer({ ...base, cacheMaxAge: Number.NaN }), /cacheMaxAge/);
