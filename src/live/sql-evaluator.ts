@@ -77,6 +77,7 @@ import {
   bitStringOperator,
   bitStringToInteger,
   concatBytea,
+  concatJsonb,
   sizeOfPrintedValue,
   timeAsInterval,
   timeDifference,
@@ -2283,6 +2284,78 @@ const JSON_RESULT_FUNCTIONS = new Set([
   "jsonb_path_query_first", "jsonb_path_query_array",
 ]);
 
+/** Functions whose result is a json value, not a jsonb one. */
+const PLAIN_JSON_RESULT_FUNCTIONS = new Set([
+  "to_json", "json_build_array", "json_build_object", "json_agg", "json_object_agg", "row_to_json",
+  "array_to_json", "json_object", "json_strip_nulls", "json_extract_path",
+]);
+
+/**
+ * True when an expression the engine takes for a JSON value is a `json` one, not a `jsonb`
+ * one. Postgres has no `||` for json: beside text, or a quoted literal, its text is joined.
+ */
+function isPlainJsonExpr(node: Node, layout: RowLayout): boolean {
+  const isPlain = (name: string | undefined) => name?.toLowerCase() === "json";
+  const declared = declaredStaticTypeNames.get(node);
+  if (declared !== undefined) return isPlain(declared);
+  if ("TypeCast" in node && node.TypeCast?.typeName) {
+    const names = extractStringList(node.TypeCast.typeName.names);
+    return isPlain(names[names.length - 1]);
+  }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (colName === null) return false;
+    const res = layout.resolve(qualifier, colName);
+    return (res.kind === "local" || res.kind === "outer") && isPlain(res.typeName?.replace(/\[\]$/, ""));
+  }
+  if ("A_Expr" in node && node.A_Expr) {
+    // `->` and `#>` give what they read from; NULLIF gives its first argument's type, or
+    // its second one's beside a quoted literal.
+    const { lexpr, rexpr, kind } = node.A_Expr;
+    if (kind === "AEXPR_NULLIF" && lexpr && rexpr && isUntypedOperand(lexpr, layout)) return isPlainJsonExpr(rexpr, layout);
+    return lexpr !== undefined && isPlainJsonExpr(lexpr, layout);
+  }
+  if ("A_Indirection" in node && node.A_Indirection?.arg) return isPlainJsonExpr(node.A_Indirection.arg, layout);
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
+    return (node.A_ArrayExpr.elements ?? []).some((el) => isPlainJsonExpr(el, layout));
+  }
+  if ("FuncCall" in node && node.FuncCall) {
+    const name = extractQualifiedNameLast(node.FuncCall.funcname)?.toLowerCase() ?? "";
+    if (PLAIN_JSON_RESULT_FUNCTIONS.has(name)) return true;
+    const args = node.FuncCall.args ?? [];
+    const valueArgs = name === "lag" || name === "lead" ? [args[0], args[2]] : [args[0]];
+    return (
+      (FIRST_ARGUMENT_TYPE_FUNCTIONS.has(name) || name === "array_agg") &&
+      valueArgs.some((a) => a !== undefined && isPlainJsonExpr(a, layout))
+    );
+  }
+  if ("CoalesceExpr" in node && node.CoalesceExpr) {
+    return (node.CoalesceExpr.args ?? []).some((a) => isPlainJsonExpr(a, layout));
+  }
+  if ("CaseExpr" in node && node.CaseExpr) {
+    const branches: Array<Node | undefined> = [node.CaseExpr.defresult];
+    for (const when of node.CaseExpr.args ?? []) {
+      if ("CaseWhen" in when) branches.push(when.CaseWhen?.result);
+    }
+    return branches.some((b) => b !== undefined && isPlainJsonExpr(b, layout));
+  }
+  return false;
+}
+
+/**
+ * True when `l || r` is the jsonb operator: one side is a jsonb value and the other is one
+ * too, or a quoted literal or a parameter (which Postgres then reads as jsonb).
+ */
+function isJsonbConcatenation(lNode: Node, rNode: Node, layout: RowLayout): boolean {
+  const isJsonb = (n: Node) => isJsonTypedExpr(n, layout) && !isPlainJsonExpr(n, layout);
+  const l = isJsonb(lNode);
+  const r = isJsonb(rNode);
+  return (l || r) && (l || isUntypedOperand(lNode, layout)) && (r || isUntypedOperand(rNode, layout));
+}
+
 /** Window functions whose value is one of the values of their first argument. */
 const FIRST_ARGUMENT_TYPE_FUNCTIONS = new Set(["first_value", "last_value", "nth_value", "lag", "lead"]);
 
@@ -2359,7 +2432,9 @@ function isJsonTypedExpr(node: Node, layout: RowLayout): boolean {
     if (op === "->" || op === "#>") result = true;
     else if (op === "-" || op === "#-") result = left;
     else if (op === "||") {
-      result = left || (node.A_Expr.rexpr ? isJsonTypedExpr(node.A_Expr.rexpr, layout) : false);
+      // jsonb beside jsonb or a quoted literal; beside text, or for json, `||` gives text.
+      const { lexpr, rexpr } = node.A_Expr;
+      result = lexpr !== undefined && rexpr !== undefined && isJsonbConcatenation(lexpr, rexpr, layout);
     }
   } else if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
     // NULLIF returns its first argument, as it was compared: beside a jsonb second argument
@@ -2378,9 +2453,12 @@ function isJsonTypedExpr(node: Node, layout: RowLayout): boolean {
   } else if ("FuncCall" in node && node.FuncCall) {
     const name = extractQualifiedNameLast(node.FuncCall.funcname)?.toLowerCase() ?? "";
     const first = node.FuncCall.args?.[0];
+    const fallback = name === "lag" || name === "lead" ? node.FuncCall.args?.[2] : undefined;
     result =
       JSON_RESULT_FUNCTIONS.has(name) ||
-      (FIRST_ARGUMENT_TYPE_FUNCTIONS.has(name) && first !== undefined && isJsonTypedExpr(first, layout));
+      (FIRST_ARGUMENT_TYPE_FUNCTIONS.has(name) && first !== undefined && isJsonTypedExpr(first, layout)) ||
+      // `lag('[1]', 1, j)`: the quoted value is a document because the default is one.
+      (first !== undefined && fallback !== undefined && untypedSideOfJsonPair(first, fallback, layout) === "value");
   } else if ("CoalesceExpr" in node && node.CoalesceExpr) {
     result = (node.CoalesceExpr.args ?? []).some((a) => isJsonTypedExpr(a, layout));
   } else if ("CaseExpr" in node && node.CaseExpr) {
@@ -3093,6 +3171,26 @@ function evalAExpr(
     const printed = evalPrintedOperator(opName, l, r, expr.lexpr, expr.rexpr, ctx.layout);
     if (printed !== undefined) return printed.value;
   }
+  if (opName === "||" && expr.rexpr) {
+    const lJson = isJsonTypedExpr(expr.lexpr, ctx.layout);
+    const rJson = isJsonTypedExpr(expr.rexpr, ctx.layout);
+    const bothPresent = l !== null && l !== undefined && r !== null && r !== undefined;
+    if (isJsonbConcatenation(expr.lexpr, expr.rexpr, ctx.layout)) {
+      if (!bothPresent) return null;
+      // A quoted literal beside a jsonb value is a document written as text.
+      const document = (v: unknown, isJson: boolean) =>
+        typeof v === "string" && !isJson ? castSqlScalar(v, "jsonb", []) : v;
+      return concatJsonb(document(l, lJson), document(r, rJson));
+    }
+    // A JSON value beside text (and a json value beside anything): its JSON text is joined,
+    // so a string keeps its quotes and an array is `[1, 2]`. An SQL array on the other side
+    // is the array operator below.
+    const sqlArray = (v: unknown, isJson: boolean) => !isJson && Array.isArray(v);
+    if ((lJson || rJson) && bothPresent && !sqlArray(l, lJson) && !sqlArray(r, rJson)) {
+      const text = (v: unknown, isJson: boolean) => (isJson ? jsonbText(v) : sqlValueToText(v, true));
+      return text(l, lJson) + text(r, rJson);
+    }
+  }
   if (opName === "||" && (Array.isArray(l) || Array.isArray(r))) {
     const lNull = l === null || l === undefined;
     const rNull = r === null || r === undefined;
@@ -3530,6 +3628,17 @@ function jsonbComparison(
   if (!lJson && !rJson) return undefined;
   if (!(lJson || isUntypedOperand(lNode, layout)) || !(rJson || isUntypedOperand(rNode, layout))) return undefined;
   return jsonbCompareValues(opName, l, lJson, r, rJson, ctx);
+}
+
+/**
+ * For the value and the default of LAG or LEAD: which of the two is a quoted literal or a
+ * parameter while the other is a json/jsonb value. Postgres then reads the quoted one as a
+ * document too. Undefined when neither is.
+ */
+function untypedSideOfJsonPair(value: Node, fallback: Node, layout: RowLayout): "value" | "default" | undefined {
+  if (isUntypedOperand(fallback, layout)) return isJsonTypedExpr(value, layout) ? "default" : undefined;
+  if (isUntypedOperand(value, layout)) return isJsonTypedExpr(fallback, layout) ? "value" : undefined;
+  return undefined;
 }
 
 function isUntypedOperand(node: Node, layout: RowLayout): boolean {
@@ -4502,6 +4611,8 @@ export function evaluateWindowCallForPartition(
     case "lead": {
       const isLead = fnName === "lead";
       const out = new Array<unknown>(n);
+      const untypedJsonSide = args.length >= 3 ? untypedSideOfJsonPair(args[0]!, args[2]!, ctx.layout) : undefined;
+      const fromDefault = untypedJsonSide === undefined ? undefined : new Array<boolean>(n);
       for (let i = 0; i < n; i++) {
         const offset =
           args.length >= 2
@@ -4515,10 +4626,19 @@ export function evaluateWindowCallForPartition(
             args.length >= 3
               ? evalSqlExpr(args[2], orderedTuples[i]!, ctx)
               : null;
+          if (fromDefault) fromDefault[i] = true;
         }
       }
       // The value and the default have one type: `lag(i, 1, 0.5)` is a numeric on every row.
       if (args.length >= 3) {
+        // Beside a json/jsonb value a quoted default is a document written as text, and so is
+        // a quoted value beside a json/jsonb default: `lag(j, 1, '[1, 2]')` is the array.
+        if (fromDefault) {
+          const textSide = untypedJsonSide === "default";
+          return out.map((v, i) =>
+            typeof v === "string" && (fromDefault[i] === true) === textSide ? castSqlScalar(v, "jsonb", []) : v
+          );
+        }
         // Arrays of two number types: every row gets an array of the common element type.
         const element = commonArrayElementType([args[0], args[2]], ctx.layout);
         if (isNumberStaticType(element) || isTemporalStaticType(element)) {

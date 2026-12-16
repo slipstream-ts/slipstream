@@ -24,6 +24,7 @@
  * DateStyle ISO, TimeZone UTC, IntervalStyle iso_8601.
  */
 
+import { hasOwn, setOwn } from "../own-keys.ts";
 import { JSON_NULL, pgArrayParser } from "../pg/oids.ts";
 import {
   compareFloat,
@@ -780,6 +781,31 @@ export function jsonbText(v: unknown): string {
       .join(", ")}}`;
   }
   return JSON.stringify(v);
+}
+
+/** A JSON object, as opposed to an array, a scalar or one of the engine's typed values. */
+function isJsonObjectValue(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v) || v === JSON_NULL) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * `jsonb || jsonb`. Two objects give one object with the members of both, the right one
+ * winning. In every other case a value that is not an array counts as an array of itself,
+ * and the two arrays are joined: `'{"a": 1}' || '2'` is `[{"a": 1}, 2]`.
+ */
+export function concatJsonb(l: unknown, r: unknown): unknown {
+  if (isJsonObjectValue(l) && isJsonObjectValue(r)) {
+    // Members in sorted order, as a document has them once it was stored and read back.
+    const out: Record<string, unknown> = {};
+    for (const k of [...new Set([...Object.keys(l), ...Object.keys(r)])].sort()) {
+      setOwn(out, k, hasOwn(r, k) ? r[k] : l[k]);
+    }
+    return out;
+  }
+  const elements = (v: unknown): unknown[] => (Array.isArray(v) ? v : [v === JSON_NULL ? null : v]);
+  return [...elements(l), ...elements(r)];
 }
 
 /** True when a JSON document holds a value `JSON.stringify` cannot write as it stands. */

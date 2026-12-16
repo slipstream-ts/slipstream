@@ -25,6 +25,8 @@ import {
   type SnapshotProvider,
 } from "../src/index.ts";
 import { rowMayContainToastedValues } from "../src/live/live-query-instance.ts";
+import { normalizeOutputValue } from "../src/live/row-output.ts";
+import { decodeIvmValue, encodeIvmValue } from "../src/live/sqlite-ivm-store.ts";
 import { hashLiveRowKeyShort, STATELESS_PLAN_SIGNATURE } from "../src/live/predicate-pushdown.ts";
 import * as V from "../src/live/sql-values.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -356,6 +358,19 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
       [N("1.50"), 2n ** 62n, new V.SqlFloat(1e21), true, "x"].map((v) => V.jsonElementText(V.sqlValueToJsonDocument(v))),
       ["1.50", "4611686018427387904", "1000000000000000000000", "true", "x"]
     );
+  });
+
+  it("a JSON member named __proto__ stays in a stored row and in the output", () => {
+    const text = '{"$ivm": "n", "__proto__": {"x": 1.50}, "b": [{"__proto__": 2}]}';
+    const doc = V.parseJsonDocument(text, true);
+    // Beside a float the row is stored in the tagged form, which rebuilds every object.
+    const stored = decodeIvmValue<unknown[]>(encodeIvmValue([1, new V.SqlFloat(1.5), doc]));
+    assert.equal(V.jsonElementText(stored[2]), text);
+    assert.equal(Object.getPrototypeOf(stored[2]), Object.prototype);
+    // The exact 1.50 makes the output rebuild the document too.
+    const out = normalizeOutputValue(doc) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(out).sort(), ["$ivm", "__proto__", "b"]);
+    assert.deepEqual(JSON.parse(JSON.stringify(out)), JSON.parse(text));
   });
 
   it("a number in a JSON document keeps the digits and the scale Postgres prints", () => {
@@ -1086,6 +1101,36 @@ const ANSWERED: string[] = [
     "coalesce(nullif('[7, 2]', jsonb_build_array(i, j)), '[0]') -> 0", "nullif(nullif('5', to_jsonb(i)), '5') IS NULL",
     "(SELECT q.x FROM (SELECT nullif('[1, 2]', to_jsonb(i)) AS x) q)::text", "nullif('2.50', to_jsonb(a))::text",
   ].map(value),
+  // LAG and LEAD give the value and the default one type: beside a json/jsonb value a quoted
+  // default is a document (2.5, not the string "2.5"), and so is a quoted value beside a
+  // json/jsonb default. A document that is a string stays one.
+  "SELECT id, (lag('0'::jsonb, 1, '2.5') OVER (ORDER BY id))::text AS v, (lead(jsonb_build_array(i, c), 1, '[5,  6]') OVER (ORDER BY id))::text AS w FROM t",
+  "SELECT id, (lag(to_jsonb(i), 1, '2.5') OVER (ORDER BY id))::numeric + 1 AS v, (lead(to_jsonb(a), 2, '2.50') OVER (ORDER BY id))::text AS w FROM t",
+  `SELECT id, (lag('[7, 8]', 1, jsonb_build_array(i)) OVER (ORDER BY id))::text AS v, lead('"apple"', 1, to_jsonb(c)) OVER (ORDER BY id) = to_jsonb(c) AS w FROM t`,
+  `SELECT id, (lag(to_jsonb(c), 1, '"x"') OVER (ORDER BY id))::text AS v, lead(to_jsonb(c), 1, '"apple"') OVER (ORDER BY id) = '"apple"' AS w FROM t`,
+  `SELECT q.id, q.v::text AS v, (q.v -> 'a')::text AS w FROM (SELECT id, lag(jsonb_build_object('a', i), 1, '{"a": [2.50]}') OVER (ORDER BY id) AS v FROM t) q`,
+  `SELECT id, (coalesce(lag(to_jsonb(n), 1, '[1, 2]') OVER (ORDER BY id), '{"k": 0.5}'))::text AS v, (lag(to_json(i), 2, '[3]') OVER (ORDER BY id))::jsonb::text AS w FROM t`,
+  // jsonb || jsonb: two objects are merged, the right one winning; anything else is joined
+  // as arrays, a value that is not an array counting as an array of itself. A quoted literal
+  // beside a jsonb value is a document.
+  ...[
+    `(jsonb_build_object('a', i, 'b', c) || '{"b": 2.50, "c": [1]}')::text`, "(jsonb_build_object('k', i) || jsonb_build_object('k', a, 'z', j))::text",
+    "(jsonb_build_array(i, c) || jsonb_build_array(a))::text", `(jsonb_build_array(i) || '[[1.50]]'::jsonb || '"s"')::text`,
+    "(to_jsonb(i) || to_jsonb(c))::text", "(jsonb_build_object('a', i) || to_jsonb(a))::text", "('[0]' || jsonb_build_object('a', n))::text",
+    "(to_jsonb(c) || 'null')::text", "(to_jsonb(n) || '[1]')::text", "(to_jsonb(i) || NULL)::text", "('{}' || to_jsonb(flag))::text",
+    `(jsonb_build_object('a', i) || '{"a": 0}') ->> 'a'`, "jsonb_build_object('a', i) || '{}' = jsonb_build_object('a', i)",
+    `((jsonb_build_object('a', 1) || '{"__proto__": [1.50]}') -> '__proto__')::text`, `(coalesce(to_jsonb(n), '[]') || jsonb_build_array(i))::text`,
+    // Beside text, and for json, || joins the JSON text: a string keeps its quotes.
+    "to_jsonb(c) || s", "s || jsonb_build_array(i, c)", "to_json(c) || 'x'", "json_build_array(i, a) || s", "jsonb_build_object('a', i) || c || '!'",
+    "'x' || to_json(i)", "(jsonb_build_array(i) || '[1]') || c", "to_jsonb(i) || i::text",
+  ].map(value),
+  `SELECT id FROM t WHERE (jsonb_build_object('a', i) || '{"b": 1}') @> '{"a": 7, "b": 1}'`,
+  "SELECT q.id, q.v::text AS v, q.w AS w FROM (SELECT id, jsonb_build_array(i) || to_jsonb(c) AS v, to_jsonb(c) || s AS w FROM t) q",
+  `SELECT id, (jb || '{"zz": 1}') ->> 'zz' AS v, (jb || jb) = jb AS e, ((jb || '[1.50]') -> -1)::text AS w, (js -> 'small') || 'x' AS x FROM k`,
+  // A member named __proto__ is a member like any other, also in a row an ordered query or
+  // a group keeps (those rows are stored and read back).
+  `SELECT q.id, q.f, (q.v -> '__proto__')::text AS p, q.v ? '__proto__' AS h FROM (SELECT id, f, '{"__proto__": [1.50], "k": {"__proto__": 1}}'::jsonb AS v FROM t ORDER BY id LIMIT 4) q`,
+  `SELECT j, (jsonb_agg('{"__proto__": {"x": 1.50}}'::jsonb ORDER BY id) -> 0 -> '__proto__')::text AS v, max(f) AS m FROM t GROUP BY j`,
   // A computed JSON column is still a JSON document where a derived table, a CTE, an
   // aggregate, a window function or an array hands it on: its text is `[7, 2]`, not `{7,2}`.
   "SELECT q.id, q.x::text AS v, q.y = '[7, 2]' AS e FROM (SELECT id, jsonb_build_array(i, j) AS y, jsonb_build_object('k', jsonb_build_array(i)) -> 'k' AS x FROM t) q",
