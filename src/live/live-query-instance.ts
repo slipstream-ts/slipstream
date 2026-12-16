@@ -2604,6 +2604,7 @@ export class LiveQueryInstance {
       params: this.params,
       catalog,
       defaultSchema: this.defaultSchema,
+      filterEvaluatedByCaller: this.shapeConfig !== undefined,
     });
     if (!plan || !this.shapeConfig) return plan;
     this.parsedSelect = null;

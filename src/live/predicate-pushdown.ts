@@ -59,6 +59,7 @@ import {
   type EvalContext,
   type TupleValues,
 } from "./sql-evaluator.ts";
+import { checkTemporalConstants } from "./temporal-constants.ts";
 
 export interface RawEqualityCandidate {
   readonly column: string;
@@ -111,6 +112,11 @@ export function tryCompileStatelessLinearQuery(options: {
   params: readonly unknown[];
   catalog: TableSchemaCatalog;
   defaultSchema?: string;
+  /**
+   * The caller only asks whether the query is linear and evaluates the filter itself (a plain
+   * `/v1/shape`, whose constants Postgres has already put in canonical form).
+   */
+  filterEvaluatedByCaller?: boolean;
 }): StatelessLinearPlan | null {
   const defaultSchema = options.defaultSchema ?? "public";
   const stmt = options.parsed.stmt;
@@ -346,6 +352,12 @@ export function tryCompileStatelessLinearQuery(options: {
     params: options.params,
   };
   const whereNode = stmt.whereClause;
+  // A date or timestamp constant the evaluator cannot read is refused when the query is
+  // created, and not on the first changed row that is compared with it (#321).
+  if (!options.filterEvaluatedByCaller) {
+    checkTemporalConstants(whereNode, layout, options.params);
+    checkTemporalConstants(innerWhereNode, innerLayout, options.params);
+  }
   const relCols = relation.columns;
   const outputColumns: CompiledColumnMeta[] = expanded.map((e) => ({
     name: e.name,
