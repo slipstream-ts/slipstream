@@ -348,6 +348,22 @@ interface SharedRightJoinEntry {
   readonly rowGate: CompiledRowGate | null;
   readonly descriptor: SharedRightTableDescriptor;
   readonly refHandles: Set<string>;
+  /** Set once the copy is thrown away: a live query still loading against it must start over. */
+  retired?: boolean;
+}
+
+/**
+ * A shared join copy this live query bound to in phase 1 was thrown away before phase 2
+ * registered (a partition of that table was truncated while another one loaded): the query
+ * must load again instead of completing against an emptied index (#118).
+ */
+function throwIfSharedJoinRetired(entries: readonly SharedRightJoinEntry[]): void {
+  const gone = entries.find((e) => e.retired);
+  if (gone) {
+    throw new SnapshotWalBufferOverflowError(
+      `Referenced table "${gone.tableKey}" was reset while the live query was loading`
+    );
+  }
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -2419,6 +2435,7 @@ export class LiveQueryManager {
 
   /** Forgets a shared join copy of a table for good, whoever still refers to it. */
   private retireSharedJoinEntry(entry: SharedRightJoinEntry): void {
+    entry.retired = true;
     if (this.activeSharedJoins.get(entry.sharedHandle) === entry) {
       this.activeSharedJoins.delete(entry.sharedHandle);
     }
@@ -3698,12 +3715,14 @@ export class LiveQueryManager {
       }
 
       // Phase 1: Ensure any shared right-hand equijoin tables are populated FIRST!
+      const boundShared: SharedRightJoinEntry[] = [];
       for (const [tKey, desc] of sharedDescs) {
         const sharedEntry = await this.ensureSharedRightJoinPopulated(
           desc,
           pushdowns.get(tKey)
         );
         this.bindHandleToSharedJoin(inst.handle, sharedEntry);
+        boundShared.push(sharedEntry);
         metas.set(tKey, {
           relation: sharedEntry.relation,
           lsn:
@@ -3713,6 +3732,9 @@ export class LiveQueryManager {
           pgSnapshot: sharedEntry.pgSnapshot,
         });
       }
+      // Phase 2 registers itself below with no await in between, so from here on a
+      // retired copy reaches this query through `inFlightPhase2ByHandle`.
+      throwIfSharedJoinRetired(boundShared);
 
       const phase2State =
         sharedDescs.size > 0
@@ -3864,6 +3886,7 @@ export class LiveQueryManager {
     const sharedDescs = inst.getSharedRightTables();
 
     // Phase 1: Populate any shared right-hand equijoin tables FIRST
+    const boundShared: SharedRightJoinEntry[] = [];
     for (const [tKey, snap] of snapshots) {
       const desc = sharedDescs.get(tKey);
       if (!desc) continue;
@@ -3874,6 +3897,7 @@ export class LiveQueryManager {
         preSnapshotWalBuf
       );
       this.bindHandleToSharedJoin(inst.handle, sharedEntry);
+      boundShared.push(sharedEntry);
       metas.set(tKey, {
         relation: sharedEntry.relation,
         lsn:
@@ -3886,6 +3910,7 @@ export class LiveQueryManager {
     if (sharedDescs.size > 0) {
       preSnapshotWalBuf?.excludeTables(sharedDescs.keys());
     }
+    throwIfSharedJoinRetired(boundShared);
 
     const fallbackPhase2State =
       sharedDescs.size > 0

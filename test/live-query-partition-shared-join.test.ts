@@ -57,6 +57,17 @@ const commentsARel: RelationInfo = {
   columns: commentColumns,
 };
 
+const likesRel: RelationInfo = {
+  oid: 9105,
+  schema: "public",
+  table: "likes",
+  replicaIdentity: "f",
+  columns: [
+    { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+    { name: "post_id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+  ],
+};
+
 const joinSql = `
   SELECT p.id, p.title, COUNT(c.id) AS cnt, COALESCE(SUM(c.points), 0) AS pts
   FROM posts p
@@ -169,6 +180,104 @@ describe("shared join copy of a partitioned table (#118)", () => {
       assert.deepEqual(later.instance.getCurrentOrderedRows(), [
         { id: 1, title: "P1", cnt: 2, pts: 111 },
       ]);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+
+  it("is not used by a live query that bound it and was still loading another joined table", async () => {
+    const posts: RowData[] = [{ id: 1, org_id: 1, title: "P1" }];
+    let comments: RowData[] = [
+      { id: 101, post_id: 1, points: 5 },
+      { id: 103, post_id: 1, points: 11 },
+    ];
+    const likes: RowData[] = [{ id: 201, post_id: 1 }];
+    let commentSnapshots = 0;
+    let holdLikes: Promise<void> | null = null;
+    let likesReached: () => void = () => {};
+    const likesStarted = new Promise<void>((r) => (likesReached = r));
+
+    const provider: SnapshotProvider = {
+      async getRelationInfo(_s, t) {
+        if (t === "posts") return postsRel;
+        if (t === "comments") return commentsRel;
+        if (t === "likes") return likesRel;
+        return null;
+      },
+      async queryTableSnapshot(def) {
+        if (def.table === "comments") {
+          commentSnapshots++;
+          return { relation: commentsRel, lsn: 50n, rows: comments };
+        }
+        if (def.table === "likes") {
+          if (holdLikes) {
+            likesReached();
+            await holdLikes;
+          }
+          return { relation: likesRel, lsn: 50n, rows: likes };
+        }
+        const org = def.params?.["1"] !== undefined ? Number(def.params["1"]) : null;
+        return {
+          relation: postsRel,
+          lsn: 50n,
+          rows: org === null ? posts : posts.filter((p) => p.org_id === org),
+        };
+      },
+    };
+    const twoJoinSql = `
+      SELECT p.id AS pid, c.id AS cid, l.id AS lid
+      FROM posts p
+      JOIN comments c ON c.post_id = p.id
+      JOIN likes l ON l.post_id = p.id
+      WHERE p.org_id = $1
+    `;
+
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({ store, snapshotProvider: provider });
+    try {
+      // The comments copy exists before the two-join query starts.
+      const first = await manager.getOrCreateQuery({ sql: joinSql, params: [1] });
+      assert.equal(first.instance.getSharedRightTables().has("public.comments"), true);
+      assert.equal(commentSnapshots, 1);
+
+      // The two-join query binds the comments copy, then waits for likes.
+      let release: () => void = () => {};
+      holdLikes = new Promise<void>((r) => (release = r));
+      const loading = manager.getOrCreateQuery({ sql: twoJoinSql, params: [1] }).then(
+        (r) => r,
+        (err: unknown) => err as Error
+      );
+      await likesStarted;
+
+      comments = comments.filter((c) => c.id === 103);
+      manager.applyTransaction({
+        xid: 60,
+        lsn: 60n,
+        commitTimestampUs: 1000n,
+        changes: [
+          { kind: "truncate", relations: [commentsARel], cascade: false, restartIdentity: false },
+        ],
+      });
+      holdLikes = null;
+      release();
+      const outcome = await loading;
+      if (!(outcome instanceof Error)) {
+        assert.equal(
+          outcome.instance.getSharedRightTables().size,
+          2,
+          "the query joins both tables through shared copies"
+        );
+        assert.fail(
+          `the query completed against the thrown-away copy: ${JSON.stringify(
+            outcome.instance.getCurrentOrderedRows()
+          )}`
+        );
+      }
+
+      const again = await manager.getOrCreateQuery({ sql: twoJoinSql, params: [1] });
+      assert.equal(commentSnapshots, 2, "the comments table is loaded again");
+      assert.deepEqual(again.instance.getCurrentOrderedRows(), [{ pid: 1, cid: 103, lid: 201 }]);
     } finally {
       manager.close();
       store.close();
