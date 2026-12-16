@@ -14,7 +14,7 @@ import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { createElectricHttpHandler } from "../src/http/handler.ts";
 import { LiveQueryManager } from "../src/live/live-query-manager.ts";
 import { createLiveQueryShapeBackend } from "../src/live/shape-adapter.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   CommittedTransaction,
   RelationInfo,
@@ -93,8 +93,76 @@ function createMockSnapshotProvider(
 }
 
 describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
+  it("skips storage only at the current tip and observes new writes and eviction", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({
+      store,
+      snapshotProvider: createMockSnapshotProvider({
+        "public.items": { relation: itemsRel, rows: [] },
+      }),
+    });
+    const backend = createLiveQueryShapeBackend(manager);
+    try {
+      const shape = await backend.getOrCreateShape({
+        schema: "public", table: "items", replica: "default",
+      });
+      const start = shape.currentOffset;
+      const read = store.readChunkRaw.bind(store);
+      let reads = 0;
+      store.readChunkRaw = (...args) => { reads++; return read(...args); };
+      assert.deepEqual(shape.readChunkRaw(start, 10), read(shape.handle, start, 10));
+      assert.equal(reads, 0);
+      await manager.applyTransaction({
+        xid: 11, lsn: 200n, commitTimestampUs: 0n,
+        changes: [{
+          kind: "insert", relation: itemsRel,
+          newRow: { id: 1, org_id: 1, project_id: 1, title: "new", status: "open" },
+        }],
+      });
+      const page = shape.readChunkRaw(start, 10)!;
+      assert.equal(page.rawJsonItems.length, 1);
+      assert.equal(page.nextOffset, shape.currentOffset);
+      assert.deepEqual(shape.readChunkRaw(page.nextOffset, 10)!.rawJsonItems, []);
+      assert.equal(reads, 1);
+      backend.deleteShape({ handle: shape.handle });
+      assert.equal(shape.readChunkRaw(page.nextOffset, 10), null);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+
+  it("shares a read-only view until the shape is evicted", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({
+      store,
+      snapshotProvider: createMockSnapshotProvider({
+        "public.items": { relation: itemsRel, rows: [] },
+      }),
+    });
+    const backend = createLiveQueryShapeBackend(manager);
+    const definition: ShapeDefinition = { schema: "public", table: "items", replica: "default" };
+    try {
+      const first = await backend.getOrCreateShape(definition);
+      assert.equal(backend.getShapeByHandle(first.handle), first);
+      assert.equal(backend.getActiveShapeByDefinition(definition), first);
+      assert.ok(Object.isFrozen(first));
+      assert.ok(backend.deleteShape({ handle: first.handle }));
+      assert.equal(backend.getShapeByHandle(first.handle), undefined);
+      assert.equal(backend.getActiveShapeByDefinition(definition), undefined);
+      const fresh = await backend.getOrCreateShape(definition);
+      assert.notEqual(fresh, first);
+      assert.notEqual(fresh.handle, first.handle);
+      assert.equal(backend.getShapeByHandle(fresh.handle), fresh);
+      assert.equal(backend.getActiveShapeByDefinition({ ...definition }), fresh);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+
   it("serves single-table shapes with canonical keys, columns, replica=default/full, ETag 304, offset=now, subset, and DELETE 409", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const snapshotProvider = createMockSnapshotProvider({
       "public.items": {
         relation: itemsRel,
@@ -210,7 +278,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
   });
 
   it("maintains IN (SELECT ...) subquery shapes natively via DBSP IVM and routes child partition WAL writes", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const snapshotProvider = createMockSnapshotProvider({
       "public.items": {
         relation: itemsRel,
@@ -351,7 +419,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
         { name: "tags", typeOid: 1007, typeName: "int4", typeMod: -1, isKey: false, dimensions: 1 },
       ],
     };
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const snapshotProvider = createMockSnapshotProvider({
       "public.ledger": {
         relation: ledgerRel,
@@ -449,7 +517,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
         { name: "body", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
       ],
     };
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const snapshotProvider = createMockSnapshotProvider({
       "public.docs": {
         relation: docsRel,
@@ -532,7 +600,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
   });
 
   it("wakes hibernated /v1/shape instances on HTTP handle reconnect and getOrCreateShape", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const rows: RowData[] = [{ id: "1", title: "initial" }];
     let currentLsn = 100n;
     const localItemsRel: RelationInfo = {
@@ -651,7 +719,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
   });
 
   it("JSON-encodes coerced scalar json/jsonb strings in DBSP subquery shapes without numeric columns", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const eventsRel: RelationInfo = {
       oid: 77720,
       schema: "public",
@@ -719,7 +787,7 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
   });
 
   it("resolves unqualified subquery tables in the shape's own non-public schema", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const tenantItemsRel: RelationInfo = {
       oid: 77730,
       schema: "tenant",
@@ -806,4 +874,77 @@ describe("Single-Engine /v1/shape backed directly by LiveQueryManager", () => {
     assert.equal(delta.length, 1);
     assert.equal(delta[0]!.key, '"tenant"."items"/"2"');
   });
+});
+
+it("routes ordered changes to both sides of tenant moves and falls back for incomplete rows", async () => {
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new LiveQueryManager({
+    store,
+    snapshotProvider: createMockSnapshotProvider({ "public.items": { relation: itemsRel, rows: [] } }),
+  });
+  try {
+    const subscribe = async (where: string) => {
+      const { instance } = await manager.getOrCreateShape({
+        schema: "public", table: "items", where, replica: "default",
+      });
+      const received: CommittedTransaction[] = [];
+      const apply = instance.applyTransaction.bind(instance);
+      instance.applyTransaction = (tx, ...rest) => {
+        received.push(tx);
+        apply(tx, ...rest);
+      };
+      return { handle: instance.handle, received, rows: () => [...store.getAllRowStates(instance.handle).values()] };
+    };
+    const a = await subscribe("org_id = 10");
+    const b = await subscribe("org_id = 20");
+    const all = await subscribe("org_id > 0");
+    const first = { id: "1", org_id: "10", project_id: "1", title: "a", status: "open" };
+    const second = { ...first, id: "2", org_id: "20" };
+    const edited = { ...first, title: "b" };
+    const moved = { ...edited, org_id: "20" };
+    const insert = (newRow: RowData) => ({ kind: "insert" as const, relation: itemsRel, newRow });
+    const update = (oldRow: RowData | null, newRow: RowData) => ({
+      kind: "update" as const, relation: itemsRel, oldRow, newRow,
+      keyRow: null, unchangedToastColumns: new Set<string>(),
+    });
+    const tx = {
+      xid: 101, lsn: 101n, commitTimestampUs: 1n,
+      changes: [insert(first), insert(second), update(first, edited), update(edited, moved)],
+    };
+    manager.applyTransaction(tx);
+    const [one, two, edit, move] = tx.changes;
+    assert.deepEqual(a.received, [{ ...tx, changes: [one, edit, move] }]);
+    assert.deepEqual(b.received, [{ ...tx, changes: [two, move] }]);
+    assert.deepEqual(all.received, [tx]);
+    assert.deepEqual(a.rows(), []);
+    assert.deepEqual(b.rows(), [moved, second]);
+
+    const fallback = {
+      ...tx, xid: 102, lsn: 102n,
+      changes: [update(second, { ...second, title: "c" }), update(null, first)],
+    };
+    manager.applyTransaction(fallback);
+    assert.equal(a.received[1], fallback);
+    assert.equal(b.received[1], fallback);
+    assert.deepEqual(a.rows(), [first]);
+    assert.deepEqual(b.rows(), [{ ...second, title: "c" }]);
+
+    const toast = update(first, { ...first, status: "closed" });
+    delete toast.newRow.title;
+    toast.unchangedToastColumns.add("title");
+    const partial = { ...tx, xid: 103, lsn: 103n, changes: [insert({ ...second, id: "3" }), toast] };
+    manager.applyTransaction(partial);
+    assert.equal(b.received[2], partial);
+    assert.deepEqual(a.rows(), [{ ...first, status: "closed" }]);
+
+    manager.applyTransaction({
+      ...tx, xid: 104, lsn: 104n,
+      changes: [insert(first), { kind: "truncate", relations: [itemsRel], cascade: false, restartIdentity: false }],
+    });
+    assert.equal(manager.getByHandle(a.handle), undefined);
+    assert.equal(manager.getByHandle(b.handle), undefined);
+  } finally {
+    manager.close();
+    store.close();
+  }
 });

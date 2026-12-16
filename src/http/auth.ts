@@ -1,7 +1,7 @@
 /**
  * Optional in-process Auth & Declarative Row-Level Table Policies (`electric.auth.ts`).
  *
- * Eliminates the need to deploy a separate backend proxy in front of `electric-ts`:
+ * Eliminates the need to deploy a separate backend proxy in front of `Slipstream`:
  * users verify Clerk / JWT / session tokens directly in-process and declare
  * fail-closed per-table row policies (`where`) and column ceilings (`columns`)
  * with Postgres RLS-style automatic policy enforcement across nested `IN (SELECT ...)` subqueries.

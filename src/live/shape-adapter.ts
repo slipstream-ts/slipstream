@@ -135,6 +135,45 @@ export function compileShapeDefinitionToSql(def: ShapeDefinition): {
   return { sql, params };
 }
 
+interface CachedRelationWireMeta {
+  colByName: Map<string, RelationColumn>;
+  keyColNames: readonly string[];
+  projectedCache: WeakMap<readonly string[], readonly string[] | null>;
+}
+
+const relationWireMetaCache = new WeakMap<RelationInfo, CachedRelationWireMeta>();
+
+function getRelationWireMeta(relation: RelationInfo): CachedRelationWireMeta {
+  let meta = relationWireMetaCache.get(relation);
+  if (!meta) {
+    const colByName = new Map<string, RelationColumn>();
+    for (const c of relation.columns) {
+      colByName.set(c.name, c);
+    }
+    meta = {
+      colByName,
+      keyColNames: getEffectiveKeyColumns(relation).map((c) => c.name),
+      projectedCache: new WeakMap(),
+    };
+    relationWireMetaCache.set(relation, meta);
+  }
+  return meta;
+}
+
+function getCachedProjectedColumns(
+  relation: RelationInfo,
+  projectedColumns: readonly string[]
+): readonly string[] | null {
+  const cache = getRelationWireMeta(relation).projectedCache;
+  let resolved = cache.get(projectedColumns);
+  if (resolved === undefined) {
+    const set = resolveProjectedColumns(relation, [...projectedColumns]);
+    resolved = set ? Array.from(set) : null;
+    cache.set(projectedColumns, resolved);
+  }
+  return resolved;
+}
+
 /**
  * Projects a raw wire `RowData` to `projectedColumns` (or shallow-clones all columns if omitted).
  */
@@ -146,12 +185,13 @@ export function projectWireRow(
   if (!projectedColumns) {
     return { ...rawRow };
   }
-  const resolved = resolveProjectedColumns(relation, [...projectedColumns]);
+  const resolved = getCachedProjectedColumns(relation, projectedColumns);
   if (!resolved) {
     return { ...rawRow };
   }
   const out: RowData = {};
-  for (const col of resolved) {
+  for (let i = 0; i < resolved.length; i++) {
+    const col = resolved[i]!;
     out[col] = rawRow[col] ?? null;
   }
   return out;
@@ -213,14 +253,12 @@ export function formatRowForElectricWire(
 ): RowData {
   const cols =
     (projectedColumns
-      ? resolveProjectedColumns(relation, [...projectedColumns])
+      ? getCachedProjectedColumns(relation, projectedColumns)
       : null) ?? Object.keys(row);
-  const colByName = new Map<string, RelationColumn>();
-  for (const c of relation.columns) {
-    colByName.set(c.name, c);
-  }
+  const { colByName } = getRelationWireMeta(relation);
   const out: RowData = {};
-  for (const col of cols) {
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i]!;
     if (
       rawWireOverride &&
       Object.prototype.hasOwnProperty.call(rawWireOverride, col) &&
@@ -256,19 +294,26 @@ export function computeReplicaUpdatePayload(
   relation: RelationInfo,
   replica: ReplicaMode
 ): { value: RowData; oldValue?: RowData } | null {
-  const keyCols = new Set(getEffectiveKeyColumns(relation).map((c) => c.name));
   const changedOld: RowData = {};
   const changedNew: RowData = {};
   let hasDiff = false;
 
-  const allKeys = new Set([...Object.keys(prevRow), ...Object.keys(nextRow)]);
-  for (const k of allKeys) {
+  for (const k in nextRow) {
     const oldV = prevRow[k] ?? null;
     const newV = nextRow[k] ?? null;
     if (oldV !== newV) {
       hasDiff = true;
       changedOld[k] = oldV;
       changedNew[k] = newV;
+    }
+  }
+  for (const k in prevRow) {
+    if (k in nextRow) continue;
+    const oldV = prevRow[k] ?? null;
+    if (oldV !== null) {
+      hasDiff = true;
+      changedOld[k] = oldV;
+      changedNew[k] = null;
     }
   }
 
@@ -282,12 +327,14 @@ export function computeReplicaUpdatePayload(
   }
 
   // `replica=default`: emit only PK columns + changed columns, no `old_value`
+  const keyCols = getRelationWireMeta(relation).keyColNames;
   const minimalValue: RowData = {};
-  for (const k of keyCols) {
+  for (let i = 0; i < keyCols.length; i++) {
+    const k = keyCols[i]!;
     if (k in nextRow) minimalValue[k] = nextRow[k]!;
   }
-  for (const [k, v] of Object.entries(changedNew)) {
-    minimalValue[k] = v;
+  for (const k in changedNew) {
+    minimalValue[k] = changedNew[k]!;
   }
   return { value: minimalValue };
 }
@@ -330,6 +377,7 @@ export interface ShapeBackend {
   getActiveShapeByDefinition(def: ShapeDefinition): ShapeHandleView | undefined;
   getOrCreateShape(def: ShapeDefinition): Promise<ShapeHandleView>;
   ensureShapeAwake?(shape: ShapeHandleView): Promise<void>;
+  holdForBacklog?(): Promise<void> | null;
   querySubsetSnapshot(
     shape: ShapeHandleView,
     rawSubset: SubsetParams
@@ -362,11 +410,16 @@ export interface LiveQueryShapeFacade extends ShapeBackend {
 export function createLiveQueryShapeBackend(
   liveQueryManager: LiveQueryManager
 ): LiveQueryShapeFacade {
+  // Subscribers to one instance can share its live getters and methods.
+  // Weak keys let the view disappear with the instance on eviction.
+  const views = new WeakMap<LiveQueryInstance, ShapeHandleView>();
   const wrap = (
     inst: LiveQueryInstance,
     def: ShapeDefinition
   ): ShapeHandleView => {
-    return {
+    const cached = views.get(inst);
+    if (cached?.definition === def) return cached;
+    const view: ShapeHandleView = {
       handle: inst.handle,
       shapeKey: inst.queryKey,
       definition: def,
@@ -437,6 +490,9 @@ export function createLiveQueryShapeBackend(
           def.columns
         ),
     };
+    Object.freeze(view);
+    views.set(inst, view);
+    return view;
   };
 
   return {
@@ -451,14 +507,9 @@ export function createLiveQueryShapeBackend(
       return wrap(inst, def);
     },
     getActiveShapeByDefinition(def: ShapeDefinition) {
-      const key = computeShapeKey(def);
-      for (const h of liveQueryManager.listAllHandles()) {
-        const inst = liveQueryManager.getByHandle(h);
-        if (inst && !inst.isInvalidated() && inst.queryKey === key) {
-          return wrap(inst, inst.getShapeDefinition() ?? def);
-        }
-      }
-      return undefined;
+      const inst = liveQueryManager.getByQueryKey(computeShapeKey(def));
+      if (!inst || inst.isInvalidated()) return undefined;
+      return wrap(inst, inst.getShapeDefinition() ?? def);
     },
     async getOrCreateShape(def: ShapeDefinition) {
       const { instance } = await liveQueryManager.getOrCreateShape(def);
@@ -469,6 +520,9 @@ export function createLiveQueryShapeBackend(
       if (inst && !inst.isInvalidated()) {
         await liveQueryManager.wakeIfHibernated(inst);
       }
+    },
+    holdForBacklog() {
+      return liveQueryManager.holdForBacklog();
     },
     async querySubsetSnapshot(shape, rawSubset) {
       const inst = liveQueryManager.getByHandle(shape.handle);

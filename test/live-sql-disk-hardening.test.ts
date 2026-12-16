@@ -16,7 +16,6 @@ import { describe, it } from "node:test";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   LiveQueryManager,
-  MemoryShapeLogStore,
   SHAPE_HANDLE_HEADER,
   SqliteShapeLogStore,
   startElectricServer,
@@ -330,7 +329,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
     };
 
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
     });
 
@@ -849,7 +848,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
 
     const isolatedErrors: Error[] = [];
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
       maxQueryWorkBudget: 4,
       onQueryError: (_h, err) => isolatedErrors.push(err),

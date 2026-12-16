@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { PgOutputTransactionAssembler } from "../src/pg/ingestor.ts";
 import type { PgOutputMessage } from "../src/pg/pgoutput.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo, SnapshotProvider } from "../src/types.ts";
 
 const OLD_OID = 3001;
@@ -74,7 +74,7 @@ function setup() {
       };
     },
   };
-  const manager = new ShapeManager({ store: new MemoryShapeLogStore(), snapshotProvider: provider });
+  const manager = new ShapeManager({ store: new SqliteShapeLogStore(":memory:"), snapshotProvider: provider });
   // Wired the same way as the replication loop in src/http/server.ts.
   const assembler = new PgOutputTransactionAssembler({
     onRelation: (rel) => manager.handleObservedRelation(rel),

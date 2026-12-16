@@ -24,10 +24,10 @@ export async function generateMetadata({
   const { slug } = await params;
   const result = getDocBySlug(slug);
   if (!result) {
-    return { title: "Docs — electric-ts" };
+    return { title: "Docs — Slipstream" };
   }
   return {
-    title: `${result.page.title} — electric-ts Docs`,
+    title: `${result.page.title} — Slipstream Docs`,
     description: result.page.description,
   };
 }

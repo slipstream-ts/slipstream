@@ -1,6 +1,6 @@
 /**
  * Web-standard HTTP, Long-Polling (`live=true`), and Server-Sent Events (`live_sse=true`)
- * Handler for `/v1/query`, integrated directly with `electric-ts`'s built-in auth
+ * Handler for `/v1/query`, integrated directly with `Slipstream`'s built-in auth
  * architecture (`defineAuth` / `electric.auth.ts` `query` hook + `ELECTRIC_SECRET`).
  *
  * Wire-compatible with ElectricSQL's ShapeLog HTTP protocol (`offset=-1`, `0_0`,
@@ -11,28 +11,29 @@
 
 import { createHash } from "node:crypto";
 import {
-  appendHeaderToken,
-  constantTimeSecretEqual,
+  applyCorsToPlan,
+  initialChangesOnlyPlan,
+  isTransientDatabaseError,
+  jsonPlan,
+  MAX_REQUEST_BODY_BYTES,
+  mergeHeaderToken,
+  type SyncResponsePlan,
+  applyCorsToResponse,
+  checkSecretAuth,
   invalidPlainObjectReason,
   mustRefetchPlan,
-  serveLiveLongPollPlan,
-  serveLiveSsePlan,
-  serveNonLiveChunkPlan,
-  serveOffsetNowPlan,
-  syncPlanToWebResponse,
+  retryableUnavailablePlan,
+  runOnRequestHook,
+  serveSyncStreamPlan,
   type SyncStreamSource,
 } from "../http/sync-protocol.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { ElectricAuthConfigObject } from "../http/auth.ts";
-import {
-  baseCorsHeaders,
-  buildShapeResponseHeaders,
-  computeNextLiveCursor,
-  parseCorsOrigins,
-  SHAPE_HANDLE_HEADER,
-} from "../http/headers.ts";
-import { compareOffsets, isValidShapeOffset } from "../offset.ts";
-import type { ControlMessage } from "../types.ts";
+import { baseCorsHeaders, parseCorsOrigins } from "../http/headers.ts";
+import { webHandlerFromCore, type ElectricRequestView } from "../http/handler.ts";
+import { isStorageWriteError } from "../storage/errors.ts";
+import { isValidShapeOffset } from "../offset.ts";
+import { DbConfigurationError } from "../pg/publication-manager.ts";
 import {
   LiveQueryManager,
   LiveQueryQuotaExceededError,
@@ -139,6 +140,8 @@ export type ElectricLiveQueryAuthFn = (
 
 export interface LiveQueryHttpHandlerOptions {
   liveQueryManager: LiveQueryManager;
+  /** Called when a request failed because the store could not write (volume full, I/O error). */
+  onStorageWriteError?: () => void;
   defaultPageSize?: number;
   livePollTimeoutMs?: number;
   sseHeartbeatIntervalMs?: number;
@@ -168,9 +171,20 @@ export interface LiveQueryHttpHandlerOptions {
     | Promise<Response | boolean | void | null | undefined>;
 }
 
-const MAX_REQUEST_BODY_BYTES = 1024 * 1024; // 1 MiB
-const textEncoder = new TextEncoder();
-let monotonicEtagNonce = 1;
+/** Maximum positional parameters accepted on `/v1/query` (prevents sparse-array OOM DoS). */
+const MAX_LIVE_QUERY_PARAMS = 10_000;
+const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+/**
+ * Identity of every caller that presents the shared `ELECTRIC_SECRET`. Its prefix is one an auth
+ * hook's `principalId` (always `principal:...`) cannot produce.
+ */
+const SHARED_SECRET_PRINCIPAL_ID = "secret:shared";
+
+function jsonStringifyBigIntSafe(value: unknown): string {
+  return JSON.stringify(value, (_k, v) =>
+    typeof v === "bigint" ? `${v.toString()}n` : v
+  );
+}
 
 const LIVE_QUERY_AUTH_TRANSFORM_KEYS: ReadonlySet<string> = new Set([
   "sql",
@@ -186,52 +200,54 @@ export function invalidLiveQueryAuthTransformReason(value: unknown): string | nu
   return invalidPlainObjectReason(value, LIVE_QUERY_AUTH_TRANSFORM_KEYS);
 }
 
-function applyLiveCorsHeaders(
-  res: Response,
-  requestOrigin: string | null,
-  allowedOrigins: readonly string[] | undefined
-): Response {
-  if (!allowedOrigins) {
-    return ensureCorsHeaders(res);
-  }
-  const cors = baseCorsHeaders(requestOrigin, allowedOrigins);
-  const headers = new Headers();
-  res.headers.forEach((value, key) => {
-    if (key.toLowerCase() === "set-cookie") return;
-    headers.set(key, value);
-  });
-  for (const cookie of res.headers.getSetCookie()) {
-    headers.append("set-cookie", cookie);
-  }
-  headers.delete("access-control-allow-origin");
-  headers.delete("access-control-allow-credentials");
-  for (const [k, v] of Object.entries(cors)) {
-    if (k === "vary") {
-      appendHeaderToken(headers, "vary", v);
-    } else {
-      headers.set(k, v);
-    }
-  }
-  return new Response(res.body, {
-    status: res.status,
-    statusText: res.statusText,
-    headers,
-  });
-}
-
 export function normalizeLiveAuthParams(
   input: LiveAuthParamsInput | undefined
 ): unknown[] {
   if (!input) return [];
-  if (Array.isArray(input)) return [...input];
+  if (Array.isArray(input)) {
+    if (input.length > MAX_LIVE_QUERY_PARAMS) {
+      throw new LiveSqlValidationError(
+        `Too many query parameters (max ${MAX_LIVE_QUERY_PARAMS})`
+      );
+    }
+    return [...input];
+  }
   const rec = input as Record<string, unknown>;
-  const keys = Object.keys(rec)
-    .map((k) => Number(k))
-    .filter((n) => Number.isInteger(n) && n >= 1);
-  if (keys.length === 0) return [];
-  const maxIdx = Math.max(...keys);
-  const out = new Array<unknown>(maxIdx).fill(null);
-  for (let i = 1; i <= maxIdx; i++) {
+  const rawKeys = Object.keys(rec);
+  if (rawKeys.length === 0) return [];
+  if (rawKeys.length > MAX_LIVE_QUERY_PARAMS) {
+    throw new LiveSqlValidationError(
+      `Too many query parameters (max ${MAX_LIVE_QUERY_PARAMS})`
+    );
+  }
+  const nums: number[] = [];
+  for (const k of rawKeys) {
+    if (FORBIDDEN_PARAM_KEYS.has(k)) {
+      throw new LiveSqlValidationError(`Invalid parameter key "${k}"`);
+    }
+    if (!/^[1-9]\d*$/.test(k)) {
+      throw new LiveSqlValidationError(
+        `Query parameter keys must be positive sequential integers starting at 1 (got "${k}")`
+      );
+    }
+    const n = Number(k);
+    if (!Number.isSafeInteger(n) || n > MAX_LIVE_QUERY_PARAMS) {
+      throw new LiveSqlValidationError(
+        `Query parameter index $${k} exceeds maximum allowed (${MAX_LIVE_QUERY_PARAMS})`
+      );
+    }
+    nums.push(n);
+  }
+  nums.sort((a, b) => a - b);
+  for (let i = 0; i < nums.length; i++) {
+    if (nums[i] !== i + 1) {
+      throw new LiveSqlValidationError(
+        `Query parameters must be contiguous sequential integers 1..${nums.length} (missing $${i + 1})`
+      );
+    }
+  }
+  const out = new Array<unknown>(nums.length);
+  for (let i = 1; i <= nums.length; i++) {
     const v = rec[String(i)];
     out[i - 1] = v === undefined ? null : v;
   }
@@ -837,33 +853,15 @@ export function applyLiveQueryAuthTransform(
   return { sql, params };
 }
 
-function ensureCorsHeaders(res: Response, varyAuth = false): Response {
-  const headers = new Headers();
-  if (!res.headers.has("access-control-allow-origin")) {
-    for (const [k, v] of Object.entries(baseCorsHeaders())) {
-      headers.set(k, v);
-    }
-  }
-  res.headers.forEach((value, key) => {
-    if (key.toLowerCase() === "set-cookie") return;
-    headers.set(key, value);
-  });
-  for (const cookie of res.headers.getSetCookie()) {
-    headers.append("set-cookie", cookie);
-  }
-  if (varyAuth) {
-    appendHeaderToken(headers, "vary", "Authorization");
-  }
-  return new Response(res.body, {
-    status: res.status,
-    statusText: res.statusText,
-    headers,
-  });
-}
-
 export function createLiveQueryHttpHandler(
   options: LiveQueryHttpHandlerOptions
 ): (request: Request) => Promise<Response> {
+  return webHandlerFromCore(createLiveQueryCoreHandler(options));
+}
+
+export function createLiveQueryCoreHandler(
+  options: LiveQueryHttpHandlerOptions
+): (request: ElectricRequestView) => Promise<SyncResponsePlan> {
   const defaultPageSize = options.defaultPageSize ?? 100_000;
   const livePollTimeoutMs = options.livePollTimeoutMs ?? 20_000;
   const sseHeartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? 15_000;
@@ -876,61 +874,35 @@ export function createLiveQueryHttpHandler(
   const { liveQueryManager } = options;
 
   return async function handleLiveQueryRequest(
-    request: Request
-  ): Promise<Response> {
-    const requestOrigin = request.headers.get("origin");
+    request: ElectricRequestView
+  ): Promise<SyncResponsePlan> {
+    const requestOrigin = request.getHeader("origin");
     const response = await handleLiveQueryRequestInner(request, requestOrigin);
-    return applyLiveCorsHeaders(response, requestOrigin, allowedCorsOrigins);
+    return applyCorsToPlan(response, requestOrigin, allowedCorsOrigins);
   };
 
   async function handleLiveQueryRequestInner(
-    request: Request,
+    request: ElectricRequestView,
     requestOrigin: string | null
-  ): Promise<Response> {
-    const url = new URL(request.url);
+  ): Promise<SyncResponsePlan> {
+    const url = request.url;
 
     if (request.method === "OPTIONS") {
-      return new Response(null, {
+      return {
         status: 204,
+        body: { kind: "empty" },
         headers: baseCorsHeaders(requestOrigin, allowedCorsOrigins),
-      });
+      };
     }
 
     if (options.onRequest) {
-      let intercepted: unknown;
-      try {
-        intercepted = await options.onRequest(
-          request.body !== null ? request.clone() : request
-        );
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth onRequest hook threw an exception",
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
-        return jsonResponse(
-          { message: "Internal authentication error" },
-          500,
-          false
-        );
-      }
-      if (intercepted instanceof Response) {
-        return ensureCorsHeaders(intercepted);
-      }
-      if (intercepted !== undefined && intercepted !== null) {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            msg: "auth onRequest hook returned a non-Response value, request denied",
-          })
-        );
-        return jsonResponse(
-          { message: "Auth hook returned an unsupported value" },
-          500,
-          false
-        );
+      const intercepted = await runOnRequestHook(
+        options.onRequest,
+        () => request.toWebRequest(),
+        false
+      );
+      if (intercepted) {
+        return intercepted;
       }
     }
 
@@ -939,28 +911,18 @@ export function createLiveQueryHttpHandler(
     }
 
     if (liveQueryManager.isDraining) {
-      const res = jsonResponse(
-        { message: "Server is shutting down, retry shortly" },
-        503,
-        sendCacheHeaders
-      );
-      res.headers.set("retry-after", "1");
-      res.headers.set("cache-control", "no-store");
-      return res;
+      return retryableUnavailablePlan("Server is shutting down, retry shortly", sendCacheHeaders);
     }
 
     if (options.isReady && !options.isReady()) {
-      const res = jsonResponse(
-        { message: "Sync service is starting replication, retry shortly" },
-        503,
-        sendCacheHeaders
-      );
-      res.headers.set("retry-after", "1");
-      res.headers.set("cache-control", "no-store");
-      return res;
+      return retryableUnavailablePlan("Sync service is starting replication, retry shortly", sendCacheHeaders);
     }
 
-    const hasValidSecret = checkSecretMatch(request, url, options.secret);
+    const hasValidSecret = checkSecretAuth(
+      url,
+      request.getHeader("authorization"),
+      options.secret
+    );
 
     // When no query auth hook can handle this method, enforce `options.secret` if set
     const canDelegateToAuth =
@@ -980,7 +942,7 @@ export function createLiveQueryHttpHandler(
 
     if (request.method === "DELETE") {
       return handleDeleteLiveQuery(
-        request,
+        request.toWebRequest(),
         url,
         hasValidSecret,
         liveQueryManager,
@@ -1001,13 +963,11 @@ export function createLiveQueryHttpHandler(
     }
 
     let postBody: Record<string, unknown> | null = null;
-    let postBodyText: string | undefined;
     if (request.method === "POST") {
-      const text = await request.text();
+      const text = await request.readBodyText();
       if (Buffer.byteLength(text, "utf8") > MAX_REQUEST_BODY_BYTES) {
         return jsonResponse({ error: "Payload too large" }, 413, false);
       }
-      postBodyText = text;
       try {
         if (text.trim().length > 0) {
           const parsed = JSON.parse(text);
@@ -1056,26 +1016,16 @@ export function createLiveQueryHttpHandler(
     let forcePrivateCache = Boolean(options.secret);
     let extraAuthHeaders: Record<string, string> | undefined;
     let principalId: string | undefined = hasValidSecret
-      ? "principal:__secret__"
+      ? SHARED_SECRET_PRINCIPAL_ID
       : undefined;
 
     if (options.authorizeQuery) {
       await ensurePgParserLoaded();
       forcePrivateCache = true;
-      const hookRequest =
-        postBodyText !== undefined
-          ? new Request(request.url, {
-              method: request.method,
-              headers: request.headers,
-              body: postBodyText,
-              signal: request.signal,
-            })
-          : request;
-
       let authRes: ElectricLiveQueryAuthResult;
       try {
         authRes = await options.authorizeQuery({
-          request: hookRequest,
+          request: request.toWebRequest(),
           url,
           method: request.method,
           sql,
@@ -1103,7 +1053,7 @@ export function createLiveQueryHttpHandler(
       }
 
       if (authRes instanceof Response) {
-        return ensureCorsHeaders(authRes, true);
+        return customResponse(applyCorsToResponse(authRes, null, undefined, true));
       }
       if (authRes === false) {
         return attachExtraHeaders(
@@ -1162,9 +1112,9 @@ export function createLiveQueryHttpHandler(
         if (typeof authRes.principalId === "string" && authRes.principalId.length > 0) {
           principalId = `principal:${authRes.principalId}`;
         } else if (authRes.tablePolicies !== undefined) {
-          principalId = `scope:${createHash("sha256").update(JSON.stringify(authRes.tablePolicies), "utf8").digest("hex").slice(0, 24)}`;
+          principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.tablePolicies), "utf8").digest("hex").slice(0, 24)}`;
         } else if (authRes.andWhere !== undefined) {
-          principalId = `scope:${createHash("sha256").update(JSON.stringify(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
+          principalId = `scope:${createHash("sha256").update(jsonStringifyBigIntSafe(authRes.andWhere), "utf8").digest("hex").slice(0, 24)}`;
         }
         if (authRes.cache === "public") {
           forcePrivateCache = false;
@@ -1172,8 +1122,8 @@ export function createLiveQueryHttpHandler(
         extraAuthHeaders = authRes.headers;
       }
       if (!principalId) {
-        const rawCookieHeader = request.headers.get("cookie");
-        const rawAuthHeader = request.headers.get("authorization");
+        const rawCookieHeader = request.getHeader("cookie");
+        const rawAuthHeader = request.getHeader("authorization");
         if (rawCookieHeader) {
           principalId = `cookie:${createHash("sha256").update(rawCookieHeader, "utf8").digest("hex").slice(0, 24)}`;
         } else if (rawAuthHeader) {
@@ -1185,6 +1135,15 @@ export function createLiveQueryHttpHandler(
     } else if (!principalId) {
       principalId = "anon";
     }
+    // Callers of a shared `ELECTRIC_SECRET` (a trusted backend speaking for all of its users), and
+    // every caller of a server without auth, are one identity that stands for the whole deployment.
+    // A per-identity limit on it would silently become the deployment's limit (#90), so only the
+    // total limit (`maxPersistedQueries`) applies to their queries.
+    const quotaPrincipalId =
+      principalId === SHARED_SECRET_PRINCIPAL_ID ||
+      (!options.authorizeQuery && principalId === "anon")
+        ? undefined
+        : principalId;
 
     if (!sql) {
       return jsonResponse(
@@ -1209,7 +1168,7 @@ export function createLiveQueryHttpHandler(
         const { instance } = await liveQueryManager.getOrCreateQuery({
           sql,
           params,
-          principalId,
+          principalId: quotaPrincipalId,
         });
         return attachExtraHeaders(
           jsonResponse(
@@ -1226,7 +1185,7 @@ export function createLiveQueryHttpHandler(
           forcePrivateCache
         );
       } catch (err) {
-        return mapQueryErrorToResponse(err, effectiveSendCache);
+        return mapQueryErrorToResponse(err, effectiveSendCache, options.onStorageWriteError);
       }
     }
 
@@ -1243,6 +1202,11 @@ export function createLiveQueryHttpHandler(
         400,
         effectiveSendCache
       );
+    }
+
+    const log = postBody?.log ?? url.searchParams.get("log") ?? "full";
+    if (log !== "full" && log !== "changes_only") {
+      return jsonResponse({ message: "log must be full or changes_only" }, 400, effectiveSendCache);
     }
 
     const isLive =
@@ -1280,30 +1244,32 @@ export function createLiveQueryHttpHandler(
         sql,
         params,
         handle: requestedHandle,
-        principalId,
+        principalId: quotaPrincipalId,
       });
       instance = resolved.instance;
       handleStale = resolved.handleStale;
     } catch (err) {
-      return mapQueryErrorToResponse(err, effectiveSendCache);
+      return mapQueryErrorToResponse(err, effectiveSendCache, options.onStorageWriteError);
     }
 
-    if (handleStale) {
+    if (handleStale || instance.isOffsetBelowPurgedWatermark(rawOffset)) {
       return attachExtraHeaders(
-        mustRefetchResponse(instance.handle, effectiveSendCache),
+        mustRefetchPlan(instance.handle, effectiveSendCache),
         extraAuthHeaders,
         forcePrivateCache
       );
     }
 
-    // If log compaction with `purgeTombstones: true` advanced `minValidOffset` past the client's
-    // requested `rawOffset`, instruct the client to re-sync from `offset=-1` via `409 must-refetch`.
-    if (instance.isOffsetBelowPurgedWatermark(rawOffset)) {
-      return attachExtraHeaders(
-        mustRefetchResponse(instance.handle, effectiveSendCache),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
+    if (rawOffset === "-1" && log === "changes_only") {
+      return attachExtraHeaders(initialChangesOnlyPlan({
+        handle: instance.handle,
+        offset: instance.getSnapshotEndOffset(),
+        schemaJson: instance.getSchemaJson(),
+        snapshot: instance.querySnapshotWire(),
+        method: request.method,
+        sendCacheHeaders: effectiveSendCache,
+        ifNoneMatch: request.getHeader("if-none-match"),
+      }), extraAuthHeaders, forcePrivateCache);
     }
 
     const prevCursor = url.searchParams.get("cursor");
@@ -1326,13 +1292,14 @@ export function createLiveQueryHttpHandler(
       readChunkRaw: (afterOffset, limit) => instance.readChunkRaw(afterOffset, limit),
       waitForChanges: (afterOffset, timeoutMs, signal) =>
         instance.waitForChanges(afterOffset, timeoutMs, signal),
+      holdForBacklog: () => liveQueryManager.holdForBacklog(),
       isOffsetBelowPurgedWatermark: (offset) =>
         instance.isOffsetBelowPurgedWatermark(offset),
       recreateOnInvalidation: async () => {
         const fresh = await liveQueryManager.getOrCreateQuery({
           sql,
           params,
-          principalId,
+          principalId: quotaPrincipalId,
         });
         return fresh.instance.handle;
       },
@@ -1341,89 +1308,32 @@ export function createLiveQueryHttpHandler(
       touch: () => instance.touch(),
     };
 
-    // `"now"` jumps immediately to the current tip with an `up-to-date` control message
-    if (rawOffset === "now") {
-      const plan = serveOffsetNowPlan({
-        source: syncSource,
-        method: request.method,
-        sendCacheHeaders: effectiveSendCache,
-        cacheMaxAge,
-        cacheStaleAge,
-        includeEtag: true,
-      });
-      return attachExtraHeaders(
-        syncPlanToWebResponse(plan),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
-    }
-
-    if (isLive && isSse) {
-      const plan = serveLiveSsePlan({
-        source: syncSource,
-        signal: request.signal,
-        afterOffset: rawOffset,
-        limit: defaultPageSize,
-        cursor: prevCursor,
-        heartbeatIntervalMs: sseHeartbeatIntervalMs,
-        sseTimeoutMs,
-        isDraining: () => liveQueryManager.isDraining,
-        sendCacheHeaders: effectiveSendCache,
-        includeOffsetInUpToDate: false,
-        bumpOpOffsetLsn: false,
-        contentType: "text/event-stream; charset=utf-8",
-        accelBufferingNo: true,
-      });
-      return attachExtraHeaders(
-        syncPlanToWebResponse(plan),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
-    }
-
-    if (isLive) {
-      const plan = await serveLiveLongPollPlan({
-        source: syncSource,
-        method: request.method,
-        signal: request.signal,
-        afterOffset: rawOffset,
-        limit: defaultPageSize,
-        cursor: prevCursor,
-        timeoutMs: livePollTimeoutMs,
-        isDraining: liveQueryManager.isDraining,
-        sendCacheHeaders: effectiveSendCache,
-        cacheMaxAge,
-        cacheStaleAge,
-        includeEtag: false,
-      });
-      return attachExtraHeaders(
-        syncPlanToWebResponse(plan),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
-    }
-
-    // Non-live initial / catch-up chunk read (`offset=-1` or concrete offset)
-    const plan = serveNonLiveChunkPlan({
+    const plan = await serveSyncStreamPlan({
       source: syncSource,
       method: request.method,
-      afterOffset: rawOffset,
+      signal: request.getSignal(),
+      offset: rawOffset,
+      live: isLive,
+      liveSse: isSse,
       limit: defaultPageSize,
-      ifNoneMatch: request.headers.get("if-none-match"),
+      cursor: prevCursor,
+      ifNoneMatch: request.getHeader("if-none-match"),
+      livePollTimeoutMs,
+      sseHeartbeatIntervalMs,
+      sseTimeoutMs,
+      isDraining: () => liveQueryManager.isDraining,
       sendCacheHeaders: effectiveSendCache,
       cacheMaxAge,
       cacheStaleAge,
+      includeEtagOnLongPoll: false,
       exposeEtagInCors: true,
+      includeOffsetInSseUpToDate: false,
+      bumpSseOpOffsetLsn: false,
+      sseContentType: "text/event-stream; charset=utf-8",
+      sseAccelBufferingNo: true,
     });
-    if (!plan) {
-      return attachExtraHeaders(
-        syncPlanToWebResponse(mustRefetchPlan(instance.handle, effectiveSendCache)),
-        extraAuthHeaders,
-        forcePrivateCache
-      );
-    }
     return attachExtraHeaders(
-      syncPlanToWebResponse(plan),
+      plan ?? mustRefetchPlan(instance.handle, effectiveSendCache),
       extraAuthHeaders,
       forcePrivateCache
     );
@@ -1440,7 +1350,7 @@ async function handleDeleteLiveQuery(
   secret?: string,
   authorizeQuery?: ElectricLiveQueryAuthFn,
   authorizeDeleteQuery?: LiveQueryHttpHandlerOptions["authorizeDeleteQuery"]
-): Promise<Response> {
+): Promise<SyncResponsePlan> {
   if (!allowQueryDeletion) {
     return jsonResponse(
       { message: "Query deletion is disabled" },
@@ -1474,7 +1384,7 @@ async function handleDeleteLiveQuery(
         false
       );
     }
-    if (res instanceof Response) return ensureCorsHeaders(res);
+    if (res instanceof Response) return customResponse(res);
     if (res !== true) {
       return jsonResponse({ message: "Forbidden" }, 403, false);
     }
@@ -1494,24 +1404,7 @@ async function handleDeleteLiveQuery(
   }
 
   await manager.deleteQuery(handle);
-  return new Response(null, { status: 202, headers: baseCorsHeaders() });
-}
-
-function checkSecretMatch(
-  request: Request,
-  url: URL,
-  secret?: string
-): boolean {
-  if (!secret) return false;
-  const qSecret = url.searchParams.get("secret");
-  const authHeader = request.headers.get("authorization");
-  const bearer = authHeader?.startsWith("Bearer ")
-    ? authHeader.slice(7).trim()
-    : null;
-  return (
-    constantTimeSecretEqual(qSecret, secret) ||
-    constantTimeSecretEqual(bearer, secret)
-  );
+  return { status: 202, headers: baseCorsHeaders(), body: { kind: "empty" } };
 }
 
 function extractQueryParams(
@@ -1529,12 +1422,18 @@ function extractQueryParams(
   }
 
   // Support both `?params=[1,"foo"]` / `?params={"1":"foo"}` AND `?params[1]=foo` (matching `/v1/shape`!)
-  const indexedRecord: Record<string, unknown> = {};
+  const indexedRecord: Record<string, unknown> = Object.create(null);
   let hasIndexed = false;
   for (const [k, v] of url.searchParams.entries()) {
-    const m = /^params\[(\d+)\]$/.exec(k);
+    const m = /^params\[([^\]]+)\]$/.exec(k);
     if (m) {
-      indexedRecord[m[1]!] = v;
+      const idxKey = m[1]!;
+      if (FORBIDDEN_PARAM_KEYS.has(idxKey) || !/^[1-9]\d*$/.test(idxKey)) {
+        throw new LiveSqlValidationError(
+          `Query parameter keys must be positive sequential integers starting at 1 (got "${idxKey}")`
+        );
+      }
+      indexedRecord[idxKey] = v;
       hasIndexed = true;
     }
   }
@@ -1554,32 +1453,18 @@ function extractQueryParams(
   throw new Error("`params` query parameter must be a JSON array or object");
 }
 
-function mustRefetchResponse(
-  newHandle: string,
-  sendCacheHeaders: boolean
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
-  headers.set(SHAPE_HANDLE_HEADER, newHandle);
-  headers.set(
-    "cache-control",
-    sendCacheHeaders ? "no-store" : "max-age=0, private, must-revalidate"
-  );
-  const body = JSON.stringify([{ headers: { control: "must-refetch" } }]);
-  return new Response(body, { status: 409, headers });
-}
-
 function mapQueryErrorToResponse(
   err: unknown,
-  sendCacheHeaders: boolean
-): Response {
+  sendCacheHeaders: boolean,
+  onStorageWriteError?: () => void
+): SyncResponsePlan {
   if (err instanceof SnapshotWalBufferOverflowError) {
     const res = jsonResponse(
       { message: err.message },
       err.statusCode,
       sendCacheHeaders
     );
-    res.headers.set("retry-after", "1");
+    res.headers["retry-after"] = "1";
     return res;
   }
   if (
@@ -1590,8 +1475,65 @@ function mapQueryErrorToResponse(
   }
   if (err instanceof LiveQueryQuotaExceededError) {
     const res = jsonResponse({ message: err.message }, err.statusCode, false);
-    res.headers.set("retry-after", "1");
+    res.headers["retry-after"] = "1";
     return res;
+  }
+  if (err instanceof DbConfigurationError && err.type === "table_lock_timeout") {
+    // Another session holds one of the query's tables; nothing is wrong with the request.
+    const res = jsonResponse({ message: err.message }, 503, sendCacheHeaders);
+    res.headers["retry-after"] = String(Math.max(1, Math.ceil((err.retryAfterMs ?? 1000) / 1000)));
+    return res;
+  }
+  if (err instanceof DbConfigurationError && err.type === "unsupported_table") {
+    // A table the server will not publish (#110): the request asks for it, so it is the
+    // request that cannot be served.
+    return jsonResponse({ message: err.message }, 400, sendCacheHeaders);
+  }
+  // The server's store could not write (volume full, I/O error, #130): the server's
+  // condition, not the request's. The SQLite text goes to the log, not the client.
+  if (isStorageWriteError(err)) {
+    onStorageWriteError?.();
+    console.error(
+      JSON.stringify({
+        level: "warn",
+        msg: "live query could not be stored",
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    const res = jsonResponse(
+      { message: "Storage is temporarily unavailable, retry shortly" },
+      503,
+      false
+    );
+    res.headers["retry-after"] = "1";
+    return res;
+  }
+  // Postgres unreachable, refusing TLS, restarting or out of connections. The driver's
+  // text names the database host and TLS settings, so it goes to the log, not the client.
+  if (isTransientDatabaseError(err)) {
+    console.error(
+      JSON.stringify({
+        level: "warn",
+        msg: "live query could not reach the database",
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    const res = jsonResponse(
+      { message: "Database is temporarily unavailable, retry shortly" },
+      503,
+      false
+    );
+    res.headers["retry-after"] = "1";
+    return res;
+  }
+  // Backstop for the nesting limit in `parseLiveSelectSync`: a statement that still
+  // overflows the stack in some walk is too complex, which is the request's fault.
+  if (err instanceof RangeError && /call stack/i.test(err.message)) {
+    return jsonResponse(
+      { message: "Live SQL query is too deeply nested" },
+      400,
+      sendCacheHeaders
+    );
   }
   const message = err instanceof Error ? err.message : String(err);
   if (/does not exist/i.test(message)) {
@@ -1604,36 +1546,32 @@ function jsonResponse(
   payload: unknown,
   status: number,
   sendCacheHeaders = true
-): Response {
-  const headers = new Headers(baseCorsHeaders());
-  headers.set("content-type", "application/json; charset=utf-8");
-  if (!sendCacheHeaders || status >= 400) {
-    headers.set("cache-control", "no-store");
-  }
-  return new Response(JSON.stringify(payload), { status, headers });
+): SyncResponsePlan {
+  return jsonPlan(payload, status, !sendCacheHeaders || status >= 400 ? false : undefined);
+}
+
+function customResponse(response: Response): SyncResponsePlan {
+  return { status: response.status, headers: {}, body: { kind: "web-response", response } };
 }
 
 function attachExtraHeaders(
-  response: Response,
+  plan: SyncResponsePlan,
   extra?: Record<string, string>,
   varyAuthorization = false
-): Response {
-  if (!extra && !varyAuthorization) return response;
-  const headers = new Headers(response.headers);
+): SyncResponsePlan {
+  if (!extra && !varyAuthorization) return plan;
+  const { headers } = plan;
   if (extra) {
-    for (const [k, v] of Object.entries(extra)) {
-      headers.set(k, v);
-    }
+    const overrides = new Headers();
+    for (const [key, value] of Object.entries(extra)) overrides.set(key, value);
+    for (const [key, value] of overrides) headers[key] = value;
   }
   if (varyAuthorization) {
-    appendHeaderToken(headers, "vary", "Authorization");
+    headers.vary = mergeHeaderToken(headers.vary, "Authorization");
   }
-  if (headers.has("etag")) {
-    appendHeaderToken(headers, "access-control-expose-headers", "etag");
+  if (headers.etag) {
+    const expose = "access-control-expose-headers";
+    headers[expose] = mergeHeaderToken(headers[expose], "etag");
   }
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  return plan;
 }

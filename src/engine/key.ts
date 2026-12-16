@@ -41,6 +41,14 @@ export function parseTableIdentifier(
   if (!rawTable || rawTable.trim() === "") {
     throw new ShapeValidationError("table", "can't be blank");
   }
+  // Postgres cannot store a NUL byte in an identifier (or any text), and one inside a query
+  // is a protocol violation, so reject it here rather than send it.
+  if (rawTable.includes("\0")) {
+    throw new ShapeValidationError("table", "must not contain a NUL character");
+  }
+  if (explicitSchema?.includes("\0")) {
+    throw new ShapeValidationError("schema", "must not contain a NUL character");
+  }
 
   if (explicitSchema !== undefined) {
     const schema = parseSingleIdentifier(explicitSchema, "schema");

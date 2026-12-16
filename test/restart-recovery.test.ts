@@ -99,7 +99,7 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
       }
       await sleep(50);
     }
-    throw new Error("electric-ts did not become healthy");
+    throw new Error("Slipstream did not become healthy");
   }
 
   async function slotActive(): Promise<boolean> {
@@ -335,7 +335,7 @@ describe("kill-and-restart with on-disk SQLite (live Postgres)", { skip: !pgAvai
         if (signal === "SIGTERM") {
           assert.equal(exitCode, 0, service.logs.join(""));
           assert.ok(stopMs < 5_000, `graceful stop took ${stopMs}ms`);
-          assert.match(service.logs.join(""), /electric-ts stopped/);
+          assert.match(service.logs.join(""), /Slipstream stopped/);
           // The slot is released for the next instance.
           assert.equal(await slotActive(), false);
         }
