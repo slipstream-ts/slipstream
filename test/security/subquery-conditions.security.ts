@@ -16,7 +16,8 @@
  *
  * Each condition is also read a third way: at the top level of a filter that has a subquery
  * somewhere else, `(<condition>) AND id IN (SELECT id FROM other)`. Adding an access rule
- * to a filter must not change what the rest of the filter matches.
+ * to a filter must not change what the rest of the filter matches. And a fourth way: as the
+ * WHERE of a live query, `SELECT id FROM t WHERE <condition>`.
  */
 
 import assert from "node:assert/strict";
@@ -28,13 +29,13 @@ import { ShapeMirror } from "./mirror.ts";
 const pgAvailable = await probeLivePostgres();
 
 const ISSUE = "#310";
-const GAP = `in a filter with a subquery, a typed value written in another valid form is compared as text (${ISSUE})`;
+const GAP = `in a filter with a subquery and in a live query, a typed value written in another valid form is compared as text (${ISSUE}, #108)`;
 
 type Admin = Awaited<ReturnType<typeof openAdmin>>;
 
 const UPPER = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
 
-/** Conditions on the typed table. `true` marks those that select other rows inside or beside a subquery today. */
+/** Conditions on the typed table. `true` marks those that select other rows inside or beside a subquery and in a live query today. */
 const CONDITIONS: Array<[condition: string, gapInside?: boolean]> = [
   [`u = '${UPPER}'`, true],
   ["u = $1", true],
@@ -116,7 +117,7 @@ interface Check {
   label: string;
   where: string;
   table: "typed" | "outer";
-  place: "top" | "inside" | "beside";
+  place: "top" | "inside" | "beside" | "live";
   gap: boolean;
 }
 
@@ -125,6 +126,8 @@ const CHECKS: Check[] = CONDITIONS.flatMap(([condition, gapInside]): Check[] => 
   { label: `inside a subquery: ${condition}`, where: `id IN (SELECT id FROM {t} WHERE ${condition})`, table: "outer", place: "inside", gap: gapInside === true },
   // The same top-level condition in a filter that also has a subquery: the whole filter is then read by the other evaluator.
   { label: `beside a subquery: ${condition}`, where: `(${condition}) AND id IN (SELECT id FROM {o})`, table: "typed", place: "beside", gap: gapInside === true },
+  // And as the WHERE of a live query, which the same evaluator reads.
+  { label: `in a live query: ${condition}`, where: condition, table: "typed", place: "live", gap: gapInside === true },
 ]);
 
 describe("a condition selects the same rows inside or beside a subquery as at the top level", { skip: !pgAvailable && "needs a live Postgres" }, () => {
@@ -148,10 +151,12 @@ describe("a condition selects the same rows inside or beside a subquery as at th
   const COLUMNS = "u, n, f, iv, ts, tn, d, tm, b, by, j, i, bi, a, ia, vc, r, tz, nm";
 
   const paramsOf = (check: Check): Record<string, string> => ({
-    table: check.table === "typed" ? t : o,
-    where: check.where.replaceAll("{t}", `"${t}"`).replaceAll("{o}", `"${o}"`),
+    ...(check.place === "live"
+      ? { sql: `SELECT id FROM "${t}" WHERE ${check.where}` }
+      : { table: check.table === "typed" ? t : o, where: check.where.replaceAll("{t}", `"${t}"`).replaceAll("{o}", `"${o}"`) }),
     ...(check.where.includes("$1") ? { "params[1]": UPPER } : {}),
   });
+  const routeOf = (check: Check): string => (check.place === "live" ? "/v1/query" : "/v1/shape");
   const truthOf = (check: Check): string =>
     `SELECT id::text AS id FROM "${check.table === "typed" ? t : o}" WHERE ${check.where.replaceAll("{t}", `"${t}"`).replaceAll("{o}", `"${o}"`).replaceAll("$1", `'${UPPER}'`)}`;
 
@@ -194,7 +199,7 @@ describe("a condition selects the same rows inside or beside a subquery as at th
     await admin.query(`INSERT INTO "${t}" (id) VALUES (3)`);
     server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
 
-    const followers = CHECKS.map((check) => new ShapeMirror(port, paramsOf(check), "/v1/shape"));
+    const followers = CHECKS.map((check) => new ShapeMirror(port, paramsOf(check), routeOf(check)));
     for (const [k, check] of CHECKS.entries()) await compare(check, followers[k]!, "at first sync");
 
     // Two rows arrive, the empty row takes the first set of values, and the first row takes the second set.
@@ -204,7 +209,7 @@ describe("a condition selects the same rows inside or beside a subquery as at th
     // The checks that are right show when the writes have arrived; after that a follower gets a moment each.
     for (const [k, check] of CHECKS.entries()) if (!check.gap) await compare(check, followers[k]!, "after the writes", 15_000);
     for (const [k, check] of CHECKS.entries()) if (check.gap) await compare(check, followers[k]!, "after the writes", 1_000);
-    for (const check of CHECKS) await compare(check, new ShapeMirror(port, paramsOf(check), "/v1/shape"), "for a new client");
+    for (const check of CHECKS) await compare(check, new ShapeMirror(port, paramsOf(check), routeOf(check)), "for a new client");
   });
 
   after(async () => {
