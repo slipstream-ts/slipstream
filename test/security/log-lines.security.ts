@@ -11,6 +11,8 @@
  *    without the secret, over HTTP and over TLS: a caller cannot flood the log.
  * 3. Names that reach the log from Postgres (a table whose name holds a line break and an
  *    escape sequence) stay inside one line, escaped.
+ * 4. The log is not a way to stop the server either: when whatever reads it goes away (a log
+ *    shipper at the end of a pipe that crashed), the server keeps running.
  */
 
 import assert from "node:assert/strict";
@@ -19,7 +21,8 @@ import { after, before, describe, it } from "node:test";
 import tls from "node:tls";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { openAdmin, qs, rawRequest, request, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { knownGap, openAdmin, qs, rawRequest, request, rowsOf, SERVER_RUNTIME, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { ShapeMirror, type Row } from "./mirror.ts";
 import { makeCertificates, opensslAvailable, type TestCertificates } from "./tls-certs.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -235,5 +238,52 @@ describe("the HTTPS port's log cannot be written by a caller", { skip: !pgAvaila
     assert.ok(lines.length <= MAX_LINES_FOR_A_FLOOD, `${lines.length} lines, the first: ${lines[0]?.slice(0, 300)}`);
     assert.deepEqual(malformed(linesOf(server)), []);
     assert.equal((await server.health()).ok, true, "the server stopped answering");
+  });
+});
+
+/** On Node the next log line ends the server with an uncaught EPIPE. Bun keeps running. */
+const LOST_READER_GAP = SERVER_RUNTIME === "node" ? knownGap("#323: on Node the server exits at its next log line once the reader of its log is gone") : {};
+
+describe("the reader of the server's log goes away", { skip: !pgAvailable }, () => {
+  const tag = uniqueTag();
+  const t = `ll_r_${tag}`;
+  let admin: PostgresWireClient;
+  let server: TargetServer;
+  let follower: ShapeMirror;
+
+  before(async () => {
+    admin = await openAdmin();
+    await admin.query(`CREATE TABLE "${t}" (id int PRIMARY KEY, v text)`);
+    server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
+    follower = new ShapeMirror(() => server.port, { table: t });
+    await follower.catchUp();
+  });
+
+  after(async () => {
+    await server?.stop().catch(() => {});
+    await server?.dropReplicationObjects(admin).catch(() => {});
+    await admin?.query(`DROP TABLE IF EXISTS "${t}"`).catch(() => {});
+    await admin?.close();
+  });
+
+  it("the server keeps running when the reader of its log goes away, and still reconnects to Postgres", LOST_READER_GAP, async () => {
+    server.loseLogReader();
+    await sleep(300);
+    assert.equal(server.ended(), undefined, "the server ended as soon as the reader was gone");
+    // Losing the replication connection makes the server write a warning, twice.
+    for (let round = 0; round < 2; round++) {
+      await rowsOf(admin, `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name LIKE '%${server.streamId}' AND active_pid IS NOT NULL`);
+      await sleep(1_500);
+      assert.equal(server.ended(), undefined, `the server ended (${server.ended()}) when it had a warning to write`);
+    }
+    await admin.query(`INSERT INTO "${t}" VALUES (1, 'written after the reader was gone')`);
+    let arrived = false;
+    for (const deadline = Date.now() + 10_000; Date.now() < deadline && !arrived; await sleep(200)) {
+      await follower.catchUp();
+      arrived = [...follower.rows.values()].some((row) => (row as Row).v === "written after the reader was gone");
+    }
+    assert.ok(arrived, "the row written after the reconnect did not reach the follower");
+    assert.equal(follower.refetches, 0, "the follower was made to start over");
+    assert.equal((await server.health()).ok, true);
   });
 });

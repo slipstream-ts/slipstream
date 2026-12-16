@@ -436,6 +436,22 @@ export class TargetServer {
   }
 
   /**
+   * Whatever was reading the server's log goes away: a log shipper at the end of a pipe that
+   * crashed, a terminal that was closed. From now on the server's writes to stdout and
+   * stderr fail. `logs()` keeps what was written before.
+   */
+  loseLogReader(): void {
+    this.proc.stdout?.destroy();
+    this.proc.stderr?.destroy();
+  }
+
+  /** How the server ended ("code 1", "signal SIGKILL"), or undefined while it runs. */
+  ended(): string | undefined {
+    if (this.proc.exitCode !== null) return `code ${this.proc.exitCode}`;
+    return this.proc.signalCode !== null ? `signal ${this.proc.signalCode}` : undefined;
+  }
+
+  /**
    * CPU time the server process has used so far, all threads, in milliseconds
    * (0 when it cannot be read). Unlike wall time it does not grow while the process waits.
    */
