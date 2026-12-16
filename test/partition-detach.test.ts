@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { PgOutputTransactionAssembler } from "../src/pg/ingestor.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   isChangeMessage,
   type RelationInfo,
@@ -59,7 +59,7 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
     });
 
     const manager = new ShapeManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: {
         async queryTableSnapshot(def) {
           if (def.table === "events") {
@@ -233,7 +233,7 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
     // 3. Vanished partition (dropped before getRelationInfoByOid runs -> returns null) also evicts cleanly
     let euDropped = false;
     const managerDrop = new ShapeManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: {
         async queryTableSnapshot() {
           return { relation: getRootRel(), lsn: 200n, rows: [...euRows] };
@@ -273,7 +273,7 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
     // and invalidates root shapes even before any WAL Relation frame arrives.
     usAttached = true;
     const managerPubDrop = new ShapeManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: {
         async queryTableSnapshot() {
           return { relation: getRootRel(), lsn: 300n, rows: [...usRows, ...euRows] };
@@ -333,7 +333,7 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
     });
 
     const manager = new ShapeManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: {
         async queryTableSnapshot(def) {
           if (def.table === "events") {
@@ -457,7 +457,7 @@ describe("Detached & Vanished Partition Eviction (#4583)", () => {
     // 3. Same guarantee when only `rootShape` exists (child OID 60001 was never snapshot-seeded before its first WAL Relation frame).
     catalogDroppedColumn = false;
     const managerRootOnly = new ShapeManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider: {
         async queryTableSnapshot() {
           return { relation: getRootRel(), lsn: 200n, rows: [] };

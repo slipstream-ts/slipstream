@@ -4,9 +4,9 @@ import { GeistMono } from "geist/font/mono";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "electric-ts — Own Your Postgres Sync Engine",
+  title: "Slipstream — Own Your Postgres Sync Engine",
   description:
-    "Zero-dependency TypeScript & Node 24 Postgres sync engine with built-in auth, row-level scoping, and node:sqlite persistence.",
+    "TypeScript & Node 24 Postgres sync engine with built-in auth, row-level scoping, and node:sqlite persistence.",
 };
 
 export default function RootLayout({

@@ -248,13 +248,11 @@ describe("Partitioned Tables & Multi-Level Subquery Shapes", () => {
         ["t-1", "t-3"]
       );
 
-      // Verify initial t-1 has `tags` and `active_conditions`
+      // Verify initial t-1 is delivered
       const t1Insert = rawLogMessages.find(
         (m) => isChangeMessage(m) && m.value.id === "t-1"
       );
       assert.ok(t1Insert && isChangeMessage(t1Insert));
-      assert.equal(t1Insert.headers.tags?.length, 1);
-      assert.deepEqual(t1Insert.headers.active_conditions, [true, false]);
 
       // Upgrade `org-2` from 'free' -> 'pro' at the root of the 3-level hierarchy!
       // Cascades `orgs` -> `projects` (`proj-2` moves in) -> `tasks` (`t-2` moves in, `t-3` updates active_conditions to `[true, true]`)!
@@ -315,7 +313,11 @@ describe("Partitioned Tables & Multi-Level Subquery Shapes", () => {
       );
       assert.equal(
         rawLogMessages.some(
-          (m) => isEventMessage(m) && m.headers.event === "move-out"
+          (m) =>
+            (isEventMessage(m) && m.headers.event === "move-out") ||
+            (isChangeMessage(m) &&
+              m.headers.operation === "delete" &&
+              m.value.id === "t-1")
         ),
         true
       );

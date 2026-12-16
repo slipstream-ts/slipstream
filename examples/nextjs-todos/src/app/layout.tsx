@@ -13,9 +13,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Tasks · electric-ts + Next.js + shadcn/ui",
+  title: "Tasks · Slipstream + Next.js + shadcn/ui",
   description:
-    "Minimal real-time Next.js + shadcn/ui Todos example synced via electric-ts and @electric-sql/client.",
+    "Minimal real-time Next.js + shadcn/ui Todos example synced via Slipstream and @electric-sql/client.",
 };
 
 const THEME_INIT_SCRIPT = `

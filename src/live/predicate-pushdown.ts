@@ -35,7 +35,8 @@ import type {
   SelectStmt,
   TypeCast,
 } from "libpg-query";
-import { JSON_NULL } from "../pg/oids.ts";
+import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
+export { hashLiveRowKeyShort } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
 import {
   decodeAConst,
@@ -50,11 +51,10 @@ import {
   canonicalValueKey,
   evalSqlExpr,
   evalSqlPredicate,
+  findColumnIndex,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
-  SqlRowTuple,
-  SqlTimestamp,
   type ColumnSlot,
   type EvalContext,
   type TupleValues,
@@ -100,72 +100,6 @@ export interface StatelessLinearPlan {
   computeKeyFromPartialBaseRow(partialCoercedRow: RowData): string | null;
   /** Computes the canonical tuple sort key for an already-projected `RowData` (for deterministic `?format=rows` ordering). */
   computeOutputTupleKey(outputRow: RowData): string;
-}
-
-/** Deterministic 64-bit FNV-1a hex matching `sql-compiler.ts` `hashShort` 1:1. */
-export function hashLiveRowKeyShort(s: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    h1 ^= c;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= c + (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return (
-    (h1 >>> 0).toString(16).padStart(8, "0") +
-    (h2 >>> 0).toString(16).padStart(8, "0")
-  );
-}
-
-function normalizeOutputValue(
-  val: unknown,
-  isScalarJsonCol = false,
-  forWire = false
-): unknown {
-  if (val === null || val === undefined) return null;
-  if (val === JSON_NULL) {
-    return forWire && isScalarJsonCol ? "null" : null;
-  }
-  if (val instanceof SqlTimestamp) {
-    return forWire && isScalarJsonCol ? JSON.stringify(val.raw) : val.raw;
-  }
-  if (forWire && isScalarJsonCol && typeof val === "string") {
-    return JSON.stringify(val);
-  }
-  if (val instanceof SqlRowTuple) {
-    return val.elements.map((el) => normalizeOutputValue(el, false, false));
-  }
-  if (typeof val === "bigint") {
-    const asNum = Number(val);
-    return Number.isSafeInteger(asNum) ? asNum : val.toString(10);
-  }
-  if (Array.isArray(val)) {
-    return val.map((el) => normalizeOutputValue(el, false, false));
-  }
-  if (typeof val === "object" && !(val instanceof Date)) {
-    const rec = val as Record<string, unknown>;
-    let mutated = false;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rec)) {
-      const norm = normalizeOutputValue(v, false, false);
-      if (norm !== v) mutated = true;
-      out[k] = norm;
-    }
-    return mutated ? out : val;
-  }
-  return val;
-}
-
-function canonicalTupleKey(tuple: TupleValues): string {
-  let out = "[";
-  for (let i = 0; i < tuple.length; i++) {
-    if (i > 0) out += ",";
-    out += canonicalValueKey(tuple[i]);
-  }
-  out += "]";
-  return out;
 }
 
 // ============================================================================
@@ -260,9 +194,7 @@ export function tryCompileStatelessLinearQuery(options: {
   if (innerProjectedCols) {
     const projectedRelIndices: number[] = [];
     for (const projCol of innerProjectedCols) {
-      const relIdx = relation.columns.findIndex(
-        (c) => c.name.toLowerCase() === projCol.toLowerCase()
-      );
+      const relIdx = findColumnIndex(relation.columns, projCol);
       if (relIdx < 0) return null;
       projectedRelIndices.push(relIdx);
     }
@@ -593,7 +525,8 @@ interface AliasBinding {
   readonly table: string;
   readonly tableKey: string;
   readonly hasColumnAliases: boolean;
-  readonly allowedColumnsLower?: ReadonlySet<string>;
+  /** Columns a `(SELECT a, b FROM t) AS x` wrapper keeps, matched as `findColumnIndex` does. */
+  readonly allowedColumns?: ReadonlyArray<{ name: string }>;
 }
 
 /**
@@ -669,7 +602,7 @@ export function extractTablePushdownPredicates(options: {
 
   const perTableConjuncts = new Map<
     string,
-    { binding: AliasBinding; conjuncts: Node[] }
+    { binding: Pick<AliasBinding, "schema" | "table">; conjuncts: Node[] }
   >();
 
   const addCandidateConjunct = (
@@ -705,11 +638,9 @@ export function extractTablePushdownPredicates(options: {
           const rel = options.knownRelations.get(b.tableKey);
           if (!rel) return;
           if (
-            (!b.allowedColumnsLower ||
-              b.allowedColumnsLower.has(ref.column.toLowerCase())) &&
-            rel.columns.some(
-              (c) => c.name.toLowerCase() === ref.column.toLowerCase()
-            )
+            (!b.allowedColumns ||
+              findColumnIndex(b.allowedColumns, ref.column) >= 0) &&
+            findColumnIndex(rel.columns, ref.column) >= 0
           ) {
             if (matched) return; // Ambiguous across multiple tables
             matched = b;
@@ -730,9 +661,9 @@ export function extractTablePushdownPredicates(options: {
     if (!targetBinding) return;
     if (targetBinding.hasColumnAliases) return;
     if ((occurrenceCounts.get(targetBinding.tableKey) ?? 0) !== 1) return;
-    if (targetBinding.allowedColumnsLower) {
+    if (targetBinding.allowedColumns) {
       for (const ref of refs) {
-        if (!targetBinding.allowedColumnsLower.has(ref.column.toLowerCase())) {
+        if (findColumnIndex(targetBinding.allowedColumns, ref.column) < 0) {
           return;
         }
       }
@@ -742,11 +673,7 @@ export function extractTablePushdownPredicates(options: {
     const knownRel = options.knownRelations?.get(targetBinding.tableKey);
     if (knownRel) {
       for (const ref of refs) {
-        if (
-          !knownRel.columns.some(
-            (c) => c.name.toLowerCase() === ref.column.toLowerCase()
-          )
-        ) {
+        if (findColumnIndex(knownRel.columns, ref.column) < 0) {
           return;
         }
       }
@@ -779,12 +706,7 @@ export function extractTablePushdownPredicates(options: {
           valid = false;
           break;
         }
-        if (
-          knownRel &&
-          !knownRel.columns.some(
-            (c) => c.name.toLowerCase() === ref.column.toLowerCase()
-          )
-        ) {
+        if (knownRel && findColumnIndex(knownRel.columns, ref.column) < 0) {
           valid = false;
           break;
         }
@@ -812,6 +734,33 @@ export function extractTablePushdownPredicates(options: {
     const onlySet = new Set([cand.binding.aliasLower]);
     for (const conj of splitAndConjuncts(cand.onNode)) {
       addCandidateConjunct(conj, onlySet, null);
+    }
+  }
+
+  // For WHERE fk IN (SELECT id FROM parent WHERE owner = 7 AND ...),
+  // partition parent snapshots and WAL by owner too. Require a known local
+  // int4 column, since unqualified names in a subquery can refer to outer rows.
+  const link = stmt.whereClause && "SubLink" in stmt.whereClause && stmt.whereClause.SubLink;
+  const sub = link && link.subLinkType === "ANY_SUBLINK" && !link.operName?.length && link.subselect;
+  const inner = sub && "SelectStmt" in sub && sub.SelectStmt;
+  const from = inner && inner.fromClause?.length === 1 && inner.fromClause[0];
+  const rv = from && "RangeVar" in from && from.RangeVar;
+  if (inner && inner.whereClause && rv && !rv.alias?.colnames && !stmt.withClause && !inner.withClause) {
+    const tableKey = `${rv.schemaname || defaultSchema}.${rv.relname}`;
+    const rel = options.knownRelations?.get(tableKey);
+    // A move into the partition must be reconstructible even when the old
+    // row was never stored. Stay on the general path for TOAST-capable tables.
+    if (rel && occurrenceCounts.get(tableKey) === 1 &&
+        rel.columns.every(c => !c.dimensions && [16, 20, 21, 23, 2950].includes(c.typeOid))) {
+      const conjuncts = splitAndConjuncts(inner.whereClause).filter((conj) => {
+        const eq = extractSingleColumnEqualityCandidate(conj, options.params);
+        if (!eq || typeof eq.rawValue !== "number" || !Number.isInteger(eq.rawValue) ||
+            eq.rawValue < -2147483648 || eq.rawValue > 2147483647) return false;
+        const refs = collectColumnRefsInExpr(conj);
+        if (refs.length !== 1 || refs[0]!.qualifier) return false;
+        return rel.columns.some(c => c.name === eq.column && c.typeOid === 23 && !c.dimensions);
+      });
+      if (conjuncts.length) perTableConjuncts.set(tableKey, { binding: rel, conjuncts });
     }
   }
 
@@ -1132,8 +1081,8 @@ function analyzeFromTreeForPushdown(
       hasColumnAliases: Boolean(
         unwrapped.outerColNames && unwrapped.outerColNames.length > 0
       ),
-      allowedColumnsLower: unwrapped.projectedColumns
-        ? new Set(unwrapped.projectedColumns.map((c) => c.toLowerCase()))
+      allowedColumns: unwrapped.projectedColumns
+        ? unwrapped.projectedColumns.map((name) => ({ name }))
         : undefined,
     };
     const innerAliasOriginal = rv.alias?.aliasname ?? relname;

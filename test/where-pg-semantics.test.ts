@@ -12,13 +12,6 @@ import { startElectricServer, type RunningElectricServer } from "../src/http/ser
 import { PostgresWireClient } from "../src/pg/wire.ts";
 import type { PgCollationInfo, RelationInfo, RowData } from "../src/types.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
-import {
-  buildMoveOutPatterns,
-  compileSubqueryPlan,
-  computeRowSubqueryMetadata,
-  doesTagMatchPattern,
-  makeSubqueryValueHash,
-} from "../src/engine/subquery-tags.ts";
 import { PgNumeric, compareCodePoints, formatPgFloat } from "../src/where/numeric.ts";
 import { toFloatValue } from "../src/where/typing.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
@@ -891,7 +884,12 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     let offset = first.headers.get("electric-offset")!;
     type Msg = {
       value?: { id: string };
-      headers: { tags?: string[]; event?: string; patterns?: Array<{ pos: number; value: string }> };
+      headers: {
+        operation?: string;
+        tags?: string[];
+        event?: string;
+        patterns?: Array<{ pos: number; value: string }>;
+      };
     };
     const poll = async (until: (m: Msg) => boolean, ms = 10_000): Promise<Msg[]> => {
       const seen: Msg[] = [];
@@ -908,21 +906,18 @@ describe("Collation lookup against live Postgres (#17)", { skip: !pgOk }, () => 
     await admin.query(`INSERT INTO "${schema}".bills VALUES (1, 1.500)`);
     const inserted = (await poll((m) => m.value?.id === "1")).find((m) => m.value?.id === "1");
     assert.ok(inserted, "the row is delivered");
-    const tags = inserted.headers.tags ?? [];
-    assert.equal(tags.length, 1);
     // One of the two equal dependency values goes: the row still matches, nothing moves out.
     await admin.query(`DELETE FROM "${schema}".fees WHERE id = 1`);
     await admin.query(`INSERT INTO "${schema}".bills VALUES (2, 7)`); // a marker that is filtered out
-    const quiet = await poll((m) => m.headers.event === "move-out", 1_500);
-    assert.deepEqual(quiet.filter((m) => m.headers.event === "move-out"), []);
-    // The last one goes: the move-out pattern must be the tag the row was given.
+    const isRemoval = (m: Msg) =>
+      m.headers.event === "move-out" ||
+      (m.headers.operation === "delete" && m.value?.id === "1");
+    const quiet = await poll(isRemoval, 1_500);
+    assert.deepEqual(quiet.filter(isRemoval), []);
+    // The last one goes: the row is removed from the shape.
     await admin.query(`DELETE FROM "${schema}".fees WHERE id = 2`);
-    const moved = (await poll((m) => m.headers.event === "move-out")).find((m) => m.headers.event === "move-out");
-    assert.ok(moved, "a move-out is delivered");
-    assert.ok(
-      moved.headers.patterns!.some((p) => tags[0]!.split("|")[p.pos] === p.value),
-      `no pattern ${JSON.stringify(moved.headers.patterns)} matches the row's tag ${tags[0]}`
-    );
+    const moved = (await poll(isRemoval)).find(isRemoval);
+    assert.ok(moved, "removal of bill 1 is delivered");
     const [left] = await admin.query(
       `SELECT id FROM "${schema}".bills WHERE n IN (SELECT x FROM "${schema}".fees)`
     );
@@ -1246,114 +1241,6 @@ describe("WHERE evaluator: fourteenth review of #27", () => {
 });
 
 describe("WHERE evaluator: sixteenth review of #27", () => {
-  it("move-out patterns are made from the key the rows were tagged with", () => {
-    const STACK = "stack";
-    const HANDLE = "dep-handle";
-    const setup = (where: string, types: string[]) => {
-      const filter = compileWhereClause(where);
-      filter.subqueries[0]!.columnTypes = types;
-      const plan = compileSubqueryPlan(filter.ast, STACK);
-      const tagOf = (row: RowData, keys: string[]): string | undefined =>
-        computeRowSubqueryMetadata({
-          plan,
-          row: { id: "1", ...row },
-          relation: rel,
-          subqueryValues: new Map([[0, new Set(keys)]]),
-          depHandles: new Map([[0, HANDLE]]),
-        }).tags[0];
-      const patterns = (removed: string[], remaining: string[]) =>
-        buildMoveOutPatterns({
-          plan,
-          dependencyIndex: 0,
-          depHandle: HANDLE,
-          removedNamespacedValues: removed,
-          relation: rel,
-          remainingNamespacedValues: new Set(remaining),
-        });
-      return { tagOf, patterns };
-    };
-    const movesOut = (
-      where: string,
-      types: string[],
-      row: RowData,
-      depKey: string
-    ): boolean => {
-      const { tagOf, patterns } = setup(where, types);
-      const tag = tagOf(row, [depKey]);
-      assert.ok(tag, `${where}: the row is tagged`);
-      return patterns([depKey], []).some((p) => doesTagMatchPattern(tag, p));
-    };
-
-    // numeric: 1.5 and 1.50 are one value
-    assert.equal(movesOut("n IN (SELECT x FROM child)", ["numeric"], { n: "1.5" }, "v:1.50"), true);
-    assert.equal(movesOut("n IN (SELECT x FROM child)", ["numeric"], { n: "1.500" }, "v:1.5"), true);
-    assert.equal(movesOut("i IN (SELECT x FROM child)", ["numeric"], { i: "1" }, "v:1.0"), true);
-    // a real next to a float8 is compared as the float8 it widens to
-    assert.equal(
-      movesOut("r IN (SELECT x FROM child)", ["float8"], { r: "1e-05" }, "v:9.999999747378752e-06"),
-      true
-    );
-    assert.equal(movesOut("f IN (SELECT x FROM child)", ["float8"], { f: "0" }, "v:-0"), true);
-    assert.equal(
-      movesOut("f IN (SELECT x FROM child)", ["int8"], { f: "9.007199254740992e+15" }, "v:9007199254740993"),
-      true
-    );
-    // a cast on the SELECT target is applied to the dependency value first
-    assert.equal(
-      movesOut("f IN (SELECT x::float8 FROM child)", ["float4"], { f: "9.999999747378752e-06" }, "v:1e-05"),
-      true
-    );
-    assert.equal(movesOut("i IN (SELECT x::int FROM child)", ["numeric"], { i: "2" }, "v:1.5"), true);
-    // composite keys, with one number column
-    assert.equal(
-      movesOut("(i, n) IN (SELECT x, y FROM child)", ["int4", "numeric"], { i: "1", n: "1.5" }, '["v:1","v:1.50"]'),
-      true
-    );
-    assert.equal(
-      movesOut("(t, n) IN (SELECT x, y FROM child)", ["text", "numeric"], { t: "a", n: "2" }, '["v:a","v:2.00"]'),
-      true
-    );
-
-    // Two dependency values that are equal: the row stays until the last one is gone.
-    const both = setup("n IN (SELECT x FROM child)", ["numeric"]);
-    const tag = both.tagOf({ n: "1.500" }, ["v:1.5", "v:1.50"])!;
-    assert.deepEqual(both.patterns(["v:1.50"], ["v:1.5"]), []);
-    assert.deepEqual(both.patterns(["v:1.5"], ["v:1.50"]), []);
-    assert.equal(both.patterns(["v:1.5"], ["v:2"]).some((p) => doesTagMatchPattern(tag, p)), true);
-    assert.equal(both.patterns(["v:1.5", "v:1.50"], []).some((p) => doesTagMatchPattern(tag, p)), true);
-    // a different value does not move the row out
-    assert.equal(both.patterns(["v:2.50"], ["v:1.5"]).some((p) => doesTagMatchPattern(tag, p)), false);
-    // rows tagged before tags had this form (by the dependency's own text) are still found
-    assert.ok(
-      both.patterns(["v:1.50"], []).some((p) => p.value === makeSubqueryValueHash(STACK, HANDLE, "v:1.50"))
-    );
-
-    // Keys compared by their text are tagged and moved out as before.
-    for (const [where, types, row, key] of [
-      ["t IN (SELECT x FROM child)", ["text"], { t: "1.50" }, "v:1.50"],
-      ["i IN (SELECT x FROM child)", ["int4"], { i: "7" }, "v:7"],
-      ["b IN (SELECT x FROM child)", ["int8"], { b: "9007199254740993" }, "v:9007199254740993"],
-      ["(i, t) IN (SELECT x, y FROM child)", ["int4", "text"], { i: "7", t: "a" }, '["v:7","v:a"]'],
-    ] as Array<[string, string[], RowData, string]>) {
-      const s = setup(where, types);
-      const hash = makeSubqueryValueHash(STACK, HANDLE, key);
-      assert.equal(s.tagOf(row, [key]), hash, where);
-      assert.deepEqual(s.patterns([key], []), [{ pos: 0, value: hash }], where);
-    }
-    // and so is a shape whose dependency column types are not known yet
-    const untyped = compileWhereClause("n IN (SELECT x FROM child)");
-    const untypedPlan = compileSubqueryPlan(untyped.ast, STACK);
-    assert.deepEqual(
-      buildMoveOutPatterns({
-        plan: untypedPlan,
-        dependencyIndex: 0,
-        depHandle: HANDLE,
-        removedNamespacedValues: ["v:1.50"],
-      }),
-      [{ pos: 0, value: makeSubqueryValueHash(STACK, HANDLE, "v:1.50") }]
-    );
-  });
-
   it("a numeric array constant with an exponent beyond the supported range is refused", () => {
     const withArrays: RelationInfo = {
       ...rel,

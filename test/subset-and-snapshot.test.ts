@@ -16,7 +16,6 @@ import {
 } from "../src/http/headers.ts";
 import { startElectricServer } from "../src/http/server.ts";
 import { parsePgSnapshot } from "../src/pg/xid.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   isChangeMessage,
@@ -213,7 +212,7 @@ describe("Upstream Port: Structured Subset Queries, Snapshot Visibility & Byte C
     for (const storeKind of ["memory", "sqlite"] as const) {
       const store =
         storeKind === "memory"
-          ? new MemoryShapeLogStore()
+          ? new SqliteShapeLogStore(":memory:")
           : new SqliteShapeLogStore(":memory:");
 
       const rows: RowData[] = Array.from({ length: 30 }, (_, idx) => ({

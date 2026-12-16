@@ -8,8 +8,6 @@ import {
   resolvePgTypeOid,
 } from "../src/pg/oids.ts";
 import { PublicationManager } from "../src/pg/publication-manager.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
-import { compactEntrySlice } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import { sqlEquals } from "../src/where/evaluator.ts";
 import type { ChangeMessage } from "../src/types.ts";
@@ -75,7 +73,7 @@ describe("Correctness fixes", () => {
     }
   });
 
-  it("compactEntrySlice() emits insert (not update) for delete -> insert -> update", () => {
+  it("SQLite compaction emits insert (not update) for delete -> insert -> update", () => {
     const key = `"public"."items"/"1"`;
     const entries = [
       {
@@ -101,7 +99,7 @@ describe("Correctness fixes", () => {
           headers: { operation: "insert" as const },
           key,
           offset: "2_0" as const,
-          value: { id: "1", v: "recreated" },
+          value: { id: "1", v: "recreated", retained: "yes" },
         },
       },
       {
@@ -119,14 +117,51 @@ describe("Correctness fixes", () => {
       },
     ];
 
-    const compacted = compactEntrySlice(entries, false);
-    assert.equal(compacted.length, 1);
-    assert.equal(compacted[0]!.operation, "insert");
-    assert.equal((compacted[0]!.message as ChangeMessage).headers.operation, "insert");
-    assert.deepEqual((compacted[0]!.message as ChangeMessage).value, {
-      id: "1",
-      v: "updated",
-    });
+    const store = new SqliteShapeLogStore();
+    try {
+      const handle = "recreated";
+      store.initShape({
+        handle, shapeKey: handle, definition: { schema: "public", table: "items", replica: "default" },
+        schema: {}, snapshotLsn: 0n, latestOffset: "0_0", minValidOffset: "-1", createdAtMs: 0,
+      });
+      store.appendBatch(handle, entries, [], "3_0");
+      store.compact(handle);
+      const compacted = store.readAfter(handle, "-1", 10).entries;
+      assert.equal(compacted.length, 1);
+      assert.equal(compacted[0]!.headers.operation, "insert");
+      assert.deepEqual(compacted[0]!.value, { id: "1", v: "updated", retained: "yes" });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("leaves standalone deletes untouched until an explicit purge", () => {
+    const store = new SqliteShapeLogStore();
+    try {
+      const handle = "deleted";
+      store.initShape({
+        handle, shapeKey: handle, definition: { schema: "public", table: "items", replica: "default" },
+        schema: {}, snapshotLsn: 0n, latestOffset: "0_0", minValidOffset: "-1", createdAtMs: 0,
+      });
+      for (const n of [1, 2]) {
+        const offset = `${n}_0` as const;
+        const key = String(n);
+        store.appendBatch(handle, [{
+          txOffset: BigInt(n), opOffset: 0, offset, key, operation: "delete",
+          message: { key, value: { id: key }, headers: { operation: "delete" }, offset },
+        }], [], offset);
+      }
+      store.getSharedSqliteHandle().db.exec(`
+        CREATE TEMP TRIGGER no_rewrite BEFORE UPDATE ON shape_log
+        BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END;
+      `);
+      assert.equal(store.compact(handle).remainingEntries, 2);
+      assert.equal(store.readAfter(handle, "0_0", 10).entries.length, 2);
+      assert.equal(store.compact(handle, { purgeTombstones: true }).remainingEntries, 0);
+      assert.equal(store.getShapeMeta(handle)?.minValidOffset, "2_0");
+    } finally {
+      store.close();
+    }
   });
 
   it("evaluates JSONB object equality structurally instead of String(obj) === String(obj)", () => {
@@ -152,10 +187,10 @@ describe("Correctness fixes", () => {
     assert.equal(resolved.dimensions, 0);
   });
 
-  it("rejects excessive subquery DNF expansion with ShapeValidationError (400) without leaking inFlightWalBuffers or publication refs", async () => {
+  it("evaluates deeply-nested AND/OR subquery shapes natively via DBSP without DNF explosion or buffer leaks", async () => {
     let addShapeCalls = 0;
     const manager = new ShapeManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       publicationManager: {
         async addShape() {
           addShapeCalls++;
@@ -192,26 +227,20 @@ describe("Correctness fixes", () => {
       },
     });
 
-    // 9 AND-joined OR pairs = 2^9 = 512 > 256 disjuncts
+    // 9 AND-joined OR pairs = 2^9 = 512 disjuncts in legacy DNF, O(1) in DBSP!
     const clauses = Array.from({ length: 9 }, (_, i) => `(id = ${i * 2} OR id = ${i * 2 + 1})`);
     const where = `${clauses.join(" AND ")} AND id IN (SELECT id FROM inner_t)`;
 
-    await assert.rejects(
-      () =>
-        manager.getOrCreateShape({
-          schema: "public",
-          table: "outer_t",
-          where,
-          replica: "default",
-        }),
-      (err: unknown) =>
-        err instanceof ShapeValidationError &&
-        err.message.includes("exceeded maximum of 256 disjuncts")
-    );
-
-    assert.equal(addShapeCalls, 0);
+    const shape = await manager.getOrCreateShape({
+      schema: "public",
+      table: "outer_t",
+      where,
+      replica: "default",
+    });
+    assert.ok(shape.handle);
+    assert.ok(addShapeCalls >= 1);
     assert.equal(
-      (manager as unknown as { inFlightWalBuffers: Set<unknown> }).inFlightWalBuffers.size,
+      (manager.liveQueryManager as unknown as { inFlightWalBuffers: Set<unknown> }).inFlightWalBuffers.size,
       0
     );
   });
@@ -293,7 +322,7 @@ describe("Correctness fixes", () => {
   it("ShapeManager does not leak empty tableRouters entries on failed or deleted shapes", async () => {
     let failMidStream = false;
     const manager = new ShapeManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       publicationManager: {
         async addShape() {},
         async removeShape() {},
@@ -350,7 +379,7 @@ describe("Correctness fixes", () => {
     });
 
     const routers = (
-      manager as unknown as { tableRouters: Map<string, unknown> }
+      manager.liveQueryManager as unknown as { tableRouters: Map<string, unknown> }
     ).tableRouters;
 
     for (let i = 0; i < 50; i++) {
