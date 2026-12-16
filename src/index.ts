@@ -1,5 +1,5 @@
 /**
- * `electric-ts`: Zero-dependency Node.js TypeScript re-implementation of ElectricSQL v1.
+ * Slipstream server for Node.js and Bun, compatible with ElectricSQL v1.
  */
 
 export * from "./types.ts";
@@ -31,3 +31,4 @@ export * from "./client/shape-stream.ts";
 export * from "./client/live-query-stream.ts";
 export * from "./client/hooks-factory.ts";
 export * from "./live/index.ts";
+export { startElectricServer as startServer } from "./http/server.ts";

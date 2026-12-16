@@ -68,11 +68,12 @@ import {
   type CompiledColumnMeta,
   type CompiledLiveSqlCircuit,
   type ExternalSharedDeltaMap,
+  type LiveCircuitAccounting,
   type IncrementalChangeOp,
   type SharedRightTableDescriptor,
   type TableSchemaCatalog,
 } from "./sql-compiler.ts";
-import { canonicalValueKey } from "./sql-evaluator.ts";
+import { canonicalValueKey, shallowEqualRows } from "./sql-evaluator.ts";
 import {
   SqliteIvmStateStore,
   type PersistedLiveQueryIvmMeta,
@@ -93,10 +94,36 @@ import {
   type ShapeWireConfig,
 } from "./shape-adapter.ts";
 
+// Plain shapes already have a typed filter and wire key/projection rules.
+// They need no SQL evaluator or retained SELECT tree after plan selection.
+type LinearPlan = StatelessLinearPlan | {
+  readonly shape: ShapeWireConfig;
+  readonly tableKey: string;
+  readonly columns: readonly CompiledColumnMeta[];
+};
+
+// Carry the full row through the entire wake. The wire projection alone
+// cannot supply omitted columns for a later partial update.
+export type StatelessRehydrateOp =
+  | { operation: "insert" | "update"; key: string; value: RowData; oldValue?: RowData; storedRow: RowData }
+  | { operation: "state"; key: string; storedRow: RowData };
+
 export interface TableSnapshotMeta {
   readonly relation: RelationInfo;
   readonly lsn: bigint;
   readonly pgSnapshot?: PgSnapshot;
+}
+
+/** In-memory state of a query from before a WAL apply, to put back if its store transaction rolls back. */
+export interface LiveQueryRollbackPoint {
+  globalLastSeenLsn: bigint;
+  circuit: CompiledLiveSqlCircuit | null;
+  accounting?: LiveCircuitAccounting;
+  /** Log positions; an apply moves them as it writes entries or compacts. */
+  latestOffset: ShapeLogOffset;
+  snapshotEndOffset: ShapeLogOffset;
+  minValidOffset: string;
+  nextAutoCompactAt: number;
 }
 
 /**
@@ -407,7 +434,7 @@ export class LiveQueryInstance {
   private parsedSelect: ParsedLiveSelect | null = null;
 
   private executionMode: "stateless" | "dbsp" = "dbsp";
-  private statelessPlan: StatelessLinearPlan | null = null;
+  private statelessPlan: LinearPlan | null = null;
   private circuit: CompiledLiveSqlCircuit | null = null;
   private columns: readonly CompiledColumnMeta[] = [];
   private schema: ShapeSchema = {};
@@ -548,6 +575,13 @@ export class LiveQueryInstance {
     return this.tableFences.values().next().value?.pgSnapshot;
   }
 
+  // A materialized query can include several table snapshots. Never claim
+  // visibility beyond a known common fence. Older changes can safely replay.
+  public querySnapshotWire() {
+    const snapshot = this.tableFences.size === 1 ? this.getCurrentPgSnapshot() : undefined;
+    return formatPgSnapshotWire(snapshot ?? { xmin: 0n, xmax: 0n, xipList: [] });
+  }
+
   public getInitialSnapshotEndOffset(): ShapeLogOffset {
     return this.snapshotEndOffset;
   }
@@ -632,34 +666,41 @@ export class LiveQueryInstance {
     return this.ivmStore.getBaseRow(this.handle, "__shape_raw__", wireKey);
   }
 
+  // A transaction can touch a key repeatedly. Keep full rows in the overlay
+  // and project only the initial and final values that reach the wire diff.
+  private projectStatelessRow(row: RowData, fence: TableFence): RowData {
+    return this.shapeConfig
+      ? projectWireRow(row, fence.relation, this.shapeConfig.projectedColumns)
+      : row;
+  }
+
+  // The old key is already known. A membership check needs neither a
+  // second copy of the full row nor another encoding of its primary key.
+  private matchesStatelessRow(
+    raw: RowData, coerced: RowData, fence: TableFence, plan: LinearPlan
+  ): boolean {
+    return "shape" in plan
+      ? (plan.shape.whereFilter?.evaluate(raw, fence.relation) ?? true)
+      : !!plan.evaluateBaseRow(coerced);
+  }
+
   private evaluateStatelessRow(
     rawRow: RowData,
     coercedRow: RowData,
     fence: TableFence,
-    plan: StatelessLinearPlan
-  ): { key: string; row: RowData; fullRow: RowData } | null {
-    if (this.shapeConfig) {
-      if (this.shapeConfig.whereFilter) {
-        if (!this.shapeConfig.whereFilter.evaluate(rawRow, fence.relation)) {
-          return null;
-        }
-      }
-      // Unfiltered `/v1/shape` queries match every row unconditionally (no need to
-      // invoke `plan.evaluateBaseRow`, which also keeps synchronous ShapeMeta restarts safe).
+    plan: LinearPlan
+  ): { key: string; fullRow: RowData } | null {
+    if ("shape" in plan) {
+      if (!this.matchesStatelessRow(rawRow, coercedRow, fence, plan)) return null;
       const fullRow: RowData = { ...rawRow };
       return {
         key: computeElectricShapeRowKey(fence.relation, fullRow),
-        row: projectWireRow(
-          fullRow,
-          fence.relation,
-          this.shapeConfig.projectedColumns
-        ),
         fullRow,
       };
     }
     const evaluated = plan.evaluateBaseRow(coercedRow);
     return evaluated
-      ? { key: evaluated.key, row: evaluated.row, fullRow: evaluated.row }
+      ? { key: evaluated.key, fullRow: evaluated.row }
       : null;
   }
 
@@ -667,9 +708,9 @@ export class LiveQueryInstance {
     rawPartial: RowData,
     coercedPartial: RowData,
     fence: TableFence,
-    plan: StatelessLinearPlan
+    plan: LinearPlan
   ): string | null {
-    if (this.shapeConfig) {
+    if ("shape" in plan) {
       return computeElectricShapeRowKey(fence.relation, rawPartial);
     }
     return plan.computeKeyFromPartialBaseRow(coercedPartial);
@@ -830,6 +871,7 @@ export class LiveQueryInstance {
     prevTotal: number,
     baseStats: CompactionStats
   ): CompactionStats {
+    this.rawChunkCache.clear();
     const meta = this.store.getShapeMeta(this.handle);
     if (!meta || meta.minValidOffset === "-1") {
       return baseStats;
@@ -1033,6 +1075,46 @@ export class LiveQueryInstance {
     return this.globalLastSeenLsn;
   }
 
+  /**
+   * The store transaction that held this query's last WAL apply rolled back (#130), and
+   * Postgres will send that commit again. SQLite put back the rows and the operator
+   * state; put back what lives only in memory, so the resent commit is applied as new.
+   */
+  public discardRolledBackApply(point: LiveQueryRollbackPoint): void {
+    this.globalLastSeenLsn = point.globalLastSeenLsn;
+    // A chunk read while the transaction was open may hold entries that are gone now.
+    this.rawChunkCache.clear();
+    // The log entries are gone: a waiter at the last stored offset must wait again, not
+    // be told of changes that it can never read.
+    this.latestOffset = point.latestOffset;
+    this.snapshotEndOffset = point.snapshotEndOffset;
+    this.minValidOffset = point.minValidOffset;
+    this.nextAutoCompactAt = point.nextAutoCompactAt;
+    if (this.circuit !== point.circuit) {
+      // Rebuilt during the apply: no state from before to go back to.
+      throw new Error("live query circuit changed in a rolled-back WAL apply");
+    }
+    if (this.circuit && point.accounting) {
+      this.circuit.restoreAccounting(point.accounting);
+    }
+    if (this.circuit?.hasOrderBy) {
+      this.currentOutputRanks = computeRankMap(this.circuit.getKeyedRowMap(), true);
+    }
+  }
+
+  /** What `discardRolledBackApply` puts back; taken before a WAL apply. */
+  public captureRollbackPoint(): LiveQueryRollbackPoint {
+    return {
+      globalLastSeenLsn: this.globalLastSeenLsn,
+      circuit: this.circuit,
+      accounting: this.circuit?.saveAccounting(),
+      latestOffset: this.latestOffset,
+      snapshotEndOffset: this.snapshotEndOffset,
+      minValidOffset: this.minValidOffset,
+      nextAutoCompactAt: this.nextAutoCompactAt,
+    };
+  }
+
   public advanceGlobalLastSeenLsn(lsn: bigint): void {
     if (lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = lsn;
@@ -1056,7 +1138,9 @@ export class LiveQueryInstance {
           ? (statelessJsonWireDecoder.transformRow(rawRow, this.schema) as RowData)
           : rawRow;
         return {
-          tKey: plan.computeOutputTupleKey(row),
+          tKey: "shape" in plan
+            ? canonicalValueKey(plan.columns.map((c) => row[c.name]))
+            : plan.computeOutputTupleKey(row),
           row,
         };
       });
@@ -1109,14 +1193,7 @@ export class LiveQueryInstance {
       }
     }
 
-    const parsed = this.ensureParsedSelect();
-    const linearPlan = tryCompileStatelessLinearQuery({
-      parsed,
-      params: this.params,
-      catalog,
-      defaultSchema: this.defaultSchema,
-    });
-
+    const linearPlan = this.compileLinearPlan(catalog);
     if (linearPlan) {
       this.executionMode = "stateless";
       this.statelessPlan = linearPlan;
@@ -1172,12 +1249,7 @@ export class LiveQueryInstance {
     tableKey: string,
     rawRows: readonly RowData[],
     seenRehydrateStatelessKeys?: Set<string>
-  ): Array<{
-    operation: "insert" | "update";
-    key: string;
-    value: RowData;
-    oldValue?: RowData;
-  }> {
+  ): Array<StatelessRehydrateOp> {
     if (rawRows.length === 0) return [];
     const fence = this.tableFences.get(tableKey);
     if (!fence) return [];
@@ -1200,7 +1272,7 @@ export class LiveQueryInstance {
           const offset = formatOffset(0n, this.streamingOpIdx);
           const msg: ChangeMessage = {
             key: evaluated.key,
-            value: evaluated.row,
+            value: this.projectStatelessRow(evaluated.fullRow, fence),
             headers: {
               operation: "insert",
               relation: this.getHeaderRelation(),
@@ -1241,12 +1313,7 @@ export class LiveQueryInstance {
       }
 
       // Stateless streaming rehydration diff against `this.store.getRowState(handle, key)`
-      const rehydrateOps: Array<{
-        operation: "insert" | "update";
-        key: string;
-        value: RowData;
-        oldValue?: RowData;
-      }> = [];
+      const rehydrateOps: Array<StatelessRehydrateOp> = [];
       for (const rawRow of rawRows) {
         const coerced = coerceBaseRow(rawRow, fence.relation);
         if (fence.rowGate && !fence.rowGate(coerced)) continue;
@@ -1254,23 +1321,16 @@ export class LiveQueryInstance {
         if (!evaluated) continue;
         seenRehydrateStatelessKeys?.add(evaluated.key);
         const prev = this.store.getRowState(this.handle, evaluated.key);
-        const prevProj =
-          prev && this.shapeConfig
-            ? projectWireRow(prev, fence.relation, this.shapeConfig.projectedColumns)
-            : prev;
+        const prevProj = prev && this.projectStatelessRow(prev, fence);
+        const value = this.projectStatelessRow(evaluated.fullRow, fence);
+        const key = evaluated.key;
+        const storedRow = this.shapeConfig?.projectedColumns ? evaluated.fullRow : value;
         if (!prevProj) {
-          rehydrateOps.push({
-            operation: "insert",
-            key: evaluated.key,
-            value: evaluated.row,
-          });
-        } else if (!shallowEqualRowObjects(prevProj, evaluated.row)) {
-          rehydrateOps.push({
-            operation: "update",
-            key: evaluated.key,
-            value: evaluated.row,
-            oldValue: prevProj,
-          });
+          rehydrateOps.push({ operation: "insert", key, value, storedRow });
+        } else if (!shallowEqualRows(prevProj, value)) {
+          rehydrateOps.push({ operation: "update", key, value, oldValue: prevProj, storedRow });
+        } else if (this.shapeConfig?.projectedColumns && prev && !shallowEqualRows(prev, storedRow)) {
+          rehydrateOps.push({ operation: "state", key, storedRow });
         }
       }
       return rehydrateOps;
@@ -1613,15 +1673,8 @@ export class LiveQueryInstance {
     }
 
     const catalog = this.buildCatalogAndFences(tableMetas);
-    const parsed = this.ensureParsedSelect();
-
     if (persisted.executionMode === "stateless") {
-      const linearPlan = tryCompileStatelessLinearQuery({
-        parsed,
-        params: this.params,
-        catalog,
-        defaultSchema: this.defaultSchema,
-      });
+      const linearPlan = this.compileLinearPlan(catalog);
       if (!linearPlan) return false;
       this.executionMode = "stateless";
       this.statelessPlan = linearPlan;
@@ -1640,6 +1693,7 @@ export class LiveQueryInstance {
           store: this.ivmStore,
           handle: this.handle,
           rehydrateExistingState: true,
+          persistedPlanSignature: persisted.planSignature,
           enableSharedRightJoin: this.enableSharedRightJoin,
           pushdowns: this.pushdownByTable,
         },
@@ -1712,25 +1766,11 @@ export class LiveQueryInstance {
     });
     this.executionMode = "stateless";
     this.circuit = null;
-    this.statelessPlan = {
-      tableKey: tKey,
-      relation: rel,
-      columns: rel.columns.map((c) => ({
-        name: c.name,
-        typeName: c.typeName,
-      })),
-      evaluateBaseRow: (row: RowData) => ({
-        key: computeElectricShapeRowKey(rel, row),
-        row,
-      }),
-      computeKeyFromPartialBaseRow: (row: RowData) =>
-        computeElectricShapeRowKey(rel, row),
-      computeOutputTupleKey: () => "",
-    } as unknown as StatelessLinearPlan;
     this.columns = rel.columns.map((c) => ({
       name: c.name,
-      typeName: c.typeName,
+      typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
     }));
+    this.statelessPlan = { shape: this.shapeConfig, tableKey: tKey, columns: this.columns };
     this.buildOutputSchema();
     this.snapshotEndOffset = meta.snapshotEndOffset ?? meta.latestOffset;
     this.latestOffset = meta.latestOffset;
@@ -1753,12 +1793,7 @@ export class LiveQueryInstance {
    * and diffing against `ShapeLogStore`'s persisted `shape_rows` without changing `handle`!
    */
   public completeStreamingRehydrate(
-    statelessUpsertOps: ReadonlyArray<{
-      operation: "insert" | "update";
-      key: string;
-      value: RowData;
-      oldValue?: RowData;
-    }>,
+    statelessUpsertOps: ReadonlyArray<StatelessRehydrateOp>,
     seenStatelessKeys: ReadonlySet<string>
   ): void {
     const meta = this.store.getShapeMeta(this.handle);
@@ -1790,13 +1825,12 @@ export class LiveQueryInstance {
     this.initialized = true;
 
     if (this.executionMode === "stateless") {
-      const pendingOps: Array<{
-        operation: "insert" | "update" | "delete";
-        key: string;
-        value: RowData;
-        oldValue?: RowData;
-      }> = [];
-
+      const pendingOps: Array<IncrementalChangeOp & { storedRow?: RowData }> = [];
+      const silent: RowStateMutation[] = [];
+      const relation = this.getPrimaryRelation();
+      if (this.shapeConfig?.projectedColumns && !relation) {
+        throw new Error("Cannot project snapshot changes without a primary relation");
+      }
       const existingKeys = this.store.getRowKeys
         ? this.store.getRowKeys(this.handle)
         : this.store.getAllRowStates(this.handle).keys();
@@ -1807,16 +1841,22 @@ export class LiveQueryInstance {
             pendingOps.push({
               operation: "delete",
               key: oldKey,
-              value: oldVal,
+              value: this.shapeConfig && relation
+                ? projectWireRow(oldVal, relation, this.shapeConfig.projectedColumns)
+                : oldVal,
             });
           }
         }
       }
       for (const op of statelessUpsertOps) {
-        pendingOps.push(op);
+        if (op.operation === "state") {
+          silent.push({ kind: "upsert", key: op.key, row: op.storedRow });
+        } else {
+          pendingOps.push(op);
+        }
       }
 
-      this.appendPendingChangeOps(pendingOps, catchupTxOffset);
+      this.appendPendingChangeOps(pendingOps, catchupTxOffset, undefined, undefined, silent);
     } else {
       // Full reconciliation against `store.getAllRowStates(handle)`
       this.currentOutputRanks = new Map();
@@ -1849,12 +1889,7 @@ export class LiveQueryInstance {
 
     this.beginStreamingInit(metas, { isRehydrate: true });
     const seenKeys = new Set<string>();
-    const statelessOps: Array<{
-      operation: "insert" | "update";
-      key: string;
-      value: RowData;
-      oldValue?: RowData;
-    }> = [];
+    const statelessOps: Array<StatelessRehydrateOp> = [];
 
     for (const [tKey, snap] of snapshots) {
       for (let i = 0; i < snap.rows.length; i += STREAM_FLUSH_BATCH_SIZE) {
@@ -1908,24 +1943,16 @@ export class LiveQueryInstance {
     }
     if (this.tableFences.size === 0) return false;
 
-    const relMap = new Map<string, RelationInfo>();
-    for (const [tKey, fence] of this.tableFences) {
-      relMap.set(tKey, fence.relation);
-    }
-    const catalog: TableSchemaCatalog = {
-      getRelation(schema, table) {
-        return relMap.get(`${schema}.${table}`);
-      },
-    };
-    const linearPlan = tryCompileStatelessLinearQuery({
-      parsed: this.ensureParsedSelect(),
-      params: this.params,
-      catalog,
-      defaultSchema: this.defaultSchema,
-    });
-    if (!linearPlan) return false;
+    // A clean shape already passed the compiler's eligibility checks.
+    const shape = this.shapeConfig;
+    this.statelessPlan = shape
+      ? { shape, tableKey: `${shape.schema}.${shape.table}`, columns: this.columns }
+      : this.compileLinearPlan({
+          getRelation: (schema, table) =>
+            this.tableFences.get(`${schema}.${table}`)?.relation,
+        });
+    if (!this.statelessPlan) return false;
 
-    this.statelessPlan = linearPlan;
     this.hibernated = false;
     this.dirtyWhileHibernated = false;
     this.persistQueryMetaToIvmStore(this.globalLastSeenLsn);
@@ -2245,30 +2272,26 @@ export class LiveQueryInstance {
 
   private applyStatelessLinearTransaction(
     tx: CommittedTransaction,
-    plan: StatelessLinearPlan,
+    plan: LinearPlan,
     coercedCache?: WeakMap<WalChange, PreCoercedChangeCache>
   ): void {
     const fence = this.tableFences.get(plan.tableKey);
     if (!fence || !this.shouldApplyTxToFence(tx, fence)) return;
 
-    const beforeTxByKey = new Map<string, RowData | undefined>();
-    const txOverlay = new Map<string, RowData | null>();
+    const txOverlay = new Map<string, { before: RowData | undefined; current: RowData | null }>();
 
     const getEffectiveRow = (key: string): RowData | undefined => {
-      if (txOverlay.has(key)) {
-        return txOverlay.get(key) ?? undefined;
-      }
-      return this.store.getRowState(this.handle, key) ?? undefined;
+      const entry = txOverlay.get(key);
+      if (entry) return entry.current ?? undefined;
+      const row = this.store.getRowState(this.handle, key);
+      if (row) txOverlay.set(key, { before: row, current: row });
+      return row ?? undefined;
     };
 
-    const setEffectiveRow = (key: string, nextVal: RowData | null): void => {
-      if (!beforeTxByKey.has(key)) {
-        beforeTxByKey.set(
-          key,
-          this.store.getRowState(this.handle, key) ?? undefined
-        );
-      }
-      txOverlay.set(key, nextVal);
+    const setEffectiveRow = (key: string, current: RowData | null): void => {
+      const entry = txOverlay.get(key);
+      if (entry) entry.current = current;
+      else txOverlay.set(key, { before: this.store.getRowState(this.handle, key) ?? undefined, current });
     };
 
     let touchedTable = false;
@@ -2289,9 +2312,7 @@ export class LiveQueryInstance {
         for (const existingKey of currentKeys) {
           setEffectiveRow(existingKey, null);
         }
-        for (const [k, v] of txOverlay) {
-          if (v !== null) setEffectiveRow(k, null);
-        }
+        for (const entry of txOverlay.values()) entry.current = null;
         continue;
       }
 
@@ -2331,7 +2352,7 @@ export class LiveQueryInstance {
         );
         if (!oldKey) continue;
         if (change.oldRow && !txOverlay.has(oldKey)) {
-          if (!this.evaluateStatelessRow(change.oldRow, coercedOld, fence, plan)) {
+          if (!this.matchesStatelessRow(change.oldRow, coercedOld, fence, plan)) {
             continue;
           }
         }
@@ -2342,7 +2363,7 @@ export class LiveQueryInstance {
         let oldKey: string | null = null;
         let hasOldKey = false;
         let precomputedNewEvaluated:
-          | { key: string; row: RowData; fullRow: RowData }
+          | { key: string; fullRow: RowData }
           | null
           | undefined;
 
@@ -2358,7 +2379,7 @@ export class LiveQueryInstance {
           );
           hasOldKey = true;
           if (!oldKey || !txOverlay.has(oldKey)) {
-            const oldEvaluated = this.evaluateStatelessRow(
+            const oldMatched = this.matchesStatelessRow(
               change.oldRow,
               coercedOld,
               fence,
@@ -2373,7 +2394,7 @@ export class LiveQueryInstance {
               fence,
               plan
             );
-            if (!oldEvaluated && !precomputedNewEvaluated) continue;
+            if (!oldMatched && !precomputedNewEvaluated) continue;
           }
         }
 
@@ -2398,7 +2419,7 @@ export class LiveQueryInstance {
         }
         const prevEffective = oldKey ? getEffectiveRow(oldKey) : undefined;
 
-        let newEvaluated: { key: string; row: RowData; fullRow: RowData } | null;
+        let newEvaluated: { key: string; fullRow: RowData } | null;
         if (precomputedNewEvaluated !== undefined) {
           newEvaluated = precomputedNewEvaluated;
         } else {
@@ -2449,11 +2470,6 @@ export class LiveQueryInstance {
 
     if (!touchedTable || txOverlay.size === 0) return;
 
-    const projectIfShape = (row: RowData): RowData =>
-      this.shapeConfig
-        ? projectWireRow(row, fence.relation, this.shapeConfig.projectedColumns)
-        : row;
-
     const ops: Array<
       IncrementalChangeOp & {
         keyChangeTo?: string;
@@ -2463,13 +2479,12 @@ export class LiveQueryInstance {
     > = [];
     const silentFullRowMutations: RowStateMutation[] = [];
 
-    for (const [key, finalVal] of txOverlay) {
-      const beforeVal = beforeTxByKey.get(key);
+    for (const [key, { before: beforeVal, current: finalVal }] of txOverlay) {
       if (beforeVal === undefined && finalVal !== null) {
         ops.push({
           operation: "insert",
           key,
-          value: projectIfShape(finalVal),
+          value: this.projectStatelessRow(finalVal, fence),
           storedRow: finalVal,
           ...(keyChangeFromByKey.has(key)
             ? { keyChangeFrom: keyChangeFromByKey.get(key) }
@@ -2479,15 +2494,15 @@ export class LiveQueryInstance {
         ops.push({
           operation: "delete",
           key,
-          value: projectIfShape(beforeVal),
+          value: this.projectStatelessRow(beforeVal, fence),
           ...(keyChangeToByKey.has(key)
             ? { keyChangeTo: keyChangeToByKey.get(key) }
             : {}),
         });
       } else if (beforeVal !== undefined && finalVal !== null) {
-        const beforeProj = projectIfShape(beforeVal);
-        const finalProj = projectIfShape(finalVal);
-        if (!shallowEqualRowObjects(beforeProj, finalProj)) {
+        const beforeProj = this.projectStatelessRow(beforeVal, fence);
+        const finalProj = this.projectStatelessRow(finalVal, fence);
+        if (!shallowEqualRows(beforeProj, finalProj)) {
           ops.push({
             operation: "update",
             key,
@@ -2495,7 +2510,7 @@ export class LiveQueryInstance {
             oldValue: beforeProj,
             storedRow: finalVal,
           });
-        } else if (!shallowEqualRowObjects(beforeVal, finalVal)) {
+        } else if (!shallowEqualRows(beforeVal, finalVal)) {
           // Only unprojected columns changed (e.g. a TOAST-able filter column);
           // keep `shape_rows` fresh without emitting a redundant wire update.
           silentFullRowMutations.push({ kind: "upsert", key, row: finalVal });
@@ -2503,15 +2518,12 @@ export class LiveQueryInstance {
       }
     }
 
-    if (silentFullRowMutations.length > 0) {
-      this.store.appendBatch(
-        this.handle,
-        [],
-        silentFullRowMutations,
-        this.latestOffset
-      );
+    if (ops.length === 0) {
+      if (silentFullRowMutations.length > 0) {
+        this.store.appendBatch(this.handle, [], silentFullRowMutations, this.latestOffset);
+      }
+      return;
     }
-    if (ops.length === 0) return;
     if (tx.lsn > 0n) {
       this.ivmStore.updateQueryLastAppliedLsn(
         this.handle,
@@ -2519,7 +2531,7 @@ export class LiveQueryInstance {
       );
     }
     const txOffset = this.nextMonotonicTxOffset(tx.lsn);
-    this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn);
+    this.appendPendingChangeOps(ops, txOffset, tx.xid, tx.lsn, silentFullRowMutations);
   }
 
   public invalidate(replacementHandle?: string): void {
@@ -2562,6 +2574,10 @@ export class LiveQueryInstance {
     if (!this.initialized || this.invalidated) return null;
     if (this.isOffsetBelowPurgedWatermark(afterOffset)) return null;
     this.touch();
+    // A follower reconnecting at the log tip cannot have a later row to read.
+    if (afterOffset === this.latestOffset) {
+      return { rawJsonItems: [], hasMore: false, nextOffset: this.latestOffset, hitChunkBoundary: false };
+    }
     return this.rawChunkCache.read(afterOffset, limit, () => {
       if (
         this.rawChunkCache.sawLargeRead &&
@@ -2604,6 +2620,19 @@ export class LiveQueryInstance {
   // ==========================================================================
   // Internal Helpers
   // ==========================================================================
+
+  private compileLinearPlan(catalog: TableSchemaCatalog): LinearPlan | null {
+    // Keep the SQL compiler's eligibility checks, including PK and subquery handling.
+    const plan = tryCompileStatelessLinearQuery({
+      parsed: this.ensureParsedSelect(),
+      params: this.params,
+      catalog,
+      defaultSchema: this.defaultSchema,
+    });
+    if (!plan || !this.shapeConfig) return plan;
+    this.parsedSelect = null;
+    return { shape: this.shapeConfig, tableKey: plan.tableKey, columns: plan.columns };
+  }
 
   private ensureParsedSelect(): ParsedLiveSelect {
     if (!this.parsedSelect) {
@@ -2952,7 +2981,7 @@ export class LiveQueryInstance {
         });
       } else {
         const oldRank = hasOrderBy ? prevRanks.get(newKey) : undefined;
-        if (!shallowEqualRowObjects(oldVal, newVal) || oldRank !== rank) {
+        if (!shallowEqualRows(oldVal, newVal) || oldRank !== rank) {
           pendingOps.push({
             operation: "update",
             key: newKey,
@@ -2984,9 +3013,13 @@ export class LiveQueryInstance {
     }>,
     txOffset: bigint,
     xid?: number,
-    lsn?: bigint
+    lsn?: bigint,
+    silent?: RowStateMutation[]
   ): void {
-    if (pendingOps.length === 0) return;
+    if (pendingOps.length === 0) {
+      if (silent?.length) this.store.appendBatch(this.handle, [], silent, this.latestOffset);
+      return;
+    }
 
     const entries: StoredLogEntry[] = [];
     const mutations: RowStateMutation[] = [];
@@ -3017,20 +3050,15 @@ export class LiveQueryInstance {
         );
         const wKey = computeElectricShapeRowKey(primaryRel, wVal);
         const prev = byWireKey.get(wKey);
-        if (prev && prev.op.operation === "delete" && op.operation === "insert") {
+        // These are net tuple deltas, not WAL order. A join can emit the
+        // new tuple before the old one when moving a row between buckets.
+        if (prev && (
+          (prev.op.operation === "delete" && op.operation === "insert") ||
+          (prev.op.operation === "insert" && op.operation === "delete")
+        )) {
+          const [removed, added] = op.operation === "insert" ? [prev.op, op] : [op, prev.op];
           merged[prev.index] = null;
-          merged.push({
-            ...op,
-            operation: "update",
-            oldValue: prev.op.value,
-          });
-          byWireKey.delete(wKey);
-        } else if (
-          prev &&
-          prev.op.operation === "insert" &&
-          op.operation === "delete"
-        ) {
-          merged[prev.index] = null;
+          merged.push({ ...added, operation: "update", oldValue: removed.value });
           byWireKey.delete(wKey);
         } else {
           byWireKey.set(wKey, { index: merged.length, op });
@@ -3153,6 +3181,9 @@ export class LiveQueryInstance {
       }
     }
 
+    if (silent) {
+      for (const mutation of silent) mutations.push(mutation);
+    }
     this.latestOffset = lastOffset;
     this.rawChunkCache.clear();
     this.store.appendBatch(this.handle, entries, mutations, this.latestOffset);
@@ -3188,16 +3219,6 @@ function computeRankMap(
     ranks.set(key, r++);
   }
   return ranks;
-}
-
-function shallowEqualRowObjects(a: RowData, b: RowData): boolean {
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) return false;
-  for (const k of aKeys) {
-    if (canonicalValueKey(a[k]) !== canonicalValueKey(b[k])) return false;
-  }
-  return true;
 }
 
 function getOrCreateDeltaList(

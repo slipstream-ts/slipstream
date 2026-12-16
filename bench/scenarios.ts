@@ -80,7 +80,7 @@ function updateChange(relation: RelationInfo, id: number, tenant: string): WalCh
  */
 async function walIngest(
   ctx: ScenarioContext,
-  opts: { shapes: number; txs: number; fanout: number; rowsPerShape: number; broadcast: boolean }
+  opts: { shapes: number; txs: number; fanout: number; rowsPerShape: number; broadcast: boolean; full?: boolean }
 ): Promise<SampleMetrics> {
   const { ShapeManager, SqliteShapeLogStore } = ctx.electric;
   const items = rel(9001, "items");
@@ -88,6 +88,7 @@ async function walIngest(
   const store = new SqliteShapeLogStore(file);
   const manager = new ShapeManager({ store, snapshotProvider: staticProvider([items]), autoCompactThreshold: 0 });
   let lsn = 1000n;
+  const previous = new Map<number, RowData>();
   const makeTx = (i: number): CommittedTransaction => {
     const changes: WalChange[] = [];
     if (opts.broadcast) {
@@ -95,7 +96,17 @@ async function walIngest(
     } else {
       for (let f = 0; f < opts.fanout; f++) {
         const tenant = (Math.abs(i) * opts.fanout + f) % opts.shapes;
-        for (let r = 0; r < opts.rowsPerShape; r++) changes.push(updateChange(items, tenant * 1000 + r, `t${tenant}`));
+        for (let r = 0; r < opts.rowsPerShape; r++) {
+          const id = tenant * 1000 + r;
+          const change = updateChange(items, id, `t${tenant}`);
+          if (opts.full && change.kind === "update") {
+            const oldRow = previous.get(id);
+            previous.set(id, change.newRow);
+            changes.push(oldRow ? { ...change, oldRow } : { kind: "insert", relation: items, newRow: change.newRow });
+          } else {
+            changes.push(change);
+          }
+        }
       }
     }
     lsn += 10n;
@@ -119,7 +130,7 @@ async function walIngest(
     const writesPerTx = opts.broadcast ? opts.shapes : opts.fanout * opts.rowsPerShape;
     // Guard against measuring no-op updates: every routed change must append a log entry.
     const appended = entries() - entriesBefore;
-    if (appended < opts.txs * writesPerTx) {
+    if (appended !== opts.txs * writesPerTx) {
       throw new Error(`only ${appended} log entries appended for ${opts.txs * writesPerTx} expected writes`);
     }
     return {
@@ -214,6 +225,68 @@ export const SCENARIOS: Scenario[] = [
     description: "1000 tenant shapes on disk; each tx updates 1 row in 20 tenants (issue #5 workload)",
     needsPg: false,
     run: (ctx) => walIngest(ctx, { shapes: 1000, txs: ctx.quick ? 400 : 2000, fanout: 20, rowsPerShape: 1, broadcast: false }),
+  },
+  {
+    name: "wal.tenant_batch_sqlite",
+    description: "1000 tenant shapes on disk, one FULL update per tenant in each commit",
+    needsPg: false,
+    run: (ctx) => walIngest(ctx, { shapes: 1000, txs: ctx.quick ? 5 : 20, fanout: 1000, rowsPerShape: 1, broadcast: false, full: true }),
+  },
+  {
+    name: "wal.membership_and",
+    description: "Move one parent in and out of an IN shape with an additional child predicate",
+    needsPg: false,
+    async run(ctx) {
+      const { LiveQueryManager, SqliteShapeLogStore } = ctx.electric;
+      const relation = (oid: number, table: string, column: string): RelationInfo => ({
+        oid, table, schema: "public", replicaIdentity: "f",
+        columns: [
+          { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0 },
+          { name: column, typeOid: 23, typeName: "int4", typeMod: -1, isKey: false },
+        ],
+      });
+      const parents = relation(1, "parents", "owner");
+      const children = relation(2, "children", "parent_id");
+      const count = ctx.quick ? 20_000 : 50_000;
+      const { file, cleanup } = tmpStorePath();
+      const store = new SqliteShapeLogStore(file);
+      const manager = new LiveQueryManager({
+        store,
+        snapshotProvider: staticProvider([parents, children], table => table === "parents"
+          ? [{ id: "1", owner: "2" }, { id: "2", owner: "1" }]
+          : Array.from({ length: count }, (_, i) => ({ id: String(i), parent_id: String(1 + Math.floor(i / 20)) }))),
+      });
+      try {
+        const { instance } = await manager.getOrCreateShape({
+          schema: "public", table: "children", replica: "default",
+          where: "parent_id IN (SELECT id FROM parents WHERE owner = 1) AND id >= 5",
+        });
+        const row = (i: number) => ({ id: "1", owner: String(2 - i % 2) });
+        const times: number[] = [];
+        for (let i = 0; i < 12; i++) {
+          const start = performance.now();
+          manager.applyTransaction({
+            xid: 10 + i, lsn: BigInt(10 + i), commitTimestampUs: 1n,
+            changes: [{
+              kind: "update", relation: parents, keyRow: null, unchangedToastColumns: new Set(),
+              oldRow: row(i), newRow: row(i + 1),
+            }],
+          });
+          if (i >= 2) times.push(performance.now() - start);
+          const rows = store.getAllRowStates(instance.handle);
+          const min = i % 2 ? 20 : 5;
+          const ids = new Set([...rows.values()].map(r => Number(r.id)));
+          if (ids.size !== 40 - min || [...ids].some(id => !Number.isInteger(id) || id < min || id >= 40)) {
+            throw new Error("unexpected child membership after parent update");
+          }
+        }
+        return { apply_ms: { value: percentile(times, 50), unit: "ms", better: "lower" } };
+      } finally {
+        manager.close();
+        store.close();
+        cleanup();
+      }
+    },
   },
   {
     name: "wal.broadcast_sqlite",

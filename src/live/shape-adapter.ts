@@ -410,11 +410,16 @@ export interface LiveQueryShapeFacade extends ShapeBackend {
 export function createLiveQueryShapeBackend(
   liveQueryManager: LiveQueryManager
 ): LiveQueryShapeFacade {
+  // Subscribers to one instance can share its live getters and methods.
+  // Weak keys let the view disappear with the instance on eviction.
+  const views = new WeakMap<LiveQueryInstance, ShapeHandleView>();
   const wrap = (
     inst: LiveQueryInstance,
     def: ShapeDefinition
   ): ShapeHandleView => {
-    return {
+    const cached = views.get(inst);
+    if (cached?.definition === def) return cached;
+    const view: ShapeHandleView = {
       handle: inst.handle,
       shapeKey: inst.queryKey,
       definition: def,
@@ -485,6 +490,9 @@ export function createLiveQueryShapeBackend(
           def.columns
         ),
     };
+    Object.freeze(view);
+    views.set(inst, view);
+    return view;
   };
 
   return {
@@ -499,14 +507,9 @@ export function createLiveQueryShapeBackend(
       return wrap(inst, def);
     },
     getActiveShapeByDefinition(def: ShapeDefinition) {
-      const key = computeShapeKey(def);
-      for (const h of liveQueryManager.listAllHandles()) {
-        const inst = liveQueryManager.getByHandle(h);
-        if (inst && !inst.isInvalidated() && inst.queryKey === key) {
-          return wrap(inst, inst.getShapeDefinition() ?? def);
-        }
-      }
-      return undefined;
+      const inst = liveQueryManager.getByQueryKey(computeShapeKey(def));
+      if (!inst || inst.isInvalidated()) return undefined;
+      return wrap(inst, inst.getShapeDefinition() ?? def);
     },
     async getOrCreateShape(def: ShapeDefinition) {
       const { instance } = await liveQueryManager.getOrCreateShape(def);

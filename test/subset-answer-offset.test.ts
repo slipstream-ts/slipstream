@@ -67,14 +67,16 @@ function update(xid: number, lsn: bigint, oldRow: RowData, newRow: RowData): Com
  * subset query is in progress, after Postgres would have taken its snapshot: the rows the
  * query returns are those from before it ran.
  */
-async function setup() {
+async function setup(listenHttp = false) {
   const table = new Map<string, RowData>();
   for (let i = 1; i <= 6; i++) {
     table.set(String(i), { id: String(i), tenant: String(i <= 3 ? 1 : 2), n: "0" });
   }
   let duringSubsetQuery: (() => Promise<void>) | null = null;
   const server = await startElectricServer({
-    listenHttp: false,
+    listenHttp,
+    port: 0,
+    hostname: "127.0.0.1",
     snapshotProvider: {
       async queryTableSnapshot() {
         return {
@@ -228,6 +230,22 @@ describe("first subset requests sent together (offset=now)", () => {
   // the offset of each answer as its position in the order the answers arrive. An answer
   // that arrives last may have been computed after another one's snapshot; its offset
   // must still not be past changes to that snapshot's rows.
+  it("keeps the earlier offset across Web and native requests to one server", async () => {
+    const env = await setup(true);
+    try {
+      const first: Client = { rows: new Map(), offset: "now", handle: "" };
+      const second: Client = { rows: new Map(), offset: "now", handle: "" };
+      await subset(env, first, "tenant = 1");
+      await env.commit("2", "77");
+      const native = { ...env, get: (path: string) => fetch(env.server.url + path) };
+      await subset(native, second, "tenant = 2");
+      assert.equal(second.handle, first.handle);
+      assert.equal(second.offset, first.offset);
+    } finally {
+      await env.server.stop();
+    }
+  });
+
   for (const overlap of [true, false]) {
     it(`the answer applied last does not move the client past changes to rows of an earlier answer (${overlap ? "queries overlap" : "one after the other"})`, async () => {
       const env = await setup();

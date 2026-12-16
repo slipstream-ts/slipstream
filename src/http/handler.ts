@@ -13,7 +13,7 @@ import {
   isTransientDatabaseError,
   jsonErrorPlan,
   jsonPlan,
-  matchIfNoneMatch,
+  initialChangesOnlyPlan,
   MAX_REQUEST_BODY_BYTES,
   mustRefetchPlan,
   PayloadTooLargeError,
@@ -51,12 +51,7 @@ import {
   type ShapeBackend,
   type ShapeHandleView,
 } from "../live/shape-adapter.ts";
-import {
-  SEND_SLICE_BYTES,
-  splitForSending,
-  type BufferLease,
-  type SendGuard,
-} from "./send-guard.ts";
+import type { SendGuard } from "./send-guard.ts";
 import {
   isValidShapeOffset,
   parseConcreteOffset,
@@ -64,9 +59,9 @@ import {
 } from "../offset.ts";
 import { DbConfigurationError } from "../pg/publication-manager.ts";
 import { formatPgSnapshotWire } from "../pg/xid.ts";
+import { isStorageWriteError } from "../storage/errors.ts";
 import { SubsetAnswerOffsets } from "./subset-answer-offsets.ts";
 import type {
-  ControlMessage,
   LogMode,
   RelationInfo,
   ReplicaMode,
@@ -79,7 +74,8 @@ import type {
 } from "../types.ts";
 import { compileWhereClause } from "../where/evaluator.ts";
 import { SqlSyntaxError } from "../where/lexer.ts";
-import { validateSequentialParams } from "../where/subset.ts";
+import { parseWhereClause } from "../where/parser.ts";
+import { validateParamsUsed, validateSequentialParams } from "../where/subset.ts";
 import {
   BASE_CORS_HEADERS,
   baseCorsHeaders,
@@ -121,6 +117,10 @@ export interface ElectricHttpHandlerOptions {
   sendCacheHeaders?: boolean;
   secret?: string;
   isHealthy?: () => boolean;
+  /** True while the store cannot write: `/v1/health` answers 503. */
+  isStorageFailing?: () => boolean;
+  /** Called when a request failed because the store could not write. */
+  onStorageWriteError?: () => void;
   /** True once `/v1/health` should report `{"status":"draining"}` (e.g. during pre-drain LB cutover). */
   isDraining?: () => boolean;
   /** False before the initial replication slot check completes on boot, answering `/v1/shape` with 503 Retry-After: 1. */
@@ -170,6 +170,39 @@ export function createElectricCoreHandler(
     );
   }
 
+  const isDraining = () => shapeManager.isDraining;
+
+  // Share the methods across subscribers without retaining a request closure
+  // or caching extra state for idle shapes.
+  class ShapeSource implements SyncStreamSource {
+    readonly shape: ShapeHandleView;
+    readonly definition: ShapeDefinition;
+
+    constructor(shape: ShapeHandleView, definition: ShapeDefinition) {
+      this.shape = shape;
+      this.definition = definition;
+    }
+
+    get handle() { return this.shape.handle; }
+    get isInvalidated() { return this.shape.isInvalidated; }
+    get nextHandleAfterInvalidation() { return this.shape.nextHandleAfterInvalidation; }
+    getLatestOffset() { return this.shape.currentOffset; }
+    getSchemaJson() { return this.shape.currentSchemaJson; }
+    getGlobalLastSeenLsnString() {
+      return shapeManager.getGlobalLastSeenLsnString(this.shape.lastSeenLsn);
+    }
+    readChunkRaw(afterOffset: string, limit: number) {
+      return this.shape.readChunkRaw(afterOffset, limit);
+    }
+    waitForChanges(afterOffset: string, timeoutMs: number, signal?: AbortSignal) {
+      return this.shape.waitForChanges(afterOffset, timeoutMs, signal);
+    }
+    async recreateOnInvalidation() {
+      return (await shapeManager.getOrCreateShape(this.definition)).handle;
+    }
+    holdForBacklog() { return shapeManager.holdForBacklog?.() ?? null; }
+  }
+
   return async function handleCoreRequest(
     req: ElectricRequestView
   ): Promise<ElectricResponsePlan> {
@@ -205,6 +238,9 @@ export function createElectricCoreHandler(
     if (url.pathname === "/v1/health" && method === "GET") {
       if (shapeManager.isDraining || options.isDraining?.()) {
         return jsonPlan({ status: "draining" }, 503);
+      }
+      if (options.isStorageFailing?.()) {
+        return jsonPlan({ status: "storage_unavailable" }, 503);
       }
       const healthy = options.isHealthy ? options.isHealthy() : true;
       return jsonPlan(
@@ -624,6 +660,12 @@ export function createElectricCoreHandler(
             if (isComeBackLaterError(err)) {
               return retryableUnavailablePlan(err.message, sendCacheHeaders);
             }
+            const unavailable = serviceUnavailablePlanFor(
+              err,
+              sendCacheHeaders,
+              options.onStorageWriteError
+            );
+            if (unavailable) return unavailable;
           }
           return mustRefetchPlan(replacementHandle, sendCacheHeaders);
         }
@@ -655,6 +697,9 @@ export function createElectricCoreHandler(
         } catch (err) {
           if (err instanceof ShapeValidationError) {
             return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
+          }
+          if (isStorageWriteError(err)) {
+            return storageUnavailablePlan(err, sendCacheHeaders, options.onStorageWriteError);
           }
           if (err instanceof DbConfigurationError) {
             if (err.type === "table_lock_timeout") {
@@ -759,28 +804,6 @@ export function createElectricCoreHandler(
       );
     }
 
-    const syncSource: SyncStreamSource = {
-      handle: shape.handle,
-      get isInvalidated() {
-        return shape.isInvalidated;
-      },
-      get nextHandleAfterInvalidation() {
-        return shape.nextHandleAfterInvalidation;
-      },
-      getLatestOffset: () => shape.currentOffset,
-      getSchemaJson: () => shape.currentSchemaJson,
-      getGlobalLastSeenLsnString: () =>
-        shapeManager.getGlobalLastSeenLsnString(shape.lastSeenLsn),
-      readChunkRaw: (afterOffset, limit) => shape.readChunkRaw(afterOffset, limit),
-      waitForChanges: (afterOffset, timeoutMs, signal) =>
-        shape.waitForChanges(afterOffset, timeoutMs, signal),
-      recreateOnInvalidation: async () => {
-        const fresh = await shapeManager.getOrCreateShape(parsedReq.definition);
-        return fresh.handle;
-      },
-      holdForBacklog: () => shapeManager.holdForBacklog?.() ?? null,
-    };
-
     // `offset=-1` with `log=changes_only`: emit initial `snapshot-end` at `initialSnapshotEndOffset`
     if (parsedReq.offset === "-1" && parsedReq.logMode === "changes_only") {
       const pgSnap = shape.currentPgSnapshot ?? {
@@ -788,40 +811,18 @@ export function createElectricCoreHandler(
         xmax: 0n,
         xipList: [],
       };
-      const snapEndMsg: ControlMessage = {
-        headers: {
-          control: "snapshot-end",
-          ...formatPgSnapshotWire(pgSnap),
-        },
-      };
-      const endOffset = shape.initialSnapshotEndOffset;
-      const etag = `"${shape.handle}:-1:${endOffset}:changes_only"`;
-      const headers = buildShapeResponseHeadersRecord({
+      return withExtraHeaders(initialChangesOnlyPlan({
         handle: shape.handle,
-        offset: endOffset,
+        offset: shape.initialSnapshotEndOffset,
         schemaJson: shape.currentSchemaJson,
-        isLive: false,
-        isUpToDate: false,
-        isInitialOffset: true,
-        hasData: true,
-        method,
-        sendCacheHeaders,
-        cacheMaxAge,
-        cacheStaleAge,
-      });
-      headers["etag"] = etag;
-      if (matchIfNoneMatch(req.getHeader("if-none-match"), etag)) {
-        return withExtraHeaders({ status: 304, headers, body: { kind: "empty" } });
-      }
-      return withExtraHeaders({
-        status: 200,
-        headers,
-        body: { kind: "text", text: JSON.stringify([snapEndMsg]) },
-      });
+        snapshot: formatPgSnapshotWire(pgSnap),
+        method, sendCacheHeaders,
+        ifNoneMatch: req.getHeader("if-none-match"),
+      }));
     }
 
     const streamPlan = await serveSyncStreamPlan({
-      source: syncSource,
+      source: new ShapeSource(shape, parsedReq.definition),
       method,
       signal: req.getSignal(),
       offset: parsedReq.offset,
@@ -834,7 +835,7 @@ export function createElectricCoreHandler(
       sseHeartbeatIntervalMs,
       sseTimeoutMs,
       sendGuard: options.sendGuard,
-      isDraining: () => shapeManager.isDraining,
+      isDraining,
       sendCacheHeaders,
       cacheMaxAge,
       cacheStaleAge,
@@ -851,6 +852,12 @@ export function createElectricCoreHandler(
         if (isComeBackLaterError(err)) {
           return retryableUnavailablePlan(err.message, sendCacheHeaders);
         }
+        const unavailable = serviceUnavailablePlanFor(
+          err,
+          sendCacheHeaders,
+          options.onStorageWriteError
+        );
+        if (unavailable) return unavailable;
       }
       return mustRefetchPlan(replacementHandle, sendCacheHeaders);
     }
@@ -862,8 +869,12 @@ export function createElectricCoreHandler(
 export function createElectricHttpHandler(
   options: ElectricHttpHandlerOptions
 ): (request: Request) => Promise<Response> {
-  const coreHandler = createElectricCoreHandler(options);
+  return webHandlerFromCore(createElectricCoreHandler(options));
+}
 
+export function webHandlerFromCore(
+  coreHandler: ReturnType<typeof createElectricCoreHandler>
+): (request: Request) => Promise<Response> {
   return async function handleRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const hasBody = request.body !== null;
@@ -1011,9 +1022,8 @@ async function serveSubsetSnapshotPlan(
     if (err instanceof ShapeValidationError) {
       return validationErrorPlan(err.field, err.reasons, sendCacheHeaders);
     }
-    if (isTransientDatabaseError(err)) {
-      return transientDatabaseErrorPlan(sendCacheHeaders);
-    }
+    const unavailable = serviceUnavailablePlanFor(err, sendCacheHeaders);
+    if (unavailable) return unavailable;
     return jsonErrorPlan(
       err instanceof Error ? err.message : "Invalid subset query",
       400,
@@ -1097,6 +1107,15 @@ function parseShapeRequest(
   const baseParams = extractBaseShapeParams(sp, rawSearch);
   if (baseParams) {
     validateSequentialParams(baseParams, "params");
+    if (where !== undefined) {
+      let whereAst;
+      try {
+        whereAst = parseWhereClause(where);
+      } catch {
+        // A where clause that does not parse is reported as such when the shape is resolved.
+      }
+      if (whereAst) validateParamsUsed(whereAst, baseParams, "params");
+    }
   }
 
   let columns: string[] | undefined;
@@ -1501,4 +1520,40 @@ function validationErrorPlan(
       }),
     },
   };
+}
+/**
+ * The server cannot store what it needs to answer (volume full, I/O error). That is the
+ * server's condition: 503 so clients keep retrying and resume once there is room. The
+ * SQLite text goes to the log, not to the client.
+ */
+function storageUnavailablePlan(
+  err: unknown,
+  sendCacheHeaders: boolean,
+  onStorageWriteError?: () => void
+): ElectricResponsePlan {
+  onStorageWriteError?.();
+  console.error(
+    JSON.stringify({
+      level: "warn",
+      msg: "shape request could not be stored",
+      error: err instanceof Error ? err.message : String(err),
+    })
+  );
+  return retryableUnavailablePlan(
+    "Storage is temporarily unavailable, retry shortly",
+    sendCacheHeaders
+  );
+}
+
+/** 503 for a failure that is the server's condition (storage or database), else null. */
+function serviceUnavailablePlanFor(
+  err: unknown,
+  sendCacheHeaders: boolean,
+  onStorageWriteError?: () => void
+): ElectricResponsePlan | null {
+  if (isStorageWriteError(err)) {
+    return storageUnavailablePlan(err, sendCacheHeaders, onStorageWriteError);
+  }
+  if (isTransientDatabaseError(err)) return transientDatabaseErrorPlan(sendCacheHeaders);
+  return null;
 }

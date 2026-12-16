@@ -1,5 +1,5 @@
 /**
- * Core protocol, WAL, schema, storage, and configuration types for electric-ts.
+ * Core protocol, WAL, schema, storage, and configuration types for Slipstream.
  * Aligned 1:1 with upstream ElectricSQL (`packages/sync-service` & `@electric-sql/client`).
  */
 

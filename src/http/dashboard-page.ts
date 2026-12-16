@@ -59,7 +59,7 @@ export function renderDashboardHtml(basePath: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>electric-ts — Status</title>
+  <title>Slipstream — Status</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,${FAVICON_SVG}" />
   <link rel="stylesheet" href="${cleanBase}/app.css" />
   <script defer src="${cleanBase}/app.js"></script>

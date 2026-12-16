@@ -408,3 +408,88 @@ describe("USING joins and names that differ by case (#165 review)", () => {
     assert.match(body, /7/);
   });
 });
+
+describe("plain shape creation (#173)", () => {
+  const def = { schema: "public", table: "items", replica: "default" } as const;
+
+  it("shares one catalog read per creation, but refreshes after waiting for a slot", async () => {
+    let relation = tableRel(def.table, 9001);
+    const reads: number[] = [];
+    const snapshots: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({
+      store,
+      maxConcurrentSnapshots: 1,
+      snapshotProvider: {
+        async getRelationInfo() {
+          reads.push(relation.oid);
+          return relation;
+        },
+        async queryTableSnapshot() { throw new Error("expected streaming snapshot"); },
+        async queryTableSnapshotStream(_def, onBatch, _size, known) {
+          assert.ok(known);
+          snapshots.push(known.oid);
+          if (snapshots.length === 1) await gate;
+          const meta = { relation: known, lsn: 1n };
+          await onBatch([{ id: "1", tenant: "1" }, { id: "2", tenant: "2" }], meta);
+          return meta;
+        },
+      },
+    });
+    try {
+      const first = manager.getOrCreateShape(def);
+      await until(() => snapshots.length === 1, "first snapshot");
+      assert.deepEqual(reads, [9001]);
+      const waiting = manager.getOrCreateShape({ ...def, where: "tenant = 1" });
+      await until(() => reads.length === 2, "queued shape validation");
+      relation = tableRel(def.table, 9002);
+      release();
+      await first;
+      const { instance } = await waiting;
+      assert.deepEqual(snapshots, [9001, 9002]);
+      assert.deepEqual(reads, [9001, 9001, 9002]);
+      assert.deepEqual(instance.getCurrentOrderedRows(), [{ id: "1", tenant: "1" }]);
+
+      const other = await manager.getOrCreateShape({ ...def, where: "tenant = 2" });
+      assert.deepEqual(reads, [9001, 9001, 9002, 9002]);
+      assert.equal(other.instance.getExecutionMode(), "stateless");
+      assert.equal(manager.hibernateQuery(other.instance.handle), true);
+      await manager.wakeIfHibernated(other.instance);
+      assert.deepEqual(other.instance.getCurrentOrderedRows(), [{ id: "2", tenant: "2" }]);
+      assert.deepEqual(snapshots, [9001, 9002, 9002]);
+    } finally {
+      release();
+      manager.close();
+      store.close();
+    }
+  });
+
+  it("discards validation metadata if a reset crosses the catalog read", async () => {
+    const store = new SqliteShapeLogStore(":memory:");
+    let reads = 0;
+    const manager = new LiveQueryManager({
+      store,
+      snapshotProvider: {
+        async getRelationInfo() {
+          if (++reads === 1) manager.resetAllShapes();
+          return tableRel(def.table, 9100 + reads);
+        },
+        async queryTableSnapshot() { throw new Error("expected streaming snapshot"); },
+        async queryTableSnapshotStream(_def, _onBatch, _size, known) {
+          assert.ok(known);
+          return { relation: known, lsn: 1n };
+        },
+      },
+    });
+    try {
+      const { instance } = await manager.getOrCreateShape(def);
+      assert.equal(instance.getPrimaryRelation()?.oid, 9102);
+      assert.equal(reads, 2);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+});

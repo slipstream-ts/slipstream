@@ -1,5 +1,5 @@
 /**
- * Browser-Safe Zero-Dependency Client SDK Entrypoint (`electric-ts/client`).
+ * Browser-Safe Zero-Dependency Client SDK Entrypoint (`slipstream-ts`).
  *
  * Pure Web-standard `fetch` + `ReadableStream` + `TextDecoder` + `AbortController` —
  * zero `node:*` imports, zero `Buffer`, and zero third-party npm dependencies.

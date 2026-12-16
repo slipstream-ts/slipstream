@@ -121,6 +121,27 @@ export function* splitForSending(
   }
 }
 
+/**
+ * `splitForSending(text)` with `before` added to the first piece and `after` to the
+ * last. The framed text as a whole is never built: for a row of many megabytes that
+ * would be a copy of the row for every response that sends it, held for as long as
+ * its client does not read, while the row itself is shared.
+ */
+export function* splitFramed(
+  before: string,
+  text: string,
+  after: string,
+  maxBytes: number = SEND_SLICE_BYTES
+): Generator<string, void, undefined> {
+  // One piece behind, so that `after` goes out with the last one.
+  let pending: string | null = null;
+  for (const piece of splitForSending(text, maxBytes)) {
+    if (pending !== null) yield pending;
+    pending = pending === null ? before + piece : piece;
+  }
+  yield (pending ?? before) + after;
+}
+
 /** The part of a Node HTTP/1.1 or HTTP/2 response that the send timeout looks at. */
 export interface WatchableResponse {
   /** Bytes written to the response that the socket has not taken yet. */

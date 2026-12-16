@@ -1,29 +1,53 @@
-# electric-ts
+# Slipstream
 
-Zero-dependency **TypeScript + Node.js 24** implementation of the **ElectricSQL v1** Postgres-to-Shape sync engine (`100%` passing against all 699 `@electric-sql/client` tests).
+**TypeScript + Node.js 24** implementation of the **ElectricSQL v1** Postgres-to-Shape sync engine (`100%` passing against all 699 `@electric-sql/client` tests).
 
 Connects directly to PostgreSQL logical replication (`wal_level = logical`) over TCP/TLS and streams real-time `/v1/shape` logs over **native HTTP/2 (`h2` + `h2c`) and HTTP/1.1** backed by built-in `node:sqlite` — no Elixir, no Docker, and no Nginx required.
 
 ---
 
+## Install
+
+```sh
+npm install slipstream-ts@alpha
+```
+
+Use the browser client in your app. Import React hooks only in React projects and the server only in Node.js or Bun.
+
+```ts
+import { ShapeStream } from "slipstream-ts"
+
+const stream = new ShapeStream({
+  url: "http://localhost:3000/v1/shape",
+  params: { table: "todos" },
+})
+stream.subscribe(messages => console.log(messages))
+```
+
+- React 18+ apps can import `useShape` and `useLiveQuery` from `slipstream-ts/react`.
+- Servers can import `startServer` and `defineAuth` from `slipstream-ts/server`.
+- Run `npx slipstream-ts@alpha --help` for CLI options. Keep the existing `ELECTRIC_*` settings and `electric.auth.ts` configuration.
+
 ## Local Quick Start
 
-Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because `electric-ts` runs its `.ts` files directly and uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
+Requires **Node.js 24+** (or Bun) and PostgreSQL with `wal_level = logical`. Node 24 is required because the server uses built-in `node:sqlite`; Node 22 and older will not work. With nvm, run `nvm use` (the version is pinned in `.nvmrc`).
 
 ```bash
 DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
-ELECTRIC_INSECURE="true" \
-npm start
+HOST=127.0.0.1 ELECTRIC_INSECURE="true" \
+npx slipstream-ts@alpha
 ```
+
+From a source checkout, run `npm ci` and use `npm start` in place of the npx command. Use insecure mode only for local development.
 
 ### Local Development & HTTP/2 (Avoiding the Browser 6-Shape Limit)
 
 Over plain `http://` (HTTP/1.1), browsers cap concurrent connections to **6 per origin** across all open tabs. Because every live shape holds open a long-poll or SSE connection, subscribing to 7+ shapes (or opening 2–3 tabs) stalls requests.
 
-`electric-ts` runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), which multiplexes hundreds of shape streams onto a single TCP connection—but **browsers only enable HTTP/2 over `https://`**:
+Slipstream runs **native HTTP/2** out of the box (`h2` over TLS and `h2c` over cleartext), which multiplexes hundreds of shape streams onto a single TCP connection—but **browsers only enable HTTP/2 over `https://`**:
 
-1. **Connecting directly to `electric-ts` (e.g. with `electric.auth.ts` in-process auth — no Caddy needed):**
-   Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start `electric-ts` with `--https` (`ELECTRIC_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
+1. **Connecting directly to Slipstream (e.g. with `electric.auth.ts` in-process auth — no Caddy needed):**
+   Generate a locally trusted certificate once with [`mkcert`](https://github.com/FiloSottile/mkcert) and start Slipstream with `--https` (`ELECTRIC_HTTPS=true` auto-discovers `localhost*.pem` in `.` or `.certs/`):
    ```bash
    mkcert -install && mkcert localhost
    DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" \
@@ -70,7 +94,7 @@ DATABASE_URL="postgres://user:pass@host/db?sslmode=require" npm run deploy:fly
 
 ### 4. Linux VPS — Hetzner / DigitalOcean (~$4–$6/mo)
 ```bash
-sudo git clone https://github.com/<you>/electric-ts.git /opt/electric-ts
+sudo git clone https://github.com/WattsBros/slipstream-ts.git /opt/electric-ts
 sudo mkdir -p /var/lib/electric-ts
 sudo tee /etc/electric-ts.env >/dev/null <<EOF
 DATABASE_URL="postgres://user:pass@host/db?sslmode=require"
@@ -86,8 +110,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now electric-ts
 
 Normally with ElectricSQL, you have to deploy a separate backend API proxy to verify user tokens and inject row-level `where` filters before forwarding requests to Electric.
 
-With `electric-ts`, you can skip the extra server and drop an optional **`electric.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
-- **Auto-discovered on boot** (or specify a path via `ELECTRIC_AUTH=./path/to/auth.ts` or `electric-ts --auth ./path/to/auth.ts`; set `ELECTRIC_AUTH=false` to disable).
+With Slipstream, you can skip the extra server and drop an optional **`electric.auth.ts`** (or `.mts` / `.js` / `.mjs`) in your project root:
+- **Auto-discovered on boot** (or specify a path via `ELECTRIC_AUTH=./path/to/auth.ts` or `slipstream-ts --auth ./path/to/auth.ts`; set `ELECTRIC_AUTH=false` to disable).
 - **`ELECTRIC_SECRET` becomes optional** when an auth file is loaded so browsers can send `Authorization: Bearer <token>` directly to `/v1/shape`.
 - **Safe multi-tenant defaults**: `Cache-Control` defaults to `private` (preventing cross-user CDN cache leaks), `401`/`403` responses keep CORS headers intact so client token refresh works, cross-user `handle` hijacking is rejected, and client `DELETE /v1/shape` calls are blocked unless `ELECTRIC_SECRET` or `onDelete` allows them.
 
@@ -98,7 +122,7 @@ Install any auth SDK you want (`npm install @clerk/backend`, `jose`, `better-aut
 ```ts
 // electric.auth.ts
 import { verifyToken } from "@clerk/backend";
-import { defineAuth } from "./src/index.ts";
+import { defineAuth } from "slipstream-ts/server";
 
 export default defineAuth({
   // 1. Verify identity once per request (returning null/false -> 401 Unauthorized)
@@ -143,13 +167,13 @@ export default defineAuth({
 
 ### 2. Client: Connect `@electric-sql/client` Directly (Including Cross-Table Subqueries!)
 
-Point `ShapeStream` (or `useShape`) straight at your `electric-ts` URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
+Point `ShapeStream` (or `useShape`) straight at your Slipstream URL. Client `where` clauses — including nested `IN (SELECT ...)` subqueries — automatically inherit every referenced table's policy, just like Postgres RLS:
 
 ```ts
 import { ShapeStream } from "@electric-sql/client";
 
 const stream = new ShapeStream({
-  url: "https://your-electric-ts.up.railway.app/v1/shape",
+  url: "https://your-slipstream.up.railway.app/v1/shape",
   params: {
     table: "todos",
     // `todos` policy scopes `todos`, and `projects` policy automatically scopes `SELECT id FROM projects`!
@@ -194,6 +218,16 @@ export default defineAuth({
 
 ---
 
+## PostgreSQL schema migrations
+
+Run migrations in Postgres. With a normal database connection, the server checks subscribed tables at startup and every five seconds by default. Replication can also reveal a change on the next write. A failed catalog check is retried, so detection can take longer than one interval.
+
+A dropped, renamed or recreated table, a change to column names, types, primary-key membership or nullability, or a change to enum labels causes affected shapes and live queries to refetch. An open SSE stream receives `must-refetch`. A request using a stale handle gets HTTP 409. The bundled client starts a fresh snapshot. Update queries and projections that reference removed or renamed columns before dropping the old columns.
+
+A rewrite that leaves the watched metadata unchanged can go unnoticed. Examples include replacing the last column with an identical definition, reordering the same primary-key columns and using `ALTER COLUMN ... TYPE ... USING` to rewrite values without changing the type. Plan an explicit refresh of affected subscriptions for these migrations.
+
+Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to change the interval. Zero disables the catalog watcher, including the startup check. When embedding with a custom `pgStreamFactory`, set a positive `schemaCheckIntervalMs` to enable it.
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -214,10 +248,13 @@ export default defineAuth({
 | `ELECTRIC_REPLICATION_SLOT` | `electric_ts_slot_default` | PostgreSQL logical replication slot name |
 | `ELECTRIC_PUBLICATION_NAME` | `electric_ts_publication_default` | PostgreSQL publication name |
 | `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` | `5000` | How often to compare the catalog with the tables shapes and live queries were built on, to catch a dropped table, a schema change, or a partition attached with rows, detached or dropped, none of which Postgres announces on the replication stream. The same check verifies the server's publication (dropped or renamed, `publish` narrowed, a table taken out or given a row filter or column list, replica identity no longer `FULL`), repairs it, and makes clients of the tables concerned refetch; a publication that had to be created again also restarts replication from a fresh slot (also checked at startup; `0` disables). Uses one extra Postgres connection |
+| `ELECTRIC_SNAPSHOT_BATCH_SIZE` | `2000` | Rows per snapshot cursor fetch. Try `250` for wide rows on small machines. Smaller batches require more Postgres round trips. |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | Snapshot worker threads (`0` = main thread). Idle workers stop after 30 s |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | SQLite page cache size |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | SQLite memory-mapped I/O window (`0` disables) |
 | `ELECTRIC_LIFTOFF_ONLY` | `true` | The CLI re-executes Node with `--liftoff-only` so the SQL parser's WebAssembly is never optimised (that briefly needs ~550 MB). Set `false` to keep V8's default; see `docs/deploy-tuning.md` |
+| `ELECTRIC_LIVE_IDLE_MS` | off | Hibernate inactive queries after this many milliseconds. Keeps handles and offsets. Waking may require a new snapshot. |
+| `ELECTRIC_LIVE_EXPIRE_MS` | off | Delete abandoned handles after this many milliseconds. Returning clients must refetch. Set above the longest expected reconnect gap. |
 | `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | Most shapes and `/v1/query` live queries kept at once (`0` = no limit). See [live query limits](docs/deploy-tuning.md#live-query-limits) |
 | `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | Most live queries kept for one user that your auth hook names (`0` = no limit). Does not apply to `ELECTRIC_SECRET` or `ELECTRIC_INSECURE` callers |
 | `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | A shape or live query a client asked for within this long is in use and is never deleted to make room |
@@ -248,12 +285,14 @@ If Postgres is not reachable, the live suites are **skipped** and a warning is p
 
 ### Upstream client suite
 
-`npm run test:upstream` runs the unmodified upstream `@electric-sql/client` v1.5.28 Vitest suite (699 tests) against a live `electric-ts` server:
+`npm run test:upstream` runs the unmodified upstream `@electric-sql/client` v1.5.28 Vitest suite (699 tests) against a live Slipstream server:
 
 ```bash
-npm run test:setup -- --upstream   # clones electric-sql/electric at the matching tag and installs it (needs git; uses corepack pnpm)
+npm run test:setup -- --upstream   # clones electric-sql/electric at the matching tag and installs it (needs git and npm)
 npm run test:upstream
 ```
+
+Setup uses upstream’s pinned pnpm through Corepack or `npm exec`. The runner checks that upstream’s SSE cancellation patch was applied. If an earlier installation skipped it, set `UPSTREAM_REPO_DIR` to a fresh directory for both commands.
 
 The checkout goes to `/tmp/electric-upstream` (set `UPSTREAM_REPO_DIR` to change it). Upstream's test helpers always connect to Postgres at `localhost:54321` as `postgres` / `password`, database `electric`. The runner forwards port 54321 to the host and port in `DATABASE_URL`, so any port works, but the database name must be `electric`.
 
