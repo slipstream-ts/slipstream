@@ -943,14 +943,18 @@ describe("Native HTTP/2 (h2 + h2c) & HTTP/1.1 Server Support", () => {
           assertNoForbiddenH2Headers(h2StalledPost.headers, `${mode} 408`);
 
           // 5. POST /v1/shape > 1 MiB -> 413 (both immediate and multi-chunk exceeding flow-control window)
+          // Exercise declared length without racing the 120 ms stalled-body timer.
+          // The streaming case below still enforces the limit without a length.
+          const oversizedBody = `{"where":"${"a".repeat(1024 * 1024 + 64)}"}`;
           const oversizedSingle = await h2Request(
             session,
             {
               ":method": "POST",
               ":path": "/v1/shape?table=todos&offset=-1",
               "content-type": "application/json",
+              "content-length": Buffer.byteLength(oversizedBody),
             },
-            `{"where":"${"a".repeat(1024 * 1024 + 64)}"}`
+            oversizedBody
           );
           assert.equal(oversizedSingle.status, 413);
           assertNoForbiddenH2Headers(oversizedSingle.headers, `${mode} 413`);

@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { parsePostgresUrl, PostgresWireClient } from "../src/pg/wire.ts";
+import { parsePostgresUrl, PostgresSnapshotProvider, PostgresWireClient } from "../src/pg/wire.ts";
 
 const BASE = "postgres://u:p@127.0.0.1:5432/db";
 
@@ -162,6 +162,20 @@ describe("require_auth against a server", () => {
         await new Promise((r) => setTimeout(r, 20));
       }
       assert.equal(await pg.connections(), 0);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("enforces require_auth on snapshot pool connections too", async () => {
+    const pg = await mockPostgres(3);
+    try {
+      const provider = new PostgresSnapshotProvider(pg.url("require_auth=scram-sha-256"));
+      try {
+        await assert.rejects(provider.queryRows("public", "t"), /"password".*require_auth/);
+      } finally {
+        await provider.close();
+      }
     } finally {
       await pg.close();
     }

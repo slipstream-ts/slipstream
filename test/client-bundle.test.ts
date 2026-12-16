@@ -1,5 +1,5 @@
 /**
- * Browser-Safe `electric-ts/client` & `electric-ts/react` Verification Suite:
+ * Browser-Safe `slipstream-ts` & `slipstream-ts/react` Verification Suite:
  * 1. Transitive import graph audit ensuring zero `node:*`, `Buffer`, `process`, or server-only npm imports
  * 2. `LiveQuery` / `LiveQueryStream` reactive store (`electric-schema` parsing, `POST`, async auth, `ORDER BY`)
  * 3. `useLiveQuery` & `useShape` React 18/19 hooks (`useSyncExternalStore`, `enabled`, param switching, StrictMode remount)
@@ -28,9 +28,10 @@ import {
   preloadShape,
   type DocumentVisibilityTarget,
   type MinimalReactRuntime,
+  type ShapeLogMessage,
 } from "../src/client/index.ts";
 import {
-  MemoryShapeLogStore,
+  SqliteShapeLogStore,
   startElectricServer,
   type CommittedTransaction,
   type RelationInfo,
@@ -185,17 +186,23 @@ function createTestHookRenderer<Props, Result>(
   };
 }
 
-describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", () => {
+describe("Browser-Safe `slipstream-ts` & `slipstream-ts/react` Entrypoints", () => {
   it("contains zero `node:*`, `Buffer`, `process`, or server-only npm imports in the entire transitive client module graph", () => {
     const pkgJson = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")
     ) as {
-      exports?: Record<string, string>;
+      exports?: Record<string, unknown>;
       peerDependenciesMeta?: Record<string, { optional?: boolean }>;
     };
 
-    assert.equal(pkgJson.exports?.["./client"], "./src/client/index.ts");
-    assert.equal(pkgJson.exports?.["./react"], "./src/client/react.ts");
+    for (const [key, entry] of Object.entries({
+      ".": "client/index", "./react": "client/react", "./server": "index",
+    })) {
+      assert.deepEqual(pkgJson.exports?.[key], {
+        types: `./dist/${entry}.d.ts`,
+        default: `./dist/${entry}.js`,
+      });
+    }
     assert.equal(pkgJson.peerDependenciesMeta?.react?.optional, true);
 
     const entryFiles = [
@@ -272,6 +279,62 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     assert.equal(visited.size >= 6, true);
   });
 
+  it("removes consecutive matching tags and rows while retaining partial matches", async () => {
+    const stream = new ShapeStream({
+      url: "http://electric.local/v1/shape",
+      params: { table: "items" },
+      autoStart: false,
+    });
+    let emit!: Parameters<ShapeStream["subscribe"]>[0];
+    stream.subscribe = (callback) => {
+      emit = callback;
+      return () => {};
+    };
+    const shape = new Shape(stream);
+    try {
+      await emit([
+        { key: "a", offset: "1_0", value: { id: 1 }, headers: { operation: "insert", tags: ["x|1", "y|2"] } },
+        { key: "b", offset: "1_1", value: { id: 2 }, headers: { operation: "insert", tags: ["x|3"] } },
+        { key: "c", offset: "1_2", value: { id: 3 }, headers: { operation: "insert", tags: ["x|4", "z|1"] } },
+        { key: "d", offset: "1_3", value: { id: 4 }, headers: { operation: "insert" } },
+        { headers: { event: "move-out", patterns: [{ pos: 0, value: "x" }, { pos: 1, value: "2" }] } },
+        { headers: { control: "up-to-date" } },
+      ]);
+      assert.deepEqual(shape.currentRows, [{ id: 3 }, { id: 4 }]);
+      await emit([{ headers: { event: "move-out", patterns: [{ pos: 1, value: "1" }] } }]);
+      assert.deepEqual(shape.currentRows, [{ id: 4 }]);
+    } finally {
+      shape.unsubscribe();
+    }
+  });
+
+  it("preserves insertion order and mixed ranks for stores and direct stream subscribers", async () => {
+    const makeQuery = (ranked = false) => new LiveQueryStream<{ id: number }>({
+      url: "http://electric.local/v1/query",
+      sql: "SELECT id FROM items",
+      subscribe: false,
+      fetchClient: async () => Response.json([
+        ...[3, 1, 2].map((id) => ({
+          key: String(id),
+          value: { id },
+          headers: { operation: "insert", op_position: ranked && id === 2 ? 0 : undefined },
+        })),
+        { headers: { control: "up-to-date" } },
+      ]),
+    });
+    const store = new LiveQuery(makeQuery());
+    await store.waitForUpToDate();
+    assert.deepEqual(store.rows.map((r) => r.id), [3, 1, 2]);
+    store.close();
+
+    const stream = makeQuery(true);
+    const seen: number[][] = [];
+    stream.subscribe((rows) => { seen.push(rows.map((r) => r.id)); });
+    await stream.waitForUpToDate();
+    assert.deepEqual(seen, [[2, 1, 3]]);
+    stream.close();
+  });
+
   it("streams LiveQuery store updates over POST & SSE with custom column parsers, async auth headers, and ORDER BY ranks", async () => {
     const rows: RowData[] = [
       { id: 1, org_id: 10, label: "Starter", cents: "9223372036854775000" },
@@ -287,7 +350,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       },
     };
 
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     let tokenCalls = 0;
     const server = await startElectricServer({
       port: 0,
@@ -312,6 +375,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     }> | null = null;
 
     try {
+      const requests: Array<{ url: URL; init?: RequestInit }> = [];
       liveQuery = createLiveQuery<{
         id: number;
         label: string;
@@ -321,7 +385,10 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
         sql: `SELECT id, label, cents FROM items WHERE org_id = $1 ORDER BY id DESC`,
         params: [10],
         method: "POST",
-        liveSse: true,
+        fetchClient: (input, init) => {
+          requests.push({ url: new URL(String(input)), init });
+          return fetch(input, init);
+        },
         headers: {
           Authorization: async () => {
             tokenCalls++;
@@ -372,6 +439,18 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       await server.liveQueryManager.applyTransaction(tx);
       await updatedPromise;
 
+      assert.equal(requests[0]?.url.searchParams.has("live_sse"), false);
+      const live = requests.find(({ url }) => url.searchParams.has("live"));
+      assert.equal(live?.url.searchParams.get("live_sse"), "true");
+      for (const { url, init } of requests) {
+        assert.equal(init?.method, "POST");
+        assert.equal(url.searchParams.has("sql"), false);
+        assert.equal(url.searchParams.has("params"), false);
+        const body = JSON.parse(String(init?.body));
+        assert.match(body.sql, /SELECT id, label, cents/);
+        assert.deepEqual(body.params, [10]);
+      }
+
       assert.deepEqual(liveQuery.rows, [
         { id: 3, label: "Ultra", cents: 9223372036854775200n },
         { id: 2, label: "Enterprise", cents: 9223372036854775100n },
@@ -400,7 +479,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       },
     };
 
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const server = await startElectricServer({
       port: 0,
       store,
@@ -504,6 +583,27 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       assert.equal(shapeSnap.data.length, 1);
       assert.equal(shapeSnap.rows[0]?.label, "Ten-A");
       assert.equal(typeof shapeSnap.lastSyncedAt, "number");
+      assert.equal(shapeSnap.rows, shapeSnap.data);
+      const first = shapeSnap.rows[0];
+      server.shapeManager.applyTransaction({
+        xid: 26,
+        lsn: 26n,
+        commitTimestampUs: 3000n,
+        changes: [{
+          kind: "insert",
+          relation: itemsRel,
+          newRow: { id: 4, org_id: 10, label: "Ten-B", cents: "800" },
+        }],
+      });
+      const next = await shapeRenderer.waitFor((s) => s.rows.length === 2);
+      // First map access after a later update must still reflect the old snapshot.
+      assert.deepEqual([...shapeSnap.value.values()], [first]);
+      assert.equal(shapeSnap.value, shapeSnap.value);
+      next.rows.reverse();
+      assert.equal(next.value.get('"public"."items"/"1"'), first);
+      assert.equal(next.value.get('"public"."items"/"4"')?.label, "Ten-B");
+      shapeSnap.value.clear();
+      assert.equal(next.value.size, 2);
       shapeRenderer.unmount();
       cleanupShape = null;
     } finally {
@@ -658,6 +758,109 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     recoveredQuery.close();
   });
 
+  it("falls back after an empty SSE stream and accepts JSON on the next SSE request", async () => {
+    const requests: Array<[string | null, boolean]> = [];
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    const stream = new ShapeStream({
+      url: "http://electric.local/v1/shape",
+      params: { table: "items" },
+      fetchClient: async (input) => {
+        const params = new URL(String(input)).searchParams;
+        requests.push([params.get("offset"), params.has("live_sse")]);
+        if (requests.length === 2) {
+          return new Response("", { headers: { "content-type": "text/event-stream" } });
+        }
+        if (requests.length > 4) {
+          stream.stop();
+          finish();
+        }
+        return Response.json([{ headers: { control: "up-to-date" } }], {
+          headers: {
+            [SHAPE_HANDLE_HEADER]: "shape-fallback",
+            [CHUNK_LAST_OFFSET_HEADER]: requests.length + "_0",
+          },
+        });
+      },
+    });
+    stream.subscribe(() => {
+      if (stream.lastOffset === "4_0") {
+        stream.stop();
+        finish();
+      }
+    });
+    await done;
+    assert.deepEqual(requests, [
+      ["-1", false],
+      ["1_0", true],
+      ["1_0", false],
+      ["3_0", true],
+    ]);
+  });
+
+  it("shares hook keys for implicit and explicit SSE and separates long polling", async () => {
+    const { computeShapeHookKey, computeLiveQueryHookKey } = await import(
+      "../src/client/hooks-factory.ts"
+    );
+    const shape = { url: "/v1/shape", params: { table: "items" } };
+    const query = { url: "/v1/query", sql: "SELECT id FROM items" };
+    for (const key of [
+      (liveSse?: boolean) => computeShapeHookKey({ ...shape, liveSse }),
+      (liveSse?: boolean) => computeLiveQueryHookKey({ ...query, liveSse }),
+    ]) {
+      assert.equal(key(), key(true));
+      assert.notEqual(key(), key(false));
+    }
+  });
+
+  it("decodes single and multiline SSE events together across chunk boundaries", async () => {
+    const { consumeSseStreamAtomic, createLiveRequestWatchdog } = await import(
+      "../src/client/transport.ts"
+    );
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of [
+          'data:{"key":"a","value":{},"headers":{"operation":"insert"}}\r',
+          '\n\r\n: comment\nid: 1\ndata: {"key":"b",\ndata:"value":{},',
+          '\ndata: "headers":{"operation":"insert"}}\n\n',
+          'data: {"headers":{"control":"up-to-date"}}\r\r',
+          'data: {"headers":{"control":"up-to-date"}}\n\n',
+        ]) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    });
+    const watchdog = createLiveRequestWatchdog(new AbortController().signal, false);
+    const batches: ShapeLogMessage[][] = [];
+    try {
+      await consumeSseStreamAtomic({
+        body,
+        watchdog,
+        initialOffset: "0_0",
+        responseHeaderOffset: null,
+        onMustRefetch: () => assert.fail("unexpected reset"),
+        onUpToDateBatch(messages) {
+          batches.push(messages);
+        },
+      });
+      assert.deepEqual(
+        batches.map((batch) => batch.map((msg) => "key" in msg ? msg.key : "control")),
+        [["a", "b", "control"], ["control"]]
+      );
+    } finally {
+      watchdog.stop();
+    }
+  });
+
+  it("advances concrete offsets past sentinels while preserving equal or invalid candidates", () => {
+    assert.equal(advanceOffsetMonotonic("now", "0_0"), "0_0");
+    assert.equal(advanceOffsetMonotonic("-1", "now"), "-1");
+    assert.equal(advanceOffsetMonotonic("001_02", "1_2"), "001_02");
+    assert.equal(advanceOffsetMonotonic("1_2", "1_inf"), "1_inf");
+    assert.equal(advanceOffsetMonotonic("1_inf", "1_9007199254740992"), "1_inf");
+    assert.equal(advanceOffsetMonotonic("9007199254740992_inf", "9007199254740993_0"), "9007199254740993_0");
+  });
+
   it("commits SSE batches atomically on up-to-date (#4836), preserves monotonic multi-op offsets (#4807), and recovers silent SSE streams via watchdog (#4840)", async () => {
     clearShapeCaches();
     assert.equal(advanceOffsetMonotonic("100_2", "100_0"), "100_2");
@@ -679,7 +882,6 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     const lq = createLiveQuery<{ id: number }>({
       url: "http://electric.local/v1/query",
       sql: "SELECT id FROM items",
-      liveSse: true,
       liveRequestTimeoutMs: 90,
       fetchClient: async (input) => {
         const u = new URL(String(input));
@@ -812,6 +1014,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
     });
 
     await thirdSseReady;
+    assert.deepEqual(requestLog.slice(0, 4).map((r) => r.sse), [false, true, false, true]);
     // Keep SSE #2 alive past 90ms using `: keep-alive` comments (#4840), then emit a 2-op tx with `\r\n` endings
     await new Promise((r) => setTimeout(r, 50));
     pushThirdSse(": keep-alive\r\n\r\n");
@@ -850,6 +1053,46 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       { id: 3 },
     ]);
     lq.close();
+  });
+
+  it("releases reset listeners and serves fresh rows after the initial shape snapshot", async () => {
+    const stream = new ShapeStream({
+      url: "http://electric.local/v1/shape",
+      params: { table: "items" },
+      autoStart: false,
+    });
+    let emit!: Parameters<ShapeStream["subscribe"]>[0];
+    stream.subscribe = (callback) => {
+      emit = callback;
+      return () => {};
+    };
+    const resets = new Set<() => void>();
+    stream.onReset = (callback) => {
+      resets.add(callback);
+      return () => resets.delete(callback);
+    };
+    const shape = new Shape(stream);
+    const initial = shape.rows;
+    assert.equal(resets.size, 1);
+    await emit([
+      { key: "k", offset: "1_0", value: { id: 1 }, headers: { operation: "insert" } },
+      { headers: { control: "up-to-date" } },
+    ]);
+    await emit([
+      { key: "k", offset: "1_0", value: { id: 1 }, headers: { operation: "delete" } },
+      { headers: { control: "up-to-date" } },
+    ]);
+    assert.deepEqual(await initial, [{ id: 1 }]);
+    assert.deepEqual(await shape.rows, []);
+    shape.unsubscribe();
+    assert.equal(resets.size, 0);
+
+    const pending = new Shape(stream);
+    const waiting = pending.rows;
+    pending.unsubscribe();
+    await assert.rejects(waiting, /unsubscribed/);
+    assert.equal(resets.size, 0);
+    stream.stop();
   });
 
   it("busts stale CDN 409 caches with expired_handle + cache-buster (#4799/#4827/#4869) and supports relative URLs, subset offset preservation (#4867), & visibility pause/resume (#3762/#4871)", async () => {
@@ -1067,6 +1310,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(shapeStream.isPaused, true);
       assert.equal(idleQueryStream.isPaused, true);
+      assert.match(requestedUrls[1]!, /live_sse=true/);
       assert.equal(idleStreamCalls, 0);
       idleQueryStream.close();
 
@@ -1095,7 +1339,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       { id: 2, org_id: 10, label: "Beta", cents: "200" },
     ];
     let snapshotCalls = 0;
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const server = await startElectricServer({
       port: 0,
       store,
@@ -1233,7 +1477,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
       { id: "2", org_id: "20", label: "Bob-Row", cents: "9223372036854775200" },
     ];
     let queryRequests = 0;
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const server = await startElectricServer({
       port: 0,
       store,
@@ -1589,6 +1833,7 @@ describe("Browser-Safe `electric-ts/client` & `electric-ts/react` Entrypoints", 
         let livePollAttempts = 0;
         const fetcher: typeof fetch = async (input, init) => {
           const u = new URL(String(input));
+          assert.equal(u.searchParams.has("live_sse"), false);
           const offset = u.searchParams.get("offset") ?? "-1";
           if (offset === "-1") {
             return new Response(

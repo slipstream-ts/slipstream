@@ -1630,7 +1630,7 @@ export const tables = {
       const okBody = (await okRes.json()) as ShapeLogMessage[];
       const okRows = okBody.filter(isChangeMessage).map((m) => m.value);
       assert.deepEqual(okRows, [
-        { id: 1, project_id: "p_core", title: "Shipped", done: false },
+        { id: "1", project_id: "p_core", title: "Shipped", done: "false" },
       ]);
 
       // 2. Correlated outer-column probing via subquery SELECT target (`secret_note` exists on `todos`, NOT `projects`)
