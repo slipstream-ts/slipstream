@@ -195,6 +195,43 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
   });
 
   const CHECKS: Check[] = [
+    // A text argument (concat_ws separator, format string) loses the padding.
+    valueOf("concat_ws('|'::char(3), 'x', ch)"),
+    // Scalar and ARRAY subqueries keep char(n) padding in what they return.
+    valueOf("(SELECT k FROM {u} WHERE k = 'a')", true),
+    valueOf("(SELECT u.k FROM {u} WHERE u.k = t.ch)", true),
+    rowsWhere("(SELECT k FROM {u} WHERE k = 'a') = ch"),
+    rowsWhere("(SELECT k FROM {u} WHERE k = 'a') = 'a  '"),
+    rowsWhere("ch = ANY (ARRAY(SELECT k FROM {u}))"),
+    {
+      label: "live query of ARRAY(SELECT k ...)",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, ARRAY(SELECT k FROM {u} WHERE k = 'a') AS v FROM {t}") },
+      truth: "SELECT id::text AS id, array_to_string(ARRAY(SELECT k FROM {u} WHERE k = 'a'), ',', '') AS v FROM {t}",
+      withValue: true,
+    },
+    // char(n) values are equal without their padding in set operations and GROUP BY.
+    valueQuery("SELECT count(*) AS id, 'x' AS v FROM (SELECT 'a'::char(2) AS c FROM {t} WHERE id = 10 UNION SELECT 'a'::char(3) FROM {t} WHERE id = 10) s"),
+    valueQuery("SELECT count(*) AS id, 'x' AS v FROM (SELECT 'a'::char(2) AS c FROM {t} WHERE id = 10 INTERSECT SELECT 'a'::char(3) FROM {t} WHERE id = 10) s"),
+    valueQuery("SELECT count(*) AS id, 'x' AS v FROM (SELECT 'a'::char(2) AS c FROM {t} WHERE id = 10 EXCEPT SELECT 'a'::char(3) FROM {t} WHERE id = 10) s"),
+    valueQuery("SELECT count(*) AS id, 'x' AS v FROM (SELECT ch AS c FROM {t} UNION SELECT bp FROM {t}) s"),
+    valueQuery("SELECT count(*) AS id, ch AS v FROM {t} GROUP BY ch HAVING ch = 'a  '", true),
+    valueQuery("SELECT count(*) AS id, ch AS v FROM {t} GROUP BY ch HAVING ch LIKE 'a%'", true),
+    // Whole char(n)[] comparisons compare the elements as bpchar.
+    shape("chs = ARRAY[ch, 'zz']"),
+    rowsWhere("chs = ARRAY[ch, 'zz']"),
+    shape("chs IS NOT DISTINCT FROM ARRAY[ch, 'zz']"),
+    rowsWhere("chs IS NOT DISTINCT FROM ARRAY[ch, 'zz']"),
+    shape(`chs = '{"a  ", "zz"}'`),
+    rowsWhere(`chs = '{"a  ", "zz"}'`),
+    shape(`chs @> '{"a "}'`),
+    {
+      label: "live query of chs",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, chs AS v FROM {t}") },
+      truth: "SELECT id::text AS id, array_to_string(chs, ',', '') AS v FROM {t}",
+      withValue: true,
+    },
     // Subquery membership compares each field pair in its resolved type.
     shape("vc IN (SELECT k FROM {u})"),
     rowsWhere("vc IN (SELECT k FROM {u})"),

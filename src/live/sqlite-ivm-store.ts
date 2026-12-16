@@ -45,6 +45,8 @@ import {
   canonicalValueKey,
   EMPTY_EXISTS_SUBLINK,
   evalSqlExpr,
+  evalOutputExpr,
+  stringKindOf,
   evalSqlPredicate,
   looksLikeTimestamp,
   normalizePgTimestamp,
@@ -2588,6 +2590,7 @@ export function createSqliteAlgebraicGroupByOperator(options: {
     chargeMaterializedState,
   } = options;
   const groupCount = groupExprs.length;
+  const paddedGroups = groupExprs.map((ge) => stringKindOf(ge, preGroupCtx) === "bpchar");
   const aggCount = specs.length;
   const corrCount = corrIndicesInInput.length;
   const postWidth = groupCount + aggCount + corrCount;
@@ -2646,12 +2649,17 @@ export function createSqliteAlgebraicGroupByOperator(options: {
         for (const msg of rowReader.drain()) {
           for (const [[corrKey, tup], diff] of msg.getInner()) {
             if (diff === 0) continue;
-            const gVals = isGlobal
+            // Groups are keyed by the compared values; a char(n) key is kept as Postgres
+            // prints it, with its padding (#309).
+            const keyVals = isGlobal
               ? []
               : groupExprs.map((ge) => evalSqlExpr(ge, tup, preGroupCtx));
+            const gVals = paddedGroups.some(Boolean)
+              ? keyVals.map((v, i) => (paddedGroups[i] ? evalOutputExpr(groupExprs[i], tup, preGroupCtx) : v))
+              : keyVals;
             const gKey = isGlobal
               ? corrKey
-              : `${corrKey}|${canonicalValueKey(gVals)}`;
+              : `${corrKey}|${canonicalValueKey(keyVals)}`;
             let b = groupsTodo.get(gKey);
             if (!b) {
               b = {

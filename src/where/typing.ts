@@ -565,7 +565,16 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "column": {
       const meta = colMap?.get(node.name);
       if (!meta) return OTHER;
-      if ((meta.dimensions ?? 0) > 0) return { type: "other", collation: meta.collation };
+      if ((meta.dimensions ?? 0) > 0) {
+        // char(n)[] and varchar[] keep their element's flags: `chs = '{"a  "}'` compares the
+        // elements as bpchar.
+        return {
+          type: "other",
+          collation: meta.collation,
+          ...(meta.typeName === "bpchar" ? { bpchar: true as const } : {}),
+          ...(meta.typeName === "varchar" ? { varchar: true as const } : {}),
+        };
+      }
       return columnValueInfo(meta);
     }
     case "cast": {
@@ -1054,6 +1063,10 @@ export function readTypedColumn(
     // char(n): held without the padding, which Postgres ignores (#309). LIKE and concat()
     // read the stored text (see `paddedText` in evaluator.ts).
     return trimBpcharText(raw);
+  }
+  if (meta.typeName === "bpchar" && dims > 0) {
+    // char(n)[]: its elements are held without their padding too.
+    return trimBpcharValue(coerce(raw, meta.typeName, dims));
   }
   if (meta.typeName === "json" || meta.typeName === "jsonb") {
     // Kept as the text Postgres printed: `j::text` must give exactly that. jsonb equality and

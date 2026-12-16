@@ -2028,6 +2028,14 @@ function compileSetOperation(
 
   const op = stmt.op;
   const isAll = Boolean(stmt.all);
+  // char(n) columns are equal without their padding: 'a'::char(2) UNION 'a'::char(3) is one row.
+  const bpcharSetCols = left.outputColumns.map((c) => isBpcharTypeName(c.typeName));
+  const setRowKey = (proj: TupleValues): string =>
+    canonicalTupleKey(
+      bpcharSetCols.some(Boolean)
+        ? proj.map((v, i) => (bpcharSetCols[i] && typeof v === "string" ? trimBpcharText(v) : v))
+        : proj
+    );
 
   // Fast path for `UNION ALL`: direct Z-set sum (`concat`)!
   let combinedStream: ScopedStream;
@@ -2038,7 +2046,7 @@ function compileSetOperation(
     const leftTagged = left.stream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
-        const rowKey = canonicalTupleKey(proj);
+        const rowKey = setRowKey(proj);
         return [
           `${corrKey}|${rowKey}`,
           [0, corrKey, tuple] as [number, string, TupleValues],
@@ -2048,7 +2056,7 @@ function compileSetOperation(
     const rightTagged = right.stream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
-        const rowKey = canonicalTupleKey(proj);
+        const rowKey = setRowKey(proj);
         return [
           `${corrKey}|${rowKey}`,
           [1, corrKey, tuple] as [number, string, TupleValues],
@@ -4315,25 +4323,22 @@ function summarizeSubqueryStream(
   const colCount = subRel.outputColumns.length;
   const interner = new TupleInterner<SublinkRuntimeValue>();
   // A bpchar column of the subquery's output holds its padding (as Postgres prints it); its
-  // values are compared without (#309).
+  // values are compared without (#309). Scalar subqueries keep both, ARRAY(...) keeps the
+  // padding (its elements are trimmed where compared), IN / ANY / ALL sets drop it.
   const bpcharCols = subRel.outputColumns.flatMap((c, i) =>
     isBpcharTypeName(c.typeName) ? [i] : []
   );
-  const subStream =
-    bpcharCols.length === 0
-      ? subRel.stream
-      : subRel.stream.pipe(
-          map(([k, tup]) => {
-            const out = tup.slice();
-            for (const i of bpcharCols) {
-              const v = out[i];
-              if (typeof v === "string") out[i] = trimBpcharText(v);
-            }
-            return [k, out] as KeyValue<string, TupleValues>;
-          })
-        );
+  const trimmed = (tup: TupleValues): TupleValues => {
+    if (bpcharCols.length === 0) return tup;
+    const out = tup.slice();
+    for (const i of bpcharCols) {
+      const v = out[i];
+      if (typeof v === "string") out[i] = trimBpcharText(v);
+    }
+    return out;
+  };
 
-  return subStream.pipe(
+  return subRel.stream.pipe(
     env.opReduce((entries) => {
       let totalRows = 0;
       for (const [_tup, mult] of entries) {
@@ -4356,20 +4361,26 @@ function summarizeSubqueryStream(
         );
       } else if (subLinkType === "EXPR_SUBLINK") {
         let firstVal: unknown = null;
-        for (const [tup, mult] of entries) {
+        let paddedVal: unknown = null;
+        for (const [rawTup, mult] of entries) {
           if (mult > 0) {
+            const tup = trimmed(rawTup);
             firstVal =
               colCount > 1
                 ? new SqlRowTuple(tup.slice(0, colCount))
                 : (tup[0] ?? null);
+            paddedVal = colCount > 1 ? undefined : (rawTup[0] ?? null);
             break;
           }
         }
         const cappedCount = totalRows > 1 ? 2 : 1;
-        internKey = `SCALAR:${cappedCount}:${canonicalValueKey(firstVal)}`;
+        const hasPadding = bpcharCols.length > 0 && paddedVal !== undefined && paddedVal !== firstVal;
+        internKey = `SCALAR:${cappedCount}:${canonicalValueKey(hasPadding ? paddedVal : firstVal)}`;
         summary = interner.intern(
           internKey,
-          { kind: "scalar", count: cappedCount, value: firstVal },
+          hasPadding
+            ? { kind: "scalar", count: cappedCount, value: firstVal, padded: paddedVal }
+            : { kind: "scalar", count: cappedCount, value: firstVal },
           mark
         );
       } else if (subLinkType === "ARRAY_SUBLINK") {
@@ -4394,8 +4405,9 @@ function summarizeSubqueryStream(
         const distinctValues: unknown[] = [];
         let hasNullScalar = false;
 
-        for (const [tup, mult] of entries) {
+        for (const [rawTup, mult] of entries) {
           if (mult <= 0) continue;
+          const tup = trimmed(rawTup);
           const v =
             colCount > 1
               ? new SqlRowTuple(tup.slice(0, colCount))
@@ -4883,6 +4895,7 @@ function compileGroupByAndAggregates(
 
   // Build post-group `RowLayout` & AST key map
   const postSlots: ColumnSlot[] = [];
+  const bpcharGroups = groupExprs.map((ge) => stringKindOf(ge, preGroupCtx) === "bpchar");
   const aggKeyToSlot = new Map<string, number>();
 
   for (let g = 0; g < groupCount; g++) {
@@ -4894,6 +4907,8 @@ function compileGroupByAndAggregates(
       tableAlias: colInfo.tableAlias,
       name: colInfo.name ?? `__group_${g}`,
       index: g,
+      // A char(n) group key is held padded and read without its padding (#309).
+      ...(bpcharGroups[g] ? { typeName: "bpchar" } : {}),
     });
   }
 
@@ -4972,7 +4987,9 @@ function compileGroupByAndAggregates(
         if (weighted.length === 0 || !sampleGVals || !sampleTup) return [];
 
         const out = new Array<unknown>(postWidth);
-        for (let g = 0; g < groupCount; g++) out[g] = sampleGVals[g];
+        for (let g = 0; g < groupCount; g++) {
+          out[g] = bpcharGroups[g] ? evalOutputExpr(groupExprs[g], sampleTup, preGroupCtx) : sampleGVals[g];
+        }
         for (let a = 0; a < aggCount; a++) {
           out[groupCount + a] = evaluateAggregateCall(
             aggCalls[a]!,

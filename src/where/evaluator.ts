@@ -1144,8 +1144,8 @@ function evalExpr(
         const bp = info.bpcharCompare === true;
         same = sqlEqualsIn(
           info.domain,
-          asArrayOf(bp ? trimBpcharValue(l) : l, info.arrayElem),
-          asArrayOf(bp ? trimBpcharValue(r) : r, info.arrayElem),
+          bp ? trimBpcharValue(asArrayOf(l, info.arrayElem)) : asArrayOf(l, info.arrayElem),
+          bp ? trimBpcharValue(asArrayOf(r, info.arrayElem)) : asArrayOf(r, info.arrayElem),
           info.arrayElem
         );
       }
@@ -1228,8 +1228,8 @@ function evalExpr(
           const bp = cmpInfo.bpcharCompare === true;
           return applyComparisonOp(
             ast.op,
-            asArrayOf(bp ? trimBpcharValue(l) : l, cmpInfo.arrayElem),
-            asArrayOf(bp ? trimBpcharValue(r) : r, cmpInfo.arrayElem),
+            bp ? trimBpcharValue(asArrayOf(l, cmpInfo.arrayElem)) : asArrayOf(l, cmpInfo.arrayElem),
+            bp ? trimBpcharValue(asArrayOf(r, cmpInfo.arrayElem)) : asArrayOf(r, cmpInfo.arrayElem),
             cmpInfo.domain,
             cmpInfo.arrayElem !== undefined,
             cmpInfo.enumType ?? cmpInfo.arrayElemEnum,
@@ -1266,8 +1266,10 @@ function evalExpr(
           ) {
             return ast.op === "@>" ? pgJsonbContains(l, r) : pgJsonbContains(r, l);
           }
-          const la = asArrayOf(l, elem);
-          const ra = asArrayOf(r, elem);
+          // char(n)[] next to an untyped, char(n)[] or varchar[] array: bpchar elements.
+          const bpArrays = comparesAsBpchar(nodeInfo(ast.left, colMap), nodeInfo(ast.right, colMap));
+          const la = bpArrays ? trimBpcharValue(asArrayOf(l, elem)) : asArrayOf(l, elem);
+          const ra = bpArrays ? trimBpcharValue(asArrayOf(r, elem)) : asArrayOf(r, elem);
           if (ast.op === "&&") return evalArrayOverlap(la, ra);
           // SQL array containment never matches a NULL element; jsonb containment does match
           // a JSON null ('[null]'::jsonb @> '[null]' is true).

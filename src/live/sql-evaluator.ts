@@ -322,7 +322,13 @@ export class RowLayout {
 
 export type SublinkRuntimeValue =
   | { kind: "exists"; value: boolean }
-  | { kind: "scalar"; count: number; value: unknown }
+  | {
+      kind: "scalar";
+      count: number;
+      value: unknown;
+      /** The value as the subquery printed it, when that keeps char(n) padding `value` lacks. */
+      padded?: unknown;
+    }
   | { kind: "array"; values: readonly unknown[] }
   | {
       kind: "set";
@@ -1054,7 +1060,11 @@ export function evalSqlExpr(
       const subVal = tuple[slotIdx] as SublinkRuntimeValue | null | undefined;
       return evalSubLinkResult(node.SubLink, subVal, tuple, ctx);
     }
-    return tuple[slotIdx] ?? null;
+    const mappedVal = tuple[slotIdx] ?? null;
+    // A char(n) group key is stored padded (for output) and read without padding.
+    return typeof mappedVal === "string" && isBpcharTypeName(ctx.layout.slots[slotIdx]?.typeName)
+      ? trimBpcharText(mappedVal)
+      : mappedVal;
   }
 
   if ("A_Const" in node && node.A_Const) {
@@ -1340,8 +1350,20 @@ export function stringKindOf(node: Node | undefined, ctx: EvalContext): StringKi
   return kind;
 }
 
+function kindOfTypeName(t: string | undefined): StringKind {
+  const n = t?.toLowerCase();
+  return n === "bpchar" ? "bpchar" : n === "varchar" ? "varchar" : "other";
+}
+
 function computeStringKind(node: Node, ctx: EvalContext): StringKind {
-  if (ctx.precomputedNodeValues?.has(node) || ctx.sublinkSlotMap?.has(node)) return "other";
+  // A scalar subquery has the type of its output column.
+  if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
+    return SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0] ?? "other";
+  }
+  // A grouped expression read after GROUP BY keeps the type of its slot.
+  const mapped = ctx.sublinkSlotMap?.get(node);
+  if (mapped !== undefined) return kindOfTypeName(ctx.layout.slots[mapped]?.typeName);
+  if (ctx.precomputedNodeValues?.has(node)) return "other";
   if ("A_Const" in node && node.A_Const) {
     return node.A_Const.isnull || node.A_Const.sval !== undefined ? "unknown" : "other";
   }
@@ -1433,8 +1455,15 @@ function bpcharOperands(
     }
     return ao && bo ? [new SqlRowTuple(ao), new SqlRowTuple(bo)] : [av, bv];
   }
-  if (!comparesAsBpchar(a, b, ctx)) return [av, bv];
-  return [trimBpcharValue(av), trimBpcharValue(bv)];
+  if (comparesAsBpchar(a, b, ctx)) return [trimBpcharValue(av), trimBpcharValue(bv)];
+  // char(n)[] next to an untyped or char(n)[] / varchar[] array compares as bpchar[].
+  const ak = arrayStringKind(a, ctx);
+  const bk = arrayStringKind(b, ctx);
+  if ((ak === "bpchar" && bk !== "other") || (bk === "bpchar" && ak !== "other")) {
+    const asArray = (v: unknown): unknown => (typeof v === "string" ? pgArrayParser(v) : v);
+    return [trimBpcharValue(asArray(av)), trimBpcharValue(asArray(bv))];
+  }
+  return [av, bv];
 }
 
 /** The result expression a CASE picks for this row (its ELSE, or undefined for none). */
@@ -1514,6 +1543,16 @@ const PADDED_ARG_FNS = new Set([
  * give their value.
  */
 function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalContext): unknown {
+  const mapped = node ? ctx.sublinkSlotMap?.get(node) : undefined;
+  if (node && mapped !== undefined) {
+    if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
+      const sv = tuple[mapped] as SublinkRuntimeValue | null | undefined;
+      const v = evalSqlExpr(node, tuple, ctx);
+      return v !== null && v !== undefined && sv?.kind === "scalar" && sv.padded !== undefined ? sv.padded : v;
+    }
+    if (isBpcharTypeName(ctx.layout.slots[mapped]?.typeName)) return tuple[mapped] ?? null;
+    return evalSqlExpr(node, tuple, ctx);
+  }
   if (node && "ColumnRef" in node && node.ColumnRef && stringKindOf(node, ctx) === "bpchar") {
     const res = columnRefResolution(node.ColumnRef, ctx.layout);
     if (res && (res.kind === "local" || res.kind === "outer")) {
@@ -1577,6 +1616,10 @@ export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: 
   if (node && stringKindOf(node, ctx) === "bpchar") {
     return evalPaddedText(node, tuple, ctx);
   }
+  if (node && "ColumnRef" in node && node.ColumnRef && arrayStringKind(node, ctx) === "bpchar") {
+    const res = columnRefResolution(node.ColumnRef, ctx.layout);
+    if (res && (res.kind === "local" || res.kind === "outer")) return readResolvedColumn(res, tuple, ctx, true);
+  }
   return evalSqlExpr(node, tuple, ctx);
 }
 
@@ -1587,9 +1630,11 @@ function readResolvedColumn(
   keepPadding = false
 ): unknown {
   const v = readResolvedColumnValue(res, tuple, ctx);
-  if (!keepPadding && typeof v === "string" && isBpcharTypeName(res.kind === "local" || res.kind === "outer" ? res.typeName : undefined)) {
-    return trimBpcharText(v);
-  }
+  if (keepPadding || v === null || v === undefined) return v;
+  const t = res.kind === "local" || res.kind === "outer" ? res.typeName : undefined;
+  if (typeof v === "string" && isBpcharTypeName(t)) return trimBpcharText(v);
+  // The elements of a char(n)[] are held without their padding too.
+  if (Array.isArray(v) && t?.toLowerCase() === "bpchar[]") return trimBpcharValue(v);
   return v;
 }
 
@@ -1959,6 +2004,9 @@ function arrayStringKind(node: Node | undefined, ctx: EvalContext): StringKind {
     if (!tn?.arrayBounds?.length) return "other";
     return kindOf(extractQualifiedNameLast(tn.names)?.toLowerCase());
   }
+  if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
+    return SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0] === "bpchar" ? "bpchar" : "other";
+  }
   if ("FuncCall" in node && node.FuncCall) {
     const fc = node.FuncCall;
     const arg = fc.args?.[0];
@@ -2233,8 +2281,11 @@ function evalScalarFuncCall(
     return sqlCompareTriBool("=", ac, bc) === true ? null : a;
   }
 
+  // concat_ws's separator and format's format string are text: a char(n) value there
+  // loses its padding.
+  const textFirst = fnName === "concat_ws" || fnName === "format";
   const args = PADDED_ARG_FNS.has(fnName)
-    ? rawArgs.map((a) => evalPaddedText(a, tuple, ctx))
+    ? rawArgs.map((a, i) => (textFirst && i === 0 ? evalSqlExpr(a, tuple, ctx) : evalPaddedText(a, tuple, ctx)))
     : rawArgs.map((a) => evalSqlExpr(a, tuple, ctx));
 
   // Non-strict functions (handle NULL args themselves)
