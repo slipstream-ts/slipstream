@@ -1248,23 +1248,23 @@ export function evalSqlExpr(
             ? jsonbComparison("=", switchVal, candidate, node.CaseExpr.arg, cw.expr, ctx)
             : undefined;
         if ((eq === undefined ? sqlCompareTriBool("=", switchVal, candidate) : eq) === true) {
-          return toBranchType(evalSqlExpr(cw.result, tuple, ctx), node, ctx.layout);
+          return toBranchType(evalSqlExpr(cw.result, tuple, ctx), node, ctx.layout, cw.result);
         }
       } else {
         if (evalSqlPredicate(cw.expr, tuple, ctx)) {
-          return toBranchType(evalSqlExpr(cw.result, tuple, ctx), node, ctx.layout);
+          return toBranchType(evalSqlExpr(cw.result, tuple, ctx), node, ctx.layout, cw.result);
         }
       }
     }
     return node.CaseExpr.defresult
-      ? toBranchType(evalSqlExpr(node.CaseExpr.defresult, tuple, ctx), node, ctx.layout)
+      ? toBranchType(evalSqlExpr(node.CaseExpr.defresult, tuple, ctx), node, ctx.layout, node.CaseExpr.defresult)
       : null;
   }
 
   if ("CoalesceExpr" in node && node.CoalesceExpr) {
     for (const arg of node.CoalesceExpr.args ?? []) {
       const v = evalSqlExpr(arg, tuple, ctx);
-      if (v !== null && v !== undefined) return toBranchType(v, node, ctx.layout);
+      if (v !== null && v !== undefined) return toBranchType(v, node, ctx.layout, arg);
     }
     return null;
   }
@@ -2193,6 +2193,50 @@ const JSON_RESULT_FUNCTIONS = new Set([
   "jsonb_path_query_first", "jsonb_path_query_array",
 ]);
 
+/** Window functions whose value is one of the values of their first argument. */
+const FIRST_ARGUMENT_TYPE_FUNCTIONS = new Set(["first_value", "last_value", "nth_value", "lag", "lead"]);
+
+/** True when the engine can tell that an expression is an array of json or jsonb values. */
+function isJsonArrayTypedExpr(node: Node, layout: RowLayout): boolean {
+  const isJsonArrayName = (name: string | undefined): boolean =>
+    name !== undefined && name.endsWith("[]") && isJsonTypeName(name.slice(0, -2));
+  const declared = declaredStaticTypeNames.get(node);
+  if (declared !== undefined) return isJsonArrayName(declared);
+  if ("TypeCast" in node && node.TypeCast?.typeName) {
+    const tn = node.TypeCast.typeName;
+    const names = extractStringList(tn.names);
+    return Boolean(tn.arrayBounds && tn.arrayBounds.length > 0) && isJsonTypeName(names[names.length - 1]);
+  }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (colName === null) return false;
+    const res = layout.resolve(qualifier, colName);
+    return (res.kind === "local" || res.kind === "outer") && isJsonArrayName(res.typeName);
+  }
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
+    const elements = node.A_ArrayExpr.elements ?? [];
+    return elements.length > 0 && elements.every((el) => isJsonTypedExpr(el, layout));
+  }
+  if ("FuncCall" in node && node.FuncCall) {
+    const name = extractQualifiedNameLast(node.FuncCall.funcname)?.toLowerCase() ?? "";
+    const first = node.FuncCall.args?.[0];
+    return name === "array_agg" && first !== undefined && isJsonTypedExpr(first, layout);
+  }
+  return false;
+}
+
+/**
+ * "jsonb" for an expression that is a JSON document and "jsonb[]" for an array of them, so
+ * that a derived table, a CTE or a grouped query can say so about its computed columns.
+ */
+export function staticJsonTypeName(node: Node, layout: RowLayout): string | undefined {
+  if (isJsonTypedExpr(node, layout)) return "jsonb";
+  return isJsonArrayTypedExpr(node, layout) ? "jsonb[]" : undefined;
+}
+
 const jsonTypedCache = new WeakMap<Node, { layout: RowLayout; result: boolean }>();
 
 /**
@@ -2227,14 +2271,21 @@ function isJsonTypedExpr(node: Node, layout: RowLayout): boolean {
     else if (op === "||") {
       result = left || (node.A_Expr.rexpr ? isJsonTypedExpr(node.A_Expr.rexpr, layout) : false);
     }
+  } else if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
+    // NULLIF returns its first argument.
+    result = node.A_Expr.lexpr ? isJsonTypedExpr(node.A_Expr.lexpr, layout) : false;
   } else if ("A_Indirection" in node && node.A_Indirection?.arg) {
     // `j['a']` on a jsonb value is a jsonb value.
     result =
       (node.A_Indirection.indirection ?? []).every((ind) => "A_Indices" in ind) &&
-      isJsonTypedExpr(node.A_Indirection.arg, layout);
+      // ... and so is an element of an array of jsonb values.
+      (isJsonTypedExpr(node.A_Indirection.arg, layout) || isJsonArrayTypedExpr(node.A_Indirection.arg, layout));
   } else if ("FuncCall" in node && node.FuncCall) {
     const name = extractQualifiedNameLast(node.FuncCall.funcname)?.toLowerCase() ?? "";
-    result = JSON_RESULT_FUNCTIONS.has(name);
+    const first = node.FuncCall.args?.[0];
+    result =
+      JSON_RESULT_FUNCTIONS.has(name) ||
+      (FIRST_ARGUMENT_TYPE_FUNCTIONS.has(name) && first !== undefined && isJsonTypedExpr(first, layout));
   } else if ("CoalesceExpr" in node && node.CoalesceExpr) {
     result = (node.CoalesceExpr.args ?? []).some((a) => isJsonTypedExpr(a, layout));
   } else if ("CaseExpr" in node && node.CaseExpr) {
@@ -2416,7 +2467,8 @@ export function staticAggregateTypeName(node: Node, layout: RowLayout): string |
   const scalar = staticNumberTypeName(node, layout);
   if (scalar !== undefined) return scalar;
   const element = staticArrayElementType(node, layout);
-  return isNumberStaticType(element) || isTemporalStaticType(element) ? `${element}[]` : undefined;
+  if (isNumberStaticType(element) || isTemporalStaticType(element)) return `${element}[]`;
+  return staticJsonTypeName(node, layout);
 }
 
 /** A type name, when it names a number, date or timestamp type. */
@@ -2430,7 +2482,12 @@ export function numberOrTimeTypeName(name: string | undefined): string | undefin
  * branches have in common: `coalesce(i, 0.5)` is a numeric on every row, so `/ 2` after it
  * divides as numerics also where `i` was taken.
  */
-function toBranchType(val: unknown, node: Node, layout: RowLayout): unknown {
+function toBranchType(val: unknown, node: Node, layout: RowLayout, picked?: Node): unknown {
+  if (typeof val === "string" && picked && isJsonTypedExpr(node, layout) && !isJsonTypedExpr(picked, layout)) {
+    // Among json/jsonb branches an untyped literal is a document written as text:
+    // `coalesce(j, '[1, 2]')` is the array, not the string "[1, 2]".
+    return castSqlScalar(val, "jsonb", []);
+  }
   return widenToStaticType(val, branchTypeOf(node, layout));
 }
 

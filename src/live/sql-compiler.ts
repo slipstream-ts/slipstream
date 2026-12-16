@@ -75,6 +75,7 @@ import {
   isFloatExpr,
   staticNumberTypeName,
   staticAggregateTypeName,
+  staticJsonTypeName,
   numberOrTimeTypeName,
   declareStaticTypeName,
   differsFromColumnType,
@@ -1320,7 +1321,7 @@ function compileSelectFrom(
     expandedTargets.map((t, i) => ({
       name: t.name,
       index: preWidth + i,
-      typeName: inferProjectedColumnType(t, current.layout),
+      typeName: inferProjectedSlotType(t, current.layout),
       collation: inferProjectedColumnCollation(t, current.layout),
     }))
   );
@@ -1630,7 +1631,7 @@ function compileSelectFrom(
     tableAlias: "",
     name: t.name,
     index: idx,
-    typeName: inferProjectedColumnType(t, current.layout),
+    typeName: inferProjectedSlotType(t, current.layout),
     collation: inferProjectedColumnCollation(t, current.layout),
   }));
   if (keepCorrInOutput) {
@@ -1685,6 +1686,20 @@ function inferProjectedColumnCollation(
     }
   }
   return undefined;
+}
+
+/**
+ * The type of a projected column as the query around it reads it (a derived table, a CTE, an
+ * ORDER BY on the output). On top of `inferProjectedColumnType` it says that a computed
+ * column is a JSON document: `q.x::text` is then `[1, 2]`, not the `{1,2}` of an SQL array.
+ * The type sent to the client is not this one, so that what a client receives for a computed
+ * JSON column stays as it was.
+ */
+function inferProjectedSlotType(
+  target: { name: string; expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout
+): string | undefined {
+  return inferProjectedColumnType(target, layout) ?? staticJsonTypeName(target.expr, layout);
 }
 
 function inferProjectedColumnType(

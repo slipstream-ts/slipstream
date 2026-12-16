@@ -743,6 +743,21 @@ const ANSWERED: string[] = [
   ].map(value),
   "SELECT id FROM t WHERE to_jsonb(c) = '\"apple\"'",
   "SELECT id FROM t WHERE jsonb_build_object('k', c) -> 'k' IN ('\"apple\"', '\"Zebra\"', '\"apricot\"')",
+  // Among json/jsonb branches a quoted literal is a document, not a string.
+  ...[
+    "coalesce('[1,2]', '[]'::jsonb)::text", "coalesce('1', '[]'::jsonb)::text", "coalesce(to_jsonb(n), '[1, 2]')::text",
+    `(CASE WHEN flag THEN jsonb_build_object('a', i) ELSE '{"a": 0.5}' END) -> 'a'`, `(CASE WHEN id = 2 THEN '"q"' ELSE to_jsonb(c) END)::text`,
+    `coalesce(to_jsonb(n), '"s"') = '"s"'`, "nullif(jsonb_build_array(i, j), '[7, 2]')::text",
+    `coalesce(to_jsonb(n), '{"big": 9007199254740993}')::text`, `coalesce(to_json(n), '[1,  2]')::jsonb::text`,
+  ].map(value),
+  // A computed JSON column is still a JSON document where a derived table, a CTE, an
+  // aggregate, a window function or an array hands it on: its text is `[7, 2]`, not `{7,2}`.
+  "SELECT q.id, q.x::text AS v, q.y = '[7, 2]' AS e FROM (SELECT id, jsonb_build_array(i, j) AS y, jsonb_build_object('k', jsonb_build_array(i)) -> 'k' AS x FROM t) q",
+  `WITH q AS (SELECT id, jsonb_build_array(id, c) AS y FROM t) SELECT id, y::text AS v, y @> '"apple"' AS c FROM q`,
+  "SELECT j, (array_agg(jsonb_build_array(i) ORDER BY id))[1]::text AS v FROM t GROUP BY j",
+  "SELECT id, first_value(jsonb_build_array(i, c)) OVER (ORDER BY id)::text AS v FROM t",
+  "SELECT q.j, q.a[1]::text AS v, q.b::text AS w FROM (SELECT j, array_agg(jsonb_build_array(i) ORDER BY id) AS a, jsonb_agg(id ORDER BY id) AS b FROM t GROUP BY j) q",
+  value("(ARRAY[jsonb_build_array(i), to_jsonb(c)])[1]::text"),
   // A scalar or ARRAY subquery whose value is rewritten in another form (`-3 days` as
   // `-72:00:00`, 2.675 as 2.6750) shows the new form.
   "SELECT (SELECT iv FROM t WHERE id = 3)::text AS iv, (SELECT a FROM t WHERE id = 3)::text AS a",
@@ -935,6 +950,7 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("jsonb_build_object('k', i) >= '{}'"), /jsonb arrays and objects/],
   [value("to_jsonb(i) < jsonb_build_array(j)"), /jsonb arrays and objects/],
   [value("to_jsonb(i) = 'nope'"), /invalid input syntax for type json/],
+  [value("coalesce(to_jsonb(n), 'nope')::text"), /invalid input syntax for type json/],
 ];
 
 const SUITES: Record<string, Suite> = {
