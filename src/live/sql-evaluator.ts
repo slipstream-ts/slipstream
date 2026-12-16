@@ -1098,7 +1098,11 @@ export function evalSqlExpr(
     const slotIdx = ctx.sublinkSlotMap.get(node)!;
     if ("SubLink" in node && node.SubLink) {
       const subVal = tuple[slotIdx] as SublinkRuntimeValue | null | undefined;
-      return evalSubLinkResult(node.SubLink, subVal, tuple, ctx);
+      const v = evalSubLinkResult(node.SubLink, subVal, tuple, ctx);
+      // ARRAY(SELECT ch ...) holds padded elements (for output); they compare without it.
+      return node.SubLink.subLinkType === "ARRAY_SUBLINK" && arrayStringKind(node, ctx) === "bpchar"
+        ? trimBpcharValue(v)
+        : v;
     }
     const mappedVal = tuple[slotIdx] ?? null;
     // A char(n) group key or result is stored padded (for output) and read without padding,
@@ -1670,6 +1674,9 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
   const mapped = node ? ctx.sublinkSlotMap?.get(node) : undefined;
   if (node && mapped !== undefined) {
     if (typeof ctx.layout.slots[mapped]?.padShape === "object") return tuple[mapped] ?? null;
+    if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
+      return evalSubLinkResult(node.SubLink, tuple[mapped] as SublinkRuntimeValue | null | undefined, tuple, ctx);
+    }
     if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {
       const sv = tuple[mapped] as SublinkRuntimeValue | null | undefined;
       const v = evalSqlExpr(node, tuple, ctx);

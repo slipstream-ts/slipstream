@@ -736,6 +736,12 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape("ch = ANY(ARRAY[NULL, vc])"),
     rowsWhere("ch = ANY(ARRAY[vc])"),
     rowsWhere("vc = ANY(ARRAY[ch])"),
+    // An element of ARRAY(SELECT ch ...) compares without its padding, and is sent with it.
+    valueQuery("SELECT id, ((ARRAY(SELECT ch FROM {t} t2 WHERE t2.id = t.id))[1]::text = ch::text)::text AS v FROM {t} t WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, ((ARRAY(SELECT k FROM {u} WHERE k = 'a'))[1]::text = 'a')::text AS v FROM {t}"),
+    valueQuery("SELECT id, ((ARRAY(SELECT k FROM {u} WHERE k = 'a'))[1:1]::text[] = ARRAY['a'])::text AS v FROM {t}"),
+    valueQuery("SELECT id, (ARRAY(SELECT k FROM {u} WHERE k = 'a'))[1] AS v FROM {t}", true),
+    valueQuery("SELECT id, concat((ARRAY(SELECT k FROM {u} WHERE k = 'a'))[1], '|') AS v FROM {t}"),
     // ARRAY(SELECT vc ...) is a varchar[]: its elements compare with char(n) as char(n).
     rowsWhere("ch = ANY(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),
     rowsWhere("ch <> ALL(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),
