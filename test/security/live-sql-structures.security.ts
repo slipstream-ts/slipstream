@@ -23,7 +23,7 @@ const pgAvailable = await probeLivePostgres();
 
 const ISSUE = "(#316)";
 const GAPS = {
-  source: `a join whose first relation is a VALUES list, generate_series or a recursive CTE matches no row of the table until another query has joined that table ${ISSUE}`,
+  source: `a join whose first relation reads no table (a VALUES list, generate_series, a CTE or derived table of constants) matches no row of the joined table until another query has joined that table ${ISSUE}`,
   window: `OVER w with a WINDOW clause is computed over all rows as one partition ${ISSUE}`,
   frame: `a RANGE frame with an offset and a GROUPS frame are computed as ROWS frames ${ISSUE}`,
   lateral: `LATERAL (SELECT DISTINCT ...) returns no rows ${ISSUE}`,
@@ -111,8 +111,8 @@ const QUERIES: Array<[sql: string, gap?: Why]> = [
   [`SELECT v.x, count(*) AS c FROM (VALUES (1), (2), (3), (99)) AS v(x) JOIN {x} c ON c.pid = v.x GROUP BY v.x`, "source"],
   [`SELECT g.x, count(c.id) AS c FROM generate_series(1, 5) AS g(x) JOIN {x} c ON c.pid = g.x GROUP BY g.x`, "source"],
   [`SELECT q.id, count(c.id) AS c FROM (SELECT id FROM {p}) q LEFT JOIN {c} c ON c.pid = q.id GROUP BY q.id`],
-  [`SELECT q.x, count(c.id) AS c FROM (SELECT 1 AS x UNION ALL SELECT 2) q LEFT JOIN {c} c ON c.pid = q.x GROUP BY q.x`],
-  [`WITH v(x) AS (VALUES (1), (2)) SELECT v.x, count(c.id) AS c FROM v LEFT JOIN {c} c ON c.pid = v.x GROUP BY v.x`],
+  [`SELECT q.x, count(c.id) AS c FROM (SELECT 1 AS x UNION ALL SELECT 2) q LEFT JOIN {x} c ON c.pid = q.x GROUP BY q.x`, "source"],
+  [`WITH v(x) AS (VALUES (1), (2)) SELECT v.x, count(c.id) AS c FROM v LEFT JOIN {x} c ON c.pid = v.x GROUP BY v.x`, "source"],
   [`SELECT v.x, v.t, count(c.id) AS c FROM (VALUES (1, 'l1'), (2, 'l2')) AS v(x, t) LEFT JOIN {x} c ON c.label = v.t GROUP BY v.x, v.t`, "source"],
   // Set operations and row sources.
   [`SELECT pid FROM {c} INTERSECT ALL SELECT id FROM {p}`],
