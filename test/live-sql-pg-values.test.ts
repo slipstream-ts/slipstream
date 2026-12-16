@@ -770,6 +770,20 @@ const ANSWERED: string[] = [
     "(ROW(i, a)).f1", "(ROW(i, a, s)).f2 / 2", "(ROW(d, ts)).f2::text", "(ROW(i, NULL::int)).f2",
   ].map(value),
   "SELECT id FROM t WHERE (jsonb_build_array(i, j))[0] = to_jsonb(1)",
+  // Concatenated arrays have one element type, the common type of both sides.
+  ...[
+    "(ARRAY[2147483647] || ARRAY[0.5])[1] + 1", "(ARRAY[i] || 0.5)[1] / 2", "(0.5 || ARRAY[i])[2] / 2",
+    "(ARRAY[i] || ARRAY[f])[1] / 2", "(ARRAY[i] || ARRAY[]::numeric[])[1] / 2", "(ARRAY[i] || big)[1] + 2147483647",
+    "(ARRAY[i] || ARRAY[j])[2] / 2", "(ARRAY[i] || ARRAY[j] || 0.5)[1] / 2", "(ARRAY[s] || ARRAY[c])[2]",
+    "(ARRAY[i, j] || NULL::int)[2] / 2", `('[1]'::jsonb || '[2.5]'::jsonb)::text`,
+    "(ARRAY[i, j] || NULL::int)::text", "(ARRAY[i] || NULL)::text", "(NULL::int[] || ARRAY[i, j])::text",
+    "(n || ARRAY[i, j])::text", "(ARRAY[0.5] || n)::text",
+  ].map(value),
+  // A computed timestamp column of a derived table or CTE keeps its type.
+  "SELECT q.id, coalesce(q.d, q.x) - date '2023-12-31' AS v FROM (SELECT id, d, ts + interval '1 day' AS x FROM t) q",
+  "SELECT q.id, coalesce(q.d, q.x)::text AS v, (q.x - q.d)::text AS w FROM (SELECT id, d, ts + interval '1 day' AS x FROM t) q",
+  "WITH q AS (SELECT id, tz + interval '1 hour' AS z, ts FROM t) SELECT id, coalesce(ts, z)::text AS v, greatest(z, ts)::text AS w FROM q",
+  "SELECT q.id, CASE WHEN q.id > 3 THEN q.d ELSE q.x END::text AS v FROM (SELECT id, d, max(ts) + interval '1 day' AS x FROM t GROUP BY id, d) q",
   // generate_series gives integers, bigints or numerics, as its arguments are.
   "SELECT t.id, x / 2 AS v FROM t, generate_series(5.0, 5.0) AS s(x)",
   "SELECT x / 2 AS v, x + 2147483647 AS w FROM generate_series(1::bigint, 3::bigint) AS s(x)",

@@ -2186,6 +2186,74 @@ function isJsonTypedExpr(node: Node, layout: RowLayout): boolean {
   return result;
 }
 
+/** The element type of an array expression, where the expression itself says it. */
+function staticArrayElementType(node: Node, layout: RowLayout): StaticType | undefined {
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
+    return staticCommonType(node.A_ArrayExpr.elements ?? [], layout);
+  }
+  if ("TypeCast" in node && node.TypeCast?.typeName) {
+    const tn = node.TypeCast.typeName;
+    if (!tn.arrayBounds || tn.arrayBounds.length === 0) return undefined;
+    const names = extractStringList(tn.names);
+    return staticTypeOfName(names[names.length - 1]);
+  }
+  return undefined;
+}
+
+/** Whether a NULL operand of `||` next to an array is an element or an array. */
+function nullConcatOperandKind(node: Node, layout: RowLayout): "element" | "array" | undefined {
+  // An untyped NULL beside an array is read as an array.
+  if ("A_Const" in node && node.A_Const?.isnull) return "array";
+  if ("TypeCast" in node && node.TypeCast?.typeName) {
+    const bounds = node.TypeCast.typeName.arrayBounds;
+    return bounds && bounds.length > 0 ? "array" : "element";
+  }
+  const type = staticTypeOf(node, layout);
+  return isNumberStaticType(type) || isTemporalStaticType(type) ? "element" : undefined;
+}
+
+/**
+ * `array || array`, `array || element` and `element || array`. The result has one element
+ * type, the common type of both sides: `ARRAY[1] || ARRAY[0.5]` is a numeric array, so its
+ * first element divides as a numeric. The type is taken from the expressions where they say
+ * it, and from the values otherwise.
+ */
+function concatArrayOperands(
+  l: unknown,
+  r: unknown,
+  lNode: Node,
+  rNode: Node | undefined,
+  layout: RowLayout
+): unknown[] {
+  const out = Array.isArray(l)
+    ? Array.isArray(r) ? [...l, ...r] : [...l, r ?? null]
+    : [l ?? null, ...(r as unknown[])];
+  // A jsonb array is a JS array too; its numbers are not SQL numbers of one type.
+  if (isJsonTypedExpr(lNode, layout) || (rNode && isJsonTypedExpr(rNode, layout))) return out;
+  let common: StaticType = "unknown";
+  const take = (t: StaticType): boolean => {
+    if (!isNumberStaticType(t)) return false;
+    if (common === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[common]!) common = t;
+    return true;
+  };
+  for (const [val, node] of [[l, lNode], [r, rNode]] as Array<[unknown, Node | undefined]>) {
+    const declared = !node
+      ? undefined
+      : Array.isArray(val) ? staticArrayElementType(node, layout) : staticTypeOf(node, layout);
+    if (declared !== undefined && declared !== "unknown") {
+      if (!take(declared)) return out;
+      continue;
+    }
+    for (const el of Array.isArray(val) ? val : [val]) {
+      if (el === null || el === undefined) continue;
+      // A plain number with a fraction is a number of a JSON document or a parameter.
+      if (!isSqlNumber(el) || (typeof el === "number" && !Number.isInteger(el))) return out;
+      take(runtimeStaticType(el));
+    }
+  }
+  return common === "unknown" ? out : out.map((el) => widenToStaticType(el, common));
+}
+
 /** True for a column of type json, or a cast to json: the type that keeps its text. */
 function isJsonTextTypedExpr(node: Node, layout: RowLayout): boolean {
   const declared = declaredStaticTypeNames.get(node);
@@ -2208,13 +2276,13 @@ function isJsonTextTypedExpr(node: Node, layout: RowLayout): boolean {
 }
 
 /**
- * The type name of a computed output column, when the engine can tell it is a number or a
- * date: a derived table (`FROM (SELECT i + 0 AS x ...) q`) then hands its columns on with
+ * The type name of a computed output column, when the engine can tell it is a number, a
+ * date or a timestamp: a derived table (`FROM (SELECT i + 0 AS x ...) q`) then hands its columns on with
  * the types Postgres gives them, as a table does.
  */
 export function staticNumberTypeName(node: Node, layout: RowLayout): string | undefined {
   const type = staticTypeOf(node, layout);
-  return isNumberStaticType(type) || type === "date" ? type : undefined;
+  return isNumberStaticType(type) || isTemporalStaticType(type) ? type : undefined;
 }
 
 /**
@@ -2522,6 +2590,21 @@ function evalAExpr(
   const r = evalSqlExpr(expr.rexpr, tuple, ctx);
   if (isOrderingOp(opName)) {
     checkOrderedOperands(l, r, ctx, [expr.lexpr, expr.rexpr], `"${opName}"`);
+  }
+  if (opName === "||" && (Array.isArray(l) || Array.isArray(r))) {
+    const lNull = l === null || l === undefined;
+    const rNull = r === null || r === undefined;
+    if (!lNull && !rNull) return concatArrayOperands(l, r, expr.lexpr, expr.rexpr, ctx.layout);
+    // `array || NULL` is not NULL in Postgres: a NULL element is appended, and a NULL array
+    // adds nothing. Which of the two it is, the expression says; where it does not, the
+    // answer stays NULL as before.
+    const nullNode = lNull ? expr.lexpr : expr.rexpr;
+    const kind = nullNode ? nullConcatOperandKind(nullNode, ctx.layout) : undefined;
+    if (kind === "array") return lNull ? r : l;
+    if (kind === "element") {
+      return concatArrayOperands(lNull ? null : l, rNull ? null : r, expr.lexpr, expr.rexpr, ctx.layout);
+    }
+    return null;
   }
   return evalBinaryOperator(
     opName,
