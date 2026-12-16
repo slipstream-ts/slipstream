@@ -19,12 +19,9 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { knownGap, messagesOf, openAdmin, qs, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { messagesOf, openAdmin, qs, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
-
-const UNANNOUNCED =
-  "Postgres announces a schema change on the replication stream only with the next write to the table, and never announces a dropped table; until then the server answers from what it stored (#102)";
 
 /**
  * How long a schema change that Postgres does not announce may go unnoticed. The server
@@ -45,8 +42,11 @@ interface Scenario {
   ddl: string[];
   /** Writes after the change. Empty: nothing touches the table again. */
   dml: string[];
-  /** Cases the server gets wrong today. */
-  gap?: (when: When) => boolean;
+  /**
+   * Cases Postgres does not announce on the replication stream (it announces a schema change
+   * only with the next write to the table, and never a dropped table): the server has to look.
+   */
+  unannounced?: (when: When) => boolean;
   /**
    * While the server runs, checked on a server of its own. Any schema change the server
    * does hear about (on another table) makes it look at all of them again, and a quiet
@@ -62,27 +62,27 @@ const SCENARIOS: Scenario[] = [
     name: "the table is dropped",
     ddl: [`DROP TABLE {t}`],
     dml: [],
-    gap: (when) => when === "running",
+    unannounced: (when) => when === "running",
     alone: true,
   },
   {
     name: "the table is dropped and another is created under its name",
     ddl: [`DROP TABLE {t}`, `CREATE TABLE {t} (id int PRIMARY KEY, val text, n int, status text)`],
     dml: [`INSERT INTO {t} (id, val, n, status) VALUES (61, 'recreated', 9, 'open')`],
-    gap: (when) => when === "running",
+    unannounced: (when) => when === "running",
     alone: true,
   },
   {
     name: "a column with a default is added and nothing writes to the table afterwards",
     ddl: [`ALTER TABLE {t} ADD COLUMN extra text DEFAULT 'dflt'`],
     dml: [],
-    gap: () => true,
+    unannounced: () => true,
   },
   {
     name: "a column changes type and value and nothing writes to the table afterwards",
     ddl: [`ALTER TABLE {t} ALTER COLUMN n TYPE text USING 'n' || n`],
     dml: [],
-    gap: () => true,
+    unannounced: () => true,
   },
   { name: "a nullable column is added", ddl: [`ALTER TABLE {t} ADD COLUMN extra text`], dml: [`UPDATE {t} SET extra = 'e' WHERE id = 2`] },
   { name: "a column with a default is added", ddl: [`ALTER TABLE {t} ADD COLUMN extra text DEFAULT 'dflt'`], dml: [`INSERT INTO {t} (id, val, n, status) VALUES (50, 'new', 5, 'open')`] },
@@ -298,7 +298,7 @@ function suite(title: string, when: When, scenarios: Scenario[]): void {
      */
     async function noticed(): Promise<void> {
       // After a restart there is no grace: a server that is up has looked at the tables.
-      const pending = when === "running" ? [...cases.values()].filter((c) => c.scenario.gap?.(when)) : [];
+      const pending = when === "running" ? [...cases.values()].filter((c) => c.scenario.unannounced?.(when)) : [];
       for (const deadline = Date.now() + NOTICED_WITHIN_MS; pending.length > 0 && Date.now() < deadline; ) {
         for (const c of [...pending]) {
           const arriving = new Mirror(() => server.port, c.route, c.params);
@@ -359,7 +359,7 @@ function suite(title: string, when: When, scenarios: Scenario[]): void {
 
     for (const scenario of scenarios) {
       for (const route of ROUTES) {
-        it(`${route}: ${scenario.name}`, scenario.gap?.(when) ? knownGap(UNANNOUNCED) : {}, async () => {
+        it(`${route}: ${scenario.name}`, async () => {
           const c = cases.get(`${route} ${scenario.name}`);
           assert.ok(c, "the case was not set up");
           assert.ok(server.alive(), `the server ended: ${server.logs().slice(-400)}`);

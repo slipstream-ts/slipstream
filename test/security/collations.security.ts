@@ -37,9 +37,6 @@ import { PostgresWireClient } from "../../src/pg/wire.ts";
 
 const ISSUE = "(#143)";
 const GAP = `a filter on a text domain, a text array or a subquery is compared byte by byte where Postgres applies the collation ${ISSUE}`;
-const SUBQUERY_GAP = "a text condition inside a subquery is compared byte by byte and by exact case, whatever the column's collation says (#162)";
-/** Filters that were right while Postgres evaluated the subquery, and are not since the server does. */
-const SUBQUERY_KNOWN = new Set([`id IN (SELECT pid FROM p WHERE pc > 'u2')`, `id IN (SELECT pid FROM p WHERE pn = 'U2')`]);
 const LIVE_EQUAL_GAP = `a live query compares text of a case-insensitive collation exactly ${ISSUE}`;
 const LIVE_ORDER_GAP = "a live query orders text by code point where Postgres uses language rules (#108)";
 
@@ -398,7 +395,7 @@ describe("text that Postgres sorts by language rules", { skip: !pgAvailable && "
           for (const where of filters) {
             describe(where, () => {
               for (const phase of PHASES) {
-                it(phase, kind.known.get(where)?.includes(String(PHASES.indexOf(phase) + 1)) ? knownGap(GAP) : SUBQUERY_KNOWN.has(where) ? knownGap(SUBQUERY_GAP) : {}, () => {
+                it(phase, kind.known.get(where)?.includes(String(PHASES.indexOf(phase) + 1)) ? knownGap(GAP) : {}, () => {
                   const s = seen();
                   const declined = s.refused.get(where);
                   if (declined !== undefined) {

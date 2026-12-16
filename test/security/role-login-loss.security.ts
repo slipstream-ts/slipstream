@@ -31,7 +31,6 @@ import { LIVE_PG_URL, probeLivePostgres } from "../live-pg.ts";
 import {
   TargetServer,
   dropReplicationObjects,
-  knownGap,
   openAdmin,
   qs,
   request,
@@ -42,7 +41,6 @@ import {
 import { ShapeMirror } from "./mirror.ts";
 
 /** A database that cannot be reached is answered with 400 or 500 and the driver's text. */
-const ISSUE = "(#82)";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -358,7 +356,6 @@ describe("the server's database login stops working", { skip: !pgAvailable && "n
         assert.equal(out.failed, undefined, "the scenario did not run to its end");
         return out;
       };
-      const refusedToday = loss.queries === "refused" ? knownGap(`a login that fails is answered as a client mistake ${ISSUE}`) : {};
 
       it("the server keeps running", () => {
         assert.ok(seen().aliveDuring, "the server exited");
@@ -384,9 +381,7 @@ describe("the server's database login stops working", { skip: !pgAvailable && "n
 
       // Only where the stream is up does a follower meet the refusal: its subquery shape
       // gains rows, the read for them fails, and the client is sent back to start over.
-      const followerRefusedToday = loss.name === "connections" ? refusedToday : {};
-
-      it("a client that was following is not told that its request is wrong", followerRefusedToday, () => {
+      it("a client that was following is not told that its request is wrong", () => {
         const out = seen();
         for (const [who, refused] of [
           ["the follower", out.followerDuring],
@@ -401,7 +396,6 @@ describe("the server's database login stops working", { skip: !pgAvailable && "n
         loss.queries === "refused"
           ? "a new shape is told to retry: 503 with Retry-After"
           : "a new shape is served or told to retry",
-        refusedToday,
         () => {
           const answer = seen().newShape;
           if (loss.queries === "possible" && answer.status === 200) return;
@@ -414,7 +408,6 @@ describe("the server's database login stops working", { skip: !pgAvailable && "n
         loss.queries === "refused"
           ? "a new live query is told to retry: 503 with Retry-After"
           : "a new live query is served or told to retry",
-        refusedToday,
         () => {
           const answer = seen().newQuery;
           if (loss.queries === "possible" && answer.status === 200) return;
@@ -423,7 +416,7 @@ describe("the server's database login stops working", { skip: !pgAvailable && "n
         }
       );
 
-      it("no answer names the database role", refusedToday, () => {
+      it("no answer names the database role", () => {
         const out = seen();
         const answers = [out.newShape.body, out.newQuery.body, out.followerDuring, out.subDuring, out.liveDuring];
         const naming = answers.filter((text) => text?.includes(out.role));
@@ -432,7 +425,6 @@ describe("the server's database login stops working", { skip: !pgAvailable && "n
 
       it(
         "the log says what is wrong",
-        loss.name === "connections" ? knownGap(`a refused connection is not logged ${ISSUE}`) : {},
         () => {
           assert.match(seen().logDuring, loss.logSays);
         }

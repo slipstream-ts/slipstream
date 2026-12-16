@@ -39,7 +39,6 @@ const pgAvailable = await probeLivePostgres();
 
 const SEEDS = (process.env.SUBQUERY_WALK_SEEDS ?? "1,2,3").split(",").map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0);
 const STEPS = Math.max(20, Number(process.env.SUBQUERY_WALK_STEPS ?? 100) || 100);
-const OWN_TABLE_GAP = "a subquery on the shape's own table reads its columns from the outer row: other rows than Postgres from the first sync on (#161)";
 
 
 /** A shape on the children with this filter (`{o}`, `{p}`, `{c}` stand for the tables). */
@@ -70,7 +69,7 @@ const DEFS: Def[] = [
   children("a subquery that returns NULLs and repeats", `parent_id IN (SELECT org_id FROM {p} WHERE active)`),
   children("NOT IN a subquery that can return NULL", `parent_id NOT IN (SELECT org_id FROM {p} WHERE team = 2)`),
   children("a pair of columns", `(parent_id, owner_id) IN (SELECT id, org_id FROM {p})`),
-  { ...children("a subquery on the shape's own table", `id IN (SELECT parent_id FROM {c} WHERE n > 60)`), gap: OWN_TABLE_GAP },
+  children("a subquery on the shape's own table", `id IN (SELECT parent_id FROM {c} WHERE n > 60)`),
   children("a subquery with a parameter", `parent_id IN (SELECT id FROM {p} WHERE team = $1)`, { "params[1]": "1" }),
   {
     label: "a shape on the parents, filtered by their organisation",

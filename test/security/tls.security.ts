@@ -699,8 +699,6 @@ describe("TLS to Postgres: an attacker in the path", { skip: !runnable }, () => 
 });
 
 describe("Postgres out of reach while the server runs", { skip: !runnable }, () => {
-  /** Tracked: outages answered with 400 or 500 and the driver's own error text. */
-  const OUTAGE_STATUS = "#82";
   /** Tracked: a database that goes quiet without closing anything is never noticed. */
   const FROZEN = "#83";
 
@@ -723,7 +721,6 @@ describe("Postgres out of reach while the server runs", { skip: !runnable }, () 
   for (const [name, breakIt] of outages) {
     it(
       `answers new work with 503 and Retry-After while the database ${name}`,
-      knownGap(`outages are answered with 400 or 500 and the driver's error text (${OUTAGE_STATUS})`),
       async () => {
         let attempt: Attempt | undefined;
         try {

@@ -153,7 +153,7 @@ const NO_REGEX_LIMIT = "client regular expressions run on a backtracking engine 
 const NO_VALUE_LIMIT = "no limit on the size of a value an expression may build (#70)";
 const NO_RESULT_LIMIT = "no limit on the size of a query result held in memory and written to disk (#70)";
 const NO_CPU_LIMIT = "query evaluation runs on the event loop without a time budget (#70)";
-const NO_STATEMENT_LIMIT = "statement size and nesting are not limited before planning (stack overflow, slow planning) (#70, #72)";
+const NO_STATEMENT_LIMIT = "statement size and nesting are not limited before planning (stack overflow, slow planning) (#70)";
 
 const QUERY_BOMBS: QueryBomb[] = [
   // Catastrophic backtracking: about 100 bytes that never finish.
@@ -269,7 +269,6 @@ describe("one query cannot take the server down", { skip: !pgAvailable }, () => 
 
   it(
     `answers its first query after a start within ${COLD_START_BUDGET_MB} MB`,
-    knownGap("V8 optimises the SQL parser's WebAssembly on first use, which briefly takes about 500 MB (#71)"),
     async () => {
       // Default flags, no warm-up: what a freshly deployed server does on a small machine.
       const server = await TargetServer.start({ env: { ELECTRIC_AUTH: authFile } });
@@ -507,7 +506,6 @@ describe("clients that stop reading cannot exhaust the server", { skip: !pgAvail
 
   it(
     `holds ${CLIENTS} clients that ask for a 10 MB response and never read it`,
-    knownGap("each response is buffered whole for its connection, with no backpressure, no cap on bytes in flight and no timeout for a client that does not read (#89)"),
     async () => {
       // A phone on a bad network does this by accident; an attacker does it on purpose.
       // The answer has to wait in the kernel's socket buffer or not be produced yet,

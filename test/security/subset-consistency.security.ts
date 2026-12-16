@@ -15,20 +15,18 @@
  * answer until the writer has stopped, and compare with Postgres. A first reader does
  * the same with no writer, which must always work.
  *
- * On main the offset of the answer is read after the query, so a transaction that
- * commits in between is lost for that reader (#159): about one reader in nine at 300
- * writes a second. With that many readers a run that loses nothing is very unlikely, so
- * the gap shows in every strict run, but which reader loses which row differs.
+ * Before #159 was fixed the offset of the answer was read after the query, so a
+ * transaction that committed in between was lost for that reader: about one reader in
+ * nine at 300 writes a second.
  */
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
-import { TargetServer, knownGap, messagesOf, openAdmin, qs, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
+import { TargetServer, messagesOf, openAdmin, qs, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
-const GAP = "the offset a subset answer names is read after its query, so a change that commits in between is lost (#159)";
 const READERS = 80;
 
 type Reader = { rows: Map<string, Record<string, unknown>>; offset: string; handle: string };
@@ -154,12 +152,12 @@ describe("a subset snapshot and the log after it cover every change", { skip: !p
     assert.equal(wrong, 0, examples.join("; "));
   });
 
-  it(`${READERS} readers that start with offset=now during writes end with the rows Postgres holds`, knownGap(GAP), async () => {
+  it(`${READERS} readers that start with offset=now during writes end with the rows Postgres holds`, async () => {
     const { wrong, examples } = await wrongAmong(fromNow);
     assert.equal(wrong, 0, `${wrong} of ${fromNow.length} readers missed a change (${writes} writes): ${examples.join("; ")}`);
   });
 
-  it(`${READERS} readers that ask with an offset of their own during writes end with the rows Postgres holds`, knownGap(GAP), async () => {
+  it(`${READERS} readers that ask with an offset of their own during writes end with the rows Postgres holds`, async () => {
     const { wrong, examples } = await wrongAmong(fromOwnOffset);
     assert.equal(wrong, 0, `${wrong} of ${fromOwnOffset.length} readers missed a change (${writes} writes): ${examples.join("; ")}`);
   });

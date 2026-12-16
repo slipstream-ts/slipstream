@@ -19,12 +19,9 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { knownGap, messagesOf, openAdmin, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { messagesOf, openAdmin, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
-
-const NO_LOCK_TIMEOUT =
-  "the server waits for its table locks without a lock timeout, so the application's queries on that table queue behind it for as long as another session keeps the table open (#103)";
 
 /** The longest the application may be made to wait. A lock timeout of a second or two fits under it. */
 const APP_MAY_WAIT_MS = 2_500;
@@ -133,7 +130,7 @@ describe("the server does not block the application's own queries", { skip: !pgA
     assert.equal(await someoneWaitsFor(table), false, "a lock request is still waiting on the table");
   });
 
-  it("a session that only read the table and stayed open: the application's reads and writes go on", knownGap(NO_LOCK_TIMEOUT), async () => {
+  it("a session that only read the table and stayed open: the application's reads and writes go on", async () => {
     // What pg_dump does to every table for the length of a backup, and what a forgotten
     // psql session or a long report does to one.
     const held = await contend((table) => `SELECT count(*) FROM "${table}"`);
@@ -153,7 +150,7 @@ describe("the server does not block the application's own queries", { skip: !pgA
     }
   });
 
-  it("a session with an uncommitted write: the application's other writes go on", knownGap(NO_LOCK_TIMEOUT), async () => {
+  it("a session with an uncommitted write: the application's other writes go on", async () => {
     const held = await contend((table) => `UPDATE "${table}" SET val = 'held' WHERE id = 1`);
     try {
       const read = await appRuns(held.app, `SELECT count(*) FROM "${held.table}"`);
@@ -167,7 +164,7 @@ describe("the server does not block the application's own queries", { skip: !pgA
     }
   });
 
-  it("while one table cannot be had, a first shape on another table is still served", knownGap(NO_LOCK_TIMEOUT), async () => {
+  it("while one table cannot be had, a first shape on another table is still served", async () => {
     const held = await contend((table) => `SELECT count(*) FROM "${table}"`);
     try {
       const free = await newTable();

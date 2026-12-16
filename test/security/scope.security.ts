@@ -27,7 +27,6 @@ import { asUser, findLeak, Fixture } from "./fixtures.ts";
 import {
   brief,
   Findings,
-  knownGap,
   messagesOf,
   openAdmin,
   qs,
@@ -335,7 +334,6 @@ describe("a tenant cannot read past its policy", { skip: !pgAvailable }, () => {
 
   it(
     "answers a malformed request with a 4xx, never a 5xx",
-    knownGap("SQLSTATE 08P01 is treated as an outage: an unused params[n] or a NUL in `table` returns 503 and the client retries for ever (#72)"),
     () => {
       serverErrors.assertNone("client mistakes were answered with 503 (retry) instead of 4xx");
     }

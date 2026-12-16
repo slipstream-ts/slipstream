@@ -16,7 +16,7 @@ import { fuzzSeed, Rng } from "../fuzz/prng.ts";
 import { probeLivePostgres } from "../live-pg.ts";
 import { shapeInjections, sqlWriteAttacks } from "./corpus.ts";
 import { findServerSecret, Fixture } from "./fixtures.ts";
-import { brief, Findings, knownGap, openAdmin, qs, request, TargetServer, type HttpResult } from "./harness.ts";
+import { brief, Findings, openAdmin, qs, request, TargetServer, type HttpResult } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
 const FUZZ_CASES = Math.round(600 * Number(process.env.SECURITY_FUZZ_SCALE ?? "1"));
@@ -163,7 +163,6 @@ describe("a caller who may read cannot write or execute", { skip: !pgAvailable }
 
   it(
     "answers a malformed request with a 4xx, never a 5xx",
-    knownGap("SQLSTATE 08P01 is treated as an outage: a NUL in `table` or `schema` returns 503 and the client retries for ever (#72)"),
     () => {
       serverErrors.assertNone("client mistakes were answered with 503 (retry) instead of 4xx");
     }

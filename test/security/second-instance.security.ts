@@ -32,7 +32,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
-import { TargetServer, knownGap, openAdmin, qs, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
+import { TargetServer, openAdmin, qs, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
 import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -40,22 +40,6 @@ const ENV = { ELECTRIC_INSECURE: "true" };
 
 /** An instance that can have the slot is expected to be healthy within this time. */
 const TAKEOVER_LIMIT_MS = 10_000;
-/**
- * An instance that returns on storage older than the slot resets its shapes at startup
- * and takes their tables out of the publication, although another instance is reading
- * from it.
- */
-const RETURN_GAP =
-  "an instance that restarts on old storage takes the tables out of the publication the serving instance reads: its clients stop getting changes (#147)";
-
-/**
- * A crash between the store's commit of a transaction and the live queries' update loses
- * that transaction for live queries. Here the instance that takes over on the same
- * storage inherits the loss. It depends on where the crash lands, so these cases pass on
- * some runs.
- */
-const CRASH_GAP = "a crash can lose a transaction for live queries, and the instance that takes over on the same storage inherits that (#95)";
-
 /** A waiting instance may log this many lines a second. It polls for the slot four times a second. */
 const LOG_LINES_PER_SECOND = 10;
 
@@ -220,13 +204,11 @@ function clientCases(
   phase: string,
   results: () => Map<string, string | undefined> | undefined,
   setupError: () => string | undefined,
-  gapOf: (c: Client) => string | undefined = () => undefined,
 ): void {
   describe(phase, () => {
     for (const c of CLIENTS) {
-      const gap = gapOf(c);
       for (const who of WHO) {
-        it(`${who} of ${c.label} hold what Postgres holds`, gap ? knownGap(gap) : {}, () => {
+        it(`${who} of ${c.label} hold what Postgres holds`, () => {
           assert.equal(setupError(), undefined, "the scenario could not be set up");
           const found = results();
           assert.ok(found, "the scenario did not get this far");
@@ -362,12 +344,12 @@ describe("a second instance with the same stream id and storage of its own", { s
     assert.equal(facts.returnedShape?.status, 503, `a first sync of a table it had no shape for was answered ${facts.returnedShape?.status}`);
   });
 
-  it("the returning instance leaves the publication of the serving one alone", knownGap(RETURN_GAP), () => {
+  it("the returning instance leaves the publication of the serving one alone", () => {
     ready();
     assert.deepEqual(facts.published, [stage.children, stage.parents].sort(), "tables in the publication after the first instance returned");
   });
 
-  clientCases("on the second instance with the first back and waiting", () => phases[2], () => setupError, () => RETURN_GAP);
+  clientCases("on the second instance with the first back and waiting", () => phases[2], () => setupError);
 
   it(`the first instance is ready within ${TAKEOVER_LIMIT_MS / 1000} s of the second one stopping`, () => {
     ready();
@@ -475,7 +457,7 @@ describe("a rolling deploy on shared storage: the new instance starts before the
     assert.ok(facts.crashMs !== undefined, "it never became healthy");
   });
 
-  clientCases("on the waiting instance after the serving one died", () => phases[2], () => setupError, (c) => (c.route ? CRASH_GAP : undefined));
+  clientCases("on the waiting instance after the serving one died", () => phases[2], () => setupError);
 });
 
 describe("the serving instance loses its replication connection for a moment while another one waits", { skip: !pgAvailable }, () => {
@@ -553,14 +535,14 @@ describe("the serving instance loses its replication connection for a moment whi
     assert.equal(facts.loserHealth?.status, 503, `health answered ${facts.loserHealth?.status}`);
   });
 
-  it("the instance that lost the slot leaves the publication of the serving one alone", knownGap(RETURN_GAP), () => {
+  it("the instance that lost the slot leaves the publication of the serving one alone", () => {
     ready();
     assert.deepEqual(facts.published, [stage.children, stage.parents].sort(), "tables in the publication after the slot changed hands");
   });
 
   clientCases("on the instance that took the slot, before anything is written", () => phases[0], () => setupError);
 
-  clientCases("on the instance that took the slot, after writes", () => phases[1], () => setupError, () => RETURN_GAP);
+  clientCases("on the instance that took the slot, after writes", () => phases[1], () => setupError);
 
   it(`the first instance is ready within ${TAKEOVER_LIMIT_MS / 1000} s of the second one stopping`, () => {
     ready();

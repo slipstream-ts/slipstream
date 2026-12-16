@@ -49,12 +49,6 @@ import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
 
-const CLIENT_ERROR_GAP = "a storage write failure is answered as a client error (#130)";
-// Whether a commit is lost depends on which write fails first. If the shapes cannot store
-// it, nothing is applied and the whole commit comes again; if the shapes can and the live
-// queries cannot, the live queries never see it again. The file size limit loses commits on
-// every run; the full volume on some, so its cases may pass before the fix.
-const LOST_COMMIT_GAP = "live queries lose the commits that failed to be stored (#95)";
 const DAMAGE_GAP = "a damaged storage file is not rebuilt from Postgres (#131)";
 
 const ENV = { ELECTRIC_INSECURE: "true" };
@@ -327,8 +321,17 @@ for (const outage of OUTAGES) {
         // A deploy or a crash loop while the volume is still full.
         await server.end("SIGTERM");
         try {
-          server = await TargetServer.start({ env: ENV, resume: server, startTimeoutMs: 15_000 });
-          startedDuring = { outcome: "healthy", logs: server.logs() };
+          // A server that runs and says its storage is unavailable (503) is a right answer too,
+          // so the harness must not wait for a 200 from /v1/health here.
+          const restarted = await TargetServer.start({ env: ENV, resume: server, startTimeoutMs: 15_000, keepUnhealthy: true });
+          const health = await request(restarted.port, "/v1/health", { timeoutMs: 3_000 });
+          if (health.status === 200 || health.status === 503) {
+            server = restarted;
+            startedDuring = { outcome: "healthy", logs: server.logs() };
+          } else {
+            startedDuring = { outcome: "hung", logs: restarted.logs() };
+            await restarted.end("SIGKILL");
+          }
         } catch (err) {
           if (err instanceof StartupFailure) startedDuring = { outcome: "exited", logs: err.logs };
           else if (err instanceof StartupTimeout) startedDuring = { outcome: "hung", logs: err.logs };
@@ -401,14 +404,14 @@ for (const outage of OUTAGES) {
       for (const who of ["follower", "new client"]) {
         for (const c of CLIENTS) {
           const key = `${who}: ${c.label}`;
-          it(key, c.live ? {} : knownGap(CLIENT_ERROR_GAP), () => {
+          it(key, () => {
             const status = during[key];
             assert.ok(status !== undefined, "not asked: the server was gone");
             assert.ok(clientKeepsTrying(status), `answered ${status}, which the reference client treats as final`);
           });
         }
       }
-      it("a shape definition the server has not seen before", knownGap(CLIENT_ERROR_GAP), () => {
+      it("a shape definition the server has not seen before", () => {
         const status = during["new shape definition"];
         assert.ok(status !== undefined, "not asked: the server was gone");
         assert.ok(clientKeepsTrying(status), `answered ${status}, which the reference client treats as final`);
@@ -441,12 +444,11 @@ for (const outage of OUTAGES) {
     ] as const) {
       describe(`${phase}, clients hold what Postgres holds`, () => {
         for (const c of CLIENTS) {
-          const options = c.live ? knownGap(LOST_COMMIT_GAP) : {};
-          it(`${c.label}: a client that was following`, options, () => {
+          it(`${c.label}: a client that was following`, () => {
             assert.ok(results[c.label], "not reached");
             assert.equal(results[c.label]!.follower, undefined, results[c.label]!.follower);
           });
-          it(`${c.label}: a new client`, options, () => {
+          it(`${c.label}: a new client`, () => {
             assert.ok(results[c.label], "not reached");
             assert.equal(results[c.label]!.fresh, undefined, results[c.label]!.fresh);
           });

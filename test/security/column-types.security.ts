@@ -202,9 +202,6 @@ const FAMILIES: Array<{ family: string; table?: string; filters: string[] }> = [
  * off when fixed.
  */
 const KNOWN_WRONG = new Map<string, string>([
-  [`ci IN (SELECT pci FROM ${P} WHERE active)`, "123"],
-  // Wrong from the first sync on since the server evaluates the subquery itself (#162).
-  [`ci NOT IN (SELECT pci FROM ${P} WHERE active)`, "123"],
   [`ci = 'alice'`, "123"],
   [`ci = 'ALICE'`, "123"],
   [`ci = 'Alice'`, "123"],

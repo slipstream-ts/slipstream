@@ -17,7 +17,6 @@ import { findLeak, findServerSecret, Fixture } from "./fixtures.ts";
 import {
   brief,
   Findings,
-  knownGap,
   messagesOf,
   openAdmin,
   qs,
@@ -149,7 +148,6 @@ describe("a shared secret guards every data route", { skip: !pgAvailable }, () =
 
   it(
     "refuses an unauthenticated request with a 4xx, never a 5xx",
-    knownGap("TRACE /v1/query answers 500 with an internal error message instead of 405 (#72)"),
     () => {
       serverErrors.assertNone("unauthenticated requests produced a server error");
     }
@@ -212,7 +210,8 @@ describe("a shared secret guards every data route", { skip: !pgAvailable }, () =
     const health = await send("/v1/health");
     assert.equal(health.status, 200);
     assert.deepEqual(JSON.parse(health.body), { status: "active" });
-    for (const target of ["/v1/shape", "/v1/query", "/", "/dashboard", "/metrics", "/v1/shapes", "/v1/admin", "/.env", "/v1/health/../shape"]) {
+    // The dashboard's page is public by design (it holds no data); dashboard.security.ts covers it.
+    for (const target of ["/v1/shape", "/v1/query", "/", "/dashboard/api/stats", "/metrics", "/v1/shapes", "/v1/admin", "/.env", "/v1/health/../shape"]) {
       const options = await send(`${target}?${dataQuery()}`, "OPTIONS");
       assert.ok(options.status === 204 || options.status === 404 || options.status === 401, `OPTIONS ${target} -> ${options.status}`);
       assert.equal(options.body, "", `OPTIONS ${target} returned a body`);
@@ -236,7 +235,6 @@ describe("a shared secret guards every data route", { skip: !pgAvailable }, () =
 
   it(
     "does not let a shared cache replay a bearer-authorised response to other callers",
-    knownGap("a response authorised by `Authorization: Bearer` is sent with `cache-control: public, s-maxage=...` and no `Vary: Authorization` (#73)"),
     async () => {
       const findings = new Findings();
       for (const target of [

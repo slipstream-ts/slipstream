@@ -131,7 +131,7 @@ describe("every 409 a running server sends names another handle", { skip: !pgAva
 });
 
 describe("after compaction with purgeTombstones (in process)", () => {
-  const PURGE_GAP = "after a purge a new client's first page ends at an offset the server refuses, and the 409 keeps the handle (#157)";
+  const PURGE_GAP = "a client behind a purge is answered with a 409 that keeps the handle (#157)";
   const relation: RelationInfo = {
     oid: 7778,
     schema: "public",
@@ -190,7 +190,7 @@ describe("after compaction with purgeTombstones (in process)", () => {
     await server?.stop();
   });
 
-  it("a new client gets up to date and holds the rows that are left", knownGap(PURGE_GAP), async () => {
+  it("a new client gets up to date and holds the rows that are left", async () => {
     const rows = new Set<string>();
     let offset = "-1";
     let handle = "";

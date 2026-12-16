@@ -401,7 +401,9 @@ export class TargetServer {
       if (health.ok) return server;
       if (Date.now() > deadline) {
         if (opts.keepUnhealthy) return server;
-        await server.kill();
+        // A resumed server's storage belongs to the caller, who may start on it again.
+        if (opts.resume || opts.beside) await server.end("SIGKILL");
+        else await server.kill();
         throw new StartupTimeout(server.logs(), Date.now() - startedAt);
       }
       await sleep(40);

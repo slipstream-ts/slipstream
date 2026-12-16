@@ -23,19 +23,13 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it, type TestContext } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
-import { TargetServer, knownGap, rowsOf, sleep, uniqueTag } from "./harness.ts";
+import { TargetServer, rowsOf, sleep, uniqueTag } from "./harness.ts";
 import { ShapeMirror, canonicalRow } from "./mirror.ts";
 import { OwnPostgres } from "./own-postgres.ts";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 
 const pgAvailable = await probeLivePostgres();
 const ENV = { ELECTRIC_INSECURE: "true" };
-
-const SHUTDOWN_GAP = "Postgres cannot shut down while the server is attached: it waits for a confirmation the server never sends (#100)";
-const RESTORE_GAP = "a database put back to an earlier state is not noticed: clients keep rows that no longer exist (#139)";
-
-const FAILOVER_GAP = "after a failover to a replica that was behind, the server keeps its old log position and skips every change below it (#139)";
-const RECOVERY_GAP = "after a point-in-time recovery the server keeps its old log position and skips every change below it (#139)";
 
 /** A fast shutdown that takes longer than this was held up. Alone, Postgres needs a fraction of a second. */
 const SHUTDOWN_LIMIT_S = 10;
@@ -179,23 +173,20 @@ describe("the customer's Postgres is operated on while the server is attached", 
     let atTheEnd: Map<string, string | undefined> | undefined;
     const other = `poo_${scenario.tag}`;
 
-    const STATES: Array<{ label: string; gap: boolean; write: () => Promise<unknown> }> = [
+    const STATES: Array<{ label: string; write: () => Promise<unknown> }> = [
       {
         label: "right after a commit on a synced table",
-        gap: false,
         write: () => scenario.admin.query(`INSERT INTO "${scenario.children}" VALUES (1001, 1, 60)`),
       },
       {
         label: "after commits on a table nobody syncs",
-        gap: true,
         write: async () => {
           for (let i = 0; i < 20; i++) await scenario.admin.query(`INSERT INTO "${other}" VALUES (${i})`);
         },
       },
-      { label: "with nothing written since Postgres last started", gap: true, write: async () => {} },
+      { label: "with nothing written since Postgres last started", write: async () => {} },
       {
         label: "after a commit on a synced table followed by one on another table",
-        gap: true,
         write: async () => {
           await scenario.admin.query(`INSERT INTO "${scenario.children}" VALUES (1002, 2, 70)`);
           await scenario.admin.query(`INSERT INTO "${other}" VALUES (100)`);
@@ -248,7 +239,7 @@ describe("the customer's Postgres is operated on while the server is attached", 
     });
 
     for (const state of STATES) {
-      it(`with the server attached, Postgres is down within ${SHUTDOWN_LIMIT_S} s: ${state.label}`, state.gap ? knownGap(SHUTDOWN_GAP) : {}, (t) => {
+      it(`with the server attached, Postgres is down within ${SHUTDOWN_LIMIT_S} s: ${state.label}`, (t) => {
         if (!usable(t, setupError)) return;
         assert.ok(took.has(state.label), "the state was not reached");
         const seconds = took.get(state.label);
@@ -439,7 +430,7 @@ describe("the customer's Postgres is operated on while the server is attached", 
         describe(phase, () => {
           for (const who of WHO) {
             for (const c of CLIENTS) {
-              it(`${who}: ${c.label} holds what Postgres holds`, knownGap(RESTORE_GAP), (t) => {
+              it(`${who}: ${c.label} holds what Postgres holds`, (t) => {
                 if (!usable(t, setupError)) return;
                 const key = `${who} | ${c.label}`;
                 assert.ok(phases.get(phase)?.has(key), "the client was not checked");
@@ -450,7 +441,7 @@ describe("the customer's Postgres is operated on while the server is attached", 
         });
       }
 
-      it("the server's log says that the database went back", knownGap(RESTORE_GAP), (t) => {
+      it("the server's log says that the database went back", (t) => {
         if (!usable(t, setupError)) return;
         assert.ok(logSaysSo, `nothing in the log: ${scenario.server.logs().slice(-300)}`);
       });
@@ -478,8 +469,6 @@ describe("the customer's Postgres is operated on while the server is attached", 
       const phases = new Map<string, Map<string, string | undefined>>();
       let slot: { ahead?: string; active?: string } | undefined;
       let logSaysSo = false;
-      /** Only what a replica did not have can be skipped afterwards. */
-      const gapWhenBehind = mode.behind ? knownGap(FAILOVER_GAP) : {};
 
       before(async () => {
         if (!own) return;
@@ -546,10 +535,9 @@ describe("the customer's Postgres is operated on while the server is attached", 
       for (const phase of FAILOVER_PHASES) {
         describe(phase, () => {
           // Right after the failover the server finds its slot gone and makes every client start over.
-          const gap = phase === FAILOVER_PHASES[1] ? gapWhenBehind : {};
           for (const who of WHO) {
             for (const c of CLIENTS) {
-              it(`${who}: ${c.label} holds what the new primary holds`, gap, (t) => {
+              it(`${who}: ${c.label} holds what the new primary holds`, (t) => {
                 if (!usable(t, setupError)) return;
                 const key = `${who} | ${c.label}`;
                 assert.ok(phases.get(phase)?.has(key), "the client was not checked");
@@ -560,7 +548,7 @@ describe("the customer's Postgres is operated on while the server is attached", 
         });
       }
 
-      it("the server has not confirmed a log position the new primary has not reached", gapWhenBehind, (t) => {
+      it("the server has not confirmed a log position the new primary has not reached", (t) => {
         if (!usable(t, setupError)) return;
         assert.equal(slot?.active, "true", "the server's slot is not in use");
         assert.equal(slot?.ahead, "false");
@@ -666,10 +654,9 @@ describe("the customer's Postgres is operated on while the server is attached", 
       for (const phase of RECOVERY_PHASES) {
         describe(phase, () => {
           // Right after the recovery the server finds its slot gone and makes every client start over.
-          const gap = phase === RECOVERY_PHASES[0] ? {} : knownGap(RECOVERY_GAP);
           for (const who of WHO) {
             for (const c of CLIENTS) {
-              it(`${who}: ${c.label} holds what the recovered database holds`, gap, (t) => {
+              it(`${who}: ${c.label} holds what the recovered database holds`, (t) => {
                 if (!usable(t, setupError)) return;
                 const key = `${who} | ${c.label}`;
                 assert.ok(phases.get(phase)?.has(key), "the client was not checked");

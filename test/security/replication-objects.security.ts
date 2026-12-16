@@ -21,19 +21,16 @@
  * then compared with Postgres. Changes to the replica identity that Postgres itself
  * punishes by refusing the application's UPDATE and DELETE are the operator's own
  * doing and are not tested here.
- *
- * Known gaps are marked with their issue and fail under SECURITY_STRICT=1.
  */
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { TargetServer, knownGap, openAdmin, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
+import { TargetServer, openAdmin, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
 import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
 /** A publication dropped or altered under the running server goes unnoticed. */
-const ISSUE = "(#117)";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -54,8 +51,6 @@ interface Scenario {
   name: string;
   /** What someone does to the replication objects, as SQL. */
   change: (n: Names) => string[];
-  /** What is known to go wrong today: why, for which clients, and whether health and reconnects are part of it. */
-  gap?: { reason: string; clients: readonly Client[]; retries?: boolean };
 }
 
 const CLIENTS = [
@@ -72,41 +67,26 @@ const SCENARIOS: Scenario[] = [
   {
     name: "the table's replica identity is set back to the default",
     change: (n) => [`ALTER TABLE ${n.table} REPLICA IDENTITY DEFAULT`],
-    gap: {
-      reason: "updates then arrive without the old row, and a live query keeps rows that left its filter",
-      clients: ["a live query on the table"],
-    },
   },
   {
     name: "the publication is dropped",
     change: (n) => [`DROP PUBLICATION ${n.publication}`],
-    gap: { reason: "replication fails for good and every shape and live query goes stale", clients: CLIENTS, retries: true },
   },
   {
     name: "the publication is renamed",
     change: (n) => [`ALTER PUBLICATION ${n.publication} RENAME TO ${n.publication}_old`],
-    gap: { reason: "replication fails for good and every shape and live query goes stale", clients: CLIENTS, retries: true },
   },
   {
     name: "the table is taken out of the publication",
     change: (n) => [`ALTER PUBLICATION ${n.publication} DROP TABLE ${n.table}`],
-    gap: {
-      reason: "the table's changes stop arriving and nothing notices",
-      clients: ["a shape on the table", "a filtered shape on the table", "a live query on the table", "a client that arrives new"],
-    },
   },
   {
     name: "the publication is limited to inserts",
     change: (n) => [`ALTER PUBLICATION ${n.publication} SET (publish = 'insert')`],
-    gap: { reason: "updates and deletes stop arriving and nothing notices", clients: CLIENTS },
   },
   {
     name: "a row filter is put on the table in the publication",
     change: (n) => [`ALTER PUBLICATION ${n.publication} SET TABLE ${n.table} WHERE (g = 'in'), ${n.other}`],
-    gap: {
-      reason: "Postgres rewrites the changes to fit the filter and shapes that hold other rows go wrong",
-      clients: ["a shape on the table", "a client that arrives new"],
-    },
   },
 ];
 
@@ -234,8 +214,6 @@ describe("the publication is changed under the running server", { skip: !pgAvail
 
   for (const scenario of SCENARIOS) {
     describe(scenario.name, () => {
-      const gap = scenario.gap ? knownGap(`${scenario.gap.reason} ${ISSUE}`) : {};
-
       it("the application's statements keep working and the server keeps running", () => {
         const outcome = outcomeOf(scenario);
         assert.deepEqual(outcome.applicationErrors, []);
@@ -243,16 +221,16 @@ describe("the publication is changed under the running server", { skip: !pgAvail
       });
 
       for (const client of CLIENTS) {
-        it(`${client} holds what Postgres has within ${NOTICED_WITHIN_MS / 1000} s`, scenario.gap?.clients.includes(client) ? gap : {}, () => {
+        it(`${client} holds what Postgres has within ${NOTICED_WITHIN_MS / 1000} s`, () => {
           assert.equal(outcomeOf(scenario).wrong.get(client), undefined);
         });
       }
 
-      it("/v1/health does not say healthy while clients hold stale rows", gap, () => {
+      it("/v1/health does not say healthy while clients hold stale rows", () => {
         assert.equal(outcomeOf(scenario).healthyWhileStale, false);
       });
 
-      it(`a failing replication stream is not retried more than ${MAX_RETRIES} times in ${NOTICED_WITHIN_MS / 1000} s`, scenario.gap?.retries ? gap : {}, () => {
+      it(`a failing replication stream is not retried more than ${MAX_RETRIES} times in ${NOTICED_WITHIN_MS / 1000} s`, () => {
         const { retries } = outcomeOf(scenario);
         assert.ok(retries <= MAX_RETRIES, `${retries} reconnects`);
       });

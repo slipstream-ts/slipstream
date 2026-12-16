@@ -35,7 +35,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import type { PostgresWireClient } from "../../src/pg/wire.ts";
-import { SERVER_RUNTIME, StartupFailure, TargetServer, brief, knownGap, openAdmin, qs, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
+import { SERVER_RUNTIME, StartupFailure, TargetServer, brief, openAdmin, qs, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
 import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -48,7 +48,6 @@ const STORM_BUDGET_MS = 120_000;
 const CONNECTIONS = 16;
 const ORDINARY = 500;
 
-const NO_LIMIT_GAP = "nothing limits the number of shapes: the server runs out of memory and then fails at every start (#148)";
 
 interface Created {
   status: number;
@@ -178,18 +177,18 @@ describe("a client cannot create shapes without end", { skip: !pgAvailable || SE
     assert.equal(first.length, 0, `${first.length} of the first ${ORDINARY} were not created, for example status ${first[0]?.status}`);
   });
 
-  it(`the server is still running after ${REQUESTS.toLocaleString("en-US")} requests for new shapes`, knownGap(NO_LIMIT_GAP), (t) => {
+  it(`the server is still running after ${REQUESTS.toLocaleString("en-US")} requests for new shapes`, (t) => {
     assert.equal(setupError, undefined);
     t.diagnostic(`${sent} requests in ${Math.round(stormMs / 1000)} s: ${tally()}`);
     assert.ok(aliveAfterStorm, `the server died after ${sent} requests (${Math.round(stormMs / 1000)} s): ${tally()}`);
   });
 
-  it("it says it is healthy afterwards", knownGap(NO_LIMIT_GAP), () => {
+  it("it says it is healthy afterwards", () => {
     assert.equal(setupError, undefined);
     assert.equal(healthAfterStorm, "ok");
   });
 
-  it(`the limit of ${LIMIT.toLocaleString("en-US")} shapes is kept: new shapes are refused, or the oldest are removed`, knownGap(NO_LIMIT_GAP), () => {
+  it(`the limit of ${LIMIT.toLocaleString("en-US")} shapes is kept: new shapes are refused, or the oldest are removed`, () => {
     assert.equal(setupError, undefined);
     const refused = [...statuses].filter(([status]) => (status >= 400 && status < 500) || status === 503).reduce((sum, [, n]) => sum + n, 0);
     const removed = oldest.filter((status) => status === 409).length;
@@ -199,17 +198,17 @@ describe("a client cannot create shapes without end", { skip: !pgAvailable || SE
     assert.deepEqual(errors, [], "some requests were answered with a server error");
   });
 
-  it("a client of another table still gets its changes", knownGap(NO_LIMIT_GAP), () => {
+  it("a client of another table still gets its changes", () => {
     assert.equal(setupError, undefined);
     assert.equal(followerAfterStorm, undefined);
   });
 
-  it("the server starts again on the same storage", knownGap(NO_LIMIT_GAP), () => {
+  it("the server starts again on the same storage", () => {
     assert.equal(setupError, undefined);
     assert.equal(restart, "healthy");
   });
 
-  it("after the restart a new client gets what Postgres holds", knownGap(NO_LIMIT_GAP), () => {
+  it("after the restart a new client gets what Postgres holds", () => {
     assert.equal(setupError, undefined);
     assert.equal(newClientAfterRestart, undefined);
   });

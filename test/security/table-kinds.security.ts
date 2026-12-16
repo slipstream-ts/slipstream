@@ -27,10 +27,6 @@ import { probeLivePostgres } from "../live-pg.ts";
 import { TargetServer, knownGap, openAdmin, qs, request, rowsOf, sleep, uniqueTag } from "./harness.ts";
 import { ShapeMirror, canonicalRow } from "./mirror.ts";
 
-/** A shape on a parent table makes the application's UPDATE and DELETE fail on its children. */
-const ISSUE_WRITES = "(#110)";
-/** Partitions attached, detached or dropped under a shape on the parent go unnoticed. */
-const ISSUE_PARTITIONS = "(#111)";
 /** Generated columns, inherited columns, rows without a key, 500 for what cannot be published. */
 const ISSUE_KINDS = "(#112)";
 /** A live query on a partitioned table or an inheritance parent never sees a change in the child tables. */
@@ -64,7 +60,6 @@ function live(label: string, sql: string, gap?: string, gapFromStart = false): S
 
 const LIVE_PARTITIONS = `a live query on a partitioned table never changes after its first answer ${ISSUE_LIVE}`;
 const LIVE_CHILDREN = `a live query on a parent does not see changes in the tables that inherit from it ${ISSUE_LIVE}`;
-const SHAPE_CASE = "a shape on a table with columns that differ only by case is refused with 400 as ambiguous (#165)";
 const LIVE_CASE = `a live query on a table with columns that differ only by case is refused as ambiguous ${ISSUE_LIVE}`;
 
 interface Step {
@@ -116,30 +111,24 @@ const SCENARIOS: Scenario[] = [
         label: "a table with rows attached as a partition",
         sql: [`ALTER TABLE ${T}_part ATTACH PARTITION ${T}_part_ap FOR VALUES IN ('ap')`],
         unannounced: true,
-        gap: { shapes: ["the parent", "the parent, filtered"], reason: `the rows an attached partition brings with it never reach a shape on the parent ${ISSUE_PARTITIONS}` },
       },
       {
         label: "a write to the attached partition",
         sql: [`INSERT INTO ${T}_part VALUES (51,'ap','new')`],
-        gap: { shapes: ["the parent", "the parent, filtered"], reason: `the rows an attached partition brings with it never reach a shape on the parent ${ISSUE_PARTITIONS}` },
       },
       {
         label: "a partition detached",
         sql: [`ALTER TABLE ${T}_part DETACH PARTITION ${T}_part_us`],
         unannounced: true,
-        gap: { shapes: ["the parent", "the parent, filtered"], reason: `the rows of a detached partition stay in a shape on the parent until something else is written ${ISSUE_PARTITIONS}` },
       },
       {
         label: "writes to the detached table and to the parent",
         sql: [`INSERT INTO ${T}_part_us VALUES (60,'us','on its own now')`, `INSERT INTO ${T}_part VALUES (61,'eu','kept')`],
-        // Before the single-engine rewrite the next write to the parent put the shape right. It no longer does.
-        gap: { shapes: ["the parent", "the parent, filtered"], reason: `the rows of a detached partition stay in a shape on the parent, also after later writes ${ISSUE_PARTITIONS}` },
       },
       {
         label: "a partition dropped",
         sql: [`DROP TABLE ${T}_part_as`],
         unannounced: true,
-        gap: { shapes: ["the parent", "the parent, filtered"], reason: `the rows of a dropped partition stay in a shape on the parent ${ISSUE_PARTITIONS}` },
       },
       { label: "a partition truncated", sql: [`TRUNCATE ${T}_part_eu`] },
     ],
@@ -167,12 +156,10 @@ const SCENARIOS: Scenario[] = [
       {
         label: "every row updated through the parent",
         sql: [`UPDATE ${T}_inh SET val = val || '!'`],
-        gap: { shapes: ["the parent"], reason: `the application's UPDATE fails: the child was published without a replica identity ${ISSUE_WRITES}` },
       },
       {
         label: "a row deleted from the child",
         sql: [`DELETE FROM ${T}_inh_kid WHERE id = 2`],
-        gap: { shapes: ["the parent"], reason: `the application's DELETE fails: the child was published without a replica identity ${ISSUE_WRITES}` },
       },
     ],
     cleanup: [`DROP TABLE IF EXISTS ${T}_inh CASCADE`],
@@ -268,8 +255,6 @@ const SCENARIOS: Scenario[] = [
         label: "two columns that differ only by case",
         params: { table: `${T}_case`, where: `id = 'lower' OR "Id" > 1` },
         truth: `SELECT * FROM ${T}_case WHERE id = 'lower' OR "Id" > 1`,
-        gap: SHAPE_CASE,
-        gapFromStart: true,
       },
       live("a live query with quoted names", `SELECT "Id", "select", "a b", "ü", "x""y" FROM "${T} Mixed ""Q"" é" WHERE "a b" IS NOT NULL`),
       live("a live query on columns that differ only by case", `SELECT "Id", id FROM ${T}_case WHERE id = 'lower'`, LIVE_CASE, true),
@@ -567,32 +552,26 @@ describe("tables of every kind", { skip: !pgAvailable }, () => {
     });
 
     const works = (label: string) => () => assert.equal(outcome.get(label), "ok");
-    const inherited = knownGap(`a shape on a parent publishes its inherited children without a replica identity, and Postgres then refuses the application's UPDATE and DELETE on them ${ISSUE_WRITES}`);
-    const later = knownGap(`a partition created after the shape has no replica identity, and Postgres refuses the application's UPDATE and DELETE on it ${ISSUE_WRITES}`);
 
     it("a parent with an inherited child: the first shape is served or refused, not an error", () => {
       assert.match(outcome.get(`shape ${T}_w_inh`) ?? "", /^(200|4\d\d)$/);
     });
-    it("a parent with an inherited child: UPDATE of the child", inherited, works("inherited: update of the child"));
-    it("a parent with an inherited child: UPDATE through the parent", inherited, works("inherited: update through the parent"));
-    it("a parent with an inherited child: DELETE from the child", inherited, works("inherited: delete from the child"));
+    it("a parent with an inherited child: UPDATE of the child", works("inherited: update of the child"));
+    it("a parent with an inherited child: UPDATE through the parent", works("inherited: update through the parent"));
+    it("a parent with an inherited child: DELETE from the child", works("inherited: delete from the child"));
 
-    it(
-      "a partitioned table without a key: UPDATE in a partition that was there",
-      knownGap(`a shape on a partitioned table without a key publishes its partitions without a replica identity, and Postgres refuses the application's UPDATE on them ${ISSUE_WRITES}`),
-      works("partitioned: update in a partition that was there")
-    );
+    it("a partitioned table without a key: UPDATE in a partition that was there", works("partitioned: update in a partition that was there"));
     it("a partitioned table without a key: a partition can be created later", works("partitioned: a partition created later"));
     it("a partitioned table without a key: INSERT into the later partition", works("partitioned: insert into the later partition"));
-    it("a partitioned table without a key: UPDATE in the later partition", later, works("partitioned: update in the later partition"));
-    it("a partitioned table without a key: DELETE in the later partition", later, works("partitioned: delete in the later partition"));
+    it("a partitioned table without a key: UPDATE in the later partition", works("partitioned: update in the later partition"));
+    it("a partitioned table without a key: DELETE in the later partition", works("partitioned: delete in the later partition"));
 
     it("a partitioned table with a key: a partition created later takes every statement", () => {
       assert.equal(outcome.get("partitioned with a key: a partition created later"), "ok");
       assert.equal(outcome.get("partitioned with a key: insert, update and delete in the later partition"), "ok");
     });
 
-    it("no published table is left without a way to identify its rows", knownGap(`child tables are published without a replica identity ${ISSUE_WRITES}`), () => {
+    it("no published table is left without a way to identify its rows", () => {
       assert.equal(outcome.get("stuck"), "");
     });
   });
