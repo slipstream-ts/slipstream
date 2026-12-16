@@ -21,6 +21,7 @@ import {
 import type { WaitResult } from "../engine/waiters.ts";
 import type { ShapeLogOffset } from "../offset.ts";
 import { JSON_NULL } from "../pg/oids.ts";
+import { getOwn, hasOwn, setOwn } from "../own-keys.ts";
 import { buildOrderedParamList } from "../pg/wire.ts";
 import type {
   CompactionOptions,
@@ -192,7 +193,7 @@ export function projectWireRow(
   const out: RowData = {};
   for (let i = 0; i < resolved.length; i++) {
     const col = resolved[i]!;
-    out[col] = rawRow[col] ?? null;
+    setOwn(out, col, getOwn(rawRow, col) ?? null);
   }
   return out;
 }
@@ -261,15 +262,19 @@ export function formatRowForElectricWire(
     const col = cols[i]!;
     if (
       rawWireOverride &&
-      Object.prototype.hasOwnProperty.call(rawWireOverride, col) &&
+      hasOwn(rawWireOverride, col) &&
       rawWireOverride[col] !== undefined
     ) {
       const rawVal = rawWireOverride[col];
-      out[col] = rawVal === null ? null : String(rawVal);
+      setOwn(out, col, rawVal === null ? null : String(rawVal));
       continue;
     }
     const colMeta = colByName.get(col);
-    out[col] = formatElectricWireValue(row[col], colMeta, normalizedJsonStrings);
+    setOwn(
+      out,
+      col,
+      formatElectricWireValue(getOwn(row, col), colMeta, normalizedJsonStrings)
+    );
   }
   return out;
 }
@@ -298,22 +303,22 @@ export function computeReplicaUpdatePayload(
   const changedNew: RowData = {};
   let hasDiff = false;
 
-  for (const k in nextRow) {
-    const oldV = prevRow[k] ?? null;
+  for (const k of Object.keys(nextRow)) {
+    const oldV = getOwn(prevRow, k) ?? null;
     const newV = nextRow[k] ?? null;
     if (oldV !== newV) {
       hasDiff = true;
-      changedOld[k] = oldV;
-      changedNew[k] = newV;
+      setOwn(changedOld, k, oldV);
+      setOwn(changedNew, k, newV);
     }
   }
-  for (const k in prevRow) {
-    if (k in nextRow) continue;
+  for (const k of Object.keys(prevRow)) {
+    if (hasOwn(nextRow, k)) continue;
     const oldV = prevRow[k] ?? null;
     if (oldV !== null) {
       hasDiff = true;
-      changedOld[k] = oldV;
-      changedNew[k] = null;
+      setOwn(changedOld, k, oldV);
+      setOwn(changedNew, k, null);
     }
   }
 
@@ -331,10 +336,10 @@ export function computeReplicaUpdatePayload(
   const minimalValue: RowData = {};
   for (let i = 0; i < keyCols.length; i++) {
     const k = keyCols[i]!;
-    if (k in nextRow) minimalValue[k] = nextRow[k]!;
+    if (hasOwn(nextRow, k)) setOwn(minimalValue, k, nextRow[k]!);
   }
-  for (const k in changedNew) {
-    minimalValue[k] = changedNew[k]!;
+  for (const k of Object.keys(changedNew)) {
+    setOwn(minimalValue, k, changedNew[k]!);
   }
   return { value: minimalValue };
 }

@@ -38,6 +38,7 @@ import type {
 import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
 export { hashLiveRowKeyShort } from "./row-output.ts";
 import type { RelationInfo, RowData } from "../types.ts";
+import { getOwn, setOwn } from "../own-keys.ts";
 import {
   decodeAConst,
   extractPgString,
@@ -355,7 +356,7 @@ export function tryCompileStatelessLinearQuery(options: {
   function baseRowToTuple(row: RowData): TupleValues {
     const tup = new Array<unknown>(relCols.length);
     for (let i = 0; i < relCols.length; i++) {
-      const v = row[relCols[i]!.name];
+      const v = getOwn(row, relCols[i]!.name);
       tup[i] = v === undefined ? null : v;
     }
     return tup;
@@ -365,9 +366,9 @@ export function tryCompileStatelessLinearQuery(options: {
     const parts: string[] = [];
     for (let i = 0; i < pkColumns.length; i++) {
       const col = pkColumns[i]!;
-      if (!(col in row) || row[col] === undefined) return null;
-      if (row[col] === null) return null;
-      parts.push(canonicalValueKey(row[col]));
+      const v = getOwn(row, col);
+      if (v === undefined || v === null) return null;
+      parts.push(canonicalValueKey(v));
     }
     return `live/g/${hashLiveRowKeyShort(parts.join("|"))}`;
   }
@@ -403,7 +404,7 @@ export function tryCompileStatelessLinearQuery(options: {
         const isScalarJson =
           item.typeName === "json" || item.typeName === "jsonb";
         outTuple[i] = normalizeOutputValue(rawVal, false, false);
-        outRow[item.name] = normalizeOutputValue(rawVal, isScalarJson, true);
+        setOwn(outRow, item.name, normalizeOutputValue(rawVal, isScalarJson, true));
       }
 
       return {
@@ -421,7 +422,8 @@ export function tryCompileStatelessLinearQuery(options: {
       const outTuple = new Array<unknown>(expanded.length);
       for (let i = 0; i < expanded.length; i++) {
         const name = expanded[i]!.name;
-        outTuple[i] = outputRow[name] === undefined ? null : outputRow[name];
+        const v = getOwn(outputRow, name);
+        outTuple[i] = v === undefined ? null : v;
       }
       return canonicalTupleKey(outTuple);
     },
@@ -850,7 +852,7 @@ export function compileTableRowGate(
   return (coercedRow: RowData): boolean => {
     const tuple = new Array<unknown>(relCols.length);
     for (let i = 0; i < relCols.length; i++) {
-      const v = coercedRow[relCols[i]!.name];
+      const v = getOwn(coercedRow, relCols[i]!.name);
       tuple[i] = v === undefined ? null : v;
     }
     for (let i = 0; i < validConjuncts.length; i++) {
@@ -1414,7 +1416,7 @@ function cloneRewritingColumnRefs(curr: unknown): unknown {
   }
   const copy: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) {
-    copy[k] = v && typeof v === "object" ? cloneRewritingColumnRefs(v) : v;
+    setOwn(copy, k, v && typeof v === "object" ? cloneRewritingColumnRefs(v) : v);
   }
   return copy;
 }

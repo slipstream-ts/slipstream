@@ -26,6 +26,7 @@ import {
   type ShapeLogOffset,
 } from "../offset.ts";
 import { coerceTypedValue, MessageParser } from "../pg/oids.ts";
+import { getOwn, hasOwn, setOwn } from "../own-keys.ts";
 import { formatPgSnapshotWire, isVisibleInSnapshot } from "../pg/xid.ts";
 import type {
   CompactionOptions,
@@ -1132,7 +1133,7 @@ export class LiveQueryInstance {
           : rawRow;
         return {
           tKey: "shape" in plan
-            ? canonicalValueKey(plan.columns.map((c) => row[c.name]))
+            ? canonicalValueKey(plan.columns.map((c) => getOwn(row, c.name)))
             : plan.computeOutputTupleKey(row),
           row,
         };
@@ -2135,8 +2136,8 @@ export class LiveQueryInstance {
           if (change.unchangedToastColumns.size > 0 && resolvedOld) {
             const mergedRawNew: RowData = { ...change.newRow };
             for (const toastCol of change.unchangedToastColumns) {
-              if (mergedRawNew[toastCol] === undefined) {
-                mergedRawNew[toastCol] = resolvedOld[toastCol];
+              if (getOwn(mergedRawNew, toastCol) === undefined) {
+                setOwn(mergedRawNew, toastCol, getOwn(resolvedOld, toastCol));
               }
             }
             effectiveRawNew = mergedRawNew;
@@ -2415,11 +2416,13 @@ export class LiveQueryInstance {
           if (change.unchangedToastColumns.size > 0) {
             const mergedRawNew: RowData = { ...change.newRow };
             for (const toastCol of change.unchangedToastColumns) {
-              if (mergedRawNew[toastCol] === undefined) {
-                if (change.oldRow && change.oldRow[toastCol] !== undefined) {
-                  mergedRawNew[toastCol] = change.oldRow[toastCol];
-                } else if (prevEffective && prevEffective[toastCol] !== undefined) {
-                  mergedRawNew[toastCol] = prevEffective[toastCol];
+              if (getOwn(mergedRawNew, toastCol) === undefined) {
+                const fromOld = change.oldRow ? getOwn(change.oldRow, toastCol) : undefined;
+                const fromPrev = prevEffective ? getOwn(prevEffective, toastCol) : undefined;
+                if (fromOld !== undefined) {
+                  setOwn(mergedRawNew, toastCol, fromOld);
+                } else if (fromPrev !== undefined) {
+                  setOwn(mergedRawNew, toastCol, fromPrev);
                 }
               }
             }
@@ -2711,13 +2714,13 @@ export class LiveQueryInstance {
     if (fence.pkColumns.length > 0) {
       let k = "PK";
       for (const pk of fence.pkColumns) {
-        k += `|${canonicalValueKey(row[pk])}`;
+        k += `|${canonicalValueKey(getOwn(row, pk))}`;
       }
       return k;
     }
     let k = "FULL";
     for (const col of fence.relation.columns) {
-      k += `|${canonicalValueKey(row[col.name])}`;
+      k += `|${canonicalValueKey(getOwn(row, col.name))}`;
     }
     return k;
   }
@@ -2888,9 +2891,9 @@ export class LiveQueryInstance {
     for (const col of this.columns) {
       const rawType = col.typeName || "text";
       if (rawType.endsWith("[]")) {
-        schema[col.name] = { type: rawType.slice(0, -2) || "text", dims: 1 };
+        setOwn(schema, col.name, { type: rawType.slice(0, -2) || "text", dims: 1 });
       } else {
-        schema[col.name] = { type: rawType };
+        setOwn(schema, col.name, { type: rawType });
       }
     }
     this.schema = schema;
@@ -3116,7 +3119,7 @@ export class LiveQueryInstance {
           const pkCols = getEffectiveKeyColumns(primaryRel);
           const pkOnly: RowData = {};
           for (const col of pkCols) {
-            if (col.name in wireValue) pkOnly[col.name] = wireValue[col.name];
+            if (hasOwn(wireValue, col.name)) setOwn(pkOnly, col.name, wireValue[col.name]);
           }
           wireValue = pkOnly;
         }
@@ -3177,8 +3180,8 @@ export class LiveQueryInstance {
 export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
   const out: RowData = {};
   for (const col of relation.columns) {
-    const val = raw[col.name];
-    out[col.name] = coerceTypedValue(val, col.typeName, col.dimensions ?? 0);
+    const val = getOwn(raw, col.name);
+    setOwn(out, col.name, coerceTypedValue(val, col.typeName, col.dimensions ?? 0));
   }
   return out;
 }
