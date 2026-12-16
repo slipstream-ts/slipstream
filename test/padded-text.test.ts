@@ -613,6 +613,20 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     query("SELECT DISTINCT 1 AS id, ROW(ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)) AS v FROM {t} WHERE id IN (1, 2)"),
     // A group of equal bpchar keys is sent as one of its rows still there prints it.
     valueQuery("SELECT count(*) AS id, b AS v FROM {g} GROUP BY b", true),
+    // So is a DISTINCT value, after the row that printed it is deleted.
+    valueQuery("SELECT DISTINCT 1 AS id, b AS v FROM {g}", true),
+    valueQuery("SELECT 1 AS id, concat(v) AS v FROM (SELECT DISTINCT b AS v FROM {g}) s", true),
+    // A subscript of ARRAY[ROW(..)] keeps the row's char(n) padding, and compares without it.
+    valueQuery(`SELECT id, (to_json((ARRAY[ROW(ch)])[1])::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (to_json(r)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (ARRAY[ROW(ch)])[1] AS r FROM {t}) s`),
+    valueQuery(`SELECT id, (to_json(r)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (ARRAY[ROW(ch), ROW(ch)])[1:1] AS r FROM {t}) s`),
+    valueQuery("SELECT id, ((ARRAY[ROW(ch)])[1] = ROW('a'::char(2)))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    // min/max of ARRAY[ROW(..)] return the winning value with its padding, compared without it.
+    valueQuery(`SELECT id, (to_json(min(ARRAY[ROW(ch)]))::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
+    valueQuery(`SELECT id, (to_json(max(ARRAY[ROW(ch)]))::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
+    valueQuery(`SELECT id, (to_json(m)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, min(ARRAY[ROW(ch)]) AS m FROM {t} GROUP BY id) s`),
+    valueQuery("SELECT id, (max(ARRAY[ROW(ch)]) = ARRAY[ROW('a'::char(2))])::text AS v FROM {t} WHERE ch IS NOT NULL GROUP BY id"),
+    valueQuery(`SELECT id, (to_json(min(ARRAY[ROW(ch)]) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     // A row column of a derived table compares its char(n) fields without their padding.
     valueQuery("SELECT id, (rv = ROW(ch))::text AS v FROM (SELECT id, ch, ROW(ch) AS rv FROM {t}) s WHERE ch IS NOT NULL"),
     valueQuery("SELECT id, (rv = ROW('a'::char(2)))::text AS v FROM (SELECT id, ch, ROW(ch) AS rv FROM {t}) s WHERE ch IS NOT NULL"),
@@ -993,7 +1007,7 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
       UPDATE "${S}".t SET chs = ARRAY[ch, 'zz']::char(3)[], vcs = ARRAY[vc, 'zz']::varchar(3)[];
       INSERT INTO "${S}".u VALUES ('a'), ('abc');
       CREATE TABLE "${S}".g (id int PRIMARY KEY, b bpchar);
-      INSERT INTO "${S}".g VALUES (1, 'a '), (2, 'a  ');
+      INSERT INTO "${S}".g VALUES (1, 'a '), (2, 'a  '), (3, 'b  '), (4, 'b ');
     `);
     server = await startElectricServer({
       port: 0,
@@ -1031,7 +1045,7 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
       UPDATE "${S}".t SET t = 'abc' WHERE id = 6;
       INSERT INTO "${S}".u VALUES ('zz'), ('a b');
       DELETE FROM "${S}".u WHERE k = 'abc';
-      DELETE FROM "${S}".g WHERE id = 1;
+      DELETE FROM "${S}".g WHERE id IN (1, 4);
     `);
     for (const [i, c] of CHECKS.entries()) {
       const want = await truthOf(c);

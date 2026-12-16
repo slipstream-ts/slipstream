@@ -311,8 +311,13 @@ interface OperatorBackend {
   opReduce<K, V1, V2>(
     fn: (values: Array<[V1, number]>) => Array<[V2, number]>
   ): PipedOperator<KeyValue<K, V1>, KeyValue<K, V2>>;
+  /**
+   * `rep`, when given, names each payload's printed form: equal keys whose payloads print
+   * differently (char(n) values differing only in padding) keep a surviving form on deletes.
+   */
   opDistinct<K, V>(
-    by: (item: KeyValue<K, V>) => unknown
+    by: (item: KeyValue<K, V>) => unknown,
+    rep?: (payload: V) => string
   ): PipedOperator<KeyValue<K, V>, KeyValue<number, V>>;
   opTopK(
     sortNodes: readonly Node[],
@@ -350,6 +355,38 @@ interface OperatorBackend {
       | [null, [string, TupleValues]]
     >
   >;
+}
+
+/**
+ * In-memory DISTINCT whose equal keys can print differently (char(n) values differing only in
+ * padding): shows the payload with the lowest printed form among the key's rows, so the output
+ * follows a surviving form when the shown one's rows are deleted (#309).
+ */
+function createInMemoryRepDistinctOperator<K, V>(
+  by: (item: KeyValue<K, V>) => unknown,
+  rep: (payload: V) => string
+): PipedOperator<KeyValue<K, V>, KeyValue<number, V>> {
+  return (stream) =>
+    stream.pipe(
+      map((item: KeyValue<K, V>) => {
+        const id = by(item);
+        return [typeof id === "string" ? id : JSON.stringify(id), item[1]] as KeyValue<string, V>;
+      }),
+      reduce((values: Array<[V, number]>) => {
+        let best: V | undefined;
+        let bestRep: string | undefined;
+        for (const [v, n] of values) {
+          if (n <= 0) continue;
+          const r = rep(v);
+          if (bestRep === undefined || r < bestRep) {
+            best = v;
+            bestRep = r;
+          }
+        }
+        return bestRep === undefined ? [] : [[best as V, 1]];
+      }),
+      map(([, v]: KeyValue<string, V>) => [0, v] as KeyValue<number, V>)
+    );
 }
 
 function createInMemoryTopKOperator(
@@ -445,8 +482,9 @@ function createInMemoryOperatorBackend(
     opReduce(fn) {
       return reduce(fn);
     },
-    opDistinct(by) {
-      return distinct(by);
+    opDistinct(by, rep) {
+      if (!rep) return distinct(by);
+      return createInMemoryRepDistinctOperator(by, rep);
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
       return createInMemoryTopKOperator(
@@ -495,15 +533,17 @@ function createSqliteOperatorBackend(
         chargeWork
       );
     },
-    opDistinct(by) {
+    opDistinct(by, rep) {
       const id = ++opCounter;
-      planRecorder.tokens.push(`D${id}`);
+      // A distinct op tracking printed forms stores its entries differently (#309).
+      planRecorder.tokens.push(rep ? `D${id}r` : `D${id}`);
       return createSqliteDistinctOperator(
         binding.store,
         binding.handle,
         id,
         by,
-        chargeWork
+        chargeWork,
+        rep
       );
     },
     opTopK(sortNodes, limitNode, offsetNode, evalCtx) {
@@ -1450,13 +1490,19 @@ function compileSelectFrom(
     });
     const anyBpcharProj = bpcharProjCols.some(Boolean);
     extendedStream = extendedStream.pipe(
-      env.opDistinct(([corrKey, tuple]) => {
-        const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
-        const keySlice = anyBpcharProj
-          ? projectedSlice.map((v, i) => bpcharProjCols[i]?.(v) ?? v)
-          : projectedSlice;
-        return `${corrKey}|${canonicalTupleKey(keySlice)}`;
-      }),
+      env.opDistinct(
+        ([corrKey, tuple]) => {
+          const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
+          const keySlice = anyBpcharProj
+            ? projectedSlice.map((v, i) => bpcharProjCols[i]?.(v) ?? v)
+            : projectedSlice;
+          return `${corrKey}|${canonicalTupleKey(keySlice)}`;
+        },
+        // Rows of one key can print differently ('a ' and 'a  ' as bpchar): track each form.
+        anyBpcharProj
+          ? (tuple: TupleValues) => canonicalTupleKey(tuple.slice(preWidth, preWidth + projCount))
+          : undefined
+      ),
       map(([_hash, tuple]) => {
         // Recover corrKey from outerSlotMap if correlated, else "0"
         const corrKey = extractCorrKeyFromTuple(

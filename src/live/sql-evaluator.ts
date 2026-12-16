@@ -7,6 +7,7 @@ import type {
   A_Expr,
   CaseExpr,
   ColumnRef,
+  A_Indices,
   A_Indirection,
   FuncCall,
   Node,
@@ -1928,6 +1929,11 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
       if (kind === "slice") return shape;
       if (depth === 1) return shape.each;
     }
+    // (ARRAY[ROW(ch)])[1] is the first constructor item, [1:2] the array of the first two.
+    if (typeof shape === "object" && "items" in shape && (node.A_Indirection.indirection?.length ?? 0) === 1) {
+      const ind = node.A_Indirection.indirection![0]!;
+      if ("A_Indices" in ind && ind.A_Indices) return constructorSubscriptShape(shape.items, ind.A_Indices);
+    }
   }
   if ("FuncCall" in node && node.FuncCall?.over) {
     // A row (or array of rows) a window value function picks keeps its fields' padding.
@@ -1936,6 +1942,37 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
   }
   if (stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar") return "bpchar";
   return undefined;
+}
+
+/** An integer constant subscript (`[2]`), else undefined. */
+function constantSubscript(n: Node | undefined): number | undefined {
+  if (!n || !("A_Const" in n) || !n.A_Const) return undefined;
+  const v = decodeAConst(n.A_Const);
+  return typeof v === "number" && Number.isInteger(v) ? v : undefined;
+}
+
+/**
+ * The padding shape of a subscript of an ARRAY[...] constructor whose items have `items` shapes:
+ * the item (or items) named by constant subscripts, else the first item shape that holds
+ * padding, which all items share unless the constructor mixes row types.
+ */
+function constructorSubscriptShape(
+  items: readonly (PadShape | undefined)[],
+  ind: A_Indices
+): PadShape | undefined {
+  const any = items.find((i) => i !== undefined);
+  if (ind.is_slice) {
+    const lo = ind.lidx ? constantSubscript(ind.lidx) : 1;
+    const hi = ind.uidx ? constantSubscript(ind.uidx) : items.length;
+    if (lo !== undefined && hi !== undefined) {
+      const picked = items.slice(Math.max(0, lo - 1), Math.max(0, hi));
+      return picked.some(Boolean) ? { items: picked } : undefined;
+    }
+    return any === undefined ? undefined : { each: any };
+  }
+  const idx = constantSubscript(ind.uidx);
+  if (idx !== undefined) return items[idx - 1];
+  return any;
 }
 
 /** A row-valued CASE, COALESCE or column whose value holds char(n) padding in its fields. */
@@ -3056,9 +3093,20 @@ export function valueReturningStringType(fc: FuncCall, ctx: EvalContext): string
  * array_agg(ROW(ch)) is an array of such rows. Undefined otherwise.
  */
 export function aggregateResultPadShape(fc: FuncCall, ctx: EvalContext): PadShape | undefined {
-  if (extractQualifiedNameLast(fc.funcname).toLowerCase() !== "array_agg") return undefined;
+  const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
+  if (name !== "array_agg" && name !== "min" && name !== "max") return undefined;
   const shape = padShapeOf(fc.args?.[0], ctx);
-  return typeof shape === "object" ? { each: shape } : undefined;
+  if (typeof shape !== "object") return undefined;
+  // min/max(ARRAY[ROW(ch)]) return the winning value as it is.
+  return name === "array_agg" ? { each: shape } : shape;
+}
+
+/**
+ * Whether min/max of `arg` return the winning value with its char(n) padding (they compare
+ * without it): char(n) values and arrays, and rows or arrays of rows with char(n) fields.
+ */
+export function extremaKeepsPadding(arg: Node | undefined, ctx: EvalContext): boolean {
+  return arg !== undefined && padShapeOf(arg, ctx) !== undefined;
 }
 
 export function aggregateResultStringType(fc: FuncCall, ctx: EvalContext): string | undefined {
@@ -3249,11 +3297,7 @@ export function evaluateAggregateCall(
       }
       // min/max of a char(n) value (or array) compare without the padding and return the
       // value as it is.
-      if (
-        bestTuple &&
-        firstArg &&
-        (stringKindOf(firstArg, ctx) === "bpchar" || arrayStringKind(firstArg, ctx) === "bpchar")
-      ) {
+      if (bestTuple && extremaKeepsPadding(firstArg, ctx)) {
         return evalPaddedText(firstArg, bestTuple, ctx);
       }
       return best;

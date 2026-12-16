@@ -47,6 +47,7 @@ import {
   evalSqlExpr,
   evalOutputExpr,
   padShapeOf,
+  extremaKeepsPadding,
   stringKindOf,
   arrayStringKind,
   evalSqlPredicate,
@@ -1822,6 +1823,60 @@ export class SqliteIvmStateStore {
     return null;
   }
 
+  /**
+   * `applyDistinctDelta` for a key whose payloads can print differently (char(n) values that
+   * differ only in padding, #309): counts each printed form (`repKey`) with one payload, and
+   * when the shown form loses its last row, retracts it and shows a surviving form.
+   * The entry is `[shownRepKey, [repKey, payloadJson, count][]]`.
+   */
+  public applyDistinctRepDelta<V>(
+    handle: string,
+    opId: number,
+    idKey: string,
+    repKey: string,
+    incomingPayload: V,
+    diff: number
+  ): Array<[V, 1 | -1]> {
+    if (diff === 0) return [];
+    const existing = this.stmts.getDistinctEntry.get(handle, opId, idKey) as
+      | { val_json: string; mult: number }
+      | undefined;
+    const [prevShown, prevReps] = existing
+      ? (JSON.parse(existing.val_json) as [string | null, Array<[string, string, number]>])
+      : [null, []];
+    const reps = new Map<string, { json: string; n: number }>();
+    for (const [k, json, n] of prevReps) reps.set(k, { json, n });
+    const oldShown = (existing?.mult ?? 0) > 0 && prevShown !== null ? reps.get(prevShown) : undefined;
+    const oldShownJson = oldShown?.json;
+    const r = reps.get(repKey);
+    if (r) r.n += diff;
+    else reps.set(repKey, { json: encodeIvmValue(incomingPayload), n: diff });
+    if (reps.get(repKey)!.n === 0) reps.delete(repKey);
+    const nextMult = (existing?.mult ?? 0) + diff;
+    let shown: string | null = null;
+    if (nextMult > 0) {
+      if (prevShown !== null && (reps.get(prevShown)?.n ?? 0) > 0) shown = prevShown;
+      else for (const [k, e] of reps) if (e.n > 0) { shown = k; break; }
+    }
+    if (nextMult === 0 && reps.size === 0) {
+      if (existing) this.stmts.deleteDistinctEntry.run(handle, opId, idKey);
+    } else {
+      this.stmts.upsertDistinctEntry.run(
+        handle,
+        opId,
+        idKey,
+        JSON.stringify([shown, [...reps].map(([k, e]) => [k, e.json, e.n])]),
+        nextMult
+      );
+    }
+    const newShownJson = shown !== null ? reps.get(shown)!.json : undefined;
+    if (oldShownJson === newShownJson) return [];
+    const out: Array<[V, 1 | -1]> = [];
+    if (oldShownJson !== undefined) out.push([decodeIvmValue<V>(oldShownJson), -1]);
+    if (newShownJson !== undefined) out.push([decodeIvmValue<V>(newShownJson), 1]);
+    return out;
+  }
+
   // --------------------------------------------------------------------------
   // `TopK` (`ORDER BY ... LIMIT ... OFFSET`) Sorted B-Tree Methods
   // --------------------------------------------------------------------------
@@ -2486,8 +2541,7 @@ function applyRowDeltaToAlgebraicAccs(
       );
       // The sort key of a char(n) value has no padding; the value is kept as it is (#309).
       const valJson = encodeIvmValue(
-        spec.argExpr &&
-          (stringKindOf(spec.argExpr, ctx) === "bpchar" || arrayStringKind(spec.argExpr, ctx) === "bpchar")
+        extremaKeepsPadding(spec.argExpr, ctx)
           ? evalOutputExpr(spec.argExpr, tuple, ctx)
           : val
       );
@@ -3805,8 +3859,10 @@ export function createSqliteDistinctOperator<K, V>(
   handle: string,
   opId: number,
   by: (item: KeyValue<K, V>) => unknown,
-  chargeWork?: (units: number) => void
+  chargeWork?: (units: number) => void,
+  rep?: (payload: V) => string
 ): PipedOperator<KeyValue<K, V>, KeyValue<number, V>> {
+  if (rep) return createSqliteRepDistinctOperator(store, handle, opId, by, rep, chargeWork);
   return (stream) => {
     const reader = stream.connectReader();
     const outStream = stream.graph.newInput<KeyValue<number, V>>();
@@ -3857,6 +3913,71 @@ export function createSqliteDistinctOperator<K, V>(
       },
     };
 
+    stream.graph.addOperator(
+      operator as unknown as Parameters<typeof stream.graph.addOperator>[0]
+    );
+    return outStream;
+  };
+}
+
+/**
+ * DISTINCT whose equal keys can print differently (char(n) values differing only in padding):
+ * keeps a count per printed form so the output follows a surviving form when the shown one's
+ * rows are deleted (#309).
+ */
+function createSqliteRepDistinctOperator<K, V>(
+  store: SqliteIvmStateStore,
+  handle: string,
+  opId: number,
+  by: (item: KeyValue<K, V>) => unknown,
+  rep: (payload: V) => string,
+  chargeWork?: (units: number) => void
+): PipedOperator<KeyValue<K, V>, KeyValue<number, V>> {
+  return (stream) => {
+    const reader = stream.connectReader();
+    const outStream = stream.graph.newInput<KeyValue<number, V>>();
+    const operator = {
+      hasPendingWork(): boolean {
+        return !reader.isEmpty();
+      },
+      run(): void {
+        const batch = new Map<string, Map<string, { payload: V; diff: number }>>();
+        for (const msg of reader.drain()) {
+          for (const [item, diff] of msg.getInner()) {
+            if (diff === 0) continue;
+            const rawId = by(item);
+            const idKey = typeof rawId === "string" ? rawId : encodeIvmValue(rawId);
+            const repKey = rep(item[1]);
+            chargeWork?.(Math.max(1, Math.ceil((idKey.length + repKey.length) / 256)));
+            let forms = batch.get(idKey);
+            if (!forms) batch.set(idKey, (forms = new Map()));
+            const ex = forms.get(repKey);
+            if (!ex) forms.set(repKey, { payload: item[1], diff });
+            else {
+              ex.diff += diff;
+              if (diff > 0) ex.payload = item[1];
+            }
+          }
+        }
+        const net = new Map<string, { payload: V; diff: number; key: string }>();
+        for (const [idKey, forms] of batch) {
+          // Additions first, so a form replacing a deleted one in the same batch is shown.
+          const ordered = [...forms].sort((a, b) => b[1].diff - a[1].diff);
+          for (const [repKey, { payload, diff }] of ordered) {
+            if (diff === 0) continue;
+            for (const [p, d] of store.applyDistinctRepDelta<V>(handle, opId, idKey, repKey, payload, diff)) {
+              const k = encodeIvmValue(p);
+              const e = net.get(k);
+              if (e) e.diff += d;
+              else net.set(k, { payload: p, diff: d, key: k });
+            }
+          }
+        }
+        const result: Array<[KeyValue<number, V>, number]> = [];
+        for (const { payload, diff } of net.values()) if (diff !== 0) result.push([[0, payload], diff]);
+        if (result.length > 0) outStream.writer.sendData(new MultiSet(result));
+      },
+    };
     stream.graph.addOperator(
       operator as unknown as Parameters<typeof stream.graph.addOperator>[0]
     );
