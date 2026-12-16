@@ -13,6 +13,10 @@
  * condition is read both ways, at first sync, after writes that move rows in and out, and
  * by a new client, and compared with Postgres. A filter the server refuses with a 400
  * from the start is fine; a shape that quietly holds other rows, or none, is not.
+ *
+ * Each condition is also read a third way: at the top level of a filter that has a subquery
+ * somewhere else, `(<condition>) AND id IN (SELECT id FROM other)`. Adding an access rule
+ * to a filter must not change what the rest of the filter matches.
  */
 
 import assert from "node:assert/strict";
@@ -24,13 +28,13 @@ import { ShapeMirror } from "./mirror.ts";
 const pgAvailable = await probeLivePostgres();
 
 const ISSUE = "#310";
-const GAP = `inside a subquery, a typed value written in another valid form is compared as text (${ISSUE})`;
+const GAP = `in a filter with a subquery, a typed value written in another valid form is compared as text (${ISSUE})`;
 
 type Admin = Awaited<ReturnType<typeof openAdmin>>;
 
 const UPPER = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
 
-/** Conditions on the typed table. `true` marks those that select other rows inside a subquery today. */
+/** Conditions on the typed table. `true` marks those that select other rows inside or beside a subquery today. */
 const CONDITIONS: Array<[condition: string, gapInside?: boolean]> = [
   [`u = '${UPPER}'`, true],
   ["u = $1", true],
@@ -112,15 +116,18 @@ interface Check {
   label: string;
   where: string;
   table: "typed" | "outer";
+  place: "top" | "inside" | "beside";
   gap: boolean;
 }
 
 const CHECKS: Check[] = CONDITIONS.flatMap(([condition, gapInside]): Check[] => [
-  { label: `at the top level: ${condition}`, where: condition, table: "typed", gap: false },
-  { label: `inside a subquery: ${condition}`, where: `id IN (SELECT id FROM {t} WHERE ${condition})`, table: "outer", gap: gapInside === true },
+  { label: `at the top level: ${condition}`, where: condition, table: "typed", place: "top", gap: false },
+  { label: `inside a subquery: ${condition}`, where: `id IN (SELECT id FROM {t} WHERE ${condition})`, table: "outer", place: "inside", gap: gapInside === true },
+  // The same top-level condition in a filter that also has a subquery: the whole filter is then read by the other evaluator.
+  { label: `beside a subquery: ${condition}`, where: `(${condition}) AND id IN (SELECT id FROM {o})`, table: "typed", place: "beside", gap: gapInside === true },
 ]);
 
-describe("a condition selects the same rows inside a subquery as at the top level", { skip: !pgAvailable && "needs a live Postgres" }, () => {
+describe("a condition selects the same rows inside or beside a subquery as at the top level", { skip: !pgAvailable && "needs a live Postgres" }, () => {
   const tag = uniqueTag();
   const t = `typed_${tag}`;
   const o = `outer_${tag}`;
@@ -142,11 +149,11 @@ describe("a condition selects the same rows inside a subquery as at the top leve
 
   const paramsOf = (check: Check): Record<string, string> => ({
     table: check.table === "typed" ? t : o,
-    where: check.where.replaceAll("{t}", `"${t}"`),
+    where: check.where.replaceAll("{t}", `"${t}"`).replaceAll("{o}", `"${o}"`),
     ...(check.where.includes("$1") ? { "params[1]": UPPER } : {}),
   });
   const truthOf = (check: Check): string =>
-    `SELECT id::text AS id FROM "${check.table === "typed" ? t : o}" WHERE ${check.where.replaceAll("{t}", `"${t}"`).replaceAll("$1", `'${UPPER}'`)}`;
+    `SELECT id::text AS id FROM "${check.table === "typed" ? t : o}" WHERE ${check.where.replaceAll("{t}", `"${t}"`).replaceAll("{o}", `"${o}"`).replaceAll("$1", `'${UPPER}'`)}`;
 
   async function compare(check: Check, mirror: ShapeMirror, stage: string, waitMs = 0): Promise<void> {
     if (refusedAtStart.has(check.label)) return;
@@ -217,7 +224,7 @@ describe("a condition selects the same rows inside a subquery as at the top leve
   }
 
   it("no condition is refused at the top level", () => {
-    const refused = CHECKS.filter((check) => check.table === "typed" && refusedAtStart.has(check.label)).map((check) => check.where);
+    const refused = CHECKS.filter((check) => check.place === "top" && refusedAtStart.has(check.label)).map((check) => check.where);
     assert.deepEqual(refused, []);
   });
 
