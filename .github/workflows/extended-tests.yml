@@ -229,7 +229,7 @@ jobs:
       # client holds other rows than Postgres. The Security job skips this file (it has no
       # second checkout).
       - name: Upgrade in place
-        run: node --test --test-concurrency=1 test/security/upgrade.security.ts
+        run: node --test --test-concurrency=1 test/security/upgrade.security.ts test/security/client-versions.security.ts
 
       - name: Stop Postgres
         if: always()
