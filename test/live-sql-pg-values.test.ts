@@ -770,6 +770,12 @@ const ANSWERED: string[] = [
     "(ROW(i, a)).f1", "(ROW(i, a, s)).f2 / 2", "(ROW(d, ts)).f2::text", "(ROW(i, NULL::int)).f2",
   ].map(value),
   "SELECT id FROM t WHERE (jsonb_build_array(i, j))[0] = to_jsonb(1)",
+  // GREATEST and LEAST convert every argument to the common type before comparing.
+  ...[
+    "greatest(2, '10.0', 0.0)", "least(20, '3.5', 4.0)", "greatest(i, '7.5', 0.5)", "least(i, '100', big)",
+    "greatest(i, '9')", "greatest('10', '9')", "greatest(a, '10', i)", "least(f, '0.25', i)",
+    "greatest(d, '2024-03-10 12:00', ts)::text", "least('2024-01-01', ts)::text", "greatest(n, '5', 2.5)",
+  ].map(value),
   // Concatenated arrays have one element type, the common type of both sides.
   ...[
     "(ARRAY[2147483647] || ARRAY[0.5])[1] + 1", "(ARRAY[i] || 0.5)[1] / 2", "(0.5 || ARRAY[i])[2] / 2",

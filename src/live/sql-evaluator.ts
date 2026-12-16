@@ -1256,9 +1256,12 @@ export function evalSqlExpr(
 
   if ("MinMaxExpr" in node && node.MinMaxExpr) {
     const isLeast = node.MinMaxExpr.op === "IS_LEAST";
+    // Every argument is converted to the common type before any two are compared:
+    // `greatest(2, '10.0', 0.0)` compares three numerics, not the text '10.0' with 2.
+    const commonType = staticTypeOf(node, ctx.layout);
     let best: unknown = null;
     for (const arg of node.MinMaxExpr.args ?? []) {
-      const v = evalSqlExpr(arg, tuple, ctx);
+      const v = widenToStaticType(evalSqlExpr(arg, tuple, ctx), commonType);
       if (v === null || v === undefined) continue;
       if (best === null) {
         best = v;
