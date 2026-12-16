@@ -3175,12 +3175,17 @@ export class LiveQueryInstance {
       );
     }
 
-    for (let i = 0; i < effectiveOps.length; i++) {
-      const op = effectiveOps[i]!;
-      const isLast = i === effectiveOps.length - 1;
-      const offset = formatOffset(txOffset, i);
-      lastOffset = offset;
-
+    // What each op sends is worked out first: an update that changes nothing the shape sends is
+    // left out, and the messages that remain are numbered without a gap.
+    const resolved: Array<{
+      op: (typeof pendingOps)[number];
+      wireKey: string;
+      wireValue: RowData;
+      wireOldValue: RowData | undefined;
+      storedRowValue: RowData;
+      unchanged?: true;
+    }> = [];
+    for (const op of effectiveOps) {
       let wireKey = op.key;
       let wireValue = op.value;
       let wireOldValue = op.oldValue;
@@ -3234,10 +3239,15 @@ export class LiveQueryInstance {
             primaryRel,
             this.shapeConfig.replica
           );
-          if (payload) {
-            wireValue = payload.value;
-            wireOldValue = payload.oldValue;
+          if (!payload) {
+            // Only columns outside the shape's column list changed (the circuit follows whole
+            // rows, so it reports the row). To the client the row is the one it holds: nothing
+            // is sent, as for a shape without a subquery.
+            resolved.push({ op, wireKey, wireValue, wireOldValue, storedRowValue, unchanged: true });
+            continue;
           }
+          wireValue = payload.value;
+          wireOldValue = payload.oldValue;
         } else if (
           op.operation === "delete" &&
           this.shapeConfig.replica === "default"
@@ -3250,6 +3260,23 @@ export class LiveQueryInstance {
           wireValue = pkOnly;
         }
       }
+      resolved.push({ op, wireKey, wireValue, wireOldValue, storedRowValue });
+    }
+
+    let sentCount = 0;
+    for (const r of resolved) if (!r.unchanged) sentCount++;
+    let i = 0;
+    for (const { op, wireKey, wireValue, wireOldValue, storedRowValue, unchanged } of resolved) {
+      if (unchanged) {
+        // The row state is written in its place among the others, so a later op on the same
+        // key still has the last word.
+        mutations.push({ kind: "upsert", key: wireKey, row: storedRowValue });
+        continue;
+      }
+      const opOffset = i++;
+      const isLast = opOffset === sentCount - 1;
+      const offset = formatOffset(txOffset, opOffset);
+      lastOffset = offset;
 
       const msg: ChangeMessage = {
         key: wireKey,
@@ -3270,7 +3297,7 @@ export class LiveQueryInstance {
       const rawJson = JSON.stringify(msg);
       entries.push({
         txOffset,
-        opOffset: i,
+        opOffset,
         offset,
         key: wireKey,
         operation: op.operation,
@@ -3288,6 +3315,12 @@ export class LiveQueryInstance {
 
     if (silent) {
       for (const mutation of silent) mutations.push(mutation);
+    }
+    if (entries.length === 0) {
+      if (mutations.length > 0) {
+        this.store.appendBatch(this.handle, [], mutations, this.latestOffset);
+      }
+      return;
     }
     this.latestOffset = lastOffset;
     this.store.appendBatch(this.handle, entries, mutations, this.latestOffset);

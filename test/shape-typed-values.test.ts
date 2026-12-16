@@ -120,6 +120,22 @@ const itemsRel: RelationInfo = {
   ],
 };
 
+/** A table read through a column list: `b` and `secret` stay outside it. */
+function membersRel(replicaIdentity: "d" | "f"): RelationInfo {
+  return {
+    oid: replicaIdentity === "f" ? 3007 : 3006,
+    schema: "public",
+    table: "members",
+    replicaIdentity,
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0, notNull: true },
+      { name: "a", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      { name: "b", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      { name: "secret", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+    ],
+  };
+}
+
 function provider(
   data: Record<string, { relation: RelationInfo; rows: RowData[] }>
 ): SnapshotProvider {
@@ -148,9 +164,10 @@ async function read(
   table: string,
   where: string,
   position?: { handle: string; offset: string },
-  whereParams: Record<string, string> = {}
-): Promise<{ changes: Message[]; handle: string; offset: string }> {
-  const params = new URLSearchParams({ table, where, offset: position?.offset ?? "-1" });
+  whereParams: Record<string, string> = {},
+  extra: Record<string, string> = {}
+): Promise<{ changes: Message[]; handle: string; offset: string; text: string }> {
+  const params = new URLSearchParams({ table, where, offset: position?.offset ?? "-1", ...extra });
   if (position) params.set("handle", position.handle);
   for (const [number, value] of Object.entries(whereParams)) params.set(`params[${number}]`, value);
   const res = await handler(new Request(`http://localhost/v1/shape?${params}`));
@@ -158,6 +175,7 @@ async function read(
   assert.equal(res.status, 200, text);
   const messages = JSON.parse(text) as Message[];
   return {
+    text,
     changes: messages.filter((m) => m.key !== undefined),
     handle: res.headers.get("electric-handle")!,
     offset: res.headers.get("electric-offset")!,
@@ -659,4 +677,116 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
       store.close();
     }
   });
+});
+
+describe("a shape with a subquery and a column list", () => {
+  const where = "id IN (SELECT id FROM items)";
+  const cases: Array<{ replica: "default" | "full"; identity: "d" | "f" }> = [
+    { replica: "default", identity: "d" },
+    { replica: "default", identity: "f" },
+    { replica: "full", identity: "d" },
+    { replica: "full", identity: "f" },
+  ];
+
+  for (const { replica, identity } of cases) {
+    it(`sends nothing when only columns outside the list change (replica=${replica}, replica identity ${identity === "f" ? "full" : "default"})`, async () => {
+      const rel = membersRel(identity);
+      const rows: RowData[] = [
+        { id: "1", a: "a1", b: "hidden-b1", secret: "hidden-s1" },
+        { id: "2", a: "a2", b: "hidden-b2", secret: "hidden-s2" },
+        { id: "3", a: "a3", b: "hidden-b3", secret: "hidden-s3" },
+      ];
+      const store = new SqliteShapeLogStore(":memory:");
+      const liveQueryManager = new LiveQueryManager({
+        store,
+        snapshotProvider: provider({
+          "public.members": { relation: rel, rows },
+          "public.items": { relation: itemsRel, rows: [{ id: "1", ref: null }, { id: "2", ref: null }, { id: "3", ref: null }] },
+        }),
+      });
+      const handler = createElectricHttpHandler({ liveQueryManager });
+      const extra = { columns: "id,a", ...(replica === "full" ? { replica: "full" } : {}) };
+      const bodies: string[] = [];
+      const follow = async (position?: { handle: string; offset: string }) => {
+        const got = await read(handler, "members", where, position, {}, extra);
+        bodies.push(got.text);
+        return got;
+      };
+      const current = rows.map((r) => ({ ...r }));
+      let lsn = 300n;
+      const update = (id: string, set: RowData) => {
+        const index = current.findIndex((r) => r.id === id);
+        const before = current[index]!;
+        const after = { ...before, ...set };
+        current[index] = after;
+        return {
+          kind: "update" as const,
+          relation: rel,
+          oldRow: identity === "f" ? { ...before } : null,
+          keyRow: identity === "f" ? null : { id },
+          newRow: { ...after },
+          unchangedToastColumns: new Set<string>(),
+        };
+      };
+      const commit = async (changes: Array<ReturnType<typeof update> | { kind: "delete"; relation: RelationInfo; oldRow: RowData | null; keyRow: RowData | null }>) => {
+        lsn += 100n;
+        await liveQueryManager.applyTransaction({ xid: Number(lsn), lsn, commitTimestampUs: 0n, changes });
+      };
+      try {
+        const first = await follow();
+        assert.deepEqual(
+          first.changes.map((m) => m.value),
+          [{ id: "1", a: "a1" }, { id: "2", a: "a2" }, { id: "3", a: "a3" }]
+        );
+
+        // Only columns outside the list change: the client holds the row as it is.
+        await commit([update("1", { secret: "hidden-s1-new" })]);
+        await commit([update("2", { b: "hidden-b2-new", secret: null })]);
+        const second = await follow(first);
+        assert.deepEqual(second.changes, []);
+        assert.equal(second.offset, first.offset);
+
+        // One transaction with a change outside the list, one inside it and one outside again:
+        // one message, numbered as the only one of its transaction.
+        await commit([
+          update("1", { b: "hidden-b1-new" }),
+          update("3", { a: "a3 again", secret: "hidden-s3-new" }),
+          update("2", { b: "hidden-b2-newer" }),
+        ]);
+        const third = await follow(second);
+        assert.equal(third.changes.length, 1);
+        const sent = third.changes[0]! as Message & { old_value?: RowData; offset?: string };
+        assert.equal(sent.key, '"public"."members"/"3"');
+        assert.equal(sent.headers.operation, "update");
+        assert.equal(sent.headers.last, true);
+        assert.equal(sent.offset, `${lsn}_0`);
+        assert.deepEqual(sent.value, { id: "3", a: "a3 again" });
+        assert.deepEqual(sent.old_value, replica === "full" ? { a: "a3" } : undefined);
+
+        // The rows whose updates were left out are still followed: a later change and a delete arrive.
+        await commit([update("1", { a: "a1 again", secret: "hidden-s1-last" })]);
+        await commit([
+          {
+            kind: "delete",
+            relation: rel,
+            oldRow: identity === "f" ? { ...current[1]! } : null,
+            keyRow: identity === "f" ? null : { id: "2" },
+          },
+        ]);
+        const fourth = await follow(third);
+        assert.deepEqual(
+          fourth.changes.map((m) => [m.headers.operation, m.key, m.value]),
+          [
+            ["update", '"public"."members"/"1"', { id: "1", a: "a1 again" }],
+            ["delete", '"public"."members"/"2"', replica === "full" ? { id: "2", a: "a2" } : { id: "2" }],
+          ]
+        );
+
+        assert.equal(bodies.join("\n").includes("hidden-"), false, "a value outside the list was sent");
+      } finally {
+        liveQueryManager.close();
+        store.close();
+      }
+    });
+  }
 });
