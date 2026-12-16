@@ -67,6 +67,17 @@ describe("char(n) in shape filters, without Postgres", () => {
     assert.equal(holds("ch LIKE 'a'"), false);
     assert.equal(holds("ch LIKE 'a  '"), true);
     assert.equal(holds("concat(ch, '|') = 'a  |'"), true);
+    // GREATEST and LEAST give the padded text of the argument they pick.
+    assert.equal(holds("greatest(ch, ch) LIKE 'a'"), false);
+    assert.equal(holds("least(ch, 'zz') LIKE 'a  '"), true);
+    assert.equal(holds("concat(least(ch, 'b'::text), '|') = 'a  |'"), true);
+    assert.equal(holds("concat(greatest(ch, 'zz'), '|') = 'zz|'"), true);
+  });
+
+  it("BETWEEN SYMMETRIC is the forward test or the reversed one", () => {
+    // vc = 'a ': vc >= ch (as char(n)) and vc <= 'a'::text fails; reversed both hold.
+    assert.equal(holds("vc BETWEEN SYMMETRIC ch AND 'a'::text"), true);
+    assert.equal(holds("vc NOT BETWEEN SYMMETRIC ch AND 'a'::text"), false);
   });
 
   it("a cast to char(n) cuts the value to n characters", () => {
@@ -280,6 +291,45 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     rowsWhere(`chs @> '{"a "}'`),
     // Collection aggregates of char(n)[] keep the padding.
     valueQuery("SELECT min(id) AS id, json_agg(chs ORDER BY id) -> 0 ->> 0 AS v FROM {t} WHERE ch IS NOT NULL"),
+    // GREATEST and LEAST in char(n) give the padded text of the argument they pick.
+    // (Shapes refuse GREATEST on text outside the C collation; see the tests without Postgres.)
+    rowsWhere("greatest(ch, ch) LIKE 'a'"),
+    rowsWhere("concat(least(ch, 'b'::text), '|') = 'a  |'"),
+    valueOf("greatest(ch, ch)", true),
+    // BETWEEN SYMMETRIC is the forward test or the reversed one; each half has its own type.
+    rowsWhere("vc BETWEEN SYMMETRIC ch AND 'a'::text"),
+    rowsWhere("vc NOT BETWEEN SYMMETRIC ch AND 'a'::text"),
+    rowsWhere("id NOT BETWEEN SYMMETRIC NULL::int AND 5"),
+    query("SELECT id FROM {t} JOIN (SELECT k AS ch FROM {u}) s USING (ch) WHERE ch = 'a'"),
+    query("SELECT id FROM {t} JOIN (SELECT k AS ch FROM {u}) s USING (ch) WHERE ch LIKE 'a  '"),
+    {
+      label: "live query of a char(n) USING column",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, ch AS v FROM {t} JOIN (SELECT k AS ch FROM {u}) s USING (ch)") },
+      truth: "SELECT id::text AS id, format('%s', ch) AS v FROM {t} JOIN (SELECT k AS ch FROM {u}) s USING (ch)",
+      withValue: true,
+    },
+    {
+      // varchar USING char(n) is varchar: the char(n) side's value loses its padding.
+      label: "live query of a varchar USING column filled from char(n)",
+      path: "/v1/query",
+      params: { sql: q("SELECT r.k AS id, x AS v FROM (SELECT vc AS x FROM {t} WHERE id = 3) l RIGHT JOIN (SELECT k, k AS x FROM {u}) r USING (x)") },
+      truth: "SELECT format('%s', r.k) AS id, x::text AS v FROM (SELECT vc AS x FROM {t} WHERE id = 3) l RIGHT JOIN (SELECT k, k AS x FROM {u}) r USING (x)",
+      withValue: true,
+    },
+    // A char(n) column of a LATERAL subquery is compared without its padding.
+    query("SELECT t.id FROM {t} CROSS JOIN LATERAL (SELECT u.k FROM {u} WHERE u.k = t.ch) s WHERE s.k = 'a'"),
+    query("SELECT t.id FROM {t} CROSS JOIN LATERAL (SELECT u.k FROM {u} WHERE u.k = t.ch) s WHERE s.k LIKE 'a  '"),
+    // unnest(char(n)[]) gives padded char(n) values.
+    query("SELECT t.id FROM {t} CROSS JOIN LATERAL unnest(t.chs) AS u(c) WHERE u.c LIKE 'a  '"),
+    query("SELECT t.id FROM {t} CROSS JOIN LATERAL unnest(t.chs) AS u(c) WHERE u.c = 'a'"),
+    {
+      label: "live query of unnest(chs)",
+      path: "/v1/query",
+      params: { sql: q("SELECT t.id, u.c AS v FROM {t} CROSS JOIN LATERAL unnest(t.chs) AS u(c) WHERE u.c <> 'zz'") },
+      truth: "SELECT t.id::text AS id, format('%s', u.c) AS v FROM {t} CROSS JOIN LATERAL unnest(t.chs) AS u(c) WHERE u.c <> 'zz'",
+      withValue: true,
+    },
     // A row constructor keeps the padding of its char(n) fields; comparing rows ignores it.
     // (/v1/query sends a row as a list of its fields, on main too, so the truth joins them.)
     {

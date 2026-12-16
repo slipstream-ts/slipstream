@@ -71,6 +71,7 @@ import {
   EMPTY_SCALAR_SUBLINK,
   EMPTY_SET_SUBLINK,
   evalOutputExpr,
+  arrayStringKind,
   stringKindOf,
   type StringKind,
   evalSqlExpr,
@@ -2618,10 +2619,13 @@ function compileRangeFunction(
     outerSlotMap: domainSlotMap,
   };
 
+  // unnest(char(n)[]) gives char(n) values: read with their padding into a bpchar slot (#309).
+  const bpcharElements =
+    fnName === "unnest" && fc.args?.length === 1 && arrayStringKind(fc.args[0], domainCtx) === "bpchar";
   const stream: ScopedStream = env.domain.stream.pipe(
     flatMapLinearStream(([corrKey, corrTuple]) => {
       const args = (fc.args ?? []).map((a) =>
-        evalSqlExpr(a, corrTuple, domainCtx)
+        bpcharElements ? evalOutputExpr(a, corrTuple, domainCtx) : evalSqlExpr(a, corrTuple, domainCtx)
       );
       const generatedValues = evaluateSetReturningFunction(
         fnName,
@@ -2644,7 +2648,12 @@ function compileRangeFunction(
   );
 
   const slots: ColumnSlot[] = [
-    { tableAlias: aliasName || fnName, name: outColName, index: 0 },
+    {
+      tableAlias: aliasName || fnName,
+      name: outColName,
+      index: 0,
+      ...(bpcharElements ? { typeName: "bpchar" } : {}),
+    },
   ];
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2847,6 +2856,8 @@ function compileLateralJoin(
       tableAlias: rs.tableAlias,
       name: rs.name,
       index: leftWidth + i,
+      // The type, so a char(n) value from the lateral side is read without its padding (#309).
+      ...(rs.typeName !== undefined ? { typeName: rs.typeName } : {}),
     });
   }
   const mergedLayout = new RowLayout(mergedSlots, {
@@ -3009,6 +3020,10 @@ function combineStreamsWithJoin(
     name: string;
     leftIdx: number;
     rightIdx: number;
+    /** The merged column is char(n): the left one is and the right is a string type (#309). */
+    bpchar?: boolean;
+    /** The right column is char(n) but the merged one is not: its value loses the padding. */
+    trimRight?: boolean;
   }> = [];
 
   if (usingCols && usingCols.length > 0) {
@@ -3025,10 +3040,19 @@ function combineStreamsWithJoin(
           `column "${colName}" specified in USING clause does not exist in right table`
         );
       }
+      // The merged column takes the first input's type among string types (char(n) USING
+      // varchar is char(n); varchar USING char(n) is varchar).
+      const lt = lRes.typeName?.toLowerCase();
+      const rt = rRes.typeName?.toLowerCase();
+      const STRINGISH = new Set(["bpchar", "varchar", "character varying", "text", "name"]);
+      const bpchar = lt === "bpchar" && rt !== undefined && STRINGISH.has(rt);
+      const trimRight = rt === "bpchar" && lt !== undefined && lt !== "bpchar" && STRINGISH.has(lt);
       usingResolved.push({
         name: colName,
         leftIdx: lRes.index,
         rightIdx: rRes.index,
+        ...(bpchar ? { bpchar } : {}),
+        ...(trimRight ? { trimRight } : {}),
       });
     }
   }
@@ -3046,6 +3070,7 @@ function combineStreamsWithJoin(
       tableAlias: "",
       name: usingResolved[u]!.name,
       index: u,
+      ...(usingResolved[u]!.bpchar ? { typeName: "bpchar" } : {}),
     });
     mergedUsingMap.set(usingResolved[u]!.name, u);
   }
@@ -3106,7 +3131,7 @@ function combineStreamsWithJoin(
       const spec = usingResolved[u]!;
       const lv = lTup ? lTup[spec.leftIdx] : null;
       const rv = rTup ? rTup[spec.rightIdx] : null;
-      out[u] = lv !== null && lv !== undefined ? lv : (rv ?? null);
+      out[u] = lv !== null && lv !== undefined ? lv : spec.trimRight ? trimBpcharValue(rv ?? null) : (rv ?? null);
     }
     for (let i = 0; i < leftNonInternalSlots.length; i++) {
       const origIdx = leftNonInternalSlots[i]!.index;

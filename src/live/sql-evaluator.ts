@@ -1947,26 +1947,20 @@ function evalAExpr(
     const loPair = bpcharOperands(expr.lexpr, items[0], rawVal, evalSqlExpr(items[0], tuple, ctx), ctx);
     const hiPair = bpcharOperands(expr.lexpr, items[1], rawVal, evalSqlExpr(items[1], tuple, ctx), ctx);
     // Each half keeps its own value: only a half compared as bpchar trims it.
-    let [valLo, lo] = loPair;
-    let [valHi, hi] = hiPair;
+    const [valLo, lo] = loPair;
+    const [valHi, hi] = hiPair;
     const isSym =
       kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
-    if (
-      isSym &&
-      lo !== null &&
-      lo !== undefined &&
-      hi !== null &&
-      hi !== undefined &&
-      sqlCompareNonNull(lo, hi) > 0
-    ) {
-      [valLo, lo, valHi, hi] = [valHi, hi, valLo, lo];
+    const and3 = (a: boolean | null, b: boolean | null): boolean | null =>
+      a === false || b === false ? false : a === null || b === null ? null : true;
+    const forward = and3(sqlCompareTriBool(">=", valLo, lo), sqlCompareTriBool("<=", valHi, hi));
+    // SYMMETRIC is the forward test OR the reversed one. The halves may compare in different
+    // types (char(n) on one side, text on the other), so sorting the bounds cannot replace it.
+    let between = forward;
+    if (isSym && forward !== true) {
+      const reversed = and3(sqlCompareTriBool(">=", valHi, hi), sqlCompareTriBool("<=", valLo, lo));
+      between = reversed === true ? true : forward === null || reversed === null ? null : false;
     }
-    const ge = sqlCompareTriBool(">=", valLo, lo);
-    const le = sqlCompareTriBool("<=", valHi, hi);
-    let between: boolean | null;
-    if (ge === false || le === false) between = false;
-    else if (ge === null || le === null) between = null;
-    else between = true;
 
     const negated =
       kind === "AEXPR_NOT_BETWEEN" || kind === "AEXPR_NOT_BETWEEN_SYM";
@@ -2061,7 +2055,7 @@ function evalAExpr(
 }
 
 /** The string type of an array operand's elements, as `stringKindOf` gives it for scalars. */
-function arrayStringKind(node: Node | undefined, ctx: EvalContext): StringKind {
+export function arrayStringKind(node: Node | undefined, ctx: EvalContext): StringKind {
   if (!node) return "other";
   if ("A_Const" in node && node.A_Const) return node.A_Const.sval !== undefined ? "unknown" : "other";
   if ("ParamRef" in node && node.ParamRef) return "unknown";

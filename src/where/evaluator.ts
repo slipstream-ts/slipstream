@@ -980,6 +980,14 @@ function paddedText(
       }
       return null;
     }
+    if (node.fnName === "GREATEST" || node.fnName === "LEAST") {
+      // The padded text of the argument they pick (the first of equal ones), compared without it.
+      const args = node.args.map((a) =>
+        trimBpcharValue(evalExpr(a, row, params, colMap, subqueryValues, precompiled))
+      );
+      const i = extremeArgIndex(node, args, colMap, node.fnName === "GREATEST");
+      return i < 0 ? null : paddedText(node.args[i]!, row, params, colMap, subqueryValues, precompiled);
+    }
     if (node.fnName === "NULLIF" && node.args[0]) {
       const v = evalExpr(node, row, params, colMap, subqueryValues, precompiled);
       if (v === null || v === undefined) return v;
@@ -1002,6 +1010,32 @@ function paddedArray(
   if (raw === null || raw === undefined) return undefined;
   const v = coerceTypedValue(raw, meta.typeName, meta.dimensions);
   return Array.isArray(v) ? v : undefined;
+}
+
+/** The index of the argument GREATEST (or LEAST) returns: the first of the largest, -1 if all NULL. */
+function extremeArgIndex(
+  ast: WhereAst & { kind: "call" },
+  args: readonly unknown[],
+  colMap: Map<string, RelationColumn> | undefined,
+  greatest: boolean
+): number {
+  const info = nodeInfo(ast, colMap);
+  const sqlArrays = isArrayNode(ast, colMap);
+  let best: unknown = null;
+  let bestIdx = -1;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === null || a === undefined) continue;
+    const c =
+      best === null
+        ? 0
+        : sqlCompareIn(info.domain, a, best, sqlArrays, info.enumType ?? info.arrayElemEnum, info.arrayElem);
+    if (best === null || (greatest ? c > 0 : c < 0)) {
+      best = a;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
 }
 
 /** A value cast to char(n) (bpchar when `length` is undefined), held without its padding. */
@@ -1656,47 +1690,17 @@ function evalExpr(
       }
       switch (ast.fnName) {
         case "GREATEST": {
-          const gInfo = nodeInfo(ast, colMap);
-          const gDomain = gInfo.domain;
-          const sqlArrays = isArrayNode(ast, colMap);
-          let best: unknown = null;
-          let bestIdx = -1;
-          for (let i = 0; i < args.length; i++) {
-            const a = args[i];
-            if (a === null || a === undefined) continue;
-            if (
-              best === null ||
-              sqlCompareIn(gDomain, a, best, sqlArrays, gInfo.enumType ?? gInfo.arrayElemEnum, gInfo.arrayElem) > 0
-            ) {
-              best = a;
-              bestIdx = i;
-            }
-          }
+          const bestIdx = extremeArgIndex(ast, args, colMap, true);
           // The arguments are converted to the common type, so the result is in that type.
           return bestIdx < 0
             ? null
-            : coerceResult(best, nodeInfo(ast.args[bestIdx]!, colMap).type, gDomain);
+            : coerceResult(args[bestIdx], nodeInfo(ast.args[bestIdx]!, colMap).type, nodeInfo(ast, colMap).domain);
         }
         case "LEAST": {
-          const lInfo = nodeInfo(ast, colMap);
-          const lDomain = lInfo.domain;
-          const sqlArrays = isArrayNode(ast, colMap);
-          let best: unknown = null;
-          let bestIdx = -1;
-          for (let i = 0; i < args.length; i++) {
-            const a = args[i];
-            if (a === null || a === undefined) continue;
-            if (
-              best === null ||
-              sqlCompareIn(lDomain, a, best, sqlArrays, lInfo.enumType ?? lInfo.arrayElemEnum, lInfo.arrayElem) < 0
-            ) {
-              best = a;
-              bestIdx = i;
-            }
-          }
+          const bestIdx = extremeArgIndex(ast, args, colMap, false);
           return bestIdx < 0
             ? null
-            : coerceResult(best, nodeInfo(ast.args[bestIdx]!, colMap).type, lDomain);
+            : coerceResult(args[bestIdx], nodeInfo(ast.args[bestIdx]!, colMap).type, nodeInfo(ast, colMap).domain);
         }
         case "LIKE":
         case "ILIKE": {
