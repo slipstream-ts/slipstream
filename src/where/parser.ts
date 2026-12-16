@@ -150,6 +150,8 @@ export type WhereAst =
       expr: WhereAst;
       targetType: string;
       isArray: boolean;
+      /** n of `::char(n)` (and 1 for `::char`); undefined for other types and `::bpchar`. */
+      charLength?: number;
     }
   | {
       kind: "call";
@@ -714,12 +716,22 @@ class Parser {
       }
       this.consume();
       const targetType = typeTok.value.toLowerCase();
+      const isChar = targetType === "char" || targetType === "character";
+      let charLength: number | undefined = isChar ? 1 : undefined;
       if (this.peek().type === "LPAREN") {
         this.consume();
+        const modifiers: Token[] = [];
         while (this.peek().type !== "RPAREN" && this.peek().type !== "EOF") {
-          this.consume();
+          modifiers.push(this.consume());
         }
         this.expect("RPAREN");
+        if (isChar || targetType === "bpchar") {
+          const n = modifiers.length === 1 ? Number(modifiers[0]!.value) : NaN;
+          charLength = Number.isInteger(n) && n > 0 ? n : undefined;
+          if (charLength === undefined) {
+            throw new SqlSyntaxError(`invalid length for type ${targetType}`, typeTok.position);
+          }
+        }
       }
       let isArray = false;
       while (this.peek().type === "LBRACKET") {
@@ -727,7 +739,9 @@ class Parser {
         this.expect("RBRACKET");
         isArray = true;
       }
-      expr = { kind: "cast", expr, targetType, isArray };
+      expr = charLength === undefined
+        ? { kind: "cast", expr, targetType, isArray }
+        : { kind: "cast", expr, targetType, isArray, charLength };
     }
     return expr;
   }
@@ -833,12 +847,10 @@ class Parser {
 
       if (tok.type === "IDENT" && this.peek().type === "STRING") {
         const strTok = this.consume();
-        return {
-          kind: "cast",
-          expr: { kind: "literal", value: strTok.value },
-          targetType: tok.value.toLowerCase(),
-          isArray: false,
-        };
+        const targetType = tok.value.toLowerCase();
+        return targetType === "char" || targetType === "character"
+          ? { kind: "cast", expr: { kind: "literal", value: strTok.value }, targetType, isArray: false, charLength: 1 }
+          : { kind: "cast", expr: { kind: "literal", value: strTok.value }, targetType, isArray: false };
       }
 
       if (tok.type === "IDENT" && this.peek().type === "LPAREN") {

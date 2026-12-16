@@ -5,6 +5,7 @@
 
 import type {
   A_Expr,
+  ColumnRef,
   FuncCall,
   Node,
   SortBy,
@@ -887,6 +888,15 @@ export function castSqlValue(val: unknown, typeNameNode?: TypeName): unknown {
     return arr.map((item) => castScalarType(item, baseType));
   }
 
+  if (baseType === "bpchar") {
+    // char(n) cuts a longer value to n characters; the value is held without its padding.
+    const text = castScalarType(val, baseType);
+    if (typeof text !== "string") return text;
+    const n = bpcharTypmod(typeNameNode);
+    const cut = n !== undefined && codePointLength(text) > n ? Array.from(text).slice(0, n).join("") : text;
+    return trimBpcharText(cut);
+  }
+
   return castScalarType(val, baseType);
 }
 
@@ -1173,7 +1183,8 @@ export function evalSqlExpr(
       const cw = wNode.CaseWhen;
       if (hasSwitchArg) {
         const candidate = evalSqlExpr(cw.expr, tuple, ctx);
-        if (sqlCompareTriBool("=", switchVal, candidate) === true) {
+        const [sv, cv] = bpcharOperands(node.CaseExpr.arg, cw.expr, switchVal, candidate, ctx);
+        if (sqlCompareTriBool("=", sv, cv) === true) {
           return evalSqlExpr(cw.result, tuple, ctx);
         }
       } else {
@@ -1190,16 +1201,20 @@ export function evalSqlExpr(
   if ("CoalesceExpr" in node && node.CoalesceExpr) {
     for (const arg of node.CoalesceExpr.args ?? []) {
       const v = evalSqlExpr(arg, tuple, ctx);
-      if (v !== null && v !== undefined) return v;
+      if (v !== null && v !== undefined) {
+        return stringKindOf(node, ctx) === "bpchar" ? trimBpcharValue(v) : v;
+      }
     }
     return null;
   }
 
   if ("MinMaxExpr" in node && node.MinMaxExpr) {
     const isLeast = node.MinMaxExpr.op === "IS_LEAST";
+    const asBpchar = stringKindOf(node, ctx) === "bpchar";
     let best: unknown = null;
     for (const arg of node.MinMaxExpr.args ?? []) {
-      const v = evalSqlExpr(arg, tuple, ctx);
+      const raw = evalSqlExpr(arg, tuple, ctx);
+      const v = asBpchar ? trimBpcharValue(raw) : raw;
       if (v === null || v === undefined) continue;
       if (best === null) {
         best = v;
@@ -1266,7 +1281,8 @@ export function evalSqlExpr(
     const args = (node.NullIf as { args?: Node[] }).args ?? [];
     const a = evalSqlExpr(args[0], tuple, ctx);
     const b = evalSqlExpr(args[1], tuple, ctx);
-    return sqlCompareTriBool("=", a, b) === true ? null : a;
+    const [ac, bc] = bpcharOperands(args[0], args[1], a, b, ctx);
+    return sqlCompareTriBool("=", ac, bc) === true ? null : a;
   }
 
   if ("SubLink" in node && node.SubLink) {
@@ -1278,7 +1294,199 @@ export function evalSqlExpr(
   return null;
 }
 
+// ----------------------------------------------------------------------------
+// char(n) / bpchar (#309)
+//
+// Postgres pads a char(n) value with spaces, and ignores trailing spaces whenever it compares,
+// hashes or converts such a value to text: 'a  '::char(3) = 'a', length is 1, ::text is 'a',
+// || and upper() see 'a'. Only LIKE / regular expressions, octet_length() and functions that
+// print any value (concat, format) see the padding. So a bpchar column is read without its
+// trailing spaces, an untyped constant, a parameter or a varchar value compared with a bpchar
+// value loses them too (Postgres converts it to bpchar), and the few padding-aware places read
+// the stored text. A plain bpchar column in the output keeps the stored text.
+// ----------------------------------------------------------------------------
+
+/** Removes trailing spaces (only U+0020, as bpchar does). */
+export function trimBpcharText(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 32) end--;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function trimBpcharValue(v: unknown): unknown {
+  if (typeof v === "string") return trimBpcharText(v);
+  if (Array.isArray(v)) return v.map(trimBpcharValue);
+  return v;
+}
+
+export function isBpcharTypeName(typeName: string | undefined): boolean {
+  return typeName !== undefined && typeName.toLowerCase() === "bpchar";
+}
+
+/**
+ * How Postgres types a string-like expression for operator resolution: `bpchar`, a value of
+ * type `varchar` (converted to bpchar next to one), `unknown` (an untyped literal or
+ * parameter, which takes the other side's type), or anything else.
+ */
+type StringKind = "bpchar" | "varchar" | "unknown" | "other";
+
+const stringKindCache = new WeakMap<object, { layout: RowLayout; kind: StringKind }>();
+
+function columnRefResolution(ref: ColumnRef, layout: RowLayout): ColumnResolution | null {
+  const fields = ref.fields ?? [];
+  const last = fields[fields.length - 1];
+  if (!last || "A_Star" in last) return null;
+  const colName = extractPgString(last);
+  if (colName === null) return null;
+  const qualifier =
+    fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+  return layout.resolve(qualifier, colName);
+}
+
+function typeNameLast(tn: TypeName | undefined): string | undefined {
+  if (!tn?.names || (tn.arrayBounds && tn.arrayBounds.length > 0)) return undefined;
+  return extractQualifiedNameLast(tn.names)?.toLowerCase();
+}
+
+function stringKindOf(node: Node | undefined, ctx: EvalContext): StringKind {
+  if (!node) return "other";
+  const cached = stringKindCache.get(node);
+  if (cached && cached.layout === ctx.layout) return cached.kind;
+  const kind = computeStringKind(node, ctx);
+  stringKindCache.set(node, { layout: ctx.layout, kind });
+  return kind;
+}
+
+function computeStringKind(node: Node, ctx: EvalContext): StringKind {
+  if (ctx.precomputedNodeValues?.has(node) || ctx.sublinkSlotMap?.has(node)) return "other";
+  if ("A_Const" in node && node.A_Const) {
+    return node.A_Const.isnull || node.A_Const.sval !== undefined ? "unknown" : "other";
+  }
+  if ("ParamRef" in node && node.ParamRef) return "unknown";
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const res = columnRefResolution(node.ColumnRef, ctx.layout);
+    if (!res || (res.kind !== "local" && res.kind !== "outer")) return "other";
+    const t = res.typeName?.toLowerCase();
+    return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
+  }
+  if ("TypeCast" in node && node.TypeCast) {
+    const t = typeNameLast(node.TypeCast.typeName);
+    return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
+  }
+  const branches: Array<Node | undefined> | undefined =
+    "CoalesceExpr" in node && node.CoalesceExpr
+      ? node.CoalesceExpr.args
+      : "MinMaxExpr" in node && node.MinMaxExpr
+        ? node.MinMaxExpr.args
+        : "CaseExpr" in node && node.CaseExpr
+          ? [
+              ...(node.CaseExpr.args ?? []).map((w) =>
+                "CaseWhen" in w && w.CaseWhen ? w.CaseWhen.result : undefined
+              ),
+              node.CaseExpr.defresult,
+            ]
+          : undefined;
+  if (branches) {
+    // The common type of the branches is bpchar when every typed branch is bpchar.
+    let sawBpchar = false;
+    for (const b of branches) {
+      if (!b) continue;
+      const k = stringKindOf(b, ctx);
+      if (k === "bpchar") sawBpchar = true;
+      else if (k !== "unknown") return "other";
+    }
+    return sawBpchar ? "bpchar" : "other";
+  }
+  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
+    return stringKindOf(node.A_Expr.lexpr, ctx) === "bpchar" ? "bpchar" : "other";
+  }
+  return "other";
+}
+
+/**
+ * Whether Postgres compares the two operands as bpchar: one is bpchar and the other is
+ * bpchar, varchar or untyped. Next to text (the preferred string type) bpchar is converted to
+ * text instead, and only the bpchar side loses its trailing spaces.
+ */
+function comparesAsBpchar(a: Node | undefined, b: Node | undefined, ctx: EvalContext): boolean {
+  const ka = stringKindOf(a, ctx);
+  const kb = stringKindOf(b, ctx);
+  if (ka === "bpchar") return kb !== "other";
+  if (kb === "bpchar") return ka !== "other";
+  return false;
+}
+
+/** The operands' values, without trailing spaces when Postgres compares them as bpchar. */
+function bpcharOperands(
+  a: Node | undefined,
+  b: Node | undefined,
+  av: unknown,
+  bv: unknown,
+  ctx: EvalContext
+): [unknown, unknown] {
+  if (!comparesAsBpchar(a, b, ctx)) return [av, bv];
+  return [trimBpcharValue(av), trimBpcharValue(bv)];
+}
+
+/** Operators that see a bpchar value's padding: LIKE and regular expressions. */
+const PATTERN_OPS = new Set(["~~", "!~~", "~~*", "!~~*", "~", "!~", "~*", "!~*"]);
+
+/** Functions that print a bpchar argument with its padding (they take `any`). */
+const PADDED_ARG_FNS = new Set(["concat", "concat_ws", "format", "octet_length"]);
+
+/**
+ * The text of a bpchar expression with its padding, for the operators and functions that see
+ * it: the stored text of a column, a value cast to char(n) padded to n. Other expressions
+ * give their value.
+ */
+function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalContext): unknown {
+  if (node && "ColumnRef" in node && node.ColumnRef && stringKindOf(node, ctx) === "bpchar") {
+    const res = columnRefResolution(node.ColumnRef, ctx.layout);
+    if (res && (res.kind === "local" || res.kind === "outer")) {
+      return readResolvedColumn(res, tuple, ctx, true);
+    }
+  }
+  if (node && "TypeCast" in node && node.TypeCast && stringKindOf(node, ctx) === "bpchar") {
+    const v = evalSqlExpr(node, tuple, ctx);
+    const n = bpcharTypmod(node.TypeCast.typeName);
+    return typeof v === "string" && n !== undefined ? v.padEnd(n, " ") : v;
+  }
+  return evalSqlExpr(node, tuple, ctx);
+}
+
+/** The length of char(n), or undefined for bpchar without a length. */
+function bpcharTypmod(tn: TypeName | undefined): number | undefined {
+  const mod = tn?.typmods?.[0];
+  if (!mod || !("A_Const" in mod) || !mod.A_Const) return undefined;
+  const v = decodeAConst(mod.A_Const);
+  return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
+}
+
+/**
+ * The value of an output column: a plain bpchar column is sent as Postgres prints it, with
+ * its padding (the engine reads it without, see above).
+ */
+export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: EvalContext): unknown {
+  if (node && "ColumnRef" in node && node.ColumnRef && stringKindOf(node, ctx) === "bpchar") {
+    return evalPaddedText(node, tuple, ctx);
+  }
+  return evalSqlExpr(node, tuple, ctx);
+}
+
 function readResolvedColumn(
+  res: ColumnResolution,
+  tuple: TupleValues,
+  ctx: EvalContext,
+  keepPadding = false
+): unknown {
+  const v = readResolvedColumnValue(res, tuple, ctx);
+  if (!keepPadding && typeof v === "string" && isBpcharTypeName(res.kind === "local" || res.kind === "outer" ? res.typeName : undefined)) {
+    return trimBpcharText(v);
+  }
+  return v;
+}
+
+function readResolvedColumnValue(
   res: ColumnResolution,
   tuple: TupleValues,
   ctx: EvalContext
@@ -1411,8 +1619,13 @@ function evalAExpr(
   const opName = extractQualifiedNameLast(expr.name);
 
   if (kind === "AEXPR_DISTINCT" || kind === "AEXPR_NOT_DISTINCT") {
-    const l = evalSqlExpr(expr.lexpr, tuple, ctx);
-    const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+    const [l, r] = bpcharOperands(
+      expr.lexpr,
+      expr.rexpr,
+      evalSqlExpr(expr.lexpr, tuple, ctx),
+      evalSqlExpr(expr.rexpr, tuple, ctx),
+      ctx
+    );
     const same = sqlIsNotDistinctFrom(l, r);
     return kind === "AEXPR_NOT_DISTINCT" ? same : !same;
   }
@@ -1420,7 +1633,8 @@ function evalAExpr(
   if (kind === "AEXPR_NULLIF") {
     const l = evalSqlExpr(expr.lexpr, tuple, ctx);
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
-    return sqlCompareTriBool("=", l, r) === true ? null : l;
+    const [lc, rc] = bpcharOperands(expr.lexpr, expr.rexpr, l, r, ctx);
+    return sqlCompareTriBool("=", lc, rc) === true ? null : l;
   }
 
   if (kind === "AEXPR_IN") {
@@ -1432,8 +1646,8 @@ function evalAExpr(
 
     let sawNull = false;
     for (const item of items) {
-      const rhs = evalSqlExpr(item, tuple, ctx);
-      const eq = sqlCompareTriBool("=", lhs, rhs);
+      const [l, rhs] = bpcharOperands(expr.lexpr, item, lhs, evalSqlExpr(item, tuple, ctx), ctx);
+      const eq = sqlCompareTriBool("=", l, rhs);
       if (eq === true) return !isNotIn;
       if (eq === null) sawNull = true;
     }
@@ -1447,11 +1661,16 @@ function evalAExpr(
     kind === "AEXPR_BETWEEN_SYM" ||
     kind === "AEXPR_NOT_BETWEEN_SYM"
   ) {
-    const val = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const rawVal = evalSqlExpr(expr.lexpr, tuple, ctx);
     const items =
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
-    let lo = evalSqlExpr(items[0], tuple, ctx);
-    let hi = evalSqlExpr(items[1], tuple, ctx);
+    const loPair = bpcharOperands(expr.lexpr, items[0], rawVal, evalSqlExpr(items[0], tuple, ctx), ctx);
+    const hiPair = bpcharOperands(expr.lexpr, items[1], rawVal, evalSqlExpr(items[1], tuple, ctx), ctx);
+    // A value is compared as bpchar with a bound when either pair is: trimming the value is
+    // right for both, since the value is the bpchar side or an operand converted to it.
+    const val = comparesAsBpchar(expr.lexpr, items[0], ctx) ? loPair[0] : hiPair[0];
+    let lo = loPair[1];
+    let hi = hiPair[1];
     const isSym =
       kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
     if (
@@ -1477,7 +1696,7 @@ function evalAExpr(
   }
 
   if (kind === "AEXPR_LIKE" || kind === "AEXPR_ILIKE") {
-    const l = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const l = evalPaddedText(expr.lexpr, tuple, ctx);
     const r = evalSqlExpr(expr.rexpr, tuple, ctx);
     if (l === null || l === undefined || r === null || r === undefined) {
       return null;
@@ -1490,14 +1709,24 @@ function evalAExpr(
 
   if (kind === "AEXPR_OP_ANY" || kind === "AEXPR_OP_ALL") {
     const isAll = kind === "AEXPR_OP_ALL";
-    const lhs = evalSqlExpr(expr.lexpr, tuple, ctx);
+    const lhs = PATTERN_OPS.has(opName)
+      ? evalPaddedText(expr.lexpr, tuple, ctx)
+      : evalSqlExpr(expr.lexpr, tuple, ctx);
     const rhsArr = evalSqlExpr(expr.rexpr, tuple, ctx);
     if (rhsArr === null || rhsArr === undefined) return null;
-    const arr = Array.isArray(rhsArr)
+    const parsed = Array.isArray(rhsArr)
       ? rhsArr
       : typeof rhsArr === "string"
         ? pgArrayParser(rhsArr)
         : [rhsArr];
+    // `ch = ANY('{a,ab}')`: an untyped array literal (or parameter) next to a bpchar value
+    // is a bpchar[]; ARRAY['a', 'ab'] is a text[].
+    const arr =
+      !PATTERN_OPS.has(opName) &&
+      stringKindOf(expr.lexpr, ctx) === "bpchar" &&
+      arrayTakesBpchar(expr.rexpr, ctx)
+        ? parsed.map(trimBpcharValue)
+        : parsed;
     if (arr.length === 0) return isAll;
     let sawNull = false;
     const cmpOp = normalizeComparisonOp(opName);
@@ -1535,9 +1764,35 @@ function evalAExpr(
     }
   }
 
-  const l = evalSqlExpr(expr.lexpr, tuple, ctx);
+  const l = PATTERN_OPS.has(opName)
+    ? evalPaddedText(expr.lexpr, tuple, ctx)
+    : evalSqlExpr(expr.lexpr, tuple, ctx);
   const r = evalSqlExpr(expr.rexpr, tuple, ctx);
+  if (normalizeComparisonOp(opName)) {
+    const [lc, rc] = bpcharOperands(expr.lexpr, expr.rexpr, l, r, ctx);
+    return evalBinaryOperator(opName, lc, rc);
+  }
   return evalBinaryOperator(opName, l, r);
+}
+
+/** An array operand whose elements Postgres converts to bpchar next to a bpchar value. */
+function arrayTakesBpchar(node: Node | undefined, ctx: EvalContext): boolean {
+  if (!node) return false;
+  if ("A_Const" in node && node.A_Const) return node.A_Const.sval !== undefined;
+  if ("ParamRef" in node && node.ParamRef) return true;
+  if ("TypeCast" in node && node.TypeCast) {
+    const tn = node.TypeCast.typeName;
+    if (!tn?.arrayBounds?.length) return false;
+    const t = extractQualifiedNameLast(tn.names)?.toLowerCase();
+    return t === "bpchar" || t === "varchar";
+  }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const res = columnRefResolution(node.ColumnRef, ctx.layout);
+    if (!res || (res.kind !== "local" && res.kind !== "outer")) return false;
+    const t = res.typeName?.toLowerCase();
+    return t === "_bpchar" || t === "bpchar[]" || t === "_varchar" || t === "varchar[]";
+  }
+  return false;
 }
 
 function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {
@@ -1789,10 +2044,13 @@ function evalScalarFuncCall(
   if (fnName === "nullif") {
     const a = evalSqlExpr(rawArgs[0], tuple, ctx);
     const b = evalSqlExpr(rawArgs[1], tuple, ctx);
-    return sqlCompareTriBool("=", a, b) === true ? null : a;
+    const [ac, bc] = bpcharOperands(rawArgs[0], rawArgs[1], a, b, ctx);
+    return sqlCompareTriBool("=", ac, bc) === true ? null : a;
   }
 
-  const args = rawArgs.map((a) => evalSqlExpr(a, tuple, ctx));
+  const args = PADDED_ARG_FNS.has(fnName)
+    ? rawArgs.map((a) => evalPaddedText(a, tuple, ctx))
+    : rawArgs.map((a) => evalSqlExpr(a, tuple, ctx));
 
   // Non-strict functions (handle NULL args themselves)
   switch (fnName) {

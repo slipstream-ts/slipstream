@@ -96,6 +96,46 @@ export interface NodeInfo {
   readonly arrayElem?: SqlType;
   /** The enum type of those array operands' elements, when `arrayElem` is `enum`. */
   readonly arrayElemEnum?: PgEnumType;
+  /**
+   * The value is of type bpchar (char(n)), whose trailing spaces Postgres ignores when it
+   * compares the value or converts it to text (#309). The evaluator holds it without them.
+   */
+  readonly bpchar?: true;
+  /** The value is of type varchar, which Postgres converts to bpchar next to a bpchar value. */
+  readonly varchar?: true;
+  /**
+   * Comparison-like nodes: the operands are compared as bpchar, so both lose their trailing
+   * spaces (one is bpchar, the other bpchar, varchar or untyped). BETWEEN: the `>= low` half.
+   */
+  readonly bpcharCompare?: true;
+  /** BETWEEN only: the `<= high` half compares as bpchar. */
+  readonly bpcharCompareHigh?: true;
+  /** IN only: per list item, whether it is compared with the tested value as bpchar. */
+  readonly itemBpchar?: readonly boolean[];
+}
+
+/** Types a char(n) value can be cast to or declared with. */
+const BPCHAR_NAMES = new Set(["bpchar", "char", "character"]);
+const VARCHAR_NAMES = new Set(["varchar", "character varying"]);
+
+/** Whether Postgres compares values of infos `a` and `b` as bpchar. */
+export function comparesAsBpchar(a: NodeInfo, b: NodeInfo): boolean {
+  const takesBpchar = (i: NodeInfo) => i.bpchar === true || i.varchar === true || i.type === "unknown";
+  return (a.bpchar === true && takesBpchar(b)) || (b.bpchar === true && takesBpchar(a));
+}
+
+/** Removes trailing spaces (only U+0020, as bpchar does). */
+export function trimBpcharText(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 32) end--;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+/** `trimBpcharText` for a value that may be a string or an array of them. */
+export function trimBpcharValue(v: unknown): unknown {
+  if (typeof v === "string") return trimBpcharText(v);
+  if (Array.isArray(v)) return v.map(trimBpcharValue);
+  return v;
 }
 
 export type ColumnMap = Map<string, RelationColumn>;
@@ -175,7 +215,10 @@ function columnValueInfo(meta: RelationColumn): NodeInfo {
   const enumType = enumTypeOfColumn(meta);
   if (enumType) return { type: "enum", enumType };
   const type = sqlTypeOfPgType(meta.typeName);
-  return type === "text" ? { type, collation: meta.collation } : { type };
+  if (type !== "text") return { type };
+  if (meta.typeName === "bpchar") return { type, collation: meta.collation, bpchar: true };
+  if (meta.typeName === "varchar") return { type, collation: meta.collation, varchar: true };
+  return { type, collation: meta.collation };
 }
 
 /**
@@ -492,6 +535,11 @@ function comparisonInfo(type: SqlType, ...operands: NodeInfo[]): NodeInfo {
   return { type: "bool", domain, collation, ...(enumType ? { enumType } : {}) };
 }
 
+/** `info` with `bpcharCompare` set when its operands `a` and `b` compare as bpchar. */
+function withBpcharCompare(info: NodeInfo, a: NodeInfo, b: NodeInfo): NodeInfo {
+  return comparesAsBpchar(a, b) ? { ...info, bpcharCompare: true } : info;
+}
+
 const BOOL: NodeInfo = { type: "bool" };
 const OTHER: NodeInfo = { type: "other" };
 const UNKNOWN: NodeInfo = { type: "unknown" };
@@ -522,7 +570,10 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       if (node.isArray) return OTHER;
       const inner = nodeInfo(node.expr, colMap);
       const target = castTargetInfo(node.targetType, colMap);
-      return target.type === "text" ? { type: "text", collation: inner.collation } : target;
+      if (target.type !== "text") return target;
+      if (BPCHAR_NAMES.has(node.targetType)) return { type: "text", collation: inner.collation, bpchar: true };
+      if (VARCHAR_NAMES.has(node.targetType)) return { type: "text", collation: inner.collation, varchar: true };
+      return { type: "text", collation: inner.collation };
     }
     case "unary": {
       if (node.op === "NOT") return BOOL;
@@ -546,7 +597,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
         case "<=":
         case ">":
         case ">=":
-          return comparisonInfo(commonType(l.type, r.type), l, r);
+          return withBpcharCompare(comparisonInfo(commonType(l.type, r.type), l, r), l, r);
         case "||": {
           if (isArrayNode(node.left, colMap) || isArrayNode(node.right, colMap)) return OTHER;
           return { type: "text", collation: l.collation ?? r.collation };
@@ -560,7 +611,7 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
     case "is_distinct": {
       const l = nodeInfo(node.left, colMap);
       const r = nodeInfo(node.right, colMap);
-      return comparisonInfo(commonType(l.type, r.type), l, r);
+      return withBpcharCompare(comparisonInfo(commonType(l.type, r.type), l, r), l, r);
     }
     case "in": {
       const e = nodeInfo(node.expr, colMap);
@@ -582,21 +633,47 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           : comparisonDomain(commonType(e.type, items[idx]!.type))
       );
       const enumType = [e, ...items].find((i) => i.enumType)?.enumType;
-      return { type: "bool", domain: constDomain, itemDomains, collation, ...(enumType ? { enumType } : {}) };
+      // The grouped items take one common type with the tested value: bpchar only when none
+      // of them is of another type (`ch IN ('a', 'b'::text)` compares as text).
+      const groupBpchar =
+        grouped &&
+        node.list.every((_item, idx) => !constant[idx] || comparesAsBpchar(e, items[idx]!));
+      const itemBpchar = node.list.map((_item, idx) =>
+        constant[idx] && grouped ? groupBpchar : comparesAsBpchar(e, items[idx]!)
+      );
+      return {
+        type: "bool",
+        domain: constDomain,
+        itemDomains,
+        collation,
+        ...(enumType ? { enumType } : {}),
+        ...(itemBpchar.some(Boolean) ? { itemBpchar } : {}),
+      };
     }
     case "between": {
       const e = nodeInfo(node.expr, colMap);
       const lo = nodeInfo(node.low, colMap);
       const hi = nodeInfo(node.high, colMap);
       return {
-        ...comparisonInfo(commonType(e.type, lo.type), e, lo, hi),
+        ...withBpcharCompare(comparisonInfo(commonType(e.type, lo.type), e, lo, hi), e, lo),
         domainHigh: comparisonDomain(commonType(e.type, hi.type)),
+        ...(comparesAsBpchar(e, hi) ? { bpcharCompareHigh: true as const } : {}),
       };
     }
     case "quantified": {
       const l = nodeInfo(node.left, colMap);
       const elem = arrayElementInfo(node.right, colMap);
-      return comparisonInfo(commonType(l.type, elem.type), l, elem);
+      const info = comparisonInfo(commonType(l.type, elem.type), l, elem);
+      // `ch = ANY('{a,ab}')`: an untyped array (or a cast to char(n)[] / varchar[]) next to a
+      // bpchar value is a bpchar[]. ARRAY['a', 'ab'] is a text[].
+      const r = node.right;
+      const bpcharArray =
+        r.kind === "literal" ||
+        r.kind === "param" ||
+        (r.kind === "cast" &&
+          r.isArray &&
+          (BPCHAR_NAMES.has(r.targetType) || VARCHAR_NAMES.has(r.targetType)));
+      return l.bpchar && bpcharArray ? { ...info, bpcharCompare: true } : info;
     }
     case "like": {
       const e = nodeInfo(node.expr, colMap);
@@ -619,7 +696,16 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           for (const a of args) t = unionType(t, a.type);
           const domain = comparisonDomain(t);
           const enumType = domain === "enum" ? args.find((a) => a.enumType)?.enumType : undefined;
-          return { type: domain, domain, collation: firstCollation, ...(enumType ? { enumType } : {}) };
+          // The common type is bpchar when every typed argument is.
+          const bpchar =
+            args.some((a) => a.bpchar) && args.every((a) => a.bpchar || a.type === "unknown");
+          return {
+            type: domain,
+            domain,
+            collation: firstCollation,
+            ...(enumType ? { enumType } : {}),
+            ...(bpchar ? { bpchar: true as const, bpcharCompare: true as const } : {}),
+          };
         }
         case "NULLIF": {
           const a = args[0]?.type ?? "unknown";
@@ -635,7 +721,16 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
             (INSTANT_RANK[a] !== undefined && INSTANT_RANK[b] !== undefined);
           const type = keepsFirst ? a : domain;
           const enumType = domain === "enum" ? args.find((x) => x.enumType)?.enumType : undefined;
-          return { type, domain, collation: firstCollation, ...(enumType ? { enumType } : {}) };
+          const first = args[0];
+          const second = args[1];
+          return {
+            type,
+            domain,
+            collation: firstCollation,
+            ...(enumType ? { enumType } : {}),
+            ...(first?.bpchar ? { bpchar: true as const } : {}),
+            ...(first && second && comparesAsBpchar(first, second) ? { bpcharCompare: true as const } : {}),
+          };
         }
         case "ABS": {
           // abs('...') resolves to abs(float8), the preferred numeric type.
@@ -937,6 +1032,11 @@ export function readTypedColumn(
   if (meta.typeName === "float4") {
     if (dims > 0) return mapArray(coerce(raw, "text", dims), (el) => readReal(el, coerce));
     return readReal(raw, coerce);
+  }
+  if (meta.typeName === "bpchar" && dims === 0 && typeof raw === "string") {
+    // char(n): held without the padding, which Postgres ignores (#309). LIKE and concat()
+    // read the stored text (see `paddedText` in evaluator.ts).
+    return trimBpcharText(raw);
   }
   if (meta.typeName === "json" || meta.typeName === "jsonb") {
     // Kept as the text Postgres printed: `j::text` must give exactly that. jsonb equality and

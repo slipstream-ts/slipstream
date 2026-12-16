@@ -70,7 +70,10 @@ import {
   EMPTY_EXISTS_SUBLINK,
   EMPTY_SCALAR_SUBLINK,
   EMPTY_SET_SUBLINK,
+  evalOutputExpr,
   evalSqlExpr,
+  isBpcharTypeName,
+  trimBpcharText,
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
@@ -1312,7 +1315,7 @@ function compileSelectFrom(
         if (target.fromStarSlotIndex !== undefined) {
           next[preWidth + i] = tuple[target.fromStarSlotIndex] ?? null;
         } else {
-          next[preWidth + i] = evalSqlExpr(
+          next[preWidth + i] = evalOutputExpr(
             target.expr,
             tuple,
             evalCtxForProjection
@@ -1568,7 +1571,7 @@ function compileSelectFrom(
     tableAlias: "",
     name: t.name,
     index: idx,
-    ...(correlatedJoin ? {} : { typeName: inferProjectedColumnType(t, current.layout) }),
+    ...projectedSlotType(correlatedJoin, t, current.layout),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1592,6 +1595,19 @@ function compileSelectFrom(
     })),
     ...(correlatedJoin ? {} : { semanticKeyIndices: projectedSemanticIndices }),
   };
+}
+
+// A correlated join output keeps only a char(n) type: its values are padded
+// on output and must be compared without the padding by the summary.
+function projectedSlotType(
+  correlatedJoin: boolean,
+  target: { name: string; expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout
+): { typeName?: string } {
+  const typeName = inferProjectedColumnType(target, layout);
+  if (typeName === undefined) return {};
+  if (correlatedJoin && !isBpcharTypeName(typeName)) return {};
+  return { typeName };
 }
 
 function inferProjectedColumnType(
@@ -3163,7 +3179,11 @@ function combineStreamsWithJoin(
     for (const pair of equiPairs) {
       const expr = side === "left" ? pair.leftExpr : pair.rightExpr;
       const val = isDirectSlotAst(expr)
-        ? tup[expr.__directSlotIdx]
+        ? readDirectSlot(
+            tup,
+            expr.__directSlotIdx,
+            (side === "left" ? leftCtx : rightCtx).layout
+          )
         : evalSqlExpr(
             expr,
             tup,
@@ -3271,7 +3291,7 @@ function combineStreamsWithJoin(
             let joinKey = "0";
             for (const pair of equiPairs) {
               const val = isDirectSlotAst(pair.rightExpr)
-                ? tuple[pair.rightExpr.__directSlotIdx]
+                ? readDirectSlot(tuple, pair.rightExpr.__directSlotIdx, paramFreeRightCtx.layout)
                 : evalSqlExpr(pair.rightExpr, tuple, paramFreeRightCtx);
               if (containsAnyNull(val)) {
                 // In `inner` / `left` joins, a `NULL` equijoin key on the right side never matches any left row!
@@ -3458,6 +3478,14 @@ function combineStreamsWithJoin(
 
 interface DirectSlotNode {
   readonly __directSlotIdx: number;
+}
+
+/** A join key read straight from a slot: a bpchar value is compared without its padding. */
+function readDirectSlot(tuple: TupleValues, idx: number, layout: RowLayout): unknown {
+  const v = tuple[idx];
+  return typeof v === "string" && isBpcharTypeName(layout.slots[idx]?.typeName)
+    ? trimBpcharText(v)
+    : v;
 }
 
 function makeSlotDirectAst(slotIdx: number): Node & DirectSlotNode {
@@ -4017,6 +4045,10 @@ function compileCorrelatedSelectOptimized(
           tableAlias: aliasName,
           name: colAliases?.[idx] ?? col.name,
           index: idx,
+          // A char(n) column is read without its padding (#309).
+          ...(isBpcharTypeName(col.typeName) && (col.dimensions ?? 0) === 0
+            ? { typeName: col.typeName }
+            : {}),
         }));
         const outerSlotMap = new Map<string, number>();
         for (let c = 0; c < corrKeys.length; c++) {
@@ -4052,12 +4084,34 @@ function compileCorrelatedSelectOptimized(
         }
 
         if (eqPairs.length > 0) {
+          // char(n) values on either side are matched without their padding (#309).
+          // char(n) against varchar compares as char(n), so the varchar side loses
+          // its trailing spaces too; against text only the char(n) side does.
+          const outerType = eqPairs.map((p) => {
+            const [d, i] = corrKeys[p.corrPos]!.split(":").map(Number) as [number, number];
+            let layout: RowLayout | undefined = env.domain.outerLayout;
+            for (let k = 1; k < d && layout; k++) layout = layout.parent;
+            return layout?.slots[i]?.typeName?.toLowerCase();
+          });
+          const innerType = eqPairs.map((p) => {
+            const col = cols[p.innerIdx];
+            return col !== undefined && (col.dimensions ?? 0) === 0
+              ? col.typeName.toLowerCase()
+              : undefined;
+          });
+          const trimsAgainst = (own: string | undefined, other: string | undefined) =>
+            isBpcharTypeName(own) ||
+            (own === "varchar" && isBpcharTypeName(other));
+          const outerBpchar = eqPairs.map((_, pi) => trimsAgainst(outerType[pi], innerType[pi]));
+          const innerBpchar = eqPairs.map((_, pi) => trimsAgainst(innerType[pi], outerType[pi]));
+          const keyPart = (v: unknown, bpchar: boolean): unknown =>
+            bpchar && typeof v === "string" ? trimBpcharText(v) : v;
           // O(1) Hash-Equijoin between `domain.stream` and `baseEntry.input`!
           const domainKeyed = env.domain.stream.pipe(
             map(([corrKey, corrTuple]) => {
               let jk = "";
-              for (const p of eqPairs) {
-                const v = corrTuple[p.corrPos];
+              for (const [pi, p] of eqPairs.entries()) {
+                const v = keyPart(corrTuple[p.corrPos], outerBpchar[pi]!);
                 if (v === null || v === undefined) {
                   return [
                     "__NULL_DOM__",
@@ -4076,8 +4130,8 @@ function compileCorrelatedSelectOptimized(
           const tableKeyed = baseEntry.input.pipe(
             map((t) => {
               let jk = "";
-              for (const p of eqPairs) {
-                const v = t[p.innerIdx];
+              for (const [pi, p] of eqPairs.entries()) {
+                const v = keyPart(t[p.innerIdx], innerBpchar[pi]!);
                 if (v === null || v === undefined) {
                   return ["__NULL_TBL__", t] as KeyValue<string, TupleValues>;
                 }
@@ -4226,8 +4280,26 @@ function summarizeSubqueryStream(
 
   const colCount = subRel.outputColumns.length;
   const interner = new TupleInterner<SublinkRuntimeValue>();
+  // A bpchar column of the subquery's output holds its padding (as Postgres prints it); its
+  // values are compared without (#309).
+  const bpcharCols = subRel.outputColumns.flatMap((c, i) =>
+    isBpcharTypeName(c.typeName) ? [i] : []
+  );
+  const subStream =
+    bpcharCols.length === 0
+      ? subRel.stream
+      : subRel.stream.pipe(
+          map(([k, tup]) => {
+            const out = tup.slice();
+            for (const i of bpcharCols) {
+              const v = out[i];
+              if (typeof v === "string") out[i] = trimBpcharText(v);
+            }
+            return [k, out] as KeyValue<string, TupleValues>;
+          })
+        );
 
-  return subRel.stream.pipe(
+  return subStream.pipe(
     env.opReduce((entries) => {
       let totalRows = 0;
       for (const [_tup, mult] of entries) {

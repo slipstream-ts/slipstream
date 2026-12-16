@@ -1,0 +1,333 @@
+/**
+ * char(n) / bpchar values are compared as Postgres compares them (issue 309).
+ *
+ * Postgres pads 'a' to 'a  ' in a char(3) column and ignores the padding when it compares,
+ * hashes or converts the value to text; only LIKE, regular expressions, octet_length() and
+ * concat()/format() see it. Every shape filter and live query below is compared with what
+ * Postgres answers: at first sync, after writes that move rows in and out, and for a new client.
+ */
+
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import {
+  PostgresWireClient,
+  startElectricServer,
+  type RunningElectricServer,
+} from "../src/index.ts";
+import { compileWhereClause } from "../src/where/evaluator.ts";
+import type { RelationInfo } from "../src/types.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
+
+const pgAvailable = await probeLivePostgres();
+
+describe("char(n) in shape filters, without Postgres", () => {
+  const rel: RelationInfo = {
+    oid: 1,
+    schema: "public",
+    table: "t",
+    replicaIdentity: "f",
+    defaultCollation: { name: "C", byteOrder: true, asciiCase: true, deterministic: true },
+    columns: [
+      { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true, pkIndex: 0 },
+      { name: "ch", typeOid: 1042, typeName: "bpchar", typeMod: 7, isKey: false },
+      { name: "t", typeOid: 25, typeName: "text", typeMod: -1, isKey: false },
+      { name: "vc", typeOid: 1043, typeName: "varchar", typeMod: 7, isKey: false },
+    ],
+  };
+  const row = { id: "1", ch: "a  ", t: "a ", vc: "a " };
+  const holds = (where: string, params?: Record<string, string>): boolean =>
+    compileWhereClause(where, params).evaluate(row, rel);
+
+  it("ignores the padding next to a constant, a parameter, varchar and another char(n)", () => {
+    assert.equal(holds("ch = 'a'"), true);
+    assert.equal(holds("ch = 'a  '"), true);
+    assert.equal(holds("ch = 'a '"), true);
+    assert.equal(holds("ch = $1", { "1": "a" }), true);
+    assert.equal(holds("ch <> 'a'"), false);
+    assert.equal(holds("ch IN ('a', 'b')"), true);
+    assert.equal(holds("ch NOT IN ('a', 'b')"), false);
+    assert.equal(holds("ch = ANY('{a,b}')"), true);
+    assert.equal(holds("ch IS DISTINCT FROM 'a'"), false);
+    assert.equal(holds("ch = vc"), true);
+    assert.equal(holds("ch = 'a'::char(3)"), true);
+    assert.equal(holds("ch BETWEEN 'a' AND 'a '"), true);
+  });
+
+  it("compares as text next to text: only the char(n) side loses its padding", () => {
+    assert.equal(holds("ch = t"), false); // 'a' = 'a '
+    assert.equal(holds("ch = 'a'::text"), true);
+    assert.equal(holds("ch = 'a '::text"), false);
+    assert.equal(holds("ch = ANY(ARRAY['a ', 'b'])"), false); // ARRAY['a ', 'b'] is text[]
+    assert.equal(holds("ch::text = 'a'"), true);
+    assert.equal(holds("length(ch) = 1"), true);
+    assert.equal(holds("ch || '|' = 'a|'"), true);
+  });
+
+  it("LIKE and concat() see the padding", () => {
+    assert.equal(holds("ch LIKE 'a'"), false);
+    assert.equal(holds("ch LIKE 'a  '"), true);
+    assert.equal(holds("concat(ch, '|') = 'a  |'"), true);
+  });
+
+  it("a cast to char(n) cuts the value to n characters", () => {
+    assert.equal(holds("'abc'::char(2) = 'ab'"), true);
+    assert.equal(holds("'abc'::char = 'a'"), true);
+    assert.equal(holds("'abc'::bpchar = 'abc  '"), true);
+  });
+});
+
+describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postgres" }, () => {
+  const tag = `${process.pid}_${Date.now().toString(36)}`;
+  const S = `padded_${tag}`;
+  let admin: PostgresWireClient;
+  let server: RunningElectricServer;
+
+  type Row = Record<string, unknown>;
+
+  async function pgRows(sql: string): Promise<Row[]> {
+    const res = await admin.query(sql);
+    return (res[0]?.rows ?? []) as Row[];
+  }
+
+  /** A client that keeps the rows of a shape or a live query. */
+  class Client {
+    readonly rows = new Map<string, Row>();
+    private handle: string | undefined;
+    private offset = "-1";
+    private readonly path: string;
+    private readonly params: Record<string, string>;
+    constructor(path: string, params: Record<string, string>) {
+      this.path = path;
+      this.params = params;
+    }
+
+    lines(withValue: boolean): string {
+      return [...this.rows.values()]
+        .map((r) => (withValue ? `${r.id}=${r.v === null || r.v === undefined ? "NULL" : `'${String(r.v)}'`}` : String(r.id)))
+        .sort()
+        .join(" ");
+    }
+
+    private async request(live: boolean): Promise<boolean> {
+      const q = new URLSearchParams({
+        ...this.params,
+        offset: this.offset,
+        ...(this.handle ? { handle: this.handle } : {}),
+        ...(live ? { live: "true" } : {}),
+      });
+      const res = await fetch(`http://127.0.0.1:${server.port}${this.path}?${q}`);
+      const body = await res.text();
+      assert.equal(res.status, 200, `${JSON.stringify(this.params)}: ${body}`);
+      this.handle = res.headers.get("electric-handle") ?? this.handle;
+      this.offset = res.headers.get("electric-offset") ?? this.offset;
+      let upToDate = false;
+      for (const m of JSON.parse(body) as Array<{ key: string; value?: Row; headers: Record<string, string> }>) {
+        const op = m.headers.operation;
+        if (op === "insert") this.rows.set(m.key, { ...m.value });
+        else if (op === "update") this.rows.set(m.key, { ...this.rows.get(m.key), ...m.value });
+        else if (op === "delete") this.rows.delete(m.key);
+        if (m.headers.control === "up-to-date") upToDate = true;
+      }
+      return upToDate;
+    }
+
+    async sync(): Promise<void> {
+      while (!(await this.request(false)));
+    }
+
+    async catchUp(want: string, withValue: boolean): Promise<void> {
+      const deadline = Date.now() + 8000;
+      while (this.lines(withValue) !== want && Date.now() < deadline) await this.request(true);
+    }
+  }
+
+  interface Check {
+    label: string;
+    path: string;
+    params: Record<string, string>;
+    truth: string;
+    withValue: boolean;
+  }
+
+  const q = (sql: string): string => sql.replaceAll("{t}", `"${S}".t`).replaceAll("{u}", `"${S}".u`);
+  const shape = (where: string, params?: Record<string, string>): Check => ({
+    label: `shape where ${where}`,
+    path: "/v1/shape",
+    params: { table: `${S}.t`, where: q(where), ...(params ? Object.fromEntries(Object.entries(params).map(([k, v]) => [`params[${k}]`, v])) : {}) },
+    truth: `SELECT id::text AS id FROM {t} WHERE ${where.replace(/\$(\d)/g, (_m, n: string) => `'${params![n]}'`)}`,
+    withValue: false,
+  });
+  const rowsWhere = (where: string): Check => ({
+    label: `live query WHERE ${where}`,
+    path: "/v1/query",
+    params: { sql: q(`SELECT id FROM {t} WHERE ${where}`) },
+    truth: `SELECT id::text AS id FROM {t} WHERE ${where}`,
+    withValue: false,
+  });
+  // A cast to text drops char(n) padding, so bare char(n) outputs are read with
+  // format('%s'), which prints the value as Postgres sends it.
+  const valueOf = (expr: string, padded = false): Check => ({
+    label: `live query of ${expr}`,
+    path: "/v1/query",
+    params: { sql: q(`SELECT id, ${expr} AS v FROM {t}`) },
+    truth: padded
+      ? `SELECT id::text AS id, CASE WHEN ${expr} IS NOT NULL THEN format('%s', ${expr}) END AS v FROM {t}`
+      : `SELECT id::text AS id, (${expr})::text AS v FROM {t}`,
+    withValue: true,
+  });
+
+  const CHECKS: Check[] = [
+    shape("ch = 'a'"),
+    shape("ch = 'a  '"),
+    shape("ch = 'a '"),
+    shape("ch = $1", { "1": "a " }),
+    shape("ch <> 'a'"),
+    shape("NOT (ch = 'a')"),
+    shape("ch IN ('a', 'ab')"),
+    shape("ch IN ('a ', t)"),
+    shape("ch NOT IN ('a', 'ab')"),
+    shape("ch = ANY ('{a,ab}')"),
+    shape("ch = ANY (ARRAY['a ', 'ab'])"),
+    shape("ch IS DISTINCT FROM 'a'"),
+    shape("ch = t"),
+    shape("ch <> t"),
+    shape("ch = vc"),
+    shape("ch = bp"),
+    shape("bp = 'ab'"),
+    shape("bp = 'ab   '"),
+    shape("ch = 'a '::text"),
+    shape("ch = 'a'::varchar"),
+    shape("ch::text = 'a'"),
+    shape("ch::varchar = 'a'"),
+    shape("length(ch) = 1"),
+    shape("ch || 'x' = 'ax'"),
+    shape("upper(ch) = 'A'"),
+    shape("ch LIKE 'a%'"),
+    shape("ch LIKE 'a'"),
+    shape("ch LIKE 'a  '"),
+    shape("bp LIKE 'ab '"),
+    shape("concat(ch, '|') = 'a  |'"),
+    shape("coalesce(ch, 'zz ') = 'zz'"),
+    shape("nullif(ch, 'a ') IS NULL"),
+    shape("t::char(2) = 'ab'"),
+    shape("t::bpchar = 'a  '"),
+    shape("ch IN (SELECT k FROM {u})"),
+    shape("t IN (SELECT k FROM {u})"),
+    shape("t NOT IN (SELECT k FROM {u})"),
+    shape("ch = 'a' AND id IN (SELECT id FROM {t})"),
+    shape("ch <> t AND id IN (SELECT id FROM {t})"),
+    shape("vc = 'a'"),
+    shape("t NOT IN ('a', 'ab')"),
+
+    rowsWhere("ch = 'a'"),
+    rowsWhere("ch = 'a '"),
+    rowsWhere("ch <> 'a'"),
+    rowsWhere("ch IN ('a', 'ab')"),
+    rowsWhere("ch NOT IN ('a', 'ab')"),
+    rowsWhere("ch = ANY ('{a,ab}')"),
+    rowsWhere("ch = ANY (ARRAY['a ', 'ab'])"),
+    rowsWhere("ch IS DISTINCT FROM 'a '"),
+    rowsWhere("ch = t"),
+    rowsWhere("ch = vc"),
+    rowsWhere("ch = bp"),
+    rowsWhere("bp = 'ab'"),
+    rowsWhere("ch BETWEEN 'a' AND 'ab'"),
+    rowsWhere("CASE ch WHEN 'a ' THEN true ELSE false END"),
+    rowsWhere("coalesce(ch, 'zz ') = 'zz'"),
+    rowsWhere("ch LIKE 'a  '"),
+    rowsWhere("ch ~ '^a  $'"),
+    rowsWhere("t IN (SELECT k FROM {u})"),
+    rowsWhere("t NOT IN (SELECT k FROM {u})"),
+    rowsWhere("ch IN (SELECT k FROM {u})"),
+    rowsWhere("EXISTS (SELECT 1 FROM {u} WHERE k = t)"),
+    rowsWhere("EXISTS (SELECT 1 FROM {u} WHERE k = 'a ' AND k = ch)"),
+    rowsWhere("EXISTS (SELECT 1 FROM {u} WHERE k = vc)"),
+    rowsWhere("EXISTS (SELECT 1 FROM {u} WHERE k = bp)"),
+    valueOf("ch", true),
+    valueOf("bp", true),
+    valueOf("ch::text"),
+    valueOf("bp::text"),
+    valueOf("length(ch)"),
+    valueOf("octet_length(ch)"),
+    valueOf("ch || '|'"),
+    valueOf("upper(ch)"),
+    valueOf("concat(ch, '|')"),
+    valueOf("ch = t"),
+    valueOf("ch = 'a '"),
+    valueOf("'abcd'::char(2) || '|'"),
+    valueOf("t::char(2)::text"),
+    valueOf("(SELECT k FROM {u} WHERE k = t.t)::text"),
+    valueOf("(SELECT count(*) FROM {u} WHERE k = t.t)"),
+  ];
+
+  const truthOf = async (c: Check): Promise<string> =>
+    (await pgRows(q(c.truth)))
+      .map((r) => (c.withValue ? `${r.id}=${r.v === null ? "NULL" : `'${String(r.v)}'`}` : String(r.id)))
+      .sort()
+      .join(" ");
+
+  before(async () => {
+    admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    await admin.connect();
+    await admin.query(`
+      CREATE SCHEMA "${S}";
+      CREATE TABLE "${S}".t (id int PRIMARY KEY, ch char(3), bp bpchar, t text, vc varchar(3));
+      CREATE TABLE "${S}".u (k char(3) PRIMARY KEY);
+      INSERT INTO "${S}".t VALUES (1, 'a', 'a', 'a', 'a'), (2, 'ab', 'ab ', 'ab', 'ab'), (3, 'abc', 'abc', 'abc', 'abc'),
+        (4, NULL, NULL, NULL, NULL), (5, '', '', '', ''), (6, 'a b', 'a b', 'a b', 'a b'), (7, 'A', 'A', 'A', 'A'),
+        (10, 'a', 'a  ', 'a ', 'a ');
+      INSERT INTO "${S}".u VALUES ('a'), ('abc');
+    `);
+    server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      databaseUrl: LIVE_PG_URL,
+      slotName: `ets_slot_${tag}`,
+      publicationName: `ets_pub_${tag}`,
+      livePollTimeoutMs: 300,
+    });
+  });
+
+  after(async () => {
+    await server?.stop();
+    if (admin) {
+      await admin.query(`DROP SCHEMA IF EXISTS "${S}" CASCADE`).catch(() => {});
+      await admin.query(`SELECT pg_drop_replication_slot('ets_slot_${tag}')`).catch(() => {});
+      await admin.query(`DROP PUBLICATION IF EXISTS "ets_pub_${tag}"`).catch(() => {});
+      await admin.close().catch(() => {});
+    }
+  });
+
+  it("every shape and live query holds the rows Postgres selects, before and after writes and for a new client", async () => {
+    const problems: string[] = [];
+    const clients = CHECKS.map((c) => new Client(c.path, c.params));
+    for (const [i, c] of CHECKS.entries()) {
+      await clients[i]!.sync();
+      const want = await truthOf(c);
+      const got = clients[i]!.lines(c.withValue);
+      if (got !== want) problems.push(`${c.label}, first sync: Postgres [${want}], client [${got}]`);
+    }
+    await admin.query(`
+      INSERT INTO "${S}".t VALUES (8, 'a', 'ab', 'a', 'a'), (9, 'zz', 'zz', 'zz', 'zz');
+      UPDATE "${S}".t SET ch = 'a', bp = 'ab', t = 'a', vc = 'a' WHERE id = 3;
+      UPDATE "${S}".t SET ch = 'q', t = 'q', vc = 'q' WHERE id = 1;
+      UPDATE "${S}".t SET t = 'abc' WHERE id = 6;
+      INSERT INTO "${S}".u VALUES ('zz'), ('a b');
+      DELETE FROM "${S}".u WHERE k = 'abc';
+    `);
+    for (const [i, c] of CHECKS.entries()) {
+      const want = await truthOf(c);
+      await clients[i]!.catchUp(want, c.withValue);
+      const got = clients[i]!.lines(c.withValue);
+      if (got !== want) problems.push(`${c.label}, after writes: Postgres [${want}], client [${got}]`);
+    }
+    for (const c of CHECKS) {
+      const fresh = new Client(c.path, c.params);
+      await fresh.sync();
+      const want = await truthOf(c);
+      const got = fresh.lines(c.withValue);
+      if (got !== want) problems.push(`${c.label}, new client: Postgres [${want}], client [${got}]`);
+    }
+    assert.deepEqual(problems, []);
+  });
+});

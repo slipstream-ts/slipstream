@@ -45,6 +45,8 @@ import {
   sqlTypeOfPgType,
   readTypedColumn,
   toFloatValue,
+  trimBpcharText,
+  trimBpcharValue,
   upperFor,
   type PgEnumType,
   type SqlType,
@@ -940,6 +942,38 @@ function precompileWhereAst(
   return { likeRegexByNode, inListByNode, quantifiedByNode };
 }
 
+/**
+ * The value of `node` as LIKE and concat() see it: a char(n) column with its padding, as
+ * stored; a value cast to char(n) padded to n. Other nodes give their value.
+ */
+function paddedText(
+  node: WhereAst,
+  row: RowData,
+  params: Record<string, unknown> | undefined,
+  colMap: Map<string, RelationColumn> | undefined,
+  subqueryValues?: SubqueryValueSets,
+  precompiled?: PrecompiledWhereContext
+): unknown {
+  if (node.kind === "column" && colMap && nodeInfo(node, colMap).bpchar) {
+    const raw = row[node.name];
+    if (typeof raw === "string") return raw;
+  }
+  const v = evalExpr(node, row, params, colMap, subqueryValues, precompiled);
+  if (node.kind === "cast" && node.charLength !== undefined && typeof v === "string") {
+    return v + " ".repeat(Math.max(0, node.charLength - codePointLength(v)));
+  }
+  return v;
+}
+
+/** A value cast to char(n) (bpchar when `length` is undefined), held without its padding. */
+function toBpchar(text: string, length: number | undefined): string {
+  const cut =
+    length !== undefined && codePointLength(text) > length
+      ? Array.from(text).slice(0, length).join("")
+      : text;
+  return trimBpcharText(cut);
+}
+
 function evalExpr(
   ast: WhereAst,
   row: RowData,
@@ -1019,7 +1053,7 @@ function evalExpr(
           );
           if (typed !== undefined) {
             if (constantNumeric && typed instanceof PgNumeric) constantNumericCasts.set(ast, typed);
-            return typed;
+            return castInfo.bpchar && typeof typed === "string" ? toBpchar(typed, ast.charLength) : typed;
           }
         }
       }
@@ -1083,10 +1117,11 @@ function evalExpr(
         same = false;
       } else {
         const info = nodeInfo(ast, colMap);
+        const bp = info.bpcharCompare === true;
         same = sqlEqualsIn(
           info.domain,
-          asArrayOf(l, info.arrayElem),
-          asArrayOf(r, info.arrayElem),
+          asArrayOf(bp ? trimBpcharValue(l) : l, info.arrayElem),
+          asArrayOf(bp ? trimBpcharValue(r) : r, info.arrayElem),
           info.arrayElem
         );
       }
@@ -1166,10 +1201,11 @@ function evalExpr(
         case ">=":
         {
           const cmpInfo = nodeInfo(ast, colMap);
+          const bp = cmpInfo.bpcharCompare === true;
           return applyComparisonOp(
             ast.op,
-            asArrayOf(l, cmpInfo.arrayElem),
-            asArrayOf(r, cmpInfo.arrayElem),
+            asArrayOf(bp ? trimBpcharValue(l) : l, cmpInfo.arrayElem),
+            asArrayOf(bp ? trimBpcharValue(r) : r, cmpInfo.arrayElem),
             cmpInfo.domain,
             cmpInfo.arrayElem !== undefined,
             cmpInfo.enumType ?? cmpInfo.arrayElemEnum,
@@ -1227,8 +1263,11 @@ function evalExpr(
       );
       if (leftVal === null || leftVal === undefined) return null;
 
+      // Items compared as bpchar lose their trailing spaces, so the precompiled list (raw
+      // constants) is not used for them.
+      const itemBpchar = inInfo.itemBpchar;
       const staticIn =
-        inElem === undefined && ast.expr.kind !== "row_tuple"
+        inElem === undefined && ast.expr.kind !== "row_tuple" && itemBpchar === undefined
           ? precompiled?.inListByNode?.get(ast)
           : undefined;
       if (staticIn !== undefined) {
@@ -1288,7 +1327,15 @@ function evalExpr(
           if (eq === null) sawNull = true;
           continue;
         }
-        if (sqlEqualsIn(inInfo.itemDomains?.[idx] ?? inInfo.domain, leftVal, itemVal, inElem)) {
+        const bp = itemBpchar?.[idx] === true;
+        if (
+          sqlEqualsIn(
+            inInfo.itemDomains?.[idx] ?? inInfo.domain,
+            bp ? trimBpcharValue(leftVal) : leftVal,
+            bp ? trimBpcharValue(itemVal) : itemVal,
+            inElem
+          )
+        ) {
           return ast.not ? false : true;
         }
       }
@@ -1332,9 +1379,15 @@ function evalExpr(
       const btwInfo = nodeInfo(ast, colMap);
       const btwElem = btwInfo.arrayElem;
       const btwEnum = btwInfo.enumType ?? btwInfo.arrayElemEnum;
-      const v = asArrayOf(evalExpr(ast.expr, row, params, colMap, subqueryValues, precompiled), btwElem);
-      const low = asArrayOf(evalExpr(ast.low, row, params, colMap, subqueryValues, precompiled), btwElem);
-      const high = asArrayOf(evalExpr(ast.high, row, params, colMap, subqueryValues, precompiled), btwElem);
+      // A half that compares as bpchar compares both its operands without trailing spaces.
+      const bpLow = btwInfo.bpcharCompare === true;
+      const bpHigh = btwInfo.bpcharCompareHigh === true;
+      const rawV = evalExpr(ast.expr, row, params, colMap, subqueryValues, precompiled);
+      const rawLow = evalExpr(ast.low, row, params, colMap, subqueryValues, precompiled);
+      const rawHigh = evalExpr(ast.high, row, params, colMap, subqueryValues, precompiled);
+      const v = asArrayOf(bpLow || bpHigh ? trimBpcharValue(rawV) : rawV, btwElem);
+      const low = asArrayOf(bpLow ? trimBpcharValue(rawLow) : rawLow, btwElem);
+      const high = asArrayOf(bpHigh ? trimBpcharValue(rawHigh) : rawHigh, btwElem);
 
       // Each bound is compared in its own domain, as Postgres resolves `x >= low` and
       // `x <= high` separately. (a, b) BETWEEN (1, 2) AND (3, 4) is two row comparisons.
@@ -1359,14 +1412,8 @@ function evalExpr(
     }
 
     case "like": {
-      const target = evalExpr(
-        ast.expr,
-        row,
-        params,
-        colMap,
-        subqueryValues,
-        precompiled
-      );
+      // LIKE sees the padding of a char(n) value (bpcharlike).
+      const target = paddedText(ast.expr, row, params, colMap, subqueryValues, precompiled);
       if (target === null || target === undefined) {
         return null;
       }
@@ -1399,8 +1446,12 @@ function evalExpr(
     }
 
     case "quantified": {
-      const leftVal = evalExpr(ast.left, row, params, colMap, subqueryValues, precompiled);
-      const staticQ = precompiled?.quantifiedByNode?.get(ast);
+      const bpQ = nodeInfo(ast, colMap).bpcharCompare === true;
+      const rawLeft = evalExpr(ast.left, row, params, colMap, subqueryValues, precompiled);
+      const leftVal = bpQ ? trimBpcharValue(rawLeft) : rawLeft;
+      // Compared as bpchar, the elements lose their trailing spaces: the precompiled
+      // (raw) array is not used then.
+      const staticQ = bpQ ? undefined : precompiled?.quantifiedByNode?.get(ast);
       if (staticQ !== undefined) {
         if (staticQ.isNull) return null;
         if (staticQ.isEmpty) return ast.quantifier === "ALL";
@@ -1460,13 +1511,14 @@ function evalExpr(
       const rightRaw = evalExpr(ast.right, row, params, colMap, subqueryValues, precompiled);
       if (rightRaw === null || rightRaw === undefined) return null;
       // ANY and ALL go over every element of a multidimensional array: 1 = ANY('{{1,2},{3,4}}').
-      const arr = (
+      const parsedArr = (
         Array.isArray(rightRaw)
           ? rightRaw
           : typeof rightRaw === "string"
             ? parsePgArrayLiteral(rightRaw)
             : [rightRaw]
       ).flat(Infinity);
+      const arr = bpQ ? parsedArr.map(trimBpcharValue) : parsedArr;
 
       if (arr.length === 0) {
         return ast.quantifier === "ALL";
@@ -1502,7 +1554,10 @@ function evalExpr(
         for (const argAst of ast.args) {
           const val = evalExpr(argAst, row, params, colMap, subqueryValues, precompiled);
           if (val !== null && val !== undefined) {
-            if (!arrayValued) return coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
+            if (!arrayValued) {
+              const v = coerceResult(val, nodeInfo(argAst, colMap).type, resultType);
+              return nodeInfo(ast, colMap).bpchar ? trimBpcharValue(v) : v;
+            }
             const elemType = arrayElementInfo(ast, colMap).type;
             return typeof val === "string"
               ? asArrayOf(val, elemType)
@@ -1520,14 +1575,7 @@ function evalExpr(
             ? undefined
             : precompiled?.likeRegexByNode?.get(ast);
         if (preRegex !== undefined) {
-          const target = evalExpr(
-            ast.args[0]!,
-            row,
-            params,
-            colMap,
-            subqueryValues,
-            precompiled
-          );
+          const target = paddedText(ast.args[0]!, row, params, colMap, subqueryValues, precompiled);
           if (target === null || target === undefined || preRegex === "NULL") {
             return null;
           }
@@ -1535,9 +1583,19 @@ function evalExpr(
         }
       }
 
-      let args = ast.args.map((a) =>
-        evalExpr(a, row, params, colMap, subqueryValues, precompiled)
-      );
+      // LIKE and concat() see the padding of a char(n) value; GREATEST / LEAST / NULLIF in
+      // bpchar compare (and return) values without it.
+      const seesPadding = ast.fnName === "LIKE" || ast.fnName === "ILIKE" || ast.fnName === "CONCAT";
+      const bpcharArgs =
+        (ast.fnName === "GREATEST" || ast.fnName === "LEAST" || ast.fnName === "NULLIF") &&
+        nodeInfo(ast, colMap).bpcharCompare === true;
+      let args = ast.args.map((a, i) => {
+        if (seesPadding && (ast.fnName === "CONCAT" || i === 0)) {
+          return paddedText(a, row, params, colMap, subqueryValues, precompiled);
+        }
+        const v = evalExpr(a, row, params, colMap, subqueryValues, precompiled);
+        return bpcharArgs ? trimBpcharValue(v) : v;
+      });
       if ((ast.fnName === "GREATEST" || ast.fnName === "LEAST") && isArrayNode(ast, colMap)) {
         // Array arguments are compared, and returned, in the common element type.
         const elemType = arrayElementInfo(ast, colMap).type;
