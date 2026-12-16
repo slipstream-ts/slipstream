@@ -1035,7 +1035,8 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     }
   });
 
-  it("every shape and live query holds the rows Postgres selects, before and after writes and for a new client", async () => {
+  // Over 200 checks, each synced three times: longer than the 5 s Bun gives a test by default.
+  it("every shape and live query holds the rows Postgres selects, before and after writes and for a new client", { timeout: 120_000 }, async () => {
     const problems: string[] = [];
     const clients = CHECKS.map((c) => new Client(c.path, c.params));
     for (const [i, c] of CHECKS.entries()) {
