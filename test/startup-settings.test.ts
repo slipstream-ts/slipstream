@@ -178,6 +178,7 @@ describe("the CLI stops with status 1 and a line naming the setting", () => {
     ["ELECTRIC_SQLITE_LOCK_TIMEOUT_MS", "abc"],
     ["ELECTRIC_SHUTDOWN_TIMEOUT_MS", "abc"],
     ["ELECTRIC_DRAIN_TIMEOUT_MS", "-1"],
+    ["ELECTRIC_PUBLICATION_LOCK_TIMEOUT_MS", "abc"],
     ["ELECTRIC_REPLICATION_STREAM_ID", "prod-eu"],
     ["ELECTRIC_REPLICATION_STREAM_ID", "x".repeat(41)],
     ["ELECTRIC_REPLICATION_SLOT", "Slot-1"],
