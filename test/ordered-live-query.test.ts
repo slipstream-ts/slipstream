@@ -928,6 +928,96 @@ describe("ordered live queries", () => {
       await server.stop();
     }
   });
+
+  it("values of mixed types: the rows format, a client's order and the rows LIMIT keeps all agree", async () => {
+    // `payload->'v'` is a JSON number in one row and a JSON string, boolean, array or
+    // object in the next. Compared in pairs such values have no consistent order
+    // (2 < "10" as numbers, "10" < "1a" and "1a" < "2" as text), so every place that
+    // orders the result has to use the one order the sort key gives.
+    const docsRel: RelationInfo = {
+      oid: 30403,
+      schema: "public",
+      table: "docs",
+      replicaIdentity: "f",
+      columns: [
+        { name: "id", typeOid: 23, typeName: "int4", typeMod: -1, isKey: true },
+        { name: "payload", typeOid: 3802, typeName: "jsonb", typeMod: -1, isKey: false },
+      ],
+    };
+    const values = [20, "10", 5, "abc", true, "1a", 2, { a: 1 }, [1, 2], null, "2", 10, false, "x"];
+    const docs = new Map<number, RowData>();
+    values.forEach((v, i) => docs.set(i + 1, { id: i + 1, payload: JSON.stringify({ v }) }));
+    docs.set(values.length + 1, { id: values.length + 1, payload: "{}" });
+    let lsn = 100n;
+    let xid = 100;
+    const server = await startElectricServer({
+      listenHttp: false,
+      autoCompactThreshold: 0,
+      snapshotProvider: {
+        getRelationInfo: async (_schema, table) => (table === "docs" ? docsRel : null),
+        queryTableSnapshot: async () => ({
+          relation: docsRel,
+          lsn,
+          rows: [...docs.values()].map((r) => ({ ...r })),
+        }),
+      },
+    });
+    try {
+      for (const direction of ["", " DESC"]) {
+        const sql = `SELECT id FROM docs ORDER BY payload->'v'${direction}, id`;
+        const client = new FoldingClient(server, sql);
+        const limited = new FoldingClient(server, `${sql} LIMIT 4`);
+        const check = async (what: string) => {
+          await client.read();
+          await limited.read();
+          const ids = client.ordered().map((r) => r.id);
+          assert.equal(ids.length, docs.size, `${what}: ${sql}`);
+          assert.deepEqual((await rowsFormat(server, sql)).map((r) => r.id), ids, `${what}: ${sql}, format=rows`);
+          const late = new FoldingClient(server, sql);
+          await late.read();
+          assert.deepEqual(late.ordered().map((r) => r.id), ids, `${what}: ${sql}, late reader`);
+          assert.deepEqual(limited.ordered().map((r) => r.id), ids.slice(0, 4), `${what}: ${sql} LIMIT 4`);
+          assert.deepEqual(
+            (await rowsFormat(server, `${sql} LIMIT 4`)).map((r) => r.id),
+            ids.slice(0, 4),
+            `${what}: ${sql} LIMIT 4, format=rows`
+          );
+        };
+        await check("first read");
+
+        // Rows of each kind arrive, change kind and leave, one transaction at a time.
+        const rnd = randomSource(direction ? 3041 : 3042);
+        for (let step = 0; step < 40; step++) {
+          const id = 1 + rnd.int(docs.size + 3);
+          const old = docs.get(id);
+          const next: RowData = { id, payload: JSON.stringify({ v: rnd.pick(values) }) };
+          const changes: WalChange[] = [];
+          if (!old) {
+            docs.set(id, next);
+            changes.push({ kind: "insert", relation: docsRel, newRow: { ...next } });
+          } else if (rnd.int(4) === 0 && docs.size > 6) {
+            docs.delete(id);
+            changes.push({ kind: "delete", relation: docsRel, oldRow: { ...old }, keyRow: null });
+          } else {
+            docs.set(id, next);
+            changes.push({
+              kind: "update",
+              relation: docsRel,
+              oldRow: { ...old },
+              keyRow: null,
+              newRow: { ...next },
+              unchangedToastColumns: new Set(),
+            });
+          }
+          lsn += 10n;
+          server.liveQueryManager.applyTransaction({ xid: ++xid, lsn, commitTimestampUs: 1n, changes });
+          await check(`step ${step}`);
+        }
+      }
+    } finally {
+      await server.stop();
+    }
+  });
 });
 
 describe("LiveQueryStream with ORDER BY", () => {

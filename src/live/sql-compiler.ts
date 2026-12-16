@@ -282,11 +282,15 @@ interface CompiledRelation {
   readonly outputColumns: readonly CompiledColumnMeta[];
   /** Optional indices inside `tuple` that uniquely identify a semantic group/PK row (when multiplicity is 1). */
   readonly semanticKeyIndices?: readonly number[];
-  /** Optional comparator over projected `TupleValues` when top-level `ORDER BY` is active. */
+  /**
+   * Optional comparator over projected `TupleValues` when top-level `ORDER BY` is active.
+   * It marks the relation as ordered; the output itself is ordered by `outputSortKey`.
+   */
   readonly outputComparator?: (a: TupleValues, b: TupleValues) => number;
   /**
-   * Set together with `outputComparator`: a string that orders output tuples the way the
-   * comparator does, sent to clients as `headers.sort_key` (#304).
+   * Set together with `outputComparator`: a string that orders output tuples, sent to
+   * clients as `headers.sort_key` (#304) and used for the order of the output. For values
+   * of one type it orders the way the comparator does.
    */
   readonly outputSortKey?: (tuple: TupleValues) => string;
   /** Present when this relation is an unaliased-column root scan of a single physical base table. */
@@ -845,7 +849,7 @@ export function compileLiveSqlCircuit(options: {
 
     for (const entry of sorted) {
       const rowObj = tupleToRowObject(entry.tuple);
-      const sortKey = outSortKey ? outSortKey(entry.tuple) : undefined;
+      const sortKey = entry.sortKey;
       const isEntered = entered?.has(entry.tKey) ? true : undefined;
       if (useSemanticKeys && semanticIndices) {
         const sk = semanticIndices
@@ -886,8 +890,15 @@ export function compileLiveSqlCircuit(options: {
     tKey: string;
     tuple: TupleValues;
     count: number;
+    /** Only for an ordered circuit. */
+    sortKey?: string;
   }> {
-    let list: Array<{ tKey: string; tuple: TupleValues; count: number }>;
+    let list: Array<{
+      tKey: string;
+      tuple: TupleValues;
+      count: number;
+      sortKey?: string;
+    }>;
     if (ivmState) {
       list = ivmState.store.getPositiveOutputs(ivmState.handle);
     } else {
@@ -898,12 +909,26 @@ export function compileLiveSqlCircuit(options: {
         }
       }
     }
-    if (outComparator) {
-      list.sort((a, b) => {
-        const cmp = outComparator(a.tuple, b.tuple);
-        if (cmp !== 0) return cmp;
-        return a.tKey < b.tKey ? -1 : a.tKey > b.tKey ? 1 : 0;
-      });
+    if (outSortKey) {
+      // By the sort key that clients get, not by `outputComparator`: `format=rows`, the
+      // first snapshot and a client that orders by `headers.sort_key` then always agree,
+      // and so does the choice of rows under `LIMIT`, which uses the same bytes. For
+      // values of one type the two orders are the same. For an expression whose values
+      // mix types (`payload->'v'` over JSON numbers and strings) the comparator is not a
+      // total order (2 < '10' as numbers, '10' < '1a' and '1a' < '2' as text), so the
+      // result of sorting with it depends on the order the rows come in.
+      for (const entry of list) entry.sortKey = outSortKey(entry.tuple);
+      list.sort((a, b) =>
+        a.sortKey! < b.sortKey!
+          ? -1
+          : a.sortKey! > b.sortKey!
+            ? 1
+            : a.tKey < b.tKey
+              ? -1
+              : a.tKey > b.tKey
+                ? 1
+                : 0
+      );
     } else {
       list.sort((a, b) => (a.tKey < b.tKey ? -1 : a.tKey > b.tKey ? 1 : 0));
     }
