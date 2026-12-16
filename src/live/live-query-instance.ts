@@ -86,6 +86,7 @@ import {
 import { WaiterRegistry } from "../engine/waiters.ts";
 import {
   computeElectricShapeRowKey,
+  circuitOutputFormOfRow,
   isKeylessRelation,
   keylessShapeRowKey,
   computeReplicaUpdatePayload,
@@ -628,7 +629,7 @@ export class LiveQueryInstance {
   /** The `__shape_raw__` key of an engine row of the shape's own table. */
   private primaryRawLookupKey(rel: RelationInfo, coercedRow: RowData): string {
     return isKeylessRelation(rel)
-      ? keylessShapeRowKey(rel, coercedRow)
+      ? keylessShapeRowKey(rel, circuitOutputFormOfRow(rel, coercedRow))
       : computeElectricShapeRowKey(rel, formatRowForElectricWire(coercedRow, rel));
   }
 
@@ -3276,7 +3277,10 @@ export function shapeRowKeyFromPgRow(
   pgRow: RowData
 ): string {
   return isKeylessRelation(relation)
-    ? keylessShapeRowKey(relation, coerceBaseRow(pgRow, relation))
+    ? keylessShapeRowKey(
+        relation,
+        circuitOutputFormOfRow(relation, coerceBaseRow(pgRow, relation))
+      )
     : computeElectricShapeRowKey(relation, pgRow);
 }
 

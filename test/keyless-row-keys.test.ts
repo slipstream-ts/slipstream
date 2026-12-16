@@ -17,7 +17,10 @@ import {
   startElectricServer,
   type RunningElectricServer,
 } from "../src/http/server.ts";
-import { keylessShapeRowKey } from "../src/live/shape-adapter.ts";
+import {
+  circuitOutputFormOfRow,
+  keylessShapeRowKey,
+} from "../src/live/shape-adapter.ts";
 import {
   coerceBaseRow,
   shapeRowKeyFromPgRow,
@@ -54,14 +57,21 @@ const rel: RelationInfo = {
 describe("issue 318: keys of rows of a table without a primary key", () => {
   it("is the same for Postgres's text and for the engine value read back", () => {
     const pg = { n: "1", c: "19.90", r: "0.1", j: '{"b": 2,  "a": {"d": 1, "c": 2}}', a: "{{1,2},{3,4}}" };
-    const engine = coerceBaseRow(pg, rel);
+    const engine = circuitOutputFormOfRow(rel, coerceBaseRow(pg, rel));
     // The ivm store keeps json members sorted; a change carries them in written order.
     const stored = { ...engine, j: { a: { c: 2, d: 1 }, b: 2 } };
     const key = shapeRowKeyFromPgRow(rel, pg);
     assert.equal(keylessShapeRowKey(rel, engine), key);
     assert.equal(keylessShapeRowKey(rel, stored), key);
+    // The circuit outputs a json string as JSON text and JSON null as "null".
+    assert.equal(keylessShapeRowKey(rel, { ...engine, j: '"s"' }), shapeRowKeyFromPgRow(rel, { ...pg, j: '"s"' }));
+    assert.equal(keylessShapeRowKey(rel, { ...engine, j: "null" }), shapeRowKeyFromPgRow(rel, { ...pg, j: "null" }));
     assert.notEqual(shapeRowKeyFromPgRow(rel, { ...pg, c: "19.91" }), key);
     assert.notEqual(shapeRowKeyFromPgRow(rel, { ...pg, j: '"x"' }), shapeRowKeyFromPgRow(rel, { ...pg, j: "null" }));
+    assert.notEqual(shapeRowKeyFromPgRow(rel, { ...pg, j: '"null"' }), shapeRowKeyFromPgRow(rel, { ...pg, j: "null" }));
+    // An own __proto__ member is data.
+    const protoKeys = ['{}', '{"__proto__": 1}', '{"__proto__": 2}'].map((j) => shapeRowKeyFromPgRow(rel, { ...pg, j }));
+    assert.equal(new Set(protoKeys).size, 3);
   });
 
   it("leaves keys of keyed tables as Postgres's text", () => {
@@ -211,11 +221,14 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
 
     await admin.query(`INSERT INTO "${table}" (${COLS}) VALUES
       (5, 0.00, 0.25, 3, '{"q": 1,  "p": 2}', '{f}', '{{7}}'),
-      (6, 7.10, 1, 4, '[]', '{t,t}', '{8}')`);
+      (6, 7.10, 1, 4, '[]', '{t,t}', '{8}'),
+      (7, 4.50, 2, 5, '"s"', '{f}', '{9}'),
+      (8, 3.30, 3, 6, 'null', '{t}', '{10}')`);
     await settle(plain, await wanted());
     await settle(withSubquery, await wanted());
 
-    await admin.query(`DELETE FROM "${table}" WHERE n IN (1, 2, 5)`);
+    await admin.query(`DELETE FROM "${table}" WHERE n IN (1, 2, 5, 7)`);
+    await admin.query(`UPDATE "${table}" SET r = 4 WHERE n = 8`);
     await admin.query(`UPDATE "${table}" SET n = 30 WHERE n = 3`);
     await admin.query(`UPDATE "${table}" SET c = 8.20, j = '{"k": 1, "e": 2}' WHERE n = 6`);
     const want = await wanted();
