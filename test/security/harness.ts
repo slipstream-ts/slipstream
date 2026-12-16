@@ -38,8 +38,8 @@ export function knownGap(reason: string): { todo?: string } {
 /** `SECURITY_SERVER_RUNTIME=bun` runs the server under Bun. The tests always run on Node. */
 export const SERVER_RUNTIME = process.env.SECURITY_SERVER_RUNTIME ?? "node";
 
-function serverCommand(): string {
-  return SERVER_RUNTIME === "node" ? process.execPath : SERVER_RUNTIME;
+function serverCommand(runtime: string): string {
+  return runtime === "node" ? process.execPath : runtime;
 }
 
 export function sleep(ms: number): Promise<void> {
@@ -252,6 +252,11 @@ export interface TargetOptions {
    * an older release, to start it on storage the present one will then take over.
    */
   root?: string;
+  /**
+   * Run this one server on another runtime than `SERVER_RUNTIME` (`"node"` or `"bun"`), to
+   * start one runtime on storage the other one wrote.
+   */
+  runtime?: string;
   /** How long to wait for the first healthy answer. Default 30 s. */
   startTimeoutMs?: number;
   /**
@@ -379,8 +384,9 @@ export class TargetServer {
       if (/^(ELECTRIC_|DATABASE_URL$|SQLITE_PATH$|PORT$|HOST$)/.test(key)) continue;
       inherited[key] = value;
     }
-    const runtimeArgs = SERVER_RUNTIME === "node" ? (opts.nodeArgs ?? []) : [];
-    const proc = spawn(serverCommand(), [...runtimeArgs, path.join(opts.root ?? REPO_ROOT, "src/cli.ts")], {
+    const runtime = opts.runtime ?? SERVER_RUNTIME;
+    const runtimeArgs = runtime === "node" ? (opts.nodeArgs ?? []) : [];
+    const proc = spawn(serverCommand(runtime), [...runtimeArgs, path.join(opts.root ?? REPO_ROOT, "src/cli.ts")], {
       // Not the repo root: the CLI auto-discovers `electric.auth.ts` and `.env` in its cwd.
       cwd: storageDir,
       env: {

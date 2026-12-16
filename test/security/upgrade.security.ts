@@ -24,7 +24,9 @@
  * so that the cost of deploying it is a visible line in the diff.
  *
  * Needs a checkout of the release to upgrade from: `SECURITY_UPGRADE_FROM=<path to its root>`,
- * with its dependencies installed. Without the variable the file is skipped. CI checks out
+ * with its dependencies installed. `SECURITY_UPGRADE_FROM_RUNTIME=bun` (or `node`) runs that
+ * older server on another runtime than the present one, for a deploy that changes the runtime
+ * (the path may then be this checkout itself). Without the variable the file is skipped. CI checks out
  * the commit named in `extended-tests.yml`.
  */
 
@@ -38,6 +40,8 @@ import { ShapeMirror, type Row } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
 const FROM = process.env.SECURITY_UPGRADE_FROM;
+/** The runtime of the older server, when the deploy also changes the runtime: `node` or `bun`. */
+const FROM_RUNTIME = process.env.SECURITY_UPGRADE_FROM_RUNTIME;
 const skip = !pgAvailable ? "no Postgres" : !FROM ? "set SECURITY_UPGRADE_FROM to a checkout of the release to upgrade from" : false;
 
 /** Names of definitions (see `definitions`) that a deploy is meant to make start over. */
@@ -154,7 +158,7 @@ function scenario(title: string, how: "SIGTERM" | "SIGKILL" | "rolling" | "rollb
       await admin.query(`INSERT INTO "${k}" SELECT g, 'k' || g, CASE WHEN g >= 9 THEN g + 0.5 ELSE g + 0.25 END FROM generate_series(1, 12) g`);
 
       // The older release: clients follow, rows change, the clients catch up.
-      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, root: FROM });
+      server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, root: FROM, runtime: FROM_RUNTIME });
       for (const def of defs) {
         const mirror = new ShapeMirror(() => server.port, def.params, def.route);
         followers.set(def.name, mirror);
@@ -198,7 +202,7 @@ function scenario(title: string, how: "SIGTERM" | "SIGKILL" | "rolling" | "rollb
             }
             await server.end("SIGTERM");
             await write(4);
-            server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: older, root: FROM });
+            server = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" }, resume: older, root: FROM, runtime: FROM_RUNTIME });
           }
         }
       } catch (err) {
