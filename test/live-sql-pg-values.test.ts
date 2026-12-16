@@ -186,6 +186,29 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     assert.throws(() => V.castJsonbValue(1, "int4", [], false, true), /cannot cast type json to integer/);
   });
 
+  it("rounds what is below a microsecond in interval and timestamp constants as Postgres does", () => {
+    // Answers measured on Postgres 16 (IntervalStyle iso_8601). A clock time rounds a half to
+    // the even side, a field with a unit keeps a half down, and an ISO 8601 field takes its
+    // fraction from the double of the whole number.
+    const intervals: Array<[text: string, want: string]> = [
+      ["-00:00:00.0000005", "PT0S"], ["00:00:00.0000015", "PT0.000002S"], ["00:00:00.0000025", "PT0.000002S"],
+      ["00:00:59.9999995", "PT1M"], ["0.0000005 seconds", "PT0S"], ["0.0000015 seconds", "PT0.000001S"],
+      ["-0.0000015 seconds", "PT-0.000001S"], ["0.0000025", "PT0.000002S"], ["0.9999995 seconds", "PT0.999999S"],
+      ["PT40.0000015S", "PT40.000002S"], ["PT0.0000005S", "PT0S"], ["0.5 us", "PT0S"], ["1.5 us", "PT0.000001S"],
+      ["0.0015 ms", "PT0.000001S"], ["1.0000035 hours", "PT1H0.0126S"], ["0.00006103515625 days", "PT5.273437S"],
+      ["-0.00006103515625 days", "PT-5.273437S"], ["1234567.3 days", "P1234567DT7H12M"], ["1.5 weeks", "P10DT12H"],
+      ["0.00006103515625 months", "PT2M38.203125S"], ["1.55 years", "P1Y7M"],
+      ["1 day 02:03:04.0000005", "P1DT2H3M4S"], ["3.0000005 seconds ago", "PT-3S"],
+    ];
+    for (const [text, want] of intervals) assert.equal(V.parseIntervalInput(text).toString(), want, text);
+    const timestamps: Array<[text: string, want: bigint]> = [
+      ["2000-01-01 00:00:00.0000005", 946684800000000n], ["2000-01-01 00:00:00.0000015", 946684800000002n],
+      ["2000-01-01 00:00:00.0000025", 946684800000002n], ["2000-01-01 23:59:59.9999995", 946771200000000n],
+      ["1999-12-31 12:00:00.1234565", 946641600123456n], ["2000-01-01 00:00:00.00000149", 946684800000001n],
+    ];
+    for (const [text, want] of timestamps) assert.equal(V.parseTemporalInput(text, "timestamp").micros, want, text);
+  });
+
   it("reads time, bytea and array constants the way Postgres does, or refuses them", () => {
     // Answers measured on Postgres 16 (TimeZone UTC). "ERR" is an input Postgres rejects.
     const read = (text: string, type: string): string => {
@@ -845,6 +868,14 @@ const ANSWERED: string[] = [
     "age(ts, timestamp '2000-01-01 00:00:00')", "d < date '2024-02-01'", "ts > '2024-03-01'",
     "tz >= '2024-03-10 06:30:00+00'", "iv > interval '1 day'", "d::text", "ts::text", "tz::text", "iv::text",
     "d = '2024-02-29'", "ts::date = d",
+    // Constants finer than a microsecond: a clock time, a field with a unit and an ISO 8601
+    // field are each rounded by a rule of their own.
+    "ts + interval '00:00:00.0000015'", "ts + interval '0.0000015 seconds'", "ts + interval 'PT40.0000015S'",
+    "ts - interval '-00:00:00.0000005'", "ts + '0.9999995'::interval", "ts + '00:00:59.9999995'",
+    "d + interval '0.00006103515625 days'", "iv + interval '1.5 us'", "iv - interval '0.0015 ms'",
+    "ts - timestamp '2024-01-01 00:00:00.0000025'", "ts - '2024-01-01 00:00:00.0000005'::timestamp",
+    "tz - timestamptz '2024-01-01 00:00:00.1234565+00'", "interval '00:00:00.0000015' > interval '0.0000015 seconds'",
+    "ts - interval '0.0000005 seconds' = ts", "iv + interval '00:00:00.0000025' > iv + interval '0.000002 seconds'",
   ].map(value),
   // Text: COLLATE "C" is computed, and so is a column that has it.
   ...[

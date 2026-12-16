@@ -1059,6 +1059,17 @@ export function makeTemporal(micros: bigint, kind: SqlTemporalKind): SqlTimestam
   return new SqlTimestamp(formatTemporal(micros, kind), micros, kind);
 }
 
+/**
+ * The digits after the point of a clock time's seconds, in microseconds, as Postgres'
+ * ParseFractionalSecond reads them: past six digits it multiplies the double by a million and
+ * rounds a half to the even side, so `.0000005` is 0, `.0000015` is 2 and `.0000025` is 2.
+ * The result can be a whole second (`.9999995`).
+ */
+function fractionalSecondMicros(digits: string): number {
+  if (digits.length <= 6) return Number(digits.padEnd(6, "0") || "0");
+  return roundHalfEven(Number(`0.${digits}`) * 1_000_000);
+}
+
 const TEMPORAL_RE =
   /^(\d{4,7})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*(Z|[+-]\d{1,2}(?::?\d{2}(?::?\d{2})?)?)?)?(?:\s+(BC|AD))?$/i;
 
@@ -1091,11 +1102,7 @@ function parseTemporalMicros(
   const hour = Number(m[4]);
   const minute = Number(m[5]);
   const second = m[6] === undefined ? 0 : Number(m[6]);
-  let frac = 0;
-  if (m[7] !== undefined) {
-    frac = Number(m[7].slice(0, 6).padEnd(6, "0"));
-    if (m[7].length > 6 && m[7].charCodeAt(6) >= 53) frac += 1;
-  }
+  const frac = m[7] === undefined ? 0 : fractionalSecondMicros(m[7]);
   // Postgres' time_overflows(): second 60 is read as the next minute, and the whole time may
   // be 24:00:00 but nothing past it.
   if (hour > 24 || minute > 59 || second > 60) return null;
@@ -1318,16 +1325,19 @@ const TIME_UNIT_MICROS: Record<string, bigint> = {
   h: 3_600_000_000n,
 };
 
-/** `text` (a decimal number) times `unit`, rounded to a whole number half away from zero. */
-function decimalTimes(text: string, unit: bigint): bigint {
-  const negative = text.startsWith("-");
-  const body = text.replace(/^[+-]/, "");
-  const [whole = "", frac = ""] = body.split(".");
-  const scaled = BigInt((whole || "0") + frac) * unit;
-  const div = 10n ** BigInt(frac.length);
-  let q = scaled / div;
-  if ((scaled % div) * 2n >= div) q += 1n;
-  return negative ? -q : q;
+/**
+ * Postgres' AdjustFractMicroseconds: `frac` (smaller than 1) of `scale` microseconds. It
+ * multiplies the doubles, drops what is below a microsecond and takes one more only past a
+ * half, so `0.0000005 seconds` is nothing and `0.0000015 seconds` is 1 microsecond.
+ */
+function fractionMicros(frac: number, scale: number): bigint {
+  if (frac === 0) return 0n;
+  const product = frac * scale;
+  let micros = Math.trunc(product);
+  const rest = product - micros;
+  if (rest > 0.5) micros++;
+  else if (rest < -0.5) micros--;
+  return BigInt(micros);
 }
 
 interface IntervalParts {
@@ -1336,28 +1346,52 @@ interface IntervalParts {
   micros: bigint;
 }
 
-function addIntervalField(parts: IntervalParts, numberText: string, unit: string): void {
+/**
+ * Adds one field of an interval constant. As in Postgres' DecodeInterval, the digits before
+ * the point are a whole number and the digits after it a double of their own, which is
+ * multiplied into the smaller units. An ISO 8601 field (`iso`) is read as one double instead
+ * and its fraction is what is left after the whole part is taken off (ParseISO8601Number), so
+ * `PT40.0000015S` is 40.000002 seconds where `40.0000015 seconds` is 40.000001.
+ */
+function addIntervalField(parts: IntervalParts, numberText: string, unit: string, iso = false): void {
+  let wholeMicros: bigint;
+  let whole: number;
+  let frac: number;
+  if (iso) {
+    const value = Number(numberText);
+    if (!Number.isFinite(value) || Math.abs(value) >= 9.3e18) fail("interval field value out of range");
+    whole = Math.trunc(value);
+    frac = value - whole;
+    wholeMicros = BigInt(whole);
+  } else {
+    const negative = numberText.startsWith("-");
+    const body = numberText.replace(/^[+-]/, "");
+    const dot = body.indexOf(".");
+    const wholeText = (dot < 0 ? body : body.slice(0, dot)) || "0";
+    const fracText = dot < 0 ? "" : body.slice(dot + 1);
+    const fracSize = fracText === "" ? 0 : Number(`0.${fracText}`);
+    frac = negative ? -fracSize : fracSize;
+    wholeMicros = negative ? -BigInt(wholeText) : BigInt(wholeText);
+    whole = Number(wholeMicros);
+  }
   const timeUnit = TIME_UNIT_MICROS[unit];
   if (timeUnit !== undefined) {
-    parts.micros += decimalTimes(numberText, timeUnit);
+    parts.micros += wholeMicros * timeUnit + fractionMicros(frac, Number(timeUnit));
     return;
   }
-  const value = Number(numberText);
-  if (!Number.isFinite(value)) fail("interval field value out of range");
-  const whole = Math.trunc(value);
-  const frac = value - whole;
+  if (Math.abs(whole) > 2147483647) fail("interval field value out of range");
   /** Postgres' AdjustFractDays: whole days out of `f * scale`, the rest into the time part. */
   const fractionOfDays = (f: number, scale: number): void => {
     if (f === 0) return;
     const d = f * scale;
     const extra = Math.trunc(d);
     parts.days += extra;
-    parts.micros += BigInt(roundHalfEven((d - extra) * MICROS_PER_DAY_N));
+    parts.micros += fractionMicros(d - extra, MICROS_PER_DAY_N);
   };
   switch (unit) {
     case "d":
       parts.days += whole;
-      if (frac !== 0) parts.micros += BigInt(roundHalfEven(frac * MICROS_PER_DAY_N));
+      parts.micros += fractionMicros(frac, MICROS_PER_DAY_N);
       return;
     case "w":
       parts.days += whole * 7;
@@ -1396,7 +1430,7 @@ function parseIntervalParts(text: string): IntervalParts | null {
     if (!m || s === "P" || s.endsWith("T")) return null;
     const units = ["y", "mon", "w", "d", "h", "min", "s"];
     for (let i = 0; i < units.length; i++) {
-      if (m[i + 1] !== undefined) addIntervalField(parts, m[i + 1]!, units[i]!);
+      if (m[i + 1] !== undefined) addIntervalField(parts, m[i + 1]!, units[i]!, true);
     }
     return parts;
   }
@@ -1416,7 +1450,12 @@ function parseIntervalParts(text: string): IntervalParts | null {
       const sign = clock[1] === "-" ? "-" : "";
       addIntervalField(parts, sign + clock[2]!, "h");
       addIntervalField(parts, sign + clock[3]!, "min");
-      if (clock[4] !== undefined) addIntervalField(parts, sign + clock[4], "s");
+      if (clock[4] !== undefined) {
+        // The seconds of a clock time are read as a time of day is, not as a `seconds` field.
+        const [seconds = "0", fraction = ""] = clock[4].split(".");
+        const micros = BigInt(seconds) * 1_000_000n + BigInt(fractionalSecondMicros(fraction));
+        parts.micros += sign === "-" ? -micros : micros;
+      }
       continue;
     }
     if (INTERVAL_NUMBER_RE.test(tok)) {
