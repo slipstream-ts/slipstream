@@ -1258,7 +1258,7 @@ export function evalSqlExpr(
     const isLeast = node.MinMaxExpr.op === "IS_LEAST";
     // Every argument is converted to the common type before any two are compared:
     // `greatest(2, '10.0', 0.0)` compares three numerics, not the text '10.0' with 2.
-    const commonType = staticTypeOf(node, ctx.layout);
+    const commonType = branchTypeOf(node, ctx.layout);
     let best: unknown = null;
     for (const arg of node.MinMaxExpr.args ?? []) {
       const v = widenToStaticType(evalSqlExpr(arg, tuple, ctx), commonType);
@@ -1284,20 +1284,26 @@ export function evalSqlExpr(
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
     const elementNodes = node.A_ArrayExpr.elements ?? [];
     const elements = elementNodes.map((e) => evalSqlExpr(e, tuple, ctx));
-    // The elements of an array have one type: `ARRAY[1, 0.5]` is a numeric array.
-    let type = staticCommonType(elementNodes, ctx.layout);
+    // The elements of an array have one type: `ARRAY[1, 0.5]` is a numeric array, and so is
+    // `ARRAY[[1, 2], [3, 0.5]]`.
+    let type = staticArrayElementType(node, ctx.layout);
     if (type === undefined) {
       // Not known before the row is read: the widest number among the values, if all are numbers.
       type = "unknown";
-      for (const el of elements) {
-        if (el === null || el === undefined) continue;
-        const t = runtimeStaticType(el);
-        if (!isSqlNumber(el)) return elements;
-        if (type === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[type]!) type = t;
-      }
+      let allNumbers = true;
+      mapArrayLiteral(elementNodes, elements, (el) => {
+        if (el === null || el === undefined) return el;
+        if (!isSqlNumber(el)) allNumbers = false;
+        else {
+          const t = runtimeStaticType(el);
+          if (type === "unknown" || NUMBER_TYPE_RANK[t]! > NUMBER_TYPE_RANK[type as string]!) type = t;
+        }
+        return el;
+      });
+      if (!allNumbers) return elements;
     }
     return isNumberStaticType(type) || isTemporalStaticType(type)
-      ? elements.map((el) => widenToStaticType(el, type))
+      ? mapArrayLiteral(elementNodes, elements, (el) => widenToStaticType(el, type))
       : elements;
   }
 
@@ -1951,12 +1957,17 @@ function staticArithmeticType(op: string, l: StaticType, r: StaticType): StaticT
 }
 
 /** The common type of the branches of a COALESCE, CASE, GREATEST or LEAST. */
-function staticCommonType(nodes: Array<Node | undefined>, layout: RowLayout): StaticType | undefined {
+function staticCommonType(
+  nodes: Array<Node | undefined>,
+  layout: RowLayout,
+  skipUntyped = false
+): StaticType | undefined {
   let common: StaticType = "unknown";
   for (const node of nodes) {
     // An untyped bind parameter takes its type from the other branches.
     const t = node ? staticTypeOf(node, layout) : "unknown";
     if (t === undefined && node && "ParamRef" in node) continue;
+    if (t === undefined && skipUntyped) continue;
     if (t === undefined) return undefined;
     if (t === "unknown" || t === common) continue;
     if (common === "unknown") common = t;
@@ -1975,7 +1986,7 @@ const FLOAT_RESULT_FUNCTIONS = new Set([
 ]);
 const INT4_RESULT_FUNCTIONS = new Set([
   "length", "char_length", "character_length", "octet_length", "bit_length", "position", "strpos", "ascii",
-  "array_length", "cardinality", "ntile",
+  "array_length", "cardinality", "ntile", "num_nulls", "num_nonnulls", "array_position",
 ]);
 const INT8_RESULT_FUNCTIONS = new Set(["count", "row_number", "rank", "dense_rank"]);
 
@@ -2077,10 +2088,19 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
       if (normalizeComparisonOp(op) || op === "||" || op === "~~" || op === "!~~" || op === "~~*" || op === "!~~*") {
         result = "other";
       } else if (!expr.lexpr) {
-        result = (op === "-" || op === "+") && r !== "unknown" ? r : undefined;
+        if ((op === "-" || op === "+") && r !== "unknown") result = r;
+        else if (op === "~" && (r === "int2" || r === "int4" || r === "int8")) result = r;
       } else if (["+", "-", "*", "/", "%", "^"].includes(op)) {
         const l = staticTypeOf(expr.lexpr, layout);
         result = l !== undefined && r !== undefined ? staticArithmeticType(op, l, r) : undefined;
+      } else if (["&", "|", "#", "<<", ">>"].includes(op)) {
+        // Bit operators on integers: the wider operand's type, and the left one's for a shift.
+        const isInt = (t: StaticType | undefined) => t === "int2" || t === "int4" || t === "int8";
+        const l = staticTypeOf(expr.lexpr, layout);
+        if (op === "<<" || op === ">>") result = isInt(l) ? l : undefined;
+        else if (isInt(l) && isInt(r)) result = NUMBER_TYPE_RANK[l!]! >= NUMBER_TYPE_RANK[r!]! ? l : r;
+        else if (isInt(l) && r === "unknown") result = l;
+        else if (isInt(r) && l === "unknown") result = r;
       }
     } else if (expr.kind === "AEXPR_NULLIF") {
       const l = expr.lexpr ? staticTypeOf(expr.lexpr, layout) : undefined;
@@ -2105,9 +2125,31 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
     result = staticCommonType(branches, layout);
   } else if ("FuncCall" in node && node.FuncCall) {
     result = staticFunctionType(node.FuncCall, layout);
+  } else if ("A_Indirection" in node && node.A_Indirection?.arg) {
+    result = staticIndirectionType(node.A_Indirection.arg, node.A_Indirection.indirection ?? [], layout);
   }
   staticTypeCache.set(node, { layout, result });
   return result;
+}
+
+/** The type of `(array)[n]`, of `(ROW(a, b)).f1`, and of a jsonb subscript. */
+function staticIndirectionType(arg: Node, steps: Node[], layout: RowLayout): StaticType | undefined {
+  if (steps.length === 0) return staticTypeOf(arg, layout);
+  const first = steps[0]!;
+  if (steps.length === 1 && "String" in first && "RowExpr" in arg && arg.RowExpr) {
+    const field = /^f([1-9][0-9]*)$/.exec(extractPgString(first) ?? "");
+    const element = field ? (arg.RowExpr.args ?? [])[Number(field[1]) - 1] : undefined;
+    const type = element ? staticTypeOf(element, layout) : undefined;
+    // A field written as an untyped literal is a text field.
+    return type === "unknown" ? "other" : type;
+  }
+  if (!steps.every((step) => "A_Indices" in step && step.A_Indices)) return undefined;
+  // A jsonb subscript gives jsonb, and a slice gives an array.
+  if (isJsonTypedExpr(arg, layout)) return "other";
+  if (steps.some((step) => "A_Indices" in step && step.A_Indices?.is_slice)) return "other";
+  const element = staticArrayElementType(arg, layout);
+  // An array of untyped literals is a text array.
+  return element === "unknown" ? "other" : element;
 }
 
 const TEXT_CAST_TYPES = new Set(["text", "varchar", "bpchar", "char", "character", "name"]);
@@ -2191,8 +2233,13 @@ function isJsonTypedExpr(node: Node, layout: RowLayout): boolean {
 
 /** The element type of an array expression, where the expression itself says it. */
 function staticArrayElementType(node: Node, layout: RowLayout): StaticType | undefined {
+  const elementOfName = (name: string | undefined): StaticType | undefined =>
+    name !== undefined && name.endsWith("[]") ? staticTypeOfName(name.slice(0, -2)) : undefined;
+  const declared = declaredStaticTypeNames.get(node);
+  if (declared !== undefined) return elementOfName(declared);
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
-    return staticCommonType(node.A_ArrayExpr.elements ?? [], layout);
+    // `ARRAY[[1, 2], [3, 0.5]]` has one element type for all of its rows.
+    return staticCommonType(arrayLiteralLeafNodes(node.A_ArrayExpr.elements ?? []), layout);
   }
   if ("TypeCast" in node && node.TypeCast?.typeName) {
     const tn = node.TypeCast.typeName;
@@ -2200,7 +2247,55 @@ function staticArrayElementType(node: Node, layout: RowLayout): StaticType | und
     const names = extractStringList(tn.names);
     return staticTypeOfName(names[names.length - 1]);
   }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (colName === null) return undefined;
+    const res = layout.resolve(qualifier, colName);
+    return res.kind === "local" || res.kind === "outer" ? elementOfName(res.typeName) : undefined;
+  }
+  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_OP" && node.A_Expr.lexpr && node.A_Expr.rexpr) {
+    if (extractQualifiedNameLast(node.A_Expr.name) !== "||") return undefined;
+    // `array || array`, `array || element`, `element || array`: see `concatArrayOperands`.
+    const sides = [node.A_Expr.lexpr, node.A_Expr.rexpr].map((side) => {
+      const element = staticArrayElementType(side, layout);
+      return { isArray: element !== undefined, type: element ?? staticTypeOf(side, layout) };
+    });
+    if (!sides.some((side) => side.isArray)) return undefined;
+    let common: StaticType = "unknown";
+    for (const { type } of sides) {
+      if (type === undefined) return undefined;
+      if (type === "unknown" || type === common) continue;
+      if (common === "unknown") common = type;
+      else if (isNumberStaticType(type) && isNumberStaticType(common)) {
+        if (NUMBER_TYPE_RANK[type]! > NUMBER_TYPE_RANK[common]!) common = type;
+      } else return undefined;
+    }
+    return common;
+  }
   return undefined;
+}
+
+/** The element expressions of an array literal, through the rows of a nested one. */
+function arrayLiteralLeafNodes(elements: Node[]): Node[] {
+  const out: Node[] = [];
+  for (const el of elements) {
+    if ("A_ArrayExpr" in el && el.A_ArrayExpr) out.push(...arrayLiteralLeafNodes(el.A_ArrayExpr.elements ?? []));
+    else out.push(el);
+  }
+  return out;
+}
+
+/** Applies `fn` to each element value of an array literal, through the rows of a nested one. */
+function mapArrayLiteral(nodes: Node[], values: unknown[], fn: (v: unknown) => unknown): unknown[] {
+  return values.map((v, i) => {
+    const el = nodes[i];
+    return el && "A_ArrayExpr" in el && el.A_ArrayExpr && Array.isArray(v)
+      ? mapArrayLiteral(el.A_ArrayExpr.elements ?? [], v, fn)
+      : fn(v);
+  });
 }
 
 /** Whether a NULL operand of `||` next to an array is an element or an array. */
@@ -2288,13 +2383,49 @@ export function staticNumberTypeName(node: Node, layout: RowLayout): string | un
   return isNumberStaticType(type) || isTemporalStaticType(type) ? type : undefined;
 }
 
+/** A type name, when it names a number, date or timestamp type. */
+export function numberOrTimeTypeName(name: string | undefined): string | undefined {
+  const type = staticTypeOfName(name);
+  return isNumberStaticType(type) || isTemporalStaticType(type) ? name : undefined;
+}
+
 /**
  * Converts the value a COALESCE, CASE, GREATEST or LEAST picked to the number type its
  * branches have in common: `coalesce(i, 0.5)` is a numeric on every row, so `/ 2` after it
  * divides as numerics also where `i` was taken.
  */
 function toBranchType(val: unknown, node: Node, layout: RowLayout): unknown {
-  return widenToStaticType(val, staticTypeOf(node, layout));
+  return widenToStaticType(val, branchTypeOf(node, layout));
+}
+
+const typedBranchesCache = new WeakMap<Node, { layout: RowLayout; result: StaticType | undefined }>();
+
+/**
+ * The type a COALESCE, CASE, GREATEST or LEAST converts its branches to. Where the engine
+ * cannot tell the type of one branch (a function it has no result type for, a column of a
+ * recursive CTE), this is the common type of the branches it can tell: in
+ * `coalesce(n, 0.5)` a value of `n` is then still made a numeric. The result is too narrow
+ * only when the branch without a type is wider than every other one.
+ */
+function branchTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
+  const whole = staticTypeOf(node, layout);
+  if (whole !== undefined) return whole;
+  const cached = typedBranchesCache.get(node);
+  if (cached && cached.layout === layout) return cached.result;
+  let branches: Array<Node | undefined> = [];
+  if ("CoalesceExpr" in node && node.CoalesceExpr) branches = node.CoalesceExpr.args ?? [];
+  else if ("MinMaxExpr" in node && node.MinMaxExpr) branches = node.MinMaxExpr.args ?? [];
+  else if ("CaseExpr" in node && node.CaseExpr) {
+    for (const when of node.CaseExpr.args ?? []) {
+      if ("CaseWhen" in when && when.CaseWhen) branches.push(when.CaseWhen.result);
+    }
+    branches.push(node.CaseExpr.defresult);
+  }
+  const partial = staticCommonType(branches, layout, true);
+  // With no typed branch at all there is nothing to convert to: an untyped literal stays text.
+  const result = isNumberStaticType(partial) || isTemporalStaticType(partial) ? partial : undefined;
+  typedBranchesCache.set(node, { layout, result });
+  return result;
 }
 
 /** The number type a value has at run time ("unknown" for a string, which may be untyped). */

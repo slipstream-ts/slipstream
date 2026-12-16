@@ -73,6 +73,7 @@ import {
   equalityKey,
   isFloatExpr,
   staticNumberTypeName,
+  numberOrTimeTypeName,
   declareStaticTypeName,
   differsFromColumnType,
   isFloatTypeName,
@@ -1798,6 +1799,12 @@ function compileRecursiveCte(
   const outColNames = anchorRel.outputColumns.map(
     (c, idx) => colAliases?.[idx] ?? c.name
   );
+  // A column of a recursive CTE has the type of the non-recursive term's column. Only number
+  // and date/time types are carried: they decide how the column is computed with.
+  const outColTypes = outColNames.map((_name, idx) => {
+    const slot = anchorRel.layout.slots[idx];
+    return slot?.index === idx ? numberOrTimeTypeName(slot.typeName) : undefined;
+  });
 
   // Collect all physical base tables referenced in `recursiveStmt` (excluding `cteName`)
   const recTables = new Set<string>();
@@ -1884,6 +1891,7 @@ function compileRecursiveCte(
           const stepOut = evaluateOneRecursiveStep(
             cteName,
             outColNames,
+            outColTypes,
             workingTable,
             recursiveStmt,
             baseSnapshot,
@@ -1930,19 +1938,21 @@ function compileRecursiveCte(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(outColTypes[idx] ? { typeName: outColTypes[idx] } : {}),
   }));
 
   return {
     stream: fixedPointStream,
     layout: new RowLayout(slots, { parent: env.domain.outerLayout }),
     outerSlotMap: new Map(),
-    outputColumns: outColNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: outColNames.map((name, idx) => ({ name, typeName: outColTypes[idx] ?? "text" })),
   };
 }
 
 function evaluateOneRecursiveStep(
   cteName: string,
   cteColNames: readonly string[],
+  cteColTypes: ReadonlyArray<string | undefined>,
   workingTuples: readonly TupleValues[],
   recursiveStmt: SelectStmt,
   baseSnapshot: ReadonlyMap<string, TupleValues[]>,
@@ -1968,6 +1978,7 @@ function evaluateOneRecursiveStep(
     tableAlias: cteName,
     name,
     index: idx,
+    ...(cteColTypes[idx] ? { typeName: cteColTypes[idx] } : {}),
   }));
   const workingRel: CompiledRelation = {
     stream: workingInput,
@@ -4115,6 +4126,7 @@ function attachExpressionSublinks(
         sl.subLinkType ?? "EXPR_SUBLINK",
         env
       );
+      declareStaticTypeName(wrapperNode, sublinkResultTypeName(sl.subLinkType, subCompiled));
 
       const curOnZero = curRel.stream.pipe(
         map(([ck, tup]) => ["0", [ck, tup] as [string, TupleValues]] as KeyValue<
@@ -4203,6 +4215,7 @@ function attachExpressionSublinks(
       sl.subLinkType ?? "EXPR_SUBLINK",
       env
     );
+    declareStaticTypeName(wrapperNode, sublinkResultTypeName(sl.subLinkType, subCompiled));
 
     const outerByDomainKey = curRel.stream.pipe(
       map(([ck, tup]) => {
@@ -4493,6 +4506,19 @@ function defaultEmptySublinkValue(subLinkType: string): SublinkRuntimeValue {
     default:
       return EMPTY_SCALAR_SUBLINK;
   }
+}
+
+/**
+ * The type of what a subquery expression gives: of its one column for a scalar subquery
+ * (`coalesce((SELECT max(i) FROM t), 0.5)` is then a numeric), a boolean for EXISTS, IN, ANY
+ * and ALL. Undefined where the engine has no type for the column.
+ */
+function sublinkResultTypeName(subLinkType: string | undefined, subRel: CompiledRelation): string | undefined {
+  const kind = subLinkType ?? "EXPR_SUBLINK";
+  if (kind === "EXISTS_SUBLINK" || kind === "ANY_SUBLINK" || kind === "ALL_SUBLINK") return "bool";
+  if (kind !== "EXPR_SUBLINK" || subRel.outputColumns.length !== 1) return undefined;
+  const slot = subRel.layout.slots[0];
+  return slot?.index === 0 ? slot.typeName : undefined;
 }
 
 function summarizeSubqueryStream(
