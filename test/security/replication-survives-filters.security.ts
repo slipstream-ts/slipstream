@@ -46,6 +46,8 @@ interface Case {
   stops?: boolean;
   /** Also end the server and start it again on the same storage. */
   restart?: boolean;
+  /** Runs before the server starts, to give the rows other values. */
+  before?: string;
 }
 
 const ZERO = `UPDATE {t} SET i = 0, note = 'y' WHERE id = 1`;
@@ -75,6 +77,13 @@ const CASES: Case[] = [
     live: `${JOINED} t.d::timestamp > '2020-01-01'`,
     write: `UPDATE {t} SET d = '0044-03-15 BC', note = 'y' WHERE id = 2`,
     stops: true,
+  },
+  {
+    name: "live query, joined table: a text date in another valid form",
+    live: `${JOINED} t.tx::date > '2000-01-01'`,
+    write: `UPDATE {t} SET tx = 'January 8, 1999', note = 'y' WHERE id = 2`,
+    stops: true,
+    before: `UPDATE {t} SET tx = '2024-01-01'`,
   },
   // The failing expression is the join key itself.
   { name: "live query, join key: o.id = 10 / t.i", live: `SELECT o.id FROM {o} o JOIN {t} t ON o.id = 10 / t.i`, write: ZERO, stops: true },
@@ -153,6 +162,7 @@ describe("replication survives a filter that fails on a later row", { skip: !pgA
         await admin.query(`CREATE TABLE "${control}" (id int PRIMARY KEY, v int)`);
         await admin.query(`INSERT INTO "${control}" VALUES (1, 0)`);
 
+        if (c.before) await admin.query(fill(c.before));
         server = first = await TargetServer.start({ env: { ELECTRIC_INSECURE: "true" } });
         const target = c.shape
           ? `/v1/shape?${qs({ table: t, where: fill(c.shape), offset: "-1" })}`
