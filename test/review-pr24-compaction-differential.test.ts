@@ -16,7 +16,6 @@ import type {
   ShapeLogStore,
   StoredLogEntry,
 } from "../src/storage/interface.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import {
   isChangeMessage,
@@ -97,7 +96,7 @@ function makeScenario(seed: number): Scenario {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr24-compact-"));
   const sqlitePath = path.join(dir, "log.sqlite");
   const stores: Scenario["stores"] = [
-    { name: "memory", store: new MemoryShapeLogStore() },
+    { name: "memory", store: new SqliteShapeLogStore(":memory:") },
     { name: "sqlite", store: new SqliteShapeLogStore(sqlitePath) },
   ];
   for (const { store } of stores) {
@@ -344,6 +343,8 @@ describe("Compaction differential (memory vs SQLite vs uncompacted replay)", () 
             if (
               purgeTombstones &&
               lastHeadOffset !== null &&
+              // A snapshot-only head has no WAL deletes. Its earlier pages must still resume.
+              !lastHeadOffset.startsWith("0_") &&
               (minValid === "-1" || compareOffsets(lastHeadOffset, minValid) > 0)
             ) {
               minValid = lastHeadOffset;

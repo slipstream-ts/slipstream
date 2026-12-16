@@ -16,8 +16,8 @@ import path from "node:path";
 import { duplexPair } from "node:stream";
 import { describe, it } from "node:test";
 import tls from "node:tls";
-import { ShapeInstance } from "../src/engine/shape-instance.ts";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
+import type { ShapeHandleView } from "../src/live/shape-adapter.ts";
 import { createElectricHttpHandler } from "../src/http/handler.ts";
 import { WorkerSnapshotProvider } from "../src/pg/snapshot-worker.ts";
 import {
@@ -25,7 +25,6 @@ import {
   PostgresSnapshotProvider,
   PostgresWireClient,
 } from "../src/pg/wire.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   CommittedTransaction,
@@ -234,8 +233,8 @@ describe("1. Cloud Postgres TLS Negotiation (SSLRequest + node:tls)", () => {
 });
 
 describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () => {
-  it("returns byte-for-byte identical JSON across MemoryShapeLogStore and SqliteShapeLogStore including post-compaction", async () => {
-    const memStore = new MemoryShapeLogStore();
+  it("returns byte-for-byte identical JSON from readChunk and readChunkRaw including post-compaction", async () => {
+    const memStore = new SqliteShapeLogStore(":memory:");
     const sqlStore = new SqliteShapeLogStore(":memory:");
 
     const def: ShapeDefinition = {
@@ -249,32 +248,16 @@ describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () =
       title: `Item #${i + 1} "quoted" & UTF-8 🚀`,
     }));
 
-    const memShape = new ShapeInstance({
-      handle: "h-mem",
-      shapeKey: "k-1",
-      definition: def,
-      store: memStore,
-    });
-    const sqlShape = new ShapeInstance({
-      handle: "h-sql",
-      shapeKey: "k-1",
-      definition: def,
-      store: sqlStore,
-    });
-
     const pgSnapshot = { xmin: 100n, xmax: 105n, xipList: [102n] };
-    memShape.seedFromSnapshot({
-      relation: ITEMS_REL,
-      lsn: 500n,
-      pgSnapshot,
-      rows,
-    });
-    sqlShape.seedFromSnapshot({
-      relation: ITEMS_REL,
-      lsn: 500n,
-      pgSnapshot,
-      rows,
-    });
+    const snapProvider = {
+      async queryTableSnapshot() {
+        return { relation: ITEMS_REL, lsn: 500n, pgSnapshot, rows };
+      },
+    };
+    const memMgr = new ShapeManager({ store: memStore, snapshotProvider: snapProvider });
+    const sqlMgr = new ShapeManager({ store: sqlStore, snapshotProvider: snapProvider });
+    const memShape = await memMgr.getOrCreateShape(def);
+    const sqlShape = await sqlMgr.getOrCreateShape(def);
 
     const memParsed = memShape.readChunk("-1", 10_000)!;
     const memRaw = memShape.readChunkRaw("-1", 10_000)!;
@@ -310,13 +293,13 @@ describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () =
         },
       ],
     };
-    memShape.applyChanges(tx, tx.changes);
-    sqlShape.applyChanges(tx, tx.changes);
+    await memMgr.applyTransaction(tx);
+    await sqlMgr.applyTransaction(tx);
 
-    memShape.compact({ keepTailCount: 0 });
-    sqlShape.compact({ keepTailCount: 0 });
+    memMgr.compactAll({ keepTailCount: 0 });
+    sqlMgr.compactAll({ keepTailCount: 0 });
 
-    const readAllRaw = (inst: ShapeInstance) => {
+    const readAllRaw = (inst: ShapeHandleView) => {
       const items: unknown[] = [];
       let cursor = "-1";
       while (true) {
@@ -337,8 +320,9 @@ describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () =
     assert.equal(updatedItem1?.value?.title, "Updated Title After WAL");
 
     // Verify large chunk (>512 items) HTTP ReadableStream assembly in handler.ts
+    const httpStore = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({
-      store: sqlStore,
+      store: httpStore,
       snapshotProvider: {
         async queryTableSnapshot() {
           return { relation: ITEMS_REL, lsn: 500n, pgSnapshot, rows };
@@ -353,13 +337,14 @@ describe("2. Zero-Copy Pre-Serialized JSON Chunk Streaming (readChunkRaw)", () =
     const bodyArr = (await resp.json()) as unknown[];
     assert.equal(bodyArr.length, 651);
 
+    httpStore.close();
     sqlStore.close();
   });
 });
 
 describe("3. Per-Shape Fault Isolation in ShapeManager", () => {
   it("isolates a throwing shape to 409 must-refetch while sibling shapes keep replicating cleanly", async () => {
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const isolatedErrors: Array<{ handle: string; message: string }> = [];
 
     const snapshotProvider: SnapshotProvider = {
@@ -393,9 +378,9 @@ describe("3. Per-Shape Fault Isolation in ShapeManager", () => {
       replica: "default",
     });
 
-    // Inject an unexpected runtime fault into the shape's apply step
-    // (`applyChangesInRun` is what `ShapeManager.applyTransaction` calls).
-    brokenShape.applyChangesInRun = () => {
+    // Inject an unexpected runtime fault into the underlying LiveQueryInstance
+    const rawBroken = manager.liveQueryManager.getByHandle(brokenShape.handle)!;
+    rawBroken.applyTransaction = () => {
       throw new Error("Simulated corrupt shape state");
     };
 

@@ -39,7 +39,9 @@ function checkReachable(host: string, port: number): Promise<boolean> {
       sock.destroy();
       resolve(ok);
     };
-    sock.setTimeout(600, () => done(false));
+    // Generous: a busy machine running the whole suite can starve a test process for
+    // over half a second, and a refused connection still answers at once.
+    sock.setTimeout(5_000, () => done(false));
     sock.once("connect", () => done(true));
     sock.once("error", () => done(false));
   });

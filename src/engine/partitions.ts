@@ -172,6 +172,20 @@ export class PartitionRegistry {
     return { detachedRoots };
   }
 
+  /**
+   * Stops routing these partitions' changes to `rootKey` (they were detached from it or
+   * dropped). Mappings to another root, and the partitions' own entries, are kept.
+   */
+  removePartitionsFromRoot(rootKey: string, partitionKeys: Iterable<string>): void {
+    const set = this.rootToPartitions.get(rootKey);
+    for (const key of partitionKeys) {
+      set?.delete(key);
+      if (this.partitionToRoot.get(key) === rootKey) {
+        this.partitionToRoot.delete(key);
+      }
+    }
+  }
+
   getRootForPartition(partitionTableKey: string): string | undefined {
     return this.partitionToRoot.get(partitionTableKey);
   }
@@ -191,11 +205,6 @@ export class PartitionRegistry {
       this.rootRelations.size > 0 ||
       this.trackedHierarchyOids.size > 0
     );
-  }
-
-  /** `"schema.table"` of the partitioned table that `tableKey` is a partition of, if any. */
-  rootKeyOf(tableKey: string): string | undefined {
-    return this.partitionToRoot.get(tableKey);
   }
 
   /**

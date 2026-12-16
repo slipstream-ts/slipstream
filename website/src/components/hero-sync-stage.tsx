@@ -81,12 +81,12 @@ export function HeroSyncStage() {
         setPhase("to_pg");
       }, 650);
 
-      // 3. Postgres -> electric-ts
+      // 3. Postgres -> Slipstream
       schedule(() => {
         setPhase("to_electric");
       }, 1300);
 
-      // 4. electric-ts -> other client (blue sync arrow flows down)
+      // 4. Slipstream -> other client (blue sync arrow flows down)
       schedule(() => {
         setPhase("to_peer");
       }, 1950);
@@ -310,7 +310,7 @@ export function HeroSyncStage() {
 
         {renderInnerArrow(phase === "to_electric", "#5ea0ff")}
 
-        {/* 3. electric-ts */}
+        {/* 3. Slipstream */}
         <div className="flex items-center justify-center gap-2.5">
           <div
             className={`relative h-7 w-7 shrink-0 overflow-hidden rounded-full border transition-colors ${
@@ -335,7 +335,7 @@ export function HeroSyncStage() {
               electricActive ? "text-[#7fb2ff]" : "text-white"
             }`}
           >
-            electric-ts
+            Slipstream
           </div>
         </div>
       </div>
@@ -533,7 +533,7 @@ export function HeroSyncStage() {
             </h1>
 
             <p className="mt-6 max-w-[440px] text-[16px] leading-[1.6] text-zinc-400 sm:text-[17px]">
-              Zero-dependency TypeScript &amp; Node 24 re-implementation of{" "}
+              TypeScript &amp; Node 24 re-implementation of{" "}
               <span className="text-zinc-200">ElectricSQL v1</span>. Stream live
               PostgreSQL tables to your React app—with built-in auth, row-level
               security, and optimistic updates on one{" "}
@@ -603,10 +603,10 @@ export function HeroSyncStage() {
             </span>
           </div>
 
-          {/* DESKTOP (sm+): Narrow stacked server box in center; outer green arrows UP into Your Backend, bottom blue arrows DOWN from electric-ts */}
+          {/* DESKTOP (sm+): Narrow stacked server box in center; outer green arrows UP into Your Backend, bottom blue arrows DOWN from Slipstream */}
           <div className="hidden sm:block">
             <div className="relative h-[222px] w-full">
-              {/* Outer write arrows (UP from clients -> left/right of Your Backend) + bottom sync arrows (DOWN from electric-ts -> clients) */}
+              {/* Outer write arrows (UP from clients -> left/right of Your Backend) + bottom sync arrows (DOWN from Slipstream -> clients) */}
               <svg
                 viewBox="0 0 600 222"
                 preserveAspectRatio="none"
@@ -669,7 +669,7 @@ export function HeroSyncStage() {
                   }
                 />
 
-                {/* Bottom-left sync arrow: electric-ts -> straight down into Alec */}
+                {/* Bottom-left sync arrow: Slipstream -> straight down into Alec */}
                 <line
                   x1="228"
                   y1="186"
@@ -699,7 +699,7 @@ export function HeroSyncStage() {
                   }
                 />
 
-                {/* Bottom-right sync arrow: electric-ts -> straight down into Sam */}
+                {/* Bottom-right sync arrow: Slipstream -> straight down into Sam */}
                 <line
                   x1="372"
                   y1="186"

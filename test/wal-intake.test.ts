@@ -1,35 +1,27 @@
 /**
- * The WAL intake (#98): what is kept of a transaction while it arrives, and what
- * clients see of it afterwards.
+ * WAL intake (#98): a transaction's changes are routed while they arrive, so that
+ * changes nothing reads are never held, and a transaction that needs more memory
+ * than the budget costs the shapes and queries that read it instead of the process.
  *
- * The claim under test is equivalence. A server that lets unwanted changes go as
- * they arrive, keeps the wanted ones within a memory budget, spills the rest to a
- * file and applies them in small pieces must leave every shape and every live
- * query in exactly the state of a server that holds the whole transaction in
- * memory and applies it in one go. The differential tests drive both with the same
- * random pgoutput stream and compare the stored logs, row states, offsets and query
- * answers after every commit.
- *
- * The remaining tests cover what cannot be equivalent: changes that fit neither in
- * memory nor on disk (the shapes and queries that wanted them are dropped, nothing
- * else is), and shapes or queries that start to exist while a transaction is
- * arriving.
+ * Each test drives the real `PgOutputTransactionAssembler` with encoded pgoutput
+ * frames. Most of them run two engines side by side on the same stream: a
+ * reference that is handed each whole transaction at its commit, as before, and
+ * a subject that receives it through the intake.
  */
+
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { describe, it } from "node:test";
-import { ShapeManager } from "../src/engine/shape-manager.ts";
-import type { ShapeInstance } from "../src/engine/shape-instance.ts";
+import v8 from "node:v8";
 import {
   WalIntake,
   defaultTxMemoryBytes,
-  estimateChangeBytes,
-  removeStaleSpillFiles,
-  type WalIntakeEvent,
+  processHeapLimitBytes,
 } from "../src/engine/wal-intake.ts";
-import { LiveQueryManager } from "../src/live/live-query-manager.ts";
+import {
+  LiveQueryManager,
+  SnapshotWalBufferOverflowError,
+} from "../src/live/live-query-manager.ts";
+import type { LiveQueryInstance } from "../src/live/live-query-instance.ts";
 import {
   PgOutputTransactionAssembler,
   type TransactionChangeSink,
@@ -39,22 +31,26 @@ import {
   type PgOutputMessage,
   type TupleColumnValue,
 } from "../src/pg/pgoutput.ts";
-import type { ShapeLogStore } from "../src/storage/interface.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
 import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type {
   RelationInfo,
   RowData,
   ShapeDefinition,
   SnapshotProvider,
-  WalChange,
 } from "../src/types.ts";
 import { Rng } from "./fuzz/prng.ts";
 
 const SEED = Number(process.env.FUZZ_SEED ?? 98);
 const SCALE = Math.max(1, Number(process.env.FUZZ_SCALE ?? 1));
 
-function rel(oid: number, table: string, cols: Array<[string, string, number]>): RelationInfo {
+type Row = Record<string, string | null>;
+
+function rel(
+  oid: number,
+  table: string,
+  cols: Array<[string, string, number]>,
+  extra: Partial<RelationInfo> = {}
+): RelationInfo {
   return {
     oid,
     schema: "public",
@@ -66,893 +62,12 @@ function rel(oid: number, table: string, cols: Array<[string, string, number]>):
       typeName,
       typeMod: -1,
       isKey: idx === 0,
+      notNull: true,
       ...(idx === 0 ? { pkIndex: 0 } : {}),
     })),
+    ...extra,
   };
 }
-
-const itemsRel = rel(9101, "items", [
-  ["id", "int4", 23],
-  ["tenant", "text", 25],
-  ["n", "int4", 23],
-  ["val", "text", 25],
-]);
-const otherRel = rel(9102, "other", [
-  ["id", "int4", 23],
-  ["label", "text", 25],
-]);
-/** A table no shape and no query reads. */
-const ghostRel = rel(9103, "ghost", [
-  ["id", "int4", 23],
-  ["blob", "text", 25],
-]);
-const RELATIONS = [itemsRel, otherRel, ghostRel];
-const byTable = new Map(RELATIONS.map((r) => [r.table, r]));
-
-const SHAPE_DEFS: ShapeDefinition[] = [
-  { schema: "public", table: "items", replica: "default" },
-  { schema: "public", table: "items", where: "tenant = 'a'", replica: "default" },
-  { schema: "public", table: "items", where: "tenant = 'b'", replica: "full" },
-  { schema: "public", table: "items", where: "n > 50", replica: "default" },
-  { schema: "public", table: "items", where: "tenant = 'a' AND n < 20", replica: "default" },
-  { schema: "public", table: "items", where: "val LIKE 'x%'", columns: ["id", "val"], replica: "default" },
-  { schema: "public", table: "items", where: "tenant IN ('c', 'd') OR n = 7", replica: "full" },
-  { schema: "public", table: "other", replica: "default" },
-  { schema: "public", table: "other", where: "label = 'keep'", replica: "default" },
-];
-
-function emptySnapshots(withCatalog: boolean): SnapshotProvider {
-  const provider: SnapshotProvider = {
-    async queryTableSnapshot(def) {
-      return { relation: byTable.get(def.table)!, lsn: 10n, rows: [] };
-    },
-  };
-  if (withCatalog) {
-    provider.getRelationInfo = async (_schema, table) => byTable.get(table) ?? null;
-  }
-  return provider;
-}
-
-// ---------------------------------------------------------------------------
-// A random pgoutput stream over the three tables, with a model of their rows so
-// that updates and deletes carry the true old row (replica identity FULL).
-// ---------------------------------------------------------------------------
-
-function tuple(relation: RelationInfo, row: Record<string, string | null>): TupleColumnValue[] {
-  return relation.columns.map((col) => {
-    const value = row[col.name];
-    return value === null || value === undefined
-      ? { kind: "null" as const }
-      : { kind: "text" as const, value };
-  });
-}
-
-class Workload {
-  private readonly rows = new Map<string, Map<number, Record<string, string | null>>>(
-    RELATIONS.map((r) => [r.table, new Map()])
-  );
-  private nextId = 1;
-  private lsn = 100n;
-  private xid = 500;
-  private readonly rng: Rng;
-
-  constructor(seed: number) {
-    this.rng = new Rng(seed);
-  }
-
-  private randomRow(relation: RelationInfo, id: number): Record<string, string | null> {
-    const rng = this.rng;
-    if (relation === itemsRel) {
-      return {
-        id: String(id),
-        tenant: rng.pick(["a", "a", "b", "c", "d", "e", "z"]),
-        n: rng.bool(0.1) ? null : String(rng.int(0, 100)),
-        val: rng.pick(["x1", "xyz", "y", "plain", ""]) + (rng.bool(0.2) ? "é\"\\\n" : ""),
-      };
-    }
-    if (relation === otherRel) {
-      return { id: String(id), label: rng.pick(["keep", "drop", "keep", null]) };
-    }
-    return { id: String(id), blob: "g".repeat(rng.int(0, 40)) };
-  }
-
-  /** One transaction: Begin, `size` row changes (now and then a TRUNCATE), Commit. */
-  transaction(size: number, tables?: RelationInfo[]): PgOutputMessage[] {
-    const rng = this.rng;
-    this.lsn += 10n;
-    this.xid += 1;
-    const out: PgOutputMessage[] = [
-      { tag: "begin", finalLsn: this.lsn, commitTimestampUs: this.lsn, xid: this.xid },
-    ];
-    for (let i = 0; i < size; i++) {
-      const relation =
-        tables !== undefined
-          ? rng.pick(tables)
-          : rng.pick([itemsRel, itemsRel, itemsRel, itemsRel, otherRel, ghostRel]);
-      const table = this.rows.get(relation.table)!;
-      const roll = rng.next();
-      if (roll < 0.012 && tables === undefined) {
-        table.clear();
-        out.push({
-          tag: "truncate",
-          relationOids: [relation.oid],
-          cascade: false,
-          restartIdentity: false,
-        } as PgOutputMessage);
-        continue;
-      }
-      const existing = [...table.keys()];
-      if (roll < 0.45 || existing.length === 0) {
-        const id = this.nextId++;
-        const row = this.randomRow(relation, id);
-        table.set(id, row);
-        out.push({ tag: "insert", relationOid: relation.oid, newTuple: tuple(relation, row) });
-      } else if (roll < 0.82) {
-        // Recently written rows are changed again more often, so one transaction
-        // often inserts, updates and deletes the same row.
-        const id = rng.bool(0.6)
-          ? existing[existing.length - 1 - rng.int(0, Math.min(5, existing.length - 1))]!
-          : rng.pick(existing);
-        const oldRow = table.get(id)!;
-        const newRow = { ...this.randomRow(relation, id) };
-        if (rng.bool(0.3)) {
-          // Keep some columns, so a row can stay in a shape while it changes.
-          newRow[relation.columns[1]!.name] = oldRow[relation.columns[1]!.name]!;
-        }
-        table.set(id, newRow);
-        out.push({
-          tag: "update",
-          relationOid: relation.oid,
-          oldTupleType: "O",
-          oldTuple: tuple(relation, oldRow),
-          newTuple: tuple(relation, newRow),
-        });
-      } else {
-        const id = rng.pick(existing);
-        const oldRow = table.get(id)!;
-        table.delete(id);
-        out.push({
-          tag: "delete",
-          relationOid: relation.oid,
-          oldTupleType: "O",
-          oldTuple: tuple(relation, oldRow),
-        });
-      }
-    }
-    out.push({
-      tag: "commit",
-      flags: 0,
-      commitLsn: this.lsn,
-      endLsn: this.lsn,
-      commitTimestampUs: this.lsn,
-    });
-    return out;
-  }
-
-  get lastLsn(): bigint {
-    return this.lsn;
-  }
-
-  rowCount(table: string): number {
-    return this.rows.get(table)!.size;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// The two servers under comparison
-// ---------------------------------------------------------------------------
-
-interface ShapeArm {
-  store: ShapeLogStore;
-  manager: ShapeManager;
-  shapes: ShapeInstance[];
-  assembler: PgOutputTransactionAssembler;
-  intake: WalIntake | null;
-  events: WalIntakeEvent[];
-  totals: { dropped: number; spilled: number; received: number };
-  close(): void;
-}
-
-interface IntakeConfig {
-  maxMemoryBytes: number;
-  maxSpillBytes?: number;
-  chunkChanges: number;
-  applyChunkChanges: number;
-}
-
-async function shapeArm(opts: {
-  dir: string;
-  name: string;
-  sqlite: boolean;
-  withCatalog?: boolean;
-  /** Absent: the whole transaction in memory, applied in one piece (as before #98). */
-  intake?: IntakeConfig;
-  defs?: ShapeDefinition[];
-}): Promise<ShapeArm> {
-  const store: ShapeLogStore = opts.sqlite
-    ? new SqliteShapeLogStore(path.join(opts.dir, `${opts.name}.sqlite`))
-    : new MemoryShapeLogStore();
-  const manager = new ShapeManager({
-    store,
-    snapshotProvider: emptySnapshots(opts.withCatalog ?? true),
-    autoCompactThreshold: 0,
-    applyChunkChanges: opts.intake ? opts.intake.applyChunkChanges : 1_000_000_000,
-  });
-  const shapes: ShapeInstance[] = [];
-  for (const def of opts.defs ?? SHAPE_DEFS) {
-    shapes.push(await manager.getOrCreateShape(def));
-  }
-  const events: WalIntakeEvent[] = [];
-  const totals = { dropped: 0, spilled: 0, received: 0 };
-  let intake: WalIntake | null = null;
-  let assembler: PgOutputTransactionAssembler;
-  if (opts.intake) {
-    const spillDirectory = path.join(opts.dir, `${opts.name}-spill`);
-    intake = new WalIntake({
-      shapes: manager,
-      maxMemoryBytes: opts.intake.maxMemoryBytes,
-      maxSpillBytes: opts.intake.maxSpillBytes,
-      chunkChanges: opts.intake.chunkChanges,
-      spillDirectory,
-      onEvent: (event) => events.push(event),
-    });
-    const theIntake = intake;
-    assembler = new PgOutputTransactionAssembler({
-      onBegin: (xid) => theIntake.begin(xid),
-      onTransaction: async (tx) => {
-        assert.equal(tx.changes.length, 0, "the assembler must not keep changes it handed to a sink");
-        await theIntake.commit(tx);
-        const stats = theIntake.lastStats!;
-        totals.dropped += stats.dropped;
-        totals.spilled += stats.shapeChangesSpilled;
-        totals.received += stats.received;
-      },
-    });
-  } else {
-    assembler = new PgOutputTransactionAssembler({
-      onTransaction: (tx) => manager.applyTransaction(tx),
-    });
-  }
-  for (const relation of RELATIONS) assembler.seedRelation(relation);
-  return {
-    store,
-    manager,
-    shapes,
-    assembler,
-    intake,
-    events,
-    totals,
-    close: () => store.close?.(),
-  };
-}
-
-async function feed(arm: { assembler: PgOutputTransactionAssembler }, messages: PgOutputMessage[]): Promise<void> {
-  for (const message of messages) {
-    await arm.assembler.pushBinaryFrame(encodePgOutputMessage(message));
-  }
-}
-
-/**
- * Everything a client could ever be served from a shape, and its row states.
- *
- * `ShapeInstance.lastSeenLsn` is left out on purpose: it moves when a transaction
- * is routed to the shape, also when none of its changes passes the filter, and a
- * change that is let go at the intake is not routed. Clients are never sent it on
- * its own: responses carry the larger of it and the manager's position, which
- * moves with every commit (checked separately below).
- */
-function dumpShape(store: ShapeLogStore, shape: ShapeInstance): unknown {
-  if (shape.isInvalidated) return "invalidated";
-  return {
-    offset: shape.currentOffset,
-    entries: store.readAfter(shape.handle, "-1", 1_000_000_000).entries,
-    rows: [...store.getAllRowStates(shape.handle)].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
-  };
-}
-
-function withDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(path.join(tmpdir(), "electric-ts-intake-"));
-  return fn(dir).finally(() => rmSync(dir, { recursive: true, force: true }));
-}
-
-describe("WAL intake for shapes: same result as holding the whole transaction", () => {
-  // With a shape that reads the whole table every change on it is kept, and the
-  // per-shape decisions are never the reason a change is let go. So some runs
-  // leave the unfiltered shapes out.
-  const ALL = SHAPE_DEFS.map((_, i) => i);
-  const FILTERED = [1, 2, 3, 4, 5, 6, 8];
-  const NOT_INDEXED = [3, 5, 6];
-  const INDEXED = [1, 2, 8];
-  const configs: Array<{ name: string; sqlite: boolean; withCatalog: boolean; shapes: number[]; intake: IntakeConfig }> = [
-    {
-      name: "everything in memory, applied one change per piece (memory store)",
-      sqlite: false,
-      withCatalog: true,
-      shapes: ALL,
-      intake: { maxMemoryBytes: 1 << 30, chunkChanges: 1000, applyChunkChanges: 1 },
-    },
-    {
-      name: "filters the router cannot index: everything in memory, three changes per piece (SQLite)",
-      sqlite: true,
-      withCatalog: false,
-      shapes: NOT_INDEXED,
-      intake: { maxMemoryBytes: 1 << 30, chunkChanges: 1000, applyChunkChanges: 3 },
-    },
-    {
-      name: "filtered shapes only: all but the first change spilled, read back two at a time (SQLite)",
-      sqlite: true,
-      withCatalog: true,
-      shapes: FILTERED,
-      intake: { maxMemoryBytes: 1, chunkChanges: 2, applyChunkChanges: 1000 },
-    },
-    {
-      name: "about half spilled, read back seven at a time (SQLite)",
-      sqlite: true,
-      withCatalog: true,
-      shapes: ALL,
-      intake: { maxMemoryBytes: 4_000, chunkChanges: 7, applyChunkChanges: 5 },
-    },
-    {
-      name: "equality filters only: all but the first change spilled, one per piece (memory store)",
-      sqlite: false,
-      withCatalog: false,
-      shapes: INDEXED,
-      intake: { maxMemoryBytes: 1, chunkChanges: 1, applyChunkChanges: 1 },
-    },
-  ];
-
-  for (const [index, config] of configs.entries()) {
-    it(config.name, async () => {
-      await withDir(async (dir) => {
-        const defs = config.shapes.map((i) => SHAPE_DEFS[i]!);
-        const reference = await shapeArm({ dir, name: "ref", sqlite: config.sqlite, withCatalog: config.withCatalog, defs });
-        const subject = await shapeArm({ dir, name: "sub", sqlite: config.sqlite, withCatalog: config.withCatalog, defs, intake: config.intake });
-        try {
-          const workload = new Workload(SEED + index);
-          const sizes = new Rng(SEED * 7 + index);
-          const transactions = 70 * SCALE;
-          let compared = 0;
-          for (let t = 0; t < transactions; t++) {
-            const size = sizes.bool(0.15) ? sizes.int(60, 160) : sizes.int(0, 25);
-            const messages = workload.transaction(size);
-            await feed(reference, messages);
-            await feed(subject, messages);
-            for (let s = 0; s < defs.length; s++) {
-              const expected = dumpShape(reference.store, reference.shapes[s]!);
-              assert.deepEqual(
-                dumpShape(subject.store, subject.shapes[s]!),
-                expected,
-                `seed ${SEED + index}, transaction ${t} (${size} changes), shape ${JSON.stringify(defs[s])}`
-              );
-              if (expected === "invalidated") {
-                // A TRUNCATE replaces the shapes on its table (409). The table is
-                // empty right after it, which is what the new snapshot returns.
-                reference.shapes[s] = await reference.manager.getOrCreateShape(defs[s]!);
-                subject.shapes[s] = await subject.manager.getOrCreateShape(defs[s]!);
-              } else {
-                compared++;
-              }
-            }
-            assert.equal(subject.store.getLastAppliedLsn(), workload.lastLsn);
-            assert.equal(reference.store.getLastAppliedLsn(), workload.lastLsn);
-            assert.equal(
-              subject.manager.getGlobalLastSeenLsnString(0n),
-              reference.manager.getGlobalLastSeenLsnString(0n),
-              "the position clients are told (global_last_seen_lsn)"
-            );
-          }
-          // The run must have exercised what it claims to.
-          assert.ok(compared > transactions * defs.length * 0.75, `only ${compared} live shape states were compared`);
-          assert.ok(subject.totals.dropped > transactions, `only ${subject.totals.dropped} changes were let go`);
-          assert.ok(subject.totals.dropped < subject.totals.received);
-          if (config.intake.maxMemoryBytes < 1_000_000) {
-            assert.ok(subject.totals.spilled > transactions, `only ${subject.totals.spilled} changes were spilled`);
-            assert.ok(subject.events.some((e) => e.kind === "spill-started"));
-          } else {
-            assert.equal(subject.totals.spilled, 0);
-          }
-          assert.equal(subject.events.filter((e) => e.kind === "shapes-lost").length, 0);
-          assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith("-spill")).flatMap((n) => readdirSync(path.join(dir, n))), [], "no spill file is left behind");
-        } finally {
-          reference.close();
-          subject.close();
-        }
-      });
-    });
-  }
-
-  it("skips the rows of a table nobody reads before decoding them", async () => {
-    await withDir(async (dir) => {
-      const arm = await shapeArm({ dir, name: "skip", sqlite: false, intake: { maxMemoryBytes: 1 << 30, chunkChanges: 1000, applyChunkChanges: 1000 } });
-      const seen: string[] = [];
-      const inner = arm.intake!;
-      const assembler = new PgOutputTransactionAssembler({
-        onBegin: (xid) => {
-          const sink = inner.begin(xid);
-          const spy: TransactionChangeSink = {
-            wantsRelation: (r) => sink.wantsRelation!(r),
-            push: (change, wireBytes) => {
-              seen.push(change.kind === "truncate" ? "truncate" : change.relation.table);
-              assert.ok(wireBytes > 0, "a change decoded from a frame carries its wire size");
-              sink.push(change, wireBytes);
-            },
-          };
-          return spy;
-        },
-        onTransaction: (tx) => inner.commit(tx),
-      });
-      for (const relation of RELATIONS) assembler.seedRelation(relation);
-      const workload = new Workload(SEED);
-      await feed({ assembler }, workload.transaction(300));
-      assert.ok(seen.length > 100);
-      assert.equal(seen.includes("ghost"), false, "ghost rows reached the decoder");
-      assert.ok(inner.lastStats!.dropped >= 300 - seen.length);
-      assert.equal(inner.lastStats!.received, 300);
-      arm.close();
-    });
-  });
-});
-
-describe("WAL intake for shapes: changes that fit neither in memory nor on disk", () => {
-  const DEFS: ShapeDefinition[] = [
-    { schema: "public", table: "items", replica: "default" },
-    { schema: "public", table: "items", where: "tenant = 'a'", replica: "default" },
-    { schema: "public", table: "items", where: "tenant = 'b'", replica: "default" },
-    { schema: "public", table: "items", where: "n > 1000", replica: "default" },
-    { schema: "public", table: "other", replica: "default" },
-  ];
-
-  function bulk(lsn: bigint, xid: number, count: number, firstId: number): PgOutputMessage[] {
-    const out: PgOutputMessage[] = [{ tag: "begin", finalLsn: lsn, commitTimestampUs: lsn, xid }];
-    // Two rows every shape can keep, then many for tenant 'a' only.
-    out.push({ tag: "insert", relationOid: otherRel.oid, newTuple: tuple(otherRel, { id: String(firstId), label: "keep" }) });
-    out.push({ tag: "insert", relationOid: itemsRel.oid, newTuple: tuple(itemsRel, { id: String(firstId), tenant: "b", n: "1", val: "first" }) });
-    for (let i = 1; i <= count; i++) {
-      out.push({
-        tag: "insert",
-        relationOid: itemsRel.oid,
-        newTuple: tuple(itemsRel, { id: String(firstId + i), tenant: "a", n: String(i % 50), val: "bulk" }),
-      });
-    }
-    out.push({ tag: "insert", relationOid: otherRel.oid, newTuple: tuple(otherRel, { id: String(firstId + 1), label: "late" }) });
-    out.push({ tag: "commit", flags: 0, commitLsn: lsn, endLsn: lsn, commitTimestampUs: lsn });
-    return out;
-  }
-
-  for (const variant of [
-    { name: "spilling turned off", maxSpillBytes: 0, maxMemoryBytes: 2_000 },
-    { name: "spill file reaches its cap", maxSpillBytes: 3_000, maxMemoryBytes: 2_000 },
-  ]) {
-    it(`${variant.name}: only the shapes that wanted the lost changes are dropped`, async () => {
-      await withDir(async (dir) => {
-        const reference = await shapeArm({ dir, name: "ref", sqlite: true, defs: DEFS });
-        const subject = await shapeArm({
-          dir,
-          name: "sub",
-          sqlite: true,
-          defs: DEFS,
-          intake: { ...variant, chunkChanges: 5, applyChunkChanges: 4 },
-        });
-        try {
-          const big = bulk(200n, 900, 400, 1);
-          await feed(reference, big);
-          await feed(subject, big);
-
-          const [all, tenantA, tenantB, highN, other] = subject.shapes as [ShapeInstance, ShapeInstance, ShapeInstance, ShapeInstance, ShapeInstance];
-          assert.equal(all.isInvalidated, true, "the unfiltered shape wanted the lost rows");
-          assert.equal(tenantA.isInvalidated, true, "the tenant 'a' shape wanted the lost rows");
-          assert.ok(all.nextHandleAfterInvalidation, "a dropped shape tells its clients where to go (409)");
-          assert.equal(tenantB.isInvalidated, false);
-          assert.equal(highN.isInvalidated, false);
-          // `other` got one row before memory ran out and one after: it wanted a
-          // change that could not be kept, so it is dropped too.
-          assert.equal(other.isInvalidated, true);
-          for (const idx of [2, 3]) {
-            assert.deepEqual(dumpShape(subject.store, subject.shapes[idx]!), dumpShape(reference.store, reference.shapes[idx]!));
-          }
-          assert.equal(subject.store.getLastAppliedLsn(), 200n, "the position moves past the transaction, so Postgres does not send it again");
-          const lost = subject.events.filter((e) => e.kind === "shapes-lost");
-          assert.equal(lost.length, 1);
-          assert.equal(subject.intake!.lastStats!.shapesLost, 3);
-
-          // Later transactions reach the shapes that are left, and new shapes work.
-          const again = await subject.manager.getOrCreateShape(DEFS[1]!);
-          assert.notEqual(again.handle, tenantA.handle);
-          const small: PgOutputMessage[] = [
-            { tag: "begin", finalLsn: 300n, commitTimestampUs: 300n, xid: 901 },
-            { tag: "insert", relationOid: itemsRel.oid, newTuple: tuple(itemsRel, { id: "5000", tenant: "b", n: "2000", val: "after" }) },
-            { tag: "insert", relationOid: itemsRel.oid, newTuple: tuple(itemsRel, { id: "5001", tenant: "a", n: "1", val: "after" }) },
-            { tag: "commit", flags: 0, commitLsn: 300n, endLsn: 300n, commitTimestampUs: 300n },
-          ];
-          await feed(reference, small);
-          await feed(subject, small);
-          for (const idx of [2, 3]) {
-            assert.deepEqual(dumpShape(subject.store, subject.shapes[idx]!), dumpShape(reference.store, reference.shapes[idx]!));
-          }
-          assert.equal(subject.store.readAfter(again.handle, "-1", 100).entries.length, 1);
-          const spillDir = path.join(dir, "sub-spill");
-          assert.deepEqual(existsSync(spillDir) ? readdirSync(spillDir) : [], []);
-        } finally {
-          reference.close();
-          subject.close();
-        }
-      });
-    });
-  }
-
-  it("a TRUNCATE in a transaction whose changes were lost still empties the shapes that are left", async () => {
-    await withDir(async (dir) => {
-      const subject = await shapeArm({ dir, name: "sub", sqlite: true, defs: DEFS, intake: { maxMemoryBytes: 2_000, maxSpillBytes: 0, chunkChanges: 5, applyChunkChanges: 4 } });
-      try {
-        await feed(subject, [
-          { tag: "begin", finalLsn: 150n, commitTimestampUs: 150n, xid: 800 },
-          { tag: "insert", relationOid: itemsRel.oid, newTuple: tuple(itemsRel, { id: "1", tenant: "b", n: "5", val: "b row" }) },
-          { tag: "commit", flags: 0, commitLsn: 150n, endLsn: 150n, commitTimestampUs: 150n },
-        ]);
-        const tenantB = subject.shapes[2]!;
-        assert.equal(subject.store.getAllRowStates(tenantB.handle).size, 1);
-        const messages = bulk(200n, 900, 200, 10);
-        messages.splice(messages.length - 1, 0, {
-          tag: "truncate",
-          relationOids: [itemsRel.oid],
-          cascade: false,
-          restartIdentity: false,
-        } as PgOutputMessage);
-        await feed(subject, messages);
-        // A truncated shape is replaced (409), as it is for a transaction of any size.
-        assert.equal(tenantB.isInvalidated, true);
-        assert.equal(subject.store.getLastAppliedLsn(), 200n);
-      } finally {
-        subject.close();
-      }
-    });
-  });
-
-  it("a TRUNCATE that was already in the spill file is still applied when the file is given up", async () => {
-    await withDir(async (dir) => {
-      const subject = await shapeArm({ dir, name: "sub", sqlite: true, defs: DEFS, intake: { maxMemoryBytes: 2_000, maxSpillBytes: 3_000, chunkChanges: 5, applyChunkChanges: 4 } });
-      try {
-        await feed(subject, [
-          { tag: "begin", finalLsn: 150n, commitTimestampUs: 150n, xid: 800 },
-          { tag: "insert", relationOid: otherRel.oid, newTuple: tuple(otherRel, { id: "1", label: "old" }) },
-          { tag: "commit", flags: 0, commitLsn: 150n, endLsn: 150n, commitTimestampUs: 150n },
-        ]);
-        const [, , tenantB, , other] = subject.shapes as [ShapeInstance, ShapeInstance, ShapeInstance, ShapeInstance, ShapeInstance];
-        assert.equal(subject.store.getAllRowStates(other.handle).size, 1);
-
-        // Inserts on `items` fill the memory budget and start the spill file, the
-        // TRUNCATE of `other` goes into the file, and more inserts on `items` take
-        // the file past its cap. No other change of this transaction is on `other`.
-        const insert = (id: number): PgOutputMessage => ({
-          tag: "insert",
-          relationOid: itemsRel.oid,
-          newTuple: tuple(itemsRel, { id: String(id), tenant: "a", n: "1", val: "bulk" }),
-        });
-        const messages: PgOutputMessage[] = [{ tag: "begin", finalLsn: 200n, commitTimestampUs: 200n, xid: 900 }];
-        let truncateAt = -1;
-        for (let i = 0; i < 400; i++) {
-          messages.push(insert(100 + i));
-        }
-        // Find where the spill starts by feeding a copy of the head of the transaction.
-        const probe = await shapeArm({ dir, name: "probe", sqlite: true, defs: DEFS, intake: { maxMemoryBytes: 2_000, maxSpillBytes: 3_000, chunkChanges: 5, applyChunkChanges: 4 } });
-        try {
-          for (let i = 0; i < messages.length; i++) {
-            await feed(probe, [messages[i]!]);
-            if (probe.events.some((e) => e.kind === "spill-started")) {
-              truncateAt = i + 1;
-              break;
-            }
-          }
-        } finally {
-          probe.intake!.discard();
-          probe.close();
-        }
-        assert.ok(truncateAt > 0, "the probe never started to spill");
-        messages.splice(truncateAt, 0, {
-          tag: "truncate",
-          relationOids: [otherRel.oid],
-          cascade: false,
-          restartIdentity: false,
-        } as PgOutputMessage);
-        messages.push({ tag: "commit", flags: 0, commitLsn: 200n, endLsn: 200n, commitTimestampUs: 200n });
-        await feed(subject, messages);
-
-        const kinds = subject.events.map((e) => e.kind);
-        assert.ok(kinds.indexOf("spill-started") >= 0 && kinds.indexOf("shapes-lost") > kinds.indexOf("spill-started"), `expected a spill that was given up, got ${kinds.join(", ")}`);
-        assert.equal(other.isInvalidated, true, "the shape on the truncated table must not keep its old rows");
-        assert.equal(tenantB.isInvalidated, false, "a shape that wanted nothing of the transaction is left alone");
-        assert.equal(subject.store.getLastAppliedLsn(), 200n);
-      } finally {
-        subject.close();
-      }
-    });
-  });
-});
-
-describe("WAL intake for shapes: a shape created while a transaction is arriving", () => {
-  it("waits for the commit when the transaction has already let changes on its table go", async () => {
-    await withDir(async (dir) => {
-      const subject = await shapeArm({
-        dir,
-        name: "sub",
-        sqlite: false,
-        withCatalog: true,
-        defs: [{ schema: "public", table: "items", where: "tenant = 'a'", replica: "default" }],
-        intake: { maxMemoryBytes: 1 << 30, chunkChanges: 100, applyChunkChanges: 100 },
-      });
-      const order: string[] = [];
-      // First half of a transaction: a row for tenant 'z', which nothing reads yet.
-      await feed(subject, [
-        { tag: "begin", finalLsn: 200n, commitTimestampUs: 200n, xid: 700 },
-        { tag: "insert", relationOid: itemsRel.oid, newTuple: tuple(itemsRel, { id: "1", tenant: "z", n: "1", val: "early" }) },
-      ]);
-      // A shape on another table is not held up. (Its tables are known because the
-      // catalog was read for its filter; a shape whose tables are not known in
-      // advance waits whenever the transaction has let anything go.)
-      const otherShape = await subject.manager.getOrCreateShape({ schema: "public", table: "other", where: "label = 'keep'", replica: "default" });
-      assert.equal(otherShape.isInitialized, true);
-
-      const creating = subject.manager
-        .getOrCreateShape({ schema: "public", table: "items", where: "tenant = 'z'", replica: "default" })
-        .then((shape) => {
-          order.push("created");
-          return shape;
-        });
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      assert.equal(order.length, 0, "the shape must not exist before the transaction is applied");
-
-      await feed(subject, [
-        { tag: "insert", relationOid: itemsRel.oid, newTuple: tuple(itemsRel, { id: "2", tenant: "z", n: "2", val: "late" }) },
-        { tag: "commit", flags: 0, commitLsn: 200n, endLsn: 200n, commitTimestampUs: 200n },
-      ]);
-      order.push("committed");
-      const zShape = await creating;
-      assert.deepEqual(order, ["committed", "created"]);
-      // Its snapshot is taken after the commit, so it has both rows or neither from
-      // the log, never the second one alone.
-      const entries = subject.store.readAfter(zShape.handle, "-1", 100).entries;
-      assert.equal(entries.length, 0, "the half-seen transaction must not be replayed onto the new shape");
-
-      // The next transaction reaches it like any other shape.
-      await feed(subject, [
-        { tag: "begin", finalLsn: 300n, commitTimestampUs: 300n, xid: 701 },
-        { tag: "insert", relationOid: itemsRel.oid, newTuple: tuple(itemsRel, { id: "3", tenant: "z", n: "3", val: "next" }) },
-        { tag: "commit", flags: 0, commitLsn: 300n, endLsn: 300n, commitTimestampUs: 300n },
-      ]);
-      assert.equal(subject.store.readAfter(zShape.handle, "-1", 100).entries.length, 1);
-      subject.close();
-    });
-  });
-
-  it("is released when the stream ends before the commit", async () => {
-    await withDir(async (dir) => {
-      const subject = await shapeArm({
-        dir,
-        name: "sub",
-        sqlite: false,
-        withCatalog: false,
-        defs: [{ schema: "public", table: "items", where: "tenant = 'a'", replica: "default" }],
-        intake: { maxMemoryBytes: 1 << 30, chunkChanges: 100, applyChunkChanges: 100 },
-      });
-      await feed(subject, [
-        { tag: "begin", finalLsn: 200n, commitTimestampUs: 200n, xid: 700 },
-        { tag: "insert", relationOid: itemsRel.oid, newTuple: tuple(itemsRel, { id: "1", tenant: "z", n: "1", val: "early" }) },
-      ]);
-      let created = false;
-      const creating = subject.manager
-        .getOrCreateShape({ schema: "public", table: "items", where: "tenant = 'z'", replica: "default" })
-        .then((shape) => {
-          created = true;
-          return shape;
-        });
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      assert.equal(created, false);
-      subject.intake!.discard();
-      const shape = await creating;
-      assert.equal(shape.isInitialized, true);
-      subject.close();
-    });
-  });
-
-  it("takes its snapshot again when a spilled transaction commits during the snapshot and the snapshot does not have it", async () => {
-    await withDir(async (dir) => {
-      let snapshots = 0;
-      let releaseFirst!: () => void;
-      const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
-      const provider: SnapshotProvider = {
-        async getRelationInfo(_schema, table) {
-          return byTable.get(table) ?? null;
-        },
-        async queryTableSnapshot(def) {
-          snapshots++;
-          if (def.where === "tenant = 'late'" && snapshots === 2) {
-            // Taken before the big transaction (lsn 200) was visible.
-            await firstHeld;
-            return { relation: itemsRel, lsn: 150n, rows: [] };
-          }
-          if (def.where === "tenant = 'late'") {
-            return {
-              relation: itemsRel,
-              lsn: 250n,
-              rows: [{ id: "7", tenant: "late", n: "1", val: "from snapshot" }],
-            };
-          }
-          return { relation: byTable.get(def.table)!, lsn: 10n, rows: [] };
-        },
-      };
-      const store = new SqliteShapeLogStore(path.join(dir, "retry.sqlite"));
-      const manager = new ShapeManager({ store, snapshotProvider: provider, autoCompactThreshold: 0, applyChunkChanges: 3 });
-      await manager.getOrCreateShape({ schema: "public", table: "items", replica: "default" });
-      const intake = new WalIntake({ shapes: manager, maxMemoryBytes: 1, chunkChanges: 2, spillDirectory: path.join(dir, "spill") });
-      const assembler = new PgOutputTransactionAssembler({
-        onBegin: (xid) => intake.begin(xid),
-        onTransaction: (tx) => intake.commit(tx),
-      });
-      for (const relation of RELATIONS) assembler.seedRelation(relation);
-
-      const creating = manager.getOrCreateShape({ schema: "public", table: "items", where: "tenant = 'late'", replica: "default" });
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      assert.equal(snapshots, 2, "the new shape's snapshot is in flight");
-
-      const messages: PgOutputMessage[] = [{ tag: "begin", finalLsn: 200n, commitTimestampUs: 200n, xid: 710 }];
-      for (let i = 1; i <= 20; i++) {
-        messages.push({ tag: "insert", relationOid: itemsRel.oid, newTuple: tuple(itemsRel, { id: String(i), tenant: i === 7 ? "late" : "a", n: "1", val: "v" }) });
-      }
-      messages.push({ tag: "commit", flags: 0, commitLsn: 200n, endLsn: 200n, commitTimestampUs: 200n });
-      await feed({ assembler }, messages);
-      assert.ok(intake.lastStats!.shapeChangesSpilled > 0);
-
-      releaseFirst();
-      const shape = await creating;
-      assert.equal(snapshots, 3, "the snapshot that missed the spilled transaction was taken again");
-      assert.deepEqual([...store.getAllRowStates(shape.handle).values()].map((r) => r.val), ["from snapshot"]);
-      store.close();
-    });
-  });
-});
-
-describe("WAL intake for shapes: a spilled transaction is still one store transaction", () => {
-  const spilled: IntakeConfig = { maxMemoryBytes: 1, chunkChanges: 3, applyChunkChanges: 2 };
-
-  it("opens one write transaction however many pieces the changes come in", async () => {
-    await withDir(async (dir) => {
-      const subject = await shapeArm({ dir, name: "sub", sqlite: true, intake: spilled });
-      try {
-        const stmts = (subject.store as unknown as { stmts: Record<string, { run: () => unknown }> }).stmts;
-        let begins = 0;
-        const origBegin = stmts.beginImmediate!.run.bind(stmts.beginImmediate);
-        stmts.beginImmediate!.run = () => {
-          begins++;
-          return origBegin();
-        };
-        await feed(subject, new Workload(SEED + 60).transaction(120, [itemsRel, otherRel]));
-        assert.ok(subject.intake!.lastStats!.shapeChangesSpilled > 50);
-        assert.equal(begins, 1, "the pieces of one commit must share one write transaction");
-      } finally {
-        subject.close();
-      }
-    });
-  });
-
-  it("stores nothing of it when the commit fails part-way, and takes the resend", async () => {
-    await withDir(async (dir) => {
-      const dbFile = path.join(dir, "sub.sqlite");
-      const subject = await shapeArm({ dir, name: "sub", sqlite: true, intake: spilled });
-      const workload = new Workload(SEED + 61);
-      const first = workload.transaction(30, [itemsRel, otherRel]);
-      await feed(subject, first);
-      const positionBefore = subject.store.getLastAppliedLsn();
-      const entriesBefore = subject.shapes.map((shape) => subject.store.getEntryCount(shape.handle));
-
-      // The last write of the commit (the replication position) fails once, after
-      // every piece has been written inside the store transaction.
-      const store = subject.store;
-      const realSet = store.setLastAppliedLsn.bind(store);
-      let failures = 0;
-      store.setLastAppliedLsn = (lsn: bigint) => {
-        if (failures === 0) {
-          failures++;
-          throw new Error("disk says no");
-        }
-        realSet(lsn);
-      };
-      const second = workload.transaction(90, [itemsRel]);
-      await assert.rejects(feed(subject, second), /disk says no/);
-      // What the replication loop does when the stream fails.
-      subject.intake!.discard();
-
-      assert.equal(store.getLastAppliedLsn(), positionBefore, "the position did not move");
-      for (const [idx, shape] of subject.shapes.entries()) {
-        if (SHAPE_DEFS[idx]!.table === "other") {
-          // Not touched by the failed commit: as before.
-          assert.equal(shape.isInvalidated, false);
-          assert.equal(store.getEntryCount(shape.handle), entriesBefore[idx]);
-        }
-      }
-      // The touched shapes changed in memory and are replaced (409), as on a
-      // failed commit of any size. Nothing of the commit is on disk: a second
-      // process opening the file sees the position and logs from before it.
-      assert.ok(subject.shapes.some((shape) => shape.isInvalidated));
-      subject.close();
-      const reopened = new SqliteShapeLogStore(dbFile);
-      assert.equal(reopened.getLastAppliedLsn(), positionBefore);
-      const manager = new ShapeManager({ store: reopened, snapshotProvider: emptySnapshots(true), autoCompactThreshold: 0, applyChunkChanges: 2 });
-      const intake = new WalIntake({ shapes: manager, maxMemoryBytes: 1, chunkChanges: 3, spillDirectory: path.join(dir, "spill2") });
-      const assembler = new PgOutputTransactionAssembler({ onBegin: (xid) => intake.begin(xid), onTransaction: (tx) => intake.commit(tx) });
-      for (const relation of RELATIONS) assembler.seedRelation(relation);
-      // The replaced shapes are gone from the file; a client asks for one again.
-      assert.deepEqual(reopened.listHandles().length, SHAPE_DEFS.filter((d) => d.table === "other").length);
-      const items = await manager.getOrCreateShape(SHAPE_DEFS[0]!);
-      // Postgres sends the commit again; this time it is stored.
-      await feed({ assembler }, second);
-      assert.ok(reopened.getEntryCount(items.handle) > 0);
-      assert.equal(reopened.getLastAppliedLsn(), workload.lastLsn);
-      assert.ok(intake.lastStats!.shapeChangesSpilled > 0);
-      reopened.close();
-    });
-  });
-});
-
-describe("WAL intake: bookkeeping", () => {
-  it("forgets a transaction whose commit never came, and its spill file", async () => {
-    await withDir(async (dir) => {
-      const subject = await shapeArm({ dir, name: "sub", sqlite: true, intake: { maxMemoryBytes: 1, chunkChanges: 2, applyChunkChanges: 2 } });
-      const reference = await shapeArm({ dir, name: "ref", sqlite: true });
-      try {
-        const workload = new Workload(SEED + 50);
-        const first = workload.transaction(40);
-        // The connection drops before the commit ...
-        await feed(subject, first.slice(0, 30));
-        subject.intake!.discard();
-        assert.deepEqual(readdirSync(path.join(dir, "sub-spill")), []);
-        // ... and Postgres sends the transaction again from the start.
-        await feed(subject, first);
-        await feed(reference, first);
-        for (let s = 0; s < SHAPE_DEFS.length; s++) {
-          assert.deepEqual(dumpShape(subject.store, subject.shapes[s]!), dumpShape(reference.store, reference.shapes[s]!));
-        }
-        // A second Begin without a commit in between does the same.
-        const second = workload.transaction(25);
-        await feed(subject, second.slice(0, 10));
-        await feed(subject, second);
-        await feed(reference, second);
-        for (let s = 0; s < SHAPE_DEFS.length; s++) {
-          assert.deepEqual(dumpShape(subject.store, subject.shapes[s]!), dumpShape(reference.store, reference.shapes[s]!));
-        }
-      } finally {
-        subject.close();
-        reference.close();
-      }
-    });
-  });
-
-  it("removes spill files a previous process left behind, and nothing else", async () => {
-    await withDir(async (dir) => {
-      const fs = await import("node:fs");
-      fs.writeFileSync(path.join(dir, "electric-tx-123-abc.spill"), "x");
-      fs.writeFileSync(path.join(dir, "shapes.sqlite"), "x");
-      fs.writeFileSync(path.join(dir, "electric-tx-notes.txt"), "x");
-      assert.equal(removeStaleSpillFiles(dir), 1);
-      assert.deepEqual(readdirSync(dir).sort(), ["electric-tx-notes.txt", "shapes.sqlite"]);
-      assert.equal(removeStaleSpillFiles(path.join(dir, "missing")), 0);
-    });
-  });
-
-  it("sizes the default memory budget from the heap limit", () => {
-    const MiB = 1024 * 1024;
-    assert.equal(defaultTxMemoryBytes(64 * MiB), 8 * MiB);
-    assert.equal(defaultTxMemoryBytes(256 * MiB), 16 * MiB);
-    assert.equal(defaultTxMemoryBytes(4096 * MiB), 64 * MiB);
-    assert.equal(defaultTxMemoryBytes(0), 32 * MiB);
-    const insert: WalChange = { kind: "insert", relation: itemsRel, newRow: { id: "1", tenant: "a", n: "1", val: "x".repeat(100) } };
-    assert.ok(estimateChangeBytes(insert, 150) >= 150);
-    assert.ok(estimateChangeBytes(insert, 0) >= 100);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Live queries
-// ---------------------------------------------------------------------------
 
 const postsRel = rel(9201, "posts", [
   ["id", "int4", 23],
@@ -965,205 +80,844 @@ const commentsRel = rel(9202, "comments", [
   ["post_id", "int4", 23],
   ["points", "int4", 23],
 ]);
+/** A table no shape and no query reads. */
 const auditRel = rel(9203, "audit", [
   ["id", "int4", 23],
   ["note", "text", 25],
 ]);
-const LIVE_RELATIONS = [postsRel, commentsRel, auditRel];
-const liveByTable = new Map(LIVE_RELATIONS.map((r) => [r.table, r]));
+const EVENT_COLS: Array<[string, string, number]> = [
+  ["id", "int4", 23],
+  ["kind", "text", 25],
+];
+/** A partitioned table; its rows arrive as changes to the partition. */
+const eventsRel = rel(9204, "events", EVENT_COLS, {
+  relkind: "p",
+  children: [{ schema: "public", table: "events_2026", oid: 9205 }],
+});
+const eventsPartRel = rel(9205, "events_2026", EVENT_COLS, {
+  relkind: "r",
+  parent: { schema: "public", table: "events", oid: 9204 },
+});
+const RELATIONS = [postsRel, commentsRel, auditRel, eventsRel, eventsPartRel];
 
-const QUERIES: Array<{ sql: string; params?: unknown[] }> = [
-  { sql: "SELECT id, title, views FROM posts WHERE org_id = $1", params: [1] },
-  { sql: "SELECT id, title, views FROM posts WHERE org_id = $1", params: [2] },
-  { sql: "SELECT id, title FROM posts WHERE views >= $1", params: [50] },
-  { sql: "SELECT org_id, count(*) AS n, sum(views) AS total FROM posts GROUP BY org_id" },
+interface Reader {
+  name: string;
+  shape?: ShapeDefinition;
+  sql?: string;
+  params?: unknown[];
+}
+
+const READERS: Reader[] = [
+  { name: "shape posts", shape: { schema: "public", table: "posts", replica: "default" } },
+  { name: "shape posts org 1", shape: { schema: "public", table: "posts", where: "org_id = 1", replica: "default" } },
+  { name: "shape posts org 2 full", shape: { schema: "public", table: "posts", where: "org_id = 2", replica: "full" } },
+  { name: "shape posts views > 50", shape: { schema: "public", table: "posts", where: "views > 50", replica: "default" } },
+  { name: "shape posts title", shape: { schema: "public", table: "posts", where: "title LIKE 'a%'", columns: ["id", "title"], replica: "default" } },
+  { name: "shape posts org $1 = 3", shape: { schema: "public", table: "posts", where: "org_id = $1", params: { "1": "3" }, replica: "default" } },
+  { name: "shape comments", shape: { schema: "public", table: "comments", replica: "default" } },
+  { name: "shape events", shape: { schema: "public", table: "events", replica: "default" } },
+  { name: "shape events kind x", shape: { schema: "public", table: "events", where: "kind = 'x'", replica: "full" } },
   {
+    name: "shape posts with good comments",
+    shape: { schema: "public", table: "posts", where: "id IN (SELECT post_id FROM comments WHERE points > 6)", replica: "default" },
+  },
+  { name: "query posts org 1", sql: "SELECT id, title, views FROM posts WHERE org_id = $1", params: [1] },
+  { name: "query posts org 2", sql: "SELECT id, title, views FROM posts WHERE org_id = $1", params: [2] },
+  { name: "query posts views", sql: "SELECT id, title FROM posts WHERE views >= $1", params: [50] },
+  { name: "query posts per org", sql: "SELECT org_id, count(*) AS n, sum(views) AS total FROM posts GROUP BY org_id" },
+  {
+    name: "query join org 1",
     sql: "SELECT c.id, c.points, p.title FROM comments c JOIN posts p ON p.id = c.post_id WHERE p.org_id = $1",
     params: [1],
   },
-  { sql: "SELECT id, points FROM comments WHERE post_id = $1", params: [3] },
+  { name: "query comments of post 3", sql: "SELECT id, points FROM comments WHERE post_id = $1", params: [3] },
+  { name: "query events per kind", sql: "SELECT kind, count(*) AS n FROM events GROUP BY kind" },
 ];
 
-function liveSnapshots(): SnapshotProvider {
-  return {
-    async getRelationInfo(_schema, table) {
-      return liveByTable.get(table) ?? null;
-    },
-    async queryTableSnapshot(def) {
-      return { relation: liveByTable.get(def.table)!, lsn: 10n, rows: [] };
-    },
-  };
+function tuple(relation: RelationInfo, row: Row): TupleColumnValue[] {
+  return relation.columns.map((col) => {
+    const value = row[col.name];
+    return value === null || value === undefined
+      ? { kind: "null" as const }
+      : { kind: "text" as const, value };
+  });
 }
 
-class LiveWorkload {
-  private readonly posts = new Map<number, Record<string, string | null>>();
-  private readonly comments = new Map<number, Record<string, string | null>>();
+/**
+ * The rows of every table as Postgres has them, and a random stream of
+ * transactions over them. Updates and deletes carry the true old row (replica
+ * identity FULL). Snapshots are served from the same rows.
+ */
+class Database {
+  readonly rows = new Map<string, Map<number, Row>>(
+    [postsRel, commentsRel, auditRel, eventsRel].map((r) => [r.table, new Map()])
+  );
   private nextId = 1;
-  private lsn = 100n;
-  private xid = 100;
+  lsn = 100n;
+  xid = 100;
   private readonly rng: Rng;
+  /** Set to hold every snapshot until released. */
+  gate: Promise<void> | null = null;
+  /** Leaves the partitions of `events` out of the catalog answers. */
+  hidePartitions = false;
+  /** The position a snapshot reports, when it is not the latest commit. */
+  snapshotLsn: bigint | null = null;
 
   constructor(seed: number) {
     this.rng = new Rng(seed);
   }
 
-  transaction(size: number, only?: "audit"): PgOutputMessage[] {
-    const rng = this.rng;
+  begin(): PgOutputMessage {
     this.lsn += 10n;
     this.xid++;
-    const out: PgOutputMessage[] = [{ tag: "begin", finalLsn: this.lsn, commitTimestampUs: this.lsn, xid: this.xid }];
-    for (let i = 0; i < size; i++) {
-      const roll = rng.next();
-      if (only === "audit" || roll < 0.15) {
-        out.push({ tag: "insert", relationOid: auditRel.oid, newTuple: tuple(auditRel, { id: String(this.nextId++), note: "n".repeat(rng.int(1, 30)) }) });
-        continue;
-      }
-      const onPosts = roll < 0.65 || this.posts.size === 0;
-      const table = onPosts ? this.posts : this.comments;
-      const relation = onPosts ? postsRel : commentsRel;
-      const make = (id: number): Record<string, string | null> =>
-        onPosts
-          ? { id: String(id), org_id: String(rng.int(1, 5)), title: rng.pick(["a", "b", "c"]) + id, views: String(rng.int(0, 100)) }
-          : { id: String(id), post_id: String(rng.pick([...this.posts.keys(), 3])), points: String(rng.int(0, 9)) };
-      const existing = [...table.keys()];
-      const op = rng.next();
-      if (op < 0.5 || existing.length === 0) {
-        const id = this.nextId++;
-        const row = make(id);
-        table.set(id, row);
-        out.push({ tag: "insert", relationOid: relation.oid, newTuple: tuple(relation, row) });
-      } else if (op < 0.85) {
-        const id = rng.pick(existing);
-        const oldRow = table.get(id)!;
-        const newRow = make(id);
-        table.set(id, newRow);
-        out.push({ tag: "update", relationOid: relation.oid, oldTupleType: "O", oldTuple: tuple(relation, oldRow), newTuple: tuple(relation, newRow) });
-      } else {
-        const id = rng.pick(existing);
-        const oldRow = table.get(id)!;
-        table.delete(id);
-        out.push({ tag: "delete", relationOid: relation.oid, oldTupleType: "O", oldTuple: tuple(relation, oldRow) });
-      }
+    return { tag: "begin", finalLsn: this.lsn, commitTimestampUs: this.lsn, xid: this.xid };
+  }
+
+  commit(): PgOutputMessage {
+    return { tag: "commit", flags: 0, commitLsn: this.lsn, endLsn: this.lsn, commitTimestampUs: this.lsn };
+  }
+
+  insert(table: "posts" | "comments" | "audit" | "events", values: Partial<Row> = {}): PgOutputMessage {
+    const id = this.nextId++;
+    const row = { ...this.make(table, id), ...values } as Row;
+    this.rows.get(table)!.set(id, row);
+    const relation = this.wireRelation(table);
+    return { tag: "insert", relationOid: relation.oid, newTuple: tuple(relation, row) };
+  }
+
+  truncate(table: "posts" | "comments"): PgOutputMessage {
+    this.rows.get(table)!.clear();
+    return {
+      tag: "truncate",
+      relationOids: [this.wireRelation(table).oid],
+      options: 0,
+      cascade: false,
+      restartIdentity: false,
+    };
+  }
+
+  private wireRelation(table: string): RelationInfo {
+    return table === "posts" ? postsRel : table === "comments" ? commentsRel : table === "audit" ? auditRel : eventsPartRel;
+  }
+
+  private make(table: string, id: number): Row {
+    const rng = this.rng;
+    if (table === "posts") {
+      return { id: String(id), org_id: String(rng.int(1, 5)), title: rng.pick(["a", "b", "c"]) + id, views: String(rng.int(0, 100)) };
     }
-    out.push({ tag: "commit", flags: 0, commitLsn: this.lsn, endLsn: this.lsn, commitTimestampUs: this.lsn });
+    if (table === "comments") {
+      const posts = [...this.rows.get("posts")!.keys()];
+      return { id: String(id), post_id: String(rng.pick([...posts, 3])), points: String(rng.int(0, 9)) };
+    }
+    if (table === "events") return { id: String(id), kind: rng.pick(["x", "y", "z"]) };
+    return { id: String(id), note: "n".repeat(rng.int(1, 30)) };
+  }
+
+  /** One random change. */
+  change(): PgOutputMessage {
+    const rng = this.rng;
+    const roll = rng.next();
+    const table = roll < 0.12 ? "audit" : roll < 0.55 ? "posts" : roll < 0.8 ? "comments" : "events";
+    const rows = this.rows.get(table)!;
+    const existing = [...rows.keys()];
+    const op = rng.next();
+    if (table === "audit" || op < 0.5 || existing.length === 0) return this.insert(table);
+    const relation = this.wireRelation(table);
+    const id = rng.pick(existing);
+    const oldRow = rows.get(id)!;
+    if (op < 0.85) {
+      const newRow = this.make(table, id);
+      rows.set(id, newRow);
+      return { tag: "update", relationOid: relation.oid, oldTupleType: "O", oldTuple: tuple(relation, oldRow), newTuple: tuple(relation, newRow) };
+    }
+    rows.delete(id);
+    return { tag: "delete", relationOid: relation.oid, oldTupleType: "O", oldTuple: tuple(relation, oldRow) };
+  }
+
+  transaction(size: number): PgOutputMessage[] {
+    const out = [this.begin()];
+    for (let i = 0; i < size; i++) out.push(this.change());
+    out.push(this.commit());
     return out;
+  }
+
+  snapshots(): SnapshotProvider {
+    const typed = (table: string): RowData[] => {
+      const relation = RELATIONS.find((r) => r.table === table)!;
+      return [...this.rows.get(table)!.values()].map((row) => {
+        const out: RowData = {};
+        for (const col of relation.columns) {
+          const value = row[col.name];
+          out[col.name] = value === null || value === undefined ? null : col.typeName === "int4" ? Number(value) : value;
+        }
+        return out;
+      });
+    };
+    const catalog = (table: string): RelationInfo | null => {
+      const relation = RELATIONS.find((r) => r.table === table) ?? null;
+      if (relation === eventsRel && this.hidePartitions) {
+        return { ...relation, relkind: "r", children: undefined };
+      }
+      return relation;
+    };
+    return {
+      getRelationInfo: async (_schema, table) => catalog(table),
+      queryTableSnapshot: async (def) => {
+        if (this.gate) await this.gate;
+        // Read after the wait: a snapshot has what was committed when it ran.
+        return {
+          relation: catalog(def.table)!,
+          lsn: this.snapshotLsn ?? this.lsn,
+          rows: typed(def.table),
+        };
+      },
+    };
   }
 }
 
-/** A shape consumer that reads nothing: the live tests look at live queries only. */
-const noShapes = {
-  beginTransactionIntake() {},
-  endTransactionIntake() {},
-  wantsRelation: () => false,
-  wantsChange: () => false,
-  applyTransaction() {},
-};
+interface Arm {
+  store: SqliteShapeLogStore;
+  manager: LiveQueryManager;
+  assembler: PgOutputTransactionAssembler;
+  intake: WalIntake | null;
+  readers: Map<string, LiveQueryInstance>;
+  /** Changes the assembler decoded and handed to the intake. */
+  decoded: { count: number };
+  close(): void;
+}
 
-async function liveArm(maxMemoryBytes: number | null) {
-  const store = new MemoryShapeLogStore();
-  const manager = new LiveQueryManager({ store, snapshotProvider: liveSnapshots() });
-  const instances = [];
-  for (const query of QUERIES) {
-    instances.push((await manager.getOrCreateQuery(query)).instance);
-  }
-  const events: WalIntakeEvent[] = [];
+async function open(reader: Reader, manager: LiveQueryManager): Promise<LiveQueryInstance> {
+  const result = reader.shape
+    ? await manager.getOrCreateShape(reader.shape)
+    : await manager.getOrCreateQuery({ sql: reader.sql!, params: reader.params });
+  return result.instance;
+}
+
+async function arm(
+  db: Database,
+  maxMemoryBytes: number | null,
+  readers: Reader[] = READERS,
+  managerOptions: Partial<ConstructorParameters<typeof LiveQueryManager>[0]> = {}
+): Promise<Arm> {
+  const store = new SqliteShapeLogStore(":memory:");
+  const manager = new LiveQueryManager({ store, snapshotProvider: db.snapshots(), ...managerOptions });
+  const opened = new Map<string, LiveQueryInstance>();
+  for (const reader of readers) opened.set(reader.name, await open(reader, manager));
+  const decoded = { count: 0 };
   let intake: WalIntake | null = null;
   let assembler: PgOutputTransactionAssembler;
   if (maxMemoryBytes !== null) {
-    intake = new WalIntake({ shapes: noShapes, liveQueries: manager, maxMemoryBytes, onEvent: (e) => events.push(e) });
-    const theIntake = intake;
+    const theIntake = (intake = new WalIntake({ consumer: manager, maxMemoryBytes }));
     assembler = new PgOutputTransactionAssembler({
-      onBegin: (xid) => theIntake.begin(xid),
+      turnBudgetMs: 0,
+      onBegin: (xid) => {
+        const sink = theIntake.begin(xid);
+        const counting: TransactionChangeSink = {
+          wantsRelation: (relation) => sink.wantsRelation!(relation),
+          push: (change, wireBytes) => {
+            decoded.count++;
+            sink.push(change, wireBytes);
+          },
+        };
+        return counting;
+      },
       onTransaction: (tx) => theIntake.commit(tx),
     });
   } else {
-    assembler = new PgOutputTransactionAssembler({ onTransaction: (tx) => manager.applyTransaction(tx) });
+    assembler = new PgOutputTransactionAssembler({
+      turnBudgetMs: 0,
+      onTransaction: (tx) => manager.applyTransaction(tx),
+    });
   }
-  for (const relation of LIVE_RELATIONS) assembler.seedRelation(relation);
-  return { store, manager, instances, assembler, intake, events };
+  manager.attachAssembler(assembler);
+  for (const relation of RELATIONS) assembler.seedRelation(relation);
+  return {
+    store,
+    manager,
+    assembler,
+    intake,
+    readers: opened,
+    decoded,
+    close: () => {
+      manager.close();
+      store.close();
+    },
+  };
 }
 
-function answer(instance: { isInvalidated(): boolean; getCurrentOrderedRows(): RowData[] }): unknown {
-  if (instance.isInvalidated()) return "invalidated";
-  return instance
+async function feed(target: Arm, messages: PgOutputMessage[]): Promise<void> {
+  for (const message of messages) {
+    await target.assembler.pushBinaryFrame(encodePgOutputMessage(message));
+  }
+}
+
+/** Everything a client could be served from a reader: its rows and its whole log. */
+function dump(target: Arm, name: string): unknown {
+  const instance = target.readers.get(name)!;
+  if (instance.isInvalidated()) return "dropped";
+  return {
+    rows: instance
+      .getCurrentOrderedRows()
+      .map((row) => JSON.stringify(row))
+      .sort(),
+    log: target.store.readAfter(instance.handle, "-1", 1_000_000_000).entries,
+  };
+}
+
+/** The rows alone, with every value as text: a snapshot and the WAL type them differently. */
+function rowsOf(target: Arm, name: string): string[] {
+  return target.readers
+    .get(name)!
     .getCurrentOrderedRows()
-    .map((row) => JSON.stringify(row))
+    .map((row) =>
+      JSON.stringify(
+        Object.fromEntries(
+          Object.entries(row).map(([key, value]) => [key, value === null ? null : String(value)])
+        )
+      )
+    )
     .sort();
 }
 
-describe("WAL intake for live queries", () => {
-  it("gives every query the same answer as applying the whole transaction", async () => {
-    const reference = await liveArm(null);
-    const subject = await liveArm(1 << 30);
-    const workload = new LiveWorkload(SEED + 200);
-    const sizes = new Rng(SEED + 201);
-    let dropped = 0;
-    let kept = 0;
-    for (let t = 0; t < 80 * SCALE; t++) {
-      const size = sizes.int(0, 30);
-      const messages = workload.transaction(size);
-      await feed(reference, messages);
-      await feed(subject, messages);
-      dropped += subject.intake!.lastStats!.dropped;
-      kept += subject.intake!.lastStats!.liveChanges;
-      for (let q = 0; q < QUERIES.length; q++) {
-        assert.deepEqual(
-          answer(subject.instances[q]!),
-          answer(reference.instances[q]!),
-          `seed ${SEED + 200}, transaction ${t}, query ${QUERIES[q]!.sql}`
-        );
+function assertSame(subject: Arm, reference: Arm, names: Iterable<string>, context: string): void {
+  for (const name of names) {
+    assert.deepEqual(dump(subject, name), dump(reference, name), `${context}, ${name}`);
+  }
+}
+
+const NAMES = READERS.map((r) => r.name);
+
+describe("WAL intake: same result as holding the whole transaction", () => {
+  it("gives every shape and query the same rows and the same log", async () => {
+    const db = new Database(SEED);
+    const reference = await arm(db, null);
+    const subject = await arm(db, 1 << 30);
+    try {
+      const sizes = new Rng(SEED + 1);
+      let unwanted = 0;
+      let applied = 0;
+      for (let t = 0; t < 120 * SCALE; t++) {
+        const size = t % 40 === 39 ? 400 : sizes.int(0, 30);
+        const messages = db.transaction(size);
+        await feed(reference, messages);
+        await feed(subject, messages);
+        const stats = subject.intake!.lastStats!;
+        assert.equal(stats.received, size);
+        assert.equal(stats.overflowed, false);
+        unwanted += stats.unwanted;
+        applied += stats.applied;
+        assertSame(subject, reference, NAMES, `seed ${SEED}, transaction ${t}`);
+        assert.equal(subject.store.getLastAppliedLsn(), reference.store.getLastAppliedLsn());
       }
+      for (const name of NAMES) assert.notEqual(dump(reference, name), "dropped", name);
+      assert.ok(unwanted > 100, `only ${unwanted} changes were let go`);
+      assert.ok(applied > 1000, `only ${applied} changes were applied`);
+      assert.ok(reference.readers.get("shape posts")!.getCurrentOrderedRows().length > 10);
+      assert.ok(reference.readers.get("shape events")!.getCurrentOrderedRows().length > 5);
+    } finally {
+      reference.close();
+      subject.close();
     }
-    for (const instance of reference.instances) assert.equal(instance.isInvalidated(), false);
-    assert.ok(dropped > 80, `only ${dropped} changes were let go`);
-    assert.ok(kept > 400, `only ${kept} changes were kept`);
-    assert.ok(reference.instances.some((i) => i.getCurrentOrderedRows().length > 3));
   });
 
-  it("drops only the queries that wanted a transaction too large for memory", async () => {
-    const reference = await liveArm(null);
-    const subject = await liveArm(3_000);
-
-    // A large transaction on a table no query reads costs nothing and loses nothing.
-    const audit = new LiveWorkload(SEED + 300).transaction(400, "audit");
-    await feed(reference, audit);
-    await feed(subject, audit);
-    assert.equal(subject.intake!.lastStats!.dropped, 400);
-    assert.equal(subject.events.length, 0);
-    for (const instance of subject.instances) assert.equal(instance.isInvalidated(), false);
-
-    // 200 posts for org 2, and one comment on post 3.
-    const big: PgOutputMessage[] = [{ tag: "begin", finalLsn: 5000n, commitTimestampUs: 5000n, xid: 9000 }];
-    big.push({ tag: "insert", relationOid: commentsRel.oid, newTuple: tuple(commentsRel, { id: "1", post_id: "3", points: "4" }) });
-    for (let i = 1; i <= 200; i++) {
-      big.push({ tag: "insert", relationOid: postsRel.oid, newTuple: tuple(postsRel, { id: String(1000 + i), org_id: "2", title: "bulk" + i, views: "1" }) });
+  it("keeps only the changes that fall into a filtered reader's partition", async () => {
+    const db = new Database(SEED + 10);
+    const only = READERS.filter((r) => ["shape posts org 1", "query posts org 2", "shape events kind x"].includes(r.name));
+    const names = only.map((r) => r.name);
+    const reference = await arm(db, null, only);
+    const subject = await arm(db, 1 << 30, only);
+    try {
+      const messages = [db.begin()];
+      for (let i = 0; i < 3000; i++) {
+        messages.push(db.insert("posts", { org_id: String(1 + (i % 300)) }));
+        messages.push(db.insert("comments"));
+      }
+      messages.push(db.commit());
+      await feed(reference, messages);
+      await feed(subject, messages);
+      const stats = subject.intake!.lastStats!;
+      assert.equal(stats.received, 6000);
+      // 10 posts each for org 1 and org 2; no comment row was even decoded.
+      assert.equal(stats.applied, 20);
+      assert.equal(subject.decoded.count, 3000);
+      assertSame(subject, reference, names, "partitioned readers");
+      assert.equal(subject.readers.get("shape posts org 1")!.getCurrentOrderedRows().length, 10);
+    } finally {
+      reference.close();
+      subject.close();
     }
-    big.push({ tag: "commit", flags: 0, commitLsn: 5000n, endLsn: 5000n, commitTimestampUs: 5000n });
-    await feed(reference, big);
-    await feed(subject, big);
+  });
+});
 
-    assert.equal(subject.intake!.lastStats!.liveQueriesLost, true);
-    assert.equal(subject.events.filter((e) => e.kind === "live-queries-lost").length, 1);
-    const state = subject.instances.map((i) => i.isInvalidated());
-    // org 1 filter: its partition was not touched.
-    assert.equal(state[0], false, "the org 1 query did not want any of the rows");
-    assert.equal(state[1], true, "the org 2 query wanted the bulk rows");
-    assert.equal(state[2], true, "the views filter reads every post");
-    assert.equal(state[3], true, "the aggregate reads every post");
-    assert.deepEqual(answer(subject.instances[0]!), answer(reference.instances[0]!));
+describe("WAL intake: a transaction nothing reads", () => {
+  it("holds nothing of it and does not decode its rows", async () => {
+    const db = new Database(SEED + 20);
+    const subject = await arm(
+      db,
+      64 * 1024,
+      READERS.filter((r) => r.name === "shape comments" || r.name === "query comments of post 3")
+    );
+    try {
+      const messages = [db.begin()];
+      for (let i = 0; i < 50_000; i++) messages.push(db.insert(i % 2 ? "audit" : "posts"));
+      messages.push(db.commit());
+      const before = subject.store.getLastAppliedLsn();
+      await feed(subject, messages);
+      const stats = subject.intake!.lastStats!;
+      assert.equal(stats.received, 50_000);
+      assert.equal(stats.unwanted, 50_000);
+      assert.equal(stats.applied, 0);
+      assert.equal(stats.keptBytes, 0);
+      assert.equal(stats.overflowed, false);
+      assert.equal(subject.decoded.count, 0);
+      // The position still moves past it, so Postgres does not send it again.
+      assert.ok(subject.store.getLastAppliedLsn() > before);
+      assert.equal(subject.store.getLastAppliedLsn(), db.lsn);
+      for (const instance of subject.readers.values()) assert.equal(instance.isInvalidated(), false);
+    } finally {
+      subject.close();
+    }
+  });
+});
 
-    // What is left keeps working, and a dropped query can be asked for again.
-    const after: PgOutputMessage[] = [
-      { tag: "begin", finalLsn: 6000n, commitTimestampUs: 6000n, xid: 9001 },
-      { tag: "insert", relationOid: postsRel.oid, newTuple: tuple(postsRel, { id: "7", org_id: "1", title: "after", views: "9" }) },
-      { tag: "commit", flags: 0, commitLsn: 6000n, endLsn: 6000n, commitTimestampUs: 6000n },
-    ];
-    await feed(reference, after);
-    await feed(subject, after);
-    assert.deepEqual(answer(subject.instances[0]!), answer(reference.instances[0]!));
-    assert.equal((answer(subject.instances[0]!) as string[]).length, 1);
-    const again = await subject.manager.getOrCreateQuery(QUERIES[1]!);
-    assert.equal(again.instance.isInvalidated(), false);
-    assert.notEqual(again.instance.handle, subject.instances[1]!.handle);
+describe("WAL intake: more wanted changes than fit in memory", () => {
+  it("drops the readers that wanted them, keeps the others exact, and moves on", async () => {
+    const db = new Database(SEED + 30);
+    const reference = await arm(db, null);
+    const subject = await arm(db, 20_000);
+    try {
+      for (let t = 0; t < 10; t++) {
+        const messages = db.transaction(20);
+        await feed(reference, messages);
+        await feed(subject, messages);
+      }
+      assertSame(subject, reference, NAMES, "before the large transaction");
+
+      // 2,000 posts for org 1 and org 4: far more than 20 kB.
+      const large = [db.begin(), db.insert("comments", { post_id: "999999", points: "1" })];
+      for (let i = 0; i < 2000; i++) large.push(db.insert("posts", { org_id: i % 2 ? "1" : "4", views: "10", title: "b" + i }));
+      large.push(db.commit());
+      await feed(reference, large);
+      await feed(subject, large);
+
+      const stats = subject.intake!.lastStats!;
+      assert.equal(stats.overflowed, true);
+      assert.ok(stats.keptBytes <= 20_000, `held ${stats.keptBytes} bytes`);
+      assert.ok(stats.wantedButLost >= 2000);
+      assert.equal(subject.store.getLastAppliedLsn(), db.lsn);
+
+      // Readers of posts that are not limited to another org, and readers of
+      // comments (one of their changes was among those given up).
+      const gone = [
+        "shape posts",
+        "shape posts org 1",
+        "shape posts views > 50",
+        "shape posts title",
+        "shape comments",
+        "shape posts with good comments",
+        "query posts org 1",
+        "query posts views",
+        "query posts per org",
+        "query join org 1",
+      ];
+      // Limited to an org or a post the transaction did not touch, or on another table.
+      const kept = NAMES.filter((n) => !gone.includes(n));
+      assert.deepEqual(kept.sort(), [
+        "query comments of post 3",
+        "query events per kind",
+        "query posts org 2",
+        "shape events",
+        "shape events kind x",
+        "shape posts org $1 = 3",
+        "shape posts org 2 full",
+      ]);
+      for (const name of gone) {
+        const instance = subject.readers.get(name)!;
+        assert.equal(instance.isInvalidated(), true, name);
+        assert.equal(subject.manager.getByHandle(instance.handle), undefined, name);
+        assert.equal(subject.store.getShapeMeta(instance.handle), null, name);
+      }
+      assert.equal(stats.queriesDropped, gone.length);
+      assertSame(subject, reference, kept, "after the large transaction");
+      for (const name of gone) assert.notEqual(dump(reference, name), "dropped", name);
+
+      // A client that asks again gets a new copy that contains the transaction.
+      for (const name of gone) {
+        const reader = READERS.find((r) => r.name === name)!;
+        const fresh = await open(reader, subject.manager);
+        subject.readers.set(name, fresh);
+        assert.deepEqual(rowsOf(subject, name), rowsOf(reference, name), `${name} loaded again`);
+      }
+      for (let t = 0; t < 20; t++) {
+        const messages = db.transaction(15);
+        await feed(reference, messages);
+        await feed(subject, messages);
+        assert.equal(subject.intake!.lastStats!.overflowed, false);
+        assertSame(subject, reference, kept, `transaction ${t} after`);
+        for (const name of gone) {
+          assert.deepEqual(rowsOf(subject, name), rowsOf(reference, name), `${name}, transaction ${t} after`);
+        }
+      }
+    } finally {
+      reference.close();
+      subject.close();
+    }
+  });
+
+  for (const where of ["before", "after"] as const) {
+    it(`still applies a TRUNCATE that came ${where} the budget ran out`, async () => {
+      const db = new Database(SEED + 40);
+      const names = ["shape comments", "query comments of post 3", "shape posts org 2 full", "query events per kind"];
+      const only = READERS.filter((r) => names.includes(r.name) || r.name === "shape posts");
+      const reference = await arm(db, null, only);
+      const subject = await arm(db, 100_000, only);
+      try {
+        const warm = [db.begin()];
+        for (let i = 0; i < 30; i++) warm.push(db.insert("comments", { post_id: "3" }), db.insert("posts"), db.insert("events"));
+        warm.push(db.commit());
+        await feed(reference, warm);
+        await feed(subject, warm);
+        assert.equal(subject.intake!.lastStats!.overflowed, false);
+        assert.equal(subject.readers.get("query comments of post 3")!.getCurrentOrderedRows().length, 30);
+
+        const large = [db.begin()];
+        if (where === "before") large.push(db.truncate("comments"));
+        for (let i = 0; i < 2000; i++) large.push(db.insert("posts", { org_id: "1" }));
+        if (where === "after") large.push(db.truncate("comments"));
+        large.push(db.commit());
+        await feed(reference, large);
+        await feed(subject, large);
+
+        assert.equal(subject.intake!.lastStats!.overflowed, true);
+        assert.equal(dump(subject, "shape posts"), "dropped");
+        // Whatever a TRUNCATE does to a reader, it does the same in both.
+        assertSame(subject, reference, names, `truncate ${where}`);
+        assert.equal(dump(reference, "shape comments"), "dropped");
+        assert.deepEqual((dump(subject, "query comments of post 3") as { rows: string[] }).rows, []);
+      } finally {
+        reference.close();
+        subject.close();
+      }
+    });
+  }
+
+  it("marks a hibernated reader to be rebuilt instead of dropping it", async () => {
+    const db = new Database(SEED + 50);
+    const only = READERS.filter((r) => r.name === "shape posts" || r.name === "shape comments");
+    const subject = await arm(db, 20_000, only, { maxActiveQueries: 1 });
+    try {
+      const posts = subject.readers.get("shape posts")!;
+      assert.equal(posts.isHibernated(), true, "the older shape was put to sleep");
+      assert.equal(posts.isDirtyWhileHibernated(), false);
+
+      const large = [db.begin()];
+      for (let i = 0; i < 2000; i++) large.push(db.insert("posts"));
+      large.push(db.commit());
+      await feed(subject, large);
+      assert.equal(subject.intake!.lastStats!.overflowed, true);
+      assert.equal(subject.intake!.lastStats!.queriesDropped, 0);
+      assert.equal(posts.isInvalidated(), false);
+      assert.equal(posts.isDirtyWhileHibernated(), true);
+
+      // Same handle when it wakes, with the transaction's rows.
+      const woken = await open(only.find((r) => r.name === "shape posts")!, subject.manager);
+      assert.equal(woken, posts);
+      assert.equal(woken.isHibernated(), false);
+      assert.equal(woken.getCurrentOrderedRows().length, 2000);
+    } finally {
+      subject.close();
+    }
+  });
+
+  it("drops the readers of a partitioned table whose partition was only recognised later", async () => {
+    const db = new Database(SEED + 60);
+    db.hidePartitions = true;
+    const only = READERS.filter((r) => r.name === "shape events" || r.name === "shape comments");
+    const subject = await arm(db, 1 << 30, only);
+    try {
+      const frames = [db.begin(), db.insert("events"), db.insert("comments")];
+      await feed(subject, frames);
+      // Nothing was known to read the partition, so its row was let go...
+      assert.equal(subject.decoded.count, 1);
+      // ...and then the catalog says it belongs to `events`.
+      await subject.manager.handleObservedRelation(eventsPartRel);
+      await feed(subject, [db.insert("events"), db.commit()]);
+      assert.equal(dump(subject, "shape events"), "dropped");
+      assert.equal((dump(subject, "shape comments") as { rows: string[] }).rows.length, 1);
+    } finally {
+      subject.close();
+    }
+  });
+});
+
+describe("WAL intake: a reader created while a transaction is arriving", () => {
+  const comments = READERS.filter((r) => r.name === "shape comments");
+  const postsShape = READERS.find((r) => r.name === "shape posts")!;
+
+  it("is refused until the commit when the transaction already let changes on its table go", async () => {
+    const db = new Database(SEED + 70);
+    const subject = await arm(db, 1 << 30, comments);
+    try {
+      await feed(subject, [db.begin(), db.insert("posts"), db.insert("posts")]);
+      await assert.rejects(open(postsShape, subject.manager), (err) => {
+        assert.ok(err instanceof SnapshotWalBufferOverflowError);
+        assert.equal(err.statusCode, 503);
+        return true;
+      });
+      await feed(subject, [db.insert("posts"), db.commit()]);
+      const created = await open(postsShape, subject.manager);
+      assert.equal(created.getCurrentOrderedRows().length, 3);
+      await feed(subject, db.transaction(0));
+      await feed(subject, [db.begin(), db.insert("posts"), db.commit()]);
+      assert.equal(created.getCurrentOrderedRows().length, 4);
+    } finally {
+      subject.close();
+    }
+  });
+
+  it("is accepted again when the stream ends before the commit", async () => {
+    const db = new Database(SEED + 71);
+    const subject = await arm(db, 1 << 30, comments);
+    try {
+      await feed(subject, [db.begin(), db.insert("posts")]);
+      await assert.rejects(open(postsShape, subject.manager), SnapshotWalBufferOverflowError);
+      subject.intake!.discard();
+      assert.equal(subject.intake!.hasOpenTransaction(), false);
+      const created = await open(postsShape, subject.manager);
+      assert.equal(created.isInvalidated(), false);
+    } finally {
+      subject.close();
+    }
+  });
+
+  it("gets the whole transaction when nothing on its table was let go", async () => {
+    const db = new Database(SEED + 72);
+    const reference = await arm(db, null, [postsShape]);
+    const subject = await arm(db, 1 << 30, [postsShape]);
+    const late = READERS.find((r) => r.name === "query posts per org")!;
+    try {
+      const first = [db.begin(), db.insert("posts"), db.insert("posts")];
+      await feed(reference, first);
+      await feed(subject, first);
+      // The snapshot is taken while the commit is not visible to queries yet (#126).
+      const rows = db.rows.get("posts")!;
+      const hidden = new Map(rows);
+      rows.clear();
+      db.snapshotLsn = db.lsn - 5n;
+      reference.readers.set(late.name, await open(late, reference.manager));
+      subject.readers.set(late.name, await open(late, subject.manager));
+      db.snapshotLsn = null;
+      for (const [id, row] of hidden) rows.set(id, row);
+      const rest = [db.insert("posts"), db.commit()];
+      await feed(reference, rest);
+      await feed(subject, rest);
+      assertSame(subject, reference, [postsShape.name, late.name], "created mid-transaction");
+      const total = (subject.readers.get(late.name)!.getCurrentOrderedRows() as Array<{ n: number }>).reduce((sum, row) => sum + Number(row.n), 0);
+      assert.equal(total, 3);
+    } finally {
+      reference.close();
+      subject.close();
+    }
+  });
+
+  it("is dropped with the others when the transaction it joined is then given up", async () => {
+    const db = new Database(SEED + 74);
+    const subject = await arm(db, 100_000, [postsShape]);
+    const late = READERS.find((r) => r.name === "shape posts org 2 full")!;
+    try {
+      // Kept for the unfiltered shape; the filtered one does not exist yet.
+      await feed(subject, [db.begin(), db.insert("posts", { org_id: "2" })]);
+      // Its snapshot is taken while the commit is not visible to queries yet (#126),
+      // so it depends on the transaction's changes, the first of which arrived
+      // before it existed.
+      const rows = db.rows.get("posts")!;
+      const hidden = new Map(rows);
+      rows.clear();
+      db.snapshotLsn = db.lsn - 5n;
+      const created = await open(late, subject.manager);
+      db.snapshotLsn = null;
+      for (const [id, row] of hidden) rows.set(id, row);
+      assert.equal(created.getCurrentOrderedRows().length, 0);
+      const rest: PgOutputMessage[] = [];
+      for (let i = 0; i < 2000; i++) rest.push(db.insert("posts", { org_id: "1" }));
+      rest.push(db.commit());
+      await feed(subject, rest);
+      assert.equal(subject.intake!.lastStats!.overflowed, true);
+      // None of the later rows are in its partition, but it cannot be told from a
+      // reader that has the first one, so it goes too.
+      assert.equal(created.isInvalidated(), true);
+      const again = await open(late, subject.manager);
+      assert.equal(again.getCurrentOrderedRows().length, 1);
+    } finally {
+      subject.close();
+    }
+  });
+
+  it("fails a snapshot in flight when the transaction on its table is given up", async () => {
+    const db = new Database(SEED + 73);
+    const subject = await arm(db, 20_000, comments);
+    try {
+      let release!: () => void;
+      db.gate = new Promise<void>((resolve) => (release = resolve));
+      const creating = open(postsShape, subject.manager);
+      const outcome = creating.then(
+        () => "created",
+        (err: unknown) => err
+      );
+      // Let the creation reach its snapshot before the transaction starts.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const large = [db.begin()];
+      for (let i = 0; i < 2000; i++) large.push(db.insert("posts"));
+      large.push(db.commit());
+      await feed(subject, large);
+      assert.equal(subject.intake!.lastStats!.overflowed, true);
+      db.gate = null;
+      release();
+      const result = await outcome;
+      assert.ok(result instanceof SnapshotWalBufferOverflowError, String(result));
+      // The retry starts after the transaction and has its rows.
+      const created = await open(postsShape, subject.manager);
+      assert.equal(created.getCurrentOrderedRows().length, 2000);
+    } finally {
+      subject.close();
+    }
+  });
+});
+
+describe("WAL intake: a commit that fails to store", () => {
+  it("leaves nothing of it behind and takes the resend", async () => {
+    const db = new Database(SEED + 80);
+    const reference = await arm(db, null);
+    const subject = await arm(db, 1 << 30);
+    try {
+      const warm = db.transaction(30);
+      await feed(reference, warm);
+      await feed(subject, warm);
+
+      const messages = db.transaction(60);
+      await feed(reference, messages);
+
+      const realTransaction = subject.store.transaction.bind(subject.store);
+      let failures = 1;
+      subject.store.transaction = ((fn: () => unknown) =>
+        realTransaction(() => {
+          const result = fn();
+          if (failures > 0) {
+            failures--;
+            throw Object.assign(new Error("database or disk is full"), { errcode: 13 });
+          }
+          return result;
+        })) as typeof subject.store.transaction;
+      const before = subject.store.getLastAppliedLsn();
+      await assert.rejects(feed(subject, messages), /disk is full/);
+      assert.equal(subject.store.getLastAppliedLsn(), before);
+      assert.equal(subject.intake!.hasOpenTransaction(), false);
+
+      // Postgres sends the transaction again from its start.
+      await feed(subject, messages);
+      assert.equal(subject.store.getLastAppliedLsn(), db.lsn);
+      assertSame(subject, reference, NAMES, "after the resend");
+      const next = db.transaction(20);
+      await feed(reference, next);
+      await feed(subject, next);
+      assertSame(subject, reference, NAMES, "after the next transaction");
+    } finally {
+      reference.close();
+      subject.close();
+    }
+  });
+});
+
+describe("WAL intake: bookkeeping", () => {
+  it("forgets a transaction whose commit never came", async () => {
+    const db = new Database(SEED + 90);
+    const reference = await arm(db, null);
+    const subject = await arm(db, 1 << 30);
+    try {
+      // The connection drops in the middle of a transaction...
+      const lost = db.transaction(40);
+      await feed(subject, lost.slice(0, 25));
+      assert.equal(subject.intake!.hasOpenTransaction(), true);
+      subject.intake!.discard();
+      // ...and the new connection delivers it whole.
+      await feed(reference, lost);
+      await feed(subject, lost);
+      assert.equal(subject.intake!.lastStats!.received, 40);
+      assertSame(subject, reference, NAMES, "after the reconnect");
+    } finally {
+      reference.close();
+      subject.close();
+    }
+  });
+
+  it("applies a commit that did not come through begin as it is", async () => {
+    const db = new Database(SEED + 91);
+    const subject = await arm(db, 1 << 30, READERS.filter((r) => r.name === "shape comments"));
+    try {
+      subject.intake!.commit({
+        xid: 7,
+        lsn: 500n,
+        commitTimestampUs: 0n,
+        changes: [{ kind: "insert", relation: commentsRel, newRow: { id: "1", post_id: "3", points: "4" } }],
+      });
+      assert.equal(subject.readers.get("shape comments")!.getCurrentOrderedRows().length, 1);
+      assert.equal(subject.store.getLastAppliedLsn(), 500n);
+    } finally {
+      subject.close();
+    }
+  });
+
+  it("lets other work run during a long transaction that is not being kept", async () => {
+    const db = new Database(SEED + 92);
+    const store = new SqliteShapeLogStore(":memory:");
+    const manager = new LiveQueryManager({ store, snapshotProvider: db.snapshots() });
+    const intake = new WalIntake({ consumer: manager });
+    const assembler = new PgOutputTransactionAssembler({
+      turnBudgetMs: 1,
+      onBegin: (xid) => intake.begin(xid),
+      onTransaction: (tx) => intake.commit(tx),
+    });
+    try {
+      for (const relation of RELATIONS) assembler.seedRelation(relation);
+      await assembler.pushBinaryFrame(encodePgOutputMessage(db.begin()));
+      const frame = encodePgOutputMessage(db.insert("audit"));
+      let yields = 0;
+      const until = Date.now() + 5_000;
+      for (let i = 0; i < 2_000_000 && yields === 0 && Date.now() < until; i++) {
+        const result = assembler.pushBinaryFrame(frame);
+        if (result instanceof Promise) {
+          yields++;
+          await result;
+        }
+      }
+      assert.equal(yields, 1, "the assembler never gave the event loop a turn");
+      await assembler.pushBinaryFrame(encodePgOutputMessage(db.commit()));
+      assert.equal(intake.lastStats!.applied, 0);
+    } finally {
+      manager.close();
+      store.close();
+    }
+  });
+
+  it("sizes the default memory budget from the heap limit", () => {
+    const MiB = 1024 * 1024;
+    assert.equal(defaultTxMemoryBytes(32 * MiB), 8 * MiB);
+    assert.equal(defaultTxMemoryBytes(96 * MiB), 12 * MiB);
+    assert.equal(defaultTxMemoryBytes(256 * MiB), 32 * MiB);
+    assert.equal(defaultTxMemoryBytes(2048 * MiB), 256 * MiB);
+    assert.equal(defaultTxMemoryBytes(16384 * MiB), 512 * MiB);
+    assert.equal(defaultTxMemoryBytes(0), 64 * MiB);
+    assert.equal(defaultTxMemoryBytes(Number.NaN), 64 * MiB);
+    // Not V8's `heap_size_limit` itself: that counts a young-generation reserve
+    // that long-lived data cannot use.
+    const limit = v8.getHeapStatistics().heap_size_limit;
+    assert.ok(processHeapLimitBytes() >= 16 * MiB);
+    // Bun reports no usable heap limit; half of the machine's memory stands in.
+    if (typeof process.versions.bun !== "string") {
+      assert.ok(processHeapLimitBytes() <= limit);
+      if (limit > 400 * MiB) {
+        assert.ok(processHeapLimitBytes() <= limit - 192 * MiB);
+      }
+    }
   });
 });

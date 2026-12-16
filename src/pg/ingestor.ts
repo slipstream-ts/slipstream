@@ -5,10 +5,6 @@
  * `Begin` and `Commit`, detects relation schema changes (`ALTER TABLE`),
  * handles unchanged TOAST column markers (`'u'`), and emits atomic
  * `CommittedTransaction` batches.
- *
- * With `AssemblerCallbacks.onBegin` the changes are not buffered here: they go to a
- * `TransactionChangeSink` one by one, which keeps only what is needed and can move
- * a large transaction to disk (`src/engine/wal-intake.ts`).
  */
 
 import { Buffer } from "node:buffer";
@@ -23,6 +19,7 @@ import {
   normalizeWireValue,
   resolvePgTypeOid,
 } from "./oids.ts";
+import { BacklogPacer, TurnBudget } from "../event-loop.ts";
 import {
   decodePgOutputMessage,
   type PgOutputMessage,
@@ -55,46 +52,62 @@ export interface SchemaChangeEvent {
 }
 
 /**
- * Takes the changes of one transaction as they are decoded, instead of the
- * assembler keeping them all until the commit (#98). Whoever hands out the sink
- * decides what to keep; `CommittedTransaction.changes` is then empty at the commit.
+ * Receives the changes of one transaction as they are decoded, in place of the
+ * assembler keeping them all until the commit. With a sink the assembler holds
+ * nothing of a transaction but its header, so its memory does not grow with the
+ * transaction (issue #98).
  */
 export interface TransactionChangeSink {
   /**
-   * False when nobody reads this table: the change is skipped without decoding
-   * its row. Optional; without it every change is decoded and pushed.
+   * False when nothing wants changes to this relation: the assembler then drops
+   * the frame before decoding its row. Must not change its answer for a relation
+   * within one transaction in a way that loses a wanted change (answering `true`
+   * more often is always safe).
    */
   wantsRelation?(relation: RelationInfo): boolean;
-  /**
-   * One decoded change, in WAL order. `wireBytes` is the size of its pgoutput
-   * message (0 when the change did not come from a binary frame).
-   */
+  /** One decoded change, with the size of its frame on the wire. */
   push(change: WalChange, wireBytes: number): void;
 }
 
 export interface AssemblerCallbacks {
   /**
-   * Called at `Begin`. Returning a sink makes the assembler hand every change of
-   * the transaction to it as it arrives; returning nothing keeps them in
-   * `CommittedTransaction.changes` as before.
+   * Called when a transaction starts. Returning a sink makes the assembler hand
+   * each change to it as it arrives; `CommittedTransaction.changes` is then empty
+   * and the receiver of `onTransaction` gets the changes from its sink.
    */
   onBegin?: (xid: number) => TransactionChangeSink | null | undefined | void;
   onTransaction?: (tx: CommittedTransaction) => void | Promise<void>;
   onSchemaChange?: (event: SchemaChangeEvent) => void | Promise<void>;
   onRelation?: (relation: RelationInfo) => void | Promise<void>;
+  /**
+   * How long (ms) a run of queued frames may keep the event loop before the assembler
+   * lets other work in (default `DEFAULT_TURN_BUDGET_MS`; `0` never yields). See
+   * `pushBinaryFrame`.
+   */
+  turnBudgetMs?: number;
+  /**
+   * How long (ms) live readers may be held while this assembler works through a
+   * backlog (default `DEFAULT_BACKLOG_HOLD_MS`; `0` never holds). See `backlog`.
+   */
+  backlogHoldMs?: number;
 }
+
+/**
+ * Inside one large transaction, check the turn budget once per this many changes.
+ * A power of two minus one, used as a mask. Small transactions never yield mid-way.
+ */
+const MID_TX_YIELD_CHECK_MASK = 1023;
 
 interface InFlightTx {
   xid: number;
   finalLsn: bigint;
   commitTimestampUs: bigint;
   changes: WalChange[];
+  /** Takes the changes in place of `changes` when the receiver asked for them. */
   sink: TransactionChangeSink | null;
+  /** Change frames seen so far (kept, handed to the sink, or skipped). */
+  seen: number;
 }
-
-const TAG_INSERT = 0x49; // 'I'
-const TAG_UPDATE = 0x55; // 'U'
-const TAG_DELETE = 0x44; // 'D'
 
 export class PgOutputTransactionAssembler {
   private readonly relations = new Map<number, RelationInfo>();
@@ -105,9 +118,20 @@ export class PgOutputTransactionAssembler {
   private currentTx: InFlightTx | null = null;
 
   private readonly callbacks: AssemblerCallbacks;
+  private readonly turns: TurnBudget;
+  /**
+   * Tells live readers whether this assembler has a backlog of frames, so that they
+   * answer clients once per window instead of once per transaction while it drains.
+   */
+  readonly backlog: BacklogPacer;
 
   constructor(callbacks: AssemblerCallbacks = {}) {
     this.callbacks = callbacks;
+    this.backlog = new BacklogPacer(callbacks.backlogHoldMs);
+    this.turns = new TurnBudget(callbacks.turnBudgetMs, {
+      onYield: () => this.backlog.noteBacklog(),
+      onIdleTurn: () => this.backlog.noteCaughtUp(),
+    });
   }
 
   getRelation(oid: number): RelationInfo | undefined {
@@ -128,17 +152,42 @@ export class PgOutputTransactionAssembler {
   }
 
   /**
+   * True between a transaction's `Begin` (or its first change) and its `Commit`.
+   * While one is open, part of a transaction has arrived but nothing of it is
+   * stored yet, so no position past its start may be reported as flushed.
+   */
+  hasOpenTransaction(): boolean {
+    return this.currentTx !== null;
+  }
+
+  /**
    * Decodes and processes a binary `pgoutput` frame.
    * Synchronous DML frames (`B`, `I`, `U`, `D`, `O`, `M`) resolve without extra async hops.
+   *
+   * Yielding: while Postgres has frames queued, the replication loop never waits for
+   * I/O, so without help a burst of WAL keeps the event loop (and every HTTP request)
+   * until it is all applied. The assembler therefore gives the event loop a turn once
+   * a run of frames has used its turn budget, at two kinds of points only:
+   * - before a commit is applied and after it has been fully applied (`onTransaction`
+   *   settled), and
+   * - between the change frames of a large transaction (every 1,024 changes), before
+   *   anything of it is applied.
+   * Both are frame boundaries, where the loop already gives way whenever the next
+   * frame has not arrived yet, so this changes when other work runs but not what any
+   * of it can observe: a transaction is still applied in one piece, in commit order.
    */
   pushBinaryFrame(
     payload: Uint8Array
   ): CommittedTransaction | null | Promise<CommittedTransaction | null> {
-    // A row change on a table nobody reads is dropped before its row is decoded.
-    const sink = this.currentTx?.sink;
-    if (sink?.wantsRelation && payload.byteLength >= 5) {
+    // Starts timing a run of frames (or notes that one is still going).
+    this.turns.due();
+    const open = this.currentTx;
+    if (open !== null && open.sink?.wantsRelation && payload.length >= 5) {
+      // Insert ('I'), Update ('U') and Delete ('D') frames carry the relation OID
+      // in bytes 1-4. A frame for a relation nothing reads is dropped here, before
+      // its row is decoded.
       const tag = payload[0];
-      if (tag === TAG_INSERT || tag === TAG_UPDATE || tag === TAG_DELETE) {
+      if (tag === 0x49 || tag === 0x55 || tag === 0x44) {
         const oid =
           ((payload[1]! << 24) |
             (payload[2]! << 16) |
@@ -146,8 +195,8 @@ export class PgOutputTransactionAssembler {
             payload[4]!) >>>
           0;
         const rel = this.relations.get(oid);
-        if (rel && !sink.wantsRelation(rel)) {
-          return null;
+        if (rel !== undefined && !open.sink.wantsRelation(rel)) {
+          return this.afterChangeFrame(open);
         }
       }
     }
@@ -163,10 +212,41 @@ export class PgOutputTransactionAssembler {
       msg.tag === "message" ||
       msg.tag === "unsupported"
     ) {
-      this.applySyncMessage(msg, payload.byteLength);
+      this.applySyncMessage(msg, payload.length);
+      const tx = this.currentTx;
+      if (
+        tx !== null &&
+        (msg.tag === "insert" ||
+          msg.tag === "update" ||
+          msg.tag === "delete" ||
+          msg.tag === "truncate")
+      ) {
+        return this.afterChangeFrame(tx);
+      }
       return null;
     }
     return this.pushMessage(msg);
+  }
+
+  /**
+   * Counts one change frame of the open transaction and, every 1,024 of them,
+   * gives the event loop a turn when the budget is used up. Counts frames, not
+   * kept changes: with a sink nothing is kept, and skipped frames cost time too.
+   */
+  private afterChangeFrame(tx: InFlightTx): null | Promise<null> {
+    tx.seen++;
+    if ((tx.seen & MID_TX_YIELD_CHECK_MASK) === 0 && this.turns.due()) {
+      return this.turns.yield().then(() => null);
+    }
+    return null;
+  }
+
+  private keepChange(tx: InFlightTx, change: WalChange, wireBytes: number): void {
+    if (tx.sink !== null) {
+      tx.sink.push(change, wireBytes);
+    } else {
+      tx.changes.push(change);
+    }
   }
 
   private applySyncMessage(
@@ -189,6 +269,7 @@ export class PgOutputTransactionAssembler {
           commitTimestampUs: msg.commitTimestampUs,
           changes: [],
           sink: this.callbacks.onBegin?.(msg.xid) ?? null,
+          seen: 0,
         };
         return;
       }
@@ -263,12 +344,7 @@ export class PgOutputTransactionAssembler {
 
         this.keepChange(
           tx,
-          {
-            kind: "delete",
-            relation: rel,
-            oldRow,
-            keyRow,
-          },
+          { kind: "delete", relation: rel, oldRow, keyRow },
           wireBytes
         );
         return;
@@ -395,10 +471,13 @@ export class PgOutputTransactionAssembler {
         const committed: CommittedTransaction = {
           xid: tx?.xid ?? 0,
           lsn: msg.endLsn > 0n ? msg.endLsn : msg.commitLsn,
+          commitRecordLsn: msg.commitLsn,
           commitTimestampUs: msg.commitTimestampUs,
           changes: tx?.changes ?? [],
         };
+        await this.turns.yieldIfDue();
         await this.callbacks.onTransaction?.(committed);
+        await this.turns.yieldIfDue();
         return committed;
       }
 
@@ -417,17 +496,10 @@ export class PgOutputTransactionAssembler {
         commitTimestampUs: 0n,
         changes: [],
         sink: this.callbacks.onBegin?.(0) ?? null,
+        seen: 0,
       };
     }
     return this.currentTx;
-  }
-
-  private keepChange(tx: InFlightTx, change: WalChange, wireBytes: number): void {
-    if (tx.sink) {
-      tx.sink.push(change, wireBytes);
-    } else {
-      tx.changes.push(change);
-    }
   }
 
   private requireRelation(oid: number): RelationInfo {
@@ -520,6 +592,13 @@ function decodeTupleToRow(
   };
 }
 
+export function sameWireColumn(
+  a: RelationColumn,
+  b: Pick<RelationColumn, "name" | "typeOid" | "typeMod">
+): boolean {
+  return a.name === b.name && a.typeOid === b.typeOid && a.typeMod === b.typeMod;
+}
+
 export function relationsHaveSameShape(a: RelationInfo, b: RelationInfo): boolean {
   if (
     a.schema !== b.schema ||
@@ -529,15 +608,7 @@ export function relationsHaveSameShape(a: RelationInfo, b: RelationInfo): boolea
     return false;
   }
   for (let i = 0; i < a.columns.length; i++) {
-    const ca = a.columns[i]!;
-    const cb = b.columns[i]!;
-    if (
-      ca.name !== cb.name ||
-      ca.typeOid !== cb.typeOid ||
-      ca.typeMod !== cb.typeMod
-    ) {
-      return false;
-    }
+    if (!sameWireColumn(a.columns[i]!, b.columns[i]!)) return false;
   }
   return true;
 }

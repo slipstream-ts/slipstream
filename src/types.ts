@@ -1,5 +1,5 @@
 /**
- * Core protocol, WAL, schema, storage, and configuration types for electric-ts.
+ * Core protocol, WAL, schema, storage, and configuration types for Slipstream.
  * Aligned 1:1 with upstream ElectricSQL (`packages/sync-service` & `@electric-sql/client`).
  */
 
@@ -310,17 +310,16 @@ export type WalChange =
  */
 export interface CommittedTransaction {
   xid: number;
+  /** End of the commit record (pgoutput `end_lsn`): the position saved once it is applied. */
   lsn: bigint;
+  /**
+   * Start of the commit record (pgoutput `commit_lsn`). Asking Postgres to stream from
+   * here makes it send this commit again, which is how a restart checks that the
+   * database still has the history the server applied (see `database-history.ts`).
+   */
+  commitRecordLsn?: bigint;
   commitTimestampUs: bigint;
   changes: WalChange[];
-}
-
-/**
- * The changes of one transaction, readable in bounded pieces in WAL order. Used
- * for a transaction that is too large to hold in memory as one array (#98).
- */
-export interface WalChangeSource {
-  chunks(): Iterable<WalChange[]>;
 }
 
 /**

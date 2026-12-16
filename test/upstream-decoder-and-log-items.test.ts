@@ -11,7 +11,7 @@ import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
 import { isValidShapeOffset, pgTimestampUsToUnixMs } from "../src/offset.ts";
 import { decodePgOutputMessage } from "../src/pg/pgoutput.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo } from "../src/types.ts";
 
 describe("Upstream Port: Electric.Postgres.LogicalReplication.DecoderTest (decoder_test.exs)", () => {
@@ -197,7 +197,7 @@ describe("Upstream Port: Electric.LogItemsTest & TransactionConverterTest", () =
       ],
     };
 
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({
       store,
       snapshotProvider: {
