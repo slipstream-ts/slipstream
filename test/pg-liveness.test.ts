@@ -924,6 +924,35 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
       }
     });
 
+    it("keeps the stream open while a slow apply holds back more data than we buffer", async () => {
+      // The frame queue stops reading from the socket once 4 MiB wait to be applied.
+      // Nothing arrives then, and that is our doing, not silence from Postgres.
+      const table = `live_backlog_${runTag}`;
+      await admin.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, body TEXT)`);
+      let applied = 0;
+      const stream = await openStream({
+        name: "backlog",
+        table,
+        idleTimeoutMs: 400,
+        onTransaction: async () => {
+          if (applied === 0) await sleep(2500);
+          applied++;
+        },
+      });
+      try {
+        await admin.query(`INSERT INTO ${table} VALUES (1, 'first')`);
+        await admin.query(
+          `INSERT INTO ${table} SELECT g, repeat('x', 1000) FROM generate_series(2, 9001) g`
+        );
+        await until("both transactions are applied", 20_000, () => applied >= 2);
+        assert.deepEqual(stream.idleTimeouts, []);
+        assert.equal(stream.client.isConnected, true);
+      } finally {
+        await stream.cleanup();
+        await admin.query(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
+      }
+    });
+
     it("keeps the stream open while Postgres skips a large transaction it does not publish", { timeout: 120_000 }, async () => {
       // The walsender replays the whole transaction at its commit record and reads
       // none of our messages meanwhile. Only its own timeout makes it look up, which

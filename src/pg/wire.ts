@@ -342,6 +342,14 @@ class CopyBothFrameQueue {
   private paused = false;
   private readonly socket: PgTransportStream;
 
+  /**
+   * True while this queue has stopped reading because frames wait to be applied.
+   * Nothing arrives then whatever the server does, so it is not silence.
+   */
+  get readsPaused(): boolean {
+    return this.paused;
+  }
+
   constructor(socket: PgTransportStream) {
     this.socket = socket;
     socket.on("data", (chunk: Buffer | Uint8Array) => {
@@ -1315,6 +1323,9 @@ export class PostgresWireClient {
       ),
       quietAfterMs: 0,
       activity: () => frames.dataEvents,
+      // The clock stops while we are the ones not reading (see `readsPaused`) and
+      // starts afresh when reading resumes.
+      expecting: () => !frames.readsPaused,
       isClosed: () => socket.destroyed,
       onQuiet: () => {
         void sendStandbyStatusUpdate(true).catch(() => {});
