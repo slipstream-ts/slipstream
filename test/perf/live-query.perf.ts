@@ -180,8 +180,7 @@ class QueryFollower {
 }
 
 describe("many live queries at once", { skip: !pgAvailable }, () => {
-  // The server keeps at most 512 live queries for one caller identity, and every caller of
-  // a shared secret is the same identity. 450 clients fit; 150 more do not.
+  // The server is told to keep at most 512 live queries. 450 clients fit; 150 more do not.
   const RESIDENTS = 450;
   const NEWCOMERS = 150;
   let target: PerfTarget;
@@ -191,7 +190,7 @@ describe("many live queries at once", { skip: !pgAvailable }, () => {
   const sqlFor = (k: number) => `select id, v from ${table} where tenant = ${k}`;
 
   before(async () => {
-    target = await PerfTarget.start();
+    target = await PerfTarget.start({ ELECTRIC_INSECURE: "true", ELECTRIC_LIVE_MAX_QUERIES: "512" });
     await target.admin.query(`
       CREATE TABLE "${table}" (id int PRIMARY KEY, tenant int NOT NULL, v text);
       INSERT INTO "${table}" SELECT g, g % ${RESIDENTS + NEWCOMERS}, md5(g::text) FROM generate_series(1, ${(RESIDENTS + NEWCOMERS) * 5}) g;
@@ -221,7 +220,16 @@ describe("many live queries at once", { skip: !pgAvailable }, () => {
       // 150 more clients arrive, each with a query of its own. They may be served or asked
       // to come back later; the 450 that are already following must not notice.
       for (let k = RESIDENTS; k < RESIDENTS + NEWCOMERS; k++) followers.push(new QueryFollower(target.port, agent, sqlFor(k)));
+      // The newcomers that find a place are answered first (a snapshot each); a slow machine
+      // takes a while over that. The measurement starts once Postgres has been left alone for
+      // two seconds. A server that never leaves it alone is measured after 30 s all the same.
       await sleep(3_000);
+      for (let seen = target.proxy.counts().statements, quietSince = Date.now(), until = Date.now() + 30_000; Date.now() < until && Date.now() - quietSince < 2_000; ) {
+        await sleep(100);
+        const now = target.proxy.counts().statements;
+        if (now !== seen) [seen, quietSince] = [now, Date.now()];
+      }
+      const admitted = followers.slice(RESIDENTS).filter((follower) => follower.live).length;
       const statementsBefore = target.proxy.counts().statements;
       const seconds = 6;
       let writes = 0;
@@ -234,6 +242,7 @@ describe("many live queries at once", { skip: !pgAvailable }, () => {
       const refetches = residents.reduce((sum, follower) => sum + follower.refetches, 0);
       const delivered = residents.reduce((sum, follower) => sum + follower.delivered, 0);
       const statementsPerSecond = (target.proxy.counts().statements - statementsBefore) / seconds;
+      t.diagnostic(`${admitted} of the ${NEWCOMERS} newcomers found a place`);
       t.diagnostic(`${writes} writes to ten queries each: ${delivered} deliveries, ${refetches} refetches among the first ${RESIDENTS} clients, ${statementsPerSecond.toFixed(0)} Postgres statements a second`);
       limit(t, "query.many.resident_refetches", refetches, 0, "refetches");
       // Keeping live queries current costs Postgres nothing. The clients over the limit take
