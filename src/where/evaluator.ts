@@ -989,6 +989,21 @@ function paddedText(
   return evalExpr(node, row, params, colMap, subqueryValues, precompiled);
 }
 
+/** A char(n)[] column's elements as stored, with their padding (undefined for other nodes). */
+function paddedArray(
+  node: WhereAst,
+  row: RowData,
+  colMap: Map<string, RelationColumn> | undefined
+): unknown[] | undefined {
+  if (node.kind !== "column") return undefined;
+  const meta = colMap?.get(node.name);
+  if (meta?.typeName !== "bpchar" || !meta.dimensions) return undefined;
+  const raw = row[node.name];
+  if (raw === null || raw === undefined) return undefined;
+  const v = coerceTypedValue(raw, meta.typeName, meta.dimensions);
+  return Array.isArray(v) ? v : undefined;
+}
+
 /** A value cast to char(n) (bpchar when `length` is undefined), held without its padding. */
 function toBpchar(text: string, length: number | undefined): string {
   const cut =
@@ -1062,7 +1077,8 @@ function evalExpr(
       const inner = evalExpr(ast.expr, row, params, colMap, subqueryValues, precompiled);
       if (inner === null || inner === undefined) return null;
       if (!ast.isArray && Array.isArray(inner) && sqlTypeOfPgType(pgType) === "text") {
-        return pgArrayText(inner, arrayElementInfo(ast.expr, colMap).type);
+        // The array's text keeps the padding of char(n) elements: `chs::text` is {"a  "}.
+        return pgArrayText(paddedArray(ast.expr, row, colMap) ?? inner, arrayElementInfo(ast.expr, colMap).type);
       }
       if (!ast.isArray) {
         const castInfo = nodeInfo(ast, colMap);

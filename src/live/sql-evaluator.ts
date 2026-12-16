@@ -2581,9 +2581,16 @@ function evalScalarFuncCall(
       return args[0].length === 0 ? null : args[0].length;
     }
     case "array_position": {
-      if (!Array.isArray(args[0])) return null;
-      const key = canonicalValueKey(args[1]);
-      const idx = args[0].findIndex((el) => canonicalValueKey(el) === key);
+      // The search value and the elements take the first typed of (element type, search type):
+      // next to char(n)[] both lose their trailing spaces, as `=` on bpchar does.
+      const ak = arrayStringKind(rawArgs[0], ctx);
+      const sk = stringKindOf(rawArgs[1], ctx);
+      const asBpchar = ak === "bpchar" || (ak === "unknown" && sk === "bpchar");
+      const arr = asBpchar && typeof args[0] === "string" ? pgArrayParser(args[0]) : args[0];
+      if (!Array.isArray(arr)) return null;
+      const key = canonicalValueKey(asBpchar ? trimBpcharValue(args[1]) : args[1]);
+      const elems = asBpchar ? arr.map(trimBpcharValue) : arr;
+      const idx = elems.findIndex((el) => canonicalValueKey(el) === key);
       return idx === -1 ? null : idx + 1;
     }
     case "to_json":

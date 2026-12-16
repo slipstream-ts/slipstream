@@ -280,6 +280,14 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     rowsWhere(`chs @> '{"a "}'`),
     // Collection aggregates of char(n)[] keep the padding.
     valueQuery("SELECT min(id) AS id, json_agg(chs ORDER BY id) -> 0 ->> 0 AS v FROM {t} WHERE ch IS NOT NULL"),
+    // array_position next to char(n)[] compares the search value as bpchar.
+    valueOf("array_position(chs, 'a  ')"),
+    valueOf("array_position(chs, 'a')"),
+    rowsWhere("array_position(chs, 'a  ') = 1"),
+    // An array's text keeps the padding of its char(n) elements. (/v1/query does not print
+    // arrays cast to text in Postgres's format at all, on main too, so only shapes are checked.)
+    shape(`chs::text = '{"a  ","zz "}'`),
+    shape(`chs::varchar LIKE '{"a  ",%'`),
     // Whole char(n)[] comparisons compare the elements as bpchar.
     shape("chs = ARRAY[ch, 'zz']"),
     rowsWhere("chs = ARRAY[ch, 'zz']"),
