@@ -765,7 +765,8 @@ function jsonTemporalText(v: SqlTimestamp): string {
 }
 
 /** jsonb text output: `{"a": 1, "b": [1, 2]}`. */
-function jsonbText(v: unknown): string {
+/** The text Postgres prints for a jsonb value: `[1, {"a": null}]`, with its spaces. */
+export function jsonbText(v: unknown): string {
   if (v === null || v === undefined || v === JSON_NULL) return "null";
   if (Array.isArray(v)) return `[${v.map(jsonbText).join(", ")}]`;
   if (isSqlNumber(v)) return jsonNumberText(v) ?? JSON.stringify(sqlValueToText(v));

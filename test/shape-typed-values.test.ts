@@ -250,4 +250,48 @@ describe("sync shapes on the live SQL circuit send the text Postgres prints", ()
       store.close();
     }
   });
+
+  it("sends an update when a value is only written another way", async () => {
+    // 1.50 and 1.5 compare equal and are different text: the client must get the new text.
+    const rows: RowData[] = [
+      { pk: "1", v: "a", n: "1.50", na: "{1.50}", f: "0" },
+      { pk: "2", v: "b", n: "7", na: null, f: "1" },
+    ];
+    const store = new SqliteShapeLogStore(":memory:");
+    const liveQueryManager = new LiveQueryManager({
+      store,
+      snapshotProvider: provider({
+        "public.prices": { relation: pricesRel, rows },
+        "public.tags": { relation: tagsRel, rows: [{ v: "a" }, { v: "b" }] },
+      }),
+    });
+    const handler = createElectricHttpHandler({ liveQueryManager });
+    try {
+      const first = await read(handler, "prices", where);
+      assert.equal(first.changes.length, 2);
+      await liveQueryManager.applyTransaction({
+        xid: 41,
+        lsn: 300n,
+        commitTimestampUs: 0n,
+        changes: [
+          {
+            kind: "update",
+            relation: pricesRel,
+            oldRow: { ...rows[0]! },
+            keyRow: { pk: "1" },
+            newRow: { ...rows[0]!, n: "1.5", na: "{1.500}", f: "-0" },
+            unchangedToastColumns: new Set(),
+          },
+        ],
+      });
+      const second = await read(handler, "prices", where, first);
+      assert.equal(second.changes.length, 1);
+      assert.equal(second.changes[0]!.key, '"public"."prices"/"1"');
+      assert.equal(second.changes[0]!.headers.operation, "update");
+      assert.deepEqual(second.changes[0]!.value, { pk: "1", n: "1.5", na: "{1.500}", f: "-0" });
+    } finally {
+      liveQueryManager.close();
+      store.close();
+    }
+  });
 });

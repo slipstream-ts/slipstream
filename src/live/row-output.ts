@@ -1,6 +1,12 @@
 /** Keep stateless and incremental queries on the same row keys and wire values. */
 import { JSON_NULL } from "../pg/oids.ts";
-import { canonicalValueKey, SqlRowTuple, SqlTimestamp, type TupleValues } from "./sql-evaluator.ts";
+import {
+  canonicalValueKey,
+  rowValueKey,
+  SqlRowTuple,
+  SqlTimestamp,
+  type TupleValues,
+} from "./sql-evaluator.ts";
 import { PgNumeric, SqlFloat, SqlInterval, sqlValueToJson } from "./sql-values.ts";
 
 /** Deterministic 64-bit FNV-1a hex for stable live row keys. */
@@ -78,6 +84,21 @@ export function normalizeOutputValue(
     return mutated ? out : val;
   }
   return val;
+}
+
+/**
+ * The key of a tuple as a row: equal for two tuples only when every value also prints the
+ * same (see `rowValueKey`). Use it where tuples are counted or tracked as rows, and
+ * `canonicalTupleKey` where they are compared as SQL values.
+ */
+export function rowIdentityKey(tuple: TupleValues): string {
+  let out = "[";
+  for (let i = 0; i < tuple.length; i++) {
+    if (i > 0) out += ",";
+    out += rowValueKey(tuple[i]);
+  }
+  out += "]";
+  return out;
 }
 
 export function canonicalTupleKey(tuple: TupleValues): string {

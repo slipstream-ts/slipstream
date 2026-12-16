@@ -36,6 +36,7 @@ import {
   coerceTextLike,
   compareSqlNumbers,
   isJsonContainer,
+  jsonbText,
   isSqlNumber,
   jsonElementText,
   newSumState,
@@ -463,6 +464,34 @@ export function canonicalValueKey(val: unknown): string {
   return `U:${String(val)}`;
 }
 
+/**
+ * Like `canonicalValueKey`, but it also tells apart values that are equal in SQL and print
+ * differently: 1.0 and 1.00, an interval of 1 day and one of 24 hours, a float 0 and -0.
+ * It names a row as a client holds it, so that a
+ * change from one spelling to the other is sent. Equality (joins, GROUP BY, DISTINCT, IN)
+ * stays on `canonicalValueKey`.
+ */
+export function rowValueKey(val: unknown): string {
+  if (val === null || typeof val !== "object") return canonicalValueKey(val);
+  if (val instanceof PgNumeric) return `${canonicalValueKey(val)}~${val.scale}`;
+  if (val instanceof SqlFloat) return Object.is(val.v, -0) ? "D:-0" : canonicalValueKey(val);
+  if (val instanceof SqlInterval) {
+    return `IV:${val.months}:${val.days}:${val.micros.toString(10)}`;
+  }
+  if (val instanceof SqlRowTuple) return `R:[${val.elements.map(rowValueKey).join(",")}]`;
+  if (Array.isArray(val)) return `A:[${val.map(rowValueKey).join(",")}]`;
+  if (Object.getPrototypeOf(val) === Object.prototype) {
+    const rec = val as Record<string, unknown>;
+    // Keys in sorted order, as in canonicalValueKey: the order of an object's keys is not
+    // a change (jsonb has none, and main compares documents this way).
+    return `O:{${Object.keys(rec)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${rowValueKey(rec[k])}`)
+      .join(",")}}`;
+  }
+  return canonicalValueKey(val);
+}
+
 /** Compare output rows without serializing unchanged values or wire strings. */
 export function shallowEqualRows(a: RowData, b: RowData): boolean {
   const keys = Object.keys(a);
@@ -472,7 +501,7 @@ export function shallowEqualRows(a: RowData, b: RowData): boolean {
     const y = b[k];
     if (x === y) continue;
     if (typeof x === "string" && typeof y === "string") return false;
-    if (canonicalValueKey(x) !== canonicalValueKey(y)) return false;
+    if (rowValueKey(x) !== rowValueKey(y)) return false;
   }
   return true;
 }
@@ -1101,6 +1130,17 @@ export function evalSqlExpr(
 
   if ("TypeCast" in node && node.TypeCast) {
     const inner = evalSqlExpr(node.TypeCast.arg, tuple, ctx);
+    if (
+      inner !== null &&
+      inner !== undefined &&
+      node.TypeCast.arg &&
+      isTextTypeName(node.TypeCast.typeName) &&
+      isJsonTypedExpr(node.TypeCast.arg, ctx.layout)
+    ) {
+      // A JSON document cast to text is its JSON text: an array is `[1, 2]`, not the
+      // `{1,2}` of an SQL array, and a string keeps its quotes.
+      return castSqlValue(jsonbText(inner), node.TypeCast.typeName);
+    }
     return castSqlValue(inner, node.TypeCast.typeName);
   }
 
@@ -2011,6 +2051,80 @@ function staticTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
     result = staticFunctionType(node.FuncCall, layout);
   }
   staticTypeCache.set(node, { layout, result });
+  return result;
+}
+
+const TEXT_CAST_TYPES = new Set(["text", "varchar", "bpchar", "char", "character", "name"]);
+
+function isTextTypeName(typeName: TypeName | undefined): boolean {
+  if (!typeName || (typeName.arrayBounds && typeName.arrayBounds.length > 0)) return false;
+  const names = extractStringList(typeName.names).map((n) => n.toLowerCase());
+  return TEXT_CAST_TYPES.has(names[names.length - 1] ?? "");
+}
+
+function isJsonTypeName(name: string | undefined): boolean {
+  if (!name) return false;
+  const lower = name.toLowerCase();
+  return lower === "json" || lower === "jsonb";
+}
+
+/** Functions whose result is a json or jsonb value. */
+const JSON_RESULT_FUNCTIONS = new Set([
+  "to_json", "to_jsonb", "json_build_array", "jsonb_build_array", "json_build_object",
+  "jsonb_build_object", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg",
+  "row_to_json", "array_to_json", "json_object", "jsonb_object", "jsonb_set", "jsonb_insert",
+  "json_strip_nulls", "jsonb_strip_nulls", "json_extract_path", "jsonb_extract_path",
+  "jsonb_path_query_first", "jsonb_path_query_array",
+]);
+
+const jsonTypedCache = new WeakMap<Node, { layout: RowLayout; result: boolean }>();
+
+/**
+ * True when the engine can tell that an expression is of type json or jsonb. A JSON array
+ * and an SQL array are both JS arrays at run time, so what tells them apart is the
+ * expression: a json/jsonb column, a cast to one, a JSON operator or function.
+ */
+function isJsonTypedExpr(node: Node, layout: RowLayout): boolean {
+  const declared = declaredStaticTypeNames.get(node);
+  if (declared !== undefined) return isJsonTypeName(declared);
+  const cached = jsonTypedCache.get(node);
+  if (cached && cached.layout === layout) return cached.result;
+  let result = false;
+  if ("TypeCast" in node && node.TypeCast?.typeName) {
+    const tn = node.TypeCast.typeName;
+    const names = extractStringList(tn.names).map((n) => n.toLowerCase());
+    result = !(tn.arrayBounds && tn.arrayBounds.length > 0) && isJsonTypeName(names[names.length - 1]);
+  } else if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (colName !== null) {
+      const res = layout.resolve(qualifier, colName);
+      if (res.kind === "local" || res.kind === "outer") result = isJsonTypeName(res.typeName);
+    }
+  } else if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_OP") {
+    const op = extractQualifiedNameLast(node.A_Expr.name);
+    const left = node.A_Expr.lexpr ? isJsonTypedExpr(node.A_Expr.lexpr, layout) : false;
+    if (op === "->" || op === "#>") result = true;
+    else if (op === "-" || op === "#-") result = left;
+    else if (op === "||") {
+      result = left || (node.A_Expr.rexpr ? isJsonTypedExpr(node.A_Expr.rexpr, layout) : false);
+    }
+  } else if ("FuncCall" in node && node.FuncCall) {
+    const name = extractQualifiedNameLast(node.FuncCall.funcname)?.toLowerCase() ?? "";
+    result = JSON_RESULT_FUNCTIONS.has(name);
+  } else if ("CoalesceExpr" in node && node.CoalesceExpr) {
+    result = (node.CoalesceExpr.args ?? []).some((a) => isJsonTypedExpr(a, layout));
+  } else if ("CaseExpr" in node && node.CaseExpr) {
+    const branches: Node[] = [];
+    for (const when of node.CaseExpr.args ?? []) {
+      if ("CaseWhen" in when && when.CaseWhen?.result) branches.push(when.CaseWhen.result);
+    }
+    if (node.CaseExpr.defresult) branches.push(node.CaseExpr.defresult);
+    result = branches.some((b) => isJsonTypedExpr(b, layout));
+  }
+  jsonTypedCache.set(node, { layout, result });
   return result;
 }
 

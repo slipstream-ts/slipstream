@@ -495,6 +495,8 @@ const CHANGES = `
   UPDATE t SET a = 0.2, i = 8, f = 0.75, d = '2024-02-28', iv = '2 days', c = 'apricot' WHERE id = 1;
   UPDATE t SET p = -1.50, big = 9007199254740992, ts = '2024-03-01 00:00:00', n = NULL WHERE id = 2;
   DELETE FROM t WHERE id = 4;
+  -- The same values written another way: they compare equal and print differently.
+  UPDATE t SET iv = '-72:00:00', a = 2.6750 WHERE id = 3;
   COMMIT;`;
 
 const value = (expr: string) => `SELECT id, ${expr} AS v FROM t`;
@@ -746,6 +748,32 @@ const ANSWERED: string[] = [
   "SELECT abs(i) AS k, count(*) AS n FROM t GROUP BY 1",
   "SELECT coalesce(abs(i), 0.5) / 2 AS k, count(*) AS n FROM t GROUP BY abs(i)",
   "SELECT upper(c) AS k FROM t GROUP BY upper(c) ORDER BY upper(c) NULLS LAST LIMIT 3",
+  // A USING column has the common type of the two columns it merges.
+  "SELECT x + 1 AS v FROM (SELECT 2147483647 AS x) l JOIN (SELECT 2147483647::float8 AS x) r USING (x)",
+  "SELECT l.id, x / 2 AS v FROM (SELECT id, j AS x FROM t) l JOIN (SELECT DISTINCT j::numeric AS x FROM t) r USING (x)",
+  "SELECT x / 2 AS v FROM (SELECT j AS x FROM t) l FULL JOIN (SELECT 2.0 AS x UNION ALL SELECT 9.5) r USING (x)",
+  "SELECT l.id, d::text AS v FROM (SELECT id, d FROM t) l LEFT JOIN (SELECT ts AS d FROM t) r USING (d)",
+  // A JSON document cast to text is its JSON text, also when it is an array or a string.
+  ...[
+    "to_jsonb(ARRAY[i, j])::text", "jsonb_build_array(i, c, flag, a)::text", `('{"a":[1,null,"x",[2]]}'::jsonb -> 'a')::text`,
+    `'"s"'::jsonb::text`, "'[1, 2]'::jsonb::varchar(4)", "to_jsonb(c)::text", "'[]'::jsonb::text", "ARRAY[i, j]::text",
+    `coalesce('[1,2]'::jsonb, '{}'::jsonb)::text`,
+  ].map(value),
+  // generate_series gives integers, bigints or numerics, as its arguments are.
+  "SELECT t.id, x / 2 AS v FROM t, generate_series(5.0, 5.0) AS s(x)",
+  "SELECT x / 2 AS v, x + 2147483647 AS w FROM generate_series(1::bigint, 3::bigint) AS s(x)",
+  "SELECT x AS v, x / 3 AS w FROM generate_series(1.5, 3, 0.5) AS s(x)",
+  "SELECT x / 2 AS v FROM generate_series(3, 1, -1) AS s(x)",
+  "SELECT x AS v FROM generate_series(2147483646, 2147483647) AS s(x)",
+  "SELECT coalesce(x, 0.5) / 2 AS v FROM generate_series(1, 3) AS s(x)",
+  "SELECT x AS v FROM generate_series(1, 0) AS s(x)",
+  // A value that is only written another way (an interval of -3 days as -72 hours) is a
+  // change for a query that is kept in state, too.
+  "SELECT t.id, t.iv AS v, t.a::text AS w FROM t CROSS JOIN (SELECT 1) q",
+  "SELECT id, iv AS v FROM t ORDER BY id LIMIT 4",
+  "SELECT t.id, t.iv AS v, q.c FROM t LEFT JOIN (SELECT 5 AS c) q ON q.c = t.id",
+  "SELECT id, iv AS v, row_number() OVER (ORDER BY id) AS rn FROM t",
+  "SELECT id, max(iv) AS v, max(a)::text AS w FROM t GROUP BY id",
 ];
 
 const REFUSED: Array<[string, RegExp]> = [
@@ -784,6 +812,8 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("'2024-01-01 12:00:00+16'::date"), /invalid input syntax for type date/],
   [value("d = '2024-01-31 12:00:00+25'"), /invalid input syntax for type date/],
   [value("'2024-01-01 12:00:00+16'::timestamp"), /invalid input syntax for type timestamp/],
+  ["SELECT x FROM generate_series(1.5::float8, 3) AS s(x)", /does not exist/],
+  ["SELECT x FROM generate_series(1, 3, 0) AS s(x)", /step size cannot equal zero/],
 ];
 
 const SUITES: Record<string, Suite> = {

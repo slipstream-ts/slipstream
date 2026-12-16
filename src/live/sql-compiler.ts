@@ -50,7 +50,12 @@ import type {
   SubLink,
   WindowDef,
 } from "libpg-query";
-import { canonicalTupleKey, hashLiveRowKeyShort, normalizeOutputValue } from "./row-output.ts";
+import {
+  canonicalTupleKey,
+  hashLiveRowKeyShort,
+  normalizeOutputValue,
+  rowIdentityKey,
+} from "./row-output.ts";
 import type { PgCollationInfo, RelationInfo, RowData } from "../types.ts";
 import {
   decodeAConst,
@@ -87,6 +92,7 @@ import {
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
+  sqlCompareNonNull,
   sqlCompareTotalOrder,
   SqlRowTuple,
   type ColumnSlot,
@@ -96,7 +102,15 @@ import {
   type TextOrderPolicy,
   type WeightedRowEntry,
 } from "./sql-evaluator.ts";
-import { PgNumeric, SqlFloat, SqlInterval, sqlNumberToJs, sqlValueToJson } from "./sql-values.ts";
+import {
+  castSqlScalar,
+  PgNumeric,
+  SqlFloat,
+  SqlInterval,
+  sqlArith,
+  sqlNumberToJs,
+  sqlValueToJson,
+} from "./sql-values.ts";
 import {
   createBoundedInMemoryJoinOperator,
   createSqliteAlgebraicGroupByOperator,
@@ -382,8 +396,8 @@ function createInMemoryTopKOperator(
         const c = sortCmp(a, b);
         if (c !== 0) return c;
       }
-      const ka = canonicalTupleKey(a);
-      const kb = canonicalTupleKey(b);
+      const ka = rowIdentityKey(a);
+      const kb = rowIdentityKey(b);
       return ka < kb ? -1 : ka > kb ? 1 : 0;
     });
 
@@ -395,7 +409,7 @@ function createInMemoryTopKOperator(
     const counts = new Map<string, { tuple: TupleValues; count: number }>();
     const mark = interner.beginPass();
     for (const t of sliced) {
-      const tk = canonicalTupleKey(t);
+      const tk = rowIdentityKey(t);
       const ex = counts.get(tk);
       if (ex) {
         ex.count++;
@@ -506,7 +520,7 @@ function createSqliteOperatorBackend(
         limitNode,
         offsetNode,
         evalCtx,
-        canonicalTupleKey,
+        rowIdentityKey,
         chargeWork,
         chargeMaterializedState
       );
@@ -715,7 +729,9 @@ export function compileLiveSqlCircuit(options: {
       chargeWork(inner.length);
       for (const [[_corrKey, tuple], delta] of inner) {
         if (delta === 0) continue;
-        const tKey = canonicalTupleKey(tuple);
+        // A row is named by how its values print, so that a value that only changes its
+        // spelling (1 day to 24 hours, 1.0 to 1.00) leaves as one row and arrives as another.
+        const tKey = rowIdentityKey(tuple);
         let prevMult: number;
         let nextMult: number;
 
@@ -1889,7 +1905,7 @@ function compileRecursiveCte(
 
         const counts = new Map<string, { tuple: TupleValues; count: number }>();
         for (const t of accumulated) {
-          const tk = canonicalTupleKey(t);
+          const tk = rowIdentityKey(t);
           const ex = counts.get(tk);
           if (ex) ex.count++;
           else counts.set(tk, { tuple: t, count: 1 });
@@ -2215,7 +2231,7 @@ function compileSetOperation(
         if (desired <= 0 || !sampleTuple) return [];
         const mark = interner.beginPass();
         const pair = interner.intern(
-          `${sampleCorrKey}|${canonicalTupleKey(sampleTuple)}`,
+          `${sampleCorrKey}|${rowIdentityKey(sampleTuple)}`,
           [sampleCorrKey, sampleTuple] as KeyValue<string, TupleValues>,
           mark
         );
@@ -2733,8 +2749,24 @@ function compileRangeFunction(
     })
   );
 
+  // The series column is an integer, bigint or numeric column like one of a table.
+  let seriesTypeName: string | undefined;
+  if (fnName === "generate_series") {
+    const common = staticCommonTypeName((fc.args ?? []).slice(0, 3), domainEvalLayout);
+    seriesTypeName =
+      common === "int2" || common === "int4"
+        ? "int4"
+        : common === "int8" || common === "numeric"
+          ? common
+          : undefined;
+  }
   const slots: ColumnSlot[] = [
-    { tableAlias: aliasName || fnName, name: outColName, index: 0 },
+    {
+      tableAlias: aliasName || fnName,
+      name: outColName,
+      index: 0,
+      ...(seriesTypeName !== undefined ? { typeName: seriesTypeName } : {}),
+    },
   ];
   const outerSlotMap = new Map<string, number>();
   for (let c = 0; c < corrKeys.length; c++) {
@@ -2765,16 +2797,37 @@ function evaluateSetReturningFunction(
     if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
       return [];
     }
-    const start = sqlNumberToJs(args[0]);
-    const stop = sqlNumberToJs(args[1]);
-    const step = args.length >= 3 ? sqlNumberToJs(args[2]) : 1;
-    if (
-      step === 0 ||
-      !Number.isFinite(start) ||
-      !Number.isFinite(stop) ||
-      !Number.isFinite(step)
-    ) {
-      throw new LiveSqlValidationError("step size cannot equal zero in generate_series");
+    if (args.length >= 3 && (args[2] === null || args[2] === undefined)) return [];
+    // The series has the type of the overload Postgres picks: numeric when an argument is
+    // a numeric, else bigint when one is a bigint, else integer. `x / 2` over
+    // `generate_series(5.0, 5.0)` then divides as numerics.
+    const given = args.slice(0, 3);
+    if (given.some((a) => a instanceof SqlFloat)) {
+      throw new LiveSqlValidationError(
+        "function generate_series(double precision, ...) does not exist; cast the arguments to numeric"
+      );
+    }
+    const isDecimal = (a: unknown) =>
+      a instanceof PgNumeric ||
+      (typeof a === "number" && !Number.isInteger(a)) ||
+      (typeof a === "string" && !/^\s*[+-]?\d+\s*$/.test(a));
+    const seriesType = given.some(isDecimal)
+      ? "numeric"
+      : given.some((a) => typeof a === "bigint")
+        ? "int8"
+        : "int4";
+    const typed = given.map((a) => castSqlScalar(a, seriesType));
+    const start = sqlNumberToJs(typed[0]);
+    const stop = sqlNumberToJs(typed[1]);
+    const step = typed.length >= 3 ? sqlNumberToJs(typed[2]) : 1;
+    if (Number.isNaN(start) || Number.isNaN(stop) || Number.isNaN(step)) {
+      throw new LiveSqlValidationError("generate_series() arguments cannot be NaN");
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(stop) || !Number.isFinite(step)) {
+      throw new LiveSqlValidationError("generate_series() arguments cannot be infinity");
+    }
+    if (step === 0) {
+      throw new LiveSqlValidationError("step size cannot equal zero");
     }
     const MAX_SERIES = 100_000;
     const expectedLen =
@@ -2789,14 +2842,19 @@ function evaluateSetReturningFunction(
     if (expectedLen > 0) {
       chargeWork?.(expectedLen);
     }
-    const out: number[] = [];
-    if (step > 0) {
-      for (let v = start; v <= stop && out.length < MAX_SERIES; v += step) {
-        out.push(v);
-      }
-    } else {
-      for (let v = start; v >= stop && out.length < MAX_SERIES; v += step) {
-        out.push(v);
+    const out: unknown[] = [];
+    const typedStep = typed.length >= 3 ? typed[2] : castSqlScalar(1, seriesType);
+    const ascending = step > 0;
+    let current = typed[0];
+    while (out.length < MAX_SERIES) {
+      const order = sqlCompareNonNull(current, typed[1]);
+      if (ascending ? order > 0 : order < 0) break;
+      out.push(current);
+      try {
+        current = sqlArith("+", current, typedStep);
+      } catch {
+        // The next value is outside the type's range: the series ends, as in Postgres.
+        break;
       }
     }
     return out;
@@ -3026,13 +3084,13 @@ function compileLateralJoin(
 
   const leftByRowKey = left.stream.pipe(
     map(([ck, lTup]) => [
-      `${ck}|${canonicalTupleKey(lTup)}`,
+      `${ck}|${rowIdentityKey(lTup)}`,
       [ck, lTup] as [string, TupleValues],
     ] as KeyValue<string, [string, TupleValues]>)
   );
   const matchedLeftKeys = innerMatched.pipe(
     map(([ck, mTup]) => [
-      `${ck}|${canonicalTupleKey(mTup.slice(0, leftWidth))}`,
+      `${ck}|${rowIdentityKey(mTup.slice(0, leftWidth))}`,
       1,
     ] as KeyValue<string, number>)
   );
@@ -3141,12 +3199,34 @@ function combineStreamsWithJoin(
   const usingHiddenRight = new Set(usingResolved.map((u) => u.rightIdx));
   const mergedUsingMap = new Map<string, number>();
 
+  // A USING column has one type in Postgres, the common type of the two columns it merges
+  // (`int JOIN float8 USING (x)` gives a double precision `x`), so the merged value is
+  // converted to it: `x + 1` is then computed in that type on every row.
+  const usingTypes: Array<string | undefined> = [];
+  const usingConvert: boolean[] = [];
   const mergedSlots: ColumnSlot[] = [];
   for (let u = 0; u < usingCount; u++) {
+    const leftSlot = left.layout.slots[usingResolved[u]!.leftIdx];
+    const rightSlot = right.layout.slots[usingResolved[u]!.rightIdx];
+    const sameType =
+      leftSlot?.typeName !== undefined &&
+      leftSlot.typeName.toLowerCase() === rightSlot?.typeName?.toLowerCase();
+    const common = sameType
+      ? undefined
+      : setOperationColumnType(leftSlot?.typeName, false, rightSlot?.typeName, false);
+    const typeName = sameType ? leftSlot!.typeName : common;
+    usingTypes.push(typeName);
+    usingConvert.push(common !== undefined);
+    const sameCollation =
+      JSON.stringify(leftSlot?.collation ?? null) === JSON.stringify(rightSlot?.collation ?? null);
     mergedSlots.push({
       tableAlias: "",
       name: usingResolved[u]!.name,
       index: u,
+      ...(typeName !== undefined ? { typeName } : {}),
+      ...(sameType && sameCollation && leftSlot?.collation !== undefined
+        ? { collation: leftSlot.collation }
+        : {}),
     });
     mergedUsingMap.set(usingResolved[u]!.name, u);
   }
@@ -3209,7 +3289,8 @@ function combineStreamsWithJoin(
       const spec = usingResolved[u]!;
       const lv = lTup ? lTup[spec.leftIdx] : null;
       const rv = rTup ? rTup[spec.rightIdx] : null;
-      out[u] = lv !== null && lv !== undefined ? lv : (rv ?? null);
+      const merged = lv !== null && lv !== undefined ? lv : (rv ?? null);
+      out[u] = usingConvert[u] && merged !== null ? widenToTypeName(merged, usingTypes[u]!) : merged;
     }
     for (let i = 0; i < leftNonInternalSlots.length; i++) {
       const origIdx = leftNonInternalSlots[i]!.index;
@@ -3580,14 +3661,14 @@ function combineStreamsWithJoin(
   if (joinType === "JOIN_LEFT" || joinType === "JOIN_FULL") {
     const leftByIdentity = effectiveLeftStream.pipe(
       map(([ck, lTup]) => [
-        `${ck}|${canonicalTupleKey(lTup)}`,
+        `${ck}|${rowIdentityKey(lTup)}`,
         [ck, lTup] as [string, TupleValues],
       ] as KeyValue<string, [string, TupleValues]>)
     );
     const matchedLeftIdentities = matchedWithSides.pipe(
       map(([ck, tup]) => {
         const lTup = tup[totalMergedWidth] as TupleValues;
-        return [`${ck}|${canonicalTupleKey(lTup)}`, 1] as KeyValue<
+        return [`${ck}|${rowIdentityKey(lTup)}`, 1] as KeyValue<
           string,
           number
         >;
@@ -3609,14 +3690,14 @@ function combineStreamsWithJoin(
   if (joinType === "JOIN_RIGHT" || joinType === "JOIN_FULL") {
     const rightByIdentity = effectiveRightStream.pipe(
       map(([ck, rTup]) => [
-        `${ck}|${canonicalTupleKey(rTup)}`,
+        `${ck}|${rowIdentityKey(rTup)}`,
         [ck, rTup] as [string, TupleValues],
       ] as KeyValue<string, [string, TupleValues]>)
     );
     const matchedRightIdentities = matchedWithSides.pipe(
       map(([ck, tup]) => {
         const rTup = tup[totalMergedWidth + 1] as TupleValues;
-        return [`${ck}|${canonicalTupleKey(rTup)}`, 1] as KeyValue<
+        return [`${ck}|${rowIdentityKey(rTup)}`, 1] as KeyValue<
           string,
           number
         >;
@@ -5087,7 +5168,7 @@ function compileGroupByAndAggregates(
 
         const mark = interner.beginPass();
         const pair = interner.intern(
-          `${sampleCorrKey}|${canonicalTupleKey(out)}`,
+          `${sampleCorrKey}|${rowIdentityKey(out)}`,
           [sampleCorrKey, out] as KeyValue<string, TupleValues>,
           mark
         );
@@ -5132,7 +5213,7 @@ function compileGroupByAndAggregates(
 
         const mark = tupleInterner.beginPass();
         const internedOut = tupleInterner.intern(
-          canonicalTupleKey(out),
+          rowIdentityKey(out),
           out,
           mark
         );
@@ -5330,7 +5411,7 @@ function compileWindowFunctions(
           const ext = new Array<unknown>(curWidth + 1);
           for (let k = 0; k < curWidth; k++) ext[k] = origTup[k];
           ext[newSlotIdx] = winValues[i];
-          const tk = `${ck}|${canonicalTupleKey(ext)}`;
+          const tk = `${ck}|${rowIdentityKey(ext)}`;
           const ex = counts.get(tk);
           if (ex) {
             ex.count++;
