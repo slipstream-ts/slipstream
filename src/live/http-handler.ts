@@ -14,6 +14,7 @@ import {
   applyCorsToPlan,
   initialChangesOnlyPlan,
   isTransientDatabaseError,
+  isValueTooLargeError,
   jsonPlan,
   MAX_REQUEST_BODY_BYTES,
   mergeHeaderToken,
@@ -26,6 +27,7 @@ import {
   runOnRequestHook,
   serveSyncStreamPlan,
   type SyncStreamSource,
+  VALUE_TOO_LARGE_MESSAGE,
 } from "../http/sync-protocol.ts";
 import { scanSync, type Node, type RangeVar, type SelectStmt } from "libpg-query";
 import type { ElectricAuthConfigObject } from "../http/auth.ts";
@@ -1531,6 +1533,15 @@ function mapQueryErrorToResponse(
   if (err instanceof RangeError && /call stack/i.test(err.message)) {
     return jsonResponse(
       { message: "Live SQL query is too deeply nested" },
+      400,
+      sendCacheHeaders
+    );
+  }
+  // A table the query reads has a row this server cannot hold (#308): nothing is
+  // wrong with the server, and a retry cannot help while the row is there.
+  if (isValueTooLargeError(err)) {
+    return jsonResponse(
+      { message: `A table this query reads ${VALUE_TOO_LARGE_MESSAGE}` },
       400,
       sendCacheHeaders
     );

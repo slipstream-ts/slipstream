@@ -30,7 +30,10 @@
  */
 import os from "node:os";
 import v8 from "node:v8";
-import type { TransactionChangeSink } from "../pg/ingestor.ts";
+import type {
+  TransactionChangeSink,
+  UnreadableValue,
+} from "../pg/ingestor.ts";
 import type {
   CommittedTransaction,
   RelationInfo,
@@ -45,6 +48,8 @@ export interface WalIntakeConsumer {
   wantsRelation(rel: RelationInfo): boolean;
   wantsChange(change: WalChange): boolean;
   noteIntakeOverflow(): void;
+  /** A change to this table arrived that could not be decoded. */
+  noteUnreadableChange(rel: RelationInfo): void;
   /** Applies the kept changes; returns how many queries it had to drop. */
   commitTransactionIntake(tx: CommittedTransaction): number;
 }
@@ -66,6 +71,13 @@ export interface WalIntakeStats {
   wantedButLost: number;
   /** Queries and shapes dropped because of it. */
   queriesDropped: number;
+  /**
+   * Changes that could not be decoded because of one value: larger than the
+   * budget, or than the runtime can hold as a string (#308).
+   */
+  unreadable: number;
+  /** The first few of those values. */
+  unreadableValues: Array<{ table: string; column: string | null; bytes: number }>;
 }
 
 export interface WalIntakeOptions {
@@ -76,8 +88,9 @@ export interface WalIntakeOptions {
    */
   maxMemoryBytes?: number;
   /**
-   * Called after a transaction that was large (see `reportChanges`) or that
-   * overflowed the budget has been applied.
+   * Called after a transaction that was large (see `reportChanges`), that
+   * overflowed the budget or that had a change with an unreadable value has
+   * been applied.
    */
   onLargeTransaction?: (stats: WalIntakeStats) => void;
   /** A transaction with at least this many changes is reported. Default 100,000. */
@@ -167,6 +180,8 @@ interface IntakeTx {
   kept: WalChange[];
   keptBytes: number;
   peakBytes: number;
+  unreadable: number;
+  unreadableValues: WalIntakeStats["unreadableValues"];
 }
 
 export class WalIntake {
@@ -191,6 +206,10 @@ export class WalIntake {
     this.sink = {
       wantsRelation: (rel) => this.wantsRelation(rel),
       push: (change, wireBytes) => this.push(change, wireBytes),
+      // A change with a value larger than the whole budget could never be kept,
+      // so it is not decoded either: decoding costs several times its size.
+      maxValueBytes: this.maxMemoryBytes,
+      unreadable: (rel, value) => this.unreadable(rel, value),
     };
   }
 
@@ -209,6 +228,8 @@ export class WalIntake {
       kept: [],
       keptBytes: 0,
       peakBytes: 0,
+      unreadable: 0,
+      unreadableValues: [],
     };
     this.consumer.beginTransactionIntake();
     return this.sink;
@@ -266,6 +287,27 @@ export class WalIntake {
     if (cur.keptBytes > cur.peakBytes) cur.peakBytes = cur.keptBytes;
   }
 
+  /**
+   * A change whose row could not be decoded (`TransactionChangeSink.unreadable`).
+   * Nothing is known of it but its table, so nobody can be asked whether they
+   * want it: everything that reads the table is given up at the commit, and the
+   * stream moves on. The rest of the transaction is not affected.
+   */
+  private unreadable(rel: RelationInfo, value: UnreadableValue): void {
+    const cur = this.current;
+    if (!cur) return;
+    cur.received++;
+    cur.unreadable++;
+    if (cur.unreadableValues.length < 5) {
+      cur.unreadableValues.push({
+        table: `${rel.schema}.${rel.table}`,
+        column: value.column,
+        bytes: value.bytes,
+      });
+    }
+    this.consumer.noteUnreadableChange(rel);
+  }
+
   private overflow(cur: IntakeTx): void {
     cur.overflowed = true;
     const truncates: WalChange[] = [];
@@ -303,12 +345,16 @@ export class WalIntake {
       overflowed: cur.overflowed,
       wantedButLost: cur.wantedButLost,
       queriesDropped: 0,
+      unreadable: cur.unreadable,
+      unreadableValues: cur.unreadableValues,
     };
     stats.queriesDropped = this.consumer.commitTransactionIntake(full);
     this.lastStats = stats;
     if (
       this.onLargeTransaction &&
-      (stats.overflowed || stats.received >= this.reportChanges)
+      (stats.overflowed ||
+        stats.unreadable > 0 ||
+        stats.received >= this.reportChanges)
     ) {
       this.onLargeTransaction(stats);
     }

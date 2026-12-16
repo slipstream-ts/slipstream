@@ -313,4 +313,72 @@ describe("one very large transaction, against Postgres", { skip: !pgAvailable },
       await admin.query(`DROP TABLE IF EXISTS ${table}; DROP TABLE IF EXISTS ${other}`).catch(() => {});
     }
   });
+
+  it("steps over a change with a value too large to read: its table's shapes load again, the stream goes on (#308)", async () => {
+    const table = `bigval_files_${tag}`;
+    const other = `bigval_other_${tag}`;
+    await admin.query(
+      `CREATE TABLE ${table} (id INT PRIMARY KEY, tenant INT NOT NULL, body TEXT, n INT NOT NULL DEFAULT 0);
+       CREATE TABLE ${other} (id INT PRIMARY KEY, tenant INT NOT NULL, val TEXT, n INT NOT NULL);
+       INSERT INTO ${table} SELECT g, g % 10, 'seed', g FROM generate_series(1, 50) g;
+       INSERT INTO ${other} SELECT g, g % 10, 'seed', g FROM generate_series(1, 20) g`
+    );
+    // No value of more than about 20 kB is decoded. The real limit is the longest
+    // string the runtime can hold (about 512 MB); the path is the same.
+    const server = await start("bigval", { maxTxMemoryMb: 0.02 });
+    const base = () => server.url.replace(/\/$/, "");
+    try {
+      const keys = new Follower(base, `table=${table}&columns=id,n`);
+      const filtered = new Follower(base, `table=${table}&where=${encodeURIComponent("tenant = 7")}`);
+      const bystander = new Follower(base, `table=${other}`);
+      await keys.sync();
+      await filtered.sync();
+      await bystander.sync();
+      const reportsFrom = errorLines.length;
+
+      // Tenant 3: not a row the filtered shape holds, but the server cannot know.
+      await admin.query(
+        `INSERT INTO ${table} VALUES (1000, 3, repeat('x', 60000));
+         INSERT INTO ${table} VALUES (1001, 7, 'after the large value');
+         INSERT INTO ${other} VALUES (-2, 3, 'marker', 0)`
+      );
+      await bystander.until(() => bystander.rows.has(`"public"."${other}"/"-2"`), "the other table's row");
+      assert.equal(bystander.mustRefetch, 0, "a shape on another table is untouched");
+
+      await keys.until(() => keys.rows.has(`"public"."${table}"/"1001"`), "the key shape to load again");
+      assert.equal(keys.mustRefetch, 1, "the table's shapes are dropped once");
+      assert.deepEqual(keys.ids(), await expectedIds(table, "true"));
+      await filtered.until(() => filtered.rows.has(`"public"."${table}"/"1001"`), "the filtered shape to load again");
+      assert.equal(filtered.mustRefetch, 1);
+      assert.deepEqual(filtered.ids(), await expectedIds(table, "tenant = 7"));
+
+      const reports = errorLines
+        .slice(reportsFrom)
+        .filter((line) => line.startsWith("{") && line.includes("a value too large to read"))
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      assert.equal(reports.length, 1, JSON.stringify(reports));
+      assert.equal(reports[0]!.level, "error");
+      assert.deepEqual(reports[0]!.values, [{ table: `public.${table}`, column: "body", bytes: 60000 }]);
+      assert.equal(reports[0]!.queriesDropped, 2);
+      assert.equal(errorLines.slice(reportsFrom).filter((line) => line.includes("replication stream failed")).length, 0);
+
+      // Changing another column of that row sends the value again (the table
+      // sends whole rows), and so does deleting it.
+      await admin.query(`DELETE FROM ${table} WHERE id = 1000; INSERT INTO ${table} VALUES (1002, 7, 'after the delete')`);
+      await keys.until(() => keys.rows.has(`"public"."${table}"/"1002"`), "the key shape after the delete");
+      assert.equal(keys.mustRefetch, 2);
+      assert.deepEqual(keys.ids(), await expectedIds(table, "true"));
+
+      // From here on the table is like any other.
+      await admin.query(`INSERT INTO ${table} VALUES (1003, 7, 'small')`);
+      await filtered.until(() => filtered.rows.has(`"public"."${table}"/"1003"`), "a later row");
+      assert.equal(filtered.mustRefetch, 2);
+      const health = await fetch(`${base()}/v1/health`);
+      assert.equal(health.status, 200);
+    } finally {
+      await stop(server).catch(() => {});
+      await dropReplication("bigval");
+      await admin.query(`DROP TABLE IF EXISTS ${table}; DROP TABLE IF EXISTS ${other}`).catch(() => {});
+    }
+  });
 });

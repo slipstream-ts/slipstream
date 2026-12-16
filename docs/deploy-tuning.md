@@ -199,6 +199,25 @@ one went over the budget:
 Applying a large transaction that is read is still one synchronous step: about 20 ms per 1,000
 rows during which other requests wait.
 
+### One very large value
+
+A single value can be too large to read: its text form is longer than `ELECTRIC_MAX_TX_MEMORY_MB`
+(it could never be kept), or longer than the longest string the runtime can hold (about 512 MB,
+which a `bytea` of 257 MB already is, because it arrives as hex). The server does not decode such a
+value. It steps over the change, and at the commit drops **every** shape and live query on that
+table (`409 must-refetch`), whatever their filter or columns, because it cannot tell which of them
+the row belongs to. The rest of the transaction is applied as usual, shapes on other tables carry
+on, and the replication position moves on. The log has one error line for the transaction:
+`{"level":"error","msg":"a value too large to read arrived: the change was skipped, and the shapes and queries on its table were dropped and will be loaded again","values":[{"table":"public.files","column":"body","bytes":514000002}],"queriesDropped":3,...}`.
+
+What follows depends on the size. A value under the runtime's string limit is loaded again with its
+shape from Postgres. A row whose text form is over that limit cannot be loaded at all: every shape
+and live query on its table answers `400` naming the limit until the row is deleted or made
+smaller, also one that leaves the column out (`columns=id,name`), because the first load reads whole
+rows. Every later change that carries the value again (an `UPDATE` of that column, or any `UPDATE`
+or `DELETE` of the row under `REPLICA IDENTITY FULL`) drops the table's shapes once more.
+Values of that size belong in object storage, with a reference in the row.
+
 ## Live query limits
 
 Each distinct `/v1/shape` or `/v1/query` subscription (table/filter/columns or SQL plus parameters,

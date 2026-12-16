@@ -318,6 +318,8 @@ async function arm(
             decoded.count++;
             sink.push(change, wireBytes);
           },
+          maxValueBytes: sink.maxValueBytes,
+          unreadable: (relation, value) => sink.unreadable!(relation, value),
         };
         return counting;
       },
@@ -647,6 +649,151 @@ describe("WAL intake: more wanted changes than fit in memory", () => {
     } finally {
       subject.close();
     }
+  });
+});
+
+describe("WAL intake: a value too large to read (#308)", () => {
+  const names = ["shape posts", "shape posts org 1", "query posts per org", "shape comments", "query comments of post 3", "shape events"];
+  const only = READERS.filter((r) => names.includes(r.name));
+  const BUDGET = 100_000;
+  const big = "x".repeat(BUDGET + 1);
+
+  it("skips the change, drops every reader of its table and leaves the rest of the transaction exact", async () => {
+    const db = new Database(SEED + 80);
+    const reference = await arm(db, null, only);
+    const subject = await arm(db, BUDGET, only);
+    try {
+      const warm = db.transaction(20);
+      await feed(reference, warm);
+      await feed(subject, warm);
+      const frames = [
+        db.begin(),
+        db.insert("comments"),
+        // Org 2: not a row the `org_id = 1` shape would take, but nobody can tell.
+        db.insert("posts", { org_id: "2", title: big }),
+        db.insert("comments"),
+        db.insert("events"),
+        db.commit(),
+      ];
+      await feed(reference, frames);
+      const before = subject.decoded.count;
+      await feed(subject, frames);
+      // The three other changes were decoded; the large one never was.
+      assert.equal(subject.decoded.count - before, 3);
+
+      const stats = subject.intake!.lastStats!;
+      assert.equal(stats.unreadable, 1);
+      assert.deepEqual(stats.unreadableValues, [{ table: "public.posts", column: "title", bytes: BUDGET + 1 }]);
+      assert.equal(stats.overflowed, false);
+      assert.equal(stats.applied, 3);
+      assert.equal(stats.queriesDropped, 3);
+
+      for (const name of ["shape posts", "shape posts org 1", "query posts per org"]) {
+        assert.equal(dump(subject, name), "dropped", name);
+      }
+      const others = ["shape comments", "query comments of post 3", "shape events"];
+      assertSame(subject, reference, others, "readers of other tables");
+
+      // The position is past the transaction and later ones flow.
+      assert.equal(subject.manager.getGlobalLastSeenLsn(), reference.manager.getGlobalLastSeenLsn());
+      for (const reader of only.filter((r) => !others.includes(r.name))) {
+        subject.readers.set(reader.name, await open(reader, subject.manager));
+      }
+      assert.deepEqual(rowsOf(subject, "shape posts"), rowsOf(reference, "shape posts"));
+
+      // Deleting the row is a change that carries the same value (the table sends
+      // whole old rows), so it goes the same way.
+      const posts = db.rows.get("posts")!;
+      const [id, row] = [...posts].find(([, candidate]) => candidate.title === big)!;
+      posts.delete(id);
+      const removal: PgOutputMessage[] = [
+        db.begin(),
+        { tag: "delete", relationOid: postsRel.oid, oldTupleType: "O", oldTuple: tuple(postsRel, row) },
+        db.commit(),
+      ];
+      await feed(reference, removal);
+      await feed(subject, removal);
+      assert.equal(subject.intake!.lastStats!.unreadable, 1);
+      assert.equal(subject.readers.get("shape posts")!.isInvalidated(), true);
+      for (const reader of only.filter((r) => !others.includes(r.name))) {
+        subject.readers.set(reader.name, await open(reader, subject.manager));
+      }
+
+      for (let t = 0; t < 10; t++) {
+        const later = db.transaction(15);
+        await feed(reference, later);
+        await feed(subject, later);
+        assert.equal(subject.intake!.lastStats!.unreadable, 0);
+        assertSame(subject, reference, others, `transaction ${t} after`);
+        for (const name of ["shape posts", "shape posts org 1", "query posts per org"]) {
+          assert.deepEqual(rowsOf(subject, name), rowsOf(reference, name), `${name}, transaction ${t} after`);
+        }
+      }
+    } finally {
+      reference.close();
+      subject.close();
+    }
+  });
+
+  it("gives up the readers of the partitioned parent for a value in a partition", async () => {
+    const db = new Database(SEED + 81);
+    const subject = await arm(db, BUDGET, only);
+    try {
+      await feed(subject, [db.begin(), db.insert("events", { kind: big }), db.insert("comments"), db.commit()]);
+      assert.equal(subject.intake!.lastStats!.unreadableValues[0]!.table, "public.events_2026");
+      assert.equal(dump(subject, "shape events"), "dropped");
+      assert.equal(dump(subject, "shape posts") === "dropped", false);
+      assert.equal((dump(subject, "shape comments") as { rows: string[] }).rows.length, 1);
+    } finally {
+      subject.close();
+    }
+  });
+
+  it("refuses a reader that is created on the table before the commit", async () => {
+    const db = new Database(SEED + 82);
+    const subject = await arm(db, BUDGET, only.filter((r) => r.name === "shape posts org 1"));
+    const postsShape = READERS.find((r) => r.name === "shape posts")!;
+    try {
+      await feed(subject, [db.begin(), db.insert("posts", { title: big })]);
+      await assert.rejects(open(postsShape, subject.manager), SnapshotWalBufferOverflowError);
+      await feed(subject, [db.commit()]);
+      const created = await open(postsShape, subject.manager);
+      assert.equal(created.getCurrentOrderedRows().length, 1);
+    } finally {
+      subject.close();
+    }
+  });
+
+  it("does not hold a table nothing reads against anyone", async () => {
+    const db = new Database(SEED + 83);
+    const subject = await arm(db, BUDGET, only);
+    try {
+      await feed(subject, [db.begin(), db.insert("audit", { note: big }), db.insert("posts"), db.commit()]);
+      const stats = subject.intake!.lastStats!;
+      assert.equal(stats.unreadable, 0);
+      assert.equal(stats.queriesDropped, 0);
+      assert.equal((dump(subject, "shape posts") as { rows: string[] }).rows.length, 1);
+    } finally {
+      subject.close();
+    }
+  });
+
+  it("ends the stream with an error that names the table when nothing can step over the change", async () => {
+    const seen: PgOutputMessage[] = [];
+    const assembler = new PgOutputTransactionAssembler({
+      turnBudgetMs: 0,
+      onBegin: () => ({ push: () => void seen.push({ tag: "origin" } as unknown as PgOutputMessage), maxValueBytes: 1000 }),
+      onTransaction: () => {},
+    });
+    for (const relation of RELATIONS) assembler.seedRelation(relation);
+    const db = new Database(SEED + 84);
+    await assembler.pushBinaryFrame(encodePgOutputMessage(db.begin()));
+    await assembler.pushBinaryFrame(encodePgOutputMessage(db.insert("posts")));
+    assert.equal(seen.length, 1);
+    assert.throws(
+      () => assembler.pushBinaryFrame(encodePgOutputMessage(db.insert("posts", { title: "y".repeat(1001) }))),
+      /A value of 1001 bytes in "public"\."posts" \(column "title"\) is larger than this server can read/
+    );
   });
 });
 

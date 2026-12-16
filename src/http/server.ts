@@ -389,6 +389,19 @@ export async function startElectricServer(
         ? maxTxMemoryMb * 1024 * 1024
         : defaultTxMemoryBytes(processHeapLimitBytes()),
     onLargeTransaction: (stats) => {
+      if (stats.unreadable > 0) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "a value too large to read arrived: the change was skipped, and the shapes and queries on its table were dropped and will be loaded again",
+            xid: stats.xid,
+            changesSkipped: stats.unreadable,
+            values: stats.unreadableValues,
+            queriesDropped: stats.queriesDropped,
+          })
+        );
+        if (!stats.overflowed && stats.received < 100_000) return;
+      }
       console.error(
         JSON.stringify({
           level: stats.overflowed ? "warn" : "info",

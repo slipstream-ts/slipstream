@@ -22,6 +22,7 @@ import {
 import { BacklogPacer, TurnBudget } from "../event-loop.ts";
 import {
   decodePgOutputMessage,
+  PgOutputValueTooLargeError,
   type PgOutputMessage,
   type TupleColumnValue,
 } from "./pgoutput.ts";
@@ -67,6 +68,26 @@ export interface TransactionChangeSink {
   wantsRelation?(relation: RelationInfo): boolean;
   /** One decoded change, with the size of its frame on the wire. */
   push(change: WalChange, wireBytes: number): void;
+  /**
+   * The largest column value, in bytes of its text form, that is decoded for this
+   * transaction. Default: whatever the runtime can hold as a string.
+   */
+  maxValueBytes?: number;
+  /**
+   * A change to this relation arrived that cannot be decoded, because one of its
+   * values is larger than `maxValueBytes` or than the runtime can hold. Nothing
+   * of the change is known but its table. Without this method such a change ends
+   * the stream with an error (#308).
+   */
+  unreadable?(relation: RelationInfo, value: UnreadableValue): void;
+}
+
+/** Which value made a change unreadable. */
+export interface UnreadableValue {
+  /** Name of the column, when the relation has one at that position. */
+  column: string | null;
+  /** Size of the value's text form on the wire. */
+  bytes: number;
 }
 
 export interface AssemblerCallbacks {
@@ -200,7 +221,15 @@ export class PgOutputTransactionAssembler {
         }
       }
     }
-    const msg = decodePgOutputMessage(payload);
+    let msg: PgOutputMessage;
+    try {
+      msg = decodePgOutputMessage(payload, open?.sink?.maxValueBytes);
+    } catch (err) {
+      if (err instanceof PgOutputValueTooLargeError) {
+        return this.unreadableChangeFrame(payload, err);
+      }
+      throw err;
+    }
     if (
       msg.tag === "insert" ||
       msg.tag === "update" ||
@@ -226,6 +255,36 @@ export class PgOutputTransactionAssembler {
       return null;
     }
     return this.pushMessage(msg);
+  }
+
+  /**
+   * A change frame with a value that cannot be decoded. The stream must get past
+   * it: Postgres would send the same frame again after every reconnect. The sink
+   * is told which table it was, so that whatever reads the table can be given up;
+   * with no sink to tell, the error stands.
+   */
+  private unreadableChangeFrame(
+    payload: Uint8Array,
+    err: PgOutputValueTooLargeError
+  ): null | Promise<null> {
+    const tx = this.ensureTx();
+    const oid =
+      ((payload[1]! << 24) |
+        (payload[2]! << 16) |
+        (payload[3]! << 8) |
+        payload[4]!) >>>
+      0;
+    const rel = this.requireRelation(oid);
+    const column = rel.columns[err.columnIndex]?.name ?? null;
+    if (!tx.sink?.unreadable) {
+      throw new Error(
+        `A value of ${err.bytes} bytes in "${rel.schema}"."${rel.table}"${
+          column === null ? "" : ` (column "${column}")`
+        } is larger than this server can read`
+      );
+    }
+    tx.sink.unreadable(rel, { column, bytes: err.bytes });
+    return this.afterChangeFrame(tx);
   }
 
   /**

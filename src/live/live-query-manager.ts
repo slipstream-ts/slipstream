@@ -365,6 +365,8 @@ interface LiveTxIntakeState {
   droppedTables: Set<string>;
   /** Tables whose change was let go while no parent table was known for them. */
   droppedWithoutRoot: Set<string>;
+  /** Tables with a change that could not be decoded (#308): nobody could be asked about it. */
+  unreadableTables: Set<string>;
   /** Tables where something took every change (snapshot in flight, shared join, unpartitioned or hibernated query). */
   tableWideTables: Set<string>;
   /** Partitioned queries whose partition a change fell into. */
@@ -2416,6 +2418,7 @@ export class LiveQueryManager {
       wantedTables: new Set(),
       droppedTables: new Set(),
       droppedWithoutRoot: new Set(),
+      unreadableTables: new Set(),
       tableWideTables: new Set(),
       partitionedQueries: new Set(),
       newcomers: new Set(),
@@ -2553,6 +2556,24 @@ export class LiveQueryManager {
   }
 
   /**
+   * A change to this table arrived with a value too large to decode (#308), so
+   * it could not be routed and is gone. Everything that reads the table, or the
+   * partitioned parent it belongs to, is given up at the commit, whatever its
+   * filter: the row may have been one of theirs. Until then a snapshot that
+   * starts to listen on the table is refused like on any table with a change
+   * that was let go.
+   */
+  public noteUnreadableChange(rel: { schema: string; table: string }): void {
+    const intake = this.intake;
+    if (!intake) return;
+    const tKey = `${rel.schema}.${rel.table}`;
+    const rootKey = this.partitions.getRootForPartition(tKey);
+    intake.unreadableTables.add(tKey);
+    if (rootKey !== undefined) intake.unreadableTables.add(rootKey);
+    this.noteDropped(tKey, rootKey);
+  }
+
+  /**
    * Applies the transaction that arrived through the intake. `tx.changes` holds
    * the changes that were kept, in WAL order.
    *
@@ -2580,11 +2601,14 @@ export class LiveQueryManager {
             lateRoots.add(rootKey);
           }
         }
-        if (intake.overflowed || lateRoots.size > 0) {
+        // Tables with a change nobody could be asked about.
+        const wholeTables = new Set<string>(lateRoots);
+        for (const tKey of intake.unreadableTables) wholeTables.add(tKey);
+        if (intake.overflowed || wholeTables.size > 0) {
           // Before the commit is applied and outside its store transaction: each
           // query is deleted for good on its own, so a commit that then fails to
           // store (and is sent again) cannot bring one back with rows it missed.
-          dropped = this.giveUpTransactionReaders(tx, intake, lateRoots);
+          dropped = this.giveUpTransactionReaders(tx, intake, wholeTables);
         }
       }
       this.applyTransaction(tx);
@@ -2599,11 +2623,13 @@ export class LiveQueryManager {
   private giveUpTransactionReaders(
     tx: CommittedTransaction,
     intake: LiveTxIntakeState,
-    lateRoots: ReadonlySet<string>
+    wholeTables: ReadonlySet<string>
   ): number {
     let dropped = 0;
     const reason = new Error(
-      `Transaction ${tx.xid} changed more rows that this query reads than fit in memory (ELECTRIC_MAX_TX_MEMORY_MB)`
+      intake.overflowed
+        ? `Transaction ${tx.xid} changed more rows that this query reads than fit in memory (ELECTRIC_MAX_TX_MEMORY_MB)`
+        : `Transaction ${tx.xid} changed a row of a table this query reads that could not be read`
     );
     const giveUp = (inst: LiveQueryInstance) => {
       if (inst.isInvalidated() || this.byHandle.get(inst.handle) !== inst) return;
@@ -2616,7 +2642,7 @@ export class LiveQueryManager {
       this.isolateQueryError(inst, reason);
       dropped++;
     };
-    const tables = new Set<string>(lateRoots);
+    const tables = new Set<string>(wholeTables);
     if (intake.overflowed) {
       for (const tKey of intake.tableWideTables) tables.add(tKey);
     }
@@ -2635,7 +2661,7 @@ export class LiveQueryManager {
         // A query partitioned on this table depends only on its own partition,
         // provided it saw every change of the transaction go by.
         if (
-          !lateRoots.has(tKey) &&
+          !wholeTables.has(tKey) &&
           !inst.isHibernated() &&
           this.instanceTableEqBinding.get(inst.handle)?.has(tKey) &&
           !intake.partitionedQueries.has(inst) &&
