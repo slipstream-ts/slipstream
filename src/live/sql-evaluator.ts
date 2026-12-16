@@ -7,6 +7,7 @@ import type {
   A_Expr,
   CaseExpr,
   ColumnRef,
+  A_Indirection,
   FuncCall,
   Node,
   SortBy,
@@ -1230,8 +1231,55 @@ export function evalSqlExpr(
   }
 
   if ("A_Indirection" in node && node.A_Indirection) {
-    let cur = evalSqlExpr(node.A_Indirection.arg, tuple, ctx);
-    for (const ind of node.A_Indirection.indirection ?? []) {
+    return applyIndirection(evalSqlExpr(node.A_Indirection.arg, tuple, ctx), node.A_Indirection, tuple, ctx);
+  }
+
+  if ("FuncCall" in node && node.FuncCall) {
+    return evalScalarFuncCall(node.FuncCall, tuple, ctx);
+  }
+
+  if ("NullIf" in node && node.NullIf) {
+    const args = (node.NullIf as { args?: Node[] }).args ?? [];
+    const a = evalSqlExpr(args[0], tuple, ctx);
+    const b = evalSqlExpr(args[1], tuple, ctx);
+    const [ac, bc] = bpcharOperands(args[0], args[1], a, b, ctx);
+    return sqlCompareTriBool("=", ac, bc) === true ? null : a;
+  }
+
+  if ("SubLink" in node && node.SubLink) {
+    throw new LiveSqlValidationError(
+      "Internal planner error: unlowered SubLink reached scalar evaluator"
+    );
+  }
+
+  return null;
+}
+
+/**
+ * How an indirection reads an array: "element" for plain subscripts (`a[1]`), "slice" when any
+ * subscript is a slice (`a[1:2]`, the result is an array), undefined for field selections.
+ */
+function subscriptKind(ind: A_Indirection): "element" | "slice" | undefined {
+  const list = ind.indirection ?? [];
+  if (list.length === 0) return undefined;
+  let slice = false;
+  for (const i of list) {
+    if (!("A_Indices" in i) || !i.A_Indices) return undefined;
+    if (i.A_Indices.is_slice) slice = true;
+  }
+  return slice ? "slice" : "element";
+}
+
+/** Subscripts (`a[1]`, `a[1:2]`) and field selections applied to an evaluated value. */
+function applyIndirection(
+  start: unknown,
+  indirectionNode: A_Indirection,
+  tuple: TupleValues,
+  ctx: EvalContext
+): unknown {
+  {
+    let cur = start;
+    for (const ind of indirectionNode.indirection ?? []) {
       if (cur === null || cur === undefined) return null;
       if ("A_Indices" in ind && ind.A_Indices) {
         if (!Array.isArray(cur)) return null;
@@ -1264,26 +1312,6 @@ export function evalSqlExpr(
     }
     return cur;
   }
-
-  if ("FuncCall" in node && node.FuncCall) {
-    return evalScalarFuncCall(node.FuncCall, tuple, ctx);
-  }
-
-  if ("NullIf" in node && node.NullIf) {
-    const args = (node.NullIf as { args?: Node[] }).args ?? [];
-    const a = evalSqlExpr(args[0], tuple, ctx);
-    const b = evalSqlExpr(args[1], tuple, ctx);
-    const [ac, bc] = bpcharOperands(args[0], args[1], a, b, ctx);
-    return sqlCompareTriBool("=", ac, bc) === true ? null : a;
-  }
-
-  if ("SubLink" in node && node.SubLink) {
-    throw new LiveSqlValidationError(
-      "Internal planner error: unlowered SubLink reached scalar evaluator"
-    );
-  }
-
-  return null;
 }
 
 // ----------------------------------------------------------------------------
@@ -1380,6 +1408,8 @@ function computeStringKind(node: Node, ctx: EvalContext): StringKind {
     return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
   }
   if ("TypeCast" in node && node.TypeCast) {
+    // A cast to char(n)[] is an array, not a bpchar value (see arrayStringKind).
+    if (node.TypeCast.typeName?.arrayBounds?.length) return "other";
     const t = typeNameLast(node.TypeCast.typeName);
     return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
   }
@@ -1409,6 +1439,11 @@ function computeStringKind(node: Node, ctx: EvalContext): StringKind {
   }
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
     return stringKindOf(node.A_Expr.lexpr, ctx) === "bpchar" ? "bpchar" : "other";
+  }
+  // chs[1] is an element of a char(n)[]: a bpchar value.
+  if ("A_Indirection" in node && node.A_Indirection && subscriptKind(node.A_Indirection) === "element") {
+    const k = arrayStringKind(node.A_Indirection.arg, ctx);
+    return k === "unknown" ? "other" : k;
   }
   return "other";
 }
@@ -1564,6 +1599,21 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
       return readResolvedColumn(res, tuple, ctx, true);
     }
   }
+  if (node && "ColumnRef" in node && node.ColumnRef && arrayStringKind(node, ctx) === "bpchar") {
+    // A char(n)[] column as stored, with padded elements (to_json(chs), chs[1]).
+    const res = columnRefResolution(node.ColumnRef, ctx.layout);
+    if (res && (res.kind === "local" || res.kind === "outer")) return readResolvedColumn(res, tuple, ctx, true);
+  }
+  if (
+    node &&
+    "A_Indirection" in node &&
+    node.A_Indirection &&
+    subscriptKind(node.A_Indirection) !== undefined &&
+    arrayStringKind(node.A_Indirection.arg, ctx) === "bpchar"
+  ) {
+    // chs[1] and chs[1:2] keep the padding of the elements they select.
+    return applyIndirection(evalPaddedText(node.A_Indirection.arg, tuple, ctx), node.A_Indirection, tuple, ctx);
+  }
   if (node && "A_ArrayExpr" in node && node.A_ArrayExpr) {
     // ARRAY[ch] is a bpchar[] and keeps the padding of its elements; in a text[] or varchar[]
     // they are converted and lose it.
@@ -1627,11 +1677,8 @@ export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: 
   if (node && stringKindOf(node, ctx) === "bpchar") {
     return evalPaddedText(node, tuple, ctx);
   }
-  if (node && "ColumnRef" in node && node.ColumnRef && arrayStringKind(node, ctx) === "bpchar") {
-    const res = columnRefResolution(node.ColumnRef, ctx.layout);
-    if (res && (res.kind === "local" || res.kind === "outer")) return readResolvedColumn(res, tuple, ctx, true);
-  }
-  if (node && "A_ArrayExpr" in node && node.A_ArrayExpr) return evalPaddedText(node, tuple, ctx);
+  // char(n)[] values (a column, ARRAY[...], a slice) are sent with padded elements.
+  if (node && arrayStringKind(node, ctx) === "bpchar") return evalPaddedText(node, tuple, ctx);
   return evalSqlExpr(node, tuple, ctx);
 }
 
@@ -2018,6 +2065,10 @@ function arrayStringKind(node: Node | undefined, ctx: EvalContext): StringKind {
   }
   if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
     return SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0] === "bpchar" ? "bpchar" : "other";
+  }
+  if ("A_Indirection" in node && node.A_Indirection && subscriptKind(node.A_Indirection) === "slice") {
+    const k = arrayStringKind(node.A_Indirection.arg, ctx);
+    return k === "unknown" ? "other" : k;
   }
   if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
     // ARRAY[...] takes the type of its first typed element (all string types convert to each

@@ -246,6 +246,25 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     },
     valueOf("to_json(ARRAY[ch]) ->> 0"),
     rowsWhere("'a ' = ANY (ARRAY[ch])"),
+    // ORDER BY a char(n) output ignores its padding, so a later key decides.
+    {
+      label: "live query ORDER BY a padded output",
+      path: "/v1/query",
+      params: {
+        sql: q(
+          "SELECT c, id FROM (SELECT 'a'::char(2) AS c, 2 AS id FROM {t} WHERE id = 10 UNION ALL SELECT 'a'::char(3), 1 FROM {t} WHERE id = 10) s ORDER BY c, id LIMIT 1"
+        ),
+      },
+      truth:
+        "SELECT id::text AS id FROM (SELECT c, id FROM (SELECT 'a'::char(2) AS c, 2 AS id FROM {t} WHERE id = 10 UNION ALL SELECT 'a'::char(3), 1 FROM {t} WHERE id = 10) s ORDER BY c, id LIMIT 1) x",
+      withValue: false,
+    },
+    // Subscripts of a char(n)[] select padded elements; to_json keeps them.
+    valueOf("chs[1]", true),
+    rowsWhere("chs[1] LIKE 'a'"),
+    rowsWhere("chs[1] = 'a'"),
+    valueOf("to_json(chs) ->> 0"),
+    valueOf("to_json(chs[1:1]) ->> 0"),
     // Whole char(n)[] comparisons compare the elements as bpchar.
     shape("chs = ARRAY[ch, 'zz']"),
     rowsWhere("chs = ARRAY[ch, 'zz']"),

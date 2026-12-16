@@ -1270,9 +1270,15 @@ function compileSelectFrom(
   // temporarily when `DISTINCT ON` or `ORDER BY` references unprojected `FROM` columns!
   const preWidth = current.layout.width;
   const projCount = expandedTargets.length;
+  // A char(n) output keeps its padding, so its slot is typed bpchar: ORDER BY c and DISTINCT ON
+  // read it without the padding, as Postgres compares it.
   const combinedLayout = buildProjectionAwareLayout(
     current.layout,
-    expandedTargets.map((t, i) => ({ name: t.name, index: preWidth + i }))
+    expandedTargets.map((t, i) => ({
+      name: t.name,
+      index: preWidth + i,
+      bpchar: isBpcharTypeName(inferProjectedColumnType(t, current.layout, combinedPrecomputedSlots)),
+    }))
   );
 
   // Track whether group keys map 1:1 to projected output column indices
@@ -5469,7 +5475,7 @@ function extractPositiveIntOrdinal(node: Node): number | null {
  */
 function buildProjectionAwareLayout(
   preLayout: RowLayout,
-  projectedAliases: ReadonlyArray<{ name: string; index: number }>
+  projectedAliases: ReadonlyArray<{ name: string; index: number; bpchar?: boolean }>
 ): RowLayout {
   const slots: ColumnSlot[] = preLayout.slots.map((s) => ({ ...s }));
   const existingUnqualified = new Set(
@@ -5489,6 +5495,7 @@ function buildProjectionAwareLayout(
         name: p.name,
         index: p.index,
         hiddenFromStar: true,
+        ...(p.bpchar ? { typeName: "bpchar" } : {}),
       });
     } else {
       slots.push({
@@ -5497,6 +5504,7 @@ function buildProjectionAwareLayout(
         index: p.index,
         hiddenFromStar: true,
         qualifiedOnly: true,
+        ...(p.bpchar ? { typeName: "bpchar" } : {}),
       });
     }
   });
