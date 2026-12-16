@@ -215,6 +215,18 @@ function pushAstChildren(node: WhereAst, out: WhereAst[]): void {
   }
 }
 
+/** Every `$n` parameter number the expression refers to, including inside subqueries. */
+export function referencedParamIndexes(root: WhereAst): Set<number> {
+  const out = new Set<number>();
+  const stack: WhereAst[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.kind === "param") out.add(node.index);
+    else pushAstChildren(node, stack);
+  }
+  return out;
+}
+
 function assertAstDepthWithinLimit(root: WhereAst): void {
   let level: WhereAst[] = [root];
   let depth = 0;

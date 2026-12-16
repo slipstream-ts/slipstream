@@ -282,11 +282,34 @@ export class MockPostgresTcpServer {
     }
   }
 
-  sendKeepalive(replyRequested: boolean): void {
+  /**
+   * Sends `pgoutput` messages as they are, one `XLogData` frame each, with no
+   * `Begin`/`Commit` around them (for a transaction cut in the middle).
+   */
+  sendPgOutputMessages(lsn: bigint, messages: PgOutputMessage[]): void {
+    const nowUs = unixMsToPgTimestampUs();
+    for (const msg of messages) {
+      const pgOutBytes = encodePgOutputMessage(msg);
+      const xlogPayload = new Uint8Array(1 + 8 + 8 + 8 + pgOutBytes.byteLength);
+      const view = new DataView(xlogPayload.buffer);
+      xlogPayload[0] = "w".charCodeAt(0);
+      view.setBigUint64(1, lsn, false);
+      view.setBigUint64(9, lsn, false);
+      view.setBigInt64(17, nowUs, false);
+      xlogPayload.set(pgOutBytes, 25);
+      const frame = backendFrame("d", xlogPayload);
+      for (const sock of this.replicationSockets) {
+        if (!sock.destroyed) sock.write(frame);
+      }
+    }
+  }
+
+  /** `walEnd` defaults to `currentLsn`, the last commit broadcast. */
+  sendKeepalive(replyRequested: boolean, walEnd?: bigint): void {
     const keepalive = new Uint8Array(1 + 8 + 8 + 1);
     const view = new DataView(keepalive.buffer);
     keepalive[0] = "k".charCodeAt(0);
-    view.setBigUint64(1, this.currentLsn, false);
+    view.setBigUint64(1, walEnd ?? this.currentLsn, false);
     view.setBigInt64(9, unixMsToPgTimestampUs(), false);
     keepalive[17] = replyRequested ? 1 : 0;
 

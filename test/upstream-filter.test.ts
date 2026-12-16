@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ShapeManager } from "../src/engine/shape-manager.ts";
-import { MemoryShapeLogStore } from "../src/storage/memory.ts";
+import { SqliteShapeLogStore } from "../src/storage/sqlite.ts";
 import type { RelationInfo, RowData } from "../src/types.ts";
 import { compileWhereClause } from "../src/where/evaluator.ts";
 
@@ -271,7 +271,7 @@ describe("Upstream Port: Electric.Shapes.FilterTest (filter_test.exs)", () => {
     const t1: RelationInfo = { ...filterTableRel, oid: 8101, table: "t1" };
     const t2: RelationInfo = { ...filterTableRel, oid: 8102, table: "t2" };
 
-    const store = new MemoryShapeLogStore();
+    const store = new SqliteShapeLogStore(":memory:");
     const manager = new ShapeManager({
       store,
       snapshotProvider: {
