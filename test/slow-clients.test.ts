@@ -14,12 +14,16 @@ import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
 import { after, before, describe, it, type TestContext } from "node:test";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { RawChunkCache } from "../src/engine/raw-chunk-cache.ts";
 import { LARGE_READ_BYTES, rawItemsSize } from "../src/engine/read-gate.ts";
 import {
+  jsonArrayPieces,
   SEND_SLICE_BYTES,
   SendGuard,
   splitForSending,
+  splitFramed,
   STREAM_OVERHEAD_BYTES,
   type WatchableResponse,
 } from "../src/http/send-guard.ts";
@@ -387,6 +391,86 @@ describe("splitForSending", () => {
       }
       assert.equal(decoded, text);
     }
+  });
+});
+
+describe("pieces of framed rows", () => {
+  const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
+
+  it("frames the first and the last piece and keeps every piece bounded", () => {
+    assert.deepEqual([...splitFramed("data: ", "", "\n\n")], ["data: \n\n"]);
+    assert.deepEqual([...splitFramed("data: ", "row", "\n\n")], ["data: row\n\n"]);
+
+    const text = "a😀é".repeat(500);
+    for (const max of [4, 7, 64, 100_000]) {
+      const pieces = [...splitFramed("<", text, ">", max)];
+      assert.equal(pieces.join(""), `<${text}>`);
+      for (const piece of pieces) assert.ok(byteLength(piece) <= max + 2);
+    }
+  });
+
+  it("writes a JSON array in bounded pieces whatever the size of its rows", () => {
+    const small = Array.from({ length: 300 }, (_, i) => JSON.stringify({ i, text: "é😀" }));
+    const huge = JSON.stringify({ body: "é😀xy".repeat(5_000) });
+    const trailing = '{"headers":{"control":"up-to-date"}}';
+    const cases: Array<[string[], string | null]> = [
+      [[], null],
+      [[], trailing],
+      [["{}"], null],
+      [small, trailing],
+      [[huge], null],
+      [[...small.slice(0, 3), huge, huge, ...small.slice(3, 9), huge], trailing],
+    ];
+    for (const [rows, tail] of cases) {
+      for (const max of [64, 1000, SEND_SLICE_BYTES]) {
+        const pieces = [...jsonArrayPieces(rows, tail, max)];
+        const expected = `[${[...rows, ...(tail ? [tail] : [])].join(",")}]`;
+        assert.equal(pieces.join(""), expected);
+        assert.equal(
+          (JSON.parse(pieces.join("")) as unknown[]).length,
+          rows.length + (tail ? 1 : 0)
+        );
+        for (const piece of pieces) {
+          // A piece is one slice plus the bracket or comma and the closing control.
+          assert.ok(
+            byteLength(piece) <= max + 2 + (tail ? tail.length : 0),
+            `a piece of ${byteLength(piece)} bytes with a limit of ${max}`
+          );
+        }
+      }
+    }
+  });
+
+  it("does not copy a large row for every response that is sending it", (t: TestContext) => {
+    // Other engines build strings differently; the copy this guards against is V8's.
+    if (process.versions.bun) return t.skip("measures V8's heap");
+    let collect: () => void;
+    try {
+      v8.setFlagsFromString("--expose-gc");
+      collect = vm.runInNewContext("gc") as () => void;
+    } catch {
+      return t.skip("cannot collect garbage on demand");
+    }
+    const held = () => {
+      collect();
+      const usage = process.memoryUsage();
+      return usage.heapUsed + usage.external;
+    };
+
+    const row = JSON.stringify({ id: 1, body: "x".repeat(4 * MIB) });
+    const start = held();
+    // Sixteen responses of each kind, each stalled after its first piece.
+    const stalled: Array<Generator<string>> = [];
+    for (let i = 0; i < 16; i++) {
+      stalled.push(jsonArrayPieces([row], null), splitFramed("data: ", row, "\n\n"));
+    }
+    for (const pieces of stalled) assert.equal(pieces.next().done, false);
+    const grown = held() - start;
+    // A framed copy each would be 128 MiB.
+    assert.ok(
+      grown < 16 * MIB,
+      `${stalled.length} stalled responses hold ${Math.round(grown / MIB)} MiB besides the row`
+    );
   });
 });
 
@@ -957,9 +1041,9 @@ describe("shape event stream with a slow consumer", () => {
       largestPiece = Math.max(largestPiece, value.byteLength);
       text += decoder.decode(value, { stream: true });
     }
-    // A character is at most 3 bytes per UTF-16 unit.
+    // One slice, and the event framing and the closing control with it.
     assert.ok(
-      largestPiece <= 3 * SEND_SLICE_BYTES,
+      largestPiece <= SEND_SLICE_BYTES + 512,
       `one piece was ${largestPiece} bytes`
     );
     const bodies = text

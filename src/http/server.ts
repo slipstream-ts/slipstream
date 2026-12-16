@@ -58,7 +58,6 @@ import {
   webHandlerFromCore,
   PayloadTooLargeError,
   rawJsonArrayExceedsChars,
-  yieldRawJsonArraySlices,
   type ElectricHttpHandlerOptions,
   type ElectricResponsePlan,
 } from "./handler.ts";
@@ -72,7 +71,7 @@ import {
   SEND_SLICE_BYTES,
   STREAM_OVERHEAD_BYTES,
   SendGuard,
-  splitForSending,
+  jsonArrayPieces,
   type BufferLease,
 } from "./send-guard.ts";
 import { ReadRefusedError, setReadGate } from "../engine/read-gate.ts";
@@ -2436,19 +2435,17 @@ async function streamLargeRawJsonArray(
 
     let completed = true;
     try {
-      for (const sliceStr of yieldRawJsonArraySlices(rawItems, trailingJson)) {
-        for (const piece of splitForSending(sliceStr)) {
-          if (isResponseDestroyed(res) || gzip.destroyed) {
-            completed = false;
-            break;
-          }
-          const ok = await writeBackpressured(gzip, piece);
-          if (!ok) {
-            completed = false;
-            break;
-          }
+      // Small pieces: the compressor holds its input until the output is taken.
+      for (const piece of jsonArrayPieces(rawItems, trailingJson)) {
+        if (isResponseDestroyed(res) || gzip.destroyed) {
+          completed = false;
+          break;
         }
-        if (!completed) break;
+        const ok = await writeBackpressured(gzip, piece);
+        if (!ok) {
+          completed = false;
+          break;
+        }
       }
       if (!completed) {
         abortResponseStream(res, new Error("Gzip stream aborted"));
@@ -2473,21 +2470,14 @@ async function streamLargeRawJsonArray(
     return;
   }
 
-  // A slice is whole rows, at least one, and one row can be many times the slice
-  // size. Each write is at most one slice, so a client that reads a huge row slowly
-  // still shows progress to the send timeout.
-  for (const sliceStr of yieldRawJsonArraySlices(
-    rawItems,
-    trailingJson,
-    SEND_SLICE_BYTES / 2
-  )) {
-    for (const piece of splitForSending(sliceStr)) {
-      if (isResponseDestroyed(res)) return;
-      const ok = await writeBackpressured(res, piece);
-      if (!ok) {
-        abortResponseStream(res, new Error("Response stream aborted"));
-        return;
-      }
+  // Each write is at most about one slice, also for a row many times that size, so
+  // a client that reads a huge row slowly still shows progress to the send timeout.
+  for (const piece of jsonArrayPieces(rawItems, trailingJson)) {
+    if (isResponseDestroyed(res)) return;
+    const ok = await writeBackpressured(res, piece);
+    if (!ok) {
+      abortResponseStream(res, new Error("Response stream aborted"));
+      return;
     }
   }
   // Until the socket has taken the last slice the caller keeps the rows reserved.
