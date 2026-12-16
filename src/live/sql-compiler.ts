@@ -73,6 +73,7 @@ import {
   equalityKey,
   isFloatExpr,
   staticNumberTypeName,
+  staticAggregateTypeName,
   numberOrTimeTypeName,
   declareStaticTypeName,
   differsFromColumnType,
@@ -5111,7 +5112,7 @@ function compileGroupByAndAggregates(
       tableAlias: "",
       name: `__agg_${a}`,
       index: slotIdx,
-      typeName: staticNumberTypeName({ FuncCall: aggCalls[a]! } as Node, preGroupRel.layout),
+      typeName: staticAggregateTypeName({ FuncCall: aggCalls[a]! } as Node, preGroupRel.layout),
       hiddenFromStar: true,
       internal: true,
     });

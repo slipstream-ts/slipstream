@@ -2013,6 +2013,9 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
     case "abs":
     case "min":
     case "max":
+    case "first_value":
+    case "last_value":
+    case "nth_value":
       return first === "unknown" ? undefined : first;
     case "round":
     case "trunc":
@@ -2256,6 +2259,12 @@ function staticArrayElementType(node: Node, layout: RowLayout): StaticType | und
     const res = layout.resolve(qualifier, colName);
     return res.kind === "local" || res.kind === "outer" ? elementOfName(res.typeName) : undefined;
   }
+  if ("FuncCall" in node && node.FuncCall) {
+    // `array_agg(a)` is an array of what `a` is.
+    const name = extractQualifiedNameLast(node.FuncCall.funcname ?? []).toLowerCase();
+    const arg = (node.FuncCall.args ?? [])[0];
+    return name === "array_agg" && arg ? staticTypeOf(arg, layout) : undefined;
+  }
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_OP" && node.A_Expr.lexpr && node.A_Expr.rexpr) {
     if (extractQualifiedNameLast(node.A_Expr.name) !== "||") return undefined;
     // `array || array`, `array || element`, `element || array`: see `concatArrayOperands`.
@@ -2381,6 +2390,18 @@ function isJsonTextTypedExpr(node: Node, layout: RowLayout): boolean {
 export function staticNumberTypeName(node: Node, layout: RowLayout): string | undefined {
   const type = staticTypeOf(node, layout);
   return isNumberStaticType(type) || isTemporalStaticType(type) ? type : undefined;
+}
+
+/**
+ * The type name of an aggregate's result slot: as `staticNumberTypeName`, and `numeric[]` for
+ * an `array_agg` over numbers, dates or timestamps, so that `(array_agg(a))[1]` has a type
+ * after grouping, where `a` itself is no longer in the layout.
+ */
+export function staticAggregateTypeName(node: Node, layout: RowLayout): string | undefined {
+  const scalar = staticNumberTypeName(node, layout);
+  if (scalar !== undefined) return scalar;
+  const element = staticArrayElementType(node, layout);
+  return isNumberStaticType(element) || isTemporalStaticType(element) ? `${element}[]` : undefined;
 }
 
 /** A type name, when it names a number, date or timestamp type. */

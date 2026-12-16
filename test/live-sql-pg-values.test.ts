@@ -805,7 +805,11 @@ const ANSWERED: string[] = [
     "CASE WHEN flag THEN (ARRAY['a', s])[2] ELSE 'b' END", "coalesce((ARRAY[d])[1], ts)::text",
     "coalesce(~i, 0.5) / 2",
   ].map(value),
-  // Where one branch has no type the engine can tell (an element of array_agg), the others decide.
+  "SELECT id, CASE WHEN id = 1 THEN 1 ELSE first_value(a) OVER (ORDER BY id) END / 2 AS v, CASE WHEN id = 1 THEN 1 ELSE last_value(a) OVER (ORDER BY id) END / 2 AS w FROM t",
+  "SELECT id, CASE WHEN id = 1 THEN 1 ELSE nth_value(a, 1) OVER (ORDER BY id) END / 2 AS v, CASE WHEN id = 1 THEN 1 ELSE (array_agg(a) OVER (ORDER BY id))[1] END / 2 AS w FROM t",
+  "SELECT j, CASE WHEN count(*) > 5 THEN (array_agg(a ORDER BY id))[1] ELSE 1 END / 2 AS v FROM t GROUP BY j",
+  // Where one branch has no type the engine can tell (an element of a derived table's array column), the others decide.
+  "SELECT q.j, coalesce((q.arr)[1], 0.5) / 2 AS v FROM (SELECT j, array_agg(i ORDER BY id) AS arr FROM t GROUP BY j) q",
   "SELECT j, coalesce((array_agg(i ORDER BY id))[1], 0.5) / 2 AS v FROM t GROUP BY j",
   "SELECT id, greatest((array_agg(i))[1], 0.5, 1) / 2 AS v, CASE WHEN id > 2 THEN (array_agg(big))[1] ELSE 0.5 END + 1 AS w FROM t GROUP BY id",
   "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n, coalesce(n, 0.5) / 2 AS v, CASE WHEN n = 1 THEN 1 ELSE n * 0.5 END / 2 AS w FROM r",
