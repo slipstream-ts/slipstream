@@ -133,6 +133,7 @@ it("a returning client gets past a cached first page of a replaced shape", { tim
   // The request after the 409 differs from a first visit, so the cache cannot answer it.
   assert.equal(server.log[2]!.url.searchParams.get("offset"), "-1");
   assert.equal(server.log[2]!.url.searchParams.get("expired_handle"), "OLD");
+  assert.equal(server.log[2]!.url.searchParams.get("handle"), "NEW");
   assert.equal(server.log[2]!.fromCache, false);
 });
 
@@ -169,6 +170,23 @@ it("LiveQuery gets past a cached first page of a replaced query", { timeout: 500
   server.replace([{ id: "5" }]);
   server.log.length = 0;
   assert.deepEqual(await run(), [{ id: "5" }]);
+  assert.ok(server.log.length <= 5, `${server.log.length} requests`);
+});
+
+it("gets past a cache that leaves expired_handle and cache-buster out of its key", { timeout: 5000 }, async () => {
+  const server = cachedServer({
+    cacheKey: (url) => {
+      const keyed = new URL(url);
+      keyed.searchParams.delete("expired_handle");
+      keyed.searchParams.delete("cache-buster");
+      return keyed.toString();
+    },
+  });
+  await syncShape(server.fetchClient);
+  clearShapeCaches();
+  server.replace([{ id: "4" }]);
+  server.log.length = 0;
+  assert.deepEqual(await syncShape(server.fetchClient), [{ id: "4" }]);
   assert.ok(server.log.length <= 5, `${server.log.length} requests`);
 });
 

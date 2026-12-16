@@ -236,8 +236,8 @@ export class LiveQueryStream<T extends RowData = RowData> {
     const method = (this.options.method ?? "GET").toUpperCase();
     const u = resolveClientUrl(this.options.url);
     applyExpiredHandleAndCacheBuster(u, args);
-    const hasConcreteHandle =
-      Boolean(args.handle) && args.offset !== "-1" && args.offset !== "now";
+    // Also at offset -1 once a 409 named the new handle (issue 302).
+    const hasConcreteHandle = Boolean(args.handle) && args.offset !== "now";
 
     u.searchParams.set("offset", args.offset);
     if (hasConcreteHandle && args.handle) {

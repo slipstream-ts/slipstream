@@ -261,9 +261,9 @@ function describeResetRequest(rawUrl: string): string {
 }
 
 /** Resets in a row (409, `must-refetch`, stale cached answer) before the client gives up. */
-export const MAX_RESETS_WITHOUT_PROGRESS = 10;
+export const MAX_RESETS_WITHOUT_PROGRESS = 8;
 const RESET_BACKOFF_BASE_MS = 100;
-const RESET_BACKOFF_MAX_MS = 10_000;
+const RESET_BACKOFF_MAX_MS = 5_000;
 
 export class LiveRequestWatchdogTimeoutError extends Error {
   constructor(timeoutMs: number) {
