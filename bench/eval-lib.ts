@@ -567,6 +567,7 @@ export class BenchFollower {
   cursor: string | null = null;
   lastUpToDateAt = 0;
   firstUpToDateAt = 0;
+  sseConnected = false;
 
   private stopped = false;
   private loop: Promise<void> | null = null;
@@ -854,6 +855,7 @@ export class BenchFollower {
       this.noteRecovery();
       const reader = res.body?.getReader();
       if (!reader) continue;
+      this.sseConnected = true;
       const decoder = new TextDecoder();
       let buf = "";
       try {
@@ -861,10 +863,10 @@ export class BenchFollower {
           const { done, value } = await reader.read();
           if (done) break;
           buf += decoder.decode(value, { stream: true });
-          let sepIdx: number;
-          while ((sepIdx = buf.indexOf("\n\n")) !== -1) {
-            const rawEvent = buf.slice(0, sepIdx);
-            buf = buf.slice(sepIdx + 2);
+          let sepMatch: RegExpExecArray | null;
+          while ((sepMatch = /\r?\n\r?\n/.exec(buf)) !== null) {
+            const rawEvent = buf.slice(0, sepMatch.index);
+            buf = buf.slice(sepMatch.index + sepMatch[0].length);
             const dataLines: string[] = [];
             for (const line of rawEvent.split(/\r?\n/)) {
               if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
@@ -889,6 +891,7 @@ export class BenchFollower {
           this.noteDisconnect();
         }
       } finally {
+        this.sseConnected = false;
         reader.releaseLock();
       }
     }

@@ -356,6 +356,8 @@ export function sharedProbe(
 export function isNoAnswerError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err instanceof PgTimeoutError) return true;
+  // A wrapper such as `PostgresConnectionError` keeps what happened as its cause.
+  if (err.cause instanceof Error && isNoAnswerError(err.cause)) return true;
   const errno = (err as NodeJS.ErrnoException).code;
   if (
     typeof errno === "string" &&
@@ -365,7 +367,7 @@ export function isNoAnswerError(err: unknown): boolean {
   ) {
     return true;
   }
-  return /stream ended by server|socket closed|closed connection during|\bETIMEDOUT\b/i.test(
+  return /stream ended by server|socket closed|closed connection during|connection terminated|\bETIMEDOUT\b/i.test(
     err.message
   );
 }

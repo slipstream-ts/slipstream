@@ -22,6 +22,7 @@ import type {
   TableSnapshot,
 } from "../types.ts";
 import { PostgresSnapshotProvider } from "./wire.ts";
+import { TurnBudget } from "../event-loop.ts";
 
 type WorkerRpcRequest =
   | {
@@ -76,6 +77,19 @@ type WorkerControlMessage =
 type WorkerInboundMessage = WorkerRpcRequest | WorkerControlMessage;
 
 const MAX_INFLIGHT_STREAM_BATCHES = 2;
+/**
+ * A streamed snapshot batch is handed to the consumer (which stores it synchronously)
+ * in slices of at most this many rows, so one slice stays well inside a turn budget.
+ */
+const SNAPSHOT_DELIVERY_SLICE_ROWS = 500;
+
+function sliceRows(rows: RowData[], size: number): RowData[][] {
+  const slices: RowData[][] = [];
+  for (let at = 0; at < rows.length; at += size) {
+    slices.push(rows.slice(at, at + size));
+  }
+  return slices;
+}
 
 class StreamAbortedByMainError extends Error {
   constructor() {
@@ -313,6 +327,12 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
   private nextReqId = 1;
   private workerUnsupported = false;
   private closed = false;
+  /**
+   * Worker messages that arrive while one is being handled are delivered in the same
+   * event loop turn, so a streamed snapshot would otherwise store batch after batch
+   * without letting any request in. Batches give way once a run uses this budget.
+   */
+  private readonly turns = new TurnBudget();
 
   constructor(options: WorkerSnapshotProviderOptions) {
     this.databaseUrl = options.databaseUrl;
@@ -500,7 +520,20 @@ export class WorkerSnapshotProvider implements SnapshotProvider {
               pending.batchChain = pending.batchChain.then(async () => {
                 if (pending.aborted) return;
                 try {
-                  await fn(msg.rows, batchMeta);
+                  // Hand the batch over in slices and give way between them once a
+                  // run has used its turn budget. Rows are independent, and the
+                  // consumer already waits between batches whenever the worker is
+                  // slower than it, so a slice boundary is no new interleaving point.
+                  const rows: RowData[] = msg.rows;
+                  const slices =
+                    rows.length <= SNAPSHOT_DELIVERY_SLICE_ROWS
+                      ? [rows]
+                      : sliceRows(rows, SNAPSHOT_DELIVERY_SLICE_ROWS);
+                  for (const slice of slices) {
+                    await this.turns.yieldIfDue();
+                    if (pending.aborted) return;
+                    await fn(slice, batchMeta);
+                  }
                   if (
                     !this.closed &&
                     slot.inflight.has(msg.id) &&

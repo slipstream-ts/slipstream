@@ -13,6 +13,8 @@ jobs:
   test:
     name: Typecheck & Test (Node 24 + Bun + Postgres 17)
     runs-on: jog
+    env:
+      ELECTRIC_TEST_REQUIRE_PG: "1"
 
     steps:
       - name: Checkout
@@ -52,6 +54,16 @@ jobs:
           docker exec electric-pg psql -U postgres -d electric -c \
             "CREATE ROLE unprivileged WITH LOGIN PASSWORD 'password'; GRANT CONNECT ON DATABASE electric TO unprivileged;"
 
+      - name: Verify dashboard bundle is up to date
+        run: |
+          npm run build:dashboard
+          git diff --exit-code src/http/dashboard-assets.generated.ts
+
+      - name: Verify Slipstream package entry points
+        run: |
+          npm run build:package
+          node scripts/check-package.mjs
+
       - name: Typecheck
         run: npm run typecheck
 
@@ -64,6 +76,14 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
         run: npm run test:bun
+
+      # This test changes a cluster-wide setting. Run alone after the regular
+      # suites have finished on this job's disposable Postgres container.
+      - name: Verify recovery after WAL retention invalidates a slot
+        env:
+          DATABASE_URL: postgresql://postgres:password@127.0.0.1:5432/electric
+          ELECTRIC_TEST_ALTER_SYSTEM: "1"
+        run: node --test --test-name-pattern='max_slot_wal_keep_size' test/replication-slot-loss.test.ts
 
       - name: Stop PostgreSQL 17
         if: always()

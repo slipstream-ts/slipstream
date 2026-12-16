@@ -26,9 +26,11 @@ import {
   withDeadline,
 } from "../src/pg/liveness.ts";
 import {
-  PostgresWireClient,
   parsePgDurationMs,
   parsePostgresUrl,
+  PostgresConnectionError,
+  PostgresSnapshotProvider,
+  PostgresWireClient,
 } from "../src/pg/wire.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 import { PgFreezeProxy } from "./pg-freeze-proxy.ts";
@@ -431,7 +433,10 @@ describe("connect deadline", () => {
         });
         const startedAt = Date.now();
         await assert.rejects(client.connect(), (err: Error) => {
-          assert.ok(err instanceof PgTimeoutError, String(err));
+          // As every failure to open a connection, with the timeout as its cause.
+          assert.ok(err instanceof PostgresConnectionError, String(err));
+          assert.ok(err.cause instanceof PgTimeoutError, String(err.cause));
+          assert.equal(err.code, "ETIMEDOUT");
           assert.match(
             err.message,
             sslMode === "require"
@@ -483,7 +488,10 @@ describe("connect deadline", () => {
           return made;
         },
       });
-      await assert.rejects(client.connect(), PgTimeoutError);
+      await assert.rejects(
+        client.connect(),
+        (err: Error) => err.cause instanceof PgTimeoutError
+      );
       await until("the late stream is closed, not leaked", 2000, () =>
         Boolean(made?.destroyed)
       );
@@ -755,15 +763,88 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
     });
   });
 
+  describe("connections of the snapshot pool", () => {
+    const table = `live_pool_${runTag}`;
+
+    before(async () => {
+      await admin.query(`CREATE TABLE ${table} (id INT PRIMARY KEY)`);
+      await admin.query(`INSERT INTO ${table} VALUES (1)`);
+    });
+
+    after(async () => {
+      await admin.query(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
+    });
+
+    it("gives up on a pooled connection that goes silent, and works again afterwards", async () => {
+      const provider = new PostgresSnapshotProvider(proxiedUrl);
+      try {
+        // Opens the connection that the next call takes from the pool.
+        assert.equal((await provider.queryRows("public", table)).rows.length, 1);
+        proxy.freeze();
+        const startedAt = Date.now();
+        await assert.rejects(provider.queryRows("public", table), (err: Error) => {
+          assert.match(err.message, /stopped answering: no response for .* and a new connection got no answer either/);
+          assert.equal(isTransientDatabaseError(err), true);
+          return true;
+        });
+        const took = Date.now() - startedAt;
+        assert.ok(took >= 1100 && took < 5000, `took ${took} ms`);
+        proxy.thaw();
+        assert.equal((await provider.queryRows("public", table)).rows.length, 1);
+      } finally {
+        proxy.thaw();
+        await provider.close();
+      }
+    });
+
+    it("gives up on a new pooled connection that gets no answer", async () => {
+      const provider = new PostgresSnapshotProvider(proxiedUrl);
+      proxy.freeze();
+      try {
+        const startedAt = Date.now();
+        await assert.rejects(provider.queryRows("public", table), (err: Error) => {
+          assert.ok(err instanceof PostgresConnectionError, String(err));
+          assert.ok(err.cause instanceof PgTimeoutError, String(err.cause));
+          assert.match(err.message, /did not answer within 0\.7 s while connecting/);
+          assert.equal(isTransientDatabaseError(err), true);
+          return true;
+        });
+        const took = Date.now() - startedAt;
+        assert.ok(took >= 650 && took < 4000, `took ${took} ms`);
+      } finally {
+        proxy.thaw();
+        await provider.close();
+      }
+    });
+
+    it("does not time a caller that waits for a free connection behind a slow query", async () => {
+      // One connection, and a query that holds it for twice the connect deadline.
+      const provider = new PostgresSnapshotProvider(proxiedUrl, undefined, 1);
+      try {
+        const slow = provider.queryRows("public", table, "pg_sleep(1.5) IS NOT NULL");
+        await sleep(50);
+        const waiting = provider.queryRows("public", table);
+        assert.equal((await slow).rows.length, 1);
+        assert.equal((await waiting).rows.length, 1);
+      } finally {
+        await provider.close();
+      }
+    });
+  });
+
   describe("the replication stream", () => {
     async function openStream(opts: {
       name: string;
+      /** The table to publish. Never all tables: that changes what other test files may write. */
+      table?: string;
       idleTimeoutMs?: number;
       onTransaction?: () => void | Promise<void>;
     }) {
       const slotName = `ets_live_${opts.name}_${runTag}`;
       const pubName = `ets_live_${opts.name}_${runTag}`;
-      await admin.query(`CREATE PUBLICATION "${pubName}" FOR ALL TABLES`);
+      await admin.query(
+        `CREATE PUBLICATION "${pubName}"${opts.table ? ` FOR TABLE ${opts.table}` : ""}`
+      );
       const client = PostgresWireClient.fromUrl(proxiedUrl, true);
       await client.connect();
       const abort = new AbortController();
@@ -825,6 +906,7 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
       let applied = 0;
       const stream = await openStream({
         name: "slowapply",
+        table,
         idleTimeoutMs: 400,
         onTransaction: async () => {
           await sleep(1800);
@@ -883,7 +965,7 @@ describe("a Postgres that goes quiet without closing its connections", { skip: !
         await until("replication stream started", 10_000, () => streaming);
         assert.equal(
           (await admin.query(
-            `SELECT 1 AS found FROM pg_stat_replication WHERE application_name = 'electric-ts' AND pid IN (SELECT active_pid FROM pg_replication_slots WHERE slot_name = '${slotName}')`
+            `SELECT 1 AS found FROM pg_stat_replication WHERE pid IN (SELECT active_pid FROM pg_replication_slots WHERE slot_name = '${slotName}')`
           ))[0]!.rows.length,
           1
         );

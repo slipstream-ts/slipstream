@@ -215,57 +215,6 @@ function inSubqueryNodes(ast: InSubqueryAst): WhereAst[] {
 }
 
 /**
- * The key a row's move tag is made from for `expr IN (SELECT ...)`. A row is in the shape when
- * its value equals a dependency value in the type Postgres compares them in (numeric 1.5
- * equals 1.50, a real is widened next to a float8), so the tag has to be made from that
- * common form too: the move-out for the dependency value must find the row's tag
- * (see `subqueryMoveOutKeys`). Null when a value is NULL (no tag); undefined when the two
- * sides are compared by their raw text, where the tag is made from the row's own text.
- */
-export function subqueryRowTagKey(
-  ast: InSubqueryAst,
-  row: RowData,
-  params: Record<string, unknown> | undefined,
-  relation: RelationInfo | undefined
-): string | null | undefined {
-  const colMap = relation ? buildColumnMap(relation) : undefined;
-  const nodes = inSubqueryNodes(ast);
-  const { exprTypes, plans } = subqueryTypedPlans(nodes, colMap, ast.subquery);
-  if (!plansNormalize(plans)) return undefined;
-  const vals = nodes.map((node) => evalExpr(node, row, params, colMap));
-  if (vals.some((v) => v === null || v === undefined)) return null;
-  return typedSubqueryRowKey(vals, exprTypes, plans);
-}
-
-/**
- * The keys to send move-out patterns for when the dependency values `removed` (raw keys) are
- * gone and `remaining` is what the dependency holds now. With typed matching a key is the
- * common form of `subqueryRowTagKey`, and it is only moved out when no remaining dependency
- * value has the same form: with 1.5 and 1.50 in the dependency, removing 1.50 moves nothing
- * out. The raw key is kept as well when it differs, for rows tagged before tags had this
- * form.
- */
-export function subqueryMoveOutKeys(
-  ast: InSubqueryAst,
-  relation: RelationInfo | undefined,
-  removed: Iterable<string>,
-  remaining: ReadonlySet<string> | undefined
-): string[] {
-  const colMap = relation ? buildColumnMap(relation) : undefined;
-  const { plans } = subqueryTypedPlans(inSubqueryNodes(ast), colMap, ast.subquery);
-  if (!plansNormalize(plans)) return [...removed];
-  const remainingKeys = remaining && remaining.size > 0 ? normalizedKeySet(remaining, plans) : undefined;
-  const out = new Set<string>();
-  for (const raw of removed) {
-    const key = normalizeDependencyKey(raw, plans);
-    if (remainingKeys?.has(key)) continue;
-    out.add(key);
-    out.add(raw);
-  }
-  return [...out];
-}
-
-/**
  * Membership with the dependency column types known: both sides are brought to the type
  * Postgres compares them in. A real 1e-05 is not the float8 1e-05 although both print the
  * same, and numeric 1.5 is 1.50. A cast on the SELECT target is applied to the dependency
@@ -749,9 +698,19 @@ interface PrecompiledInList {
   allNumbersSet: Set<number> | null;
 }
 
+interface PrecompiledQuantified {
+  isNull: boolean;
+  isEmpty: boolean;
+  hasNull: boolean;
+  nonNullValues: unknown[];
+  allStringsSet: Set<string> | null;
+  allNumbersSet: Set<number> | null;
+}
+
 interface PrecompiledWhereContext {
   likeRegexByNode?: Map<WhereAst, LikeMatcher | "NULL">;
   inListByNode?: Map<WhereAst, PrecompiledInList>;
+  quantifiedByNode?: Map<WhereAst, PrecompiledQuantified>;
 }
 
 const EMPTY_STATIC_ROW: RowData = Object.freeze({});
@@ -763,8 +722,10 @@ function isStaticAst(ast: WhereAst): boolean {
       return true;
     case "unary":
       return isStaticAst(ast.expr);
+    case "array":
+      return ast.elements.every(isStaticAst);
     case "cast": {
-      if (ast.isArray) return false;
+      if (ast.isArray) return isStaticAst(ast.expr);
       const pgType = PG_CAST_ALIASES[ast.targetType] ?? ast.targetType;
       if (sqlTypeOfPgType(pgType) === "other") return false;
       return isStaticAst(ast.expr);
@@ -780,6 +741,7 @@ function precompileWhereAst(
 ): PrecompiledWhereContext | null {
   let likeRegexByNode: Map<WhereAst, LikeMatcher | "NULL"> | undefined;
   let inListByNode: Map<WhereAst, PrecompiledInList> | undefined;
+  let quantifiedByNode: Map<WhereAst, PrecompiledQuantified> | undefined;
 
   const visit = (ast: WhereAst): void => {
     switch (ast.kind) {
@@ -794,10 +756,74 @@ function precompileWhereAst(
         break;
       case "binary":
       case "is_distinct":
-      case "quantified":
         visit(ast.left);
         visit(ast.right);
         break;
+      case "quantified": {
+        visit(ast.left);
+        visit(ast.right);
+        if (isStaticAst(ast.right)) {
+          try {
+            const rightRaw = evalExpr(
+              ast.right,
+              EMPTY_STATIC_ROW,
+              params,
+              undefined
+            );
+            if (rightRaw === null || rightRaw === undefined) {
+              (quantifiedByNode ??= new Map()).set(ast, {
+                isNull: true,
+                isEmpty: false,
+                hasNull: false,
+                nonNullValues: [],
+                allStringsSet: null,
+                allNumbersSet: null,
+              });
+            } else {
+              const arr = (
+                Array.isArray(rightRaw)
+                  ? rightRaw
+                  : typeof rightRaw === "string"
+                    ? parsePgArrayLiteral(rightRaw)
+                    : [rightRaw]
+              ).flat(Infinity);
+              let hasNull = false;
+              const nonNullValues: unknown[] = [];
+              let allStrings = true;
+              let allNumbers = true;
+              for (let i = 0; i < arr.length; i++) {
+                const el = arr[i];
+                if (el === null || el === undefined) {
+                  hasNull = true;
+                } else {
+                  nonNullValues.push(el);
+                  if (typeof el !== "string") allStrings = false;
+                  if (typeof el !== "number" || Number.isNaN(el)) {
+                    allNumbers = false;
+                  }
+                }
+              }
+              (quantifiedByNode ??= new Map()).set(ast, {
+                isNull: false,
+                isEmpty: arr.length === 0,
+                hasNull,
+                nonNullValues,
+                allStringsSet:
+                  allStrings && nonNullValues.length > 0
+                    ? new Set(nonNullValues as string[])
+                    : null,
+                allNumbersSet:
+                  allNumbers && nonNullValues.length > 0
+                    ? new Set(nonNullValues as number[])
+                    : null,
+              });
+            }
+          } catch {
+            // Defer runtime error handling to standard typed evaluation
+          }
+        }
+        break;
+      }
       case "between":
         visit(ast.expr);
         visit(ast.low);
@@ -910,8 +936,8 @@ function precompileWhereAst(
   };
 
   visit(root);
-  if (!likeRegexByNode && !inListByNode) return null;
-  return { likeRegexByNode, inListByNode };
+  if (!likeRegexByNode && !inListByNode && !quantifiedByNode) return null;
+  return { likeRegexByNode, inListByNode, quantifiedByNode };
 }
 
 function evalExpr(
@@ -1374,6 +1400,63 @@ function evalExpr(
 
     case "quantified": {
       const leftVal = evalExpr(ast.left, row, params, colMap, subqueryValues, precompiled);
+      const staticQ = precompiled?.quantifiedByNode?.get(ast);
+      if (staticQ !== undefined) {
+        if (staticQ.isNull) return null;
+        if (staticQ.isEmpty) return ast.quantifier === "ALL";
+        if (leftVal === null || leftVal === undefined) return null;
+
+        const qInfo = nodeInfo(ast, colMap);
+        if (
+          (ast.op === "=" && ast.quantifier === "ANY") ||
+          (ast.op === "!=" && ast.quantifier === "ALL")
+        ) {
+          const shortcuts = inShortcutsFor(qInfo);
+          const isAnyEq = ast.quantifier === "ANY";
+          if (
+            staticQ.allStringsSet &&
+            typeof leftVal === "string" &&
+            shortcuts.stringSet
+          ) {
+            if (staticQ.allStringsSet.has(leftVal)) {
+              return isAnyEq ? true : false;
+            }
+            return staticQ.hasNull ? null : isAnyEq ? false : true;
+          }
+          if (
+            staticQ.allNumbersSet &&
+            typeof leftVal === "number" &&
+            !Number.isNaN(leftVal) &&
+            shortcuts.numberSet
+          ) {
+            if (staticQ.allNumbersSet.has(leftVal)) {
+              return isAnyEq ? true : false;
+            }
+            return staticQ.hasNull ? null : isAnyEq ? false : true;
+          }
+        }
+
+        const qDomain = qInfo.domain;
+        const vals = staticQ.nonNullValues;
+        for (let i = 0; i < vals.length; i++) {
+          const ok = applyComparisonOp(
+            ast.op,
+            leftVal,
+            vals[i],
+            qDomain,
+            true,
+            qInfo.enumType
+          );
+          if (ast.quantifier === "ANY") {
+            if (ok) return true;
+          } else {
+            if (!ok) return false;
+          }
+        }
+        if (staticQ.hasNull) return null;
+        return ast.quantifier === "ALL";
+      }
+
       const rightRaw = evalExpr(ast.right, row, params, colMap, subqueryValues, precompiled);
       if (rightRaw === null || rightRaw === undefined) return null;
       // ANY and ALL go over every element of a multidimensional array: 1 = ANY('{{1,2},{3,4}}').
@@ -2134,14 +2217,22 @@ function sqlCompare(a: unknown, b: unknown, sqlArrays = true): number {
   return compareCodePoints(String(a), String(b));
 }
 
-/** Strips the code points of `chars` from both ends of `s`, as btrim(s, chars) does. */
-function trimChars(s: string, chars: string): string {
+/** Strips the code points of `chars` from left, right, or both ends of `s`. */
+export function trimChars(
+  s: string,
+  chars: string,
+  side: "both" | "left" | "right" = "both"
+): string {
   const set = new Set(chars);
   const points = Array.from(s);
   let start = 0;
   let end = points.length;
-  while (start < end && set.has(points[start]!)) start++;
-  while (end > start && set.has(points[end - 1]!)) end--;
+  if (side !== "right") {
+    while (start < end && set.has(points[start]!)) start++;
+  }
+  if (side !== "left") {
+    while (end > start && set.has(points[end - 1]!)) end--;
+  }
   return start === 0 && end === points.length ? s : points.slice(start, end).join("");
 }
 
@@ -2149,11 +2240,18 @@ function trimChars(s: string, chars: string): string {
  * Strips leading and trailing spaces (U+0020 only) in linear time. A regex such as
  * `/ +$/` retries every run of inner spaces and goes quadratic on long ones.
  */
-function trimSpaces(s: string): string {
+export function trimSpaces(
+  s: string,
+  side: "both" | "left" | "right" = "both"
+): string {
   let start = 0;
   let end = s.length;
-  while (start < end && s.charCodeAt(start) === 32) start++;
-  while (end > start && s.charCodeAt(end - 1) === 32) end--;
+  if (side !== "right") {
+    while (start < end && s.charCodeAt(start) === 32) start++;
+  }
+  if (side !== "left") {
+    while (end > start && s.charCodeAt(end - 1) === 32) end--;
+  }
   return start === 0 && end === s.length ? s : s.slice(start, end);
 }
 
@@ -2388,15 +2486,71 @@ export function matchSqlLike(
   return compileLikeRegex(pattern, caseInsensitive).test(input);
 }
 
+function isPureAscii(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) >= 128) return false;
+  }
+  return true;
+}
+
+function buildLiteralOnlyLikeFastMatcher(
+  segments: LikeSegment[],
+  caseInsensitive: boolean
+): LikeMatcher | null {
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i]!.wild !== null) return null;
+  }
+  const lits = segments.map((seg) => (seg.tokens as string[]).join(""));
+  if (caseInsensitive) {
+    // Only use native ASCII toLowerCase fast path when every pattern literal is pure ASCII;
+    // non-ASCII inputs fall back to full code-point `matchLikeSegments` for exact PG folding.
+    for (let i = 0; i < lits.length; i++) {
+      if (!isPureAscii(lits[i]!)) return null;
+    }
+  }
+
+  const matchExactStr = (text: string): boolean => {
+    if (lits.length === 1) {
+      return text === lits[0]!;
+    }
+    const first = lits[0]!;
+    const last = lits[lits.length - 1]!;
+    const limit = text.length - last.length;
+    if (first.length > limit) return false;
+    if (first.length > 0 && !text.startsWith(first)) return false;
+    if (last.length > 0 && !text.endsWith(last)) return false;
+    let pos = first.length;
+    for (let k = 1; k < lits.length - 1; k++) {
+      const mid = lits[k]!;
+      if (mid.length === 0) continue;
+      const at = text.indexOf(mid, pos);
+      if (at < 0 || at + mid.length > limit) return false;
+      pos = at + mid.length;
+    }
+    return true;
+  };
+
+  if (!caseInsensitive) {
+    return { test: matchExactStr };
+  }
+  return {
+    test: (input: string) =>
+      isPureAscii(input)
+        ? matchExactStr(input.toUpperCase())
+        : matchLikeSegments(input, segments, true),
+  };
+}
+
 function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatcher {
   const cacheKey = `${caseInsensitive ? "i" : "s"}:${pattern}`;
   const cached = likeMatcherCache.get(cacheKey);
   if (cached) return cached;
 
   const segments = compileLikeSegments(pattern, caseInsensitive);
-  const matcher: LikeMatcher = {
-    test: (input: string) => matchLikeSegments(input, segments, caseInsensitive),
-  };
+  const matcher: LikeMatcher =
+    buildLiteralOnlyLikeFastMatcher(segments, caseInsensitive) ?? {
+      test: (input: string) => matchLikeSegments(input, segments, caseInsensitive),
+    };
   if (
     likeMatcherCache.size >= 1024 ||
     likeMatcherCacheChars + pattern.length > LIKE_CACHE_MAX_CHARS
@@ -2411,7 +2565,7 @@ function compileLikeRegex(pattern: string, caseInsensitive: boolean): LikeMatche
   return matcher;
 }
 
-function codePointLength(s: string): number {
+export function codePointLength(s: string): number {
   let n = 0;
   for (const _ of s) n++;
   return n;
