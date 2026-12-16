@@ -1322,7 +1322,10 @@ export function isBpcharTypeName(typeName: string | undefined): boolean {
  */
 export type StringKind = "bpchar" | "varchar" | "unknown" | "other";
 
-const stringKindCache = new WeakMap<object, { layout: RowLayout; kind: StringKind }>();
+const stringKindCache = new WeakMap<
+  object,
+  { layout: RowLayout; slots: EvalContext["sublinkSlotMap"]; kind: StringKind }
+>();
 
 function columnRefResolution(ref: ColumnRef, layout: RowLayout): ColumnResolution | null {
   const fields = ref.fields ?? [];
@@ -1344,9 +1347,11 @@ function typeNameLast(tn: TypeName | undefined): string | undefined {
 export function stringKindOf(node: Node | undefined, ctx: EvalContext): StringKind {
   if (!node) return "other";
   const cached = stringKindCache.get(node);
-  if (cached && cached.layout === ctx.layout) return cached.kind;
+  // Aggregate, window and subquery results resolve through sublinkSlotMap, so it is part of
+  // the key as well as the layout.
+  if (cached && cached.layout === ctx.layout && cached.slots === ctx.sublinkSlotMap) return cached.kind;
   const kind = computeStringKind(node, ctx);
-  stringKindCache.set(node, { layout: ctx.layout, kind });
+  stringKindCache.set(node, { layout: ctx.layout, slots: ctx.sublinkSlotMap, kind });
   return kind;
 }
 
@@ -1559,6 +1564,12 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
       return readResolvedColumn(res, tuple, ctx, true);
     }
   }
+  if (node && "A_ArrayExpr" in node && node.A_ArrayExpr) {
+    // ARRAY[ch] is a bpchar[] and keeps the padding of its elements; in a text[] or varchar[]
+    // they are converted and lose it.
+    if (arrayStringKind(node, ctx) !== "bpchar") return evalSqlExpr(node, tuple, ctx);
+    return (node.A_ArrayExpr.elements ?? []).map((e) => evalPaddedText(e, tuple, ctx));
+  }
   if (!node || stringKindOf(node, ctx) !== "bpchar") return evalSqlExpr(node, tuple, ctx);
   if ("TypeCast" in node && node.TypeCast) {
     // A cast to char(n) is cut and padded to n; to bpchar it keeps the text as it is.
@@ -1620,6 +1631,7 @@ export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: 
     const res = columnRefResolution(node.ColumnRef, ctx.layout);
     if (res && (res.kind === "local" || res.kind === "outer")) return readResolvedColumn(res, tuple, ctx, true);
   }
+  if (node && "A_ArrayExpr" in node && node.A_ArrayExpr) return evalPaddedText(node, tuple, ctx);
   return evalSqlExpr(node, tuple, ctx);
 }
 
@@ -2006,6 +2018,15 @@ function arrayStringKind(node: Node | undefined, ctx: EvalContext): StringKind {
   }
   if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
     return SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0] === "bpchar" ? "bpchar" : "other";
+  }
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr) {
+    // ARRAY[...] takes the type of its first typed element (all string types convert to each
+    // other): ARRAY[ch, 'x'] is bpchar[], ARRAY[vc, ch] varchar[], ARRAY['a'] text[].
+    for (const e of node.A_ArrayExpr.elements ?? []) {
+      const k = "A_ArrayExpr" in e && e.A_ArrayExpr ? arrayStringKind(e, ctx) : stringKindOf(e, ctx);
+      if (k !== "unknown") return k;
+    }
+    return "other";
   }
   if ("FuncCall" in node && node.FuncCall) {
     const fc = node.FuncCall;
@@ -2608,6 +2629,31 @@ export const WINDOW_ONLY_FUNCTION_NAMES = new Set([
   "nth_value",
 ]);
 
+const VALUE_RETURNING_FNS = new Set([
+  "min",
+  "max",
+  "lag",
+  "lead",
+  "first_value",
+  "last_value",
+  "nth_value",
+]);
+
+/**
+ * Whether an aggregate or window call returns one of its argument's char(n) values, which
+ * keeps its padding (min, max, lag, first_value, ...). Its slot is typed bpchar so later reads
+ * compare it without the padding.
+ */
+export function returnsPaddedBpchar(fc: FuncCall, ctx: EvalContext): boolean {
+  const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
+  if (!VALUE_RETURNING_FNS.has(name)) return false;
+  const args = fc.args ?? [];
+  const k = stringKindOf(args[0], ctx);
+  if (k === "bpchar") return true;
+  // lag/lead(x, n, default) take the first typed of x and default.
+  return k === "unknown" && (name === "lag" || name === "lead") && stringKindOf(args[2], ctx) === "bpchar";
+}
+
 export function isAggregateFuncCall(fc: FuncCall): boolean {
   if (fc.over) return false;
   const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
@@ -2736,16 +2782,23 @@ export function evaluateAggregateCall(
     case "max": {
       const wantMin = fnName === "min";
       let best: unknown = null;
-      for (const { val } of values) {
+      let bestTuple: TupleValues | null = null;
+      for (const { val, tuple } of values) {
         if (val === null || val === undefined) continue;
         if (best === null) {
           best = val;
+          bestTuple = tuple;
         } else {
           const cmp = sqlCompareNonNull(val, best);
           if ((wantMin && cmp < 0) || (!wantMin && cmp > 0)) {
             best = val;
+            bestTuple = tuple;
           }
         }
+      }
+      // min/max of a char(n) value compare without the padding and return the value as it is.
+      if (bestTuple && firstArg && stringKindOf(firstArg, ctx) === "bpchar") {
+        return evalPaddedText(firstArg, bestTuple, ctx);
       }
       return best;
     }
@@ -2913,6 +2966,8 @@ export function evaluateWindowCallForPartition(
   }
 
   const args = fc.args ?? [];
+  // lag/lead/first_value/... of a char(n) value return it with its padding (#309).
+  const valueOf = returnsPaddedBpchar(fc, ctx) ? evalPaddedText : evalSqlExpr;
 
   // Ranking & Offset Window Functions
   switch (fnName) {
@@ -2961,11 +3016,11 @@ export function evaluateWindowCallForPartition(
             : 1;
         const targetIdx = isLead ? i + offset : i - offset;
         if (targetIdx >= 0 && targetIdx < n) {
-          out[i] = evalSqlExpr(args[0], orderedTuples[targetIdx]!, ctx);
+          out[i] = valueOf(args[0], orderedTuples[targetIdx]!, ctx);
         } else {
           out[i] =
             args.length >= 3
-              ? evalSqlExpr(args[2], orderedTuples[i]!, ctx)
+              ? valueOf(args[2], orderedTuples[i]!, ctx)
               : null;
         }
       }
@@ -3054,11 +3109,11 @@ export function evaluateWindowCallForPartition(
     }
 
     if (fnName === "first_value") {
-      out[i] = evalSqlExpr(args[0], orderedTuples[includedIndices[0]!]!, ctx);
+      out[i] = valueOf(args[0], orderedTuples[includedIndices[0]!]!, ctx);
       continue;
     }
     if (fnName === "last_value") {
-      out[i] = evalSqlExpr(
+      out[i] = valueOf(
         args[0],
         orderedTuples[includedIndices[includedIndices.length - 1]!]!,
         ctx
@@ -3072,7 +3127,7 @@ export function evaluateWindowCallForPartition(
       }
       out[i] =
         nth <= includedIndices.length
-          ? evalSqlExpr(args[0], orderedTuples[includedIndices[nth - 1]!]!, ctx)
+          ? valueOf(args[0], orderedTuples[includedIndices[nth - 1]!]!, ctx)
           : null;
       continue;
     }

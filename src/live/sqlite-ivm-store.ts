@@ -2482,7 +2482,12 @@ function applyRowDeltaToAlgebraicAccs(
         spec.kind === "max",
         Boolean(spec.temporalStrings)
       );
-      const valJson = encodeIvmValue(val);
+      // The sort key of a char(n) value has no padding; the value is kept as it is (#309).
+      const valJson = encodeIvmValue(
+        spec.argExpr && stringKindOf(spec.argExpr, ctx) === "bpchar"
+          ? evalOutputExpr(spec.argExpr, tuple, ctx)
+          : val
+      );
       const entryUnits = Math.max(
         1,
         Math.ceil((sortHex.length + valJson.length) / 256)

@@ -217,6 +217,35 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT count(*) AS id, 'x' AS v FROM (SELECT ch AS c FROM {t} UNION SELECT bp FROM {t}) s"),
     valueQuery("SELECT count(*) AS id, ch AS v FROM {t} GROUP BY ch HAVING ch = 'a  '", true),
     valueQuery("SELECT count(*) AS id, ch AS v FROM {t} GROUP BY ch HAVING ch LIKE 'a%'", true),
+    // SELECT DISTINCT compares char(n) outputs without their padding.
+    valueQuery(
+      "SELECT count(*) AS id, 'x' AS v FROM (SELECT DISTINCT c FROM (SELECT 'a'::char(2) AS c FROM {t} WHERE id = 10 UNION ALL SELECT 'a'::char(3) FROM {t} WHERE id = 10) s0) s1"
+    ),
+    // min/max and lag/first_value return the char(n) value with its padding.
+    valueQuery("SELECT min(id) AS id, max(ch) AS v FROM {t} WHERE id = 1", true),
+    valueQuery("SELECT min(id) AS id, min(ch) AS v FROM {t} WHERE id IN (1, 10)", true),
+    valueQuery("SELECT min(id) AS id, ch AS v FROM {t} WHERE id = 1 GROUP BY ch HAVING max(ch) = 'a  '", true),
+    valueQuery("SELECT id, first_value(ch) OVER (ORDER BY id) AS v FROM {t}", true),
+    valueQuery("SELECT id, lag(ch) OVER (ORDER BY id) AS v FROM {t}", true),
+    valueQuery("SELECT id, lead(ch, 1, 'zz') OVER (ORDER BY id) AS v FROM {t}", true),
+    query("SELECT id FROM (SELECT id, lag(ch) OVER (ORDER BY id) AS l FROM {t}) s WHERE l = 'a'"),
+    // ARRAY[ch] is a char(n)[] and keeps the padding of its elements.
+    {
+      label: "live query of ARRAY[ch]",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, ARRAY[ch] AS v FROM {t} WHERE ch IS NOT NULL") },
+      truth: "SELECT id::text AS id, array_to_string(ARRAY[ch], ',') AS v FROM {t} WHERE ch IS NOT NULL",
+      withValue: true,
+    },
+    {
+      label: "live query of ARRAY[vc, ch]",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, ARRAY[vc, ch] AS v FROM {t} WHERE ch IS NOT NULL") },
+      truth: "SELECT id::text AS id, array_to_string(ARRAY[vc, ch], ',') AS v FROM {t} WHERE ch IS NOT NULL",
+      withValue: true,
+    },
+    valueOf("to_json(ARRAY[ch]) ->> 0"),
+    rowsWhere("'a ' = ANY (ARRAY[ch])"),
     // Whole char(n)[] comparisons compare the elements as bpchar.
     shape("chs = ARRAY[ch, 'zz']"),
     rowsWhere("chs = ARRAY[ch, 'zz']"),

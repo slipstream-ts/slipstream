@@ -81,6 +81,7 @@ import {
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
+  returnsPaddedBpchar,
   isAggregateFuncCall,
   isWindowFuncCall,
   RowLayout,
@@ -1412,10 +1413,20 @@ function compileSelectFrom(
 
   // If plain `SELECT DISTINCT`, deduplicate projected output values BEFORE `LIMIT`/`OFFSET`!
   if (isPlainDistinct) {
+    // char(n) outputs are distinct without their padding: 'a'::char(2) and 'a'::char(3) are one.
+    const bpcharProjCols = expandedTargets.map((t) =>
+      t.fromStarSlotIndex !== undefined
+        ? isBpcharTypeName(current.layout.slots[t.fromStarSlotIndex]?.typeName)
+        : stringKindOf(t.expr, evalCtxForProjection) === "bpchar"
+    );
+    const anyBpcharProj = bpcharProjCols.some(Boolean);
     extendedStream = extendedStream.pipe(
       env.opDistinct(([corrKey, tuple]) => {
         const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
-        return `${corrKey}|${canonicalTupleKey(projectedSlice)}`;
+        const keySlice = anyBpcharProj
+          ? projectedSlice.map((v, i) => (bpcharProjCols[i] && typeof v === "string" ? trimBpcharText(v) : v))
+          : projectedSlice;
+        return `${corrKey}|${canonicalTupleKey(keySlice)}`;
       }),
       map(([_hash, tuple]) => {
         // Recover corrKey from outerSlotMap if correlated, else "0"
@@ -1520,7 +1531,7 @@ function compileSelectFrom(
       tableAlias: "",
       name: t.name,
       index: idx,
-      typeName: inferProjectedColumnType(t, current.layout),
+      typeName: inferProjectedColumnType(t, current.layout, combinedPrecomputedSlots),
     }));
     for (let s = 0; s < extraHiddenSortCount; s++) {
       outSlots.push({
@@ -1575,7 +1586,7 @@ function compileSelectFrom(
     tableAlias: "",
     name: t.name,
     index: idx,
-    ...projectedSlotType(correlatedJoin, t, current.layout),
+    ...projectedSlotType(correlatedJoin, t, current.layout, combinedPrecomputedSlots),
   }));
   if (keepCorrInOutput) {
     for (let c = 0; c < corrEntries.length; c++) {
@@ -1606,9 +1617,10 @@ function compileSelectFrom(
 function projectedSlotType(
   correlatedJoin: boolean,
   target: { name: string; expr: Node; fromStarSlotIndex?: number },
-  layout: RowLayout
+  layout: RowLayout,
+  sublinkSlotMap?: EvalContext["sublinkSlotMap"]
 ): { typeName?: string } {
-  const typeName = inferProjectedColumnType(target, layout);
+  const typeName = inferProjectedColumnType(target, layout, sublinkSlotMap);
   if (typeName === undefined) return {};
   if (correlatedJoin && !isBpcharTypeName(typeName)) return {};
   return { typeName };
@@ -1616,7 +1628,8 @@ function projectedSlotType(
 
 function inferProjectedColumnType(
   target: { name: string; expr: Node; fromStarSlotIndex?: number },
-  layout: RowLayout
+  layout: RowLayout,
+  sublinkSlotMap?: EvalContext["sublinkSlotMap"]
 ): string | undefined {
   if (target.fromStarSlotIndex !== undefined) {
     return layout.slots[target.fromStarSlotIndex]?.typeName;
@@ -1656,7 +1669,8 @@ function inferProjectedColumnType(
   }
   // A computed char(n) value (coalesce(ch, ch), CASE ... THEN ch) is a bpchar column, sent
   // padded and read without its padding.
-  if (stringKindOf(expr, { layout, params: [] }) === "bpchar") return "bpchar";
+  // min(ch), lag(ch) and scalar subqueries resolve through the projection's slot map.
+  if (stringKindOf(expr, { layout, params: [], sublinkSlotMap }) === "bpchar") return "bpchar";
   return undefined;
 }
 
@@ -4921,6 +4935,8 @@ function compileGroupByAndAggregates(
       index: slotIdx,
       hiddenFromStar: true,
       internal: true,
+      // min/max of a char(n) value hold it padded; reads compare it without (#309).
+      ...(returnsPaddedBpchar(aggCalls[a]!, preGroupCtx) ? { typeName: "bpchar" } : {}),
     });
   }
 
@@ -5267,6 +5283,7 @@ function compileWindowFunctions(
         index: newSlotIdx,
         hiddenFromStar: true,
         internal: true,
+        ...(returnsPaddedBpchar(fc, winCtx) ? { typeName: "bpchar" } : {}),
       },
     ];
     curRel = {
