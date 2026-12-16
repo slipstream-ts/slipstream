@@ -980,6 +980,10 @@ const ANSWERED: string[] = [
     "sqrt('4')", "ln('1') + i", "exp('0')", "abs('-3.0')", "round('2.5')", "round('3.5') / 2", "ceil('2.5') / 2",
     "floor('-2.5')", "sign('-2')", "power('2', '3')", "power('2', j)", "log('100')", "log10('1000')",
     "round('2.567', 2)", "trunc('2.567', 1)", "abs('-0.1') + a",
+    // ... and that type is the one a COALESCE, CASE or GREATEST around it converts to.
+    "coalesce(2147483647, abs('1')) + 1", "coalesce(0.10000000000000001, abs('1')) = 0.1", "coalesce(n, abs('-3')) / 2",
+    "CASE WHEN flag THEN 2147483647 ELSE abs('-1') END + 1", "greatest(i, abs('3')) / 2", "coalesce(a, abs('3')) / 2",
+    "coalesce(n, sign('-3')) / 2", "coalesce(n, ceil('1.5')) / 2", "coalesce(n, round('2.55', 1)) / 2",
     // `^` and power() exist for double precision and numeric only: beside an integer or a
     // float, an untyped operand is a double precision.
     "power('2.5', 2)", "power(2, '0.5')", "power('2.5', j)", "power(abs(j)::bigint, '0.5')", "power('2', sign(r)::real)", "power(sign(f), '3')",
@@ -1012,6 +1016,7 @@ const ANSWERED: string[] = [
   "SELECT id, lag(i, 1, '3') OVER (ORDER BY id) / 2 AS v, lag(r, 2, 2.5) OVER (ORDER BY id) AS w FROM t",
   "SELECT id, lag(2147483647, 1, 0.5) OVER (ORDER BY id) + i AS v, lag(i) OVER (ORDER BY id) / 2 AS w FROM t",
   "SELECT id, coalesce(lag(i, 1, 0.5) OVER (ORDER BY id), 0) / 2 AS v, lead(s, 1, 'none') OVER (ORDER BY id) AS w FROM t",
+  "SELECT q.id, q.v / 2 AS v, coalesce(q.n, q.v) / 2 AS w FROM (SELECT id, n, abs('3') AS v FROM t) q",
   // The same for arrays: the value and the default are arrays of one element type.
   "SELECT id, (lag(ARRAY[2147483647], 1, ARRAY[0.5]) OVER (ORDER BY id))[1] + 1 AS v, (lead(ARRAY[i], 1, ARRAY[0.5]) OVER (ORDER BY id))[1] / 2 AS w FROM t",
   "SELECT id, (lag(ARRAY[0.5], 1, ARRAY[i]) OVER (ORDER BY id))[1] / 2 AS v, (lead(ARRAY[[i], [j]], 1, ARRAY[[a]]) OVER (ORDER BY id))[2][1] / 4 AS w FROM t",

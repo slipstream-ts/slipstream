@@ -2109,6 +2109,8 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
       return first !== undefined && second !== undefined ? nullifStaticType(first, second) : undefined;
     }
     case "abs":
+      // abs of a quoted number is the double precision one, as for ceil and sign below.
+      return first === "unknown" ? "float8" : first;
     case "min":
     case "max":
     case "first_value":
