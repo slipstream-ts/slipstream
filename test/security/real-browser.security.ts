@@ -39,56 +39,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
-import { createRequire, stripTypeScriptTypes } from "node:module";
+import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { LiveQuery, Shape, ShapeStream } from "../../src/client/index.ts";
 import { probeLivePostgres } from "../live-pg.ts";
+import { findChromium, type Browser, type Context, type Page, type Requested } from "./chromium.ts";
 import { knownGap, openAdmin, qs, REPO_ROOT, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { makeCertificates, opensslAvailable } from "./tls-certs.ts";
 
 const pgAvailable = await probeLivePostgres();
-
-/** The few Playwright calls this file makes. */
-interface Page {
-  goto(url: string): Promise<unknown>;
-  reload(): Promise<unknown>;
-  evaluate<T, A>(fn: (arg: A) => T | Promise<T>, arg: A): Promise<T>;
-  waitForFunction(expression: string, arg?: unknown, options?: { timeout: number }): Promise<unknown>;
-  on(event: "pageerror", listener: (subject: { message?: string }) => void): void;
-  on(event: "request", listener: (subject: Requested) => void): void;
-  off(event: "request", listener: (subject: Requested) => void): void;
-}
-interface Requested {
-  url(): string;
-}
-interface DevTools {
-  send(method: string): Promise<unknown>;
-  on(event: string, listener: (event: { response: { url: string; protocol: string } }) => void): void;
-}
-interface Context {
-  newPage(): Promise<Page>;
-  newCDPSession(page: Page): Promise<DevTools>;
-  setOffline(offline: boolean): Promise<void>;
-  close(): Promise<void>;
-}
-interface Browser {
-  newContext(options?: { ignoreHTTPSErrors?: boolean }): Promise<Context>;
-  close(): Promise<void>;
-}
-interface Chromium {
-  launch(): Promise<Browser>;
-  executablePath(): string;
-}
-
-function findChromium(): Chromium | undefined {
-  try {
-    const { chromium } = createRequire(import.meta.url)("playwright") as { chromium: Chromium };
-    return fs.existsSync(chromium.executablePath()) ? chromium : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 const chromium = findChromium();
 const skip = !pgAvailable ? "no Postgres" : !chromium ? "needs Playwright with Chromium" : !opensslAvailable() ? "needs openssl" : false;
