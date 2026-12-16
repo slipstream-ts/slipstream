@@ -330,6 +330,15 @@ describe("prototype names against Postgres (issue 306)", { skip: !pgAvailable },
     const g = await query(`SELECT jsonb_build_object(k, 0) AS o FROM (SELECT '__proto__'::text AS k) s`).sync();
     assert.deepEqual(asDoc([...g.rows.values()][0]!.o), JSON.parse('{"__proto__": 0}'));
 
+    // Text of a JSON object holding an int8 (a bigint in the engine) is exact and does not throw.
+    const big = await query(
+      `SELECT concat(jsonb_build_object('id', b)) AS v, jsonb_build_object('id', b) || 'x' AS w ` +
+        `FROM (SELECT 9007199254740993::int8 AS b) s`
+    ).sync();
+    const bigRow = [...big.rows.values()][0]!;
+    assert.match(String(bigRow.v), /"id": ?9007199254740993\b/);
+    assert.match(String(bigRow.w), /"id": ?9007199254740993\b/);
+
     const agg = await query(`SELECT jsonb_agg(j ORDER BY n) AS a FROM ${S}.m WHERE id = 'c'`).sync();
     const docs = [...agg.rows.values()][0]!.a as Row[];
     assert.ok(hasOwn(docs[0]!, "__proto__"), JSON.stringify(docs));

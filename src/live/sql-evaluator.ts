@@ -1713,11 +1713,22 @@ function isPlainJsonObject(v: unknown): v is Record<string, unknown> {
  * Everything else converts as before.
  */
 function operandText(v: unknown): string {
-  if (isPlainJsonObject(v)) return JSON.stringify(v);
+  if (isPlainJsonObject(v)) return JSON.stringify(v, jsonTextMember);
   if (Array.isArray(v)) {
     return v.map((e) => (e === null || e === undefined ? "" : operandText(e))).join(",");
   }
   return String(v);
+}
+
+const rawJson = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
+
+/**
+ * `JSON.stringify` replacer for {@link operandText}: an int8 value (a bigint, e.g. from
+ * `jsonb_build_object('id', id)`) is written as an exact JSON number instead of throwing.
+ */
+function jsonTextMember(_key: string, v: unknown): unknown {
+  if (typeof v !== "bigint") return v;
+  return rawJson ? rawJson(v.toString()) : v.toString();
 }
 
 /** `Number(v)` that never runs a `toString` or `valueOf` member of a JSON document (issue 306). */
