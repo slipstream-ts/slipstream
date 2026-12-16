@@ -91,16 +91,31 @@ export interface ColumnSlot {
   readonly usingMerged?: boolean;
   /** Synthetic internal slot (correlation / sublink / precomputed agg) hidden from unqualified column resolution. */
   readonly internal?: boolean;
+  /**
+   * A row (or array of rows) held with the padding of its char(n) fields: where they are, so a
+   * read for a comparison drops it (#309). Outputs read the slot as held.
+   */
+  readonly padShape?: PadShape;
 }
 
+/**
+ * Where a value holds char(n) padding: "bpchar" for a char(n) value or the elements of a
+ * char(n)[], `row` for the fields of a row, `items` for the elements of an array of rows.
+ */
+export type PadShape =
+  | "bpchar"
+  | { readonly row: readonly (PadShape | undefined)[] }
+  | { readonly items: readonly (PadShape | undefined)[] };
+
 export type ColumnResolution =
-  | { kind: "local"; index: number; typeName?: string }
+  | { kind: "local"; index: number; typeName?: string; padShape?: PadShape }
   | {
       kind: "outer";
       outerDepth: number;
       index: number;
       key: string;
       typeName?: string;
+      padShape?: PadShape;
     }
   | { kind: "ambiguous"; description: string }
   | { kind: "missing"; description: string };
@@ -217,14 +232,16 @@ export class RowLayout {
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
+        const padShape = this.slots[idx]?.padShape;
         return depth === 0
-          ? { kind: "local", index: idx, typeName }
+          ? { kind: "local", index: idx, typeName, padShape }
           : {
               kind: "outer",
               outerDepth: depth,
               index: idx,
               key: `${depth}:${idx}`,
               typeName,
+              padShape,
             };
       }
       if (hits && hits.length > 1) {
@@ -240,28 +257,32 @@ export class RowLayout {
         (exactHits ? undefined : this.mergedUsingByColLower.get(colLower));
       if (mergedIdx !== undefined) {
         const typeName = this.slots[mergedIdx]?.typeName;
+        const padShape = this.slots[mergedIdx]?.padShape;
         return depth === 0
-          ? { kind: "local", index: mergedIdx, typeName }
+          ? { kind: "local", index: mergedIdx, typeName, padShape }
           : {
               kind: "outer",
               outerDepth: depth,
               index: mergedIdx,
               key: `${depth}:${mergedIdx}`,
               typeName,
+              padShape,
             };
       }
       const hits = exactHits ?? this.byUnqualified.get(colLower);
       if (hits && hits.length === 1) {
         const idx = hits[0]!;
         const typeName = this.slots[idx]?.typeName;
+        const padShape = this.slots[idx]?.padShape;
         return depth === 0
-          ? { kind: "local", index: idx, typeName }
+          ? { kind: "local", index: idx, typeName, padShape }
           : {
               kind: "outer",
               outerDepth: depth,
               index: idx,
               key: `${depth}:${idx}`,
               typeName,
+              padShape,
             };
       }
       if (hits && hits.length > 1) {
@@ -1701,6 +1722,23 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     if (l === null || l === undefined || r === null || r === undefined) return evalSqlExpr(node, tuple, ctx);
     return evalBinaryOperator("||", l, r);
   }
+  if (node && holdsPaddedRow(node, ctx)) {
+    if ("CoalesceExpr" in node && node.CoalesceExpr) {
+      for (const arg of node.CoalesceExpr.args ?? []) {
+        const v = evalSqlExpr(arg, tuple, ctx);
+        if (v !== null && v !== undefined) return evalOutputExpr(arg, tuple, ctx);
+      }
+      return null;
+    }
+    if ("CaseExpr" in node && node.CaseExpr) {
+      const branch = caseBranch(node.CaseExpr, tuple, ctx);
+      return branch ? evalOutputExpr(branch, tuple, ctx) : null;
+    }
+    if ("ColumnRef" in node && node.ColumnRef) {
+      const res = columnRefResolution(node.ColumnRef, ctx.layout);
+      if (res && (res.kind === "local" || res.kind === "outer")) return readResolvedColumn(res, tuple, ctx, true);
+    }
+  }
   const scalar = node !== undefined && stringKindOf(node, ctx) === "bpchar";
   if (!node || (!scalar && arrayStringKind(node, ctx) !== "bpchar")) return evalSqlExpr(node, tuple, ctx);
   if (scalar && "TypeCast" in node && node.TypeCast) {
@@ -1771,7 +1809,7 @@ function bpcharTypmod(tn: TypeName | undefined): number | undefined {
  * its padding (the engine reads it without, see above).
  */
 /** ARRAY[...] (or nested ARRAY[ARRAY[...]]) with a ROW(...) among its elements. */
-export function arrayHoldsRowExprs(node: Node): boolean {
+function arrayHoldsRowExprs(node: Node): boolean {
   if (!("A_ArrayExpr" in node) || !node.A_ArrayExpr) return false;
   return (node.A_ArrayExpr.elements ?? []).some(
     (e) => ("RowExpr" in e && Boolean(e.RowExpr)) || arrayHoldsRowExprs(e)
@@ -1786,6 +1824,8 @@ export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: 
   if (node && arrayStringKind(node, ctx) === "bpchar") return evalPaddedText(node, tuple, ctx);
   if (node && "RowExpr" in node && node.RowExpr) return evalPaddedText(node, tuple, ctx);
   if (node && arrayHoldsRowExprs(node)) return evalPaddedText(node, tuple, ctx);
+  // A derived table's row column, and CASE / COALESCE picking a row, keep its fields' padding.
+  if (node && holdsPaddedRow(node, ctx)) return evalPaddedText(node, tuple, ctx);
   // A row picked by a window value function, or returned by a scalar subquery, keeps the
   // padding of its char(n) fields.
   if (node && "FuncCall" in node && node.FuncCall && windowValueRowExpr(node.FuncCall)) {
@@ -1809,7 +1849,64 @@ function readResolvedColumn(
   if (typeof v === "string" && isBpcharTypeName(t)) return trimBpcharText(v);
   // The elements of a char(n)[] are held without their padding too.
   if (Array.isArray(v) && t?.toLowerCase() === "bpchar[]") return trimBpcharValue(v);
+  // A row (or array of rows) is held with its char(n) fields padded.
+  const shape = res.kind === "local" || res.kind === "outer" ? res.padShape : undefined;
+  if (typeof shape === "object") return applyPadShape(shape, v);
   return v;
+}
+
+/** `v` without the char(n) padding `shape` says it holds. */
+export function applyPadShape(shape: PadShape | undefined, v: unknown): unknown {
+  if (shape === undefined || v === null || v === undefined) return v;
+  if (shape === "bpchar") return trimBpcharValue(v);
+  if ("row" in shape) {
+    return v instanceof SqlRowTuple ? new SqlRowTuple(v.elements.map((e, i) => applyPadShape(shape.row[i], e))) : v;
+  }
+  return Array.isArray(v) ? v.map((e, i) => applyPadShape(shape.items[i], e)) : v;
+}
+
+/**
+ * Where the value of `node` holds char(n) padding when evaluated for output: char(n) values,
+ * ROW(...) and ARRAY[ROW(...)] with char(n) fields, the row columns of derived tables, and the
+ * CASE / COALESCE branches that return them.
+ */
+export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape | undefined {
+  if (!node) return undefined;
+  if ("RowExpr" in node && node.RowExpr) {
+    const row = (node.RowExpr.args ?? []).map((a) => padShapeOf(a, ctx));
+    return row.some(Boolean) ? { row } : undefined;
+  }
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr && arrayHoldsRowExprs(node)) {
+    const items = (node.A_ArrayExpr.elements ?? []).map((e) => padShapeOf(e, ctx));
+    return items.some(Boolean) ? { items } : undefined;
+  }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const res = columnRefResolution(node.ColumnRef, ctx.layout);
+    if (res && (res.kind === "local" || res.kind === "outer") && typeof res.padShape === "object") return res.padShape;
+  }
+  if ("CaseExpr" in node && node.CaseExpr) {
+    const branches = [node.CaseExpr.defresult, ...(node.CaseExpr.args ?? []).map((w) => ("CaseWhen" in w ? w.CaseWhen?.result : undefined))];
+    for (const b of branches) {
+      const shape = padShapeOf(b, ctx);
+      if (typeof shape === "object") return shape;
+    }
+  }
+  if ("CoalesceExpr" in node && node.CoalesceExpr) {
+    for (const a of node.CoalesceExpr.args ?? []) {
+      const shape = padShapeOf(a, ctx);
+      if (typeof shape === "object") return shape;
+    }
+  }
+  if (stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar") return "bpchar";
+  return undefined;
+}
+
+/** A row-valued CASE, COALESCE or column whose value holds char(n) padding in its fields. */
+function holdsPaddedRow(node: Node, ctx: EvalContext): boolean {
+  if (!(("CaseExpr" in node && node.CaseExpr) || ("CoalesceExpr" in node && node.CoalesceExpr) || ("ColumnRef" in node && node.ColumnRef))) {
+    return false;
+  }
+  return typeof padShapeOf(node, ctx) === "object";
 }
 
 function readResolvedColumnValue(
@@ -2945,7 +3042,7 @@ function windowValueRowExpr(fc: FuncCall): Node | undefined {
  * A row (or array of rows) built by `node`, with its char(n) fields without their padding: how
  * a held padded value is read for comparisons.
  */
-export function trimRowFields(node: Node | undefined, value: unknown, ctx: EvalContext): unknown {
+function trimRowFields(node: Node | undefined, value: unknown, ctx: EvalContext): unknown {
   if (!node) return value;
   if ("RowExpr" in node && node.RowExpr && value instanceof SqlRowTuple) {
     const fields = node.RowExpr.args ?? [];

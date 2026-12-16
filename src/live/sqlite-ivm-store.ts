@@ -2568,6 +2568,12 @@ function finalizeAlgebraicAccValue(
 }
 
 /**
+ * A group's metadata: correlation key, key values as sent, correlation values; with char(n)
+ * keys also each printed form with its row count and the one sent.
+ */
+type GroupMeta = [string, unknown[], unknown[], Array<[string, unknown[], number]>?, string?];
+
+/**
  * **True `O(1)` SQLite Algebraic Ring Group-By Operator** (explicit `GROUP BY` & ungrouped global aggregates).
  * Stores **1 single compact accumulator row per group** in `ivm_group_acc` instead of storing
  * and re-parsing all `N` input tuples of the group!
@@ -2600,6 +2606,7 @@ export function createSqliteAlgebraicGroupByOperator(options: {
   const paddedGroups = groupExprs.map(
     (ge) => stringKindOf(ge, preGroupCtx) === "bpchar" || arrayStringKind(ge, preGroupCtx) === "bpchar"
   );
+  const hasPaddedGroups = paddedGroups.some(Boolean);
   const aggCount = specs.length;
   const corrCount = corrIndicesInInput.length;
   const postWidth = groupCount + aggCount + corrCount;
@@ -2628,6 +2635,8 @@ export function createSqliteAlgebraicGroupByOperator(options: {
             corrVals: unknown[];
             hasMetaSample: boolean;
             rows: Array<[TupleValues, number]>;
+            /** char(n) keys as printed, with their row counts in this batch (#309). */
+            reps: Map<string, { gVals: unknown[]; n: number }>;
           }
         >();
 
@@ -2644,6 +2653,7 @@ export function createSqliteAlgebraicGroupByOperator(options: {
                   corrVals: corrTup.slice(0, corrCount),
                   hasMetaSample: diff > 0,
                   rows: [],
+                  reps: new Map(),
                 };
                 groupsTodo.set(corrKey, b);
               } else if (diff > 0 && !b.hasMetaSample) {
@@ -2678,6 +2688,7 @@ export function createSqliteAlgebraicGroupByOperator(options: {
                 corrVals: corrIndicesInInput.map((idx) => tup[idx]),
                 hasMetaSample: diff > 0,
                 rows: [[tup, diff]],
+                reps: new Map(),
               };
               groupsTodo.set(gKey, b);
             } else {
@@ -2687,6 +2698,12 @@ export function createSqliteAlgebraicGroupByOperator(options: {
                 b.hasMetaSample = true;
               }
               b.rows.push([tup, diff]);
+            }
+            if (hasPaddedGroups) {
+              const rk = canonicalValueKey(gVals);
+              const r = b.reps.get(rk);
+              if (r) r.n += diff;
+              else b.reps.set(rk, { gVals, n: diff });
             }
           }
         }
@@ -2752,11 +2769,34 @@ export function createSqliteAlgebraicGroupByOperator(options: {
             }
           }
 
-          const meta: [string, unknown[], unknown[]] = batch.hasMetaSample
+          let meta: GroupMeta = batch.hasMetaSample
             ? [batch.corrKey, batch.gVals, batch.corrVals]
             : prev
-              ? decodeIvmValue<[string, unknown[], unknown[]]>(prev.metaJson)
+              ? decodeIvmValue<GroupMeta>(prev.metaJson)
               : [batch.corrKey, batch.gVals, batch.corrVals];
+          if (hasPaddedGroups) {
+            // Equal char(n) keys printed differently share the group: it is sent as one of the
+            // rows still in it prints it, the one sent so far while it stays.
+            const prevMeta = prev ? decodeIvmValue<GroupMeta>(prev.metaJson) : undefined;
+            const reps = new Map<string, { gVals: unknown[]; n: number }>();
+            for (const [k, g, n] of prevMeta?.[3] ?? []) reps.set(k, { gVals: g, n });
+            for (const [k, d] of batch.reps) {
+              const r = reps.get(k);
+              if (r) r.n += d.n;
+              else reps.set(k, { gVals: d.gVals, n: d.n });
+            }
+            for (const [k, r] of reps) if (r.n <= 0) reps.delete(k);
+            const shownKey = prevMeta?.[4];
+            const shown =
+              (shownKey !== undefined && reps.has(shownKey) ? shownKey : undefined) ?? reps.keys().next().value;
+            meta = [
+              meta[0],
+              shown !== undefined ? reps.get(shown)!.gVals : meta[1],
+              meta[2],
+              [...reps].map(([k, r]): [string, unknown[], number] => [k, r.gVals, r.n]),
+              shown,
+            ];
+          }
 
           const prevOutJson = prev?.outJson ?? null;
 
@@ -2812,7 +2852,7 @@ export function createSqliteAlgebraicGroupByOperator(options: {
           store.putGroupAccumulator(handle, opId, gKey, {
             totalMult,
             domainMult,
-            metaJson: batch.hasMetaSample || !prev ? encodeIvmValue(meta) : prev.metaJson,
+            metaJson: hasPaddedGroups || batch.hasMetaSample || !prev ? encodeIvmValue(meta) : prev.metaJson,
             accJson: JSON.stringify(accs),
             outJson: nextOutJson,
           });

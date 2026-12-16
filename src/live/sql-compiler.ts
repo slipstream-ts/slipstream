@@ -76,9 +76,10 @@ import {
   type StringKind,
   evalSqlExpr,
   isBpcharTypeName,
-  arrayHoldsRowExprs,
+  applyPadShape,
+  padShapeOf,
+  type PadShape,
   recordSubLinkCorrelation,
-  trimRowFields,
   recordSubLinkOutputKinds,
   trimBpcharText,
   trimBpcharValue,
@@ -1439,7 +1440,9 @@ function compileSelectFrom(
     const bpcharProjCols = expandedTargets.map((t) => {
       if (t.fromStarSlotIndex !== undefined) {
         const st = current.layout.slots[t.fromStarSlotIndex]?.typeName;
-        return isBpcharTypeName(st) || isBpcharArrayTypeName(st) ? trimBpcharValue : undefined;
+        if (isBpcharTypeName(st) || isBpcharArrayTypeName(st)) return trimBpcharValue;
+        const shape = current.layout.slots[t.fromStarSlotIndex]?.padShape;
+        return shape ? (v: unknown) => applyPadShape(shape, v) : undefined;
       }
       return bpcharKeyNormalizer(t.expr, evalCtxForProjection);
     });
@@ -1650,11 +1653,17 @@ function projectedSlotType(
   target: { name: string; expr: Node; fromStarSlotIndex?: number },
   layout: RowLayout,
   sublinkSlotMap?: EvalContext["sublinkSlotMap"]
-): { typeName?: string } {
+): { typeName?: string; padShape?: PadShape } {
+  // A row (or array of rows) with char(n) fields is held padded and compared without (#309).
+  const shape =
+    target.fromStarSlotIndex !== undefined
+      ? layout.slots[target.fromStarSlotIndex]?.padShape
+      : padShapeOf(target.expr, { layout, params: [], sublinkSlotMap });
+  const padShape = typeof shape === "object" ? { padShape: shape } : {};
   const typeName = inferProjectedColumnType(target, layout, sublinkSlotMap);
-  if (typeName === undefined) return {};
-  if (correlatedJoin && !CORRELATED_KEPT_TYPES.has(typeName.toLowerCase())) return {};
-  return { typeName };
+  if (typeName === undefined) return padShape;
+  if (correlatedJoin && !CORRELATED_KEPT_TYPES.has(typeName.toLowerCase())) return padShape;
+  return { typeName, ...padShape };
 }
 
 function inferProjectedColumnType(
@@ -1784,6 +1793,10 @@ function compileRecursiveCte(
   const outColTypes = anchorRel.outputColumns.map((c) =>
     CORRELATED_KEPT_TYPES.has(c.typeName.toLowerCase()) ? c.typeName : undefined
   );
+  const unionKeyNormList = outColTypes.map((t, i): ((v: unknown) => unknown) | undefined =>
+    isBpcharTypeName(t) || isBpcharArrayTypeName(t) ? trimBpcharValue : anchorRel.rowKeyNormalizers?.[i]
+  );
+  const unionKeyNorms = unionKeyNormList.some(Boolean) ? unionKeyNormList : undefined;
 
   // Collect all physical base tables referenced in `recursiveStmt` (excluding `cteName`)
   const recTables = new Set<string>();
@@ -1850,12 +1863,15 @@ function compileRecursiveCte(
       const mark = interner.beginPass();
 
       for (const [corrKey, seedTuples] of anchorByCorr) {
+        // UNION drops repeats as Postgres compares them: char(n) values without their padding.
+        const unionKey = (t: TupleValues): string =>
+          unionKeyNorms ? canonicalTupleKey(t.map((v, i) => unionKeyNorms[i]?.(v) ?? v)) : canonicalTupleKey(t);
         const seenUnionKeys = new Set<string>();
         const accumulated: TupleValues[] = [];
         let workingTable: TupleValues[] = [];
 
         for (const st of seedTuples) {
-          const tk = canonicalTupleKey(st);
+          const tk = unionKey(st);
           if (!isUnionAll) {
             if (seenUnionKeys.has(tk)) continue;
             seenUnionKeys.add(tk);
@@ -1879,7 +1895,7 @@ function compileRecursiveCte(
           env.chargeWork(stepOut.length);
           const nextWorking: TupleValues[] = [];
           for (const row of stepOut) {
-            const tk = canonicalTupleKey(row);
+            const tk = unionKey(row);
             if (!isUnionAll) {
               if (seenUnionKeys.has(tk)) continue;
               seenUnionKeys.add(tk);
@@ -2964,6 +2980,7 @@ function compileLateralJoin(
       index: leftWidth + i,
       // The type, so a char(n) value from the lateral side is read without its padding (#309).
       ...(rs.typeName !== undefined ? { typeName: rs.typeName } : {}),
+      ...(rs.padShape !== undefined ? { padShape: rs.padShape } : {}),
     });
   }
   const mergedLayout = new RowLayout(mergedSlots, {
@@ -3206,6 +3223,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + i,
       typeName: s.typeName,
+      ...(s.padShape !== undefined ? { padShape: s.padShape } : {}),
       hiddenFromStar: s.hiddenFromStar || usingHiddenLeft.has(s.index),
       usingMerged: s.usingMerged || usingHiddenLeft.has(s.index),
     });
@@ -3218,6 +3236,7 @@ function combineStreamsWithJoin(
       name: s.name,
       index: usingCount + leftVisibleCount + i,
       typeName: s.typeName,
+      ...(s.padShape !== undefined ? { padShape: s.padShape } : {}),
       hiddenFromStar: s.hiddenFromStar || usingHiddenRight.has(s.index),
       usingMerged: s.usingMerged || usingHiddenRight.has(s.index),
     });
@@ -5728,19 +5747,9 @@ function projectedPaddedTypeName(
  * elements of char(n)[] without it, rows field by field. Undefined when nothing is padded.
  */
 function bpcharKeyNormalizer(expr: Node, ctx: EvalContext): ((v: unknown) => unknown) | undefined {
-  if (stringKindOf(expr, ctx) === "bpchar" || arrayStringKind(expr, ctx) === "bpchar") return trimBpcharValue;
-  if ("RowExpr" in expr && expr.RowExpr) {
-    const fields = (expr.RowExpr.args ?? []).map((a) => bpcharKeyNormalizer(a, ctx));
-    if (!fields.some(Boolean)) return undefined;
-    return (v) =>
-      v instanceof SqlRowTuple ? new SqlRowTuple(v.elements.map((e, i) => fields[i]?.(e) ?? e)) : v;
-  }
-  // ARRAY[ROW(...), ...]: each row's char(n) fields, nested rows and arrays of rows too.
-  if ("A_ArrayExpr" in expr && expr.A_ArrayExpr && arrayHoldsRowExprs(expr)) {
-    const elems = expr.A_ArrayExpr.elements ?? [];
-    if (!elems.some((e) => bpcharKeyNormalizer(e, ctx))) return undefined;
-    return (v) => trimRowFields(expr, v, ctx);
-  }
+  const shape = padShapeOf(expr, ctx);
+  if (shape === "bpchar") return trimBpcharValue;
+  if (shape) return (v) => applyPadShape(shape, v);
   return undefined;
 }
 
@@ -5749,12 +5758,11 @@ function rowKeyNormalizersOf(
   targets: ReadonlyArray<{ expr: Node; fromStarSlotIndex?: number }>,
   ctx: EvalContext
 ): { rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined> } {
-  const norms = targets.map((t) =>
-    t.fromStarSlotIndex === undefined &&
-    (("RowExpr" in t.expr && t.expr.RowExpr) || arrayHoldsRowExprs(t.expr))
-      ? bpcharKeyNormalizer(t.expr, ctx)
-      : undefined
-  );
+  const norms = targets.map((t) => {
+    const shape =
+      t.fromStarSlotIndex !== undefined ? ctx.layout.slots[t.fromStarSlotIndex]?.padShape : padShapeOf(t.expr, ctx);
+    return typeof shape === "object" ? (v: unknown) => applyPadShape(shape, v) : undefined;
+  });
   return norms.some(Boolean) ? { rowKeyNormalizers: norms } : {};
 }
 

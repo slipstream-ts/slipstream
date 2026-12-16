@@ -160,7 +160,8 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     withValue: boolean;
   }
 
-  const q = (sql: string): string => sql.replaceAll("{t}", `"${S}".t`).replaceAll("{u}", `"${S}".u`);
+  const q = (sql: string): string =>
+    sql.replaceAll("{t}", `"${S}".t`).replaceAll("{u}", `"${S}".u`).replaceAll("{g}", `"${S}".g`);
   const shape = (where: string, params?: Record<string, string>): Check => ({
     label: `shape where ${where}`,
     path: "/v1/shape",
@@ -592,6 +593,21 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // DISTINCT compares the char(n) fields of a row without their padding.
     query("SELECT DISTINCT 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2)"),
     query("SELECT DISTINCT 1 AS id, ROW(ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)) AS v FROM {t} WHERE id IN (1, 2)"),
+    // A group of equal bpchar keys is sent as one of its rows still there prints it.
+    valueQuery("SELECT count(*) AS id, b AS v FROM {g} GROUP BY b", true),
+    // A row column of a derived table compares its char(n) fields without their padding.
+    valueQuery("SELECT id, (rv = ROW(ch))::text AS v FROM (SELECT id, ch, ROW(ch) AS rv FROM {t}) s WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, (rv = ROW('a'::char(2)))::text AS v FROM (SELECT id, ch, ROW(ch) AS rv FROM {t}) s WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, (ra = ARRAY[ROW(ch)])::text AS v FROM (SELECT id, ch, ARRAY[ROW(ch)] AS ra FROM {t}) s WHERE ch IS NOT NULL"),
+    // CASE and COALESCE of rows keep the fields' padding in what they send.
+    valueQuery(`SELECT id, (to_json(CASE WHEN true THEN ROW(ch) END)::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (to_json(COALESCE(ROW(ch), ROW(ch)))::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (to_json(rv)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, ROW(ch) AS rv FROM {t}) s`),
+    valueQuery(`SELECT id, (to_json(ra)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, ARRAY[ROW(ch)] AS ra FROM {t}) s`),
+    valueQuery("SELECT s.id, (s.rv = ROW(t.ch))::text AS v FROM (SELECT id, ROW(ch) AS rv FROM {t}) s JOIN {t} t ON t.id = s.id WHERE t.ch IS NOT NULL"),
+    valueQuery("SELECT id, (CASE WHEN true THEN ROW(ch) END = ROW('a'::char(2)))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    // A recursive UNION drops a repeated char(n) value whatever its padding.
+    query("WITH RECURSIVE r(c) AS (SELECT 'a  '::bpchar FROM {t} WHERE id = 1 UNION SELECT c::text::bpchar FROM r) SELECT 1 AS id, c AS v FROM r"),
     // So are the char(n) fields of the rows of an array.
     query("SELECT DISTINCT 1 AS id, ARRAY[ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)] AS v FROM {t} WHERE id IN (1, 2)"),
     query("SELECT count(*)::int AS id, 'x' AS v FROM (SELECT DISTINCT ARRAY[ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)] FROM {t} WHERE id IN (1, 2)) s"),
@@ -911,6 +927,8 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
       ALTER TABLE "${S}".t ADD COLUMN chs char(3)[], ADD COLUMN vcs varchar(3)[];
       UPDATE "${S}".t SET chs = ARRAY[ch, 'zz']::char(3)[], vcs = ARRAY[vc, 'zz']::varchar(3)[];
       INSERT INTO "${S}".u VALUES ('a'), ('abc');
+      CREATE TABLE "${S}".g (id int PRIMARY KEY, b bpchar);
+      INSERT INTO "${S}".g VALUES (1, 'a '), (2, 'a  ');
     `);
     server = await startElectricServer({
       port: 0,
@@ -948,6 +966,7 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
       UPDATE "${S}".t SET t = 'abc' WHERE id = 6;
       INSERT INTO "${S}".u VALUES ('zz'), ('a b');
       DELETE FROM "${S}".u WHERE k = 'abc';
+      DELETE FROM "${S}".g WHERE id = 1;
     `);
     for (const [i, c] of CHECKS.entries()) {
       const want = await truthOf(c);
