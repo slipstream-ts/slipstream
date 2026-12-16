@@ -1,5 +1,5 @@
 /**
- * Shared Zero-Dependency Browser-Safe Client Transport Core (`electric-ts/client`).
+ * Shared Zero-Dependency Browser-Safe Client Transport Core (`slipstream-ts`).
  *
  * Unifies HTTP chunk fetching, live long-polling, Server-Sent Events (SSE),
  * atomic `up-to-date` SSE batching, monotonic offset progression, byte-level
@@ -18,7 +18,7 @@ import {
   SHAPE_HANDLE_HEADER,
   SHAPE_SCHEMA_HEADER,
 } from "../http/headers.ts";
-import { compareOffsets, parseConcreteOffset } from "../offset.ts";
+import { compareNumericOffsets, parseConcreteOffset } from "../offset.ts";
 import { MessageParser, type ScalarParserFn } from "../pg/oids.ts";
 import {
   isChangeMessage,
@@ -325,23 +325,12 @@ export function advanceOffsetMonotonic(
   currentOffset: string,
   candidateOffset: string | null | undefined
 ): string {
-  if (
-    !candidateOffset ||
-    candidateOffset === "-1" ||
-    candidateOffset === "now"
-  ) {
-    return currentOffset;
-  }
-  if (parseConcreteOffset(candidateOffset) === null) {
-    return currentOffset;
-  }
-  if (currentOffset === "-1" || currentOffset === "now") {
-    return candidateOffset;
-  }
-  if (parseConcreteOffset(currentOffset) === null) {
-    return candidateOffset;
-  }
-  return compareOffsets(candidateOffset, currentOffset) > 0
+  if (!candidateOffset || candidateOffset === currentOffset) return currentOffset;
+  const next = parseConcreteOffset(candidateOffset);
+  if (!next) return currentOffset;
+  const current = parseConcreteOffset(currentOffset);
+  if (!current) return candidateOffset;
+  return compareNumericOffsets(next.txOffset, next.opOffset, current.txOffset, current.opOffset) > 0
     ? candidateOffset
     : currentOffset;
 }
@@ -748,7 +737,7 @@ export async function consumeSseStreamAtomic(
     committedOffset,
     options.responseHeaderOffset
   );
-  const pendingMessages: ShapeLogMessage[] = [];
+  let pendingMessages: ShapeLogMessage[] = [];
 
   const appendDecodedChunk = (chunk: string) => {
     let text = chunk;
@@ -758,10 +747,8 @@ export async function consumeSseStreamAtomic(
         text = text.slice(1);
       }
     }
-    if (text.endsWith("\r")) {
-      trailingCr = true;
-      text = text.slice(0, -1) + "\n";
-    }
+    // Normalize once so two trailing CRs remain two line breaks.
+    trailingCr = text.endsWith("\r");
     buffer += text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   };
 
@@ -810,21 +797,21 @@ export async function consumeSseStreamAtomic(
         buffer = buffer.slice(boundary + 2);
         boundary = buffer.indexOf("\n\n");
 
-        const dataLines: string[] = [];
-        const lines = eventBlock.split("\n");
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i]!;
-          if (line.length === 0 || line.startsWith(":")) continue;
-          if (line.startsWith("data:")) {
-            const after = line.slice(5);
-            dataLines.push(after.startsWith(" ") ? after.slice(1) : after);
+        let data: string | undefined;
+        if (eventBlock.startsWith("data:") && !eventBlock.includes("\n")) {
+          data = eventBlock.slice(5);
+        } else {
+          for (const line of eventBlock.split("\n")) {
+            if (!line.startsWith("data:")) continue;
+            const value = line.slice(line.startsWith("data: ") ? 6 : 5);
+            data = data === undefined ? value : data + "\n" + value;
           }
         }
-        if (dataLines.length === 0) continue;
+        if (data === undefined) continue;
 
         let parsed: ShapeLogMessage | ShapeLogMessage[];
         try {
-          parsed = JSON.parse(dataLines.join("\n")) as
+          parsed = JSON.parse(data) as
             | ShapeLogMessage
             | ShapeLogMessage[];
         } catch (parseErr) {
@@ -873,7 +860,8 @@ export async function consumeSseStreamAtomic(
           pendingMessages.push(msg);
 
           if (isControlMessage(msg) && msg.headers.control === "up-to-date") {
-            const batch = pendingMessages.splice(0);
+            const batch = pendingMessages;
+            pendingMessages = [];
             committedOffset = stagedOffset;
             const shouldStop = await options.onUpToDateBatch(
               batch,
@@ -892,6 +880,11 @@ export async function consumeSseStreamAtomic(
       outcome: "closed",
       hadUnflushedMessages: pendingMessages.length > 0,
     };
+  } catch (err) {
+    // A parse or delivery failure can leave a live response open during retry.
+    // Don't let a pending cancel operation delay reporting the original error.
+    void reader.cancel().catch(() => {});
+    throw err;
   } finally {
     try {
       reader.releaseLock();
@@ -1090,6 +1083,7 @@ export class ElectricSyncEngine {
   private resumeGateResolve: (() => void) | null = null;
   private loopRunning = false;
   private readonly disposeVisibility: () => void;
+  private readonly onExternalAbort = () => this.close();
 
   constructor(cfg: ElectricSyncEngineConfig) {
     this.cfg = cfg;
@@ -1103,11 +1097,10 @@ export class ElectricSyncEngine {
       if (cfg.signal.aborted) {
         this.closed = true;
         this.lifecycleAbort.abort(cfg.signal.reason);
-      } else {
-        cfg.signal.addEventListener("abort", () => this.close(), {
-          once: true,
-        });
+        this.disposeVisibility = () => {};
+        return;
       }
+      cfg.signal.addEventListener("abort", this.onExternalAbort, { once: true });
     }
 
     this.disposeVisibility = attachVisibilityPauseController({
@@ -1186,6 +1179,7 @@ export class ElectricSyncEngine {
     this.closed = true;
     this.paused = false;
     this.visibilityPaused = false;
+    this.cfg.signal?.removeEventListener("abort", this.onExternalAbort);
     this.disposeVisibility();
     this.activeWatchdog?.abort();
     this.lifecycleAbort.abort();
@@ -1269,7 +1263,7 @@ export class ElectricSyncEngine {
       if (isLive && !shouldSubscribe) return;
 
       const useSse =
-        isLive && Boolean(this.cfg.liveSse) && !forceLongPollUntilUpToDate;
+        isLive && (this.cfg.liveSse ?? true) && !forceLongPollUntilUpToDate;
       const cacheKey = this.cfg.computeCacheKey();
 
       const watchdog = createLiveRequestWatchdog(
@@ -1308,6 +1302,7 @@ export class ElectricSyncEngine {
         });
         if (watchdog.isAborted()) continue;
 
+        const startedAt = useSse ? Date.now() : 0;
         const res = await raceWithWatchdog(fetchFn(reqUrl, init), watchdog);
         if (watchdog.isAborted()) {
           await res.body?.cancel().catch(() => {});
@@ -1334,6 +1329,7 @@ export class ElectricSyncEngine {
         }
 
         if (res.status === 204) {
+          if (useSse) forceLongPollUntilUpToDate = true;
           this.setError(null);
           backoffMs = 100;
           continue;
@@ -1363,7 +1359,13 @@ export class ElectricSyncEngine {
           continue;
         }
 
-        if (useSse && res.body) {
+        // A server that ignores live_sse may return a normal JSON batch.
+        const contentType = res.headers.get("content-type");
+        if (
+          useSse &&
+          res.body &&
+          (!contentType || /^text\/event-stream\b/i.test(contentType))
+        ) {
           const proposedSchema = respSchemaRaw
             ? (JSON.parse(respSchemaRaw) as ShapeSchema)
             : this.currentSchema;
@@ -1373,6 +1375,7 @@ export class ElectricSyncEngine {
           if (respCursor) this.currentCursor = respCursor;
           if (proposedSchema) this.currentSchema = proposedSchema;
 
+          let receivedBatch = false;
           const sseRes = await consumeSseStreamAtomic({
             body: res.body,
             watchdog,
@@ -1388,6 +1391,7 @@ export class ElectricSyncEngine {
               forceLongPollUntilUpToDate = false;
             },
             onUpToDateBatch: async (rawBatch, committedOffset) => {
+              receivedBatch = true;
               const deserialized = this.deserializeMessages(
                 rawBatch,
                 this.currentSchema
@@ -1407,7 +1411,12 @@ export class ElectricSyncEngine {
             },
           });
 
-          if (sseRes.hadUnflushedMessages) {
+          // Avoid tight reconnect loops if a proxy immediately closes idle streams.
+          const closedEarly =
+            sseRes.outcome === "closed" &&
+            !receivedBatch &&
+            Date.now() - startedAt < 1_000;
+          if (sseRes.hadUnflushedMessages || closedEarly) {
             forceLongPollUntilUpToDate = true;
           }
           continue;

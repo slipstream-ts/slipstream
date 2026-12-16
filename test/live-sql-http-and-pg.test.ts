@@ -93,6 +93,90 @@ function createInMemoryTables() {
 }
 
 describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () => {
+  it("changes_only skips the SQL snapshot without skipping later commits", async () => {
+    const { usersRel, snapshotProvider } = createInMemoryTables();
+    const server = await startElectricServer({ port: 0, snapshotProvider });
+    try {
+      const sql = "SELECT id, name FROM users";
+      const url = new URL(server.url + "/v1/query");
+      url.search = new URLSearchParams({ sql, offset: "-1", log: "changes_only" }).toString();
+      const initial = await fetch(url);
+      const messages = await initial.json();
+      assert.equal(messages.length, 1);
+      assert.equal(messages[0].headers.control, "snapshot-end");
+      assert.ok(Array.isArray(messages[0].headers.xip_list));
+      assert.equal(initial.headers.has(CHUNK_UP_TO_DATE_HEADER), false);
+      const offset = initial.headers.get(CHUNK_LAST_OFFSET_HEADER)!;
+      const handle = initial.headers.get(SHAPE_HANDLE_HEADER)!;
+      const etag = initial.headers.get("etag")!;
+      assert.equal(offset, "0_inf");
+      assert.equal((await fetch(url, { headers: { "If-None-Match": etag } })).status, 304);
+      server.liveQueryManager.applyTransaction({
+        xid: 30, lsn: 75n, commitTimestampUs: 3000n,
+        changes: [{ kind: "insert", relation: usersRel, newRow: { id: 4, org_id: 100, name: "Dan" } }],
+      });
+      const post = await fetch(server.url + "/v1/query", {
+        method: "POST", body: JSON.stringify({ sql, offset: "-1", log: "changes_only" }),
+      });
+      assert.equal(post.headers.get(CHUNK_LAST_OFFSET_HEADER), offset);
+      assert.deepEqual(await post.json(), messages);
+      url.searchParams.set("log", "full");
+      const full = await fetch(url, { headers: { "If-None-Match": etag } });
+      assert.equal(full.status, 200);
+      assert.equal((await full.json()).filter((m: { value?: unknown }) => m.value).length, 3);
+      url.searchParams.set("log", "invalid");
+      assert.equal((await fetch(url)).status, 400);
+      url.searchParams.set("log", "changes_only");
+      url.searchParams.set("handle", handle);
+      url.searchParams.set("offset", offset);
+      const next = await (await fetch(url)).json();
+      assert.equal(next[0].value.name, "Dan");
+      assert.equal(next.at(-1).headers.control, "up-to-date");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("preserves POST bodies for both auth hooks and response headers on native and Web requests", async () => {
+    const { snapshotProvider } = createInMemoryTables();
+    const bodies: string[] = [];
+    const sql = "SELECT id, name FROM users ORDER BY id ASC";
+    const origin = "https://example.test";
+    const server = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      snapshotProvider,
+      corsOrigin: origin,
+      auth: {
+        onRequest: async (request) => {
+          bodies.push(await request.text());
+        },
+      },
+      authorizeQuery: async ({ request }) => {
+        bodies.push(await request.text());
+        return { sql, headers: { "X-Query": "users", Vary: "Origin" } };
+      },
+    });
+    try {
+      const url = server.url + "/v1/query?offset=-1";
+      const body = JSON.stringify({ sql });
+      const init = { method: "POST", headers: { origin, "content-type": "application/json" }, body };
+      const native = await fetch(url, init);
+      const web = await server.handler(new Request(url, init));
+      for (const response of [native, web]) {
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("x-query"), "users");
+        assert.equal(response.headers.get("access-control-allow-origin"), origin);
+        assert.match(response.headers.get("vary") ?? "", /Origin/i);
+        assert.match(response.headers.get("vary") ?? "", /Authorization/i);
+      }
+      assert.deepEqual(await native.json(), await web.json());
+      assert.deepEqual(bodies, [body, body, body, body]);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("enforces Electric HTTP offset=-1 / up-to-date invariants, rejects volatile/DDL SQL, and streams live long-poll & SSE updates", async () => {
     const { tasksRel, state, snapshotProvider } = createInMemoryTables();
     const server = await startElectricServer({
@@ -810,7 +894,7 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       let rowsScannedBySse = 0;
       inst.readChunkRaw = (afterOffset: string, limit: number) => {
         const res = origReadChunkRaw(afterOffset, limit);
-        rowsScannedBySse += res.rawJsonItems.length;
+        rowsScannedBySse += res?.rawJsonItems.length ?? 0;
         return res;
       };
 
@@ -1162,6 +1246,10 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       snapshotProvider,
       maxPersistedQueriesPerPrincipal: 2,
       maxPersistedQueries: 4,
+      // This test covers LRU order and tenant isolation, so a query is idle as soon as no request
+      // is parked on it. The grace window that keeps followed queries is covered in
+      // test/live-query-limits.test.ts.
+      queryInUseGraceMs: 0,
       livePollTimeoutMs: 2_000,
       auth: defineAuth({
         shape: () => false,
@@ -1271,18 +1359,20 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       await quotaServer.stop();
     }
 
-    // 4. Unauthenticated / open endpoints pin callers to `"anon"` so rotating unverified
-    // `Authorization` headers cannot mint fake principal buckets beyond `maxPersistedQueriesPerPrincipal`!
+    // 4. A server without auth pins every caller to `"anon"`, so rotating unverified
+    // `Authorization` headers cannot mint principal buckets. That one identity is the whole
+    // deployment, so only the total limit applies to it, not the per-identity one (#90).
     const openQuotaServer = await startElectricServer({
       port: 0,
       hostname: "127.0.0.1",
       snapshotProvider,
       maxPersistedQueriesPerPrincipal: 2,
-      maxPersistedQueries: 10,
+      maxPersistedQueries: 4,
+      queryInUseGraceMs: 0,
       livePollTimeoutMs: 5_000,
     });
     try {
-      for (let i = 1; i <= 5; i++) {
+      for (let i = 1; i <= 6; i++) {
         const r = await fetch(
           `${openQuotaServer.url}/v1/query?sql=${encodeURIComponent(`SELECT id, ${i} AS seq FROM users`)}&format=rows`,
           { headers: { Authorization: `Bearer forged-${i}` } }
@@ -1291,8 +1381,8 @@ describe("Live SQL HTTP Protocol, Built-In Auth, SSE, & SQLite Persistence", () 
       }
       assert.equal(
         openQuotaServer.liveQueryManager.listAllHandles().length,
-        2,
-        "Unauthenticated requests rotating forged Authorization headers must stay capped at maxPersistedQueriesPerPrincipal"
+        4,
+        "Callers of a server without auth are limited by maxPersistedQueries only, whatever Authorization header they send"
       );
     } finally {
       await openQuotaServer.stop();

@@ -125,6 +125,33 @@ export function isPgParserLoaded(): boolean {
 export function normalizeSqlForQueryKey(sql: string): string {
   const trimmed = sql.trim();
   if (!wasmLoaded || !trimmed) return trimmed;
+  // Every request to a live query (each long-poll, each reconnect) computes its key,
+  // and lexing through WebAssembly costs about a millisecond. The result depends only
+  // on the text, so remember it for the queries clients keep asking for.
+  const cached = normalizedSqlCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  const normalized = scanNormalizedSql(trimmed);
+  if (trimmed.length <= NORMALIZED_SQL_CACHE_MAX_SQL_LENGTH) {
+    if (normalizedSqlCache.size >= NORMALIZED_SQL_CACHE_MAX_ENTRIES) {
+      // Oldest first: a Map iterates in insertion order.
+      const oldest = normalizedSqlCache.keys().next().value;
+      if (oldest !== undefined) normalizedSqlCache.delete(oldest);
+    }
+    normalizedSqlCache.set(trimmed, normalized);
+  }
+  return normalized;
+}
+
+/**
+ * Bounds for `normalizeSqlForQueryKey`'s cache. Clients choose the text, so the cache
+ * must stay small however many distinct queries arrive: 256 texts of up to 4 KiB, with
+ * their token lists, is a few MB at most. Longer texts are lexed every time.
+ */
+const NORMALIZED_SQL_CACHE_MAX_ENTRIES = 256;
+const NORMALIZED_SQL_CACHE_MAX_SQL_LENGTH = 4 * 1024;
+const normalizedSqlCache = new Map<string, string>();
+
+function scanNormalizedSql(trimmed: string): string {
   try {
     const scanned = scanSync(trimmed);
     const tokens = scanned.tokens;
@@ -222,6 +249,8 @@ export function parseLiveSelectSync(
     throw new LiveSqlSyntaxError(msg, pos);
   }
 
+  assertLiveSqlNestingWithinLimit(parsed);
+
   const stmts = parsed.stmts ?? [];
   if (stmts.length === 0) {
     throw new LiveSqlSyntaxError("SQL query contained no statements");
@@ -257,6 +286,131 @@ export function parseLiveSelectSync(
     baseTables: [...tableMap.values()],
     physicalRangeVars,
   };
+}
+
+/**
+ * Maximum nesting depth of a live SQL statement, counted in levels of the parse tree as
+ * `libpg-query` returns it, with every reference to a CTE counted as containing the CTE's
+ * query (the compiler compiles the CTE where it is referenced).
+ *
+ * The validator, compiler, evaluator and policy checks all recurse once or more per level,
+ * and overflow the stack somewhere above 1,500 levels (a chain of about 1,500 `UNION ALL`
+ * branches, an 800-term `+` expression, or about 800 CTEs that each read the previous one).
+ * 512 keeps a wide margin below that, matches the WHERE parser's height limit, and is far
+ * deeper than hand-written or generated SQL goes: about 500 `UNION ALL` branches, 250 terms
+ * of one operator, 100 nested subqueries or 100 chained CTEs.
+ */
+export const MAX_LIVE_SQL_NESTING_DEPTH = 512;
+
+/**
+ * Throws a `LiveSqlValidationError` when the statement nests deeper than
+ * `MAX_LIVE_SQL_NESTING_DEPTH`. Iterative, so it cannot overflow the stack itself, and
+ * linear in the size of the tree: each reference links to the one CTE it resolves to,
+ * and each subtree's height is computed once.
+ */
+function assertLiveSqlNestingWithinLimit(root: ParseResult): void {
+  const limit = MAX_LIVE_SQL_NESTING_DEPTH;
+  const tooDeep = (): LiveSqlValidationError =>
+    new LiveSqlValidationError(
+      `Live SQL query nesting exceeds the maximum depth of ${limit}`
+    );
+
+  // Resolve each unqualified table reference to the CTE it names, by lexical scope: a
+  // WITH clause's CTEs are visible in the statement that owns it (its CTE bodies
+  // included), and an inner WITH shadows an outer one. Iterative, with a stack of
+  // definitions per name, so each node is visited once and each lookup is O(1).
+  const cteFor = new Map<object, object>();
+  const visible = new Map<string, object[]>();
+  type Step = { value: unknown } | { leave: string[] };
+  const steps: Step[] = [{ value: root }];
+  while (steps.length > 0) {
+    const step = steps.pop()!;
+    if ("leave" in step) {
+      for (const name of step.leave) visible.get(name)!.pop();
+      continue;
+    }
+    const value = step.value;
+    if (!value || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      for (const item of value) steps.push({ value: item });
+      continue;
+    }
+    const rec = value as Record<string, unknown>;
+    const ctes = (rec.withClause as { ctes?: unknown } | undefined)?.ctes;
+    if (Array.isArray(ctes)) {
+      const names: string[] = [];
+      for (const item of ctes) {
+        const cte = (item as { CommonTableExpr?: Record<string, unknown> } | null)
+          ?.CommonTableExpr;
+        if (
+          cte &&
+          typeof cte.ctename === "string" &&
+          cte.ctequery &&
+          typeof cte.ctequery === "object"
+        ) {
+          const defs = visible.get(cte.ctename);
+          if (defs) defs.push(cte.ctequery);
+          else visible.set(cte.ctename, [cte.ctequery]);
+          names.push(cte.ctename);
+        }
+      }
+      // Runs after everything below this node, since the stack is last in, first out.
+      steps.push({ leave: names });
+    }
+    if (typeof rec.relname === "string" && rec.schemaname === undefined) {
+      const defs = visible.get(rec.relname);
+      if (defs && defs.length > 0) cteFor.set(rec, defs[defs.length - 1]!);
+    }
+    for (const key in rec) steps.push({ value: rec[key] });
+  }
+
+  const childrenOf = (node: object): object[] => {
+    const out: object[] = [];
+    const values = Array.isArray(node) ? node : Object.values(node);
+    for (const v of values) if (v && typeof v === "object") out.push(v);
+    const cte = cteFor.get(node);
+    if (cte) out.push(cte);
+    return out;
+  };
+
+  // Post-order walk with an explicit stack. `height` holds finished subtrees; a CTE query
+  // met again through another reference reuses it. A node already on the path (a
+  // recursive CTE reading itself) adds nothing.
+  const height = new Map<object, number>();
+  const onPath = new Set<object>();
+  interface Frame {
+    node: object;
+    children: object[];
+    next: number;
+    tallest: number;
+  }
+  const path: Frame[] = [
+    { node: root, children: childrenOf(root), next: 0, tallest: 0 },
+  ];
+  onPath.add(root);
+  while (path.length > 0) {
+    const frame = path[path.length - 1]!;
+    if (frame.next < frame.children.length) {
+      const child = frame.children[frame.next++]!;
+      const known = height.get(child);
+      if (known !== undefined) {
+        if (path.length + known > limit) throw tooDeep();
+        if (known > frame.tallest) frame.tallest = known;
+        continue;
+      }
+      if (onPath.has(child)) continue;
+      if (path.length + 1 > limit) throw tooDeep();
+      onPath.add(child);
+      path.push({ node: child, children: childrenOf(child), next: 0, tallest: 0 });
+      continue;
+    }
+    const h = frame.tallest + 1;
+    height.set(frame.node, h);
+    onPath.delete(frame.node);
+    path.pop();
+    const parent = path[path.length - 1];
+    if (parent && h > parent.tallest) parent.tallest = h;
+  }
 }
 
 export async function parseLiveSelect(

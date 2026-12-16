@@ -1,7 +1,5 @@
-.git
-node_modules
-data
-test
-scripts
-*.md
-*.sqlite*
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!src/
