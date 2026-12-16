@@ -5172,7 +5172,14 @@ function compileGroupByAndAggregates(
     return ak === "bpchar" || ak === "varchar" ? `${ak}[]` : undefined;
   });
   // char(n) and char(n)[] keys are sent as Postgres prints them, with their padding.
-  const bpcharGroups = groupStringTypes.map((t) => t === "bpchar" || t === "bpchar[]");
+  // ROW(ch) keys keep their char(n) fields' padding too, and are read without it.
+  const groupPadShapes = groupExprs.map((ge) => {
+    const shape = padShapeOf(ge, preGroupCtx);
+    return typeof shape === "object" ? shape : undefined;
+  });
+  const bpcharGroups = groupStringTypes.map(
+    (t, g) => t === "bpchar" || t === "bpchar[]" || groupPadShapes[g] !== undefined
+  );
   const aggKeyToSlot = new Map<string, number>();
 
   for (let g = 0; g < groupCount; g++) {
@@ -5185,6 +5192,7 @@ function compileGroupByAndAggregates(
       name: colInfo.name ?? `__group_${g}`,
       index: g,
       ...(groupStringTypes[g] !== undefined ? { typeName: groupStringTypes[g] } : {}),
+      ...withPadShape(groupPadShapes[g]),
     });
   }
 
@@ -5549,6 +5557,7 @@ function compileWindowFunctions(
         hiddenFromStar: true,
         internal: true,
         ...withTypeName(aggregateResultStringType(fc, winCtx)),
+        ...withPadShape(aggregateResultPadShape(fc, winCtx)),
       },
     ];
     curRel = {

@@ -46,6 +46,7 @@ import {
   EMPTY_EXISTS_SUBLINK,
   evalSqlExpr,
   evalOutputExpr,
+  padShapeOf,
   stringKindOf,
   arrayStringKind,
   evalSqlPredicate,
@@ -2604,7 +2605,10 @@ export function createSqliteAlgebraicGroupByOperator(options: {
   } = options;
   const groupCount = groupExprs.length;
   const paddedGroups = groupExprs.map(
-    (ge) => stringKindOf(ge, preGroupCtx) === "bpchar" || arrayStringKind(ge, preGroupCtx) === "bpchar"
+    (ge) =>
+      stringKindOf(ge, preGroupCtx) === "bpchar" ||
+      arrayStringKind(ge, preGroupCtx) === "bpchar" ||
+      typeof padShapeOf(ge, preGroupCtx) === "object"
   );
   const hasPaddedGroups = paddedGroups.some(Boolean);
   const aggCount = specs.length;

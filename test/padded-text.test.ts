@@ -650,6 +650,19 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape(`(chs || chs)::text = '{"a  ","zz ","a  ","zz "}'`),
     shape(`(chs || ch)::text = '{"a  ","zz ","a  "}'`),
     shape(`(ch || chs)::text = '{"a  ","a  ","zz "}'`),
+    // ARRAY[...] of rows picked by CASE / COALESCE keeps the fields' padding.
+    valueQuery(`SELECT id, (to_json(ARRAY[CASE WHEN true THEN ROW(ch) END])::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (to_json(ARRAY[COALESCE(ROW(ch), ROW(ch))])::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    // A ROW(...) group key is sent with its fields' padding and compared without it.
+    // (Selecting a ROW(...) group key itself is refused, so the key is a derived table's row column.)
+    valueQuery(`SELECT count(*) AS id, (to_json(r)::text LIKE '%"a  "%')::text AS v FROM (SELECT ROW(ch) AS r FROM {t} WHERE ch IS NOT NULL) s GROUP BY r`),
+    valueQuery("SELECT count(*) AS id, (r = ROW('a'::char(1)))::text AS v FROM (SELECT ROW(ch) AS r FROM {t} WHERE ch IS NOT NULL) s GROUP BY r"),
+    query("SELECT count(*)::int AS id FROM (SELECT ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS r FROM {t} WHERE id IN (1, 2)) s GROUP BY r"),
+    // CASE resolving to char(n)[] compares the elements it picks without padding.
+    valueQuery("SELECT id, ((CASE WHEN true THEN vcs ELSE chs END)[1] = chs[1]::text)::text AS v FROM {t}"),
+    // Windowed array_agg of rows compares their fields without padding and sends them padded.
+    valueQuery("SELECT id, (array_agg(ROW(ch)) OVER (PARTITION BY id) = ARRAY[ROW(ch)])::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    valueQuery(`SELECT id, (to_json(array_agg(ROW(ch)) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     // DISTINCT ON and ORDER BY an output row read its char(n) fields without padding.
     query("SELECT DISTINCT ON (v) 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2) ORDER BY v"),
     query("SELECT DISTINCT ON (v) 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2) ORDER BY 2"),

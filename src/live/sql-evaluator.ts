@@ -1236,7 +1236,8 @@ export function evalSqlExpr(
     const branch = caseBranch(node.CaseExpr, tuple, ctx);
     if (!branch) return null;
     const v = evalSqlExpr(branch, tuple, ctx);
-    return stringKindOf(node, ctx) === "bpchar" ? trimBpcharValue(v) : v;
+    // In char(n) (or char(n)[]) the value picked compares without its padding.
+    return stringKindOf(node, ctx) === "bpchar" || arrayStringKind(node, ctx) === "bpchar" ? trimBpcharValue(v) : v;
   }
 
   if ("CoalesceExpr" in node && node.CoalesceExpr) {
@@ -1709,7 +1710,7 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
   }
   if (node && "A_ArrayExpr" in node && node.A_ArrayExpr) {
     // ARRAY[ROW(ch)] keeps the padding of its rows' char(n) fields.
-    if (arrayHoldsRowExprs(node)) {
+    if (arrayHoldsRowExprs(node, ctx)) {
       return (node.A_ArrayExpr.elements ?? []).map((e) => evalOutputExpr(e, tuple, ctx));
     }
     // ARRAY[ch] is a bpchar[] and keeps the padding of its elements; in a text[] or varchar[]
@@ -1817,10 +1818,14 @@ function bpcharTypmod(tn: TypeName | undefined): number | undefined {
  * its padding (the engine reads it without, see above).
  */
 /** ARRAY[...] (or nested ARRAY[ARRAY[...]]) with a ROW(...) among its elements. */
-function arrayHoldsRowExprs(node: Node): boolean {
+/**
+ * ARRAY[...] whose elements are rows holding padded char(n) fields: ROW(ch), CASE or COALESCE
+ * picking one, a derived table's row column, or nested arrays of those.
+ */
+function arrayHoldsRowExprs(node: Node, ctx: EvalContext): boolean {
   if (!("A_ArrayExpr" in node) || !node.A_ArrayExpr) return false;
   return (node.A_ArrayExpr.elements ?? []).some(
-    (e) => ("RowExpr" in e && Boolean(e.RowExpr)) || arrayHoldsRowExprs(e)
+    (e) => typeof padShapeOf(e, ctx) === "object" || arrayHoldsRowExprs(e, ctx)
   );
 }
 
@@ -1831,7 +1836,7 @@ export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: 
   // char(n)[] values (a column, ARRAY[...], a slice) are sent with padded elements.
   if (node && arrayStringKind(node, ctx) === "bpchar") return evalPaddedText(node, tuple, ctx);
   if (node && "RowExpr" in node && node.RowExpr) return evalPaddedText(node, tuple, ctx);
-  if (node && arrayHoldsRowExprs(node)) return evalPaddedText(node, tuple, ctx);
+  if (node && arrayHoldsRowExprs(node, ctx)) return evalPaddedText(node, tuple, ctx);
   // A derived table's row column, and CASE / COALESCE picking a row, keep its fields' padding.
   if (node && holdsPaddedRow(node, ctx)) return evalPaddedText(node, tuple, ctx);
   // A row picked by a window value function, or returned by a scalar subquery, keeps the
@@ -1891,7 +1896,7 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
     const row = (node.RowExpr.args ?? []).map((a) => padShapeOf(a, ctx));
     return row.some(Boolean) ? { row } : undefined;
   }
-  if ("A_ArrayExpr" in node && node.A_ArrayExpr && arrayHoldsRowExprs(node)) {
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr && arrayHoldsRowExprs(node, ctx)) {
     const items = (node.A_ArrayExpr.elements ?? []).map((e) => padShapeOf(e, ctx));
     return items.some(Boolean) ? { items } : undefined;
   }
@@ -3049,7 +3054,7 @@ export function valueReturningStringType(fc: FuncCall, ctx: EvalContext): string
  * array_agg(ROW(ch)) is an array of such rows. Undefined otherwise.
  */
 export function aggregateResultPadShape(fc: FuncCall, ctx: EvalContext): PadShape | undefined {
-  if (fc.over || extractQualifiedNameLast(fc.funcname).toLowerCase() !== "array_agg") return undefined;
+  if (extractQualifiedNameLast(fc.funcname).toLowerCase() !== "array_agg") return undefined;
   const shape = padShapeOf(fc.args?.[0], ctx);
   return typeof shape === "object" ? { each: shape } : undefined;
 }
