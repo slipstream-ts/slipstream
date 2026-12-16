@@ -34,6 +34,7 @@ import {
   type ArrayElemInfo,
   castTyped,
   coerceResult,
+  comparesAsBpchar,
   compareTyped,
   dynamicNumberDomain,
   findCollationProblems,
@@ -958,11 +959,34 @@ function paddedText(
     const raw = row[node.name];
     if (typeof raw === "string") return raw;
   }
-  const v = evalExpr(node, row, params, colMap, subqueryValues, precompiled);
-  if (node.kind === "cast" && node.charLength !== undefined && typeof v === "string") {
-    return v + " ".repeat(Math.max(0, node.charLength - codePointLength(v)));
+  if (node.kind === "cast" && !node.isArray && nodeInfo(node, colMap).bpchar) {
+    // A cast to char(n) is cut and padded to n; to bpchar it keeps the text as it is.
+    const inner = paddedText(node.expr, row, params, colMap, subqueryValues, precompiled);
+    if (inner === null || inner === undefined) return null;
+    const text = typeof inner === "string" ? inner : evalExpr(node, row, params, colMap, subqueryValues, precompiled);
+    const n = node.charLength;
+    if (typeof text !== "string" || n === undefined) return text;
+    const chars = Array.from(text);
+    return chars.length > n ? chars.slice(0, n).join("") : text + " ".repeat(n - chars.length);
   }
-  return v;
+  if (node.kind === "call" && nodeInfo(node, colMap).bpchar) {
+    // COALESCE and NULLIF in bpchar give the padded text of the argument they return.
+    if (node.fnName === "COALESCE") {
+      for (const arg of node.args) {
+        const v = evalExpr(arg, row, params, colMap, subqueryValues, precompiled);
+        if (v !== null && v !== undefined) {
+          return paddedText(arg, row, params, colMap, subqueryValues, precompiled);
+        }
+      }
+      return null;
+    }
+    if (node.fnName === "NULLIF" && node.args[0]) {
+      const v = evalExpr(node, row, params, colMap, subqueryValues, precompiled);
+      if (v === null || v === undefined) return v;
+      return paddedText(node.args[0], row, params, colMap, subqueryValues, precompiled);
+    }
+  }
+  return evalExpr(node, row, params, colMap, subqueryValues, precompiled);
 }
 
 /** A value cast to char(n) (bpchar when `length` is undefined), held without its padding. */
@@ -1385,24 +1409,26 @@ function evalExpr(
       const rawV = evalExpr(ast.expr, row, params, colMap, subqueryValues, precompiled);
       const rawLow = evalExpr(ast.low, row, params, colMap, subqueryValues, precompiled);
       const rawHigh = evalExpr(ast.high, row, params, colMap, subqueryValues, precompiled);
-      const v = asArrayOf(bpLow || bpHigh ? trimBpcharValue(rawV) : rawV, btwElem);
+      // Each half has its own value: only a half that compares as bpchar trims it.
+      const vLow = asArrayOf(bpLow ? trimBpcharValue(rawV) : rawV, btwElem);
+      const vHigh = asArrayOf(bpHigh ? trimBpcharValue(rawV) : rawV, btwElem);
       const low = asArrayOf(bpLow ? trimBpcharValue(rawLow) : rawLow, btwElem);
       const high = asArrayOf(bpHigh ? trimBpcharValue(rawHigh) : rawHigh, btwElem);
 
       // Each bound is compared in its own domain, as Postgres resolves `x >= low` and
       // `x <= high` separately. (a, b) BETWEEN (1, 2) AND (3, 4) is two row comparisons.
-      const bound = (op: ">=" | "<=", b: unknown, node: WhereAst, domain: SqlType | undefined) =>
+      const bound = (op: ">=" | "<=", v: unknown, b: unknown, node: WhereAst, domain: SqlType | undefined) =>
         compareToBound(op, v, b, ast.expr, node, domain, btwElem !== undefined, colMap, btwEnum, btwElem);
       let res = sqlAnd(
-        bound(">=", low, ast.low, btwInfo.domain),
-        bound("<=", high, ast.high, btwInfo.domainHigh)
+        bound(">=", vLow, low, ast.low, btwInfo.domain),
+        bound("<=", vHigh, high, ast.high, btwInfo.domainHigh)
       );
       if (ast.symmetric && res !== true) {
         // BETWEEN SYMMETRIC: (x BETWEEN low AND high) OR (x BETWEEN high AND low), with x and
         // the bounds evaluated once.
         const swapped = sqlAnd(
-          bound(">=", high, ast.high, btwInfo.domainHigh),
-          bound("<=", low, ast.low, btwInfo.domain)
+          bound(">=", vHigh, high, ast.high, btwInfo.domainHigh),
+          bound("<=", vLow, low, ast.low, btwInfo.domain)
         );
         res = swapped === true ? true : res === null || swapped === null ? null : false;
       }
@@ -1885,11 +1911,20 @@ function readRowArrayFields(
   colMap: Map<string, RelationColumn> | undefined
 ): [unknown[], unknown[]] {
   const elems = rowFieldArrayElems(left, right, colMap);
-  if (!elems) return [l, r];
-  return [
-    l.map((v, i) => asArrayOf(v, elems[i]?.type)),
-    r.map((v, i) => asArrayOf(v, elems[i]?.type)),
-  ];
+  let lf = elems ? l.map((v, i) => asArrayOf(v, elems[i]?.type)) : l;
+  let rf = elems ? r.map((v, i) => asArrayOf(v, elems[i]?.type)) : r;
+  // Field pairs that compare as bpchar lose their trailing spaces, as scalars do (#309).
+  if (left.kind === "row_tuple" && right.kind === "row_tuple") {
+    const bp = left.elements.map((el, i) => {
+      const other = right.elements[i];
+      return other !== undefined && comparesAsBpchar(nodeInfo(el, colMap), nodeInfo(other, colMap));
+    });
+    if (bp.some(Boolean)) {
+      lf = lf.map((v, i) => (bp[i] ? trimBpcharValue(v) : v));
+      rf = rf.map((v, i) => (bp[i] ? trimBpcharValue(v) : v));
+    }
+  }
+  return [lf, rf];
 }
 
 /** `(a, b) IS NOT DISTINCT FROM (c, d)`: every pair is both NULL or equal. */

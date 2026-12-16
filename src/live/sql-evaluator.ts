@@ -5,6 +5,7 @@
 
 import type {
   A_Expr,
+  CaseExpr,
   ColumnRef,
   FuncCall,
   Node,
@@ -1173,29 +1174,10 @@ export function evalSqlExpr(
   }
 
   if ("CaseExpr" in node && node.CaseExpr) {
-    const hasSwitchArg = Boolean(node.CaseExpr.arg);
-    const switchVal = hasSwitchArg
-      ? evalSqlExpr(node.CaseExpr.arg, tuple, ctx)
-      : undefined;
-
-    for (const wNode of node.CaseExpr.args ?? []) {
-      if (!("CaseWhen" in wNode) || !wNode.CaseWhen) continue;
-      const cw = wNode.CaseWhen;
-      if (hasSwitchArg) {
-        const candidate = evalSqlExpr(cw.expr, tuple, ctx);
-        const [sv, cv] = bpcharOperands(node.CaseExpr.arg, cw.expr, switchVal, candidate, ctx);
-        if (sqlCompareTriBool("=", sv, cv) === true) {
-          return evalSqlExpr(cw.result, tuple, ctx);
-        }
-      } else {
-        if (evalSqlPredicate(cw.expr, tuple, ctx)) {
-          return evalSqlExpr(cw.result, tuple, ctx);
-        }
-      }
-    }
-    return node.CaseExpr.defresult
-      ? evalSqlExpr(node.CaseExpr.defresult, tuple, ctx)
-      : null;
+    const branch = caseBranch(node.CaseExpr, tuple, ctx);
+    if (!branch) return null;
+    const v = evalSqlExpr(branch, tuple, ctx);
+    return stringKindOf(node, ctx) === "bpchar" ? trimBpcharValue(v) : v;
   }
 
   if ("CoalesceExpr" in node && node.CoalesceExpr) {
@@ -1424,8 +1406,88 @@ function bpcharOperands(
   bv: unknown,
   ctx: EvalContext
 ): [unknown, unknown] {
+  if (
+    a &&
+    b &&
+    "RowExpr" in a &&
+    a.RowExpr &&
+    "RowExpr" in b &&
+    b.RowExpr &&
+    av instanceof SqlRowTuple &&
+    bv instanceof SqlRowTuple
+  ) {
+    // Row comparisons resolve each field pair on its own.
+    const la = a.RowExpr.args ?? [];
+    const lb = b.RowExpr.args ?? [];
+    const ae = av.elements;
+    const be = bv.elements;
+    let ao: unknown[] | undefined;
+    let bo: unknown[] | undefined;
+    for (let i = 0; i < Math.min(la.length, lb.length, ae.length, be.length); i++) {
+      if (!comparesAsBpchar(la[i], lb[i], ctx)) continue;
+      ao ??= [...ae];
+      bo ??= [...be];
+      ao[i] = trimBpcharValue(ae[i]);
+      bo[i] = trimBpcharValue(be[i]);
+    }
+    return ao && bo ? [new SqlRowTuple(ao), new SqlRowTuple(bo)] : [av, bv];
+  }
   if (!comparesAsBpchar(a, b, ctx)) return [av, bv];
   return [trimBpcharValue(av), trimBpcharValue(bv)];
+}
+
+/** The result expression a CASE picks for this row (its ELSE, or undefined for none). */
+function caseBranch(c: CaseExpr, tuple: TupleValues, ctx: EvalContext): Node | undefined {
+  const hasSwitchArg = Boolean(c.arg);
+  const switchVal = hasSwitchArg ? evalSqlExpr(c.arg, tuple, ctx) : undefined;
+  for (const wNode of c.args ?? []) {
+    if (!("CaseWhen" in wNode) || !wNode.CaseWhen) continue;
+    const cw = wNode.CaseWhen;
+    if (hasSwitchArg) {
+      const candidate = evalSqlExpr(cw.expr, tuple, ctx);
+      const [sv, cv] = bpcharOperands(c.arg, cw.expr, switchVal, candidate, ctx);
+      if (sqlCompareTriBool("=", sv, cv) === true) return cw.result;
+    } else if (evalSqlPredicate(cw.expr, tuple, ctx)) {
+      return cw.result;
+    }
+  }
+  return c.defresult;
+}
+
+const inTrimsCache = new WeakMap<object, { layout: RowLayout; trims: Array<boolean | undefined> }>();
+
+/**
+ * Per IN item compared in a group, whether it is compared with the tested value as bpchar;
+ * undefined for an item compared on its own (see `bpcharOperands`). Postgres compares the
+ * items without columns as one `= ANY(array)` in their common type when there are two or
+ * more; every string type converts implicitly to the others, so the first typed one of the
+ * tested value and those items wins (`ch IN ('a', 'b'::text)` compares as bpchar). Other
+ * items get their own `=`.
+ */
+function inItemsCompareAsBpchar(
+  inNode: object,
+  lexpr: Node | undefined,
+  items: readonly Node[],
+  ctx: EvalContext
+): Array<boolean | undefined> {
+  const cached = inTrimsCache.get(inNode);
+  if (cached && cached.layout === ctx.layout) return cached.trims;
+  // Rows are never grouped: each row item is its own row comparison.
+  const isRow = (n: Node | undefined) => n !== undefined && "RowExpr" in n;
+  const constant = items.map(
+    (item) => !isRow(lexpr) && !isRow(item) && !JSON.stringify(item).includes('"ColumnRef"')
+  );
+  const grouped = constant.filter(Boolean).length > 1;
+  let groupBpchar = false;
+  if (grouped) {
+    const first = [lexpr, ...items.filter((_item, idx) => constant[idx])]
+      .map((n) => stringKindOf(n, ctx))
+      .find((k) => k !== "unknown");
+    groupBpchar = first === "bpchar";
+  }
+  const trims = items.map((_item, idx) => (grouped && constant[idx] ? groupBpchar : undefined));
+  inTrimsCache.set(inNode, { layout: ctx.layout, trims });
+  return trims;
 }
 
 /** Operators that see a bpchar value's padding: LIKE and regular expressions. */
@@ -1446,10 +1508,32 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
       return readResolvedColumn(res, tuple, ctx, true);
     }
   }
-  if (node && "TypeCast" in node && node.TypeCast && stringKindOf(node, ctx) === "bpchar") {
-    const v = evalSqlExpr(node, tuple, ctx);
+  if (!node || stringKindOf(node, ctx) !== "bpchar") return evalSqlExpr(node, tuple, ctx);
+  if ("TypeCast" in node && node.TypeCast) {
+    // A cast to char(n) is cut and padded to n; to bpchar it keeps the text as it is.
+    const inner = evalPaddedText(node.TypeCast.arg, tuple, ctx);
+    if (inner === null || inner === undefined) return null;
+    const text = typeof inner === "string" ? inner : evalSqlExpr(node, tuple, ctx);
     const n = bpcharTypmod(node.TypeCast.typeName);
-    return typeof v === "string" && n !== undefined ? v.padEnd(n, " ") : v;
+    if (typeof text !== "string" || n === undefined) return text;
+    const chars = Array.from(text);
+    return chars.length > n ? chars.slice(0, n).join("") : text + " ".repeat(n - chars.length);
+  }
+  // COALESCE, CASE and NULLIF in bpchar give the padded text of the expression they return.
+  if ("CoalesceExpr" in node && node.CoalesceExpr) {
+    for (const arg of node.CoalesceExpr.args ?? []) {
+      const v = evalSqlExpr(arg, tuple, ctx);
+      if (v !== null && v !== undefined) return evalPaddedText(arg, tuple, ctx);
+    }
+    return null;
+  }
+  if ("CaseExpr" in node && node.CaseExpr) {
+    const branch = caseBranch(node.CaseExpr, tuple, ctx);
+    return branch ? evalPaddedText(branch, tuple, ctx) : null;
+  }
+  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
+    const v = evalSqlExpr(node, tuple, ctx);
+    return v === null || v === undefined ? v : evalPaddedText(node.A_Expr.lexpr, tuple, ctx);
   }
   return evalSqlExpr(node, tuple, ctx);
 }
@@ -1644,9 +1728,17 @@ function evalAExpr(
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
     if (items.length === 0) return isNotIn;
 
+    const trims = inItemsCompareAsBpchar(expr, expr.lexpr, items, ctx);
     let sawNull = false;
-    for (const item of items) {
-      const [l, rhs] = bpcharOperands(expr.lexpr, item, lhs, evalSqlExpr(item, tuple, ctx), ctx);
+    for (const [idx, item] of items.entries()) {
+      const rv = evalSqlExpr(item, tuple, ctx);
+      const group = trims[idx];
+      const [l, rhs] =
+        group === undefined
+          ? bpcharOperands(expr.lexpr, item, lhs, rv, ctx)
+          : group
+            ? [trimBpcharValue(lhs), trimBpcharValue(rv)]
+            : [lhs, rv];
       const eq = sqlCompareTriBool("=", l, rhs);
       if (eq === true) return !isNotIn;
       if (eq === null) sawNull = true;
@@ -1666,11 +1758,9 @@ function evalAExpr(
       expr.rexpr && "List" in expr.rexpr ? (expr.rexpr.List?.items ?? []) : [];
     const loPair = bpcharOperands(expr.lexpr, items[0], rawVal, evalSqlExpr(items[0], tuple, ctx), ctx);
     const hiPair = bpcharOperands(expr.lexpr, items[1], rawVal, evalSqlExpr(items[1], tuple, ctx), ctx);
-    // A value is compared as bpchar with a bound when either pair is: trimming the value is
-    // right for both, since the value is the bpchar side or an operand converted to it.
-    const val = comparesAsBpchar(expr.lexpr, items[0], ctx) ? loPair[0] : hiPair[0];
-    let lo = loPair[1];
-    let hi = hiPair[1];
+    // Each half keeps its own value: only a half compared as bpchar trims it.
+    let [valLo, lo] = loPair;
+    let [valHi, hi] = hiPair;
     const isSym =
       kind === "AEXPR_BETWEEN_SYM" || kind === "AEXPR_NOT_BETWEEN_SYM";
     if (
@@ -1681,10 +1771,10 @@ function evalAExpr(
       hi !== undefined &&
       sqlCompareNonNull(lo, hi) > 0
     ) {
-      [lo, hi] = [hi, lo];
+      [valLo, lo, valHi, hi] = [valHi, hi, valLo, lo];
     }
-    const ge = sqlCompareTriBool(">=", val, lo);
-    const le = sqlCompareTriBool("<=", val, hi);
+    const ge = sqlCompareTriBool(">=", valLo, lo);
+    const le = sqlCompareTriBool("<=", valHi, hi);
     let between: boolean | null;
     if (ge === false || le === false) between = false;
     else if (ge === null || le === null) between = null;

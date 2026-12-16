@@ -633,11 +633,14 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           : comparisonDomain(commonType(e.type, items[idx]!.type))
       );
       const enumType = [e, ...items].find((i) => i.enumType)?.enumType;
-      // The grouped items take one common type with the tested value: bpchar only when none
-      // of them is of another type (`ch IN ('a', 'b'::text)` compares as text).
-      const groupBpchar =
-        grouped &&
-        node.list.every((_item, idx) => !constant[idx] || comparesAsBpchar(e, items[idx]!));
+      // The grouped items take one common type with the tested value. Every string type
+      // converts implicitly to every other, so Postgres keeps the first typed one: with a
+      // char(n) value, `ch IN ('a', 'b'::text)` compares as bpchar; `vc IN ('a'::char(3), 'b')`
+      // as varchar.
+      const firstTyped = [e, ...items.filter((_i, idx) => constant[idx])].find(
+        (i) => i.type !== "unknown"
+      );
+      const groupBpchar = grouped && firstTyped?.bpchar === true;
       const itemBpchar = node.list.map((_item, idx) =>
         constant[idx] && grouped ? groupBpchar : comparesAsBpchar(e, items[idx]!)
       );
