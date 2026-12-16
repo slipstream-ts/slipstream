@@ -77,11 +77,17 @@ jobs:
         if: always()
         run: docker rm -f "${{ steps.pg.outputs.name }}" || true
 
+  # The suite takes about 25 minutes in one job, so it runs as three parts of about the same
+  # length, each on a runner of its own: every third file, in name order.
   security:
-    name: Security (black-box attacks)
+    name: Security (black-box attacks, part ${{ matrix.part }} of 3)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: jog
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -92,7 +98,7 @@ jobs:
       - name: Start Postgres 17 (wal_level=logical) on a private port
         id: pg
         run: |
-          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}-${{ matrix.part }}"
           docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
             -p 127.0.0.1::5432 postgres:17 \
             -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50 \
@@ -108,7 +114,10 @@ jobs:
       - name: Security suite
         run: |
           if [ "$NIGHTLY" = "true" ]; then export SECURITY_FUZZ_SCALE=20; fi
-          SECURITY_REPORT="$GITHUB_STEP_SUMMARY" npm run test:security
+          files=$(LC_ALL=C ls test/security/*.security.ts | awk -v part=${{ matrix.part }} 'NR % 3 == part % 3')
+          echo "$files" | wc -l
+          [ -n "$files" ]
+          SECURITY_REPORT="$GITHUB_STEP_SUMMARY" node --test --test-concurrency=1 $files
 
       # Known vulnerabilities in what ships: the runtime dependencies, high severity and up.
       # Development-only packages never run in the server and are left out.
