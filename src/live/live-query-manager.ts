@@ -20,6 +20,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { KeyValue } from "@tanstack/db-ivm";
 import { computeShapeKey } from "../engine/key.ts";
 import { PartitionRegistry } from "../engine/partitions.ts";
+import { isStorageWriteError } from "../storage/errors.ts";
 import {
   registerEqualityRoute,
   unregisterEqualityRoute,
@@ -76,6 +77,8 @@ import {
   LiveQueryInstance,
   recoverInterruptedSnapshotRewrites,
   rowMayContainToastedValues,
+  type LiveQueryRollbackPoint,
+  type StatelessRehydrateOp,
   type PreCoercedChangeCache,
   type TableSnapshotMeta,
 } from "./live-query-instance.ts";
@@ -388,6 +391,8 @@ interface LiveTableRouter {
   readonly equalityIndex: Map<string, Map<string, Set<LiveQueryInstance>>>;
   /** Every query referencing this table (for `TRUNCATE` and `ALTER TABLE`). */
   readonly all: Set<LiveQueryInstance>;
+  /** Hibernated queries on this table not yet marked dirty (O(1) check on WAL changes). */
+  readonly cleanHibernated: Set<LiveQueryInstance>;
 }
 
 interface SharedRightJoinEntry {
@@ -1089,6 +1094,11 @@ export class LiveQueryManager {
   private readonly store: ShapeLogStore;
   private readonly ivmStore: SqliteIvmStateStore;
   private readonly ownsIvmStore: boolean;
+  /**
+   * Whether the operator state rolls back with the shape log's store transaction. Only
+   * then can a WAL commit that failed to store keep the queries it reached (#130).
+   */
+  private readonly ivmRollsBackWithStore: boolean;
   private readonly deferPublicationRestore: boolean;
   private readonly rehydrateMode: "persisted" | "resnapshot";
   private readonly snapshotBatchSize: number;
@@ -1130,6 +1140,10 @@ export class LiveQueryManager {
   private readonly chunkBytesThreshold?: number;
   private readonly onQueryError?: (handle: string, error: Error) => void;
 
+  private readonly pendingRelations = new Map<string, Promise<RelationInfo | null>>();
+  // The validation read can also supply publication and snapshot metadata for
+  // this exact creation attempt. Never reuse it after queueing or a reset.
+  private readonly validatedRelations = new WeakMap<ShapeWireConfig, { epoch: number; relation: RelationInfo }>();
   private readonly byHandle = new Map<string, LiveQueryInstance>();
   private readonly byQueryKey = new Map<string, LiveQueryInstance>();
   private readonly pushdownsByHandle = new Map<
@@ -1192,6 +1206,7 @@ export class LiveQueryManager {
   private resetEpoch = 0;
   private draining = false;
   private rehydratedPromise: Promise<void> | null = null;
+  private idleSweepPending = false;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
@@ -1218,6 +1233,13 @@ export class LiveQueryManager {
         this.ownsIvmStore = true;
       }
     }
+    this.ivmRollsBackWithStore = this.ivmStore.sharesTransactionsWith(
+      (
+        options.store as unknown as {
+          getSharedSqliteHandle?: () => SharedSqliteDatabase;
+        }
+      ).getSharedSqliteHandle?.()
+    );
     this.rehydrateMode =
       options.rehydrateMode ??
       (this.ivmStore.isPersistentDisk() ? "persisted" : "resnapshot");
@@ -1302,14 +1324,7 @@ export class LiveQueryManager {
     if (activeTtls.length > 0) {
       const minTtl = Math.min(...activeTtls);
       const intervalMs = Math.max(50, Math.min(30_000, Math.floor(minTtl / 2)));
-      this.idleSweepTimer = setInterval(() => {
-        if (this.abandonedQueryTtlMs !== undefined && this.abandonedQueryTtlMs > 0) {
-          this.evictAbandonedQueries();
-        }
-        if (this.idleQueryTtlMs !== undefined && this.idleQueryTtlMs > 0) {
-          this.hibernateIdleQueries();
-        }
-      }, intervalMs);
+      this.idleSweepTimer = setInterval(() => this.scheduleIdleSweep(), intervalMs);
       this.idleSweepTimer.unref?.();
     }
   }
@@ -1519,6 +1534,10 @@ export class LiveQueryManager {
     return this.byHandle.get(handle);
   }
 
+  public getByQueryKey(key: string): LiveQueryInstance | undefined {
+    return this.byQueryKey.get(key);
+  }
+
   public listActiveHandles(): string[] {
     return [...this.byHandle.values()]
       .filter((inst) => !inst.isHibernated() && !inst.isInvalidated())
@@ -1544,6 +1563,57 @@ export class LiveQueryManager {
     return this.hibernateInstanceInternal(inst);
   }
 
+  // Walk the map in place. Cap the pass at its original size so a steady
+  // stream of new handles cannot extend it forever. Each SQLite operation
+  // is synchronous, so the time budget is checked between handles.
+  private scheduleIdleSweep(): void {
+    if (this.idleSweepPending || this.closed || this.draining) return;
+    this.idleSweepPending = true;
+    const now = Date.now();
+    const expire = (this.abandonedQueryTtlMs ?? 0) > 0 ? this.abandonedQueryTtlMs! : Infinity;
+    const idle = (this.idleQueryTtlMs ?? 0) > 0 ? this.idleQueryTtlMs! : Infinity;
+    const instances = this.byHandle.values();
+    let remaining = this.byHandle.size;
+    const run = () => {
+      if (this.closed || this.draining) return;
+      const deadline = performance.now() + 4;
+      let budget = 32;
+      while (remaining > 0) {
+        const next = instances.next();
+        if (next.done) break;
+        remaining--;
+        const inst = next.value;
+        try {
+          const age = now - inst.getLastAccessedAtMs();
+          if (age >= expire) {
+            this.retireIdleInstance(inst, true);
+          } else if (age >= idle) {
+            this.retireIdleInstance(inst, false);
+          }
+        } catch (err) {
+          console.warn("Idle query cleanup failed", err);
+        }
+        if (remaining > 0 && (--budget === 0 || performance.now() >= deadline)) {
+          setImmediate(run).unref();
+          return;
+        }
+      }
+      this.idleSweepPending = false;
+    };
+    run();
+  }
+
+  private retireIdleInstance(inst: LiveQueryInstance, evict: boolean): boolean {
+    if (inst.isInvalidated() || inst.hasActiveConsumers() || this.inflightWakes.has(inst.handle)) {
+      return false;
+    }
+    if (!evict) return !inst.isHibernated() && this.hibernateInstanceInternal(inst);
+    this.unregisterInstance(inst);
+    inst.invalidate();
+    this.store.deleteShape(inst.handle);
+    return true;
+  }
+
   /**
    * Hibernates all queries with `0` active waiters that haven't been accessed within `idleQueryTtlMs`
    * (or immediately if `idleQueryTtlMs` is omitted / `0` when invoked manually with `nowMs`).
@@ -1553,18 +1623,8 @@ export class LiveQueryManager {
     const ttl = this.idleQueryTtlMs ?? 0;
     let count = 0;
     for (const inst of this.byHandle.values()) {
-      if (
-        inst.isHibernated() ||
-        inst.isInvalidated() ||
-        inst.hasActiveConsumers() ||
-        this.inflightWakes.has(inst.handle)
-      ) {
-        continue;
-      }
-      if (nowMs - inst.getLastAccessedAtMs() >= ttl) {
-        if (this.hibernateInstanceInternal(inst)) {
-          count++;
-        }
+      if (nowMs - inst.getLastAccessedAtMs() >= ttl && this.retireIdleInstance(inst, false)) {
+        count++;
       }
     }
     return count;
@@ -1583,18 +1643,8 @@ export class LiveQueryManager {
     const ttl = ttlOverrideMs ?? this.abandonedQueryTtlMs;
     if (ttl === undefined || ttl < 0) return 0;
     let evicted = 0;
-    for (const inst of [...this.byHandle.values()]) {
-      if (
-        inst.isInvalidated() ||
-        inst.hasActiveConsumers() ||
-        this.inflightWakes.has(inst.handle)
-      ) {
-        continue;
-      }
-      if (nowMs - inst.getLastAccessedAtMs() >= ttl) {
-        this.unregisterInstance(inst);
-        inst.invalidate();
-        this.store.deleteShape(inst.handle);
+    for (const inst of this.byHandle.values()) {
+      if (nowMs - inst.getLastAccessedAtMs() >= ttl && this.retireIdleInstance(inst, true)) {
         evicted++;
       }
     }
@@ -1624,6 +1674,19 @@ export class LiveQueryManager {
         const stats = inst.compact(options);
         totalRemoved += stats.removedEntries;
       } catch (err) {
+        if (isStorageWriteError(err)) {
+          // No room to compact. A plain compaction is one store transaction, so the
+          // query is as it was. A purge then rewrites the query's log in several
+          // commits, and one may have failed part way: rebuild that query.
+          if (options?.purgeTombstones) {
+            this.isolateQueryError(
+              inst,
+              err instanceof Error ? err : new Error(String(err))
+            );
+          }
+          // Stop here and try the rest again next time.
+          return totalRemoved;
+        }
         this.isolateQueryError(
           inst,
           err instanceof Error ? err : new Error(String(err))
@@ -1726,6 +1789,19 @@ export class LiveQueryManager {
     this.enforceMaxActiveQueries(inst.handle);
   }
 
+  // Share only the catalog read. Filters, authorization and admission stay per
+  // request. A post-queue check must never join a pre-queue validation read.
+  private readRelation(schema: string, table: string, stage: "validate" | "publish") {
+    const key = JSON.stringify([stage, schema, table]);
+    const pending = this.pendingRelations.get(key);
+    if (pending) return pending;
+    const read = this.snapshotProvider.getRelationInfo!(schema, table).finally(() => {
+      if (this.pendingRelations.get(key) === read) this.pendingRelations.delete(key);
+    });
+    this.pendingRelations.set(key, read);
+    return read;
+  }
+
   /**
    * Resolves or creates a `/v1/shape` subscription directly on the unified `LiveQueryManager`
    * engine by compiling `def` into `SELECT <cols> FROM "schema"."table" [WHERE <where>]`
@@ -1746,23 +1822,10 @@ export class LiveQueryManager {
       return { instance: existing, handleStale: false };
     }
 
-    let whereFilter: CompiledWhereFilter | undefined = opts?.whereFilter;
-    let storedDef = def;
-    if (!def.where && this.snapshotProvider.getRelationInfo) {
-      const preFetchedRel = await this.snapshotProvider.getRelationInfo(
-        def.schema,
-        def.table
-      );
-      if (!preFetchedRel) {
-        throw new Error(
-          `Relation "${def.schema}"."${def.table}" does not exist`
-        );
-      }
-    }
-    if (def.where) {
-      let parsedFilter: CompiledWhereFilter;
+    let whereFilter = opts?.whereFilter;
+    if (def.where && !whereFilter) {
       try {
-        parsedFilter = whereFilter ?? compileWhereClause(def.where, def.params);
+        whereFilter = compileWhereClause(def.where, def.params);
       } catch (err) {
         if (err instanceof ShapeValidationError) throw err;
         throw new ShapeValidationError(
@@ -1770,48 +1833,36 @@ export class LiveQueryManager {
           err instanceof Error ? err.message : String(err)
         );
       }
-      if (this.snapshotProvider.getRelationInfo) {
-        const preFetchedRel = await this.snapshotProvider.getRelationInfo(
-          def.schema,
-          def.table
-        );
-        if (!preFetchedRel) {
-          throw new Error(
-            `Relation "${def.schema}"."${def.table}" does not exist`
-          );
-        }
-        const prepared = await prepareShapeWhereFilter(
-          parsedFilter,
-          preFetchedRel,
-          this.snapshotProvider
-        );
-        if (prepared.filter.subqueries.length === 0) {
-          whereFilter = prepared.filter;
-        } else {
-          whereFilter = undefined;
+    }
+    await this.ensureRehydrated();
+    await ensurePgParserLoaded();
+    const epoch = this.resetEpoch;
+    let storedDef = def;
+    let relation: RelationInfo | null = null;
+    if (this.snapshotProvider.getRelationInfo) {
+      relation = await this.readRelation(def.schema, def.table, "validate");
+      if (!relation) {
+        throw new Error(`Relation "${def.schema}"."${def.table}" does not exist`);
+      }
+      if (def.where && whereFilter) {
+        const prepared = await prepareShapeWhereFilter(whereFilter, relation, this.snapshotProvider);
+        whereFilter = prepared.filter;
+        if (whereFilter.subqueries.length > 0) {
           // The subqueries are evaluated by the circuit, not by Postgres (issue 162).
-          const getRelationInfo = this.snapshotProvider.getRelationInfo.bind(
-            this.snapshotProvider
-          );
-          const subqueryProblems = await findShapeSubqueryProblems(
-            prepared.filter.ast,
-            preFetchedRel,
+          const problems = await findShapeSubqueryProblems(
+            whereFilter.ast,
+            relation,
             def.schema,
-            (schema, table) => getRelationInfo(schema, table)
+            this.snapshotProvider.getRelationInfo.bind(this.snapshotProvider)
           );
-          if (subqueryProblems.length > 0) {
-            throw new ShapeValidationError("where", subqueryProblems);
-          }
+          if (problems.length > 0) throw new ShapeValidationError("where", problems);
         }
         if (Object.keys(prepared.constants).length > 0) {
           storedDef = { ...def, whereConstants: prepared.constants };
         }
-      } else if (parsedFilter.subqueries.length === 0) {
-        whereFilter = parsedFilter;
-      } else {
-        whereFilter = undefined;
       }
     }
+    if (whereFilter?.subqueries.length) whereFilter = undefined;
 
     const { sql, params } = compileShapeDefinitionToSql(storedDef);
     const shapeConfig: ShapeWireConfig = {
@@ -1822,6 +1873,11 @@ export class LiveQueryManager {
       whereFilter,
       definition: storedDef,
     };
+    // Canonicalization and subquery checks can await further catalog reads.
+    // Only plain shapes that needed no such work use the one-shot handoff.
+    if (relation && (!def.where || whereFilter) && !storedDef.whereConstants) {
+      this.validatedRelations.set(shapeConfig, { epoch, relation });
+    }
     try {
       return await this.getOrCreateQuery({
         sql,
@@ -1984,23 +2040,33 @@ export class LiveQueryManager {
       ? { ...rawTx, changes: expandedChanges }
       : rawTx;
 
+    // Kept to put back if the store transaction rolls back: Postgres then sends this
+    // commit again, and nothing may claim it was seen or applied before that.
+    const prevGlobalLastSeenLsn = this.globalLastSeenLsn;
     if (tx.lsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = tx.lsn;
     }
 
     const coercedCache = new WeakMap<WalChange, PreCoercedChangeCache>();
     const affected = new Set<LiveQueryInstance>();
+    /** Each query this commit reached, with its in-memory state from before. */
+    const appliedInstances = new Map<LiveQueryInstance, LiveQueryRollbackPoint>();
+    // Snapshots in flight get this commit only once it is stored: one that rolls back
+    // is sent again, and buffering it twice would replay it twice (#130).
+    const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
+    const prevSharedEntryLsns = new Map<{ lastAppliedLsn: bigint }, bigint>();
     const affectedInFlightPhase2 = new Set<{
       inst: LiveQueryInstance;
       error: Error | null;
     }>();
     const failing: Array<{ inst: LiveQueryInstance; err: Error }> = [];
+    /** Shared joins this commit wrote to, to rebuild if their state cannot roll back. */
+    const sharedEntriesWritten = new Set<SharedRightJoinEntry>();
 
     const truncatedInstances: LiveQueryInstance[] = [];
     const runBody = () => {
       this.ivmStore.runInLazyBatch(() => {
       if (this.inFlightWalBuffersByTable.size > 0 && tx.changes.length > 0) {
-        const matchingWalBuffers = new Set<BoundedSnapshotWalBuffer>();
         for (const change of tx.changes) {
           if (change.kind === "truncate") {
             for (const rel of change.relations) {
@@ -2019,9 +2085,6 @@ export class LiveQueryManager {
               for (const buf of bucket) matchingWalBuffers.add(buf);
             }
           }
-        }
-        for (const buf of matchingWalBuffers) {
-          buf.push(tx, coercedCache);
         }
       }
 
@@ -2097,8 +2160,26 @@ export class LiveQueryManager {
       }
 
       // 2. Private / Partitioned Base-Table Router Pass:
+      // Keep ordered slices only for exact single-table routes. If a commit needs
+      // a broadcast or fans out too widely, discard ALL slices and use the original tx.
+      let slices = tx.changes.length > 1
+        ? new Map<LiveQueryInstance, WalChange[]>()
+        : undefined;
+      let remaining = 65_536;
+      const route = (inst: LiveQueryInstance, change: WalChange) => {
+        affected.add(inst);
+        if (!slices || inst.getExecutionMode() !== "stateless" || inst.isHibernated()) return;
+        if (--remaining < 0) {
+          slices = undefined;
+          return;
+        }
+        const changes = slices.get(inst);
+        if (changes) changes.push(change);
+        else slices.set(inst, [change]);
+      };
       for (const change of tx.changes) {
         if (change.kind === "truncate") {
+          slices = undefined;
           for (const rel of change.relations) {
             const tKey = `${rel.schema}.${rel.table}`;
             const router = this.tableRouters.get(tKey);
@@ -2116,10 +2197,13 @@ export class LiveQueryManager {
         const rel = change.relation;
         const router = this.tableRouters.get(`${rel.schema}.${rel.table}`);
         if (!router) continue;
-        for (const inst of router.all) {
-          if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
-            affected.add(inst);
+        if (router.cleanHibernated.size > 0) {
+          for (const inst of router.cleanHibernated) {
+            if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
+              affected.add(inst);
+            }
           }
+          router.cleanHibernated.clear();
         }
         if (router.unpartitioned.size === 0 && router.equalityIndex.size === 0) {
           continue;
@@ -2136,31 +2220,38 @@ export class LiveQueryManager {
         }
 
         if (router.equalityIndex.size > 0) {
-          this.collectPartitionedCandidates(
-            router,
-            change,
-            rel,
-            cacheEntry,
-            affected
-          );
+          if ((change.kind !== "insert" && !change.oldRow) ||
+              (change.kind === "update" && change.unchangedToastColumns.size > 0)) {
+            slices = undefined;
+          }
+          this.collectPartitionedCandidates(router, change, rel, cacheEntry, route);
         }
       }
 
       // 3. Execute ONLY the `affected` query circuits while `(sharedHandle, 0)` still holds `B_old`,
-      //    then commit `externalSharedDeltas` ONCE in `finally`!
-      try {
+      //    then commit `externalSharedDeltas` ONCE after them.
+      // Only an error that fails the whole commit gets out of this loop (a storage error).
+      // Nothing more is written then: SQLite may already have rolled the transaction back,
+      // and a write now would run, and stay, outside it (#130).
+      {
         const sharedDeltasArg =
           externalSharedDeltas.size > 0 ? externalSharedDeltas : undefined;
         for (const inst of affected) {
           if (inst.isInvalidated()) continue;
-          if (inst.shouldInvalidateOnTruncate(tx)) {
+          const changes = slices?.get(inst);
+          const routedTx = changes ? { ...tx, changes } : tx;
+          if (inst.shouldInvalidateOnTruncate(routedTx)) {
             truncatedInstances.push(inst);
             this.hardEvictInstance(inst);
             continue;
           }
+          if (!appliedInstances.has(inst)) {
+            appliedInstances.set(inst, inst.captureRollbackPoint());
+          }
           try {
-            inst.applyTransaction(tx, coercedCache, sharedDeltasArg);
+            inst.applyTransaction(routedTx, coercedCache, sharedDeltasArg);
           } catch (err) {
+            if (isStorageWriteError(err)) throw err;
             failing.push({
               inst,
               err: err instanceof Error ? err : new Error(String(err)),
@@ -2181,13 +2272,20 @@ export class LiveQueryManager {
             }
           }
         }
-      } finally {
+      }
+      {
+        for (const entry of activeSharedEntriesForTx) {
+          sharedEntriesWritten.add(entry);
+        }
         for (const [sharedHandle, deltaB] of externalSharedDeltas) {
           this.ivmStore.commitSharedDeltaMap(sharedHandle, deltaB);
         }
         if (tx.lsn > 0n) {
           for (const entry of activeSharedEntriesForTx) {
             if (tx.lsn > entry.lastAppliedLsn) {
+              if (!prevSharedEntryLsns.has(entry)) {
+                prevSharedEntryLsns.set(entry, entry.lastAppliedLsn);
+              }
               entry.lastAppliedLsn = tx.lsn;
             }
             this.ivmStore.updateQueryLastAppliedLsn(
@@ -2224,14 +2322,14 @@ export class LiveQueryManager {
         runBody();
       }
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      // If the outer SQLite transaction rolled back, invalidate all affected shapes so
-      // in-memory state never diverges from SQLite, and clean up truncated shapes.
-      for (const inst of affected) {
-        if (!inst.isInvalidated()) {
-          this.isolateQueryError(inst, error);
-        }
+      // Restore in-memory shared-join replay fences so a rolled-back transaction is
+      // never skipped when Postgres resends it after recovery.
+      for (const [entry, prevLsn] of prevSharedEntryLsns) {
+        entry.lastAppliedLsn = prevLsn;
       }
+      this.globalLastSeenLsn = prevGlobalLastSeenLsn;
+      // Clean up shapes that were already evicted in memory for TRUNCATE so a
+      // rolled-back SQLite transaction cannot rehydrate them as live on restart.
       for (const inst of truncatedInstances) {
         try {
           this.store.deleteShape(inst.handle);
@@ -2239,7 +2337,63 @@ export class LiveQueryManager {
           // Best-effort cleanup
         }
       }
+      // The store failing to write (volume full, I/O error) is not the queries' fault,
+      // and SQLite rolled back the whole transaction. Fail the WAL commit instead:
+      // nothing of it is stored, the LSN is not acknowledged, and Postgres resends it (#130).
+      if (isStorageWriteError(err) && !this.ivmRollsBackWithStore) {
+        // The operator state is in its own database, which committed on its own: the
+        // queries this commit reached would count it again when it is resent. Rebuild
+        // them, and the shared joins it wrote to, from a fresh snapshot instead.
+        const error = err instanceof Error ? err : new Error(String(err));
+        const toDrop = new Set<LiveQueryInstance>(affected);
+        for (const entry of sharedEntriesWritten) {
+          for (const qh of entry.refHandles) {
+            const sub = this.byHandle.get(qh);
+            if (sub) toDrop.add(sub);
+          }
+        }
+        for (const inst of toDrop) {
+          if (!inst.isInvalidated()) this.isolateQueryError(inst, error);
+        }
+        for (const state of affectedInFlightPhase2) {
+          if (state.error === null) state.error = error;
+        }
+        throw err;
+      }
+      if (isStorageWriteError(err)) {
+        // SQLite put back the rows and operator state; put back what it does not hold.
+        for (const [inst, point] of appliedInstances) {
+          if (inst.isInvalidated()) continue;
+          try {
+            inst.discardRolledBackApply(point);
+          } catch (resyncErr) {
+            this.isolateQueryError(
+              inst,
+              resyncErr instanceof Error ? resyncErr : new Error(String(resyncErr))
+            );
+          }
+        }
+        // A query whose snapshot is still loading took this commit's shared-join changes
+        // in memory. Fail that snapshot (503, the client retries) rather than keep them.
+        const storageErr = err instanceof Error ? err : new Error(String(err));
+        for (const state of affectedInFlightPhase2) {
+          if (state.error === null) state.error = storageErr;
+        }
+        throw err;
+      }
+      const error = err instanceof Error ? err : new Error(String(err));
+      // If the outer SQLite transaction rolled back, invalidate all affected shapes so
+      // in-memory state never diverges from SQLite.
+      for (const inst of affected) {
+        if (!inst.isInvalidated()) {
+          this.isolateQueryError(inst, error);
+        }
+      }
       throw err;
+    }
+
+    for (const buf of matchingWalBuffers) {
+      buf.push(tx, coercedCache);
     }
   }
 
@@ -2248,89 +2402,31 @@ export class LiveQueryManager {
     change: Exclude<WalChange, { kind: "truncate" }>,
     rel: RelationInfo,
     cacheEntry: PreCoercedChangeCache,
-    out: Set<LiveQueryInstance>
+    route: (inst: LiveQueryInstance, change: WalChange) => void
   ): void {
-    const addMatchesFromRow = (row: RowData | null): void => {
-      if (!row) return;
-      for (const [col, valMap] of router.equalityIndex) {
-        const v = row[col];
-        if (v === null || v === undefined) continue;
-        const set = valMap.get(canonicalValueKey(v));
-        if (set) {
-          for (const inst of set) out.add(inst);
-        }
-      }
-    };
+    const next = change.kind === "delete" ? null : getCoercedNewRow(change, rel, cacheEntry);
+    const prev = change.kind === "insert" ? null : change.oldRow
+      ? getCoercedOldRow(change, rel, cacheEntry)
+      : getCoercedKeyRow(change, rel, cacheEntry);
 
-    if (change.kind === "insert") {
-      addMatchesFromRow(getCoercedNewRow(change, rel, cacheEntry));
-      return;
-    }
-
-    if (change.kind === "update") {
-      addMatchesFromRow(getCoercedNewRow(change, rel, cacheEntry));
-      if (change.oldRow) {
-        const coercedOld = getCoercedOldRow(change, rel, cacheEntry)!;
-        for (const [col, valMap] of router.equalityIndex) {
-          if (change.unchangedToastColumns.has(col)) {
-            // Unchanged TOAST column already matched via `coercedNew` or broadcast
-            for (const set of valMap.values()) {
-              for (const inst of set) out.add(inst);
-            }
-            continue;
-          }
-          const v = coercedOld[col];
-          if (v === null || v === undefined) continue;
-          const set = valMap.get(canonicalValueKey(v));
-          if (set) {
-            for (const inst of set) out.add(inst);
-          }
+    // Each instance registers in exactly one bucket per table. Visit both
+    // sides of a move, but visit an unchanged bucket only once per WAL op.
+    for (const [col, buckets] of router.equalityIndex) {
+      // Coercion turns absent keys into null, so test the raw key here.
+      if (change.kind !== "insert" && (change.oldRow
+        ? change.kind === "update" && change.unchangedToastColumns.has(col)
+        : change.keyRow?.[col] === undefined)) {
+        for (const bucket of buckets.values()) {
+          for (const inst of bucket) route(inst, change);
         }
-      } else {
-        // `REPLICA IDENTITY DEFAULT` fallback when `oldRow` wasn't sent:
-        // Note: `coerceBaseRow` normalizes missing columns to `null`, so check `change.keyRow[col] !== undefined`!
-        const rawKey = change.keyRow;
-        const coercedKey = getCoercedKeyRow(change, rel, cacheEntry);
-        for (const [col, valMap] of router.equalityIndex) {
-          if (rawKey && rawKey[col] !== undefined && coercedKey) {
-            const v = coercedKey[col];
-            if (v !== null && v !== undefined) {
-              const set = valMap.get(canonicalValueKey(v));
-              if (set) {
-                for (const inst of set) out.add(inst);
-              }
-            }
-          } else {
-            for (const set of valMap.values()) {
-              for (const inst of set) out.add(inst);
-            }
-          }
-        }
+        continue;
       }
-      return;
-    }
-
-    // `delete`
-    if (change.oldRow) {
-      addMatchesFromRow(getCoercedOldRow(change, rel, cacheEntry));
-    } else {
-      const rawKey = change.keyRow;
-      const coercedKey = getCoercedKeyRow(change, rel, cacheEntry);
-      for (const [col, valMap] of router.equalityIndex) {
-        if (rawKey && rawKey[col] !== undefined && coercedKey) {
-          const v = coercedKey[col];
-          if (v !== null && v !== undefined) {
-            const set = valMap.get(canonicalValueKey(v));
-            if (set) {
-              for (const inst of set) out.add(inst);
-            }
-          }
-        } else {
-          for (const set of valMap.values()) {
-            for (const inst of set) out.add(inst);
-          }
-        }
-      }
+      const after = next?.[col];
+      const before = prev?.[col];
+      const to = after == null ? undefined : buckets.get(canonicalValueKey(after));
+      const from = before == null ? undefined : buckets.get(canonicalValueKey(before));
+      if (to) for (const inst of to) route(inst, change);
+      if (from && from !== to) for (const inst of from) route(inst, change);
     }
   }
 
@@ -2341,6 +2437,7 @@ export class LiveQueryManager {
   public invalidateQueriesForRelations(
     relations: Iterable<{ oid?: number; schema: string; table: string }>
   ): void {
+    this.pendingRelations.clear();
     const keysToInvalidate = new Set<string>();
     for (const rel of relations) {
       keysToInvalidate.add(`${rel.schema}.${rel.table}`);
@@ -2368,6 +2465,7 @@ export class LiveQueryManager {
    */
   public resetAllShapes(newBaselineLsn?: bigint): number {
     this.resetEpoch++;
+    this.pendingRelations.clear();
     if (newBaselineLsn !== undefined && newBaselineLsn > this.globalLastSeenLsn) {
       this.globalLastSeenLsn = newBaselineLsn;
     }
@@ -2386,6 +2484,7 @@ export class LiveQueryManager {
 
   public resetAllQueries(newBaselineLsn?: bigint): number {
     this.resetEpoch++;
+    this.pendingRelations.clear();
     if (newBaselineLsn !== undefined) {
       this.globalLastSeenLsn = newBaselineLsn;
     }
@@ -2427,9 +2526,75 @@ export class LiveQueryManager {
   }
 
   /**
+   * The relations the live queries being served were built on, for `SchemaWatcher` to
+   * compare with the catalog now. Queries still taking their snapshot are left out.
+   */
+  public relationsInUse(): RelationInfo[] {
+    const out: RelationInfo[] = [];
+    for (const inst of this.byHandle.values()) {
+      if (inst.isInvalidated() || !inst.isInitialized()) continue;
+      for (const rel of inst.getTableRelations()) out.push(rel);
+    }
+    return out;
+  }
+
+  /**
+   * Partitions that joined a partitioned table empty since the live queries on it were
+   * built (`SchemaWatcher`): nothing was missed, so they become part of the relation those
+   * queries were built on, in memory and in the store, and a restart does not take their
+   * replicated rows for rows that were never replicated.
+   */
+  public adoptEmptyPartitions(
+    relation: RelationInfo,
+    added: Array<{ oid: number; schema: string; table: string }>
+  ): void {
+    const users = [...this.byHandle.values()].filter(
+      (inst) => !inst.isInvalidated() && inst.getTableRelations().includes(relation)
+    );
+    if (users.length === 0) return;
+    const children = [...(relation.children ?? [])];
+    for (const p of added) {
+      if (!children.some((c) => c.oid === p.oid)) {
+        children.push({ oid: p.oid, schema: p.schema, table: p.table });
+      }
+    }
+    // The object every fence on it holds (and maybe shapes too), so it is changed in place.
+    relation.children = children;
+    for (const inst of users) {
+      try {
+        inst.saveAdoptedPartitions(relation);
+      } catch {
+        // Not saved: the next start may drop this query (409) for nothing, never keep bad rows.
+      }
+    }
+  }
+
+  /**
+   * Invalidates the live queries built on one of `relations` (the objects `relationsInUse`
+   * gave out, compared by identity) because the table no longer looks like that
+   * (`SchemaWatcher`). Queries on the same table built after the change hold another
+   * relation, already in its new form, and are kept.
+   */
+  public invalidateQueriesBuiltOn(relations: Iterable<RelationInfo>): void {
+    const stale = new Set(relations);
+    if (stale.size === 0) return;
+    this.pendingRelations.clear();
+    for (const inst of [...this.byHandle.values()]) {
+      if (inst.isInvalidated()) continue;
+      const rel = inst.getTableRelations().find((r) => stale.has(r));
+      if (!rel) continue;
+      this.isolateQueryError(
+        inst,
+        new Error(`Schema changed on referenced table "${rel.schema}.${rel.table}"`)
+      );
+    }
+  }
+
+  /**
    * Invalidates live queries referencing a table whose schema changed (`ALTER TABLE`).
    */
   public handleSchemaChange(evt: SchemaChangeEvent): void {
+    this.pendingRelations.clear();
     const keys = new Set<string>([
       `${evt.current.schema}.${evt.current.table}`,
     ]);
@@ -2541,7 +2706,11 @@ export class LiveQueryManager {
   // ==========================================================================
 
   private enforceMaxActiveQueries(exemptHandle?: string): void {
-    if (this.maxActiveQueries === undefined || this.maxActiveQueries <= 0) {
+    if (
+      this.maxActiveQueries === undefined ||
+      this.maxActiveQueries <= 0 ||
+      this.byHandle.size <= this.maxActiveQueries
+    ) {
       return;
     }
 
@@ -2572,10 +2741,26 @@ export class LiveQueryManager {
     }
   }
 
+  private addToCleanHibernated(inst: LiveQueryInstance): void {
+    if (!inst.isHibernated() || inst.isDirtyWhileHibernated()) return;
+    for (const qt of inst.baseTables) {
+      const router = this.tableRouters.get(`${qt.schema}.${qt.table}`);
+      router?.cleanHibernated.add(inst);
+    }
+  }
+
+  private removeFromCleanHibernated(inst: LiveQueryInstance): void {
+    for (const qt of inst.baseTables) {
+      const router = this.tableRouters.get(`${qt.schema}.${qt.table}`);
+      router?.cleanHibernated.delete(inst);
+    }
+  }
+
   private hibernateInstanceInternal(inst: LiveQueryInstance): boolean {
     const ok = inst.hibernate();
     if (ok) {
       this.detachSharedJoinsForHandle(inst.handle);
+      this.addToCleanHibernated(inst);
     }
     return ok;
   }
@@ -2586,10 +2771,12 @@ export class LiveQueryManager {
 
     // Instant 0-query wake for clean stateless queries!
     if (inst.tryWakeCleanStatelessHibernation()) {
+      this.removeFromCleanHibernated(inst);
       return;
     }
 
     await this.wakeWithSnapshotSlot(inst, false);
+    this.removeFromCleanHibernated(inst);
   }
 
   /**
@@ -3031,6 +3218,7 @@ export class LiveQueryManager {
       if (queued) return queued;
       if (!this.hasFreeSnapshotSlot()) {
         // Every slot is taken: wait in line (#163).
+        if (shapeConfig) this.validatedRelations.delete(shapeConfig);
         const shared = this.waitForSnapshotSlot().then(() =>
           this.ensureInstanceWithSnapshotSlot(
             queryKey,
@@ -3142,11 +3330,13 @@ export class LiveQueryManager {
     let publishedPreSnapshot = false;
     if (parsed.baseTables.length > 0 && this.snapshotProvider.getRelationInfo) {
       const preRels: PublishedRelation[] = [];
+      const validated = shapeConfig && this.validatedRelations.get(shapeConfig);
+      if (shapeConfig) this.validatedRelations.delete(shapeConfig);
       for (const qt of parsed.baseTables) {
-        const rel = await this.snapshotProvider.getRelationInfo(
-          qt.schema,
-          qt.table
-        );
+        const rel = validated?.epoch === expectedEpoch &&
+          validated.relation.schema === qt.schema && validated.relation.table === qt.table
+          ? validated.relation
+          : await this.readRelation(qt.schema, qt.table, "publish");
         if (rel) {
           this.recordKnownRelation(rel);
           preRels.push({ oid: rel.oid, schema: rel.schema, table: rel.table });
@@ -3315,12 +3505,7 @@ export class LiveQueryManager {
       );
 
     const seenStatelessKeys = new Set<string>();
-    const statelessRehydrateOps: Array<{
-      operation: "insert" | "update";
-      key: string;
-      value: RowData;
-      oldValue?: RowData;
-    }> = [];
+    const statelessRehydrateOps: Array<StatelessRehydrateOp> = [];
 
     if (canStreamDirect && this.snapshotProvider.queryTableSnapshotStream) {
       // Seed provisional relation metadata; exact LSN / pgSnapshot per table updates as streams run!
@@ -4049,6 +4234,10 @@ export class LiveQueryManager {
       });
       inst.advanceGlobalLastSeenLsn(walBuf.getMaxSeenLsn());
     } catch (err) {
+      // Also for a storage failure (#130): these transactions were buffered while the
+      // snapshot ran and Postgres will not send them again, so a query that keeps running
+      // without them is missing changes for good. Drop it (409 for its followers); the
+      // error still reaches the caller, which answers a storage failure with 503.
       const error = err instanceof Error ? err : new Error(String(err));
       if (this.byHandle.get(inst.handle) === inst) {
         this.isolateQueryError(inst, error);
@@ -4468,10 +4657,14 @@ export class LiveQueryManager {
           unpartitioned: new Set(),
           equalityIndex: new Map(),
           all: new Set(),
+          cleanHibernated: new Set(),
         };
         this.tableRouters.set(tKey, router);
       }
       router.all.add(inst);
+      if (inst.isHibernated() && !inst.isDirtyWhileHibernated()) {
+        router.cleanHibernated.add(inst);
+      }
 
       // Shared right-hand equijoin tables route WAL mutations in `O(1)` via `ivm_shared_key_subs`!
       if (sharedTables.has(tKey)) {
@@ -4549,6 +4742,7 @@ export class LiveQueryManager {
       if (!router) continue;
       router.all.delete(inst);
       router.unpartitioned.delete(inst);
+      router.cleanHibernated.delete(inst);
 
       const binding = eqBindings?.get(tKey);
       if (binding) {
@@ -4856,7 +5050,8 @@ export class LiveQueryManager {
           }
         }
 
-        if (persistedIvm && persistedIvm.queryKey === meta.shapeKey) {
+        const canRestore = persistedIvm && persistedIvm.queryKey === meta.shapeKey;
+        if (canRestore) {
           for (const f of persistedIvm.fences) {
             this.recordKnownRelation(f.relation);
           }
@@ -4875,34 +5070,38 @@ export class LiveQueryManager {
               shapeConfig = { ...shapeConfig, whereFilter: restored.filter };
             }
           }
-          const pushdowns = extractTablePushdownPredicates({
-            parsed,
-            params,
-            defaultSchema: schema,
-            knownRelations: this.knownRelationsByName,
-          });
-          this.pushdownsByHandle.set(handle, pushdowns);
+        }
 
-          const inst = new LiveQueryInstance({
-            handle,
-            queryKey: meta.shapeKey,
-            sql: parsed.sql,
-            params,
-            defaultSchema: schema,
-            baseTables: parsed.baseTables,
-            store: this.store,
-            ivmStore: this.ivmStore,
-            enableSharedRightJoin: true,
-            parsedSelect: parsed,
-            pushdownByTable: pushdowns,
-            chunkBytesThreshold:
-              meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
-            autoCompactThreshold: this.autoCompactThreshold,
-            autoCompactKeepTail: this.autoCompactKeepTail,
-            maxQueryWorkBudget: this.maxQueryWorkBudget,
-            shapeConfig,
-          });
+        const pushdowns = extractTablePushdownPredicates({
+          parsed,
+          params,
+          defaultSchema: schema,
+          knownRelations: this.knownRelationsByName,
+        });
+        this.pushdownsByHandle.set(handle, pushdowns);
 
+        const createInstance = () => new LiveQueryInstance({
+          handle,
+          queryKey: meta.shapeKey,
+          sql: parsed.sql,
+          params,
+          defaultSchema: schema,
+          baseTables: parsed.baseTables,
+          store: this.store,
+          ivmStore: this.ivmStore,
+          enableSharedRightJoin: true,
+          parsedSelect: parsed,
+          pushdownByTable: pushdowns,
+          chunkBytesThreshold:
+            meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
+          autoCompactThreshold: this.autoCompactThreshold,
+          autoCompactKeepTail: this.autoCompactKeepTail,
+          maxQueryWorkBudget: this.maxQueryWorkBudget,
+          shapeConfig,
+        });
+
+        if (canRestore) {
+          const inst = createInstance();
           if (
             inst.rehydrateFromPersistedIvmState(persistedIvm) &&
             this.tryRestoreSharedJoinsFromDisk(inst, pushdowns)
@@ -4929,35 +5128,9 @@ export class LiveQueryManager {
           }
         }
 
-        // Fallback: Streaming pushed-down snapshot reconciliation against `ShapeLogStore`
-        const pushdowns = extractTablePushdownPredicates({
-          parsed,
-          params,
-          defaultSchema: schema,
-          knownRelations: this.knownRelationsByName,
-        });
-        this.pushdownsByHandle.set(handle, pushdowns);
-
-        const inst = new LiveQueryInstance({
-          handle,
-          queryKey: meta.shapeKey,
-          sql: parsed.sql,
-          params,
-          defaultSchema: schema,
-          baseTables: parsed.baseTables,
-          store: this.store,
-          ivmStore: this.ivmStore,
-          enableSharedRightJoin: true,
-          parsedSelect: parsed,
-          pushdownByTable: pushdowns,
-          chunkBytesThreshold:
-            meta.chunkBytesThreshold ?? this.chunkBytesThreshold,
-          autoCompactThreshold: this.autoCompactThreshold,
-          autoCompactKeepTail: this.autoCompactKeepTail,
-          maxQueryWorkBudget: this.maxQueryWorkBudget,
-          shapeConfig,
-        });
-
+        // A failed restore may have populated part of the circuit. Reconcile
+        // the fallback snapshot with a fresh instance and the same predicates.
+        const inst = createInstance();
         const walBuf = this.createInFlightWalBuffer(
           parsed.baseTables.map((qt) => `${qt.schema}.${qt.table}`),
           pushdowns,

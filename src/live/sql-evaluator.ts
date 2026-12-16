@@ -12,6 +12,7 @@ import type {
   TypeName,
   WindowDef,
 } from "libpg-query";
+import type { RowData } from "../types.ts";
 import { JSON_NULL, pgArrayParser } from "../pg/oids.ts";
 import {
   codePointLength,
@@ -404,6 +405,20 @@ export function canonicalValueKey(val: unknown): string {
     return `O:{${entries.join(",")}}`;
   }
   return `U:${String(val)}`;
+}
+
+/** Compare output rows without serializing unchanged values or wire strings. */
+export function shallowEqualRows(a: RowData, b: RowData): boolean {
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  for (const k of keys) {
+    const x = a[k];
+    const y = b[k];
+    if (x === y) continue;
+    if (typeof x === "string" && typeof y === "string") return false;
+    if (canonicalValueKey(x) !== canonicalValueKey(y)) return false;
+  }
+  return true;
 }
 
 export function containsAnyNull(val: unknown): boolean {

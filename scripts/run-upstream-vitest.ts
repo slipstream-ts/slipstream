@@ -15,7 +15,7 @@ import net from "node:net";
 import path from "node:path";
 import { startElectricServer } from "../src/http/server.ts";
 import { parsePostgresUrl, PostgresWireClient } from "../src/pg/wire.ts";
-import { UPSTREAM_CLIENT_DIR, UPSTREAM_PG_PORT } from "./upstream-config.ts";
+import { checkUpstreamSsePatch, UPSTREAM_CLIENT_DIR, UPSTREAM_PG_PORT } from "./upstream-config.ts";
 
 interface CachedEntry {
   status: number;
@@ -350,6 +350,7 @@ async function main() {
     );
     process.exit(1);
   }
+  checkUpstreamSsePatch();
   const electricPort = Number(process.env.ELECTRIC_TEST_PORT ?? "3300");
   const proxyPort = Number(process.env.ELECTRIC_PROXY_PORT ?? "3302");
 

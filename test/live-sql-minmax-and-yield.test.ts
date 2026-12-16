@@ -1345,7 +1345,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
     }
 
     // Boot upgraded server: detects `usesTopK` with legacy missing `planSignature`, rebuilds `ivm_topk_entries`
-    // cleanly under `sk3`, and properly retracts `NaN` on subsequent WAL DELETE!
+    // cleanly under `sk6`, and properly retracts `NaN` on subsequent WAL DELETE!
     const snapsBeforeBoot = snaps;
     const store2 = new SqliteShapeLogStore(dbPath);
     const manager2 = new LiveQueryManager({ store: store2, snapshotProvider });
@@ -1358,7 +1358,7 @@ describe("O(log U) B-Tree MIN/MAX & Cooperative Snapshot Event-Loop Yielding", (
         manager2
           .getIvmStore()
           .getQueryState(origHandle)
-          ?.planSignature?.includes("TK1:sk5")
+          ?.planSignature?.includes("TK1:sk6")
       );
 
       await manager2.applyTransaction({

@@ -231,13 +231,34 @@ function adaptMockStreamForPg(stream: PgTransportStream): PgTransportStream {
   if (typeof s.setKeepAlive !== "function") {
     s.setKeepAlive = () => s;
   }
-  if (typeof s.connect !== "function") {
+  if (typeof s.connect !== "function" || (s as unknown as { readyState?: string }).readyState === "open") {
     s.connect = () => {
       queueMicrotask(() => s.emit("connect"));
       return s;
     };
   }
   return s;
+}
+
+/** Message prefix of `PostgresConnectionError`, kept when an error crosses a worker boundary. */
+export const POSTGRES_CONNECTION_ERROR_PREFIX = "PostgreSQL connection failed: ";
+
+/**
+ * Opening a connection to Postgres failed before it could run anything: the TCP connect,
+ * the TLS negotiation or handshake, or the startup exchange broke. The cause is kept for
+ * logs (`cause`, and `code` when it had one). It is never the fault of a client request,
+ * so callers answer it as the database being unavailable.
+ */
+export class PostgresConnectionError extends Error {
+  public readonly code?: string;
+
+  constructor(cause: unknown) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    super(POSTGRES_CONNECTION_ERROR_PREFIX + message, { cause });
+    this.name = "PostgresConnectionError";
+    const code = (cause as { code?: unknown } | null)?.code;
+    if (typeof code === "string") this.code = code;
+  }
 }
 
 /**
@@ -261,7 +282,15 @@ class CopyBothFrameQueue {
   private waiterHead = 0;
   private closedError: Error | null = null;
 
+  // Charge for frame objects too, so tiny messages also apply backpressure.
+  // Finish the current socket chunk before pausing. An incomplete frame
+  // must keep reading until it can be delivered.
+  private backlogBytes = 0;
+  private paused = false;
+  private readonly socket: PgTransportStream;
+
   constructor(socket: PgTransportStream) {
+    this.socket = socket;
     socket.on("data", (chunk: Buffer | Uint8Array) => {
       const view =
         chunk instanceof Uint8Array
@@ -388,6 +417,11 @@ class CopyBothFrameQueue {
       waiter.resolve(frame);
     } else {
       this.frameQueue.push(frame);
+      this.backlogBytes += frame.payload.byteLength + 128;
+      if (!this.paused && this.backlogBytes >= 4 * 1024 * 1024) {
+        this.paused = true;
+        this.socket.pause();
+      }
     }
   }
 
@@ -410,6 +444,11 @@ class CopyBothFrameQueue {
       } else if (this.frameHead > 256 && this.frameHead * 2 >= this.frameQueue.length) {
         this.frameQueue = this.frameQueue.slice(this.frameHead);
         this.frameHead = 0;
+      }
+      this.backlogBytes -= frame.payload.byteLength + 128;
+      if (this.paused && this.backlogBytes <= 1024 * 1024) {
+        this.paused = false;
+        if (!this.closedError && !this.socket.destroyed) this.socket.resume();
       }
       return Promise.resolve(frame);
     }
@@ -485,6 +524,9 @@ export class PostgresWireClient {
   private pgClient: pg.ClientBase | null = null;
   private ownedClient = true;
   private copyBothSocket: PgTransportStream | null = null;
+  private closedBeforeConnect = false;
+  private pendingConnectClient: pg.Client | null = null;
+  private pendingConnectStream: PgTransportStream | null = null;
   public serverParameters: Record<string, string> = {};
   public backendProcessId = 0;
   public backendSecretKey = 0;
@@ -548,6 +590,20 @@ export class PostgresWireClient {
   }
 
   async connect(): Promise<void> {
+    try {
+      await this.connectAndStart();
+    } catch (err) {
+      const wrapped = wrapPgError(err);
+      // A Postgres error during startup (bad password, missing database, too many
+      // connections) keeps its SQLSTATE; anything else is the connection itself failing.
+      if (wrapped instanceof PostgresQueryError || wrapped instanceof PostgresConnectionError) {
+        throw wrapped;
+      }
+      throw new PostgresConnectionError(wrapped);
+    }
+  }
+
+  private async connectAndStart(): Promise<void> {
     const mode = this.config.sslMode ?? "disable";
     const tryConnect = async (
       ssl: boolean | tls.ConnectionOptions,
@@ -558,6 +614,11 @@ export class PostgresWireClient {
         : this.config.streamFactory
           ? adaptMockStreamForPg(await this.config.streamFactory())
           : undefined;
+      if (this.closedBeforeConnect) {
+        if (stream && !stream.destroyed) stream.destroy();
+        throw new Error("PostgresWireClient connection abandoned (closed during connect)");
+      }
+      this.pendingConnectStream = stream ?? null;
 
       const clientConfig: pg.ClientConfig & { replication?: string } = {
         host: this.config.host,
@@ -572,6 +633,7 @@ export class PostgresWireClient {
       };
 
       const client = new pg.Client(clientConfig);
+      this.pendingConnectClient = client;
       // Prevent unhandled EventEmitter errors on async server disconnects
       client.on("error", () => {});
       const internals = client as unknown as PgClientInternals;
@@ -582,7 +644,17 @@ export class PostgresWireClient {
         }
       });
 
-      await client.connect();
+      try {
+        await client.connect();
+      } finally {
+        if (this.pendingConnectClient === client) this.pendingConnectClient = null;
+        if (this.pendingConnectStream === stream) this.pendingConnectStream = null;
+      }
+      if (this.closedBeforeConnect) {
+        const sock = internals.connection?.stream;
+        if (sock && !sock.destroyed) sock.destroy();
+        throw new Error("PostgresWireClient connection abandoned (closed during connect)");
+      }
       return client;
     };
 
@@ -1078,6 +1150,18 @@ export class PostgresWireClient {
   }
 
   async close(): Promise<void> {
+    this.closedBeforeConnect = true;
+    if (this.pendingConnectClient) {
+      const pending = this.pendingConnectClient;
+      this.pendingConnectClient = null;
+      const sock = (pending as unknown as PgClientInternals).connection?.stream;
+      if (sock && !sock.destroyed) sock.destroy();
+    }
+    if (this.pendingConnectStream) {
+      const sock = this.pendingConnectStream;
+      this.pendingConnectStream = null;
+      if (!sock.destroyed) sock.destroy();
+    }
     if (this.copyBothSocket) {
       const sock = this.copyBothSocket;
       this.copyBothSocket = null;
@@ -1433,6 +1517,24 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
     return this.poolReadyPromise;
   }
 
+  /**
+   * Takes a connection from the pool. A failure here is opening a connection (TCP, TLS,
+   * startup), so it is reported like `PostgresWireClient.connect` reports it: a Postgres
+   * error keeps its SQLSTATE, anything else becomes `PostgresConnectionError` (#82).
+   */
+  private async checkoutPoolClient(): Promise<pg.PoolClient> {
+    try {
+      const pool = await this.getOrCreatePool();
+      return await pool.connect();
+    } catch (err) {
+      const wrapped = wrapPgError(err);
+      if (wrapped instanceof PostgresQueryError || wrapped instanceof PostgresConnectionError) {
+        throw wrapped;
+      }
+      throw new PostgresConnectionError(wrapped);
+    }
+  }
+
   private async withClient<T>(
     fn: (client: PostgresWireClient) => Promise<T>
   ): Promise<T> {
@@ -1451,8 +1553,7 @@ export class PostgresSnapshotProvider implements SnapshotProvider {
       }
     }
 
-    const pool = await this.getOrCreatePool();
-    const poolClient = await pool.connect();
+    const poolClient = await this.checkoutPoolClient();
     let releaseErr: Error | undefined;
     const onClientError = (err: Error) => {
       releaseErr = err instanceof Error ? err : new Error(String(err));

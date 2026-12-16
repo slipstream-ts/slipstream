@@ -47,6 +47,7 @@ describe("a second instance on old storage waits for the slot before resetting (
     await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
     await admin.query(`DROP PUBLICATION IF EXISTS "${pubName}"`).catch(() => {});
     await admin.query(`DROP TABLE IF EXISTS ${table}`).catch(() => {});
+    await admin.query(`DROP TABLE IF EXISTS ${table}_noise`).catch(() => {});
     await admin.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
@@ -120,7 +121,7 @@ describe("a second instance on old storage waits for the slot before resetting (
     return (r[0]?.rows.length ?? 0) > 0;
   }
 
-  it("leaves the serving instance's publication alone, then resets on takeover", async () => {
+  it("leaves the serving instance's publication alone, then resets on takeover", { timeout: 60_000 }, async () => {
     let a: RunningElectricServer | null = await start("a");
     let b: RunningElectricServer | null = null;
     try {
@@ -178,7 +179,7 @@ describe("a second instance on old storage waits for the slot before resetting (
       await a?.stop().catch(() => {});
     }
   });
-  it("an instance that loses the slot on a reconnect leaves the new holder alone", async () => {
+  it("an instance that loses the slot on a reconnect leaves the new holder alone", { timeout: 60_000 }, async () => {
     let a: RunningElectricServer | null = null;
     let b: RunningElectricServer | null = null;
     try {
@@ -187,6 +188,12 @@ describe("a second instance on old storage waits for the slot before resetting (
       const onA = await readAll(a);
       b = await start("rb");
       await sleep(500);
+      // Writes elsewhere in the database move the slot past the position B recorded
+      // when it started (A confirms idle keepalive positions). B has nothing stored,
+      // so taking the slot over must not log a reset.
+      await admin.query(`CREATE TABLE ${table}_noise (id serial PRIMARY KEY)`);
+      for (let i = 0; i < 20; i++) await admin.query(`INSERT INTO ${table}_noise DEFAULT VALUES`);
+      await sleep(2_500);
 
       // Cut the serving connection until B wins the race for the slot.
       const linesBefore = logLines.length;

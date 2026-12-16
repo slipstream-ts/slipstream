@@ -31,7 +31,7 @@ export function AuthGate({ error, onSubmit }: AuthGateProps) {
             </svg>
           </div>
           <div>
-            <div className="auth-title">electric-ts // Status Console</div>
+            <div className="auth-title">Slipstream // Status Console</div>
             <div className="mono auth-subtitle">AUTHENTICATION REQUIRED</div>
           </div>
         </div>

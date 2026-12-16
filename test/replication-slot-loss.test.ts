@@ -11,7 +11,7 @@
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import net from "node:net";
+import { LIVE_PG_URL as PG_URL, probeLivePostgres } from "./live-pg.ts";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -21,20 +21,7 @@ import {
 } from "../src/http/server.ts";
 import { PostgresWireClient } from "../src/pg/wire.ts";
 
-const PG_URL =
-  process.env.DATABASE_URL ??
-  "postgresql://postgres:password@127.0.0.1:5432/electric";
-
-const pgAvailable = await new Promise<boolean>((resolve) => {
-  const sock = net.createConnection({ host: "127.0.0.1", port: 5432 });
-  const done = (ok: boolean) => {
-    sock.destroy();
-    resolve(ok);
-  };
-  sock.setTimeout(600, () => done(false));
-  sock.once("connect", () => done(true));
-  sock.once("error", () => done(false));
-});
+const pgAvailable = await probeLivePostgres();
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

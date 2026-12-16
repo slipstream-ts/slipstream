@@ -62,7 +62,7 @@ describe("Built-in /dashboard status page", () => {
         /default-src 'none'; script-src 'self'; style-src 'self'/
       );
       const html = await htmlRes.text();
-      assert.match(html, /electric-ts/);
+      assert.match(html, /Slipstream/);
       assert.match(html, /\/dashboard\/app\.js/);
       assert.match(html, /\/dashboard\/app\.css/);
       assert.doesNotMatch(html, /top-secret-token/);

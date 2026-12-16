@@ -63,6 +63,8 @@ export interface LoadTimelinePoint {
   t: number;
   rssMb: number;
   anonRssMb: number;
+  activeSse: number;
+  slotActive: boolean;
   walLagMb: number;
   retainedWalMb: number;
   delivered: number;
@@ -343,6 +345,8 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
             t: Date.now() - t0,
             rssMb: rssKb / 1024,
             anonRssMb: anonRssKb / 1024,
+            activeSse: followers.reduce((n, f) => n + Number(f.sseConnected), 0),
+            slotActive: wal.active,
             walLagMb: wal.walLagMb,
             retainedWalMb: wal.retainedWalMb,
             delivered,

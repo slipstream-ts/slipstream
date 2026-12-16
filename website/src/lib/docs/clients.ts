@@ -16,7 +16,7 @@ export const CLIENTS_GROUP: DocGroup = {
       blocks: [
         {
           type: "paragraph",
-          text: "Point **TanStack DB** (`@tanstack/react-db` + `@tanstack/electric-db-collection`) at `/v1/query` to stream arbitrary live SQL (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`) directly into reactive client collections. `electric-ts` maintains your query incrementally on the server and pushes minimal diffs over HTTP/2.",
+          text: "Point **TanStack DB** (`@tanstack/react-db` + `@tanstack/electric-db-collection`) at `/v1/query` to stream arbitrary live SQL (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`) directly into reactive client collections. Slipstream maintains your query incrementally on the server and pushes minimal diffs over HTTP/2.",
         },
         {
           type: "heading",
@@ -61,7 +61,6 @@ export const todosCollection = createCollection(
       headers: {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
-      liveSse: true,
     },
   })
 );
@@ -107,7 +106,6 @@ export function Todos() {
       headers: {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
-      liveSse: true,
     },
     onInsert: ({ transaction }) => post("/api/todos", transaction.mutations),
     onUpdate: ({ transaction }) => patch("/api/todos", transaction.mutations),
@@ -194,7 +192,7 @@ export function Todos() {
           type: "callout",
           variant: "note",
           title: "Need a lightweight hook without TanStack DB?",
-          text: "If you just want a read-only React hook with zero extra packages, `electric-ts` also ships `electric-ts/react` (`useLiveQuery`) and `electric-ts/client` (`LiveQueryStream`).",
+          text: "Use `useLiveQuery` from `slipstream-ts/react` for a read-only query. The built-in React hooks and `slipstream-ts` streams fetch a JSON snapshot, then use Server-Sent Events (SSE) by default for both queries and shapes. Set `liveSse: false` for long polling. TanStack DB uses its own Electric client and transport defaults.",
         },
       ],
     },
@@ -246,7 +244,6 @@ export const todosCollection = createCollection(
       headers: {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
-      liveSse: true,
     },
   })
 );
@@ -294,7 +291,6 @@ export function Todos() {
       headers: {
         Authorization: async () => \`Bearer \${await getAccessToken()}\`,
       },
-      liveSse: true,
     },
     onInsert: ({ transaction }) => post("/api/todos", transaction.mutations),
     onUpdate: ({ transaction }) => patch("/api/todos", transaction.mutations),
@@ -397,7 +393,7 @@ export function TodosView() {
         },
         {
           type: "paragraph",
-          text: "`electric-ts` passes 100% (699/699) of the upstream `@electric-sql/client` v1 test suite. Existing apps using `@electric-sql/client` (`ShapeStream`, `Shape`) or `@electric-sql/react` (`useShape`) only need to swap the `url` to point at `electric-ts`.",
+          text: "Slipstream passes 100% (699/699) of the upstream `@electric-sql/client` v1 test suite. Existing apps using `@electric-sql/client` (`ShapeStream`, `Shape`) or `@electric-sql/react` (`useShape`) only need to swap the `url` to point at Slipstream.",
         },
       ],
     },

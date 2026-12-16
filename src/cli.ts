@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * CLI entry point for running `electric-ts` as a standalone Node.js 24+ sync service.
+ * CLI entry point for running `Slipstream` as a standalone Node.js 24+ sync service.
  */
 
 import {
@@ -115,7 +115,7 @@ export function resolveTlsConfig(options: {
 async function main(): Promise<void> {
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
-      `Usage: electric-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --auth <file>            Path to auth/scoping module (auto-discovers electric.auth.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_AUTH            Optional path to auth module (or auto-discovers electric.auth.ts)\n  ELECTRIC_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_AUTH or ELECTRIC_INSECURE=true)\n  ELECTRIC_DASHBOARD       Enable/disable built-in /dashboard status UI (default: on when ELECTRIC_SECRET is set)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  ELECTRIC_TLS_CERT        Path to TLS certificate PEM file\n  ELECTRIC_TLS_KEY         Path to TLS private key PEM file\n  ELECTRIC_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
+      `Usage: slipstream-ts [--auth <file>] [--https] [--tls-cert <path> --tls-key <path>]\n\nOptions:\n  --auth <file>            Path to auth/scoping module (auto-discovers electric.auth.ts)\n  --https                  Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  --tls-cert <path>        Path to TLS certificate PEM file\n  --tls-key <path>         Path to TLS private key PEM file\n\nEnvironment:\n  DATABASE_URL             PostgreSQL connection URL (required)\n  ELECTRIC_AUTH            Optional path to auth module (or auto-discovers electric.auth.ts)\n  ELECTRIC_CORS_ORIGIN     Allowed CORS origin(s), comma-separated (default: *)\n  ELECTRIC_SECRET          Bearer/query secret (required unless ELECTRIC_AUTH or ELECTRIC_INSECURE=true)\n  ELECTRIC_DASHBOARD       Enable/disable built-in /dashboard status UI (default: on when ELECTRIC_SECRET is set)\n  ELECTRIC_INSECURE=true   Disable secret check for local dev\n  ELECTRIC_HTTPS=true      Enable HTTPS + HTTP/2 (auto-detects local mkcert certs)\n  ELECTRIC_TLS_CERT        Path to TLS certificate PEM file\n  ELECTRIC_TLS_KEY         Path to TLS private key PEM file\n  ELECTRIC_HTTP2=false     Disable HTTP/2 listener support (enabled by default)\n  ELECTRIC_STORAGE_DIR     Directory for shapes.sqlite (default: /data or ./data)\n  PORT                     HTTP/HTTPS port (default: 3000)`
     );
     process.exit(0);
   }
@@ -257,7 +257,7 @@ async function main(): Promise<void> {
   console.log(
     JSON.stringify({
       level: "info",
-      msg: "electric-ts sync service listening",
+      msg: "Slipstream sync service listening",
       url: server.url,
       ...(dashboardEnabled ? { dashboard: `${server.url}/dashboard` } : {}),
       protocols: http2Enabled
@@ -286,7 +286,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     const startedAt = Date.now();
     console.log(
-      JSON.stringify({ level: "info", msg: "shutting down electric-ts", signal })
+      JSON.stringify({ level: "info", msg: "shutting down Slipstream", signal })
     );
     const forceTimer = setTimeout(() => {
       console.log(
@@ -314,7 +314,7 @@ async function main(): Promise<void> {
     console.log(
       JSON.stringify({
         level: "info",
-        msg: "electric-ts stopped",
+        msg: "Slipstream stopped",
         durationMs: Date.now() - startedAt,
       })
     );

@@ -239,7 +239,7 @@ export function App() {
           <ShapesTable stats={stats} onCompact={handleCompact} onDelete={handleDelete} />
 
           <div className="footer-bar">
-            <span>electric-ts · Built-in Status Console</span>
+            <span>Slipstream · Built-in Status Console</span>
             <span>
               Last updated: {new Date(stats.now).toLocaleTimeString([], { hour12: false })}
             </span>
@@ -247,7 +247,7 @@ export function App() {
         </main>
       ) : (
         <main className="frame">
-          <div className="empty-state">Connecting to electric-ts status API…</div>
+          <div className="empty-state">Connecting to Slipstream status API…</div>
         </main>
       )}
     </>
