@@ -575,6 +575,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     shape(`ARRAY['x', ch]::text = '{x,"a  "}'`),
     shape(`ARRAY[ch]::bpchar[]::text = '{"a  "}'`),
     shape(`ARRAY[ARRAY[ch]]::text = '{{"a  "}}'`),
+    valueQuery(`SELECT id, (to_json(first_value(ARRAY[ROW(ch)]) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (to_json(lag(ARRAY[ROW(ch)], 0) OVER (ORDER BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery("SELECT id, (first_value(ARRAY[ROW(ch)]) OVER (PARTITION BY id) = ARRAY[ROW(ch)])::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    valueQuery("SELECT id, (first_value(ARRAY[ROW(ch)]) OVER (PARTITION BY id) = ARRAY[ROW('a'::char(2))])::text AS v FROM {t} WHERE ch IS NOT NULL"),
     // A recursive CTE keeps the char(n) type of its anchor's columns.
     query("WITH RECURSIVE r(id, c) AS (SELECT id, ch FROM {t} UNION ALL SELECT id + 100, c FROM r WHERE id < 100) SELECT id FROM r WHERE c = 'a'"),
     valueQuery("WITH RECURSIVE r(id, c) AS (SELECT id, ch FROM {t} UNION ALL SELECT id + 100, c FROM r WHERE id < 100) SELECT id, c AS v FROM r", true),

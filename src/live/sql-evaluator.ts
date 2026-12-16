@@ -1081,20 +1081,11 @@ export function evalSqlExpr(
     // A char(n) group key or result is stored padded (for output) and read without padding,
     // and so are the elements of a char(n)[] one.
     const slotType = ctx.layout.slots[slotIdx]?.typeName;
-    if (mappedVal instanceof SqlRowTuple && "FuncCall" in node && node.FuncCall) {
-      // A row a window function picked is held with its char(n) fields padded; comparisons
-      // read those fields without the padding.
+    if ((mappedVal instanceof SqlRowTuple || Array.isArray(mappedVal)) && "FuncCall" in node && node.FuncCall) {
+      // A row (or array of rows) a window function picked is held with its char(n) fields
+      // padded; comparisons read those fields without the padding.
       const row = windowValueRowExpr(node.FuncCall);
-      if (row) {
-        const fields = row.args ?? [];
-        return new SqlRowTuple(
-          mappedVal.elements.map((e, i) =>
-            fields[i] && (stringKindOf(fields[i], ctx) === "bpchar" || arrayStringKind(fields[i], ctx) === "bpchar")
-              ? trimBpcharValue(e)
-              : e
-          )
-        );
-      }
+      if (row) return trimRowFields(row, mappedVal, ctx);
     }
     if (typeof mappedVal === "string" && isBpcharTypeName(slotType)) return trimBpcharText(mappedVal);
     if (Array.isArray(mappedVal) && slotType?.toLowerCase() === "bpchar[]") return trimBpcharValue(mappedVal);
@@ -1628,8 +1619,11 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     }
     const slotType = ctx.layout.slots[mapped]?.typeName;
     if (isBpcharTypeName(slotType) || slotType?.toLowerCase() === "bpchar[]") return tuple[mapped] ?? null;
-    // A row a window function picked is held with its char(n) fields padded.
+    // A row (or array of rows) a window function picked is held with its char(n) fields padded.
     if (tuple[mapped] instanceof SqlRowTuple) return tuple[mapped];
+    if (Array.isArray(tuple[mapped]) && "FuncCall" in node && node.FuncCall && windowValueRowExpr(node.FuncCall)) {
+      return tuple[mapped];
+    }
     return evalSqlExpr(node, tuple, ctx);
   }
   if (node && "RowExpr" in node && node.RowExpr) {
@@ -2900,16 +2894,41 @@ export function aggregateResultStringType(fc: FuncCall, ctx: EvalContext): strin
  * The ROW(...) a window value function (first_value, lag, ...) returns, if it returns one:
  * its value argument, or lag/lead's default. Its char(n) fields are held padded.
  */
-function windowValueRowExpr(fc: FuncCall): RowExpr | undefined {
+function windowValueRowExpr(fc: FuncCall): Node | undefined {
   if (!fc.over) return undefined;
   const name = extractQualifiedNameLast(fc.funcname).toLowerCase();
   if (!VALUE_RETURNING_FNS.has(name)) return undefined;
   const args = fc.args ?? [];
   const candidates = name === "lag" || name === "lead" ? [args[0], args[2]] : [args[0]];
   for (const a of candidates) {
-    if (a && "RowExpr" in a && a.RowExpr) return a.RowExpr;
+    // ROW(...), or ARRAY[...] holding rows (ARRAY[ROW(ch)]).
+    if (a && (("RowExpr" in a && a.RowExpr) || arrayHoldsRowExprs(a))) return a;
   }
   return undefined;
+}
+
+/**
+ * A row (or array of rows) built by `node`, with its char(n) fields without their padding: how
+ * a held padded value is read for comparisons.
+ */
+function trimRowFields(node: Node | undefined, value: unknown, ctx: EvalContext): unknown {
+  if (!node) return value;
+  if ("RowExpr" in node && node.RowExpr && value instanceof SqlRowTuple) {
+    const fields = node.RowExpr.args ?? [];
+    return new SqlRowTuple(
+      value.elements.map((e, i) => {
+        const f = fields[i];
+        if (!f) return e;
+        if (stringKindOf(f, ctx) === "bpchar" || arrayStringKind(f, ctx) === "bpchar") return trimBpcharValue(e);
+        return trimRowFields(f, e, ctx);
+      })
+    );
+  }
+  if ("A_ArrayExpr" in node && node.A_ArrayExpr && Array.isArray(value) && arrayHoldsRowExprs(node)) {
+    const elems = node.A_ArrayExpr.elements ?? [];
+    return value.map((e, i) => trimRowFields(elems[i], e, ctx));
+  }
+  return value;
 }
 
 /** Whether a value-returning function returns a char(n) value or array, sent padded. */
