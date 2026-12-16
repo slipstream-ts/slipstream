@@ -81,6 +81,7 @@ import {
   type PadShape,
   recordSubLinkCorrelation,
   recordSubLinkOutputKinds,
+  recordSubLinkOutputShape,
   trimBpcharText,
   trimBpcharValue,
   evalSqlPredicate,
@@ -276,6 +277,8 @@ interface CompiledRelation {
    * value (those fields without their padding, see bpcharKeyNormalizer).
    */
   readonly rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined>;
+  /** The pad shapes behind rowKeyNormalizers (rows with char(n) fields), per output column. */
+  readonly rowPadShapes?: ReadonlyArray<PadShape | undefined>;
   /**
    * Output columns that are an untyped literal or NULL (typed "text" in outputColumns): in a set
    * operation they take the other branch's type, as in Postgres ('x' UNION 'a'::char(3) is char).
@@ -2293,6 +2296,7 @@ function compileSetOperation(
     outerSlotMap: left.outerSlotMap,
     outputColumns: setOutputColumns,
     ...(left.rowKeyNormalizers ? { rowKeyNormalizers: left.rowKeyNormalizers } : {}),
+    ...(left.rowPadShapes ? { rowPadShapes: left.rowPadShapes } : {}),
   };
 
   // Top-level `ORDER BY` / `LIMIT` / `OFFSET` attached to the set operation (`(SELECT ...) UNION (SELECT ...) ORDER BY 1 LIMIT 5`)
@@ -4219,6 +4223,7 @@ function attachExpressionSublinks(
       };
       const subCompiled = compileSelectStmt(subStmt, uncorrEnv, false);
       recordSubLinkOutputKinds(sl, subCompiled.outputColumns.map((c) => c.typeName));
+      recordSubLinkOutputShape(sl, subCompiled.rowPadShapes?.[0]);
       const summaryStream = summarizeSubqueryStream(
         subCompiled,
         sl.subLinkType ?? "EXPR_SUBLINK",
@@ -4308,6 +4313,7 @@ function attachExpressionSublinks(
 
     const subCompiled = compileCorrelatedSelectOptimized(subStmt, subEnv);
     recordSubLinkOutputKinds(sl, subCompiled.outputColumns.map((c) => c.typeName));
+    recordSubLinkOutputShape(sl, subCompiled.rowPadShapes?.[0]);
     const summaryByDomainKey = summarizeSubqueryStream(
       subCompiled,
       sl.subLinkType ?? "EXPR_SUBLINK",
@@ -5828,13 +5834,17 @@ function bpcharKeyNormalizer(expr: Node, ctx: EvalContext): ((v: unknown) => unk
 function rowKeyNormalizersOf(
   targets: ReadonlyArray<{ expr: Node; fromStarSlotIndex?: number }>,
   ctx: EvalContext
-): { rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined> } {
-  const norms = targets.map((t) => {
+): {
+  rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined>;
+  rowPadShapes?: ReadonlyArray<PadShape | undefined>;
+} {
+  const shapes = targets.map((t) => {
     const shape =
       t.fromStarSlotIndex !== undefined ? ctx.layout.slots[t.fromStarSlotIndex]?.padShape : padShapeOf(t.expr, ctx);
-    return typeof shape === "object" ? (v: unknown) => applyPadShape(shape, v) : undefined;
+    return typeof shape === "object" ? shape : undefined;
   });
-  return norms.some(Boolean) ? { rowKeyNormalizers: norms } : {};
+  const norms = shapes.map((shape) => (shape ? (v: unknown) => applyPadShape(shape, v) : undefined));
+  return norms.some(Boolean) ? { rowKeyNormalizers: norms, rowPadShapes: shapes } : {};
 }
 
 /** untypedOutputs of a projection: the targets that are an untyped literal, NULL or parameter. */

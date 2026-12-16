@@ -1100,9 +1100,11 @@ export function evalSqlExpr(
       const subVal = tuple[slotIdx] as SublinkRuntimeValue | null | undefined;
       const v = evalSubLinkResult(node.SubLink, subVal, tuple, ctx);
       // ARRAY(SELECT ch ...) holds padded elements (for output); they compare without it.
-      return node.SubLink.subLinkType === "ARRAY_SUBLINK" && arrayStringKind(node, ctx) === "bpchar"
-        ? trimBpcharValue(v)
-        : v;
+      if (node.SubLink.subLinkType !== "ARRAY_SUBLINK" || !Array.isArray(v)) return v;
+      if (arrayStringKind(node, ctx) === "bpchar") return trimBpcharValue(v);
+      // ARRAY(SELECT ROW(ch) ...): its rows' char(n) fields too.
+      const rowShape = SUBLINK_OUTPUT_SHAPES.get(node.SubLink);
+      return rowShape !== undefined ? v.map((e) => applyPadShape(rowShape, e)) : v;
     }
     const mappedVal = tuple[slotIdx] ?? null;
     // A char(n) group key or result is stored padded (for output) and read without padding,
@@ -1742,6 +1744,29 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     return evalBinaryOperator("||", l, r);
   }
   if (node && holdsPaddedRow(node, ctx)) {
+    if ("MinMaxExpr" in node && node.MinMaxExpr) {
+      // The row GREATEST / LEAST picks (compared without the padding), as it is.
+      const isLeast = node.MinMaxExpr.op === "IS_LEAST";
+      const args = node.MinMaxExpr.args ?? [];
+      let best: unknown = null;
+      let bestArg: Node | undefined;
+      for (const arg of args) {
+        const v = evalSqlExpr(arg, tuple, ctx);
+        if (v === null || v === undefined) continue;
+        const cmp = best === null ? 0 : sqlCompareNonNull(v, best);
+        if (best === null || (isLeast && cmp < 0) || (!isLeast && cmp > 0)) {
+          best = v;
+          bestArg = arg;
+        }
+      }
+      return bestArg ? evalOutputExpr(bestArg, tuple, ctx) : null;
+    }
+    if (isArrayConcat(node)) {
+      const l = evalOutputExpr(node.A_Expr.lexpr, tuple, ctx);
+      const r = evalOutputExpr(node.A_Expr.rexpr, tuple, ctx);
+      if (l === null || l === undefined || r === null || r === undefined) return evalSqlExpr(node, tuple, ctx);
+      return evalBinaryOperator("||", l, r);
+    }
     if ("CoalesceExpr" in node && node.CoalesceExpr) {
       for (const arg of node.CoalesceExpr.args ?? []) {
         const v = evalSqlExpr(arg, tuple, ctx);
@@ -1942,6 +1967,32 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
       if ("A_Indices" in ind && ind.A_Indices) return constructorSubscriptShape(shape.items, ind.A_Indices);
     }
   }
+  if ("MinMaxExpr" in node && node.MinMaxExpr) {
+    // GREATEST / LEAST of rows return the winning row with its fields' padding.
+    for (const a of node.MinMaxExpr.args ?? []) {
+      const shape = padShapeOf(a, ctx);
+      if (typeof shape === "object") return shape;
+    }
+  }
+  if (isArrayConcat(node)) {
+    // ARRAY[ROW(ch)] || ARRAY[ROW(ch)] (or || ROW(ch)) keeps the padding of its rows' fields.
+    const l = padShapeOf(node.A_Expr.lexpr, ctx);
+    const r = padShapeOf(node.A_Expr.rexpr, ctx);
+    if (typeof l === "object" || typeof r === "object") {
+      if (typeof l === "object" && "items" in l && typeof r === "object" && "items" in r) {
+        return { items: [...l.items, ...r.items] };
+      }
+      const asElement = (x: PadShape | undefined): PadShape | undefined =>
+        typeof x === "object" && "row" in x ? x : elementPadShape(x);
+      const each = asElement(l) ?? asElement(r);
+      if (each !== undefined) return { each };
+    }
+  }
+  if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
+    // ARRAY(SELECT ROW(ch) ...) holds its rows with their fields' padding.
+    const shape = SUBLINK_OUTPUT_SHAPES.get(node.SubLink);
+    if (shape !== undefined) return { each: shape };
+  }
   if ("FuncCall" in node && node.FuncCall?.over) {
     // A row (or array of rows) a window value function picks keeps its fields' padding.
     const picked = windowValueRowExpr(node.FuncCall, ctx);
@@ -1989,10 +2040,36 @@ function holdsPaddedRow(node: Node, ctx: EvalContext): boolean {
   if ("A_Indirection" in node && node.A_Indirection) {
     return subscriptKind(node.A_Indirection) !== undefined && typeof padShapeOf(node, ctx) === "object";
   }
-  if (!(("CaseExpr" in node && node.CaseExpr) || ("CoalesceExpr" in node && node.CoalesceExpr) || ("ColumnRef" in node && node.ColumnRef))) {
+  if (
+    !(
+      ("CaseExpr" in node && node.CaseExpr) ||
+      ("CoalesceExpr" in node && node.CoalesceExpr) ||
+      ("ColumnRef" in node && node.ColumnRef) ||
+      ("MinMaxExpr" in node && node.MinMaxExpr) ||
+      isArrayConcat(node) ||
+      ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK")
+    )
+  ) {
     return false;
   }
   return typeof padShapeOf(node, ctx) === "object";
+}
+
+/** `a || b`. */
+function isArrayConcat(node: Node): node is Node & { A_Expr: A_Expr } {
+  return (
+    "A_Expr" in node &&
+    node.A_Expr?.kind === "AEXPR_OP" &&
+    extractQualifiedNameLast(node.A_Expr.name ?? []) === "||"
+  );
+}
+
+/** The pad shape of one element of an array whose shape is `shape` (`{items}` or `{each}`). */
+function elementPadShape(shape: PadShape | undefined): PadShape | undefined {
+  if (typeof shape !== "object") return undefined;
+  if ("each" in shape) return shape.each;
+  if ("items" in shape) return shape.items.find((i) => i !== undefined);
+  return undefined;
 }
 
 function readResolvedColumnValue(
@@ -2111,6 +2188,14 @@ export function evalSubLinkResult(
 const SUBLINK_OUTPUT_KINDS = new WeakMap<SubLink, readonly StringKind[]>();
 /** The element kinds of a subquery's char(n)[] / varchar[] output columns. */
 const SUBLINK_OUTPUT_ARRAY_KINDS = new WeakMap<SubLink, readonly StringKind[]>();
+
+/** The pad shape of a subquery's first output column when it is a row with char(n) fields. */
+const SUBLINK_OUTPUT_SHAPES = new WeakMap<SubLink, PadShape>();
+
+export function recordSubLinkOutputShape(subLink: SubLink, shape: PadShape | undefined): void {
+  if (typeof shape === "object") SUBLINK_OUTPUT_SHAPES.set(subLink, shape);
+  else SUBLINK_OUTPUT_SHAPES.delete(subLink);
+}
 
 /** Whether a subquery reads columns of the query it is in (see `refsCurrentLevel`). */
 const SUBLINK_CORRELATED = new WeakMap<SubLink, boolean>();
