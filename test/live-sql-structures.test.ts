@@ -1,0 +1,219 @@
+/**
+ * Issue #316: `/v1/query` answered other rows than Postgres, with 200 and no error, for
+ *
+ * 1. joins whose first relation is a `VALUES` list, `generate_series` or a recursive CTE
+ *    (no row of the table matched, until another query happened to fill the same shared
+ *    join index; the result depended on which queries had run before);
+ * 2. `OVER w` with `WINDOW w AS (PARTITION BY ...)` (read as one partition over every row);
+ * 3. `RANGE` frames with an offset and `GROUPS` frames (computed as other frames).
+ *
+ * Every query is compared with Postgres itself at the first answer, after writes on the
+ * same subscription, and for a client that subscribes after the writes. Frames Postgres
+ * rejects must be a 400 with Postgres' message. Needs a live Postgres (skipped otherwise).
+ */
+
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import {
+  PostgresWireClient,
+  startElectricServer,
+  type RunningElectricServer,
+} from "../src/index.ts";
+import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
+
+const pgAvailable = await probeLivePostgres();
+
+describe(
+  "live SQL structures match Postgres (#316)",
+  { skip: !pgAvailable },
+  () => {
+    const runTag = `${Date.now().toString(36)}_${process.pid}`;
+    const schema = `ets_struct_${runTag}`;
+    const slotName = `ets_struct_slot_${runTag}`;
+    const pubName = `ets_struct_pub_${runTag}`;
+    let admin: PostgresWireClient;
+    let electric: RunningElectricServer;
+
+    // `{p}`, `{c}` and `{w}` stand for the tables of this run's schema.
+    const sqlFor = (sql: string): string =>
+      sql.replace(/\{(p|c|w)\}/g, (_m, t: string) => `"${schema}".${t}`);
+
+    async function pgRows(sql: string): Promise<string[] | { error: string }> {
+      try {
+        const [res] = await admin.query(
+          `SELECT row_to_json(q)::text AS j FROM (${sqlFor(sql)}) q`
+        );
+        return res!.rows.map((r) => JSON.stringify(JSON.parse(r.j!))).sort();
+      } catch (err) {
+        return { error: (err as Error).message };
+      }
+    }
+
+    /** Reads a live query to up-to-date and folds its log into rows. */
+    async function liveRows(
+      sql: string
+    ): Promise<string[] | { status: number; error: string }> {
+      const rows = new Map<string, Record<string, unknown>>();
+      let offset = "-1";
+      let handle = "";
+      for (let i = 0; i < 50; i++) {
+        const url = new URL(`${electric.url}/v1/query`);
+        url.searchParams.set("sql", sqlFor(sql));
+        url.searchParams.set("offset", offset);
+        if (handle) url.searchParams.set("handle", handle);
+        const res = await fetch(url);
+        if (res.status !== 200) {
+          const body = (await res.json()) as { message?: string };
+          return { status: res.status, error: body.message ?? "" };
+        }
+        const batch = (await res.json()) as Array<{
+          key?: string;
+          value?: Record<string, unknown>;
+          headers: { operation?: string; control?: string };
+        }>;
+        for (const m of batch) {
+          const op = m.headers.operation;
+          if (op === "insert") rows.set(m.key!, m.value!);
+          else if (op === "update") rows.set(m.key!, { ...rows.get(m.key!), ...m.value });
+          else if (op === "delete") rows.delete(m.key!);
+        }
+        offset = res.headers.get("electric-offset")!;
+        handle = res.headers.get("electric-handle")!;
+        if (batch.some((m) => m.headers.control === "up-to-date")) {
+          return [...rows.values()].map((v) => JSON.stringify(v)).sort();
+        }
+      }
+      throw new Error(`live query never reached up-to-date: ${sql}`);
+    }
+
+    async function assertSame(sql: string, when: string): Promise<void> {
+      const [want, got] = [await pgRows(sql), await liveRows(sql)];
+      assert.ok(Array.isArray(want), `Postgres refused ${sql}: ${JSON.stringify(want)}`);
+      assert.deepEqual(got, want, `${when}: ${sql}`);
+    }
+
+    async function waitForCatchUp(sql: string): Promise<void> {
+      // Writes reach the live query through logical replication: poll until it agrees.
+      const want = await pgRows(sql);
+      for (let i = 0; i < 40; i++) {
+        if (JSON.stringify(await liveRows(sql)) === JSON.stringify(want)) return;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+
+    before(async () => {
+      admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+      await admin.connect();
+      await admin.query(`
+        CREATE SCHEMA "${schema}";
+        CREATE TABLE "${schema}".p (id int PRIMARY KEY, name text);
+        CREATE TABLE "${schema}".c (id int PRIMARY KEY, pid int, v int, g int);
+        CREATE TABLE "${schema}".w (id int PRIMARY KEY, f float8, b bigint, n numeric, d date);
+        INSERT INTO "${schema}".p VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        INSERT INTO "${schema}".c VALUES
+          (1, 1, 10, 1), (2, 1, 20, 1), (3, 2, 30, 2), (4, 2, 40, 2), (5, 3, 50, 1),
+          (6, 1, 60, 2), (7, NULL, 70, 1), (8, 2, NULL, 2), (9, 3, 20, 3), (10, 1, 22, 3);
+        INSERT INTO "${schema}".w VALUES
+          (1, 1.5, 10, 1.5, '2024-01-01'), (2, 2.5, 20, 2.5, '2024-01-03'),
+          (3, 'NaN', 30, 'NaN', '2024-01-05'), (4, NULL, NULL, NULL, NULL),
+          (5, -1, 5, -1, '2024-01-02'), (6, 'Infinity', 9000000000, 100, '2024-02-01'),
+          (7, 2.5, 21, 2.5, '2024-01-03'), (8, '-Infinity', -3, -3, '2023-01-01');
+      `);
+      electric = await startElectricServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        databaseUrl: LIVE_PG_URL,
+        slotName,
+        publicationName: pubName,
+        livePollTimeoutMs: 300,
+      });
+    });
+
+    after(async () => {
+      await electric?.stop();
+      if (admin) {
+        await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+        await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
+        await admin.query(`DROP PUBLICATION IF EXISTS "${pubName}"`).catch(() => {});
+        await admin.close().catch(() => {});
+      }
+    });
+
+    // The table is read by no other query first, so the first answer cannot borrow a join
+    // index another query filled (the order dependence of #316).
+    const answered = [
+      // 1. joins whose first relation comes from no table
+      "SELECT v.x, c.id FROM (VALUES (1), (2)) AS v(x) JOIN {c} c ON c.pid = v.x",
+      "SELECT v.x, c.id FROM (VALUES (1), (2), (9)) AS v(x) LEFT JOIN {c} c ON c.pid = v.x",
+      "SELECT v.x, count(c.id) AS n FROM (VALUES (1), (2), (9)) AS v(x) LEFT JOIN {c} c ON c.pid = v.x GROUP BY v.x",
+      "SELECT s.s, c.id FROM generate_series(1, 2) AS s(s) JOIN {c} c ON c.pid = s.s",
+      "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2) SELECT r.x, c.id FROM r JOIN {c} c ON c.pid = r.x",
+      "SELECT v.x, c.id, p.name FROM (VALUES (1), (2)) AS v(x) JOIN {c} c ON c.pid = v.x JOIN {p} p ON p.id = v.x",
+      "SELECT q.n, c.id FROM (SELECT count(*) AS n FROM {p}) q JOIN {c} c ON c.pid = q.n",
+      // 2. named windows
+      "SELECT id, sum(v) OVER w AS s FROM {c} WINDOW w AS (PARTITION BY g)",
+      "SELECT id, sum(v) OVER w AS s, count(*) OVER w AS n FROM {c} WINDOW w AS (PARTITION BY g ORDER BY v)",
+      "SELECT id, sum(v) OVER (w ORDER BY id) AS s FROM {c} WINDOW w AS (PARTITION BY g)",
+      "SELECT id, row_number() OVER w2 AS r FROM {c} WINDOW w1 AS (PARTITION BY g), w2 AS (w1 ORDER BY id)",
+      "SELECT id, sum(v) OVER (w ROWS 1 PRECEDING) AS s FROM {c} WINDOW w AS (PARTITION BY g ORDER BY id)",
+      // 3. RANGE with an offset and GROUPS frames
+      "SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN 15 PRECEDING AND 15 FOLLOWING) AS s FROM {c}",
+      "SELECT id, sum(v) OVER (ORDER BY v DESC RANGE BETWEEN 15 PRECEDING AND 5 FOLLOWING) AS s FROM {c}",
+      "SELECT id, sum(v) OVER (ORDER BY v NULLS FIRST RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) AS s FROM {c}",
+      "SELECT id, sum(v) OVER (PARTITION BY g ORDER BY v RANGE 20 PRECEDING) AS s FROM {c}",
+      "SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN 25 PRECEDING AND 5 PRECEDING EXCLUDE CURRENT ROW) AS s FROM {c}",
+      "SELECT id, sum(v) OVER (ORDER BY g GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS s FROM {c}",
+      "SELECT id, sum(v) OVER (ORDER BY g GROUPS BETWEEN 1 PRECEDING AND 1 PRECEDING) AS s FROM {c}",
+      "SELECT id, sum(v) OVER (ORDER BY g DESC GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) AS s FROM {c}",
+      "SELECT id, count(*) OVER (ORDER BY f RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS n FROM {w}",
+      "SELECT id, count(*) OVER (ORDER BY f DESC RANGE BETWEEN 'Infinity' PRECEDING AND 0.5 FOLLOWING) AS n FROM {w}",
+      "SELECT id, sum(id) OVER (ORDER BY b RANGE BETWEEN 4 PRECEDING AND 9000000000 FOLLOWING) AS s FROM {w}",
+      "SELECT id, count(*) OVER (ORDER BY n DESC RANGE BETWEEN 1 PRECEDING AND 1.5 FOLLOWING) AS n FROM {w}",
+      "SELECT id, count(*) OVER (ORDER BY b GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS n FROM {w}",
+    ];
+
+    // Postgres' own errors, and RANGE offsets on dates and times, which live queries refuse.
+    const refused: Array<[string, RegExp]> = [
+      ["SELECT id, sum(v) OVER x FROM {c} WINDOW w AS (PARTITION BY g)", /window "x" does not exist/],
+      ["SELECT id, sum(v) OVER (w ORDER BY v) FROM {c} WINDOW w AS (PARTITION BY g ORDER BY id)", /cannot override ORDER BY clause of window "w"/],
+      ["SELECT id, sum(v) OVER (w PARTITION BY id) FROM {c} WINDOW w AS (PARTITION BY g)", /cannot override PARTITION BY clause of window "w"/],
+      ["SELECT id, sum(v) OVER (w) FROM {c} WINDOW w AS (ORDER BY id ROWS 1 PRECEDING)", /cannot copy window "w" because it has a frame clause/],
+      ["SELECT id, sum(v) OVER w FROM {c} WINDOW w AS (PARTITION BY g), w AS (ORDER BY id)", /window "w" is already defined/],
+      ["SELECT id, sum(v) OVER (GROUPS 1 PRECEDING) FROM {c}", /GROUPS mode requires an ORDER BY clause/],
+      ["SELECT id, sum(v) OVER (ORDER BY v, id RANGE 1 PRECEDING) FROM {c}", /requires exactly one ORDER BY column/],
+      ["SELECT id, sum(v) OVER (ORDER BY v ROWS BETWEEN id PRECEDING AND CURRENT ROW) FROM {c}", /argument of ROWS must not contain variables/],
+      ["SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM {c}", /invalid preceding or following size in window function/],
+      ["SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM {c}", /frame starting offset must not be negative/],
+      ["SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN '1 day' PRECEDING AND CURRENT ROW) FROM {w}", /not supported for column type date/],
+    ];
+
+    it("answers like Postgres at the first answer", async () => {
+      for (const sql of answered) await assertSame(sql, "first answer");
+    });
+
+    it("refuses with 400 what Postgres refuses or live queries cannot compute", async () => {
+      for (const [sql, message] of refused) {
+        const got = await liveRows(sql);
+        assert.ok(!Array.isArray(got), `expected a refusal: ${sql}`);
+        assert.equal(got.status, 400, sql);
+        assert.match(got.error, message, sql);
+      }
+    });
+
+    it("stays like Postgres after writes, and for a new client", async () => {
+      await admin.query(sqlFor(`
+        INSERT INTO {c} VALUES (11, 2, 35, 2), (12, 1, NULL, 1), (13, 9, 5, 3);
+        UPDATE {c} SET v = 15, pid = 2 WHERE id = 1;
+        DELETE FROM {c} WHERE id = 4;
+        INSERT INTO {p} VALUES (4, 'd');
+        UPDATE {w} SET f = 3, b = 25, n = 3 WHERE id = 5;
+        INSERT INTO {w} VALUES (9, 2, 22, 2, '2024-01-04');
+      `));
+      await waitForCatchUp(answered[0]!);
+      await waitForCatchUp(answered[answered.length - 1]!);
+      for (const sql of answered) await assertSame(sql, "after writes");
+      // A query text no one has subscribed to yet starts from a fresh snapshot.
+      for (const sql of answered) await assertSame(`/* new client */ ${sql}`, "new client");
+    });
+  }
+);

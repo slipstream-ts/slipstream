@@ -2359,8 +2359,10 @@ export function buildTupleSortComparator(
 }
 
 // PostgreSQL `parsenodes.h` frameOptions bitflags
-const FRAMEOPTION_NONDEFAULT = 0x00001;
-const FRAMEOPTION_ROWS = 0x00004;
+export const FRAMEOPTION_NONDEFAULT = 0x00001;
+export const FRAMEOPTION_RANGE = 0x00002;
+export const FRAMEOPTION_ROWS = 0x00004;
+export const FRAMEOPTION_GROUPS = 0x00008;
 const FRAMEOPTION_BETWEEN = 0x00010;
 const FRAMEOPTION_START_UNBOUNDED_PRECEDING = 0x00020;
 const FRAMEOPTION_END_UNBOUNDED_PRECEDING = 0x00040;
@@ -2368,13 +2370,101 @@ const FRAMEOPTION_START_UNBOUNDED_FOLLOWING = 0x00080;
 const FRAMEOPTION_END_UNBOUNDED_FOLLOWING = 0x00100;
 const FRAMEOPTION_START_CURRENT_ROW = 0x00200;
 const FRAMEOPTION_END_CURRENT_ROW = 0x00400;
-const FRAMEOPTION_START_OFFSET_PRECEDING = 0x00800;
-const FRAMEOPTION_END_OFFSET_PRECEDING = 0x01000;
-const FRAMEOPTION_START_OFFSET_FOLLOWING = 0x02000;
-const FRAMEOPTION_END_OFFSET_FOLLOWING = 0x04000;
+export const FRAMEOPTION_START_OFFSET_PRECEDING = 0x00800;
+export const FRAMEOPTION_END_OFFSET_PRECEDING = 0x01000;
+export const FRAMEOPTION_START_OFFSET_FOLLOWING = 0x02000;
+export const FRAMEOPTION_END_OFFSET_FOLLOWING = 0x04000;
 const FRAMEOPTION_EXCLUDE_CURRENT_ROW = 0x08000;
 const FRAMEOPTION_EXCLUDE_GROUP = 0x10000;
 const FRAMEOPTION_EXCLUDE_TIES = 0x20000;
+
+/**
+ * Evaluates a frame offset (`<expr> PRECEDING` / `FOLLOWING`). The parser already refused
+ * column references, so the expression is a constant or a parameter. ROWS and GROUPS offsets
+ * are `bigint` in Postgres (rounded half away from zero); RANGE offsets keep their value.
+ */
+function frameOffsetValue(
+  expr: Node | undefined,
+  which: "starting" | "ending",
+  frameOpts: number,
+  anyTuple: TupleValues,
+  ctx: EvalContext
+): number | bigint {
+  const raw = expr ? evalSqlExpr(expr, anyTuple, ctx) : null;
+  if (raw === null || raw === undefined) {
+    throw new LiveSqlValidationError(`frame ${which} offset must not be null`);
+  }
+  if ((frameOpts & (FRAMEOPTION_ROWS | FRAMEOPTION_GROUPS)) !== 0) {
+    const num = typeof raw === "bigint" ? raw : Number(raw);
+    if (typeof num === "number" && !Number.isFinite(num)) {
+      throw new LiveSqlValidationError(`frame ${which} offset must be a finite integer`);
+    }
+    const rounded =
+      typeof num === "bigint" ? num : Math.sign(num) * Math.round(Math.abs(num));
+    if (rounded < 0) {
+      throw new LiveSqlValidationError(`frame ${which} offset must not be negative`);
+    }
+    return rounded;
+  }
+  // A quoted literal (`'Infinity' PRECEDING`) takes the number type of the ORDER BY column.
+  const value = typeof raw === "string" ? parseNumberLiteral(raw) : raw;
+  if (typeof value !== "number" && typeof value !== "bigint") {
+    throw new LiveSqlValidationError(
+      "RANGE with offset PRECEDING/FOLLOWING is only supported for number offsets in live queries"
+    );
+  }
+  if ((typeof value === "number" && Number.isNaN(value)) || value < 0) {
+    throw new LiveSqlValidationError(
+      "invalid preceding or following size in window function"
+    );
+  }
+  return value;
+}
+
+function parseNumberLiteral(text: string): number | null {
+  const t = text.trim().toLowerCase();
+  if (t === "infinity" || t === "+infinity" || t === "inf" || t === "+inf") return Infinity;
+  if (t === "-infinity" || t === "-inf") return -Infinity;
+  if (t === "nan") return NaN;
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(t)) return null;
+  return Number(t);
+}
+
+/**
+ * Postgres `in_range(val, base, offset, sub, less)` for number keys: is `val <= base -/+ offset`
+ * (`less`) or `val >= base -/+ offset` (not `less`). NaN sorts above every number and equals NaN.
+ */
+function pgInRange(
+  val: unknown,
+  base: unknown,
+  offset: number | bigint,
+  sub: boolean,
+  less: boolean
+): boolean {
+  if (
+    (typeof val !== "number" && typeof val !== "bigint") ||
+    (typeof base !== "number" && typeof base !== "bigint")
+  ) {
+    throw new LiveSqlValidationError(
+      "RANGE with offset PRECEDING/FOLLOWING is only supported for number columns in live queries"
+    );
+  }
+  if (typeof val === "number" && Number.isNaN(val)) {
+    return typeof base === "number" && Number.isNaN(base) ? true : !less;
+  }
+  if (typeof base === "number" && Number.isNaN(base)) return less;
+  if (typeof val === "bigint" && typeof base === "bigint" && typeof offset === "bigint") {
+    const sum = sub ? base - offset : base + offset;
+    return less ? val <= sum : val >= sum;
+  }
+  const b = Number(base);
+  const o = Number(offset);
+  // Postgres: an infinite offset from an infinite base in the same direction stays in range.
+  if (!Number.isFinite(o) && !Number.isFinite(b) && (sub ? b > 0 : b < 0)) return true;
+  const sum = sub ? b - o : b + o;
+  const v = Number(val);
+  return less ? v <= sum : v >= sum;
+}
 
 /**
  * Evaluates a PostgreSQL window function (`fc` with `WindowDef`) across an ordered
@@ -2477,9 +2567,86 @@ export function evaluateWindowCallForPartition(
 
   // Frame-based window functions (`FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and all Aggregates)
   const frameOpts = winDef.frameOptions ?? 0;
-  const isRowsMode = (frameOpts & FRAMEOPTION_ROWS) !== 0;
   const isNonDefault = (frameOpts & FRAMEOPTION_NONDEFAULT) !== 0;
+  const isRowsMode = (frameOpts & FRAMEOPTION_ROWS) !== 0;
+  const isGroupsMode = (frameOpts & FRAMEOPTION_GROUPS) !== 0;
   const hasOrder = orderNodes.length > 0;
+
+  // Peer groups numbered in order: `groupOf[i]`, and each group's first/last row index.
+  const groupOf = new Int32Array(n);
+  const groupFirst: number[] = [];
+  const groupLast: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (i === 0 || peerStart[i] !== peerStart[i - 1]) {
+      groupFirst.push(i);
+      groupLast.push(peerEnd[i]!);
+    }
+    groupOf[i] = groupFirst.length - 1;
+  }
+  const groupCount = groupFirst.length;
+
+  const startOffset =
+    isNonDefault &&
+    (frameOpts & (FRAMEOPTION_START_OFFSET_PRECEDING | FRAMEOPTION_START_OFFSET_FOLLOWING)) !== 0
+      ? frameOffsetValue(winDef.startOffset, "starting", frameOpts, orderedTuples[0]!, ctx)
+      : null;
+  const endOffset =
+    isNonDefault &&
+    (frameOpts & FRAMEOPTION_BETWEEN) !== 0 &&
+    (frameOpts & (FRAMEOPTION_END_OFFSET_PRECEDING | FRAMEOPTION_END_OFFSET_FOLLOWING)) !== 0
+      ? frameOffsetValue(winDef.endOffset, "ending", frameOpts, orderedTuples[0]!, ctx)
+      : null;
+
+  // RANGE with an offset compares the single ORDER BY value of each row (Postgres `in_range`).
+  const rangeOffsetMode =
+    !isRowsMode && !isGroupsMode && (startOffset !== null || endOffset !== null);
+  let rangeKeys: unknown[] = [];
+  let rangeAsc = true;
+  let rangeNullsFirst = false;
+  if (rangeOffsetMode) {
+    const sb = orderNodes.length === 1 && "SortBy" in orderNodes[0]! ? orderNodes[0]!.SortBy : undefined;
+    if (!sb) {
+      throw new LiveSqlValidationError(
+        "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
+      );
+    }
+    rangeAsc = sb.sortby_dir !== "SORTBY_DESC";
+    rangeNullsFirst =
+      sb.sortby_nulls === "SORTBY_NULLS_FIRST" ||
+      (sb.sortby_nulls !== "SORTBY_NULLS_LAST" && !rangeAsc);
+    rangeKeys = orderedTuples.map((t) => evalSqlExpr(sb.node, t, ctx));
+  }
+
+  /**
+   * `true` when row `k` sits on or after a RANGE bound of row `i` (`after` is false) or on or before
+   * it (`after` is true), following Postgres `update_frameheadpos` / `update_frametailpos`:
+   * NULL and non-NULL keys are never within an offset of each other, NULLs are peers.
+   */
+  const rangeWithin = (
+    k: number,
+    i: number,
+    offset: number | bigint,
+    preceding: boolean,
+    isTail: boolean
+  ): boolean => {
+    const kv = rangeKeys[k];
+    const iv = rangeKeys[i];
+    const kNull = kv === null || kv === undefined;
+    const iNull = iv === null || iv === undefined;
+    if (kNull || iNull) {
+      if (kNull && iNull) return true;
+      // The NULL rows sit before (nulls first) or after (nulls last) every other row.
+      const kBefore = kNull ? rangeNullsFirst : !rangeNullsFirst;
+      return isTail ? kBefore : !kBefore;
+    }
+    let sub = preceding;
+    let less = isTail;
+    if (!rangeAsc) {
+      sub = !sub;
+      less = !less;
+    }
+    return pgInRange(kv, iv, offset, sub, less);
+  };
 
   const out = new Array<unknown>(n);
   for (let i = 0; i < n; i++) {
@@ -2499,12 +2666,18 @@ export function evaluateWindowCallForPartition(
         fStart = n;
       } else if (frameOpts & FRAMEOPTION_START_CURRENT_ROW) {
         fStart = isRowsMode ? i : peerStart[i]!;
-      } else if (frameOpts & FRAMEOPTION_START_OFFSET_PRECEDING) {
-        const off = Number(evalSqlExpr(winDef.startOffset, orderedTuples[i]!, ctx) ?? 0);
-        fStart = i - off;
-      } else if (frameOpts & FRAMEOPTION_START_OFFSET_FOLLOWING) {
-        const off = Number(evalSqlExpr(winDef.startOffset, orderedTuples[i]!, ctx) ?? 0);
-        fStart = i + off;
+      } else if (startOffset !== null) {
+        const preceding = (frameOpts & FRAMEOPTION_START_OFFSET_PRECEDING) !== 0;
+        if (isRowsMode) {
+          fStart = i + (preceding ? -1 : 1) * Number(startOffset);
+        } else if (isGroupsMode) {
+          const g = groupOf[i]! + (preceding ? -1 : 1) * Number(startOffset);
+          fStart = g < 0 ? 0 : g >= groupCount ? n : groupFirst[g]!;
+        } else {
+          let k = 0;
+          while (k < n && !rangeWithin(k, i, startOffset, preceding, false)) k++;
+          fStart = k;
+        }
       }
 
       // End bound
@@ -2516,12 +2689,18 @@ export function evaluateWindowCallForPartition(
         fEnd = n - 1;
       } else if (frameOpts & FRAMEOPTION_END_CURRENT_ROW) {
         fEnd = isRowsMode ? i : peerEnd[i]!;
-      } else if (frameOpts & FRAMEOPTION_END_OFFSET_PRECEDING) {
-        const off = Number(evalSqlExpr(winDef.endOffset, orderedTuples[i]!, ctx) ?? 0);
-        fEnd = i - off;
-      } else if (frameOpts & FRAMEOPTION_END_OFFSET_FOLLOWING) {
-        const off = Number(evalSqlExpr(winDef.endOffset, orderedTuples[i]!, ctx) ?? 0);
-        fEnd = i + off;
+      } else if (endOffset !== null) {
+        const preceding = (frameOpts & FRAMEOPTION_END_OFFSET_PRECEDING) !== 0;
+        if (isRowsMode) {
+          fEnd = i + (preceding ? -1 : 1) * Number(endOffset);
+        } else if (isGroupsMode) {
+          const g = groupOf[i]! + (preceding ? -1 : 1) * Number(endOffset);
+          fEnd = g < 0 ? -1 : g >= groupCount ? n - 1 : groupLast[g]!;
+        } else {
+          let k = n - 1;
+          while (k >= 0 && !rangeWithin(k, i, endOffset, preceding, true)) k--;
+          fEnd = k;
+        }
       }
     }
 
