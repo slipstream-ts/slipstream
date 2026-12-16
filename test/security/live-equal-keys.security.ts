@@ -14,7 +14,8 @@
  * - one table whose rows hold equal values written differently, a column per type, and
  *   20 kinds of query per column;
  * - two tables joined and compared on columns of different types (int and numeric, bigint
- *   and float8, date and timestamp, text and varchar, ...), 6 kinds of query per pair.
+ *   and float8, date and timestamp, text and varchar, ...), 6 kinds of query per pair
+ *   (5 when both sides are text: their order belongs to the collation tests).
  *
  * Every query returns only ids, counts and booleans, so the comparison does not depend on
  * how a value is printed. A refusal with a 4xx status counts as an answer.
@@ -144,6 +145,12 @@ const PAIRS: Array<[left: string, right: string, gaps?: Partial<Record<number, W
   ["ts::date", "d"],
 ];
 
+/**
+ * Left sides that are text. The order of two texts depends on the database's collation, which
+ * `collations.security.ts` covers, so these pairs are compared for equality only.
+ */
+const TEXT_LEFT = new Set(["tx", "u::text", "d::text", "n::text", "i::text"]);
+
 /** `ts::time` of alias `q` is `(q.ts)::time`. */
 function qualified(alias: string, expr: string): string {
   const [column, cast] = expr.split("::");
@@ -163,6 +170,7 @@ function mixedChecks(): Check[] {
       `SELECT count(*) AS c FROM (SELECT ${x} AS v FROM {a} UNION SELECT ${y} FROM {b}) s`,
     ];
     for (const [k, sql] of queries.entries()) {
+      if (k === 4 && TEXT_LEFT.has(x)) continue;
       checks.push({ title: sql.replaceAll("{a}", "a").replaceAll("{b}", "b"), sql, gap: gaps?.[k + 1] });
     }
   }
