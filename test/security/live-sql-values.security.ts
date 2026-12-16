@@ -43,6 +43,7 @@ const GAP = {
   ordering: `text is ordered and compared by code point, not in the database's collation, so ORDER BY with LIMIT returns other rows ${ISSUE}`,
   overflow: `an expression Postgres rejects (out of range) is answered with a value, or with a 5xx ${ISSUE}`,
   caseMapping: `upper(), lower() and initcap() use full Unicode case mapping where the database maps one character to one (ß, ligatures, İ, a final Σ), and initcap() treats accented letters as word breaks ${ISSUE_TEXT}`,
+  json: `a JSON operator answers something other than Postgres: concatenation, an element of a scalar, containment, a cast from json, comparison with a string document or of an array with its only element, the text of a document, order ${ISSUE}`,
   likeChar: `LIKE's _ and a regular expression's . do not match one character outside the Basic Multilingual Plane (an emoji), and ILIKE folds İ and a final Σ differently ${ISSUE_TEXT}`,
 } as const;
 
@@ -395,6 +396,51 @@ const TEXT: Case[] = [
   where("length(s) = 1"),
 ];
 
+/** JSON documents: one object, one array, one string, one number, JSON null and SQL NULL. */
+const JSON_CASES: Case[] = [
+  value("jb"),
+  value("jb -> 'a'"),
+  value("jb ->> 'a'"),
+  value("jb -> 'b' -> 1"),
+  value("jb #> '{b,0}'"),
+  value("jb ? 'a'"),
+  value("js -> 'a'"),
+  value("js ->> 'a'"),
+  // A one-element array is not its element: '[7]' = '7' is false.
+  value("jb = '7'", "json"),
+  value(`jb = '"s"'`, "json"),
+  value("jb IS DISTINCT FROM '7'", "json"),
+  value(`jb = ANY (ARRAY['7'::jsonb, '"s"'::jsonb])`, "json"),
+  value("CASE jb WHEN '7' THEN 'seven' ELSE 'other' END", "json"),
+  value("jb || '[9]'::jsonb"),
+  value(`jb || '{"z": 1}'::jsonb`, "json"),
+  value("jb || jb", "json"),
+  value(`jb || '"lit"'`, "json"),
+  value("jb -> 0", "json"),
+  value(`'"s"'::jsonb -> 0`, "json"),
+  value("js::jsonb", "json"),
+  value(`jb @> '{"a": 1}'`, "json"),
+  value("jb::text", "json"),
+  value("js::text", "json"),
+  where("jb = '7'", "json"),
+  where(`jb = '"s"'`, "json"),
+  where("jb IS DISTINCT FROM '7'", "json"),
+  where("jb ? 'a'"),
+  rejected("jb - 'a'", "json"),
+  {
+    label: "a quoted document in a UNION with a jsonb column",
+    sql: (t) => `SELECT id, jb AS v FROM "${t}" UNION ALL SELECT 100, '{"q": 1}'`,
+    truth: (t) => `SELECT id::text AS id, v::text AS v, pg_typeof(v)::text AS ty FROM (SELECT id, jb AS v FROM "${t}" UNION ALL SELECT 100, '{"q": 1}') q`,
+    gap: "json",
+  },
+  {
+    label: "ORDER BY jb, id LIMIT 3",
+    sql: (t) => `SELECT id FROM "${t}" ORDER BY jb, id LIMIT 3`,
+    truth: (t) => `SELECT id::text AS id, NULL::text AS v FROM (SELECT id FROM "${t}" ORDER BY jb, id LIMIT 3) q`,
+    gap: "json",
+  },
+];
+
 const TEXTS = [
   "straße", "STRASSE", "😀 emoji", "İstanbul", "istanbul", "ISTANBUL", "ıstanbul", "ﬁ", "FI", "e\u0301cole", "école", "ÉCOLE", "ÅNGSTRÖM", "ångström",
   "ΣΊΣΥΦΟΣ", "σίσυφος", "ǆ", "ǅ", "ŉ", "a b", "A😀B", "日本語", "ｆｕｌｌ", "ＦＵＬＬ", "ǰ", "ß", "o'neil mc-donald", "éa ça_va",
@@ -433,8 +479,41 @@ function decimal(text: string): string | null {
   return (zero ? "" : m[1]) + int + (frac ? `.${frac}` : "");
 }
 
+/** A JSON value as text that is the same whatever the order of its members and the spacing. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const members = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${members.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * A json or jsonb answer. The server sends objects, arrays, numbers and booleans as JSON values; a document that is
+ * a string arrives either plainly or as its JSON text, and JSON null as null or as the text "null". All of those are
+ * taken as the same document here: what is compared is the document, not this convention.
+ */
+function sameDocument(server: unknown, pg: string): boolean {
+  let want: string;
+  try {
+    want = canonicalJson(JSON.parse(pg));
+  } catch {
+    return false;
+  }
+  if (server === null || server === undefined) return want === "null";
+  if (typeof server !== "string") return canonicalJson(server) === want;
+  if (canonicalJson(server) === want) return true;
+  try {
+    return canonicalJson(JSON.parse(server)) === want;
+  } catch {
+    return false;
+  }
+}
+
 function sameValue(server: unknown, pg: string | null | undefined, inexact: boolean, type?: string | null): boolean {
   if (pg === null || pg === undefined) return server === null || server === undefined;
+  if (type === "jsonb" || type === "json") return sameDocument(server, pg);
   if (server === null || server === undefined) return false;
   if (typeof server === "boolean") return pg === String(server);
   if (typeof server === "object") return JSON.stringify(server) === pg;
@@ -652,4 +731,15 @@ suite("live SQL text functions on text beyond ASCII", TEXT, {
   changes: (t) =>
     `INSERT INTO "${t}" VALUES ${TEXTS.map((text, k) => `(${1000 + k}, ${quoted(text)})`).join(", ")};
      ${TEXTS.map((_, k) => `UPDATE "${t}" SET s = ${quoted(TEXTS[(k + 1) % TEXTS.length]!)} WHERE id = ${k};`).join("\n")}`,
+});
+
+suite("live SQL on JSON documents", JSON_CASES, {
+  create: (t) => `CREATE TABLE "${t}" (id int PRIMARY KEY, jb jsonb, js json)`,
+  rows: (t) =>
+    `INSERT INTO "${t}" VALUES (1, '{"a": 1, "b": [1, 2]}', '{"a": 1}'), (2, '[1, 2]', '[1, 2]'), (3, '"s"', '"s"'), (4, '7', '7'),
+       (5, 'null', 'null'), (6, NULL, NULL)`,
+  changes: (t) =>
+    `INSERT INTO "${t}" VALUES (7, '{"a": "x", "b": []}', '{"a": "x"}'), (8, '"s"', '"t"'), (9, '[7]', '7');
+     UPDATE "${t}" SET jb = '7', js = '"s"' WHERE id = 1;
+     UPDATE "${t}" SET jb = '{"a": 2, "b": [3, 4]}', js = '{"a": [1]}' WHERE id = 4;`,
 });
