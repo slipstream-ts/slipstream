@@ -997,12 +997,45 @@ function paddedText(
   return evalExpr(node, row, params, colMap, subqueryValues, precompiled);
 }
 
-/** A char(n)[] column's elements as stored, with their padding (undefined for other nodes). */
+/**
+ * A char(n)[] value's elements with their padding: a column as stored, or the argument
+ * COALESCE, NULLIF, GREATEST or LEAST returns (undefined for other nodes).
+ */
 function paddedArray(
   node: WhereAst,
   row: RowData,
-  colMap: Map<string, RelationColumn> | undefined
+  params: Record<string, unknown> | undefined,
+  colMap: Map<string, RelationColumn> | undefined,
+  subqueryValues?: SubqueryValueSets,
+  precompiled?: PrecompiledWhereContext
 ): unknown[] | undefined {
+  if (node.kind === "call" && nodeInfo(node, colMap).bpchar && isArrayNode(node, colMap)) {
+    const eval_ = (a: WhereAst) => evalExpr(a, row, params, colMap, subqueryValues, precompiled);
+    const from = (a: WhereAst | undefined): unknown[] | undefined => {
+      if (!a) return undefined;
+      const padded = paddedArray(a, row, params, colMap, subqueryValues, precompiled);
+      if (padded) return padded;
+      const v = eval_(a);
+      return Array.isArray(v) ? v : undefined;
+    };
+    if (node.fnName === "COALESCE") {
+      const arg = node.args.find((a) => {
+        const v = eval_(a);
+        return v !== null && v !== undefined;
+      });
+      return from(arg);
+    }
+    if (node.fnName === "NULLIF") {
+      const v = eval_(node);
+      return v === null || v === undefined ? undefined : from(node.args[0]);
+    }
+    if (node.fnName === "GREATEST" || node.fnName === "LEAST") {
+      const args = node.args.map((a) => trimBpcharValue(eval_(a)));
+      const i = extremeArgIndex(node, args, colMap, node.fnName === "GREATEST");
+      return i < 0 ? undefined : from(node.args[i]);
+    }
+    return undefined;
+  }
   if (node.kind !== "column") return undefined;
   const meta = colMap?.get(node.name);
   if (meta?.typeName !== "bpchar" || !meta.dimensions) return undefined;
@@ -1112,7 +1145,7 @@ function evalExpr(
       if (inner === null || inner === undefined) return null;
       if (!ast.isArray && Array.isArray(inner) && sqlTypeOfPgType(pgType) === "text") {
         // The array's text keeps the padding of char(n) elements: `chs::text` is {"a  "}.
-        return pgArrayText(paddedArray(ast.expr, row, colMap) ?? inner, arrayElementInfo(ast.expr, colMap).type);
+        return pgArrayText(paddedArray(ast.expr, row, params, colMap, subqueryValues, precompiled) ?? inner, arrayElementInfo(ast.expr, colMap).type);
       }
       if (!ast.isArray) {
         const castInfo = nodeInfo(ast, colMap);

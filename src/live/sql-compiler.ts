@@ -3061,6 +3061,8 @@ function combineStreamsWithJoin(
     bpchar?: boolean;
     /** The right column is char(n) but the merged one is not: its value loses the padding. */
     trimRight?: boolean;
+    /** The merged column is varchar: the left one is and the right is a string type. */
+    varchar?: boolean;
   }> = [];
 
   if (usingCols && usingCols.length > 0) {
@@ -3084,11 +3086,14 @@ function combineStreamsWithJoin(
       const STRINGISH = new Set(["bpchar", "varchar", "character varying", "text", "name"]);
       const bpchar = lt === "bpchar" && rt !== undefined && STRINGISH.has(rt);
       const trimRight = rt === "bpchar" && lt !== undefined && lt !== "bpchar" && STRINGISH.has(lt);
+      // A varchar merged column compares as char(n) next to char(n) (`l.ch = vc`).
+      const varchar = (lt === "varchar" || lt === "character varying") && rt !== undefined && STRINGISH.has(rt);
       usingResolved.push({
         name: colName,
         leftIdx: lRes.index,
         rightIdx: rRes.index,
         ...(bpchar ? { bpchar } : {}),
+        ...(varchar ? { varchar } : {}),
         ...(trimRight ? { trimRight } : {}),
       });
     }
@@ -3108,6 +3113,7 @@ function combineStreamsWithJoin(
       name: usingResolved[u]!.name,
       index: u,
       ...(usingResolved[u]!.bpchar ? { typeName: "bpchar" } : {}),
+      ...(usingResolved[u]!.varchar ? { typeName: "varchar" } : {}),
     });
     mergedUsingMap.set(usingResolved[u]!.name, u);
   }

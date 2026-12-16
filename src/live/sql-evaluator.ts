@@ -1062,10 +1062,12 @@ export function evalSqlExpr(
       return evalSubLinkResult(node.SubLink, subVal, tuple, ctx);
     }
     const mappedVal = tuple[slotIdx] ?? null;
-    // A char(n) group key is stored padded (for output) and read without padding.
-    return typeof mappedVal === "string" && isBpcharTypeName(ctx.layout.slots[slotIdx]?.typeName)
-      ? trimBpcharText(mappedVal)
-      : mappedVal;
+    // A char(n) group key or result is stored padded (for output) and read without padding,
+    // and so are the elements of a char(n)[] one.
+    const slotType = ctx.layout.slots[slotIdx]?.typeName;
+    if (typeof mappedVal === "string" && isBpcharTypeName(slotType)) return trimBpcharText(mappedVal);
+    if (Array.isArray(mappedVal) && slotType?.toLowerCase() === "bpchar[]") return trimBpcharValue(mappedVal);
+    return mappedVal;
   }
 
   if ("A_Const" in node && node.A_Const) {
@@ -1590,7 +1592,8 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
       const v = evalSqlExpr(node, tuple, ctx);
       return v !== null && v !== undefined && sv?.kind === "scalar" && sv.padded !== undefined ? sv.padded : v;
     }
-    if (isBpcharTypeName(ctx.layout.slots[mapped]?.typeName)) return tuple[mapped] ?? null;
+    const slotType = ctx.layout.slots[mapped]?.typeName;
+    if (isBpcharTypeName(slotType) || slotType?.toLowerCase() === "bpchar[]") return tuple[mapped] ?? null;
     return evalSqlExpr(node, tuple, ctx);
   }
   if (node && "RowExpr" in node && node.RowExpr) {
@@ -2082,6 +2085,12 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
   if ("ParamRef" in node && node.ParamRef) return "unknown";
   const kindOf = (t: string | undefined): StringKind =>
     t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
+  // An aggregate or window result (min(chs), first_value(chs) OVER ...) has its slot's type.
+  const mapped = "SubLink" in node ? undefined : ctx.sublinkSlotMap?.get(node);
+  if (mapped !== undefined) {
+    const t = ctx.layout.slots[mapped]?.typeName?.toLowerCase();
+    return t === "bpchar[]" ? "bpchar" : t === "varchar[]" ? "varchar" : "other";
+  }
   if ("TypeCast" in node && node.TypeCast) {
     const tn = node.TypeCast.typeName;
     if (!tn?.arrayBounds?.length) return "other";

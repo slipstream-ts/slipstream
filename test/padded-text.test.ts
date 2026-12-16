@@ -397,6 +397,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // An array's text keeps the padding of its char(n) elements. (/v1/query does not print
     // arrays cast to text in Postgres's format at all, on main too, so only shapes are checked.)
     shape(`chs::text = '{"a  ","zz "}'`),
+    // Through COALESCE and NULLIF too: the array they return keeps its padded elements.
+    shape(`coalesce(chs, chs)::text = '{"a  ","zz "}'`),
+    shape(`nullif(chs, '{q}')::text = '{"a  ","zz "}'`),
+    shape(`coalesce(NULL, chs)::text LIKE '%"a  "%'`),
     shape(`chs::varchar LIKE '{"a  ",%'`),
     // Whole char(n)[] comparisons compare the elements as bpchar.
     shape("chs = ARRAY[ch, 'zz']"),
@@ -504,6 +508,15 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT id, (first_value(vc) OVER (PARTITION BY id) = ch)::text AS v FROM {t}"),
     valueQuery("SELECT id, (ch = lag(vc) OVER (ORDER BY id))::text AS v FROM {t}"),
     valueQuery("SELECT id, (ch = first_value(t) OVER (PARTITION BY id))::text AS v FROM {t}"),
+    // A char(n)[] window result compares without its padding, in either order.
+    valueQuery("SELECT id, (chs = first_value(chs) OVER (PARTITION BY id))::text AS v FROM {t}"),
+    valueQuery("SELECT id, (first_value(chs) OVER (PARTITION BY id) = chs)::text AS v FROM {t}"),
+    valueQuery("SELECT id, (chs = lag(chs, 0) OVER (ORDER BY id))::text AS v FROM {t}"),
+    valueQuery("SELECT min(id) AS id, (max(chs) = '{a,zz}')::text AS v FROM {t} WHERE id = 1"),
+    // A varchar USING column compares with char(n) as char(n).
+    valueQuery("SELECT id, (l.ch = vc)::text AS v FROM {t} l JOIN {t} r USING (id, vc)"),
+    valueQuery("SELECT id, (vc = l.ch)::text AS v FROM {t} l JOIN {t} r USING (id, vc)"),
+    rowsWhere("id IN (SELECT id FROM {t} l JOIN {t} r USING (id, vc) WHERE l.ch = vc)"),
     // A VALUES column takes the first typed cell's type; char(n) cells keep their padding.
     valueQuery("SELECT id, x AS v FROM {t}, LATERAL (VALUES ('a  '::bpchar)) s(x) WHERE id = 1", true),
     valueQuery("SELECT 1 AS id, x AS v FROM (VALUES ('a  '::bpchar)) s(x)", true),
