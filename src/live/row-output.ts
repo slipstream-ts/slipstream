@@ -7,7 +7,7 @@ import {
   SqlTimestamp,
   type TupleValues,
 } from "./sql-evaluator.ts";
-import { PgNumeric, SqlFloat, SqlInterval, sqlValueToJson } from "./sql-values.ts";
+import { PgNumeric, SqlFloat, SqlInterval, isUnreadableJsonText, sqlValueToJson } from "./sql-values.ts";
 
 /** Deterministic 64-bit FNV-1a hex for stable live row keys. */
 export function hashLiveRowKeyShort(s: string): string {
@@ -33,7 +33,7 @@ export function hashLiveRowKeyShort(s: string): string {
  */
 export function normalizeOutputValue(
   val: unknown,
-  isScalarJsonCol = false,
+  isScalarJsonCol: boolean | "json" = false,
   forWire = false,
   exact = false
 ): unknown {
@@ -45,6 +45,9 @@ export function normalizeOutputValue(
     return forWire && isScalarJsonCol ? JSON.stringify(val.raw) : val.raw;
   }
   if (forWire && isScalarJsonCol && typeof val === "string") {
+    // A json value the engine could not read (it holds a number no numeric can hold) is
+    // still the text Postgres sent: it goes out as it came.
+    if (isScalarJsonCol === "json" && isUnreadableJsonText(val)) return val;
     return JSON.stringify(val);
   }
   if (exact) {

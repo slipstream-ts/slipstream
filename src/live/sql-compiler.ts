@@ -818,7 +818,7 @@ export function compileLiveSqlCircuit(options: {
   const exactOutputValues = options.exactOutputValues === true;
   const colNames = compiled.outputColumns.map((c) => c.name);
   const colIsScalarJson = compiled.outputColumns.map(
-    (c) => c.typeName === "json" || c.typeName === "jsonb"
+    (c) => (c.typeName === "json" ? "json" : c.typeName === "jsonb")
   );
   const semanticIndices = compiled.semanticKeyIndices;
   const outComparator = compiled.outputComparator;

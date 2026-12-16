@@ -335,6 +335,35 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     );
   });
 
+  it("a number in a JSON document keeps the digits and the scale Postgres prints", () => {
+    const leaf = (text: string, rowValue = true) => {
+      const v = (V.parseJsonDocument(`[${text}]`, rowValue) as unknown[])[0];
+      return `${typeof v === "number" ? "double" : "numeric"}:${V.jsonElementText(v)}`;
+    };
+    assert.deepEqual(
+      ["1.5", "1.50", "150e-1", "1e2", "1e-7", "1.0e-3", "-0", "-0.0", "100.0", "0.10", "9007199254740993", "1e400"].map((t) => leaf(t)),
+      [
+        "double:1.5", "numeric:1.50", "numeric:15.0", "double:100", "double:0.0000001", "numeric:0.0010", "double:0",
+        "numeric:0.0", "numeric:100.0", "numeric:0.10", "numeric:9007199254740993", `numeric:1${"0".repeat(400)}`,
+      ]
+    );
+    // A value of a row has the limits of numeric; a constant of the query the engine's own.
+    assert.equal(leaf("1e1001").length, "numeric:".length + 1002);
+    assert.equal(leaf("1e-1001").length, "numeric:0.".length + 1001);
+    assert.throws(() => leaf("1e1001", false), SyntaxError);
+    assert.throws(() => leaf("1e200000"), SyntaxError);
+    assert.throws(() => leaf("1e-20000"), SyntaxError);
+    // A string is not searched for numbers, and the text of a document that cannot be read is told
+    // apart from a JSON string.
+    assert.deepEqual(V.parseJsonDocument('{"s":"v1.0 2e5","n":2}', true), { s: "v1.0 2e5", n: 2 });
+    assert.deepEqual(
+      ['{"large":1e200000,"small":3}', "[1e-20000]", '{"a":1e1001}', "abc 1e200000", '{"a":1.50}', '"x"', ""].map(
+        V.isUnreadableJsonText
+      ),
+      [true, true, false, false, false, false, false]
+    );
+  });
+
   it("a date keeps the checks of the time and zone written after it", () => {
     for (const ok of ["2024-01-01 24:00:00", "2024-01-01 12:00:60", "2024-01-01 12:00:00+15:59", "2024-01-01T12:00:00Z"]) {
       assert.equal(show(() => D(ok)), "2024-01-01:date", ok);
@@ -362,8 +391,8 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     assert.equal(V.jsonElementText(wide.b[1]).length, 401);
     assert.equal(wide.c, 1.5);
     assert.equal(wide.d, "9007199254740993");
-    // Short numbers stay plain numbers, whatever their notation.
-    assert.deepEqual(V.parseJsonDocument("[1, -2.50, 1e2, 123456789012345, 0.000001]"), [1, -2.5, 100, 123456789012345, 0.000001]);
+    // Short numbers stay plain numbers while a double prints the digits jsonb prints.
+    assert.deepEqual(V.parseJsonDocument("[1, -2.5, 1e2, 123456789012345, 0.000001]"), [1, -2.5, 100, 123456789012345, 0.000001]);
     assert.throws(() => V.parseJsonDocument("{oops"), SyntaxError);
     // 2^53 + 1 is not 2^53, also next to the double of a shorter number.
     assert.notEqual(V.compareSqlNumbers(9007199254740993n, wide.a as never), 1);
@@ -592,7 +621,7 @@ const CREATE_TABLE = `
   CREATE TABLE k (
     id int PRIMARY KEY,
     u uuid, tm time, tmz timetz, by bytea, ta text[], ia int[], ua uuid[], na numeric[],
-    bt bit(4), vb varbit
+    bt bit(4), vb varbit, js json, jb jsonb, jx json
   )`;
 const INITIAL_ROWS = `
   INSERT INTO t VALUES
@@ -609,7 +638,11 @@ const INITIAL_ROWS = `
     (4, NULL,                                   NULL,         NULL,          NULL,     NULL,           NULL,    NULL,                                     NULL);
   UPDATE k SET bt = B'1010', vb = B'101' WHERE id = 1;
   UPDATE k SET bt = B'0000', vb = B'' WHERE id = 2;
-  UPDATE k SET bt = B'1111', vb = B'1010' WHERE id = 3`;
+  UPDATE k SET bt = B'1111', vb = B'1010' WHERE id = 3;
+  UPDATE k SET js = '{"large":1e1001,"small":1,"u":1.50}',
+    jb = '{"large":1e1001,"small":1,"u":1.50,"f":[10.00,2.5e3,-0.0],"k":150e-1,"s":"v1.0"}' WHERE id = 1;
+  UPDATE k SET js = '{"small":2,"t":1e-1001,"u":1.5}', jb = '[1e400, 2.0]' WHERE id = 2;
+  UPDATE k SET js = '7.0', jb = '7.0', jx = '{"large":1e200000,"small":3}' WHERE id = 3`;
 const CHANGES = `
   BEGIN;
   INSERT INTO t VALUES
@@ -625,6 +658,10 @@ const CHANGES = `
   INSERT INTO k VALUES (5, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '00:30', '00:30+02', '\\x4142', '{c,d}', '{3}', '{}', '{2}', B'1010', B'11111111101');
   UPDATE k SET bt = B'0101', vb = B'1010' WHERE id = 1;
   UPDATE k SET tm = '23:59:59.999999', bt = B'1010', vb = B'101' WHERE id = 4;
+  -- The same numbers written with another scale: equal as jsonb, printed differently.
+  UPDATE k SET js = '{"small":1,"u":1.500}', jb = '{"small":1,"u":1.5,"f":[10.0]}' WHERE id = 1;
+  UPDATE k SET js = '{"small":4,"u":0.10}', jb = '{"small":4,"u":1.50,"large":1e-1001}', jx = '[1e-200000]' WHERE id = 4;
+  UPDATE k SET js = '9.90', jb = '9.90' WHERE id = 5;
   DELETE FROM k WHERE id = 3;
   COMMIT;`;
 
@@ -718,6 +755,45 @@ const PRINTED_VALUE_CASES: string[] = [
   // Inside a subquery, which is how a shape with a subquery filter runs.
   "SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE length(by) = 1 AND bt = B'1010')",
   "SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE tm + interval '1 hour' < time '02:00' OR vb = B'101')",
+];
+
+/**
+ * Numbers inside a JSON document. A jsonb number is a numeric: it keeps its scale (`1.50`)
+ * and can be far outside the range of a double. The `json` type keeps the document's text.
+ */
+const JSON_NUMBER_CASES: string[] = [
+  ...[
+    "js ->> 'small'", "jb ->> 'small'", "length(jb ->> 'large')", "(js ->> 'small')::int + 1", "jb ->> 'u'", "js ->> 'u'",
+    "(jb -> 'f')::text", "jb -> 'f' ->> 0", "jb -> 'f' ->> 2", "jb ->> 'k'", "length(jb::text)", "jb #>> '{u}'",
+    "jb #>> '{}'", "(jb ->> 'u')::numeric * 2", "(jb -> 'u')::numeric + 1", "(jb -> 'u')::float8",
+    "CASE WHEN id = 2 THEN jb -> 0 = '1e400' END", "jb ->> 1", "(js -> 'u')::text", "js::text = '7.0'", "jsonb_build_array(jb -> 'u')::text",
+    "js ->> 't' IS NULL", "jb -> 'u' = '1.500'", "jb ->> 'u' = '1.50'", "jb ->> 's'", "jb = '9.9'",
+  ].map(kValue),
+  ...[
+    "(js ->> 'small')::int >= 1", "jb ->> 'u' = '1.50'", "jb -> 'u' = '1.5'", `jb @> '{"u":1.500}'`, "js ->> 'u' = '1.50'",
+    "jb = '7' OR jb = '9.900'", "(jb ->> 'small')::int < 4",
+  ].map(kFilter),
+  "SELECT (jb -> 'u')::text AS x, count(*) AS n FROM k GROUP BY (jb -> 'u')::text",
+  "SELECT count(DISTINCT jb -> 'u') AS n, count(DISTINCT jb ->> 'u') AS m, min(jb ->> 'u') AS lo, max((js -> 'u')::text) AS hi FROM k",
+  "SELECT id FROM t WHERE id IN (SELECT id FROM k WHERE jb ->> 'u' = '1.50' OR js ->> 'small' = '2')",
+  // A json value holding a number no numeric can hold goes out as the text Postgres sent
+  // while nothing is computed from it.
+  "SELECT id, jx FROM k",
+  "SELECT q.id, q.jx AS v FROM (SELECT * FROM k) q WHERE q.id > 1",
+];
+
+/** The result type of `^` and of the functions Postgres has for double precision only. */
+const POWER_TYPE_CASES: string[] = [
+  ...[
+    "coalesce(0.10000000000000001, 2.0 ^ 2::float8) = 0.1", "coalesce(0.10000000000000001, 2.0 ^ 2) = 0.1",
+    "coalesce(0.10000000000000001, 2 ^ 2) = 0.1", "coalesce(0.10000000000000001, i ^ j) = 0.1",
+    "coalesce(0.10000000000000001, power(2.0, r)) = 0.1", "coalesce(0.10000000000000001, power(i, 2.0)) = 0.1",
+    "coalesce(0.10000000000000001, cbrt(a)) = 0.1", "coalesce(0.10000000000000001, atan2(a, a)) = 0.1",
+    "coalesce(0.10000000000000001, sin(a)) = 0.1", "coalesce(0.10000000000000001, sqrt(a)) = 0.1",
+    // The picked branch is converted to that type: a numeric beside `f ^ 2.0` is divided as a float.
+    "coalesce(a, abs(f) ^ 2.0) / 3", "coalesce(a, power(abs(f), 2.0)) / 3", "coalesce(a, 2.0 ^ r) / 3",
+    "coalesce(a, i ^ j) / 3", "coalesce(a, i ^ 2.0) / 3", "(CASE WHEN id < 4 THEN a ELSE abs(r) ^ a END) / 3",
+  ].map(value),
 ];
 
 const DERIVED_COLUMN_CASES: string[] = [
@@ -1152,6 +1228,11 @@ const ANSWERED: string[] = [
   "SELECT id, max(iv) AS v, max(a)::text AS w FROM t GROUP BY id",
   ...CONSTANT_FORM_CASES,
   ...PRINTED_VALUE_CASES,
+  ...JSON_NUMBER_CASES,
+  ...POWER_TYPE_CASES,
+  // An IN list of reals beside a numeric: both sides are compared as double precision, so the
+  // numeric 0.1 is not the real 0.1.
+  ...["0.1 IN (0.1::real, 1::real)", "a IN (0.1::real, 2.5::real)", "a IN (r, 5)", "r IN (0.1, 2.5)"].map(value),
 ];
 
 const REFUSED: Array<[string, RegExp]> = [
@@ -1259,6 +1340,10 @@ const REFUSED: Array<[string, RegExp]> = [
   [kValue("vb::int"), /cannot cast type varbit to int4/],
   [kValue("by::int"), /cannot cast type bytea to int4/],
   [kValue("X'1FFFFFFFF'::int"), /integer out of range/],
+  // A json value holding a number no numeric can hold: nothing is computed from it.
+  [kValue("jx ->> 'small'"), /holds a number outside the range of numeric/],
+  [kFilter("jx IS NOT NULL"), /holds a number outside the range of numeric/],
+  [kValue("jx::text"), /holds a number outside the range of numeric/],
   // The order of two timetz values is not the order of their text, also when computed.
   [kFilter("tmz + interval '1 hour' < '17:00+00'"), /timetz/],
   [kFilter("tm::timetz < '17:00+00'"), /timetz/],

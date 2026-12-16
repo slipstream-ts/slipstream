@@ -45,6 +45,7 @@ import {
   numberKeyText,
   parseIntervalInput,
   parseJsonDocument,
+  isUnreadableJsonText,
   parseTemporalInput,
   readConstantInput,
   PgNumeric,
@@ -769,7 +770,21 @@ function wrapTemporalSlotValue(val: unknown, typeName?: string): unknown {
   if (typeName === "timestamptz" || typeName === "timestamp" || typeName === "date") {
     return temporalFromPgText(val, typeName);
   }
+  if (typeName === "json") refuseUnreadableJson(val);
   return val;
+}
+
+/**
+ * A `json` column can hold a number no numeric can hold (`1e200000`); the row then carries
+ * the text of the document instead of the document. Reading it as a JSON string would answer
+ * wrongly, so a query that reads the column is refused on that row.
+ */
+function refuseUnreadableJson(val: unknown): void {
+  if (typeof val === "string" && isUnreadableJsonText(val)) {
+    throw new LiveSqlValidationError(
+      "a json value holds a number outside the range of numeric, which is not supported in live queries"
+    );
+  }
 }
 
 export function looksLikeTimestamp(s: string): boolean {
@@ -2019,8 +2034,10 @@ function staticArithmeticType(op: string, l: StaticType, r: StaticType): StaticT
   if (l === "other" || r === "other") return "other";
   const lt = l === "unknown" ? r : l;
   const rt = r === "unknown" ? l : r;
-  if (op === "^") return lt === "numeric" || rt === "numeric" ? "numeric" : "float8";
   const isFloat = (t: StaticType) => t === "float4" || t === "float8";
+  // `^` exists for double precision and for numeric only: a float on either side picks the
+  // double precision one (also beside a numeric), two integers do too.
+  if (op === "^") return !isFloat(lt) && !isFloat(rt) && (lt === "numeric" || rt === "numeric") ? "numeric" : "float8";
   if (isFloat(lt) || isFloat(rt)) return lt === "float4" && rt === "float4" ? "float4" : "float8";
   return NUMBER_TYPE_RANK[lt]! >= NUMBER_TYPE_RANK[rt]! ? lt : rt;
 }
@@ -2049,9 +2066,12 @@ function staticCommonType(
   return common;
 }
 
-const FLOAT_RESULT_FUNCTIONS = new Set([
-  "sqrt", "cbrt", "exp", "ln", "log", "log10", "power", "pow", "sin", "cos", "tan", "asin", "acos", "atan",
-  "atan2", "degrees", "radians", "pi", "date_part", "percent_rank", "cume_dist",
+/** Functions with a double precision and a numeric form: the argument's type picks one. */
+const FLOAT_RESULT_FUNCTIONS = new Set(["sqrt", "exp", "ln", "log", "log10"]);
+/** Functions Postgres has for double precision only: a numeric argument is converted. */
+const FLOAT_ONLY_FUNCTIONS = new Set([
+  "cbrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "degrees", "radians", "pi", "date_part",
+  "percent_rank", "cume_dist",
 ]);
 const INT4_RESULT_FUNCTIONS = new Set([
   "length", "char_length", "character_length", "octet_length", "bit_length", "position", "strpos", "ascii",
@@ -2066,8 +2086,16 @@ function staticFunctionType(fn: FuncCall, layout: RowLayout): StaticType | undef
   if (INT8_RESULT_FUNCTIONS.has(name)) return "int8";
   if (INT4_RESULT_FUNCTIONS.has(name)) return "int4";
   if (name === "extract") return "numeric";
+  if (FLOAT_ONLY_FUNCTIONS.has(name)) return "float8";
+  if (name === "power" || name === "pow") {
+    // As the `^` operator: double precision unless a numeric meets a numeric or an integer.
+    const base = arg(0);
+    const exponent = arg(1);
+    return base !== undefined && exponent !== undefined ? staticArithmeticType("^", base, exponent) : undefined;
+  }
   if (FLOAT_RESULT_FUNCTIONS.has(name)) {
-    // sqrt(numeric), ln(numeric), power(numeric, numeric) ... stay numeric.
+    // sqrt(numeric), ln(numeric) ... stay numeric, and log(b, x) exists for numeric only.
+    if (name === "log" && args.length === 2) return "numeric";
     return args.every((_, i) => arg(i) !== undefined && arg(i) !== "numeric") ? "float8" : undefined;
   }
   const first = arg(0);

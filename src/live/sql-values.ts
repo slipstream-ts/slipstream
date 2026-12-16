@@ -829,18 +829,24 @@ export function jsonDocumentText(v: unknown): string {
   return compactJsonText(v) ?? "null";
 }
 
-/** A JSON text that may hold a number a double cannot keep: 16 digits in a row, or a large exponent. */
-const JSON_WIDE_NUMBER_RE = /[\d.]{16}|\d[eE][+-]?\d{3}/;
+/**
+ * A JSON text that may hold a number a JS number cannot give back as Postgres prints it: 16
+ * digits in a row, an exponent, or a fraction that ends in a zero.
+ */
+const JSON_EXACT_NUMBER_RE = /[\d.]{16}|\d[eE][+-]?\d|\.\d*0(?!\d)/;
 
 /**
  * Parses the text of a json/jsonb value. A jsonb number is a numeric in Postgres, so
- * `'9007199254740993'::jsonb` and `'9007199254740992'::jsonb` are different values. A number
- * of at most 15 significant digits stays a JS number (the double gives its digits back); a
- * longer one, or one outside the range of a double, is kept as an exact `PgNumeric`.
- * Throws a `SyntaxError` for text that is not JSON.
+ * `'9007199254740993'::jsonb` and `'9007199254740992'::jsonb` are different values, and
+ * `'1.50'::jsonb` prints as `1.50`. A number stays a JS number while that prints the digits
+ * Postgres prints; one with more than 15 significant digits, outside the range of a double, or
+ * with a scale a double does not keep (`1.50`, `150e-1`) is kept as an exact `PgNumeric`.
+ * `rowValue` says the text is a value of a row and not a constant of the query: only a
+ * constant has the exponent limit of `PgNumeric.parse`.
+ * Throws a `SyntaxError` for text that is not JSON, and for a number no numeric can hold.
  */
-export function parseJsonDocument(text: string): unknown {
-  if (!JSON_WIDE_NUMBER_RE.test(text)) return JSON.parse(text);
+export function parseJsonDocument(text: string, rowValue = false): unknown {
+  if (!JSON_EXACT_NUMBER_RE.test(text)) return JSON.parse(text);
   return JSON.parse(text, function (this: unknown, _key: string, value: unknown, context?: { source?: string }) {
     if (typeof value !== "number") return value;
     const source = context?.source;
@@ -848,14 +854,38 @@ export function parseJsonDocument(text: string): unknown {
     const e = source.search(/[eE]/);
     const mantissa = e < 0 ? source : source.slice(0, e);
     const digits = mantissa.replace("-", "").replace(".", "").replace(/^0+/, "").replace(/0+$/, "");
-    if (digits.length <= 15 && Number.isFinite(value)) {
-      // Not below the smallest normal double either: a subnormal has fewer digits.
-      if (value === 0 ? digits.length === 0 : Math.abs(value) >= 2.2250738585072014e-308) return value;
-    }
-    const exact = PgNumeric.parse(source);
+    // Not below the smallest normal double either: a subnormal has fewer digits.
+    const asDouble =
+      digits.length <= 15 &&
+      Number.isFinite(value) &&
+      (value === 0 ? digits.length === 0 : Math.abs(value) >= 2.2250738585072014e-308);
+    // Written without an exponent and without a zero at the end of its fraction, the double
+    // prints the digits of the text.
+    if (asDouble && e < 0 && !(mantissa.endsWith("0") && mantissa.includes("."))) return value;
+    const exact = PgNumeric.parse(source, rowValue);
     if (exact === null) throw new SyntaxError(`number out of range in JSON: ${clip(source)}`);
-    return exact;
+    return asDouble && exact.toString() === jsonNumberText(value) ? value : exact;
   } as (this: unknown, key: string, value: unknown) => unknown);
+}
+
+/**
+ * True for the text of a `json` value the engine could not read into a document: it is JSON,
+ * and it holds a number no numeric can hold (`1e200000`). The `json` type keeps any number
+ * as text; such a value stays the text Postgres sent.
+ */
+export function isUnreadableJsonText(text: string): boolean {
+  try {
+    parseJsonDocument(text, true);
+    return false;
+  } catch {
+    // Not a document the engine reads; a string that is no JSON at all is a JSON string.
+  }
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -2586,7 +2616,7 @@ function coerceLiveScalar(raw: unknown, typeName: string): unknown {
     case "jsonb": {
       if (typeof raw === "string") {
         try {
-          const parsed: unknown = parseJsonDocument(raw);
+          const parsed: unknown = parseJsonDocument(raw, true);
           return parsed === null ? JSON_NULL : parsed;
         } catch {
           return raw;

@@ -428,8 +428,7 @@ export function tryCompileStatelessLinearQuery(options: {
           item.directSlotIndex !== undefined
             ? tuple[item.directSlotIndex]
             : evalSqlExpr(item.expr, tuple, evalCtx);
-        const isScalarJson =
-          item.typeName === "json" || item.typeName === "jsonb";
+        const isScalarJson = item.typeName === "json" ? "json" : item.typeName === "jsonb";
         outTuple[i] = normalizeOutputValue(rawVal, false, false);
         outRow[item.name] = normalizeOutputValue(rawVal, isScalarJson, true);
       }
