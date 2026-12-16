@@ -208,7 +208,6 @@ describe("many live queries at once", { skip: !pgAvailable }, () => {
 
   it(
     "a live query that a client is following is not taken away to make room for another",
-    knownGap("past 512 live queries per caller identity, a query with no request waiting at that instant is deleted to make room, including one between two long-polls; clients over the limit take turns in a loop of snapshots (#90)"),
     async (t) => {
       for (let k = 0; k < RESIDENTS; k++) followers.push(new QueryFollower(target.port, agent, sqlFor(k)));
       const deadline = Date.now() + 60_000;

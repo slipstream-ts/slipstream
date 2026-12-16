@@ -16,8 +16,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import { openAdmin, sleep } from "../security/harness.ts";
-import { calibrate, flush, knownGap, limit } from "./baseline.ts";
-import { BURST_GAP, PerfTarget, tableName, TOO_MANY_AT_ONCE } from "./harness.ts";
+import { calibrate, flush, limit } from "./baseline.ts";
+import { PerfTarget, tableName, TOO_MANY_AT_ONCE } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -106,7 +106,7 @@ describe("connections to Postgres under a flood of new work", { skip: !pgAvailab
     shapesRefusedForGood = result.refusedForGood;
   });
 
-  it(`none of those ${CLIENTS} clients is answered with an error it will not retry`, knownGap(BURST_GAP), () => {
+  it(`none of those ${CLIENTS} clients is answered with an error it will not retry`, () => {
     assert.equal(shapesRefusedForGood, 0, `${shapesRefusedForGood} of ${CLIENTS} clients got a 400 for a valid new shape`);
   });
 

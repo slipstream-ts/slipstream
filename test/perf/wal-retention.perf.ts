@@ -17,12 +17,10 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import { openAdmin, rowsOf, sleep } from "../security/harness.ts";
-import { calibrate, flush, knownGap, limit } from "./baseline.ts";
+import { calibrate, flush, limit } from "./baseline.ts";
 import { followShape, PerfTarget, syncShape, tableName, type LogCursor } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
-
-const NEVER_CONFIRMED = "the slot is confirmed only up to the last transaction that touched a synced table; WAL written by the rest of the database is never confirmed, so Postgres keeps all of it (#100)";
 
 /** One WAL segment. Postgres removes WAL a segment at a time, so less than this is "current". */
 const SEGMENT = 16 * 1024 * 1024;
@@ -114,7 +112,7 @@ describe("the replication slot: what Postgres has to keep", { skip: !pgAvailable
     limit(t, "wal.synced_change.unconfirmed_bytes", await unconfirmedBytes(), SEGMENT, "bytes");
   });
 
-  it("WAL written by tables nobody syncs is confirmed too, so Postgres can remove it", knownGap(NEVER_CONFIRMED), async (t) => {
+  it("WAL written by tables nobody syncs is confirmed too, so Postgres can remove it", async (t) => {
     await writeElsewhere();
     const written = await unconfirmedBytes();
     assert.ok(written > 2 * SEGMENT, `the workload wrote only ${written} bytes of WAL`);
@@ -142,7 +140,7 @@ describe("the replication slot: what Postgres has to keep", { skip: !pgAvailable
     limit(t, "wal.backlog_while_down.unconfirmed_bytes", await unconfirmedBytes(), SEGMENT, "bytes");
   });
 
-  it("a restart does not leave earlier WAL unconfirmed", knownGap(NEVER_CONFIRMED), async (t) => {
+  it("a restart does not leave earlier WAL unconfirmed", async (t) => {
     // The same quiet synced table and busy database, with a deploy in between: the new
     // process starts from its stored position and has nothing newer to confirm.
     await writeElsewhere();

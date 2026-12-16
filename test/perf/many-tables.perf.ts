@@ -20,8 +20,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { probeLivePostgres } from "../live-pg.ts";
 import { openAdmin, request, rowsOf, sleep } from "../security/harness.ts";
-import { calibrate, flush, knownGap, limit } from "./baseline.ts";
-import { BURST_GAP, followShape, PerfTarget, syncShape, tableName, TOO_MANY_AT_ONCE, type LogCursor } from "./harness.ts";
+import { calibrate, flush, limit } from "./baseline.ts";
+import { followShape, PerfTarget, syncShape, tableName, TOO_MANY_AT_ONCE, type LogCursor } from "./harness.ts";
 
 const pgAvailable = await probeLivePostgres();
 
@@ -135,7 +135,7 @@ describe("many tables on one server", { skip: !pgAvailable }, () => {
     limit(t, "many_tables.first_shapes.ms", cost.wallMs, 10_000, "ms", { machine: true });
   });
 
-  it(`none of those ${TABLES} clients is answered with an error it will not retry`, knownGap(BURST_GAP), () => {
+  it(`none of those ${TABLES} clients is answered with an error it will not retry`, () => {
     assert.equal(refusedForGood.size, 0, `${refusedForGood.size} of ${TABLES} clients got a 400 for the first shape of their table`);
   });
 

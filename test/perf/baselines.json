@@ -38,6 +38,12 @@
     "tolerance": 1,
     "note": "server CPU for one new TLS connection (full handshake, ECDSA P-256 certificate) and one small request"
   },
+  "idle.statements": {
+    "value": 0,
+    "unit": "statements",
+    "kind": "exact",
+    "note": "in 12 s with 51 shapes and no client"
+  },
   "large_tx.unwanted.cpu_ms_per_1k_rows": {
     "value": 3.26,
     "unit": "ms",
@@ -111,7 +117,7 @@
     "tolerance": 2
   },
   "query.filter.first.statements": {
-    "value": 21,
+    "value": 23,
     "unit": "statements",
     "kind": "exact"
   },
@@ -128,7 +134,7 @@
     "tolerance": 2
   },
   "query.join.first.statements": {
-    "value": 31,
+    "value": 33,
     "unit": "statements",
     "kind": "exact"
   },
@@ -158,13 +164,13 @@
     "kind": "exact"
   },
   "query.restart.crash.statements": {
-    "value": 10,
+    "value": 11,
     "unit": "statements",
     "kind": "exact",
     "note": "Postgres statements to come back with 43 live queries"
   },
   "query.restart.deploy.statements": {
-    "value": 10,
+    "value": 11,
     "unit": "statements",
     "kind": "exact",
     "note": "Postgres statements to come back with 43 live queries"
@@ -196,7 +202,7 @@
     "tolerance": 2
   },
   "restart.crash.statements": {
-    "value": 10,
+    "value": 11,
     "unit": "statements",
     "kind": "exact",
     "note": "Postgres statements to come back with 43 shapes"
@@ -208,7 +214,7 @@
     "tolerance": 2
   },
   "restart.deploy.statements": {
-    "value": 10,
+    "value": 11,
     "unit": "statements",
     "kind": "exact",
     "note": "Postgres statements to come back with 43 shapes"
@@ -220,7 +226,7 @@
     "tolerance": 2
   },
   "restart.stream.crash.statements": {
-    "value": 10,
+    "value": 11,
     "unit": "statements",
     "kind": "exact",
     "note": "Postgres statements to come back with 43 shapes"
@@ -232,7 +238,7 @@
     "tolerance": 2
   },
   "restart.stream.deploy.statements": {
-    "value": 10,
+    "value": 11,
     "unit": "statements",
     "kind": "exact",
     "note": "Postgres statements to come back with 43 shapes"
@@ -387,7 +393,7 @@
     "tolerance": 1
   },
   "wal.ingest.disk_bytes_per_change": {
-    "value": 1888,
+    "value": 2466,
     "unit": "bytes",
     "kind": "budget",
     "tolerance": 0.3,

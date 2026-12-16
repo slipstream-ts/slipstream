@@ -87,28 +87,34 @@ security suite: it runs on every build, is reported as `todo`, and `PERF_STRICT=
 it fail. One measure inside a case can be marked on its own with the `gap` option of
 `gate` and `limit` (the case is then reported as `todo` only while that measure is over
 its limit); the CPU costs of subquery shapes since the single-engine rewrite are marked
-that way (#164). Today these are the four stall checks: a burst of writes (in `shapes.perf.ts`
-and `sustained.perf.ts`), a 20,000-row first sync and live-query upkeep each hold the
-event loop long enough that other requests wait several hundred milliseconds (#79; for
-the first sync also #85). A fifth is the
-live-query limit: past 512 queries per caller identity, queries that clients are following
-are deleted and refetched in a loop (#90). `live-sustained.perf.ts` adds three: a burst
-stalls other requests for 2.5 to 3 seconds while live queries are kept current (#79), and
-a transaction committed just before a crash can be missing from live queries afterwards,
-for good (#95, two tests: one waits for it under load, one provokes it every run). `large-tx.perf.ts`
-adds three more, all #98: every change of a transaction is kept in memory until its commit
-arrives, so 300,000 rows that no shape wants cost about 250 MiB, 100,000 wanted rows hold
-other requests for over a second, and a transaction that does not fit in memory ends the
-server again after every restart. `wal-retention.perf.ts` adds two for #100: the slot is
-confirmed only at commits that touch a synced table, so while those tables are idle
-Postgres keeps every byte of WAL the rest of the database writes. `subquery.perf.ts` adds one for
-#138: every read for a parent that starts to match looks the table up in the catalog
-again, three of its seven statements. It also has one for #153: the history of a shape
-with a subquery filter is never compacted, so after 40,000 updates to 500 rows a new
-client reads 40,500 row messages where a plain shape's client reads 10,500. `history-growth.perf.ts`
-adds four for #155: the `delete` message of a row that left is kept for good, so a new
+that way (#164), and so is the memory of a filtered shape (#173).
+
+Open gaps as of December 16: the five stall checks (a burst of writes in `shapes.perf.ts`,
+`sustained.perf.ts` and `live-sustained.perf.ts`, a 20,000-row first sync, live-query
+upkeep; #79, for the first sync also #85). On current main they measure 25 to 170 ms
+against a limit of 150 ms, where they were 300 ms to 3 s, so they pass on most runs; the
+markers stay until they pass with room to spare. `large-tx.perf.ts` has three for #98:
+every change of a transaction is kept in memory until its commit arrives, so 300,000 rows
+that no shape wants cost about 300 MiB, 100,000 wanted rows hold other requests for over a
+second, and a transaction that does not fit in memory ends the server again after every
+restart. `subquery.perf.ts` has the CPU and statement costs of #164. `history-growth.perf.ts`
+has four for #155: the `delete` message of a row that left is kept for good, so a new
 client of a 20-row table that 40,000 rows passed through reads 44,000 messages, and a
 live query with a join, whose rows are keyed by their content, keeps one for every update.
+
+Fixed since, and their markers removed: #90 (followed live queries deleted past the
+limit), #95 (a crash losing a transaction for live queries), #100 (WAL kept while synced
+tables are idle), #138 and #153 (subquery catalog lookups and history), #163 (bursts of
+new shapes answered with 400).
+
+## The periodic catalog check
+
+The server looks at its tables and its publication every few seconds (two statements),
+to notice what Postgres does not announce. How many of those fall into a measurement
+depends on how long it took, so `pg-proxy.ts` counts them apart (`catalogChecks`) and
+`statements` is what the workload itself cost. `shapes.perf.ts` holds the check to its
+own limit: an idle server sends nothing else, and at most 40 catalog statements a minute
+(20 today).
 
 ## Adding a metric
 

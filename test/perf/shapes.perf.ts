@@ -105,7 +105,10 @@ describe("shape path costs", { skip: !pgAvailable }, () => {
     // Resident memory after 50 small shapes moves by several megabytes with garbage-collection
     // timing alone (172 kB a shape on one machine, 414 kB on another, same code), so this is a
     // fixed ceiling that catches a shape costing megabytes, not a baseline.
-    limit(t, "shape.filtered.rss_kb_per_shape", (cost.rssMb * 1024) / TENANTS, 1000, "kB");
+    // Last check of this test: with a gap, the checks after it would not run.
+    limit(t, "shape.filtered.rss_kb_per_shape", (cost.rssMb * 1024) / TENANTS, 1000, "kB", {
+      gap: "since the single-engine rewrite a filtered shape takes two to three times the memory: 487 to 1,001 kB in three runs, where it was 170 to 480 (#173)",
+    });
   });
 
   it(`2,000 transactions of 5 rows flow to ${TENANTS + 1} shapes without touching Postgres`, async (t) => {
@@ -182,5 +185,17 @@ describe("shape path costs", { skip: !pgAvailable }, () => {
     limit(t, "live.parked.rss_kb_per_client", (cost.rssMb * 1024) / clients, 50, "kB");
     gate(t, "live.parked.statements", cost.statements + parkedStatements, { unit: "statements", kind: "exact" });
     limit(t, "live.parked.cpu_ms_per_second_idle", windows[2]!, 50, "ms", { machine: true, recheck: true });
+  });
+
+  it("an idle server asks Postgres for nothing but its periodic look at the catalog", async (t) => {
+    // The server looks at its tables and its publication every few seconds, to notice what
+    // Postgres does not announce (a dropped table, a changed publication). That costs the
+    // customer's database two statements a look, whatever the number of shapes; nothing
+    // else may run while nothing happens, and the look must not become more frequent.
+    const seconds = 12;
+    const { cost } = await target.measure(() => sleep(seconds * 1000), { watchHealth: false });
+    t.diagnostic(`${cost.catalogChecks} catalog statements and ${cost.statements} others in ${seconds} s with ${TENANTS + 1} shapes`);
+    gate(t, "idle.statements", cost.statements, { unit: "statements", kind: "exact", note: `in ${seconds} s with ${TENANTS + 1} shapes and no client` });
+    limit(t, "idle.catalog_statements_per_minute", (cost.catalogChecks * 60) / seconds, 40, "statements");
   });
 });

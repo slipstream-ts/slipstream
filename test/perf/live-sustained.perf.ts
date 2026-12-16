@@ -632,17 +632,14 @@ describe("live queries under sustained load: 43 queries, 120 clients, one writer
     });
   });
 
-  const CRASH_LOSS =
-    "a transaction that Postgres committed just before a crash can be missing from live queries for good: the replication position is saved with the shape writes, before the live queries have applied the transaction, so it is not asked for again (#95)";
-
-  it("a crash under load loses no change", knownGap(CRASH_LOSS), () => {
+  it("a crash under load loses no change", () => {
     assert.ok(afterCrash, "the crash test did not run");
     assert.equal(afterCrash.lost.length, 0, `the crash lost changes for ${afterCrash.lost.length} clients:\n${afterCrash.lost.slice(0, 8).join("\n")}`);
     if (afterCrash.wrong) throw afterCrash.wrong;
   });
 
-  // Last, because on a server with the gap the answers stay wrong from here on.
-  it("a transaction the server was still applying when it crashed reaches every live query", knownGap(CRASH_LOSS), async () => {
+  // Last, because a server that lost the transaction would answer wrong from here on (#95, fixed).
+  it("a transaction the server was still applying when it crashed reaches every live query", async () => {
     for (const delayMs of [50, 100, 200]) {
       // One transaction that changes every seeded row keeps the server busy for a while.
       await target.admin.query(`UPDATE "${table}" SET n = n + 1 WHERE id <= ${SEED_ROWS}`);

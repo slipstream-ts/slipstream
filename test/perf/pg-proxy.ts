@@ -15,11 +15,23 @@
 
 import net from "node:net";
 
+/** The two statements of the server's periodic catalog check, by how they begin. */
+const CATALOG_CHECK = /^\s*SELECT (c\.oid::int8 AS oid, n\.nspname AS schema_name, c\.relname AS rel_name|p\.puballtables AS all_tables)/;
+
 export interface PgCounts {
   /** Connections opened by the server. */
   connections: number;
-  /** Statements sent: simple queries (Q) plus executions of prepared statements (E). */
+  /**
+   * Statements sent: simple queries (Q) plus executions of prepared statements (E), without
+   * the periodic catalog check (see `catalogChecks`).
+   */
   statements: number;
+  /**
+   * Statements of the server's periodic look at the catalog (its tables and its publication,
+   * every few seconds whether or not anything happens). Counted apart: how many fall into a
+   * measurement depends on how long it took, not on what the workload cost.
+   */
+  catalogChecks: number;
   /** Statements parsed (P). A hot path should reuse prepared statements or send none. */
   parses: number;
   /** Bytes the server sent to Postgres. */
@@ -49,7 +61,7 @@ const CANCEL_REQUEST = 80877102;
 export async function startPgProxy(upstreamUrl: string): Promise<PgProxy> {
   const upstream = new URL(upstreamUrl);
   const upstreamPort = Number(upstream.port || 5432);
-  const totals: PgCounts = { connections: 0, statements: 0, parses: 0, bytesToPg: 0, bytesFromPg: 0 };
+  const totals: PgCounts = { connections: 0, statements: 0, catalogChecks: 0, parses: 0, bytesToPg: 0, bytesFromPg: 0 };
   let statements: string[] = [];
   const sockets = new Set<net.Socket>();
   let open = 0;
@@ -84,8 +96,10 @@ export async function startPgProxy(upstreamUrl: string): Promise<PgProxy> {
         const length = pending.readInt32BE(1);
         if (pending.length < 1 + length) return;
         if (type === 0x51 /* Q */) {
-          totals.statements++;
-          statements.push(pending.toString("utf8", 5, length).replace(/\0$/, ""));
+          const text = pending.toString("utf8", 5, length).replace(/\0$/, "");
+          if (CATALOG_CHECK.test(text)) totals.catalogChecks++;
+          else totals.statements++;
+          statements.push(text);
         } else if (type === 0x50 /* P */) {
           totals.parses++;
           const nameEnd = pending.indexOf(0, 5);
