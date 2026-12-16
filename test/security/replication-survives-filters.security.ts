@@ -69,6 +69,13 @@ const CASES: Case[] = [
   { name: "live query, joined table: t.tx::int > 1", live: `${JOINED} t.tx::int > 1`, write: UNREADABLE, stops: true },
   { name: "live query, joined table: (t.j ->> 'a')::int > 0", live: `${JOINED} (t.j ->> 'a')::int > 0`, write: UNREADABLE, stops: true },
   { name: "live query, joined table: 'abc' ~ t.tx", live: `${JOINED} 'abc' ~ t.tx`, write: UNREADABLE, stops: true },
+  // Nothing fails in Postgres here: the date is valid and so is the cast.
+  {
+    name: "live query, joined table: a date before Christ cast to a timestamp",
+    live: `${JOINED} t.d::timestamp > '2020-01-01'`,
+    write: `UPDATE {t} SET d = '0044-03-15 BC', note = 'y' WHERE id = 2`,
+    stops: true,
+  },
   // The failing expression is the join key itself.
   { name: "live query, join key: o.id = 10 / t.i", live: `SELECT o.id FROM {o} o JOIN {t} t ON o.id = 10 / t.i`, write: ZERO, stops: true },
   // A date or time constant that Postgres reads and the server's own reader may not.
