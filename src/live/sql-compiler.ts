@@ -71,9 +71,12 @@ import {
   EMPTY_SCALAR_SUBLINK,
   EMPTY_SET_SUBLINK,
   evalOutputExpr,
+  stringKindOf,
+  type StringKind,
   evalSqlExpr,
   isBpcharTypeName,
   trimBpcharText,
+  trimBpcharValue,
   evalSqlPredicate,
   evaluateAggregateCall,
   evaluateWindowCallForPartition,
@@ -3169,6 +3172,20 @@ function combineStreamsWithJoin(
           ? "full"
           : "inner";
 
+  // char(n) against varchar compares as char(n): the varchar key loses its trailing spaces
+  // too (#309). The char(n) key is read without them already.
+  const keyTrims = new Map<EquiJoinPair, { left: boolean; right: boolean }>();
+  const keyTrim = (pair: EquiJoinPair, side: "left" | "right"): boolean => {
+    let t = keyTrims.get(pair);
+    if (!t) {
+      const lk = joinKeyStringKind(pair.leftExpr, leftCtx);
+      const rk = joinKeyStringKind(pair.rightExpr, rightCtx);
+      t = { left: lk === "varchar" && rk === "bpchar", right: rk === "varchar" && lk === "bpchar" };
+      keyTrims.set(pair, t);
+    }
+    return t[side];
+  };
+
   function evalSideJoinKey(
     corrKey: string,
     tup: TupleValues,
@@ -3178,7 +3195,7 @@ function combineStreamsWithJoin(
     let key = corrKey;
     for (const pair of equiPairs) {
       const expr = side === "left" ? pair.leftExpr : pair.rightExpr;
-      const val = isDirectSlotAst(expr)
+      const raw = isDirectSlotAst(expr)
         ? readDirectSlot(
             tup,
             expr.__directSlotIdx,
@@ -3189,6 +3206,7 @@ function combineStreamsWithJoin(
             tup,
             side === "left" ? leftCtx : rightCtx
           );
+      const val = keyTrim(pair, side) ? trimBpcharValue(raw) : raw;
       if (!pair.nullMatchesNull && containsAnyNull(val)) {
         // SQL `NULL = NULL` is UNKNOWN (never matches!) — give left and right disjoint null namespaces!
         return `${corrKey}|__NULL_${side}__`;
@@ -3290,9 +3308,10 @@ function combineStreamsWithJoin(
             }
             let joinKey = "0";
             for (const pair of equiPairs) {
-              const val = isDirectSlotAst(pair.rightExpr)
+              const raw = isDirectSlotAst(pair.rightExpr)
                 ? readDirectSlot(tuple, pair.rightExpr.__directSlotIdx, paramFreeRightCtx.layout)
                 : evalSqlExpr(pair.rightExpr, tuple, paramFreeRightCtx);
+              const val = keyTrim(pair, "right") ? trimBpcharValue(raw) : raw;
               if (containsAnyNull(val)) {
                 // In `inner` / `left` joins, a `NULL` equijoin key on the right side never matches any left row!
                 return null;
@@ -3478,6 +3497,15 @@ function combineStreamsWithJoin(
 
 interface DirectSlotNode {
   readonly __directSlotIdx: number;
+}
+
+/** The string type of a join key, read from its slot for USING keys. */
+function joinKeyStringKind(expr: Node, ctx: EvalContext): StringKind {
+  if (isDirectSlotAst(expr)) {
+    const t = ctx.layout.slots[expr.__directSlotIdx]?.typeName?.toLowerCase();
+    return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
+  }
+  return stringKindOf(expr, ctx);
 }
 
 /** A join key read straight from a slot: a bpchar value is compared without its padding. */

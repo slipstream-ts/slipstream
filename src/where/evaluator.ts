@@ -1472,12 +1472,14 @@ function evalExpr(
     }
 
     case "quantified": {
-      const bpQ = nodeInfo(ast, colMap).bpcharCompare === true;
+      const bpInfo = nodeInfo(ast, colMap);
+      const bpQ = bpInfo.bpcharCompare === true;
+      const bpElements = bpInfo.bpcharElements === true;
       const rawLeft = evalExpr(ast.left, row, params, colMap, subqueryValues, precompiled);
       const leftVal = bpQ ? trimBpcharValue(rawLeft) : rawLeft;
-      // Compared as bpchar, the elements lose their trailing spaces: the precompiled
-      // (raw) array is not used then.
-      const staticQ = bpQ ? undefined : precompiled?.quantifiedByNode?.get(ast);
+      // Elements of a bpchar[] lose their trailing spaces: the precompiled (raw) array is
+      // not used then.
+      const staticQ = bpElements ? undefined : precompiled?.quantifiedByNode?.get(ast);
       if (staticQ !== undefined) {
         if (staticQ.isNull) return null;
         if (staticQ.isEmpty) return ast.quantifier === "ALL";
@@ -1544,7 +1546,7 @@ function evalExpr(
             ? parsePgArrayLiteral(rightRaw)
             : [rightRaw]
       ).flat(Infinity);
-      const arr = bpQ ? parsedArr.map(trimBpcharValue) : parsedArr;
+      const arr = bpElements ? parsedArr.map(trimBpcharValue) : parsedArr;
 
       if (arr.length === 0) {
         return ast.quantifier === "ALL";

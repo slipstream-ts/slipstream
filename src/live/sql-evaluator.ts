@@ -1295,7 +1295,7 @@ export function trimBpcharText(s: string): string {
   return end === s.length ? s : s.slice(0, end);
 }
 
-function trimBpcharValue(v: unknown): unknown {
+export function trimBpcharValue(v: unknown): unknown {
   if (typeof v === "string") return trimBpcharText(v);
   if (Array.isArray(v)) return v.map(trimBpcharValue);
   return v;
@@ -1310,7 +1310,7 @@ export function isBpcharTypeName(typeName: string | undefined): boolean {
  * type `varchar` (converted to bpchar next to one), `unknown` (an untyped literal or
  * parameter, which takes the other side's type), or anything else.
  */
-type StringKind = "bpchar" | "varchar" | "unknown" | "other";
+export type StringKind = "bpchar" | "varchar" | "unknown" | "other";
 
 const stringKindCache = new WeakMap<object, { layout: RowLayout; kind: StringKind }>();
 
@@ -1330,7 +1330,8 @@ function typeNameLast(tn: TypeName | undefined): string | undefined {
   return extractQualifiedNameLast(tn.names)?.toLowerCase();
 }
 
-function stringKindOf(node: Node | undefined, ctx: EvalContext): StringKind {
+/** Whether `node` is of type bpchar, varchar, an untyped literal or parameter, or other. */
+export function stringKindOf(node: Node | undefined, ctx: EvalContext): StringKind {
   if (!node) return "other";
   const cached = stringKindCache.get(node);
   if (cached && cached.layout === ctx.layout) return cached.kind;
@@ -1355,6 +1356,9 @@ function computeStringKind(node: Node, ctx: EvalContext): StringKind {
     const t = typeNameLast(node.TypeCast.typeName);
     return t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
   }
+  // COALESCE, GREATEST/LEAST and CASE take the common type of their branches. Every string
+  // type converts implicitly to every other, so Postgres keeps the first typed one; CASE puts
+  // its ELSE first. `coalesce(vc, ch)` is varchar, `coalesce(ch, t)` bpchar.
   const branches: Array<Node | undefined> | undefined =
     "CoalesceExpr" in node && node.CoalesceExpr
       ? node.CoalesceExpr.args
@@ -1362,22 +1366,19 @@ function computeStringKind(node: Node, ctx: EvalContext): StringKind {
         ? node.MinMaxExpr.args
         : "CaseExpr" in node && node.CaseExpr
           ? [
+              node.CaseExpr.defresult,
               ...(node.CaseExpr.args ?? []).map((w) =>
                 "CaseWhen" in w && w.CaseWhen ? w.CaseWhen.result : undefined
               ),
-              node.CaseExpr.defresult,
             ]
           : undefined;
   if (branches) {
-    // The common type of the branches is bpchar when every typed branch is bpchar.
-    let sawBpchar = false;
     for (const b of branches) {
       if (!b) continue;
       const k = stringKindOf(b, ctx);
-      if (k === "bpchar") sawBpchar = true;
-      else if (k !== "unknown") return "other";
+      if (k !== "unknown") return k;
     }
-    return sawBpchar ? "bpchar" : "other";
+    return "other";
   }
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
     return stringKindOf(node.A_Expr.lexpr, ctx) === "bpchar" ? "bpchar" : "other";
@@ -1494,7 +1495,18 @@ function inItemsCompareAsBpchar(
 const PATTERN_OPS = new Set(["~~", "!~~", "~~*", "!~~*", "~", "!~", "~*", "!~*"]);
 
 /** Functions that print a bpchar argument with its padding (they take `any`). */
-const PADDED_ARG_FNS = new Set(["concat", "concat_ws", "format", "octet_length"]);
+const PADDED_ARG_FNS = new Set([
+  "concat",
+  "concat_ws",
+  "format",
+  "octet_length",
+  "to_json",
+  "to_jsonb",
+  "json_build_object",
+  "jsonb_build_object",
+  "json_build_array",
+  "jsonb_build_array",
+]);
 
 /**
  * The text of a bpchar expression with its padding, for the operators and functions that see
@@ -1799,7 +1811,7 @@ function evalAExpr(
 
   if (kind === "AEXPR_OP_ANY" || kind === "AEXPR_OP_ALL") {
     const isAll = kind === "AEXPR_OP_ALL";
-    const lhs = PATTERN_OPS.has(opName)
+    const lhsRaw = PATTERN_OPS.has(opName)
       ? evalPaddedText(expr.lexpr, tuple, ctx)
       : evalSqlExpr(expr.lexpr, tuple, ctx);
     const rhsArr = evalSqlExpr(expr.rexpr, tuple, ctx);
@@ -1810,13 +1822,17 @@ function evalAExpr(
         ? pgArrayParser(rhsArr)
         : [rhsArr];
     // `ch = ANY('{a,ab}')`: an untyped array literal (or parameter) next to a bpchar value
-    // is a bpchar[]; ARRAY['a', 'ab'] is a text[].
-    const arr =
-      !PATTERN_OPS.has(opName) &&
-      stringKindOf(expr.lexpr, ctx) === "bpchar" &&
-      arrayTakesBpchar(expr.rexpr, ctx)
-        ? parsed.map(trimBpcharValue)
-        : parsed;
+    // is a bpchar[]; ARRAY['a', 'ab'] is a text[]. A bpchar[] element loses its padding in any
+    // comparison (as bpchar, or converted to text); the tested value does when the two
+    // compare as bpchar.
+    const lhsKind = stringKindOf(expr.lexpr, ctx);
+    const arrKind = arrayStringKind(expr.rexpr, ctx);
+    const asBpchar =
+      (lhsKind === "bpchar" && arrKind !== "other") ||
+      (arrKind === "bpchar" && lhsKind !== "other");
+    const pattern = PATTERN_OPS.has(opName);
+    const lhs = !pattern && asBpchar ? trimBpcharValue(lhsRaw) : lhsRaw;
+    const arr = asBpchar || arrKind === "bpchar" ? parsed.map(trimBpcharValue) : parsed;
     if (arr.length === 0) return isAll;
     let sawNull = false;
     const cmpOp = normalizeComparisonOp(opName);
@@ -1865,24 +1881,28 @@ function evalAExpr(
   return evalBinaryOperator(opName, l, r);
 }
 
-/** An array operand whose elements Postgres converts to bpchar next to a bpchar value. */
-function arrayTakesBpchar(node: Node | undefined, ctx: EvalContext): boolean {
-  if (!node) return false;
-  if ("A_Const" in node && node.A_Const) return node.A_Const.sval !== undefined;
-  if ("ParamRef" in node && node.ParamRef) return true;
+/** The string type of an array operand's elements, as `stringKindOf` gives it for scalars. */
+function arrayStringKind(node: Node | undefined, ctx: EvalContext): StringKind {
+  if (!node) return "other";
+  if ("A_Const" in node && node.A_Const) return node.A_Const.sval !== undefined ? "unknown" : "other";
+  if ("ParamRef" in node && node.ParamRef) return "unknown";
+  const kindOf = (t: string | undefined): StringKind =>
+    t === "bpchar" ? "bpchar" : t === "varchar" ? "varchar" : "other";
   if ("TypeCast" in node && node.TypeCast) {
     const tn = node.TypeCast.typeName;
-    if (!tn?.arrayBounds?.length) return false;
-    const t = extractQualifiedNameLast(tn.names)?.toLowerCase();
-    return t === "bpchar" || t === "varchar";
+    if (!tn?.arrayBounds?.length) return "other";
+    return kindOf(extractQualifiedNameLast(tn.names)?.toLowerCase());
   }
   if ("ColumnRef" in node && node.ColumnRef) {
     const res = columnRefResolution(node.ColumnRef, ctx.layout);
-    if (!res || (res.kind !== "local" && res.kind !== "outer")) return false;
+    if (!res || (res.kind !== "local" && res.kind !== "outer")) return "other";
     const t = res.typeName?.toLowerCase();
-    return t === "_bpchar" || t === "bpchar[]" || t === "_varchar" || t === "varchar[]";
+    if (t === undefined) return "other";
+    if (t.startsWith("_")) return kindOf(t.slice(1));
+    if (t.endsWith("[]")) return kindOf(t.slice(0, -2));
+    return "other";
   }
-  return false;
+  return "other";
 }
 
 function evalBinaryOperator(op: string, l: unknown, r: unknown): unknown {

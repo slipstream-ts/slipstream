@@ -110,6 +110,8 @@ export interface NodeInfo {
   readonly bpcharCompare?: true;
   /** BETWEEN only: the `<= high` half compares as bpchar. */
   readonly bpcharCompareHigh?: true;
+  /** ANY/ALL only: the array's elements lose their trailing spaces before the comparison. */
+  readonly bpcharElements?: true;
   /** IN only: per list item, whether it is compared with the tested value as bpchar. */
   readonly itemBpchar?: readonly boolean[];
 }
@@ -667,16 +669,25 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
       const l = nodeInfo(node.left, colMap);
       const elem = arrayElementInfo(node.right, colMap);
       const info = comparisonInfo(commonType(l.type, elem.type), l, elem);
-      // `ch = ANY('{a,ab}')`: an untyped array (or a cast to char(n)[] / varchar[]) next to a
-      // bpchar value is a bpchar[]. ARRAY['a', 'ab'] is a text[].
+      // `ch = ANY('{a,ab}')`: an untyped array next to a bpchar value is a bpchar[];
+      // ARRAY['a', 'ab'] is a text[]. A char(n)[] array (column or cast) compares as bpchar
+      // with a bpchar, varchar or untyped value, and its elements lose their trailing spaces
+      // even when compared as text (`'a '::text = ANY(chs)` is false).
       const r = node.right;
-      const bpcharArray =
-        r.kind === "literal" ||
-        r.kind === "param" ||
-        (r.kind === "cast" &&
-          r.isArray &&
-          (BPCHAR_NAMES.has(r.targetType) || VARCHAR_NAMES.has(r.targetType)));
-      return l.bpchar && bpcharArray ? { ...info, bpcharCompare: true } : info;
+      const untyped = r.kind === "literal" || r.kind === "param";
+      const castArray = r.kind === "cast" && r.isArray ? r.targetType : undefined;
+      const elemBpchar = !untyped && (elem.bpchar === true || (castArray !== undefined && BPCHAR_NAMES.has(castArray)));
+      const elemVarchar =
+        !untyped && (elem.varchar === true || (castArray !== undefined && VARCHAR_NAMES.has(castArray)));
+      const elemKind: NodeInfo = untyped
+        ? UNKNOWN
+        : { type: elem.type, ...(elemBpchar ? { bpchar: true as const } : {}), ...(elemVarchar ? { varchar: true as const } : {}) };
+      const bpcharCompare = comparesAsBpchar(l, elemKind);
+      return {
+        ...info,
+        ...(bpcharCompare ? { bpcharCompare: true as const } : {}),
+        ...(bpcharCompare || elemBpchar ? { bpcharElements: true as const } : {}),
+      };
     }
     case "like": {
       const e = nodeInfo(node.expr, colMap);
@@ -699,15 +710,18 @@ function inferNode(node: WhereAst, colMap: ColumnMap | undefined): NodeInfo {
           for (const a of args) t = unionType(t, a.type);
           const domain = comparisonDomain(t);
           const enumType = domain === "enum" ? args.find((a) => a.enumType)?.enumType : undefined;
-          // The common type is bpchar when every typed argument is.
-          const bpchar =
-            args.some((a) => a.bpchar) && args.every((a) => a.bpchar || a.type === "unknown");
+          // All string types convert to each other implicitly, so the common type is the
+          // first typed argument's: coalesce(ch, t) is bpchar, coalesce(vc, ch) is varchar.
+          const firstTyped = args.find((a) => a.type !== "unknown");
+          const bpchar = firstTyped?.bpchar === true;
+          const varchar = firstTyped?.varchar === true;
           return {
             type: domain,
             domain,
             collation: firstCollation,
             ...(enumType ? { enumType } : {}),
             ...(bpchar ? { bpchar: true as const, bpcharCompare: true as const } : {}),
+            ...(varchar ? { varchar: true as const } : {}),
           };
         }
         case "NULLIF": {

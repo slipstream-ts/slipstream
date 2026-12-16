@@ -843,7 +843,7 @@ export function compileTableRowGate(
     tableAlias: relation.table,
     name: c.name,
     index: idx,
-    typeName: c.typeName,
+    typeName: (c.dimensions ?? 0) > 0 ? `${c.typeName}[]` : c.typeName,
   }));
   const layout = new RowLayout(slots);
   const evalCtx: EvalContext = { layout, params };

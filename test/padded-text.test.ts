@@ -176,7 +176,52 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     withValue: true,
   });
 
+  const query = (sql: string): Check => ({
+    label: `live query ${sql}`,
+    path: "/v1/query",
+    params: { sql: q(sql) },
+    truth: `SELECT id::text AS id FROM (${sql}) s`,
+    withValue: false,
+  });
+
   const CHECKS: Check[] = [
+    // char(n)[] and varchar[] columns: elements of a char(n)[] lose their padding.
+    shape("ch = ANY (chs)"),
+    rowsWhere("ch = ANY (chs)"),
+    shape("vc = ANY (chs)"),
+    rowsWhere("vc = ANY (chs)"),
+    shape("ch = ANY (vcs)"),
+    rowsWhere("ch = ANY (vcs)"),
+    shape("ch <> ALL (chs)"),
+    rowsWhere("ch <> ALL (chs)"),
+    shape("'a'::text = ANY (chs)"),
+    rowsWhere("'a'::text = ANY (chs)"),
+    shape("'a '::text = ANY (chs)"),
+    rowsWhere("'a '::text = ANY (chs)"),
+    shape("'a ' = ANY (chs)"),
+    rowsWhere("'a ' = ANY (chs)"),
+    // The first typed argument gives the common type of COALESCE / GREATEST / CASE.
+    shape("ch = coalesce(vc, vc)"),
+    rowsWhere("ch = coalesce(vc, vc)"),
+    rowsWhere("ch = greatest(vc, vc)"),
+    shape("coalesce(vc, ch) = 'a '"),
+    rowsWhere("coalesce(vc, ch) = 'a '"),
+    shape("coalesce(t, ch) = 'a '"),
+    rowsWhere("coalesce(t, ch) = 'a '"),
+    shape("coalesce(ch, t) = 'a '"),
+    rowsWhere("coalesce(ch, t) = 'a '"),
+    rowsWhere("(CASE WHEN id > 0 THEN vc ELSE ch END) = 'a'"),
+    rowsWhere("(CASE WHEN id > 0 THEN ch ELSE vc END) = 'a '"),
+    // Joins of a char(n) key with a varchar one compare as bpchar.
+    query("SELECT t.id FROM {t} JOIN {u} ON u.k = t.vc"),
+    query("SELECT t.id FROM {t} JOIN {u} ON t.vc = u.k"),
+    query("SELECT t.id FROM {t} WHERE EXISTS (SELECT 1 FROM {u} WHERE u.k = t.vc AND u.k = 'a ')"),
+    // JSON keeps the padding (read back as text, since json output differs on main).
+    valueOf("json_build_array(to_json(ch)) ->> 0"),
+    valueOf("jsonb_build_array(to_jsonb(ch)) ->> 0"),
+    valueOf("json_build_object('k', ch) ->> 'k'"),
+    valueOf("jsonb_build_array(ch, bp) ->> 0"),
+
     shape("ch = 'a'"),
     shape("ch = 'a  '"),
     shape("ch = 'a '"),
@@ -313,6 +358,8 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
       INSERT INTO "${S}".t VALUES (1, 'a', 'a', 'a', 'a'), (2, 'ab', 'ab ', 'ab', 'ab'), (3, 'abc', 'abc', 'abc', 'abc'),
         (4, NULL, NULL, NULL, NULL), (5, '', '', '', ''), (6, 'a b', 'a b', 'a b', 'a b'), (7, 'A', 'A', 'A', 'A'),
         (10, 'a', 'a  ', 'a ', 'a ');
+      ALTER TABLE "${S}".t ADD COLUMN chs char(3)[], ADD COLUMN vcs varchar(3)[];
+      UPDATE "${S}".t SET chs = ARRAY[ch, 'zz']::char(3)[], vcs = ARRAY[vc, 'zz']::varchar(3)[];
       INSERT INTO "${S}".u VALUES ('a'), ('abc');
     `);
     server = await startElectricServer({
