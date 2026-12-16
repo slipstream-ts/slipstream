@@ -152,6 +152,20 @@ const CONDITIONS: Array<[condition: string, gapInside?: boolean]> = [
   ["bi > 9007199254740992"],
   ["bi >= 9007199254740993"],
   ["tz > '16:05:00+00'"],
+  // An enum is ordered as it was declared ('sad', 'ok', 'happy'); a bit string is written B'...'.
+  ["m = 'sad'"],
+  ["m <> 'sad'"],
+  ["m IN ('sad', 'ok')"],
+  ["m > 'sad'", true],
+  ["m < 'happy'", true],
+  ["m >= 'ok'", true],
+  ["m BETWEEN 'sad' AND 'ok'", true],
+  ["bt = B'1010'", true],
+  ["bt = '1010'"],
+  ["bt <> B'1010'", true],
+  ["bt > B'0001'", true],
+  ["vb = B'101'", true],
+  ["vb = '101'"],
 ];
 
 interface Check {
@@ -175,6 +189,7 @@ describe("a condition selects the same rows inside or beside a subquery as at th
   const tag = uniqueTag();
   const t = `typed_${tag}`;
   const o = `outer_${tag}`;
+  const mood = `mood_${tag}`;
   let admin: Admin;
   let server: TargetServer;
   const port = (): number => server.port;
@@ -186,10 +201,10 @@ describe("a condition selects the same rows inside or beside a subquery as at th
   const row = (id: number, second: boolean): string =>
     second
       ? `(${id}, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', 2.50, 'NaN', '90 minutes', '2024-06-01 12:00:00+00', '2024-06-01 12:00:00', '2024-06-01', '01:00:00',
-           false, '\\x4242', '[1, 2]', 8, 5, '{c}', '{3}', 'a  ', 1.5, '01:00:00+02', 2)`
+           false, '\\x4242', '[1, 2]', 8, 5, '{c}', '{3}', 'a  ', 1.5, '01:00:00+02', 2, 'happy', B'0001', B'1')`
       : `(${id}, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.00, 0.1::float8 + 0.2::float8, '1 day', '2024-01-01 00:00:00+00', '2024-01-01 00:00:00', '2024-01-01', '16:05:00',
-           true, '\\x41', '{"a": 1, "b": 2}', 7, 9007199254740993, '{a,b}', '{1,2}', 'a', 0.1, '16:05:00+00', 1.5)`;
-  const COLUMNS = "u, n, f, iv, ts, tn, d, tm, b, by, j, i, bi, a, ia, vc, r, tz, nm";
+           true, '\\x41', '{"a": 1, "b": 2}', 7, 9007199254740993, '{a,b}', '{1,2}', 'a', 0.1, '16:05:00+00', 1.5, 'sad', B'1010', B'101')`;
+  const COLUMNS = "u, n, f, iv, ts, tn, d, tm, b, by, j, i, bi, a, ia, vc, r, tz, nm, m, bt, vb";
 
   const paramsOf = (check: Check): Record<string, string> => ({
     ...(check.place === "live"
@@ -230,9 +245,11 @@ describe("a condition selects the same rows inside or beside a subquery as at th
   before(async () => {
     if (!pgAvailable) return;
     admin = await openAdmin();
+    await admin.query(`CREATE TYPE "${mood}" AS ENUM ('sad', 'ok', 'happy')`);
     await admin.query(
       `CREATE TABLE "${t}" (id int PRIMARY KEY, u uuid, n numeric, f float8, iv interval, ts timestamptz, tn timestamp, d date, tm time,
-         b bool, by bytea, j jsonb, i int, bi bigint, a text[], ia int[], vc varchar(5), r real, tz timetz, nm numeric(10,2))`
+         b bool, by bytea, j jsonb, i int, bi bigint, a text[], ia int[], vc varchar(5), r real, tz timetz, nm numeric(10,2),
+         m "${mood}", bt bit(4), vb varbit)`
     );
     await admin.query(`CREATE TABLE "${o}" (id int PRIMARY KEY)`);
     await admin.query(`INSERT INTO "${o}" SELECT g FROM generate_series(1, 6) g`);
@@ -258,6 +275,7 @@ describe("a condition selects the same rows inside or beside a subquery as at th
     await server?.dropReplicationObjects(admin).catch(() => {});
     await server?.stop().catch(() => {});
     await admin.query(`DROP TABLE IF EXISTS "${t}", "${o}"`).catch(() => {});
+    await admin.query(`DROP TYPE IF EXISTS "${mood}"`).catch(() => {});
     await admin.close();
   });
 
