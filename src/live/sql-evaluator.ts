@@ -2423,8 +2423,13 @@ function staticArrayElementType(node: Node, layout: RowLayout): StaticType | und
   if ("FuncCall" in node && node.FuncCall) {
     // `array_agg(a)` is an array of what `a` is.
     const name = extractQualifiedNameLast(node.FuncCall.funcname ?? []).toLowerCase();
-    const arg = (node.FuncCall.args ?? [])[0];
-    return name === "array_agg" && arg ? staticTypeOf(arg, layout) : undefined;
+    const args = node.FuncCall.args ?? [];
+    const arg = args[0];
+    if (name === "array_agg") return arg ? staticTypeOf(arg, layout) : undefined;
+    // `lag(ARRAY[i], 1, ARRAY[0.5])` is a numeric array on every row: the value and the
+    // default have one type. The other window value functions hand their argument on.
+    if (name === "lag" || name === "lead") return commonArrayElementType([arg, args[2]], layout);
+    return FIRST_ARGUMENT_TYPE_FUNCTIONS.has(name) && arg ? staticArrayElementType(arg, layout) : undefined;
   }
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_OP" && node.A_Expr.lexpr && node.A_Expr.rexpr) {
     if (extractQualifiedNameLast(node.A_Expr.name) !== "||") return undefined;
@@ -4514,6 +4519,11 @@ export function evaluateWindowCallForPartition(
       }
       // The value and the default have one type: `lag(i, 1, 0.5)` is a numeric on every row.
       if (args.length >= 3) {
+        // Arrays of two number types: every row gets an array of the common element type.
+        const element = commonArrayElementType([args[0], args[2]], ctx.layout);
+        if (isNumberStaticType(element) || isTemporalStaticType(element)) {
+          return out.map((v) => (Array.isArray(v) ? widenArrayElements(v, element) : v));
+        }
         let type = staticCommonType([args[0], args[2]], ctx.layout);
         if (type === undefined) {
           // Not known before the rows are read: the widest number among the results.

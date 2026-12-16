@@ -966,6 +966,11 @@ const ANSWERED: string[] = [
   "SELECT id, lag(i, 1, '3') OVER (ORDER BY id) / 2 AS v, lag(r, 2, 2.5) OVER (ORDER BY id) AS w FROM t",
   "SELECT id, lag(2147483647, 1, 0.5) OVER (ORDER BY id) + i AS v, lag(i) OVER (ORDER BY id) / 2 AS w FROM t",
   "SELECT id, coalesce(lag(i, 1, 0.5) OVER (ORDER BY id), 0) / 2 AS v, lead(s, 1, 'none') OVER (ORDER BY id) AS w FROM t",
+  // The same for arrays: the value and the default are arrays of one element type.
+  "SELECT id, (lag(ARRAY[2147483647], 1, ARRAY[0.5]) OVER (ORDER BY id))[1] + 1 AS v, (lead(ARRAY[i], 1, ARRAY[0.5]) OVER (ORDER BY id))[1] / 2 AS w FROM t",
+  "SELECT id, (lag(ARRAY[0.5], 1, ARRAY[i]) OVER (ORDER BY id))[1] / 2 AS v, (lead(ARRAY[[i], [j]], 1, ARRAY[[a]]) OVER (ORDER BY id))[2][1] / 4 AS w FROM t",
+  "SELECT id, (lag(ARRAY[i, j], 2, ARRAY[f]) OVER (ORDER BY id))[1] / 4 AS v, (nth_value(ARRAY[a, i], 1) OVER (ORDER BY id))[2] / 4 AS w FROM t",
+  "SELECT id, (lag(ARRAY[i], 1, ARRAY[big]) OVER (ORDER BY id))::text AS v, coalesce(lag(ARRAY[i], 1, ARRAY[j]) OVER (ORDER BY id), ARRAY[0.5])::text AS w FROM t",
   // Dates and timestamps in the branches of COALESCE, CASE, GREATEST and LEAST have one
   // type: a date beside a timestamp is a timestamp, also on the rows where the date is taken.
   ...[
