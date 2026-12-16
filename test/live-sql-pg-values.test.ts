@@ -1042,6 +1042,14 @@ const ANSWERED: string[] = [
     `coalesce(to_jsonb(n), '"s"') = '"s"'`, "nullif(jsonb_build_array(i, j), '[7, 2]')::text",
     `coalesce(to_jsonb(n), '{"big": 9007199254740993}')::text`, `coalesce(to_json(n), '[1,  2]')::jsonb::text`,
   ].map(value),
+  // NULLIF returns its first argument as it was compared: beside a jsonb value a quoted
+  // literal is a document, also for a cast, an operator or a derived table that reads it.
+  ...[
+    "nullif('2.5', '0'::jsonb)::integer", "nullif('2.5', to_jsonb(i))::numeric + 1", "nullif('7', to_jsonb(i))::int IS NULL",
+    `nullif('{"a": 1}', to_jsonb(c)) -> 'a'`, "nullif('[1, 2]', jsonb_build_array(i, j))::text", `(nullif('"s"', to_jsonb(c)))::text`,
+    "coalesce(nullif('[7, 2]', jsonb_build_array(i, j)), '[0]') -> 0", "nullif(nullif('5', to_jsonb(i)), '5') IS NULL",
+    "(SELECT q.x FROM (SELECT nullif('[1, 2]', to_jsonb(i)) AS x) q)::text", "nullif('2.50', to_jsonb(a))::text",
+  ].map(value),
   // A computed JSON column is still a JSON document where a derived table, a CTE, an
   // aggregate, a window function or an array hands it on: its text is `[7, 2]`, not `{7,2}`.
   "SELECT q.id, q.x::text AS v, q.y = '[7, 2]' AS e FROM (SELECT id, jsonb_build_array(i, j) AS y, jsonb_build_object('k', jsonb_build_array(i)) -> 'k' AS x FROM t) q",

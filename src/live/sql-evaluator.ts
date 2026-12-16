@@ -2362,8 +2362,13 @@ function isJsonTypedExpr(node: Node, layout: RowLayout): boolean {
       result = left || (node.A_Expr.rexpr ? isJsonTypedExpr(node.A_Expr.rexpr, layout) : false);
     }
   } else if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
-    // NULLIF returns its first argument.
-    result = node.A_Expr.lexpr ? isJsonTypedExpr(node.A_Expr.lexpr, layout) : false;
+    // NULLIF returns its first argument, as it was compared: beside a jsonb second argument
+    // an untyped literal is a jsonb value (`nullif('2.5', j)` is the number, not the text).
+    const { lexpr, rexpr } = node.A_Expr;
+    result = lexpr
+      ? isJsonTypedExpr(lexpr, layout) ||
+        (rexpr !== undefined && isUntypedOperand(lexpr, layout) && isJsonTypedExpr(rexpr, layout))
+      : false;
   } else if ("A_Indirection" in node && node.A_Indirection?.arg) {
     // `j['a']` on a jsonb value is a jsonb value.
     result =
@@ -2911,7 +2916,14 @@ function evalAExpr(
     const l = readAsOperandOf(evalSqlExpr(expr.lexpr, tuple, ctx), expr.lexpr, expr.rexpr, ctx.layout);
     const r = readAsOperandOf(evalSqlExpr(expr.rexpr, tuple, ctx), expr.rexpr, expr.lexpr, ctx.layout);
     const eq = expr.lexpr && expr.rexpr ? jsonbComparison("=", l, r, expr.lexpr, expr.rexpr, ctx) : undefined;
-    if (eq !== undefined) return eq === true ? null : l;
+    if (eq !== undefined) {
+      if (eq === true) return null;
+      // What comes back is the first argument as it was compared: an untyped literal or
+      // parameter beside a jsonb value was read as a document, and is one.
+      return typeof l === "string" && expr.lexpr && !isJsonTypedExpr(expr.lexpr, ctx.layout)
+        ? castSqlScalar(l, "jsonb", [])
+        : l;
+    }
     return sqlCompareTriBool("=", l, r) === true ? null : nullifResult(l, r, expr.lexpr, expr.rexpr, ctx.layout);
   }
 
