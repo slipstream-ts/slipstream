@@ -1571,9 +1571,7 @@ function inItemsCompareAsBpchar(
   if (cached && cached.layout === ctx.layout) return cached.trims;
   // Rows are never grouped: each row item is its own row comparison.
   const isRow = (n: Node | undefined) => n !== undefined && "RowExpr" in n;
-  const constant = items.map(
-    (item) => !isRow(lexpr) && !isRow(item) && !JSON.stringify(item).includes('"ColumnRef"')
-  );
+  const constant = items.map((item) => !isRow(lexpr) && !isRow(item) && !refsCurrentLevel(item));
   const grouped = constant.filter(Boolean).length > 1;
   let groupBpchar = false;
   if (grouped) {
@@ -1583,8 +1581,37 @@ function inItemsCompareAsBpchar(
     groupBpchar = first === "bpchar";
   }
   const trims = items.map((_item, idx) => (grouped && constant[idx] ? groupBpchar : undefined));
-  inTrimsCache.set(inNode, { layout: ctx.layout, trims });
+  // A subquery's correlation is known once it is compiled; don't keep a guess made before.
+  if (!hasUnrecordedSubLink(items)) inTrimsCache.set(inNode, { layout: ctx.layout, trims });
   return trims;
+}
+
+/**
+ * Whether an expression reads a column of the current query level, as Postgres'
+ * `contain_vars_of_level(expr, 0)`: a subquery's own columns do not count, its references to
+ * this query do (recorded when the subquery is compiled; an unrecorded one counts any column).
+ */
+function refsCurrentLevel(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(refsCurrentLevel);
+  if (!node || typeof node !== "object") return false;
+  const obj = node as Record<string, unknown>;
+  if ("ColumnRef" in obj) return true;
+  const sl = obj.SubLink as SubLink | undefined;
+  if ("SubLink" in obj && sl) {
+    if (refsCurrentLevel(sl.testexpr)) return true;
+    const correlated = SUBLINK_CORRELATED.get(sl);
+    return correlated ?? JSON.stringify(sl.subselect ?? null).includes('"ColumnRef"');
+  }
+  return Object.values(obj).some(refsCurrentLevel);
+}
+
+function hasUnrecordedSubLink(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(hasUnrecordedSubLink);
+  if (!node || typeof node !== "object") return false;
+  const obj = node as Record<string, unknown>;
+  const sl = obj.SubLink as SubLink | undefined;
+  if ("SubLink" in obj && sl && !SUBLINK_CORRELATED.has(sl)) return true;
+  return Object.values(obj).some(hasUnrecordedSubLink);
 }
 
 /** Operators that see a bpchar value's padding: LIKE and regular expressions. */
@@ -1744,7 +1771,7 @@ function bpcharTypmod(tn: TypeName | undefined): number | undefined {
  * its padding (the engine reads it without, see above).
  */
 /** ARRAY[...] (or nested ARRAY[ARRAY[...]]) with a ROW(...) among its elements. */
-function arrayHoldsRowExprs(node: Node): boolean {
+export function arrayHoldsRowExprs(node: Node): boolean {
   if (!("A_ArrayExpr" in node) || !node.A_ArrayExpr) return false;
   return (node.A_ArrayExpr.elements ?? []).some(
     (e) => ("RowExpr" in e && Boolean(e.RowExpr)) || arrayHoldsRowExprs(e)
@@ -1901,6 +1928,13 @@ export function evalSubLinkResult(
 const SUBLINK_OUTPUT_KINDS = new WeakMap<SubLink, readonly StringKind[]>();
 /** The element kinds of a subquery's char(n)[] / varchar[] output columns. */
 const SUBLINK_OUTPUT_ARRAY_KINDS = new WeakMap<SubLink, readonly StringKind[]>();
+
+/** Whether a subquery reads columns of the query it is in (see `refsCurrentLevel`). */
+const SUBLINK_CORRELATED = new WeakMap<SubLink, boolean>();
+
+export function recordSubLinkCorrelation(subLink: SubLink, readsOuterColumns: boolean): void {
+  SUBLINK_CORRELATED.set(subLink, readsOuterColumns);
+}
 
 export function recordSubLinkOutputKinds(subLink: SubLink, typeNames: readonly (string | undefined)[]): void {
   const kinds = typeNames.map((t): StringKind => {
@@ -2911,7 +2945,7 @@ function windowValueRowExpr(fc: FuncCall): Node | undefined {
  * A row (or array of rows) built by `node`, with its char(n) fields without their padding: how
  * a held padded value is read for comparisons.
  */
-function trimRowFields(node: Node | undefined, value: unknown, ctx: EvalContext): unknown {
+export function trimRowFields(node: Node | undefined, value: unknown, ctx: EvalContext): unknown {
   if (!node) return value;
   if ("RowExpr" in node && node.RowExpr && value instanceof SqlRowTuple) {
     const fields = node.RowExpr.args ?? [];

@@ -592,6 +592,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // DISTINCT compares the char(n) fields of a row without their padding.
     query("SELECT DISTINCT 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2)"),
     query("SELECT DISTINCT 1 AS id, ROW(ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)) AS v FROM {t} WHERE id IN (1, 2)"),
+    // So are the char(n) fields of the rows of an array.
+    query("SELECT DISTINCT 1 AS id, ARRAY[ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)] AS v FROM {t} WHERE id IN (1, 2)"),
+    query("SELECT count(*)::int AS id, 'x' AS v FROM (SELECT DISTINCT ARRAY[ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)] FROM {t} WHERE id IN (1, 2)) s"),
+    query("SELECT count(*)::int AS id, 'x' AS v FROM (SELECT DISTINCT ROW(ARRAY[ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)]) FROM {t} WHERE id IN (1, 2)) s"),
     // A cast to char(n)[] pads or cuts each element to n; to bpchar[] it keeps them as they are.
     ...["bpchar[]", "char(3)[]", "char(4)[]", "char(2)[]", "character[]"].flatMap((ty) => [
       {
@@ -792,6 +796,15 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     rowsWhere("ch IN ('a '::text, 'z'::text)"),
     shape("ch NOT IN ('a ', 'z'::text)"),
     rowsWhere("ch NOT IN ('a ', 'z'::text)"),
+    // A subquery that reads only its own columns is grouped with the other items without
+    // columns; one that reads this query's columns is compared on its own.
+    rowsWhere("ch IN ('a  '::text, (SELECT vc FROM {t} WHERE id = 3))"),
+    rowsWhere("ch IN ('a  '::text, (SELECT u.vc FROM {t} u WHERE u.id = 3))"),
+    rowsWhere("ch IN ('a  '::text, (SELECT u.vc FROM {t} u WHERE u.id = t.id + 100))"),
+    rowsWhere("ch NOT IN ('a  '::text, (SELECT vc FROM {t} WHERE id = 3))"),
+    valueQuery("SELECT id, (ch IN ('a  '::text, (SELECT vc FROM {t} WHERE id = 3)))::text AS v FROM {t}"),
+    valueQuery("SELECT id, (ch IN ('a  '::text, (SELECT u.vc FROM {t} u WHERE u.id = 3)))::text AS v FROM {t} t"),
+    valueQuery("SELECT id, (ch IN ('a  '::text, (SELECT u.vc FROM {t} u WHERE u.id = t.id)))::text AS v FROM {t} t"),
     // Limited to values whose order is the same in every collation (see the note below).
     rowsWhere("vc IN ('a', 'a ') AND vc BETWEEN 'a '::text AND ch"),
     shape("(ch, id) = ('a  ', 1)"),

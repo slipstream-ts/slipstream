@@ -76,6 +76,9 @@ import {
   type StringKind,
   evalSqlExpr,
   isBpcharTypeName,
+  arrayHoldsRowExprs,
+  recordSubLinkCorrelation,
+  trimRowFields,
   recordSubLinkOutputKinds,
   trimBpcharText,
   trimBpcharValue,
@@ -4119,6 +4122,7 @@ function attachExpressionSublinks(
 
     // Discover outer correlation references inside `subStmt` relative to `curRel.layout`!
     const corrRefs = findOuterCorrelationRefs(subStmt, curRel.layout, env.ctes);
+    recordSubLinkCorrelation(sl, corrRefs.some((k) => k.startsWith("1:")));
     const curWidth = curRel.layout.width;
     const newSlotIdx = curWidth;
 
@@ -5731,6 +5735,12 @@ function bpcharKeyNormalizer(expr: Node, ctx: EvalContext): ((v: unknown) => unk
     return (v) =>
       v instanceof SqlRowTuple ? new SqlRowTuple(v.elements.map((e, i) => fields[i]?.(e) ?? e)) : v;
   }
+  // ARRAY[ROW(...), ...]: each row's char(n) fields, nested rows and arrays of rows too.
+  if ("A_ArrayExpr" in expr && expr.A_ArrayExpr && arrayHoldsRowExprs(expr)) {
+    const elems = expr.A_ArrayExpr.elements ?? [];
+    if (!elems.some((e) => bpcharKeyNormalizer(e, ctx))) return undefined;
+    return (v) => trimRowFields(expr, v, ctx);
+  }
   return undefined;
 }
 
@@ -5740,7 +5750,10 @@ function rowKeyNormalizersOf(
   ctx: EvalContext
 ): { rowKeyNormalizers?: ReadonlyArray<((v: unknown) => unknown) | undefined> } {
   const norms = targets.map((t) =>
-    t.fromStarSlotIndex === undefined && "RowExpr" in t.expr && t.expr.RowExpr ? bpcharKeyNormalizer(t.expr, ctx) : undefined
+    t.fromStarSlotIndex === undefined &&
+    (("RowExpr" in t.expr && t.expr.RowExpr) || arrayHoldsRowExprs(t.expr))
+      ? bpcharKeyNormalizer(t.expr, ctx)
+      : undefined
   );
   return norms.some(Boolean) ? { rowKeyNormalizers: norms } : {};
 }
