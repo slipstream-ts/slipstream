@@ -5,8 +5,10 @@
  * stayed in every client for good. Values were also sent in the engine's form (`real`,
  * `float8`, json, arrays) instead of Postgres's text, unlike on a table with a key.
  *
- * The key is now printed from the engine value on every path (json members sorted), and
- * the values sent are Postgres's text.
+ * The key is now the key of the row as Postgres printed it on every path (the key any
+ * release prints from the row the shape stores, so a deploy can be taken back), and the
+ * values sent are Postgres's text. A delete knows only engine values: the shape keeps the
+ * text and the wire key under a canonical key printed from the engine values.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -19,6 +21,7 @@ import {
 } from "../src/http/server.ts";
 import {
   circuitOutputFormOfRow,
+  computeElectricShapeRowKey,
   keylessShapeRowKey,
 } from "../src/live/shape-adapter.ts";
 import {
@@ -55,23 +58,30 @@ const rel: RelationInfo = {
 };
 
 describe("issue 318: keys of rows of a table without a primary key", () => {
-  it("is the same for Postgres's text and for the engine value read back", () => {
+  it("finds the row from Postgres's text and from the engine value read back", () => {
     const pg = { n: "1", c: "19.90", r: "0.1", j: '{"b": 2,  "a": {"d": 1, "c": 2}}', a: "{{1,2},{3,4}}" };
+    const canonicalOfText = (row: Record<string, unknown>) =>
+      keylessShapeRowKey(rel, circuitOutputFormOfRow(rel, coerceBaseRow(row, rel)));
     const engine = circuitOutputFormOfRow(rel, coerceBaseRow(pg, rel));
     // The ivm store keeps json members sorted; a change carries them in written order.
     const stored = { ...engine, j: { a: { c: 2, d: 1 }, b: 2 } };
-    const key = shapeRowKeyFromPgRow(rel, pg);
+    const key = canonicalOfText(pg);
     assert.equal(keylessShapeRowKey(rel, engine), key);
     assert.equal(keylessShapeRowKey(rel, stored), key);
     // The circuit outputs a json string as JSON text and JSON null as "null".
-    assert.equal(keylessShapeRowKey(rel, { ...engine, j: '"s"' }), shapeRowKeyFromPgRow(rel, { ...pg, j: '"s"' }));
-    assert.equal(keylessShapeRowKey(rel, { ...engine, j: "null" }), shapeRowKeyFromPgRow(rel, { ...pg, j: "null" }));
-    assert.notEqual(shapeRowKeyFromPgRow(rel, { ...pg, c: "19.91" }), key);
-    assert.notEqual(shapeRowKeyFromPgRow(rel, { ...pg, j: '"x"' }), shapeRowKeyFromPgRow(rel, { ...pg, j: "null" }));
-    assert.notEqual(shapeRowKeyFromPgRow(rel, { ...pg, j: '"null"' }), shapeRowKeyFromPgRow(rel, { ...pg, j: "null" }));
+    assert.equal(keylessShapeRowKey(rel, { ...engine, j: '"s"' }), canonicalOfText({ ...pg, j: '"s"' }));
+    assert.equal(keylessShapeRowKey(rel, { ...engine, j: "null" }), canonicalOfText({ ...pg, j: "null" }));
+    assert.notEqual(canonicalOfText({ ...pg, c: "19.91" }), key);
+    assert.notEqual(canonicalOfText({ ...pg, j: '"x"' }), canonicalOfText({ ...pg, j: "null" }));
+    assert.notEqual(canonicalOfText({ ...pg, j: '"null"' }), canonicalOfText({ ...pg, j: "null" }));
     // An own __proto__ member is data.
-    const protoKeys = ['{}', '{"__proto__": 1}', '{"__proto__": 2}'].map((j) => shapeRowKeyFromPgRow(rel, { ...pg, j }));
+    const protoKeys = ['{}', '{"__proto__": 1}', '{"__proto__": 2}'].map((j) => canonicalOfText({ ...pg, j }));
     assert.equal(new Set(protoKeys).size, 3);
+  });
+
+  it("names a keyless row on the wire by Postgres's text", () => {
+    const pg = { n: "1", c: "19.90", r: "0.1", j: '{"b": 2}', a: "{1}" };
+    assert.match(shapeRowKeyFromPgRow(rel, pg), /"19\.90"/);
   });
 
   it("leaves keys of keyed tables as Postgres's text", () => {
@@ -171,6 +181,19 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
       .sort();
   }
 
+  /**
+   * Every row a client holds is named by the key of its values as sent (Postgres's text): the
+   * key any release prints from the rows the shape stores, so a deploy can be taken back.
+   */
+  function assertKeysFromText(f: Follower): void {
+    const liveRel: RelationInfo = {
+      ...rel,
+      table,
+      columns: [col("n", "int4"), col("c", "numeric"), col("r", "float4"), col("f", "float8"), col("j", "json"), col("b", "bool", 1), col("a", "int4", 1)],
+    };
+    for (const [key, row] of f.rows) assert.equal(key, computeElectricShapeRowKey(liveRel, row));
+  }
+
   async function settle(f: Follower, want: string[]): Promise<void> {
     const deadline = Date.now() + 5000;
     for (;;) {
@@ -237,7 +260,9 @@ describe("issue 318 against Postgres", { skip: pgAvailable ? false : "needs Post
     await settle(withSubquery, await wanted(`WHERE n IN (SELECT id FROM "${other}")`));
 
     // A new client is sent only the rows Postgres has.
-    await settle(new Follower(base, `table=${table}`), want);
+    const fresh = new Follower(base, `table=${table}`);
+    await settle(fresh, want);
+    for (const f of [plain, withSubquery, fresh]) assertKeysFromText(f);
   });
 
   it("keeps Postgres's text while one of two equal rows is left", async () => {

@@ -1520,9 +1520,8 @@ export class LiveQueryInstance {
                 true
               )
             : tentativeFullWire;
-          rowKey = keyless
-            ? lookupKey
-            : computeElectricShapeRowKey(primaryRel, fullWire);
+          rowKey = computeElectricShapeRowKey(primaryRel, fullWire);
+          if (keyless) this.noteKeylessWireKey(lookupKey, rowKey, "insert");
           rowVal = projectWireRow(
             fullWire,
             primaryRel,
@@ -2767,7 +2766,7 @@ export class LiveQueryInstance {
     // The suffix makes a restart rebuild such a shape and send the corrections.
     const primary = this.getPrimaryRelation();
     if (primary && isKeylessRelation(primary)) {
-      signature += ";shape-keyless-keys:2";
+      signature += ";shape-keyless-keys:3";
     }
     return signature;
   }
@@ -3043,19 +3042,47 @@ export class LiveQueryInstance {
 
   /**
    * The wire key of a change op of a shape on a table without a primary key, or null for a
-   * keyed table. Ops out of the circuit (`live/...` keys) carry engine values; ops replayed
-   * from stored row state (a reconciliation's deletes) already carry the key the client holds.
+   * keyed table. It is the key of the row as Postgres printed it (`__shape_raw__`), so that it
+   * is the key any release prints from the row the shape stores (a release that is taken back
+   * deletes stored rows by that key). `canonical` is the key of the engine values, under which
+   * the text and the wire key the client holds are kept: a delete knows only engine values.
+   * Ops replayed from stored row state (a reconciliation's deletes) already carry the key the
+   * client holds and have no `canonical`.
    */
   private keylessWireKey(
     primaryRel: RelationInfo,
-    op: { key: string; value: RowData }
-  ): string | null {
+    op: { key: string; value: RowData; operation: string }
+  ): { wireKey: string; canonical: string | null } | null {
     if (this.executionMode !== "dbsp" || !isKeylessRelation(primaryRel)) {
       return null;
     }
-    return op.key.startsWith("live/")
-      ? keylessShapeRowKey(primaryRel, op.value)
-      : op.key;
+    if (!op.key.startsWith("live/")) return { wireKey: op.key, canonical: null };
+    const canonical = keylessShapeRowKey(primaryRel, op.value);
+    if (op.operation === "delete") {
+      const held = this.ivmStore.getBaseRow(this.handle, KEYLESS_WIRE_KEYS, canonical);
+      if (held && typeof held.k === "string") return { wireKey: held.k, canonical };
+    }
+    const raw = this.lookupPrimaryRawWireRow(primaryRel, canonical);
+    return {
+      wireKey: computeElectricShapeRowKey(
+        primaryRel,
+        formatRowForElectricWire(op.value, primaryRel, undefined, raw, true)
+      ),
+      canonical,
+    };
+  }
+
+  /** Keeps (or, once no copy of the row is left, drops) the wire key of a keyless row. */
+  private noteKeylessWireKey(
+    canonical: string,
+    wireKey: string,
+    operation: string
+  ): void {
+    if (operation !== "delete") {
+      this.ivmStore.putPkBaseRow(this.handle, KEYLESS_WIRE_KEYS, canonical, { k: wireKey });
+    } else if (!this.ivmStore.getBaseRow(this.handle, "__shape_raw__", canonical)) {
+      this.ivmStore.deletePkBaseRow(this.handle, KEYLESS_WIRE_KEYS, canonical);
+    }
   }
 
   private appendPendingChangeOps(
@@ -3102,7 +3129,7 @@ export class LiveQueryInstance {
       const merged: Array<(typeof pendingOps)[number] | null> = [];
       for (const op of pendingOps) {
         const wKey =
-          this.keylessWireKey(primaryRel, op) ??
+          this.keylessWireKey(primaryRel, op)?.wireKey ??
           computeElectricShapeRowKey(
             primaryRel,
             formatRowForElectricWire(
@@ -3152,14 +3179,21 @@ export class LiveQueryInstance {
             null,
             true
           );
-          const keylessKey = this.keylessWireKey(primaryRel, op);
+          const keyless = this.keylessWireKey(primaryRel, op);
+          const keylessKey = keyless?.wireKey;
           const lookupKey =
             keylessKey ??
             computeElectricShapeRowKey(primaryRel, tentativeFullWire);
           const rawOverride =
             op.operation === "delete"
               ? this.store.getRowState(this.handle, lookupKey)
-              : this.lookupPrimaryRawWireRow(primaryRel, lookupKey);
+              : this.lookupPrimaryRawWireRow(
+                  primaryRel,
+                  keyless?.canonical ?? lookupKey
+                );
+          if (keyless?.canonical) {
+            this.noteKeylessWireKey(keyless.canonical, keyless.wireKey, op.operation);
+          }
           const fullWire = rawOverride
             ? formatRowForElectricWire(
                 op.value,
@@ -3285,20 +3319,18 @@ function pgTextRow(
 }
 
 /**
- * Row key of a row as Postgres sent it (text values), for keyed and keyless tables alike.
- * A keyless table's key is printed from the engine values, as the shape log prints it.
+ * Row key of a row as Postgres sent it (text values), for keyed and keyless tables alike: the
+ * key the shape log gives the row.
  */
 export function shapeRowKeyFromPgRow(
   relation: RelationInfo,
   pgRow: RowData
 ): string {
-  return isKeylessRelation(relation)
-    ? keylessShapeRowKey(
-        relation,
-        circuitOutputFormOfRow(relation, coerceBaseRow(pgRow, relation))
-      )
-    : computeElectricShapeRowKey(relation, pgRow);
+  return computeElectricShapeRowKey(relation, pgRow);
 }
+
+/** ivm store namespace: canonical key of a keyless shape row -> the wire key the client holds. */
+const KEYLESS_WIRE_KEYS = "__shape_wire_key__";
 
 export function coerceBaseRow(raw: RowData, relation: RelationInfo): RowData {
   const out: RowData = {};
