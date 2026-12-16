@@ -184,7 +184,50 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     withValue: false,
   });
 
+  const valueQuery = (sql: string, padded = false): Check => ({
+    label: `live query ${sql}`,
+    path: "/v1/query",
+    params: { sql: q(sql) },
+    truth: padded
+      ? `SELECT id::text AS id, CASE WHEN v IS NOT NULL THEN format('%s', v) END AS v FROM (${sql}) s`
+      : `SELECT id::text AS id, v::text AS v FROM (${sql}) s`,
+    withValue: true,
+  });
+
   const CHECKS: Check[] = [
+    // Subquery membership compares each field pair in its resolved type.
+    shape("vc IN (SELECT k FROM {u})"),
+    rowsWhere("vc IN (SELECT k FROM {u})"),
+    rowsWhere("'a '::text IN (SELECT k FROM {u})"),
+    rowsWhere("'a ' IN (SELECT k FROM {u})"),
+    rowsWhere("ch IN (SELECT x.vc FROM {t} x)"),
+    rowsWhere("ch NOT IN (SELECT x.vc FROM {t} x WHERE x.vc IS NOT NULL)"),
+    rowsWhere("(vc, 1) IN (SELECT k, 1 FROM {u})"),
+    rowsWhere("vc = ANY (SELECT k FROM {u})"),
+    // Pattern operators take text patterns: an untyped array keeps its spaces.
+    rowsWhere(`ch LIKE ANY ('{"a  "}')`),
+    rowsWhere(`ch LIKE ANY ('{"a"}')`),
+    rowsWhere(`ch NOT LIKE ALL ('{"a  "}')`),
+    rowsWhere("ch LIKE ANY (chs)"),
+    // Computed char(n) outputs are sent padded, and read without padding further on.
+    valueOf("coalesce(ch, ch)", true),
+    valueOf("greatest(ch, bp)", true),
+    valueOf("CASE WHEN id > 0 THEN ch END", true),
+    valueOf("nullif(ch, 'b')", true),
+    valueOf("'a'::char(3)", true),
+    query("SELECT id FROM (SELECT id, coalesce(ch, ch) AS c FROM {t}) s WHERE c = 'a'"),
+    query("SELECT id FROM (SELECT id, coalesce(ch, ch) AS c FROM {t}) s WHERE c LIKE 'a  '"),
+    // Collection aggregates keep the padding.
+    {
+      label: "live query of array_agg(ch)",
+      path: "/v1/query",
+      params: { sql: q("SELECT min(id) AS id, array_agg(ch ORDER BY id) AS v FROM {t} WHERE ch IS NOT NULL") },
+      // The client prints an array as its elements joined with commas.
+      truth: "SELECT min(id)::text AS id, array_to_string(array_agg(ch ORDER BY id), ',') AS v FROM {t} WHERE ch IS NOT NULL",
+      withValue: true,
+    },
+    valueQuery("SELECT min(id) AS id, json_agg(ch ORDER BY id) ->> 0 AS v FROM {t}"),
+    valueQuery("SELECT min(id) AS id, string_agg(ch, ',' ORDER BY id) AS v FROM {t}"),
     // char(n)[] and varchar[] columns: elements of a char(n)[] lose their padding.
     shape("ch = ANY (chs)"),
     rowsWhere("ch = ANY (chs)"),

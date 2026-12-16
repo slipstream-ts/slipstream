@@ -75,6 +75,7 @@ import {
   type StringKind,
   evalSqlExpr,
   isBpcharTypeName,
+  recordSubLinkOutputKinds,
   trimBpcharText,
   trimBpcharValue,
   evalSqlPredicate,
@@ -1653,6 +1654,9 @@ function inferProjectedColumnType(
       }
     }
   }
+  // A computed char(n) value (coalesce(ch, ch), CASE ... THEN ch) is a bpchar column, sent
+  // padded and read without its padding.
+  if (stringKindOf(expr, { layout, params: [] }) === "bpchar") return "bpchar";
   return undefined;
 }
 
@@ -3894,6 +3898,7 @@ function attachExpressionSublinks(
         },
       };
       const subCompiled = compileSelectStmt(subStmt, uncorrEnv, false);
+      recordSubLinkOutputKinds(sl, subCompiled.outputColumns.map((c) => c.typeName));
       const summaryStream = summarizeSubqueryStream(
         subCompiled,
         sl.subLinkType ?? "EXPR_SUBLINK",
@@ -3982,6 +3987,7 @@ function attachExpressionSublinks(
     };
 
     const subCompiled = compileCorrelatedSelectOptimized(subStmt, subEnv);
+    recordSubLinkOutputKinds(sl, subCompiled.outputColumns.map((c) => c.typeName));
     const summaryByDomainKey = summarizeSubqueryStream(
       subCompiled,
       sl.subLinkType ?? "EXPR_SUBLINK",

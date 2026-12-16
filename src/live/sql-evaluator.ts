@@ -1547,6 +1547,17 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     const v = evalSqlExpr(node, tuple, ctx);
     return v === null || v === undefined ? v : evalPaddedText(node.A_Expr.lexpr, tuple, ctx);
   }
+  if ("MinMaxExpr" in node && node.MinMaxExpr) {
+    // GREATEST / LEAST return the padded text of the argument they pick.
+    const v = evalSqlExpr(node, tuple, ctx);
+    if (v === null || v === undefined) return v;
+    for (const arg of node.MinMaxExpr.args ?? []) {
+      if (sqlCompareTriBool("=", trimBpcharValue(evalSqlExpr(arg, tuple, ctx)), v) === true) {
+        return evalPaddedText(arg, tuple, ctx);
+      }
+    }
+    return v;
+  }
   return evalSqlExpr(node, tuple, ctx);
 }
 
@@ -1563,7 +1574,7 @@ function bpcharTypmod(tn: TypeName | undefined): number | undefined {
  * its padding (the engine reads it without, see above).
  */
 export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: EvalContext): unknown {
-  if (node && "ColumnRef" in node && node.ColumnRef && stringKindOf(node, ctx) === "bpchar") {
+  if (node && stringKindOf(node, ctx) === "bpchar") {
     return evalPaddedText(node, tuple, ctx);
   }
   return evalSqlExpr(node, tuple, ctx);
@@ -1646,15 +1657,18 @@ export function evalSubLinkResult(
     return isAll;
   }
 
-  const lhs = evalSqlExpr(subLink.testexpr, tuple, ctx);
+  const rawLhs = evalSqlExpr(subLink.testexpr, tuple, ctx);
   const rawOp = extractQualifiedNameLast(subLink.operName) || "=";
   const op = normalizeComparisonOp(rawOp);
+  const plan = op ? subLinkBpcharPlan(subLink, ctx) : undefined;
+  const lhs = plan ? trimFields(rawLhs, plan.lhs) : rawLhs;
 
   // Fast O(1) path for non-tuple scalar `IN` / `= ANY`
   if (
     !isAll &&
     op === "=" &&
-    !(lhs instanceof SqlRowTuple)
+    !(lhs instanceof SqlRowTuple) &&
+    !plan?.rhs.some(Boolean)
   ) {
     if (lhs === null || lhs === undefined) {
       return null;
@@ -1666,7 +1680,8 @@ export function evalSubLinkResult(
   }
 
   let sawNull = false;
-  for (const rhs of setVal.distinctValues) {
+  for (const rawRhs of setVal.distinctValues) {
+    const rhs = plan?.rhs.some(Boolean) ? trimFields(rawRhs, plan.rhs) : rawRhs;
     const cmp = op
       ? sqlCompareTriBool(op, lhs, rhs)
       : evalBinaryOperator(rawOp, lhs, rhs);
@@ -1682,6 +1697,55 @@ export function evalSubLinkResult(
 
   if (sawNull) return null;
   return isAll;
+}
+
+/**
+ * String kind of each output column of an `IN (SELECT ...)` / `op ANY|ALL (SELECT ...)`
+ * subquery, recorded when it is compiled. The subquery's bpchar values arrive trimmed.
+ */
+const SUBLINK_OUTPUT_KINDS = new WeakMap<SubLink, readonly StringKind[]>();
+
+export function recordSubLinkOutputKinds(subLink: SubLink, typeNames: readonly (string | undefined)[]): void {
+  const kinds = typeNames.map((t): StringKind => {
+    const n = t?.toLowerCase();
+    return isBpcharTypeName(n) ? "bpchar" : n === "varchar" ? "varchar" : "other";
+  });
+  if (kinds.some((k) => k !== "other")) SUBLINK_OUTPUT_KINDS.set(subLink, kinds);
+}
+
+/**
+ * Which fields of the tested value and of the subquery's rows lose their trailing spaces:
+ * a field pair compares as bpchar when one side is bpchar and the other bpchar, varchar or
+ * untyped (`vc IN (SELECT ch ...)`, `ch IN (SELECT vc ...)`); `'a '::text IN (SELECT ch ...)`
+ * compares as text.
+ */
+function subLinkBpcharPlan(
+  subLink: SubLink,
+  ctx: EvalContext
+): { lhs: boolean[]; rhs: boolean[] } | undefined {
+  const outKinds = SUBLINK_OUTPUT_KINDS.get(subLink);
+  if (!outKinds) return undefined;
+  const te = subLink.testexpr;
+  const lhsNodes: Array<Node | undefined> =
+    te && "RowExpr" in te && te.RowExpr ? (te.RowExpr.args ?? []) : [te];
+  const lhs: boolean[] = [];
+  const rhs: boolean[] = [];
+  lhsNodes.forEach((n, i) => {
+    const lk = n ? stringKindOf(n, ctx) : "other";
+    const rk = outKinds[i] ?? "other";
+    const asBpchar = (lk === "bpchar" && rk !== "other") || (rk === "bpchar" && lk !== "other");
+    lhs.push(asBpchar);
+    rhs.push(asBpchar && rk !== "bpchar");
+  });
+  return lhs.some(Boolean) || rhs.some(Boolean) ? { lhs, rhs } : undefined;
+}
+
+/** `v` with the flagged fields (one for a scalar, one per field for a row) trimmed. */
+function trimFields(v: unknown, trim: readonly boolean[]): unknown {
+  if (v instanceof SqlRowTuple) {
+    return new SqlRowTuple(v.elements.map((e, i) => (trim[i] ? trimBpcharValue(e) : e)));
+  }
+  return trim[0] ? trimBpcharValue(v) : v;
 }
 
 function normalizeComparisonOp(
@@ -1827,10 +1891,12 @@ function evalAExpr(
     // compare as bpchar.
     const lhsKind = stringKindOf(expr.lexpr, ctx);
     const arrKind = arrayStringKind(expr.rexpr, ctx);
-    const asBpchar =
-      (lhsKind === "bpchar" && arrKind !== "other") ||
-      (arrKind === "bpchar" && lhsKind !== "other");
+    // A pattern operator (LIKE, ~) takes text patterns, so an untyped array is a text[].
     const pattern = PATTERN_OPS.has(opName);
+    const asBpchar =
+      !pattern &&
+      ((lhsKind === "bpchar" && arrKind !== "other") ||
+        (arrKind === "bpchar" && lhsKind !== "other"));
     const lhs = !pattern && asBpchar ? trimBpcharValue(lhsRaw) : lhsRaw;
     const arr = asBpchar || arrKind === "bpchar" ? parsed.map(trimBpcharValue) : parsed;
     if (arr.length === 0) return isAll;
@@ -1892,6 +1958,15 @@ function arrayStringKind(node: Node | undefined, ctx: EvalContext): StringKind {
     const tn = node.TypeCast.typeName;
     if (!tn?.arrayBounds?.length) return "other";
     return kindOf(extractQualifiedNameLast(tn.names)?.toLowerCase());
+  }
+  if ("FuncCall" in node && node.FuncCall) {
+    const fc = node.FuncCall;
+    const arg = fc.args?.[0];
+    return extractQualifiedNameLast(fc.funcname).toLowerCase() === "array_agg" && fc.args?.length === 1 && arg
+      ? stringKindOf(arg, ctx) === "bpchar"
+        ? "bpchar"
+        : "other"
+      : "other";
   }
   if ("ColumnRef" in node && node.ColumnRef) {
     const res = columnRefResolution(node.ColumnRef, ctx.layout);
@@ -2647,11 +2722,15 @@ export function evaluateAggregateCall(
     case "jsonb_agg": {
       // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
       if (matchingTuples.length === 0) return null;
+      // A char(n) value is collected as Postgres prints it, with its padding.
+      const padded = firstArg !== undefined && stringKindOf(firstArg, ctx) === "bpchar";
       if (isDistinct) {
-        return values.map((v) => v.val ?? null);
+        return values.map((v) =>
+          padded && v.val !== null && v.val !== undefined ? evalPaddedText(firstArg, v.tuple, ctx) : (v.val ?? null)
+        );
       }
       return matchingTuples.map((t) =>
-        firstArg ? (evalSqlExpr(firstArg, t, ctx) ?? null) : null
+        firstArg ? ((padded ? evalPaddedText(firstArg, t, ctx) : evalSqlExpr(firstArg, t, ctx)) ?? null) : null
       );
     }
     case "string_agg": {
