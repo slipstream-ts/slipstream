@@ -3332,6 +3332,8 @@ function combineStreamsWithJoin(
           eq: equiPairs.map((p) =>
             normalizeLocalAstForSharedSig(p.rightExpr, right.layout)
           ),
+          // A varchar key joined to char(n) is indexed without its trailing spaces (#309).
+          trim: equiPairs.map((p) => keyTrim(p, "right")),
         });
         const sigHash = createHash("sha256")
           .update(sigPayload)

@@ -1593,6 +1593,10 @@ function evalPaddedText(node: Node | undefined, tuple: TupleValues, ctx: EvalCon
     if (isBpcharTypeName(ctx.layout.slots[mapped]?.typeName)) return tuple[mapped] ?? null;
     return evalSqlExpr(node, tuple, ctx);
   }
+  if (node && "RowExpr" in node && node.RowExpr) {
+    // ROW(ch) keeps the padding of its char(n) fields: ("a  ").
+    return new SqlRowTuple((node.RowExpr.args ?? []).map((a) => evalOutputExpr(a, tuple, ctx)));
+  }
   if (node && "ColumnRef" in node && node.ColumnRef && stringKindOf(node, ctx) === "bpchar") {
     const res = columnRefResolution(node.ColumnRef, ctx.layout);
     if (res && (res.kind === "local" || res.kind === "outer")) {
@@ -1679,6 +1683,7 @@ export function evalOutputExpr(node: Node | undefined, tuple: TupleValues, ctx: 
   }
   // char(n)[] values (a column, ARRAY[...], a slice) are sent with padded elements.
   if (node && arrayStringKind(node, ctx) === "bpchar") return evalPaddedText(node, tuple, ctx);
+  if (node && "RowExpr" in node && node.RowExpr) return evalPaddedText(node, tuple, ctx);
   return evalSqlExpr(node, tuple, ctx);
 }
 

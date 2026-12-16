@@ -280,6 +280,24 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     rowsWhere(`chs @> '{"a "}'`),
     // Collection aggregates of char(n)[] keep the padding.
     valueQuery("SELECT min(id) AS id, json_agg(chs ORDER BY id) -> 0 ->> 0 AS v FROM {t} WHERE ch IS NOT NULL"),
+    // A row constructor keeps the padding of its char(n) fields; comparing rows ignores it.
+    // (/v1/query sends a row as a list of its fields, on main too, so the truth joins them.)
+    {
+      label: "live query of ROW(ch)",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, ROW(ch) AS v FROM {t}") },
+      truth: "SELECT id::text AS id, concat(ch) AS v FROM {t}",
+      withValue: true,
+    },
+    {
+      label: "live query of ROW(ch, vc, id)",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, ROW(ch, vc, id) AS v FROM {t}") },
+      truth: "SELECT id::text AS id, concat(ch, ',', vc, ',', id) AS v FROM {t}",
+      withValue: true,
+    },
+    rowsWhere("ROW(ch) = ROW('a')"),
+    rowsWhere("ROW(ch, 1) = ROW('a  '::varchar, 1)"),
     // array_position next to char(n)[] compares the search value as bpchar.
     valueOf("array_position(chs, 'a  ')"),
     valueOf("array_position(chs, 'a')"),
@@ -364,6 +382,10 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     rowsWhere("(CASE WHEN id > 0 THEN vc ELSE ch END) = 'a'"),
     rowsWhere("(CASE WHEN id > 0 THEN ch ELSE vc END) = 'a '"),
     // Joins of a char(n) key with a varchar one compare as bpchar.
+    // The same varchar join key, indexed once trimmed (next to char(n)) and once as it is.
+    query("SELECT t.id FROM {u} JOIN {t} ON u.k = t.vc"),
+    query("SELECT t.id FROM {u} JOIN {t} ON u.k::text = t.vc"),
+    query("SELECT t.id FROM {u} JOIN {t} ON u.k::text = t.vc WHERE t.id > 0"),
     query("SELECT t.id FROM {t} JOIN {u} ON u.k = t.vc"),
     query("SELECT t.id FROM {t} JOIN {u} ON t.vc = u.k"),
     query("SELECT t.id FROM {t} WHERE EXISTS (SELECT 1 FROM {u} WHERE u.k = t.vc AND u.k = 'a ')"),
