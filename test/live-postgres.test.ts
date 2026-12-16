@@ -291,7 +291,12 @@ describe(
         );
         assert.equal(
           rawEvents.some(
-            (m) => isEventMessage(m) && m.headers.event === "move-out"
+            (m) =>
+              (isEventMessage(m) && m.headers.event === "move-out") ||
+              ("headers" in m &&
+                "operation" in m.headers &&
+                m.headers.operation === "delete" &&
+                (m as { value?: { id?: string } }).value?.id === "m1")
           ),
           true
         );

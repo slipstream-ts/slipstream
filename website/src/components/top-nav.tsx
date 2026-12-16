@@ -18,7 +18,7 @@ export function TopNav() {
 
   const copyInstall = () => {
     navigator.clipboard?.writeText(
-      'DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" npx electric-ts'
+      'DATABASE_URL="postgres://postgres:password@localhost:5432/mydb" HOST=127.0.0.1 ELECTRIC_INSECURE=true npx slipstream-ts@alpha'
     );
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
@@ -31,7 +31,7 @@ export function TopNav() {
           <Link
             href="/"
             className="flex w-11 shrink-0 items-center justify-center bg-[#1f69eb] text-white transition-colors hover:bg-[#1554c7] sm:w-14"
-            aria-label="electric-ts home"
+            aria-label="Slipstream home"
           >
             <svg
               width="20"
@@ -51,7 +51,7 @@ export function TopNav() {
             href="/"
             className="flex shrink-0 items-center gap-2.5 px-2.5 text-[13px] font-semibold whitespace-nowrap tracking-[-0.02em] text-white hover:bg-white/[0.04] sm:px-4 sm:text-sm md:border-r md:border-white/15"
           >
-            <span>electric-ts</span>
+            <span>Slipstream</span>
             <span className="hidden border border-white/20 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-normal tracking-wider text-zinc-300 sm:inline-block">
               v0.1.0
             </span>
@@ -95,7 +95,7 @@ export function TopNav() {
             className="hidden items-center gap-2 border-l border-white/15 px-4 font-mono text-[11px] whitespace-nowrap tracking-[0.08em] text-zinc-300 transition-colors hover:bg-white/[0.06] hover:text-white lg:flex cursor-pointer"
           >
             <span className="inline-block h-1.5 w-1.5 bg-[#c4f86b]" />
-            <span>{copied ? "COPIED CLI CMD" : "$ NPX ELECTRIC-TS"}</span>
+            <span>{copied ? "COPIED CLI CMD" : "$ NPX SLIPSTREAM-TS@ALPHA"}</span>
           </button>
 
           <a
@@ -110,7 +110,7 @@ export function TopNav() {
           </a>
 
           <a
-            href="https://github.com/WattsBros/electric-ts"
+            href="https://github.com/WattsBros/slipstream-ts"
             target="_blank"
             rel="noreferrer"
             className="flex items-center gap-1 border-l border-white bg-white px-2.5 font-mono text-[10px] font-semibold whitespace-nowrap tracking-[0.08em] text-[#040507] transition-colors hover:border-[#1f69eb] hover:bg-[#1f69eb] hover:text-white sm:gap-1.5 sm:px-5 sm:text-[11px] sm:tracking-[0.1em]"

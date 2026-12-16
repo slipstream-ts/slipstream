@@ -13,8 +13,9 @@
  * The watcher reads the catalog for every table that a shape or live query was built on,
  * in one query, and reports each relation that no longer matches: the OID is gone (dropped,
  * or dropped and recreated under the same name), the table has another name or schema, or
- * its columns differ in name, order, type or type modifier. The caller drops what was built
- * on it, so clients get `409 must-refetch` and start over from what Postgres holds now.
+ * its columns differ in name, order, type, modifier, key membership, nullability or enum
+ * labels. The caller drops what was built on it, so clients get `409 must-refetch` and
+ * start over from what Postgres holds now.
  *
  * It runs once at startup, before requests are served (a change made while the server was
  * down), and then every `intervalMs`, which bounds how long either kind of change can go
@@ -35,11 +36,10 @@
  *
  * Not detected, because the catalog looks the same afterwards: a column dropped and added
  * back with the same name and type in the last position, `ALTER COLUMN ... TYPE` to the
- * same type with a `USING` expression, and renamed enum labels. The next write to the table
- * still announces the first two.
+ * same type with a `USING` expression, or reordering the same primary-key columns.
  */
 
-import { relationsHaveSameShape } from "./ingestor.ts";
+import { sameWireColumn } from "./ingestor.ts";
 import { PostgresWireClient, type PgTransportStream } from "./wire.ts";
 import type { RelationInfo } from "../types.ts";
 
@@ -48,7 +48,14 @@ export interface CatalogRelation {
   oid: number;
   schema: string;
   table: string;
-  columns: Array<{ name: string; typeOid: number; typeMod: number }>;
+  columns: Array<{
+    name: string;
+    typeOid: number;
+    typeMod: number;
+    notNull?: boolean;
+    isKey?: boolean;
+    enumLabels?: string[];
+  }>;
   /** For a partitioned table: every partition below it, at every level. */
   partitions?: Array<{ oid: number; schema: string; table: string }>;
   /**
@@ -152,21 +159,39 @@ export function compareWithCatalog(
       reason: `row-level security now applies to the server's role on ${name}`,
     };
   }
-  const current: RelationInfo = {
-    oid: catalog.oid,
-    schema: catalog.schema,
-    table: catalog.table,
-    replicaIdentity: rel.replicaIdentity,
-    columns: catalog.columns.map((c) => ({ ...c, typeName: "", isKey: false })),
-  };
-  if (!relationsHaveSameShape(rel, current)) {
-    const was = rel.columns.map((c) => `${c.name}:${c.typeOid}/${c.typeMod}`).join(",");
-    const now = catalog.columns.map((c) => `${c.name}:${c.typeOid}/${c.typeMod}`).join(",");
+  if (rel.columns.length !== catalog.columns.length) {
     return {
       relation: rel,
       kind: "columns",
-      reason: `the columns of ${name} changed from (${was}) to (${now})`,
+      reason: `column count of ${name} changed from ${rel.columns.length} to ${catalog.columns.length}`,
     };
+  }
+  for (let i = 0; i < rel.columns.length; i++) {
+    const col = rel.columns[i]!;
+    const now = catalog.columns[i]!;
+    if (!sameWireColumn(col, now)) {
+      return {
+        relation: rel,
+        kind: "columns",
+        reason: `column ${i + 1} of ${name} changed from ${col.name}:${col.typeOid}/${col.typeMod} to ${now.name}:${now.typeOid}/${now.typeMod}`,
+      };
+    }
+    // Only compare fields that were available when the snapshot was taken.
+    const labels = now.enumLabels;
+    if (
+      (col.notNull !== undefined && now.notNull !== undefined && col.notNull !== now.notNull) ||
+      (now.isKey !== undefined && col.isKey !== now.isKey) ||
+      (col.enumLabels && labels && (
+        col.enumLabels.length !== labels.length ||
+        col.enumLabels.some((label, j) => label !== labels[j])
+      ))
+    ) {
+      return {
+        relation: rel,
+        kind: "columns",
+        reason: `key membership, nullability or enum labels changed for ${name}.${col.name}`,
+      };
+    }
   }
   return removedPartitions(rel, catalog, acceptedPartitions);
 }
@@ -440,8 +465,17 @@ export function catalogQuery(oids: readonly number[]): string {
   const list = oids.map((o) => String(Math.floor(o))).join(",");
   return `SELECT c.oid::int8 AS oid, n.nspname AS schema_name, c.relname AS rel_name,
   pg_catalog.row_security_active(c.oid) AS row_security,
-  COALESCE((SELECT json_agg(json_build_array(a.attname, a.atttypid::int8, a.atttypmod) ORDER BY a.attnum)
+  COALESCE((SELECT json_agg(json_build_array(
+      a.attname, a.atttypid::int8, a.atttypmod, a.attnotnull,
+      COALESCE(a.attnum = ANY(pk.indkey), false),
+      CASE WHEN t.typtype = 'e' OR t.typcategory = 'A' THEN (
+        SELECT json_agg(e.enumlabel ORDER BY e.enumsortorder)
+        FROM pg_catalog.pg_enum e
+        WHERE e.enumtypid = CASE WHEN t.typcategory = 'A' THEN t.typelem ELSE t.oid END
+      ) END
+    ) ORDER BY a.attnum)
     FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
     WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '[]'::json)::text AS columns,
   CASE WHEN c.relkind = 'p' THEN COALESCE((
     WITH RECURSIVE tree(oid) AS (
@@ -453,6 +487,7 @@ export function catalogQuery(oids: readonly number[]): string {
     JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace), '[]'::json)::text END AS partitions
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_catalog.pg_index pk ON pk.indrelid = c.oid AND pk.indisprimary
 WHERE c.oid = ANY('{${list}}'::oid[])`;
 }
 
@@ -462,15 +497,19 @@ export function parseCatalogRows(
   const out = new Map<number, CatalogRelation>();
   for (const row of rows) {
     const oid = Number(row.oid);
-    const cols = JSON.parse(row.columns ?? "[]") as Array<[string, number, number]>;
+    const cols = JSON.parse(row.columns ?? "[]") as Array<
+      [string, number, number, boolean, boolean, string[] | null]
+    >;
     const entry: CatalogRelation = {
       oid,
       schema: row.schema_name ?? "",
       table: row.rel_name ?? "",
-      columns: cols.map(([name, typeOid, typeMod]) => ({
+      columns: cols.map(([name, typeOid, typeMod, notNull, isKey, enumLabels]) => ({
         name,
         typeOid: Number(typeOid),
         typeMod: Number(typeMod),
+        ...(notNull !== undefined && { notNull, isKey }),
+        ...(enumLabels && { enumLabels }),
       })),
     };
     if (row.row_security === "t" || row.row_security === "true") entry.rowSecurity = true;
@@ -587,6 +626,9 @@ export interface LiveQuerySchemaTarget {
   relationsInUse(): Iterable<RelationInfo>;
   invalidateQueriesForRelations(relations: Iterable<{ oid?: number; schema: string; table: string }>): void;
   handleSchemaChange(evt: { previous: RelationInfo; current: RelationInfo }): void;
+  /** Drops only the queries built on these relation objects; `handleSchemaChange` otherwise. */
+  invalidateQueriesBuiltOn?(relations: Iterable<RelationInfo>): void;
+  adoptEmptyPartitions?(relation: RelationInfo, added: PartitionRef[]): void;
 }
 
 export interface RunningSchemaWatcher {
@@ -602,7 +644,7 @@ export async function startSchemaWatcher(options: {
   databaseUrl: string;
   pgStreamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   intervalMs: number;
-  shapes: ShapeSchemaTarget;
+  shapes?: ShapeSchemaTarget;
   liveQueries: LiveQuerySchemaTarget;
   /** Verifies the publication on each check, reading through the check's connection. */
   checkPublication?: (
@@ -616,7 +658,7 @@ export async function startSchemaWatcher(options: {
     readCatalog: (oids) => reader.read(oids),
     readEmptyPartitions: (oids) => reader.readEmptyPartitions(oids),
     relationsInUse: function* () {
-      yield* options.shapes.relationsInUse();
+      if (options.shapes) yield* options.shapes.relationsInUse();
       yield* options.liveQueries.relationsInUse();
     },
     onStale: (stale) => {
@@ -626,31 +668,41 @@ export async function startSchemaWatcher(options: {
       // over and their new first sync is refused (#114).
       const secured = stale.filter((s) => s.kind === "row-security").map((s) => s.relation);
       if (secured.length > 0) {
-        options.shapes.invalidateShapesForChangedColumns(secured);
+        options.shapes?.invalidateShapesForChangedColumns(secured);
         options.liveQueries.invalidateQueriesForRelations(secured);
       }
       const changed = stale.filter((s) => s.kind === "columns").map((s) => s.relation);
       const regrouped = stale.filter((s) => s.kind === "partitions");
       if (gone.length > 0) {
-        options.shapes.invalidateShapesForRelations(gone);
+        options.shapes?.invalidateShapesForRelations(gone);
         options.liveQueries.invalidateQueriesForRelations(gone);
       }
-      if (changed.length > 0) {
-        options.shapes.invalidateShapesForChangedColumns(changed);
-        for (const rel of changed) {
-          options.liveQueries.handleSchemaChange({ previous: rel, current: rel });
+      // Only what was built on the old form: a query made on the same table after the
+      // change holds the new form and stays.
+      const dropBuiltOn = (relations: RelationInfo[]) => {
+        if (options.liveQueries.invalidateQueriesBuiltOn) {
+          options.liveQueries.invalidateQueriesBuiltOn(relations);
+        } else {
+          for (const rel of relations) {
+            options.liveQueries.handleSchemaChange({ previous: rel, current: rel });
+          }
         }
+      };
+      if (changed.length > 0) {
+        options.shapes?.invalidateShapesForChangedColumns(changed);
+        dropBuiltOn(changed);
       }
       if (regrouped.length > 0) {
-        options.shapes.invalidateShapesForChangedPartitions(
+        options.shapes?.invalidateShapesForChangedPartitions(
           regrouped.map((s) => ({ relation: s.relation, removed: s.removedPartitions ?? [] }))
         );
-        for (const s of regrouped) {
-          options.liveQueries.handleSchemaChange({ previous: s.relation, current: s.relation });
-        }
+        dropBuiltOn(regrouped.map((s) => s.relation));
       }
     },
-    onPartitionsAccepted: (relation, added) => options.shapes.adoptEmptyPartitions(relation, added),
+    onPartitionsAccepted: (relation, added) => {
+      options.shapes?.adoptEmptyPartitions(relation, added);
+      options.liveQueries.adoptEmptyPartitions?.(relation, added);
+    },
     checkPublication: options.checkPublication
       ? () => options.checkPublication!((sql) => reader.query(sql))
       : undefined,

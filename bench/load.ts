@@ -46,6 +46,7 @@ export interface LoadOptions {
   seedRows: number;
   durationS: number;
   transport: TransportMode;
+  whereMode?: "eq" | "range";
   writers?: number;
   srcDir?: string;
   targetUrl?: string;
@@ -62,6 +63,8 @@ export interface LoadTimelinePoint {
   t: number;
   rssMb: number;
   anonRssMb: number;
+  activeSse: number;
+  slotActive: boolean;
   walLagMb: number;
   retainedWalMb: number;
   delivered: number;
@@ -140,6 +143,9 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
     durationS: DURATION_S,
     transport,
   } = opts;
+  const whereMode = opts.whereMode ?? "eq";
+  const whereClause = (tenant: number) =>
+    whereMode === "range" ? `tenant >= ${tenant} AND tenant < ${tenant + 1}` : `tenant = ${tenant}`;
   const srcDir = path.resolve(opts.srcDir ?? path.join(REPO_ROOT, "src"));
   const writersCount = opts.writers ?? Math.min(16, Math.max(2, Math.ceil(RATE / 40)));
   const table = opts.tableName ?? `load_${process.pid}_${Date.now().toString(36)}`;
@@ -201,13 +207,83 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
     }
 
     const tStartSync = performance.now();
+
+    // When SHAPES > CLIENTS (e.g. --axis shapes ramping to 5,000 shapes with 200 live followers),
+    // pre-materialize every shape [CLIENTS .. SHAPES - 1] via bounded-concurrency initial sync
+    // so the server truly holds all SHAPES in memory/storage and routes WAL writes across them.
+    if (SHAPES > CLIENTS) {
+      const toWarm = SHAPES - CLIENTS;
+      const warmConcurrency = 64;
+      let nextTenant = CLIENTS;
+      let warmed = 0;
+      const warmOne = async (tenant: number): Promise<void> => {
+        let offset = "-1";
+        let handle: string | null = null;
+        for (let attempt = 0; attempt < 20; attempt++) {
+          const qs = new URLSearchParams({
+            table,
+            where: whereClause(tenant),
+            offset,
+          });
+          if (handle) qs.set("handle", handle);
+          let res: Response;
+          try {
+            res = await fetch(`${baseUrl}/v1/shape?${qs}`, { headers: opts.headers });
+          } catch {
+            await sleep(100);
+            continue;
+          }
+          if (res.status === 409) {
+            await res.text().catch(() => {});
+            offset = "-1";
+            handle = null;
+            continue;
+          }
+          if (res.status === 503 || res.status === 429) {
+            await res.text().catch(() => {});
+            await sleep(150);
+            continue;
+          }
+          if (!res.ok) {
+            const body = await res.text().catch(() => "");
+            throw new Error(`shape warmup tenant=${tenant} failed with HTTP ${res.status}: ${body.slice(0, 120)}`);
+          }
+          const h = res.headers.get("electric-handle");
+          if (h) handle = h;
+          const off = res.headers.get("electric-offset");
+          if (off) offset = off;
+          const upToDate = res.headers.get("electric-up-to-date");
+          const txt = await res.text();
+          if (upToDate !== null || txt.includes('"up-to-date"')) {
+            warmed++;
+            return;
+          }
+        }
+        throw new Error(`shape warmup tenant=${tenant} did not reach up-to-date`);
+      };
+      log(`materializing ${toWarm} additional shapes (${CLIENTS}..${SHAPES - 1}, concurrency=${warmConcurrency}, where=${whereMode})...`);
+      await Promise.all(
+        Array.from({ length: Math.min(warmConcurrency, toWarm) }, async () => {
+          while (true) {
+            const t = nextTenant++;
+            if (t >= SHAPES) break;
+            await warmOne(t);
+          }
+        })
+      );
+      log(`materialized ${warmed} background shapes in ${(performance.now() - tStartSync).toFixed(0)}ms`);
+    }
+
+    // For large client fan-out steps (> 400 clients), stagger startup in waves of 200
+    // so LoadGen doesn't trigger a synthetic TCP SYN storm before steady-state measurement.
+    const waveSize = CLIENTS > 400 ? 200 : CLIENTS;
     for (let c = 0; c < CLIENTS; c++) {
       const tenant = c % SHAPES;
       followers.push(
         new BenchFollower(
           baseUrl,
           table,
-          { where: `tenant = ${tenant}` },
+          { where: whereClause(tenant) },
           {
             transport,
             headers: opts.headers,
@@ -231,6 +307,9 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
           }
         ).start()
       );
+      if (waveSize < CLIENTS && (c + 1) % waveSize === 0 && c + 1 < CLIENTS) {
+        await sleep(150);
+      }
     }
 
     const deadlineSync = Date.now() + 180_000;
@@ -266,6 +345,8 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
             t: Date.now() - t0,
             rssMb: rssKb / 1024,
             anonRssMb: anonRssKb / 1024,
+            activeSse: followers.reduce((n, f) => n + Number(f.sseConnected), 0),
+            slotActive: wal.active,
             walLagMb: wal.walLagMb,
             retainedWalMb: wal.retainedWalMb,
             delivered,
@@ -388,19 +469,17 @@ export async function runLoad(opts: LoadOptions): Promise<LoadReport> {
   const syncSummary = syncLat.summarize();
   const e2eSummary = e2eLat.summarize();
   const achievedTxPerSec = committed / writeSeconds;
-  const walLagPeakMb = timeline.reduce(
-    (m, p) => (Number.isFinite(p.walLagMb) ? Math.max(m, p.walLagMb) : m),
-    NaN
-  );
-  const retainedPeakMb = timeline.reduce(
-    (m, p) => (Number.isFinite(p.retainedWalMb) ? Math.max(m, p.retainedWalMb) : m),
-    NaN
-  );
+  const maxFinite = (vals: number[]): number => {
+    let best = -Infinity;
+    for (const v of vals) {
+      if (Number.isFinite(v) && v > best) best = v;
+    }
+    return best === -Infinity ? NaN : best;
+  };
+  const walLagPeakMb = maxFinite(timeline.map((p) => p.walLagMb));
+  const retainedPeakMb = maxFinite(timeline.map((p) => p.retainedWalMb));
   const walLagGrowthMbPerMin = walAvailable ? slopePerMin(walSecondHalf) : NaN;
-  const rssPeakMb = timeline.reduce(
-    (m, p) => (Number.isFinite(p.rssMb) ? Math.max(m, p.rssMb) : m),
-    NaN
-  );
+  const rssPeakMb = maxFinite(timeline.map((p) => p.rssMb));
   const rssGrowthMbPerMin = slopePerMin(rssSecondHalf);
   const anonGrowthMbPerMin = anonAvailable ? slopePerMin(anonSecondHalf) : NaN;
 
@@ -515,6 +594,7 @@ async function main(): Promise<void> {
       "seed-rows": { type: "string", default: "20000" },
       duration: { type: "string", default: "60" },
       transport: { type: "string", default: "h1" },
+      "where-mode": { type: "string", default: "eq" },
       writers: { type: "string" },
       src: { type: "string" },
       "target-url": { type: "string" },
@@ -555,6 +635,7 @@ async function main(): Promise<void> {
     seedRows: Number(a["seed-rows"]),
     durationS: Number(a.duration),
     transport,
+    whereMode: a["where-mode"] === "range" ? "range" : "eq",
     writers: a.writers ? Number(a.writers) : undefined,
     srcDir: a.src,
     targetUrl: a["target-url"],

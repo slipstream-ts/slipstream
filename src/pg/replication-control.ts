@@ -21,10 +21,23 @@ export interface ReplicationControl {
   client: PostgresWireClient | null;
   /** Ends the loop's wait between attempts early. */
   wake: (() => void) | null;
+  /**
+   * A reset was asked for since the current attempt started: the loop retries at once
+   * (once). A reset attempt that itself fails waits like any other failure.
+   */
+  woken: boolean;
+  /** Counts reset requests, so an attempt clears only the request it carried out. */
+  requests: number;
+}
+
+export function newReplicationControl(): ReplicationControl {
+  return { forceReset: null, client: null, wake: null, woken: false, requests: 0 };
 }
 
 export function requestReplicationReset(control: ReplicationControl, reason: string): void {
   control.forceReset = reason;
+  control.woken = true;
+  control.requests++;
   const client = control.client;
   if (client) void client.close().catch(() => {});
   control.wake?.();
@@ -37,7 +50,7 @@ export function isPublicationMissingError(message: string, publicationName: stri
 }
 
 export function sleepOrWake(ms: number, signal: AbortSignal, control: ReplicationControl): Promise<void> {
-  if (signal.aborted || ms <= 0 || control.forceReset !== null) return Promise.resolve();
+  if (signal.aborted || ms <= 0 || control.woken) return Promise.resolve();
   return new Promise((resolve) => {
     const done = () => {
       clearTimeout(timer);

@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
+import { it } from "node:test";
+import { Shape, ShapeStream } from "../src/client/index.ts";
+
+const options = {
+  url: "http://electric.local/v1/shape",
+  params: { table: "items" },
+};
+const insert = {
+  key: "k", offset: "1_0", value: { id: "1" }, headers: { operation: "insert" },
+};
+const upToDate = { headers: { control: "up-to-date" } };
+
+it("delivers a committed page to later observers when a subscriber rejects", { timeout: 3000 }, async () => {
+  const failure = new Error("subscriber failed");
+  const offsets: string[] = [];
+  const errors: Error[] = [];
+  const stream = new ShapeStream({
+    ...options,
+    subscribe: false,
+    fetchClient: async (url) => {
+      const offset = new URL(String(url)).searchParams.get("offset")!;
+      offsets.push(offset);
+      return Response.json(offset === "-1" ? [insert] : [upToDate], {
+        headers: { "electric-handle": "h", "electric-offset": "1_0" },
+      });
+    },
+    onError(error) { errors.push(error); },
+  });
+  stream.subscribe(async (messages) => {
+    if ("key" in messages[0]!) throw failure;
+  });
+  const shape = new Shape(stream);
+  const timer = setTimeout(() => stream.stop(), 2500);
+  try {
+    assert.deepEqual(await shape.rows, [{ id: "1" }]);
+    assert.deepEqual(errors, [failure]);
+    assert.deepEqual(offsets, ["-1", "1_0"]);
+  } finally {
+    clearTimeout(timer);
+    shape.unsubscribe();
+    stream.stop();
+  }
+});
+
+it("cancels the SSE body and finishes delivery before reporting observer failure", { timeout: 3000 }, async () => {
+  const failure = new Error("observer failed");
+  let report!: (error: Error) => void;
+  const reported = new Promise<Error>((resolve) => { report = resolve; });
+  let cancelled = false;
+  const stream = new ShapeStream({
+    ...options,
+    fetchClient: async (url) => {
+      if (!new URL(String(url)).searchParams.has("live_sse")) {
+        return Response.json([upToDate], {
+          headers: { "electric-handle": "h", "electric-offset": "0_0" },
+        });
+      }
+      return new Response(new ReadableStream({
+        start(controller) {
+          const data = JSON.stringify([insert, upToDate]);
+          controller.enqueue(new TextEncoder().encode(`data: ${data}\n\n`));
+        },
+        cancel() { cancelled = true; },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+    onError(error) {
+      report(error);
+      return { retry: false };
+    },
+  });
+  stream.subscribe((messages) => {
+    if ("key" in messages[0]!) throw failure;
+  });
+  const shape = new Shape(stream);
+  try {
+    assert.equal(await reported, failure);
+    assert.equal(cancelled, true);
+    assert.equal(stream.lastOffset, "1_0");
+    assert.deepEqual(shape.currentRows, [{ id: "1" }]);
+  } finally {
+    shape.unsubscribe();
+    stream.stop();
+  }
+});
+
+it("settles pending rows on stop, abort and construction with an aborted signal", async () => {
+  for (const mode of ["stop", "abort", "pre-aborted"]) {
+    const controller = new AbortController();
+    if (mode === "pre-aborted") controller.abort();
+    const stream = new ShapeStream({ ...options, autoStart: false, signal: controller.signal });
+    const shape = new Shape(stream);
+    const pending = shape.rows;
+    if (mode === "stop") stream.stop();
+    else controller.abort();
+    assert.equal(shape.isLoading, false);
+    await assert.rejects(pending, /closed before initial sync/);
+    shape.unsubscribe();
+  }
+});
+
+it("detaches the external abort listener and skips visibility on pre-abort", () => {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const stream = new ShapeStream({ ...options, signal });
+  assert.equal(getEventListeners(signal, "abort").length, 1);
+  stream.stop();
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+  controller.abort();
+  new ShapeStream({
+    ...options, signal, backgroundPauseDelayMs: 0,
+    visibilityTarget: {
+      addEventListener() { assert.fail("pre-aborted stream registered visibility listener"); },
+      removeEventListener() {},
+    },
+  }).stop();
+});

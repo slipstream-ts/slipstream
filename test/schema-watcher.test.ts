@@ -399,7 +399,7 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
   let admin: PostgresWireClient;
   let server: RunningElectricServer | undefined;
 
-  const start = async () => {
+  const start = async (schemaCheckIntervalMs = CHECK_MS) => {
     server = await startElectricServer({
       port: 0,
       hostname: "127.0.0.1",
@@ -409,7 +409,7 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
       sqlitePath: path.join(dir, "shapes.sqlite"),
       ivmSqlitePath: path.join(dir, "ivm.sqlite"),
       livePollTimeoutMs: 300,
-      schemaCheckIntervalMs: CHECK_MS,
+      schemaCheckIntervalMs,
     });
     return server.url;
   };
@@ -522,6 +522,92 @@ describe("Schema changes Postgres does not announce (#102)", { skip: !pgAvailabl
     assert.equal(await statusOf(base, after), 200);
   });
 
+  for (const [name, ddl] of [
+    ["key_change", "DROP CONSTRAINT key_change_pkey, ADD PRIMARY KEY (code)"],
+    ["null_change", "ALTER COLUMN label SET NOT NULL"],
+  ] as const) {
+    it(`refreshes shapes and live queries after ${name} without a row write`, async () => {
+      const base = server!.url;
+      await q(`CREATE TABLE ${name} (id int PRIMARY KEY, code int NOT NULL, label text)`);
+      await q(`INSERT INTO ${name} VALUES (1, 42, 'before')`);
+      const s = await follow(base, shape(name));
+      const l = await follow(base, live(`SELECT * FROM "${schema}".${name}`));
+      const stream = await fetch(
+        `${base}${s.path}&handle=${encodeURIComponent(s.handle)}&offset=${s.offset}&live=true&live_sse=true`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      assert.match(stream.headers.get("content-type") ?? "", /text\/event-stream/);
+      await q(`ALTER TABLE ${name} ${ddl}`);
+      assert.match(await stream.text(), /"control":"must-refetch"/);
+      for (const f of [s, l]) assert.equal(await statusOf(base, f), 409, f.path);
+      const fresh = await fetch(base + shape(name) + "&offset=-1");
+      assert.equal(fresh.status, 200);
+      const columns = JSON.parse(fresh.headers.get("electric-schema")!);
+      const rows = await fresh.json() as Array<{ key?: string }>;
+      if (name === "key_change") {
+        assert.equal(columns.code.pk_index, 0);
+        assert.equal(columns.id.pk_index, undefined);
+        assert.ok(rows[0]?.key?.endsWith('/"42"'));
+      } else {
+        assert.equal(columns.label.not_null, true);
+      }
+      await sleep(CHECK_MS * 3);
+      assert.equal((await follow(base, shape(name))).handle, fresh.headers.get("electric-handle"));
+    });
+  }
+
+  it("refreshes enum values when a label is renamed without writing rows", async () => {
+    const base = server!.url;
+    await q("CREATE TYPE priority AS ENUM ('low', 'high')");
+    await q("CREATE TABLE tasks (id int PRIMARY KEY, level priority)");
+    await q("INSERT INTO tasks VALUES (1, 'low')");
+    const s = await follow(base, shape("tasks"));
+    const l = await follow(base, live(`SELECT * FROM "${schema}".tasks`));
+    await q("ALTER TYPE priority RENAME VALUE 'low' TO 'normal'");
+    await sleep(CHECK_MS * 5);
+    for (const f of [s, l]) {
+      assert.equal(await statusOf(base, f), 409, f.path);
+      const fresh = await get(base, f.path + "&offset=-1");
+      assert.match(JSON.stringify(fresh.body), /"level":"normal"/);
+    }
+  });
+
+  it("keeps what was built on the new columns when it drops what was built on the old ones", { timeout: 30_000 }, async () => {
+    await q(`CREATE TABLE forms (id int PRIMARY KEY, val text)`);
+    await q(`INSERT INTO forms VALUES (1, 'a'), (2, 'b')`);
+    // Only the startup check runs: both shapes exist when the change is first seen.
+    await server?.stop();
+    let base = await start(600_000);
+    const old = await follow(base, shape("forms"));
+    const oldLive = await follow(base, live(`SELECT id, val FROM "${schema}".forms`));
+    await q(`ALTER TABLE forms ADD COLUMN extra int`);
+    const later = await follow(base, shape("forms", `&where=${encodeURIComponent("id > 0")}`));
+    const laterLive = await follow(base, live(`SELECT id, val, extra FROM "${schema}".forms`));
+    await server!.stop();
+    base = await start();
+    assert.equal(await statusOf(base, old), 409);
+    assert.ok([400, 409].includes(await statusOf(base, oldLive)));
+    await sleep(CHECK_MS * 5);
+    assert.equal(await statusOf(base, later), 200, "the shape made on the new columns was dropped");
+    assert.equal(await statusOf(base, laterLive), 200, "the live query made on the new columns was dropped");
+  });
+
+  it("checks stored enum arrays on restart and preserves unrelated handles", async () => {
+    let base = server!.url;
+    await q("CREATE TYPE color AS ENUM ('red', 'blue')");
+    await q("CREATE TABLE colors (id int PRIMARY KEY, palette color[])");
+    await q("INSERT INTO colors VALUES (1, '{red,blue}')");
+    const s = await follow(base, shape("colors"));
+    const keep = await follow(base, shape("plain"));
+    await server!.stop();
+    await q("ALTER TYPE color RENAME VALUE 'red' TO 'scarlet'");
+    base = await start();
+    assert.equal(await statusOf(base, s), 409);
+    assert.equal(await statusOf(base, keep), 200);
+    const fresh = await get(base, shape("colors") + "&offset=-1");
+    assert.match(JSON.stringify(fresh.body), /scarlet/);
+  });
+
   it("drops a stored shape at startup when its table changed while the server was down", async () => {
     let base = server!.url;
     const s = await follow(base, shape("quiet"));
@@ -615,6 +701,7 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
   it("keeps shapes when an empty partition is created, and its later rows arrive", async () => {
     const base = await start();
     const r = await follow(base, root);
+    const l = await follow(base, `/v1/query?sql=${encodeURIComponent(`SELECT id, region FROM "${schema}".grid`)}`);
     eu = await follow(base, shape("grid_eu"));
     await q(`CREATE TABLE grid_as PARTITION OF grid FOR VALUES IN ('as')`);
     await sleep(CHECK_MS * 5);
@@ -628,6 +715,7 @@ describe("Partitions attached, detached or dropped (#111)", { skip: !pgAvailable
     await server!.stop();
     const again = await start();
     assert.equal(await statusOf(again, r), 200, "the accepted partition was reported after a restart");
+    assert.equal(await statusOf(again, l), 200, "the accepted partition dropped the live query after a restart");
     eu = await follow(again, shape("grid_eu"));
   });
 

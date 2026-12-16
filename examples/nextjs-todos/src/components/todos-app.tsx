@@ -393,7 +393,7 @@ function TodosSurface({
             <div className="flex flex-col">
               <div className="flex items-center gap-2">
                 <span className="text-sm font-semibold tracking-tight">
-                  electric-ts
+                  Slipstream
                 </span>
                 <span className="text-muted-foreground/50 text-xs">/</span>
                 <span className="text-muted-foreground text-xs font-medium">
