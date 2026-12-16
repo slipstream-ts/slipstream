@@ -44,7 +44,11 @@ const GAP = {
   overflow: `an expression Postgres rejects (out of range) is answered with a value, or with a 5xx ${ISSUE}`,
   caseMapping: `upper(), lower() and initcap() use full Unicode case mapping where the database maps one character to one (ß, ligatures, İ, a final Σ), and initcap() treats accented letters as word breaks ${ISSUE_TEXT}`,
   json: `a JSON operator answers something other than Postgres: concatenation, an element of a scalar, containment, a cast from json, comparison with a string document or of an array with its only element, the text of a document, order ${ISSUE}`,
-  likeChar: `LIKE's _ and a regular expression's . do not match one character outside the Basic Multilingual Plane (an emoji), and ILIKE folds İ and a final Σ differently ${ISSUE_TEXT}`,
+  interval: `intervals and times are compared as text, and their arithmetic and extract() give NULL ${ISSUE}`,
+  bytea: `length() and octet_length() of a bytea count the characters of its hex form ${ISSUE}`,
+  arrayText: `an array cast to text, or a boolean inside concat(), is written in JSON form, not as Postgres writes it ${ISSUE}`,
+  real: `a real is computed and printed with a double's digits (0.1 as 0.10000000149011612) ${ISSUE}`,
+  likeChar: `a regular expression's . does not match one character outside the Basic Multilingual Plane (an emoji), and ILIKE folds İ and a final Σ differently ${ISSUE_TEXT}`,
 } as const;
 
 type Why = keyof typeof GAP;
@@ -368,9 +372,9 @@ const TEXT: Case[] = [
   value("trim(both '😀' from s)"),
   value("starts_with(s, '😀')"),
   value("s = 'école'"),
-  value("s LIKE '_ emoji'", "likeChar"),
-  value("s LIKE 'A_B'", "likeChar"),
-  value("s LIKE '___'", "likeChar"),
+  value("s LIKE '_ emoji'"),
+  value("s LIKE 'A_B'"),
+  value("s LIKE '___'"),
   value("s LIKE 'stra_e'"),
   value("s ILIKE 'STRASSE'"),
   value("s ILIKE 'STRAßE'"),
@@ -388,7 +392,7 @@ const TEXT: Case[] = [
   where("lower(s) = 'istanbul'", "caseMapping"),
   where("lower(s) = 'ångström'"),
   where("lower(s) = 'σίσυφοσ'", "caseMapping"),
-  where("s LIKE '_ emoji'", "likeChar"),
+  where("s LIKE '_ emoji'"),
   where("s LIKE '_'"),
   where("s ILIKE 'ISTANBUL'", "likeChar"),
   where("s ILIKE 'ｆｕｌｌ'"),
@@ -439,6 +443,70 @@ const JSON_CASES: Case[] = [
     truth: (t) => `SELECT id::text AS id, NULL::text AS v FROM (SELECT id FROM "${t}" ORDER BY jb, id LIMIT 3) q`,
     gap: "json",
   },
+];
+
+const TYPED: Case[] = [
+  // Intervals.
+  value("extract(epoch from iv)", "interval"),
+  value("extract(day from iv)", "interval"),
+  value("iv > interval '1 day'", "interval"),
+  value("iv < interval '1 month'", "interval"),
+  value("iv = interval '24 hours'", "interval"),
+  value("(iv * 2) = interval '2 days'", "interval"),
+  value("(iv + iv) > iv", "interval"),
+  value("ts + iv", "interval"),
+  value("(ts - ts) = interval '0'", "interval"),
+  value("(ts - interval '1 day') < ts"),
+  where("iv >= interval '1 day'", "interval"),
+  where("iv < interval '1 hour'", "interval"),
+  // Times of day.
+  value("tm"),
+  value("tm::text"),
+  value("tm + interval '1 hour'", "interval"),
+  value("extract(hour from tm)", "interval"),
+  value("tm > time '12:00'", "interval"),
+  value("(tm - time '01:00') > interval '0'", "interval"),
+  where("tm >= time '16:05'"),
+  // Binary values.
+  value("by"),
+  value("length(by)", "bytea"),
+  value("octet_length(by)", "bytea"),
+  value("encode(by, 'hex')"),
+  value("encode(by, 'base64')"),
+  value("by = '\\x41ff'"),
+  where("length(by) = 2", "bytea"),
+  // Booleans.
+  value("b"),
+  value("b::text"),
+  value("b::int"),
+  value("NOT b"),
+  value("concat('is ', b)", "arrayText"),
+  // Arrays, read through expressions that give one value.
+  value("array_length(a, 1)"),
+  value("cardinality(ia)"),
+  value("ia[1]"),
+  value("ia[1] + 1"),
+  value("a[2]"),
+  value("array_to_string(a, ',')"),
+  value("array_to_string(a, ',', '*')"),
+  value("a::text", "arrayText"),
+  value("ia::text", "arrayText"),
+  value("1 = ANY(ia)"),
+  value("'a' = ANY(a)"),
+  value("array_position(ia, 5)"),
+  value("array_upper(ia, 1)"),
+  value("ia = ARRAY[1,2]"),
+  where("ia[1] = 1"),
+  where("a::text = '{a,b}'", "arrayText"),
+  // Single-precision numbers.
+  value("r", "real"),
+  value("r::text", "real"),
+  value("r * 2"),
+  value("r::float8"),
+  value("r = 0.1::real", "real"),
+  value("r > 0.1"),
+  where("r = 0.1::real", "real"),
+  where("r < 1"),
 ];
 
 const TEXTS = [
@@ -742,4 +810,19 @@ suite("live SQL on JSON documents", JSON_CASES, {
     `INSERT INTO "${t}" VALUES (7, '{"a": "x", "b": []}', '{"a": "x"}'), (8, '"s"', '"t"'), (9, '[7]', '7');
      UPDATE "${t}" SET jb = '7', js = '"s"' WHERE id = 1;
      UPDATE "${t}" SET jb = '{"a": 2, "b": [3, 4]}', js = '{"a": [1]}' WHERE id = 4;`,
+});
+
+suite("live SQL on intervals, times, binary values, arrays and single-precision numbers", TYPED, {
+  create: (t) => `CREATE TABLE "${t}" (id int PRIMARY KEY, iv interval, tm time, ts timestamptz, by bytea, b bool, a text[], ia int[], r real)`,
+  rows: (t) =>
+    `INSERT INTO "${t}" VALUES
+       (1, '1 day', '16:05:00', '2024-01-01 00:00:00+00', '\\x41ff', true, '{a,b}', '{1,2}', 0.1),
+       (2, '1 mon 2 days 03:04:05.5', '01:00:00.25', '2024-06-01 12:30:45.123456+00', '\\x', false, '{}', '{3}', 1e10),
+       (3, '-90 minutes', '00:00:00', '1999-12-31 23:59:59+00', '\\x00', NULL, '{"a b",NULL,"c,d"}', '{NULL,5}', -0.5),
+       (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`,
+  changes: (t) =>
+    `INSERT INTO "${t}" VALUES (5, '24 hours', '23:59:59.999999', '2024-02-29 12:00:00+00', '\\x0102', false, '{x}', '{5,1}', 16777217),
+       (6, '30 days', '12:00:00', '2025-01-01 00:00:00+00', '\\xff', true, '{a}', '{}', 0.3);
+     UPDATE "${t}" SET iv = '25 hours', tm = '16:05:01', by = '\\x41', a = '{b,a}', ia = '{2,1}', r = 0.2 WHERE id = 1;
+     UPDATE "${t}" SET iv = '1 day', tm = '09:30', b = true, a = '{a,b}', ia = '{1,2}', r = 0.1 WHERE id = 4;`,
 });
