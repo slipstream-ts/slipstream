@@ -2115,7 +2115,9 @@ export function arrayStringKind(node: Node | undefined, ctx: EvalContext): Strin
     return kindOf(extractQualifiedNameLast(tn.names)?.toLowerCase());
   }
   if ("SubLink" in node && node.SubLink?.subLinkType === "ARRAY_SUBLINK") {
-    return SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0] === "bpchar" ? "bpchar" : "other";
+    // ARRAY(SELECT ch ...) is a char(n)[], ARRAY(SELECT vc ...) a varchar[].
+    const k = SUBLINK_OUTPUT_KINDS.get(node.SubLink)?.[0];
+    return k === "bpchar" || k === "varchar" ? k : "other";
   }
   // A scalar subquery of a char(n)[] column is a char(n)[].
   if ("SubLink" in node && node.SubLink?.subLinkType === "EXPR_SUBLINK") {

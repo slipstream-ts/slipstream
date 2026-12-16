@@ -526,6 +526,13 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT id, (to_json(first_value(ROW(ch)) OVER (PARTITION BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(lag(ROW(ch), 0) OVER (ORDER BY id))::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery("SELECT id, (first_value(ROW(ch)) OVER (PARTITION BY id) = ROW(ch))::text AS v FROM {t} WHERE ch IS NOT NULL"),
+    // DISTINCT compares char(n)[] values without their elements' padding.
+    query("SELECT DISTINCT 1 AS id, ARRAY[CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END] AS v FROM {t} WHERE id IN (1, 2)"),
+    // ARRAY(SELECT vc ...) is a varchar[]: its elements compare with char(n) as char(n).
+    rowsWhere("ch = ANY(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),
+    rowsWhere("ch <> ALL(ARRAY(SELECT vc FROM {t} WHERE id = 10))"),
+    // ROW(ch) group keys group char(n) values without their padding.
+    valueQuery("SELECT min(id) AS id, count(*)::text AS v FROM {t} GROUP BY ROW(ch)"),
     // unnest(varchar[]) gives varchar values, which compare with char(n) as char(n).
     valueQuery("SELECT t.id, (t.ch = u.c)::text AS v FROM {t} t CROSS JOIN LATERAL unnest(t.vcs) AS u(c)"),
     valueQuery("SELECT t.id, (u.c = t.ch)::text AS v FROM {t} t CROSS JOIN LATERAL unnest(t.vcs) AS u(c)"),

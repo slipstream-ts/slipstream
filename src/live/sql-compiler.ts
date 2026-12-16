@@ -1421,17 +1421,23 @@ function compileSelectFrom(
   // If plain `SELECT DISTINCT`, deduplicate projected output values BEFORE `LIMIT`/`OFFSET`!
   if (isPlainDistinct) {
     // char(n) outputs are distinct without their padding: 'a'::char(2) and 'a'::char(3) are one.
-    const bpcharProjCols = expandedTargets.map((t) =>
-      t.fromStarSlotIndex !== undefined
-        ? isBpcharTypeName(current.layout.slots[t.fromStarSlotIndex]?.typeName)
-        : stringKindOf(t.expr, evalCtxForProjection) === "bpchar"
-    );
+    // char(n)[] outputs alike, element by element.
+    const bpcharProjCols = expandedTargets.map((t) => {
+      if (t.fromStarSlotIndex !== undefined) {
+        const st = current.layout.slots[t.fromStarSlotIndex]?.typeName;
+        return isBpcharTypeName(st) || isBpcharArrayTypeName(st);
+      }
+      return (
+        stringKindOf(t.expr, evalCtxForProjection) === "bpchar" ||
+        arrayStringKind(t.expr, evalCtxForProjection) === "bpchar"
+      );
+    });
     const anyBpcharProj = bpcharProjCols.some(Boolean);
     extendedStream = extendedStream.pipe(
       env.opDistinct(([corrKey, tuple]) => {
         const projectedSlice = tuple.slice(preWidth, preWidth + projCount);
         const keySlice = anyBpcharProj
-          ? projectedSlice.map((v, i) => (bpcharProjCols[i] && typeof v === "string" ? trimBpcharText(v) : v))
+          ? projectedSlice.map((v, i) => (bpcharProjCols[i] ? trimBpcharValue(v) : v))
           : projectedSlice;
         return `${corrKey}|${canonicalTupleKey(keySlice)}`;
       }),
