@@ -566,6 +566,15 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT id, (ch = max(vc) OVER (PARTITION BY id))::text AS v FROM {t}"),
     // A row inside ARRAY[...] keeps the padding of its char(n) fields.
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)])::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT id, (json_agg(ARRAY[ROW(ch)])::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
+    valueQuery(`SELECT id, (jsonb_agg(ARRAY[ROW(ch)])::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
+    valueQuery(`SELECT id, (to_json(array_agg(ARRAY[ROW(ch)]))::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
+    // ARRAY[ch] is a char(n)[]: cast to text it prints its elements with their padding.
+    shape(`ARRAY[ch]::text = '{"a  "}'`),
+    shape(`ARRAY[ch, 'b']::text = '{"a  ",b}'`),
+    shape(`ARRAY['x', ch]::text = '{x,"a  "}'`),
+    shape(`ARRAY[ch]::bpchar[]::text = '{"a  "}'`),
+    shape(`ARRAY[ARRAY[ch]]::text = '{{"a  "}}'`),
     // A recursive CTE keeps the char(n) type of its anchor's columns.
     query("WITH RECURSIVE r(id, c) AS (SELECT id, ch FROM {t} UNION ALL SELECT id + 100, c FROM r WHERE id < 100) SELECT id FROM r WHERE c = 'a'"),
     valueQuery("WITH RECURSIVE r(id, c) AS (SELECT id, ch FROM {t} UNION ALL SELECT id + 100, c FROM r WHERE id < 100) SELECT id, c AS v FROM r", true),

@@ -1052,6 +1052,15 @@ function paddedArray(
     };
     return inner.map(each);
   }
+  if (node.kind === "array" && arrayElementInfo(node, colMap).bpchar) {
+    // ARRAY[ch, ...] is a char(n)[]: its elements keep their padding (nested ones too).
+    return node.elements.map((e) =>
+      isArrayNode(e, colMap)
+        ? (paddedArray(e, row, params, colMap, subqueryValues, precompiled) ??
+          evalExpr(e, row, params, colMap, subqueryValues, precompiled))
+        : paddedText(e, row, params, colMap, subqueryValues, precompiled)
+    );
+  }
   if (node.kind !== "column") return undefined;
   const meta = colMap?.get(node.name);
   if (meta?.typeName !== "bpchar" || !meta.dimensions) return undefined;

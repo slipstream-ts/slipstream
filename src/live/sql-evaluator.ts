@@ -3101,7 +3101,8 @@ export function evaluateAggregateCall(
         firstArg !== undefined &&
         (stringKindOf(firstArg, ctx) === "bpchar" ||
           arrayStringKind(firstArg, ctx) === "bpchar" ||
-          ("RowExpr" in firstArg && firstArg.RowExpr !== undefined));
+          ("RowExpr" in firstArg && firstArg.RowExpr !== undefined) ||
+          arrayHoldsRowExprs(firstArg));
       if (isDistinct) {
         return values.map((v) =>
           padded && v.val !== null && v.val !== undefined ? evalPaddedText(firstArg, v.tuple, ctx) : (v.val ?? null)
