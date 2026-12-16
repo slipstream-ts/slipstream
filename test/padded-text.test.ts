@@ -504,6 +504,28 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT id, (first_value(vc) OVER (PARTITION BY id) = ch)::text AS v FROM {t}"),
     valueQuery("SELECT id, (ch = lag(vc) OVER (ORDER BY id))::text AS v FROM {t}"),
     valueQuery("SELECT id, (ch = first_value(t) OVER (PARTITION BY id))::text AS v FROM {t}"),
+    // A VALUES column takes the first typed cell's type; char(n) cells keep their padding.
+    valueQuery("SELECT id, x AS v FROM {t}, LATERAL (VALUES ('a  '::bpchar)) s(x) WHERE id = 1", true),
+    valueQuery("SELECT 1 AS id, x AS v FROM (VALUES ('a  '::bpchar)) s(x)", true),
+    valueQuery("SELECT id, x AS v FROM {t}, LATERAL (VALUES (t.ch)) s(x)", true),
+    valueQuery("SELECT id, (x = t.vc)::text AS v FROM {t}, LATERAL (VALUES (t.ch)) s(x)"),
+    valueQuery("SELECT id, (x = 'a')::text AS v FROM {t}, LATERAL (VALUES ('a  '::bpchar), ('b'::varchar)) s(x) WHERE id = 1"),
+    valueQuery("SELECT id, (x = 'x')::text AS v FROM {t}, LATERAL (VALUES ('x  '), ('a  '::char(3))) s(x) WHERE id = 1"),
+    valueQuery("SELECT id, x AS v FROM {t}, LATERAL (VALUES ('x  '), ('a  '::char(3))) s(x) WHERE id = 1", true),
+    valueQuery("SELECT id, x AS v FROM {t}, LATERAL (VALUES (NULL), ('a  '::bpchar)) s(x) WHERE id = 1", true),
+    {
+      label: "live query of a char(n)[] VALUES cell",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, x AS v FROM {t}, LATERAL (VALUES (t.chs)) s(x) WHERE id = 1") },
+      truth: "SELECT id::text AS id, array_to_string(chs, ',', '') AS v FROM {t} WHERE id = 1",
+      withValue: true,
+    },
+    rowsWhere("ch IN (VALUES ('a  '::bpchar), ('abc'::bpchar))"),
+    rowsWhere("vc IN (SELECT x FROM (VALUES ('a  '::bpchar)) s(x))"),
+    rowsWhere("t IN (SELECT x FROM (VALUES ('a  '::bpchar)) s(x))"),
+    // varchar first: the char(n) cell is converted to varchar and loses its padding.
+    valueQuery("SELECT id, x AS v FROM {t}, LATERAL (VALUES ('b'::varchar), ('a  '::bpchar)) s(x) WHERE id = 1", true),
+    valueQuery("SELECT id, (x = 'a ')::text AS v FROM {t}, LATERAL (VALUES ('b'::varchar), ('a  '::bpchar)) s(x) WHERE id = 1"),
     // NULLIF(varchar, 'b') is text (varchar = unknown resolves to texteq), so it compares
     // with char(n) as text.
     rowsWhere("ch = nullif(vc, 'b')"),

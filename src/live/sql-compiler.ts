@@ -2214,6 +2214,25 @@ function compileSetOperation(
   return resultRel;
 }
 
+/** The char(n) or varchar (array) type of a VALUES column: its first typed cell's. */
+function valuesColumnStringType(
+  rowsNodes: readonly (readonly Node[])[],
+  col: number,
+  ctx: EvalContext
+): string | undefined {
+  for (const row of rowsNodes) {
+    const cell = row[col];
+    if (!cell) continue;
+    const kind = stringKindOf(cell, ctx);
+    if (kind === "bpchar" || kind === "varchar") return kind;
+    const arrayKind = arrayStringKind(cell, ctx);
+    if (arrayKind === "bpchar" || arrayKind === "varchar") return `${arrayKind}[]`;
+    if (kind === "unknown") continue;
+    return undefined;
+  }
+  return undefined;
+}
+
 function compileValuesStmt(
   stmt: SelectStmt,
   env: CompilerEnv,
@@ -2235,22 +2254,6 @@ function compileValuesStmt(
     outerSlotMap.set(corrKeys[c]!, colCount + c);
   }
 
-  const slots: ColumnSlot[] = colNames.map((name, idx) => ({
-    tableAlias: `__select_${idx}__`,
-    name,
-    index: idx,
-  }));
-  for (let c = 0; c < corrKeys.length; c++) {
-    slots.push({
-      tableAlias: "",
-      name: `__corr_${c}`,
-      index: colCount + c,
-      hiddenFromStar: true,
-      internal: true,
-    });
-  }
-  const layout = new RowLayout(slots, { parent: env.domain.outerLayout });
-
   // Evaluate each VALUES row against the domain stream `[corrKey, corrTuple]`
   const domainEvalLayout = new RowLayout([], { parent: env.domain.outerLayout });
   const domainSlotMap = new Map<string, number>();
@@ -2263,13 +2266,38 @@ function compileValuesStmt(
     outerSlotMap: domainSlotMap,
   };
 
+  // A column takes the type of its first typed cell, as Postgres resolves it. A char(n)
+  // column holds its cells padded (read without the padding, sent with it); in a varchar or
+  // text column a char(n) cell is converted and loses its padding.
+  const colTypes = colNames.map((_, i) => valuesColumnStringType(rowsNodes, i, domainCtx));
+  const paddedCols = colTypes.map((t) => t === "bpchar" || t === "bpchar[]");
+
+  const slots: ColumnSlot[] = colNames.map((name, idx) => ({
+    tableAlias: `__select_${idx}__`,
+    name,
+    index: idx,
+    ...withTypeName(colTypes[idx]),
+  }));
+  for (let c = 0; c < corrKeys.length; c++) {
+    slots.push({
+      tableAlias: "",
+      name: `__corr_${c}`,
+      index: colCount + c,
+      hiddenFromStar: true,
+      internal: true,
+    });
+  }
+  const layout = new RowLayout(slots, { parent: env.domain.outerLayout });
+
   let combined: ScopedStream | null = null;
   for (const rowExprs of rowsNodes) {
     const rowStream: ScopedStream = env.domain.stream.pipe(
       map(([corrKey, corrTuple]) => {
         const out = new Array<unknown>(colCount + corrKeys.length);
         for (let i = 0; i < colCount; i++) {
-          out[i] = evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
+          out[i] = paddedCols[i]
+            ? evalOutputExpr(rowExprs[i], corrTuple, domainCtx)
+            : evalSqlExpr(rowExprs[i], corrTuple, domainCtx);
         }
         for (let c = 0; c < corrKeys.length; c++) {
           out[colCount + c] = corrTuple[c];
@@ -2284,7 +2312,7 @@ function compileValuesStmt(
     stream: combined ?? env.domain.stream,
     layout,
     outerSlotMap,
-    outputColumns: colNames.map((name) => ({ name, typeName: "text" })),
+    outputColumns: colNames.map((name, i) => ({ name, typeName: colTypes[i] ?? "text" })),
   };
 
   if (
