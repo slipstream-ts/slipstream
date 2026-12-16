@@ -759,6 +759,17 @@ const ANSWERED: string[] = [
     `'"s"'::jsonb::text`, "'[1, 2]'::jsonb::varchar(4)", "to_jsonb(c)::text", "'[]'::jsonb::text", "ARRAY[i, j]::text",
     `coalesce('[1,2]'::jsonb, '{}'::jsonb)::text`,
   ].map(value),
+  // A jsonb subscript reads by key and from 0, an array subscript from 1; ROW(a, b) has
+  // the fields f1, f2.
+  ...[
+    `('{"a": 1}'::jsonb)['a']::text`, "(jsonb_build_object('a', i, 'b', jsonb_build_array(j, c)))['b'][0]::text",
+    "(to_jsonb(ARRAY[i, j]))[1]::text", `('{"a": [1, {"b": null}]}'::jsonb)['a'][1]['b']::text`,
+    "('[1, 2, 3]'::jsonb)[-1]::text", "('[10, 20, 30, 40, 50, 60, 70, 80, 90]'::jsonb)[i]::text",
+    "('[1, 2, 3]'::jsonb)['1']::text", `('{"1": "x"}'::jsonb)[1]::text`, "('[1, 2]'::jsonb)[NULL::int]::text",
+    "(ARRAY[i, j, 3])[2]", "(ARRAY[i, j, 3])[2:3]::text", "('{4,5,6}'::int[])[1]",
+    "(ROW(i, a)).f1", "(ROW(i, a, s)).f2 / 2", "(ROW(d, ts)).f2::text", "(ROW(i, NULL::int)).f2",
+  ].map(value),
+  "SELECT id FROM t WHERE (jsonb_build_array(i, j))[0] = to_jsonb(1)",
   // generate_series gives integers, bigints or numerics, as its arguments are.
   "SELECT t.id, x / 2 AS v FROM t, generate_series(5.0, 5.0) AS s(x)",
   "SELECT x / 2 AS v, x + 2147483647 AS w FROM generate_series(1::bigint, 3::bigint) AS s(x)",
@@ -813,6 +824,15 @@ const REFUSED: Array<[string, RegExp]> = [
   [value("d = '2024-01-31 12:00:00+25'"), /invalid input syntax for type date/],
   [value("'2024-01-01 12:00:00+16'::timestamp"), /invalid input syntax for type timestamp/],
   ["SELECT x FROM generate_series(1.5::float8, 3) AS s(x)", /does not exist/],
+  // Subscripts and fields Postgres rejects were answered with NULL.
+  [value("('[1, 2]'::json)[0]"), /cannot subscript type json/],
+  [value("('[1, 2]'::jsonb)[0:1]"), /does not support slices/],
+  [value("('[1, 2]'::jsonb)[1.5]"), /subscript/],
+  [value("(i)[1]"), /cannot subscript/],
+  [value("(s)[1]"), /cannot subscript/],
+  [value("(ROW(i, a)).x"), /could not identify column/],
+  [value(`('{"a": 1}'::jsonb).a`), /not a composite type/],
+  ["SELECT id, (ROW(i, a)).* FROM t", /Unsupported expression/],
   ["SELECT x FROM generate_series(1, 3, 0) AS s(x)", /step size cannot equal zero/],
 ];
 

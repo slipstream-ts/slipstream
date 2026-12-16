@@ -1299,11 +1299,42 @@ export function evalSqlExpr(
   }
 
   if ("A_Indirection" in node && node.A_Indirection) {
-    let cur = evalSqlExpr(node.A_Indirection.arg, tuple, ctx);
+    const argNode = node.A_Indirection.arg;
+    let cur = evalSqlExpr(argNode, tuple, ctx);
+    // A JSON array and an SQL array are both JS arrays, and they are subscripted differently
+    // (jsonb from 0 and by key, arrays from 1), so the expression's type decides.
+    let isJson = argNode ? isJsonTypedExpr(argNode, ctx.layout) : false;
+    if (isJson && argNode && isJsonTextTypedExpr(argNode, ctx.layout)) {
+      throw new LiveSqlValidationError(
+        "cannot subscript type json because it does not support subscripting"
+      );
+    }
     for (const ind of node.A_Indirection.indirection ?? []) {
-      if (cur === null || cur === undefined) return null;
       if ("A_Indices" in ind && ind.A_Indices) {
-        if (!Array.isArray(cur)) return null;
+        if (isJson || (isJsonContainer(cur) && !Array.isArray(cur))) {
+          // jsonb subscripting: `j['a'][0]` reads what `j #> '{a,0}'` reads.
+          if (ind.A_Indices.is_slice) {
+            throw new LiveSqlValidationError("jsonb subscript does not support slices");
+          }
+          isJson = true;
+          const sub = evalSqlExpr(ind.A_Indices.uidx, tuple, ctx);
+          if (cur === null || cur === undefined) continue;
+          if (sub === null || sub === undefined) {
+            cur = null;
+            continue;
+          }
+          if (sub instanceof SqlFloat || sub instanceof PgNumeric || typeof sub === "boolean") {
+            throw new LiveSqlValidationError("a jsonb subscript must be an integer or text");
+          }
+          cur = evalBinaryOperator("#>", cur, [sqlValueToText(sub)]) ?? null;
+          continue;
+        }
+        if (cur === null || cur === undefined) continue;
+        if (!Array.isArray(cur)) {
+          throw new LiveSqlValidationError(
+            "cannot subscript a value that is not an array or a jsonb document"
+          );
+        }
         if (ind.A_Indices.is_slice) {
           const lo = ind.A_Indices.lidx
             ? toPlainNumber(evalSqlExpr(ind.A_Indices.lidx, tuple, ctx))
@@ -1323,15 +1354,37 @@ export function evalSqlExpr(
           }
         }
       } else if ("String" in ind) {
-        const field = extractPgString(ind);
-        if (field !== null && isJsonContainer(cur)) {
+        const field = extractPgString(ind) ?? "";
+        if (isJson) {
+          throw new LiveSqlValidationError(
+            `column notation .${field} applied to type jsonb, which is not a composite type`
+          );
+        }
+        if (cur === null || cur === undefined) continue;
+        if (cur instanceof SqlRowTuple) {
+          // The fields of ROW(a, b) are named f1, f2, ...
+          const m = /^f([1-9]\d*)$/.exec(field);
+          const position = m ? Number(m[1]) : 0;
+          if (position < 1 || position > cur.elements.length) {
+            throw new LiveSqlValidationError(
+              `could not identify column "${field}" in record data type`
+            );
+          }
+          cur = cur.elements[position - 1] ?? null;
+        } else if (isJsonContainer(cur) && !Array.isArray(cur)) {
           cur = (cur as Record<string, unknown>)[field] ?? null;
         } else {
-          cur = null;
+          throw new LiveSqlValidationError(
+            `column notation .${field} applied to a value that is not a row`
+          );
         }
+      } else {
+        throw new LiveSqlValidationError(
+          "Unsupported expression in live SQL: .* on a computed row value"
+        );
       }
     }
-    return cur;
+    return cur ?? null;
   }
 
   if ("FuncCall" in node && node.FuncCall) {
@@ -2111,6 +2164,11 @@ function isJsonTypedExpr(node: Node, layout: RowLayout): boolean {
     else if (op === "||") {
       result = left || (node.A_Expr.rexpr ? isJsonTypedExpr(node.A_Expr.rexpr, layout) : false);
     }
+  } else if ("A_Indirection" in node && node.A_Indirection?.arg) {
+    // `j['a']` on a jsonb value is a jsonb value.
+    result =
+      (node.A_Indirection.indirection ?? []).every((ind) => "A_Indices" in ind) &&
+      isJsonTypedExpr(node.A_Indirection.arg, layout);
   } else if ("FuncCall" in node && node.FuncCall) {
     const name = extractQualifiedNameLast(node.FuncCall.funcname)?.toLowerCase() ?? "";
     result = JSON_RESULT_FUNCTIONS.has(name);
@@ -2126,6 +2184,27 @@ function isJsonTypedExpr(node: Node, layout: RowLayout): boolean {
   }
   jsonTypedCache.set(node, { layout, result });
   return result;
+}
+
+/** True for a column of type json, or a cast to json: the type that keeps its text. */
+function isJsonTextTypedExpr(node: Node, layout: RowLayout): boolean {
+  const declared = declaredStaticTypeNames.get(node);
+  if (declared !== undefined) return declared.toLowerCase() === "json";
+  if ("TypeCast" in node && node.TypeCast?.typeName) {
+    const tn = node.TypeCast.typeName;
+    const names = extractStringList(tn.names).map((n) => n.toLowerCase());
+    return !(tn.arrayBounds && tn.arrayBounds.length > 0) && names[names.length - 1] === "json";
+  }
+  if ("ColumnRef" in node && node.ColumnRef) {
+    const fields = node.ColumnRef.fields ?? [];
+    const colName = extractPgString(fields[fields.length - 1]);
+    const qualifier =
+      fields.length >= 2 ? (extractPgString(fields[fields.length - 2]) ?? undefined) : undefined;
+    if (colName === null) return false;
+    const res = layout.resolve(qualifier, colName);
+    return (res.kind === "local" || res.kind === "outer") && res.typeName?.toLowerCase() === "json";
+  }
+  return false;
 }
 
 /**
