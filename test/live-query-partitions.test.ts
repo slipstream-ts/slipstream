@@ -25,6 +25,7 @@ import {
   type RowData,
   type RunningElectricServer,
 } from "../src/index.ts";
+import { PublicationManager } from "../src/pg/publication-manager.ts";
 import { LIVE_PG_URL, probeLivePostgres } from "./live-pg.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -272,5 +273,86 @@ describe("live queries on partitioned and inherited tables (#118)", { skip: !pgA
     await admin.query(`INSERT INTO ${t("cased")} VALUES ('UPPER-2', 'third')`);
     await admin.query(`DELETE FROM ${t("cased")} WHERE id = 'lower'`);
     for (let i = 0; i < queries.length; i++) await settles(followed[i]!, queries[i]!, `after updates (${queries[i]})`);
+  });
+});
+
+describe("live queries on a partitioned table when the operator manages the publication", { skip: !pgAvailable }, () => {
+  const tag = `${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`;
+  const schema = `ets_lqm_${tag}`;
+  const slotName = `ets_lqm_slot_${tag}`;
+  const pubName = `ets_lqm_pub_${tag}`;
+  const t = (name: string) => `"${schema}".${name}`;
+  let admin: PostgresWireClient;
+  let electric: RunningElectricServer;
+  let manual: PublicationManager;
+
+  before(async () => {
+    admin = PostgresWireClient.fromUrl(LIVE_PG_URL, false);
+    await admin.connect();
+    // The operator publishes the parent only, so its partitions are published through it
+    // and are not listed in the publication themselves.
+    await admin.query(`
+      CREATE SCHEMA "${schema}";
+      CREATE TABLE ${t("events")} (id int, region text, val text, PRIMARY KEY (id, region)) PARTITION BY LIST (region);
+      CREATE TABLE ${t("events_eu")} PARTITION OF ${t("events")} FOR VALUES IN ('eu');
+      CREATE TABLE ${t("events_us")} PARTITION OF ${t("events")} FOR VALUES IN ('us');
+      ALTER TABLE ${t("events")} REPLICA IDENTITY FULL;
+      ALTER TABLE ${t("events_eu")} REPLICA IDENTITY FULL;
+      ALTER TABLE ${t("events_us")} REPLICA IDENTITY FULL;
+      INSERT INTO ${t("events")} VALUES (1, 'eu', 'a'), (2, 'us', 'b');
+      CREATE PUBLICATION "${pubName}" FOR TABLE ${t("events")};
+    `);
+    manual = new PublicationManager({
+      databaseUrl: LIVE_PG_URL,
+      publicationName: pubName,
+      manualTablePublishing: true,
+    });
+    electric = await startElectricServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      databaseUrl: LIVE_PG_URL,
+      slotName,
+      publicationName: pubName,
+      publicationManager: manual,
+      livePollTimeoutMs: 500,
+      sseHeartbeatIntervalMs: 300,
+    });
+  });
+
+  after(async () => {
+    await electric?.stop();
+    await manual?.close().catch(() => {});
+    if (admin) {
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+      await admin.query(`SELECT pg_drop_replication_slot('${slotName}')`).catch(() => {});
+      await admin.query(`DROP PUBLICATION IF EXISTS "${pubName}"`).catch(() => {});
+      await admin.close().catch(() => {});
+    }
+  });
+
+  it("serves the parent and follows its partitions", async () => {
+    const sql = `SELECT id, region, val FROM ${t("events")}`;
+    const stream = new LiveQueryStream({ url: `${electric.url}/v1/query`, sql, liveSse: true });
+    try {
+      // Before the fix the partitions were refused as missing from the publication, and the
+      // client kept retrying.
+      await Promise.race([
+        stream.waitForUpToDate(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("the live query was not served")), 10000)
+        ),
+      ]);
+      await admin.query(`INSERT INTO ${t("events_us")} VALUES (3, 'us', 'c')`);
+      await admin.query(`DELETE FROM ${t("events")} WHERE id = 1`);
+      const res = await admin.query(sql);
+      const want = sorted((res[0]?.rows ?? []) as RowData[]);
+      const deadline = Date.now() + 10000;
+      while (sorted(stream.rows) !== want && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(sorted(stream.rows), want);
+    } finally {
+      stream.close();
+    }
   });
 });

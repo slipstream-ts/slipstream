@@ -2410,8 +2410,31 @@ export class LiveQueryManager {
             );
           }
         }
+        // The entry's rows are stale now and the WAL will not tell it which ones to
+        // remove: a later live query must load the table again, not reuse this copy.
+        this.retireSharedJoinEntry(entry);
       }
     }
+  }
+
+  /** Forgets a shared join copy of a table for good, whoever still refers to it. */
+  private retireSharedJoinEntry(entry: SharedRightJoinEntry): void {
+    if (this.activeSharedJoins.get(entry.sharedHandle) === entry) {
+      this.activeSharedJoins.delete(entry.sharedHandle);
+    }
+    const byTable = this.sharedJoinsByTable.get(entry.tableKey);
+    if (byTable) {
+      byTable.delete(entry);
+      if (byTable.size === 0) this.sharedJoinsByTable.delete(entry.tableKey);
+    }
+    for (const handle of entry.refHandles) {
+      const set = this.instanceSharedHandles.get(handle);
+      if (!set) continue;
+      set.delete(entry.sharedHandle);
+      if (set.size === 0) this.instanceSharedHandles.delete(handle);
+    }
+    entry.refHandles.clear();
+    this.ivmStore.clearSharedIndex(entry.sharedHandle);
   }
 
   /**
@@ -2419,8 +2442,14 @@ export class LiveQueryManager {
    * partition below it. Registering the partitions gives them `REPLICA IDENTITY FULL`, also
    * one attached after the parent was first published: a row deleted or updated in a
    * partition must arrive whole for the parent's live queries to take the old row out (#118).
+   *
+   * Not when the operator manages the publication: there a partition is published through
+   * its parent and is not listed in the publication itself, so registering it would refuse
+   * the live query as "missing from the publication". Its replica identity is then the
+   * operator's to set, like every other table's.
    */
   private publicationRelsFor(rels: Iterable<RelationInfo>): PublishedRelation[] {
+    const withPartitions = !this.publicationManager?.publishesTablesManually;
     const out: PublishedRelation[] = [];
     const seen = new Set<string>();
     const add = (r: PublishedRelation) => {
@@ -2431,7 +2460,7 @@ export class LiveQueryManager {
     };
     for (const rel of rels) {
       add({ oid: rel.oid, schema: rel.schema, table: rel.table });
-      if (rel.relkind !== "p") continue;
+      if (!withPartitions || rel.relkind !== "p") continue;
       for (const child of rel.children ?? []) {
         if (child.oid === undefined) continue;
         add({ oid: child.oid, schema: child.schema, table: child.table });

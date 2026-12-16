@@ -170,6 +170,11 @@ export class PublicationManager {
   private readonly pgStreamFactory?: () => PgTransportStream | Promise<PgTransportStream>;
   private readonly manualTablePublishing: boolean;
   private readonly updateDebounceTimeoutMs: number;
+
+  /** True when the operator manages the publication's tables (ELECTRIC_MANUAL_TABLE_PUBLISHING). */
+  public get publishesTablesManually(): boolean {
+    return this.manualTablePublishing;
+  }
   private readonly options: PublicationManagerOptions;
 
   // Map<shapeHandle, Map<relKey, PublishedRelation>>
