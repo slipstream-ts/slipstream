@@ -14,6 +14,7 @@ import {
   applyCorsToPlan,
   initialChangesOnlyPlan,
   isTransientDatabaseError,
+  requestFaultSqlState,
   jsonPlan,
   MAX_REQUEST_BODY_BYTES,
   mergeHeaderToken,
@@ -1536,6 +1537,14 @@ function mapQueryErrorToResponse(
     );
   }
   const message = err instanceof Error ? err.message : String(err);
+  // A value Postgres cannot read (an empty uuid, a date that does not exist, a cast of a
+  // row that holds something else), an invalid pattern, a statement past a limit: the
+  // request's or the data's fault (#313). 400 is final for clients; a 500 made the packaged
+  // client retry for good, each time at the cost of a round of Postgres queries.
+  const sqlState = requestFaultSqlState(err);
+  if (sqlState) {
+    return jsonResponse({ message, code: sqlState }, 400, sendCacheHeaders);
+  }
   if (/does not exist/i.test(message)) {
     return jsonResponse({ message }, 400, sendCacheHeaders);
   }
