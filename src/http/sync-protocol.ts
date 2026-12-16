@@ -133,6 +133,11 @@ export interface SyncStreamSource {
     signal?: AbortSignal
   ): Promise<WaitResult>;
   isOffsetBelowPurgedWatermark?(offset: string): boolean;
+  /**
+   * Starts the source over when `offset` is behind a purge, so that the 409 can name a new
+   * handle (#157). Afterwards `isInvalidated` is true.
+   */
+  startOverBehindPurge?(offset: string): void;
   recreateOnInvalidation?(): Promise<string | null>;
   beginActiveStream?(): void;
   endActiveStream?(): void;
@@ -593,6 +598,44 @@ export function serveOffsetNowPlan(opts: {
   };
 }
 
+/** The 409 for a source that was invalidated: it names the handle of its replacement. */
+async function refetchAfterInvalidation(
+  source: SyncStreamSource,
+  sendCacheHeaders: boolean
+): Promise<SyncResponsePlan> {
+  let replacement = source.nextHandleAfterInvalidation;
+  try {
+    const fresh = await source.recreateOnInvalidation?.();
+    if (fresh) replacement = fresh;
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err as { statusCode?: number }).statusCode === 503
+    ) {
+      return retryableUnavailablePlan(err.message, sendCacheHeaders);
+    }
+  }
+  return mustRefetchPlan(replacement, sendCacheHeaders);
+}
+
+/**
+ * The 409 for a client whose offset a purge has passed. It must not name the handle the
+ * client holds: `@electric-sql/client` takes that for a stale cached answer and gives up
+ * after a few tries (#157). So the source is started over first, and the 409 names the
+ * handle of what replaces it. A source that cannot start over keeps its handle.
+ */
+async function refetchBehindPurge(
+  source: SyncStreamSource,
+  offset: string,
+  sendCacheHeaders: boolean
+): Promise<SyncResponsePlan> {
+  source.startOverBehindPurge?.(offset);
+  if (source.isInvalidated) {
+    return await refetchAfterInvalidation(source, sendCacheHeaders);
+  }
+  return mustRefetchPlan(source.handle, sendCacheHeaders);
+}
+
 export async function serveLiveLongPollPlan(opts: {
   source: SyncStreamSource;
   method: string;
@@ -622,21 +665,10 @@ export async function serveLiveLongPollPlan(opts: {
     includeEtag = true,
   } = opts;
 
-  const refetchAfterInvalidationPlan = async (): Promise<SyncResponsePlan> => {
-    let replacement = source.nextHandleAfterInvalidation;
-    try {
-      const fresh = await source.recreateOnInvalidation?.();
-      if (fresh) replacement = fresh;
-    } catch (err) {
-      if (
-        err instanceof Error &&
-        (err as { statusCode?: number }).statusCode === 503
-      ) {
-        return retryableUnavailablePlan(err.message, sendCacheHeaders);
-      }
-    }
-    return mustRefetchPlan(replacement, sendCacheHeaders);
-  };
+  const refetchAfterInvalidationPlan = () =>
+    refetchAfterInvalidation(source, sendCacheHeaders);
+  const refetchBehindPurgePlan = () =>
+    refetchBehindPurge(source, afterOffset, sendCacheHeaders);
 
   const held = source.holdForBacklog?.();
   if (held) {
@@ -645,7 +677,7 @@ export async function serveLiveLongPollPlan(opts: {
       return await refetchAfterInvalidationPlan();
     }
     if (source.isOffsetBelowPurgedWatermark?.(afterOffset)) {
-      return mustRefetchPlan(source.handle, sendCacheHeaders);
+      return await refetchBehindPurgePlan();
     }
   }
 
@@ -684,7 +716,7 @@ export async function serveLiveLongPollPlan(opts: {
     }
 
     if (source.isOffsetBelowPurgedWatermark?.(afterOffset)) {
-      return mustRefetchPlan(source.handle, sendCacheHeaders);
+      return await refetchBehindPurgePlan();
     }
 
     immediate = source.readChunkRaw(afterOffset, limit);
@@ -799,6 +831,10 @@ export function serveLiveSsePlan(opts: {
     // acknowledging a frame. Never fetch another chunk while a write stalls.
     const flushPending = async (final: boolean): Promise<boolean> => {
       while (!connection.aborted) {
+        if (source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
+          // The request this stream's client sends next must not find its old handle (#157).
+          source.startOverBehindPurge?.(cursorOffset);
+        }
         if (source.isInvalidated || source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
           await mustRefetch();
           return false;
@@ -842,6 +878,9 @@ export function serveLiveSsePlan(opts: {
           const held = source.holdForBacklog?.();
           if (held) await held;
           if (connection.aborted) return;
+        }
+        if (source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
+          source.startOverBehindPurge?.(cursorOffset);
         }
         if (result === "invalidated" || source.isInvalidated ||
             source.isOffsetBelowPurgedWatermark?.(cursorOffset)) {
@@ -993,6 +1032,10 @@ export async function serveSyncStreamPlan(opts: {
       cacheStaleAge: opts.cacheStaleAge,
       includeEtag: true,
     });
+  }
+  if (opts.source.isOffsetBelowPurgedWatermark?.(opts.offset)) {
+    // Whatever the mode, a client behind a purge starts over under another handle (#157).
+    return await refetchBehindPurge(opts.source, opts.offset, opts.sendCacheHeaders);
   }
   if (opts.live && opts.liveSse) {
     return serveLiveSsePlan({

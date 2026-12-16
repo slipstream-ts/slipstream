@@ -1629,6 +1629,23 @@ export class LiveQueryManager {
   }
 
   /**
+   * A client asked for changes after an offset that a purge (`compact` with
+   * `purgeTombstones`) has passed. Answering `409` with the handle the client holds does not
+   * work: `@electric-sql/client` takes a 409 that names its own handle for a stale cached
+   * answer and gives up after a few tries, and a CDN can keep serving the old pages (#157).
+   * So the query is started over, and the 409 names the new handle. Followers that are past
+   * the purge are sent the same 409: they pay one refetch for the client that fell behind.
+   *
+   * Returns `true` when the query was started over.
+   */
+  public startOverIfBehindPurge(inst: LiveQueryInstance, offset: string): boolean {
+    if (inst.isInvalidated() || !inst.isOffsetBelowPurgedWatermark(offset)) return false;
+    if (this.byHandle.get(inst.handle) !== inst) return false;
+    this.hardEvictInstance(inst);
+    return true;
+  }
+
+  /**
    * Resolves or creates a shared `LiveQueryInstance` for `(sql, params)`.
    * Transparently wakes hibernated instances without changing `handle` or emitting `409`!
    */
@@ -2322,6 +2339,19 @@ export class LiveQueryManager {
         }
       }
       throw err;
+    }
+
+    // The store kept this commit. A query whose history still outgrows its rows after an
+    // automatic compaction is started over: its followers get `409 must-refetch` with a new
+    // handle and read the rows again, instead of every later client reading each row that
+    // ever left (#155). Done after the commit, so a rolled-back commit starts nothing over.
+    for (const inst of affected) {
+      if (inst.isInvalidated() || !inst.hasOutgrownHistory()) continue;
+      try {
+        this.hardEvictInstance(inst);
+      } catch {
+        // Unregistered and invalidated already; the stored rows are cleaned up best-effort.
+      }
     }
 
     for (const buf of matchingWalBuffers) {
