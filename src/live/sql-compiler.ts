@@ -73,6 +73,7 @@ import {
   shallowEqualRows,
   equalityKey,
   isFloatExpr,
+  staticArrayTypeName,
   staticNumberTypeName,
   staticAggregateTypeName,
   staticJsonTypeName,
@@ -1741,7 +1742,11 @@ function inferProjectedSlotType(
   target: { name: string; expr: Node; fromStarSlotIndex?: number },
   layout: RowLayout
 ): string | undefined {
-  return inferProjectedColumnType(target, layout) ?? staticJsonTypeName(target.expr, layout);
+  return (
+    inferProjectedColumnType(target, layout) ??
+    staticJsonTypeName(target.expr, layout) ??
+    staticArrayTypeName(target.expr, layout)
+  );
 }
 
 function inferProjectedColumnType(

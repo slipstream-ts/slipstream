@@ -1749,6 +1749,10 @@ function castToInt(val: unknown, type: "int2" | "int4" | "int8"): number | bigin
     if (val.isNaN) fail(`cannot convert NaN to ${name}`);
     if (!val.isFinite) fail(`cannot convert infinity to ${name}`);
     big = val.toBigInt()!;
+  } else if (typeof val === "number" && Number.isFinite(val)) {
+    // A plain number with a fraction is a number of a JSON document or a parameter: a
+    // decimal, rounded as a numeric is (2.5 is 3), not as a float8 (2.5 is 2).
+    big = documentDecimal(val).toBigInt()!;
   } else if (val instanceof SqlFloat || typeof val === "number") {
     const d = typeof val === "number" ? val : val.v;
     if (!Number.isFinite(d)) fail(`${name} out of range`);
@@ -1776,6 +1780,47 @@ function castToInt(val: unknown, type: "int2" | "int4" | "int8"): number | bigin
   const [min, max] = type === "int2" ? [INT2_MIN, INT2_MAX] : [INT4_MIN, INT4_MAX];
   if (big < BigInt(min) || big > BigInt(max)) fail(`${name} out of range`);
   return Number(big);
+}
+
+const JSONB_CAST_TARGETS: Readonly<Record<string, string>> = {
+  int2: "smallint", smallint: "smallint", int4: "integer", int: "integer", integer: "integer",
+  int8: "bigint", bigint: "bigint", numeric: "numeric", decimal: "numeric",
+  float4: "real", real: "real", float8: "double precision", double: "double precision",
+  "double precision": "double precision", bool: "boolean", boolean: "boolean",
+};
+
+/**
+ * Casts a json/jsonb document to a type that is not text, as Postgres does: a JSON number
+ * converts to the number types (through numeric, so 2.5 is 3 as an integer) and a JSON
+ * boolean to boolean. A string, array or object does not convert, whatever it holds, and no
+ * other type takes a document. A JSON null gives NULL, as Postgres 17 does (16 raises an error).
+ */
+export function castJsonbValue(
+  val: unknown,
+  baseType: string,
+  typmods: readonly number[],
+  toArray: boolean,
+  fromJson: boolean
+): unknown {
+  const source = fromJson ? "json" : "jsonb";
+  const target = toArray ? undefined : JSONB_CAST_TARGETS[baseType];
+  // Only jsonb has these casts; a json value converts to nothing but text and jsonb.
+  if (target === undefined || fromJson) {
+    return fail(`cannot cast type ${source} to ${target ?? baseType}${toArray ? "[]" : ""}`);
+  }
+  if (val === JSON_NULL) return null;
+  const kind =
+    typeof val === "string" ? "string"
+    : typeof val === "boolean" ? "boolean"
+    : isSqlNumber(val) ? "numeric"
+    : Array.isArray(val) ? "array"
+    : "object";
+  if (kind !== (target === "boolean" ? "boolean" : "numeric")) {
+    return fail(`cannot cast jsonb ${kind} to type ${target}`);
+  }
+  if (target === "boolean") return val;
+  const n = val as SqlNumber;
+  return castSqlScalar(isDocumentDecimal(n) ? documentDecimal(n) : toPgNumeric(n), baseType, typmods);
 }
 
 function castToNumeric(val: unknown, typmods: readonly number[]): PgNumeric {

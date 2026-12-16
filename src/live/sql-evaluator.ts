@@ -31,6 +31,7 @@ import {
   LiveSqlValidationError,
 } from "./pg-ast.ts";
 import {
+  castJsonbValue,
   castSqlScalar,
   castTemporal,
   coerceTextLike,
@@ -1153,6 +1154,25 @@ export function evalSqlExpr(
       // json to jsonb (or back) is the same document, whatever it holds: an array is not
       // an SQL array here, and a string is not JSON text to parse again.
       return inner;
+    }
+    if (
+      inner !== null &&
+      inner !== undefined &&
+      node.TypeCast.arg &&
+      node.TypeCast.typeName &&
+      isJsonTypedExpr(node.TypeCast.arg, ctx.layout)
+    ) {
+      // jsonb to a number or boolean: only a JSON number or boolean converts, and a number
+      // goes through numeric (2.5 is 3 as an integer, not the 2 a float8 gives).
+      const tn = node.TypeCast.typeName;
+      const names = extractStringList(tn.names).map((n) => n.toLowerCase());
+      return castJsonbValue(
+        inner,
+        names[names.length - 1] ?? "",
+        typeModifiers(tn),
+        Boolean(tn.arrayBounds && tn.arrayBounds.length > 0),
+        isJsonTextTypedExpr(node.TypeCast.arg, ctx.layout)
+      );
     }
     return castSqlValue(inner, node.TypeCast.typeName);
   }
@@ -2366,7 +2386,72 @@ function staticArrayElementType(node: Node, layout: RowLayout): StaticType | und
     }
     return common;
   }
+  if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
+    // NULLIF returns its first argument.
+    return node.A_Expr.lexpr ? staticArrayElementType(node.A_Expr.lexpr, layout) : undefined;
+  }
+  const branches = conditionalBranchNodes(node);
+  // `coalesce(ARRAY[1], ARRAY[0.5])` is a numeric array whichever branch is taken.
+  return branches !== undefined ? commonArrayElementType(branches, layout) : undefined;
+}
+
+/**
+ * The element type several array expressions have in common, as Postgres resolves it where
+ * they meet (the branches of a COALESCE or CASE, the rows of a VALUES column): the wider of
+ * the number or date/time element types. Undefined when one of them is not an array the
+ * engine can type, or when the element types are of different families.
+ */
+function commonArrayElementType(nodes: Array<Node | undefined>, layout: RowLayout): StaticType | undefined {
+  let common: StaticType = "unknown";
+  let sawArray = false;
+  for (const node of nodes) {
+    if (!node) continue;
+    const type = staticArrayElementType(node, layout);
+    if (type === undefined) {
+      // An untyped NULL or literal takes the type of the others.
+      if (staticTypeOf(node, layout) === "unknown") continue;
+      return undefined;
+    }
+    sawArray = true;
+    if (type === "unknown" || type === common) continue;
+    if (common === "unknown") common = type;
+    else if (isNumberStaticType(type) && isNumberStaticType(common)) {
+      if (NUMBER_TYPE_RANK[type]! > NUMBER_TYPE_RANK[common]!) common = type;
+    } else if (isTemporalStaticType(type) && isTemporalStaticType(common)) {
+      if (TEMPORAL_TYPE_RANK[type]! > TEMPORAL_TYPE_RANK[common]!) common = type;
+    } else return undefined;
+  }
+  return sawArray ? common : undefined;
+}
+
+/**
+ * `numeric[]` and the like for a computed array of numbers, dates or timestamps, so that a
+ * derived table, a CTE or a UNION branch hands the column on with its element type.
+ */
+export function staticArrayTypeName(node: Node, layout: RowLayout): string | undefined {
+  if (isJsonTypedExpr(node, layout)) return undefined;
+  const element = staticArrayElementType(node, layout);
+  return isNumberStaticType(element) || isTemporalStaticType(element) ? `${element}[]` : undefined;
+}
+
+/** The result expressions of a COALESCE, CASE, GREATEST or LEAST; undefined for another node. */
+function conditionalBranchNodes(node: Node): Array<Node | undefined> | undefined {
+  if ("CoalesceExpr" in node && node.CoalesceExpr) return node.CoalesceExpr.args ?? [];
+  if ("MinMaxExpr" in node && node.MinMaxExpr) return node.MinMaxExpr.args ?? [];
+  if ("CaseExpr" in node && node.CaseExpr) {
+    const branches: Array<Node | undefined> = [];
+    for (const when of node.CaseExpr.args ?? []) {
+      if ("CaseWhen" in when && when.CaseWhen) branches.push(when.CaseWhen.result);
+    }
+    branches.push(node.CaseExpr.defresult);
+    return branches;
+  }
   return undefined;
+}
+
+/** Converts the elements of an array, through nested rows, to a wider number or date type. */
+function widenArrayElements(arr: readonly unknown[], type: StaticType | undefined): unknown[] {
+  return arr.map((el) => (Array.isArray(el) ? widenArrayElements(el, type) : widenToStaticType(el, type)));
 }
 
 /** The element expressions of an array literal, through the rows of a nested one. */
@@ -2507,7 +2592,19 @@ function toBranchType(val: unknown, node: Node, layout: RowLayout, picked?: Node
   if (typeof val === "string" && picked && isUntypedOperand(picked, layout)) {
     // Among uuid, time or bytea branches an untyped literal is a value of that type.
     const typeName = inputFormTypeOf(node, layout);
-    if (typeName !== undefined) return readConstantInput(val, typeName);
+    if (typeName !== undefined) {
+      const read = readConstantInput(val, typeName);
+      if (!Array.isArray(read)) return read;
+      val = read;
+    }
+  }
+  if (Array.isArray(val)) {
+    // An array picked among arrays of other element types: `coalesce(ARRAY[1], ARRAY[0.5])`
+    // is a numeric array also where the integer array is taken. A jsonb array is a JS array
+    // too; its numbers are not SQL numbers of one type.
+    if (isJsonTypedExpr(node, layout)) return val;
+    const element = staticArrayElementType(node, layout);
+    return isNumberStaticType(element) || isTemporalStaticType(element) ? widenArrayElements(val, element) : val;
   }
   return widenToStaticType(val, branchTypeOf(node, layout));
 }
@@ -2526,15 +2623,7 @@ function branchTypeOf(node: Node, layout: RowLayout): StaticType | undefined {
   if (whole !== undefined) return whole;
   const cached = typedBranchesCache.get(node);
   if (cached && cached.layout === layout) return cached.result;
-  let branches: Array<Node | undefined> = [];
-  if ("CoalesceExpr" in node && node.CoalesceExpr) branches = node.CoalesceExpr.args ?? [];
-  else if ("MinMaxExpr" in node && node.MinMaxExpr) branches = node.MinMaxExpr.args ?? [];
-  else if ("CaseExpr" in node && node.CaseExpr) {
-    for (const when of node.CaseExpr.args ?? []) {
-      if ("CaseWhen" in when && when.CaseWhen) branches.push(when.CaseWhen.result);
-    }
-    branches.push(node.CaseExpr.defresult);
-  }
+  const branches = conditionalBranchNodes(node) ?? [];
   const partial = staticCommonType(branches, layout, true);
   // With no typed branch at all there is nothing to convert to: an untyped literal stays text.
   const result = isNumberStaticType(partial) || isTemporalStaticType(partial) ? partial : undefined;
@@ -2586,6 +2675,19 @@ export function setOperationColumnType(
   right: string | undefined,
   rightUntyped: boolean
 ): string | undefined {
+  // Two array columns: the array of the common element type (`int4[]` with `numeric[]`).
+  const leftArray = !leftUntyped && left !== undefined && left.endsWith("[]");
+  const rightArray = !rightUntyped && right !== undefined && right.endsWith("[]");
+  if (leftArray || rightArray) {
+    if ((!leftArray && !leftUntyped) || (!rightArray && !rightUntyped)) return undefined;
+    const element = setOperationColumnType(
+      leftArray ? left!.slice(0, -2) : undefined,
+      leftUntyped,
+      rightArray ? right!.slice(0, -2) : undefined,
+      rightUntyped
+    );
+    return element === undefined ? undefined : `${element}[]`;
+  }
   const l: StaticType | undefined = leftUntyped ? "unknown" : staticTypeOfName(left);
   const r: StaticType | undefined = rightUntyped ? "unknown" : staticTypeOfName(right);
   if (l === undefined || r === undefined) return undefined;
@@ -2607,16 +2709,32 @@ export function setOperationColumnType(
  */
 export function staticCommonTypeName(nodes: Array<Node | undefined>, layout: RowLayout): string | undefined {
   const type = staticCommonType(nodes, layout);
-  return isNumberStaticType(type) || isTemporalStaticType(type) ? type : undefined;
+  if (isNumberStaticType(type) || isTemporalStaticType(type)) return type;
+  // A column of arrays: `VALUES (ARRAY[1]), (ARRAY[0.5])` is a numeric[] column.
+  if (nodes.some((node) => node && isJsonTypedExpr(node, layout))) return undefined;
+  const element = commonArrayElementType(nodes, layout);
+  return isNumberStaticType(element) || isTemporalStaticType(element) ? `${element}[]` : undefined;
 }
 
 /** True when a column of type `typeName` holds other values than one of type `common`. */
 export function differsFromColumnType(typeName: string | undefined, common: string): boolean {
+  if (common.endsWith("[]")) {
+    return typeName === undefined || !typeName.endsWith("[]") ||
+      staticTypeOfName(typeName.slice(0, -2)) !== staticTypeOfName(common.slice(0, -2));
+  }
   return staticTypeOfName(typeName) !== staticTypeOfName(common);
 }
 
 /** Converts a value to a wider number or date/time type by its name (see `widenToStaticType`). */
 export function widenToTypeName(val: unknown, typeName: string): unknown {
+  if (typeName.endsWith("[]")) {
+    if (typeof val === "string") {
+      // An untyped literal beside an array column is an array written as text.
+      const inputType = constantInputTypeName(typeName);
+      return inputType === undefined ? val : readConstantInput(val, inputType);
+    }
+    return Array.isArray(val) ? widenArrayElements(val, staticTypeOfName(typeName.slice(0, -2))) : val;
+  }
   return widenToStaticType(val, staticTypeOfName(typeName));
 }
 

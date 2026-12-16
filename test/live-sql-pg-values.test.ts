@@ -153,6 +153,39 @@ describe("live SQL typed values (answers from Postgres 16)", () => {
     for (const [input, output] of inputs) assert.equal(show(() => IV(input)), `${output}:interval`, input);
   });
 
+  it("casts a jsonb value to a number or a boolean by its JSON kind", () => {
+    // Answers measured on Postgres 16 and 17; "ERR: ..." is the error Postgres raises.
+    const cast = (text: string, type: string, typmods: number[] = []): string => {
+      try {
+        const out = V.castJsonbValue(V.castSqlScalar(text, "jsonb"), type, typmods, false, false);
+        return out === null ? "NULL" : V.sqlValueToText(out, true);
+      } catch (err) {
+        return `ERR: ${(err as Error).message}`;
+      }
+    };
+    const cases: Array<[text: string, type: string, want: string]> = [
+      ["2.5", "int4", "3"], ["3.5", "int4", "4"], ["-2.5", "int2", "-3"], ["0.5", "int8", "1"], ["-0.5", "int4", "-1"],
+      ["1.5", "int4", "2"], ["1e2", "int4", "100"], ["2.4999999999999999", "int4", "2"],
+      ["9007199254740993", "int8", "9007199254740993"], ["2.5", "numeric", "2.5"], ["2.5", "float8", "2.5"],
+      ["0.1", "float4", "0.1"], ["true", "bool", "true"], ["false", "boolean", "false"],
+      ["12345678901234567890.5", "int8", "ERR: bigint out of range"],
+      ['"2"', "int4", "ERR: cannot cast jsonb string to type integer"],
+      ["true", "int4", "ERR: cannot cast jsonb boolean to type integer"],
+      ["1", "bool", "ERR: cannot cast jsonb numeric to type boolean"],
+      ['"t"', "bool", "ERR: cannot cast jsonb string to type boolean"],
+      ["[1]", "int8", "ERR: cannot cast jsonb array to type bigint"],
+      ['{"a": 1}', "float8", "ERR: cannot cast jsonb object to type double precision"],
+      ['"2.5"', "numeric", "ERR: cannot cast jsonb string to type numeric"],
+      ["1", "date", "ERR: cannot cast type jsonb to date"],
+    ];
+    for (const [text, type, want] of cases) assert.equal(cast(text, type), want, `${text}::jsonb::${type}`);
+    assert.equal(cast("2.5", "numeric", [3, 0]), "3");
+    // A JSON null is NULL, as Postgres 17 gives it (16 raises an error).
+    assert.equal(cast("null", "int4"), "NULL");
+    assert.throws(() => V.castJsonbValue(1, "int4", [], true, false), /cannot cast type jsonb to int4\[\]/);
+    assert.throws(() => V.castJsonbValue(1, "int4", [], false, true), /cannot cast type json to integer/);
+  });
+
   it("reads time, bytea and array constants the way Postgres does, or refuses them", () => {
     // Answers measured on Postgres 16 (TimeZone UTC). "ERR" is an input Postgres rejects.
     const read = (text: string, type: string): string => {
@@ -902,6 +935,29 @@ const ANSWERED: string[] = [
   "SELECT x.id, l.iv::text AS iv FROM t x, LATERAL (SELECT DISTINCT y.iv FROM t y WHERE y.id = x.id) l",
   "SELECT x.id, EXISTS (SELECT 1 FROM t y WHERE y.a::text = x.a::text AND y.iv::text = x.iv::text) AS e FROM t x",
   "SELECT x.id, (SELECT count(*) FROM t y WHERE y.a::text = x.a::text) AS n FROM t x",
+  // A jsonb number cast to a number type goes through numeric: 2.5 is 3 as an integer, where
+  // a float8 2.5 is 2.
+  ...[
+    "('[0.5, 2.5, -2.5]'::jsonb -> (j - 1))::int", "('[0.5, 2.5, -2.5]'::jsonb -> (j - 1))::smallint",
+    "('[0.5, 2.5, -2.5]'::jsonb -> (j - 1))::bigint", "('[0.5, 2.5, -2.5]'::jsonb -> (j - 1))::numeric(3,0)",
+    "('[0.5, 2.5, 1e2]'::jsonb -> (j - 1))::float8", "to_jsonb(r)::bigint", "to_jsonb(a)::int", "to_jsonb(flag)::bool",
+    "(jsonb_build_object('k', coalesce(i, 0) + 0.5) -> 'k')::int", "to_jsonb(big)::bigint", "'12345678901234567890.5'::jsonb::numeric",
+    "coalesce(to_jsonb(n), '2.5')::int",
+  ].map(value),
+  // Arrays of different element types that meet in a COALESCE, a CASE, a UNION or a VALUES
+  // list have one element type, on every row.
+  ...[
+    "(coalesce(ARRAY[2147483647], ARRAY[0.5]))[1] + 1", "(CASE WHEN flag THEN ARRAY[i] ELSE ARRAY[0.5] END)[1] / 2",
+    "(coalesce(ARRAY[big], ARRAY[f]))[1]", "(coalesce(NULL, ARRAY[i], ARRAY[0.5]))[1] / 2", "(greatest(ARRAY[i], ARRAY[0.5]))[1] / 2",
+    "(coalesce(ARRAY[[i, 1]], ARRAY[[0.5, 1]]))[1][1] / 2", "(coalesce(ARRAY[d], ARRAY[ts]))[1]::text",
+    "(ARRAY[1] || coalesce(ARRAY[i], ARRAY[0.5]))[2] / 2", "coalesce(ARRAY[i], ARRAY[a])::text",
+  ].map(value),
+  "SELECT (x.arr)[1] / 2 AS v FROM (SELECT ARRAY[i] AS arr FROM t UNION ALL SELECT ARRAY[0.5]) x",
+  "SELECT (x.arr)[1] + 1 AS v FROM (SELECT ARRAY[2147483647] AS arr UNION ALL SELECT ARRAY[0.5]) x",
+  "SELECT (x.arr)[1] / 2 AS v FROM (SELECT ARRAY[i] AS arr FROM t WHERE i IS NOT NULL INTERSECT SELECT ARRAY[1.0]) x",
+  "SELECT (x.arr)[1] / 2 AS v FROM (VALUES (ARRAY[1]), (ARRAY[0.5])) x(arr)",
+  "SELECT q.id, (q.arr)[1] / 2 AS v, (q.arr)[2] / 2 AS w FROM (SELECT id, ARRAY[i, 1] AS arr FROM t) q",
+  "WITH q AS (SELECT id, ARRAY[a, i] AS arr FROM t) SELECT id, (arr)[2] / 2 AS v FROM q",
   // A row of the recursive term has the column types of the non-recursive term.
   "WITH RECURSIVE q(x, n) AS (SELECT 5.0, 1 UNION ALL SELECT 5, n + 1 FROM q WHERE n < 2) SELECT n, x / 2 AS v FROM q",
   "WITH RECURSIVE q(x, n) AS (SELECT 5.0, 1 UNION ALL SELECT 5, n + 1 FROM q WHERE n < 3) SELECT n, x::text AS v FROM q",
@@ -1038,6 +1094,14 @@ const ANSWERED: string[] = [
 ];
 
 const REFUSED: Array<[string, RegExp]> = [
+  // Only a JSON number converts to a number type and only a JSON boolean to boolean.
+  [value("to_jsonb(c)::int"), /cannot cast jsonb string to type integer/],
+  [value("to_jsonb(flag)::int"), /cannot cast jsonb boolean to type integer/],
+  [value("to_jsonb(i)::bool"), /cannot cast jsonb numeric to type boolean/],
+  [value("jsonb_build_array(i)::numeric"), /cannot cast jsonb array to type numeric/],
+  [value("jsonb_build_object('k', i)::float8"), /cannot cast jsonb object to type double precision/],
+  [value("to_jsonb(i)::date"), /cannot cast type jsonb to date/],
+  [value("jsonb_build_array(i)::int[]"), /cannot cast type jsonb to/],
   [value("i + 2147483647"), /out of range/],
   [filter("i + 2147483647 > 0"), /out of range/],
   [value("big * 4"), /out of range/],
