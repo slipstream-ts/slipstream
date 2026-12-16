@@ -1043,13 +1043,24 @@ export function arrayElementInfo(node: WhereAst, colMap: ColumnMap | undefined):
     let t: SqlType = "unknown";
     let collation: PgCollationInfo | undefined;
     let enumType: PgEnumType | undefined;
+    // The string type is the first typed part's: COALESCE(vcs, vcs) and vcs || vcs are varchar[],
+    // chs || vcs a char(n)[] (as for ARRAY[...]).
+    let stringFlags: { bpchar?: true; varchar?: true } | undefined;
     for (const p of parts) {
       const i = isArrayNode(p, colMap) ? arrayElementInfo(p, colMap) : nodeInfo(p, colMap);
       t = unionType(t, i.type);
       collation ??= i.collation;
       enumType ??= i.enumType;
+      if (stringFlags === undefined && i.type !== "unknown") {
+        stringFlags = i.bpchar ? { bpchar: true } : i.varchar ? { varchar: true } : {};
+      }
     }
-    return { type: t, collation, ...(t === "enum" && enumType ? { enumType } : {}) };
+    return {
+      type: t,
+      collation,
+      ...(t === "enum" && enumType ? { enumType } : {}),
+      ...(t === "text" ? stringFlags : {}),
+    };
   }
   return UNKNOWN;
 }

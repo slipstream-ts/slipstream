@@ -1293,6 +1293,7 @@ function compileSelectFrom(
       name: t.name,
       index: preWidth + i,
       typeName: projectedPaddedTypeName(t, current.layout, combinedPrecomputedSlots, evalCtxForProjection),
+      padShape: projectedRowPadShape(t, current.layout, evalCtxForProjection),
     }))
   );
 
@@ -5775,9 +5776,22 @@ function untypedOutputsOf(
   return flags.some(Boolean) ? { untypedOutputs: flags } : {};
 }
 
+/**
+ * The pad shape of a projected ROW(...) output (or array of rows) whose char(n) fields keep their
+ * padding: ORDER BY alias and DISTINCT ON read it field by field without the padding.
+ */
+function projectedRowPadShape(
+  t: { expr: Node; fromStarSlotIndex?: number },
+  layout: RowLayout,
+  ctx: EvalContext
+): PadShape | undefined {
+  const shape = t.fromStarSlotIndex !== undefined ? layout.slots[t.fromStarSlotIndex]?.padShape : padShapeOf(t.expr, ctx);
+  return typeof shape === "object" ? shape : undefined;
+}
+
 function buildProjectionAwareLayout(
   preLayout: RowLayout,
-  projectedAliases: ReadonlyArray<{ name: string; index: number; typeName?: string }>
+  projectedAliases: ReadonlyArray<{ name: string; index: number; typeName?: string; padShape?: PadShape }>
 ): RowLayout {
   const slots: ColumnSlot[] = preLayout.slots.map((s) => ({ ...s }));
   const existingUnqualified = new Set(
@@ -5798,6 +5812,7 @@ function buildProjectionAwareLayout(
         index: p.index,
         hiddenFromStar: true,
         ...(p.typeName ? { typeName: p.typeName } : {}),
+        ...(p.padShape ? { padShape: p.padShape } : {}),
       });
     } else {
       slots.push({
@@ -5807,6 +5822,7 @@ function buildProjectionAwareLayout(
         hiddenFromStar: true,
         qualifiedOnly: true,
         ...(p.typeName ? { typeName: p.typeName } : {}),
+        ...(p.padShape ? { padShape: p.padShape } : {}),
       });
     }
   });

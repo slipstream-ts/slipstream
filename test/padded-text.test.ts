@@ -74,6 +74,24 @@ describe("char(n) in shape filters, without Postgres", () => {
     assert.equal(holds("concat(greatest(ch, 'zz'), '|') = 'zz|'"), true);
   });
 
+  it("ANY over COALESCE, || and GREATEST of varchar[] compares as char(n) next to char(n)", () => {
+    const arel: RelationInfo = {
+      ...rel,
+      columns: [
+        ...rel.columns,
+        { name: "vcs", typeOid: 1015, typeName: "varchar", typeMod: 7, isKey: false, dimensions: 1 },
+      ],
+    };
+    const arow = { ...row, vcs: '{"a ",zz}' };
+    const aholds = (where: string): boolean => compileWhereClause(where).evaluate(arow, arel);
+    assert.equal(aholds("ch = ANY(vcs)"), true);
+    assert.equal(aholds("ch = ANY(coalesce(vcs, vcs))"), true);
+    assert.equal(aholds("ch = ANY(vcs || vcs)"), true);
+    assert.equal(aholds("ch = ANY(greatest(vcs, vcs))"), true);
+    assert.equal(aholds("ch = ANY(least(vcs, vcs))"), true);
+    assert.equal(aholds("ch::text = ANY(vcs || vcs)"), false); // text 'a' = varchar 'a '
+  });
+
   it("BETWEEN SYMMETRIC is the forward test or the reversed one", () => {
     // vc = 'a ': vc >= ch (as char(n)) and vc <= 'a'::text fails; reversed both hold.
     assert.equal(holds("vc BETWEEN SYMMETRIC ch AND 'a'::text"), true);
@@ -608,6 +626,22 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery("SELECT id, (CASE WHEN true THEN ROW(ch) END = ROW('a'::char(2)))::text AS v FROM {t} WHERE ch IS NOT NULL"),
     // A recursive UNION drops a repeated char(n) value whatever its padding.
     query("WITH RECURSIVE r(c) AS (SELECT 'a  '::bpchar FROM {t} WHERE id = 1 UNION SELECT c::text::bpchar FROM r) SELECT 1 AS id, c AS v FROM r"),
+    // GREATEST / LEAST of char(n)[] and varchar[] is a char(n)[], compared without padding.
+    valueQuery(`SELECT id, (greatest(chs, '{"a  ",b}'::varchar[]) = chs)::text AS v FROM {t} WHERE id IN (1, 10)`),
+    valueQuery(`SELECT id, (least(chs, '{"a  ",b}'::varchar[]) = chs)::text AS v FROM {t} WHERE id IN (1, 10)`),
+    valueQuery(`SELECT id, (greatest(chs, vcs) = chs)::text AS v FROM {t}`),
+    // Aggregates of CASE rows keep the fields' padding.
+    valueQuery(`SELECT min(id) AS id, (json_agg(CASE WHEN true THEN ROW(ch) END)::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    valueQuery(`SELECT min(id) AS id, (to_json(array_agg(CASE WHEN true THEN ROW(ch) END))::text LIKE '%"a  "%')::text AS v FROM {t}`),
+    // ANY over an array expression of varchar[] compares as char(n) next to a char(n) value.
+    shape("ch = ANY(coalesce(vcs, vcs))"),
+    rowsWhere("ch = ANY(coalesce(vcs, vcs))"),
+    shape("ch = ANY(vcs || vcs)"),
+    rowsWhere("ch = ANY(vcs || vcs)"),
+    rowsWhere("ch = ANY(greatest(vcs, vcs))"),
+    // DISTINCT ON and ORDER BY an output row read its char(n) fields without padding.
+    query("SELECT DISTINCT ON (v) 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2) ORDER BY v"),
+    query("SELECT DISTINCT ON (v) 1 AS id, ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END) AS v FROM {t} WHERE id IN (1, 2) ORDER BY 2"),
     // So are the char(n) fields of the rows of an array.
     query("SELECT DISTINCT 1 AS id, ARRAY[ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)] AS v FROM {t} WHERE id IN (1, 2)"),
     query("SELECT count(*)::int AS id, 'x' AS v FROM (SELECT DISTINCT ARRAY[ROW(CASE WHEN id = 1 THEN 'a'::char(2) ELSE 'a'::char(3) END)] FROM {t} WHERE id IN (1, 2)) s"),
