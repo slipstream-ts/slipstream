@@ -5,6 +5,34 @@
     "kind": "budget",
     "note": "CPU time of test/perf/calibrate.ts on the machine that recorded these baselines; times below are in that machine's milliseconds"
   },
+  "client.query.first_sync.cpu_ms_per_1000_rows": {
+    "value": 4.4,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "CPU of the application's process to read 40,000 rows into the client, per 1,000 rows"
+  },
+  "client.query.update.cpu_ms": {
+    "value": 2.25,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "CPU of the application's process to show one changed row to one subscriber while the client holds 40,000 rows"
+  },
+  "client.shape.first_sync.cpu_ms_per_1000_rows": {
+    "value": 4.61,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "CPU of the application's process to read 40,000 rows into the client, per 1,000 rows"
+  },
+  "client.shape.update.cpu_ms": {
+    "value": 5.57,
+    "unit": "ms",
+    "kind": "budget",
+    "tolerance": 1,
+    "note": "CPU of the application's process to show one changed row to one subscriber while the client holds 40,000 rows"
+  },
   "https.h1.cpu_ms_per_tx": {
     "value": 2.73,
     "unit": "ms",
