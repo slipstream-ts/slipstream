@@ -11,7 +11,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
       title: "Zero-Downtime Deploys & Persistence",
       shortTitle: "Zero-Downtime Deploys",
       description:
-        "How electric-ts preserves SQLite shape state, drains live connections on SIGTERM, and isolates shape errors.",
+        "How Slipstream preserves sync state across restarts, handles Postgres schema changes, and drains live connections during deploys.",
       blocks: [
         {
           type: "heading",
@@ -21,7 +21,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "`electric-ts` persists every shape handle, definition, offset, and log chunk in `shapes.sqlite` via Node's built-in `node:sqlite`. On startup, it resolves the database path in this order:",
+          text: "Slipstream persists every shape handle, definition, offset, and log chunk in `shapes.sqlite` via Node's built-in `node:sqlite`. On startup, it resolves the database path in this order:",
         },
         {
           type: "list",
@@ -35,7 +35,31 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "Because shape handles and offsets survive restarts, connected clients simply resume from their last known offset instead of receiving `409 must-refetch` and re-downloading entire tables.",
+          text: "When the schema is unchanged and the saved state is valid, clients reconnect with the same shape handle and resume from their last offset.",
+        },
+        {
+          type: "heading",
+          id: "schema-changes",
+          level: 2,
+          text: "Postgres schema changes during a deploy",
+        },
+        {
+          type: "paragraph",
+          text: "You can run migrations while Slipstream is serving clients. For example, if you add a `status` column with a default to `orders`, the bundled client automatically fetches a fresh snapshot for shapes and live SQL queries that depend on `orders`. Subscriptions to unrelated tables keep their handles and continue syncing.",
+        },
+        {
+          type: "paragraph",
+          text: "By default, the server checks the Postgres catalog at startup and every five seconds. This catches changes made while the server was offline or while a table had no writes, including added or removed columns, type changes, changes to primary-key membership or nullability, and renamed enum labels. Set `ELECTRIC_SCHEMA_CHECK_INTERVAL_MS` to adjust the interval. Setting it to `0` disables both checks.",
+        },
+        {
+          type: "paragraph",
+          text: "If you use a custom client, watch for a `must-refetch` message on an open SSE stream or HTTP `409` when resuming with a stale handle. Discard the affected subscription’s local state and request a fresh snapshot with `offset=-1`.",
+        },
+        {
+          type: "callout",
+          variant: "tip",
+          title: "Roll out breaking changes in stages",
+          text: "To rename a column, add the new column first, keep both columns in sync, and migrate readers and writers before dropping the old one. A refetch cannot repair a query that still names a removed column. If a migration rewrites values without changing the watched schema, plan an explicit refresh of affected subscriptions.",
         },
         {
           type: "heading",
@@ -45,7 +69,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "When your platform sends `SIGTERM` during a rolling deploy, `electric-ts` executes a clean drain sequence (bounded by `ELECTRIC_SHUTDOWN_TIMEOUT_MS`, default `20000` ms):",
+          text: "When your platform sends `SIGTERM` during a rolling deploy, Slipstream executes a clean drain sequence (bounded by `ELECTRIC_SHUTDOWN_TIMEOUT_MS`, default `20000` ms):",
         },
         {
           type: "list",
@@ -72,7 +96,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "If an individual shape fails during WAL `applyTransaction` (for example after an incompatible DDL change on one table), `electric-ts` isolates the failure to that single shape and rotates its handle. Clients subscribed to that shape receive a standard `409 must-refetch` and resync cleanly, while the replication loop and all other shapes remain uninterrupted.",
+          text: "If a single shape fails while applying a replicated transaction, Slipstream invalidates that shape and asks its clients to refetch. The replication loop continues processing changes for other shapes.",
         },
       ],
     },
@@ -82,11 +106,11 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
       title: "Design Philosophy & Architecture",
       shortTitle: "Overview & Architecture",
       description:
-        "Why electric-ts is built as a zero-dependency single-process TypeScript engine, and how its architecture works under the hood.",
+        "Why Slipstream is built as a single-process TypeScript engine, and how its architecture works under the hood.",
       blocks: [
         {
           type: "paragraph",
-          text: "`electric-ts` is a zero-runtime-dependency TypeScript implementation of the **ElectricSQL v1** HTTP Shape Sync Engine. It passes **100% (699/699)** of the unmodified upstream `@electric-sql/client` Vitest suite, so any Electric client or TanStack DB collection works out of the box.",
+          text: "Slipstream is a TypeScript implementation of the **ElectricSQL v1** HTTP Shape Sync Engine. It passes **100% (699/699)** of the unmodified upstream `@electric-sql/client` Vitest suite, so any Electric client or TanStack DB collection works out of the box.",
         },
         {
           type: "heading",
@@ -96,7 +120,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
         },
         {
           type: "paragraph",
-          text: "Instead of deploying an Elixir service, Docker container, and separate API auth proxy, `electric-ts` runs as one small Node.js 24+ (or Bun) process:",
+          text: "Instead of deploying an Elixir service, Docker container, and separate API auth proxy, Slipstream runs as one small Node.js 24+ (or Bun) process:",
         },
         {
           type: "list",
@@ -105,7 +129,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
             "**Raw Postgres Wire & Logical Replication**: Connects directly to PostgreSQL over TCP/TLS (`sslmode=require` supported) using the v3 wire protocol and `pgoutput` logical replication (`wal_level = logical`).",
             "**Non-Blocking Initial Snapshots**: When a client requests a new shape, initial snapshots run in bounded batches on worker threads (`WorkerSnapshotProvider`) so heavy first-time table loads never block live WAL ingestion or SSE heartbeats.",
             "**Persistent `node:sqlite` Shape Logs**: Shape metadata, handles, offsets, and compacted logs are stored in built-in `node:sqlite` (`shapes.sqlite`). Deploys and restarts resume cleanly without triggering `409 must-refetch` storms.",
-            "**In-Process Auth (`electric.auth.ts`)**: Optionally verifies Clerk, Better Auth, JWT, or session cookies right inside `electric-ts` and enforces fail-closed per-table row policies and allowed columns.",
+            "**In-Process Auth (`electric.auth.ts`)**: Optionally verifies Clerk, Better Auth, JWT, or session cookies right inside Slipstream and enforces fail-closed per-table row policies and allowed columns.",
             "**Native HTTP/2 & HTTP/1.1**: Serves `/v1/shape` over native `h2` (TLS), `h2c`, and HTTP/1.1, multiplexing hundreds of live long-poll or SSE streams onto a single connection.",
           ],
         },
@@ -120,8 +144,8 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
           headers: ["Principle", "What it means in practice"],
           rows: [
             [
-              "**Zero runtime dependencies**",
-              "`package.json` has an empty `dependencies` block. Node 24+ runs `.ts` files directly with built-in `node:sqlite`, `node:http2`, and `node:tls` — no build step and no Docker required.",
+              "**No application build required**",
+              "The npm package ships JavaScript and TypeScript declarations. Node 24+ runs `.ts` files directly with built-in `node:sqlite`, `node:http2`, and `node:tls` — no build step and no Docker required.",
             ],
             [
               "**Tiny single-node footprint**",
@@ -145,7 +169,7 @@ export const DESIGN_PHILOSOPHY_GROUP: DocGroup = {
       title: "Performance & Scaling",
       shortTitle: "Performance & Scaling",
       description:
-        "How electric-ts stays fast on small machines — IVM optimizations, O(1) WAL routing, worker snapshots, and avoiding query proliferation.",
+        "How Slipstream stays fast on small machines — IVM optimizations, O(1) WAL routing, worker snapshots, and avoiding query proliferation.",
       blocks: [
         {
           type: "heading",

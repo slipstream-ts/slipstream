@@ -9,12 +9,12 @@
 
 // @ts-ignore - `node:sqlite` is built into Node.js 24+
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { SqliteTransactionLostError } from "./errors.ts";
 import {
   DEFAULT_CHUNK_BYTES_THRESHOLD,
   fitIntoChunk,
 } from "../engine/log-chunker.ts";
 import {
-  compareNumericOffsets,
   compareOffsets,
   parseConcreteOffset,
   type ShapeLogOffset,
@@ -23,6 +23,7 @@ import { formatPgSnapshotWire } from "../pg/xid.ts";
 import {
   isChangeMessage,
   type ChangeMessage,
+  type ChangeOperation,
   type PgSnapshot,
   type PostgresSnapshotWire,
   type RelationInfo,
@@ -30,7 +31,9 @@ import {
   type ShapeLogMessage,
 } from "../types.ts";
 import type {
+  AppliedCommit,
   CompactionOptions,
+  DatabaseIdentity,
   CompactionStats,
   ReadLogResult,
   ReadRawChunkResult,
@@ -40,18 +43,82 @@ import type {
   StoredLogEntry,
   StoredShapeMeta,
 } from "./interface.ts";
-import {
-  compactEntrySlice,
-  estimateEntryByteSize,
-  findNextCheckpoint,
-  pushUniqueCheckpoint,
-  serializeStoredEntryJson,
-} from "./memory.ts";
+
+export function serializeStoredEntryJson(entry: StoredLogEntry): string {
+  if (entry.rawJson !== undefined) return entry.rawJson;
+  const json = JSON.stringify(entry.message);
+  entry.rawJson = json;
+  return json;
+}
+
+export function estimateEntryByteSize(entry: StoredLogEntry): number {
+  if (entry.byteSize !== undefined) return entry.byteSize;
+  const raw = serializeStoredEntryJson(entry);
+  const bytes = Buffer.byteLength(raw, "utf8") + 1;
+  entry.byteSize = bytes;
+  return bytes;
+}
+
+export function pushUniqueCheckpoint(
+  checkpoints: ShapeLogOffset[],
+  offset: ShapeLogOffset
+): void {
+  const last = checkpoints[checkpoints.length - 1];
+  if (!last) {
+    checkpoints.push(offset);
+    return;
+  }
+  const cmp = compareOffsets(offset, last);
+  if (cmp > 0) {
+    checkpoints.push(offset);
+  } else if (cmp < 0) {
+    if (!checkpoints.some((c) => compareOffsets(c, offset) === 0)) {
+      checkpoints.push(offset);
+      checkpoints.sort(compareOffsets);
+    }
+  }
+}
+
+export function findNextCheckpoint(
+  checkpoints: ShapeLogOffset[],
+  afterOffset: string
+): ShapeLogOffset | null {
+  if (checkpoints.length === 0) return null;
+  if (afterOffset === "-1") {
+    return checkpoints[0] ?? null;
+  }
+  let lo = 0;
+  let hi = checkpoints.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareOffsets(checkpoints[mid]!, afterOffset) <= 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < checkpoints.length ? checkpoints[lo]! : null;
+}
+
+// An insert or delete replaces all previous values. Updates preserve the
+// insert operation when the client has never seen this key.
+function foldChange(
+  previous: ChangeMessage | undefined,
+  operation: ChangeOperation,
+  message: ChangeMessage
+): ChangeMessage {
+  const merge = previous && operation === "update";
+  const effective = merge && previous.headers.operation === "insert" ? "insert" : operation;
+  const folded = {
+    ...message,
+    headers: { ...message.headers, operation: effective },
+    value: merge ? { ...previous.value, ...message.value } : message.value,
+  };
+  if (effective !== "delete") delete folded.old_value;
+  return folded;
+}
 
 const SQLITE_INF_OP = Number.MAX_SAFE_INTEGER;
-
-/** Entries of one row key held as parsed objects before they are folded into one. */
-const COMPACT_FOLD_BATCH = 64;
 
 function encodeSortableTx(txOffset: bigint): string {
   return txOffset.toString(10).padStart(20, "0");
@@ -59,12 +126,6 @@ function encodeSortableTx(txOffset: bigint): string {
 
 function encodeSqliteOp(opOffset: number): number {
   return opOffset === Number.POSITIVE_INFINITY ? SQLITE_INF_OP : opOffset;
-}
-
-function decodeSqliteOp(opCol: number, offsetStr: string): number {
-  return offsetStr.endsWith("_inf") || opCol >= SQLITE_INF_OP
-    ? Number.POSITIVE_INFINITY
-    : opCol;
 }
 
 function compareEncodedCursor(
@@ -104,6 +165,9 @@ interface PreparedStmts {
   rollbackToSavepoint: StatementSync;
   getLsn: StatementSync;
   setLsn: StatementSync;
+  getMetaValue: StatementSync;
+  setMetaValue: StatementSync;
+  deleteMetaValue: StatementSync;
   getPendingDependencyFlush: StatementSync;
   setPendingDependencyFlush: StatementSync;
   clearPendingDependencyFlush: StatementSync;
@@ -111,35 +175,29 @@ interface PreparedStmts {
   getShape: StatementSync;
   listHandles: StatementSync;
   updateLatestOffset: StatementSync;
+  updateLogCount: StatementSync;
   updateSnapEnd: StatementSync;
   updateMinValidOffset: StatementSync;
   insertLog: StatementSync;
   insertChunk: StatementSync;
   getCheckpoints: StatementSync;
-  upsertRow: StatementSync;
+  insertRowIgnore: StatementSync;
+  updateRow: StatementSync;
   deleteRow: StatementSync;
   getRow: StatementSync;
   getAllRows: StatementSync;
   getRowKeys: StatementSync;
-  countRows: StatementSync;
   countEntries: StatementSync;
+  getRowCount: StatementSync;
   scanInitialChanges: StatementSync;
   scanAfterChanges: StatementSync;
   scanInitialRawChunk: StatementSync;
   scanAfterRawChunk: StatementSync;
   selectCompactBoundary: StatementSync;
-  scanHeadByKeyForCompact: StatementSync;
-  selectLogBySeq: StatementSync;
-  insertCompactOut: StatementSync;
-  insertCompactDrop: StatementSync;
-  countCompactOut: StatementSync;
-  countCompactDrop: StatementSync;
-  scanCompactOut: StatementSync;
-  deleteLogInCompactDrop: StatementSync;
-  clearCompactOut: StatementSync;
-  clearCompactDrop: StatementSync;
+  selectCompactCandidateKeys: StatementSync;
+  scanHeadForCompact: StatementSync;
   scanLogSizesForChunks: StatementSync;
-  selectLaterRowsAtOffset: StatementSync;
+  updateLogBySeq: StatementSync;
   deleteLogBySeq: StatementSync;
   deleteChunksByHandle: StatementSync;
   deleteLogByHandle: StatementSync;
@@ -168,20 +226,37 @@ export interface SharedSqliteDatabase {
   withWriteTx<T>(fn: () => T): T;
   runInLazyWriteBatch<T>(fn: () => T): T;
   isInWriteTx(): boolean;
+  onClose?(fn: () => void): void;
 }
 
 export class SqliteShapeLogStore implements ShapeLogStore {
   public readonly filename: string;
+  private readonly onDisk: boolean;
   private readonly db: DatabaseSync;
   private readonly stmts: PreparedStmts;
   private readonly metaCache = new Map<string, StoredShapeMeta>();
   private readonly checkpointsCache = new Map<string, ShapeLogOffset[]>();
   private readonly entryCounts = new Map<string, number>();
   private readonly currentChunkBytes = new Map<string, number>();
+  // One small incremental page per store, shared by followers of the same change.
+  private lastRead?: {
+    handle: string;
+    afterOffset: string;
+    limit: number;
+    result: ReadRawChunkResult;
+  };
+  // Concurrent initial reads often share a large page. Keep only a weak
+  // reference, so it can be reclaimed even when there are no further writes.
+  private lastSnapshot?: WeakRef<{
+    handle: string;
+    limit: number;
+    result: ReadRawChunkResult;
+  }>;
   private cachedLastAppliedLsn: bigint | null = null;
   private writeTxDepth = 0;
   private lazyBatchDepth = 0;
   private lazyBatchBegun = false;
+  private readonly closeCallbacks: Array<() => void> = [];
 
   constructor(filename = ":memory:", options: SqliteStoreOptions = {}) {
     this.filename = filename;
@@ -189,6 +264,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const cacheKib = Math.round((options.cacheSizeMb ?? 64) * 1024);
     const mmapBytes = Math.round((options.mmapSizeMb ?? 256) * 1024 * 1024);
     const onDisk = filename !== ":memory:" && filename !== "";
+    this.onDisk = onDisk;
     if (onDisk) {
       // One process owns the file at a time. In exclusive locking mode with WAL, the
       // first read takes an exclusive lock that is held until `close()` (or until the
@@ -202,6 +278,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         PRAGMA busy_timeout = ${Math.max(0, Math.floor(lockTimeoutMs))};
       `);
       try {
+        // Must precede `journal_mode = WAL`, which initializes page 1 on a brand-new DB.
+        // Harmless no-op on existing DBs created with `auto_vacuum = NONE`.
+        this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL;`);
         this.db.exec(`PRAGMA journal_mode = WAL;`);
       } catch (err) {
         this.db.close();
@@ -239,9 +318,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         pg_snapshot_json TEXT,
         snapshot_end_offset TEXT,
         chunk_bytes_threshold INTEGER,
+        current_chunk_bytes INTEGER NOT NULL DEFAULT 0,
         latest_offset TEXT NOT NULL,
         min_valid_offset TEXT NOT NULL,
-        created_at_ms INTEGER NOT NULL
+        created_at_ms INTEGER NOT NULL,
+        row_count INTEGER DEFAULT 0,
+        log_count INTEGER DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS shape_log (
@@ -269,31 +351,24 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       CREATE INDEX IF NOT EXISTS idx_shape_chunks_order
         ON shape_chunks (handle, tx_sort, op_offset);
 
+      -- Keep row_json out of the primary key index. With WITHOUT ROWID, a
+      -- roughly 1 KiB row can already spill onto its own overflow page.
       CREATE TABLE IF NOT EXISTS shape_rows (
         handle TEXT NOT NULL,
         row_key TEXT NOT NULL,
         row_json TEXT NOT NULL,
         PRIMARY KEY (handle, row_key)
-      ) WITHOUT ROWID;
-
-      -- Scratch space of one compaction, empty outside of it: the folded entries
-      -- and the entries they replace are held here, not in process memory.
-      CREATE TABLE IF NOT EXISTS shape_compact_out (
-        tx_sort TEXT NOT NULL,
-        op_offset INTEGER NOT NULL,
-        source_seq INTEGER NOT NULL,
-        offset_str TEXT NOT NULL,
-        row_key TEXT NOT NULL,
-        operation TEXT NOT NULL,
-        message_json TEXT NOT NULL,
-        PRIMARY KEY (tx_sort, op_offset, source_seq)
-      ) WITHOUT ROWID;
-
-      CREATE TABLE IF NOT EXISTS shape_compact_drop (
-        seq INTEGER PRIMARY KEY
       );
     `);
     this.ensureSchemaMigrations();
+    // Drop legacy per-row count triggers (row_count and log_count are updated in O(1)
+    // once per batch/compaction instead of executing 2 UPDATE statements per inserted row).
+    this.db.exec(`
+      DROP TRIGGER IF EXISTS trg_shape_rows_insert;
+      DROP TRIGGER IF EXISTS trg_shape_rows_delete;
+      DROP TRIGGER IF EXISTS trg_shape_log_insert;
+      DROP TRIGGER IF EXISTS trg_shape_log_delete;
+    `);
 
     this.stmts = {
       beginImmediate: this.db.prepare(`BEGIN IMMEDIATE`),
@@ -308,6 +383,15 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       setLsn: this.db.prepare(
         `INSERT OR REPLACE INTO replication_meta (key, value) VALUES ('last_applied_lsn', ?)`
       ),
+      getMetaValue: this.db.prepare(
+        `SELECT value FROM replication_meta WHERE key = ?`
+      ),
+      setMetaValue: this.db.prepare(
+        `INSERT OR REPLACE INTO replication_meta (key, value) VALUES (?, ?)`
+      ),
+      deleteMetaValue: this.db.prepare(
+        `DELETE FROM replication_meta WHERE key = ?`
+      ),
       getPendingDependencyFlush: this.db.prepare(
         `SELECT value FROM replication_meta WHERE key = 'pending_dependency_flush'`
       ),
@@ -321,16 +405,25 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         INSERT OR REPLACE INTO shapes (
           handle, shape_key, definition_json, relation_json, schema_json,
           snapshot_lsn, pg_snapshot_json, snapshot_end_offset, chunk_bytes_threshold,
-          latest_offset, min_valid_offset, created_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          latest_offset, min_valid_offset, created_at_ms, row_count, log_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
       `),
       getShape: this.db.prepare(`SELECT * FROM shapes WHERE handle = ?`),
       listHandles: this.db.prepare(
         `SELECT handle FROM shapes ORDER BY created_at_ms ASC`
       ),
-      updateLatestOffset: this.db.prepare(
-        `UPDATE shapes SET latest_offset = ? WHERE handle = ?`
-      ),
+      updateLatestOffset: this.db.prepare(`
+        UPDATE shapes
+        SET latest_offset = ?, current_chunk_bytes = ?,
+            log_count = CASE WHEN log_count IS NOT NULL THEN MAX(0, log_count + ?) ELSE NULL END,
+            row_count = CASE WHEN row_count IS NOT NULL THEN MAX(0, row_count + ?) ELSE NULL END
+        WHERE handle = ?
+      `),
+      updateLogCount: this.db.prepare(`
+        UPDATE shapes
+        SET current_chunk_bytes = ?, log_count = CASE WHEN log_count IS NOT NULL THEN ? ELSE NULL END
+        WHERE handle = ?
+      `),
       updateSnapEnd: this.db.prepare(
         `UPDATE shapes SET snapshot_end_offset = ? WHERE handle = ?`
       ),
@@ -351,9 +444,12 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         WHERE handle = ?
         ORDER BY tx_sort ASC, op_offset ASC
       `),
-      upsertRow: this.db.prepare(`
-        INSERT OR REPLACE INTO shape_rows (handle, row_key, row_json)
+      insertRowIgnore: this.db.prepare(`
+        INSERT OR IGNORE INTO shape_rows (handle, row_key, row_json)
         VALUES (?, ?, ?)
+      `),
+      updateRow: this.db.prepare(`
+        UPDATE shape_rows SET row_json = ? WHERE handle = ? AND row_key = ?
       `),
       deleteRow: this.db.prepare(
         `DELETE FROM shape_rows WHERE handle = ? AND row_key = ?`
@@ -367,11 +463,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       getRowKeys: this.db.prepare(
         `SELECT row_key FROM shape_rows WHERE handle = ?`
       ),
-      countRows: this.db.prepare(
-        `SELECT COUNT(*) AS cnt FROM shape_rows WHERE handle = ?`
-      ),
       countEntries: this.db.prepare(
         `SELECT COUNT(*) AS cnt FROM shape_log WHERE handle = ?`
+      ),
+      getRowCount: this.db.prepare(
+        `SELECT row_count, log_count FROM shapes WHERE handle = ?`
       ),
       scanInitialChanges: this.db.prepare(`
         SELECT row_key, operation, offset_str, message_json
@@ -409,45 +505,25 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
         LIMIT 1 OFFSET ?
       `),
-      // The head's changes grouped by row key, each key's in log order. Only what
-      // tells the keys apart is read; an entry's JSON is fetched when it is folded.
-      scanHeadByKeyForCompact: this.db.prepare(`
-        SELECT seq, row_key, operation
+      // Keys whose head entries can change when compacted: more than one change, or a
+      // lone update/delete. A lone insert is already in its compacted form.
+      selectCompactCandidateKeys: this.db.prepare(`
+        SELECT row_key, COUNT(*) AS cnt
         FROM shape_log
         WHERE handle = ?
           AND operation IN ('insert', 'update', 'delete')
           AND (tx_sort, op_offset, seq) <= (?, ?, ?)
-        ORDER BY row_key ASC, tx_sort ASC, op_offset ASC, seq ASC
+        GROUP BY row_key
+        HAVING COUNT(*) > 1 OR MAX(operation) = 'update' OR (? AND MAX(operation) = 'delete')
       `),
-      selectLogBySeq: this.db.prepare(`
-        SELECT seq, tx_sort, op_offset, offset_str, row_key, operation, message_json
+      scanHeadForCompact: this.db.prepare(`
+        SELECT seq, row_key, operation, message_json
         FROM shape_log
-        WHERE seq = ?
+        WHERE handle = ?
+          AND operation IN ('insert', 'update', 'delete')
+          AND (tx_sort, op_offset, seq) <= (?, ?, ?)
+        ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
-      insertCompactOut: this.db.prepare(`
-        INSERT INTO shape_compact_out (
-          tx_sort, op_offset, source_seq, offset_str, row_key, operation, message_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `),
-      insertCompactDrop: this.db.prepare(
-        `INSERT INTO shape_compact_drop (seq) VALUES (?)`
-      ),
-      countCompactOut: this.db.prepare(
-        `SELECT COUNT(*) AS cnt FROM shape_compact_out`
-      ),
-      countCompactDrop: this.db.prepare(
-        `SELECT COUNT(*) AS cnt FROM shape_compact_drop`
-      ),
-      scanCompactOut: this.db.prepare(`
-        SELECT tx_sort, op_offset, source_seq, offset_str, row_key, operation, message_json
-        FROM shape_compact_out
-        ORDER BY tx_sort ASC, op_offset ASC, source_seq ASC
-      `),
-      deleteLogInCompactDrop: this.db.prepare(
-        `DELETE FROM shape_log WHERE seq IN (SELECT seq FROM shape_compact_drop)`
-      ),
-      clearCompactOut: this.db.prepare(`DELETE FROM shape_compact_out`),
-      clearCompactDrop: this.db.prepare(`DELETE FROM shape_compact_drop`),
       scanLogSizesForChunks: this.db.prepare(`
         SELECT tx_sort, op_offset, offset_str,
           length(CAST(message_json AS BLOB)) AS bytes
@@ -455,12 +531,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         WHERE handle = ?
         ORDER BY tx_sort ASC, op_offset ASC, seq ASC
       `),
-      // Rows that share an offset with a compacted entry and came after it.
-      selectLaterRowsAtOffset: this.db.prepare(`
-        SELECT seq, tx_sort, op_offset, offset_str, row_key, operation, message_json
-        FROM shape_log
-        WHERE handle = ? AND tx_sort = ? AND op_offset = ? AND seq > ?
-        ORDER BY seq ASC
+      updateLogBySeq: this.db.prepare(`
+        UPDATE shape_log SET operation = ?, message_json = ? WHERE seq = ?
       `),
       deleteLogBySeq: this.db.prepare(`DELETE FROM shape_log WHERE seq = ?`),
       deleteChunksByHandle: this.db.prepare(
@@ -486,6 +558,14 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     if (!names.has("pg_snapshot_json")) {
       this.db.exec(`ALTER TABLE shapes ADD COLUMN pg_snapshot_json TEXT`);
     }
+    if (!names.has("row_count")) {
+      // Leave pre-existing rows NULL instead of running an expensive COUNT(*) migration on boot;
+      // newly created shapes default to 0 and stay updated in O(1) via triggers.
+      this.db.exec(`ALTER TABLE shapes ADD COLUMN row_count INTEGER`);
+    }
+    if (!names.has("log_count")) {
+      this.db.exec(`ALTER TABLE shapes ADD COLUMN log_count INTEGER`);
+    }
     if (!names.has("snapshot_end_offset")) {
       // Shapes stored before this column existed were all complete. Give them the
       // value the engine used to fall back to, so that NULL can mean "the initial
@@ -502,6 +582,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         this.db.exec(`ROLLBACK`);
         throw err;
       }
+    }
+    // Older stores started a fresh byte budget on every restart. Preserve
+    // that once on upgrade, then persist the budget with each log change.
+    if (!names.has("current_chunk_bytes")) {
+      this.db.exec(`ALTER TABLE shapes ADD COLUMN current_chunk_bytes INTEGER NOT NULL DEFAULT 0`);
     }
     if (!names.has("chunk_bytes_threshold")) {
       this.db.exec(
@@ -544,6 +629,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     try {
       const res = fn();
       if (this.lazyBatchBegun) {
+        // See withWriteTx: a caught write failure can leave no transaction to commit.
+        if (!this.db.isTransaction) throw new SqliteTransactionLostError();
         this.stmts.commit.run();
         this.writeTxDepth--;
       }
@@ -566,12 +653,19 @@ export class SqliteShapeLogStore implements ShapeLogStore {
   }
 
   private withWriteTx<T>(fn: () => T): T {
+    // This covers append, compaction, handle replacement and nested writes.
+    this.lastRead = undefined;
+    this.lastSnapshot = undefined;
     if (this.lazyBatchDepth > 0 && !this.lazyBatchBegun && this.writeTxDepth === 0) {
       this.stmts.beginImmediate.run();
       this.lazyBatchBegun = true;
       this.writeTxDepth++;
     }
     const nested = this.writeTxDepth > 0;
+    // The enclosing transaction is gone (SQLite rolled it back after SQLITE_FULL or an I/O
+    // error). A SAVEPOINT now would open a new transaction, and its RELEASE would commit
+    // this write on its own, outside the unit it belongs to (#130).
+    if (nested && !this.db.isTransaction) throw new SqliteTransactionLostError();
     if (nested) {
       this.stmts.savepoint.run();
     } else {
@@ -583,15 +677,26 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       result = fn();
     } catch (err) {
       this.writeTxDepth--;
-      if (nested) {
-        this.stmts.rollbackToSavepoint.run();
-        this.stmts.releaseSavepoint.run();
-      } else {
-        this.stmts.rollback.run();
+      try {
+        if (nested) {
+          this.stmts.rollbackToSavepoint.run();
+          this.stmts.releaseSavepoint.run();
+        } else {
+          this.stmts.rollback.run();
+        }
+      } catch (rollbackErr) {
+        // After SQLITE_FULL, SQLITE_IOERR and a few others SQLite may already have rolled
+        // back the whole transaction, savepoints included, so there is nothing left to
+        // undo. Report the error that caused it, not "no such savepoint" (#130).
+        if (this.db.isTransaction) throw rollbackErr;
       }
       throw err;
     }
     this.writeTxDepth--;
+    // A write inside `fn` failed and SQLite undid the whole transaction, but the error was
+    // caught (a per-query isolation, say). Everything after it ran outside the transaction;
+    // fail the unit so the caller does not take it as stored (#130).
+    if (!this.db.isTransaction) throw new SqliteTransactionLostError();
     if (nested) {
       this.stmts.releaseSavepoint.run();
     } else {
@@ -613,6 +718,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.metaCache.clear();
     this.checkpointsCache.clear();
     this.entryCounts.clear();
+    this.currentChunkBytes.clear();
     this.cachedLastAppliedLsn = null;
   }
 
@@ -626,12 +732,75 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return val;
   }
 
-  setLastAppliedLsn(lsn: bigint): void {
+  setLastAppliedLsn(lsn: bigint, commit?: AppliedCommit): void {
     const prev = this.getLastAppliedLsn();
-    if (lsn > prev) {
+    if (lsn <= prev) return;
+    if (!commit) {
       this.stmts.setLsn.run(lsn.toString(10));
       this.cachedLastAppliedLsn = lsn;
+      return;
     }
+    // Position and commit identity in one write, so they always describe each other.
+    this.transaction(() => {
+      this.stmts.setLsn.run(lsn.toString(10));
+      this.stmts.setMetaValue.run(
+        "last_applied_commit",
+        JSON.stringify({
+          lsn: commit.lsn.toString(10),
+          commitRecordLsn: commit.commitRecordLsn.toString(10),
+          xid: commit.xid,
+          commitTimestampUs: commit.commitTimestampUs.toString(10),
+        })
+      );
+    });
+    this.cachedLastAppliedLsn = lsn;
+  }
+
+  getLastAppliedCommit(): AppliedCommit | null {
+    const row = this.stmts.getMetaValue.get("last_applied_commit") as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as Record<string, unknown>;
+      return {
+        lsn: BigInt(parsed.lsn as string),
+        commitRecordLsn: BigInt(parsed.commitRecordLsn as string),
+        xid: Number(parsed.xid),
+        commitTimestampUs: BigInt(parsed.commitTimestampUs as string),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  rewindLastAppliedLsn(lsn: bigint): void {
+    this.transaction(() => {
+      this.stmts.setLsn.run(lsn.toString(10));
+      this.stmts.deleteMetaValue.run("last_applied_commit");
+    });
+    this.cachedLastAppliedLsn = lsn;
+  }
+
+  getDatabaseIdentity(): DatabaseIdentity | null {
+    const row = this.stmts.getMetaValue.get("database_identity") as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as Record<string, unknown>;
+      if (typeof parsed.systemId !== "string") return null;
+      return { systemId: parsed.systemId, timeline: Number(parsed.timeline) };
+    } catch {
+      return null;
+    }
+  }
+
+  setDatabaseIdentity(identity: DatabaseIdentity): void {
+    this.stmts.setMetaValue.run(
+      "database_identity",
+      JSON.stringify({ systemId: identity.systemId, timeline: identity.timeline })
+    );
   }
 
   getPendingDependencyFlush(): string[] {
@@ -735,11 +904,22 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           ? Number(row.chunk_bytes_threshold)
           : undefined,
       latestOffset: String(row.latest_offset) as ShapeLogOffset,
-      minValidOffset: String(row.min_valid_offset),
+      // Older purges could advance the floor within the initial snapshot.
+      // Transaction zero contains no WAL deletes to invalidate a cursor.
+      minValidOffset: String(row.min_valid_offset).startsWith("0_") ? "-1" : String(row.min_valid_offset),
       createdAtMs: Number(row.created_at_ms),
     };
+    this.currentChunkBytes.set(handle, Number(row.current_chunk_bytes));
     this.metaCache.set(handle, meta);
     return meta;
+  }
+
+  setShapeRelation(handle: string, relation: RelationInfo): void {
+    this.db
+      .prepare(`UPDATE shapes SET relation_json = ? WHERE handle = ?`)
+      .run(JSON.stringify(relation), handle);
+    const cached = this.metaCache.get(handle);
+    if (cached) this.metaCache.set(handle, { ...cached, relation });
   }
 
   listHandles(): string[] {
@@ -770,7 +950,8 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const {
       insertLog,
       insertChunk,
-      upsertRow,
+      insertRowIgnore,
+      updateRow,
       deleteRow,
       updateLatestOffset,
       updateSnapEnd,
@@ -778,9 +959,19 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     try {
       this.withWriteTx(() => {
+        let lastTxOffset: bigint | null = null;
+        let lastTxSort = "";
+
         for (const entry of entries) {
           const msgJson = serializeStoredEntryJson(entry);
-          const txSort = encodeSortableTx(entry.txOffset);
+          let txSort: string;
+          if (lastTxOffset === entry.txOffset) {
+            txSort = lastTxSort;
+          } else {
+            txSort = encodeSortableTx(entry.txOffset);
+            lastTxOffset = entry.txOffset;
+            lastTxSort = txSort;
+          }
           const opCol = encodeSqliteOp(entry.opOffset);
           insertLog.run(
             handle,
@@ -834,14 +1025,29 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           chunkBytes = 0;
         }
 
-        for (const mut of rowMutations) {
+        let rowDelta = 0;
+        for (let i = 0; i < rowMutations.length; i++) {
+          const mut = rowMutations[i]!;
           if (mut.kind === "upsert") {
-            upsertRow.run(handle, mut.key, JSON.stringify(mut.row));
+            const rowJson = JSON.stringify(mut.row);
+            // Live updates usually replace an existing row. Log entries and mutations
+            // can differ, so use this only as a hint and still insert on a miss.
+            if (
+              entries[i]?.operation === "update" &&
+              Number(updateRow.run(rowJson, handle, mut.key).changes) > 0
+            ) continue;
+            const inserted = insertRowIgnore.run(handle, mut.key, rowJson);
+            if (Number(inserted.changes) > 0) {
+              rowDelta += 1;
+            } else {
+              updateRow.run(rowJson, handle, mut.key);
+            }
           } else {
-            deleteRow.run(handle, mut.key);
+            const deleted = deleteRow.run(handle, mut.key);
+            rowDelta -= Number(deleted.changes);
           }
         }
-        updateLatestOffset.run(latestOffset, handle);
+        updateLatestOffset.run(latestOffset, chunkBytes, entries.length, rowDelta, handle);
       });
 
       meta.latestOffset = latestOffset;
@@ -958,6 +1164,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       throw new Error(`Unknown shape handle "${handle}"`);
     }
 
+    const prev = this.lastRead;
+    if (prev && prev.handle === handle && prev.afterOffset === afterOffset && prev.limit === limit) {
+      return { ...prev.result, rawJsonItems: prev.result.rawJsonItems.slice() };
+    }
+
     const checkpoints = this.getCheckpoints(handle);
     const ceilingCheckpoint = findNextCheckpoint(checkpoints, afterOffset);
     const parsedCeiling = ceilingCheckpoint
@@ -971,6 +1182,10 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       : 0;
 
     if (afterOffset === "-1") {
+      const page = this.lastSnapshot?.deref();
+      if (page && page.handle === handle && page.limit === limit) {
+        return { ...page.result, rawJsonItems: page.result.rawJsonItems.slice() };
+      }
       const rawJsonItems: string[] = [];
       const seenInserted = new Set<string>();
       let lastReadOffset: ShapeLogOffset | null = null;
@@ -1044,12 +1259,20 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           ? ceilingCheckpoint
           : (meta.snapshotEndOffset ?? meta.latestOffset));
 
-      return {
-        rawJsonItems,
-        hasMore,
-        nextOffset,
-        hitChunkBoundary,
-      };
+      const result = { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
+      if (rawJsonItems.length && !this.db.isTransaction) {
+        // WeakRef keeps its target alive through this JS job. Reuse that
+        // slot on misses so a synchronous scan cannot pin many large pages.
+        const saved = { ...result, rawJsonItems: rawJsonItems.slice() };
+        if (page) {
+          page.handle = handle;
+          page.limit = limit;
+          page.result = saved;
+        } else {
+          this.lastSnapshot = new WeakRef({ handle, limit, result: saved });
+        }
+      }
+      return result;
     }
 
     const parsed = parseConcreteOffset(afterOffset);
@@ -1118,7 +1341,21 @@ export class SqliteShapeLogStore implements ShapeLogStore {
         ? ceilingCheckpoint
         : (afterOffset as ShapeLogOffset));
 
-    return { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
+    const result = { rawJsonItems, hasMore, nextOffset, hitChunkBoundary };
+    // Never retain speculative reads across rollback. Bound retained JSON to
+    // 64K code units and keep the caller's mutable array out of the cache.
+    if (
+      rawJsonItems.length > 0 && rawJsonItems.length <= 256 &&
+      afterOffset.length <= 64 &&
+      rawJsonItems.reduce((size, item) => size + item.length, 0) <= 65536 &&
+      !this.db.isTransaction
+    ) {
+      this.lastRead = {
+        handle, afterOffset, limit,
+        result: { ...result, rawJsonItems: rawJsonItems.slice() },
+      };
+    }
+    return result;
   }
 
   getRowState(handle: string, rowKey: string): RowData | null {
@@ -1145,11 +1382,6 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return rows.map((r) => r.row_key);
   }
 
-  getRowCount(handle: string): number {
-    const row = this.stmts.countRows.get(handle) as { cnt: number } | undefined;
-    return Number(row?.cnt ?? 0);
-  }
-
   getEntryCount(handle: string): number {
     const cached = this.entryCounts.get(handle);
     if (cached !== undefined) return cached;
@@ -1159,15 +1391,35 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     return count;
   }
 
+  getShapeStats(handle: string): {
+    rowCount: number | null;
+    logEntries: number | null;
+    chunkCount: number;
+  } {
+    const row = this.stmts.getRowCount.get(handle) as
+      | { row_count: number | null; log_count: number | null }
+      | undefined;
+    const cachedLog = this.entryCounts.get(handle);
+    return {
+      rowCount: row && row.row_count !== null ? Number(row.row_count) : null,
+      logEntries:
+        cachedLog !== undefined
+          ? cachedLog
+          : row && row.log_count !== null
+            ? Number(row.log_count)
+            : null,
+      chunkCount: this.getCheckpoints(handle).length,
+    };
+  }
+
   /**
    * Folds every head entry (all but the newest `keepTailCount`) into one entry per row key.
    *
-   * Memory does not grow with the log or with the number of rows that changed: the
-   * head is read one row key at a time, each key is folded as its entries are read,
-   * and what is folded is kept in two scratch tables until the log is rewritten.
-   * Chunk boundaries are recomputed from stored byte lengths without parsing any
-   * JSON. A lone insert is already compacted and is left where it is, and so is a
-   * lone delete that is kept.
+   * Memory stays proportional to the rows that changed since the last compaction, not
+   * to the size of the shape: SQL picks the keys whose entries can change, one
+   * streaming pass loads only those, and chunk boundaries are recomputed from stored
+   * byte lengths without parsing any JSON. A lone insert is already compacted and is
+   * left where it is.
    */
   compact(handle: string, options: CompactionOptions = {}): CompactionStats {
     const keepTail = Math.max(0, options.keepTailCount ?? 0);
@@ -1176,12 +1428,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const threshold =
       meta?.chunkBytesThreshold ?? DEFAULT_CHUNK_BYTES_THRESHOLD;
 
-    const total = Number(
-      (this.stmts.countEntries.get(handle) as { cnt: number }).cnt
-    );
+    const total = this.getEntryCount(handle);
     const compactCount = total - keepTail;
     if (compactCount <= 1) {
-      this.entryCounts.set(handle, total);
       return { removedEntries: 0, remainingEntries: total };
     }
 
@@ -1195,17 +1444,52 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     const boundOp = Number(boundary.op_offset);
     const boundSeq = Number(boundary.seq);
 
-    type LogRow = {
-      seq: number;
-      tx_sort: string;
-      op_offset: number;
-      offset_str: string;
-      row_key: string;
-      operation: StoredEntryOperation;
-      message_json: string;
-    };
-    type HeadEntry = StoredLogEntry & { seq: number };
+    // Singleton inserts already have their final form, as do singleton
+    // deletes unless this compaction explicitly purges tombstones.
+    const pendingCounts = new Map<string, number>();
+    for (const r of this.stmts.selectCompactCandidateKeys.iterate(
+      handle,
+      boundTx,
+      boundOp,
+      boundSeq,
+      purgeTombstones ? 1 : 0
+    ) as Iterable<{ row_key: string; cnt: number }>) {
+      pendingCounts.set(r.row_key, Number(r.cnt));
+    }
 
+    // Fold as the cursor advances. Keep one value per unfinished key, even
+    // when a single row has thousands of versions. Do not mutate the log
+    // until the cursor closes. The survivor retains the last row's exact seq.
+    const candidateSeqs: number[] = [];
+    const compacted = new Map<number, { operation: StoredEntryOperation; json: string }>();
+    if (pendingCounts.size > 0) {
+      const open = new Map<string, ChangeMessage>();
+      for (const r of this.stmts.scanHeadForCompact.iterate(
+        handle, boundTx, boundOp, boundSeq
+      ) as Iterable<{
+        seq: number;
+        row_key: string;
+        operation: ChangeOperation;
+        message_json: string;
+      }>) {
+        const remaining = pendingCounts.get(r.row_key);
+        if (remaining === undefined) continue;
+        const seq = Number(r.seq);
+        candidateSeqs.push(seq);
+        const message = foldChange(open.get(r.row_key), r.operation, JSON.parse(r.message_json));
+        if (remaining > 1) {
+          open.set(r.row_key, message);
+          pendingCounts.set(r.row_key, remaining - 1);
+          continue;
+        }
+        open.delete(r.row_key);
+        pendingCounts.delete(r.row_key);
+        const operation = message.headers.operation;
+        if (purgeTombstones && operation === "delete") continue;
+        compacted.set(seq, { operation, json: JSON.stringify(message) });
+      }
+    }
+    pendingCounts.clear();
     const snapEnd = meta?.snapshotEndOffset;
     const parsedSnapEnd = snapEnd ? parseConcreteOffset(snapEnd) : null;
     const snapTx = parsedSnapEnd ? encodeSortableTx(parsedSnapEnd.txOffset) : null;
@@ -1213,164 +1497,19 @@ export class SqliteShapeLogStore implements ShapeLogStore {
 
     const nextCheckpoints: ShapeLogOffset[] = [];
     let currentBytes = 0;
-    let remainingEntries = total;
+    const newHeadCount = compactCount - candidateSeqs.length + compacted.size;
+
     let updatedMinValid: ShapeLogOffset | undefined;
     try {
       this.withWriteTx(() => {
-        this.stmts.clearCompactOut.run();
-        this.stmts.clearCompactDrop.run();
-
-        // 1. Fold. The log is only read here: the entries a key's fold replaces are
-        //    listed in `shape_compact_drop`, and what is left of the key (one entry,
-        //    or none for a purged delete) is written to `shape_compact_out`.
-        let key: string | undefined;
-        let firstSeq = 0;
-        let firstOp: StoredEntryOperation = "insert";
-        let count = 0;
-        let pending: HeadEntry[] = [];
-        const take = (seq: number): void => {
-          const r = this.stmts.selectLogBySeq.get(seq) as LogRow;
-          pending.push({
-            seq: Number(r.seq),
-            txOffset: BigInt(r.tx_sort),
-            opOffset: decodeSqliteOp(Number(r.op_offset), r.offset_str),
-            offset: r.offset_str as ShapeLogOffset,
-            key: r.row_key,
-            operation: r.operation,
-            message: JSON.parse(r.message_json) as ShapeLogMessage,
-          });
-          this.stmts.insertCompactDrop.run(seq);
-          // A row changed many times is folded as it is read, never held whole.
-          if (pending.length >= COMPACT_FOLD_BATCH) {
-            pending = compactEntrySlice(pending, false) as HeadEntry[];
-          }
-        };
-        const finishKey = (): void => {
-          if (key === undefined) return;
-          if (count === 1) {
-            // Already in its compacted form.
-            if (firstOp === "insert") return;
-            if (firstOp === "delete" && !purgeTombstones) return;
-            take(firstSeq);
-          }
-          // The survivor is a copy of the key's latest entry, so it carries its `seq`.
-          for (const survivor of compactEntrySlice(
-            pending,
-            purgeTombstones
-          ) as HeadEntry[]) {
-            this.stmts.insertCompactOut.run(
-              encodeSortableTx(survivor.txOffset),
-              encodeSqliteOp(survivor.opOffset),
-              survivor.seq,
-              survivor.offset,
-              survivor.key,
-              survivor.operation,
-              serializeStoredEntryJson(survivor)
-            );
-          }
-        };
-        for (const r of this.stmts.scanHeadByKeyForCompact.iterate(
-          handle,
-          boundTx,
-          boundOp,
-          boundSeq
-        ) as Iterable<{
-          seq: number;
-          row_key: string;
-          operation: StoredEntryOperation;
-        }>) {
-          if (r.row_key !== key) {
-            finishKey();
-            key = r.row_key;
-            firstSeq = Number(r.seq);
-            firstOp = r.operation;
-            count = 0;
-            pending = [];
-          }
-          count++;
-          if (count === 1) continue;
-          if (count === 2) take(firstSeq);
-          take(Number(r.seq));
+        // Keep the survivor at its original seq, including its order relative
+        // to snapshot-end and any tail entries sharing the same offset.
+        for (const seq of candidateSeqs) {
+          const entry = compacted.get(seq);
+          if (entry) this.stmts.updateLogBySeq.run(entry.operation, entry.json, seq);
+          else this.stmts.deleteLogBySeq.run(seq);
         }
-        finishKey();
-        pending = [];
-
-        const dropped = Number(
-          (this.stmts.countCompactDrop.get() as { cnt: number }).cnt
-        );
-        const written = Number(
-          (this.stmts.countCompactOut.get() as { cnt: number }).cnt
-        );
-        const newHeadCount = compactCount - dropped + written;
-        remainingEntries = total - dropped + written;
-
-        // 2. Rewrite the log.
-        this.stmts.deleteLogInCompactDrop.run();
         this.stmts.deleteChunksByHandle.run(handle);
-
-        // A compacted entry gets a new, highest `seq`. Rows that share its offset
-        // and came after it (the `snapshot-end` control, tail entries of the same
-        // operation) are written again behind it so the log order is unchanged.
-        type OutRow = {
-          tx_sort: string;
-          op_offset: number;
-          source_seq: number;
-          offset_str: string;
-          row_key: string;
-          operation: StoredEntryOperation;
-          message_json: string;
-        };
-        const insertRow = (r: OutRow | LogRow): void => {
-          this.stmts.insertLog.run(
-            handle,
-            r.tx_sort,
-            r.op_offset,
-            r.offset_str,
-            r.row_key,
-            r.operation,
-            r.message_json
-          );
-        };
-        // Compacted entries that share one offset, in the order of the entries they
-        // replace.
-        let sameOffset: OutRow[] = [];
-        const writeSameOffset = (): void => {
-          const first = sameOffset[0];
-          if (!first) return;
-          const later = this.stmts.selectLaterRowsAtOffset.all(
-            handle,
-            first.tx_sort,
-            first.op_offset,
-            Number(first.source_seq)
-          ) as LogRow[];
-          for (const r of later) this.stmts.deleteLogBySeq.run(r.seq);
-          let l = 0;
-          for (const entry of sameOffset) {
-            while (
-              l < later.length &&
-              Number(later[l]!.seq) < Number(entry.source_seq)
-            ) {
-              insertRow(later[l++]!);
-            }
-            insertRow(entry);
-          }
-          for (; l < later.length; l++) insertRow(later[l]!);
-          sameOffset = [];
-        };
-        for (const r of this.stmts.scanCompactOut.iterate() as Iterable<OutRow>) {
-          const first = sameOffset[0];
-          if (
-            first &&
-            (first.tx_sort !== r.tx_sort ||
-              Number(first.op_offset) !== Number(r.op_offset))
-          ) {
-            writeSameOffset();
-          }
-          sameOffset.push(r);
-        }
-        writeSameOffset();
-        this.stmts.clearCompactOut.run();
-        this.stmts.clearCompactDrop.run();
 
         // Recompute chunk boundaries over the new log from stored byte lengths.
         let position = 0;
@@ -1406,7 +1545,7 @@ export class SqliteShapeLogStore implements ShapeLogStore {
           this.insertCheckpointDb(handle, cp);
         }
 
-        if (purgeTombstones) {
+        if (purgeTombstones && !boundary.offset_str.startsWith("0_")) {
           // Never move backwards: an earlier purge may have reached further into
           // the log, and clients behind that point still miss the deletes it
           // removed.
@@ -1417,6 +1556,11 @@ export class SqliteShapeLogStore implements ShapeLogStore {
             updatedMinValid = minValid;
           }
         }
+        this.stmts.updateLogCount.run(
+          currentBytes,
+          total - candidateSeqs.length + compacted.size,
+          handle
+        );
       });
       if (meta && updatedMinValid) {
         meta.minValidOffset = updatedMinValid;
@@ -1428,9 +1572,14 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       throw err;
     }
 
+    const remainingEntries = total - candidateSeqs.length + compacted.size;
+    const removedEntries = total - remainingEntries;
     this.entryCounts.set(handle, remainingEntries);
+    if (removedEntries > 0) {
+      this.tryIncrementalVacuum();
+    }
     return {
-      removedEntries: total - remainingEntries,
+      removedEntries,
       remainingEntries,
     };
   }
@@ -1446,6 +1595,16 @@ export class SqliteShapeLogStore implements ShapeLogStore {
     this.checkpointsCache.delete(handle);
     this.entryCounts.delete(handle);
     this.currentChunkBytes.delete(handle);
+    this.tryIncrementalVacuum();
+  }
+
+  private tryIncrementalVacuum(pages = 256): void {
+    if (!this.onDisk || this.writeTxDepth > 0 || this.lazyBatchBegun) return;
+    try {
+      this.db.exec(`PRAGMA incremental_vacuum(${pages});`);
+    } catch {
+      // Ignore if DB uses auto_vacuum=NONE or another statement is active.
+    }
   }
 
   /**
@@ -1460,6 +1619,9 @@ export class SqliteShapeLogStore implements ShapeLogStore {
       withWriteTx: <T>(fn: () => T) => this.transaction(fn),
       runInLazyWriteBatch: <T>(fn: () => T) => this.runInLazyWriteBatch(fn),
       isInWriteTx: () => this.writeTxDepth > 0,
+      onClose: (fn: () => void) => {
+        this.closeCallbacks.push(fn);
+      },
     };
   }
 
@@ -1469,25 +1631,35 @@ export class SqliteShapeLogStore implements ShapeLogStore {
    */
   close(): void {
     if (!this.db.isOpen) return;
+    const bunGlobal = (
+      globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }
+    ).Bun;
     try {
+      // Bun defers SQLite close while a shared caller retains a prepared statement.
+      // A database opened EXCLUSIVE before entering WAL ignores locking_mode=NORMAL
+      // until it leaves WAL. Checkpoint first, then re-enter WAL in NORMAL mode.
       this.db.exec(
-        `PRAGMA locking_mode = NORMAL; SELECT 1 FROM sqlite_schema LIMIT 1; PRAGMA wal_checkpoint(TRUNCATE);`
+        bunGlobal && this.onDisk
+          ? `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE; PRAGMA locking_mode=NORMAL; PRAGMA journal_mode=WAL;`
+          : `PRAGMA locking_mode = NORMAL; SELECT 1 FROM sqlite_schema LIMIT 1; PRAGMA wal_checkpoint(TRUNCATE);`
       );
     } catch {
       // Another connection may hold a read lock; SQLite checkpoints on next open.
     }
-    // Bun's `node:sqlite` (`StatementSync`) has no `.finalize()` method and only
-    // calls `sqlite3_finalize` when GC collects each statement while `db.close()`
-    // uses `sqlite3_close_v2`. Clearing `this.stmts` references and running a sync
-    // GC on Bun ensures `EXCLUSIVE` file locks release immediately on `close()`.
+    for (const cb of this.closeCallbacks) {
+      try {
+        cb();
+      } catch {
+        // Best-effort cleanup of shared statement holders (e.g. SqliteIvmStateStore on Bun).
+      }
+    }
+    this.closeCallbacks.length = 0;
+    // Bun has no StatementSync.finalize(). Drop our references before collection.
     const stmtsRecord = this.stmts as unknown as Record<string, unknown>;
     for (const key of Object.keys(stmtsRecord)) {
       delete stmtsRecord[key];
     }
     this.db.close();
-    const bunGlobal = (
-      globalThis as unknown as { Bun?: { gc?: (sync?: boolean) => void } }
-    ).Bun;
     bunGlobal?.gc?.(true);
   }
 }

@@ -74,6 +74,28 @@ while clients refetch, and fix whatever let the slot fall behind (a long outage,
 If you start the server from code with `createSlotIfMissing: false`, a missing slot is an error and
 electric-ts keeps retrying until you create it. The CLI always creates the slot.
 
+### Restoring the database, failover, point-in-time recovery
+
+electric-ts also notices when the database no longer has the history it applied, whether it was
+running at the time or was started afterwards:
+
+- the database was restored from a backup or a volume snapshot (its log ends before the position
+  electric-ts reached, or the last commit electric-ts applied is not in it any more, also when
+  the restored database has already written past the old position),
+- point-in-time recovery or a promoted replica moved it to a new timeline that left the old one
+  before that position (a replica that had every commit keeps the stored shapes),
+- `DATABASE_URL` now points at another Postgres cluster.
+
+It then does the same as for a lost slot: drops every shape and live query, starts from a fresh
+slot, and clients refetch. The log shows `database no longer has the history the server applied
+(restored, rolled back or replaced); dropped shapes and live queries so clients refetch` with the
+reason. A plain Postgres crash and restart is not a restore: electric-ts checks that Postgres
+resends its last commit unchanged and carries on without a refetch.
+
+You don't need to delete `shapes.sqlite` after a restore. If you restore to a different cluster
+on purpose and want a clean start anyway, stopping the server and deleting the storage directory
+still works.
+
 ### Removing a deployment
 
 When you retire an instance, drop its slot and publication so they stop pinning WAL:
@@ -83,51 +105,23 @@ SELECT pg_drop_replication_slot('electric_ts_slot_default');
 DROP PUBLICATION IF EXISTS electric_ts_publication_default;
 ```
 
-## Shape history
+### Table locks for the first shape on a table
 
-Every shape and every live query (`/v1/query`) keeps a history of the changes to its rows. A
-client that follows it reads the new entries, a client that arrives new reads all of it, and
-it is what the storage directory holds. The server keeps it in proportion to the rows in two
-ways.
+The first shape on a table adds the table to the publication and, unless it already has it, sets
+`REPLICA IDENTITY FULL`. Both need table locks, and `REPLICA IDENTITY` needs `ACCESS EXCLUSIVE`.
+If another session has the table open (a `pg_dump`, a long report, a session idle in a transaction),
+the request has to wait, and Postgres makes every later query on that table wait behind it,
+including your application's.
 
-- **It is compacted.** Once a history has gained `ELECTRIC_AUTO_COMPACT_THRESHOLD` entries
-  (default `10000` for shapes, `5000` for live queries) and has doubled since the last time,
-  the entries of each row are folded into one. Clients keep their handle and their place.
-  Compaction reads the history one row at a time from disk, so it needs little memory however
-  long the history is.
-- **It is started over.** Compaction keeps the `delete` of every row that has left, because a
-  client that still holds the row needs it. On a table whose rows come and go (a job queue,
-  sessions, anything a retention job cleans), those deletes are soon most of the history. Once
-  a compacted history holds more entries beyond its rows than the larger of
-  `ELECTRIC_AUTO_COMPACT_THRESHOLD` and the number of rows, the server drops it. Clients that
-  follow it get `409 must-refetch` and read a fresh snapshot under a new handle, which the
-  official clients do on their own. A shape or live query nobody asks for again is simply
-  gone.
+So electric-ts waits at most `ELECTRIC_PUBLICATION_LOCK_TIMEOUT_MS` (default `1000`) for those locks.
+If that is not enough, nothing is changed, the client gets `503` with `Retry-After`, and the table is
+not tried again for 2 s, then 4, 8 and so on up to 30 s, so a long backup does not keep stalling
+your queries. Shapes on other tables are not held up. The server logs a warning naming the table
+each time. `0` turns the timeout off (wait as long as it takes).
 
-Two kinds of history reach that point sooner:
-
-- **A shape whose `where` has a subquery** is not compacted at all. Its history also records
-  which subquery value each row belonged to at each point, and folding it could leave a client
-  that is catching up with a row that has left the shape. So every change counts toward the
-  limit, not only deletes.
-- **A live query whose rows have no key of their own** (a join, `DISTINCT`, the first N rows)
-  records an update as a delete and an insert, so every update leaves a delete.
-
-What this means:
-
-- A new client reads a few times the rows at most: a compacted history holds up to twice the
-  rows (rows + 10,000 for a small shape) plus the newest entries, and it can double before the
-  next compaction. For a shape with a subquery filter it is at most about twice the rows.
-- A shape or live query on one table that is only updated, or only gains rows, is never
-  started over.
-- A client that follows one that is started over refetches now and then: at most once per
-  10,000 changes it was sent, and never more rows than it was sent changes since the last
-  time. A queue table that 100 rows pass through every minute starts its shapes over about
-  every three hours. A subquery shape with 500 rows that takes 60 writes a second is started
-  over about every three minutes; one that takes a write a minute, once a week.
-
-`ELECTRIC_AUTO_COMPACT_THRESHOLD=0` turns both off: histories then grow with every write.
-A larger value means fewer refetches and more disk.
+To take this off the request path, set `REPLICA IDENTITY FULL` yourself in a migration: the first
+shape then only needs a lock that conflicts with open writes, not with readers. If you also add the
+table to the publication yourself, the first shape takes no table lock at all.
 
 ## Small machines (256–512 MB)
 
@@ -138,11 +132,29 @@ the numbers.
 
 | Variable | Default | Small-machine value | Effect |
 | :--- | :--- | :--- | :--- |
+| `ELECTRIC_SNAPSHOT_BATCH_SIZE` | `2000` | Try `250` for wide rows | Rows per fetch for streaming table snapshots, with or without workers. Smaller batches reduce peak memory at the cost of more database round trips. Benchmark with your row widths and network latency. This controls row count, not bytes or concurrent snapshots. |
 | `ELECTRIC_SNAPSHOT_WORKERS` | one per CPU, max 4 | `1` | Each snapshot worker is a separate V8 isolate (tens of MB). Idle workers stop after 30 s either way. `0` runs snapshot queries on the main thread and saves the most memory, but a large initial snapshot then stalls WAL apply and live requests while it streams, so keep it for the tightest boxes. |
 | `ELECTRIC_SQLITE_CACHE_MB` | `64` | `8`–`16` | SQLite page cache. Shape reads are mostly sequential, so a small cache costs little. |
 | `ELECTRIC_SQLITE_MMAP_MB` | `256` | leave, or `0` | Mapped file pages show up in RSS but the kernel can drop them. Set `0` if your platform counts page cache against the memory limit and kills the process. |
+| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | lower, for example `1000`, if the default does not fit | Bounds how many shapes and live queries are kept and loaded at startup; see [Live query limits](#live-query-limits). |
 | `MALLOC_ARENA_MAX` | glibc default | `2` | Fewer malloc arenas for SQLite and worker threads; about 50 MB less RSS in the profile. |
 | `NODE_OPTIONS` | – | `--max-old-space-size=160` on 256 MB, `--max-old-space-size=256` on 512 MB | Makes V8 collect garbage before the container limit is hit instead of growing the heap. |
+
+### The SQL parser and `--liftoff-only`
+
+`/v1/query` and auth policies parse SQL with `libpg-query`, a WebAssembly build of Postgres's
+parser. After a few parses, V8 re-compiles it with its optimising compiler, and optimising the
+grammar function alone takes about 550 MB for a few hundred milliseconds: without a fix, the first
+live query after every start peaks at about 600 MB of anonymous RSS. `node --liftoff-only` keeps
+WebAssembly on V8's baseline compiler, which removes the spike (about 60 MB at peak instead) and
+costs about 10 µs per parsed query. JavaScript is not affected.
+
+The CLI (`node src/cli.ts`, `npm start`, the `electric-ts` bin and every deploy template here)
+adds the flag itself: when Node was started without it, the CLI re-executes itself with it
+(`process.execve`, same PID, about 100 ms more startup). Pass `--liftoff-only` on the command line
+to skip that step. The flag is not accepted in `NODE_OPTIONS`. Set `ELECTRIC_LIFTOFF_ONLY=false`
+to keep V8's default tiering on machines with memory to spare. If you embed `startElectricServer`
+in your own process, start Node with `--liftoff-only` yourself. Bun does not have the spike.
 
 To profile your own workload:
 
@@ -153,3 +165,30 @@ DATABASE_URL=postgres://... SQLITE_PATH=/tmp/memprof/shapes.sqlite \
 
 It creates and drops a `memprof_items` table and its own replication slot
 (`electric_ts_memprof_slot`), so point it at a scratch database.
+
+## Live query limits
+
+Each distinct `/v1/shape` or `/v1/query` subscription (table/filter/columns or SQL plus parameters,
+after auth rewrites) is kept in memory and in SQLite so that clients can follow it. Two limits
+bound how many are kept:
+
+| Variable | Default | Applies to |
+| :--- | :--- | :--- |
+| `ELECTRIC_LIVE_MAX_QUERIES` | `4096` | All shapes and live queries on the server. |
+| `ELECTRIC_LIVE_MAX_QUERIES_PER_IDENTITY` | `512` | The queries of one caller identity: the `principalId` your auth hook returns, or a fingerprint of its policies, cookie or `Authorization` header. Callers of the shared `ELECTRIC_SECRET` are one identity that speaks for all of your users, and so is everyone on an `ELECTRIC_INSECURE` server, so only the total applies to them. |
+| `ELECTRIC_LIVE_QUERY_GRACE_MS` | `60000` | How long after a client's last request its shape or query still counts as in use. |
+
+`0` turns a limit off. When a new shape or query would go over a limit, the server deletes the least
+recently used query that is not in use. A query is in use while a long-poll or SSE stream is open
+on it and for `ELECTRIC_LIVE_QUERY_GRACE_MS` after its last request, so a client that follows a
+query keeps it between two long-polls. A client that comes back to a deleted query gets
+`409 must-refetch` and starts over. If every query is in use, the new one is refused with
+`503` and `Retry-After: 1`, which costs nobody else anything; the official client retries.
+
+Both events are logged (at most once per 10 seconds each) with the limit that was hit, for example
+`{"level":"warn","msg":"live query limit reached: every query is in use, so a new one was refused with 503","limit":"ELECTRIC_LIVE_MAX_QUERIES",...}`.
+If you see the warning in normal traffic, raise the limit. Each kept query costs memory and disk
+in proportion to its result and its operator state.
+Lower `ELECTRIC_LIVE_QUERY_GRACE_MS` if clients often run many one-off queries (`format=rows`)
+and are refused while those still count as in use.
+

@@ -16,7 +16,6 @@ import { describe, it } from "node:test";
 import {
   CHUNK_LAST_OFFSET_HEADER,
   LiveQueryManager,
-  MemoryShapeLogStore,
   SHAPE_HANDLE_HEADER,
   SqliteShapeLogStore,
   startElectricServer,
@@ -132,6 +131,11 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
       });
       assert.notEqual(inst.getMinValidOffset(), "-1");
 
+      const staleRes = await fetch(
+        `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&params=${encodeURIComponent("[1]")}&handle=${handle}&offset=${snapOffset}`
+      );
+      assert.equal(staleRes.status, 409);
+
       // Caught-up tail client continues cleanly without 409
       const tailRes = await fetch(
         `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&params=${encodeURIComponent("[1]")}&handle=${handle}&offset=${caughtUpOffset}`
@@ -165,14 +169,6 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
           abortFresh.abort();
         }
       }
-
-      // A client behind the purge gets 409 must-refetch. The 409 names another handle (issue 157):
-      // the query is started over, so this comes last.
-      const staleRes = await fetch(
-        `${server.url}/v1/query?sql=${encodeURIComponent(sql)}&params=${encodeURIComponent("[1]")}&handle=${handle}&offset=${snapOffset}`
-      );
-      assert.equal(staleRes.status, 409);
-      assert.notEqual(staleRes.headers.get("electric-handle"), handle);
     } finally {
       await server.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -333,7 +329,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
     };
 
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
     });
 
@@ -697,9 +693,11 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
         assert.ok(recovered);
         assert.equal(recovered.getCurrentOrderedRows().length, 2099);
 
-        // Ancient pre-purge offset is still behind the purge (a request there starts the query
-        // over under another handle, which needs Postgres); caught-up tail client gets 200 OK
-        assert.equal(recovered.isOffsetBelowPurgedWatermark(ancientSnapOffset), true);
+        // Ancient pre-purge offset gets 409 must-refetch; caught-up tail client gets 200 OK
+        const staleRes = await fetch(
+          `${server2.url}/v1/query?sql=${encodeURIComponent(sql)}&params=${encodeURIComponent("[1]")}&handle=${handle}&offset=${ancientSnapOffset}`
+        );
+        assert.equal(staleRes.status, 409);
 
         const tailRes = await fetch(
           `${server2.url}/v1/query?sql=${encodeURIComponent(sql)}&params=${encodeURIComponent("[1]")}&handle=${handle}&offset=${caughtUpTailOffset}`
@@ -850,7 +848,7 @@ describe("Live SQL Disk & Write-Amplification Hardening", () => {
 
     const isolatedErrors: Error[] = [];
     const manager = new LiveQueryManager({
-      store: new MemoryShapeLogStore(),
+      store: new SqliteShapeLogStore(":memory:"),
       snapshotProvider,
       maxQueryWorkBudget: 4,
       onQueryError: (_h, err) => isolatedErrors.push(err),
