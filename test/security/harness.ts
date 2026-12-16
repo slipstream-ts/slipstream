@@ -247,6 +247,11 @@ export interface TargetOptions {
   databaseUrl?: string;
   /** Extra flags for the Node binary (ignored when the server runs under Bun). */
   nodeArgs?: string[];
+  /**
+   * Run the server of another checkout of this repository (a path to its root), for example
+   * an older release, to start it on storage the present one will then take over.
+   */
+  root?: string;
   /** How long to wait for the first healthy answer. Default 30 s. */
   startTimeoutMs?: number;
   /**
@@ -375,7 +380,7 @@ export class TargetServer {
       inherited[key] = value;
     }
     const runtimeArgs = SERVER_RUNTIME === "node" ? (opts.nodeArgs ?? []) : [];
-    const proc = spawn(serverCommand(), [...runtimeArgs, path.join(REPO_ROOT, "src/cli.ts")], {
+    const proc = spawn(serverCommand(), [...runtimeArgs, path.join(opts.root ?? REPO_ROOT, "src/cli.ts")], {
       // Not the repo root: the CLI auto-discovers `electric.auth.ts` and `.env` in its cwd.
       cwd: storageDir,
       env: {

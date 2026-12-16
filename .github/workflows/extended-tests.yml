@@ -6,8 +6,9 @@ name: Extended tests & benchmarks
 # The fast suites (typecheck, npm test, bun test) live in ci.yml.
 #
 # - pull_request: quick fuzz + fault suites, the black-box security suite, the browser tests
-#   (headless Chromium), the performance gate (stored baselines; blocks), and an A/B benchmark
-#   of the PR against its base (posted to the job summary; informational, never blocks).
+#   (headless Chromium), a deploy onto the storage the base left, the performance gate (stored
+#   baselines; blocks), and an A/B benchmark of the PR against its base (posted to the job
+#   summary; informational, never blocks).
 # - nightly (schedule): 20x fuzz, 12-round fault injection, security suite with 20x fuzz,
 #   full benchmark, 30-minute soak.
 # - workflow_dispatch: run any of the above by hand, e.g. a 2-hour soak.
@@ -163,6 +164,63 @@ jobs:
         run: |
           node --test --test-concurrency=1 \
             test/security/real-browser.security.ts test/security/dashboard-browser.security.ts
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "${{ steps.pg.outputs.name }}" || true
+
+  upgrade:
+    name: Deploy onto the previous release's storage
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: jog
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install
+
+      # The release to upgrade from: the base of a pull request; otherwise this branch as it
+      # was a week ago, which is what a deployment that is updated weekly still runs.
+      - name: Check out the release to upgrade from
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch origin "${{ github.base_ref }}"
+            from=$(git rev-parse "origin/${{ github.base_ref }}")
+          else
+            from=$(git rev-list -1 --before="7 days ago" HEAD)
+            # Not from before the single-engine rewrite (December 11): a deploy cannot be
+            # taken back across it, live query clients would keep rows twice.
+            floor=7f96228839266e70d862b27abaf3dd3655ffcfc8
+            if [ -z "$from" ] || ! git merge-base --is-ancestor "$floor" "$from"; then from=$floor; fi
+          fi
+          git worktree add --detach "$RUNNER_TEMP/upgrade-from" "$from"
+          (cd "$RUNNER_TEMP/upgrade-from" && npm install)
+          echo "SECURITY_UPGRADE_FROM=$RUNNER_TEMP/upgrade-from" >> "$GITHUB_ENV"
+          echo "Upgrade from $(git log -1 --format='%h (%ad) %s' --date=short "$from")" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start Postgres 17 (wal_level=logical) on a private port
+        id: pg
+        run: |
+          name="electric-pg-${{ github.run_id }}-${{ github.job }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=password -e POSTGRES_DB=electric \
+            -p 127.0.0.1::5432 postgres:17 \
+            -c wal_level=logical -c max_replication_slots=50 -c max_wal_senders=50
+          port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+          for i in $(seq 1 60); do docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d electric >/dev/null 2>&1 && break; sleep 1; done
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "DATABASE_URL=postgresql://postgres:password@127.0.0.1:$port/electric" >> "$GITHUB_ENV"
+
+      # Starts that release, lets clients follow shapes and live queries, stops it, and starts
+      # this code on the storage it left; also as a rolling deploy, and as a deploy that is
+      # taken back. Fails when a server does not start, a client is made to start over, or a
+      # client holds other rows than Postgres. The Security job skips this file (it has no
+      # second checkout).
+      - name: Upgrade in place
+        run: node --test --test-concurrency=1 test/security/upgrade.security.ts
 
       - name: Stop Postgres
         if: always()
