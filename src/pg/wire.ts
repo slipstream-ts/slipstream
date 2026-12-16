@@ -210,12 +210,17 @@ function rowsFromArrays(
 ): Array<Record<string, string | null>> {
   if (!rows || rows.length === 0) return [];
   const names = (fields ?? []).map((f) => f.name);
+  // Every row starts as a copy of a template that already has each column as an own
+  // member (spread copies `__proto__` as a member too), so plain assignment is safe below
+  // and all rows share one shape.
+  const template: Record<string, string | null> = {};
+  for (const name of names) setOwn(template, name, null);
   const out = new Array<Record<string, string | null>>(rows.length);
   for (let r = 0; r < rows.length; r++) {
     const values = rows[r]!;
-    const obj: Record<string, string | null> = {};
+    const obj = { ...template };
     for (let i = 0; i < names.length; i++) {
-      setOwn(obj, names[i]!, (values[i] ?? null) as string | null);
+      obj[names[i]!] = (values[i] ?? null) as string | null;
     }
     out[r] = obj;
   }
