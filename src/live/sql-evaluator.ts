@@ -2943,8 +2943,12 @@ export function evaluateAggregateCall(
       // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
       if (matchingTuples.length === 0) return null;
       // A char(n) value is collected as Postgres prints it, with its padding.
+      // So is a row: its char(n) fields keep their padding, as in `SELECT ROW(ch)`.
       const padded =
-        firstArg !== undefined && (stringKindOf(firstArg, ctx) === "bpchar" || arrayStringKind(firstArg, ctx) === "bpchar");
+        firstArg !== undefined &&
+        (stringKindOf(firstArg, ctx) === "bpchar" ||
+          arrayStringKind(firstArg, ctx) === "bpchar" ||
+          ("RowExpr" in firstArg && firstArg.RowExpr !== undefined));
       if (isDistinct) {
         return values.map((v) =>
           padded && v.val !== null && v.val !== undefined ? evalPaddedText(firstArg, v.tuple, ctx) : (v.val ?? null)

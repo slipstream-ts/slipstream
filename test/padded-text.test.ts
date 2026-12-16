@@ -452,6 +452,43 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
       withValue: true,
     },
     valueQuery("SELECT min(id) AS id, json_agg(ch ORDER BY id) ->> 0 AS v FROM {t}"),
+    // A row collected by an aggregate keeps its char(n) field's padding.
+    // (/v1/query writes a row in JSON as {"elements": [...]}, on main too, so only the padding
+    // of the field is checked.)
+    valueQuery(`SELECT min(id) AS id, (json_agg(ROW(ch) ORDER BY id)::text LIKE '%"a  "%')::text AS v FROM {t} WHERE id = 1`),
+    valueQuery(`SELECT min(id) AS id, (jsonb_agg(ROW(ch, id) ORDER BY id)::text LIKE '%"a  "%')::text AS v FROM {t} WHERE id = 1`),
+    {
+      // (/v1/query sends a row as its list of fields, on main too.)
+      label: "live query of array_agg(ROW(ch))",
+      path: "/v1/query",
+      params: { sql: q("SELECT min(id) AS id, (array_agg(ROW(ch)))[1] AS v FROM {t} WHERE id = 1") },
+      truth: "SELECT id::text AS id, concat(ch) AS v FROM {t} WHERE id = 1",
+      withValue: true,
+    },
+    {
+      label: "live query of array_agg(ROW(ch)) with GROUP BY",
+      path: "/v1/query",
+      params: { sql: q("SELECT id, (array_agg(ROW(ch)))[1] AS v FROM {t} WHERE id = 1 GROUP BY id") },
+      truth: "SELECT id::text AS id, concat(ch) AS v FROM {t} WHERE id = 1",
+      withValue: true,
+    },
+    {
+      label: "live query of array_agg(DISTINCT ROW(ch))",
+      path: "/v1/query",
+      params: { sql: q("SELECT min(id) AS id, (array_agg(DISTINCT ROW(ch)))[1] AS v FROM {t} WHERE id = 1") },
+      truth: "SELECT id::text AS id, concat(ch) AS v FROM {t} WHERE id = 1",
+      withValue: true,
+    },
+    // char(n)[] membership in a subquery compares the elements as char(n).
+    query("SELECT t.id FROM {t} WHERE chs IN (SELECT t2.chs FROM {t} t2 WHERE t2.id = 1)"),
+    query("SELECT t.id FROM {t} WHERE chs = ANY (SELECT t2.chs FROM {t} t2 WHERE t2.id = 10)"),
+    query("SELECT t.id FROM {t} WHERE chs NOT IN (SELECT t2.chs FROM {t} t2 WHERE t2.id = 1 AND t2.chs IS NOT NULL)"),
+    // GROUP BY keys keep their varchar type for HAVING.
+    valueQuery("SELECT min(id) AS id, count(*)::text AS v FROM {t} GROUP BY ch, vc HAVING ch = vc"),
+    valueQuery("SELECT min(id) AS id, count(*)::text AS v FROM {t} GROUP BY ch, vc HAVING vc = ch"),
+    valueQuery("SELECT min(id) AS id, count(*)::text AS v FROM {t} GROUP BY ch, t HAVING ch = t"),
+    valueQuery("SELECT min(id) AS id, count(*)::text AS v FROM {t} GROUP BY ch, vc HAVING ch = vc OR count(*) > 100"),
+    valueQuery("SELECT min(id) AS id, count(*)::text AS v FROM {t} GROUP BY ch, vc HAVING vc = ch OR count(*) > 100"),
     valueQuery("SELECT min(id) AS id, string_agg(ch, ',' ORDER BY id) AS v FROM {t}"),
     // char(n)[] and varchar[] columns: elements of a char(n)[] lose their padding.
     shape("ch = ANY (chs)"),

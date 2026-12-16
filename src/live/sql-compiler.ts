@@ -4427,15 +4427,18 @@ function summarizeSubqueryStream(
   // A bpchar column of the subquery's output holds its padding (as Postgres prints it); its
   // values are compared without (#309). Scalar subqueries keep both, ARRAY(...) keeps the
   // padding (its elements are trimmed where compared), IN / ANY / ALL sets drop it.
+  // char(n)[] columns likewise: their elements are compared without the padding.
   const bpcharCols = subRel.outputColumns.flatMap((c, i) =>
-    isBpcharTypeName(c.typeName) ? [i] : []
+    isBpcharTypeName(c.typeName) || ["bpchar[]", "_bpchar"].includes(c.typeName?.toLowerCase() ?? "")
+      ? [i]
+      : []
   );
   const trimmed = (tup: TupleValues): TupleValues => {
     if (bpcharCols.length === 0) return tup;
     const out = tup.slice();
     for (const i of bpcharCols) {
       const v = out[i];
-      if (typeof v === "string") out[i] = trimBpcharText(v);
+      if (typeof v === "string" || Array.isArray(v)) out[i] = trimBpcharValue(v);
     }
     return out;
   };
@@ -4997,7 +5000,15 @@ function compileGroupByAndAggregates(
 
   // Build post-group `RowLayout` & AST key map
   const postSlots: ColumnSlot[] = [];
-  const bpcharGroups = groupExprs.map((ge) => stringKindOf(ge, preGroupCtx) === "bpchar");
+  // A group key keeps its string type: char(n) keys are held padded and read without the
+  // padding, and varchar ones keep `ch = vc` in HAVING comparing as char(n) (#309).
+  const groupStringTypes = groupExprs.map((ge): string | undefined => {
+    const k = stringKindOf(ge, preGroupCtx);
+    if (k === "bpchar" || k === "varchar") return k;
+    const ak = arrayStringKind(ge, preGroupCtx);
+    return ak === "bpchar" || ak === "varchar" ? `${ak}[]` : undefined;
+  });
+  const bpcharGroups = groupStringTypes.map((t) => t === "bpchar");
   const aggKeyToSlot = new Map<string, number>();
 
   for (let g = 0; g < groupCount; g++) {
@@ -5009,8 +5020,7 @@ function compileGroupByAndAggregates(
       tableAlias: colInfo.tableAlias,
       name: colInfo.name ?? `__group_${g}`,
       index: g,
-      // A char(n) group key is held padded and read without its padding (#309).
-      ...(bpcharGroups[g] ? { typeName: "bpchar" } : {}),
+      ...(groupStringTypes[g] !== undefined ? { typeName: groupStringTypes[g] } : {}),
     });
   }
 
