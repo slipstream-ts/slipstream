@@ -194,6 +194,15 @@ export function limit(
   check(t, value <= max, `${name} is ${value} ${unit}, over the limit of ${max}`, opts.gap);
 }
 
+/**
+ * Whether a time would fail `gate(..., { kind: "budget", tolerance, machine: true })`, before
+ * any re-check. For a test that measures again when a busy runner disturbed its first run.
+ */
+export function overBudget(name: string, raw: number, tolerance = 0.5): boolean {
+  const baseline = load()[name];
+  return baseline !== undefined && !UPDATE && roundTo3(raw * machineFactor) > baseline.value * (1 + tolerance);
+}
+
 /** Whether a time would be over a `limit(..., { machine: true })` of `max`, before any re-check. */
 export function overLimit(raw: number, max: number): boolean {
   return roundTo3(raw * machineFactor) > max;
