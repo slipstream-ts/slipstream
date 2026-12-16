@@ -20,6 +20,11 @@
  *   keeps a page on another origin out, even when that page knows the secret,
  * - a reloaded page (same URLs, the browser's cache in between) holds what Postgres holds,
  * - a page that was offline while rows changed catches up,
+ * - a hidden tab that was told to pause (`backgroundPauseDelayMs`) sends nothing while
+ *   hidden and catches up when it is shown again,
+ * - a shape deleted on the server under an open page is started over: with server-sent
+ *   events it is; with long polling the page asks for the first page the browser's cache
+ *   still holds, in a loop (#302, marked),
  * - the values the page holds are the values the same client holds in Node,
  * - over the server's own HTTPS port the browser speaks HTTP/2 and twelve shapes on
  *   twelve tables in one page each get their change at once. (Over plain HTTP a browser
@@ -39,7 +44,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { LiveQuery, Shape, ShapeStream } from "../../src/client/index.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { openAdmin, REPO_ROOT, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { knownGap, openAdmin, qs, REPO_ROOT, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { makeCertificates, opensslAvailable } from "./tls-certs.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -50,7 +55,12 @@ interface Page {
   reload(): Promise<unknown>;
   evaluate<T, A>(fn: (arg: A) => T | Promise<T>, arg: A): Promise<T>;
   waitForFunction(expression: string, arg?: unknown, options?: { timeout: number }): Promise<unknown>;
-  on(event: string, listener: (subject: { message?: string; text?: () => string; type?: () => string }) => void): void;
+  on(event: "pageerror", listener: (subject: { message?: string }) => void): void;
+  on(event: "request", listener: (subject: Requested) => void): void;
+  off(event: "request", listener: (subject: Requested) => void): void;
+}
+interface Requested {
+  url(): string;
 }
 interface DevTools {
   send(method: string): Promise<unknown>;
@@ -85,6 +95,7 @@ const skip = !pgAvailable ? "no Postgres" : !chromium ? "needs Playwright with C
 
 const SECRET = "real-browser-secret";
 const WAIT_MS = 10_000;
+const REPLACED_GAP = "#302: after a shape is replaced, the client asks for the first page the browser's cache still holds, in a loop";
 
 /** What the page keeps: one entry per opened shape or live query. */
 interface Opened {
@@ -95,6 +106,8 @@ interface Opened {
   liveSse: boolean;
   secret?: string;
   bearer?: string;
+  /** Stop asking this long after the tab is hidden (the client's `backgroundPauseDelayMs`). */
+  pauseDelayMs?: number;
 }
 
 type Admin = Awaited<ReturnType<typeof openAdmin>>;
@@ -120,8 +133,8 @@ describe("the packaged client in a real browser", { skip }, () => {
   let unavailable: string | undefined;
 
   /** A test that is skipped, with the reason, when the browser did not start. */
-  const inBrowser = (name: string, fn: () => void | Promise<void>): void => {
-    it(name, async (ctx) => {
+  const inBrowser = (name: string, fn: () => void | Promise<void>, options: { todo?: string } = {}): void => {
+    it(name, options, async (ctx) => {
       if (unavailable) return ctx.skip(unavailable);
       await fn();
     });
@@ -142,11 +155,11 @@ describe("the packaged client in a real browser", { skip }, () => {
         const onError = (err: unknown): void => void errors.push(String((err as Error)?.message ?? err));
         const headers = what.bearer ? { Authorization: `Bearer ${what.bearer}` } : undefined;
         if (what.kind === "shape") {
-          const stream = new w.client.ShapeStream({ url: what.url, params: what.params as never, liveSse: what.liveSse, secret: what.secret, headers, onError });
+          const stream = new w.client.ShapeStream({ url: what.url, params: what.params as never, liveSse: what.liveSse, secret: what.secret, headers, onError, backgroundPauseDelayMs: what.pauseDelayMs });
           const shape = new w.client.Shape(stream);
           w.held[name] = { rows: () => shape.currentRows, errors };
         } else {
-          const query = new w.client.LiveQuery({ url: what.url, sql: what.sql, liveSse: what.liveSse, secret: what.secret, headers, onError });
+          const query = new w.client.LiveQuery({ url: what.url, sql: what.sql, liveSse: what.liveSse, secret: what.secret, headers, onError, backgroundPauseDelayMs: what.pauseDelayMs });
           w.held[name] = { rows: () => query.rows, errors };
         }
       },
@@ -391,6 +404,111 @@ describe("the packaged client in a real browser", { skip }, () => {
     ];
     assert.deepEqual(problems.filter(Boolean), []);
   });
+
+  inBrowser("a hidden tab stops asking the server, and holds what Postgres holds once it is shown again", async () => {
+    await loadPage();
+    const asked: string[] = [];
+    const listen = (req: Requested): void => void (req.url().includes(`:${plain.port}/v1/`) && asked.push(req.url()));
+    page.on("request", listen);
+    try {
+      await open("hidden", { kind: "shape", url: shapeUrl(), params: { table: t, where: "id <= 12" }, liveSse: false, secret: SECRET, pauseDelayMs: 0 });
+      await open("hidden-sse", { kind: "shape", url: shapeUrl(), params: { table: t, where: "id > 12" }, liveSse: true, secret: SECRET, pauseDelayMs: 0 });
+      await open("hidden-live", { kind: "live", url: queryUrl(), sql: `SELECT id, v FROM "${t}" WHERE id <= 3`, liveSse: false, secret: SECRET, pauseDelayMs: 0 });
+      const truths: Array<[string, string]> = [
+        ["hidden", `SELECT id, v FROM "${t}" WHERE id <= 12`],
+        ["hidden-sse", `SELECT id, v FROM "${t}" WHERE id > 12`],
+        ["hidden-live", `SELECT id, v FROM "${t}" WHERE id <= 3`],
+      ];
+      for (const [name, truth] of truths) assert.equal(await difference(name, truth, ["id", "v"]), undefined, `${name} at first sync`);
+      // A headless browser never hides a tab by itself, so the page is told it is hidden the way a browser tells it.
+      const show = (state: "hidden" | "visible"): Promise<void> =>
+        page.evaluate((state) => {
+          Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, state);
+      await show("hidden");
+      await sleep(300);
+      const before = new Map<string, string>();
+      for (const [name] of truths) before.set(name, canon((await held(name)).rows, ["id", "v"]));
+      asked.length = 0;
+      await admin.query(`UPDATE "${t}" SET v = 'while hidden'`);
+      await admin.query(`INSERT INTO "${t}" VALUES (31, 'while hidden')`);
+      await sleep(2_500);
+      assert.deepEqual(asked.map((url) => new URL(url).pathname), [], "the hidden tab went on asking the server");
+      for (const [name] of truths) assert.equal(canon((await held(name)).rows, ["id", "v"]), before.get(name), `${name} changed while the tab was hidden`);
+      await show("visible");
+      const problems: string[] = [];
+      for (const [name, truth] of truths) {
+        const diff = await difference(name, truth, ["id", "v"]);
+        if (diff) problems.push(`${name} after the tab was shown again: ${diff}`);
+      }
+      assert.deepEqual(problems, []);
+    } finally {
+      page.off("request", listen);
+    }
+  });
+
+  /**
+   * Deletes shapes on the server while the page holds them, twice, with writes around each delete.
+   * Returns what the page then holds wrongly, and how many handles it asked with per shape.
+   */
+  async function deletedUnderThePage(wheres: Record<string, { where: string; liveSse: boolean }>, base: number, waitMs: number): Promise<string[]> {
+    await loadPage();
+    const handles = new Map<string, Set<string>>();
+    const listen = (req: Requested): void => {
+      const url = new URL(req.url());
+      const handle = url.searchParams.get("handle");
+      const where = url.searchParams.get("where");
+      if (handle && where) handles.set(where, (handles.get(where) ?? new Set()).add(handle));
+    };
+    page.on("request", listen);
+    try {
+      for (const [name, { where, liveSse }] of Object.entries(wheres)) await open(`gone-${name}`, { kind: "shape", url: shapeUrl(), params: { table: t, where }, liveSse, secret: SECRET });
+      const check = async (stage: string, wait: number): Promise<string[]> => {
+        const out: string[] = [];
+        for (const [name, { where }] of Object.entries(wheres)) {
+          const diff = await difference(`gone-${name}`, `SELECT id, v FROM "${t}" WHERE ${where}`, ["id", "v"], wait);
+          if (diff) out.push(`${stage}, ${name}: ${diff}`);
+        }
+        return out;
+      };
+      assert.deepEqual(await check("at first sync", WAIT_MS), []);
+      const problems: string[] = [];
+      for (let round = 0; round < 2; round++) {
+        await admin.query(`UPDATE "${t}" SET v = 'before delete ${base + round}' WHERE id IN (1, 2, 13, 14)`);
+        for (const { where } of Object.values(wheres)) {
+          // A shape the page did not ask for again after the last delete is not there to delete: 404.
+          const res = await request(plain.port, `/v1/shape?${qs({ table: t, where, secret: SECRET })}`, { method: "DELETE" });
+          assert.ok(res.status < 300 || (round > 0 && res.status === 404), `DELETE /v1/shape answered ${res.status}`);
+        }
+        await admin.query(`DELETE FROM "${t}" WHERE id = ${base + round - 1}`);
+        await admin.query(`INSERT INTO "${t}" VALUES (${base + round}, 'after delete')`);
+        await admin.query(`UPDATE "${t}" SET v = 'after delete ${base + round}' WHERE id IN (2, 14)`);
+        problems.push(...(await check(`after delete ${round + 1}`, waitMs)));
+      }
+      for (const [name, { where }] of Object.entries(wheres)) {
+        const seen = handles.get(where)?.size ?? 0;
+        if (seen < 2) problems.push(`${name}: the page asked with ${seen} handle(s), so the delete did not make it start over`);
+      }
+      return problems;
+    } finally {
+      page.off("request", listen);
+    }
+  }
+
+  inBrowser("a shape followed by server-sent events that is deleted on the server is started over by the page", async () => {
+    assert.deepEqual(await deletedUnderThePage({ sse: { where: "id > 11", liveSse: true } }, 40, WAIT_MS), []);
+  });
+
+  // The browser's own cache still holds the first page of the deleted shape, and the client asks for exactly that page.
+  inBrowser(
+    "a shape followed by long polling that is deleted on the server is started over by the page",
+    async () => {
+      const wheres = { poll: { where: "id <= 11", liveSse: false }, subquery: { where: `id IN (SELECT id FROM "${o}")`, liveSse: false } };
+      assert.deepEqual(await deletedUnderThePage(wheres, 50, 4_000), []);
+    },
+    knownGap(REPLACED_GAP),
+  );
 
   inBrowser("the page holds the values the same client holds in Node", async () => {
     await loadPage();
