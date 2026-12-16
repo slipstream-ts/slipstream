@@ -251,34 +251,33 @@ describe("the packaged client in a real browser", { skip }, () => {
     const join = `SELECT t.id, t.v FROM "${t}" t JOIN "${o}" o ON o.id = t.id`;
     const count = `SELECT count(*) AS n FROM "${t}" WHERE id > 10`;
     const sub = `id IN (SELECT id FROM "${o}")`;
-    for (const liveSse of [false, true]) {
-      const s = liveSse ? "sse" : "poll";
-      await open(`all-${s}`, { kind: "shape", url: shapeUrl(), params: { table: t }, liveSse, secret: SECRET });
-      await open(`where-${s}`, { kind: "shape", url: shapeUrl(), params: { table: t, where: "id > 15" }, liveSse, secret: SECRET });
-      // The page's origin may open six connections to the server; SSE holds one per shape.
-      if (!liveSse) await open(`sub-${s}`, { kind: "shape", url: shapeUrl(), params: { table: t, where: sub }, liveSse, secret: SECRET });
-      if (!liveSse) await open(`join-${s}`, { kind: "live", url: queryUrl(), sql: join, liveSse, secret: SECRET });
-      await open(`count-${s}`, { kind: "live", url: queryUrl(), sql: count, liveSse, secret: SECRET });
+    const problems: string[] = [];
+    // One page load per transport, five connections each: a browser opens six to an origin over
+    // plain HTTP, and a seventh request would wait for one of the others to come back.
+    for (const [round, liveSse] of [false, true].entries()) {
+      const s = liveSse ? "server-sent events" : "long polling";
+      await loadPage();
+      await open("all", { kind: "shape", url: shapeUrl(), params: { table: t }, liveSse, secret: SECRET });
+      await open("where", { kind: "shape", url: shapeUrl(), params: { table: t, where: "id > 15" }, liveSse, secret: SECRET });
+      await open("sub", { kind: "shape", url: shapeUrl(), params: { table: t, where: sub }, liveSse, secret: SECRET });
+      await open("join", { kind: "live", url: queryUrl(), sql: join, liveSse, secret: SECRET });
+      await open("count", { kind: "live", url: queryUrl(), sql: count, liveSse, secret: SECRET });
+      const check = async (stage: string): Promise<void> => {
+        const note = (name: string, diff: string | undefined): void => void (diff && problems.push(`${s}, ${stage}, ${name}: ${diff}`));
+        note("shape", await difference("all", `SELECT id, v FROM "${t}"`, ["id", "v"]));
+        note("shape with a filter", await difference("where", `SELECT id, v FROM "${t}" WHERE id > 15`, ["id", "v"]));
+        note("shape with a subquery", await difference("sub", `SELECT id, v FROM "${t}" WHERE ${sub}`, ["id", "v"]));
+        note("join", await difference("join", join, ["id", "v"]));
+        note("count", await difference("count", count, ["n"]));
+      };
+      await check("at first sync");
+      await admin.query(`INSERT INTO "${t}" VALUES (${21 + 2 * round}, 'new'), (${22 + 2 * round}, 'new')`);
+      await admin.query(`UPDATE "${t}" SET v = 'changed ${round}' WHERE id IN (2, 16)`);
+      await admin.query(`DELETE FROM "${t}" WHERE id IN (${round === 0 ? "4, 17" : "7, 18"})`);
+      await admin.query(`INSERT INTO "${o}" VALUES (${round === 0 ? "8), (21" : "10), (23"})`);
+      await admin.query(`DELETE FROM "${o}" WHERE id = ${round === 0 ? 6 : 8}`);
+      await check("after writes");
     }
-    const check = async (stage: string): Promise<string[]> => {
-      const out: string[] = [];
-      const note = (name: string, diff: string | undefined): void => void (diff && out.push(`${stage}, ${name}: ${diff}`));
-      for (const s of ["poll", "sse"]) {
-        note(`shape (${s})`, await difference(`all-${s}`, `SELECT id, v FROM "${t}"`, ["id", "v"]));
-        note(`shape with a filter (${s})`, await difference(`where-${s}`, `SELECT id, v FROM "${t}" WHERE id > 15`, ["id", "v"]));
-        note(`count (${s})`, await difference(`count-${s}`, count, ["n"]));
-      }
-      note("shape with a subquery (poll)", await difference("sub-poll", `SELECT id, v FROM "${t}" WHERE ${sub}`, ["id", "v"]));
-      note("join (poll)", await difference("join-poll", join, ["id", "v"]));
-      return out;
-    };
-    const problems = await check("at first sync");
-    await admin.query(`INSERT INTO "${t}" VALUES (21, 'new'), (22, 'new')`);
-    await admin.query(`UPDATE "${t}" SET v = 'changed' WHERE id IN (2, 16)`);
-    await admin.query(`DELETE FROM "${t}" WHERE id IN (4, 17)`);
-    await admin.query(`INSERT INTO "${o}" VALUES (8), (21)`);
-    await admin.query(`DELETE FROM "${o}" WHERE id = 6`);
-    problems.push(...(await check("after writes")));
     assert.deepEqual(problems, []);
   });
 
