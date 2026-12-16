@@ -18,13 +18,21 @@
  *
  * The packaged client is checked too: no value it hands out may have a prototype that
  * came from the data, and `Object.prototype` must be what it was.
+ *
+ * A second part is about access rules. An auth file names the tables a caller may read.
+ * A table that is not named must be refused, also when its name is `constructor` or
+ * `toString`, for which a lookup in a plain object finds something.
  */
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { LiveQuery, Shape, ShapeStream } from "../../src/client/index.ts";
 import { probeLivePostgres } from "../live-pg.ts";
-import { brief, knownGap, openAdmin, qs, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
+import { brief, knownGap, openAdmin, qs, REPO_ROOT, request, rowsOf, sleep, TargetServer, uniqueTag } from "./harness.ts";
 import { ShapeMirror } from "./mirror.ts";
 
 const pgAvailable = await probeLivePostgres();
@@ -387,4 +395,112 @@ describe("names every JavaScript object has, as values, JSON members and column 
     assert.match(health, /"status":"active"/);
     assert.equal(server.alive(), true);
   });
+});
+
+const POLICY_GAP = `a table that the policies do not name is served in full when its name is one every object has (${ISSUE})`;
+const TABLE_NAMES = ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__", "isPrototypeOf"];
+
+describe("tables with such names are refused by access rules that do not name them", { skip: !pgAvailable && "no Postgres" }, () => {
+  let admin: Admin;
+  let hooked: TargetServer;
+  let declared: TargetServer;
+  let dir: string;
+  const tag = uniqueTag();
+  const allowed = `pn_ok_${tag}`;
+  const unlisted = `pn_no_${tag}`;
+  const SECRET = `secret-${tag}`;
+  const entry = pathToFileURL(path.join(REPO_ROOT, "src/index.ts")).href;
+
+  const ask = (server: TargetServer, target: string) => request(server.port, target, { timeoutMs: 15_000 });
+  const leaks = (body: string) => body.includes(SECRET);
+
+  before(async () => {
+    if (!pgAvailable) return;
+    admin = await openAdmin();
+    await admin.query(`CREATE TABLE "${allowed}" (id int PRIMARY KEY, org int NOT NULL, name text NOT NULL, hidden text)`);
+    await admin.query(`INSERT INTO "${allowed}" VALUES (1, 1, 'mine', '${SECRET}'), (2, 2, 'theirs', '${SECRET}')`);
+    await admin.query(`CREATE TABLE "${unlisted}" (id int PRIMARY KEY, body text)`);
+    await admin.query(`INSERT INTO "${unlisted}" VALUES (1, '${SECRET}')`);
+    for (const name of TABLE_NAMES) {
+      await admin.query(`DROP TABLE IF EXISTS public."${name}"`);
+      await admin.query(`CREATE TABLE public."${name}" (id int PRIMARY KEY, body text)`);
+      await admin.query(`INSERT INTO public."${name}" VALUES (1, '${SECRET}')`);
+    }
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "electric-sec-names-"));
+    // The rules as a hook that returns one policy per permitted table.
+    const hookFile = path.join(dir, `hook.${tag}.ts`);
+    fs.writeFileSync(
+      hookFile,
+      `import { defineAuth } from ${JSON.stringify(entry)};
+export default defineAuth({
+  query: () => ({ tablePolicies: { ${JSON.stringify(allowed)}: { columns: ["id", "org", "name"], where: { sql: "org = $1", params: [1] } } } }),
+});
+`
+    );
+    // The same rules in the declared form.
+    const tablesFile = path.join(dir, `tables.${tag}.ts`);
+    fs.writeFileSync(
+      tablesFile,
+      `import { defineAuth } from ${JSON.stringify(entry)};
+export default defineAuth({
+  authenticate: () => ({ org: 1 }),
+  tables: { ${JSON.stringify(allowed)}: { where: (user) => ({ org: user.org }), columns: ["id", "org", "name"] } },
+});
+`
+    );
+    hooked = await TargetServer.start({ env: { ELECTRIC_AUTH: hookFile } });
+    declared = await TargetServer.start({ env: { ELECTRIC_AUTH: tablesFile } });
+  });
+
+  after(async () => {
+    await hooked?.stop();
+    await declared?.stop();
+    await hooked?.dropReplicationObjects(admin).catch(() => {});
+    await declared?.dropReplicationObjects(admin).catch(() => {});
+    for (const name of TABLE_NAMES) await admin?.query(`DROP TABLE IF EXISTS public."${name}"`).catch(() => {});
+    await admin?.query(`DROP TABLE IF EXISTS "${allowed}", "${unlisted}"`).catch(() => {});
+    await admin?.close();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const [form, server] of [["a hook that returns policies", () => hooked], ["declared tables", () => declared]] as const) {
+    it(`${form}: the permitted table is answered with the permitted rows and columns`, async () => {
+      const res = await ask(server(), `/v1/query?${qs({ sql: `SELECT id, name FROM "${allowed}"`, offset: "-1" })}`);
+      assert.equal(res.status, 200, brief(res.body));
+      const rows = (JSON.parse(res.body) as Array<{ value?: { id: unknown } }>).filter((m) => m.value).map((m) => String(m.value!.id));
+      assert.deepEqual(rows, ["1"]);
+      const hidden = await ask(server(), `/v1/query?${qs({ sql: `SELECT id, hidden FROM "${allowed}"`, offset: "-1" })}`);
+      assert.ok(!leaks(hidden.body), `a column outside the policy was served: ${hidden.status} ${brief(hidden.body)}`);
+    });
+
+    it(`${form}: a table that is not named is refused`, async () => {
+      const res = await ask(server(), `/v1/query?${qs({ sql: `SELECT id, body FROM "${unlisted}"`, offset: "-1" })}`);
+      assert.ok(res.status >= 400 && res.status < 500, `${res.status} ${brief(res.body)}`);
+      assert.ok(!leaks(res.body));
+    });
+
+    for (const name of TABLE_NAMES) {
+      const gap = form === "a hook that returns policies" ? knownGap(POLICY_GAP) : {};
+      it(`${form}: a live query on the table "${name}" is refused`, gap, async () => {
+        const plain = await ask(server(), `/v1/query?${qs({ sql: `SELECT id, body FROM "${name}"`, offset: "-1" })}`);
+        const joined = await ask(server(), `/v1/query?${qs({ sql: `SELECT a.id, s.body FROM "${allowed}" a JOIN "${name}" s ON s.id = a.id`, offset: "-1" })}`);
+        const inFilter = await ask(server(), `/v1/query?${qs({ sql: `SELECT id, name FROM "${allowed}" WHERE EXISTS (SELECT 1 FROM "${name}" s WHERE s.body LIKE 'secret-%')`, offset: "-1" })}`);
+        const found: string[] = [];
+        if (leaks(plain.body)) found.push(`the table itself: ${plain.status} ${brief(plain.body, 120)}`);
+        if (leaks(joined.body)) found.push(`in a join: ${joined.status} ${brief(joined.body, 120)}`);
+        for (const [what, res] of [["the table itself", plain], ["in a join", joined], ["in a filter", inFilter]] as const) {
+          if (res.status < 400 || res.status >= 500) found.push(`${what}: status ${res.status} where a refusal was due`);
+        }
+        assert.deepEqual(found, []);
+      });
+    }
+  }
+
+  for (const name of TABLE_NAMES) {
+    it(`declared tables: a shape on the table "${name}" is refused`, async () => {
+      const res = await ask(declared, `/v1/shape?${qs({ table: name, offset: "-1" })}`);
+      assert.ok(!leaks(res.body), `${res.status} ${brief(res.body, 120)}`);
+      assert.ok(res.status >= 400 && res.status < 500, `status ${res.status}`);
+    });
+  }
 });
