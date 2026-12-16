@@ -820,7 +820,7 @@ export function compileLiveSqlCircuit(options: {
     graph,
     columns: compiled.outputColumns,
     hasOrderBy: Boolean(outComparator),
-    planSignature: `v5:${planRecorder.tokens.join(";")}`,
+    planSignature: `v6:${planRecorder.tokens.join(";")}`,
     usesAlgebraicExtrema: planRecorder.usesAlgebraicExtrema,
     usesTopK: planRecorder.usesTopK,
     sharedRightTables,
@@ -2048,8 +2048,30 @@ function compileSetOperation(
 
   const op = stmt.op;
   const isAll = Boolean(stmt.all);
-  // char(n) columns are equal without their padding: 'a'::char(2) UNION 'a'::char(3) is one row.
-  const bpcharSetCols = left.outputColumns.map((c) => isBpcharTypeName(c.typeName));
+  // The output column takes the first typed branch's string type. Under text or varchar a
+  // char(n) value of the right branch is converted and loses its padding ('a'::text UNION
+  // 'a'::char(3) is one row, 'a'); under char(n) the values are equal without their padding
+  // ('a'::char(2) UNION 'a'::char(3) is one row).
+  const TEXTLIKE = new Set(["text", "varchar", "character varying", "name"]);
+  const rightToText = left.outputColumns.map(
+    (c, i) =>
+      TEXTLIKE.has(c.typeName?.toLowerCase() ?? "") && isBpcharTypeName(right.outputColumns[i]?.typeName)
+  );
+  const bpcharSetCols = left.outputColumns.map(
+    (c, i) =>
+      isBpcharTypeName(c.typeName) || (c.typeName === undefined && isBpcharTypeName(right.outputColumns[i]?.typeName))
+  );
+  const rightStream: ScopedStream = rightToText.some(Boolean)
+    ? right.stream.pipe(
+        map(([corrKey, tuple]) => {
+          const next = [...tuple];
+          for (let i = 0; i < colCount; i++) {
+            if (rightToText[i] && typeof next[i] === "string") next[i] = trimBpcharText(next[i] as string);
+          }
+          return [corrKey, next] as KeyValue<string, TupleValues>;
+        })
+      )
+    : right.stream;
   const setRowKey = (proj: TupleValues): string =>
     canonicalTupleKey(
       bpcharSetCols.some(Boolean)
@@ -2060,7 +2082,7 @@ function compileSetOperation(
   // Fast path for `UNION ALL`: direct Z-set sum (`concat`)!
   let combinedStream: ScopedStream;
   if (op === "SETOP_UNION" && isAll) {
-    combinedStream = left.stream.pipe(concat(right.stream));
+    combinedStream = left.stream.pipe(concat(rightStream));
   } else {
     const interner = new TupleInterner<KeyValue<string, TupleValues>>();
     const leftTagged = left.stream.pipe(
@@ -2073,7 +2095,7 @@ function compileSetOperation(
         ] as KeyValue<string, [number, string, TupleValues]>;
       })
     );
-    const rightTagged = right.stream.pipe(
+    const rightTagged = rightStream.pipe(
       map(([corrKey, tuple]) => {
         const proj = tuple.slice(0, colCount);
         const rowKey = setRowKey(proj);
@@ -3832,7 +3854,7 @@ function tryIndexedMembership(
   // Older handles keep using their persisted set summary until the next
   // natural rebuild. Do not force a fresh Postgres snapshot during rollout.
   if (env.ivmBinding.rehydrateExistingState &&
-      !env.ivmBinding.persistedPlanSignature?.startsWith("v5:D1;")) return null;
+      !env.ivmBinding.persistedPlanSignature?.startsWith("v6:D1;")) return null;
 
   const sl = where.SubLink;
   if (sl.subLinkType !== "ANY_SUBLINK" || sl.operName?.length || !sl.testexpr) return null;

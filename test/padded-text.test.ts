@@ -265,6 +265,21 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     rowsWhere("chs[1] = 'a'"),
     valueOf("to_json(chs) ->> 0"),
     valueOf("to_json(chs[1:1]) ->> 0"),
+    // Under a text-typed first branch a char(n) value is converted and loses its padding.
+    valueQuery("SELECT count(*) AS id, 'x' AS v FROM (SELECT 'a'::text AS c FROM {t} WHERE id = 10 UNION SELECT 'a'::char(3) FROM {t} WHERE id = 10) s"),
+    valueQuery("SELECT count(*) AS id, 'x' AS v FROM (SELECT 'a'::text AS c FROM {t} WHERE id = 10 INTERSECT SELECT 'a'::char(3) FROM {t} WHERE id = 10) s"),
+    valueQuery("SELECT count(*) AS id, 'x' AS v FROM (SELECT t AS c FROM {t} EXCEPT SELECT ch FROM {t}) s"),
+    valueQuery("SELECT min(id) AS id, max(c) AS v FROM (SELECT 'b'::text AS c, 1 AS id FROM {t} WHERE id = 10 UNION SELECT 'a'::char(3), 2 FROM {t} WHERE id = 10) s WHERE c = 'a'"),
+    // LIKE against a subquery sees the tested value's padding.
+    rowsWhere("ch LIKE ANY (SELECT 'a  '::text FROM {u})"),
+    rowsWhere("ch LIKE ALL (SELECT 'a  '::text FROM {u})"),
+    // Containment and overlap of char(n)[] ignore element padding.
+    rowsWhere(`chs @> '{"a  "}'::char(3)[]`),
+    rowsWhere(`chs <@ '{"a  ", "zz"}'::char(3)[]`),
+    rowsWhere(`chs && '{"a  "}'::char(3)[]`),
+    rowsWhere(`chs @> '{"a "}'`),
+    // Collection aggregates of char(n)[] keep the padding.
+    valueQuery("SELECT min(id) AS id, json_agg(chs ORDER BY id) -> 0 ->> 0 AS v FROM {t} WHERE ch IS NOT NULL"),
     // Whole char(n)[] comparisons compare the elements as bpchar.
     shape("chs = ARRAY[ch, 'zz']"),
     rowsWhere("chs = ARRAY[ch, 'zz']"),

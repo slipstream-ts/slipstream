@@ -1761,8 +1761,11 @@ export function evalSubLinkResult(
     return isAll;
   }
 
-  const rawLhs = evalSqlExpr(subLink.testexpr, tuple, ctx);
   const rawOp = extractQualifiedNameLast(subLink.operName) || "=";
+  // A pattern operator (LIKE, ~) sees the tested char(n) value with its padding.
+  const rawLhs = PATTERN_OPS.has(rawOp)
+    ? evalPaddedText(subLink.testexpr, tuple, ctx)
+    : evalSqlExpr(subLink.testexpr, tuple, ctx);
   const op = normalizeComparisonOp(rawOp);
   const plan = op ? subLinkBpcharPlan(subLink, ctx) : undefined;
   const lhs = plan ? trimFields(rawLhs, plan.lhs) : rawLhs;
@@ -2044,7 +2047,8 @@ function evalAExpr(
     ? evalPaddedText(expr.lexpr, tuple, ctx)
     : evalSqlExpr(expr.lexpr, tuple, ctx);
   const r = evalSqlExpr(expr.rexpr, tuple, ctx);
-  if (normalizeComparisonOp(opName)) {
+  // Containment and overlap of char(n)[] compare elements without their padding too.
+  if (normalizeComparisonOp(opName) || opName === "@>" || opName === "<@" || opName === "&&") {
     const [lc, rc] = bpcharOperands(expr.lexpr, expr.rexpr, l, r, ctx);
     return evalBinaryOperator(opName, lc, rc);
   }
@@ -2878,7 +2882,8 @@ export function evaluateAggregateCall(
       // Note: PostgreSQL `ARRAY_AGG` and `JSON_AGG` INCLUDE NULL elements (returning NULL only if 0 input rows)!
       if (matchingTuples.length === 0) return null;
       // A char(n) value is collected as Postgres prints it, with its padding.
-      const padded = firstArg !== undefined && stringKindOf(firstArg, ctx) === "bpchar";
+      const padded =
+        firstArg !== undefined && (stringKindOf(firstArg, ctx) === "bpchar" || arrayStringKind(firstArg, ctx) === "bpchar");
       if (isDistinct) {
         return values.map((v) =>
           padded && v.val !== null && v.val !== undefined ? evalPaddedText(firstArg, v.tuple, ctx) : (v.val ?? null)
