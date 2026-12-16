@@ -5008,7 +5008,8 @@ function compileGroupByAndAggregates(
     const ak = arrayStringKind(ge, preGroupCtx);
     return ak === "bpchar" || ak === "varchar" ? `${ak}[]` : undefined;
   });
-  const bpcharGroups = groupStringTypes.map((t) => t === "bpchar");
+  // char(n) and char(n)[] keys are sent as Postgres prints them, with their padding.
+  const bpcharGroups = groupStringTypes.map((t) => t === "bpchar" || t === "bpchar[]");
   const aggKeyToSlot = new Map<string, number>();
 
   for (let g = 0; g < groupCount; g++) {

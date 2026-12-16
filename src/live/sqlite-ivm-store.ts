@@ -47,6 +47,7 @@ import {
   evalSqlExpr,
   evalOutputExpr,
   stringKindOf,
+  arrayStringKind,
   evalSqlPredicate,
   looksLikeTimestamp,
   normalizePgTimestamp,
@@ -2595,7 +2596,9 @@ export function createSqliteAlgebraicGroupByOperator(options: {
     chargeMaterializedState,
   } = options;
   const groupCount = groupExprs.length;
-  const paddedGroups = groupExprs.map((ge) => stringKindOf(ge, preGroupCtx) === "bpchar");
+  const paddedGroups = groupExprs.map(
+    (ge) => stringKindOf(ge, preGroupCtx) === "bpchar" || arrayStringKind(ge, preGroupCtx) === "bpchar"
+  );
   const aggCount = specs.length;
   const corrCount = corrIndicesInInput.length;
   const postWidth = groupCount + aggCount + corrCount;

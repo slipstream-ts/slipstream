@@ -458,6 +458,27 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT min(id) AS id, (json_agg(ROW(ch) ORDER BY id)::text LIKE '%"a  "%')::text AS v FROM {t} WHERE id = 1`),
     valueQuery(`SELECT min(id) AS id, (jsonb_agg(ROW(ch, id) ORDER BY id)::text LIKE '%"a  "%')::text AS v FROM {t} WHERE id = 1`),
     {
+      label: "live query of GROUP BY chs",
+      path: "/v1/query",
+      params: { sql: q("SELECT min(id) AS id, chs AS v FROM {t} WHERE chs IS NOT NULL GROUP BY chs") },
+      truth: "SELECT min(id)::text AS id, array_to_string(chs, ',', '') AS v FROM {t} WHERE chs IS NOT NULL GROUP BY chs",
+      withValue: true,
+    },
+    {
+      label: "live query of GROUP BY chs with an aggregate list",
+      path: "/v1/query",
+      params: { sql: q("SELECT min(id) AS id, chs AS v, array_agg(id) AS ids FROM {t} WHERE chs IS NOT NULL GROUP BY chs") },
+      truth: "SELECT min(id)::text AS id, array_to_string(chs, ',', '') AS v FROM {t} WHERE chs IS NOT NULL GROUP BY chs",
+      withValue: true,
+    },
+    // NULLIF(varchar, 'b') is text (varchar = unknown resolves to texteq), so it compares
+    // with char(n) as text.
+    rowsWhere("ch = nullif(vc, 'b')"),
+    rowsWhere("nullif(vc, 'b') = ch"),
+    rowsWhere("ch = nullif(ch, 'b')"),
+    shape("ch = nullif(vc, 'b')"),
+    shape("ch = nullif(ch, 'b')"),
+    {
       // (/v1/query sends a row as its list of fields, on main too.)
       label: "live query of array_agg(ROW(ch))",
       path: "/v1/query",
