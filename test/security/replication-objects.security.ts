@@ -100,6 +100,8 @@ interface Outcome {
   /** Times the server logged a failed replication stream after the change. */
   retries: number;
   alive: boolean;
+  /** The end of the server's output when it exited, to explain a failure on another machine. */
+  lastWords: string;
 }
 
 function difference(mirror: ShapeMirror, truth: string[]): string | undefined {
@@ -180,7 +182,8 @@ describe("the publication is changed under the running server", { skip: !pgAvail
         }
       }
       const retries = server.logs().slice(logBefore).split("replication stream failed").length - 1;
-      return { applicationErrors, wrong, healthyWhileStale, retries, alive: server.alive() };
+      const alive = server.alive();
+      return { applicationErrors, wrong, healthyWhileStale, retries, alive, lastWords: alive ? "" : server.logs().slice(-1500) };
     } finally {
       if (server) {
         await server.stop().catch(() => {});
@@ -217,7 +220,7 @@ describe("the publication is changed under the running server", { skip: !pgAvail
       it("the application's statements keep working and the server keeps running", () => {
         const outcome = outcomeOf(scenario);
         assert.deepEqual(outcome.applicationErrors, []);
-        assert.ok(outcome.alive, "the server exited");
+        assert.ok(outcome.alive, `the server exited. Its last output:\n${outcome.lastWords}`);
       });
 
       for (const client of CLIENTS) {

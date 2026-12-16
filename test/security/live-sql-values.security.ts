@@ -39,6 +39,7 @@ const GAP = {
   casts: `the cast is ignored ${ISSUE}`,
   format: `a computed timestamp is delivered in another format than a stored one, or with less precision ${ISSUE}`,
   collate: `an expression with a COLLATE clause gives NULL ${ISSUE}`,
+  unknownSyntax: `a kind of expression the engine does not know gives NULL on every row, where a function it does not know is refused ${ISSUE}`,
   ordering: `text is ordered and compared by code point, not in the database's collation, so ORDER BY with LIMIT returns other rows ${ISSUE}`,
   overflow: `an expression Postgres rejects (out of range) is answered with a value, or with a 5xx ${ISSUE}`,
   caseMapping: `upper(), lower() and initcap() use full Unicode case mapping where the database maps one character to one (ß, ligatures, İ, a final Σ), and initcap() treats accented letters as word breaks ${ISSUE_TEXT}`,
@@ -206,6 +207,15 @@ const CASES: Case[] = [
   where("length(s) > 5"),
   where("s IS DISTINCT FROM 'apple'"),
   where(`s COLLATE "C" > 'B'`, "collate"),
+  // Syntax that is not a function call or an operator: each is its own kind of node for the parser.
+  value("current_user", "unknownSyntax"),
+  value("current_catalog", "unknownSyntax"),
+  value("s IS JSON", "unknownSyntax"),
+  value("make_date(year => 2024, month => 1, day => j)", "unknownSyntax"),
+  value("(ROW(i, s)).f1", "unknownSyntax"),
+  value(`('{"a": 1}'::jsonb)['a']`, "unknownSyntax"),
+  where("current_user IS NOT NULL", "unknownSyntax"),
+  where("s IS NOT JSON", "unknownSyntax"),
   // Dates and times.
   value("d"),
   value("d::text"),
