@@ -1256,10 +1256,11 @@ function regexReplaceUnsliced(
     if (caps === null) break;
     const start = caps[0]!;
     const end = caps[1]!;
-    // The result so far plus the untouched rest must fit in one value (checked before
-    // anything is built); only the new piece counts as newly built.
+    // The result so far must fit in one value (checked before the piece is built; later
+    // matches may shrink the rest, so the tail is checked once at the end). Only the new
+    // piece counts as newly built.
     const pieceLen = start - copiedTo + expandedLength(parts, caps);
-    checkValueSize(outLen + pieceLen + (s.length - end), "regexp_replace()");
+    checkValueSize(outLen + pieceLen, "regexp_replace()");
     chargeBuiltValue(pieceLen, "regexp_replace()");
     const piece = s.slice(copiedTo, start) + expandReplacement(parts, s, caps);
     outLen += piece.length;

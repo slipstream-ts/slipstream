@@ -168,6 +168,20 @@ describe("live SQL regular expressions never backtrack", () => {
     );
   });
 
+  it("checks a global replacement against what it builds, not the input it has yet to replace", () => {
+    const limits = { maxEvalMs: 0, maxValueBytes: 6, maxBuiltBytes: 0 };
+    // The first match grows by three characters, the five later ones are removed.
+    assert.equal(
+      runWithEvalLimits(limits, () => regexReplace("abbbbb", "(a)|b", "\\1\\1\\1\\1", "g")),
+      "aaaa"
+    );
+    // A result over the cap is still refused.
+    assert.throws(
+      () => runWithEvalLimits(limits, () => regexReplace("abbbbb", "(a)|b", "\\1\\1\\1\\1\\1\\1\\1", "g")),
+      (err: unknown) => err instanceof LiveQueryLimitError && err.limit === "maxValueBytes"
+    );
+  });
+
   it("bounds a quadratic global replacement in time even outside a request (WAL path)", () => {
     const limits = { ...DEFAULT_LIVE_EVAL_LIMITS, maxEvalMs: 100 };
     const started = performance.now();
