@@ -1288,6 +1288,16 @@ export class ElectricSyncEngine {
     nextHandle: string | undefined,
     isAborted: boolean
   ): Promise<void> {
+    this.resetPosition(cacheKey, previousHandle, nextHandle, isAborted);
+    await this.cfg.onReset();
+  }
+
+  public resetPosition(
+    cacheKey: string,
+    previousHandle: string | undefined,
+    nextHandle: string | undefined,
+    isAborted: boolean
+  ): void {
     if (previousHandle && previousHandle !== nextHandle) {
       expiredHandlesCache.markExpired(cacheKey, previousHandle, isAborted);
     }
@@ -1295,7 +1305,6 @@ export class ElectricSyncEngine {
     this.currentOffset = "-1";
     this.currentCursor = undefined;
     this.upToDate = false;
-    await this.cfg.onReset();
   }
 
   private async waitWhileHeldOrPaused(): Promise<void> {
