@@ -78,6 +78,7 @@ import {
   isBpcharTypeName,
   applyPadShape,
   padShapeOf,
+  agreedBranchShape,
   type PadShape,
   recordSubLinkCorrelation,
   recordSubLinkOutputKinds,
@@ -2398,24 +2399,35 @@ function compileSetOperation(
     );
   }
 
-  // The column of an untyped left literal is typed like the right branch's (ORDER BY reads it).
+  // The column of an untyped left literal is typed like the right branch's (ORDER BY reads it),
+  // and holds the right branch's rows with their char(n) fields' padding (NULL UNION ROW(ch)).
+  const untypedRightShape = (i: number): PadShape | undefined =>
+    i < colCount && leftUntyped[i] ? right.rowPadShapes?.[i] : undefined;
   const setLayout = leftUntyped.some(Boolean)
     ? new RowLayout(
-        left.layout.slots.map((slot, i) =>
-          i < colCount && leftUntyped[i] && right.outputColumns[i]?.typeName !== undefined
-            ? { ...slot, typeName: right.outputColumns[i]!.typeName }
-            : slot
-        ),
+        left.layout.slots.map((slot, i) => {
+          let out = slot;
+          if (i < colCount && leftUntyped[i] && right.outputColumns[i]?.typeName !== undefined) {
+            out = { ...out, typeName: right.outputColumns[i]!.typeName };
+          }
+          const shape = untypedRightShape(i);
+          if (shape !== undefined) out = { ...out, padShape: shape };
+          return out;
+        }),
         { parent: left.layout.parent }
       )
     : left.layout;
+  const setPadShapes = Array.from({ length: colCount }, (_, i) => untypedRightShape(i) ?? left.rowPadShapes?.[i]);
+  const setKeyNorms = Array.from({ length: colCount }, (_, i) =>
+    untypedRightShape(i) !== undefined ? right.rowKeyNormalizers?.[i] : left.rowKeyNormalizers?.[i]
+  );
   let resultRel: CompiledRelation = {
     stream: combinedStream,
     layout: setLayout,
     outerSlotMap: left.outerSlotMap,
     outputColumns: setOutputColumns,
-    ...(left.rowKeyNormalizers ? { rowKeyNormalizers: left.rowKeyNormalizers } : {}),
-    ...(left.rowPadShapes ? { rowPadShapes: left.rowPadShapes } : {}),
+    ...(setKeyNorms.some(Boolean) ? { rowKeyNormalizers: setKeyNorms } : {}),
+    ...(setPadShapes.some(Boolean) ? { rowPadShapes: setPadShapes } : {}),
   };
 
   // Top-level `ORDER BY` / `LIMIT` / `OFFSET` attached to the set operation (`(SELECT ...) UNION (SELECT ...) ORDER BY 1 LIMIT 5`)
@@ -2555,14 +2567,10 @@ function compileValuesStmt(
   // column holds its cells padded (read without the padding, sent with it); in a varchar or
   // text column a char(n) cell is converted and loses its padding.
   const colTypes = colNames.map((_, i) => valuesColumnStringType(rowsNodes, i, domainCtx));
-  // ROW(ch) cells keep their char(n) fields' padding too; the slot is read without it.
-  const colShapes = colNames.map((_, i) => {
-    for (const row of rowsNodes) {
-      const shape = padShapeOf(row[i], domainCtx);
-      if (typeof shape === "object") return shape;
-    }
-    return undefined;
-  });
+  // ROW(ch) cells keep their char(n) fields' padding too; the slot is read without it. Only
+  // when every non-NULL cell has the same row shape: a ROW(t) cell next to a ROW(ch) cell keeps
+  // its text field as is, so cells of mixed field types are held as evaluated.
+  const colShapes = colNames.map((_, i) => agreedBranchShape(rowsNodes.map((row) => row[i]), domainCtx));
   const paddedCols = colTypes.map((t, i) => t === "bpchar" || t === "bpchar[]" || colShapes[i] !== undefined);
 
   const slots: ColumnSlot[] = colNames.map((name, idx) => ({

@@ -778,6 +778,17 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // CASE picking rows of other field types (text next to char(n)) keeps the text field as it is.
     valueQuery("SELECT id, (v = ROW(t))::text AS v FROM (SELECT id, t, CASE WHEN true THEN ROW(t) ELSE ROW(ch) END AS v FROM {t}) s WHERE t IS NOT NULL"),
     valueQuery("SELECT id, (v = ROW(ch))::text AS v FROM (SELECT id, ch, CASE WHEN false THEN ROW(t) ELSE ROW(ch) END AS v FROM {t}) s WHERE ch IS NOT NULL"),
+    // So do VALUES cells: a ROW(t) cell next to a ROW(ch) cell keeps its text field as is.
+    valueQuery("SELECT t.id, (s.v = ROW(t.t))::text AS v FROM {t} t CROSS JOIN LATERAL (VALUES (1, ROW(t.t)), (2, ROW(t.ch))) s(n, v) WHERE s.n = 1 AND t.t IS NOT NULL"),
+    valueQuery("SELECT t.id, (s.v = ROW(t.ch))::text AS v FROM {t} t CROSS JOIN LATERAL (VALUES (1, ROW(t.t)), (2, ROW(t.ch))) s(n, v) WHERE s.n = 2 AND t.ch IS NOT NULL"),
+    // A NULL left column of a set operation takes the right branch's row padding.
+    valueQuery("SELECT s.n AS id, (s.v = ROW('a'::char(3)))::text AS v FROM (SELECT 0 AS n, NULL AS v UNION ALL SELECT id, ROW(ch) FROM {t} WHERE ch IS NOT NULL) s"),
+    valueQuery(`SELECT s.n AS id, (to_json(s.v)::text LIKE '%"a  "%')::text AS v FROM (SELECT 0 AS n, NULL AS v UNION ALL SELECT id, ROW(ch) FROM {t}) s`),
+    // Subscripts of a two-dimensional ARRAY[...] of rows keep their fields' padding.
+    valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (ARRAY[ARRAY[ROW(ch)]])[1][1] AS v FROM {t}) s`),
+    valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (ARRAY[ARRAY[ROW(ch)]])[1:1][1:1] AS v FROM {t}) s`),
+    valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (ARRAY[ARRAY[ROW(ch)]])[1][1:1] AS v FROM {t}) s`),
+    valueQuery("SELECT id, ((ARRAY[ARRAY[ROW(ch)]])[1][1] = ROW('a'::char(3)))::text AS v FROM {t} WHERE ch IS NOT NULL"),
     // So do arrays of rows joined with ||.
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ARRAY[ROW(ch)])::text LIKE '%"a  "%')::text AS v FROM {t}`),
     valueQuery(`SELECT id, (to_json(ARRAY[ROW(ch)] || ROW(ch))::text LIKE '%"a  "%')::text AS v FROM {t}`),

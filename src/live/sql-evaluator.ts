@@ -1957,16 +1957,12 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
     // (array_agg(ROW(ch)))[1] is one of the rows, [1:2] an array of them.
     const kind = subscriptKind(node.A_Indirection);
     const shape = kind ? padShapeOf(node.A_Indirection.arg, ctx) : undefined;
-    if (typeof shape === "object" && "each" in shape) {
-      const depth = node.A_Indirection.indirection?.length ?? 0;
-      if (kind === "slice") return shape;
-      if (depth === 1) return shape.each;
-    }
-    // (ARRAY[ROW(ch)])[1] is the first constructor item, [1:2] the array of the first two.
-    if (typeof shape === "object" && "items" in shape && (node.A_Indirection.indirection?.length ?? 0) === 1) {
-      const ind = node.A_Indirection.indirection![0]!;
-      if ("A_Indices" in ind && ind.A_Indices) return constructorSubscriptShape(shape.items, ind.A_Indices);
-    }
+    // subscriptKind checked that every entry is an A_Indices.
+    const indices = (node.A_Indirection.indirection ?? []).map((i) => (i as { A_Indices: A_Indices }).A_Indices);
+    // (ARRAY[ROW(ch)])[1] is the first constructor item, [1:2] the array of the first two, and
+    // (ARRAY[ARRAY[ROW(ch)]])[1][1] the item of the item.
+    const picked = kind === "slice" ? sliceShape(shape, indices) : elementShape(shape, indices);
+    if (typeof picked === "object") return picked;
   }
   if ("A_Expr" in node && node.A_Expr?.kind === "AEXPR_NULLIF") {
     // NULLIF(ROW(ch), ...) returns its first argument, row padding included.
@@ -2018,7 +2014,7 @@ export function padShapeOf(node: Node | undefined, ctx: EvalContext): PadShape |
  * has the same one. Branches returning rows of other field types (ROW(t) next to ROW(ch)) give
  * none: the result is then held as evaluated, each branch's char(n) fields without padding.
  */
-function agreedBranchShape(branches: readonly (Node | undefined)[], ctx: EvalContext): PadShape | undefined {
+export function agreedBranchShape(branches: readonly (Node | undefined)[], ctx: EvalContext): PadShape | undefined {
   let agreed: PadShape | undefined;
   let key: string | undefined;
   for (const b of branches) {
@@ -2071,6 +2067,42 @@ function constructorSubscriptShape(
   const idx = constantSubscript(ind.uidx);
   if (idx !== undefined) return items[idx - 1];
   return any;
+}
+
+/** The padding shape of the element `[i][j]...` of an array of padding shape `shape`. */
+function elementShape(shape: PadShape | undefined, indices: readonly A_Indices[]): PadShape | undefined {
+  let s = shape;
+  for (const ind of indices) {
+    if (typeof s !== "object") return undefined;
+    if ("each" in s) s = s.each;
+    else if ("items" in s) s = constructorSubscriptShape(s.items, ind);
+    else return undefined;
+  }
+  return s;
+}
+
+/**
+ * The padding shape of the slice `[a:b][c:d]...` of an array of padding shape `shape`. With
+ * any slice subscript, Postgres reads `[n]` as `[1:n]`, and the result has every dimension.
+ */
+function sliceShape(shape: PadShape | undefined, indices: readonly A_Indices[]): PadShape | undefined {
+  if (indices.length === 0 || typeof shape !== "object") return shape;
+  // The elements of an array of rows are rows: their padding shape does not change.
+  if ("each" in shape) return shape;
+  if (!("items" in shape)) return undefined;
+  const [first, ...rest] = indices as [A_Indices, ...A_Indices[]];
+  const ind: A_Indices = first.is_slice ? first : { ...first, is_slice: true, lidx: undefined };
+  const outer = constructorSubscriptShape(shape.items, ind);
+  if (rest.length === 0 || typeof outer !== "object") return outer;
+  if ("items" in outer) {
+    const items = outer.items.map((item) => sliceShape(item, rest));
+    return items.some(Boolean) ? { items } : undefined;
+  }
+  if ("each" in outer) {
+    const each = sliceShape(outer.each, rest);
+    return each === undefined ? undefined : { each };
+  }
+  return undefined;
 }
 
 /** A row-valued CASE, COALESCE or column whose value holds char(n) padding in its fields. */
