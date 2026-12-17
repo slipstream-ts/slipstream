@@ -271,6 +271,8 @@ export interface ShapeDefinition {
    */
   whereConstants?: Record<string, string | null>;
   columns?: string[];
+  /** Internal live SQL snapshot hint, including columns used by predicates. */
+  snapshotColumns?: string[];
   replica: ReplicaMode;
   logMode?: LogMode;
 }

@@ -106,6 +106,43 @@ export interface StatelessLinearPlan {
 // 1. Stateless `O(1)`-RAM Linear Single-Table Fast-Path Compiler
 // ============================================================================
 
+function isLinearCandidate(stmt: SelectStmt): boolean {
+  if (stmt.withClause?.ctes && stmt.withClause.ctes.length > 0) return false;
+  if (stmt.op && stmt.op !== "SETOP_NONE") return false;
+  if (stmt.distinctClause && stmt.distinctClause.length > 0) return false;
+  if (stmt.groupClause && stmt.groupClause.length > 0) return false;
+  if (stmt.havingClause) return false;
+  if (stmt.windowClause && stmt.windowClause.length > 0) return false;
+  if (stmt.sortClause && stmt.sortClause.length > 0) return false;
+  if (stmt.limitCount || stmt.limitOffset) return false;
+  if (stmt.valuesLists && stmt.valuesLists.length > 0) return false;
+  if (!stmt.fromClause || stmt.fromClause.length !== 1) return false;
+  if (!stmt.targetList || stmt.targetList.length === 0) return false;
+
+  return true;
+}
+
+// The worker learns the actual PK from Postgres before narrowing the SELECT.
+// Include predicate columns too: the in-process row gate rechecks the filter.
+export function snapshotProjection({ stmt }: ParsedLiveSelect): string[] | undefined {
+  if (!isLinearCandidate(stmt)) return;
+  const from = stmt.fromClause![0]!;
+  if (!("RangeVar" in from) || !from.RangeVar || from.RangeVar.alias?.colnames?.length) return;
+  if (containsNonLinearExpr(stmt.whereClause)) return;
+  const names = new Set<string>();
+  for (const target of stmt.targetList!) {
+    const val = target.ResTarget?.val;
+    if (!val?.ColumnRef) return;
+    const column = extractPgString(val.ColumnRef.fields?.at(-1));
+    if (!column) return; // SELECT * or table.*
+    names.add(column);
+  }
+  const refs = collectColumnRefsInExpr(stmt.whereClause);
+  if (stmt.whereClause && !refs.length) return;
+  for (const ref of refs) names.add(ref.column);
+  return [...names];
+}
+
 export function tryCompileStatelessLinearQuery(options: {
   parsed: ParsedLiveSelect;
   params: readonly unknown[];
@@ -115,19 +152,8 @@ export function tryCompileStatelessLinearQuery(options: {
   const defaultSchema = options.defaultSchema ?? "public";
   const stmt = options.parsed.stmt;
 
-  if (stmt.withClause?.ctes && stmt.withClause.ctes.length > 0) return null;
-  if (stmt.op && stmt.op !== "SETOP_NONE") return null;
-  if (stmt.distinctClause && stmt.distinctClause.length > 0) return null;
-  if (stmt.groupClause && stmt.groupClause.length > 0) return null;
-  if (stmt.havingClause) return null;
-  if (stmt.windowClause && stmt.windowClause.length > 0) return null;
-  if (stmt.sortClause && stmt.sortClause.length > 0) return null;
-  if (stmt.limitCount || stmt.limitOffset) return null;
-  if (stmt.valuesLists && stmt.valuesLists.length > 0) return null;
-  if (!stmt.fromClause || stmt.fromClause.length !== 1) return null;
-  if (!stmt.targetList || stmt.targetList.length === 0) return null;
-
-  const fromItem = stmt.fromClause[0]!;
+  if (!isLinearCandidate(stmt)) return null;
+  const fromItem = stmt.fromClause![0]!;
   let rv: RangeVar;
   let outerAliasName: string | undefined;
   let outerColNames: Node[] | undefined;
@@ -162,7 +188,7 @@ export function tryCompileStatelessLinearQuery(options: {
   const pkColumns = pkColInfos.map((c) => c.name);
 
   // Reject any subqueries, aggregates, or window functions
-  for (const t of stmt.targetList) {
+  for (const t of stmt.targetList!) {
     if (containsNonLinearExpr(t)) return null;
   }
   if (innerWhereNode && containsNonLinearExpr(innerWhereNode)) {
@@ -253,7 +279,7 @@ export function tryCompileStatelessLinearQuery(options: {
     expr?: Node;
   }> = [];
 
-  for (const tNode of stmt.targetList) {
+  for (const tNode of stmt.targetList!) {
     if (!("ResTarget" in tNode) || !tNode.ResTarget || !tNode.ResTarget.val) {
       return null;
     }
