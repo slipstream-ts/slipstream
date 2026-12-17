@@ -98,6 +98,10 @@ describe("char(n) in shape filters, without Postgres", () => {
     assert.equal(aholds(`ch = ANY(coalesce('{"a  "}'::varchar[], '{z}'::varchar[]))`), true);
     assert.equal(aholds(`ch = ANY('{"a  "}'::varchar[] || '{z}'::varchar[])`), true);
     assert.equal(aholds(`ch = ANY(coalesce('{"a  "}'::text[], '{z}'))`), false); // text[]
+    // ARRAY[ch] keeps its elements' padding as text inside them too.
+    assert.equal(holds(`coalesce(ARRAY[ch], ARRAY[ch])::text = '{"a  "}'`), true);
+    assert.equal(holds(`greatest(ARRAY[ch], ARRAY[ch])::text = '{"a  "}'`), true);
+    assert.equal(holds(`least(ARRAY[ch], ARRAY[ch])::text = '{"a  "}'`), true);
   });
 
   it("BETWEEN SYMMETRIC is the forward test or the reversed one", () => {
@@ -598,6 +602,7 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     valueQuery(`SELECT id, (to_json(array_agg(ARRAY[ROW(ch)]))::text LIKE '%"a  "%')::text AS v FROM {t} GROUP BY id`),
     // ARRAY[ch] is a char(n)[]: cast to text it prints its elements with their padding.
     shape(`ARRAY[ch]::text = '{"a  "}'`),
+    shape(`coalesce(ARRAY[ch], ARRAY[ch])::text = '{"a  "}'`),
     shape(`ARRAY[ch, 'b']::text = '{"a  ",b}'`),
     shape(`ARRAY['x', ch]::text = '{x,"a  "}'`),
     shape(`ARRAY[ch]::bpchar[]::text = '{"a  "}'`),
@@ -784,6 +789,9 @@ describe("char(n) against Postgres", { skip: !pgAvailable && "needs a live Postg
     // A NULL left column of a set operation takes the right branch's row padding.
     valueQuery("SELECT s.n AS id, (s.v = ROW('a'::char(3)))::text AS v FROM (SELECT 0 AS n, NULL AS v UNION ALL SELECT id, ROW(ch) FROM {t} WHERE ch IS NOT NULL) s"),
     valueQuery(`SELECT s.n AS id, (to_json(s.v)::text LIKE '%"a  "%')::text AS v FROM (SELECT 0 AS n, NULL AS v UNION ALL SELECT id, ROW(ch) FROM {t}) s`),
+    // A subscript known only at run time picks a ROW(t) item with its text field as is.
+    valueQuery("SELECT id, (v = ROW(t))::text AS v FROM (SELECT id, t, (ARRAY[ROW(ch), ROW(t)])[id - id + 2] AS v FROM {t}) s WHERE t IS NOT NULL"),
+    valueQuery("SELECT id, (v = ROW(ch))::text AS v FROM (SELECT id, ch, (ARRAY[ROW(ch), ROW(t)])[id - id + 1] AS v FROM {t}) s WHERE ch IS NOT NULL"),
     // Subscripts of a two-dimensional ARRAY[...] of rows keep their fields' padding.
     valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (ARRAY[ARRAY[ROW(ch)]])[1][1] AS v FROM {t}) s`),
     valueQuery(`SELECT id, (to_json(v)::text LIKE '%"a  "%')::text AS v FROM (SELECT id, (ARRAY[ARRAY[ROW(ch)]])[1:1][1:1] AS v FROM {t}) s`),

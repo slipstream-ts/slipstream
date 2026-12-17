@@ -1009,7 +1009,12 @@ function paddedArray(
   subqueryValues?: SubqueryValueSets,
   precompiled?: PrecompiledWhereContext
 ): unknown[] | undefined {
-  if (node.kind === "call" && nodeInfo(node, colMap).bpchar && isArrayNode(node, colMap)) {
+  // A constructor wrapped in COALESCE/GREATEST/... is classified by its element metadata.
+  if (
+    node.kind === "call" &&
+    (nodeInfo(node, colMap).bpchar || arrayElementInfo(node, colMap).bpchar) &&
+    isArrayNode(node, colMap)
+  ) {
     const eval_ = (a: WhereAst) => evalExpr(a, row, params, colMap, subqueryValues, precompiled);
     const from = (a: WhereAst | undefined): unknown[] | undefined => {
       if (!a) return undefined;

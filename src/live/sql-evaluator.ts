@@ -2047,14 +2047,16 @@ function constantSubscript(n: Node | undefined): number | undefined {
 
 /**
  * The padding shape of a subscript of an ARRAY[...] constructor whose items have `items` shapes:
- * the item (or items) named by constant subscripts, else the first item shape that holds
- * padding, which all items share unless the constructor mixes row types.
+ * the item (or items) named by constant subscripts, else the shape all items share, if any.
  */
 function constructorSubscriptShape(
   items: readonly (PadShape | undefined)[],
   ind: A_Indices
 ): PadShape | undefined {
-  const any = items.find((i) => i !== undefined);
+  // A subscript known only at run time can pick any item: a shape only when all items share it
+  // (ARRAY[ROW(ch), ROW(t)][i] has none, so the item picked is held as evaluated).
+  const firstKey = JSON.stringify(items[0] ?? null);
+  const any = items.every((i) => JSON.stringify(i ?? null) === firstKey) ? items[0] : undefined;
   if (ind.is_slice) {
     const lo = ind.lidx ? constantSubscript(ind.lidx) : 1;
     const hi = ind.uidx ? constantSubscript(ind.uidx) : items.length;
